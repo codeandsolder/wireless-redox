@@ -52,10 +52,7 @@ impl Window {
         if manager > 15 {
             return Err(Error::InvalidReturnManager);
         }
-        let [a, b, c, d, e, ..] = self.0.to_le_bytes();
-        let [f, g, h, i] =
-            ((e as u32) | ((manager as u32) << 8) | (cookie.raw() << 12)).to_le_bytes();
-        Ok([a, b, c, d, f, g, h, i])
+        Ok((self.0 | ((manager as u64) << 40) | ((cookie.raw() as u64) << 44)).to_le_bytes())
     }
 }
 

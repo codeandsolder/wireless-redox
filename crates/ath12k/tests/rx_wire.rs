@@ -36,20 +36,27 @@ fn bytes(words: [u32; 8]) -> [u8; 32] {
     }
     result
 }
+const fn split64(value: u64) -> [u32; 2] {
+    let [lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3] = value.to_le_bytes();
+    [
+        u32::from_le_bytes([lo0, lo1, lo2, lo3]),
+        u32::from_le_bytes([hi0, hi1, hi2, hi3]),
+    ]
+}
 fn reo(cookie: Cookie, address: u64, converted: u64, link: u8) -> Result<ReoDestination, String> {
     let refill = check(check(Window::new(address))?.refill(cookie, SW3_RETURN_MANAGER))?;
-    let [a, b] = refill.as_chunks::<4>().0 else {
+    let [low, high] = refill.as_chunks::<4>().0 else {
         return Err("invalid refill".to_owned());
     };
-    let [v0, v1, v2, v3, v4, v5, v6, v7] = converted.to_le_bytes();
+    let [va_low, va_high] = split64(converted);
     check(ReoDestination::parse(&bytes([
-        u32::from_le_bytes(*a),
-        u32::from_le_bytes(*b),
+        u32::from_le_bytes(*low),
+        u32::from_le_bytes(*high),
         0xd800_0002,
         0x1aba_1234,
         0x0000_1235,
-        u32::from_le_bytes([v0, v1, v2, v3]),
-        u32::from_le_bytes([v4, v5, v6, v7]),
+        va_low,
+        va_high,
         2 | (u32::from(link) << 13),
     ])))
 }
@@ -69,10 +76,10 @@ fn wbm(
         ErrorSource::Reo => (reason << 24) | (code << 26),
     };
     let words = if let Some(address) = converted {
-        let [a, b, c, d, e, f, g, h] = address.to_le_bytes();
+        let [va_low, va_high] = split64(address);
         [
-            u32::from_le_bytes([a, b, c, d]),
-            u32::from_le_bytes([e, f, g, h]),
+            va_low,
+            va_high,
             source_bits | (u32::from(SW3_RETURN_MANAGER) << 9) | (1 << 16) | reason_bits,
             0xd800_0002,
             0x1aba_1234,
