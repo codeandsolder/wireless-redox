@@ -7,6 +7,7 @@
 
 pub mod htc;
 pub mod htt;
+pub mod reo;
 pub mod srng;
 pub mod transport;
 pub mod wmi;

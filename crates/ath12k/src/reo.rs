@@ -1,0 +1,731 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! REO command/status correlation and queue retirement ownership.
+//!
+//! The command number is fixed to the ring slot plus one. Descriptor
+//! consumption alone does not release that number for a new command.
+//! Queue retirement is by allocation identity, not peer/TID or DMA address.
+//! Semantics follow Wave 7 patches 744, 745, 746, 748 and 765.
+
+use core::mem::ManuallyDrop;
+use core::num::{NonZeroU16, NonZeroU64};
+
+use crate::srng::{self, Io, Slot, Source};
+use crate::transport::BootIdentity;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    QueueStats,
+    FlushCache,
+    UpdateQueue,
+}
+
+impl Kind {
+    /// Wi-Fi 7 HAL status TLV tags.
+    #[must_use = "match the status tag before transferring its owner"]
+    pub const fn status_tag(self) -> u16 {
+        match self {
+            Self::QueueStats => 285,
+            Self::FlushCache => 287,
+            Self::UpdateQueue => 172,
+        }
+    }
+
+    const fn from_tag(tag: u16) -> Option<Self> {
+        match tag {
+            285 => Some(Self::QueueStats),
+            287 => Some(Self::FlushCache),
+            172 => Some(Self::UpdateQueue),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidTable,
+    RingFull,
+    SlotBusy,
+    InvalidStatusTag(u16),
+    TruncatedStatus,
+    InvalidCommandNumber,
+    WrongBoot,
+    UnmatchedStatus,
+    UnpublishedStatus,
+    InvalidAllocation,
+    WrongState,
+    WrongTicket,
+    AttemptExhausted,
+    Ring(srng::Error),
+}
+
+impl From<srng::Error> for Error {
+    fn from(error: srng::Error) -> Self {
+        Self::Ring(error)
+    }
+}
+
+/// The uniform command header is encoded separately from the command body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CommandHeader {
+    pub number: NonZeroU16,
+    pub status_required: bool,
+}
+
+impl CommandHeader {
+    #[must_use = "write the command number and status request into the descriptor"]
+    pub const fn encode(self) -> [u8; 4] {
+        ((self.number.get() as u32) | ((self.status_required as u32) << 16)).to_le_bytes()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Success,
+    Blocked,
+    Failed,
+    ResourceBlocked,
+}
+
+/// A status decoded from the payload of a Wi-Fi 7 HAL status TLV.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Status {
+    number: NonZeroU16,
+    kind: Kind,
+    outcome: Outcome,
+    execution_us: u16,
+    timestamp: u32,
+}
+
+impl Status {
+    /// Parse the uniform header and any status-specific failure indicators.
+    ///
+    /// # Errors
+    /// Rejects unknown tags, zero command numbers and truncated payloads.
+    /// The HAL TLV decoder must separately validate the descriptor extent.
+    pub fn parse(tag: u16, payload: &[u8]) -> Result<Self, Error> {
+        let kind = Kind::from_tag(tag).ok_or(Error::InvalidStatusTag(tag))?;
+        let (header, rest) = payload
+            .split_first_chunk::<8>()
+            .ok_or(Error::TruncatedStatus)?;
+        let [n0, n1, t0, t1, s0, s1, s2, s3] = *header;
+        let number =
+            NonZeroU16::new(u16::from_le_bytes([n0, n1])).ok_or(Error::InvalidCommandNumber)?;
+        let info = u16::from_le_bytes([t0, t1]);
+        let execution_us = info & 0x03ff;
+        let mut outcome = match (info >> 10) & 3 {
+            0 => Outcome::Success,
+            1 => Outcome::Blocked,
+            2 => Outcome::Failed,
+            _ => Outcome::ResourceBlocked,
+        };
+        if kind == Kind::FlushCache {
+            let flush = u32::from_le_bytes(*rest.first_chunk::<4>().ok_or(Error::TruncatedStatus)?);
+            // The uniform success bit alone does not prove invalidation.
+            // Match patch 746: error_detected or controller flush error.
+            if outcome == Outcome::Success && flush & 0x0003_0001 != 0 {
+                outcome = Outcome::Failed;
+            }
+        }
+        Ok(Self {
+            number,
+            kind,
+            outcome,
+            execution_us,
+            timestamp: u32::from_le_bytes([s0, s1, s2, s3]),
+        })
+    }
+
+    #[must_use = "the number identifies the outstanding command slot"]
+    pub const fn number(self) -> NonZeroU16 {
+        self.number
+    }
+
+    #[must_use = "correlate the status with its expected command kind"]
+    pub const fn kind(self) -> Kind {
+        self.kind
+    }
+
+    #[must_use = "queue ownership advances only on a successful outcome"]
+    pub const fn outcome(self) -> Outcome {
+        self.outcome
+    }
+
+    #[must_use = "the execution time excludes command queueing delay"]
+    pub const fn execution_us(self) -> u16 {
+        self.execution_us
+    }
+
+    #[must_use = "the timestamp is in the device clock domain"]
+    pub const fn timestamp(self) -> u32 {
+        self.timestamp
+    }
+}
+
+/// Pending storage is supplied by the owning device, not allocated per command.
+#[derive(Debug)]
+pub struct Pending<T> {
+    kind: Kind,
+    owner: T,
+    published: bool,
+    submitted_ns: u64,
+}
+
+#[derive(Debug)]
+pub enum StageFailure<E> {
+    State(Error),
+    Encode(E),
+}
+
+/// Unsuccessful staging returns the original status owner.
+#[derive(Debug)]
+pub struct StageError<E, T> {
+    pub reason: StageFailure<E>,
+    pub owner: Option<T>,
+}
+
+/// Completion transfers the owner for processing outside the ring lock.
+#[derive(Debug)]
+pub struct Completion<T> {
+    pub owner: T,
+    pub status: Status,
+    pub submitted_ns: u64,
+}
+
+/// Source command ring and fixed, per-slot status owners.
+///
+/// The caller serializes submission and status consumption on the same
+/// lock. Publication marks every pending entry before ringing the doorbell.
+#[derive(Debug)]
+pub struct CommandRing<'a, B, T> {
+    boot: BootIdentity,
+    source: Source<B>,
+    pending: &'a mut [Option<Pending<T>>],
+}
+
+impl<'a, B: Io, T> CommandRing<'a, B, T> {
+    /// Bind an empty pending table to a freshly initialized source ring.
+    ///
+    /// # Errors
+    /// Every descriptor needs exactly one table entry and a nonzero u16
+    /// command number; all entries must initially be vacant.
+    pub fn new(
+        boot: BootIdentity,
+        source: Source<B>,
+        pending: &'a mut [Option<Pending<T>>],
+    ) -> Result<Self, Error> {
+        if u32::try_from(pending.len()).ok() != Some(source.geometry().entries())
+            || pending.len() > usize::from(u16::MAX)
+            || source.free() != source.geometry().capacity()
+            || source.staged() != 0
+            || pending.iter().any(Option::is_some)
+        {
+            return Err(Error::InvalidTable);
+        }
+        Ok(Self {
+            boot,
+            source,
+            pending,
+        })
+    }
+
+    /// Reclaim descriptor space, not status owners.
+    ///
+    /// # Errors
+    /// Rejects a corrupt or impossible hardware pointer.
+    pub fn refresh(&mut self) -> Result<u32, Error> {
+        self.source.refresh()?;
+        Ok(self.source.reclaim_consumed())
+    }
+
+    /// Stage a command. An owner requests a status; use an owner of unit
+    /// type if the command requires status correlation but no callback.
+    /// A slot with an outstanding status cannot be reused even for a
+    /// statusless command. Encoding must not publish the ring.
+    ///
+    /// # Errors
+    /// Returns the owner on full ring, pending status, or encode failure.
+    pub fn stage<E>(
+        &mut self,
+        kind: Kind,
+        owner: Option<T>,
+        submitted_ns: u64,
+        encode: impl FnOnce(&mut B, Slot, CommandHeader) -> Result<(), E>,
+    ) -> Result<NonZeroU16, StageError<E, T>> {
+        let Some(slot) = self.source.next_slot() else {
+            return Err(StageError {
+                reason: StageFailure::State(Error::RingFull),
+                owner,
+            });
+        };
+        let Some(index) = usize::try_from(slot.index()).ok() else {
+            return Err(StageError {
+                reason: StageFailure::State(Error::InvalidTable),
+                owner,
+            });
+        };
+        let Some(pending) = self.pending.get_mut(index) else {
+            return Err(StageError {
+                reason: StageFailure::State(Error::InvalidTable),
+                owner,
+            });
+        };
+        if pending.is_some() {
+            return Err(StageError {
+                reason: StageFailure::State(Error::SlotBusy),
+                owner,
+            });
+        }
+        let Some(number) = u16::try_from(slot.index() + 1)
+            .ok()
+            .and_then(NonZeroU16::new)
+        else {
+            return Err(StageError {
+                reason: StageFailure::State(Error::InvalidTable),
+                owner,
+            });
+        };
+        let header = CommandHeader {
+            number,
+            status_required: owner.is_some(),
+        };
+        match self.source.stage(|io, slot| encode(io, slot, header)) {
+            Ok(true) => {
+                *pending = owner.map(|owner| Pending {
+                    kind,
+                    owner,
+                    published: false,
+                    submitted_ns,
+                });
+                Ok(number)
+            }
+            Ok(false) => Err(StageError {
+                reason: StageFailure::State(Error::RingFull),
+                owner,
+            }),
+            Err(error) => Err(StageError {
+                reason: StageFailure::Encode(error),
+                owner,
+            }),
+        }
+    }
+
+    /// Make all pending status owners visible before publishing descriptors.
+    pub fn publish(&mut self) -> u32 {
+        let pending = &mut self.pending;
+        self.source.publish_with(|slot| {
+            if let Some(Some(entry)) = usize::try_from(slot.index())
+                .ok()
+                .and_then(|index| pending.get_mut(index))
+            {
+                entry.published = true;
+            }
+        })
+    }
+
+    /// Match the exact boot, nonzero slot number and expected status tag.
+    /// A mismatched or premature completion never removes a pending owner.
+    ///
+    /// # Errors
+    /// Rejects stale boot identities and unknown, wrong-kind or unpublished
+    /// statuses. The hardware must deliver at most one status per command;
+    /// after number reuse a duplicate of the same kind cannot be distinguished
+    /// by the wire format. A reset must drain/quiesce the old status ring.
+    pub fn complete(&mut self, boot: BootIdentity, status: Status) -> Result<Completion<T>, Error> {
+        if boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        let slot = self
+            .pending
+            .get_mut(usize::from(status.number.get() - 1))
+            .ok_or(Error::UnmatchedStatus)?;
+        let pending = slot.as_ref().ok_or(Error::UnmatchedStatus)?;
+        if pending.kind != status.kind {
+            return Err(Error::UnmatchedStatus);
+        }
+        if !pending.published {
+            return Err(Error::UnpublishedStatus);
+        }
+        let pending = slot.take().ok_or(Error::UnmatchedStatus)?;
+        Ok(Completion {
+            owner: pending.owner,
+            status,
+            submitted_ns: pending.submitted_ns,
+        })
+    }
+
+    /// Inspect pending ages without disturbing ownership. The caller
+    /// supplies monotonic time and may use this to trigger device recovery.
+    pub fn oldest_pending_ns(&self, now: u64) -> Option<u64> {
+        self.pending
+            .iter()
+            .flatten()
+            .filter(|entry| entry.published)
+            .map(|entry| now.saturating_sub(entry.submitted_ns))
+            .max()
+    }
+}
+
+/// A distinct allocation serial within the device boot, never a peer number.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct AllocationId {
+    pub boot: BootIdentity,
+    pub serial: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Peer {
+    Link(u16),
+    Mld(u16),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct Tid(u8);
+
+impl Tid {
+    pub const NON_QOS: Self = Self(16);
+
+    #[must_use = "reject invalid REO queue TIDs"]
+    pub const fn new(value: u8) -> Option<Self> {
+        if value <= 16 { Some(Self(value)) } else { None }
+    }
+
+    #[must_use = "select the queue reference for this TID"]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Wi-Fi 7 REO cache and descriptor alignment.
+pub const CACHE_LINE_BYTES: u32 = 128;
+pub const RETRY_MS: u64 = 100;
+pub const DELETE_SETTLE_MS: u64 = 1000;
+const ADDRESS_LIMIT: u64 = 1 << 40;
+
+/// Validated mapped allocation, including every individually cached line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Allocation {
+    id: AllocationId,
+    address: u64,
+    bytes: u32,
+    peer: Peer,
+    tid: Tid,
+}
+
+impl Allocation {
+    /// Validate the complete DMA extent and the 40-bit queue address field.
+    ///
+    /// # Errors
+    /// Rejects zero or unaligned addresses, empty allocations and extents
+    /// which exceed the hardware address space.
+    pub fn new(
+        id: AllocationId,
+        address: u64,
+        bytes: u32,
+        peer: Peer,
+        tid: Tid,
+    ) -> Result<Self, Error> {
+        if address == 0
+            || !address.is_multiple_of(u64::from(CACHE_LINE_BYTES))
+            || bytes == 0
+            || address
+                .checked_add(u64::from(bytes))
+                .is_none_or(|end| end > ADDRESS_LIMIT)
+        {
+            return Err(Error::InvalidAllocation);
+        }
+        Ok(Self {
+            id,
+            address,
+            bytes,
+            peer,
+            tid,
+        })
+    }
+
+    #[must_use = "identify this allocation independently of the peer"]
+    pub const fn id(self) -> AllocationId {
+        self.id
+    }
+
+    #[must_use = "compare against the currently installed queue reference"]
+    pub const fn address(self) -> u64 {
+        self.address
+    }
+
+    #[must_use = "invalidate the entire allocation rather than just the base"]
+    pub const fn bytes(self) -> u32 {
+        self.bytes
+    }
+
+    #[must_use = "identify the lookup slot"]
+    pub const fn peer(self) -> Peer {
+        self.peer
+    }
+
+    #[must_use = "identify the lookup slot"]
+    pub const fn tid(self) -> Tid {
+        self.tid
+    }
+
+    const fn highest_line(self) -> u32 {
+        (self.bytes - 1) / CACHE_LINE_BYTES * CACHE_LINE_BYTES
+    }
+}
+
+/// The lookup table must clear the reference only if its current allocation
+/// matches this exact identity, not just the peer or a recycled address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Reference {
+    pub id: AllocationId,
+    pub address: u64,
+}
+
+impl Reference {
+    #[must_use = "compare the reference before clearing the hardware lookup"]
+    pub const fn from_allocation(allocation: Allocation) -> Self {
+        Self {
+            id: allocation.id,
+            address: allocation.address,
+        }
+    }
+}
+
+/// The operation emitted by the retirement state machine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    Delete {
+        address: u64,
+    },
+    Flush {
+        address: u64,
+        offset: u32,
+        forward_all: bool,
+        bitmap_1k: bool,
+    },
+}
+
+impl Operation {
+    #[must_use = "select the matching REO command and status"]
+    pub const fn kind(self) -> Kind {
+        match self {
+            Self::Delete { .. } => Kind::UpdateQueue,
+            Self::Flush { .. } => Kind::FlushCache,
+        }
+    }
+}
+
+/// Host-only identity for one attempted command, carried by its pending
+/// slot owner. Retries and replacement peer queues never share tickets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    id: AllocationId,
+    attempt: NonZeroU64,
+    operation: Operation,
+}
+
+impl Ticket {
+    #[must_use = "dispatch completion to the allocation rather than peer/TID"]
+    pub const fn allocation(self) -> AllocationId {
+        self.id
+    }
+
+    #[must_use = "encode the exact requested retirement operation"]
+    pub const fn operation(self) -> Operation {
+        self.operation
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    Live,
+    DeletePending { not_before_ms: u64 },
+    FlushPending { offset: u32, not_before_ms: u64 },
+    InFlight { ticket: Ticket, since_ms: u64 },
+    Reclaimable,
+}
+
+/// One mapping owner. The resource is deliberately not dropped if this
+/// object is abandoned while hardware might still own it. Explicit reclaim
+/// is mandatory. The owning device must retain all live/retiring queues.
+#[derive(Debug)]
+#[must_use = "retain the queue until confirmed retirement or device quiescence"]
+pub struct Queue<T> {
+    allocation: Allocation,
+    owner: ManuallyDrop<T>,
+    state: State,
+    attempt: u64,
+}
+
+#[derive(Debug)]
+pub enum QueueStageError<E> {
+    State(Error),
+    Submit(E),
+}
+
+impl<T> Queue<T> {
+    pub const fn new(allocation: Allocation, owner: T) -> Self {
+        Self {
+            allocation,
+            owner: ManuallyDrop::new(owner),
+            state: State::Live,
+            attempt: 0,
+        }
+    }
+
+    #[must_use = "identify the current queue allocation"]
+    pub const fn allocation(&self) -> Allocation {
+        self.allocation
+    }
+
+    #[must_use = "observe the retirement state without releasing the resource"]
+    pub const fn state(&self) -> State {
+        self.state
+    }
+
+    /// Detach the live lookup reference, then retain the owner for deletion.
+    /// The callback must compare the allocation identity, clear only the
+    /// matching reference, and order the DMA update/cache clear. A replaced
+    /// reference is left untouched. The callback must also prevent new users
+    /// of this allocation before returning.
+    ///
+    /// # Errors
+    /// Rejects repeated detach or a failed lookup update.
+    pub fn detach<E>(
+        &mut self,
+        now_ms: u64,
+        unlink: impl FnOnce(Allocation) -> Result<(), E>,
+    ) -> Result<(), QueueStageError<E>> {
+        if self.state != State::Live {
+            return Err(QueueStageError::State(Error::WrongState));
+        }
+        unlink(self.allocation).map_err(QueueStageError::Submit)?;
+        self.state = State::DeletePending {
+            not_before_ms: now_ms,
+        };
+        Ok(())
+    }
+
+    /// Stage the next eligible command and install its unique in-flight
+    /// ticket before the caller publishes the command ring. The closure
+    /// stages only; it must not ring the doorbell.
+    ///
+    /// # Errors
+    /// Submission failure retains the mapping and retries after the
+    /// reference backoff. Exhausted ticket identity requires recovery.
+    pub fn stage<E>(
+        &mut self,
+        now_ms: u64,
+        submit: impl FnOnce(Ticket) -> Result<(), E>,
+    ) -> Result<bool, QueueStageError<E>> {
+        let operation = match self.state {
+            State::DeletePending { not_before_ms } if now_ms >= not_before_ms => {
+                Operation::Delete {
+                    address: self.allocation.address,
+                }
+            }
+            State::FlushPending {
+                offset,
+                not_before_ms,
+            } if now_ms >= not_before_ms => Operation::Flush {
+                address: self.allocation.address + u64::from(offset),
+                offset,
+                forward_all: offset == 0,
+                bitmap_1k: offset == 0 && self.allocation.tid != Tid::NON_QOS,
+            },
+            _ => return Ok(false),
+        };
+        let attempt = self
+            .attempt
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(QueueStageError::State(Error::AttemptExhausted))?;
+        let ticket = Ticket {
+            id: self.allocation.id,
+            attempt,
+            operation,
+        };
+        if let Err(error) = submit(ticket) {
+            self.retry(operation, now_ms);
+            return Err(QueueStageError::Submit(error));
+        }
+        self.attempt = attempt.get();
+        self.state = State::InFlight {
+            ticket,
+            since_ms: now_ms,
+        };
+        Ok(true)
+    }
+
+    fn retry(&mut self, operation: Operation, now_ms: u64) {
+        let not_before_ms = now_ms.saturating_add(RETRY_MS);
+        self.state = match operation {
+            Operation::Delete { .. } => State::DeletePending { not_before_ms },
+            Operation::Flush { offset, .. } => State::FlushPending {
+                offset,
+                not_before_ms,
+            },
+        };
+    }
+
+    /// Apply a correlated command completion. Only successful deletion
+    /// followed by successful invalidation of every line (base last)
+    /// makes the owner reclaimable. A timeout alone does not call this.
+    ///
+    /// # Errors
+    /// Rejects completions for other allocations, prior attempts or wrong
+    /// states without changing the owner or its retirement progress.
+    pub fn complete(&mut self, ticket: Ticket, outcome: Outcome, now_ms: u64) -> Result<(), Error> {
+        let State::InFlight {
+            ticket: expected, ..
+        } = self.state
+        else {
+            return Err(Error::WrongState);
+        };
+        if expected != ticket {
+            return Err(Error::WrongTicket);
+        }
+        if outcome != Outcome::Success {
+            self.retry(ticket.operation, now_ms);
+            return Ok(());
+        }
+        self.state = match ticket.operation {
+            Operation::Delete { .. } => State::FlushPending {
+                offset: self.allocation.highest_line(),
+                not_before_ms: now_ms.saturating_add(DELETE_SETTLE_MS),
+            },
+            Operation::Flush { offset: 0, .. } => State::Reclaimable,
+            Operation::Flush { offset, .. } => State::FlushPending {
+                offset: offset - CACHE_LINE_BYTES,
+                not_before_ms: now_ms,
+            },
+        };
+        Ok(())
+    }
+
+    /// Transfer the mapped allocation to software only after retirement.
+    ///
+    /// # Errors
+    /// Returns the original queue while the device may still own it.
+    pub fn reclaim(self) -> Result<T, Self> {
+        if self.state == State::Reclaimable {
+            Ok(ManuallyDrop::into_inner(self.owner))
+        } else {
+            Err(self)
+        }
+    }
+
+    /// Reclaim after actual device quiescence, including a stopped DMA
+    /// engine and drained/discarded old status ring. The kernel lifecycle
+    /// adapter must establish this fact; a timeout or changed generation
+    /// alone is not proof.
+    ///
+    /// # Errors
+    /// Returns the owner unchanged if the quiesced boot does not match.
+    pub fn reclaim_quiesced(self, boot: BootIdentity) -> Result<T, Self> {
+        if boot == self.allocation.id.boot {
+            Ok(ManuallyDrop::into_inner(self.owner))
+        } else {
+            Err(self)
+        }
+    }
+}
