@@ -7,5 +7,8 @@
 
 pub mod htc;
 pub mod htt;
+pub mod reo;
+pub mod reo_wire;
+pub mod srng;
 pub mod transport;
 pub mod wmi;

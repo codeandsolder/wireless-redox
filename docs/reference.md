@@ -152,3 +152,56 @@ to a link peer with optional hardware identity; MLD identity is a distinct
 type, not a magic validity bit. Unknown events remain borrowed and no peer
 lifetime state is mutated during parsing. The oracle does not exercise
 actual firmware or descriptor publication.
+
+
+## SRNG and REO retirement
+
+`scripts/srng-reo-parity.sh ARCHIVE SCRATCH_DIR CARGO_TARGET_DIR COMPILER [ARGS...]`
+compiles original source/destination cursor helpers from hal.c and REO
+command constructors from wifi7/hal_rx.c and the original TLV64 header
+encoder. The ring trace compares 137,216 steps (67 ring sizes, 16 word
+strides, 128 steps), source free counts, destination availability, next
+slot and new head/tail. The command oracle compares 524,288 fixed-size
+entries, all 256 Wave 7 command numbers, all 256 high DMA address bytes
+and eight statistics/delete/flush flag combinations. The harness selects
+the delete and flush flags from Wave 7 patches 746 and 748; it is not an
+oracle for the entire patched driver lifetime.
+
+Native source cursors separate staged, published, consumed and reclaimed
+positions. Destination cursors separate the observed device head,
+processed tail and published tail. Both reserve one empty slot, reject
+misaligned/out-of-range pointers and reject impossible modular progress.
+The host-side fake backend does not model actual device memory ordering;
+the adapter must order remote observation before descriptor reads and
+descriptor writes/reads before publishing head/tail. LMAC uses shared
+memory and dma_wmb/dma_mb; UMAC uses ordered MMIO writes and appropriate
+barriers. A full invisible device wrap is indistinguishable by a modulo
+pointer; the hardware must obey the unused-slot ring contract.
+
+IPQ5332 and QCN6432 use hal_qcn9274_ops (Wave 7 patch 733). Both have
+48-byte REO command and 112-byte status ring strides. The command number
+is fixed to slot+1; the status table reserves the slot even when hardware
+has consumed the descriptor. A wrong kind or boot, unknown number or
+status before publication cannot remove the pending owner. The wire
+format does not distinguish same-kind duplicate statuses after reuse:
+the hardware contract is one response per command, and reset must
+quiesce/discard the old status ring before reuse.
+
+Queue owners are retained by a unique allocation identity with boot and
+serial, independently of peer/TID or a recycled DMA address. The lookup
+adapter compares identity before clearing and orders the DMA update.
+Deletion preserves the existing VLD-update-and-set workaround and
+settles for 1,000 ms, then flushes every 128-byte line descending, base
+last; only the base forwards pending MPDUs and enables the QoS 1K flag.
+A successful uniform status with a cache-controller error is failure.
+Failed submissions/status retry after 100 ms. Missing statuses retain
+the allocation and pending number until actual recovery. The explicit
+quiesced reclaim operation requires an externally established device
+quiescence proof; no timer or generation alone supplies that proof.
+Dropping an unreclaimed queue deliberately retains its resource rather
+than implicitly unmapping device-visible memory.
+
+Fake-device tests exercise actual descriptor staging, status decoding
+and matching, retries, allocation identity, and delayed/mismatched
+statuses. Ring and REO wire definitions preserve original Clear BSD
+notices; the new ownership logic is GPL-2.0-only.

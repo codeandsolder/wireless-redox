@@ -22,6 +22,18 @@ be reusable from host tests and Kbuild without Cargo in the target kernel.
 * Explicit DMA ownership, direction, mapping extent, owning device and barriers;
   no reclamation until confirmed hardware quiescence. Publish descriptors only
   once their cookie/packet/credit ownership is recorded.
+* Distinguish source-ring descriptor consumption from packet or REO status
+  completion. Keep pending status slots until the matching command number
+  and tag arrive; one status per firmware command and reset-time drain are
+  required because the wire number contains no generation.
+* REO queue allocation identity includes boot and monotonic allocation
+  serial; delayed retirement must not clear a replacement lookup. Confirm
+  deletion, then every 128-byte cache-line invalidation descending, base
+  last; missing status requires recovery, not reclamation.
+* The kernel ring adapter supplies single-copy remote reads, DMA acquire
+  and ordered MMIO/shared-memory doorbells. Stage operations must not
+  independently publish the ring; queue and command owner state must be
+  installed before publication.
 * Preserve mac80211 scheduling and AQL credit lifetime through station/link removal.
 * Native Rust state and references for station/link/MLD objects, not shared C
   struct layouts; callback contexts determine allowed allocation and locks.
