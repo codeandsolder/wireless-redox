@@ -37,7 +37,9 @@ impl From<ElementError> for Error {
     }
 }
 
-/// Keep the exact transmitted IE stream alongside its interpreted fixed
+/// An observed BSS frame and its exact transmitted IE stream.
+///
+/// Keep the transmitted IE stream alongside its interpreted fixed
 /// fields. The BSS cache may later derive nontransmitted/MLO profiles
 /// from the retained elements; this is only the actual observed frame.
 #[derive(Clone, Copy, Debug)]
