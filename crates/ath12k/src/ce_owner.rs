@@ -9,7 +9,8 @@
 use core::{mem::ManuallyDrop, num::NonZeroU16};
 
 use crate::{
-    ce_profile::HostPipe,
+    ce_hw::{InitializedRx, InitializedTx},
+    ce_profile,
     ce_wire::{self, Window},
     srng::{self, Destination, DestinationIo, Geometry, Slot, Source, SourceIo},
     transport::BootIdentity,
@@ -87,6 +88,8 @@ impl<T> OwnerSlot<T> {
 /// altering the fourth word. Failure must not publish the descriptor.
 pub trait TxIo: SourceIo {
     type Error;
+    /// # Errors
+    /// A failed descriptor write must leave the slot unpublished.
     fn write_source(
         &mut self,
         slot: Slot,
@@ -97,6 +100,8 @@ pub trait TxIo: SourceIo {
 /// Host-produced receive-buffer ring backend.
 pub trait RxIo: SourceIo {
     type Error;
+    /// # Errors
+    /// A failed descriptor write must leave the slot unpublished.
     fn write_destination(&mut self, slot: Slot, descriptor: &[u8; 8]) -> Result<(), Self::Error>;
 }
 
@@ -104,6 +109,8 @@ pub trait RxIo: SourceIo {
 /// after acquire; clearing writes just that word before release.
 pub trait StatusIo: DestinationIo {
     type Error;
+    /// # Errors
+    /// A failed read must leave the status descriptor available for retry.
     fn read_status(&mut self, slot: Slot) -> Result<[u8; 16], Self::Error>;
     fn clear_length(&mut self, slot: Slot, flags: [u8; 4]);
 }
@@ -134,15 +141,12 @@ impl<'a, T, B: SourceIo> Posted<'a, T, B> {
         identity: Identity,
         io: B,
         slots: &'a mut [OwnerSlot<T>],
-        entries: u32,
-        stride: u32,
+        geometry: Geometry,
         max_bytes: u32,
     ) -> Result<Self, Error> {
         let max_bytes = NonZeroU16::new(u16::try_from(max_bytes).map_err(|_| Error::Geometry)?)
             .ok_or(Error::Geometry)?;
-        let entries = entries.checked_next_power_of_two().ok_or(Error::Geometry)?;
-        let geometry = Geometry::new(entries, stride)?;
-        if usize::try_from(entries).ok() != Some(slots.len())
+        if usize::try_from(geometry.entries()).ok() != Some(slots.len())
             || slots.iter().any(OwnerSlot::occupied)
         {
             return Err(Error::Geometry);
@@ -235,21 +239,20 @@ impl<'a, T, B: TxIo> Tx<'a, T, B> {
     /// Requires initialized source geometry and empty owner storage matching
     /// the host pipe's configured source count and maximum buffer size.
     pub fn new(
-        identity: Identity,
-        profile: HostPipe,
+        initialized: InitializedTx,
         io: B,
         slots: &'a mut [OwnerSlot<T>],
     ) -> Result<Self, Error> {
+        let profile = initialized.profile;
         Ok(Self {
             posted: Posted::new(
-                identity,
+                initialized.identity,
                 io,
                 slots,
-                profile.source_entries,
-                ce_wire::SOURCE_BYTES,
+                initialized.parameters().geometry,
                 profile.max_bytes,
             )?,
-            byte_swap: profile.flags & 2 != 0,
+            byte_swap: profile.flags & ce_profile::BYTE_SWAP != 0,
         })
     }
 
@@ -356,30 +359,21 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
     /// # Errors
     /// Requires matching destination/status geometry and empty storage.
     pub fn new(
-        identity: Identity,
-        profile: HostPipe,
+        initialized: InitializedRx,
         io: B,
         status_io: S,
         slots: &'a mut [OwnerSlot<T>],
     ) -> Result<Self, Error> {
-        let entries = profile
-            .destination_entries
-            .checked_next_power_of_two()
-            .ok_or(Error::Geometry)?;
-        if entries < 3 {
-            return Err(Error::Geometry);
-        }
-        let status_geometry = Geometry::new(entries, ce_wire::STATUS_BYTES)?;
+        let (destination, status) = initialized.parameters();
         Ok(Self {
             posted: Posted::new(
-                identity,
+                initialized.identity,
                 io,
                 slots,
-                entries,
-                ce_wire::DESTINATION_BYTES,
-                profile.max_bytes,
+                destination.geometry,
+                initialized.profile.max_bytes,
             )?,
-            status: Destination::new(status_geometry, status_io),
+            status: Destination::new(status.geometry, status_io),
         })
     }
 

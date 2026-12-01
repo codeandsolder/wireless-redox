@@ -8,6 +8,7 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
+    ce_hw, ce_profile,
     firmware_memory::{self, FixedLayout, Span},
     htc,
     qmi::{self, Datagram, FirmwareResult, MemoryGrant, MemoryRequest, MessageId},
@@ -17,7 +18,7 @@ use crate::{
     qmi_host::HostCapabilities,
     qmi_session::{self, Identity, Session, Ticket},
     qmi_target::{self, DeviceResponse, Image, TargetResponse},
-    qmi_wlan::{self, Configuration, Mode, OperatingMode},
+    qmi_wlan::{self, Mode, OperatingMode},
     transport,
 };
 
@@ -43,6 +44,7 @@ pub enum Phase {
     Ready,
     Configuration,
     Mode,
+    AwaitHif,
     Running,
     Stopped,
     Faulted,
@@ -90,7 +92,21 @@ pub struct Policy {
     pub memory: MemoryMode,
     pub auxiliary: bool,
     pub m3: M3Loader,
-    pub platform: Platform,
+    pub chip: ce_hw::Chip,
+}
+
+impl Policy {
+    #[must_use = "use the actual selected chip's platform requirements"]
+    pub const fn platform(self) -> Platform {
+        match self.chip {
+            ce_hw::Chip::Ipq5332 => Platform {
+                bar_size: None,
+                ini: false,
+                msi: false,
+            },
+            ce_hw::Chip::Qcn6432 => Platform::QCN6432,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,7 +128,7 @@ pub enum Error {
     WrongFile,
     WrongImage,
     WrongBar,
-    MissingConfiguration,
+    WrongHif,
     TransportStarted,
     Route(qmi_wlan::RouteError),
     Transport(transport::Error),
@@ -249,7 +265,7 @@ pub struct Boot<'a> {
     pending: Option<Pending>,
     transfer: Option<Transfer<'a>>,
     calibration_rejection: Option<FirmwareResult>,
-    configuration: Option<Configuration<'a>>,
+    hif: Option<ce_hw::Ready>,
     transport_started: bool,
 }
 
@@ -268,7 +284,7 @@ impl<'a> Boot<'a> {
             pending: None,
             transfer: None,
             calibration_rejection: None,
-            configuration: None,
+            hif: None,
             transport_started: false,
         }
     }
@@ -443,7 +459,7 @@ impl<'a> Boot<'a> {
             Ready::Memory => (Phase::AwaitMemoryReady, Phase::Target),
             Ready::Firmware => (
                 Phase::AwaitFirmwareReady,
-                if self.policy.platform.msi {
+                if self.policy.platform().msi {
                     Phase::AwaitMsi
                 } else {
                     Phase::Ready
@@ -637,20 +653,14 @@ impl<'a> Boot<'a> {
         })
     }
 
-    /// Advertise the actual initialized CE geometry supplied by the adapter.
+    /// Advertise the selected chip's firmware CE and service configuration.
     ///
     /// # Errors
-    /// Requires acknowledged logging setup and valid configuration lengths.
-    pub fn prepare_configuration(
-        &mut self,
-        config: Configuration<'a>,
-        out: &mut [u8],
-    ) -> Result<(Ticket, usize), Error> {
-        let reserved = self.reserve(Phase::Configuration, MessageId::WLAN_CONFIG, false, |id| {
-            config.encode(id, out)
-        })?;
-        self.configuration = Some(config);
-        Ok(reserved)
+    /// Requires acknowledged logging setup and sufficient output.
+    pub fn prepare_configuration(&mut self, out: &mut [u8]) -> Result<(Ticket, usize), Error> {
+        self.reserve(Phase::Configuration, MessageId::WLAN_CONFIG, false, |id| {
+            ce_profile::WLAN.encode(id, out)
+        })
     }
 
     /// # Errors
@@ -665,13 +675,34 @@ impl<'a> Boot<'a> {
         })
     }
 
+    /// Confirm actual device-wide CE/HIF initialization after WLAN mode-on.
+    ///
+    /// # Errors
+    /// Rejects stale service/boot identity, mismatched WLAN configuration,
+    /// wrong hardware profile and any phase before mode acknowledgment.
+    pub fn confirm_hif(&mut self, origin: Identity, ready: ce_hw::Ready) -> Result<(), Error> {
+        self.require(Phase::AwaitHif)?;
+        if self.session.identity() != origin {
+            return Err(Error::Session(qmi_session::Error::WrongService));
+        }
+        if self.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        if ready.boot != origin.boot || ready.chip() != self.policy.chip {
+            return Err(Error::WrongHif);
+        }
+        self.hif = Some(ready);
+        self.phase = Phase::Running;
+        Ok(())
+    }
+
     /// Current runtime identity, only while the acknowledged WLAN mode is on.
     ///
     /// This authorizes starting HTC, not releasing any DMA mapping. The
     /// controller remains the sole owner of the existing QMI command lane.
     #[must_use = "bind runtime startup to the acknowledged service identity"]
     pub const fn running_identity(&self) -> Option<Identity> {
-        if matches!(self.phase, Phase::Running) && self.pending.is_none() {
+        if matches!(self.phase, Phase::Running) && self.pending.is_none() && self.hif.is_some() {
             Some(self.session.identity())
         } else {
             None
@@ -694,8 +725,7 @@ impl<'a> Boot<'a> {
         {
             return Err(Error::Session(qmi_session::Error::WrongService));
         }
-        let config = self.configuration.ok_or(Error::MissingConfiguration)?;
-        config
+        ce_profile::WLAN
             .route(service)
             .and_then(qmi_wlan::Route::paired)
             .map_err(Error::Route)
@@ -727,7 +757,10 @@ impl<'a> Boot<'a> {
     /// Requires acknowledged startup and an idle lane. An acknowledged OFF
     /// or service removal is not proof of DMA quiescence.
     pub fn prepare_stop(&mut self, out: &mut [u8]) -> Result<(Ticket, usize), Error> {
-        self.reserve(Phase::Running, MessageId::WLAN_MODE, false, |id| {
+        if !matches!(self.phase, Phase::AwaitHif | Phase::Running) {
+            return Err(Error::WrongPhase(self.phase));
+        }
+        self.reserve(self.phase, MessageId::WLAN_MODE, false, |id| {
             Mode::Off.encode(id, out)
         })
     }
@@ -751,9 +784,6 @@ impl<'a> Boot<'a> {
         } else {
             self.session.cancel_prepared(ticket)?;
             self.pending = None;
-            if self.phase == Phase::Configuration {
-                self.configuration = None;
-            }
         }
         Ok(())
     }
@@ -820,7 +850,7 @@ impl<'a> Boot<'a> {
             return Err(Error::Rejected(result));
         }
         self.phase = match self.phase {
-            Phase::Group if self.policy.platform.ini => Phase::Ini,
+            Phase::Group if self.policy.platform().ini => Phase::Ini,
             Phase::Group => Phase::AwaitMemory,
             Phase::MemoryRequested if pending.split_retry => Phase::AwaitMemory,
             Phase::MemoryRequested => Phase::AwaitMemoryReady,
@@ -828,8 +858,8 @@ impl<'a> Boot<'a> {
             Phase::M3 | Phase::Auxiliary => Phase::AwaitFirmwareReady,
             Phase::Ready => Phase::Configuration,
             Phase::Configuration => Phase::Mode,
-            Phase::Mode => Phase::Running,
-            Phase::Running => Phase::Stopped,
+            Phase::Mode => Phase::AwaitHif,
+            Phase::AwaitHif | Phase::Running => Phase::Stopped,
             phase => return Err(Error::WrongPhase(phase)),
         };
         Ok(())
@@ -874,7 +904,7 @@ impl<'a> Boot<'a> {
                     board_id: i32::from_le_bytes(response.resolved_board_id().to_le_bytes()),
                     eeprom: response.reads_eeprom(),
                 });
-                self.phase = if self.policy.platform.bar_size.is_some() {
+                self.phase = if self.policy.platform().bar_size.is_some() {
                     Phase::DeviceInfo
                 } else {
                     Phase::Regdb
@@ -890,7 +920,7 @@ impl<'a> Boot<'a> {
                     self.phase = Phase::Faulted;
                     return Err(Error::Rejected(response.result));
                 }
-                let expected = self.policy.platform.bar_size.ok_or(Error::WrongBar)?;
+                let expected = self.policy.platform().bar_size.ok_or(Error::WrongBar)?;
                 let Ok(bar) = response.bar(expected) else {
                     self.phase = Phase::Faulted;
                     return Err(Error::WrongBar);

@@ -2,9 +2,9 @@
 use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 use std::fmt::Debug;
 use wireless_ath12k::{
+    ce_hw::{self, Chip},
     firmware_boot::{
-        Boot, Calibration, Error, Grants, HostSettings, M3Loader, MemoryMode, Phase, Platform,
-        Policy,
+        Boot, Calibration, Error, Grants, HostSettings, M3Loader, MemoryMode, Phase, Policy,
     },
     firmware_memory::{Bus, FixedLayout, Reservation, Reservations, Span},
     qmi::{Datagram, FirmwareResult, Header, Kind, MemoryGrant, MemoryType, MessageId},
@@ -36,11 +36,7 @@ const POLICY: Policy = Policy {
     memory: MemoryMode::Dynamic,
     auxiliary: true,
     m3: M3Loader::Remoteproc,
-    platform: Platform {
-        bar_size: None,
-        ini: false,
-        msi: false,
-    },
+    chip: Chip::Ipq5332,
 };
 const HOST: HostSettings<'static> = HostSettings {
     memory_mode: 2,
@@ -133,7 +129,7 @@ fn discover(policy: Policy) -> Result<Boot<'static>, String> {
     check(boot.response(ORIGIN, reply(ticket, GOOD)))?;
     assert_eq!(
         boot.phase(),
-        if policy.platform.ini {
+        if policy.platform().ini {
             Phase::Ini
         } else {
             Phase::AwaitMemory
@@ -364,7 +360,7 @@ fn required_calibration_and_uncertain_publication_are_terminal() -> Result<(), S
 #[test]
 fn qcn6432_hybrid_boot_requires_ini_bar_mapping_and_msi() -> Result<(), String> {
     let policy = Policy {
-        platform: Platform::QCN6432,
+        chip: Chip::Qcn6432,
         calibration: Calibration::None,
         auxiliary: false,
         ..POLICY
@@ -464,7 +460,7 @@ fn runtime_ready() -> Result<Boot<'static>, String> {
 #[test]
 fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
     use wireless_ath12k::{
-        ce_profile, htc,
+        htc,
         qmi_wlan::{MAX_CONFIG_DATAGRAM, OperatingMode},
     };
     let mut boot = runtime_ready()?;
@@ -486,9 +482,9 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
     );
     let (logging, _) = check(boot.prepare_logging(true, &mut out))?;
     accept(&mut boot, logging, GOOD)?;
-    let (config, _) = check(boot.prepare_configuration(ce_profile::WLAN, &mut out))?;
+    let (config, _) = check(boot.prepare_configuration(&mut out))?;
     check(boot.cancel(config))?;
-    let (config, _) = check(boot.prepare_configuration(ce_profile::WLAN, &mut out))?;
+    let (config, _) = check(boot.prepare_configuration(&mut out))?;
     assert!(config.header().transaction > logging.header().transaction);
     accept(&mut boot, config, GOOD)?;
     let (start, _) = check(boot.prepare_start(OperatingMode::Normal, &mut out))?;
@@ -499,6 +495,25 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
         Err(Error::Session(qmi_session::Error::WrongTransaction))
     );
     check(boot.response(ORIGIN, reply(start, GOOD)))?;
+    assert_eq!(boot.phase(), Phase::AwaitHif);
+    assert_eq!(boot.running_identity(), None);
+    assert!(matches!(
+        boot.start_transport(ORIGIN, ready, 1),
+        Err(Error::WrongPhase(Phase::AwaitHif))
+    ));
+    let wrong_boot = BootIdentity {
+        generation: ORIGIN.boot.generation.saturating_add(1),
+        ..ORIGIN.boot
+    };
+    assert_eq!(
+        boot.confirm_hif(ORIGIN, hif_ready(wrong_boot, Chip::Ipq5332)?),
+        Err(Error::WrongHif)
+    );
+    assert_eq!(
+        boot.confirm_hif(ORIGIN, hif_ready(ORIGIN.boot, Chip::Qcn6432)?),
+        Err(Error::WrongHif)
+    );
+    check(boot.confirm_hif(ORIGIN, hif_ready(ORIGIN.boot, Chip::Ipq5332)?))?;
     assert_eq!(boot.running_identity(), Some(ORIGIN));
     assert_eq!(
         check(boot.service_pipes(ORIGIN, htc::Service::HTT))?,
@@ -535,15 +550,12 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
 
 #[test]
 fn wlan_rejection_and_uncertain_mode_publication_never_authorize_runtime() -> Result<(), String> {
-    use wireless_ath12k::{
-        ce_profile,
-        qmi_wlan::{MAX_CONFIG_DATAGRAM, OperatingMode},
-    };
+    use wireless_ath12k::qmi_wlan::{MAX_CONFIG_DATAGRAM, OperatingMode};
     let mut boot = runtime_ready()?;
     let mut out = [0; MAX_CONFIG_DATAGRAM];
     let (logging, _) = check(boot.prepare_logging(true, &mut out))?;
     accept(&mut boot, logging, GOOD)?;
-    let (config, _) = check(boot.prepare_configuration(ce_profile::WLAN, &mut out))?;
+    let (config, _) = check(boot.prepare_configuration(&mut out))?;
     check(boot.publish(config))?;
     assert_eq!(
         boot.response(ORIGIN, reply(config, DENIED)),
@@ -558,7 +570,7 @@ fn wlan_rejection_and_uncertain_mode_publication_never_authorize_runtime() -> Re
     let mut boot = runtime_ready()?;
     let (logging, _) = check(boot.prepare_logging(true, &mut out))?;
     accept(&mut boot, logging, GOOD)?;
-    let (config, _) = check(boot.prepare_configuration(ce_profile::WLAN, &mut out))?;
+    let (config, _) = check(boot.prepare_configuration(&mut out))?;
     accept(&mut boot, config, GOOD)?;
     let (start, _) = check(boot.prepare_start(OperatingMode::Normal, &mut out))?;
     check(boot.publish(start))?;
@@ -566,4 +578,32 @@ fn wlan_rejection_and_uncertain_mode_publication_never_authorize_runtime() -> Re
     assert_eq!(boot.phase(), Phase::Faulted);
     assert_eq!(boot.running_identity(), None);
     Ok(())
+}
+
+#[path = "support/ce_fixture.rs"]
+mod ce_fixture;
+
+#[derive(Debug)]
+struct MockRegisters;
+
+impl wireless_ath12k::srng_hw::Io for MockRegisters {
+    fn write32(&mut self, _: wireless_ath12k::srng_hw::Register, _: u32) {}
+    fn read32(&mut self, _: wireless_ath12k::srng_hw::Register) -> u32 {
+        0
+    }
+    fn zero_dma(&mut self, _: wireless_ath12k::srng_hw::DmaRegion) {}
+    fn publish_dma(&mut self) {}
+}
+
+fn hif_ready(boot: BootIdentity, chip: Chip) -> Result<ce_hw::Ready, String> {
+    let setup = check(ce_fixture::device_setup(boot, chip))?;
+    let mut slots = core::array::from_fn(|_| None);
+    let mut device =
+        check(check(ce_hw::DevicePlan::new(&setup))?.initialize(&mut MockRegisters, &mut slots))?;
+    // This synthetic adapter has no DMA or IRQs, so taking the witnesses
+    // models its successful owner construction and HIF start.
+    for pipe in 0..ce_hw::PIPE_COUNT {
+        let _ = check(device.take(check(u8::try_from(pipe))?))?;
+    }
+    check(device.confirm_hif_started())
 }

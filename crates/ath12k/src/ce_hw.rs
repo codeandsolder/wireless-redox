@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+// Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+// CE initialization from ath12k/ce.c, wifi7/hal_qcn9274.c and Wave 7 patch 701.
+//! Copy-engine register geometry and platform-specific interrupt setup.
+
+use crate::{
+    ce_owner::Identity,
+    ce_profile::{self, HostPipe},
+    ce_wire,
+    srng::{self, Geometry},
+    srng_hw::{
+        self, Direction, DmaRegion, Interrupt, Io, Msi, Parameters, Register, Registers, Space,
+    },
+    transport::BootIdentity,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Chip {
+    Ipq5332,
+    Qcn6432,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Source,
+    Destination,
+    Status,
+}
+
+impl Kind {
+    #[must_use = "use the exact descriptor stride for this CE ring"]
+    pub const fn descriptor_bytes(self) -> u32 {
+        match self {
+            Self::Source => ce_wire::SOURCE_BYTES,
+            Self::Destination => ce_wire::DESTINATION_BYTES,
+            Self::Status => ce_wire::STATUS_BYTES,
+        }
+    }
+
+    const fn ring_id(self, pipe: u8) -> u8 {
+        match self {
+            Self::Source => 64 + pipe,
+            Self::Destination => 81 + pipe,
+            Self::Status => 100 + pipe,
+        }
+    }
+
+    const fn direction(self) -> Direction {
+        match self {
+            Self::Source | Self::Destination => Direction::Source,
+            Self::Status => Direction::Destination,
+        }
+    }
+
+    const fn entries(self, profile: HostPipe) -> u32 {
+        match self {
+            Self::Source => profile.source_entries,
+            Self::Destination | Self::Status => profile.destination_entries,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Pipe,
+    Geometry,
+    Interrupt,
+    Profile,
+    Incomplete,
+    OccupiedOutput,
+    Ring(srng::Error),
+    Hardware(srng_hw::Error),
+}
+
+impl From<srng::Error> for Error {
+    fn from(error: srng::Error) -> Self {
+        Self::Ring(error)
+    }
+}
+impl From<srng_hw::Error> for Error {
+    fn from(error: srng_hw::Error) -> Self {
+        Self::Hardware(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RingSetup {
+    chip: Chip,
+    identity: Identity,
+    kind: Kind,
+    profile: HostPipe,
+    ring: DmaRegion,
+    /// Entire coherent read-pointer table; select the actual ring-ID word.
+    read_pointers: DmaRegion,
+    /// QCN6432 uses the actual GIC MSI message assigned to this CE.
+    /// IPQ5332 uses its direct IRQs, and disabled CE interrupts have no MSI.
+    msi: Option<Msi>,
+}
+
+/// Register and allocation identity retained for one initialized ring.
+#[derive(Debug)]
+struct InitializedRing {
+    parameters: Parameters,
+}
+
+/// A single-use source-ring witness.
+#[derive(Debug)]
+pub struct InitializedTx {
+    pub(crate) identity: Identity,
+    pub(crate) profile: HostPipe,
+    ring: InitializedRing,
+}
+
+impl InitializedTx {
+    #[must_use = "bind the source backend to the actual initialized DMA geometry"]
+    pub const fn parameters(&self) -> Parameters {
+        self.ring.parameters
+    }
+}
+
+/// A paired receive-buffer/status witness.
+#[derive(Debug)]
+pub struct InitializedRx {
+    pub(crate) identity: Identity,
+    pub(crate) profile: HostPipe,
+    destination: InitializedRing,
+    status: InitializedRing,
+}
+
+impl InitializedRx {
+    #[must_use = "bind the receive backend to the exact initialized ring pair"]
+    pub const fn parameters(&self) -> (Parameters, Parameters) {
+        (self.destination.parameters, self.status.parameters)
+    }
+}
+
+#[derive(Debug)]
+pub struct Initialized {
+    pub tx: Option<InitializedTx>,
+    pub rx: Option<InitializedRx>,
+}
+
+#[derive(Debug)]
+struct RingPlan {
+    setup: RingSetup,
+    program: srng_hw::Plan,
+    destination_control: Option<Register>,
+}
+
+fn interrupt(setup: RingSetup, geometry: Geometry) -> Result<Interrupt, Error> {
+    let enabled = setup.profile.flags & ce_profile::DISABLE_INTERRUPT == 0;
+    if setup.msi.is_some() != (enabled && setup.chip == Chip::Qcn6432) {
+        return Err(Error::Interrupt);
+    }
+    if !enabled {
+        return Ok(Interrupt::default());
+    }
+    let mut interrupt = Interrupt {
+        msi: setup.msi,
+        ..Interrupt::default()
+    };
+    match setup.kind {
+        Kind::Source => interrupt.batch_entries = 1,
+        Kind::Destination => {
+            interrupt.timer_us = 1024;
+            interrupt.low_entries = geometry.entries().checked_sub(3).ok_or(Error::Geometry)?;
+        }
+        Kind::Status => {
+            interrupt.batch_entries = 1;
+            interrupt.timer_us = 4096;
+        }
+    }
+    Ok(interrupt)
+}
+
+impl RingPlan {
+    /// Derive the register and interrupt setup from the actual CE profile.
+    ///
+    /// # Errors
+    /// Rejects nonexistent rings, invalid address/size/interrupt fields,
+    /// and incoherent DMA regions before any MMIO access.
+    fn new(setup: RingSetup) -> Result<Self, Error> {
+        let pipe = setup.identity.pipe;
+        if usize::from(pipe) >= ce_profile::HOST.len() {
+            return Err(Error::Pipe);
+        }
+        let entries = setup
+            .kind
+            .entries(setup.profile)
+            .checked_next_power_of_two()
+            .ok_or(Error::Geometry)?;
+        let geometry = Geometry::new(entries, setup.kind.descriptor_bytes())?;
+        if geometry.words() > 0xffff
+            || setup.profile.max_bytes == 0
+            || setup.profile.max_bytes > 0xffff
+            || (setup.kind != Kind::Source && entries < 3)
+        {
+            return Err(Error::Geometry);
+        }
+        let (space, base) = match setup.chip {
+            Chip::Ipq5332 => (Space::CopyEngine, 0),
+            Chip::Qcn6432 => (Space::Device, 0x01b8_0000),
+        };
+        let engine = base + u32::from(pipe) * 0x2000;
+        let (base, head) = match setup.kind {
+            Kind::Source => (engine, engine + 0x400),
+            Kind::Destination => (engine + 0x1000, engine + 0x1400),
+            Kind::Status => (engine + 0x1058, engine + 0x1408),
+        };
+        let ring_id = setup.kind.ring_id(pipe);
+        let remote = setup.read_pointers.slice(u32::from(ring_id) * 4, 4)?;
+        let parameters = Parameters {
+            registers: Registers::new(space, base, head)?,
+            direction: setup.kind.direction(),
+            ring_id,
+            geometry,
+            ring: setup.ring,
+            remote,
+            interrupt: interrupt(setup, geometry)?,
+        };
+        if setup.ring.overlaps(setup.read_pointers) {
+            return Err(Error::Hardware(srng_hw::Error::Overlap));
+        }
+        let program = srng_hw::Plan::new(parameters)?;
+        let destination_control = (setup.kind == Kind::Destination).then_some(Register {
+            space,
+            offset: engine + 0x10b0,
+        });
+        Ok(Self {
+            setup,
+            program,
+            destination_control,
+        })
+    }
+
+    fn initialize(self, io: &mut impl Io) -> InitializedRing {
+        let parameters = self.program.parameters();
+        self.program.initialize(io);
+        if let Some(register) = self.destination_control {
+            let old = io.read32(register);
+            io.write32(register, (old & !0xffff) | self.setup.profile.max_bytes);
+        }
+        InitializedRing { parameters }
+    }
+}
+
+/// Coherent allocations for exactly the rings present on the host pipe.
+/// Receive rings are created and validated as a pair.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Memory {
+    pub source: Option<DmaRegion>,
+    pub destination: Option<DmaRegion>,
+    pub status: Option<DmaRegion>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Setup {
+    pub chip: Chip,
+    pub identity: Identity,
+    pub profile: HostPipe,
+    pub memory: Memory,
+    pub read_pointers: DmaRegion,
+    pub msi: Option<Msi>,
+}
+
+/// Validate the complete pipe before the first register write. The
+/// platform owns resource acquisition and reset; this plan is single-use.
+#[derive(Debug)]
+pub struct Plan {
+    identity: Identity,
+    profile: HostPipe,
+    tx: Option<RingPlan>,
+    rx: Option<(RingPlan, RingPlan)>,
+}
+
+impl Plan {
+    /// # Errors
+    /// Requires every configured ring's allocation, disjoint mapped
+    /// extents and the correct IRQ delivery policy for this chip.
+    pub fn new(setup: Setup) -> Result<Self, Error> {
+        let expected = ce_profile::HOST
+            .get(usize::from(setup.identity.pipe))
+            .ok_or(Error::Pipe)?;
+        if setup.profile.max_bytes != expected.max_bytes
+            || setup.profile.flags != expected.flags
+            || setup.profile.receive != expected.receive
+            || (setup.profile.source_entries != 0) != (expected.source_entries != 0)
+            || (setup.profile.destination_entries != 0) != (expected.destination_entries != 0)
+        {
+            return Err(Error::Profile);
+        }
+        let Memory {
+            source,
+            destination,
+            status,
+        } = setup.memory;
+        if source.is_some() != (setup.profile.source_entries != 0)
+            || destination.is_some() != (setup.profile.destination_entries != 0)
+            || status.is_some() != destination.is_some()
+            || (source.is_none() && destination.is_none() && setup.msi.is_some())
+        {
+            return Err(Error::Geometry);
+        }
+        for (first, second) in [
+            (source, destination),
+            (source, status),
+            (destination, status),
+        ] {
+            if let (Some(first), Some(second)) = (first, second)
+                && first.overlaps(second)
+            {
+                return Err(Error::Hardware(srng_hw::Error::Overlap));
+            }
+        }
+        let ring = |kind, ring| {
+            RingPlan::new(RingSetup {
+                chip: setup.chip,
+                identity: setup.identity,
+                kind,
+                profile: setup.profile,
+                ring,
+                read_pointers: setup.read_pointers,
+                msi: setup.msi,
+            })
+        };
+        let tx = source
+            .map(|source| ring(Kind::Source, source))
+            .transpose()?;
+        let rx = destination
+            .zip(status)
+            .map(|(destination, status)| {
+                Ok::<_, Error>((
+                    ring(Kind::Destination, destination)?,
+                    ring(Kind::Status, status)?,
+                ))
+            })
+            .transpose()?;
+        Ok(Self {
+            identity: setup.identity,
+            profile: setup.profile,
+            tx,
+            rx,
+        })
+    }
+
+    /// Initialize all allocated rings and issue their ownership witnesses.
+    /// Requires actual device reset/quiescence and the adapter's exclusive
+    /// mapping of every resource. No descriptor is published by this step.
+    #[must_use = "consume the initialized ring witnesses exactly once"]
+    pub fn initialize(self, io: &mut impl Io) -> Initialized {
+        let tx = self.tx.map(|plan| InitializedTx {
+            identity: self.identity,
+            profile: self.profile,
+            ring: plan.initialize(io),
+        });
+        let rx = self.rx.map(|(destination, status)| InitializedRx {
+            identity: self.identity,
+            profile: self.profile,
+            destination: destination.initialize(io),
+            status: status.initialize(io),
+        });
+        Initialized { tx, rx }
+    }
+}
+
+pub const PIPE_COUNT: usize = ce_profile::HOST.len();
+
+impl Memory {
+    const fn regions(self) -> [Option<DmaRegion>; 3] {
+        [self.source, self.destination, self.status]
+    }
+}
+
+/// All CE resources for one device. The default profile's ring counts
+/// may be tuned, but the firmware-visible direction, buffer size, IRQ
+/// policy and callback type must agree with the selected hardware.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceSetup {
+    pub chip: Chip,
+    pub boot: BootIdentity,
+    pub profiles: [HostPipe; PIPE_COUNT],
+    pub memory: [Memory; PIPE_COUNT],
+    pub read_pointers: DmaRegion,
+    pub msi: [Option<Msi>; PIPE_COUNT],
+}
+
+#[derive(Debug)]
+pub struct DevicePlan<'a> {
+    setup: &'a DeviceSetup,
+}
+
+impl DeviceSetup {
+    fn plan_at(&self, index: usize) -> Result<Plan, Error> {
+        let identity = Identity {
+            boot: self.boot,
+            pipe: u8::try_from(index).map_err(|_| Error::Pipe)?,
+        };
+        Plan::new(Setup {
+            chip: self.chip,
+            identity,
+            profile: self.profiles[index],
+            memory: self.memory[index],
+            read_pointers: self.read_pointers,
+            msi: self.msi[index],
+        })
+    }
+}
+
+impl<'a> DevicePlan<'a> {
+    /// Preflight every ring of every active pipe before touching any register.
+    /// The immutable setup is borrowed; no large array of temporary register
+    /// plans is placed on the kernel stack.
+    ///
+    /// # Errors
+    /// Rejects inconsistent profiles, invalid geometry, missing resources,
+    /// overlapping allocations (including cross-pipe aliasing), or wrong MSI.
+    pub fn new(setup: &'a DeviceSetup) -> Result<Self, Error> {
+        for (index, memory) in setup.memory.iter().enumerate() {
+            for region in memory.regions().into_iter().flatten() {
+                if setup.memory[..index]
+                    .iter()
+                    .flat_map(|previous| previous.regions())
+                    .flatten()
+                    .any(|previous| previous.overlaps(region))
+                {
+                    return Err(Error::Hardware(srng_hw::Error::Overlap));
+                }
+            }
+            setup.plan_at(index)?;
+        }
+        Ok(Self { setup })
+    }
+
+    /// Initialize every active CE ring from a completely validated plan.
+    /// Requires fresh hardware and exclusive mapped resources.
+    ///
+    /// # Errors
+    /// Rejects occupied output before touching hardware. The immutable
+    /// setup is re-evaluated one pipe at a time, keeping stack use bounded.
+    pub fn initialize<'out>(
+        self,
+        io: &mut impl Io,
+        output: &'out mut [Option<Initialized>; PIPE_COUNT],
+    ) -> Result<Device<'out>, Error> {
+        if output.iter().any(Option::is_some) {
+            return Err(Error::OccupiedOutput);
+        }
+        for (index, slot) in output.iter_mut().enumerate() {
+            let plan = self.setup.plan_at(index)?;
+            if plan.tx.is_some() || plan.rx.is_some() {
+                *slot = Some(plan.initialize(io));
+            }
+        }
+        Ok(Device {
+            boot: self.setup.boot,
+            chip: self.setup.chip,
+            pipes: output,
+            sealed: false,
+        })
+    }
+}
+
+/// Initialized ring witnesses waiting for their corresponding pipe owners.
+#[derive(Debug)]
+pub struct Device<'a> {
+    boot: BootIdentity,
+    chip: Chip,
+    pipes: &'a mut [Option<Initialized>; PIPE_COUNT],
+    sealed: bool,
+}
+
+impl Device<'_> {
+    /// Transfer an initialized pipe to its sole software owner.
+    ///
+    /// # Errors
+    /// Rejects an out-of-range pipe number. An absent/already transferred
+    /// pipe returns no witness.
+    pub fn take(&mut self, pipe: u8) -> Result<Option<Initialized>, Error> {
+        Ok(self
+            .pipes
+            .get_mut(usize::from(pipe))
+            .ok_or(Error::Pipe)?
+            .take())
+    }
+
+    /// Seal HIF readiness after transferring all active ring witnesses,
+    /// constructing their owners, posting RX buffers and starting the bus
+    /// interrupt path. Those external operations must actually have
+    /// succeeded; taking witnesses alone does not establish hardware readiness.
+    ///
+    /// # Errors
+    /// Rejects an incomplete handoff or a second seal.
+    pub fn confirm_hif_started(&mut self) -> Result<Ready, Error> {
+        if self.sealed || self.pipes.iter().any(Option::is_some) {
+            return Err(Error::Incomplete);
+        }
+        self.sealed = true;
+        Ok(Ready {
+            boot: self.boot,
+            chip: self.chip,
+        })
+    }
+}
+
+/// Single-use device-wide HIF readiness witness for the current boot.
+#[derive(Debug)]
+pub struct Ready {
+    pub(crate) boot: BootIdentity,
+    pub(crate) chip: Chip,
+}
+
+impl Ready {
+    #[must_use = "identify the initialized hardware profile"]
+    pub const fn chip(&self) -> Chip {
+        self.chip
+    }
+}

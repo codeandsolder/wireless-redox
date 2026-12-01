@@ -6,6 +6,7 @@
 
 use crate::qmi_wlan::{Configuration, Direction, ServicePipe, TargetPipe};
 
+pub const BYTE_SWAP: u32 = 2;
 pub const DISABLE_INTERRUPT: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

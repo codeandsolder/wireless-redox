@@ -5,6 +5,7 @@
 //! publication and recovery. No Linux ABI or packet allocation here.
 #![no_std]
 
+pub mod ce_hw;
 pub mod ce_owner;
 pub mod ce_profile;
 pub mod ce_wire;
@@ -41,6 +42,7 @@ pub mod rx_route;
 pub mod rx_wire;
 pub mod scan;
 pub mod srng;
+pub mod srng_hw;
 pub mod tcl;
 pub mod transport;
 pub mod tso_admission;
