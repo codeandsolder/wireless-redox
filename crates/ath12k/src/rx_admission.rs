@@ -440,6 +440,8 @@ pub enum Admitted {
 /// # Errors
 /// Rejects missing or inconsistent MSDU boundaries, stale queued bindings,
 /// bad raw IVs, wrong keys and replay. No scratch entries survive failure.
+/// Address-policy-rejected hardware aggregate subframes leave their output
+/// slot vacant, just like rejected subframes in the software aggregate iterator.
 pub fn admit<'a, K: AsRef<[u8]>>(
     registry: &Registry<'_>,
     parts: &[Part<'a>],
@@ -478,7 +480,11 @@ fn admit_inner<'a, K: AsRef<[u8]>>(
         if current != part.binding || !same_mpdu(first, &current) {
             return Err(Error::ChangedBinding);
         }
-        let received = normalize_part(part, policy)?;
+        let received = match normalize_part(part, policy) {
+            Ok(received) => received,
+            Err(Error::Normalize(rx_decap::Error::InvalidSubframeAddress)) => continue,
+            Err(error) => return Err(error),
+        };
         if parts.len() > 1 && !received.header.aggregate {
             return Err(Error::InvalidBoundary);
         }

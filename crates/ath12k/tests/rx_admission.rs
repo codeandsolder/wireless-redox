@@ -587,3 +587,61 @@ fn multicast_destination_routing_does_not_select_the_wrong_key_scope() -> TestRe
         Ok(())
     })
 }
+
+#[test]
+fn rejected_aggregate_subframe_preserves_other_deliveries_and_replay_commit() -> TestResult {
+    with_registry(|registry, scope, _| {
+        let mut keys = Keys::new(scope, false);
+        install(&mut keys, Algorithm::Gcmp256)?;
+        let mut tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let good = ethernet(0, 0x0800);
+        let mut forged = ethernet(0, 0x0800);
+        forged[6..12].copy_from_slice(&B);
+        let first = part(
+            registry,
+            &tables,
+            0,
+            descriptor(0, 10, true, 2, forged.len(), 5, (true, false))?,
+            Span::linear(&forged),
+        )?;
+        let last = part(
+            registry,
+            &tables,
+            0,
+            descriptor(0, 10, true, 2, good.len(), 5, (false, true))?,
+            Span::linear(&good),
+        )?;
+        let mut output = [None; 2];
+        let admitted = check(rx_admission::admit(
+            registry,
+            &[first, last],
+            &mut tables,
+            POLICY,
+            &mut Verify,
+            &mut output,
+        ))?;
+        let Admitted::Protected(proof) = admitted else {
+            return Err("missing proof".to_owned());
+        };
+        assert_eq!(proof.range(), (number(5)?, number(5)?));
+        assert!(output[0].is_none());
+        assert!(output[1].is_some());
+        output.fill(None);
+        assert!(
+            rx_admission::admit(
+                registry,
+                &[first, last],
+                &mut tables,
+                POLICY,
+                &mut Verify,
+                &mut output
+            )
+            .is_err()
+        );
+        assert!(output.iter().all(Option::is_none));
+        Ok(())
+    })
+}
