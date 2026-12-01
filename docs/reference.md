@@ -259,3 +259,34 @@ quiesce and discard old completion producers before pool recreation. A
 matching boot number is not itself a proof of hardware quiescence. Published
 owners are deliberately not implicitly dropped. This core is not yet a
 kernel DMA adapter or a live hardware validation.
+
+## Wi-Fi 7 TCL, scatter/gather and TSO descriptors
+
+The 32-byte TCL encoder is derived from the original
+`ath12k/wifi7/hal_tx.c` and `hal_desc.h`; the 72-byte six-buffer
+MSDU extension format and TCP segment control fields follow Wave 7
+patches 758 and 779. The differential harness
+`scripts/tcl-parity.sh ARCHIVE PATCH758 PATCH779 SCRATCH TARGET COMPILER [ARGS...]`
+compiles the extracted C command constructor, buffer writer and TSO
+encoder. It compares 65,536 commands, 8,192 SG extensions and 24,576
+TSO segment extensions byte-for-byte, including address high bits,
+metadata, classification, checksums, encapsulation/crypto overrides,
+TCP flags, IDs, sequence wrap and IPv4/IPv6 header geometry.
+
+The mapped extent must fit 40 address bits in full, not merely its
+starting address. Direct commands check packet offset plus packet
+length; extended commands require the complete extension and any HTT
+metadata. Every TSO segment has the shared aligned header and at
+most five payload slices. The plan checks the aggregate geometry
+and exact segment count before the first descriptor is emitted.
+IPv4 total length and IPv6 payload length use different origins;
+CWR is retained on subsequent segments only with AccECN; FIN and
+PSH are retained only on the last segment. IPv4 identification
+increments with wrapping unless fixed. The kernel adapter still
+validates actual Ethernet/IP/TCP headers, GSO metadata and admission,
+and owns mapping and shared header allocation.
+
+Source ring batch staging advances the private head only after every
+descriptor write succeeds; partial bytes remain unreachable. The
+caller must reserve and account for all packet owners before the
+doorbell and cancel any unpublished reservations after failure.

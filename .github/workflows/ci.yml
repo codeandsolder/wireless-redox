@@ -34,6 +34,9 @@ jobs:
         scripts/srng-reo-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         curl --fail --location --retry 3 --output "$reference_dir/752.patch" https://raw.githubusercontent.com/codeandsolder/openwrt-acer-wave-7/cddc97c3999149e28f42fe0a2f5ede28868d7506/package/kernel/mac80211/patches/ath12k/752-wifi-ath12k-retire-only-terminal-tx-completions.patch
         scripts/wbm-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir/752.patch" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
+        curl --fail --location --retry 3 --output "$reference_dir/758.patch" https://raw.githubusercontent.com/codeandsolder/openwrt-acer-wave-7/cddc97c3999149e28f42fe0a2f5ede28868d7506/package/kernel/mac80211/patches/ath12k/758-wifi-ath12k-support-Ethernet-TX-scatter-gather.patch
+        curl --fail --location --retry 3 --output "$reference_dir/779.patch" https://raw.githubusercontent.com/codeandsolder/openwrt-acer-wave-7/cddc97c3999149e28f42fe0a2f5ede28868d7506/package/kernel/mac80211/patches/ath12k/779-wifi-ath12k-add-experimental-Ethernet-TSO.patch
+        scripts/tcl-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir/758.patch" "$reference_dir/779.patch" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
   merge-gate:
     name: CI merge gate
     if: ${{ always() }}
