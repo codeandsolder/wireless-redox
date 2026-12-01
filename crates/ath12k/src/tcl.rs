@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+// Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+//! Wi-Fi 7 TCL commands and six-buffer MSDU extension descriptors.
+//!
+//! The descriptor fields follow `wifi7/hal_tx.c`, `wifi7/hal_desc.h`
+//! and Wave 7 patches 758/779. This module describes mapped DMA extents;
+//! mapping ownership and kernel-side publication are separate concerns.
+
+use core::num::{NonZeroU16, NonZeroU32};
+
+use crate::wbm::Cookie;
+
+pub const COMMAND_BYTES: usize = 32;
+pub const EXTENSION_BYTES: usize = 72;
+pub const EXTENSION_BUFFERS: usize = 6;
+const DMA_LIMIT: u64 = 1 << 40;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    DmaRange,
+    BufferLength,
+    TooManyBuffers,
+    InvalidField,
+    InvalidHeader,
+    InvalidSegmentCount,
+    InvalidScatterGeometry,
+}
+
+/// Checked extent of a single DMA mapping, which may be longer than one
+/// descriptor length field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Mapping {
+    address: u64,
+    length: NonZeroU32,
+}
+
+impl Mapping {
+    /// # Errors
+    /// The entire nonempty mapping must fit the 40-bit address space.
+    pub const fn new(address: u64, length: NonZeroU32) -> Result<Self, Error> {
+        if address >= DMA_LIMIT || length.get() as u64 > DMA_LIMIT - address {
+            return Err(Error::DmaRange);
+        }
+        Ok(Self { address, length })
+    }
+
+    #[must_use = "bound subranges by the mapped extent"]
+    pub const fn length(self) -> u32 {
+        self.length.get()
+    }
+
+    /// # Errors
+    /// Rejects a buffer outside the original mapping.
+    pub const fn buffer(self, offset: u32, length: NonZeroU16) -> Result<Buffer, Error> {
+        if offset > self.length() || length.get() as u32 > self.length() - offset {
+            return Err(Error::BufferLength);
+        }
+        Ok(Buffer {
+            address: self.address + offset as u64,
+            length,
+        })
+    }
+}
+
+/// One descriptor-addressable mapped subrange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Buffer {
+    address: u64,
+    length: NonZeroU16,
+}
+
+impl Buffer {
+    #[must_use = "program the checked DMA address"]
+    pub const fn address(self) -> u64 {
+        self.address
+    }
+    #[must_use = "program the checked buffer length"]
+    pub const fn length(self) -> u16 {
+        self.length.get()
+    }
+
+    const fn words(self) -> [u32; 2] {
+        let [lo0, lo1, lo2, lo3, hi0, ..] = self.address.to_le_bytes();
+        [u32::from_le_bytes([lo0, lo1, lo2, lo3]), hi0 as u32]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Direct,
+    Extension,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Checksums {
+    pub ipv4: bool,
+    pub udp4: bool,
+    pub udp6: bool,
+    pub tcp4: bool,
+    pub tcp6: bool,
+}
+
+impl Checksums {
+    pub const ALL: Self = Self {
+        ipv4: true,
+        udp4: true,
+        udp6: true,
+        tcp4: true,
+        tcp6: true,
+    };
+    const fn bits(self) -> u32 {
+        (self.ipv4 as u32) << 16
+            | (self.udp4 as u32) << 17
+            | (self.udp6 as u32) << 18
+            | (self.tcp4 as u32) << 19
+            | (self.tcp6 as u32) << 20
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Classification {
+    pub tid: u8,
+    pub overwrite_tid: bool,
+    pub flow: Option<FlowOverride>,
+    pub pmac: u8,
+    pub color: u8,
+    pub vdev: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FlowOverride {
+    pub pair: u8,
+    pub udp: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Search {
+    pub index: u32,
+    pub hash: u8,
+    pub override_lookup: bool,
+}
+
+/// Fields used by the Wi-Fi 7 driver for one TCL command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Command {
+    pub buffer: Buffer,
+    pub kind: Kind,
+    pub cookie: Cookie,
+    pub return_manager: u8,
+    pub bank: u8,
+    pub metadata: u16,
+    pub checksums: Checksums,
+    pub to_firmware: bool,
+    pub packet_offset: u16,
+    pub classification: Classification,
+    pub search: Search,
+}
+
+impl Command {
+    /// Encode the 32-byte command, with the cookie belonging to its owner.
+    ///
+    /// # Errors
+    /// Rejects out-of-range fields and invalid extension geometry instead
+    /// of silently truncating them to a hardware bitfield.
+    pub fn encode(self) -> Result<[u8; COMMAND_BYTES], Error> {
+        let class = self.classification;
+        if self.return_manager > 15
+            || self.bank > 63
+            || self.packet_offset > 511
+            || class.tid > 15
+            || class.pmac > 3
+            || class.color > 3
+            || self.search.index >= 1 << 20
+            || self.search.hash > 15
+            || class.flow.is_some_and(|flow| flow.pair > 3)
+        {
+            return Err(Error::InvalidField);
+        }
+        if self.kind == Kind::Extension
+            && (usize::from(self.buffer.length()) < EXTENSION_BYTES || self.packet_offset != 0)
+        {
+            return Err(Error::BufferLength);
+        }
+        let [address_low, address_high] = self.buffer.words();
+        let flow = class.flow.map_or(0, |flow| {
+            1 << 1 | (u32::from(flow.pair) << 2) | (u32::from(flow.udp) << 8)
+        });
+        let words = [
+            address_low,
+            address_high | (u32::from(self.return_manager) << 8) | (self.cookie.raw() << 12),
+            (u32::from(self.kind == Kind::Extension) << 1) | (u32::from(self.bank) << 2),
+            u32::from(self.metadata) << 16,
+            u32::from(self.buffer.length())
+                | self.checksums.bits()
+                | (u32::from(self.to_firmware) << 21)
+                | (u32::from(self.packet_offset) << 23),
+            u32::from(class.overwrite_tid)
+                | flow
+                | (u32::from(class.tid) << 4)
+                | (u32::from(class.pmac) << 9)
+                | (u32::from(class.color) << 11)
+                | (u32::from(class.vdev) << 24),
+            self.search.index
+                | (u32::from(self.search.hash) << 20)
+                | (u32::from(self.search.override_lookup) << 24),
+            0,
+        ];
+        Ok(encode_words(words))
+    }
+}
+
+fn encode_words<const WORDS: usize, const BYTES: usize>(words: [u32; WORDS]) -> [u8; BYTES] {
+    let mut bytes = [0; BYTES];
+    for (out, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *out = word.to_le_bytes();
+    }
+    bytes
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Encapsulation {
+    Raw,
+    NativeWifi,
+    Ethernet,
+    Ieee8023,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Encryption {
+    Wep40,
+    Wep104,
+    TkipNoMic,
+    Wep128,
+    TkipMic,
+    Wapi,
+    Ccmp128,
+    Open,
+    Ccmp256,
+    Gcmp128,
+    Gcmp256,
+    WapiGcmSm4,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExtensionMode {
+    InheritBank,
+    Override {
+        encapsulation: Encapsulation,
+        encryption: Encryption,
+    },
+}
+
+fn set_buffer(words: &mut [u32], index: usize, buffer: Buffer) {
+    let [address_low, address_high] = buffer.words();
+    words[6 + index * 2] = address_low;
+    words[7 + index * 2] = address_high | (u32::from(buffer.length()) << 16);
+}
+
+/// Encode the six-buffer extension from already mapped DMA ranges.
+///
+/// # Errors
+/// Requires one to six buffers. Unused records are always zero. The first
+/// record alone carries optional encapsulation/encryption override bits.
+pub fn extension(buffers: &[Buffer], mode: ExtensionMode) -> Result<[u8; EXTENSION_BYTES], Error> {
+    if buffers.is_empty() || buffers.len() > EXTENSION_BUFFERS {
+        return Err(Error::TooManyBuffers);
+    }
+    let mut words = [0; 18];
+    for (index, buffer) in buffers.iter().enumerate() {
+        set_buffer(&mut words, index, *buffer);
+    }
+    if let ExtensionMode::Override {
+        encapsulation,
+        encryption,
+    } = mode
+    {
+        words[7] |=
+            1 << 8 | (u32::from(encapsulation as u8) << 9) | (u32::from(encryption as u8) << 11);
+    }
+    Ok(encode_words(words))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ip {
+    V4 { identification: u16, fixed_id: bool },
+    V6,
+}
+
+/// Header geometry validated independently of the scatter-list slicing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Headers {
+    pub network: u16,
+    pub transport: u16,
+    pub end: u16,
+    pub sequence: u32,
+    pub tcp_flags: u16,
+    pub accecn: bool,
+    pub ip: Ip,
+}
+
+impl Headers {
+    fn ip_offset(self) -> Result<u16, Error> {
+        let ip_bytes = self
+            .transport
+            .checked_sub(self.network)
+            .ok_or(Error::InvalidHeader)?;
+        let tcp_bytes = self
+            .end
+            .checked_sub(self.transport)
+            .ok_or(Error::InvalidHeader)?;
+        if self.network < 14
+            || !(20..=60).contains(&tcp_bytes)
+            || !tcp_bytes.is_multiple_of(4)
+            || self.tcp_flags > 0x1ff
+        {
+            return Err(Error::InvalidHeader);
+        }
+        match self.ip {
+            Ip::V4 { .. } if (20..=60).contains(&ip_bytes) && ip_bytes.is_multiple_of(4) => {
+                Ok(self.network)
+            }
+            Ip::V6 if ip_bytes == 40 => Ok(self.transport),
+            _ => Err(Error::InvalidHeader),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cursor<'a> {
+    mappings: &'a [Mapping],
+    piece: usize,
+    offset: u32,
+}
+
+impl Cursor<'_> {
+    fn slice(&mut self, length: u16) -> Result<[Option<Buffer>; 5], Error> {
+        let mut left = u32::from(length);
+        let mut result = [None; 5];
+        let mut used = 0;
+        while left != 0 {
+            let mapping = *self
+                .mappings
+                .get(self.piece)
+                .ok_or(Error::InvalidScatterGeometry)?;
+            if self.offset > mapping.length() {
+                return Err(Error::InvalidScatterGeometry);
+            }
+            if self.offset == mapping.length() {
+                self.piece += 1;
+                self.offset = 0;
+                continue;
+            }
+            let take = left.min(mapping.length() - self.offset);
+            let take16 = u16::try_from(take)
+                .ok()
+                .and_then(NonZeroU16::new)
+                .ok_or(Error::BufferLength)?;
+            let slot = result.get_mut(used).ok_or(Error::TooManyBuffers)?;
+            *slot = Some(mapping.buffer(self.offset, take16)?);
+            used += 1;
+            self.offset += take;
+            left -= take;
+        }
+        Ok(result)
+    }
+}
+
+/// Preflight an entire TCP aggregate before any TCL command is staged.
+/// Every segment has the shared header and at most five payload ranges.
+#[derive(Debug)]
+pub struct TsoPlan<'a> {
+    mappings: &'a [Mapping],
+    headers: Headers,
+    header: Buffer,
+    ip_offset: u16,
+    mss: NonZeroU16,
+    payload: u32,
+    count: NonZeroU16,
+}
+
+impl<'a> TsoPlan<'a> {
+    /// # Errors
+    /// Rejects inconsistent header/DMA extents, segment counts and any
+    /// segment that exceeds the six-buffer hardware layout. The shared
+    /// header mapping must end on an eight-byte boundary (the adapter may
+    /// use a separately allocated header to meet this hardware contract).
+    pub fn new(
+        mappings: &'a [Mapping],
+        headers: Headers,
+        header: Buffer,
+        mss: NonZeroU16,
+        count: NonZeroU16,
+    ) -> Result<Self, Error> {
+        let ip_offset = headers.ip_offset()?;
+        let head = mappings.first().ok_or(Error::InvalidScatterGeometry)?;
+        if u32::from(headers.end) > head.length()
+            || header.length() != headers.end
+            || !(header.address() + u64::from(header.length())).is_multiple_of(8)
+            || (headers.end - ip_offset).checked_add(mss.get()).is_none()
+        {
+            return Err(Error::InvalidHeader);
+        }
+        let total = mappings
+            .iter()
+            .try_fold(0u32, |sum, mapping| sum.checked_add(mapping.length()))
+            .ok_or(Error::InvalidScatterGeometry)?;
+        let payload = total
+            .checked_sub(u32::from(headers.end))
+            .filter(|length| *length != 0)
+            .ok_or(Error::InvalidScatterGeometry)?;
+        if payload.div_ceil(u32::from(mss.get())) != u32::from(count.get()) {
+            return Err(Error::InvalidSegmentCount);
+        }
+        let plan = Self {
+            mappings,
+            headers,
+            header,
+            ip_offset,
+            mss,
+            payload,
+            count,
+        };
+        for segment in plan.segments() {
+            segment?;
+        }
+        Ok(plan)
+    }
+
+    #[must_use = "reserve all segment owners and ring slots before publication"]
+    pub const fn count(&self) -> u16 {
+        self.count.get()
+    }
+
+    #[must_use = "encode every segment using the preflighted geometry"]
+    pub const fn segments(&self) -> Segments<'_> {
+        Segments {
+            cursor: Cursor {
+                mappings: self.mappings,
+                piece: 0,
+                offset: self.headers.end as u32,
+            },
+            headers: self.headers,
+            header: self.header,
+            ip_offset: self.ip_offset,
+            mss: self.mss,
+            left: self.payload,
+            count: self.count.get(),
+            index: 0,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Segment {
+    pub index: u16,
+    pub payload_offset: u32,
+    pub payload_length: u16,
+    pub descriptor: [u8; EXTENSION_BYTES],
+}
+
+#[derive(Debug)]
+pub struct Segments<'a> {
+    cursor: Cursor<'a>,
+    headers: Headers,
+    header: Buffer,
+    ip_offset: u16,
+    mss: NonZeroU16,
+    left: u32,
+    count: u16,
+    index: u16,
+    offset: u32,
+}
+
+impl Iterator for Segments<'_> {
+    type Item = Result<Segment, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 {
+            return None;
+        }
+        let length = self.left.min(u32::from(self.mss.get()));
+        let Ok(payload_length) = u16::try_from(length) else {
+            self.left = 0;
+            return Some(Err(Error::BufferLength));
+        };
+        let buffers = match self.cursor.slice(payload_length) {
+            Ok(buffers) => buffers,
+            Err(error) => {
+                self.left = 0;
+                return Some(Err(error));
+            }
+        };
+        let mut flags = self.headers.tcp_flags;
+        if self.index != 0 && !self.headers.accecn {
+            flags &= !(1 << 7);
+        }
+        if self.index + 1 != self.count {
+            flags &= !((1 << 0) | (1 << 3));
+        }
+        let identification = match self.headers.ip {
+            Ip::V4 {
+                identification,
+                fixed_id,
+            } => {
+                if fixed_id {
+                    identification
+                } else {
+                    identification.wrapping_add(self.index)
+                }
+            }
+            Ip::V6 => 0,
+        };
+        let mut words = [0; 18];
+        words[0] = 1 | (u32::from(flags) << 7) | (0x1ff << 16);
+        words[1] = u32::from(self.headers.network)
+            | (u32::from(self.headers.end - self.ip_offset + payload_length) << 16);
+        words[2] = self.headers.sequence.wrapping_add(self.offset);
+        words[3] = u32::from(identification);
+        set_buffer(&mut words, 0, self.header);
+        for (index, buffer) in buffers.into_iter().flatten().enumerate() {
+            set_buffer(&mut words, index + 1, buffer);
+        }
+        let result = Segment {
+            index: self.index,
+            payload_offset: self.offset,
+            payload_length,
+            descriptor: encode_words(words),
+        };
+        self.left -= length;
+        self.offset += length;
+        self.index += 1;
+        Some(Ok(result))
+    }
+}
