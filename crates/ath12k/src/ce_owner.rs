@@ -243,15 +243,9 @@ impl<'a, T, B: TxIo> Tx<'a, T, B> {
         io: B,
         slots: &'a mut [OwnerSlot<T>],
     ) -> Result<Self, Error> {
-        let profile = initialized.profile;
+        let (identity, profile, parameters) = initialized.into_parts();
         Ok(Self {
-            posted: Posted::new(
-                initialized.identity,
-                io,
-                slots,
-                initialized.parameters().geometry,
-                profile.max_bytes,
-            )?,
+            posted: Posted::new(identity, io, slots, parameters.geometry, profile.max_bytes)?,
             byte_swap: profile.flags & ce_profile::BYTE_SWAP != 0,
         })
     }
@@ -364,15 +358,9 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
         status_io: S,
         slots: &'a mut [OwnerSlot<T>],
     ) -> Result<Self, Error> {
-        let (destination, status) = initialized.parameters();
+        let (identity, profile, destination, status) = initialized.into_parts();
         Ok(Self {
-            posted: Posted::new(
-                initialized.identity,
-                io,
-                slots,
-                destination.geometry,
-                initialized.profile.max_bytes,
-            )?,
+            posted: Posted::new(identity, io, slots, destination.geometry, profile.max_bytes)?,
             status: Destination::new(status.geometry, status_io),
         })
     }

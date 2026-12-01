@@ -76,8 +76,9 @@ const fn aligned(offset: u32) -> Result<(), Error> {
     Ok(())
 }
 
-/// Resolve a normal QCN6432 device register. The CE and UMAC windows
-/// are fixed; all other register pages use window one. The direct BAR
+/// Resolve a normal QCN6432 device register.
+///
+/// The CE and UMAC windows are fixed; all other register pages use window one. The direct BAR
 /// aperture is not the normal device-register address space.
 ///
 /// # Errors
@@ -147,7 +148,7 @@ pub struct Hybrid<B> {
 impl<B: BarIo> Hybrid<B> {
     /// # Errors
     /// Requires the complete 2 MiB device BAR.
-    pub const fn new(io: B, bytes: u32) -> Result<Self, Error> {
+    pub fn new(io: B, bytes: u32) -> Result<Self, Error> {
         if bytes < BAR_BYTES {
             return Err(Error::Extent);
         }

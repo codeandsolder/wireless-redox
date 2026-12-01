@@ -117,6 +117,10 @@ impl InitializedTx {
     pub const fn parameters(&self) -> Parameters {
         self.ring.parameters
     }
+
+    pub(crate) fn into_parts(self) -> (Identity, HostPipe, Parameters) {
+        (self.identity, self.profile, self.ring.parameters)
+    }
 }
 
 /// A paired receive-buffer/status witness.
@@ -132,6 +136,15 @@ impl InitializedRx {
     #[must_use = "bind the receive backend to the exact initialized ring pair"]
     pub const fn parameters(&self) -> (Parameters, Parameters) {
         (self.destination.parameters, self.status.parameters)
+    }
+
+    pub(crate) fn into_parts(self) -> (Identity, HostPipe, Parameters, Parameters) {
+        (
+            self.identity,
+            self.profile,
+            self.destination.parameters,
+            self.status.parameters,
+        )
     }
 }
 
@@ -200,7 +213,7 @@ impl RingPlan {
         }
         let (space, base) = match setup.chip {
             Chip::Ipq5332 => (Space::CopyEngine, 0),
-            Chip::Qcn6432 => (Space::Device, 0x01b8_0000),
+            Chip::Qcn6432 => (Space::Device, crate::mmio::CE_BASE),
         };
         let engine = base + u32::from(pipe) * 0x2000;
         let (base, head) = match setup.kind {

@@ -151,8 +151,9 @@ pub struct Parameters {
     pub interrupt: Interrupt,
 }
 
-/// The platform owns MMIO mappings and coherent DMA regions. Register
-/// access must use the appropriate bus/window lock and ordered writes.
+/// The platform owns MMIO mappings and coherent DMA regions.
+///
+/// Register access must use the appropriate bus/window lock and ordered writes.
 /// No method may silently fail; map all required resources before setup.
 pub trait Io {
     fn write32(&mut self, register: Register, value: u32);
