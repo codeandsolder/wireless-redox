@@ -11,7 +11,9 @@ permanent C compatibility layers. External Linux userspace ABI remains
 compatible. Generic kernel abstractions belong upstream where practical.
 
 Current implementation: allocation-free no_std IEEE 802.11 fixed headers,
-address roles, sequence numbers, information elements and channel mapping.
+address roles, sequence numbers, information elements, channel mapping,
+QoS and Block Ack action/BAR codecs; owned MAC receive reorder windows,
+including split A-MSDUs, BAR advancement, timeouts and firmware filtering.
 No production driver or kernel integration yet.
 
 See [architecture](docs/architecture.md) and [reference](docs/reference.md).
