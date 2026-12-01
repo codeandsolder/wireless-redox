@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Checked RX completion routing across an MLO hardware group.
+//! Route by the source link and registered cookie page, not the poller's
+//! device, and never trust a returned virtual address as a Rust pointer.
+
+use crate::{
+    cookie::{self, COOKIE_PAGES, Cookie, Directory},
+    rx_wire::{BufferType, Mpdu, Msdu, PhysicalAddress, PushReason, ReoDestination, WbmRelease},
+    transport::BootIdentity,
+};
+
+pub const LINKS: usize = 8;
+const UNREGISTERED: u8 = u8::MAX;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Link {
+    pub device: u8,
+    pub pdev: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Device<'a> {
+    pub id: u8,
+    pub directory: &'a Directory<'a>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidDevice,
+    DuplicateDevice,
+    OverlappingCookiePage,
+    UnknownRingBoot,
+    UnknownLink,
+    WrongOrigin,
+    LinkDescriptor,
+    InlineCapture,
+    Conversion(cookie::Error),
+}
+
+impl From<cookie::Error> for Error {
+    fn from(error: cookie::Error) -> Self {
+        Self::Conversion(error)
+    }
+}
+
+/// The source link is known for REO, but for WBM error buffers it comes
+/// from the synchronized RX TLV rather than the release descriptor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Origin {
+    pub device: u8,
+    pub boot: BootIdentity,
+    pub link: Option<u8>,
+    pub pdev: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    Reo(ReoDestination),
+    Wbm(WbmRelease),
+}
+
+impl Event {
+    #[must_use = "inspect the logical MSDU boundary"]
+    pub const fn msdu(self) -> Msdu {
+        match self {
+            Self::Reo(entry) => entry.msdu(),
+            Self::Wbm(entry) => entry.msdu(),
+        }
+    }
+
+    #[must_use = "inspect MPDU metadata"]
+    pub const fn mpdu(self) -> Mpdu {
+        match self {
+            Self::Reo(entry) => entry.mpdu(),
+            Self::Wbm(entry) => entry.mpdu(),
+        }
+    }
+
+    #[must_use = "select the receive or error path"]
+    pub const fn reason(self) -> PushReason {
+        match self {
+            Self::Reo(entry) => entry.reason(),
+            Self::Wbm(entry) => entry.reason(),
+        }
+    }
+
+    #[must_use = "retain available DMA address bits"]
+    pub const fn physical(self) -> PhysicalAddress {
+        match self {
+            Self::Reo(entry) => PhysicalAddress::Full(entry.buffer().address),
+            Self::Wbm(entry) => entry.physical(),
+        }
+    }
+}
+
+/// A terminal RX descriptor reference validated against this group's
+/// registered, epoch-specific directory. The owner pool must still match
+/// the DMA window and verify that the slot is published.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Resolved {
+    origin: Origin,
+    cookie: Cookie,
+    event: Event,
+}
+
+impl Resolved {
+    #[must_use = "return the descriptor to its originating device"]
+    pub const fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    #[must_use = "select the published RX descriptor slot"]
+    pub const fn cookie(&self) -> Cookie {
+        self.cookie
+    }
+
+    #[must_use = "retain receive metadata for processing outside the ring lock"]
+    pub const fn event(&self) -> Event {
+        self.event
+    }
+}
+
+/// Construct once per group registration/boot. Cookie pages must be
+/// disjoint across the originating devices, including the RX PPT offsets
+/// allocated for different memory profiles.
+#[derive(Debug)]
+pub struct Group<'a> {
+    devices: &'a [Device<'a>],
+    links: [Option<Link>; LINKS],
+    page_owner: [u8; COOKIE_PAGES as usize],
+}
+
+impl<'a> Group<'a> {
+    /// # Errors
+    /// Rejects duplicate devices, overlapping RX cookie pages, unregistered
+    /// link origins and more devices than the hardware link domain.
+    pub fn new(devices: &'a [Device<'a>], links: [Option<Link>; LINKS]) -> Result<Self, Error> {
+        if devices.is_empty() || devices.len() > LINKS {
+            return Err(Error::InvalidDevice);
+        }
+        let mut page_owner = [UNREGISTERED; COOKIE_PAGES as usize];
+        for (index, device) in devices.iter().enumerate() {
+            if usize::from(device.id) >= LINKS {
+                return Err(Error::InvalidDevice);
+            }
+            if devices[..index].iter().any(|other| {
+                other.id == device.id
+                    || other.directory.boot().device == device.directory.boot().device
+            }) {
+                return Err(Error::DuplicateDevice);
+            }
+            let index = u8::try_from(index).map_err(|_| Error::InvalidDevice)?;
+            for page in 0..COOKIE_PAGES {
+                if device.directory.owns_page(page) {
+                    let owner = &mut page_owner[usize::from(page)];
+                    if *owner != UNREGISTERED {
+                        return Err(Error::OverlappingCookiePage);
+                    }
+                    *owner = index;
+                }
+            }
+        }
+        if links
+            .iter()
+            .flatten()
+            .any(|link| !devices.iter().any(|device| device.id == link.device))
+        {
+            return Err(Error::UnknownLink);
+        }
+        Ok(Self {
+            devices,
+            links,
+            page_owner,
+        })
+    }
+
+    fn ring_boot(&self, boot: BootIdentity) -> Result<(), Error> {
+        if !self
+            .devices
+            .iter()
+            .any(|device| device.directory.boot() == boot)
+        {
+            return Err(Error::UnknownRingBoot);
+        }
+        Ok(())
+    }
+
+    fn device(&self, cookie: Cookie) -> Result<&Device<'a>, Error> {
+        self.devices
+            .get(usize::from(self.page_owner[usize::from(cookie.page())]))
+            .ok_or(Error::Conversion(cookie::Error::UnknownCookie))
+    }
+
+    /// # Errors
+    /// Rejects stale group/ring identity, link descriptors (which have
+    /// separate ownership), inline capture mode, mismatched source device,
+    /// or disagreement between the wire cookie and converted VA.
+    /// The kernel adapter must configure capture disabled and stop or
+    /// skip captured inline entries rather than interpret them as RX descriptors.
+    pub fn reo(&self, ring_boot: BootIdentity, entry: ReoDestination) -> Result<Resolved, Error> {
+        self.ring_boot(ring_boot)?;
+        if entry.buffer_type() != BufferType::Msdu {
+            return Err(Error::LinkDescriptor);
+        }
+        if entry.captured_entries() != 0 {
+            return Err(Error::InlineCapture);
+        }
+        let link = entry.source_link();
+        let route = self.links[usize::from(link)].ok_or(Error::UnknownLink)?;
+        let cookie = entry.buffer().cookie;
+        let device = self.device(cookie)?;
+        if device.id != route.device {
+            return Err(Error::WrongOrigin);
+        }
+        device.directory.resolve_pair(cookie, entry.converted())?;
+        Ok(Resolved {
+            origin: Origin {
+                device: device.id,
+                boot: device.directory.boot(),
+                link: Some(link),
+                pdev: Some(route.pdev),
+            },
+            cookie,
+            event: Event::Reo(entry),
+        })
+    }
+
+    /// # Errors
+    /// Rejects stale group/ring identity, unknown origin or disagreement
+    /// between the raw cookie and converted address in the WBM overlay.
+    /// The source link must be read from valid, synchronized RX TLVs later.
+    pub fn wbm(&self, ring_boot: BootIdentity, entry: WbmRelease) -> Result<Resolved, Error> {
+        self.ring_boot(ring_boot)?;
+        let cookie = entry.cookie();
+        let device = self.device(cookie)?;
+        device.directory.resolve_pair(cookie, entry.converted())?;
+        Ok(Resolved {
+            origin: Origin {
+                device: device.id,
+                boot: device.directory.boot(),
+                link: None,
+                pdev: None,
+            },
+            cookie,
+            event: Event::Wbm(entry),
+        })
+    }
+
+    /// Resolve WBM's late hardware-link metadata without changing the
+    /// already-established DMA/refill origin.
+    ///
+    /// # Errors
+    /// Rejects missing links or a link belonging to another device/boot.
+    pub fn late_link(&self, origin: Origin, link: u8) -> Result<Origin, Error> {
+        let route = self
+            .links
+            .get(usize::from(link))
+            .copied()
+            .flatten()
+            .ok_or(Error::UnknownLink)?;
+        if route.device != origin.device
+            || !self
+                .devices
+                .iter()
+                .any(|device| device.id == route.device && device.directory.boot() == origin.boot)
+            || origin.link.is_some_and(|known| known != link)
+        {
+            return Err(Error::WrongOrigin);
+        }
+        Ok(Origin {
+            link: Some(link),
+            pdev: Some(route.pdev),
+            ..origin
+        })
+    }
+}

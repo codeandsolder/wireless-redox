@@ -152,15 +152,18 @@ impl<'a> Directory<'a> {
         self.boot
     }
 
+    #[must_use = "route cookie pages to their registered device"]
+    pub const fn owns_page(&self, page: u16) -> bool {
+        page < COOKIE_PAGES && self.registered[(page / 64) as usize] & (1u64 << (page % 64)) != 0
+    }
+
     /// # Errors
     /// Rejects unregistered raw cookies, unknown converted addresses and
     /// addresses inside a registered range but not at a descriptor boundary.
     pub fn resolve(&self, reference: Reference) -> Result<Cookie, Error> {
         match reference {
             Reference::Unconverted(cookie) => {
-                if self.registered[usize::from(cookie.page() / 64)] & (1u64 << (cookie.page() % 64))
-                    == 0
-                {
+                if !self.owns_page(cookie.page()) {
                     return Err(Error::UnknownCookie);
                 }
                 Ok(cookie)
