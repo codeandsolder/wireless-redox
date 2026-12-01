@@ -45,44 +45,47 @@ fn main() -> io::Result<()> {
         let first = descriptor(&mut random);
         let mut last = descriptor(&mut random);
         last[47] |= 128;
-        let Metadata { mpdu, msdu } = Metadata::decode(&first, &last)
+        let Metadata {
+            mpdu: header,
+            msdu: terminal,
+        } = Metadata::decode(&first, &last)
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
-        let end = msdu.end(true);
+        let end = terminal.end(true);
         row(
             &mut out,
             &[
                 u32::from(end.done),
                 u32::from(end.length),
                 u32::from(end.l3_padding),
-                u32::from(msdu.first()),
-                u32::from(msdu.last()),
-                u32::from(mpdu.encryption()),
-                u32::from(msdu.decap()),
-                u32::from(msdu.mesh()),
-                u32::from(mpdu.sequence_valid()),
-                u32::from(mpdu.frame_control_valid()),
-                u32::from(msdu.from_ds()),
-                u32::from(msdu.to_ds()),
-                u32::from(mpdu.sequence()),
-                u32::from(msdu.guard_interval()),
-                u32::from(msdu.mcs()),
-                u32::from(msdu.bandwidth()),
-                msdu.phy_metadata,
-                u32::from(msdu.packet_type()),
-                u32::from(msdu.spatial_streams()),
-                u32::from(msdu.tid()),
-                u32::from(mpdu.peer_id),
-                u32::from(mpdu.address2_valid()),
-                u32::from(msdu.multicast()),
-                u32::from(msdu.l4_checksum_failed()),
-                u32::from(msdu.ip_checksum_failed()),
-                u32::from(msdu.decrypted()),
-                msdu.error_bitmap(),
-                u32::from(msdu.source_link),
-                u32::from(mpdu.ppdu_id),
+                u32::from(terminal.first()),
+                u32::from(terminal.last()),
+                u32::from(header.encryption()),
+                u32::from(terminal.decap()),
+                u32::from(terminal.mesh()),
+                u32::from(header.sequence_valid()),
+                u32::from(header.frame_control_valid()),
+                u32::from(terminal.is_from_ds()),
+                u32::from(terminal.is_to_ds()),
+                u32::from(header.sequence()),
+                u32::from(terminal.guard_interval()),
+                u32::from(terminal.mcs()),
+                u32::from(terminal.bandwidth()),
+                terminal.phy_metadata,
+                u32::from(terminal.packet_type()),
+                terminal.spatial_streams(),
+                u32::from(terminal.tid()),
+                u32::from(header.peer_id),
+                u32::from(header.address2_valid()),
+                u32::from(terminal.multicast()),
+                u32::from(terminal.l4_checksum_failed()),
+                u32::from(terminal.ip_checksum_failed()),
+                u32::from(terminal.decrypted()),
+                terminal.error_bitmap(),
+                u32::from(terminal.source_link),
+                u32::from(header.ppdu_id),
             ],
         )?;
-        out.write_all(&mpdu.addresses[1])?;
+        out.write_all(&header.addresses[1])?;
     }
     out.flush()
 }

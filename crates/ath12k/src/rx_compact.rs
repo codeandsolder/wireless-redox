@@ -103,12 +103,12 @@ impl Msdu {
     }
 
     #[must_use = "retain DS address roles"]
-    pub const fn from_ds(self) -> bool {
+    pub const fn is_from_ds(self) -> bool {
         self.flags & (1 << 14) != 0
     }
 
     #[must_use = "retain DS address roles"]
-    pub const fn to_ds(self) -> bool {
+    pub const fn is_to_ds(self) -> bool {
         self.flags & (1 << 2) != 0
     }
 
@@ -148,8 +148,8 @@ impl Msdu {
     }
 
     #[must_use = "count the spatial streams in the hardware bitmap"]
-    pub const fn spatial_streams(self) -> u8 {
-        ((self.rate >> 24) & 127).count_ones() as u8
+    pub const fn spatial_streams(self) -> u32 {
+        ((self.rate >> 24) & 127).count_ones()
     }
 
     #[must_use = "report failed IP checksum independently of L4"]
@@ -284,7 +284,7 @@ impl Metadata {
         if completion & (1 << 31) == 0 {
             return Err(Error::Incomplete);
         }
-        let msdu = Msdu {
+        let end = Msdu {
             flags: le16(last, 10)?,
             length_offsets: le32(last, 16)?,
             protocol: le32(last, 20)?,
@@ -299,7 +299,7 @@ impl Metadata {
             flow_hash: le32(last, 28)?,
             timestamp_high: le32(last, 32)?,
         };
-        let mpdu = Mpdu {
+        let header = Mpdu {
             packet_number: field(first, 52)?,
             info2: le32(first, 68)?,
             peer_metadata: le32(first, 72)?,
@@ -319,6 +319,9 @@ impl Metadata {
             sequence_control: le16(first, 118)?,
             qos_control: le16(first, 126)?,
         };
-        Ok(Self { mpdu, msdu })
+        Ok(Self {
+            mpdu: header,
+            msdu: end,
+        })
     }
 }
