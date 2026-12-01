@@ -125,7 +125,7 @@ fn trace(
     let split = usize::from(case) % (raw.len() + 1);
     let slices = [&raw[..split], &raw[split..]];
     let span = Span::new(&slices).map_err(invalid)?;
-    let mut frames = rx_decap::normalize(metadata, span, admission)
+    let mut frames = rx_decap::normalize_verified(metadata, span, admission)
         .map_err(invalid)?
         .deliveries(wireless_mac80211::rx_data::AggregateFormat::Plain)
         .map_err(invalid)?;

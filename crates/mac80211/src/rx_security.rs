@@ -130,6 +130,27 @@ pub struct Identity {
     pub generation: NonZeroU64,
 }
 
+/// Snapshot taken before a packet enters deferred receive queues.
+/// A retry or reset invalidates it even if the key material is unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeyEpoch {
+    identity: Identity,
+    epoch: NonZeroU64,
+    algorithm: Algorithm,
+}
+
+impl KeyEpoch {
+    #[must_use = "retain the key incarnation with the deferred packet"]
+    pub const fn identity(self) -> Identity {
+        self.identity
+    }
+
+    #[must_use = "match the installed algorithm against hardware evidence"]
+    pub const fn algorithm(self) -> Algorithm {
+        self.algorithm
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
     Installing,
@@ -348,6 +369,30 @@ impl<K> Keys<K> {
     pub fn live(&self, index: u8) -> Option<Identity> {
         let record = self.slots.get(self.index(index).ok()?)?.as_ref()?;
         (record.phase == Phase::Live).then_some(record.identity)
+    }
+
+    #[must_use = "bind queued packets to the live programming epoch"]
+    pub fn epoch(&self, index: u8) -> Option<KeyEpoch> {
+        let record = self.slots.get(self.index(index).ok()?)?.as_ref()?;
+        (record.phase == Phase::Live).then_some(KeyEpoch {
+            identity: record.identity,
+            epoch: record.epoch,
+            algorithm: record.algorithm,
+        })
+    }
+
+    /// # Errors
+    /// Rejects a stale packet from before a key transition.
+    pub fn check_epoch(&self, epoch: KeyEpoch) -> Result<(), Error> {
+        if self.epoch(epoch.identity.index) != Some(epoch) {
+            return Err(Error::WrongIdentity);
+        }
+        Ok(())
+    }
+
+    #[must_use = "select the exact station or link security domain"]
+    pub const fn scope(&self) -> Scope {
+        self.scope
     }
 
     /// # Errors

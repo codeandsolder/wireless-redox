@@ -118,7 +118,7 @@ fn four_hardware_formats_produce_identical_ethernet_for_every_split() -> Result<
         let metadata = check(Metadata::decode(&desc, &desc))?;
         for split in 0..=frame.len() {
             let slices = [&frame[..split], &[][..], &frame[split..]];
-            let received = check(rx_decap::normalize(
+            let received = check(rx_decap::normalize_verified(
                 metadata,
                 check(Span::new(&slices))?,
                 ADMISSION,
@@ -160,20 +160,20 @@ fn raw_cipher_overhead_is_removed_only_after_admission() -> Result<(), String> {
         let slices = [frame.as_slice()];
         let span = check(Span::new(&slices))?;
         assert_eq!(
-            rx_decap::normalize(metadata, span, ADMISSION),
+            rx_decap::normalize_verified(metadata, span, ADMISSION),
             Err(Error::WrongCipher)
         );
         let admission = Admission {
             verified_cipher: cipher,
             ..ADMISSION
         };
-        let received = check(rx_decap::normalize(metadata, span, admission))?;
+        let received = check(rx_decap::normalize_verified(metadata, span, admission))?;
         let (_, body) = single(received)?;
         assert_eq!(body.read::<7>(0), Ok(*b"payload"));
         let mut invalid = desc;
         invalid[45] |= 4;
         assert_eq!(
-            rx_decap::normalize(
+            rx_decap::normalize_verified(
                 check(Metadata::decode(&invalid, &invalid))?,
                 span,
                 admission
@@ -198,7 +198,9 @@ fn controlled_port_and_non_tunnel_llc_are_preserved() -> Result<(), String> {
         let metadata = check(Metadata::decode(&desc, &desc))?;
         let slices = [frame.as_slice()];
         let span = check(Span::new(&slices))?;
-        let (header, body) = single(check(rx_decap::normalize(metadata, span, ADMISSION))?)?;
+        let (header, body) = single(check(rx_decap::normalize_verified(
+            metadata, span, ADMISSION,
+        ))?)?;
         assert_eq!(header.protocol, expected);
         assert_eq!(body.len(), if expected == 11 { 11 } else { 3 });
         let denied = Admission {
@@ -206,7 +208,7 @@ fn controlled_port_and_non_tunnel_llc_are_preserved() -> Result<(), String> {
             ..ADMISSION
         };
         assert_eq!(
-            check(rx_decap::normalize(metadata, span, denied))?
+            check(rx_decap::normalize_verified(metadata, span, denied))?
                 .deliveries(AggregateFormat::Plain)
                 .is_ok(),
             expected == 0x888e
@@ -222,11 +224,11 @@ fn hardware_deaggregated_frames_follow_native_mac_address_policy() -> Result<(),
     let desc = descriptor(2, frame.len(), 7, true)?;
     let metadata = check(Metadata::decode(&desc, &desc))?;
     let slices = [frame.as_slice()];
-    assert!(rx_decap::normalize(metadata, check(Span::new(&slices))?, ADMISSION).is_ok());
+    assert!(rx_decap::normalize_verified(metadata, check(Span::new(&slices))?, ADMISSION).is_ok());
     frame[6] = 4; // But the source must match the transmitting station.
     let slices = [frame.as_slice()];
     assert_eq!(
-        rx_decap::normalize(metadata, check(Span::new(&slices))?, ADMISSION),
+        rx_decap::normalize_verified(metadata, check(Span::new(&slices))?, ADMISSION),
         Err(Error::InvalidEthernet)
     );
     Ok(())
@@ -273,7 +275,7 @@ fn raw_aggregate_delivery_filters_each_subframe_and_never_partially_validates() 
                 authorized,
                 ..ADMISSION
             };
-            let received = check(rx_decap::normalize(metadata, span, admission))?;
+            let received = check(rx_decap::normalize_verified(metadata, span, admission))?;
             let delivery = check(received.deliveries(AggregateFormat::Plain))?;
             assert_eq!(
                 delivery.layout(),
@@ -305,7 +307,7 @@ fn raw_aggregate_delivery_filters_each_subframe_and_never_partially_validates() 
     // The final MSDU is truncated, but its original length field is retained.
     frame.remove(frame.len() - 5);
     let desc = descriptor(0, frame.len(), 7, true)?;
-    let received = check(rx_decap::normalize(
+    let received = check(rx_decap::normalize_verified(
         check(Metadata::decode(&desc, &desc))?,
         Span::linear(&frame),
         ADMISSION,
@@ -342,7 +344,7 @@ fn mesh_delivery_retains_forwarding_metadata_and_never_delivers_on_closed_port()
     for split in 0..=frame.len() {
         let slices = [&frame[..split], &frame[split..]];
         let span = check(Span::new(&slices))?;
-        let received = check(rx_decap::normalize(metadata, span, admission))?;
+        let received = check(rx_decap::normalize_verified(metadata, span, admission))?;
         let mut delivery = check(received.deliveries(AggregateFormat::DetectMesh))?;
         let DeliveryFrame::Mesh(subframe) = check(delivery.next().ok_or("missing mesh")?)? else {
             return Err("mesh bypassed forwarding".to_owned());
@@ -358,7 +360,7 @@ fn mesh_delivery_retains_forwarding_metadata_and_never_delivers_on_closed_port()
             authorized: false,
             ..admission
         };
-        let received = check(rx_decap::normalize(metadata, span, denied))?;
+        let received = check(rx_decap::normalize_verified(metadata, span, denied))?;
         assert_eq!(
             received.deliveries(AggregateFormat::DetectMesh).err(),
             Some(Error::Mac(wireless_mac80211::rx_data::Error::ClosedPort))

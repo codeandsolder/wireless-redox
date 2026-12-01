@@ -110,7 +110,7 @@ fn michael_mic_can_cross_every_fragment_boundary() -> Result<(), String> {
     let mic = check(michael_mic(
         TEST_MIC,
         check(Frame::parse(&header))?,
-        payload,
+        wireless_ieee80211::scatter::Span::linear(payload),
     ))?;
     let mut combined = payload.to_vec();
     combined.extend_from_slice(&mic);

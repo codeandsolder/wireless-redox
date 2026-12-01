@@ -5,7 +5,7 @@
 //! final per-MPDU trailer are retained solely for the receive datapath.
 
 use core::num::NonZeroU64;
-use wireless_ieee80211::frame::Frame;
+use wireless_ieee80211::{frame::Frame, scatter::Span};
 
 use super::{
     Domain, Error as AdmissionError, Fragment, PacketNumber, Protection, Set, michael::Michael,
@@ -277,7 +277,7 @@ impl<T> Set<'_, T> {
 ///
 /// # Errors
 /// Requires a checked data header with valid address roles.
-pub fn michael_mic(key: [u8; 8], frame: Frame<'_>, payload: &[u8]) -> Result<[u8; 8], Error> {
+pub fn michael_mic(key: [u8; 8], frame: Frame<'_>, payload: Span<'_>) -> Result<[u8; 8], Error> {
     if frame.control().frame_type() != wireless_ieee80211::frame::FrameType::Data {
         return Err(Error::Header);
     }
@@ -286,6 +286,8 @@ pub fn michael_mic(key: [u8; 8], frame: Frame<'_>, payload: &[u8]) -> Result<[u8
         frame.addresses().ok_or(Error::Header)?,
         frame.tid().map_or(0, wireless_ieee80211::qos::Tid::get),
     );
-    state.update(payload);
+    for chunk in payload.chunks() {
+        state.update(chunk);
+    }
     Ok(state.finish())
 }
