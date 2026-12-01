@@ -7,7 +7,7 @@ use wireless_ath12k::{
     srng::{Geometry, RemoteIo, Slot, Source, SourceIo},
     tcl::{Checksums, Classification, Command, CommandBuffer, Mapping, Search},
     transport::BootIdentity,
-    tx_aggregate::{Aggregate, Error, Identity, SubmitError},
+    tx_aggregate::{Aggregate, Error, Identity, Owner, SubmitError},
     tx_owner::{self, Layout, Pool, Slot as OwnerSlot, Submission},
     wbm::{Completion, ConversionPage, Directory},
 };
@@ -112,10 +112,10 @@ fn shared_resources_retire_after_last_out_of_order_terminal() -> Result<(), Stri
     let mut entries = (0..4)
         .map(|index| {
             Ok(Submission::new(
-                check(aggregate.segment(Resource {
+                Owner::<u32, _>::Segment(check(aggregate.segment(Resource {
                     id: index,
                     drops: &drops,
-                }))?,
+                }))?),
                 command(index)?,
             ))
         })
@@ -141,7 +141,10 @@ fn shared_resources_retire_after_last_out_of_order_terminal() -> Result<(), Stri
     assert!(drops.borrow().is_empty());
     for (index, entry) in entries.iter().enumerate() {
         assert_eq!(
-            entry.owner().map(|segment| usize::from(segment.index())),
+            entry.owner().and_then(|owner| match owner {
+                Owner::Segment(segment) => Some(usize::from(segment.index())),
+                Owner::Packet(_) => None,
+            }),
             Some(index)
         );
     }
@@ -159,6 +162,27 @@ fn shared_resources_retire_after_last_out_of_order_terminal() -> Result<(), Stri
     assert_eq!(aggregate.remaining(), Some(4));
     assert_eq!(backend.accounting.get(), 1);
     assert_eq!(*backend.doorbells.borrow(), [32]);
+    // Ordinary TX uses the very same cookie pool while the aggregate is live.
+    let mut ordinary = [Submission::new(Owner::Packet(77), command(7)?)];
+    assert_eq!(
+        check(
+            pool.submit_batch(&mut ring, &mut ordinary, Backend::write, |batch| backend
+                .account(batch))
+        )?,
+        1
+    );
+    let ordinary_id = ordinary[0]
+        .identity()
+        .ok_or_else(|| "missing ordinary cookie".to_owned())?;
+    let mut ordinary_status = [0; 32];
+    ordinary_status[4..8].copy_from_slice(&(ordinary_id.cookie.raw() << 12).to_le_bytes());
+    let terminal = check(directory.terminal(epoch, check(Completion::parse(&ordinary_status))?))?
+        .ok_or_else(|| "nonterminal".to_owned())?;
+    assert!(matches!(
+        check(pool.claim(terminal, |_| true))?.owner,
+        Owner::Packet(77)
+    ));
+    assert_eq!(aggregate.remaining(), Some(4));
     let mut other = Aggregate::new(identity(2)?, nz16(1)?, ());
     for (completed, index) in [2, 0, 3, 1].into_iter().enumerate() {
         let id = entries[index]
@@ -172,6 +196,19 @@ fn shared_resources_retire_after_last_out_of_order_terminal() -> Result<(), Stri
         let terminal = check(directory.terminal(epoch, check(Completion::parse(&bytes))?))?
             .ok_or_else(|| "nonterminal".to_owned())?;
         let retirement = check(pool.claim(terminal, |_| true))?;
+        let tx_owner::Retirement {
+            identity,
+            terminal,
+            owner,
+        } = retirement;
+        let Owner::Segment(segment) = owner else {
+            return Err("unexpected ordinary packet".to_owned());
+        };
+        let retirement = tx_owner::Retirement {
+            identity,
+            terminal,
+            owner: segment,
+        };
         let rejected = other
             .complete(retirement, drop)
             .err()
@@ -205,8 +242,14 @@ fn quiesced_drain_and_unpublished_cancellation() -> Result<(), String> {
     let mut pool = check(Pool::new(epoch, layout, 0, &mut slots))?;
     let mut aggregate = Aggregate::new(identity(1)?, nz16(2)?, 42);
     let mut entries = [
-        Submission::new(check(aggregate.segment(10))?, command(0)?),
-        Submission::new(check(aggregate.segment(11))?, command(1)?),
+        Submission::new(
+            Owner::<u32, _>::Segment(check(aggregate.segment(10))?),
+            command(0)?,
+        ),
+        Submission::new(
+            Owner::<u32, _>::Segment(check(aggregate.segment(11))?),
+            command(1)?,
+        ),
     ];
     let backend = Backend::default();
     let mut ring = Source::new(check(Geometry::new(8, 32))?, backend.clone());
@@ -244,6 +287,9 @@ fn quiesced_drain_and_unpublished_cancellation() -> Result<(), String> {
             .ok_or_else(|| "missing identity".to_owned())?;
         let segment = check(pool.drain_quiesced(epoch, identity.cookie))?
             .ok_or_else(|| "owner missing".to_owned())?;
+        let Owner::Segment(segment) = segment else {
+            return Err("unexpected ordinary packet".to_owned());
+        };
         let done = check(
             aggregate.drain_quiesced(epoch, segment, |extension| extensions.push(extension)),
         )?;

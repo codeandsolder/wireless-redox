@@ -66,6 +66,13 @@ impl<T> Segment<T> {
     }
 }
 
+/// Ordinary packets and TSO segments share the same hardware cookie pools.
+#[derive(Debug)]
+pub enum Owner<P, E> {
+    Packet(P),
+    Segment(Segment<E>),
+}
+
 #[derive(Debug)]
 enum State<T> {
     Prepared(T),
@@ -137,7 +144,7 @@ impl<T> Aggregate<T> {
     /// # Errors
     /// Returns the extension intact if the aggregate is no longer prepared
     /// or all segment identities have already been issued.
-    pub fn segment<E>(&mut self, extension: E) -> Result<Segment<E>, OwnerError<E>> {
+    pub const fn segment<E>(&mut self, extension: E) -> Result<Segment<E>, OwnerError<E>> {
         let reason = if !matches!(self.state, State::Prepared(_)) {
             Some(Error::WrongState)
         } else if self.issued == self.count.get() {
@@ -160,10 +167,10 @@ impl<T> Aggregate<T> {
         })
     }
 
-    fn validate_batch<E>(
+    fn validate_batch<P, E>(
         &self,
-        pool: &Pool<'_, Segment<E>>,
-        entries: &[Submission<Segment<E>>],
+        pool: &Pool<'_, Owner<P, E>>,
+        entries: &[Submission<Owner<P, E>>],
     ) -> Result<(), Error> {
         if !matches!(self.state, State::Prepared(_)) {
             return Err(Error::WrongState);
@@ -175,7 +182,9 @@ impl<T> Aggregate<T> {
             return Err(Error::InvalidBatch);
         }
         for (index, entry) in entries.iter().enumerate() {
-            let segment = entry.owner().ok_or(Error::InvalidBatch)?;
+            let Some(Owner::Segment(segment)) = entry.owner() else {
+                return Err(Error::InvalidBatch);
+            };
             if segment.aggregate != self.identity || usize::from(segment.index) != index {
                 return Err(Error::InvalidBatch);
             }
@@ -195,13 +204,13 @@ impl<T> Aggregate<T> {
     /// Rejects partial, reordered or mixed aggregates. A failed TX transaction
     /// restores the prepared shared owner and returns every extension owner
     /// to its submission record, with no visible descriptor or accounting.
-    pub fn submit<B: SourceIo, E, W>(
+    pub fn submit<B: SourceIo, P, E, W>(
         &mut self,
-        pool: &mut Pool<'_, Segment<E>>,
+        pool: &mut Pool<'_, Owner<P, E>>,
         ring: &mut Source<B>,
-        entries: &mut [Submission<Segment<E>>],
+        entries: &mut [Submission<Owner<P, E>>],
         write: impl FnMut(&mut B, Slot, &[u8; tcl::COMMAND_BYTES]) -> Result<(), W>,
-        account: impl FnOnce(&[Submission<Segment<E>>]),
+        account: impl FnOnce(&[Submission<Owner<P, E>>]),
     ) -> Result<u32, SubmitError<W>> {
         self.validate_batch(pool, entries)
             .map_err(SubmitError::Aggregate)?;
