@@ -27,7 +27,9 @@ typedef uint16_t u16;
 typedef uint16_t __le16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#ifndef __attribute_const__
 #define __attribute_const__
+#endif
 #define cpu_to_le16(x) (x)
 #define IEEE80211_QOS_CTL_LEN 2
 #define IEEE80211_HT_CTL_LEN 4
