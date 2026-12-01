@@ -33,6 +33,17 @@ printf '%s  %s\n' 0bbab79560ba20e45cb87c319a5bb895108cb578a73b1398f76dfc170be387
 sed -n '/^+[^+]/s/^+//p' "$work/712.patch" > "$work/ini-added.c"
 sed -n '/^#define QMI_WLANFW_INI_FILE_DOWNLOAD_REQ_/p; /^struct qmi_wlanfw_ini_file_download_req_msg_v01 {/,/^};/p' "$work/ini-added.c" >> "$work/qmi-ath.inc"
 sed -n '/^static const struct qmi_elem_info qmi_wlanfw_ini_file_download_req_msg_v01_ei\[\]/,/^};/p' "$work/ini-added.c" >> "$work/qmi-tables.inc"
+# WLAN runtime schema plus the actual IPQ5332/QCN6432 CE tables.
+sed -n '/^#define QMI_WLANFW_WLAN_MODE_REQ_/p; /^#define QMI_WLANFW_WLAN_CFG_REQ_/p; /^#define ATH12K_QMI_WLANFW_WLAN_INI_REQ_/p; /^#define QMI_WLANFW_WLAN_INI_REQ_/p; /^#define QMI_WLANFW_MAX_STR_LEN_V01/p; /^#define QMI_WLANFW_MAX_NUM_CE_V01/p; /^#define QMI_WLANFW_MAX_NUM_SVC_V01/p; /^#define QMI_WLANFW_MAX_NUM_SHADOW_REG/p; /^struct qmi_wlanfw_ce_tgt_pipe_cfg_s_v01 {/,/^};/p; /^struct qmi_wlanfw_ce_svc_pipe_cfg_s_v01 {/,/^};/p; /^struct qmi_wlanfw_shadow_reg_cfg_s_v01 {/,/^};/p; /^struct qmi_wlanfw_shadow_reg_v3_cfg_s_v01 {/,/^};/p; /^struct qmi_wlanfw_wlan_mode_req_msg_v01 {/,/^};/p; /^struct qmi_wlanfw_wlan_cfg_req_msg_v01 {/,/^};/p; /^struct qmi_wlanfw_wlan_ini_req_msg_v01 {/,/^};/p' "$work/qmi.h" >> "$work/qmi-ath.inc"
+sed -n '/^static const struct qmi_elem_info qmi_wlanfw_ce_tgt_pipe_cfg_s_v01_ei\[\]/,/^};/p; /^static const struct qmi_elem_info qmi_wlanfw_ce_svc_pipe_cfg_s_v01_ei\[\]/,/^};/p; /^static const struct qmi_elem_info qmi_wlanfw_shadow_reg_cfg_s_v01_ei\[\]/,/^};/p; /^static const struct qmi_elem_info qmi_wlanfw_shadow_reg_v3_cfg_s_v01_ei\[\]/,/^};/p; /^static const struct qmi_elem_info qmi_wlanfw_wlan_mode_req_msg_v01_ei\[\]/,/^};/p; /^static const struct qmi_elem_info qmi_wlanfw_wlan_cfg_req_msg_v01_ei\[\]/,/^};/p; /^static const struct qmi_elem_info qmi_wlanfw_wlan_ini_req_msg_v01_ei\[\]/,/^};/p' "$work/qmi.c" >> "$work/qmi-tables.inc"
+for file in ce.h htc.h wifi7/ce.c; do
+    tar --zstd -xOf "$archive" "backports-7.2/drivers/net/wireless/ath/ath12k/$file" > "$work/$(basename "$file")"
+done
+sed -n '/^#define CE_ATTR_FLAGS /p; /^#define CE_ATTR_DIS_INTR[[:space:]]/p; /^#define PIPEDIR_/p; /^struct service_to_pipe {/,/^};/p; /^struct ce_pipe_config {/,/^};/p' "$work/ce.h" > "$work/ce-profile.inc"
+sed -n '/^enum ath12k_htc_svc_gid {/,/^};/p; /^#define SVC(group, idx)/{p;n;p;}; /^enum ath12k_htc_svc_id {/,/^};/p' "$work/htc.h" >> "$work/ce-profile.inc"
+sed -n '/^const struct ce_pipe_config ath12k_wifi7_target_ce_config_wlan_ipq5332\[\]/,/^};/p' "$work/ce.c" >> "$work/ce-profile.inc"
+printf 'const struct service_to_pipe\n' >> "$work/ce-profile.inc"
+sed -n '/^ath12k_wifi7_target_service_to_ce_map_wlan_ipq5332\[\] = {/,/^};/p' "$work/ce.c" >> "$work/ce-profile.inc"
 sed -n '14,63p;67,432p;745,786p' "$work/qmi-encdec.c" > "$work/qmi-encoder.inc"
 "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/qmi_oracle.c" -o "$work/oracle.o"
 "$@" "$work/oracle.o" -o "$work/oracle"
@@ -40,4 +51,4 @@ sed -n '14,63p;67,432p;745,786p' "$work/qmi-encdec.c" > "$work/qmi-encoder.inc"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example qmi_reference < "$work/c-requests" > "$work/rust-grants"
 cmp "$work/c-grants" "$work/rust-grants"
-printf 'Decoded 4,096 original C QMI memory requests and matched 4,096 grants and 4,096 host capability datagrams and 512 complete file transfers.\n'
+printf 'Decoded 4,096 original C QMI memory requests and matched 4,096 grants and 4,096 host capability datagrams, 512 complete file transfers, 512 WLAN startup sequences and the original IPQ5332 CE profile.\n'

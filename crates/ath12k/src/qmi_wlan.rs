@@ -203,7 +203,7 @@ impl Route {
         }
     }
 
-    fn set(slot: &mut Option<u8>, pipe: u8) -> Result<(), RouteError> {
+    const fn set(slot: &mut Option<u8>, pipe: u8) -> Result<(), RouteError> {
         if slot.is_some() {
             return Err(RouteError::DuplicateDirection);
         }

@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::NonZeroU64;
 use std::io::{self, Read, Write};
+use wireless_ath12k::ce_profile;
 use wireless_ath12k::qmi::{
     Datagram, Header, Kind, MemoryGrant, MemoryRequest, MemoryType, encode_memory_grants,
 };
 use wireless_ath12k::qmi_download::{BoardKind, File, MAX_DATAGRAM_BYTES, Status, Transfer};
 use wireless_ath12k::qmi_host::{Chip, HostCapabilities, Topology};
 use wireless_ath12k::qmi_session::{Endpoint, Identity, Session};
+use wireless_ath12k::qmi_wlan::{
+    self, Configuration, Direction, MAX_CONFIG_DATAGRAM, Mode, OperatingMode, ServicePipe,
+    TargetPipe,
+};
 use wireless_ath12k::transport::BootIdentity;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -77,6 +82,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for sample in 0u32..512 {
         emit_download(sample, &mut output)?;
     }
+    for sample in 0u32..512 {
+        emit_wlan(sample, false, &mut output)?;
+    }
+    emit_wlan(512, true, &mut output)?;
     output.flush()?;
     Ok(())
 }
@@ -194,6 +203,60 @@ fn emit_download(sample: u32, output: &mut impl Write) -> Result<(), Box<dyn std
     }
     if transfer.status() != Status::Complete || transfer.acknowledged_bytes() != total {
         return Err("file transfer did not complete".into());
+    }
+    Ok(())
+}
+
+fn emit_wlan(
+    sample: u32,
+    actual: bool,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let targets: Vec<_> = (0..sample % 13)
+        .map(|i| TargetPipe {
+            number: i,
+            direction: Direction((sample + i) % 5),
+            entries: sample * 16 + i,
+            max_bytes: 256 + i * 64,
+            flags: 0x8000_0000 | sample,
+        })
+        .collect();
+    let services: Vec<_> = (0..(sample * 3) % 25)
+        .map(|i| ServicePipe {
+            service: 0x100 + sample + i,
+            direction: Direction((sample + i) % 5),
+            pipe: i % 12,
+        })
+        .collect();
+    let shadow: Vec<_> = (0..(sample * 7) % 61)
+        .map(|i| 0x1234_0000 + sample * 256 + i * 4)
+        .collect();
+    let config = if actual {
+        ce_profile::WLAN
+    } else {
+        Configuration {
+            target: &targets,
+            services: &services,
+            shadow_v3: (sample % 3 != 0).then_some(shadow.as_slice()),
+        }
+    };
+    let id = u16::try_from(sample)?;
+    let mut buffer = [0; MAX_CONFIG_DATAGRAM];
+    let length =
+        qmi_wlan::logging(id, sample % 2 != 0, &mut buffer).map_err(|e| format!("{e:?}"))?;
+    output.write_all(&buffer[..length])?;
+    let length = config
+        .encode(id, &mut buffer)
+        .map_err(|e| format!("{e:?}"))?;
+    output.write_all(&buffer[..length])?;
+    let mode = if sample % 2 == 0 {
+        OperatingMode::Normal
+    } else {
+        OperatingMode::FactoryTest
+    };
+    for mode in [Mode::On(mode), Mode::Off] {
+        let length = mode.encode(id, &mut buffer).map_err(|e| format!("{e:?}"))?;
+        output.write_all(&buffer[..length])?;
     }
     Ok(())
 }

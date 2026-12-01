@@ -19,6 +19,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int32_t s32;
 typedef uint16_t __le16;
+typedef uint32_t __le32;
+#define __cpu_to_le32(x) ((u32)(x))
 #define __packed __attribute__((packed))
 #define U8_MAX UINT8_MAX
 #define ETOOSMALL 525
@@ -33,6 +35,7 @@ typedef uint16_t __le16;
 #include "qmi-ath.inc"
 #include "qmi-tables.inc"
 #include "qmi-encoder.inc"
+#include "ce-profile.inc"
 
 static void emit(FILE *stream, int type, unsigned id, unsigned txn,
                  const struct qmi_elem_info *schema, const void *value,
@@ -176,6 +179,58 @@ static void download(unsigned sample)
     }
 }
 
+static void wlan(unsigned sample, bool actual)
+{
+    struct qmi_wlanfw_wlan_ini_req_msg_v01 ini = { .enable_fwlog_valid = 1, .enable_fwlog = sample % 2 };
+    struct qmi_wlanfw_wlan_mode_req_msg_v01 mode = { .hw_debug_valid = 1 };
+    struct qmi_wlanfw_wlan_cfg_req_msg_v01 config = {0};
+    config.host_version_valid = config.tgt_cfg_valid = config.svc_cfg_valid = 1;
+    strcpy(config.host_version, "WIN");
+    if (actual) {
+        config.tgt_cfg_len = sizeof(ath12k_wifi7_target_ce_config_wlan_ipq5332) /
+                             sizeof(ath12k_wifi7_target_ce_config_wlan_ipq5332[0]);
+        config.svc_cfg_len = sizeof(ath12k_wifi7_target_service_to_ce_map_wlan_ipq5332) /
+                             sizeof(ath12k_wifi7_target_service_to_ce_map_wlan_ipq5332[0]);
+        for (u32 i = 0; i < config.tgt_cfg_len; ++i) {
+            const struct ce_pipe_config *p = &ath12k_wifi7_target_ce_config_wlan_ipq5332[i];
+            config.tgt_cfg[i] = (struct qmi_wlanfw_ce_tgt_pipe_cfg_s_v01){
+                p->pipenum, p->pipedir, p->nentries, p->nbytes_max, p->flags
+            };
+        }
+        for (u32 i = 0; i < config.svc_cfg_len; ++i) {
+            const struct service_to_pipe *p = &ath12k_wifi7_target_service_to_ce_map_wlan_ipq5332[i];
+            config.svc_cfg[i] = (struct qmi_wlanfw_ce_svc_pipe_cfg_s_v01){
+                p->service_id, p->pipedir, p->pipenum
+            };
+        }
+    } else {
+        config.tgt_cfg_len = sample % 13;
+        config.svc_cfg_len = (sample * 3) % 25;
+        config.shadow_reg_v3_valid = sample % 3 != 0;
+        config.shadow_reg_v3_len = (sample * 7) % 61;
+        for (u32 i = 0; i < config.tgt_cfg_len; ++i)
+            config.tgt_cfg[i] = (struct qmi_wlanfw_ce_tgt_pipe_cfg_s_v01){
+                i, (sample + i) % 5, sample * 16 + i, 256 + i * 64, 0x80000000u | sample
+            };
+        for (u32 i = 0; i < config.svc_cfg_len; ++i)
+            config.svc_cfg[i] = (struct qmi_wlanfw_ce_svc_pipe_cfg_s_v01){
+                0x100 + sample + i, (sample + i) % 5, i % 12
+            };
+        for (u32 i = 0; i < config.shadow_reg_v3_len; ++i)
+            config.shadow_reg_v3[i].addr = 0x12340000 + sample * 256 + i * 4;
+    }
+    emit(stdout, QMI_REQUEST, ATH12K_QMI_WLANFW_WLAN_INI_REQ_V01, sample,
+         qmi_wlanfw_wlan_ini_req_msg_v01_ei, &ini, QMI_WLANFW_WLAN_INI_REQ_MSG_V01_MAX_LEN);
+    emit(stdout, QMI_REQUEST, QMI_WLANFW_WLAN_CFG_REQ_V01, sample,
+         qmi_wlanfw_wlan_cfg_req_msg_v01_ei, &config, QMI_WLANFW_WLAN_CFG_REQ_MSG_V01_MAX_LEN);
+    mode.mode = sample % 2;
+    emit(stdout, QMI_REQUEST, QMI_WLANFW_WLAN_MODE_REQ_V01, sample,
+         qmi_wlanfw_wlan_mode_req_msg_v01_ei, &mode, QMI_WLANFW_WLAN_MODE_REQ_MSG_V01_MAX_LEN);
+    mode.mode = 4;
+    emit(stdout, QMI_REQUEST, QMI_WLANFW_WLAN_MODE_REQ_V01, sample,
+         qmi_wlanfw_wlan_mode_req_msg_v01_ei, &mode, QMI_WLANFW_WLAN_MODE_REQ_MSG_V01_MAX_LEN);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2)
@@ -213,5 +268,8 @@ int main(int argc, char **argv)
     }
     for (unsigned sample = 0; sample < 512; ++sample)
         download(sample);
+    for (unsigned sample = 0; sample < 512; ++sample)
+        wlan(sample, false);
+    wlan(512, true);
     return fclose(requests) || fflush(stdout) ? EXIT_FAILURE : EXIT_SUCCESS;
 }

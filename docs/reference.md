@@ -515,3 +515,30 @@ cddc97c3999149e28f42fe0a2f5ede28868d7506 (SHA-256
 0bbab79560ba20e45cb87c319a5bb895108cb578a73b1398f76dfc170be387a0).
 WLAN configuration, logging and operating-mode negotiation follow this
 bootstrap; actual Linux/remoteproc integration remains a separate gate.
+
+### WLAN start, stop and shared copy-engine configuration
+
+After the firmware-ready and platform gates, the same QMI owner sends
+WLAN_INI (0x2f, firmware logging), WLAN_CFG (0x23), then WLAN_MODE (0x22).
+The runtime is admitted only after the mode acknowledgment. The original
+firmware host-version string is WIN, not the operating system identity.
+The target CE/service arrays carry explicit one-byte counts, little-endian
+records and optional shadow v3 addresses. The original driver does not
+send legacy shadow-register records. Count limits are checked without
+silent truncation. An empty optional array differs from absence.
+
+`ce_profile` shares the IPQ5332/QCN6432 12 target and host CE entries and
+19 service mappings from backports-7.2 `ath12k/wifi7/ce.c` (QCN6432
+explicitly reuses the tables in Wave 7 patch 701). `firmware_boot`
+retains the exact advertised configuration; its HTC startup resolves
+control pipes from that table, validates service identity and permits
+only one transport initialization per service. Subsequent HTC service
+routes use the same table, rejecting ambiguous assignments and missing
+directions; one-way log/diagnostic services remain representable.
+An acknowledged OFF disables runtime admission, but neither OFF nor
+QRTR removal proves DMA quiescence. The kernel owner must still stop
+and drain interrupts, CE, SRNG and packet mappings.
+
+The QMI reference script extends its corpus with 512 generated WLAN
+INI/config/mode-on/mode-off sequences and a sequence using the exact
+original IPQ5332 target and service tables extracted from the archive.
