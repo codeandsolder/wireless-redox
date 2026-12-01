@@ -26,7 +26,7 @@ use crate::{
     rx_owner::{CpuBuffer, Mapping},
     rx_reinject::{self, QueueMode, Request, Window},
     rx_route::Event,
-    rx_wire::RX_DMA_BYTES,
+    rx_wire::{MetadataVersion, RX_DMA_BYTES, ReoDestination},
 };
 use wireless_mac80211::rx_security::{self, Algorithm, KeyEpoch, Keys, Scope, Ticket, Traffic};
 
@@ -36,6 +36,7 @@ pub struct Live<'a, 'r, K> {
     pub registry: &'a Registry<'r>,
     pub keys: Option<&'a Keys<K>>,
     pub allocation: Allocation,
+    pub metadata_version: MetadataVersion,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,6 +45,7 @@ struct Session {
     peer: Resolved,
     peer_id: u16,
     allocation: Allocation,
+    metadata_version: MetadataVersion,
     key: Option<KeyEpoch>,
     traffic: Traffic,
 }
@@ -245,6 +247,7 @@ fn inspect<T, K>(
         peer,
         peer_id: metadata.mpdu.peer_id,
         allocation: live.allocation,
+        metadata_version: live.metadata_version,
         key,
         traffic,
     };
@@ -372,7 +375,9 @@ impl<'a, T> Collector<'a, T> {
         owners: &mut [Option<Stored<Packet<T>>>],
     ) -> Result<Prepared<T>, Error> {
         let session = self.session.ok_or(Error::WrongSession)?;
-        if live.allocation != session.allocation {
+        if live.allocation != session.allocation
+            || live.metadata_version != session.metadata_version
+        {
             return Err(Error::WrongQueue);
         }
         session.check(live.registry, live.keys)?;
@@ -530,8 +535,15 @@ impl<T> Prepared<T> {
 pub struct ReplaySlot(Option<Reassembly>);
 
 impl ReplaySlot {
-    pub(crate) fn check_live<K>(&self, live: &Live<'_, '_, K>) -> Result<(), Error> {
-        self.0.as_ref().ok_or(Error::WrongOwner)?.check_live(live)
+    pub(crate) fn check_live<K>(
+        &self,
+        live: &Live<'_, '_, K>,
+        lookup: Option<u32>,
+    ) -> Result<(), Error> {
+        self.0
+            .as_ref()
+            .ok_or(Error::WrongOwner)?
+            .check_live(live, lookup)
     }
 
     /// Retire the ticket on an unpublished cancellation, terminal drop,
@@ -563,16 +575,55 @@ pub(crate) struct Reassembly {
 }
 
 impl Reassembly {
-    pub(crate) fn check_live<K>(&self, live: &Live<'_, '_, K>) -> Result<(), Error> {
-        if live.allocation != self.session.allocation {
+    pub(crate) fn check_live<K>(
+        &self,
+        live: &Live<'_, '_, K>,
+        lookup: Option<u32>,
+    ) -> Result<(), Error> {
+        if live.allocation != self.session.allocation
+            || live.metadata_version != self.session.metadata_version
+        {
             return Err(Error::WrongQueue);
         }
         self.session.check(live.registry, live.keys)?;
+        if let Some(raw) = lookup {
+            let origin = crate::rx_route::Origin {
+                device: self.session.peer.spec.device,
+                boot: self.session.peer.boot,
+                link: Some(self.session.peer.spec.hardware_link),
+                pdev: Some(self.session.peer.spec.pdev),
+            };
+            self.check_route(live.registry, origin, raw)?;
+            // Lookup selects the peer namespace actually bound to the queue.
+            let expected = match self.session.allocation.peer() {
+                Peer::Link(id) => id,
+                Peer::Mld(id) => id | peer::MLD_BIT,
+            };
+            if self.session.metadata_version.decode(raw).peer != expected {
+                return Err(Error::WrongQueue);
+            }
+        }
         if let Some(ticket) = &self.ticket {
             live.keys
                 .ok_or(Error::Unauthenticated)?
                 .check_ticket(ticket)
                 .map_err(Error::Key)?;
+        }
+        Ok(())
+    }
+
+    fn check_route(
+        &self,
+        registry: &Registry<'_>,
+        origin: crate::rx_route::Origin,
+        raw: u32,
+    ) -> Result<(), Error> {
+        if registry
+            .resolve_metadata(origin, self.session.metadata_version.decode(raw))
+            .map_err(Error::Peer)?
+            != self.session.peer
+        {
+            return Err(Error::WrongPeer);
         }
         Ok(())
     }
@@ -589,11 +640,11 @@ impl Reassembly {
         registry: &Registry<'_>,
         keys: Option<&mut Keys<K>>,
         queue: &Queue<Q>,
-        routing: (crate::rx_route::Origin, Metadata),
+        routing: (crate::rx_route::Origin, Metadata, ReoDestination),
         raw: &'a [u8],
         policy: Policy,
     ) -> Result<(Received<'a>, ReplayAdmitted), Error> {
-        let (origin, metadata) = routing;
+        let (origin, metadata, event) = routing;
         if queue.state() != State::Live
             || queue.allocation() != self.session.allocation
             || origin.boot != self.session.peer.boot
@@ -604,6 +655,14 @@ impl Reassembly {
             return Err(Error::WrongQueue);
         }
         self.session.check(registry, keys.as_deref())?;
+        self.check_route(registry, origin, event.mpdu().metadata())?;
+        if event
+            .mpdu()
+            .tid()
+            .is_some_and(|tid| tid != self.session.allocation.tid().get())
+        {
+            return Err(Error::WrongQueue);
+        }
         if raw.get(..self.header_len) != Some(&self.first_header[..self.header_len])
             || metadata.mpdu.peer_id != self.session.peer_id
             || metadata.mpdu.sequence() != self.sequence
