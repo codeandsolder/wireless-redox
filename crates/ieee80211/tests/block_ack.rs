@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Block Ack and QoS field coverage over the complete finite wire domain.
+//! Block Ack and `QoS` field coverage over the complete finite wire domain.
 
 use wireless_ieee80211::{
     block_ack::{
