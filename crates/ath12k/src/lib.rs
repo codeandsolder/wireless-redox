@@ -32,3 +32,4 @@ pub mod tx_aggregate;
 pub mod tx_owner;
 pub mod wbm;
 pub mod wmi;
+pub mod wmi_key;
