@@ -227,6 +227,33 @@ pub struct Ticket {
     last: PacketNumber,
 }
 
+/// A confirmed Michael mismatch for a live TKIP key and a replay-checked
+/// MSDU. Deliver once with the consumed RX owner; this does not authenticate
+/// the packet or advance its replay floor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MichaelFailure {
+    identity: Identity,
+    transmitter: [u8; 6],
+    first: PacketNumber,
+}
+
+impl MichaelFailure {
+    #[must_use = "identify the affected key and scope"]
+    pub const fn identity(self) -> Identity {
+        self.identity
+    }
+
+    #[must_use = "report the source of the failed MIC"]
+    pub const fn transmitter(self) -> [u8; 6] {
+        self.transmitter
+    }
+
+    #[must_use = "report the checked TSC of the first MPDU"]
+    pub const fn first(self) -> PacketNumber {
+        self.first
+    }
+}
+
 /// Evidence that replay state has been committed for one MPDU or
 /// complete fragment sequence. The adapter retains the exact associated
 /// packet ownership; a hardware-split MPDU receives one proof.
@@ -433,6 +460,35 @@ impl Suite for BipAlgorithm {
 }
 
 impl<K> Keys<K> {
+    /// Consume replay evidence after a confirmed whole-MSDU Michael mismatch.
+    /// Missing crypto evidence is not a mismatch. Only the trusted RX
+    /// verifier may call this, and the original owner must be discarded.
+    /// # Errors
+    /// Rejects stale tickets, non-TKIP keys, and invalid transmitters.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Consume the replay ticket on failure"
+    )]
+    pub fn michael_failure(
+        &self,
+        ticket: Ticket,
+        transmitter: [u8; 6],
+    ) -> Result<MichaelFailure, Error> {
+        self.check_ticket(&ticket)?;
+        if self.record(ticket.identity)?.algorithm != Algorithm::Tkip
+            || ticket.traffic == Traffic::Management
+            || transmitter[0] & 1 != 0
+            || transmitter == [0; 6]
+        {
+            return Err(Error::InvalidTraffic);
+        }
+        Ok(MichaelFailure {
+            identity: ticket.identity,
+            transmitter,
+            first: ticket.first,
+        })
+    }
+
     /// Receive-only group scopes ignore the unused TKIP transmit MIC key.
     #[must_use = "allocate replay state once for the live security scope"]
     pub const fn new(scope: Scope, receive_only: bool) -> Self {

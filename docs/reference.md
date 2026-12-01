@@ -375,3 +375,21 @@ enable/disable PN-check descriptors across the five data ciphers.
 Native tests require acknowledgement of the exact allocation-bound
 update before the queue becomes live and retain a failed queue for
 retirement rather than accepting data with uncertain configuration.
+
+### Management integrity and MIC notifications
+
+`scripts/bip-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+extracts the original mac80211 BIP AAD, IPN, CMAC and GMAC helpers.
+The crypto shim records the exact authenticated transcript (not an AES
+implementation); 16,384 cases cover both integrity key classes and all four
+BIP algorithms. Independent OpenSSL known-answer tags exercise the Rust
+provider contract. The WMI management RX tests cover the pinned 68-byte
+header, TLV-local payload bounds and current radio/association validation.
+
+The native cfg80211 MIC failure event follows
+`net/wireless/nl80211.c:nl80211_michael_mic_failure` and the pinned
+`include/uapi/linux/nl80211.h` (command 41, attributes 1/3/6/55/8/10).
+The event includes the verified first TSC in little-endian wire order;
+ordinary netlink integers use native endianness. Userspace retains the
+existing TKIP countermeasure policy. The kernel generic-netlink adapter
+must bind the event to the live interface and MLME multicast group.

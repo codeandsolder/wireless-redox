@@ -20,7 +20,7 @@ use wireless_ieee80211::{
 use wireless_mac80211::{
     rx_data::Role,
     rx_fragments::{PacketNumber, raw::Cipher},
-    rx_security::{self, Algorithm, KeyEpoch, Keys, Proof, Scope, Traffic},
+    rx_security::{self, Algorithm, KeyEpoch, Keys, MichaelFailure, Proof, Scope, Traffic},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +37,8 @@ pub enum Error {
     InvalidRoute,
     InvalidStorage,
     MissingMic,
+    MichaelMismatch,
+    MichaelFailure(MichaelFailure),
     Unencrypted,
 }
 
@@ -310,8 +312,15 @@ pub struct Part<'a> {
 /// The hardware MIC result is meaningful only if the negotiated firmware
 /// profile actually verified the entire TKIP MSDU. Otherwise the adapter
 /// verifies the retained MIC using the current key material.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MichaelStatus {
+    Verified,
+    Mismatch,
+    Unavailable,
+}
+
 pub trait MichaelVerifier<K> {
-    fn verify_stripped(&mut self, part: &Part<'_>, key: &K) -> bool;
+    fn verify_stripped(&mut self, part: &Part<'_>, key: &K) -> MichaelStatus;
 }
 
 /// Verify a retained raw TKIP Michael MIC across arbitrary DMA fragments.
@@ -355,7 +364,7 @@ pub fn verify_retained_michael(part: &Part<'_>, key: &[u8]) -> Result<(), Error>
         .fold(0, |difference, (a, b)| difference | (a ^ b))
         != 0
     {
-        return Err(Error::MissingMic);
+        return Err(Error::MichaelMismatch);
     }
     Ok(())
 }
@@ -505,10 +514,28 @@ fn admit_inner<'a, K: AsRef<[u8]>>(
         }
         let part = &parts[0];
         let material = table.material(key.identity())?;
-        if first.cipher == Cipher::TkipMichael && part.metadata.msdu.decap() == 0 {
-            verify_retained_michael(part, material.as_ref())?;
-        } else if !michael.verify_stripped(part, material) {
-            return Err(Error::MissingMic);
+        let status = if first.cipher == Cipher::TkipMichael && part.metadata.msdu.decap() == 0 {
+            match verify_retained_michael(part, material.as_ref()) {
+                Ok(()) => MichaelStatus::Verified,
+                Err(Error::MichaelMismatch) => MichaelStatus::Mismatch,
+                Err(error) => return Err(error),
+            }
+        } else {
+            michael.verify_stripped(part, material)
+        };
+        match status {
+            MichaelStatus::Verified => {}
+            MichaelStatus::Unavailable => return Err(Error::MissingMic),
+            MichaelStatus::Mismatch => {
+                if matches!(policy.role, Role::AccessPoint | Role::ApVlan | Role::P2pGo)
+                    && matches!(key.identity().scope, Scope::Group { .. })
+                {
+                    return Err(Error::InvalidProtection);
+                }
+                return Err(Error::MichaelFailure(
+                    table.michael_failure(ticket, first.peer.spec.address)?,
+                ));
+            }
         }
     }
     Ok(Admitted::Protected(table.commit_authenticated(ticket)?))

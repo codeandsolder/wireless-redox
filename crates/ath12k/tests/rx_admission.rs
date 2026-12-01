@@ -4,7 +4,8 @@ use wireless_ath12k::{
     htt::{MloPeerMap, PeerMap},
     peer::{Generations, LinkSlot, LinkSpec, MLD_BIT, MLD_COUNT, Mode, Registry, StationSlot},
     rx_admission::{
-        self, Admitted, Cleartext, Error, KeyTables, MichaelVerifier, Part, Policy, Route,
+        self, Admitted, Cleartext, Error, KeyTables, MichaelStatus, MichaelVerifier, Part, Policy,
+        Route,
     },
     rx_compact::Metadata,
     rx_route::{Event, Origin},
@@ -217,8 +218,8 @@ fn part<'a>(
 }
 struct Verify;
 impl MichaelVerifier<[u8; 32]> for Verify {
-    fn verify_stripped(&mut self, _part: &Part<'_>, _key: &[u8; 32]) -> bool {
-        false
+    fn verify_stripped(&mut self, _part: &Part<'_>, _key: &[u8; 32]) -> MichaelStatus {
+        MichaelStatus::Unavailable
     }
 }
 #[test]
@@ -441,18 +442,22 @@ fn tkip_mic_failure_leaves_floor_unchanged() -> TestResult {
         bad[34] ^= 1;
         let p = part(registry, &tables, 0, metadata, Span::linear(&bad))?;
         let mut output = [None];
-        assert_eq!(
-            rx_admission::admit(
-                registry,
-                &[p],
-                &mut tables,
-                POLICY,
-                &mut Verify,
-                &mut output
-            )
-            .err(),
-            Some(Error::MissingMic)
+        let failure = rx_admission::admit(
+            registry,
+            &[p],
+            &mut tables,
+            POLICY,
+            &mut Verify,
+            &mut output,
         );
+        let Err(Error::MichaelFailure(report)) = failure else {
+            return Err(format!("expected confirmed MIC failure: {failure:?}"));
+        };
+        assert_eq!(report.transmitter(), A);
+        assert_eq!(report.identity().scope, scope);
+        assert_eq!(report.identity().index, 0);
+        assert_eq!(report.first(), number(11)?);
+        assert!(output[0].is_none());
         let keys = tables.pairwise.as_deref().ok_or("keys")?;
         assert_eq!(
             check(keys.floor(

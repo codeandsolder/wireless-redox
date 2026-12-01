@@ -28,7 +28,9 @@ use crate::{
     rx_route::Event,
     rx_wire::{MetadataVersion, RX_DMA_BYTES, ReoDestination},
 };
-use wireless_mac80211::rx_security::{self, Algorithm, KeyEpoch, Keys, Scope, Ticket, Traffic};
+use wireless_mac80211::rx_security::{
+    self, Algorithm, KeyEpoch, Keys, MichaelFailure, Scope, Ticket, Traffic,
+};
 
 /// Live receive context supplied under the adapter's peer/key lifetime lock.
 #[derive(Debug)]
@@ -89,6 +91,8 @@ pub enum Error {
     Raw(raw::Error),
     Mac(rx_fragments::Error),
     MissingFirst,
+    MichaelFailure(MichaelFailure),
+    FailedSequence,
     Peer(peer::Error),
     Key(rx_security::Error),
     Normalize(rx_decap::Error),
@@ -269,6 +273,7 @@ pub struct Collector<'a, T> {
     set: Set<'a, Packet<T>>,
     session: Option<Session>,
     first_link: Option<FragmentLink>,
+    failed: bool,
 }
 
 impl<'a, T> Collector<'a, T> {
@@ -283,6 +288,7 @@ impl<'a, T> Collector<'a, T> {
             set: Set::new(slots, max_payload, timeout).map_err(Error::Mac)?,
             session: None,
             first_link: None,
+            failed: false,
         })
     }
 
@@ -301,6 +307,9 @@ impl<'a, T> Collector<'a, T> {
         input: &mut Option<Input<T>>,
         bytes: impl for<'b> Fn(&'b T) -> &'b [u8],
     ) -> Result<Admitted, Error> {
+        if self.failed {
+            return Err(Error::FailedSequence);
+        }
         let (session, fragment, end, number) =
             inspect(live, input.as_ref().ok_or(Error::WrongOwner)?, &bytes)?;
         if self
@@ -351,6 +360,7 @@ impl<'a, T> Collector<'a, T> {
     ) -> Result<(Drained, Option<ReturnRequest>), Error> {
         let result = self.set.drain(output).map_err(Error::Mac)?;
         self.session = None;
+        self.failed = false;
         Ok((
             result,
             self.first_link.take().map(FragmentLink::return_idle),
@@ -374,6 +384,9 @@ impl<'a, T> Collector<'a, T> {
         destination: &mut Option<T>,
         owners: &mut [Option<Stored<Packet<T>>>],
     ) -> Result<Prepared<T>, Error> {
+        if self.failed {
+            return Err(Error::FailedSequence);
+        }
         let session = self.session.ok_or(Error::WrongSession)?;
         if live.allocation != session.allocation
             || live.metadata_version != session.metadata_version
@@ -432,15 +445,27 @@ impl<'a, T> Collector<'a, T> {
             .split_at_mut_checked(DESCRIPTOR_BYTES)
             .ok_or(Error::InvalidExtent)?;
         let raw_len = raw.len().min(0x3fff);
-        let result = self
-            .set
-            .materialize_raw(
-                session.context,
-                michael_key,
-                |packet| packet.raw(&bytes),
-                &mut raw[..raw_len],
-            )
-            .map_err(Error::Raw)?;
+        let result = match self.set.materialize_raw(
+            session.context,
+            michael_key,
+            |packet| packet.raw(&bytes),
+            &mut raw[..raw_len],
+        ) {
+            Ok(result) => result,
+            Err(raw::Error::MichaelMismatch) => {
+                self.failed = true;
+                let failure = live
+                    .keys
+                    .ok_or(Error::Unauthenticated)?
+                    .michael_failure(
+                        ticket.ok_or(Error::Unauthenticated)?,
+                        session.peer.spec.address,
+                    )
+                    .map_err(Error::Key)?;
+                return Err(Error::MichaelFailure(failure));
+            }
+            Err(error) => return Err(Error::Raw(error)),
+        };
         let frame_bytes = u16::try_from(result.frame_bytes).map_err(|_| Error::InvalidExtent)?;
         header.copy_from_slice(&prefix);
         rx_compact::set_reassembled_length(header, frame_bytes).map_err(Error::Compact)?;

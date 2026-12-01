@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Native wireless control plane. Generic netlink transport and registration
+//! are provided by the kernel adapter, not duplicated in the wireless stack.
+#![no_std]
+
+pub mod nl80211;
