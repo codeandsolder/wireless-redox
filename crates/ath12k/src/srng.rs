@@ -182,6 +182,11 @@ impl<B: SourceIo> Source<B> {
         self.geometry.distance(self.published, self.head)
     }
 
+    #[must_use = "bound completion progress to published, unreclaimed entries"]
+    pub const fn outstanding(&self) -> u32 {
+        self.geometry.distance(self.reclaimed, self.published)
+    }
+
     #[must_use = "consumed descriptors are ready for software reclamation"]
     pub const fn consumed(&self) -> u32 {
         self.geometry.distance(self.reclaimed, self.remote)

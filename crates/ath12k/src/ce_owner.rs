@@ -29,6 +29,7 @@ pub enum Error {
     Occupied,
     MissingOwner,
     MissingInput,
+    StatusBeyondPublished,
     Length,
     Ring(srng::Error),
 }
@@ -382,7 +383,7 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
         })
     }
 
-    /// Retain the original CE nentries-2 receive target, independent of
+    /// Retain the original CE `nentries - 2` receive target, independent of
     /// how far hardware has consumed destination descriptors.
     #[must_use = "bound replenishment to the original receive capacity"]
     pub const fn needed(&self) -> u32 {
@@ -423,6 +424,10 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
     pub fn refresh(&mut self, identity: Identity) -> Result<u32, Error> {
         self.posted.live(identity)?;
         let count = self.status.refresh()?;
+        if self.status.available() > self.posted.ring.outstanding() {
+            self.posted.stop(identity)?;
+            return Err(Error::StatusBeyondPublished);
+        }
         self.posted.refresh(identity)?;
         Ok(count)
     }

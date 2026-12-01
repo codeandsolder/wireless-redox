@@ -58,7 +58,7 @@ impl Window {
             address[2],
             address[3],
             address[4],
-            (byte_swap as u8) << 1,
+            if byte_swap { 2 } else { 0 },
             len_lo,
             len_hi,
             id_lo,

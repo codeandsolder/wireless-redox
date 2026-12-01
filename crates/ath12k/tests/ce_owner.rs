@@ -322,3 +322,30 @@ fn receive_wrap_and_zero_status_retire_exactly_once() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn status_cannot_claim_unpublished_or_future_owner() -> Result<(), String> {
+    let dest = Backend::default();
+    let status = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut rx = check(Rx::new(PIPE, PROFILE, dest, status.clone(), &mut slots))?;
+    assert!(check(rx.stage(PIPE, &mut buffer(1, 256)?))?);
+    status.status(0, 64);
+    status.remote(4);
+    assert_eq!(
+        rx.refresh(PIPE),
+        Err(ce_owner::Error::StatusBeyondPublished)
+    );
+    assert_eq!(rx.publish(PIPE), Err(ce_owner::Error::Inactive));
+    assert!(matches!(
+        rx.complete(PIPE),
+        Err(IoError::Owner(ce_owner::Error::Inactive))
+    ));
+    assert_eq!(
+        check(rx.drain_quiesced(PIPE, 0))?
+            .ok_or("missing")?
+            .into_owner(),
+        1
+    );
+    Ok(())
+}
