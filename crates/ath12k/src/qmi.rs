@@ -24,6 +24,7 @@ pub enum Kind {
 pub struct MessageId(pub u16);
 
 impl MessageId {
+    pub const HOST_CAPABILITY: Self = Self(0x34);
     pub const REQUEST_MEMORY: Self = Self(0x35);
     pub const RESPOND_MEMORY: Self = Self(0x36);
     pub const MEMORY_READY: Self = Self(0x37);

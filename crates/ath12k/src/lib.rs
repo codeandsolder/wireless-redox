@@ -14,6 +14,7 @@ pub mod key_program;
 pub mod mgmt_tx;
 pub mod peer;
 pub mod qmi;
+pub mod qmi_host;
 pub mod release_layout;
 pub mod reo;
 pub mod reo_wire;

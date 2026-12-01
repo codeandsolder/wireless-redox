@@ -48,6 +48,83 @@ static void emit(FILE *stream, int type, unsigned id, unsigned txn,
     free(bytes);
 }
 
+/* Minimal platform state for the original WSI assignment helper. */
+struct ath12k_base {
+    struct { u8 index, hw_link_id_base; } wsi_info;
+    struct { u8 num_radios; } qmi;
+};
+struct ath12k_hw_group {
+    struct ath12k_base *ab[QMI_WLFW_MAX_NUM_MLO_CHIPS_V01];
+    int num_devices;
+    bool hw_link_id_init_done;
+};
+#include "qmi-host-helper.inc"
+
+static void host_caps(unsigned sample)
+{
+    struct qmi_wlanfw_host_cap_req_msg_v01 req = {0};
+    struct ath12k_base chips[QMI_WLFW_MAX_NUM_MLO_CHIPS_V01] = {0};
+    struct ath12k_hw_group group = {0};
+    unsigned count = 1 + sample % QMI_WLFW_MAX_NUM_MLO_CHIPS_V01;
+    unsigned local = (sample / 3) % count;
+    req.num_clients_valid = 1;
+    req.num_clients = 1;
+    req.mem_cfg_mode_valid = 1;
+    req.mem_cfg_mode = sample % 256;
+    req.bdf_support_valid = 1;
+    req.bdf_support = 1;
+    req.cal_done_valid = 1;
+    req.cal_done = (sample / 2) % 256;
+    if (sample & 0x1) {
+        req.m3_support_valid = 1;
+        req.m3_support = 1;
+        req.m3_cache_support_valid = 1;
+        req.m3_cache_support = 1;
+    }
+    if (sample & 0x2) {
+        req.nm_modem_valid = 1;
+        req.nm_modem = SLEEP_CLOCK_SELECT_INTERNAL_BIT | HOST_CSTATE_BIT |
+                       PLATFORM_CAP_PCIE_GLOBAL_RESET;
+    }
+    if (sample & 0x4) {
+        req.feature_list_valid = 1;
+        req.feature_list = UINT64_C(0x8000000000000000) | sample;
+    }
+    if (sample & 0x8) {
+        group.num_devices = count;
+        for (unsigned i = 0; i < count; ++i) {
+            unsigned wsi = (i + sample / 7) % count;
+            chips[i].wsi_info.index = (sample & 0x10) ? count - 1 - wsi : wsi;
+            chips[i].qmi.num_radios = 1 + (sample + i) % 2;
+            group.ab[i] = &chips[i];
+        }
+        ath12k_host_cap_hw_link_id_init(&group);
+        req.mlo_capable_valid = 1;
+        req.mlo_capable = 1;
+        req.mlo_chip_id_valid = 1;
+        req.mlo_chip_id = 3 + local * 7;
+        req.mlo_group_id_valid = 1;
+        req.mlo_group_id = sample % 251;
+        req.max_mlo_peer_valid = 1;
+        req.max_mlo_peer = sample + 1;
+        req.mlo_num_chips_valid = 1;
+        req.mlo_num_chips = count;
+        req.mlo_chip_info_valid = 1;
+        for (unsigned i = 0; i < count; ++i) {
+            struct wlfw_host_mlo_chip_info_s_v01 *info = &req.mlo_chip_info[i];
+            info->chip_id = 3 + i * 7;
+            info->num_local_links = chips[i].qmi.num_radios;
+            for (unsigned j = 0; j < info->num_local_links; ++j) {
+                info->hw_link_id[j] = chips[i].wsi_info.hw_link_id_base + j;
+                info->valid_mlo_link_id[j] = 1;
+            }
+        }
+    }
+    emit(stdout, QMI_REQUEST, QMI_WLANFW_HOST_CAP_REQ_V01, sample,
+         qmi_wlanfw_host_cap_req_msg_v01_ei, &req,
+         QMI_WLANFW_HOST_CAP_REQ_MSG_V01_MAX_LEN);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2)
@@ -81,6 +158,7 @@ int main(int argc, char **argv)
         emit(stdout, QMI_REQUEST, QMI_WLANFW_RESPOND_MEM_REQ_V01,
              sample, qmi_wlanfw_respond_mem_req_msg_v01_ei, &response,
              QMI_WLANFW_RESPOND_MEM_REQ_MSG_V01_MAX_LEN);
+        host_caps(sample);
     }
     return fclose(requests) || fflush(stdout) ? EXIT_FAILURE : EXIT_SUCCESS;
 }

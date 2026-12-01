@@ -20,7 +20,10 @@ printf '%s  %s\n' dfabf53ce8dd70df9e99feb7d71f6a9b20570da1168a265472c04d79a41f11
 # Exact verified source ranges: wire types and encoder, no decoder or kernel I/O.
 sed -n '25,79p' "$work/qmi-kernel.h" > "$work/qmi-kernel.inc"
 sed -n '/^#define ATH12K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01/p; /^#define QMI_WLANFW_MAX_NUM_MEM_CFG_V01/p; /^#define QMI_WLANFW_REQUEST_MEM_IND_/p; /^#define QMI_WLANFW_RESPOND_MEM_REQ_/p; /^struct qmi_wlanfw_mem_cfg_s_v01 {/,/^};/p; /^enum qmi_wlanfw_mem_type_enum_v01 {/,/^};/p; /^struct qmi_wlanfw_mem_seg_s_v01 {/,/^};/p; /^struct qmi_wlanfw_request_mem_ind_msg_v01 {/,/^};/p; /^struct qmi_wlanfw_mem_seg_resp_s_v01 {/,/^};/p; /^struct qmi_wlanfw_respond_mem_req_msg_v01 {/,/^};/p' "$work/qmi.h" > "$work/qmi-ath.inc"
+sed -n '/^#define QMI_WLANFW_HOST_CAP_REQ_/p; /^#define QMI_WLFW_MAX_NUM_GPIO_V01/p; /^#define QMI_WLANFW_MAX_PLATFORM_NAME_LEN_V01/p; /^#define QMI_WLANFW_MAX_HOST_DDR_RANGE_SIZE_V01/p; /^#define QMI_WLFW_MAX_NUM_MLO_CHIPS_V01/p; /^#define QMI_WLFW_MAX_NUM_MLO_LINKS_PER_CHIP_V01/p; /^struct qmi_wlanfw_host_ddr_range {/,/^};/p; /^enum qmi_wlanfw_host_build_type {/,/^};/p; /^struct wlfw_host_mlo_chip_info_s_v01 {/,/^};/p; /^struct qmi_wlanfw_host_cap_req_msg_v01 {/,/^};/p' "$work/qmi.h" >> "$work/qmi-ath.inc"
 sed -n '/^static const struct qmi_elem_info qmi_wlanfw_mem_cfg_s_v01_ei\[\]/,/^};/p; /^static const struct qmi_elem_info qmi_wlanfw_mem_seg_s_v01_ei\[\]/,/^};/p; /^static const struct qmi_elem_info qmi_wlanfw_request_mem_ind_msg_v01_ei\[\]/,/^};/p; /^static const struct qmi_elem_info qmi_wlanfw_mem_seg_resp_s_v01_ei\[\]/,/^};/p; /^static const struct qmi_elem_info qmi_wlanfw_respond_mem_req_msg_v01_ei\[\]/,/^};/p' "$work/qmi.c" > "$work/qmi-tables.inc"
+sed -n '/^static const struct qmi_elem_info wlfw_host_mlo_chip_info_s_v01_ei\[\]/,/^};/p; /^static const struct qmi_elem_info qmi_wlanfw_host_cap_req_msg_v01_ei\[\]/,/^};/p' "$work/qmi.c" >> "$work/qmi-tables.inc"
+sed -n '/^#define SLEEP_CLOCK_SELECT_INTERNAL_BIT/p; /^#define HOST_CSTATE_BIT/p; /^#define PLATFORM_CAP_PCIE_GLOBAL_RESET/p; /^static void ath12k_host_cap_hw_link_id_init(/,/^}/p' "$work/qmi.c" > "$work/qmi-host-helper.inc"
 sed -n '14,63p;67,432p;745,786p' "$work/qmi-encdec.c" > "$work/qmi-encoder.inc"
 "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/qmi_oracle.c" -o "$work/oracle.o"
 "$@" "$work/oracle.o" -o "$work/oracle"
@@ -28,4 +31,4 @@ sed -n '14,63p;67,432p;745,786p' "$work/qmi-encdec.c" > "$work/qmi-encoder.inc"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example qmi_reference < "$work/c-requests" > "$work/rust-grants"
 cmp "$work/c-grants" "$work/rust-grants"
-printf 'Decoded 4,096 original C QMI memory requests and matched 4,096 complete grant datagrams.\n'
+printf 'Decoded 4,096 original C QMI memory requests and matched 4,096 grants and 4,096 host capability datagrams.\n'
