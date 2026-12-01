@@ -233,7 +233,7 @@ fn actual_retirement_commands_and_status_ring_correlate() -> Result<(), TestErro
         .detach(0, |_| Ok::<_, reo::Error>(()))
         .map_err(|_| TestError::Stage)?;
     assert!(
-        ring.stage_queue(&mut queue, 0, 0, Backend::write)
+        ring.stage_queue(&mut queue, 0, Backend::write)
             .map_err(|_| TestError::Stage)?
     );
     let delete = reo_wire::decode_status(&make_status(1, Kind::UpdateQueue, 0, 0))?;
@@ -244,21 +244,21 @@ fn actual_retirement_commands_and_status_ring_correlate() -> Result<(), TestErro
     assert_eq!(ring.publish(), 1);
     backend.consume_published();
     assert_eq!(ring.refresh()?, 1);
-    queue.apply_completion(ring.complete(boot, delete)?, 0)?;
+    queue.apply_completion(&ring.complete(boot, delete)?, 0)?;
     assert!(
         !ring
-            .stage_queue(&mut queue, 999, 999_000_000, Backend::write)
+            .stage_queue(&mut queue, 999_000_000, Backend::write)
             .map_err(|_| TestError::Stage)?
     );
     assert!(
-        ring.stage_queue(&mut queue, 1000, 1_000_000_000, Backend::write)
+        ring.stage_queue(&mut queue, 1_000_000_000, Backend::write)
             .map_err(|_| TestError::Stage)?
     );
     assert_eq!(ring.publish(), 1);
     backend.consume_published();
     assert_eq!(ring.refresh()?, 1);
     let failed = reo_wire::decode_status(&make_status(2, Kind::FlushCache, 0, 1))?;
-    queue.apply_completion(ring.complete(boot, failed)?, 1000)?;
+    queue.apply_completion(&ring.complete(boot, failed)?, 1000)?;
     assert_eq!(
         queue.state(),
         State::FlushPending {
@@ -267,21 +267,21 @@ fn actual_retirement_commands_and_status_ring_correlate() -> Result<(), TestErro
         }
     );
     assert!(
-        ring.stage_queue(&mut queue, 1100, 1_100_000_000, Backend::write)
+        ring.stage_queue(&mut queue, 1_100_000_000, Backend::write)
             .map_err(|_| TestError::Stage)?
     );
     assert_eq!(ring.publish(), 1);
     backend.consume_published();
     assert_eq!(ring.refresh()?, 1);
     let retry = reo_wire::decode_status(&make_status(3, Kind::FlushCache, 0, 0))?;
-    queue.apply_completion(ring.complete(boot, retry)?, 1100)?;
+    queue.apply_completion(&ring.complete(boot, retry)?, 1100)?;
     assert!(
-        ring.stage_queue(&mut queue, 1100, 1_100_000_000, Backend::write)
+        ring.stage_queue(&mut queue, 1_100_000_000, Backend::write)
             .map_err(|_| TestError::Stage)?
     );
     assert_eq!(ring.publish(), 1);
     let base = reo_wire::decode_status(&make_status(1, Kind::FlushCache, 0, 0))?;
-    queue.apply_completion(ring.complete(boot, base)?, 1100)?;
+    queue.apply_completion(&ring.complete(boot, base)?, 1100)?;
     assert_eq!(queue.reclaim().map_err(|_| TestError::Stage)?, 77);
     let state = backend.0.borrow();
     let addresses = state

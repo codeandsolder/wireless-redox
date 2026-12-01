@@ -753,7 +753,6 @@ impl<B: SourceIo> CommandRing<'_, B, Ticket> {
     pub fn stage_queue<T, E>(
         &mut self,
         queue: &mut Queue<T>,
-        now_ms: u64,
         now_ns: u64,
         write: impl FnOnce(&mut B, Slot, &[u8; crate::reo_wire::COMMAND_BYTES]) -> Result<(), E>,
     ) -> Result<bool, QueueSubmitError<E>> {
@@ -763,7 +762,7 @@ impl<B: SourceIo> CommandRing<'_, B, Ticket> {
         if queue.allocation.id.boot != self.boot {
             return Err(QueueStageError::State(Error::WrongBoot));
         }
-        queue.stage(now_ms, |ticket| {
+        queue.stage(now_ns / 1_000_000, |ticket| {
             let command = crate::reo_wire::Command::Retire(ticket.operation);
             self.stage(command.kind(), Some(ticket), now_ns, |io, slot, header| {
                 let entry = command.encode(header).map_err(DescriptorError::Wire)?;
@@ -782,7 +781,7 @@ impl<T> Queue<T> {
     /// Rejects an unrelated command kind, allocation or attempt.
     pub fn apply_completion(
         &mut self,
-        completion: Completion<Ticket>,
+        completion: &Completion<Ticket>,
         now_ms: u64,
     ) -> Result<(), Error> {
         if completion.status.kind() != completion.owner.operation.kind() {
