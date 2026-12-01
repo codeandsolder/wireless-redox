@@ -63,6 +63,7 @@ struct State {
 }
 
 /// A unique prepublication reservation, independent of packet/DMA ownership.
+///
 /// The caller keeps this token with the pending packet and must publish or
 /// cancel exactly once. Discarding it is valid only after the entire boot
 /// epoch has been quiesced and abandoned.
@@ -158,13 +159,14 @@ impl Transport {
         &mut self.endpoints[usize::from(endpoint.get())]
     }
 
-    fn allocation(&self, service: Service) -> Result<u8, Error> {
+    const fn allocation(&self, service: Service) -> Result<u8, Error> {
         match service {
-            Service(0) | Service::CONTROL => Err(Error::InvalidService),
             Service::WMI => Ok(self.wmi_allocation),
             Service::WMI_MAC1 if self.wmi_count >= 2 => Ok(self.wmi_allocation),
             Service::WMI_MAC2 if self.wmi_count >= 3 => Ok(self.wmi_allocation),
-            Service::WMI_MAC1 | Service::WMI_MAC2 => Err(Error::InvalidService),
+            Service(0) | Service::CONTROL | Service::WMI_MAC1 | Service::WMI_MAC2 => {
+                Err(Error::InvalidService)
+            }
             _ => Ok(0),
         }
     }
