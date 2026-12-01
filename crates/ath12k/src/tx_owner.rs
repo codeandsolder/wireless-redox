@@ -121,14 +121,12 @@ impl<'a, T> Pool<'a, T> {
     /// page range, and no outstanding owners.
     pub fn new(
         boot: BootIdentity,
-        first_page: u16,
+        layout: Layout,
+        pool: u16,
         slots: &'a mut [Slot<T>],
     ) -> Result<Self, Error> {
-        let page_size = usize::from(SPT_ENTRIES);
-        if slots.is_empty()
-            || !slots.len().is_multiple_of(page_size)
-            || usize::from(first_page) + slots.len() / page_size > usize::from(COOKIE_PAGES)
-        {
+        let first_page = layout.first_page(pool)?;
+        if slots.len() != layout.slots_per_pool() {
             return Err(Error::InvalidGeometry);
         }
         if slots
