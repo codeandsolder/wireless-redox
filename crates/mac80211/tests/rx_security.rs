@@ -248,7 +248,7 @@ fn deferred_fragment_replay_commit_and_key_scope_are_independent() -> Result<(),
     let identity = install(&mut keys, 3, Algorithm::Tkip, 1, Some(pn(10)?))?;
     let traffic = tid(7)?;
     let numbers = [pn(11)?, pn(16)?, pn(21)?];
-    let ticket = check(keys.preflight(identity, traffic, &numbers))?;
+    let _ticket = check(keys.preflight(identity, traffic, &numbers))?;
     // A failed MIC leaves the committed replay floor unchanged.
     assert_eq!(check(keys.floor(identity, traffic))?, Some(pn(10)?));
     let proof =
