@@ -293,12 +293,12 @@ doorbell and cancel any unpublished reservations after failure.
 
 ## Wi-Fi 7 RX refill, peer metadata and WBM release
 
-`scripts/rx-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+`scripts/rx-parity.sh ARCHIVE PATCH733 SCRATCH TARGET COMPILER [ARGS...]`
 extracts the original `wifi7/hal_rx.c` buffer-address constructor,
 reader and WBM RX error parser, and `wifi7/dp_rx.c` peer-ID decoder.
 All 65,536 refill address descriptors, 262,144 metadata records across
-four negotiated versions and 65,536 WBM RX parser cases matched.
-The WBM matrix covers converted/unconverted formats, every source,
+four negotiated versions and 131,072 WBM RX parser cases matched.
+The parser is patched with pinned Wave 7 patch 733 and both release layouts are extracted from original hardware parameters and TCL mappings. The WBM matrix covers converted/unconverted formats, every source,
 descriptor type and manager value, randomized remaining bits, and
 all parser-accepted fields used by the native RX core. Error codes
 are interpreted only when the push reason denotes an error.
@@ -308,3 +308,14 @@ converted identity. WBM converted RX instead carries only the low
 physical word alongside the cookie and converted VA. Origin routing
 checks both identities against the original radio's registered
 cookie directory. It does not dereference returned hardware VAs.
+
+
+## Compact QCN9274-family RX descriptors
+
+`scripts/rx-compact-parity.sh ARCHIVE PATCH737 SCRATCH TARGET COMPILER [ARGS...]`
+applies the pinned Wave 7 multi-buffer extraction fix (patch 737) to
+the original QCN9274 HAL. IPQ5332 and QCN6432 share this 128-byte
+prefix: 48 bytes MSDU-end and 80 bytes MPDU-start. The comparison
+covers descriptor size, offsets, qword masks, and 65,536 independently
+randomized first/terminal pairs across the 29 extracted metadata fields
+and transmitter address. Rust rejects incomplete terminal metadata.

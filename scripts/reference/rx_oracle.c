@@ -24,8 +24,10 @@ typedef u32 __le32;
 #define ath12k_warn(...) ((void)0)
 #define fallthrough __attribute__((fallthrough))
 #include "rx_definitions.inc"
+struct ath12k_hal { const struct ath12k_hw_hal_params *hal_params; };
 struct ath12k_dp {
     void *ab;
+    struct ath12k_hal *hal;
     struct { u32 invalid_rbm; } device_stats;
 };
 #include "rx_helpers.inc"
@@ -96,8 +98,14 @@ static void peer_metadata(struct ath12k_dp *dp, enum ath12k_peer_metadata_versio
         ath12k_wifi7_dp_rx_get_peer_id(dp, version, metadata), vdev, kind, link, lmac, device);
 }
 
-static void releases(struct ath12k_dp *dp)
+static void releases(struct ath12k_dp *dp, const struct ath12k_hw_hal_params *params,
+                     const struct ath12k_hal_tcl_to_wbm_rbm_map *map)
 {
+    dp->hal->hal_params = params;
+    printf("%u %u %u %u\n", params->rx_buf_rbm, params->rx_rel_ring_num,
+           ath12k_hal_rx_rel_rbm(params), params->wbm2sw_cc_enable);
+    for (unsigned int index = 0; index < DP_TCL_NUM_RING_MAX; index++)
+        printf("%u %u\n", map[index].wbm_ring_num, map[index].rbm_id);
     u32 random = 0x13579bdf;
     for (u32 i = 0; i < 65536; i++) {
         u32 words[8];
@@ -137,7 +145,8 @@ static void releases(struct ath12k_dp *dp)
 
 int main(void)
 {
-    struct ath12k_dp dp = {0};
+    struct ath12k_hal hal = {0};
+    struct ath12k_dp dp = { .hal = &hal };
     if (refill()) return 1;
     u32 random = 0x9a36c85d;
     for (u32 i = 0; i < 65536; i++) {
@@ -145,6 +154,7 @@ int main(void)
         for (unsigned int version = 0; version < 4; version++)
             peer_metadata(&dp, version, raw);
     }
-    releases(&dp);
+    releases(&dp, &ath12k_hw_hal_params_qcn9274, ath12k_hal_tcl_to_wbm_rbm_map_qcn9274);
+    releases(&dp, &ath12k_hw_hal_params_ipq5332, ath12k_hal_tcl_to_wbm_rbm_map_ipq5332);
     return ferror(stdout) ? 1 : 0;
 }

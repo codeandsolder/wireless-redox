@@ -3,10 +3,11 @@ use core::num::{NonZeroU32, NonZeroU64};
 use std::fmt::Debug;
 use wireless_ath12k::{
     cookie::{self, ConversionPage, Cookie, Directory},
+    release_layout::WAVE7,
     rx_route::{self, Device, Group, LINKS, Link},
     rx_wire::{
         self, BufferType, ErrorSource, LinkMetadata, MetadataVersion, PhysicalAddress, PushReason,
-        ReoDestination, SW3_RETURN_MANAGER, WbmRelease, Window,
+        ReoDestination, WbmRelease, Window,
     },
     transport::BootIdentity,
 };
@@ -44,7 +45,7 @@ const fn split64(value: u64) -> [u32; 2] {
     ]
 }
 fn reo(cookie: Cookie, address: u64, converted: u64, link: u8) -> Result<ReoDestination, String> {
-    let refill = check(check(Window::new(address))?.refill(cookie, SW3_RETURN_MANAGER))?;
+    let refill = check(check(Window::new(address))?.refill(cookie, WAVE7.rx().refill()))?;
     let [low, high] = refill.as_chunks::<4>().0 else {
         return Err("invalid refill".to_owned());
     };
@@ -81,7 +82,7 @@ fn wbm(
             [
                 va_low,
                 va_high,
-                source_bits | (u32::from(SW3_RETURN_MANAGER) << 9) | (1 << 16) | reason_bits,
+                source_bits | (u32::from(WAVE7.rx().release()) << 9) | (1 << 16) | reason_bits,
                 0xd800_0002,
                 0x1aba_1234,
                 5,
@@ -91,7 +92,7 @@ fn wbm(
         }
         None => [
             0x0010_0000,
-            (cookie.raw() << 12) | (u32::from(SW3_RETURN_MANAGER) << 8) | 0x12,
+            (cookie.raw() << 12) | (u32::from(WAVE7.rx().release()) << 8) | 0x12,
             source_bits | reason_bits,
             0xd800_0002,
             0x1aba_1234,
@@ -100,7 +101,7 @@ fn wbm(
             0,
         ],
     };
-    check(WbmRelease::parse(&bytes(words), SW3_RETURN_MANAGER))
+    check(WbmRelease::parse(&bytes(words), WAVE7.rx()))
 }
 
 #[test]
@@ -152,7 +153,7 @@ fn reo_and_both_wbm_overlays_and_metadata_domains() -> Result<(), String> {
                     assert_eq!(release.source(), source);
                     assert_eq!(release.converted(), converted);
                     assert_eq!(release.cookie(), cookie);
-                    assert_eq!(release.manager(), SW3_RETURN_MANAGER);
+                    assert_eq!(release.manager(), WAVE7.rx().release());
                     let expected = match reason {
                         0 => PushReason::Error(
                             u8::try_from(code).map_err(|error| format!("{error:?}"))?,
@@ -319,7 +320,7 @@ fn malformed_ring_entries_cannot_become_packet_owners() -> Result<(), String> {
             Err(rx_wire::Error::Truncated)
         );
         assert_eq!(
-            WbmRelease::parse(&[0; 32][..length], SW3_RETURN_MANAGER),
+            WbmRelease::parse(&[0; 32][..length], WAVE7.rx()),
             Err(rx_wire::Error::Truncated)
         );
     }
@@ -336,18 +337,42 @@ fn malformed_ring_entries_cannot_become_packet_owners() -> Result<(), String> {
     );
     descriptor[2] = 1 << 6;
     assert_eq!(
-        WbmRelease::parse(&bytes(descriptor), SW3_RETURN_MANAGER),
+        WbmRelease::parse(&bytes(descriptor), WAVE7.rx()),
         Err(rx_wire::Error::UnexpectedReleaseType)
     );
     descriptor[2] = 0;
     assert_eq!(
-        WbmRelease::parse(&bytes(descriptor), SW3_RETURN_MANAGER),
+        WbmRelease::parse(&bytes(descriptor), WAVE7.rx()),
         Err(rx_wire::Error::UnexpectedReleaseSource)
     );
     descriptor[2] = 1;
     assert_eq!(
-        WbmRelease::parse(&bytes(descriptor), SW3_RETURN_MANAGER),
+        WbmRelease::parse(&bytes(descriptor), WAVE7.rx()),
         Err(rx_wire::Error::InvalidReturnManager)
     );
+    Ok(())
+}
+
+#[test]
+fn wave7_rx_release_manager_does_not_alias_tx_ring_three() -> Result<(), String> {
+    use wireless_ath12k::release_layout::QCN9274;
+    for converted in [false, true] {
+        let cookie = check(Cookie::new(1, 2))?;
+        let mut descriptor = [0; 8];
+        descriptor[2] = 2;
+        if converted {
+            descriptor[0] = 0x1000;
+            descriptor[2] |= (1 << 16) | (u32::from(WAVE7.rx().release()) << 9);
+            descriptor[7] = cookie.raw() << 8;
+        } else {
+            descriptor[1] = (cookie.raw() << 12) | (u32::from(WAVE7.rx().release()) << 8);
+        }
+        let wire = bytes(descriptor);
+        assert!(WbmRelease::parse(&wire, WAVE7.rx()).is_ok());
+        assert_eq!(
+            WbmRelease::parse(&wire, QCN9274.rx()),
+            Err(rx_wire::Error::InvalidReturnManager)
+        );
+    }
     Ok(())
 }

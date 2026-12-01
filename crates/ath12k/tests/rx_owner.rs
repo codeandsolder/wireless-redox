@@ -6,9 +6,10 @@ use std::rc::Rc;
 use wireless_ath12k::{
     cookie::{ConversionPage, Cookie, Directory},
     cookie_pool,
+    release_layout::WAVE7,
     rx_owner::{Buffer, Error, OwnerSlot, Pool, Stop},
     rx_route::{Device, Group, LINKS, Link, Resolved},
-    rx_wire::{ReoDestination, SW3_RETURN_MANAGER, Window},
+    rx_wire::{ReoDestination, Window},
     srng::{Geometry, RemoteIo, Slot, Source, SourceIo},
     transport::BootIdentity,
 };
@@ -80,7 +81,7 @@ fn completion(
     converted: u64,
     link: u8,
 ) -> Result<Resolved, String> {
-    let refill = check(check(Window::new(address))?.refill(cookie, SW3_RETURN_MANAGER))?;
+    let refill = check(check(Window::new(address))?.refill(cookie, WAVE7.rx().refill()))?;
     let mut bytes = [0; 32];
     bytes[..8].copy_from_slice(&refill);
     bytes[20..28].copy_from_slice(&converted.to_le_bytes());
@@ -98,7 +99,7 @@ fn partial_refill_retries_unposted_pages_and_consumption_does_not_free_owner() -
         epoch,
         20,
         NonZeroU16::MIN,
-        SW3_RETURN_MANAGER,
+        WAVE7.rx(),
         &mut storage,
     ))?;
     let io = Io::default();
@@ -184,20 +185,8 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
         .map(|_| OwnerSlot::<Page<'_>>::vacant())
         .collect::<Vec<_>>();
     let mut slots_b = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
-    let mut pool_a = check(Pool::new(
-        a,
-        20,
-        NonZeroU16::MIN,
-        SW3_RETURN_MANAGER,
-        &mut slots_a,
-    ))?;
-    let mut pool_b = check(Pool::new(
-        b,
-        21,
-        NonZeroU16::MIN,
-        SW3_RETURN_MANAGER,
-        &mut slots_b,
-    ))?;
+    let mut pool_a = check(Pool::new(a, 20, NonZeroU16::MIN, WAVE7.rx(), &mut slots_a))?;
+    let mut pool_b = check(Pool::new(b, 21, NonZeroU16::MIN, WAVE7.rx(), &mut slots_b))?;
     let io = Io::default();
     let mut ring = Source::new(check(Geometry::new(4, 8))?, io.clone());
     let mut entries = [Some(Buffer::new(
