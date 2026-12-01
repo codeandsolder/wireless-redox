@@ -341,3 +341,16 @@ helpers. The native implementation is compared on 16,384 deterministic
 vectors covering all DS, QoS and HT header shapes and payload lengths
 0–1023. Native tests additionally verify streaming across fragment
 boundaries, including a split within the final eight-byte MSDU MIC.
+
+## RX format normalization
+
+`scripts/rx-decap-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+extracts original ath12k crypto-overhead and raw/native-Wi-Fi
+undecapsulation helpers together with Linux header-length, address-role
+and Ethernet conversion functions. Compares complete Ethernet output
+bytes for 32,768 deterministic frames across all DS configurations,
+supported ciphers, QoS/HT header geometry, SNAP prefixes, EtherTypes,
+payload lengths and RX split points. The C oracle covers the
+authenticated unicast/non-aggregate domain; native tests separately
+check hardware Ethernet formats, aggregate address policy, controlled
+ports and invalid descriptors.
