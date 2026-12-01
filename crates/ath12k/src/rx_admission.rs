@@ -559,7 +559,7 @@ pub fn admit_reinjected<'a, K, T: crate::rx_fragment::ReplayOwner, Q>(
         registry,
         keys,
         queue,
-        (fragment.buffer.origin(), metadata),
+        (fragment.buffer.origin(), metadata, event),
         raw,
         policy,
     )

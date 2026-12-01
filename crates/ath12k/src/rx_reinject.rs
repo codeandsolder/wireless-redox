@@ -155,7 +155,11 @@ impl<T> Request<T> {
             .as_mut()
             .and_then(ReplayOwner::replay_slot)
             .ok_or(Error::MissingOwner)?;
-        slot.check_live(live).map_err(Error::Replay)
+        slot.check_live(
+            live,
+            (self.mode == QueueMode::Lookup).then_some(self.link.event().mpdu().metadata()),
+        )
+        .map_err(Error::Replay)
     }
 
     #[must_use = "select the origin bank for publication or idle return"]

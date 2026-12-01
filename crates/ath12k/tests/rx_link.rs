@@ -614,6 +614,7 @@ enum Scenario {
     Competing,
     StaleBeforePublish,
     CompetingBeforePublish,
+    WrongLookup,
 }
 
 #[test]
@@ -626,10 +627,25 @@ fn reinjection_transaction_preserves_link_and_streaming_owner_until_doorbell() -
         Scenario::Competing,
         Scenario::StaleBeforePublish,
         Scenario::CompetingBeforePublish,
+        Scenario::WrongLookup,
     ] {
         exercise_reinjection(scenario)?;
     }
     Ok(())
+}
+
+fn fragment_arrival(
+    group: &Group<'_>,
+    producer: BootIdentity,
+    address: BufferAddress,
+    peer: u32,
+) -> Result<rx_link::Arrival, String> {
+    let mut descriptor = [0; 32];
+    descriptor[..8].copy_from_slice(&check(address.encode())?);
+    descriptor[8..12].copy_from_slice(&(1u32 << 8).to_le_bytes());
+    descriptor[12..16].copy_from_slice(&peer.to_le_bytes());
+    descriptor[28..32].copy_from_slice(&(1u32 | (5 << 13)).to_le_bytes());
+    check(group.reo_link(producer, check(ReoDestination::parse(&descriptor))?))
 }
 
 fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
@@ -782,7 +798,16 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
         let mut held = [None];
         let mut chain = check(rx_link::Chain::new(
             &mut held,
-            arrival(&group, producer, root, 5)?,
+            fragment_arrival(
+                &group,
+                producer,
+                root,
+                if scenario == Scenario::WrongLookup {
+                    124
+                } else {
+                    123
+                },
+            )?,
         ))?;
         assert!(check(chain.advance(&mut link_pool, |_| {
             let mut bytes = [0; rx_link::BYTES];
@@ -832,6 +857,7 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
         registry: &registry,
         keys: Some(&keys),
         allocation,
+        metadata_version: MetadataVersion::V0,
     };
     let mut slots: [Option<Stored<Packet<TestOwner>>>; FRAGMENTS] = std::array::from_fn(|_| None);
     let mut collector = check(Collector::new(&mut slots, 4096, nz64(10)?))?;
@@ -954,6 +980,25 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
         ))
     );
     assert!(request.is_some());
+    if scenario == Scenario::WrongLookup {
+        assert!(matches!(
+            packet_pool.reinject(
+                &mut link_pool,
+                &queue,
+                &live,
+                &mut ring,
+                &mut request,
+                |_, _, _| Err::<(), _>("must not write")
+            ),
+            Err(wireless_ath12k::rx_owner::Error::Reinjection(
+                rx_reinject::Error::Replay(Error::Peer(_))
+            ))
+        ));
+        let (idle, extent, _) = check(request.take().ok_or("missing request")?.cancel())?;
+        assert_eq!(idle.address(), root);
+        assert_eq!(extent, window);
+        return Ok(());
+    }
     assert!(check(ring.stage(|_, _| Ok::<(), ()>(())))?);
     assert_eq!(ring.publish(), 1);
     let report = check(packet_pool.reinject(
@@ -981,7 +1026,16 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
     assert!(request.is_some());
     assert_eq!(
         link_pool
-            .claim(arrival(&group, producer, root, 5)?)
+            .claim(fragment_arrival(
+                &group,
+                producer,
+                root,
+                if scenario == Scenario::WrongLookup {
+                    124
+                } else {
+                    123
+                }
+            )?)
             .err()
             .map(|error| error.reason),
         Some(rx_link::Error::AlreadyClaimed)
@@ -1002,6 +1056,7 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
             registry: &registry,
             keys: Some(&keys),
             allocation,
+            metadata_version: MetadataVersion::V0,
         };
         assert!(matches!(
             packet_pool.reinject(
@@ -1056,6 +1111,8 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
     // Return the reinjected packet through normal REO, not a refill page.
     let mut completion = [0; 32];
     completion[..8].copy_from_slice(&wire.entries[..8]);
+    completion[8..12].copy_from_slice(&0x7800_0001u32.to_le_bytes());
+    completion[12..16].copy_from_slice(&123u32.to_le_bytes());
     completion[16..20].copy_from_slice(&3u32.to_le_bytes());
     completion[28..32].copy_from_slice(&(2u32 | (5 << 13)).to_le_bytes());
     let resolved = check(group.reo(producer, check(ReoDestination::parse(&completion))?))?;
@@ -1119,7 +1176,7 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
             assert_eq!(proof.range().1.get(), 12);
         }
         Scenario::Stale | Scenario::Competing => assert!(matches!(result, Err(Error::Key(_)))),
-        Scenario::StaleBeforePublish | Scenario::CompetingBeforePublish => {
+        Scenario::WrongLookup | Scenario::StaleBeforePublish | Scenario::CompetingBeforePublish => {
             return Err("unpublished scenario reached completion".to_owned());
         }
     }
