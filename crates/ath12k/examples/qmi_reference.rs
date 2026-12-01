@@ -121,7 +121,7 @@ fn emit_host_caps(sample: u32, output: &mut impl Write) -> Result<(), Box<dyn st
     } else {
         None
     };
-    let model = (0..1 + sample % 64)
+    let model = (0..=(sample % 64))
         .map(|i| u8::try_from(u32::from(b'A') + (sample + i) % 26))
         .collect::<Result<Vec<_>, _>>()?;
     let caps = HostCapabilities {

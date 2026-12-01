@@ -49,7 +49,7 @@ fn fields(bytes: &[u8]) -> Result<Vec<(u8, &[u8])>, String> {
 #[test]
 fn segmented_files_preserve_exact_bytes_and_protocol_lengths() -> Result<(), String> {
     let chunk_bytes = usize::from(CHUNK_BYTES);
-    let data: Vec<u8> = (0..2 * chunk_bytes + 1)
+    let data: Vec<u8> = (0..=(2 * chunk_bytes))
         .map(|i| i.to_le_bytes()[0])
         .collect();
     for file in [

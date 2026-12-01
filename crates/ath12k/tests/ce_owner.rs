@@ -396,19 +396,16 @@ fn initialize(identity: Identity) -> Result<wireless_ath12k::ce_hw::Initialized,
     .initialize(&mut InitIo))
 }
 
-fn tx_ring<'a>(
-    backend: Backend,
-    slots: &'a mut [OwnerSlot<u32>],
-) -> Result<Tx<'a, u32, Backend>, String> {
+fn tx_ring(backend: Backend, slots: &mut [OwnerSlot<u32>]) -> Result<Tx<'_, u32, Backend>, String> {
     let initialized = initialize(TX_PIPE)?.tx.ok_or("source")?;
     check(Tx::new(initialized, backend, slots))
 }
 
-fn rx_ring<'a>(
+fn rx_ring(
     dest: Backend,
     status: Backend,
-    slots: &'a mut [OwnerSlot<u32>],
-) -> Result<Rx<'a, u32, Backend, Backend>, String> {
+    slots: &mut [OwnerSlot<u32>],
+) -> Result<Rx<'_, u32, Backend, Backend>, String> {
     let initialized = initialize(PIPE)?.rx.ok_or("receive")?;
     check(Rx::new(initialized, dest, status, slots))
 }
@@ -560,6 +557,6 @@ fn htc_preflight_rejects_wrong_pipe_boot_and_extent_without_writes() -> Result<(
         check(transport.cancel(send.reservation))?;
         assert_eq!(transport.available(endpoint), 8);
     }
-    assert!(backend.0.borrow().events.is_empty());
+    assert_eq!(backend.0.borrow().events, [] as [Event; 0]);
     Ok(())
 }
