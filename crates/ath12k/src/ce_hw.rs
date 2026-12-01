@@ -118,7 +118,7 @@ impl InitializedTx {
         self.ring.parameters
     }
 
-    pub(crate) fn into_parts(self) -> (Identity, HostPipe, Parameters) {
+    pub(crate) const fn into_parts(self) -> (Identity, HostPipe, Parameters) {
         (self.identity, self.profile, self.ring.parameters)
     }
 }
@@ -138,7 +138,7 @@ impl InitializedRx {
         (self.destination.parameters, self.status.parameters)
     }
 
-    pub(crate) fn into_parts(self) -> (Identity, HostPipe, Parameters, Parameters) {
+    pub(crate) const fn into_parts(self) -> (Identity, HostPipe, Parameters, Parameters) {
         (
             self.identity,
             self.profile,

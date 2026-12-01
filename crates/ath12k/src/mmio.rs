@@ -129,7 +129,9 @@ pub const fn hybrid_cmem(offset: u32) -> Result<Route, Error> {
     }
 }
 
-/// Ordered accesses to the mapped BAR. The owning kernel adapter supplies
+/// Ordered accesses to the mapped BAR.
+///
+/// The owning kernel adapter supplies
 /// the lock and the actual MMIO operations; delay must not sleep under a
 /// spinlock. Readback is required before accessing a newly selected page.
 pub trait BarIo {
