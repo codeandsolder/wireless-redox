@@ -352,6 +352,7 @@ impl<'a> ReceivedAggregate<'a> {
 
     /// Iterate only address-admitted MSDUs, preserving their mesh control
     /// for the forwarding stage.
+    #[must_use = "iterate only address-admitted MSDUs"]
     pub const fn subframes(self) -> AdmittedSubframes<'a> {
         AdmittedSubframes {
             frames: self.aggregate.subframes(),
@@ -418,7 +419,7 @@ fn delivery_frame(frame: Subframe<'_>, authorized: bool) -> Result<DeliveryFrame
 /// The controlled port permits only EAPOL before authorization.
 ///
 /// # Errors
-/// Returns ClosedPort for ordinary data on an unauthorized peer.
+/// Returns `ClosedPort` for ordinary data on an unauthorized peer.
 pub const fn check_port(authorized: bool, protocol: u16) -> Result<(), Error> {
     if authorized || protocol == 0x888e {
         Ok(())
