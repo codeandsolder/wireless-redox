@@ -127,3 +127,28 @@ harness are GPL-2.0-only. The combined crate/package remains GPL-2.0-only.
 The C oracle does not yet verify all WMI command/event schemas or live
 firmware exchanges; hardware capture and Kbuild integration remain
 separate campaign work.
+
+
+## HTT version and ring setup
+
+`scripts/htt-parity.sh ARCHIVE SCRATCH_DIR CARGO_TARGET_DIR COMPILER [ARGS...]`
+extracts the original `ath12k_dp_tx_get_ring_id_type`,
+`ath12k_dp_tx_htt_srng_setup` and `ath12k_dp_tx_htt_h2t_ver_req_msg` from
+backports 7.2 dp_htt.c and their definitions from dp_htt.h, dp.h and hal.h.
+The harness supplies fake HAL geometry and packet allocation, not kernel
+DMA or firmware behavior. It compares both metadata version requests and
+220,320 ring setup messages: nine reference routing cases, three MAC IDs,
+255 descriptor widths, one-entry and maximum representable geometry, and
+all 16 swap/low-threshold flag combinations. Output is compared as bytes.
+
+The native API separates HAL ring roles, firmware ring IDs and pdev
+indices. Hardware-facing LMAC rings use MAC+1, software-to-software rings
+use MAC. Ring size and batch interrupt threshold are in four-byte words,
+timer in 8us ticks (round down). Geometry, thresholds and address alignment
+are checked before encoding; no silent overflow. The API also encodes
+documented level interrupts, prefetch timers and response-required bits
+(not set by the current C constructor). Peer map wire variants normalize
+to a link peer with optional hardware identity; MLD identity is a distinct
+type, not a magic validity bit. Unknown events remain borrowed and no peer
+lifetime state is mutated during parsing. The oracle does not exercise
+actual firmware or descriptor publication.
