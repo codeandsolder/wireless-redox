@@ -294,7 +294,7 @@ pub struct Lane {
 impl Lane {
     /// Construct once for a quiesced/new radio boot. Do not reconstruct
     /// a lane while firmware replies from its old lifetime can still arrive.
-    #[must_use]
+    #[must_use = "retain the radio command lane for the entire boot epoch"]
     pub const fn new(boot: BootIdentity) -> Self {
         Self {
             boot,
