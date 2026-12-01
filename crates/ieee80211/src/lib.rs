@@ -8,5 +8,6 @@ pub mod block_ack;
 pub mod channel;
 pub mod element;
 pub mod frame;
+pub mod msdu;
 pub mod qos;
 pub mod sequence;
