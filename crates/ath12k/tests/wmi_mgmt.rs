@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::NonZeroU64;
+use wireless_ath12k::{
+    htt::PeerMap,
+    peer::{Generations, LinkSlot, LinkSpec, MLD_COUNT, Mode, Registry, StationSlot},
+    transport::BootIdentity,
+    wmi::{Header, MessageId, Tag},
+    wmi_mgmt::{Error, ReceiveLink, Received},
+};
+use wireless_mac80211::{
+    bip::{self, Binding, Crypto, Input},
+    rx_fragments::PacketNumber,
+    rx_security::{BipAlgorithm, BipKeys, Install, Outcome, Scope, Traffic},
+};
+
+const ADDRESS: [u8; 6] = [2, 1, 2, 3, 4, 5];
+const BOOT: BootIdentity = BootIdentity {
+    device: NonZeroU64::MIN,
+    generation: NonZeroU64::MIN,
+};
+type TestResult = Result<(), String>;
+fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| format!("{e:?}"))
+}
+fn tlv(message: &mut Vec<u8>, tag: Tag, value: &[u8]) -> TestResult {
+    let length = u32::try_from(value.len()).map_err(|e| format!("{e:?}"))?;
+    message.extend_from_slice(&(u32::from(tag.0) << 16 | length).to_le_bytes());
+    message.extend_from_slice(value);
+    Ok(())
+}
+fn header(length: usize, status: u32) -> Result<[u8; 68], String> {
+    let mut fixed = [0; 68];
+    let words = [
+        36,
+        40,
+        6000,
+        11,
+        u32::try_from(length).map_err(|e| format!("{e:?}"))?,
+        status,
+        1,
+        2,
+        3,
+        4,
+        0xdead_beef,
+        0xffff_ffd8,
+        15,
+        0x1234_5678,
+        0x9abc_def0,
+        7,
+        5180,
+    ];
+    for (out, word) in fixed.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *out = word.to_le_bytes();
+    }
+    Ok(fixed)
+}
+fn message(frame: &[u8], length: usize, status: u32) -> Result<Vec<u8>, String> {
+    let mut message = Header {
+        id: MessageId::MGMT_RX,
+        upper: 0,
+    }
+    .to_wire()
+    .to_vec();
+    tlv(&mut message, Tag::MGMT_RX_HEADER, &header(length, status)?)?;
+    tlv(&mut message, Tag::ARRAY_BYTE, frame)?;
+    Ok(message)
+}
+#[test]
+fn management_event_bounds_frame_by_first_byte_array_and_preserves_wire_fields() -> TestResult {
+    let mut frame = [0; 28];
+    frame[0] = 0xc0;
+    frame[26..].fill(0xff);
+    let mut bytes = message(&frame, 26, 0)?;
+    tlv(&mut bytes, Tag::ARRAY_BYTE, &[1, 2, 3, 4])?;
+    let rx = check(Received::parse(&bytes))?;
+    assert_eq!(rx.bytes(), &frame[..26]);
+    let metadata = rx.metadata();
+    assert_eq!(
+        (
+            metadata.channel,
+            metadata.snr,
+            metadata.rate,
+            metadata.phy_mode
+        ),
+        (36, 40, 6000, 11)
+    );
+    assert_eq!(metadata.chain_rssi, [1, 2, 3, 4]);
+    assert_eq!(metadata.rssi, -40);
+    assert_eq!(metadata.tsf, 0x9abc_def0_1234_5678);
+    assert_eq!((metadata.pdev, metadata.frequency), (7, 5180));
+    let mut truncated = message(&frame, 29, 0)?;
+    tlv(&mut truncated, Tag::ARRAY_BYTE, &[1, 2, 3, 4])?;
+    assert_eq!(
+        Received::parse(&truncated).err(),
+        Some(Error::InvalidExtent)
+    );
+    let mut duplicate = message(&frame, 26, 0)?;
+    tlv(&mut duplicate, Tag::MGMT_RX_HEADER, &header(26, 0)?)?;
+    assert_eq!(
+        Received::parse(&duplicate).err(),
+        Some(Error::DuplicateHeader)
+    );
+    let mut short = Header {
+        id: MessageId::MGMT_RX,
+        upper: 0,
+    }
+    .to_wire()
+    .to_vec();
+    tlv(&mut short, Tag::MGMT_RX_HEADER, &[0; 64])?;
+    tlv(&mut short, Tag::ARRAY_BYTE, &frame)?;
+    assert_eq!(Received::parse(&short).err(), Some(Error::ShortHeader));
+    assert_eq!(
+        Received::parse(&message(&frame, 1, 0)?).err(),
+        Some(Error::InvalidFrame)
+    );
+    let bytes = message(&frame, 26, 0x39)?;
+    let status = check(Received::parse(&bytes))?.metadata().status;
+    assert!(status.fatal() && status.michael_failed() && !status.clean());
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct TestCrypto {
+    calls: usize,
+}
+impl Crypto<[u8; 16]> for TestCrypto {
+    type Error = ();
+    fn tag(
+        &mut self,
+        algorithm: BipAlgorithm,
+        key: &[u8; 16],
+        input: Input<'_>,
+    ) -> Result<[u8; 16], ()> {
+        self.calls += 1;
+        assert_eq!(algorithm, BipAlgorithm::Cmac128);
+        assert_eq!(*key, [0x42; 16]);
+        assert_eq!(input.aad[8..14], ADDRESS);
+        Ok([0x5a; 16])
+    }
+}
+fn install(
+    keys: &mut BipKeys<[u8; 16]>,
+) -> Result<wireless_mac80211::rx_security::Identity, String> {
+    let mut proposed = Some([0x42; 16]);
+    let mut retired = None;
+    let Install::Program(op) =
+        check(keys.stage(4, BipAlgorithm::Cmac128, None, &mut proposed, &mut retired))?
+    else {
+        return Err("stage".into());
+    };
+    check(keys.finish_install(op, Outcome::Accepted))?;
+    Ok(op.identity())
+}
+#[test]
+fn bip_admission_is_bound_to_boot_radio_association_and_error_free_event() -> TestResult {
+    let mut generations = Generations::default();
+    let mut stations = [StationSlot::default()];
+    let mut links = [LinkSlot::default()];
+    let mut by_link = [None; 64];
+    let mut by_mld = [None; MLD_COUNT];
+    let mut boots = [None; 8];
+    boots[0] = Some(BOOT);
+    let mut registry = check(Registry::new(
+        &mut generations,
+        boots,
+        64,
+        &mut stations,
+        &mut links,
+        &mut by_link,
+        &mut by_mld,
+    ))?;
+    let station = check(registry.create_station(ADDRESS, Mode::Single))?;
+    let link = check(registry.create_link(
+        station,
+        LinkSpec {
+            device: 0,
+            pdev: 1,
+            hardware_link: 3,
+            logical_link: 0,
+            vdev: 2,
+            address: ADDRESS,
+        },
+    ))?;
+    check(registry.map_link(
+        0,
+        BOOT,
+        PeerMap {
+            vdev: 2,
+            peer: 12,
+            address: ADDRESS,
+            hardware: None,
+        },
+    ))?;
+    check(registry.activate(link))?;
+    let scope = Scope::Group {
+        peer: station.generation(),
+        link: link.generation(),
+    };
+    let binding = Binding {
+        scope,
+        transmitter: ADDRESS,
+        bssid: ADDRESS,
+    };
+    let route = ReceiveLink {
+        boot: BOOT,
+        device: 0,
+        pdev: 1,
+        firmware_pdev: 7,
+        link,
+        bssid: ADDRESS,
+        cac_running: false,
+    };
+    let mut tx = check(BipKeys::new_management(scope, false))?;
+    let tx_key = install(&mut tx)?;
+    let mut rx = check(BipKeys::new_management(scope, true))?;
+    let rx_key = install(&mut rx)?;
+    let mut crypto = TestCrypto::default();
+    let mut frame = [0; 64];
+    frame[0] = 0xc0;
+    frame[4..10].fill(255);
+    frame[10..16].copy_from_slice(&ADDRESS);
+    frame[16..22].copy_from_slice(&ADDRESS);
+    let length = check(bip::protect(
+        &mut tx,
+        binding,
+        tx_key,
+        &mut frame,
+        26,
+        &mut crypto,
+    ))?;
+    let bytes = message(&frame, length, 0)?;
+    let received = check(Received::parse(&bytes))?;
+    for wrong in [
+        ReceiveLink {
+            boot: BootIdentity {
+                generation: NonZeroU64::MIN.saturating_add(1),
+                ..BOOT
+            },
+            ..route
+        },
+        ReceiveLink { device: 1, ..route },
+        ReceiveLink { pdev: 0, ..route },
+        ReceiveLink {
+            firmware_pdev: 1,
+            ..route
+        },
+    ] {
+        assert_eq!(
+            received
+                .admit_bip(&registry, wrong, &mut rx, &mut crypto)
+                .err(),
+            Some(Error::WrongRadio)
+        );
+    }
+    assert_eq!(
+        received
+            .admit_bip(
+                &registry,
+                ReceiveLink {
+                    cac_running: true,
+                    ..route
+                },
+                &mut rx,
+                &mut crypto
+            )
+            .err(),
+        Some(Error::Cac)
+    );
+    let bad = message(&frame, length, 0x10)?;
+    assert_eq!(
+        check(Received::parse(&bad))?
+            .admit_bip(&registry, route, &mut rx, &mut crypto)
+            .err(),
+        Some(Error::ReceiveStatus)
+    );
+    assert_eq!(crypto.calls, 1);
+    let (stripped, proof) = check(received.admit_bip(&registry, route, &mut rx, &mut crypto))?;
+    assert_eq!(stripped, &frame[..26]);
+    assert_eq!(proof.identity(), rx_key);
+    assert_eq!(
+        check(rx.floor(rx_key, Traffic::Management))?.map(PacketNumber::get),
+        Some(1)
+    );
+    assert!(matches!(
+        received.admit_bip(&registry, route, &mut rx, &mut crypto),
+        Err(Error::Bip(bip::Error::Key(_)))
+    ));
+    check(registry.begin_delete(link))?;
+    assert!(matches!(
+        received.admit_bip(&registry, route, &mut rx, &mut crypto),
+        Err(Error::Peer(_))
+    ));
+    assert_eq!(crypto.calls, 2);
+    Ok(())
+}
