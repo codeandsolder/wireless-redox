@@ -128,6 +128,7 @@ pub struct Group<'a> {
     devices: &'a [Device<'a>],
     links: [Option<Link>; LINKS],
     page_owner: [u8; COOKIE_PAGES as usize],
+    device_index: [u8; LINKS],
 }
 
 impl<'a> Group<'a> {
@@ -139,6 +140,7 @@ impl<'a> Group<'a> {
             return Err(Error::InvalidDevice);
         }
         let mut page_owner = [UNREGISTERED; COOKIE_PAGES as usize];
+        let mut device_index = [UNREGISTERED; LINKS];
         for (index, device) in devices.iter().enumerate() {
             if usize::from(device.id) >= LINKS {
                 return Err(Error::InvalidDevice);
@@ -150,6 +152,7 @@ impl<'a> Group<'a> {
                 return Err(Error::DuplicateDevice);
             }
             let index = u8::try_from(index).map_err(|_| Error::InvalidDevice)?;
+            device_index[usize::from(device.id)] = index;
             for page in 0..COOKIE_PAGES {
                 if device.directory.owns_page(page) {
                     let owner = &mut page_owner[usize::from(page)];
@@ -171,6 +174,7 @@ impl<'a> Group<'a> {
             devices,
             links,
             page_owner,
+            device_index,
         })
     }
 
@@ -204,8 +208,7 @@ impl<'a> Group<'a> {
         let route = self.links[usize::from(link)].ok_or(Error::UnknownLink)?;
         let device = self
             .devices
-            .iter()
-            .find(|device| device.id == route.device)
+            .get(usize::from(self.device_index[usize::from(route.device)]))
             .ok_or(Error::UnknownLink)?;
         Ok(Origin {
             device: device.id,

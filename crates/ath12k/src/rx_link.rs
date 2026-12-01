@@ -79,7 +79,7 @@ impl LinkCookie {
 
     #[must_use = "match the descending ordinal to its physical slot"]
     pub const fn remaining(self) -> u16 {
-        ((self.0.raw() >> 3) - COOKIE_START) as u16
+        (((self.0.raw() >> 3) - COOKIE_START) & 0x7fff) as u16
     }
 
     #[must_use = "publish the actual hardware cookie"]
@@ -240,7 +240,7 @@ impl Descriptor {
     }
 
     #[must_use = "retain the 128-bit packet number"]
-    pub fn packet_number(&self) -> [u32; 4] {
+    pub const fn packet_number(&self) -> [u32; 4] {
         [self.words[4], self.words[5], self.words[6], self.words[7]]
     }
 
@@ -249,6 +249,7 @@ impl Descriptor {
         self.count
     }
 
+    #[must_use = "resolve each packet owner before processing its payload"]
     pub fn entries(&self) -> impl ExactSizeIterator<Item = Entry> + '_ {
         (0..self.count).map(|index| self.raw_entry(index))
     }
@@ -270,6 +271,12 @@ impl Arrival {
     pub const fn origin(&self) -> Origin {
         self.origin
     }
+}
+
+#[derive(Debug)]
+pub struct ClaimError {
+    pub reason: Error,
+    pub arrival: Arrival,
 }
 
 /// Non-copyable host ownership of one coherent link until reinjection,
@@ -318,6 +325,7 @@ pub enum Action {
 }
 
 #[derive(Debug)]
+#[must_use = "preserve an unposted link return for retry"]
 pub struct ReturnRequest {
     claim: Claim,
     action: Action,
@@ -401,15 +409,17 @@ impl<'a> Pool<'a> {
         })
     }
 
-    /// # Errors
-    /// A returned link must match this boot, bank, physical address and
-    /// idle manager. Duplicate host claims do not mutate any state.
-    pub fn claim(&mut self, arrival: Arrival) -> Result<Claim, Error> {
+    fn check_arrival(
+        &self,
+        arrival: &Arrival,
+    ) -> Result<(BufferAddress, usize, NonZeroU64), Error> {
         if arrival.origin.boot != self.boot {
             return Err(Error::WrongOrigin);
         }
         let address = arrival.entry.buffer();
-        if address.manager != self.manager {
+        if address.manager != self.manager
+            || arrival.origin.device.checked_add(1) != Some(self.manager)
+        {
             return Err(Error::WrongManager);
         }
         let index = usize::from(self.bank.resolve(address)?);
@@ -421,6 +431,18 @@ impl<'a> Pool<'a> {
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(Error::SerialExhausted)?;
+        Ok((address, index, serial))
+    }
+
+    /// # Errors
+    /// A returned link must match this boot, bank, physical address and
+    /// idle manager. Duplicate host claims do not mutate any state.
+    /// The arrival is returned intact on error.
+    pub fn claim(&mut self, arrival: Arrival) -> Result<Claim, ClaimError> {
+        let (address, index, serial) = match self.check_arrival(&arrival) {
+            Ok(valid) => valid,
+            Err(reason) => return Err(ClaimError { reason, arrival }),
+        };
         self.serial = serial.get();
         self.slots[index] = State::Host(serial);
         Ok(Claim {
