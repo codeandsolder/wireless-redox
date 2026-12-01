@@ -48,6 +48,7 @@ impl From<rx_data::Error> for Error {
 }
 
 /// Current authenticated peer and port policy, not hardware peer ID alone.
+///
 /// The owner of this context must hold the live peer/key lifetime.
 /// A verified protected context means authentication, replay admission,
 /// and (for TKIP) whole-MSDU MIC verification have already succeeded.
@@ -282,13 +283,13 @@ fn llc(span: Span<'_>) -> Result<(u16, Span<'_>), Error> {
     }
 }
 
-fn ethernet_payload<'a>(
-    span: Span<'a>,
+fn ethernet_payload(
+    span: Span<'_>,
     format: Format,
     metadata: Metadata,
     admission: Admission,
     header: WirelessHeader,
-) -> Result<Payload<'a>, Error> {
+) -> Result<Payload<'_>, Error> {
     if metadata.msdu.mesh() {
         return Err(Error::MeshPolicy);
     }
@@ -392,7 +393,7 @@ const fn check_port(authorized: bool, protocol: u16) -> Result<(), Error> {
     }
 }
 
-fn checksum(metadata: Metadata, format: Format, payload: Payload<'_>) -> bool {
+const fn checksum(metadata: Metadata, format: Format, payload: Payload<'_>) -> bool {
     let Payload::Ethernet { header, .. } = payload else {
         return false;
     };
