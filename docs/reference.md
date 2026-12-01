@@ -417,3 +417,15 @@ original frame), MLME multicast. The per-interface beacon throttle is
 does not consume the interval. PMF rejection, not an arbitrary receive
 failure, supplies the notification. A notification never admits the
 rejected management frame. Userspace owns SA Query and recovery.
+
+### Management transmission
+
+`scripts/mgmt-tx-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+extracts the original `ath12k_wmi_mgmt_send` and frequency selection
+helper, with the original packed structures and TLV enum. Compares 16,384
+full WMI command byte streams across variable frame lengths, DMA
+addresses, vdev and descriptor IDs, ROC and MLO link selection. Native
+lifetime tests exercise queue accounting before worker publication,
+mapping and cancellation, terminal completion, wrong boot/radio, and
+quiesced drain. The firmware management ID range is 0–511; a timeout
+alone cannot authorize release or ID reuse.
