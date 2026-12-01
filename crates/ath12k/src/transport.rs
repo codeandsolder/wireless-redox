@@ -362,3 +362,51 @@ impl Transport {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_overflow_is_transactional() -> Result<(), Error> {
+        let id = NonZeroU64::new(1).ok_or(Error::InvalidReady)?;
+        let mut transport = Transport::new(
+            BootIdentity {
+                device: id,
+                generation: id,
+            },
+            Ready {
+                credits: 128,
+                credit_size: 512,
+                max_endpoints: 9,
+                extended: None,
+            },
+            1,
+            (0, 1),
+        )?;
+        let endpoint = transport.bind(
+            Service::WMI,
+            ConnectResponse {
+                service: Service::WMI,
+                status: 0,
+                endpoint: 1,
+                max_message: 4096,
+                metadata: &[],
+            },
+            (2, 3),
+        )?;
+        transport.state_mut(endpoint).available = u32::MAX;
+        let token = transport.prepare(endpoint, 504)?;
+        let report = [1, 8, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0];
+        assert_eq!(
+            transport.apply_credits(Trailer::parse(&report)?),
+            Err(Error::CreditOverflow)
+        );
+        assert_eq!(transport.available(Endpoint::CONTROL), 0);
+        assert_eq!(transport.available(endpoint), u32::MAX - 1);
+        assert_eq!(transport.reserved(endpoint), 1);
+        transport.cancel(token).map_err(|error| error.reason)?;
+        assert_eq!(transport.available(endpoint), u32::MAX);
+        Ok(())
+    }
+}
