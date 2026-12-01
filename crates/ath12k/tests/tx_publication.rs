@@ -4,11 +4,13 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Debug;
 use std::rc::Rc;
 use wireless_ath12k::{
+    cookie::{ConversionPage, Directory},
+    cookie_pool::{Layout, Pool, Slot as OwnerSlot},
     srng::{Geometry, RemoteIo, Slot, Source, SourceIo},
     tcl::{self, Checksums, Classification, Command, CommandBuffer, Mapping, Search},
     transport::BootIdentity,
-    tx_owner::{Layout, Pool, Slot as OwnerSlot, Submission, SubmitError},
-    wbm::{Completion, ConversionPage, Directory},
+    tx_owner::{Submission, SubmitError},
+    wbm::Completion,
 };
 
 fn check<T, E: Debug>(value: Result<T, E>) -> Result<T, String> {

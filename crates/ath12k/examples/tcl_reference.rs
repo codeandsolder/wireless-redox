@@ -3,11 +3,11 @@
 use core::num::{NonZeroU16, NonZeroU32};
 use std::io::{self, Write};
 use wireless_ath12k::{
+    cookie::Cookie,
     tcl::{
         self, Buffer, Checksums, Classification, Command, CommandBuffer, Encapsulation, Encryption,
         ExtensionMode, FlowOverride, Headers, Ip, Mapping, Search, TsoPlan,
     },
-    wbm::Cookie,
 };
 
 fn error(value: impl core::fmt::Debug) -> io::Error {

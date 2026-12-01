@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Differential reference output for Wi-Fi 7 WBM TX releases.
 use std::io::{self, Write};
-use wireless_ath12k::wbm::{Completion, Cookie, Reference, Source, Statistics};
+use wireless_ath12k::{
+    cookie::{Cookie, Reference},
+    wbm::{Completion, Source, Statistics},
+};
 
 fn parse(words: [u32; 8]) -> io::Result<Completion> {
     let mut bytes = [0; 32];

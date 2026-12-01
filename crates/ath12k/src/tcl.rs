@@ -9,7 +9,7 @@
 
 use core::num::{NonZeroU16, NonZeroU32};
 
-use crate::wbm::Cookie;
+use crate::cookie::Cookie;
 
 pub const COMMAND_WORDS: u32 = 8;
 pub const COMMAND_BYTES: usize = COMMAND_WORDS as usize * 4;

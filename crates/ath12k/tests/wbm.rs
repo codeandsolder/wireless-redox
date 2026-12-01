@@ -4,12 +4,11 @@ use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::cell::Cell;
 use std::fmt::Debug;
 use wireless_ath12k::{
+    cookie::{self, ConversionPage, Cookie, Directory, Reference},
+    cookie_pool::{self, Layout, Pool, Slot},
     transport::BootIdentity,
-    tx_owner::{self, Layout, Pool, Slot},
-    wbm::{
-        self, Completion, ConversionPage, Cookie, Directory, FirmwareStatus, Reference, Release,
-        Terminal,
-    },
+    tx_owner,
+    wbm::{self, Completion, FirmwareStatus, Release, Terminal},
 };
 
 fn check<T, E: Debug>(result: Result<T, E>) -> Result<T, String> {
@@ -167,9 +166,9 @@ fn exhaustive_wire_cookie_geometry_and_checked_conversion() -> Result<(), String
         assert_eq!(check(Cookie::new(cookie.page(), cookie.entry()))?, cookie);
         assert_eq!(cookie.raw(), raw);
     }
-    assert_eq!(Cookie::from_raw(1 << 20), Err(wbm::Error::InvalidCookie));
-    assert_eq!(Cookie::new(2048, 0), Err(wbm::Error::InvalidCookie));
-    assert_eq!(Cookie::new(0, 512), Err(wbm::Error::InvalidCookie));
+    assert_eq!(Cookie::from_raw(1 << 20), Err(cookie::Error::InvalidCookie));
+    assert_eq!(Cookie::new(2048, 0), Err(cookie::Error::InvalidCookie));
+    assert_eq!(Cookie::new(0, 512), Err(cookie::Error::InvalidCookie));
     let epoch = boot(1)?;
     let pages = [page(42, 0x1000, 96)?, page(9, 0x10000, 128)?];
     let directory = check(Directory::new(epoch, &pages))?;
@@ -184,33 +183,33 @@ fn exhaustive_wire_cookie_geometry_and_checked_conversion() -> Result<(), String
             );
             assert_eq!(
                 directory.resolve(Reference::Converted(address + 1)),
-                Err(wbm::Error::UnknownConversion)
+                Err(cookie::Error::UnknownConversion)
             );
         }
     }
     assert_eq!(
         directory.resolve(Reference::Converted(0)),
-        Err(wbm::Error::UnknownConversion)
+        Err(cookie::Error::UnknownConversion)
     );
     assert_eq!(
         directory.resolve(Reference::Converted(0x10000 + 512 * 128)),
-        Err(wbm::Error::UnknownConversion)
+        Err(cookie::Error::UnknownConversion)
     );
     assert_eq!(
         directory.resolve(Reference::Unconverted(check(Cookie::new(41, 0))?)),
-        Err(wbm::Error::UnknownCookie)
+        Err(cookie::Error::UnknownCookie)
     );
     assert!(matches!(
         Directory::new(epoch, &[pages[1], pages[0]]),
-        Err(wbm::Error::OverlappingPages)
+        Err(cookie::Error::OverlappingPages)
     ));
     assert!(matches!(
         Directory::new(epoch, &[pages[0], page(42, 0x10000, 128)?]),
-        Err(wbm::Error::DuplicatePage)
+        Err(cookie::Error::DuplicatePage)
     ));
     assert!(matches!(
         ConversionPage::new(0, nz64(u64::MAX)?, nz32(1)?),
-        Err(wbm::Error::InvalidPage)
+        Err(cookie::Error::InvalidPage)
     ));
     assert_eq!(
         directory.terminal(epoch, completion(Reference::Converted(0), 3, 5)?),
@@ -222,11 +221,11 @@ fn exhaustive_wire_cookie_geometry_and_checked_conversion() -> Result<(), String
     );
     assert_eq!(
         directory.terminal(epoch, completion(Reference::Converted(0), 0, 0)?),
-        Err(wbm::Error::UnknownConversion)
+        Err(cookie::Error::UnknownConversion)
     );
     assert_eq!(
         directory.terminal(boot(2)?, completion(Reference::Converted(0), 0, 0)?),
-        Err(wbm::Error::WrongBoot)
+        Err(cookie::Error::WrongBoot)
     );
     Ok(())
 }
@@ -246,7 +245,7 @@ fn fifo_reservation_publication_and_retirement() -> Result<(), String> {
             terminal(&directory, epoch, Reference::Unconverted(identity.cookie))?,
             |_| true
         ),
-        Err(tx_owner::Error::NotPublished)
+        Err(cookie_pool::Error::NotPublished)
     ));
     assert_eq!(check(pool.publish(first))?, identity);
     assert!(matches!(
@@ -254,7 +253,7 @@ fn fifo_reservation_publication_and_retirement() -> Result<(), String> {
             terminal(&directory, epoch, Reference::Unconverted(identity.cookie))?,
             |_| false
         ),
-        Err(tx_owner::Error::OwnerUnavailable)
+        Err(cookie_pool::Error::OwnerUnavailable)
     ));
     let wrong = terminal(
         &directory,
@@ -263,7 +262,7 @@ fn fifo_reservation_publication_and_retirement() -> Result<(), String> {
     )?;
     assert!(matches!(
         pool.claim(wrong, |_| true),
-        Err(tx_owner::Error::WrongPool)
+        Err(cookie_pool::Error::WrongPool)
     ));
     let old_directory = check(Directory::new(boot(2)?, &pages))?;
     let wrong_epoch = terminal(
@@ -273,7 +272,7 @@ fn fifo_reservation_publication_and_retirement() -> Result<(), String> {
     )?;
     assert!(matches!(
         pool.claim(wrong_epoch, |_| true),
-        Err(tx_owner::Error::WrongBoot)
+        Err(cookie_pool::Error::WrongBoot)
     ));
     let converted = terminal(
         &directory,
@@ -287,7 +286,7 @@ fn fifo_reservation_publication_and_retirement() -> Result<(), String> {
             terminal(&directory, epoch, Reference::Unconverted(identity.cookie))?,
             |_| true
         ),
-        Err(tx_owner::Error::NotPublished)
+        Err(cookie_pool::Error::NotPublished)
     ));
     let cancelled = check(pool.reserve(22))?;
     assert_eq!(cancelled.identity().cookie.entry(), 1);
@@ -303,7 +302,10 @@ fn fifo_reservation_publication_and_retirement() -> Result<(), String> {
         .reserve(77)
         .err()
         .ok_or_else(|| "unexpected free slot".to_owned())?;
-    assert_eq!((full.reason, full.owner), (tx_owner::Error::Exhausted, 77));
+    assert_eq!(
+        (full.reason, full.owner),
+        (cookie_pool::Error::Exhausted, 77)
+    );
     for entry in 0..512 {
         assert_eq!(
             check(pool.drain_quiesced(epoch, check(Cookie::new(10, entry))?))?,
@@ -387,11 +389,11 @@ fn ordered_pool_runs_and_batch_claims() -> Result<(), String> {
     assert_eq!(count, 3);
     assert!(matches!(
         output[3],
-        Some(Err(tx_owner::Error::OwnerUnavailable))
+        Some(Err(cookie_pool::Error::OwnerUnavailable))
     ));
     assert!(matches!(
         output[7],
-        Some(Err(tx_owner::Error::NotPublished))
+        Some(Err(cookie_pool::Error::NotPublished))
     ));
     let owners = output
         .into_iter()
@@ -428,7 +430,7 @@ fn occupied_pool_cannot_reinitialize_and_abandonment_does_not_unmap() -> Result<
     }
     assert!(matches!(
         Pool::new(boot(2)?, layout, 0, &mut slots),
-        Err(tx_owner::Error::OccupiedStorage)
+        Err(cookie_pool::Error::OccupiedStorage)
     ));
     drop(slots);
     assert_eq!(dropped.get(), 0);
