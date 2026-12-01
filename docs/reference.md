@@ -542,3 +542,44 @@ and drain interrupts, CE, SRNG and packet mappings.
 The QMI reference script extends its corpus with 512 generated WLAN
 INI/config/mode-on/mode-off sequences and a sequence using the exact
 original IPQ5332 target and service tables extracted from the archive.
+
+### Native CE transport and hardware initialization
+
+`scripts/ce-parity.sh ARCHIVE SCRATCH_DIR CARGO_TARGET_DIR COMPILER [ARGS...]`
+extracts the original `ath12k_wifi7_hal_ce_src_set_desc`,
+`ath12k_wifi7_hal_ce_dst_set_desc` and
+`ath12k_wifi7_hal_ce_dst_status_get_length` helpers and their definitions
+from the pinned `wifi7/hal.c`, `hal.h` and `hal_desc.h`. The 131,072 cases
+exercise 40-bit address boundaries, every nonzero 16-bit transfer length,
+all transfer IDs, both byte-swap states, and status length clearing while
+preserving all other status fields and the fourth source descriptor word.
+This oracle compares descriptor bytes, not actual device execution.
+
+CE ownership uses the existing SRNG staged/published/consumed/reclaimed
+cursors. Receive buffers remain owned until both FIFO destination progress
+and a completion status are visible. Replenishment reserves two ring slots
+and accounts for unreleased status entries. An impossible status count
+faults the pipe; a zero or oversized transfer still retires its DMA owner
+without admitting payload. The CPU handoff synchronizes the original DMA
+window, binds the completion to its boot and pipe, and consumes the
+synchronized owner once for dispatch. CE1/2 carry HTC frames, CE5 carries
+raw HTT messages, and CE9 has no receive callback in the reference profile.
+HTC receive validates the complete frame/trailer, endpoint binding and
+physical receive pipe before committing credits. TX batches preflight every
+owner, endpoint, physical pipe, extent and aggregate credit reservation,
+then stage descriptors transactionally, consume credits and transfer owners
+before the single doorbell. The reference HTC RX/TX dispatch is in `htc.c`
+and the raw HTT callback in `dp_htt.c`.
+
+`srng_hw` and `ce_hw` derive ring programming from `wifi7/hal.c`,
+`wifi7/hal_qcn9274.c`, `wifi7/hal.h`, `ce.c`, `wifi7/ce.c` and
+Wave 7 patch 701. They distinguish IPQ5332 dedicated CE resource offsets
+from QCN6432 device-window offsets, validate full disjoint 40-bit coherent
+allocations and pointer slots, and use the exact interrupt thresholds,
+ring IDs and source/destination strides. The hybrid BAR window selector
+retains both static CE/UMAC selectors and verifies dynamic page selection
+before access. The caller serializes MMIO and provides actual mapped
+resources, DMA barriers, interrupt delivery and reset semantics. Device-wide
+CE initialization must be confirmed before HTC startup, after WLAN_MODE
+acknowledgment. Tests model register ordering, selector failure and ring
+ownership using synthetic backends; physical silicon validation is separate.
