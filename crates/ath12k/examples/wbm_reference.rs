@@ -74,11 +74,11 @@ fn completions(out: &mut impl Write) -> io::Result<()> {
         let (converted, upper, lower) = match completion.reference() {
             Reference::Unconverted(cookie) => (0, 0, cookie.raw()),
             Reference::Converted(address) => {
-                let [a, b, c, d, e, f, g, h] = address.to_le_bytes();
+                let [low0, low1, low2, low3, high0, high1, high2, high3] = address.to_le_bytes();
                 (
                     1,
-                    u32::from_le_bytes([e, f, g, h]),
-                    u32::from_le_bytes([a, b, c, d]),
+                    u32::from_le_bytes([high0, high1, high2, high3]),
+                    u32::from_le_bytes([low0, low1, low2, low3]),
                 )
             }
         };

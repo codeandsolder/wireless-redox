@@ -44,10 +44,10 @@ fn completion(reference: Reference, source: u8, reason: u8) -> Result<Completion
     let (low, high, conversion) = match reference {
         Reference::Unconverted(cookie) => (0x1234_5678, cookie.raw() << 12, 0),
         Reference::Converted(address) => {
-            let [a, b, c, d, e, f, g, h] = address.to_le_bytes();
+            let [low0, low1, low2, low3, high0, high1, high2, high3] = address.to_le_bytes();
             (
-                u32::from_le_bytes([a, b, c, d]),
-                u32::from_le_bytes([e, f, g, h]),
+                u32::from_le_bytes([low0, low1, low2, low3]),
+                u32::from_le_bytes([high0, high1, high2, high3]),
                 1 << 30,
             )
         }
