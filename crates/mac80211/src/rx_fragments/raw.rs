@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Checked plaintext MPDU spans and the hardware REO reinjection format.
+//!
 //! This is not a newly encrypted over-the-air frame: the first IV and
 //! final per-MPDU trailer are retained solely for the receive datapath.
 
@@ -13,7 +14,9 @@ use super::{
 const FCS: usize = 4;
 const MIC: usize = 8;
 
-/// Supported raw receive layouts. The caller must establish successful
+/// Supported raw receive layouts.
+///
+/// The caller must establish successful
 /// hardware decryption/authentication with the current receive key before
 /// admitting any protected frame. No software decryption is implied.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

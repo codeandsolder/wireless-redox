@@ -28,7 +28,7 @@ impl Michael {
         state
     }
 
-    fn block(&mut self, word: u32) {
+    const fn block(&mut self, word: u32) {
         self.left ^= word;
         self.right ^= self.left.rotate_left(17);
         self.left = self.left.wrapping_add(self.right);
