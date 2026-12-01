@@ -62,7 +62,6 @@ fn commands(out: &mut impl Write) -> io::Result<()> {
         }
         let command = Command {
             buffer: b,
-            cookie: Cookie::from_raw((index * 17) & 0x000f_ffff).map_err(error)?,
             return_manager: (index & 15) as u8,
             bank: ((index >> 2) & 63) as u8,
             metadata: u16::try_from(index).map_err(error)?,
@@ -85,7 +84,11 @@ fn commands(out: &mut impl Write) -> io::Result<()> {
                 override_lookup: index & 2 != 0,
             },
         };
-        out.write_all(&command.encode().map_err(error)?)?;
+        out.write_all(
+            &command
+                .encode(Cookie::from_raw((index * 17) & 0x000f_ffff).map_err(error)?)
+                .map_err(error)?,
+        )?;
     }
     Ok(())
 }

@@ -11,7 +11,8 @@ use core::num::{NonZeroU16, NonZeroU32};
 
 use crate::wbm::Cookie;
 
-pub const COMMAND_BYTES: usize = 32;
+pub const COMMAND_WORDS: u32 = 8;
+pub const COMMAND_BYTES: usize = COMMAND_WORDS as usize * 4;
 pub const EXTENSION_BYTES: usize = 72;
 pub const EXTENSION_BUFFERS: usize = 6;
 const DMA_LIMIT: u64 = 1 << 40;
@@ -172,7 +173,6 @@ pub struct Search {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Command {
     pub buffer: CommandBuffer,
-    pub cookie: Cookie,
     pub return_manager: u8,
     pub bank: u8,
     pub metadata: u16,
@@ -188,7 +188,7 @@ impl Command {
     /// # Errors
     /// Rejects out-of-range fields and invalid extension geometry instead
     /// of silently truncating them to a hardware bitfield.
-    pub fn encode(self) -> Result<[u8; COMMAND_BYTES], Error> {
+    pub fn encode(self, cookie: Cookie) -> Result<[u8; COMMAND_BYTES], Error> {
         let class = self.classification;
         if self.return_manager > 15
             || self.bank > 63
@@ -208,7 +208,7 @@ impl Command {
         });
         let words = [
             address_low,
-            address_high | (u32::from(self.return_manager) << 8) | (self.cookie.raw() << 12),
+            address_high | (u32::from(self.return_manager) << 8) | (cookie.raw() << 12),
             (u32::from(extended) << 1) | (u32::from(self.bank) << 2),
             u32::from(self.metadata) << 16,
             u32::from(buffer.length())

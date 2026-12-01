@@ -11,8 +11,8 @@ use core::mem::{ManuallyDrop, replace};
 use core::num::{NonZeroU16, NonZeroU64};
 use core::ops::Range;
 
-use crate::transport::BootIdentity;
 use crate::wbm::{COOKIE_PAGES, Cookie, SPT_ENTRIES, Terminal};
+use crate::{srng, tcl, transport::BootIdentity};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -497,5 +497,188 @@ impl<T> Pool<'_, T> {
             }
         }
         Ok(retired)
+    }
+}
+
+/// Caller-owned scratch for one transmission.
+///
+/// The owner includes the packet, mapped buffers and original accounting
+/// metadata. Failed batch submission returns it intact, allowing a retry
+/// on another ring without remapping. Success leaves only its identity.
+#[derive(Debug)]
+pub struct Submission<T> {
+    command: tcl::Command,
+    owner: Option<T>,
+    identity: Option<Identity>,
+}
+
+impl<T> Submission<T> {
+    pub const fn new(owner: T, command: tcl::Command) -> Self {
+        Self {
+            command,
+            owner: Some(owner),
+            identity: None,
+        }
+    }
+
+    #[must_use = "inspect the owner when submission has not succeeded"]
+    pub const fn owner(&self) -> Option<&T> {
+        self.owner.as_ref()
+    }
+
+    #[must_use = "identify the published descriptor after successful submission"]
+    pub const fn identity(&self) -> Option<Identity> {
+        self.identity
+    }
+
+    #[must_use = "recover the original unpublished owner"]
+    pub fn into_owner(self) -> Option<T> {
+        self.owner
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SubmitError<E> {
+    Pool(Error),
+    RingFull,
+    RingBusy,
+    InvalidRing,
+    InvalidSubmission,
+    Descriptor(tcl::Error),
+    Write(E),
+}
+
+impl<T> Pool<'_, T> {
+    /// Undo a reservation armed inside a transaction whose head was never
+    /// published. This is private: a hardware-visible owner is never
+    /// cancellable by the submission path.
+    fn retract(&mut self, identity: Identity) -> Result<T, Error> {
+        if identity.boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        let index = self.index(identity.cookie)?;
+        let serial = match &self.slots[index].state {
+            State::Prepared { serial, .. } | State::Published { serial, .. } => *serial,
+            State::Free { .. } => return Err(Error::StaleReservation),
+        };
+        if serial != identity.serial {
+            return Err(Error::StaleReservation);
+        }
+        let state = replace(&mut self.slots[index].state, State::Free { next: None });
+        let owner = match state {
+            State::Prepared { owner, .. } => owner,
+            State::Published { owner, .. } => ManuallyDrop::into_inner(owner),
+            State::Free { .. } => {
+                self.slots[index].state = state;
+                return Err(Error::StaleReservation);
+            }
+        };
+        self.append_free(index);
+        Ok(owner)
+    }
+
+    fn arm<E>(
+        &mut self,
+        entry: &mut Submission<T>,
+        write: impl FnOnce(&[u8; tcl::COMMAND_BYTES]) -> Result<(), E>,
+    ) -> Result<(), SubmitError<E>> {
+        let owner = entry.owner.take().ok_or(SubmitError::InvalidSubmission)?;
+        let reservation = match self.reserve(owner) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                entry.owner = Some(error.owner);
+                return Err(SubmitError::Pool(error.reason));
+            }
+        };
+        let identity = reservation.identity();
+        // Record even the current reservation so the rollback also covers
+        // a writer which fails after touching its private DMA descriptor.
+        entry.identity = Some(identity);
+        let descriptor = entry
+            .command
+            .encode(identity.cookie)
+            .map_err(SubmitError::Descriptor)?;
+        write(&descriptor).map_err(SubmitError::Write)?;
+        self.publish(reservation)
+            .map_err(|error| SubmitError::Pool(error.reason))?;
+        Ok(())
+    }
+
+    fn rollback<E>(&mut self, entries: &mut [Submission<T>]) -> Result<(), SubmitError<E>> {
+        // Only this transaction could have armed these identities. The
+        // source ring still has its original private and published heads.
+        for entry in entries {
+            if let Some(identity) = entry.identity {
+                entry.owner = Some(self.retract(identity).map_err(SubmitError::Pool)?);
+                entry.identity = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Submit an entire packet or TSO aggregate in one ordered doorbell.
+    ///
+    /// Hold the source ring and this pool exclusively until return. The
+    /// writer receives the descriptor encoded with the reserved cookie
+    /// and writes only the private descriptor. It must not publish the ring or consume the
+    /// owner. The nonfallible accounting callback runs once after every
+    /// owner is installed and before the head becomes hardware-visible.
+    /// Pre-reserve any fallible accounting resources before calling this.
+    /// No allocations, packet copies or nested pool locks are required.
+    ///
+    /// # Errors
+    /// Capacity and input errors do not modify any state. A descriptor
+    /// write failure rolls back every owner, leaves the private head
+    /// unchanged and does not invoke accounting. Only unreachable
+    /// descriptor bytes and free-list order may differ after rollback.
+    /// An empty batch performs no accounting or publication.
+    pub fn submit_batch<B: srng::SourceIo, E>(
+        &mut self,
+        ring: &mut srng::Source<B>,
+        entries: &mut [Submission<T>],
+        mut write: impl FnMut(&mut B, srng::Slot, &[u8; tcl::COMMAND_BYTES]) -> Result<(), E>,
+        account: impl FnOnce(&[Submission<T>]),
+    ) -> Result<u32, SubmitError<E>> {
+        let count = u32::try_from(entries.len()).map_err(|_| SubmitError::RingFull)?;
+        if count == 0 {
+            return Ok(0);
+        }
+        if ring.geometry().stride_words() != tcl::COMMAND_WORDS {
+            return Err(SubmitError::InvalidRing);
+        }
+        if ring.staged() != 0 {
+            return Err(SubmitError::RingBusy);
+        }
+        if count > ring.free() {
+            return Err(SubmitError::RingFull);
+        }
+        if entries.len() > self.free {
+            return Err(SubmitError::Pool(Error::Exhausted));
+        }
+        if self.last_serial.checked_add(u64::from(count)).is_none() {
+            return Err(SubmitError::Pool(Error::SerialExhausted));
+        }
+        if entries
+            .iter()
+            .any(|entry| entry.owner.is_none() || entry.identity.is_some())
+        {
+            return Err(SubmitError::InvalidSubmission);
+        }
+        let mut pending = entries.iter_mut();
+        let staged = ring.stage_batch(count, |io, slot, _| {
+            let entry = pending.next().ok_or(SubmitError::InvalidSubmission)?;
+            self.arm(entry, |descriptor| write(io, slot, descriptor))
+        });
+        match staged {
+            Ok(true) => {
+                account(entries);
+                Ok(ring.publish())
+            }
+            Ok(false) => Err(SubmitError::RingFull),
+            Err(error) => {
+                self.rollback(entries)?;
+                Err(error)
+            }
+        }
     }
 }
