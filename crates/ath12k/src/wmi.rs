@@ -314,7 +314,7 @@ impl Services {
         Ok(())
     }
 
-    /// Intersection across all participating SoCs. An empty group advertises
+    /// Intersection across all participating `SoCs`. An empty group advertises
     /// no capabilities. Do not combine independent firmware maps with OR.
     #[must_use = "advertise only capabilities common to every participating radio"]
     pub fn common(radios: &[Self]) -> Self {
