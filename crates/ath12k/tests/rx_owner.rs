@@ -48,7 +48,7 @@ impl SourceIo for Io {
     }
 }
 impl Io {
-    fn write(&mut self, slot: Slot, descriptor: [u8; 8]) -> Result<(), u32> {
+    fn write(&self, slot: Slot, descriptor: [u8; 8]) -> Result<(), u32> {
         let cookie =
             u32::from_le_bytes([descriptor[4], descriptor[5], descriptor[6], descriptor[7]]) >> 12;
         let cookie = Cookie::from_raw(cookie).map_err(|_| slot.index())?;

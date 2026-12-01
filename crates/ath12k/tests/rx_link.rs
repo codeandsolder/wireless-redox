@@ -687,25 +687,29 @@ fn fragment_arrival(
     check(group.reo_link(producer, check(ReoDestination::parse(&descriptor))?))
 }
 
+use wireless_ath12k::{
+    htt::PeerMap,
+    peer::{Generations, LinkSlot, LinkSpec, MLD_COUNT, Mode, Registry, StationSlot},
+    release_layout::WAVE7,
+    reo::{Allocation, AllocationId, Peer, Queue, Tid},
+    rx_admission::{self, Admitted, Cleartext, Policy},
+    rx_fragment::{Collector, Error, Input, Live, Packet, Prepared},
+    rx_msdu::{Assembler, Fragment, Progress},
+    rx_owner::{Buffer, Mapping, OwnerSlot, Pool as PacketPool, Stop},
+    rx_poll::Budget,
+    rx_reinject::{self, QueueMode, Request, Wire},
+    rx_wire::{MetadataVersion, Window},
+};
+use wireless_mac80211::{
+    rx_data::Role,
+    rx_fragments::{FRAGMENTS, PacketNumber, Progress as FragmentProgress, Stored},
+    rx_security::{Algorithm, Identity, Install, Keys, Outcome, Scope, Traffic},
+};
+
+type TestKeys = Keys<[u8; 16]>;
+type TestLive<'a, 'r> = Live<'a, 'r, [u8; 16]>;
+
 fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
-    use wireless_ath12k::{
-        htt::PeerMap,
-        peer::{Generations, LinkSlot, LinkSpec, MLD_COUNT, Mode, Registry, StationSlot},
-        release_layout::WAVE7,
-        reo::{Allocation, AllocationId, Peer, Queue, Tid},
-        rx_admission::{self, Admitted, Cleartext, Policy},
-        rx_fragment::{Collector, Error, Input, Live, Packet, Prepared},
-        rx_msdu::{Assembler, Progress},
-        rx_owner::{Buffer, Mapping, OwnerSlot, Pool as PacketPool, Stop},
-        rx_poll::Budget,
-        rx_reinject::{self, QueueMode, Wire},
-        rx_wire::{MetadataVersion, Window},
-    };
-    use wireless_mac80211::{
-        rx_data::Role,
-        rx_fragments::{FRAGMENTS, PacketNumber, Progress as FragmentProgress, Stored},
-        rx_security::{Algorithm, Install, Keys, Outcome, Scope, Traffic},
-    };
     let producer = boot(1)?;
     let stride = NonZeroU32::new(64).ok_or("zero stride")?;
     let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
@@ -723,7 +727,6 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
         check(bank.address(1, 1))?,
         check(bank.address(2, 1))?,
     ];
-    let root = roots[0];
     let mut states = [State::Vacant; 3];
     let mut link_pool = check(Pool::new(producer, bank, 1, &mut states))?;
     let mut packet_slots = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
@@ -750,6 +753,81 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
         &mut ids,
         &mut mlds,
     ))?;
+
+    let mut fixture = Fixture {
+        producer,
+        group: &group,
+        roots,
+        link_pool: &mut link_pool,
+        packet_pool: &mut packet_pool,
+    };
+    run_scenario(scenario, &mut fixture, &mut registry)
+}
+
+fn run_scenario(
+    scenario: Scenario,
+    fixture: &mut Fixture<'_, '_, '_>,
+    registry: &mut Registry<'_>,
+) -> Result<(), String> {
+    let (mut keys, identity) = install_peer(registry, fixture.producer)?;
+    let traffic = Traffic::Qos(wireless_ieee80211::qos::Tid::new(7).ok_or("tid")?);
+    let (inputs, mut budget) = fixture.fragments(scenario)?;
+    let (queue, replaced) = queues(fixture.producer)?;
+    let allocation = queue.allocation();
+    let live = Live {
+        registry,
+        keys: Some(&keys),
+        allocation,
+        metadata_version: MetadataVersion::V0,
+    };
+    let prepared = collect(
+        &live,
+        replaced.allocation(),
+        fixture.roots,
+        inputs,
+        scenario != Scenario::Open,
+    )?;
+    let (pending, window) = map(prepared)?;
+    assert_eq!(
+        check(keys.floor(identity, traffic))?.map(PacketNumber::get),
+        Some(0)
+    );
+    let mut publication = Publication::new(queue, replaced, pending, window)?;
+    if !fixture.verify_failed_publications(scenario, &live, &mut publication)? {
+        return Ok(());
+    }
+    if matches!(
+        scenario,
+        Scenario::StaleBeforePublish | Scenario::CompetingBeforePublish
+    ) {
+        change_replay(scenario, &mut keys, identity, traffic)?;
+        let current = Live {
+            registry,
+            keys: Some(&keys),
+            allocation,
+            metadata_version: MetadataVersion::V0,
+        };
+        fixture.verify_stale(&current, &mut publication)?;
+        return Ok(());
+    }
+    let wire = fixture.publish(&live, &mut publication)?;
+    let mut packet = fixture.reap(&wire, window, &mut budget)?;
+    change_replay(scenario, &mut keys, identity, traffic)?;
+    verify_admission(
+        scenario,
+        registry,
+        &mut keys,
+        &publication.queue,
+        &mut packet,
+        identity,
+        traffic,
+    )
+}
+
+fn install_peer(
+    registry: &mut Registry<'_>,
+    producer: BootIdentity,
+) -> Result<(TestKeys, Identity), String> {
     let address = [2, 6, 7, 8, 9, 10];
     let station = check(registry.create_station(address, Mode::Single))?;
     let link = check(registry.create_link(
@@ -789,84 +867,11 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
     };
     check(keys.finish_install(operation, Outcome::Accepted))?;
     let identity = operation.identity();
-    let traffic = Traffic::Qos(wireless_ieee80211::qos::Tid::new(7).ok_or("tid")?);
-    let protected = scenario != Scenario::Open;
-    let payload_len = if protected { 4050 } else { 4066 };
-    let mut payload = vec![0x5a; payload_len];
-    payload[..8].copy_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0, 8, 0]);
-    let mut buffers = [None, None, None];
-    for (index, slot) in buffers.iter_mut().enumerate() {
-        let n = u8::try_from(index).map_err(|e| format!("{e:?}"))?;
-        let end = if index == 2 {
-            payload.len()
-        } else {
-            (index + 1) * 1350
-        };
-        *slot = Some(Buffer::new(
-            check(Window::new(0x0080_0000 + u64::from(n) * 4096))?,
-            TestOwner::page(raw_fragment(
-                n,
-                index != 2,
-                &payload[index * 1350..end],
-                protected.then_some(10 + u64::from(n)),
-            )?),
-        ));
-    }
-    let mut refill = Source::new(check(Geometry::new(4, 8))?, Io::default());
-    let mut addresses = Vec::new();
-    assert_eq!(
-        check(
-            packet_pool.refill(&mut refill, &mut buffers, |_, _, bytes| {
-                let word = u64::from_le_bytes(*bytes);
-                addresses.push(BufferAddress {
-                    address: word & 0xff_ffff_ffff,
-                    cookie: check(Cookie::from_raw(
-                        u32::try_from(word >> 44).map_err(|e| format!("{e:?}"))?,
-                    ))?,
-                    manager: WAVE7.rx().refill(),
-                });
-                Ok::<(), String>(())
-            })
-        )?
-        .posted,
-        3
-    );
-    let mut budget = Budget::new(4, 4);
-    let mut inputs = Vec::new();
-    for (root, address) in roots.into_iter().zip(addresses) {
-        let mut held = [None];
-        let mut chain = check(rx_link::Chain::new(
-            &mut held,
-            fragment_arrival(
-                &group,
-                producer,
-                root,
-                if scenario == Scenario::WrongLookup {
-                    124
-                } else {
-                    123
-                },
-            )?,
-        ))?;
-        assert!(check(chain.advance(&mut link_pool, |_| {
-            let mut bytes = [0; rx_link::BYTES];
-            bytes[32..40].copy_from_slice(&check(address.encode())?);
-            bytes[40..44].copy_from_slice(&3u32.to_le_bytes());
-            bytes[44..48].copy_from_slice(&((5u32 << 27) | 3).to_le_bytes());
-            check(Descriptor::parse(&bytes))
-        }))?);
-        let mut cookies = [0];
-        let mut reaped = [None];
-        assert_eq!(
-            chain.claim_packets(&group, &mut packet_pool, &mut cookies, &mut reaped),
-            Ok(1)
-        );
-        let link = check(chain.take_fragment())?;
-        let reaped = reaped[0].take().ok_or("missing packet")?;
-        check(budget.record(&reaped))?;
-        let buffer = check(reaped.sync(|_, _| Ok::<(), ()>(())))?;
-        inputs.push(Input { link, buffer });
-    }
+
+    Ok((keys, identity))
+}
+
+fn queues(producer: BootIdentity) -> Result<(Queue<()>, Queue<()>), String> {
     let tid = Tid::new(7).ok_or("tid")?;
     let allocation = check(Allocation::new(
         AllocationId {
@@ -892,12 +897,315 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
         ))?,
         (),
     );
-    let live = Live {
-        registry: &registry,
-        keys: Some(&keys),
-        allocation,
-        metadata_version: MetadataVersion::V0,
-    };
+
+    Ok((queue, replaced))
+}
+
+struct Fixture<'a, 'l, 'p> {
+    producer: BootIdentity,
+    group: &'a Group<'a>,
+    roots: [BufferAddress; 3],
+    link_pool: &'a mut Pool<'l>,
+    packet_pool: &'a mut PacketPool<'p, TestOwner>,
+}
+
+impl Fixture<'_, '_, '_> {
+    fn fragments(&mut self, scenario: Scenario) -> Result<(Vec<Input<TestOwner>>, Budget), String> {
+        let protected = scenario != Scenario::Open;
+        let payload_len = if protected { 4050 } else { 4066 };
+        let mut payload = vec![0x5a; payload_len];
+        payload[..8].copy_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0, 8, 0]);
+        let mut buffers = [None, None, None];
+        for (index, slot) in buffers.iter_mut().enumerate() {
+            let n = u8::try_from(index).map_err(|e| format!("{e:?}"))?;
+            let end = if index == 2 {
+                payload.len()
+            } else {
+                (index + 1) * 1350
+            };
+            *slot = Some(Buffer::new(
+                check(Window::new(0x0080_0000 + u64::from(n) * 4096))?,
+                TestOwner::page(raw_fragment(
+                    n,
+                    index != 2,
+                    &payload[index * 1350..end],
+                    protected.then_some(10 + u64::from(n)),
+                )?),
+            ));
+        }
+        let mut refill = Source::new(check(Geometry::new(4, 8))?, Io::default());
+        let mut addresses = Vec::new();
+        assert_eq!(
+            check(
+                self.packet_pool
+                    .refill(&mut refill, &mut buffers, |_, _, bytes| {
+                        let word = u64::from_le_bytes(*bytes);
+                        addresses.push(BufferAddress {
+                            address: word & 0xff_ffff_ffff,
+                            cookie: check(Cookie::from_raw(
+                                u32::try_from(word >> 44).map_err(|e| format!("{e:?}"))?,
+                            ))?,
+                            manager: WAVE7.rx().refill(),
+                        });
+                        Ok::<(), String>(())
+                    })
+            )?
+            .posted,
+            3
+        );
+        let mut budget = Budget::new(4, 4);
+        let mut inputs = Vec::new();
+        for (root, address) in self.roots.into_iter().zip(addresses) {
+            let mut held = [None];
+            let mut chain = check(rx_link::Chain::new(
+                &mut held,
+                fragment_arrival(
+                    self.group,
+                    self.producer,
+                    root,
+                    if scenario == Scenario::WrongLookup {
+                        124
+                    } else {
+                        123
+                    },
+                )?,
+            ))?;
+            assert!(check(chain.advance(self.link_pool, |_| {
+                let mut bytes = [0; rx_link::BYTES];
+                bytes[32..40].copy_from_slice(&check(address.encode())?);
+                bytes[40..44].copy_from_slice(&3u32.to_le_bytes());
+                bytes[44..48].copy_from_slice(&((5u32 << 27) | 3).to_le_bytes());
+                check(Descriptor::parse(&bytes))
+            }))?);
+            let mut cookies = [0];
+            let mut reaped = [None];
+            assert_eq!(
+                chain.claim_packets(self.group, self.packet_pool, &mut cookies, &mut reaped),
+                Ok(1)
+            );
+            let link = check(chain.take_fragment())?;
+            let reaped = reaped[0].take().ok_or("missing packet")?;
+            check(budget.record(&reaped))?;
+            let buffer = check(reaped.sync(|_, _| Ok::<(), ()>(())))?;
+            inputs.push(Input { link, buffer });
+        }
+
+        Ok((inputs, budget))
+    }
+
+    fn verify_failed_publications(
+        &mut self,
+        scenario: Scenario,
+        live: &TestLive<'_, '_>,
+        publication: &mut Publication,
+    ) -> Result<bool, String> {
+        assert_eq!(
+            self.packet_pool.reinject(
+                self.link_pool,
+                &publication.replaced,
+                live,
+                &mut publication.ring,
+                &mut publication.request,
+                |_, _, _| Ok::<(), ()>(())
+            ),
+            Err(wireless_ath12k::rx_owner::Error::Reinjection(
+                rx_reinject::Error::WrongQueue
+            ))
+        );
+        assert!(publication.request.is_some());
+        if scenario == Scenario::WrongLookup {
+            assert!(matches!(
+                self.packet_pool.reinject(
+                    self.link_pool,
+                    &publication.queue,
+                    live,
+                    &mut publication.ring,
+                    &mut publication.request,
+                    |_, _, _| Err::<(), _>("must not write")
+                ),
+                Err(wireless_ath12k::rx_owner::Error::Reinjection(
+                    rx_reinject::Error::Replay(Error::Peer(_))
+                ))
+            ));
+            let (idle, extent, _) = check(
+                publication
+                    .request
+                    .take()
+                    .ok_or("missing request")?
+                    .cancel(),
+            )?;
+            assert_eq!(idle.address(), self.roots[0]);
+            assert_eq!(extent, publication.window);
+            return Ok(false);
+        }
+        assert!(check(publication.ring.stage(|_, _| Ok::<(), ()>(())))?);
+        assert_eq!(publication.ring.publish(), 1);
+        let report = check(self.packet_pool.reinject(
+            self.link_pool,
+            &publication.queue,
+            live,
+            &mut publication.ring,
+            &mut publication.request,
+            |_, _, _| Err::<(), _>("must not write"),
+        ))?;
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.stop, Some(Stop::RingFull));
+        assert_eq!(self.packet_pool.free(), 512);
+        publication.io.remote.set(8);
+        let report = check(self.packet_pool.reinject(
+            self.link_pool,
+            &publication.queue,
+            live,
+            &mut publication.ring,
+            &mut publication.request,
+            |_, _, _| Err::<(), _>("write failed"),
+        ))?;
+        assert_eq!(report.stop, Some(Stop::Write("write failed")));
+        assert_eq!(self.packet_pool.free(), 512);
+        assert!(publication.request.is_some());
+        assert_eq!(
+            self.link_pool
+                .claim(fragment_arrival(
+                    self.group,
+                    self.producer,
+                    self.roots[0],
+                    if scenario == Scenario::WrongLookup {
+                        124
+                    } else {
+                        123
+                    }
+                )?)
+                .err()
+                .map(|error| error.reason),
+            Some(rx_link::Error::AlreadyClaimed)
+        );
+
+        Ok(true)
+    }
+
+    fn verify_stale(
+        &mut self,
+        live: &TestLive<'_, '_>,
+        publication: &mut Publication,
+    ) -> Result<(), String> {
+        assert!(matches!(
+            self.packet_pool.reinject(
+                self.link_pool,
+                &publication.queue,
+                live,
+                &mut publication.ring,
+                &mut publication.request,
+                |_, _, _| Err::<(), _>("must not write")
+            ),
+            Err(wireless_ath12k::rx_owner::Error::Reinjection(
+                rx_reinject::Error::Replay(Error::Key(_))
+            ))
+        ));
+        assert_eq!(self.packet_pool.free(), 512);
+        let (idle, extent, owner) = check(
+            publication
+                .request
+                .take()
+                .ok_or("missing unpublished owner")?
+                .cancel(),
+        )?;
+        assert_eq!(idle.address(), self.roots[0]);
+        assert_eq!(extent, publication.window);
+        assert_eq!(owner.bytes.len(), 4608);
+
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        live: &TestLive<'_, '_>,
+        publication: &mut Publication,
+    ) -> Result<Wire, String> {
+        let mut captured: Option<Wire> = None;
+        let report = check(self.packet_pool.reinject(
+            self.link_pool,
+            &publication.queue,
+            live,
+            &mut publication.ring,
+            &mut publication.request,
+            |_, slot, wire| {
+                assert_eq!(slot.index(), 1);
+                captured = Some(wire.clone());
+                Ok::<(), ()>(())
+            },
+        ))?;
+        assert_eq!(report.posted, 1);
+        assert!(publication.request.is_none());
+        assert_eq!(self.packet_pool.free(), 511);
+        let wire = captured.ok_or_else(|| "missing reinjection wire".to_owned())?;
+        assert_eq!(wire.link, self.roots[0]);
+        assert_eq!(&wire.entrance[..8], &check(self.roots[0].encode())?);
+        assert_eq!(&wire.entrance[8..12], &0x7800_3001u32.to_le_bytes());
+        assert_eq!(&wire.entrance[20..24], &(3u32 << 22).to_le_bytes());
+        assert_eq!(&wire.entrance[24..28], &(0x123u32 << 19).to_le_bytes());
+        assert_eq!(&wire.entrance[28..32], &(5u32 << 16).to_le_bytes());
+        assert_eq!(
+            &wire.entries[8..12],
+            &(3u32 | (4096 << 3) | (1 << 18) | (1 << 19)).to_le_bytes()
+        );
+        assert_eq!(&wire.entries[12..16], &((5u32 << 27) | 3).to_le_bytes());
+        assert!(wire.entries[16..].iter().all(|byte| *byte == 0));
+
+        Ok(wire)
+    }
+
+    fn reap(
+        &mut self,
+        wire: &Wire,
+        window: rx_reinject::Window,
+        budget: &mut Budget,
+    ) -> Result<Fragment<TestOwner>, String> {
+        // Return the reinjected packet through normal REO, not a refill page.
+        let mut completion = [0; 32];
+        completion[..8].copy_from_slice(&wire.entries[..8]);
+        completion[8..12].copy_from_slice(&0x7800_0001u32.to_le_bytes());
+        completion[12..16].copy_from_slice(&123u32.to_le_bytes());
+        completion[16..20].copy_from_slice(&3u32.to_le_bytes());
+        completion[28..32].copy_from_slice(&(2u32 | (5 << 13)).to_le_bytes());
+        let resolved = check(
+            self.group
+                .reo(self.producer, check(ReoDestination::parse(&completion))?),
+        )?;
+        let reaped = check(self.packet_pool.claim(resolved))?;
+        assert_eq!(reaped.mapping(), Mapping::Reinjected(window));
+        check(budget.record(&reaped))?;
+        assert_eq!(budget.refill()[0], 3);
+        assert_eq!(budget.completed(), 4);
+        let cpu = check(reaped.sync(|owner, mapping| {
+            assert_eq!(mapping, Mapping::Reinjected(window));
+            assert_eq!(mapping.mapped_bytes(), 4608);
+            assert_eq!(owner.bytes.len(), 4608);
+            Ok::<(), ()>(())
+        }))?;
+        let mut scratch = [None];
+        let mut assembler = check(Assembler::new(&mut scratch))?;
+        assert_eq!(check(assembler.push(cpu))?, Progress::Ready);
+        let (mut packet, metadata) = check(assembler.finish_compact(self.group, TestOwner::bytes))?;
+        assert_eq!(metadata.msdu.end(false).length, 4096);
+        assert!(rx_admission::Route::from_packet(&packet, MetadataVersion::V0).is_err());
+        let part = packet
+            .next()
+            .ok_or_else(|| "missing reassembled packet".to_owned())?;
+        assert_eq!((part.offset, part.length), (128, 4096));
+        assert!(packet.next().is_none());
+        assert_eq!(self.packet_pool.free(), 512);
+
+        Ok(part)
+    }
+}
+
+fn collect(
+    live: &TestLive<'_, '_>,
+    replacement: Allocation,
+    roots: [BufferAddress; 3],
+    mut inputs: Vec<Input<TestOwner>>,
+    protected: bool,
+) -> Result<Prepared<TestOwner>, String> {
     let mut slots: [Option<Stored<Packet<TestOwner>>>; FRAGMENTS] = std::array::from_fn(|_| None);
     let mut collector = check(Collector::new(&mut slots, 4096, nz64(10)?))?;
     let mut third = Some(inputs.pop().ok_or("third")?);
@@ -909,7 +1217,7 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
     });
     assert_eq!(
         collector
-            .admit(0, &live, &mut swapped, TestOwner::bytes)
+            .admit(0, live, &mut swapped, TestOwner::bytes)
             .err(),
         Some(Error::WrongOwner)
     );
@@ -926,18 +1234,18 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
         second.as_mut().ok_or("second")?.buffer.owner_mut().bytes[52] ^= 1;
         assert_eq!(
             collector
-                .admit(0, &live, &mut second, TestOwner::bytes)
+                .admit(0, live, &mut second, TestOwner::bytes)
                 .err(),
             Some(Error::InvalidMetadata)
         );
         second.as_mut().ok_or("second")?.buffer.owner_mut().bytes[52] ^= 1;
     }
-    let result = check(collector.admit(1, &live, &mut second, TestOwner::bytes))?;
+    let result = check(collector.admit(1, live, &mut second, TestOwner::bytes))?;
     assert_eq!(result.progress, FragmentProgress::Pending);
     assert_eq!(result.idle.ok_or("idle")?.address(), roots[1]);
     let wrong = Live {
-        allocation: replaced.allocation(),
-        ..live
+        allocation: replacement,
+        ..*live
     };
     assert_eq!(
         collector
@@ -945,19 +1253,27 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
             .err(),
         Some(Error::WrongSession)
     );
-    let result = check(collector.admit(2, &live, &mut third, TestOwner::bytes))?;
+    let result = check(collector.admit(2, live, &mut third, TestOwner::bytes))?;
     assert_eq!(result.progress, FragmentProgress::Pending);
     assert_eq!(result.idle.ok_or("idle")?.address(), roots[2]);
-    let result = check(collector.admit(3, &live, &mut first, TestOwner::bytes))?;
+    let result = check(collector.admit(3, live, &mut first, TestOwner::bytes))?;
     assert_eq!(result.progress, FragmentProgress::Complete);
     assert!(result.idle.is_none());
     assert!(first.is_none() && second.is_none() && third.is_none());
+
+    finish_collection(&mut collector, live)
+}
+
+fn finish_collection(
+    collector: &mut Collector<'_, TestOwner>,
+    live: &TestLive<'_, '_>,
+) -> Result<Prepared<TestOwner>, String> {
     let mut owners = [None, None, None];
     let mut output = Some(TestOwner::streaming(vec![0x55; 128]));
     assert!(
         collector
             .finish(
-                &live,
+                live,
                 TestOwner::bytes,
                 TestOwner::bytes_mut,
                 &mut output,
@@ -975,7 +1291,7 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
     );
     output = Some(TestOwner::streaming(vec![0x55; 4608]));
     let prepared = check(collector.finish(
-        &live,
+        live,
         TestOwner::bytes,
         TestOwner::bytes_mut,
         &mut output,
@@ -986,198 +1302,89 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
     assert!(output.is_none());
     assert!(owners.iter().all(Option::is_some));
     assert_eq!(collector.deadline(), None);
+
+    Ok(prepared)
+}
+
+fn map(
+    prepared: Prepared<TestOwner>,
+) -> Result<(Option<Request<TestOwner>>, rx_reinject::Window), String> {
     let mut prepared = Some(prepared);
     assert_eq!(
         Prepared::mapped(&mut prepared, 0, 4608, QueueMode::Lookup).err(),
         Some(rx_reinject::Error::InvalidExtent)
     );
     assert!(prepared.is_some());
-    let mut request = Some(check(Prepared::mapped(
+    let request = Some(check(Prepared::mapped(
         &mut prepared,
         0x0090_0007,
         4608,
         QueueMode::Lookup,
     ))?);
     let window = check(rx_reinject::Window::new(0x0090_0007, 4608, 4096))?;
-    assert_eq!(
-        check(keys.floor(identity, traffic))?.map(PacketNumber::get),
-        Some(0)
-    );
-    let io = Io::default();
-    let mut ring = Source::new(check(Geometry::new(2, 32))?, io.clone());
-    assert_eq!(
-        packet_pool.reinject(
-            &mut link_pool,
-            &replaced,
-            &live,
-            &mut ring,
-            &mut request,
-            |_, _, _| Ok::<(), ()>(())
-        ),
-        Err(wireless_ath12k::rx_owner::Error::Reinjection(
-            rx_reinject::Error::WrongQueue
-        ))
-    );
-    assert!(request.is_some());
-    if scenario == Scenario::WrongLookup {
-        assert!(matches!(
-            packet_pool.reinject(
-                &mut link_pool,
-                &queue,
-                &live,
-                &mut ring,
-                &mut request,
-                |_, _, _| Err::<(), _>("must not write")
-            ),
-            Err(wireless_ath12k::rx_owner::Error::Reinjection(
-                rx_reinject::Error::Replay(Error::Peer(_))
-            ))
-        ));
-        let (idle, extent, _) = check(request.take().ok_or("missing request")?.cancel())?;
-        assert_eq!(idle.address(), root);
-        assert_eq!(extent, window);
-        return Ok(());
+
+    Ok((request, window))
+}
+
+struct Publication {
+    queue: Queue<()>,
+    replaced: Queue<()>,
+    ring: Source<Io>,
+    io: Io,
+    request: Option<Request<TestOwner>>,
+    window: rx_reinject::Window,
+}
+
+impl Publication {
+    fn new(
+        queue: Queue<()>,
+        replaced: Queue<()>,
+        request: Option<Request<TestOwner>>,
+        window: rx_reinject::Window,
+    ) -> Result<Self, String> {
+        let io = Io::default();
+        let ring = Source::new(check(Geometry::new(2, 32))?, io.clone());
+        Ok(Self {
+            queue,
+            replaced,
+            ring,
+            io,
+            request,
+            window,
+        })
     }
-    assert!(check(ring.stage(|_, _| Ok::<(), ()>(())))?);
-    assert_eq!(ring.publish(), 1);
-    let report = check(packet_pool.reinject(
-        &mut link_pool,
-        &queue,
-        &live,
-        &mut ring,
-        &mut request,
-        |_, _, _| Err::<(), _>("must not write"),
-    ))?;
-    assert_eq!(report.posted, 0);
-    assert_eq!(report.stop, Some(Stop::RingFull));
-    assert_eq!(packet_pool.free(), 512);
-    io.remote.set(8);
-    let report = check(packet_pool.reinject(
-        &mut link_pool,
-        &queue,
-        &live,
-        &mut ring,
-        &mut request,
-        |_, _, _| Err::<(), _>("write failed"),
-    ))?;
-    assert_eq!(report.stop, Some(Stop::Write("write failed")));
-    assert_eq!(packet_pool.free(), 512);
-    assert!(request.is_some());
-    assert_eq!(
-        link_pool
-            .claim(fragment_arrival(
-                &group,
-                producer,
-                root,
-                if scenario == Scenario::WrongLookup {
-                    124
-                } else {
-                    123
-                }
-            )?)
-            .err()
-            .map(|error| error.reason),
-        Some(rx_link::Error::AlreadyClaimed)
-    );
+}
+
+fn change_replay(
+    scenario: Scenario,
+    keys: &mut TestKeys,
+    identity: Identity,
+    traffic: Traffic,
+) -> Result<(), String> {
+    if matches!(scenario, Scenario::Stale | Scenario::StaleBeforePublish) {
+        let op = check(keys.reprogram_quiesced(identity))?;
+        check(keys.finish_install(op, Outcome::Accepted))?;
+    }
     if matches!(
         scenario,
-        Scenario::StaleBeforePublish | Scenario::CompetingBeforePublish
+        Scenario::Competing | Scenario::CompetingBeforePublish
     ) {
-        if scenario == Scenario::StaleBeforePublish {
-            let op = check(keys.reprogram_quiesced(identity))?;
-            check(keys.finish_install(op, Outcome::Accepted))?;
-        } else {
-            let n = PacketNumber::new(11).ok_or("PN")?;
-            let ticket = check(keys.preflight(identity, traffic, &[n]))?;
-            let _competing = check(keys.commit_authenticated(ticket))?;
-        }
-        let current = Live {
-            registry: &registry,
-            keys: Some(&keys),
-            allocation,
-            metadata_version: MetadataVersion::V0,
-        };
-        assert!(matches!(
-            packet_pool.reinject(
-                &mut link_pool,
-                &queue,
-                &current,
-                &mut ring,
-                &mut request,
-                |_, _, _| Err::<(), _>("must not write")
-            ),
-            Err(wireless_ath12k::rx_owner::Error::Reinjection(
-                rx_reinject::Error::Replay(Error::Key(_))
-            ))
-        ));
-        assert_eq!(packet_pool.free(), 512);
-        let (idle, extent, owner) =
-            check(request.take().ok_or("missing unpublished owner")?.cancel())?;
-        assert_eq!(idle.address(), root);
-        assert_eq!(extent, window);
-        assert_eq!(owner.bytes.len(), 4608);
-        return Ok(());
+        let n = PacketNumber::new(11).ok_or("PN")?;
+        let ticket = check(keys.preflight(identity, traffic, &[n]))?;
+        let _competing = check(keys.commit_authenticated(ticket))?;
     }
-    let mut captured: Option<Wire> = None;
-    let report = check(packet_pool.reinject(
-        &mut link_pool,
-        &queue,
-        &live,
-        &mut ring,
-        &mut request,
-        |_, slot, wire| {
-            assert_eq!(slot.index(), 1);
-            captured = Some(wire.clone());
-            Ok::<(), ()>(())
-        },
-    ))?;
-    assert_eq!(report.posted, 1);
-    assert!(request.is_none());
-    assert_eq!(packet_pool.free(), 511);
-    let wire = captured.ok_or_else(|| "missing reinjection wire".to_owned())?;
-    assert_eq!(wire.link, root);
-    assert_eq!(&wire.entrance[..8], &check(root.encode())?);
-    assert_eq!(&wire.entrance[8..12], &0x7800_3001u32.to_le_bytes());
-    assert_eq!(&wire.entrance[20..24], &(3u32 << 22).to_le_bytes());
-    assert_eq!(&wire.entrance[24..28], &(0x123u32 << 19).to_le_bytes());
-    assert_eq!(&wire.entrance[28..32], &(5u32 << 16).to_le_bytes());
-    assert_eq!(
-        &wire.entries[8..12],
-        &(3u32 | (4096 << 3) | (1 << 18) | (1 << 19)).to_le_bytes()
-    );
-    assert_eq!(&wire.entries[12..16], &((5u32 << 27) | 3).to_le_bytes());
-    assert!(wire.entries[16..].iter().all(|byte| *byte == 0));
-    // Return the reinjected packet through normal REO, not a refill page.
-    let mut completion = [0; 32];
-    completion[..8].copy_from_slice(&wire.entries[..8]);
-    completion[8..12].copy_from_slice(&0x7800_0001u32.to_le_bytes());
-    completion[12..16].copy_from_slice(&123u32.to_le_bytes());
-    completion[16..20].copy_from_slice(&3u32.to_le_bytes());
-    completion[28..32].copy_from_slice(&(2u32 | (5 << 13)).to_le_bytes());
-    let resolved = check(group.reo(producer, check(ReoDestination::parse(&completion))?))?;
-    let reaped = check(packet_pool.claim(resolved))?;
-    assert_eq!(reaped.mapping(), Mapping::Reinjected(window));
-    check(budget.record(&reaped))?;
-    assert_eq!(budget.refill()[0], 3);
-    assert_eq!(budget.completed(), 4);
-    let cpu = check(reaped.sync(|owner, mapping| {
-        assert_eq!(mapping, Mapping::Reinjected(window));
-        assert_eq!(mapping.mapped_bytes(), 4608);
-        assert_eq!(owner.bytes.len(), 4608);
-        Ok::<(), ()>(())
-    }))?;
-    let mut scratch = [None];
-    let mut assembler = check(Assembler::new(&mut scratch))?;
-    assert_eq!(check(assembler.push(cpu))?, Progress::Ready);
-    let (mut packet, metadata) = check(assembler.finish_compact(&group, TestOwner::bytes))?;
-    assert_eq!(metadata.msdu.end(false).length, 4096);
-    assert!(rx_admission::Route::from_packet(&packet, MetadataVersion::V0).is_err());
-    let mut part = packet
-        .next()
-        .ok_or_else(|| "missing reassembled packet".to_owned())?;
-    assert_eq!((part.offset, part.length), (128, 4096));
-    assert!(packet.next().is_none());
-    assert_eq!(packet_pool.free(), 512);
+    Ok(())
+}
+
+fn verify_admission(
+    scenario: Scenario,
+    registry: &Registry<'_>,
+    keys: &mut TestKeys,
+    queue: &Queue<()>,
+    part: &mut Fragment<TestOwner>,
+    identity: Identity,
+    traffic: Traffic,
+) -> Result<(), String> {
     let policy = Policy {
         role: Role::AdHoc,
         local: [2, 1, 2, 3, 4, 5],
@@ -1186,20 +1393,11 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
         authorized: true,
         cleartext: Cleartext::Allowed,
     };
-    if scenario == Scenario::Stale {
-        let op = check(keys.reprogram_quiesced(identity))?;
-        check(keys.finish_install(op, Outcome::Accepted))?;
-    }
-    if scenario == Scenario::Competing {
-        let n = PacketNumber::new(11).ok_or("PN")?;
-        let ticket = check(keys.preflight(identity, traffic, &[n]))?;
-        let _competing = check(keys.commit_authenticated(ticket))?;
-    }
     let result = rx_admission::admit_reinjected(
-        &registry,
-        Some(&mut keys),
-        &queue,
-        &mut part,
+        registry,
+        Some(&mut *keys),
+        queue,
+        part,
         policy,
         TestOwner::bytes,
     );
@@ -1229,10 +1427,10 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
     );
     assert!(matches!(
         rx_admission::admit_reinjected(
-            &registry,
-            Some(&mut keys),
-            &queue,
-            &mut part,
+            registry,
+            Some(&mut *keys),
+            queue,
+            part,
             policy,
             TestOwner::bytes
         ),
