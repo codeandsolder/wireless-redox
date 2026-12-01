@@ -315,6 +315,16 @@ impl<'a, T> Set<'a, T> {
         })
     }
 
+    #[must_use = "access the original first fragment after admission"]
+    pub fn first(&self) -> Option<&Stored<T>> {
+        self.slots.first().and_then(Option::as_ref)
+    }
+
+    #[must_use = "reserve explicit output slots for all retained packet owners"]
+    pub const fn count(&self) -> usize {
+        self.bitmap.count_ones() as usize
+    }
+
     #[must_use = "schedule expiration only for a live fragment sequence"]
     pub const fn deadline(&self) -> Option<u64> {
         if self.bitmap == 0 {
@@ -429,7 +439,7 @@ impl<'a, T> Set<'a, T> {
     /// Requires sufficiently large vacant output. Failure leaves state
     /// and ownership unchanged.
     pub fn drain(&mut self, output: &mut [Option<Stored<T>>]) -> Result<Drained, Error> {
-        let count = self.bitmap.count_ones() as usize;
+        let count = self.count();
         let output = output.get_mut(..count).ok_or(Error::OutputTooSmall)?;
         if output.iter().any(Option::is_some) {
             return Err(Error::OccupiedStorage);

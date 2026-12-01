@@ -11,6 +11,7 @@ use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{
     cookie::Cookie,
+    cookie_pool::Identity,
     rx_route::Origin,
     rx_wire::{self, BufferAddress, Msdu, ReoDestination},
     srng::{self, Source, SourceIo},
@@ -609,6 +610,7 @@ pub struct Chain<'a> {
     pending: Option<Pending>,
     count: usize,
     phase: Phase,
+    packet_identity: Option<Identity>,
 }
 
 impl<'a> Chain<'a> {
@@ -636,6 +638,7 @@ impl<'a> Chain<'a> {
             pending: Some(Pending::Arrival(arrival)),
             count: 0,
             phase: Phase::Reading,
+            packet_identity: None,
         })
     }
 
@@ -799,6 +802,11 @@ impl<'a> Chain<'a> {
                     .map_err(|error| ChainError::Packet(error.reason))?,
             );
         }
+        self.packet_identity = if count == 1 {
+            output[0].as_ref().map(crate::rx_owner::Reaped::identity)
+        } else {
+            None
+        };
         self.phase = Phase::Drained;
         Ok(count)
     }
@@ -822,10 +830,12 @@ impl<'a> Chain<'a> {
         if !fragment_eligible(held, packet) {
             return Err(ChainError::NotReady);
         }
+        let identity = self.packet_identity.ok_or(ChainError::NotReady)?;
         let held = self.held[0].take().ok_or(ChainError::NotReady)?;
         Ok(FragmentLink {
             claim: held.claim,
             extension: packet.extension,
+            identity,
         })
     }
 
@@ -863,9 +873,15 @@ fn fragment_eligible(held: &Held, packet: Entry) -> bool {
 pub struct FragmentLink {
     claim: Claim,
     extension: u32,
+    identity: Identity,
 }
 
 impl FragmentLink {
+    #[must_use = "match the exact packet allocation, not only its reusable cookie"]
+    pub const fn packet_identity(&self) -> Identity {
+        self.identity
+    }
+
     #[must_use = "retain the original coherent link address"]
     pub const fn address(&self) -> BufferAddress {
         self.claim.address()
