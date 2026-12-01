@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+use std::cell::{Cell, RefCell};
+use std::fmt::Debug;
+use std::rc::Rc;
+use wireless_ath12k::{
+    srng::{Geometry, RemoteIo, Slot, Source, SourceIo},
+    tcl::{Checksums, Classification, Command, CommandBuffer, Mapping, Search},
+    transport::BootIdentity,
+    tx_aggregate::{Aggregate, Error, Identity, SubmitError},
+    tx_owner::{self, Layout, Pool, Slot as OwnerSlot, Submission},
+    wbm::{Completion, ConversionPage, Directory},
+};
+fn check<T, E: Debug>(value: Result<T, E>) -> Result<T, String> {
+    value.map_err(|error| format!("{error:?}"))
+}
+fn nz16(value: u16) -> Result<NonZeroU16, String> {
+    NonZeroU16::new(value).ok_or_else(|| "zero".to_owned())
+}
+fn nz32(value: u32) -> Result<NonZeroU32, String> {
+    NonZeroU32::new(value).ok_or_else(|| "zero".to_owned())
+}
+fn nz64(value: u64) -> Result<NonZeroU64, String> {
+    NonZeroU64::new(value).ok_or_else(|| "zero".to_owned())
+}
+fn boot() -> Result<BootIdentity, String> {
+    Ok(BootIdentity {
+        device: nz64(1)?,
+        generation: nz64(1)?,
+    })
+}
+fn identity(serial: u64) -> Result<Identity, String> {
+    Ok(Identity {
+        boot: boot()?,
+        serial: nz64(serial)?,
+    })
+}
+fn command(index: u32) -> Result<Command, String> {
+    let mapping = check(Mapping::new(0x1000 + u64::from(index) * 128, nz32(72)?))?;
+    Ok(Command {
+        buffer: CommandBuffer::Extension(check(mapping.buffer(0, nz16(72)?))?),
+        return_manager: 3,
+        bank: 1,
+        metadata: 0,
+        checksums: Checksums::ALL,
+        to_firmware: false,
+        classification: Classification::default(),
+        search: Search::default(),
+    })
+}
+#[derive(Clone, Debug, Default)]
+struct Backend {
+    remote: Rc<Cell<u32>>,
+    fail: Rc<Cell<Option<u32>>>,
+    doorbells: Rc<RefCell<Vec<u32>>>,
+    accounting: Rc<Cell<u32>>,
+}
+impl RemoteIo for Backend {
+    fn read_remote(&mut self) -> u32 {
+        self.remote.get()
+    }
+    fn acquire_remote(&mut self) {}
+}
+impl SourceIo for Backend {
+    fn publish_head(&mut self, words: u32) {
+        self.doorbells.borrow_mut().push(words);
+    }
+}
+impl Backend {
+    fn write(&mut self, slot: Slot, _descriptor: &[u8; 32]) -> Result<(), u32> {
+        if self.fail.get() == Some(slot.index()) {
+            Err(slot.index())
+        } else {
+            Ok(())
+        }
+    }
+    fn account<T>(&self, entries: &[Submission<T>]) {
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.identity().is_some() && entry.owner().is_none())
+        );
+        self.accounting.set(self.accounting.get() + 1);
+    }
+}
+#[derive(Debug)]
+struct Resource<'a> {
+    id: u32,
+    drops: &'a RefCell<Vec<u32>>,
+}
+impl Drop for Resource<'_> {
+    fn drop(&mut self) {
+        self.drops.borrow_mut().push(self.id);
+    }
+}
+
+#[test]
+fn shared_resources_retire_after_last_out_of_order_terminal() -> Result<(), String> {
+    let epoch = boot()?;
+    let layout = check(Layout::new(0, nz16(1)?, nz16(1)?))?;
+    let pages = [check(ConversionPage::new(0, nz64(0x40000)?, nz32(64)?))?];
+    let directory = check(Directory::new(epoch, &pages))?;
+    let drops = RefCell::new(Vec::new());
+    let mut aggregate = Aggregate::new(
+        identity(1)?,
+        nz16(4)?,
+        Resource {
+            id: 99,
+            drops: &drops,
+        },
+    );
+    let mut entries = (0..4)
+        .map(|index| {
+            Ok(Submission::new(
+                check(aggregate.segment(Resource {
+                    id: index,
+                    drops: &drops,
+                }))?,
+                command(index)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut slots = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
+    let mut pool = check(Pool::new(epoch, layout, 0, &mut slots))?;
+    let backend = Backend::default();
+    let mut ring = Source::new(check(Geometry::new(8, 32))?, backend.clone());
+    backend.fail.set(Some(2));
+    assert_eq!(
+        aggregate.submit(
+            &mut pool,
+            &mut ring,
+            &mut entries,
+            Backend::write,
+            |batch| backend.account(batch)
+        ),
+        Err(SubmitError::Tx(tx_owner::SubmitError::Write(2)))
+    );
+    assert_eq!(aggregate.remaining(), None);
+    assert_eq!(backend.accounting.get(), 0);
+    assert!(backend.doorbells.borrow().is_empty());
+    assert!(drops.borrow().is_empty());
+    for (index, entry) in entries.iter().enumerate() {
+        assert_eq!(
+            entry.owner().map(|segment| usize::from(segment.index())),
+            Some(index)
+        );
+    }
+    backend.fail.set(None);
+    assert_eq!(
+        check(aggregate.submit(
+            &mut pool,
+            &mut ring,
+            &mut entries,
+            Backend::write,
+            |batch| backend.account(batch)
+        ))?,
+        4
+    );
+    assert_eq!(aggregate.remaining(), Some(4));
+    assert_eq!(backend.accounting.get(), 1);
+    assert_eq!(*backend.doorbells.borrow(), [32]);
+    let mut other = Aggregate::new(identity(2)?, nz16(1)?, ());
+    for (completed, index) in [2, 0, 3, 1].into_iter().enumerate() {
+        let id = entries[index]
+            .identity()
+            .ok_or_else(|| "missing identity".to_owned())?;
+        let mut bytes = [0; 32];
+        bytes[4..8].copy_from_slice(&(id.cookie.raw() << 12).to_le_bytes());
+        if index == 0 {
+            bytes[8..12].copy_from_slice(&(1u32 << 13).to_le_bytes());
+        }
+        let terminal = check(directory.terminal(epoch, check(Completion::parse(&bytes))?))?
+            .ok_or_else(|| "nonterminal".to_owned())?;
+        let retirement = check(pool.claim(terminal, |_| true))?;
+        let rejected = other
+            .complete(retirement, drop)
+            .err()
+            .ok_or_else(|| "wrong aggregate accepted".to_owned())?;
+        assert_eq!(rejected.reason, Error::WrongAggregate);
+        let done = check(aggregate.complete(rejected.owner, drop))?;
+        assert_eq!(
+            aggregate.remaining(),
+            Some(u16::try_from(3 - completed).map_err(|error| format!("{error:?}"))?)
+        );
+        if completed < 3 {
+            assert!(done.is_none());
+            assert!(!drops.borrow().contains(&99));
+        } else {
+            let done = done.ok_or_else(|| "shared owner missing".to_owned())?;
+            assert!(!done.acknowledged);
+            assert_eq!(done.owner.id, 99);
+            drop(done);
+        }
+    }
+    assert_eq!(*drops.borrow(), [2, 0, 3, 1, 99]);
+    assert_eq!(pool.free(), 512);
+    Ok(())
+}
+
+#[test]
+fn quiesced_drain_and_unpublished_cancellation() -> Result<(), String> {
+    let epoch = boot()?;
+    let layout = check(Layout::new(0, nz16(1)?, nz16(1)?))?;
+    let mut slots = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
+    let mut pool = check(Pool::new(epoch, layout, 0, &mut slots))?;
+    let mut aggregate = Aggregate::new(identity(1)?, nz16(2)?, 42);
+    let mut entries = [
+        Submission::new(check(aggregate.segment(10))?, command(0)?),
+        Submission::new(check(aggregate.segment(11))?, command(1)?),
+    ];
+    let backend = Backend::default();
+    let mut ring = Source::new(check(Geometry::new(8, 32))?, backend.clone());
+    entries.swap(0, 1);
+    assert_eq!(
+        aggregate.submit(
+            &mut pool,
+            &mut ring,
+            &mut entries,
+            Backend::write,
+            |batch| backend.account(batch)
+        ),
+        Err(SubmitError::Aggregate(Error::InvalidBatch))
+    );
+    assert_eq!(aggregate.remaining(), None);
+    entries.swap(0, 1);
+    assert_eq!(
+        check(aggregate.submit(
+            &mut pool,
+            &mut ring,
+            &mut entries,
+            Backend::write,
+            |batch| backend.account(batch)
+        ))?,
+        2
+    );
+    let mut aggregate = aggregate
+        .cancel()
+        .err()
+        .ok_or_else(|| "published aggregate cancelled".to_owned())?;
+    let mut extensions = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let identity = entry
+            .identity()
+            .ok_or_else(|| "missing identity".to_owned())?;
+        let segment = check(pool.drain_quiesced(epoch, identity.cookie))?
+            .ok_or_else(|| "owner missing".to_owned())?;
+        let done = check(
+            aggregate.drain_quiesced(epoch, segment, |extension| extensions.push(extension)),
+        )?;
+        if index == 0 {
+            assert!(done.is_none());
+        } else {
+            let done = done.ok_or_else(|| "missing aggregate".to_owned())?;
+            assert_eq!(done.owner, 42);
+            assert!(!done.acknowledged);
+        }
+    }
+    assert_eq!(extensions, [10, 11]);
+    assert_eq!(pool.free(), 512);
+    let mut prepared = Aggregate::new(identity(2)?, nz16(1)?, 77);
+    let segment = check(prepared.segment(123))?;
+    let extra = prepared
+        .segment(124)
+        .err()
+        .ok_or_else(|| "extra segment".to_owned())?;
+    assert_eq!((extra.reason, extra.owner), (Error::AllSegmentsIssued, 124));
+    assert_eq!(segment.into_extension(), 123);
+    assert_eq!(check(prepared.cancel())?, 77);
+    Ok(())
+}
