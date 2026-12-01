@@ -16,8 +16,8 @@ and https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/incl
 
 The Rust API uses exact band-qualified channel inversion, checked frame
 slicing and explicit protocol-version validation rather than exposing unchecked
-C pointer access. Control frame subtype payloads, FCS and mesh control remain
-outside the fixed header parser. The channel mapping is not a regulatory check.
+C pointer access. FCS and variable-length subtype payloads are outside the fixed header parser;
+Block Ack and mesh control have dedicated typed decoders. The channel mapping is not a regulatory check.
 
 ## Differential check
 
@@ -40,7 +40,7 @@ reorder functions from the pinned backports archive's
 `net/mac80211/rx.c` using a small userspace packet-queue and timer harness.
 It compares the receive head, complete MPDU count, delivery order/path,
 and discarded packet ownership after each of 67,668 trace operations.
-Both checks run in shared CI using its configured sccache compiler.
+All differential checks run in shared CI using its configured sccache compiler.
 
 The randomized C comparison uses power-of-two windows and excludes the
 ambiguous half-range. Additional Rust tests cover all 1–1024 window sizes,
@@ -56,3 +56,31 @@ source. Block Ack and QoS field layouts derive from Linux
 `include/linux/ieee80211.h` and `net/mac80211/agg-rx.c`; BAR variant
 layouts were cross-checked against Wireshark's
 `epan/dissectors/packet-ieee80211.c` (structural format reference).
+
+
+## MSDU decapsulation and aggregate geometry oracle
+
+`scripts/msdu-parity.sh` accepts the same arguments. It extracts the original
+`ieee80211_get_8023_tunnel_proto`, `__ieee80211_get_mesh_hdrlen`, and
+`ieee80211_amsdu_subframe_length` helpers from backports 7.2 net/wireless/util.c.
+It compares the complete 16-bit EtherType domain with RFC1042, Bridge-Tunnel
+and one nonmatching SNAP prefix; all nonreserved mesh flag octets; and
+every nonoverflowing mesh subframe length for each of the three length
+conventions and each defined address-extension mode.
+
+Rust validates the entire aggregate before allowing borrowed subframes to
+escape, including the original Linux aggregation-injection check on the first
+subframe (even if address filtering would drop it). Mesh layout inference
+requires a unique valid convention; reserved AE=3 and malformed mesh controls
+are rejected rather than guessed. Length extension uses usize rather than
+wrapping u16 arithmetic. A short LLC payload is not read as an eight-byte
+SNAP header. Final alignment padding, if present, is excluded from delivery.
+Payload views are borrowed; kernel integration still must realize them using
+packet/page owners and must complete crypto, controlled-port and peer
+classification before admitting frames.
+
+The data admission rules derive from Linux net/wireless/util.c and
+net/mac80211/rx.c (DS routing, multicast reflection, four-address and peer
+admission, legacy cipher checks and subframe SA/DA filtering). Mesh forwarding
+must consume the decoded TTL, sequence and extended addresses before final
+Ethernet delivery.

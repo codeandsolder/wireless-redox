@@ -227,7 +227,9 @@ pub enum AggregateFormat {
     DetectMesh,
 }
 
-/// Validated aggregate plus MAC address policy. Malformed aggregates never
+/// Validated aggregate plus MAC address policy.
+///
+/// Malformed aggregates never
 /// yield packets; valid but address-mismatched subframes are individually
 /// discarded. This borrows, rather than allocates, the eventual Ethernet data.
 #[derive(Clone, Copy, Debug)]

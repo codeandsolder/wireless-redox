@@ -3,7 +3,7 @@
 // Copyright 2007-2009 Johannes Berg
 // Copyright 2013-2014 Intel Mobile Communications GmbH
 // Copyright 2017 Intel Deutschland GmbH
-// Copyright 2018-2026 Intel Corporation
+// Copyright (C) 2018-2023, 2025-2026 Intel Corporation
 //! Borrowed MSDU, A-MSDU and mesh control decoding.
 //!
 //! Validate a complete aggregate before exposing any of its subframes.

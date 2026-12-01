@@ -13,7 +13,10 @@ compatible. Generic kernel abstractions belong upstream where practical.
 Current implementation: allocation-free no_std IEEE 802.11 fixed headers,
 address roles, sequence numbers, information elements, channel mapping,
 QoS and Block Ack action/BAR codecs; owned MAC receive reorder windows,
-including split A-MSDUs, BAR advancement, timeouts and firmware filtering.
+including split A-MSDUs, BAR advancement, timeouts and firmware filtering;
+receive Block Ack negotiation and inactivity timers; fully validated borrowed
+MSDU/A-MSDU and mesh control decoding, interface/address admission, and
+Ethernet decapsulation.
 No production driver or kernel integration yet.
 
 See [architecture](docs/architecture.md) and [reference](docs/reference.md).
