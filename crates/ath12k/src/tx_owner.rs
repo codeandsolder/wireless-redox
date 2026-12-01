@@ -154,6 +154,11 @@ impl<'a, T> Pool<'a, T> {
         })
     }
 
+    #[must_use = "bind packet ownership to the device boot"]
+    pub const fn boot_identity(&self) -> BootIdentity {
+        self.boot
+    }
+
     #[must_use = "check available descriptor owners"]
     pub const fn free(&self) -> usize {
         self.free

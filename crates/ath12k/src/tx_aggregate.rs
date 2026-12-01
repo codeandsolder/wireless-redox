@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Shared TX aggregate ownership.
+//!
+//! Every segment owns its extension descriptor independently. The original
+//! packet, shared header and streaming DMA mappings, and original AQL charge
+//! belong to the aggregate. Only the last terminal segment releases them.
+//! The caller serializes aggregate state; extension cleanup and final
+//! packet retirement occur outside the TX cookie pool lock.
+
+use core::mem::{ManuallyDrop, replace};
+use core::num::{NonZeroU16, NonZeroU64};
+
+use crate::{
+    srng::{Slot, Source, SourceIo},
+    tcl,
+    transport::BootIdentity,
+    tx_owner::{self, Pool, Retirement, Submission},
+};
+
+/// Unique host identity for an aggregate within a device boot.
+/// The owning device must allocate serials without reuse in that boot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct Identity {
+    pub boot: BootIdentity,
+    pub serial: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    WrongAggregate,
+    WrongBoot,
+    WrongState,
+    AllSegmentsIssued,
+    InvalidBatch,
+}
+
+#[derive(Debug)]
+pub struct OwnerError<T> {
+    pub reason: Error,
+    pub owner: T,
+}
+
+/// One non-cloneable segment owner, carrying its own extension mapping.
+#[derive(Debug)]
+pub struct Segment<T> {
+    aggregate: Identity,
+    index: u16,
+    extension: T,
+}
+
+impl<T> Segment<T> {
+    #[must_use = "locate the original aggregate before retiring a segment"]
+    pub const fn aggregate(&self) -> Identity {
+        self.aggregate
+    }
+
+    #[must_use = "associate the extension with its segment"]
+    pub const fn index(&self) -> u16 {
+        self.index
+    }
+
+    /// Recover the extension when an unpublished preparation is abandoned.
+    #[must_use = "retire the returned extension resource"]
+    pub fn into_extension(self) -> T {
+        self.extension
+    }
+}
+
+#[derive(Debug)]
+enum State<T> {
+    Prepared(T),
+    Published {
+        shared: ManuallyDrop<T>,
+        remaining: u16,
+        failed: bool,
+    },
+    Finished,
+}
+
+#[derive(Debug)]
+pub struct Completed<T> {
+    pub owner: T,
+    pub acknowledged: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SubmitError<E> {
+    Aggregate(Error),
+    Tx(tx_owner::SubmitError<E>),
+}
+
+/// Owns the shared resources of a single TX aggregate.
+///
+/// Published resources deliberately do not drop on abandonment while
+/// hardware may still access them. The owning device must retain the
+/// aggregate until every terminal or quiesced segment is retired.
+#[derive(Debug)]
+#[must_use = "retain the shared packet until every segment retires"]
+pub struct Aggregate<T> {
+    identity: Identity,
+    count: NonZeroU16,
+    issued: u16,
+    state: State<T>,
+}
+
+impl<T> Aggregate<T> {
+    pub const fn new(identity: Identity, count: NonZeroU16, shared: T) -> Self {
+        Self {
+            identity,
+            count,
+            issued: 0,
+            state: State::Prepared(shared),
+        }
+    }
+
+    #[must_use = "route segment owners to this aggregate"]
+    pub const fn identity(&self) -> Identity {
+        self.identity
+    }
+
+    #[must_use = "prepare exactly this many extension owners"]
+    pub const fn count(&self) -> u16 {
+        self.count.get()
+    }
+
+    #[must_use = "observe the number of segments still owning shared DMA"]
+    pub const fn remaining(&self) -> Option<u16> {
+        match self.state {
+            State::Prepared(_) => None,
+            State::Published { remaining, .. } => Some(remaining),
+            State::Finished => Some(0),
+        }
+    }
+
+    /// Issue each segment once in its original descriptor order.
+    ///
+    /// # Errors
+    /// Returns the extension intact if the aggregate is no longer prepared
+    /// or all segment identities have already been issued.
+    pub fn segment<E>(&mut self, extension: E) -> Result<Segment<E>, OwnerError<E>> {
+        let reason = if !matches!(self.state, State::Prepared(_)) {
+            Some(Error::WrongState)
+        } else if self.issued == self.count.get() {
+            Some(Error::AllSegmentsIssued)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(OwnerError {
+                reason,
+                owner: extension,
+            });
+        }
+        let index = self.issued;
+        self.issued += 1;
+        Ok(Segment {
+            aggregate: self.identity,
+            index,
+            extension,
+        })
+    }
+
+    fn validate_batch<E>(
+        &self,
+        pool: &Pool<'_, Segment<E>>,
+        entries: &[Submission<Segment<E>>],
+    ) -> Result<(), Error> {
+        if !matches!(self.state, State::Prepared(_)) {
+            return Err(Error::WrongState);
+        }
+        if pool.boot_identity() != self.identity.boot {
+            return Err(Error::WrongBoot);
+        }
+        if self.issued != self.count.get() || entries.len() != usize::from(self.count.get()) {
+            return Err(Error::InvalidBatch);
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            let segment = entry.owner().ok_or(Error::InvalidBatch)?;
+            if segment.aggregate != self.identity || usize::from(segment.index) != index {
+                return Err(Error::InvalidBatch);
+            }
+        }
+        Ok(())
+    }
+
+    /// Arm the shared owner and submit all segments in one transaction.
+    ///
+    /// The caller holds the aggregate, ring and one cookie pool exclusively.
+    /// The packet/AQL charge is already prepared; the accounting callback
+    /// installs per-descriptor pending accounting and the single packet charge.
+    /// Completion callbacks must acquire aggregate state only after leaving
+    /// the cookie pool lock.
+    ///
+    /// # Errors
+    /// Rejects partial, reordered or mixed aggregates. A failed TX transaction
+    /// restores the prepared shared owner and returns every extension owner
+    /// to its submission record, with no visible descriptor or accounting.
+    pub fn submit<B: SourceIo, E, W>(
+        &mut self,
+        pool: &mut Pool<'_, Segment<E>>,
+        ring: &mut Source<B>,
+        entries: &mut [Submission<Segment<E>>],
+        write: impl FnMut(&mut B, Slot, &[u8; tcl::COMMAND_BYTES]) -> Result<(), W>,
+        account: impl FnOnce(&[Submission<Segment<E>>]),
+    ) -> Result<u32, SubmitError<W>> {
+        self.validate_batch(pool, entries)
+            .map_err(SubmitError::Aggregate)?;
+        let state = replace(&mut self.state, State::Finished);
+        let State::Prepared(shared) = state else {
+            self.state = state;
+            return Err(SubmitError::Aggregate(Error::WrongState));
+        };
+        self.state = State::Published {
+            shared: ManuallyDrop::new(shared),
+            remaining: self.count.get(),
+            failed: false,
+        };
+        match pool.submit_batch(ring, entries, write, account) {
+            Ok(count) => Ok(count),
+            Err(error) => {
+                let state = replace(&mut self.state, State::Finished);
+                self.state = match state {
+                    State::Published { shared, .. } => {
+                        State::Prepared(ManuallyDrop::into_inner(shared))
+                    }
+                    other => other,
+                };
+                Err(SubmitError::Tx(error))
+            }
+        }
+    }
+
+    fn validate_segment<E>(&self, segment: &Segment<E>) -> Result<(), Error> {
+        if segment.aggregate != self.identity {
+            return Err(Error::WrongAggregate);
+        }
+        if !matches!(self.state, State::Published { remaining: 1.., .. }) {
+            return Err(Error::WrongState);
+        }
+        Ok(())
+    }
+
+    fn retire<E>(
+        &mut self,
+        segment: Segment<E>,
+        acknowledged: bool,
+        cleanup: impl FnOnce(E),
+    ) -> Option<Completed<T>> {
+        // Caller already validated a published aggregate and its unique
+        // segment token. Finish all extension accesses before decrementing.
+        cleanup(segment.extension);
+        if let State::Published {
+            remaining, failed, ..
+        } = &mut self.state
+        {
+            *failed |= !acknowledged;
+            *remaining -= 1;
+            if *remaining != 0 {
+                return None;
+            }
+        }
+        let state = replace(&mut self.state, State::Finished);
+        if let State::Published { shared, failed, .. } = state {
+            Some(Completed {
+                owner: ManuallyDrop::into_inner(shared),
+                acknowledged: !failed,
+            })
+        } else {
+            self.state = state;
+            None
+        }
+    }
+
+    /// Retire one terminal WBM segment. The extension is cleaned up before
+    /// decrementing the aggregate. The final owner includes the original
+    /// packet, shared mappings and AQL charge; retire these exactly once.
+    ///
+    /// # Errors
+    /// An unrelated or unpublished aggregate returns the entire retirement.
+    pub fn complete<E>(
+        &mut self,
+        completion: Retirement<Segment<E>>,
+        cleanup: impl FnOnce(E),
+    ) -> Result<Option<Completed<T>>, OwnerError<Retirement<Segment<E>>>> {
+        if completion.identity.boot != self.identity.boot {
+            return Err(OwnerError {
+                reason: Error::WrongBoot,
+                owner: completion,
+            });
+        }
+        if let Err(reason) = self.validate_segment(&completion.owner) {
+            return Err(OwnerError {
+                reason,
+                owner: completion,
+            });
+        }
+        let acknowledged = completion.terminal.release().acknowledged();
+        Ok(self.retire(completion.owner, acknowledged, cleanup))
+    }
+
+    /// Retire a segment recovered by the quiesced cookie-pool drain.
+    /// Actual device quiescence is required; a boot value is not proof.
+    ///
+    /// # Errors
+    /// Returns the original segment on wrong boot or aggregate state.
+    pub fn drain_quiesced<E>(
+        &mut self,
+        boot: BootIdentity,
+        segment: Segment<E>,
+        cleanup: impl FnOnce(E),
+    ) -> Result<Option<Completed<T>>, OwnerError<Segment<E>>> {
+        if boot != self.identity.boot {
+            return Err(OwnerError {
+                reason: Error::WrongBoot,
+                owner: segment,
+            });
+        }
+        if let Err(reason) = self.validate_segment(&segment) {
+            return Err(OwnerError {
+                reason,
+                owner: segment,
+            });
+        }
+        Ok(self.retire(segment, false, cleanup))
+    }
+
+    /// Abandon a never-published aggregate and recover the shared owner.
+    /// The caller separately discards its unpublished extension owners.
+    ///
+    /// # Errors
+    /// Returns the aggregate unchanged after publication or retirement.
+    pub fn cancel(mut self) -> Result<T, Self> {
+        let state = replace(&mut self.state, State::Finished);
+        if let State::Prepared(shared) = state {
+            Ok(shared)
+        } else {
+            self.state = state;
+            Err(self)
+        }
+    }
+}
