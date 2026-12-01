@@ -35,28 +35,30 @@ fn one_segment(subregions: u8) -> Vec<u8> {
 fn memory_request_retains_nested_subregions_and_opaque_types() -> Result<(), Error> {
     let mut payload = one_segment(2);
     payload.extend([0x99, 2, 0, 0x55, 0x66]);
-    let req = MemoryRequest::parse(indication(&payload))?;
-    assert_eq!(req.count(), 1);
-    let mut segments = req.segments();
-    let seg = segments.next().ok_or(Error::MissingField(1))?;
-    assert_eq!(seg.size, 0x0200_0000);
-    assert_eq!(seg.kind, MemoryType::MLO_GLOBAL);
-    assert_eq!(
-        seg.subregions().collect::<Vec<_>>(),
-        [
-            Subregion {
-                offset: 0x1_0000_0000,
-                size: 4096,
-                secure_flag: 0
-            },
-            Subregion {
-                offset: 0x1_0000_1000,
-                size: 4096,
-                secure_flag: 1
-            },
-        ]
-    );
-    assert_eq!(segments.next(), None);
+    {
+        let req = MemoryRequest::parse(indication(&payload))?;
+        assert_eq!(req.count(), 1);
+        let mut segments = req.segments();
+        let seg = segments.next().ok_or(Error::MissingField(1))?;
+        assert_eq!(seg.size, 0x0200_0000);
+        assert_eq!(seg.kind, MemoryType::MLO_GLOBAL);
+        assert_eq!(
+            seg.subregions().collect::<Vec<_>>(),
+            [
+                Subregion {
+                    offset: 0x1_0000_0000,
+                    size: 4096,
+                    secure_flag: 0
+                },
+                Subregion {
+                    offset: 0x1_0000_1000,
+                    size: 4096,
+                    secure_flag: 1
+                },
+            ]
+        );
+        assert_eq!(segments.next(), None);
+    }
     payload[8..12].copy_from_slice(&(-7i32).to_le_bytes());
     let req = MemoryRequest::parse(indication(&payload))?;
     assert_eq!(req.segments().next().map(|s| s.kind), Some(MemoryType(-7)));

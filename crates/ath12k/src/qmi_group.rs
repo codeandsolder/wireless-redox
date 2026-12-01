@@ -167,13 +167,15 @@ impl Group {
             return Err(Error::RegistrationRejected(registration.result));
         }
         let (radios, source) = if phy.result.result == 0 {
-            match phy.radios {
-                Some(radios) => (
-                    NonZeroU8::new(radios).ok_or(Error::ZeroRadios)?,
-                    RadioSource::Firmware,
-                ),
-                None => (member.default_radios, RadioSource::ProfileMissing),
-            }
+            phy.radios.map_or(
+                Ok((member.default_radios, RadioSource::ProfileMissing)),
+                |radios| {
+                    Ok((
+                        NonZeroU8::new(radios).ok_or(Error::ZeroRadios)?,
+                        RadioSource::Firmware,
+                    ))
+                },
+            )?
         } else {
             (
                 member.default_radios,
