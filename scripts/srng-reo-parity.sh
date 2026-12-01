@@ -11,7 +11,7 @@ shift 3
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d "$scratch/srng-reo-parity.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
-for file in hal.h hal.c wifi7/hal.h wifi7/hal_desc.h wifi7/hal_rx.c; do
+for file in hal.h hal.c wifi7/hal.h wifi7/hal_desc.h wifi7/hal_rx.c wifi7/dp_rx.c; do
     mkdir -p "$work/$(dirname "$file")"
     tar --zstd -xOf "$archive" "backports-7.2/drivers/net/wireless/ath/ath12k/$file" > "$work/$file"
 done
@@ -23,6 +23,7 @@ sed -n '/^void \*ath12k_hal_srng_dst_peek(/,/^}/p; /^void \*ath12k_hal_srng_dst_
 sed -n '/^static int ath12k_wifi7_hal_reo_cmd_queue_stats(/,/^}/p; /^static int ath12k_wifi7_hal_reo_cmd_flush_cache(/,/^}/p' "$work/wifi7/hal_rx.c" >> "$work/srng_reo_helpers.inc"
 printf 'static int\n' >> "$work/srng_reo_helpers.inc"
 sed -n '/^ath12k_wifi7_hal_reo_cmd_update_rx_queue(/,/^}/p' "$work/wifi7/hal_rx.c" >> "$work/srng_reo_helpers.inc"
+sed -n '/^void ath12k_wifi7_dp_setup_pn_check_reo_cmd(/,/^}/p' "$work/wifi7/dp_rx.c" >> "$work/srng_reo_helpers.inc"
 "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$work" -c "$repo/scripts/reference/srng_reo_oracle.c" -o "$work/oracle.o"
 "$@" "$work/oracle.o" -o "$work/oracle"
 cd "$repo"
@@ -31,4 +32,4 @@ for domain in rings commands; do
     cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example srng_reo_reference -- "$domain" > "$work/rust-values"
     cmp "$work/c-values" "$work/rust-values"
 done
-printf 'Matched 137,216 original C source/destination ring trace steps and 524,288 REO command descriptors.\n'
+printf 'Matched 137,216 original C source/destination ring trace steps and 655,360 REO command descriptors (131,072 PN configurations).\n'

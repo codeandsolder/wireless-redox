@@ -366,3 +366,12 @@ data and management ciphers, all legal key indices and kinds, receive
 counters, TKIP MIC lengths, zeroed reserved fields and synthetic key bytes.
 Native tests independently cover completion parsing, unpublished cancellation,
 boot/target/operation matching and timeout poisoning.
+
+## REO replay configuration
+
+The SRNG/REO oracle also extracts the original Wi-Fi 7
+`ath12k_wifi7_dp_setup_pn_check_reo_cmd` helper and compares 131,072
+enable/disable PN-check descriptors across the five data ciphers.
+Native tests require acknowledgement of the exact allocation-bound
+update before the queue becomes live and retain a failed queue for
+retirement rather than accepting data with uncertain configuration.

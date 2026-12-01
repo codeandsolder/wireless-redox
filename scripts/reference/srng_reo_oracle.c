@@ -46,6 +46,16 @@ struct ath12k_hal {
     unsigned int current_blk_index;
 };
 
+/* Only the queue address is consumed by the original setup helper. */
+struct ath12k_dp_rx_tid { struct { u64 paddr_aligned; } qbuf; };
+enum set_key_cmd { SET_KEY, DISABLE_KEY };
+#define WLAN_CIPHER_SUITE_TKIP 0x000fac02
+#define WLAN_CIPHER_SUITE_CCMP 0x000fac04
+#define WLAN_CIPHER_SUITE_CCMP_256 0x000fac0a
+#define WLAN_CIPHER_SUITE_GCMP 0x000fac08
+#define WLAN_CIPHER_SUITE_GCMP_256 0x000fac09
+#define lower_32_bits(v) ((u32)(v))
+#define upper_32_bits(v) ((u32)((u64)(v)>>32))
 #include "srng_reo_helpers.inc"
 
 static u32 random_word(u32 *state)
@@ -111,7 +121,7 @@ static int command_trace(void)
     struct ath12k_hal hal = {.ops = &ops};
     for (u32 number = 1; number <= 256; number++)
         for (u32 high = 0; high < 256; high++)
-            for (unsigned int test = 0; test < 8; test++) {
+            for (unsigned int test = 0; test < 10; test++) {
                 _Alignas(8) u8 entry[48] = {0};
                 struct hal_tlv_64_hdr *tlv = (struct hal_tlv_64_hdr *)entry;
                 struct hal_reo_cmd_hdr *header = (struct hal_reo_cmd_hdr *)tlv->value;
@@ -131,12 +141,17 @@ static int command_trace(void)
                     command.upd0 = HAL_REO_CMD_UPD0_VLD;
                     command.upd1 = HAL_REO_CMD_UPD1_VLD;
                     result = ath12k_wifi7_hal_reo_cmd_update_rx_queue(&hal, entry, &command);
-                } else {
+                } else if (test < 8) {
                     /* Patch 748: extension line, non-QoS base, QoS base. */
                     command.flag = HAL_REO_CMD_FLG_NEED_STATUS;
                     if (test >= 6) command.flag |= HAL_REO_CMD_FLG_FLUSH_FWD_ALL_MPDUS;
                     if (test == 7) command.flag |= HAL_REO_CMD_FLG_FLUSH_QUEUE_1K_DESC;
                     result = ath12k_wifi7_hal_reo_cmd_flush_cache(&hal, entry, &command);
+                } else {
+                    struct ath12k_dp_rx_tid tid = {.qbuf.paddr_aligned = ((u64)high<<32)|command.addr_lo};
+                    const u32 ciphers[] = {WLAN_CIPHER_SUITE_TKIP,WLAN_CIPHER_SUITE_CCMP,WLAN_CIPHER_SUITE_CCMP_256,WLAN_CIPHER_SUITE_GCMP,WLAN_CIPHER_SUITE_GCMP_256};
+                    ath12k_wifi7_dp_setup_pn_check_reo_cmd(&command,&tid,ciphers[number%5],test==8?SET_KEY:DISABLE_KEY);
+                    result = ath12k_wifi7_hal_reo_cmd_update_rx_queue(&hal,entry,&command);
                 }
                 if (result != (int)number || fwrite(entry, 1, sizeof(entry), stdout) != sizeof(entry))
                     return 1;
