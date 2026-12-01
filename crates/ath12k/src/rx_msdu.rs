@@ -415,21 +415,60 @@ impl<T> Packet<'_, T> {
     }
 }
 
+impl<T> Packet<'_, T> {
+    /// Borrow the remaining complete packet's exact synchronized spans.
+    /// The caller supplies small slice storage (at most nine RXDMA
+    /// windows for a 14-bit MSDU on the compact Wave 7 profile).
+    /// The packet retains all owners until the borrow ends.
+    ///
+    /// # Errors
+    /// Requires an unconsumed packet, enough slice slots and complete
+    /// synchronized data for every validated span.
+    pub fn borrow<'b>(
+        &'b self,
+        bytes: impl for<'c> Fn(&'c T) -> &'c [u8],
+        slices: &'b mut [&'b [u8]],
+    ) -> Result<wireless_ieee80211::scatter::Span<'b>, Error> {
+        if self.index != 0 {
+            return Err(Error::NotReady);
+        }
+        let slices = slices
+            .get_mut(..self.slots.len())
+            .ok_or(Error::InvalidStorage)?;
+        let mut remaining = self.geometry.length;
+        for (index, (destination, slot)) in slices.iter_mut().zip(self.slots.iter()).enumerate() {
+            let buffer = slot.as_ref().ok_or(Error::InvalidStorage)?;
+            let (offset, capacity) = self.geometry.span(index);
+            let length = remaining.min(capacity);
+            let start = usize::from(offset);
+            *destination = bytes(buffer.owner())
+                .get(start..start + usize::from(length))
+                .ok_or(Error::InvalidLength)?;
+            remaining -= length;
+        }
+        if remaining != 0 {
+            return Err(Error::InvalidLength);
+        }
+        wireless_ieee80211::scatter::Span::new(slices).map_err(|_| Error::InvalidLength)
+    }
+}
+
+impl Geometry {
+    const fn span(self, index: usize) -> (u16, u16) {
+        if index == 0 {
+            (self.first_offset, self.first_capacity)
+        } else {
+            (self.next_offset, RX_DMA_BYTES - self.next_offset)
+        }
+    }
+}
+
 impl<T> Iterator for Packet<'_, T> {
     type Item = Fragment<T>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let buffer = self.slots.get_mut(self.index)?.take()?;
-        let offset = if self.index == 0 {
-            self.geometry.first_offset
-        } else {
-            self.geometry.next_offset
-        };
-        let capacity = if self.index == 0 {
-            self.geometry.first_capacity
-        } else {
-            RX_DMA_BYTES - offset
-        };
+        let (offset, capacity) = self.geometry.span(self.index);
         let length = self.remaining.min(capacity);
         self.remaining -= length;
         self.index += 1;
