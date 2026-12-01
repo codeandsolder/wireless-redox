@@ -1,0 +1,32 @@
+# Reference and provenance
+
+Initial reference: OpenWrt wireless backports 7.2 at codeandsolder/openwrt-acer-wave-7
+commit cddc97c3999149e28f42fe0a2f5ede28868d7506 (Linux base 6.18.64).
+
+Protocol algorithms in frame.rs, sequence.rs and channel.rs are Rust
+implementations of corresponding helpers in Linux include/linux/ieee80211.h
+and net/wireless/util.c (GPL-2.0-only). Original authors/copyright holders
+include Johannes Berg (2007–2009), Intel Mobile Communications GmbH
+(2013–2014), Intel Deutschland GmbH (2017), Intel Corporation (2018–2026);
+IEEE 802.11 definitions also credit SSH Communications Security Corp,
+Jouni Malinen, Devicescape Software Inc. and Michael Wu. Original source
+headers retain complete notices. See Linux source at
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/wireless/util.c
+and https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/ieee80211.h.
+
+The Rust API uses exact band-qualified channel inversion, checked frame
+slicing and explicit protocol-version validation rather than exposing unchecked
+C pointer access. Control frame subtype payloads, FCS and mesh control remain
+outside the fixed header parser. The channel mapping is not a regulatory check.
+
+## Differential check
+
+`scripts/reference-parity.sh <backports-7.2.tar.zst> <scratch-dir> <configured-c-compiler-wrapper>`
+checks the exact pinned archive SHA-256, extracts the original C function bodies
+and compares their outputs to the Rust implementation. Exhaustive domains:
+65,536 frame controls, 393,216 forward channel conversions and 16,777,216
+serial-number pairs (two predicates per pair). Backports 7.2 has a higher
+6 GHz channel conversion limit (253) than base Linux 6.18 (233); the tests
+match backports and do not conflate conversion with regulatory permission.
+The parser deliberately rejects nonzero protocol versions; the raw length
+helper retains Linux's bitfield behavior over all frame-control values.

@@ -1,0 +1,22 @@
+# wireless-redox
+
+Native Rust Linux wireless stack. Initial hardware: Acer Wave 7
+(IPQ5332 and hybrid QCN6432); target Linux 6.18 with OpenWrt wireless
+backports 7.2 as behavioral reference.
+
+The final ownership boundary is **generic netlink and the Linux networking,
+memory and device core**, not the existing C mac80211/ath12k interface.
+We intend to replace cfg80211/nl80211, mac80211 and ath12k together without
+permanent C compatibility layers. External Linux userspace ABI remains
+compatible. Generic kernel abstractions belong upstream where practical.
+
+Current implementation: allocation-free no_std IEEE 802.11 fixed headers,
+address roles, sequence numbers, information elements and channel mapping.
+No production driver or kernel integration yet.
+
+See [architecture](docs/architecture.md) and [reference](docs/reference.md).
+Host tests use Cargo; target modules will use the kernel's Kbuild and exact
+Rust toolchain. All protocol crates must compile without std or external
+dependencies where practical. Do not copy packet data to cross subsystem APIs.
+
+GPL-2.0-only.

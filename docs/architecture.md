@@ -1,0 +1,38 @@
+# Native wireless stack
+
+Design all three layers together; migrate complete ownership domains.
+No stable internal C ABI, no legacy fallback; retain the C implementation as
+a differential oracle only. Kernel-facing adapters must isolate unsafe code.
+
+| Layer | Responsibility |
+| --- | --- |
+| ieee80211 | Shared wire codecs, serial arithmetic, channel primitives and capabilities; no_std and independent of Linux |
+| cfg80211 | Regulatory/channel/scan state, wiphy and native nl80211 request/notification handling; preserve the UAPI |
+| mac80211 | Packet scheduling, station/link lifetime, keys and security, MLME, reordering and AQL |
+| ath12k | Qualcomm firmware transport/protocol, DMA rings, REO/TX/RX, hardware profiles and device/recovery lifecycle |
+| kernel adapters | Native Linux packet ownership, page pool, NAPI, DMA, IRQ, netlink, QMI and remoteproc |
+
+Only create a crate/module when it contains real implementation. Start with
+wire formats, then typed ring and firmware codecs and native MAC state. Prove
+Kbuild integration on the exact OpenWrt configuration early. Pure logic must
+be reusable from host tests and Kbuild without Cargo in the target kernel.
+
+## Invariants
+
+* Explicit DMA ownership, direction, mapping extent, owning device and barriers;
+  no reclamation until confirmed hardware quiescence. Publish descriptors only
+  once their cookie/packet/credit ownership is recorded.
+* Preserve mac80211 scheduling and AQL credit lifetime through station/link removal.
+* Native Rust state and references for station/link/MLD objects, not shared C
+  struct layouts; callback contexts determine allowed allocation and locks.
+* Preserve Qualcomm Q6 root/UserPD lifecycle and reserved memory contracts;
+  QCN6432 is a hybrid platform device, not a conventional Linux PCI endpoint.
+* Preserve firmware capability intersection, offload, regulatory enforcement and
+  existing nl80211 UAPI. No additional packet copying.
+* Use C differential evidence, malformed input/failure tests, ring simulation,
+  and then same-firmware same-config A/B hardware tests.
+
+Full reference audit and work packages are in Notion:
+https://app.notion.com/p/429f74be902081e3a0f6ee35bf6a6e54
+https://app.notion.com/p/429f74be902081bebc85f76653452793
+The expanded native wireless scope supersedes the earlier driver-only proposal.

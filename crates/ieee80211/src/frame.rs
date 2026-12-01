@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! IEEE 802.11 protocol-version-zero frame control and fixed MAC headers.
+//!
+//! Header lengths and address routing follow Linux's `ieee80211_hdrlen`,
+//! `ieee80211_get_SA` and `ieee80211_get_DA` (see docs/reference.md).
+//! Control and extension frame payloads have subtype-specific layouts and
+//! are deliberately not interpreted as management or data headers.
+
+use crate::sequence::SequenceControl;
+
+/// The protocol-version-zero frame type field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameType {
+    Management,
+    Control,
+    Data,
+    Extension,
+}
+
+/// Frame control is represented as a host-endian integer with wire bit positions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameControl(u16);
+
+impl FrameControl {
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn from_wire(bytes: [u8; 2]) -> Self {
+        Self(u16::from_le_bytes(bytes))
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn to_wire(self) -> [u8; 2] {
+        self.0.to_le_bytes()
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn version(self) -> u8 {
+        self.0.to_le_bytes()[0] & 3
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn frame_type(self) -> FrameType {
+        match (self.0 >> 2) & 3 {
+            0 => FrameType::Management,
+            1 => FrameType::Control,
+            2 => FrameType::Data,
+            _ => FrameType::Extension,
+        }
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn subtype(self) -> u8 {
+        self.0.to_le_bytes()[0] >> 4
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn to_ds(self) -> bool {
+        self.0 & 0x0100 != 0
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn from_ds(self) -> bool {
+        self.0 & 0x0200 != 0
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn four_address(self) -> bool {
+        self.to_ds() && self.from_ds()
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn more_fragments(self) -> bool {
+        self.0 & 0x0400 != 0
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn retry(self) -> bool {
+        self.0 & 0x0800 != 0
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn protected(self) -> bool {
+        self.0 & 0x4000 != 0
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn order(self) -> bool {
+        self.0 & 0x8000 != 0
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn qos_data(self) -> bool {
+        matches!(self.frame_type(), FrameType::Data) && self.subtype() & 8 != 0
+    }
+
+    /// Linux fixed header-length convention (does not include the frame body,
+    /// FCS, mesh control, or variable-length control payload).
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn fixed_header_len(self) -> usize {
+        match self.frame_type() {
+            FrameType::Management => 24 + if self.order() { 4 } else { 0 },
+            FrameType::Data => {
+                let base = if self.four_address() { 30 } else { 24 };
+                if self.qos_data() {
+                    base + 2 + if self.order() { 4 } else { 0 }
+                } else {
+                    base
+                }
+            }
+            FrameType::Control => {
+                if self.subtype() & 0x0e == 0x0c {
+                    10
+                } else {
+                    16
+                }
+            }
+            FrameType::Extension => 4,
+        }
+    }
+}
+
+/// Errors encountered while validating a fixed MAC header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeaderError {
+    Truncated,
+    UnsupportedVersion(u8),
+}
+
+/// A borrowed, length-checked version-zero MAC frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame<'a> {
+    control: FrameControl,
+    header: &'a [u8],
+    body: &'a [u8],
+}
+
+/// MAC address roles for a management or data frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Addresses {
+    pub receiver: [u8; 6],
+    pub transmitter: [u8; 6],
+    pub destination: [u8; 6],
+    pub source: [u8; 6],
+    pub bssid: Option<[u8; 6]>,
+}
+
+impl<'a> Frame<'a> {
+    /// Split a frame into its checked fixed header and remaining bytes.
+    ///
+    /// The caller determines whether the received bytes include an FCS.
+    ///
+    /// # Errors
+    /// Rejects truncated headers and nonzero protocol versions.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, HeaderError> {
+        let control =
+            FrameControl::from_wire(*bytes.first_chunk::<2>().ok_or(HeaderError::Truncated)?);
+        if control.version() != 0 {
+            return Err(HeaderError::UnsupportedVersion(control.version()));
+        }
+        let (header, body) = bytes
+            .split_at_checked(control.fixed_header_len())
+            .ok_or(HeaderError::Truncated)?;
+        Ok(Self {
+            control,
+            header,
+            body,
+        })
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn control(self) -> FrameControl {
+        self.control
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn header(self) -> &'a [u8] {
+        self.header
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub const fn body(self) -> &'a [u8] {
+        self.body
+    }
+
+    fn address_at(self, offset: usize) -> Option<[u8; 6]> {
+        self.header.get(offset..)?.first_chunk().copied()
+    }
+
+    /// Parse the three- or four-address mapping for data and management.
+    /// Other frame types have different semantics.
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub fn addresses(self) -> Option<Addresses> {
+        let receiver = self.address_at(4)?;
+        let transmitter = self.address_at(10)?;
+        let third = self.address_at(16)?;
+        let (destination, source, bssid) = match self.control.frame_type() {
+            FrameType::Management => (receiver, transmitter, Some(third)),
+            FrameType::Data => match (self.control.to_ds(), self.control.from_ds()) {
+                (false, false) => (receiver, transmitter, Some(third)),
+                (true, false) => (third, transmitter, Some(receiver)),
+                (false, true) => (receiver, third, Some(transmitter)),
+                (true, true) => (third, self.address_at(24)?, None),
+            },
+            _ => return None,
+        };
+        Some(Addresses {
+            receiver,
+            transmitter,
+            destination,
+            source,
+            bssid,
+        })
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub fn sequence_control(self) -> Option<SequenceControl> {
+        if !matches!(
+            self.control.frame_type(),
+            FrameType::Management | FrameType::Data
+        ) {
+            return None;
+        }
+        let bytes = self.header.get(22..)?.first_chunk().copied()?;
+        Some(SequenceControl::from_wire(bytes))
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub fn qos_control(self) -> Option<u16> {
+        if !self.control.qos_data() {
+            return None;
+        }
+        let offset = if self.control.four_address() { 30 } else { 24 };
+        let bytes = self.header.get(offset..)?.first_chunk().copied()?;
+        Some(u16::from_le_bytes(bytes))
+    }
+
+    #[must_use = "the returned protocol value is not otherwise applied"]
+    pub fn tid(self) -> Option<u8> {
+        self.qos_control().map(|qos| qos.to_le_bytes()[0] & 15)
+    }
+}
