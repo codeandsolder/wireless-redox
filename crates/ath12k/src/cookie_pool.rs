@@ -295,6 +295,10 @@ impl<'a, T> Pool<'a, T> {
         }
     }
 
+    pub(crate) const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
     pub(crate) fn check_published(
         &self,
         boot: BootIdentity,

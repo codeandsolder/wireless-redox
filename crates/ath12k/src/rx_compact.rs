@@ -21,6 +21,7 @@ pub const MSDU_END_MASK: u32 = 0x0001_3441;
 pub enum Error {
     Truncated,
     Incomplete,
+    InvalidLength,
 }
 
 /// Completed MSDU fields. The original hardware flags remain available
@@ -265,6 +266,27 @@ fn le16(bytes: &[u8], offset: usize) -> Result<u16, Error> {
 
 fn le32(bytes: &[u8], offset: usize) -> Result<u32, Error> {
     Ok(u32::from_le_bytes(field(bytes, offset)?))
+}
+
+/// Update the completed MSDU length in the reassembled first buffer
+/// before making its new streaming DMA mapping visible to REO.
+///
+/// # Errors
+/// Requires a complete compact prefix, terminal completion and valid
+/// nonzero 14-bit frame length.
+pub fn set_reassembled_length(bytes: &mut [u8], length: u16) -> Result<(), Error> {
+    if length == 0 || length > 0x3fff {
+        return Err(Error::InvalidLength);
+    }
+    let prefix = bytes
+        .first_chunk_mut::<DESCRIPTOR_BYTES>()
+        .ok_or(Error::Truncated)?;
+    if prefix[47] & 128 == 0 {
+        return Err(Error::Incomplete);
+    }
+    let word = u32::from_le_bytes(field(prefix, 16)?);
+    prefix[16..20].copy_from_slice(&((word & !0x3fff) | u32::from(length)).to_le_bytes());
+    Ok(())
 }
 
 impl Metadata {

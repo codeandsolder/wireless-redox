@@ -7,7 +7,7 @@
 //! owner, rather than copying the last TLV over the first buffer.
 
 use crate::{
-    rx_owner::CpuBuffer,
+    rx_owner::{CpuBuffer, Mapping},
     rx_route::{Event, Group, Origin},
     rx_wire::{PushReason, RX_DMA_BYTES},
 };
@@ -100,6 +100,12 @@ fn acceptable(event: Event) -> bool {
 }
 
 fn compatible<T>(first: &CpuBuffer<T>, next: &CpuBuffer<T>) -> Result<(), Error> {
+    if !matches!(
+        (first.mapping(), next.mapping()),
+        (Mapping::Refill(_), Mapping::Refill(_))
+    ) {
+        return Err(Error::InvalidContinuation);
+    }
     if first.origin() != next.origin() {
         return Err(Error::OriginMismatch);
     }
@@ -192,7 +198,9 @@ impl<'a, T> Assembler<'a, T> {
         if !acceptable(event) {
             return Ok(self.reject(Error::RejectedEvent, continuation));
         }
-        if continuation && event.msdu().last() {
+        if continuation
+            && (event.msdu().last() || matches!(buffer.mapping(), Mapping::Reinjected(_)))
+        {
             return Ok(self.reject(Error::InvalidContinuation, true));
         }
         if let Some(first) = self.slots[0].as_ref()
@@ -233,21 +241,35 @@ impl<'a, T> Assembler<'a, T> {
         if end.length == 0 || end.length > 0x3fff || end.l3_padding > 3 {
             return Err(Error::InvalidLength);
         }
-        let first_offset = layout
-            .descriptor_bytes
-            .checked_add(u16::from(end.l3_padding))
-            .filter(|offset| *offset < RX_DMA_BYTES)
-            .ok_or(Error::InvalidDescriptor)?;
-        let first_capacity = RX_DMA_BYTES - first_offset;
-        let next_capacity = RX_DMA_BYTES - layout.descriptor_bytes;
-        let expected = 1 + usize::from(
-            end.length
-                .saturating_sub(first_capacity)
-                .div_ceil(next_capacity),
-        );
-        if expected != self.count {
-            return Err(Error::InvalidLength);
-        }
+        let (first_offset, first_capacity) = match first.mapping() {
+            Mapping::Reinjected(window) => {
+                if self.count != 1
+                    || layout.descriptor_bytes != crate::rx_compact::DESCRIPTOR_BYTES_U16
+                    || end.length != window.frame_bytes()
+                {
+                    return Err(Error::InvalidLength);
+                }
+                (layout.descriptor_bytes, window.frame_bytes())
+            }
+            Mapping::Refill(_) => {
+                let first_offset = layout
+                    .descriptor_bytes
+                    .checked_add(u16::from(end.l3_padding))
+                    .filter(|offset| *offset < RX_DMA_BYTES)
+                    .ok_or(Error::InvalidDescriptor)?;
+                let first_capacity = RX_DMA_BYTES - first_offset;
+                let next_capacity = RX_DMA_BYTES - layout.descriptor_bytes;
+                let expected = 1 + usize::from(
+                    end.length
+                        .saturating_sub(first_capacity)
+                        .div_ceil(next_capacity),
+                );
+                if expected != self.count {
+                    return Err(Error::InvalidLength);
+                }
+                (first_offset, first_capacity)
+            }
+        };
         let mut origin = first.origin();
         if let Some(link) = end.hardware_link {
             origin = group
@@ -261,6 +283,7 @@ impl<'a, T> Assembler<'a, T> {
             first: first.event(),
             last: last.event(),
             first_offset,
+            first_capacity,
             next_offset: layout.descriptor_bytes,
             length: end.length,
         })
@@ -289,6 +312,7 @@ impl<'a, T> Assembler<'a, T> {
                     return Err(match error {
                         crate::rx_compact::Error::Incomplete => Error::MissingEnd,
                         crate::rx_compact::Error::Truncated => Error::InvalidDescriptor,
+                        crate::rx_compact::Error::InvalidLength => Error::InvalidLength,
                     });
                 }
             };
@@ -346,6 +370,7 @@ struct Geometry {
     first: Event,
     last: Event,
     first_offset: u16,
+    first_capacity: u16,
     next_offset: u16,
     length: u16,
 }
@@ -400,7 +425,12 @@ impl<T> Iterator for Packet<'_, T> {
         } else {
             self.geometry.next_offset
         };
-        let length = self.remaining.min(RX_DMA_BYTES - offset);
+        let capacity = if self.index == 0 {
+            self.geometry.first_capacity
+        } else {
+            RX_DMA_BYTES - offset
+        };
+        let length = self.remaining.min(capacity);
         self.remaining -= length;
         self.index += 1;
         Some(Fragment {

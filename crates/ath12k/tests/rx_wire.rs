@@ -124,10 +124,10 @@ fn refill_address_extent_and_every_return_manager() -> Result<(), String> {
     for invalid in [address + 1, address + 128, 1u64 << 40, u64::MAX] {
         assert_eq!(Window::new(invalid), Err(rx_wire::Error::InvalidDmaWindow));
     }
-    assert!(PhysicalAddress::Full(address).matches(window));
-    assert!(PhysicalAddress::Low(0xffff_f800).matches(window));
-    assert!(!PhysicalAddress::Full(address - 128).matches(window));
-    assert!(!PhysicalAddress::Low(0xffff_f801).matches(window));
+    assert!(PhysicalAddress::Full(address).matches(window.address()));
+    assert!(PhysicalAddress::Low(0xffff_f800).matches(window.address()));
+    assert!(!PhysicalAddress::Full(address - 128).matches(window.address()));
+    assert!(!PhysicalAddress::Low(0xffff_f801).matches(window.address()));
     Ok(())
 }
 

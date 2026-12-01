@@ -4,7 +4,10 @@
 //! A finite descriptor snapshot bounds malformed or continuation-only rings.
 //! Zero-budget NAPI polls are TX-only, including no page-pool operations.
 
-use crate::{rx_owner::Reaped, rx_route::LINKS};
+use crate::{
+    rx_owner::{Mapping, Reaped},
+    rx_route::LINKS,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -69,8 +72,9 @@ impl Budget {
     }
 
     /// Account a transferred buffer before CPU synchronization or assembly.
-    /// Even a subsequently dropped or incomplete buffer earns a refill at
-    /// the originating device, never at the polling device.
+    /// A dropped or incomplete RXDMA buffer earns a refill at the
+    /// originating device. Reinjected streaming owners never consume
+    /// a refill-ring entry and therefore create no additional refill debt.
     ///
     /// # Errors
     /// Rejects exhausted budget or an unregistered origin index.
@@ -82,7 +86,9 @@ impl Budget {
             .refill
             .get_mut(usize::from(buffer.origin().device))
             .ok_or(Error::InvalidOrigin)?;
-        *count += 1;
+        if matches!(buffer.mapping(), Mapping::Refill(_)) {
+            *count += 1;
+        }
         self.consumed += 1;
         if !buffer.event().msdu().continuation() {
             self.completed += 1;
