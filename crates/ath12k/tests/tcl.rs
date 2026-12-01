@@ -2,12 +2,12 @@
 use core::num::{NonZeroU16, NonZeroU32};
 use std::fmt::Debug;
 use wireless_ath12k::{
+    cookie::Cookie,
     srng::{self, Geometry, RemoteIo, Source, SourceIo},
     tcl::{
         self, Buffer, Checksums, Classification, Command, CommandBuffer, Encapsulation, Encryption,
         ExtensionMode, FlowOverride, Headers, Ip, Mapping, Search, TsoPlan,
     },
-    wbm::Cookie,
 };
 
 fn check<T, E: Debug>(result: Result<T, E>) -> Result<T, String> {

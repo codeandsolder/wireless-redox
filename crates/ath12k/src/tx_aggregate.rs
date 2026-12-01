@@ -11,10 +11,11 @@ use core::mem::{ManuallyDrop, replace};
 use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{
+    cookie_pool::Pool,
     srng::{Slot, Source, SourceIo},
     tcl,
     transport::BootIdentity,
-    tx_owner::{self, Pool, Retirement, Submission},
+    tx_owner::{self, Retirement, Submission},
 };
 
 /// Unique host identity for an aggregate within a device boot.

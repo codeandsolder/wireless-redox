@@ -7,68 +7,15 @@
 //! classification follows Wave 7 patch 752. Hardware-returned virtual
 //! addresses are numeric identities, never dereferenced here.
 
-use core::num::{NonZeroU32, NonZeroU64};
-
-use crate::transport::BootIdentity;
+use crate::{
+    cookie::{self, Cookie, Directory, Reference},
+    transport::BootIdentity,
+};
 
 pub const COMPLETION_BYTES: usize = 32;
-pub const SPT_ENTRIES: u16 = 512;
-pub const COOKIE_PAGES: u16 = 2048;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct Cookie(u32);
-
-impl Cookie {
-    /// # Errors
-    /// Rejects page/entry indices that do not fit the wire fields.
-    pub const fn new(page: u16, entry: u16) -> Result<Self, Error> {
-        if page >= COOKIE_PAGES || entry >= SPT_ENTRIES {
-            return Err(Error::InvalidCookie);
-        }
-        Ok(Self(((page as u32) << 9) | entry as u32))
-    }
-
-    /// # Errors
-    /// Rejects nonzero bits above the 20-bit cookie.
-    pub const fn from_raw(raw: u32) -> Result<Self, Error> {
-        if raw >= 1 << 20 {
-            return Err(Error::InvalidCookie);
-        }
-        Ok(Self(raw))
-    }
-
-    #[must_use = "encode the cookie into the DMA descriptor"]
-    pub const fn raw(self) -> u32 {
-        self.0
-    }
-
-    #[must_use = "select the registered primary page"]
-    pub const fn page(self) -> u16 {
-        ((self.0 >> 9) & 2047) as u16
-    }
-
-    #[must_use = "select the secondary-table entry"]
-    pub const fn entry(self) -> u16 {
-        (self.0 & 511) as u16
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Truncated,
-    InvalidCookie,
-    InvalidPage,
-    OverlappingPages,
-    DuplicatePage,
-    UnknownCookie,
-    UnknownConversion,
-    WrongBoot,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Reference {
-    Unconverted(Cookie),
-    Converted(u64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -231,7 +178,7 @@ impl Completion {
         if self.words[2] & (1 << 30) != 0 {
             Reference::Converted(((self.words[1] as u64) << 32) | self.words[0] as u64)
         } else {
-            Reference::Unconverted(Cookie(self.words[1] >> 12))
+            Reference::Unconverted(Cookie::from_field(self.words[1] >> 12))
         }
     }
 
@@ -239,7 +186,7 @@ impl Completion {
     /// lookup cookie. In particular do not assume they are valid in FW events.
     #[must_use = "retain split fields for diagnostics"]
     pub const fn overlay_cookie(self) -> Cookie {
-        Cookie(((self.words[7] >> 20) & 255) << 12 | ((self.words[2] >> 18) & 4095))
+        Cookie::from_field(((self.words[7] >> 20) & 255) << 12 | ((self.words[2] >> 18) & 4095))
     }
 
     #[must_use = "expose hardware error separately from release classification"]
@@ -298,121 +245,7 @@ impl Completion {
     }
 }
 
-/// One SPT page maps 512 descriptors in a contiguous host allocation.
-/// The base and stride describe the exact values programmed into the SPT.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ConversionPage {
-    page: u16,
-    base: NonZeroU64,
-    stride: NonZeroU32,
-    end: u64,
-}
-
-impl ConversionPage {
-    /// # Errors
-    /// Rejects out-of-range page numbers and overflowing address ranges.
-    pub const fn new(page: u16, base: NonZeroU64, stride: NonZeroU32) -> Result<Self, Error> {
-        if page >= COOKIE_PAGES {
-            return Err(Error::InvalidPage);
-        }
-        let Some(end) = base
-            .get()
-            .checked_add(stride.get() as u64 * SPT_ENTRIES as u64)
-        else {
-            return Err(Error::InvalidPage);
-        };
-        Ok(Self {
-            page,
-            base,
-            stride,
-            end,
-        })
-    }
-
-    /// # Errors
-    /// Rejects a cookie belonging to a different primary page.
-    pub const fn address(self, cookie: Cookie) -> Result<u64, Error> {
-        if cookie.page() != self.page {
-            return Err(Error::UnknownCookie);
-        }
-        Ok(self.base.get() + cookie.entry() as u64 * self.stride.get() as u64)
-    }
-}
-
-/// Validated, immutable map of the SPT values for one device boot.
-///
-/// Register
-/// only TX pages, sorted by numeric base; RX conversions must not resolve.
-/// Binary search keeps the converted fast path independent of packet count.
-#[derive(Debug)]
-pub struct Directory<'a> {
-    boot: BootIdentity,
-    pages: &'a [ConversionPage],
-    registered: [u64; 32],
-}
-
-impl<'a> Directory<'a> {
-    /// # Errors
-    /// Rejects duplicate primary pages and unsorted/overlapping ranges.
-    pub fn new(boot: BootIdentity, pages: &'a [ConversionPage]) -> Result<Self, Error> {
-        let mut registered = [0u64; 32];
-        let mut previous_end = 0;
-        for page in pages {
-            if page.base.get() < previous_end {
-                return Err(Error::OverlappingPages);
-            }
-            let word = &mut registered[usize::from(page.page / 64)];
-            let bit = 1u64 << (page.page % 64);
-            if *word & bit != 0 {
-                return Err(Error::DuplicatePage);
-            }
-            *word |= bit;
-            previous_end = page.end;
-        }
-        Ok(Self {
-            boot,
-            pages,
-            registered,
-        })
-    }
-
-    /// # Errors
-    /// Rejects unregistered raw cookies, unknown converted addresses and
-    /// addresses inside a registered range but not at a descriptor boundary.
-    pub fn resolve(&self, reference: Reference) -> Result<Cookie, Error> {
-        match reference {
-            Reference::Unconverted(cookie) => {
-                if self.registered[usize::from(cookie.page() / 64)] & (1u64 << (cookie.page() % 64))
-                    == 0
-                {
-                    return Err(Error::UnknownCookie);
-                }
-                Ok(cookie)
-            }
-            Reference::Converted(address) => {
-                let index = self
-                    .pages
-                    .partition_point(|page| page.base.get() <= address);
-                let page = index
-                    .checked_sub(1)
-                    .and_then(|i| self.pages.get(i))
-                    .ok_or(Error::UnknownConversion)?;
-                if address >= page.end {
-                    return Err(Error::UnknownConversion);
-                }
-                let delta = address - page.base.get();
-                let stride = u64::from(page.stride.get());
-                if !delta.is_multiple_of(stride) {
-                    return Err(Error::UnknownConversion);
-                }
-                Cookie::new(
-                    page.page,
-                    u16::try_from(delta / stride).map_err(|_| Error::UnknownConversion)?,
-                )
-            }
-        }
-    }
-
+impl Directory<'_> {
     /// Resolve only terminal completions. A nonterminal notification is not
     /// an invalid cookie, and is intentionally not looked up at all.
     ///
@@ -422,9 +255,9 @@ impl<'a> Directory<'a> {
         &self,
         boot: BootIdentity,
         completion: Completion,
-    ) -> Result<Option<Terminal>, Error> {
-        if boot != self.boot {
-            return Err(Error::WrongBoot);
+    ) -> Result<Option<Terminal>, cookie::Error> {
+        if boot != self.boot() {
+            return Err(cookie::Error::WrongBoot);
         }
         let Some(release) = completion.release() else {
             return Ok(None);

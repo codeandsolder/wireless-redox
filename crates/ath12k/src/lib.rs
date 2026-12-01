@@ -5,6 +5,8 @@
 //! publication and recovery. No Linux ABI or packet allocation here.
 #![no_std]
 
+pub mod cookie;
+pub mod cookie_pool;
 pub mod htc;
 pub mod htt;
 pub mod reo;
