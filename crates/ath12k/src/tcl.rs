@@ -86,10 +86,41 @@ impl Buffer {
     }
 }
 
+/// Direct buffers may include metadata preceding the actual packet.
+/// Extended buffers contain the descriptor (and optional HTT metadata).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Kind {
-    Direct,
-    Extension,
+pub enum CommandBuffer {
+    Direct {
+        mapping: Mapping,
+        packet_offset: u16,
+        data_length: NonZeroU16,
+    },
+    Extension(Buffer),
+}
+
+impl CommandBuffer {
+    fn fields(self) -> Result<(Buffer, u16, bool), Error> {
+        match self {
+            Self::Direct {
+                mapping,
+                packet_offset,
+                data_length,
+            } => {
+                if packet_offset > 511
+                    || u32::from(packet_offset) + u32::from(data_length.get()) > mapping.length()
+                {
+                    return Err(Error::BufferLength);
+                }
+                Ok((mapping.buffer(0, data_length)?, packet_offset, false))
+            }
+            Self::Extension(buffer) => {
+                if usize::from(buffer.length()) < EXTENSION_BYTES {
+                    return Err(Error::BufferLength);
+                }
+                Ok((buffer, 0, true))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -144,15 +175,13 @@ pub struct Search {
 /// Fields used by the Wi-Fi 7 driver for one TCL command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Command {
-    pub buffer: Buffer,
-    pub kind: Kind,
+    pub buffer: CommandBuffer,
     pub cookie: Cookie,
     pub return_manager: u8,
     pub bank: u8,
     pub metadata: u16,
     pub checksums: Checksums,
     pub to_firmware: bool,
-    pub packet_offset: u16,
     pub classification: Classification,
     pub search: Search,
 }
@@ -167,7 +196,6 @@ impl Command {
         let class = self.classification;
         if self.return_manager > 15
             || self.bank > 63
-            || self.packet_offset > 511
             || class.tid > 15
             || class.pmac > 3
             || class.color > 3
@@ -177,24 +205,20 @@ impl Command {
         {
             return Err(Error::InvalidField);
         }
-        if self.kind == Kind::Extension
-            && (usize::from(self.buffer.length()) < EXTENSION_BYTES || self.packet_offset != 0)
-        {
-            return Err(Error::BufferLength);
-        }
-        let [address_low, address_high] = self.buffer.words();
+        let (buffer, packet_offset, extended) = self.buffer.fields()?;
+        let [address_low, address_high] = buffer.words();
         let flow = class.flow.map_or(0, |flow| {
             1 << 1 | (u32::from(flow.pair) << 2) | (u32::from(flow.udp) << 8)
         });
         let words = [
             address_low,
             address_high | (u32::from(self.return_manager) << 8) | (self.cookie.raw() << 12),
-            (u32::from(self.kind == Kind::Extension) << 1) | (u32::from(self.bank) << 2),
+            (u32::from(extended) << 1) | (u32::from(self.bank) << 2),
             u32::from(self.metadata) << 16,
-            u32::from(self.buffer.length())
+            u32::from(buffer.length())
                 | self.checksums.bits()
                 | (u32::from(self.to_firmware) << 21)
-                | (u32::from(self.packet_offset) << 23),
+                | (u32::from(packet_offset) << 23),
             u32::from(class.overwrite_tid)
                 | flow
                 | (u32::from(class.tid) << 4)
@@ -423,8 +447,16 @@ impl<'a> TsoPlan<'a> {
             payload,
             count,
         };
-        for segment in plan.segments() {
-            segment?;
+        let mut cursor = Cursor {
+            mappings,
+            piece: 0,
+            offset: u32::from(headers.end),
+        };
+        let mut left = payload;
+        while left != 0 {
+            let length = left.min(u32::from(mss.get()));
+            cursor.slice(u16::try_from(length).map_err(|_| Error::BufferLength)?)?;
+            left -= length;
         }
         Ok(plan)
     }
