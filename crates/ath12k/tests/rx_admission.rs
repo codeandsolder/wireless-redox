@@ -549,7 +549,6 @@ fn multicast_destination_routing_does_not_select_the_wrong_key_scope() -> TestRe
         assert_eq!(proof.identity().scope, pairwise);
         // Same PN on a real group-receiver frame uses the independent
         // link GTK counter, not the already advanced pairwise domain.
-        let mut bytes = bytes;
         bytes[6..12].copy_from_slice(&MLD);
         let metadata = multicast_descriptor(0, true, bytes.len(), 6)?;
         let binding = check(rx_admission::capture(
