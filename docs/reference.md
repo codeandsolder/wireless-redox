@@ -319,3 +319,16 @@ prefix: 48 bytes MSDU-end and 80 bytes MPDU-start. The comparison
 covers descriptor size, offsets, qword masks, and 65,536 independently
 randomized first/terminal pairs across the 29 extracted metadata fields
 and transmitter address. Rust rejects incomplete terminal metadata.
+
+## Receive fragment packet-number admission
+
+`scripts/fragment-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+extracts `ath12k_dp_rx_h_get_pn`, `ieee80211_hdrlen`, and
+`ath12k_wifi7_dp_rx_h_defrag_validate_incr_pn` verbatim from the pinned
+backports archive. The native fragment collector is compared against
+65,536 deterministic CCMP/GCMP sequences of two to sixteen fragments,
+with all QoS four-address/HT shapes, valid consecutive numbers and
+injected nonconsecutive numbers. Invalid extended-IV structure,
+key/domain identity, duplicate fragments, timeout and ownership cleanup
+are additionally checked by native tests; the C predicate is not an
+oracle for those stronger invariants.
