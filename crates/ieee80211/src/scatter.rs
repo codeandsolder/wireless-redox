@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Checked, allocation-free logical packet spans over discontiguous owners.
 //!
-//! A span is a bounded range in an immutable sequence of byte slices.
-//! Subspans and prefix reads never expose padding or bytes beyond the
-//! original logical packet. Only requested small headers are copied.
+//! A span contains a clipped first slice and the remaining backing slices.
+//! Advancing a subspan drops already traversed slices, so repeated parsing
+//! of an aggregate never scans its entire prefix again.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -11,26 +11,35 @@ pub enum Error {
     OutOfBounds,
 }
 
-/// An immutable logical packet range.
+/// An immutable logical packet range, contiguous or scattered.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Span<'a> {
-    slices: &'a [&'a [u8]],
-    offset: usize,
+    head: &'a [u8],
+    tail: &'a [&'a [u8]],
     length: usize,
 }
 
 impl<'a> Span<'a> {
+    /// Represent a contiguous packet without allocating a slice table.
+    #[must_use = "borrow the original contiguous packet"]
+    pub const fn linear(bytes: &'a [u8]) -> Self {
+        Self {
+            head: bytes,
+            tail: &[],
+            length: bytes.len(),
+        }
+    }
+
     /// # Errors
     /// The sum of slice lengths must fit the address space.
     pub fn new(slices: &'a [&'a [u8]]) -> Result<Self, Error> {
         let length = slices.iter().try_fold(0usize, |length, slice| {
             length.checked_add(slice.len()).ok_or(Error::LengthOverflow)
         })?;
-        Ok(Self {
-            slices,
-            offset: 0,
-            length,
-        })
+        let (head, tail) = slices
+            .split_first()
+            .map_or((&[][..], &[][..]), |(head, tail)| (*head, tail));
+        Self { head, tail, length }.range(0, length)
     }
 
     #[must_use = "bound all logical packet reads"]
@@ -43,23 +52,56 @@ impl<'a> Span<'a> {
         self.length == 0
     }
 
+    /// Access a contiguous range directly when its backing permits it.
+    #[must_use = "use the contiguous fast path without copying"]
+    pub const fn contiguous(self) -> Option<&'a [u8]> {
+        if self.head.len() == self.length {
+            Some(self.head)
+        } else {
+            None
+        }
+    }
+
     /// # Errors
     /// Rejects any range outside this span, including integer overflow.
-    pub const fn range(self, offset: usize, length: usize) -> Result<Self, Error> {
+    pub fn range(self, mut offset: usize, length: usize) -> Result<Self, Error> {
         if offset > self.length || length > self.length - offset {
             return Err(Error::OutOfBounds);
         }
-        Ok(Self {
-            slices: self.slices,
-            offset: self.offset + offset,
-            length,
-        })
+        if length == 0 {
+            return Ok(Self::linear(&[]));
+        }
+        let mut head = self.head;
+        let mut tail = self.tail;
+        while offset >= head.len() {
+            offset -= head.len();
+            let (next, rest) = tail.split_first().ok_or(Error::OutOfBounds)?;
+            head = next;
+            tail = rest;
+        }
+        let head = &head[offset..offset + length.min(head.len() - offset)];
+        if head.len() == length {
+            return Ok(Self::linear(head));
+        }
+        Ok(Self { head, tail, length })
+    }
+
+    /// # Errors
+    /// Requires the offset to lie within this span.
+    pub fn suffix(self, offset: usize) -> Result<Self, Error> {
+        self.range(
+            offset,
+            self.length.checked_sub(offset).ok_or(Error::OutOfBounds)?,
+        )
     }
 
     /// # Errors
     /// Requires a complete prefix.
     pub fn read<const N: usize>(self, offset: usize) -> Result<[u8; N], Error> {
         let span = self.range(offset, N)?;
+        if let Some(bytes) = span.contiguous() {
+            return bytes.try_into().map_err(|_| Error::OutOfBounds);
+        }
         let mut output = [0; N];
         let mut remaining = output.as_mut_slice();
         for bytes in span.chunks() {
@@ -73,8 +115,8 @@ impl<'a> Span<'a> {
     #[must_use = "transfer each borrowed slice without copying its payload"]
     pub const fn chunks(self) -> Chunks<'a> {
         Chunks {
-            slices: self.slices,
-            skip: self.offset,
+            head: self.head,
+            tail: self.tail,
             remaining: self.length,
         }
     }
@@ -83,8 +125,8 @@ impl<'a> Span<'a> {
 /// Nonempty slices of a previously checked span.
 #[derive(Clone, Debug)]
 pub struct Chunks<'a> {
-    slices: &'a [&'a [u8]],
-    skip: usize,
+    head: &'a [u8],
+    tail: &'a [&'a [u8]],
     remaining: usize,
 }
 
@@ -95,19 +137,16 @@ impl<'a> Iterator for Chunks<'a> {
         if self.remaining == 0 {
             return None;
         }
-        while let Some((slice, rest)) = self.slices.split_first() {
-            self.slices = rest;
-            if self.skip >= slice.len() {
-                self.skip -= slice.len();
-                continue;
-            }
-            let start = self.skip;
-            self.skip = 0;
-            let length = self.remaining.min(slice.len() - start);
-            self.remaining -= length;
-            return Some(&slice[start..start + length]);
+        while self.head.is_empty() {
+            let (head, tail) = self.tail.split_first()?;
+            self.head = head;
+            self.tail = tail;
         }
-        None
+        let length = self.remaining.min(self.head.len());
+        let bytes = &self.head[..length];
+        self.head = &[];
+        self.remaining -= length;
+        Some(bytes)
     }
 }
 

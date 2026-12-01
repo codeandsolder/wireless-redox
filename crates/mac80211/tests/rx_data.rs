@@ -97,7 +97,7 @@ fn all_data_subtypes_and_interface_distribution_modes() -> Result<(), Error> {
                         assert_eq!(decoded.header.destination, da);
                         assert_eq!(decoded.header.source, sa);
                         assert_eq!(decoded.header.protocol, 0x0800);
-                        assert_eq!(decoded.payload, [1, 2, 3]);
+                        assert_eq!(decoded.payload.contiguous(), Some([1, 2, 3].as_slice()));
                     }
                 }
             }
@@ -115,8 +115,9 @@ fn reflection_and_explicit_payload_offset() -> Result<(), Error> {
         data(&bytes, Role::Station, A4, 8)?
             .single()?
             .ethernet()?
-            .payload,
-        [1, 2, 3]
+            .payload
+            .contiguous(),
+        Some([1, 2, 3].as_slice())
     );
     assert_eq!(
         data(&bytes, Role::Station, A4, body.len() + 1).err(),
@@ -280,7 +281,7 @@ fn mesh_forwarding_metadata_retained_until_ethernet_delivery() -> Result<(), Err
     let decoded = single.ethernet()?;
     assert_eq!(decoded.header.destination, A1);
     assert_eq!(decoded.header.source, A2);
-    assert_eq!(decoded.payload, [1, 2, 3]);
+    assert_eq!(decoded.payload.contiguous(), Some([1, 2, 3].as_slice()));
 
     let mut aggregate = Vec::new();
     subframe(&mut aggregate, A3, A4, &mesh, false)?;

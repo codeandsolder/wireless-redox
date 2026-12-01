@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use wireless_ieee80211::msdu::{
     Aggregate, BRIDGE_TUNNEL, Layout, MeshControl, MeshLength, RFC1042, tunnel,
 };
+use wireless_ieee80211::scatter::Span;
 
 fn invalid(error: impl core::fmt::Debug) -> io::Error {
     io::Error::other(format!("{error:?}"))
@@ -17,7 +18,7 @@ fn main() -> io::Result<()> {
         bytes[..6].copy_from_slice(&prefix);
         for proto in 0..=u16::MAX {
             bytes[6..8].copy_from_slice(&proto.to_be_bytes());
-            if let Some((protocol, _)) = tunnel(&bytes) {
+            if let Some((protocol, _)) = tunnel(Span::linear(&bytes)) {
                 writeln!(out, "1 {protocol}")?;
             } else {
                 writeln!(out, "0 0")?;
@@ -28,7 +29,7 @@ fn main() -> io::Result<()> {
         if flags & 3 != 3 {
             let mut bytes = [0; 18];
             bytes[0] = flags;
-            let (mesh, _) = MeshControl::parse(&bytes).map_err(invalid)?;
+            let (mesh, _) = MeshControl::parse(Span::linear(&bytes)).map_err(invalid)?;
             writeln!(out, "{}", mesh.header_len())?;
         }
     }
@@ -59,8 +60,9 @@ fn main() -> io::Result<()> {
                     } else {
                         usize::from(mesh)
                     };
-                let aggregate = Aggregate::parse(&bytes[..14 + length], Layout::Mesh(layout))
-                    .map_err(invalid)?;
+                let aggregate =
+                    Aggregate::parse(Span::linear(&bytes[..14 + length]), Layout::Mesh(layout))
+                        .map_err(invalid)?;
                 let frame = aggregate
                     .subframes()
                     .next()
