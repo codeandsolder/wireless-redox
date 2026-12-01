@@ -432,18 +432,31 @@ impl Layout {
         self.pages_per_pool.get() as usize * SPT_ENTRIES as usize
     }
 
-    /// Route valid releases in completion order. Holes, including rejected
-    /// descriptors, do not split consecutive acquisitions of the same pool.
-    /// The caller takes one pool lock per run and releases it before the
-    /// next run. Out-of-layout cookies are rejected when routing individual
-    /// records and do not belong to any run.
+    /// Find the next consecutive run. Holes, including rejected descriptors,
+    /// do not split acquisitions of the same pool. The caller takes one
+    /// lock per run and releases it before the next run. Advance a cursor
+    /// instead of borrowing the whole batch through an iterator, so the
+    /// caller can consume each run in place without allocating.
     #[must_use = "process consecutive runs without nested pool locks"]
-    pub const fn runs(self, releases: &[Option<Terminal>]) -> Runs<'_> {
-        Runs {
-            layout: self,
-            releases,
-            cursor: 0,
+    pub fn next_run(self, releases: &[Option<Terminal>], cursor: &mut usize) -> Option<Run> {
+        let mut current = None;
+        while let Some(record) = releases.get(*cursor) {
+            if let Some(pool) = record
+                .as_ref()
+                .and_then(|release| self.pool(release.cookie()).ok())
+            {
+                match current {
+                    Some((previous, _)) if pool != previous => break,
+                    None => current = Some((pool, *cursor)),
+                    _ => {}
+                }
+            }
+            *cursor += 1;
         }
+        current.map(|(pool, start)| Run {
+            pool,
+            records: start..*cursor,
+        })
     }
 }
 
@@ -451,35 +464,6 @@ impl Layout {
 pub struct Run {
     pub pool: u16,
     pub records: Range<usize>,
-}
-
-#[derive(Debug)]
-pub struct Runs<'a> {
-    layout: Layout,
-    releases: &'a [Option<Terminal>],
-    cursor: usize,
-}
-
-impl Iterator for Runs<'_> {
-    type Item = Run;
-
-    fn next(&mut self) -> Option<Run> {
-        let mut current = None;
-        while let Some(record) = self.releases.get(self.cursor) {
-            if let Some(pool) = record.and_then(|release| self.layout.pool(release.cookie()).ok()) {
-                match current {
-                    Some((previous, _)) if pool != previous => break,
-                    None => current = Some((pool, self.cursor)),
-                    _ => {}
-                }
-            }
-            self.cursor += 1;
-        }
-        current.map(|(pool, start)| Run {
-            pool,
-            records: start..self.cursor,
-        })
-    }
 }
 
 impl<T> Pool<'_, T> {
@@ -492,7 +476,7 @@ impl<T> Pool<'_, T> {
     /// transferring any owner. Individual failures remain in the output.
     pub fn claim_batch(
         &mut self,
-        releases: &[Option<Terminal>],
+        releases: &mut [Option<Terminal>],
         output: &mut [Option<Result<Retirement<T>, Error>>],
         mut eligible: impl FnMut(&T) -> bool,
     ) -> Result<usize, Error> {
@@ -503,9 +487,9 @@ impl<T> Pool<'_, T> {
             return Err(Error::OccupiedOutput);
         }
         let mut retired = 0;
-        for (release, result) in releases.iter().zip(output) {
-            if let Some(terminal) = release {
-                let claim = self.claim(*terminal, &mut eligible);
+        for (release, result) in releases.iter_mut().zip(output) {
+            if let Some(terminal) = release.take() {
+                let claim = self.claim(terminal, &mut eligible);
                 retired += usize::from(claim.is_ok());
                 *result = Some(claim);
             }

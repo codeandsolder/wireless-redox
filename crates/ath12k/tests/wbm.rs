@@ -241,14 +241,19 @@ fn fifo_reservation_publication_and_retirement() -> Result<(), String> {
     let mut pool = check(Pool::new(epoch, layout, 0, &mut storage))?;
     let first = check(pool.reserve(11u32))?;
     let identity = first.identity();
-    let raw = terminal(&directory, epoch, Reference::Unconverted(identity.cookie))?;
     assert!(matches!(
-        pool.claim(raw, |_| true),
+        pool.claim(
+            terminal(&directory, epoch, Reference::Unconverted(identity.cookie))?,
+            |_| true
+        ),
         Err(tx_owner::Error::NotPublished)
     ));
     assert_eq!(check(pool.publish(first))?, identity);
     assert!(matches!(
-        pool.claim(raw, |_| false),
+        pool.claim(
+            terminal(&directory, epoch, Reference::Unconverted(identity.cookie))?,
+            |_| false
+        ),
         Err(tx_owner::Error::OwnerUnavailable)
     ));
     let wrong = terminal(
@@ -278,7 +283,10 @@ fn fifo_reservation_publication_and_retirement() -> Result<(), String> {
     let retired = check(pool.claim(converted, |owner| *owner == 11))?;
     assert_eq!((retired.owner, retired.identity), (11, identity));
     assert!(matches!(
-        pool.claim(raw, |_| true),
+        pool.claim(
+            terminal(&directory, epoch, Reference::Unconverted(identity.cookie))?,
+            |_| true
+        ),
         Err(tx_owner::Error::NotPublished)
     ));
     let cancelled = check(pool.reserve(22))?;
@@ -331,8 +339,25 @@ fn ordered_pool_runs_and_batch_claims() -> Result<(), String> {
     let two = release(0, 20)?;
     let three = release(1, 30)?;
     let four = release(0, 40)?;
-    let records = [None, one, None, two, three, None, four, one, None];
-    let runs = layout.runs(&records).collect::<Vec<_>>();
+    let cookie_one = one
+        .as_ref()
+        .ok_or_else(|| "missing release".to_owned())?
+        .cookie();
+    let cookie_two = two
+        .as_ref()
+        .ok_or_else(|| "missing release".to_owned())?
+        .cookie();
+    let duplicate = Some(terminal(
+        &directory,
+        epoch,
+        Reference::Unconverted(cookie_one),
+    )?);
+    let mut records = [None, one, None, two, three, None, four, duplicate, None];
+    let mut cursor = 0;
+    let mut runs = Vec::new();
+    while let Some(run) = layout.next_run(&records, &mut cursor) {
+        runs.push(run);
+    }
     assert_eq!(
         runs,
         [
@@ -354,7 +379,7 @@ fn ordered_pool_runs_and_batch_claims() -> Result<(), String> {
     let mut count = 0;
     for run in runs {
         count += check(pools[usize::from(run.pool)].claim_batch(
-            &records[run.records.clone()],
+            &mut records[run.records.clone()],
             &mut output[run.records],
             |owner| *owner != 20,
         ))?;
@@ -377,7 +402,7 @@ fn ordered_pool_runs_and_batch_claims() -> Result<(), String> {
     assert_eq!(owners, [10, 30, 40]);
     assert_eq!(pools[0].free(), 511);
     assert_eq!(pools[1].free(), 512);
-    let remaining = two.ok_or_else(|| "missing release".to_owned())?;
+    let remaining = terminal(&directory, epoch, Reference::Unconverted(cookie_two))?;
     assert_eq!(check(pools[0].claim(remaining, |_| true))?.owner, 20);
     Ok(())
 }

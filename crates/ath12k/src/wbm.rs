@@ -438,7 +438,7 @@ impl<'a> Directory<'a> {
 }
 
 /// Resolved terminal release; construction is restricted to the directory.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct Terminal {
     boot: BootIdentity,
     cookie: Cookie,
@@ -448,22 +448,22 @@ pub struct Terminal {
 
 impl Terminal {
     #[must_use = "preserve the completion ring epoch"]
-    pub const fn boot(self) -> BootIdentity {
+    pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
     #[must_use = "select the owner pool"]
-    pub const fn cookie(self) -> Cookie {
+    pub const fn cookie(&self) -> Cookie {
         self.cookie
     }
 
     #[must_use = "report the terminal outcome"]
-    pub const fn release(self) -> Release {
+    pub const fn release(&self) -> Release {
         self.release
     }
 
     #[must_use = "retain the original status for delivery outside the pool lock"]
-    pub const fn completion(self) -> Completion {
+    pub const fn completion(&self) -> Completion {
         self.completion
     }
 }
