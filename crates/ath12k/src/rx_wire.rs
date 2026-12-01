@@ -48,10 +48,12 @@ impl Window {
     /// # Errors
     /// Rejects return-manager values outside the descriptor field.
     pub const fn refill(self, cookie: Cookie, manager: u8) -> Result<[u8; REFILL_BYTES], Error> {
-        if manager > 15 {
-            return Err(Error::InvalidReturnManager);
+        BufferAddress {
+            address: self.0,
+            cookie,
+            manager,
         }
-        Ok((self.0 | ((manager as u64) << 40) | ((cookie.raw() as u64) << 44)).to_le_bytes())
+        .encode()
     }
 }
 
@@ -84,7 +86,22 @@ pub struct BufferAddress {
 }
 
 impl BufferAddress {
-    const fn decode(low: u32, high: u32) -> Self {
+    /// # Errors
+    /// Requires the full 40-bit address and four-bit return-manager field.
+    pub const fn encode(self) -> Result<[u8; REFILL_BYTES], Error> {
+        if self.address >= 1u64 << 40 {
+            return Err(Error::InvalidDmaWindow);
+        }
+        if self.manager > 15 {
+            return Err(Error::InvalidReturnManager);
+        }
+        Ok(
+            (self.address | ((self.manager as u64) << 40) | ((self.cookie.raw() as u64) << 44))
+                .to_le_bytes(),
+        )
+    }
+
+    pub(crate) const fn decode(low: u32, high: u32) -> Self {
         Self {
             address: (low as u64) | (((high & 255) as u64) << 32),
             cookie: Cookie::from_field(high >> 12),
@@ -193,6 +210,10 @@ impl Mpdu {
 pub struct Msdu(u32);
 
 impl Msdu {
+    pub(crate) const fn from_word(word: u32) -> Self {
+        Self(word)
+    }
+
     #[must_use = "retain raw RX descriptor status"]
     pub const fn raw(self) -> u32 {
         self.0
