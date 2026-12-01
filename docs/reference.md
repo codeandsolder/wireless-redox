@@ -429,3 +429,17 @@ lifetime tests exercise queue accounting before worker publication,
 mapping and cancellation, terminal completion, wrong boot/radio, and
 quiesced drain. The firmware management ID range is 0–511; a timeout
 alone cannot authorize release or ID reuse.
+
+### Scan commands and lifecycle
+
+`scan-parity.sh` extracts the pinned original start/stop scan helpers and
+wire structures and compares 8,192 start and 8,192 stop messages in the
+equivalent subset. Native behavior deliberately differs from the original C
+where the C fails to initialize scan priority, reverses the BSSID hint copy,
+or declares an IE length for data it has discarded. The native encoder
+checks these cases explicitly in its Rust tests. All eleven event classes
+are subscribed; radio/boot, VIF and both echoed firmware identifiers bind
+the active operation. The two 12-bit namespaces give 24 bits of nonreused
+correlation per radio boot; firmware acceptance/echo of variable requestor
+IDs requires target qualification. A stop request or host timeout cannot
+release a published operation without a terminal event or quiesced reset.

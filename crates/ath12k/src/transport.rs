@@ -22,6 +22,20 @@ pub struct BootIdentity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Radio {
+    pub boot: BootIdentity,
+    pub firmware_pdev: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VifTarget {
+    pub radio: Radio,
+    pub vdev: u32,
+    /// Host VIF incarnation, even when the firmware vdev number is reused.
+    pub incarnation: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     InvalidReady,
     InvalidWmiCount,

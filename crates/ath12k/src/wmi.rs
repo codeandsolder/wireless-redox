@@ -17,6 +17,8 @@ impl MessageId {
     pub const MGMT_RX: Self = Self(0x7001);
     pub const MGMT_TX: Self = Self(0x7008);
     pub const MGMT_TX_COMPLETE: Self = Self(0x7006);
+    pub const SCAN: Self = Self(0x3001);
+    pub const STOP_SCAN: Self = Self(0x3002);
 
     #[must_use = "the identifier must fit the wire field"]
     pub const fn new(value: u32) -> Option<Self> {

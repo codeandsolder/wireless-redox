@@ -3,9 +3,9 @@ use core::num::NonZeroU64;
 use wireless_ath12k::{
     htt::PeerMap,
     peer::{Generations, LinkSlot, LinkSpec, MLD_COUNT, Mode, Registry, StationSlot},
-    transport::BootIdentity,
+    transport::{BootIdentity, Radio, VifTarget},
     wmi::{Header, MessageId, Tag},
-    wmi_mgmt::{Error, ReceiveLink, Received},
+    wmi_mgmt::{DiscoveryRoute, Error, ReceiveLink, Received},
 };
 use wireless_mac80211::{
     bip::{self, Binding, Crypto, Input},
@@ -314,5 +314,110 @@ fn bip_admission_is_bound_to_boot_radio_association_and_error_free_event() -> Te
         Err(Error::Peer(_))
     ));
     assert_eq!(crypto.calls, 2);
+    Ok(())
+}
+
+#[test]
+fn discovery_uses_live_radio_and_band_qualified_channel_not_peer_registry() -> TestResult {
+    use wireless_ieee80211::{
+        channel::{Band, Channel},
+        discovery::{Kind, Ssid},
+    };
+    let radio = Radio {
+        boot: BOOT,
+        firmware_pdev: 7,
+    };
+    let route = DiscoveryRoute {
+        target: VifTarget {
+            radio,
+            vdev: 2,
+            incarnation: NonZeroU64::MIN,
+        },
+        channel: Channel {
+            band: Band::Ghz5,
+            number: 36,
+        },
+        local_addresses: &[LOCAL],
+    };
+    let mut frame = vec![0; 40];
+    frame[0] = 0x80;
+    frame[4..10].fill(255);
+    frame[10..16].copy_from_slice(&ADDRESS);
+    frame[16..22].copy_from_slice(&ADDRESS);
+    frame[32..34].copy_from_slice(&100u16.to_le_bytes());
+    frame[36..].copy_from_slice(&[0, 2, b'a', b'p']);
+    let bytes = message(&frame, frame.len(), 0)?;
+    let rx = check(Received::parse(&bytes))?;
+    let found = check(rx.discover(radio, route))?;
+    assert_eq!(found.observation.kind, Kind::Beacon);
+    assert_eq!(found.observation.ssid, Ssid::Named(b"ap"));
+    assert_eq!(found.metadata.rssi, -40);
+    assert_eq!(found.target, route.target);
+    let stale = Radio {
+        boot: BootIdentity {
+            generation: NonZeroU64::MAX,
+            ..BOOT
+        },
+        ..radio
+    };
+    assert_eq!(rx.discover(stale, route).err(), Some(Error::WrongRadio));
+    assert_eq!(
+        rx.discover(
+            radio,
+            DiscoveryRoute {
+                channel: Channel {
+                    band: Band::Ghz6,
+                    number: 36
+                },
+                ..route
+            }
+        )
+        .err(),
+        Some(Error::WrongChannel)
+    );
+    frame[0] = 0x50;
+    frame[4..10].copy_from_slice(&LOCAL);
+    let bytes = message(&frame, frame.len(), 0)?;
+    let rx = check(Received::parse(&bytes))?;
+    assert_eq!(
+        check(rx.discover(radio, route))?.observation.kind,
+        Kind::ProbeResponse
+    );
+    assert_eq!(
+        rx.discover(
+            radio,
+            DiscoveryRoute {
+                local_addresses: &[],
+                ..route
+            }
+        )
+        .err(),
+        Some(Error::WrongReceiver)
+    );
+    let bad = message(&frame, frame.len(), 1)?;
+    assert_eq!(
+        check(Received::parse(&bad))?.discover(radio, route).err(),
+        Some(Error::ReceiveStatus)
+    );
+    // Firmware lacking the explicit MHz field must match the qualified
+    // band's channel number; no frequency is guessed from a global table.
+    let mut bytes = message(&frame, frame.len(), 0)?;
+    bytes[8 + 64..8 + 68].fill(0);
+    let rx = check(Received::parse(&bytes))?;
+    assert_eq!(check(rx.discover(radio, route))?.channel, route.channel);
+    assert_eq!(
+        rx.discover(
+            radio,
+            DiscoveryRoute {
+                channel: Channel {
+                    band: Band::Ghz5,
+                    number: 40
+                },
+                ..route
+            }
+        )
+        .err(),
+        Some(Error::WrongChannel)
+    );
     Ok(())
 }

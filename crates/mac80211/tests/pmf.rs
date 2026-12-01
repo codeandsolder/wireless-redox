@@ -91,7 +91,7 @@ fn action_categories_and_public_dual_codes_match_reference_domains() -> TestResu
 }
 
 #[test]
-fn handshake_disconnects_and_beacon_protection_are_distinct() -> TestResult {
+fn handshake_disconnects_and_beacon_protection_are_distinct() {
     for subtype in [10, 12] {
         assert_eq!(decide(subtype, false, &[1, 0], HANDSHAKE), Ok(Plan::Clear));
         assert_eq!(
@@ -141,7 +141,6 @@ fn handshake_disconnects_and_beacon_protection_are_distinct() -> TestResult {
         decide(8, false, &[0; 12], ACTIVE),
         Err(Error::Header(_))
     ));
-    Ok(())
 }
 
 #[derive(Debug)]
