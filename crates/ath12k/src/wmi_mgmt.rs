@@ -9,10 +9,15 @@
 
 use crate::{
     peer::{self, LinkId, Registry, Resolved},
-    transport::BootIdentity,
+    transport::{BootIdentity, Radio, VifTarget},
     wmi::{self, Message, MessageId, Tag},
 };
-use wireless_ieee80211::{frame::Frame, management::Header};
+use wireless_ieee80211::{
+    channel::Channel,
+    discovery::{self, Observation},
+    frame::Frame,
+    management::Header,
+};
 use wireless_mac80211::{
     bip::{Binding, Crypto},
     pmf::{self, Admitted, Decrypt, Peer},
@@ -76,6 +81,9 @@ pub enum Error {
     Peer(peer::Error),
     Protection(pmf::Error),
     WrongAssociation,
+    WrongChannel,
+    WrongReceiver,
+    Discovery(discovery::Error),
 }
 
 impl From<wmi::Error> for Error {
@@ -182,6 +190,49 @@ impl<'a> Received<'a> {
     #[must_use = "use only the validated frame array"]
     pub const fn bytes(&self) -> &'a [u8] {
         self.bytes
+    }
+
+    /// Observe an unauthenticated BSS advertisement on a qualified live
+    /// channel. This is separate from association admission, so it cannot
+    /// authorize a peer, change keys, or commit a replay counter.
+    ///
+    /// # Errors
+    /// Wrong radio/epoch, RX error, invalid channel, malformed advertisement,
+    /// or a probe response addressed to another station.
+    pub fn discover(
+        &self,
+        source: Radio,
+        route: DiscoveryRoute<'_>,
+    ) -> Result<Discovery<'a>, Error> {
+        if source != route.target.radio || self.metadata.pdev != source.firmware_pdev {
+            return Err(Error::WrongRadio);
+        }
+        if !self.metadata.status.clean() {
+            return Err(Error::ReceiveStatus);
+        }
+        let frequency = route.channel.frequency_khz().ok_or(Error::WrongChannel)?;
+        if self.metadata.frequency != 0 {
+            if self.metadata.frequency.checked_mul(1000) != Some(frequency) {
+                return Err(Error::WrongChannel);
+            }
+        } else if self.metadata.channel != u32::from(route.channel.number) {
+            return Err(Error::WrongChannel);
+        }
+        let observation = Observation::parse(self.bytes).map_err(Error::Discovery)?;
+        // Broadcast probe responses are valid, including on 6 GHz.
+        // Individually addressed replies must match a live local scan
+        // address (which may be randomized).
+        if observation.receiver != [255; 6]
+            && !route.local_addresses.contains(&observation.receiver)
+        {
+            return Err(Error::WrongReceiver);
+        }
+        Ok(Discovery {
+            target: route.target,
+            channel: route.channel,
+            metadata: self.metadata,
+            observation,
+        })
     }
 
     fn resolve(
@@ -299,4 +350,21 @@ pub struct ReceiveLink {
     pub bssid: [u8; 6],
     pub local: [u8; 6],
     pub cac_running: bool,
+}
+
+/// The adapter selects a live VIF incarnation and regulatory-qualified
+/// channel. Frequency is not inferred from a band-ambiguous channel number.
+#[derive(Clone, Copy, Debug)]
+pub struct DiscoveryRoute<'a> {
+    pub target: VifTarget,
+    pub channel: Channel,
+    pub local_addresses: &'a [[u8; 6]],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Discovery<'a> {
+    pub target: VifTarget,
+    pub channel: Channel,
+    pub metadata: Metadata,
+    pub observation: Observation<'a>,
 }
