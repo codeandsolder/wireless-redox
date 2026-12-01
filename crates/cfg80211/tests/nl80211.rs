@@ -51,7 +51,7 @@ fn exact_michael_event_abi_and_transactional_short_output() -> Result<(), String
             },
             failure,
         };
-        assert_eq!(event.group(), Multicast::Mlme);
+        assert_eq!(MichaelEvent::GROUP, Multicast::Mlme);
         let mut output = [0xaa; MichaelEvent::PAYLOAD_BYTES + 1];
         for length in 0..MichaelEvent::PAYLOAD_BYTES {
             assert_eq!(event.encode(&mut output[..length]), Err(Error::ShortOutput));

@@ -82,10 +82,7 @@ pub struct MichaelEvent {
 impl MichaelEvent {
     pub const PAYLOAD_BYTES: usize = 60;
 
-    #[must_use = "select the correct generic-netlink multicast group"]
-    pub const fn group(self) -> Multicast {
-        Multicast::Mlme
-    }
+    pub const GROUP: Multicast = Multicast::Mlme;
 
     /// Encode genlmsghdr and attributes; the outer netlink header is
     /// supplied by the kernel's generic netlink transport.
