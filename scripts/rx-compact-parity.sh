@@ -23,7 +23,7 @@ done
 src="$work/$driver"
 sed -n '/^enum hal_encrypt_type {/,/^};/p; /^struct hal_rx_desc_data {/,/^};/p' "$src/hal.h" > "$work/compact_definitions.inc"
 sed -n '/^#define HAL_RX_MPDU_ERR_/p' "$src/wifi7/hal_rx.h" >> "$work/compact_definitions.inc"
-sed -n '/^#define RX_MSDU_END_/p; /^#define RX_MPDU_START_INFO[245]_/p; /^enum rx_desc_decrypt_status_code {/,/^};/p; /^#define QCN9274_.*SELECT/p; /^#define QCN9274_MPDU_START_WMASK /,/QCN9274_MPDU_START_SELECT_ADDR4_47_0_QOS_CTRL)/p; /^#define QCN9274_MSDU_END_WMASK /,/QCN9274_MSDU_END_SELECT_INFO13_INFO14)/p; /^struct rx_mpdu_start_qcn9274_compact {/,/^}/p; /^struct rx_msdu_end_qcn9274_compact {/,/^}/p; /^struct hal_rx_desc_qcn9274_compact {/,/^}/p' "$src/wifi7/hal_rx_desc.h" >> "$work/compact_definitions.inc"
+sed -n '/^#define RX_MSDU_END_/p; /^#define RX_MPDU_START_INFO[245]_/p; /^enum rx_desc_decrypt_status_code {/,/^};/p; /^#define QCN9274_[A-Z_]*_SELECT_/p; /^#define QCN9274_MPDU_START_WMASK /,/QCN9274_MPDU_START_SELECT_ADDR4_47_0_QOS_CTRL)/p; /^#define QCN9274_MSDU_END_WMASK /,/QCN9274_MSDU_END_SELECT_INFO13_INFO14)/p; /^struct rx_mpdu_start_qcn9274_compact {/,/^}/p; /^struct rx_msdu_end_qcn9274_compact {/,/^}/p; /^struct hal_rx_desc_qcn9274_compact {/,/^}/p' "$src/wifi7/hal_rx_desc.h" >> "$work/compact_definitions.inc"
 awk '
 /^(bool|u8|u16|u32|u8 \*|static u32|void) +\*?ath12k_/ {
     if ($0 ~ /_qcn9274\(/ &&
