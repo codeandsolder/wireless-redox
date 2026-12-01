@@ -62,7 +62,7 @@ fn commands(out: &mut impl Write) -> io::Result<()> {
         }
         let command = Command {
             buffer: b,
-            cookie: Cookie::from_raw(index * 17 & 0xfffff).map_err(error)?,
+            cookie: Cookie::from_raw((index * 17) & 0x000f_ffff).map_err(error)?,
             return_manager: (index & 15) as u8,
             bank: ((index >> 2) & 63) as u8,
             metadata: u16::try_from(index).map_err(error)?,
@@ -112,7 +112,7 @@ fn extensions(out: &mut impl Write) -> io::Result<()> {
     ];
     for index in 0..8192_u32 {
         let mut buffers = Vec::new();
-        for part in 0..1 + index % 6 {
+        for part in 0..=index % 6 {
             buffers.push(buffer(
                 (u64::from((index + part) & 255) << 32) | u64::from(index * 4096 + part * 256),
                 1 + (index + part) % 65535,
