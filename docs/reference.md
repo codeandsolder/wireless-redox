@@ -488,3 +488,30 @@ firmware support for multi-chip MLO. Service loss invalidates the group.
 PHY fallback applies to absent/rejected firmware capability, not a
 transport failure. The platform adapter must bind the session and group
 with memory grants, board-data transfers and actual remoteproc lifecycle.
+
+### Native WLFW bootstrap and hybrid handoff
+
+`firmware_boot` owns the serialized QMI session through PHY discovery,
+registration, group sealing, host capability, memory request/grant/ready,
+target capabilities, regulatory database, board data, calibration, M3,
+auxiliary image and firmware-ready. On QCN6432 the downstream patch 712
+INI file download follows host capability and precedes memory negotiation.
+Patch 701 requires the device-info response and a confirmed 2 MiB device
+BAR mapping/static window setup before regulatory and board data, and
+confirmed GIC MSI readiness after firmware-ready before core startup.
+The adapter must acknowledge those operations for the same boot/service;
+a wire response alone is not proof of mapping, IRQ setup or DMA quiescence.
+
+`qmi_target` preserves optional firmware identity and device-memory fields,
+board ID, calibration selection and M3/AUX image extents. `qmi_download`
+uses an immutable borrowed source, 6,144-byte chunks and acknowledged
+progress only. BDF total size denotes remaining bytes; INI total size
+is constant. EEPROM calibration uses one 64-byte logical request without
+a data TLV. INI (0x56) is distinct from WLAN_INI (0x2f).
+The original-C parity corpus now includes 512 complete file transfers
+around single- and multi-segment boundaries, using the original BDF EI
+table and the exact INI EI table extracted from patch 712 at
+cddc97c3999149e28f42fe0a2f5ede28868d7506 (SHA-256
+0bbab79560ba20e45cb87c319a5bb895108cb578a73b1398f76dfc170be387a0).
+WLAN configuration, logging and operating-mode negotiation follow this
+bootstrap; actual Linux/remoteproc integration remains a separate gate.

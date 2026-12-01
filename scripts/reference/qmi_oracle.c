@@ -17,6 +17,7 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int32_t s32;
 typedef uint16_t __le16;
 #define __packed __attribute__((packed))
 #define U8_MAX UINT8_MAX
@@ -120,9 +121,59 @@ static void host_caps(unsigned sample)
             }
         }
     }
+    if (sample & 0x20) {
+        req.platform_name_valid = 1;
+        for (unsigned i = 0; i < 1 + sample % 64; ++i)
+            req.platform_name[i] = 'A' + (sample + i) % 26;
+    }
     emit(stdout, QMI_REQUEST, QMI_WLANFW_HOST_CAP_REQ_V01, sample,
          qmi_wlanfw_host_cap_req_msg_v01_ei, &req,
          QMI_WLANFW_HOST_CAP_REQ_MSG_V01_MAX_LEN);
+}
+
+static void download(unsigned sample)
+{
+    static const unsigned sizes[] = {1, 2, 6143, 6144, 6145, 12288, 12289, 128, 4096};
+    unsigned kind = sample % 6;
+    unsigned total = kind == 3 ? 64 : sizes[(sample / 6) % 9];
+    for (unsigned offset = 0, index = 0; offset < total; ++index) {
+        unsigned remaining = total - offset;
+        unsigned count = remaining < QMI_WLANFW_MAX_DATA_SIZE_V01 ?
+                         remaining : QMI_WLANFW_MAX_DATA_SIZE_V01;
+        if (kind == 5) {
+            struct qmi_wlanfw_ini_file_download_req_msg_v01 req = {0};
+            req.file_id_valid = req.total_size_valid = req.seg_id_valid = 1;
+            req.data_valid = req.end_valid = 1;
+            req.total_size = total;
+            req.seg_id = index;
+            req.data_len = count;
+            req.end = count == remaining;
+            for (unsigned i = 0; i < count; ++i)
+                req.data[i] = (sample + (offset + i) * 7) % 256;
+            emit(stdout, QMI_REQUEST, QMI_WLANFW_INI_FILE_DOWNLOAD_REQ_V01, index,
+                 qmi_wlanfw_ini_file_download_req_msg_v01_ei, &req,
+                 QMI_WLANFW_INI_FILE_DOWNLOAD_REQ_MSG_V01_MAX_LEN);
+        } else {
+            struct qmi_wlanfw_bdf_download_req_msg_v01 req = {0};
+            req.valid = req.file_id_valid = req.total_size_valid = req.seg_id_valid = 1;
+            req.end_valid = req.bdf_type_valid = 1;
+            req.file_id = (enum qmi_wlanfw_cal_temp_id_enum_v01)((int)sample - 256);
+            req.total_size = remaining;
+            req.seg_id = index;
+            req.end = count == remaining;
+            req.bdf_type = kind;
+            if (kind != 3) {
+                req.data_valid = 1;
+                req.data_len = count;
+                for (unsigned i = 0; i < count; ++i)
+                    req.data[i] = (sample + (offset + i) * 7) % 256;
+            }
+            emit(stdout, QMI_REQUEST, QMI_WLANFW_BDF_DOWNLOAD_REQ_V01, index,
+                 qmi_wlanfw_bdf_download_req_msg_v01_ei, &req,
+                 QMI_WLANFW_BDF_DOWNLOAD_REQ_MSG_V01_MAX_LEN);
+        }
+        offset += count;
+    }
 }
 
 int main(int argc, char **argv)
@@ -160,5 +211,7 @@ int main(int argc, char **argv)
              QMI_WLANFW_RESPOND_MEM_REQ_MSG_V01_MAX_LEN);
         host_caps(sample);
     }
+    for (unsigned sample = 0; sample < 512; ++sample)
+        download(sample);
     return fclose(requests) || fflush(stdout) ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -2,9 +2,12 @@
 use core::num::NonZeroU64;
 use std::io::{self, Read, Write};
 use wireless_ath12k::qmi::{
-    Datagram, MemoryGrant, MemoryRequest, MemoryType, encode_memory_grants,
+    Datagram, Header, Kind, MemoryGrant, MemoryRequest, MemoryType, encode_memory_grants,
 };
+use wireless_ath12k::qmi_download::{BoardKind, File, MAX_DATAGRAM_BYTES, Status, Transfer};
 use wireless_ath12k::qmi_host::{Chip, HostCapabilities, Topology};
+use wireless_ath12k::qmi_session::{Endpoint, Identity, Session};
+use wireless_ath12k::transport::BootIdentity;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = io::stdin().lock();
@@ -71,6 +74,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("unexpected trailing C requests".into());
     }
     drop(input);
+    for sample in 0u32..512 {
+        emit_download(sample, &mut output)?;
+    }
     output.flush()?;
     Ok(())
 }
@@ -106,6 +112,9 @@ fn emit_host_caps(sample: u32, output: &mut impl Write) -> Result<(), Box<dyn st
     } else {
         None
     };
+    let model = (0..1 + sample % 64)
+        .map(|i| u8::try_from(u32::from(b'A') + (sample + i) % 26))
+        .collect::<Result<Vec<_>, _>>()?;
     let caps = HostCapabilities {
         memory_mode: u8::try_from(sample % 256)?,
         calibration_done: u8::try_from((sample / 2) % 256)?,
@@ -116,7 +125,7 @@ fn emit_host_caps(sample: u32, output: &mut impl Write) -> Result<(), Box<dyn st
         } else {
             None
         },
-        platform_name: None,
+        platform_name: (sample & 0x20 != 0).then_some(model.as_slice()),
         mlo,
     };
     let mut buffer = [0; 268];
@@ -124,5 +133,67 @@ fn emit_host_caps(sample: u32, output: &mut impl Write) -> Result<(), Box<dyn st
         .encode(u16::try_from(sample)?, &mut buffer)
         .map_err(|e| format!("{e:?}"))?;
     output.write_all(&buffer[..length])?;
+    Ok(())
+}
+
+fn emit_download(sample: u32, output: &mut impl Write) -> Result<(), Box<dyn std::error::Error>> {
+    let kind = sample % 6;
+    let total = if kind == 3 {
+        64
+    } else {
+        [1, 2, 6143, 6144, 6145, 12288, 12289, 128, 4096][usize::try_from((sample / 6) % 9)?]
+    };
+    let bytes = (0..total)
+        .map(|i| u8::try_from((sample + i * 7) % 256))
+        .collect::<Result<Vec<_>, _>>()?;
+    let board_id = i32::try_from(sample)? - 256;
+    let file = match kind {
+        3 => File::Eeprom { board_id },
+        5 => File::Ini(&bytes),
+        _ => File::Board {
+            board_id,
+            kind: match kind {
+                0 => BoardKind::Binary,
+                1 => BoardKind::Elf,
+                2 => BoardKind::Calibration,
+                4 => BoardKind::Regdb,
+                _ => return Err("invalid sample kind".into()),
+            },
+            bytes: &bytes,
+        },
+    };
+    let identity = Identity {
+        boot: BootIdentity {
+            device: NonZeroU64::MIN,
+            generation: NonZeroU64::MIN,
+        },
+        endpoint: Endpoint { node: 1, port: 1 },
+        incarnation: NonZeroU64::MIN,
+    };
+    let mut session = Session::new(identity);
+    let mut transfer = Transfer::new(identity, file).map_err(|e| format!("{e:?}"))?;
+    let mut buffer = [0; MAX_DATAGRAM_BYTES];
+    while transfer.status() == Status::Active {
+        let (ticket, length) = transfer
+            .prepare(&mut session, &mut buffer)
+            .map_err(|e| format!("{e:?}"))?;
+        output.write_all(&buffer[..length])?;
+        transfer
+            .publish(&mut session, ticket)
+            .map_err(|e| format!("{e:?}"))?;
+        let response = Datagram {
+            header: Header {
+                kind: Kind::Response,
+                ..ticket.header()
+            },
+            payload: &[2, 4, 0, 0, 0, 0, 0],
+        };
+        transfer
+            .response(&mut session, identity, response)
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    if transfer.status() != Status::Complete || transfer.acknowledged_bytes() != total {
+        return Err("file transfer did not complete".into());
+    }
     Ok(())
 }
