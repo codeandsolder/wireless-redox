@@ -33,11 +33,14 @@ impl PacketNumber {
     /// # Errors
     /// Requires a complete IV and a set extended-IV bit.
     pub fn from_ext_iv(bytes: &[u8]) -> Result<Self, Error> {
-        let [a, b, _, flags, c, d, e, f] = *bytes.first_chunk::<8>().ok_or(Error::Truncated)?;
+        let [pn0, pn1, _, flags, pn2, pn3, pn4, pn5] =
+            *bytes.first_chunk::<8>().ok_or(Error::Truncated)?;
         if flags & 0x20 == 0 {
             return Err(Error::InvalidPacketNumber);
         }
-        Ok(Self(u64::from_le_bytes([a, b, c, d, e, f, 0, 0])))
+        Ok(Self(u64::from_le_bytes([
+            pn0, pn1, pn2, pn3, pn4, pn5, 0, 0,
+        ])))
     }
 
     #[must_use = "retain authenticated packet-number metadata"]
@@ -350,13 +353,12 @@ impl<'a, T> Set<'a, T> {
         if self.bitmap & bit != 0 {
             return Err(Error::Duplicate);
         }
-        if let Some(last) = self.last {
-            if fragment.number > last
+        if let Some(last) = self.last
+            && (fragment.number > last
                 || (!fragment.more && fragment.number != last)
-                || (fragment.more && fragment.number == last)
-            {
-                return Err(Error::ConflictingLast);
-            }
+                || (fragment.more && fragment.number == last))
+        {
+            return Err(Error::ConflictingLast);
         }
         if !fragment.more && self.bitmap & !(u16::MAX >> (15 - fragment.number)) != 0 {
             return Err(Error::ConflictingLast);
