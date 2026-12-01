@@ -544,7 +544,9 @@ pub enum State {
     Reclaimable,
 }
 
-/// One mapping owner. The resource is deliberately not dropped if this
+/// One mapping owner.
+///
+/// The resource is deliberately not dropped if this
 /// object is abandoned while hardware might still own it. Explicit reclaim
 /// is mandatory. The owning device must retain all live/retiring queues.
 #[derive(Debug)]
@@ -656,7 +658,7 @@ impl<T> Queue<T> {
         Ok(true)
     }
 
-    fn retry(&mut self, operation: Operation, now_ms: u64) {
+    const fn retry(&mut self, operation: Operation, now_ms: u64) {
         let not_before_ms = now_ms.saturating_add(RETRY_MS);
         self.state = match operation {
             Operation::Delete { .. } => State::DeletePending { not_before_ms },

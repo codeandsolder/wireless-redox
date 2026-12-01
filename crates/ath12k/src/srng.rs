@@ -84,7 +84,7 @@ impl Geometry {
         index * self.stride
     }
 
-    fn decode(self, offset: u32) -> Result<u32, Error> {
+    const fn decode(self, offset: u32) -> Result<u32, Error> {
         if offset >= self.words || !offset.is_multiple_of(self.stride) {
             return Err(Error::InvalidRemotePointer(offset));
         }
