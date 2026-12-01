@@ -402,12 +402,47 @@ impl<'a, T, B: TxIo> Tx<'a, T, B> {
 
 #[derive(Debug)]
 pub struct Received<T> {
-    pub buffer: Buffer<T>,
-    pub status: ce_wire::Status,
+    identity: Identity,
+    buffer: Buffer<T>,
+    status: ce_wire::Status,
     max_bytes: NonZeroU16,
 }
 
 impl<T> Received<T> {
+    #[must_use = "retain the source pipe and boot generation"]
+    pub const fn identity(&self) -> Identity {
+        self.identity
+    }
+
+    #[must_use = "retain the original completion metadata"]
+    pub const fn status(&self) -> ce_wire::Status {
+        self.status
+    }
+
+    #[must_use = "recover the completed DMA owner for recycling"]
+    pub fn into_buffer(self) -> Buffer<T> {
+        self.buffer
+    }
+
+    /// Transfer the completed buffer to the CPU access state.
+    /// Synchronize the original streaming DMA window, not the reported length.
+    ///
+    /// # Errors
+    /// Synchronization failure returns the unchanged receive owner for retry or recycling.
+    pub fn sync<E>(
+        mut self,
+        synchronize: impl FnOnce(&mut T, Window) -> Result<(), E>,
+    ) -> Result<CpuReceived<T>, SyncError<T, E>> {
+        let window = self.buffer.window;
+        if let Err(reason) = synchronize(&mut self.buffer.owner, window) {
+            return Err(SyncError {
+                reason,
+                received: self,
+            });
+        }
+        Ok(CpuReceived(self))
+    }
+
     /// Reject zero or oversized data but still return the original DMA owner
     /// for unmap/recycle. The adapter synchronizes before reading any data.
     #[must_use = "only valid completed bytes may be exposed to HTC"]
@@ -417,6 +452,52 @@ impl<T> Received<T> {
             None
         } else {
             NonZeroU16::new(length)
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct SyncError<T, E> {
+    pub reason: E,
+    pub received: Received<T>,
+}
+
+/// Unique synchronized receive owner. Dispatch consumes it so that a credit
+/// trailer cannot be applied twice through the normal receive path.
+#[derive(Debug)]
+pub struct CpuReceived<T>(Received<T>);
+
+#[derive(Debug)]
+pub struct Dispatch<T, R> {
+    pub buffer: Buffer<T>,
+    pub result: Result<R, Error>,
+}
+
+impl<T> CpuReceived<T> {
+    /// Deliver only bytes covered by the hardware completion and original
+    /// mapping. Return the buffer for recycling even for malformed messages.
+    /// The callback cannot retain a borrow beyond the dispatch.
+    #[must_use = "recycle the returned owner and handle the dispatch result"]
+    pub fn dispatch<R>(
+        self,
+        transport: &mut Transport,
+        bytes: impl FnOnce(&T) -> &[u8],
+        deliver: impl FnOnce(transport::Inbound<'_>) -> R,
+    ) -> Dispatch<T, R> {
+        let received = self.0;
+        let result = received
+            .valid_length()
+            .and_then(|length| bytes(&received.buffer.owner).get(..usize::from(length.get())))
+            .ok_or(Error::Length)
+            .and_then(|payload| {
+                transport
+                    .receive(received.identity.boot, received.identity.pipe, payload)
+                    .map_err(Error::Transport)
+            })
+            .map(deliver);
+        Dispatch {
+            buffer: received.buffer,
+            result,
         }
     }
 }
@@ -524,6 +605,7 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
                 let buffer = storage.take().ok_or(Error::MissingOwner)?;
                 io.clear_length(status_slot, status.cleared_flags());
                 result = Some(Received {
+                    identity,
                     buffer,
                     status,
                     max_bytes,

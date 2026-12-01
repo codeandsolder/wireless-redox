@@ -117,6 +117,21 @@ enum Retirement {
     Cancelled,
 }
 
+/// A validated receive event borrowed from the synchronized CE buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Inbound<'a> {
+    Credits,
+    Control(htc::Control<'a>),
+    Service {
+        endpoint: Endpoint,
+        service: Service,
+        payload: &'a [u8],
+        poll_tx_pipe: u8,
+    },
+    RawHtt(&'a [u8]),
+    Discard,
+}
+
 /// Fixed-size endpoint state, initialized from the HTC ready event.
 #[derive(Debug)]
 pub struct Transport {
@@ -391,6 +406,48 @@ impl Transport {
     /// Returns the original token if its boot identity is wrong.
     pub fn cancel(&mut self, reservation: Reservation) -> Result<(), RetirementError> {
         self.retire(reservation, Retirement::Cancelled)
+    }
+
+    pub(crate) fn receive<'a>(
+        &mut self,
+        boot: BootIdentity,
+        pipe: u8,
+        bytes: &'a [u8],
+    ) -> Result<Inbound<'a>, Error> {
+        if boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        let profile = crate::ce_profile::HOST
+            .get(usize::from(pipe))
+            .ok_or(Error::WrongPipe)?;
+        match profile.receive {
+            crate::ce_profile::Receive::Htc => self.receive_htc(pipe, bytes),
+            crate::ce_profile::Receive::Htt => Ok(Inbound::RawHtt(bytes)),
+            crate::ce_profile::Receive::None => Ok(Inbound::Discard),
+        }
+    }
+
+    fn receive_htc<'a>(&mut self, pipe: u8, bytes: &'a [u8]) -> Result<Inbound<'a>, Error> {
+        let frame = htc::Frame::parse(bytes)?;
+        let endpoint = frame.header.endpoint;
+        let binding = self.binding(endpoint).ok_or(Error::UnboundEndpoint)?;
+        if binding.rx_pipe != pipe {
+            return Err(Error::WrongPipe);
+        }
+        let message = if frame.payload.is_empty() {
+            Inbound::Credits
+        } else if endpoint == Endpoint::CONTROL {
+            Inbound::Control(htc::Control::parse(frame.payload)?)
+        } else {
+            Inbound::Service {
+                endpoint,
+                service: binding.service,
+                payload: frame.payload,
+                poll_tx_pipe: binding.tx_pipe,
+            }
+        };
+        self.apply_credits(frame.trailer)?;
+        Ok(message)
     }
 
     /// Apply a fully validated firmware trailer transactionally. Reports

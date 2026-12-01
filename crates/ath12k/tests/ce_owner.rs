@@ -263,7 +263,7 @@ fn rx_requires_fifo_status_and_destination_progress() -> Result<(), String> {
     status.fail(false);
     let first = check(rx.complete(PIPE))?.ok_or("missing")?;
     assert_eq!(first.valid_length().map(NonZeroU16::get), Some(2048));
-    assert_eq!(first.buffer.into_owner(), 1);
+    assert_eq!(first.into_buffer().into_owner(), 1);
     assert!(check(rx.complete(PIPE))?.is_none());
     assert_eq!(rx.needed(), 0);
     assert_eq!(check(rx.release(PIPE))?, 1);
@@ -272,7 +272,7 @@ fn rx_requires_fifo_status_and_destination_progress() -> Result<(), String> {
     check(rx.refresh(PIPE))?;
     let second = check(rx.complete(PIPE))?.ok_or("missing")?;
     assert_eq!(second.valid_length(), None);
-    assert_eq!(second.buffer.into_owner(), 2);
+    assert_eq!(second.into_buffer().into_owner(), 2);
     assert_eq!(check(rx.release(PIPE))?, 1);
     assert_eq!(rx.needed(), 2);
     assert_eq!(&status.0.borrow().status[0][..4], &[0, 2, 0, 0]);
@@ -297,7 +297,7 @@ fn receive_wrap_and_zero_status_retire_exactly_once() -> Result<(), String> {
         check(rx.refresh(PIPE))?;
         let completed = check(rx.complete(PIPE))?.ok_or("missing")?;
         assert_eq!(completed.valid_length(), None);
-        assert_eq!(completed.buffer.into_owner(), round);
+        assert_eq!(completed.into_buffer().into_owner(), round);
         assert!(check(rx.complete(PIPE))?.is_none());
         assert_eq!(check(rx.release(PIPE))?, 1);
     }
@@ -360,11 +360,12 @@ fn initialize(identity: Identity) -> Result<wireless_ath12k::ce_hw::Initialized,
         ce_hw::{Chip, Memory, Plan, Setup},
         srng_hw::DmaRegion,
     };
-    let (profile, memory) = if identity == PIPE {
+    let (profile, memory) = if ce_profile::HOST[usize::from(identity.pipe)].destination_entries != 0
+    {
         (
             HostPipe {
                 destination_entries: 4,
-                ..ce_profile::HOST[1]
+                ..ce_profile::HOST[usize::from(identity.pipe)]
             },
             Memory {
                 source: None,
@@ -559,4 +560,124 @@ fn htc_preflight_rejects_wrong_pipe_boot_and_extent_without_writes() -> Result<(
     }
     assert_eq!(backend.0.borrow().events, [] as [Event; 0]);
     Ok(())
+}
+
+fn receive_frame(
+    identity: Identity,
+    mut bytes: Vec<u8>,
+    length: u16,
+) -> Result<ce_owner::Received<Vec<u8>>, String> {
+    let dest = Backend::default();
+    let status = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(identity)?.rx.ok_or("receive")?;
+    let mut rx = check(Rx::new(
+        initialized,
+        dest.clone(),
+        status.clone(),
+        &mut slots,
+    ))?;
+    bytes.resize(2048, 0xab);
+    let window = check(Window::new(0x40000, NonZeroU16::new(2048).ok_or("length")?))?;
+    assert!(check(
+        rx.stage(identity, &mut Some(Buffer::new(window, bytes)))
+    )?);
+    assert_eq!(check(rx.publish(identity))?, 1);
+    dest.remote(2);
+    status.status(0, length);
+    status.remote(4);
+    check(rx.refresh(identity))?;
+    let received = check(rx.complete(identity))?.ok_or("completion")?;
+    assert_eq!(check(rx.release(identity))?, 1);
+    Ok(received)
+}
+
+#[test]
+fn synchronized_ce_rx_delivers_htc_and_accounts_for_credits_once() -> Result<(), String> {
+    use transport::Inbound;
+    let identity = Identity { pipe: 2, ..PIPE };
+    let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let frame = vec![1, 2, 11, 0, 8, 0, 0, 0, 9, 8, 7, 1, 4, 0, 0, 1, 2, 0, 0];
+    let received = receive_frame(identity, frame, 19)?;
+    assert_eq!(received.identity(), identity);
+    let error = received
+        .sync(|_, _| Err::<(), _>("sync failed"))
+        .err()
+        .ok_or("failed sync")?;
+    let cpu = check(error.received.sync(|bytes, window| {
+        assert_eq!(bytes.len(), usize::from(window.bytes()));
+        Ok::<(), String>(())
+    }))?;
+    let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
+        assert_eq!(
+            event,
+            Inbound::Service {
+                endpoint,
+                service: Service::WMI,
+                payload: &[9, 8, 7],
+                poll_tx_pipe: 3
+            }
+        );
+    });
+    check(delivered.result)?;
+    assert_eq!(transport.available(endpoint), 10);
+    assert_eq!(delivered.buffer.into_owner().len(), 2048);
+    Ok(())
+}
+
+#[test]
+fn ce_rx_rejects_bad_origins_and_lengths_without_credit_mutation() -> Result<(), String> {
+    let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let identity = Identity { pipe: 2, ..PIPE };
+    let frame = vec![1, 2, 8, 0, 8, 0, 0, 0, 1, 4, 0, 0, 1, 2, 0, 0];
+    for (origin, length, expected) in [
+        (
+            PIPE,
+            16,
+            ce_owner::Error::Transport(transport::Error::WrongPipe),
+        ),
+        (
+            Identity {
+                boot: STALE.boot,
+                ..identity
+            },
+            16,
+            ce_owner::Error::Transport(transport::Error::WrongBoot),
+        ),
+        (identity, 2049, ce_owner::Error::Length),
+        (
+            identity,
+            15,
+            ce_owner::Error::Transport(transport::Error::Wire(
+                wireless_ath12k::htc::Error::TruncatedPayload,
+            )),
+        ),
+    ] {
+        let received = receive_frame(origin, frame.clone(), length)?;
+        let cpu = check(received.sync(|_, _| Ok::<(), String>(())))?;
+        let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |_| ());
+        assert_eq!(delivered.result, Err(expected));
+        assert_eq!(delivered.buffer.into_owner().len(), 2048);
+        assert_eq!(transport.available(endpoint), 8);
+    }
+    let cpu = check(receive_frame(identity, frame, 16)?.sync(|_, _| Ok::<(), String>(())))?;
+    let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
+        assert_eq!(event, transport::Inbound::Credits)
+    });
+    check(delivered.result)?;
+    assert_eq!(transport.available(endpoint), 10);
+    Ok(())
+}
+
+#[test]
+fn ce5_raw_htt_bypasses_htc_framing() -> Result<(), String> {
+    let (mut transport, _) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let cpu = check(
+        receive_frame(Identity { pipe: 5, ..PIPE }, vec![0xff, 1, 2, 3], 4)?
+            .sync(|_, _| Ok::<(), String>(())),
+    )?;
+    let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
+        assert_eq!(event, transport::Inbound::RawHtt(&[0xff, 1, 2, 3]))
+    });
+    check(delivered.result)
 }
