@@ -238,7 +238,9 @@ struct Record<K> {
 }
 
 /// The table owns key material through firmware programming, removal
-/// and retirement. Retain the last retired key until replacement or
+/// and retirement.
+///
+/// Retain the last retired key until replacement or
 /// quiesced scope teardown, so an accidental reinstall cannot reset
 /// replay state. The key owner provides secure storage/zeroization.
 pub struct Keys<K> {
@@ -484,6 +486,10 @@ impl<K> Keys<K> {
     ///
     /// # Errors
     /// A concurrent replay commit or key replacement invalidates the ticket.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Consume the preflight capability exactly once"
+    )]
     pub fn commit_authenticated(&mut self, ticket: Ticket) -> Result<Proof, Error> {
         let record = self.record_mut(ticket.identity)?;
         if record.phase != Phase::Live || record.epoch != ticket.epoch {
