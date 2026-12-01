@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use std::io::{self, Write};
 use wireless_ath12k::wmi_key::{Action, Cipher, Command, Kind, Target};
+use wireless_mac80211::rx_security::BipAlgorithm;
 use wireless_mac80211::{rx_fragments::PacketNumber, rx_security::Algorithm};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -10,10 +11,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Cipher::Data(Algorithm::Ccmp256), 32),
         (Cipher::Data(Algorithm::Gcmp128), 16),
         (Cipher::Data(Algorithm::Gcmp256), 32),
-        (Cipher::BipCmac128, 16),
-        (Cipher::BipCmac256, 32),
-        (Cipher::BipGmac128, 16),
-        (Cipher::BipGmac256, 32),
+        (Cipher::Bip(BipAlgorithm::Cmac128), 16),
+        (Cipher::Bip(BipAlgorithm::Cmac256), 32),
+        (Cipher::Bip(BipAlgorithm::Gmac128), 16),
+        (Cipher::Bip(BipAlgorithm::Gmac256), 32),
     ];
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     let mut buffer = [0; 144];

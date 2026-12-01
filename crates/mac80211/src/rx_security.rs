@@ -133,20 +133,20 @@ pub struct Identity {
 /// Snapshot taken before a packet enters deferred receive queues.
 /// A retry or reset invalidates it even if the key material is unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct KeyEpoch {
+pub struct KeyEpoch<A = Algorithm> {
     identity: Identity,
     epoch: NonZeroU64,
-    algorithm: Algorithm,
+    algorithm: A,
 }
 
-impl KeyEpoch {
+impl<A: Copy> KeyEpoch<A> {
     #[must_use = "retain the key incarnation with the deferred packet"]
     pub const fn identity(self) -> Identity {
         self.identity
     }
 
     #[must_use = "match the installed algorithm against hardware evidence"]
-    pub const fn algorithm(self) -> Algorithm {
+    pub const fn algorithm(self) -> A {
         self.algorithm
     }
 }
@@ -255,14 +255,14 @@ impl Proof {
     }
 }
 
-struct Record<K> {
+struct Record<K, A, const D: usize> {
     identity: Identity,
     epoch: NonZeroU64,
-    algorithm: Algorithm,
+    algorithm: A,
     material: K,
     phase: Phase,
     claimed: bool,
-    last: [u64; DOMAINS],
+    last: [u64; D],
 }
 
 /// The table owns key material through firmware programming, removal
@@ -271,15 +271,15 @@ struct Record<K> {
 /// Retain the last retired key until replacement or
 /// quiesced scope teardown, so an accidental reinstall cannot reset
 /// replay state. The key owner provides secure storage/zeroization.
-pub struct Keys<K> {
+pub struct KeyTable<K, A, const D: usize> {
     scope: Scope,
     receive_only: bool,
-    slots: [Option<Record<K>>; KEY_SLOTS],
+    slots: [Option<Record<K, A, D>>; KEY_SLOTS],
     serial: u64,
     blocked: bool,
 }
 
-impl<K> core::fmt::Debug for Keys<K> {
+impl<K, A, const D: usize> core::fmt::Debug for KeyTable<K, A, D> {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let phases = self
             .slots
@@ -305,11 +305,181 @@ fn equal(left: &[u8], right: &[u8]) -> bool {
             == 0
 }
 
+/// Data-key table: one replay counter per traffic domain.
+pub type Keys<K> = KeyTable<K, Algorithm, DOMAINS>;
+/// BIP table: one receive IPN and one host transmit IPN per key.
+pub type BipKeys<K> = KeyTable<K, BipAlgorithm, 2>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BipAlgorithm {
+    Cmac128,
+    Cmac256,
+    Gmac128,
+    Gmac256,
+}
+
+impl BipAlgorithm {
+    #[must_use = "select the exact MMIE and authentication tag length"]
+    pub const fn mic_bytes(self) -> usize {
+        if matches!(self, Self::Cmac128) { 8 } else { 16 }
+    }
+
+    #[must_use = "validate the negotiated AES key width"]
+    pub const fn key_bytes(self) -> usize {
+        if matches!(self, Self::Cmac128 | Self::Gmac128) {
+            16
+        } else {
+            32
+        }
+    }
+
+    #[must_use = "GMAC requires the transmitter/IPN nonce"]
+    pub const fn gmac(self) -> bool {
+        matches!(self, Self::Gmac128 | Self::Gmac256)
+    }
+}
+
+mod sealed {
+    pub trait Suite {}
+    impl Suite for super::Algorithm {}
+    impl Suite for super::BipAlgorithm {}
+}
+
+/// Cipher-specific policy shared by data and management key ownership.
+/// The supported suites are closed; key table layouts are not extensible.
+#[doc(hidden)]
+pub trait Suite: sealed::Suite + Copy + Eq {
+    fn slot(scope: Scope, index: u8) -> Option<usize>;
+    fn material_bytes(self) -> usize;
+    fn temporal_bytes(self) -> usize;
+    fn initial_floor(self) -> u64;
+    fn equivalent(self, scope: Scope, receive_only: bool, a: &[u8], b: &[u8]) -> bool;
+    /// # Errors
+    /// Rejects traffic outside the cipher's replay domain.
+    fn domain(self, traffic: Traffic) -> Result<usize, Error>;
+    fn valid_range(self, numbers: &[PacketNumber]) -> bool;
+}
+
+impl Suite for Algorithm {
+    fn slot(scope: Scope, index: u8) -> Option<usize> {
+        (index < 4 && (!matches!(scope, Scope::Pairwise { .. }) || index < 2))
+            .then_some(usize::from(index))
+    }
+    fn material_bytes(self) -> usize {
+        self.key_bytes()
+    }
+    fn temporal_bytes(self) -> usize {
+        self.temporal_bytes()
+    }
+    fn initial_floor(self) -> u64 {
+        if self == Self::Tkip { UNSEEN } else { 0 }
+    }
+    fn equivalent(self, scope: Scope, receive_only: bool, a: &[u8], b: &[u8]) -> bool {
+        equal(a, b)
+            || (receive_only
+                && matches!(scope, Scope::Group { .. })
+                && self == Self::Tkip
+                && a.get(24..)
+                    .zip(b.get(24..))
+                    .is_some_and(|(a, b)| equal(a, b)))
+    }
+    fn domain(self, traffic: Traffic) -> Result<usize, Error> {
+        if matches!((self, traffic), (Self::Tkip, Traffic::Management)) {
+            Err(Error::InvalidTraffic)
+        } else {
+            Ok(traffic.index())
+        }
+    }
+    fn valid_range(self, numbers: &[PacketNumber]) -> bool {
+        numbers.len() <= 16
+            && numbers.windows(2).all(|pair| {
+                let previous = pair[0].get();
+                let next = pair[1].get();
+                next > previous && (self == Self::Tkip || next == previous + 1)
+            })
+    }
+}
+
+impl Suite for BipAlgorithm {
+    fn slot(scope: Scope, index: u8) -> Option<usize> {
+        if matches!(scope, Scope::Group { .. }) && (4..8).contains(&index) {
+            Some(usize::from(index - 4))
+        } else {
+            None
+        }
+    }
+    fn material_bytes(self) -> usize {
+        self.key_bytes()
+    }
+    fn temporal_bytes(self) -> usize {
+        self.key_bytes()
+    }
+    fn initial_floor(self) -> u64 {
+        0
+    }
+    fn equivalent(self, _: Scope, _: bool, a: &[u8], b: &[u8]) -> bool {
+        equal(a, b)
+    }
+    fn domain(self, traffic: Traffic) -> Result<usize, Error> {
+        if traffic == Traffic::Management {
+            Ok(0)
+        } else {
+            Err(Error::InvalidTraffic)
+        }
+    }
+    fn valid_range(self, numbers: &[PacketNumber]) -> bool {
+        numbers.len() == 1
+    }
+}
+
 impl<K> Keys<K> {
-    /// Receive-only group scopes ignore the unused TKIP transmit MIC key
-    /// on duplicate installs. Other scopes require full material identity.
+    /// Receive-only group scopes ignore the unused TKIP transmit MIC key.
     #[must_use = "allocate replay state once for the live security scope"]
     pub const fn new(scope: Scope, receive_only: bool) -> Self {
+        Self::new_inner(scope, receive_only)
+    }
+}
+
+impl<K> BipKeys<K> {
+    /// Group integrity and beacon keys belong to a single link.
+    ///
+    /// Receive-only tables belong to a remote transmitter. Transmit tables
+    /// are exclusively host-owned; initial IPN is the last used transmit
+    /// value. Firmware must not generate IPNs for a host-owned key.
+    /// # Errors
+    /// Rejects a pairwise scope.
+    pub const fn new_management(scope: Scope, receive_only: bool) -> Result<Self, Error> {
+        if !matches!(scope, Scope::Group { .. }) {
+            return Err(Error::InvalidIndex);
+        }
+        Ok(Self::new_inner(scope, receive_only))
+    }
+
+    #[must_use = "select the direction of the integrity key owner"]
+    pub const fn receive_only(&self) -> bool {
+        self.receive_only
+    }
+
+    /// Burn a transmit IPN before authentication or publication. It cannot
+    /// be reused after crypto failure or a dropped packet.
+    /// # Errors
+    /// Requires a live transmit key and a non-exhausted 48-bit counter.
+    pub(crate) fn reserve_ipn(&mut self, identity: Identity) -> Result<PacketNumber, Error> {
+        if self.receive_only || self.blocked {
+            return Err(Error::WrongPhase);
+        }
+        let record = self.record_mut(identity)?;
+        if record.phase != Phase::Live {
+            return Err(Error::WrongPhase);
+        }
+        let number = PacketNumber::new(record.last[1] + 1).ok_or(Error::GenerationExhausted)?;
+        record.last[1] = number.get();
+        Ok(number)
+    }
+}
+
+impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
+    const fn new_inner(scope: Scope, receive_only: bool) -> Self {
         Self {
             scope,
             receive_only,
@@ -320,14 +490,10 @@ impl<K> Keys<K> {
     }
 
     fn index(&self, index: u8) -> Result<usize, Error> {
-        if index >= 4 || (matches!(self.scope, Scope::Pairwise { .. }) && index >= 2) {
-            Err(Error::InvalidIndex)
-        } else {
-            Ok(usize::from(index))
-        }
+        A::slot(self.scope, index).ok_or(Error::InvalidIndex)
     }
 
-    fn record(&self, identity: Identity) -> Result<&Record<K>, Error> {
+    fn record(&self, identity: Identity) -> Result<&Record<K, A, D>, Error> {
         let record = self.slots[self.index(identity.index)?]
             .as_ref()
             .ok_or(Error::WrongIdentity)?;
@@ -337,7 +503,7 @@ impl<K> Keys<K> {
         Ok(record)
     }
 
-    fn record_mut(&mut self, identity: Identity) -> Result<&mut Record<K>, Error> {
+    fn record_mut(&mut self, identity: Identity) -> Result<&mut Record<K, A, D>, Error> {
         let index = self.index(identity.index)?;
         let record = self.slots[index].as_mut().ok_or(Error::WrongIdentity)?;
         if record.identity != identity {
@@ -405,7 +571,11 @@ impl<K> Keys<K> {
         Ok(Operation { identity, serial })
     }
 
-    fn pending(&mut self, operation: Operation, phase: Phase) -> Result<&mut Record<K>, Error> {
+    fn pending(
+        &mut self,
+        operation: Operation,
+        phase: Phase,
+    ) -> Result<&mut Record<K, A, D>, Error> {
         let record = self.record_mut(operation.identity)?;
         if record.epoch != operation.serial {
             return Err(Error::WrongIdentity);
@@ -420,7 +590,7 @@ impl<K> Keys<K> {
     ///
     /// # Errors
     /// Rejects superseded operations and non-programming phases.
-    pub fn programming(&self, operation: Operation) -> Result<(Phase, Algorithm), Error> {
+    pub fn programming(&self, operation: Operation) -> Result<(Phase, A), Error> {
         let record = self.record(operation.identity)?;
         if record.epoch != operation.serial {
             return Err(Error::WrongIdentity);
@@ -480,7 +650,7 @@ impl<K> Keys<K> {
     }
 
     #[must_use = "bind queued packets to the live programming epoch"]
-    pub fn epoch(&self, index: u8) -> Option<KeyEpoch> {
+    pub fn epoch(&self, index: u8) -> Option<KeyEpoch<A>> {
         if self.blocked {
             return None;
         }
@@ -494,7 +664,7 @@ impl<K> Keys<K> {
 
     /// # Errors
     /// Rejects a stale packet from before a key transition.
-    pub fn check_epoch(&self, epoch: KeyEpoch) -> Result<(), Error> {
+    pub fn check_epoch(&self, epoch: KeyEpoch<A>) -> Result<(), Error> {
         if self.epoch(epoch.identity.index) != Some(epoch) {
             return Err(Error::WrongIdentity);
         }
@@ -527,8 +697,8 @@ impl<K> Keys<K> {
         traffic: Traffic,
     ) -> Result<Option<PacketNumber>, Error> {
         let record = self.record(identity)?;
-        check_traffic(record.algorithm, traffic)?;
-        Ok(PacketNumber::new(record.last[traffic.index()]))
+        let domain = record.algorithm.domain(traffic)?;
+        Ok(PacketNumber::new(record.last[domain]))
     }
 
     /// Begin removal only after blocking new receive/transmit admission
@@ -622,20 +792,13 @@ impl<K> Keys<K> {
         if self.blocked || record.phase != Phase::Live {
             return Err(Error::WrongPhase);
         }
-        check_traffic(record.algorithm, traffic)?;
+        let domain = record.algorithm.domain(traffic)?;
         let first = *numbers.first().ok_or(Error::InvalidSequence)?;
         let last = *numbers.last().ok_or(Error::InvalidSequence)?;
-        if numbers.len() > 16
-            || numbers.windows(2).any(|pair| {
-                let previous = pair[0].get();
-                let next = pair[1].get();
-                next <= previous
-                    || (!matches!(record.algorithm, Algorithm::Tkip) && next != previous + 1)
-            })
-        {
+        if !record.algorithm.valid_range(numbers) {
             return Err(Error::InvalidSequence);
         }
-        check_floor(record.last[traffic.index()], first)?;
+        check_floor(record.last[domain], first)?;
         Ok(Ticket {
             identity,
             epoch: record.epoch,
@@ -655,7 +818,10 @@ impl<K> Keys<K> {
         if self.blocked || record.phase != Phase::Live || record.epoch != ticket.epoch {
             return Err(Error::WrongPhase);
         }
-        check_floor(record.last[ticket.traffic.index()], ticket.first)
+        check_floor(
+            record.last[record.algorithm.domain(ticket.traffic)?],
+            ticket.first,
+        )
     }
 
     /// Commit only after authentication (and a deferred whole-MSDU MIC
@@ -673,7 +839,7 @@ impl<K> Keys<K> {
         if blocked || record.phase != Phase::Live || record.epoch != ticket.epoch {
             return Err(Error::WrongPhase);
         }
-        let floor = &mut record.last[ticket.traffic.index()];
+        let floor = &mut record.last[record.algorithm.domain(ticket.traffic)?];
         check_floor(*floor, ticket.first)?;
         *floor = ticket.last.get();
         Ok(Proof {
@@ -694,14 +860,6 @@ impl<K> Keys<K> {
     }
 }
 
-const fn check_traffic(algorithm: Algorithm, traffic: Traffic) -> Result<(), Error> {
-    if matches!((algorithm, traffic), (Algorithm::Tkip, Traffic::Management)) {
-        Err(Error::InvalidTraffic)
-    } else {
-        Ok(())
-    }
-}
-
 const fn check_floor(floor: u64, first: PacketNumber) -> Result<(), Error> {
     if floor != UNSEEN && first.get() <= floor {
         Err(Error::Replay)
@@ -710,7 +868,7 @@ const fn check_floor(floor: u64, first: PacketNumber) -> Result<(), Error> {
     }
 }
 
-impl<K: AsRef<[u8]>> Keys<K> {
+impl<K: AsRef<[u8]>, A: Suite, const D: usize> KeyTable<K, A, D> {
     /// Stage new material without losing either the proposed owner or a
     /// previously retired key on error. An identical live reinstall is
     /// a no-op (including the original counters and identity).
@@ -722,7 +880,7 @@ impl<K: AsRef<[u8]>> Keys<K> {
     pub fn stage(
         &mut self,
         index: u8,
-        algorithm: Algorithm,
+        algorithm: A,
         initial: Option<PacketNumber>,
         proposed: &mut Option<K>,
         retired: &mut Option<K>,
@@ -730,7 +888,7 @@ impl<K: AsRef<[u8]>> Keys<K> {
         let slot = self.index(index)?;
         self.check_other_programming(index)?;
         let material = proposed.as_ref().ok_or(Error::MissingMaterial)?.as_ref();
-        if material.len() != algorithm.key_bytes() {
+        if material.len() != algorithm.material_bytes() {
             return Err(Error::InvalidMaterial);
         }
         let temporal = &material[..algorithm.temporal_bytes()];
@@ -744,11 +902,7 @@ impl<K: AsRef<[u8]>> Keys<K> {
             if equal(temporal, &previous[..record.algorithm.temporal_bytes()]) {
                 if other == slot
                     && record.algorithm == algorithm
-                    && (equal(material, previous)
-                        || (self.receive_only
-                            && matches!(self.scope, Scope::Group { .. })
-                            && algorithm == Algorithm::Tkip
-                            && equal(&material[24..], &previous[24..])))
+                    && algorithm.equivalent(self.scope, self.receive_only, material, previous)
                 {
                     if record.phase == Phase::Live {
                         return Ok(Install::Existing(record.identity));
@@ -774,14 +928,7 @@ impl<K: AsRef<[u8]>> Keys<K> {
         }
         let generation = self.serial()?;
         let material = proposed.take().ok_or(Error::MissingMaterial)?;
-        let floor = initial.map_or(
-            if algorithm == Algorithm::Tkip {
-                UNSEEN
-            } else {
-                0
-            },
-            PacketNumber::get,
-        );
+        let floor = initial.map_or_else(|| algorithm.initial_floor(), PacketNumber::get);
         let identity = Identity {
             scope: self.scope,
             index,
@@ -794,7 +941,7 @@ impl<K: AsRef<[u8]>> Keys<K> {
             material,
             phase: Phase::Installing,
             claimed: false,
-            last: [floor; DOMAINS],
+            last: [floor; D],
         };
         if let Some(previous) = self.slots[slot].replace(record) {
             *retired = Some(previous.material);

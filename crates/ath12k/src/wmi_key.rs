@@ -16,7 +16,7 @@ use crate::{
 use core::{fmt, num::NonZeroU64};
 use wireless_mac80211::{
     rx_fragments::PacketNumber,
-    rx_security::{Algorithm, Operation, Outcome, Scope},
+    rx_security::{Algorithm, BipAlgorithm, Operation, Outcome, Scope},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,10 +54,7 @@ impl Target {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cipher {
     Data(Algorithm),
-    BipCmac128,
-    BipCmac256,
-    BipGmac128,
-    BipGmac256,
+    Bip(BipAlgorithm),
 }
 
 impl Cipher {
@@ -65,17 +62,16 @@ impl Cipher {
         match self {
             Self::Data(Algorithm::Tkip) => 2,
             Self::Data(Algorithm::Ccmp128 | Algorithm::Ccmp256) => 4,
-            Self::BipCmac128 | Self::BipCmac256 => 7,
+            Self::Bip(BipAlgorithm::Cmac128 | BipAlgorithm::Cmac256) => 7,
             Self::Data(Algorithm::Gcmp128 | Algorithm::Gcmp256) => 9,
-            Self::BipGmac128 | Self::BipGmac256 => 10,
+            Self::Bip(BipAlgorithm::Gmac128 | BipAlgorithm::Gmac256) => 10,
         }
     }
 
     const fn key_bytes(self) -> usize {
         match self {
             Self::Data(algorithm) => algorithm.key_bytes(),
-            Self::BipCmac128 | Self::BipGmac128 => 16,
-            Self::BipCmac256 | Self::BipGmac256 => 32,
+            Self::Bip(algorithm) => algorithm.key_bytes(),
         }
     }
 }
