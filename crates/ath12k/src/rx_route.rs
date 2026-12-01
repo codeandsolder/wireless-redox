@@ -58,8 +58,9 @@ pub enum Event {
     Reo(ReoDestination),
     Wbm(WbmRelease),
     Link {
-        parent: ReoDestination,
         packet: crate::rx_link::Entry,
+        mpdu: Mpdu,
+        reason: PushReason,
     },
 }
 
@@ -78,7 +79,7 @@ impl Event {
         match self {
             Self::Reo(entry) => entry.mpdu(),
             Self::Wbm(entry) => entry.mpdu(),
-            Self::Link { parent, .. } => parent.mpdu(),
+            Self::Link { mpdu, .. } => mpdu,
         }
     }
 
@@ -87,7 +88,7 @@ impl Event {
         match self {
             Self::Reo(entry) => entry.reason(),
             Self::Wbm(entry) => entry.reason(),
-            Self::Link { parent, .. } => parent.reason(),
+            Self::Link { reason, .. } => reason,
         }
     }
 
@@ -244,8 +245,9 @@ impl<'a> Group<'a> {
     pub(crate) fn link_packet(
         &self,
         origin: Origin,
-        parent: ReoDestination,
         packet: crate::rx_link::Entry,
+        mpdu: Mpdu,
+        reason: PushReason,
     ) -> Result<Resolved, Error> {
         let current = self.source_origin(origin.boot, parent)?;
         if current != origin {
@@ -261,7 +263,11 @@ impl<'a> Group<'a> {
         Ok(Resolved {
             origin,
             cookie,
-            event: Event::Link { parent, packet },
+            event: Event::Link {
+                packet,
+                mpdu: parent.mpdu(),
+                reason: parent.reason(),
+            },
         })
     }
 

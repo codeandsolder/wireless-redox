@@ -700,6 +700,14 @@ impl<'a> Chain<'a> {
         self.held[..self.count].iter().flatten()
     }
 
+    fn packets(&self) -> impl Iterator<Item = (&Claim, Entry)> {
+        self.links().flat_map(|held| {
+            held.descriptor
+                .entries()
+                .map(|packet| (&held.claim, packet))
+        })
+    }
+
     /// # Errors
     /// Requires the complete chain, with no pending link.
     pub fn packet_count(&self) -> Result<usize, ChainError> {
@@ -717,9 +725,15 @@ impl<'a> Chain<'a> {
     pub fn disposition(&self) -> Result<Disposition, ChainError> {
         let count = self.packet_count()?;
         let first = self.links().next().ok_or(ChainError::NotReady)?;
-        let fragmented = first.claim.entry.mpdu().flags() & (1 << 8) != 0;
         Ok(
-            if fragmented && count == 1 && first.claim.producer == first.claim.origin.boot {
+            if count == 1
+                && self.count == 1
+                && first
+                    .descriptor
+                    .entries()
+                    .next()
+                    .is_some_and(|packet| fragment_eligible(first, packet))
+            {
                 Disposition::Fragment
             } else {
                 Disposition::Drop
@@ -752,15 +766,7 @@ impl<'a> Chain<'a> {
         if output.iter().any(Option::is_some) {
             return Err(ChainError::PacketStorage);
         }
-        for (index, (claim, packet)) in self
-            .links()
-            .flat_map(|held| {
-                held.descriptor
-                    .entries()
-                    .map(|packet| (&held.claim, packet))
-            })
-            .enumerate()
-        {
+        for (index, (claim, packet)) in self.packets().enumerate() {
             let resolved = group
                 .link_packet(claim.origin, claim.entry, packet)
                 .map_err(ChainError::Route)?;
@@ -772,11 +778,7 @@ impl<'a> Chain<'a> {
             return Err(ChainError::DuplicatePacket);
         }
         self.phase = Phase::Draining;
-        for (slot, (claim, packet)) in output.iter_mut().zip(self.links().flat_map(|held| {
-            held.descriptor
-                .entries()
-                .map(|packet| (&held.claim, packet))
-        })) {
+        for (slot, (claim, packet)) in output.iter_mut().zip(self.packets()) {
             let resolved = group
                 .link_packet(claim.origin, claim.entry, packet)
                 .map_err(ChainError::Route)?;
@@ -789,9 +791,34 @@ impl<'a> Chain<'a> {
         Ok(count)
     }
 
+    /// Transfer the single local fragment's link for subsequent
+    /// reassembly/reinjection. The caller must retain this token or return
+    /// it to idle, including on fragment timeout and replacement.
+    ///
+    /// # Errors
+    /// Requires a drained, single-link, single-buffer local fragment.
+    pub fn take_fragment(&mut self) -> Result<FragmentLink, ChainError> {
+        if self.phase != Phase::Drained || self.count != 1 {
+            return Err(ChainError::NotReady);
+        }
+        let held = self.held[0].as_ref().ok_or(ChainError::NotReady)?;
+        let packet = held
+            .descriptor
+            .entries()
+            .next()
+            .ok_or(ChainError::NotReady)?;
+        if !fragment_eligible(held, packet) {
+            return Err(ChainError::NotReady);
+        }
+        let held = self.held[0].take().ok_or(ChainError::NotReady)?;
+        Ok(FragmentLink {
+            claim: held.claim,
+            extension: packet.extension,
+        })
+    }
+
     /// Take one link claim after every child has been transferred.
-    /// The caller can return it to idle or retain the first fragment's
-    /// claim for reinjection. Do not issue hardware ReleaseList after
+    /// Use the separate fragment transfer when retaining a link for reinjection. Do not issue hardware `ReleaseList` after
     /// this software transfer, since the packet slots are now free.
     ///
     /// # Errors
@@ -806,5 +833,43 @@ impl<'a> Chain<'a> {
             .and_then(Option::take)
             .ok_or(ChainError::NotReady)?;
         Ok(held.claim.return_request(Action::Idle))
+    }
+}
+
+fn fragment_eligible(held: &Held, packet: Entry) -> bool {
+    held.descriptor.count() == 1
+        && held.claim.entry.mpdu().flags() & (1 << 8) != 0
+        && held.claim.producer == held.claim.origin.boot
+        && !packet.msdu.continuation()
+        && !packet.msdu.drop_requested()
+}
+
+/// A retained single local fragment link, with the original REO
+/// destination selector and extension metadata for reinjection.
+#[derive(Debug)]
+#[must_use = "retain fragment link ownership or return it to WBM"]
+pub struct FragmentLink {
+    claim: Claim,
+    extension: u32,
+}
+
+impl FragmentLink {
+    #[must_use = "retain the original REO exception metadata"]
+    pub const fn event(&self) -> ReoDestination {
+        self.claim.event()
+    }
+
+    #[must_use = "retain the original link and boot identity"]
+    pub const fn origin(&self) -> Origin {
+        self.claim.origin()
+    }
+
+    #[must_use = "retain original MSDU extension metadata"]
+    pub const fn extension(&self) -> u32 {
+        self.extension
+    }
+
+    pub const fn return_idle(self) -> ReturnRequest {
+        self.claim.return_request(Action::Idle)
     }
 }
