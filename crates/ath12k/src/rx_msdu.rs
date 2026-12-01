@@ -91,6 +91,7 @@ fn acceptable(event: Event) -> bool {
     }
     match event {
         Event::Reo(entry) => entry.reason() == PushReason::Routing,
+        Event::Link { .. } => false, // exception fragments follow their own reassembly path
         Event::Wbm(entry) => {
             matches!(entry.reason(),PushReason::Error(code) if entry.source().known_code(code))
                 && !entry.internal_error()

@@ -259,12 +259,19 @@ impl Descriptor {
 #[derive(Debug)]
 pub struct Arrival {
     origin: Origin,
+    producer: BootIdentity,
     entry: ReoDestination,
+    address: BufferAddress,
 }
 
 impl Arrival {
-    pub(crate) const fn new(origin: Origin, entry: ReoDestination) -> Self {
-        Self { origin, entry }
+    pub(crate) const fn new(origin: Origin, producer: BootIdentity, entry: ReoDestination) -> Self {
+        Self {
+            origin,
+            producer,
+            entry,
+            address: entry.buffer(),
+        }
     }
 
     #[must_use = "select the origin bank, not the polling device"]
@@ -288,6 +295,7 @@ pub struct Claim {
     address: BufferAddress,
     serial: NonZeroU64,
     entry: ReoDestination,
+    producer: BootIdentity,
 }
 
 impl Claim {
@@ -416,7 +424,7 @@ impl<'a> Pool<'a> {
         if arrival.origin.boot != self.boot {
             return Err(Error::WrongOrigin);
         }
-        let address = arrival.entry.buffer();
+        let address = arrival.address;
         if address.manager != self.manager
             || arrival.origin.device.checked_add(1) != Some(self.manager)
         {
@@ -450,6 +458,7 @@ impl<'a> Pool<'a> {
             address,
             serial,
             entry: arrival.entry,
+            producer: arrival.producer,
         })
     }
 
@@ -528,5 +537,339 @@ impl<'a> Pool<'a> {
             posted: ring.publish(),
             stop,
         })
+    }
+}
+
+/// Snapshot of a claimed coherent link. Keep every link host-owned
+/// throughout traversal, so a circular next pointer cannot be reclaimed.
+#[derive(Debug)]
+pub struct Held {
+    claim: Claim,
+    descriptor: Descriptor,
+}
+
+#[derive(Debug)]
+enum Pending {
+    Arrival(Arrival),
+    Read(Claim),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Reading,
+    Ready,
+    Draining,
+    Drained,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChainError {
+    EmptyStorage,
+    OccupiedStorage,
+    StorageFull,
+    InvalidReason,
+    NotReady,
+    PacketStorage,
+    DuplicatePacket,
+    Link(Error),
+    Route(crate::rx_route::Error),
+    Packet(crate::rx_owner::Error),
+}
+
+#[derive(Debug)]
+pub enum StepError<E> {
+    Chain(ChainError),
+    Read(E),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Disposition {
+    Drop,
+    Fragment,
+}
+
+/// Bounded, caller-allocated traversal state for one REO exception.
+/// A malformed chain or failed read keeps acquired links host-owned.
+/// Do not abandon those claims and resume DMA; recover or quiesce.
+#[derive(Debug)]
+pub struct Chain<'a> {
+    held: &'a mut [Option<Held>],
+    pending: Option<Pending>,
+    count: usize,
+    phase: Phase,
+}
+
+impl<'a> Chain<'a> {
+    /// # Errors
+    /// Requires vacant, nonempty storage and a REO error/routing reason.
+    /// On error the caller still owns the original unclaimed arrival.
+    pub fn new(
+        held: &'a mut [Option<Held>],
+        arrival: Arrival,
+    ) -> Result<Self, (ChainError, Arrival)> {
+        if held.is_empty() {
+            return Err((ChainError::EmptyStorage, arrival));
+        }
+        if held.iter().any(Option::is_some) {
+            return Err((ChainError::OccupiedStorage, arrival));
+        }
+        if !matches!(
+            arrival.entry.reason(),
+            rx_wire::PushReason::Error(_) | rx_wire::PushReason::Routing
+        ) {
+            return Err((ChainError::InvalidReason, arrival));
+        }
+        Ok(Self {
+            held,
+            pending: Some(Pending::Arrival(arrival)),
+            count: 0,
+            phase: Phase::Reading,
+        })
+    }
+
+    /// # Errors
+    /// Returns the next bank/address while traversing. Other phases have
+    /// no pending descriptor.
+    pub const fn pending_address(&self) -> Result<BufferAddress, ChainError> {
+        match &self.pending {
+            Some(Pending::Arrival(arrival)) => Ok(arrival.address),
+            Some(Pending::Read(claim)) => Ok(claim.address()),
+            None => Err(ChainError::NotReady),
+        }
+    }
+
+    /// Acquire exactly one link and read its coherent bytes through the
+    /// adapter only after bank, boot, address and ownership validation.
+    /// Returns true when the terminal next pointer is null.
+    ///
+    /// # Errors
+    /// Wrong bank, cycle, exhausted storage or read failure preserve all
+    /// already acquired claims and the pending input for recovery/retry.
+    pub fn advance<E>(
+        &mut self,
+        pool: &mut Pool<'_>,
+        read: impl FnOnce(&Claim) -> Result<Descriptor, E>,
+    ) -> Result<bool, StepError<E>> {
+        if self.phase != Phase::Reading {
+            return Err(StepError::Chain(ChainError::NotReady));
+        }
+        let slot = self
+            .held
+            .get_mut(self.count)
+            .ok_or(StepError::Chain(ChainError::StorageFull))?;
+        let pending = self
+            .pending
+            .take()
+            .ok_or(StepError::Chain(ChainError::NotReady))?;
+        let claim = match pending {
+            Pending::Read(claim) => claim,
+            Pending::Arrival(arrival) => match pool.claim(arrival) {
+                Ok(claim) => claim,
+                Err(error) => {
+                    self.pending = Some(Pending::Arrival(error.arrival));
+                    return Err(StepError::Chain(ChainError::Link(error.reason)));
+                }
+            },
+        };
+        let descriptor = match read(&claim) {
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                self.pending = Some(Pending::Read(claim));
+                return Err(StepError::Read(error));
+            }
+        };
+        self.pending = descriptor.next().map(|address| {
+            Pending::Arrival(Arrival {
+                origin: claim.origin,
+                producer: claim.producer,
+                entry: claim.entry,
+                address,
+            })
+        });
+        *slot = Some(Held { claim, descriptor });
+        self.count += 1;
+        if self.pending.is_none() {
+            self.phase = Phase::Ready;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn links(&self) -> impl Iterator<Item = &Held> {
+        self.held[..self.count].iter().flatten()
+    }
+
+    fn packets(&self) -> impl Iterator<Item = (&Claim, Entry)> {
+        self.links().flat_map(|held| {
+            held.descriptor
+                .entries()
+                .map(|packet| (&held.claim, packet))
+        })
+    }
+
+    /// # Errors
+    /// Requires the complete chain, with no pending link.
+    pub fn packet_count(&self) -> Result<usize, ChainError> {
+        if self.phase != Phase::Ready {
+            return Err(ChainError::NotReady);
+        }
+        Ok(self.links().map(|held| held.descriptor.count()).sum())
+    }
+
+    /// The reference driver only reassembles local, single-buffer
+    /// fragmented MPDUs. Other exception packets are reclaimed/dropped.
+    ///
+    /// # Errors
+    /// Requires the complete chain before classifying it.
+    pub fn disposition(&self) -> Result<Disposition, ChainError> {
+        let count = self.packet_count()?;
+        let first = self.links().next().ok_or(ChainError::NotReady)?;
+        Ok(
+            if count == 1
+                && self.count == 1
+                && first
+                    .descriptor
+                    .entries()
+                    .next()
+                    .is_some_and(|packet| fragment_eligible(first, packet))
+            {
+                Disposition::Fragment
+            } else {
+                Disposition::Drop
+            },
+        )
+    }
+
+    /// Preflight every child address, cookie, origin and manager before
+    /// changing any packet owner. Caller scratch is used to sort cookies
+    /// for duplicate detection without allocation or quadratic scanning.
+    /// Output preserves original link/entry order. No parent converted
+    /// virtual address is used for any child.
+    ///
+    /// # Errors
+    /// Invalid geometry, duplicate cookies, stale or mismatched owners
+    /// leave all owners untouched. An unexpected transfer error preserves
+    /// already acquired output and blocks further draining or release;
+    /// the device must be recovered. The caller must not refill while
+    /// this exclusive pool transaction is in progress.
+    pub fn claim_packets<T>(
+        &mut self,
+        group: &crate::rx_route::Group<'_>,
+        pool: &mut crate::rx_owner::Pool<'_, T>,
+        cookies: &mut [u32],
+        output: &mut [Option<crate::rx_owner::Reaped<T>>],
+    ) -> Result<usize, ChainError> {
+        let count = self.packet_count()?;
+        let cookies = cookies.get_mut(..count).ok_or(ChainError::PacketStorage)?;
+        let output = output.get_mut(..count).ok_or(ChainError::PacketStorage)?;
+        if output.iter().any(Option::is_some) {
+            return Err(ChainError::PacketStorage);
+        }
+        for (index, (claim, packet)) in self.packets().enumerate() {
+            let resolved = group
+                .link_packet(claim.origin, claim.entry, packet)
+                .map_err(ChainError::Route)?;
+            pool.check_claim(&resolved).map_err(ChainError::Packet)?;
+            cookies[index] = resolved.cookie().raw();
+        }
+        cookies.sort_unstable();
+        if cookies.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(ChainError::DuplicatePacket);
+        }
+        self.phase = Phase::Draining;
+        for (slot, (claim, packet)) in output.iter_mut().zip(self.packets()) {
+            let resolved = group
+                .link_packet(claim.origin, claim.entry, packet)
+                .map_err(ChainError::Route)?;
+            *slot = Some(
+                pool.claim(resolved)
+                    .map_err(|error| ChainError::Packet(error.reason))?,
+            );
+        }
+        self.phase = Phase::Drained;
+        Ok(count)
+    }
+
+    /// Transfer the single local fragment's link for subsequent
+    /// reassembly/reinjection. The caller must retain this token or return
+    /// it to idle, including on fragment timeout and replacement.
+    ///
+    /// # Errors
+    /// Requires a drained, single-link, single-buffer local fragment.
+    pub fn take_fragment(&mut self) -> Result<FragmentLink, ChainError> {
+        if self.phase != Phase::Drained || self.count != 1 {
+            return Err(ChainError::NotReady);
+        }
+        let held = self.held[0].as_ref().ok_or(ChainError::NotReady)?;
+        let packet = held
+            .descriptor
+            .entries()
+            .next()
+            .ok_or(ChainError::NotReady)?;
+        if !fragment_eligible(held, packet) {
+            return Err(ChainError::NotReady);
+        }
+        let held = self.held[0].take().ok_or(ChainError::NotReady)?;
+        Ok(FragmentLink {
+            claim: held.claim,
+            extension: packet.extension,
+        })
+    }
+
+    /// Take one link claim after every child has been transferred.
+    /// Use the separate fragment transfer when retaining a link for reinjection. Do not issue hardware `ReleaseList` after
+    /// this software transfer, since the packet slots are now free.
+    ///
+    /// # Errors
+    /// Rejects incomplete, faulted or already taken links.
+    pub fn take_idle(&mut self, index: usize) -> Result<ReturnRequest, ChainError> {
+        if self.phase != Phase::Drained {
+            return Err(ChainError::NotReady);
+        }
+        let held = self
+            .held
+            .get_mut(index)
+            .and_then(Option::take)
+            .ok_or(ChainError::NotReady)?;
+        Ok(held.claim.return_request(Action::Idle))
+    }
+}
+
+fn fragment_eligible(held: &Held, packet: Entry) -> bool {
+    held.descriptor.count() == 1
+        && held.claim.entry.mpdu().flags() & (1 << 8) != 0
+        && held.claim.producer == held.claim.origin.boot
+        && !packet.msdu.continuation()
+        && !packet.msdu.drop_requested()
+}
+
+/// A retained single local fragment link, with the original REO
+/// destination selector and extension metadata for reinjection.
+#[derive(Debug)]
+#[must_use = "retain fragment link ownership or return it to WBM"]
+pub struct FragmentLink {
+    claim: Claim,
+    extension: u32,
+}
+
+impl FragmentLink {
+    #[must_use = "retain the original REO exception metadata"]
+    pub const fn event(&self) -> ReoDestination {
+        self.claim.event()
+    }
+
+    #[must_use = "retain the original link and boot identity"]
+    pub const fn origin(&self) -> Origin {
+        self.claim.origin()
+    }
+
+    #[must_use = "retain original MSDU extension metadata"]
+    pub const fn extension(&self) -> u32 {
+        self.extension
+    }
+
+    pub const fn return_idle(self) -> ReturnRequest {
+        self.claim.return_request(Action::Idle)
     }
 }

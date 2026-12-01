@@ -57,6 +57,11 @@ pub struct Origin {
 pub enum Event {
     Reo(ReoDestination),
     Wbm(WbmRelease),
+    Link {
+        packet: crate::rx_link::Entry,
+        mpdu: Mpdu,
+        reason: PushReason,
+    },
 }
 
 impl Event {
@@ -65,6 +70,7 @@ impl Event {
         match self {
             Self::Reo(entry) => entry.msdu(),
             Self::Wbm(entry) => entry.msdu(),
+            Self::Link { packet, .. } => packet.msdu,
         }
     }
 
@@ -73,6 +79,7 @@ impl Event {
         match self {
             Self::Reo(entry) => entry.mpdu(),
             Self::Wbm(entry) => entry.mpdu(),
+            Self::Link { mpdu, .. } => mpdu,
         }
     }
 
@@ -81,6 +88,7 @@ impl Event {
         match self {
             Self::Reo(entry) => entry.reason(),
             Self::Wbm(entry) => entry.reason(),
+            Self::Link { reason, .. } => reason,
         }
     }
 
@@ -89,6 +97,7 @@ impl Event {
         match self {
             Self::Reo(entry) => PhysicalAddress::Full(entry.buffer().address),
             Self::Wbm(entry) => entry.physical(),
+            Self::Link { packet, .. } => PhysicalAddress::Full(packet.buffer.address),
         }
     }
 }
@@ -230,7 +239,35 @@ impl<'a> Group<'a> {
             return Err(Error::LinkDescriptor);
         }
         let origin = self.source_origin(ring_boot, entry)?;
-        Ok(crate::rx_link::Arrival::new(origin, entry))
+        Ok(crate::rx_link::Arrival::new(origin, ring_boot, entry))
+    }
+
+    pub(crate) fn link_packet(
+        &self,
+        origin: Origin,
+        parent: ReoDestination,
+        packet: crate::rx_link::Entry,
+    ) -> Result<Resolved, Error> {
+        let current = self.source_origin(origin.boot, parent)?;
+        if current != origin {
+            return Err(Error::WrongOrigin);
+        }
+        let cookie = packet.buffer.cookie;
+        let device = self.device(cookie)?;
+        if device.id != origin.device {
+            return Err(Error::WrongOrigin);
+        }
+        // A parent link address/converted VA is not a child packet address.
+        device.directory.resolve_pair(cookie, None)?;
+        Ok(Resolved {
+            origin,
+            cookie,
+            event: Event::Link {
+                packet,
+                mpdu: parent.mpdu(),
+                reason: parent.reason(),
+            },
+        })
     }
 
     /// # Errors

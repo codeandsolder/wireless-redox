@@ -330,6 +330,33 @@ impl<'a, T> Pool<'a, T> {
         })
     }
 
+    fn check_manager(&self, completion: &Resolved) -> Result<(), Error> {
+        let valid = match completion.event() {
+            Event::Wbm(entry) => entry.manager() == self.managers.release(),
+            Event::Link { packet, .. } => {
+                let manager = packet.buffer.manager;
+                manager == self.managers.refill()
+                    || manager == self.managers.release()
+                    || completion.origin().device.checked_add(1) == Some(manager) && manager <= 3
+            }
+            Event::Reo(_) => true,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(Error::WrongManager)
+        }
+    }
+
+    pub(crate) fn check_claim(&self, completion: &Resolved) -> Result<(), Error> {
+        self.check_manager(completion)?;
+        self.slots
+            .check_published(completion.origin().boot, completion.cookie(), |buffer| {
+                completion.event().physical().matches(buffer.window)
+            })?;
+        Ok(())
+    }
+
     /// Transfer the posted page only after its originating directory and
     /// physical address agree with the live descriptor owner.
     ///
@@ -340,11 +367,8 @@ impl<'a, T> Pool<'a, T> {
     pub fn claim(&mut self, completion: Resolved) -> Result<Reaped<T>, ClaimError> {
         let origin = completion.origin();
         let event = completion.event();
-        if matches!(event,Event::Wbm(entry) if entry.manager()!=self.managers.release()) {
-            return Err(ClaimError {
-                reason: Error::WrongManager,
-                completion,
-            });
+        if let Err(reason) = self.check_manager(&completion) {
+            return Err(ClaimError { reason, completion });
         }
         let (identity, buffer) = self
             .slots

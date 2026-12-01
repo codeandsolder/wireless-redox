@@ -295,14 +295,12 @@ impl<'a, T> Pool<'a, T> {
         }
     }
 
-    /// Transfer a published owner after the protocol-specific terminal evidence
-    /// has been checked by the RX or TX adapter.
-    pub(crate) fn claim_published(
-        &mut self,
+    pub(crate) fn check_published(
+        &self,
         boot: BootIdentity,
         cookie: Cookie,
         eligible: impl FnOnce(&T) -> bool,
-    ) -> Result<(Identity, T), Error> {
+    ) -> Result<usize, Error> {
         if boot != self.boot {
             return Err(Error::WrongBoot);
         }
@@ -313,6 +311,18 @@ impl<'a, T> Pool<'a, T> {
         if !eligible(owner) {
             return Err(Error::OwnerUnavailable);
         }
+        Ok(index)
+    }
+
+    /// Transfer a published owner after the protocol-specific terminal evidence
+    /// has been checked by the RX or TX adapter.
+    pub(crate) fn claim_published(
+        &mut self,
+        boot: BootIdentity,
+        cookie: Cookie,
+        eligible: impl FnOnce(&T) -> bool,
+    ) -> Result<(Identity, T), Error> {
+        let index = self.check_published(boot, cookie, eligible)?;
         let state = replace(&mut self.slots[index].state, State::Free { next: None });
         if let State::Published { serial, owner } = state {
             self.append_free(index);
