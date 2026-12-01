@@ -17,6 +17,7 @@ pub mod rx_link;
 pub mod rx_msdu;
 pub mod rx_owner;
 pub mod rx_poll;
+pub mod rx_reinject;
 pub mod rx_route;
 pub mod rx_wire;
 pub mod srng;

@@ -13,28 +13,59 @@ use crate::{
     cookie::Cookie,
     cookie_pool::{self, Identity, Layout, Pool as CookiePool},
     release_layout::RxManagers,
+    reo, rx_link, rx_reinject,
     rx_route::{Event, Origin, Resolved},
     rx_wire::{self, REFILL_BYTES, Window},
     srng::{self, Slot, Source, SourceIo},
     transport::BootIdentity,
 };
 
+/// The mapping kind determines the real kernel DMA synchronization
+/// and unmap operation. RXDMA uses persistent page-pool mappings;
+/// reinjection owns a separate bidirectional streaming mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mapping {
+    Refill(Window),
+    Reinjected(rx_reinject::Window),
+}
+
+impl Mapping {
+    #[must_use = "compare against the returned physical DMA address"]
+    pub const fn address(self) -> u64 {
+        match self {
+            Self::Refill(window) => window.address(),
+            Self::Reinjected(window) => window.address(),
+        }
+    }
+
+    #[must_use = "synchronize only the originally mapped DMA extent"]
+    pub const fn mapped_bytes(self) -> u32 {
+        match self {
+            Self::Refill(_) => rx_wire::RX_DMA_BYTES as u32,
+            Self::Reinjected(window) => window.mapped_bytes(),
+        }
+    }
+}
+
 /// An unpublished page-backed owner prepared for the RXDMA data window.
 /// Kernel-side preparation includes the appropriate DMA sync for device.
 #[derive(Debug)]
 pub struct Buffer<T> {
-    window: Window,
+    mapping: Mapping,
     owner: T,
 }
 
 impl<T> Buffer<T> {
     pub const fn new(window: Window, owner: T) -> Self {
-        Self { window, owner }
+        Self {
+            mapping: Mapping::Refill(window),
+            owner,
+        }
     }
 
     #[must_use = "use the checked DMA window for posting"]
-    pub const fn window(&self) -> Window {
-        self.window
+    pub const fn mapping(&self) -> Mapping {
+        self.mapping
     }
 
     #[must_use = "recover a never-published or quiesced page owner"]
@@ -54,6 +85,9 @@ pub enum Error {
     RingBusy,
     MissingBuffer,
     WrongManager,
+    WrongMapping,
+    Reinjection(rx_reinject::Error),
+    Link(rx_link::Error),
 }
 
 impl From<cookie_pool::Error> for Error {
@@ -114,6 +148,11 @@ impl<T> Reaped<T> {
         self.event
     }
 
+    #[must_use = "distinguish page-pool refill debt from streaming reinjection"]
+    pub const fn mapping(&self) -> Mapping {
+        self.buffer.mapping
+    }
+
     /// Sync the full mapped data window, never skb metadata, before handing
     /// ownership to the CPU packet path. The adapter implements the correct
     /// page-pool or streaming DMA synchronization.
@@ -123,9 +162,9 @@ impl<T> Reaped<T> {
     /// without exposing it through the CPU access type.
     pub fn sync<E>(
         mut self,
-        synchronize: impl FnOnce(&mut T, Window) -> Result<(), E>,
+        synchronize: impl FnOnce(&mut T, Mapping) -> Result<(), E>,
     ) -> Result<CpuBuffer<T>, SyncError<T, E>> {
-        if let Err(reason) = synchronize(&mut self.buffer.owner, self.buffer.window) {
+        if let Err(reason) = synchronize(&mut self.buffer.owner, self.buffer.mapping) {
             return Err(SyncError {
                 reason,
                 reaped: self,
@@ -173,8 +212,8 @@ impl<T> CpuBuffer<T> {
     }
 
     #[must_use = "bound payload reads to the synchronized window"]
-    pub const fn window(&self) -> Window {
-        self.buffer.window
+    pub const fn mapping(&self) -> Mapping {
+        self.buffer.mapping
     }
 
     #[must_use = "access the synchronized buffer"]
@@ -227,7 +266,10 @@ impl<'a, T> Pool<'a, T> {
         write: impl FnOnce(&[u8; REFILL_BYTES]) -> Result<(), E>,
     ) -> Result<(), Stop<E>> {
         let buffer = entry.take().ok_or(Stop::Failure(Error::MissingBuffer))?;
-        let window = buffer.window;
+        let Mapping::Refill(window) = buffer.mapping else {
+            *entry = Some(buffer);
+            return Err(Stop::Failure(Error::WrongMapping));
+        };
         let reservation = match self.slots.reserve(buffer) {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -330,6 +372,117 @@ impl<'a, T> Pool<'a, T> {
         })
     }
 
+    /// Reinject one reassembled frame using its retained coherent link.
+    /// The caller holds the originating link and packet pools, live queue
+    /// and source ring exclusively (including the queue's lookup binding).
+    /// The writer replaces the 96-byte packet-entry area and stages the
+    /// entrance descriptor; it must not publish the doorbell itself.
+    ///
+    /// # Errors
+    /// A failed write, full ring or exhausted cookie pool retains both
+    /// owners in the request. Queue replacement, wrong origin, wrong
+    /// geometry and invalid ring progress reject publication.
+    pub fn reinject<B: SourceIo, Q, E>(
+        &mut self,
+        links: &mut rx_link::Pool<'_>,
+        queue: &reo::Queue<Q>,
+        ring: &mut Source<B>,
+        pending: &mut Option<rx_reinject::Request<T>>,
+        write: impl FnOnce(&mut B, Slot, &rx_reinject::Wire) -> Result<(), E>,
+    ) -> Result<RefillReport<E>, Error> {
+        if ring.geometry().stride_words() != 8 {
+            return Err(Error::InvalidRing);
+        }
+        if ring.staged() != 0 {
+            return Err(Error::RingBusy);
+        }
+        let request = pending.as_mut().ok_or(Error::MissingBuffer)?;
+        request.check_queue(queue).map_err(Error::Reinjection)?;
+        if request.link.origin().boot != self.slots.boot() {
+            return Err(Error::Pool(cookie_pool::Error::WrongBoot));
+        }
+        let link_index = links.check_fragment(&request.link).map_err(Error::Link)?;
+        ring.refresh()?;
+        ring.reclaim_consumed();
+        if ring.free() == 0 {
+            return Ok(RefillReport {
+                posted: 0,
+                stop: Some(Stop::RingFull),
+            });
+        }
+        if self.slots.free() == 0 {
+            return Ok(RefillReport {
+                posted: 0,
+                stop: Some(Stop::Exhausted),
+            });
+        }
+        self.slots.preflight(1)?;
+        match ring.stage(|io, slot| self.stage_reinject(request, |wire| write(io, slot, wire))) {
+            Ok(true) => {
+                links.publish_fragment(link_index);
+                *pending = None;
+                Ok(RefillReport {
+                    posted: ring.publish(),
+                    stop: None,
+                })
+            }
+            Ok(false) => Ok(RefillReport {
+                posted: 0,
+                stop: Some(Stop::RingFull),
+            }),
+            Err(error) => Ok(RefillReport {
+                posted: 0,
+                stop: Some(error),
+            }),
+        }
+    }
+
+    fn stage_reinject<E>(
+        &mut self,
+        request: &mut rx_reinject::Request<T>,
+        write: impl FnOnce(&rx_reinject::Wire) -> Result<(), E>,
+    ) -> Result<(), Stop<E>> {
+        let owner = request
+            .owner
+            .take()
+            .ok_or(Stop::Failure(Error::MissingBuffer))?;
+        let buffer = Buffer {
+            mapping: Mapping::Reinjected(request.window),
+            owner,
+        };
+        let reservation = match self.slots.reserve(buffer) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                request.owner = Some(error.owner.into_owner());
+                return Err(Stop::Failure(error.reason.into()));
+            }
+        };
+        let identity = reservation.identity();
+        let result = request
+            .encode(identity.cookie, self.managers.release())
+            .map_err(|error| Stop::Failure(Error::Reinjection(error)))
+            .and_then(|wire| write(&wire).map_err(Stop::Write));
+        if let Err(error) = result {
+            request.owner = Some(
+                self.slots
+                    .retract(identity)
+                    .map_err(|reason| Stop::Failure(reason.into()))?
+                    .into_owner(),
+            );
+            return Err(error);
+        }
+        if let Err(error) = self.slots.publish(reservation) {
+            request.owner = Some(
+                self.slots
+                    .retract(identity)
+                    .map_err(|reason| Stop::Failure(reason.into()))?
+                    .into_owner(),
+            );
+            return Err(Stop::Failure(error.reason.into()));
+        }
+        Ok(())
+    }
+
     fn check_manager(&self, completion: &Resolved) -> Result<(), Error> {
         let valid = match completion.event() {
             Event::Wbm(entry) => entry.manager() == self.managers.release(),
@@ -352,7 +505,10 @@ impl<'a, T> Pool<'a, T> {
         self.check_manager(completion)?;
         self.slots
             .check_published(completion.origin().boot, completion.cookie(), |buffer| {
-                completion.event().physical().matches(buffer.window)
+                completion
+                    .event()
+                    .physical()
+                    .matches(buffer.mapping.address())
             })?;
         Ok(())
     }
@@ -373,7 +529,7 @@ impl<'a, T> Pool<'a, T> {
         let (identity, buffer) = self
             .slots
             .claim_published(origin.boot, completion.cookie(), |buffer| {
-                event.physical().matches(buffer.window)
+                event.physical().matches(buffer.mapping.address())
             })
             .map_err(|reason| ClaimError {
                 reason: reason.into(),

@@ -462,15 +462,27 @@ impl<'a> Pool<'a> {
         })
     }
 
-    fn validate(&self, request: &ReturnRequest) -> Result<usize, Error> {
-        if request.claim.origin.boot != self.boot {
+    fn check_claim(&self, claim: &Claim) -> Result<usize, Error> {
+        if claim.origin.boot != self.boot {
             return Err(Error::WrongOrigin);
         }
-        let index = usize::from(self.bank.resolve(request.claim.address)?);
-        if self.slots[index] != State::Host(request.claim.serial) {
+        let index = usize::from(self.bank.resolve(claim.address)?);
+        if claim.address.manager != self.manager || self.slots[index] != State::Host(claim.serial) {
             return Err(Error::StaleClaim);
         }
         Ok(index)
+    }
+
+    fn validate(&self, request: &ReturnRequest) -> Result<usize, Error> {
+        self.check_claim(&request.claim)
+    }
+
+    pub(crate) fn check_fragment(&self, link: &FragmentLink) -> Result<usize, Error> {
+        self.check_claim(&link.claim)
+    }
+
+    pub(crate) const fn publish_fragment(&mut self, index: usize) {
+        self.slots[index] = State::Device;
     }
 
     /// Publish independent link returns with one ordered doorbell. The
@@ -854,6 +866,11 @@ pub struct FragmentLink {
 }
 
 impl FragmentLink {
+    #[must_use = "retain the original coherent link address"]
+    pub const fn address(&self) -> BufferAddress {
+        self.claim.address()
+    }
+
     #[must_use = "retain the original REO exception metadata"]
     pub const fn event(&self) -> ReoDestination {
         self.claim.event()

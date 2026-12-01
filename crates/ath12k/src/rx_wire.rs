@@ -67,11 +67,11 @@ pub enum PhysicalAddress {
 
 impl PhysicalAddress {
     #[must_use = "validate returned DMA identity against the published window"]
-    pub const fn matches(self, window: Window) -> bool {
+    pub const fn matches(self, mapped_address: u64) -> bool {
         match self {
-            Self::Full(address) => address == window.address(),
+            Self::Full(address) => address == mapped_address,
             Self::Low(low) => {
-                let [a, b, c, d, ..] = window.address().to_le_bytes();
+                let [a, b, c, d, ..] = mapped_address.to_le_bytes();
                 low == u32::from_le_bytes([a, b, c, d])
             }
         }
