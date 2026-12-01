@@ -205,3 +205,57 @@ Fake-device tests exercise actual descriptor staging, status decoding
 and matching, retries, allocation identity, and delayed/mismatched
 statuses. Ring and REO wire definitions preserve original Clear BSD
 notices; the new ownership logic is GPL-2.0-only.
+
+## Wi-Fi 7 WBM TX terminal release and cookie ownership
+
+The 32-byte completion layout, address-info and cookie fields derive from
+`ath12k/wifi7/hal_desc.h`, `hal.h`, `dp.h`, `dp.c` and `dp_htt.h` in the
+pinned backports archive. Patch 752 supplies the actual terminal-release
+predicate; its SHA-256 at the pinned Wave 7 commit is
+`bbf9d889391abb38317f6ff4194a2ee340c177d5ca9949c9addecbb40400a726`.
+`scripts/wbm-parity.sh` extracts and compiles that C predicate and the
+original cookie generator, then checks all 128 source/status combinations,
+the three original release counter arrays, all 1,048,576 wire cookie
+values and 8,192 deterministic packed completion entries. The descriptor
+comparison uses the original bit masks, not a Linux MMIO/DMA simulation.
+
+TQM releases are terminal for all four-bit reasons, including reserved 15
+(which does not constitute a valid TX status). FW statuses 0–4 and 6 are
+terminal, MEC notification 5 and unknown statuses are not. Other sources
+are not terminal. WBM internal-error indication is exposed and counted
+separately, without silently changing the patched terminal predicate.
+The firmware RSSI field is the high byte, whereas TQM uses the low byte.
+Rate fields are present only when the hardware validity bit is set.
+
+The cookie is 20 bits: 11 PPT index bits and 9 SPT entry bits. The wire
+space is not the allocation limit; the device supplies its actual pool
+geometry. When conversion is disabled or not performed, software resolves
+bits 31:12 of the second buffer address word. The split cookie in the
+completion overlay is retained for diagnostics, not used as a fallback.
+When hardware performed conversion, the returned 64-bit descriptor VA
+must exactly match a registered SPT value. The checked directory models
+the contiguous 512-element allocations populated by the original C
+initialization code. The adapter supplies the sorted, nonoverlapping
+address ranges and descriptor strides it programmed; the Rust core uses
+binary search and arithmetic, never dereferences a returned VA.
+
+The ownership pool implements the terminal and batching semantics of Wave 7
+patches 752, 753, 779, 781 and 782. A reservation owns the original packet,
+DMA mapping, pdev and accounting metadata before publication. FIFO slot
+reuse follows the C free list. Cancellation returns only an unpublished
+owner. Terminal release transfers only a published owner that is still
+eligible under the pool lock. If the pdev has disappeared, ownership stays
+with teardown. Terminal evidence is consumed in place, and consecutive
+pool runs (including holes) can be processed using preallocated outputs
+without nested locks; DMA unmapping, accounting and status delivery belong
+outside the pool lock. Ring-local counters do not require per-entry atomics.
+
+A host serial and boot identity protect software reservations and routing.
+A wire cookie or converted VA contains no allocation serial. Consequently
+a repeated completion for an already reused physical descriptor cannot be
+distinguished solely by the wire value. Hardware must produce exactly one
+terminal release per publication and the device lifecycle must actually
+quiesce and discard old completion producers before pool recreation. A
+matching boot number is not itself a proof of hardware quiescence. Published
+owners are deliberately not implicitly dropped. This core is not yet a
+kernel DMA adapter or a live hardware validation.
