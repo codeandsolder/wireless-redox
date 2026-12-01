@@ -26,17 +26,7 @@ const fn random(state: &mut u64) -> u8 {
     state.to_le_bytes()[0]
 }
 
-fn trace(
-    case: u16,
-    state: &mut u64,
-    input: &mut impl Write,
-    output: &mut impl Write,
-) -> io::Result<()> {
-    let format = case.to_le_bytes()[0] & 1;
-    let ds = (case >> 1) & 3;
-    let cipher_code = [7, 2, 4, 6, 8, 9, 10][usize::from((case >> 3) % 7)];
-    let cipher = rx_compact::cipher(cipher_code).ok_or_else(|| invalid("cipher"))?;
-    let fc = 0x0088 | (ds << 8) | (u16::from(cipher != Cipher::Open) << 14) | ((case & 64) << 9);
+fn header_bytes(fc: u16, ds: u16, state: &mut u64) -> io::Result<([u8; 36], usize)> {
     let mut header = [0u8; 36];
     header[..2].copy_from_slice(&fc.to_le_bytes());
     for (index, address) in header[4..22].as_chunks_mut::<6>().0.iter_mut().enumerate() {
@@ -52,6 +42,21 @@ fn trace(
     }
     let qos_offset = if ds == 3 { 30 } else { 24 };
     header[qos_offset] = 7;
+    Ok((header, qos_offset))
+}
+
+fn trace(
+    case: u16,
+    state: &mut u64,
+    input: &mut impl Write,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let format = case.to_le_bytes()[0] & 1;
+    let ds = (case >> 1) & 3;
+    let cipher_code = [7, 2, 4, 6, 8, 9, 10][usize::from((case >> 3) % 7)];
+    let cipher = rx_compact::cipher(cipher_code).ok_or_else(|| invalid("cipher"))?;
+    let fc = 0x0088 | (ds << 8) | (u16::from(cipher != Cipher::Open) << 14) | ((case & 64) << 9);
+    let (header, qos_offset) = header_bytes(fc, ds, state)?;
     let header_len = FrameControl::from_wire(fc.to_le_bytes()).fixed_header_len();
     let role = if ds == 1 {
         Role::AccessPoint
@@ -71,7 +76,6 @@ fn trace(
         raw.extend_from_slice(&native[..qos_offset]);
     }
     let prefix = match (case >> 7) % 4 {
-        0 => RFC1042,
         1 => BRIDGE_TUNNEL,
         2 => [0xaa, 0xaa, 3, 0, 0, 1],
         _ => RFC1042,
