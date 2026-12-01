@@ -758,3 +758,242 @@ fn reinjection_mapping_extent_and_length_are_checked() -> Result<(), String> {
     );
     Ok(())
 }
+
+fn raw_fragment(number: u8, more: bool, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0; 2048];
+    let frame_len = u16::try_from(26 + payload.len() + 4).map_err(|error| format!("{error:?}"))?;
+    let fc = 0x0088u16 | (u16::from(more) << 10);
+    let sequence = 0x1230 | u16::from(number);
+    let transmitter = [2, 6, 7, 8, 9, 10];
+    bytes[10..12].copy_from_slice(&((7u16 << 3) | (3 << 12)).to_le_bytes());
+    bytes[16..20].copy_from_slice(&u32::from(frame_len).to_le_bytes());
+    bytes[47] = 128;
+    bytes[82..84].copy_from_slice(&123u16.to_le_bytes());
+    bytes[84..88].copy_from_slice(&((0x123u32 << 20) | (1 << 6) | (1 << 3) | 1).to_le_bytes());
+    bytes[96..98].copy_from_slice(&fc.to_le_bytes());
+    bytes[106..112].copy_from_slice(&transmitter);
+    bytes[118..120].copy_from_slice(&sequence.to_le_bytes());
+    let raw = &mut bytes[128..];
+    raw[..2].copy_from_slice(&fc.to_le_bytes());
+    raw[4..10].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
+    raw[10..16].copy_from_slice(&transmitter);
+    raw[16..22].copy_from_slice(&[2, 11, 12, 13, 14, 15]);
+    raw[22..24].copy_from_slice(&sequence.to_le_bytes());
+    raw[24] = 7;
+    raw[26..26 + payload.len()].copy_from_slice(payload);
+    Ok(bytes)
+}
+
+#[test]
+fn raw_exception_owners_reconstruct_and_map_without_cookie_aliasing() -> Result<(), String> {
+    use wireless_ath12k::{
+        release_layout::WAVE7,
+        reo::{Allocation, AllocationId, Peer, Tid},
+        rx_fragment::{Collector, Error, Input, Packet, Session},
+        rx_owner::{Buffer, OwnerSlot, Pool as PacketPool},
+        rx_reinject::QueueMode,
+        rx_wire::Window,
+    };
+    use wireless_mac80211::rx_fragments::{
+        Domain, FRAGMENTS, Progress, Stored,
+        raw::{Cipher, Context},
+    };
+    let producer = boot(1)?;
+    let stride = NonZeroU32::new(64).ok_or("zero stride")?;
+    let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
+    let directory = check(Directory::new(producer, &pages))?;
+    let devices = [Device {
+        id: 0,
+        directory: &directory,
+    }];
+    let mut links = [None; LINKS];
+    links[5] = Some(Link { device: 0, pdev: 0 });
+    let group = check(Group::new(&devices, links))?;
+    let bank = check(Bank::new(2, 0x0020_0000, nz16(2)?))?;
+    let roots = [check(bank.address(0, 1))?, check(bank.address(1, 1))?];
+    let mut states = [State::Vacant; 2];
+    let mut link_pool = check(Pool::new(producer, bank, 1, &mut states))?;
+    let mut packet_slots = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
+    let mut packet_pool = check(PacketPool::new(
+        producer,
+        30,
+        NonZeroU16::MIN,
+        WAVE7.rx(),
+        &mut packet_slots,
+    ))?;
+    let mut ring = Source::new(check(Geometry::new(4, 8))?, Io::default());
+    let mut buffers = [
+        Some(Buffer::new(
+            check(Window::new(0x0080_0000))?,
+            raw_fragment(0, true, b"first")?,
+        )),
+        Some(Buffer::new(
+            check(Window::new(0x0080_1000))?,
+            raw_fragment(1, false, b"last")?,
+        )),
+    ];
+    let mut addresses = Vec::new();
+    assert_eq!(
+        check(packet_pool.refill(&mut ring, &mut buffers, |_, _, bytes| {
+            let word = u64::from_le_bytes(*bytes);
+            addresses.push(BufferAddress {
+                address: word & 0xff_ffff_ffff,
+                cookie: check(Cookie::from_raw(
+                    u32::try_from(word >> 44).map_err(|error| format!("{error:?}"))?,
+                ))?,
+                manager: WAVE7.rx().refill(),
+            });
+            Ok::<(), String>(())
+        }))?
+        .posted,
+        2
+    );
+    let mut inputs = Vec::new();
+    for (root, address) in roots.into_iter().zip(addresses) {
+        let mut held = [None];
+        let mut chain = check(rx_link::Chain::new(
+            &mut held,
+            arrival(&group, producer, root, 5)?,
+        ))?;
+        assert!(check(chain.advance(&mut link_pool, |_| link_descriptor(
+            None,
+            &[address]
+        )))?);
+        let mut cookies = [0];
+        let mut reaped = [None];
+        assert_eq!(
+            chain.claim_packets(&group, &mut packet_pool, &mut cookies, &mut reaped),
+            Ok(1)
+        );
+        let link = check(chain.take_fragment())?;
+        let buffer = check(
+            reaped[0]
+                .take()
+                .ok_or("missing packet")?
+                .sync(|_, _| Ok::<(), ()>(())),
+        )?;
+        assert_eq!(link.packet_identity(), buffer.identity());
+        inputs.push(Input { link, buffer });
+    }
+    let second = inputs.pop().ok_or("second input")?;
+    let first = inputs.pop().ok_or("first input")?;
+    let session = Session {
+        context: Context {
+            domain: Domain {
+                peer: NonZeroU64::MIN,
+                link: 5,
+            },
+            cipher: Cipher::Open,
+            key: None,
+        },
+        peer_id: 123,
+        transmitter: [2, 6, 7, 8, 9, 10],
+        allocation: check(Allocation::new(
+            AllocationId {
+                boot: producer,
+                serial: NonZeroU64::MIN,
+            },
+            0x0100_0000,
+            128,
+            Peer::Link(123),
+            Tid::new(7).ok_or("tid")?,
+        ))?,
+    };
+    let mut slots: [Option<Stored<Packet<Vec<u8>>>>; FRAGMENTS] = std::array::from_fn(|_| None);
+    let mut collector = check(Collector::new(&mut slots, 4096, nz64(10)?))?;
+    // Deliberately swap the coherent link with the other allocation.
+    let mut swapped = Some(Input {
+        link: first.link,
+        buffer: second.buffer,
+    });
+    assert_eq!(
+        collector
+            .admit(0, session, &mut swapped, Vec::as_slice)
+            .err(),
+        Some(Error::WrongOwner)
+    );
+    let swapped = swapped.take().ok_or("lost rejected owners")?;
+    let mut first = Some(Input {
+        link: swapped.link,
+        buffer: first.buffer,
+    });
+    let mut second = Some(Input {
+        link: second.link,
+        buffer: swapped.buffer,
+    });
+    let result = check(collector.admit(1, session, &mut second, Vec::as_slice))?;
+    assert!(second.is_none());
+    assert_eq!(result.progress, Progress::Pending);
+    assert_eq!(
+        result.idle.ok_or("missing idle return")?.address(),
+        roots[1]
+    );
+    let wrong = Session {
+        peer_id: 124,
+        ..session
+    };
+    assert_eq!(
+        collector.admit(2, wrong, &mut first, Vec::as_slice).err(),
+        Some(Error::WrongSession)
+    );
+    let result = check(collector.admit(2, session, &mut first, Vec::as_slice))?;
+    assert!(first.is_none());
+    assert_eq!(result.progress, Progress::Complete);
+    assert!(result.idle.is_none());
+    let mut owners: [Option<Stored<Packet<Vec<u8>>>>; 2] = [None, None];
+    let mut output = vec![0x55; 512];
+    assert!(
+        collector
+            .finish(
+                session,
+                None,
+                Vec::as_slice,
+                &mut output[..128],
+                &mut owners
+            )
+            .is_err()
+    );
+    assert!(output.iter().all(|byte| *byte == 0x55));
+    let prepared = check(collector.finish(session, None, Vec::as_slice, &mut output, &mut owners))?;
+    assert_eq!(prepared.frame_bytes(), 39);
+    assert_eq!(&output[154..163], b"firstlast");
+    assert_eq!(output[129] & 4, 0);
+    assert_eq!(
+        check(wireless_ath12k::rx_compact::Metadata::decode(
+            &output, &output
+        ))?
+        .msdu
+        .end(false)
+        .length,
+        39
+    );
+    assert!(owners.iter().all(Option::is_some));
+    assert_eq!(collector.deadline(), None);
+    let mut prepared = Some(prepared);
+    let mut output = Some(output);
+    assert_eq!(
+        wireless_ath12k::rx_fragment::Prepared::mapped(
+            &mut prepared,
+            &mut output,
+            0,
+            512,
+            QueueMode::Lookup
+        )
+        .err(),
+        Some(wireless_ath12k::rx_reinject::Error::InvalidExtent)
+    );
+    assert!(prepared.is_some() && output.is_some());
+    let request = check(wireless_ath12k::rx_fragment::Prepared::mapped(
+        &mut prepared,
+        &mut output,
+        0x0090_0000,
+        512,
+        QueueMode::Lookup,
+    ))?;
+    assert!(prepared.is_none() && output.is_none());
+    let (idle, window, owner) = check(request.cancel())?;
+    assert_eq!(idle.address(), roots[0]);
+    assert_eq!(window.frame_bytes(), 39);
+    assert_eq!(&owner[154..163], b"firstlast");
+    Ok(())
+}

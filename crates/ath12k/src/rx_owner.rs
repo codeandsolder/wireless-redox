@@ -138,6 +138,11 @@ pub struct Reaped<T> {
 }
 
 impl<T> Reaped<T> {
+    #[must_use = "bind the completed buffer to its exact allocation serial"]
+    pub const fn identity(&self) -> Identity {
+        self.identity
+    }
+
     #[must_use = "replenish the original device's refill ring"]
     pub const fn origin(&self) -> Origin {
         self.origin

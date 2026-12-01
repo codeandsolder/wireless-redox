@@ -13,6 +13,7 @@ pub mod release_layout;
 pub mod reo;
 pub mod reo_wire;
 pub mod rx_compact;
+pub mod rx_fragment;
 pub mod rx_link;
 pub mod rx_msdu;
 pub mod rx_owner;
