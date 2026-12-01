@@ -5,6 +5,7 @@
 #![no_std]
 
 pub mod bip;
+pub mod pmf;
 pub mod reorder;
 
 pub mod rx_ba;

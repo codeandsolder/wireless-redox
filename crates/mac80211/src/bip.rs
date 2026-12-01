@@ -11,7 +11,10 @@ use crate::{
     rx_fragments::PacketNumber,
     rx_security::{self, BipAlgorithm, BipKeys, Identity, Proof, Scope, Traffic},
 };
-use wireless_ieee80211::frame::{Frame, FrameType};
+use wireless_ieee80211::{
+    frame::Frame,
+    management::{Header, Kind},
+};
 
 const MMIE: u8 = 76;
 const ZERO: [u8; 16] = [0; 16];
@@ -67,19 +70,9 @@ impl Class {
 
 fn classify(bytes: &[u8], binding: Binding) -> Result<Class, Error> {
     let frame = Frame::parse(bytes).map_err(|_| Error::Frame)?;
-    let fc = frame.control();
-    let addresses = frame.addresses().ok_or(Error::Frame)?;
-    if fc.frame_type() != FrameType::Management
-        || fc.protected()
-        || fc.order()
-        || fc.more_fragments()
-        || fc.is_to_ds()
-        || fc.is_from_ds()
-        || frame
-            .sequence_control()
-            .is_none_or(|seq| seq.fragment() != 0)
-        || addresses.receiver[0] & 1 == 0
-    {
+    let header = Header::parse(frame).map_err(|_| Error::Frame)?;
+    let addresses = header.addresses;
+    if header.control.protected() || header.control.order() || !header.group() {
         return Err(Error::Frame);
     }
     if !matches!(binding.scope, Scope::Group { .. })
@@ -88,15 +81,10 @@ fn classify(bytes: &[u8], binding: Binding) -> Result<Class, Error> {
     {
         return Err(Error::WrongScope);
     }
-    let class = match fc.subtype() {
-        8 => Class::Beacon,
-        10 | 12 => Class::Integrity,
-        13 if frame.body().first().is_some_and(|category| {
-            !matches!(*category, 4 | 7 | 11 | 13 | 14 | 15 | 20 | 21 | 22 | 127)
-        }) =>
-        {
-            Class::Integrity
-        }
+    let kind = header.kind(frame.body()).map_err(|_| Error::Frame)?;
+    let class = match kind {
+        Kind::Beacon => Class::Beacon,
+        kind if kind.robust() && !kind.group_privacy() => Class::Integrity,
         _ => return Err(Error::Frame),
     };
     if frame.body().len() < class.minimum_body() {
