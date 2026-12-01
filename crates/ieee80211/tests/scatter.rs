@@ -33,3 +33,19 @@ fn every_split_and_subrange_matches_linear_bytes() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn logical_equality_and_debug_exclude_backing_geometry_and_unrelated_bytes() -> Result<(), Error> {
+    let slices = [
+        b"abcdef".as_slice(),
+        b"ghi".as_slice(),
+        b"private trailer".as_slice(),
+    ];
+    let span = Span::new(&slices)?.range(4, 4)?;
+    assert_eq!(span, Span::linear(b"efgh"));
+    assert_ne!(span, Span::linear(b"efgi"));
+    let other = [b"e".as_slice(), b"fgh".as_slice()];
+    assert_eq!(span, Span::new(&other)?);
+    assert!(!format!("{span:?}").contains("private"));
+    Ok(())
+}

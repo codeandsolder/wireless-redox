@@ -32,8 +32,6 @@ pub enum Error {
     FourAddress,
     DuplicateMulticast,
     InvalidFragment,
-    LegacyAggregate,
-    ClosedPort,
     MeshPolicy,
 }
 impl From<scatter::Error> for Error {
@@ -97,16 +95,12 @@ pub struct WirelessHeader {
 /// needs generic MSDU/A-MSDU/mesh admission. Payload excludes the
 /// hardware Ethernet/802.11 header and raw crypto/FCS overhead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Payload<'a> {
+enum Payload<'a> {
     Ethernet {
         header: EthernetHeader,
         body: Span<'a>,
     },
-    Wireless {
-        header: WirelessHeader,
-        body: Span<'a>,
-        mesh: bool,
-    },
+    Wireless(rx_data::Data<'a>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,6 +109,7 @@ pub struct Received<'a> {
     pub header: WirelessHeader,
     payload: Payload<'a>,
     pub checksum_verified: bool,
+    admission: rx_data::Admission,
     authorized: bool,
 }
 
@@ -152,8 +147,9 @@ fn checked_header(
     frame: Frame<'_>,
     metadata: Metadata,
     admission: Admission,
-) -> Result<WirelessHeader, Error> {
-    let addresses = rx_data::check_header(frame, admission.role, admission.local)?;
+) -> Result<(WirelessHeader, rx_data::Header), Error> {
+    let mac = rx_data::Header::parse(frame, admission.role, admission.local)?;
+    let addresses = mac.addresses();
     let control = frame.control();
     if metadata.mpdu.peer_id != admission.peer_id || addresses.transmitter != admission.transmitter
     {
@@ -178,13 +174,29 @@ fn checked_header(
     let aggregate = frame
         .qos_control()
         .is_some_and(wireless_ieee80211::qos::QosControl::amsdu_present);
-    Ok(WirelessHeader {
-        control,
-        addresses,
-        sequence: sequence.sequence().get(),
-        tid,
-        aggregate,
-    })
+    Ok((
+        WirelessHeader {
+            control,
+            addresses,
+            sequence: sequence.sequence().get(),
+            tid,
+            aggregate,
+        },
+        mac,
+    ))
+}
+
+const fn mac_admission(admission: Admission) -> rx_data::Admission {
+    rx_data::Admission {
+        known_peer: true,
+        four_address: admission.four_address,
+        direct_link_peer: admission.direct_link_peer,
+        cipher: match admission.verified_cipher {
+            Cipher::Open => rx_data::CipherClass::Unprotected,
+            Cipher::Tkip | Cipher::TkipMichael => rx_data::CipherClass::Legacy,
+            _ => rx_data::CipherClass::Modern,
+        },
+    }
 }
 
 fn authenticate(
@@ -199,14 +211,6 @@ fn authenticate(
     }
     if cipher != Cipher::Open && !metadata.msdu.decrypted() {
         return Err(Error::Unauthenticated);
-    }
-    if header.aggregate {
-        if matches!(cipher, Cipher::Tkip | Cipher::TkipMichael) {
-            return Err(Error::LegacyAggregate);
-        }
-        if header.addresses.receiver[0] & 1 != 0 {
-            return Err(Error::InvalidHeader);
-        }
     }
     Ok(())
 }
@@ -296,7 +300,6 @@ fn ethernet_payload(
     }
     let (ethernet, body) = ethernet(span, format)?;
     validate_subframe(header, admission, ethernet.destination, ethernet.source)?;
-    check_port(admission.authorized, ethernet.protocol)?;
     Ok(Payload::Ethernet {
         header: ethernet,
         body,
@@ -309,6 +312,7 @@ fn raw_payload(
     cipher: Cipher,
     header: WirelessHeader,
     header_len: usize,
+    mac: rx_data::Header,
 ) -> Result<Payload<'_>, Error> {
     if !metadata.msdu.first() || !metadata.msdu.last() {
         return Err(Error::InvalidMetadata);
@@ -332,11 +336,7 @@ fn raw_payload(
         .checked_sub(offset)
         .and_then(|len| len.checked_sub(tail))
         .ok_or(Error::InvalidHeader)?;
-    Ok(Payload::Wireless {
-        header,
-        body: span.range(offset, length)?,
-        mesh: metadata.msdu.mesh(),
-    })
+    Ok(Payload::Wireless(mac.body(span.range(offset, length)?)))
 }
 
 fn native_payload(
@@ -347,7 +347,8 @@ fn native_payload(
 ) -> Result<Payload<'_>, Error> {
     let (native, native_len) = raw_header(span)?;
     let native = Frame::parse(&native[..native_len]).map_err(|_| Error::InvalidHeader)?;
-    let addresses = rx_data::check_header(native, admission.role, admission.local)?;
+    let mac = rx_data::Header::parse(native, admission.role, admission.local)?;
+    let addresses = mac.addresses();
     if addresses.transmitter != header.addresses.transmitter
         || native.control().is_to_ds() != header.control.is_to_ds()
         || native.control().is_from_ds() != header.control.is_from_ds()
@@ -357,31 +358,14 @@ fn native_payload(
     validate_subframe(header, admission, addresses.destination, addresses.source)?;
     let body = span.range(native_len, span.len() - native_len)?;
     if metadata.msdu.mesh() {
-        return Ok(Payload::Wireless {
-            header: WirelessHeader {
-                addresses,
-                aggregate: false,
-                ..header
-            },
-            body,
-            mesh: true,
-        });
+        return Ok(Payload::Wireless(mac.individual().body(body)));
     }
     let decoded = Ethernet::from_msdu(addresses.destination, addresses.source, body)
         .map_err(rx_data::Error::from)?;
-    check_port(admission.authorized, decoded.header.protocol)?;
     Ok(Payload::Ethernet {
         header: decoded.header,
         body: decoded.payload,
     })
-}
-
-const fn check_port(authorized: bool, protocol: u16) -> Result<(), Error> {
-    if !authorized && protocol != 0x888e {
-        Err(Error::ClosedPort)
-    } else {
-        Ok(())
-    }
 }
 
 const fn checksum(metadata: Metadata, format: Format, payload: Payload<'_>) -> bool {
@@ -426,13 +410,27 @@ pub fn normalize(
         captured_header(metadata)?
     };
     let frame = Frame::parse(&storage[..length]).map_err(|_| Error::InvalidHeader)?;
-    let header = checked_header(frame, metadata, admission)?;
+    let (header, mac) = checked_header(frame, metadata, admission)?;
+    let policy = mac_admission(admission);
+    if header.aggregate {
+        mac.check_aggregate(policy)?;
+    }
+    if metadata.msdu.mesh() != (admission.role == Role::Mesh) {
+        return Err(Error::MeshPolicy);
+    }
     authenticate(metadata, admission, header)?;
     let payload = match format {
         Format::EthernetII | Format::Ethernet8023 => {
             ethernet_payload(span, format, metadata, admission, header)?
         }
-        Format::Raw => raw_payload(span, metadata, admission.verified_cipher, header, length)?,
+        Format::Raw => raw_payload(
+            span,
+            metadata,
+            admission.verified_cipher,
+            header,
+            length,
+            mac,
+        )?,
         Format::NativeWifi => native_payload(span, metadata, admission, header)?,
     };
     Ok(Received {
@@ -440,42 +438,32 @@ pub fn normalize(
         header,
         payload,
         checksum_verified: checksum(metadata, format, payload),
+        admission: policy,
         authorized: admission.authorized,
     })
 }
 
 impl<'a> Received<'a> {
-    #[must_use = "send wireless aggregate and mesh bodies through native MAC admission"]
-    pub const fn wireless(self) -> Option<(WirelessHeader, Span<'a>, bool)> {
-        match self.payload {
-            Payload::Wireless { header, body, mesh } => Some((header, body, mesh)),
-            Payload::Ethernet { .. } => None,
-        }
-    }
-
-    /// Decapsulate a single non-mesh MSDU, applying the controlled port
-    /// after LLC/SNAP classification. Aggregates retain wireless semantics
-    /// for the native MAC's subframe policy, not a direct Ethernet path.
+    /// Fully validate the aggregate and apply the native MAC delivery policy.
+    /// Mesh output remains in the forwarding domain rather than becoming
+    /// ordinary Ethernet. The selected mesh length convention is retained
+    /// by the returned delivery stream.
     ///
     /// # Errors
-    /// Rejects mesh/aggregate data and frames blocked by the current port.
-    pub fn single_ethernet(self) -> Result<(EthernetHeader, Span<'a>), Error> {
-        let (header, body) = match self.payload {
-            Payload::Ethernet { header, body } => (header, body),
-            Payload::Wireless { header, body, mesh } => {
-                if mesh || header.aggregate {
-                    return Err(Error::MeshPolicy);
-                }
-                let decoded = Ethernet::from_msdu(
-                    header.addresses.destination,
-                    header.addresses.source,
-                    body,
-                )
-                .map_err(rx_data::Error::from)?;
-                (decoded.header, decoded.payload)
-            }
-        };
-        check_port(self.authorized, header.protocol)?;
-        Ok((header, body))
+    /// Rejects invalid aggregate geometry and blocked single MSDUs.
+    pub fn deliveries(
+        self,
+        format: rx_data::AggregateFormat,
+    ) -> Result<rx_data::Delivery<'a>, Error> {
+        Ok(match self.payload {
+            Payload::Ethernet { header, body } => rx_data::Delivery::ethernet(
+                Ethernet {
+                    header,
+                    payload: body,
+                },
+                self.authorized,
+            )?,
+            Payload::Wireless(data) => data.delivery(self.admission, format, self.authorized)?,
+        })
     }
 }

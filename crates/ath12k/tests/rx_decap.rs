@@ -7,7 +7,10 @@ use wireless_ieee80211::{
     msdu::{BRIDGE_TUNNEL, RFC1042},
     scatter::Span,
 };
-use wireless_mac80211::{rx_data::Role, rx_fragments::raw::Cipher};
+use wireless_mac80211::{
+    rx_data::{AggregateFormat, DeliveryFrame, Role},
+    rx_fragments::raw::Cipher,
+};
 
 const DESTINATION: [u8; 6] = [2, 1, 2, 3, 4, 5];
 const SOURCE: [u8; 6] = [2, 6, 7, 8, 9, 10];
@@ -25,6 +28,17 @@ const ADMISSION: Admission = Admission {
 
 fn check<T, E: core::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| format!("{error:?}"))
+}
+fn single(
+    received: rx_decap::Received<'_>,
+) -> Result<(wireless_ieee80211::msdu::EthernetHeader, Span<'_>), String> {
+    let mut frames = check(received.deliveries(AggregateFormat::Plain))?;
+    let frame = check(frames.next().ok_or("missing frame")?)?;
+    assert!(frames.next().is_none());
+    match frame {
+        DeliveryFrame::Ethernet(frame) => Ok((frame.header, frame.payload)),
+        DeliveryFrame::Mesh(_) => Err("unexpected mesh".to_owned()),
+    }
 }
 fn wireless_header(protected: bool, aggregate: bool) -> [u8; 26] {
     let mut bytes = [0; 26];
@@ -111,7 +125,7 @@ fn four_hardware_formats_produce_identical_ethernet_for_every_split() -> Result<
             ))?;
             assert_eq!(received.format, format);
             assert_eq!(received.checksum_verified, code >= 2);
-            let (header, body) = check(received.single_ethernet())?;
+            let (header, body) = single(received)?;
             assert_eq!(header.destination, DESTINATION);
             assert_eq!(header.source, SOURCE);
             assert_eq!(header.protocol, 0x0800);
@@ -154,7 +168,7 @@ fn raw_cipher_overhead_is_removed_only_after_admission() -> Result<(), String> {
             ..ADMISSION
         };
         let received = check(rx_decap::normalize(metadata, span, admission))?;
-        let (_, body) = check(received.single_ethernet())?;
+        let (_, body) = single(received)?;
         assert_eq!(body.read::<7>(0), Ok(*b"payload"));
         let mut invalid = desc;
         invalid[45] |= 4;
@@ -184,8 +198,7 @@ fn controlled_port_and_non_tunnel_llc_are_preserved() -> Result<(), String> {
         let metadata = check(Metadata::decode(&desc, &desc))?;
         let slices = [frame.as_slice()];
         let span = check(Span::new(&slices))?;
-        let (header, body) =
-            check(check(rx_decap::normalize(metadata, span, ADMISSION))?.single_ethernet())?;
+        let (header, body) = single(check(rx_decap::normalize(metadata, span, ADMISSION))?)?;
         assert_eq!(header.protocol, expected);
         assert_eq!(body.len(), if expected == 11 { 11 } else { 3 });
         let denied = Admission {
@@ -193,7 +206,9 @@ fn controlled_port_and_non_tunnel_llc_are_preserved() -> Result<(), String> {
             ..ADMISSION
         };
         assert_eq!(
-            rx_decap::normalize(metadata, span, denied).is_ok(),
+            check(rx_decap::normalize(metadata, span, denied))?
+                .deliveries(AggregateFormat::Plain)
+                .is_ok(),
             expected == 0x888e
         );
     }
@@ -214,5 +229,140 @@ fn hardware_deaggregated_frames_follow_native_mac_address_policy() -> Result<(),
         rx_decap::normalize(metadata, check(Span::new(&slices))?, ADMISSION),
         Err(Error::InvalidEthernet)
     );
+    Ok(())
+}
+
+fn append_subframe(
+    bytes: &mut Vec<u8>,
+    source: [u8; 6],
+    protocol: u16,
+    payload: &[u8],
+    pad: bool,
+) -> Result<(), String> {
+    let snap = llc(RFC1042, protocol, payload);
+    bytes.extend_from_slice(&DESTINATION);
+    bytes.extend_from_slice(&source);
+    bytes.extend_from_slice(
+        &u16::try_from(snap.len())
+            .map_err(|error| format!("{error:?}"))?
+            .to_be_bytes(),
+    );
+    bytes.extend_from_slice(&snap);
+    if pad {
+        // The aggregate begins immediately after the 26-byte QoS header.
+        bytes.resize(26 + (bytes.len() - 26).next_multiple_of(4), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_aggregate_delivery_filters_each_subframe_and_never_partially_validates() -> Result<(), String>
+{
+    let mut frame = wireless_header(false, true).to_vec();
+    append_subframe(&mut frame, SOURCE, 0x0800, b"ordinary", true)?;
+    append_subframe(&mut frame, [4, 1, 2, 3, 4, 5], 0x888e, b"forged", true)?;
+    append_subframe(&mut frame, SOURCE, 0x888e, b"control", false)?;
+    frame.extend_from_slice(&[0; 4]);
+    let desc = descriptor(0, frame.len(), 7, true)?;
+    let metadata = check(Metadata::decode(&desc, &desc))?;
+    for split in 0..=frame.len() {
+        let slices = [&frame[..split], &[][..], &frame[split..]];
+        let span = check(Span::new(&slices))?;
+        for authorized in [false, true] {
+            let admission = Admission {
+                authorized,
+                ..ADMISSION
+            };
+            let received = check(rx_decap::normalize(metadata, span, admission))?;
+            let delivery = check(received.deliveries(AggregateFormat::Plain))?;
+            assert_eq!(
+                delivery.layout(),
+                Some(wireless_ieee80211::msdu::Layout::Plain)
+            );
+            let mut protocols = Vec::new();
+            for frame in delivery {
+                let DeliveryFrame::Ethernet(frame) = check(frame)? else {
+                    return Err("unexpected mesh".to_owned());
+                };
+                assert_eq!(frame.header.source, SOURCE);
+                if frame.header.protocol == 0x888e {
+                    assert_eq!(frame.payload, Span::linear(b"control"));
+                } else {
+                    assert_eq!(frame.payload, Span::linear(b"ordinary"));
+                }
+                protocols.push(frame.header.protocol);
+            }
+            assert_eq!(
+                protocols,
+                if authorized {
+                    vec![0x0800, 0x888e]
+                } else {
+                    vec![0x888e]
+                }
+            );
+        }
+    }
+    // The final MSDU is truncated, but its original length field is retained.
+    frame.remove(frame.len() - 5);
+    let desc = descriptor(0, frame.len(), 7, true)?;
+    let received = check(rx_decap::normalize(
+        check(Metadata::decode(&desc, &desc))?,
+        Span::linear(&frame),
+        ADMISSION,
+    ))?;
+    assert_eq!(
+        received.deliveries(AggregateFormat::Plain).err(),
+        Some(Error::Mac(wireless_mac80211::rx_data::Error::Wire(
+            wireless_ieee80211::msdu::Error::TruncatedSubframe
+        )))
+    );
+    Ok(())
+}
+
+#[test]
+fn mesh_delivery_retains_forwarding_metadata_and_never_delivers_on_closed_port()
+-> Result<(), String> {
+    let mut frame = wireless_header(false, false).to_vec();
+    frame[1] = 2; // From DS: mesh group addressing.
+    frame[25] = 1;
+    frame.extend_from_slice(&[1, 9, 0x78, 0x56, 0x34, 0x12]);
+    frame.extend_from_slice(&SOURCE);
+    frame.extend_from_slice(&llc(RFC1042, 0x0800, b"mesh payload"));
+    frame.extend_from_slice(&[0; 4]);
+    let mut desc = descriptor(0, frame.len(), 7, false)?;
+    desc[10..12].copy_from_slice(&((7u16 << 3) | (3 << 12) | (1 << 14)).to_le_bytes());
+    desc[22] |= 0x40; // mesh-control-present
+    desc[96..120].copy_from_slice(&frame[..24]);
+    desc[126..128].copy_from_slice(&frame[24..26]);
+    let metadata = check(Metadata::decode(&desc, &desc))?;
+    let admission = Admission {
+        role: Role::Mesh,
+        ..ADMISSION
+    };
+    for split in 0..=frame.len() {
+        let slices = [&frame[..split], &frame[split..]];
+        let span = check(Span::new(&slices))?;
+        let received = check(rx_decap::normalize(metadata, span, admission))?;
+        let mut delivery = check(received.deliveries(AggregateFormat::DetectMesh))?;
+        let DeliveryFrame::Mesh(subframe) = check(delivery.next().ok_or("missing mesh")?)? else {
+            return Err("mesh bypassed forwarding".to_owned());
+        };
+        let mesh = subframe.mesh.ok_or("missing control")?;
+        assert_eq!(mesh.ttl, 9);
+        assert_eq!(mesh.sequence, 0x1234_5678);
+        let eth = check(subframe.ethernet())?;
+        assert_eq!(eth.header.source, SOURCE);
+        assert_eq!(eth.payload, Span::linear(b"mesh payload"));
+        assert!(delivery.next().is_none());
+        let denied = Admission {
+            authorized: false,
+            ..admission
+        };
+        let received = check(rx_decap::normalize(metadata, span, denied))?;
+        assert_eq!(
+            received.deliveries(AggregateFormat::DetectMesh).err(),
+            Some(Error::Mac(wireless_mac80211::rx_data::Error::ClosedPort))
+        );
+    }
     Ok(())
 }
