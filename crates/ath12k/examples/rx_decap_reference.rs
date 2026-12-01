@@ -125,10 +125,19 @@ fn trace(
     let split = usize::from(case) % (raw.len() + 1);
     let slices = [&raw[..split], &raw[split..]];
     let span = Span::new(&slices).map_err(invalid)?;
-    let (ethernet, body) = rx_decap::normalize(metadata, span, admission)
+    let mut frames = rx_decap::normalize(metadata, span, admission)
         .map_err(invalid)?
-        .single_ethernet()
+        .deliveries(wireless_mac80211::rx_data::AggregateFormat::Plain)
         .map_err(invalid)?;
+    let wireless_mac80211::rx_data::DeliveryFrame::Ethernet(frame) = frames
+        .next()
+        .ok_or_else(|| invalid("missing Ethernet"))?
+        .map_err(invalid)?
+    else {
+        return Err(invalid("unexpected mesh"));
+    };
+    let ethernet = frame.header;
+    let body = frame.payload;
     output.write_all(
         &u16::try_from(14 + body.len())
             .map_err(invalid)?

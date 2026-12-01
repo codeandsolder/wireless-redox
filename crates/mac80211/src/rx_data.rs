@@ -16,7 +16,10 @@
 
 use wireless_ieee80211::{
     frame::{Addresses, Frame, FrameType},
-    msdu::{Aggregate, Error as WireError, Layout, MeshControl, MeshLength, Subframe},
+    msdu::{
+        Aggregate, Error as WireError, Ethernet, Layout, MeshControl, MeshLength, Subframe,
+        Subframes,
+    },
     scatter::Span,
 };
 
@@ -61,6 +64,7 @@ pub enum Error {
     MulticastReceiver,
     LegacyCipher,
     UnexpectedMeshLayout,
+    ClosedPort,
     Wire(WireError),
 }
 
@@ -70,15 +74,20 @@ impl From<WireError> for Error {
     }
 }
 
-/// Checked outer data header and plaintext body. The interface and address
-/// rules apply to both ordinary MSDUs and aggregate MPDUs.
-#[derive(Clone, Copy, Debug)]
-pub struct Data<'a> {
+/// Validated outer data header, independent of packet storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Header {
     role: Role,
     addresses: Addresses,
-    body: Span<'a>,
     four_address: bool,
     aggregate: bool,
+}
+
+/// Checked outer data header and plaintext body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Data<'a> {
+    header: Header,
+    body: Span<'a>,
 }
 
 const fn multicast(address: [u8; 6]) -> bool {
@@ -113,68 +122,47 @@ pub fn check_header(
     Ok(addresses)
 }
 
-impl<'a> Data<'a> {
-    /// Check data presence, DS routing and reflection. An explicit offset
-    /// allows a driver to account for a retained crypto header after
-    /// authenticating the body. Remove FCS before calling.
+impl Header {
+    /// Check data presence, DS routing and reflection.
     ///
     /// # Errors
-    /// Rejects invalid frame type, null-data subtypes, incorrect interface
-    /// distribution bits, reflected multicast and truncated payload offsets.
-    pub fn parse(
-        frame: Frame<'a>,
-        role: Role,
-        local_address: [u8; 6],
-        data_offset: usize,
-    ) -> Result<Self, Error> {
+    /// Rejects invalid frame type, distribution and address evidence.
+    pub fn parse(frame: Frame<'_>, role: Role, local_address: [u8; 6]) -> Result<Self, Error> {
         let addresses = check_header(frame, role, local_address)?;
-        let control = frame.control();
-        let body = Span::linear(frame.body())
-            .suffix(data_offset)
-            .map_err(|_| Error::Truncated)?;
         Ok(Self {
             role,
             addresses,
-            body,
-            four_address: control.four_address(),
+            four_address: frame.control().four_address(),
             aggregate: frame
                 .qos_control()
                 .is_some_and(wireless_ieee80211::qos::QosControl::amsdu_present),
         })
     }
 
-    /// Retain the mesh header until the mesh forwarding decision.
-    ///
-    /// # Errors
-    /// Rejects an aggregate or invalid mesh control fields.
-    pub fn single(self) -> Result<Subframe<'a>, Error> {
-        if self.aggregate {
-            return Err(Error::AggregateRequired);
-        }
-        let (mesh, payload) = if self.role == Role::Mesh {
-            let (mesh, payload) = MeshControl::parse(self.body)?;
-            (Some(mesh), payload)
-        } else {
-            (None, self.body)
-        };
-        Ok(Subframe {
-            destination: self.addresses.destination,
-            source: self.addresses.source,
-            mesh,
-            payload,
-        })
+    #[must_use = "retain validated MAC address roles"]
+    pub const fn addresses(self) -> Addresses {
+        self.addresses
     }
 
-    /// Validate the complete aggregate and derive per-subframe address rules.
+    /// The hardware has already deaggregated this individual MSDU.
+    #[must_use = "never parse an already deaggregated payload as an aggregate"]
+    pub const fn individual(self) -> Self {
+        Self {
+            aggregate: false,
+            ..self
+        }
+    }
+
+    #[must_use = "associate the checked header with the authenticated body"]
+    pub const fn body(self, body: Span<'_>) -> Data<'_> {
+        Data { header: self, body }
+    }
+
+    /// Shared software and hardware aggregate header admission.
     ///
     /// # Errors
-    /// Rejects nonaggregated data, invalid peer/four-address/cipher admission,
-    /// mismatched mesh format and malformed or injected aggregates.
-    pub fn aggregate(
-        self,
-        admission: Admission,
-        format: AggregateFormat,
-    ) -> Result<ReceivedAggregate<'a>, Error> {
+    /// Rejects nonaggregated data and invalid peer/address/cipher policy.
+    pub fn check_aggregate(self, admission: Admission) -> Result<(), Error> {
         if !self.aggregate {
             return Err(Error::SingleMsduRequired);
         }
@@ -193,7 +181,63 @@ impl<'a> Data<'a> {
         if admission.cipher == CipherClass::Legacy {
             return Err(Error::LegacyCipher);
         }
-        let aggregate = match (self.role, format) {
+        Ok(())
+    }
+}
+
+impl<'a> Data<'a> {
+    /// Check a contiguous frame using the common normalized header/body path.
+    /// Remove FCS before calling.
+    ///
+    /// # Errors
+    /// Rejects invalid headers and truncated plaintext payload offsets.
+    pub fn parse(
+        frame: Frame<'a>,
+        role: Role,
+        local_address: [u8; 6],
+        data_offset: usize,
+    ) -> Result<Self, Error> {
+        let header = Header::parse(frame, role, local_address)?;
+        let body = Span::linear(frame.body())
+            .suffix(data_offset)
+            .map_err(|_| Error::Truncated)?;
+        Ok(header.body(body))
+    }
+
+    /// Retain the mesh header until the mesh forwarding decision.
+    ///
+    /// # Errors
+    /// Rejects an aggregate or invalid mesh control fields.
+    pub fn single(self) -> Result<Subframe<'a>, Error> {
+        if self.header.aggregate {
+            return Err(Error::AggregateRequired);
+        }
+        let (mesh, payload) = if self.header.role == Role::Mesh {
+            let (mesh, payload) = MeshControl::parse(self.body)?;
+            (Some(mesh), payload)
+        } else {
+            (None, self.body)
+        };
+        Ok(Subframe {
+            destination: self.header.addresses.destination,
+            source: self.header.addresses.source,
+            mesh,
+            payload,
+        })
+    }
+
+    /// Validate the complete aggregate and derive per-subframe address rules.
+    ///
+    /// # Errors
+    /// Rejects nonaggregated data, invalid peer/four-address/cipher admission,
+    /// mismatched mesh format and malformed or injected aggregates.
+    pub fn aggregate(
+        self,
+        admission: Admission,
+        format: AggregateFormat,
+    ) -> Result<ReceivedAggregate<'a>, Error> {
+        self.header.check_aggregate(admission)?;
+        let aggregate = match (self.header.role, format) {
             (Role::Mesh, AggregateFormat::Mesh(length)) => {
                 Aggregate::parse(self.body, Layout::Mesh(length))?
             }
@@ -205,9 +249,9 @@ impl<'a> Data<'a> {
             (_, AggregateFormat::Plain) => Aggregate::parse(self.body, Layout::Plain)?,
         };
         let (destination, source) = subframe_addresses(
-            self.role,
-            self.addresses,
-            self.four_address,
+            self.header.role,
+            self.header.addresses,
+            self.header.four_address,
             admission.direct_link_peer,
         );
         Ok(ReceivedAggregate {
@@ -308,13 +352,160 @@ impl<'a> ReceivedAggregate<'a> {
 
     /// Iterate only address-admitted MSDUs, preserving their mesh control
     /// for the forwarding stage.
-    pub fn subframes(self) -> impl Iterator<Item = Subframe<'a>> {
-        self.aggregate.subframes().filter(move |frame| {
-            subframe_allowed(
-                (self.destination, self.source),
-                frame.destination,
-                frame.source,
-            )
-        })
+    #[must_use = "iterate only address-admitted MSDUs"]
+    pub const fn subframes(self) -> AdmittedSubframes<'a> {
+        AdmittedSubframes {
+            frames: self.aggregate.subframes(),
+            expected: (self.destination, self.source),
+        }
     }
 }
+
+#[derive(Clone, Debug)]
+pub struct AdmittedSubframes<'a> {
+    frames: Subframes<'a>,
+    expected: (Option<[u8; 6]>, Option<[u8; 6]>),
+}
+
+impl<'a> Iterator for AdmittedSubframes<'a> {
+    type Item = Subframe<'a>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.frames
+            .find(|frame| subframe_allowed(self.expected, frame.destination, frame.source))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.frames.len()))
+    }
+}
+
+impl core::iter::FusedIterator for AdmittedSubframes<'_> {}
+
+/// Only admitted Ethernet frames, or mesh MSDUs awaiting a forwarding
+/// decision, reach the packet adapter. Mesh frames never use the
+/// ordinary Ethernet fast path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeliveryFrame<'a> {
+    Ethernet(Ethernet<'a>),
+    Mesh(Subframe<'a>),
+}
+
+#[derive(Clone, Debug)]
+enum DeliverySource<'a> {
+    Single(Option<DeliveryFrame<'a>>),
+    Aggregate(AdmittedSubframes<'a>),
+}
+
+/// Allocation-free delivery iterator; structural validation of the whole
+/// aggregate precedes delivery. Address and port policy filter each MSDU.
+#[derive(Clone, Debug)]
+pub struct Delivery<'a> {
+    source: DeliverySource<'a>,
+    authorized: bool,
+    layout: Option<Layout>,
+}
+
+fn delivery_frame(frame: Subframe<'_>, authorized: bool) -> Result<DeliveryFrame<'_>, Error> {
+    if frame.mesh.is_some() {
+        if !authorized {
+            return Err(Error::ClosedPort);
+        }
+        return Ok(DeliveryFrame::Mesh(frame));
+    }
+    let ethernet = frame.ethernet()?;
+    check_port(authorized, ethernet.header.protocol)?;
+    Ok(DeliveryFrame::Ethernet(ethernet))
+}
+
+/// The controlled port permits only EAPOL before authorization.
+///
+/// # Errors
+/// Returns `ClosedPort` for ordinary data on an unauthorized peer.
+pub const fn check_port(authorized: bool, protocol: u16) -> Result<(), Error> {
+    if authorized || protocol == 0x888e {
+        Ok(())
+    } else {
+        Err(Error::ClosedPort)
+    }
+}
+
+impl<'a> Delivery<'a> {
+    /// Admit already-decapsulated hardware Ethernet.
+    ///
+    /// # Errors
+    /// Applies the same controlled port as software decapsulation.
+    pub const fn ethernet(frame: Ethernet<'a>, authorized: bool) -> Result<Self, Error> {
+        match check_port(authorized, frame.header.protocol) {
+            Ok(()) => Ok(Self {
+                source: DeliverySource::Single(Some(DeliveryFrame::Ethernet(frame))),
+                authorized,
+                layout: None,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[must_use = "retain a detected mesh length convention for this peer"]
+    pub const fn layout(&self) -> Option<Layout> {
+        self.layout
+    }
+}
+
+impl<'a> Data<'a> {
+    /// Produce the final MAC delivery stream for a normalized data body.
+    ///
+    /// # Errors
+    /// Invalid aggregate geometry or peer admission rejects the entire
+    /// MPDU. An unauthorized single MSDU is rejected before delivery.
+    pub fn delivery(
+        self,
+        admission: Admission,
+        format: AggregateFormat,
+        authorized: bool,
+    ) -> Result<Delivery<'a>, Error> {
+        if self.header.aggregate {
+            let aggregate = self.aggregate(admission, format)?;
+            let layout = aggregate.layout();
+            Ok(Delivery {
+                source: DeliverySource::Aggregate(aggregate.subframes()),
+                authorized,
+                layout: Some(layout),
+            })
+        } else {
+            let frame = delivery_frame(self.single()?, authorized)?;
+            Ok(Delivery {
+                source: DeliverySource::Single(Some(frame)),
+                authorized,
+                layout: None,
+            })
+        }
+    }
+}
+
+impl<'a> Iterator for Delivery<'a> {
+    type Item = Result<DeliveryFrame<'a>, Error>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.source {
+            DeliverySource::Single(frame) => frame.take().map(Ok),
+            DeliverySource::Aggregate(frames) => {
+                for frame in frames {
+                    match delivery_frame(frame, self.authorized) {
+                        Err(Error::ClosedPort) => (),
+                        result => return Some(result),
+                    }
+                }
+                None
+            }
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.source {
+            DeliverySource::Single(frame) => {
+                let count = usize::from(frame.is_some());
+                (count, Some(count))
+            }
+            DeliverySource::Aggregate(frames) => frames.size_hint(),
+        }
+    }
+}
+
+impl core::iter::FusedIterator for Delivery<'_> {}

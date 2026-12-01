@@ -12,12 +12,55 @@ pub enum Error {
 }
 
 /// An immutable logical packet range, contiguous or scattered.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy)]
 pub struct Span<'a> {
     head: &'a [u8],
     tail: &'a [&'a [u8]],
     length: usize,
 }
+
+impl core::fmt::Debug for Span<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Span")
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Span<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.length != other.length {
+            return false;
+        }
+        if let (Some(left), Some(right)) = (self.contiguous(), other.contiguous()) {
+            return left == right;
+        }
+        let mut left = self.chunks();
+        let mut right = other.chunks();
+        let mut a = left.next().unwrap_or_default();
+        let mut b = right.next().unwrap_or_default();
+        loop {
+            if a.is_empty() {
+                a = left.next().unwrap_or_default();
+            }
+            if b.is_empty() {
+                b = right.next().unwrap_or_default();
+            }
+            let count = a.len().min(b.len());
+            if count == 0 {
+                return a.is_empty() && b.is_empty();
+            }
+            if a[..count] != b[..count] {
+                return false;
+            }
+            a = &a[count..];
+            b = &b[count..];
+        }
+    }
+}
+
+impl Eq for Span<'_> {}
 
 impl<'a> Span<'a> {
     /// Represent a contiguous packet without allocating a slice table.
