@@ -74,7 +74,7 @@ fn command_fields_and_full_mapping_bounds() -> Result<(), String> {
             0xabcd_edab,
             42 << 2,
             0x7abc_0000,
-            1500 | (0x3f << 16) | (10 << 23),
+            0x05dc | (0x3f << 16) | (10 << 23),
             0xab00_1d9f,
             0x01d1_2345,
             0,
@@ -154,7 +154,7 @@ fn six_buffer_extension_and_override() -> Result<(), String> {
     Ok(())
 }
 
-fn headers(ip: Ip) -> Headers {
+const fn headers(ip: Ip) -> Headers {
     let transport = match ip {
         Ip::V4 { .. } => 34,
         Ip::V6 => 54,
