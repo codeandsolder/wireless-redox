@@ -34,6 +34,11 @@ be reusable from host tests and Kbuild without Cargo in the target kernel.
   and ordered MMIO/shared-memory doorbells. Stage operations must not
   independently publish the ring; queue and command owner state must be
   installed before publication.
+* Resolve WBM terminal evidence before touching any TX owner. Validate converted
+  addresses against programmed SPT geometry; never cast a device-returned value
+  to a host pointer. Keep original packet, DMA and accounting metadata together.
+  Transfer published owners once, in consecutive pool-lock runs with no nested
+  locks, then retire mappings and deliver status outside the lock.
 * Preserve mac80211 scheduling and AQL credit lifetime through station/link removal.
 * Native Rust state and references for station/link/MLD objects, not shared C
   struct layouts; callback contexts determine allowed allocation and locks.
