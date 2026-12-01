@@ -12,8 +12,9 @@ use crate::{
     ce_hw::{InitializedRx, InitializedTx},
     ce_profile,
     ce_wire::{self, Window},
+    htc,
     srng::{self, Destination, DestinationIo, Geometry, Slot, Source, SourceIo},
-    transport::BootIdentity,
+    transport::{self, BootIdentity, Reservation, Transport},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +32,8 @@ pub enum Error {
     MissingOwner,
     MissingInput,
     StatusBeyondPublished,
+    RingBusy,
+    Transport(transport::Error),
     Length,
     Ring(srng::Error),
 }
@@ -227,6 +230,14 @@ impl<'a, T, B: SourceIo> Posted<'a, T, B> {
     }
 }
 
+/// A mapped HTC frame and its unique, unpublished credit reservation.
+/// The adapter must have encoded the reservation header into the frame.
+#[derive(Debug)]
+pub struct HtcSend<T> {
+    pub buffer: Buffer<T>,
+    pub reservation: Reservation,
+}
+
 /// One CE TX pipe; source-tail progress is the terminal DMA completion.
 #[derive(Debug)]
 pub struct Tx<'a, T, B> {
@@ -266,6 +277,75 @@ impl<'a, T, B: TxIo> Tx<'a, T, B> {
             .stage(identity, input, false, |io, slot, window| {
                 io.write_source(slot, &window.source(transfer_id, swap))
             })
+    }
+
+    /// Publish an entire batch of mapped HTC frames in one doorbell.
+    ///
+    /// The caller serializes the CE and HTC owners together. Validate the
+    /// entire batch before writing any descriptors, retain every mapping
+    /// and reservation on failure, then transfer owners and consume credits
+    /// before the single hardware publication.
+    ///
+    /// # Errors
+    /// Rejects wrong boot, pipe, frame length, busy ring, invalid credit
+    /// accounting, occupied owner slots and descriptor write failure.
+    pub fn submit_htc(
+        &mut self,
+        identity: Identity,
+        transport: &mut Transport,
+        pending: &mut [Option<HtcSend<T>>],
+    ) -> Result<u32, IoError<B::Error>> {
+        self.posted.live(identity)?;
+        if self.posted.ring.staged() != 0 {
+            return Err(Error::RingBusy.into());
+        }
+        let count = u32::try_from(pending.len()).map_err(|_| Error::Geometry)?;
+        if count == 0 || count > self.posted.ring.free() {
+            return Ok(0);
+        }
+        let first = self.posted.ring.next_slot().ok_or(Error::Geometry)?;
+        let start = usize::try_from(first.index()).map_err(|_| Error::Geometry)?;
+        let (before, after) = self.posted.slots.split_at_mut(start);
+        let mut totals = [0; htc::ENDPOINT_COUNT as usize];
+        for (slot, send) in after.iter().chain(before.iter()).zip(pending.iter()) {
+            let send = send.as_ref().ok_or(Error::MissingInput)?;
+            if slot.occupied() {
+                return Err(Error::Occupied.into());
+            }
+            let bytes = send.buffer.window.bytes();
+            if bytes > self.posted.max_bytes.get() {
+                return Err(Error::Length.into());
+            }
+            transport
+                .validate_ce_publication(
+                    identity.boot,
+                    identity.pipe,
+                    &send.reservation,
+                    bytes,
+                    &mut totals,
+                )
+                .map_err(Error::Transport)?;
+        }
+        let staged = self.posted.ring.stage_batch(count, |io, slot, index| {
+            let index = usize::try_from(index).map_err(|_| Error::Geometry)?;
+            let send = pending[index].as_ref().ok_or(Error::MissingInput)?;
+            let endpoint = send.reservation.header().endpoint.get();
+            let descriptor = send
+                .buffer
+                .window
+                .source(u16::from(endpoint), self.byte_swap);
+            io.write_source(slot, &descriptor).map_err(IoError::Io)
+        })?;
+        if !staged {
+            return Ok(0);
+        }
+        // Every slot and input was checked above while exclusively borrowed.
+        // Moving the packet and dropping its non-copy reservation cannot fail.
+        for (slot, send) in after.iter_mut().chain(before.iter_mut()).zip(pending) {
+            slot.0 = send.take().map(|send| ManuallyDrop::new(send.buffer));
+        }
+        transport.commit_ce_publications(totals);
+        Ok(self.posted.ring.publish())
     }
 
     /// # Errors

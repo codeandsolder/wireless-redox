@@ -5,8 +5,9 @@ use wireless_ath12k::{
     ce_owner::{self, Buffer, Identity, IoError, OwnerSlot, Rx, RxIo, StatusIo, Tx, TxIo},
     ce_profile::{self, HostPipe},
     ce_wire::{self, Window},
+    htc::{ConnectResponse, Endpoint, Ready, Service},
     srng::{self, DestinationIo, RemoteIo, Slot, SourceIo},
-    transport::BootIdentity,
+    transport::{self, BootIdentity, Transport},
 };
 
 const PIPE: Identity = Identity {
@@ -24,6 +25,7 @@ const STALE: Identity = Identity {
     ..PIPE
 };
 const TX_PIPE: Identity = Identity { pipe: 4, ..PIPE };
+const HTC_PIPE: Identity = Identity { pipe: 3, ..PIPE };
 const STALE_TX: Identity = Identity { pipe: 4, ..STALE };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +44,7 @@ enum Event {
 struct Device {
     remote: u32,
     fail: bool,
+    fail_at: Option<u32>,
     events: Vec<Event>,
     status: [[u8; 16]; 4],
 }
@@ -76,7 +79,7 @@ impl TxIo for Backend {
     type Error = &'static str;
     fn write_source(&mut self, slot: Slot, prefix: &[u8; 12]) -> Result<(), Self::Error> {
         let mut dev = self.0.borrow_mut();
-        if dev.fail {
+        if dev.fail || dev.fail_at == Some(slot.index()) {
             return Err("write");
         }
         dev.events.push(Event::Source(slot.index(), *prefix));
@@ -352,12 +355,12 @@ impl wireless_ath12k::srng_hw::Io for InitIo {
     fn publish_dma(&mut self) {}
 }
 
-fn initialize(receive: bool) -> Result<wireless_ath12k::ce_hw::Initialized, String> {
+fn initialize(identity: Identity) -> Result<wireless_ath12k::ce_hw::Initialized, String> {
     use wireless_ath12k::{
         ce_hw::{Chip, Memory, Plan, Setup},
         srng_hw::DmaRegion,
     };
-    let (profile, memory) = if receive {
+    let (profile, memory) = if identity == PIPE {
         (
             HostPipe {
                 destination_entries: 4,
@@ -373,7 +376,7 @@ fn initialize(receive: bool) -> Result<wireless_ath12k::ce_hw::Initialized, Stri
         (
             HostPipe {
                 source_entries: 4,
-                ..ce_profile::HOST[4]
+                ..ce_profile::HOST[usize::from(identity.pipe)]
             },
             Memory {
                 source: Some(check(DmaRegion::new(0x10000, 64))?),
@@ -384,7 +387,7 @@ fn initialize(receive: bool) -> Result<wireless_ath12k::ce_hw::Initialized, Stri
     };
     Ok(check(Plan::new(Setup {
         chip: Chip::Ipq5332,
-        identity: if receive { PIPE } else { TX_PIPE },
+        identity,
         profile,
         memory,
         read_pointers: check(DmaRegion::new(0x30000, 512))?,
@@ -397,7 +400,7 @@ fn tx_ring<'a>(
     backend: Backend,
     slots: &'a mut [OwnerSlot<u32>],
 ) -> Result<Tx<'a, u32, Backend>, String> {
-    let initialized = initialize(false)?.tx.ok_or("source")?;
+    let initialized = initialize(TX_PIPE)?.tx.ok_or("source")?;
     check(Tx::new(initialized, backend, slots))
 }
 
@@ -406,6 +409,157 @@ fn rx_ring<'a>(
     status: Backend,
     slots: &'a mut [OwnerSlot<u32>],
 ) -> Result<Rx<'a, u32, Backend, Backend>, String> {
-    let initialized = initialize(true)?.rx.ok_or("receive")?;
+    let initialized = initialize(PIPE)?.rx.ok_or("receive")?;
     check(Rx::new(initialized, dest, status, slots))
+}
+
+fn htc_transport(boot: BootIdentity, pipe: u8) -> Result<(Transport, Endpoint), String> {
+    let mut transport = check(Transport::new(
+        boot,
+        Ready {
+            credits: 8,
+            credit_size: 256,
+            max_endpoints: 9,
+            extended: None,
+        },
+        1,
+        (0, 1),
+    ))?;
+    let endpoint = check(transport.bind(
+        Service::WMI,
+        ConnectResponse {
+            service: Service::WMI,
+            status: 0,
+            endpoint: 1,
+            max_message: 2048,
+            metadata: &[],
+        },
+        (pipe, 2),
+    ))?;
+    Ok((transport, endpoint))
+}
+
+fn htc_send(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    owner: u32,
+    length: u16,
+) -> Result<Option<ce_owner::HtcSend<u32>>, String> {
+    let reservation = check(transport.prepare(endpoint, usize::from(length - 8)))?;
+    Ok(Some(ce_owner::HtcSend {
+        buffer: buffer(owner, length)?.ok_or("missing buffer")?,
+        reservation,
+    }))
+}
+
+#[test]
+fn htc_batch_preserves_credits_and_owners_until_one_doorbell() -> Result<(), String> {
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(initialized, backend.clone(), &mut slots))?;
+    let (mut transport, endpoint) = htc_transport(HTC_PIPE.boot, HTC_PIPE.pipe)?;
+    let mut pending = [
+        htc_send(&mut transport, endpoint, 1, 256)?,
+        htc_send(&mut transport, endpoint, 2, 257)?,
+        htc_send(&mut transport, endpoint, 3, 128)?,
+    ];
+    assert_eq!(transport.reserved(endpoint), 4);
+    backend.0.borrow_mut().fail_at = Some(1);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending),
+        Err(IoError::Io("write"))
+    );
+    assert!(pending.iter().all(Option::is_some));
+    assert_eq!(transport.reserved(endpoint), 4);
+    assert_eq!(
+        backend
+            .0
+            .borrow()
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Head(_)))
+            .count(),
+        0
+    );
+    backend.0.borrow_mut().fail_at = None;
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending))?,
+        3
+    );
+    assert!(pending.iter().all(Option::is_none));
+    assert_eq!(transport.reserved(endpoint), 0);
+    assert_eq!(transport.available(endpoint), 4);
+    assert_eq!(
+        backend
+            .0
+            .borrow()
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Head(_)))
+            .count(),
+        1
+    );
+    let mut retry = [htc_send(&mut transport, endpoint, 4, 256)?];
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut retry))?,
+        0
+    );
+    assert_eq!(transport.reserved(endpoint), 1);
+    backend.remote(12);
+    assert_eq!(check(tx.refresh(HTC_PIPE))?, 3);
+    for id in 1..=3 {
+        assert_eq!(
+            check(tx.complete(HTC_PIPE))?
+                .ok_or("missing completion")?
+                .into_owner(),
+            id
+        );
+    }
+    assert_eq!(transport.available(endpoint), 3);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut retry))?,
+        1
+    );
+    backend.remote(0);
+    assert_eq!(check(tx.refresh(HTC_PIPE))?, 1);
+    assert_eq!(
+        check(tx.complete(HTC_PIPE))?
+            .ok_or("missing completion")?
+            .into_owner(),
+        4
+    );
+    assert_eq!(transport.available(endpoint), 3);
+    Ok(())
+}
+
+#[test]
+fn htc_preflight_rejects_wrong_pipe_boot_and_extent_without_writes() -> Result<(), String> {
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(initialized, backend.clone(), &mut slots))?;
+    for (boot, pipe, expected) in [
+        (HTC_PIPE.boot, TX_PIPE.pipe, transport::Error::WrongPipe),
+        (STALE.boot, HTC_PIPE.pipe, transport::Error::WrongBoot),
+        (HTC_PIPE.boot, HTC_PIPE.pipe, transport::Error::FrameLength),
+    ] {
+        let (mut transport, endpoint) = htc_transport(boot, pipe)?;
+        let mut pending = [htc_send(&mut transport, endpoint, 1, 256)?];
+        if expected == transport::Error::FrameLength {
+            pending.as_mut_slice()[0]
+                .as_mut()
+                .ok_or("missing send")?
+                .buffer = buffer(1, 255)?.ok_or("missing buffer")?;
+        }
+        assert_eq!(
+            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending),
+            Err(IoError::Owner(ce_owner::Error::Transport(expected)))
+        );
+        let send = pending[0].take().ok_or("missing rejected send")?;
+        check(transport.cancel(send.reservation))?;
+        assert_eq!(transport.available(endpoint), 8);
+    }
+    assert!(backend.0.borrow().events.is_empty());
+    Ok(())
 }

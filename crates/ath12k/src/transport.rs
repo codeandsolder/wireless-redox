@@ -49,6 +49,8 @@ pub enum Error {
     CreditOverflow,
     WrongBoot,
     InvalidReservation,
+    WrongPipe,
+    FrameLength,
     Wire(htc::Error),
 }
 
@@ -332,6 +334,46 @@ impl Transport {
             state.available += reservation.credits;
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_ce_publication(
+        &self,
+        boot: BootIdentity,
+        pipe: u8,
+        reservation: &Reservation,
+        frame_bytes: u16,
+        totals: &mut [u32; htc::ENDPOINT_COUNT as usize],
+    ) -> Result<(), Error> {
+        if self.boot != boot || reservation.boot != boot {
+            return Err(Error::WrongBoot);
+        }
+        let endpoint = reservation.header.endpoint;
+        let state = self.state(endpoint);
+        let binding = state.binding.ok_or(Error::InvalidReservation)?;
+        if binding.tx_pipe != pipe {
+            return Err(Error::WrongPipe);
+        }
+        if u32::from(frame_bytes) != u32::from(reservation.header.payload_len) + 8 {
+            return Err(Error::FrameLength);
+        }
+        let total = &mut totals[usize::from(endpoint.get())];
+        let next = total
+            .checked_add(reservation.credits)
+            .ok_or(Error::InvalidReservation)?;
+        if next > state.reserved {
+            return Err(Error::InvalidReservation);
+        }
+        *total = next;
+        Ok(())
+    }
+
+    // Only the CE owner calls this after validating the entire batch with
+    // exclusive access to this transport and successfully staging every
+    // descriptor. No fallible operation remains before the doorbell.
+    pub(crate) fn commit_ce_publications(&mut self, totals: [u32; htc::ENDPOINT_COUNT as usize]) {
+        for (state, credits) in self.endpoints.iter_mut().zip(totals) {
+            state.reserved -= credits;
+        }
     }
 
     /// Consume the reservation after successful CE publication. Do not
