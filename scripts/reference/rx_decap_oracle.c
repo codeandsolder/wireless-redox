@@ -84,7 +84,7 @@ static u8 *skb_pull(struct sk_buff *skb,size_t length) {
     if (length>skb->len) abort();
     skb->len-=length; skb->data+=length; return skb->data;
 }
-static u8 *skb_push(struct sk_buff *skb,size_t length) {
+static void *skb_push(struct sk_buff *skb,size_t length) {
     skb->len+=length; skb->data-=length; return skb->data;
 }
 #define pskb_pull skb_pull
