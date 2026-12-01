@@ -393,3 +393,15 @@ The event includes the verified first TSC in little-endian wire order;
 ordinary netlink integers use native endianness. Userspace retains the
 existing TKIP countermeasure policy. The kernel generic-netlink adapter
 must bind the event to the live interface and MLME multicast group.
+
+### Management action classification and receive protection
+
+`scripts/management-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+extracts the original action category and public action enums and three
+predicates from `include/linux/ieee80211.h`. Compares all 65,536 category
+and action-code combinations against the shared native classifier.
+`pmf` tests exercise native clear/BIP/AEAD admission, separate management
+PN domain, no cleartext downgrade during BIGTK recovery, and strict
+group-privacy versus integrity protection. The WMI management admission
+requires the actual live link and retained IV/tag for AEAD; the kernel
+provider must qualify hardware plaintext or verify the cryptographic tag.

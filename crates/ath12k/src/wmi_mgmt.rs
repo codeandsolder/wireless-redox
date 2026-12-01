@@ -8,14 +8,15 @@
 //! bounded by its own TLV, not by the enclosing HTC message.
 
 use crate::{
-    peer::{self, LinkId, Registry},
+    peer::{self, LinkId, Registry, Resolved},
     transport::BootIdentity,
     wmi::{self, Message, MessageId, Tag},
 };
-use wireless_ieee80211::frame::Frame;
+use wireless_ieee80211::{frame::Frame, management::Header};
 use wireless_mac80211::{
-    bip::{self, Binding, Crypto},
-    rx_security::{BipKeys, Proof, Scope},
+    bip::{Binding, Crypto},
+    pmf::{self, Admitted, Decrypt, Peer},
+    rx_security::{BipKeys, Keys, Scope},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,7 +74,8 @@ pub enum Error {
     WrongRadio,
     Cac,
     Peer(peer::Error),
-    Bip(bip::Error),
+    Protection(pmf::Error),
+    WrongAssociation,
 }
 
 impl From<wmi::Error> for Error {
@@ -86,9 +88,9 @@ impl From<peer::Error> for Error {
         Self::Peer(error)
     }
 }
-impl From<bip::Error> for Error {
-    fn from(error: bip::Error) -> Self {
-        Self::Bip(error)
+impl From<pmf::Error> for Error {
+    fn from(error: pmf::Error) -> Self {
+        Self::Protection(error)
     }
 }
 
@@ -182,23 +184,11 @@ impl<'a> Received<'a> {
         self.bytes
     }
 
-    /// Authenticate a group management MPDU on the selected live VIF link.
-    ///
-    /// The caller resolves the firmware pdev ID to its actual radio and
-    /// selects the association's link/BSSID. WMI supplies neither a vdev
-    /// nor a peer ID; do not infer one from a numeric pdev or frame address.
-    /// No hardware-decrypted bit substitutes for BIP authentication here.
-    ///
-    /// # Errors
-    /// Rejects stale boots, wrong radio/link, CAC, firmware errors,
-    /// mismatched transmitter/BSSID, malformed MMIE, replay or MIC failure.
-    pub fn admit_bip<K>(
+    fn resolve(
         &self,
         registry: &Registry<'_>,
         route: ReceiveLink,
-        keys: &mut BipKeys<K>,
-        crypto: &mut impl Crypto<K>,
-    ) -> Result<(&'a [u8], Proof), Error> {
+    ) -> Result<(Resolved, Frame<'a>, Header), Error> {
         if self.metadata.pdev != route.firmware_pdev {
             return Err(Error::WrongRadio);
         }
@@ -215,6 +205,34 @@ impl<'a> Received<'a> {
         {
             return Err(Error::WrongRadio);
         }
+        let frame = Frame::parse(self.bytes).map_err(|_| Error::InvalidFrame)?;
+        let header = Header::parse(frame).map_err(pmf::Error::from)?;
+        if header.addresses.transmitter != peer.spec.address
+            || header.addresses.bssid != Some(route.bssid)
+            || (!header.group() && header.addresses.receiver != route.local)
+        {
+            return Err(Error::WrongAssociation);
+        }
+        Ok((peer, frame, header))
+    }
+
+    /// Admit clear and BIP management frames on a live association. The
+    /// association owns policy; missing crypto keys cannot relax it.
+    /// # Errors
+    /// Rejects stale boot/radio/link, CAC, firmware errors, bad addresses,
+    /// missing required protection or invalid BIP.
+    pub fn admit_clear<K>(
+        &self,
+        registry: &Registry<'_>,
+        route: ReceiveLink,
+        policy: Peer,
+        keys: Option<&mut BipKeys<K>>,
+        crypto: &mut impl Crypto<K>,
+    ) -> Result<Admitted<'a>, Error> {
+        let (peer, _, _) = self.resolve(registry, route)?;
+        if policy == Peer::Unknown {
+            return Err(Error::WrongAssociation);
+        }
         let binding = Binding {
             scope: Scope::Group {
                 peer: peer.station.generation(),
@@ -223,7 +241,39 @@ impl<'a> Received<'a> {
             transmitter: peer.spec.address,
             bssid: route.bssid,
         };
-        Ok(bip::verify(keys, binding, self.bytes, crypto)?)
+        Ok(pmf::clear_or_bip(
+            self.bytes, policy, binding, keys, crypto,
+        )?)
+    }
+
+    /// Admit a protected management MPDU with retained extended IV/tag.
+    /// The provider must authenticate the exact frame, or qualify firmware
+    /// plaintext with the negotiated hardware profile; Protected alone is
+    /// not proof. MLO uses the actual link addresses, before translation.
+    /// # Errors
+    /// Invalid radio/association or protection, stale key/PN, failed
+    /// authentication or malformed plaintext management body.
+    pub fn admit_encrypted<K>(
+        &self,
+        registry: &Registry<'_>,
+        route: ReceiveLink,
+        policy: Peer,
+        keys: &mut Keys<K>,
+        crypto: &mut impl Decrypt<K>,
+        scratch: &'a mut [u8],
+    ) -> Result<Admitted<'a>, Error> {
+        let (peer, frame, header) = self.resolve(registry, route)?;
+        let scope = if header.group() {
+            Scope::Group {
+                peer: peer.station.generation(),
+                link: peer.link.generation(),
+            }
+        } else {
+            Scope::Pairwise {
+                peer: peer.station.generation(),
+            }
+        };
+        Ok(pmf::encrypted(frame, policy, scope, keys, crypto, scratch)?)
     }
 }
 
@@ -237,5 +287,6 @@ pub struct ReceiveLink {
     pub firmware_pdev: u32,
     pub link: LinkId,
     pub bssid: [u8; 6],
+    pub local: [u8; 6],
     pub cac_running: bool,
 }

@@ -516,6 +516,13 @@ impl<K> BipKeys<K> {
         self.receive_only
     }
 
+    /// Once a beacon key has been staged in this association, absence or
+    /// retirement of a currently live key cannot reopen clear beacons.
+    #[must_use = "retain beacon protection through rekey and recovery"]
+    pub fn beacon_protection_required(&self) -> bool {
+        self.slots[2..].iter().any(Option::is_some)
+    }
+
     /// Burn a transmit IPN before authentication or publication. It cannot
     /// be reused after crypto failure or a dropped packet.
     /// # Errors

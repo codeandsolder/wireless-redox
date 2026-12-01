@@ -9,10 +9,19 @@ use wireless_ath12k::{
 };
 use wireless_mac80211::{
     bip::{self, Binding, Crypto, Input},
+    pmf::{self, Peer},
     rx_fragments::PacketNumber,
     rx_security::{BipAlgorithm, BipKeys, Install, Outcome, Scope, Traffic},
 };
 
+const LOCAL: [u8; 6] = [2, 11, 12, 13, 14, 15];
+const POLICY: Peer = Peer::Known {
+    associated: true,
+    pmf: true,
+    pairwise_required: true,
+    beacon_required: false,
+    encrypted_association: false,
+};
 const ADDRESS: [u8; 6] = [2, 1, 2, 3, 4, 5];
 const BOOT: BootIdentity = BootIdentity {
     device: NonZeroU64::MIN,
@@ -208,6 +217,7 @@ fn bip_admission_is_bound_to_boot_radio_association_and_error_free_event() -> Te
         firmware_pdev: 7,
         link,
         bssid: ADDRESS,
+        local: LOCAL,
         cac_running: false,
     };
     let mut tx = check(BipKeys::new_management(scope, false))?;
@@ -247,20 +257,21 @@ fn bip_admission_is_bound_to_boot_radio_association_and_error_free_event() -> Te
     ] {
         assert_eq!(
             received
-                .admit_bip(&registry, wrong, &mut rx, &mut crypto)
+                .admit_clear(&registry, wrong, POLICY, Some(&mut rx), &mut crypto)
                 .err(),
             Some(Error::WrongRadio)
         );
     }
     assert_eq!(
         received
-            .admit_bip(
+            .admit_clear(
                 &registry,
                 ReceiveLink {
                     cac_running: true,
                     ..route
                 },
-                &mut rx,
+                POLICY,
+                Some(&mut rx),
                 &mut crypto
             )
             .err(),
@@ -269,25 +280,27 @@ fn bip_admission_is_bound_to_boot_radio_association_and_error_free_event() -> Te
     let bad = message(&frame, length, 0x10)?;
     assert_eq!(
         check(Received::parse(&bad))?
-            .admit_bip(&registry, route, &mut rx, &mut crypto)
+            .admit_clear(&registry, route, POLICY, Some(&mut rx), &mut crypto)
             .err(),
         Some(Error::ReceiveStatus)
     );
     assert_eq!(crypto.calls, 1);
-    let (stripped, proof) = check(received.admit_bip(&registry, route, &mut rx, &mut crypto))?;
-    assert_eq!(stripped, &frame[..26]);
-    assert_eq!(proof.identity(), rx_key);
+    let admitted =
+        check(received.admit_clear(&registry, route, POLICY, Some(&mut rx), &mut crypto))?;
+    assert_eq!(admitted.wire_header, &frame[..24]);
+    assert_eq!(admitted.body, &frame[24..26]);
+    assert_eq!(admitted.proof.ok_or("proof")?.identity(), rx_key);
     assert_eq!(
         check(rx.floor(rx_key, Traffic::Management))?.map(PacketNumber::get),
         Some(1)
     );
     assert!(matches!(
-        received.admit_bip(&registry, route, &mut rx, &mut crypto),
-        Err(Error::Bip(bip::Error::Key(_)))
+        received.admit_clear(&registry, route, POLICY, Some(&mut rx), &mut crypto),
+        Err(Error::Protection(pmf::Error::Bip(bip::Error::Key(_))))
     ));
     check(registry.begin_delete(link))?;
     assert!(matches!(
-        received.admit_bip(&registry, route, &mut rx, &mut crypto),
+        received.admit_clear(&registry, route, POLICY, Some(&mut rx), &mut crypto),
         Err(Error::Peer(_))
     ));
     assert_eq!(crypto.calls, 2);
