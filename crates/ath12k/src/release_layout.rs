@@ -56,7 +56,6 @@ pub enum Route {
 pub struct Layout<'a> {
     tx: &'a [u8],
     rx: RxManagers,
-    ring_mask: u8,
 }
 
 impl<'a> Layout<'a> {
@@ -93,7 +92,6 @@ impl<'a> Layout<'a> {
                 refill,
                 release_ring: rx_ring,
             },
-            ring_mask,
         })
     }
 
@@ -130,19 +128,30 @@ impl<'a> Layout<'a> {
 
     #[must_use = "program the per-ring hardware cookie-conversion enable bits"]
     pub const fn conversion_mask(self) -> u32 {
-        (self.ring_mask as u32) << 1
-    }
-}
-
-const fn profile(tx: &'static [u8], refill: u8, rx_ring: u8) -> Layout<'static> {
-    match Layout::new(tx, refill, rx_ring, 8) {
-        Ok(layout) => layout,
-        Err(_) => unreachable!(),
+        let mut mask = 1u32 << (self.rx.release_ring() + 1);
+        let mut index = 0;
+        while index < self.tx.len() {
+            mask |= 1u32 << (self.tx[index] + 1);
+            index += 1;
+        }
+        mask
     }
 }
 
 /// The Wave 7 IPQ5332 and hybrid QCN6432 configuration (patch 733).
-pub const WAVE7: Layout<'static> = profile(&[0, 1, 2, 3], SW0 + 5, 5);
+pub const WAVE7: Layout<'static> = Layout {
+    tx: &[0, 1, 2, 3],
+    rx: RxManagers {
+        refill: SW0 + 5,
+        release_ring: 5,
+    },
+};
 
 /// QCN9274 reference configuration, with nonconsecutive TX completions.
-pub const QCN9274: Layout<'static> = profile(&[0, 1, 2, 4], SW0 + 3, 3);
+pub const QCN9274: Layout<'static> = Layout {
+    tx: &[0, 1, 2, 4],
+    rx: RxManagers {
+        refill: SW0 + 3,
+        release_ring: 3,
+    },
+};

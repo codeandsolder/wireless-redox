@@ -352,3 +352,27 @@ fn malformed_ring_entries_cannot_become_packet_owners() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn wave7_rx_release_manager_does_not_alias_tx_ring_three() -> Result<(), String> {
+    use wireless_ath12k::release_layout::QCN9274;
+    for converted in [false, true] {
+        let cookie = check(Cookie::new(1, 2))?;
+        let mut descriptor = [0; 8];
+        descriptor[2] = 2;
+        if converted {
+            descriptor[0] = 0x1000;
+            descriptor[2] |= (1 << 16) | (u32::from(WAVE7.rx().release()) << 9);
+            descriptor[7] = cookie.raw() << 8;
+        } else {
+            descriptor[1] = (cookie.raw() << 12) | (u32::from(WAVE7.rx().release()) << 8);
+        }
+        let wire = bytes(descriptor);
+        assert!(WbmRelease::parse(&wire, WAVE7.rx()).is_ok());
+        assert_eq!(
+            WbmRelease::parse(&wire, QCN9274.rx()),
+            Err(rx_wire::Error::InvalidReturnManager)
+        );
+    }
+    Ok(())
+}

@@ -340,7 +340,7 @@ impl<'a, T> Pool<'a, T> {
     pub fn claim(&mut self, completion: Resolved) -> Result<Reaped<T>, ClaimError> {
         let origin = completion.origin();
         let event = completion.event();
-        if matches!(event,Event::Wbm(entry) if entry.manager()!=self.managers.release()s.refill()) {
+        if matches!(event,Event::Wbm(entry) if entry.manager()!=self.managers.release()) {
             return Err(ClaimError {
                 reason: Error::WrongManager,
                 completion,
