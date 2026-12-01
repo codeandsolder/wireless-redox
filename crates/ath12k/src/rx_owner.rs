@@ -12,6 +12,7 @@ use core::num::NonZeroU16;
 use crate::{
     cookie::Cookie,
     cookie_pool::{self, Identity, Layout, Pool as CookiePool},
+    release_layout::RxManagers,
     rx_route::{Event, Origin, Resolved},
     rx_wire::{self, REFILL_BYTES, Window},
     srng::{self, Slot, Source, SourceIo},
@@ -195,26 +196,23 @@ impl<T> CpuBuffer<T> {
 #[derive(Debug)]
 pub struct Pool<'a, T> {
     slots: CookiePool<'a, Buffer<T>>,
-    manager: u8,
+    managers: RxManagers,
 }
 
 impl<'a, T> Pool<'a, T> {
     /// # Errors
-    /// Rejects invalid page geometry, occupied storage or invalid RBM.
+    /// Rejects invalid page geometry, occupied storage.
     pub fn new(
         boot: BootIdentity,
         first_page: u16,
         pages: NonZeroU16,
-        manager: u8,
+        managers: RxManagers,
         slots: &'a mut [OwnerSlot<T>],
     ) -> Result<Self, Error> {
-        if manager > 15 {
-            return Err(Error::Wire(rx_wire::Error::InvalidReturnManager));
-        }
         let layout = Layout::new(first_page, pages, NonZeroU16::MIN)?;
         Ok(Self {
             slots: CookiePool::new(boot, layout, 0, slots)?,
-            manager,
+            managers,
         })
     }
 
@@ -239,7 +237,7 @@ impl<'a, T> Pool<'a, T> {
         };
         let identity = reservation.identity();
         let result = window
-            .refill(identity.cookie, self.manager)
+            .refill(identity.cookie, self.managers.refill())
             .map_err(|error| Stop::Failure(error.into()))
             .and_then(|bytes| write(&bytes).map_err(Stop::Write));
         if let Err(error) = result {
@@ -342,7 +340,7 @@ impl<'a, T> Pool<'a, T> {
     pub fn claim(&mut self, completion: Resolved) -> Result<Reaped<T>, ClaimError> {
         let origin = completion.origin();
         let event = completion.event();
-        if matches!(event,Event::Wbm(entry) if entry.manager()!=self.manager) {
+        if matches!(event,Event::Wbm(entry) if entry.manager()!=self.managers.release()s.refill()) {
             return Err(ClaimError {
                 reason: Error::WrongManager,
                 completion,

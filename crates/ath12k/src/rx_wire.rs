@@ -7,13 +7,12 @@
 //! address/converted-cookie overlays differ. No device pointer is
 //! dereferenced by these codecs.
 
-use crate::cookie::Cookie;
+use crate::{cookie::Cookie, release_layout::RxManagers};
 
 pub const REFILL_BYTES: usize = 8;
 pub const RECEIVE_BYTES: usize = 32;
 pub const RX_DMA_BYTES: u16 = 2048;
 pub const RX_DMA_ALIGNMENT: u64 = 128;
-pub const SW3_RETURN_MANAGER: u8 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -369,7 +368,7 @@ impl WbmRelease {
     /// Rejects non-MSDU descriptors, unexpected release sources or return
     /// manager. The latter is the configured RX return manager for the
     /// device, not a TX ring or firmware-status field.
-    pub fn parse(bytes: &[u8], manager: u8) -> Result<Self, Error> {
+    pub fn parse(bytes: &[u8], managers: RxManagers) -> Result<Self, Error> {
         let words = words(bytes)?;
         if (words[2] >> 6) & 7 != 0 {
             return Err(Error::UnexpectedReleaseType);
@@ -380,7 +379,7 @@ impl WbmRelease {
             _ => return Err(Error::UnexpectedReleaseSource),
         };
         let release = Self { words, source };
-        if manager > 15 || release.manager() != manager {
+        if release.manager() != managers.release() {
             return Err(Error::InvalidReturnManager);
         }
         Ok(release)

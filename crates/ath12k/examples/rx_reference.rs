@@ -3,9 +3,9 @@
 use std::io::{self, Write};
 use wireless_ath12k::{
     cookie::Cookie,
+    release_layout::{QCN9274, RxManagers, WAVE7},
     rx_wire::{
-        ErrorSource, LinkMetadata, MetadataVersion, PhysicalAddress, PushReason,
-        SW3_RETURN_MANAGER, WbmRelease, Window,
+        ErrorSource, LinkMetadata, MetadataVersion, PhysicalAddress, PushReason, WbmRelease, Window,
     },
 };
 
@@ -60,8 +60,8 @@ fn metadata(out: &mut impl Write) -> io::Result<()> {
     }
     Ok(())
 }
-fn release(out: &mut impl Write, bytes: &[u8; 32]) -> io::Result<()> {
-    let Ok(decoded) = WbmRelease::parse(bytes, SW3_RETURN_MANAGER) else {
+fn release(out: &mut impl Write, bytes: &[u8; 32], managers: RxManagers) -> io::Result<()> {
+    let Ok(decoded) = WbmRelease::parse(bytes, managers) else {
         return writeln!(out, "0");
     };
     let source = match decoded.source() {
@@ -92,7 +92,7 @@ fn release(out: &mut impl Write, bytes: &[u8; 32]) -> io::Result<()> {
         u8::from(decoded.internal_error())
     )
 }
-fn releases(out: &mut impl Write) -> io::Result<()> {
+fn releases(out: &mut impl Write, managers: RxManagers) -> io::Result<()> {
     let mut random = 0x1357_9bdf;
     for index in 0..65536_u32 {
         let mut words = core::array::from_fn::<_, 8, _>(|_| next_word(&mut random));
@@ -114,7 +114,7 @@ fn releases(out: &mut impl Write) -> io::Result<()> {
         for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             *chunk = word.to_le_bytes();
         }
-        release(out, &bytes)?;
+        release(out, &bytes, managers)?;
     }
     Ok(())
 }
@@ -122,6 +122,8 @@ fn main() -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     refill(&mut out)?;
     metadata(&mut out)?;
-    releases(&mut out)?;
+    for layout in [QCN9274, WAVE7] {
+        releases(&mut out, layout.rx())?;
+    }
     out.flush()
 }

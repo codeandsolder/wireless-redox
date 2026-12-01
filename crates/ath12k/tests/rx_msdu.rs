@@ -6,12 +6,13 @@ use std::fmt::Debug;
 use std::rc::Rc;
 use wireless_ath12k::{
     cookie::{ConversionPage, Cookie, Directory},
+    release_layout::WAVE7,
     rx_compact::DESCRIPTOR_BYTES,
     rx_msdu::{Assembler, End, Error, Layout, Progress},
     rx_owner::{Buffer, CpuBuffer, OwnerSlot, Pool, Reaped},
     rx_poll::{self, Budget},
     rx_route::{Device, Group, LINKS, Link},
-    rx_wire::{ReoDestination, SW3_RETURN_MANAGER, WbmRelease, Window},
+    rx_wire::{ReoDestination, WbmRelease, Window},
     srng::{Geometry, RemoteIo, Source, SourceIo},
     transport::BootIdentity,
 };
@@ -103,10 +104,7 @@ fn create_one(
         Spec::Wbm { flags, code, .. } => {
             descriptor[8..12].copy_from_slice(&(2u32 | (u32::from(code) << 26)).to_le_bytes());
             descriptor[20..24].copy_from_slice(&flags.to_le_bytes());
-            check(group.wbm(
-                boot(1)?,
-                check(WbmRelease::parse(&descriptor, SW3_RETURN_MANAGER))?,
-            ))?
+            check(group.wbm(boot(1)?, check(WbmRelease::parse(&descriptor, WAVE7.rx()))?))?
         }
     };
     assert_eq!(resolved.cookie(), cookie);
@@ -146,14 +144,14 @@ fn fixture(
             boots[0],
             10,
             NonZeroU16::MIN,
-            SW3_RETURN_MANAGER,
+            WAVE7.rx(),
             &mut storage_a,
         ))?,
         check(Pool::new(
             boots[1],
             11,
             NonZeroU16::MIN,
-            SW3_RETURN_MANAGER,
+            WAVE7.rx(),
             &mut storage_b,
         ))?,
     ];
