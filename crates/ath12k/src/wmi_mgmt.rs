@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+// Wire layout from ath12k/wmi.h and wmi.c.
+// Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+//! Management RX event parsing and native BIP admission.
+//!
+//! WMI owns essential management RX delivery. The packet array is
+//! bounded by its own TLV, not by the enclosing HTC message.
+
+use crate::{
+    peer::{self, LinkId, Registry},
+    transport::BootIdentity,
+    wmi::{self, Message, MessageId, Tag},
+};
+use wireless_ieee80211::frame::Frame;
+use wireless_mac80211::{
+    bip::{self, Binding, Crypto},
+    rx_security::{BipKeys, Proof, Scope},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Status(u32);
+
+impl Status {
+    #[must_use = "retain firmware RX status flags"]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    #[must_use = "drop CRC, decrypt and key-cache failures"]
+    pub const fn fatal(self) -> bool {
+        self.0 & 0x29 != 0
+    }
+
+    #[must_use = "route Michael MIC failures to the security event path"]
+    pub const fn michael_failed(self) -> bool {
+        self.0 & 0x10 != 0
+    }
+
+    #[must_use = "BIP admission requires an error-free management event"]
+    pub const fn clean(self) -> bool {
+        self.0 == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Metadata {
+    pub channel: u32,
+    pub snr: u32,
+    pub rate: u32,
+    pub phy_mode: u32,
+    pub status: Status,
+    pub chain_rssi: [u32; 4],
+    pub flags: u32,
+    pub rssi: i32,
+    pub tsf_delta: u32,
+    pub tsf: u64,
+    pub pdev: u32,
+    pub frequency: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Wire(wmi::Error),
+    WrongMessage,
+    MissingHeader,
+    DuplicateHeader,
+    ShortHeader,
+    MissingFrame,
+    InvalidExtent,
+    InvalidFrame,
+    ReceiveStatus,
+    WrongRadio,
+    Cac,
+    Peer(peer::Error),
+    Bip(bip::Error),
+}
+
+impl From<wmi::Error> for Error {
+    fn from(error: wmi::Error) -> Self {
+        Self::Wire(error)
+    }
+}
+impl From<peer::Error> for Error {
+    fn from(error: peer::Error) -> Self {
+        Self::Peer(error)
+    }
+}
+impl From<bip::Error> for Error {
+    fn from(error: bip::Error) -> Self {
+        Self::Bip(error)
+    }
+}
+
+/// Complete WMI event. Frame bytes exclude TLV padding.
+#[derive(Clone, Copy, Debug)]
+pub struct Received<'a> {
+    metadata: Metadata,
+    bytes: &'a [u8],
+}
+
+impl<'a> Received<'a> {
+    /// # Errors
+    /// Requires one fixed header and the first frame array. Rejects a
+    /// declared length that would read beyond that array into another TLV.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let message = Message::parse(bytes)?;
+        if message.header.id != MessageId::MGMT_RX {
+            return Err(Error::WrongMessage);
+        }
+        let mut fixed = None;
+        let mut frame = None;
+        for tlv in message.tlvs.iter() {
+            match tlv.tag {
+                Tag::MGMT_RX_HEADER => {
+                    if fixed.replace(tlv.value).is_some() {
+                        return Err(Error::DuplicateHeader);
+                    }
+                }
+                Tag::ARRAY_BYTE if frame.is_none() => frame = Some(tlv.value),
+                _ => {}
+            }
+        }
+        let fixed = fixed
+            .ok_or(Error::MissingHeader)?
+            .first_chunk::<68>()
+            .ok_or(Error::ShortHeader)?;
+        let mut words = [0; 17];
+        for (word, chunk) in words.iter_mut().zip(fixed.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
+        }
+        let [
+            channel,
+            snr,
+            rate,
+            phy_mode,
+            length,
+            status,
+            rssi0,
+            rssi1,
+            rssi2,
+            rssi3,
+            flags,
+            rssi,
+            tsf_delta,
+            tsf_low,
+            tsf_high,
+            pdev,
+            frequency,
+        ] = words;
+        let bytes = frame
+            .ok_or(Error::MissingFrame)?
+            .get(..usize::try_from(length).map_err(|_| Error::InvalidExtent)?)
+            .ok_or(Error::InvalidExtent)?;
+        Frame::parse(bytes).map_err(|_| Error::InvalidFrame)?;
+        Ok(Self {
+            metadata: Metadata {
+                channel,
+                snr,
+                rate,
+                phy_mode,
+                status: Status(status),
+                chain_rssi: [rssi0, rssi1, rssi2, rssi3],
+                flags,
+                rssi: i32::from_le_bytes(rssi.to_le_bytes()),
+                tsf_delta,
+                tsf: u64::from(tsf_low) | (u64::from(tsf_high) << 32),
+                pdev,
+                frequency,
+            },
+            bytes,
+        })
+    }
+
+    #[must_use = "retain the original radio and PHY metadata"]
+    pub const fn metadata(&self) -> Metadata {
+        self.metadata
+    }
+
+    #[must_use = "use only the validated frame array"]
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Authenticate a group management MPDU on the selected live VIF link.
+    ///
+    /// The caller resolves the firmware pdev ID to its actual radio and
+    /// selects the association's link/BSSID. WMI supplies neither a vdev
+    /// nor a peer ID; do not infer one from a numeric pdev or frame address.
+    /// No hardware-decrypted bit substitutes for BIP authentication here.
+    ///
+    /// # Errors
+    /// Rejects stale boots, wrong radio/link, CAC, firmware errors,
+    /// mismatched transmitter/BSSID, malformed MMIE, replay or MIC failure.
+    pub fn admit_bip<K>(
+        &self,
+        registry: &Registry<'_>,
+        route: ReceiveLink,
+        keys: &mut BipKeys<K>,
+        crypto: &mut impl Crypto<K>,
+    ) -> Result<(&'a [u8], Proof), Error> {
+        if self.metadata.pdev != route.firmware_pdev {
+            return Err(Error::WrongRadio);
+        }
+        if route.cac_running {
+            return Err(Error::Cac);
+        }
+        if !self.metadata.status.clean() {
+            return Err(Error::ReceiveStatus);
+        }
+        let peer = registry.live_link(route.link)?;
+        if peer.boot != route.boot
+            || peer.spec.device != route.device
+            || peer.spec.pdev != route.pdev
+        {
+            return Err(Error::WrongRadio);
+        }
+        let binding = Binding {
+            scope: Scope::Group {
+                peer: peer.station.generation(),
+                link: peer.link.generation(),
+            },
+            transmitter: peer.spec.address,
+            bssid: route.bssid,
+        };
+        Ok(bip::verify(keys, binding, self.bytes, crypto)?)
+    }
+}
+
+/// Adapter-owned mapping of the WMI endpoint and firmware pdev identity
+/// to the association selected by the native VIF routing layer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceiveLink {
+    pub boot: BootIdentity,
+    pub device: u8,
+    pub pdev: u8,
+    pub firmware_pdev: u32,
+    pub link: LinkId,
+    pub bssid: [u8; 6],
+    pub cac_running: bool,
+}

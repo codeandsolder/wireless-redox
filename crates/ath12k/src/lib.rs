@@ -34,3 +34,4 @@ pub mod tx_owner;
 pub mod wbm;
 pub mod wmi;
 pub mod wmi_key;
+pub mod wmi_mgmt;

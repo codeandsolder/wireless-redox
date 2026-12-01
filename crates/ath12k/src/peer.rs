@@ -471,6 +471,25 @@ impl<'a> Registry<'a> {
         Ok(())
     }
 
+    /// Resolve an exact link incarnation selected by a live VIF association.
+    ///
+    /// # Errors
+    /// Rejects deleted, replaced, unmapped or inactive links.
+    pub fn live_link(&self, id: LinkId) -> Result<Resolved, Error> {
+        let link = self.link(id)?;
+        let origin = Origin {
+            device: link.spec.device,
+            boot: link.boot,
+            link: Some(link.spec.hardware_link),
+            pdev: Some(link.spec.pdev),
+        };
+        let resolved = self.resolve(origin, link.map.ok_or(Error::MissingMap)?.peer)?;
+        if resolved.link != id {
+            return Err(Error::MetadataMismatch);
+        }
+        Ok(resolved)
+    }
+
     /// Resolve a live link by device-local peer ID or MLD ID and source link.
     ///
     /// # Errors

@@ -14,6 +14,7 @@ impl MessageId {
     pub const SERVICE_AVAILABLE: Self = Self(3);
     pub const INSTALL_KEY: Self = Self(0x5009);
     pub const INSTALL_KEY_COMPLETE: Self = Self(0x5003);
+    pub const MGMT_RX: Self = Self(0x7001);
 
     #[must_use = "the identifier must fit the wire field"]
     pub const fn new(value: u32) -> Option<Self> {
@@ -65,6 +66,7 @@ impl Tag {
     pub const SERVICE_AVAILABLE: Self = Self(559);
     pub const INSTALL_KEY: Self = Self(96);
     pub const INSTALL_KEY_COMPLETE: Self = Self(42);
+    pub const MGMT_RX_HEADER: Self = Self(44);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
