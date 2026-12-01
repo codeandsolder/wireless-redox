@@ -60,6 +60,60 @@ pub enum Error {
     Bip(bip::Error),
 }
 
+/// Only these PMF rejections reach the userspace MLME notification path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NoticeKind {
+    Deauthentication,
+    Disassociation,
+    Beacon,
+}
+
+/// The exact rejected frame, not an accepted management operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Notice<'a> {
+    kind: NoticeKind,
+    bytes: &'a [u8],
+}
+
+impl<'a> Notice<'a> {
+    /// Select a notification from the rejection of these exact bytes.
+    /// The caller must pass the error returned by the live admission path;
+    /// arbitrary crypto or radio failures are not notification evidence.
+    #[must_use = "forward only the exact reportable rejected frame"]
+    pub fn from_rejection(bytes: &'a [u8], error: Error) -> Option<Self> {
+        let frame = Frame::parse(bytes).ok()?;
+        let header = Header::parse(frame).ok()?;
+        if header.control.protected() {
+            return None;
+        }
+        let kind = match (
+            error,
+            header.kind(frame.body()).ok()?,
+            header.control.subtype(),
+        ) {
+            (Error::Unprotected(Unprotected::Disconnect), Kind::Disconnect, 12) => {
+                NoticeKind::Deauthentication
+            }
+            (Error::Unprotected(Unprotected::Disconnect), Kind::Disconnect, 10) => {
+                NoticeKind::Disassociation
+            }
+            (Error::Unprotected(Unprotected::Beacon), Kind::Beacon, 8) => NoticeKind::Beacon,
+            _ => return None,
+        };
+        Some(Self { kind, bytes })
+    }
+
+    #[must_use = "select the exact nl80211 command"]
+    pub const fn kind(self) -> NoticeKind {
+        self.kind
+    }
+
+    #[must_use = "report the original rejected frame including its MAC header"]
+    pub const fn bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+}
+
 impl From<management::Error> for Error {
     fn from(error: management::Error) -> Self {
         Self::Header(error)
@@ -338,21 +392,23 @@ pub fn clear_or_bip<'a, K>(
         }),
         Plan::Encrypted => Err(Error::InvalidCrypto),
         Plan::Bip => {
-            // A discovery beacon can advertise protection before this
-            // association has a BIGTK. Do not waive authentication once
-            // the association or key owner requires it.
-            if header.kind(frame.body())? == Kind::Beacon && !beacon_required {
+            // The Linux beacon notification also covers an invalid BIGTK
+            // key class. A valid discovery MMIE before BIGTK installation
+            // is not evidence that the beacon was authenticated.
+            if header.kind(frame.body())? == Kind::Beacon {
                 if !management::mmie_candidates(Kind::Beacon, frame.body())
-                    .all(|index| (6..=7).contains(&index))
+                    .any(|index| (6..=7).contains(&index))
                 {
-                    return Err(Error::Bip(bip::Error::WrongKey));
+                    return Err(Error::Unprotected(Unprotected::Beacon));
                 }
-                return Ok(Admitted {
-                    header,
-                    wire_header: frame.header(),
-                    body: frame.body(),
-                    proof: None,
-                });
+                if !beacon_required {
+                    return Ok(Admitted {
+                        header,
+                        wire_header: frame.header(),
+                        body: frame.body(),
+                        proof: None,
+                    });
+                }
             }
             let keys = keys.ok_or(Error::MissingKey)?;
             let (stripped, proof) = bip::verify(keys, binding, bytes, crypto)?;

@@ -336,3 +336,91 @@ fn missing_and_reprogramming_beacon_keys_never_reopen_clear_admission() -> TestR
     assert_eq!(crypto.calls, 0);
     Ok(())
 }
+
+#[test]
+fn unprotected_notices_only_follow_reportable_rejections() -> TestResult {
+    use wireless_mac80211::pmf::{Notice, NoticeKind};
+    for (subtype, body, kind, reason) in [
+        (12, 2, NoticeKind::Deauthentication, Unprotected::Disconnect),
+        (10, 2, NoticeKind::Disassociation, Unprotected::Disconnect),
+        (8, 12, NoticeKind::Beacon, Unprotected::Beacon),
+    ] {
+        let bytes = frame(subtype, true, false, &vec![0; body]);
+        let notice = Notice::from_rejection(&bytes, Error::Unprotected(reason)).ok_or("notice")?;
+        assert_eq!(notice.kind(), kind);
+        assert_eq!(notice.bytes(), bytes);
+        for error in [
+            Error::Authentication,
+            Error::MissingKey,
+            Error::BeforeAssociation,
+            Error::Unprotected(Unprotected::Robust),
+        ] {
+            assert_eq!(Notice::from_rejection(&bytes, error), None);
+        }
+        let protected = frame(subtype, true, true, &vec![0; body]);
+        assert_eq!(
+            Notice::from_rejection(&protected, Error::Unprotected(reason)),
+            None
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn beacon_notices_follow_actual_admission() -> TestResult {
+    use wireless_mac80211::pmf::{Notice, NoticeKind};
+    let mut crypto = TestCrypto {
+        calls: 0,
+        fail: false,
+    };
+    let mut body = vec![0; 12];
+    body.extend([76, 16, 4, 0]);
+    body.extend([0; 14]);
+    let bytes = frame(8, true, false, &body);
+    let error = pmf::clear_or_bip(&bytes, ACTIVE, BINDING, None, &mut crypto)
+        .err()
+        .ok_or("wrong key class admitted")?;
+    assert_eq!(error, Error::Unprotected(Unprotected::Beacon));
+    assert_eq!(
+        Notice::from_rejection(&bytes, error)
+            .ok_or("notice")?
+            .kind(),
+        NoticeKind::Beacon
+    );
+    body[14] = 6;
+    let bytes = frame(8, true, false, &body);
+    assert!(
+        check(pmf::clear_or_bip(
+            &bytes,
+            ACTIVE,
+            BINDING,
+            None,
+            &mut crypto
+        ))?
+        .proof
+        .is_none()
+    );
+    let required = Peer::Known {
+        associated: true,
+        pmf: true,
+        pairwise_required: true,
+        beacon_required: true,
+        encrypted_association: false,
+    };
+    assert_eq!(
+        pmf::clear_or_bip(&bytes, required, BINDING, None, &mut crypto).err(),
+        Some(Error::MissingKey)
+    );
+    let bytes = frame(8, true, false, &[0; 12]);
+    let error = pmf::clear_or_bip(&bytes, required, BINDING, None, &mut crypto)
+        .err()
+        .ok_or("unprotected beacon admitted")?;
+    assert_eq!(
+        Notice::from_rejection(&bytes, error)
+            .ok_or("notice")?
+            .kind(),
+        NoticeKind::Beacon
+    );
+    assert_eq!(crypto.calls, 0);
+    Ok(())
+}
