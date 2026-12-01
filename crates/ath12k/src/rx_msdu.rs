@@ -345,12 +345,12 @@ impl<T> Packet<'_, T> {
     }
 
     #[must_use = "preserve first descriptor metadata"]
-    pub const fn first(&self) -> Event {
+    pub const fn first_event(&self) -> Event {
         self.geometry.first
     }
 
     #[must_use = "preserve final descriptor metadata"]
-    pub const fn last(&self) -> Event {
+    pub const fn last_event(&self) -> Event {
         self.geometry.last
     }
 }
