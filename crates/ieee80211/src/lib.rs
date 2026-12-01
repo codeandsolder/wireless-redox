@@ -4,7 +4,9 @@
 //! Wire-format data is borrowed from byte slices, not cast to packed C structs.
 #![no_std]
 
+pub mod block_ack;
 pub mod channel;
 pub mod element;
 pub mod frame;
+pub mod qos;
 pub mod sequence;

@@ -6,7 +6,10 @@
 //! Control and extension frame payloads have subtype-specific layouts and
 //! are deliberately not interpreted as management or data headers.
 
-use crate::sequence::SequenceControl;
+use crate::{
+    qos::{QosControl, Tid},
+    sequence::SequenceControl,
+};
 
 /// The protocol-version-zero frame type field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -224,17 +227,17 @@ impl<'a> Frame<'a> {
     }
 
     #[must_use = "the returned protocol value is not otherwise applied"]
-    pub fn qos_control(self) -> Option<u16> {
+    pub fn qos_control(self) -> Option<QosControl> {
         if !self.control.qos_data() {
             return None;
         }
         let offset = if self.control.four_address() { 30 } else { 24 };
         let bytes = self.header.get(offset..)?.first_chunk().copied()?;
-        Some(u16::from_le_bytes(bytes))
+        Some(QosControl::from_wire(bytes))
     }
 
     #[must_use = "the returned protocol value is not otherwise applied"]
-    pub fn tid(self) -> Option<u8> {
-        self.qos_control().map(|qos| qos.to_le_bytes()[0] & 15)
+    pub fn tid(self) -> Option<Tid> {
+        self.qos_control().map(QosControl::tid)
     }
 }

@@ -73,8 +73,11 @@ fn address_roles_and_qos() -> Result<(), HeaderError> {
                 bssid
             })
         );
-        assert_eq!(frame.qos_control(), Some(0x120e));
-        assert_eq!(frame.tid(), Some(14));
+        assert_eq!(
+            frame.qos_control(),
+            Some(wireless_ieee80211::qos::QosControl::from_wire([0x0e, 0x12]))
+        );
+        assert_eq!(frame.tid(), wireless_ieee80211::qos::Tid::new(14));
         assert_eq!(
             frame.sequence_control(),
             SequenceControl::new(Sequence::new(0xabc), 7)

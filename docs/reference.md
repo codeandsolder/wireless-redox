@@ -21,7 +21,7 @@ outside the fixed header parser. The channel mapping is not a regulatory check.
 
 ## Differential check
 
-`scripts/reference-parity.sh <backports-7.2.tar.zst> <scratch-dir> <configured-c-compiler-wrapper>`
+`scripts/reference-parity.sh <backports-7.2.tar.zst> <scratch-dir> <cargo-target-dir> <compiler> [args...]`
 checks the exact pinned archive SHA-256, extracts the original C function bodies
 and compares their outputs to the Rust implementation. Exhaustive domains:
 65,536 frame controls, 393,216 forward channel conversions and 16,777,216
@@ -30,3 +30,29 @@ serial-number pairs (two predicates per pair). Backports 7.2 has a higher
 match backports and do not conflate conversion with regulatory permission.
 The parser deliberately rejects nonzero protocol versions; the raw length
 helper retains Linux's bitfield behavior over all frame-control values.
+
+
+## MAC receive reorder oracle
+
+`scripts/reorder-parity.sh` accepts the same arguments as the protocol
+differential check. It compiles the original sequence helpers and receive
+reorder functions from the pinned backports archive's
+`net/mac80211/rx.c` using a small userspace packet-queue and timer harness.
+It compares the receive head, complete MPDU count, delivery order/path,
+and discarded packet ownership after each of 67,668 trace operations.
+Both checks run in shared CI using its configured sccache compiler.
+
+The randomized C comparison uses power-of-two windows and excludes the
+ambiguous half-range. Additional Rust tests cover all 1–1024 window sizes,
+non-power-of-two wraparound, filtered sequences, incomplete A-MSDUs,
+and wrapping timer ticks. The native implementation deliberately fixes
+absolute-sequence modulo aliasing at wrap, never delivers an incomplete
+A-MSDU solely because hardware marks that position filtered, and purges
+incomplete owners when their window position is retired.
+
+Receive reorder logic derives from Linux `net/mac80211/rx.c` and
+`agg-rx.c`, under GPL-2.0-only; original notices are retained in the Rust
+source. Block Ack and QoS field layouts derive from Linux
+`include/linux/ieee80211.h` and `net/mac80211/agg-rx.c`; BAR variant
+layouts were cross-checked against Wireshark's
+`epan/dissectors/packet-ieee80211.c` (structural format reference).

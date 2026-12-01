@@ -1,12 +1,14 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Compare the native Rust implementation to functions extracted verbatim from
-# the pinned backports archive. Usage: archive scratch-dir C-compiler-wrapper.
+# the pinned backports archive. Usage: archive scratch-dir target-dir compiler [args...].
 set -eu
 archive=$(realpath "${1:?backports-7.2.tar.zst required}")
 printf "%s  %s\n" "6ec76a4cb0988b5382b2fc5053610a56ada90b8ef6a5a4f2807cd433badb9454" "$archive" | sha256sum --check --status
 scratch=$(realpath "${2:?scratch directory required}")
-cc_wrapper=${3:?configured C compiler wrapper required}
+target=$(realpath -m "${3:?Cargo target directory required}")
+shift 3
+: "${1:?configured compiler command required}"
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d "$scratch/reference-parity.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
@@ -59,10 +61,10 @@ int main(void) {
     return fflush(stdout) == EOF;
 }
 C
-"$cc_wrapper" -std=c17 -O2 -Wall -Wextra -Werror -c "$work/oracle.c" -o "$work/oracle.o"
-"$cc_wrapper" "$work/oracle.o" -o "$work/oracle"
+"$@" -std=c17 -O2 -Wall -Wextra -Werror -c "$work/oracle.c" -o "$work/oracle.o"
+"$@" "$work/oracle.o" -o "$work/oracle"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
-cargo run --quiet --locked --offline --target-dir "$scratch/validation" -p wireless-ieee80211 --example reference_values > "$work/rust-values"
+cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ieee80211 --example reference_values > "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
 echo "Matched 65,536 header lengths, 393,216 channel mappings, and 16,777,216 sequence comparison pairs (two predicates each)."
