@@ -349,13 +349,13 @@ impl Headers {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Cursor {
+struct Cursor {
     piece: usize,
     offset: u32,
 }
 
 impl Cursor {
-    pub(crate) const fn new(header_length: u16) -> Self {
+    const fn new(header_length: u16) -> Self {
         Self {
             piece: 0,
             offset: header_length as u32,
