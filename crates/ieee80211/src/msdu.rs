@@ -69,13 +69,13 @@ impl<'a> Ethernet<'a> {
     }
 }
 
-/// Decode the six-byte SNAP encapsulation and EtherType if Linux would
+/// Decode the six-byte SNAP encapsulation and `EtherType` if Linux would
 /// translate it to Ethernet-II.
 #[must_use = "the tunnel determines which octets to remove from the MSDU"]
 pub fn tunnel(payload: &[u8]) -> Option<(u16, &[u8])> {
     let (header, remainder) = payload.split_first_chunk::<8>()?;
-    let [a, b, c, d, e, f, hi, lo] = *header;
-    let prefix = [a, b, c, d, e, f];
+    let [p0, p1, p2, p3, p4, p5, hi, lo] = *header;
+    let prefix = [p0, p1, p2, p3, p4, p5];
     let protocol = u16::from_be_bytes([hi, lo]);
     if prefix == BRIDGE_TUNNEL || (prefix == RFC1042 && !matches!(protocol, 0x80f3 | 0x8137)) {
         Some((protocol, remainder))
@@ -237,7 +237,7 @@ pub struct Aggregate<'a> {
     count: usize,
 }
 
-fn mesh_control_len(flags: u8) -> Result<usize, Error> {
+const fn mesh_control_len(flags: u8) -> Result<usize, Error> {
     match flags & 3 {
         0 => Ok(6),
         1 => Ok(12),
