@@ -405,3 +405,119 @@ fn replacement_topology_or_queue_inventory_faults_the_operation() -> TestResult 
         Ok(())
     })
 }
+
+fn complete_links(tx: &mut Transaction<'_>, links: [LinkId; 2]) -> TestResult {
+    for (device, link, boot) in [(0, links[0], BOOT), (1, links[1], BOOT2)] {
+        let mut lane = Lane::new(boot, device);
+        check(tx.reserve(link, &mut lane))?;
+        check(tx.publish(link, &mut lane))?;
+        check(tx.complete_wmi(
+            link,
+            &mut lane,
+            boot,
+            reply(device, 0, wmi_key::Kind::Pairwise),
+        ))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_reo_update_drains_pending_updates_without_publishing_key() -> TestResult {
+    with_station(|registry, station, links| {
+        let mut keys = Keys::new(
+            Scope::Pairwise {
+                peer: station.generation(),
+            },
+            false,
+        );
+        let op = stage(&mut keys)?;
+        let allocations = [
+            allocation(BOOT, NonZeroU64::MIN)?,
+            allocation(BOOT2, NonZeroU64::MIN)?,
+        ];
+        let mut queue_steps = allocations.map(QueueStep::new);
+        let mut link_steps = [None; 2];
+        let mut tx = check(Transaction::new(
+            registry,
+            station,
+            &mut keys,
+            op,
+            &mut link_steps,
+            &mut queue_steps,
+        ))?;
+        complete_links(&mut tx, links)?;
+        let mut qa = Queue::new(allocations[0], ());
+        let mut qb = Queue::new(allocations[1], ());
+        let mut pa = [None, None, None];
+        let mut pb = [None, None, None];
+        let mut ra = ring(BOOT, &mut pa)?;
+        let mut rb = ring(BOOT2, &mut pb)?;
+        check(tx.stage_reo(&mut ra, &mut qa, 0, write))?;
+        check(tx.stage_reo(&mut rb, &mut qb, 0, write))?;
+        assert_eq!(ra.publish(), 1);
+        assert_eq!(rb.publish(), 1);
+        let failed = status(NonZeroU16::MIN, 2)?;
+        check(tx.complete_reo(&mut qa, &check(ra.complete(BOOT, failed))?, 0))?;
+        assert_eq!(qa.state(), State::ReplayFaulted);
+        assert_eq!(
+            tx.finish(registry, &mut keys, &allocations),
+            Err(Error::Pending)
+        );
+        let success = status(NonZeroU16::MIN, 0)?;
+        check(tx.complete_reo(&mut qb, &check(rb.complete(BOOT2, success))?, 0))?;
+        assert_eq!(
+            check(tx.finish(registry, &mut keys, &allocations))?,
+            Outcome::Unknown
+        );
+        assert_eq!(keys.live(0), None);
+        assert_eq!(check(keys.phase(op.identity()))?, Phase::Faulted);
+        Ok(())
+    })
+}
+
+#[test]
+fn duplicate_unrelated_and_changed_queue_inventories_are_rejected() -> TestResult {
+    with_station(|registry, station, links| {
+        let mut keys = Keys::new(
+            Scope::Pairwise {
+                peer: station.generation(),
+            },
+            false,
+        );
+        let op = stage(&mut keys)?;
+        let allocation = allocation(BOOT, NonZeroU64::MIN)?;
+        let mut steps = [None; 2];
+        let mut duplicate = [QueueStep::new(allocation); 2];
+        assert!(matches!(
+            Transaction::new(registry, station, &mut keys, op, &mut steps, &mut duplicate),
+            Err(Error::Inventory)
+        ));
+        assert!(steps.iter().all(Option::is_none));
+        let unrelated = check(Allocation::new(
+            AllocationId {
+                boot: BOOT,
+                serial: NonZeroU64::MIN,
+            },
+            0x10000,
+            128,
+            Peer::Mld(10),
+            Tid::NON_QOS,
+        ))?;
+        let mut wrong = [QueueStep::new(unrelated)];
+        assert!(matches!(
+            Transaction::new(registry, station, &mut keys, op, &mut steps, &mut wrong),
+            Err(Error::Inventory)
+        ));
+        let mut empty = [];
+        let mut tx = check(Transaction::new(
+            registry, station, &mut keys, op, &mut steps, &mut empty,
+        ))?;
+        complete_links(&mut tx, links)?;
+        assert_eq!(
+            check(tx.finish(registry, &mut keys, &[allocation]))?,
+            Outcome::Unknown
+        );
+        assert_eq!(check(keys.phase(op.identity()))?, Phase::Faulted);
+        Ok(())
+    })
+}

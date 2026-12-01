@@ -296,7 +296,10 @@ fn deferred_fragment_replay_commit_and_key_scope_are_independent() -> Result<(),
         traffic,
         &consecutive,
     ))?))?;
-    assert_eq!(proof.range(), (consecutive[0], consecutive[1]));
+    assert_eq!(
+        proof.range(),
+        <(PacketNumber, PacketNumber)>::from(consecutive)
+    );
     Ok(())
 }
 
