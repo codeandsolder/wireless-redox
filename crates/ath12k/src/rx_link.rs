@@ -210,7 +210,7 @@ impl Descriptor {
         Ok(result)
     }
 
-    fn raw_entry(&self, index: usize) -> Entry {
+    const fn raw_entry(&self, index: usize) -> Entry {
         let word = 8 + index * 4;
         Entry {
             buffer: BufferAddress::decode(self.words[word], self.words[word + 1]),
@@ -308,7 +308,7 @@ impl Claim {
 
     /// Once the caller has resolved the packet disposition, transfer the
     /// link to a return request. An idle return requires all referenced
-    /// pages to have been handled separately; ReleaseList leaves page
+    /// pages to have been handled separately; `ReleaseList` leaves page
     /// retirement to WBM terminal completions.
     pub const fn return_request(self, action: Action) -> ReturnRequest {
         ReturnRequest {
@@ -351,7 +351,7 @@ pub struct ReturnReport<E> {
 }
 
 /// A host-created SW2WBM release entry. Unused fields are zeroed rather
-/// than ORing control bits into bytes left by the previous ring traversal.
+/// than combining control bits into bytes left by the previous ring traversal.
 fn release(address: BufferAddress, action: Action) -> Result<[u8; 32], Error> {
     let mut bytes = [0; 32];
     let encoded = address.encode().map_err(Error::Wire)?;
