@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Assemble RXDMA continuation buffers without copying their payloads.
-//! The ring flag delimits a logical MSDU; its final MSDU_END TLV supplies
+//!
+//! The ring flag delimits a logical MSDU; its final `MSDU_END` TLV supplies
 //! completion and geometry, with chip-specific metadata decoded separately.
 //! Keep the first and final descriptor metadata and every original page
 //! owner, rather than copying the last TLV over the first buffer.
@@ -46,7 +47,7 @@ impl Layout {
 }
 
 /// Decode these fields from the actual first/final synchronized RX TLVs,
-/// not an arbitrary intermediate buffer's incomplete MSDU_END data.
+/// not an arbitrary intermediate buffer's incomplete `MSDU_END` data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct End {
     pub length: u16,

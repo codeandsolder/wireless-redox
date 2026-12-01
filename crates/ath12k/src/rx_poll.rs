@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Separate RX descriptor work, logical MSDU budget and origin refill debt.
+//!
 //! A finite descriptor snapshot bounds malformed or continuation-only rings.
 //! Zero-budget NAPI polls are TX-only, including no page-pool operations.
 
@@ -25,6 +26,7 @@ pub struct Budget {
 }
 
 impl Budget {
+    #[must_use = "track descriptor and packet work for this poll"]
     pub const fn new(packets: u32, descriptor_limit: u32) -> Self {
         Self {
             packets,
