@@ -9,6 +9,7 @@ pub mod cookie;
 pub mod cookie_pool;
 pub mod htc;
 pub mod htt;
+pub mod key_program;
 pub mod peer;
 pub mod release_layout;
 pub mod reo;

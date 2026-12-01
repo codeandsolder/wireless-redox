@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::{NonZeroU16, NonZeroU64};
+use wireless_ath12k::{
+    htt::{MloPeerMap, PeerMap},
+    key_program::{Error, QueueStep, Transaction},
+    peer::{
+        Generations, LinkId, LinkSlot, LinkSpec, MLD_COUNT, Mode, Registry, StationId, StationSlot,
+    },
+    reo::{
+        self, Allocation, AllocationId, CommandRing, Kind, Peer, Pending, Queue, State, Ticket, Tid,
+    },
+    srng::{Geometry, RemoteIo, Slot, Source, SourceIo},
+    transport::BootIdentity,
+    wmi_key::{self, Lane, Target},
+};
+use wireless_mac80211::rx_security::{Algorithm, Install, Keys, Operation, Outcome, Phase, Scope};
+
+const BOOT: BootIdentity = BootIdentity {
+    device: NonZeroU64::MIN,
+    generation: NonZeroU64::MIN,
+};
+const BOOT2: BootIdentity = BootIdentity {
+    device: NonZeroU64::MIN.saturating_add(1),
+    ..BOOT
+};
+const ADDR: [u8; 6] = [2, 1, 2, 3, 4, 5];
+const ADDR2: [u8; 6] = [2, 6, 7, 8, 9, 10];
+const MLD: [u8; 6] = [2, 11, 12, 13, 14, 15];
+type TestResult = Result<(), String>;
+fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| format!("{e:?}"))
+}
+fn with_station(
+    test: impl FnOnce(&mut Registry<'_>, StationId, [LinkId; 2]) -> TestResult,
+) -> TestResult {
+    let mut generations = Generations::default();
+    let mut stations = [StationSlot::default(); 2];
+    let mut links = [LinkSlot::default(); 3];
+    let mut ids = [None; 128];
+    let mut mlds = [None; MLD_COUNT];
+    let mut boots = [None; 8];
+    boots[0] = Some(BOOT);
+    boots[1] = Some(BOOT2);
+    let mut registry = check(Registry::new(
+        &mut generations,
+        boots,
+        64,
+        &mut stations,
+        &mut links,
+        &mut ids,
+        &mut mlds,
+    ))?;
+    let station = check(registry.create_station(MLD, Mode::FirmwareMld))?;
+    let mut created = [None; 2];
+    for (device, address, boot) in [(0, ADDR, BOOT), (1, ADDR2, BOOT2)] {
+        let spec = LinkSpec {
+            device,
+            pdev: device,
+            hardware_link: device,
+            logical_link: device,
+            vdev: device,
+            address,
+        };
+        let link = check(registry.create_link(station, spec))?;
+        check(registry.map_link(
+            device,
+            boot,
+            PeerMap {
+                vdev: device,
+                peer: 12,
+                address,
+                hardware: None,
+            },
+        ))?;
+        check(registry.map_mld(
+            device,
+            boot,
+            MloPeerMap {
+                firmware_id: 9,
+                address: MLD,
+            },
+        ))?;
+        check(registry.activate(link))?;
+        created[usize::from(device)] = Some(link);
+    }
+    test(
+        &mut registry,
+        station,
+        [created[0].ok_or("link")?, created[1].ok_or("link")?],
+    )
+}
+fn stage(keys: &mut Keys<[u8; 16]>) -> Result<Operation, String> {
+    let mut proposed = Some([0x42; 16]);
+    let mut retired = None;
+    match check(keys.stage(0, Algorithm::Ccmp128, None, &mut proposed, &mut retired))? {
+        Install::Program(operation) => Ok(operation),
+        Install::Existing(_) => Err("existing".into()),
+    }
+}
+const fn reply(device: u8, status: u32, kind: wmi_key::Kind) -> wmi_key::Completion {
+    wmi_key::Completion {
+        target: Target {
+            vdev: device as u32,
+            peer: if device == 0 { ADDR } else { ADDR2 },
+            index: 0,
+            kind,
+        },
+        status,
+    }
+}
+fn allocation(boot: BootIdentity, serial: NonZeroU64) -> Result<Allocation, String> {
+    check(Allocation::new(
+        AllocationId { boot, serial },
+        0x10000,
+        128,
+        Peer::Mld(9),
+        Tid::NON_QOS,
+    ))
+}
+#[derive(Debug, Default)]
+struct Io {
+    writes: usize,
+}
+impl RemoteIo for Io {
+    fn read_remote(&mut self) -> u32 {
+        0
+    }
+    fn acquire_remote(&mut self) {}
+}
+impl SourceIo for Io {
+    fn publish_head(&mut self, _words: u32) {}
+}
+fn ring(
+    boot: BootIdentity,
+    pending: &mut [Option<Pending<Ticket>>],
+) -> Result<CommandRing<'_, Io, Ticket>, String> {
+    let source = Source::new(check(Geometry::new(3, 48))?, Io::default());
+    check(CommandRing::new(boot, source, pending))
+}
+fn write(io: &mut Io, slot: Slot, bytes: &[u8; 48]) -> Result<(), reo::Error> {
+    let number = u16::from_le_bytes([bytes[8], bytes[9]]);
+    if u32::from(number) != slot.index() + 1 {
+        return Err(reo::Error::InvalidCommandNumber);
+    }
+    io.writes += 1;
+    Ok(())
+}
+fn status(number: NonZeroU16, outcome: u32) -> Result<reo::Status, String> {
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&(u32::from(number.get()) | (outcome << 26)).to_le_bytes());
+    check(reo::Status::parse(Kind::UpdateQueue.status_tag(), &bytes))
+}
+
+#[test]
+fn both_link_and_queue_acknowledgements_are_required() -> TestResult {
+    with_station(|registry, station, links| {
+        let mut keys = Keys::new(
+            Scope::Pairwise {
+                peer: station.generation(),
+            },
+            false,
+        );
+        let op = stage(&mut keys)?;
+        let allocations = [
+            allocation(BOOT, NonZeroU64::MIN)?,
+            allocation(BOOT2, NonZeroU64::MIN)?,
+        ];
+        let mut queue_steps = allocations.map(QueueStep::new);
+        let mut link_steps = [None; 2];
+        let mut tx = check(Transaction::new(
+            registry,
+            station,
+            &mut keys,
+            op,
+            &mut link_steps,
+            &mut queue_steps,
+        ))?;
+        assert_eq!(
+            keys.finish_install(op, Outcome::Accepted),
+            Err(wireless_mac80211::rx_security::Error::Busy)
+        );
+        let mut duplicate_links = [None; 2];
+        let mut duplicate_queues = allocations.map(QueueStep::new);
+        assert!(matches!(
+            Transaction::new(
+                registry,
+                station,
+                &mut keys,
+                op,
+                &mut duplicate_links,
+                &mut duplicate_queues
+            ),
+            Err(Error::Key(wireless_mac80211::rx_security::Error::Busy))
+        ));
+        let mut a = Lane::new(BOOT, 0);
+        let mut b = Lane::new(BOOT2, 1);
+        let mut wrong = Lane::new(BOOT, 1);
+        assert_eq!(tx.reserve(links[0], &mut wrong), Err(Error::WrongStep));
+        let mut encoded = [0; 144];
+        assert_eq!(check(tx.encode(&keys, links[1], &mut encoded))?, 128);
+        assert_eq!(&encoded[112..128], &[0x42; 16]);
+        check(tx.reserve(links[0], &mut a))?;
+        check(tx.reserve(links[1], &mut b))?;
+        check(tx.publish(links[0], &mut a))?;
+        check(tx.publish(links[1], &mut b))?;
+        assert!(
+            tx.complete_wmi(
+                links[0],
+                &mut a,
+                BOOT2,
+                reply(0, 0, wmi_key::Kind::Pairwise)
+            )
+            .is_err()
+        );
+        check(tx.complete_wmi(
+            links[1],
+            &mut b,
+            BOOT2,
+            reply(1, 0, wmi_key::Kind::Pairwise),
+        ))?;
+        let mut qa = Queue::new(allocations[0], ());
+        let mut qb = Queue::new(allocations[1], ());
+        let mut pa = [None, None, None];
+        let mut pb = [None, None, None];
+        let mut ra = ring(BOOT, &mut pa)?;
+        let mut rb = ring(BOOT2, &mut pb)?;
+        assert!(tx.stage_reo(&mut ra, &mut qa, 0, write).is_err());
+        assert_eq!(
+            tx.finish(registry, &mut keys, &allocations),
+            Err(Error::Pending)
+        );
+        check(tx.complete_wmi(links[0], &mut a, BOOT, reply(0, 0, wmi_key::Kind::Pairwise)))?;
+        check(tx.stage_reo(&mut ra, &mut qa, 0, write))?;
+        check(tx.stage_reo(&mut rb, &mut qb, 0, write))?;
+        assert_eq!(ra.publish(), 1);
+        assert_eq!(rb.publish(), 1);
+        let success = status(NonZeroU16::MIN, 0)?;
+        let ca = check(ra.complete(BOOT, success))?;
+        assert_eq!(tx.complete_reo(&mut qb, &ca, 0), Err(Error::WrongStep));
+        check(tx.complete_reo(&mut qa, &ca, 0))?;
+        assert_eq!(
+            tx.finish(registry, &mut keys, &allocations),
+            Err(Error::Pending)
+        );
+        assert_eq!(keys.live(0), None);
+        check(tx.complete_reo(&mut qb, &check(rb.complete(BOOT2, success))?, 0))?;
+        assert_eq!(
+            check(tx.finish(registry, &mut keys, &allocations))?,
+            Outcome::Accepted
+        );
+        assert_eq!(keys.live(0), Some(op.identity()));
+        assert_eq!(qa.state(), State::Live);
+        assert_eq!(qb.state(), State::Live);
+        Ok(())
+    })
+}
+
+#[test]
+fn partial_wmi_failure_drains_other_lane_and_faults_key() -> TestResult {
+    with_station(|registry, station, links| {
+        let mut keys = Keys::new(
+            Scope::Pairwise {
+                peer: station.generation(),
+            },
+            false,
+        );
+        let op = stage(&mut keys)?;
+        let mut steps = [None; 2];
+        let mut queues = [];
+        let mut tx = check(Transaction::new(
+            registry,
+            station,
+            &mut keys,
+            op,
+            &mut steps,
+            &mut queues,
+        ))?;
+        let mut a = Lane::new(BOOT, 0);
+        let mut b = Lane::new(BOOT2, 1);
+        check(tx.reserve(links[0], &mut a))?;
+        check(tx.reserve(links[1], &mut b))?;
+        check(tx.publish(links[0], &mut a))?;
+        check(tx.publish(links[1], &mut b))?;
+        check(tx.timeout_wmi(links[0], &mut a))?;
+        assert_eq!(tx.finish(registry, &mut keys, &[]), Err(Error::Pending));
+        check(tx.complete_wmi(
+            links[1],
+            &mut b,
+            BOOT2,
+            reply(1, 0, wmi_key::Kind::Pairwise),
+        ))?;
+        assert_eq!(
+            check(tx.finish(registry, &mut keys, &[]))?,
+            Outcome::Unknown
+        );
+        assert_eq!(check(keys.phase(op.identity()))?, Phase::Faulted);
+        Ok(())
+    })
+}
+
+#[test]
+fn group_scope_and_unpublished_abort_preserve_old_state() -> TestResult {
+    with_station(|registry, station, links| {
+        let mut keys = Keys::new(
+            Scope::Group {
+                peer: station.generation(),
+                link: links[1].generation(),
+            },
+            true,
+        );
+        let op = stage(&mut keys)?;
+        let mut steps = [None; 1];
+        let mut queues = [];
+        let mut tx = check(Transaction::new(
+            registry,
+            station,
+            &mut keys,
+            op,
+            &mut steps,
+            &mut queues,
+        ))?;
+        let mut a = Lane::new(BOOT, 0);
+        let mut b = Lane::new(BOOT2, 1);
+        assert_eq!(tx.reserve(links[0], &mut a), Err(Error::WrongStep));
+        check(tx.reserve(links[1], &mut b))?;
+        check(tx.cancel(links[1], &mut b))?;
+        tx.abort();
+        assert_eq!(
+            check(tx.finish(registry, &mut keys, &[]))?,
+            Outcome::Rejected
+        );
+        assert_eq!(check(keys.phase(op.identity()))?, Phase::Retryable);
+        let op = check(keys.reprogram_quiesced(op.identity()))?;
+        let mut tx = check(Transaction::new(
+            registry,
+            station,
+            &mut keys,
+            op,
+            &mut steps,
+            &mut queues,
+        ))?;
+        check(tx.reserve(links[1], &mut b))?;
+        check(tx.publish(links[1], &mut b))?;
+        check(tx.complete_wmi(links[1], &mut b, BOOT2, reply(1, 0, wmi_key::Kind::Group)))?;
+        assert_eq!(
+            check(tx.finish(registry, &mut keys, &[]))?,
+            Outcome::Accepted
+        );
+        let remove = check(keys.begin_remove(op.identity()))?;
+        let mut tx = check(Transaction::new(
+            registry,
+            station,
+            &mut keys,
+            remove,
+            &mut steps,
+            &mut queues,
+        ))?;
+        tx.abort();
+        assert_eq!(
+            check(tx.finish(registry, &mut keys, &[]))?,
+            Outcome::Rejected
+        );
+        assert_eq!(keys.live(0), Some(op.identity()));
+        Ok(())
+    })
+}
+
+#[test]
+fn replacement_topology_or_queue_inventory_faults_the_operation() -> TestResult {
+    with_station(|registry, station, links| {
+        let mut keys = Keys::new(
+            Scope::Pairwise {
+                peer: station.generation(),
+            },
+            false,
+        );
+        let op = stage(&mut keys)?;
+        let mut steps = [None; 2];
+        let mut queues = [];
+        let mut tx = check(Transaction::new(
+            registry,
+            station,
+            &mut keys,
+            op,
+            &mut steps,
+            &mut queues,
+        ))?;
+        for (device, link, boot) in [(0, links[0], BOOT), (1, links[1], BOOT2)] {
+            let mut lane = Lane::new(boot, device);
+            check(tx.reserve(link, &mut lane))?;
+            check(tx.publish(link, &mut lane))?;
+            check(tx.complete_wmi(
+                link,
+                &mut lane,
+                boot,
+                reply(device, 0, wmi_key::Kind::Pairwise),
+            ))?;
+        }
+        check(registry.begin_delete(links[1]))?;
+        assert_eq!(
+            check(tx.finish(registry, &mut keys, &[]))?,
+            Outcome::Unknown
+        );
+        assert_eq!(check(keys.phase(op.identity()))?, Phase::Faulted);
+        Ok(())
+    })
+}

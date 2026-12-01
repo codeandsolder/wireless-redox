@@ -271,6 +271,7 @@ impl Completion {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket {
     boot: BootIdentity,
+    pdev: u8,
     serial: NonZeroU64,
     target: Target,
     operation: Operation,
@@ -287,6 +288,7 @@ enum State {
 #[derive(Debug)]
 pub struct Lane {
     boot: BootIdentity,
+    pdev: u8,
     serial: u64,
     state: State,
 }
@@ -295,12 +297,34 @@ impl Lane {
     /// Construct once for a quiesced/new radio boot. Do not reconstruct
     /// a lane while firmware replies from its old lifetime can still arrive.
     #[must_use = "retain the radio command lane for the entire boot epoch"]
-    pub const fn new(boot: BootIdentity) -> Self {
+    pub const fn new(boot: BootIdentity, pdev: u8) -> Self {
         Self {
             boot,
+            pdev,
             serial: 0,
             state: State::Idle,
         }
+    }
+
+    #[must_use = "bind programming to the actual radio boot"]
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    #[must_use = "select the exact radio lane"]
+    pub const fn pdev(&self) -> u8 {
+        self.pdev
+    }
+
+    /// Check the exact outstanding host ticket before consuming a reply.
+    ///
+    /// # Errors
+    /// Rejects unrelated or unpublished commands.
+    pub fn check_published(&self, ticket: Ticket) -> Result<(), Error> {
+        if self.state != State::Published(ticket) {
+            return Err(Error::WrongOperation);
+        }
+        Ok(())
     }
 
     /// Reserve before any command is visible to the device.
@@ -327,6 +351,7 @@ impl Lane {
         self.serial = serial.get();
         let ticket = Ticket {
             boot: self.boot,
+            pdev: self.pdev,
             serial,
             target,
             operation,

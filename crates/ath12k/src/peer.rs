@@ -540,6 +540,35 @@ impl<'a> Registry<'a> {
         Ok(resolved)
     }
 
+    /// Enumerate a stable station's complete live link set in hardware-link order.
+    ///
+    /// # Errors
+    /// Rejects a station with a partially created/deleted link.
+    pub fn visit_live_links(
+        &self,
+        id: StationId,
+        mut visit: impl FnMut(Resolved),
+    ) -> Result<(), Error> {
+        let station = self.station(id)?;
+        if station.deleting {
+            return Err(Error::WrongPhase);
+        }
+        for slot in station.links.iter().flatten() {
+            let link = self.links[index(*slot)].0.ok_or(Error::UnknownLink)?;
+            let map = link.map.ok_or(Error::MissingMap)?;
+            visit(self.resolve(
+                Origin {
+                    device: link.spec.device,
+                    boot: link.boot,
+                    link: Some(link.spec.hardware_link),
+                    pdev: Some(link.spec.pdev),
+                },
+                map.peer,
+            )?);
+        }
+        Ok(())
+    }
+
     /// Stop new admission before issuing the firmware delete command.
     ///
     /// # Errors
