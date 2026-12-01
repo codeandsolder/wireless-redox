@@ -123,7 +123,20 @@ fn main() -> io::Result<()> {
     refill(&mut out)?;
     metadata(&mut out)?;
     for layout in [QCN9274, WAVE7] {
-        releases(&mut out, layout.rx())?;
+        let managers = layout.rx();
+        writeln!(
+            out,
+            "{} {} {} {}",
+            managers.refill(),
+            managers.release_ring(),
+            managers.release(),
+            layout.conversion_mask()
+        )?;
+        for index in 0..4 {
+            let tx = layout.tx(index).map_err(error)?;
+            writeln!(out, "{} {}", tx.ring, tx.manager)?;
+        }
+        releases(&mut out, managers)?;
     }
     out.flush()
 }
