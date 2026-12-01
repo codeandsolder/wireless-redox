@@ -125,11 +125,11 @@ fn refill_address_extent_and_every_return_manager() -> Result<(), String> {
 #[test]
 fn reo_and_both_wbm_overlays_and_metadata_domains() -> Result<(), String> {
     let cookie = check(Cookie::new(44, 511))?;
-    let entry = reo(cookie, 0x1200_1000_00, 0x1234_5678_9abc_def0, 7)?;
+    let entry = reo(cookie, 0x0012_0010_0000, 0x1234_5678_9abc_def0, 7)?;
     assert_eq!(entry.buffer_type(), BufferType::Msdu);
     assert_eq!(entry.source_link(), 7);
     assert_eq!(entry.buffer().cookie, cookie);
-    assert_eq!(entry.buffer().address, 0x1200_1000_00);
+    assert_eq!(entry.buffer().address, 0x0012_0010_0000);
     assert_eq!(entry.converted(), Some(0x1234_5678_9abc_def0));
     assert_eq!(entry.reason(), PushReason::Routing);
     assert_eq!(entry.mpdu().tid(), Some(13));
