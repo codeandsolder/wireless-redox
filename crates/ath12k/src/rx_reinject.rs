@@ -8,6 +8,8 @@
 //! A retained first-fragment link and the current live REO queue must
 //! both remain valid until the entrance ring doorbell is published.
 
+use core::num::NonZeroU16;
+
 use crate::{
     cookie::Cookie,
     reo::{Allocation, Queue, State, Tid},
@@ -31,7 +33,7 @@ pub enum Error {
 pub struct Window {
     address: u64,
     mapped_bytes: u32,
-    frame_bytes: u16,
+    frame_bytes: NonZeroU16,
 }
 
 impl Window {
@@ -48,6 +50,9 @@ impl Window {
         {
             return Err(Error::InvalidExtent);
         }
+        let Some(frame_bytes) = NonZeroU16::new(frame_bytes) else {
+            return Err(Error::InvalidExtent);
+        };
         Ok(Self {
             address,
             mapped_bytes,
@@ -65,7 +70,7 @@ impl Window {
     }
     #[must_use = "preserve the validated reassembled frame size"]
     pub const fn frame_bytes(self) -> u16 {
-        self.frame_bytes
+        self.frame_bytes.get()
     }
 }
 
@@ -188,10 +193,10 @@ impl<T> Request<T> {
             QueueMode::Lookup => u64::from(metadata),
             QueueMode::Physical => self.expected.address(),
         };
-        let [a, b, c, d, e, ..] = address.to_le_bytes();
-        entrance[16..20].copy_from_slice(&[a, b, c, d]);
+        let address_bytes = address.to_le_bytes();
+        entrance[16..20].copy_from_slice(&address_bytes[..4]);
         let destination = self.link.extension() & 31;
-        let info0 = u32::from(e) | (destination << 22);
+        let info0 = u32::from(address_bytes[4]) | (destination << 22);
         entrance[20..24].copy_from_slice(&info0.to_le_bytes());
         entrance[24..28].copy_from_slice(&(u32::from(self.sequence) << 19).to_le_bytes());
         // The extracted source-link value is already normalized. Encode

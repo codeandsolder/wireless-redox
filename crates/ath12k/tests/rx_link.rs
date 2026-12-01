@@ -477,3 +477,284 @@ fn chain_cycle_and_capacity_never_release_acquired_links() -> Result<(), String>
     }
     Ok(())
 }
+
+#[test]
+fn reinjection_transaction_preserves_link_and_streaming_owner_until_doorbell() -> Result<(), String>
+{
+    use wireless_ath12k::{
+        release_layout::WAVE7,
+        reo::{Allocation, AllocationId, Peer, Queue, Tid},
+        rx_compact,
+        rx_link::{Chain, Disposition},
+        rx_msdu::{Assembler, Progress},
+        rx_owner::{Buffer, Mapping, OwnerSlot, Pool as PacketPool, Stop},
+        rx_poll::Budget,
+        rx_reinject::{self, QueueMode, Request, Wire},
+        rx_wire::Window,
+    };
+    let producer = boot(1)?;
+    let stride = NonZeroU32::new(64).ok_or_else(|| "zero".to_owned())?;
+    let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
+    let directory = check(Directory::new(producer, &pages))?;
+    let devices = [Device {
+        id: 0,
+        directory: &directory,
+    }];
+    let mut links = [None; LINKS];
+    links[5] = Some(Link { device: 0, pdev: 0 });
+    let group = check(Group::new(&devices, links))?;
+    let bank = check(Bank::new(2, 0x0020_0000, nz16(2)?))?;
+    let root = check(bank.address(0, 1))?;
+    let mut states = [State::Vacant; 2];
+    let mut link_pool = check(Pool::new(producer, bank, 1, &mut states))?;
+    let mut packet_slots = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
+    let mut packet_pool = check(PacketPool::new(
+        producer,
+        30,
+        NonZeroU16::MIN,
+        WAVE7.rx(),
+        &mut packet_slots,
+    ))?;
+    let mut refill = Source::new(check(Geometry::new(2, 8))?, Io::default());
+    let mut initial = [Some(Buffer::new(
+        check(Window::new(0x0080_0000))?,
+        vec![0; 2048],
+    ))];
+    let mut initial_address = None;
+    assert_eq!(
+        check(
+            packet_pool.refill(&mut refill, &mut initial, |_, _, bytes| {
+                let word = u64::from_le_bytes(*bytes);
+                initial_address = Some(BufferAddress {
+                    address: word & 0xff_ffff_ffff,
+                    cookie: check(Cookie::from_raw(
+                        u32::try_from(word >> 44).map_err(|error| format!("{error:?}"))?,
+                    ))?,
+                    manager: WAVE7.rx().refill(),
+                });
+                Ok::<(), String>(())
+            })
+        )?
+        .posted,
+        1
+    );
+    let initial_address = initial_address.ok_or_else(|| "initial address".to_owned())?;
+    let mut held = [None];
+    let mut chain = check(Chain::new(&mut held, arrival(&group, producer, root, 5)?))?;
+    assert!(check(chain.advance(&mut link_pool, |_| {
+        let mut bytes = [0; rx_link::BYTES];
+        bytes[32..40].copy_from_slice(&check(initial_address.encode())?);
+        bytes[40..44].copy_from_slice(&3u32.to_le_bytes());
+        bytes[44..48].copy_from_slice(&((5u32 << 27) | 3).to_le_bytes());
+        check(Descriptor::parse(&bytes))
+    }))?);
+    assert_eq!(chain.disposition(), Ok(Disposition::Fragment));
+    let mut cookies = [0];
+    let mut reaped = [None];
+    assert_eq!(
+        chain.claim_packets(&group, &mut packet_pool, &mut cookies, &mut reaped),
+        Ok(1)
+    );
+    let fragment = check(chain.take_fragment())?;
+    let mut budget = Budget::new(4, 4);
+    let original = reaped[0]
+        .take()
+        .ok_or_else(|| "missing initial owner".to_owned())?;
+    check(budget.record(&original))?;
+    assert_eq!(budget.refill()[0], 1);
+    let original = check(original.sync(|_, mapping| {
+        assert!(matches!(mapping, Mapping::Refill(_)));
+        Ok::<(), ()>(())
+    }))?;
+    let mut bytes = original.into_owner();
+    bytes.resize(4608, 0);
+    bytes[47] = 128;
+    bytes[10..12].copy_from_slice(&(2u16 << 10).to_le_bytes()); // reinjection ignores RXDMA padding
+    bytes[16..20].copy_from_slice(&0xface_0010u32.to_le_bytes());
+    check(rx_compact::set_reassembled_length(&mut bytes, 4096))?;
+    assert_eq!(&bytes[16..20], &0xface_1000u32.to_le_bytes());
+    let window = check(rx_reinject::Window::new(0x0090_0007, 4608, 4096))?;
+    let tid = Tid::new(7).ok_or_else(|| "invalid TID".to_owned())?;
+    let allocation = check(Allocation::new(
+        AllocationId {
+            boot: producer,
+            serial: NonZeroU64::MIN,
+        },
+        0x0100_0000,
+        128,
+        Peer::Link(123),
+        tid,
+    ))?;
+    let queue = Queue::new(allocation, ());
+    let replaced = Queue::new(
+        check(Allocation::new(
+            AllocationId {
+                boot: producer,
+                serial: nz64(2)?,
+            },
+            allocation.address(),
+            128,
+            Peer::Link(123),
+            tid,
+        ))?,
+        (),
+    );
+    let mut request = Some(Request::new(
+        fragment,
+        bytes,
+        window,
+        allocation,
+        4095,
+        QueueMode::Lookup,
+    ));
+    let io = Io::default();
+    let mut ring = Source::new(check(Geometry::new(2, 32))?, io.clone());
+    assert_eq!(
+        packet_pool.reinject(
+            &mut link_pool,
+            &replaced,
+            &mut ring,
+            &mut request,
+            |_, _, _| Ok::<(), ()>(())
+        ),
+        Err(wireless_ath12k::rx_owner::Error::Reinjection(
+            rx_reinject::Error::WrongQueue
+        ))
+    );
+    assert!(request.is_some());
+    assert!(check(ring.stage(|_, _| Ok::<(), ()>(())))?);
+    assert_eq!(ring.publish(), 1);
+    let report = check(packet_pool.reinject(
+        &mut link_pool,
+        &queue,
+        &mut ring,
+        &mut request,
+        |_, _, _| Err::<(), _>("must not write"),
+    ))?;
+    assert_eq!(report.posted, 0);
+    assert_eq!(report.stop, Some(Stop::RingFull));
+    assert_eq!(packet_pool.free(), 512);
+    io.remote.set(8);
+    let report = check(packet_pool.reinject(
+        &mut link_pool,
+        &queue,
+        &mut ring,
+        &mut request,
+        |_, _, _| Err::<(), _>("write failed"),
+    ))?;
+    assert_eq!(report.stop, Some(Stop::Write("write failed")));
+    assert_eq!(packet_pool.free(), 512);
+    assert!(request.is_some());
+    assert_eq!(
+        link_pool
+            .claim(arrival(&group, producer, root, 5)?)
+            .err()
+            .map(|error| error.reason),
+        Some(rx_link::Error::AlreadyClaimed)
+    );
+    let mut captured: Option<Wire> = None;
+    let report = check(packet_pool.reinject(
+        &mut link_pool,
+        &queue,
+        &mut ring,
+        &mut request,
+        |_, slot, wire| {
+            assert_eq!(slot.index(), 1);
+            captured = Some(wire.clone());
+            Ok::<(), ()>(())
+        },
+    ))?;
+    assert_eq!(report.posted, 1);
+    assert!(request.is_none());
+    assert_eq!(packet_pool.free(), 511);
+    let wire = captured.ok_or_else(|| "missing reinjection wire".to_owned())?;
+    assert_eq!(wire.link, root);
+    assert_eq!(&wire.entrance[..8], &check(root.encode())?);
+    assert_eq!(&wire.entrance[8..12], &0x7800_3001u32.to_le_bytes());
+    assert_eq!(&wire.entrance[20..24], &(3u32 << 22).to_le_bytes());
+    assert_eq!(&wire.entrance[24..28], &(4095u32 << 19).to_le_bytes());
+    assert_eq!(&wire.entrance[28..32], &(5u32 << 16).to_le_bytes());
+    assert_eq!(
+        &wire.entries[8..12],
+        &(3u32 | (4096 << 3) | (1 << 18) | (1 << 19)).to_le_bytes()
+    );
+    assert_eq!(&wire.entries[12..16], &((5u32 << 27) | 3).to_le_bytes());
+    assert!(wire.entries[16..].iter().all(|byte| *byte == 0));
+    // Return the reinjected packet through normal REO, not a refill page.
+    let mut completion = [0; 32];
+    completion[..8].copy_from_slice(&wire.entries[..8]);
+    completion[16..20].copy_from_slice(&3u32.to_le_bytes());
+    completion[28..32].copy_from_slice(&(2u32 | (5 << 13)).to_le_bytes());
+    let resolved = check(group.reo(producer, check(ReoDestination::parse(&completion))?))?;
+    let reaped = check(packet_pool.claim(resolved))?;
+    assert_eq!(reaped.mapping(), Mapping::Reinjected(window));
+    check(budget.record(&reaped))?;
+    assert_eq!(budget.refill()[0], 1);
+    assert_eq!(budget.completed(), 2);
+    let cpu = check(reaped.sync(|owner, mapping| {
+        assert_eq!(mapping, Mapping::Reinjected(window));
+        assert_eq!(mapping.mapped_bytes(), 4608);
+        assert_eq!(owner.len(), 4608);
+        Ok::<(), ()>(())
+    }))?;
+    let mut scratch = [None];
+    let mut assembler = check(Assembler::new(&mut scratch))?;
+    assert_eq!(check(assembler.push(cpu))?, Progress::Ready);
+    let (mut packet, metadata) = check(assembler.finish_compact(&group, Vec::as_slice))?;
+    assert_eq!(metadata.msdu.end(false).length, 4096);
+    let part = packet
+        .next()
+        .ok_or_else(|| "missing reassembled packet".to_owned())?;
+    assert_eq!((part.offset, part.length), (128, 4096));
+    assert!(packet.next().is_none());
+    assert_eq!(packet_pool.free(), 512);
+    Ok(())
+}
+
+#[test]
+fn reinjection_mapping_extent_and_length_are_checked() -> Result<(), String> {
+    use wireless_ath12k::{rx_compact, rx_reinject};
+    assert_eq!(
+        rx_reinject::Window::new(0, 4096, 100),
+        Err(rx_reinject::Error::InvalidExtent)
+    );
+    assert_eq!(
+        rx_reinject::Window::new(1, 128, 0),
+        Err(rx_reinject::Error::InvalidExtent)
+    );
+    assert_eq!(
+        rx_reinject::Window::new(1, 4096, 4096),
+        Err(rx_reinject::Error::InvalidExtent)
+    );
+    assert_eq!(
+        rx_reinject::Window::new(1, 20000, 16384),
+        Err(rx_reinject::Error::InvalidExtent)
+    );
+    assert_eq!(
+        rx_reinject::Window::new((1u64 << 40) - 4095, 4096, 100),
+        Err(rx_reinject::Error::InvalidExtent)
+    );
+    let mut descriptor = [0; rx_compact::DESCRIPTOR_BYTES];
+    assert_eq!(
+        rx_compact::set_reassembled_length(&mut descriptor, 1),
+        Err(rx_compact::Error::Incomplete)
+    );
+    descriptor[47] = 128;
+    assert_eq!(
+        rx_compact::set_reassembled_length(&mut descriptor, 0),
+        Err(rx_compact::Error::InvalidLength)
+    );
+    assert_eq!(
+        rx_compact::set_reassembled_length(&mut descriptor, 16384),
+        Err(rx_compact::Error::InvalidLength)
+    );
+    check(rx_compact::set_reassembled_length(&mut descriptor, 16383))?;
+    assert_eq!(
+        check(rx_compact::Metadata::decode(&descriptor, &descriptor))?
+            .msdu
+            .end(false)
+            .length,
+        16383
+    );
+    Ok(())
+}
