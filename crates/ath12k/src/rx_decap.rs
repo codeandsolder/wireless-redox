@@ -26,6 +26,7 @@ pub enum Error {
     InvalidMetadata,
     InvalidHeader,
     InvalidEthernet,
+    InvalidSubframeAddress,
     WrongPeer,
     WrongCipher,
     Unauthenticated,
@@ -273,7 +274,7 @@ fn validate_subframe(
             admission.direct_link_peer,
         );
         if !rx_data::subframe_allowed(expected, destination, source) {
-            return Err(Error::InvalidEthernet);
+            return Err(Error::InvalidSubframeAddress);
         }
     } else if destination != header.addresses.destination || source != header.addresses.source {
         return Err(Error::InvalidEthernet);

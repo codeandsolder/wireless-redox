@@ -229,7 +229,7 @@ fn hardware_deaggregated_frames_follow_native_mac_address_policy() -> Result<(),
     let slices = [frame.as_slice()];
     assert_eq!(
         rx_decap::normalize_verified(metadata, check(Span::new(&slices))?, ADMISSION),
-        Err(Error::InvalidEthernet)
+        Err(Error::InvalidSubframeAddress)
     );
     Ok(())
 }
