@@ -154,3 +154,40 @@ fn image_advertisements_distinguish_remoteproc_from_mapped_images() -> Result<()
     assert_eq!(out, old);
     Ok(())
 }
+
+// The BAR is firmware-provided; the profile requires an exact bounded extent.
+#[test]
+fn internal_pci_bar_checks_presence_size_and_address_overflow() -> Result<(), Error> {
+    use wireless_ath12k::qmi_target::{DeviceResponse, query_device};
+    let expected = NonZeroU32::new(0x20_0000).ok_or(Error::LengthMismatch)?;
+    let mut out = [0; 7];
+    assert_eq!(query_device(3, &mut out)?, 7);
+    assert_eq!(out, [0, 3, 0, 0x4c, 0, 0, 0]);
+    let mut payload = GOOD.to_vec();
+    field(&mut payload, 0x10, &0x1_8000_0000u64.to_le_bytes())?;
+    field(&mut payload, 0x11, &expected.get().to_le_bytes())?;
+    let mut d = target(&payload);
+    d.header.message = MessageId::DEVICE_INFO;
+    let response = DeviceResponse::parse(d)?;
+    assert_eq!(response.bar(expected)?.address.get(), 0x1_8000_0000);
+    assert_eq!(response.bar(NonZeroU32::MIN), Err(Error::LengthMismatch));
+    for address in [None, Some(0), Some(u64::MAX)] {
+        assert_eq!(
+            DeviceResponse {
+                bar_address: address,
+                ..response
+            }
+            .bar(expected),
+            Err(Error::LengthMismatch)
+        );
+    }
+    assert_eq!(
+        DeviceResponse {
+            bar_size: None,
+            ..response
+        }
+        .bar(expected),
+        Err(Error::LengthMismatch)
+    );
+    Ok(())
+}

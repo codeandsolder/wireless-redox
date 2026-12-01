@@ -132,6 +132,7 @@ pub struct HostCapabilities<'a> {
     pub host_loads_m3: bool,
     pub internal_sleep_clock: bool,
     pub features: Option<NonZeroU64>,
+    pub platform_name: Option<&'a [u8]>,
     pub mlo: Option<MloMember<'a>>,
 }
 
@@ -142,8 +143,14 @@ impl HostCapabilities<'_> {
     /// The MLO table always occupies all three six-byte wire records.
     ///
     /// # Errors
-    /// Rejects insufficient output space without changing the buffer.
+    /// Rejects invalid platform strings or insufficient output space.
     pub fn encode(self, transaction: u16, output: &mut [u8]) -> Result<usize, WireError> {
+        if self
+            .platform_name
+            .is_some_and(|name| name.len() > 64 || name.contains(&0))
+        {
+            return Err(WireError::LengthMismatch);
+        }
         let clients = 1u32.to_le_bytes();
         let memory_mode = [self.memory_mode];
         let calibration_done = [self.calibration_done];
@@ -160,7 +167,7 @@ impl HostCapabilities<'_> {
                     )
                 });
         let present = self.mlo.is_some();
-        let fields: [(u8, Option<&[u8]>); 14] = [
+        let fields: [(u8, Option<&[u8]>); 15] = [
             (0x10, Some(&clients)),
             (0x13, self.internal_sleep_clock.then_some(&[0x0e])),
             (0x14, Some(&[1])),
@@ -168,6 +175,7 @@ impl HostCapabilities<'_> {
             (0x17, self.host_loads_m3.then_some(&[1])),
             (0x1a, Some(&calibration_done)),
             (0x1c, Some(&memory_mode)),
+            (0x1e, self.platform_name),
             (0x21, present.then_some(&[1])),
             (0x22, present.then_some(&mlo_chip)),
             (0x23, present.then_some(&mlo_group)),

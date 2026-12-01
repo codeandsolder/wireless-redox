@@ -24,6 +24,7 @@ pub enum Kind {
 pub struct MessageId(pub u16);
 
 impl MessageId {
+    pub const DEVICE_INFO: Self = Self(0x4c);
     pub const TARGET_CAPABILITY: Self = Self(0x24);
     pub const M3_INFO: Self = Self(0x3c);
     pub const AUX_INFO: Self = Self(0x5a);

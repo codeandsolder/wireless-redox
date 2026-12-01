@@ -116,6 +116,7 @@ fn emit_host_caps(sample: u32, output: &mut impl Write) -> Result<(), Box<dyn st
         } else {
             None
         },
+        platform_name: None,
         mlo,
     };
     let mut buffer = [0; 268];

@@ -3,7 +3,8 @@ use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 use std::fmt::Debug;
 use wireless_ath12k::{
     firmware_boot::{
-        Boot, Calibration, Error, Grants, HostSettings, M3Loader, MemoryMode, Phase, Policy,
+        Boot, Calibration, Error, Grants, HostSettings, M3Loader, MemoryMode, Phase, Platform,
+        Policy,
     },
     firmware_memory::{Bus, FixedLayout, Reservation, Reservations, Span},
     qmi::{Datagram, FirmwareResult, Header, Kind, MemoryGrant, MemoryType, MessageId},
@@ -35,12 +36,18 @@ const POLICY: Policy = Policy {
     memory: MemoryMode::Dynamic,
     auxiliary: true,
     m3: M3Loader::Remoteproc,
+    platform: Platform {
+        bar_size: None,
+        ini: false,
+        msi: false,
+    },
 };
-const HOST: HostSettings = HostSettings {
+const HOST: HostSettings<'static> = HostSettings {
     memory_mode: 2,
     calibration_done: 0,
     internal_sleep_clock: false,
     features: None,
+    platform_name: None,
 };
 const GOOD: &[u8] = &[2, 4, 0, 0, 0, 0, 0];
 const PHY: &[u8] = &[2, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, 1];
@@ -124,7 +131,14 @@ fn discover(policy: Policy) -> Result<Boot<'static>, String> {
         Some(Error::Deferred)
     );
     check(boot.response(ORIGIN, reply(ticket, GOOD)))?;
-    assert_eq!(boot.phase(), Phase::AwaitMemory);
+    assert_eq!(
+        boot.phase(),
+        if policy.platform.ini {
+            Phase::Ini
+        } else {
+            Phase::AwaitMemory
+        }
+    );
     Ok(boot)
 }
 
@@ -135,7 +149,7 @@ fn target(boot: &mut Boot<'_>, payload: &[u8]) -> Result<(), String> {
     check(boot.publish(ticket))?;
     let target = check(boot.response(ORIGIN, reply(ticket, payload)))?.ok_or("missing target")?;
     assert_eq!(target.resolved_board_id(), 0xff);
-    assert_eq!(boot.phase(), Phase::Regdb);
+    assert!(matches!(boot.phase(), Phase::Regdb | Phase::DeviceInfo));
     Ok(())
 }
 
@@ -342,5 +356,93 @@ fn required_calibration_and_uncertain_publication_are_terminal() -> Result<(), S
         Err(Error::WrongPhase(Phase::Faulted))
     );
     assert!(boot.prepare_file(&mut out).is_err());
+    Ok(())
+}
+
+// Patch 712 INI precedes memory negotiation; patch 701 BAR precedes BDF,
+// and the GIC MSI completion precedes host runtime initialization.
+#[test]
+fn qcn6432_hybrid_boot_requires_ini_bar_mapping_and_msi() -> Result<(), String> {
+    let policy = Policy {
+        platform: Platform::QCN6432,
+        calibration: Calibration::None,
+        auxiliary: false,
+        ..POLICY
+    };
+    let mut boot = discover(policy)?;
+    let mut out = [0; 128];
+    assert_eq!(
+        boot.memory_request(ORIGIN, memory_request()).err(),
+        Some(Error::Deferred)
+    );
+    assert_eq!(
+        boot.start_file(File::Board {
+            board_id: 0xff,
+            kind: BoardKind::Regdb,
+            bytes: &[1]
+        }),
+        Err(Error::WrongFile)
+    );
+    check(boot.start_file(File::Ini(&[1, 2, 3])))?;
+    let (ticket, _) = check(boot.prepare_file(&mut out))?;
+    assert_eq!(ticket.header().message, MessageId::INI_DOWNLOAD);
+    accept(&mut boot, ticket, GOOD)?;
+    let memory = check(boot.memory_request(ORIGIN, memory_request()))?;
+    let (ticket, _) = check(boot.prepare_memory(&memory, Grants::Dynamic(&[GRANT]), &mut out))?;
+    accept(&mut boot, ticket, GOOD)?;
+    target(&mut boot, GOOD)?;
+    assert_eq!(boot.phase(), Phase::DeviceInfo);
+    let (ticket, _) = check(boot.prepare_device(&mut out))?;
+    let bar = [
+        2, 4, 0, 0, 0, 0, 0, 0x10, 8, 0, 0, 0, 0, 0x80, 1, 0, 0, 0, 0x11, 4, 0, 0, 0, 0x20, 0,
+    ];
+    accept(&mut boot, ticket, &bar)?;
+    assert_eq!(boot.phase(), Phase::MapBar);
+    assert_eq!(
+        boot.start_file(File::Board {
+            board_id: 0xff,
+            kind: BoardKind::Regdb,
+            bytes: &[1]
+        }),
+        Err(Error::WrongFile)
+    );
+    let expected = boot.pending_bar().ok_or("missing BAR")?;
+    assert_eq!(expected.address.get(), 0x1_8000_0000);
+    assert_eq!(expected.size.get(), 0x20_0000);
+    let stale = Identity {
+        incarnation: ORIGIN.incarnation.saturating_add(1),
+        ..ORIGIN
+    };
+    assert_eq!(
+        boot.confirm_bar(stale, expected),
+        Err(Error::Session(qmi_session::Error::WrongService))
+    );
+    assert_eq!(
+        boot.confirm_bar(
+            ORIGIN,
+            Span {
+                size: NonZeroU32::MIN,
+                ..expected
+            }
+        ),
+        Err(Error::WrongBar)
+    );
+    check(boot.confirm_bar(ORIGIN, expected))?;
+    file(&mut boot, BoardKind::Regdb)?;
+    file(&mut boot, BoardKind::Binary)?;
+    let (ticket, _) = check(boot.prepare_image(Image::RemoteprocM3, &mut out))?;
+    accept(&mut boot, ticket, GOOD)?;
+    assert_eq!(
+        boot.confirm_msi(ORIGIN),
+        Err(Error::WrongPhase(Phase::AwaitFirmwareReady))
+    );
+    check(boot.ready_indication(ORIGIN, firmware_ready()))?;
+    assert_eq!(boot.phase(), Phase::AwaitMsi);
+    assert_eq!(
+        boot.confirm_msi(stale),
+        Err(Error::Session(qmi_session::Error::WrongService))
+    );
+    check(boot.confirm_msi(ORIGIN))?;
+    assert_eq!(boot.phase(), Phase::Ready);
     Ok(())
 }

@@ -48,7 +48,8 @@ fn fields(bytes: &[u8]) -> Result<Vec<(u8, &[u8])>, String> {
 
 #[test]
 fn segmented_files_preserve_exact_bytes_and_protocol_lengths() -> Result<(), String> {
-    let data: Vec<u8> = (0..2 * CHUNK_BYTES + 1)
+    let chunk_bytes = usize::from(CHUNK_BYTES);
+    let data: Vec<u8> = (0..2 * chunk_bytes + 1)
         .map(|i| i.to_le_bytes()[0])
         .collect();
     for file in [
@@ -63,9 +64,9 @@ fn segmented_files_preserve_exact_bytes_and_protocol_lengths() -> Result<(), Str
         let mut transfer = check(Transfer::new(ORIGIN, file))?;
         let is_board = matches!(file, File::Board { .. });
         let mut out = vec![0x55; MAX_DATAGRAM_BYTES + 1];
-        for (index, chunk) in data.chunks(CHUNK_BYTES).enumerate() {
+        for (index, chunk) in data.chunks(chunk_bytes).enumerate() {
             let (ticket, length) = check(transfer.prepare(&mut session, &mut out))?;
-            let start = index * CHUNK_BYTES;
+            let start = index * chunk_bytes;
             let size = u32::try_from(if is_board {
                 data.len() - start
             } else {

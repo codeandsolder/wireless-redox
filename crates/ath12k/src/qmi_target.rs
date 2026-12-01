@@ -230,3 +230,65 @@ impl Image {
         )
     }
 }
+
+/// Internal-PCI device BAR response from Wave 7 patch 701.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceResponse {
+    pub result: FirmwareResult,
+    pub bar_address: Option<u64>,
+    pub bar_size: Option<u32>,
+}
+
+impl DeviceResponse {
+    /// Decode the optional BAR fields without treating absent values as zero.
+    ///
+    /// # Errors
+    /// Requires a valid result and exact field sizes.
+    pub fn parse(datagram: Datagram<'_>) -> Result<Self, Error> {
+        datagram.expect(Kind::Response, MessageId::DEVICE_INFO)?;
+        let [result, address, size] = datagram.fields([2, 0x10, 0x11])?;
+        Ok(Self {
+            result: FirmwareResult::decode(result)?,
+            bar_address: optional(address)?.map(u64::from_le_bytes),
+            bar_size: optional(size)?.map(u32::from_le_bytes),
+        })
+    }
+
+    /// Check the exact BAR size required by the hardware profile.
+    ///
+    /// # Errors
+    /// Rejects absent, zero, overflowing or mismatched extents and rejection.
+    pub fn bar(self, expected: core::num::NonZeroU32) -> Result<Span, Error> {
+        if self.result.result != 0 || self.bar_size != Some(expected.get()) {
+            return Err(Error::LengthMismatch);
+        }
+        let address = self
+            .bar_address
+            .and_then(core::num::NonZeroU64::new)
+            .ok_or(Error::LengthMismatch)?;
+        address
+            .get()
+            .checked_add(u64::from(expected.get()))
+            .ok_or(Error::LengthMismatch)?;
+        Ok(Span {
+            address,
+            size: expected,
+        })
+    }
+}
+
+/// Encode the empty internal-PCI device-info request.
+///
+/// # Errors
+/// Requires room for the QMI header.
+pub fn query_device(transaction: u16, output: &mut [u8]) -> Result<usize, Error> {
+    encode_fields(
+        Header {
+            kind: Kind::Request,
+            transaction,
+            message: MessageId::DEVICE_INFO,
+        },
+        &[],
+        output,
+    )
+}

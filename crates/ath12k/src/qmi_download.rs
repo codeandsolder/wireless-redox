@@ -9,7 +9,7 @@ use crate::{
     qmi_session::{self, Identity, Session, Ticket},
 };
 
-pub const CHUNK_BYTES: usize = 6144;
+pub const CHUNK_BYTES: u16 = 6144;
 pub const MAX_DATAGRAM_BYTES: usize = 6189;
 const EEPROM_BYTES: u32 = 64;
 
@@ -90,7 +90,7 @@ struct Segment<'a> {
     total: u32,
     index: u32,
     data: Option<&'a [u8]>,
-    final_segment: bool,
+    end: bool,
     board_kind: Option<u8>,
 }
 
@@ -126,7 +126,7 @@ impl Segment<'_> {
             body[5..5 + data.len()].copy_from_slice(data);
             body = &mut body[5 + data.len()..];
         }
-        body[..4].copy_from_slice(&[0x14, 1, 0, u8::from(self.final_segment)]);
+        body[..4].copy_from_slice(&[0x14, 1, 0, u8::from(self.end)]);
         if let Some(kind) = self.board_kind {
             body[4..].copy_from_slice(&[0x15, 1, 0, kind]);
         }
@@ -199,7 +199,7 @@ impl<'a> Transfer<'a> {
     fn chunk_len(&self) -> u32 {
         match self.file {
             File::Eeprom { .. } => EEPROM_BYTES,
-            _ => (self.length - self.offset).min(CHUNK_BYTES as u32),
+            _ => (self.length - self.offset).min(u32::from(CHUNK_BYTES)),
         }
     }
 
@@ -225,7 +225,7 @@ impl<'a> Transfer<'a> {
             total,
             index: self.index,
             data,
-            final_segment: chunk == remaining,
+            end: chunk == remaining,
             board_kind,
         })
     }

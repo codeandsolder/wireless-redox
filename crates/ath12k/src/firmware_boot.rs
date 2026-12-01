@@ -5,17 +5,17 @@
 //! completes. A deferred indication is not consumed. DMA mappings and
 //! firmware image storage must outlive the service until actual quiescence.
 
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
-    firmware_memory::{self, FixedLayout},
+    firmware_memory::{self, FixedLayout, Span},
     qmi::{self, Datagram, FirmwareResult, MemoryGrant, MemoryRequest, MessageId},
     qmi_boot::{self, PhyResponse, Ready, RegistrationResponse},
     qmi_download::{self, BoardKind, File, Transfer},
     qmi_group::{self, Group, Observation},
     qmi_host::HostCapabilities,
     qmi_session::{self, Identity, Session, Ticket},
-    qmi_target::{self, Image, TargetResponse},
+    qmi_target::{self, DeviceResponse, Image, TargetResponse},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,16 +23,20 @@ pub enum Phase {
     Phy,
     Registration,
     Group,
+    Ini,
     AwaitMemory,
     MemoryRequested,
     AwaitMemoryReady,
     Target,
+    DeviceInfo,
+    MapBar,
     Regdb,
     Board,
     Calibration,
     M3,
     Auxiliary,
     AwaitFirmwareReady,
+    AwaitMsi,
     Ready,
     Faulted,
     Lost,
@@ -57,20 +61,38 @@ pub enum M3Loader {
     Driver,
 }
 
+/// Independent platform requirements from the resolved hardware profile.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Platform {
+    pub bar_size: Option<NonZeroU32>,
+    pub ini: bool,
+    pub msi: bool,
+}
+
+impl Platform {
+    pub const QCN6432: Self = Self {
+        bar_size: NonZeroU32::new(0x20_0000),
+        ini: true,
+        msi: true,
+    };
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Policy {
     pub calibration: Calibration,
     pub memory: MemoryMode,
     pub auxiliary: bool,
     pub m3: M3Loader,
+    pub platform: Platform,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HostSettings {
+pub struct HostSettings<'a> {
     pub memory_mode: u8,
     pub calibration_done: u8,
     pub internal_sleep_clock: bool,
     pub features: Option<NonZeroU64>,
+    pub platform_name: Option<&'a [u8]>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +104,7 @@ pub enum Error {
     InvalidGrants,
     WrongFile,
     WrongImage,
+    WrongBar,
     MissingDiscovery,
     MissingTarget,
     Wire(qmi::Error),
@@ -210,6 +233,7 @@ pub struct Boot<'a> {
     phy: Option<PhyResponse>,
     registration: Option<RegistrationResponse>,
     target: Option<TargetSelection>,
+    bar: Option<Span>,
     memory_serial: u32,
     pending: Option<Pending>,
     transfer: Option<Transfer<'a>>,
@@ -226,6 +250,7 @@ impl<'a> Boot<'a> {
             phy: None,
             registration: None,
             target: None,
+            bar: None,
             memory_serial: 0,
             pending: None,
             transfer: None,
@@ -316,7 +341,7 @@ impl<'a> Boot<'a> {
     pub fn prepare_host(
         &mut self,
         group: &Group,
-        settings: HostSettings,
+        settings: HostSettings<'_>,
         out: &mut [u8],
     ) -> Result<(Ticket, usize), Error> {
         self.require(Phase::Group)?;
@@ -326,6 +351,7 @@ impl<'a> Boot<'a> {
             host_loads_m3: self.policy.m3 == M3Loader::Driver,
             internal_sleep_clock: settings.internal_sleep_clock,
             features: settings.features,
+            platform_name: settings.platform_name,
             mlo: group.mlo_member(self.session.identity())?,
         };
         self.reserve(Phase::Group, MessageId::HOST_CAPABILITY, false, |id| {
@@ -344,9 +370,10 @@ impl<'a> Boot<'a> {
         datagram: Datagram<'b>,
     ) -> Result<MemoryToken<'b>, Error> {
         let request = MemoryRequest::parse(self.session.indication(origin, datagram)?)?;
-        if self.session.pending_published()
-            && (self.phase == Phase::Group
-                || self.pending.is_some_and(|pending| pending.split_retry))
+        if self.phase == Phase::Ini
+            || self.session.pending_published()
+                && (self.phase == Phase::Group
+                    || self.pending.is_some_and(|pending| pending.split_retry))
         {
             return Err(Error::Deferred);
         }
@@ -399,7 +426,14 @@ impl<'a> Boot<'a> {
         let ready = Ready::parse(self.session.indication(origin, datagram)?)?;
         let (expected, next) = match ready {
             Ready::Memory => (Phase::AwaitMemoryReady, Phase::Target),
-            Ready::Firmware => (Phase::AwaitFirmwareReady, Phase::Ready),
+            Ready::Firmware => (
+                Phase::AwaitFirmwareReady,
+                if self.policy.platform.msi {
+                    Phase::AwaitMsi
+                } else {
+                    Phase::Ready
+                },
+            ),
         };
         let deferred = match ready {
             Ready::Memory => {
@@ -408,6 +442,8 @@ impl<'a> Boot<'a> {
             Ready::Firmware => matches!(
                 self.phase,
                 Phase::Target
+                    | Phase::DeviceInfo
+                    | Phase::MapBar
                     | Phase::Regdb
                     | Phase::Board
                     | Phase::Calibration
@@ -431,7 +467,56 @@ impl<'a> Boot<'a> {
         })
     }
 
+    /// # Errors
+    /// Requires a profile requesting internal-PCI BAR information.
+    pub fn prepare_device(&mut self, out: &mut [u8]) -> Result<(Ticket, usize), Error> {
+        self.reserve(Phase::DeviceInfo, MessageId::DEVICE_INFO, false, |id| {
+            qmi_target::query_device(id, out)
+        })
+    }
+
+    #[must_use = "map the validated BAR and configure its static windows"]
+    pub const fn pending_bar(&self) -> Option<Span> {
+        if matches!(self.phase, Phase::MapBar) {
+            self.bar
+        } else {
+            None
+        }
+    }
+
+    /// Confirm actual BAR mapping and static-window setup by the adapter.
+    ///
+    /// # Errors
+    /// Requires the exact current service and validated physical extent.
+    pub fn confirm_bar(&mut self, origin: Identity, mapped: Span) -> Result<(), Error> {
+        self.require(Phase::MapBar)?;
+        if origin != self.session.identity() {
+            return Err(Error::Session(qmi_session::Error::WrongService));
+        }
+        if self.bar != Some(mapped) {
+            return Err(Error::WrongBar);
+        }
+        self.phase = Phase::Regdb;
+        Ok(())
+    }
+
+    /// Confirm the QCN6432 platform MSI handler is installed and enabled.
+    ///
+    /// # Errors
+    /// Requires the current service and prior firmware-ready indication.
+    pub fn confirm_msi(&mut self, origin: Identity) -> Result<(), Error> {
+        self.require(Phase::AwaitMsi)?;
+        if origin != self.session.identity() {
+            return Err(Error::Session(qmi_session::Error::WrongService));
+        }
+        self.phase = Phase::Ready;
+        Ok(())
+    }
+
     fn file_matches(&self, file: File<'_>) -> Result<bool, Error> {
+        if self.phase == Phase::Ini {
+            return Ok(matches!(file, File::Ini(_)));
+        }
         let selection = self.target.ok_or(Error::MissingTarget)?;
         Ok(match (self.phase, file) {
             (
@@ -565,6 +650,7 @@ impl<'a> Boot<'a> {
             Ok(()) if transfer.status() == qmi_download::Status::Complete => {
                 self.transfer = None;
                 self.phase = match self.phase {
+                    Phase::Ini => Phase::AwaitMemory,
                     Phase::Regdb => Phase::Board,
                     Phase::Board if self.policy.calibration != Calibration::None => {
                         Phase::Calibration
@@ -607,6 +693,7 @@ impl<'a> Boot<'a> {
             return Err(Error::Rejected(result));
         }
         self.phase = match self.phase {
+            Phase::Group if self.policy.platform.ini => Phase::Ini,
             Phase::Group => Phase::AwaitMemory,
             Phase::MemoryRequested if pending.split_retry => Phase::AwaitMemory,
             Phase::MemoryRequested => Phase::AwaitMemoryReady,
@@ -656,9 +743,29 @@ impl<'a> Boot<'a> {
                     board_id: i32::from_le_bytes(response.resolved_board_id().to_le_bytes()),
                     eeprom: response.reads_eeprom(),
                 });
-                self.phase = Phase::Regdb;
+                self.phase = if self.policy.platform.bar_size.is_some() {
+                    Phase::DeviceInfo
+                } else {
+                    Phase::Regdb
+                };
                 self.pending = None;
                 return Ok(Some(response));
+            }
+            Phase::DeviceInfo => {
+                let response = self
+                    .session
+                    .response(origin, datagram, DeviceResponse::parse)?;
+                if response.result.result != 0 {
+                    self.phase = Phase::Faulted;
+                    return Err(Error::Rejected(response.result));
+                }
+                let expected = self.policy.platform.bar_size.ok_or(Error::WrongBar)?;
+                let Ok(bar) = response.bar(expected) else {
+                    self.phase = Phase::Faulted;
+                    return Err(Error::WrongBar);
+                };
+                self.bar = Some(bar);
+                self.phase = Phase::MapBar;
             }
             _ => self.common_response(origin, datagram, pending)?,
         }

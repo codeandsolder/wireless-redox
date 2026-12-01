@@ -94,6 +94,7 @@ fn absent_optional_fields_and_short_output_are_exact() -> Result<(), WireError> 
         host_loads_m3: false,
         internal_sleep_clock: false,
         features: None,
+        platform_name: None,
         mlo: None,
     };
     let expected = [
@@ -138,6 +139,7 @@ fn advertised_mlo_table_has_fixed_slots_and_zero_padding() -> Result<(), Box<dyn
         host_loads_m3: true,
         internal_sleep_clock: true,
         features: NonZeroU64::new(0x8000_0000_0000_0008),
+        platform_name: None,
         mlo: Some(topology.member(7, 42, 256).map_err(|e| format!("{e:?}"))?),
     };
     let mut bytes = [0; 100];
@@ -152,5 +154,41 @@ fn advertised_mlo_table_has_fixed_slots_and_zero_padding() -> Result<(), Box<dyn
         0x27, 8, 0, 8, 0, 0, 0, 0, 0, 0, 0x80,
     ];
     assert_eq!(d.payload, expected);
+    Ok(())
+}
+
+// Patch 701 adds the DT model as a top-level QMI string.
+#[test]
+fn platform_model_has_exact_wire_length_and_no_terminator() -> Result<(), WireError> {
+    let caps = HostCapabilities {
+        memory_mode: 2,
+        calibration_done: 0,
+        host_loads_m3: false,
+        internal_sleep_clock: false,
+        features: None,
+        mlo: None,
+        platform_name: Some(b"Acer Wave 7"),
+    };
+    let mut out = [0; 128];
+    let length = caps.encode(0, &mut out)?;
+    assert_eq!(&out[26..length], b"\x1e\x0b\x00Acer Wave 7");
+    let previous = out;
+    assert_eq!(
+        HostCapabilities {
+            platform_name: Some(&[b'a'; 65]),
+            ..caps
+        }
+        .encode(0, &mut out),
+        Err(WireError::LengthMismatch)
+    );
+    assert_eq!(
+        HostCapabilities {
+            platform_name: Some(b"a\0b"),
+            ..caps
+        }
+        .encode(0, &mut out),
+        Err(WireError::LengthMismatch)
+    );
+    assert_eq!(out, previous);
     Ok(())
 }
