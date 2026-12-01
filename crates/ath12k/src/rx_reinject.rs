@@ -14,6 +14,7 @@ use crate::{
     cookie::Cookie,
     reo::{Allocation, Queue, State, Tid},
     rx_compact::DESCRIPTOR_BYTES_U16,
+    rx_fragment::{self, Live, ReplayOwner},
     rx_link::{FragmentLink, ReturnRequest},
     rx_wire::{self, BufferAddress},
 };
@@ -24,6 +25,7 @@ pub enum Error {
     InvalidSequence,
     WrongQueue,
     MissingOwner,
+    Replay(rx_fragment::Error),
     Wire(rx_wire::Error),
 }
 
@@ -110,7 +112,7 @@ pub struct Request<T> {
 }
 
 impl<T> Request<T> {
-    pub const fn new(
+    pub(crate) const fn new(
         link: FragmentLink,
         owner: T,
         window: Window,
@@ -144,6 +146,18 @@ impl<T> Request<T> {
         Ok(())
     }
 
+    pub(crate) fn check_live<K>(&mut self, live: &Live<'_, '_, K>) -> Result<(), Error>
+    where
+        T: ReplayOwner,
+    {
+        let slot = self
+            .owner
+            .as_mut()
+            .and_then(ReplayOwner::replay_slot)
+            .ok_or(Error::MissingOwner)?;
+        slot.check_live(live).map_err(Error::Replay)
+    }
+
     #[must_use = "select the origin bank for publication or idle return"]
     pub const fn link(&self) -> &FragmentLink {
         &self.link
@@ -155,8 +169,14 @@ impl<T> Request<T> {
     ///
     /// # Errors
     /// Rejects an internally incomplete request.
-    pub fn cancel(mut self) -> Result<(ReturnRequest, Window, T), Error> {
-        let owner = self.owner.take().ok_or(Error::MissingOwner)?;
+    pub fn cancel(mut self) -> Result<(ReturnRequest, Window, T), Error>
+    where
+        T: ReplayOwner,
+    {
+        let mut owner = self.owner.take().ok_or(Error::MissingOwner)?;
+        if let Some(slot) = owner.replay_slot() {
+            slot.discard();
+        }
         Ok((self.link.return_idle(), self.window, owner))
     }
 

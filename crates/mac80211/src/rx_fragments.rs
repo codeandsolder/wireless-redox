@@ -315,6 +315,11 @@ impl<'a, T> Set<'a, T> {
         })
     }
 
+    /// Iterate retained fragments in their original sequence order.
+    pub fn fragments(&self) -> impl Iterator<Item = &Stored<T>> {
+        self.slots.iter().flatten()
+    }
+
     #[must_use = "access the original first fragment after admission"]
     pub fn first(&self) -> Option<&Stored<T>> {
         self.slots.first().and_then(Option::as_ref)
