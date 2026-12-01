@@ -115,6 +115,16 @@ impl Session {
         self.origin
     }
 
+    pub(crate) const fn pending_published(&self) -> bool {
+        matches!(
+            self.pending,
+            Some(Pending {
+                publication: Publication::Published,
+                ..
+            })
+        )
+    }
+
     fn live(&self, origin: Identity) -> Result<(), Error> {
         if origin != self.origin {
             return Err(Error::WrongService);
@@ -208,11 +218,11 @@ impl Session {
     ///
     /// # Errors
     /// Rejects stale origins, wrong kinds, IDs, commands and malformed payloads.
-    pub fn response<T>(
+    pub fn response<'a, T>(
         &mut self,
         origin: Identity,
-        datagram: Datagram<'_>,
-        decode: impl FnOnce(Datagram<'_>) -> Result<T, qmi::Error>,
+        datagram: Datagram<'a>,
+        decode: impl FnOnce(Datagram<'a>) -> Result<T, qmi::Error>,
     ) -> Result<T, Error> {
         self.live(origin)?;
         if datagram.header.kind != Kind::Response {

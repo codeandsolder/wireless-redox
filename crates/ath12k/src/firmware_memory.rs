@@ -236,6 +236,11 @@ impl<'a> FixedLayout<'a> {
         Ok(plan)
     }
 
+    #[must_use = "compare the layout with its exact firmware request"]
+    pub const fn request(self) -> MemoryRequest<'a> {
+        self.request
+    }
+
     #[must_use = "consume the validated placements in firmware request order"]
     pub fn entries(self) -> impl Iterator<Item = Result<Entry<'a>, Error>> {
         let mut cursor = Cursor::default();

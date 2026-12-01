@@ -1,0 +1,703 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Serialized firmware bootstrap, before HTC/WMI runtime startup.
+//!
+//! The platform retains queued indication bytes until the current command
+//! completes. A deferred indication is not consumed. DMA mappings and
+//! firmware image storage must outlive the service until actual quiescence.
+
+use core::num::NonZeroU64;
+
+use crate::{
+    firmware_memory::{self, FixedLayout},
+    qmi::{self, Datagram, FirmwareResult, MemoryGrant, MemoryRequest, MessageId},
+    qmi_boot::{self, PhyResponse, Ready, RegistrationResponse},
+    qmi_download::{self, BoardKind, File, Transfer},
+    qmi_group::{self, Group, Observation},
+    qmi_host::HostCapabilities,
+    qmi_session::{self, Identity, Session, Ticket},
+    qmi_target::{self, Image, TargetResponse},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Phy,
+    Registration,
+    Group,
+    AwaitMemory,
+    MemoryRequested,
+    AwaitMemoryReady,
+    Target,
+    Regdb,
+    Board,
+    Calibration,
+    M3,
+    Auxiliary,
+    AwaitFirmwareReady,
+    Ready,
+    Faulted,
+    Lost,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Calibration {
+    None,
+    Optional,
+    Required,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryMode {
+    Dynamic,
+    Fixed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum M3Loader {
+    Remoteproc,
+    Driver,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Policy {
+    pub calibration: Calibration,
+    pub memory: MemoryMode,
+    pub auxiliary: bool,
+    pub m3: M3Loader,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostSettings {
+    pub memory_mode: u8,
+    pub calibration_done: u8,
+    pub internal_sleep_clock: bool,
+    pub features: Option<NonZeroU64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    WrongPhase(Phase),
+    Deferred,
+    Busy,
+    WrongRequest,
+    InvalidGrants,
+    WrongFile,
+    WrongImage,
+    MissingDiscovery,
+    MissingTarget,
+    Wire(qmi::Error),
+    Session(qmi_session::Error),
+    Group(qmi_group::Error),
+    Memory(firmware_memory::Error),
+    Download(qmi_download::Error),
+    Rejected(FirmwareResult),
+}
+
+impl From<qmi::Error> for Error {
+    fn from(error: qmi::Error) -> Self {
+        Self::Wire(error)
+    }
+}
+impl From<qmi_session::Error> for Error {
+    fn from(error: qmi_session::Error) -> Self {
+        Self::Session(error)
+    }
+}
+impl From<qmi_group::Error> for Error {
+    fn from(error: qmi_group::Error) -> Self {
+        Self::Group(error)
+    }
+}
+impl From<firmware_memory::Error> for Error {
+    fn from(error: firmware_memory::Error) -> Self {
+        Self::Memory(error)
+    }
+}
+impl From<qmi_download::Error> for Error {
+    fn from(error: qmi_download::Error) -> Self {
+        Self::Download(error)
+    }
+}
+
+/// The exact validated memory indication for this service and negotiation.
+#[derive(Debug)]
+pub struct MemoryToken<'a> {
+    origin: Identity,
+    serial: u32,
+    request: MemoryRequest<'a>,
+}
+
+impl<'a> MemoryToken<'a> {
+    #[must_use = "build the allocation plan from the exact firmware request"]
+    pub const fn request(&self) -> MemoryRequest<'a> {
+        self.request
+    }
+}
+
+/// The adapter has established actual mapping/ownership before publication.
+#[derive(Clone, Copy, Debug)]
+pub enum Grants<'a> {
+    Dynamic(&'a [MemoryGrant]),
+    Fixed {
+        layout: FixedLayout<'a>,
+        grants: &'a [MemoryGrant],
+    },
+    SplitRetry,
+}
+
+impl<'a> Grants<'a> {
+    fn validate(
+        self,
+        mode: MemoryMode,
+        request: MemoryRequest<'_>,
+    ) -> Result<(&'a [MemoryGrant], bool), Error> {
+        match (mode, self) {
+            (MemoryMode::Dynamic, Self::SplitRetry) => Ok((&[], true)),
+            (MemoryMode::Dynamic, Self::Dynamic(grants)) => {
+                if usize::from(request.count()) != grants.len()
+                    || !request.segments().zip(grants).all(|(segment, grant)| {
+                        segment.kind == grant.kind
+                            && segment.size == grant.size
+                            && grant.address != 0
+                            && grant.size != 0
+                            && grant.address.checked_add(u64::from(grant.size)).is_some()
+                    })
+                {
+                    return Err(Error::InvalidGrants);
+                }
+                Ok((grants, false))
+            }
+            (MemoryMode::Fixed, Self::Fixed { layout, grants }) => {
+                if layout.request() != request || grants.is_empty() {
+                    return Err(Error::InvalidGrants);
+                }
+                let mut actual = grants.iter();
+                for entry in layout.entries() {
+                    if let Some(expected) = entry?.grant() {
+                        if actual.next() != Some(&expected) {
+                            return Err(Error::InvalidGrants);
+                        }
+                    }
+                }
+                if actual.next().is_some() {
+                    return Err(Error::InvalidGrants);
+                }
+                Ok((grants, false))
+            }
+            _ => Err(Error::InvalidGrants),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    ticket: Ticket,
+    split_retry: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TargetSelection {
+    board_id: i32,
+    eeprom: bool,
+}
+
+/// The sole QMI command owner for one boot. File bytes are borrowed until
+/// the acknowledged transfer ends. No in-place boot reset or ID reuse.
+#[derive(Debug)]
+pub struct Boot<'a> {
+    session: Session,
+    phase: Phase,
+    policy: Policy,
+    phy: Option<PhyResponse>,
+    registration: Option<RegistrationResponse>,
+    target: Option<TargetSelection>,
+    memory_serial: u32,
+    pending: Option<Pending>,
+    transfer: Option<Transfer<'a>>,
+    calibration_rejection: Option<FirmwareResult>,
+}
+
+impl<'a> Boot<'a> {
+    #[must_use = "retain the boot owner for the service incarnation"]
+    pub const fn new(origin: Identity, policy: Policy) -> Self {
+        Self {
+            session: Session::new(origin),
+            phase: Phase::Phy,
+            policy,
+            phy: None,
+            registration: None,
+            target: None,
+            memory_serial: 0,
+            pending: None,
+            transfer: None,
+            calibration_rejection: None,
+        }
+    }
+
+    #[must_use = "drive the next command using the actual boot phase"]
+    pub const fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    #[must_use = "retain the optional calibration warning for diagnostics"]
+    pub const fn calibration_rejection(&self) -> Option<FirmwareResult> {
+        self.calibration_rejection
+    }
+
+    fn require(&self, phase: Phase) -> Result<(), Error> {
+        if self.phase != phase {
+            return Err(Error::WrongPhase(self.phase));
+        }
+        Ok(())
+    }
+
+    fn reserve(
+        &mut self,
+        phase: Phase,
+        message: MessageId,
+        split_retry: bool,
+        encode: impl FnOnce(u16) -> Result<usize, qmi::Error>,
+    ) -> Result<(Ticket, usize), Error> {
+        self.require(phase)?;
+        if self.pending.is_some() || self.transfer.is_some() {
+            return Err(Error::Busy);
+        }
+        let ticket = self.session.prepare(message)?;
+        match encode(ticket.header().transaction) {
+            Ok(length) => {
+                self.pending = Some(Pending {
+                    ticket,
+                    split_retry,
+                });
+                Ok((ticket, length))
+            }
+            Err(error) => {
+                self.session.cancel_prepared(ticket)?;
+                Err(Error::Wire(error))
+            }
+        }
+    }
+
+    /// # Errors
+    /// Requires the initial PHY query phase and a sufficient buffer.
+    pub fn prepare_phy(&mut self, out: &mut [u8]) -> Result<(Ticket, usize), Error> {
+        self.reserve(Phase::Phy, MessageId::PHY_CAPABILITY, false, |id| {
+            qmi_boot::query_phy(id, out)
+        })
+    }
+
+    /// # Errors
+    /// Requires completion of the PHY query and a sufficient buffer.
+    pub fn prepare_registration(&mut self, out: &mut [u8]) -> Result<(Ticket, usize), Error> {
+        self.reserve(
+            Phase::Registration,
+            MessageId::INDICATION_REGISTER,
+            false,
+            |id| qmi_boot::register_indications(id, out),
+        )
+    }
+
+    /// Record the correlated discovery results in the current group.
+    ///
+    /// # Errors
+    /// Requires successful subscription and a matching collecting group.
+    pub fn observe_group(&self, group: &mut Group) -> Result<Observation, Error> {
+        self.require(Phase::Group)?;
+        Ok(group.observe(
+            self.session.identity(),
+            self.phy.ok_or(Error::MissingDiscovery)?,
+            self.registration.ok_or(Error::MissingDiscovery)?,
+        )?)
+    }
+
+    /// Advertise only the sealed group's local topology.
+    ///
+    /// # Errors
+    /// Requires the group barrier, current membership and sufficient output.
+    pub fn prepare_host(
+        &mut self,
+        group: &Group,
+        settings: HostSettings,
+        out: &mut [u8],
+    ) -> Result<(Ticket, usize), Error> {
+        self.require(Phase::Group)?;
+        let capabilities = HostCapabilities {
+            memory_mode: settings.memory_mode,
+            calibration_done: settings.calibration_done,
+            host_loads_m3: self.policy.m3 == M3Loader::Driver,
+            internal_sleep_clock: settings.internal_sleep_clock,
+            features: settings.features,
+            mlo: group.mlo_member(self.session.identity())?,
+        };
+        self.reserve(Phase::Group, MessageId::HOST_CAPABILITY, false, |id| {
+            capabilities.encode(id, out)
+        })
+    }
+
+    /// Accept one validated memory request, retaining its exact wire data.
+    ///
+    /// # Errors
+    /// A request arriving ahead of its initiating response is deferred;
+    /// the adapter must retain and redeliver the unchanged datagram.
+    pub fn memory_request<'b>(
+        &mut self,
+        origin: Identity,
+        datagram: Datagram<'b>,
+    ) -> Result<MemoryToken<'b>, Error> {
+        let request = MemoryRequest::parse(self.session.indication(origin, datagram)?)?;
+        if self.session.pending_published()
+            && (self.phase == Phase::Group
+                || self.pending.is_some_and(|pending| pending.split_retry))
+        {
+            return Err(Error::Deferred);
+        }
+        self.require(Phase::AwaitMemory)?;
+        self.memory_serial = self
+            .memory_serial
+            .checked_add(1)
+            .ok_or(Error::WrongRequest)?;
+        self.phase = Phase::MemoryRequested;
+        Ok(MemoryToken {
+            origin,
+            serial: self.memory_serial,
+            request,
+        })
+    }
+
+    /// Respond only to the current allocation request and verified layout.
+    ///
+    /// # Errors
+    /// Rejects stale requests, wrong memory policy or mismatched grants.
+    pub fn prepare_memory(
+        &mut self,
+        request: &MemoryToken<'_>,
+        grants: Grants<'_>,
+        out: &mut [u8],
+    ) -> Result<(Ticket, usize), Error> {
+        self.require(Phase::MemoryRequested)?;
+        if request.origin != self.session.identity() || request.serial != self.memory_serial {
+            return Err(Error::WrongRequest);
+        }
+        let (grants, split_retry) = grants.validate(self.policy.memory, request.request)?;
+        self.reserve(
+            Phase::MemoryRequested,
+            MessageId::RESPOND_MEMORY,
+            split_retry,
+            |id| qmi::encode_memory_grants(id, grants, out),
+        )
+    }
+
+    /// Consume a readiness indication after its preceding command completes.
+    ///
+    /// # Errors
+    /// Early indications must be redelivered after the response. Wrong-stage
+    /// or stale readiness cannot advance the boot.
+    pub fn ready_indication(
+        &mut self,
+        origin: Identity,
+        datagram: Datagram<'_>,
+    ) -> Result<(), Error> {
+        let ready = Ready::parse(self.session.indication(origin, datagram)?)?;
+        let (expected, next) = match ready {
+            Ready::Memory => (Phase::AwaitMemoryReady, Phase::Target),
+            Ready::Firmware => (Phase::AwaitFirmwareReady, Phase::Ready),
+        };
+        let deferred = match ready {
+            Ready::Memory => {
+                self.phase == Phase::MemoryRequested && self.session.pending_published()
+            }
+            Ready::Firmware => matches!(
+                self.phase,
+                Phase::Target
+                    | Phase::Regdb
+                    | Phase::Board
+                    | Phase::Calibration
+                    | Phase::M3
+                    | Phase::Auxiliary
+            ),
+        };
+        if deferred {
+            return Err(Error::Deferred);
+        }
+        self.require(expected)?;
+        self.phase = next;
+        Ok(())
+    }
+
+    /// # Errors
+    /// Requires the memory-ready indication and a sufficient buffer.
+    pub fn prepare_target(&mut self, out: &mut [u8]) -> Result<(Ticket, usize), Error> {
+        self.reserve(Phase::Target, MessageId::TARGET_CAPABILITY, false, |id| {
+            qmi_target::query(id, out)
+        })
+    }
+
+    fn file_matches(&self, file: File<'_>) -> Result<bool, Error> {
+        let selection = self.target.ok_or(Error::MissingTarget)?;
+        Ok(match (self.phase, file) {
+            (
+                Phase::Regdb,
+                File::Board {
+                    board_id,
+                    kind: BoardKind::Regdb,
+                    ..
+                },
+            )
+            | (
+                Phase::Board,
+                File::Board {
+                    board_id,
+                    kind: BoardKind::Binary | BoardKind::Elf,
+                    ..
+                },
+            ) => board_id == selection.board_id,
+            (
+                Phase::Calibration,
+                File::Board {
+                    board_id,
+                    kind: BoardKind::Calibration,
+                    ..
+                },
+            ) => !selection.eeprom && board_id == selection.board_id,
+            (Phase::Calibration, File::Eeprom { board_id }) => {
+                selection.eeprom && board_id == selection.board_id
+            }
+            _ => false,
+        })
+    }
+
+    /// Retain the selected immutable file for the whole acknowledged transfer.
+    ///
+    /// # Errors
+    /// Requires the current file type and resolved board ID; EEPROM and
+    /// host-provided calibration are mutually exclusive.
+    pub fn start_file(&mut self, file: File<'a>) -> Result<(), Error> {
+        if self.pending.is_some() || self.transfer.is_some() {
+            return Err(Error::Busy);
+        }
+        if !self.file_matches(file)? {
+            return Err(Error::WrongFile);
+        }
+        self.transfer = Some(Transfer::new(self.session.identity(), file)?);
+        Ok(())
+    }
+
+    /// # Errors
+    /// Requires an active file transfer and sufficient output.
+    pub fn prepare_file(&mut self, out: &mut [u8]) -> Result<(Ticket, usize), Error> {
+        Ok(self
+            .transfer
+            .as_mut()
+            .ok_or(Error::WrongFile)?
+            .prepare(&mut self.session, out)?)
+    }
+
+    /// Continue without a missing optional calibration file.
+    ///
+    /// # Errors
+    /// Required calibration and any already-started transfer cannot be skipped.
+    pub fn skip_calibration(&mut self) -> Result<(), Error> {
+        self.require(Phase::Calibration)?;
+        if self.policy.calibration != Calibration::Optional || self.transfer.is_some() {
+            return Err(Error::WrongFile);
+        }
+        self.phase = Phase::M3;
+        Ok(())
+    }
+
+    /// # Errors
+    /// Requires the appropriate M3 or auxiliary phase and valid image extent.
+    pub fn prepare_image(
+        &mut self,
+        image: Image,
+        out: &mut [u8],
+    ) -> Result<(Ticket, usize), Error> {
+        let phase = match image {
+            Image::RemoteprocM3 if self.policy.m3 == M3Loader::Remoteproc => Phase::M3,
+            Image::DriverM3(_) if self.policy.m3 == M3Loader::Driver => Phase::M3,
+            Image::RemoteprocM3 | Image::DriverM3(_) => return Err(Error::WrongImage),
+            Image::Auxiliary(_) => Phase::Auxiliary,
+        };
+        if self.phase != phase {
+            return Err(Error::WrongImage);
+        }
+        self.reserve(phase, image.message(), false, |id| image.encode(id, out))
+    }
+
+    /// # Errors
+    /// Requires the exact current prepared command or file segment.
+    pub fn publish(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if let Some(transfer) = &self.transfer {
+            transfer.publish(&mut self.session, ticket)?;
+        } else {
+            self.session.publish(ticket)?;
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Cancellation is allowed only before publication.
+    pub fn cancel(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if let Some(transfer) = &mut self.transfer {
+            transfer.cancel(&mut self.session, ticket)?;
+        } else {
+            self.session.cancel_prepared(ticket)?;
+            self.pending = None;
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Requires the exact current published operation.
+    pub fn fault(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if let Some(transfer) = &mut self.transfer {
+            transfer.fault(&mut self.session, ticket)?;
+        } else {
+            self.session.fault_published(ticket)?;
+        }
+        self.phase = Phase::Faulted;
+        Ok(())
+    }
+
+    fn file_response(&mut self, origin: Identity, datagram: Datagram<'_>) -> Result<(), Error> {
+        let transfer = self.transfer.as_mut().ok_or(Error::WrongFile)?;
+        let response = transfer.response(&mut self.session, origin, datagram);
+        match response {
+            Ok(()) if transfer.status() == qmi_download::Status::Complete => {
+                self.transfer = None;
+                self.phase = match self.phase {
+                    Phase::Regdb => Phase::Board,
+                    Phase::Board if self.policy.calibration != Calibration::None => {
+                        Phase::Calibration
+                    }
+                    Phase::Board | Phase::Calibration => Phase::M3,
+                    phase => return Err(Error::WrongPhase(phase)),
+                };
+            }
+            Ok(()) => (),
+            Err(qmi_download::Error::Rejected(result))
+                if self.phase == Phase::Calibration
+                    && self.policy.calibration == Calibration::Optional =>
+            {
+                self.calibration_rejection = Some(result);
+                self.transfer = None;
+                self.phase = Phase::M3;
+            }
+            Err(error) => {
+                if transfer.status() == qmi_download::Status::Faulted {
+                    self.phase = Phase::Faulted;
+                }
+                return Err(Error::Download(error));
+            }
+        }
+        Ok(())
+    }
+
+    fn common_response(
+        &mut self,
+        origin: Identity,
+        datagram: Datagram<'_>,
+        pending: Pending,
+    ) -> Result<(), Error> {
+        let result = self.session.response(origin, datagram, |d| {
+            FirmwareResult::response(d, pending.ticket.header().message)
+        })?;
+        self.pending = None;
+        if result.result != 0 && !(pending.split_retry && result.error == 0) {
+            self.phase = Phase::Faulted;
+            return Err(Error::Rejected(result));
+        }
+        self.phase = match self.phase {
+            Phase::Group => Phase::AwaitMemory,
+            Phase::MemoryRequested if pending.split_retry => Phase::AwaitMemory,
+            Phase::MemoryRequested => Phase::AwaitMemoryReady,
+            Phase::M3 if self.policy.auxiliary => Phase::Auxiliary,
+            Phase::M3 | Phase::Auxiliary => Phase::AwaitFirmwareReady,
+            phase => return Err(Error::WrongPhase(phase)),
+        };
+        Ok(())
+    }
+
+    fn control_response<'b>(
+        &mut self,
+        origin: Identity,
+        datagram: Datagram<'b>,
+    ) -> Result<Option<TargetResponse<'b>>, Error> {
+        let pending = self
+            .pending
+            .ok_or(Error::Session(qmi_session::Error::NoPending))?;
+        match self.phase {
+            Phase::Phy => {
+                self.phy = Some(
+                    self.session
+                        .response(origin, datagram, PhyResponse::parse)?,
+                );
+                self.phase = Phase::Registration;
+            }
+            Phase::Registration => {
+                let response =
+                    self.session
+                        .response(origin, datagram, RegistrationResponse::parse)?;
+                if response.result.result != 0 {
+                    self.phase = Phase::Faulted;
+                    return Err(Error::Rejected(response.result));
+                }
+                self.registration = Some(response);
+                self.phase = Phase::Group;
+            }
+            Phase::Target => {
+                let response = self
+                    .session
+                    .response(origin, datagram, TargetResponse::parse)?;
+                if response.result.result != 0 {
+                    self.phase = Phase::Faulted;
+                    return Err(Error::Rejected(response.result));
+                }
+                self.target = Some(TargetSelection {
+                    board_id: i32::from_le_bytes(response.resolved_board_id().to_le_bytes()),
+                    eeprom: response.reads_eeprom(),
+                });
+                self.phase = Phase::Regdb;
+                self.pending = None;
+                return Ok(Some(response));
+            }
+            _ => self.common_response(origin, datagram, pending)?,
+        }
+        self.pending = None;
+        Ok(None)
+    }
+
+    /// Process one correlated reply; a target reply retains its borrowed metadata.
+    ///
+    /// # Errors
+    /// Rejects stale or malformed replies and faults on uncertain publication.
+    /// A validated optional calibration rejection is recorded and tolerated.
+    pub fn response<'b>(
+        &mut self,
+        origin: Identity,
+        datagram: Datagram<'b>,
+    ) -> Result<Option<TargetResponse<'b>>, Error> {
+        if matches!(self.phase, Phase::Faulted | Phase::Lost) {
+            return Err(Error::WrongPhase(self.phase));
+        }
+        let result = if self.transfer.is_some() {
+            self.file_response(origin, datagram).map(|()| None)
+        } else {
+            self.control_response(origin, datagram)
+        };
+        if self.session.status() == qmi_session::Status::Faulted {
+            self.phase = Phase::Faulted;
+        }
+        result
+    }
+
+    /// Invalidate this boot on service removal. The group owner must also
+    /// invalidate the group barrier under the same platform serialization.
+    ///
+    /// # Errors
+    /// A stale incarnation cannot invalidate this boot.
+    pub fn service_lost(&mut self, origin: Identity) -> Result<(), Error> {
+        self.session.service_lost(origin)?;
+        self.phase = Phase::Lost;
+        Ok(())
+    }
+}

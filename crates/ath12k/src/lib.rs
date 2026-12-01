@@ -7,6 +7,7 @@
 
 pub mod cookie;
 pub mod cookie_pool;
+pub mod firmware_boot;
 pub mod firmware_memory;
 pub mod htc;
 pub mod htt;
@@ -19,6 +20,7 @@ pub mod qmi_download;
 pub mod qmi_group;
 pub mod qmi_host;
 pub mod qmi_session;
+pub mod qmi_target;
 pub mod release_layout;
 pub mod reo;
 pub mod reo_wire;
