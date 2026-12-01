@@ -612,6 +612,8 @@ enum Scenario {
     Protected,
     Stale,
     Competing,
+    StaleBeforePublish,
+    CompetingBeforePublish,
 }
 
 #[test]
@@ -622,6 +624,8 @@ fn reinjection_transaction_preserves_link_and_streaming_owner_until_doorbell() -
         Scenario::Protected,
         Scenario::Stale,
         Scenario::Competing,
+        Scenario::StaleBeforePublish,
+        Scenario::CompetingBeforePublish,
     ] {
         exercise_reinjection(scenario)?;
     }
@@ -982,6 +986,44 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
             .map(|error| error.reason),
         Some(rx_link::Error::AlreadyClaimed)
     );
+    if matches!(
+        scenario,
+        Scenario::StaleBeforePublish | Scenario::CompetingBeforePublish
+    ) {
+        if scenario == Scenario::StaleBeforePublish {
+            let op = check(keys.reprogram_quiesced(identity))?;
+            check(keys.finish_install(op, Outcome::Accepted))?;
+        } else {
+            let n = PacketNumber::new(11).ok_or("PN")?;
+            let ticket = check(keys.preflight(identity, traffic, &[n]))?;
+            let _competing = check(keys.commit_authenticated(ticket))?;
+        }
+        let current = Live {
+            registry: &registry,
+            keys: Some(&keys),
+            allocation,
+        };
+        assert!(matches!(
+            packet_pool.reinject(
+                &mut link_pool,
+                &queue,
+                &current,
+                &mut ring,
+                &mut request,
+                |_, _, _| Err::<(), _>("must not write")
+            ),
+            Err(wireless_ath12k::rx_owner::Error::Reinjection(
+                rx_reinject::Error::Replay(Error::Key(_))
+            ))
+        ));
+        assert_eq!(packet_pool.free(), 512);
+        let (idle, extent, owner) =
+            check(request.take().ok_or("missing unpublished owner")?.cancel())?;
+        assert_eq!(idle.address(), root);
+        assert_eq!(extent, window);
+        assert_eq!(owner.bytes.len(), 4608);
+        return Ok(());
+    }
     let mut captured: Option<Wire> = None;
     let report = check(packet_pool.reinject(
         &mut link_pool,
@@ -1055,7 +1097,7 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
     if scenario == Scenario::Competing {
         let n = PacketNumber::new(11).ok_or("PN")?;
         let ticket = check(keys.preflight(identity, traffic, &[n]))?;
-        check(keys.commit_authenticated(ticket))?;
+        let _competing = check(keys.commit_authenticated(ticket))?;
     }
     let result = rx_admission::admit_reinjected(
         &registry,
@@ -1077,6 +1119,9 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
             assert_eq!(proof.range().1.get(), 12);
         }
         Scenario::Stale | Scenario::Competing => assert!(matches!(result, Err(Error::Key(_)))),
+        Scenario::StaleBeforePublish | Scenario::CompetingBeforePublish => {
+            return Err("unpublished scenario reached completion".to_owned());
+        }
     }
     assert_eq!(
         check(keys.floor(identity, traffic))?.map(PacketNumber::get),

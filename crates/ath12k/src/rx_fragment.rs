@@ -536,7 +536,7 @@ impl ReplaySlot {
 
     /// Retire the ticket on an unpublished cancellation, terminal drop,
     /// or quiesced drain. Never advances the replay floor.
-    pub fn discard(&mut self) {
+    pub const fn discard(&mut self) {
         self.0 = None;
     }
 
