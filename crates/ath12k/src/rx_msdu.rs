@@ -265,6 +265,39 @@ impl<'a, T> Assembler<'a, T> {
         })
     }
 
+    /// Decode the real compact first/final descriptor prefixes from the
+    /// synchronized owners, then validate the entire payload geometry.
+    /// Normal REO uses its ring link; WBM resolves the final TLV link.
+    ///
+    /// # Errors
+    /// Rejects incomplete or truncated descriptors and recycles the chain,
+    /// or rejects invalid geometry or routing. An incomplete chain is
+    /// retained until it has a terminal buffer.
+    pub fn finish_compact(
+        &mut self,
+        group: &Group<'_>,
+        bytes: impl for<'b> Fn(&'b T) -> &'b [u8],
+    ) -> Result<(Packet<'_, T>, crate::rx_compact::Metadata), Error> {
+        let (first, last) = self.ends().ok_or(Error::NotReady)?;
+        let late_link = matches!(last.event(), Event::Wbm(_));
+        let metadata =
+            match crate::rx_compact::Metadata::decode(bytes(first.owner()), bytes(last.owner())) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    self.reject(Error::InvalidDescriptor, false);
+                    return Err(match error {
+                        crate::rx_compact::Error::Incomplete => Error::MissingEnd,
+                        crate::rx_compact::Error::Truncated => Error::InvalidDescriptor,
+                    });
+                }
+            };
+        let layout = Layout {
+            descriptor_bytes: crate::rx_compact::DESCRIPTOR_BYTES_U16,
+        };
+        let packet = self.finish(layout, metadata.msdu.end(late_link), group)?;
+        Ok((packet, metadata))
+    }
+
     /// Validate the complete chain and return an allocation-free iterator
     /// that transfers each page with its exact payload offset and length.
     /// No payload is exposed until the complete chain's geometry is valid.
