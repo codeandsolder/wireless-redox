@@ -296,7 +296,7 @@ impl RingSetup {
     }
 }
 
-/// PPDU statistics subscription, including the reserved SoC stats bit.
+/// PPDU statistics subscription, including the reserved `SoC` stats bit.
 ///
 /// # Errors
 /// The firmware pdev mask is seven bits wide.
