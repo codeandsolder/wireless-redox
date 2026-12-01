@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Native Qualcomm firmware protocol and transport primitives.
+//!
+//! The wire layer borrows buffers; the device layer will own DMA, endpoint
+//! publication and recovery. No Linux ABI or packet allocation here.
+#![no_std]
+
+pub mod htc;
+pub mod transport;
+pub mod wmi;

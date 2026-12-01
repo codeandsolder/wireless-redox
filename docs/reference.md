@@ -84,3 +84,46 @@ net/mac80211/rx.c (DS routing, multicast reflection, four-address and peer
 admission, legacy cipher checks and subframe SA/DA filtering). Mesh forwarding
 must consume the decoded TTL, sequence and extended addresses before final
 Ethernet delivery.
+
+
+## Qualcomm HTC/WMI control wire and capability oracle
+
+`scripts/control-parity.sh ARCHIVE PATCH_761 SCRATCH_DIR CARGO_TARGET_DIR COMPILER [ARGS...]`
+extracts unmodified HTC header construction and base WMI service decoding
+from the pinned backports archive. It also extracts the original
+`ath12k_wmi_decode_service_bitmap` from Wave 7 patch 761 at the same
+reference commit. The patch SHA-256 is
+`67f1cefdf206e025370b1126f77ea52a4e2b848210f35b23c651bb95e1b8e12b`.
+Both inputs must match their digests. The oracle compares 182,611 output
+records: tag/service constants, 73,602 HTC TX headers (all nine endpoints,
+all 4,089 payload lengths and both credit-flow states), 65,536 WMI TLV
+tag/length combinations, 128 base services and 43,344 explicit-offset
+extension maps (individual bits plus multibit patterns). It is run in CI
+with the same managed compiler cache as the other references.
+
+The base bitmap uses four low bits per little-endian word. Explicit
+extended segments start at the supplied offset (at least 128); extension
+arrays start at 256 and may be empty or short, provided word-aligned.
+The service limit is 462, including ETH_OFFLOAD=461. Out-of-range bits
+are ignored. Capability aggregation across SoCs is intersection, not union.
+The Rust implementation commits service maps only after validating the
+entire event, and accepts unknown TLV tags without interpreting them.
+
+The HTC parser bounds all access by the declared frame and trailer
+length; credit records require complete four-byte entries and valid
+endpoint numbers. Unknown records are skipped without confusing the
+record header with its payload. The transmit header matches the original
+helper, but no DMA occurs in the wire decoder. Connection responses
+must match the outstanding service; the mapped endpoint cannot alias
+another binding. Transport reservations carry device and boot-generation
+identity and distinguish prepublication cancellation from CE publication.
+Credits for published frames are returned by firmware reports, never
+by DMA completion. No permanent C compatibility path.
+
+HTC and WMI wire implementation files retain BSD-3-Clause-Clear and
+original Qualcomm/Linux Foundation notices, with the full license text
+in LICENSES/BSD-3-Clause-Clear. Newly authored transport state and test
+harness are GPL-2.0-only. The combined crate/package remains GPL-2.0-only.
+The C oracle does not yet verify all WMI command/event schemas or live
+firmware exchanges; hardware capture and Kbuild integration remain
+separate campaign work.
