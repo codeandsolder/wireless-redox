@@ -24,6 +24,8 @@ pub enum Kind {
 pub struct MessageId(pub u16);
 
 impl MessageId {
+    pub const INDICATION_REGISTER: Self = Self(0x20);
+    pub const PHY_CAPABILITY: Self = Self(0x57);
     pub const HOST_CAPABILITY: Self = Self(0x34);
     pub const REQUEST_MEMORY: Self = Self(0x35);
     pub const RESPOND_MEMORY: Self = Self(0x36);
@@ -100,30 +102,40 @@ impl<'a> Datagram<'a> {
         })
     }
 
-    /// Access one required field in a single-field message schema.
+    pub(crate) fn expect(self, kind: Kind, message: MessageId) -> Result<(), Error> {
+        if self.header.kind != kind || self.header.message != message {
+            return Err(Error::WrongMessage);
+        }
+        Ok(())
+    }
+
+    /// Validate every TLV against the known fields of a schema.
     ///
-    /// Unknown optional TLVs are skipped; unknown mandatory and duplicate
-    /// required TLVs are rejected. Even skipped fields must be well framed.
+    /// Unknown optional fields are skipped; unknown mandatory and duplicate
+    /// known fields are rejected, even when they occur after a valid field.
     ///
     /// # Errors
     /// Rejects malformed framing and unsupported mandatory fields.
-    fn required(self, tag: u8) -> Result<&'a [u8], Error> {
+    pub(crate) fn fields<const N: usize>(
+        self,
+        tags: [u8; N],
+    ) -> Result<[Option<&'a [u8]>; N], Error> {
         let mut bytes = self.payload;
-        let mut found = None;
+        let mut fields = [None; N];
         while !bytes.is_empty() {
             let ([ty, l0, l1], rest) = bytes.split_first_chunk().ok_or(Error::Truncated)?;
             let len = usize::from(u16::from_le_bytes([*l0, *l1]));
             let (value, tail) = rest.split_at_checked(len).ok_or(Error::Truncated)?;
             bytes = tail;
-            if *ty == tag {
-                if found.replace(value).is_some() {
-                    return Err(Error::DuplicateField(tag));
+            if let Some(index) = tags.iter().position(|tag| tag == ty) {
+                if fields[index].replace(value).is_some() {
+                    return Err(Error::DuplicateField(*ty));
                 }
             } else if *ty < 0x10 {
                 return Err(Error::UnknownMandatory(*ty));
             }
         }
-        found.ok_or(Error::MissingField(tag))
+        Ok(fields)
     }
 }
 
@@ -206,13 +218,10 @@ impl<'a> MemoryRequest<'a> {
     /// Rejects malformed fields, zero or excessive segment counts, excessive
     /// subregion counts, and trailing bytes in the required TLV.
     pub fn parse(datagram: Datagram<'a>) -> Result<Self, Error> {
-        if datagram.header.kind != Kind::Indication
-            || datagram.header.message != MessageId::REQUEST_MEMORY
-        {
-            return Err(Error::WrongMessage);
-        }
-        let (&count, segments) = datagram
-            .required(1)?
+        datagram.expect(Kind::Indication, MessageId::REQUEST_MEMORY)?;
+        let [value] = datagram.fields([1])?;
+        let (&count, segments) = value
+            .ok_or(Error::MissingField(1))?
             .split_first()
             .ok_or(Error::Truncated)?;
         if count == 0 || usize::from(count) > MAX_MEMORY_SEGMENTS {
@@ -302,21 +311,55 @@ pub struct FirmwareResult {
 }
 
 impl FirmwareResult {
-    /// Decode the firmware's common result for a memory response.
+    /// Decode the common result of a command with no other required fields.
     ///
     /// # Errors
-    /// Rejects the wrong message or a malformed result field.
-    pub fn memory_response(datagram: Datagram<'_>) -> Result<Self, Error> {
-        if datagram.header.kind != Kind::Response
-            || datagram.header.message != MessageId::RESPOND_MEMORY
-        {
-            return Err(Error::WrongMessage);
-        }
-        let &[r0, r1, e0, e1] =
-            <&[u8; 4]>::try_from(datagram.required(2)?).map_err(|_| Error::LengthMismatch)?;
+    /// Rejects the wrong response or malformed TLVs.
+    pub fn response(datagram: Datagram<'_>, message: MessageId) -> Result<Self, Error> {
+        datagram.expect(Kind::Response, message)?;
+        let [result] = datagram.fields([2])?;
+        Self::decode(result)
+    }
+
+    pub(crate) fn decode(value: Option<&[u8]>) -> Result<Self, Error> {
+        let &[r0, r1, e0, e1] = <&[u8; 4]>::try_from(value.ok_or(Error::MissingField(2))?)
+            .map_err(|_| Error::LengthMismatch)?;
         Ok(Self {
             result: u16::from_le_bytes([r0, r1]),
             error: u16::from_le_bytes([e0, e1]),
         })
     }
+}
+
+/// Encode preselected TLV fields with complete length preflight.
+pub(crate) fn encode_fields(
+    header: Header,
+    fields: &[(u8, Option<&[u8]>)],
+    output: &mut [u8],
+) -> Result<usize, Error> {
+    let present = || {
+        fields
+            .iter()
+            .filter_map(|(tag, value)| value.map(|bytes| (*tag, bytes)))
+    };
+    let payload_len = present()
+        .try_fold(0usize, |len, (_, bytes)| {
+            len.checked_add(3)?.checked_add(bytes.len())
+        })
+        .ok_or(Error::PayloadTooLong)?;
+    let wire_header = header.encode(payload_len)?;
+    let total = 7 + payload_len;
+    let bytes = output.get_mut(..total).ok_or(Error::BufferTooShort)?;
+    let (prefix, mut body) = bytes.split_at_mut(7);
+    prefix.copy_from_slice(&wire_header);
+    for (tag, value) in present() {
+        let (tlv, rest) = body.split_at_mut(3 + value.len());
+        let [lo, hi] = u16::try_from(value.len())
+            .map_err(|_| Error::PayloadTooLong)?
+            .to_le_bytes();
+        tlv[..3].copy_from_slice(&[tag, lo, hi]);
+        tlv[3..].copy_from_slice(value);
+        body = rest;
+    }
+    Ok(total)
 }

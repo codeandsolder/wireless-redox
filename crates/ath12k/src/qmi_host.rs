@@ -6,7 +6,7 @@
 
 use core::num::NonZeroU64;
 
-use crate::qmi::{Error as WireError, Header, Kind, MessageId};
+use crate::qmi::{Error as WireError, Header, Kind, MessageId, encode_fields};
 
 pub const MAX_CHIPS: usize = 3;
 pub const MAX_LINKS_PER_CHIP: u8 = 2;
@@ -176,31 +176,14 @@ impl HostCapabilities<'_> {
             (0x26, present.then_some(mlo_table)),
             (0x27, features.as_ref().map(<[u8; 8]>::as_slice)),
         ];
-        let payload_len: usize = fields
-            .iter()
-            .filter_map(|(_, value)| value.map(|bytes| 3 + bytes.len()))
-            .sum();
-        let header = Header {
-            kind: Kind::Request,
-            transaction,
-            message: MessageId::HOST_CAPABILITY,
-        }
-        .encode(payload_len)?;
-        let total = 7 + payload_len;
-        let bytes = output.get_mut(..total).ok_or(WireError::BufferTooShort)?;
-        let (prefix, mut body) = bytes.split_at_mut(7);
-        prefix.copy_from_slice(&header);
-        for (tag, value) in fields {
-            if let Some(value) = value {
-                let (tlv, rest) = body.split_at_mut(3 + value.len());
-                let [lo, hi] = u16::try_from(value.len())
-                    .map_err(|_| WireError::PayloadTooLong)?
-                    .to_le_bytes();
-                tlv[..3].copy_from_slice(&[tag, lo, hi]);
-                tlv[3..].copy_from_slice(value);
-                body = rest;
-            }
-        }
-        Ok(total)
+        encode_fields(
+            Header {
+                kind: Kind::Request,
+                transaction,
+                message: MessageId::HOST_CAPABILITY,
+            },
+            &fields,
+            output,
+        )
     }
 }

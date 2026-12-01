@@ -153,7 +153,7 @@ fn datagram_length_and_firmware_result_are_checked() -> Result<(), Error> {
     let d = Datagram::parse(&bytes)?;
     assert_eq!(d.header.transaction, 3);
     assert_eq!(
-        FirmwareResult::memory_response(d)?,
+        FirmwareResult::response(d, MessageId::RESPOND_MEMORY)?,
         FirmwareResult {
             result: 1,
             error: 2
@@ -168,7 +168,7 @@ fn datagram_length_and_firmware_result_are_checked() -> Result<(), Error> {
     assert_eq!(Datagram::parse(&invalid), Err(Error::InvalidKind(1)));
     invalid[0] = 4;
     assert_eq!(
-        FirmwareResult::memory_response(Datagram::parse(&invalid)?),
+        FirmwareResult::response(Datagram::parse(&invalid)?, MessageId::RESPOND_MEMORY),
         Err(Error::WrongMessage)
     );
     Ok(())
