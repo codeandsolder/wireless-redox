@@ -5,7 +5,9 @@
 //! publication and recovery. No Linux ABI or packet allocation here.
 #![no_std]
 
+pub mod ce_owner;
 pub mod ce_profile;
+pub mod ce_wire;
 pub mod cookie;
 pub mod cookie_pool;
 pub mod firmware_boot;

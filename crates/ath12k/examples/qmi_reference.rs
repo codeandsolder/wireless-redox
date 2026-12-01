@@ -237,19 +237,19 @@ fn emit_wlan(
         Configuration {
             target: &targets,
             services: &services,
-            shadow_v3: (sample % 3 != 0).then_some(shadow.as_slice()),
+            shadow_v3: (!sample.is_multiple_of(3)).then_some(shadow.as_slice()),
         }
     };
     let id = u16::try_from(sample)?;
     let mut buffer = [0; MAX_CONFIG_DATAGRAM];
-    let length =
-        qmi_wlan::logging(id, sample % 2 != 0, &mut buffer).map_err(|e| format!("{e:?}"))?;
+    let length = qmi_wlan::logging(id, !sample.is_multiple_of(2), &mut buffer)
+        .map_err(|e| format!("{e:?}"))?;
     output.write_all(&buffer[..length])?;
     let length = config
         .encode(id, &mut buffer)
         .map_err(|e| format!("{e:?}"))?;
     output.write_all(&buffer[..length])?;
-    let mode = if sample % 2 == 0 {
+    let mode = if sample.is_multiple_of(2) {
         OperatingMode::Normal
     } else {
         OperatingMode::FactoryTest

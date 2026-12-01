@@ -127,14 +127,14 @@ impl Configuration<'_> {
         })?;
         if let Some(items) = self.shadow_v3 {
             write_array::<_, 4>(body, 0x17, items, |item, record| {
-                *record = item.to_le_bytes()
+                *record = item.to_le_bytes();
             })?;
         }
         Ok(total)
     }
 }
 
-/// Encode WLAN_INI firmware logging, not the segmented INI file.
+/// Encode `WLAN_INI` firmware logging, not the segmented INI file.
 ///
 /// # Errors
 /// Requires a sufficient output buffer.

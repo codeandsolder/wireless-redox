@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::{NonZeroU16, NonZeroU64};
+use std::{cell::RefCell, rc::Rc};
+use wireless_ath12k::{
+    ce_owner::{self, Buffer, Identity, IoError, OwnerSlot, Rx, RxIo, StatusIo, Tx, TxIo},
+    ce_profile::{self, HostPipe},
+    ce_wire::{self, Window},
+    srng::{self, DestinationIo, RemoteIo, Slot, SourceIo},
+    transport::BootIdentity,
+};
+
+const PIPE: Identity = Identity {
+    boot: BootIdentity {
+        device: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    },
+    pipe: 1,
+};
+const STALE: Identity = Identity {
+    boot: BootIdentity {
+        generation: NonZeroU64::MIN.saturating_add(1),
+        ..PIPE.boot
+    },
+    ..PIPE
+};
+const PROFILE: HostPipe = HostPipe {
+    source_entries: 4,
+    destination_entries: 4,
+    max_bytes: 256,
+    ..ce_profile::HOST[1]
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Event {
+    Read,
+    Acquire,
+    Source(u32, [u8; 12]),
+    Destination(u32, [u8; 8]),
+    Status(u32),
+    Clear(u32, [u8; 4]),
+    Head(u32),
+    Tail(u32),
+}
+
+#[derive(Debug, Default)]
+struct Device {
+    remote: u32,
+    fail: bool,
+    events: Vec<Event>,
+    status: [[u8; 16]; 4],
+}
+
+#[derive(Clone, Debug, Default)]
+struct Backend(Rc<RefCell<Device>>);
+
+impl RemoteIo for Backend {
+    fn read_remote(&mut self) -> u32 {
+        let mut dev = self.0.borrow_mut();
+        dev.events.push(Event::Read);
+        dev.remote
+    }
+    fn acquire_remote(&mut self) {
+        self.0.borrow_mut().events.push(Event::Acquire);
+    }
+}
+
+impl SourceIo for Backend {
+    fn publish_head(&mut self, words: u32) {
+        self.0.borrow_mut().events.push(Event::Head(words));
+    }
+}
+
+impl DestinationIo for Backend {
+    fn publish_tail(&mut self, words: u32) {
+        self.0.borrow_mut().events.push(Event::Tail(words));
+    }
+}
+
+impl TxIo for Backend {
+    type Error = &'static str;
+    fn write_source(&mut self, slot: Slot, prefix: &[u8; 12]) -> Result<(), Self::Error> {
+        let mut dev = self.0.borrow_mut();
+        if dev.fail {
+            return Err("write");
+        }
+        dev.events.push(Event::Source(slot.index(), *prefix));
+        Ok(())
+    }
+}
+
+impl RxIo for Backend {
+    type Error = &'static str;
+    fn write_destination(&mut self, slot: Slot, descriptor: &[u8; 8]) -> Result<(), Self::Error> {
+        let mut dev = self.0.borrow_mut();
+        if dev.fail {
+            return Err("write");
+        }
+        dev.events
+            .push(Event::Destination(slot.index(), *descriptor));
+        Ok(())
+    }
+}
+
+impl StatusIo for Backend {
+    type Error = &'static str;
+    fn read_status(&mut self, slot: Slot) -> Result<[u8; 16], Self::Error> {
+        let mut dev = self.0.borrow_mut();
+        if dev.fail {
+            return Err("read");
+        }
+        dev.events.push(Event::Status(slot.index()));
+        dev.status.get(slot.index() as usize).copied().ok_or("slot")
+    }
+    fn clear_length(&mut self, slot: Slot, flags: [u8; 4]) {
+        let mut dev = self.0.borrow_mut();
+        dev.events.push(Event::Clear(slot.index(), flags));
+        dev.status[slot.index() as usize][..4].copy_from_slice(&flags);
+    }
+}
+
+impl Backend {
+    fn remote(&self, words: u32) {
+        self.0.borrow_mut().remote = words;
+    }
+    fn fail(&self, fail: bool) {
+        self.0.borrow_mut().fail = fail;
+    }
+    fn status(&self, slot: usize, len: u16) {
+        let mut dev = self.0.borrow_mut();
+        dev.status[slot][..4].copy_from_slice(&(0x200 | (u32::from(len) << 16)).to_le_bytes());
+        dev.status[slot][4..].fill(0x55);
+    }
+}
+
+fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| format!("{e:?}"))
+}
+
+fn buffer(owner: u32, bytes: u16) -> Result<Option<Buffer<u32>>, String> {
+    let len = NonZeroU16::new(bytes).ok_or("zero len")?;
+    let window = check(Window::new(0x12_0000_0000 + u64::from(owner) * 0x1000, len))?;
+    Ok(Some(Buffer::new(window, owner)))
+}
+
+#[test]
+fn descriptor_fields_and_extent_bounds() -> Result<(), String> {
+    let len = NonZeroU16::new(0x1234).ok_or("length")?;
+    let w = check(Window::new(0xab_1234_5678, len))?;
+    assert_eq!(
+        w.source(0x9876, true),
+        [
+            0x78, 0x56, 0x34, 0x12, 0xab, 2, 0x34, 0x12, 0x76, 0x98, 0, 0
+        ]
+    );
+    assert_eq!(w.destination(), [0x78, 0x56, 0x34, 0x12, 0xab, 0, 0, 0]);
+    assert!(Window::new((1 << 40) - u64::from(len.get()), len).is_ok());
+    assert_eq!(
+        Window::new((1 << 40) - u64::from(len.get()) + 1, len),
+        Err(ce_wire::Error::InvalidExtent)
+    );
+    let status = ce_wire::Status::decode([
+        0xff, 0x12, 0x34, 0x12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    ]);
+    assert_eq!(status.length(), 0x1234);
+    assert_eq!(status.cleared_flags(), [0xff, 0x12, 0, 0]);
+    assert_eq!(status.hash, [0x0403_0201, 0x0807_0605]);
+    assert_eq!(status.metadata, 0x0c0b_0a09);
+    Ok(())
+}
+
+#[test]
+fn tx_owner_retires_only_consumed_published_slots_and_wraps() -> Result<(), String> {
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = check(Tx::new(PIPE, PROFILE, backend.clone(), &mut slots))?;
+    let mut input = buffer(1, 256)?;
+    backend.fail(true);
+    assert_eq!(tx.stage(PIPE, &mut input, 1), Err(IoError::Io("write")));
+    assert!(input.is_some());
+    backend.fail(false);
+    assert!(check(tx.stage(PIPE, &mut input, 1))?);
+    assert!(input.is_none());
+    assert!(check(tx.complete(PIPE))?.is_none());
+    backend.remote(4);
+    assert_eq!(
+        tx.refresh(PIPE),
+        Err(ce_owner::Error::Ring(
+            srng::Error::RemoteAdvancedBeyondPublished
+        ))
+    );
+    assert_eq!(check(tx.publish(PIPE))?, 1);
+    assert_eq!(check(tx.refresh(PIPE))?, 1);
+    assert!(matches!(
+        tx.complete(STALE),
+        Err(ce_owner::Error::WrongPipe)
+    ));
+    assert_eq!(check(tx.complete(PIPE))?.ok_or("missing")?.into_owner(), 1);
+    assert!(check(tx.complete(PIPE))?.is_none());
+    for id in 2..5 {
+        let mut input = buffer(id, 64)?;
+        assert!(check(tx.stage(PIPE, &mut input, 0))?);
+    }
+    let mut full = buffer(5, 64)?;
+    assert!(!check(tx.stage(PIPE, &mut full, 0))?);
+    assert!(full.is_some());
+    assert_eq!(check(tx.publish(PIPE))?, 3);
+    backend.remote(0);
+    assert_eq!(check(tx.refresh(PIPE))?, 3);
+    for id in 2..5 {
+        assert_eq!(check(tx.complete(PIPE))?.ok_or("missing")?.into_owner(), id);
+    }
+    assert!(check(tx.complete(PIPE))?.is_none());
+    assert!(check(tx.stage(PIPE, &mut full, 0))?);
+    assert_eq!(check(tx.publish(PIPE))?, 1);
+    assert!(matches!(
+        tx.drain_quiesced(PIPE, 0),
+        Err(ce_owner::Error::Inactive)
+    ));
+    check(tx.stop(PIPE))?;
+    assert_eq!(tx.publish(PIPE), Err(ce_owner::Error::Inactive));
+    assert_eq!(
+        check(tx.drain_quiesced(PIPE, 0))?
+            .ok_or("missing")?
+            .into_owner(),
+        5
+    );
+    assert!(check(tx.drain_quiesced(PIPE, 0))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn rx_requires_fifo_status_and_destination_progress() -> Result<(), String> {
+    let dest = Backend::default();
+    let status = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut rx = check(Rx::new(
+        PIPE,
+        PROFILE,
+        dest.clone(),
+        status.clone(),
+        &mut slots,
+    ))?;
+    assert_eq!(rx.needed(), 2);
+    let mut too_short = buffer(0, 255)?;
+    assert_eq!(
+        rx.stage(PIPE, &mut too_short),
+        Err(IoError::Owner(ce_owner::Error::Length))
+    );
+    for id in 1..=2 {
+        assert!(check(rx.stage(PIPE, &mut buffer(id, 512)?))?);
+    }
+    assert_eq!(rx.needed(), 0);
+    assert_eq!(check(rx.publish(PIPE))?, 2);
+    dest.remote(2);
+    check(rx.refresh(PIPE))?;
+    assert!(check(rx.complete(PIPE))?.is_none());
+    assert_eq!(rx.needed(), 0);
+    status.status(0, 256);
+    status.status(1, 257);
+    status.remote(8);
+    assert_eq!(check(rx.refresh(PIPE))?, 2);
+    status.fail(true);
+    assert!(matches!(rx.complete(PIPE), Err(IoError::Io("read"))));
+    status.fail(false);
+    let first = check(rx.complete(PIPE))?.ok_or("missing")?;
+    assert_eq!(first.valid_length().map(NonZeroU16::get), Some(256));
+    assert_eq!(first.buffer.into_owner(), 1);
+    assert!(check(rx.complete(PIPE))?.is_none());
+    assert_eq!(rx.needed(), 0);
+    assert_eq!(check(rx.release(PIPE))?, 1);
+    assert_eq!(rx.needed(), 1);
+    dest.remote(4);
+    check(rx.refresh(PIPE))?;
+    let second = check(rx.complete(PIPE))?.ok_or("missing")?;
+    assert_eq!(second.valid_length(), None);
+    assert_eq!(second.buffer.into_owner(), 2);
+    assert_eq!(check(rx.release(PIPE))?, 1);
+    assert_eq!(rx.needed(), 2);
+    assert_eq!(&status.0.borrow().status[0][..4], &[0, 2, 0, 0]);
+    assert_eq!(&status.0.borrow().status[0][4..], &[0x55; 12]);
+    Ok(())
+}
+
+#[test]
+fn receive_wrap_and_zero_status_retire_exactly_once() -> Result<(), String> {
+    let dest = Backend::default();
+    let status = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut rx = check(Rx::new(
+        PIPE,
+        PROFILE,
+        dest.clone(),
+        status.clone(),
+        &mut slots,
+    ))?;
+    for round in 0..6 {
+        let slot = round % 4;
+        let next = (round + 1) % 4;
+        assert!(check(rx.stage(PIPE, &mut buffer(round, 256)?))?);
+        assert_eq!(check(rx.publish(PIPE))?, 1);
+        status.status(slot as usize, 0);
+        status.remote(next * 4);
+        dest.remote(next * 2);
+        check(rx.refresh(PIPE))?;
+        let completed = check(rx.complete(PIPE))?.ok_or("missing")?;
+        assert_eq!(completed.valid_length(), None);
+        assert_eq!(completed.buffer.into_owner(), round);
+        assert!(check(rx.complete(PIPE))?.is_none());
+        assert_eq!(check(rx.release(PIPE))?, 1);
+    }
+    assert!(check(rx.stage(PIPE, &mut buffer(7, 256)?))?);
+    check(rx.stop(PIPE))?;
+    assert!(matches!(
+        rx.complete(PIPE),
+        Err(IoError::Owner(ce_owner::Error::Inactive))
+    ));
+    assert_eq!(
+        check(rx.drain_quiesced(PIPE, 2))?
+            .ok_or("missing")?
+            .into_owner(),
+        7
+    );
+    Ok(())
+}
