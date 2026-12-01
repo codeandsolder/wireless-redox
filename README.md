@@ -16,7 +16,8 @@ QoS and Block Ack action/BAR codecs; owned MAC receive reorder windows,
 including split A-MSDUs, BAR advancement, timeouts and firmware filtering;
 receive Block Ack negotiation and inactivity timers; fully validated borrowed
 MSDU/A-MSDU and mesh control decoding, interface/address admission, and
-Ethernet decapsulation.
+Ethernet decapsulation; native Qualcomm HTC framing, endpoint and credit
+ownership, WMI TLV framing and service capability maps.
 No production driver or kernel integration yet.
 
 See [architecture](docs/architecture.md) and [reference](docs/reference.md).
