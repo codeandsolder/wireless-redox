@@ -7,6 +7,7 @@
 
 pub mod cookie;
 pub mod cookie_pool;
+pub mod firmware_memory;
 pub mod htc;
 pub mod htt;
 pub mod key_program;

@@ -139,6 +139,8 @@ impl MemoryType {
     pub const DPD: Self = Self(5);
     pub const MLO_GLOBAL: Self = Self(8);
     pub const PAGEABLE: Self = Self(9);
+    pub const AFC: Self = Self(10);
+    pub const LPASS_SHARED: Self = Self(11);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
