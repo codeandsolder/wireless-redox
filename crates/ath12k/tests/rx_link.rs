@@ -267,3 +267,213 @@ fn partner_bank_claim_and_partial_return_preserve_unposted_owners() -> Result<()
     // another link return.
     Ok(())
 }
+
+fn link_descriptor(
+    next: Option<BufferAddress>,
+    packets: &[BufferAddress],
+) -> Result<Descriptor, String> {
+    let mut bytes = [0; rx_link::BYTES];
+    if let Some(address) = next {
+        bytes[4..12].copy_from_slice(&check(address.encode())?);
+    }
+    for (entry, packet) in bytes[32..].as_chunks_mut::<16>().0.iter_mut().zip(packets) {
+        entry[..8].copy_from_slice(&check(packet.encode())?);
+        entry[8..12].copy_from_slice(&3u32.to_le_bytes());
+        entry[12..16].copy_from_slice(&(5u32 << 27).to_le_bytes());
+    }
+    check(Descriptor::parse(&bytes))
+}
+
+#[test]
+fn chain_claims_each_packet_independently_and_rejects_bad_tail_transactionally()
+-> Result<(), String> {
+    use wireless_ath12k::{
+        release_layout::WAVE7,
+        rx_link::{Chain, ChainError, Disposition, StepError},
+        rx_owner::{Buffer, OwnerSlot, Pool as PacketPool},
+        rx_route::Event as RxEvent,
+        rx_wire::Window,
+    };
+    let producer = boot(1)?;
+    let stride = NonZeroU32::new(64).ok_or_else(|| "zero".to_owned())?;
+    let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
+    let directory = check(Directory::new(producer, &pages))?;
+    let devices = [Device {
+        id: 0,
+        directory: &directory,
+    }];
+    let mut links = [None; LINKS];
+    links[5] = Some(Link { device: 0, pdev: 0 });
+    let group = check(Group::new(&devices, links))?;
+    let bank_a = check(Bank::new(2, 0x0020_0000, nz16(2)?))?;
+    let bank_b = check(Bank::new(3, 0x0040_0000, nz16(2)?))?;
+    let root = check(bank_a.address(0, 1))?;
+    let tail = check(bank_b.address(0, 1))?;
+    let mut packet_slots = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
+    let mut packet_pool = check(PacketPool::new(
+        producer,
+        30,
+        NonZeroU16::MIN,
+        WAVE7.rx(),
+        &mut packet_slots,
+    ))?;
+    let mut refill = Source::new(check(Geometry::new(4, 8))?, Io::default());
+    let mut buffers = [
+        Some(Buffer::new(check(Window::new(0x0080_0000))?, 11)),
+        Some(Buffer::new(check(Window::new(0x0080_1000))?, 22)),
+    ];
+    let mut addresses = Vec::new();
+    let report = check(
+        packet_pool.refill(&mut refill, &mut buffers, |_, _, bytes| {
+            let word = u64::from_le_bytes(*bytes);
+            addresses.push(BufferAddress {
+                address: word & 0xff_ffff_ffff,
+                cookie: Cookie::from_raw(
+                    u32::try_from(word >> 44).map_err(|error| format!("{error:?}"))?,
+                )
+                .map_err(|error| format!("{error:?}"))?,
+                manager: WAVE7.rx().refill(),
+            });
+            Ok::<(), String>(())
+        }),
+    )?;
+    assert_eq!(report.posted, 2);
+    let first = addresses[0];
+    let second = addresses[1];
+    // Run each fault scenario against the same still-published packet owners.
+    for (bad, expected) in [
+        (first, Some(ChainError::DuplicatePacket)),
+        (
+            BufferAddress {
+                address: second.address + 128,
+                ..second
+            },
+            Some(ChainError::Packet(wireless_ath12k::rx_owner::Error::Pool(
+                wireless_ath12k::cookie_pool::Error::OwnerUnavailable,
+            ))),
+        ),
+        (
+            BufferAddress {
+                manager: 4,
+                ..second
+            },
+            Some(ChainError::Packet(
+                wireless_ath12k::rx_owner::Error::WrongManager,
+            )),
+        ),
+        (second, None),
+    ] {
+        let mut state_a = [State::Vacant; 2];
+        let mut state_b = [State::Vacant; 2];
+        let mut pool_a = check(Pool::new(producer, bank_a, 1, &mut state_a))?;
+        let mut pool_b = check(Pool::new(producer, bank_b, 1, &mut state_b))?;
+        let mut held = [None, None];
+        let mut chain = check(Chain::new(&mut held, arrival(&group, producer, root, 5)?))?;
+        assert_eq!(chain.pending_address(), Ok(root));
+        assert!(matches!(
+            chain.advance(&mut pool_a, |_| Err::<Descriptor, _>("read fault")),
+            Err(StepError::Read("read fault"))
+        ));
+        assert_eq!(chain.pending_address(), Ok(root));
+        assert!(!check(chain.advance(&mut pool_a, |claim| {
+            assert_eq!(claim.address(), root);
+            link_descriptor(Some(tail), &[first])
+        }))?);
+        assert!(matches!(
+            chain.advance(&mut pool_a, |_| link_descriptor(None, &[])),
+            Err(StepError::Chain(ChainError::Link(
+                rx_link::Error::InvalidBank
+            )))
+        ));
+        assert_eq!(chain.pending_address(), Ok(tail));
+        assert!(check(chain.advance(&mut pool_b, |claim| {
+            assert_eq!(claim.address(), tail);
+            link_descriptor(None, &[bad])
+        }))?);
+        assert_eq!(chain.packet_count(), Ok(2));
+        assert_eq!(chain.disposition(), Ok(Disposition::Drop));
+        let mut cookies = [0; 2];
+        let mut owners = [None, None];
+        assert!(matches!(chain.take_idle(0), Err(ChainError::NotReady)));
+        assert_eq!(
+            chain.claim_packets(&group, &mut packet_pool, &mut cookies[..1], &mut owners),
+            Err(ChainError::PacketStorage)
+        );
+        if let Some(error) = expected {
+            assert_eq!(
+                chain.claim_packets(&group, &mut packet_pool, &mut cookies, &mut owners),
+                Err(error)
+            );
+            assert!(owners.iter().all(Option::is_none));
+            assert_eq!(packet_pool.free(), 510);
+            assert!(matches!(chain.take_idle(0), Err(ChainError::NotReady)));
+            // Fixture's synthetic device is stopped before discarding claims.
+        } else {
+            assert_eq!(
+                chain.claim_packets(&group, &mut packet_pool, &mut cookies, &mut owners),
+                Ok(2)
+            );
+            assert_eq!(packet_pool.free(), 512);
+            for (slot, value, address) in [(0, 11, first), (1, 22, second)] {
+                let owner = owners[slot]
+                    .take()
+                    .ok_or_else(|| "missing packet".to_owned())?;
+                assert!(matches!(owner.event(),RxEvent::Link{packet,..} if packet.buffer==address));
+                assert_eq!(owner.origin().boot, producer);
+                let cpu = check(owner.sync(|_, _| Ok::<(), ()>(())))?;
+                assert_eq!(cpu.into_owner(), value);
+            }
+            assert_eq!(check(chain.take_idle(0))?.address(), root);
+            assert_eq!(check(chain.take_idle(1))?.address(), tail);
+            assert!(matches!(chain.take_idle(0), Err(ChainError::NotReady)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn chain_cycle_and_capacity_never_release_acquired_links() -> Result<(), String> {
+    use wireless_ath12k::rx_link::{Chain, ChainError, StepError};
+    let producer = boot(1)?;
+    let stride = NonZeroU32::new(64).ok_or_else(|| "zero".to_owned())?;
+    let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
+    let directory = check(Directory::new(producer, &pages))?;
+    let devices = [Device {
+        id: 0,
+        directory: &directory,
+    }];
+    let mut links = [None; LINKS];
+    links[5] = Some(Link { device: 0, pdev: 0 });
+    let group = check(Group::new(&devices, links))?;
+    let bank = check(Bank::new(2, 0x0020_0000, nz16(2)?))?;
+    let root = check(bank.address(0, 1))?;
+    for capacity in [1, 2] {
+        let mut states = [State::Vacant; 2];
+        let mut pool = check(Pool::new(producer, bank, 1, &mut states))?;
+        let mut held = [None, None];
+        let mut chain = check(Chain::new(
+            &mut held[..capacity],
+            arrival(&group, producer, root, 5)?,
+        ))?;
+        assert!(!check(
+            chain.advance(&mut pool, |_| link_descriptor(Some(root), &[]))
+        )?);
+        let result = chain.advance(&mut pool, |_| link_descriptor(None, &[]));
+        if capacity == 1 {
+            assert!(matches!(
+                result,
+                Err(StepError::Chain(ChainError::StorageFull))
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(StepError::Chain(ChainError::Link(
+                    rx_link::Error::AlreadyClaimed
+                )))
+            ));
+        }
+        assert!(matches!(chain.take_idle(0), Err(ChainError::NotReady)));
+        assert_eq!(chain.pending_address(), Ok(root));
+    }
+    Ok(())
+}
