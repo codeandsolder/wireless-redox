@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Allocation-free native-endian nl80211 generic-netlink payload encoding.
+//!
 //! The kernel adapter supplies family ID, namespace, multicast routing
 //! and the live interface binding. No Linux skb layout enters this crate.
 
@@ -71,7 +72,7 @@ impl<'a> Attributes<'a> {
 }
 
 /// A locally verified failure, routed to the live VIF's MLME multicast
-/// group. hostapd/wpa_supplicant own the countermeasure policy and timers.
+/// group. `hostapd` and `wpa_supplicant` own the countermeasure policy and timers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MichaelEvent {
     pub interface: Interface,

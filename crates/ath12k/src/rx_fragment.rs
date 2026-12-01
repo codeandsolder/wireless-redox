@@ -91,11 +91,24 @@ pub enum Error {
     Raw(raw::Error),
     Mac(rx_fragments::Error),
     MissingFirst,
-    MichaelFailure(MichaelFailure),
     FailedSequence,
     Peer(peer::Error),
     Key(rx_security::Error),
     Normalize(rx_decap::Error),
+}
+
+/// Only final reassembly can produce a whole-MSDU MIC notification.
+/// Keep this richer result out of the descriptor and DMA-owner errors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FinishError {
+    Rejected(Error),
+    MichaelFailure(MichaelFailure),
+}
+
+impl From<Error> for FinishError {
+    fn from(error: Error) -> Self {
+        Self::Rejected(error)
+    }
 }
 
 /// A coherent link and its exact synchronized packet owner.
@@ -383,25 +396,25 @@ impl<'a, T> Collector<'a, T> {
         bytes_mut: impl for<'b> Fn(&'b mut T) -> &'b mut [u8],
         destination: &mut Option<T>,
         owners: &mut [Option<Stored<Packet<T>>>],
-    ) -> Result<Prepared<T>, Error> {
+    ) -> Result<Prepared<T>, FinishError> {
         if self.failed {
-            return Err(Error::FailedSequence);
+            return Err(Error::FailedSequence.into());
         }
         let session = self.session.ok_or(Error::WrongSession)?;
         if live.allocation != session.allocation
             || live.metadata_version != session.metadata_version
         {
-            return Err(Error::WrongQueue);
+            return Err(Error::WrongQueue.into());
         }
         session.check(live.registry, live.keys)?;
         if !self.set.complete() || self.first_link.is_none() {
-            return Err(Error::MissingFirst);
+            return Err(Error::MissingFirst.into());
         }
         if owners
             .get(..self.set.count())
             .is_none_or(|slots| slots.iter().any(Option::is_some))
         {
-            return Err(Error::Mac(rx_fragments::Error::OutputTooSmall));
+            return Err(Error::Mac(rx_fragments::Error::OutputTooSmall).into());
         }
         let (ticket, michael_key) = if let Some(key) = session.key {
             let keys = live.keys.ok_or(Error::Unauthenticated)?;
@@ -462,9 +475,9 @@ impl<'a, T> Collector<'a, T> {
                         session.peer.spec.address,
                     )
                     .map_err(Error::Key)?;
-                return Err(Error::MichaelFailure(failure));
+                return Err(FinishError::MichaelFailure(failure));
             }
-            Err(error) => return Err(Error::Raw(error)),
+            Err(error) => return Err(Error::Raw(error).into()),
         };
         let frame_bytes = u16::try_from(result.frame_bytes).map_err(|_| Error::InvalidExtent)?;
         header.copy_from_slice(&prefix);
