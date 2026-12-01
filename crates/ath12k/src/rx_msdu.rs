@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Assemble RXDMA continuation buffers without copying their payloads.
+//!
+//! The ring flag delimits a logical MSDU; its final `MSDU_END` TLV supplies
+//! completion and geometry, with chip-specific metadata decoded separately.
+//! Keep the first and final descriptor metadata and every original page
+//! owner, rather than copying the last TLV over the first buffer.
+
+use crate::{
+    rx_owner::CpuBuffer,
+    rx_route::{Event, Group, Origin},
+    rx_wire::{PushReason, RX_DMA_BYTES},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidStorage,
+    OccupiedStorage,
+    NotReady,
+    RejectedEvent,
+    InvalidContinuation,
+    OriginMismatch,
+    MixedRingTypes,
+    StorageFull,
+    MissingEnd,
+    InvalidLength,
+    InvalidDescriptor,
+    InvalidLink,
+    Incomplete,
+}
+
+/// Chip-specific RX descriptor prefix length programmed into RXDMA.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Layout {
+    descriptor_bytes: u16,
+}
+
+impl Layout {
+    /// # Errors
+    /// Requires a positive prefix smaller than the full DMA data window.
+    pub const fn new(descriptor_bytes: u16) -> Result<Self, Error> {
+        if descriptor_bytes == 0 || descriptor_bytes >= RX_DMA_BYTES {
+            return Err(Error::InvalidDescriptor);
+        }
+        Ok(Self { descriptor_bytes })
+    }
+}
+
+/// Decode these fields from the actual first/final synchronized RX TLVs,
+/// not an arbitrary intermediate buffer's incomplete `MSDU_END` data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct End {
+    pub length: u16,
+    pub l3_padding: u8,
+    pub done: bool,
+    pub hardware_link: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Idle,
+    Collecting,
+    Discarding,
+    Ready,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Progress {
+    Pending,
+    Ready,
+    Dropped(Error),
+}
+
+#[derive(Debug)]
+pub struct PushError<T> {
+    pub owner: CpuBuffer<T>,
+}
+
+/// One assembler per hardware destination ring. Storage is provided by
+/// the adapter; an incomplete or corrupted chain cannot grow without bound.
+#[derive(Debug)]
+pub struct Assembler<'a, T> {
+    slots: &'a mut [Option<CpuBuffer<T>>],
+    count: usize,
+    state: State,
+}
+
+fn acceptable(event: Event) -> bool {
+    if event.msdu().drop_requested() {
+        return false;
+    }
+    match event {
+        Event::Reo(entry) => entry.reason() == PushReason::Routing,
+        Event::Wbm(entry) => {
+            matches!(entry.reason(),PushReason::Error(code) if entry.source().known_code(code))
+                && !entry.internal_error()
+        }
+    }
+}
+
+fn compatible<T>(first: &CpuBuffer<T>, next: &CpuBuffer<T>) -> Result<(), Error> {
+    if first.origin() != next.origin() {
+        return Err(Error::OriginMismatch);
+    }
+    if !matches!(
+        (first.event(), next.event()),
+        (Event::Reo(_), Event::Reo(_)) | (Event::Wbm(_), Event::Wbm(_))
+    ) {
+        return Err(Error::MixedRingTypes);
+    }
+    Ok(())
+}
+
+impl<'a, T> Assembler<'a, T> {
+    /// # Errors
+    /// Requires nonempty, vacant caller-owned scratch.
+    pub fn new(slots: &'a mut [Option<CpuBuffer<T>>]) -> Result<Self, Error> {
+        if slots.is_empty() {
+            return Err(Error::InvalidStorage);
+        }
+        if slots.iter().any(Option::is_some) {
+            return Err(Error::OccupiedStorage);
+        }
+        Ok(Self {
+            slots,
+            count: 0,
+            state: State::Idle,
+        })
+    }
+
+    fn clear(&mut self) {
+        for slot in &mut self.slots[..self.count] {
+            *slot = None;
+        }
+        self.count = 0;
+    }
+
+    fn reject(&mut self, reason: Error, continuation: bool) -> Progress {
+        self.clear();
+        self.state = if continuation {
+            State::Discarding
+        } else {
+            State::Idle
+        };
+        Progress::Dropped(reason)
+    }
+
+    /// The caller lost or rejected a ring entry before it could acquire
+    /// the CPU buffer. Never splice the subsequent tail into a new MSDU.
+    /// A known terminal boundary resynchronizes the stream; otherwise
+    /// discard through the next known terminal record.
+    pub fn invalidate(&mut self, continuation: Option<bool>) {
+        self.clear();
+        self.state = if continuation == Some(false) {
+            State::Idle
+        } else {
+            State::Discarding
+        };
+    }
+
+    /// At a confirmed empty ring after any bounded refresh, purge an
+    /// incomplete chain as in Wave 7 patch 742. At a poll work limit,
+    /// retain a valid partial chain for the next poll instead.
+    ///
+    /// A later orphan tail is discarded until a terminal boundary.
+    #[must_use = "record whether an incomplete chain was disposed"]
+    pub fn purge_incomplete(&mut self) -> bool {
+        if self.state != State::Collecting {
+            return false;
+        }
+        self.reject(Error::Incomplete, true);
+        true
+    }
+
+    /// Append one synchronized page. Complete chains must be consumed
+    /// before the next page is accepted. A rejected page and any partial
+    /// chain are recycled, independently of refill-slot ownership.
+    ///
+    /// # Errors
+    /// Returns the owner intact if an earlier complete chain is awaiting
+    /// validation and transfer.
+    pub fn push(&mut self, buffer: CpuBuffer<T>) -> Result<Progress, PushError<T>> {
+        if self.state == State::Ready {
+            return Err(PushError { owner: buffer });
+        }
+        let event = buffer.event();
+        let continuation = event.msdu().continuation();
+        if self.state == State::Discarding {
+            return Ok(self.reject(Error::Incomplete, continuation));
+        }
+        if !acceptable(event) {
+            return Ok(self.reject(Error::RejectedEvent, continuation));
+        }
+        if continuation && event.msdu().last() {
+            return Ok(self.reject(Error::InvalidContinuation, true));
+        }
+        if let Some(first) = self.slots[0].as_ref()
+            && let Err(reason) = compatible(first, &buffer)
+        {
+            return Ok(self.reject(reason, continuation));
+        }
+        let Some(slot) = self.slots.get_mut(self.count) else {
+            return Ok(self.reject(Error::StorageFull, continuation));
+        };
+        *slot = Some(buffer);
+        self.count += 1;
+        if continuation {
+            self.state = State::Collecting;
+            Ok(Progress::Pending)
+        } else {
+            self.state = State::Ready;
+            Ok(Progress::Ready)
+        }
+    }
+
+    #[must_use = "decode first and final TLVs only after the terminal buffer arrives"]
+    pub fn ends(&self) -> Option<(&CpuBuffer<T>, &CpuBuffer<T>)> {
+        if self.state != State::Ready {
+            return None;
+        }
+        Some((
+            self.slots.first()?.as_ref()?,
+            self.slots.get(self.count.checked_sub(1)?)?.as_ref()?,
+        ))
+    }
+
+    fn geometry(&self, layout: Layout, end: End, group: &Group<'_>) -> Result<Geometry, Error> {
+        let (first, last) = self.ends().ok_or(Error::NotReady)?;
+        if !end.done {
+            return Err(Error::MissingEnd);
+        }
+        if end.length == 0 || end.length > 0x3fff || end.l3_padding > 3 {
+            return Err(Error::InvalidLength);
+        }
+        let first_offset = layout
+            .descriptor_bytes
+            .checked_add(u16::from(end.l3_padding))
+            .filter(|offset| *offset < RX_DMA_BYTES)
+            .ok_or(Error::InvalidDescriptor)?;
+        let first_capacity = RX_DMA_BYTES - first_offset;
+        let next_capacity = RX_DMA_BYTES - layout.descriptor_bytes;
+        let expected = 1 + usize::from(
+            end.length
+                .saturating_sub(first_capacity)
+                .div_ceil(next_capacity),
+        );
+        if expected != self.count {
+            return Err(Error::InvalidLength);
+        }
+        let mut origin = first.origin();
+        if let Some(link) = end.hardware_link {
+            origin = group
+                .late_link(origin, link)
+                .map_err(|_| Error::InvalidLink)?;
+        } else if origin.link.is_none() {
+            return Err(Error::InvalidLink);
+        }
+        Ok(Geometry {
+            origin,
+            first: first.event(),
+            last: last.event(),
+            first_offset,
+            next_offset: layout.descriptor_bytes,
+            length: end.length,
+        })
+    }
+
+    /// Validate the complete chain and return an allocation-free iterator
+    /// that transfers each page with its exact payload offset and length.
+    /// No payload is exposed until the complete chain's geometry is valid.
+    ///
+    /// # Errors
+    /// An invalid complete chain is recycled. A non-ready assembler
+    /// retains its partial chain, if any.
+    pub fn finish(
+        &mut self,
+        layout: Layout,
+        end: End,
+        group: &Group<'_>,
+    ) -> Result<Packet<'_, T>, Error> {
+        if self.state != State::Ready {
+            return Err(Error::NotReady);
+        }
+        let geometry = match self.geometry(layout, end, group) {
+            Ok(geometry) => geometry,
+            Err(error) => {
+                self.reject(error, false);
+                return Err(error);
+            }
+        };
+        let count = self.count;
+        self.count = 0;
+        self.state = State::Idle;
+        Ok(Packet {
+            slots: &mut self.slots[..count],
+            index: 0,
+            remaining: geometry.length,
+            geometry,
+        })
+    }
+}
+
+impl<T> Drop for Assembler<'_, T> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Geometry {
+    origin: Origin,
+    first: Event,
+    last: Event,
+    first_offset: u16,
+    next_offset: u16,
+    length: u16,
+}
+
+/// A CPU-owned page and the validated payload span within its DMA window.
+#[derive(Debug)]
+pub struct Fragment<T> {
+    pub buffer: CpuBuffer<T>,
+    pub offset: u16,
+    pub length: u16,
+}
+
+/// Owns the complete chain until all pages have been transferred or
+/// discarded. Dropping early recycles any unconsumed page owners.
+#[derive(Debug)]
+pub struct Packet<'a, T> {
+    slots: &'a mut [Option<CpuBuffer<T>>],
+    index: usize,
+    remaining: u16,
+    geometry: Geometry,
+}
+
+impl<T> Packet<'_, T> {
+    #[must_use = "route the complete packet to its originating pdev"]
+    pub const fn origin(&self) -> Origin {
+        self.geometry.origin
+    }
+
+    #[must_use = "preserve the total validated payload size"]
+    pub const fn length(&self) -> u16 {
+        self.geometry.length
+    }
+
+    #[must_use = "preserve first descriptor metadata"]
+    pub const fn first_event(&self) -> Event {
+        self.geometry.first
+    }
+
+    #[must_use = "preserve final descriptor metadata"]
+    pub const fn last_event(&self) -> Event {
+        self.geometry.last
+    }
+}
+
+impl<T> Iterator for Packet<'_, T> {
+    type Item = Fragment<T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let buffer = self.slots.get_mut(self.index)?.take()?;
+        let offset = if self.index == 0 {
+            self.geometry.first_offset
+        } else {
+            self.geometry.next_offset
+        };
+        let length = self.remaining.min(RX_DMA_BYTES - offset);
+        self.remaining -= length;
+        self.index += 1;
+        Some(Fragment {
+            buffer,
+            offset,
+            length,
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let count = self.slots.len() - self.index;
+        (count, Some(count))
+    }
+}
+impl<T> ExactSizeIterator for Packet<'_, T> {}
+impl<T> Drop for Packet<'_, T> {
+    fn drop(&mut self) {
+        for slot in &mut self.slots[self.index..] {
+            *slot = None;
+        }
+    }
+}

@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::fmt::Debug;
+use std::rc::Rc;
+use wireless_ath12k::{
+    cookie::{ConversionPage, Cookie, Directory},
+    rx_msdu::{Assembler, End, Error, Layout, Progress},
+    rx_owner::{Buffer, CpuBuffer, OwnerSlot, Pool, Reaped},
+    rx_poll::{self, Budget},
+    rx_route::{Device, Group, LINKS, Link},
+    rx_wire::{ReoDestination, SW3_RETURN_MANAGER, WbmRelease, Window},
+    srng::{Geometry, RemoteIo, Source, SourceIo},
+    transport::BootIdentity,
+};
+
+fn check<T, E: Debug>(value: Result<T, E>) -> Result<T, String> {
+    value.map_err(|error| format!("{error:?}"))
+}
+fn nz64(value: u64) -> Result<NonZeroU64, String> {
+    NonZeroU64::new(value).ok_or_else(|| "zero".to_owned())
+}
+fn boot(device: u64) -> Result<BootIdentity, String> {
+    Ok(BootIdentity {
+        device: nz64(device)?,
+        generation: NonZeroU64::MIN,
+    })
+}
+
+#[derive(Debug)]
+struct Page {
+    id: usize,
+    drops: Rc<RefCell<Vec<usize>>>,
+}
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.drops.borrow_mut().push(self.id);
+    }
+}
+#[derive(Debug)]
+struct Io;
+impl RemoteIo for Io {
+    fn read_remote(&mut self) -> u32 {
+        0
+    }
+    fn acquire_remote(&mut self) {}
+}
+impl SourceIo for Io {
+    fn publish_head(&mut self, _words: u32) {}
+}
+#[derive(Clone, Copy, Debug)]
+enum Spec {
+    Reo { device: u8, flags: u32 },
+    Wbm { device: u8, flags: u32, code: u8 },
+}
+impl Spec {
+    const fn device(self) -> u8 {
+        match self {
+            Self::Reo { device, .. } | Self::Wbm { device, .. } => device,
+        }
+    }
+}
+const fn normal(device: u8, flags: u32) -> Spec {
+    Spec::Reo { device, flags }
+}
+const fn error(device: u8, flags: u32, code: u8) -> Spec {
+    Spec::Wbm {
+        device,
+        flags,
+        code,
+    }
+}
+
+fn create_one(
+    group: &Group<'_>,
+    pool: &mut Pool<'_, Page>,
+    ring: &mut Source<Io>,
+    cookie: Cookie,
+    spec: Spec,
+    page: Page,
+) -> Result<Reaped<Page>, String> {
+    let device = spec.device();
+    let address =
+        0x0010_0000 + u64::try_from(page.id).map_err(|error| format!("{error:?}"))? * 4096;
+    let window = check(Window::new(address))?;
+    let mut entry = [Some(Buffer::new(window, page))];
+    let mut descriptor = [0; 32];
+    let report = check(pool.refill(ring, &mut entry, |_, _, bytes| {
+        descriptor[..8].copy_from_slice(bytes);
+        Ok::<(), ()>(())
+    }))?;
+    assert_eq!(report.posted, 1);
+    let link = if device == 0 { 1 } else { 5 };
+    let resolved = match spec {
+        Spec::Reo { flags, .. } => {
+            descriptor[16..20].copy_from_slice(&flags.to_le_bytes());
+            descriptor[28..32].copy_from_slice(&(2u32 | (link << 13)).to_le_bytes());
+            check(group.reo(boot(1)?, check(ReoDestination::parse(&descriptor))?))?
+        }
+        Spec::Wbm { flags, code, .. } => {
+            descriptor[8..12].copy_from_slice(&(2u32 | (u32::from(code) << 26)).to_le_bytes());
+            descriptor[20..24].copy_from_slice(&flags.to_le_bytes());
+            check(group.wbm(
+                boot(1)?,
+                check(WbmRelease::parse(&descriptor, SW3_RETURN_MANAGER))?,
+            ))?
+        }
+    };
+    assert_eq!(resolved.cookie(), cookie);
+    check(pool.claim(resolved))
+}
+
+type Queue = VecDeque<Reaped<Page>>;
+
+fn fixture(
+    specs: &[Spec],
+    test: impl FnOnce(&Group<'_>, Queue, &RefCell<Vec<usize>>) -> Result<(), String>,
+) -> Result<(), String> {
+    let boots = [boot(1)?, boot(2)?];
+    let stride = NonZeroU32::new(64).ok_or_else(|| "zero".to_owned())?;
+    let pages_a = [check(ConversionPage::new(10, nz64(0x10000)?, stride))?];
+    let pages_b = [check(ConversionPage::new(11, nz64(0x20000)?, stride))?];
+    let dir_a = check(Directory::new(boots[0], &pages_a))?;
+    let dir_b = check(Directory::new(boots[1], &pages_b))?;
+    let devices = [
+        Device {
+            id: 0,
+            directory: &dir_a,
+        },
+        Device {
+            id: 1,
+            directory: &dir_b,
+        },
+    ];
+    let mut links = [None; LINKS];
+    links[1] = Some(Link { device: 0, pdev: 0 });
+    links[5] = Some(Link { device: 1, pdev: 1 });
+    let group = check(Group::new(&devices, links))?;
+    let mut storage_a = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
+    let mut storage_b = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
+    let mut pools = [
+        check(Pool::new(
+            boots[0],
+            10,
+            NonZeroU16::MIN,
+            SW3_RETURN_MANAGER,
+            &mut storage_a,
+        ))?,
+        check(Pool::new(
+            boots[1],
+            11,
+            NonZeroU16::MIN,
+            SW3_RETURN_MANAGER,
+            &mut storage_b,
+        ))?,
+    ];
+    let geometry = check(Geometry::new(64, 8))?;
+    let mut rings = [Source::new(geometry, Io), Source::new(geometry, Io)];
+    let mut indices = [0u16; 2];
+    let drops = Rc::new(RefCell::new(Vec::new()));
+    let mut queue = Queue::new();
+    for (id, spec) in specs.iter().copied().enumerate() {
+        let index = usize::from(spec.device());
+        let cookie = check(Cookie::new(10 + u16::from(spec.device()), indices[index]))?;
+        indices[index] += 1;
+        queue.push_back(create_one(
+            &group,
+            &mut pools[index],
+            &mut rings[index],
+            cookie,
+            spec,
+            Page {
+                id,
+                drops: drops.clone(),
+            },
+        )?);
+    }
+    assert!(pools.iter().all(|pool| pool.free() == 512));
+    test(&group, queue, &drops)
+}
+
+fn cpu(queue: &mut Queue, budget: &mut Budget) -> Result<CpuBuffer<Page>, String> {
+    let reaped = queue
+        .pop_front()
+        .ok_or_else(|| "missing buffer".to_owned())?;
+    check(budget.record(&reaped))?;
+    check(reaped.sync(|_, _| Ok::<(), ()>(())))
+}
+const fn end(length: u16) -> End {
+    End {
+        length,
+        l3_padding: 2,
+        done: true,
+        hardware_link: None,
+    }
+}
+fn scratch(count: usize) -> Vec<Option<CpuBuffer<Page>>> {
+    (0..count).map(|_| None).collect()
+}
+
+#[test]
+fn three_pages_form_one_zero_copy_packet_and_three_refills() -> Result<(), String> {
+    fixture(
+        &[normal(1, 5), normal(1, 4), normal(1, 2)],
+        |group, mut queue, drops| {
+            let mut budget = Budget::new(1, 8);
+            let mut storage = scratch(8);
+            let mut assembler = check(Assembler::new(&mut storage))?;
+            for expected in [Progress::Pending, Progress::Pending, Progress::Ready] {
+                assert_eq!(
+                    check(assembler.push(cpu(&mut queue, &mut budget)?))?,
+                    expected
+                );
+            }
+            assert!(!budget.can_consume());
+            assert_eq!(
+                (budget.consumed(), budget.completed(), budget.remaining()),
+                (3, 1, 0)
+            );
+            assert_eq!(budget.refill()[1], 3);
+            assert!(drops.borrow().is_empty());
+            let layout = check(Layout::new(128))?;
+            let mut packet = check(assembler.finish(layout, end(4000), group))?;
+            assert_eq!(packet.origin().device, 1);
+            assert_eq!(packet.origin().link, Some(5));
+            assert_eq!(packet.length(), 4000);
+            assert!(packet.first_event().msdu().first());
+            assert!(packet.last_event().msdu().last());
+            assert_eq!(packet.len(), 3);
+            let mut fragments = Vec::new();
+            for fragment in &mut packet {
+                fragments.push((fragment.buffer.owner().id, fragment.offset, fragment.length));
+            }
+            assert_eq!(fragments, [(0, 130, 1918), (1, 128, 1920), (2, 128, 162)]);
+            assert_eq!(*drops.borrow(), [0, 1, 2]);
+            drop(packet);
+            assert!(assembler.ends().is_none());
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn crossed_origin_and_orphan_tail_cannot_become_a_packet() -> Result<(), String> {
+    fixture(
+        &[normal(0, 4), normal(1, 4), normal(1, 0), normal(0, 3)],
+        |group, mut queue, drops| {
+            let mut budget = Budget::new(2, 8);
+            let mut storage = scratch(4);
+            let mut assembler = check(Assembler::new(&mut storage))?;
+            for expected in [
+                Progress::Pending,
+                Progress::Dropped(Error::OriginMismatch),
+                Progress::Dropped(Error::Incomplete),
+                Progress::Ready,
+            ] {
+                assert_eq!(
+                    check(assembler.push(cpu(&mut queue, &mut budget)?))?,
+                    expected
+                );
+            }
+            assert_eq!((budget.completed(), budget.consumed()), (2, 4));
+            assert_eq!(&budget.refill()[..2], &[2, 2]);
+            assert_eq!(*drops.borrow(), [0, 1, 2]);
+            let packet = check(assembler.finish(check(Layout::new(128))?, end(50), group))?;
+            assert_eq!(packet.len(), 1);
+            drop(packet);
+            assert_eq!(*drops.borrow(), [0, 1, 2, 3]);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn incomplete_snapshot_and_invalid_entries_preserve_refill_accounting() -> Result<(), String> {
+    fixture(
+        &[normal(0, 4), normal(0, 0), normal(1, 0)],
+        |group, mut queue, drops| {
+            let mut budget = Budget::new(1, 1);
+            let mut storage = scratch(2);
+            let mut assembler = check(Assembler::new(&mut storage))?;
+            assert_eq!(
+                check(assembler.push(cpu(&mut queue, &mut budget)?))?,
+                Progress::Pending
+            );
+            assert!(!budget.can_consume());
+            assert_eq!(budget.completed(), 0);
+            assert_eq!(budget.refill()[0], 1);
+            // No complete packet is required to replenish the first origin.
+            assert!(assembler.purge_incomplete());
+            assert_eq!(*drops.borrow(), [0]);
+            let mut next = Budget::new(2, 4);
+            assert_eq!(
+                check(assembler.push(cpu(&mut queue, &mut next)?))?,
+                Progress::Dropped(Error::Incomplete)
+            );
+            assembler.invalidate(None);
+            check(next.record_invalid(None))?;
+            assert_eq!(
+                check(assembler.push(cpu(&mut queue, &mut next)?))?,
+                Progress::Dropped(Error::Incomplete)
+            );
+            assert_eq!(
+                (next.consumed(), next.completed(), next.invalid()),
+                (3, 2, 1)
+            );
+            assert_eq!(&next.refill()[..2], &[1, 1]);
+            assert!(
+                assembler
+                    .finish(check(Layout::new(128))?, end(50), group)
+                    .is_err()
+            );
+            let mut zero = Budget::new(0, 8);
+            assert!(!zero.can_consume());
+            assert_eq!(
+                zero.record_invalid(Some(false)),
+                Err(rx_poll::Error::Exhausted)
+            );
+            assert_eq!(zero.consumed(), 0);
+            assert_eq!(*drops.borrow(), [0, 1, 2]);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn wbm_requires_final_link_and_complete_tlv_geometry() -> Result<(), String> {
+    fixture(
+        &[
+            error(1, 4, 11),
+            error(1, 0, 11),
+            error(1, 4, 11),
+            error(1, 0, 11),
+            normal(0, 0),
+            normal(0, 0),
+            error(1, 0, 31),
+        ],
+        |group, mut queue, drops| {
+            let mut budget = Budget::new(5, 12);
+            let mut storage = scratch(4);
+            let mut assembler = check(Assembler::new(&mut storage))?;
+            let layout = check(Layout::new(128))?;
+            for _ in 0..2 {
+                check(assembler.push(cpu(&mut queue, &mut budget)?))?;
+            }
+            assert!(matches!(
+                assembler.finish(layout, end(2000), group),
+                Err(Error::InvalidLink)
+            ));
+            for _ in 0..2 {
+                check(assembler.push(cpu(&mut queue, &mut budget)?))?;
+            }
+            let packet = check(assembler.finish(
+                layout,
+                End {
+                    hardware_link: Some(5),
+                    ..end(2000)
+                },
+                group,
+            ))?;
+            assert_eq!(packet.origin().pdev, Some(1));
+            assert_eq!(packet.len(), 2);
+            drop(packet);
+            check(assembler.push(cpu(&mut queue, &mut budget)?))?;
+            assert!(matches!(
+                assembler.finish(layout, end(1919), group),
+                Err(Error::InvalidLength)
+            ));
+            check(assembler.push(cpu(&mut queue, &mut budget)?))?;
+            assert!(matches!(
+                assembler.finish(
+                    layout,
+                    End {
+                        done: false,
+                        ..end(100)
+                    },
+                    group
+                ),
+                Err(Error::MissingEnd)
+            ));
+            assert_eq!(
+                check(assembler.push(cpu(&mut queue, &mut budget)?))?,
+                Progress::Dropped(Error::RejectedEvent)
+            );
+            assert_eq!(budget.completed(), 5);
+            assert_eq!(drops.borrow().len(), 7);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn bounded_storage_discards_tail_and_ready_state_returns_unconsumed_owner() -> Result<(), String> {
+    fixture(
+        &[
+            normal(0, 4),
+            normal(0, 4),
+            normal(0, 0),
+            normal(0, 0),
+            normal(0, 0),
+        ],
+        |group, mut queue, drops| {
+            let mut budget = Budget::new(3, 8);
+            let mut storage = scratch(1);
+            let mut assembler = check(Assembler::new(&mut storage))?;
+            for expected in [
+                Progress::Pending,
+                Progress::Dropped(Error::StorageFull),
+                Progress::Dropped(Error::Incomplete),
+                Progress::Ready,
+            ] {
+                assert_eq!(
+                    check(assembler.push(cpu(&mut queue, &mut budget)?))?,
+                    expected
+                );
+            }
+            let rejected = assembler
+                .push(cpu(&mut queue, &mut budget)?)
+                .err()
+                .ok_or_else(|| "ready packet overwritten".to_owned())?;
+            assert_eq!(rejected.owner.owner().id, 4);
+            drop(check(assembler.finish(
+                check(Layout::new(128))?,
+                end(50),
+                group,
+            ))?);
+            assert_eq!(check(assembler.push(rejected.owner))?, Progress::Ready);
+            drop(check(assembler.finish(
+                check(Layout::new(128))?,
+                end(50),
+                group,
+            ))?);
+            assert_eq!(*drops.borrow(), [0, 1, 2, 3, 4]);
+            Ok(())
+        },
+    )
+}
