@@ -260,11 +260,11 @@ fn independent_timers_wrap_and_bar_dispatch() -> Result<(), String> {
         u64::MAX - 40,
         |event| events.push(event),
     );
-    assert!(events.is_empty());
+    assert_eq!(events, []);
     assert_eq!(session.reorder_deadline(), Some(60));
     assert_eq!(session.inactivity_deadline(), Some(164));
     session.release(59, |event| events.push(event));
-    assert!(events.is_empty());
+    assert_eq!(events, []);
     session.release(60, |event| events.push(event));
     assert_eq!(
         events,
@@ -321,7 +321,7 @@ fn disabled_inactivity_and_storage_mismatch() -> Result<(), String> {
         10,
         |event| events.push(event),
     );
-    assert!(events.is_empty());
+    assert_eq!(events, []);
     assert_eq!(session.reorder_deadline(), Some(111));
     session.release(111, |event| events.push(event));
     assert_eq!(events.len(), 1);
