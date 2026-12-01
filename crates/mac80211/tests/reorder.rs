@@ -17,7 +17,7 @@ impl PacketChain for Packet {
 
 type Window = ReorderBuffer<Packet, Vec<Slot<Packet>>>;
 
-fn seq(raw: u16) -> Sequence {
+const fn seq(raw: u16) -> Sequence {
     Sequence::new(raw)
 }
 
