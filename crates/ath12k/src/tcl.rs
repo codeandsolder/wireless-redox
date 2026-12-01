@@ -123,29 +123,25 @@ impl CommandBuffer {
     }
 }
 
+/// Independent checksum enables in the TCL command.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Checksums {
-    pub ipv4: bool,
-    pub udp4: bool,
-    pub udp6: bool,
-    pub tcp4: bool,
-    pub tcp6: bool,
-}
+pub struct Checksums(u32);
 
 impl Checksums {
-    pub const ALL: Self = Self {
-        ipv4: true,
-        udp4: true,
-        udp6: true,
-        tcp4: true,
-        tcp6: true,
-    };
+    pub const IPV4: Self = Self(1 << 16);
+    pub const UDP4: Self = Self(1 << 17);
+    pub const UDP6: Self = Self(1 << 18);
+    pub const TCP4: Self = Self(1 << 19);
+    pub const TCP6: Self = Self(1 << 20);
+    pub const ALL: Self = Self(0x1f << 16);
+
+    #[must_use = "combine the required independent checksum enables"]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     const fn bits(self) -> u32 {
-        (self.ipv4 as u32) << 16
-            | (self.udp4 as u32) << 17
-            | (self.udp6 as u32) << 18
-            | (self.tcp4 as u32) << 19
-            | (self.tcp6 as u32) << 20
+        self.0
     }
 }
 
