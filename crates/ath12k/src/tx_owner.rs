@@ -99,7 +99,9 @@ pub struct Retirement<T> {
     pub owner: T,
 }
 
-/// One descriptor pool occupies consecutive full SPT pages. Distinct pools
+/// One descriptor pool occupies consecutive full SPT pages.
+///
+/// Distinct pools
 /// in an epoch must have disjoint cookie ranges; the device configures them
 /// once, before publication. FIFO reuse matches the C driver's free lists.
 #[derive(Debug)]

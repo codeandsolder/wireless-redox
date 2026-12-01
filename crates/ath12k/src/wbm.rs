@@ -3,7 +3,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 //! Wi-Fi 7 WBM TX completion decoding and cookie conversion geometry.
 //!
-//! Layouts from ath12k/wifi7/hal_desc.h, dp.h and hal.h; terminal release
+//! Layouts from `ath12k/wifi7/hal_desc.h`, `dp.h` and `hal.h`; terminal release
 //! classification follows Wave 7 patch 752. Hardware-returned virtual
 //! addresses are numeric identities, never dereferenced here.
 
@@ -44,7 +44,7 @@ impl Cookie {
 
     #[must_use = "select the registered primary page"]
     pub const fn page(self) -> u16 {
-        (self.0 >> 9) as u16
+        ((self.0 >> 9) & 2047) as u16
     }
 
     #[must_use = "select the secondary-table entry"]
@@ -339,7 +339,9 @@ impl ConversionPage {
     }
 }
 
-/// Validated, immutable map of the SPT values for one device boot. Register
+/// Validated, immutable map of the SPT values for one device boot.
+///
+/// Register
 /// only TX pages, sorted by numeric base; RX conversions must not resolve.
 /// Binary search keeps the converted fast path independent of packet count.
 #[derive(Debug)]
