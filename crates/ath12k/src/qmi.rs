@@ -24,6 +24,8 @@ pub enum Kind {
 pub struct MessageId(pub u16);
 
 impl MessageId {
+    pub const BOARD_DOWNLOAD: Self = Self(0x25);
+    pub const INI_DOWNLOAD: Self = Self(0x56);
     pub const INDICATION_REGISTER: Self = Self(0x20);
     pub const PHY_CAPABILITY: Self = Self(0x57);
     pub const HOST_CAPABILITY: Self = Self(0x34);

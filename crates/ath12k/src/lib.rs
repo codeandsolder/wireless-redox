@@ -15,6 +15,7 @@ pub mod mgmt_tx;
 pub mod peer;
 pub mod qmi;
 pub mod qmi_boot;
+pub mod qmi_download;
 pub mod qmi_group;
 pub mod qmi_host;
 pub mod qmi_session;
