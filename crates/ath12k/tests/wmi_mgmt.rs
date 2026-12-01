@@ -160,24 +160,9 @@ fn install(
     check(keys.finish_install(op, Outcome::Accepted))?;
     Ok(op.identity())
 }
-#[test]
-fn bip_admission_is_bound_to_boot_radio_association_and_error_free_event() -> TestResult {
-    let mut generations = Generations::default();
-    let mut stations = [StationSlot::default()];
-    let mut links = [LinkSlot::default()];
-    let mut by_link = [None; 64];
-    let mut by_mld = [None; MLD_COUNT];
-    let mut boots = [None; 8];
-    boots[0] = Some(BOOT);
-    let mut registry = check(Registry::new(
-        &mut generations,
-        boots,
-        64,
-        &mut stations,
-        &mut links,
-        &mut by_link,
-        &mut by_mld,
-    ))?;
+fn registered_management_link(
+    registry: &mut Registry<'_>,
+) -> Result<(Binding, ReceiveLink), String> {
     let station = check(registry.create_station(ADDRESS, Mode::Single))?;
     let link = check(registry.create_link(
         station,
@@ -220,6 +205,86 @@ fn bip_admission_is_bound_to_boot_radio_association_and_error_free_event() -> Te
         local: LOCAL,
         cac_running: false,
     };
+    Ok((binding, route))
+}
+
+fn reject_wrong_management_route(
+    received: &Received<'_>,
+    registry: &Registry<'_>,
+    route: ReceiveLink,
+    rx: &mut BipKeys<[u8; 16]>,
+    crypto: &mut TestCrypto,
+    frame: &[u8],
+    length: usize,
+) -> TestResult {
+    for wrong in [
+        ReceiveLink {
+            boot: BootIdentity {
+                generation: NonZeroU64::MIN.saturating_add(1),
+                ..BOOT
+            },
+            ..route
+        },
+        ReceiveLink { device: 1, ..route },
+        ReceiveLink { pdev: 0, ..route },
+        ReceiveLink {
+            firmware_pdev: 1,
+            ..route
+        },
+    ] {
+        assert_eq!(
+            received
+                .admit_clear(registry, wrong, POLICY, Some(&mut *rx), crypto)
+                .err(),
+            Some(Error::WrongRadio)
+        );
+    }
+    assert_eq!(
+        received
+            .admit_clear(
+                registry,
+                ReceiveLink {
+                    cac_running: true,
+                    ..route
+                },
+                POLICY,
+                Some(&mut *rx),
+                crypto
+            )
+            .err(),
+        Some(Error::Cac)
+    );
+    let bad = message(frame, length, 0x10)?;
+    assert_eq!(
+        check(Received::parse(&bad))?
+            .admit_clear(registry, route, POLICY, Some(&mut *rx), crypto)
+            .err(),
+        Some(Error::ReceiveStatus)
+    );
+    assert_eq!(crypto.calls, 1);
+    Ok(())
+}
+
+#[test]
+fn bip_admission_is_bound_to_boot_radio_association_and_error_free_event() -> TestResult {
+    let mut generations = Generations::default();
+    let mut stations = [StationSlot::default()];
+    let mut links = [LinkSlot::default()];
+    let mut by_link = [None; 64];
+    let mut by_mld = [None; MLD_COUNT];
+    let mut boots = [None; 8];
+    boots[0] = Some(BOOT);
+    let mut registry = check(Registry::new(
+        &mut generations,
+        boots,
+        64,
+        &mut stations,
+        &mut links,
+        &mut by_link,
+        &mut by_mld,
+    ))?;
+    let (binding, route) = registered_management_link(&mut registry)?;
+    let scope = binding.scope;
     let mut tx = check(BipKeys::new_management(scope, false))?;
     let tx_key = install(&mut tx)?;
     let mut rx = check(BipKeys::new_management(scope, true))?;
@@ -240,51 +305,15 @@ fn bip_admission_is_bound_to_boot_radio_association_and_error_free_event() -> Te
     ))?;
     let bytes = message(&frame, length, 0)?;
     let received = check(Received::parse(&bytes))?;
-    for wrong in [
-        ReceiveLink {
-            boot: BootIdentity {
-                generation: NonZeroU64::MIN.saturating_add(1),
-                ..BOOT
-            },
-            ..route
-        },
-        ReceiveLink { device: 1, ..route },
-        ReceiveLink { pdev: 0, ..route },
-        ReceiveLink {
-            firmware_pdev: 1,
-            ..route
-        },
-    ] {
-        assert_eq!(
-            received
-                .admit_clear(&registry, wrong, POLICY, Some(&mut rx), &mut crypto)
-                .err(),
-            Some(Error::WrongRadio)
-        );
-    }
-    assert_eq!(
-        received
-            .admit_clear(
-                &registry,
-                ReceiveLink {
-                    cac_running: true,
-                    ..route
-                },
-                POLICY,
-                Some(&mut rx),
-                &mut crypto
-            )
-            .err(),
-        Some(Error::Cac)
-    );
-    let bad = message(&frame, length, 0x10)?;
-    assert_eq!(
-        check(Received::parse(&bad))?
-            .admit_clear(&registry, route, POLICY, Some(&mut rx), &mut crypto)
-            .err(),
-        Some(Error::ReceiveStatus)
-    );
-    assert_eq!(crypto.calls, 1);
+    reject_wrong_management_route(
+        &received,
+        &registry,
+        route,
+        &mut rx,
+        &mut crypto,
+        &frame,
+        length,
+    )?;
     let admitted =
         check(received.admit_clear(&registry, route, POLICY, Some(&mut rx), &mut crypto))?;
     assert_eq!(admitted.wire_header, &frame[..24]);
@@ -308,7 +337,7 @@ fn bip_admission_is_bound_to_boot_radio_association_and_error_free_event() -> Te
     assert_eq!(notice.kind(), pmf::NoticeKind::Deauthentication);
     assert_eq!(notice.bytes(), &frame[..26]);
     assert!(clear.unprotected_notice(Error::WrongRadio).is_none());
-    check(registry.begin_delete(link))?;
+    check(registry.begin_delete(route.link))?;
     assert!(matches!(
         received.admit_clear(&registry, route, POLICY, Some(&mut rx), &mut crypto),
         Err(Error::Peer(_))
