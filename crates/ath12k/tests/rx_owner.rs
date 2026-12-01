@@ -106,7 +106,7 @@ fn partial_refill_retries_unposted_pages_and_consumption_does_not_free_owner() -
     let mut entries = (0..4)
         .map(|number| {
             Ok(Some(Buffer::new(
-                check(Window::new(0x100000 + u64::from(number) * 4096))?,
+                check(Window::new(0x0010_0000 + u64::from(number) * 4096))?,
                 Page {
                     number,
                     synced: false,
@@ -201,7 +201,7 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
     let io = Io::default();
     let mut ring = Source::new(check(Geometry::new(4, 8))?, io.clone());
     let mut entries = [Some(Buffer::new(
-        check(Window::new(0x100000))?,
+        check(Window::new(0x0010_0000))?,
         Page {
             number: 42,
             synced: false,
@@ -211,14 +211,14 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
     check(pool_b.refill(&mut ring, &mut entries, Io::write))?;
     let cookie = check(Cookie::new(21, 0))?;
     let va = check(pages_b[0].address(cookie))?;
-    let resolved = completion(&group, a, cookie, 0x100000, va, 5)?;
+    let resolved = completion(&group, a, cookie, 0x0010_0000, va, 5)?;
     let wrong = pool_a
         .claim(resolved)
         .err()
         .ok_or_else(|| "wrong pool accepted".to_owned())?;
     assert_eq!(wrong.reason, Error::Pool(cookie_pool::Error::WrongBoot));
     let bad = pool_b
-        .claim(completion(&group, a, cookie, 0x100080, va, 5)?)
+        .claim(completion(&group, a, cookie, 0x0010_0080, va, 5)?)
         .err()
         .ok_or_else(|| "wrong DMA window accepted".to_owned())?;
     assert_eq!(
@@ -230,7 +230,7 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
     assert_eq!(pool_b.free(), 512);
     assert!(drops.borrow().is_empty());
     let duplicate = pool_b
-        .claim(completion(&group, a, cookie, 0x100000, va, 5)?)
+        .claim(completion(&group, a, cookie, 0x0010_0000, va, 5)?)
         .err()
         .ok_or_else(|| "duplicate accepted".to_owned())?;
     assert_eq!(
@@ -243,7 +243,7 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
         .ok_or_else(|| "sync succeeded unexpectedly".to_owned())?;
     assert_eq!(failed.reason, 7);
     let cpu = check(failed.reaped.sync(|page, window| {
-        assert_eq!(window.address(), 0x100000);
+        assert_eq!(window.address(), 0x0010_0000);
         page.synced = true;
         Ok::<(), u32>(())
     }))?;

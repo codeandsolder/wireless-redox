@@ -290,3 +290,21 @@ Source ring batch staging advances the private head only after every
 descriptor write succeeds; partial bytes remain unreachable. The
 caller must reserve and account for all packet owners before the
 doorbell and cancel any unpublished reservations after failure.
+
+## Wi-Fi 7 RX refill, peer metadata and WBM release
+
+`scripts/rx-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+extracts the original `wifi7/hal_rx.c` buffer-address constructor,
+reader and WBM RX error parser, and `wifi7/dp_rx.c` peer-ID decoder.
+All 65,536 refill address descriptors, 262,144 metadata records across
+four negotiated versions and 65,536 WBM RX parser cases matched.
+The WBM matrix covers converted/unconverted formats, every source,
+descriptor type and manager value, randomized remaining bits, and
+all parser-accepted fields used by the native RX core. Error codes
+are interpreted only when the push reason denotes an error.
+
+REO normal RX retains the physical address and optional numeric
+converted identity. WBM converted RX instead carries only the low
+physical word alongside the cookie and converted VA. Origin routing
+checks both identities against the original radio's registered
+cookie directory. It does not dereference returned hardware VAs.
