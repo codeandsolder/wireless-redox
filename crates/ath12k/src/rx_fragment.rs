@@ -166,12 +166,6 @@ fn inspect<T>(
     Ok((fragment, end))
 }
 
-#[derive(Debug)]
-pub struct Rejected<T> {
-    pub reason: Error,
-    pub input: Input<T>,
-}
-
 /// Successful admission returns non-first links immediately; the
 /// retained fragment zero link is released only on drain or reinjection.
 #[derive(Debug)]
@@ -209,25 +203,19 @@ impl<'a, T> Collector<'a, T> {
 
     /// # Errors
     /// Rejects inconsistent peer/key/queue or raw hardware evidence and
-    /// returns both original owners unchanged.
+    /// leaves both original owners in the input slot.
     pub fn admit(
         &mut self,
         now: u64,
         session: Session,
-        input: Input<T>,
+        input: &mut Option<Input<T>>,
         bytes: impl for<'b> Fn(&'b T) -> &'b [u8],
-    ) -> Result<Admitted, Rejected<T>> {
+    ) -> Result<Admitted, Error> {
         if self.session.is_some_and(|active| active != session) {
-            return Err(Rejected {
-                reason: Error::WrongSession,
-                input,
-            });
+            return Err(Error::WrongSession);
         }
-        let (fragment, end) = match inspect(session, &input, &bytes) {
-            Ok(checked) => checked,
-            Err(reason) => return Err(Rejected { reason, input }),
-        };
-        let Input { link, buffer } = input;
+        let (fragment, end) = inspect(session, input.as_ref().ok_or(Error::WrongOwner)?, &bytes)?;
+        let Input { link, buffer } = input.take().ok_or(Error::WrongOwner)?;
         let progress = match self.set.push(
             now,
             Stored {
@@ -237,13 +225,11 @@ impl<'a, T> Collector<'a, T> {
         ) {
             Ok(progress) => progress,
             Err(rejected) => {
-                return Err(Rejected {
-                    reason: Error::Mac(rejected.reason),
-                    input: Input {
-                        link,
-                        buffer: rejected.fragment.owner.buffer,
-                    },
+                *input = Some(Input {
+                    link,
+                    buffer: rejected.fragment.owner.buffer,
                 });
+                return Err(Error::Mac(rejected.reason));
             }
         };
         self.session = Some(session);
@@ -344,13 +330,6 @@ pub struct Prepared {
     frame_bytes: u16,
 }
 
-#[derive(Debug)]
-pub struct MapRejected<T> {
-    pub reason: rx_reinject::Error,
-    pub prepared: Prepared,
-    pub owner: T,
-}
-
 impl Prepared {
     #[must_use = "map the complete reconstructed prefix and frame"]
     pub const fn frame_bytes(&self) -> u16 {
@@ -362,31 +341,31 @@ impl Prepared {
     }
 
     /// # Errors
-    /// Invalid mapping extent returns both the retained link and the
+    /// Invalid mapping extent leaves both the retained link and the
     /// streaming owner so the adapter can unmap and recover.
     pub fn mapped<T>(
-        self,
-        owner: T,
+        prepared: &mut Option<Self>,
+        owner: &mut Option<T>,
         address: u64,
         mapped_bytes: u32,
         mode: QueueMode,
-    ) -> Result<Request<T>, MapRejected<T>> {
-        let window = match Window::new(address, mapped_bytes, self.frame_bytes) {
-            Ok(window) => window,
-            Err(reason) => {
-                return Err(MapRejected {
-                    reason,
-                    prepared: self,
-                    owner,
-                });
-            }
-        };
+    ) -> Result<Request<T>, rx_reinject::Error> {
+        let frame_bytes = prepared
+            .as_ref()
+            .ok_or(rx_reinject::Error::MissingOwner)?
+            .frame_bytes;
+        let window = Window::new(address, mapped_bytes, frame_bytes)?;
+        if owner.is_none() {
+            return Err(rx_reinject::Error::MissingOwner);
+        }
+        let prepared = prepared.take().ok_or(rx_reinject::Error::MissingOwner)?;
+        let owner = owner.take().ok_or(rx_reinject::Error::MissingOwner)?;
         Ok(Request::new(
-            self.link,
+            prepared.link,
             owner,
             window,
-            self.session.allocation,
-            self.sequence,
+            prepared.session.allocation,
+            prepared.sequence,
             mode,
         ))
     }

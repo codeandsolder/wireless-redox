@@ -902,28 +902,27 @@ fn raw_exception_owners_reconstruct_and_map_without_cookie_aliasing() -> Result<
     let mut slots: [Option<Stored<Packet<Vec<u8>>>>; FRAGMENTS] = std::array::from_fn(|_| None);
     let mut collector = check(Collector::new(&mut slots, 4096, nz64(10)?))?;
     // Deliberately swap the coherent link with the other allocation.
-    let reject = collector
-        .admit(
-            0,
-            session,
-            Input {
-                link: first.link,
-                buffer: second.buffer,
-            },
-            Vec::as_slice,
-        )
-        .err()
-        .ok_or("accepted wrong owner")?;
-    assert_eq!(reject.reason, Error::WrongOwner);
-    let first = Input {
-        link: reject.input.link,
+    let mut swapped = Some(Input {
+        link: first.link,
+        buffer: second.buffer,
+    });
+    assert_eq!(
+        collector
+            .admit(0, session, &mut swapped, Vec::as_slice)
+            .err(),
+        Some(Error::WrongOwner)
+    );
+    let swapped = swapped.take().ok_or("lost rejected owners")?;
+    let mut first = Some(Input {
+        link: swapped.link,
         buffer: first.buffer,
-    };
-    let second = Input {
+    });
+    let mut second = Some(Input {
         link: second.link,
-        buffer: reject.input.buffer,
-    };
-    let result = check(collector.admit(1, session, second, Vec::as_slice))?;
+        buffer: swapped.buffer,
+    });
+    let result = check(collector.admit(1, session, &mut second, Vec::as_slice))?;
+    assert!(second.is_none());
     assert_eq!(result.progress, Progress::Pending);
     assert_eq!(
         result.idle.ok_or("missing idle return")?.address(),
@@ -933,12 +932,12 @@ fn raw_exception_owners_reconstruct_and_map_without_cookie_aliasing() -> Result<
         peer_id: 124,
         ..session
     };
-    let reject = collector
-        .admit(2, wrong, first, Vec::as_slice)
-        .err()
-        .ok_or("accepted wrong session")?;
-    assert_eq!(reject.reason, Error::WrongSession);
-    let result = check(collector.admit(2, session, reject.input, Vec::as_slice))?;
+    assert_eq!(
+        collector.admit(2, wrong, &mut first, Vec::as_slice).err(),
+        Some(Error::WrongSession)
+    );
+    let result = check(collector.admit(2, session, &mut first, Vec::as_slice))?;
+    assert!(first.is_none());
     assert_eq!(result.progress, Progress::Complete);
     assert!(result.idle.is_none());
     let mut owners: [Option<Stored<Packet<Vec<u8>>>>; 2] = [None, None];
@@ -970,15 +969,28 @@ fn raw_exception_owners_reconstruct_and_map_without_cookie_aliasing() -> Result<
     );
     assert!(owners.iter().all(Option::is_some));
     assert_eq!(collector.deadline(), None);
-    let failed = prepared
-        .mapped(output, 0, 512, QueueMode::Lookup)
-        .err()
-        .ok_or("accepted invalid mapping")?;
-    let request = check(
-        failed
-            .prepared
-            .mapped(failed.owner, 0x0090_0000, 512, QueueMode::Lookup),
-    )?;
+    let mut prepared = Some(prepared);
+    let mut output = Some(output);
+    assert_eq!(
+        wireless_ath12k::rx_fragment::Prepared::mapped(
+            &mut prepared,
+            &mut output,
+            0,
+            512,
+            QueueMode::Lookup
+        )
+        .err(),
+        Some(wireless_ath12k::rx_reinject::Error::InvalidExtent)
+    );
+    assert!(prepared.is_some() && output.is_some());
+    let request = check(wireless_ath12k::rx_fragment::Prepared::mapped(
+        &mut prepared,
+        &mut output,
+        0x0090_0000,
+        512,
+        QueueMode::Lookup,
+    ))?;
+    assert!(prepared.is_none() && output.is_none());
     let (idle, window, owner) = check(request.cancel())?;
     assert_eq!(idle.address(), roots[0]);
     assert_eq!(window.frame_bytes(), 39);
