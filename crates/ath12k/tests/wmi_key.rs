@@ -4,6 +4,7 @@ use wireless_ath12k::{
     transport::BootIdentity,
     wmi_key::{Action, Cipher, Command, Completion, Error, Kind, Lane, Target},
 };
+use wireless_mac80211::rx_security::BipAlgorithm;
 use wireless_mac80211::{
     rx_fragments::PacketNumber,
     rx_security::{Algorithm, Install, Keys, Operation, Outcome, Phase, Scope},
@@ -60,7 +61,7 @@ fn command_layout_and_validation_are_transactional() -> Result<(), Error> {
     let invalid = Command {
         target: TARGET,
         action: Action::Install {
-            cipher: Cipher::BipGmac256,
+            cipher: Cipher::Bip(BipAlgorithm::Gmac256),
             material: &material,
             receive_counter: None,
         },
