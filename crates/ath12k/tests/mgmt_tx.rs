@@ -3,9 +3,9 @@ use core::num::{NonZeroU32, NonZeroU64};
 use wireless_ath12k::{
     mgmt_tx::{
         COMMAND_BYTES, Completion, Error, Frequency, Intent, LinkSelection, MapError, Mapping,
-        Radio, Request, Slot, Status, Table, Target,
+        Request, Slot, Status, Table,
     },
-    transport::BootIdentity,
+    transport::{BootIdentity, Radio, VifTarget},
     wmi::{Header, Message, MessageId, Tag},
 };
 const BOOT: BootIdentity = BootIdentity {
@@ -16,7 +16,7 @@ const RADIO: Radio = Radio {
     boot: BOOT,
     firmware_pdev: 7,
 };
-const TARGET: Target = Target {
+const TARGET: VifTarget = VifTarget {
     radio: RADIO,
     vdev: 12,
     incarnation: NonZeroU64::MIN,
@@ -46,7 +46,7 @@ fn mapping(bytes: &[u8]) -> Result<Mapping, String> {
         u32::try_from(bytes.len()).map_err(|e| e.to_string())?,
     ))
 }
-fn event(descriptor: u16, status: u32) -> Completion {
+const fn event(descriptor: u16, status: u32) -> Completion {
     Completion {
         descriptor,
         status,
@@ -247,9 +247,9 @@ fn cancellation_and_quiesced_drain_retain_mapping_and_incarnation() -> TestResul
     assert_eq!(retired.mapping, Some(mapping(&retired.owner)?));
     let first = check(table.reserve(INTENT, frame(32)))?;
     let second = check(table.reserve(INTENT, frame(64)))?;
-    let third = check(table.reserve(
+    let _third = check(table.reserve(
         Intent {
-            target: Target {
+            target: VifTarget {
                 incarnation: NonZeroU64::MAX,
                 ..TARGET
             },
@@ -261,7 +261,6 @@ fn cancellation_and_quiesced_drain_retain_mapping_and_incarnation() -> TestResul
     check(table.map(&second, |bytes| mapping(bytes)))?;
     let id = check(table.publish(first))?;
     let _second = check(table.publish(second))?;
-    let _third = third;
     // A real terminal firmware error is still a DMA retirement.
     assert_eq!(
         check(table.complete(BOOT, event(id.descriptor, 19)))?.status,
@@ -295,7 +294,7 @@ fn completion_decode_checks_tlv_boundaries_and_descriptor_namespace() -> TestRes
         }
         .to_wire(),
     );
-    out[4..8].copy_from_slice(&((u32::from(Tag::MGMT_TX_COMPLETE.0) << 16) | 20).to_le_bytes());
+    out[4..8].copy_from_slice(&((u32::from(Tag::MGMT_TX_COMPLETE.0) << 16) | 0x14).to_le_bytes());
     for (word, value) in
         out[8..]
             .as_chunks_mut::<4>()

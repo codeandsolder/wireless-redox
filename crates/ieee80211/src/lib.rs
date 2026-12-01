@@ -6,6 +6,7 @@
 
 pub mod block_ack;
 pub mod channel;
+pub mod discovery;
 pub mod element;
 pub mod frame;
 pub mod management;
