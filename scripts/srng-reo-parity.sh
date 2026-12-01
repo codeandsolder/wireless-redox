@@ -19,9 +19,8 @@ sed -n '/^#define HAL_TLV_HDR_TAG[[:space:]]/p; /^#define HAL_TLV_HDR_LEN[[:spac
 sed -n '/^#define HAL_REO_CMD_FLG_/p; /^#define HAL_REO_CMD_UPD[012]_/p' "$work/wifi7/hal.h" >> "$work/srng_reo_definitions.inc"
 sed -n '/^enum hal_tlv_tag {/,/^};/p; /^enum hal_rx_reo_queue_pn_size {/,/^};/p; /^#define HAL_REO_CMD_HDR_INFO0_/p; /^#define HAL_REO_GET_QUEUE_STATS_INFO0_/p; /^#define HAL_REO_FLUSH_CACHE_INFO0_/p; /^#define HAL_REO_UPD_RX_QUEUE_INFO[012]_/p; /^struct hal_reo_cmd_hdr {/,/^}/p; /^struct hal_reo_get_queue_stats {/,/^}/p; /^struct hal_reo_flush_cache {/,/^}/p; /^struct hal_reo_update_rx_queue {/,/^}/p' "$work/wifi7/hal_desc.h" >> "$work/srng_reo_definitions.inc"
 sed -n '/^void \*ath12k_hal_srng_dst_peek(/,/^}/p; /^void \*ath12k_hal_srng_dst_get_next_entry(/,/^}/p; /^int ath12k_hal_srng_dst_num_free(/,/^}/p; /^int ath12k_hal_srng_src_num_free(/,/^}/p; /^void \*ath12k_hal_srng_src_get_next_entry(/,/^}/p; /^void \*ath12k_hal_srng_src_peek(/,/^}/p; /^void \*ath12k_hal_encode_tlv64_hdr(/,/^}/p' "$work/hal.c" > "$work/srng_reo_helpers.inc"
-# The first and third function declarations are split after static int.
-printf 'static int\n' >> "$work/srng_reo_helpers.inc"
-sed -n '/^ath12k_wifi7_hal_reo_cmd_queue_stats(/,/^}/p; /^static int ath12k_wifi7_hal_reo_cmd_flush_cache(/,/^}/p' "$work/wifi7/hal_rx.c" >> "$work/srng_reo_helpers.inc"
+# The update-queue declaration is split after static int.
+sed -n '/^static int ath12k_wifi7_hal_reo_cmd_queue_stats(/,/^}/p; /^static int ath12k_wifi7_hal_reo_cmd_flush_cache(/,/^}/p' "$work/wifi7/hal_rx.c" >> "$work/srng_reo_helpers.inc"
 printf 'static int\n' >> "$work/srng_reo_helpers.inc"
 sed -n '/^ath12k_wifi7_hal_reo_cmd_update_rx_queue(/,/^}/p' "$work/wifi7/hal_rx.c" >> "$work/srng_reo_helpers.inc"
 "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$work" -c "$repo/scripts/reference/srng_reo_oracle.c" -o "$work/oracle.o"
