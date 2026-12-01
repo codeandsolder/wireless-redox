@@ -199,7 +199,7 @@ fn admission_and_encoding_errors_never_publish_or_charge() -> Result<(), String>
     assert!(backend.events.borrow().is_empty());
     assert_eq!(
         pool.submit_batch(&mut ring, &mut entries[..2], Backend::write, |batch| {
-            backend.account(batch)
+            backend.account(batch);
         }),
         Err(SubmitError::Descriptor(tcl::Error::InvalidField))
     );
@@ -221,7 +221,7 @@ fn admission_and_encoding_errors_never_publish_or_charge() -> Result<(), String>
     check(ring.stage::<u32>(|_, _| Ok(())))?;
     assert_eq!(
         pool.submit_batch(&mut ring, &mut entries[..1], Backend::write, |batch| {
-            backend.account(batch)
+            backend.account(batch);
         }),
         Err(SubmitError::RingBusy)
     );

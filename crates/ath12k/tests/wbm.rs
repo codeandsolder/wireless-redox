@@ -114,7 +114,7 @@ fn all_release_reasons_and_source_dependent_details() -> Result<(), String> {
             status.peer,
             status.tid
         ),
-        (0x123456, 127, 255, 0xcdef, 15)
+        (0x0012_3456, 127, 255, 0xcdef, 15)
     );
     assert!(status.details_valid && status.first_msdu && status.last_msdu);
     let rate = status.rate.ok_or_else(|| "missing rate".to_owned())?;
