@@ -23,9 +23,9 @@ sed -n '/^#define HAL_ADDR_MSB_REG_SHIFT[[:space:]]/p; /^#define BUFFER_ADDR_INF
 sed -n '/^struct hal_tx_info {/,/^};/p' "$work/wifi7/hal_tx.h" >> "$work/tcl_defs.inc"
 sed -n '/^#define HAL_TCL_DATA_CMD_INFO/p; /^struct hal_tcl_data_cmd {/,/^}/p; /^#define HAL_TX_MSDU_EXT_INFO/p' "$work/wifi7/hal_desc.h" >> "$work/tcl_defs.inc"
 sed -n '/^+#define HAL_TX_MSDU_EXT_TSO_INFO/p' "$tso" | sed 's/^+//' >> "$work/tcl_defs.inc"
-sed -n '/^+struct hal_tx_msdu_ext_buffer {/,/^+};/p' "$sg" | sed 's/^+//' >> "$work/tcl_defs.inc"
+sed -n '/^+struct hal_tx_msdu_ext_buffer {/,/^+};/p' "$sg" | sed -n '/^[ +]/{s/^.//;p;}' >> "$work/tcl_defs.inc"
 # Reconstruct the changed struct from its final patch hunk, retaining context.
-sed -n '/^ struct hal_tx_msdu_ext_desc {/,/^ };/p' "$tso" | sed -n '/^[ +]/s/^.//p' >> "$work/tcl_defs.inc"
+sed -n '/^ struct hal_tx_msdu_ext_desc {/,/^ };/p' "$tso" | sed -n '/^[ +]/{s/^.//;p;}' >> "$work/tcl_defs.inc"
 sed -n '/^void ath12k_wifi7_hal_tx_cmd_desc_setup(/,/^}/p' "$work/wifi7/hal_tx.c" > "$work/tcl_helpers.inc"
 printf 'static void\n' >> "$work/tcl_helpers.inc"
 sed -n '/^+ath12k_wifi7_hal_tx_ext_set_buffer(/,/^+}/p' "$sg" | sed 's/^+//' >> "$work/tcl_helpers.inc"
