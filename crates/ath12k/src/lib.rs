@@ -12,6 +12,7 @@ pub mod reo_wire;
 pub mod srng;
 pub mod tcl;
 pub mod transport;
+pub mod tso_admission;
 pub mod tx_aggregate;
 pub mod tx_owner;
 pub mod wbm;

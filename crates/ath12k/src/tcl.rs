@@ -349,43 +349,87 @@ impl Headers {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Cursor<'a> {
-    mappings: &'a [Mapping],
+pub(crate) struct Cursor {
     piece: usize,
     offset: u32,
 }
 
-impl Cursor<'_> {
-    fn slice(&mut self, length: u16) -> Result<[Option<Buffer>; 5], Error> {
+impl Cursor {
+    pub(crate) const fn new(header_length: u16) -> Self {
+        Self {
+            piece: 0,
+            offset: header_length as u32,
+        }
+    }
+
+    /// The same scatter geometry is used before DMA mapping and while
+    /// writing the final descriptor. The callback never receives more than
+    /// five nonempty ranges for one segment.
+    fn slice(
+        &mut self,
+        length: u16,
+        mut piece_length: impl FnMut(usize) -> Option<u32>,
+        mut emit: impl FnMut(usize, usize, u32, NonZeroU16) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let mut left = u32::from(length);
-        let mut result = [None; 5];
         let mut used = 0;
         while left != 0 {
-            let mapping = *self
-                .mappings
-                .get(self.piece)
-                .ok_or(Error::InvalidScatterGeometry)?;
-            if self.offset > mapping.length() {
+            let size = piece_length(self.piece).ok_or(Error::InvalidScatterGeometry)?;
+            if self.offset > size || size == 0 {
                 return Err(Error::InvalidScatterGeometry);
             }
-            if self.offset == mapping.length() {
+            if self.offset == size {
                 self.piece += 1;
                 self.offset = 0;
                 continue;
             }
-            let take = left.min(mapping.length() - self.offset);
+            let take = left.min(size - self.offset);
             let take16 = u16::try_from(take)
                 .ok()
                 .and_then(NonZeroU16::new)
                 .ok_or(Error::BufferLength)?;
-            let slot = result.get_mut(used).ok_or(Error::TooManyBuffers)?;
-            *slot = Some(mapping.buffer(self.offset, take16)?);
+            if used == EXTENSION_BUFFERS - 1 {
+                return Err(Error::TooManyBuffers);
+            }
+            emit(used, self.piece, self.offset, take16)?;
             used += 1;
             self.offset += take;
             left -= take;
         }
-        Ok(result)
+        Ok(())
     }
+}
+
+pub(crate) fn validate_geometry(
+    headers: Headers,
+    total: u32,
+    mss: NonZeroU16,
+    count: NonZeroU16,
+    mut piece_length: impl FnMut(usize) -> Option<u32>,
+) -> Result<u32, Error> {
+    let ip_offset = headers.ip_offset()?;
+    if (headers.end - ip_offset).checked_add(mss.get()).is_none() {
+        return Err(Error::InvalidHeader);
+    }
+    let payload = total
+        .checked_sub(u32::from(headers.end))
+        .filter(|length| *length != 0)
+        .ok_or(Error::InvalidScatterGeometry)?;
+    if payload.div_ceil(u32::from(mss.get())) != u32::from(count.get()) {
+        return Err(Error::InvalidSegmentCount);
+    }
+    let mut cursor = Cursor::new(headers.end);
+    let mut left = payload;
+    while left != 0 {
+        let length = left.min(u32::from(mss.get()));
+        cursor.slice(
+            u16::try_from(length).map_err(|_| Error::BufferLength)?,
+            &mut piece_length,
+            |_, _, _, _| Ok(()),
+        )?;
+        left -= length;
+    }
+    Ok(payload)
 }
 
 /// Preflight an entire TCP aggregate before any TCL command is staged.
@@ -419,7 +463,6 @@ impl<'a> TsoPlan<'a> {
         if u32::from(headers.end) > head.length()
             || header.length() != headers.end
             || !(header.address() + u64::from(header.length())).is_multiple_of(8)
-            || (headers.end - ip_offset).checked_add(mss.get()).is_none()
         {
             return Err(Error::InvalidHeader);
         }
@@ -427,14 +470,10 @@ impl<'a> TsoPlan<'a> {
             .iter()
             .try_fold(0u32, |sum, mapping| sum.checked_add(mapping.length()))
             .ok_or(Error::InvalidScatterGeometry)?;
-        let payload = total
-            .checked_sub(u32::from(headers.end))
-            .filter(|length| *length != 0)
-            .ok_or(Error::InvalidScatterGeometry)?;
-        if payload.div_ceil(u32::from(mss.get())) != u32::from(count.get()) {
-            return Err(Error::InvalidSegmentCount);
-        }
-        let plan = Self {
+        let payload = validate_geometry(headers, total, mss, count, |piece| {
+            mappings.get(piece).map(|mapping| mapping.length())
+        })?;
+        Ok(Self {
             mappings,
             headers,
             header,
@@ -442,19 +481,7 @@ impl<'a> TsoPlan<'a> {
             mss,
             payload,
             count,
-        };
-        let mut cursor = Cursor {
-            mappings,
-            piece: 0,
-            offset: u32::from(headers.end),
-        };
-        let mut left = payload;
-        while left != 0 {
-            let length = left.min(u32::from(mss.get()));
-            cursor.slice(u16::try_from(length).map_err(|_| Error::BufferLength)?)?;
-            left -= length;
-        }
-        Ok(plan)
+        })
     }
 
     #[must_use = "reserve all segment owners and ring slots before publication"]
@@ -465,11 +492,8 @@ impl<'a> TsoPlan<'a> {
     #[must_use = "encode every segment using the preflighted geometry"]
     pub const fn segments(&self) -> Segments<'_> {
         Segments {
-            cursor: Cursor {
-                mappings: self.mappings,
-                piece: 0,
-                offset: self.headers.end as u32,
-            },
+            mappings: self.mappings,
+            cursor: Cursor::new(self.headers.end),
             headers: self.headers,
             header: self.header,
             ip_offset: self.ip_offset,
@@ -492,7 +516,8 @@ pub struct Segment {
 
 #[derive(Debug)]
 pub struct Segments<'a> {
-    cursor: Cursor<'a>,
+    mappings: &'a [Mapping],
+    cursor: Cursor,
     headers: Headers,
     header: Buffer,
     ip_offset: u16,
@@ -514,13 +539,6 @@ impl Iterator for Segments<'_> {
         let Ok(payload_length) = u16::try_from(length) else {
             self.left = 0;
             return Some(Err(Error::BufferLength));
-        };
-        let buffers = match self.cursor.slice(payload_length) {
-            Ok(buffers) => buffers,
-            Err(error) => {
-                self.left = 0;
-                return Some(Err(error));
-            }
         };
         let mut flags = self.headers.tcp_flags;
         if self.index != 0 && !self.headers.accecn {
@@ -549,8 +567,18 @@ impl Iterator for Segments<'_> {
         words[2] = self.headers.sequence.wrapping_add(self.offset);
         words[3] = u32::from(identification);
         set_buffer(&mut words, 0, self.header);
-        for (index, buffer) in buffers.into_iter().flatten().enumerate() {
-            set_buffer(&mut words, index + 1, buffer);
+        let mappings = self.mappings;
+        if let Err(error) = self.cursor.slice(
+            payload_length,
+            |piece| mappings.get(piece).map(|mapping| mapping.length()),
+            |index, piece, offset, length| {
+                let mapping = mappings.get(piece).ok_or(Error::InvalidScatterGeometry)?;
+                set_buffer(&mut words, index + 1, mapping.buffer(offset, length)?);
+                Ok(())
+            },
+        ) {
+            self.left = 0;
+            return Some(Err(error));
         }
         let result = Segment {
             index: self.index,
