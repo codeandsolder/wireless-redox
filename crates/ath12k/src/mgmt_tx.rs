@@ -10,7 +10,7 @@
 //! firmware completion, or an actually quiesced device reset.
 
 use crate::{
-    transport::BootIdentity,
+    transport::{BootIdentity, Radio, VifTarget},
     wmi::{self, Header, Message, MessageId, Tag},
 };
 use core::{mem::ManuallyDrop, num::NonZeroU64};
@@ -19,20 +19,6 @@ use wireless_ieee80211::{frame::Frame, management};
 pub const MAX_PENDING: usize = 512;
 pub const INLINE_BYTES: usize = 64;
 pub const COMMAND_BYTES: usize = 132;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Radio {
-    pub boot: BootIdentity,
-    pub firmware_pdev: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Target {
-    pub radio: Radio,
-    pub vdev: u32,
-    /// Host VIF incarnation, even when the firmware vdev number is reused.
-    pub incarnation: NonZeroU64,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkSelection {
@@ -140,7 +126,7 @@ impl From<wmi::Error> for Error {
 /// MAC/firmware routing and accounting are fixed before queue publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Intent {
-    pub target: Target,
+    pub target: VifTarget,
     pub frequency: Frequency,
     pub link: LinkSelection,
     pub no_ack: bool,
@@ -288,7 +274,7 @@ pub enum Status {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
-    pub target: Target,
+    pub target: VifTarget,
     pub descriptor: u16,
     pub serial: NonZeroU64,
 }

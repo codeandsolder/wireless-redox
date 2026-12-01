@@ -26,6 +26,7 @@ pub mod rx_poll;
 pub mod rx_reinject;
 pub mod rx_route;
 pub mod rx_wire;
+pub mod scan;
 pub mod srng;
 pub mod tcl;
 pub mod transport;

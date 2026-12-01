@@ -4,8 +4,8 @@ use std::{
     num::{NonZeroU32, NonZeroU64},
 };
 use wireless_ath12k::{
-    mgmt_tx::{COMMAND_BYTES, Frequency, Intent, LinkSelection, Mapping, Radio, Request, Target},
-    transport::BootIdentity,
+    mgmt_tx::{COMMAND_BYTES, Frequency, Intent, LinkSelection, Mapping, Request},
+    transport::{BootIdentity, Radio, VifTarget},
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let addr = NonZeroU64::new(0x1234_5678_0000 + u64::from(sample) * 4096).ok_or("address")?;
         let mapping = Mapping::new(addr, u32::try_from(length)?).map_err(|e| format!("{e:?}"))?;
         let intent = Intent {
-            target: Target {
+            target: VifTarget {
                 radio: Radio {
                     boot,
                     firmware_pdev: 7,
