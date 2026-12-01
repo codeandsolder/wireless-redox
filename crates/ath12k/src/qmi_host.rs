@@ -156,7 +156,7 @@ impl HostCapabilities<'_> {
                         [member.group],
                         member.max_peers.to_le_bytes(),
                         [member.topology.count],
-                        member.topology.table.as_flattened().as_slice(),
+                        member.topology.table.as_flattened(),
                     )
                 });
         let present = self.mlo.is_some();
