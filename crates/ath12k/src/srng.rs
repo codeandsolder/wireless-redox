@@ -234,6 +234,32 @@ impl<B: SourceIo> Source<B> {
         Ok(true)
     }
 
+    /// Stage an entire batch or leave the private head unchanged.
+    ///
+    /// Earlier descriptor bytes may have been written on failure but remain
+    /// unreachable by hardware. The caller must cancel all associated
+    /// unpublished owner reservations; the writer must never publish.
+    ///
+    /// # Errors
+    /// Returns the first write error. Insufficient ring capacity returns
+    /// false without invoking the writer.
+    pub fn stage_batch<E>(
+        &mut self,
+        count: u32,
+        mut write: impl FnMut(&mut B, Slot, u32) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if count > self.free() {
+            return Ok(false);
+        }
+        let mut next = self.head;
+        for index in 0..count {
+            write(&mut self.io, self.geometry.slot(next), index)?;
+            next = self.geometry.next(next);
+        }
+        self.head = next;
+        Ok(true)
+    }
+
     /// Reclaim a consumed descriptor, for rings whose completion owner
     /// is attached to the descriptor itself (for example CE source).
     ///
