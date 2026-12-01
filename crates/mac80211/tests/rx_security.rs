@@ -296,7 +296,10 @@ fn deferred_fragment_replay_commit_and_key_scope_are_independent() -> Result<(),
         traffic,
         &consecutive,
     ))?))?;
-    assert_eq!(proof.range(), (consecutive[0], consecutive[1]));
+    assert_eq!(
+        proof.range(),
+        <(PacketNumber, PacketNumber)>::from(consecutive)
+    );
     Ok(())
 }
 
@@ -359,5 +362,52 @@ fn extended_iv_and_traffic_domain_follow_wire_layout() -> Result<(), String> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn shared_hardware_replay_domain_tracks_overlapping_pairwise_keys() -> Result<(), String> {
+    let mut keys = Keys::new(SCOPE, false);
+    let mut proposed = Some(vec![1; 16]);
+    let mut retired = None;
+    let first = program(check(keys.stage(
+        0,
+        Algorithm::Ccmp128,
+        None,
+        &mut proposed,
+        &mut retired,
+    ))?)?;
+    assert_eq!(keys.single_pairwise_after(first), Ok(true));
+    let mut proposed = Some(vec![2; 16]);
+    assert_eq!(
+        keys.stage(1, Algorithm::Ccmp128, None, &mut proposed, &mut retired),
+        Err(Error::Busy)
+    );
+    check(keys.finish_install(first, Outcome::Accepted))?;
+    let old_epoch = keys.epoch(0).ok_or("epoch")?;
+    let old_ticket = check(keys.preflight(first.identity(), Traffic::NonQos, &[pn(7)?]))?;
+    let second = program(check(keys.stage(
+        1,
+        Algorithm::Ccmp128,
+        None,
+        &mut proposed,
+        &mut retired,
+    ))?)?;
+    assert_eq!(keys.single_pairwise_after(second), Ok(false));
+    assert_eq!(keys.live(0), None);
+    assert_eq!(
+        keys.commit_authenticated(old_ticket).err(),
+        Some(Error::WrongPhase)
+    );
+    assert_eq!(keys.begin_remove(first.identity()), Err(Error::Busy));
+    check(keys.finish_install(second, Outcome::Accepted))?;
+    assert_eq!(keys.live(0), Some(first.identity()));
+    assert_eq!(keys.check_epoch(old_epoch), Err(Error::WrongIdentity));
+    let remove = check(keys.begin_remove(first.identity()))?;
+    assert_eq!(keys.single_pairwise_after(remove), Ok(true));
+    check(keys.finish_remove(remove, Outcome::Accepted))?;
+    let remove = check(keys.begin_remove(second.identity()))?;
+    assert_eq!(keys.single_pairwise_after(remove), Ok(false));
+    check(keys.finish_remove(remove, Outcome::Accepted))?;
     Ok(())
 }

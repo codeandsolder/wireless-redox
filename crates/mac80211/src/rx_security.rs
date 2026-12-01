@@ -184,6 +184,12 @@ impl Operation {
     }
 }
 
+/// Exclusive claim on one outstanding programming operation.
+#[derive(Debug)]
+pub struct ProgrammingClaim {
+    operation: Operation,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Install {
     Program(Operation),
@@ -255,6 +261,7 @@ struct Record<K> {
     algorithm: Algorithm,
     material: K,
     phase: Phase,
+    claimed: bool,
     last: [u64; DOMAINS],
 }
 
@@ -269,6 +276,7 @@ pub struct Keys<K> {
     receive_only: bool,
     slots: [Option<Record<K>>; KEY_SLOTS],
     serial: u64,
+    blocked: bool,
 }
 
 impl<K> core::fmt::Debug for Keys<K> {
@@ -307,6 +315,7 @@ impl<K> Keys<K> {
             receive_only,
             slots: [const { None }; KEY_SLOTS],
             serial: 0,
+            blocked: false,
         }
     }
 
@@ -344,12 +353,55 @@ impl<K> Keys<K> {
             .ok_or(Error::GenerationExhausted)
     }
 
+    fn check_other_programming(&self, index: u8) -> Result<(), Error> {
+        if self.slots.iter().flatten().any(|record| {
+            record.identity.index != index
+                && matches!(
+                    record.phase,
+                    Phase::Installing | Phase::Removing | Phase::Faulted
+                )
+        }) {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    /// The hardware has one replay counter domain per queue, not per key.
+    /// Enable it only when exactly one pairwise key will be live.
+    ///
+    /// # Errors
+    /// Requires an exact pending operation and a stable sibling key set.
+    pub fn single_pairwise_after(&self, operation: Operation) -> Result<bool, Error> {
+        let (phase, _) = self.programming(operation)?;
+        self.check_other_programming(operation.identity.index)?;
+        let live = self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|record| record.phase == Phase::Live)
+            .count();
+        Ok(matches!(self.scope, Scope::Pairwise { .. })
+            && live + usize::from(phase == Phase::Installing) == 1)
+    }
+
+    fn block_scope(&mut self, serial: NonZeroU64) {
+        self.blocked = true;
+        self.serial = serial.get();
+        for record in self.slots.iter_mut().flatten() {
+            if record.phase == Phase::Live {
+                record.epoch = serial;
+            }
+        }
+    }
+
     fn transition(&mut self, identity: Identity, phase: Phase) -> Result<Operation, Error> {
+        self.check_other_programming(identity.index)?;
         let serial = self.serial()?;
         let record = self.record_mut(identity)?;
         record.phase = phase;
+        record.claimed = false;
         record.epoch = serial;
-        self.serial = serial.get();
+        self.block_scope(serial);
         Ok(Operation { identity, serial })
     }
 
@@ -364,15 +416,74 @@ impl<K> Keys<K> {
         Ok(record)
     }
 
+    /// Inspect an exact outstanding programming operation, not merely its key index.
+    ///
+    /// # Errors
+    /// Rejects superseded operations and non-programming phases.
+    pub fn programming(&self, operation: Operation) -> Result<(Phase, Algorithm), Error> {
+        let record = self.record(operation.identity)?;
+        if record.epoch != operation.serial {
+            return Err(Error::WrongIdentity);
+        }
+        if !matches!(record.phase, Phase::Installing | Phase::Removing) {
+            return Err(Error::WrongPhase);
+        }
+        Ok((record.phase, record.algorithm))
+    }
+
+    /// Exclusively claim the current operation for an asynchronous backend.
+    ///
+    /// # Errors
+    /// Rejects stale operations and a second coordinator for the same epoch.
+    pub fn claim_programming(&mut self, operation: Operation) -> Result<ProgrammingClaim, Error> {
+        self.programming(operation)?;
+        self.check_other_programming(operation.identity.index)?;
+        let record = self.record_mut(operation.identity)?;
+        if record.claimed {
+            return Err(Error::Busy);
+        }
+        record.claimed = true;
+        Ok(ProgrammingClaim { operation })
+    }
+
+    /// Finalize a claimed operation. An unclaimed completion cannot bypass it.
+    ///
+    /// # Errors
+    /// Requires the still-outstanding claimed programming epoch.
+    pub fn finish_claim(
+        &mut self,
+        claim: &ProgrammingClaim,
+        outcome: Outcome,
+    ) -> Result<(), Error> {
+        let operation = claim.operation;
+        let (phase, _) = self.programming(operation)?;
+        let record = self.record_mut(operation.identity)?;
+        if !record.claimed {
+            return Err(Error::WrongPhase);
+        }
+        record.claimed = false;
+        if phase == Phase::Installing {
+            self.finish_install(operation, outcome)
+        } else {
+            self.finish_remove(operation, outcome)
+        }
+    }
+
     /// Current usable receive identity at this key index.
     #[must_use = "only fully programmed live keys admit receive packets"]
     pub fn live(&self, index: u8) -> Option<Identity> {
+        if self.blocked {
+            return None;
+        }
         let record = self.slots.get(self.index(index).ok()?)?.as_ref()?;
         (record.phase == Phase::Live).then_some(record.identity)
     }
 
     #[must_use = "bind queued packets to the live programming epoch"]
     pub fn epoch(&self, index: u8) -> Option<KeyEpoch> {
+        if self.blocked {
+            return None;
+        }
         let record = self.slots.get(self.index(index).ok()?)?.as_ref()?;
         (record.phase == Phase::Live).then_some(KeyEpoch {
             identity: record.identity,
@@ -438,11 +549,15 @@ impl<K> Keys<K> {
     /// never silently makes a key slot available for reuse.
     pub fn finish_remove(&mut self, operation: Operation, outcome: Outcome) -> Result<(), Error> {
         let record = self.pending(operation, Phase::Removing)?;
+        if record.claimed {
+            return Err(Error::Busy);
+        }
         record.phase = match outcome {
             Outcome::Accepted => Phase::Retired,
             Outcome::Rejected => Phase::Live,
             Outcome::Unknown => Phase::Faulted,
         };
+        self.blocked = outcome == Outcome::Unknown;
         Ok(())
     }
 
@@ -450,11 +565,15 @@ impl<K> Keys<K> {
     /// Requires the exact outstanding installation.
     pub fn finish_install(&mut self, operation: Operation, outcome: Outcome) -> Result<(), Error> {
         let record = self.pending(operation, Phase::Installing)?;
+        if record.claimed {
+            return Err(Error::Busy);
+        }
         record.phase = match outcome {
             Outcome::Accepted => Phase::Live,
             Outcome::Rejected => Phase::Retryable,
             Outcome::Unknown => Phase::Faulted,
         };
+        self.blocked = outcome == Outcome::Unknown;
         Ok(())
     }
 
@@ -479,7 +598,7 @@ impl<K> Keys<K> {
     /// No pre-reset proof may be used for a post-reset packet.
     pub fn check_proof(&self, proof: &Proof) -> Result<(), Error> {
         let record = self.record(proof.identity)?;
-        if record.phase != Phase::Live || record.epoch != proof.epoch {
+        if self.blocked || record.phase != Phase::Live || record.epoch != proof.epoch {
             return Err(Error::WrongPhase);
         }
         Ok(())
@@ -500,7 +619,7 @@ impl<K> Keys<K> {
         numbers: &[PacketNumber],
     ) -> Result<Ticket, Error> {
         let record = self.record(identity)?;
-        if record.phase != Phase::Live {
+        if self.blocked || record.phase != Phase::Live {
             return Err(Error::WrongPhase);
         }
         check_traffic(record.algorithm, traffic)?;
@@ -536,8 +655,9 @@ impl<K> Keys<K> {
         reason = "Consume the preflight capability exactly once"
     )]
     pub fn commit_authenticated(&mut self, ticket: Ticket) -> Result<Proof, Error> {
+        let blocked = self.blocked;
         let record = self.record_mut(ticket.identity)?;
-        if record.phase != Phase::Live || record.epoch != ticket.epoch {
+        if blocked || record.phase != Phase::Live || record.epoch != ticket.epoch {
             return Err(Error::WrongPhase);
         }
         let floor = &mut record.last[ticket.traffic.index()];
@@ -595,6 +715,7 @@ impl<K: AsRef<[u8]>> Keys<K> {
         retired: &mut Option<K>,
     ) -> Result<Install, Error> {
         let slot = self.index(index)?;
+        self.check_other_programming(index)?;
         let material = proposed.as_ref().ok_or(Error::MissingMaterial)?.as_ref();
         if material.len() != algorithm.key_bytes() {
             return Err(Error::InvalidMaterial);
@@ -659,12 +780,13 @@ impl<K: AsRef<[u8]>> Keys<K> {
             algorithm,
             material,
             phase: Phase::Installing,
+            claimed: false,
             last: [floor; DOMAINS],
         };
         if let Some(previous) = self.slots[slot].replace(record) {
             *retired = Some(previous.material);
         }
-        self.serial = generation.get();
+        self.block_scope(generation);
         Ok(Install::Program(Operation {
             identity,
             serial: generation,

@@ -108,7 +108,7 @@ fn completion_validates_message_tlv_and_target() -> Result<(), Error> {
 fn untagged_completion_never_reuses_timed_out_lane() -> Result<(), String> {
     let mut keys = Keys::new(SCOPE, false);
     let op = operation(&mut keys)?;
-    let mut lane = Lane::new(BOOT);
+    let mut lane = Lane::new(BOOT, 0);
     let ticket = lane.reserve(TARGET, op).map_err(|e| format!("{e:?}"))?;
     assert_eq!(lane.reserve(TARGET, op), Err(Error::Busy));
     assert_eq!(
@@ -172,7 +172,7 @@ fn untagged_completion_never_reuses_timed_out_lane() -> Result<(), String> {
 fn completion_returns_operation_without_publishing_key() -> Result<(), String> {
     let mut keys = Keys::new(SCOPE, false);
     let op = operation(&mut keys)?;
-    let mut lane = Lane::new(BOOT);
+    let mut lane = Lane::new(BOOT, 0);
     let ticket = lane.reserve(TARGET, op).map_err(|e| format!("{e:?}"))?;
     lane.publish(ticket).map_err(|e| format!("{e:?}"))?;
     assert_eq!(

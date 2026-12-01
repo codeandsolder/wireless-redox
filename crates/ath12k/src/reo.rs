@@ -651,7 +651,7 @@ impl<T> Queue<T> {
             },
             _ => return Ok(false),
         };
-        self.stage_operation(operation, now_ms, submit)?;
+        let _ticket = self.stage_operation(operation, now_ms, submit)?;
         Ok(true)
     }
 
@@ -665,7 +665,7 @@ impl<T> Queue<T> {
         replay: Replay,
         now_ms: u64,
         submit: impl FnOnce(Ticket) -> Result<(), E>,
-    ) -> Result<(), QueueStageError<E>> {
+    ) -> Result<Ticket, QueueStageError<E>> {
         if self.state != State::Live {
             return Err(QueueStageError::State(Error::WrongState));
         }
@@ -684,7 +684,7 @@ impl<T> Queue<T> {
         operation: Operation,
         now_ms: u64,
         submit: impl FnOnce(Ticket) -> Result<(), E>,
-    ) -> Result<(), QueueStageError<E>> {
+    ) -> Result<Ticket, QueueStageError<E>> {
         let attempt = self
             .attempt
             .checked_add(1)
@@ -706,7 +706,7 @@ impl<T> Queue<T> {
             ticket,
             since_ms: now_ms,
         };
-        Ok(())
+        Ok(ticket)
     }
 
     const fn retry(&mut self, operation: Operation, now_ms: u64) {
@@ -836,7 +836,7 @@ impl<B: SourceIo> CommandRing<'_, B, Ticket> {
         replay: Replay,
         now_ns: u64,
         write: impl FnOnce(&mut B, Slot, &[u8; crate::reo_wire::COMMAND_BYTES]) -> Result<(), E>,
-    ) -> Result<(), QueueSubmitError<E>> {
+    ) -> Result<Ticket, QueueSubmitError<E>> {
         if self.source.geometry().stride_words() != 12 {
             return Err(QueueStageError::State(Error::InvalidTable));
         }
