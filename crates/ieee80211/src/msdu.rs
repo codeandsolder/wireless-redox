@@ -74,11 +74,22 @@ impl<'a> Ethernet<'a> {
 #[must_use = "the tunnel determines which octets to remove from the MSDU"]
 pub fn tunnel(payload: &[u8]) -> Option<(u16, &[u8])> {
     let (header, remainder) = payload.split_first_chunk::<8>()?;
-    let [p0, p1, p2, p3, p4, p5, hi, lo] = *header;
-    let prefix = [p0, p1, p2, p3, p4, p5];
+    Some((tunnel_header(*header)?, remainder))
+}
+
+/// Classify a complete LLC/SNAP prefix independently of packet storage.
+#[must_use = "preserve non-tunnel LLC payloads"]
+pub const fn tunnel_header(header: [u8; 8]) -> Option<u16> {
+    let [p0, p1, p2, p3, p4, p5, hi, lo] = header;
     let protocol = u16::from_be_bytes([hi, lo]);
-    if prefix == BRIDGE_TUNNEL || (prefix == RFC1042 && !matches!(protocol, 0x80f3 | 0x8137)) {
-        Some((protocol, remainder))
+    if p0 == 0xaa
+        && p1 == 0xaa
+        && p2 == 3
+        && p3 == 0
+        && p4 == 0
+        && (p5 == 0xf8 || (p5 == 0 && !matches!(protocol, 0x80f3 | 0x8137)))
+    {
+        Some(protocol)
     } else {
         None
     }

@@ -31,10 +31,12 @@ pub enum Cipher {
 }
 
 impl Cipher {
-    const fn iv(self) -> usize {
+    #[must_use = "bound the retained raw crypto header"]
+    pub const fn iv(self) -> usize {
         if matches!(self, Self::Open) { 0 } else { 8 }
     }
-    const fn trailer(self) -> usize {
+    #[must_use = "bound the raw per-MPDU trailer including FCS"]
+    pub const fn trailer(self) -> usize {
         match self {
             Self::Open => FCS,
             Self::Tkip | Self::TkipMichael => 4 + FCS,
