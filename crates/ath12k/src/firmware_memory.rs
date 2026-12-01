@@ -249,18 +249,36 @@ impl<'a> FixedLayout<'a> {
     ///
     /// A nonparticipating device is not compared by the group owner; this
     /// method compares all shared entries, including count and slot ordering.
-    #[must_use = "reject mismatched group layouts before sharing a mapping"]
-    pub fn same_mlo_layout(self, partner: Self) -> bool {
-        fn signature(plan: FixedLayout<'_>) -> impl Iterator<Item = (u8, Span, u32)> {
+    ///
+    /// # Errors
+    /// Propagates any failure while traversing the validated layouts.
+    pub fn same_mlo_layout(self, partner: Self) -> Result<bool, Error> {
+        fn signature(
+            plan: FixedLayout<'_>,
+        ) -> impl Iterator<Item = Result<(u8, Span, u32), Error>> {
             plan.entries().filter_map(|entry| {
-                let entry = entry.ok()?;
-                if let Placement::SharedMlo { slot, span } = entry.placement {
-                    Some((slot, span, entry.request.size))
-                } else {
-                    None
-                }
+                entry
+                    .map(|entry| {
+                        if let Placement::SharedMlo { slot, span } = entry.placement {
+                            Some((slot, span, entry.request.size))
+                        } else {
+                            None
+                        }
+                    })
+                    .transpose()
             })
         }
-        signature(self).eq(signature(partner))
+        let mut left = signature(self);
+        let mut right = signature(partner);
+        loop {
+            let a = left.next().transpose()?;
+            let b = right.next().transpose()?;
+            if a != b {
+                return Ok(false);
+            }
+            if a.is_none() {
+                return Ok(true);
+            }
+        }
     }
 }

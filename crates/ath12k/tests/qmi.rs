@@ -25,7 +25,7 @@ fn one_segment(subregions: u8) -> Vec<u8> {
         value.extend(4096u32.to_le_bytes());
         value.push(index);
     }
-    let [l0, l1] = (u16::try_from(value.len()).unwrap_or_default()).to_le_bytes();
+    let [l0, l1] = (10 + 13 * u16::from(subregions)).to_le_bytes();
     let mut payload = vec![1, l0, l1];
     payload.extend(value);
     payload

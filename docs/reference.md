@@ -443,3 +443,24 @@ the active operation. The two 12-bit namespaces give 24 bits of nonreused
 correlation per radio boot; firmware acceptance/echo of variable requestor
 IDs requires target qualification. A stop request or host timeout cannot
 release a published operation without a terminal event or quiesced reset.
+
+### QMI memory negotiation and fixed reservations
+
+`scripts/qmi-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+uses the original QMI encoding functions from Linux v6.18.64
+and the original ath12k EI tables from the pinned backports archive.
+The kernel source and header hashes are checked before extraction.
+The native Rust decoder validates 4,096 generated original C requests,
+and its complete grant datagrams are compared against the C encoder,
+including empty grants for the split-allocation retry. The tests cover
+all request counts, signed memory types and zero to two nested subregions.
+
+`firmware_memory` implements the fixed-reservation geometry of Wave 7
+patches 701, 711, 716 and 717. Q6-owned hybrid DDR and BDF advertise
+physical addresses without a host mapping. M3 and hybrid AFC use
+bounded physical spans; CAL and nonhybrid AFC advertise address zero.
+Unsupported fixed-profile requests remain explicit ungranted entries.
+MLO retains the logical QMI length while bounding the physical APSS
+span to the actual reservation, and compares both lengths and address
+across group members. No allocator, mapping, reset, or security policy
+is implied by a validated layout; those require the kernel adapter.

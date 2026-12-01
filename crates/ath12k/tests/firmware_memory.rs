@@ -168,18 +168,26 @@ fn group_layout_compares_both_extents_and_slot_order() -> TestResult {
     let mut regions = config()?;
     regions.bus = Bus::OtherFixed;
     let same = FixedLayout::new(request(&bytes)?, regions).map_err(|e| format!("{e:?}"))?;
-    assert!(plan.same_mlo_layout(same));
+    assert!(plan.same_mlo_layout(same).map_err(|e| format!("{e:?}"))?);
     regions.mlo_global = Some(region(0xa000_0000, 8 * 1024 * 1024)?);
     let different_span =
         FixedLayout::new(request(&bytes)?, regions).map_err(|e| format!("{e:?}"))?;
-    assert!(!plan.same_mlo_layout(different_span));
+    assert!(
+        !plan
+            .same_mlo_layout(different_span)
+            .map_err(|e| format!("{e:?}"))?
+    );
     let bytes = payload(&[
         (MemoryType::MLO_GLOBAL, 4096),
         (MemoryType::MLO_GLOBAL, 11 * 1024 * 1024),
     ])?;
     let different_logical =
         FixedLayout::new(request(&bytes)?, config()?).map_err(|e| format!("{e:?}"))?;
-    assert!(!plan.same_mlo_layout(different_logical));
+    assert!(
+        !plan
+            .same_mlo_layout(different_logical)
+            .map_err(|e| format!("{e:?}"))?
+    );
     Ok(())
 }
 
