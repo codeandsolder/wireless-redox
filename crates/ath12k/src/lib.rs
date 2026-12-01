@@ -6,4 +6,5 @@
 #![no_std]
 
 pub mod htc;
+pub mod transport;
 pub mod wmi;

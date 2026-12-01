@@ -328,11 +328,7 @@ impl ConnectResponse<'_> {
         if self.service != expected {
             return Err(Error::WrongService);
         }
-        if self.status != 0
-            || self.endpoint == 0
-            || self.max_message == 0
-            || usize::from(self.max_message) > MAX_PAYLOAD
-        {
+        if self.status != 0 || self.endpoint == 0 || self.max_message == 0 {
             return Err(Error::InvalidConnect);
         }
         Endpoint::new(self.endpoint).ok_or(Error::InvalidEndpoint(self.endpoint))
