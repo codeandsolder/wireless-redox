@@ -9,7 +9,7 @@
 
 use wireless_ieee80211::{
     frame::{Addresses, Frame, FrameControl},
-    msdu::{EthernetHeader, tunnel_header},
+    msdu::{Ethernet, EthernetHeader},
     scatter::{self, Span},
 };
 use wireless_mac80211::{
@@ -233,7 +233,12 @@ fn ethernet(span: Span<'_>, format: Format) -> Result<(EthernetHeader, Span<'_>)
         if field > 1500 || usize::from(field) > body.len() {
             return Err(Error::InvalidEthernet);
         }
-        llc(body.range(0, usize::from(field))?)?
+        {
+            let decoded =
+                Ethernet::from_msdu(destination, source, body.range(0, usize::from(field))?)
+                    .map_err(rx_data::Error::from)?;
+            (decoded.header.protocol, decoded.payload)
+        }
     } else {
         if field < 1536 {
             return Err(Error::InvalidEthernet);
@@ -270,17 +275,6 @@ fn validate_subframe(
         return Err(Error::InvalidEthernet);
     }
     Ok(())
-}
-
-fn llc(span: Span<'_>) -> Result<(u16, Span<'_>), Error> {
-    if let Ok(prefix) = span.read::<8>(0)
-        && let Some(protocol) = tunnel_header(prefix)
-    {
-        Ok((protocol, span.range(8, span.len() - 8)?))
-    } else {
-        let length = u16::try_from(span.len()).map_err(|_| Error::InvalidEthernet)?;
-        Ok((length, span))
-    }
 }
 
 fn ethernet_payload(
@@ -373,15 +367,12 @@ fn native_payload(
             mesh: true,
         });
     }
-    let (protocol, body) = llc(body)?;
-    check_port(admission.authorized, protocol)?;
+    let decoded = Ethernet::from_msdu(addresses.destination, addresses.source, body)
+        .map_err(rx_data::Error::from)?;
+    check_port(admission.authorized, decoded.header.protocol)?;
     Ok(Payload::Ethernet {
-        header: EthernetHeader {
-            destination: addresses.destination,
-            source: addresses.source,
-            protocol,
-        },
-        body,
+        header: decoded.header,
+        body: decoded.payload,
     })
 }
 
@@ -475,15 +466,13 @@ impl<'a> Received<'a> {
                 if mesh || header.aggregate {
                     return Err(Error::MeshPolicy);
                 }
-                let (protocol, body) = llc(body)?;
-                (
-                    EthernetHeader {
-                        destination: header.addresses.destination,
-                        source: header.addresses.source,
-                        protocol,
-                    },
+                let decoded = Ethernet::from_msdu(
+                    header.addresses.destination,
+                    header.addresses.source,
                     body,
                 )
+                .map_err(rx_data::Error::from)?;
+                (decoded.header, decoded.payload)
             }
         };
         check_port(self.authorized, header.protocol)?;

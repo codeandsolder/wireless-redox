@@ -10,6 +10,8 @@
 //! All payloads remain borrowed from the original MPDU: the kernel packet
 //! owner can subsequently split or share backing storage without copying.
 
+use crate::scatter::Span;
+
 pub const RFC1042: [u8; 6] = [0xaa, 0xaa, 3, 0, 0, 0];
 pub const BRIDGE_TUNNEL: [u8; 6] = [0xaa, 0xaa, 3, 0, 0, 0xf8];
 
@@ -35,7 +37,7 @@ impl EthernetHeader {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ethernet<'a> {
     pub header: EthernetHeader,
-    pub payload: &'a [u8],
+    pub payload: Span<'a>,
 }
 
 impl<'a> Ethernet<'a> {
@@ -48,7 +50,7 @@ impl<'a> Ethernet<'a> {
     pub fn from_msdu(
         destination: [u8; 6],
         source: [u8; 6],
-        payload: &'a [u8],
+        payload: Span<'a>,
     ) -> Result<Self, Error> {
         let (protocol, payload) = if let Some((protocol, remainder)) = tunnel(payload) {
             (protocol, remainder)
@@ -72,9 +74,11 @@ impl<'a> Ethernet<'a> {
 /// Decode the six-byte SNAP encapsulation and `EtherType` if Linux would
 /// translate it to Ethernet-II.
 #[must_use = "the tunnel determines which octets to remove from the MSDU"]
-pub fn tunnel(payload: &[u8]) -> Option<(u16, &[u8])> {
-    let (header, remainder) = payload.split_first_chunk::<8>()?;
-    Some((tunnel_header(*header)?, remainder))
+pub fn tunnel(payload: Span<'_>) -> Option<(u16, Span<'_>)> {
+    Some((
+        tunnel_header(payload.read(0).ok()?)?,
+        payload.suffix(8).ok()?,
+    ))
 }
 
 /// Classify a complete LLC/SNAP prefix independently of packet storage.
@@ -120,44 +124,28 @@ impl MeshControl {
     ///
     /// # Errors
     /// Rejects truncated control fields and reserved address-extension mode 3.
-    pub fn parse(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
-        let ([flags, ttl, s0, s1, s2, s3], remainder) = bytes
-            .split_first_chunk::<6>()
-            .ok_or(Error::TruncatedMeshControl)?;
-        let (addresses, payload) = match flags & 3 {
-            0 => (MeshAddresses::None, remainder),
-            1 => {
-                let (source, payload) = remainder
-                    .split_first_chunk::<6>()
-                    .ok_or(Error::TruncatedMeshControl)?;
-                (MeshAddresses::Source(*source), payload)
-            }
-            2 => {
-                let (destination, remainder) = remainder
-                    .split_first_chunk::<6>()
-                    .ok_or(Error::TruncatedMeshControl)?;
-                let (source, payload) = remainder
-                    .split_first_chunk::<6>()
-                    .ok_or(Error::TruncatedMeshControl)?;
-                (
-                    MeshAddresses::DestinationAndSource {
-                        destination: *destination,
-                        source: *source,
-                    },
-                    payload,
-                )
-            }
+    pub fn parse(bytes: Span<'_>) -> Result<(Self, Span<'_>), Error> {
+        let [flags, ttl, s0, s1, s2, s3] =
+            bytes.read(0).map_err(|_| Error::TruncatedMeshControl)?;
+        let addresses = match flags & 3 {
+            0 => MeshAddresses::None,
+            1 => MeshAddresses::Source(bytes.read(6).map_err(|_| Error::TruncatedMeshControl)?),
+            2 => MeshAddresses::DestinationAndSource {
+                destination: bytes.read(6).map_err(|_| Error::TruncatedMeshControl)?,
+                source: bytes.read(12).map_err(|_| Error::TruncatedMeshControl)?,
+            },
             _ => return Err(Error::ReservedMeshAddressMode),
         };
-        Ok((
-            Self {
-                flags: *flags,
-                ttl: *ttl,
-                sequence: u32::from_le_bytes([*s0, *s1, *s2, *s3]),
-                addresses,
-            },
-            payload,
-        ))
+        let header = Self {
+            flags,
+            ttl,
+            sequence: u32::from_le_bytes([s0, s1, s2, s3]),
+            addresses,
+        };
+        let payload = bytes
+            .suffix(header.header_len())
+            .map_err(|_| Error::TruncatedMeshControl)?;
+        Ok((header, payload))
     }
 
     #[must_use = "the mesh header length determines the payload position"]
@@ -224,7 +212,7 @@ pub struct Subframe<'a> {
     pub mesh: Option<MeshControl>,
     /// Original MSDU payload, with per-subframe header, mesh control and
     /// padding removed; LLC/SNAP remains until final Ethernet delivery.
-    pub payload: &'a [u8],
+    pub payload: Span<'a>,
 }
 
 impl<'a> Subframe<'a> {
@@ -243,7 +231,7 @@ impl<'a> Subframe<'a> {
 /// A completely length-validated, injection-checked aggregate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Aggregate<'a> {
-    bytes: &'a [u8],
+    bytes: Span<'a>,
     layout: Layout,
     count: usize,
 }
@@ -259,28 +247,29 @@ const fn mesh_control_len(flags: u8) -> Result<usize, Error> {
 
 // Detect the single-MSDU reinterpretation before parsing the first aggregate
 // header. Mesh frames place the SNAP marker after their variable control field.
-fn reject_injection(bytes: &[u8], layout: Layout) -> Result<(), Error> {
+fn reject_injection(bytes: Span<'_>, layout: Layout) -> Result<(), Error> {
     let offset = match layout {
         Layout::Plain => 0,
         Layout::Mesh(_) => {
-            let flags = *bytes.first().ok_or(Error::EmptyAggregate)?;
+            let [flags] = bytes.read(0).map_err(|_| Error::EmptyAggregate)?;
             // Linux's injection test treats the reserved AE value like AE=0.
             // Actual mesh control decoding below rejects that reserved mode.
             mesh_control_len(flags).unwrap_or(6)
         }
     };
-    if bytes.get(offset..offset + 6) == Some(RFC1042.as_slice()) {
+    if bytes.read::<6>(offset) == Ok(RFC1042) {
         Err(Error::AggregationInjection)
     } else {
         Ok(())
     }
 }
 
-fn parse_one(bytes: &[u8], layout: Layout) -> Result<(Subframe<'_>, &[u8]), Error> {
-    let (header, remainder) = bytes
-        .split_first_chunk::<14>()
-        .ok_or(Error::TruncatedSubframeHeader)?;
-    let [d0, d1, d2, d3, d4, d5, s0, s1, s2, s3, s4, s5, hi, lo] = *header;
+fn parse_one(bytes: Span<'_>, layout: Layout) -> Result<(Subframe<'_>, Span<'_>), Error> {
+    let [d0, d1, d2, d3, d4, d5, s0, s1, s2, s3, s4, s5, hi, lo] =
+        bytes.read(0).map_err(|_| Error::TruncatedSubframeHeader)?;
+    let remainder = bytes
+        .suffix(14)
+        .map_err(|_| Error::TruncatedSubframeHeader)?;
     let raw = match layout {
         Layout::Mesh(MeshLength::ExcludedLittleEndian) => u16::from_le_bytes([hi, lo]),
         _ => u16::from_be_bytes([hi, lo]),
@@ -290,11 +279,15 @@ fn parse_one(bytes: &[u8], layout: Layout) -> Result<(Subframe<'_>, &[u8]), Erro
         layout,
         Layout::Mesh(MeshLength::ExcludedBigEndian | MeshLength::ExcludedLittleEndian)
     ) {
-        length += mesh_control_len(*remainder.first().ok_or(Error::TruncatedMeshControl)?)?;
+        let [flags] = remainder.read(0).map_err(|_| Error::TruncatedMeshControl)?;
+        length += mesh_control_len(flags)?;
     }
-    let (msdu, tail) = remainder
-        .split_at_checked(length)
-        .ok_or(Error::TruncatedSubframe)?;
+    let msdu = remainder
+        .range(0, length)
+        .map_err(|_| Error::TruncatedSubframe)?;
+    let tail = remainder
+        .suffix(length)
+        .map_err(|_| Error::TruncatedSubframe)?;
     let (mesh, payload) = if matches!(layout, Layout::Mesh(_)) {
         let (mesh, payload) = MeshControl::parse(msdu)?;
         (Some(mesh), payload)
@@ -305,9 +298,9 @@ fn parse_one(bytes: &[u8], layout: Layout) -> Result<(Subframe<'_>, &[u8]), Erro
     // The final subframe needs no padding. Accept up to its alignment padding
     // as Linux does, but never interpret those trailing octets as payload.
     let next = if tail.len() <= padding {
-        &[][..]
+        Span::linear(&[])
     } else {
-        &tail[padding..]
+        tail.suffix(padding).map_err(|_| Error::TruncatedSubframe)?
     };
     Ok((
         Subframe {
@@ -326,7 +319,7 @@ impl<'a> Aggregate<'a> {
     /// # Errors
     /// Rejects empty aggregates, aggregation injection, malformed lengths and
     /// mesh control fields, including faults in the final subframe.
-    pub fn parse(bytes: &'a [u8], layout: Layout) -> Result<Self, Error> {
+    pub fn parse(bytes: Span<'a>, layout: Layout) -> Result<Self, Error> {
         if bytes.is_empty() {
             return Err(Error::EmptyAggregate);
         }
@@ -350,7 +343,7 @@ impl<'a> Aggregate<'a> {
     /// # Errors
     /// Rejects injection and aggregates for which no unique layout validates.
     /// Do not guess on ambiguous data; use the established peer convention.
-    pub fn detect_mesh(bytes: &'a [u8]) -> Result<Self, Error> {
+    pub fn detect_mesh(bytes: Span<'a>) -> Result<Self, Error> {
         if bytes.is_empty() {
             return Err(Error::EmptyAggregate);
         }
@@ -399,7 +392,7 @@ impl<'a> Aggregate<'a> {
 /// Iteration over an immutable, previously validated aggregate.
 #[derive(Clone, Debug)]
 pub struct Subframes<'a> {
-    remaining: &'a [u8],
+    remaining: Span<'a>,
     layout: Layout,
     count: usize,
 }

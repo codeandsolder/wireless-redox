@@ -17,6 +17,7 @@
 use wireless_ieee80211::{
     frame::{Addresses, Frame, FrameType},
     msdu::{Aggregate, Error as WireError, Layout, MeshControl, MeshLength, Subframe},
+    scatter::Span,
 };
 
 /// Logical receive interface roles, independent of nl80211's numeric ABI.
@@ -75,7 +76,7 @@ impl From<WireError> for Error {
 pub struct Data<'a> {
     role: Role,
     addresses: Addresses,
-    body: &'a [u8],
+    body: Span<'a>,
     four_address: bool,
     aggregate: bool,
 }
@@ -128,7 +129,9 @@ impl<'a> Data<'a> {
     ) -> Result<Self, Error> {
         let addresses = check_header(frame, role, local_address)?;
         let control = frame.control();
-        let body = frame.body().get(data_offset..).ok_or(Error::Truncated)?;
+        let body = Span::linear(frame.body())
+            .suffix(data_offset)
+            .map_err(|_| Error::Truncated)?;
         Ok(Self {
             role,
             addresses,
