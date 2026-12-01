@@ -6,7 +6,7 @@ use std::rc::Rc;
 use wireless_ath12k::{
     reo::{
         self, Allocation, AllocationId, CommandHeader, CommandRing, Kind, Operation, Outcome, Peer,
-        Pending, Queue, State, Ticket, Tid,
+        Pending, Queue, Replay, State, Ticket, Tid,
     },
     reo_wire::{self, Command, Error},
     srng::{self, Geometry, RemoteIo, Slot, Source, SourceIo},
@@ -37,7 +37,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
             [(281 << 1) | (40 << 10), 0, 1, 0x1234_5680, 0x1ab, 0, 0],
         ),
         (
-            Command::Retire(Operation::Delete { address }),
+            Command::Queue(Operation::Delete { address }),
             true,
             [
                 (339 << 1) | (36 << 10),
@@ -50,7 +50,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
             ],
         ),
         (
-            Command::Retire(Operation::Flush {
+            Command::Queue(Operation::Flush {
                 address,
                 offset: 128,
                 forward_all: false,
@@ -60,7 +60,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
             [(283 << 1) | (36 << 10), 0, 0x10001, 0x1234_5680, 0xab, 0, 0],
         ),
         (
-            Command::Retire(Operation::Flush {
+            Command::Queue(Operation::Flush {
                 address,
                 offset: 0,
                 forward_all: true,
@@ -91,7 +91,7 @@ fn exact_wave7_command_descriptors() -> Result<(), Error> {
         assert_eq!(&words[7..], &[0; 5]);
     }
     assert_eq!(
-        Command::Retire(Operation::Delete { address }).encode(header(1, false)?),
+        Command::Queue(Operation::Delete { address }).encode(header(1, false)?),
         Err(Error::StatusRequired)
     );
     for address in [0, 127, (1 << 40), u64::MAX] {
@@ -299,5 +299,52 @@ fn actual_retirement_commands_and_status_ring_correlate() -> Result<(), TestErro
         [(0, 0x10000), (1, 0x10080), (2, 0x10080), (0, 0x10000)]
     );
     assert_eq!(state.entries[3].1[17], 1); // forward all, no 1K bitmap
+    Ok(())
+}
+
+#[test]
+fn replay_configuration_holds_queue_until_correlated_completion() -> Result<(), TestError> {
+    let serial = NonZeroU64::MIN;
+    let boot = BootIdentity {
+        device: serial,
+        generation: serial,
+    };
+    let allocation = Allocation::new(
+        AllocationId { boot, serial },
+        0x10000,
+        128,
+        Peer::Link(2),
+        Tid::NON_QOS,
+    )?;
+    let mut queue = Queue::new(allocation, 77);
+    let backend = Backend::default();
+    let mut pending: [Option<Pending<Ticket>>; 3] = core::array::from_fn(|_| None);
+    let source = Source::new(Geometry::new(3, 48)?, backend.clone());
+    let mut ring = CommandRing::new(boot, source, &mut pending)?;
+    ring.stage_replay(&mut queue, Replay::Enable48, 0, Backend::write)
+        .map_err(|_| TestError::Stage)?;
+    assert!(matches!(queue.state(), State::InFlight { .. }));
+    assert!(queue.detach(0, |_| Ok::<_, reo::Error>(())).is_err());
+    let success = reo_wire::decode_status(&make_status(1, Kind::UpdateQueue, 0, 0))?;
+    assert!(ring.complete(boot, success).is_err());
+    assert_eq!(ring.publish(), 1);
+    backend.consume_published();
+    assert_eq!(ring.refresh()?, 1);
+    queue.apply_completion(&ring.complete(boot, success)?, 0)?;
+    assert_eq!(queue.state(), State::Live);
+    ring.stage_replay(&mut queue, Replay::Disable, 0, Backend::write)
+        .map_err(|_| TestError::Stage)?;
+    assert_eq!(ring.publish(), 1);
+    let failed = reo_wire::decode_status(&make_status(2, Kind::UpdateQueue, 1, 0))?;
+    queue.apply_completion(&ring.complete(boot, failed)?, 0)?;
+    assert_eq!(queue.state(), State::ReplayFaulted);
+    assert!(
+        ring.stage_replay(&mut queue, Replay::Enable48, 0, Backend::write)
+            .is_err()
+    );
+    queue
+        .detach(0, |_| Ok::<_, reo::Error>(()))
+        .map_err(|_| TestError::Stage)?;
+    assert!(matches!(queue.state(), State::DeletePending { .. }));
     Ok(())
 }

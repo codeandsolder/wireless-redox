@@ -490,9 +490,23 @@ impl Reference {
     }
 }
 
-/// The operation emitted by the retirement state machine.
+/// Replay configuration for the 48-bit data-cipher PN domain.
+///
+/// Both variants reset hardware PN/sequence validity as part of a quiesced
+/// key transition. The host key's authenticated floor is retained separately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Replay {
+    Enable48,
+    Disable,
+}
+
+/// An allocation-bound queue operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
+    ConfigureReplay {
+        address: u64,
+        replay: Replay,
+    },
     Delete {
         address: u64,
     },
@@ -508,7 +522,7 @@ impl Operation {
     #[must_use = "select the matching REO command and status"]
     pub const fn kind(self) -> Kind {
         match self {
-            Self::Delete { .. } => Kind::UpdateQueue,
+            Self::Delete { .. } | Self::ConfigureReplay { .. } => Kind::UpdateQueue,
             Self::Flush { .. } => Kind::FlushCache,
         }
     }
@@ -538,6 +552,7 @@ impl Ticket {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     Live,
+    ReplayFaulted,
     DeletePending { not_before_ms: u64 },
     FlushPending { offset: u32, not_before_ms: u64 },
     InFlight { ticket: Ticket, since_ms: u64 },
@@ -597,7 +612,7 @@ impl<T> Queue<T> {
         now_ms: u64,
         unlink: impl FnOnce(Allocation) -> Result<(), E>,
     ) -> Result<(), QueueStageError<E>> {
-        if self.state != State::Live {
+        if !matches!(self.state, State::Live | State::ReplayFaulted) {
             return Err(QueueStageError::State(Error::WrongState));
         }
         unlink(self.allocation).map_err(QueueStageError::Submit)?;
@@ -636,6 +651,40 @@ impl<T> Queue<T> {
             },
             _ => return Ok(false),
         };
+        self.stage_operation(operation, now_ms, submit)?;
+        Ok(true)
+    }
+
+    /// Stage a key-transition PN reset, keeping the allocation inaccessible
+    /// until the exact update status arrives. The adapter must already have
+    /// stopped traffic and synchronized the old key and reorder domain.
+    /// # Errors
+    /// Rejects non-live queues, exhausted attempt IDs or failed submission.
+    pub fn stage_replay<E>(
+        &mut self,
+        replay: Replay,
+        now_ms: u64,
+        submit: impl FnOnce(Ticket) -> Result<(), E>,
+    ) -> Result<(), QueueStageError<E>> {
+        if self.state != State::Live {
+            return Err(QueueStageError::State(Error::WrongState));
+        }
+        self.stage_operation(
+            Operation::ConfigureReplay {
+                address: self.allocation.address,
+                replay,
+            },
+            now_ms,
+            submit,
+        )
+    }
+
+    fn stage_operation<E>(
+        &mut self,
+        operation: Operation,
+        now_ms: u64,
+        submit: impl FnOnce(Ticket) -> Result<(), E>,
+    ) -> Result<(), QueueStageError<E>> {
         let attempt = self
             .attempt
             .checked_add(1)
@@ -648,19 +697,22 @@ impl<T> Queue<T> {
         };
         self.attempt = attempt.get();
         if let Err(error) = submit(ticket) {
-            self.retry(operation, now_ms);
+            if !matches!(operation, Operation::ConfigureReplay { .. }) {
+                self.retry(operation, now_ms);
+            }
             return Err(QueueStageError::Submit(error));
         }
         self.state = State::InFlight {
             ticket,
             since_ms: now_ms,
         };
-        Ok(true)
+        Ok(())
     }
 
     const fn retry(&mut self, operation: Operation, now_ms: u64) {
         let not_before_ms = now_ms.saturating_add(RETRY_MS);
         self.state = match operation {
+            Operation::ConfigureReplay { .. } => State::ReplayFaulted,
             Operation::Delete { .. } => State::DeletePending { not_before_ms },
             Operation::Flush { offset, .. } => State::FlushPending {
                 offset,
@@ -669,7 +721,9 @@ impl<T> Queue<T> {
         };
     }
 
-    /// Apply a correlated command completion. Only successful deletion
+    /// Apply a correlated command completion. Successful PN configuration
+    /// reopens the queue; a failed configuration faults it for retirement.
+    /// Only successful deletion
     /// followed by successful invalidation of every line (base last)
     /// makes the owner reclaimable. A timeout alone does not call this.
     ///
@@ -691,6 +745,7 @@ impl<T> Queue<T> {
             return Ok(());
         }
         self.state = match ticket.operation {
+            Operation::ConfigureReplay { .. } => State::Live,
             Operation::Delete { .. } => State::FlushPending {
                 offset: self.allocation.highest_line(),
                 not_before_ms: now_ms.saturating_add(DELETE_SETTLE_MS),
@@ -763,7 +818,33 @@ impl<B: SourceIo> CommandRing<'_, B, Ticket> {
             return Err(QueueStageError::State(Error::WrongBoot));
         }
         queue.stage(now_ns / 1_000_000, |ticket| {
-            let command = crate::reo_wire::Command::Retire(ticket.operation);
+            let command = crate::reo_wire::Command::Queue(ticket.operation);
+            self.stage(command.kind(), Some(ticket), now_ns, |io, slot, header| {
+                let entry = command.encode(header).map_err(DescriptorError::Wire)?;
+                write(io, slot, &entry).map_err(DescriptorError::Write)
+            })
+            .map(|_| ())
+        })
+    }
+
+    /// Stage an acknowledged PN configuration for the same live allocation.
+    /// # Errors
+    /// Rejects wrong boot, busy queue, unavailable command slot or failed write.
+    pub fn stage_replay<T, E>(
+        &mut self,
+        queue: &mut Queue<T>,
+        replay: Replay,
+        now_ns: u64,
+        write: impl FnOnce(&mut B, Slot, &[u8; crate::reo_wire::COMMAND_BYTES]) -> Result<(), E>,
+    ) -> Result<(), QueueSubmitError<E>> {
+        if self.source.geometry().stride_words() != 12 {
+            return Err(QueueStageError::State(Error::InvalidTable));
+        }
+        if queue.allocation.id.boot != self.boot {
+            return Err(QueueStageError::State(Error::WrongBoot));
+        }
+        queue.stage_replay(replay, now_ns / 1_000_000, |ticket| {
+            let command = crate::reo_wire::Command::Queue(ticket.operation);
             self.stage(command.kind(), Some(ticket), now_ns, |io, slot, header| {
                 let entry = command.encode(header).map_err(DescriptorError::Wire)?;
                 write(io, slot, &entry).map_err(DescriptorError::Write)

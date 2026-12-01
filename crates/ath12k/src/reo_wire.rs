@@ -7,7 +7,7 @@
 //! IPQ5332 and QCN6432 on Wave 7 both use the 64-bit TLV header.
 //! A 32-bit-header chip must have its own explicit layout, not a fallback.
 
-use crate::reo::{self, CommandHeader, Kind, Operation, Status};
+use crate::reo::{self, CommandHeader, Kind, Operation, Replay, Status};
 
 /// Command ring stride: eight-byte TLV header plus 40-byte largest body.
 pub const COMMAND_BYTES: usize = 48;
@@ -28,13 +28,11 @@ impl From<reo::Error> for Error {
     }
 }
 
-/// The operations needed by the native retirement path and queue stats.
-/// Full queue configuration will be represented by its own typed fields,
-/// rather than exposing the original C command flag union.
+/// Typed queue operations and statistics, without the original flag union.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
     QueueStats { address: u64, clear: bool },
-    Retire(Operation),
+    Queue(Operation),
 }
 
 impl Command {
@@ -42,15 +40,15 @@ impl Command {
     pub const fn kind(self) -> Kind {
         match self {
             Self::QueueStats { .. } => Kind::QueueStats,
-            Self::Retire(operation) => operation.kind(),
+            Self::Queue(operation) => operation.kind(),
         }
     }
 
     /// Encode a complete fixed-stride command ring entry.
     ///
     /// # Errors
-    /// Requires a valid 40-bit, 128-byte-aligned queue address. Retirement
-    /// commands must request a status. Unused descriptor bytes are zeroed.
+    /// Requires a valid 40-bit, 128-byte-aligned queue address. Queue operations
+    /// must request a status. Unused descriptor bytes are zeroed.
     pub fn encode(self, header: CommandHeader) -> Result<[u8; COMMAND_BYTES], Error> {
         let (tag, body_bytes, address, flags, info1, info2) = match self {
             Self::QueueStats { address, clear } => (
@@ -61,11 +59,24 @@ impl Command {
                 0_u32,
                 0_u32,
             ),
-            Self::Retire(operation) => {
+            Self::Queue(operation) => {
                 if !header.status_required {
                     return Err(Error::StatusRequired);
                 }
                 match operation {
+                    Operation::ConfigureReplay { address, replay } => {
+                        let enable = u32::from(replay == Replay::Enable48);
+                        // PN check, PN size, sequence valid, PN valid and PN.
+                        // Reset PN and sequence validity; 48-bit PN size is 1.
+                        (
+                            339,
+                            36,
+                            address,
+                            (1 << 19) | (1 << 23) | (1 << 25) | (1 << 29) | (1 << 30),
+                            enable << 27,
+                            1 | (enable << 10),
+                        )
+                    }
                     // Preserve the driver's valid-bit update workaround
                     // and the encoder's minimum BA window field (2-1).
                     Operation::Delete { address } => (339, 36, address, 1 << 9, 1 << 16, 1),

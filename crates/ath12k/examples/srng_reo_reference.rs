@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::io::{self, Write};
 use std::rc::Rc;
 use wireless_ath12k::{
-    reo::{CommandHeader, Operation},
+    reo::{CommandHeader, Operation, Replay},
     reo_wire::Command,
     srng::{Destination, DestinationIo, Geometry, RemoteIo, Source, SourceIo},
 };
@@ -121,7 +121,7 @@ fn command_trace(out: &mut impl Write) -> io::Result<()> {
         let number = NonZeroU16::new(number).ok_or_else(|| error("command number"))?;
         for high in 0..=255_u64 {
             let address = (high << 32) | u64::from(0x1234_0000 | (u32::from(number.get()) << 7));
-            for test in 0..8 {
+            for test in 0..10 {
                 let (command, status_required) = match test {
                     0..=3 => (
                         Command::QueueStats {
@@ -130,13 +130,24 @@ fn command_trace(out: &mut impl Write) -> io::Result<()> {
                         },
                         test & 1 != 0,
                     ),
-                    4 => (Command::Retire(Operation::Delete { address }), true),
-                    _ => (
-                        Command::Retire(Operation::Flush {
+                    4 => (Command::Queue(Operation::Delete { address }), true),
+                    5..=7 => (
+                        Command::Queue(Operation::Flush {
                             address,
                             offset: if test == 5 { 128 } else { 0 },
                             forward_all: test >= 6,
                             bitmap_1k: test == 7,
+                        }),
+                        true,
+                    ),
+                    _ => (
+                        Command::Queue(Operation::ConfigureReplay {
+                            address,
+                            replay: if test == 8 {
+                                Replay::Enable48
+                            } else {
+                                Replay::Disable
+                            },
                         }),
                         true,
                     ),
