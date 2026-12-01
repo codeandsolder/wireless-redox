@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Native wireless MAC state and packet ownership, independent of Linux ABI.
+//!
+//! The caller provides packet owners, storage, time and synchronization.
+#![no_std]
+
+pub mod reorder;
