@@ -94,6 +94,93 @@ impl Drop for Resource<'_> {
     }
 }
 
+fn ordinary_packet_uses_same_pool<E: Debug>(
+    pool: &mut Pool<'_, Owner<u32, E>>,
+    ring: &mut Source<Backend>,
+    backend: &Backend,
+    directory: &Directory<'_>,
+    epoch: BootIdentity,
+) -> Result<(), String> {
+    // Ordinary TX uses the very same cookie pool while the aggregate is live.
+    let mut ordinary = [Submission::new(Owner::Packet(77), command(7)?)];
+    assert_eq!(
+        check(
+            pool.submit_batch(&mut ring, &mut ordinary, Backend::write, |batch| backend
+                .account(batch))
+        )?,
+        1
+    );
+    let ordinary_id = ordinary[0]
+        .identity()
+        .ok_or_else(|| "missing ordinary cookie".to_owned())?;
+    let mut ordinary_status = [0; 32];
+    ordinary_status[4..8].copy_from_slice(&(ordinary_id.cookie.raw() << 12).to_le_bytes());
+    let terminal = check(directory.terminal(epoch, check(Completion::parse(&ordinary_status))?))?
+        .ok_or_else(|| "nonterminal".to_owned())?;
+    assert!(matches!(
+        check(pool.claim(terminal, |_| true))?.owner,
+        Owner::Packet(77)
+    ));
+    Ok(())
+}
+
+fn complete_out_of_order(
+    aggregate: &mut Aggregate<Resource<'_>>,
+    pool: &mut Pool<'_, Owner<u32, Resource<'_>>>,
+    entries: &[Submission<Owner<u32, Resource<'_>>>],
+    directory: &Directory<'_>,
+    epoch: BootIdentity,
+    drops: &RefCell<Vec<u32>>,
+) -> Result<(), String> {
+    let mut other = Aggregate::new(identity(2)?, nz16(1)?, ());
+    for (completed, index) in [2, 0, 3, 1].into_iter().enumerate() {
+        let id = entries[index]
+            .identity()
+            .ok_or_else(|| "missing identity".to_owned())?;
+        let mut bytes = [0; 32];
+        bytes[4..8].copy_from_slice(&(id.cookie.raw() << 12).to_le_bytes());
+        if index == 0 {
+            bytes[8..12].copy_from_slice(&(1u32 << 13).to_le_bytes());
+        }
+        let terminal = check(directory.terminal(epoch, check(Completion::parse(&bytes))?))?
+            .ok_or_else(|| "nonterminal".to_owned())?;
+        let retirement = check(pool.claim(terminal, |_| true))?;
+        let tx_owner::Retirement {
+            identity,
+            terminal,
+            owner,
+        } = retirement;
+        let Owner::Segment(segment) = owner else {
+            return Err("unexpected ordinary packet".to_owned());
+        };
+        let retirement = tx_owner::Retirement {
+            identity,
+            terminal,
+            owner: segment,
+        };
+        let rejected = other
+            .complete(retirement, drop)
+            .err()
+            .ok_or_else(|| "wrong aggregate accepted".to_owned())?;
+        assert_eq!(rejected.reason, Error::WrongAggregate);
+        let done = check(aggregate.complete(rejected.owner, drop))?;
+        assert_eq!(
+            aggregate.remaining(),
+            Some(u16::try_from(3 - completed).map_err(|error| format!("{error:?}"))?)
+        );
+        if completed < 3 {
+            assert!(done.is_none());
+            assert!(!drops.borrow().contains(&99));
+        } else {
+            let done = done.ok_or_else(|| "shared owner missing".to_owned())?;
+            assert!(!done.acknowledged);
+            assert_eq!(done.owner.id, 99);
+            drop(done);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn shared_resources_retire_after_last_out_of_order_terminal() -> Result<(), String> {
     let epoch = boot()?;
@@ -162,73 +249,16 @@ fn shared_resources_retire_after_last_out_of_order_terminal() -> Result<(), Stri
     assert_eq!(aggregate.remaining(), Some(4));
     assert_eq!(backend.accounting.get(), 1);
     assert_eq!(*backend.doorbells.borrow(), [32]);
-    // Ordinary TX uses the very same cookie pool while the aggregate is live.
-    let mut ordinary = [Submission::new(Owner::Packet(77), command(7)?)];
-    assert_eq!(
-        check(
-            pool.submit_batch(&mut ring, &mut ordinary, Backend::write, |batch| backend
-                .account(batch))
-        )?,
-        1
-    );
-    let ordinary_id = ordinary[0]
-        .identity()
-        .ok_or_else(|| "missing ordinary cookie".to_owned())?;
-    let mut ordinary_status = [0; 32];
-    ordinary_status[4..8].copy_from_slice(&(ordinary_id.cookie.raw() << 12).to_le_bytes());
-    let terminal = check(directory.terminal(epoch, check(Completion::parse(&ordinary_status))?))?
-        .ok_or_else(|| "nonterminal".to_owned())?;
-    assert!(matches!(
-        check(pool.claim(terminal, |_| true))?.owner,
-        Owner::Packet(77)
-    ));
+    ordinary_packet_uses_same_pool(&mut pool, &mut ring, &backend, &directory, epoch)?;
     assert_eq!(aggregate.remaining(), Some(4));
-    let mut other = Aggregate::new(identity(2)?, nz16(1)?, ());
-    for (completed, index) in [2, 0, 3, 1].into_iter().enumerate() {
-        let id = entries[index]
-            .identity()
-            .ok_or_else(|| "missing identity".to_owned())?;
-        let mut bytes = [0; 32];
-        bytes[4..8].copy_from_slice(&(id.cookie.raw() << 12).to_le_bytes());
-        if index == 0 {
-            bytes[8..12].copy_from_slice(&(1u32 << 13).to_le_bytes());
-        }
-        let terminal = check(directory.terminal(epoch, check(Completion::parse(&bytes))?))?
-            .ok_or_else(|| "nonterminal".to_owned())?;
-        let retirement = check(pool.claim(terminal, |_| true))?;
-        let tx_owner::Retirement {
-            identity,
-            terminal,
-            owner,
-        } = retirement;
-        let Owner::Segment(segment) = owner else {
-            return Err("unexpected ordinary packet".to_owned());
-        };
-        let retirement = tx_owner::Retirement {
-            identity,
-            terminal,
-            owner: segment,
-        };
-        let rejected = other
-            .complete(retirement, drop)
-            .err()
-            .ok_or_else(|| "wrong aggregate accepted".to_owned())?;
-        assert_eq!(rejected.reason, Error::WrongAggregate);
-        let done = check(aggregate.complete(rejected.owner, drop))?;
-        assert_eq!(
-            aggregate.remaining(),
-            Some(u16::try_from(3 - completed).map_err(|error| format!("{error:?}"))?)
-        );
-        if completed < 3 {
-            assert!(done.is_none());
-            assert!(!drops.borrow().contains(&99));
-        } else {
-            let done = done.ok_or_else(|| "shared owner missing".to_owned())?;
-            assert!(!done.acknowledged);
-            assert_eq!(done.owner.id, 99);
-            drop(done);
-        }
-    }
+    complete_out_of_order(
+        &mut aggregate,
+        &mut pool,
+        &entries,
+        &directory,
+        epoch,
+        &drops,
+    )?;
     assert_eq!(*drops.borrow(), [2, 0, 3, 1, 99]);
     assert_eq!(pool.free(), 512);
     Ok(())
