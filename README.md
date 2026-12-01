@@ -21,7 +21,7 @@ ownership, WMI TLV framing and service capability maps; HTT version negotiation,
 checked ring setup and peer mapping events; native SRNG cursor ownership,
 REO pending status slots and allocation retirement with actual REO descriptors;
 WBM terminal completion decoding, checked cookie conversion and batched TX owner
-transfer.
+transfer; checked TCL, scatter/gather and TSO descriptor construction.
 No production driver or kernel integration yet.
 
 See [architecture](docs/architecture.md) and [reference](docs/reference.md).
