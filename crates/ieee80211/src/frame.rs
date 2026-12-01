@@ -53,18 +53,18 @@ impl FrameControl {
     }
 
     #[must_use = "the returned protocol value is not otherwise applied"]
-    pub const fn to_ds(self) -> bool {
+    pub const fn is_to_ds(self) -> bool {
         self.0 & 0x0100 != 0
     }
 
     #[must_use = "the returned protocol value is not otherwise applied"]
-    pub const fn from_ds(self) -> bool {
+    pub const fn is_from_ds(self) -> bool {
         self.0 & 0x0200 != 0
     }
 
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn four_address(self) -> bool {
-        self.to_ds() && self.from_ds()
+        self.is_to_ds() && self.is_from_ds()
     }
 
     #[must_use = "the returned protocol value is not otherwise applied"]
@@ -194,7 +194,7 @@ impl<'a> Frame<'a> {
         let third = self.address_at(16)?;
         let (destination, source, bssid) = match self.control.frame_type() {
             FrameType::Management => (receiver, transmitter, Some(third)),
-            FrameType::Data => match (self.control.to_ds(), self.control.from_ds()) {
+            FrameType::Data => match (self.control.is_to_ds(), self.control.is_from_ds()) {
                 (false, false) => (receiver, transmitter, Some(third)),
                 (true, false) => (third, transmitter, Some(receiver)),
                 (false, true) => (receiver, third, Some(transmitter)),
