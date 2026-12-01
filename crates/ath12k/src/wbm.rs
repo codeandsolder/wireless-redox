@@ -467,3 +467,56 @@ impl Terminal {
         self.completion
     }
 }
+
+/// Ring-local diagnostics. The caller serializes the completion poll; no
+/// per-packet atomic operation is needed to maintain these counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Statistics {
+    pub sources: [u64; 5],
+    pub tqm_reasons: [u64; 15],
+    pub firmware_statuses: [u64; 7],
+    pub invalid_sources: u64,
+    pub invalid_tqm_reasons: u64,
+    pub unexpected_sources: u64,
+    pub unknown_firmware_statuses: u64,
+    pub internal_errors: u64,
+    pub terminal: u64,
+}
+
+impl Statistics {
+    /// Count a hardware entry exactly once before owner lookup.
+    pub const fn observe(&mut self, completion: Completion) {
+        let source = (completion.words[2] & 7) as usize;
+        let reason = completion.reason() as usize;
+        if source < self.sources.len() {
+            self.sources[source] = self.sources[source].wrapping_add(1);
+            match completion.source() {
+                Source::Tqm => {
+                    if reason < self.tqm_reasons.len() {
+                        self.tqm_reasons[reason] = self.tqm_reasons[reason].wrapping_add(1);
+                    } else {
+                        self.invalid_tqm_reasons = self.invalid_tqm_reasons.wrapping_add(1);
+                    }
+                }
+                Source::Firmware => {
+                    if reason < self.firmware_statuses.len() {
+                        self.firmware_statuses[reason] =
+                            self.firmware_statuses[reason].wrapping_add(1);
+                    } else {
+                        self.unknown_firmware_statuses =
+                            self.unknown_firmware_statuses.wrapping_add(1);
+                    }
+                }
+                _ => self.unexpected_sources = self.unexpected_sources.wrapping_add(1),
+            }
+        } else {
+            self.invalid_sources = self.invalid_sources.wrapping_add(1);
+        }
+        if completion.internal_error() {
+            self.internal_errors = self.internal_errors.wrapping_add(1);
+        }
+        if completion.release().is_some() {
+            self.terminal = self.terminal.wrapping_add(1);
+        }
+    }
+}
