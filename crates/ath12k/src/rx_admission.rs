@@ -121,8 +121,7 @@ pub struct Route {
     origin: Origin,
     peer: PeerMetadata,
     tid: Option<u8>,
-    first: bool,
-    last: bool,
+    boundaries: Option<(bool, bool)>,
 }
 
 impl Route {
@@ -157,19 +156,13 @@ impl Route {
                 if a.source_link() == hardware
                     && b.source_link() == hardware
                     && a.reason() == PushReason::Routing
-                    && b.reason() == PushReason::Routing =>
-            {
-                ()
-            }
+                    && b.reason() == PushReason::Routing => {}
             (Event::Wbm(a), Event::Wbm(b))
                 if a.source() == b.source()
                     && matches!(a.reason(),PushReason::Error(code) if a.source().known_code(code))
                     && matches!(b.reason(),PushReason::Error(code) if b.source().known_code(code))
                     && !a.internal_error()
-                    && !b.internal_error() =>
-            {
-                ()
-            }
+                    && !b.internal_error() => {}
             _ => return Err(Error::InvalidRoute),
         }
         if first.msdu().drop_requested()
@@ -182,8 +175,8 @@ impl Route {
             origin,
             peer: version.decode(first.mpdu().metadata()),
             tid: first.mpdu().tid(),
-            first: first.msdu().first(),
-            last: last.msdu().last(),
+            boundaries: (!first.msdu().continuation())
+                .then_some((first.msdu().first(), last.msdu().last())),
         })
     }
 }
@@ -202,12 +195,12 @@ pub struct Binding {
 
 impl Binding {
     #[must_use = "route deferred data to the resolved station and link"]
-    pub const fn peer(self) -> Resolved {
+    pub const fn peer(&self) -> Resolved {
         self.peer
     }
 }
 
-fn scope(peer: Resolved, receiver: [u8; 6]) -> Scope {
+const fn scope(peer: Resolved, receiver: [u8; 6]) -> Scope {
     if receiver[0] & 1 == 0 {
         Scope::Pairwise {
             peer: peer.station.generation(),
@@ -237,8 +230,8 @@ fn protected<K>(
     if algorithm != key.algorithm() {
         return Err(Error::InvalidProtection);
     }
-    let [a, b, c, d, e, f, ..] = metadata.mpdu.packet_number;
-    let number = PacketNumber::new(u64::from_le_bytes([a, b, c, d, e, f, 0, 0]))
+    let [pn0, pn1, pn2, pn3, pn4, pn5, ..] = metadata.mpdu.packet_number;
+    let number = PacketNumber::new(u64::from_le_bytes([pn0, pn1, pn2, pn3, pn4, pn5, 0, 0]))
         .ok_or(Error::InvalidProtection)?;
     Ok(Security::Protected { key, number })
 }
@@ -279,8 +272,9 @@ pub fn capture<K>(
     if route
         .tid
         .is_some_and(|tid| frame.tid().is_none_or(|value| value.get() != tid))
-        || route.first != metadata.msdu.first()
-        || route.last != metadata.msdu.last()
+        || route
+            .boundaries
+            .is_some_and(|bounds| bounds != (metadata.msdu.first(), metadata.msdu.last()))
     {
         return Err(Error::InvalidRoute);
     }
@@ -314,7 +308,7 @@ pub struct Part<'a> {
 /// profile actually verified the entire TKIP MSDU. Otherwise the adapter
 /// verifies the retained MIC using the current key material.
 pub trait MichaelVerifier<K> {
-    fn verify_stripped(&mut self, part: Part<'_>, key: &K) -> bool;
+    fn verify_stripped(&mut self, part: &Part<'_>, key: &K) -> bool;
 }
 
 /// Verify a retained raw TKIP Michael MIC across arbitrary DMA fragments.
@@ -322,7 +316,7 @@ pub trait MichaelVerifier<K> {
 ///
 /// # Errors
 /// Requires a TKIP layout with retained MIC, valid extent and matching MIC.
-pub fn verify_retained_michael(part: Part<'_>, key: &[u8]) -> Result<(), Error> {
+pub fn verify_retained_michael(part: &Part<'_>, key: &[u8]) -> Result<(), Error> {
     if part.binding.cipher != Cipher::TkipMichael
         || part.metadata.msdu.decap() != 0
         || key.len() != 32
@@ -363,7 +357,7 @@ pub fn verify_retained_michael(part: Part<'_>, key: &[u8]) -> Result<(), Error> 
     Ok(())
 }
 
-fn same_mpdu(first: Binding, other: Binding) -> bool {
+fn same_mpdu(first: &Binding, other: &Binding) -> bool {
     let control =
         wireless_ieee80211::frame::FrameControl::from_wire(first.mpdu.frame_control.to_le_bytes());
     first.peer == other.peer
@@ -379,7 +373,7 @@ fn same_mpdu(first: Binding, other: Binding) -> bool {
         && (!control.four_address() || first.mpdu.addresses[3] == other.mpdu.addresses[3])
 }
 
-fn verify_raw(part: Part<'_>) -> Result<(), Error> {
+fn verify_raw(part: &Part<'_>) -> Result<(), Error> {
     if part.metadata.msdu.decap() != 0 {
         return Ok(());
     }
@@ -406,8 +400,8 @@ fn verify_raw(part: Part<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn normalize_part(part: Part<'_>, policy: Policy) -> Result<Received<'_>, Error> {
-    let binding = part.binding;
+fn normalize_part<'a>(part: &Part<'a>, policy: Policy) -> Result<Received<'a>, Error> {
+    let binding = &part.binding;
     verify_raw(part)?;
     let authorized = if binding.cipher == Cipher::Open {
         match policy.cleartext {
@@ -472,8 +466,8 @@ fn admit_inner<'a, K: AsRef<[u8]>>(
     michael: &mut impl MichaelVerifier<K>,
     output: &mut [Option<Received<'a>>],
 ) -> Result<Admitted, Error> {
-    let first = parts[0].binding;
-    for (index, (part, destination)) in parts.iter().copied().zip(output).enumerate() {
+    let first = &parts[0].binding;
+    for (index, (part, destination)) in parts.iter().zip(output).enumerate() {
         if part.metadata.msdu.first() != (index == 0)
             || part.metadata.msdu.last() != (index + 1 == parts.len())
             || (parts.len() > 1 && part.metadata.msdu.decap() == 0)
@@ -481,7 +475,7 @@ fn admit_inner<'a, K: AsRef<[u8]>>(
             return Err(Error::InvalidBoundary);
         }
         let current = capture(registry, part.binding.route, part.metadata, tables)?;
-        if current != part.binding || !same_mpdu(first, current) {
+        if current != part.binding || !same_mpdu(first, &current) {
             return Err(Error::ChangedBinding);
         }
         let received = normalize_part(part, policy)?;
@@ -500,7 +494,7 @@ fn admit_inner<'a, K: AsRef<[u8]>>(
         if parts.len() != 1 {
             return Err(Error::MissingMic);
         }
-        let part = parts[0];
+        let part = &parts[0];
         let material = table.material(key.identity())?;
         if first.cipher == Cipher::TkipMichael && part.metadata.msdu.decap() == 0 {
             verify_retained_michael(part, material.as_ref())?;

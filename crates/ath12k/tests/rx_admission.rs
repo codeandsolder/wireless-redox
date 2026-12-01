@@ -217,7 +217,7 @@ fn part<'a>(
 }
 struct Verify;
 impl MichaelVerifier<[u8; 32]> for Verify {
-    fn verify_stripped(&mut self, _part: Part<'_>, _key: &[u8; 32]) -> bool {
+    fn verify_stripped(&mut self, _part: &Part<'_>, _key: &[u8; 32]) -> bool {
         false
     }
 }
