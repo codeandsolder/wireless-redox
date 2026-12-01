@@ -6,6 +6,7 @@ use std::fmt::Debug;
 use std::rc::Rc;
 use wireless_ath12k::{
     cookie::{ConversionPage, Cookie, Directory},
+    rx_compact::DESCRIPTOR_BYTES,
     rx_msdu::{Assembler, End, Error, Layout, Progress},
     rx_owner::{Buffer, CpuBuffer, OwnerSlot, Pool, Reaped},
     rx_poll::{self, Budget},
@@ -31,6 +32,7 @@ fn boot(device: u64) -> Result<BootIdentity, String> {
 #[derive(Debug)]
 struct Page {
     id: usize,
+    descriptor: [u8; DESCRIPTOR_BYTES],
     drops: Rc<RefCell<Vec<usize>>>,
 }
 impl Drop for Page {
@@ -172,6 +174,7 @@ fn fixture(
             spec,
             Page {
                 id,
+                descriptor: [0; DESCRIPTOR_BYTES],
                 drops: drops.clone(),
             },
         )?);
@@ -432,6 +435,46 @@ fn bounded_storage_discards_tail_and_ready_state_returns_unconsumed_owner() -> R
                 group,
             ))?);
             assert_eq!(*drops.borrow(), [0, 1, 2, 3, 4]);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn actual_compact_prefixes_drive_scattered_wbm_packet() -> Result<(), String> {
+    fixture(
+        &[error(1, 4, 11), error(1, 0, 11)],
+        |group, mut queue, drops| {
+            let mut budget = Budget::new(1, 2);
+            let mut storage = scratch(2);
+            let mut assembler = check(Assembler::new(&mut storage))?;
+            let mut first = cpu(&mut queue, &mut budget)?;
+            // First buffer contains a deliberately invalid/incomplete MSDU end.
+            first.owner_mut().descriptor[16..20].copy_from_slice(&7u32.to_le_bytes());
+            first.owner_mut().descriptor[82..84].copy_from_slice(&321u16.to_le_bytes());
+            assert_eq!(check(assembler.push(first))?, Progress::Pending);
+            let mut last = cpu(&mut queue, &mut budget)?;
+            let bytes = &mut last.owner_mut().descriptor;
+            bytes[..4].copy_from_slice(&(5u32 << 22).to_le_bytes());
+            bytes[10..12].copy_from_slice(&(2u16 << 10).to_le_bytes());
+            bytes[16..20].copy_from_slice(&2000u32.to_le_bytes());
+            bytes[20..24].copy_from_slice(&(2u32 << 8).to_le_bytes());
+            bytes[44..48].copy_from_slice(&(1u32 << 31).to_le_bytes());
+            // Final MPDU start is not the first buffer's peer.
+            bytes[82..84].copy_from_slice(&999u16.to_le_bytes());
+            assert_eq!(check(assembler.push(last))?, Progress::Ready);
+            let (packet, metadata) =
+                check(assembler.finish_compact(group, |page| &page.descriptor))?;
+            assert_eq!(packet.origin().link, Some(5));
+            assert_eq!(metadata.mpdu.peer_id, 321);
+            assert_eq!(metadata.msdu.decap(), 2);
+            assert_eq!(
+                packet
+                    .map(|part| (part.offset, part.length))
+                    .collect::<Vec<_>>(),
+                [(130, 1918), (128, 82)]
+            );
+            assert_eq!(*drops.borrow(), [0, 1]);
             Ok(())
         },
     )
