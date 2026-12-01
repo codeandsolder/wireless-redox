@@ -245,9 +245,8 @@ impl<'a> Group<'a> {
     pub(crate) fn link_packet(
         &self,
         origin: Origin,
+        parent: ReoDestination,
         packet: crate::rx_link::Entry,
-        mpdu: Mpdu,
-        reason: PushReason,
     ) -> Result<Resolved, Error> {
         let current = self.source_origin(origin.boot, parent)?;
         if current != origin {
