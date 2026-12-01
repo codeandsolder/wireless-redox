@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+// Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+// Wire definitions from ath12k/wmi.h and wmi.c; Wave 7 patch 761.
+//! WMI message headers, validated TLV sequences and service capabilities.
+
+/// A 24-bit WMI command or event identifier, not a TLV tag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct MessageId(u32);
+
+impl MessageId {
+    pub const SERVICE_READY: Self = Self(1);
+    pub const READY: Self = Self(2);
+    pub const SERVICE_AVAILABLE: Self = Self(3);
+
+    #[must_use = "the identifier must fit the wire field"]
+    pub const fn new(value: u32) -> Option<Self> {
+        if value <= 0x00ff_ffff {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    #[must_use = "use the identifier to dispatch the message"]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// The high byte is preserved for receive inspection, not part of the ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Header {
+    pub id: MessageId,
+    pub upper: u8,
+}
+
+impl Header {
+    #[must_use = "the header identifies the firmware message"]
+    pub const fn from_wire(bytes: [u8; 4]) -> Self {
+        Self {
+            id: MessageId(u32::from_le_bytes(bytes) & 0x00ff_ffff),
+            upper: bytes[3],
+        }
+    }
+
+    #[must_use = "the returned bytes encode the message header"]
+    pub const fn to_wire(self) -> [u8; 4] {
+        (self.id.0 | ((self.upper as u32) << 24)).to_le_bytes()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct Tag(pub u16);
+
+impl Tag {
+    pub const ARRAY_U32: Self = Self(16);
+    pub const ARRAY_BYTE: Self = Self(17);
+    pub const ARRAY_STRUCT: Self = Self(18);
+    pub const ARRAY_FIXED_STRUCT: Self = Self(19);
+    pub const ARRAY_I16: Self = Self(20);
+    pub const SERVICE_READY: Self = Self(32);
+    pub const SERVICE_AVAILABLE: Self = Self(559);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    TruncatedHeader,
+    TruncatedValue {
+        tag: Tag,
+        declared: u16,
+        remaining: usize,
+    },
+    ValueTooLong,
+    BufferTooShort,
+    UnalignedArray,
+    MissingBaseBitmap,
+    ShortBaseBitmap,
+    ShortServiceSegment,
+    InvalidSegmentOffset(u32),
+    WrongMessage,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Tlv<'a> {
+    pub tag: Tag,
+    pub value: &'a [u8],
+}
+
+impl<'a> Tlv<'a> {
+    /// Interpret a word array without casts or alignment requirements.
+    ///
+    /// # Errors
+    /// Rejects a partial trailing word.
+    pub fn words(self) -> Result<impl ExactSizeIterator<Item = u32> + 'a, Error> {
+        let (words, tail) = self.value.as_chunks::<4>();
+        if !tail.is_empty() {
+            return Err(Error::UnalignedArray);
+        }
+        Ok(words.iter().copied().map(u32::from_le_bytes))
+    }
+
+    /// Parse nested struct TLVs, with no implicit padding between records.
+    ///
+    /// # Errors
+    /// Rejects an incomplete nested TLV stream.
+    pub fn nested(self) -> Result<Tlvs<'a>, Error> {
+        Tlvs::parse(self.value)
+    }
+
+    /// Encode one TLV with exactly its declared payload length.
+    ///
+    /// # Errors
+    /// Rejects oversized values or insufficient storage before writing.
+    pub fn write(self, dst: &mut [u8]) -> Result<&mut [u8], Error> {
+        let len = u16::try_from(self.value.len()).map_err(|_| Error::ValueTooLong)?;
+        let (out, _) = dst
+            .split_at_mut_checked(4 + usize::from(len))
+            .ok_or(Error::BufferTooShort)?;
+        let (header, value) = out.split_at_mut(4);
+        header.copy_from_slice(&(u32::from(len) | (u32::from(self.tag.0) << 16)).to_le_bytes());
+        value.copy_from_slice(self.value);
+        Ok(out)
+    }
+}
+
+/// A whole structurally validated TLV stream. Unknown tags remain accessible.
+/// Individual message decoders enforce their own required fields and lengths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Tlvs<'a>(&'a [u8]);
+
+fn split_tlv(bytes: &[u8]) -> Result<(Tlv<'_>, &[u8]), Error> {
+    let ([l0, l1, t0, t1], tail) = bytes
+        .split_first_chunk::<4>()
+        .ok_or(Error::TruncatedHeader)?;
+    let len = u16::from_le_bytes([*l0, *l1]);
+    let tag = Tag(u16::from_le_bytes([*t0, *t1]));
+    let (value, remaining) =
+        tail.split_at_checked(usize::from(len))
+            .ok_or(Error::TruncatedValue {
+                tag,
+                declared: len,
+                remaining: tail.len(),
+            })?;
+    Ok((Tlv { tag, value }, remaining))
+}
+
+impl<'a> Tlvs<'a> {
+    /// Validate every record before exposing any value.
+    ///
+    /// # Errors
+    /// Rejects truncated headers and values.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let mut tail = bytes;
+        while !tail.is_empty() {
+            let (_, next) = split_tlv(tail)?;
+            tail = next;
+        }
+        Ok(Self(bytes))
+    }
+
+    #[must_use = "iterate the validated TLV records"]
+    pub const fn iter(self) -> Iter<'a> {
+        Iter(self.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Iter<'a>(&'a [u8]);
+
+impl<'a> Iterator for Iter<'a> {
+    type Item = Tlv<'a>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let (record, tail) = split_tlv(self.0).ok()?;
+        self.0 = tail;
+        Some(record)
+    }
+}
+impl core::iter::FusedIterator for Iter<'_> {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Message<'a> {
+    pub header: Header,
+    pub tlvs: Tlvs<'a>,
+}
+impl<'a> Message<'a> {
+    /// Decode the command/event header and entire TLV body.
+    ///
+    /// # Errors
+    /// Rejects truncated header or malformed TLVs.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let (header, body) = bytes
+            .split_first_chunk::<4>()
+            .ok_or(Error::TruncatedHeader)?;
+        Ok(Self {
+            header: Header::from_wire(*header),
+            tlvs: Tlvs::parse(body)?,
+        })
+    }
+}
+
+/// Supported service identifiers are 0..462 in the pinned source.
+pub const SERVICE_LIMIT: u16 = 462;
+pub const ETH_OFFLOAD: u16 = 461;
+const BASE_LIMIT: u16 = 128;
+const EXT_LIMIT: u16 = 256;
+
+/// Per-SoC firmware capabilities. Build a fresh map on every boot epoch.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Services([u64; 8]);
+
+impl Services {
+    #[must_use = "the capability determines whether an operation is available"]
+    pub fn contains(&self, service: u16) -> bool {
+        service < SERVICE_LIMIT
+            && self.0[usize::from(service / 64)] & (1_u64 << (service % 64)) != 0
+    }
+
+    fn set(&mut self, service: u16) {
+        self.0[usize::from(service / 64)] |= 1_u64 << (service % 64);
+    }
+
+    /// Decode the base service-ready bitmap: four meaningful low bits per
+    /// little-endian 32-bit word, not 32 contiguous bits.
+    ///
+    /// # Errors
+    /// Requires at least 32 complete words. Extra words are not interpreted.
+    pub fn add_base(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let (words, _) = bytes.as_chunks::<4>();
+        let base = words.get(..32).ok_or(Error::ShortBaseBitmap)?;
+        for (index, word) in (0u16..).zip(base) {
+            for bit in 0..4 {
+                if word[0] & (1 << bit) != 0 {
+                    self.set(index * 4 + bit);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_segment(&mut self, offset: u32, words: impl Iterator<Item = u32>) {
+        // Stop before narrowing the untrusted offset; no wrap at u32::MAX.
+        if offset >= u32::from(SERVICE_LIMIT) {
+            return;
+        }
+        for (start, word) in ((offset..u32::from(SERVICE_LIMIT)).step_by(32)).zip(words) {
+            for bit in 0..32 {
+                if start + bit >= u32::from(SERVICE_LIMIT) {
+                    break;
+                }
+                if word & (1 << bit) != 0 {
+                    let [lo, hi, ..] = (start + bit).to_le_bytes();
+                    self.set(u16::from_le_bytes([lo, hi]));
+                }
+            }
+        }
+    }
+
+    /// Add the first u32 array in a service-ready event, as in Linux.
+    ///
+    /// # Errors
+    /// Requires the matching event and a complete base bitmap.
+    pub fn service_ready(&mut self, message: Message<'_>) -> Result<(), Error> {
+        if message.header.id != MessageId::SERVICE_READY {
+            return Err(Error::WrongMessage);
+        }
+        let base = message
+            .tlvs
+            .iter()
+            .find(|tlv| tlv.tag == Tag::ARRAY_U32)
+            .ok_or(Error::MissingBaseBitmap)?;
+        self.add_base(base.value)
+    }
+
+    /// Decode all service-available TLVs transactionally. The explicit
+    /// segment offset need not be word aligned. Extension arrays start at
+    /// 256; unknown tags are ignored. Padding outside the supported range
+    /// is ignored. This preserves Wave 7 patch 761.
+    ///
+    /// # Errors
+    /// Rejects wrong events, short fixed segments, offsets below 128 and
+    /// extension arrays with partial words, leaving this map unchanged.
+    pub fn service_available(&mut self, message: Message<'_>) -> Result<(), Error> {
+        if message.header.id != MessageId::SERVICE_AVAILABLE {
+            return Err(Error::WrongMessage);
+        }
+        let mut next = *self;
+        for tlv in message.tlvs.iter() {
+            match tlv.tag {
+                Tag::SERVICE_AVAILABLE => {
+                    let (offset, body) = tlv
+                        .value
+                        .split_first_chunk::<4>()
+                        .ok_or(Error::ShortServiceSegment)?;
+                    let offset = u32::from_le_bytes(*offset);
+                    let bytes = body.get(..16).ok_or(Error::ShortServiceSegment)?;
+                    if offset < u32::from(BASE_LIMIT) {
+                        return Err(Error::InvalidSegmentOffset(offset));
+                    }
+                    next.add_segment(
+                        offset,
+                        Tlv {
+                            tag: tlv.tag,
+                            value: bytes,
+                        }
+                        .words()?,
+                    );
+                }
+                Tag::ARRAY_U32 => next.add_segment(u32::from(EXT_LIMIT), tlv.words()?),
+                _ => {}
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+
+    /// Intersection across all participating SoCs. An empty group advertises
+    /// no capabilities. Do not combine independent firmware maps with OR.
+    #[must_use = "advertise only capabilities common to every participating radio"]
+    pub fn common(radios: &[Self]) -> Self {
+        let Some((first, rest)) = radios.split_first() else {
+            return Self::default();
+        };
+        let mut map = *first;
+        for radio in rest {
+            for (common, other) in map.0.iter_mut().zip(radio.0) {
+                *common &= other;
+            }
+        }
+        map
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = u16> + '_ {
+        (0..SERVICE_LIMIT).filter(|&id| self.contains(id))
+    }
+}
