@@ -475,3 +475,116 @@ fn tkip_mic_failure_leaves_floor_unchanged() -> TestResult {
         Ok(())
     })
 }
+
+fn multicast_descriptor(
+    device: u8,
+    from_ds: bool,
+    length: usize,
+    pn: u64,
+) -> Result<Metadata, String> {
+    let mut bytes = [0; 128];
+    let flag = if from_ds { 1 << 14 } else { 1 << 2 };
+    bytes[10..12].copy_from_slice(&((7u16 << 3) | (3 << 12) | (1 << 9) | flag).to_le_bytes());
+    bytes[16..20].copy_from_slice(&check(u32::try_from(length))?.to_le_bytes());
+    bytes[20..24].copy_from_slice(&(2u32 << 8).to_le_bytes());
+    bytes[47] = 128;
+    bytes[52..60].copy_from_slice(&pn.to_le_bytes());
+    bytes[68..72].copy_from_slice(&(10u32 << 2).to_le_bytes());
+    bytes[82..84].copy_from_slice(&12u16.to_le_bytes());
+    bytes[84..88].copy_from_slice(&((0x123u32 << 20) | 0x2df).to_le_bytes());
+    let mut header = header(device, 10, false);
+    let mut destination = DA;
+    destination[0] |= 1;
+    if from_ds {
+        header[1] = 0x42;
+        header[4..10].copy_from_slice(&destination);
+        header[16..22].copy_from_slice(&LOCAL);
+    } else {
+        header[16..22].copy_from_slice(&destination);
+    }
+    bytes[96..120].copy_from_slice(&header[..24]);
+    bytes[126..128].copy_from_slice(&header[24..26]);
+    check(Metadata::decode(&bytes, &bytes))
+}
+
+#[test]
+fn multicast_destination_routing_does_not_select_the_wrong_key_scope() -> TestResult {
+    with_registry(|registry, pairwise, group| {
+        let mut pair = Keys::new(pairwise, false);
+        install(&mut pair, Algorithm::Gcmp256)?;
+        let mut group_keys = Keys::new(group, true);
+        install(&mut group_keys, Algorithm::Gcmp256)?;
+        let mut tables = KeyTables {
+            pairwise: Some(&mut pair),
+            group: Some(&mut group_keys),
+        };
+        let mut bytes = ethernet(0, 0x0800);
+        bytes[0] |= 1;
+        let metadata = multicast_descriptor(0, false, bytes.len(), 6)?;
+        // Ring metadata deliberately has the invalid peer sentinel; for
+        // multicast DA the compact software peer ID is authoritative.
+        let binding = check(rx_admission::capture(
+            registry,
+            route(0, metadata, 0x3fff)?,
+            metadata,
+            &tables,
+        ))?;
+        let p = Part {
+            binding,
+            metadata,
+            bytes: Span::linear(&bytes),
+        };
+        let mut output = [None];
+        let Admitted::Protected(proof) = check(rx_admission::admit(
+            registry,
+            &[p],
+            &mut tables,
+            POLICY,
+            &mut Verify,
+            &mut output,
+        ))?
+        else {
+            return Err("expected pairwise proof".to_owned());
+        };
+        assert_eq!(proof.identity().scope, pairwise);
+        // Same PN on a real group-receiver frame uses the independent
+        // link GTK counter, not the already advanced pairwise domain.
+        let mut bytes = bytes;
+        bytes[6..12].copy_from_slice(&LOCAL);
+        let metadata = multicast_descriptor(0, true, bytes.len(), 6)?;
+        let binding = check(rx_admission::capture(
+            registry,
+            route(0, metadata, 0x3fff)?,
+            metadata,
+            &tables,
+        ))?;
+        let p = Part {
+            binding,
+            metadata,
+            bytes: Span::linear(&bytes),
+        };
+        let policy = Policy {
+            role: Role::Station,
+            ..POLICY
+        };
+        let mut group_output = [None];
+        let Admitted::Protected(proof) = check(rx_admission::admit(
+            registry,
+            &[p],
+            &mut tables,
+            policy,
+            &mut Verify,
+            &mut group_output,
+        ))?
+        else {
+            return Err("expected group proof".to_owned());
+        };
+        assert_eq!(proof.identity().scope, group);
+        let metadata = multicast_descriptor(1, true, bytes.len(), 7)?;
+        assert_eq!(
+            rx_admission::capture(registry, route(1, metadata, 0x3fff)?, metadata, &tables),
+            Err(Error::WrongScope)
+        );
+        Ok(())
+    })
+}
