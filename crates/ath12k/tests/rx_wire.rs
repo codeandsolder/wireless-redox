@@ -75,20 +75,21 @@ fn wbm(
         ErrorSource::Rxdma => (reason << 17) | (code << 19),
         ErrorSource::Reo => (reason << 24) | (code << 26),
     };
-    let words = if let Some(address) = converted {
-        let [va_low, va_high] = split64(address);
-        [
-            va_low,
-            va_high,
-            source_bits | (u32::from(SW3_RETURN_MANAGER) << 9) | (1 << 16) | reason_bits,
-            0xd800_0002,
-            0x1aba_1234,
-            5,
-            0x0010_0000,
-            cookie.raw() << 8,
-        ]
-    } else {
-        [
+    let words = match converted {
+        Some(address) => {
+            let [va_low, va_high] = split64(address);
+            [
+                va_low,
+                va_high,
+                source_bits | (u32::from(SW3_RETURN_MANAGER) << 9) | (1 << 16) | reason_bits,
+                0xd800_0002,
+                0x1aba_1234,
+                5,
+                0x0010_0000,
+                cookie.raw() << 8,
+            ]
+        }
+        None => [
             0x0010_0000,
             (cookie.raw() << 12) | (u32::from(SW3_RETURN_MANAGER) << 8) | 0x12,
             source_bits | reason_bits,
@@ -97,7 +98,7 @@ fn wbm(
             5,
             0,
             0,
-        ]
+        ],
     };
     check(WbmRelease::parse(&bytes(words), SW3_RETURN_MANAGER))
 }
@@ -227,7 +228,7 @@ fn cross_radio_origin_and_paired_conversion_validation() -> Result<(), String> {
     let group = check(Group::new(&devices, links))?;
     let c = check(Cookie::new(41, 7))?;
     let converted = check(pages_b[0].address(c))?;
-    let resolved = check(group.reo(a, reo(c, 0x100000, converted, 5)?))?;
+    let resolved = check(group.reo(a, reo(c, 0x0010_0000, converted, 5)?))?;
     assert_eq!(
         (
             resolved.origin().device,
@@ -238,27 +239,27 @@ fn cross_radio_origin_and_paired_conversion_validation() -> Result<(), String> {
     );
     assert_eq!(resolved.cookie(), c);
     assert_eq!(
-        group.reo(a, reo(c, 0x100000, converted, 2)?),
+        group.reo(a, reo(c, 0x0010_0000, converted, 2)?),
         Err(rx_route::Error::WrongOrigin)
     );
     assert_eq!(
-        group.reo(a, reo(c, 0x100000, converted + 64, 5)?),
+        group.reo(a, reo(c, 0x0010_0000, converted + 64, 5)?),
         Err(rx_route::Error::Conversion(
             cookie::Error::ConversionMismatch
         ))
     );
     assert_eq!(
-        group.reo(a, reo(c, 0x100000, 0x10000, 5)?),
+        group.reo(a, reo(c, 0x0010_0000, 0x10000, 5)?),
         Err(rx_route::Error::Conversion(
             cookie::Error::UnknownConversion
         ))
     );
     assert_eq!(
-        group.reo(boot(1, 2)?, reo(c, 0x100000, converted, 5)?),
+        group.reo(boot(1, 2)?, reo(c, 0x0010_0000, converted, 5)?),
         Err(rx_route::Error::UnknownRingBoot)
     );
     assert_eq!(
-        group.reo(a, reo(c, 0x100000, converted, 7)?),
+        group.reo(a, reo(c, 0x0010_0000, converted, 7)?),
         Err(rx_route::Error::UnknownLink)
     );
     for address in [None, Some(converted)] {
