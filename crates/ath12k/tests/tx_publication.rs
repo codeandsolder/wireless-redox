@@ -7,7 +7,7 @@ use wireless_ath12k::{
     srng::{Geometry, RemoteIo, Slot, Source, SourceIo},
     tcl::{self, Checksums, Classification, Command, CommandBuffer, Mapping, Search},
     transport::BootIdentity,
-    tx_owner::{self, Layout, Pool, Slot as OwnerSlot, Submission, SubmitError},
+    tx_owner::{Layout, Pool, Slot as OwnerSlot, Submission, SubmitError},
     wbm::{Completion, ConversionPage, Directory},
 };
 

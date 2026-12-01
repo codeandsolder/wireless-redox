@@ -643,7 +643,7 @@ impl<T> Pool<'_, T> {
         if count == 0 {
             return Ok(0);
         }
-        if ring.geometry().stride_words() != (tcl::COMMAND_BYTES / 4) as u32 {
+        if ring.geometry().stride_words() != tcl::COMMAND_WORDS {
             return Err(SubmitError::InvalidRing);
         }
         if ring.staged() != 0 {
