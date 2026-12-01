@@ -273,3 +273,19 @@ fn arbitrary_length_words_never_expose_out_of_bounds_payloads() {
         }
     }
 }
+
+#[test]
+fn mesh_length_extension_does_not_wrap() -> Result<(), Error> {
+    let mut payload = vec![0; usize::from(u16::MAX) + 18];
+    payload[0] = 2;
+    let bytes = subframe(DA, SA, u16::MAX.to_be_bytes(), &payload, false);
+    let aggregate = Aggregate::parse(&bytes, Layout::Mesh(MeshLength::ExcludedBigEndian))?;
+    let frame = aggregate.subframes().next().ok_or(Error::EmptyAggregate)?;
+    assert_eq!(frame.payload.len(), usize::from(u16::MAX));
+    let truncated = &bytes[..bytes.len() - 1];
+    assert_eq!(
+        Aggregate::parse(truncated, Layout::Mesh(MeshLength::ExcludedBigEndian)),
+        Err(Error::TruncatedSubframe)
+    );
+    Ok(())
+}
