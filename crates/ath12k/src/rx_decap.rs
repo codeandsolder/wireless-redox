@@ -113,7 +113,7 @@ pub struct Received<'a> {
     authorized: bool,
 }
 
-fn captured_header(metadata: Metadata) -> Result<([u8; 36], usize), Error> {
+pub(crate) fn captured_header(metadata: Metadata) -> Result<([u8; 36], usize), Error> {
     let mpdu = metadata.mpdu;
     let control = FrameControl::from_wire(mpdu.frame_control.to_le_bytes());
     let length = control.fixed_header_len();
@@ -215,7 +215,7 @@ fn authenticate(
     Ok(())
 }
 
-fn raw_header(span: Span<'_>) -> Result<([u8; 36], usize), Error> {
+pub(crate) fn raw_header(span: Span<'_>) -> Result<([u8; 36], usize), Error> {
     let control = FrameControl::from_wire(span.read(0)?);
     let len = control.fixed_header_len();
     let mut bytes = [0; 36];
@@ -388,11 +388,14 @@ const fn checksum(metadata: Metadata, format: Format, payload: Payload<'_>) -> b
 
 /// Normalize the exact packet span returned by the RX assembler.
 ///
+/// This is a wire-level operation for an already admitted MPDU. Production
+/// receive code uses the complete-MPDU admission in `crate::rx_admission`.
+///
 /// # Errors
 /// Rejects invalid geometry, hardware errors, unadmitted protected data,
 /// wrong peer/address routing or malformed encapsulation. Unauthenticated
 /// management/control/monitor frames belong to a separate receive path.
-pub fn normalize(
+pub fn normalize_verified(
     metadata: Metadata,
     span: Span<'_>,
     admission: Admission,

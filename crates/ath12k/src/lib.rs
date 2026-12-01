@@ -13,6 +13,7 @@ pub mod peer;
 pub mod release_layout;
 pub mod reo;
 pub mod reo_wire;
+pub mod rx_admission;
 pub mod rx_compact;
 pub mod rx_decap;
 pub mod rx_fragment;

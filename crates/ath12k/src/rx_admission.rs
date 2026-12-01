@@ -1,0 +1,506 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Bind deferred data MPDUs to live station, link and key incarnations.
+//!
+//! Capture before reorder, then admit exactly one complete MPDU after
+//! reorder. DMA and firmware event ordering remain the adapter's contract.
+//! Hardware-split MSDUs share one replay commit. The scratch output is
+//! unpublished until every part has been checked and the key floor committed.
+
+use crate::{
+    peer::{self, Registry, Resolved},
+    rx_compact::{self, Metadata, Mpdu},
+    rx_decap::{self, Admission, Received},
+    rx_route::{Event, Origin},
+    rx_wire::{MetadataVersion, PeerMetadata, PushReason},
+};
+use wireless_ieee80211::{
+    frame::{Frame, FrameType},
+    scatter::Span,
+};
+use wireless_mac80211::{
+    rx_data::Role,
+    rx_fragments::{PacketNumber, raw::Cipher},
+    rx_security::{self, Algorithm, KeyEpoch, Keys, Proof, Scope, Traffic},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Peer(peer::Error),
+    Key(rx_security::Error),
+    Normalize(rx_decap::Error),
+    InvalidHeader,
+    InvalidProtection,
+    WrongScope,
+    MissingKey,
+    ChangedBinding,
+    InvalidBoundary,
+    InvalidRoute,
+    InvalidStorage,
+    MissingMic,
+    Unencrypted,
+}
+
+impl From<peer::Error> for Error {
+    fn from(error: peer::Error) -> Self {
+        Self::Peer(error)
+    }
+}
+impl From<rx_security::Error> for Error {
+    fn from(error: rx_security::Error) -> Self {
+        Self::Key(error)
+    }
+}
+impl From<rx_decap::Error> for Error {
+    fn from(error: rx_decap::Error) -> Self {
+        Self::Normalize(error)
+    }
+}
+
+/// Clear data policy belongs to the negotiated association, not the RX
+/// descriptor. An encrypted association may still admit clear EAPOL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cleartext {
+    Allowed,
+    ControlPortOnly,
+    Rejected,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Policy {
+    pub role: Role,
+    pub local: [u8; 6],
+    pub four_address: bool,
+    pub direct_link_peer: bool,
+    pub authorized: bool,
+    pub cleartext: Cleartext,
+}
+
+/// The caller supplies the live shared pairwise and per-link group tables.
+#[derive(Debug)]
+pub struct KeyTables<'a, K> {
+    pub pairwise: Option<&'a mut Keys<K>>,
+    pub group: Option<&'a mut Keys<K>>,
+}
+
+impl<K> KeyTables<'_, K> {
+    fn get(&self, scope: Scope) -> Result<&Keys<K>, Error> {
+        let table = match scope {
+            Scope::Pairwise { .. } => self.pairwise.as_deref(),
+            Scope::Group { .. } => self.group.as_deref(),
+        }
+        .ok_or(Error::MissingKey)?;
+        if table.scope() != scope {
+            return Err(Error::WrongScope);
+        }
+        Ok(table)
+    }
+
+    fn get_mut(&mut self, scope: Scope) -> Result<&mut Keys<K>, Error> {
+        let table = match scope {
+            Scope::Pairwise { .. } => self.pairwise.as_deref_mut(),
+            Scope::Group { .. } => self.group.as_deref_mut(),
+        }
+        .ok_or(Error::MissingKey)?;
+        if table.scope() != scope {
+            return Err(Error::WrongScope);
+        }
+        Ok(table)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Security {
+    Open,
+    Protected { key: KeyEpoch, number: PacketNumber },
+}
+
+/// Routing evidence from the synchronized assembler's ring completions.
+/// Compact metadata alone does not provide the normal REO routing identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Route {
+    origin: Origin,
+    peer: PeerMetadata,
+    tid: Option<u8>,
+    boundaries: Option<(bool, bool)>,
+}
+
+impl Route {
+    /// Read first MPDU and terminal MSDU ring metadata from a complete packet.
+    ///
+    /// # Errors
+    /// Requires a resolved origin and normal REO routing or WBM error delivery.
+    /// The caller must separately handle the exception-specific error policy.
+    pub fn from_packet<T>(
+        packet: &crate::rx_msdu::Packet<'_, T>,
+        version: MetadataVersion,
+    ) -> Result<Self, Error> {
+        Self::from_events(
+            packet.origin(),
+            packet.first_event(),
+            packet.last_event(),
+            version,
+        )
+    }
+
+    /// # Errors
+    /// Rejects inconsistent origins, ring types, continuation and error routing.
+    pub fn from_events(
+        origin: Origin,
+        first: Event,
+        last: Event,
+        version: MetadataVersion,
+    ) -> Result<Self, Error> {
+        let hardware = origin.link.ok_or(Error::InvalidRoute)?;
+        match (first, last) {
+            (Event::Reo(a), Event::Reo(b))
+                if a.source_link() == hardware
+                    && b.source_link() == hardware
+                    && a.reason() == PushReason::Routing
+                    && b.reason() == PushReason::Routing => {}
+            (Event::Wbm(a), Event::Wbm(b))
+                if a.source() == b.source()
+                    && matches!(a.reason(),PushReason::Error(code) if a.source().known_code(code))
+                    && matches!(b.reason(),PushReason::Error(code) if b.source().known_code(code))
+                    && !a.internal_error()
+                    && !b.internal_error() => {}
+            _ => return Err(Error::InvalidRoute),
+        }
+        if first.msdu().drop_requested()
+            || last.msdu().drop_requested()
+            || last.msdu().continuation()
+        {
+            return Err(Error::InvalidRoute);
+        }
+        Ok(Self {
+            origin,
+            peer: version.decode(first.mpdu().metadata()),
+            tid: first.mpdu().tid(),
+            boundaries: (!first.msdu().continuation())
+                .then_some((first.msdu().first(), last.msdu().last())),
+        })
+    }
+}
+
+/// Metadata and live identities captured while the packet is received.
+/// The adapter retains this with the exact synchronized buffer owners.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Binding {
+    peer: Resolved,
+    security: Security,
+    cipher: Cipher,
+    traffic: Traffic,
+    route: Route,
+    mpdu: Mpdu,
+}
+
+impl Binding {
+    #[must_use = "route deferred data to the resolved station and link"]
+    pub const fn peer(&self) -> Resolved {
+        self.peer
+    }
+}
+
+const fn scope(peer: Resolved, receiver: [u8; 6]) -> Scope {
+    if receiver[0] & 1 == 0 {
+        Scope::Pairwise {
+            peer: peer.station.generation(),
+        }
+    } else {
+        Scope::Group {
+            peer: peer.station.generation(),
+            link: peer.link.generation(),
+        }
+    }
+}
+
+fn protected<K>(
+    metadata: Metadata,
+    peer: Resolved,
+    receiver: [u8; 6],
+    cipher: Cipher,
+    tables: &KeyTables<'_, K>,
+) -> Result<Security, Error> {
+    let algorithm = Algorithm::from_wire_layout(cipher).ok_or(Error::InvalidProtection)?;
+    if metadata.mpdu.validity() & (1 << 9) == 0 || !metadata.msdu.decrypted() {
+        return Err(Error::InvalidProtection);
+    }
+    let table = tables.get(scope(peer, receiver))?;
+    let index = metadata.mpdu.info5().to_le_bytes()[0];
+    let key = table.epoch(index).ok_or(Error::MissingKey)?;
+    if algorithm != key.algorithm() {
+        return Err(Error::InvalidProtection);
+    }
+    let [pn0, pn1, pn2, pn3, pn4, pn5, ..] = metadata.mpdu.packet_number;
+    let number = PacketNumber::new(u64::from_le_bytes([pn0, pn1, pn2, pn3, pn4, pn5, 0, 0]))
+        .ok_or(Error::InvalidProtection)?;
+    Ok(Security::Protected { key, number })
+}
+
+/// Capture live identities before buffering or reordering the packet.
+///
+/// # Errors
+/// Rejects invalid peer/header metadata, wrong key scope, and invalid
+/// hardware crypto evidence.
+pub fn capture<K>(
+    registry: &Registry<'_>,
+    route: Route,
+    metadata: Metadata,
+    tables: &KeyTables<'_, K>,
+) -> Result<Binding, Error> {
+    // The original Wi-Fi 7 receive path uses the compact software peer
+    // ID for MCBC destinations. Normal unicast uses negotiated ring metadata.
+    let peer = if metadata.msdu.multicast() {
+        registry.resolve(route.origin, metadata.mpdu.peer_id)?
+    } else {
+        registry.resolve_metadata(route.origin, route.peer)?
+    };
+    let (bytes, length) = rx_decap::captured_header(metadata)?;
+    let frame = Frame::parse(&bytes[..length]).map_err(|_| Error::InvalidHeader)?;
+    let addresses = frame.addresses().ok_or(Error::InvalidHeader)?;
+    if frame.control().frame_type() != FrameType::Data || addresses.transmitter != peer.spec.address
+    {
+        return Err(Error::InvalidHeader);
+    }
+    let sequence = frame.sequence_control().ok_or(Error::InvalidHeader)?;
+    if sequence.sequence().get() != metadata.mpdu.sequence()
+        || sequence.fragment() != 0
+        || frame.control().more_fragments()
+    {
+        return Err(Error::InvalidHeader);
+    }
+    let traffic = Traffic::from_frame(frame).ok_or(Error::InvalidHeader)?;
+    if route
+        .tid
+        .is_some_and(|tid| frame.tid().is_none_or(|value| value.get() != tid))
+        || route
+            .boundaries
+            .is_some_and(|bounds| bounds != (metadata.msdu.first(), metadata.msdu.last()))
+    {
+        return Err(Error::InvalidRoute);
+    }
+    let cipher = rx_compact::cipher(metadata.mpdu.encryption()).ok_or(Error::InvalidProtection)?;
+    if frame.control().protected() != (cipher != Cipher::Open) {
+        return Err(Error::InvalidProtection);
+    }
+    let security = if cipher == Cipher::Open {
+        Security::Open
+    } else {
+        protected(metadata, peer, addresses.receiver, cipher, tables)?
+    };
+    Ok(Binding {
+        peer,
+        security,
+        cipher,
+        traffic,
+        route,
+        mpdu: metadata.mpdu,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Part<'a> {
+    pub binding: Binding,
+    pub metadata: Metadata,
+    pub bytes: Span<'a>,
+}
+
+/// The hardware MIC result is meaningful only if the negotiated firmware
+/// profile actually verified the entire TKIP MSDU. Otherwise the adapter
+/// verifies the retained MIC using the current key material.
+pub trait MichaelVerifier<K> {
+    fn verify_stripped(&mut self, part: &Part<'_>, key: &K) -> bool;
+}
+
+/// Verify a retained raw TKIP Michael MIC across arbitrary DMA fragments.
+/// Hardware-stripped MICs require separately qualified firmware evidence.
+///
+/// # Errors
+/// Requires a TKIP layout with retained MIC, valid extent and matching MIC.
+pub fn verify_retained_michael(part: &Part<'_>, key: &[u8]) -> Result<(), Error> {
+    if part.binding.cipher != Cipher::TkipMichael
+        || part.metadata.msdu.decap() != 0
+        || key.len() != 32
+    {
+        return Err(Error::MissingMic);
+    }
+    let (header, length) = rx_decap::raw_header(part.bytes)?;
+    let frame = Frame::parse(&header[..length]).map_err(|_| Error::InvalidHeader)?;
+    let start = length + Cipher::TkipMichael.iv();
+    let mic_offset = part
+        .bytes
+        .len()
+        .checked_sub(Cipher::TkipMichael.trailer() + 8)
+        .ok_or(Error::MissingMic)?;
+    let payload_length = mic_offset.checked_sub(start).ok_or(Error::MissingMic)?;
+    let payload = part
+        .bytes
+        .range(start, payload_length)
+        .map_err(|_| Error::MissingMic)?;
+    let mic = part
+        .bytes
+        .read::<8>(mic_offset)
+        .map_err(|_| Error::MissingMic)?;
+    let expected = wireless_mac80211::rx_fragments::raw::michael_mic(
+        key[24..32].try_into().map_err(|_| Error::MissingMic)?,
+        frame,
+        payload,
+    )
+    .map_err(|_| Error::MissingMic)?;
+    if expected
+        .iter()
+        .zip(mic)
+        .fold(0, |difference, (a, b)| difference | (a ^ b))
+        != 0
+    {
+        return Err(Error::MissingMic);
+    }
+    Ok(())
+}
+
+fn same_mpdu(first: &Binding, other: &Binding) -> bool {
+    let control =
+        wireless_ieee80211::frame::FrameControl::from_wire(first.mpdu.frame_control.to_le_bytes());
+    first.peer == other.peer
+        && first.route.origin == other.route.origin
+        && first.security == other.security
+        && first.cipher == other.cipher
+        && first.traffic == other.traffic
+        && first.mpdu.ppdu_id == other.mpdu.ppdu_id
+        && first.mpdu.frame_control == other.mpdu.frame_control
+        && first.mpdu.sequence_control == other.mpdu.sequence_control
+        && (!control.qos_data() || first.mpdu.qos_control == other.mpdu.qos_control)
+        && first.mpdu.addresses[..3] == other.mpdu.addresses[..3]
+        && (!control.four_address() || first.mpdu.addresses[3] == other.mpdu.addresses[3])
+}
+
+fn verify_raw(part: &Part<'_>) -> Result<(), Error> {
+    if part.metadata.msdu.decap() != 0 {
+        return Ok(());
+    }
+    let (bytes, length) = rx_decap::raw_header(part.bytes)?;
+    let frame = Frame::parse(&bytes[..length]).map_err(|_| Error::InvalidHeader)?;
+    let (captured, captured_len) = rx_decap::captured_header(part.metadata)?;
+    let expected = Frame::parse(&captured[..captured_len]).map_err(|_| Error::InvalidHeader)?;
+    if frame.control() != expected.control()
+        || frame.addresses() != expected.addresses()
+        || frame.sequence_control() != expected.sequence_control()
+        || frame.qos_control() != expected.qos_control()
+    {
+        return Err(Error::InvalidHeader);
+    }
+    if let Security::Protected { key, number } = part.binding.security {
+        let iv = part
+            .bytes
+            .read::<8>(length)
+            .map_err(|_| Error::InvalidProtection)?;
+        if key.algorithm().packet_number(&iv, key.identity().index)? != number {
+            return Err(Error::InvalidProtection);
+        }
+    }
+    Ok(())
+}
+
+fn normalize_part<'a>(part: &Part<'a>, policy: Policy) -> Result<Received<'a>, Error> {
+    let binding = &part.binding;
+    verify_raw(part)?;
+    let authorized = if binding.cipher == Cipher::Open {
+        match policy.cleartext {
+            Cleartext::Allowed => policy.authorized,
+            Cleartext::ControlPortOnly => false,
+            Cleartext::Rejected => return Err(Error::Unencrypted),
+        }
+    } else {
+        policy.authorized
+    };
+    Ok(rx_decap::normalize_verified(
+        part.metadata,
+        part.bytes,
+        Admission {
+            peer_id: part.metadata.mpdu.peer_id,
+            transmitter: binding.peer.spec.address,
+            role: policy.role,
+            local: policy.local,
+            four_address: policy.four_address,
+            direct_link_peer: policy.direct_link_peer,
+            authorized,
+            verified_cipher: binding.cipher,
+        },
+    )?)
+}
+
+/// Successful replay evidence for the entire input MPDU.
+#[derive(Debug)]
+pub enum Admitted {
+    Open,
+    Protected(Proof),
+}
+
+/// Admission of a complete MPDU after software or hardware reorder.
+///
+/// # Errors
+/// Rejects missing or inconsistent MSDU boundaries, stale queued bindings,
+/// bad raw IVs, wrong keys and replay. No scratch entries survive failure.
+pub fn admit<'a, K: AsRef<[u8]>>(
+    registry: &Registry<'_>,
+    parts: &[Part<'a>],
+    tables: &mut KeyTables<'_, K>,
+    policy: Policy,
+    michael: &mut impl MichaelVerifier<K>,
+    output: &mut [Option<Received<'a>>],
+) -> Result<Admitted, Error> {
+    if parts.is_empty() || output.len() != parts.len() || output.iter().any(Option::is_some) {
+        return Err(Error::InvalidStorage);
+    }
+    let result = admit_inner(registry, parts, tables, policy, michael, output);
+    if result.is_err() {
+        output.fill(None);
+    }
+    result
+}
+
+fn admit_inner<'a, K: AsRef<[u8]>>(
+    registry: &Registry<'_>,
+    parts: &[Part<'a>],
+    tables: &mut KeyTables<'_, K>,
+    policy: Policy,
+    michael: &mut impl MichaelVerifier<K>,
+    output: &mut [Option<Received<'a>>],
+) -> Result<Admitted, Error> {
+    let first = &parts[0].binding;
+    for (index, (part, destination)) in parts.iter().zip(output).enumerate() {
+        if part.metadata.msdu.first() != (index == 0)
+            || part.metadata.msdu.last() != (index + 1 == parts.len())
+            || (parts.len() > 1 && part.metadata.msdu.decap() == 0)
+        {
+            return Err(Error::InvalidBoundary);
+        }
+        let current = capture(registry, part.binding.route, part.metadata, tables)?;
+        if current != part.binding || !same_mpdu(first, &current) {
+            return Err(Error::ChangedBinding);
+        }
+        let received = normalize_part(part, policy)?;
+        if parts.len() > 1 && !received.header.aggregate {
+            return Err(Error::InvalidBoundary);
+        }
+        *destination = Some(received);
+    }
+    let Security::Protected { key, number } = first.security else {
+        return Ok(Admitted::Open);
+    };
+    let table = tables.get_mut(key.identity().scope)?;
+    table.check_epoch(key)?;
+    let ticket = table.preflight(key.identity(), first.traffic, &[number])?;
+    if key.algorithm() == Algorithm::Tkip {
+        if parts.len() != 1 {
+            return Err(Error::MissingMic);
+        }
+        let part = &parts[0];
+        let material = table.material(key.identity())?;
+        if first.cipher == Cipher::TkipMichael && part.metadata.msdu.decap() == 0 {
+            verify_retained_michael(part, material.as_ref())?;
+        } else if !michael.verify_stripped(part, material) {
+            return Err(Error::MissingMic);
+        }
+    }
+    Ok(Admitted::Protected(table.commit_authenticated(ticket)?))
+}

@@ -1,0 +1,589 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::NonZeroU64;
+use wireless_ath12k::{
+    htt::{MloPeerMap, PeerMap},
+    peer::{Generations, LinkSlot, LinkSpec, MLD_BIT, MLD_COUNT, Mode, Registry, StationSlot},
+    rx_admission::{
+        self, Admitted, Cleartext, Error, KeyTables, MichaelVerifier, Part, Policy, Route,
+    },
+    rx_compact::Metadata,
+    rx_route::{Event, Origin},
+    rx_wire::{MetadataVersion, ReoDestination},
+    transport::BootIdentity,
+};
+use wireless_ieee80211::{frame::Frame, scatter::Span};
+use wireless_mac80211::{
+    rx_data::{AggregateFormat, Role},
+    rx_fragments::{
+        PacketNumber,
+        raw::{Cipher, michael_mic},
+    },
+    rx_security::{Algorithm, Install, Keys, Outcome, Scope, Traffic},
+};
+
+const A: [u8; 6] = [2, 1, 2, 3, 4, 5];
+const B: [u8; 6] = [2, 6, 7, 8, 9, 10];
+const LOCAL: [u8; 6] = [2, 11, 12, 13, 14, 15];
+const DA: [u8; 6] = [2, 21, 22, 23, 24, 25];
+const MLD: [u8; 6] = [2, 31, 32, 33, 34, 35];
+const BOOT: BootIdentity = BootIdentity {
+    device: NonZeroU64::MIN,
+    generation: NonZeroU64::MIN,
+};
+const BOOT2: BootIdentity = BootIdentity {
+    device: NonZeroU64::MIN.saturating_add(1),
+    ..BOOT
+};
+const POLICY: Policy = Policy {
+    role: Role::AccessPoint,
+    local: LOCAL,
+    four_address: false,
+    direct_link_peer: false,
+    authorized: true,
+    cleartext: Cleartext::ControlPortOnly,
+};
+type TestResult = Result<(), String>;
+fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| format!("{e:?}"))
+}
+fn number(pn: u64) -> Result<PacketNumber, String> {
+    PacketNumber::new(pn).ok_or("PN".to_owned())
+}
+fn with_registry(test: impl FnOnce(&mut Registry<'_>, Scope, Scope) -> TestResult) -> TestResult {
+    let mut generations = Generations::default();
+    let mut stations = [StationSlot::default(); 2];
+    let mut links = [LinkSlot::default(); 2];
+    let mut ids = [None; 128];
+    let mut mlds = [None; MLD_COUNT];
+    let mut boots = [None; 8];
+    boots[0] = Some(BOOT);
+    boots[1] = Some(BOOT2);
+    let mut registry = check(Registry::new(
+        &mut generations,
+        boots,
+        64,
+        &mut stations,
+        &mut links,
+        &mut ids,
+        &mut mlds,
+    ))?;
+    let station = check(registry.create_station(MLD, Mode::FirmwareMld))?;
+    let mut first = None;
+    for (device, address, boot) in [(0, A, BOOT), (1, B, BOOT2)] {
+        let spec = LinkSpec {
+            device,
+            pdev: 0,
+            hardware_link: device,
+            logical_link: device,
+            vdev: device,
+            address,
+        };
+        let link = check(registry.create_link(station, spec))?;
+        check(registry.map_link(
+            device,
+            boot,
+            PeerMap {
+                vdev: device,
+                peer: 12,
+                address,
+                hardware: None,
+            },
+        ))?;
+        check(registry.map_mld(
+            device,
+            boot,
+            MloPeerMap {
+                firmware_id: 9,
+                address: MLD,
+            },
+        ))?;
+        check(registry.activate(link))?;
+        if device == 0 {
+            first = Some(link);
+        }
+    }
+    let pair = Scope::Pairwise {
+        peer: station.generation(),
+    };
+    let group = Scope::Group {
+        peer: station.generation(),
+        link: first.ok_or("link")?.generation(),
+    };
+    test(&mut registry, pair, group)
+}
+fn install(keys: &mut Keys<[u8; 32]>, algorithm: Algorithm) -> TestResult {
+    let mut material = Some([0x59; 32]);
+    let mut retired = None;
+    let Install::Program(operation) =
+        check(keys.stage(0, algorithm, None, &mut material, &mut retired))?
+    else {
+        return Err("install".to_owned());
+    };
+    check(keys.finish_install(operation, Outcome::Accepted))
+}
+const fn origin(device: u8) -> Origin {
+    Origin {
+        device,
+        boot: if device == 0 { BOOT } else { BOOT2 },
+        link: Some(device),
+        pdev: Some(0),
+    }
+}
+fn header(device: u8, cipher: u8, aggregate: bool) -> [u8; 26] {
+    let mut header = [0; 26];
+    let fc = 0x0188u16 | (u16::from(cipher != 7) << 14);
+    header[..2].copy_from_slice(&fc.to_le_bytes());
+    header[4..10].copy_from_slice(&LOCAL);
+    header[10..16].copy_from_slice(if device == 0 { &A } else { &B });
+    header[16..22].copy_from_slice(&DA);
+    header[22..24].copy_from_slice(&0x1230u16.to_le_bytes());
+    header[24] = 7 | (u8::from(aggregate) << 7);
+    header
+}
+fn descriptor(
+    device: u8,
+    cipher: u8,
+    aggregate: bool,
+    format: u8,
+    length: usize,
+    pn: u64,
+    position: (bool, bool),
+) -> Result<Metadata, String> {
+    let mut bytes = [0; 128];
+    let (first, last) = position;
+    bytes[10..12].copy_from_slice(
+        &((7u16 << 3) | (u16::from(first) << 12) | (u16::from(last) << 13) | (1 << 2))
+            .to_le_bytes(),
+    );
+    bytes[16..20].copy_from_slice(&check(u32::try_from(length))?.to_le_bytes());
+    bytes[20..24].copy_from_slice(&(u32::from(format) << 8).to_le_bytes());
+    bytes[47] = 128;
+    bytes[52..60].copy_from_slice(&pn.to_le_bytes());
+    bytes[68..72].copy_from_slice(&(u32::from(cipher) << 2).to_le_bytes());
+    bytes[72..76]
+        .copy_from_slice(&(u32::from(MLD_BIT | 9) | (u32::from(device) << 16)).to_le_bytes());
+    bytes[82..84].copy_from_slice(&12u16.to_le_bytes());
+    bytes[84..88].copy_from_slice(&((0x123u32 << 20) | 0x2df).to_le_bytes());
+    let header = header(device, cipher, aggregate);
+    bytes[96..120].copy_from_slice(&header[..24]);
+    bytes[126..128].copy_from_slice(&header[24..]);
+    check(Metadata::decode(&bytes, &bytes))
+}
+fn ethernet(device: u8, protocol: u16) -> Vec<u8> {
+    let mut frame = DA.to_vec();
+    frame.extend_from_slice(if device == 0 { &A } else { &B });
+    frame.extend_from_slice(&protocol.to_be_bytes());
+    frame.extend_from_slice(b"payload");
+    frame
+}
+fn route(device: u8, metadata: Metadata, peer: u32) -> Result<Route, String> {
+    let mut ring = [0; 32];
+    ring[8..12].copy_from_slice(&((1u32 << 27) | (7 << 28)).to_le_bytes());
+    ring[12..16].copy_from_slice(&peer.to_le_bytes());
+    ring[16..20].copy_from_slice(
+        &(u32::from(metadata.msdu.first()) | (u32::from(metadata.msdu.last()) << 1)).to_le_bytes(),
+    );
+    ring[28..32].copy_from_slice(&((u32::from(device) << 13) | 2).to_le_bytes());
+    let event = Event::Reo(check(ReoDestination::parse(&ring))?);
+    check(Route::from_events(
+        origin(device),
+        event,
+        event,
+        MetadataVersion::V0,
+    ))
+}
+fn part<'a>(
+    registry: &Registry<'_>,
+    tables: &KeyTables<'_, [u8; 32]>,
+    device: u8,
+    metadata: Metadata,
+    bytes: Span<'a>,
+) -> Result<Part<'a>, String> {
+    let binding = check(rx_admission::capture(
+        registry,
+        route(
+            device,
+            metadata,
+            u32::from(MLD_BIT | 9) | (u32::from(device) << 16),
+        )?,
+        metadata,
+        tables,
+    ))?;
+    Ok(Part {
+        binding,
+        metadata,
+        bytes,
+    })
+}
+struct Verify;
+impl MichaelVerifier<[u8; 32]> for Verify {
+    fn verify_stripped(&mut self, _part: &Part<'_>, _key: &[u8; 32]) -> bool {
+        false
+    }
+}
+#[test]
+fn split_mpdu_commits_once_across_mlo_and_rejects_stale_epoch() -> TestResult {
+    with_registry(|registry, scope, _| {
+        let mut keys = Keys::new(scope, false);
+        install(&mut keys, Algorithm::Gcmp256)?;
+        let mut tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let first = ethernet(0, 0x0800);
+        let last = ethernet(0, 0x888e);
+        let a = part(
+            registry,
+            &tables,
+            0,
+            descriptor(0, 10, true, 2, first.len(), 5, (true, false))?,
+            Span::linear(&first),
+        )?;
+        let b = part(
+            registry,
+            &tables,
+            0,
+            descriptor(0, 10, true, 2, last.len(), 5, (false, true))?,
+            Span::linear(&last),
+        )?;
+        let bad = part(
+            registry,
+            &tables,
+            0,
+            descriptor(0, 10, true, 2, last.len(), 6, (false, true))?,
+            Span::linear(&last),
+        )?;
+        let mut output = [None; 2];
+        assert_eq!(
+            rx_admission::admit(
+                registry,
+                &[a, bad],
+                &mut tables,
+                POLICY,
+                &mut Verify,
+                &mut output
+            )
+            .err(),
+            Some(Error::ChangedBinding)
+        );
+        assert!(output.iter().all(Option::is_none));
+        let admitted = check(rx_admission::admit(
+            registry,
+            &[a, b],
+            &mut tables,
+            POLICY,
+            &mut Verify,
+            &mut output,
+        ))?;
+        let Admitted::Protected(proof) = admitted else {
+            return Err("no proof".to_owned());
+        };
+        assert_eq!(proof.range(), (number(5)?, number(5)?));
+        assert_eq!(output.iter().flatten().count(), 2);
+        output.fill(None);
+        assert!(
+            rx_admission::admit(
+                registry,
+                &[a, b],
+                &mut tables,
+                POLICY,
+                &mut Verify,
+                &mut output
+            )
+            .is_err()
+        );
+        assert!(output.iter().all(Option::is_none));
+        let cross = ethernet(1, 0x0800);
+        let p = part(
+            registry,
+            &tables,
+            1,
+            descriptor(1, 10, false, 2, cross.len(), 5, (true, true))?,
+            Span::linear(&cross),
+        )?;
+        assert_eq!(
+            rx_admission::admit(
+                registry,
+                &[p],
+                &mut tables,
+                POLICY,
+                &mut Verify,
+                &mut output[..1]
+            )
+            .err(),
+            Some(Error::Key(wireless_mac80211::rx_security::Error::Replay))
+        );
+        let p = part(
+            registry,
+            &tables,
+            1,
+            descriptor(1, 10, false, 2, cross.len(), 7, (true, true))?,
+            Span::linear(&cross),
+        )?;
+        let keys = tables.pairwise.as_deref_mut().ok_or("keys")?;
+        let id = keys.live(0).ok_or("key")?;
+        let operation = check(keys.reprogram_quiesced(id))?;
+        check(keys.finish_install(operation, Outcome::Accepted))?;
+        assert_eq!(
+            rx_admission::admit(
+                registry,
+                &[p],
+                &mut tables,
+                POLICY,
+                &mut Verify,
+                &mut output[..1]
+            )
+            .err(),
+            Some(Error::ChangedBinding)
+        );
+        Ok(())
+    })
+}
+#[test]
+fn cleartext_control_port_and_raw_pn_validation() -> TestResult {
+    with_registry(|registry, scope, _| {
+        let mut keys = Keys::new(scope, false);
+        install(&mut keys, Algorithm::Gcmp256)?;
+        let mut tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        for protocol in [0x0800, 0x888e] {
+            let bytes = ethernet(0, protocol);
+            let p = part(
+                registry,
+                &tables,
+                0,
+                descriptor(0, 7, false, 2, bytes.len(), 0, (true, true))?,
+                Span::linear(&bytes),
+            )?;
+            let mut output = [None];
+            assert!(matches!(
+                check(rx_admission::admit(
+                    registry,
+                    &[p],
+                    &mut tables,
+                    POLICY,
+                    &mut Verify,
+                    &mut output
+                ))?,
+                Admitted::Open
+            ));
+            let received = output[0].ok_or("output")?;
+            assert_eq!(
+                received.deliveries(AggregateFormat::Plain).is_ok(),
+                protocol == 0x888e
+            );
+        }
+        let mut raw = header(0, 10, false).to_vec();
+        raw.extend_from_slice(&[9, 0, 0, 0x20, 0, 0, 0, 0]);
+        raw.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0, 8, 0]);
+        raw.extend_from_slice(b"data");
+        raw.resize(raw.len() + Cipher::Gcmp256.trailer(), 0);
+        let mut output = [None];
+        let bad = part(
+            registry,
+            &tables,
+            0,
+            descriptor(0, 10, false, 0, raw.len(), 8, (true, true))?,
+            Span::linear(&raw),
+        )?;
+        assert_eq!(
+            rx_admission::admit(
+                registry,
+                &[bad],
+                &mut tables,
+                POLICY,
+                &mut Verify,
+                &mut output
+            )
+            .err(),
+            Some(Error::InvalidProtection)
+        );
+        let metadata = descriptor(0, 10, false, 0, raw.len(), 9, (true, true))?;
+        let slices = [&raw[..27], &raw[27..]];
+        let good = part(registry, &tables, 0, metadata, check(Span::new(&slices))?)?;
+        check(rx_admission::admit(
+            registry,
+            &[good],
+            &mut tables,
+            POLICY,
+            &mut Verify,
+            &mut output,
+        ))?;
+        assert!(output[0].is_some());
+        Ok(())
+    })
+}
+#[test]
+fn tkip_mic_failure_leaves_floor_unchanged() -> TestResult {
+    with_registry(|registry, scope, _| {
+        let mut keys = Keys::new(scope, false);
+        install(&mut keys, Algorithm::Tkip)?;
+        let mut tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let header = header(0, 4, false);
+        let payload = [0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 1, 2, 3];
+        let mic = check(michael_mic(
+            [0x59; 8],
+            check(Frame::parse(&header))?,
+            Span::linear(&payload),
+        ))?;
+        let mut raw = header.to_vec();
+        raw.extend_from_slice(&[0, 0x20, 11, 0x20, 0, 0, 0, 0]);
+        raw.extend_from_slice(&payload);
+        raw.extend_from_slice(&mic);
+        raw.resize(raw.len() + Cipher::TkipMichael.trailer(), 0);
+        let metadata = descriptor(0, 4, false, 0, raw.len(), 11, (true, true))?;
+        let mut bad = raw.clone();
+        bad[34] ^= 1;
+        let p = part(registry, &tables, 0, metadata, Span::linear(&bad))?;
+        let mut output = [None];
+        assert_eq!(
+            rx_admission::admit(
+                registry,
+                &[p],
+                &mut tables,
+                POLICY,
+                &mut Verify,
+                &mut output
+            )
+            .err(),
+            Some(Error::MissingMic)
+        );
+        let keys = tables.pairwise.as_deref().ok_or("keys")?;
+        assert_eq!(
+            check(keys.floor(
+                keys.live(0).ok_or("key")?,
+                Traffic::Qos(wireless_ieee80211::qos::Tid::new(7).ok_or("TID")?)
+            ))?,
+            None
+        );
+        let slices = [&raw[..36], &raw[36..47], &raw[47..]];
+        let p = part(registry, &tables, 0, metadata, check(Span::new(&slices))?)?;
+        let proof = check(rx_admission::admit(
+            registry,
+            &[p],
+            &mut tables,
+            POLICY,
+            &mut Verify,
+            &mut output,
+        ))?;
+        assert!(matches!(proof, Admitted::Protected(_)));
+        Ok(())
+    })
+}
+
+fn multicast_descriptor(
+    device: u8,
+    from_ds: bool,
+    length: usize,
+    pn: u64,
+) -> Result<Metadata, String> {
+    let mut bytes = [0; 128];
+    let flag = if from_ds { 1 << 14 } else { 1 << 2 };
+    bytes[10..12].copy_from_slice(&((7u16 << 3) | (3 << 12) | (1 << 9) | flag).to_le_bytes());
+    bytes[16..20].copy_from_slice(&check(u32::try_from(length))?.to_le_bytes());
+    bytes[20..24].copy_from_slice(&(2u32 << 8).to_le_bytes());
+    bytes[47] = 128;
+    bytes[52..60].copy_from_slice(&pn.to_le_bytes());
+    bytes[68..72].copy_from_slice(&(10u32 << 2).to_le_bytes());
+    bytes[82..84].copy_from_slice(&12u16.to_le_bytes());
+    bytes[84..88].copy_from_slice(&((0x123u32 << 20) | 0x2df).to_le_bytes());
+    let mut header = header(device, 10, false);
+    let mut destination = DA;
+    destination[0] |= 1;
+    if from_ds {
+        header[1] = 0x42;
+        header[4..10].copy_from_slice(&destination);
+        header[16..22].copy_from_slice(&MLD);
+    } else {
+        header[16..22].copy_from_slice(&destination);
+    }
+    bytes[96..120].copy_from_slice(&header[..24]);
+    bytes[126..128].copy_from_slice(&header[24..26]);
+    check(Metadata::decode(&bytes, &bytes))
+}
+
+#[test]
+fn multicast_destination_routing_does_not_select_the_wrong_key_scope() -> TestResult {
+    with_registry(|registry, pairwise, group| {
+        let mut pair = Keys::new(pairwise, false);
+        install(&mut pair, Algorithm::Gcmp256)?;
+        let mut group_keys = Keys::new(group, true);
+        install(&mut group_keys, Algorithm::Gcmp256)?;
+        let mut tables = KeyTables {
+            pairwise: Some(&mut pair),
+            group: Some(&mut group_keys),
+        };
+        let mut bytes = ethernet(0, 0x0800);
+        bytes[0] |= 1;
+        let metadata = multicast_descriptor(0, false, bytes.len(), 6)?;
+        // Ring metadata deliberately has the invalid peer sentinel; for
+        // multicast DA the compact software peer ID is authoritative.
+        let binding = check(rx_admission::capture(
+            registry,
+            route(0, metadata, 0x3fff)?,
+            metadata,
+            &tables,
+        ))?;
+        let p = Part {
+            binding,
+            metadata,
+            bytes: Span::linear(&bytes),
+        };
+        let mut output = [None];
+        let Admitted::Protected(proof) = check(rx_admission::admit(
+            registry,
+            &[p],
+            &mut tables,
+            POLICY,
+            &mut Verify,
+            &mut output,
+        ))?
+        else {
+            return Err("expected pairwise proof".to_owned());
+        };
+        assert_eq!(proof.identity().scope, pairwise);
+        // Same PN on a real group-receiver frame uses the independent
+        // link GTK counter, not the already advanced pairwise domain.
+        bytes[6..12].copy_from_slice(&MLD);
+        let metadata = multicast_descriptor(0, true, bytes.len(), 6)?;
+        let binding = check(rx_admission::capture(
+            registry,
+            route(0, metadata, 0x3fff)?,
+            metadata,
+            &tables,
+        ))?;
+        let p = Part {
+            binding,
+            metadata,
+            bytes: Span::linear(&bytes),
+        };
+        let policy = Policy {
+            role: Role::Station,
+            ..POLICY
+        };
+        let mut group_output = [None];
+        let Admitted::Protected(proof) = check(rx_admission::admit(
+            registry,
+            &[p],
+            &mut tables,
+            policy,
+            &mut Verify,
+            &mut group_output,
+        ))?
+        else {
+            return Err("expected group proof".to_owned());
+        };
+        assert_eq!(proof.identity().scope, group);
+        let metadata = multicast_descriptor(1, true, bytes.len(), 7)?;
+        assert_eq!(
+            rx_admission::capture(registry, route(1, metadata, 0x3fff)?, metadata, &tables),
+            Err(Error::WrongScope)
+        );
+        Ok(())
+    })
+}

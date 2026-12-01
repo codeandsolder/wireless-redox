@@ -39,8 +39,12 @@ fn main() -> io::Result<()> {
         let frame =
             Frame::parse(&header).map_err(|error| io::Error::other(format!("{error:?}")))?;
         output.write_all(
-            &michael_mic(key, frame, payload)
-                .map_err(|error| io::Error::other(format!("{error:?}")))?,
+            &michael_mic(
+                key,
+                frame,
+                wireless_ieee80211::scatter::Span::linear(payload),
+            )
+            .map_err(|error| io::Error::other(format!("{error:?}")))?,
         )?;
     }
     input.flush()?;
