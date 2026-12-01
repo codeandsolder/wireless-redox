@@ -123,12 +123,20 @@ impl Slot {
 /// must implement the appropriate Linux barriers and pointer write (shared
 /// LMAC memory or UMAC MMIO), not just an atomic release store. The backend
 /// must not independently advance host pointers or reset the hardware.
-pub trait Io {
+pub trait RemoteIo {
     fn read_remote(&mut self) -> u32;
     /// Order descriptor access after observing remote pointer progress.
     fn acquire_remote(&mut self);
+}
+
+/// Backend for a host-produced ring.
+pub trait SourceIo: RemoteIo {
     /// Order descriptor writes before publishing a source head.
     fn publish_head(&mut self, offset_words: u32);
+}
+
+/// Backend for a host-consumed ring.
+pub trait DestinationIo: RemoteIo {
     /// Order descriptor reads before returning slots to the device.
     fn publish_tail(&mut self, offset_words: u32);
 }
@@ -145,7 +153,7 @@ pub struct Source<B> {
     reclaimed: u32,
 }
 
-impl<B: Io> Source<B> {
+impl<B: SourceIo> Source<B> {
     /// Start a fresh ring whose host/device cursors are all zero.
     /// The caller must initialize the backend before passing ownership.
     pub const fn new(geometry: Geometry, io: B) -> Self {
@@ -254,7 +262,12 @@ impl<B: Io> Source<B> {
     /// Publish all successfully staged entries in one ordered doorbell.
     /// The adapter must implement the appropriate DMA/MMIO barrier.
     pub fn publish(&mut self) -> u32 {
-        self.publish_with(|_| {})
+        let count = self.staged();
+        if count != 0 {
+            self.published = self.head;
+            self.io.publish_head(self.geometry.offset(self.head));
+        }
+        count
     }
 
     pub(crate) fn publish_with(&mut self, mut before: impl FnMut(Slot)) -> u32 {
@@ -267,9 +280,7 @@ impl<B: Io> Source<B> {
             before(self.geometry.slot(index));
             index = self.geometry.next(index);
         }
-        self.published = self.head;
-        self.io.publish_head(self.geometry.offset(self.head));
-        count
+        self.publish()
     }
 }
 
@@ -284,7 +295,7 @@ pub struct Destination<B> {
     remote: u32,
 }
 
-impl<B: Io> Destination<B> {
+impl<B: DestinationIo> Destination<B> {
     /// Start a fresh initialized ring with zero host/device cursors.
     pub const fn new(geometry: Geometry, io: B) -> Self {
         Self {

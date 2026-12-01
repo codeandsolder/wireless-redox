@@ -9,7 +9,7 @@
 use core::mem::ManuallyDrop;
 use core::num::{NonZeroU16, NonZeroU64};
 
-use crate::srng::{self, Io, Slot, Source};
+use crate::srng::{self, Slot, Source, SourceIo};
 use crate::transport::BootIdentity;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -202,7 +202,7 @@ pub struct CommandRing<'a, B, T> {
     pending: &'a mut [Option<Pending<T>>],
 }
 
-impl<'a, B: Io, T> CommandRing<'a, B, T> {
+impl<'a, B: SourceIo, T> CommandRing<'a, B, T> {
     /// Bind an empty pending table to a freshly initialized source ring.
     ///
     /// # Errors
@@ -644,11 +644,11 @@ impl<T> Queue<T> {
             attempt,
             operation,
         };
+        self.attempt = attempt.get();
         if let Err(error) = submit(ticket) {
             self.retry(operation, now_ms);
             return Err(QueueStageError::Submit(error));
         }
-        self.attempt = attempt.get();
         self.state = State::InFlight {
             ticket,
             since_ms: now_ms,
