@@ -9,6 +9,8 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 
+use crate::transport::BootIdentity;
+
 pub const COMPLETION_BYTES: usize = 32;
 pub const SPT_ENTRIES: u16 = 512;
 pub const COOKIE_PAGES: u16 = 2048;
@@ -60,6 +62,7 @@ pub enum Error {
     DuplicatePage,
     UnknownCookie,
     UnknownConversion,
+    WrongBoot,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -341,6 +344,7 @@ impl ConversionPage {
 /// Binary search keeps the converted fast path independent of packet count.
 #[derive(Debug)]
 pub struct Directory<'a> {
+    boot: BootIdentity,
     pages: &'a [ConversionPage],
     registered: [u64; 32],
 }
@@ -348,7 +352,7 @@ pub struct Directory<'a> {
 impl<'a> Directory<'a> {
     /// # Errors
     /// Rejects duplicate primary pages and unsorted/overlapping ranges.
-    pub fn new(pages: &'a [ConversionPage]) -> Result<Self, Error> {
+    pub fn new(boot: BootIdentity, pages: &'a [ConversionPage]) -> Result<Self, Error> {
         let mut registered = [0u64; 32];
         let mut previous_end = 0;
         for page in pages {
@@ -363,7 +367,11 @@ impl<'a> Directory<'a> {
             *word |= bit;
             previous_end = page.end;
         }
-        Ok(Self { pages, registered })
+        Ok(Self {
+            boot,
+            pages,
+            registered,
+        })
     }
 
     /// # Errors
@@ -407,13 +415,21 @@ impl<'a> Directory<'a> {
     /// an invalid cookie, and is intentionally not looked up at all.
     ///
     /// # Errors
-    /// Rejects a terminal completion whose cookie is not registered.
-    pub fn terminal(&self, completion: Completion) -> Result<Option<Terminal>, Error> {
+    /// Rejects a wrong ring epoch or a terminal completion whose cookie is not registered.
+    pub fn terminal(
+        &self,
+        boot: BootIdentity,
+        completion: Completion,
+    ) -> Result<Option<Terminal>, Error> {
+        if boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
         let Some(release) = completion.release() else {
             return Ok(None);
         };
         let cookie = self.resolve(completion.reference())?;
         Ok(Some(Terminal {
+            boot,
             cookie,
             release,
             completion,
@@ -424,12 +440,18 @@ impl<'a> Directory<'a> {
 /// Resolved terminal release; construction is restricted to the directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Terminal {
+    boot: BootIdentity,
     cookie: Cookie,
     release: Release,
     completion: Completion,
 }
 
 impl Terminal {
+    #[must_use = "preserve the completion ring epoch"]
+    pub const fn boot(self) -> BootIdentity {
+        self.boot
+    }
+
     #[must_use = "select the owner pool"]
     pub const fn cookie(self) -> Cookie {
         self.cookie

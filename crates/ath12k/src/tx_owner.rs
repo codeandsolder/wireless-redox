@@ -8,7 +8,8 @@
 //! Neither TCL descriptor consumption nor a WBM notification frees the owner.
 
 use core::mem::{ManuallyDrop, replace};
-use core::num::NonZeroU64;
+use core::num::{NonZeroU16, NonZeroU64};
+use core::ops::Range;
 
 use crate::transport::BootIdentity;
 use crate::wbm::{COOKIE_PAGES, Cookie, SPT_ENTRIES, Terminal};
@@ -24,6 +25,7 @@ pub enum Error {
     StaleReservation,
     NotPublished,
     OwnerUnavailable,
+    OccupiedOutput,
 }
 
 #[derive(Debug)]
@@ -304,7 +306,7 @@ impl<'a, T> Pool<'a, T> {
     /// while serialized with teardown; a disappearing pdev leaves its
     /// descriptor owned by teardown. The callback must not reenter the pool.
     ///
-    /// The observed boot comes from the completion ring's device context.
+    /// The terminal identity includes the completion ring's device context.
     /// The wire cookie lacks a serial: the hardware must not deliver a
     /// duplicate terminal completion after that physical slot is reused.
     ///
@@ -313,10 +315,10 @@ impl<'a, T> Pool<'a, T> {
     /// unchanged. Nonterminal notifications cannot construct a Terminal.
     pub fn claim(
         &mut self,
-        boot: BootIdentity,
         terminal: Terminal,
         eligible: impl FnOnce(&T) -> bool,
     ) -> Result<Retirement<T>, Error> {
+        let boot = terminal.boot();
         if boot != self.boot {
             return Err(Error::WrongBoot);
         }
@@ -373,5 +375,143 @@ impl<'a, T> Pool<'a, T> {
         };
         self.append_free(index);
         Ok(Some(owner))
+    }
+}
+
+/// Shared hardware pool geometry, allowing completion routing by cookie
+/// without reading any packet owner or taking any pool lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Layout {
+    first_page: u16,
+    pages_per_pool: NonZeroU16,
+    pools: NonZeroU16,
+}
+
+impl Layout {
+    /// # Errors
+    /// Rejects layouts extending beyond the primary-page wire field.
+    pub const fn new(
+        first_page: u16,
+        pages_per_pool: NonZeroU16,
+        pools: NonZeroU16,
+    ) -> Result<Self, Error> {
+        if first_page as u32 + pages_per_pool.get() as u32 * pools.get() as u32
+            > COOKIE_PAGES as u32
+        {
+            return Err(Error::InvalidGeometry);
+        }
+        Ok(Self {
+            first_page,
+            pages_per_pool,
+            pools,
+        })
+    }
+
+    /// # Errors
+    /// Rejects a cookie outside the TX pool range.
+    pub const fn pool(self, cookie: Cookie) -> Result<u16, Error> {
+        let Some(relative) = cookie.page().checked_sub(self.first_page) else {
+            return Err(Error::WrongPool);
+        };
+        let pool = relative / self.pages_per_pool.get();
+        if pool >= self.pools.get() {
+            return Err(Error::WrongPool);
+        }
+        Ok(pool)
+    }
+
+    /// # Errors
+    /// Rejects a nonexistent pool.
+    pub const fn first_page(self, pool: u16) -> Result<u16, Error> {
+        if pool >= self.pools.get() {
+            return Err(Error::WrongPool);
+        }
+        Ok(self.first_page + pool * self.pages_per_pool.get())
+    }
+
+    #[must_use = "allocate the exact slot count per pool"]
+    pub const fn slots_per_pool(self) -> usize {
+        self.pages_per_pool.get() as usize * SPT_ENTRIES as usize
+    }
+
+    /// Route valid releases in completion order. Holes, including rejected
+    /// descriptors, do not split consecutive acquisitions of the same pool.
+    /// The caller takes one pool lock per run and releases it before the
+    /// next run. Out-of-layout cookies are rejected when routing individual
+    /// records and do not belong to any run.
+    #[must_use = "process consecutive runs without nested pool locks"]
+    pub const fn runs(self, releases: &[Option<Terminal>]) -> Runs<'_> {
+        Runs {
+            layout: self,
+            releases,
+            cursor: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Run {
+    pub pool: u16,
+    pub records: Range<usize>,
+}
+
+#[derive(Debug)]
+pub struct Runs<'a> {
+    layout: Layout,
+    releases: &'a [Option<Terminal>],
+    cursor: usize,
+}
+
+impl Iterator for Runs<'_> {
+    type Item = Run;
+
+    fn next(&mut self) -> Option<Run> {
+        let mut current = None;
+        while let Some(record) = self.releases.get(self.cursor) {
+            if let Some(pool) = record.and_then(|release| self.layout.pool(release.cookie()).ok()) {
+                match current {
+                    Some((previous, _)) if pool != previous => break,
+                    None => current = Some((pool, self.cursor)),
+                    _ => {}
+                }
+            }
+            self.cursor += 1;
+        }
+        current.map(|(pool, start)| Run {
+            pool,
+            records: start..self.cursor,
+        })
+    }
+}
+
+impl<T> Pool<'_, T> {
+    /// Claim one run while the caller holds this pool's lock. The
+    /// output is preallocated; retire DMA and call TX status callbacks
+    /// only after releasing the pool lock.
+    ///
+    /// # Errors
+    /// Rejects mismatched or already occupied output storage before
+    /// transferring any owner. Individual failures remain in the output.
+    pub fn claim_batch(
+        &mut self,
+        releases: &[Option<Terminal>],
+        output: &mut [Option<Result<Retirement<T>, Error>>],
+        mut eligible: impl FnMut(&T) -> bool,
+    ) -> Result<usize, Error> {
+        if releases.len() != output.len() {
+            return Err(Error::InvalidGeometry);
+        }
+        if output.iter().any(Option::is_some) {
+            return Err(Error::OccupiedOutput);
+        }
+        let mut retired = 0;
+        for (release, result) in releases.iter().zip(output) {
+            if let Some(terminal) = release {
+                let claim = self.claim(*terminal, &mut eligible);
+                retired += usize::from(claim.is_ok());
+                *result = Some(claim);
+            }
+        }
+        Ok(retired)
     }
 }
