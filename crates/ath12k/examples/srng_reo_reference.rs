@@ -36,13 +36,13 @@ impl DestinationIo for Backend {
         self.host.set(words);
     }
 }
-fn random_word(state: &mut u32) -> u32 {
+const fn random_word(state: &mut u32) -> u32 {
     *state ^= *state << 13;
     *state ^= *state >> 17;
     *state ^= *state << 5;
     *state
 }
-fn distance(from: u32, to: u32, size: u32) -> u32 {
+const fn distance(from: u32, to: u32, size: u32) -> u32 {
     (to + size - from) % size
 }
 
@@ -59,10 +59,10 @@ fn ring_trace(out: &mut impl Write, entries: u32, stride: u32) -> io::Result<()>
             source.host.get() / stride,
             entries,
         );
-        let consumed = random_word(&mut random) % (occupied + 1);
+        let device_advance = random_word(&mut random) % (occupied + 1);
         source
             .remote
-            .set((source.remote.get() + consumed * stride) % geometry.words());
+            .set((source.remote.get() + device_advance * stride) % geometry.words());
         producer.refresh().map_err(error)?;
         producer.reclaim_consumed();
         let free = producer.free();
@@ -86,10 +86,10 @@ fn ring_trace(out: &mut impl Write, entries: u32, stride: u32) -> io::Result<()>
             destination.remote.get() / stride,
             entries,
         );
-        let produced = random_word(&mut random) % (entries - available);
+        let device_arrivals = random_word(&mut random) % (entries - available);
         destination
             .remote
-            .set((destination.remote.get() + produced * stride) % geometry.words());
+            .set((destination.remote.get() + device_arrivals * stride) % geometry.words());
         consumer.refresh().map_err(error)?;
         let ready = consumer.available();
         let next = if ready == 0 {
