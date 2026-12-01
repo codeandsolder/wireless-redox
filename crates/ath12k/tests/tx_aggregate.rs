@@ -105,7 +105,7 @@ fn ordinary_packet_uses_same_pool<E: Debug>(
     let mut ordinary = [Submission::new(Owner::Packet(77), command(7)?)];
     assert_eq!(
         check(
-            pool.submit_batch(&mut ring, &mut ordinary, Backend::write, |batch| backend
+            pool.submit_batch(ring, &mut ordinary, Backend::write, |batch| backend
                 .account(batch))
         )?,
         1
