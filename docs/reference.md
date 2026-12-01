@@ -464,3 +464,27 @@ MLO retains the logical QMI length while bounding the physical APSS
 span to the actual reservation, and compares both lengths and address
 across group members. No allocator, mapping, reset, or security policy
 is implied by a validated layout; those require the kernel adapter.
+
+### QMI discovery, host capability and service lifetime
+
+The QMI parity script additionally compares 4,096 full host-capability
+requests using the original host-capability EI schema and the original
+`ath12k_host_cap_hw_link_id_init` helper. Hardware link IDs follow WSI
+order, not discovery order. The three-chip table uses an exact 18-byte
+wire layout; host capability preserves the optional clock, M3, features,
+and MLO fields. Tests cover invalid chip/radio counts and duplicate WSI
+indices. `qmi_boot` implements PHY capability, indication registration,
+firmware status and readiness; its schema decoder checks duplicates,
+field sizes and mandatory unknown tags, including optional-field presence.
+
+`qmi_session` binds a serialized command lane to a boot generation,
+QRTR endpoint and service incarnation. A published timeout or malformed
+correlated response faults the session; it does not release firmware
+resources. Indications are independent of request correlation. IDs are
+never reused within the session. `qmi_group` requires all inventoried
+members to register before sealing a topology, prefers valid firmware
+image features over the single-chip QMI MLO flag, and requires unanimous
+firmware support for multi-chip MLO. Service loss invalidates the group.
+PHY fallback applies to absent/rejected firmware capability, not a
+transport failure. The platform adapter must bind the session and group
+with memory grants, board-data transfers and actual remoteproc lifecycle.
