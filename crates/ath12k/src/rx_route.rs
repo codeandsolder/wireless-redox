@@ -128,6 +128,7 @@ pub struct Group<'a> {
     devices: &'a [Device<'a>],
     links: [Option<Link>; LINKS],
     page_owner: [u8; COOKIE_PAGES as usize],
+    device_index: [u8; LINKS],
 }
 
 impl<'a> Group<'a> {
@@ -139,6 +140,7 @@ impl<'a> Group<'a> {
             return Err(Error::InvalidDevice);
         }
         let mut page_owner = [UNREGISTERED; COOKIE_PAGES as usize];
+        let mut device_index = [UNREGISTERED; LINKS];
         for (index, device) in devices.iter().enumerate() {
             if usize::from(device.id) >= LINKS {
                 return Err(Error::InvalidDevice);
@@ -150,6 +152,7 @@ impl<'a> Group<'a> {
                 return Err(Error::DuplicateDevice);
             }
             let index = u8::try_from(index).map_err(|_| Error::InvalidDevice)?;
+            device_index[usize::from(device.id)] = index;
             for page in 0..COOKIE_PAGES {
                 if device.directory.owns_page(page) {
                     let owner = &mut page_owner[usize::from(page)];
@@ -171,6 +174,7 @@ impl<'a> Group<'a> {
             devices,
             links,
             page_owner,
+            device_index,
         })
     }
 
@@ -191,6 +195,44 @@ impl<'a> Group<'a> {
             .ok_or(Error::Conversion(cookie::Error::UnknownCookie))
     }
 
+    fn source_origin(
+        &self,
+        ring_boot: BootIdentity,
+        entry: ReoDestination,
+    ) -> Result<Origin, Error> {
+        self.ring_boot(ring_boot)?;
+        if entry.captured_entries() != 0 {
+            return Err(Error::InlineCapture);
+        }
+        let link = entry.source_link();
+        let route = self.links[usize::from(link)].ok_or(Error::UnknownLink)?;
+        let device = self
+            .devices
+            .get(usize::from(self.device_index[usize::from(route.device)]))
+            .ok_or(Error::UnknownLink)?;
+        Ok(Origin {
+            device: device.id,
+            boot: device.directory.boot(),
+            link: Some(link),
+            pdev: Some(route.pdev),
+        })
+    }
+
+    /// # Errors
+    /// Requires a link descriptor and a valid current producer/source-link
+    /// route. Its link cookie is not resolved through the packet directory.
+    pub fn reo_link(
+        &self,
+        ring_boot: BootIdentity,
+        entry: ReoDestination,
+    ) -> Result<crate::rx_link::Arrival, Error> {
+        if entry.buffer_type() != BufferType::LinkDescriptor {
+            return Err(Error::LinkDescriptor);
+        }
+        let origin = self.source_origin(ring_boot, entry)?;
+        Ok(crate::rx_link::Arrival::new(origin, entry))
+    }
+
     /// # Errors
     /// Rejects stale group/ring identity, link descriptors (which have
     /// separate ownership), inline capture mode, mismatched source device,
@@ -198,28 +240,18 @@ impl<'a> Group<'a> {
     /// The kernel adapter must configure capture disabled and stop or
     /// skip captured inline entries rather than interpret them as RX descriptors.
     pub fn reo(&self, ring_boot: BootIdentity, entry: ReoDestination) -> Result<Resolved, Error> {
-        self.ring_boot(ring_boot)?;
         if entry.buffer_type() != BufferType::Msdu {
             return Err(Error::LinkDescriptor);
         }
-        if entry.captured_entries() != 0 {
-            return Err(Error::InlineCapture);
-        }
-        let link = entry.source_link();
-        let route = self.links[usize::from(link)].ok_or(Error::UnknownLink)?;
+        let origin = self.source_origin(ring_boot, entry)?;
         let cookie = entry.buffer().cookie;
         let device = self.device(cookie)?;
-        if device.id != route.device {
+        if device.id != origin.device {
             return Err(Error::WrongOrigin);
         }
         device.directory.resolve_pair(cookie, entry.converted())?;
         Ok(Resolved {
-            origin: Origin {
-                device: device.id,
-                boot: device.directory.boot(),
-                link: Some(link),
-                pdev: Some(route.pdev),
-            },
+            origin,
             cookie,
             event: Event::Reo(entry),
         })
