@@ -92,7 +92,9 @@ pub struct Wire {
     pub entrance: [u8; 32],
 }
 
-/// Retains both owners across unsuccessful staging attempts. The
+/// Retains both owners across unsuccessful staging attempts.
+///
+/// The
 /// adapter supplies an authenticated reassembled frame with the RX TLV
 /// length updated before mapping, and the original peer's queue identity.
 /// No direct-delivery fallback is implied by a failed injection.
@@ -171,8 +173,9 @@ impl<T> Request<T> {
         .encode()
         .map_err(Error::Wire)?;
         entries[..8].copy_from_slice(&packet);
-        let msdu_info = 3u32 | (u32::from(self.window.frame_bytes()) << 3) | (1 << 18) | (1 << 19);
-        entries[8..12].copy_from_slice(&msdu_info.to_le_bytes());
+        let subframe_info =
+            3u32 | (u32::from(self.window.frame_bytes()) << 3) | (1 << 18) | (1 << 19);
+        entries[8..12].copy_from_slice(&subframe_info.to_le_bytes());
         entries[12..16].copy_from_slice(&self.link.extension().to_le_bytes());
         let link = self.link.address();
         let mut entrance = [0; 32];

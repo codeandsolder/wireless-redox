@@ -481,7 +481,7 @@ impl<'a> Pool<'a> {
         self.check_claim(&link.claim)
     }
 
-    pub(crate) fn publish_fragment(&mut self, index: usize) {
+    pub(crate) const fn publish_fragment(&mut self, index: usize) {
         self.slots[index] = State::Device;
     }
 
