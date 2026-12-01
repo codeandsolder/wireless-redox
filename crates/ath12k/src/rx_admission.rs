@@ -134,6 +134,9 @@ impl Route {
         packet: &crate::rx_msdu::Packet<'_, T>,
         version: MetadataVersion,
     ) -> Result<Self, Error> {
+        if packet.reinjected() {
+            return Err(Error::InvalidRoute);
+        }
         Self::from_events(
             packet.origin(),
             packet.first_event(),
@@ -509,4 +512,55 @@ fn admit_inner<'a, K: AsRef<[u8]>>(
         }
     }
     Ok(Admitted::Protected(table.commit_authenticated(ticket)?))
+}
+
+/// Consume the authenticated fragment-range evidence on its exact returned
+/// streaming DMA owner, then commit the full PN range after ordered REO.
+///
+/// # Errors
+/// Rejects unrelated owners, stale key/queue epochs, invalid reconstructed
+/// metadata and replay. A rejected packet cannot be re-admitted.
+pub fn admit_reinjected<'a, K, T: crate::rx_fragment::ReplayOwner, Q>(
+    registry: &Registry<'_>,
+    keys: Option<&mut Keys<K>>,
+    queue: &crate::reo::Queue<Q>,
+    fragment: &'a mut crate::rx_msdu::Fragment<T>,
+    policy: Policy,
+    bytes: impl for<'b> Fn(&'b T) -> &'b [u8],
+) -> Result<(Received<'a>, Admitted), crate::rx_fragment::Error> {
+    use crate::{rx_fragment::Error, rx_owner::Mapping};
+    let Mapping::Reinjected(window) = fragment.buffer.mapping() else {
+        return Err(Error::WrongOwner);
+    };
+    let Event::Reo(event) = fragment.buffer.event() else {
+        return Err(Error::WrongOwner);
+    };
+    if event.reason() != PushReason::Routing
+        || !event.msdu().first()
+        || !event.msdu().last()
+        || fragment.offset != rx_compact::DESCRIPTOR_BYTES_U16
+        || fragment.length != window.frame_bytes()
+    {
+        return Err(Error::WrongOwner);
+    }
+    let evidence = fragment
+        .buffer
+        .owner_mut()
+        .replay_slot()
+        .and_then(crate::rx_fragment::ReplaySlot::take)
+        .ok_or(Error::WrongOwner)?;
+    let data = bytes(fragment.buffer.owner());
+    let metadata = Metadata::decode(data, data).map_err(Error::Compact)?;
+    let start = usize::from(fragment.offset);
+    let raw = data
+        .get(start..start + usize::from(fragment.length))
+        .ok_or(Error::InvalidExtent)?;
+    evidence.admit(
+        registry,
+        keys,
+        queue,
+        (fragment.buffer.origin(), metadata),
+        raw,
+        policy,
+    )
 }

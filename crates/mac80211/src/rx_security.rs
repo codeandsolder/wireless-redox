@@ -645,6 +645,19 @@ impl<K> Keys<K> {
         })
     }
 
+    /// Revalidate an outstanding replay ticket without committing it.
+    ///
+    /// # Errors
+    /// The programming epoch must still be live and no intervening packet
+    /// may have advanced the floor through the first number.
+    pub fn check_ticket(&self, ticket: &Ticket) -> Result<(), Error> {
+        let record = self.record(ticket.identity)?;
+        if self.blocked || record.phase != Phase::Live || record.epoch != ticket.epoch {
+            return Err(Error::WrongPhase);
+        }
+        check_floor(record.last[ticket.traffic.index()], ticket.first)
+    }
+
     /// Commit only after authentication (and a deferred whole-MSDU MIC
     /// when required). Do not commit at raw DMA arrival before reorder.
     ///

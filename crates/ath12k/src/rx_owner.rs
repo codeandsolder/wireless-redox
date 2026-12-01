@@ -13,7 +13,9 @@ use crate::{
     cookie::Cookie,
     cookie_pool::{self, Identity, Layout, Pool as CookiePool},
     release_layout::RxManagers,
-    reo, rx_link, rx_reinject,
+    reo,
+    rx_fragment::{Live, ReplayOwner},
+    rx_link, rx_reinject,
     rx_route::{Event, Origin, Resolved},
     rx_wire::{self, REFILL_BYTES, Window},
     srng::{self, Slot, Source, SourceIo},
@@ -387,14 +389,18 @@ impl<'a, T> Pool<'a, T> {
     /// A failed write, full ring or exhausted cookie pool retains both
     /// owners in the request. Queue replacement, wrong origin, wrong
     /// geometry and invalid ring progress reject publication.
-    pub fn reinject<B: SourceIo, Q, E>(
+    pub fn reinject<B: SourceIo, Q, E, K>(
         &mut self,
         links: &mut rx_link::Pool<'_>,
         queue: &reo::Queue<Q>,
+        live: &Live<'_, '_, K>,
         ring: &mut Source<B>,
         pending: &mut Option<rx_reinject::Request<T>>,
         write: impl FnOnce(&mut B, Slot, &rx_reinject::Wire) -> Result<(), E>,
-    ) -> Result<RefillReport<E>, Error> {
+    ) -> Result<RefillReport<E>, Error>
+    where
+        T: ReplayOwner,
+    {
         if ring.geometry().stride_words() != 8 {
             return Err(Error::InvalidRing);
         }
@@ -403,6 +409,7 @@ impl<'a, T> Pool<'a, T> {
         }
         let request = pending.as_mut().ok_or(Error::MissingBuffer)?;
         request.check_queue(queue).map_err(Error::Reinjection)?;
+        request.check_live(live).map_err(Error::Reinjection)?;
         if request.link.origin().boot != self.slots.boot() {
             return Err(Error::Pool(cookie_pool::Error::WrongBoot));
         }

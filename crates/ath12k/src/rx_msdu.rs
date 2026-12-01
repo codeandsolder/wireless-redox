@@ -394,6 +394,14 @@ pub struct Packet<'a, T> {
 }
 
 impl<T> Packet<'_, T> {
+    /// Reinjected packets require their original fragment replay ticket.
+    pub fn reinjected(&self) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|buffer| matches!(buffer.mapping(), Mapping::Reinjected(_)))
+    }
+
     #[must_use = "route the complete packet to its originating pdev"]
     pub const fn origin(&self) -> Origin {
         self.geometry.origin
