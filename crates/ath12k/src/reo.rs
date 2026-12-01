@@ -731,3 +731,57 @@ impl<T> Queue<T> {
         }
     }
 }
+
+/// Failures while encoding or writing an actual REO command descriptor.
+#[derive(Debug)]
+pub enum DescriptorError<E> {
+    Wire(crate::reo_wire::Error),
+    Write(E),
+}
+
+impl<B: SourceIo> CommandRing<'_, B, Ticket> {
+    /// Stage the next queue retirement operation, if eligible, on this
+    /// command ring. Neither the queue nor its status slot is published
+    /// until the caller explicitly publishes the ring after staging.
+    ///
+    /// # Errors
+    /// A mismatched boot, unavailable slot or failed descriptor write
+    /// retains the queue owner and cannot advance retirement.
+    pub fn stage_queue<T, E>(
+        &mut self,
+        queue: &mut Queue<T>,
+        now_ms: u64,
+        now_ns: u64,
+        write: impl FnOnce(&mut B, Slot, &[u8; crate::reo_wire::COMMAND_BYTES]) -> Result<(), E>,
+    ) -> Result<bool, QueueStageError<StageError<DescriptorError<E>, Ticket>>> {
+        if queue.allocation.id.boot != self.boot {
+            return Err(QueueStageError::State(Error::WrongBoot));
+        }
+        queue.stage(now_ms, |ticket| {
+            let command = crate::reo_wire::Command::Retire(ticket.operation);
+            self.stage(command.kind(), Some(ticket), now_ns, |io, slot, header| {
+                let entry = command.encode(header).map_err(DescriptorError::Wire)?;
+                write(io, slot, &entry).map_err(DescriptorError::Write)
+            })
+            .map(|_| ())
+        })
+    }
+}
+
+impl<T> Queue<T> {
+    /// Apply a completion returned by the command ring, including any
+    /// cache-controller error decoded from the status descriptor.
+    ///
+    /// # Errors
+    /// Rejects an unrelated command kind, allocation or attempt.
+    pub fn apply_completion(
+        &mut self,
+        completion: Completion<Ticket>,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        if completion.status.kind() != completion.owner.operation.kind() {
+            return Err(Error::WrongTicket);
+        }
+        self.complete(completion.owner, completion.status.outcome(), now_ms)
+    }
+}

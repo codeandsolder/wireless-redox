@@ -51,14 +51,16 @@ impl Backend {
     }
     fn write(&mut self, slot: Slot) -> Result<(), Error> {
         self.0
-            .borrow_mut()
+            .try_borrow_mut()
+            .map_err(|_| Error::InvalidGeometry)?
             .events
             .push(Event::Write(slot.offset_words()));
         Ok(())
     }
     fn consume(&mut self, slot: Slot) -> Result<(), Error> {
         self.0
-            .borrow_mut()
+            .try_borrow_mut()
+            .map_err(|_| Error::InvalidGeometry)?
             .events
             .push(Event::Consume(slot.offset_words()));
         Ok(())

@@ -5,9 +5,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wireless_ath12k::{
     reo::{
-        self, Allocation, AllocationId, CommandHeader, CommandRing, Error, Kind, Operation,
-        Outcome, Peer, Pending, Queue, QueueStageError, Reference, StageFailure, State, Status,
-        Ticket, Tid,
+        Allocation, AllocationId, CommandHeader, CommandRing, Error, Kind, Operation, Outcome,
+        Peer, Pending, Queue, QueueStageError, Reference, StageFailure, State, Status, Ticket, Tid,
     },
     srng::{Geometry, RemoteIo, Slot, Source, SourceIo},
     transport::BootIdentity,
@@ -67,6 +66,9 @@ impl SourceIo for Backend {
 }
 impl Backend {
     fn encode(&mut self, slot: Slot, header: CommandHeader) -> Result<(), Error> {
+        if u32::from(header.number.get()) != slot.index() + 1 {
+            return Err(Error::InvalidCommandNumber);
+        }
         self.0
             .borrow_mut()
             .writes
@@ -154,7 +156,7 @@ fn ring_slot_remains_reserved_after_device_consumes_descriptor() -> Result<(), E
         .ok_or(Error::WrongState)?;
     assert!(matches!(full.reason, StageFailure::State(Error::RingFull)));
     assert_eq!(full.owner, Some(11));
-    assert!(backend.0.borrow().published.is_empty());
+    assert_eq!(backend.0.borrow().published, [] as [u32; 0]);
     assert_eq!(ring.publish(), 2);
     assert_eq!(ring.oldest_pending_ns(200), Some(100));
     backend.0.borrow_mut().remote = 20;
