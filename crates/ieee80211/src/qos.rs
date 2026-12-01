@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Traffic identifiers and the common QoS Control wire field.
+//! Traffic identifiers and the common `QoS` Control wire field.
 
 /// A four-bit traffic identifier (TID).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -21,7 +21,7 @@ impl Tid {
     }
 }
 
-/// Common QoS acknowledgement policy bits.
+/// Common `QoS` acknowledgement policy bits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AckPolicy {
     Normal,
@@ -30,7 +30,7 @@ pub enum AckPolicy {
     BlockAck,
 }
 
-/// QoS Control. Interpretation of its high octet depends on the frame and
+/// `QoS` Control. Interpretation of its high octet depends on the frame and
 /// station role (mesh control, TXOP, queue size, etc.); retain it verbatim.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QosControl(u16);

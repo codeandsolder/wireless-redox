@@ -31,7 +31,7 @@ impl Encoding {
     }
 }
 
-/// ADDBA acknowledgement policy, distinct from the per-frame QoS policy.
+/// ADDBA acknowledgement policy, distinct from the per-frame `QoS` policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Policy {
     Delayed,
