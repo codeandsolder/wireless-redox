@@ -354,3 +354,15 @@ payload lengths and RX split points. The C oracle covers the
 authenticated unicast/non-aggregate domain; native tests separately
 check hardware Ethernet formats, aggregate address policy, controlled
 ports and invalid descriptors.
+
+## WMI key commands
+
+`scripts/wmi-key-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+extracts the original `ath12k_wmi_vdev_install_key` body, WMI TLV tags,
+cipher/key enums and packed structures from the pinned backports archive.
+The minimal host harness compares the full command header and both TLVs
+byte-for-byte for 14,336 deterministic install/remove commands: supported
+data and management ciphers, all legal key indices and kinds, receive
+counters, TKIP MIC lengths, zeroed reserved fields and synthetic key bytes.
+Native tests independently cover completion parsing, unpublished cancellation,
+boot/target/operation matching and timeout poisoning.
