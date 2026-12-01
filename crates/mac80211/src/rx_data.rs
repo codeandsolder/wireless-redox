@@ -84,6 +84,34 @@ const fn multicast(address: [u8; 6]) -> bool {
     address[0] & 1 != 0
 }
 
+/// Validate the distribution and reflection policy independent of the
+/// backing packet geometry.
+///
+/// # Errors
+/// Rejects non-data frames, invalid DS routing and reflected multicast.
+pub fn check_header(
+    frame: Frame<'_>,
+    role: Role,
+    local_address: [u8; 6],
+) -> Result<Addresses, Error> {
+    let control = frame.control();
+    if control.frame_type() != FrameType::Data || control.subtype() & 4 != 0 {
+        return Err(Error::NoData);
+    }
+    let addresses = frame.addresses().ok_or(Error::Truncated)?;
+    if !role.accepts_ds(control.is_to_ds(), control.is_from_ds()) {
+        return Err(Error::InvalidDistribution);
+    }
+    if !control.is_to_ds()
+        && control.is_from_ds()
+        && multicast(addresses.destination)
+        && addresses.source == local_address
+    {
+        return Err(Error::ReflectedMulticast);
+    }
+    Ok(addresses)
+}
+
 impl<'a> Data<'a> {
     /// Check data presence, DS routing and reflection. An explicit offset
     /// allows a driver to account for a retained crypto header after
@@ -98,21 +126,8 @@ impl<'a> Data<'a> {
         local_address: [u8; 6],
         data_offset: usize,
     ) -> Result<Self, Error> {
+        let addresses = check_header(frame, role, local_address)?;
         let control = frame.control();
-        if control.frame_type() != FrameType::Data || control.subtype() & 4 != 0 {
-            return Err(Error::NoData);
-        }
-        let addresses = frame.addresses().ok_or(Error::Truncated)?;
-        if !role.accepts_ds(control.is_to_ds(), control.is_from_ds()) {
-            return Err(Error::InvalidDistribution);
-        }
-        if !control.is_to_ds()
-            && control.is_from_ds()
-            && multicast(addresses.destination)
-            && addresses.source == local_address
-        {
-            return Err(Error::ReflectedMulticast);
-        }
         let body = frame.body().get(data_offset..).ok_or(Error::Truncated)?;
         Ok(Self {
             role,
@@ -186,21 +201,58 @@ impl<'a> Data<'a> {
             }
             (_, AggregateFormat::Plain) => Aggregate::parse(self.body, Layout::Plain)?,
         };
-        let (check_destination, check_source) = if self.four_address || self.role == Role::Mesh {
-            (false, false)
-        } else {
-            match self.role {
-                Role::AccessPoint | Role::ApVlan | Role::P2pGo => (false, true),
-                Role::Station | Role::P2pClient => (true, admission.direct_link_peer),
-                _ => (true, true),
-            }
-        };
+        let (destination, source) = subframe_addresses(
+            self.role,
+            self.addresses,
+            self.four_address,
+            admission.direct_link_peer,
+        );
         Ok(ReceivedAggregate {
             aggregate,
-            destination: check_destination.then_some(self.addresses.destination),
-            source: check_source.then_some(self.addresses.source),
+            destination,
+            source,
         })
     }
+}
+
+/// Derive address checks shared by software and hardware A-MSDU deaggregation.
+#[must_use = "enforce address policy on every delivered subframe"]
+pub const fn subframe_addresses(
+    role: Role,
+    addresses: Addresses,
+    four_address: bool,
+    direct_link_peer: bool,
+) -> (Option<[u8; 6]>, Option<[u8; 6]>) {
+    let (destination, source) = if four_address || matches!(role, Role::Mesh) {
+        (false, false)
+    } else {
+        match role {
+            Role::AccessPoint | Role::ApVlan | Role::P2pGo => (false, true),
+            Role::Station | Role::P2pClient => (true, direct_link_peer),
+            _ => (true, true),
+        }
+    };
+    (
+        if destination {
+            Some(addresses.destination)
+        } else {
+            None
+        },
+        if source { Some(addresses.source) } else { None },
+    )
+}
+
+/// Apply the same subframe address policy regardless of hardware offload.
+#[must_use = "drop mismatched aggregate subframes"]
+pub fn subframe_allowed(
+    expected: (Option<[u8; 6]>, Option<[u8; 6]>),
+    destination: [u8; 6],
+    source: [u8; 6],
+) -> bool {
+    expected
+        .0
+        .is_none_or(|address| multicast(destination) || destination == address)
+        && expected.1.is_none_or(|address| source == address)
 }
 
 /// Legacy WEP/TKIP cannot safely carry A-MSDUs. Authentication and actual
@@ -255,9 +307,11 @@ impl<'a> ReceivedAggregate<'a> {
     /// for the forwarding stage.
     pub fn subframes(self) -> impl Iterator<Item = Subframe<'a>> {
         self.aggregate.subframes().filter(move |frame| {
-            self.destination
-                .is_none_or(|address| multicast(frame.destination) || frame.destination == address)
-                && self.source.is_none_or(|address| frame.source == address)
+            subframe_allowed(
+                (self.destination, self.source),
+                frame.destination,
+                frame.source,
+            )
         })
     }
 }

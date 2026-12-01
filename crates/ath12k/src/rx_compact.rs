@@ -24,6 +24,22 @@ pub enum Error {
     InvalidLength,
 }
 
+/// Translate the common HAL encryption enum into native receive layouts.
+#[must_use = "reject unsupported raw crypto layouts"]
+pub const fn cipher(code: u8) -> Option<wireless_mac80211::rx_fragments::raw::Cipher> {
+    use wireless_mac80211::rx_fragments::raw::Cipher;
+    match code {
+        2 => Some(Cipher::Tkip),
+        4 => Some(Cipher::TkipMichael),
+        6 => Some(Cipher::Ccmp128),
+        7 => Some(Cipher::Open),
+        8 => Some(Cipher::Ccmp256),
+        9 => Some(Cipher::Gcmp128),
+        10 => Some(Cipher::Gcmp256),
+        _ => None,
+    }
+}
+
 /// Completed MSDU fields. The original hardware flags remain available
 /// for later receive status and decapsulation decisions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

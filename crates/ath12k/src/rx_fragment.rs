@@ -51,19 +51,6 @@ pub enum Error {
     MissingFirst,
 }
 
-const fn cipher(code: u8) -> Result<Cipher, Error> {
-    match code {
-        2 => Ok(Cipher::Tkip),
-        4 => Ok(Cipher::TkipMichael),
-        6 => Ok(Cipher::Ccmp128),
-        7 => Ok(Cipher::Open),
-        8 => Ok(Cipher::Ccmp256),
-        9 => Ok(Cipher::Gcmp128),
-        10 => Ok(Cipher::Gcmp256),
-        _ => Err(Error::UnsupportedCipher),
-    }
-}
-
 /// A coherent link and its exact synchronized packet owner.
 #[derive(Debug)]
 pub struct Input<T> {
@@ -147,7 +134,8 @@ fn inspect<T>(
     {
         return Err(Error::InvalidMetadata);
     }
-    let received_cipher = cipher(metadata.mpdu.encryption())?;
+    let received_cipher =
+        crate::rx_compact::cipher(metadata.mpdu.encryption()).ok_or(Error::UnsupportedCipher)?;
     if received_cipher != session.context.cipher
         || (received_cipher != Cipher::Open && !metadata.msdu.decrypted())
     {
