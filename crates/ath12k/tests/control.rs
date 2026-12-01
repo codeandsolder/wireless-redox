@@ -69,7 +69,7 @@ fn htc_credit_only_and_payload_bounds() -> Result<(), htc::Error> {
     for length in 0..=u8::MAX {
         let mut frame = credit_only;
         frame[4] = length;
-        if length == 8 {
+        if matches!(length, 5 | 8) {
             assert!(htc::Frame::parse(&frame).is_ok());
         } else {
             assert!(htc::Frame::parse(&frame).is_err());
