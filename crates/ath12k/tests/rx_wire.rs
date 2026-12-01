@@ -76,8 +76,20 @@ fn wbm(
         ErrorSource::Rxdma => (reason << 17) | (code << 19),
         ErrorSource::Reo => (reason << 24) | (code << 26),
     };
-    let words = match converted {
-        Some(address) => {
+    let words = converted.map_or_else(
+        || {
+            [
+                0x0010_0000,
+                (cookie.raw() << 12) | (u32::from(WAVE7.rx().release()) << 8) | 0x12,
+                source_bits | reason_bits,
+                0xd800_0002,
+                0x1aba_1234,
+                5,
+                0,
+                0,
+            ]
+        },
+        |address| {
             let [va_low, va_high] = split64(address);
             [
                 va_low,
@@ -89,18 +101,8 @@ fn wbm(
                 0x0010_0000,
                 cookie.raw() << 8,
             ]
-        }
-        None => [
-            0x0010_0000,
-            (cookie.raw() << 12) | (u32::from(WAVE7.rx().release()) << 8) | 0x12,
-            source_bits | reason_bits,
-            0xd800_0002,
-            0x1aba_1234,
-            5,
-            0,
-            0,
-        ],
-    };
+        },
+    );
     check(WbmRelease::parse(&bytes(words), WAVE7.rx()))
 }
 

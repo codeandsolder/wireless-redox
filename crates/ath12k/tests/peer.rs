@@ -101,9 +101,9 @@ fn firmware_mld_and_device_local_namespaces() -> Result<(), Error> {
             let resolved = table.resolve(origin(spec), 42)?;
             assert_eq!(resolved.station, sta);
             assert_eq!(resolved.link, link);
-            assert_eq!(table.resolve(origin(spec), MLD_BIT | 17), Ok(resolved));
+            assert_eq!(table.resolve(origin(spec), MLD_BIT | 0x11), Ok(resolved));
             let metadata = PeerMetadata {
-                peer: MLD_BIT | 17,
+                peer: MLD_BIT | 0x11,
                 vdev: spec.vdev,
                 link: Some(LinkMetadata::Logical(spec.logical_link)),
                 device: Some(spec.device),
@@ -128,7 +128,7 @@ fn firmware_mld_and_device_local_namespaces() -> Result<(), Error> {
                     link: None,
                     ..origin(a)
                 },
-                MLD_BIT | 17
+                MLD_BIT | 0x11
             ),
             Err(Error::InvalidLink)
         );
@@ -138,7 +138,7 @@ fn firmware_mld_and_device_local_namespaces() -> Result<(), Error> {
                     link: Some(5),
                     ..origin(a)
                 },
-                MLD_BIT | 17
+                MLD_BIT | 0x11
             ),
             Err(Error::MetadataMismatch)
         );
