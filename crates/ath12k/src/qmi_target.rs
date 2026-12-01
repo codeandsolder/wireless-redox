@@ -20,7 +20,7 @@ fn optional<const N: usize>(value: Option<&[u8]>) -> Result<Option<[u8; N]>, Err
         .transpose()
 }
 
-fn bounded(value: &[u8], max: usize) -> Result<&[u8], Error> {
+const fn bounded(value: &[u8], max: usize) -> Result<&[u8], Error> {
     if value.len() > max {
         return Err(Error::LengthMismatch);
     }
@@ -79,10 +79,10 @@ fn memory(value: &[u8]) -> Result<[DeviceMemory; DEVICE_MEMORY_REGIONS], Error> 
         return Err(Error::LengthMismatch);
     }
     Ok(chunks.map(|chunk| {
-        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = chunk;
+        let (words, _) = chunk.as_chunks::<8>();
         DeviceMemory {
-            start: u64::from_le_bytes([a, b, c, d, e, f, g, h]),
-            size: u64::from_le_bytes([i, j, k, l, m, n, o, p]),
+            start: u64::from_le_bytes(words[0]),
+            size: u64::from_le_bytes(words[1]),
         }
     }))
 }

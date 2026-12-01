@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Serialized firmware bootstrap, before HTC/WMI runtime startup.
+//! Serialized firmware bootstrap and WLAN runtime control.
 //!
 //! The platform retains queued indication bytes until the current command
 //! completes. A deferred indication is not consumed. DMA mappings and
@@ -9,6 +9,7 @@ use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
     firmware_memory::{self, FixedLayout, Span},
+    htc,
     qmi::{self, Datagram, FirmwareResult, MemoryGrant, MemoryRequest, MessageId},
     qmi_boot::{self, PhyResponse, Ready, RegistrationResponse},
     qmi_download::{self, BoardKind, File, Transfer},
@@ -16,6 +17,8 @@ use crate::{
     qmi_host::HostCapabilities,
     qmi_session::{self, Identity, Session, Ticket},
     qmi_target::{self, DeviceResponse, Image, TargetResponse},
+    qmi_wlan::{self, Configuration, Mode, OperatingMode},
+    transport,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,6 +41,10 @@ pub enum Phase {
     AwaitFirmwareReady,
     AwaitMsi,
     Ready,
+    Configuration,
+    Mode,
+    Running,
+    Stopped,
     Faulted,
     Lost,
 }
@@ -105,6 +112,10 @@ pub enum Error {
     WrongFile,
     WrongImage,
     WrongBar,
+    MissingConfiguration,
+    TransportStarted,
+    Route(qmi_wlan::RouteError),
+    Transport(transport::Error),
     MissingDiscovery,
     MissingTarget,
     Wire(qmi::Error),
@@ -195,10 +206,10 @@ impl<'a> Grants<'a> {
                 }
                 let mut actual = grants.iter();
                 for entry in layout.entries() {
-                    if let Some(expected) = entry?.grant() {
-                        if actual.next() != Some(&expected) {
-                            return Err(Error::InvalidGrants);
-                        }
+                    if let Some(expected) = entry?.grant()
+                        && actual.next() != Some(&expected)
+                    {
+                        return Err(Error::InvalidGrants);
                     }
                 }
                 if actual.next().is_some() {
@@ -238,6 +249,8 @@ pub struct Boot<'a> {
     pending: Option<Pending>,
     transfer: Option<Transfer<'a>>,
     calibration_rejection: Option<FirmwareResult>,
+    configuration: Option<Configuration<'a>>,
+    transport_started: bool,
 }
 
 impl<'a> Boot<'a> {
@@ -255,6 +268,8 @@ impl<'a> Boot<'a> {
             pending: None,
             transfer: None,
             calibration_rejection: None,
+            configuration: None,
+            transport_started: false,
         }
     }
 
@@ -608,6 +623,115 @@ impl<'a> Boot<'a> {
         self.reserve(phase, image.message(), false, |id| image.encode(id, out))
     }
 
+    /// Configure firmware logging after firmware and platform readiness.
+    ///
+    /// # Errors
+    /// Requires the ready phase, an idle lane and sufficient output.
+    pub fn prepare_logging(
+        &mut self,
+        enabled: bool,
+        out: &mut [u8],
+    ) -> Result<(Ticket, usize), Error> {
+        self.reserve(Phase::Ready, MessageId::WLAN_INI, false, |id| {
+            qmi_wlan::logging(id, enabled, out)
+        })
+    }
+
+    /// Advertise the actual initialized CE geometry supplied by the adapter.
+    ///
+    /// # Errors
+    /// Requires acknowledged logging setup and valid configuration lengths.
+    pub fn prepare_configuration(
+        &mut self,
+        config: Configuration<'a>,
+        out: &mut [u8],
+    ) -> Result<(Ticket, usize), Error> {
+        let reserved = self.reserve(Phase::Configuration, MessageId::WLAN_CONFIG, false, |id| {
+            config.encode(id, out)
+        })?;
+        self.configuration = Some(config);
+        Ok(reserved)
+    }
+
+    /// # Errors
+    /// Requires acknowledged WLAN configuration and an idle command lane.
+    pub fn prepare_start(
+        &mut self,
+        mode: OperatingMode,
+        out: &mut [u8],
+    ) -> Result<(Ticket, usize), Error> {
+        self.reserve(Phase::Mode, MessageId::WLAN_MODE, false, |id| {
+            Mode::On(mode).encode(id, out)
+        })
+    }
+
+    /// Current runtime identity, only while the acknowledged WLAN mode is on.
+    ///
+    /// This authorizes starting HTC, not releasing any DMA mapping. The
+    /// controller remains the sole owner of the existing QMI command lane.
+    #[must_use = "bind runtime startup to the acknowledged service identity"]
+    pub const fn running_identity(&self) -> Option<Identity> {
+        if matches!(self.phase, Phase::Running) && self.pending.is_none() {
+            Some(self.session.identity())
+        } else {
+            None
+        }
+    }
+
+    /// Resolve service pipes from the acknowledged WLAN configuration.
+    ///
+    /// # Errors
+    /// Requires the running service and a valid bidirectional route.
+    pub fn service_pipes(
+        &self,
+        origin: Identity,
+        service: htc::Service,
+    ) -> Result<(u8, u8), Error> {
+        if self
+            .running_identity()
+            .ok_or(Error::WrongPhase(self.phase))?
+            != origin
+        {
+            return Err(Error::Session(qmi_session::Error::WrongService));
+        }
+        let config = self.configuration.ok_or(Error::MissingConfiguration)?;
+        config
+            .route(service)
+            .and_then(qmi_wlan::Route::paired)
+            .map_err(Error::Route)
+    }
+
+    /// Initialize HTC using the exact acknowledged CE mapping and boot identity.
+    ///
+    /// # Errors
+    /// Rejects stale callbacks, nonrunning firmware, invalid pipe or credit geometry.
+    pub fn start_transport(
+        &mut self,
+        origin: Identity,
+        ready: htc::Ready,
+        wmi_count: u8,
+    ) -> Result<transport::Transport, Error> {
+        let pipes = self.service_pipes(origin, htc::Service::CONTROL)?;
+        if self.transport_started {
+            return Err(Error::TransportStarted);
+        }
+        let transport = transport::Transport::new(origin.boot, ready, wmi_count, pipes)
+            .map_err(Error::Transport)?;
+        self.transport_started = true;
+        Ok(transport)
+    }
+
+    /// Request firmware shutdown without resetting the session identity.
+    ///
+    /// # Errors
+    /// Requires acknowledged startup and an idle lane. An acknowledged OFF
+    /// or service removal is not proof of DMA quiescence.
+    pub fn prepare_stop(&mut self, out: &mut [u8]) -> Result<(Ticket, usize), Error> {
+        self.reserve(Phase::Running, MessageId::WLAN_MODE, false, |id| {
+            Mode::Off.encode(id, out)
+        })
+    }
+
     /// # Errors
     /// Requires the exact current prepared command or file segment.
     pub fn publish(&mut self, ticket: Ticket) -> Result<(), Error> {
@@ -627,6 +751,9 @@ impl<'a> Boot<'a> {
         } else {
             self.session.cancel_prepared(ticket)?;
             self.pending = None;
+            if self.phase == Phase::Configuration {
+                self.configuration = None;
+            }
         }
         Ok(())
     }
@@ -699,6 +826,10 @@ impl<'a> Boot<'a> {
             Phase::MemoryRequested => Phase::AwaitMemoryReady,
             Phase::M3 if self.policy.auxiliary => Phase::Auxiliary,
             Phase::M3 | Phase::Auxiliary => Phase::AwaitFirmwareReady,
+            Phase::Ready => Phase::Configuration,
+            Phase::Configuration => Phase::Mode,
+            Phase::Mode => Phase::Running,
+            Phase::Running => Phase::Stopped,
             phase => return Err(Error::WrongPhase(phase)),
         };
         Ok(())

@@ -5,6 +5,7 @@
 //! publication and recovery. No Linux ABI or packet allocation here.
 #![no_std]
 
+pub mod ce_profile;
 pub mod cookie;
 pub mod cookie_pool;
 pub mod firmware_boot;
@@ -21,6 +22,7 @@ pub mod qmi_group;
 pub mod qmi_host;
 pub mod qmi_session;
 pub mod qmi_target;
+pub mod qmi_wlan;
 pub mod release_layout;
 pub mod reo;
 pub mod reo_wire;

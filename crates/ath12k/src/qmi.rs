@@ -24,6 +24,9 @@ pub enum Kind {
 pub struct MessageId(pub u16);
 
 impl MessageId {
+    pub const WLAN_MODE: Self = Self(0x22);
+    pub const WLAN_CONFIG: Self = Self(0x23);
+    pub const WLAN_INI: Self = Self(0x2f);
     pub const DEVICE_INFO: Self = Self(0x4c);
     pub const TARGET_CAPABILITY: Self = Self(0x24);
     pub const M3_INFO: Self = Self(0x3c);

@@ -446,3 +446,124 @@ fn qcn6432_hybrid_boot_requires_ini_bar_mapping_and_msi() -> Result<(), String> 
     assert_eq!(boot.phase(), Phase::Ready);
     Ok(())
 }
+
+fn runtime_ready() -> Result<Boot<'static>, String> {
+    let policy = Policy {
+        calibration: Calibration::None,
+        auxiliary: false,
+        ..POLICY
+    };
+    let mut boot = fixed_target(policy, GOOD)?;
+    let mut out = [0; 128];
+    let (ticket, _) = check(boot.prepare_image(Image::RemoteprocM3, &mut out))?;
+    accept(&mut boot, ticket, GOOD)?;
+    check(boot.ready_indication(ORIGIN, firmware_ready()))?;
+    Ok(boot)
+}
+
+#[test]
+fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_profile, htc,
+        qmi_wlan::{MAX_CONFIG_DATAGRAM, OperatingMode},
+    };
+    let mut boot = runtime_ready()?;
+    let mut out = [0; MAX_CONFIG_DATAGRAM];
+    let ready = htc::Ready {
+        credits: 16,
+        credit_size: 256,
+        max_endpoints: 9,
+        extended: None,
+    };
+    assert_eq!(boot.running_identity(), None);
+    assert!(matches!(
+        boot.start_transport(ORIGIN, ready, 1),
+        Err(Error::WrongPhase(Phase::Ready))
+    ));
+    assert_eq!(
+        boot.prepare_start(OperatingMode::Normal, &mut out),
+        Err(Error::WrongPhase(Phase::Ready))
+    );
+    let (logging, _) = check(boot.prepare_logging(true, &mut out))?;
+    accept(&mut boot, logging, GOOD)?;
+    let (config, _) = check(boot.prepare_configuration(ce_profile::WLAN, &mut out))?;
+    check(boot.cancel(config))?;
+    let (config, _) = check(boot.prepare_configuration(ce_profile::WLAN, &mut out))?;
+    assert!(config.header().transaction > logging.header().transaction);
+    accept(&mut boot, config, GOOD)?;
+    let (start, _) = check(boot.prepare_start(OperatingMode::Normal, &mut out))?;
+    check(boot.publish(start))?;
+    assert_eq!(boot.running_identity(), None);
+    assert_eq!(
+        boot.response(ORIGIN, reply(config, GOOD)),
+        Err(Error::Session(qmi_session::Error::WrongTransaction))
+    );
+    check(boot.response(ORIGIN, reply(start, GOOD)))?;
+    assert_eq!(boot.running_identity(), Some(ORIGIN));
+    assert_eq!(
+        check(boot.service_pipes(ORIGIN, htc::Service::HTT))?,
+        (4, 1)
+    );
+    let stale = Identity {
+        incarnation: ORIGIN.incarnation.saturating_add(1),
+        ..ORIGIN
+    };
+    assert!(matches!(
+        boot.start_transport(stale, ready, 1),
+        Err(Error::Session(qmi_session::Error::WrongService))
+    ));
+    let transport = check(boot.start_transport(ORIGIN, ready, 1))?;
+    let binding = transport
+        .binding(htc::Endpoint::CONTROL)
+        .ok_or("missing control binding")?;
+    assert_eq!((binding.tx_pipe, binding.rx_pipe), (0, 1));
+    assert!(matches!(
+        boot.start_transport(ORIGIN, ready, 1),
+        Err(Error::TransportStarted)
+    ));
+    let (stop, _) = check(boot.prepare_stop(&mut out))?;
+    assert_eq!(boot.running_identity(), None);
+    check(boot.cancel(stop))?;
+    assert_eq!(boot.running_identity(), Some(ORIGIN));
+    let (stop, _) = check(boot.prepare_stop(&mut out))?;
+    accept(&mut boot, stop, GOOD)?;
+    assert_eq!(boot.phase(), Phase::Stopped);
+    assert_eq!(boot.running_identity(), None);
+    assert!(boot.service_pipes(ORIGIN, htc::Service::HTT).is_err());
+    Ok(())
+}
+
+#[test]
+fn wlan_rejection_and_uncertain_mode_publication_never_authorize_runtime() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_profile,
+        qmi_wlan::{MAX_CONFIG_DATAGRAM, OperatingMode},
+    };
+    let mut boot = runtime_ready()?;
+    let mut out = [0; MAX_CONFIG_DATAGRAM];
+    let (logging, _) = check(boot.prepare_logging(true, &mut out))?;
+    accept(&mut boot, logging, GOOD)?;
+    let (config, _) = check(boot.prepare_configuration(ce_profile::WLAN, &mut out))?;
+    check(boot.publish(config))?;
+    assert_eq!(
+        boot.response(ORIGIN, reply(config, DENIED)),
+        Err(Error::Rejected(FirmwareResult {
+            result: 1,
+            error: 23
+        }))
+    );
+    assert_eq!(boot.phase(), Phase::Faulted);
+    assert_eq!(boot.running_identity(), None);
+
+    let mut boot = runtime_ready()?;
+    let (logging, _) = check(boot.prepare_logging(true, &mut out))?;
+    accept(&mut boot, logging, GOOD)?;
+    let (config, _) = check(boot.prepare_configuration(ce_profile::WLAN, &mut out))?;
+    accept(&mut boot, config, GOOD)?;
+    let (start, _) = check(boot.prepare_start(OperatingMode::Normal, &mut out))?;
+    check(boot.publish(start))?;
+    check(boot.fault(start))?;
+    assert_eq!(boot.phase(), Phase::Faulted);
+    assert_eq!(boot.running_identity(), None);
+    Ok(())
+}
