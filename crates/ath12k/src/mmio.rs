@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! IPQ5332 direct resources and QCN6432 windowed BAR address routing.
+//!
+//! The hybrid window selector is shared by the entire device. The adapter
+//! must serialize the selector write, readback and subsequent access with
+//! every other user of that selector.
+
+use crate::srng_hw::{Register, Space};
+
+pub const WINDOW_BYTES: u32 = 0x8_0000;
+pub const BAR_BYTES: u32 = 4 * WINDOW_BYTES;
+pub const SELECTOR: u32 = 0x310c;
+const ENABLE: u32 = 0x4000_0000;
+const PAGE_MASK: u32 = 0x3f;
+const OFFSET_MASK: u32 = WINDOW_BYTES - 1;
+const DEVICE_BYTES: u32 = 64 * WINDOW_BYTES;
+pub const CE_BASE: u32 = 0x01b8_0000;
+pub const UMAC_BASE: u32 = 0x00a0_0000;
+const STATIC_SELECTOR: u32 =
+    ENABLE | ((UMAC_BASE / WINDOW_BYTES) << 12) | ((CE_BASE / WINDOW_BYTES) << 6);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Address,
+    Extent,
+    Space,
+    SelectorAccess,
+    NotConfigured,
+    SelectorTimeout,
+}
+
+/// Direct resources are already mapped by the platform. Offsets in the
+/// copy-engine resource are relative to that resource, not device offsets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Direct {
+    pub device_bytes: u32,
+    pub ce_bytes: u32,
+}
+
+impl Direct {
+    /// # Errors
+    /// Rejects unaligned or out-of-resource 32-bit register accesses.
+    pub const fn resolve(self, register: Register) -> Result<Register, Error> {
+        let bytes = match register.space {
+            Space::Device => self.device_bytes,
+            Space::CopyEngine => self.ce_bytes,
+        };
+        if !register.offset.is_multiple_of(4) {
+            return Err(Error::Address);
+        }
+        if bytes < 4 || register.offset > bytes - 4 {
+            return Err(Error::Extent);
+        }
+        Ok(register)
+    }
+}
+
+/// A resolved BAR access, optionally requiring the first window's page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Route {
+    pub bar_offset: u32,
+    page: Option<u32>,
+}
+
+impl Route {
+    #[must_use = "dynamic accesses need selector serialization"]
+    pub const fn dynamic_page(self) -> Option<u32> {
+        self.page
+    }
+}
+
+const fn aligned(offset: u32) -> Result<(), Error> {
+    if !offset.is_multiple_of(4) || offset >= DEVICE_BYTES {
+        return Err(Error::Address);
+    }
+    Ok(())
+}
+
+/// Resolve a normal QCN6432 device register. The CE and UMAC windows
+/// are fixed; all other register pages use window one. The direct BAR
+/// aperture is not the normal device-register address space.
+///
+/// # Errors
+/// Rejects invalid offsets and use of the separate IPQ5332 CE resource.
+pub const fn hybrid_register(register: Register) -> Result<Route, Error> {
+    if !matches!(register.space, Space::Device) {
+        return Err(Error::Space);
+    }
+    if let Err(error) = aligned(register.offset) {
+        return Err(error);
+    }
+    let page = register.offset / WINDOW_BYTES;
+    let (window, page) = if page == UMAC_BASE / WINDOW_BYTES {
+        (3, None)
+    } else if page == CE_BASE / WINDOW_BYTES {
+        (2, None)
+    } else {
+        (1, Some(page))
+    };
+    Ok(Route {
+        bar_offset: window * WINDOW_BYTES + (register.offset & OFFSET_MASK),
+        page,
+    })
+}
+
+/// CMEM uses the direct aperture below 512 KiB, and the dynamic window
+/// above it, including addresses which would normally use a fixed window.
+///
+/// # Errors
+/// Rejects invalid addresses and attempts to bypass selector ownership.
+pub const fn hybrid_cmem(offset: u32) -> Result<Route, Error> {
+    if let Err(error) = aligned(offset) {
+        return Err(error);
+    }
+    if offset == SELECTOR {
+        return Err(Error::SelectorAccess);
+    }
+    if offset < WINDOW_BYTES {
+        Ok(Route {
+            bar_offset: offset,
+            page: None,
+        })
+    } else {
+        Ok(Route {
+            bar_offset: WINDOW_BYTES + (offset & OFFSET_MASK),
+            page: Some(offset / WINDOW_BYTES),
+        })
+    }
+}
+
+/// Ordered accesses to the mapped BAR. The owning kernel adapter supplies
+/// the lock and the actual MMIO operations; delay must not sleep under a
+/// spinlock. Readback is required before accessing a newly selected page.
+pub trait BarIo {
+    fn read32(&mut self, offset: u32) -> u32;
+    fn write32(&mut self, offset: u32, value: u32);
+    fn delay_millisecond(&mut self);
+}
+
+/// Exclusive selector state for a single initialized hybrid device.
+#[derive(Debug)]
+pub struct Hybrid<B> {
+    io: B,
+    selected: Option<u32>,
+}
+
+impl<B: BarIo> Hybrid<B> {
+    /// # Errors
+    /// Requires the complete 2 MiB device BAR.
+    pub const fn new(io: B, bytes: u32) -> Result<Self, Error> {
+        if bytes < BAR_BYTES {
+            return Err(Error::Extent);
+        }
+        Ok(Self { io, selected: None })
+    }
+
+    fn select(&mut self, page: u32) -> Result<(), Error> {
+        let expected = STATIC_SELECTOR | (page & PAGE_MASK);
+        self.selected = None;
+        self.io.write32(SELECTOR, expected);
+        for attempt in 0..=10 {
+            if self.io.read32(SELECTOR) == expected {
+                self.selected = Some(page);
+                return Ok(());
+            }
+            if attempt != 10 {
+                self.io.delay_millisecond();
+            }
+        }
+        Err(Error::SelectorTimeout)
+    }
+
+    /// Program and verify both fixed windows and dynamic page zero.
+    ///
+    /// # Errors
+    /// Reports selector readback timeout without authorizing accesses.
+    pub fn configure(&mut self) -> Result<(), Error> {
+        self.select(0)
+    }
+
+    /// Call on reset or loss of the device's register state.
+    pub const fn invalidate(&mut self) {
+        self.selected = None;
+    }
+
+    fn prepare(&mut self, route: Route) -> Result<u32, Error> {
+        let current = self.selected.ok_or(Error::NotConfigured)?;
+        if let Some(page) = route.page
+            && page != current
+        {
+            self.select(page)?;
+        }
+        Ok(route.bar_offset)
+    }
+
+    /// # Errors
+    /// Invalid addresses, unconfigured windows and selector timeouts.
+    pub fn read(&mut self, register: Register) -> Result<u32, Error> {
+        let offset = self.prepare(hybrid_register(register)?)?;
+        Ok(self.io.read32(offset))
+    }
+
+    /// # Errors
+    /// Invalid addresses, unconfigured windows and selector timeouts.
+    pub fn write(&mut self, register: Register, value: u32) -> Result<(), Error> {
+        let offset = self.prepare(hybrid_register(register)?)?;
+        self.io.write32(offset, value);
+        Ok(())
+    }
+
+    /// # Errors
+    /// Invalid CMEM addresses, unconfigured windows and selector timeouts.
+    pub fn read_cmem(&mut self, address: u32) -> Result<u32, Error> {
+        let offset = self.prepare(hybrid_cmem(address)?)?;
+        Ok(self.io.read32(offset))
+    }
+
+    /// # Errors
+    /// Invalid CMEM addresses, unconfigured windows and selector timeouts.
+    pub fn write_cmem(&mut self, address: u32, value: u32) -> Result<(), Error> {
+        let offset = self.prepare(hybrid_cmem(address)?)?;
+        self.io.write32(offset, value);
+        Ok(())
+    }
+
+    /// Recover the owned platform mapping after quiescing its users.
+    #[must_use = "retain the platform mapping for release"]
+    pub fn into_inner(self) -> B {
+        self.io
+    }
+}

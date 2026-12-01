@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use wireless_ath12k::{
+    mmio::{self, BarIo, Direct, Error, Hybrid},
+    srng_hw::{Register, Space},
+};
+
+const fn device(offset: u32) -> Register {
+    Register {
+        space: Space::Device,
+        offset,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Event {
+    Read(u32),
+    Write(u32, u32),
+    Delay,
+}
+
+#[derive(Debug, Default)]
+struct Backend {
+    events: Vec<Event>,
+    selector: u32,
+    delay_reads: u8,
+    stuck: bool,
+}
+
+impl BarIo for Backend {
+    fn read32(&mut self, offset: u32) -> u32 {
+        self.events.push(Event::Read(offset));
+        if offset == mmio::SELECTOR {
+            if self.stuck {
+                return 0;
+            }
+            if self.delay_reads != 0 {
+                self.delay_reads -= 1;
+                return 0;
+            }
+            self.selector
+        } else {
+            0x1234_5678
+        }
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) {
+        self.events.push(Event::Write(offset, value));
+        if offset == mmio::SELECTOR {
+            self.selector = value;
+        }
+    }
+
+    fn delay_millisecond(&mut self) {
+        self.events.push(Event::Delay);
+    }
+}
+
+#[test]
+fn direct_and_static_windows_respect_complete_word_boundaries() -> Result<(), Error> {
+    let direct = Direct {
+        device_bytes: 0x1000,
+        ce_bytes: 0x8_0000,
+    };
+    assert_eq!(direct.resolve(device(0xffc))?, device(0xffc));
+    assert_eq!(direct.resolve(device(0x1000)), Err(Error::Extent));
+    assert_eq!(direct.resolve(device(1)), Err(Error::Address));
+    for (base, window) in [(mmio::CE_BASE, 2), (mmio::UMAC_BASE, 3)] {
+        for offset in [0, mmio::WINDOW_BYTES - 4] {
+            let route = mmio::hybrid_register(device(base + offset))?;
+            assert_eq!(route.bar_offset, window * mmio::WINDOW_BYTES + offset);
+            assert_eq!(route.dynamic_page(), None);
+        }
+        let route = mmio::hybrid_register(device(base + mmio::WINDOW_BYTES))?;
+        assert_eq!(route.dynamic_page(), Some(base / mmio::WINDOW_BYTES + 1));
+    }
+    assert_eq!(
+        mmio::hybrid_register(device(0x0200_0000)),
+        Err(Error::Address)
+    );
+    assert_eq!(
+        mmio::hybrid_register(Register {
+            space: Space::CopyEngine,
+            offset: 0
+        }),
+        Err(Error::Space)
+    );
+    assert_eq!(
+        mmio::hybrid_cmem(mmio::SELECTOR),
+        Err(Error::SelectorAccess)
+    );
+    assert_eq!(mmio::hybrid_cmem(0x7_fffc)?.bar_offset, 0x7_fffc);
+    assert_eq!(mmio::hybrid_cmem(mmio::CE_BASE)?.dynamic_page(), Some(55));
+    Ok(())
+}
+
+#[test]
+fn dynamic_pages_preserve_static_windows_and_read_back_before_access() -> Result<(), Error> {
+    let backend = Backend {
+        delay_reads: 1,
+        ..Backend::default()
+    };
+    let mut bar = Hybrid::new(backend, mmio::BAR_BYTES)?;
+    assert_eq!(bar.read(device(mmio::CE_BASE)), Err(Error::NotConfigured));
+    bar.configure()?;
+    bar.write(device(mmio::CE_BASE + 0x400), 7)?;
+    assert_eq!(bar.read_cmem(0x12_0004)?, 0x1234_5678);
+    bar.write(device(mmio::UMAC_BASE + 8), 3)?;
+    bar.write_cmem(0x12_0008, 5)?;
+    bar.write(device(0x24), 6)?;
+    bar.invalidate();
+    assert_eq!(bar.read(device(mmio::UMAC_BASE)), Err(Error::NotConfigured));
+    let events = bar.into_inner().events;
+    let static_value = 0x4001_4dc0;
+    assert_eq!(
+        events,
+        [
+            Event::Write(mmio::SELECTOR, static_value),
+            Event::Read(mmio::SELECTOR),
+            Event::Delay,
+            Event::Read(mmio::SELECTOR),
+            Event::Write(0x10_0400, 7),
+            Event::Write(mmio::SELECTOR, static_value | 2),
+            Event::Read(mmio::SELECTOR),
+            Event::Read(0xa_0004),
+            Event::Write(0x18_0008, 3),
+            Event::Write(0xa_0008, 5),
+            Event::Write(mmio::SELECTOR, static_value),
+            Event::Read(mmio::SELECTOR),
+            Event::Write(0x8_0024, 6),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn selector_timeout_never_accesses_the_wrong_page() -> Result<(), Error> {
+    let mut bar = Hybrid::new(
+        Backend {
+            stuck: true,
+            ..Backend::default()
+        },
+        mmio::BAR_BYTES,
+    )?;
+    assert_eq!(bar.configure(), Err(Error::SelectorTimeout));
+    assert_eq!(
+        bar.write(device(mmio::CE_BASE), 42),
+        Err(Error::NotConfigured)
+    );
+    let events = bar.into_inner().events;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::Delay))
+            .count(),
+        10
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::Read(mmio::SELECTOR)))
+            .count(),
+        11
+    );
+    assert_eq!(events.len(), 22);
+    Ok(())
+}
