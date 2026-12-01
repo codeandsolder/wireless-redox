@@ -13,6 +13,9 @@ use wireless_ieee80211::{
     sequence::Sequence,
 };
 
+mod michael;
+pub mod raw;
+
 pub const FRAGMENTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,6 +118,7 @@ struct Signature {
     // Retry, power management, More Data and More Fragments may vary.
     shape: u16,
     security: Security,
+    raw_layout: Option<raw::Layout>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,6 +163,15 @@ impl Fragment {
     /// frame, valid address/sequence fields, no A-MSDU and consistent
     /// protection metadata. A terminal fragment zero is not fragmented.
     pub fn parse(domain: Domain, frame: Frame<'_>, protection: Protection) -> Result<Self, Error> {
+        Self::parse_payload(domain, frame, protection, frame.body().len())
+    }
+
+    fn parse_payload(
+        domain: Domain,
+        frame: Frame<'_>,
+        protection: Protection,
+        payload_bytes: usize,
+    ) -> Result<Self, Error> {
         let control = frame.control();
         if !matches!(
             control.frame_type(),
@@ -206,11 +219,12 @@ impl Fragment {
                 tid: frame.tid(),
                 shape: u16::from_le_bytes(control.to_wire()) & 0xc3ff,
                 security,
+                raw_layout: None,
             },
             number,
             more,
             header_bytes: frame.header().len(),
-            payload_bytes: frame.body().len(),
+            payload_bytes,
         })
     }
 
@@ -342,7 +356,9 @@ impl<'a, T> Set<'a, T> {
             if signature.addresses != incoming.addresses || signature.shape != incoming.shape {
                 return Err(Error::HeaderMismatch);
             }
-            if !signature.security.key_matches(incoming.security) {
+            if signature.raw_layout != incoming.raw_layout
+                || !signature.security.key_matches(incoming.security)
+            {
                 return Err(Error::KeyMismatch);
             }
             if signature.security != incoming.security {
