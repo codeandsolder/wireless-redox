@@ -332,3 +332,12 @@ injected nonconsecutive numbers. Invalid extended-IV structure,
 key/domain identity, duplicate fragments, timeout and ownership cleanup
 are additionally checked by native tests; the C predicate is not an
 oracle for those stronger invariants.
+
+## Michael receive MIC
+
+`scripts/michael-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+extracts the original Linux Michael implementation and address-role
+helpers. The native implementation is compared on 16,384 deterministic
+vectors covering all DS, QoS and HT header shapes and payload lengths
+0–1023. Native tests additionally verify streaming across fragment
+boundaries, including a split within the final eight-byte MSDU MIC.
