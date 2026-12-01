@@ -50,11 +50,9 @@ fn metadata(out: &mut impl Write) -> io::Result<()> {
             };
             writeln!(
                 out,
-                "{} {} {} {} {} {}",
+                "{} {} {kind} {link} {} {}",
                 decoded.peer,
                 decoded.vdev,
-                kind,
-                link,
                 decoded.lmac.unwrap_or(255),
                 decoded.device.unwrap_or(255)
             )?;
@@ -83,18 +81,14 @@ fn release(out: &mut impl Write, bytes: &[u8; 32]) -> io::Result<()> {
     };
     writeln!(
         out,
-        "1 {} {} {} {} {} {} {} {} {} {} {} {}",
+        "1 {} {source} {reason} {code} {} {} {} {} {} {} {physical} {}",
         decoded.cookie().raw(),
-        source,
-        reason,
-        code,
         u8::from(msdu.first()),
         u8::from(msdu.last()),
         u8::from(msdu.continuation()),
         u8::from(decoded.converted().is_some()),
         decoded.converted().unwrap_or(0),
         decoded.mpdu().metadata(),
-        physical,
         u8::from(decoded.internal_error())
     )
 }
