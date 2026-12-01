@@ -21,6 +21,7 @@ pub enum Error {
     InvalidContinuation,
     OriginMismatch,
     MixedRingTypes,
+    MixedException,
     StorageFull,
     MissingEnd,
     InvalidLength,
@@ -114,6 +115,11 @@ fn compatible<T>(first: &CpuBuffer<T>, next: &CpuBuffer<T>) -> Result<(), Error>
         (Event::Reo(_), Event::Reo(_)) | (Event::Wbm(_), Event::Wbm(_))
     ) {
         return Err(Error::MixedRingTypes);
+    }
+    if let (Event::Wbm(a), Event::Wbm(b)) = (first.event(), next.event())
+        && (a.source() != b.source() || a.reason() != b.reason())
+    {
+        return Err(Error::MixedException);
     }
     Ok(())
 }

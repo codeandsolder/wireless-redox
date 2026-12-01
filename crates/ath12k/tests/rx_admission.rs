@@ -3,13 +3,14 @@ use core::num::NonZeroU64;
 use wireless_ath12k::{
     htt::{MloPeerMap, PeerMap},
     peer::{Generations, LinkSlot, LinkSpec, MLD_BIT, MLD_COUNT, Mode, Registry, StationSlot},
+    release_layout::WAVE7,
     rx_admission::{
         self, Admitted, Cleartext, Error, KeyTables, MichaelStatus, MichaelVerifier, Part, Policy,
         Route,
     },
     rx_compact::Metadata,
     rx_route::{Event, Origin},
-    rx_wire::{MetadataVersion, ReoDestination},
+    rx_wire::{ErrorSource, Exception, MetadataVersion, ReoDestination, WbmRelease},
     transport::BootIdentity,
 };
 use wireless_ieee80211::{frame::Frame, scatter::Span};
@@ -150,14 +151,26 @@ fn descriptor(
     pn: u64,
     position: (bool, bool),
 ) -> Result<Metadata, String> {
+    descriptor_status(device, cipher, aggregate, format, length, pn, (position, 0))
+}
+fn descriptor_status(
+    device: u8,
+    cipher: u8,
+    aggregate: bool,
+    format: u8,
+    length: usize,
+    pn: u64,
+    terminal: ((bool, bool), u32),
+) -> Result<Metadata, String> {
     let mut bytes = [0; 128];
-    let (first, last) = position;
+    let ((first, last), status) = terminal;
     bytes[10..12].copy_from_slice(
         &((7u16 << 3) | (u16::from(first) << 12) | (u16::from(last) << 13) | (1 << 2))
             .to_le_bytes(),
     );
     bytes[16..20].copy_from_slice(&check(u32::try_from(length))?.to_le_bytes());
     bytes[20..24].copy_from_slice(&(u32::from(format) << 8).to_le_bytes());
+    bytes[40..44].copy_from_slice(&status.to_le_bytes());
     bytes[47] = 128;
     bytes[52..60].copy_from_slice(&pn.to_le_bytes());
     bytes[68..72].copy_from_slice(&(u32::from(cipher) << 2).to_le_bytes());
@@ -647,6 +660,229 @@ fn rejected_aggregate_subframe_preserves_other_deliveries_and_replay_commit() ->
             .is_err()
         );
         assert!(output.iter().all(Option::is_none));
+        Ok(())
+    })
+}
+
+fn wbm_event(source: ErrorSource, code: u8, flags: u32, internal: bool) -> Result<Event, String> {
+    let mut bytes = [0; 32];
+    bytes[4..8].copy_from_slice(&(u32::from(WAVE7.rx().release()) << 8).to_le_bytes());
+    let reason = match source {
+        ErrorSource::Reo => 2 | (u32::from(code) << 26),
+        ErrorSource::Rxdma => 1 | (u32::from(code) << 19),
+    };
+    bytes[8..12].copy_from_slice(&(reason | (u32::from(internal) << 31)).to_le_bytes());
+    bytes[12..16].copy_from_slice(&((1u32 << 27) | (7 << 28)).to_le_bytes());
+    bytes[16..20].copy_from_slice(&12u32.to_le_bytes());
+    bytes[20..24].copy_from_slice(&flags.to_le_bytes());
+    Ok(Event::Wbm(check(WbmRelease::parse(&bytes, WAVE7.rx()))?))
+}
+
+fn exception_route(source: ErrorSource, code: u8) -> Result<Route, String> {
+    let event = wbm_event(source, code, 3, false)?;
+    check(Route::from_events(
+        origin(0),
+        event,
+        event,
+        MetadataVersion::V0,
+    ))
+}
+
+#[test]
+fn every_wbm_exception_code_and_continuation_is_classified() -> TestResult {
+    for source in [ErrorSource::Reo, ErrorSource::Rxdma] {
+        for code in 0..32 {
+            let expected = match (source, code) {
+                (ErrorSource::Reo, 0) => Some(Exception::MissingQueue),
+                (ErrorSource::Rxdma, 17) => Some(Exception::UnauthorizedWds),
+                (ErrorSource::Rxdma, 3 | 4) => Some(Exception::Michael),
+                _ => None,
+            };
+            for flags in [3, 5, 1 << 17 | 3] {
+                for internal in [false, true] {
+                    let event = wbm_event(source, code, flags, internal)?;
+                    let route = Route::from_events(origin(0), event, event, MetadataVersion::V0);
+                    if let Some(exception) = expected.filter(|_| flags == 3 && !internal) {
+                        assert_eq!(check(route)?.exception(), Some(exception));
+                    } else {
+                        assert_eq!(route.err(), Some(Error::InvalidRoute));
+                    }
+                }
+            }
+        }
+    }
+    let first = wbm_event(ErrorSource::Rxdma, 3, 5, false)?;
+    let last = wbm_event(ErrorSource::Rxdma, 4, 2, false)?;
+    assert_eq!(
+        Route::from_events(origin(0), first, last, MetadataVersion::V0).err(),
+        Some(Error::InvalidRoute)
+    );
+    Ok(())
+}
+
+#[test]
+fn unauthorized_wds_exception_delivers_only_actual_single_eapol() -> TestResult {
+    with_registry(|registry, _, _| {
+        let mut tables = KeyTables::<[u8; 32]> {
+            pairwise: None,
+            group: None,
+        };
+        let route = exception_route(ErrorSource::Rxdma, 17)?;
+        for protocol in [0x888e, 0x0800, 0x86dd] {
+            for aggregate in [false, true] {
+                let frame = ethernet(0, protocol);
+                let metadata = descriptor(0, 7, aggregate, 2, frame.len(), 0, (true, true))?;
+                let binding = check(rx_admission::capture(registry, route, metadata, &tables))?;
+                let part = Part {
+                    binding,
+                    metadata,
+                    bytes: Span::linear(&frame),
+                };
+                let mut output = [None];
+                let policy = Policy {
+                    cleartext: Cleartext::Allowed,
+                    ..POLICY
+                };
+                let result = rx_admission::admit(
+                    registry,
+                    &[part],
+                    &mut tables,
+                    policy,
+                    &mut Verify,
+                    &mut output,
+                );
+                if protocol == 0x888e && !aggregate {
+                    assert!(matches!(result, Ok(Admitted::Open)));
+                    assert!(output[0].is_some());
+                } else {
+                    assert!(result.is_err());
+                    assert!(output[0].is_none());
+                }
+            }
+        }
+        // The missing-queue path is not a controlled-port-only exception.
+        let frame = ethernet(0, 0x0800);
+        let metadata = descriptor(0, 7, false, 2, frame.len(), 0, (true, true))?;
+        let route = exception_route(ErrorSource::Reo, 0)?;
+        let binding = check(rx_admission::capture(registry, route, metadata, &tables))?;
+        let mut output = [None];
+        check(rx_admission::admit(
+            registry,
+            &[Part {
+                binding,
+                metadata,
+                bytes: Span::linear(&frame),
+            }],
+            &mut tables,
+            Policy {
+                cleartext: Cleartext::Allowed,
+                ..POLICY
+            },
+            &mut Verify,
+            &mut output,
+        ))?;
+        assert!(output[0].is_some());
+        Ok(())
+    })
+}
+
+struct HardwareMichael(MichaelStatus);
+impl MichaelVerifier<[u8; 32]> for HardwareMichael {
+    fn verify_stripped(&mut self, part: &Part<'_>, _: &[u8; 32]) -> MichaelStatus {
+        assert_eq!(part.binding.exception(), Some(Exception::Michael));
+        self.0
+    }
+}
+#[test]
+fn hardware_michael_is_notification_only_and_requires_qualified_evidence() -> TestResult {
+    with_registry(|registry, scope, _| {
+        let mut keys = Keys::new(scope, false);
+        install(&mut keys, Algorithm::Tkip)?;
+        let identity = keys.live(0).ok_or("key")?;
+        let mut tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let frame = ethernet(0, 0x0800);
+        let route = exception_route(ErrorSource::Rxdma, 4)?;
+        let metadata = descriptor_status(0, 4, false, 2, frame.len(), 11, ((true, true), 1 << 28))?;
+        let binding = check(rx_admission::capture(registry, route, metadata, &tables))?;
+        let part = Part {
+            binding,
+            metadata,
+            bytes: Span::linear(&frame),
+        };
+        let mut output = [None];
+        let mut verifier = HardwareMichael(MichaelStatus::Mismatch);
+        assert_eq!(
+            rx_admission::admit(
+                registry,
+                &[part],
+                &mut tables,
+                POLICY,
+                &mut verifier,
+                &mut output
+            )
+            .err(),
+            Some(Error::ExceptionPolicy)
+        );
+        assert!(output[0].is_none());
+        for status in [MichaelStatus::Verified, MichaelStatus::Unavailable] {
+            assert_eq!(
+                rx_admission::report_hardware_michael(
+                    registry,
+                    &part,
+                    &tables,
+                    POLICY,
+                    &mut HardwareMichael(status)
+                ),
+                Err(Error::MissingMic)
+            );
+        }
+        let failure = check(rx_admission::report_hardware_michael(
+            registry,
+            &part,
+            &tables,
+            POLICY,
+            &mut verifier,
+        ))?;
+        assert_eq!(failure.identity(), identity);
+        assert_eq!(failure.transmitter(), A);
+        assert_eq!(failure.first(), number(11)?);
+        let traffic = Traffic::Qos(wireless_ieee80211::qos::Tid::new(7).ok_or("TID")?);
+        let keys = tables.pairwise.as_deref_mut().ok_or("keys")?;
+        assert_eq!(check(keys.floor(identity, traffic))?, None);
+        let ticket = check(keys.preflight(identity, traffic, &[number(11)?]))?;
+        let _proof = check(keys.commit_authenticated(ticket))?;
+        assert_eq!(
+            rx_admission::report_hardware_michael(registry, &part, &tables, POLICY, &mut verifier),
+            Err(Error::Key(wireless_mac80211::rx_security::Error::Replay))
+        );
+        Ok(())
+    })
+}
+#[test]
+fn hardware_mic_flag_must_be_real_tkip_without_unrelated_errors() -> TestResult {
+    with_registry(|registry, scope, _| {
+        let mut keys = Keys::new(scope, false);
+        install(&mut keys, Algorithm::Tkip)?;
+        let tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let route = exception_route(ErrorSource::Rxdma, 3)?;
+        for (cipher, aggregate, status) in [
+            (7, false, 1 << 28),
+            (6, false, 1 << 28),
+            (4, true, 1 << 28),
+            (4, false, 0),
+            (4, false, (1 << 28) | (1 << 31)),
+            (4, false, (1 << 28) | (1 << 15)),
+        ] {
+            let metadata =
+                descriptor_status(0, cipher, aggregate, 2, 21, 11, ((true, true), status))?;
+            assert!(rx_admission::capture(registry, route, metadata, &tables).is_err());
+        }
         Ok(())
     })
 }
