@@ -498,7 +498,7 @@ fn multicast_descriptor(
     if from_ds {
         header[1] = 0x42;
         header[4..10].copy_from_slice(&destination);
-        header[16..22].copy_from_slice(&LOCAL);
+        header[16..22].copy_from_slice(&MLD);
     } else {
         header[16..22].copy_from_slice(&destination);
     }
@@ -550,7 +550,7 @@ fn multicast_destination_routing_does_not_select_the_wrong_key_scope() -> TestRe
         // Same PN on a real group-receiver frame uses the independent
         // link GTK counter, not the already advanced pairwise domain.
         let mut bytes = bytes;
-        bytes[6..12].copy_from_slice(&LOCAL);
+        bytes[6..12].copy_from_slice(&MLD);
         let metadata = multicast_descriptor(0, true, bytes.len(), 6)?;
         let binding = check(rx_admission::capture(
             registry,
