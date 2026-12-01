@@ -289,9 +289,8 @@ fn chain_claims_each_packet_independently_and_rejects_bad_tail_transactionally()
 -> Result<(), String> {
     use wireless_ath12k::{
         release_layout::WAVE7,
-        rx_link::{Chain, ChainError, Disposition, StepError},
+        rx_link::ChainError,
         rx_owner::{Buffer, OwnerSlot, Pool as PacketPool},
-        rx_route::Event as RxEvent,
         rx_wire::Window,
     };
     let producer = boot(1)?;
@@ -340,6 +339,15 @@ fn chain_claims_each_packet_independently_and_rejects_bad_tail_transactionally()
     assert_eq!(report.posted, 2);
     let first = addresses[0];
     let second = addresses[1];
+    let fixture = ChainFixture {
+        producer,
+        bank_a,
+        bank_b,
+        root,
+        tail,
+        first,
+        second,
+    };
     // Run each fault scenario against the same still-published packet owners.
     for (bad, expected) in [
         (first, Some(ChainError::DuplicatePacket)),
@@ -363,71 +371,104 @@ fn chain_claims_each_packet_independently_and_rejects_bad_tail_transactionally()
         ),
         (second, None),
     ] {
-        let mut state_a = [State::Vacant; 2];
-        let mut state_b = [State::Vacant; 2];
-        let mut pool_a = check(Pool::new(producer, bank_a, 1, &mut state_a))?;
-        let mut pool_b = check(Pool::new(producer, bank_b, 1, &mut state_b))?;
-        let mut held = [None, None];
-        let mut chain = check(Chain::new(&mut held, arrival(&group, producer, root, 5)?))?;
-        assert_eq!(chain.pending_address(), Ok(root));
-        assert!(matches!(
-            chain.advance(&mut pool_a, |_| Err::<Descriptor, _>("read fault")),
-            Err(StepError::Read("read fault"))
-        ));
-        assert_eq!(chain.pending_address(), Ok(root));
-        assert!(!check(chain.advance(&mut pool_a, |claim| {
-            assert_eq!(claim.address(), root);
-            link_descriptor(Some(tail), &[first])
-        }))?);
-        assert!(matches!(
-            chain.advance(&mut pool_a, |_| link_descriptor(None, &[])),
-            Err(StepError::Chain(ChainError::Link(
-                rx_link::Error::InvalidBank
-            )))
-        ));
-        assert_eq!(chain.pending_address(), Ok(tail));
-        assert!(check(chain.advance(&mut pool_b, |claim| {
-            assert_eq!(claim.address(), tail);
-            link_descriptor(None, &[bad])
-        }))?);
-        assert_eq!(chain.packet_count(), Ok(2));
-        assert_eq!(chain.disposition(), Ok(Disposition::Drop));
-        let mut cookies = [0; 2];
-        let mut owners = [None, None];
-        assert!(matches!(chain.take_idle(0), Err(ChainError::NotReady)));
-        assert_eq!(
-            chain.claim_packets(&group, &mut packet_pool, &mut cookies[..1], &mut owners),
-            Err(ChainError::PacketStorage)
-        );
-        if let Some(error) = expected {
-            assert_eq!(
-                chain.claim_packets(&group, &mut packet_pool, &mut cookies, &mut owners),
-                Err(error)
-            );
-            assert!(owners.iter().all(Option::is_none));
-            assert_eq!(packet_pool.free(), 510);
-            assert!(matches!(chain.take_idle(0), Err(ChainError::NotReady)));
-            // Fixture's synthetic device is stopped before discarding claims.
-        } else {
-            assert_eq!(
-                chain.claim_packets(&group, &mut packet_pool, &mut cookies, &mut owners),
-                Ok(2)
-            );
-            assert_eq!(packet_pool.free(), 512);
-            for (slot, value, address) in [(0, 11, first), (1, 22, second)] {
-                let owner = owners[slot]
-                    .take()
-                    .ok_or_else(|| "missing packet".to_owned())?;
-                assert!(matches!(owner.event(),RxEvent::Link{packet,..} if packet.buffer==address));
-                assert_eq!(owner.origin().boot, producer);
-                let cpu = check(owner.sync(|_, _| Ok::<(), ()>(())))?;
-                assert_eq!(cpu.into_owner(), value);
-            }
-            assert_eq!(check(chain.take_idle(0))?.address(), root);
-            assert_eq!(check(chain.take_idle(1))?.address(), tail);
-            assert!(matches!(chain.take_idle(0), Err(ChainError::NotReady)));
-        }
+        verify_chain_case(&fixture, &group, &mut packet_pool, bad, expected)?;
     }
+    Ok(())
+}
+
+struct ChainFixture {
+    producer: BootIdentity,
+    bank_a: Bank,
+    bank_b: Bank,
+    root: BufferAddress,
+    tail: BufferAddress,
+    first: BufferAddress,
+    second: BufferAddress,
+}
+
+fn verify_chain_case(
+    fixture: &ChainFixture,
+    group: &Group<'_>,
+    packet_pool: &mut wireless_ath12k::rx_owner::Pool<'_, i32>,
+    bad: BufferAddress,
+    expected: Option<rx_link::ChainError>,
+) -> Result<(), String> {
+    use wireless_ath12k::{
+        rx_link::{Chain, ChainError, Disposition, StepError},
+        rx_route::Event as RxEvent,
+    };
+    let ChainFixture {
+        producer,
+        bank_a,
+        bank_b,
+        root,
+        tail,
+        first,
+        second,
+    } = *fixture;
+    let mut state_a = [State::Vacant; 2];
+    let mut state_b = [State::Vacant; 2];
+    let mut pool_a = check(Pool::new(producer, bank_a, 1, &mut state_a))?;
+    let mut pool_b = check(Pool::new(producer, bank_b, 1, &mut state_b))?;
+    let mut held = [None, None];
+    let mut chain = check(Chain::new(&mut held, arrival(group, producer, root, 5)?))?;
+    assert_eq!(chain.pending_address(), Ok(root));
+    assert!(matches!(
+        chain.advance(&mut pool_a, |_| Err::<Descriptor, _>("read fault")),
+        Err(StepError::Read("read fault"))
+    ));
+    assert_eq!(chain.pending_address(), Ok(root));
+    assert!(!check(chain.advance(&mut pool_a, |claim| {
+        assert_eq!(claim.address(), root);
+        link_descriptor(Some(tail), &[first])
+    }))?);
+    assert!(matches!(
+        chain.advance(&mut pool_a, |_| link_descriptor(None, &[])),
+        Err(StepError::Chain(ChainError::Link(
+            rx_link::Error::InvalidBank
+        )))
+    ));
+    assert_eq!(chain.pending_address(), Ok(tail));
+    assert!(check(chain.advance(&mut pool_b, |claim| {
+        assert_eq!(claim.address(), tail);
+        link_descriptor(None, &[bad])
+    }))?);
+    assert_eq!(chain.packet_count(), Ok(2));
+    assert_eq!(chain.disposition(), Ok(Disposition::Drop));
+    let mut cookies = [0; 2];
+    let mut owners = [None, None];
+    assert!(matches!(chain.take_idle(0), Err(ChainError::NotReady)));
+    assert_eq!(
+        chain.claim_packets(group, packet_pool, &mut cookies[..1], &mut owners),
+        Err(ChainError::PacketStorage)
+    );
+    if let Some(error) = expected {
+        assert_eq!(
+            chain.claim_packets(group, packet_pool, &mut cookies, &mut owners),
+            Err(error)
+        );
+        assert!(owners.iter().all(Option::is_none));
+        assert_eq!(packet_pool.free(), 510);
+        // Fixture's synthetic device is stopped before discarding claims.
+    } else {
+        assert_eq!(
+            chain.claim_packets(group, packet_pool, &mut cookies, &mut owners),
+            Ok(2)
+        );
+        assert_eq!(packet_pool.free(), 512);
+        for (slot, value, address) in [(0, 11, first), (1, 22, second)] {
+            let owner = owners[slot]
+                .take()
+                .ok_or_else(|| "missing packet".to_owned())?;
+            assert!(matches!(owner.event(),RxEvent::Link{packet,..} if packet.buffer==address));
+            assert_eq!(owner.origin().boot, producer);
+            let cpu = check(owner.sync(|_, _| Ok::<(), ()>(())))?;
+            assert_eq!(cpu.into_owner(), value);
+        }
+        assert_eq!(check(chain.take_idle(0))?.address(), root);
+        assert_eq!(check(chain.take_idle(1))?.address(), tail);
+    }
+    assert!(matches!(chain.take_idle(0), Err(ChainError::NotReady)));
     Ok(())
 }
 
@@ -536,10 +577,10 @@ impl TestOwner {
     const fn bytes(&self) -> &[u8] {
         self.bytes.as_slice()
     }
-    fn bytes_mut(&mut self) -> &mut [u8] {
+    const fn bytes_mut(&mut self) -> &mut [u8] {
         self.bytes.as_mut_slice()
     }
-    fn page(bytes: Vec<u8>) -> Self {
+    const fn page(bytes: Vec<u8>) -> Self {
         Self { bytes, slot: None }
     }
     fn streaming(bytes: Vec<u8>) -> Self {
@@ -595,13 +636,11 @@ fn raw_fragment(
     raw[16..22].copy_from_slice(&bssid);
     raw[22..24].copy_from_slice(&sequence.to_le_bytes());
     raw[24] = 7;
-    let offset = if let Some(pn) = pn {
+    let offset = pn.map_or(26, |pn| {
         let n = pn.to_le_bytes();
         raw[26..34].copy_from_slice(&[n[0], n[1], 0, 0x20, n[2], n[3], n[4], n[5]]);
         34
-    } else {
-        26
-    };
+    });
     raw[offset..offset + payload.len()].copy_from_slice(payload);
     Ok(bytes)
 }

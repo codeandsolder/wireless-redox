@@ -48,7 +48,7 @@ impl SourceIo for Io {
     }
 }
 impl Io {
-    fn write(&mut self, slot: Slot, descriptor: &[u8; 8]) -> Result<(), u32> {
+    fn write(&mut self, slot: Slot, descriptor: [u8; 8]) -> Result<(), u32> {
         let cookie =
             u32::from_le_bytes([descriptor[4], descriptor[5], descriptor[6], descriptor[7]]) >> 12;
         let cookie = Cookie::from_raw(cookie).map_err(|_| slot.index())?;
@@ -117,7 +117,11 @@ fn partial_refill_retries_unposted_pages_and_consumption_does_not_free_owner() -
         })
         .collect::<Result<Vec<_>, String>>()?;
     io.fail.set(Some(2));
-    let report = check(pool.refill(&mut ring, &mut entries, Io::write))?;
+    let report = check(
+        pool.refill(&mut ring, &mut entries, |io, slot, descriptor| {
+            io.write(slot, *descriptor)
+        }),
+    )?;
     assert_eq!(report.posted, 2);
     assert_eq!(report.stop, Some(Stop::Write(2)));
     assert_eq!(pool.free(), 510);
@@ -131,7 +135,11 @@ fn partial_refill_retries_unposted_pages_and_consumption_does_not_free_owner() -
     assert_eq!(io.events.borrow().last(), Some(&Event::Doorbell(4)));
     io.remote.set(4);
     io.fail.set(None);
-    let report = check(pool.refill(&mut ring, &mut entries[2..], Io::write))?;
+    let report = check(
+        pool.refill(&mut ring, &mut entries[2..], |io, slot, descriptor| {
+            io.write(slot, *descriptor)
+        }),
+    )?;
     assert_eq!(report.posted, 2);
     assert_eq!(report.stop, None);
     assert_eq!(pool.free(), 508);
@@ -188,7 +196,7 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
     let mut pool_a = check(Pool::new(a, 20, NonZeroU16::MIN, WAVE7.rx(), &mut slots_a))?;
     let mut pool_b = check(Pool::new(b, 21, NonZeroU16::MIN, WAVE7.rx(), &mut slots_b))?;
     let io = Io::default();
-    let mut ring = Source::new(check(Geometry::new(4, 8))?, io.clone());
+    let mut ring = Source::new(check(Geometry::new(4, 8))?, io);
     let mut entries = [Some(Buffer::new(
         check(Window::new(0x0010_0000))?,
         Page {
@@ -197,7 +205,11 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
             drops: &drops,
         },
     ))];
-    check(pool_b.refill(&mut ring, &mut entries, Io::write))?;
+    check(
+        pool_b.refill(&mut ring, &mut entries, |io, slot, descriptor| {
+            io.write(slot, *descriptor)
+        }),
+    )?;
     let cookie = check(Cookie::new(21, 0))?;
     let va = check(pages_b[0].address(cookie))?;
     let resolved = completion(&group, a, cookie, 0x0010_0000, va, 5)?;

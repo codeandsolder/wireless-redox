@@ -49,7 +49,7 @@ fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
     r.map_err(|e| format!("{e:?}"))
 }
 fn number(pn: u64) -> Result<PacketNumber, String> {
-    PacketNumber::new(pn).ok_or("PN".to_owned())
+    PacketNumber::new(pn).ok_or_else(|| "PN".to_owned())
 }
 fn with_registry(test: impl FnOnce(&mut Registry<'_>, Scope, Scope) -> TestResult) -> TestResult {
     let mut generations = Generations::default();
@@ -307,51 +307,43 @@ fn split_mpdu_commits_once_across_mlo_and_rejects_stale_epoch() -> TestResult {
             .is_err()
         );
         assert!(output.iter().all(Option::is_none));
-        let cross = ethernet(1, 0x0800);
-        let p = part(
-            registry,
-            &tables,
-            1,
-            descriptor(1, 10, false, 2, cross.len(), 5, (true, true))?,
-            Span::linear(&cross),
-        )?;
-        assert_eq!(
-            rx_admission::admit(
-                registry,
-                &[p],
-                &mut tables,
-                POLICY,
-                &mut Verify,
-                &mut output[..1]
-            )
-            .err(),
-            Some(Error::Key(wireless_mac80211::rx_security::Error::Replay))
-        );
-        let p = part(
-            registry,
-            &tables,
-            1,
-            descriptor(1, 10, false, 2, cross.len(), 7, (true, true))?,
-            Span::linear(&cross),
-        )?;
-        let keys = tables.pairwise.as_deref_mut().ok_or("keys")?;
-        let id = keys.live(0).ok_or("key")?;
-        let operation = check(keys.reprogram_quiesced(id))?;
-        check(keys.finish_install(operation, Outcome::Accepted))?;
-        assert_eq!(
-            rx_admission::admit(
-                registry,
-                &[p],
-                &mut tables,
-                POLICY,
-                &mut Verify,
-                &mut output[..1]
-            )
-            .err(),
-            Some(Error::ChangedBinding)
-        );
+        verify_cross_link_replay(registry, &mut tables)?;
         Ok(())
     })
+}
+fn verify_cross_link_replay(
+    registry: &Registry<'_>,
+    tables: &mut KeyTables<'_, [u8; 32]>,
+) -> TestResult {
+    let mut output = [None];
+    let cross = ethernet(1, 0x0800);
+    let p = part(
+        registry,
+        tables,
+        1,
+        descriptor(1, 10, false, 2, cross.len(), 5, (true, true))?,
+        Span::linear(&cross),
+    )?;
+    assert_eq!(
+        rx_admission::admit(registry, &[p], tables, POLICY, &mut Verify, &mut output).err(),
+        Some(Error::Key(wireless_mac80211::rx_security::Error::Replay))
+    );
+    let p = part(
+        registry,
+        tables,
+        1,
+        descriptor(1, 10, false, 2, cross.len(), 7, (true, true))?,
+        Span::linear(&cross),
+    )?;
+    let keys = tables.pairwise.as_deref_mut().ok_or("keys")?;
+    let id = keys.live(0).ok_or("key")?;
+    let operation = check(keys.reprogram_quiesced(id))?;
+    check(keys.finish_install(operation, Outcome::Accepted))?;
+    assert_eq!(
+        rx_admission::admit(registry, &[p], tables, POLICY, &mut Verify, &mut output).err(),
+        Some(Error::ChangedBinding)
+    );
+    Ok(())
 }
 #[test]
 fn cleartext_control_port_and_raw_pn_validation() -> TestResult {
