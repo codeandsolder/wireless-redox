@@ -11,6 +11,7 @@ pub mod htc;
 pub mod htt;
 pub mod reo;
 pub mod reo_wire;
+pub mod rx_compact;
 pub mod rx_msdu;
 pub mod rx_owner;
 pub mod rx_poll;
