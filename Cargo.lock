@@ -11,6 +11,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wireless-cfg80211"
+version = "0.1.0"
+dependencies = [
+ "wireless-mac80211",
+]
+
+[[package]]
 name = "wireless-ieee80211"
 version = "0.1.0"
 
