@@ -24,7 +24,7 @@ jobs:
         RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --no-deps
         reference_dir=$(mktemp -d "$RUNNER_TEMP/wireless-reference.XXXXXXXX")
         trap 'rm -rf -- "$reference_dir"' EXIT
-        curl --fail --location --retry 3 --output "$reference_dir/backports-7.2.tar.zst" https://github.com/openwrt/backports/releases/download/backports-v7.2/backports-7.2.tar.zst
+        curl --fail --location --retry 3 --output "$reference_dir/backports-7.2.tar.zst" https://sources.openwrt.org/backports-7.2.tar.zst
         scripts/reference-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/reorder-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
   merge-gate:
