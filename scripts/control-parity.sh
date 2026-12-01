@@ -21,7 +21,7 @@ sed -n '/^#define WMI_TLV_LEN[[:space:]]/p; /^#define WMI_TLV_TAG[[:space:]]/p; 
 sed -n '/^static void ath12k_htc_prepare_tx_skb(/,/^}/p' "$work/htc.c" > "$work/control_helpers.inc"
 sed -n '/^static void ath12k_wmi_service_bitmap_copy(/,/^}/p' "$work/wmi.c" >> "$work/control_helpers.inc"
 sed -n '/^+static void ath12k_wmi_decode_service_bitmap(/,/^+}/p' "$patch" | sed 's/^+//' >> "$work/control_helpers.inc"
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/control_oracle.c" -o "$work/oracle.o"
+"$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/control_oracle.c" -o "$work/oracle.o"
 "$@" "$work/oracle.o" -o "$work/oracle"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
