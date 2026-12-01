@@ -7,7 +7,7 @@ use wireless_ath12k::qmi::{
 use wireless_ath12k::qmi_host::{Chip, HostCapabilities, Topology};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut input = io::BufReader::new(io::stdin().lock());
+    let mut input = io::stdin().lock();
     let mut output = io::BufWriter::new(io::stdout().lock());
     let mut request_bytes = [0; 1831];
     let mut response_bytes = [0; 895];
@@ -70,6 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if input.read(&mut [0])? != 0 {
         return Err("unexpected trailing C requests".into());
     }
+    drop(input);
     output.flush()?;
     Ok(())
 }

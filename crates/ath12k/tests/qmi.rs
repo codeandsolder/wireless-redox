@@ -4,7 +4,7 @@ use wireless_ath12k::qmi::{
     MessageId, Subregion, encode_memory_grants,
 };
 
-fn indication(payload: &[u8]) -> Datagram<'_> {
+const fn indication(payload: &[u8]) -> Datagram<'_> {
     Datagram {
         header: Header {
             kind: Kind::Indication,
