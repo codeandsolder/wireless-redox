@@ -148,18 +148,17 @@ impl HostCapabilities<'_> {
         let memory_mode = [self.memory_mode];
         let calibration_done = [self.calibration_done];
         let features = self.features.map(NonZeroU64::get).map(u64::to_le_bytes);
-        let mut mlo_chip = [0; 2];
-        let mut mlo_group = [0];
-        let mut mlo_peers = [0; 2];
-        let mut mlo_count = [0];
-        let mut mlo_table: &[u8] = &[];
-        if let Some(member) = self.mlo {
-            mlo_chip = u16::from(member.local_chip).to_le_bytes();
-            mlo_group = [member.group];
-            mlo_peers = member.max_peers.to_le_bytes();
-            mlo_count = [member.topology.count];
-            mlo_table = member.topology.table.as_flattened();
-        }
+        let (mlo_chip, mlo_group, mlo_peers, mlo_count, mlo_table) =
+            self.mlo
+                .map_or(([0; 2], [0], [0; 2], [0], &[][..]), |member| {
+                    (
+                        u16::from(member.local_chip).to_le_bytes(),
+                        [member.group],
+                        member.max_peers.to_le_bytes(),
+                        [member.topology.count],
+                        member.topology.table.as_flattened().as_slice(),
+                    )
+                });
         let present = self.mlo.is_some();
         let fields: [(u8, Option<&[u8]>); 14] = [
             (0x10, Some(&clients)),
