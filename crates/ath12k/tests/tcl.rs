@@ -34,10 +34,9 @@ fn words(bytes: &[u8]) -> Vec<u32> {
         .map(u32::from_le_bytes)
         .collect()
 }
-fn base_command(buffer: CommandBuffer) -> Result<Command, String> {
-    Ok(Command {
+const fn base_command(buffer: CommandBuffer) -> Command {
+    Command {
         buffer,
-        cookie: check(Cookie::from_raw(0xabcde))?,
         return_manager: 13,
         bank: 42,
         metadata: 0x7abc,
@@ -56,7 +55,7 @@ fn base_command(buffer: CommandBuffer) -> Result<Command, String> {
             hash: 0xd,
             override_lookup: true,
         },
-    })
+    }
 }
 
 #[test]
@@ -66,9 +65,10 @@ fn command_fields_and_full_mapping_bounds() -> Result<(), String> {
         packet_offset: 10,
         data_length: nz(1500)?,
     };
-    let command = base_command(direct)?;
+    let command = base_command(direct);
+    let cookie = check(Cookie::from_raw(0xabcde))?;
     assert_eq!(
-        words(&check(command.encode())?),
+        words(&check(command.encode(cookie))?),
         [
             0x1234_5678,
             0xabcd_edab,
@@ -82,18 +82,18 @@ fn command_fields_and_full_mapping_bounds() -> Result<(), String> {
     );
     let mut invalid = command;
     invalid.bank = 64;
-    assert_eq!(invalid.encode(), Err(tcl::Error::InvalidField));
+    assert_eq!(invalid.encode(cookie), Err(tcl::Error::InvalidField));
     invalid = command;
     invalid.buffer = CommandBuffer::Direct {
         mapping: mapping(0x1000, 1500)?,
         packet_offset: 1,
         data_length: nz(1500)?,
     };
-    assert_eq!(invalid.encode(), Err(tcl::Error::BufferLength));
+    assert_eq!(invalid.encode(cookie), Err(tcl::Error::BufferLength));
     invalid.buffer = CommandBuffer::Extension(buffer(0x1000, 71)?);
-    assert_eq!(invalid.encode(), Err(tcl::Error::BufferLength));
-    let extended = base_command(CommandBuffer::Extension(buffer(0x1000, 88)?))?;
-    let encoded = words(&check(extended.encode())?);
+    assert_eq!(invalid.encode(cookie), Err(tcl::Error::BufferLength));
+    let extended = base_command(CommandBuffer::Extension(buffer(0x1000, 88)?));
+    let encoded = words(&check(extended.encode(cookie))?);
     assert_eq!(encoded[2], (42 << 2) | 2);
     assert_eq!(encoded[4] & 0xffff, 88);
     assert!(mapping((1 << 40) - 1, 1).is_ok());

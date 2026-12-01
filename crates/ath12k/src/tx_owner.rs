@@ -11,8 +11,8 @@ use core::mem::{ManuallyDrop, replace};
 use core::num::{NonZeroU16, NonZeroU64};
 use core::ops::Range;
 
-use crate::transport::BootIdentity;
 use crate::wbm::{COOKIE_PAGES, Cookie, SPT_ENTRIES, Terminal};
+use crate::{srng, tcl, transport::BootIdentity};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -507,13 +507,15 @@ impl<T> Pool<'_, T> {
 /// on another ring without remapping. Success leaves only its identity.
 #[derive(Debug)]
 pub struct Submission<T> {
+    command: tcl::Command,
     owner: Option<T>,
     identity: Option<Identity>,
 }
 
 impl<T> Submission<T> {
-    pub const fn new(owner: T) -> Self {
+    pub const fn new(owner: T, command: tcl::Command) -> Self {
         Self {
+            command,
             owner: Some(owner),
             identity: None,
         }
@@ -542,6 +544,7 @@ pub enum SubmitError<E> {
     RingBusy,
     InvalidRing,
     InvalidSubmission,
+    Descriptor(tcl::Error),
     Write(E),
 }
 
@@ -577,7 +580,7 @@ impl<T> Pool<'_, T> {
     fn arm<E>(
         &mut self,
         entry: &mut Submission<T>,
-        write: impl FnOnce(&T, Identity) -> Result<(), E>,
+        write: impl FnOnce(&[u8; tcl::COMMAND_BYTES]) -> Result<(), E>,
     ) -> Result<(), SubmitError<E>> {
         let owner = entry.owner.take().ok_or(SubmitError::InvalidSubmission)?;
         let reservation = match self.reserve(owner) {
@@ -591,13 +594,11 @@ impl<T> Pool<'_, T> {
         // Record even the current reservation so the rollback also covers
         // a writer which fails after touching its private DMA descriptor.
         entry.identity = Some(identity);
-        let index = self
-            .prepared_index(&reservation)
-            .map_err(SubmitError::Pool)?;
-        let State::Prepared { owner, .. } = &self.slots[index].state else {
-            return Err(SubmitError::Pool(Error::StaleReservation));
-        };
-        write(owner, identity).map_err(SubmitError::Write)?;
+        let descriptor = entry
+            .command
+            .encode(identity.cookie)
+            .map_err(SubmitError::Descriptor)?;
+        write(&descriptor).map_err(SubmitError::Write)?;
         self.publish(reservation)
             .map_err(|error| SubmitError::Pool(error.reason))?;
         Ok(())
@@ -618,8 +619,8 @@ impl<T> Pool<'_, T> {
     /// Submit an entire packet or TSO aggregate in one ordered doorbell.
     ///
     /// Hold the source ring and this pool exclusively until return. The
-    /// writer receives the reserved cookie and owner, and writes only the
-    /// private descriptor. It must not publish the ring or consume the
+    /// writer receives the descriptor encoded with the reserved cookie
+    /// and writes only the private descriptor. It must not publish the ring or consume the
     /// owner. The nonfallible accounting callback runs once after every
     /// owner is installed and before the head becomes hardware-visible.
     /// Pre-reserve any fallible accounting resources before calling this.
@@ -631,18 +632,18 @@ impl<T> Pool<'_, T> {
     /// unchanged and does not invoke accounting. Only unreachable
     /// descriptor bytes and free-list order may differ after rollback.
     /// An empty batch performs no accounting or publication.
-    pub fn submit_batch<B: crate::srng::SourceIo, E>(
+    pub fn submit_batch<B: srng::SourceIo, E>(
         &mut self,
-        ring: &mut crate::srng::Source<B>,
+        ring: &mut srng::Source<B>,
         entries: &mut [Submission<T>],
-        mut write: impl FnMut(&mut B, crate::srng::Slot, &T, Identity) -> Result<(), E>,
+        mut write: impl FnMut(&mut B, srng::Slot, &[u8; tcl::COMMAND_BYTES]) -> Result<(), E>,
         account: impl FnOnce(&[Submission<T>]),
     ) -> Result<u32, SubmitError<E>> {
         let count = u32::try_from(entries.len()).map_err(|_| SubmitError::RingFull)?;
         if count == 0 {
             return Ok(0);
         }
-        if ring.geometry().stride_words() != 8 {
+        if ring.geometry().stride_words() != (tcl::COMMAND_BYTES / 4) as u32 {
             return Err(SubmitError::InvalidRing);
         }
         if ring.staged() != 0 {
@@ -666,7 +667,7 @@ impl<T> Pool<'_, T> {
         let mut pending = entries.iter_mut();
         let staged = ring.stage_batch(count, |io, slot, _| {
             let entry = pending.next().ok_or(SubmitError::InvalidSubmission)?;
-            self.arm(entry, |owner, identity| write(io, slot, owner, identity))
+            self.arm(entry, |descriptor| write(io, slot, descriptor))
         });
         match staged {
             Ok(true) => {
