@@ -377,6 +377,15 @@ impl ErrorSource {
     }
 }
 
+/// RX exceptions with an actual continuation into the native MAC.
+/// All other codes still retire their DMA owner, but cannot deliver data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Exception {
+    MissingQueue,
+    UnauthorizedWds,
+    Michael,
+}
+
 /// The two WBM RX overlays are distinct from the WBM TX completion format.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WbmRelease {
@@ -409,6 +418,19 @@ impl WbmRelease {
     #[must_use = "select the error domain"]
     pub const fn source(self) -> ErrorSource {
         self.source
+    }
+
+    #[must_use = "select the exception-specific MAC admission path"]
+    pub const fn exception(self) -> Option<Exception> {
+        if self.internal_error() {
+            return None;
+        }
+        match (self.source(), self.reason()) {
+            (ErrorSource::Reo, PushReason::Error(0)) => Some(Exception::MissingQueue),
+            (ErrorSource::Rxdma, PushReason::Error(17)) => Some(Exception::UnauthorizedWds),
+            (ErrorSource::Rxdma, PushReason::Error(3 | 4)) => Some(Exception::Michael),
+            _ => None,
+        }
     }
 
     #[must_use = "decode the actual WBM RX overlay"]

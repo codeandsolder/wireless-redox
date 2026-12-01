@@ -477,3 +477,39 @@ fn actual_compact_prefixes_drive_scattered_wbm_packet() -> Result<(), String> {
         },
     )
 }
+
+#[test]
+fn different_wbm_error_codes_cannot_form_one_chain() -> Result<(), String> {
+    fixture(
+        &[
+            error(1, 4, 0),
+            error(1, 4, 11),
+            error(1, 0, 0),
+            normal(1, 3),
+        ],
+        |group, mut queue, drops| {
+            let mut budget = Budget::new(2, 8);
+            let mut storage = scratch(4);
+            let mut assembler = check(Assembler::new(&mut storage))?;
+            for expected in [
+                Progress::Pending,
+                Progress::Dropped(Error::MixedException),
+                Progress::Dropped(Error::Incomplete),
+                Progress::Ready,
+            ] {
+                assert_eq!(
+                    check(assembler.push(cpu(&mut queue, &mut budget)?))?,
+                    expected
+                );
+            }
+            assert_eq!(*drops.borrow(), [0, 1, 2]);
+            drop(check(assembler.finish(
+                check(Layout::new(128))?,
+                end(50),
+                group,
+            ))?);
+            assert_eq!(*drops.borrow(), [0, 1, 2, 3]);
+            Ok(())
+        },
+    )
+}

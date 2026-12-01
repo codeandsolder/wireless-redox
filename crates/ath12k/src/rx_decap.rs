@@ -448,6 +448,20 @@ pub fn normalize_verified(
 }
 
 impl<'a> Received<'a> {
+    /// Unauthorized-WDS recovery can deliver only one actual EAPOL MSDU.
+    /// Do not rely on an `EtherType` in a descriptor or allow an aggregate.
+    pub(crate) fn single_eapol(self) -> Result<bool, Error> {
+        if self.header.aggregate {
+            return Ok(false);
+        }
+        let mut frames = self.deliveries(rx_data::AggregateFormat::Plain)?;
+        let first = frames.next().transpose().map_err(Error::from)?;
+        Ok(
+            matches!(first, Some(rx_data::DeliveryFrame::Ethernet(frame)) if frame.header.protocol == 0x888e)
+                && frames.next().is_none(),
+        )
+    }
+
     /// Fully validate the aggregate and apply the native MAC delivery policy.
     /// Mesh output remains in the forwarding domain rather than becoming
     /// ordinary Ethernet. The selected mesh length convention is retained
