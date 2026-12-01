@@ -10,4 +10,5 @@ pub mod element;
 pub mod frame;
 pub mod msdu;
 pub mod qos;
+pub mod scatter;
 pub mod sequence;
