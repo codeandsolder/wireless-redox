@@ -246,6 +246,16 @@ impl<'a> Received<'a> {
         )?)
     }
 
+    /// Extract a reportable PMF rejection of this exact WMI frame.
+    /// Radio, CAC, stale peer and other failures are not MLME notices.
+    #[must_use = "notify userspace without admitting the rejected management frame"]
+    pub fn unprotected_notice(&self, error: Error) -> Option<pmf::Notice<'a>> {
+        match error {
+            Error::Protection(error) => pmf::Notice::from_rejection(self.bytes, error),
+            _ => None,
+        }
+    }
+
     /// Admit a protected management MPDU with retained extended IV/tag.
     /// The provider must authenticate the exact frame, or qualify firmware
     /// plaintext with the negotiated hardware profile; Protected alone is

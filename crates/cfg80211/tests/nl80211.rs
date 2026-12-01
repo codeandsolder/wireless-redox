@@ -81,3 +81,100 @@ fn exact_michael_event_abi_and_transactional_short_output() -> Result<(), String
     }
     Ok(())
 }
+
+fn unprotected_frame(subtype: u8, body: usize) -> Vec<u8> {
+    let mut frame = vec![0; 24 + body];
+    frame[0] = subtype << 4;
+    frame[4..10].fill(255);
+    frame[10..16].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
+    frame[16..22].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
+    frame
+}
+
+#[test]
+fn exact_unprotected_event_commands_alignment_and_transactionality() -> Result<(), String> {
+    use wireless_cfg80211::nl80211::UnprotectedReporter;
+    use wireless_mac80211::pmf::{Error as PmfError, Notice, Unprotected};
+    let interface = Interface {
+        wiphy: 21,
+        ifindex: NonZeroU32::MIN,
+    };
+    let mut reporter = UnprotectedReporter::new(interface);
+    for (subtype, reason, body, command) in [
+        (12, Unprotected::Disconnect, 2, 70),
+        (10, Unprotected::Disconnect, 3, 71),
+        (8, Unprotected::Beacon, 13, 138),
+    ] {
+        let frame = unprotected_frame(subtype, body);
+        let notice =
+            Notice::from_rejection(&frame, PmfError::Unprotected(reason)).ok_or("notice")?;
+        let size = 20 + (4 + frame.len()).next_multiple_of(4);
+        let mut output = vec![0xaa; size + 1];
+        for length in 0..size {
+            assert_eq!(
+                reporter.encode(0, notice, &mut output[..length]),
+                Err(Error::ShortOutput)
+            );
+            assert!(output.iter().all(|b| *b == 0xaa));
+        }
+        assert_eq!(reporter.encode(0, notice, &mut output), Ok(Some(size)));
+        let mut expected = vec![command, 1, 0, 0];
+        let wiphy = 21u32.to_ne_bytes();
+        let ifindex = 1u32.to_ne_bytes();
+        for (attr, value) in [(1u16, &wiphy[..]), (3, &ifindex[..]), (51, &frame[..])] {
+            let length = u16::try_from(value.len() + 4).map_err(|e| e.to_string())?;
+            expected.extend(length.to_ne_bytes());
+            expected.extend(attr.to_ne_bytes());
+            expected.extend(value);
+            expected.resize(expected.len().next_multiple_of(4), 0);
+        }
+        assert_eq!(&output[..size], expected);
+        assert_eq!(output[size], 0xaa);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_beacon_notices_are_throttled_per_interface_with_wraparound() -> Result<(), String> {
+    use wireless_cfg80211::nl80211::UnprotectedReporter;
+    use wireless_mac80211::pmf::{Error as PmfError, Notice, Unprotected};
+    let beacon = unprotected_frame(8, 12);
+    let disconnect = unprotected_frame(12, 2);
+    let beacon = Notice::from_rejection(&beacon, PmfError::Unprotected(Unprotected::Beacon))
+        .ok_or("beacon")?;
+    let disconnect =
+        Notice::from_rejection(&disconnect, PmfError::Unprotected(Unprotected::Disconnect))
+            .ok_or("disconnect")?;
+    let interface = Interface {
+        wiphy: 21,
+        ifindex: NonZeroU32::MIN,
+    };
+    let mut reporter = UnprotectedReporter::new(interface);
+    let mut other = UnprotectedReporter::new(interface);
+    let mut output = [0xaa; 128];
+    let start = u64::MAX - 5_000;
+    assert!(matches!(
+        reporter.encode(start, beacon, &mut output),
+        Ok(Some(_))
+    ));
+    assert!(matches!(
+        other.encode(start, beacon, &mut output),
+        Ok(Some(_))
+    ));
+    output.fill(0xaa);
+    assert_eq!(
+        reporter.encode(start.wrapping_add(9_999), beacon, &mut output),
+        Ok(None)
+    );
+    assert_eq!(output, [0xaa; 128]);
+    assert!(matches!(
+        reporter.encode(start.wrapping_add(9_999), disconnect, &mut output),
+        Ok(Some(_))
+    ));
+    assert!(matches!(
+        reporter.encode(start.wrapping_add(10_000), beacon, &mut output),
+        Ok(Some(_))
+    ));
+    assert_eq!(reporter.encode(start, beacon, &mut output), Ok(None));
+    Ok(())
+}

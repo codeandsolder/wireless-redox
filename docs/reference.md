@@ -405,3 +405,15 @@ PN domain, no cleartext downgrade during BIGTK recovery, and strict
 group-privacy versus integrity protection. The WMI management admission
 requires the actual live link and retained IV/tag for AEAD; the kernel
 provider must qualify hardware plaintext or verify the cryptographic tag.
+
+### Unprotected MLME notifications
+
+The native notification path follows
+`net/wireless/nl80211.c:cfg80211_rx_unprot_mlme_mgmt` and
+`nl80211_send_mlme_event`: commands 70 (deauthentication), 71
+(disassociation) and 138 (beacon), attributes 1/3/51 (WIPHY, IFINDEX,
+original frame), MLME multicast. The per-interface beacon throttle is
+10 seconds; disconnect notifications are not throttled. Failed encoding
+does not consume the interval. PMF rejection, not an arbitrary receive
+failure, supplies the notification. A notification never admits the
+rejected management frame. Userspace owns SA Query and recovery.

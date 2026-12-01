@@ -298,6 +298,16 @@ fn bip_admission_is_bound_to_boot_radio_association_and_error_free_event() -> Te
         received.admit_clear(&registry, route, POLICY, Some(&mut rx), &mut crypto),
         Err(Error::Protection(pmf::Error::Bip(bip::Error::Key(_))))
     ));
+    let clear_bytes = message(&frame, 26, 0)?;
+    let clear = check(Received::parse(&clear_bytes))?;
+    let rejection = clear
+        .admit_clear(&registry, route, POLICY, Some(&mut rx), &mut crypto)
+        .err()
+        .ok_or("unprotected deauthentication admitted")?;
+    let notice = clear.unprotected_notice(rejection).ok_or("notice")?;
+    assert_eq!(notice.kind(), pmf::NoticeKind::Deauthentication);
+    assert_eq!(notice.bytes(), &frame[..26]);
+    assert!(clear.unprotected_notice(Error::WrongRadio).is_none());
     check(registry.begin_delete(link))?;
     assert!(matches!(
         received.admit_clear(&registry, route, POLICY, Some(&mut rx), &mut crypto),
