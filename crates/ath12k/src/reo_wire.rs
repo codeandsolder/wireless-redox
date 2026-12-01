@@ -118,5 +118,16 @@ pub fn decode_status(entry: &[u8]) -> Result<Status, Error> {
     let [l0, l1, ..] = (word >> 10).to_le_bytes();
     let len = usize::from(u16::from_le_bytes([l0, l1]) & 0x0fff);
     let payload = tail.get(..len).ok_or(Error::TruncatedTlv)?;
+    // Validate the complete known layout, even though retirement only
+    // consumes the uniform header and flush error bits.
+    let minimum = match tag {
+        285 => 104,
+        287 => 100,
+        172 => 8,
+        _ => return Err(Error::Status(reo::Error::InvalidStatusTag(tag))),
+    };
+    if payload.len() < minimum {
+        return Err(Error::Status(reo::Error::TruncatedStatus));
+    }
     Ok(Status::parse(tag, payload)?)
 }

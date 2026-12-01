@@ -739,6 +739,9 @@ pub enum DescriptorError<E> {
     Write(E),
 }
 
+/// Staging failures for a retirement command with its status ticket.
+pub type QueueSubmitError<E> = QueueStageError<StageError<DescriptorError<E>, Ticket>>;
+
 impl<B: SourceIo> CommandRing<'_, B, Ticket> {
     /// Stage the next queue retirement operation, if eligible, on this
     /// command ring. Neither the queue nor its status slot is published
@@ -753,7 +756,10 @@ impl<B: SourceIo> CommandRing<'_, B, Ticket> {
         now_ms: u64,
         now_ns: u64,
         write: impl FnOnce(&mut B, Slot, &[u8; crate::reo_wire::COMMAND_BYTES]) -> Result<(), E>,
-    ) -> Result<bool, QueueStageError<StageError<DescriptorError<E>, Ticket>>> {
+    ) -> Result<bool, QueueSubmitError<E>> {
+        if self.source.geometry().stride_words() != 12 {
+            return Err(QueueStageError::State(Error::InvalidTable));
+        }
         if queue.allocation.id.boot != self.boot {
             return Err(QueueStageError::State(Error::WrongBoot));
         }
