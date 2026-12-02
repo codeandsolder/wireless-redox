@@ -12,7 +12,7 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt,
     qmi_wlan::{Configuration, Route, RouteError},
-    wmi, wmi_init, wmi_startup,
+    vdev, wmi, wmi_init, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -42,6 +42,7 @@ pub struct VifTarget {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     InvalidReady,
+    Vdev(vdev::Error),
     WmiReady(wmi_startup::Error),
     RadioAlreadyReady,
     RadioNotReady,
@@ -74,6 +75,12 @@ pub enum Error {
     WrongPipe,
     FrameLength,
     Wire(htc::Error),
+}
+
+impl From<vdev::Error> for Error {
+    fn from(error: vdev::Error) -> Self {
+        Self::Vdev(error)
+    }
 }
 
 impl From<htc::Error> for Error {
@@ -152,10 +159,10 @@ enum Lane {
 /// The adapter maps these bytes, then transfers the reservation and mapped
 /// packet together to CE. Cancellation is only valid before publication.
 #[derive(Debug)]
-pub struct CommandFrame<const N: usize> {
+pub struct CommandFrame<const N: usize, T = ControlTicket> {
     frame: [u8; N],
     reservation: Reservation,
-    ticket: ControlTicket,
+    ticket: T,
 }
 
 pub type ControlFrame = CommandFrame<20>;
@@ -163,14 +170,16 @@ pub type InitFrame = CommandFrame<{ wmi_init::INIT_BYTES + 8 }>;
 pub type HttVersionFrame = CommandFrame<16>;
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 
-impl<const N: usize> CommandFrame<N> {
+pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Ticket>;
+
+impl<const N: usize, T: Copy> CommandFrame<N, T> {
     #[must_use = "map the complete encoded frame before transferring its reservation"]
     pub fn bytes(&self) -> &[u8] {
         &self.frame[..8 + usize::from(self.reservation.header.payload_len)]
     }
 
     #[must_use = "correlate a response timeout to this exact operation"]
-    pub const fn ticket(&self) -> ControlTicket {
+    pub const fn ticket(&self) -> T {
         self.ticket
     }
 
@@ -188,6 +197,14 @@ struct ValidatedCommand(Command);
 pub(crate) struct Publication {
     credits: [u32; htc::ENDPOINT_COUNT as usize],
     command: Option<ValidatedCommand>,
+    vdevs: vdev::Publications,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Purpose {
+    Service,
+    Startup(ControlTicket),
+    Vdev(vdev::Ticket),
 }
 
 /// A unique prepublication reservation, independent of packet/DMA ownership.
@@ -201,7 +218,7 @@ pub struct Reservation {
     boot: BootIdentity,
     header: Header,
     credits: u32,
-    command: Option<ControlTicket>,
+    purpose: Purpose,
 }
 
 impl Reservation {
@@ -243,6 +260,10 @@ pub enum Inbound<'a> {
         endpoint: Endpoint,
         service: Service,
         payload: &'a [u8],
+        poll_tx_pipe: u8,
+    },
+    Vdev {
+        receipt: vdev::Receipt,
         poll_tx_pipe: u8,
     },
     RawHtt(&'a [u8]),
@@ -412,6 +433,7 @@ pub struct Transport {
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
     lmac: Option<dp_lmac::Program>,
+    vdevs: vdev::Registry,
 }
 
 impl Transport {
@@ -470,6 +492,7 @@ impl Transport {
             radio_ready: None,
             htt_version: None,
             lmac: None,
+            vdevs: vdev::Registry::new(),
         })
     }
 
@@ -713,6 +736,80 @@ impl Transport {
         self.lane == Lane::Running && self.lmac_step() == Some(dp_lmac::Step::Complete)
     }
 
+    fn runtime_radio(&self) -> Result<RadioReady, Error> {
+        let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        self.htt_version().ok_or(Error::HttNotReady)?;
+        if !self.lmac_published() {
+            return Err(Error::LmacNotReady);
+        }
+        Ok(ready)
+    }
+
+    /// Allocate a firmware-local VDEV ID under the acknowledged resource
+    /// profile. The host incarnation is monotonically unique in this boot.
+    /// # Errors
+    /// Incomplete radio startup, exhausted identifiers or full inventory.
+    pub fn allocate_vdev(&mut self) -> Result<VifTarget, Error> {
+        let ready = self.runtime_radio()?;
+        Ok(self
+            .vdevs
+            .allocate(ready.radio(), ready.plan().resources().vdevs())?)
+    }
+
+    /// Observe the exact incarnation, not merely a numeric firmware ID.
+    /// # Errors
+    /// Stale or unallocated target.
+    pub fn vdev_state(&self, target: VifTarget) -> Result<vdev::State, Error> {
+        Ok(self.vdevs.state(target)?)
+    }
+
+    /// Return a vacant or firmware-deleted VDEV only after the caller has
+    /// drained ordered ingress, dependent peer/packet owners and readers.
+    /// # Errors
+    /// Stale, nonterminal or occupied target.
+    pub fn release_vdev_drained(&mut self, target: VifTarget) -> Result<(), Error> {
+        Ok(self.vdevs.release_drained(target)?)
+    }
+
+    /// Reserve the exact VDEV transition and negotiated HTC credits in one
+    /// transaction. Failed credit admission rolls back the VDEV reservation.
+    /// # Errors
+    /// Incomplete startup, stale target, illegal transition or insufficient
+    /// credits/message capacity.
+    pub fn prepare_vdev(&mut self, command: vdev::Command<'_>) -> Result<VdevFrame, Error> {
+        let ready = self.runtime_radio()?;
+        let endpoint = ready.plan().endpoint();
+        let mut frame = [0; wmi_vdev::MAX_COMMAND_BYTES + 8];
+        let prepared = self.vdevs.prepare(command, &mut frame[8..])?;
+        let mut reservation = match self.reserve(endpoint, prepared.bytes) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                self.vdevs.cancel(prepared.ticket)?;
+                return Err(error);
+            }
+        };
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        reservation.purpose = Purpose::Vdev(prepared.ticket);
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket: prepared.ticket,
+        })
+    }
+
+    /// Fault this boot on an exact published VDEV response timeout. Old or
+    /// unpublished tickets cannot close a newer operation or epoch.
+    /// # Errors
+    /// Stale ticket, closed transport or unpublished command.
+    pub fn vdev_timeout(&mut self, ticket: vdev::Ticket) -> Result<(), Error> {
+        if self.lane != Lane::Running {
+            return Err(Error::ControlState);
+        }
+        self.vdevs.timeout(ticket)?;
+        self.lane = Lane::Faulted;
+        Ok(())
+    }
+
     fn prepare_control(
         &mut self,
         operation: Operation,
@@ -753,7 +850,7 @@ impl Transport {
             .copy_from_slice(payload);
         let mut reservation = self.reserve(endpoint, payload.len())?;
         frame[..8].copy_from_slice(&reservation.header.to_wire());
-        reservation.command = Some(ticket);
+        reservation.purpose = Purpose::Startup(ticket);
         self.serial = serial.get();
         self.lane = Lane::Prepared(command);
         Ok(CommandFrame {
@@ -856,16 +953,21 @@ impl Transport {
     /// subsequently prepared frame must be cancelled, as in ath12k.
     ///
     /// # Errors
-    /// Rejects unbound endpoints, oversized messages and insufficient credits.
-    pub fn prepare(
-        &mut self,
-        endpoint: Endpoint,
-        payload_len: usize,
-    ) -> Result<Reservation, Error> {
+    /// Rejects unbound endpoints, oversized messages, insufficient credits,
+    /// and attempts to bypass typed VDEV ownership.
+    pub fn prepare(&mut self, endpoint: Endpoint, payload: &[u8]) -> Result<Reservation, Error> {
         if self.lane != Lane::Running || endpoint == Endpoint::CONTROL {
             return Err(Error::ControlState);
         }
-        self.reserve(endpoint, payload_len)
+        let binding = self.binding(endpoint).ok_or(Error::UnboundEndpoint)?;
+        if binding.service.credit_flow()
+            && payload
+                .first_chunk::<4>()
+                .is_some_and(|header| wmi_vdev::is_command(wmi::Header::from_wire(*header).id))
+        {
+            return Err(Error::ControlState);
+        }
+        self.reserve(endpoint, payload.len())
     }
 
     fn reserve(&mut self, endpoint: Endpoint, payload_len: usize) -> Result<Reservation, Error> {
@@ -897,16 +999,16 @@ impl Transport {
             boot,
             header,
             credits,
-            command: None,
+            purpose: Purpose::Service,
         })
     }
 
     fn check_publication(&self, reservation: &Reservation) -> Result<Option<Command>, Error> {
-        match (self.lane, reservation.command) {
-            (Lane::Prepared(expected), Some(ticket)) if expected.ticket == ticket => {
+        match (self.lane, reservation.purpose) {
+            (Lane::Prepared(expected), Purpose::Startup(ticket)) if expected.ticket == ticket => {
                 Ok(Some(expected))
             }
-            (Lane::Running, None) => Ok(None),
+            (Lane::Running, Purpose::Service | Purpose::Vdev(_)) => Ok(None),
             _ => Err(Error::ControlState),
         }
     }
@@ -937,16 +1039,15 @@ impl Transport {
                 reservation,
             });
         }
-        let command = match (retirement, self.lane, reservation.command) {
+        let command = match (retirement, self.lane, reservation.purpose) {
             (Retirement::Published, _, _) => self.check_publication(&reservation),
-            (Retirement::Cancelled, Lane::Prepared(command), Some(ticket))
+            (Retirement::Cancelled, Lane::Prepared(command), Purpose::Startup(ticket))
                 if command.ticket == ticket =>
             {
                 Ok(Some(command))
             }
-            (Retirement::Cancelled, Lane::Faulted, _) | (Retirement::Cancelled, _, None) => {
-                Ok(None)
-            }
+            (Retirement::Cancelled, Lane::Faulted, _)
+            | (Retirement::Cancelled, _, Purpose::Service | Purpose::Vdev(_)) => Ok(None),
             _ => Err(Error::ControlState),
         };
         let command = match command {
@@ -958,6 +1059,21 @@ impl Transport {
                 });
             }
         };
+        let vdev = match reservation.purpose {
+            Purpose::Vdev(ticket) => match self
+                .vdevs
+                .validate(ticket, retirement == Retirement::Published)
+            {
+                Ok(validated) => Some(validated),
+                Err(error) => {
+                    return Err(RetirementError {
+                        reason: error.into(),
+                        reservation,
+                    });
+                }
+            },
+            Purpose::Service | Purpose::Startup(_) => None,
+        };
         let state = self.state_mut(reservation.header.endpoint);
         if state.binding.is_none() || reservation.credits > state.reserved {
             return Err(RetirementError {
@@ -968,6 +1084,9 @@ impl Transport {
         state.reserved -= reservation.credits;
         if retirement == Retirement::Cancelled {
             state.available += reservation.credits;
+        }
+        if let Some(vdev) = vdev {
+            self.vdevs.commit(vdev);
         }
         if let Some(command) = command {
             match retirement {
@@ -1016,6 +1135,10 @@ impl Transport {
         if next > state.reserved {
             return Err(Error::InvalidReservation);
         }
+        if let Purpose::Vdev(ticket) = reservation.purpose {
+            self.vdevs
+                .validate_publication(ticket, &mut publication.vdevs)?;
+        }
         *total = next;
         if let Some(command) = command {
             publication.command = Some(ValidatedCommand(command));
@@ -1030,6 +1153,7 @@ impl Transport {
         for (state, credits) in self.endpoints.iter_mut().zip(publication.credits) {
             state.reserved -= credits;
         }
+        self.vdevs.commit_publications(publication.vdevs);
         if let Some(command) = publication.command {
             self.publish_command(command.0);
         }
@@ -1138,6 +1262,19 @@ impl Transport {
                     poll_tx_pipe: binding.tx_pipe,
                 });
             }
+            if binding.service.credit_flow()
+                && frame
+                    .payload
+                    .first_chunk::<4>()
+                    .is_some_and(|header| wmi_vdev::is_event(wmi::Header::from_wire(*header).id))
+            {
+                self.apply_credits(frame.trailer)?;
+                let receipt = self.accept_vdev(endpoint, frame.payload)?;
+                return Ok(Inbound::Vdev {
+                    receipt,
+                    poll_tx_pipe: binding.tx_pipe,
+                });
+            }
             Inbound::Service {
                 endpoint,
                 service: binding.service,
@@ -1147,6 +1284,22 @@ impl Transport {
         };
         self.apply_credits(frame.trailer)?;
         Ok(message)
+    }
+
+    fn accept_vdev(&mut self, endpoint: Endpoint, payload: &[u8]) -> Result<vdev::Receipt, Error> {
+        let ready = self.runtime_radio()?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let message = wmi::Message::parse(payload)
+            .map_err(wmi_vdev::Error::from)
+            .map_err(vdev::Error::from)?;
+        let event = wmi_vdev::Event::parse(message).map_err(vdev::Error::from)?;
+        let receipt = self.vdevs.receive(self.boot, event)?;
+        if matches!(receipt.completion, vdev::Completion::StartFailed(_)) {
+            self.lane = Lane::Faulted;
+        }
+        Ok(receipt)
     }
 
     fn accept_wmi_ready(
@@ -1317,7 +1470,7 @@ mod tests {
             rx_pipe: 2,
         });
         transport.state_mut(endpoint).available = u32::MAX;
-        let token = transport.prepare(endpoint, 504)?;
+        let token = transport.prepare(endpoint, &[0; 504])?;
         let report = [1, 8, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0];
         assert_eq!(
             transport.apply_credits(Trailer::parse(&report)?),

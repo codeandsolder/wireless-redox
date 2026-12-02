@@ -25,6 +25,28 @@ const MLO_CREATE: Tag = Tag(983);
 const MLO_START: Tag = Tag(982);
 const PARTNER: Tag = Tag(967);
 const MAX_PARTNERS: usize = 4;
+/// Largest start command with all partner records, including WMI header.
+pub const MAX_COMMAND_BYTES: usize = 168 + MAX_PARTNERS * 20;
+
+pub(crate) const fn is_command(id: MessageId) -> bool {
+    matches!(
+        id,
+        MessageId::VDEV_CREATE
+            | MessageId::VDEV_DELETE
+            | MessageId::VDEV_START
+            | MessageId::VDEV_RESTART
+            | MessageId::VDEV_UP
+            | MessageId::VDEV_STOP
+            | MessageId::VDEV_DOWN
+    )
+}
+
+pub(crate) const fn is_event(id: MessageId) -> bool {
+    matches!(
+        id,
+        MessageId::VDEV_STARTED | MessageId::VDEV_STOPPED | MessageId::VDEV_DELETED
+    )
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

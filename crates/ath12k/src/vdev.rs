@@ -10,7 +10,7 @@
 //! ordered WMI ingress, DMA and dependent packet/peer owners are drained.
 
 use crate::{
-    transport::{BootIdentity, VifTarget},
+    transport::{BootIdentity, Radio, VifTarget},
     wmi_vdev::{self, Create, Event, Simple, Start, StartKind, Started, Up},
 };
 use core::num::NonZeroU64;
@@ -29,6 +29,8 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     WrongTarget,
+    Full,
+    InvalidCapacity,
     WrongPhase,
     Busy,
     Exhausted,
@@ -64,7 +66,7 @@ enum Expected {
 }
 
 impl Command<'_> {
-    const fn target(self) -> VifTarget {
+    pub(crate) const fn target(self) -> VifTarget {
         match self {
             Self::Create(command) => command.target,
             Self::Start(command) => command.target,
@@ -126,6 +128,13 @@ pub struct Ticket {
     serial: NonZeroU64,
 }
 
+impl Ticket {
+    #[must_use = "route completion and cancellation to the original VIF incarnation"]
+    pub const fn target(self) -> VifTarget {
+        self.target
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Prepared {
     pub ticket: Ticket,
@@ -134,7 +143,6 @@ pub struct Prepared {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Pending {
-    ticket: Ticket,
     next: Phase,
     expected: Expected,
     published: bool,
@@ -207,7 +215,6 @@ impl Lane {
             serial,
         };
         self.pending = Some(Pending {
-            ticket,
             next,
             expected,
             published: false,
@@ -215,11 +222,52 @@ impl Lane {
         Ok(Prepared { ticket, bytes })
     }
 
-    fn pending(&mut self, ticket: Ticket) -> Result<&mut Pending, Error> {
-        self.pending
-            .as_mut()
-            .filter(|pending| pending.ticket == ticket)
-            .ok_or(Error::WrongTicket)
+    fn pending_ticket(&self) -> Option<Ticket> {
+        self.pending?;
+        NonZeroU64::new(self.serial).map(|serial| Ticket {
+            target: self.target,
+            serial,
+        })
+    }
+
+    fn pending(&self, ticket: Ticket) -> Result<Pending, Error> {
+        if self.pending_ticket() != Some(ticket) {
+            return Err(Error::WrongTicket);
+        }
+        self.pending.ok_or(Error::WrongTicket)
+    }
+
+    fn unpublished(&self, ticket: Ticket) -> Result<Pending, Error> {
+        let pending = self.pending(ticket)?;
+        if pending.published {
+            return Err(Error::AlreadyPublished);
+        }
+        Ok(pending)
+    }
+
+    fn advance(&mut self, mut pending: Pending, publish: bool) {
+        self.pending = if !publish {
+            None
+        } else if pending.expected == Expected::None {
+            self.phase = pending.next;
+            None
+        } else {
+            pending.published = true;
+            Some(pending)
+        };
+    }
+
+    // Create the exact successor during preflight for individual retirement.
+    fn retired(&self, ticket: Ticket, publish: bool) -> Result<Self, Error> {
+        let pending = self.unpublished(ticket)?;
+        let mut next = Self {
+            target: self.target,
+            phase: self.phase,
+            serial: self.serial,
+            pending: self.pending,
+        };
+        next.advance(pending, publish);
+        Ok(next)
     }
 
     /// Commit only after transport ownership has been installed and before
@@ -227,16 +275,7 @@ impl Lane {
     /// # Errors
     /// Stale ticket or repeated publication.
     pub fn publish(&mut self, ticket: Ticket) -> Result<(), Error> {
-        let pending = self.pending(ticket)?;
-        if pending.published {
-            return Err(Error::AlreadyPublished);
-        }
-        if pending.expected == Expected::None {
-            self.phase = pending.next;
-            self.pending = None;
-        } else {
-            pending.published = true;
-        }
+        *self = self.retired(ticket, true)?;
         Ok(())
     }
 
@@ -244,10 +283,7 @@ impl Lane {
     /// # Errors
     /// Stale ticket or already published operation.
     pub fn cancel(&mut self, ticket: Ticket) -> Result<(), Error> {
-        if self.pending(ticket)?.published {
-            return Err(Error::AlreadyPublished);
-        }
-        self.pending = None;
+        *self = self.retired(ticket, false)?;
         Ok(())
     }
 
@@ -302,5 +338,181 @@ impl Lane {
         };
         self.pending = None;
         Ok(completion)
+    }
+}
+
+/// Exact completion identity captured before the transition consumes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    pub ticket: Ticket,
+    pub completion: Completion,
+}
+
+/// The committed firmware phase and pending transition are independent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct State {
+    pub phase: Phase,
+    pub busy: bool,
+}
+
+// Both supported Wave 7 devices have one physical radio per boot, with
+// 17 default or 9 reduced-profile VDEVs. IDs are local to the device.
+const CAPACITY: usize = 17;
+
+#[derive(Debug)]
+pub(crate) struct Registry {
+    slots: [Option<Lane>; CAPACITY],
+    serial: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Publications(u32);
+
+pub(crate) struct Validated {
+    index: usize,
+    next: Lane,
+}
+
+impl Registry {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [const { None }; CAPACITY],
+            serial: 0,
+        }
+    }
+
+    pub(crate) fn allocate(&mut self, radio: Radio, limit: u32) -> Result<VifTarget, Error> {
+        let limit = usize::try_from(limit).map_err(|_| Error::InvalidCapacity)?;
+        let slots = self.slots.get_mut(..limit).ok_or(Error::InvalidCapacity)?;
+        let (index, slot) = slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.is_none())
+            .ok_or(Error::Full)?;
+        let incarnation = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        let vdev = u32::try_from(index).map_err(|_| Error::InvalidCapacity)?;
+        let target = VifTarget {
+            radio,
+            vdev,
+            incarnation,
+        };
+        *slot = Some(Lane::new(target));
+        self.serial = incarnation.get();
+        Ok(target)
+    }
+
+    fn index(vdev: u32) -> Result<usize, Error> {
+        let index = usize::try_from(vdev).map_err(|_| Error::WrongTarget)?;
+        if index >= CAPACITY {
+            return Err(Error::WrongTarget);
+        }
+        Ok(index)
+    }
+
+    fn lane(&self, target: VifTarget) -> Result<&Lane, Error> {
+        self.slots[Self::index(target.vdev)?]
+            .as_ref()
+            .filter(|lane| lane.target == target)
+            .ok_or(Error::WrongTarget)
+    }
+
+    fn lane_mut(&mut self, target: VifTarget) -> Result<&mut Lane, Error> {
+        self.slots[Self::index(target.vdev)?]
+            .as_mut()
+            .filter(|lane| lane.target == target)
+            .ok_or(Error::WrongTarget)
+    }
+
+    pub(crate) fn state(&self, target: VifTarget) -> Result<State, Error> {
+        let lane = self.lane(target)?;
+        Ok(State {
+            phase: lane.phase(),
+            busy: lane.busy(),
+        })
+    }
+
+    pub(crate) fn release_drained(&mut self, target: VifTarget) -> Result<(), Error> {
+        let lane = self.lane(target)?;
+        if lane.busy() {
+            return Err(Error::Busy);
+        }
+        if !matches!(lane.phase(), Phase::Vacant | Phase::Deleted) {
+            return Err(Error::WrongPhase);
+        }
+        self.slots[Self::index(target.vdev)?] = None;
+        Ok(())
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        command: Command<'_>,
+        dst: &mut [u8],
+    ) -> Result<Prepared, Error> {
+        self.lane_mut(command.target())?.prepare(command, dst)
+    }
+
+    pub(crate) fn validate(&self, ticket: Ticket, publish: bool) -> Result<Validated, Error> {
+        Ok(Validated {
+            index: Self::index(ticket.target.vdev)?,
+            next: self.lane(ticket.target)?.retired(ticket, publish)?,
+        })
+    }
+
+    pub(crate) const fn commit(&mut self, validated: Validated) {
+        self.slots[validated.index] = Some(validated.next);
+    }
+
+    pub(crate) fn validate_publication(
+        &self,
+        ticket: Ticket,
+        batch: &mut Publications,
+    ) -> Result<(), Error> {
+        let bit = 1 << Self::index(ticket.target.vdev)?;
+        if batch.0 & bit != 0 {
+            return Err(Error::WrongTicket);
+        }
+        self.lane(ticket.target)?.unpublished(ticket)?;
+        batch.0 |= bit;
+        Ok(())
+    }
+
+    // All indicated slots were validated under the same exclusive transport
+    // borrow. Only the CE owner can commit this batch after staging all
+    // descriptors. Each pending operation exists and has not been published.
+    pub(crate) fn commit_publications(&mut self, mut batch: Publications) {
+        while batch.0 != 0 {
+            let index = batch.0.trailing_zeros() as usize;
+            batch.0 &= batch.0 - 1;
+            if let Some(lane) = &mut self.slots[index]
+                && let Some(pending) = lane.pending
+            {
+                lane.advance(pending, true);
+            }
+        }
+    }
+
+    pub(crate) fn cancel(&mut self, ticket: Ticket) -> Result<(), Error> {
+        self.lane_mut(ticket.target)?.cancel(ticket)
+    }
+
+    pub(crate) fn timeout(&mut self, ticket: Ticket) -> Result<(), Error> {
+        self.lane_mut(ticket.target)?.timeout(ticket)
+    }
+
+    pub(crate) fn receive(&mut self, boot: BootIdentity, event: Event) -> Result<Receipt, Error> {
+        let vdev = match event {
+            Event::Started(started) => started.vdev,
+            Event::Stopped(vdev) | Event::Deleted(vdev) => vdev,
+        };
+        let lane = self.slots[Self::index(vdev)?]
+            .as_mut()
+            .ok_or(Error::WrongTarget)?;
+        let ticket = lane.pending_ticket().ok_or(Error::WrongEvent)?;
+        let completion = lane.receive(boot, event)?;
+        Ok(Receipt { ticket, completion })
     }
 }
