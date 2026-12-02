@@ -417,3 +417,40 @@ fn init_does_not_invent_memory_or_chain_configuration() -> Result<(), String> {
     assert_eq!((resources.vdevs(), resources.peers()), (17, 273));
     Ok(())
 }
+
+#[test]
+fn initialization_plan_requires_every_advertised_discovery_event() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        wmi_init::{Decap, Error as InitError, MemoryProfile, Startup},
+    };
+    let endpoint = Endpoint::new(1).ok_or("endpoint")?;
+    let mut startup = Startup::new(BOOT, endpoint);
+    let initial =
+        |startup: &Startup| startup.plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi);
+    assert_eq!(initial(&startup), Err(InitError::DiscoveryIncomplete));
+    let mut fields = [0; 32];
+    fields[9] = 4;
+    let bytes = message(
+        MessageId::SERVICE_READY,
+        &[
+            record(Tag::SERVICE_READY, &fields)?,
+            record(Tag::ARRAY_U32, &[0; 32])?,
+        ],
+    );
+    for event in [
+        bytes,
+        advertise_ext2()?,
+        extension(1, Tag::MAC_PHY_CAPABILITIES)?,
+    ] {
+        check(startup.receive(BOOT, endpoint, check(Message::parse(&event))?))?;
+        assert_eq!(initial(&startup), Err(InitError::DiscoveryIncomplete));
+    }
+    let ext2 = extension2()?;
+    check(startup.receive(BOOT, endpoint, check(Message::parse(&ext2))?))?;
+    let plan = check(initial(&startup))?;
+    assert_eq!(plan.resources().peers(), 137);
+    assert_eq!(plan.radio().pdev(), 42);
+    assert_eq!(plan.endpoint(), endpoint);
+    Ok(())
+}

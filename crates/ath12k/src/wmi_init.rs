@@ -7,8 +7,10 @@
 
 use crate::{
     ce_hw::Chip,
+    htc::Endpoint,
     rx_wire::MetadataVersion,
-    wmi::{MessageId, Services, Tag},
+    transport::BootIdentity,
+    wmi::{Message, MessageId, Services, Tag},
     wmi_startup::{self, Base, Extension, Mode, Phy, Regulatory},
 };
 
@@ -31,6 +33,7 @@ pub enum Error {
     InvalidChains,
     UnsupportedMemoryMode(u8),
     HostMemoryRequired(u32),
+    DiscoveryIncomplete,
 }
 
 impl From<wmi_startup::Error> for Error {
@@ -393,4 +396,101 @@ impl Init {
 
 const fn tlv_header(tag: Tag, bytes: u16) -> u32 {
     ((tag.0 as u32) << 16) | bytes as u32
+}
+
+/// Device-bound discovery snapshot. It retains only the information needed
+/// for resource initialization; full capability events remain available to
+/// the caller for regulatory and PHY registration.
+#[derive(Debug)]
+pub struct Startup {
+    boot: BootIdentity,
+    endpoint: Endpoint,
+    discovery: wmi_startup::Discovery,
+    base: Option<Base>,
+    radio: Option<Radio>,
+}
+
+/// Validated WMI initialization for exactly one boot and endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Plan {
+    pub(crate) boot: BootIdentity,
+    pub(crate) endpoint: Endpoint,
+    pub(crate) init: Init,
+}
+
+impl Plan {
+    #[must_use = "configure the datapath before publishing INIT"]
+    pub const fn resources(&self) -> Resources {
+        self.init.resources
+    }
+
+    #[must_use = "configure the selected physical radio"]
+    pub const fn radio(&self) -> Radio {
+        self.init.radio
+    }
+
+    #[must_use = "route the initialized radio to its negotiated endpoint"]
+    pub const fn endpoint(&self) -> Endpoint {
+        self.endpoint
+    }
+}
+
+impl Startup {
+    #[must_use = "retain discovery for the whole firmware startup"]
+    pub fn new(boot: BootIdentity, endpoint: Endpoint) -> Self {
+        Self {
+            boot,
+            endpoint,
+            discovery: wmi_startup::Discovery::new(boot, endpoint),
+            base: None,
+            radio: None,
+        }
+    }
+
+    /// Process the validated WMI receive event, retaining the selected radio.
+    /// A failed hardware-mode selection closes this discovery epoch.
+    ///
+    /// # Errors
+    /// Rejects stale origins, malformed or out-of-order discovery, and
+    /// incompatible or ambiguous physical-radio capabilities.
+    pub fn receive<'a>(
+        &mut self,
+        boot: BootIdentity,
+        endpoint: Endpoint,
+        message: Message<'a>,
+    ) -> Result<wmi_startup::DiscoveryEvent<'a>, Error> {
+        let event = self.discovery.receive(boot, endpoint, message)?;
+        match &event {
+            wmi_startup::DiscoveryEvent::Base(base) => self.base = Some(*base),
+            wmi_startup::DiscoveryEvent::Extension(extension) => match Radio::select(extension) {
+                Ok(radio) => self.radio = Some(radio),
+                Err(error) => {
+                    self.discovery.close();
+                    return Err(error);
+                }
+            },
+            _ => {}
+        }
+        Ok(event)
+    }
+
+    /// The plan is available only after every required capability event.
+    /// The platform must complete HAL and REO datapath initialization with
+    /// these exact resources before passing the plan to the transport.
+    ///
+    /// # Errors
+    /// Rejects incomplete discovery and unsupported resource requirements.
+    pub fn plan(&self, chip: Chip, profile: MemoryProfile, decap: Decap) -> Result<Plan, Error> {
+        if self.discovery.phase() != wmi_startup::Phase::Complete {
+            return Err(Error::DiscoveryIncomplete);
+        }
+        let base = self.base.as_ref().ok_or(Error::DiscoveryIncomplete)?;
+        let radio = self.radio.ok_or(Error::DiscoveryIncomplete)?;
+        let resources = Resources::new(chip, profile, decap, base, self.discovery.services())?;
+        Ok(Plan {
+            boot: self.boot,
+            endpoint: self.endpoint,
+            init: Init::new(resources, radio),
+        })
+    }
 }

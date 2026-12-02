@@ -10,6 +10,7 @@
 use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     qmi_wlan::{Configuration, Route, RouteError},
+    wmi, wmi_init, wmi_startup,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -39,6 +40,9 @@ pub struct VifTarget {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     InvalidReady,
+    WmiReady(wmi_startup::Error),
+    RadioAlreadyReady,
+    RadioNotReady,
     InvalidWmiCount,
     CreditAllocationOverflow,
     InvalidService,
@@ -104,6 +108,7 @@ pub struct ControlTicket {
 enum Operation {
     Connect { service: Service, pipes: (u8, u8) },
     Setup,
+    WmiInit(wmi_init::Plan),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,19 +131,22 @@ enum Lane {
 /// The adapter maps these bytes, then transfers the reservation and mapped
 /// packet together to CE. Cancellation is only valid before publication.
 #[derive(Debug)]
-pub struct ControlFrame {
-    frame: [u8; 20],
+pub struct CommandFrame<const N: usize> {
+    frame: [u8; N],
     reservation: Reservation,
     ticket: ControlTicket,
 }
 
-impl ControlFrame {
+pub type ControlFrame = CommandFrame<20>;
+pub type InitFrame = CommandFrame<{ wmi_init::INIT_BYTES + 8 }>;
+
+impl<const N: usize> CommandFrame<N> {
     #[must_use = "map the complete encoded frame before transferring its reservation"]
     pub fn bytes(&self) -> &[u8] {
         &self.frame[..8 + usize::from(self.reservation.header.payload_len)]
     }
 
-    #[must_use = "correlate a connection response timeout to this exact operation"]
+    #[must_use = "correlate a response timeout to this exact operation"]
     pub const fn ticket(&self) -> ControlTicket {
         self.ticket
     }
@@ -301,6 +309,46 @@ impl ReadyEvent {
     }
 }
 
+/// Firmware-acknowledged resource plan and physical-radio identity. This is
+/// not yet an operational datapath: HTT version and rings follow INIT.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RadioReady {
+    plan: wmi_init::Plan,
+    mac: [u8; 6],
+    total_peers: u32,
+    dscp_tables: u32,
+}
+
+impl RadioReady {
+    #[must_use = "bind radio operations to the acknowledged boot and pdev"]
+    pub const fn radio(&self) -> Radio {
+        Radio {
+            boot: self.plan.boot,
+            firmware_pdev: self.plan.radio().pdev() as u32,
+        }
+    }
+
+    #[must_use = "use the acknowledged resource plan"]
+    pub const fn plan(&self) -> &wmi_init::Plan {
+        &self.plan
+    }
+
+    #[must_use = "register the firmware-provided MAC address"]
+    pub const fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    #[must_use = "retain the firmware peer capacity report"]
+    pub const fn total_peers(&self) -> u32 {
+        self.total_peers
+    }
+
+    #[must_use = "retain the firmware DSCP table capacity"]
+    pub const fn dscp_tables(&self) -> u32 {
+        self.dscp_tables
+    }
+}
+
 /// Fixed-size endpoint state, initialized from the HTC ready event.
 #[derive(Debug)]
 pub struct Transport {
@@ -312,6 +360,7 @@ pub struct Transport {
     configuration: Configuration<'static>,
     lane: Lane,
     serial: u64,
+    radio_ready: Option<RadioReady>,
 }
 
 impl Transport {
@@ -367,6 +416,7 @@ impl Transport {
             configuration,
             lane: Lane::Connecting,
             serial: 0,
+            radio_ready: None,
         })
     }
 
@@ -455,12 +505,53 @@ impl Transport {
         self.prepare_control(Operation::Setup, &htc::SETUP_COMPLETE)
     }
 
+    /// Prepare WMI INIT after capability discovery and physical datapath setup.
+    /// The plan must belong to this boot and its primary WMI endpoint.
+    ///
+    /// # Errors
+    /// Rejects stale plans, non-WMI endpoints, duplicate initialization,
+    /// overlapping commands, and insufficient credits or message capacity.
+    pub fn prepare_init(&mut self, plan: wmi_init::Plan) -> Result<InitFrame, Error> {
+        if plan.boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        if self.radio_ready.is_some() {
+            return Err(Error::RadioAlreadyReady);
+        }
+        let binding = self.binding(plan.endpoint).ok_or(Error::UnboundEndpoint)?;
+        if binding.service != Service::WMI {
+            return Err(Error::InvalidService);
+        }
+        self.prepare_command(Operation::WmiInit(plan), plan.endpoint, &plan.init.encode())
+    }
+
+    #[must_use = "runtime radio admission requires a successful Unified Ready"]
+    pub const fn radio_ready(&self) -> Option<RadioReady> {
+        match self.lane {
+            Lane::Running => self.radio_ready,
+            _ => None,
+        }
+    }
+
     fn prepare_control(
         &mut self,
         operation: Operation,
         payload: &[u8],
     ) -> Result<ControlFrame, Error> {
-        if self.lane != Lane::Connecting {
+        self.prepare_command(operation, Endpoint::CONTROL, payload)
+    }
+
+    fn prepare_command<const N: usize>(
+        &mut self,
+        operation: Operation,
+        endpoint: Endpoint,
+        payload: &[u8],
+    ) -> Result<CommandFrame<N>, Error> {
+        let expected = match operation {
+            Operation::WmiInit(_) => Lane::Running,
+            _ => Lane::Connecting,
+        };
+        if self.lane != expected {
             return Err(Error::ControlState);
         }
         let serial = self
@@ -473,17 +564,17 @@ impl Transport {
             serial,
         };
         let command = Command { ticket, operation };
-        let mut frame = [0; 20];
+        let mut frame = [0; N];
         frame[8..]
             .get_mut(..payload.len())
             .ok_or(Error::MessageTooLong)?
             .copy_from_slice(payload);
-        let mut reservation = self.reserve(Endpoint::CONTROL, payload.len())?;
+        let mut reservation = self.reserve(endpoint, payload.len())?;
         frame[..8].copy_from_slice(&reservation.header.to_wire());
         reservation.command = Some(command);
         self.serial = serial.get();
         self.lane = Lane::Prepared(command);
-        Ok(ControlFrame {
+        Ok(CommandFrame {
             frame,
             reservation,
             ticket,
@@ -638,7 +729,7 @@ impl Transport {
 
     const fn publish_command(&mut self, command: Command) {
         self.lane = match command.operation {
-            Operation::Connect { .. } => Lane::Awaiting(command),
+            Operation::Connect { .. } | Operation::WmiInit(_) => Lane::Awaiting(command),
             Operation::Setup => Lane::Running,
         };
     }
@@ -684,7 +775,12 @@ impl Transport {
         if let Some(command) = reservation.command {
             match retirement {
                 Retirement::Published => self.publish_command(command),
-                Retirement::Cancelled if self.lane != Lane::Faulted => self.lane = Lane::Connecting,
+                Retirement::Cancelled if self.lane != Lane::Faulted => {
+                    self.lane = match command.operation {
+                        Operation::WmiInit(_) => Lane::Running,
+                        _ => Lane::Connecting,
+                    };
+                }
                 Retirement::Cancelled => {}
             }
         }
@@ -817,6 +913,19 @@ impl Transport {
             }
             Inbound::Control(control)
         } else {
+            if WMI_SERVICES.contains(&binding.service)
+                && frame.payload.first_chunk::<4>().is_some_and(|header| {
+                    wmi::Header::from_wire(*header).id == wmi::MessageId::READY
+                })
+            {
+                self.accept_wmi_ready(endpoint, frame.payload, frame.trailer)?;
+                return Ok(Inbound::Service {
+                    endpoint,
+                    service: binding.service,
+                    payload: frame.payload,
+                    poll_tx_pipe: binding.tx_pipe,
+                });
+            }
             Inbound::Service {
                 endpoint,
                 service: binding.service,
@@ -826,6 +935,56 @@ impl Transport {
         };
         self.apply_credits(frame.trailer)?;
         Ok(message)
+    }
+
+    fn accept_wmi_ready(
+        &mut self,
+        endpoint: Endpoint,
+        payload: &[u8],
+        trailer: Trailer<'_>,
+    ) -> Result<(), Error> {
+        let result = self.validate_wmi_ready(endpoint, payload, trailer);
+        match result {
+            Ok(ready) => {
+                self.radio_ready = Some(ready);
+                self.lane = Lane::Running;
+                Ok(())
+            }
+            Err(error) => {
+                self.lane = Lane::Faulted;
+                Err(error)
+            }
+        }
+    }
+
+    fn validate_wmi_ready(
+        &mut self,
+        endpoint: Endpoint,
+        payload: &[u8],
+        trailer: Trailer<'_>,
+    ) -> Result<RadioReady, Error> {
+        let Lane::Awaiting(Command {
+            operation: Operation::WmiInit(plan),
+            ..
+        }) = self.lane
+        else {
+            return Err(Error::ControlState);
+        };
+        if endpoint != plan.endpoint {
+            return Err(Error::InvalidService);
+        }
+        let message =
+            wmi::Message::parse(payload).map_err(|error| Error::WmiReady(error.into()))?;
+        let ready = wmi_startup::UnifiedReady::parse(message)
+            .and_then(wmi_startup::UnifiedReady::accepted)
+            .map_err(Error::WmiReady)?;
+        self.apply_credits(trailer)?;
+        Ok(RadioReady {
+            plan,
+            mac: ready.mac,
+            total_peers: ready.total_peers,
+            dscp_tables: ready.dscp_tables,
+        })
     }
 
     /// Apply a fully validated firmware trailer transactionally. Reports
