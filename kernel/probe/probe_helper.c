@@ -129,6 +129,13 @@ void wireless_redox_dma_unmap_single(struct device *device, u64 address,
 			 (enum dma_data_direction)direction);
 }
 
+int wireless_redox_dma_mask_32(struct device *device);
+
+int wireless_redox_dma_mask_32(struct device *device)
+{
+	return dma_set_mask_and_coherent(device, DMA_BIT_MASK(32));
+}
+
 /* Architecture IRQ-save lock operations for the Rust generic Lock backend. */
 void wireless_redox_raw_lock_init(raw_spinlock_t *lock, const char *name,
 				 struct lock_class_key *key);

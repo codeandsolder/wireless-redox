@@ -551,7 +551,7 @@ impl MmioRegion {
         Ok(Arc::new(Self { raw }, GFP_KERNEL)?)
     }
 
-    fn io(&self) -> &Io {
+    pub(super) fn io(&self) -> &Io {
         // SAFETY: the ioremap result is owned until this region is dropped.
         unsafe { Io::from_raw(&self.raw) }
     }
