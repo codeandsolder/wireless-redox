@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Wave 7 datapath configuration before WMI INIT.
 //!
-//! Register geometry follows backports 7.2 wifi7/hal.c, wifi7/hal.h,
-//! wifi7/hal_qcn9274.c, dp.c, dp_rx.c and downstream patches 701/733.
+//! Register geometry follows backports 7.2 `wifi7/hal.c`, `wifi7/hal.h`,
+//! `wifi7/hal_qcn9274.c`, `dp.c`, `dp_rx.c` and downstream patches 701/733.
 //! Both chips use the IPQ5332 WBM release profile and four REO rings.
 
 use crate::{
