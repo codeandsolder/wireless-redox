@@ -570,7 +570,7 @@ fn complete_firmware_association(
     ticket: Ticket,
     mld: MloPeerMap,
     wmi_first: bool,
-) -> Result<(), Error> {
+) {
     if wmi_first {
         assert_eq!(confirm(table, a), Ok(Receipt::AssociationPending(ticket)));
         assert_eq!(confirm(table, a), Err(Error::WrongOperation));
@@ -594,7 +594,6 @@ fn complete_firmware_association(
         assert_eq!(table.activate(link), Err(Error::WrongPhase));
         assert_eq!(confirm(table, a), Ok(Receipt::Associated(ticket)));
     }
-    Ok(())
 }
 
 #[test]
@@ -672,7 +671,7 @@ fn mld_map_and_wmi_confirmation_in_either_order_across_group() -> Result<(), Err
             table.cancel(first)?;
             let ticket = publish_assoc(table, l0, &params)?;
             assert_eq!(table.begin_delete(l1), Err(Error::Busy));
-            complete_firmware_association(table, station, l0, a, ticket, mld, wmi_first)?;
+            complete_firmware_association(table, station, l0, a, ticket, mld, wmi_first);
             assert_eq!(table.associated(l0), Ok(true));
             assert_eq!(table.timeout(ticket), Err(Error::WrongOperation));
             table.activate(l0)?;
