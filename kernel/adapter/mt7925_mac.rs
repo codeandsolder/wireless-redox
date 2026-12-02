@@ -293,6 +293,7 @@ impl<T, C: Completions<Mapped<T>>> TxService<Mapped<T>, C> {
 /// Reverse translation resolves station and BSS addresses in the same
 /// epoch before the original CPU packet owners can be delivered.
 pub(crate) trait MacRx {
+    fn discontinuity(&mut self, epoch: Epoch);
     fn reverse_context(&mut self, epoch: Epoch, metadata: &Metadata) -> Option<Context>;
     fn data(&mut self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result;
     fn status(&mut self, epoch: Epoch, status: Status) -> Result;
@@ -306,6 +307,11 @@ pub(crate) struct MacSink<M, S> {
 }
 
 impl<M: MacRx, S: ReceiveSink> ReceiveSink for MacSink<M, S> {
+    fn discontinuity(&mut self, epoch: Epoch, kind: RingKind) {
+        self.mac.discontinuity(epoch);
+        self.other.discontinuity(epoch, kind);
+    }
+
     fn frame(
         &mut self,
         epoch: Epoch,

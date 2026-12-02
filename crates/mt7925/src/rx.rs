@@ -40,6 +40,20 @@ impl<T> FragmentRange<T> {
     pub fn range(&self) -> core::ops::Range<usize> {
         self.offset..usize::from(self.fragment.completion.len)
     }
+    /// Borrow the surviving initialized range from the original allocation.
+    ///
+    /// # Errors
+    /// Owner extent has changed since receive completion.
+    pub fn bytes(&self) -> Result<&[u8], RangeError>
+    where
+        T: AsRef<[u8]>,
+    {
+        self.fragment
+            .owner
+            .as_ref()
+            .get(self.range())
+            .ok_or(RangeError)
+    }
 }
 
 /// A suffix cannot be transferred from a partially consumed or short frame.

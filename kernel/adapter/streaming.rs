@@ -8,7 +8,7 @@
 
 use core::{num::NonZeroU16, ptr::NonNull};
 use kernel::{
-    bindings::{device, sk_buff},
+    bindings::{device, net_device, sk_buff},
     device::{Bound, Device},
     dma::DataDirection,
     prelude::*,
@@ -22,6 +22,26 @@ unsafe extern "C" {
     fn wireless_redox_skb_tailroom(packet: *const sk_buff) -> u32;
     fn wireless_redox_skb_put(packet: *mut sk_buff, bytes: u32);
     fn wireless_redox_skb_expose(packet: *mut sk_buff, offset: u32, bytes: u32) -> c_int;
+    fn wireless_redox_rx_skb_alloc(bytes: u32) -> *mut sk_buff;
+    fn wireless_redox_rx_skb_append(skb: *mut sk_buff, data: *const u8, bytes: u32) -> c_int;
+    fn wireless_redox_rx_skb_clone_range(
+        skb: *mut sk_buff,
+        offset: u32,
+        bytes: u32,
+    ) -> *mut sk_buff;
+    fn wireless_redox_rx_skb_chain(head: *mut sk_buff, part: *mut sk_buff) -> c_int;
+    fn wireless_redox_rx_skb_rewrite(
+        skb: *mut sk_buff,
+        offset: u32,
+        bytes: u32,
+        header: *const u8,
+    ) -> c_int;
+    fn wireless_redox_rx_skb_enqueue(
+        skb: *mut sk_buff,
+        dev: *mut net_device,
+        checksum_verified: bool,
+    ) -> c_int;
+
     fn wireless_redox_dma_map_single(
         device: *mut c_void,
         data: *mut u8,
@@ -341,6 +361,53 @@ impl CpuPacket {
         })
     }
 
+    /// Reuse an exclusive original skb after all receive borrows end.
+    /// The plan was derived from this exact allocation before deferral.
+    pub(super) fn into_ethernet(
+        self,
+        plan: wireless_ieee80211::msdu::LinearEthernet,
+    ) -> Result<ReceiveSkb> {
+        let range = plan.range();
+        let offset = u32::try_from(range.start).map_err(|_| EOVERFLOW)?;
+        let bytes = u32::try_from(range.len()).map_err(|_| EOVERFLOW)?;
+        let header = plan.header().to_wire();
+        // SAFETY: this method consumes the original unmapped owner. The
+        // helper checks uniqueness, linearity and the complete extent
+        // before any header write, pull or trim.
+        kernel::error::to_result(unsafe {
+            wireless_redox_rx_skb_rewrite(self.packet.raw.as_ptr(), offset, bytes, header.as_ptr())
+        })?;
+        let raw = self.packet.raw;
+        core::mem::forget(self);
+        Ok(ReceiveSkb(raw))
+    }
+
+    /// Share a checked range of the original immutable CPU allocation.
+    /// The returned owner is opaque, cannot be mapped for DMA, and stays
+    /// private until all borrows of the original packet have ended.
+    fn share_range(&self, bytes: &[u8]) -> Result<ReceiveSkb> {
+        let offset = bytes
+            .as_ptr()
+            .addr()
+            .checked_sub(self.bytes().as_ptr().addr())
+            .filter(|offset| {
+                !bytes.is_empty()
+                    && *offset <= self.bytes().len()
+                    && bytes.len() <= self.bytes().len() - *offset
+            })
+            .ok_or(EINVAL)?;
+        let offset = u32::try_from(offset).map_err(|_| EOVERFLOW)?;
+        let count = u32::try_from(bytes.len()).map_err(|_| EOVERFLOW)?;
+        // SAFETY: the CPU owner holds an unmapped, initialized linear skb.
+        // The helper creates separate skb metadata sharing only immutable
+        // backing and checks the requested subrange again.
+        let raw = NonNull::new(unsafe {
+            wireless_redox_rx_skb_clone_range(self.packet.raw.as_ptr(), offset, count)
+        })
+        .ok_or(ENOMEM)?;
+        Ok(ReceiveSkb(raw))
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: this distinct owner is created only after unmapping.
         // All bytes in the original extent were initialized before map,
@@ -352,6 +419,91 @@ impl CpuPacket {
 impl AsRef<[u8]> for CpuPacket {
     fn as_ref(&self) -> &[u8] {
         self.bytes()
+    }
+}
+
+/// Private skb for final Ethernet delivery; may contain shared linear
+/// fragments. Unlike CpuPacket it cannot be mapped back to hardware.
+pub(crate) struct ReceiveSkb(NonNull<sk_buff>);
+
+impl ReceiveSkb {
+    fn allocate(bytes: usize) -> Result<Self> {
+        let bytes = u32::try_from(bytes).map_err(|_| EOVERFLOW)?;
+        // SAFETY: helper returns a fresh, aligned skb or NULL.
+        NonNull::new(unsafe { wireless_redox_rx_skb_alloc(bytes) })
+            .map(Self)
+            .ok_or(ENOMEM)
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result {
+        let count = u32::try_from(bytes.len()).map_err(|_| EOVERFLOW)?;
+        // SAFETY: unique private head, validated linear extent in C.
+        kernel::error::to_result(unsafe {
+            wireless_redox_rx_skb_append(self.0.as_ptr(), bytes.as_ptr(), count)
+        })
+    }
+
+    fn append_fragment(&mut self, part: Self) -> Result {
+        // SAFETY: distinct private skb metadata; helper consumes part only
+        // on success, and validates all skb geometry before changing head.
+        kernel::error::to_result(unsafe {
+            wireless_redox_rx_skb_chain(self.0.as_ptr(), part.0.as_ptr())
+        })?;
+        core::mem::forget(part);
+        Ok(())
+    }
+
+    /// Build a small aligned Ethernet/protocol head and attach original
+    /// linear RX ranges for the rest. The copied prefix also covers the
+    /// maximum synthesized MT7925 normalization prefix (50 bytes).
+    pub(super) fn ethernet<'a>(
+        frame: wireless_ieee80211::msdu::Ethernet<'_>,
+        sources: impl Iterator<Item = &'a CpuPacket> + Clone,
+    ) -> Result<Self> {
+        let linear = frame.payload.len().min(64);
+        let mut result = Self::allocate(14 + linear)?;
+        result.append(&frame.header.to_wire())?;
+        for bytes in frame.payload.range(0, linear).map_err(|_| EINVAL)?.chunks() {
+            result.append(bytes)?;
+        }
+        for bytes in frame.payload.suffix(linear).map_err(|_| EINVAL)?.chunks() {
+            let source = sources
+                .clone()
+                .find(|source| {
+                    let backing = source.bytes();
+                    bytes
+                        .as_ptr()
+                        .addr()
+                        .checked_sub(backing.as_ptr().addr())
+                        .is_some_and(|offset| {
+                            offset <= backing.len() && bytes.len() <= backing.len() - offset
+                        })
+                })
+                .ok_or(EINVAL)?;
+            result.append_fragment(source.share_range(bytes)?)?;
+        }
+        Ok(result)
+    }
+
+    /// Transfer the private skb to the process-context receive backlog.
+    ///
+    /// # Safety
+    /// The target netdev is registered/live and owns this admitted frame.
+    /// All original Rust packet borrows have ended before this handoff.
+    pub(crate) unsafe fn enqueue(self, dev: NonNull<net_device>, checksum_verified: bool) -> c_int {
+        let raw = self.0.as_ptr();
+        core::mem::forget(self);
+        // SAFETY: caller provides the live registered device; the complete
+        // skb is exclusively transferred to the kernel receive backlog.
+        unsafe { wireless_redox_rx_skb_enqueue(raw, dev.as_ptr(), checksum_verified) }
+    }
+}
+
+impl Drop for ReceiveSkb {
+    fn drop(&mut self) {
+        // SAFETY: this owner retains unique skb metadata and any shared
+        // backing references; kernel destruction releases all children.
+        unsafe { wireless_redox_skb_free(self.0.as_ptr()) };
     }
 }
 

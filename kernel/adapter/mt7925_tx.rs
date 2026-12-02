@@ -201,6 +201,10 @@ impl<T, C: Completions<T>, S: ReceiveSink> TxFreeSink<T, C, S> {
 }
 
 impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
+    fn discontinuity(&mut self, epoch: Epoch, kind: RingKind) {
+        self.other.discontinuity(epoch, kind);
+    }
+
     fn frame(
         &mut self,
         epoch: Epoch,

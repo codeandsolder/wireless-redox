@@ -337,6 +337,10 @@ pub(crate) struct Router<'a, S> {
 }
 
 impl<S: ReceiveSink> ReceiveSink for Router<'_, S> {
+    fn discontinuity(&mut self, epoch: Epoch, kind: RingKind) {
+        self.other.discontinuity(epoch, kind);
+    }
+
     fn frame(
         &mut self,
         epoch: Epoch,

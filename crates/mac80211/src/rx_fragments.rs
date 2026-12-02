@@ -34,6 +34,18 @@ impl PacketNumber {
         }
     }
 
+    /// Decode six packet-number octets in ascending significance.
+    #[must_use = "retain the complete 48-bit packet number"]
+    pub const fn from_le_octets([pn0, pn1, pn2, pn3, pn4, pn5]: [u8; 6]) -> Self {
+        Self(u64::from_le_bytes([pn0, pn1, pn2, pn3, pn4, pn5, 0, 0]))
+    }
+
+    /// Decode six packet-number octets in descending significance.
+    #[must_use = "retain the complete 48-bit packet number"]
+    pub const fn from_be_octets([pn0, pn1, pn2, pn3, pn4, pn5]: [u8; 6]) -> Self {
+        Self(u64::from_be_bytes([0, 0, pn0, pn1, pn2, pn3, pn4, pn5]))
+    }
+
     /// The common CCMP/GCMP eight-byte extended-IV layout.
     ///
     /// # Errors
@@ -144,6 +156,27 @@ struct Signature {
     raw_layout: Option<raw::Layout>,
 }
 
+impl Signature {
+    fn check(self, incoming: Self) -> Result<(), Error> {
+        if self.domain != incoming.domain || self.tid != incoming.tid {
+            return Err(Error::WrongDomain);
+        }
+        if self.sequence != incoming.sequence {
+            return Err(Error::DifferentSequence);
+        }
+        if self.addresses != incoming.addresses || self.shape != incoming.shape {
+            return Err(Error::HeaderMismatch);
+        }
+        if self.raw_layout != incoming.raw_layout || !self.security.key_matches(incoming.security) {
+            return Err(Error::KeyMismatch);
+        }
+        if self.security != incoming.security {
+            return Err(Error::ReplayMismatch);
+        }
+        Ok(())
+    }
+}
+
 /// Fragment admission, reassembly or owner-storage failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -207,10 +240,14 @@ impl Fragment {
     /// frame, valid address/sequence fields, no A-MSDU and consistent
     /// protection metadata. A terminal fragment zero is not fragmented.
     pub fn parse(domain: Domain, frame: Frame<'_>, protection: Protection) -> Result<Self, Error> {
-        Self::parse_payload(domain, frame, protection, frame.body().len())
+        Self::parse_plaintext(domain, frame, protection, frame.body().len())
     }
 
-    fn parse_payload(
+    /// Validate a normalized header and an independently checked plaintext extent.
+    ///
+    /// # Errors
+    /// Invalid fragment shape, domain or protection.
+    pub fn parse_plaintext(
         domain: Domain,
         frame: Frame<'_>,
         protection: Protection,
@@ -284,6 +321,20 @@ impl Fragment {
         self.number
     }
 
+    /// Whether a subsequent fragment is required.
+    #[must_use = "validate the terminal marker before reassembly"]
+    pub const fn more(self) -> bool {
+        self.more
+    }
+
+    /// Check the immutable sequence, peer, header and protection identity.
+    ///
+    /// # Errors
+    /// A fragment from another sequence, key or receive domain cannot join.
+    pub fn check_sequence(self, other: Self) -> Result<(), Error> {
+        self.signature.check(other.signature)
+    }
+
     /// Validated original MAC header length in bytes.
     #[must_use = "retain the checked normalized header length"]
     pub const fn header_bytes(self) -> usize {
@@ -340,8 +391,9 @@ pub struct Drained {
 /// One active fragment sequence. Allocate the sixteen owner slots only
 /// for active fragmentation; do not embed them in every idle station TID.
 #[derive(Debug)]
-pub struct Set<'a, T> {
-    slots: &'a mut [Option<Stored<T>>],
+pub struct OwnedSet<T, S> {
+    slots: S,
+    owner: core::marker::PhantomData<T>,
     signature: Option<Signature>,
     bitmap: u16,
     last: Option<u8>,
@@ -351,22 +403,22 @@ pub struct Set<'a, T> {
     deadline: u64,
 }
 
-impl<'a, T> Set<'a, T> {
+/// Borrowed specialization of the shared fragment collector.
+pub type Set<'a, T> = OwnedSet<T, &'a mut [Option<Stored<T>>]>;
+
+impl<T, S: AsRef<[Option<Stored<T>>]> + AsMut<[Option<Stored<T>>]>> OwnedSet<T, S> {
     /// # Errors
     /// Requires exactly sixteen vacant slots and a positive payload bound.
-    pub fn new(
-        slots: &'a mut [Option<Stored<T>>],
-        max_payload: usize,
-        timeout: NonZeroU64,
-    ) -> Result<Self, Error> {
-        if slots.len() != FRAGMENTS || max_payload == 0 {
+    pub fn new(slots: S, max_payload: usize, timeout: NonZeroU64) -> Result<Self, Error> {
+        if slots.as_ref().len() != FRAGMENTS || max_payload == 0 {
             return Err(Error::InvalidStorage);
         }
-        if slots.iter().any(Option::is_some) {
+        if slots.as_ref().iter().any(Option::is_some) {
             return Err(Error::OccupiedStorage);
         }
         Ok(Self {
             slots,
+            owner: core::marker::PhantomData,
             signature: None,
             bitmap: 0,
             last: None,
@@ -379,13 +431,13 @@ impl<'a, T> Set<'a, T> {
 
     /// Iterate retained fragments in their original sequence order.
     pub fn fragments(&self) -> impl Iterator<Item = &Stored<T>> {
-        self.slots.iter().flatten()
+        self.slots.as_ref().iter().flatten()
     }
 
     /// Borrow the fragment-zero owner, when present.
     #[must_use = "access the original first fragment after admission"]
     pub fn first(&self) -> Option<&Stored<T>> {
-        self.slots.first().and_then(Option::as_ref)
+        self.slots.as_ref().first().and_then(Option::as_ref)
     }
 
     /// Count of retained packet owners, including incomplete sequences.
@@ -428,24 +480,7 @@ impl<'a, T> Set<'a, T> {
             return Err(Error::Expired);
         }
         if let Some(signature) = self.signature {
-            let incoming = fragment.signature;
-            if signature.domain != incoming.domain || signature.tid != incoming.tid {
-                return Err(Error::WrongDomain);
-            }
-            if signature.sequence != incoming.sequence {
-                return Err(Error::DifferentSequence);
-            }
-            if signature.addresses != incoming.addresses || signature.shape != incoming.shape {
-                return Err(Error::HeaderMismatch);
-            }
-            if signature.raw_layout != incoming.raw_layout
-                || !signature.security.key_matches(incoming.security)
-            {
-                return Err(Error::KeyMismatch);
-            }
-            if signature.security != incoming.security {
-                return Err(Error::ReplayMismatch);
-            }
+            signature.check(fragment.signature)?;
         }
         let bit = 1u16 << fragment.number;
         if self.bitmap & bit != 0 {
@@ -493,13 +528,20 @@ impl<'a, T> Set<'a, T> {
         if !fragment.more {
             self.last = Some(fragment.number);
         }
-        self.slots[usize::from(fragment.number)] = Some(input);
+        self.slots.as_mut()[usize::from(fragment.number)] = Some(input);
         self.deadline = now.saturating_add(self.timeout.get());
         Ok(if self.complete() {
             Progress::Complete
         } else {
             Progress::Pending
         })
+    }
+
+    /// Consume the collector and return all retained storage. The caller
+    /// must release incomplete owners, never deliver them as a complete MSDU.
+    #[must_use = "return the original fragment storage to its owner"]
+    pub fn into_storage(self) -> S {
+        self.slots
     }
 
     /// Transfer all retained owners in ascending fragment order. This is
@@ -526,7 +568,7 @@ impl<'a, T> Set<'a, T> {
         };
         for (dst, src) in output
             .iter_mut()
-            .zip(self.slots.iter_mut().filter(|slot| slot.is_some()))
+            .zip(self.slots.as_mut().iter_mut().filter(|slot| slot.is_some()))
         {
             *dst = src.take();
         }

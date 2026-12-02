@@ -88,6 +88,24 @@ impl<'a> Span<'a> {
         Self { head, tail, length }.range(0, length)
     }
 
+    /// Build a span using caller-provided slice-table storage.
+    ///
+    /// Empty chunks consume no storage. The packet data is never copied.
+    ///
+    /// # Errors
+    /// Too many chunks for the scratch table or combined extent overflow.
+    pub fn from_chunks<'data: 'a>(
+        chunks: impl IntoIterator<Item = &'data [u8]>,
+        scratch: &'a mut [&'data [u8]],
+    ) -> Result<Self, Error> {
+        let mut count = 0;
+        for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
+            *scratch.get_mut(count).ok_or(Error::OutOfBounds)? = chunk;
+            count += 1;
+        }
+        Self::new(&scratch[..count])
+    }
+
     /// Logical byte length across all retained segments.
     #[must_use = "bound all logical packet reads"]
     pub const fn len(self) -> usize {

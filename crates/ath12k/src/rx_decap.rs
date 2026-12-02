@@ -229,35 +229,14 @@ pub(crate) fn raw_header(span: Span<'_>) -> Result<([u8; 36], usize), Error> {
 }
 
 fn ethernet(span: Span<'_>, format: Format) -> Result<(EthernetHeader, Span<'_>), Error> {
-    let wire = span.read::<14>(0)?;
-    let destination = wire[..6].try_into().map_err(|_| Error::InvalidEthernet)?;
-    let source = wire[6..12].try_into().map_err(|_| Error::InvalidEthernet)?;
-    let field = u16::from_be_bytes([wire[12], wire[13]]);
-    let body = span.range(14, span.len() - 14)?;
-    let (protocol, body) = if format == Format::Ethernet8023 {
-        if field > 1500 || usize::from(field) > body.len() {
-            return Err(Error::InvalidEthernet);
-        }
-        {
-            let decoded =
-                Ethernet::from_msdu(destination, source, body.range(0, usize::from(field))?)
-                    .map_err(rx_data::Error::from)?;
-            (decoded.header.protocol, decoded.payload)
-        }
-    } else {
-        if field < 1536 {
-            return Err(Error::InvalidEthernet);
-        }
-        (field, body)
-    };
-    Ok((
-        EthernetHeader {
-            destination,
-            source,
-            protocol,
-        },
-        body,
-    ))
+    let field = u16::from_be_bytes(span.read(12)?);
+    if (format == Format::Ethernet8023 && field > 1500)
+        || (format == Format::EthernetII && field < 1536)
+    {
+        return Err(Error::InvalidEthernet);
+    }
+    let frame = Ethernet::from_wire(span).map_err(|_| Error::InvalidEthernet)?;
+    Ok((frame.header, frame.payload))
 }
 
 fn validate_subframe(

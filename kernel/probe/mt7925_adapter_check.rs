@@ -63,3 +63,10 @@ mod mt7925_mac;
 )]
 #[path = "../adapter/mt7925_status.rs"]
 mod mt7925_status;
+
+#[allow(
+    dead_code,
+    reason = "compile-only MT7925 RX MAC ownership qualification"
+)]
+#[path = "../adapter/mt7925_rx.rs"]
+mod mt7925_rx;

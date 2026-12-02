@@ -46,6 +46,18 @@ pub enum Scope {
     },
 }
 
+impl Scope {
+    /// Select station-wide pairwise or per-link group replay ownership.
+    #[must_use = "use the wireless receiver, not the decapsulated destination"]
+    pub const fn for_receiver(peer: NonZeroU64, link: NonZeroU64, receiver: [u8; 6]) -> Self {
+        if receiver[0] & 1 == 0 {
+            Self::Pairwise { peer }
+        } else {
+            Self::Group { peer, link }
+        }
+    }
+}
+
 /// Supported temporal data-key algorithms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Algorithm {
@@ -98,17 +110,20 @@ impl Algorithm {
     /// # Errors
     /// Requires a complete extended IV and its current receive key index.
     pub fn packet_number(self, iv: &[u8], index: u8) -> Result<PacketNumber, Error> {
-        let [first, second, third, flags, b2, b3, b4, b5] =
+        if self != Self::Tkip {
+            let extended = wireless_ieee80211::security::ExtendedIv::decode(iv)
+                .map_err(|_| Error::InvalidIv)?;
+            if extended.key() != index {
+                return Err(Error::InvalidIv);
+            }
+            return PacketNumber::new(extended.packet_number()).ok_or(Error::InvalidIv);
+        }
+        let [first, _, third, flags, b2, b3, b4, b5] =
             *iv.first_chunk::<8>().ok_or(Error::InvalidIv)?;
         if index >= 4 || flags >> 6 != index || flags & 0x20 == 0 {
             return Err(Error::InvalidIv);
         }
-        let low = if matches!(self, Self::Tkip) {
-            [third, first]
-        } else {
-            [first, second]
-        };
-        PacketNumber::new(u64::from_le_bytes([low[0], low[1], b2, b3, b4, b5, 0, 0]))
+        PacketNumber::new(u64::from_le_bytes([third, first, b2, b3, b4, b5, 0, 0]))
             .ok_or(Error::InvalidIv)
     }
 }
@@ -178,6 +193,98 @@ impl<A: Copy> KeyEpoch<A> {
     #[must_use = "match the installed algorithm against hardware evidence"]
     pub const fn algorithm(self) -> A {
         self.algorithm
+    }
+}
+
+/// Live receive key tables supplied by the station/link owner.
+#[derive(Debug)]
+pub struct KeyTables<'a, K> {
+    /// Pairwise key table shared by the station's links.
+    pub pairwise: Option<&'a mut Keys<K>>,
+    /// Group receive keys scoped to this transmitter and link.
+    pub group: Option<&'a mut Keys<K>>,
+}
+
+/// Failure to select the exact current replay domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TableError {
+    /// The required table is not present.
+    Missing,
+    /// The supplied table belongs to a different incarnation.
+    Scope,
+}
+
+impl<K> KeyTables<'_, K> {
+    /// Borrow the table matching the full requested scope.
+    ///
+    /// # Errors
+    /// The selected table is absent or belongs to another scope.
+    pub fn get(&self, scope: Scope) -> Result<&Keys<K>, TableError> {
+        let table = match scope {
+            Scope::Pairwise { .. } => self.pairwise.as_deref(),
+            Scope::Group { .. } => self.group.as_deref(),
+        }
+        .ok_or(TableError::Missing)?;
+        if table.scope() != scope {
+            return Err(TableError::Scope);
+        }
+        Ok(table)
+    }
+
+    /// Borrow the exact replay table exclusively for ordered admission.
+    ///
+    /// # Errors
+    /// The selected table is absent or belongs to another scope.
+    pub fn get_mut(&mut self, scope: Scope) -> Result<&mut Keys<K>, TableError> {
+        let table = match scope {
+            Scope::Pairwise { .. } => self.pairwise.as_deref_mut(),
+            Scope::Group { .. } => self.group.as_deref_mut(),
+        }
+        .ok_or(TableError::Missing)?;
+        if table.scope() != scope {
+            return Err(TableError::Scope);
+        }
+        Ok(table)
+    }
+}
+
+/// Arrival-time key and packet number evidence retained with an RX owner.
+///
+/// Capturing this value does not authenticate bytes or advance replay state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CapturedKey {
+    key: KeyEpoch,
+    number: PacketNumber,
+}
+
+impl CapturedKey {
+    /// Capture the negotiated cipher's current programming incarnation.
+    ///
+    /// # Errors
+    /// No live key at the supplied index, or the cipher differs.
+    pub fn capture<K>(
+        table: &Keys<K>,
+        index: u8,
+        algorithm: Algorithm,
+        number: PacketNumber,
+    ) -> Result<Self, Error> {
+        let key = table.epoch(index).ok_or(Error::WrongPhase)?;
+        if key.algorithm() != algorithm {
+            return Err(Error::InvalidMaterial);
+        }
+        Ok(Self { key, number })
+    }
+
+    /// Captured key programming epoch.
+    #[must_use = "retain the original key incarnation through deferred receive"]
+    pub const fn epoch(self) -> KeyEpoch {
+        self.key
+    }
+
+    /// Captured hardware packet number.
+    #[must_use = "check replay after reorder and complete MPDU assembly"]
+    pub const fn number(self) -> PacketNumber {
+        self.number
     }
 }
 
