@@ -163,7 +163,9 @@ pub fn map(address: Address, bar_bytes: u64) -> Result<Mapping, MappingError> {
     }
 }
 
-/// Exclusive BAR backend. Reads must order prior posted writes to this device.
+/// Exclusive BAR backend.
+///
+/// Reads must order prior posted writes to this device.
 /// The kernel adapter must guarantee exclusive ownership across CPU and IRQ
 /// contexts; in particular, both remap selectors must be readable.
 pub trait Io {
