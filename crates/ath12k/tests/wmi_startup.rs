@@ -298,7 +298,6 @@ fn exact_fixed_minima_match_reference_layouts() -> Result<(), String> {
 #[test]
 fn init_resources_and_band_mapping_match_the_wave7_profiles() -> Result<(), String> {
     use wireless_ath12k::{
-        ce_hw::Chip,
         rx_wire::MetadataVersion,
         wmi_init::{Decap, Init, MemoryProfile, Radio, Resources},
     };
@@ -326,7 +325,6 @@ fn init_resources_and_band_mapping_match_the_wave7_profiles() -> Result<(), Stri
     );
     check(services.service_available(check(Message::parse(&avail))?))?;
     let resources = check(Resources::new(
-        Chip::Qcn6432,
         MemoryProfile::Low256,
         Decap::NativeWifi,
         &base,
