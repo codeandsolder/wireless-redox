@@ -25,7 +25,7 @@ const ORIGIN: Identity = Identity {
     incarnation: NonZeroU64::MIN,
 };
 const MEMBER: Member = Member {
-    origin: ORIGIN,
+    boot: ORIGIN.boot,
     chip_id: 1,
     wsi_index: 0,
     default_radios: NonZeroU8::MIN,
@@ -90,18 +90,19 @@ const fn firmware_ready() -> Datagram<'static> {
     indication(MessageId::FIRMWARE_READY, &[])
 }
 
-fn accept(boot: &mut Boot<'_>, ticket: Ticket, payload: &[u8]) -> Result<(), String> {
+fn accept(boot: &mut Boot<&[u8]>, ticket: Ticket, payload: &[u8]) -> Result<(), String> {
     check(boot.publish(ticket))?;
     check(boot.response(ORIGIN, reply(ticket, payload)))?;
     Ok(())
 }
 
-fn discover(policy: Policy) -> Result<Boot<'static>, String> {
+fn discover(policy: Policy) -> Result<Boot<&'static [u8]>, String> {
     let mut boot = Boot::new(ORIGIN, policy);
     let mut slots = [None; MAX_DEVICES];
     slots[usize::from(MEMBER.wsi_index)] = Some(ORIGIN.boot);
     let physical = check(Inventory::new(&slots))?;
     let mut group = check(Group::new(0, &physical, &[MEMBER], false))?;
+    check(group.connect(ORIGIN))?;
     let mut out = [0; 268];
     assert_eq!(
         boot.prepare_registration(&mut out),
@@ -142,7 +143,7 @@ fn discover(policy: Policy) -> Result<Boot<'static>, String> {
     Ok(boot)
 }
 
-fn target(boot: &mut Boot<'_>, payload: &[u8]) -> Result<(), String> {
+fn target(boot: &mut Boot<&[u8]>, payload: &[u8]) -> Result<(), String> {
     check(boot.ready_indication(ORIGIN, memory_ready()))?;
     let mut out = [0; 7];
     let (ticket, _) = check(boot.prepare_target(&mut out))?;
@@ -153,7 +154,7 @@ fn target(boot: &mut Boot<'_>, payload: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn file(boot: &mut Boot<'static>, kind: BoardKind) -> Result<(), String> {
+fn file(boot: &mut Boot<&'static [u8]>, kind: BoardKind) -> Result<(), String> {
     check(boot.start_file(File::Board {
         board_id: 0xff,
         kind,
@@ -256,7 +257,7 @@ fn dynamic_split_retry_and_early_indications_preserve_order() -> Result<(), Stri
     Ok(())
 }
 
-fn fixed_target(policy: Policy, payload: &[u8]) -> Result<Boot<'static>, String> {
+fn fixed_target(policy: Policy, payload: &[u8]) -> Result<Boot<&'static [u8]>, String> {
     let mut boot = discover(Policy {
         memory: MemoryMode::Fixed,
         ..policy
@@ -448,7 +449,7 @@ fn qcn6432_hybrid_boot_requires_ini_bar_mapping_and_msi() -> Result<(), String> 
     Ok(())
 }
 
-fn runtime_ready() -> Result<Boot<'static>, String> {
+fn runtime_ready() -> Result<Boot<&'static [u8]>, String> {
     let policy = Policy {
         calibration: Calibration::None,
         auxiliary: false,
@@ -557,7 +558,7 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
 }
 
 fn verify_ready_origin(
-    boot: &mut Boot<'_>,
+    boot: &mut Boot<&[u8]>,
     wrong_boot: BootIdentity,
     frame: &[u8],
 ) -> Result<(), String> {

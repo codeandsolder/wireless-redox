@@ -184,7 +184,7 @@ impl<P: Protocol> Controller<P> {
     /// No new Ready is needed if one arrived before that confirmation.
     pub(crate) fn activate(
         &self,
-        boot: &mut Boot<'_>,
+        boot: &mut Boot<impl AsRef<[u8]>>,
         origin: qmi_session::Identity,
     ) -> core::result::Result<bool, htc_ingress::Error> {
         let mut ingress = self.shared.ingress.lock();

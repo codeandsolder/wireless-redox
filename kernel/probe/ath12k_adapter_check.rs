@@ -118,3 +118,24 @@ mod platform_resources;
 )]
 #[path = "../adapter/firmware_memory.rs"]
 mod firmware_memory;
+
+#[allow(
+    dead_code,
+    reason = "compile-only serialized WLFW worker qualification"
+)]
+#[path = "../adapter/wlfw.rs"]
+mod wlfw;
+
+#[allow(
+    dead_code,
+    reason = "compile-only shared firmware ownership qualification"
+)]
+#[path = "../adapter/firmware_blob.rs"]
+mod firmware_blob;
+
+#[allow(
+    dead_code,
+    reason = "compile-only WLFW group coordination qualification"
+)]
+#[path = "../adapter/wlfw_group.rs"]
+mod wlfw_group;

@@ -77,3 +77,10 @@ mod mt7925_rx;
 )]
 #[path = "../adapter/mt7925_station.rs"]
 mod mt7925_station;
+
+#[allow(
+    dead_code,
+    reason = "compile-only shared firmware ownership qualification"
+)]
+#[path = "../adapter/firmware_blob.rs"]
+mod firmware_blob;

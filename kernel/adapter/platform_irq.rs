@@ -190,7 +190,7 @@ impl Armed {
     /// startup, after the WLAN configuration has been acknowledged.
     pub(crate) fn confirm_firmware_msi(
         &self,
-        boot: &mut Boot<'_>,
+        boot: &mut Boot<impl AsRef<[u8]>>,
     ) -> core::result::Result<(), firmware_boot::Error> {
         let origin = boot.identity();
         if self.boot != origin.boot || self.chip() != Chip::Qcn6432 {

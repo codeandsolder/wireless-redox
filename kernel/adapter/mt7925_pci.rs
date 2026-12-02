@@ -20,6 +20,7 @@ use wireless_mt7925::{
 };
 
 use super::{
+    firmware_blob::Firmware,
     mmio_region::{MappingOwner, MmioRegion},
     mt7925::{self, Bar, Fence},
     mt7925_irq::{ControlPlane, Service, Workers},
@@ -38,14 +39,7 @@ unsafe extern "C" {
     fn wireless_redox_pci_aspm(device: *mut c_void) -> c_int;
     fn wireless_redox_pci_reset_locked(device: *mut c_void) -> c_int;
     fn wireless_redox_pci_transactions_idle(device: *mut c_void) -> bool;
-    fn wireless_redox_pci_firmware(
-        device: *mut c_void,
-        name: *const c_char,
-        handle: *mut *const c_void,
-        data: *mut *const u8,
-        size: *mut usize,
-    ) -> c_int;
-    fn wireless_redox_release_firmware(handle: *const c_void);
+
 }
 
 /// Retains device enablement and the exclusive BAR claim until the last
@@ -233,58 +227,6 @@ impl Resources {
     }
 }
 
-/// Own the exact kernel firmware allocation. The target kernel has the
-/// firmware loader enabled but does not enable its Rust abstraction.
-struct Firmware {
-    handle: NonNull<c_void>,
-    bytes: NonNull<u8>,
-    size: usize,
-}
-
-impl Firmware {
-    fn request(pdev: &pci::Device<Core>, name: &core::ffi::CStr) -> Result<Self> {
-        let mut handle = core::ptr::null();
-        let mut data = core::ptr::null();
-        let mut size = 0;
-        // SAFETY: pdev and the NUL-terminated name are valid through this
-        // synchronous request; outputs are exclusive stack locations.
-        kernel::error::to_result(unsafe {
-            wireless_redox_pci_firmware(
-                core::ptr::from_ref(pdev).cast_mut().cast(),
-                name.as_ptr(),
-                &mut handle,
-                &mut data,
-                &mut size,
-            )
-        })?;
-        let handle = NonNull::new(handle.cast_mut()).ok_or(EIO)?;
-        let Some(bytes) = NonNull::new(data.cast_mut()).filter(|_| size <= isize::MAX as usize)
-        else {
-            // SAFETY: successful request transferred this exact handle.
-            unsafe { wireless_redox_release_firmware(handle.as_ptr()) };
-            return Err(EINVAL);
-        };
-        Ok(Self {
-            handle,
-            bytes,
-            size,
-        })
-    }
-
-    fn data(&self) -> &[u8] {
-        // SAFETY: the firmware loader owns an immutable contiguous byte
-        // allocation of this size until our matching release_firmware.
-        unsafe { core::slice::from_raw_parts(self.bytes.as_ptr(), self.size) }
-    }
-}
-
-impl Drop for Firmware {
-    fn drop(&mut self) {
-        // SAFETY: this is the unique owner of the successful request.
-        unsafe { wireless_redox_release_firmware(self.handle.as_ptr()) };
-    }
-}
-
 /// Validated kernel firmware objects, retaining vendor bytes without copies.
 pub(crate) struct Images {
     patch: Firmware,
@@ -300,8 +242,9 @@ pub(crate) enum ImageFailure {
 
 impl Images {
     pub(crate) fn request(pdev: &pci::Device<Core>) -> core::result::Result<Self, ImageFailure> {
-        let request =
-            |name: &core::ffi::CStr| Firmware::request(pdev, name).map_err(ImageFailure::Kernel);
+        let request = |name: &core::ffi::CStr| {
+            Firmware::request(pdev.as_ref() as &Device<Core>, name).map_err(ImageFailure::Kernel)
+        };
         let images = Self {
             patch: request(ROM_PATCH)?,
             ram: request(RAM_FIRMWARE)?,

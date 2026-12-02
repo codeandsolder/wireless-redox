@@ -31,7 +31,7 @@ pub enum BoardKind {
 
 /// Select the protocol and source of a single immutable firmware file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum File<'a> {
+pub enum File<B> {
     /// Transfer immutable host-supplied bytes using the board-download protocol.
     Board {
         /// Board identifier advertised for this file.
@@ -39,7 +39,7 @@ pub enum File<'a> {
         /// Firmware board-download discriminator.
         kind: BoardKind,
         /// Complete immutable source file.
-        bytes: &'a [u8],
+        bytes: B,
     },
     /// Request firmware-side EEPROM calibration without host-supplied data.
     Eeprom {
@@ -47,21 +47,21 @@ pub enum File<'a> {
         board_id: i32,
     },
     /// Transfer an immutable INI file using its separate download protocol.
-    Ini(&'a [u8]),
+    Ini(B),
 }
 
-impl File<'_> {
-    const fn message(self) -> MessageId {
+impl<B: AsRef<[u8]>> File<B> {
+    const fn message(&self) -> MessageId {
         match self {
             Self::Ini(_) => MessageId::INI_DOWNLOAD,
             Self::Board { .. } | Self::Eeprom { .. } => MessageId::BOARD_DOWNLOAD,
         }
     }
 
-    fn length(self) -> Result<u32, Error> {
+    fn length(&self) -> Result<u32, Error> {
         let length = match self {
             Self::Board { bytes, .. } | Self::Ini(bytes) => {
-                u32::try_from(bytes.len()).map_err(|_| Error::FileTooLarge)?
+                u32::try_from(bytes.as_ref().len()).map_err(|_| Error::FileTooLarge)?
             }
             Self::Eeprom { .. } => EEPROM_BYTES,
         };
@@ -165,12 +165,12 @@ impl Segment<'_> {
 /// A file cursor bound to one service incarnation and immutable source.
 ///
 /// Only a correlated successful acknowledgment advances the cursor. The
-/// source is borrowed for the complete transfer, so segments cannot silently
+/// source is retained for the complete transfer, so segments cannot silently
 /// switch to another file after a retry.
 #[derive(Debug)]
-pub struct Transfer<'a> {
+pub struct Transfer<B> {
     origin: Identity,
-    file: File<'a>,
+    file: File<B>,
     length: u32,
     offset: u32,
     index: u32,
@@ -178,16 +178,16 @@ pub struct Transfer<'a> {
     status: Status,
 }
 
-impl<'a> Transfer<'a> {
+impl<B: AsRef<[u8]>> Transfer<B> {
     /// Start a transfer without publishing any firmware request.
     ///
     /// # Errors
     /// The file must have a nonzero, representable wire length.
-    pub fn new(origin: Identity, file: File<'a>) -> Result<Self, Error> {
+    pub fn new(origin: Identity, file: File<B>) -> Result<Self, Error> {
         Ok(Self {
             origin,
-            file,
             length: file.length()?,
+            file,
             offset: 0,
             index: 0,
             pending: None,
@@ -227,7 +227,7 @@ impl<'a> Transfer<'a> {
     }
 
     fn chunk_len(&self) -> u32 {
-        match self.file {
+        match &self.file {
             File::Eeprom { .. } => EEPROM_BYTES,
             _ => (self.length - self.offset).min(u32::from(CHUNK_BYTES)),
         }
@@ -236,19 +236,26 @@ impl<'a> Transfer<'a> {
     fn segment(&self) -> Result<Segment<'_>, Error> {
         let remaining = self.length - self.offset;
         let chunk = self.chunk_len();
-        let data = |bytes: &'a [u8]| {
-            let start = usize::try_from(self.offset).map_err(|_| Error::FileTooLarge)?;
-            let end = usize::try_from(self.offset + chunk).map_err(|_| Error::FileTooLarge)?;
-            bytes.get(start..end).ok_or(Error::FileTooLarge)
-        };
-        let (file_id, total, board_kind, data) = match self.file {
+        let start = usize::try_from(self.offset).map_err(|_| Error::FileTooLarge)?;
+        let end = usize::try_from(self.offset + chunk).map_err(|_| Error::FileTooLarge)?;
+        let (file_id, total, board_kind, data) = match &self.file {
             File::Board {
                 board_id,
                 kind,
                 bytes,
-            } => (board_id, remaining, Some(kind as u8), Some(data(bytes)?)),
-            File::Eeprom { board_id } => (board_id, remaining, Some(3), None),
-            File::Ini(bytes) => (0, self.length, None, Some(data(bytes)?)),
+            } => (
+                *board_id,
+                remaining,
+                Some(*kind as u8),
+                Some(bytes.as_ref().get(start..end).ok_or(Error::FileTooLarge)?),
+            ),
+            File::Eeprom { board_id } => (*board_id, remaining, Some(3), None),
+            File::Ini(bytes) => (
+                0,
+                self.length,
+                None,
+                Some(bytes.as_ref().get(start..end).ok_or(Error::FileTooLarge)?),
+            ),
         };
         Ok(Segment {
             file_id,

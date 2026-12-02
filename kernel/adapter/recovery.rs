@@ -18,7 +18,7 @@ use wireless_ath12k::{
 
 use super::{
     datapath, firmware_memory, htc, napi, peer_group, platform_irq, platform_resources, remoteproc,
-    service, spt,
+    service, spt, wlfw, wlfw_group,
 };
 
 /// Bus-specific resources and callbacks not owned by CE/NAPI.
@@ -39,6 +39,7 @@ pub(crate) trait Platform {
 /// Device-local runtime. Optional owners represent partial startup, not
 /// alternative paths: each successfully acquired owner must be transferred.
 pub(crate) struct Parts<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> {
+    pub qmi: Option<Arc<dyn wlfw::Callbacks>>,
     pub interrupts: Option<platform_irq::Armed>,
     pub htc: Option<htc::Controller<P>>,
     pub hif: Option<service::Hif<htc::Controller<P>>>,
@@ -105,7 +106,7 @@ impl<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Parts<P, T, S> {
 /// binding rather than freeing possibly hardware-visible resources.
 pub(crate) struct Device<B, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> {
     platform: ManuallyDrop<B>,
-    resources: ManuallyDrop<Option<platform_resources::Armed>>,
+    resources: ManuallyDrop<Option<platform_resources::Owner>>,
     parts: ManuallyDrop<Parts<P, T, S>>,
     firmware: ManuallyDrop<remoteproc::UserPd>,
     released: bool,
@@ -114,7 +115,7 @@ pub(crate) struct Device<B, P: htc::Protocol, T: Send + 'static, S: datapath::Si
 impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Device<B, P, T, S> {
     pub(crate) fn new(
         platform: B,
-        resources: platform_resources::Armed,
+        resources: platform_resources::Owner,
         firmware: remoteproc::UserPd,
         parts: Parts<P, T, S>,
     ) -> Self {
@@ -128,6 +129,9 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
     }
 
     fn close(&mut self) -> Result {
+        if let Some(qmi) = &self.parts.qmi {
+            qmi.close();
+        }
         if let Some(controller) = &self.parts.htc {
             controller.close();
         }
@@ -151,6 +155,9 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
     }
 
     fn join(&mut self) -> Result {
+        if let Some(qmi) = &self.parts.qmi {
+            qmi.join()?;
+        }
         if let Some(hif) = &mut self.parts.hif {
             hif.join()?;
         }
@@ -228,6 +235,7 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
         }
         // Registration destruction joins and unregisters the original
         // physical IRQs before releasing their actual allocated domain.
+        drop(self.parts.qmi.take());
         drop(self.parts.napi.take());
         drop(self.parts.hif.take());
         drop(self.parts.radio.take());
@@ -241,14 +249,12 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
             }
         }
         self.platform.release(proof)?;
-        if let Some(resources) = self.resources.take() {
+        if let Some(resources) = self.resources.as_ref() {
             // SAFETY: all original register users and their callbacks have
             // been retired, and platform release completed.
-            if let Err(resources) = unsafe { resources.release(proof) } {
-                *self.resources = Some(resources);
-                return Err(EINVAL);
-            }
+            unsafe { resources.release(proof) }?;
         }
+        drop(self.resources.take());
         self.released = true;
         Ok(())
     }
@@ -280,6 +286,7 @@ pub(crate) trait GroupUpper {
 pub(crate) struct GroupResources {
     pub peers: peer_group::Group,
     pub memory: firmware_memory::Group,
+    pub wlfw: wlfw_group::Group,
     pub pools: Option<Arc<datapath::Pools>>,
     pub spt: Option<spt::ArmedGroup>,
 }
@@ -288,6 +295,7 @@ impl GroupResources {
     fn matches(&self, inventory: &Inventory) -> bool {
         self.peers.inventory() == *inventory
             && self.memory.inventory() == inventory
+            && self.wlfw.inventory() == inventory
             && self
                 .pools
                 .as_ref()
@@ -342,6 +350,7 @@ impl<U: GroupUpper> SharedOps for Shared<U> {
     }
 
     fn close(&mut self) -> Result {
+        self.resources.wlfw.close();
         self.resources.memory.close();
         if let Some(pools) = &self.resources.pools {
             pools.close_admission();
@@ -351,6 +360,9 @@ impl<U: GroupUpper> SharedOps for Shared<U> {
 
     fn join(&mut self) -> Result {
         self.upper.join()?;
+        if !self.resources.wlfw.joined() {
+            return Err(EBUSY);
+        }
         if self
             .resources
             .pools
@@ -430,8 +442,16 @@ pub(crate) fn bind<
     for device in devices_ref.iter().flatten() {
         let resources_match = device.resources.as_ref().is_some_and(|platform| {
             platform.boot() == device.boot()
-                && platform.uses_memory(&resources.memory)
-                && platform.device().raw() == device.firmware.device().raw()
+                && device.parts.qmi.as_ref().is_none_or(|qmi| {
+                    qmi.boot() == device.boot()
+                        && qmi.uses(platform, &resources.memory, &resources.wlfw)
+                })
+                && platform
+                    .with(|armed| {
+                        Ok(armed.uses_memory(&resources.memory)
+                            && armed.device().raw() == device.firmware.device().raw())
+                    })
+                    .unwrap_or(false)
                 && device
                     .parts
                     .interrupts

@@ -57,7 +57,7 @@ unsafe impl Backend for IrqSave {
 
 /// Force a pending delayed callback to run and join it. Unlike cancellation,
 /// this allows the Rust WorkItem trampoline to reclaim its queued Arc.
-pub(super) fn flush<T: WorkItem>(work: &DelayedWork<T>) {
+pub(super) fn flush<T: WorkItem<ID>, const ID: u64>(work: &DelayedWork<T, ID>) {
     // SAFETY: the caller holds the pinned worker alive; the work pointer
     // is embedded in this exact DelayedWork for the synchronous flush.
     unsafe {

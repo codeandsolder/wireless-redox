@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Serialized WLFW command/indication service for one discovered QRTR epoch.
+//!
+//! The platform supplies monotonic milliseconds and the actual socket send.
+//! A late or uncertain response never refunds firmware-visible ownership.
+
+use crate::{
+    firmware_boot::{self, Boot, MemoryToken, Policy},
+    qmi::{Datagram, Header, Kind, MessageId},
+    qmi_session::{Identity, Ticket},
+    qmi_target::TargetResponse,
+};
+
+/// Reference `ATH12K_QMI_WLANFW_TIMEOUT_MS`, applied to each actual send.
+pub const COMMAND_TIMEOUT_MS: u64 = 10_000;
+
+/// Failure of the native serialized service lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Datagram belongs to another service or closed epoch.
+    Identity,
+    /// Another published command still owns the lane.
+    Busy,
+    /// The encoded datagram does not match the prepared ticket.
+    Header,
+    /// The selected firmware sent an unexpected request.
+    Request,
+    /// A correlated transaction used the wrong response message identifier.
+    Response,
+    /// The original published command expired.
+    Timeout(Ticket),
+    /// Boot protocol or schema validation failed.
+    Boot(firmware_boot::Error),
+}
+
+impl From<firmware_boot::Error> for Error {
+    fn from(error: firmware_boot::Error) -> Self {
+        Self::Boot(error)
+    }
+}
+
+/// Actual socket submission failure retains the original published ticket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublishError<E> {
+    /// Failure before the socket send.
+    Protocol(Error),
+    /// An uncertain published send; do not retry it.
+    Socket {
+        /// Original published command identity.
+        ticket: Ticket,
+        /// Actual socket error.
+        error: E,
+        /// Any unexpected failure while faulting the original lane.
+        fault: Option<firmware_boot::Error>,
+    },
+}
+
+/// Result of dispatching a complete, validated service datagram.
+#[derive(Debug)]
+pub enum Event<'a> {
+    /// Stale transaction or unhandled optional indication.
+    Ignore,
+    /// Retain the unchanged indication and redeliver after phase advancement.
+    Deferred,
+    /// Exact current memory request; establish actual ownership before reply.
+    Memory(MemoryToken<'a>),
+    /// A readiness indication advanced the boot.
+    Ready,
+    /// A correlated command was acknowledged, optionally with target metadata.
+    Response(Option<TargetResponse<'a>>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Flight {
+    ticket: Ticket,
+    expires: u64,
+}
+
+/// Original native boot and its single deadline-qualified command lane.
+#[derive(Debug)]
+pub struct Lane<B> {
+    boot: Boot<B>,
+    flight: Option<Flight>,
+    closed: bool,
+}
+
+impl<B: AsRef<[u8]>> Lane<B> {
+    /// Create a new service lane after exact QRTR discovery.
+    #[must_use = "retain the original serialized service lane"]
+    pub const fn new(origin: Identity, policy: Policy) -> Self {
+        Self {
+            boot: Boot::new(origin, policy),
+            flight: None,
+            closed: false,
+        }
+    }
+
+    /// Borrow the native boot phase and identity.
+    #[must_use = "inspect the current boot state before driving platform work"]
+    pub const fn boot(&self) -> &Boot<B> {
+        &self.boot
+    }
+
+    /// Prepare a command or confirm platform ownership under serialization.
+    /// Actual publication and responses must go through this lane.
+    #[must_use = "prepare commands through the original boot owner"]
+    pub const fn boot_mut(&mut self) -> &mut Boot<B> {
+        &mut self.boot
+    }
+
+    /// Absolute monotonic command deadline, if one is published.
+    #[must_use = "schedule the timer for the original outstanding command"]
+    pub const fn deadline(&self) -> Option<u64> {
+        match self.flight {
+            Some(flight) if !self.closed => Some(flight.expires),
+            _ => None,
+        }
+    }
+
+    /// Permanently close the original service without releasing DMA owners.
+    /// # Errors
+    /// Rejects inconsistent native service identity.
+    pub fn close(&mut self) -> Result<(), Error> {
+        self.closed = true;
+        self.boot.service_lost(self.boot.identity())?;
+        Ok(())
+    }
+
+    /// Check the exact outstanding command at its absolute deadline.
+    /// A stale timer invocation cannot fault a newer unexpired command.
+    /// # Errors
+    /// An expired published command is permanently faulted.
+    pub fn check_deadline(&mut self, now: u64) -> Result<(), Error> {
+        if let Some(flight) = self.flight
+            && !self.closed
+            && now >= flight.expires
+        {
+            self.closed = true;
+            self.boot.fault(flight.ticket)?;
+            return Err(Error::Timeout(flight.ticket));
+        }
+        Ok(())
+    }
+
+    /// Validate and mark the original command published before actual send.
+    /// # Errors
+    /// Rejects invalid command identity, busy lanes or inactive services.
+    /// A failed socket send leaves the published command faulted.
+    pub fn publish<E>(
+        &mut self,
+        ticket: Ticket,
+        bytes: &[u8],
+        now: u64,
+        send: impl FnOnce(Identity, &[u8]) -> Result<(), E>,
+    ) -> Result<(), PublishError<E>> {
+        if self.closed {
+            return Err(PublishError::Protocol(Error::Identity));
+        }
+        if self.flight.is_some() {
+            return Err(PublishError::Protocol(Error::Busy));
+        }
+        if Datagram::parse(bytes).map(|d| d.header) != Ok(ticket.header()) {
+            return Err(PublishError::Protocol(Error::Header));
+        }
+        self.boot
+            .publish(ticket)
+            .map_err(|error| PublishError::Protocol(error.into()))?;
+        self.flight = Some(Flight {
+            ticket,
+            expires: now.saturating_add(COMMAND_TIMEOUT_MS),
+        });
+        if let Err(error) = send(self.boot.identity(), bytes) {
+            self.closed = true;
+            let fault = self.boot.fault(ticket).err();
+            return Err(PublishError::Socket {
+                ticket,
+                error,
+                fault,
+            });
+        }
+        Ok(())
+    }
+
+    fn response<'a>(
+        &mut self,
+        origin: Identity,
+        datagram: Datagram<'a>,
+    ) -> Result<Event<'a>, Error> {
+        let Some(flight) = self.flight else {
+            return Ok(Event::Ignore);
+        };
+        let header = flight.ticket.header();
+        if datagram.header.transaction != header.transaction {
+            // IDs are never reused in this incarnation. A late reply cannot
+            // retire or extend the deadline of another command.
+            return Ok(Event::Ignore);
+        }
+        if datagram.header.message != header.message {
+            self.closed = true;
+            self.boot.fault(flight.ticket)?;
+            return Err(Error::Response);
+        }
+        let response = match self.boot.response(origin, datagram) {
+            Ok(response) => response,
+            Err(error) => {
+                self.closed = true;
+                return Err(error.into());
+            }
+        };
+        self.flight = None;
+        Ok(Event::Response(response))
+    }
+
+    fn indication<'a>(
+        &mut self,
+        origin: Identity,
+        datagram: Datagram<'a>,
+    ) -> Result<Event<'a>, Error> {
+        let result = match datagram.header.message {
+            MessageId::REQUEST_MEMORY => self
+                .boot
+                .memory_request(origin, datagram)
+                .map(Event::Memory),
+            MessageId::MEMORY_READY | MessageId::FIRMWARE_READY => self
+                .boot
+                .ready_indication(origin, datagram)
+                .map(|()| Event::Ready),
+            // The normal WLFW boot policy does not subscribe to QDSS
+            // capture. Other unsolicited optional notifications are ignored.
+            _ => return Ok(Event::Ignore),
+        };
+        match result {
+            Err(firmware_boot::Error::Deferred) => Ok(Event::Deferred),
+            other => other.map_err(Error::Boot),
+        }
+    }
+
+    /// Dispatch one response or indication without blocking later responses
+    /// behind an early indication. The owner retains deferred payloads.
+    /// # Errors
+    /// Rejects stale origins, expired commands and invalid protocol events.
+    pub fn receive<'a>(
+        &mut self,
+        origin: Identity,
+        datagram: Datagram<'a>,
+        now: u64,
+    ) -> Result<Event<'a>, Error> {
+        if self.closed || origin != self.boot.identity() {
+            return Err(Error::Identity);
+        }
+        self.check_deadline(now)?;
+        match datagram.header.kind {
+            Kind::Response => self.response(origin, datagram),
+            Kind::Indication => self.indication(origin, datagram),
+            Kind::Request => Err(Error::Request),
+        }
+    }
+}
+
+/// Three distinct early boot indications can be pending at once.
+/// Only one of each kind is valid in a single native boot phase.
+pub const DEFERRED_CAPACITY: usize = 3;
+
+/// Retained original indication, with its exact wire header and payload.
+#[derive(Debug)]
+pub struct Deferred<B> {
+    origin: Identity,
+    header: Header,
+    bytes: B,
+}
+
+impl<B: AsRef<[u8]>> Deferred<B> {
+    /// Retain an unchanged early indication using caller-owned storage.
+    /// # Errors
+    /// Rejects non-indications or modified payload storage.
+    pub fn new(origin: Identity, datagram: Datagram<'_>, bytes: B) -> Result<Self, Error> {
+        if datagram.header.kind != Kind::Indication || bytes.as_ref() != datagram.payload {
+            return Err(Error::Header);
+        }
+        Ok(Self {
+            origin,
+            header: datagram.header,
+            bytes,
+        })
+    }
+
+    /// Original boot-qualified indication and borrowed retained bytes.
+    #[must_use = "redeliver the unchanged original indication"]
+    pub fn datagram(&self) -> (Identity, Datagram<'_>) {
+        (
+            self.origin,
+            Datagram {
+                header: self.header,
+                payload: self.bytes.as_ref(),
+            },
+        )
+    }
+}
+
+/// Ordered bounded backlog of early boot indications. Responses bypass it.
+#[derive(Debug)]
+pub struct Backlog<B> {
+    slots: [Option<Deferred<B>>; DEFERRED_CAPACITY],
+}
+
+impl<B> Default for Backlog<B> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<B> Backlog<B> {
+    /// Create an empty backlog with no allocated payload storage.
+    #[must_use = "retain deferred indications until successful dispatch"]
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { None }; DEFERRED_CAPACITY],
+        }
+    }
+
+    /// First pending indication in wire order.
+    #[must_use = "inspect the oldest retained indication first"]
+    pub const fn front(&self) -> Option<&Deferred<B>> {
+        self.slots[0].as_ref()
+    }
+
+    /// Remove the oldest indication after successful dispatch only.
+    #[must_use = "retain the indication until processing completes"]
+    pub const fn pop(&mut self) -> Option<Deferred<B>> {
+        let item = self.slots[0].take();
+        self.slots.rotate_left(1);
+        item
+    }
+
+    /// Retain an early indication without replacing earlier wire data.
+    /// # Errors
+    /// Duplicate early indication or exhausted bounded backlog. The caller
+    /// must fault this epoch, not silently lose a firmware notification.
+    pub fn push(&mut self, item: Deferred<B>) -> Result<(), Error> {
+        if self
+            .slots
+            .iter()
+            .flatten()
+            .any(|old| old.header.message == item.header.message)
+        {
+            return Err(Error::Busy);
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(Error::Busy)?;
+        *slot = Some(item);
+        Ok(())
+    }
+}

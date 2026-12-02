@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/pci.h>
 #include <linux/ioport.h>
-#include <linux/firmware.h>
 
 int wireless_redox_pci_request_bar0(void *device);
 void wireless_redox_pci_release_bar0(void *device);
@@ -111,28 +110,4 @@ int wireless_redox_pci_reset_locked(void *device)
 bool wireless_redox_pci_transactions_idle(void *device)
 {
 	return pci_wait_for_pending_transaction(device) != 0;
-}
-
-int wireless_redox_pci_firmware(void *device, const char *name,
-                               const void **handle, const u8 **data, size_t *size);
-void wireless_redox_release_firmware(const void *handle);
-
-int wireless_redox_pci_firmware(void *device, const char *name,
-                               const void **handle, const u8 **data, size_t *size)
-{
-    struct pci_dev *pdev = device;
-    const struct firmware *fw;
-    int ret = request_firmware(&fw, name, &pdev->dev);
-
-    if (ret)
-        return ret;
-    *handle = fw;
-    *data = fw->data;
-    *size = fw->size;
-    return 0;
-}
-
-void wireless_redox_release_firmware(const void *handle)
-{
-    release_firmware(handle);
 }
