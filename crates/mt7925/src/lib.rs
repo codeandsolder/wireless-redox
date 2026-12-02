@@ -7,6 +7,7 @@
 
 pub mod descriptor;
 pub mod dma;
+pub mod firmware;
 pub mod mcu;
 pub mod mmio;
 pub mod pci;
