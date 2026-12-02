@@ -3439,10 +3439,25 @@ fn peer_map(vif: transport::VifTarget, id: u8, address: [u8; 6]) -> Result<[u8; 
     Ok(bytes)
 }
 
+fn peer_create_packet(
+    transport: &mut transport::Transport,
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    link: wireless_ath12k::peer::LinkId,
+    kind: wireless_ath12k::wmi_peer::Kind,
+    owner: u32,
+) -> Result<Option<HtcSend<u32>>, String> {
+    vdev_packet(
+        check(
+            transport.prepare_peer(peers, wireless_ath12k::peer::Command::Create { link, kind }),
+        )?,
+        owner,
+    )
+}
+
 #[test]
 fn peer_batch_commit_and_ingress_share_the_group_owner() -> Result<(), String> {
     use wireless_ath12k::{
-        peer::{self, Command, Phase, Receipt},
+        peer::{self, Phase, Receipt},
         wmi_peer::Kind,
     };
     with_peer_registry(|peers| {
@@ -3462,26 +3477,8 @@ fn peer_batch_commit_and_ingress_share_the_group_owner() -> Result<(), String> {
             &mut slots,
         ))))?;
         let mut pending = [
-            vdev_packet(
-                check(transport.prepare_peer(
-                    peers,
-                    Command::Create {
-                        link: first,
-                        kind: Kind::Default,
-                    },
-                ))?,
-                1,
-            )?,
-            vdev_packet(
-                check(transport.prepare_peer(
-                    peers,
-                    Command::Create {
-                        link: second,
-                        kind: Kind::Bss,
-                    },
-                ))?,
-                2,
-            )?,
+            peer_create_packet(&mut transport, peers, first, Kind::Default, 1)?,
+            peer_create_packet(&mut transport, peers, second, Kind::Bss, 2)?,
         ];
         assert_eq!(transport.reserved(endpoint), 2);
         assert_eq!(
@@ -3562,6 +3559,25 @@ fn exhaust_peer_credits(
     for reservation in credits {
         check(transport.cancel(reservation, Some(peers)))?;
     }
+    Ok(())
+}
+
+fn check_late_peer_blocks_delete(
+    transport: &mut transport::Transport,
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    vif: transport::VifTarget,
+) -> Result<(), String> {
+    let del =
+        check(transport.prepare_vdev(wireless_ath12k::vdev::Command::Delete(vif), Some(peers)))?;
+    // A newly retained dependent owner invalidates the previously prepared delete.
+    let late = reserve_link(peers, vif, [2, 0, 0, 0, 0, 3])?;
+    let error = transport
+        .published(del.into_reservation(), Some(peers))
+        .err()
+        .ok_or("dependency")?;
+    assert_eq!(error.reason, transport::Error::DependentPeers);
+    check(peers.retire_link_drained(late))?;
+    check(transport.published(error.reservation, Some(peers)))?;
     Ok(())
 }
 
@@ -3656,18 +3672,7 @@ fn peer_credit_rollback_and_dual_acknowledgements_fence_vdev_reuse() -> Result<(
             }
         );
         check(peers.retire_link_drained(link))?;
-        let del = check(
-            transport.prepare_vdev(wireless_ath12k::vdev::Command::Delete(vif), Some(peers)),
-        )?;
-        // A newly retained dependent owner invalidates the previously prepared delete.
-        let late = reserve_link(peers, vif, [2, 0, 0, 0, 0, 3])?;
-        let error = transport
-            .published(del.into_reservation(), Some(peers))
-            .err()
-            .ok_or("dependency")?;
-        assert_eq!(error.reason, transport::Error::DependentPeers);
-        check(peers.retire_link_drained(late))?;
-        check(transport.published(error.reservation, Some(peers)))?;
+        check_late_peer_blocks_delete(&mut transport, peers, vif)?;
         Ok(())
     })
 }
