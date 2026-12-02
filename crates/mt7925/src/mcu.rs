@@ -46,24 +46,33 @@ impl Sequence {
 /// Firmware request direction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
+    /// Read firmware state without requesting a set operation.
     Query,
+    /// Request a firmware state update.
     Set,
 }
 
 /// Command destination for legacy commands.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Destination {
+    /// Network MCU destination.
     Network,
+    /// Wireless accelerator destination (legacy destination field value two).
     Accelerator,
 }
 
 /// Legacy command dialect. Extended commands request an extended ACK.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LegacyKind {
+    /// Basic legacy command with no query/set selector.
     Basic,
+    /// Connac extended command using the query/set selector.
     Ce(Operation),
+    /// Extended legacy command with an explicit subcommand and ACK.
     Extended {
+        /// Nonzero extended command identifier.
         id: core::num::NonZeroU8,
+        /// Query or set direction for the extended command.
         operation: Operation,
     },
 }
@@ -71,28 +80,44 @@ pub enum LegacyKind {
 /// Command descriptor selection; scatter firmware fragments have no header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
+    /// Legacy command with a 64-byte transport header.
     Legacy {
+        /// Legacy command identifier.
         id: u8,
+        /// Legacy command dialect and optional extended selector.
         kind: LegacyKind,
+        /// Firmware destination encoded in the legacy header.
         destination: Destination,
     },
+    /// Unified command with a 48-byte transport header.
     Unified {
+        /// Unified command identifier.
         id: u8,
+        /// Query or set direction used to select the option bits.
         operation: Operation,
     },
+    /// Raw firmware fragment without an MCU or hardware TX header.
     FirmwareScatter,
 }
 
 /// Invalid framing or unrelated response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Framed transfer does not fit the 16-bit hardware length.
     FrameTooLong,
+    /// Caller-provided header storage is too short.
     BufferTooShort,
+    /// Raw scatter fragments cannot produce a solicited command response.
     ScatterHasNoResponse,
+    /// Legacy command aliases the dedicated raw scatter variant.
     ScatterAlias,
+    /// Response is shorter than its command-specific minimum extent.
     TruncatedResponse,
+    /// Response sequence does not match the outstanding request.
     WrongSequence,
+    /// The response carries the unsolicited-event indication.
     Unsolicited,
+    /// Returned unified result identifies another command.
     WrongCommand,
 }
 
@@ -249,7 +274,10 @@ impl Command {
 /// Solicited MCU response, borrowing raw data where applicable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Response<'a> {
+    /// Single-byte patch finish or semaphore status.
     PatchStatus(u8),
+    /// Little-endian unified command result status.
     Status(u32),
+    /// Borrowed payload following the normal MCU receive descriptor.
     Data(&'a [u8]),
 }

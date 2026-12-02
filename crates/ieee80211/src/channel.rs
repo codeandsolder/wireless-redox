@@ -8,18 +8,26 @@
 /// IEEE 802.11 frequency band.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Band {
+    /// 2.4 GHz radio band.
     Ghz2,
+    /// 5 GHz band, including the special 4.9 GHz channel mapping.
     Ghz5,
+    /// 6 GHz band with its special channel-two frequency.
     Ghz6,
+    /// 60 GHz directional multi-gigabit band.
     Ghz60,
+    /// Sub-1 GHz channel mapping.
     S1G,
+    /// Light communication channel-number mapping.
     LightCommunication,
 }
 
 /// Channel number with an explicit band, preventing 2/5/6 GHz ambiguity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Channel {
+    /// Frequency band used to interpret the channel number.
     pub band: Band,
+    /// IEEE channel number within that band's grid.
     pub number: u16,
 }
 

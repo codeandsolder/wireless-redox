@@ -14,14 +14,18 @@ const SEGMENT_BYTES: usize = DMA_LEN_MAX as usize;
 /// A streaming mapping and its retained platform owner.
 #[derive(Debug)]
 pub struct Mapping<T> {
+    /// Validated address and length of the retained streaming mapping.
     pub buffer: Buffer,
+    /// Platform owner keeping the mapped bytes alive.
     pub owner: T,
 }
 
 /// Mapping owners of the one or two segments in a hardware descriptor.
 #[derive(Debug)]
 pub enum Owners<T> {
+    /// One mapping for a single-segment descriptor.
     One(T),
+    /// Two mappings in their on-wire segment order.
     Two(T, T),
 }
 
@@ -45,7 +49,9 @@ impl<T> Owners<T> {
 /// Mapping must retain or copy the supplied
 /// bytes in order; no borrowed caller bytes may outlive this call.
 pub trait Platform {
+    /// Error from the platform memory, queue, or wait implementation.
     type Error;
+    /// Unique owner of one streaming DMA mapping.
     type Mapping;
 
     /// Map the concatenation of two slices as one nonempty DMA segment.
@@ -57,6 +63,7 @@ pub trait Platform {
     /// Unmap and release one retained streaming mapping.
     fn reclaim(&mut self, owner: Self::Mapping);
 
+    /// Monotonic milliseconds in the deadline time domain.
     fn now_ms(&self) -> u64;
 
     /// Wait for a TX progress notification or the absolute deadline.
@@ -83,21 +90,33 @@ pub trait Platform {
     fn event(&mut self, event: Event<'_>) -> Result<(), Self::Error>;
 }
 
+/// Failure to bind the dedicated command and firmware queues.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InitError {
+    /// At least one ring does not have the required physical identity.
     WrongRing,
 }
 
+/// Failure while publishing or retiring a command or download fragment.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<R, P> {
+    /// WFDMA ring ownership or backend access failed.
     Ring(ring::Error<R>),
+    /// Platform allocation, queue, event, or wait operation failed.
     Platform(P),
+    /// Logical frame is empty or exceeds the representable transfer extent.
     Geometry,
+    /// Returned mapping length differs from the requested byte count.
     MappingLength,
+    /// The ring unexpectedly contains unpublished descriptors.
     UnexpectedStaged,
+    /// Requested queue is not an MCU or firmware TX ring.
     WrongRing,
+    /// Ring progress was not observed within the absolute deadline.
     Timeout,
+    /// An absolute deadline cannot be represented.
     ClockOverflow,
+    /// Published descriptor count differs from the staged chain length.
     PublicationCount,
 }
 

@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Action classification follows include/linux/ieee80211.h.
+//! Management header validation and plaintext action classification.
 use crate::frame::{Addresses, Frame, FrameControl, FrameType};
 
+/// Invalid management header or plaintext body.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Frame type, address roles, or fragmentation is invalid for this parser.
     Frame,
+    /// Plaintext body lacks the fixed fields required by its subtype.
     Truncated,
+    /// Beacon receiver address is not broadcast.
     InvalidBeacon,
 }
 
@@ -13,7 +18,9 @@ pub enum Error {
 /// still be encrypted. No action category is read before decryption.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {
+    /// Validated management Frame Control.
     pub control: FrameControl,
+    /// Decoded management address roles.
     pub addresses: Addresses,
 }
 
@@ -39,6 +46,7 @@ impl Header {
         Ok(Self { control, addresses })
     }
 
+    /// Whether the receiver is a group address.
     #[must_use = "select pairwise or group management protection"]
     pub const fn group(self) -> bool {
         self.addresses.receiver[0] & 1 != 0
@@ -70,44 +78,58 @@ impl Header {
     }
 }
 
+/// Plaintext Action frame category and action code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Action {
+    /// Action category determining the protection rules.
     pub category: u8,
+    /// Action code within the category.
     pub code: u8,
 }
 
 impl Action {
+    /// Whether the category is a robust management action.
     #[must_use = "classify the authenticated action category"]
     pub const fn robust(self) -> bool {
         !matches!(self.category, 4 | 7 | 11 | 15 | 20 | 21 | 22 | 127)
     }
 
+    /// Whether a group-addressed action requires privacy encryption.
     #[must_use = "group mesh and multihop actions use privacy encryption"]
     pub const fn group_privacy(self) -> bool {
         matches!(self.category, 13 | 14)
     }
 
+    /// Whether the category is the protected dual of Public Action.
     #[must_use = "the protected dual category requires authentication"]
     pub const fn protected_dual(self) -> bool {
         self.category == 9
     }
 
+    /// Whether this Public Action has a protected-dual representation.
     #[must_use = "a PMF peer must use the protected dual for these public actions"]
     pub const fn public_has_protected_dual(self) -> bool {
         self.category == 4 && !matches!(self.code, 0 | 3 | 7 | 9 | 14 | 15 | 32 | 33 | 34)
     }
 }
 
+/// Management body classification used for protection admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
+    /// Association or reassociation request/response.
     Association,
+    /// Beacon advertisement.
     Beacon,
+    /// Disassociation or deauthentication.
     Disconnect,
+    /// Action frame, with its plaintext category and code.
     Action(Action),
+    /// Other management subtype.
     Other,
 }
 
 impl Kind {
+    /// Whether the classified management body is robust.
     #[must_use = "robust frames require negotiated management protection"]
     pub const fn robust(self) -> bool {
         match self {
@@ -117,6 +139,7 @@ impl Kind {
         }
     }
 
+    /// Whether the classified action uses group privacy encryption.
     #[must_use = "distinguish BIP from group privacy encryption"]
     pub const fn group_privacy(self) -> bool {
         matches!(self, Self::Action(action) if action.group_privacy())

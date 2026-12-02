@@ -8,7 +8,9 @@ use crate::mcu::{self, Command, Response, Sequence};
 /// Boot identity supplied by the device owner, including device instance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Epoch {
+    /// Unique identity of the bound device instance.
     pub device: NonZeroU64,
+    /// Strictly increasing boot generation within that device instance.
     pub generation: NonZeroU64,
 }
 
@@ -21,6 +23,7 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    /// Wire sequence carried by this host transaction ticket.
     #[must_use = "the sequence identifies the MCU request"]
     pub const fn sequence(self) -> Sequence {
         self.sequence
@@ -31,7 +34,9 @@ impl Ticket {
 /// this is not equivalent to the unified descriptor ACK bit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reply {
+    /// Publication itself retires the host command reservation.
     None,
+    /// Wait for a matching solicited response before retiring the reservation.
     Expected,
     /// Match a command-specific firmware event identifier as well as sequence.
     Event(u8),
@@ -55,33 +60,51 @@ enum State {
 /// Failure to reserve, publish, retire or receive a transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// A command reservation or response waiter is already active.
     Busy,
+    /// A previous ambiguous transaction requires a fenced restart.
     RecoveryRequired,
+    /// Ticket does not identify the active transaction.
     WrongTicket,
+    /// Device generation does not match the required epoch.
     WrongEpoch,
+    /// Unique host transaction serial has been exhausted.
     Exhausted,
+    /// Raw firmware scatter cannot reserve a solicited response.
     ScatterReply,
+    /// MCU header or response validation failed.
     Wire(mcu::Error),
 }
 
 /// Unsolicited event view; unknown identifiers remain available to dispatch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Event<'a> {
+    /// Primary firmware event identifier.
     pub id: u8,
+    /// Extended firmware event identifier.
     pub extended_id: u8,
+    /// Raw wire sequence carried by the event descriptor.
     pub sequence: u8,
+    /// Raw receive option bits, including the unsolicited indication.
     pub options: u8,
+    /// Source/destination selector from the receive descriptor.
     pub source_destination: u8,
+    /// Borrowed event body following the normal receive header.
     pub payload: &'a [u8],
 }
 
 /// Ingress disposition. Only a matching solicited result retires the owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ingress<'a> {
+    /// Unsolicited event to dispatch without retiring a command.
     Event(Event<'a>),
+    /// Valid packet unrelated to the outstanding request.
     Unmatched,
+    /// Solicited response matched and its reservation was retired.
     Completed {
+        /// Exact host ticket whose response was accepted.
         ticket: Ticket,
+        /// Decoded response borrowing the received packet where applicable.
         response: Response<'a>,
     },
 }
@@ -107,6 +130,7 @@ impl Session {
         self.epoch
     }
 
+    /// Whether a new command can be reserved without recovery.
     #[must_use = "do not negotiate firmware ownership while a command is active"]
     pub const fn is_idle(&self) -> bool {
         matches!(self.state, State::Idle)
@@ -117,6 +141,7 @@ impl Session {
         self.state = State::Faulted;
     }
 
+    /// Initialize an idle session for the supplied device epoch.
     #[must_use = "retain a single owner per live device epoch"]
     pub const fn new(epoch: Epoch) -> Self {
         Self {

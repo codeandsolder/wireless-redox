@@ -43,7 +43,7 @@ impl<T> AsMut<[Slot<T>]> for Slots<T> {
 
 pub enum RxPacket {
     Page(page_pool::Page),
-    Reassembled(KBox<streaming::Reassembled>),
+    Reassembled(KBox<streaming::Reassembled<rx_fragment::ReplaySlot>>),
 }
 
 impl RxPacket {

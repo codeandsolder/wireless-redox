@@ -5,9 +5,12 @@
 //! Advancing a subspan drops already traversed slices, so repeated parsing
 //! of an aggregate never scans its entire prefix again.
 
+/// Failure to construct or access a logical byte span.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Combined segment length exceeds the representable extent.
     LengthOverflow,
+    /// Requested byte range is outside the logical span.
     OutOfBounds,
 }
 
@@ -85,11 +88,13 @@ impl<'a> Span<'a> {
         Self { head, tail, length }.range(0, length)
     }
 
+    /// Logical byte length across all retained segments.
     #[must_use = "bound all logical packet reads"]
     pub const fn len(self) -> usize {
         self.length
     }
 
+    /// Whether the logical span contains no bytes.
     #[must_use = "distinguish empty payload from a truncated header"]
     pub const fn is_empty(self) -> bool {
         self.length == 0
@@ -155,6 +160,7 @@ impl<'a> Span<'a> {
         Ok(output)
     }
 
+    /// Iterate over the borrowed chunks covering this span.
     #[must_use = "transfer each borrowed slice without copying its payload"]
     pub const fn chunks(self) -> Chunks<'a> {
         Chunks {

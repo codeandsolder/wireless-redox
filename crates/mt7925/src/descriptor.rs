@@ -6,11 +6,16 @@
 
 use core::num::NonZeroU16;
 
+/// Size in bytes of one coherent four-word WFDMA descriptor.
 pub const DESCRIPTOR_BYTES: usize = 16;
+/// Size in bytes of the firmware-owned TX pointer record.
 pub const TX_POINTER_BYTES: usize = 32;
+/// Maximum number of payload pointers in one TX pointer record.
 pub const TX_POINTER_SEGMENTS: usize = 4;
+/// Maximum length representable in a 14-bit WFDMA segment.
 pub const DMA_LEN_MAX: u16 = 0x3fff;
 const TX_POINTER_LEN_MAX: u16 = 0x0fff;
+/// Ownership bit set by hardware when a descriptor has completed.
 pub const DMA_DONE: u32 = 1 << 31;
 const LAST0: u32 = 1 << 30;
 const LAST1: u32 = 1 << 14;
@@ -22,12 +27,18 @@ pub struct Buffer {
     length: NonZeroU16,
 }
 
+/// Invalid DMA geometry or malformed descriptor metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Segment length is zero or exceeds its wire field.
     InvalidLength,
+    /// The complete mapping crosses the 32-bit DMA aperture.
     AddressWidth,
+    /// TX pointer list is empty or exceeds the available pointer slots.
     TooManySegments,
+    /// TX token index exceeds the firmware token inventory.
     InvalidToken,
+    /// Device-reported receive length exceeds the posted mapping.
     RxLengthExceedsBuffer,
 }
 
@@ -50,11 +61,13 @@ impl Buffer {
         })
     }
 
+    /// Starting DMA address of the validated segment.
     #[must_use = "use the validated DMA mapping address"]
     pub const fn address(self) -> u32 {
         self.address
     }
 
+    /// Nonzero length of the validated mapping in bytes.
     #[must_use = "bound DMA to the mapped extent"]
     pub const fn length(self) -> u16 {
         self.length.get()
@@ -118,9 +131,13 @@ impl RawDescriptor {
 /// before interpreting the packet bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RxCompletion {
+    /// Number of bytes written into the posted RX segment.
     pub len: u16,
+    /// This segment terminates the received DMA chain.
     pub last: bool,
+    /// Hardware indicated that the received buffer should be discarded.
     pub drop: bool,
+    /// Raw information word retained for downstream receive processing.
     pub info: u32,
 }
 
@@ -156,11 +173,13 @@ impl TxDescriptor {
         Self(RawDescriptor([first.address(), ctrl, second.address(), 0]))
     }
 
+    /// Whether the descriptor terminates its TX chain.
     #[must_use = "do not publish incomplete DMA descriptor chains"]
     pub const fn terminal(self) -> bool {
         self.0.0[1] & (LAST0 | LAST1) != 0
     }
 
+    /// Return the CPU-endian descriptor for the coherent backend.
     #[must_use = "write the validated WFDMA descriptor"]
     pub const fn raw(self) -> RawDescriptor {
         self.0

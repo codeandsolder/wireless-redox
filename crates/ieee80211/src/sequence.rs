@@ -9,8 +9,11 @@
 pub struct Sequence(u16);
 
 impl Sequence {
+    /// Modulus of the twelve-bit sequence-number space.
     pub const MODULUS: u16 = 4096;
+    /// Mask selecting the twelve sequence-number bits.
     pub const MASK: u16 = Self::MODULUS - 1;
+    /// Half the sequence space, beyond which ordering is ambiguous.
     pub const HALF_RANGE: u16 = Self::MODULUS / 2;
 
     /// Reduce a serial number modulo the sequence space.
@@ -19,6 +22,7 @@ impl Sequence {
         Self(raw & Self::MASK)
     }
 
+    /// Return the normalized twelve-bit sequence number.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn get(self) -> u16 {
         self.0
@@ -56,6 +60,7 @@ impl Sequence {
 pub struct SequenceControl(u16);
 
 impl SequenceControl {
+    /// Decode the little-endian Sequence Control field.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn from_wire(bytes: [u8; 2]) -> Self {
         Self(u16::from_le_bytes(bytes))
@@ -70,16 +75,19 @@ impl SequenceControl {
         Some(Self((sequence.get() << 4) | fragment as u16))
     }
 
+    /// Sequence-number component of Sequence Control.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn sequence(self) -> Sequence {
         Sequence::new(self.0 >> 4)
     }
 
+    /// Four-bit fragment-number component of Sequence Control.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn fragment(self) -> u8 {
         self.0.to_le_bytes()[0] & 15
     }
 
+    /// Encode the combined sequence and fragment fields in wire order.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn to_wire(self) -> [u8; 2] {
         self.0.to_le_bytes()

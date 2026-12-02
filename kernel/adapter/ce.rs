@@ -15,7 +15,7 @@ use kernel::{
     bindings,
     device::{Bound, Device},
     dma::CoherentAllocation,
-    io::{Io, IoRaw, PhysAddr},
+    io::{Io, IoRaw},
     prelude::*,
     sync::{Arc, UniqueArc},
 };
@@ -29,6 +29,8 @@ use wireless_ath12k::{
     transport::BootIdentity,
     wmi_init,
 };
+
+use super::mmio_region::MmioRegion;
 
 unsafe extern "C" {
     fn wireless_redox_dma_wmb();
@@ -520,50 +522,6 @@ impl LookupStorage {
     }
 }
 
-/// An owned mapping of an exclusive platform resource. Arc references
-/// keep the CPU mapping alive until the last register/doorbell user leaves.
-pub struct MmioRegion {
-    raw: IoRaw,
-}
-
-impl MmioRegion {
-    /// # Safety
-    /// The caller owns the physical device resource for this entire range,
-    /// has established that it is MMIO, and will not release or remap the
-    /// resource until every returned reference has been dropped.
-    pub unsafe fn map(physical: PhysAddr, bytes: usize) -> Result<Arc<Self>> {
-        if bytes == 0 || !physical.is_multiple_of(4) || !bytes.is_multiple_of(4) {
-            return Err(EINVAL);
-        }
-        let length = PhysAddr::try_from(bytes).map_err(|_| EOVERFLOW)?;
-        physical.checked_add(length - 1).ok_or(EOVERFLOW)?;
-        // SAFETY: the caller guarantees that the full resource is valid MMIO.
-        let address = NonNull::new(unsafe { bindings::ioremap(physical, bytes) }).ok_or(ENOMEM)?;
-        let raw = match IoRaw::new(address.as_ptr().addr(), bytes) {
-            Ok(raw) => raw,
-            Err(error) => {
-                // SAFETY: this is the unique mapping just created above.
-                unsafe { bindings::iounmap(address.as_ptr()) };
-                return Err(error);
-            }
-        };
-        // Failure drops Self and therefore the just-created mapping.
-        Ok(Arc::new(Self { raw }, GFP_KERNEL)?)
-    }
-
-    pub(super) fn io(&self) -> &Io {
-        // SAFETY: the ioremap result is owned until this region is dropped.
-        unsafe { Io::from_raw(&self.raw) }
-    }
-}
-
-impl Drop for MmioRegion {
-    fn drop(&mut self) {
-        // SAFETY: this object is the sole mapping owner; all Arc users are gone.
-        unsafe { bindings::iounmap(self.raw.addr() as *mut c_void) };
-    }
-}
-
 enum Registers {
     Direct {
         device: Arc<MmioRegion>,
@@ -590,8 +548,8 @@ impl Mapping {
         ce: Arc<MmioRegion>,
     ) -> Result<Self> {
         let extents = mmio::Direct {
-            device_bytes: u32::try_from(device.raw.maxsize()).map_err(|_| EOVERFLOW)?,
-            ce_bytes: u32::try_from(ce.raw.maxsize()).map_err(|_| EOVERFLOW)?,
+            device_bytes: u32::try_from(device.io().maxsize()).map_err(|_| EOVERFLOW)?,
+            ce_bytes: u32::try_from(ce.io().maxsize()).map_err(|_| EOVERFLOW)?,
         };
         Ok(Self {
             boot,
@@ -606,7 +564,7 @@ impl Mapping {
     /// The platform has already configured the static BAR windows and
     /// holds the selector/reset serialization for the duration of setup.
     pub fn hybrid(boot: BootIdentity, bar: Arc<MmioRegion>) -> Result<Self> {
-        let bytes = u32::try_from(bar.raw.maxsize()).map_err(|_| EOVERFLOW)?;
+        let bytes = u32::try_from(bar.io().maxsize()).map_err(|_| EOVERFLOW)?;
         let selector = bar.io().try_read32(mmio::SELECTOR as usize)?;
         let windows = FixedWindows::verify(bytes, selector).map_err(|_| EIO)?;
         Ok(Self {
@@ -697,7 +655,7 @@ impl<'a> CookieCmem<'a> {
                 for offset in (base..=last).step_by(4) {
                     mmio::hybrid_cmem(offset).map_err(|_| EINVAL)?;
                 }
-                let bytes = u32::try_from(bar.raw.maxsize()).map_err(|_| EOVERFLOW)?;
+                let bytes = u32::try_from(bar.io().maxsize()).map_err(|_| EOVERFLOW)?;
                 let access = mmio::Hybrid::attach(CookieBar(bar), bytes).map_err(|_| EIO)?;
                 Ok(Self::Hybrid(access))
             }

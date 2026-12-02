@@ -85,22 +85,39 @@ const FIXED: &[Region] = &[
 /// Keep device physical addresses distinct from BAR-relative offsets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Address {
+    /// Register offset relative to the mapped BAR.
     Bar(u32),
+    /// Device physical register address requiring translation.
     Physical(u32),
 }
 
 /// Complete translation of a single aligned 32-bit access.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mapping {
+    /// Fixed BAR offset; no remap selector change is required.
     Direct(u32),
-    Level1 { selector: u32, offset: u32 },
-    Level2 { address: u32 },
+    /// Level-one remap through a selected 64 KiB aperture.
+    Level1 {
+        /// High address bits programmed into the L1 selector.
+        selector: u32,
+        /// BAR offset inside the remap aperture.
+        offset: u32,
+    },
+    /// Level-two remap of a full device register address.
+    Level2 {
+        /// Full physical address programmed into the L2 selector.
+        address: u32,
+    },
 }
 
+/// Address cannot be translated into an exclusive aligned BAR access.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MappingError {
+    /// The requested 32-bit register is not aligned.
     Alignment,
+    /// Register or required remap aperture exceeds the actual BAR extent.
     OutsideBar,
+    /// Direct access would interfere with the reserved remap owner.
     RemapOwned,
 }
 
@@ -169,6 +186,7 @@ pub fn map(address: Address, bar_bytes: u64) -> Result<Mapping, MappingError> {
 /// The kernel adapter must guarantee exclusive ownership across CPU and IRQ
 /// contexts; in particular, both remap selectors must be readable.
 pub trait Io {
+    /// Backend failure while reading or writing a BAR register.
     type Error;
 
     /// Read an aligned little-endian 32-bit BAR register.
@@ -184,17 +202,36 @@ pub trait Io {
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), Self::Error>;
 }
 
+/// Checked register transaction or remap restoration failure.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
+    /// Address validation failed before touching the device.
     Mapping(MappingError),
+    /// Previous remap restoration failed; recovery is required.
     Faulted,
+    /// Bus access failed during selector setup or the target operation.
     Io(E),
-    SelectMismatch { expected: u32, observed: u32 },
+    /// Selector readback does not match the requested mapping.
+    SelectMismatch {
+        /// Selector bits requested by the transaction.
+        expected: u32,
+        /// Selector bits actually read back.
+        observed: u32,
+    },
+    /// Bus access failed while restoring an original selector.
     RestoreIo(E),
-    RestoreMismatch { expected: u32, observed: u32 },
+    /// Selector readback does not match the saved original value.
+    RestoreMismatch {
+        /// Saved selector value to restore.
+        expected: u32,
+        /// Selector value observed after restoration.
+        observed: u32,
+    },
+    /// Read-modify-write value sets bits outside the supplied mask.
     ValueOutsideMask,
 }
 
+/// Exclusive register owner that restores dynamic remaps after each access.
 #[derive(Debug)]
 pub struct Registers<B> {
     io: B,
@@ -213,6 +250,7 @@ impl<B: Io> Registers<B> {
         }
     }
 
+    /// Whether a failed remap restoration has faulted the register owner.
     #[must_use = "a remap restore failure requires device recovery"]
     pub const fn is_faulted(&self) -> bool {
         self.faulted

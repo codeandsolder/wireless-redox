@@ -1,8 +1,10 @@
 # Native Kbuild integration probe
 
-This diagnostic module compiles the five existing no_std crates as kernel
+These diagnostic modules compile the five existing no_std crates as kernel
 objects using the selected kernel's Rust flags and generated core metadata.
-It links them and one C layout witness into a single GPL module. No Cargo
+The shared wireless probe links the IEEE 802.11, MAC, cfg80211 and ath12k
+crates; the independent MT7925 probe links the MT7925 core. Both use common
+Linux DMA helpers. No Cargo
 userspace target, separate Rust runtime, raw packet pointer, or driver
 registration is involved.
 
@@ -102,8 +104,15 @@ Kbuild qualification; host CI qualifies only the native state machines.
 
 ## MT7925 Linux adapter
 
-The probe also links the native MT7925 core as a real Kbuild object and
-type-checks `kernel/adapter/mt7925.rs`. The latter binds fixed WFDMA
+The independent `wireless_mt7925_probe.o` target links the native MT7925
+core and `mt7925_adapter_check.o` using real Kbuild flags. The latter can
+also be built on its own with the same make command, replacing `modules`
+with `mt7925_adapter_check.o`, to qualify the adapter without depending on
+the unrelated ath12k stack or module-entry procedural macro. Shared
+MMIO and streaming DMA primitives have no chip-specific dependencies;
+the CE and WFDMA geometry adapters sit above them.
+
+The adapter type-checks `kernel/adapter/mt7925.rs`. The latter binds fixed WFDMA
 register blocks to an exclusive BAR mapping, allocates and initializes
 coherent descriptors, arms them before register publication, and retains
 coherent and streaming owners until explicit retirement. Its RX readback
