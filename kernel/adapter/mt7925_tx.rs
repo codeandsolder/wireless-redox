@@ -48,9 +48,11 @@ pub(crate) type Queue<T> = tx::Queue<HardwareRing, Slots<Ticket>, TokenSlots<T>>
 type Bound<T> = core::result::Result<Queue<T>, (DataRing<Ticket>, Pool<TokenSlots<T>>)>;
 type Stage<T, E> = core::result::Result<Ticket, StageError<Error, E, T>>;
 
-/// Report original owners after releasing the queue mutex. Do not treat
-/// firmware aggregate status as a per-packet 802.11 ACK.
+/// Coordinate higher-level publication under the queue mutex, then report
+/// original owners after releasing it. Firmware aggregate status is not a
+/// per-packet 802.11 ACK.
 pub(crate) trait Completions<T>: Send + Sync + 'static {
+    fn publish(&self, queue: &mut Queue<T>) -> core::result::Result<usize, tx::Error<Error>>;
     fn complete(&self, completion: Completion<T>);
     fn record(&self, epoch: Epoch, record: Record);
     fn canceled(&self, owner: T);
@@ -111,11 +113,21 @@ impl<T, C: Completions<T>> TxService<T, C> {
     }
 
     pub(crate) fn publish(&self) -> core::result::Result<usize, tx::Error<Error>> {
+        let mut slot = self.queue.lock();
+        self.completions
+            .publish(slot.as_mut().ok_or(tx::Error::Inactive)?)
+    }
+
+    pub(super) fn cancel_prepared(&self) -> core::result::Result<Option<T>, tx::Error<Error>> {
         self.queue
             .lock()
             .as_mut()
             .ok_or(tx::Error::Inactive)?
-            .publish()
+            .cancel_last()
+    }
+
+    pub(super) fn completions(&self) -> &C {
+        &self.completions
     }
 
     /// Take the queue only once submission and IRQ work are quiesced.

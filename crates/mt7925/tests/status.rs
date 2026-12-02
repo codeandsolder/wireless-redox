@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::NonZeroU64;
+use wireless_mt7925::{
+    mac_txs::Status,
+    session::Epoch,
+    status::{self, Error, Observation, Outcome, Pool, Slot, Station, Ticket},
+};
+
+fn epoch(generation: u64) -> Result<Epoch, Error> {
+    Ok(Epoch {
+        device: NonZeroU64::new(1).ok_or(Error::Geometry)?,
+        generation: NonZeroU64::new(generation).ok_or(Error::Geometry)?,
+    })
+}
+
+fn station(wlan: u16, generation: u64, incarnation: u64) -> Result<Station, Error> {
+    Ok(Station {
+        epoch: epoch(generation)?,
+        wlan,
+        incarnation: NonZeroU64::new(incarnation).ok_or(Error::Geometry)?,
+    })
+}
+
+fn pool<const N: usize>(key: Station) -> Result<Pool<[Slot<u32>; N]>, Error> {
+    Pool::new(key, core::array::from_fn(|_| Slot::vacant())).map_err(|(error, _)| error)
+}
+
+fn report(wlan: u16, pid: u8, format: u8, failed: bool) -> Status {
+    let mut raw = [0; 12];
+    raw[0] = (u32::from(format) << 23) | (u32::from(failed) << 16);
+    raw[2] = u32::from(wlan) << 16;
+    raw[3] = u32::from(pid) << 24;
+    Status::decode(raw)
+}
+
+fn wire(ticket: Ticket, failed: bool) -> Status {
+    report(ticket.station().wlan, ticket.pid(), 0, failed)
+}
+
+#[test]
+fn complete_inventory_independent_station_namespaces_and_stale_tickets() -> Result<(), Error> {
+    let key = station(2, 1, 1)?;
+    let mut first = pool::<{ status::PID_COUNT }>(key)?;
+    let mut second = pool::<{ status::PID_COUNT }>(station(3, 1, 2)?)?;
+    let mut tickets = Vec::new();
+    for pid in status::FIRST_PID..status::END_PID {
+        let ticket = first.reserve()?;
+        let other = second.reserve()?;
+        assert_eq!(ticket.pid(), pid);
+        assert_eq!(other.pid(), pid);
+        assert_eq!(first.cancel_unpublished(other), Err(Error::WrongStation));
+        tickets.push(ticket);
+    }
+    assert_eq!(first.available(), 0);
+    assert_eq!(first.reserve(), Err(Error::Full));
+    for ticket in &tickets {
+        first.cancel_unpublished(*ticket)?;
+    }
+    assert_eq!(first.available() as usize, status::PID_COUNT);
+    for old in tickets {
+        let replacement = first.reserve()?;
+        assert_eq!(replacement.pid(), old.pid());
+        assert_ne!(replacement, old);
+        assert_eq!(first.cancel_unpublished(old), Err(Error::Stale));
+        first.cancel_unpublished(replacement)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn both_completion_orders_preserve_original_owner_and_ack_evidence() -> Result<(), Error> {
+    let key = station(4, 1, 1)?;
+    let mut pool = pool::<2>(key)?;
+    for failed in [false, true] {
+        let ticket = pool.reserve()?;
+        let status = wire(ticket, failed);
+        assert_eq!(pool.report(key.epoch, status, 1), Observation::Unknown);
+        pool.publish(ticket)?;
+        assert_eq!(pool.report(key.epoch, status, 2), Observation::Stored);
+        assert_eq!(pool.report(key.epoch, status, 3), Observation::Duplicate);
+        assert_eq!(pool.next_deadline(), None);
+        assert!(pool.expire_one(u64::MAX).is_none());
+        let completion = pool
+            .retire(ticket, 17, 1000)
+            .map_err(|failure| failure.reason)?
+            .ok_or(Error::State)?;
+        assert_eq!(completion.ticket, ticket);
+        assert_eq!(completion.owner, 17);
+        assert_eq!(completion.outcome, Outcome::Reported(status));
+        assert_eq!(status.acknowledged(), Some(!failed));
+        assert_eq!(pool.report(key.epoch, status, 1001), Observation::Unknown);
+
+        let ticket = pool.reserve()?;
+        let status = wire(ticket, failed);
+        pool.publish(ticket)?;
+        assert_eq!(
+            pool.retire(ticket, 29, 1002)
+                .map_err(|failure| failure.reason)?,
+            None
+        );
+        assert_eq!(pool.next_deadline(), Some(1252));
+        let Observation::Complete(completion) = pool.report(key.epoch, status, 1251) else {
+            return Err(Error::State);
+        };
+        assert_eq!(completion.owner, 29);
+        assert_eq!(completion.outcome, Outcome::Reported(status));
+        assert_eq!(pool.next_deadline(), None);
+    }
+    assert_eq!(pool.available(), 2);
+    Ok(())
+}
+
+#[test]
+fn timeout_is_not_ack_and_quarantine_prevents_misattribution() -> Result<(), Error> {
+    let key = station(1, 1, 1)?;
+    let mut pool = pool::<1>(key)?;
+    let ticket = pool.reserve()?;
+    pool.publish(ticket)?;
+    assert!(pool.expire_one(u64::MAX).is_none());
+    assert_eq!(
+        pool.retire(ticket, 19, 800)
+            .map_err(|failure| failure.reason)?,
+        None
+    );
+    assert_eq!(pool.next_deadline(), Some(1050));
+    assert!(pool.expire_one(1049).is_none());
+    let completion = pool.expire_one(1050).ok_or(Error::State)?;
+    assert_eq!(completion.owner, 19);
+    assert_eq!(completion.ticket, ticket);
+    assert_eq!(completion.outcome, Outcome::Timeout);
+    assert!(pool.expire_one(u64::MAX).is_none());
+    assert_eq!(pool.next_deadline(), None);
+    assert_eq!(pool.reserve(), Err(Error::Full));
+    assert_eq!(
+        pool.pressure(),
+        status::Pressure {
+            available: 0,
+            live: 0,
+            waiting: 0,
+            quarantined: 1
+        }
+    );
+    assert_eq!(
+        pool.report(epoch(2)?, wire(ticket, false), 1051),
+        Observation::Unknown
+    );
+    assert_eq!(
+        pool.report(key.epoch, report(2, ticket.pid(), 0, false), 1051),
+        Observation::Unknown
+    );
+    assert_eq!(
+        pool.report(key.epoch, wire(ticket, false), 1051),
+        Observation::Late
+    );
+    assert_eq!(
+        pool.report(key.epoch, wire(ticket, false), 1052),
+        Observation::Unknown
+    );
+    let next = pool.reserve()?;
+    assert_eq!(next.pid(), ticket.pid());
+    assert_ne!(next, ticket);
+    assert_eq!(
+        pool.retire(ticket, 55, 1053)
+            .err()
+            .ok_or(Error::State)?
+            .owner,
+        55
+    );
+    Ok(())
+}
+
+#[test]
+fn late_report_before_timer_obeys_same_deadline() -> Result<(), Error> {
+    let key = station(1, 1, 1)?;
+    for elapsed in [249, 250, 251] {
+        let mut pool = pool::<1>(key)?;
+        let ticket = pool.reserve()?;
+        pool.publish(ticket)?;
+        assert_eq!(
+            pool.retire(ticket, 9, 100)
+                .map_err(|failure| failure.reason)?,
+            None
+        );
+        let wire = wire(ticket, false);
+        let Observation::Complete(completion) = pool.report(key.epoch, wire, 100 + elapsed) else {
+            return Err(Error::State);
+        };
+        assert_eq!(completion.owner, 9);
+        assert_eq!(
+            completion.outcome,
+            if elapsed < 250 {
+                Outcome::Reported(wire)
+            } else {
+                Outcome::Timeout
+            }
+        );
+        assert_eq!(pool.available(), 1);
+        assert_eq!(pool.next_deadline(), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_report_and_publication_rollback() -> Result<(), Error> {
+    let key = station(0, 1, 1)?;
+    let mut pool = pool::<1>(key)?;
+    let ticket = pool.reserve()?;
+    pool.check_prepared(ticket)?;
+    pool.publish(ticket)?;
+    assert_eq!(pool.publish(ticket), Err(Error::State));
+    for pid in [0, 1, 2, 4, 127, 128, 255] {
+        assert_eq!(
+            pool.report(key.epoch, report(0, pid, 0, false), 5),
+            Observation::Unknown
+        );
+    }
+    for format in [2, 3] {
+        assert_eq!(
+            pool.report(key.epoch, report(0, ticket.pid(), format, false), 5),
+            Observation::Unknown
+        );
+    }
+    pool.unpublish(ticket)?;
+    assert_eq!(
+        pool.report(key.epoch, wire(ticket, false), 6),
+        Observation::Unknown
+    );
+    let failure = pool.retire(ticket, 11, 6).err().ok_or(Error::State)?;
+    assert_eq!((failure.reason, failure.owner), (Error::State, 11));
+    pool.publish(ticket)?;
+    assert_eq!(pool.cancel_unpublished(ticket), Err(Error::State));
+    assert_eq!(
+        pool.report(key.epoch, wire(ticket, false), 7),
+        Observation::Stored
+    );
+    assert_eq!(pool.unpublish(ticket), Err(Error::State));
+    Ok(())
+}
+
+#[test]
+fn fence_closes_admission_and_drains_only_cpu_owners() -> Result<(), Error> {
+    let key = station(7, 1, 9)?;
+    let mut pool = pool::<4>(key)?;
+    let cpu = pool.reserve()?;
+    let dma = pool.reserve()?;
+    let quarantined = pool.reserve()?;
+    let staged = pool.reserve()?;
+    for ticket in [cpu, dma, quarantined] {
+        pool.publish(ticket)?;
+    }
+    assert_eq!(
+        pool.retire(cpu, 5, 600).map_err(|failure| failure.reason)?,
+        None
+    );
+    assert_eq!(
+        pool.retire(quarantined, 6, 100)
+            .map_err(|failure| failure.reason)?,
+        None
+    );
+    assert_eq!(pool.next_deadline(), Some(350));
+    assert_eq!(pool.expire_one(350).ok_or(Error::State)?.owner, 6);
+    assert_eq!(pool.next_deadline(), Some(850));
+    assert_eq!(pool.cancel_after_fence(dma), Err(Error::State));
+    assert_eq!(pool.drain_one_after_fence(), Err(Error::State));
+    pool.close();
+    assert_eq!(pool.reserve(), Err(Error::Closed));
+    assert_eq!(pool.publish(staged), Err(Error::Closed));
+    assert_eq!(pool.finish_after_fence(), Err(Error::Busy));
+    pool.cancel_unpublished(staged)?;
+    pool.cancel_after_fence(dma)?;
+    let completion = pool.drain_one_after_fence()?.ok_or(Error::State)?;
+    assert_eq!(completion.owner, 5);
+    assert_eq!(completion.outcome, Outcome::Canceled);
+    assert_eq!(pool.drain_one_after_fence()?, None);
+    assert_eq!(pool.next_deadline(), None);
+    pool.finish_after_fence()?;
+    let mut replacement = self::pool::<1>(station(7, 1, 10)?)?;
+    let new = replacement.reserve()?;
+    assert_eq!(new.pid(), cpu.pid());
+    assert_eq!(
+        replacement.cancel_unpublished(cpu),
+        Err(Error::WrongStation)
+    );
+    Ok(())
+}
+
+#[test]
+fn all_pid_slots_and_deadlines_under_mixed_completion_orders() -> Result<(), Error> {
+    let key = station(19, 1, 1)?;
+    let mut pool = pool::<{ status::PID_COUNT }>(key)?;
+    for value in 0..status::PID_COUNT as u32 {
+        let ticket = pool.reserve()?;
+        pool.publish(ticket)?;
+        assert_eq!(
+            pool.retire(ticket, value, u64::from(value))
+                .map_err(|failure| failure.reason)?,
+            None
+        );
+    }
+    assert_eq!(pool.available(), 0);
+    for value in 0..status::PID_COUNT as u32 {
+        assert_eq!(
+            pool.next_deadline(),
+            Some(u64::from(value) + status::TIMEOUT_MS)
+        );
+        let completion = pool
+            .expire_one(u64::from(value) + status::TIMEOUT_MS)
+            .ok_or(Error::State)?;
+        assert_eq!(completion.owner, value);
+        assert_eq!(completion.outcome, Outcome::Timeout);
+        assert_eq!(
+            pool.report(
+                key.epoch,
+                wire(completion.ticket, false),
+                u64::from(value) + status::TIMEOUT_MS
+            ),
+            Observation::Late
+        );
+    }
+    assert_eq!(pool.available() as usize, status::PID_COUNT);
+    assert_eq!(pool.next_deadline(), None);
+    Ok(())
+}
+
+#[test]
+fn untracked_packets_also_hold_station_incarnation_until_retirement() -> Result<(), Error> {
+    let key = station(3, 1, 1)?;
+    let mut first = pool::<1>(key)?;
+    let mut second = pool::<1>(station(3, 1, 2)?)?;
+    let lease = first.admit_untracked()?;
+    let another = first.admit_untracked()?;
+    assert_eq!(lease.station(), key);
+    assert_eq!(first.pressure().untracked, 2);
+    first.check_untracked(&lease)?;
+    assert_eq!(second.check_untracked(&lease), Err(Error::WrongStation));
+    let (error, lease) = second.release_untracked(lease).err().ok_or(Error::State)?;
+    assert_eq!(error, Error::WrongStation);
+    first.close();
+    assert_eq!(first.admit_untracked(), Err(Error::Closed));
+    assert_eq!(first.check_untracked(&lease), Err(Error::Closed));
+    assert_eq!(first.finish_after_fence(), Err(Error::Busy));
+    first.release_untracked(lease).map_err(|(error, _)| error)?;
+    assert_eq!(first.pressure().untracked, 1);
+    assert_eq!(first.finish_after_fence(), Err(Error::Busy));
+    first
+        .release_untracked(another)
+        .map_err(|(error, _)| error)?;
+    first.finish_after_fence()?;
+    Ok(())
+}

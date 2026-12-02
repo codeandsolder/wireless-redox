@@ -91,7 +91,9 @@ impl Flags {
         Self(self.0 | other.0)
     }
 
-    const fn has(self, other: Self) -> bool {
+    /// Whether this policy includes any of the selected flag bits.
+    #[must_use = "select the appropriate status and descriptor policy"]
+    pub const fn has(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
 }

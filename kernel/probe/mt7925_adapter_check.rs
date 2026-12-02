@@ -56,3 +56,10 @@ mod mt7925_tx;
 #[allow(dead_code, reason = "compile-only MT7925 MAC descriptor qualification")]
 #[path = "../adapter/mt7925_mac.rs"]
 mod mt7925_mac;
+
+#[allow(
+    dead_code,
+    reason = "compile-only MT7925 station TX status qualification"
+)]
+#[path = "../adapter/mt7925_status.rs"]
+mod mt7925_status;

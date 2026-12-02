@@ -467,7 +467,7 @@ mod data_tx {
             queue.firmware_free(EPOCH, release(a.id())),
             Err(tx::Error::Token(token::Error::NotPublished))
         );
-        assert_eq!(check(queue.publish())?, 2);
+        assert_eq!(check(queue.publish(&mut ()))?, 2);
         assert_eq!(
             backend.0.borrow().events,
             [
@@ -553,7 +553,7 @@ mod data_tx {
         let b = check(queue.stage(|_| Ok::<_, ()>((7, metadata))))?;
         backend.0.borrow_mut().failure = Some(Event::PublishBarrier);
         assert_eq!(
-            queue.publish(),
+            queue.publish(&mut ()),
             Err(tx::Error::Ring(Error::Io(Event::PublishBarrier)))
         );
         assert_eq!(
@@ -565,7 +565,7 @@ mod data_tx {
         assert_ne!(b, c);
         backend.0.borrow_mut().failure = Some(Event::Producer(2));
         assert_eq!(
-            queue.publish(),
+            queue.publish(&mut ()),
             Err(tx::Error::Ring(Error::Io(Event::Producer(2))))
         );
         assert_eq!(queue.occupied(), 2);
@@ -584,6 +584,180 @@ mod data_tx {
         assert_eq!(retired, [6, 8]);
         let (_, _, pool) = check(queue.into_parts_after_drain())?;
         assert_eq!(pool.occupied(), 0);
+        Ok(())
+    }
+
+    struct StatusPublication<'a>(
+        &'a mut wireless_mt7925::status::Pool<[wireless_mt7925::status::Slot<u32>; 2]>,
+    );
+
+    impl tx::Publication<wireless_mt7925::status::Ticket, Event> for StatusPublication<'_> {
+        fn validate(&mut self, ticket: &wireless_mt7925::status::Ticket) -> Result<(), Event> {
+            self.0
+                .check_prepared(*ticket)
+                .map_err(|_| Event::PublishBarrier)
+        }
+
+        fn arm(&mut self, ticket: &wireless_mt7925::status::Ticket) -> Result<(), Event> {
+            self.0.publish(*ticket).map_err(|_| Event::PublishBarrier)
+        }
+
+        fn rollback(&mut self, ticket: &wireless_mt7925::status::Ticket) -> Result<(), Event> {
+            self.0.unpublish(*ticket).map_err(|_| Event::PublishBarrier)
+        }
+    }
+
+    #[test]
+    fn native_status_publication_follows_real_doorbell_transaction() -> Result<(), String> {
+        use wireless_mt7925::{
+            mac_txs::Status,
+            status::{self, Observation, Outcome},
+        };
+
+        let key = status::Station {
+            epoch: EPOCH,
+            wlan: 17,
+            incarnation: NonZeroU64::MIN,
+        };
+        let mut tracker = check(status::Pool::new(
+            key,
+            core::array::from_fn(|_| status::Slot::vacant()),
+        ))?;
+        let mut descriptors = descriptor_slots();
+        let mut tokens = core::array::from_fn::<_, 2, _>(|_| token::Slot::vacant());
+        let (mut queue, backend) = queue(&mut descriptors, &mut tokens, 0)?;
+        let metadata = check(Buffer::new(0x4000, tx::METADATA_BYTES))?;
+        let a = check(tracker.reserve())?;
+        let b = check(tracker.reserve())?;
+        check(queue.stage(|_| Ok::<_, ()>((a, metadata))))?;
+        check(queue.stage(|_| Ok::<_, ()>((b, metadata))))?;
+        backend.0.borrow_mut().failure = Some(Event::PublishBarrier);
+        assert_eq!(
+            queue.publish(&mut StatusPublication(&mut tracker)),
+            Err(tx::Error::Ring(Error::Io(Event::PublishBarrier)))
+        );
+        assert!(queue.is_open());
+        check(tracker.check_prepared(a))?;
+        check(tracker.check_prepared(b))?;
+        let mut raw = [0; 12];
+        raw[2] = u32::from(key.wlan) << 16;
+        raw[3] = u32::from(a.pid()) << 24;
+        let report = Status::decode(raw);
+        assert_eq!(tracker.report(EPOCH, report, 10), Observation::Unknown);
+        assert_eq!(
+            check(queue.publish(&mut StatusPublication(&mut tracker)))?,
+            2
+        );
+        assert_eq!(tracker.report(EPOCH, report, 11), Observation::Stored);
+        assert_eq!(
+            check(queue.firmware_free(EPOCH, release(0)))?,
+            FirmwareProgress::Pending
+        );
+        backend.0.borrow_mut().consumer = 2;
+        let Reap::Complete(completion) = check(queue.reap())? else {
+            return Err("missing terminal token".into());
+        };
+        let reported = check(tracker.retire(completion.owner, 20, 12))?.ok_or("missing status")?;
+        assert_eq!(reported.outcome, Outcome::Reported(report));
+        assert_eq!(reported.owner, 20);
+        assert_eq!(check(queue.reap())?, Reap::Pending);
+        let FirmwareProgress::Complete(completion) = check(queue.firmware_free(EPOCH, release(1)))?
+        else {
+            return Err("missing terminal token".into());
+        };
+        assert_eq!(check(tracker.retire(completion.owner, 21, 13))?, None);
+        let mut raw = raw;
+        raw[3] = u32::from(b.pid()) << 24;
+        let report = Status::decode(raw);
+        let Observation::Complete(completion) = tracker.report(EPOCH, report, 14) else {
+            return Err("missing status".into());
+        };
+        assert_eq!(completion.owner, 21);
+        assert_eq!(completion.outcome, Outcome::Reported(report));
+        assert_eq!(tracker.available(), 2);
+        assert_eq!(queue.occupied(), 0);
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum HookFailure {
+        Validate,
+        Arm,
+        Rollback,
+    }
+
+    impl tx::Publication<u32, Event> for HookFailure {
+        fn validate(&mut self, owner: &u32) -> Result<(), Event> {
+            if *self == Self::Validate && *owner == 2 {
+                Err(Event::PublishBarrier)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn arm(&mut self, owner: &u32) -> Result<(), Event> {
+            if *self == Self::Arm && *owner == 2 {
+                Err(Event::PublishBarrier)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn rollback(&mut self, owner: &u32) -> Result<(), Event> {
+            if *self == Self::Rollback && *owner == 2 {
+                Err(Event::PublishBarrier)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn failed_publication_hooks_never_release_packet_owners() -> Result<(), String> {
+        for mut hook in [
+            HookFailure::Validate,
+            HookFailure::Arm,
+            HookFailure::Rollback,
+        ] {
+            let mut descriptors = descriptor_slots();
+            let mut tokens = core::array::from_fn::<_, 2, _>(|_| token::Slot::vacant());
+            let (mut queue, backend) = queue(&mut descriptors, &mut tokens, 0)?;
+            let metadata = check(Buffer::new(0x4000, tx::METADATA_BYTES))?;
+            for owner in [1, 2] {
+                check(queue.stage(|_| Ok::<_, ()>((owner, metadata))))?;
+            }
+            if hook == HookFailure::Rollback {
+                backend.0.borrow_mut().failure = Some(Event::PublishBarrier);
+            }
+            assert_eq!(
+                queue.publish(&mut hook),
+                Err(tx::Error::Publication(Event::PublishBarrier))
+            );
+            assert!(
+                !backend
+                    .0
+                    .borrow()
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Producer(_)))
+            );
+            assert_eq!(queue.occupied(), 2);
+            if hook == HookFailure::Validate {
+                assert!(queue.is_open());
+                assert_eq!(check(queue.cancel_last())?, Some(2));
+                assert_eq!(check(queue.cancel_last())?, Some(1));
+            } else {
+                assert!(!queue.is_open());
+                assert_eq!(queue.cancel_last(), Err(tx::Error::Inactive));
+                check(queue.begin_drain_after_fence(EPOCH))?;
+                let mut owners = Vec::new();
+                while let Some(owner) = check(queue.drain_next())? {
+                    owners.push(owner);
+                }
+                owners.sort_unstable();
+                assert_eq!(owners, [1, 2]);
+            }
+        }
         Ok(())
     }
 

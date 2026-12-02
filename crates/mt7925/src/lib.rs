@@ -22,6 +22,7 @@ pub mod plane;
 pub mod ring;
 pub mod rx;
 pub mod session;
+pub mod status;
 pub mod tlv;
 pub mod token;
 pub mod transport;
