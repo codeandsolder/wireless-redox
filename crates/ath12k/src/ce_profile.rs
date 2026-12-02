@@ -6,22 +6,34 @@
 
 use crate::qmi_wlan::{Configuration, Direction, ServicePipe, TargetPipe};
 
+/// CE attribute requesting byte swapping.
 pub const BYTE_SWAP: u32 = 2;
+/// CE attribute disabling interrupt-driven completion.
 pub const DISABLE_INTERRUPT: u32 = 8;
 
+/// Host receive callback role for a configured CE pipe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Receive {
+    /// No receive protocol callback is assigned.
     None,
+    /// Receive HTC traffic.
     Htc,
+    /// Receive HTT traffic.
     Htt,
 }
 
+/// Host-side ring geometry and receive handling policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostPipe {
+    /// Hardware CE attribute flags.
     pub flags: u32,
+    /// Number of host transmit ring entries, or zero when absent.
     pub source_entries: u32,
+    /// Maximum CE transfer extent in bytes.
     pub max_bytes: u32,
+    /// Number of host receive-buffer and status entries, or zero when absent.
     pub destination_entries: u32,
+    /// Receive protocol callback role.
     pub receive: Receive,
 }
 
@@ -65,6 +77,7 @@ const fn host(
     }
 }
 
+/// Firmware-side CE configuration from the shared Wave 7 profile.
 pub const TARGET: [TargetPipe; 12] = [
     target(0, Direction::OUT, 32, 2048, 0),
     target(1, Direction::IN, 32, 2048, 0),
@@ -80,6 +93,7 @@ pub const TARGET: [TargetPipe; 12] = [
     target(11, Direction::NONE, 0, 0, 0),
 ];
 
+/// Firmware service-to-pipe mappings including the terminating entry.
 pub const SERVICES: [ServicePipe; 19] = [
     service(0x104, Direction::OUT, 3),
     service(0x104, Direction::IN, 2),
@@ -102,6 +116,7 @@ pub const SERVICES: [ServicePipe; 19] = [
     service(0, Direction::NONE, 0),
 ];
 
+/// Host-side pipe configuration indexed by physical CE number.
 pub const HOST: [HostPipe; 12] = [
     host(0, 16, 2048, 0, Receive::None),
     host(0, 0, 2048, 512, Receive::Htc),
@@ -117,6 +132,7 @@ pub const HOST: [HostPipe; 12] = [
     host(DISABLE_INTERRUPT, 0, 0, 0, Receive::None),
 ];
 
+/// WLAN runtime configuration derived from the target and service tables.
 pub const WLAN: Configuration<'static> = Configuration {
     target: &TARGET,
     services: &SERVICES,

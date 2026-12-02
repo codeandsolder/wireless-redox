@@ -6,44 +6,68 @@
 
 use crate::qmi::{Error, Header, Kind, MessageId, encode_fields};
 
+/// Maximum number of target CE records in WLAN configuration.
 pub const MAX_TARGET_PIPES: usize = 12;
+/// Maximum number of service-to-pipe records in WLAN configuration.
 pub const MAX_SERVICE_PIPES: usize = 24;
+/// Maximum number of version-three shadow register records.
 pub const MAX_SHADOW_V3: usize = 60;
+/// Maximum encoded WLAN configuration datagram size.
 pub const MAX_CONFIG_DATAGRAM: usize = 810;
 
 // Retain the CE namespace, including the host-to-host direction (4)
 // used by the hardware tables outside the QMI enum declaration.
+/// Complete CE direction namespace, including the host-to-host value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Direction(pub u32);
 
 impl Direction {
+    /// No traffic direction assigned.
     pub const NONE: Self = Self(0);
+    /// Target-to-host traffic.
     pub const IN: Self = Self(1);
+    /// Host-to-target traffic.
     pub const OUT: Self = Self(2);
+    /// Bidirectional traffic.
     pub const INOUT: Self = Self(3);
+    /// Host-to-host traffic direction in the hardware tables.
     pub const HOST_TO_HOST: Self = Self(4);
 }
 
+/// Firmware-side CE pipe configuration record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TargetPipe {
+    /// CE pipe number.
     pub number: u32,
+    /// Pipe traffic direction.
     pub direction: Direction,
+    /// Target ring entry count.
     pub entries: u32,
+    /// Maximum transfer size in bytes.
     pub max_bytes: u32,
+    /// Firmware CE attribute flags.
     pub flags: u32,
 }
 
+/// Firmware service routing record for one direction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ServicePipe {
+    /// Firmware service identifier.
     pub service: u32,
+    /// Traffic direction assigned to this route.
     pub direction: Direction,
+    /// CE pipe number carrying the service.
     pub pipe: u32,
 }
 
+/// Firmware WLAN runtime configuration tables.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Configuration<'a> {
+    /// Target-side CE pipe geometry.
     pub target: &'a [TargetPipe],
+    /// Service routing records.
     pub services: &'a [ServicePipe],
+    /// Optional version-three shadow register configuration.
     pub shadow_v3: Option<&'a [u32]>,
 }
 
@@ -146,16 +170,22 @@ pub fn logging(transaction: u16, enabled: bool, output: &mut [u8]) -> Result<usi
     )
 }
 
+/// Supported enabled WLAN operating modes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum OperatingMode {
+    /// Normal WLAN operation.
     Normal = 0,
+    /// Factory test operation.
     FactoryTest = 1,
 }
 
+/// WLAN mode command selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
+    /// Enable the requested operating mode.
     On(OperatingMode),
+    /// Disable WLAN operation; independent of the physical DMA fence.
     Off,
 }
 
@@ -177,17 +207,25 @@ impl Mode {
     }
 }
 
+/// Failure to resolve a service's CE routing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RouteError {
+    /// Required service or traffic direction is absent.
     Missing,
+    /// Multiple records specify the same direction for the service.
     DuplicateDirection,
+    /// Pipe number cannot be represented or is outside the configured table.
     InvalidPipe,
+    /// Route uses a direction unsupported for service traffic.
     InvalidDirection,
 }
 
+/// Resolved service route in host-relative directions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Route {
+    /// Host transmit pipe, if advertised.
     pub tx: Option<u8>,
+    /// Host receive pipe, if advertised.
     pub rx: Option<u8>,
 }
 

@@ -22,63 +22,103 @@ use crate::{
     transport,
 };
 
+/// Serialized command and indication phases of one firmware service incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
+    /// Query target PHY and link capabilities.
     Phy,
+    /// Register for firmware indications.
     Registration,
+    /// Await the complete group observation and advertise host capabilities.
     Group,
+    /// Transfer the platform INI file before memory negotiation.
     Ini,
+    /// Await the firmware memory request indication.
     AwaitMemory,
+    /// Validate and publish grants for the current memory request.
     MemoryRequested,
+    /// Await the memory-ready indication after grant acknowledgment.
     AwaitMemoryReady,
+    /// Request target capability and hardware identity information.
     Target,
+    /// Request the hybrid device BAR geometry.
     DeviceInfo,
+    /// Await mapping of the firmware-advertised BAR.
     MapBar,
+    /// Transfer the regulatory database.
     Regdb,
+    /// Transfer the selected board-data file.
     Board,
+    /// Transfer calibration data or apply the configured optional policy.
     Calibration,
+    /// Advertise the selected M3 image location or remote processor ownership.
     M3,
+    /// Advertise an auxiliary image when required by policy.
     Auxiliary,
+    /// Await firmware-ready after all required image operations.
     AwaitFirmwareReady,
+    /// Await actual platform MSI allocation for the hybrid device.
     AwaitMsi,
+    /// Firmware is ready for runtime logging configuration.
     Ready,
+    /// Send the WLAN CE and service routing tables.
     Configuration,
+    /// Request the selected WLAN operating mode.
     Mode,
+    /// Await the initialized and started HIF witness.
     AwaitHif,
+    /// WLAN mode and host interface have started.
     Running,
+    /// Firmware acknowledged WLAN mode off; DMA fencing is independent.
     Stopped,
+    /// Command execution became uncertain or a required operation failed.
     Faulted,
+    /// The original firmware service incarnation was lost.
     Lost,
 }
 
+/// Whether calibration data must be transferred before starting firmware.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Calibration {
+    /// No calibration transfer is required.
     None,
+    /// Calibration may be absent or rejected without aborting bootstrap.
     Optional,
+    /// Calibration transfer must succeed.
     Required,
 }
 
+/// Source of firmware memory grants.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemoryMode {
+    /// Allocate and retain dynamic memory for the exact request.
     Dynamic,
+    /// Resolve grants using validated fixed physical reservations.
     Fixed,
 }
 
+/// Owner responsible for loading the M3 firmware image.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum M3Loader {
+    /// The remote processor owns M3 image loading.
     Remoteproc,
+    /// The host driver loads and advertises the M3 image.
     Driver,
 }
 
 /// Independent platform requirements from the resolved hardware profile.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Platform {
+    /// Required mapped BAR extent, if the chip uses hybrid register access.
     pub bar_size: Option<NonZeroU32>,
+    /// Whether the pre-memory INI transfer is required.
     pub ini: bool,
+    /// Whether the platform must allocate MSI resources before runtime setup.
     pub msi: bool,
 }
 
 impl Platform {
+    /// Hybrid platform requirements for QCN6432.
     pub const QCN6432: Self = Self {
         bar_size: NonZeroU32::new(0x20_0000),
         ini: true,
@@ -86,16 +126,23 @@ impl Platform {
     };
 }
 
+/// Hardware-selected firmware boot and image policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Policy {
+    /// Calibration transfer requirements.
     pub calibration: Calibration,
+    /// Memory grant allocation policy.
     pub memory: MemoryMode,
+    /// Whether an auxiliary image advertisement is required.
     pub auxiliary: bool,
+    /// M3 image loading owner.
     pub m3: M3Loader,
+    /// Physical chip profile driving platform requirements.
     pub chip: ce_hw::Chip,
 }
 
 impl Policy {
+    /// Resolve platform requirements from the selected physical chip.
     #[must_use = "use the actual selected chip's platform requirements"]
     pub const fn platform(self) -> Platform {
         match self.chip {
@@ -109,36 +156,63 @@ impl Policy {
     }
 }
 
+/// Host capability settings supplied by the actual platform.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostSettings<'a> {
+    /// Firmware memory-mode selector.
     pub memory_mode: u8,
+    /// Firmware calibration-complete flag.
     pub calibration_done: u8,
+    /// Whether the platform provides an internal sleep clock.
     pub internal_sleep_clock: bool,
+    /// Optional host feature bitmap.
     pub features: Option<NonZeroU64>,
+    /// Optional platform identification string as wire bytes.
     pub platform_name: Option<&'a [u8]>,
 }
 
+/// Firmware bootstrap or runtime command failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// The requested operation is not allowed in the current phase.
     WrongPhase(Phase),
+    /// Retain the indication until the prerequisite command completes.
     Deferred,
+    /// A command or file transfer already owns the session.
     Busy,
+    /// Memory token does not match the outstanding request and incarnation.
     WrongRequest,
+    /// Grants differ from the validated memory request or policy.
     InvalidGrants,
+    /// File source does not match the current phase or target identity.
     WrongFile,
+    /// Image selection does not match the configured loading policy.
     WrongImage,
+    /// Mapped BAR does not match the advertised extent or service identity.
     WrongBar,
+    /// Started HIF witness does not match this physical boot and chip.
     WrongHif,
+    /// The transport ownership witness has already been consumed.
     TransportStarted,
+    /// Service-to-pipe mapping is invalid.
     Route(qmi_wlan::RouteError),
+    /// HTC transport initialization failed.
     Transport(transport::Error),
+    /// Required physical discovery or registration information is absent.
     MissingDiscovery,
+    /// Target capabilities have not been established.
     MissingTarget,
+    /// QMI wire validation or encoding failed.
     Wire(qmi::Error),
+    /// QMI session ownership or command correlation failed.
     Session(qmi_session::Error),
+    /// Group capability negotiation failed.
     Group(qmi_group::Error),
+    /// Firmware memory placement validation failed.
     Memory(firmware_memory::Error),
+    /// Segmented firmware file transfer failed.
     Download(qmi_download::Error),
+    /// Firmware rejected a required command.
     Rejected(FirmwareResult),
 }
 
@@ -177,6 +251,7 @@ pub struct MemoryToken<'a> {
 }
 
 impl<'a> MemoryToken<'a> {
+    /// Borrow the exact validated firmware memory request.
     #[must_use = "build the allocation plan from the exact firmware request"]
     pub const fn request(&self) -> MemoryRequest<'a> {
         self.request
@@ -186,11 +261,16 @@ impl<'a> MemoryToken<'a> {
 /// The adapter has established actual mapping/ownership before publication.
 #[derive(Clone, Copy, Debug)]
 pub enum Grants<'a> {
+    /// Dynamic grants in the original firmware request order.
     Dynamic(&'a [MemoryGrant]),
+    /// Grants derived from the exact validated fixed-memory layout.
     Fixed {
+        /// Validated physical placement plan for this request.
         layout: FixedLayout<'a>,
+        /// Firmware-visible grants matching the plan's supported entries.
         grants: &'a [MemoryGrant],
     },
+    /// Request a new split-memory indication without publishing any grant.
     SplitRetry,
 }
 
@@ -271,6 +351,7 @@ pub struct Boot<'a> {
 }
 
 impl<'a> Boot<'a> {
+    /// Start a fresh command owner for the exact discovered service incarnation.
     #[must_use = "retain the boot owner for the service incarnation"]
     pub const fn new(origin: Identity, policy: Policy) -> Self {
         Self {
@@ -296,11 +377,13 @@ impl<'a> Boot<'a> {
         self.session.identity()
     }
 
+    /// Current serialized bootstrap or runtime phase.
     #[must_use = "drive the next command using the actual boot phase"]
     pub const fn phase(&self) -> Phase {
         self.phase
     }
 
+    /// Optional calibration command rejection retained for diagnostics.
     #[must_use = "retain the optional calibration warning for diagnostics"]
     pub const fn calibration_rejection(&self) -> Option<FirmwareResult> {
         self.calibration_rejection
@@ -529,6 +612,7 @@ impl<'a> Boot<'a> {
         })
     }
 
+    /// Firmware-advertised BAR awaiting mapping in the current phase.
     #[must_use = "map the validated BAR and configure its static windows"]
     pub const fn pending_bar(&self) -> Option<Span> {
         if matches!(self.phase, Phase::MapBar) {

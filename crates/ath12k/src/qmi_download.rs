@@ -9,30 +9,44 @@ use crate::{
     qmi_session::{self, Identity, Session, Ticket},
 };
 
+/// Maximum file-data bytes per download segment.
 pub const CHUNK_BYTES: u16 = 6144;
+/// Maximum encoded board-data download datagram size.
 pub const MAX_DATAGRAM_BYTES: usize = 6189;
 const EEPROM_BYTES: u32 = 64;
 
+/// Firmware discriminator for board-download data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum BoardKind {
+    /// Binary board-data format.
     Binary = 0,
+    /// ELF board-data format.
     Elf = 1,
+    /// Calibration data.
     Calibration = 2,
+    /// Regulatory database.
     Regdb = 4,
 }
 
 /// Select the protocol and source of a single immutable firmware file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum File<'a> {
+    /// Transfer immutable host-supplied bytes using the board-download protocol.
     Board {
+        /// Board identifier advertised for this file.
         board_id: i32,
+        /// Firmware board-download discriminator.
         kind: BoardKind,
+        /// Complete immutable source file.
         bytes: &'a [u8],
     },
+    /// Request firmware-side EEPROM calibration without host-supplied data.
     Eeprom {
+        /// Board identifier for the EEPROM request.
         board_id: i32,
     },
+    /// Transfer an immutable INI file using its separate download protocol.
     Ini(&'a [u8]),
 }
 
@@ -58,16 +72,26 @@ impl File<'_> {
     }
 }
 
+/// File transfer validation or command lifecycle failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// The file contains no data.
     EmptyFile,
+    /// File size cannot be represented in the wire length field.
     FileTooLarge,
+    /// Session belongs to another firmware service incarnation.
     WrongService,
+    /// Transfer no longer admits segments in its current state.
     Inactive(Status),
+    /// There is no outstanding segment ticket.
     NoPending,
+    /// Ticket does not identify the outstanding segment.
     WrongTicket,
+    /// Segment encoding or response validation failed.
     Wire(qmi::Error),
+    /// Session transaction ownership or correlation failed.
     Session(qmi_session::Error),
+    /// Firmware rejected the published segment.
     Rejected(FirmwareResult),
 }
 
@@ -77,10 +101,14 @@ impl From<qmi_session::Error> for Error {
     }
 }
 
+/// Lifecycle of an immutable file transfer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
+    /// Further segments may be prepared and acknowledged.
     Active,
+    /// Firmware acknowledged the entire file.
     Complete,
+    /// Transfer cannot safely continue after a command failure.
     Faulted,
 }
 
@@ -167,11 +195,13 @@ impl<'a> Transfer<'a> {
         })
     }
 
+    /// Current lifecycle state of the transfer.
     #[must_use = "observe transfer state before issuing further requests"]
     pub const fn status(&self) -> Status {
         self.status
     }
 
+    /// Cumulative file bytes acknowledged by correlated successful responses.
     #[must_use = "use only acknowledged bytes as progress"]
     pub const fn acknowledged_bytes(&self) -> u32 {
         self.offset
