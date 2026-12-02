@@ -83,11 +83,11 @@ fn slots(kind: RingKind) -> Vec<Slot<u32>> {
     (0..kind.spec().count).map(|_| Slot::empty()).collect()
 }
 
-fn setup<'a>(
+fn setup(
     kind: RingKind,
-    slots: &'a mut [Slot<u32>],
+    slots: &mut [Slot<u32>],
     initial: usize,
-) -> Result<(Ring<'a, Backend, u32>, Backend), String> {
+) -> Result<(Ring<'_, Backend, u32>, Backend), String> {
     let memory = check(RingMemory::new(kind, 0x10000, kind.spec().count * 16))?;
     let backend = Backend::new(kind.spec().count);
     let ring = check(Ring::new_after_reset(
