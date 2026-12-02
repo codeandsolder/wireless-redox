@@ -55,8 +55,10 @@ fn shutdown_cannot_double_mask_or_rearm_running_work() -> Result<(), Error> {
     assert!(gate.interrupt(pipe(1), &mut io)?.is_none());
     gate.start(&mut io)?;
     assert_eq!(io.unmasks, [100, 103, 106, 109, 115, 127]);
-    assert!(gate.poll_tx(pipe(4))?);
-    assert!(!gate.poll_tx(pipe(3))?);
+    assert!(
+        gate.request_poll(pipe(3), Schedule::Immediate, &mut io)?
+            .is_none()
+    );
     let queued = gate.interrupt(pipe(1), &mut io)?.ok_or(Error::State)?;
     assert!(gate.interrupt(pipe(1), &mut io)?.is_none());
     let running = gate
@@ -77,7 +79,10 @@ fn shutdown_cannot_double_mask_or_rearm_running_work() -> Result<(), Error> {
     );
     assert_eq!(io.masks, [103, 106, 109, 100, 115, 127]);
     assert_eq!(io.depth, [1; 12]);
-    assert!(!gate.poll_tx(pipe(4))?);
+    assert!(
+        gate.request_poll(pipe(4), Schedule::Immediate, &mut io)?
+            .is_none()
+    );
     assert!(!gate.drained());
     assert!(
         gate.finish(running, Disposition::Rearm, &mut io)
@@ -265,5 +270,121 @@ fn faulted_service_remains_masked_until_recovery() -> Result<(), Error> {
     let _closed = gate.close(&mut io);
     assert!(gate.drained());
     assert_eq!(io.depth, [1; 12]);
+    Ok(())
+}
+
+#[test]
+fn poll_only_service_coalesces_queued_triggers_and_replays_running_trigger() -> Result<(), Error> {
+    let mut gate = Gate::new(BOOT, Lines::new(inventory())?);
+    let mut io = Backend::registered();
+    assert!(
+        gate.request_poll(pipe(4), Schedule::Immediate, &mut io)?
+            .is_none()
+    );
+    gate.start(&mut io)?;
+    assert!(
+        gate.request_poll(pipe(6), Schedule::Immediate, &mut io)?
+            .is_none()
+    );
+    assert!(
+        gate.request_poll(pipe(1), Schedule::Immediate, &mut io)?
+            .is_none()
+    );
+    let ticket = gate
+        .request_poll(pipe(4), Schedule::Delayed, &mut io)?
+        .ok_or(Error::State)?;
+    assert_eq!(ticket.schedule(), Schedule::Delayed);
+    assert!(
+        gate.request_poll(pipe(4), Schedule::Immediate, &mut io)?
+            .is_none()
+    );
+    let running = gate
+        .begin(ticket)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    assert!(
+        gate.request_poll(pipe(4), Schedule::Immediate, &mut io)?
+            .is_none()
+    );
+    let ticket = gate
+        .finish(running, Disposition::Rearm, &mut io)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    assert_eq!(ticket.schedule(), Schedule::Immediate);
+    let running = gate
+        .begin(ticket)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    let ticket = gate
+        .finish(running, Disposition::Continue(Schedule::Immediate), &mut io)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    assert_eq!(io.masks, [] as [u32; 0]);
+    assert_eq!(io.unmasks.len(), 6);
+    let _closed = gate.close(&mut io);
+    assert!(!gate.drained());
+    assert!(
+        gate.request_poll(pipe(4), Schedule::Immediate, &mut io)?
+            .is_none()
+    );
+    assert!(
+        gate.begin(ticket)
+            .map_err(|failure| failure.reason)?
+            .is_none()
+    );
+    assert!(gate.drained());
+    assert_eq!(io.depth, [1; 12]);
+    Ok(())
+}
+
+#[test]
+fn poll_fault_beats_retrigger_and_close_joins_running_poll() -> Result<(), Error> {
+    let mut gate = Gate::new(BOOT, Lines::new(inventory())?);
+    let mut io = Backend::registered();
+    gate.start(&mut io)?;
+    let ticket = gate
+        .request_poll(pipe(4), Schedule::Immediate, &mut io)?
+        .ok_or(Error::State)?;
+    let running = gate
+        .begin(ticket)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    assert!(
+        gate.request_poll(pipe(4), Schedule::Immediate, &mut io)?
+            .is_none()
+    );
+    assert!(
+        gate.finish(running, Disposition::Fault, &mut io)
+            .map_err(|failure| failure.reason)?
+            .is_none()
+    );
+    assert!(
+        gate.request_poll(pipe(4), Schedule::Immediate, &mut io)?
+            .is_none()
+    );
+    let _closed = gate.close(&mut io);
+    assert!(gate.drained());
+    assert_eq!(io.depth, [1; 12]);
+    let mut gate = Gate::new(BOOT, Lines::new(inventory())?);
+    gate.start(&mut io)?;
+    let ticket = gate
+        .request_poll(pipe(4), Schedule::Immediate, &mut io)?
+        .ok_or(Error::State)?;
+    let running = gate
+        .begin(ticket)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    assert!(
+        gate.request_poll(pipe(4), Schedule::Immediate, &mut io)?
+            .is_none()
+    );
+    let _closed = gate.close(&mut io);
+    assert!(!gate.drained());
+    assert!(
+        gate.finish(running, Disposition::Continue(Schedule::Immediate), &mut io)
+            .map_err(|failure| failure.reason)?
+            .is_none()
+    );
+    assert!(gate.drained());
     Ok(())
 }
