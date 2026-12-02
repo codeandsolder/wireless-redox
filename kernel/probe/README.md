@@ -39,3 +39,24 @@ field offsets or suppress compiler diagnostics.
 The mixed-object probe is an integration prototype pending actual target
 Kbuild, symbol-table/modpost and runtime qualification. Do not treat this
 source as a successful module build.
+
+## CE kernel adapter
+
+The diagnostic also type-checks `kernel/adapter/ce.rs` against the real
+kernel DMA and MMIO APIs. That module supplies:
+
+- checked coherent allocation with a prepared/armed ownership transition;
+  armed allocations remain retained even after a partially successful
+  ring initialization and require a matching group quiescence proof for
+  release;
+- direct IPQ5332 resource access and verified QCN6432 fixed BAR windows;
+- exact backing-region validation, bounded DMA word writes and the
+  architecture's DMA write barrier before ring enable.
+
+The adapter requires the owning platform to configure the actual DMA
+mask, obtain mapped resource guards, establish a fresh device epoch,
+serialize reset and selector changes, and perform real IRQ/work/DMA
+quiescence. It does not own platform registration, IRQs, streaming
+packet mappings, the steady-state ring backend, or firmware transport.
+The diagnostic never invokes the hardware-facing adapter. Actual target
+compilation and link qualification remain pending.

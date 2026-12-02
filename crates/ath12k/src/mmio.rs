@@ -111,7 +111,7 @@ pub const fn hybrid_register(register: Register) -> Result<Route, Error> {
 /// fields; reset invalidates the witness.
 #[derive(Debug)]
 pub struct FixedWindows {
-    _verified: (),
+    bar_bytes: u32,
 }
 
 impl FixedWindows {
@@ -124,7 +124,7 @@ impl FixedWindows {
         if selector & !PAGE_MASK != STATIC_SELECTOR {
             return Err(Error::NotConfigured);
         }
-        Ok(Self { _verified: () })
+        Ok(Self { bar_bytes })
     }
 
     /// # Errors
@@ -136,6 +136,9 @@ impl FixedWindows {
         };
         if route.dynamic_page().is_some() {
             return Err(Error::Space);
+        }
+        if route.bar_offset > self.bar_bytes - 4 {
+            return Err(Error::Extent);
         }
         Ok(route.bar_offset)
     }
