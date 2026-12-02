@@ -3445,7 +3445,7 @@ fn peer_create_packet(
     link: wireless_ath12k::peer::LinkId,
     kind: wireless_ath12k::wmi_peer::Kind,
     owner: u32,
-) -> Result<Option<HtcSend<u32>>, String> {
+) -> Result<Option<ce_owner::HtcSend<u32>>, String> {
     vdev_packet(
         check(
             transport.prepare_peer(peers, wireless_ath12k::peer::Command::Create { link, kind }),
