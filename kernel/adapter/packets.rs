@@ -211,6 +211,9 @@ impl Rx {
             return Err(EINVAL);
         }
         let value = prepared.as_mut().ok_or(EINVAL)?;
+        if value.origin().boot != self.boot {
+            return Err(EINVAL);
+        }
         let frame = value.frame_bytes();
         let RxPacket::Reassembled(packet) = value.owner_mut() else {
             return Err(EINVAL);

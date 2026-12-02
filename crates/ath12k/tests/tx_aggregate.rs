@@ -126,9 +126,12 @@ fn ordinary_packet_uses_same_pool<E: Debug>(
     Ok(())
 }
 
-fn complete_out_of_order(
+fn complete_out_of_order<'a>(
     aggregate: &mut Aggregate<Resource<'_>>,
-    pool: &mut Pool<Owner<u32, Resource<'_>>, &mut [OwnerSlot<Owner<u32, Resource<'_>>>]>,
+    pool: &mut Pool<
+        Owner<u32, Resource<'a>>,
+        impl wireless_ath12k::cookie_pool::Storage<Owner<u32, Resource<'a>>>,
+    >,
     entries: &[Submission<Owner<u32, Resource<'_>>>],
     directory: &Directory<'_>,
     epoch: BootIdentity,
