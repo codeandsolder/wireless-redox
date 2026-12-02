@@ -5,6 +5,8 @@
 //! backend binds the validated ring memory and register block. Data TX
 //! packet/token ownership must outlive the WFDMA descriptor independently.
 
+use core::mem::ManuallyDrop;
+
 use crate::{
     descriptor::{self, Buffer, RawDescriptor, RxCompletion, TxDescriptor},
     pci::{RingKind, RingMemory},
@@ -69,8 +71,12 @@ struct Entry<T> {
 }
 
 /// Caller-allocated CPU-only ownership slot, initially empty.
+///
+/// Once staged, owners are explicitly retired by rollback, completion or a
+/// fenced drain. Dropping occupied storage must not unmap live DMA; misuse
+/// retains the resources rather than freeing device-accessible memory.
 #[derive(Debug)]
-pub struct Slot<T>(Option<Entry<T>>);
+pub struct Slot<T>(Option<ManuallyDrop<Entry<T>>>);
 
 impl<T> Slot<T> {
     #[must_use = "allocate empty metadata before starting the ring"]
@@ -79,7 +85,41 @@ impl<T> Slot<T> {
     }
 }
 
-/// Invalid initial ring geometry; the backend is returned to its caller.
+/// Exclusive CPU-only metadata storage. A kernel implementation can own
+/// its allocation; tests can borrow a slice without changing ring logic.
+///
+/// Implementations must keep the slice extent and slot order stable for
+/// the entire time the storage belongs to a ring.
+pub trait Storage {
+    type Owner;
+
+    fn slots(&self) -> &[Slot<Self::Owner>];
+    fn slots_mut(&mut self) -> &mut [Slot<Self::Owner>];
+}
+
+impl<T> Storage for &mut [Slot<T>] {
+    type Owner = T;
+
+    fn slots(&self) -> &[Slot<T>] {
+        self
+    }
+    fn slots_mut(&mut self) -> &mut [Slot<T>] {
+        self
+    }
+}
+
+impl<T, const N: usize> Storage for [Slot<T>; N] {
+    type Owner = T;
+
+    fn slots(&self) -> &[Slot<T>] {
+        self
+    }
+    fn slots_mut(&mut self) -> &mut [Slot<T>] {
+        self
+    }
+}
+
+/// Invalid initial ring geometry; both input owners are returned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InitProblem {
     Storage,
@@ -87,9 +127,10 @@ pub enum InitProblem {
 }
 
 #[derive(Debug)]
-pub struct InitFailure<B> {
+pub struct InitFailure<B, S> {
     pub problem: InitProblem,
     pub backend: B,
+    pub storage: S,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -132,9 +173,9 @@ enum State {
 
 /// Exclusive CPU owner for a hardware WFDMA ring.
 #[derive(Debug)]
-pub struct Ring<'a, B, T> {
+pub struct Ring<B, S> {
     memory: RingMemory,
-    slots: &'a mut [Slot<T>],
+    slots: S,
     io: B,
     tail: usize,
     published: usize,
@@ -144,7 +185,7 @@ pub struct Ring<'a, B, T> {
     state: State,
 }
 
-impl<'a, B: Io, T> Ring<'a, B, T> {
+impl<B: Io, S: Storage> Ring<B, S> {
     /// Construct after the device is stopped and the ring is empty, with
     /// the verified hardware CPU/DMA index and the exact bound backend.
     ///
@@ -152,20 +193,24 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
     /// Metadata storage or initial index does not match the ring profile.
     pub fn new_after_reset(
         memory: RingMemory,
-        slots: &'a mut [Slot<T>],
+        slots: S,
         initial_index: usize,
         io: B,
-    ) -> Result<Self, InitFailure<B>> {
-        if slots.len() != memory.kind().spec().count || slots.iter().any(|slot| slot.0.is_some()) {
+    ) -> Result<Self, InitFailure<B, S>> {
+        if slots.slots().len() != memory.kind().spec().count
+            || slots.slots().iter().any(|slot| slot.0.is_some())
+        {
             return Err(InitFailure {
                 problem: InitProblem::Storage,
                 backend: io,
+                storage: slots,
             });
         }
-        if initial_index >= slots.len() {
+        if initial_index >= slots.slots().len() {
             return Err(InitFailure {
                 problem: InitProblem::InitialIndex,
                 backend: io,
+                storage: slots,
             });
         }
         Ok(Self {
@@ -209,16 +254,16 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
         self.memory.kind()
     }
 
-    const fn offset(&self, distance: usize) -> usize {
-        (self.tail + distance) % self.slots.len()
+    fn offset(&self, distance: usize) -> usize {
+        (self.tail + distance) % self.slots.slots().len()
     }
 
     fn stage(
         &mut self,
-        owner: T,
+        owner: S::Owner,
         kind: EntryKind,
         descriptor: RawDescriptor,
-    ) -> Result<(), StageFailure<T, B::Error>> {
+    ) -> Result<(), StageFailure<S::Owner, B::Error>> {
         if let Err(error) = self.require_active() {
             return Err(StageFailure { error, owner });
         }
@@ -229,7 +274,7 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
             });
         }
         let index = self.offset(self.queued());
-        if self.slots[index].0.is_some() {
+        if self.slots.slots()[index].0.is_some() {
             self.state = State::Faulted;
             return Err(StageFailure {
                 error: Error::MissingOwner,
@@ -242,7 +287,7 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
                 owner,
             });
         }
-        self.slots[index].0 = Some(Entry { kind, owner });
+        self.slots.slots_mut()[index].0 = Some(ManuallyDrop::new(Entry { kind, owner }));
         self.staged += 1;
         if let EntryKind::Tx { terminal } = kind {
             self.open_tx_chain = !terminal;
@@ -257,8 +302,8 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
     pub fn stage_tx(
         &mut self,
         descriptor: TxDescriptor,
-        owner: T,
-    ) -> Result<(), StageFailure<T, B::Error>> {
+        owner: S::Owner,
+    ) -> Result<(), StageFailure<S::Owner, B::Error>> {
         if !self.kind().is_tx() {
             return Err(StageFailure {
                 error: Error::WrongDirection,
@@ -278,7 +323,11 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
     ///
     /// # Errors
     /// Wrong direction, inactive/full ring, or backend write failure.
-    pub fn stage_rx(&mut self, buffer: Buffer, owner: T) -> Result<(), StageFailure<T, B::Error>> {
+    pub fn stage_rx(
+        &mut self,
+        buffer: Buffer,
+        owner: S::Owner,
+    ) -> Result<(), StageFailure<S::Owner, B::Error>> {
         if self.kind().is_tx() {
             return Err(StageFailure {
                 error: Error::WrongDirection,
@@ -292,13 +341,13 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
     ///
     /// # Errors
     /// The ring is inactive or its CPU metadata is inconsistent.
-    pub fn cancel_last_staged(&mut self) -> Result<Option<T>, Error<B::Error>> {
+    pub fn cancel_last_staged(&mut self) -> Result<Option<S::Owner>, Error<B::Error>> {
         self.require_active()?;
         if self.staged == 0 {
             return Ok(None);
         }
         let index = self.offset(self.queued() - 1);
-        let Some(entry) = self.slots[index].0.take() else {
+        let Some(entry) = self.slots.slots_mut()[index].0.take() else {
             self.state = State::Faulted;
             return Err(Error::MissingOwner);
         };
@@ -308,11 +357,14 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
         } else {
             let previous = self.offset(self.queued() - 1);
             matches!(
-                self.slots[previous].0.as_ref().map(|entry| entry.kind),
+                self.slots.slots()[previous]
+                    .0
+                    .as_ref()
+                    .map(|entry| entry.kind),
                 Some(EntryKind::Tx { terminal: false })
             )
         };
-        Ok(Some(entry.owner))
+        Ok(Some(ManuallyDrop::into_inner(entry).owner))
     }
 
     /// Publish all staged owners with one producer update.
@@ -346,14 +398,14 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
             self.state = State::Faulted;
             return Err(Error::InvalidConsumer(raw));
         };
-        if index >= self.slots.len() {
+        if index >= self.slots.slots().len() {
             self.state = State::Faulted;
             return Err(Error::InvalidConsumer(raw));
         }
         let distance = if index >= self.tail {
             index - self.tail
         } else {
-            self.slots.len() - self.tail + index
+            self.slots.slots().len() - self.tail + index
         };
         if distance > self.published {
             self.state = State::Faulted;
@@ -366,13 +418,13 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
         Ok(())
     }
 
-    fn take_front(&mut self) -> Result<Entry<T>, Error<B::Error>> {
-        let Some(entry) = self.slots[self.tail].0.take() else {
+    fn take_front(&mut self) -> Result<Entry<S::Owner>, Error<B::Error>> {
+        let Some(entry) = self.slots.slots_mut()[self.tail].0.take() else {
             self.state = State::Faulted;
             return Err(Error::MissingOwner);
         };
         self.tail = self.offset(1);
-        Ok(entry)
+        Ok(ManuallyDrop::into_inner(entry))
     }
 
     /// Retire the next consumed TX descriptor. A cached consumer observation
@@ -380,7 +432,7 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
     ///
     /// # Errors
     /// Wrong direction, inactive ring, invalid hardware index or backend error.
-    pub fn poll_tx(&mut self) -> Result<Option<T>, Error<B::Error>> {
+    pub fn poll_tx(&mut self) -> Result<Option<S::Owner>, Error<B::Error>> {
         self.require_active()?;
         if !self.kind().is_tx() {
             return Err(Error::WrongDirection);
@@ -404,7 +456,7 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
     ///
     /// # Errors
     /// Wrong direction, inactive ring, invalid RX geometry or backend error.
-    pub fn poll_rx(&mut self) -> Result<Option<Received<T>>, Error<B::Error>> {
+    pub fn poll_rx(&mut self) -> Result<Option<Received<S::Owner>>, Error<B::Error>> {
         self.require_active()?;
         if self.kind().is_tx() {
             return Err(Error::WrongDirection);
@@ -412,7 +464,10 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
         if self.published == 0 {
             return Ok(None);
         }
-        let Some(EntryKind::Rx(buffer)) = self.slots[self.tail].0.as_ref().map(|entry| entry.kind)
+        let Some(EntryKind::Rx(buffer)) = self.slots.slots()[self.tail]
+            .0
+            .as_ref()
+            .map(|entry| entry.kind)
         else {
             self.state = State::Faulted;
             return Err(Error::MissingOwner);
@@ -435,6 +490,18 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
         }))
     }
 
+    /// Recover both owners only after a fenced drain emptied all slots.
+    /// A failed attempt returns the still-owning ring.
+    ///
+    /// # Errors
+    /// The ring has not been fenced and drained.
+    pub fn into_parts_after_drain(self) -> Result<(B, S), Self> {
+        if self.state != State::Draining || self.queued() != 0 {
+            return Err(self);
+        }
+        Ok((self.io, self.slots))
+    }
+
     /// Stop normal operations after the platform has fenced all old DMA.
     /// The caller must not assert this fence merely because an IRQ stopped.
     pub const fn begin_drain_after_fence(&mut self) {
@@ -447,7 +514,7 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
     ///
     /// # Errors
     /// Drain was not enabled or CPU ownership metadata is inconsistent.
-    pub fn drain_next(&mut self) -> Result<Option<T>, Error<B::Error>> {
+    pub fn drain_next(&mut self) -> Result<Option<S::Owner>, Error<B::Error>> {
         if self.state != State::Draining {
             return Err(Error::NotDraining);
         }

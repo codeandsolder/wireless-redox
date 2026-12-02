@@ -83,11 +83,13 @@ fn slots(kind: RingKind) -> Vec<Slot<u32>> {
     (0..kind.spec().count).map(|_| Slot::empty()).collect()
 }
 
+type TestRing<'a> = Ring<Backend, &'a mut [Slot<u32>]>;
+
 fn setup(
     kind: RingKind,
     slots: &mut [Slot<u32>],
     initial: usize,
-) -> Result<(Ring<'_, Backend, u32>, Backend), String> {
+) -> Result<(TestRing<'_>, Backend), String> {
     let memory = check(RingMemory::new(kind, 0x10000, kind.spec().count * 16))?;
     let backend = Backend::new(kind.spec().count);
     let ring = check(Ring::new_after_reset(
@@ -255,9 +257,53 @@ fn initial_storage_is_exact() -> Result<(), String> {
         .err()
         .ok_or("storage error")?;
     assert_eq!(fail.problem, InitProblem::Storage);
-    let fail = Ring::new_after_reset(memory, &mut storage, 128, backend)
+    let fail = Ring::new_after_reset(memory, storage.as_mut_slice(), 128, backend)
         .err()
         .ok_or("index error")?;
     assert_eq!(fail.problem, InitProblem::InitialIndex);
+    Ok(())
+}
+
+#[test]
+fn owns_metadata_and_releases_backend_only_after_fenced_drain() -> Result<(), String> {
+    use core::cell::Cell;
+
+    #[derive(Debug)]
+    struct Owner<'a>(&'a Cell<u32>);
+
+    impl Drop for Owner<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    let drops = Cell::new(0);
+    let kind = RingKind::TxFirmware;
+    let memory = check(RingMemory::new(kind, 0x10000, 2048))?;
+    let backend = Backend::new(128);
+    let storage: [Slot<Owner<'_>>; 128] = core::array::from_fn(|_| Slot::empty());
+    let mut ring = check(Ring::new_after_reset(memory, storage, 0, backend))?;
+    let descriptor = TxDescriptor::single(check(Buffer::new(0x4000, 1))?);
+    check(ring.stage_tx(descriptor, Owner(&drops)))?;
+    check(ring.publish())?;
+    let mut ring = ring
+        .into_parts_after_drain()
+        .err()
+        .ok_or("released before fence")?;
+    ring.begin_drain_after_fence();
+    let mut ring = ring
+        .into_parts_after_drain()
+        .err()
+        .ok_or("released occupied storage")?;
+    drop(check(ring.drain_next())?);
+    assert_eq!(drops.get(), 1);
+    let (backend, storage) = check(ring.into_parts_after_drain())?;
+    let mut ring = check(Ring::new_after_reset(memory, storage, 0, backend))?;
+    check(ring.stage_tx(descriptor, Owner(&drops)))?;
+    check(ring.publish())?;
+    // Deliberate misuse of the owner is fail-retentive: a mapping cannot
+    // be implicitly unmapped while the device might still access it.
+    drop(ring);
+    assert_eq!(drops.get(), 1);
     Ok(())
 }

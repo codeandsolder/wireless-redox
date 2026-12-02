@@ -3,7 +3,7 @@
 # archives. All use the exact target flags and core metadata from Kbuild.
 obj-m += wireless_redox_probe.o
 wireless_redox_probe-y := probe_main.o probe_helper.o wireless_ieee80211.o \
-	wireless_mac80211.o wireless_ath12k.o wireless_cfg80211.o
+	wireless_mac80211.o wireless_ath12k.o wireless_cfg80211.o wireless_mt7925.o
 
 redox-root := $(abspath $(src)/../..)
 rustflags-remove-y += --edition=2021
@@ -15,11 +15,12 @@ redox-extern-ieee := --extern wireless_ieee80211=$(obj)/libwireless_ieee80211.rm
 redox-extern-mac := --extern wireless_mac80211=$(obj)/libwireless_mac80211.rmeta
 redox-extern-ath := --extern wireless_ath12k=$(obj)/libwireless_ath12k.rmeta
 redox-extern-cfg := --extern wireless_cfg80211=$(obj)/libwireless_cfg80211.rmeta
+redox-extern-mt := --extern wireless_mt7925=$(obj)/libwireless_mt7925.rmeta
 RUSTFLAGS_wireless_mac80211.o := $(redox-extern-ieee)
 RUSTFLAGS_wireless_ath12k.o := $(redox-extern-ieee) $(redox-extern-mac)
 RUSTFLAGS_wireless_cfg80211.o := $(redox-extern-mac)
 RUSTFLAGS_probe_main.o := $(redox-extern-ieee) $(redox-extern-mac) \
-	$(redox-extern-ath) $(redox-extern-cfg) -Ldependency=$(obj)
+	$(redox-extern-ath) $(redox-extern-cfg) $(redox-extern-mt) -Ldependency=$(obj)
 
 quiet_cmd_redox_lib = RUSTC [M] $@
       cmd_redox_lib = OBJTREE=$(abspath $(objtree)) $(RUSTC_OR_CLIPPY) $(rust_flags) \
@@ -36,8 +37,10 @@ $(obj)/wireless_ath12k.o: $(redox-root)/crates/ath12k/src/lib.rs $(obj)/wireless
 	+$(call if_changed_dep,redox_lib)
 $(obj)/wireless_cfg80211.o: $(redox-root)/crates/cfg80211/src/lib.rs $(obj)/wireless_mac80211.o FORCE
 	+$(call if_changed_dep,redox_lib)
-$(obj)/probe_main.o: $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o $(obj)/wireless_ath12k.o $(obj)/wireless_cfg80211.o
+$(obj)/wireless_mt7925.o: $(redox-root)/crates/mt7925/src/lib.rs FORCE
+	+$(call if_changed_dep,redox_lib)
+$(obj)/probe_main.o: $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o $(obj)/wireless_ath12k.o $(obj)/wireless_cfg80211.o $(obj)/wireless_mt7925.o
 
 # The normal Kbuild module clean operation should remove sidecar metadata.
 clean-files += libwireless_ieee80211.rmeta libwireless_mac80211.rmeta \
-	libwireless_ath12k.rmeta libwireless_cfg80211.rmeta
+	libwireless_ath12k.rmeta libwireless_cfg80211.rmeta libwireless_mt7925.rmeta
