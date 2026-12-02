@@ -72,10 +72,10 @@ pub struct Abi {
 }
 
 impl Abi {
-    const fn decode([a, b, c, d, e, f]: [u32; 6]) -> Self {
+    const fn decode([version0, version1, ns0, ns1, ns2, ns3]: [u32; 6]) -> Self {
         Self {
-            version: [a, b],
-            namespace: [c, d, e, f],
+            version: [version0, version1],
+            namespace: [ns0, ns1, ns2, ns3],
         }
     }
 }
@@ -488,6 +488,7 @@ impl<'a> UnifiedReady<'a> {
         let mac = tlv.value[24..30]
             .try_into()
             .map_err(|_| Error::Short(Tag::READY))?;
+        let count = usize::try_from(w[10]).map_err(|_| Error::Count(Tag::ARRAY_FIXED_STRUCT))?;
         let extra = match message
             .tlvs
             .iter()
@@ -495,16 +496,14 @@ impl<'a> UnifiedReady<'a> {
         {
             Some(tlv) => {
                 let (records, tail) = tlv.value.as_chunks::<8>();
-                if !tail.is_empty()
-                    || u32::try_from(records.len())
-                        .ok()
-                        .is_none_or(|count| count < w[10])
-                {
+                if !tail.is_empty() {
                     return Err(Error::Count(Tag::ARRAY_FIXED_STRUCT));
                 }
                 records
+                    .get(..count)
+                    .ok_or(Error::Count(Tag::ARRAY_FIXED_STRUCT))?
             }
-            None if w[10] == 0 => &[],
+            None if count == 0 => &[],
             None => return Err(Error::Missing(Tag::ARRAY_FIXED_STRUCT)),
         };
         let (all, _) = tlv.value.as_chunks::<4>();
@@ -537,8 +536,7 @@ impl<'a> UnifiedReady<'a> {
     pub fn extra_macs(self) -> impl Iterator<Item = [u8; 6]> + 'a {
         self.extra
             .iter()
-            .take(usize::try_from(self.extra_mac_count).unwrap_or(self.extra.len()))
-            .map(|&[a, b, c, d, e, f, _, _]| [a, b, c, d, e, f])
+            .map(|&[a0, a1, a2, a3, a4, a5, _, _]| [a0, a1, a2, a3, a4, a5])
     }
 }
 
