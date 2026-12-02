@@ -27,5 +27,3 @@ pub mod token;
 pub mod transport;
 pub mod tx;
 pub mod txfree;
-
-mod wire;

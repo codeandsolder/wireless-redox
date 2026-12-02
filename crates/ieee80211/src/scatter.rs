@@ -200,3 +200,108 @@ impl<'a> Iterator for Chunks<'a> {
 }
 
 impl core::iter::FusedIterator for Chunks<'_> {}
+
+/// Sequential cursor over an iterator of borrowed packet fragments.
+/// Unlike a random-access span, no slice table is required. After a failed
+/// read or skip, discard the cursor rather than resuming parsing.
+#[derive(Clone, Debug)]
+pub struct Cursor<'a, I> {
+    fragments: I,
+    current: &'a [u8],
+    offset: usize,
+}
+
+impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
+    /// Start at the first fragment, with an empty current slice.
+    #[must_use = "retain the cursor to consume the packet"]
+    pub const fn new(fragments: I) -> Self {
+        Self {
+            fragments,
+            current: &[],
+            offset: 0,
+        }
+    }
+
+    /// Number of successfully traversed bytes.
+    #[must_use = "locate fields in the original packet"]
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Read a fixed-size field, including across fragment boundaries.
+    ///
+    /// # Errors
+    /// The complete field does not fit.
+    pub fn read<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let mut bytes = [0; N];
+        if let Some((head, tail)) = self.current.split_first_chunk::<N>() {
+            self.current = tail;
+            self.offset = self.offset.checked_add(N).ok_or(Error::OutOfBounds)?;
+            return Ok(*head);
+        }
+        let mut rest = bytes.as_mut_slice();
+        while !rest.is_empty() {
+            if self.current.is_empty() {
+                self.current = self.fragments.next().ok_or(Error::OutOfBounds)?;
+                continue;
+            }
+            let n = rest.len().min(self.current.len());
+            let (src, tail) = self.current.split_at(n);
+            self.current = tail;
+            let (dst, tail) = rest.split_at_mut(n);
+            dst.copy_from_slice(src);
+            rest = tail;
+        }
+        self.offset = self.offset.checked_add(N).ok_or(Error::OutOfBounds)?;
+        Ok(bytes)
+    }
+
+    /// Read one little-endian 32-bit word.
+    ///
+    /// # Errors
+    /// The complete word does not fit.
+    pub fn word(&mut self) -> Result<u32, Error> {
+        self.read().map(u32::from_le_bytes)
+    }
+
+    /// Read a fixed array of little-endian words.
+    ///
+    /// # Errors
+    /// The complete array does not fit.
+    pub fn words<const N: usize>(&mut self) -> Result<[u32; N], Error> {
+        let mut words = [0; N];
+        for word in &mut words {
+            *word = self.word()?;
+        }
+        Ok(words)
+    }
+
+    /// Advance without copying any payload.
+    ///
+    /// # Errors
+    /// The requested extent does not fit.
+    pub fn skip(&mut self, mut count: usize) -> Result<(), Error> {
+        self.offset = self.offset.checked_add(count).ok_or(Error::OutOfBounds)?;
+        while count > 0 {
+            if self.current.is_empty() {
+                self.current = self.fragments.next().ok_or(Error::OutOfBounds)?;
+                continue;
+            }
+            let n = count.min(self.current.len());
+            self.current = &self.current[n..];
+            count -= n;
+        }
+        Ok(())
+    }
+
+    /// Count all remaining bytes, consuming the cursor.
+    ///
+    /// # Errors
+    /// The combined extent overflows.
+    pub fn remaining(mut self) -> Result<usize, Error> {
+        self.fragments
+            .try_fold(self.current.len(), |sum, fragment| {
+                sum.checked_add(fragment.len()).ok_or(Error::LengthOverflow)
+            })
+    }
+}

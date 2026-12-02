@@ -301,7 +301,7 @@ pub const fn classify(word: u32) -> PacketKind {
 /// Returns no classification if the entire prefix does not fit.
 #[must_use = "reject incomplete packet type headers"]
 pub fn classify_fragments<'a>(fragments: impl Iterator<Item = &'a [u8]>) -> Option<PacketKind> {
-    crate::wire::Cursor::new(fragments)
+    wireless_ieee80211::scatter::Cursor::new(fragments)
         .word()
         .ok()
         .map(classify)

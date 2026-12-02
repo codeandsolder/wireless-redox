@@ -204,7 +204,7 @@ impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
         if epoch != self.tx.epoch {
             return Err(EINVAL);
         }
-        let result = {
+        let result: Result = {
             let mut slot = self.tx.queue.lock();
             let queue = slot.as_mut().ok_or(ENODEV)?;
             note.releases().try_for_each(|release| {

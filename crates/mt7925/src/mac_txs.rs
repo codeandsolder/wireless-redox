@@ -6,8 +6,8 @@
 use crate::{
     mac_rx::{Error, Mode, Width},
     rx::{self, PacketKind},
-    wire::Cursor,
 };
+use wireless_ieee80211::scatter::Cursor;
 
 /// Fixed TX-status record size in bytes.
 pub const RECORD_BYTES: usize = 48;

@@ -7,10 +7,8 @@
 //! wire count counts non-sentinel MSDU IDs, not pair/header words. Unknown
 //! raw IDs remain observable; only the token owner may resolve them.
 
-use crate::{
-    rx::{self, PacketKind},
-    wire::Cursor,
-};
+use crate::rx::{self, PacketKind};
+use wireless_ieee80211::scatter::Cursor;
 
 const SENTINEL: u16 = 0x7fff;
 

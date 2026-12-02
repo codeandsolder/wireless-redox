@@ -2,10 +2,8 @@
 // Copyright (C) 2023 MediaTek Inc.
 // Wire fields: mt76_connac3_mac.h; mt7925_mac_fill_rx in mt7925/mac.c.
 //! Checked Connac3 receive metadata and payload geometry, independent of skb.
-use crate::{
-    rx::{self, PacketKind},
-    wire::Cursor,
-};
+use crate::rx::{self, PacketKind};
+use wireless_ieee80211::scatter::Cursor;
 use wireless_ieee80211::{
     channel::{Band, Channel},
     frame::FrameControl,
@@ -28,8 +26,8 @@ pub enum Error {
     Channel,
 }
 
-impl From<crate::wire::Truncated> for Error {
-    fn from(_: crate::wire::Truncated) -> Self {
+impl From<wireless_ieee80211::scatter::Error> for Error {
+    fn from(_: wireless_ieee80211::scatter::Error) -> Self {
         Self::Truncated
     }
 }
@@ -438,7 +436,7 @@ pub fn parse<'a, I: Iterator<Item = &'a [u8]> + Clone>(fragments: I) -> Result<M
         _ => Aggregate::First,
     };
     cursor.skip(usize::from(bits(two, 13, 7)) * 2)?;
-    let offset = cursor.offset;
+    let offset = cursor.offset();
     let length = cursor.clone().remaining()?;
     let ccmp_iv = pn.is_some() && matches!(cipher, 4 | 9 | 10) && two & (1 << 27) != 0;
     let payload = payload(
