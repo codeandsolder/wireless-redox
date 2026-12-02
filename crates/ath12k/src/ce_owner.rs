@@ -134,6 +134,7 @@ impl<E> From<Error> for IoError<E> {
 }
 
 /// Bounded completion work from a single acquired pointer snapshot.
+///
 /// A nonzero ready count requests another service pass; a nonzero blocked
 /// count means a receive status is visible before its destination pointer.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -798,7 +799,7 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
     /// The allocator can prepare these buffers outside the ring lock.
     /// Input slots become empty only after successful descriptor staging.
     /// On a failed write publish the successful prefix, leaving the failed
-    /// and later mappings untouched. Unfilled debt is visible in needed().
+    /// and later mappings untouched. Unfilled debt is visible in `needed()`.
     ///
     /// # Errors
     /// Rejects stale identity, previously staged entries, invalid mappings
