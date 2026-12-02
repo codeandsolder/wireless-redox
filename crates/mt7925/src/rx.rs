@@ -300,17 +300,11 @@ pub const fn classify(word: u32) -> PacketKind {
 ///
 /// Returns no classification if the entire prefix does not fit.
 #[must_use = "reject incomplete packet type headers"]
-pub fn classify_fragments<'a>(mut fragments: impl Iterator<Item = &'a [u8]>) -> Option<PacketKind> {
-    let mut prefix = [0; 4];
-    let mut tail: &mut [u8] = &mut prefix;
-    while !tail.is_empty() {
-        let bytes = fragments.next()?;
-        let count = bytes.len().min(tail.len());
-        let (target, rest) = tail.split_at_mut(count);
-        target.copy_from_slice(&bytes[..count]);
-        tail = rest;
-    }
-    Some(classify(u32::from_le_bytes(prefix)))
+pub fn classify_fragments<'a>(fragments: impl Iterator<Item = &'a [u8]>) -> Option<PacketKind> {
+    crate::wire::Cursor::new(fragments)
+        .word()
+        .ok()
+        .map(classify)
 }
 
 /// Result of a bounded refill pass, including the actual remaining deficit.

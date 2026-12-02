@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Native MAC descriptor integration and zero-copy streaming packet owners.
+
+use super::{
+    mt7925::ReceiveSink,
+    mt7925_tx::{Completions, TxService},
+    streaming::{CpuPacket, DeviceRef, Tx},
+};
+use kernel::prelude::*;
+use wireless_ieee80211::scatter::Span;
+use wireless_mt7925::{
+    descriptor::{Buffer, TX_POINTER_LEN_MAX, TX_POINTER_SEGMENTS},
+    mac_rx::{self, Metadata},
+    mac_tx::{self, Descriptor, Request},
+    mac_txs::{Reports, Status},
+    pci::RingKind,
+    rx::{self, PacketKind},
+    session::Epoch,
+    token::{self, ReserveError},
+    tx::{self, StageError},
+};
+
+/// Original CPU-owned packets and MAC accounting state. Each skb is
+/// mapped directly, not copied into a second payload allocation.
+pub(crate) struct Packet<T> {
+    pub(crate) request: Request,
+    pub(crate) fragments: [Option<CpuPacket>; TX_POINTER_SEGMENTS],
+    pub(crate) account: T,
+}
+
+#[derive(Debug)]
+pub(crate) enum PrepareError {
+    Descriptor(mac_tx::Error),
+    Mapping(Error),
+    Geometry,
+}
+
+/// All mappings for one token, plus its original MAC context. Both the
+/// TXD/TXP and payload mappings are retained through dual completion.
+pub(crate) struct Mapped<T> {
+    request: Request,
+    fragments: [Option<Tx>; TX_POINTER_SEGMENTS],
+    metadata: Tx,
+    account: T,
+}
+
+type Preparation<T> = core::result::Result<(Mapped<T>, Buffer), (PrepareError, Packet<T>)>;
+
+impl<T> Packet<T> {
+    fn descriptor(&self) -> core::result::Result<Descriptor, PrepareError> {
+        let mut slices = [&[][..]; TX_POINTER_SEGMENTS];
+        let mut pointers = 0;
+        for (index, packet) in self.fragments.iter().enumerate() {
+            if let Some(packet) = packet {
+                slices[index] = packet.bytes();
+                pointers += slices[index]
+                    .len()
+                    .div_ceil(usize::from(TX_POINTER_LEN_MAX));
+            }
+        }
+        if pointers == 0 || pointers > TX_POINTER_SEGMENTS {
+            return Err(PrepareError::Geometry);
+        }
+        let span = Span::new(&slices).map_err(|_| PrepareError::Geometry)?;
+        Descriptor::encode(span, self.request).map_err(PrepareError::Descriptor)
+    }
+
+    fn restore(&mut self, mappings: [Option<Tx>; TX_POINTER_SEGMENTS]) {
+        for (slot, mapping) in self.fragments.iter_mut().zip(mappings) {
+            if let Some(mapping) = mapping {
+                *slot = Some(mapping.into_cpu());
+            }
+        }
+    }
+
+    fn prepare(mut self, device: &DeviceRef, token: u16) -> Preparation<T> {
+        let descriptor = match self.descriptor() {
+            Ok(descriptor) => descriptor,
+            Err(error) => return Err((error, self)),
+        };
+        let mut mappings: [Option<Tx>; TX_POINTER_SEGMENTS] = core::array::from_fn(|_| None);
+        let result = (|| {
+            let placeholder = Buffer::new(0, 1).map_err(|_| PrepareError::Geometry)?;
+            let mut pointers = [placeholder; TX_POINTER_SEGMENTS];
+            let mut count = 0;
+            for (slot, mapping) in self.fragments.iter_mut().zip(&mut mappings) {
+                let Some(packet) = slot.take() else {
+                    continue;
+                };
+                let mapped = match Tx::from_cpu(device.clone(), packet) {
+                    Ok(mapped) => mapped,
+                    Err(failure) => {
+                        *slot = Some(failure.owner);
+                        return Err(PrepareError::Mapping(failure.reason));
+                    }
+                };
+                let (address, length) = mapped.extent();
+                // Retain the successful map before doing any fallible
+                // pointer geometry checks; rollback reconstructs the skb.
+                *mapping = Some(mapped);
+                let mut left = usize::from(length.get());
+                let mut offset = 0_u64;
+                while left != 0 {
+                    let bytes = left.min(usize::from(TX_POINTER_LEN_MAX));
+                    let start = address.checked_add(offset).ok_or(PrepareError::Geometry)?;
+                    let pointer = Buffer::new(start, bytes).map_err(|_| PrepareError::Geometry)?;
+                    *pointers.get_mut(count).ok_or(PrepareError::Geometry)? = pointer;
+                    count += 1;
+                    left -= bytes;
+                    offset += u64::try_from(bytes).map_err(|_| PrepareError::Geometry)?;
+                }
+            }
+            let bytes = descriptor
+                .metadata(token, &pointers[..count])
+                .map_err(PrepareError::Descriptor)?;
+            Tx::prepare_mt7925(device.clone(), &bytes, &[]).map_err(PrepareError::Mapping)
+        })();
+        match result {
+            Ok(metadata) => Ok((
+                Mapped {
+                    request: self.request,
+                    fragments: mappings,
+                    metadata: metadata.owner,
+                    account: self.account,
+                },
+                metadata.buffer,
+            )),
+            Err(error) => {
+                self.restore(mappings);
+                Err((error, self))
+            }
+        }
+    }
+}
+
+impl<T> Mapped<T> {
+    /// Recover original CPU packet owners only after terminal completion,
+    /// known-unpublished cancellation, or matching fenced retirement.
+    pub(crate) fn into_packet(self) -> Packet<T> {
+        let Self {
+            request,
+            fragments,
+            metadata,
+            account,
+        } = self;
+        drop(metadata);
+        Packet {
+            request,
+            fragments: fragments.map(|mapping| mapping.map(Tx::into_cpu)),
+            account,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum SubmitProblem {
+    Queue(tx::Error<Error>),
+    Pool(token::Error),
+    Prepare(PrepareError),
+    Descriptor(wireless_mt7925::ring::Error<Error>),
+    Geometry,
+}
+
+/// A definite failure returns the original CPU packet. If the queue
+/// reports an inconsistent ownership state, it may retain the owner for
+/// fenced drain instead; packet is then None.
+pub(crate) struct SubmitFailure<T> {
+    pub(crate) problem: SubmitProblem,
+    pub(crate) packet: Option<Packet<T>>,
+}
+
+impl<T, C: Completions<Mapped<T>>> TxService<Mapped<T>, C> {
+    /// Stage one actual skb packet. Existing staged packets may share the
+    /// next producer update. No payload mapping occurs until a token and
+    /// a descriptor are available.
+    pub(crate) fn stage_packet(
+        &self,
+        device: &DeviceRef,
+        packet: Packet<T>,
+    ) -> core::result::Result<token::Ticket, SubmitFailure<T>> {
+        let mut original = Some(packet);
+        let result = self.stage(|id| {
+            let Some(packet) = original.take() else {
+                return Err(SubmitFailure {
+                    problem: SubmitProblem::Geometry,
+                    packet: None,
+                });
+            };
+            packet
+                .prepare(device, id)
+                .map_err(|(problem, packet)| SubmitFailure {
+                    problem: SubmitProblem::Prepare(problem),
+                    packet: Some(packet),
+                })
+        });
+        match result {
+            Ok(ticket) => Ok(ticket),
+            Err(StageError::Queue(error)) => Err(SubmitFailure {
+                problem: SubmitProblem::Queue(error),
+                packet: original,
+            }),
+            Err(StageError::Prepare(ReserveError::Pool(error))) => Err(SubmitFailure {
+                problem: SubmitProblem::Pool(error),
+                packet: original,
+            }),
+            Err(StageError::Prepare(ReserveError::Prepare(error))) => Err(error),
+            Err(StageError::Metadata(owner)) => Err(SubmitFailure {
+                problem: SubmitProblem::Geometry,
+                packet: Some(owner.into_packet()),
+            }),
+            Err(StageError::Descriptor { error, owner }) => Err(SubmitFailure {
+                problem: SubmitProblem::Descriptor(error),
+                packet: Some(owner.into_packet()),
+            }),
+        }
+    }
+}
+
+/// MAC-side consumer of checked native receive metadata. It must apply
+/// the normalization plan before delivery, and match status by station
+/// and PID in the current epoch rather than treating TX-free as an ACK.
+pub(crate) trait MacRx {
+    fn data(
+        &mut self,
+        epoch: Epoch,
+        metadata: Metadata,
+        frame: &mut rx::Frame<'_, CpuPacket>,
+    ) -> Result;
+    fn status(&mut self, epoch: Epoch, status: Status) -> Result;
+    fn malformed(&mut self, epoch: Epoch, packet: PacketKind, error: mac_rx::Error);
+}
+
+/// Install in either RX worker behind the MCU/TX-free routing layers.
+pub(crate) struct MacSink<M, S> {
+    pub(crate) mac: M,
+    pub(crate) other: S,
+}
+
+impl<M: MacRx, S: ReceiveSink> ReceiveSink for MacSink<M, S> {
+    fn frame(
+        &mut self,
+        epoch: Epoch,
+        kind: RingKind,
+        packet: PacketKind,
+        frame: &mut rx::Frame<'_, CpuPacket>,
+    ) -> Result {
+        match packet {
+            PacketKind::Normal => {
+                let parsed =
+                    mac_rx::parse(frame.fragments().map(|fragment| fragment.owner.bytes()));
+                match parsed {
+                    Ok(metadata) => self.mac.data(epoch, metadata, frame),
+                    Err(error) => {
+                        self.mac.malformed(epoch, packet, error);
+                        Ok(())
+                    }
+                }
+            }
+            PacketKind::TxStatus => {
+                match Reports::parse(frame.fragments().map(|fragment| fragment.owner.bytes())) {
+                    Ok(reports) => {
+                        for status in reports {
+                            self.mac.status(epoch, status)?;
+                        }
+                    }
+                    Err(error) => self.mac.malformed(epoch, packet, error),
+                }
+                Ok(())
+            }
+            _ => self.other.frame(epoch, kind, packet, frame),
+        }
+    }
+}

@@ -199,8 +199,8 @@ impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
         if packet != PacketKind::TxFree {
             return self.other.frame(epoch, kind, packet, frame);
         }
-        let note =
-            Notification::parse(frame.fragments().map(|f| f.owner.bytes())).map_err(|_| EPROTO)?;
+        let note = Notification::parse(frame.fragments().map(|f| f.owner.bytes()))
+            .map_err(|_| Error::from_errno(-(kernel::bindings::EPROTO as i32)))?;
         if epoch != self.tx.epoch {
             return Err(EINVAL);
         }

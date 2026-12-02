@@ -7,7 +7,10 @@
 //! wire count counts non-sentinel MSDU IDs, not pair/header words. Unknown
 //! raw IDs remain observable; only the token owner may resolve them.
 
-use crate::rx::{self, PacketKind};
+use crate::{
+    rx::{self, PacketKind},
+    wire::Cursor,
+};
 
 const SENTINEL: u16 = 0x7fff;
 
@@ -120,54 +123,12 @@ fn decode(word: u32, wlan: &mut Option<u16>) -> Record {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Words<'a, I> {
-    fragments: I,
-    current: &'a [u8],
-}
-
-impl<'a, I: Iterator<Item = &'a [u8]>> Words<'a, I> {
-    const fn new(fragments: I) -> Self {
-        Self {
-            fragments,
-            current: &[],
-        }
-    }
-}
-
-impl<'a, I: Iterator<Item = &'a [u8]>> Iterator for Words<'a, I> {
-    type Item = u32;
-
-    fn next(&mut self) -> Option<u32> {
-        // Most words reside within a single DMA fragment.
-        if let Some((word, rest)) = self.current.split_first_chunk::<4>() {
-            self.current = rest;
-            return Some(u32::from_le_bytes(*word));
-        }
-        let mut word = [0; 4];
-        let mut tail = word.as_mut_slice();
-        while !tail.is_empty() {
-            if self.current.is_empty() {
-                self.current = self.fragments.next()?;
-                continue;
-            }
-            let count = self.current.len().min(tail.len());
-            let (source, rest) = self.current.split_at(count);
-            self.current = rest;
-            let (target, remaining) = tail.split_at_mut(count);
-            target.copy_from_slice(source);
-            tail = remaining;
-        }
-        Some(u32::from_le_bytes(word))
-    }
-}
-
 /// A fully validated notification. The borrowed fragment cursor is replayed
 /// without copying packet payloads or allocating a list of records.
 #[derive(Clone, Debug)]
 pub struct Notification<'a, I> {
     header: Header,
-    words: Words<'a, I>,
+    words: Cursor<'a, I>,
 }
 
 impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Notification<'a, I> {
@@ -178,9 +139,9 @@ impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Notification<'a, I> {
     /// Invalid fixed header, packet type, unsupported version, or a
     /// truncated/over-counted token prefix.
     pub fn parse(fragments: I) -> Result<Self, Error> {
-        let mut words = Words::new(fragments);
-        let first = words.next().ok_or(Error::Header)?;
-        let second = words.next().ok_or(Error::Header)?;
+        let mut words = Cursor::new(fragments);
+        let first = words.word().map_err(|_| Error::Header)?;
+        let second = words.word().map_err(|_| Error::Header)?;
         if rx::classify(first) != PacketKind::TxFree {
             return Err(Error::PacketType);
         }
@@ -197,7 +158,7 @@ impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Notification<'a, I> {
         let mut wlan = None;
         let mut validation = words.clone();
         while remaining != 0 {
-            let word = validation.next().ok_or(Error::Truncated)?;
+            let word = validation.word().map_err(|_| Error::Truncated)?;
             remaining = remaining
                 .checked_sub(decode(word, &mut wlan).count())
                 .ok_or(Error::Count)?;
@@ -221,7 +182,7 @@ impl<'a, I: Iterator<Item = &'a [u8]> + Clone> Notification<'a, I> {
             if remaining == 0 {
                 return None;
             }
-            let record = decode(words.next()?, &mut wlan);
+            let record = decode(words.word().ok()?, &mut wlan);
             remaining = remaining.checked_sub(record.count())?;
             Some(record)
         })

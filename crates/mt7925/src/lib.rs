@@ -12,6 +12,9 @@ pub mod dma;
 pub mod dma_link;
 pub mod firmware;
 pub mod inbox;
+pub mod mac_rx;
+pub mod mac_tx;
+pub mod mac_txs;
 pub mod mcu;
 pub mod mmio;
 pub mod pci;
@@ -24,3 +27,5 @@ pub mod token;
 pub mod transport;
 pub mod tx;
 pub mod txfree;
+
+mod wire;
