@@ -372,6 +372,7 @@ impl<T, S: Storage<T>> Assembler<T, S> {
         self.state = State::Idle;
         Ok(Packet {
             slots: &mut self.slots.as_mut()[..count],
+            owner: core::marker::PhantomData,
             index: 0,
             remaining: geometry.length,
             geometry,
@@ -415,18 +416,52 @@ pub struct FragmentRef<'a, T> {
 /// Owns the complete chain until all pages have been transferred or
 /// discarded. Dropping early recycles any unconsumed page owners.
 #[derive(Debug)]
-pub struct Packet<'a, T> {
-    slots: &'a mut [Option<CpuBuffer<T>>],
+pub struct Chain<T, S: Storage<T>> {
+    slots: S,
+    owner: core::marker::PhantomData<T>,
     index: usize,
     remaining: u16,
     geometry: Geometry,
 }
 
-impl<T> Packet<'_, T> {
+/// Complete packet still borrowing its ring assembler's scratch slots.
+pub type Packet<'a, T> = Chain<T, &'a mut [Option<CpuBuffer<T>>]>;
+
+impl<T, S: Storage<T>> Chain<T, S> {
+    /// Transfer the whole validated packet into independent owner storage.
+    ///
+    /// # Errors
+    /// Requires an unconsumed packet and exactly sized, empty destination
+    /// slots. Rejected transfers recycle the input owners normally.
+    pub fn detach<D: Storage<T>>(mut self, mut storage: D) -> Result<Chain<T, D>, Error> {
+        if self.index != 0 {
+            return Err(Error::NotReady);
+        }
+        if storage.as_ref().len() != self.slots.as_ref().len()
+            || self.slots.as_ref().iter().any(Option::is_none)
+        {
+            return Err(Error::InvalidStorage);
+        }
+        if storage.as_ref().iter().any(Option::is_some) {
+            return Err(Error::OccupiedStorage);
+        }
+        for (destination, source) in storage.as_mut().iter_mut().zip(self.slots.as_mut()) {
+            *destination = source.take();
+        }
+        Ok(Chain {
+            slots: storage,
+            owner: core::marker::PhantomData,
+            index: 0,
+            remaining: self.remaining,
+            geometry: self.geometry,
+        })
+    }
+
     /// Reinjected packets require their original fragment replay ticket.
     #[must_use = "select the full fragment replay admission path"]
     pub fn reinjected(&self) -> bool {
         self.slots
+            .as_ref()
             .iter()
             .flatten()
             .any(|buffer| matches!(buffer.mapping(), Mapping::Reinjected(_)))
@@ -453,7 +488,7 @@ impl<T> Packet<'_, T> {
     }
 }
 
-impl<T> Packet<'_, T> {
+impl<T, S: Storage<T>> Chain<T, S> {
     /// Identify the original backing owner of a decoded payload chunk.
     ///
     /// # Errors
@@ -472,7 +507,7 @@ impl<T> Packet<'_, T> {
         }
         let mut remaining = self.geometry.length;
         let mut found = None;
-        for (index, slot) in self.slots.iter().enumerate() {
+        for (index, slot) in self.slots.as_ref().iter().enumerate() {
             let owner = slot.as_ref().ok_or(Error::InvalidStorage)?.owner();
             let (offset, capacity) = self.geometry.span(index);
             let length = remaining.min(capacity);
@@ -522,10 +557,14 @@ impl<T> Packet<'_, T> {
             return Err(Error::NotReady);
         }
         let slices = slices
-            .get_mut(..self.slots.len())
+            .get_mut(..self.slots.as_ref().len())
             .ok_or(Error::InvalidStorage)?;
         let mut remaining = self.geometry.length;
-        for (index, (destination, slot)) in slices.iter_mut().zip(self.slots.iter()).enumerate() {
+        for (index, (destination, slot)) in slices
+            .iter_mut()
+            .zip(self.slots.as_ref().iter())
+            .enumerate()
+        {
             let buffer = slot.as_ref().ok_or(Error::InvalidStorage)?;
             let (offset, capacity) = self.geometry.span(index);
             let length = remaining.min(capacity);
@@ -552,11 +591,11 @@ impl Geometry {
     }
 }
 
-impl<T> Iterator for Packet<'_, T> {
+impl<T, S: Storage<T>> Iterator for Chain<T, S> {
     type Item = Fragment<T>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let buffer = self.slots.get_mut(self.index)?.take()?;
+        let buffer = self.slots.as_mut().get_mut(self.index)?.take()?;
         let (offset, capacity) = self.geometry.span(self.index);
         let length = self.remaining.min(capacity);
         self.remaining -= length;
@@ -569,14 +608,14 @@ impl<T> Iterator for Packet<'_, T> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let count = self.slots.len() - self.index;
+        let count = self.slots.as_ref().len() - self.index;
         (count, Some(count))
     }
 }
-impl<T> ExactSizeIterator for Packet<'_, T> {}
-impl<T> Drop for Packet<'_, T> {
+impl<T, S: Storage<T>> ExactSizeIterator for Chain<T, S> {}
+impl<T, S: Storage<T>> Drop for Chain<T, S> {
     fn drop(&mut self) {
-        for slot in &mut self.slots[self.index..] {
+        for slot in &mut self.slots.as_mut()[self.index..] {
             *slot = None;
         }
     }

@@ -325,3 +325,41 @@ fn invalid_window_geometry() {
         Some(ConfigurationError::InvalidTimeout)
     );
 }
+
+#[test]
+fn complete_receive_needs_no_split_owner_and_replaces_stale_partial()
+-> Result<(), ConfigurationError> {
+    let mut rx = ReorderBuffer::new(
+        (0..8).map(|_| Slot::<u32>::empty()).collect::<Vec<_>>(),
+        Start::Negotiated(seq(100)),
+        100,
+    )?;
+    let mut events = Vec::new();
+    rx.receive_complete(seq(101), 7, 0, |event| events.push(event));
+    assert_eq!(events, []);
+    rx.receive_complete(seq(100), 6, 1, |event| events.push(event));
+    assert_eq!(
+        events,
+        [
+            Event::Deliver {
+                sequence: seq(100),
+                packet: 6,
+                path: Delivery::Deferred
+            },
+            Event::Deliver {
+                sequence: seq(101),
+                packet: 7,
+                path: Delivery::Deferred
+            }
+        ]
+    );
+    let mut split = window(8, Start::Negotiated(seq(100)))?;
+    assert_eq!(input(&mut split, 102, 1, true, 0), []);
+    let mut events = Vec::new();
+    split.receive_complete(seq(102), Packet(vec![2]), 1, |event| events.push(event));
+    assert_eq!(events, [discarded(102, &[1], Discard::Incomplete)]);
+    assert_eq!(split.buffered(), 1);
+    split.bar(seq(103), |event| events.push(event));
+    assert_eq!(events[1], delivered(102, &[2], Delivery::Deferred));
+    Ok(())
+}

@@ -311,6 +311,79 @@ fn split_mpdu_commits_once_across_mlo_and_rejects_stale_epoch() -> TestResult {
         Ok(())
     })
 }
+#[test]
+fn hardware_split_assembly_is_bounded_and_transactional() -> TestResult {
+    use core::num::{NonZeroU16, NonZeroU32};
+    use rx_admission::{Assembly, AssemblyError, AssemblyLimits, AssemblyProgress};
+    with_registry(|registry, scope, _| {
+        let mut keys = Keys::new(scope, false);
+        install(&mut keys, Algorithm::Gcmp256)?;
+        let tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let bytes = ethernet(0, 0x0800);
+        let len = check(u16::try_from(bytes.len()))?;
+        let make = |pn, position| -> Result<Part<'_>, String> {
+            part(
+                registry,
+                &tables,
+                0,
+                descriptor(0, 10, true, 2, bytes.len(), pn, position)?,
+                Span::linear(&bytes),
+            )
+        };
+        let a = make(5, (true, false))?;
+        let b = make(5, (false, true))?;
+        let wrong = make(6, (false, true))?;
+        let middle = make(5, (false, false))?;
+        let mut assembly = Assembly::new(AssemblyLimits {
+            parts: NonZeroU16::new(2).ok_or("parts")?,
+            bytes: NonZeroU32::new(u32::from(len) * 2).ok_or("bytes")?,
+        });
+        assert_eq!(
+            assembly.push(b.binding, b.metadata, len),
+            Err(AssemblyError::Boundary)
+        );
+        assert_eq!(
+            assembly.push(a.binding, a.metadata, len - 1),
+            Err(AssemblyError::Length)
+        );
+        assert_eq!(
+            assembly.push(a.binding, a.metadata, len),
+            Ok(AssemblyProgress::Pending)
+        );
+        assert_eq!(
+            assembly.push(wrong.binding, wrong.metadata, len),
+            Err(AssemblyError::Binding)
+        );
+        assert_eq!(assembly.parts(), 1);
+        assert_eq!(
+            assembly.push(b.binding, b.metadata, len),
+            Ok(AssemblyProgress::Ready)
+        );
+        assert_eq!(
+            assembly.push(b.binding, b.metadata, len),
+            Err(AssemblyError::Complete)
+        );
+        assembly.clear();
+        assert_eq!(
+            assembly.push(a.binding, a.metadata, len),
+            Ok(AssemblyProgress::Pending)
+        );
+        assert_eq!(
+            assembly.push(middle.binding, middle.metadata, len),
+            Ok(AssemblyProgress::Pending)
+        );
+        assert_eq!(
+            assembly.push(b.binding, b.metadata, len),
+            Err(AssemblyError::Limit)
+        );
+        assert_eq!(assembly.parts(), 2);
+        Ok(())
+    })
+}
+
 fn verify_cross_link_replay(
     registry: &Registry<'_>,
     tables: &mut KeyTables<'_, [u8; 32]>,

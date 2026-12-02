@@ -221,7 +221,7 @@ fn three_pages_form_one_zero_copy_packet_and_three_refills() -> Result<(), Strin
             assert_eq!(budget.refill()[1], 3);
             assert!(drops.borrow().is_empty());
             let layout = check(Layout::new(128))?;
-            let mut packet = check(assembler.finish(layout, end(4000), group))?;
+            let packet = check(assembler.finish(layout, end(4000), group))?;
             assert_eq!(packet.origin().device, 1);
             assert_eq!(packet.origin().link, Some(5));
             assert_eq!(packet.length(), 4000);
@@ -253,6 +253,11 @@ fn three_pages_form_one_zero_copy_packet_and_three_refills() -> Result<(), Strin
                     Err(Error::InvalidLength)
                 ));
             }
+            let mut packet = check(packet.detach(scratch(3)))?;
+            // Ring scratch is immediately reusable while all deferred page
+            // owners remain live in the independent packet chain.
+            assert!(assembler.ends().is_none());
+            assert!(drops.borrow().is_empty());
             let mut fragments = Vec::new();
             for fragment in &mut packet {
                 fragments.push((fragment.buffer.owner().id, fragment.offset, fragment.length));

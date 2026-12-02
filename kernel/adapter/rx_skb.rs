@@ -11,8 +11,19 @@ use kernel::{
     bindings::{net_device, sk_buff},
     prelude::*,
 };
-use wireless_ath12k::rx_msdu::Packet;
-use wireless_ieee80211::msdu::Ethernet;
+use wireless_ath12k::{
+    peer::Registry,
+    rx_admission::{
+        self, Admitted, Assembly, AssemblyError, AssemblyLimits, AssemblyProgress, Binding,
+        KeyTables, MichaelVerifier, Part, Policy, Route,
+    },
+    rx_compact::Metadata,
+    rx_msdu::{Chain, Packet, Storage},
+    rx_owner::CpuBuffer,
+    rx_wire::MetadataVersion,
+};
+use wireless_ieee80211::{msdu::Ethernet, sequence::Sequence};
+use wireless_mac80211::rx_data::{AggregateFormat, DeliveryFrame};
 
 use super::{packets::RxPacket, tx_skb::Skb};
 
@@ -53,93 +64,384 @@ impl Frame {
 /// Private receive staging. A caller may choose multiple Ethernet frames
 /// from the original fully admitted packet, including A-MSDU subframes.
 /// Frames cannot escape this object before all receive borrows end.
-pub struct Stage<'a, 'packet> {
-    packet: &'a Packet<'packet, RxPacket>,
+pub struct Stage<'a, S: Storage<RxPacket>> {
+    packet: &'a Chain<RxPacket, S>,
     frames: KVec<Frame>,
+    failed: bool,
 }
 
-impl Stage<'_, '_> {
+impl<S: Storage<RxPacket>> Stage<'_, S> {
     /// Stage an Ethernet result from the native admission/delivery path.
     /// The caller must pass the qualified checksum result for this frame.
     pub fn ethernet(&mut self, frame: Ethernet<'_>, checksum_verified: bool) -> Result {
-        let payload = frame.payload;
-        let mut page_backed = true;
-        // Validate provenance even for the short copied linear prefix.
-        // Reassembled skb storage has no page-pool reference to attach.
-        for chunk in payload.chunks() {
-            let fragment = self
-                .packet
-                .locate(chunk, RxPacket::bytes)
-                .map_err(|_| EINVAL)?;
-            page_backed &= matches!(fragment.owner, RxPacket::Page(_));
+        if self.failed {
+            return Err(EINVAL);
         }
-        let linear = if page_backed {
-            payload.len().min(LINEAR_PAYLOAD)
-        } else {
-            payload.len()
-        };
-        let header = frame.header.to_wire();
-        let bytes = u32::try_from(header.len().checked_add(linear).ok_or(EOVERFLOW)?)
-            .map_err(|_| EOVERFLOW)?;
-        // SAFETY: fresh private, aligned skb or NULL, no publication.
-        let raw = NonNull::new(unsafe { wireless_redox_rx_skb_alloc(bytes) }).ok_or(ENOMEM)?;
-        // SAFETY: this fresh skb has unique metadata and no other owner.
-        let skb = unsafe { Skb::from_raw(raw.as_ptr()) }?;
-        Self::append(raw, &header)?;
-        for chunk in payload.range(0, linear).map_err(|_| EINVAL)?.chunks() {
-            Self::append(raw, chunk)?;
-        }
-        for chunk in payload.suffix(linear).map_err(|_| EINVAL)?.chunks() {
-            let fragment = self
-                .packet
-                .locate(chunk, RxPacket::bytes)
-                .map_err(|_| EINVAL)?;
-            let RxPacket::Page(page) = fragment.owner else {
-                return Err(EINVAL);
-            };
-            // SAFETY: the skb remains private until prepare returns; the
-            // validated fragment belongs to this synchronized page owner.
-            unsafe { page.attach(raw, fragment.offset, fragment.length) }?;
-        }
-        // Allocation failure drops the whole private skb and its refs.
-        self.frames.push(
-            Frame {
-                skb,
-                checksum_verified,
-            },
-            GFP_ATOMIC,
-        )?;
-        Ok(())
+        let result = build_frame(self.packet, frame, checksum_verified)
+            .and_then(|frame| self.frames.push(frame, GFP_ATOMIC).map_err(Into::into));
+        self.failed = result.is_err();
+        result
     }
+}
 
-    fn append(raw: NonNull<sk_buff>, chunk: &[u8]) -> Result {
-        let bytes = u32::try_from(chunk.len()).map_err(|_| EOVERFLOW)?;
-        // SAFETY: private skb with checked capacity in C; borrowed chunk
-        // remains initialized and live for the duration of the copy.
-        kernel::error::to_result(unsafe {
-            wireless_redox_rx_skb_append(raw.as_ptr(), chunk.as_ptr(), bytes)
-        })
+fn build_frame<S: Storage<RxPacket>>(
+    packet: &Chain<RxPacket, S>,
+    frame: Ethernet<'_>,
+    checksum_verified: bool,
+) -> Result<Frame> {
+    let payload = frame.payload;
+    let mut page_backed = true;
+    // Validate provenance even for the short copied linear prefix.
+    // Reassembled skb storage has no page-pool reference to attach.
+    for chunk in payload.chunks() {
+        let fragment = packet.locate(chunk, RxPacket::bytes).map_err(|_| EINVAL)?;
+        page_backed &= matches!(fragment.owner, RxPacket::Page(_));
     }
+    let linear = if page_backed {
+        payload.len().min(LINEAR_PAYLOAD)
+    } else {
+        payload.len()
+    };
+    let header = frame.header.to_wire();
+    let bytes =
+        u32::try_from(header.len().checked_add(linear).ok_or(EOVERFLOW)?).map_err(|_| EOVERFLOW)?;
+    // SAFETY: fresh private, aligned skb or NULL, no publication.
+    let raw = NonNull::new(unsafe { wireless_redox_rx_skb_alloc(bytes) }).ok_or(ENOMEM)?;
+    // SAFETY: this fresh skb has unique metadata and no other owner.
+    let skb = unsafe { Skb::from_raw(raw.as_ptr()) }?;
+    append(raw, &header)?;
+    for chunk in payload.range(0, linear).map_err(|_| EINVAL)?.chunks() {
+        append(raw, chunk)?;
+    }
+    for chunk in payload.suffix(linear).map_err(|_| EINVAL)?.chunks() {
+        let fragment = packet.locate(chunk, RxPacket::bytes).map_err(|_| EINVAL)?;
+        let RxPacket::Page(page) = fragment.owner else {
+            return Err(EINVAL);
+        };
+        // SAFETY: the skb remains private until prepare returns; the
+        // validated fragment belongs to this synchronized page owner.
+        unsafe { page.attach(raw, fragment.offset, fragment.length) }?;
+    }
+    Ok(Frame {
+        skb,
+        checksum_verified,
+    })
+}
+
+fn append(raw: NonNull<sk_buff>, chunk: &[u8]) -> Result {
+    let bytes = u32::try_from(chunk.len()).map_err(|_| EOVERFLOW)?;
+    // SAFETY: private skb with checked capacity in C; borrowed chunk
+    // remains initialized and live for the duration of the copy.
+    kernel::error::to_result(unsafe {
+        wireless_redox_rx_skb_append(raw.as_ptr(), chunk.as_ptr(), bytes)
+    })
 }
 
 /// Consume the original packet only after its complete delivery batch has
 /// been staged. The admission callback must finish replay/authentication
 /// and resolve all Ethernet subframes before returning success. A failure
 /// drops every staged skb; no partially delivered aggregate escapes.
-pub fn prepare<'packet>(
-    packet: Packet<'packet, RxPacket>,
-    admit: impl for<'a> FnOnce(&'a Packet<'packet, RxPacket>, &mut Stage<'a, 'packet>) -> Result,
+pub fn prepare<S: Storage<RxPacket>>(
+    packet: Chain<RxPacket, S>,
+    admit: impl for<'a> FnOnce(&'a Chain<RxPacket, S>, &mut Stage<'a, S>) -> Result,
 ) -> Result<KVec<Frame>> {
     let frames = {
         let mut stage = Stage {
             packet: &packet,
             frames: KVec::new(),
+            failed: false,
         };
         admit(&packet, &mut stage)?;
+        if stage.failed {
+            return Err(EINVAL);
+        }
         stage.frames
     };
     // All Rust borrows are over before Linux can mutate or clone the skbs.
     // Referenced pages now survive via the skb's page-pool refs alone.
     drop(packet);
+    Ok(frames)
+}
+
+/// Deferred native RX packet storage, independent of the destination ring.
+struct CpuSlots(KVec<Option<CpuBuffer<RxPacket>>>);
+
+impl AsRef<[Option<CpuBuffer<RxPacket>>]> for CpuSlots {
+    fn as_ref(&self) -> &[Option<CpuBuffer<RxPacket>>] {
+        &self.0
+    }
+}
+
+impl AsMut<[Option<CpuBuffer<RxPacket>>]> for CpuSlots {
+    fn as_mut(&mut self) -> &mut [Option<CpuBuffer<RxPacket>>] {
+        &mut self.0
+    }
+}
+
+/// Live station/link/key identity captured before buffering or reorder.
+/// The owned chain can move between receive workers without copying bytes.
+pub struct Queued {
+    packet: Chain<RxPacket, CpuSlots>,
+    metadata: Metadata,
+    binding: Binding,
+}
+
+#[derive(Debug)]
+pub enum DeliveryError {
+    Kernel(Error),
+    Admission(rx_admission::Error),
+    Assembly(AssemblyError),
+    Mesh,
+}
+
+impl From<Error> for DeliveryError {
+    fn from(error: Error) -> Self {
+        Self::Kernel(error)
+    }
+}
+
+impl From<rx_admission::Error> for DeliveryError {
+    fn from(error: rx_admission::Error) -> Self {
+        Self::Admission(error)
+    }
+}
+
+impl Queued {
+    /// Capture the current security identity, then release the ring's
+    /// scratch slots while retaining every synchronized payload owner.
+    pub fn capture<K>(
+        packet: Packet<'_, RxPacket>,
+        metadata: Metadata,
+        version: MetadataVersion,
+        registry: &Registry<'_>,
+        tables: &KeyTables<'_, K>,
+    ) -> core::result::Result<Self, DeliveryError> {
+        let route = Route::from_packet(&packet, version)?;
+        let binding = rx_admission::capture(registry, route, metadata, tables)?;
+        let mut storage = KVec::with_capacity(packet.len(), GFP_ATOMIC).map_err(|_| ENOMEM)?;
+        for _ in 0..packet.len() {
+            storage.push(None, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+        }
+        let packet = packet.detach(CpuSlots(storage)).map_err(|_| EINVAL)?;
+        Ok(Self {
+            packet,
+            metadata,
+            binding,
+        })
+    }
+
+    pub const fn binding(&self) -> Binding {
+        self.binding
+    }
+
+    pub const fn metadata(&self) -> Metadata {
+        self.metadata
+    }
+
+    pub const fn length(&self) -> u16 {
+        self.packet.length()
+    }
+
+    pub fn part<'a>(&'a self, slices: &'a mut [&'a [u8]]) -> Result<Part<'a>> {
+        let bytes = self
+            .packet
+            .borrow(RxPacket::bytes, slices)
+            .map_err(|_| EINVAL)?;
+        Ok(Part {
+            binding: self.binding,
+            metadata: self.metadata,
+            bytes,
+        })
+    }
+}
+
+/// One complete MPDU with its original arrival-time peer/key evidence.
+/// Its owner is accepted directly by the complete-packet BA receive API;
+/// no partial hardware MSDU can enter that reorder window.
+pub struct Complete {
+    packets: KVec<Queued>,
+    binding: Binding,
+    sequence: Sequence,
+}
+
+impl Complete {
+    pub const fn binding(&self) -> Binding {
+        self.binding
+    }
+    pub const fn sequence(&self) -> Sequence {
+        self.sequence
+    }
+    pub fn parts(&self) -> &[Queued] {
+        &self.packets
+    }
+}
+
+pub struct Collected {
+    /// A new first MSDU resynchronizes an incomplete old aggregate.
+    pub discarded: u16,
+    pub complete: Option<Complete>,
+}
+
+/// One collector per hardware receive domain. Boundaries, peer/key epochs,
+/// lengths and negotiated storage limits are checked before buffering.
+/// Allocation or validation failure drops the whole incomplete aggregate.
+pub struct Collector {
+    assembly: Assembly,
+    packets: KVec<Queued>,
+}
+
+impl Collector {
+    pub const fn new(limits: AssemblyLimits) -> Self {
+        Self {
+            assembly: Assembly::new(limits),
+            packets: KVec::new(),
+        }
+    }
+
+    /// Expire or flush this domain before changing its station/key owner.
+    pub fn clear(&mut self) -> u16 {
+        let count = self.assembly.parts();
+        self.packets.clear();
+        self.assembly.clear();
+        count
+    }
+
+    pub fn push(&mut self, packet: Queued) -> core::result::Result<Collected, DeliveryError> {
+        let discarded = if packet.metadata.msdu.first() {
+            self.clear()
+        } else {
+            0
+        };
+        let progress = match self
+            .assembly
+            .push(packet.binding, packet.metadata, packet.length())
+        {
+            Ok(progress) => progress,
+            Err(error) => {
+                self.clear();
+                return Err(DeliveryError::Assembly(error));
+            }
+        };
+        if self.packets.push(packet, GFP_ATOMIC).is_err() {
+            self.clear();
+            return Err(ENOMEM.into());
+        }
+        let complete = match progress {
+            AssemblyProgress::Pending => None,
+            AssemblyProgress::Ready => {
+                let packets = core::mem::replace(&mut self.packets, KVec::new());
+                self.assembly.clear();
+                let first = packets.first().ok_or(EINVAL)?;
+                let binding = first.binding;
+                let sequence = Sequence::new(first.metadata.mpdu.sequence());
+                Some(Complete {
+                    packets,
+                    binding,
+                    sequence,
+                })
+            }
+        };
+        Ok(Collected {
+            discarded,
+            complete,
+        })
+    }
+}
+
+// Maximum number of windows for a 14-bit MSDU with 128-byte compact
+// metadata and up to three bytes of first-window padding.
+const WINDOW_PAYLOAD: usize =
+    wireless_ath12k::rx_wire::RX_DMA_BYTES as usize - wireless_ath12k::rx_compact::DESCRIPTOR_BYTES;
+pub const WINDOWS: usize = 1 + (0x3fffusize - (WINDOW_PAYLOAD - 3)).div_ceil(WINDOW_PAYLOAD);
+
+pub struct Batch {
+    pub binding: Binding,
+    pub admitted: Admitted,
+    pub frames: KVec<Frame>,
+}
+
+/// Admit exactly one complete MPDU after any required software reorder.
+/// Preserve its captured security identity, revalidate current station/key
+/// incarnations, and commit replay exactly once for hardware-split MSDUs.
+/// No skb escapes until all native packet owners have been released.
+/// Mesh and reinjected fragment traffic use their own admission routes.
+pub fn prepare_mpdu<K: AsRef<[u8]>>(
+    complete: Complete,
+    registry: &Registry<'_>,
+    tables: &mut KeyTables<'_, K>,
+    policy: Policy,
+    michael: &mut impl MichaelVerifier<K>,
+    format: AggregateFormat,
+) -> core::result::Result<Batch, DeliveryError> {
+    let Complete {
+        packets, binding, ..
+    } = complete;
+    let (admitted, frames) = if let [packet] = &packets[..] {
+        // Ordinary single-MSDU traffic does not allocate admission scratch.
+        let mut slices = [&[][..]; WINDOWS];
+        let parts = [packet.part(&mut slices)?];
+        let mut output = [None];
+        let admitted = rx_admission::admit(registry, &parts, tables, policy, michael, &mut output)?;
+        (
+            admitted,
+            stage_received(&packets, output.into_iter(), format)?,
+        )
+    } else {
+        let count = packets.len();
+        let mut slices = KVec::with_capacity(count, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+        let mut parts = KVec::with_capacity(count, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+        let mut output = KVec::with_capacity(count, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+        for _ in 0..count {
+            slices
+                .push([&[][..]; WINDOWS], GFP_ATOMIC)
+                .map_err(|_| ENOMEM)?;
+            output.push(None, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+        }
+        for (packet, storage) in packets.iter().zip(slices.iter_mut()) {
+            parts
+                .push(packet.part(storage)?, GFP_ATOMIC)
+                .map_err(|_| ENOMEM)?;
+        }
+        let admitted = rx_admission::admit(registry, &parts, tables, policy, michael, &mut output)?;
+        (
+            admitted,
+            stage_received(&packets, output.into_iter(), format)?,
+        )
+    };
+    drop(packets);
+    Ok(Batch {
+        binding,
+        admitted,
+        frames,
+    })
+}
+
+fn stage_received<'a>(
+    packets: &[Queued],
+    output: impl Iterator<Item = Option<wireless_ath12k::rx_decap::Received<'a>>>,
+    format: AggregateFormat,
+) -> core::result::Result<KVec<Frame>, DeliveryError> {
+    let mut frames = KVec::new();
+    for (packet, received) in packets.iter().zip(output) {
+        let Some(received) = received else {
+            continue;
+        };
+        let checksum = received.checksum_verified;
+        let deliveries = received
+            .deliveries(format)
+            .map_err(rx_admission::Error::Normalize)?;
+        for delivery in deliveries {
+            let delivery = delivery.map_err(|error| {
+                rx_admission::Error::Normalize(wireless_ath12k::rx_decap::Error::Mac(error))
+            })?;
+            match delivery {
+                DeliveryFrame::Ethernet(frame) => {
+                    let frame = build_frame(&packet.packet, frame, checksum)?;
+                    frames.push(frame, GFP_ATOMIC).map_err(|_| ENOMEM)?;
+                }
+                DeliveryFrame::Mesh(_) => return Err(DeliveryError::Mesh),
+            }
+        }
+    }
     Ok(frames)
 }
