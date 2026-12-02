@@ -98,7 +98,7 @@ fn scratch<'a>(count: usize) -> Result<KVVec<&'a [u8]>> {
 #[derive(Debug)]
 pub(crate) enum ReceiveError {
     Kernel(Error),
-    Normalize(rx_normalize::Error),
+    Normalize(mac_rx::Error),
     Admission(rx_admission::Error),
     Assembly(rx_admission::AssemblyError),
 }
@@ -108,8 +108,13 @@ impl From<Error> for ReceiveError {
         Self::Kernel(error)
     }
 }
-impl From<rx_normalize::Error> for ReceiveError {
-    fn from(error: rx_normalize::Error) -> Self {
+impl From<kernel::alloc::AllocError> for ReceiveError {
+    fn from(error: kernel::alloc::AllocError) -> Self {
+        Self::Kernel(error.into())
+    }
+}
+impl From<mac_rx::Error> for ReceiveError {
+    fn from(error: mac_rx::Error) -> Self {
         Self::Normalize(error)
     }
 }
@@ -704,7 +709,7 @@ impl Stage for EthernetStage {
         exclusive: bool,
     ) -> Result {
         let DeliveryFrame::Ethernet(frame) = frame else {
-            return Err(EOPNOTSUPP);
+            return Err(Error::from_errno(-(kernel::bindings::EOPNOTSUPP as i32)));
         };
         if self.linear.is_some() {
             return Err(EINVAL);

@@ -45,7 +45,7 @@ const LINK: Link = Link {
         incarnation: NonZeroU64::MIN,
     },
     peer: NonZeroU64::MIN,
-    link_id: 0,
+    id: 0,
     addresses: Context {
         local: LOCAL,
         peer: PEER,
@@ -325,7 +325,7 @@ fn station_wide_reorder_precedes_replay_and_rejects_stale_link_and_key() -> Resu
     // and the Block Ack window. Use the same on-wire addresses for this fixture.
     let mut second = LINK;
     second.station.incarnation = NonZeroU64::new(2).ok_or("link incarnation")?;
-    second.link_id = 1;
+    second.id = 1;
     let b = b.part(second, POLICY, &tables)?;
     assert_eq!(a.binding.block_ack_domain(), b.binding.block_ack_domain());
     assert_eq!(floor(&tables, identity)?, Some(pn(0)?));

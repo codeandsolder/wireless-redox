@@ -36,7 +36,7 @@ pub struct Link {
     /// Host MAC station incarnation shared by its links.
     pub peer: NonZeroU64,
     /// Negotiated link identifier within the station.
-    pub link_id: u8,
+    pub id: u8,
     /// Current link addresses.
     pub addresses: Context,
 }
@@ -847,7 +847,7 @@ impl Binding {
         Ok(rx_fragments::Fragment::parse_plaintext(
             rx_fragments::Domain {
                 peer: self.link.peer,
-                link: self.link.link_id,
+                link: self.link.id,
             },
             frame,
             protection,
