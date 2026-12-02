@@ -3,13 +3,14 @@ use core::num::NonZeroU64;
 use wireless_ath12k::{
     htt::{MloPeerMap, PeerMap},
     peer::{
-        Error, Generations, LinkSlot, LinkSpec, MLD_BIT, MLD_COUNT, Mode, Phase, Registry,
-        StationSlot, Unmap,
+        Error, Generations, LinkId, LinkSlot, LinkSpec, MLD_BIT, MLD_COUNT, MldReceipt, Mode,
+        Phase, Receipt, Registry, StationSlot, Ticket, Unmap, WireEvent,
     },
     rx_route::Origin,
     rx_wire::{LinkMetadata, PeerMetadata},
     transport::{BootIdentity, Radio, VifTarget},
-    wmi_peer::{Address, Kind},
+    wmi_assoc::{Association, LinkFlags, MAX_BYTES, Mlo},
+    wmi_peer::{Address, Event, Kind},
 };
 
 const BOOT: BootIdentity = BootIdentity {
@@ -32,6 +33,7 @@ const fn spec(device: u8, address: [u8; 6]) -> LinkSpec {
         pdev: 0,
         hardware_link: device,
         logical_link: device,
+        ieee_link: device,
         vif: VifTarget {
             radio: Radio {
                 boot: boot(device),
@@ -80,6 +82,45 @@ fn with_registry(test: impl FnOnce(&mut Registry<'_>) -> Result<(), Error>) -> R
     test(&mut table)
 }
 
+fn assoc_params(association: bool, ieee_link: u32) -> Association<'static> {
+    Association {
+        nss: 1,
+        new_assoc: true,
+        mlo: Some(Mlo {
+            address: M,
+            flags: LinkFlags {
+                association,
+                ..LinkFlags::default()
+            },
+            peer_id: None,
+            ieee_link,
+            eml_cap: 0,
+            partners: &[],
+        }),
+        ..Association::default()
+    }
+}
+fn confirm(table: &mut Registry<'_>, spec: LinkSpec) -> Result<Receipt, Error> {
+    table.receive(
+        spec.vif.radio.boot,
+        WireEvent::Wmi(Event::Associated(Address {
+            vdev: spec.vif.vdev,
+            peer: spec.address,
+        })),
+    )
+}
+fn publish_assoc(
+    table: &mut Registry<'_>,
+    link: LinkId,
+    parameters: &Association<'_>,
+) -> Result<Ticket, Error> {
+    let ticket = table
+        .prepare_associate(link, parameters, &mut [0; MAX_BYTES])?
+        .ticket();
+    table.publication(ticket)?.commit();
+    Ok(ticket)
+}
+
 #[test]
 fn firmware_mld_and_device_local_namespaces() -> Result<(), Error> {
     with_registry(|table| {
@@ -87,26 +128,34 @@ fn firmware_mld_and_device_local_namespaces() -> Result<(), Error> {
         let a = spec(0, A);
         let b = spec(5, B);
         let l0 = table.create_link(sta, a)?;
-        let cmd = table.prepare_create(l0, Kind::Default)?;
+        let cmd = table.prepare_create(l0, Kind::Default, &mut [0; 36])?;
         table.publication(cmd.ticket())?.commit();
         let l1 = table.create_link(sta, b)?;
-        let cmd = table.prepare_create(l1, Kind::Default)?;
+        let cmd = table.prepare_create(l1, Kind::Default, &mut [0; 36])?;
         table.publication(cmd.ticket())?.commit();
         assert_eq!(table.map_link(0, boot(0), map(a, 42)), Ok(l0));
         assert_eq!(table.activate(l0), Err(Error::MissingMap));
         assert_eq!(table.resolve(origin(a), 42), Err(Error::WrongPhase));
         assert_eq!(table.map_link(5, boot(5), map(b, 42)), Ok(l1));
+        let mld_map = MloPeerMap {
+            firmware_id: 17,
+            address: M,
+        };
         assert_eq!(
-            table.map_mld(
-                0,
-                boot(0),
-                MloPeerMap {
-                    firmware_id: 17,
-                    address: M
-                }
-            ),
-            Ok(sta)
+            table.map_mld(0, boot(0), mld_map),
+            Err(Error::WrongOperation)
         );
+        let ticket = publish_assoc(table, l0, &assoc_params(true, 0))?;
+        assert_eq!(confirm(table, a), Ok(Receipt::AssociationPending(ticket)));
+        assert_eq!(
+            table.map_mld(0, boot(0), mld_map),
+            Ok(MldReceipt {
+                station: sta,
+                association: Some(ticket)
+            })
+        );
+        let ticket = publish_assoc(table, l1, &assoc_params(false, 5))?;
+        assert_eq!(confirm(table, b), Ok(Receipt::Associated(ticket)));
         table.activate(l0)?;
         table.activate(l1)?;
         assert_eq!(table.map_link(0, boot(0), map(a, 42)), Ok(l0));
@@ -168,10 +217,10 @@ fn map_conflicts_and_retirement_before_id_reuse() -> Result<(), Error> {
         let a = spec(0, A);
         let b = spec(0, B);
         let l0 = table.create_link(s0, a)?;
-        let cmd = table.prepare_create(l0, Kind::Default)?;
+        let cmd = table.prepare_create(l0, Kind::Default, &mut [0; 36])?;
         table.publication(cmd.ticket())?.commit();
         let l1 = table.create_link(s1, b)?;
-        let cmd = table.prepare_create(l1, Kind::Default)?;
+        let cmd = table.prepare_create(l1, Kind::Default, &mut [0; 36])?;
         table.publication(cmd.ticket())?.commit();
         assert_eq!(
             table.map_link(0, boot(0), map(a, 1024)),
@@ -189,7 +238,7 @@ fn map_conflicts_and_retirement_before_id_reuse() -> Result<(), Error> {
         table.activate(l0)?;
         assert_eq!(table.retire_link_drained(l0), Err(Error::WrongPhase));
         table.begin_delete(l0)?;
-        let cmd = table.prepare_delete(l0)?;
+        let cmd = table.prepare_delete(l0, &mut [0; 20])?;
         table.publication(cmd.ticket())?.commit();
         assert_eq!(table.resolve(origin(a), 42), Err(Error::WrongPhase));
         table.unmap_link(0, boot(0), 42)?;
@@ -233,7 +282,7 @@ fn host_mld_reservation_and_unexpected_unmap() -> Result<(), Error> {
         );
         let a = spec(0, A);
         let link = table.create_link(station, a)?;
-        let cmd = table.prepare_create(link, Kind::Default)?;
+        let cmd = table.prepare_create(link, Kind::Default, &mut [0; 36])?;
         table.publication(cmd.ticket())?.commit();
         assert_eq!(
             table.map_mld(
@@ -268,7 +317,10 @@ fn host_mld_reservation_and_unexpected_unmap() -> Result<(), Error> {
                     address: M
                 }
             ),
-            Ok(station)
+            Ok(MldReceipt {
+                station,
+                association: None
+            })
         );
         assert_eq!(
             table.unmap_link(0, boot(0), 11),
@@ -310,9 +362,13 @@ fn create_requires_publication_and_exact_reservation() -> Result<(), Error> {
             table.map_link(0, boot(0), map(a, 42)),
             Err(Error::WrongPhase)
         );
-        let first = table.prepare_create(link, Kind::Default)?.ticket();
+        let first = table
+            .prepare_create(link, Kind::Default, &mut [0; 36])?
+            .ticket();
         assert_eq!(
-            table.prepare_create(link, Kind::Default).err(),
+            table
+                .prepare_create(link, Kind::Default, &mut [0; 36])
+                .err(),
             Some(Error::Busy)
         );
         assert_eq!(table.retire_link_drained(link), Err(Error::WrongPhase));
@@ -321,7 +377,9 @@ fn create_requires_publication_and_exact_reservation() -> Result<(), Error> {
         }
         assert_eq!(table.phase(link), Ok(Phase::Reserved));
         table.cancel(first)?;
-        let second = table.prepare_create(link, Kind::Default)?.ticket();
+        let second = table
+            .prepare_create(link, Kind::Default, &mut [0; 36])?
+            .ticket();
         assert_ne!(first, second);
         assert_eq!(table.publication(first).err(), Some(Error::WrongOperation));
         assert_eq!(table.timeout(first), Err(Error::WrongOperation));
@@ -347,7 +405,9 @@ fn delete_requires_both_events_in_either_order() -> Result<(), Error> {
             let station = table.create_station(A, Mode::Single)?;
             let a = spec(0, A);
             let link = table.create_link(station, a)?;
-            let create = table.prepare_create(link, Kind::Default)?.ticket();
+            let create = table
+                .prepare_create(link, Kind::Default, &mut [0; 36])?
+                .ticket();
             table.publication(create)?.commit();
             table.map_link(0, boot(0), map(a, 42))?;
             table.activate(link)?;
@@ -360,10 +420,10 @@ fn delete_requires_both_events_in_either_order() -> Result<(), Error> {
                 table.delete_response(0, boot(0), event),
                 Err(Error::WrongPhase)
             );
-            let first = table.prepare_delete(link)?.ticket();
+            let first = table.prepare_delete(link, &mut [0; 20])?.ticket();
             table.cancel(first)?;
             assert_eq!(table.resolve(origin(a), 42), Err(Error::WrongPhase));
-            let second = table.prepare_delete(link)?.ticket();
+            let second = table.prepare_delete(link, &mut [0; 20])?.ticket();
             assert_ne!(first, second);
             assert_eq!(table.publication(first).err(), Some(Error::WrongOperation));
             table.publication(second)?.commit();
@@ -419,7 +479,9 @@ fn published_timeout_fences_vif_until_producer_reset() -> Result<(), Error> {
         let station = table.create_station(A, Mode::Single)?;
         let a = spec(0, A);
         let link = table.create_link(station, a)?;
-        let ticket = table.prepare_create(link, Kind::Default)?.ticket();
+        let ticket = table
+            .prepare_create(link, Kind::Default, &mut [0; 36])?
+            .ticket();
         table.publication(ticket)?.commit();
         table.timeout(ticket)?;
         assert_eq!(table.phase(link), Ok(Phase::Faulted));
@@ -436,6 +498,223 @@ fn published_timeout_fences_vif_until_producer_reset() -> Result<(), Error> {
         let correct = fenced(&[boot(0), boot(5)])?;
         table.retire_link_after_reset(link, correct.quiesced().ok_or(Error::WrongPhase)?)?;
         assert!(!table.has_vif(a.vif));
+        Ok(())
+    })
+}
+
+#[test]
+fn association_requires_exact_published_link_and_handles_reassociation() -> Result<(), Error> {
+    with_registry(|table| {
+        let station = table.create_station(A, Mode::Single)?;
+        let a = spec(0, A);
+        let link = table.create_link(station, a)?;
+        let create = table
+            .prepare_create(link, Kind::Default, &mut [0; 36])?
+            .ticket();
+        table.publication(create)?.commit();
+        table.map_link(0, boot(0), map(a, 42))?;
+        let params = Association {
+            nss: 1,
+            new_assoc: true,
+            ..Association::default()
+        };
+        assert_eq!(confirm(table, a), Err(Error::WrongOperation));
+        assert_eq!(table.associated(link), Ok(false));
+        assert_eq!(
+            table.prepare_associate(link, &params, &mut [0; 16]).err(),
+            Some(Error::Association(
+                wireless_ath12k::wmi_assoc::Error::Buffer
+            ))
+        );
+        let first = table
+            .prepare_associate(link, &params, &mut [0; MAX_BYTES])?
+            .ticket();
+        assert_eq!(confirm(table, a), Err(Error::WrongOperation));
+        assert_eq!(table.begin_delete(link), Err(Error::Busy));
+        assert_eq!(table.activate(link), Err(Error::WrongPhase));
+        table.cancel(first)?;
+        let second = publish_assoc(table, link, &params)?;
+        assert_ne!(first, second);
+        assert_eq!(table.timeout(first), Err(Error::WrongOperation));
+        assert_eq!(confirm(table, spec(5, A)), Err(Error::UnknownLink));
+        assert_eq!(confirm(table, a), Ok(Receipt::Associated(second)));
+        assert_eq!(confirm(table, a), Err(Error::WrongOperation));
+        assert_eq!(table.associated(link), Ok(true));
+        assert_eq!(table.timeout(second), Err(Error::WrongOperation));
+        table.activate(link)?;
+        let update = Association {
+            new_assoc: false,
+            ..params
+        };
+        let third = publish_assoc(table, link, &update)?;
+        assert_eq!(table.phase(link), Ok(Phase::Live));
+        assert_eq!(table.associated(link), Ok(false));
+        assert_eq!(table.resolve(origin(a), 42)?.link, link);
+        assert_eq!(table.timeout(second), Err(Error::WrongOperation));
+        assert_eq!(confirm(table, a), Ok(Receipt::Associated(third)));
+        assert_eq!(table.associated(link), Ok(true));
+        let fourth = publish_assoc(table, link, &update)?;
+        table.timeout(fourth)?;
+        assert_eq!(table.phase(link), Ok(Phase::Faulted));
+        assert_eq!(confirm(table, a), Err(Error::WrongPhase));
+        assert_eq!(table.resolve(origin(a), 42), Err(Error::WrongPhase));
+        Ok(())
+    })
+}
+
+#[test]
+fn mld_map_and_wmi_confirmation_in_either_order_across_group() -> Result<(), Error> {
+    use wireless_ath12k::wmi_assoc::Partner;
+    for wmi_first in [false, true] {
+        with_registry(|table| {
+            let station = table.create_station(M, Mode::FirmwareMld)?;
+            let a = spec(0, A);
+            let b = LinkSpec {
+                logical_link: 7,
+                ieee_link: 3,
+                vif: VifTarget {
+                    vdev: a.vif.vdev,
+                    ..spec(5, B).vif
+                },
+                ..spec(5, B)
+            };
+            let l0 = table.create_link(station, a)?;
+            let l1 = table.create_link(station, b)?;
+            for (link, spec) in [(l0, a), (l1, b)] {
+                let c = table
+                    .prepare_create(link, Kind::Default, &mut [0; 36])?
+                    .ticket();
+                table.publication(c)?.commit();
+                table.map_link(spec.device, spec.vif.radio.boot, map(spec, 42))?;
+            }
+            let mut params = assoc_params(true, 0);
+            let ml = params.mlo.ok_or(Error::MetadataMismatch)?;
+            let partner = Partner {
+                vdev: b.vif.vdev,
+                hardware_link: 5,
+                flags: LinkFlags {
+                    logical: Some(7),
+                    ..LinkFlags::default()
+                },
+            };
+            let bad = [Partner {
+                flags: LinkFlags {
+                    logical: Some(3),
+                    ..partner.flags
+                },
+                ..partner
+            }];
+            params.mlo = Some(Mlo {
+                partners: &bad,
+                ..ml
+            });
+            assert_eq!(
+                table
+                    .prepare_associate(l0, &params, &mut [0; MAX_BYTES])
+                    .err(),
+                Some(Error::MetadataMismatch)
+            );
+            let partners = [partner];
+            params.mlo = Some(Mlo {
+                partners: &partners,
+                ..ml
+            });
+            let mld = MloPeerMap {
+                firmware_id: 9,
+                address: M,
+            };
+            let first = table
+                .prepare_associate(l0, &params, &mut [0; MAX_BYTES])?
+                .ticket();
+            assert_eq!(table.map_mld(0, boot(0), mld), Err(Error::WrongOperation));
+            assert_eq!(table.begin_delete(l1), Err(Error::Busy));
+            assert_eq!(
+                table
+                    .prepare_associate(l1, &assoc_params(true, 3), &mut [0; MAX_BYTES])
+                    .err(),
+                Some(Error::Busy)
+            );
+            table.cancel(first)?;
+            let ticket = publish_assoc(table, l0, &params)?;
+            assert_eq!(table.begin_delete(l1), Err(Error::Busy));
+            if wmi_first {
+                assert_eq!(confirm(table, a), Ok(Receipt::AssociationPending(ticket)));
+                assert_eq!(confirm(table, a), Err(Error::WrongOperation));
+                assert_eq!(table.associated(l0), Ok(false));
+                assert_eq!(
+                    table.map_mld(5, boot(5), mld),
+                    Ok(MldReceipt {
+                        station,
+                        association: Some(ticket)
+                    })
+                );
+            } else {
+                assert_eq!(
+                    table.map_mld(5, boot(5), mld),
+                    Ok(MldReceipt {
+                        station,
+                        association: None
+                    })
+                );
+                assert_eq!(table.associated(l0), Ok(false));
+                assert_eq!(table.activate(l0), Err(Error::WrongPhase));
+                assert_eq!(confirm(table, a), Ok(Receipt::Associated(ticket)));
+            }
+            assert_eq!(table.associated(l0), Ok(true));
+            assert_eq!(table.timeout(ticket), Err(Error::WrongOperation));
+            table.activate(l0)?;
+            let secondary = publish_assoc(table, l1, &assoc_params(false, 3))?;
+            assert_eq!(confirm(table, b), Ok(Receipt::Associated(secondary)));
+            table.activate(l1)?;
+            assert_eq!(
+                table.map_mld(0, boot(0), mld),
+                Ok(MldReceipt {
+                    station,
+                    association: None
+                })
+            );
+            table.begin_delete(l1)?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn partner_unmap_invalidates_prepared_association_before_publication() -> Result<(), Error> {
+    use wireless_ath12k::wmi_assoc::Partner;
+    with_registry(|table| {
+        let station = table.create_station(M, Mode::FirmwareMld)?;
+        let a = spec(0, A);
+        let b = spec(5, B);
+        let l0 = table.create_link(station, a)?;
+        let l1 = table.create_link(station, b)?;
+        for (link, spec) in [(l0, a), (l1, b)] {
+            let c = table
+                .prepare_create(link, Kind::Default, &mut [0; 36])?
+                .ticket();
+            table.publication(c)?.commit();
+            table.map_link(spec.device, spec.vif.radio.boot, map(spec, 42))?;
+        }
+        let partners = [Partner {
+            vdev: b.vif.vdev,
+            hardware_link: 5,
+            flags: LinkFlags::default(),
+        }];
+        let params = assoc_params(true, 0);
+        let params = Association {
+            mlo: Some(Mlo {
+                partners: &partners,
+                ..params.mlo.ok_or(Error::MetadataMismatch)?
+            }),
+            ..params
+        };
+        let ticket = table
+            .prepare_associate(l0, &params, &mut [0; MAX_BYTES])?
+            .ticket();
+        assert!(table.unmap_link(5, boot(5), 42)?.recovery_required);
+        assert_eq!(table.publication(ticket).err(), Some(Error::WrongPhase));
+        table.cancel(ticket)?;
         Ok(())
     })
 }

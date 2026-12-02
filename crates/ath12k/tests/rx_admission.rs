@@ -2,6 +2,7 @@
 use core::num::NonZeroU64;
 use wireless_ath12k::{
     htt::{MloPeerMap, PeerMap},
+    peer::WireEvent,
     peer::{Generations, LinkSlot, LinkSpec, MLD_BIT, MLD_COUNT, Mode, Registry, StationSlot},
     release_layout::WAVE7,
     rx_admission::{
@@ -12,6 +13,8 @@ use wireless_ath12k::{
     rx_route::{Event, Origin},
     rx_wire::{ErrorSource, Exception, MetadataVersion, ReoDestination, WbmRelease},
     transport::BootIdentity,
+    wmi_assoc::{Association, LinkFlags, MAX_BYTES, Mlo},
+    wmi_peer::{Address, Event as PeerEvent},
 };
 use wireless_ieee80211::{frame::Frame, scatter::Span};
 use wireless_mac80211::{
@@ -77,6 +80,7 @@ fn with_registry(test: impl FnOnce(&mut Registry<'_>, Scope, Scope) -> TestResul
             pdev: 0,
             hardware_link: device,
             logical_link: device,
+            ieee_link: device,
             vif: wireless_ath12k::transport::VifTarget {
                 radio: wireless_ath12k::transport::Radio {
                     boot,
@@ -88,8 +92,11 @@ fn with_registry(test: impl FnOnce(&mut Registry<'_>, Scope, Scope) -> TestResul
             address,
         };
         let link = check(registry.create_link(station, spec))?;
-        let command =
-            check(registry.prepare_create(link, wireless_ath12k::wmi_peer::Kind::Default))?;
+        let command = check(registry.prepare_create(
+            link,
+            wireless_ath12k::wmi_peer::Kind::Default,
+            &mut [0; 36],
+        ))?;
         check(registry.publication(command.ticket()))?.commit();
         check(registry.map_link(
             device,
@@ -101,13 +108,40 @@ fn with_registry(test: impl FnOnce(&mut Registry<'_>, Scope, Scope) -> TestResul
                 hardware: None,
             },
         ))?;
-        check(registry.map_mld(
-            device,
-            boot,
-            MloPeerMap {
-                firmware_id: 9,
+        let params = Association {
+            nss: 1,
+            new_assoc: true,
+            mlo: Some(Mlo {
                 address: MLD,
-            },
+                flags: LinkFlags {
+                    association: device == 0,
+                    ..LinkFlags::default()
+                },
+                peer_id: None,
+                ieee_link: u32::from(device),
+                eml_cap: 0,
+                partners: &[],
+            }),
+            ..Association::default()
+        };
+        let command = check(registry.prepare_associate(link, &params, &mut [0; MAX_BYTES]))?;
+        check(registry.publication(command.ticket()))?.commit();
+        if device == 0 {
+            check(registry.map_mld(
+                device,
+                boot,
+                MloPeerMap {
+                    firmware_id: 9,
+                    address: MLD,
+                },
+            ))?;
+        }
+        check(registry.receive(
+            boot,
+            WireEvent::Wmi(PeerEvent::Associated(Address {
+                vdev: u32::from(device),
+                peer: address,
+            })),
         ))?;
         check(registry.activate(link))?;
         if device == 0 {

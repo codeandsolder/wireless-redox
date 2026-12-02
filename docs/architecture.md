@@ -87,8 +87,14 @@ an uncertain owner fenced until physical-producer shutdown. Peer and VDEV public
 serialized with the group registry across descriptor staging and the CE
 doorbell. Peer commands reserve both group operation and device-local HTC
 credits; cancellation releases both, while a failed descriptor batch retains
-both. The same group registry resolves typed HTT and WMI peer receipts;
-association notices are not yet association-operation acknowledgements.
+both. The same group registry resolves typed HTT and WMI peer receipts. Association
+commands encode the full legacy/HT/VHT/HE/EHT and MLO parameter sequence;
+the group verifies IEEE, firmware-logical and physical link identities before
+publication. Association confirmation belongs to the exact published ticket,
+not a radio-wide completion. A firmware-allocated MLD waits for both WMI
+confirmation and the group HTT MLD map, in either order. Published association
+updates retain partner VIF/peer dependencies until completion or group shutdown;
+rate changes do not withdraw a previously active receive path.
 VDEV deletion and reuse require the group to have no dependent links; deletion
 rechecks this dependency at publication. The kernel HTC adapter acquires the
 group registry before the device ingress and CE pipe locks, maps DMA outside

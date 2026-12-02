@@ -411,7 +411,7 @@ impl<P: Protocol> Controller<P> {
     /// outside both group and device ingress locks.
     pub fn prepare_peer(
         &self,
-        command: peer::Command,
+        command: peer::Command<'_>,
     ) -> core::result::Result<Pending, PrepareError> {
         let (pipe, frame) = self.shared.protocol.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();

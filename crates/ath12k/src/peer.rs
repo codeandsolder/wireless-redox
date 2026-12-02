@@ -16,7 +16,7 @@ use crate::{
     rx_route::Origin,
     rx_wire::{LinkMetadata, PeerMetadata},
     transport::{BootIdentity, VifTarget},
-    wmi_peer,
+    wmi_assoc, wmi_peer,
 };
 
 pub const MLD_BIT: u16 = 1 << 13;
@@ -44,11 +44,18 @@ pub enum Error {
     MetadataMismatch,
     WrongOperation,
     Wire(wmi_peer::Error),
+    Association(wmi_assoc::Error),
 }
 
 impl From<wmi_peer::Error> for Error {
     fn from(error: wmi_peer::Error) -> Self {
         Self::Wire(error)
+    }
+}
+
+impl From<wmi_assoc::Error> for Error {
+    fn from(error: wmi_assoc::Error) -> Self {
+        Self::Association(error)
     }
 }
 
@@ -120,6 +127,8 @@ pub struct LinkSpec {
     pub pdev: u8,
     pub hardware_link: u8,
     pub logical_link: u8,
+    /// IEEE multi-link element link ID, independent of firmware logical index.
+    pub ieee_link: u8,
     pub vif: VifTarget,
     pub address: [u8; 6],
 }
@@ -142,6 +151,7 @@ struct Link {
     map: Option<PeerMap>,
     phase: Phase,
     delete_ack: bool,
+    associated: bool,
     serial: u64,
     pending: Option<Pending>,
 }
@@ -157,7 +167,8 @@ impl Link {
     fn prepare(
         &mut self,
         operation: Operation,
-        command: wmi_peer::Command,
+        bytes: usize,
+        dependencies: AssociationDependencies,
     ) -> Result<Prepared, Error> {
         if self.pending.is_some() {
             return Err(Error::Busy);
@@ -171,6 +182,8 @@ impl Link {
         self.pending = Some(Pending {
             operation,
             published: false,
+            dependencies,
+            confirmed: false,
         });
         Ok(Prepared {
             ticket: Ticket {
@@ -178,7 +191,7 @@ impl Link {
                 operation,
                 serial,
             },
-            command,
+            bytes,
         })
     }
 
@@ -192,34 +205,48 @@ impl Link {
     }
 }
 
-/// One firmware create or delete, each performed at most once per link incarnation.
+/// Create/delete occur once per incarnation; association may update repeatedly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operation {
     Create,
+    Associate,
     Delete,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AssociationDependencies {
+    wait_mld: bool,
+    partners: u16,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Pending {
     operation: Operation,
     published: bool,
+    dependencies: AssociationDependencies,
+    confirmed: bool,
 }
 
 /// Peer lifetime command for the group registry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Command {
+pub enum Command<'a> {
     /// Create an already reserved link incarnation.
     Create { link: LinkId, kind: wmi_peer::Kind },
+    /// Configure an existing link and wait for address-qualified confirmation.
+    Associate {
+        link: LinkId,
+        parameters: &'a wmi_assoc::Association<'a>,
+    },
     /// Delete a link whose packet admission is fenced.
     Delete(LinkId),
 }
 
-impl Command {
+impl Command<'_> {
     /// The exact link incarnation affected by this operation.
     #[must_use = "route the command through its owning VIF"]
     pub const fn link(self) -> LinkId {
         match self {
-            Self::Create { link, .. } | Self::Delete(link) => link,
+            Self::Create { link, .. } | Self::Associate { link, .. } | Self::Delete(link) => link,
         }
     }
 }
@@ -246,7 +273,7 @@ impl Ticket {
 #[derive(Debug)]
 pub struct Prepared {
     ticket: Ticket,
-    command: wmi_peer::Command,
+    bytes: usize,
 }
 
 impl Prepared {
@@ -255,10 +282,10 @@ impl Prepared {
     pub const fn ticket(&self) -> Ticket {
         self.ticket
     }
-    /// Complete WMI payload (HTC header excluded).
-    #[must_use = "map these exact bytes for publication"]
-    pub const fn bytes(&self) -> &[u8] {
-        self.command.bytes()
+    /// Exact serialized WMI payload length (HTC header excluded).
+    #[must_use = "map only the written bytes for publication"]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
     }
 }
 
@@ -297,19 +324,30 @@ pub enum WireEvent {
     Wmi(wmi_peer::Event),
 }
 
-/// Registry-resolved event; no association state is committed by a notice.
+/// Registry-resolved event, carrying exact host completion identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Receipt {
     /// Link-map accepted for this incarnation.
     Mapped(LinkId),
     /// HTT unmap and whether recovery is required.
     Unmapped(Unmap),
-    /// MLD-map accepted for this station.
-    MldMapped(StationId),
+    /// MLD-map accepted for this station, possibly completing association.
+    MldMapped(MldReceipt),
     /// WMI deletion response accepted for this incarnation.
     Deleted(LinkId),
-    /// Address-qualified association notice; the association owner must validate its operation.
-    AssociationNotice(LinkId),
+    /// WMI acknowledgement received; firmware MLD allocation is outstanding.
+    AssociationPending(Ticket),
+    /// All required association completion evidence has arrived.
+    Associated(Ticket),
+}
+
+/// MLD map result; the second event may complete an association transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MldReceipt {
+    /// MLD station incarnation.
+    pub station: StationId,
+    /// Association ticket, if WMI acknowledgement arrived first.
+    pub association: Option<Ticket>,
 }
 
 /// HTT unmap result. Unexpected loss of a live peer is a recovery fault.
@@ -550,6 +588,7 @@ impl<'a> Registry<'a> {
         }
         if usize::from(spec.hardware_link) >= HARDWARE_LINKS
             || usize::from(spec.logical_link) >= HARDWARE_LINKS
+            || usize::from(spec.ieee_link) >= HARDWARE_LINKS
         {
             return Err(Error::InvalidLink);
         }
@@ -557,10 +596,15 @@ impl<'a> Registry<'a> {
         if parent.deleting {
             return Err(Error::WrongPhase);
         }
+        if self.partner_referenced(parent, spec.hardware_link) {
+            return Err(Error::Busy);
+        }
         if parent.links[usize::from(spec.hardware_link)].is_some()
             || matches!(parent.mode, Mode::Single) && parent.links.iter().any(Option::is_some)
             || self.links.iter().filter_map(|slot| slot.0).any(|link| {
-                (link.station == station && link.spec.logical_link == spec.logical_link)
+                (link.station == station
+                    && (link.spec.logical_link == spec.logical_link
+                        || link.spec.ieee_link == spec.ieee_link))
                     || (link.spec.device == spec.device
                         && (link.spec.vif.vdev == spec.vif.vdev || link.spec.pdev == spec.pdev)
                         && link.spec.address == spec.address)
@@ -585,6 +629,7 @@ impl<'a> Registry<'a> {
             map: None,
             phase: Phase::Reserved,
             delete_ack: false,
+            associated: false,
             serial: 0,
             pending: None,
         });
@@ -598,27 +643,184 @@ impl<'a> Registry<'a> {
     /// supplies MLO enablement. Only one prepared command can own this lane.
     /// # Errors
     /// Stale incarnation, wrong phase, deleting station, busy lane or wire error.
-    pub fn prepare_create(&mut self, id: LinkId, kind: wmi_peer::Kind) -> Result<Prepared, Error> {
+    pub fn prepare_create(
+        &mut self,
+        id: LinkId,
+        kind: wmi_peer::Kind,
+        dst: &mut [u8],
+    ) -> Result<Prepared, Error> {
         let link = self.link(id)?;
         let station = self.station(link.station)?;
         if link.phase != Phase::Reserved || station.deleting {
             return Err(Error::WrongPhase);
         }
+        if link.pending.is_some() {
+            return Err(Error::Busy);
+        }
         let command =
             wmi_peer::Command::create(link.target(), kind, !matches!(station.mode, Mode::Single))?;
-        self.link_mut(id)?.prepare(Operation::Create, command)
+        let bytes = command.bytes();
+        dst.get_mut(..bytes.len())
+            .ok_or(wmi_assoc::Error::Buffer)?
+            .copy_from_slice(bytes);
+        self.link_mut(id)?.prepare(
+            Operation::Create,
+            bytes.len(),
+            AssociationDependencies::default(),
+        )
     }
 
     /// Reserve and encode deletion after new packet admission has been fenced.
     /// # Errors
     /// Stale incarnation, wrong phase, busy lane or invalid wire target.
-    pub fn prepare_delete(&mut self, id: LinkId) -> Result<Prepared, Error> {
+    pub fn prepare_delete(&mut self, id: LinkId, dst: &mut [u8]) -> Result<Prepared, Error> {
         let link = self.link_mut(id)?;
         if link.phase != Phase::DeletePending {
             return Err(Error::WrongPhase);
         }
+        if link.pending.is_some() {
+            return Err(Error::Busy);
+        }
         let command = wmi_peer::Command::delete(link.target())?;
-        link.prepare(Operation::Delete, command)
+        let bytes = command.bytes();
+        dst.get_mut(..bytes.len())
+            .ok_or(wmi_assoc::Error::Buffer)?
+            .copy_from_slice(bytes);
+        link.prepare(
+            Operation::Delete,
+            bytes.len(),
+            AssociationDependencies::default(),
+        )
+    }
+
+    fn partner_referenced(&self, station: &Station, hardware_link: u8) -> bool {
+        let mask = 1u16 << hardware_link;
+        station.links.iter().flatten().any(|slot| {
+            self.links[index(*slot)].0.as_ref().is_some_and(|link| {
+                link.pending
+                    .is_some_and(|p| p.dependencies.partners & mask != 0)
+            })
+        })
+    }
+
+    const fn partner_available(link: &Link) -> bool {
+        !matches!(
+            link.phase,
+            Phase::DeletePending | Phase::Deleting | Phase::Unmapped | Phase::Faulted
+        )
+    }
+
+    fn association_dependencies(
+        &self,
+        link: &Link,
+        station: &Station,
+        parameters: &wmi_assoc::Association<'_>,
+    ) -> Result<AssociationDependencies, Error> {
+        match (station.mode, parameters.mlo) {
+            (Mode::Single, None) => Ok(AssociationDependencies::default()),
+            (Mode::Single, Some(_)) | (_, None) => Err(Error::MetadataMismatch),
+            (mode, Some(ml)) => {
+                let expected_id = match mode {
+                    Mode::HostMld(id) => Some(u32::from(id)),
+                    _ => None,
+                };
+                if ml.address != station.address
+                    || ml.peer_id != expected_id
+                    || ml.ieee_link != u32::from(link.spec.ieee_link)
+                    || ml
+                        .flags
+                        .logical
+                        .is_some_and(|logical| logical != u32::from(link.spec.logical_link))
+                {
+                    return Err(Error::MetadataMismatch);
+                }
+                let mut partners = 0u16;
+                for partner in ml.partners {
+                    let hw = usize::try_from(partner.hardware_link)
+                        .map_err(|_| Error::MetadataMismatch)?;
+                    let slot = station
+                        .links
+                        .get(hw)
+                        .copied()
+                        .flatten()
+                        .ok_or(Error::MetadataMismatch)?;
+                    let other = self.links[index(slot)]
+                        .0
+                        .as_ref()
+                        .ok_or(Error::MetadataMismatch)?;
+                    if other.id == link.id
+                        || other.spec.vif.vdev != partner.vdev
+                        || !Self::partner_available(other)
+                        || partner
+                            .flags
+                            .logical
+                            .is_some_and(|logical| logical != u32::from(other.spec.logical_link))
+                        || partners & (1u16 << hw) != 0
+                    {
+                        return Err(Error::MetadataMismatch);
+                    }
+                    partners |= 1u16 << hw;
+                }
+                let wait_mld = mode == Mode::FirmwareMld && station.mld.is_none();
+                if wait_mld && !ml.flags.association {
+                    return Err(Error::MissingMap);
+                }
+                if wait_mld
+                    && station.links.iter().flatten().any(|slot| {
+                        self.links[index(*slot)].0.as_ref().is_some_and(|other| {
+                            other.pending.is_some_and(|p| p.dependencies.wait_mld)
+                        })
+                    })
+                {
+                    return Err(Error::Busy);
+                }
+                Ok(AssociationDependencies { wait_mld, partners })
+            }
+        }
+    }
+
+    fn validate_association_dependencies(
+        &self,
+        link: &Link,
+        pending: Pending,
+    ) -> Result<(), Error> {
+        let station = self.station(link.station)?;
+        if station.deleting
+            || station.links.iter().enumerate().any(|(hw, slot)| {
+                pending.dependencies.partners & (1u16 << hw) != 0
+                    && slot
+                        .and_then(|slot| self.links[index(slot)].0.as_ref())
+                        .is_none_or(|other| !Self::partner_available(other))
+            })
+        {
+            return Err(Error::WrongPhase);
+        }
+        Ok(())
+    }
+
+    /// Prepare a peer association or rate update. The existing MAC packet
+    /// admission phase is independent of the firmware confirmation, so a
+    /// live peer does not have to lose RX admission during a rate update.
+    /// # Errors
+    /// Invalid topology/capabilities, stale link, busy lane or insufficient storage.
+    pub fn prepare_associate(
+        &mut self,
+        id: LinkId,
+        parameters: &wmi_assoc::Association<'_>,
+        dst: &mut [u8],
+    ) -> Result<Prepared, Error> {
+        let link = self.link(id)?;
+        let station = self.station(link.station)?;
+        if !matches!(link.phase, Phase::Mapped | Phase::Live) || station.deleting {
+            return Err(Error::WrongPhase);
+        }
+        if link.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        let dependencies = self.association_dependencies(link, station, parameters)?;
+        let bytes = parameters.write(link.target(), dst)?;
+        self.link_mut(id)?
+            .prepare(Operation::Associate, bytes, dependencies)
     }
 
     /// Cancel only an unpublished reservation, without reopening RX admission
@@ -644,10 +846,13 @@ impl<'a> Registry<'a> {
     /// Prepare a lifecycle command with its unique serial.
     /// # Errors
     /// Rejects wrong phase, stale identity and busy reservations.
-    pub fn prepare(&mut self, command: Command) -> Result<Prepared, Error> {
+    pub fn prepare(&mut self, command: Command<'_>, dst: &mut [u8]) -> Result<Prepared, Error> {
         match command {
-            Command::Create { link, kind } => self.prepare_create(link, kind),
-            Command::Delete(link) => self.prepare_delete(link),
+            Command::Create { link, kind } => self.prepare_create(link, kind, dst),
+            Command::Associate { link, parameters } => {
+                self.prepare_associate(link, parameters, dst)
+            }
+            Command::Delete(link) => self.prepare_delete(link, dst),
         }
     }
 
@@ -668,6 +873,10 @@ impl<'a> Registry<'a> {
                 }
                 Ok(Phase::Creating)
             }
+            (Phase::Mapped | Phase::Live, Operation::Associate) => {
+                self.validate_association_dependencies(link, link.pending(ticket)?)?;
+                Ok(link.phase)
+            }
             (Phase::DeletePending, Operation::Delete) => Ok(Phase::Deleting),
             _ => Err(Error::WrongPhase),
         }
@@ -681,12 +890,12 @@ impl<'a> Registry<'a> {
             if publish {
                 link.phase = match ticket.operation {
                     Operation::Create => Phase::Creating,
+                    Operation::Associate => link.phase,
                     Operation::Delete => Phase::Deleting,
                 };
-                link.pending = Some(Pending {
-                    operation: ticket.operation,
-                    published: true,
-                });
+                if let Some(pending) = &mut link.pending {
+                    pending.published = true;
+                }
             } else {
                 link.pending = None;
             }
@@ -738,24 +947,77 @@ impl<'a> Registry<'a> {
                 .delete_response(device, boot, address)
                 .map(Receipt::Deleted),
             WireEvent::Wmi(wmi_peer::Event::Associated(address)) => {
-                let link = self
-                    .links
-                    .iter()
-                    .filter_map(|slot| slot.0.as_ref())
-                    .find(|link| {
-                        link.spec.device == device
-                            && link.spec.vif.vdev == address.vdev
-                            && link.spec.address == address.peer
-                    })
-                    .ok_or(Error::UnknownLink)?;
-                if !matches!(link.phase, Phase::Mapped | Phase::Live)
-                    || self.station(link.station)?.deleting
-                {
-                    return Err(Error::WrongPhase);
-                }
-                Ok(Receipt::AssociationNotice(link.id))
+                self.association_response(device, address)
             }
         }
+    }
+
+    /// Whether this link has a completed association and no association
+    /// update in flight. Separate from MAC queues and key admission.
+    /// # Errors
+    /// Unknown or replaced link.
+    pub fn associated(&self, id: LinkId) -> Result<bool, Error> {
+        let link = self.link(id)?;
+        Ok(link.associated
+            && matches!(link.phase, Phase::Mapped | Phase::Live)
+            && link.pending.is_none())
+    }
+
+    fn finish_association(link: &mut Link, mld_ready: bool) -> Option<Ticket> {
+        let pending = link.pending?;
+        if !pending.published
+            || pending.operation != Operation::Associate
+            || !pending.confirmed
+            || (pending.dependencies.wait_mld && !mld_ready)
+        {
+            return None;
+        }
+        let serial = NonZeroU64::new(link.serial)?;
+        link.pending = None;
+        link.associated = true;
+        Some(Ticket {
+            link: link.id,
+            operation: Operation::Associate,
+            serial,
+        })
+    }
+
+    fn association_response(
+        &mut self,
+        device: u8,
+        address: wmi_peer::Address,
+    ) -> Result<Receipt, Error> {
+        let link = self
+            .links
+            .iter()
+            .filter_map(|slot| slot.0.as_ref())
+            .find(|link| {
+                link.spec.device == device
+                    && link.spec.vif.vdev == address.vdev
+                    && link.spec.address == address.peer
+            })
+            .ok_or(Error::UnknownLink)?;
+        let id = link.id;
+        let mld_ready = self.station(link.station)?.mld.is_some();
+        let link = self.link_mut(id)?;
+        if !matches!(link.phase, Phase::Mapped | Phase::Live) {
+            return Err(Error::WrongPhase);
+        }
+        let pending = link
+            .pending
+            .as_mut()
+            .filter(|pending| {
+                pending.operation == Operation::Associate && pending.published && !pending.confirmed
+            })
+            .ok_or(Error::WrongOperation)?;
+        pending.confirmed = true;
+        let ticket = Ticket {
+            link: id,
+            operation: Operation::Associate,
+            serial: NonZeroU64::new(link.serial).ok_or(Error::WrongOperation)?,
+        };
+        Ok(Self::finish_association(link, mld_ready)
+            .map_or(Receipt::AssociationPending(ticket), Receipt::Associated))
     }
 
     /// Handle an ordered HTT link-map event. Duplicate identical events
@@ -806,7 +1068,7 @@ impl<'a> Registry<'a> {
         device: u8,
         boot: BootIdentity,
         map: MloPeerMap,
-    ) -> Result<StationId, Error> {
+    ) -> Result<MldReceipt, Error> {
         self.check_boot(device, boot)?;
         let entry = self
             .by_mld
@@ -826,12 +1088,15 @@ impl<'a> Registry<'a> {
         }) {
             return Err(Error::InvalidDevice);
         }
-        if station.deleting {
+        if station.deleting && station.mld.is_some() {
             return Err(Error::WrongPhase);
         }
         if let Some(raw) = station.mld {
             return if raw == map.firmware_id && *entry == Some(station.id.slot) {
-                Ok(station.id)
+                Ok(MldReceipt {
+                    station: station.id,
+                    association: None,
+                })
             } else {
                 Err(Error::ConflictingMap)
             };
@@ -839,9 +1104,32 @@ impl<'a> Registry<'a> {
         if entry.is_some() {
             return Err(Error::ConflictingMap);
         }
+        let owner = station
+            .links
+            .iter()
+            .flatten()
+            .copied()
+            .find(|slot| {
+                self.links[index(*slot)].0.is_some_and(|link| {
+                    matches!(link.phase, Phase::Mapped | Phase::Live)
+                        && link.pending.is_some_and(|p| {
+                            p.operation == Operation::Associate
+                                && p.published
+                                && p.dependencies.wait_mld
+                        })
+                })
+            })
+            .ok_or(Error::WrongOperation)?;
+        let link = self.links[index(owner)]
+            .0
+            .as_mut()
+            .ok_or(Error::UnknownLink)?;
         station.mld = Some(map.firmware_id);
         *entry = Some(station.id.slot);
-        Ok(station.id)
+        Ok(MldReceipt {
+            station: station.id,
+            association: Self::finish_association(link, true),
+        })
     }
 
     /// Publish RX lookup only after queues and the MAC context are ready.
@@ -851,7 +1139,7 @@ impl<'a> Registry<'a> {
     pub fn activate(&mut self, id: LinkId) -> Result<(), Error> {
         let link = *self.link(id)?;
         let station = self.station(link.station)?;
-        if station.deleting || link.phase != Phase::Mapped {
+        if station.deleting || link.phase != Phase::Mapped || link.pending.is_some() {
             return Err(Error::WrongPhase);
         }
         if !matches!(station.mode, Mode::Single) && station.mld.is_none() {
@@ -989,6 +1277,11 @@ impl<'a> Registry<'a> {
         if !matches!(link.phase, Phase::Live | Phase::Mapped) {
             return Err(Error::WrongPhase);
         }
+        if link.pending.is_some()
+            || self.partner_referenced(self.station(link.station)?, link.spec.hardware_link)
+        {
+            return Err(Error::Busy);
+        }
         if let Some(link) = self.links[index(id.slot)].0.as_mut() {
             link.phase = Phase::DeletePending;
         }
@@ -1065,12 +1358,18 @@ impl<'a> Registry<'a> {
             return Err(Error::WrongPhase);
         }
         match (link.phase, ticket.operation) {
-            (Phase::Creating, Operation::Create) | (Phase::Deleting, Operation::Delete) => (),
+            (Phase::Creating, Operation::Create)
+            | (Phase::Deleting, Operation::Delete)
+            | (Phase::Mapped | Phase::Live, Operation::Associate) => (),
             (Phase::Unmapped, Operation::Delete) if !link.delete_ack => (),
             _ => return Err(Error::WrongPhase),
         }
         link.phase = Phase::Faulted;
-        link.pending = None;
+        // A published association may still refer to partners until the
+        // producer is fenced. Retain the dependency mask for reset retirement.
+        if ticket.operation != Operation::Associate {
+            link.pending = None;
+        }
         Ok(())
     }
 
@@ -1086,6 +1385,9 @@ impl<'a> Registry<'a> {
         {
             return Err(Error::WrongPhase);
         }
+        if self.partner_referenced(self.station(link.station)?, link.spec.hardware_link) {
+            return Err(Error::Busy);
+        }
         self.retire_link(link)
     }
 
@@ -1097,6 +1399,29 @@ impl<'a> Registry<'a> {
         let link = *self.link(id)?;
         if !proof.contains(link.spec.vif.radio.boot) {
             return Err(Error::WrongBoot);
+        }
+        let station = self.station(link.station)?;
+        let mask = 1u16 << link.spec.hardware_link;
+        let dependencies = station.links;
+        for slot in dependencies.iter().flatten() {
+            if self.links[index(*slot)].0.as_ref().is_some_and(|other| {
+                other
+                    .pending
+                    .is_some_and(|p| p.dependencies.partners & mask != 0)
+                    && !proof.contains(other.spec.vif.radio.boot)
+            }) {
+                return Err(Error::WrongBoot);
+            }
+        }
+        for slot in dependencies.iter().flatten() {
+            if let Some(other) = self.links[index(*slot)].0.as_mut()
+                && other
+                    .pending
+                    .is_some_and(|p| p.dependencies.partners & mask != 0)
+            {
+                other.phase = Phase::Faulted;
+                other.pending = None;
+            }
         }
         self.retire_link(link)
     }

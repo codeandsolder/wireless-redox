@@ -3426,6 +3426,7 @@ fn reserve_link(
             pdev: 0,
             hardware_link: 0,
             logical_link: 0,
+            ieee_link: 0,
             vif,
             address,
         },
@@ -3546,7 +3547,7 @@ fn exhaust_peer_credits(
     transport: &mut transport::Transport,
     endpoint: wireless_ath12k::htc::Endpoint,
     peers: &mut wireless_ath12k::peer::Registry<'_>,
-    request: wireless_ath12k::peer::Command,
+    request: wireless_ath12k::peer::Command<'_>,
 ) -> Result<(), String> {
     let mut credits = Vec::new();
     while transport.available(endpoint) != 0 {
@@ -3726,4 +3727,111 @@ fn unexpected_peer_unmap_or_exact_timeout_faults_the_producer() -> Result<(), St
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn peer_association_confirmation_is_owned_by_ce_publication() -> Result<(), String> {
+    use wireless_ath12k::{
+        peer::{self, Command, Phase, Receipt},
+        wmi::{Header, MessageId},
+        wmi_assoc::Association,
+        wmi_peer::Kind,
+    };
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = vdev_runtime()?;
+        let vif = check(transport.allocate_vdev())?;
+        let create = check(transport.prepare_vdev(vdev_create(vif), Some(peers)))?;
+        check(transport.published(create.into_reservation(), Some(peers)))?;
+        let address = [2, 0, 0, 0, 0, 1];
+        let link = reserve_link(peers, vif, address)?;
+        let create = check(transport.prepare_peer(
+            peers,
+            Command::Create {
+                link,
+                kind: Kind::Default,
+            },
+        ))?;
+        check(transport.published(create.into_reservation(), Some(peers)))?;
+        check(transport.receive(PIPE.boot, 5, &peer_map(vif, 11, address)?, Some(peers)))?;
+        let parameters = Association {
+            nss: 2,
+            new_assoc: true,
+            legacy_rates: &[2, 4, 11, 22],
+            ..Association::default()
+        };
+        let request = Command::Associate {
+            link,
+            parameters: &parameters,
+        };
+        assert_eq!(
+            transport
+                .prepare(
+                    endpoint,
+                    &Header {
+                        id: MessageId::PEER_ASSOC,
+                        upper: 0
+                    }
+                    .to_wire()
+                )
+                .err(),
+            Some(transport::Error::ControlState)
+        );
+        let confirmation = vdev_response(
+            endpoint,
+            MessageId::PEER_ASSOCIATED,
+            434,
+            &[vif.vdev, 2, 0x0100],
+        )?;
+        let frame = check(transport.prepare_peer(peers, request))?;
+        let ticket = frame.ticket();
+        assert_eq!(
+            frame.bytes().get(8..12),
+            Some(MessageId::PEER_ASSOC.get().to_le_bytes().as_slice())
+        );
+        assert_eq!(
+            transport.receive(PIPE.boot, 2, &confirmation, Some(peers)),
+            Err(transport::Error::Peer(peer::Error::WrongOperation))
+        );
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        let mut pending = [vdev_packet(frame, 1)?];
+        let credits = transport.reserved(endpoint);
+        assert!(credits > 0);
+        backend.0.borrow_mut().fail_at = Some(1);
+        assert_eq!(
+            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, Some(peers)),
+            Err(IoError::Io("write"))
+        );
+        assert_eq!(transport.reserved(endpoint), credits);
+        assert_eq!(
+            transport.receive(PIPE.boot, 2, &confirmation, Some(peers)),
+            Err(transport::Error::Peer(peer::Error::WrongOperation))
+        );
+        assert_eq!(peers.phase(link), Ok(Phase::Mapped));
+        backend.0.borrow_mut().fail_at = None;
+        assert_eq!(
+            check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, Some(peers)))?,
+            1
+        );
+        assert_eq!(transport.reserved(endpoint), 0);
+        assert_eq!(
+            check(transport.receive(PIPE.boot, 2, &confirmation, Some(peers)))?,
+            transport::Inbound::Peer {
+                receipt: Receipt::Associated(ticket),
+                poll_tx_pipe: Some(HTC_PIPE.pipe)
+            }
+        );
+        assert_eq!(peers.associated(link), Ok(true));
+        assert_eq!(
+            transport.peer_timeout(peers, ticket),
+            Err(transport::Error::Peer(peer::Error::WrongOperation))
+        );
+        check(peers.activate(link))?;
+        Ok(())
+    })
 }

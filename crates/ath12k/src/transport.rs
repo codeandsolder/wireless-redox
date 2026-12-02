@@ -12,7 +12,7 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    vdev, wmi, wmi_init, wmi_peer, wmi_startup, wmi_vdev,
+    vdev, wmi, wmi_assoc, wmi_init, wmi_peer, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -181,7 +181,7 @@ pub type HttVersionFrame = CommandFrame<16>;
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 
 pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Ticket>;
-pub type PeerFrame = CommandFrame<44, peer::Ticket>;
+pub type PeerFrame = CommandFrame<{ wmi_assoc::MAX_BYTES + 8 }, peer::Ticket>;
 
 impl<const N: usize, T: Copy> CommandFrame<N, T> {
     #[must_use = "map the complete encoded frame before transferring its reservation"]
@@ -875,17 +875,15 @@ impl Transport {
     pub fn prepare_peer(
         &mut self,
         peers: &mut peer::Registry<'_>,
-        command: peer::Command,
+        command: peer::Command<'_>,
     ) -> Result<PeerFrame, Error> {
         let target = peers.target(command.link())?.vif;
         self.check_peer_vif(target)?;
         let endpoint = self.runtime_radio()?.plan().endpoint();
-        let prepared = peers.prepare(command)?;
+        let mut frame = [0; wmi_assoc::MAX_BYTES + 8];
+        let prepared = peers.prepare(command, &mut frame[8..])?;
         let ticket = prepared.ticket();
-        let mut frame = [0; 44];
-        let bytes = prepared.bytes();
-        frame[8..8 + bytes.len()].copy_from_slice(bytes);
-        let mut reservation = match self.reserve(endpoint, bytes.len()) {
+        let mut reservation = match self.reserve(endpoint, prepared.bytes()) {
             Ok(reservation) => reservation,
             Err(error) => {
                 peers.cancel(ticket)?;
@@ -1083,7 +1081,7 @@ impl Transport {
     ///
     /// # Errors
     /// Rejects unbound endpoints, oversized messages, insufficient credits,
-    /// and attempts to bypass typed VDEV ownership.
+    /// and attempts to bypass typed VDEV or peer ownership.
     pub fn prepare(&mut self, endpoint: Endpoint, payload: &[u8]) -> Result<Reservation, Error> {
         if self.lane != Lane::Running || endpoint == Endpoint::CONTROL {
             return Err(Error::ControlState);

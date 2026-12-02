@@ -15,7 +15,10 @@ use crate::{
 /// Whether this message requires a peer lifetime reservation.
 #[must_use = "do not send these commands through the generic service API"]
 pub const fn is_command(id: MessageId) -> bool {
-    matches!(id, MessageId::PEER_CREATE | MessageId::PEER_DELETE)
+    matches!(
+        id,
+        MessageId::PEER_CREATE | MessageId::PEER_DELETE | MessageId::PEER_ASSOC
+    )
 }
 
 /// Whether this message contains a peer completion.
