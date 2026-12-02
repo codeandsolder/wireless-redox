@@ -10,6 +10,7 @@
 #include <string.h>
 
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint32_t __le32;
 typedef uint64_t u64;
@@ -49,7 +50,7 @@ struct ath12k_base {
     int entry_size;
 };
 struct sk_buff {
-    u32 storage[13];
+    u32 storage[17];
     void *data;
     size_t len;
 };
@@ -157,6 +158,47 @@ int main(void)
                         if (ath12k_dp_tx_htt_srng_setup(&ab, roles[role].ring_id, mac, roles[role].type))
                             return 1;
                     }
+    }
+    for (size_t role = 0; role < sizeof(roles)/sizeof(roles[0]); role++) {
+        hw.rx_mac_buf_ring = roles[role].fw_first;
+        struct hal_srng *ring = &ab.hal.srng_list[roles[role].ring_id];
+        for (int mac = 0; mac < 3; mac++)
+            for (u32 n = 0; n < 256; n++) {
+                ring->params.flags = ((n & 1) ? HAL_SRNG_FLAGS_MSI_SWAP : 0) |
+                    ((n & 2) ? HAL_SRNG_FLAGS_DATA_TLV_SWAP : 0);
+                struct htt_rx_ring_tlv_filter filter = {
+                    .rx_filter = n * 257,
+                    .pkt_filter_flags0 = n * 0x10101,
+                    .pkt_filter_flags1 = n * 31,
+                    .pkt_filter_flags2 = n * 65537,
+                    .pkt_filter_flags3 = ~n,
+                    .offset_valid = !!(n & 4),
+                    .rx_packet_offset = n * 13,
+                    .rx_header_offset = n * 17,
+                    .rx_mpdu_end_offset = n * 19,
+                    .rx_mpdu_start_offset = n * 23,
+                    .rx_msdu_end_offset = n * 29,
+                    .rx_msdu_start_offset = n * 31,
+                    .rx_attn_offset = n * 37,
+                    .rx_mpdu_start_wmask = (n & 8) ? (n + 1) * 31 : 0,
+                    .rx_mpdu_end_wmask = n & 7,
+                    .rx_msdu_end_wmask = (n & 8) ? (n + 1) * 257 : 0,
+                    .conf_len_mgmt = n & 7,
+                    .conf_len_ctrl = (n >> 2) & 7,
+                    .conf_len_data = (n >> 4) & 7,
+                    .drop_threshold_valid = !!(n & 16),
+                    .rx_drop_threshold = (n & 16) ? n * 3 : 0,
+                    .enable_log_mgmt_type = !!(n & 1),
+                    .enable_log_ctrl_type = !!(n & 2),
+                    .enable_log_data_type = !!(n & 128),
+                    .enable_rx_tlv_offset = !!(n & 32),
+                    .rx_tlv_offset = (n & 32) ? n * 61 : 0,
+                    .rxmon_disable = !!(n & 64),
+                };
+                if (ath12k_dp_tx_htt_rx_filter_setup(&ab, roles[role].ring_id,
+                    mac, roles[role].type, 1 + n * 127, &filter))
+                    return 1;
+            }
     }
     return ferror(stdout) ? 1 : 0;
 }

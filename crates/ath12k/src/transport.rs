@@ -8,6 +8,7 @@
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
 use crate::{
+    dp_lmac,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt,
     qmi_wlan::{Configuration, Route, RouteError},
@@ -45,8 +46,12 @@ pub enum Error {
     RadioAlreadyReady,
     RadioNotReady,
     HttNotReady,
+    LmacNotReady,
+    LmacAlreadyStarted,
+    WrongRadioPlan,
     HttAlreadyReady,
     HttVersion(htt::Error),
+    HttSetup(htt::Error),
     UnsupportedHttVersion(htt::Version),
     InvalidWmiCount,
     CreditAllocationOverflow,
@@ -121,6 +126,7 @@ enum Operation {
         endpoint: Endpoint,
         metadata: htt::MetadataVersion,
     },
+    LmacSetup(dp_lmac::Step),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,6 +158,7 @@ pub struct CommandFrame<const N: usize> {
 pub type ControlFrame = CommandFrame<20>;
 pub type InitFrame = CommandFrame<{ wmi_init::INIT_BYTES + 8 }>;
 pub type HttVersionFrame = CommandFrame<16>;
+pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 
 impl<const N: usize> CommandFrame<N> {
     #[must_use = "map the complete encoded frame before transferring its reservation"]
@@ -401,6 +408,7 @@ pub struct Transport {
     serial: u64,
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
+    lmac: Option<dp_lmac::Program>,
 }
 
 impl Transport {
@@ -458,6 +466,7 @@ impl Transport {
             serial: 0,
             radio_ready: None,
             htt_version: None,
+            lmac: None,
         })
     }
 
@@ -623,6 +632,65 @@ impl Transport {
         }
     }
 
+    /// Bind the prepared coherent ring inventory to the acknowledged WMI
+    /// and HTT startup. This never publishes a firmware command itself.
+    ///
+    /// # Errors
+    /// Rejects stale or different radio plans, incomplete startup, and
+    /// attempts to replace the ring set within the same boot.
+    pub fn begin_lmac(&mut self, rings: &dp_lmac::Initialized) -> Result<(), Error> {
+        if rings.init().boot() != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        let radio = self.radio_ready().ok_or(Error::RadioNotReady)?;
+        if radio.plan() != rings.init() {
+            return Err(Error::WrongRadioPlan);
+        }
+        self.htt_version().ok_or(Error::HttNotReady)?;
+        if self.lmac.is_some() {
+            return Err(Error::LmacAlreadyStarted);
+        }
+        self.lmac = Some(dp_lmac::Program::new(rings));
+        Ok(())
+    }
+
+    /// Prepare exactly the next original HTT ring setup or RX filter
+    /// command. Firmware supplies no ACK for these messages. The CE
+    /// publication transaction advances the step; cancellation does not.
+    ///
+    /// # Errors
+    /// Requires the bound ring inventory and an idle command lane.
+    pub fn prepare_lmac(&mut self) -> Result<Option<LmacFrame>, Error> {
+        if self.lane != Lane::Running {
+            return Err(Error::ControlState);
+        }
+        let program = self.lmac.as_ref().ok_or(Error::LmacNotReady)?;
+        let step = program.step;
+        if step == dp_lmac::Step::Complete {
+            return Ok(None);
+        }
+        let mut payload = [0; dp_lmac::MAX_COMMAND_BYTES];
+        let length = program.payload(&mut payload).map_err(Error::HttSetup)?;
+        let endpoint = self
+            .service_endpoint(Service::HTT)
+            .ok_or(Error::MissingService)?;
+        self.prepare_command(Operation::LmacSetup(step), endpoint, &payload[..length])
+            .map(Some)
+    }
+
+    #[must_use = "observe the next unpublished firmware ring command"]
+    pub fn lmac_step(&self) -> Option<dp_lmac::Step> {
+        if self.lane == Lane::Faulted {
+            return None;
+        }
+        self.lmac.as_ref().map(|program| program.step)
+    }
+
+    #[must_use = "require all firmware ring commands to be published before runtime service admission"]
+    pub fn lmac_published(&self) -> bool {
+        self.lane == Lane::Running && self.lmac_step() == Some(dp_lmac::Step::Complete)
+    }
+
     fn prepare_control(
         &mut self,
         operation: Operation,
@@ -638,7 +706,9 @@ impl Transport {
         payload: &[u8],
     ) -> Result<CommandFrame<N>, Error> {
         let expected = match operation {
-            Operation::WmiInit(_) | Operation::HttVersion { .. } => Lane::Running,
+            Operation::WmiInit(_) | Operation::HttVersion { .. } | Operation::LmacSetup(_) => {
+                Lane::Running
+            }
             _ => Lane::Connecting,
         };
         if self.lane != expected {
@@ -825,6 +895,12 @@ impl Transport {
                 Lane::Awaiting(command)
             }
             Operation::Setup => Lane::Running,
+            Operation::LmacSetup(step) => {
+                if let Some(program) = &mut self.lmac {
+                    program.step = step.next();
+                }
+                Lane::Running
+            }
         };
     }
 
@@ -876,7 +952,9 @@ impl Transport {
                 Retirement::Published => self.publish_command(command),
                 Retirement::Cancelled => {
                     self.lane = match command.operation {
-                        Operation::WmiInit(_) | Operation::HttVersion { .. } => Lane::Running,
+                        Operation::WmiInit(_)
+                        | Operation::HttVersion { .. }
+                        | Operation::LmacSetup(_) => Lane::Running,
                         _ => Lane::Connecting,
                     };
                 }

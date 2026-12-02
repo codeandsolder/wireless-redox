@@ -16,7 +16,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     ce_owner::{self, CpuReceived, HtcSend, Identity},
-    dp_hw,
+    dp_hw, dp_lmac,
     firmware_boot::Boot,
     htc::{Endpoint, Service},
     htc_ingress::{self, Event, Ingress},
@@ -257,6 +257,50 @@ impl<P: Protocol> Controller<P> {
         Ok(ingress.transport_mut()?.htt_version())
     }
 
+    /// Bind the initialized coherent RXDMA/monitor inventory.
+    pub fn begin_lmac(
+        &self,
+        rings: &dp_lmac::Initialized,
+    ) -> core::result::Result<(), PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        ingress.transport_mut()?.begin_lmac(rings)?;
+        Ok(())
+    }
+
+    /// Map the next ring or RX filter command outside the transport lock.
+    /// These commands complete on publication, not a firmware ACK.
+    pub fn prepare_lmac(&self) -> core::result::Result<Option<Pending>, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let endpoint = transport
+                .service_endpoint(Service::HTT)
+                .ok_or(transport::Error::MissingService)?;
+            let pipe = transport
+                .binding(endpoint)
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            let Some(frame) = transport.prepare_lmac()? else {
+                return Ok(None);
+            };
+            (pipe, frame)
+        };
+        let mapped = self.map(frame.bytes());
+        // No response timer for the original fire-and-forget commands.
+        self.finish_mapping(pipe, None, frame.into_reservation(), mapped)
+            .map(Some)
+    }
+
+    /// Publication is not hardware readiness. Packet workers still need
+    /// their actual initialized rings, cookie tables and buffer owners.
+    pub fn lmac_published(&self) -> core::result::Result<bool, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.lmac_published())
+    }
+
     /// Reserve service credits and map the full encoded HTC frame outside
     /// the transport lock. The pipe comes from the negotiated binding.
     pub fn prepare_service(
@@ -273,6 +317,9 @@ impl<P: Protocol> Controller<P> {
             }
             if transport.htt_version().is_none() {
                 return Err(transport::Error::HttNotReady.into());
+            }
+            if !transport.lmac_published() {
+                return Err(transport::Error::LmacNotReady.into());
             }
             let pipe = transport
                 .binding(endpoint)

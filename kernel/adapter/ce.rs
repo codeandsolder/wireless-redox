@@ -21,7 +21,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     ce_hw::{self, DeviceSetup, Initialized, PIPE_COUNT},
-    dp_hw,
+    dp_hw, dp_lmac,
     mmio::{self, FixedWindows},
     platform_lifecycle::Quiesced,
     srng_hw::{self, DmaRegion, Register, Space},
@@ -353,15 +353,68 @@ pub fn initialize_datapath(
             allocations: rings,
         },
         pointers,
-        pointer_words,
+        pointer_words: &[pointer_words],
+        write_pointers: None,
     };
     plan.initialize(&mut io).map_err(DatapathInitFailure::Io)
+}
+
+#[derive(Debug)]
+pub enum LmacInitFailure {
+    Resource(Error),
+    Setup(dp_lmac::Error),
+    Io(Error),
+}
+
+/// Prepare actual DMAC/PMAC ring storage and shared coherent pointer
+/// slots. LMAC has no MMIO doorbell initialization; firmware receives
+/// the addresses through the later HTT transaction.
+pub fn initialize_lmac(
+    hardware: &dp_hw::Initialized,
+    mapping: &Mapping,
+    pointers: &ReadPointers,
+    write_pointers: &Armed,
+    rings: &mut [Armed; dp_lmac::RING_COUNT],
+    monitor_msi: Option<srng_hw::Msi>,
+) -> core::result::Result<dp_lmac::Initialized, LmacInitFailure> {
+    let boot = hardware.init().boot();
+    if mapping.boot != boot
+        || pointers.storage.boot != boot
+        || pointers.storage.region != hardware.read_pointers()
+        || pointers.retired.load(Ordering::Acquire)
+        || !pointers.reo_claimed.load(Ordering::Acquire)
+        || write_pointers.boot != boot
+        || rings.iter().any(|ring| ring.boot != boot)
+    {
+        return Err(LmacInitFailure::Resource(EINVAL));
+    }
+    let memory = dp_lmac::Memory {
+        rings: rings.each_ref().map(Armed::region),
+        write_pointers: write_pointers.region,
+        monitor_msi,
+    };
+    let plan = dp_lmac::Plan::new(hardware, memory).map_err(LmacInitFailure::Setup)?;
+    if pointers.lmac_claimed.swap(true, Ordering::AcqRel) {
+        return Err(LmacInitFailure::Resource(EBUSY));
+    }
+    let pointer_words = plan.rings().each_ref().map(|ring| ring.remote);
+    let mut io = DatapathInitializer {
+        base: Initializer {
+            mapping,
+            allocations: rings,
+        },
+        pointers,
+        pointer_words: &pointer_words,
+        write_pointers: Some(write_pointers),
+    };
+    plan.initialize(&mut io).map_err(LmacInitFailure::Io)
 }
 
 struct DatapathInitializer<'a> {
     base: Initializer<'a>,
     pointers: &'a ReadPointers,
-    pointer_words: DmaRegion,
+    pointer_words: &'a [DmaRegion],
+    write_pointers: Option<&'a Armed>,
 }
 
 impl srng_hw::Io for DatapathInitializer<'_> {
@@ -376,8 +429,16 @@ impl srng_hw::Io for DatapathInitializer<'_> {
     }
 
     fn zero_dma(&mut self, region: DmaRegion) -> Result {
-        if self.pointer_words.word_range(region).is_ok() {
+        if self
+            .pointer_words
+            .iter()
+            .any(|slot| slot.word_range(region).is_ok())
+        {
             self.pointers.storage.zero(region)
+        } else if let Some(wrp) = self.write_pointers
+            && wrp.region.word_range(region).is_ok()
+        {
+            wrp.zero(region)
         } else {
             srng_hw::Io::zero_dma(&mut self.base, region)
         }
@@ -493,6 +554,7 @@ pub struct ReadPointers {
     storage: Armed,
     retired: AtomicBool,
     reo_claimed: AtomicBool,
+    lmac_claimed: AtomicBool,
 }
 
 // SAFETY: the sole shared access to storage after construction is checked
@@ -515,6 +577,7 @@ impl ReadPointers {
                 storage,
                 retired: AtomicBool::new(false),
                 reo_claimed: AtomicBool::new(false),
+                lmac_claimed: AtomicBool::new(false),
             })
             .into())
     }
