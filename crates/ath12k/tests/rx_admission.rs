@@ -1118,25 +1118,6 @@ fn software_reorder_lane_rejects_stale_keys_and_shares_mlo_sequence_domain() -> 
         let station = a.peer().station;
         let clock = NonZeroU32::new(1000).ok_or("clock")?;
         let slots = || (0..8).map(|_| Slot::empty()).collect::<Vec<_>>();
-        let mut wrong = check(Software::new(
-            station,
-            agreement(6, true)?,
-            slots(),
-            clock,
-            0,
-        ))?;
-        let err = wrong
-            .receive(
-                OrderedPacket { binding: a, id: 0 },
-                registry,
-                &tables,
-                10,
-                |_| {},
-            )
-            .err()
-            .ok_or("wrong TID accepted")?;
-        assert_eq!(err.reason, rx_dispatch::Error::WrongDomain);
-        assert_eq!(err.owner.id, 0);
         let mut lane = check(Software::new(
             station,
             agreement(7, true)?,
@@ -1222,6 +1203,25 @@ fn software_reorder_lane_rejects_unnegotiated_aggregate_and_null_data() -> TestR
             NonZeroU32::new(1000).ok_or("clock")?,
             0,
         ))?;
+        let mut wrong = check(Software::new(
+            binding.peer().station,
+            agreement(6, true)?,
+            (0..8).map(|_| Slot::empty()).collect::<Vec<_>>(),
+            NonZeroU32::new(1000).ok_or("clock")?,
+            0,
+        ))?;
+        let err = wrong
+            .receive(
+                OrderedPacket { binding, id: 0 },
+                registry,
+                &tables,
+                10,
+                |_| {},
+            )
+            .err()
+            .ok_or("wrong TID accepted")?;
+        assert_eq!(err.reason, rx_dispatch::Error::WrongDomain);
+        assert_eq!(err.owner.id, 0);
         let deadline = lane.inactivity_deadline();
         let err = lane
             .receive(
