@@ -7,6 +7,8 @@ use core::num::{NonZeroU32, NonZeroU64};
 
 pub const SPT_ENTRIES: u16 = 512;
 pub const COOKIE_PAGES: u16 = 2048;
+/// Actual Wave 7 CMEM allocation; the cookie wire field is wider.
+pub const PPT_ENTRIES: u16 = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Cookie(u32);

@@ -199,7 +199,7 @@ pub trait Io {
 }
 
 /// Fully validated initialization of a fresh UMAC ring.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Plan {
     parameters: Parameters,
     ring: DmaRegion,

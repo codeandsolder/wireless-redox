@@ -5,6 +5,8 @@
 //! `wifi7/hal_qcn9274.c`, `dp.c`, `dp_rx.c` and downstream patches 701/733.
 //! Both chips use the IPQ5332 WBM release profile and four REO rings.
 
+use core::num::NonZeroU32;
+
 use crate::{
     qmi_target::DeviceMemory,
     srng::{self, Geometry},
@@ -12,16 +14,15 @@ use crate::{
         self, Direction, DmaRegion, Interrupt, Io, Msi, Parameters, Register, Registers, Space,
     },
     transport::BootIdentity,
-    wmi_init,
+    wmi_init::{self, MemoryProfile},
 };
 
-pub const REO_COUNT: usize = 4;
-pub const REO_ENTRIES: u32 = 2048;
-pub const REO_DESCRIPTOR_BYTES: u32 = 32;
-pub const PPT_BYTES: u32 = 4 * crate::cookie::COOKIE_PAGES as u32;
+pub const RING_COUNT: usize = 18;
+pub const PPT_BYTES: u32 = 4 * crate::cookie::PPT_ENTRIES as u32;
 
 const REO_BASE: u32 = 0x00a3_8000;
 const WBM_BASE: u32 = 0x00a3_4000;
+const TCL_BASE: u32 = 0x00a4_4000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -90,7 +91,10 @@ impl Cmem {
         let conversion = device(WBM_BASE + 0x94);
         let old = io.read32(conversion)?;
         // Patch 733: rings 0,1,2,3,5. Preserve unrelated register bits.
-        io.write32(conversion, old | 0x15e)
+        io.write32(
+            conversion,
+            old | crate::release_layout::WAVE7.conversion_mask() | 0x100,
+        )
     }
 }
 
@@ -101,32 +105,271 @@ const fn device(offset: u32) -> Register {
     }
 }
 
+/// Logical owner of each common UMAC ring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Memory {
-    pub rings: [DmaRegion; REO_COUNT],
-    /// The same device-wide RDP table used by CE.
-    pub read_pointers: DmaRegion,
-    /// Real MSI assignments on QCN6432; direct IRQs on IPQ5332.
-    pub msi: [Option<Msi>; REO_COUNT],
+pub enum Role {
+    ReoDestination(u8),
+    LinkRelease,
+    Tcl(u8),
+    TxCompletion(u8),
+    Reinject,
+    RxRelease,
+    Exception,
+    ReoCommand,
+    ReoStatus,
 }
 
-/// Validate the entire configuration before changing hardware. Platform
-/// retains ownership of every DMA allocation, including on partial failure.
+/// Physical ring specification shared by both Wave 7 chips.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RingSpec {
+    pub role: Role,
+    pub id: u8,
+    pub direction: Direction,
+    base: u32,
+    head: u32,
+    pub descriptor_bytes: u32,
+    /// Actual group in the QCN6432 external interrupt mask, before modulo
+    /// assignment to the allocated DP MSI vectors.
+    pub msi_group: Option<u8>,
+}
+
+impl RingSpec {
+    #[must_use = "allocate the exact selected profile geometry"]
+    pub const fn entries(self, profile: MemoryProfile) -> u32 {
+        match self.role {
+            Role::ReoDestination(_) | Role::ReoStatus => 2048,
+            Role::LinkRelease => 64,
+            Role::Tcl(_) => 512,
+            Role::TxCompletion(_) => match profile {
+                MemoryProfile::Default => 32768,
+                MemoryProfile::Low512 | MemoryProfile::Low256 => 16384,
+            },
+            Role::Reinject => 32,
+            Role::RxRelease => match profile {
+                MemoryProfile::Default => 16384,
+                MemoryProfile::Low512 | MemoryProfile::Low256 => 8192,
+            },
+            Role::Exception => 128,
+            Role::ReoCommand => 256,
+        }
+    }
+
+    fn plan(
+        self,
+        profile: MemoryProfile,
+        pointers: DmaRegion,
+        ring: DmaRegion,
+        msi: Option<Msi>,
+    ) -> Result<srng_hw::Plan, Error> {
+        let (batch_entries, timer_us) = match self.role {
+            Role::ReoDestination(_) => (128, 500),
+            Role::TxCompletion(_) => (256, 1000),
+            _ => (1, 256),
+        };
+        let geometry = Geometry::new(self.entries(profile), self.descriptor_bytes)?;
+        Ok(srng_hw::Plan::new(Parameters {
+            registers: Registers::new(Space::Device, self.base, self.head)?,
+            direction: self.direction,
+            ring_id: self.id,
+            geometry,
+            ring,
+            remote: pointers.slice(u32::from(self.id) * 4, 4)?,
+            interrupt: Interrupt {
+                msi,
+                batch_entries,
+                timer_us,
+                low_entries: 0,
+            },
+        })?)
+    }
+}
+
+const fn reo(index: u8) -> RingSpec {
+    RingSpec {
+        role: Role::ReoDestination(index),
+        id: index + 1,
+        direction: Direction::Destination,
+        base: REO_BASE + 0x500 + index as u32 * 0x78,
+        head: REO_BASE + 0x3048 + index as u32 * 8,
+        descriptor_bytes: crate::rx_wire::RECEIVE_BYTES as u32,
+        msi_group: Some(index + 4),
+    }
+}
+
+const fn tcl(index: u8) -> RingSpec {
+    RingSpec {
+        role: Role::Tcl(index),
+        id: 24 + index,
+        direction: Direction::Source,
+        base: TCL_BASE + 0x910 + index as u32 * 0x78,
+        head: TCL_BASE + 0x2000 + index as u32 * 8,
+        descriptor_bytes: crate::tcl::COMMAND_BYTES as u32,
+        msi_group: None,
+    }
+}
+
+const fn release(role: Role, physical: u8, group: u8) -> RingSpec {
+    RingSpec {
+        role,
+        id: 128 + physical,
+        direction: Direction::Destination,
+        base: WBM_BASE + 0xe08 + physical as u32 * 0x78,
+        head: WBM_BASE + 0x30c8 + physical as u32 * 8,
+        descriptor_bytes: crate::wbm::COMPLETION_BYTES as u32,
+        msi_group: Some(group),
+    }
+}
+
+/// Allocation inventory. REO destinations precede the common rings in the
+/// array, but initialization follows the original common-ring-first order.
+pub const RINGS: [RingSpec; RING_COUNT] = [
+    reo(0),
+    reo(1),
+    reo(2),
+    reo(3),
+    RingSpec {
+        role: Role::LinkRelease,
+        id: 121,
+        direction: Direction::Source,
+        base: WBM_BASE + 0x37c,
+        head: WBM_BASE + 0x3010,
+        descriptor_bytes: crate::wbm::COMPLETION_BYTES as u32,
+        msi_group: None,
+    },
+    tcl(0),
+    release(Role::TxCompletion(0), 0, 0),
+    tcl(1),
+    release(Role::TxCompletion(1), 1, 1),
+    tcl(2),
+    release(Role::TxCompletion(2), 2, 2),
+    tcl(3),
+    release(Role::TxCompletion(3), 3, 11),
+    RingSpec {
+        role: Role::Reinject,
+        id: 16,
+        direction: Direction::Source,
+        base: REO_BASE + 0x320,
+        head: REO_BASE + 0x3028,
+        descriptor_bytes: 32,
+        msi_group: None,
+    },
+    release(Role::RxRelease, 5, 3),
+    RingSpec {
+        role: Role::Exception,
+        id: 0,
+        direction: Direction::Destination,
+        base: REO_BASE + 0x8c0,
+        head: REO_BASE + 0x3088,
+        descriptor_bytes: crate::rx_wire::RECEIVE_BYTES as u32,
+        msi_group: Some(3),
+    },
+    RingSpec {
+        role: Role::ReoCommand,
+        id: 20,
+        direction: Direction::Source,
+        base: REO_BASE + 0x2a8,
+        head: REO_BASE + 0x3020,
+        descriptor_bytes: crate::reo_wire::COMMAND_BYTES as u32,
+        msi_group: None,
+    },
+    RingSpec {
+        role: Role::ReoStatus,
+        id: 21,
+        direction: Direction::Destination,
+        base: REO_BASE + 0xaa0,
+        head: REO_BASE + 0x30a8,
+        descriptor_bytes: crate::reo_wire::STATUS_BYTES as u32,
+        msi_group: Some(3),
+    },
+];
+
+fn configure_reo<I: Io>(io: &mut I) -> Result<(), I::Error> {
+    let enable = device(REO_BASE);
+    let old = io.read32(enable)?;
+    io.write32(enable, old | 0xc)?;
+    let misc = device(REO_BASE + 0xb9c);
+    let old = io.read32(misc)?;
+    // Fragments and BARs both go to REO2SW0 (exception ring).
+    io.write32(misc, old & !(0xff << 17))?;
+    for (offset, timeout) in [
+        (0xb28, 100_000),
+        (0xb2c, 100_000),
+        (0xb30, 100_000),
+        (0xb34, 40_000),
+    ] {
+        io.write32(device(REO_BASE + offset), timeout)?;
+    }
+    // Hash routes repeat SW1, SW2, SW3, SW4.
+    for offset in [0xc, 0x10] {
+        io.write32(device(REO_BASE + offset), 0x4321_4321)?;
+    }
+    Ok(())
+}
+
+/// The one DP MSI vector allocation supplied by the PCI platform.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MsiRange {
+    address: u64,
+    first_data: u32,
+    count: NonZeroU32,
+}
+
+impl MsiRange {
+    /// # Errors
+    /// Requires a valid aligned DMA address and a representable data range.
+    pub fn new(address: u64, first_data: u32, count: NonZeroU32) -> Result<Self, Error> {
+        DmaRegion::new(address, 4)?;
+        if address == 0
+            || !address.is_multiple_of(4)
+            || first_data.checked_add(count.get() - 1).is_none()
+        {
+            return Err(Error::Interrupt);
+        }
+        Ok(Self {
+            address,
+            first_data,
+            count,
+        })
+    }
+
+    #[must_use = "use the reference modulo mapping of interrupt groups to MSI vectors"]
+    pub const fn group(self, group: u8) -> Msi {
+        Msi {
+            address: self.address,
+            data: self.first_data + group as u32 % self.count.get(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Memory {
+    pub rings: [DmaRegion; RING_COUNT],
+    /// The same device-wide RDP table used by CE.
+    pub read_pointers: DmaRegion,
+    /// Platform DP vector range on QCN6432, absent on direct IPQ5332.
+    pub msi: Option<MsiRange>,
+}
+
+/// Validate the complete configuration before changing hardware.
 #[derive(Debug)]
 pub struct Plan {
     init: wmi_init::Plan,
     cmem: Cmem,
     read_pointers: DmaRegion,
-    rings: [srng_hw::Plan; REO_COUNT],
+    msi: Option<MsiRange>,
+    rings: [srng_hw::Plan; RING_COUNT],
 }
 
 impl Plan {
     /// # Errors
     /// Rejects overlapping regions, missing pointer slots, invalid geometry
     /// and MSI assignments inconsistent with the physical chip.
-    pub fn new(init: wmi_init::Plan, cmem: Cmem, memory: Memory) -> Result<Self, Error> {
+    pub fn new(init: wmi_init::Plan, cmem: Cmem, memory: &Memory) -> Result<Self, Error> {
         if cmem.boot != init.boot {
             return Err(Error::WrongBoot);
+        }
+        if (init.chip() == crate::ce_hw::Chip::Qcn6432) != memory.msi.is_some() {
+            return Err(Error::Interrupt);
         }
         for (index, ring) in memory.rings.iter().enumerate() {
             if ring.overlaps(memory.read_pointers)
@@ -137,86 +380,68 @@ impl Plan {
                 return Err(Error::Hardware(srng_hw::Error::Overlap));
             }
         }
-        let [first, second, third, fourth] = memory.rings;
-        let [irq0, irq1, irq2, irq3] = memory.msi;
-        let build =
-            |index, ring, msi| reo_plan(init.chip(), memory.read_pointers, index, ring, msi);
+        let build = |index: usize| {
+            RINGS[index].plan(
+                init.profile(),
+                memory.read_pointers,
+                memory.rings[index],
+                RINGS[index]
+                    .msi_group
+                    .and_then(|group| memory.msi.map(|range| range.group(group))),
+            )
+        };
+        let mut rings = [build(0)?; RING_COUNT];
+        for (index, ring) in rings.iter_mut().enumerate().skip(1) {
+            *ring = build(index)?;
+        }
         Ok(Self {
             init,
             cmem,
             read_pointers: memory.read_pointers,
-            rings: [
-                build(0, first, irq0)?,
-                build(1, second, irq1)?,
-                build(2, third, irq2)?,
-                build(3, fourth, irq3)?,
-            ],
+            msi: memory.msi,
+            rings,
         })
     }
 
-    /// Initialize cookie-conversion registers and every REO destination ring
-    /// in reference order. No descriptor or pointer storage may be released
-    /// on failure until the platform fences the hardware.
+    #[must_use = "claim only the matching coherent RDP slots"]
+    pub fn parameters(&self) -> [Parameters; RING_COUNT] {
+        self.rings.each_ref().map(srng_hw::Plan::parameters)
+    }
+
+    /// Initialize common UMAC rings, REO routing and cookie conversion.
     ///
+    /// The REO command owner writes the full slot-numbered descriptor before
+    /// publication, so pre-seeding unused command headers is unnecessary.
     /// # Errors
     /// Propagates the first failed MMIO or DMA operation; no witness escapes.
     pub fn initialize<I: Io>(self, io: &mut I) -> Result<Initialized, I::Error> {
         self.cmem.configure(io)?;
-        let parameters = self.rings.each_ref().map(srng_hw::Plan::parameters);
-        for ring in self.rings {
+        let parameters = self.parameters();
+        for ring in &self.rings[4..] {
+            ring.initialize(io)?;
+        }
+        configure_reo(io)?;
+        for ring in &self.rings[..4] {
             ring.initialize(io)?;
         }
         Ok(Initialized {
             init: self.init,
             cmem: self.cmem,
             read_pointers: self.read_pointers,
+            msi: self.msi,
             rings: parameters,
         })
     }
 }
 
-fn reo_plan(
-    chip: crate::ce_hw::Chip,
-    pointers: DmaRegion,
-    index: u8,
-    ring: DmaRegion,
-    msi: Option<Msi>,
-) -> Result<srng_hw::Plan, Error> {
-    if (chip == crate::ce_hw::Chip::Qcn6432) != msi.is_some() {
-        return Err(Error::Interrupt);
-    }
-    // Both chips' REO1 base = 0x500, stride = 0x78; HP stride = 8.
-    let index = u32::from(index);
-    let id = u8::try_from(index + 1).map_err(|_| Error::Hardware(srng_hw::Error::Field))?;
-    let geometry = Geometry::new(REO_ENTRIES, REO_DESCRIPTOR_BYTES)?;
-    Ok(srng_hw::Plan::new(Parameters {
-        registers: Registers::new(
-            Space::Device,
-            REO_BASE + 0x500 + index * 0x78,
-            REO_BASE + 0x3048 + index * 8,
-        )?,
-        direction: Direction::Destination,
-        ring_id: id,
-        geometry,
-        ring,
-        remote: pointers.slice(u32::from(id) * 4, 4)?,
-        interrupt: Interrupt {
-            msi,
-            batch_entries: 128,
-            timer_us: 500,
-            low_entries: 0,
-        },
-    })?)
-}
-
-/// Witness for initialized pre-INIT hardware. It does not claim that the
-/// PPT/SPT contents, remaining datapath rings or HTT setup are operational.
+/// Witness for initialized pre-INIT hardware.
 #[derive(Debug)]
 pub struct Initialized {
     init: wmi_init::Plan,
     cmem: Cmem,
     read_pointers: DmaRegion,
-    rings: [Parameters; REO_COUNT],
+    msi: Option<MsiRange>,
+    rings: [Parameters; RING_COUNT],
 }
 
 impl Initialized {
@@ -235,8 +460,16 @@ impl Initialized {
         self.read_pointers
     }
 
+    #[must_use = "share one DP vector range with firmware-managed rings"]
+    pub const fn msi(&self, group: u8) -> Option<Msi> {
+        match self.msi {
+            Some(range) => Some(range.group(group)),
+            None => None,
+        }
+    }
+
     #[must_use = "construct consumers with the actual initialized DMA geometry"]
-    pub const fn rings(&self) -> &[Parameters; REO_COUNT] {
+    pub const fn rings(&self) -> &[Parameters; RING_COUNT] {
         &self.rings
     }
 }

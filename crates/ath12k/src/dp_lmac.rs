@@ -6,7 +6,6 @@
 //! allocations to firmware; successful CE publication is not an ACK.
 
 use crate::{
-    ce_hw::Chip,
     dp_hw,
     htt::{self, Addresses, Interrupt, RingSetup, Role, Swaps},
     rx_compact,
@@ -23,7 +22,6 @@ const DMAC_START: u32 = 160;
 pub enum Error {
     Hardware(srng_hw::Error),
     Wire(htt::Error),
-    Interrupt,
     WorkerClaim,
     WrongBoot,
 }
@@ -102,9 +100,6 @@ impl Kind {
 pub struct Memory {
     pub rings: [DmaRegion; RING_COUNT],
     pub write_pointers: DmaRegion,
-    /// Monitor destination is the only one of these rings routed to a
-    /// downstream QCN6432 DP MSI group. IPQ5332 uses direct interrupts.
-    pub monitor_msi: Option<Msi>,
 }
 
 /// The allocation layout used by both the native ring owner and HTT.
@@ -199,9 +194,6 @@ impl Plan {
     /// unrepresentable wire geometry.
     pub fn new(hardware: &dp_hw::Initialized, memory: Memory) -> Result<Self, Error> {
         let init = *hardware.init();
-        if (init.chip() == Chip::Qcn6432) != memory.monitor_msi.is_some() {
-            return Err(Error::Interrupt);
-        }
         let rdp = hardware.read_pointers();
         let wrp = memory.write_pointers;
         let regions = [memory.rings[0], memory.rings[1], memory.rings[2], rdp, wrp];
@@ -221,7 +213,7 @@ impl Plan {
             rings: [
                 build(Kind::Refill, refill, None)?,
                 build(Kind::MonitorBuffer, monitor, None)?,
-                build(Kind::MonitorDestination, destination, memory.monitor_msi)?,
+                build(Kind::MonitorDestination, destination, hardware.msi(8))?,
             ],
         })
     }

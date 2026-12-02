@@ -1507,7 +1507,7 @@ fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), Stri
         let init = wmi_fixture::profile_plan(PIPE.boot, endpoint, chip, MemoryProfile::Default)?;
         let memory = wmi_fixture::dp_memory(chip)?;
         let mut io = DpIo::default();
-        let hardware = check(check(dp_hw::Plan::new(init, cmem, memory))?.initialize(&mut io))?;
+        let hardware = check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
         assert_eq!(hardware.init(), &init);
         assert_eq!(hardware.cmem(), cmem);
         assert_eq!(
@@ -1523,7 +1523,7 @@ fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), Stri
                 DpWrite::Register(0x00a3_4094, 0x8000_015e),
             ]
         );
-        for (index, ring) in hardware.rings().iter().enumerate() {
+        for (index, ring) in hardware.rings()[..4].iter().enumerate() {
             let i = check(u32::try_from(index))?;
             let base = 0x00a3_8500 + i * 0x78;
             assert_eq!(u32::from(ring.ring_id), i + 1);
@@ -1559,7 +1559,7 @@ fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), Stri
                 fail_at: Some(fail_at),
             };
             assert_eq!(
-                check(dp_hw::Plan::new(init, cmem, memory))?
+                check(dp_hw::Plan::new(init, cmem, &memory))?
                     .initialize(&mut failed)
                     .err(),
                 Some("bus")
@@ -1596,31 +1596,31 @@ fn datapath_preflights_every_region_and_boot_before_mmio() -> Result<(), String>
         },
     ))?;
     assert_eq!(
-        dp_hw::Plan::new(plan, stale, memory).err(),
+        dp_hw::Plan::new(plan, stale, &memory).err(),
         Some(Error::WrongBoot)
     );
     let mut invalid = memory;
     invalid.rings[3] = invalid.rings[0];
     assert_eq!(
-        dp_hw::Plan::new(plan, cmem, invalid).err(),
+        dp_hw::Plan::new(plan, cmem, &invalid).err(),
         Some(Error::Hardware(srng_hw::Error::Overlap))
     );
     invalid = memory;
     invalid.read_pointers = check(DmaRegion::new(0x1004_0000, 16))?;
     assert_eq!(
-        dp_hw::Plan::new(plan, cmem, invalid).err(),
+        dp_hw::Plan::new(plan, cmem, &invalid).err(),
         Some(Error::Hardware(srng_hw::Error::Extent))
     );
     invalid = memory;
-    invalid.msi[3] = None;
+    invalid.msi = None;
     assert_eq!(
-        dp_hw::Plan::new(plan, cmem, invalid).err(),
+        dp_hw::Plan::new(plan, cmem, &invalid).err(),
         Some(Error::Interrupt)
     );
     for (start, size) in [
         (0, 8192),
         (1, 8192),
-        (0x0010_0000, 8191),
+        (0x0010_0000, 4095),
         (0x1_0000_0000, 8192),
         (0xffff_fffc, 8192),
     ] {
@@ -1632,14 +1632,8 @@ fn datapath_preflights_every_region_and_boot_before_mmio() -> Result<(), String>
     Ok(())
 }
 
-fn lmac_memory(
-    chip: wireless_ath12k::ce_hw::Chip,
-) -> Result<wireless_ath12k::dp_lmac::Memory, String> {
-    use wireless_ath12k::{
-        ce_hw::Chip,
-        dp_lmac::Memory,
-        srng_hw::{DmaRegion, Msi},
-    };
+fn lmac_memory() -> Result<wireless_ath12k::dp_lmac::Memory, String> {
+    use wireless_ath12k::{dp_lmac::Memory, srng_hw::DmaRegion};
     Ok(Memory {
         rings: [
             check(DmaRegion::new(0x1010_0000, 32768))?,
@@ -1647,10 +1641,6 @@ fn lmac_memory(
             check(DmaRegion::new(0x1014_0000, 129_472))?,
         ],
         write_pointers: check(DmaRegion::new(0x1016_0000, 256))?,
-        monitor_msi: (chip == Chip::Qcn6432).then_some(Msi {
-            address: 0x2000_0000,
-            data: 2,
-        }),
     })
 }
 
@@ -1670,7 +1660,7 @@ fn lmac_profiles_preserve_exact_geometry_and_pointer_slots() -> Result<(), Strin
         ] {
             let init = wmi_fixture::profile_plan(PIPE.boot, endpoint, chip, profile)?;
             let hardware = wmi_fixture::hardware(init)?;
-            let memory = lmac_memory(chip)?;
+            let memory = lmac_memory()?;
             let plan = check(Plan::new(&hardware, memory))?;
             let mut expected = Vec::new();
             for (index, (ring, kind)) in plan
@@ -1754,15 +1744,14 @@ fn lmac_profiles_preserve_exact_geometry_and_pointer_slots() -> Result<(), Strin
 }
 
 #[test]
-fn lmac_preflight_rejects_overlaps_short_storage_and_irq_mismatch() -> Result<(), String> {
+fn lmac_preflight_rejects_overlaps_and_short_storage() -> Result<(), String> {
     use wireless_ath12k::{
-        ce_hw::Chip,
         dp_lmac::{Error, Plan},
         srng_hw::{self, DmaRegion},
     };
     let init = wmi_fixture::plan(PIPE.boot, Endpoint::new(1).ok_or("endpoint")?)?;
     let hardware = wmi_fixture::hardware(init)?;
-    let memory = lmac_memory(Chip::Qcn6432)?;
+    let memory = lmac_memory()?;
     let mut invalid = memory;
     invalid.rings[1] = invalid.rings[0];
     assert_eq!(
@@ -1781,9 +1770,6 @@ fn lmac_preflight_rejects_overlaps_short_storage_and_irq_mismatch() -> Result<()
         Plan::new(&hardware, invalid).err(),
         Some(Error::Hardware(srng_hw::Error::Extent))
     );
-    invalid = memory;
-    invalid.monitor_msi = None;
-    assert_eq!(Plan::new(&hardware, invalid).err(), Some(Error::Interrupt));
     Ok(())
 }
 
@@ -1796,9 +1782,8 @@ fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
     let (mut transport, _) = radio_initialized()?;
     let init = *transport.radio_ready().ok_or("radio")?.plan();
     let hardware = wmi_fixture::hardware(init)?;
-    let rings = check(
-        check(Plan::new(&hardware, lmac_memory(init.chip())?))?.initialize(&mut DpIo::default()),
-    )?;
+    let rings =
+        check(check(Plan::new(&hardware, lmac_memory()?))?.initialize(&mut DpIo::default()))?;
     assert_eq!(
         transport.begin_lmac(&rings),
         Err(transport::Error::HttNotReady)
@@ -1917,7 +1902,7 @@ fn lmac_worker_inventory_preserves_unclaimed_allocations_and_rejects_rebinding()
     };
     let init = wmi_fixture::plan(PIPE.boot, Endpoint::new(1).ok_or("endpoint")?)?;
     let hardware = wmi_fixture::hardware(init)?;
-    let memory = lmac_memory(init.chip())?;
+    let memory = lmac_memory()?;
     let initialized = check(check(Plan::new(&hardware, memory))?.initialize(&mut DpIo::default()))?;
     let mut workers = Workers::new(initialized);
     assert_eq!(
@@ -1956,5 +1941,150 @@ fn lmac_worker_inventory_preserves_unclaimed_allocations_and_rejects_rebinding()
         );
         assert_eq!(workers.initialized().rings()[index], expected);
     }
+    Ok(())
+}
+
+#[test]
+fn common_umac_ring_inventory_matches_both_chips_and_all_profiles() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip, dp_hw, qmi_target::DeviceMemory, srng_hw::Direction, wmi_init::MemoryProfile,
+    };
+    // HAL id, default entries, reduced entries, bytes, base, head, MSI group.
+    let expected = [
+        (1, 2048, 2048, 32, 0x00a3_8500, 0x00a3_b048, Some(4)),
+        (2, 2048, 2048, 32, 0x00a3_8578, 0x00a3_b050, Some(5)),
+        (3, 2048, 2048, 32, 0x00a3_85f0, 0x00a3_b058, Some(6)),
+        (4, 2048, 2048, 32, 0x00a3_8668, 0x00a3_b060, Some(7)),
+        (121, 64, 64, 32, 0x00a3_437c, 0x00a3_7010, None),
+        (24, 512, 512, 32, 0x00a4_4910, 0x00a4_6000, None),
+        (128, 32768, 16384, 32, 0x00a3_4e08, 0x00a3_70c8, Some(0)),
+        (25, 512, 512, 32, 0x00a4_4988, 0x00a4_6008, None),
+        (129, 32768, 16384, 32, 0x00a3_4e80, 0x00a3_70d0, Some(1)),
+        (26, 512, 512, 32, 0x00a4_4a00, 0x00a4_6010, None),
+        (130, 32768, 16384, 32, 0x00a3_4ef8, 0x00a3_70d8, Some(2)),
+        (27, 512, 512, 32, 0x00a4_4a78, 0x00a4_6018, None),
+        (131, 32768, 16384, 32, 0x00a3_4f70, 0x00a3_70e0, Some(11)),
+        (16, 32, 32, 32, 0x00a3_8320, 0x00a3_b028, None),
+        (133, 16384, 8192, 32, 0x00a3_5060, 0x00a3_70f0, Some(3)),
+        (0, 128, 128, 32, 0x00a3_88c0, 0x00a3_b088, Some(3)),
+        (20, 256, 256, 48, 0x00a3_82a8, 0x00a3_b020, None),
+        (21, 2048, 2048, 112, 0x00a3_8aa0, 0x00a3_b0a8, Some(3)),
+    ];
+    let endpoint = Endpoint::new(1).ok_or("endpoint")?;
+    let cmem = check(dp_hw::Cmem::new(
+        PIPE.boot,
+        DeviceMemory {
+            start: 0x0010_0000,
+            size: 4096,
+        },
+    ))?;
+    for chip in [Chip::Ipq5332, Chip::Qcn6432] {
+        for profile in [
+            MemoryProfile::Default,
+            MemoryProfile::Low512,
+            MemoryProfile::Low256,
+        ] {
+            let init = wmi_fixture::profile_plan(PIPE.boot, endpoint, chip, profile)?;
+            let memory = wmi_fixture::dp_memory(chip)?;
+            let mut io = DpIo::default();
+            let hardware =
+                check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
+            for ((ring, spec), (id, default, low, bytes, base, head, group)) in
+                hardware.rings().iter().zip(dp_hw::RINGS).zip(expected)
+            {
+                let entries = if profile == MemoryProfile::Default {
+                    default
+                } else {
+                    low
+                };
+                assert_eq!(ring.ring_id, id);
+                assert_eq!(spec.msi_group, group);
+                assert_eq!(ring.geometry.entries(), entries);
+                assert_eq!(ring.geometry.stride_words(), bytes / 4);
+                assert_eq!(
+                    ring.remote,
+                    check(memory.read_pointers.slice(u32::from(id) * 4, 4))?
+                );
+                assert_eq!(ring.registers.doorbell(Direction::Source).offset, head);
+                assert_eq!(
+                    ring.direction,
+                    if group.is_some() {
+                        Direction::Destination
+                    } else {
+                        Direction::Source
+                    }
+                );
+                assert_eq!(
+                    ring.interrupt.msi,
+                    group.and_then(|group| memory.msi.map(|range| range.group(group)))
+                );
+                let region = check(ring.ring.slice(0, entries * bytes))?;
+                assert!(io.trace.contains(&DpWrite::Zero(region)));
+                assert!(
+                    io.trace
+                        .contains(&DpWrite::Register(base + 4, entries * (bytes / 4) << 8))
+                );
+                let irq = if ring.direction == Direction::Source {
+                    base + 0x30
+                } else {
+                    base + 0x24
+                };
+                let (batch, timer) = if (1..=4).contains(&id) {
+                    (128, 62)
+                } else if (128..=131).contains(&id) {
+                    (256, 125)
+                } else if group.is_some() {
+                    (1, 32)
+                } else {
+                    (1, 256)
+                };
+                assert!(io.trace.contains(&DpWrite::Register(
+                    irq,
+                    (timer << 16) | (batch * (bytes / 4))
+                )));
+            }
+            assert_reo_routing(&io.trace);
+        }
+    }
+    Ok(())
+}
+
+fn assert_reo_routing(trace: &[DpWrite]) {
+    let expected = [
+        DpWrite::Read(0x00a3_8000),
+        DpWrite::Register(0x00a3_8000, 0x8000_000c),
+        DpWrite::Read(0x00a3_8b9c),
+        DpWrite::Register(0x00a3_8b9c, 0x8000_0000),
+        DpWrite::Register(0x00a3_8b28, 100_000),
+        DpWrite::Register(0x00a3_8b2c, 100_000),
+        DpWrite::Register(0x00a3_8b30, 100_000),
+        DpWrite::Register(0x00a3_8b34, 40_000),
+        DpWrite::Register(0x00a3_800c, 0x4321_4321),
+        DpWrite::Register(0x00a3_8010, 0x4321_4321),
+    ];
+    assert!(
+        trace
+            .windows(expected.len())
+            .any(|events| events == expected)
+    );
+}
+
+#[test]
+fn dp_msi_range_is_shared_and_checks_overflow() -> Result<(), String> {
+    use core::num::NonZeroU32;
+    use wireless_ath12k::dp_hw::{Error, MsiRange};
+    let count = NonZeroU32::MIN.saturating_add(3);
+    let range = check(MsiRange::new(0x2000_0000, 20, count))?;
+    for group in 0..=u8::MAX {
+        let msi = range.group(group);
+        assert_eq!(msi.address, 0x2000_0000);
+        assert_eq!(msi.data, 20 + u32::from(group) % 4);
+    }
+    assert_eq!(
+        MsiRange::new(0x2000_0000, u32::MAX, count),
+        Err(Error::Interrupt)
+    );
+    assert_eq!(MsiRange::new(0, 20, count), Err(Error::Interrupt));
+    assert_eq!(MsiRange::new(0x2000_0001, 20, count), Err(Error::Interrupt));
     Ok(())
 }
