@@ -100,6 +100,10 @@ impl Mailbox {
         )
     }
 
+    pub(crate) const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
     /// May be called from an IRQ or poll worker. The original skb owners
     /// move into the queue without allocation or payload copying.
     pub(crate) fn submit(&self, epoch: Epoch, frame: &mut Frame<'_, CpuPacket>) -> Result {
@@ -156,6 +160,10 @@ impl Mailbox {
         if advanced { Ok(()) } else { Err(EOVERFLOW) }
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
     pub(crate) fn close(&self) {
         self.state.lock().closed = true;
         self.changed.notify_all();
@@ -195,9 +203,28 @@ impl Mailbox {
     }
 
     fn receive(&self, scratch: &mut [u8], deadline_ms: u64) -> Result<Option<Received>> {
-        let Some(mut record) = self.take_record(deadline_ms)? else {
+        let Some(record) = self.take_record(deadline_ms)? else {
             return Ok(None);
         };
+        self.copy_record(record, scratch).map(Some)
+    }
+
+    /// Idle command maintenance must not wait for an event that has not
+    /// arrived. The same record pool and copy path serve both consumers.
+    pub(crate) fn try_receive(&self, scratch: &mut [u8]) -> Result<Option<Received>> {
+        let record = {
+            let mut state = self.state.lock();
+            if state.closed {
+                return Err(EPIPE);
+            }
+            state.ready.pop()
+        };
+        record
+            .map(|record| self.copy_record(record, scratch))
+            .transpose()
+    }
+
+    fn copy_record(&self, mut record: Record, scratch: &mut [u8]) -> Result<Received> {
         // Contiguous copy and skb destruction can be large: neither is
         // performed under the IRQ-save lock.
         let result = if record.epoch() == Some(self.epoch) {
@@ -225,10 +252,10 @@ impl Mailbox {
             self.changed.notify_all();
         }
         let len = result?;
-        Ok(Some(Received {
+        Ok(Received {
             epoch: self.epoch,
             len,
-        }))
+        })
     }
 
     fn wait_tx(&self, cursor: &mut Progress, deadline_ms: u64) -> Result {
@@ -260,20 +287,28 @@ pub(crate) trait Events {
 pub(crate) struct MailboxLink<'a, E> {
     mailbox: Arc<Mailbox>,
     events: &'a mut E,
-    tx: [Progress; 2],
+    tx: &'a mut [Progress; 2],
 }
 
 impl<'a, E> MailboxLink<'a, E> {
-    pub(crate) fn new(mailbox: Arc<Mailbox>, events: &'a mut E) -> Self {
+    pub(crate) fn new(mailbox: Arc<Mailbox>, events: &'a mut E, tx: &'a mut [Progress; 2]) -> Self {
         Self {
             mailbox,
             events,
-            tx: [Progress::default(); 2],
+            tx,
         }
     }
 }
 
 impl<E: Events> Queues for MailboxLink<'_, E> {
+    fn admit(&self) -> Result {
+        if self.mailbox.is_closed() {
+            Err(EPIPE)
+        } else {
+            Ok(())
+        }
+    }
+
     fn wait_tx(&mut self, ring: RingKind, deadline_ms: u64) -> Result {
         let cursor = match ring {
             RingKind::TxMcu => &mut self.tx[0],
@@ -298,6 +333,7 @@ impl<E: Events> Queues for MailboxLink<'_, E> {
 pub(crate) struct Router<'a, S> {
     pub(crate) mailbox: &'a Mailbox,
     pub(crate) other: &'a mut S,
+    pub(crate) submitted: bool,
 }
 
 impl<S: ReceiveSink> ReceiveSink for Router<'_, S> {
@@ -309,7 +345,9 @@ impl<S: ReceiveSink> ReceiveSink for Router<'_, S> {
         frame: &mut Frame<'_, CpuPacket>,
     ) -> Result {
         if packet == PacketKind::McuEvent {
-            self.mailbox.submit(epoch, frame)
+            self.mailbox.submit(epoch, frame)?;
+            self.submitted = true;
+            Ok(())
         } else {
             self.other.frame(epoch, kind, packet, frame)
         }

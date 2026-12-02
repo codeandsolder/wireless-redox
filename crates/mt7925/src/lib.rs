@@ -15,6 +15,7 @@ pub mod inbox;
 pub mod mcu;
 pub mod mmio;
 pub mod pci;
+pub mod plane;
 pub mod ring;
 pub mod rx;
 pub mod session;

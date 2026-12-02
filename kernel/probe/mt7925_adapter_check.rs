@@ -24,3 +24,14 @@ mod mt7925;
 #[allow(dead_code, reason = "compile-only MT7925 MCU mailbox qualification")]
 #[path = "../adapter/mt7925_inbox.rs"]
 mod mt7925_inbox;
+
+#[allow(dead_code, reason = "compile-only MT7925 IRQ worker qualification")]
+#[path = "../adapter/mt7925_irq.rs"]
+mod mt7925_irq;
+
+#[allow(
+    dead_code,
+    reason = "compile-only MT7925 WFDMA worker service qualification"
+)]
+#[path = "../adapter/mt7925_service.rs"]
+mod mt7925_service;

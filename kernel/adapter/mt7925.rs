@@ -61,6 +61,10 @@ impl Bar {
         Self { epoch, region }
     }
 
+    pub(crate) const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
     pub(crate) fn into_registers(self) -> mmio::Registers<Self> {
         let bytes = self.region.io().maxsize() as u64;
         mmio::Registers::new(self, bytes)
@@ -155,6 +159,10 @@ pub(crate) struct HardwareRing {
 }
 
 impl HardwareRing {
+    pub(crate) const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
     pub(crate) const fn memory(&self) -> RingMemory {
         self.memory
     }
@@ -272,6 +280,8 @@ pub(crate) type ReceiveRing = ring::Ring<HardwareRing, Slots<streaming::Rx>>;
 /// The PCI owner supplies the sleepable TX/RX wait queues and dispatches
 /// unsolicited events. It must not hold an IRQ spinlock over these waits.
 pub(crate) trait Queues {
+    /// Reject new mappings once the command epoch is closing.
+    fn admit(&self) -> Result;
     fn wait_tx(&mut self, ring: RingKind, deadline_ms: u64) -> Result;
     fn receive(&mut self, scratch: &mut [u8], deadline_ms: u64) -> Result<Option<Received>>;
     fn event(&mut self, event: Event<'_>) -> Result;
@@ -294,6 +304,7 @@ impl<Q: Queues> dma_link::Platform for Platform<'_, Q> {
     type Mapping = streaming::Tx;
 
     fn map(&mut self, first: &[u8], second: &[u8]) -> Result<dma_link::Mapping<Self::Mapping>> {
+        self.queues.admit()?;
         streaming::Tx::prepare_mt7925(self.device.clone(), first, second)
     }
 
@@ -485,6 +496,14 @@ impl ReceiveQueue {
             quarantine: None,
             faulted: false,
         })
+    }
+
+    pub(crate) const fn epoch(&self) -> Epoch {
+        self.ring.backend().epoch()
+    }
+
+    pub(crate) const fn kind(&self) -> RingKind {
+        self.ring.kind()
     }
 
     pub(crate) fn refill(

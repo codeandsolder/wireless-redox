@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use std::{cell::Cell, collections::BTreeMap, num::NonZeroU64, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    num::NonZeroU64,
+    rc::Rc,
+};
 use wireless_mt7925::{
-    boot::{Boot, DownloadError, Error, Phase, State, Time},
+    boot::{Boot, Control, DownloadError, Error, Phase, State, Time},
     dma,
     firmware::{Patch, PatchOutcome, Ram},
     mmio::{Address, Io, Registers},
@@ -118,6 +123,64 @@ impl Io for Mock {
 }
 
 #[derive(Debug)]
+struct ControlState {
+    regs: Registers<Mock>,
+    dma: dma::Controller,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct Port {
+    epoch: Epoch,
+    state: Rc<RefCell<ControlState>>,
+}
+
+impl Port {
+    fn new(backend: Mock) -> Self {
+        Self {
+            epoch: EPOCH,
+            state: Rc::new(RefCell::new(ControlState {
+                regs: Registers::new(backend, 0x20_0000),
+                dma: dma::Controller::new(),
+                closed: false,
+            })),
+        }
+    }
+
+    fn start_dma(&self) -> Result<(), String> {
+        let mut state = self.state.borrow_mut();
+        state.dma = dma_running(&mut state.regs)?;
+        Ok(())
+    }
+
+    fn into_backend(self) -> Result<Mock, String> {
+        let state = Rc::try_unwrap(self.state).map_err(|_| "retained test control")?;
+        Ok(state.into_inner().regs.into_backend())
+    }
+}
+
+impl Control for Port {
+    type BusError = u8;
+    type Bus = Mock;
+
+    fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    fn transaction<R>(
+        &mut self,
+        operation: impl FnOnce(&mut Registers<Mock>, &mut dma::Controller) -> Result<R, Error<u8>>,
+    ) -> Result<R, Error<u8>> {
+        let mut state = self.state.borrow_mut();
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        let ControlState { regs, dma, .. } = &mut *state;
+        operation(regs, dma)
+    }
+}
+
+#[derive(Debug)]
 struct MockLink {
     epoch: Epoch,
     misc: Rc<Cell<u32>>,
@@ -128,6 +191,8 @@ struct MockLink {
     clock: u64,
     power_ready: bool,
     final_ready: bool,
+    irq: Option<Rc<RefCell<ControlState>>>,
+    close_on_start: bool,
 }
 
 impl MockLink {
@@ -142,6 +207,8 @@ impl MockLink {
             clock: 0,
             power_ready: true,
             final_ready: true,
+            irq: None,
+            close_on_start: false,
         }
     }
 }
@@ -156,6 +223,16 @@ impl Link for MockLink {
         payload: &[u8],
     ) -> Result<(), Publication<u8>> {
         use wireless_mt7925::pci::RingKind;
+        if let Some(irq) = &self.irq {
+            // An interrupt can take the same exclusive register/controller
+            // owner while the boot caller is publishing a command.
+            let mut state = irq
+                .try_borrow_mut()
+                .map_err(|_| Publication::Unpublished(2))?;
+            if self.close_on_start && header.get(36) == Some(&2) {
+                state.closed = true;
+            }
+        }
         if ring == RingKind::TxFirmware {
             assert_eq!(header, []);
             self.scatter.push(payload.to_vec());
@@ -188,6 +265,11 @@ impl Link for MockLink {
     }
 
     fn receive(&mut self, scratch: &mut [u8], deadline_ms: u64) -> Result<Option<Received>, u8> {
+        if let Some(irq) = &self.irq {
+            let mut state = irq.try_borrow_mut().map_err(|_| 2_u8)?;
+            let ControlState { regs, dma, .. } = &mut *state;
+            dma.interrupt(regs).map_err(|_| 3_u8)?;
+        }
         let Some((id, seq, status)) = self.last.take() else {
             self.clock = deadline_ms;
             return Ok(None);
@@ -263,15 +345,15 @@ fn images() -> ([u8; 161], [u8; 77]) {
 fn complete_boot_and_runtime_ownership() -> Result<(), String> {
     let backend = Mock::new();
     let misc = Rc::clone(&backend.misc);
-    let mut regs = Registers::new(backend, 0x20_0000);
+    let mut port = Port::new(backend);
     let mut clock = Clock::default();
     let mut boot = Boot::new(DEVICE);
-    let chip = check(boot.reset_after_fence(&mut regs, &mut clock, EPOCH, true))?;
+    let chip = check(boot.reset_after_fence(&mut port, &mut clock, EPOCH, true))?;
     assert_eq!(chip.id, 0x7925);
     assert_eq!(chip.revision, 0x34);
     assert_eq!(clock.0, 52);
     assert_eq!(boot.state(), State::Reset);
-    let ctrl = dma_running(&mut regs)?;
+    port.start_dma()?;
     let (patch, ram) = images();
     let pair = (check(Patch::parse(&patch))?, check(Ram::parse(&ram))?);
     let mut session = Session::new(EPOCH);
@@ -280,7 +362,7 @@ fn complete_boot_and_runtime_ownership() -> Result<(), String> {
     {
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         assert_eq!(
-            check(boot.download(&mut regs, &mut clock, &ctrl, &mut transport, pair, true))?,
+            check(boot.download(&mut port, &mut clock, &mut transport, pair, true))?,
             PatchOutcome::Downloaded
         );
     }
@@ -290,19 +372,16 @@ fn complete_boot_and_runtime_ownership() -> Result<(), String> {
     assert_eq!(link.scatter, [vec![0x55], vec![0x66]]);
     assert_eq!(link.flushes, 2);
     assert_eq!(boot.epoch(), Some(EPOCH));
-    check(boot.release_to_firmware(&mut regs, &mut clock))?;
+    check(boot.release_to_firmware(&mut port, &mut clock))?;
     assert_eq!(boot.state(), State::FirmwareOwned);
-    check(boot.regain_from_firmware(&mut regs, &mut clock, true))?;
+    check(boot.regain_from_firmware(&mut port, &mut clock, true))?;
     assert_eq!(boot.state(), State::ResumePending);
-    check(regs.write(Address::Bar(0x2120), 0))?;
-    assert_eq!(
-        boot.resume_after_dma(&mut regs, &ctrl),
-        Err(Error::ReinitRequired)
-    );
-    check(regs.write(Address::Bar(0x2120), 2))?;
-    check(boot.resume_after_dma(&mut regs, &ctrl))?;
+    check(port.state.borrow_mut().regs.write(Address::Bar(0x2120), 0))?;
+    assert_eq!(boot.resume_after_dma(&mut port), Err(Error::ReinitRequired));
+    check(port.state.borrow_mut().regs.write(Address::Bar(0x2120), 2))?;
+    check(boot.resume_after_dma(&mut port))?;
     assert_eq!(boot.state(), State::Ready);
-    let backend = regs.into_backend();
+    let backend = port.into_backend()?;
     assert_eq!(backend.get(0x1801_1100), 2);
     assert_eq!(backend.get(0x1_0194), 1 << 8);
     assert_eq!(backend.own_requests, 6);
@@ -310,7 +389,7 @@ fn complete_boot_and_runtime_ownership() -> Result<(), String> {
 }
 
 #[test]
-fn ownership_reset_and_identity_failures_are_bounded() {
+fn ownership_reset_and_identity_failures_are_bounded() -> Result<(), String> {
     for case in 0..5 {
         let mut backend = Mock::new();
         let (expected, duration) = match case {
@@ -335,34 +414,35 @@ fn ownership_reset_and_identity_failures_are_bounded() {
                 (Error::Unavailable, 0)
             }
         };
-        let mut regs = Registers::new(backend, 0x20_0000);
+        let mut port = Port::new(backend);
         let mut clock = Clock::default();
         let mut boot = Boot::new(DEVICE);
         assert_eq!(
-            boot.reset_after_fence(&mut regs, &mut clock, EPOCH, true),
+            boot.reset_after_fence(&mut port, &mut clock, EPOCH, true),
             Err(expected)
         );
         assert_eq!(clock.0, duration);
         assert_eq!(boot.state(), State::Faulted);
         assert_eq!(
-            boot.reset_after_fence(&mut regs, &mut clock, EPOCH, true),
+            boot.reset_after_fence(&mut port, &mut clock, EPOCH, true),
             Err(Error::WrongEpoch)
         );
-        let backend = regs.into_backend();
+        let backend = port.into_backend()?;
         if case <= 1 {
             assert_eq!(backend.own_requests, if case == 0 { 10 } else { 11 });
         }
     }
+    Ok(())
 }
 
 #[test]
 fn boot_admission_requires_matching_epoch_and_running_dma() -> Result<(), String> {
     let backend = Mock::new();
     let misc = Rc::clone(&backend.misc);
-    let mut regs = Registers::new(backend, 0x20_0000);
+    let mut port = Port::new(backend);
     let mut clock = Clock::default();
     let mut boot = Boot::new(DEVICE);
-    check(boot.reset_after_fence(&mut regs, &mut clock, EPOCH, false))?;
+    check(boot.reset_after_fence(&mut port, &mut clock, EPOCH, false))?;
     let (patch, ram) = images();
     let pair = (check(Patch::parse(&patch))?, check(Ram::parse(&ram))?);
     let other = Epoch {
@@ -372,18 +452,17 @@ fn boot_admission_requires_matching_epoch_and_running_dma() -> Result<(), String
     let mut session = Session::new(other);
     let mut link = MockLink::new(other, misc);
     let mut scratch = [0; 64];
-    let ctrl = dma::Controller::new();
     {
         let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
         assert_eq!(
-            boot.download(&mut regs, &mut clock, &ctrl, &mut transport, pair, false),
+            boot.download(&mut port, &mut clock, &mut transport, pair, false),
             Err(DownloadError::Boot(Error::WrongEpoch))
         );
     }
     session = Session::new(EPOCH);
     let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
     assert_eq!(
-        boot.download(&mut regs, &mut clock, &ctrl, &mut transport, pair, false),
+        boot.download(&mut port, &mut clock, &mut transport, pair, false),
         Err(DownloadError::Boot(Error::DmaState(dma::State::Unknown)))
     );
     assert_eq!(boot.state(), State::Reset);
@@ -396,11 +475,11 @@ fn download_ready_and_final_ready_timeouts_fault_session() -> Result<(), String>
     for initial in [false, true] {
         let backend = Mock::new();
         let misc = Rc::clone(&backend.misc);
-        let mut regs = Registers::new(backend, 0x20_0000);
+        let mut port = Port::new(backend);
         let mut clock = Clock::default();
         let mut boot = Boot::new(DEVICE);
-        check(boot.reset_after_fence(&mut regs, &mut clock, EPOCH, false))?;
-        let ctrl = dma_running(&mut regs)?;
+        check(boot.reset_after_fence(&mut port, &mut clock, EPOCH, false))?;
+        port.start_dma()?;
         let (patch, ram) = images();
         let pair = (check(Patch::parse(&patch))?, check(Ram::parse(&ram))?);
         let mut session = Session::new(EPOCH);
@@ -415,7 +494,7 @@ fn download_ready_and_final_ready_timeouts_fault_session() -> Result<(), String>
             Phase::DownloadReady
         };
         assert_eq!(
-            boot.download(&mut regs, &mut clock, &ctrl, &mut transport, pair, false),
+            boot.download(&mut port, &mut clock, &mut transport, pair, false),
             Err(DownloadError::Boot(Error::Timeout(phase)))
         );
         assert_eq!(clock.0, if initial { 1550 } else { 1050 });
@@ -427,6 +506,39 @@ fn download_ready_and_final_ready_timeouts_fault_session() -> Result<(), String>
             ))
         );
         assert_eq!(link.commands.len(), if initial { 7 } else { 1 });
+    }
+    Ok(())
+}
+
+#[test]
+fn irq_can_access_registers_during_download_and_closed_epoch_cannot_be_ready() -> Result<(), String>
+{
+    for close in [false, true] {
+        let backend = Mock::new();
+        let misc = Rc::clone(&backend.misc);
+        let mut port = Port::new(backend);
+        let mut clock = Clock::default();
+        let mut boot = Boot::new(DEVICE);
+        check(boot.reset_after_fence(&mut port, &mut clock, EPOCH, true))?;
+        port.start_dma()?;
+        let (patch, ram) = images();
+        let pair = (check(Patch::parse(&patch))?, check(Ram::parse(&ram))?);
+        let mut session = Session::new(EPOCH);
+        let mut link = MockLink::new(EPOCH, misc);
+        link.irq = Some(Rc::clone(&port.state));
+        link.close_on_start = close;
+        let mut scratch = [0; 64];
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        let result = boot.download(&mut port, &mut clock, &mut transport, pair, true);
+        if close {
+            assert_eq!(result, Err(DownloadError::Boot(Error::Closed)));
+            assert_eq!(boot.state(), State::Faulted);
+            assert!(!transport.is_idle());
+        } else {
+            assert_eq!(check(result)?, PatchOutcome::Downloaded);
+            assert_eq!(boot.state(), State::Ready);
+            assert!(transport.is_idle());
+        }
     }
     Ok(())
 }

@@ -76,6 +76,8 @@ pub enum State {
     Configured,
     /// DMA and interrupt admission are enabled.
     Running,
+    /// Interrupt admission is closed, but DMA is not yet fenced.
+    Quiescing,
     /// Hardware state is ambiguous and requires a stop/recovery transition.
     Faulted,
 }
@@ -92,9 +94,12 @@ pub enum Poll {
 }
 
 impl Poll {
-    const ALL: [Self; 3] = [Self::Tx, Self::RxMcu, Self::RxData];
+    /// All interrupt groups, in their fixed scheduling-array order.
+    pub const ALL: [Self; 3] = [Self::Tx, Self::RxMcu, Self::RxData];
 
-    const fn index(self) -> usize {
+    /// Index in a three-element array ordered by interrupt group.
+    #[must_use = "select the matching poll group"]
+    pub const fn index(self) -> usize {
         match self {
             Self::Tx => 0,
             Self::RxMcu => 1,
@@ -215,6 +220,26 @@ impl Controller {
             let _ = registers.write(PCIE_MASK, 0);
         }
         result
+    }
+
+    /// Close interrupt admission without claiming a DMA fence. In-flight
+    /// command owners can be joined separately before stopping the engines.
+    ///
+    /// # Errors
+    /// Controller is not running or interrupt masking fails.
+    pub fn close_interrupts<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+    ) -> Result<(), Error<B::Error>> {
+        self.require(State::Running)?;
+        self.execute(registers, |owner, regs| {
+            owner.pending = [None; 3];
+            owner.wake_again = false;
+            regs.write(HOST_ENABLE, 0).map_err(Error::Register)?;
+            regs.write(PCIE_MASK, 0).map_err(Error::Register)?;
+            owner.state = State::Quiescing;
+            Ok(())
+        })
     }
 
     /// Mask interrupts and request DMA stop. May also recover from a fault.
@@ -371,12 +396,16 @@ impl Controller {
         })
     }
 
-    fn reserve<E>(&mut self, poll: Poll) -> Result<Ticket, Error<E>> {
+    pub(crate) fn ticket<E>(&mut self, poll: Poll) -> Result<Ticket, Error<E>> {
         self.serial = self.serial.checked_add(1).ok_or(Error::TicketExhausted)?;
-        let ticket = Ticket {
+        Ok(Ticket {
             poll,
             serial: self.serial,
-        };
+        })
+    }
+
+    fn reserve<E>(&mut self, poll: Poll) -> Result<Ticket, Error<E>> {
+        let ticket = self.ticket(poll)?;
         self.pending[poll.index()] = Some(ticket);
         Ok(ticket)
     }

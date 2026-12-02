@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Shared IRQ-save raw spinlock backend for Linux driver ownership gates.
-use kernel::{bindings, prelude::*, sync::lock::Backend};
+use kernel::{
+    bindings,
+    prelude::*,
+    sync::lock::Backend,
+    workqueue::{DelayedWork, Work, WorkItem},
+};
 
 unsafe extern "C" {
     fn wireless_redox_raw_lock_init(lock: *mut c_void, name: *const c_char, key: *mut c_void);
@@ -47,5 +52,18 @@ unsafe impl Backend for IrqSave {
     unsafe fn assert_is_held(ptr: *mut Self::State) {
         // SAFETY: the state is initialized.
         unsafe { wireless_redox_raw_lock_assert_held(ptr.cast()) };
+    }
+}
+
+/// Force a pending delayed callback to run and join it. Unlike cancellation,
+/// this allows the Rust WorkItem trampoline to reclaim its queued Arc.
+pub(super) fn flush<T: WorkItem>(work: &DelayedWork<T>) {
+    // SAFETY: the caller holds the pinned worker alive; the work pointer
+    // is embedded in this exact DelayedWork for the synchronous flush.
+    unsafe {
+        let work = DelayedWork::raw_as_work(core::ptr::from_ref(work));
+        let work = Work::raw_get(work);
+        let delayed = kernel::container_of!(work, bindings::delayed_work, work);
+        let _ = bindings::flush_delayed_work(delayed);
     }
 }

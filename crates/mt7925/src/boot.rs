@@ -41,6 +41,34 @@ pub trait Time {
     fn sleep_ms(&mut self, milliseconds: u64);
 }
 
+/// Transaction-scoped access to the exclusive BAR and DMA controller.
+///
+/// A kernel implementation acquires its IRQ-safe lock for exactly this
+/// closure and releases it before returning. The boot owner never sleeps,
+/// waits for an MCU response, or invokes a transport inside a transaction.
+/// The implementation must reject access after its epoch closes.
+pub trait Control {
+    /// Error from the hardware register backend.
+    type BusError;
+    /// Exclusive checked BAR backend.
+    type Bus: mmio::Io<Error = Self::BusError>;
+
+    /// Device generation to which this control port belongs.
+    fn epoch(&self) -> Epoch;
+
+    /// Perform one bounded, non-sleeping transaction.
+    ///
+    /// # Errors
+    /// The epoch is closed or the supplied operation fails.
+    fn transaction<R>(
+        &mut self,
+        operation: impl FnOnce(
+            &mut Registers<Self::Bus>,
+            &mut dma::Controller,
+        ) -> Result<R, Error<Self::BusError>>,
+    ) -> Result<R, Error<Self::BusError>>;
+}
+
 /// Admission state of the device boot owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
@@ -92,6 +120,8 @@ pub enum Error<E> {
     State(State),
     /// Epoch belongs to another device or is not strictly newer.
     WrongEpoch,
+    /// The control epoch has closed; no further register access is admitted.
+    Closed,
     /// The MCU session already owns a request or requires recovery.
     SessionNotIdle,
     /// WFDMA has not reached the required running state.
@@ -162,14 +192,15 @@ impl Boot {
     /// # Errors
     /// Unrelated or stale epoch, ownership failure, wrong chip, register I/O
     /// failure or reset timeout.
-    pub fn reset_after_fence<B: mmio::Io, T: Time>(
+    pub fn reset_after_fence<C: Control, T: Time>(
         &mut self,
-        registers: &mut Registers<B>,
+        control: &mut C,
         time: &mut T,
         epoch: Epoch,
         aspm: bool,
-    ) -> Result<Chip, Error<B::Error>> {
-        if epoch.device != self.device
+    ) -> Result<Chip, Error<C::BusError>> {
+        if epoch != control.epoch()
+            || epoch.device != self.device
             || self
                 .epoch
                 .is_some_and(|old| epoch.generation <= old.generation)
@@ -178,25 +209,18 @@ impl Boot {
         }
         self.epoch = Some(epoch);
         self.state = State::Faulted;
-        ownership(registers, time, false, aspm)?;
-        ownership(registers, time, true, aspm)?;
-        let id = read(registers, CHIP_ID)?;
+        ownership(control, time, false, aspm)?;
+        ownership(control, time, true, aspm)?;
+        let id = read(control, CHIP_ID)?;
         if id != 0x7925 {
             return Err(Error::UnexpectedChip(id));
         }
-        let revision = read(registers, CHIP_REV)?.to_le_bytes()[0];
-        update(registers, EMI, 1 << 1, 1 << 1)?;
-        update(registers, RESET, RESET_RELEASE, 0)?;
+        let revision = read(control, CHIP_REV)?.to_le_bytes()[0];
+        update(control, EMI, 1 << 1, 1 << 1)?;
+        update(control, RESET, RESET_RELEASE, 0)?;
         time.sleep_ms(RESET_HOLD_MS);
-        update(registers, RESET, RESET_RELEASE, RESET_RELEASE)?;
-        if !poll(
-            registers,
-            time,
-            RESET,
-            INIT_DONE,
-            INIT_DONE,
-            RESET_TIMEOUT_MS,
-        )? {
+        update(control, RESET, RESET_RELEASE, RESET_RELEASE)?;
+        if !poll(control, time, RESET, INIT_DONE, INIT_DONE, RESET_TIMEOUT_MS)? {
             return Err(Error::Timeout(Phase::Reset));
         }
         self.state = State::Reset;
@@ -210,29 +234,26 @@ impl Boot {
     /// # Errors
     /// Wrong device epoch or lifecycle, failed ownership or restart,
     /// firmware transfer failure, or a hardware-ready timeout.
-    pub fn download<B: mmio::Io, T: Time, L: Link>(
+    pub fn download<C: Control, T: Time, L: Link>(
         &mut self,
-        registers: &mut Registers<B>,
+        control: &mut C,
         time: &mut T,
-        dma: &dma::Controller,
         transport: &mut SessionTransport<'_, L>,
         images: (Patch<'_>, Ram<'_>),
         aspm: bool,
-    ) -> Result<PatchOutcome, DownloadError<B::Error, L::Error>> {
+    ) -> Result<PatchOutcome, DownloadError<C::BusError, L::Error>> {
         if self.state != State::Reset {
             return Err(DownloadError::Boot(Error::State(self.state)));
         }
-        if self.epoch != Some(transport.epoch()) {
+        if self.epoch != Some(transport.epoch()) || self.epoch != Some(control.epoch()) {
             return Err(DownloadError::Boot(Error::WrongEpoch));
         }
-        if dma.state() != dma::State::Running {
-            return Err(DownloadError::Boot(Error::DmaState(dma.state())));
-        }
+        require_running(control).map_err(DownloadError::Boot)?;
         if !transport.is_idle() {
             return Err(DownloadError::Boot(Error::SessionNotIdle));
         }
         self.state = State::Downloading;
-        let result = download(registers, time, transport, images, aspm);
+        let result = download(control, time, transport, images, aspm);
         self.state = if result.is_ok() {
             State::Ready
         } else {
@@ -249,16 +270,19 @@ impl Boot {
     ///
     /// # Errors
     /// Wrong state or failed ownership negotiation.
-    pub fn release_to_firmware<B: mmio::Io, T: Time>(
+    pub fn release_to_firmware<C: Control, T: Time>(
         &mut self,
-        registers: &mut Registers<B>,
+        control: &mut C,
         time: &mut T,
-    ) -> Result<(), Error<B::Error>> {
+    ) -> Result<(), Error<C::BusError>> {
         if self.state != State::Ready {
             return Err(Error::State(self.state));
         }
+        if self.epoch != Some(control.epoch()) {
+            return Err(Error::WrongEpoch);
+        }
         self.state = State::Faulted;
-        ownership(registers, time, false, false)?;
+        ownership(control, time, false, false)?;
         self.state = State::FirmwareOwned;
         Ok(())
     }
@@ -268,17 +292,20 @@ impl Boot {
     ///
     /// # Errors
     /// Wrong state or failed ownership negotiation.
-    pub fn regain_from_firmware<B: mmio::Io, T: Time>(
+    pub fn regain_from_firmware<C: Control, T: Time>(
         &mut self,
-        registers: &mut Registers<B>,
+        control: &mut C,
         time: &mut T,
         aspm: bool,
-    ) -> Result<(), Error<B::Error>> {
+    ) -> Result<(), Error<C::BusError>> {
         if self.state != State::FirmwareOwned {
             return Err(Error::State(self.state));
         }
+        if self.epoch != Some(control.epoch()) {
+            return Err(Error::WrongEpoch);
+        }
         self.state = State::Faulted;
-        ownership(registers, time, true, aspm)?;
+        ownership(control, time, true, aspm)?;
         self.state = State::ResumePending;
         Ok(())
     }
@@ -289,23 +316,28 @@ impl Boot {
     ///
     /// # Errors
     /// Wrong state, missing reinit flag, wrong DMA state or register failure.
-    pub fn resume_after_dma<B: mmio::Io>(
+    pub fn resume_after_dma<C: Control>(
         &mut self,
-        registers: &mut Registers<B>,
-        dma: &dma::Controller,
-    ) -> Result<(), Error<B::Error>> {
+        control: &mut C,
+    ) -> Result<(), Error<C::BusError>> {
         if self.state != State::ResumePending {
             return Err(Error::State(self.state));
         }
-        if dma.state() != dma::State::Running {
-            return Err(Error::DmaState(dma.state()));
+        if self.epoch != Some(control.epoch()) {
+            return Err(Error::WrongEpoch);
         }
-        match read(registers, REINIT) {
+        match control.transaction(|regs, dma| {
+            if dma.state() != dma::State::Running {
+                return Err(Error::DmaState(dma.state()));
+            }
+            read_register(regs, REINIT)
+        }) {
             Ok(value) if value & 2 != 0 => {
                 self.state = State::Ready;
                 Ok(())
             }
             Ok(_) => Err(Error::ReinitRequired),
+            Err(error @ Error::DmaState(_)) => Err(error),
             Err(error) => {
                 self.state = State::Faulted;
                 Err(error)
@@ -314,16 +346,16 @@ impl Boot {
     }
 }
 
-fn download<B: mmio::Io, T: Time, L: Link>(
-    registers: &mut Registers<B>,
+fn download<C: Control, T: Time, L: Link>(
+    control: &mut C,
     time: &mut T,
     transport: &mut SessionTransport<'_, L>,
     (patch, ram): (Patch<'_>, Ram<'_>),
     aspm: bool,
-) -> Result<PatchOutcome, DownloadError<B::Error, L::Error>> {
-    ownership(registers, time, false, aspm).map_err(DownloadError::Boot)?;
-    ownership(registers, time, true, aspm).map_err(DownloadError::Boot)?;
-    update(registers, PCIE_PM, 1 << 8, 1 << 8).map_err(DownloadError::Boot)?;
+) -> Result<PatchOutcome, DownloadError<C::BusError, L::Error>> {
+    ownership(control, time, false, aspm).map_err(DownloadError::Boot)?;
+    ownership(control, time, true, aspm).map_err(DownloadError::Boot)?;
+    update(control, PCIE_PM, 1 << 8, 1 << 8).map_err(DownloadError::Boot)?;
     transport
         .send(
             Command::Legacy {
@@ -334,18 +366,22 @@ fn download<B: mmio::Io, T: Time, L: Link>(
             &[1, 0, 0, 0],
         )
         .map_err(DownloadError::Restart)?;
-    if !poll(registers, time, MISC, 7, 1, DOWNLOAD_TIMEOUT_MS).map_err(DownloadError::Boot)? {
+    if !poll(control, time, MISC, 7, 1, DOWNLOAD_TIMEOUT_MS).map_err(DownloadError::Boot)? {
         return Err(DownloadError::Boot(Error::Timeout(Phase::DownloadReady)));
     }
     let outcome = firmware::load_patch(transport, patch).map_err(DownloadError::Patch)?;
     firmware::load_ram(transport, ram).map_err(DownloadError::Ram)?;
-    if !poll(registers, time, MISC, 3, 3, READY_TIMEOUT_MS).map_err(DownloadError::Boot)? {
+    if !poll(control, time, MISC, 3, 3, READY_TIMEOUT_MS).map_err(DownloadError::Boot)? {
         return Err(DownloadError::Boot(Error::Timeout(Phase::FirmwareReady)));
     }
+    require_running(control).map_err(DownloadError::Boot)?;
     Ok(outcome)
 }
 
-fn read<B: mmio::Io>(regs: &mut Registers<B>, address: Address) -> Result<u32, Error<B::Error>> {
+fn read_register<B: mmio::Io>(
+    regs: &mut Registers<B>,
+    address: Address,
+) -> Result<u32, Error<B::Error>> {
     let value = regs.read(address).map_err(Error::Register)?;
     if value == u32::MAX {
         return Err(Error::Unavailable);
@@ -353,25 +389,41 @@ fn read<B: mmio::Io>(regs: &mut Registers<B>, address: Address) -> Result<u32, E
     Ok(value)
 }
 
-fn update<B: mmio::Io>(
-    regs: &mut Registers<B>,
+fn read<C: Control>(control: &mut C, address: Address) -> Result<u32, Error<C::BusError>> {
+    control.transaction(|regs, _| read_register(regs, address))
+}
+
+fn update<C: Control>(
+    control: &mut C,
     address: Address,
     mask: u32,
     value: u32,
-) -> Result<(), Error<B::Error>> {
-    let old = read(regs, address)?;
-    regs.write(address, (old & !mask) | value)
-        .map_err(Error::Register)
+) -> Result<(), Error<C::BusError>> {
+    control.transaction(|regs, _| {
+        let old = read_register(regs, address)?;
+        regs.write(address, (old & !mask) | value)
+            .map_err(Error::Register)
+    })
 }
 
-fn poll<B: mmio::Io, T: Time>(
-    regs: &mut Registers<B>,
+fn require_running<C: Control>(control: &mut C) -> Result<(), Error<C::BusError>> {
+    control.transaction(|_, dma| {
+        if dma.state() == dma::State::Running {
+            Ok(())
+        } else {
+            Err(Error::DmaState(dma.state()))
+        }
+    })
+}
+
+fn poll<C: Control, T: Time>(
+    control: &mut C,
     time: &mut T,
     address: Address,
     mask: u32,
     expected: u32,
     timeout_ms: u64,
-) -> Result<bool, Error<B::Error>> {
+) -> Result<bool, Error<C::BusError>> {
     let deadline = time
         .now_ms()
         .checked_add(timeout_ms)
@@ -380,7 +432,7 @@ fn poll<B: mmio::Io, T: Time>(
         if time.now_ms() > deadline {
             return Ok(false);
         }
-        if read(regs, address)? & mask == expected {
+        if read(control, address)? & mask == expected {
             return Ok(time.now_ms() <= deadline);
         }
         if time.now_ms() >= deadline {
@@ -390,23 +442,23 @@ fn poll<B: mmio::Io, T: Time>(
     }
 }
 
-fn ownership<B: mmio::Io, T: Time>(
-    regs: &mut Registers<B>,
+fn ownership<C: Control, T: Time>(
+    control: &mut C,
     time: &mut T,
     driver: bool,
     aspm: bool,
-) -> Result<(), Error<B::Error>> {
+) -> Result<(), Error<C::BusError>> {
     let (request, expected, phase) = if driver {
         (2, 0, Phase::DriverOwnership)
     } else {
         (1, OWN_SYNC, Phase::FirmwareOwnership)
     };
     for _ in 0..OWN_ATTEMPTS {
-        regs.write(LPCTL, request).map_err(Error::Register)?;
+        control.transaction(|regs, _| regs.write(LPCTL, request).map_err(Error::Register))?;
         if driver && aspm {
             time.sleep_ms(2);
         }
-        if poll(regs, time, LPCTL, OWN_SYNC, expected, OWN_TIMEOUT_MS)? {
+        if poll(control, time, LPCTL, OWN_SYNC, expected, OWN_TIMEOUT_MS)? {
             return Ok(());
         }
     }
