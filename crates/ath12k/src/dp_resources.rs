@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Allocation inventory for the supported Wave 7 datapath.
 
-use crate::{dp_hw, dp_idle, dp_lmac, rx_link, wmi_init::MemoryProfile};
+use crate::{dp_hw, dp_idle, dp_lmac, reo_lookup, rx_link, wmi_init::MemoryProfile};
 
 /// The reference HAL's 23 DMAC and three eight-ring PMAC pointer groups.
 pub const WRITE_POINTER_BYTES: u32 = (23 + 3 * 8) * 4;
@@ -17,6 +17,7 @@ pub struct Layout {
     pub write_pointers: u32,
     /// Idle ring, followed by its descriptor banks.
     pub idle: [u32; IDLE_ALLOCATIONS],
+    pub lookup: [u32; reo_lookup::TABLES],
     pub link_counts: [u16; IDLE_BANK_COUNT],
 }
 
@@ -59,6 +60,7 @@ impl Layout {
                 u32::from(first) * link_bytes,
                 u32::from(second) * link_bytes,
             ],
+            lookup: [reo_lookup::TABLE_BYTES; reo_lookup::TABLES],
             link_counts: [first, second],
         })
     }
@@ -71,6 +73,7 @@ impl Layout {
             .iter()
             .chain(&self.lmac)
             .chain(&self.idle)
+            .chain(&self.lookup)
             .copied()
             .map(u64::from)
             .sum::<u64>()

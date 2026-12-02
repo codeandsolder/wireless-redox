@@ -184,3 +184,33 @@ impl wireless_ath12k::dp_idle::Io for Hardware {
         Ok(())
     }
 }
+
+pub fn lookup(
+    hardware: &wireless_ath12k::dp_hw::Initialized,
+) -> Result<
+    wireless_ath12k::reo_lookup::Owner<Vec<Option<wireless_ath12k::reo_lookup::Entry>>>,
+    String,
+> {
+    use wireless_ath12k::{reo_lookup, srng_hw::DmaRegion};
+    let regions = [
+        check(DmaRegion::new(0x7200_0000, reo_lookup::TABLE_BYTES))?,
+        check(DmaRegion::new(0x7300_0000, reo_lookup::TABLE_BYTES))?,
+    ];
+    let mut owner = check(reo_lookup::Owner::new(
+        hardware,
+        regions,
+        vec![None; reo_lookup::SLOTS],
+    ))?;
+    check(owner.initialize(&mut Hardware))?;
+    Ok(owner)
+}
+
+impl wireless_ath12k::reo_lookup::Io for Hardware {
+    fn write_entry(
+        &mut self,
+        _: wireless_ath12k::srng_hw::DmaRegion,
+        _: [u32; 2],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}

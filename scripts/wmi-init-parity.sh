@@ -26,4 +26,4 @@ sed -n '/^__le32 ath12k_wmi_tlv_hdr(/,/^}/p; /^static __le32 ath12k_wmi_tlv_cmd_
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example wmi_init_reference > "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
-printf 'Matched 2,304 original C WMI initialization commands.\n'
+printf 'Matched 1,152 distinct original C WMI initialization commands (Wave 7 LUT enabled).\n'

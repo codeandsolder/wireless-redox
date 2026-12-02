@@ -196,7 +196,6 @@ pub struct Resources {
     metadata: MetadataVersion,
     reg_cc_ext: bool,
     wds_null: bool,
-    reo_qref: bool,
 }
 
 impl Resources {
@@ -207,7 +206,6 @@ impl Resources {
     /// until a matching physical host-memory allocator is connected. QMI
     /// firmware memory grants are separate and do not satisfy these requests.
     pub fn new(
-        chip: Chip,
         profile: MemoryProfile,
         decap: Decap,
         base: &Base,
@@ -232,7 +230,6 @@ impl Resources {
             },
             reg_cc_ext: services.contains(REG_CC_EXT),
             wds_null: services.contains(WDS_NULL_FRAME),
-            reo_qref: chip == Chip::Qcn6432,
         })
     }
 
@@ -263,7 +260,8 @@ impl Resources {
             MetadataVersion::V1B => 3,
         };
         let flags2 = (metadata << 4) | (1 << 9) | (1 << 18) | ((self.wds_null as u32) << 22);
-        let host_flags = ((self.reg_cc_ext as u32) << 4) | ((self.reo_qref as u32) << 12);
+        // Both Wave 7 radios use REO QREF lookup (downstream patch 730).
+        let host_flags = ((self.reg_cc_ext as u32) << 4) | (1 << 12);
         [
             self.vdevs,
             self.peers,
@@ -503,7 +501,7 @@ impl Startup {
         }
         let base = self.base.as_ref().ok_or(Error::DiscoveryIncomplete)?;
         let radio = self.radio.ok_or(Error::DiscoveryIncomplete)?;
-        let resources = Resources::new(chip, profile, decap, base, self.discovery.services())?;
+        let resources = Resources::new(profile, decap, base, self.discovery.services())?;
         Ok(Plan {
             chip,
             profile,

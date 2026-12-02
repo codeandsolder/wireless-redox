@@ -51,6 +51,7 @@ pub enum Error {
     LmacAlreadyStarted,
     WrongRadioPlan,
     WrongIdleList,
+    WrongReoLookup,
     HttAlreadyReady,
     HttVersion(htt::Error),
     HttSetup(htt::Error),
@@ -563,10 +564,14 @@ impl Transport {
     /// # Errors
     /// Rejects stale plans, non-WMI endpoints, duplicate initialization,
     /// overlapping commands, and insufficient credits or message capacity.
-    pub fn prepare_init<S: crate::rx_link::StateStorage>(
+    pub fn prepare_init<
+        S: crate::rx_link::StateStorage,
+        L: AsRef<[Option<crate::reo_lookup::Entry>]> + AsMut<[Option<crate::reo_lookup::Entry>]>,
+    >(
         &mut self,
         hardware: &crate::dp_hw::Initialized,
         idle: &crate::dp_idle::Initialized<S>,
+        lookup: &crate::reo_lookup::Owner<L>,
     ) -> Result<InitFrame, Error> {
         let plan = *hardware.init();
         if plan.boot != self.boot {
@@ -574,6 +579,9 @@ impl Transport {
         }
         if !idle.matches(hardware) {
             return Err(Error::WrongIdleList);
+        }
+        if !lookup.matches(hardware) {
+            return Err(Error::WrongReoLookup);
         }
         if self.radio_ready.is_some() {
             return Err(Error::RadioAlreadyReady);

@@ -38,6 +38,7 @@ pub mod qmi_target;
 pub mod qmi_wlan;
 pub mod release_layout;
 pub mod reo;
+pub mod reo_lookup;
 pub mod reo_wire;
 pub mod ring_claim;
 pub mod ring_io;
