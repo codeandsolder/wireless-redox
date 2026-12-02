@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Single device-epoch HTC startup and receive admission.
+//!
+//! The platform serializes this owner with control publication and the
+//! firmware boot controller. Receive returns owned routing metadata, never
+//! calls protocol handlers under that serialization, and retains early
+//! Ready independently of the completed DMA packet.
+
+use crate::{
+    ce_owner::{self, CpuReceived, Dispatch, Identity},
+    ce_profile,
+    firmware_boot::{self, Boot},
+    htc::{self, Endpoint, Service},
+    qmi_session,
+    qmi_wlan::Route,
+    transport::{
+        self, BootIdentity, ControlFrame, ControlPhase, ControlTicket, Inbound, ReadyEvent,
+        Reservation, RetirementError, Transport,
+    },
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Closed,
+    WrongBoot,
+    WrongPipe,
+    DuplicateReady,
+    NotStarted,
+    Boot(firmware_boot::Error),
+    Transport(transport::Error),
+    Completion(ce_owner::Error),
+}
+
+/// Validated extent inside the returned CPU owner. This is intentionally
+/// not a slice borrowed from the transport lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Extent {
+    start: usize,
+    len: usize,
+}
+
+impl Extent {
+    #[must_use = "bound the protocol payload to the validated CE completion"]
+    pub fn bytes(self, packet: &[u8]) -> Option<&[u8]> {
+        packet.get(self.start..self.start.checked_add(self.len)?)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Control {
+    SuspendAck,
+    SuspendNack,
+    Wakeup,
+    Unknown { id: u16, body: Extent },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    ReadyRetained,
+    Credits,
+    Connected {
+        endpoint: Endpoint,
+        service: Service,
+    },
+    Control(Control),
+    Service {
+        endpoint: Endpoint,
+        service: Service,
+        payload: Extent,
+        poll_tx_pipe: u8,
+    },
+    RawHtt(Extent),
+    Discard,
+}
+
+impl Event {
+    fn from_inbound(event: Inbound<'_>) -> Self {
+        match event {
+            Inbound::Credits => Self::Credits,
+            Inbound::Connected { endpoint, service } => Self::Connected { endpoint, service },
+            Inbound::Service {
+                endpoint,
+                service,
+                payload,
+                poll_tx_pipe,
+            } => Self::Service {
+                endpoint,
+                service,
+                payload: Extent {
+                    start: 8,
+                    len: payload.len(),
+                },
+                poll_tx_pipe,
+            },
+            Inbound::RawHtt(payload) => Self::RawHtt(Extent {
+                start: 0,
+                len: payload.len(),
+            }),
+            Inbound::Control(htc::Control::SuspendAck) => Self::Control(Control::SuspendAck),
+            Inbound::Control(htc::Control::SuspendNack) => Self::Control(Control::SuspendNack),
+            Inbound::Control(htc::Control::Wakeup) => Self::Control(Control::Wakeup),
+            Inbound::Control(htc::Control::Unknown { id, body }) => {
+                Self::Control(Control::Unknown {
+                    id,
+                    body: Extent {
+                        start: 12,
+                        len: body.len(),
+                    },
+                })
+            }
+            // Ready and Connect are handled by the transport itself.
+            Inbound::Control(htc::Control::Ready(_) | htc::Control::Connect(_))
+            | Inbound::Discard => Self::Discard,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Received<T> {
+    pub owner: T,
+    pub result: Result<Event, Error>,
+}
+
+#[derive(Debug)]
+pub struct Ingress {
+    boot: BootIdentity,
+    ready: Option<ReadyEvent>,
+    transport: Option<Transport>,
+    closed: bool,
+}
+
+impl Ingress {
+    #[must_use = "retain one ingress owner for the entire boot"]
+    pub const fn new(boot: BootIdentity) -> Self {
+        Self {
+            boot,
+            ready: None,
+            transport: None,
+            closed: false,
+        }
+    }
+
+    /// Retain the synchronized Ready if HIF startup has not yet been
+    /// confirmed. Subsequent protocol delivery uses the exact same owner.
+    #[must_use = "return the completed packet and dispatch its validated event outside the lock"]
+    pub fn receive<T>(
+        &mut self,
+        packet: CpuReceived<T>,
+        bytes: impl FnOnce(&T) -> &[u8],
+    ) -> Received<T> {
+        let identity = packet.identity();
+        if self.closed || identity.boot != self.boot {
+            return Received {
+                owner: packet.into_owner(),
+                result: Err(if self.closed {
+                    Error::Closed
+                } else {
+                    Error::WrongBoot
+                }),
+            };
+        }
+        if let Some(transport) = &mut self.transport {
+            let Dispatch { owner, result } = packet.dispatch(transport, bytes, Event::from_inbound);
+            if transport.control_phase() == ControlPhase::Faulted {
+                self.closed = true;
+            }
+            return Received {
+                owner,
+                result: result.map_err(Error::Completion),
+            };
+        }
+        self.early(identity, packet, bytes)
+    }
+
+    fn early<T>(
+        &mut self,
+        identity: Identity,
+        packet: CpuReceived<T>,
+        bytes: impl FnOnce(&T) -> &[u8],
+    ) -> Received<T> {
+        if !control_pipe(identity.pipe) {
+            return Received {
+                owner: packet.into_owner(),
+                result: Err(Error::WrongPipe),
+            };
+        }
+        let Dispatch { owner, result } = packet.startup(bytes);
+        let result = result.map_err(Error::Completion).and_then(|ready| {
+            self.retain_ready(ready)?;
+            Ok(Event::ReadyRetained)
+        });
+        Received { owner, result }
+    }
+
+    /// Retain a Ready already decoded from a synchronized completion.
+    /// This also permits decoding outside the platform's ingress lock.
+    ///
+    /// # Errors
+    /// Rejects closed epochs, stale origins and incorrect control pipes.
+    /// A duplicate Ready permanently faults admission for this epoch.
+    pub fn retain_ready(&mut self, ready: ReadyEvent) -> Result<(), Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let identity = ready.origin();
+        if identity.boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        if !control_pipe(identity.pipe) {
+            return Err(Error::WrongPipe);
+        }
+        if self.ready.is_some() || self.transport.is_some() {
+            self.closed = true;
+            return Err(Error::DuplicateReady);
+        }
+        self.ready = Some(ready);
+        Ok(())
+    }
+
+    /// Consume the retained Ready only when the actual firmware controller
+    /// confirms the HIF startup. Calling before Ready is harmless.
+    ///
+    /// # Errors
+    /// Requires the same device epoch and acknowledged firmware session.
+    pub fn activate(
+        &mut self,
+        boot: &mut Boot<'_>,
+        origin: qmi_session::Identity,
+    ) -> Result<bool, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if origin.boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        if self.transport.is_some() || self.ready.is_none() {
+            return Ok(false);
+        }
+        let transport = boot
+            .start_transport(origin, &mut self.ready)
+            .map_err(Error::Boot)?;
+        self.transport = Some(transport);
+        Ok(true)
+    }
+
+    /// Prepare exactly the next mandatory connection or setup-complete.
+    /// No new frame is emitted while another command is prepared/awaited.
+    ///
+    /// # Errors
+    /// Requires an active transport and valid control command state.
+    pub fn next_control(&mut self) -> Result<Option<ControlFrame>, Error> {
+        let transport = self.transport_mut()?;
+        match transport.control_phase() {
+            ControlPhase::Connecting => {
+                let frame = match transport.next_required_service() {
+                    Some(service) => transport.prepare_connect(service),
+                    None => transport.prepare_setup(),
+                };
+                frame.map(Some).map_err(Error::Transport)
+            }
+            ControlPhase::Prepared | ControlPhase::Awaiting | ControlPhase::Running => Ok(None),
+            ControlPhase::Faulted => Err(Error::Closed),
+        }
+    }
+
+    /// Serialized access for CE publication. No protocol callbacks while
+    /// this borrow is live; retain any pending mappings until cancellation
+    /// or group quiescence.
+    ///
+    /// # Errors
+    /// Requires a live boot and consumed Ready event.
+    pub fn transport_mut(&mut self) -> Result<&mut Transport, Error> {
+        if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        self.transport.as_mut().ok_or(Error::NotStarted)
+    }
+
+    #[must_use = "do not admit protocol work after an epoch fault"]
+    pub fn is_closed(&self) -> bool {
+        self.closed
+            || self
+                .transport
+                .as_ref()
+                .is_some_and(|transport| transport.control_phase() == ControlPhase::Faulted)
+    }
+
+    /// Fault only the published command with this exact ticket.
+    ///
+    /// # Errors
+    /// Requires an active transport and matching outstanding command.
+    pub fn timeout(&mut self, ticket: ControlTicket) -> Result<(), Error> {
+        self.transport_mut()?
+            .timeout(ticket)
+            .map_err(Error::Transport)?;
+        self.closed = true;
+        Ok(())
+    }
+
+    /// Cancel an unpublished reservation, including after admission closed.
+    /// No new credits can be used to publish while the epoch is closed.
+    ///
+    /// # Errors
+    /// Returns the original reservation for missing or mismatched transport.
+    pub fn cancel(&mut self, reservation: Reservation) -> Result<(), RetirementError> {
+        match &mut self.transport {
+            Some(transport) => transport.cancel(reservation),
+            None => Err(RetirementError {
+                reason: transport::Error::ControlState,
+                reservation,
+            }),
+        }
+    }
+
+    /// Permanently close the epoch. Retain the existing transport state
+    /// until the platform has joined all users and fenced DMA.
+    pub const fn close(&mut self) {
+        self.closed = true;
+    }
+}
+
+fn control_pipe(pipe: u8) -> bool {
+    ce_profile::WLAN
+        .route(Service::CONTROL)
+        .and_then(Route::paired)
+        .is_ok_and(|(_, rx)| rx == pipe)
+}

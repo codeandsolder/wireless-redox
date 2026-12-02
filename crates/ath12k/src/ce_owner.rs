@@ -661,6 +661,16 @@ pub struct Dispatch<T, R> {
 }
 
 impl<T> CpuReceived<T> {
+    #[must_use = "retain the original completion identity"]
+    pub const fn identity(&self) -> Identity {
+        self.identity
+    }
+
+    #[must_use = "return the CPU owner even for rejected ingress"]
+    pub fn into_owner(self) -> T {
+        self.owner
+    }
+
     /// Decode the initial HTC Ready before a transport exists.
     /// The event carries the original boot/pipe and all credit reports.
     #[must_use = "retire the CPU packet and retain the startup event"]

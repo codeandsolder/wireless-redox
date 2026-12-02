@@ -1109,3 +1109,37 @@ fn htc_control_lane_advances_only_with_ce_doorbell() -> Result<(), String> {
     assert_eq!(transport.control_phase(), ControlPhase::Connecting);
     Ok(())
 }
+
+#[test]
+fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result<(), String> {
+    use wireless_ath12k::htc_ingress::{Error, Event, Ingress};
+    let frame = vec![
+        0, 2, 16, 0, 8, 0, 0, 0, 1, 0, 16, 0, 0, 1, 9, 0, 1, 4, 0, 0, 0, 3, 0, 0,
+    ];
+    let mut ingress = Ingress::new(PIPE.boot);
+    for (identity, expected) in [
+        (STALE, Error::WrongBoot),
+        (Identity { pipe: 2, ..PIPE }, Error::WrongPipe),
+    ] {
+        let received = receive_frame(identity, frame.clone(), 24)?;
+        let cpu =
+            check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
+        let routed = ingress.receive(cpu, Vec::as_slice);
+        assert_eq!(routed.result, Err(expected));
+        assert_eq!(routed.owner.len(), 2048);
+    }
+    for expected in [
+        Ok(Event::ReadyRetained),
+        Err(Error::DuplicateReady),
+        Err(Error::Closed),
+    ] {
+        let received = receive_frame(PIPE, frame.clone(), 24)?;
+        let cpu =
+            check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
+        let routed = ingress.receive(cpu, Vec::as_slice);
+        assert_eq!(routed.result, expected);
+        assert_eq!(routed.owner.len(), 2048);
+    }
+    assert_eq!(ingress.next_control().err(), Some(Error::Closed));
+    Ok(())
+}

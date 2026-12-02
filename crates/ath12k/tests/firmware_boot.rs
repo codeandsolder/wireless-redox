@@ -642,3 +642,65 @@ fn hif_ready(boot: BootIdentity, chip: Chip) -> Result<ce_hw::Ready, String> {
     }
     check(device.confirm_hif_started())
 }
+
+#[test]
+fn ingress_retains_ready_until_hif_and_drives_required_connections() -> Result<(), String> {
+    use wireless_ath12k::{
+        htc::{Endpoint, Service},
+        htc_ingress::{self, Ingress},
+        qmi_wlan::{MAX_CONFIG_DATAGRAM, OperatingMode},
+        transport::{ControlPhase, ReadyEvent},
+    };
+    let frame = [
+        0, 2, 16, 0, 8, 0, 0, 0, 1, 0, 16, 0, 0, 1, 9, 0, 1, 4, 0, 0, 0, 3, 0, 0,
+    ];
+    let mut boot = runtime_ready()?;
+    let mut ingress = Ingress::new(ORIGIN.boot);
+    assert!(!check(ingress.activate(&mut boot, ORIGIN))?);
+    check(ingress.retain_ready(check(ReadyEvent::parse(ORIGIN.boot, 1, &frame))?))?;
+    assert_eq!(
+        ingress.activate(&mut boot, ORIGIN),
+        Err(htc_ingress::Error::Boot(Error::WrongPhase(Phase::Ready)))
+    );
+    let mut out = [0; MAX_CONFIG_DATAGRAM];
+    let (config, _) = check(boot.prepare_configuration(&mut out))?;
+    accept(&mut boot, config, GOOD)?;
+    let (start, _) = check(boot.prepare_start(OperatingMode::Normal, &mut out))?;
+    accept(&mut boot, start, GOOD)?;
+    assert_eq!(
+        ingress.activate(&mut boot, ORIGIN),
+        Err(htc_ingress::Error::Boot(Error::WrongPhase(Phase::AwaitHif)))
+    );
+    check(boot.confirm_hif(ORIGIN, hif_ready(ORIGIN.boot, Chip::Ipq5332)?))?;
+    assert!(check(ingress.activate(&mut boot, ORIGIN))?);
+    assert!(!check(ingress.activate(&mut boot, ORIGIN))?);
+    assert_eq!(
+        check(ingress.transport_mut())?.available(Endpoint::CONTROL),
+        3
+    );
+    for (service, endpoint) in [(Service::HTT, 8), (Service::WMI, 1)] {
+        let frame = check(ingress.next_control())?.ok_or("missing connection")?;
+        assert_eq!(&frame.bytes()[10..12], &service.0.to_le_bytes());
+        assert!(check(ingress.next_control())?.is_none());
+        let transport = check(ingress.transport_mut())?;
+        check(transport.published(frame.into_reservation()))?;
+        let mut reply = [
+            0, 0, 12, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, endpoint, 0, 8, 0, 0, 0, 0,
+        ];
+        reply[10..12].copy_from_slice(&service.0.to_le_bytes());
+        check(transport.receive(ORIGIN.boot, 1, &reply))?;
+    }
+    let setup = check(ingress.next_control())?.ok_or("setup")?;
+    check(check(ingress.transport_mut())?.published(setup.into_reservation()))?;
+    assert_eq!(
+        check(ingress.transport_mut())?.control_phase(),
+        ControlPhase::Running
+    );
+    assert!(check(ingress.next_control())?.is_none());
+    ingress.close();
+    assert_eq!(
+        ingress.next_control().err(),
+        Some(htc_ingress::Error::Closed)
+    );
+    Ok(())
+}
