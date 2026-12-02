@@ -29,22 +29,40 @@ const DOMAINS: usize = 17;
 const KEY_SLOTS: usize = 4;
 const UNSEEN: u64 = 1 << 48;
 
+/// Security domain tied to a station or station-link incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
-    Pairwise { peer: NonZeroU64 },
-    Group { peer: NonZeroU64, link: NonZeroU64 },
+    /// Pairwise security domain shared by links of the station.
+    Pairwise {
+        /// Non-reusable station incarnation.
+        peer: NonZeroU64,
+    },
+    /// Group security domain restricted to one station link.
+    Group {
+        /// Non-reusable station incarnation.
+        peer: NonZeroU64,
+        /// Non-reusable link incarnation.
+        link: NonZeroU64,
+    },
 }
 
+/// Supported temporal data-key algorithms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Algorithm {
+    /// TKIP temporal key plus transmit and receive Michael keys.
     Tkip,
+    /// CCMP with a 128-bit AES key.
     Ccmp128,
+    /// CCMP with a 256-bit AES key.
     Ccmp256,
+    /// GCMP with a 128-bit AES key.
     Gcmp128,
+    /// GCMP with a 256-bit AES key.
     Gcmp256,
 }
 
 impl Algorithm {
+    /// Map the raw crypto layout to its negotiated key algorithm, if protected.
     #[must_use = "use the negotiated key algorithm, not a raw layout alias"]
     pub const fn from_wire_layout(cipher: Cipher) -> Option<Self> {
         match cipher {
@@ -57,6 +75,7 @@ impl Algorithm {
         }
     }
 
+    /// Complete key material size in bytes, including TKIP Michael keys.
     #[must_use = "validate key material before staging firmware programming"]
     pub const fn key_bytes(self) -> usize {
         match self {
@@ -98,12 +117,16 @@ impl Algorithm {
 /// uses a distinct domain, not the non-QoS sequence-number counter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Traffic {
+    /// Data traffic with a QoS traffic identifier.
     Qos(Tid),
+    /// Data traffic sharing the TID-zero replay counter.
     NonQos,
+    /// Management traffic using its own replay counter.
     Management,
 }
 
 impl Traffic {
+    /// Classify a parsed data or management frame into its replay domain.
     #[must_use = "classify the authenticated frame's replay domain"]
     pub fn from_frame(frame: Frame<'_>) -> Option<Self> {
         match frame.control().frame_type() {
@@ -113,6 +136,7 @@ impl Traffic {
         }
     }
 
+    /// Index into the key's fixed replay-counter storage.
     #[must_use = "select the exact replay-counter index"]
     pub const fn index(self) -> usize {
         match self {
@@ -123,10 +147,14 @@ impl Traffic {
     }
 }
 
+/// Exact key incarnation within its station or link scope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
+    /// Station or station-link security domain.
     pub scope: Scope,
+    /// Protocol key ID, not an incarnation identifier.
     pub index: u8,
+    /// Monotonic generation assigned when this key material is staged.
     pub generation: NonZeroU64,
 }
 
@@ -140,24 +168,33 @@ pub struct KeyEpoch<A = Algorithm> {
 }
 
 impl<A: Copy> KeyEpoch<A> {
+    /// Key incarnation captured before deferring a packet.
     #[must_use = "retain the key incarnation with the deferred packet"]
     pub const fn identity(self) -> Identity {
         self.identity
     }
 
+    /// Negotiated algorithm in the captured programming epoch.
     #[must_use = "match the installed algorithm against hardware evidence"]
     pub const fn algorithm(self) -> A {
         self.algorithm
     }
 }
 
+/// Host-owned key programming and retirement phase.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
+    /// Install operation is staged and awaiting definitive firmware completion.
     Installing,
+    /// Firmware definitively rejected install; the same material may be retried.
     Retryable,
+    /// Key is fully programmed and may admit packets.
     Live,
+    /// Removal is pending; new packet admission is closed.
     Removing,
+    /// Removal is acknowledged and material awaits safe retirement.
     Retired,
+    /// Programming outcome is uncertain; recover before admission or reuse.
     Faulted,
 }
 
@@ -165,8 +202,11 @@ pub enum Phase {
 /// state is known) from an ambiguous timeout or transport failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
+    /// Firmware definitively completed the requested operation.
     Accepted,
+    /// Firmware definitively rejected it without an ambiguous outcome.
     Rejected,
+    /// Timeout or transport failure leaves firmware state uncertain.
     Unknown,
 }
 
@@ -178,6 +218,7 @@ pub struct Operation {
 }
 
 impl Operation {
+    /// Key incarnation affected by this exact outstanding operation.
     #[must_use = "correlate programming completion with the exact key incarnation"]
     pub const fn identity(self) -> Identity {
         self.identity
@@ -190,27 +231,45 @@ pub struct ProgrammingClaim {
     operation: Operation,
 }
 
+/// Result of staging key material for firmware programming.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Install {
+    /// New programming operation must be completed or explicitly retired.
     Program(Operation),
+    /// Identical live key already installed; preserve its replay state.
     Existing(Identity),
 }
 
+/// Key staging, incarnation, programming or replay admission failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Key ID is invalid for this cipher suite and scope.
     InvalidIndex,
+    /// Key material has an invalid size or configuration.
     InvalidMaterial,
+    /// Staging requires a key material owner that was not supplied.
     MissingMaterial,
+    /// Retirement output already contains a material owner.
     OccupiedOutput,
+    /// Temporal key material was previously used in an incompatible context.
     KeyReuse,
+    /// Current or retired key ownership must be resolved before replacement.
     RetireRequired,
+    /// Another key transition or exclusive claim is still outstanding.
     Busy,
+    /// Key incarnation or operation serial is stale or does not match.
     WrongIdentity,
+    /// Requested transition is incompatible with the key's current phase.
     WrongPhase,
+    /// Monotonic generation or operation serial is exhausted.
     GenerationExhausted,
+    /// Extended IV or packet number does not match the current key.
     InvalidIv,
+    /// Traffic class is invalid for this key's replay layout.
     InvalidTraffic,
+    /// Packet-number sequence is empty, nonconsecutive or otherwise invalid.
     InvalidSequence,
+    /// Packet number is at or below the committed replay floor.
     Replay,
 }
 
@@ -238,16 +297,19 @@ pub struct MichaelFailure {
 }
 
 impl MichaelFailure {
+    /// Key incarnation associated with the verified MIC failure.
     #[must_use = "identify the affected key and scope"]
     pub const fn identity(self) -> Identity {
         self.identity
     }
 
+    /// Transmitter of the affected MSDU.
     #[must_use = "report the source of the failed MIC"]
     pub const fn transmitter(self) -> [u8; 6] {
         self.transmitter
     }
 
+    /// First replay-checked TKIP sequence counter of the failed MSDU.
     #[must_use = "report the checked TSC of the first MPDU"]
     pub const fn first(self) -> PacketNumber {
         self.first
@@ -268,14 +330,17 @@ pub struct Proof {
 }
 
 impl Proof {
+    /// Key incarnation whose replay state was committed.
     #[must_use = "associate the admitted packet with its key incarnation"]
     pub const fn identity(&self) -> Identity {
         self.identity
     }
+    /// Authenticated replay domain for this packet or sequence.
     #[must_use = "retain the authenticated receive traffic domain"]
     pub const fn traffic(&self) -> Traffic {
         self.traffic
     }
+    /// Inclusive authenticated packet-number range.
     #[must_use = "retain the authenticated packet-number range"]
     pub const fn range(&self) -> (PacketNumber, PacketNumber) {
         (self.first, self.last)
@@ -337,20 +402,27 @@ pub type Keys<K> = KeyTable<K, Algorithm, DOMAINS>;
 /// BIP table: one receive IPN and one host transmit IPN per key.
 pub type BipKeys<K> = KeyTable<K, BipAlgorithm, 2>;
 
+/// Broadcast integrity cipher suites used by IGTK and BIGTK.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BipAlgorithm {
+    /// BIP-CMAC-128 with an eight-byte MIC.
     Cmac128,
+    /// BIP-CMAC-256 with a sixteen-byte MIC.
     Cmac256,
+    /// BIP-GMAC-128 with a sixteen-byte MIC.
     Gmac128,
+    /// BIP-GMAC-256 with a sixteen-byte MIC.
     Gmac256,
 }
 
 impl BipAlgorithm {
+    /// Transmitted management MIC length in bytes.
     #[must_use = "select the exact MMIE and authentication tag length"]
     pub const fn mic_bytes(self) -> usize {
         if matches!(self, Self::Cmac128) { 8 } else { 16 }
     }
 
+    /// Required AES key material size in bytes.
     #[must_use = "validate the negotiated AES key width"]
     pub const fn key_bytes(self) -> usize {
         if matches!(self, Self::Cmac128 | Self::Gmac128) {
@@ -360,6 +432,7 @@ impl BipAlgorithm {
         }
     }
 
+    /// Whether authentication uses GMAC and its transmitter/IPN nonce.
     #[must_use = "GMAC requires the transmitter/IPN nonce"]
     pub const fn gmac(self) -> bool {
         matches!(self, Self::Gmac128 | Self::Gmac256)
@@ -511,6 +584,7 @@ impl<K> BipKeys<K> {
         Ok(Self::new_inner(scope, receive_only))
     }
 
+    /// True for remote-transmitter receive keys, false for host transmit keys.
     #[must_use = "select the direction of the integrity key owner"]
     pub const fn receive_only(&self) -> bool {
         self.receive_only
@@ -712,6 +786,7 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
         (record.phase == Phase::Live).then_some(record.identity)
     }
 
+    /// Current usable key and exact programming epoch, if live and unblocked.
     #[must_use = "bind queued packets to the live programming epoch"]
     pub fn epoch(&self, index: u8) -> Option<KeyEpoch<A>> {
         if self.blocked {
@@ -734,6 +809,7 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
         Ok(())
     }
 
+    /// Station or station-link scope owned by this table.
     #[must_use = "select the exact station or link security domain"]
     pub const fn scope(&self) -> Scope {
         self.scope

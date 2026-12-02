@@ -20,15 +20,24 @@ const MMIE: u8 = 76;
 const ZERO: [u8; 16] = [0; 16];
 const HEADER: usize = 24;
 
+/// Invalid broadcast-integrity frame, key or authentication evidence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Frame is not an eligible unprotected group management frame.
     Frame,
+    /// Key scope, transmitter or BSSID does not match the live link.
     WrongScope,
+    /// No live key matches the MMIE's key ID and protection class.
     WrongKey,
+    /// Required management MIC information element is absent or invalid.
     MissingMmie,
+    /// More than one live key and MIC layout matches the frame.
     AmbiguousMmie,
+    /// Output cannot hold the complete protected frame and MMIE.
     ShortBuffer,
+    /// Crypto provider failed or the received MIC did not match.
     Authentication,
+    /// Key lifetime or replay admission rejected the operation.
     Key(rx_security::Error),
 }
 
@@ -42,14 +51,20 @@ impl From<rx_security::Error> for Error {
 /// or remote transmitter); a matching MAC address alone is insufficient.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
+    /// Live group security scope, including the link incarnation.
     pub scope: Scope,
+    /// Actual transmitting MAC address for the management frame.
     pub transmitter: [u8; 6],
+    /// BSSID expected in the original management header.
     pub bssid: [u8; 6],
 }
 
+/// Management integrity key class and corresponding key-index range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Class {
+    /// Robust group management using IGTK indices 4 and 5.
     Integrity,
+    /// Beacon protection using BIGTK indices 6 and 7.
     Beacon,
 }
 
@@ -96,8 +111,11 @@ fn classify(bytes: &[u8], binding: Binding) -> Result<Class, Error> {
 /// MMIE at the exact end of a complete management frame without FCS.
 #[derive(Clone, Copy, Debug)]
 pub struct Mmie<'a> {
+    /// Integrity key ID from the terminal MMIE.
     pub index: u8,
+    /// Received 48-bit integrity packet number in host order.
     pub ipn: PacketNumber,
+    /// Transmitted MIC bytes of the selected algorithm's exact length.
     pub mic: &'a [u8],
     start: usize,
 }
@@ -125,14 +143,20 @@ fn parse_mmie(bytes: &[u8], class: Class, mic_bytes: usize) -> Option<Mmie<'_>> 
 /// The timestamp (beacon only) and MIC field are authenticated as zeros.
 #[derive(Clone, Copy, Debug)]
 pub struct Input<'a> {
+    /// Masked frame control followed by addresses 1, 2 and 3.
     pub aad: [u8; 20],
+    /// Transmitter and big-endian IPN for GMAC; absent for CMAC.
     pub nonce: Option<[u8; 12]>,
+    /// Eight zero timestamp bytes for beacons, otherwise an empty span.
     pub timestamp: &'static [u8],
+    /// Body excluding any substituted timestamp and the MIC itself.
     pub body: &'a [u8],
+    /// Zero bytes replacing the MIC during authentication.
     pub zero_mic: &'static [u8],
 }
 
 impl Input<'_> {
+    /// Ordered authenticated byte spans, excluding the GMAC nonce.
     #[must_use = "submit these four spans in order to the crypto provider"]
     pub const fn spans(&self) -> [&[u8]; 4] {
         [&self.aad, self.timestamp, self.body, self.zero_mic]
@@ -176,6 +200,7 @@ fn input<'a>(
 /// A prepared key owner can carry a kernel CMAC or GMAC transform. GMAC authenticates the spans as AAD with
 /// no plaintext, using the supplied 96-bit nonce; return the full 16-byte tag.
 pub trait Crypto<K> {
+    /// Provider-specific failure type; any error rejects authentication.
     type Error;
     /// # Errors
     /// A failed cryptographic operation never authenticates the packet.

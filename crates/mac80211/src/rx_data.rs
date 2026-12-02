@@ -26,14 +26,23 @@ use wireless_ieee80211::{
 /// Logical receive interface roles, independent of nl80211's numeric ABI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
+    /// Infrastructure access point.
     AccessPoint,
+    /// Access-point VLAN, including explicitly enabled four-address peers.
     ApVlan,
+    /// Peer-to-peer group owner.
     P2pGo,
+    /// Infrastructure client station.
     Station,
+    /// Peer-to-peer client.
     P2pClient,
+    /// Mesh forwarding interface.
     Mesh,
+    /// Independent BSS (ad hoc) interface.
     AdHoc,
+    /// Outside the context of a BSS (OCB) interface.
     Ocb,
+    /// Neighbor Awareness Networking data interface.
     NanData,
 }
 
@@ -51,20 +60,34 @@ impl Role {
     }
 }
 
+/// Receive data geometry, distribution or admission failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Frame is not a data-bearing 802.11 MPDU.
     NoData,
+    /// Required MAC address or header bytes are missing.
     Truncated,
+    /// To-DS and From-DS bits do not match the receiving interface role.
     InvalidDistribution,
+    /// Downlink multicast reflects a frame originated by this interface.
     ReflectedMulticast,
+    /// Single-MSDU path cannot consume an aggregate.
     AggregateRequired,
+    /// Aggregate path requires an A-MSDU rather than a single MSDU.
     SingleMsduRequired,
+    /// Four-address aggregate is not allowed for this role or peer.
     InvalidFourAddress,
+    /// Aggregate has no validated transmitting peer.
     UnknownPeer,
+    /// A-MSDU receiver address is multicast.
     MulticastReceiver,
+    /// Legacy cipher is not permitted for A-MSDU admission.
     LegacyCipher,
+    /// Mesh layout does not match the receiving interface or peer policy.
     UnexpectedMeshLayout,
+    /// Controlled port is closed to non-EAPOL traffic.
     ClosedPort,
+    /// Malformed MSDU, Ethernet encapsulation or aggregate geometry.
     Wire(WireError),
 }
 
@@ -139,6 +162,7 @@ impl Header {
         })
     }
 
+    /// Address roles from the validated outer header.
     #[must_use = "retain validated MAC address roles"]
     pub const fn addresses(self) -> Addresses {
         self.addresses
@@ -153,6 +177,7 @@ impl Header {
         }
     }
 
+    /// Bind the checked header to a normalized plaintext body span.
     #[must_use = "associate the checked header with the authenticated body"]
     pub const fn body(self, body: Span<'_>) -> Data<'_> {
         Data { header: self, body }
@@ -306,23 +331,35 @@ pub fn subframe_allowed(
 /// cipher selection are owned by the earlier security stage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CipherClass {
+    /// Frame has no encryption or integrity cipher.
     Unprotected,
+    /// Authenticated modern cipher suitable for A-MSDU reception.
     Modern,
+    /// Legacy WEP or TKIP cipher, disallowed for A-MSDUs.
     Legacy,
 }
 
+/// Peer and cipher evidence supplied by the live receive owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Admission {
+    /// The transmitting peer was resolved to a current association context.
     pub known_peer: bool,
+    /// Four-address operation is enabled for this peer.
     pub four_address: bool,
+    /// Peer uses a direct-link data path rather than distribution-system routing.
     pub direct_link_peer: bool,
+    /// Cipher classification from the completed authentication stage.
     pub cipher: CipherClass,
 }
 
+/// Expected aggregate subframe layout for the receiving interface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AggregateFormat {
+    /// Ordinary A-MSDU without mesh control.
     Plain,
+    /// Mesh A-MSDU with an already selected length convention.
     Mesh(MeshLength),
+    /// Validate and detect the peer's mesh length convention.
     DetectMesh,
 }
 
@@ -339,6 +376,7 @@ pub struct ReceivedAggregate<'a> {
 }
 
 impl<'a> ReceivedAggregate<'a> {
+    /// Validated aggregate's selected length layout.
     #[must_use = "retain the selected mesh layout in the peer's receive state"]
     pub const fn layout(self) -> Layout {
         self.aggregate.layout()
@@ -361,6 +399,7 @@ impl<'a> ReceivedAggregate<'a> {
     }
 }
 
+/// Iterator over structurally valid subframes that also pass MAC address policy.
 #[derive(Clone, Debug)]
 pub struct AdmittedSubframes<'a> {
     frames: Subframes<'a>,
@@ -385,7 +424,9 @@ impl core::iter::FusedIterator for AdmittedSubframes<'_> {}
 /// ordinary Ethernet fast path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryFrame<'a> {
+    /// Admitted Ethernet frame for the regular network receive path.
     Ethernet(Ethernet<'a>),
+    /// Mesh subframe retaining control information for forwarding.
     Mesh(Subframe<'a>),
 }
 
@@ -444,6 +485,7 @@ impl<'a> Delivery<'a> {
         }
     }
 
+    /// Detected aggregate layout, or none for an individual MSDU.
     #[must_use = "retain a detected mesh length convention for this peer"]
     pub const fn layout(&self) -> Option<Layout> {
         self.layout
