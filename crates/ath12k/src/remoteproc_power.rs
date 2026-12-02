@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! One child UserPD boot reference per physical WSI member.
+//! One child `UserPD` boot reference per physical WSI member.
 //!
 //! The target remoteproc core can successfully release a power reference
 //! while another user keeps the processor running. Moreover, the Wave 7
-//! UserPD stop callback can drop a root power reference before returning an
+//! `UserPD` stop callback can drop a root power reference before returning an
 //! error. Repeating an uncertain stop is therefore not a valid recovery
 //! strategy. An offline child is a firmware-stop observation, not a fence
-//! for autonomous CE, WBM or PCIe bus masters.
+//! for autonomous CE, WBM or `PCIe` bus masters.
 
 /// Child processor state observed under the remoteproc mutex.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,7 +138,7 @@ impl Power {
     ///
     /// After a successful release, retries observe state only. After an
     /// unsuccessful release, no repeated shutdown is permitted because
-    /// the target UserPD callback may already have released its parent.
+    /// the target `UserPD` callback may already have released its parent.
     /// # Errors
     /// Failed operation, uncertain ownership, or a child not yet offline.
     pub fn stop<B: Io>(&mut self, io: &mut B) -> Result<(), Error<B::Error>> {

@@ -20,15 +20,23 @@ use crate::{
 pub const DEFAULT_ENTRIES: u32 =
     (128u32 * 128 / 6 + (128 * 128 / 6) / 12 + 128 * 2 * 128 / 7 + 128 * 128 * 4 / 6)
         .next_power_of_two();
+/// Maximum hardware link-bank count encoded by descriptor cookies.
 pub const MAX_BANKS: usize = rx_link::BANKS as usize;
 
+/// Invalid idle-list geometry or initialization state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Physical WSI index cannot select a supported idle-list manager.
     Device,
+    /// Descriptor bank count, alignment or extent is invalid.
     Banks,
+    /// Idle ring cannot contain all publishable descriptors.
     Capacity,
+    /// Hardware publication has already been attempted.
     Attempted,
+    /// Invalid hardware ring geometry or register configuration.
     Hardware(srng_hw::Error),
+    /// Link descriptor bank or ownership validation failed.
     Link(rx_link::Error),
 }
 
@@ -44,9 +52,12 @@ impl From<rx_link::Error> for Error {
     }
 }
 
+/// Failure during idle-ring initialization or publication.
 #[derive(Debug)]
 pub enum InitError<E> {
+    /// Platform register or coherent memory access failed.
     Io(E),
+    /// Geometry or link ownership validation failed.
     Invalid(Error),
 }
 
@@ -59,6 +70,7 @@ pub trait Io: srng_hw::Io {
     fn write_entry(&mut self, region: DmaRegion, bytes: [u8; 8]) -> Result<(), Self::Error>;
 }
 
+/// Validated boot-specific idle-ring plan and its registered coherent banks.
 #[derive(Debug)]
 pub struct Plan {
     init: wmi_init::Plan,
@@ -149,6 +161,7 @@ impl Plan {
         })
     }
 
+    /// Hardware ring parameters derived from the validated idle layout.
     #[must_use = "claim the idle ring's exact RDP slot"]
     pub const fn parameters(&self) -> Parameters {
         self.ring.parameters()
@@ -203,6 +216,7 @@ pub struct Prepared<S> {
 }
 
 impl<S: StateStorage> Prepared<S> {
+    /// Read one registered descriptor bank without transferring ownership.
     #[must_use = "retain attempted setup state until fenced retirement"]
     pub fn pool(&self, bank: u8) -> Option<&Pool<S>> {
         self.pools.get(usize::from(bank))?.as_ref()
@@ -279,11 +293,13 @@ pub struct Initialized<S> {
 }
 
 impl<S: StateStorage> Initialized<S> {
+    /// Boot identity of the initialized idle ring and banks.
     #[must_use = "bind packet admission to the same hardware boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.init.boot()
     }
 
+    /// Whether initialization belongs to the same hardware datapath plan.
     #[must_use = "publish INIT only against its original initialized idle list"]
     pub fn matches(&self, hardware: &dp_hw::Initialized) -> bool {
         !self.retired
@@ -294,11 +310,13 @@ impl<S: StateStorage> Initialized<S> {
                 == Ok(self.parameters.remote)
     }
 
+    /// WBM return-buffer-manager encoding for the physical device.
     #[must_use = "route returning link descriptors to their origin"]
     pub const fn manager(&self) -> u8 {
         self.manager
     }
 
+    /// Total registered link-descriptor capacity across all banks.
     #[must_use = "bound exception traversal to the real registered link inventory"]
     pub fn capacity(&self) -> usize {
         self.pools
@@ -308,6 +326,7 @@ impl<S: StateStorage> Initialized<S> {
             .sum()
     }
 
+    /// Published hardware ring parameters.
     #[must_use = "retain the programmed idle list allocation"]
     pub const fn parameters(&self) -> &Parameters {
         &self.parameters
@@ -328,6 +347,7 @@ impl<S: StateStorage> Initialized<S> {
         Ok(())
     }
 
+    /// Mutably access a registered bank for link-owner transitions.
     #[must_use = "retain the unique ownership state of all published banks"]
     pub fn pool_mut(&mut self, bank: u8) -> Option<&mut Pool<S>> {
         if self.retired {
