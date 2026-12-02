@@ -299,6 +299,15 @@ impl<S: StateStorage> Initialized<S> {
         self.manager
     }
 
+    #[must_use = "bound exception traversal to the real registered link inventory"]
+    pub fn capacity(&self) -> usize {
+        self.pools
+            .iter()
+            .flatten()
+            .map(|pool| pool.states().len())
+            .sum()
+    }
+
     #[must_use = "retain the programmed idle list allocation"]
     pub const fn parameters(&self) -> &Parameters {
         &self.parameters

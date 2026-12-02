@@ -994,7 +994,7 @@ impl IdleBanks {
     /// The caller has already selected the origin radio from the group.
     pub fn advance(
         &mut self,
-        chain: &mut rx_link::Chain<'_>,
+        chain: &mut rx_link::Chain<impl rx_link::ChainStorage>,
     ) -> core::result::Result<bool, rx_link::StepError<rx_link::MemoryError<Error>>> {
         let address = chain.pending_address().map_err(rx_link::StepError::Chain)?;
         let cookie = rx_link::LinkCookie::decode(address.cookie)

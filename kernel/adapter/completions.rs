@@ -29,9 +29,9 @@ const RX_WINDOWS: usize = 1
 
 type Worker = dp_poll::Worker<ce::Destination>;
 type ReadFault = Fault<ring_io::Error<Error>>;
-type Routing = rx_route::Group<spt::Pages>;
+pub(super) type Routing = rx_route::Group<spt::Pages>;
 
-fn geometry(bindings: &ce::UmacBindings<'_>, role: Role) -> Result<srng::Geometry> {
+pub(super) fn geometry(bindings: &ce::UmacBindings<'_>, role: Role) -> Result<srng::Geometry> {
     let spec = RINGS.iter().find(|spec| spec.role == role).ok_or(EINVAL)?;
     srng::Geometry::new(
         spec.entries(bindings.initialized().init().profile()),
@@ -70,7 +70,7 @@ fn release(worker: &mut Option<Worker>, proof: &Quiesced) -> Result {
     words.into_storage().release(proof).map_err(|_| EINVAL)
 }
 
-fn vacant<T>(count: usize) -> Result<KVVec<Option<T>>> {
+pub(super) fn vacant<T>(count: usize) -> Result<KVVec<Option<T>>> {
     let mut values = KVVec::with_capacity(count, GFP_KERNEL)?;
     for _ in 0..count {
         values.push(None, GFP_KERNEL)?;
@@ -78,7 +78,7 @@ fn vacant<T>(count: usize) -> Result<KVVec<Option<T>>> {
     Ok(values)
 }
 
-pub struct Slots<T>(KVVec<Option<T>>);
+pub struct Slots<T>(pub(super) KVVec<Option<T>>);
 impl<T> AsRef<[Option<T>]> for Slots<T> {
     fn as_ref(&self) -> &[Option<T>] {
         self.0.as_slice()
@@ -361,6 +361,7 @@ impl<T> TxRing<T> {
     /// TX completion processing is independent of the RX/NAPI packet budget.
     pub fn poll(
         &mut self,
+        limit: u32,
         owners: &mut packets::Tx<T>,
         sink: &mut impl TxSink<T>,
     ) -> Result<Report> {
@@ -373,9 +374,12 @@ impl<T> TxRing<T> {
         let mut completed = 0;
         let mut invalid = 0;
         let mut fault = None;
-        while poll.remaining() != 0 {
+        while poll.remaining() != 0 && descriptors < limit {
+            let count = usize::try_from(limit - descriptors)
+                .map_err(|_| EOVERFLOW)?
+                .min(self.records.len());
             let report = poll
-                .tx(&self.directory, self.records.as_mut_slice())
+                .tx(&self.directory, &mut self.records.as_mut_slice()[..count])
                 .map_err(|_| EIO)?;
             descriptors += report.copied;
             let copied = usize::try_from(report.copied).map_err(|_| EOVERFLOW)?;
@@ -418,7 +422,7 @@ impl<T> TxRing<T> {
             descriptors,
             packets: completed,
             invalid,
-            more: poll.remaining() != 0,
+            more: poll.remaining() != 0 || (limit != 0 && descriptors == limit),
             fault,
         })
     }
@@ -589,6 +593,7 @@ pub struct ExceptionRing {
     pending: Option<dp_poll::Exception>,
     active: bool,
     faulted: bool,
+    handler: super::exception::Handler,
 }
 
 impl ExceptionRing {
@@ -600,6 +605,7 @@ impl ExceptionRing {
         group
             .check_boot(bindings.initialized().init().boot())
             .map_err(|_| EINVAL)?;
+        let handler = super::exception::Handler::new()?;
         let worker = destination(bindings, Role::Exception, allocation)?;
         Ok(Self {
             worker: Some(worker),
@@ -607,6 +613,7 @@ impl ExceptionRing {
             pending: None,
             active: false,
             faulted: false,
+            handler,
         })
     }
 
@@ -617,7 +624,8 @@ impl ExceptionRing {
         &mut self,
         budget: &mut rx_poll::Budget,
         debt: &mut rx_poll::Debt,
-        mut handle: impl FnMut(&mut Option<dp_poll::Exception>, &mut rx_poll::Budget) -> Result,
+        access: &mut super::exception::Access<'_, impl super::exception::Sink>,
+        link_limit: u32,
     ) -> Result<Report> {
         if self.faulted {
             return Err(EIO);
@@ -627,10 +635,11 @@ impl ExceptionRing {
                 descriptors: 0,
                 packets: 0,
                 invalid: 0,
-                more: self.active,
+                more: self.active || self.handler.pending(),
                 fault: None,
             });
         }
+        let mut link_work = link_limit;
         let worker = self.worker.as_mut().ok_or(EINVAL)?;
         let start = budget.consumed();
         let packets = budget.completed();
@@ -638,6 +647,11 @@ impl ExceptionRing {
         let mut poll = worker.snapshot().map_err(|_| EIO)?;
         let mut fault = None;
         while budget.can_consume() {
+            // Finish already-accounted return requests before accepting a new
+            // hardware entry. A blocked SW2WBM ring retains the original claims.
+            if !self.handler.flush(access, &mut link_work)? {
+                break;
+            }
             if !self.active {
                 let report = poll
                     .exception(&self.group, &mut self.pending)
@@ -649,7 +663,13 @@ impl ExceptionRing {
                 self.active = true;
             }
             let before = budget.consumed();
-            let result = handle(&mut self.pending, budget);
+            let result = self.handler.handle(
+                &self.group,
+                &mut self.pending,
+                budget,
+                access,
+                &mut link_work,
+            );
             debt.absorb(budget).map_err(|_| EOVERFLOW)?;
             match result {
                 Ok(()) if self.pending.is_none() && budget.consumed() == before + 1 => {
@@ -663,13 +683,26 @@ impl ExceptionRing {
                 }
             }
         }
+        if fault.is_none() && !self.active && link_work != 0 {
+            self.handler.flush(access, &mut link_work)?;
+        }
         Ok(Report {
             descriptors: budget.consumed() - start,
             packets: budget.completed() - packets,
             invalid: budget.invalid() - invalid,
-            more: self.active || poll.remaining() != 0,
+            more: self.active || self.handler.pending() || poll.remaining() != 0,
             fault,
         })
+    }
+
+    /// A process-context work item must service this request before
+    /// rescheduling NAPI. Never grow KVVec storage from the softirq.
+    pub fn growth(&self) -> Option<super::exception::Growth> {
+        self.handler.growth()
+    }
+
+    pub fn grow(&mut self) -> Result {
+        self.handler.grow()
     }
 
     pub fn release(&mut self, proof: &Quiesced) -> Result {
@@ -677,6 +710,7 @@ impl ExceptionRing {
             return Err(EINVAL);
         }
         release(&mut self.worker, proof)?;
+        self.handler.retire();
         self.pending = None;
         self.active = false;
         self.faulted = false;
