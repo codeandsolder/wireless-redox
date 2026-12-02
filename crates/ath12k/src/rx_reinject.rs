@@ -19,13 +19,20 @@ use crate::{
     rx_wire::{self, BufferAddress},
 };
 
+/// REO reinjection validation or descriptor staging failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Reassembled frame or streaming DMA extent is invalid.
     InvalidExtent,
+    /// Sequence number does not fit the wireless sequence field.
     InvalidSequence,
+    /// Live REO queue does not match the original captured allocation.
     WrongQueue,
+    /// Required retained streaming owner or replay ticket is absent.
     MissingOwner,
+    /// Current fragment replay identity could not be revalidated.
     Replay(rx_fragment::Error),
+    /// Hardware address descriptor encoding failed.
     Wire(rx_wire::Error),
 }
 
@@ -62,14 +69,17 @@ impl Window {
         })
     }
 
+    /// Original device-visible streaming DMA address.
     #[must_use = "use the original streaming DMA address"]
     pub const fn address(self) -> u64 {
         self.address
     }
+    /// Full original bidirectional mapping extent in bytes.
     #[must_use = "unmap/synchronize exactly the original bidirectional extent"]
     pub const fn mapped_bytes(self) -> u32 {
         self.mapped_bytes
     }
+    /// Validated reassembled frame size excluding the compact RX prefix.
     #[must_use = "preserve the validated reassembled frame size"]
     pub const fn frame_bytes(self) -> u16 {
         self.frame_bytes.get()
@@ -80,7 +90,9 @@ impl Window {
 /// Other hardware can use the live queue's physical DMA address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueueMode {
+    /// Resolve the queue through the programmed REO lookup table.
     Lookup,
+    /// Encode the live physical queue DMA address directly.
     Physical,
 }
 
@@ -89,8 +101,11 @@ pub enum QueueMode {
 /// its header, queue information and packet number intact.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Wire {
+    /// Original coherent first-fragment link address.
     pub link: BufferAddress,
+    /// Replacement packet-entry area of the retained coherent link.
     pub entries: [u8; 96],
+    /// REO entrance ring descriptor to publish after staging the link.
     pub entrance: [u8; 32],
 }
 
@@ -162,6 +177,7 @@ impl<T> Request<T> {
         .map_err(Error::Replay)
     }
 
+    /// Borrow the original retained link claim.
     #[must_use = "select the origin bank for publication or idle return"]
     pub const fn link(&self) -> &FragmentLink {
         &self.link

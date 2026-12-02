@@ -20,30 +20,52 @@ use crate::{
     transport::BootIdentity,
 };
 
+/// Byte extent of one coherent link descriptor.
 pub const BYTES: usize = 128;
+/// Maximum packet address entries in one link descriptor.
 pub const ENTRIES: usize = 6;
+/// Number of bank indices representable by the link cookie.
 pub const BANKS: u8 = 8;
+/// Maximum 128-byte slots in one registered link bank.
 pub const BANK_CAPACITY: u16 = 16384;
 const COOKIE_START: u32 = 0x4000;
 
+/// Link descriptor, ownership or return-ring operation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Bank index or registered slot count is outside its domain.
     InvalidBank,
+    /// Coherent extent or requested slot is outside its registered bank.
     InvalidExtent,
+    /// Cookie is outside the idle-link allocator domain.
     InvalidCookie,
+    /// Cookie and physical address identify different slots.
     WrongAddress,
+    /// Link arrival does not belong to this origin.
     WrongOrigin,
+    /// Return manager does not match the permitted idle-list manager.
     WrongManager,
+    /// Bank ownership storage has invalid geometry.
     InvalidStorage,
+    /// Supplied ownership storage is already occupied.
     OccupiedStorage,
+    /// Link slot is already held by the host.
     AlreadyClaimed,
+    /// Link claim no longer matches the original slot allocation.
     StaleClaim,
+    /// Host claim serial cannot advance without reuse.
     SerialExhausted,
+    /// Link descriptor bytes are incomplete.
     Truncated,
+    /// Return-ring descriptor geometry is invalid.
     InvalidRing,
+    /// Return ring contains another outstanding operation.
     RingBusy,
+    /// Return ring has no free publication slot.
     RingFull,
+    /// Underlying SRNG cursor or progress failure.
     Ring(srng::Error),
+    /// Buffer-address wire encoding or decoding failure.
     Wire(rx_wire::Error),
 }
 
@@ -75,16 +97,19 @@ impl LinkCookie {
         Ok(Self(cookie))
     }
 
+    /// Coherent bank index encoded in the low cookie bits.
     #[must_use = "identify the original coherent bank"]
     pub const fn bank(self) -> u8 {
         (self.0.raw() & 7) as u8
     }
 
+    /// Descending slot ordinal used by the original bank allocator.
     #[must_use = "match the descending ordinal to its physical slot"]
     pub const fn remaining(self) -> u16 {
         (((self.0.raw() >> 3) - COOKIE_START) & 0x7fff) as u16
     }
 
+    /// Numeric cookie to publish in the hardware address entry.
     #[must_use = "publish the actual hardware cookie"]
     pub const fn wire(self) -> Cookie {
         self.0
@@ -115,6 +140,7 @@ impl Bank {
         Ok(Self { id, base, slots })
     }
 
+    /// Number of initialized slots registered for this bank.
     #[must_use = "allocate the exact state count for this bank"]
     pub const fn slots(self) -> u16 {
         self.slots.get()
@@ -163,22 +189,28 @@ impl Bank {
 /// Packet cookies must subsequently resolve through the origin's RX pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Entry {
+    /// Original packet DMA address, cookie and return manager.
     pub buffer: BufferAddress,
+    /// Per-buffer MSDU continuation and status word.
     pub msdu: Msdu,
+    /// Raw MSDU extension word, including routing and data-offset fields.
     pub extension: u32,
 }
 
 impl Entry {
+    /// Physical source-link selector from the extension word.
     #[must_use = "retain source-link metadata for packet processing"]
     pub const fn source_link(self) -> u8 {
         ((self.extension >> 27) & 7) as u8
     }
 
+    /// Data offset within the associated packet buffer.
     #[must_use = "retain data offset for later payload validation"]
     pub const fn data_offset(self) -> u16 {
         ((self.extension >> 15) & 0x0fff) as u16
     }
 
+    /// REO destination selector retained for reinjection.
     #[must_use = "retain the original REO destination selector"]
     pub const fn destination(self) -> u8 {
         (self.extension & 31) as u8
@@ -222,11 +254,13 @@ impl Descriptor {
         }
     }
 
+    /// Original hardware descriptor header word.
     #[must_use = "retain hardware descriptor owner and type"]
     pub const fn header(&self) -> u32 {
         self.words[0]
     }
 
+    /// Next coherent link address, or none at the end of the chain.
     #[must_use = "validate any continuation against its own registered bank"]
     pub const fn next(&self) -> Option<BufferAddress> {
         let address = BufferAddress::decode(self.words[1], self.words[2]);
@@ -237,21 +271,25 @@ impl Descriptor {
         }
     }
 
+    /// Raw REO queue and first-link indication word.
     #[must_use = "retain the REO queue number and first-link indication"]
     pub const fn queue_info(&self) -> u32 {
         self.words[3]
     }
 
+    /// Four little-endian words of the captured packet number.
     #[must_use = "retain the 128-bit packet number"]
     pub const fn packet_number(&self) -> [u32; 4] {
         [self.words[4], self.words[5], self.words[6], self.words[7]]
     }
 
+    /// Number of nonzero packet address entries in the validated prefix.
     #[must_use = "bound packet-owner acquisition to initialized link entries"]
     pub const fn count(&self) -> usize {
         self.count
     }
 
+    /// Iterate only the initialized packet entries in descriptor order.
     #[must_use = "resolve each packet owner before processing its payload"]
     pub fn entries(&self) -> impl ExactSizeIterator<Item = Entry> + '_ {
         (0..self.count).map(|index| self.raw_entry(index))
@@ -277,15 +315,19 @@ impl Arrival {
         }
     }
 
+    /// Device and link from which the hardware descriptor originated.
     #[must_use = "select the origin bank, not the polling device"]
     pub const fn origin(&self) -> Origin {
         self.origin
     }
 }
 
+/// Rejected link claim retaining the original arrival.
 #[derive(Debug)]
 pub struct ClaimError {
+    /// Reason the claim could not be established.
     pub reason: Error,
+    /// Unconsumed arrival for retry or recovery.
     pub arrival: Arrival,
 }
 
@@ -302,16 +344,19 @@ pub struct Claim {
 }
 
 impl Claim {
+    /// Exact coherent address of the claimed link slot.
     #[must_use = "retain the original coherent bank address"]
     pub const fn address(&self) -> BufferAddress {
         self.address
     }
 
+    /// Original physical device and link identity.
     #[must_use = "retain originating device and pdev"]
     pub const fn origin(&self) -> Origin {
         self.origin
     }
 
+    /// Original REO exception destination entry.
     #[must_use = "retain the MPDU exception reason and fragment flags"]
     pub const fn event(&self) -> ReoDestination {
         self.entry
@@ -329,12 +374,16 @@ impl Claim {
     }
 }
 
+/// Action requested in the SW2WBM link return command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
+    /// Return the link to the idle list after independent packet handling.
     Idle,
+    /// Release the MSDU list through WBM terminal packet completions.
     ReleaseList,
 }
 
+/// Exclusive link claim awaiting publication on the return ring.
 #[derive(Debug)]
 #[must_use = "preserve an unposted link return for retry"]
 pub struct ReturnRequest {
@@ -343,26 +392,34 @@ pub struct ReturnRequest {
 }
 
 impl ReturnRequest {
+    /// Origin whose return ring must publish this request.
     #[must_use = "publish the link return on its originating device"]
     pub const fn origin(&self) -> Origin {
         self.claim.origin()
     }
 
+    /// Exact coherent buffer address retained across a retry.
     #[must_use = "retry on the original device and bank"]
     pub const fn address(&self) -> BufferAddress {
         self.claim.address
     }
 }
 
+/// Reason a batch of link return requests stopped.
 #[derive(Debug, Eq, PartialEq)]
 pub enum ReturnStop<E> {
+    /// Invalid ownership, geometry or available ring capacity.
     Invalid(Error),
+    /// Platform descriptor write failed before publication.
     Write(E),
 }
 
+/// Result of a bounded batch of link returns.
 #[derive(Debug, Eq, PartialEq)]
 pub struct ReturnReport<E> {
+    /// Number of requests successfully published.
     pub posted: u32,
+    /// First stop reason, leaving the remaining requests owned by the caller.
     pub stop: Option<ReturnStop<E>>,
 }
 
@@ -377,10 +434,14 @@ fn release(address: BufferAddress, action: Action) -> Result<[u8; 32], Error> {
     Ok(bytes)
 }
 
+/// Software ownership state of a coherent bank slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
+    /// Slot has not been initialized for device ownership.
     Vacant,
+    /// Slot is available to hardware.
     Device,
+    /// Host holds the slot under this unique claim serial.
     Host(NonZeroU64),
 }
 
@@ -426,6 +487,7 @@ impl<S: StateStorage> Pool<S> {
         })
     }
 
+    /// Current software ownership states of the registered slots.
     #[must_use = "inspect retained bank ownership without changing it"]
     pub fn states(&self) -> &[State] {
         self.slots.as_ref()
@@ -590,9 +652,12 @@ pub struct BankMemory<M> {
     memory: M,
 }
 
+/// Failure acquiring or accessing coherent link memory.
 #[derive(Debug, Eq, PartialEq)]
 pub enum MemoryError<E> {
+    /// Link identity or descriptor validation failed.
     Link(Error),
+    /// Platform coherent memory access failed.
     Access(E),
 }
 
@@ -704,29 +769,46 @@ enum Phase {
     Drained,
 }
 
+/// Failure during bounded exception-chain ownership processing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChainError {
+    /// No usable caller-owned chain scratch storage was provided.
     EmptyStorage,
+    /// Scratch storage already contains held link claims.
     OccupiedStorage,
+    /// Chain exceeds available scratch capacity.
     StorageFull,
+    /// REO push reason does not permit exception-chain traversal.
     InvalidReason,
+    /// Requested ownership transition is not valid in the current chain phase.
     NotReady,
+    /// Packet acquisition scratch storage has invalid geometry or occupancy.
     PacketStorage,
+    /// More than one chain entry refers to the same packet allocation.
     DuplicatePacket,
+    /// Coherent link ownership or descriptor validation failed.
     Link(Error),
+    /// Original packet routing could not be resolved.
     Route(crate::rx_route::Error),
+    /// Packet ownership transfer failed.
     Packet(crate::rx_owner::Error),
 }
 
+/// Failure during one bounded chain traversal step.
 #[derive(Debug)]
 pub enum StepError<E> {
+    /// Chain validation or link ownership transition failed.
     Chain(ChainError),
+    /// Platform failed to read a claimed coherent descriptor.
     Read(E),
 }
 
+/// Packet disposition after validating the exception chain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Disposition {
+    /// Drop packets and retire their owners separately from links.
     Drop,
+    /// Retain the eligible single local fragment for further processing.
     Fragment,
 }
 
@@ -743,6 +825,7 @@ pub struct Chain<S> {
     packet_identity: Option<Identity>,
 }
 
+/// Caller-owned bounded scratch retaining each acquired coherent link.
 pub trait ChainStorage: AsRef<[Option<Held>]> + AsMut<[Option<Held>]> {}
 
 impl<S: AsRef<[Option<Held>]> + AsMut<[Option<Held>]>> ChainStorage for S {}
@@ -780,21 +863,25 @@ impl<S: ChainStorage> Chain<S> {
         })
     }
 
+    /// Original device and link whose bank and packet pool own the chain.
     #[must_use = "select the origin bank and RX pool"]
     pub const fn origin(&self) -> Origin {
         self.origin
     }
 
+    /// Number of held link descriptors.
     #[must_use = "bound traversal and retained link returns"]
     pub const fn len(&self) -> usize {
         self.count
     }
 
+    /// Whether no link descriptor has yet been retained.
     #[must_use = "distinguish a not-yet-read chain"]
     pub const fn is_empty(&self) -> bool {
         self.count == 0
     }
 
+    /// Number of available link slots in the chain scratch allocation.
     #[must_use = "grow scratch before claiming another link"]
     pub fn capacity(&self) -> usize {
         self.held.as_ref().len()
@@ -1081,31 +1168,37 @@ pub struct FragmentLink {
 }
 
 impl FragmentLink {
+    /// Exact packet allocation identity associated with the retained fragment.
     #[must_use = "match the exact packet allocation, not only its reusable cookie"]
     pub const fn packet_identity(&self) -> Identity {
         self.identity
     }
 
+    /// Original coherent link address used for reinjection or return.
     #[must_use = "retain the original coherent link address"]
     pub const fn address(&self) -> BufferAddress {
         self.claim.address()
     }
 
+    /// Original REO exception descriptor.
     #[must_use = "retain the original REO exception metadata"]
     pub const fn event(&self) -> ReoDestination {
         self.claim.event()
     }
 
+    /// Original physical device and link identity.
     #[must_use = "retain the original link and boot identity"]
     pub const fn origin(&self) -> Origin {
         self.claim.origin()
     }
 
+    /// Original MSDU extension word.
     #[must_use = "retain original MSDU extension metadata"]
     pub const fn extension(&self) -> u32 {
         self.extension
     }
 
+    /// Transfer this fragment's link to an idle-list return request.
     pub const fn return_idle(self) -> ReturnRequest {
         self.claim.return_request(Action::Idle)
     }

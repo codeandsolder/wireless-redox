@@ -19,20 +19,34 @@ use wireless_mac80211::{
 
 use crate::rx_compact::{self, Metadata};
 
+/// Receive-format normalization or wireless admission failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Borrowed data extent could not satisfy the requested range.
     Extent(scatter::Error),
+    /// Shared MAC data normalization or address policy failed.
     Mac(rx_data::Error),
+    /// Captured hardware metadata is invalid or incomplete.
     InvalidMetadata,
+    /// Wireless header is malformed or inconsistent with captured metadata.
     InvalidHeader,
+    /// Hardware Ethernet data is malformed.
     InvalidEthernet,
+    /// A-MSDU subframe addresses violate the current receive-role policy.
     InvalidSubframeAddress,
+    /// Captured peer or transmitter does not match the current live peer.
     WrongPeer,
+    /// Captured encryption format differs from the verified cipher.
     WrongCipher,
+    /// Protected data lacks successful authentication or replay admission.
     Unauthenticated,
+    /// Four-address traffic is not permitted by the receive policy.
     FourAddress,
+    /// Receive-role policy rejects duplicate multicast traffic.
     DuplicateMulticast,
+    /// Fragmented data cannot be admitted through the ordinary normalization path.
     InvalidFragment,
+    /// Mesh format or forwarding policy is invalid for this receive path.
     MeshPolicy,
 }
 impl From<scatter::Error> for Error {
@@ -53,21 +67,34 @@ impl From<rx_data::Error> for Error {
 /// and (for TKIP) whole-MSDU MIC verification have already succeeded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Admission {
+    /// Firmware peer identifier of the authenticated link.
     pub peer_id: u16,
+    /// Expected transmitter address of the authenticated link.
     pub transmitter: [u8; 6],
+    /// Interface receive role controlling wireless address interpretation.
     pub role: Role,
+    /// Local interface address.
     pub local: [u8; 6],
+    /// Whether four-address traffic is authorized.
     pub four_address: bool,
+    /// Whether this peer uses direct-link addressing.
     pub direct_link_peer: bool,
+    /// Whether the controlled port permits normal data delivery.
     pub authorized: bool,
+    /// Cipher whose authentication and replay evidence has been established.
     pub verified_cipher: Cipher,
 }
 
+/// Hardware decapsulation format of the received buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
+    /// Raw wireless frame including hardware-retained crypto and FCS overhead.
     Raw,
+    /// Native Wi-Fi hardware decapsulation.
     NativeWifi,
+    /// Hardware Ethernet II decapsulation.
     EthernetII,
+    /// Hardware IEEE 802.3 decapsulation.
     Ethernet8023,
 }
 
@@ -85,10 +112,15 @@ impl Format {
 /// Captured header semantics preserved separately from storage format.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WirelessHeader {
+    /// Validated captured wireless frame control.
     pub control: FrameControl,
+    /// Validated wireless address-role interpretation.
     pub addresses: Addresses,
+    /// Captured wireless sequence number.
     pub sequence: u16,
+    /// `QoS` traffic identifier when present.
     pub tid: Option<u8>,
+    /// Whether the wireless header indicates an A-MSDU.
     pub aggregate: bool,
 }
 
@@ -104,11 +136,15 @@ enum Payload<'a> {
     Wireless(rx_data::Data<'a>),
 }
 
+/// Normalized borrowed receive data and authenticated header semantics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Received<'a> {
+    /// Original hardware storage format.
     pub format: Format,
+    /// Captured wireless header retained independently of storage format.
     pub header: WirelessHeader,
     payload: Payload<'a>,
+    /// Whether the receive checksum evidence permits verified checksum delivery.
     pub checksum_verified: bool,
     admission: rx_data::Admission,
     authorized: bool,

@@ -23,20 +23,29 @@ use crate::{
 /// The adapter must assemble hardware-split parts before implementing this
 /// interface; individual MSDUs must never mutate a BA window.
 pub trait Mpdu {
+    /// Borrow the original arrival-time binding of the complete MPDU.
     fn binding(&self) -> &Binding;
 }
 
+/// Rejection before modifying a software Block Ack lane.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Packet or indication belongs to another station or TID domain.
     WrongDomain,
+    /// Received aggregate is not allowed by the negotiated agreement.
     Aggregation,
+    /// Captured peer or key admission identity is stale.
     Admission(rx_admission::Error),
+    /// Live peer registry validation failed.
     Peer(crate::peer::Error),
 }
 
+/// Rejected complete MPDU retaining the original packet owner.
 #[derive(Debug)]
 pub struct Rejected<P> {
+    /// Unconsumed complete MPDU for retirement.
     pub owner: P,
+    /// Reason the packet was rejected before reorder mutation.
     pub reason: Error,
 }
 
@@ -72,21 +81,25 @@ impl<P: Mpdu, S: DerefMut<Target = [Slot<P>]>> Software<P, S> {
         })
     }
 
+    /// Exact station-incarnation and TID domain of this lane.
     #[must_use = "retain the station and TID incarnation with timer work"]
     pub const fn domain(&self) -> BlockAckDomain {
         self.domain
     }
 
+    /// Deadline for releasing a gap in the receive sequence window.
     #[must_use = "schedule the gap timer independently of inactivity"]
     pub fn reorder_deadline(&self) -> Option<u64> {
         self.session.reorder_deadline()
     }
 
+    /// Deadline for inactivity of the negotiated agreement.
     #[must_use = "schedule the inactivity timeout for the negotiated agreement"]
     pub fn inactivity_deadline(&self) -> Option<u64> {
         self.session.inactivity_deadline()
     }
 
+    /// Whether the inactivity deadline has expired at this time.
     #[must_use = "remove an expired agreement through its station owner"]
     pub fn inactivity_expired(&self, now: u64) -> bool {
         self.session.inactivity_expired(now)
@@ -191,6 +204,7 @@ impl<P: Mpdu, S: DerefMut<Target = [Slot<P>]>> Software<P, S> {
         Ok(())
     }
 
+    /// Release expired reorder entries through the supplied owner-transfer callback.
     pub fn release(&mut self, now: u64, emit: impl FnMut(Event<P>)) {
         self.session.release(now, emit);
     }
@@ -202,9 +216,13 @@ impl<P: Mpdu, S: DerefMut<Target = [Slot<P>]>> Software<P, S> {
     }
 }
 
+/// Filtered sequence report resolved by the firmware event dispatcher.
 #[derive(Clone, Copy, Debug)]
 pub struct Filtered<'a> {
+    /// Starting wireless sequence number of the report.
     pub start: Sequence,
+    /// Number of received MPDUs reported by firmware.
     pub received_mpdus: u32,
+    /// Borrowed bitmap of filtered sequence positions.
     pub bitmap: &'a [u64],
 }

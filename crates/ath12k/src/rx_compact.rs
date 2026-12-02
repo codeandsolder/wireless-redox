@@ -9,18 +9,28 @@
 
 use crate::rx_msdu::End;
 
+/// Byte length of the compact terminal MSDU-end metadata block.
 pub const MSDU_END_BYTES: usize = 48;
+/// Byte length of the compact first-buffer MPDU-start metadata block.
 pub const MPDU_START_BYTES: usize = 80;
+/// Total compact prefix byte length in RXDMA geometry units.
 pub const DESCRIPTOR_BYTES_U16: u16 = 128;
+/// Total compact prefix byte length for buffer slicing.
 pub const DESCRIPTOR_BYTES: usize = MSDU_END_BYTES + MPDU_START_BYTES;
 const _: () = assert!(DESCRIPTOR_BYTES == DESCRIPTOR_BYTES_U16 as usize);
+/// MPDU-start qword selection mask programmed into RXDMA.
 pub const MPDU_START_MASK: u16 = 0x0ffc;
+/// MSDU-end qword selection mask programmed into RXDMA.
 pub const MSDU_END_MASK: u32 = 0x0001_3441;
 
+/// Compact descriptor validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Input does not contain a complete compact descriptor prefix.
     Truncated,
+    /// Terminal buffer does not have the MSDU-done bit set.
     Incomplete,
+    /// Reassembled payload length does not fit the hardware field.
     InvalidLength,
 }
 
@@ -48,18 +58,26 @@ pub struct Msdu {
     length_offsets: u32,
     protocol: u32,
     rate: u32,
+    /// Raw physical-layer metadata word from the terminal descriptor.
     pub phy_metadata: u32,
     status: u32,
     completion: u32,
+    /// Physical source-link selector from the terminal descriptor.
     pub source_link: u8,
+    /// Captured source peer identifier.
     pub source_peer: u16,
+    /// Captured source address-search index.
     pub source_index: u16,
+    /// Destination address-search index or peer identifier as encoded by hardware.
     pub destination_index_or_peer: u16,
+    /// Hardware flow hash word.
     pub flow_hash: u32,
+    /// High word of the hardware timestamp.
     pub timestamp_high: u32,
 }
 
 impl Msdu {
+    /// Derive assembler geometry and optionally validate the terminal source link.
     #[must_use = "use the completed length and first-buffer padding"]
     pub const fn end(self, use_late_link: bool) -> End {
         End {
@@ -74,116 +92,139 @@ impl Msdu {
         }
     }
 
+    /// Original MSDU position, address-role and TID flags.
     #[must_use = "retain final MSDU position flags and TID"]
     pub const fn flags(self) -> u16 {
         self.flags
     }
 
+    /// Packed payload length and protocol header offsets.
     #[must_use = "retain L3 and L4 offsets as well as payload length"]
     pub const fn length_offsets(self) -> u32 {
         self.length_offsets
     }
 
+    /// Original protocol, decapsulation and mesh flags.
     #[must_use = "retain final decap, protocol and mesh status"]
     pub const fn protocol(self) -> u32 {
         self.protocol
     }
 
+    /// Original receive rate and spatial-stream bitmap word.
     #[must_use = "retain final RSSI, modulation and spatial-stream bitmap"]
     pub const fn rate(self) -> u32 {
         self.rate
     }
 
+    /// Original hardware error and checksum status word.
     #[must_use = "retain all hardware error and checksum bits"]
     pub const fn status(self) -> u32 {
         self.status
     }
 
+    /// Original terminal completion and decryption status word.
     #[must_use = "retain final decryption and completion status"]
     pub const fn completion(self) -> u32 {
         self.completion
     }
 
+    /// Whether this is the first MSDU of the MPDU.
     #[must_use = "identify first MSDU in the MPDU"]
     pub const fn first(self) -> bool {
         self.flags & (1 << 12) != 0
     }
 
+    /// Whether this is the last MSDU of the MPDU.
     #[must_use = "identify last MSDU in the MPDU"]
     pub const fn last(self) -> bool {
         self.flags & (1 << 13) != 0
     }
 
+    /// Completed four-bit traffic identifier.
     #[must_use = "route by completed TID"]
     pub const fn tid(self) -> u8 {
         ((self.flags >> 3) & 15) as u8
     }
 
+    /// Captured From-DS address-role flag.
     #[must_use = "retain DS address roles"]
     pub const fn is_from_ds(self) -> bool {
         self.flags & (1 << 14) != 0
     }
 
+    /// Captured To-DS address-role flag.
     #[must_use = "retain DS address roles"]
     pub const fn is_to_ds(self) -> bool {
         self.flags & (1 << 2) != 0
     }
 
+    /// Whether hardware classified the destination as multicast or broadcast.
     #[must_use = "classify multicast/broadcast delivery"]
     pub const fn multicast(self) -> bool {
         self.flags & (1 << 9) != 0
     }
 
+    /// Raw hardware decapsulation format selector.
     #[must_use = "select the hardware decapsulation format"]
     pub const fn decap(self) -> u8 {
         ((self.protocol >> 8) & 3) as u8
     }
 
+    /// Whether hardware reports mesh-control data.
     #[must_use = "handle mesh-control bytes during decapsulation"]
     pub const fn mesh(self) -> bool {
         self.protocol & (1 << 22) != 0
     }
 
+    /// Hardware PHY packet-type selector.
     #[must_use = "classify the received PHY packet"]
     pub const fn packet_type(self) -> u8 {
         ((self.rate >> 8) & 15) as u8
     }
 
+    /// Hardware guard-interval selector.
     #[must_use = "decode the guard interval"]
     pub const fn guard_interval(self) -> u8 {
         ((self.rate >> 12) & 3) as u8
     }
 
+    /// Modulation and coding scheme index.
     #[must_use = "decode the modulation and coding index"]
     pub const fn mcs(self) -> u8 {
         ((self.rate >> 14) & 15) as u8
     }
 
+    /// Hardware channel-bandwidth selector.
     #[must_use = "decode the hardware bandwidth index"]
     pub const fn bandwidth(self) -> u8 {
         ((self.rate >> 18) & 7) as u8
     }
 
+    /// Number of set spatial-stream bits in the captured bitmap.
     #[must_use = "count the spatial streams in the hardware bitmap"]
     pub const fn spatial_streams(self) -> u32 {
         ((self.rate >> 24) & 127).count_ones()
     }
 
+    /// Whether hardware reports a failed IP checksum.
     #[must_use = "report failed IP checksum independently of L4"]
     pub const fn ip_checksum_failed(self) -> bool {
         self.status & (1 << 19) != 0
     }
 
+    /// Whether hardware reports a failed transport checksum.
     #[must_use = "report failed TCP/UDP checksum independently of IP"]
     pub const fn l4_checksum_failed(self) -> bool {
         self.status & (1 << 18) != 0
     }
 
+    /// Raw three-bit decryption status.
     #[must_use = "retain the original decryption status code"]
     pub const fn decrypt_status(self) -> u8 {
         ((self.completion >> 10) & 7) as u8
     }
 
+    /// Whether the HAL decryption status indicates success.
     #[must_use = "match the HAL's successful decryption predicate"]
     pub const fn decrypted(self) -> bool {
         self.decrypt_status() == 0
@@ -206,32 +247,45 @@ impl Msdu {
 /// captured header and crypto fields, independently of terminal MSDU status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Mpdu {
+    /// Captured 128-bit packet-number bytes, subject to crypto validity.
     pub packet_number: [u8; 16],
     info2: u32,
+    /// Raw firmware-negotiated peer metadata word.
     pub peer_metadata: u32,
+    /// Captured PPDU identifier.
     pub ppdu_id: u16,
+    /// Captured address-search-table index.
     pub ast_index: u16,
+    /// Captured peer identifier.
     pub peer_id: u16,
     validity: u32,
     info5: u32,
+    /// Captured 802.11 frame control, subject to validity.
     pub frame_control: u16,
+    /// Captured 802.11 duration field, subject to validity.
     pub duration: u16,
+    /// Four captured 802.11 address fields in header order.
     pub addresses: [[u8; 6]; 4],
+    /// Captured 802.11 sequence control field, subject to validity.
     pub sequence_control: u16,
+    /// Captured 802.11 `QoS` control field, subject to validity.
     pub qos_control: u16,
 }
 
 impl Mpdu {
+    /// Header and crypto metadata validity flags.
     #[must_use = "validate captured header and encryption fields before use"]
     pub const fn validity(self) -> u32 {
         self.validity
     }
 
+    /// Raw crypto-key and decapsulation metadata word.
     #[must_use = "retain crypto key and decap metadata"]
     pub const fn info5(self) -> u32 {
         self.info5
     }
 
+    /// HAL encryption selector, or OPEN when crypto metadata is invalid.
     #[must_use = "match hardware encryption type or OPEN for invalid crypto metadata"]
     pub const fn encryption(self) -> u8 {
         if self.validity & (1 << 9) == 0 {
@@ -241,30 +295,37 @@ impl Mpdu {
         }
     }
 
+    /// Whether the captured sequence-control field is valid.
     #[must_use = "interpret sequence control only when hardware marks it valid"]
     pub const fn sequence_valid(self) -> bool {
         self.validity & (1 << 6) != 0
     }
 
+    /// Whether the captured frame-control field is valid.
     #[must_use = "interpret captured frame control only when valid"]
     pub const fn frame_control_valid(self) -> bool {
         self.validity & 1 != 0
     }
 
+    /// Captured 12-bit sequence number from the validity word.
     #[must_use = "retain the captured MPDU sequence field"]
     pub const fn sequence(self) -> u16 {
         (self.validity >> 20) as u16
     }
 
+    /// Whether the captured second address is valid.
     #[must_use = "use transmitter address only if hardware marks it valid"]
     pub const fn address2_valid(self) -> bool {
         self.validity & (1 << 3) != 0
     }
 }
 
+/// Combined first-buffer and completed terminal-buffer metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Metadata {
+    /// MPDU-start metadata decoded only from the first buffer.
     pub mpdu: Mpdu,
+    /// Completed MSDU-end metadata decoded only from the terminal buffer.
     pub msdu: Msdu,
 }
 
