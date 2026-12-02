@@ -2,11 +2,11 @@
 //! Internal checked cursor over synchronized DMA fragments.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Truncated;
+pub(crate) struct Truncated;
 
 /// Sequential cursor over the original synchronized fragments.
 #[derive(Clone, Debug)]
-pub struct Cursor<'a, I> {
+pub(crate) struct Cursor<'a, I> {
     fragments: I,
     current: &'a [u8],
     pub(crate) offset: usize,
