@@ -16,7 +16,7 @@ fn check<T, E: Debug>(value: Result<T, E>) -> Result<T, String> {
 fn nz(value: u32) -> Result<NonZeroU32, String> {
     NonZeroU32::new(value).ok_or_else(|| "zero IRQ".to_owned())
 }
-fn boot() -> BootIdentity {
+const fn boot() -> BootIdentity {
     BootIdentity {
         device: NonZeroU64::MIN,
         generation: NonZeroU64::MIN,
