@@ -21,6 +21,10 @@ mod ce;
 #[path = "../adapter/streaming.rs"]
 mod streaming;
 
+#[allow(dead_code, reason = "compile-only shared IRQ-lock qualification")]
+#[path = "../adapter/irq_lock.rs"]
+mod irq_lock;
+
 #[allow(dead_code, reason = "compile-only shared MMIO qualification")]
 #[path = "../adapter/mmio_region.rs"]
 mod mmio_region;

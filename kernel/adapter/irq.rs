@@ -10,10 +10,7 @@ use core::num::NonZeroU32;
 use kernel::{
     bindings,
     prelude::*,
-    sync::{
-        Arc,
-        lock::{Backend, Lock},
-    },
+    sync::{Arc, lock::Lock},
     workqueue::{self, DelayedWork, Work, WorkItem},
 };
 use wireless_ath12k::{
@@ -23,60 +20,7 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
-unsafe extern "C" {
-    fn wireless_redox_raw_lock_init(
-        lock: *mut bindings::raw_spinlock_t,
-        name: *const c_char,
-        key: *mut bindings::lock_class_key,
-    );
-    fn wireless_redox_raw_lock_irqsave(lock: *mut bindings::raw_spinlock_t) -> c_ulong;
-    fn wireless_redox_raw_trylock_irqsave(
-        lock: *mut bindings::raw_spinlock_t,
-        flags: *mut c_ulong,
-    ) -> bool;
-    fn wireless_redox_raw_unlock_irqrestore(lock: *mut bindings::raw_spinlock_t, flags: c_ulong);
-    fn wireless_redox_raw_lock_assert_held(lock: *mut bindings::raw_spinlock_t);
-}
-
-pub(super) struct IrqSave;
-
-// SAFETY: the raw kernel spinlock provides CPU exclusion, including when
-// the same lock is acquired from a hard IRQ. Its irqsave/restore pair
-// preserves the caller's local interrupt state, including on trylock failure.
-unsafe impl Backend for IrqSave {
-    type State = bindings::raw_spinlock_t;
-    type GuardState = c_ulong;
-
-    unsafe fn init(ptr: *mut Self::State, name: *const c_char, key: *mut bindings::lock_class_key) {
-        // SAFETY: the Lock constructor supplies valid state and static lockdep metadata.
-        unsafe { wireless_redox_raw_lock_init(ptr, name, key) };
-    }
-
-    unsafe fn lock(ptr: *mut Self::State) -> Self::GuardState {
-        // SAFETY: Lock has initialized and pinned the raw spinlock.
-        unsafe { wireless_redox_raw_lock_irqsave(ptr) }
-    }
-
-    unsafe fn try_lock(ptr: *mut Self::State) -> Option<Self::GuardState> {
-        let mut flags = 0;
-        // SAFETY: the lock is initialized and flags is writable for the call.
-        if unsafe { wireless_redox_raw_trylock_irqsave(ptr, &mut flags) } {
-            Some(flags)
-        } else {
-            None
-        }
-    }
-
-    unsafe fn unlock(ptr: *mut Self::State, flags: &Self::GuardState) {
-        // SAFETY: the guard belongs to this lock and the current CPU.
-        unsafe { wireless_redox_raw_unlock_irqrestore(ptr, *flags) };
-    }
-
-    unsafe fn assert_is_held(ptr: *mut Self::State) {
-        // SAFETY: the state is initialized.
-        unsafe { wireless_redox_raw_lock_assert_held(ptr) };
-    }
-}
+pub(super) use super::irq_lock::IrqSave;
 
 /// The gate is private to the set of live, exclusively registered lines.
 /// No caller may independently change their IRQ disable depth.
