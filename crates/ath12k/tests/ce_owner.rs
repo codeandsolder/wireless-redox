@@ -1160,11 +1160,12 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
     ))))?;
     let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
     let plan = wmi_fixture::plan(PIPE.boot, endpoint)?;
-    let cancelled = check(transport.prepare_init(plan))?;
+    let hardware = wmi_fixture::hardware(plan)?;
+    let cancelled = check(transport.prepare_init(&hardware))?;
     check(transport.cancel(cancelled.into_reservation()))?;
     assert_eq!(transport.control_phase(), ControlPhase::Running);
     assert_eq!(transport.available(endpoint), 8);
-    let frame = check(transport.prepare_init(plan))?;
+    let frame = check(transport.prepare_init(&hardware))?;
     let ticket = frame.ticket();
     let len = check(u16::try_from(frame.bytes().len()))?;
     let mut pending = [Some(ce_owner::HtcSend {
@@ -1215,7 +1216,7 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
     assert_eq!(ready.total_peers(), 137);
     assert_eq!(transport.available(endpoint), 8);
     assert_eq!(
-        transport.prepare_init(plan).err(),
+        transport.prepare_init(&hardware).err(),
         Some(transport::Error::RadioAlreadyReady)
     );
     assert_eq!(
@@ -1232,10 +1233,11 @@ fn wmi_ready_before_publication_or_after_rejection_never_grants_radio() -> Resul
     use transport::{ControlPhase, Error};
     for published in [false, true] {
         let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
-        let stale = wmi_fixture::plan(STALE.boot, endpoint)?;
-        assert_eq!(transport.prepare_init(stale).err(), Some(Error::WrongBoot));
+        let stale = wmi_fixture::hardware(wmi_fixture::plan(STALE.boot, endpoint)?)?;
+        assert_eq!(transport.prepare_init(&stale).err(), Some(Error::WrongBoot));
         let plan = wmi_fixture::plan(PIPE.boot, endpoint)?;
-        let frame = check(transport.prepare_init(plan))?;
+        let hardware = wmi_fixture::hardware(plan)?;
+        let frame = check(transport.prepare_init(&hardware))?;
         let reply = wmi_fixture::ready(endpoint, 7)?;
         if published {
             check(transport.published(frame.into_reservation()))?;
@@ -1256,7 +1258,7 @@ fn wmi_ready_before_publication_or_after_rejection_never_grants_radio() -> Resul
         assert_eq!(transport.radio_ready(), None);
         assert_eq!(transport.available(endpoint), if published { 6 } else { 8 });
         assert_eq!(
-            transport.prepare_init(plan).err(),
+            transport.prepare_init(&hardware).err(),
             Some(Error::ControlState)
         );
     }
@@ -1267,10 +1269,11 @@ fn wmi_ready_before_publication_or_after_rejection_never_grants_radio() -> Resul
 fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
     let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
     let plan = wmi_fixture::plan(PIPE.boot, endpoint)?;
-    let frame = check(transport.prepare_init(plan))?;
+    let hardware = wmi_fixture::hardware(plan)?;
+    let frame = check(transport.prepare_init(&hardware))?;
     let stale = frame.ticket();
     check(transport.cancel(frame.into_reservation()))?;
-    let frame = check(transport.prepare_init(plan))?;
+    let frame = check(transport.prepare_init(&hardware))?;
     let ticket = frame.ticket();
     check(transport.published(frame.into_reservation()))?;
     assert_eq!(
@@ -1286,7 +1289,8 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
 fn radio_initialized() -> Result<(Transport, Endpoint), String> {
     let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
     let plan = wmi_fixture::plan(PIPE.boot, wmi)?;
-    let init = check(transport.prepare_init(plan))?;
+    let hardware = wmi_fixture::hardware(plan)?;
+    let init = check(transport.prepare_init(&hardware))?;
     check(transport.published(init.into_reservation()))?;
     check(transport.receive(PIPE.boot, 2, &wmi_fixture::ready(wmi, 0)?))?;
     let endpoint = transport
@@ -1437,5 +1441,193 @@ fn htt_version_timeout_rejects_late_confirmation() -> Result<(), String> {
         Err(Error::ControlState)
     );
     assert_eq!(transport.htt_version(), None);
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DpWrite {
+    Register(u32, u32),
+    Read(u32),
+    Zero(wireless_ath12k::srng_hw::DmaRegion),
+    Barrier,
+}
+
+#[derive(Default)]
+struct DpIo {
+    trace: Vec<DpWrite>,
+    fail_at: Option<usize>,
+}
+
+impl DpIo {
+    fn record(&mut self, event: DpWrite) -> Result<(), &'static str> {
+        if self.fail_at == Some(self.trace.len()) {
+            return Err("bus");
+        }
+        self.trace.push(event);
+        Ok(())
+    }
+}
+
+impl wireless_ath12k::srng_hw::Io for DpIo {
+    type Error = &'static str;
+    fn write32(
+        &mut self,
+        reg: wireless_ath12k::srng_hw::Register,
+        value: u32,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(reg.space, wireless_ath12k::srng_hw::Space::Device);
+        self.record(DpWrite::Register(reg.offset, value))
+    }
+    fn read32(&mut self, reg: wireless_ath12k::srng_hw::Register) -> Result<u32, Self::Error> {
+        self.record(DpWrite::Read(reg.offset))?;
+        Ok(0x80000000)
+    }
+    fn zero_dma(&mut self, region: wireless_ath12k::srng_hw::DmaRegion) -> Result<(), Self::Error> {
+        self.record(DpWrite::Zero(region))
+    }
+    fn publish_dma(&mut self) -> Result<(), Self::Error> {
+        self.record(DpWrite::Barrier)
+    }
+}
+
+#[test]
+fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip, dp_hw, qmi_target::DeviceMemory, srng_hw::Direction, wmi_init::MemoryProfile,
+    };
+    let endpoint = Endpoint::new(1).ok_or("endpoint")?;
+    let cmem = check(dp_hw::Cmem::new(
+        PIPE.boot,
+        DeviceMemory {
+            start: 0x100000,
+            size: 8192,
+        },
+    ))?;
+    for chip in [Chip::Ipq5332, Chip::Qcn6432] {
+        let init = wmi_fixture::profile_plan(PIPE.boot, endpoint, chip, MemoryProfile::Default)?;
+        let memory = wmi_fixture::dp_memory(chip)?;
+        let mut io = DpIo::default();
+        let hardware = check(check(dp_hw::Plan::new(init, cmem, memory))?.initialize(&mut io))?;
+        assert_eq!(hardware.init(), &init);
+        assert_eq!(hardware.cmem(), cmem);
+        assert_eq!(
+            &io.trace[..8],
+            &[
+                DpWrite::Register(0xa3806c, 0x100000),
+                DpWrite::Register(0xa38070, 0x1d1310),
+                DpWrite::Register(0xa34040, 0x100000),
+                DpWrite::Register(0xa34044, 0x51310),
+                DpWrite::Read(0xa34090),
+                DpWrite::Register(0xa34090, 0x8000000b),
+                DpWrite::Read(0xa34094),
+                DpWrite::Register(0xa34094, 0x8000015e),
+            ]
+        );
+        for (index, ring) in hardware.rings().iter().enumerate() {
+            let i = check(u32::try_from(index))?;
+            let base = 0xa38500 + i * 0x78;
+            assert_eq!(u32::from(ring.ring_id), i + 1);
+            assert_eq!(ring.geometry.entries(), 2048);
+            assert_eq!(ring.geometry.stride_words(), 8);
+            assert_eq!(
+                ring.remote,
+                check(memory.read_pointers.slice((i + 1) * 4, 4))?
+            );
+            assert_eq!(
+                ring.registers.doorbell(Direction::Destination).offset,
+                0xa3b04c + i * 8
+            );
+            assert!(io.trace.contains(&DpWrite::Register(base + 4, 0x00400000)));
+            assert!(
+                io.trace
+                    .contains(&DpWrite::Register(base + 8, ((i + 1) << 8) | 8))
+            );
+            assert!(
+                io.trace
+                    .contains(&DpWrite::Register(base + 0x24, 0x003e0400))
+            );
+            assert!(
+                io.trace.windows(2).any(
+                    |events| events == [DpWrite::Barrier, DpWrite::Register(base + 0x10, 0x40)]
+                )
+            );
+        }
+        // Every possible failing operation denies the initialized witness.
+        for fail_at in 0..io.trace.len() {
+            let mut failed = DpIo {
+                trace: Vec::new(),
+                fail_at: Some(fail_at),
+            };
+            assert_eq!(
+                check(dp_hw::Plan::new(init, cmem, memory))?
+                    .initialize(&mut failed)
+                    .err(),
+                Some("bus")
+            );
+            assert_eq!(failed.trace, &io.trace[..fail_at]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn datapath_preflights_every_region_and_boot_before_mmio() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        dp_hw::{self, Error},
+        qmi_target::DeviceMemory,
+        srng_hw::{self, DmaRegion},
+    };
+    let endpoint = Endpoint::new(1).ok_or("endpoint")?;
+    let plan = wmi_fixture::plan(PIPE.boot, endpoint)?;
+    let memory = wmi_fixture::dp_memory(Chip::Qcn6432)?;
+    let cmem = check(dp_hw::Cmem::new(
+        PIPE.boot,
+        DeviceMemory {
+            start: 0x100000,
+            size: 8192,
+        },
+    ))?;
+    let stale = check(dp_hw::Cmem::new(
+        STALE.boot,
+        DeviceMemory {
+            start: 0x100000,
+            size: 8192,
+        },
+    ))?;
+    assert_eq!(
+        dp_hw::Plan::new(plan, stale, memory).err(),
+        Some(Error::WrongBoot)
+    );
+    let mut invalid = memory;
+    invalid.rings[3] = invalid.rings[0];
+    assert_eq!(
+        dp_hw::Plan::new(plan, cmem, invalid).err(),
+        Some(Error::Hardware(srng_hw::Error::Overlap))
+    );
+    invalid = memory;
+    invalid.read_pointers = check(DmaRegion::new(0x10040000, 16))?;
+    assert_eq!(
+        dp_hw::Plan::new(plan, cmem, invalid).err(),
+        Some(Error::Hardware(srng_hw::Error::Extent))
+    );
+    invalid = memory;
+    invalid.msi[3] = None;
+    assert_eq!(
+        dp_hw::Plan::new(plan, cmem, invalid).err(),
+        Some(Error::Interrupt)
+    );
+    for (start, size) in [
+        (0, 8192),
+        (1, 8192),
+        (0x100000, 8191),
+        (0x1_0000_0000, 8192),
+        (0xffff_fffc, 8192),
+    ] {
+        assert_eq!(
+            dp_hw::Cmem::new(PIPE.boot, DeviceMemory { start, size }),
+            Err(Error::Cmem)
+        );
+    }
     Ok(())
 }

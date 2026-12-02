@@ -21,10 +21,12 @@ use kernel::{
 };
 use wireless_ath12k::{
     ce_hw::{self, DeviceSetup, Initialized, PIPE_COUNT},
+    dp_hw,
     mmio::{self, FixedWindows},
     platform_lifecycle::Quiesced,
     srng_hw::{self, DmaRegion, Register, Space},
     transport::BootIdentity,
+    wmi_init,
 };
 
 unsafe extern "C" {
@@ -93,7 +95,7 @@ impl Armed {
         Ok(())
     }
 
-    fn zero(&mut self, region: DmaRegion) -> Result {
+    fn zero(&self, region: DmaRegion) -> Result {
         let words = self.region.word_range(region).map_err(|_| EINVAL)?;
         let allocation = &*self.allocation;
         for word in words {
@@ -303,6 +305,89 @@ pub fn initialize<'out>(
     plan.initialize(&mut io, output).map_err(InitFailure::Setup)
 }
 
+#[derive(Debug)]
+pub enum DatapathInitFailure {
+    Resource(Error),
+    Setup(dp_hw::Error),
+    Io(Error),
+}
+
+/// The shared RDP table has already moved into the HIF's Arc. Use its
+/// disjoint REO pointer slots rather than allocating another RDP table.
+/// On partial initialization all armed ring storage remains with the
+/// platform, and the per-boot claim is never reused. The caller serializes
+/// this operation with the boot lifecycle and device reset.
+pub fn initialize_datapath(
+    init: wmi_init::Plan,
+    cmem: dp_hw::Cmem,
+    mapping: &Mapping,
+    pointers: &ReadPointers,
+    rings: &mut [Armed; dp_hw::REO_COUNT],
+    msi: [Option<srng_hw::Msi>; dp_hw::REO_COUNT],
+) -> core::result::Result<dp_hw::Initialized, DatapathInitFailure> {
+    let boot = init.boot();
+    if mapping.boot != boot
+        || pointers.storage.boot != boot
+        || pointers.retired.load(Ordering::Acquire)
+        || rings.iter().any(|ring| ring.boot != boot)
+    {
+        return Err(DatapathInitFailure::Resource(EINVAL));
+    }
+    let memory = dp_hw::Memory {
+        rings: rings.each_ref().map(Armed::region),
+        read_pointers: pointers.storage.region,
+        msi,
+    };
+    let plan = dp_hw::Plan::new(init, cmem, memory).map_err(DatapathInitFailure::Setup)?;
+    if pointers.reo_claimed.swap(true, Ordering::AcqRel) {
+        return Err(DatapathInitFailure::Resource(EBUSY));
+    }
+    let pointer_words = pointers
+        .storage
+        .region
+        .slice(4, 4 * dp_hw::REO_COUNT as u32)
+        .map_err(|_| DatapathInitFailure::Resource(EINVAL))?;
+    let mut io = DatapathInitializer {
+        base: Initializer {
+            mapping,
+            allocations: rings,
+        },
+        pointers,
+        pointer_words,
+    };
+    plan.initialize(&mut io).map_err(DatapathInitFailure::Io)
+}
+
+struct DatapathInitializer<'a> {
+    base: Initializer<'a>,
+    pointers: &'a ReadPointers,
+    pointer_words: DmaRegion,
+}
+
+impl srng_hw::Io for DatapathInitializer<'_> {
+    type Error = Error;
+
+    fn write32(&mut self, register: Register, value: u32) -> Result {
+        srng_hw::Io::write32(&mut self.base, register, value)
+    }
+
+    fn read32(&mut self, register: Register) -> Result<u32> {
+        srng_hw::Io::read32(&mut self.base, register)
+    }
+
+    fn zero_dma(&mut self, region: DmaRegion) -> Result {
+        if self.pointer_words.word_range(region).is_ok() {
+            self.pointers.storage.zero(region)
+        } else {
+            srng_hw::Io::zero_dma(&mut self.base, region)
+        }
+    }
+
+    fn publish_dma(&mut self) -> Result {
+        srng_hw::Io::publish_dma(&mut self.base)
+    }
+}
+
 /// Exclusive coherent descriptor access, owning the original allocation.
 /// It can move into a worker without borrowing the platform's storage.
 pub struct DescriptorWords {
@@ -407,11 +492,14 @@ unsafe extern "C" {
 pub struct ReadPointers {
     storage: Armed,
     retired: AtomicBool,
+    reo_claimed: AtomicBool,
 }
 
 // SAFETY: the sole shared access to storage after construction is checked
-// word address calculation and hardware READ_ONCE. No CPU writes or slices
-// are exposed. Drop can run only after the last reference is gone.
+// word address calculation and hardware READ_ONCE. REO pointer initialization
+// has one exclusive per-boot claim, before any REO consumers are installed;
+// those slots are disjoint from CE's pointer words. No slices are exposed.
+// Drop can run only after the last reference is gone.
 unsafe impl Sync for ReadPointers {}
 
 impl ReadPointers {
@@ -426,6 +514,7 @@ impl ReadPointers {
             .write(Self {
                 storage,
                 retired: AtomicBool::new(false),
+                reo_claimed: AtomicBool::new(false),
             })
             .into())
     }

@@ -552,7 +552,11 @@ impl Transport {
     /// # Errors
     /// Rejects stale plans, non-WMI endpoints, duplicate initialization,
     /// overlapping commands, and insufficient credits or message capacity.
-    pub fn prepare_init(&mut self, plan: wmi_init::Plan) -> Result<InitFrame, Error> {
+    pub fn prepare_init(
+        &mut self,
+        hardware: &crate::dp_hw::Initialized,
+    ) -> Result<InitFrame, Error> {
+        let plan = *hardware.init();
         if plan.boot != self.boot {
             return Err(Error::WrongBoot);
         }

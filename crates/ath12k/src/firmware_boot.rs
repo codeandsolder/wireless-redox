@@ -248,6 +248,7 @@ struct Pending {
 struct TargetSelection {
     board_id: i32,
     eeprom: bool,
+    cmem: Option<qmi_target::DeviceMemory>,
 }
 
 /// The sole QMI command owner for one boot. File bytes are borrowed until
@@ -297,6 +298,22 @@ impl<'a> Boot<'a> {
     #[must_use = "retain the optional calibration warning for diagnostics"]
     pub const fn calibration_rejection(&self) -> Option<FirmwareResult> {
         self.calibration_rejection
+    }
+
+    /// The CMEM aperture comes from the current correlated target reply,
+    /// not from a fixed physical address or a previous firmware epoch.
+    ///
+    /// # Errors
+    /// Requires successful HIF/transport startup and valid firmware CMEM.
+    pub fn cmem(&self) -> Result<crate::dp_hw::Cmem, crate::dp_hw::Error> {
+        if self.phase != Phase::Running {
+            return Err(crate::dp_hw::Error::WrongBoot);
+        }
+        let memory = self
+            .target
+            .and_then(|target| target.cmem)
+            .ok_or(crate::dp_hw::Error::Cmem)?;
+        crate::dp_hw::Cmem::new(self.session.identity().boot, memory)
     }
 
     fn require(&self, phase: Phase) -> Result<(), Error> {
@@ -912,6 +929,7 @@ impl<'a> Boot<'a> {
                 self.target = Some(TargetSelection {
                     board_id: i32::from_le_bytes(response.resolved_board_id().to_le_bytes()),
                     eeprom: response.reads_eeprom(),
+                    cmem: response.device_memory.map(|regions| regions[0]),
                 });
                 self.phase = if self.policy.platform().bar_size.is_some() {
                     Phase::DeviceInfo

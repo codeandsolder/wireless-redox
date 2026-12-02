@@ -36,6 +36,15 @@ fn event(id: MessageId, records: &[Vec<u8>]) -> Vec<u8> {
 }
 
 pub fn plan(boot: BootIdentity, endpoint: Endpoint) -> Result<Plan, String> {
+    profile_plan(boot, endpoint, Chip::Qcn6432, MemoryProfile::Low256)
+}
+
+pub fn profile_plan(
+    boot: BootIdentity,
+    endpoint: Endpoint,
+    chip: Chip,
+    profile: MemoryProfile,
+) -> Result<Plan, String> {
     let mut startup = Startup::new(boot, endpoint);
     let mut fields = [0; 32];
     fields[9] = 4;
@@ -71,7 +80,7 @@ pub fn plan(boot: BootIdentity, endpoint: Endpoint) -> Result<Plan, String> {
         ],
     );
     check(startup.receive(boot, endpoint, check(Message::parse(&ext))?))?;
-    check(startup.plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))
+    check(startup.plan(chip, profile, Decap::NativeWifi))
 }
 
 pub fn ready(endpoint: Endpoint, status: u32) -> Result<Vec<u8>, String> {
@@ -94,4 +103,58 @@ pub fn ready(endpoint: Endpoint, status: u32) -> Result<Vec<u8>, String> {
     bytes.extend_from_slice(&payload);
     bytes.extend_from_slice(&[1, 4, 0, 0, endpoint.get(), 2, 0, 0]);
     Ok(bytes)
+}
+
+pub fn dp_memory(chip: Chip) -> Result<wireless_ath12k::dp_hw::Memory, String> {
+    use wireless_ath12k::{
+        dp_hw,
+        srng_hw::{DmaRegion, Msi},
+    };
+    Ok(dp_hw::Memory {
+        rings: [
+            check(DmaRegion::new(0x10000000, 65536))?,
+            check(DmaRegion::new(0x10010000, 65536))?,
+            check(DmaRegion::new(0x10020000, 65536))?,
+            check(DmaRegion::new(0x10030000, 65536))?,
+        ],
+        read_pointers: check(DmaRegion::new(0x10040000, 1024))?,
+        msi: [(chip == Chip::Qcn6432).then_some(Msi {
+            address: 0x20000000,
+            data: 1,
+        }); 4],
+    })
+}
+
+pub fn hardware(plan: Plan) -> Result<wireless_ath12k::dp_hw::Initialized, String> {
+    use wireless_ath12k::{dp_hw, qmi_target::DeviceMemory};
+    let cmem = check(dp_hw::Cmem::new(
+        plan.boot(),
+        DeviceMemory {
+            start: 0x100000,
+            size: 8192,
+        },
+    ))?;
+    check(check(dp_hw::Plan::new(plan, cmem, dp_memory(plan.chip())?))?.initialize(&mut Hardware))
+}
+
+struct Hardware;
+
+impl wireless_ath12k::srng_hw::Io for Hardware {
+    type Error = core::convert::Infallible;
+    fn write32(
+        &mut self,
+        _: wireless_ath12k::srng_hw::Register,
+        _: u32,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn read32(&mut self, _: wireless_ath12k::srng_hw::Register) -> Result<u32, Self::Error> {
+        Ok(0)
+    }
+    fn zero_dma(&mut self, _: wireless_ath12k::srng_hw::DmaRegion) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn publish_dma(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
