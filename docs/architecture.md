@@ -64,3 +64,16 @@ Channel restart requires an up VDEV; beacon/CSA policy and up refresh remain
 caller responsibilities. A missing or failed firmware completion fences the
 incarnation until recovery; deleting an ID does not replace the device's
 obligation to drain peer, event and DMA owners before reusing it.
+
+HTC owns one device-local registry, sized by the accepted WMI resource plan
+(17 VDEVs in the default Wave 7 profile, nine in the reduced profile). VIF
+incarnations never repeat within a boot. MLO partner VDEV numbers may repeat
+across physical devices; the hardware link identifies the partner radio.
+The negotiated primary WMI endpoint and initialized LMAC are required before
+allocation. Runtime command preparation reserves both the VDEV transition and
+HTC credits; descriptor failure preserves both owners, cancellation releases
+both, and the CE publication batch advances the validated lanes before its
+single doorbell. The typed ingress receipt includes the original incarnation
+and command serial. A failed start or exact published timeout closes the boot
+for recovery; unapplied reservations can still be cancelled. ID reuse requires
+an explicit drain from the platform after terminal firmware deletion.
