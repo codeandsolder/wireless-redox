@@ -121,8 +121,8 @@ fn prepare_publish_cancel_and_reports() -> Result<(), Error> {
     let mut transport = Transport::new(boot(1, 1)?, ready, 1, configuration(3))?;
     let endpoint = install(&mut transport, boot(1, 1)?, Service::WMI, 1, 2048)?;
     finish(&mut transport, boot(1, 1)?)?;
-    let first = transport.prepare(endpoint, 504)?;
-    let second = transport.prepare(endpoint, 505)?;
+    let first = transport.prepare(endpoint, &[0; 504])?;
+    let second = transport.prepare(endpoint, &[0; 505])?;
     assert_eq!(first.credits(), 1);
     assert_eq!(second.credits(), 2);
     assert_eq!(first.header().control, [0, 0]);
@@ -130,7 +130,7 @@ fn prepare_publish_cancel_and_reports() -> Result<(), Error> {
     assert_eq!(transport.available(endpoint), 0);
     assert_eq!(transport.reserved(endpoint), 3);
     assert_eq!(
-        transport.prepare(endpoint, 1).err(),
+        transport.prepare(endpoint, &[0; 1]).err(),
         Some(Error::NoCredits {
             required: 1,
             available: 0
@@ -146,12 +146,12 @@ fn prepare_publish_cancel_and_reports() -> Result<(), Error> {
     transport.cancel(second).map_err(|error| error.reason)?;
     assert_eq!(transport.available(endpoint), 6);
     assert_eq!(transport.reserved(endpoint), 0);
-    let next = transport.prepare(endpoint, 2048)?;
+    let next = transport.prepare(endpoint, &[0; 2048])?;
     assert_eq!(next.credits(), 5);
     assert_eq!(next.header().control, [0, 2]);
     transport.cancel(next).map_err(|error| error.reason)?;
     assert_eq!(
-        transport.prepare(endpoint, 2049).err(),
+        transport.prepare(endpoint, &[0; 2049]).err(),
         Some(Error::MessageTooLong)
     );
     assert_eq!(transport.available(endpoint), 6);
@@ -165,7 +165,7 @@ fn no_flow_and_sequence_wrap() -> Result<(), Error> {
     finish(&mut transport, boot(1, 1)?)?;
     assert_eq!(transport.available(endpoint), 0);
     for sequence in 0u8..=u8::MAX {
-        let prepared = transport.prepare(endpoint, 4088)?;
+        let prepared = transport.prepare(endpoint, &[0; 4088])?;
         assert_eq!(prepared.credits(), 0);
         assert_eq!(prepared.header().flags, 0);
         assert_eq!(prepared.header().control, [0, sequence]);
@@ -173,20 +173,20 @@ fn no_flow_and_sequence_wrap() -> Result<(), Error> {
             .published(prepared)
             .map_err(|error| error.reason)?;
     }
-    let prepared = transport.prepare(endpoint, 0)?;
+    let prepared = transport.prepare(endpoint, &[0; 0])?;
     assert_eq!(prepared.header().control, [0, 0]);
     transport.cancel(prepared).map_err(|error| error.reason)?;
     assert_eq!(
-        transport.prepare(endpoint, 4089).err(),
+        transport.prepare(endpoint, &[0; 4089]).err(),
         Some(Error::Wire(wireless_ath12k::htc::Error::FrameTooLong))
     );
     assert_eq!(
-        transport.prepare(Endpoint::CONTROL, 257).err(),
+        transport.prepare(Endpoint::CONTROL, &[0; 257]).err(),
         Some(Error::ControlState)
     );
     assert_eq!(
         transport
-            .prepare(Endpoint::new(5).ok_or(Error::UnboundEndpoint)?, 0)
+            .prepare(Endpoint::new(5).ok_or(Error::UnboundEndpoint)?, &[])
             .err(),
         Some(Error::UnboundEndpoint)
     );
@@ -198,7 +198,7 @@ fn wrong_boot_or_device_cannot_retire_a_reservation() -> Result<(), Error> {
     let mut original = Transport::new(boot(1, 1)?, READY, 1, configuration(3))?;
     let endpoint = install(&mut original, boot(1, 1)?, Service::WMI, 1, 1536)?;
     finish(&mut original, boot(1, 1)?)?;
-    let token = original.prepare(endpoint, 512)?;
+    let token = original.prepare(endpoint, &[0; 512])?;
     let mut other = Transport::new(boot(2, 1)?, READY, 1, configuration(3))?;
     let mut next = Transport::new(boot(1, 2)?, READY, 1, configuration(3))?;
     install(&mut other, boot(2, 1)?, Service::WMI, 1, 1536)?;
@@ -270,7 +270,7 @@ fn control_publication_orders_connections_and_setup() -> Result<(), Error> {
         Some(4)
     );
     assert_eq!(
-        transport.prepare(endpoint, 4).err(),
+        transport.prepare(endpoint, &[0; 4]).err(),
         Some(Error::ControlState)
     );
     assert_eq!(transport.next_required_service(), Some(Service::WMI));
@@ -279,14 +279,14 @@ fn control_publication_orders_connections_and_setup() -> Result<(), Error> {
     let setup = transport.prepare_setup()?;
     assert_eq!(&setup.bytes()[8..], &wireless_ath12k::htc::SETUP_COMPLETE);
     assert_eq!(
-        transport.prepare(endpoint, 4).err(),
+        transport.prepare(endpoint, &[0; 4]).err(),
         Some(Error::ControlState)
     );
     transport
         .published(setup.into_reservation())
         .map_err(|failure| failure.reason)?;
     assert_eq!(transport.control_phase(), ControlPhase::Running);
-    let packet = transport.prepare(endpoint, 4)?;
+    let packet = transport.prepare(endpoint, &[0; 4])?;
     transport.cancel(packet).map_err(|failure| failure.reason)?;
     assert_eq!(transport.prepare_setup().err(), Some(Error::ControlState));
     Ok(())

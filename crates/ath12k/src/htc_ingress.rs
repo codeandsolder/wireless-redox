@@ -17,6 +17,7 @@ use crate::{
         self, BootIdentity, ControlFrame, ControlPhase, ControlTicket, Inbound, ReadyEvent,
         Reservation, RetirementError, Transport,
     },
+    vdev,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,6 +70,10 @@ pub enum Event {
         payload: Extent,
         poll_tx_pipe: u8,
     },
+    Vdev {
+        receipt: vdev::Receipt,
+        poll_tx_pipe: u8,
+    },
     RawHtt(Extent),
     Discard,
 }
@@ -90,6 +95,13 @@ impl Event {
                     start: 8,
                     len: payload.len(),
                 },
+                poll_tx_pipe,
+            },
+            Inbound::Vdev {
+                receipt,
+                poll_tx_pipe,
+            } => Self::Vdev {
+                receipt,
                 poll_tx_pipe,
             },
             Inbound::RawHtt(payload) => Self::RawHtt(Extent {
@@ -292,6 +304,17 @@ impl Ingress {
     pub fn timeout(&mut self, ticket: ControlTicket) -> Result<(), Error> {
         self.transport_mut()?
             .timeout(ticket)
+            .map_err(Error::Transport)?;
+        self.closed = true;
+        Ok(())
+    }
+
+    /// Close the epoch only for an exact published VDEV response timeout.
+    /// # Errors
+    /// Requires an active transport and matching outstanding VDEV operation.
+    pub fn vdev_timeout(&mut self, ticket: vdev::Ticket) -> Result<(), Error> {
+        self.transport_mut()?
+            .vdev_timeout(ticket)
             .map_err(Error::Transport)?;
         self.closed = true;
         Ok(())

@@ -53,3 +53,27 @@ Full reference audit and work packages are in Notion:
 https://app.notion.com/p/429f74be902081e3a0f6ee35bf6a6e54
 https://app.notion.com/p/429f74be902081bebc85f76653452793
 The expanded native wireless scope supersedes the earlier driver-only proposal.
+
+## Firmware VDEV ownership
+
+A VDEV lane is bound to the boot and allocated VIF incarnation. Reserve and
+encode first, publish only on transport acceptance, and correlate the expected
+firmware event before advancing acknowledged transitions. Create, up and down
+are submission-only commands; the lane does not itself authorize data traffic.
+Channel restart requires an up VDEV; beacon/CSA policy and up refresh remain
+caller responsibilities. A missing or failed firmware completion fences the
+incarnation until recovery; deleting an ID does not replace the device's
+obligation to drain peer, event and DMA owners before reusing it.
+
+HTC owns one device-local registry, sized by the accepted WMI resource plan
+(17 VDEVs in the default Wave 7 profile, nine in the reduced profile). VIF
+incarnations never repeat within a boot. MLO partner VDEV numbers may repeat
+across physical devices; the hardware link identifies the partner radio.
+The negotiated primary WMI endpoint and initialized LMAC are required before
+allocation. Runtime command preparation reserves both the VDEV transition and
+HTC credits; descriptor failure preserves both owners, cancellation releases
+both, and the CE publication batch advances the validated lanes before its
+single doorbell. The typed ingress receipt includes the original incarnation
+and command serial. A failed start or exact published timeout closes the boot
+for recovery; unapplied reservations can still be cancelled. ID reuse requires
+an explicit drain from the platform after terminal firmware deletion.

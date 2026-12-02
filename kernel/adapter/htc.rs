@@ -21,7 +21,8 @@ use wireless_ath12k::{
     htc::{Endpoint, Service},
     htc_ingress::{self, Event, Ingress},
     htt, qmi_session, ring_io,
-    transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError},
+    transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
+    vdev,
 };
 
 use super::{
@@ -48,6 +49,8 @@ pub enum Fault {
     },
     Ingress(htc_ingress::Error),
     Timeout(ControlTicket),
+    VdevTimeout(vdev::Ticket),
+    VdevFailed(vdev::Receipt),
 }
 
 #[derive(Debug)]
@@ -81,6 +84,12 @@ pub enum PublishError {
     WrongBoot,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ticket {
+    Startup(ControlTicket),
+    Vdev(vdev::Ticket),
+}
+
 /// A unique mapped but unpublished HTC packet, with the original credit
 /// reservation. A failed submission leaves this owner intact for retry or
 /// cancellation; a successful submission consumes only the mapped packet.
@@ -88,11 +97,11 @@ pub enum PublishError {
 pub struct Pending {
     identity: Identity,
     send: Option<HtcSend<streaming::Tx>>,
-    ticket: Option<ControlTicket>,
+    ticket: Option<Ticket>,
 }
 
 impl Pending {
-    pub const fn ticket(&self) -> Option<ControlTicket> {
+    pub const fn ticket(&self) -> Option<Ticket> {
         self.ticket
     }
 
@@ -189,8 +198,13 @@ impl<P: Protocol> Controller<P> {
         };
         let ticket = frame.ticket();
         let mapped = self.map(frame.bytes());
-        self.finish_mapping(pipe, Some(ticket), frame.into_reservation(), mapped)
-            .map(Some)
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Startup(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+        .map(Some)
     }
 
     /// Map the discovered WMI INIT after HAL and REO setup has completed.
@@ -220,7 +234,12 @@ impl<P: Protocol> Controller<P> {
         };
         let ticket = frame.ticket();
         let mapped = self.map(frame.bytes());
-        self.finish_mapping(pipe, Some(ticket), frame.into_reservation(), mapped)
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Startup(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
     }
 
     /// Observe the accepted radio only after Unified Ready, not INIT TX.
@@ -254,7 +273,12 @@ impl<P: Protocol> Controller<P> {
         };
         let ticket = frame.ticket();
         let mapped = self.map(frame.bytes());
-        self.finish_mapping(pipe, Some(ticket), frame.into_reservation(), mapped)
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Startup(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
     }
 
     /// Expose the accepted version for firmware ring setup.
@@ -316,6 +340,59 @@ impl<P: Protocol> Controller<P> {
         Ok(ingress.transport_mut()?.lmac_published())
     }
 
+    /// Allocate an incarnation under the initialized radio's VDEV limit.
+    pub fn allocate_vdev(&self) -> core::result::Result<VifTarget, PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.allocate_vdev()?)
+    }
+
+    pub fn vdev_state(&self, target: VifTarget) -> core::result::Result<vdev::State, PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.vdev_state(target)?)
+    }
+
+    /// Call only after dependent peers/packets, WMI events and deferred
+    /// readers of this VIF have been drained by the owning platform.
+    pub fn release_vdev_drained(
+        &self,
+        target: VifTarget,
+    ) -> core::result::Result<(), PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.release_vdev_drained(target)?)
+    }
+
+    /// Map the typed VDEV frame outside the transport lock. Its lifecycle
+    /// ticket and HTC credits retire in the same CE doorbell transaction.
+    pub fn prepare_vdev(
+        &self,
+        command: vdev::Command<'_>,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_vdev(command)?)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Vdev(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+    }
+
     /// Reserve service credits and map the full encoded HTC frame outside
     /// the transport lock. The pipe comes from the negotiated binding.
     pub fn prepare_service(
@@ -336,11 +413,10 @@ impl<P: Protocol> Controller<P> {
             if !transport.lmac_published() {
                 return Err(transport::Error::LmacNotReady.into());
             }
-            let pipe = transport
+            let binding = transport
                 .binding(endpoint)
-                .ok_or(transport::Error::UnboundEndpoint)?
-                .tx_pipe;
-            (pipe, transport.prepare(endpoint, payload.len())?)
+                .ok_or(transport::Error::UnboundEndpoint)?;
+            (binding.tx_pipe, transport.prepare(endpoint, payload)?)
         };
         let header = reservation.header().to_wire();
         let mapped = self.map_parts(&header, payload);
@@ -368,7 +444,7 @@ impl<P: Protocol> Controller<P> {
     fn finish_mapping(
         &self,
         pipe: u8,
-        ticket: Option<ControlTicket>,
+        ticket: Option<Ticket>,
         reservation: Reservation,
         mapped: Result<ce_owner::Buffer<streaming::Tx>>,
     ) -> core::result::Result<Pending, PrepareError> {
@@ -457,6 +533,19 @@ impl<P: Protocol> Controller<P> {
         Ok(())
     }
 
+    pub fn vdev_timeout(
+        &self,
+        ticket: vdev::Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> {
+        {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            ingress.vdev_timeout(ticket)?;
+        }
+        self.report_fault(Fault::VdevTimeout(ticket));
+        Ok(())
+    }
+
     /// Close transport admission, then the platform closes and joins HIF
     /// and all protocol work before fencing/draining the hardware owners.
     pub fn close(&self) {
@@ -481,12 +570,19 @@ impl<P: Protocol> service::Handler for Controller<P> {
         match received.result {
             Ok(event) => {
                 let poll = match event {
-                    Event::Service { poll_tx_pipe, .. } => Some(poll_tx_pipe),
+                    Event::Service { poll_tx_pipe, .. } | Event::Vdev { poll_tx_pipe, .. } => {
+                        Some(poll_tx_pipe)
+                    }
                     _ => None,
                 };
                 self.shared
                     .protocol
                     .receive(self.shared.boot, event, received.owner);
+                if let Event::Vdev { receipt, .. } = event
+                    && matches!(receipt.completion, vdev::Completion::StartFailed(_))
+                {
+                    self.report_fault(Fault::VdevFailed(receipt));
+                }
                 poll
             }
             Err(reason) => {

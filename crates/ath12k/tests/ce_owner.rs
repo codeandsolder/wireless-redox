@@ -487,7 +487,7 @@ fn htc_send(
     owner: u32,
     length: u16,
 ) -> Result<Option<ce_owner::HtcSend<u32>>, String> {
-    let reservation = check(transport.prepare(endpoint, usize::from(length - 8)))?;
+    let reservation = check(transport.prepare(endpoint, &vec![0; usize::from(length - 8)]))?;
     Ok(Some(ce_owner::HtcSend {
         buffer: buffer(owner, length)?.ok_or("missing buffer")?,
         reservation,
@@ -2898,5 +2898,440 @@ fn reo_lookup_rejects_bad_extents_and_unexpected_hardware_disable() -> Result<()
     );
     assert_eq!(lookup.phase(), Phase::Faulted);
     assert!(!lookup.matches(&hardware));
+    Ok(())
+}
+
+fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
+    use wireless_ath12k::dp_lmac::Plan;
+    let (mut transport, _) = radio_initialized()?;
+    assert_eq!(
+        transport.allocate_vdev(),
+        Err(transport::Error::HttNotReady)
+    );
+    let init = *transport.radio_ready().ok_or("radio")?.plan();
+    let hardware = wmi_fixture::hardware(init)?;
+    let rings =
+        check(check(Plan::new(&hardware, lmac_memory()?))?.initialize(&mut DpIo::default()))?;
+    begin_lmac_with_cookie_tables(&mut transport, &rings)?;
+    assert_eq!(
+        transport.allocate_vdev(),
+        Err(transport::Error::LmacNotReady)
+    );
+    while let Some(frame) = check(transport.prepare_lmac())? {
+        check(transport.published(frame.into_reservation()))?;
+    }
+    Ok((transport, init.endpoint()))
+}
+
+const fn vdev_create(target: transport::VifTarget) -> wireless_ath12k::vdev::Command<'static> {
+    use wireless_ath12k::{
+        vdev::Command,
+        wmi_vdev::{Create, Kind, Mbssid, Streams, Subtype},
+    };
+    Command::Create(Create {
+        target,
+        kind: Kind::Ap,
+        subtype: Subtype::None,
+        address: [2, 1, 2, 3, 4, 5],
+        streams_2g: Streams { tx: 2, rx: 2 },
+        streams_5g: Streams { tx: 2, rx: 2 },
+        mbssid: Mbssid {
+            flags: 1,
+            transmitting_vdev: 0,
+        },
+        stats_id: None,
+        mld: None,
+    })
+}
+
+const fn vdev_start(target: transport::VifTarget) -> wireless_ath12k::vdev::Command<'static> {
+    use wireless_ath12k::{
+        vdev::Command,
+        wmi_vdev::{Channel, Mbssid, Start, StartKind, Streams},
+    };
+    Command::Start(Start {
+        target,
+        kind: StartKind::Initial {
+            ssid: b"native",
+            hidden: false,
+            pmf: true,
+            multi_link: None,
+        },
+        channel: Channel {
+            primary_mhz: 5180,
+            center_mhz: 5210,
+            mode: 18,
+            flags: 1 << 17,
+            max_power: 24,
+            max_reg_power: 30,
+            max_antenna_gain: 6,
+        },
+        beacon_interval: 100,
+        dtim_period: 2,
+        beacon_tx_rate: 6,
+        streams: Streams { tx: 2, rx: 2 },
+        he_ops: 0,
+        cac_duration_ms: 0,
+        regdomain: 0,
+        mbssid: Mbssid {
+            flags: 1,
+            transmitting_vdev: 0,
+        },
+        punct_bitmap: u32::MAX,
+    })
+}
+
+fn vdev_packet(
+    frame: transport::VdevFrame,
+    owner: u32,
+) -> Result<Option<ce_owner::HtcSend<u32>>, String> {
+    let len = check(u16::try_from(frame.bytes().len()))?;
+    Ok(Some(ce_owner::HtcSend {
+        buffer: buffer(owner, len)?.ok_or("buffer")?,
+        reservation: frame.into_reservation(),
+    }))
+}
+
+fn vdev_response(
+    endpoint: Endpoint,
+    id: wireless_ath12k::wmi::MessageId,
+    tag: u16,
+    words: &[u32],
+) -> Result<Vec<u8>, String> {
+    let size = check(u16::try_from(words.len() * 4))?;
+    let mut payload = id.get().to_le_bytes().to_vec();
+    payload.extend_from_slice(&(u32::from(tag) << 16 | u32::from(size)).to_le_bytes());
+    for word in words {
+        payload.extend_from_slice(&word.to_le_bytes());
+    }
+    let header = check(wireless_ath12k::htc::Header::tx(
+        endpoint,
+        payload.len(),
+        0,
+        false,
+    ))?;
+    let mut result = header.to_wire().to_vec();
+    result.extend_from_slice(&payload);
+    Ok(result)
+}
+
+#[test]
+fn vdev_registry_is_bounded_by_initialized_profile_and_reuse_requires_drain() -> Result<(), String>
+{
+    use transport::Error;
+    use wireless_ath12k::vdev::{self, Command, Phase, State};
+    let (mut pre, _) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    assert_eq!(pre.allocate_vdev(), Err(Error::RadioNotReady));
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let mut targets = Vec::new();
+    for id in 0..9 {
+        let target = check(transport.allocate_vdev())?;
+        assert_eq!(target.vdev, id);
+        assert_eq!(target.radio.firmware_pdev, 42);
+        assert_eq!(
+            check(transport.vdev_state(target))?,
+            State {
+                phase: Phase::Vacant,
+                busy: false
+            }
+        );
+        targets.push(target);
+    }
+    assert_eq!(
+        transport.allocate_vdev(),
+        Err(Error::Vdev(vdev::Error::Full))
+    );
+    let target = targets[0];
+    let create = check(transport.prepare_vdev(vdev_create(target)))?;
+    assert_eq!(
+        transport.release_vdev_drained(target),
+        Err(Error::Vdev(vdev::Error::Busy))
+    );
+    check(transport.published(create.into_reservation()))?;
+    assert_eq!(
+        transport.release_vdev_drained(target),
+        Err(Error::Vdev(vdev::Error::WrongPhase))
+    );
+    let delete = check(transport.prepare_vdev(Command::Delete(target)))?;
+    let ticket = delete.ticket();
+    check(transport.published(delete.into_reservation()))?;
+    assert_eq!(
+        transport.allocate_vdev(),
+        Err(Error::Vdev(vdev::Error::Full))
+    );
+    let event = vdev_response(
+        endpoint,
+        wireless_ath12k::wmi::MessageId::VDEV_DELETED,
+        450,
+        &[target.vdev],
+    )?;
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 2, &event))?,
+        transport::Inbound::Vdev {
+            receipt: vdev::Receipt {
+                ticket,
+                completion: vdev::Completion::Deleted
+            },
+            poll_tx_pipe: HTC_PIPE.pipe
+        }
+    );
+    assert_eq!(
+        transport.allocate_vdev(),
+        Err(Error::Vdev(vdev::Error::Full))
+    );
+    check(transport.release_vdev_drained(target))?;
+    let replacement = check(transport.allocate_vdev())?;
+    assert_eq!(replacement.vdev, target.vdev);
+    assert_ne!(replacement.incarnation, target.incarnation);
+    assert_eq!(
+        transport.vdev_state(target),
+        Err(Error::Vdev(vdev::Error::WrongTarget))
+    );
+    assert_eq!(
+        transport.prepare_vdev(vdev_create(target)).err(),
+        Some(Error::Vdev(vdev::Error::WrongTarget))
+    );
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &event),
+        Err(Error::Vdev(vdev::Error::WrongEvent))
+    );
+    Ok(())
+}
+
+#[test]
+fn vdev_credit_failure_and_unpublished_cancellation_restore_lane() -> Result<(), String> {
+    use transport::Error;
+    use wireless_ath12k::vdev::{self, Phase, State};
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let target = check(transport.allocate_vdev())?;
+    let available = transport.available(endpoint);
+    let raw = wireless_ath12k::wmi_vdev::Simple::Delete.encode(target);
+    assert_eq!(
+        transport.prepare(endpoint, &raw).err(),
+        Some(Error::ControlState)
+    );
+    assert_eq!(transport.available(endpoint), available);
+    let mut credits = Vec::new();
+    while transport.available(endpoint) != 0 {
+        credits.push(check(transport.prepare(endpoint, &[0]))?);
+    }
+    assert_eq!(
+        transport.prepare_vdev(vdev_create(target)).err(),
+        Some(Error::NoCredits {
+            required: 1,
+            available: 0
+        })
+    );
+    assert_eq!(
+        check(transport.vdev_state(target))?,
+        State {
+            phase: Phase::Vacant,
+            busy: false
+        }
+    );
+    for reservation in credits {
+        check(transport.cancel(reservation))?;
+    }
+    let frame = check(transport.prepare_vdev(vdev_create(target)))?;
+    let stale = frame.ticket();
+    assert_eq!(
+        transport.vdev_timeout(stale),
+        Err(Error::Vdev(vdev::Error::NotPublished))
+    );
+    check(transport.cancel(frame.into_reservation()))?;
+    let next = check(transport.prepare_vdev(vdev_create(target)))?;
+    assert_ne!(next.ticket(), stale);
+    assert_eq!(
+        transport.vdev_timeout(stale),
+        Err(Error::Vdev(vdev::Error::WrongTicket))
+    );
+    check(transport.cancel(next.into_reservation()))?;
+    check(transport.release_vdev_drained(target))?;
+    Ok(())
+}
+
+#[test]
+fn vdev_batch_doorbell_commits_all_lanes_or_none() -> Result<(), String> {
+    use wireless_ath12k::vdev::{Phase, State};
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let a = check(transport.allocate_vdev())?;
+    let b = check(transport.allocate_vdev())?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let mut pending = [
+        vdev_packet(check(transport.prepare_vdev(vdev_create(a)))?, 1)?,
+        vdev_packet(check(transport.prepare_vdev(vdev_create(b)))?, 2)?,
+    ];
+    let initial_credits = transport.available(endpoint);
+    assert_eq!(transport.reserved(endpoint), 2);
+    backend.0.borrow_mut().fail_at = Some(1);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending),
+        Err(IoError::Io("write"))
+    );
+    assert!(pending.iter().all(Option::is_some));
+    for target in [a, b] {
+        assert_eq!(
+            check(transport.vdev_state(target))?,
+            State {
+                phase: Phase::Vacant,
+                busy: true
+            }
+        );
+    }
+    assert_eq!(transport.reserved(endpoint), 2);
+    assert!(
+        !backend
+            .0
+            .borrow()
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Head(_)))
+    );
+    backend.0.borrow_mut().fail_at = None;
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending))?,
+        2
+    );
+    assert!(pending.iter().all(Option::is_none));
+    for target in [a, b] {
+        assert_eq!(
+            check(transport.vdev_state(target))?,
+            State {
+                phase: Phase::Created,
+                busy: false
+            }
+        );
+    }
+    assert_eq!(transport.reserved(endpoint), 0);
+    backend.remote(8);
+    assert_eq!(check(tx.refresh(HTC_PIPE))?, 2);
+    for owner in [1, 2] {
+        assert_eq!(
+            check(tx.complete(HTC_PIPE))?
+                .ok_or("completed")?
+                .into_owner(),
+            owner
+        );
+    }
+    assert_eq!(transport.available(endpoint), initial_credits);
+    Ok(())
+}
+
+#[test]
+fn vdev_runtime_dispatch_correlates_interleaved_responses_and_faults_on_failure()
+-> Result<(), String> {
+    use transport::Error;
+    use wireless_ath12k::{
+        vdev::{self, Completion, Phase, State},
+        wmi::MessageId,
+    };
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let a = check(transport.allocate_vdev())?;
+    let b = check(transport.allocate_vdev())?;
+    for target in [a, b] {
+        let frame = check(transport.prepare_vdev(vdev_create(target)))?;
+        check(transport.published(frame.into_reservation()))?;
+    }
+    let first = check(transport.prepare_vdev(vdev_start(a)))?;
+    let second = check(transport.prepare_vdev(vdev_start(b)))?;
+    let ticket_a = first.ticket();
+    let ticket_b = second.ticket();
+    let success = vdev_response(
+        endpoint,
+        MessageId::VDEV_STARTED,
+        40,
+        &[b.vdev, 0, 0, 0, 3, 0, 42, 2, 2, 24],
+    )?;
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &success),
+        Err(Error::Vdev(vdev::Error::NotPublished))
+    );
+    check(transport.published(first.into_reservation()))?;
+    check(transport.published(second.into_reservation()))?;
+    assert_eq!(
+        transport.receive(STALE.boot, 2, &success),
+        Err(Error::WrongBoot)
+    );
+    assert_eq!(
+        transport.receive(PIPE.boot, 1, &success),
+        Err(Error::WrongPipe)
+    );
+    let wrong = vdev_response(endpoint, MessageId::VDEV_STOPPED, 41, &[b.vdev])?;
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &wrong),
+        Err(Error::Vdev(vdev::Error::WrongEvent))
+    );
+    assert!(
+        matches!(check(transport.receive(PIPE.boot, 2, &success))?, transport::Inbound::Vdev { receipt: vdev::Receipt { ticket, completion: Completion::Started(_) }, .. } if ticket == ticket_b)
+    );
+    assert_eq!(
+        check(transport.vdev_state(b))?,
+        State {
+            phase: Phase::Started,
+            busy: false
+        }
+    );
+    assert_eq!(
+        check(transport.vdev_state(a))?,
+        State {
+            phase: Phase::Created,
+            busy: true
+        }
+    );
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &success),
+        Err(Error::Vdev(vdev::Error::WrongEvent))
+    );
+    let failure = vdev_response(
+        endpoint,
+        MessageId::VDEV_STARTED,
+        40,
+        &[a.vdev, 0, 0, 3, 0, 0, 42, 0, 0, 0],
+    )?;
+    assert!(
+        matches!(check(transport.receive(PIPE.boot, 2, &failure))?, transport::Inbound::Vdev { receipt: vdev::Receipt { ticket, completion: Completion::StartFailed(_) }, .. } if ticket == ticket_a)
+    );
+    assert_eq!(
+        check(transport.vdev_state(a))?,
+        State {
+            phase: Phase::Faulted,
+            busy: false
+        }
+    );
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Faulted);
+    assert_eq!(transport.allocate_vdev(), Err(Error::RadioNotReady));
+    Ok(())
+}
+
+#[test]
+fn exact_vdev_timeout_faults_epoch_and_preserves_other_unpublished_owners() -> Result<(), String> {
+    use transport::Error;
+    use wireless_ath12k::vdev::{self, Phase};
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let a = check(transport.allocate_vdev())?;
+    let b = check(transport.allocate_vdev())?;
+    let create = check(transport.prepare_vdev(vdev_create(a)))?;
+    check(transport.published(create.into_reservation()))?;
+    let start = check(transport.prepare_vdev(vdev_start(a)))?;
+    let ticket = start.ticket();
+    check(transport.published(start.into_reservation()))?;
+    let other = check(transport.prepare_vdev(vdev_create(b)))?;
+    assert_eq!(
+        transport.vdev_timeout(other.ticket()),
+        Err(Error::Vdev(vdev::Error::NotPublished))
+    );
+    check(transport.vdev_timeout(ticket))?;
+    assert_eq!(check(transport.vdev_state(a))?.phase, Phase::Faulted);
+    let before = transport.available(endpoint);
+    check(transport.cancel(other.into_reservation()))?;
+    assert_eq!(transport.available(endpoint), before + 1);
+    assert_eq!(transport.reserved(endpoint), 0);
+    assert!(!check(transport.vdev_state(b))?.busy);
     Ok(())
 }

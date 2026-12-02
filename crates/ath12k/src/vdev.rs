@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Transactional WMI virtual-device ownership.
+//!
+//! The device owner assigns unique firmware VDEV IDs across its radios and
+//! serializes this lane with publication and event dispatch. Create/up/down
+//! are ordered fire-and-forget commands, not firmware acknowledgements.
+//! Start/restart/stop/delete must receive their matching terminal event.
+//! A published timeout or failed start requires boot recovery; cancellation
+//! is valid only before publication. No numeric VDEV ID is reusable until
+//! ordered WMI ingress, DMA and dependent packet/peer owners are drained.
+
+use crate::{
+    transport::{BootIdentity, Radio, VifTarget},
+    wmi_vdev::{self, Create, Event, Simple, Start, StartKind, Started, Up},
+};
+use core::num::NonZeroU64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Vacant,
+    Created,
+    Started,
+    Up,
+    StoppedUp,
+    Deleted,
+    Faulted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    WrongTarget,
+    Full,
+    InvalidCapacity,
+    WrongPhase,
+    Busy,
+    Exhausted,
+    WrongTicket,
+    NotPublished,
+    AlreadyPublished,
+    WrongEvent,
+    Wire(wmi_vdev::Error),
+}
+
+impl From<wmi_vdev::Error> for Error {
+    fn from(error: wmi_vdev::Error) -> Self {
+        Self::Wire(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Command<'a> {
+    Create(Create),
+    Start(Start<'a>),
+    Up(Up),
+    Down(VifTarget),
+    Stop(VifTarget),
+    Delete(VifTarget),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Expected {
+    None,
+    Start { restart: bool },
+    Stop,
+    Delete,
+}
+
+impl Command<'_> {
+    pub(crate) const fn target(self) -> VifTarget {
+        match self {
+            Self::Create(command) => command.target,
+            Self::Start(command) => command.target,
+            Self::Up(command) => command.target,
+            Self::Down(target) | Self::Stop(target) | Self::Delete(target) => target,
+        }
+    }
+
+    const fn transition(self, phase: Phase) -> Result<(Phase, Expected), Error> {
+        match (self, phase) {
+            (Self::Create(_), Phase::Vacant) => Ok((Phase::Created, Expected::None)),
+            (
+                Self::Start(Start {
+                    kind: StartKind::Initial { .. },
+                    ..
+                }),
+                Phase::Created,
+            ) => Ok((Phase::Started, Expected::Start { restart: false })),
+            (
+                Self::Start(Start {
+                    kind: StartKind::Restart,
+                    ..
+                }),
+                Phase::Up,
+            ) => Ok((phase, Expected::Start { restart: true })),
+            (Self::Up(_), Phase::Started | Phase::Up) => Ok((Phase::Up, Expected::None)),
+            (Self::Down(_), Phase::Up | Phase::Started) => Ok((Phase::Started, Expected::None)),
+            (Self::Down(_), Phase::StoppedUp | Phase::Created) => {
+                Ok((Phase::Created, Expected::None))
+            }
+            (Self::Stop(_), Phase::Started) => Ok((Phase::Created, Expected::Stop)),
+            (Self::Stop(_), Phase::Up) => Ok((Phase::StoppedUp, Expected::Stop)),
+            (Self::Delete(_), Phase::Created) => Ok((Phase::Deleted, Expected::Delete)),
+            _ => Err(Error::WrongPhase),
+        }
+    }
+
+    fn write(self, dst: &mut [u8]) -> Result<usize, Error> {
+        fn copy(dst: &mut [u8], data: &[u8]) -> Result<usize, Error> {
+            dst.get_mut(..data.len())
+                .ok_or(wmi_vdev::Error::ShortOutput)?
+                .copy_from_slice(data);
+            Ok(data.len())
+        }
+        match self {
+            Self::Create(command) => Ok(command.write(dst)?),
+            Self::Start(command) => Ok(command.write(dst)?),
+            Self::Up(command) => copy(dst, &command.encode()?),
+            Self::Down(target) => copy(dst, &Simple::Down.encode(target)),
+            Self::Stop(target) => copy(dst, &Simple::Stop.encode(target)),
+            Self::Delete(target) => copy(dst, &Simple::Delete.encode(target)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    target: VifTarget,
+    serial: NonZeroU64,
+}
+
+impl Ticket {
+    #[must_use = "route completion and cancellation to the original VIF incarnation"]
+    pub const fn target(self) -> VifTarget {
+        self.target
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Prepared {
+    pub ticket: Ticket,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Pending {
+    next: Phase,
+    expected: Expected,
+    published: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Completion {
+    Started(Started),
+    StartFailed(Started),
+    Stopped,
+    Deleted,
+}
+
+/// One VIF incarnation. Construct a new lane only for a newly allocated
+/// incarnation, not to reset a faulted or in-flight firmware VDEV.
+#[derive(Debug)]
+pub struct Lane {
+    target: VifTarget,
+    phase: Phase,
+    serial: u64,
+    pending: Option<Pending>,
+}
+
+impl Lane {
+    #[must_use = "retain the owner through firmware deletion and ingress drain"]
+    pub const fn new(target: VifTarget) -> Self {
+        Self {
+            target,
+            phase: Phase::Vacant,
+            serial: 0,
+            pending: None,
+        }
+    }
+
+    #[must_use = "route commands and dependent owners to this incarnation"]
+    pub const fn target(&self) -> VifTarget {
+        self.target
+    }
+
+    #[must_use = "inspect the committed phase"]
+    pub const fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    #[must_use = "do not admit dependent operations while a transition is pending"]
+    pub const fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Encode a command and reserve its exact lifecycle transition.
+    /// # Errors
+    /// Wrong target/phase, pending command, exhausted serial or invalid wire data.
+    pub fn prepare(&mut self, command: Command<'_>, dst: &mut [u8]) -> Result<Prepared, Error> {
+        if command.target() != self.target {
+            return Err(Error::WrongTarget);
+        }
+        if self.busy() {
+            return Err(Error::Busy);
+        }
+        let (next, expected) = command.transition(self.phase)?;
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        let bytes = command.write(dst)?;
+        self.serial = serial.get();
+        let ticket = Ticket {
+            target: self.target,
+            serial,
+        };
+        self.pending = Some(Pending {
+            next,
+            expected,
+            published: false,
+        });
+        Ok(Prepared { ticket, bytes })
+    }
+
+    fn pending_ticket(&self) -> Option<Ticket> {
+        self.pending?;
+        NonZeroU64::new(self.serial).map(|serial| Ticket {
+            target: self.target,
+            serial,
+        })
+    }
+
+    fn pending(&self, ticket: Ticket) -> Result<Pending, Error> {
+        if self.pending_ticket() != Some(ticket) {
+            return Err(Error::WrongTicket);
+        }
+        self.pending.ok_or(Error::WrongTicket)
+    }
+
+    fn unpublished(&self, ticket: Ticket) -> Result<Pending, Error> {
+        let pending = self.pending(ticket)?;
+        if pending.published {
+            return Err(Error::AlreadyPublished);
+        }
+        Ok(pending)
+    }
+
+    fn advance(&mut self, mut pending: Pending, publish: bool) {
+        self.pending = if !publish {
+            None
+        } else if pending.expected == Expected::None {
+            self.phase = pending.next;
+            None
+        } else {
+            pending.published = true;
+            Some(pending)
+        };
+    }
+
+    // Create the exact successor during preflight for individual retirement.
+    fn retired(&self, ticket: Ticket, publish: bool) -> Result<Self, Error> {
+        let pending = self.unpublished(ticket)?;
+        let mut next = Self {
+            target: self.target,
+            phase: self.phase,
+            serial: self.serial,
+            pending: self.pending,
+        };
+        next.advance(pending, publish);
+        Ok(next)
+    }
+
+    /// Commit only after transport ownership has been installed and before
+    /// the device can deliver a response; publication and ingress are serialized.
+    /// # Errors
+    /// Stale ticket or repeated publication.
+    pub fn publish(&mut self, ticket: Ticket) -> Result<(), Error> {
+        *self = self.retired(ticket, true)?;
+        Ok(())
+    }
+
+    /// Cancel only an unpublished reservation (e.g. unavailable HTC credits).
+    /// # Errors
+    /// Stale ticket or already published operation.
+    pub fn cancel(&mut self, ticket: Ticket) -> Result<(), Error> {
+        *self = self.retired(ticket, false)?;
+        Ok(())
+    }
+
+    /// Published operations without terminal evidence poison the incarnation.
+    /// # Errors
+    /// Stale ticket or command has not yet been published.
+    pub fn timeout(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if !self.pending(ticket)?.published {
+            return Err(Error::NotPublished);
+        }
+        self.pending = None;
+        self.phase = Phase::Faulted;
+        Ok(())
+    }
+
+    /// Accept only the expected event for this boot and VDEV. Firmware does
+    /// not echo the host incarnation; transport ordering is mandatory.
+    /// # Errors
+    /// Wrong boot/VDEV, unsolicited, premature or mismatched response.
+    pub fn receive(&mut self, boot: BootIdentity, event: Event) -> Result<Completion, Error> {
+        if boot != self.target.radio.boot {
+            return Err(Error::WrongTarget);
+        }
+        let pending = self.pending.ok_or(Error::WrongEvent)?;
+        if !pending.published {
+            return Err(Error::NotPublished);
+        }
+        let (vdev, completion) = match (pending.expected, event) {
+            (Expected::Start { restart }, Event::Started(started))
+                if started.restart == restart =>
+            {
+                (
+                    started.vdev,
+                    if started.status == 0 {
+                        Completion::Started(started)
+                    } else {
+                        Completion::StartFailed(started)
+                    },
+                )
+            }
+            (Expected::Stop, Event::Stopped(vdev)) => (vdev, Completion::Stopped),
+            (Expected::Delete, Event::Deleted(vdev)) => (vdev, Completion::Deleted),
+            _ => return Err(Error::WrongEvent),
+        };
+        if vdev != self.target.vdev {
+            return Err(Error::WrongTarget);
+        }
+        self.phase = if matches!(completion, Completion::StartFailed(_)) {
+            Phase::Faulted
+        } else {
+            pending.next
+        };
+        self.pending = None;
+        Ok(completion)
+    }
+}
+
+/// Exact completion identity captured before the transition consumes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    pub ticket: Ticket,
+    pub completion: Completion,
+}
+
+/// The committed firmware phase and pending transition are independent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct State {
+    pub phase: Phase,
+    pub busy: bool,
+}
+
+// Both supported Wave 7 devices have one physical radio per boot, with
+// 17 default or 9 reduced-profile VDEVs. IDs are local to the device.
+const CAPACITY: usize = 17;
+
+#[derive(Debug)]
+pub(crate) struct Registry {
+    slots: [Option<Lane>; CAPACITY],
+    serial: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Publications(u32);
+
+pub(crate) struct Validated {
+    index: usize,
+    next: Lane,
+}
+
+impl Registry {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [const { None }; CAPACITY],
+            serial: 0,
+        }
+    }
+
+    pub(crate) fn allocate(&mut self, radio: Radio, limit: u32) -> Result<VifTarget, Error> {
+        let limit = usize::try_from(limit).map_err(|_| Error::InvalidCapacity)?;
+        let slots = self.slots.get_mut(..limit).ok_or(Error::InvalidCapacity)?;
+        let (index, slot) = slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.is_none())
+            .ok_or(Error::Full)?;
+        let incarnation = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        let vdev = u32::try_from(index).map_err(|_| Error::InvalidCapacity)?;
+        let target = VifTarget {
+            radio,
+            vdev,
+            incarnation,
+        };
+        *slot = Some(Lane::new(target));
+        self.serial = incarnation.get();
+        Ok(target)
+    }
+
+    fn index(vdev: u32) -> Result<usize, Error> {
+        let index = usize::try_from(vdev).map_err(|_| Error::WrongTarget)?;
+        if index >= CAPACITY {
+            return Err(Error::WrongTarget);
+        }
+        Ok(index)
+    }
+
+    fn lane(&self, target: VifTarget) -> Result<&Lane, Error> {
+        self.slots[Self::index(target.vdev)?]
+            .as_ref()
+            .filter(|lane| lane.target == target)
+            .ok_or(Error::WrongTarget)
+    }
+
+    fn lane_mut(&mut self, target: VifTarget) -> Result<&mut Lane, Error> {
+        self.slots[Self::index(target.vdev)?]
+            .as_mut()
+            .filter(|lane| lane.target == target)
+            .ok_or(Error::WrongTarget)
+    }
+
+    pub(crate) fn state(&self, target: VifTarget) -> Result<State, Error> {
+        let lane = self.lane(target)?;
+        Ok(State {
+            phase: lane.phase(),
+            busy: lane.busy(),
+        })
+    }
+
+    pub(crate) fn release_drained(&mut self, target: VifTarget) -> Result<(), Error> {
+        let lane = self.lane(target)?;
+        if lane.busy() {
+            return Err(Error::Busy);
+        }
+        if !matches!(lane.phase(), Phase::Vacant | Phase::Deleted) {
+            return Err(Error::WrongPhase);
+        }
+        self.slots[Self::index(target.vdev)?] = None;
+        Ok(())
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        command: Command<'_>,
+        dst: &mut [u8],
+    ) -> Result<Prepared, Error> {
+        self.lane_mut(command.target())?.prepare(command, dst)
+    }
+
+    pub(crate) fn validate(&self, ticket: Ticket, publish: bool) -> Result<Validated, Error> {
+        Ok(Validated {
+            index: Self::index(ticket.target.vdev)?,
+            next: self.lane(ticket.target)?.retired(ticket, publish)?,
+        })
+    }
+
+    pub(crate) const fn commit(&mut self, validated: Validated) {
+        self.slots[validated.index] = Some(validated.next);
+    }
+
+    pub(crate) fn validate_publication(
+        &self,
+        ticket: Ticket,
+        batch: &mut Publications,
+    ) -> Result<(), Error> {
+        let bit = 1 << Self::index(ticket.target.vdev)?;
+        if batch.0 & bit != 0 {
+            return Err(Error::WrongTicket);
+        }
+        self.lane(ticket.target)?.unpublished(ticket)?;
+        batch.0 |= bit;
+        Ok(())
+    }
+
+    // All indicated slots were validated under the same exclusive transport
+    // borrow. Only the CE owner can commit this batch after staging all
+    // descriptors. Each pending operation exists and has not been published.
+    pub(crate) fn commit_publications(&mut self, mut batch: Publications) {
+        while batch.0 != 0 {
+            let index = batch.0.trailing_zeros() as usize;
+            batch.0 &= batch.0 - 1;
+            if let Some(lane) = &mut self.slots[index]
+                && let Some(pending) = lane.pending
+            {
+                lane.advance(pending, true);
+            }
+        }
+    }
+
+    pub(crate) fn cancel(&mut self, ticket: Ticket) -> Result<(), Error> {
+        self.lane_mut(ticket.target)?.cancel(ticket)
+    }
+
+    pub(crate) fn timeout(&mut self, ticket: Ticket) -> Result<(), Error> {
+        self.lane_mut(ticket.target)?.timeout(ticket)
+    }
+
+    pub(crate) fn receive(&mut self, boot: BootIdentity, event: Event) -> Result<Receipt, Error> {
+        let vdev = match event {
+            Event::Started(started) => started.vdev,
+            Event::Stopped(vdev) | Event::Deleted(vdev) => vdev,
+        };
+        let lane = self.slots[Self::index(vdev)?]
+            .as_mut()
+            .ok_or(Error::WrongTarget)?;
+        let ticket = lane.pending_ticket().ok_or(Error::WrongEvent)?;
+        let completion = lane.receive(boot, event)?;
+        Ok(Receipt { ticket, completion })
+    }
+}
