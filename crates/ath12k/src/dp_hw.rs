@@ -9,6 +9,7 @@ use core::num::NonZeroU32;
 
 use crate::{
     qmi_target::DeviceMemory,
+    ring_claim,
     srng::{self, Geometry},
     srng_hw::{
         self, Direction, DmaRegion, Interrupt, Io, Msi, Parameters, Register, Registers, Space,
@@ -31,6 +32,7 @@ pub enum Error {
     Ring(srng::Error),
     Hardware(srng_hw::Error),
     Interrupt,
+    Claim(ring_claim::Error),
 }
 
 impl From<srng::Error> for Error {
@@ -474,5 +476,90 @@ impl Initialized {
     #[must_use = "construct consumers with the actual initialized DMA geometry"]
     pub const fn rings(&self) -> &[Parameters; RING_COUNT] {
         &self.rings
+    }
+}
+
+/// Own the single-use hardware witness and all UMAC binding claims.
+#[derive(Debug)]
+pub struct Workers {
+    initialized: Initialized,
+    claims: ring_claim::Claims<RING_COUNT>,
+}
+
+impl Workers {
+    #[must_use = "keep the original initialized inventory"]
+    pub const fn new(initialized: Initialized) -> Self {
+        Self {
+            claims: ring_claim::Claims::new(initialized.init().boot()),
+            initialized,
+        }
+    }
+
+    #[must_use = "retain the original hardware witness for WMI INIT"]
+    pub const fn initialized(&self) -> &Initialized {
+        &self.initialized
+    }
+
+    #[must_use = "require every UMAC ring worker before packet admission"]
+    pub fn complete(&self) -> bool {
+        self.claims.complete()
+    }
+
+    fn index(role: Role) -> Result<usize, Error> {
+        RINGS
+            .iter()
+            .position(|spec| spec.role == role)
+            .ok_or(Error::Claim(ring_claim::Error::Unavailable))
+    }
+
+    fn extent(parameters: &Parameters) -> Result<DmaRegion, Error> {
+        Ok(parameters.ring.slice(
+            0,
+            parameters
+                .geometry
+                .words()
+                .checked_mul(4)
+                .ok_or(srng_hw::Error::Field)?,
+        )?)
+    }
+
+    /// Check that an allocation belongs to an unclaimed physical ring.
+    ///
+    /// # Errors
+    /// Rejects invalid roles, stale generations, duplicate or wrong extents.
+    pub fn candidate(
+        &self,
+        boot: BootIdentity,
+        role: Role,
+        allocation: DmaRegion,
+    ) -> Result<Parameters, Error> {
+        let index = Self::index(role)?;
+        let parameters = self.initialized.rings[index];
+        self.claims
+            .check(boot, index, Self::extent(&parameters)?, allocation)
+            .map_err(Error::Claim)?;
+        Ok(parameters)
+    }
+
+    /// Claim the checked descriptor allocation once for this boot.
+    ///
+    /// # Errors
+    /// Same checks as candidate; invalid claims do not change ownership.
+    pub fn claim(
+        &mut self,
+        boot: BootIdentity,
+        role: Role,
+        allocation: DmaRegion,
+    ) -> Result<Parameters, Error> {
+        let parameters = self.candidate(boot, role, allocation)?;
+        self.claims
+            .claim(
+                boot,
+                Self::index(role)?,
+                Self::extent(&parameters)?,
+                allocation,
+            )
+            .map_err(Error::Claim)?;
+        Ok(parameters)
     }
 }

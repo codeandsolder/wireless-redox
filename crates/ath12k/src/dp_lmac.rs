@@ -8,7 +8,7 @@
 use crate::{
     dp_hw,
     htt::{self, Addresses, Interrupt, RingSetup, Role, Swaps},
-    rx_compact,
+    ring_claim, rx_compact,
     srng_hw::{self, DmaRegion, Io, Msi},
     wmi_init::{self, MemoryProfile},
 };
@@ -22,8 +22,7 @@ const DMAC_START: u32 = 160;
 pub enum Error {
     Hardware(srng_hw::Error),
     Wire(htt::Error),
-    WorkerClaim,
-    WrongBoot,
+    Claim(ring_claim::Error),
 }
 
 impl From<srng_hw::Error> for Error {
@@ -282,21 +281,26 @@ impl Initialized {
 #[derive(Debug)]
 pub struct Workers {
     initialized: Initialized,
-    claimed: [bool; RING_COUNT],
+    claims: ring_claim::Claims<RING_COUNT>,
 }
 
 impl Workers {
     #[must_use = "retain the initialized ring inventory"]
     pub const fn new(initialized: Initialized) -> Self {
         Self {
+            claims: ring_claim::Claims::new(initialized.init().boot()),
             initialized,
-            claimed: [false; RING_COUNT],
         }
     }
 
     #[must_use = "use the original initialized inventory for HTT publication"]
     pub const fn initialized(&self) -> &Initialized {
         &self.initialized
+    }
+
+    #[must_use = "all ring workers must be bound before admitting runtime packets"]
+    pub fn complete(&self) -> bool {
+        self.claims.complete()
     }
 
     /// Check that the supplied allocation belongs to an unclaimed worker.
@@ -310,15 +314,11 @@ impl Workers {
         kind: Kind,
         allocation: DmaRegion,
     ) -> Result<Ring, Error> {
-        if self.initialized.init().boot() != boot {
-            return Err(Error::WrongBoot);
-        }
         let index = kind.index();
         let ring = self.initialized.rings[index];
-        if self.claimed[index] || allocation.address() != ring.memory.address() {
-            return Err(Error::WorkerClaim);
-        }
-        allocation.word_range(ring.memory)?;
+        self.claims
+            .check(boot, index, ring.memory, allocation)
+            .map_err(Error::Claim)?;
         Ok(ring)
     }
 
@@ -333,7 +333,9 @@ impl Workers {
         allocation: DmaRegion,
     ) -> Result<Ring, Error> {
         let ring = self.candidate(boot, kind, allocation)?;
-        self.claimed[kind.index()] = true;
+        self.claims
+            .claim(boot, kind.index(), ring.memory, allocation)
+            .map_err(Error::Claim)?;
         Ok(ring)
     }
 }

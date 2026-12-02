@@ -1913,34 +1913,44 @@ fn lmac_worker_inventory_preserves_unclaimed_allocations_and_rejects_rebinding()
         workers.initialized().write_pointers(),
         memory.write_pointers
     );
+    assert!(!workers.complete());
     let kinds = [Kind::Refill, Kind::MonitorBuffer, Kind::MonitorDestination];
     for (index, kind) in kinds.into_iter().enumerate() {
         let region = memory.rings[index];
         assert_eq!(
             workers.claim(STALE.boot, kind, region),
-            Err(Error::WrongBoot)
+            Err(Error::Claim(wireless_ath12k::ring_claim::Error::WrongBoot))
         );
         assert_eq!(
             workers.claim(PIPE.boot, kind, memory.rings[(index + 1) % 3]),
-            Err(Error::WorkerClaim)
+            Err(Error::Claim(
+                wireless_ath12k::ring_claim::Error::Unavailable
+            ))
         );
         let short = check(DmaRegion::new(region.address(), 4))?;
         assert_eq!(
             workers.claim(PIPE.boot, kind, short),
-            Err(Error::Hardware(srng_hw::Error::Extent))
+            Err(Error::Claim(wireless_ath12k::ring_claim::Error::Hardware(
+                srng_hw::Error::Extent
+            )))
         );
         let expected = check(workers.candidate(PIPE.boot, kind, region))?;
         assert_eq!(check(workers.claim(PIPE.boot, kind, region))?, expected);
         assert_eq!(
             workers.candidate(PIPE.boot, kind, region),
-            Err(Error::WorkerClaim)
+            Err(Error::Claim(
+                wireless_ath12k::ring_claim::Error::Unavailable
+            ))
         );
         assert_eq!(
             workers.claim(PIPE.boot, kind, region),
-            Err(Error::WorkerClaim)
+            Err(Error::Claim(
+                wireless_ath12k::ring_claim::Error::Unavailable
+            ))
         );
         assert_eq!(workers.initialized().rings()[index], expected);
     }
+    assert!(workers.complete());
     Ok(())
 }
 
@@ -2088,5 +2098,59 @@ fn dp_msi_range_is_shared_and_checks_overflow() -> Result<(), String> {
     );
     assert_eq!(MsiRange::new(0, 20, count), Err(Error::Interrupt));
     assert_eq!(MsiRange::new(0x2000_0001, 20, count), Err(Error::Interrupt));
+    Ok(())
+}
+
+#[test]
+fn umac_worker_claims_cover_every_ring_without_rebinding() -> Result<(), String> {
+    use wireless_ath12k::{
+        dp_hw::{Error, RINGS, Role, Workers},
+        ring_claim,
+        srng_hw::{self, DmaRegion},
+    };
+    let init = wmi_fixture::plan(PIPE.boot, Endpoint::new(1).ok_or("endpoint")?)?;
+    let hardware = wmi_fixture::hardware(init)?;
+    let memory = wmi_fixture::dp_memory(init.chip())?;
+    let mut workers = Workers::new(hardware);
+    let unavailable = Error::Claim(ring_claim::Error::Unavailable);
+    assert!(!workers.complete());
+    assert_eq!(
+        workers.claim(PIPE.boot, Role::Tcl(4), memory.rings[0]),
+        Err(unavailable)
+    );
+    for (index, spec) in RINGS.iter().enumerate() {
+        let region = memory.rings[index];
+        assert!(!workers.complete());
+        assert_eq!(
+            workers.claim(STALE.boot, spec.role, region),
+            Err(Error::Claim(ring_claim::Error::WrongBoot))
+        );
+        assert_eq!(
+            workers.claim(
+                PIPE.boot,
+                spec.role,
+                memory.rings[(index + 1) % RINGS.len()]
+            ),
+            Err(unavailable)
+        );
+        let short = check(DmaRegion::new(region.address(), 4))?;
+        assert_eq!(
+            workers.claim(PIPE.boot, spec.role, short),
+            Err(Error::Claim(ring_claim::Error::Hardware(
+                srng_hw::Error::Extent
+            )))
+        );
+        let expected = check(workers.candidate(PIPE.boot, spec.role, region))?;
+        assert_eq!(expected, workers.initialized().rings()[index]);
+        assert_eq!(
+            check(workers.claim(PIPE.boot, spec.role, region))?,
+            expected
+        );
+        assert_eq!(
+            workers.claim(PIPE.boot, spec.role, region),
+            Err(unavailable)
+        );
+    }
+    assert!(workers.complete());
     Ok(())
 }

@@ -797,6 +797,7 @@ impl Drop for SharedPointerStorage {
 pub struct ReadPointers {
     table: SharedPointerStorage,
     umac_claimed: AtomicBool,
+    umac_bound: AtomicBool,
     lmac_claimed: AtomicBool,
     lmac_bound: AtomicBool,
 }
@@ -812,6 +813,7 @@ impl ReadPointers {
             .write(Self {
                 table: SharedPointerStorage::new(storage),
                 umac_claimed: AtomicBool::new(false),
+                umac_bound: AtomicBool::new(false),
                 lmac_claimed: AtomicBool::new(false),
                 lmac_bound: AtomicBool::new(false),
             })
@@ -902,13 +904,16 @@ pub type Destination = wireless_ath12k::ring_io::Destination<DescriptorWords, Po
 
 /// Bind the initialized source to its exact descriptor and pointer storage.
 /// All resources remain with the input on validation failure.
-pub fn source(
+pub fn ce_source(
     boot: BootIdentity,
     parameters: &srng_hw::Parameters,
     ring: &mut Option<Armed>,
     table: &Arc<ReadPointers>,
     mapping: &Mapping,
 ) -> Result<Source> {
+    if !matches!(parameters.ring_id, 64..=79 | 81..=96) {
+        return Err(EINVAL);
+    }
     let (memory, pointer) = parts(boot, parameters, ring, table, mapping)?;
     let mut input = Some((memory, pointer));
     match Source::new(parameters.geometry, &mut input) {
@@ -921,13 +926,16 @@ pub fn source(
 }
 
 /// Bind the initialized destination to its exact descriptor and pointer storage.
-pub fn destination(
+pub fn ce_destination(
     boot: BootIdentity,
     parameters: &srng_hw::Parameters,
     ring: &mut Option<Armed>,
     table: &Arc<ReadPointers>,
     mapping: &Mapping,
 ) -> Result<Destination> {
+    if !matches!(parameters.ring_id, 100..=115) {
+        return Err(EINVAL);
+    }
     let (memory, pointer) = parts(boot, parameters, ring, table, mapping)?;
     let mut input = Some((memory, pointer));
     match Destination::new(parameters.geometry, &mut input) {
@@ -957,6 +965,102 @@ fn parts<const DESTINATION: bool>(
     let pointer = Pointer::new(boot, parameters, table, mapping)?;
     let memory = DescriptorWords::new(ring, boot, parameters)?;
     Ok((memory, pointer))
+}
+
+/// Consume the one UMAC initialization witness and bind each actual DMA
+/// ring to its sole cursor. Doorbells and RDP storage survive the inventory
+/// through worker-owned mapping references.
+pub struct UmacBindings<'a> {
+    workers: dp_hw::Workers,
+    read: Arc<ReadPointers>,
+    mapping: &'a Mapping,
+}
+
+impl<'a> UmacBindings<'a> {
+    pub fn new(
+        initialized: &mut Option<dp_hw::Initialized>,
+        read: &Arc<ReadPointers>,
+        mapping: &'a Mapping,
+    ) -> Result<Self> {
+        let plan = initialized.as_ref().ok_or(EINVAL)?;
+        let boot = plan.init().boot();
+        if mapping.boot != boot
+            || read.table.storage.boot != boot
+            || read.table.storage.region != plan.read_pointers()
+            || read.table.retired.load(Ordering::Acquire)
+            || !read.umac_claimed.load(Ordering::Acquire)
+        {
+            return Err(EINVAL);
+        }
+        if read.umac_bound.swap(true, Ordering::AcqRel) {
+            return Err(EBUSY);
+        }
+        Ok(Self {
+            workers: dp_hw::Workers::new(initialized.take().ok_or(EINVAL)?),
+            read: read.clone(),
+            mapping,
+        })
+    }
+
+    pub const fn initialized(&self) -> &dp_hw::Initialized {
+        self.workers.initialized()
+    }
+
+    pub fn complete(&self) -> bool {
+        self.workers.complete()
+    }
+
+    pub fn source(&mut self, role: dp_hw::Role, ring: &mut Option<Armed>) -> Result<Source> {
+        let (geometry, memory, pointer) = self.parts(role, ring)?;
+        let mut input = Some((memory, pointer));
+        match Source::new(geometry, &mut input) {
+            Ok(source) => Ok(source),
+            Err(_) => {
+                *ring = input.take().map(|(memory, _)| memory.into_storage());
+                Err(EINVAL)
+            }
+        }
+    }
+
+    pub fn destination(
+        &mut self,
+        role: dp_hw::Role,
+        ring: &mut Option<Armed>,
+    ) -> Result<Destination> {
+        let (geometry, memory, pointer) = self.parts(role, ring)?;
+        let mut input = Some((memory, pointer));
+        match Destination::new(geometry, &mut input) {
+            Ok(destination) => Ok(destination),
+            Err(_) => {
+                *ring = input.take().map(|(memory, _)| memory.into_storage());
+                Err(EINVAL)
+            }
+        }
+    }
+
+    fn parts<const DESTINATION: bool>(
+        &mut self,
+        role: dp_hw::Role,
+        input: &mut Option<Armed>,
+    ) -> Result<(
+        wireless_ath12k::srng::Geometry,
+        DescriptorWords,
+        Pointer<DESTINATION>,
+    )> {
+        let allocation = input.as_ref().ok_or(EINVAL)?;
+        let boot = allocation.boot;
+        let region = allocation.region;
+        let parameters = self
+            .workers
+            .candidate(boot, role, region)
+            .map_err(|_| EINVAL)?;
+        let (memory, pointer) = parts(boot, &parameters, input, &self.read, self.mapping)?;
+        if self.workers.claim(boot, role, region).is_err() {
+            *input = Some(memory.into_storage());
+            return Err(EINVAL);
+        }
+        Ok((parameters.geometry, memory, pointer))
+    }
 }
 
 /// One firmware-managed coherent head/tail pointer pair, with both tables
@@ -1051,6 +1155,10 @@ impl LmacBindings {
 
     pub const fn initialized(&self) -> &dp_lmac::Initialized {
         self.workers.initialized()
+    }
+
+    pub fn complete(&self) -> bool {
+        self.workers.complete()
     }
 
     pub fn retire(&self, proof: &Quiesced) -> Result {
