@@ -357,6 +357,16 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
         })
     }
 
+    #[must_use = "bind service and retirement to the actual initialized pipe"]
+    pub const fn identity(&self) -> Identity {
+        self.posted.identity
+    }
+
+    #[must_use = "size service storage and drain the exact ring"]
+    pub const fn entries(&self) -> u32 {
+        self.posted.ring.geometry().entries()
+    }
+
     /// Stage a contiguous transfer; the input remains owned by the caller
     /// on full ring or error. Batch by staging several entries before publish.
     ///
@@ -745,6 +755,16 @@ impl<T, B: RxIo, S: StatusIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> 
             posted: Posted::new(identity, io, slots, destination.geometry, max_bytes),
             status: Destination::new(status.geometry, status_io),
         })
+    }
+
+    #[must_use = "bind service and retirement to the actual initialized pipe"]
+    pub const fn identity(&self) -> Identity {
+        self.posted.identity
+    }
+
+    #[must_use = "size service storage and drain the exact ring"]
+    pub const fn entries(&self) -> u32 {
+        self.posted.ring.geometry().entries()
     }
 
     /// Retain the original CE `nentries - 2` receive target, independent of

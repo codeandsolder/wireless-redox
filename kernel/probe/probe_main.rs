@@ -29,6 +29,10 @@ mod irq;
 #[path = "../adapter/refill.rs"]
 mod refill;
 
+#[allow(dead_code, reason = "compile-only concrete CE service qualification")]
+#[path = "../adapter/service.rs"]
+mod service;
+
 module! {
     type: WirelessRedoxProbe,
     name: "wireless_redox_probe",

@@ -546,6 +546,18 @@ impl Device<'_> {
             .take())
     }
 
+    /// Preflight the complete initialized-device handoff before starting
+    /// any callback or DMA publication.
+    ///
+    /// # Errors
+    /// Requires the matching boot and every initialized pipe transferred.
+    pub fn validate_handoff(&self, boot: BootIdentity) -> Result<(), Error> {
+        if self.boot != boot || self.sealed || self.pipes.iter().any(Option::is_some) {
+            return Err(Error::Incomplete);
+        }
+        Ok(())
+    }
+
     /// Seal HIF readiness after transferring all active ring witnesses,
     /// constructing their owners, posting RX buffers and starting the bus
     /// interrupt path. Those external operations must actually have
@@ -554,9 +566,7 @@ impl Device<'_> {
     /// # Errors
     /// Rejects an incomplete handoff or a second seal.
     pub fn confirm_hif_started(&mut self) -> Result<Ready, Error> {
-        if self.sealed || self.pipes.iter().any(Option::is_some) {
-            return Err(Error::Incomplete);
-        }
+        self.validate_handoff(self.boot)?;
         self.sealed = true;
         Ok(Ready {
             boot: self.boot,

@@ -59,12 +59,8 @@ The diagnostic includes `kernel/adapter/ce.rs` and
   and direction. RX initializes the mapped tailroom, unmaps before CPU
   access and exposes only validated completed bytes.
 
-The adapter requires the owning platform to configure the actual DMA
-mask, obtain mapped resource guards, establish a fresh device epoch,
-serialize reset and selector changes, and perform real IRQ/work/DMA
-quiescence. It does not own platform registration, IRQs, callback joining, actual
-hardware DMA fencing, long-lived cross-context ring integration, page
-pools, or firmware transport.
+The owning platform still configures the DMA mask, obtains mapped resource
+guards, establishes the boot epoch and serializes reset and selector changes.
 The diagnostic never invokes the hardware-facing adapter. Actual target
 compilation and link qualification remain pending.
 
@@ -80,10 +76,26 @@ destination-pointer visibility retry delays one jiffy. The refill retry
 uses a single delayed work item per device and the original 50-jiffy
 interval. The service must update debt under its ring serialization.
 Close prevents new scheduling and rearming; join synchronizes each
-registered IRQ and flushes the actual delayed work outside all locks.
-Flushing rather than cancellation returns queued Arc references through
-the Rust work trampoline. The platform must still join poll-only TX,
-NAPI, QRTR and other callbacks and actually fence all device DMA before
-releasing any mappings. IRQ-domain acquisition and the service callback
-implementation are platform obligations. These modules remain subject to
-target Kbuild qualification; host CI only qualifies the native gates.
+registered IRQ and flushes all IRQ, poll-only TX and refill delayed work
+outside locks. Flushing returns queued Arc references through the Rust work
+trampoline. Poll-only TX continues at one-jiffy intervals while descriptors
+remain outstanding; high occupancy or receive-side polling requests can
+request immediate service.
+
+## Whole-device HIF service
+
+`kernel/adapter/service.rs` allocates per-pipe locks and scratch batches,
+then registers all IRQs masked before transferring initialized owners.
+The HIF facade enables the IRQ path, replenishes RX and confirms the
+native device handoff. Completion and replenishment operate in batches
+of at most 32 entries. Mapping, unmapping and protocol callbacks run
+outside ring locks. Partial publication retains the committed prefix;
+allocation pressure reports actual refill debt to the retry worker.
+Shutdown closes admission, masks, joins and then drains each pipe only
+with a matching group DMA fence. Retired coherent allocations remain
+owned until the group resource-release phase.
+
+The platform must supply the actual IRQ-domain inventory, hardware DMA
+stop/reset fence, protocol handler, firmware transport, and external
+NAPI and QRTR callback retirement. These modules remain subject to target
+Kbuild qualification; host CI qualifies only the native state machines.
