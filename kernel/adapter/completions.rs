@@ -361,6 +361,7 @@ impl<T> TxRing<T> {
     /// TX completion processing is independent of the RX/NAPI packet budget.
     pub fn poll(
         &mut self,
+        limit: u32,
         owners: &mut packets::Tx<T>,
         sink: &mut impl TxSink<T>,
     ) -> Result<Report> {
@@ -373,9 +374,12 @@ impl<T> TxRing<T> {
         let mut completed = 0;
         let mut invalid = 0;
         let mut fault = None;
-        while poll.remaining() != 0 {
+        while poll.remaining() != 0 && descriptors < limit {
+            let count = usize::try_from(limit - descriptors)
+                .map_err(|_| EOVERFLOW)?
+                .min(self.records.len());
             let report = poll
-                .tx(&self.directory, self.records.as_mut_slice())
+                .tx(&self.directory, &mut self.records.as_mut_slice()[..count])
                 .map_err(|_| EIO)?;
             descriptors += report.copied;
             let copied = usize::try_from(report.copied).map_err(|_| EOVERFLOW)?;
@@ -418,7 +422,7 @@ impl<T> TxRing<T> {
             descriptors,
             packets: completed,
             invalid,
-            more: poll.remaining() != 0,
+            more: poll.remaining() != 0 || (limit != 0 && descriptors == limit),
             fault,
         })
     }

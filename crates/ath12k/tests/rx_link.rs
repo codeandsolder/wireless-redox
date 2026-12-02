@@ -447,7 +447,7 @@ struct ChainFixture {
 }
 
 fn exercise_bank_reads(
-    chain: &mut rx_link::Chain<'_>,
+    chain: &mut rx_link::Chain<impl rx_link::ChainStorage>,
     pool_a: &mut Pool<&mut [State]>,
     pool_b: &mut Pool<&mut [State]>,
     fixture: &ChainFixture,
@@ -535,7 +535,10 @@ fn verify_chain_case(
     let mut pool_a = check(Pool::new(producer, bank_a, 1, &mut state_a[..]))?;
     let mut pool_b = check(Pool::new(producer, bank_b, 1, &mut state_b[..]))?;
     let mut held = [None, None];
-    let mut chain = check(Chain::new(&mut held, arrival(group, producer, root, 5)?))?;
+    let mut chain = check(Chain::new(
+        &mut Some(held.as_mut_slice()),
+        arrival(group, producer, root, 5)?,
+    ))?;
     exercise_bank_reads(&mut chain, &mut pool_a, &mut pool_b, fixture, bad)?;
     assert_eq!(chain.packet_count(), Ok(2));
     assert_eq!(chain.disposition(), Ok(Disposition::Drop));
@@ -594,7 +597,7 @@ fn chain_cycle_and_capacity_never_release_acquired_links() -> Result<(), String>
         let mut pool = check(Pool::new(producer, bank, 1, &mut states[..]))?;
         let mut held = [None, None];
         let mut chain = check(Chain::new(
-            &mut held[..capacity],
+            &mut Some(&mut held[..capacity]),
             arrival(&group, producer, root, 5)?,
         ))?;
         assert!(!check(
@@ -1056,7 +1059,7 @@ impl Fixture<'_, '_, '_> {
         for (root, address) in self.roots.into_iter().zip(addresses) {
             let mut held = [None];
             let mut chain = check(rx_link::Chain::new(
-                &mut held,
+                &mut Some(held.as_mut_slice()),
                 fragment_arrival(
                     self.group,
                     self.producer,

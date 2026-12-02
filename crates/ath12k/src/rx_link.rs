@@ -343,6 +343,11 @@ pub struct ReturnRequest {
 }
 
 impl ReturnRequest {
+    #[must_use = "publish the link return on its originating device"]
+    pub const fn origin(&self) -> Origin {
+        self.claim.origin()
+    }
+
     #[must_use = "retry on the original device and bank"]
     pub const fn address(&self) -> BufferAddress {
         self.claim.address
@@ -729,22 +734,27 @@ pub enum Disposition {
 /// A malformed chain or failed read keeps acquired links host-owned.
 /// Do not abandon those claims and resume DMA; recover or quiesce.
 #[derive(Debug)]
-pub struct Chain<'a> {
-    held: &'a mut [Option<Held>],
+pub struct Chain<S> {
+    held: S,
+    origin: Origin,
     pending: Option<Pending>,
     count: usize,
     phase: Phase,
     packet_identity: Option<Identity>,
 }
 
-impl<'a> Chain<'a> {
+pub trait ChainStorage: AsRef<[Option<Held>]> + AsMut<[Option<Held>]> {}
+
+impl<S: AsRef<[Option<Held>]> + AsMut<[Option<Held>]>> ChainStorage for S {}
+
+impl<S: ChainStorage> Chain<S> {
     /// # Errors
     /// Requires vacant, nonempty storage and a REO error/routing reason.
     /// On error the caller still owns the original unclaimed arrival.
-    pub fn new(
-        held: &'a mut [Option<Held>],
-        arrival: Arrival,
-    ) -> Result<Self, (ChainError, Arrival)> {
+    pub fn new(storage: &mut Option<S>, arrival: Arrival) -> Result<Self, (ChainError, Arrival)> {
+        let Some(held) = storage.as_ref().map(AsRef::as_ref) else {
+            return Err((ChainError::EmptyStorage, arrival));
+        };
         if held.is_empty() {
             return Err((ChainError::EmptyStorage, arrival));
         }
@@ -757,13 +767,75 @@ impl<'a> Chain<'a> {
         ) {
             return Err((ChainError::InvalidReason, arrival));
         }
+        let Some(held) = storage.take() else {
+            return Err((ChainError::EmptyStorage, arrival));
+        };
         Ok(Self {
             held,
+            origin: arrival.origin(),
             pending: Some(Pending::Arrival(arrival)),
             count: 0,
             phase: Phase::Reading,
             packet_identity: None,
         })
+    }
+
+    #[must_use = "select the origin bank and RX pool"]
+    pub const fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    #[must_use = "bound traversal and retained link returns"]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    #[must_use = "distinguish a not-yet-read chain"]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[must_use = "grow scratch before claiming another link"]
+    pub fn capacity(&self) -> usize {
+        self.held.as_ref().len()
+    }
+
+    /// Replace scratch in process context without losing any claimed link.
+    ///
+    /// # Errors
+    /// Requires vacant replacement storage large enough for every held
+    /// descriptor. On failure neither storage owner is changed.
+    pub fn replace_storage(&mut self, replacement: &mut Option<S>) -> Result<(), ChainError> {
+        let next = replacement.as_mut().ok_or(ChainError::EmptyStorage)?;
+        if next.as_ref().len() < self.count {
+            return Err(ChainError::StorageFull);
+        }
+        if next.as_ref().iter().any(Option::is_some) {
+            return Err(ChainError::OccupiedStorage);
+        }
+        let mut next = replacement.take().ok_or(ChainError::EmptyStorage)?;
+        for (old, new) in self.held.as_mut().iter_mut().zip(next.as_mut()) {
+            *new = old.take();
+        }
+        *replacement = Some(core::mem::replace(&mut self.held, next));
+        Ok(())
+    }
+
+    /// Reuse storage only after all link claims were transferred.
+    ///
+    /// # Errors
+    /// Rejects live claims, incomplete traversal or occupied output.
+    pub fn recycle(input: &mut Option<Self>, output: &mut Option<S>) -> Result<(), ChainError> {
+        if output.is_some() {
+            return Err(ChainError::OccupiedStorage);
+        }
+        let chain = input.as_ref().ok_or(ChainError::NotReady)?;
+        if chain.phase != Phase::Drained || chain.held.as_ref().iter().any(Option::is_some) {
+            return Err(ChainError::NotReady);
+        }
+        let chain = input.take().ok_or(ChainError::NotReady)?;
+        *output = Some(chain.held);
+        Ok(())
     }
 
     /// # Errors
@@ -794,6 +866,7 @@ impl<'a> Chain<'a> {
         }
         let slot = self
             .held
+            .as_mut()
             .get_mut(self.count)
             .ok_or(StepError::Chain(ChainError::StorageFull))?;
         let pending = self
@@ -842,7 +915,7 @@ impl<'a> Chain<'a> {
     }
 
     fn links(&self) -> impl Iterator<Item = &Held> {
-        self.held[..self.count].iter().flatten()
+        self.held.as_ref()[..self.count].iter().flatten()
     }
 
     fn packets(&self) -> impl Iterator<Item = (&Claim, Entry)> {
@@ -951,7 +1024,7 @@ impl<'a> Chain<'a> {
         if self.phase != Phase::Drained || self.count != 1 {
             return Err(ChainError::NotReady);
         }
-        let held = self.held[0].as_ref().ok_or(ChainError::NotReady)?;
+        let held = self.held.as_ref()[0].as_ref().ok_or(ChainError::NotReady)?;
         let packet = held
             .descriptor
             .entries()
@@ -961,7 +1034,7 @@ impl<'a> Chain<'a> {
             return Err(ChainError::NotReady);
         }
         let identity = self.packet_identity.ok_or(ChainError::NotReady)?;
-        let held = self.held[0].take().ok_or(ChainError::NotReady)?;
+        let held = self.held.as_mut()[0].take().ok_or(ChainError::NotReady)?;
         Ok(FragmentLink {
             claim: held.claim,
             extension: packet.extension,
@@ -981,6 +1054,7 @@ impl<'a> Chain<'a> {
         }
         let held = self
             .held
+            .as_mut()
             .get_mut(index)
             .and_then(Option::take)
             .ok_or(ChainError::NotReady)?;
