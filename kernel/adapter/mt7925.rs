@@ -382,7 +382,7 @@ pub(crate) fn rx_buffer(
     streaming::Rx::prepare_mt7925(device, bytes)
 }
 
-fn monotonic_ms() -> u64 {
+pub(super) fn monotonic_ms() -> u64 {
     // ClockSource promises a value from zero to KTIME_MAX.
     (Monotonic::ktime_get() / kernel::time::NSEC_PER_MSEC) as u64
 }
@@ -436,6 +436,7 @@ impl rx::Storage for FragmentSlots {
 pub(crate) trait ReceiveSink {
     fn frame(
         &mut self,
+        epoch: Epoch,
         kind: RingKind,
         packet: rx::PacketKind,
         frame: &mut rx::Frame<'_, streaming::CpuPacket>,
@@ -552,8 +553,13 @@ impl ReceiveQueue {
                     if let Some(packet) =
                         rx::classify_fragments(frame.fragments().map(|f| f.owner.bytes()))
                     {
-                        sink.frame(self.ring.kind(), packet, &mut frame)
-                            .map_err(ReceiveError::Sink)?;
+                        sink.frame(
+                            self.ring.backend().epoch,
+                            self.ring.kind(),
+                            packet,
+                            &mut frame,
+                        )
+                        .map_err(ReceiveError::Sink)?;
                         report.frames += 1;
                     } else {
                         report.discarded += 1;

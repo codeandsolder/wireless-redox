@@ -11,6 +11,7 @@ pub mod descriptor;
 pub mod dma;
 pub mod dma_link;
 pub mod firmware;
+pub mod inbox;
 pub mod mcu;
 pub mod mmio;
 pub mod pci;
