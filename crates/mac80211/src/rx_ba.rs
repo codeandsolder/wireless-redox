@@ -36,9 +36,13 @@ use crate::reorder::{
 /// applies to multi-link peers; those peers require immediate Block Ack.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AggregationMode {
+    /// HT or S1G aggregation, up to 64 sequence slots.
     HtOrS1g,
+    /// HE aggregation, up to 256 sequence slots.
     He,
+    /// EHT aggregation, up to 1024 sequence slots.
     Eht,
+    /// Multi-link aggregation with immediate Block Ack policy.
     MultiLink,
 }
 
@@ -65,30 +69,45 @@ impl AggregationMode {
 pub struct Capabilities {
     /// None means this peer cannot establish an aggregation agreement.
     pub mode: Option<AggregationMode>,
+    /// Effective receiver window bound after local and peer capability intersection.
     pub max_window: NonZeroU16,
     /// False while suspending, removing a peer, or otherwise blocking BA.
     pub admit: bool,
+    /// Whether the receiver supports delayed Block Ack policy.
     pub delayed_policy: bool,
+    /// Negotiated encoding of the Block Ack action exchange.
     pub encoding: Encoding,
+    /// Whether the receiver accepts aggregated MSDUs within the agreement.
     pub receive_amsdu: bool,
 }
 
 /// Rejection reason, including the status to put on the air.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reject {
+    /// Requested traffic identifier is unsupported for aggregation.
     UnsupportedTid,
+    /// Request does not belong to the selected receive traffic domain.
     WrongTrafficDomain,
+    /// Peer has no mutually supported aggregation mode.
     UnsupportedMode,
+    /// Current peer or interface state prevents new receive agreements.
     AdmissionBlocked,
+    /// Receiver requires NDP Block Ack but the request uses another encoding.
     NdpRequired,
+    /// Request and supported Block Ack action encodings do not match.
     UnsupportedEncoding,
+    /// Requested acknowledgement policy is unsupported.
     InvalidPolicy,
+    /// Window encoding or requested size is invalid.
     InvalidWindow,
+    /// Malformed Block Ack extension element.
     MalformedExtension(Error),
+    /// Repeated dialog token specifies a different inactivity timeout.
     TimeoutChanged,
 }
 
 impl Reject {
+    /// IEEE status code for the rejection response.
     #[must_use = "send the protocol status instead of exposing an internal reason code"]
     pub const fn status(self) -> u16 {
         match self {
@@ -114,31 +133,37 @@ pub struct Agreement {
 }
 
 impl Agreement {
+    /// Traffic identifier of this receive agreement.
     #[must_use = "the traffic domain identifies the peer's receive agreement"]
     pub const fn tid(self) -> Tid {
         self.response.tid()
     }
 
+    /// Negotiated nonzero sequence-window width.
     #[must_use = "the negotiated window controls storage allocation"]
     pub const fn window(self) -> NonZeroU16 {
         self.window
     }
 
+    /// Starting sequence advertised by the originator.
     #[must_use = "the starting sequence initializes the receive window"]
     pub const fn start(self) -> Sequence {
         self.start
     }
 
+    /// Immediate or delayed acknowledgement policy of the agreement.
     #[must_use = "the negotiated policy controls acknowledgement handling"]
     pub const fn policy(self) -> Policy {
         self.response.policy()
     }
 
+    /// Both originator request and receiver capabilities permit A-MSDUs.
     #[must_use = "both sides must permit aggregation of MSDUs"]
     pub const fn amsdu(self) -> bool {
         self.amsdu
     }
 
+    /// Negotiated inactivity duration in 1024-microsecond time units.
     #[must_use = "the negotiated inactivity timeout is measured in time units"]
     pub const fn timeout_tu(self) -> u16 {
         self.timeout_tu
@@ -179,8 +204,11 @@ impl Agreement {
 /// A negotiation does not mutate live receive state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Decision {
+    /// Prepare and publish a new receive agreement.
     Install(Agreement),
+    /// Retire the existing agreement and install the new one.
     Replace(Agreement),
+    /// Resend the existing agreement without changing its live state.
     Repeat(Agreement),
 }
 
@@ -277,7 +305,9 @@ pub fn negotiate(
 /// Invalid software session storage or clock configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionError {
+    /// Storage length does not equal the negotiated receive window.
     WrongStorageWidth,
+    /// Receive-window initialization rejected storage or timeout.
     Reorder(ConfigurationError),
 }
 
@@ -323,11 +353,13 @@ impl<P, S: DerefMut<Target = [Slot<P>]>> SoftwareSession<P, S> {
         })
     }
 
+    /// Immutable agreement backing this installed session.
     #[must_use = "the installed agreement is the source of retransmitted responses"]
     pub const fn agreement(&self) -> Agreement {
         self.agreement
     }
 
+    /// Absolute wrapping inactivity deadline, or none when disabled.
     #[must_use = "schedule or cancel the inactivity timer"]
     pub fn inactivity_deadline(&self) -> Option<u64> {
         self.inactivity
@@ -343,6 +375,7 @@ impl<P, S: DerefMut<Target = [Slot<P>]>> SoftwareSession<P, S> {
             .is_some_and(|interval| age >= interval.get() && age < 1_u64 << 63)
     }
 
+    /// Earliest buffered-gap expiration independent of inactivity.
     #[must_use = "schedule or cancel the separate gap reorder timer"]
     pub fn reorder_deadline(&self) -> Option<u64> {
         self.reorder.deadline()

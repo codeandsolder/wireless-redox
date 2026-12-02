@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Shared Linux storage and IRQ-safe serialization for one physical MLO group.
+//!
+//! Allocate only in process context. Every radio controller receives a clone
+//! of the same handle. Keep the handle across firmware recovery; dropping and
+//! recreating it would reset station and link incarnation numbering.
+
+use super::irq::IrqSave;
+use core::num::NonZeroU16;
+use kernel::{
+    prelude::*,
+    sync::{Arc, lock::Lock},
+};
+use wireless_ath12k::{
+    peer::{self, Capacity, Inventory, LinkSlot, MAX_DEVICES, Member, Registry, StationSlot},
+    platform_lifecycle::Quiesced,
+};
+
+struct Slots<T>(KVVec<T>);
+
+impl<T: Default> Slots<T> {
+    fn new(count: usize) -> Result<Self> {
+        let mut slots = KVVec::with_capacity(count, GFP_KERNEL)?;
+        for _ in 0..count {
+            slots.push(T::default(), GFP_KERNEL)?;
+        }
+        Ok(Self(slots))
+    }
+}
+impl<T> AsRef<[T]> for Slots<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.0
+    }
+}
+impl<T> AsMut<[T]> for Slots<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        &mut self.0
+    }
+}
+
+type Storage = peer::Storage<Slots<StationSlot>, Slots<LinkSlot>, Slots<Option<NonZeroU16>>>;
+type Authority = peer::Group<Slots<StationSlot>, Slots<LinkSlot>, Slots<Option<NonZeroU16>>>;
+
+fn allocate(capacity: Capacity) -> Result<Storage> {
+    Ok(Storage::new(
+        Slots::new(capacity.peers)?,
+        Slots::new(capacity.peers)?,
+        Slots::new(capacity.lookup_entries())?,
+    ))
+}
+
+#[pin_data]
+struct Shared {
+    #[pin]
+    storage: Lock<Authority, IrqSave>,
+}
+
+/// The sole group registry authority. Clones share both storage and lock.
+#[derive(Clone)]
+pub struct Group {
+    shared: Arc<Shared>,
+}
+
+impl Group {
+    /// Bind the physical inventory before creating the radio controllers.
+    pub fn new(inventory: Inventory) -> Result<Self> {
+        let shared = Arc::pin_init(
+            pin_init!(Shared {
+                storage <- Lock::new(Authority::new(inventory), kernel::c_str!("wireless-redox-group-peers"), kernel::static_lock_class!()),
+            }),
+            GFP_KERNEL,
+        )?;
+        Ok(Self { shared })
+    }
+
+    /// Reject a controller that does not belong to the current group epoch.
+    pub fn contains(&self, boot: wireless_ath12k::transport::BootIdentity) -> bool {
+        self.shared.storage.lock().contains(boot)
+    }
+
+    /// Install peer storage after every radio acknowledges WMI INIT. Allocate
+    /// before locking and drop any replaced empty storage after unlocking.
+    pub fn install(&self, members: &[Option<Member>; MAX_DEVICES]) -> Result {
+        let capacity = self
+            .shared
+            .storage
+            .lock()
+            .allocation_required(members)
+            .map_err(|_| EINVAL)?;
+        let mut replacement = capacity.map(allocate).transpose()?;
+        let result = self
+            .shared
+            .storage
+            .lock()
+            .install(members, &mut replacement)
+            .map_err(|_| EINVAL);
+        drop(replacement);
+        result
+    }
+
+    /// Borrow the active registry under the group IRQ-save lock. No sleep,
+    /// allocation, protocol callback or nested group acquisition is allowed.
+    /// This is the outermost lock before HTC ingress and CE publication.
+    pub fn with_peers<R>(&self, f: impl FnOnce(Option<&mut Registry<'_>>) -> R) -> R {
+        let mut storage = self.shared.storage.lock();
+        let mut view = storage.registry();
+        f(view.as_mut())
+    }
+
+    /// After closing admission, joining callbacks and draining station/key
+    /// owners, retire the exact group epoch without discarding generations.
+    pub fn retire(&self, proof: &Quiesced) -> core::result::Result<(), peer::Error> {
+        self.shared.storage.lock().retire(proof)
+    }
+
+    /// Begin the new boot before creating replacement controllers.
+    pub fn begin_restart(&self, inventory: &Inventory) -> core::result::Result<(), peer::Error> {
+        self.shared.storage.lock().begin_restart(inventory)
+    }
+}

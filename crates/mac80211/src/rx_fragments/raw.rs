@@ -21,20 +21,29 @@ const MIC: usize = 8;
 /// admitting any protected frame. No software decryption is implied.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cipher {
+    /// No IV or crypto trailer, with a retained FCS.
     Open,
+    /// TKIP with individual authentication and per-MPDU ICV.
     Tkip,
+    /// TKIP with an additional deferred whole-MSDU Michael MIC.
     TkipMichael,
+    /// CCMP with a 128-bit key and eight-byte authentication tag.
     Ccmp128,
+    /// CCMP with a 256-bit key and sixteen-byte authentication tag.
     Ccmp256,
+    /// GCMP with a 128-bit key and sixteen-byte authentication tag.
     Gcmp128,
+    /// GCMP with a 256-bit key and sixteen-byte authentication tag.
     Gcmp256,
 }
 
 impl Cipher {
+    /// Retained on-wire IV length in bytes.
     #[must_use = "bound the retained raw crypto header"]
     pub const fn iv(self) -> usize {
         if matches!(self, Self::Open) { 0 } else { 8 }
     }
+    /// Retained per-MPDU trailer length including the FCS.
     #[must_use = "bound the raw per-MPDU trailer including FCS"]
     pub const fn trailer(self) -> usize {
         match self {
@@ -50,7 +59,9 @@ impl Cipher {
 /// The Michael RX key is supplied separately during final verification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Key {
+    /// Current authenticated key incarnation, not a reusable key index.
     pub generation: NonZeroU64,
+    /// On-wire two-bit data key index.
     pub index: u8,
 }
 
@@ -60,24 +71,39 @@ pub(super) struct Layout {
     key_index: u8,
 }
 
+/// Receive context qualified by the current peer and security owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Context {
+    /// Peer incarnation and link used for fragment identity.
     pub domain: Domain,
+    /// Raw cipher framing proven by the receive adapter.
     pub cipher: Cipher,
+    /// Current key, absent only for unprotected frames.
     pub key: Option<Key>,
 }
 
+/// Raw fragment admission or final materialization failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Normalized fragment metadata failed shared reassembly admission.
     Admission(AdmissionError),
+    /// Invalid 802.11 header or frame class for this cipher.
     Header,
+    /// Raw IV, payload or trailer extends outside the packet.
     Truncated,
+    /// Cipher, current key or on-wire key index does not match.
     Key,
+    /// Sequence is not yet fully reassembled.
     NotComplete,
+    /// A retained frame no longer matches its admitted metadata.
     ChangedFragment,
+    /// Deferred Michael verification requires the current receive MIC key.
     MissingMichaelKey,
+    /// Whole-MSDU Michael authentication failed.
     MichaelMismatch,
+    /// Destination cannot hold the materialized frame.
     OutputTooSmall,
+    /// Computed payload or frame geometry is inconsistent or overflows.
     Length,
 }
 
@@ -163,7 +189,9 @@ impl Context {
 /// reinjection using the retained first-fragment link descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Materialized {
+    /// Full materialized raw frame length including retained overhead.
     pub frame_bytes: usize,
+    /// Normalized payload length after removing any verified Michael MIC.
     pub payload_bytes: usize,
 }
 

@@ -15,29 +15,49 @@ use crate::{
 };
 use core::num::NonZeroU64;
 
+/// Committed firmware virtual device lifecycle phase.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
+    /// Host identity reserved without a published creation.
     Vacant,
+    /// Firmware virtual device created, but not started.
     Created,
+    /// Firmware virtual device started, but not up.
     Started,
+    /// Firmware virtual device started and up.
     Up,
+    /// Firmware virtual device stopped while its up state remains set.
     StoppedUp,
+    /// Firmware deletion acknowledged.
     Deleted,
+    /// Firmware reported failure or an outstanding command timed out.
     Faulted,
 }
 
+/// Virtual device ownership, command, or response failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Command or event targets another interface incarnation.
     WrongTarget,
+    /// No free virtual device slot exists.
     Full,
+    /// Requested virtual device capacity is incompatible with the inventory.
     InvalidCapacity,
+    /// Command is incompatible with the committed lifecycle phase.
     WrongPhase,
+    /// A transition is already outstanding.
     Busy,
+    /// Monotonic interface or operation sequence space is exhausted.
     Exhausted,
+    /// Ticket does not identify the outstanding transition.
     WrongTicket,
+    /// The required command has not yet been published.
     NotPublished,
+    /// Command publication has already been committed.
     AlreadyPublished,
+    /// Firmware event does not match the expected response.
     WrongEvent,
+    /// Firmware command encoding or event decoding failed.
     Wire(wmi_vdev::Error),
 }
 
@@ -47,13 +67,20 @@ impl From<wmi_vdev::Error> for Error {
     }
 }
 
+/// Typed command for one virtual interface incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command<'a> {
+    /// Create the reserved firmware virtual device.
     Create(Create),
+    /// Start or restart the virtual device on a channel.
     Start(Start<'a>),
+    /// Bring a started virtual device up.
     Up(Up),
+    /// Bring the virtual device down without deleting it.
     Down(VifTarget),
+    /// Stop the virtual device.
     Stop(VifTarget),
+    /// Delete the created virtual device.
     Delete(VifTarget),
 }
 
@@ -122,6 +149,7 @@ impl Command<'_> {
     }
 }
 
+/// Exact operation identity for one virtual interface incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket {
     target: VifTarget,
@@ -129,15 +157,19 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    /// Interface incarnation associated with the operation.
     #[must_use = "route completion and cancellation to the original VIF incarnation"]
     pub const fn target(self) -> VifTarget {
         self.target
     }
 }
 
+/// Encoded command extent and its pending lifecycle ticket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Prepared {
+    /// Ticket to transfer to the publication owner.
     pub ticket: Ticket,
+    /// Number of encoded command bytes.
     pub bytes: usize,
 }
 
@@ -148,11 +180,16 @@ struct Pending {
     published: bool,
 }
 
+/// Terminal firmware response for a published transition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Completion {
+    /// Firmware accepted a start or restart.
     Started(Started),
+    /// Firmware rejected a start or restart.
     StartFailed(Started),
+    /// Firmware acknowledged stopping the device.
     Stopped,
+    /// Firmware acknowledged deleting the device.
     Deleted,
 }
 
@@ -167,6 +204,7 @@ pub struct Lane {
 }
 
 impl Lane {
+    /// Construct a vacant lane for a newly reserved incarnation.
     #[must_use = "retain the owner through firmware deletion and ingress drain"]
     pub const fn new(target: VifTarget) -> Self {
         Self {
@@ -177,16 +215,19 @@ impl Lane {
         }
     }
 
+    /// Original interface incarnation owned by this lane.
     #[must_use = "route commands and dependent owners to this incarnation"]
     pub const fn target(&self) -> VifTarget {
         self.target
     }
 
+    /// Current committed firmware phase.
     #[must_use = "inspect the committed phase"]
     pub const fn phase(&self) -> Phase {
         self.phase
     }
 
+    /// Whether a command is reserved or awaiting its response.
     #[must_use = "do not admit dependent operations while a transition is pending"]
     pub const fn busy(&self) -> bool {
         self.pending.is_some()
@@ -344,14 +385,18 @@ impl Lane {
 /// Exact completion identity captured before the transition consumes it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {
+    /// Identity of the completed operation.
     pub ticket: Ticket,
+    /// Terminal firmware response.
     pub completion: Completion,
 }
 
 /// The committed firmware phase and pending transition are independent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct State {
+    /// Committed firmware lifecycle phase.
     pub phase: Phase,
+    /// Whether a transition is still outstanding.
     pub busy: bool,
 }
 

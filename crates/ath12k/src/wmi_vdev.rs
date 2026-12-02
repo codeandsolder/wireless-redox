@@ -48,15 +48,24 @@ pub(crate) const fn is_event(id: MessageId) -> bool {
     )
 }
 
+/// Virtual device command encoding or firmware event decoding failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// A required MAC address is not a valid unicast address.
     InvalidAddress,
+    /// A command field or variable-length record is invalid.
     InvalidRequest,
+    /// Output cannot hold the complete encoded command.
     ShortOutput,
+    /// Message identifier is not a supported virtual device event.
     WrongMessage,
+    /// Required firmware event record is absent.
     MissingEvent,
+    /// Required firmware event record occurs more than once.
     DuplicateEvent,
+    /// Firmware event record is malformed or too short.
     InvalidEvent,
+    /// Common WMI wire validation failed.
     Wire(wmi::Error),
 }
 
@@ -66,49 +75,78 @@ impl From<wmi::Error> for Error {
     }
 }
 
+/// Firmware virtual device type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Kind {
+    /// Access point.
     Ap = 1,
+    /// Infrastructure station.
     Station = 2,
+    /// Independent basic service set.
     Ibss = 3,
+    /// Monitor interface.
     Monitor = 4,
 }
 
+/// Firmware virtual device subtype.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Subtype {
+    /// No special subtype.
     None,
+    /// Peer-to-peer discovery device.
     P2pDevice,
+    /// Peer-to-peer client.
     P2pClient,
+    /// Peer-to-peer group owner.
     P2pGo,
+    /// Proxy station.
     ProxyStation,
+    /// Non-standard mesh interface.
     MeshNon11s,
+    /// IEEE 802.11s mesh interface.
     Mesh11s,
 }
 
+/// Spatial stream counts for one supported band.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Streams {
+    /// Number of transmit spatial streams.
     pub tx: u8,
+    /// Number of receive spatial streams.
     pub rx: u8,
 }
 
+/// Multiple-BSSID configuration for a virtual interface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Mbssid {
+    /// Firmware multiple-BSSID configuration flags.
     pub flags: u32,
+    /// Identifier of the transmitting virtual device.
     pub transmitting_vdev: u32,
 }
 
+/// Virtual device creation command parameters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Create {
+    /// Host interface incarnation and firmware destination.
     pub target: VifTarget,
+    /// Firmware interface type.
     pub kind: Kind,
+    /// Firmware interface subtype.
     pub subtype: Subtype,
+    /// Interface MAC address.
     pub address: [u8; 6],
+    /// Spatial stream counts for the 2.4 GHz band.
     pub streams_2g: Streams,
+    /// Spatial stream counts for the 5 GHz band.
     pub streams_5g: Streams,
+    /// Multiple-BSSID configuration.
     pub mbssid: Mbssid,
+    /// Optional firmware statistics identifier, below 48.
     pub stats_id: Option<u8>,
+    /// Optional local multi-link device MAC address.
     pub mld: Option<[u8; 6]>,
 }
 
@@ -188,13 +226,19 @@ impl Create {
 /// `center_mhz` is the complete channel center, not the primary segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Channel {
+    /// Primary channel frequency in MHz.
     pub primary_mhz: u32,
+    /// Center frequency of the complete channel in MHz.
     pub center_mhz: u32,
+    /// Firmware physical channel mode.
     pub mode: u8,
     /// WMI channel-information flags, excluding the low six mode bits.
     pub flags: u32,
+    /// Maximum channel transmit power, in the firmware field units.
     pub max_power: u8,
+    /// Regulatory maximum transmit power, in the firmware field units.
     pub max_reg_power: u8,
+    /// Maximum antenna gain, in the firmware field units.
     pub max_antenna_gain: u8,
 }
 
@@ -243,18 +287,27 @@ impl Channel {
     }
 }
 
+/// Partner interface record for multi-link virtual device setup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Partner {
+    /// Firmware-local partner virtual device identifier.
     pub vdev: u32,
+    /// Hardware link identifier qualifying the partner device.
     pub hardware_link: u32,
+    /// Partner link MAC address.
     pub address: [u8; 6],
 }
 
+/// Multi-link virtual device startup parameters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MultiLink<'a> {
+    /// Whether this is the association link.
     pub association_link: bool,
+    /// Whether this link carries multicast traffic.
     pub multicast_link: bool,
+    /// Whether this startup adds a link to an existing group.
     pub link_add: bool,
+    /// Partner interface records encoded with this command.
     pub partners: &'a [Partner],
 }
 
@@ -308,30 +361,50 @@ impl MultiLink<'_> {
     }
 }
 
+/// Initial or restart variant of the channel configuration command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StartKind<'a> {
+    /// Initial startup, with network and optional multi-link configuration.
     Initial {
+        /// Network identifier, at most 32 bytes.
         ssid: &'a [u8],
+        /// Whether the network identifier is hidden.
         hidden: bool,
+        /// Whether protected management frames are enabled.
         pmf: bool,
+        /// Optional multi-link startup configuration.
         multi_link: Option<MultiLink<'a>>,
     },
+    /// Restart using existing network configuration.
     Restart,
 }
 
+/// Virtual device channel startup or restart parameters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Start<'a> {
+    /// Interface incarnation and firmware destination.
     pub target: VifTarget,
+    /// Startup variant and its additional parameters.
     pub kind: StartKind<'a>,
+    /// Physical channel configuration.
     pub channel: Channel,
+    /// Beacon interval in time units.
     pub beacon_interval: u32,
+    /// Delivery traffic indication message period in beacon intervals.
     pub dtim_period: u32,
+    /// Firmware beacon transmission rate.
     pub beacon_tx_rate: u32,
+    /// Spatial stream counts for the operating channel.
     pub streams: Streams,
+    /// Firmware HE operation field.
     pub he_ops: u32,
+    /// Channel availability check duration in milliseconds.
     pub cac_duration_ms: u32,
+    /// Firmware regulatory domain identifier.
     pub regdomain: u32,
+    /// Multiple-BSSID configuration.
     pub mbssid: Mbssid,
+    /// Channel puncturing bitmap in firmware representation.
     pub punct_bitmap: u32,
 }
 
@@ -404,18 +477,27 @@ impl Start<'_> {
     }
 }
 
+/// Nontransmitting BSSID profile information.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NonTransmitting {
+    /// MAC address of the transmitting BSSID.
     pub transmitting_bssid: [u8; 6],
+    /// Profile index of the nontransmitting BSSID.
     pub profile_index: u32,
+    /// Firmware profile count field.
     pub profile_count: u32,
 }
 
+/// Parameters for bringing a virtual device up.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Up {
+    /// Interface incarnation and firmware destination.
     pub target: VifTarget,
+    /// Association identifier.
     pub aid: u32,
+    /// Basic service set identifier.
     pub bssid: [u8; 6],
+    /// Optional nontransmitting BSSID profile.
     pub non_transmitting: Option<NonTransmitting>,
 }
 
@@ -453,14 +535,19 @@ impl Up {
     }
 }
 
+/// Fixed-size virtual device lifecycle commands.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Simple {
+    /// Bring the interface down.
     Down,
+    /// Stop the interface.
     Stop,
+    /// Delete the interface.
     Delete,
 }
 
 impl Simple {
+    /// Encode the message identifier and virtual device record.
     #[must_use = "publish to the original VIF radio"]
     pub fn encode(self, target: VifTarget) -> [u8; 12] {
         let (message, tag) = match self {
@@ -474,25 +561,39 @@ impl Simple {
     }
 }
 
+/// Decoded firmware start or restart response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Started {
+    /// Firmware virtual device identifier.
     pub vdev: u32,
+    /// Requestor identifier reported by firmware.
     pub requestor: u32,
+    /// Whether the response acknowledges a restart.
     pub restart: bool,
+    /// Firmware completion status.
     pub status: u32,
+    /// Firmware-selected chain mask.
     pub chain_mask: u32,
+    /// Spatial multiplexing power-save mode.
     pub smps_mode: u32,
     /// Firmware identifies this as MAC ID or pdev ID depending on target.
     pub mac_or_pdev: u32,
+    /// Number of transmit spatial streams selected by firmware.
     pub tx_streams: u32,
+    /// Number of receive spatial streams selected by firmware.
     pub rx_streams: u32,
+    /// Maximum allowed transmit power reported by firmware.
     pub max_allowed_tx_power: u32,
 }
 
+/// Supported firmware virtual device lifecycle events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
+    /// Start or restart response with firmware status.
     Started(Started),
+    /// Stop acknowledgement carrying the virtual device identifier.
     Stopped(u32),
+    /// Deletion acknowledgement carrying the virtual device identifier.
     Deleted(u32),
 }
 

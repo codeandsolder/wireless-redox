@@ -87,10 +87,27 @@ an uncertain owner fenced until physical-producer shutdown. Peer and VDEV public
 serialized with the group registry across descriptor staging and the CE
 doorbell. Peer commands reserve both group operation and device-local HTC
 credits; cancellation releases both, while a failed descriptor batch retains
-both. The same group registry resolves typed HTT and WMI peer receipts;
-association notices are not yet association-operation acknowledgements.
+both. The same group registry resolves typed HTT and WMI peer receipts. Association
+commands encode the full legacy/HT/VHT/HE/EHT and MLO parameter sequence;
+the group verifies IEEE, firmware-logical and physical link identities before
+publication. Association confirmation belongs to the exact published ticket,
+not a radio-wide completion. A firmware-allocated MLD waits for both WMI
+confirmation and the group HTT MLD map, in either order. Published association
+updates retain partner VIF/peer dependencies until completion or group shutdown;
+rate changes do not withdraw a previously active receive path.
 VDEV deletion and reuse require the group to have no dependent links; deletion
 rechecks this dependency at publication. The kernel HTC adapter acquires the
 group registry before the device ingress and CE pipe locks, maps DMA outside
-these locks and dispatches callbacks after release. Platform registration must
-supply the concrete group storage and ordered ingress/drain coordination.
+these locks and dispatches callbacks after release. The Linux group adapter owns a single IRQ-save lock and allocation-backed
+registry shared by all HTC controllers. Create the authority from the fixed
+physical boot inventory before starting firmware. Install its storage only
+after every member provides an acknowledged WMI resource plan. The link slot
+budget is the smaller of the requested and reported peer capacities, while
+the per-device lookup table spans the programmed 2,048-entry QREF namespace.
+The MLD lookup is group-wide. Allocate or replace buffers in process context,
+outside the group lock. An epoch retires only after every physical producer
+is fenced and every station/link owner and mapping has drained. Recovery
+requires a strictly newer boot for each of the same physical members and
+preserves the monotonic station/link generations even across memory profile
+changes. Platform registration still has to coordinate those lifecycle calls,
+including shutdown and data-path owner drainage.

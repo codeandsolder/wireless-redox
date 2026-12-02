@@ -27,6 +27,7 @@ use wireless_ieee80211::sequence::Sequence;
 /// Implementations should join existing owners (e.g. intrusive packet chains)
 /// without copying their payloads. The appended owner must be consumed once.
 pub trait PacketChain {
+    /// Consume and append a hardware-split part to this packet owner.
     fn append(&mut self, tail: Self);
 }
 
@@ -34,7 +35,9 @@ pub trait PacketChain {
 /// received after firmware starts an offloaded BA session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Start {
+    /// Begin at the sequence from the negotiated Block Ack agreement.
     Negotiated(Sequence),
+    /// Learn the initial sequence from the first received MPDU.
     FirstFrame,
 }
 
@@ -48,7 +51,9 @@ enum Phase {
 /// A received hardware MPDU or one part of a hardware-split A-MSDU.
 #[derive(Debug)]
 pub struct Received<P> {
+    /// MPDU sequence number in its twelve-bit serial domain.
     pub sequence: Sequence,
+    /// Exclusive packet or partial A-MSDU owner.
     pub packet: P,
     /// Another part with the same sequence number is expected.
     pub more: bool,
@@ -57,32 +62,48 @@ pub struct Received<P> {
 /// Release path: immediate, or through the software reorder window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Delivery {
+    /// Packet was delivered directly without a buffered gap.
     Immediate,
+    /// Packet was released from the reorder window.
     Deferred,
 }
 
 /// Why the MAC retired a packet without delivering it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Discard {
+    /// Sequence precedes the current receive head.
     OldSequence,
+    /// Sequence lies exactly half the serial range from the head.
     AmbiguousSequence,
+    /// Another complete MPDU already occupies this sequence.
     Duplicate,
+    /// Sequence was explicitly filtered by the receive owner.
     FilteredSequence,
+    /// An incomplete hardware-split MPDU was retired.
     Incomplete,
+    /// Session ended before the packet could be delivered.
     Teardown,
 }
 
 /// Ownership transfer out of a receive reorder window.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Event<P> {
+    /// Transfer a completed packet to the delivery path.
     Deliver {
+        /// Sequence of the released MPDU.
         sequence: Sequence,
+        /// Exclusive packet owner transferred to the caller.
         packet: P,
+        /// Whether the packet bypassed or exited the reorder window.
         path: Delivery,
     },
+    /// Transfer a discarded owner for reclamation.
     Discard {
+        /// Sequence of the discarded MPDU.
         sequence: Sequence,
+        /// Exclusive packet owner to reclaim rather than deliver.
         packet: P,
+        /// Reason this packet cannot enter the delivery path.
         reason: Discard,
     },
 }
@@ -102,6 +123,7 @@ enum State<P> {
 pub struct Slot<P>(State<P>);
 
 impl<P> Slot<P> {
+    /// Construct an unoccupied caller-provided receive slot.
     #[must_use = "use the empty slot to construct reorder storage"]
     pub const fn empty() -> Self {
         Self(State::Empty)
@@ -121,8 +143,11 @@ impl<P> Default for Slot<P> {
 /// Invalid reorder-window construction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigurationError {
+    /// Window width is zero or serially ambiguous.
     InvalidWidth,
+    /// Timeout cannot fit in the unambiguous wrapping clock interval.
     InvalidTimeout,
+    /// Caller supplied storage containing retained owners.
     NonemptyStorage,
 }
 
@@ -183,6 +208,7 @@ impl<P, S: DerefMut<Target = [Slot<P>]>> ReorderBuffer<P, S> {
         })
     }
 
+    /// Current sequence head, or none before the first frame is learned.
     #[must_use = "the current receive head determines sequence-window membership"]
     pub const fn head(&self) -> Option<Sequence> {
         if matches!(self.phase, Phase::Learn) {
@@ -192,6 +218,7 @@ impl<P, S: DerefMut<Target = [Slot<P>]>> ReorderBuffer<P, S> {
         }
     }
 
+    /// Negotiated number of sequence slots in the window.
     #[must_use = "the negotiated storage width bounds the reorder window"]
     pub const fn width(&self) -> u16 {
         self.width

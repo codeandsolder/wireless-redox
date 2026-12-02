@@ -19,52 +19,84 @@ use wireless_ieee80211::{
 /// Association state selected by the native VIF/peer owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Peer {
+    /// No live peer association or installed security context is known.
     Unknown,
+    /// Association policy from the current peer incarnation.
     Known {
+        /// The peer completed MAC association.
         associated: bool,
+        /// Protected management frames were negotiated.
         pmf: bool,
+        /// Unicast disconnect frames require pairwise protection.
         pairwise_required: bool,
+        /// Beacons require integrity protection, including during rekey.
         beacon_required: bool,
+        /// Association frames require encrypted association protection.
         encrypted_association: bool,
     },
 }
 
+/// Protection processing required before interpreting the management body.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Plan {
+    /// Frame may be admitted in plaintext under current policy.
     Clear,
+    /// Verify the terminal management MIC information element.
     Bip,
+    /// Authenticate and decrypt the protected management frame.
     Encrypted,
 }
 
+/// Management frame class rejected because required protection is absent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unprotected {
+    /// Unprotected deauthentication or disassociation.
     Disconnect,
+    /// Beacon lacks required integrity protection.
     Beacon,
+    /// Robust management frame lacks required protection.
     Robust,
+    /// Protected-dual action category was received in cleartext.
     ProtectedDual,
+    /// Public action has a protected-dual form required for this peer.
     PublicAction,
+    /// Group privacy action was received without encryption.
     GroupPrivacy,
+    /// Association frame lacks required encrypted association protection.
     EncryptedAssociation,
 }
 
+/// Management-frame classification, protection or authentication failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Invalid management header or frame body classification.
     Header(management::Error),
+    /// Frame class requires protection absent from this frame.
     Unprotected(Unprotected),
+    /// Robust action received before peer association.
     BeforeAssociation,
+    /// Key table does not belong to the selected peer or group scope.
     WrongScope,
+    /// No usable key for the protected frame.
     MissingKey,
+    /// Invalid cipher, IV or decrypted-frame geometry.
     InvalidCrypto,
+    /// Authentication provider rejected the frame.
     Authentication,
+    /// Key incarnation or replay validation failure.
     Key(rx_security::Error),
+    /// Broadcast integrity verification failure.
     Bip(bip::Error),
 }
 
 /// Only these PMF rejections reach the userspace MLME notification path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NoticeKind {
+    /// Reportable unprotected deauthentication frame.
     Deauthentication,
+    /// Reportable unprotected disassociation frame.
     Disassociation,
+    /// Reportable unprotected beacon frame.
     Beacon,
 }
 
@@ -103,11 +135,13 @@ impl<'a> Notice<'a> {
         Some(Self { kind, bytes })
     }
 
+    /// Notification class selected from the exact rejected frame.
     #[must_use = "select the exact nl80211 command"]
     pub const fn kind(self) -> NoticeKind {
         self.kind
     }
 
+    /// Original rejected management frame including its wire header.
     #[must_use = "report the original rejected frame including its MAC header"]
     pub const fn bytes(self) -> &'a [u8] {
         self.bytes
@@ -236,9 +270,13 @@ pub fn plan(frame: Frame<'_>, peer: Peer) -> Result<Plan, Error> {
 /// encryption trailer or MMIE. The original MAC header remains borrowed.
 #[derive(Debug)]
 pub struct Admitted<'a> {
+    /// Validated management header and address roles.
     pub header: Header,
+    /// Borrowed original header bytes, before body normalization.
     pub wire_header: &'a [u8],
+    /// Authenticated or policy-admitted management body.
     pub body: &'a [u8],
+    /// Replay-commit evidence when cryptographic protection was used.
     pub proof: Option<Proof>,
 }
 
@@ -247,13 +285,19 @@ pub struct Admitted<'a> {
 /// actual link addresses for AAD and nonce computation.
 #[derive(Clone, Copy, Debug)]
 pub struct EncryptedInput<'a> {
+    /// Original protected frame, including its extended IV and tag.
     pub frame: Frame<'a>,
+    /// Installed encryption algorithm selected by the key owner.
     pub algorithm: Algorithm,
+    /// Packet number validated against the current replay domain.
     pub number: PacketNumber,
+    /// Actual link address triplet for cryptographic nonce and AAD.
     pub link_addresses: [[u8; 6]; 3],
 }
 
+/// Trusted synchronous provider of authenticated management plaintext.
 pub trait Decrypt<K> {
+    /// Provider-specific error; no plaintext is admitted on failure.
     type Error;
     /// Return authenticated plaintext excluding the extended IV and tag.
     /// It may borrow qualified firmware plaintext or caller-owned scratch.
