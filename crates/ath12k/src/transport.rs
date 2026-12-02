@@ -133,6 +133,7 @@ pub enum Inbound<'a> {
 }
 
 /// A validated, not-yet-consumed firmware Ready event from the control CE.
+///
 /// Owns its decoded credit reports so the receive skb can be retired
 /// before the boot controller completes the HIF startup handshake.
 #[derive(Debug)]
