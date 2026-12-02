@@ -92,7 +92,7 @@ impl RxIo for Backend {
     type Error = &'static str;
     fn write_destination(&mut self, slot: Slot, descriptor: [u8; 8]) -> Result<(), Self::Error> {
         let mut dev = self.0.borrow_mut();
-        if dev.fail {
+        if dev.fail || dev.fail_at == Some(slot.index()) {
             return Err("write");
         }
         dev.events
@@ -113,7 +113,7 @@ impl StatusIo for Backend {
     }
     fn clear_length(&mut self, slot: Slot, flags: [u8; 4]) -> Result<(), Self::Error> {
         let mut dev = self.0.borrow_mut();
-        if dev.fail_clear {
+        if dev.fail_clear || dev.fail_at == Some(slot.index()) {
             return Err("clear");
         }
         dev.events.push(Event::Clear(slot.index(), flags));
@@ -733,3 +733,193 @@ fn ce5_raw_htt_bypasses_htc_framing() -> Result<(), String> {
 
 #[path = "support/quiescence.rs"]
 mod quiescence;
+
+#[test]
+fn tx_batch_reaps_bounded_snapshot_without_touching_occupied_output() -> Result<(), String> {
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    for owner in 1..=3 {
+        assert!(check(tx.stage(TX_PIPE, &mut buffer(owner, 64)?, 0))?);
+    }
+    assert_eq!(tx.in_flight(), 3);
+    assert_eq!(check(tx.publish(TX_PIPE))?, 3);
+    backend.remote(12);
+    let mut output = [None, None];
+    assert_eq!(
+        check(tx.reap(TX_PIPE, &mut output))?,
+        ce_owner::Reaped {
+            completed: 2,
+            ready: 1,
+            blocked: 0
+        }
+    );
+    assert_eq!(tx.in_flight(), 1);
+    let events = backend.0.borrow().events.len();
+    assert_eq!(
+        tx.reap(TX_PIPE, &mut output),
+        Err(ce_owner::BatchFailure {
+            completed: 0,
+            reason: ce_owner::Error::Occupied
+        })
+    );
+    assert_eq!(backend.0.borrow().events.len(), events);
+    assert_eq!(
+        check(tx.reap(TX_PIPE, &mut []))?,
+        ce_owner::Reaped {
+            completed: 0,
+            ready: 1,
+            blocked: 0
+        }
+    );
+    assert_eq!(backend.0.borrow().events.len(), events);
+    for (index, item) in output.iter_mut().enumerate() {
+        assert_eq!(
+            item.take().ok_or("missing")?.into_owner(),
+            check(u32::try_from(index + 1))?
+        );
+    }
+    assert_eq!(
+        check(tx.reap(TX_PIPE, &mut output))?,
+        ce_owner::Reaped {
+            completed: 1,
+            ready: 0,
+            blocked: 0
+        }
+    );
+    assert_eq!(output[0].take().ok_or("missing")?.into_owner(), 3);
+    assert_eq!(tx.in_flight(), 0);
+    Ok(())
+}
+
+#[test]
+fn rx_refill_and_reap_publish_only_successful_prefixes() -> Result<(), String> {
+    let dest = Backend::default();
+    let status = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut rx = rx_ring(dest.clone(), status.clone(), &mut slots)?;
+    let mut input = [buffer(1, 2048)?, buffer(2, 2048)?, buffer(3, 2048)?];
+    dest.0.borrow_mut().fail_at = Some(1);
+    assert_eq!(
+        rx.refill(PIPE, &mut input),
+        Err(ce_owner::BatchFailure {
+            completed: 1,
+            reason: IoError::Io("write")
+        })
+    );
+    assert!(input[0].is_none());
+    assert!(input[1..].iter().all(Option::is_some));
+    assert_eq!(rx.needed(), 1);
+    dest.0.borrow_mut().fail_at = None;
+    assert_eq!(
+        check(rx.refill(PIPE, &mut input[1..]))?,
+        ce_owner::Refilled {
+            posted: 1,
+            needed: 0
+        }
+    );
+    assert!(input[2].is_some());
+    dest.remote(4);
+    status.remote(8);
+    status.status(0, 100);
+    status.status(1, 200);
+    status.0.borrow_mut().fail_at = Some(1);
+    let mut output = [None, None];
+    assert_eq!(
+        rx.reap(PIPE, &mut output),
+        Err(ce_owner::BatchFailure {
+            completed: 1,
+            reason: IoError::Io("clear")
+        })
+    );
+    assert_eq!(
+        output[0]
+            .take()
+            .ok_or("missing")?
+            .into_buffer()
+            .into_owner(),
+        1
+    );
+    assert!(output[1].is_none());
+    assert_eq!(rx.needed(), 1);
+    assert!(status.0.borrow().events.contains(&Event::Tail(4)));
+    status.0.borrow_mut().fail_at = None;
+    assert_eq!(
+        check(rx.reap(PIPE, &mut output))?,
+        ce_owner::Reaped {
+            completed: 1,
+            ready: 0,
+            blocked: 0
+        }
+    );
+    assert_eq!(
+        output[0]
+            .take()
+            .ok_or("missing")?
+            .into_buffer()
+            .into_owner(),
+        2
+    );
+    assert_eq!(rx.needed(), 2);
+    assert_eq!(
+        status
+            .0
+            .borrow()
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Tail(_)))
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn rx_reap_reports_status_waiting_for_destination_without_consuming_it() -> Result<(), String> {
+    let dest = Backend::default();
+    let status = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut rx = rx_ring(dest.clone(), status.clone(), &mut slots)?;
+    let mut input = [buffer(1, 2048)?, buffer(2, 2048)?];
+    assert_eq!(check(rx.refill(PIPE, &mut input))?.posted, 2);
+    dest.remote(2);
+    status.remote(8);
+    status.status(0, 100);
+    status.status(1, 200);
+    let mut output = [None, None];
+    assert_eq!(
+        check(rx.reap(PIPE, &mut output))?,
+        ce_owner::Reaped {
+            completed: 1,
+            ready: 0,
+            blocked: 1
+        }
+    );
+    assert_eq!(
+        output[0]
+            .take()
+            .ok_or("missing")?
+            .into_buffer()
+            .into_owner(),
+        1
+    );
+    assert!(output[1].is_none());
+    dest.remote(4);
+    assert_eq!(
+        check(rx.reap(PIPE, &mut output))?,
+        ce_owner::Reaped {
+            completed: 1,
+            ready: 0,
+            blocked: 0
+        }
+    );
+    assert_eq!(
+        output[0]
+            .take()
+            .ok_or("missing")?
+            .into_buffer()
+            .into_owner(),
+        2
+    );
+    Ok(())
+}

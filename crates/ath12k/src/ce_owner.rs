@@ -133,6 +133,57 @@ impl<E> From<Error> for IoError<E> {
     }
 }
 
+/// Bounded completion work from a single acquired pointer snapshot.
+///
+/// A nonzero ready count requests another service pass; a nonzero blocked
+/// count means a receive status is visible before its destination pointer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Reaped {
+    pub completed: u32,
+    pub ready: u32,
+    pub blocked: u32,
+}
+
+/// Receive replenishment progress. Remaining debt is retried by the
+/// platform's refill scheduler, not by spinning on allocation failure.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Refilled {
+    pub posted: u32,
+    pub needed: u32,
+}
+
+/// Earlier successful operations remain committed, even if a later
+/// descriptor access fails. The caller retains every returned owner.
+#[derive(Debug, Eq, PartialEq)]
+pub struct BatchFailure<E> {
+    pub completed: u32,
+    pub reason: E,
+}
+
+impl<E> BatchFailure<E> {
+    const fn new(completed: u32, reason: E) -> Self {
+        Self { completed, reason }
+    }
+}
+
+fn collect<T, E>(
+    output: &mut [Option<T>],
+    mut complete: impl FnMut() -> Result<Option<T>, E>,
+) -> Result<u32, BatchFailure<E>> {
+    let mut count = 0;
+    for slot in output {
+        match complete() {
+            Ok(Some(owner)) => {
+                *slot = Some(owner);
+                count += 1;
+            }
+            Ok(None) => break,
+            Err(reason) => return Err(BatchFailure::new(count, reason)),
+        }
+    }
+    Ok(count)
+}
+
 #[derive(Debug)]
 struct Posted<'a, T, B> {
     identity: Identity,
@@ -382,6 +433,48 @@ impl<'a, T, B: TxIo> Tx<'a, T, B> {
             Ok::<(), Error>(())
         })?;
         Ok(result)
+    }
+
+    /// Reap a bounded FIFO batch into empty caller-owned slots.
+    ///
+    /// The caller can retire the returned mappings outside the ring lock.
+    /// No credits are returned by CE TX completion. An empty output does
+    /// not touch hardware.
+    ///
+    /// # Errors
+    /// Rejects occupied output, stale identity and invalid hardware progress.
+    /// A later failure preserves the earlier returned owners.
+    pub fn reap(
+        &mut self,
+        identity: Identity,
+        output: &mut [Option<Buffer<T>>],
+    ) -> Result<Reaped, BatchFailure<Error>> {
+        self.posted
+            .live(identity)
+            .map_err(|reason| BatchFailure::new(0, reason))?;
+        if output.iter().any(Option::is_some) {
+            return Err(BatchFailure::new(0, Error::Occupied));
+        }
+        let completed = if output.is_empty() {
+            0
+        } else {
+            self.refresh(identity)
+                .map_err(|reason| BatchFailure::new(0, reason))?;
+            collect(output, || self.complete(identity))?
+        };
+        Ok(Reaped {
+            completed,
+            ready: self.posted.ring.consumed(),
+            blocked: 0,
+        })
+    }
+
+    /// The number of staged or published transfers still owned by this
+    /// pipe. For interrupt-disabled CE TX the reference driver polls when
+    /// this exceeds 32, as well as on incoming HTC service traffic.
+    #[must_use = "bound polling work without returning HTC credits"]
+    pub const fn in_flight(&self) -> u32 {
+        self.posted.ring.outstanding() + self.posted.ring.staged()
     }
 
     /// # Errors
@@ -660,6 +753,90 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
     pub fn release(&mut self, identity: Identity) -> Result<u32, Error> {
         self.posted.live(identity)?;
         Ok(self.status.release())
+    }
+
+    /// Reap one finite snapshot of paired destination/status completions.
+    ///
+    /// Return status slots with one tail publication, including the
+    /// successfully consumed prefix on failure. CPU synchronization and
+    /// packet dispatch occur outside the caller's ring lock. Zero output
+    /// capacity does not acquire or return any hardware slots.
+    ///
+    /// # Errors
+    /// Rejects occupied output, stale identity and corrupt pointer progress.
+    /// A failed status read/clear retains its mapped owner and status slot.
+    pub fn reap(
+        &mut self,
+        identity: Identity,
+        output: &mut [Option<Received<T>>],
+    ) -> Result<Reaped, BatchFailure<IoError<S::Error>>> {
+        self.posted
+            .live(identity)
+            .map_err(|reason| BatchFailure::new(0, reason.into()))?;
+        if output.iter().any(Option::is_some) {
+            return Err(BatchFailure::new(0, Error::Occupied.into()));
+        }
+        let completed = if output.is_empty() {
+            0
+        } else {
+            self.refresh(identity)
+                .map_err(|reason| BatchFailure::new(0, reason.into()))?;
+            let result = collect(output, || self.complete(identity));
+            self.status.release();
+            result?
+        };
+        let available = self.status.available();
+        let ready = available.min(self.posted.ring.consumed());
+        Ok(Reaped {
+            completed,
+            ready,
+            blocked: available - ready,
+        })
+    }
+
+    /// Publish a finite prefix of pre-mapped receive buffers in one doorbell.
+    ///
+    /// The allocator can prepare these buffers outside the ring lock.
+    /// Input slots become empty only after successful descriptor staging.
+    /// On a failed write publish the successful prefix, leaving the failed
+    /// and later mappings untouched. Unfilled debt is visible in `needed()`.
+    ///
+    /// # Errors
+    /// Rejects stale identity, previously staged entries, invalid mappings
+    /// and descriptor errors. Returns the published count on partial failure.
+    pub fn refill(
+        &mut self,
+        identity: Identity,
+        input: &mut [Option<Buffer<T>>],
+    ) -> Result<Refilled, BatchFailure<IoError<B::Error>>> {
+        self.posted
+            .live(identity)
+            .map_err(|reason| BatchFailure::new(0, reason.into()))?;
+        if self.posted.ring.staged() != 0 {
+            return Err(BatchFailure::new(0, Error::RingBusy.into()));
+        }
+        let mut failure = None;
+        for item in input {
+            if self.needed() == 0 || item.is_none() {
+                break;
+            }
+            match self.stage(identity, item) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(reason) => {
+                    failure = Some(reason);
+                    break;
+                }
+            }
+        }
+        let posted = self.posted.ring.publish();
+        if let Some(reason) = failure {
+            return Err(BatchFailure::new(posted, reason));
+        }
+        Ok(Refilled {
+            posted,
+            needed: self.needed(),
+        })
     }
 
     /// # Errors

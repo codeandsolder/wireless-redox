@@ -110,6 +110,34 @@ enum Phase {
     Closed,
 }
 
+/// How the adapter schedules the next bounded service pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Schedule {
+    Immediate,
+    Delayed,
+}
+
+/// A completed service pass either rearms the interrupt, retains its mask
+/// for another pass, or leaves the pipe masked for recovery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Disposition {
+    Rearm,
+    Continue(Schedule),
+    Fault,
+}
+
+impl From<crate::ce_owner::Reaped> for Disposition {
+    fn from(progress: crate::ce_owner::Reaped) -> Self {
+        if progress.ready != 0 {
+            Self::Continue(Schedule::Immediate)
+        } else if progress.blocked != 0 {
+            Self::Continue(Schedule::Delayed)
+        } else {
+            Self::Rearm
+        }
+    }
+}
+
 /// A unique scheduled bottom-half operation. The platform queues it while
 /// holding the gate's serialization, or retains it for shutdown cancellation.
 #[derive(Debug)]
@@ -117,12 +145,18 @@ enum Phase {
 pub struct Queued {
     identity: Identity,
     serial: NonZeroU64,
+    schedule: Schedule,
 }
 
 impl Queued {
     #[must_use = "route the work to its original CE pipe"]
     pub const fn identity(&self) -> Identity {
         self.identity
+    }
+
+    #[must_use = "delay pointer-lag retries rather than busy-looping"]
+    pub const fn schedule(&self) -> Schedule {
+        self.schedule
     }
 }
 
@@ -240,7 +274,11 @@ impl Gate {
             state: IrqState::Queued(serial),
         };
         io.mask_nosync(line);
-        Ok(Some(Queued { identity, serial }))
+        Ok(Some(Queued {
+            identity,
+            serial,
+            schedule: Schedule::Immediate,
+        }))
     }
 
     /// Begin the queued work, or discard it without touching DMA if the
@@ -273,15 +311,18 @@ impl Gate {
         }
     }
 
-    /// Complete a running bottom half. Rearm only while admission is open.
+    /// Finish a bounded service pass. If known work remains, keep the line
+    /// masked and hand the same unique work owner back to the scheduler.
+    /// No extra Linux IRQ disable depth is taken for continuation.
     ///
     /// # Errors
     /// Rejects stale or mismatched work, retaining the running owner.
-    pub fn complete(
+    pub fn finish(
         &mut self,
         running: Running,
+        disposition: Disposition,
         io: &mut impl Io,
-    ) -> Result<(), WorkError<Running>> {
+    ) -> Result<Option<Queued>, WorkError<Running>> {
         let (index, line) = match self.work_index(&running.0, IrqState::Running(running.0.serial)) {
             Ok(binding) => binding,
             Err(reason) => {
@@ -291,16 +332,24 @@ impl Gate {
                 });
             }
         };
-        let state = if self.phase == Phase::Open {
-            IrqState::Armed
+        let mut queued = running.0;
+        let (state, next) = if self.phase == Phase::Open {
+            match disposition {
+                Disposition::Rearm => (IrqState::Armed, None),
+                Disposition::Fault => (IrqState::Masked, None),
+                Disposition::Continue(schedule) => {
+                    queued.schedule = schedule;
+                    (IrqState::Queued(queued.serial), Some(queued))
+                }
+            }
         } else {
-            IrqState::Masked
+            (IrqState::Masked, None)
         };
         self.pipes[index] = Pipe::Interrupt { line, state };
         if state == IrqState::Armed {
             io.unmask(line);
         }
-        Ok(())
+        Ok(next)
     }
 
     /// Permanently close this boot's gate and mask only armed IRQs.
