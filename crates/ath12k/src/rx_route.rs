@@ -147,7 +147,7 @@ pub struct Group<P> {
 
 impl<P: AsRef<[ConversionPage]>> Group<P> {
     /// Verify that every physical producer in this routing epoch is fenced.
-    #[must_use]
+    #[must_use = "require a fence covering all originating devices"]
     pub fn covers(&self, proof: &crate::platform_lifecycle::Quiesced) -> bool {
         self.devices
             .iter()
