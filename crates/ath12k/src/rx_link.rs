@@ -12,9 +12,11 @@ use core::num::{NonZeroU16, NonZeroU64};
 use crate::{
     cookie::Cookie,
     cookie_pool::Identity,
+    ring_io::Words,
     rx_route::Origin,
     rx_wire::{self, BufferAddress, Msdu, ReoDestination},
     srng::{self, Source, SourceIo},
+    srng_hw::DmaRegion,
     transport::BootIdentity,
 };
 
@@ -418,6 +420,19 @@ impl<'a> Pool<'a> {
         })
     }
 
+    /// Retire the entire old bank only once every producer has been fenced.
+    /// No outstanding claim may be used again in this epoch.
+    ///
+    /// # Errors
+    /// The group fence does not cover the original bank boot.
+    pub fn retire(&mut self, proof: &crate::platform_lifecycle::Quiesced) -> Result<(), Error> {
+        if !proof.contains(self.boot) {
+            return Err(Error::WrongOrigin);
+        }
+        self.slots.fill(State::Vacant);
+        Ok(())
+    }
+
     fn check_arrival(
         &self,
         arrival: &Arrival,
@@ -553,6 +568,103 @@ impl<'a> Pool<'a> {
     }
 }
 
+/// Checked coherent storage for exactly one registered bank. The adapter
+/// supplies numerical little-endian words, never CPU slices over DMA.
+#[derive(Debug)]
+pub struct BankMemory<M> {
+    boot: BootIdentity,
+    bank: Bank,
+    memory: M,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum MemoryError<E> {
+    Link(Error),
+    Access(E),
+}
+
+impl<M: Words> BankMemory<M> {
+    /// Bind an allocation to the exact registered bank extent.
+    ///
+    /// # Errors
+    /// Rejects stale generations, wrong addresses and incorrect word counts.
+    pub fn new(
+        pool: &Pool<'_>,
+        boot: BootIdentity,
+        region: DmaRegion,
+        memory: M,
+    ) -> Result<Self, Error> {
+        if pool.boot != boot {
+            return Err(Error::WrongOrigin);
+        }
+        let bytes = u32::from(pool.bank.slots()) * 128;
+        if region.address() != pool.bank.base
+            || region.bytes() != bytes
+            || memory.words() != bytes / 4
+        {
+            return Err(Error::InvalidExtent);
+        }
+        Ok(Self {
+            boot,
+            bank: pool.bank,
+            memory,
+        })
+    }
+
+    fn offset(&self, pool: &Pool<'_>, claim: &Claim) -> Result<u32, MemoryError<M::Error>> {
+        if pool.boot != self.boot {
+            return Err(MemoryError::Link(Error::WrongOrigin));
+        }
+        if pool.bank != self.bank {
+            return Err(MemoryError::Link(Error::InvalidBank));
+        }
+        let index = pool.check_claim(claim).map_err(MemoryError::Link)?;
+        Ok(u32::try_from(index).map_err(|_| MemoryError::Link(Error::InvalidExtent))? * 32)
+    }
+
+    /// Copy the complete descriptor only while its validated claim is live.
+    ///
+    /// # Errors
+    /// Wrong or stale ownership, invalid extent, or a failed DMA word read.
+    pub fn snapshot(
+        &mut self,
+        pool: &Pool<'_>,
+        claim: &Claim,
+    ) -> Result<Descriptor, MemoryError<M::Error>> {
+        let start = self.offset(pool, claim)?;
+        let mut bytes = [0; BYTES];
+        for (index, word) in (start..start + 32).zip(bytes.as_chunks_mut::<4>().0) {
+            *word = self
+                .memory
+                .read_word(index)
+                .map_err(MemoryError::Access)?
+                .to_le_bytes();
+        }
+        Descriptor::parse(&bytes).map_err(MemoryError::Link)
+    }
+
+    /// Replace all six packet entries of a retained fragment, preserving
+    /// the first 32 bytes. No DMA publication is performed here. A failed
+    /// partial write leaves the link host-owned for a complete retry.
+    ///
+    /// # Errors
+    /// Wrong or stale ownership, invalid extent, or a failed DMA word write.
+    pub fn replace_entries(
+        &mut self,
+        pool: &Pool<'_>,
+        link: &FragmentLink,
+        entries: &[u8; 96],
+    ) -> Result<(), MemoryError<M::Error>> {
+        let start = self.offset(pool, &link.claim)? + 8;
+        for (index, word) in (start..start + 24).zip(entries.as_chunks::<4>().0) {
+            self.memory
+                .write_word(index, u32::from_le_bytes(*word))
+                .map_err(MemoryError::Access)?;
+        }
+        Ok(())
+    }
+}
+
 /// Snapshot of a claimed coherent link. Keep every link host-owned
 /// throughout traversal, so a circular next pointer cannot be reclaimed.
 #[derive(Debug)]
@@ -663,7 +775,7 @@ impl<'a> Chain<'a> {
     pub fn advance<E>(
         &mut self,
         pool: &mut Pool<'_>,
-        read: impl FnOnce(&Claim) -> Result<Descriptor, E>,
+        read: impl FnOnce(&Pool<'_>, &Claim) -> Result<Descriptor, E>,
     ) -> Result<bool, StepError<E>> {
         if self.phase != Phase::Reading {
             return Err(StepError::Chain(ChainError::NotReady));
@@ -686,7 +798,13 @@ impl<'a> Chain<'a> {
                 }
             },
         };
-        let descriptor = match read(&claim) {
+        // Retry may be routed to a different bank after a failed read.
+        // Never allow that retry to access storage without revalidation.
+        if let Err(error) = pool.check_claim(&claim) {
+            self.pending = Some(Pending::Read(claim));
+            return Err(StepError::Chain(ChainError::Link(error)));
+        }
+        let descriptor = match read(pool, &claim) {
             Ok(descriptor) => descriptor,
             Err(error) => {
                 self.pending = Some(Pending::Read(claim));

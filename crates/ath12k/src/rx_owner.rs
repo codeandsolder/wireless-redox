@@ -396,7 +396,13 @@ impl<'a, T> Pool<'a, T> {
         live: &Live<'_, '_, K>,
         ring: &mut Source<B>,
         pending: &mut Option<rx_reinject::Request<T>>,
-        write: impl FnOnce(&mut B, Slot, &rx_reinject::Wire) -> Result<(), E>,
+        write: impl FnOnce(
+            &rx_link::Pool<'_>,
+            &rx_link::FragmentLink,
+            &mut B,
+            Slot,
+            &rx_reinject::Wire,
+        ) -> Result<(), E>,
     ) -> Result<RefillReport<E>, Error>
     where
         T: ReplayOwner,
@@ -429,7 +435,9 @@ impl<'a, T> Pool<'a, T> {
             });
         }
         self.slots.preflight(1)?;
-        match ring.stage(|io, slot| self.stage_reinject(request, |wire| write(io, slot, wire))) {
+        match ring.stage(|io, slot| {
+            self.stage_reinject(request, |link, wire| write(links, link, io, slot, wire))
+        }) {
             Ok(true) => {
                 links.publish_fragment(link_index);
                 *pending = None;
@@ -452,7 +460,7 @@ impl<'a, T> Pool<'a, T> {
     fn stage_reinject<E>(
         &mut self,
         request: &mut rx_reinject::Request<T>,
-        write: impl FnOnce(&rx_reinject::Wire) -> Result<(), E>,
+        write: impl FnOnce(&rx_link::FragmentLink, &rx_reinject::Wire) -> Result<(), E>,
     ) -> Result<(), Stop<E>> {
         let owner = request
             .owner
@@ -473,7 +481,7 @@ impl<'a, T> Pool<'a, T> {
         let result = request
             .encode(identity.cookie, self.managers.release())
             .map_err(|error| Stop::Failure(Error::Reinjection(error)))
-            .and_then(|wire| write(&wire).map_err(Stop::Write));
+            .and_then(|wire| write(&request.link, &wire).map_err(Stop::Write));
         if let Err(error) = result {
             request.owner = Some(
                 self.slots

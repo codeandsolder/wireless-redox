@@ -24,6 +24,7 @@ use wireless_ath12k::{
     cookie_hw, dp_hw, dp_idle, dp_lmac,
     mmio::{self, FixedWindows},
     platform_lifecycle::Quiesced,
+    rx_link, rx_owner, rx_reinject,
     srng_hw::{self, DmaRegion, Register, Space},
     transport::BootIdentity,
     wmi_init,
@@ -559,14 +560,14 @@ pub enum IdleInitFailure {
 
 /// Publish the hardware idle list from the actual ring and aligned link
 /// bank allocations. The original armed storage survives partial failures.
-pub fn initialize_idle<'slots>(
+pub fn initialize_idle<'slots, 'dma>(
     hardware: &dp_hw::Initialized,
     device: u8,
     mapping: &Mapping,
     pointers: &ReadPointers,
-    allocations: &mut [Armed],
+    allocations: &'dma mut [Armed],
     slots: &'slots mut [wireless_ath12k::rx_link::State],
-) -> core::result::Result<dp_idle::Initialized<'slots>, IdleInitFailure> {
+) -> core::result::Result<IdleBanks<'slots, 'dma>, IdleInitFailure> {
     let boot = hardware.init().boot();
     if mapping.boot != boot
         || pointers.table.storage.boot != boot
@@ -604,7 +605,151 @@ pub fn initialize_idle<'slots>(
         pointer_words: &pointer_words,
         write_pointers: None,
     };
-    prepared.initialize(&mut io).map_err(IdleInitFailure::Io)
+    let initialized = prepared.initialize(&mut io).map_err(IdleInitFailure::Io)?;
+    Ok(IdleBanks {
+        initialized,
+        allocations,
+    })
+}
+
+/// Keep the actual idle-list and link-bank allocations exclusively borrowed
+/// for the full lifetime of the live ownership state. Returning these
+/// borrows does not release armed DMA; the group fence is still required.
+pub struct IdleBanks<'slots, 'dma> {
+    initialized: dp_idle::Initialized<'slots>,
+    allocations: &'dma mut [Armed],
+}
+
+impl<'slots> IdleBanks<'slots, '_> {
+    pub const fn initialized(&self) -> &dp_idle::Initialized<'slots> {
+        &self.initialized
+    }
+
+    /// Read the next exception descriptor from its checked coherent bank.
+    /// The caller has already selected the origin radio from the group.
+    pub fn advance(
+        &mut self,
+        chain: &mut rx_link::Chain<'_>,
+    ) -> core::result::Result<bool, rx_link::StepError<rx_link::MemoryError<Error>>> {
+        let address = chain.pending_address().map_err(rx_link::StepError::Chain)?;
+        let cookie = rx_link::LinkCookie::decode(address.cookie)
+            .map_err(|error| rx_link::StepError::Chain(rx_link::ChainError::Link(error)))?;
+        let (pool, mut memory) = self
+            .bank(cookie.bank())
+            .map_err(|error| rx_link::StepError::Read(rx_link::MemoryError::Access(error)))?;
+        chain.advance(pool, |pool, claim| memory.snapshot(pool, claim))
+    }
+
+    /// Retain the same link, packet and entrance ring on either coherent
+    /// write failure. The native transaction alone publishes the head.
+    pub fn reinject<T, Q, K>(
+        &mut self,
+        packets: &mut rx_owner::Pool<'_, T>,
+        queue: &wireless_ath12k::reo::Queue<Q>,
+        live: &wireless_ath12k::rx_fragment::Live<'_, '_, K>,
+        ring: &mut wireless_ath12k::srng::Source<Source>,
+        pending: &mut Option<rx_reinject::Request<T>>,
+    ) -> core::result::Result<rx_owner::RefillReport<ReinjectWrite>, ReinjectFailure>
+    where
+        T: wireless_ath12k::rx_fragment::ReplayOwner,
+    {
+        let request = pending
+            .as_ref()
+            .ok_or(ReinjectFailure::Owner(rx_owner::Error::MissingBuffer))?;
+        let cookie = rx_link::LinkCookie::decode(request.link().address().cookie)
+            .map_err(|reason| ReinjectFailure::Owner(rx_owner::Error::Link(reason)))?;
+        let (pool, mut memory) = self
+            .bank(cookie.bank())
+            .map_err(ReinjectFailure::Resource)?;
+        packets
+            .reinject(
+                pool,
+                queue,
+                live,
+                ring,
+                pending,
+                |pool, link, io, slot, wire| {
+                    memory
+                        .replace_entries(pool, link, &wire.entries)
+                        .map_err(ReinjectWrite::Link)?;
+                    io.write(slot, 0, &wire.entrance)
+                        .map_err(ReinjectWrite::Ring)
+                },
+            )
+            .map_err(ReinjectFailure::Owner)
+    }
+
+    /// Invalidate the native bank inventory after the group DMA fence.
+    /// Armed allocations remain with the platform until resource release.
+    pub fn retire(&mut self, proof: &Quiesced) -> Result {
+        self.initialized.retire(proof).map_err(|_| EINVAL)
+    }
+
+    /// Bind one bank to its original coherent allocation, alongside its
+    /// exclusive ownership state. Neither can be rebound independently.
+    pub fn bank(
+        &mut self,
+        bank: u8,
+    ) -> Result<(
+        &mut wireless_ath12k::rx_link::Pool<'slots>,
+        wireless_ath12k::rx_link::BankMemory<BankWords<'_>>,
+    )> {
+        let allocation = self
+            .allocations
+            .get_mut(usize::from(bank) + 1)
+            .ok_or(EINVAL)?;
+        let pool = self.initialized.pool_mut(bank).ok_or(EINVAL)?;
+        let memory = wireless_ath12k::rx_link::BankMemory::new(
+            pool,
+            allocation.boot,
+            allocation.region,
+            BankWords(allocation),
+        )
+        .map_err(|_| EINVAL)?;
+        Ok((pool, memory))
+    }
+}
+
+#[derive(Debug)]
+pub enum ReinjectFailure {
+    Resource(Error),
+    Owner(rx_owner::Error),
+}
+
+#[derive(Debug)]
+pub enum ReinjectWrite {
+    Link(rx_link::MemoryError<Error>),
+    Ring(wireless_ath12k::ring_io::Error<Error>),
+}
+
+/// Checked word operations over a borrowed armed link bank. Only
+/// BankMemory exposes the validated claim-based access path.
+pub struct BankWords<'a>(&'a mut Armed);
+
+impl wireless_ath12k::ring_io::Words for BankWords<'_> {
+    type Error = Error;
+
+    fn words(&self) -> u32 {
+        self.0.region.bytes() / 4
+    }
+
+    fn read_word(&mut self, index: u32) -> Result<u32> {
+        if index >= self.words() {
+            return Err(EINVAL);
+        }
+        let index = usize::try_from(index).map_err(|_| EOVERFLOW)?;
+        let allocation = &*self.0.allocation;
+        kernel::dma_read!(allocation, index,).map(u32::from_le)
+    }
+
+    fn write_word(&mut self, index: u32, value: u32) -> Result {
+        if index >= self.words() {
+            return Err(EINVAL);
+        }
+        let index = usize::try_from(index).map_err(|_| EOVERFLOW)?;
+        let allocation = &*self.0.allocation;
+        kernel::dma_write!(allocation, index, = value.to_le())
+    }
 }
 
 #[derive(Debug)]
