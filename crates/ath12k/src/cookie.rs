@@ -5,11 +5,14 @@
 use crate::transport::BootIdentity;
 use core::num::{NonZeroU32, NonZeroU64};
 
+/// Number of eight-byte descriptor identities in one secondary pointer table.
 pub const SPT_ENTRIES: u16 = 512;
+/// Number of primary page indices representable by the wire cookie.
 pub const COOKIE_PAGES: u16 = 2048;
 /// Actual Wave 7 CMEM allocation; the cookie wire field is wider.
 pub const PPT_ENTRIES: u16 = 1024;
 
+/// Checked 20-bit descriptor cookie with primary-page and secondary-entry fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Cookie(u32);
 
@@ -37,37 +40,52 @@ impl Cookie {
         Ok(Self(raw))
     }
 
+    /// Packed 20-bit cookie value.
     #[must_use = "encode the cookie into the DMA descriptor"]
     pub const fn raw(self) -> u32 {
         self.0
     }
 
+    /// Primary pointer-table page index.
     #[must_use = "select the registered primary page"]
     pub const fn page(self) -> u16 {
         ((self.0 >> 9) & 2047) as u16
     }
 
+    /// Secondary pointer-table entry index.
     #[must_use = "select the secondary-table entry"]
     pub const fn entry(self) -> u16 {
         (self.0 & 511) as u16
     }
 }
 
+/// Failure to validate a cookie or its numeric conversion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Cookie exceeds the packed page or entry field.
     InvalidCookie,
+    /// Invalid primary page number or overflowing conversion extent.
     InvalidPage,
+    /// Converted identity ranges are unsorted or overlap.
     OverlappingPages,
+    /// More than one conversion page uses the same primary index.
     DuplicatePage,
+    /// Cookie does not belong to a registered primary page.
     UnknownCookie,
+    /// Numeric conversion is unknown or not on a registered entry boundary.
     UnknownConversion,
+    /// Conversion belongs to another device boot.
     WrongBoot,
+    /// Raw cookie and converted identity disagree.
     ConversionMismatch,
 }
 
+/// Descriptor identity carried in a completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reference {
+    /// Original packed wire cookie.
     Unconverted(Cookie),
+    /// Numeric secondary-table value returned by hardware.
     Converted(u64),
 }
 
@@ -102,6 +120,7 @@ impl ConversionPage {
         })
     }
 
+    /// Primary pointer-table index owning the conversion page.
     #[must_use = "identify the PPT entry that owns this conversion page"]
     pub const fn page(self) -> u16 {
         self.page
@@ -113,6 +132,7 @@ impl ConversionPage {
             .map(move |entry| self.base.get() + u64::from(entry) * u64::from(self.stride.get()))
     }
 
+    /// Whether the two numeric conversion ranges intersect.
     #[must_use = "reject ambiguous converted descriptor identities"]
     pub const fn overlaps(self, other: Self) -> bool {
         self.base.get() < other.end && other.base.get() < self.end
@@ -165,16 +185,19 @@ impl<P: AsRef<[ConversionPage]>> Directory<P> {
         })
     }
 
+    /// Physical device boot owning the directory.
     #[must_use = "associate conversion with its original device boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
+    /// Whether the primary index is registered in this directory.
     #[must_use = "route cookie pages to their registered device"]
     pub const fn owns_page(&self, page: u16) -> bool {
         page < COOKIE_PAGES && self.registered[(page / 64) as usize] & (1u64 << (page % 64)) != 0
     }
 
+    /// Validated conversion pages, sorted by numeric base.
     #[must_use = "register only the validated conversion pages"]
     pub fn pages(&self) -> &[ConversionPage] {
         self.pages.as_ref()

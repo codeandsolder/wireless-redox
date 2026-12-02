@@ -9,7 +9,9 @@ use crate::{
     qmi::{self, Datagram, Error, FirmwareResult, Header, Kind, MessageId, encode_fields},
 };
 
+/// Board identifier used by the reference driver when firmware omits it.
 pub const DEFAULT_BOARD_ID: u32 = 0xff;
+/// Number of device-memory extent records in the target response.
 pub const DEVICE_MEMORY_REGIONS: usize = 4;
 const MAX_TIMESTAMP_BYTES: usize = 32;
 const MAX_BUILD_ID_BYTES: usize = 128;
@@ -27,9 +29,12 @@ const fn bounded(value: &[u8], max: usize) -> Result<&[u8], Error> {
     Ok(value)
 }
 
+/// Firmware-reported chip identity and family.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Chip {
+    /// Chip identifier.
     pub id: u32,
+    /// Chip family identifier.
     pub family: u32,
 }
 
@@ -46,7 +51,9 @@ impl Chip {
 /// Strings are firmware bytes, not assumed to be UTF-8.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Version<'a> {
+    /// Firmware version number.
     pub number: u32,
+    /// Bounded firmware build timestamp bytes.
     pub timestamp: &'a [u8],
 }
 
@@ -67,7 +74,9 @@ impl<'a> Version<'a> {
 /// A firmware-reported device memory extent, not permission to map it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceMemory {
+    /// Start address of the reported device-memory range.
     pub start: u64,
+    /// Size of the reported range in bytes.
     pub size: u64,
 }
 
@@ -90,19 +99,33 @@ fn memory(value: &[u8]) -> Result<[DeviceMemory; DEVICE_MEMORY_REGIONS], Error> 
 /// All known target capability fields, preserving absent values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TargetResponse<'a> {
+    /// Firmware result of the target capability query.
     pub result: FirmwareResult,
+    /// Optional chip identity and family.
     pub chip: Option<Chip>,
+    /// Optional board identifier used for board-data selection.
     pub board_id: Option<u32>,
+    /// Optional system-on-chip identifier.
     pub soc_id: Option<u32>,
+    /// Optional firmware version and build timestamp.
     pub version: Option<Version<'a>>,
+    /// Optional firmware build identifier bytes.
     pub build_id: Option<&'a [u8]>,
+    /// Optional reported number of MACs.
     pub num_macs: Option<u8>,
+    /// Optional reported voltage in millivolts.
     pub voltage_mv: Option<u32>,
+    /// Optional reported time counter frequency in hertz.
     pub time_freq_hz: Option<u32>,
+    /// Optional OTP version.
     pub otp_version: Option<u32>,
+    /// Optional EEPROM calibration timeout field.
     pub eeprom_timeout: Option<u32>,
+    /// Optional target feature bitmap.
     pub features: Option<u64>,
+    /// Optional target chain capability field.
     pub chain_capability: Option<u32>,
+    /// Optional fixed-size inventory of reported memory ranges.
     pub device_memory: Option<[DeviceMemory; DEVICE_MEMORY_REGIONS]>,
 }
 
@@ -160,6 +183,7 @@ impl<'a> TargetResponse<'a> {
         }
     }
 
+    /// Whether firmware requests EEPROM calibration by reporting a nonzero timeout.
     #[must_use = "select EEPROM calibration only when firmware requests it"]
     pub const fn reads_eeprom(&self) -> bool {
         matches!(self.eeprom_timeout, Some(timeout) if timeout != 0)
@@ -186,12 +210,16 @@ pub fn query(transaction: u16, output: &mut [u8]) -> Result<usize, Error> {
 /// Driver-loaded M3 and auxiliary images carry their actual DMA extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Image {
+    /// M3 loaded by remoteproc; advertise the reference zero address and size.
     RemoteprocM3,
+    /// Driver-loaded M3 image and its mapped extent.
     DriverM3(Span),
+    /// Auxiliary image and its mapped extent.
     Auxiliary(Span),
 }
 
 impl Image {
+    /// QMI request identifier corresponding to the image ownership mode.
     #[must_use = "use the message matching the image's ownership"]
     pub const fn message(self) -> MessageId {
         match self {
@@ -234,8 +262,11 @@ impl Image {
 /// Internal-PCI device BAR response from Wave 7 patch 701.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceResponse {
+    /// Firmware result of the device information query.
     pub result: FirmwareResult,
+    /// Optional physical BAR address advertised for the internal PCI device.
     pub bar_address: Option<u64>,
+    /// Optional advertised BAR extent in bytes.
     pub bar_size: Option<u32>,
 }
 

@@ -22,7 +22,7 @@ use wireless_ath12k::{
     cookie::{ConversionPage, Directory},
     cookie_hw::{self, DeviceLayout, GroupLayout, MappedPage, Member, Page, SPT_BYTES},
     dp_hw::{self, Cmem},
-    platform_lifecycle::Quiesced,
+    platform_lifecycle::{GroupDrained, Inventory},
     qmi_host::MAX_CHIPS,
     transport::BootIdentity,
 };
@@ -145,6 +145,7 @@ impl AsRef<[ConversionPage]> for Pages {
 pub type OwnedDirectory = Directory<Pages>;
 
 struct MemberStorage {
+    device_index: u8,
     layout: DeviceLayout,
     cmem: Cmem,
     backing: KVVec<Backing>,
@@ -158,6 +159,7 @@ impl MemberStorage {
         group: &GroupLayout,
         devices: &[DeviceRef],
         layout: DeviceLayout,
+        device_index: u8,
         cmem: Cmem,
     ) -> Result<Self> {
         let count = usize::from(layout.pages());
@@ -183,6 +185,7 @@ impl MemberStorage {
             }
         }
         Ok(Self {
+            device_index,
             layout,
             cmem,
             backing,
@@ -209,6 +212,7 @@ impl MemberStorage {
 /// Fully mapped but never published. Dropping this object rolls back every
 /// mapping, on allocation or preflight failure as well as normal abandonment.
 pub struct PreparedGroup {
+    physical: Inventory,
     layout: GroupLayout,
     members: KVVec<MemberStorage>,
 }
@@ -218,16 +222,18 @@ impl PreparedGroup {
     /// All original Linux DMA device configurations and bindings must stay
     /// valid until the group is retired, including unbind/error recovery.
     /// No datapath producer may use the PPTs before group publication.
-    pub unsafe fn allocate(input: &[Input<'_>]) -> Result<Self> {
-        if input.is_empty() || input.len() > MAX_CHIPS {
+    pub unsafe fn allocate(physical: &Inventory, input: &[Input<'_>]) -> Result<Self> {
+        if input.len() != physical.boots().iter().flatten().count() || input.len() > MAX_CHIPS {
             return Err(EINVAL);
         }
         let mut inventory = KVec::with_capacity(input.len(), GFP_KERNEL)?;
         let mut devices = KVec::with_capacity(input.len(), GFP_KERNEL)?;
         for (index, item) in input.iter().enumerate() {
-            if input[..index]
-                .iter()
-                .any(|other| core::ptr::eq(other.device, item.device))
+            let boot = item.hardware.init().boot();
+            if !physical.contains(boot)
+                || input[..index].iter().any(|other| {
+                    core::ptr::eq(other.device, item.device) || other.hardware.init().boot() == boot
+                })
             {
                 return Err(EINVAL);
             }
@@ -245,11 +251,21 @@ impl PreparedGroup {
         let mut members = KVVec::with_capacity(input.len(), GFP_KERNEL)?;
         for (member, item) in layout.members().zip(input) {
             members.push(
-                MemberStorage::allocate(&layout, devices.as_slice(), member, item.hardware.cmem())?,
+                MemberStorage::allocate(
+                    &layout,
+                    devices.as_slice(),
+                    member,
+                    physical.device_index(member.boot).ok_or(EINVAL)?,
+                    item.hardware.cmem(),
+                )?,
                 GFP_KERNEL,
             )?;
         }
-        let group = Self { layout, members };
+        let group = Self {
+            physical: *physical,
+            layout,
+            members,
+        };
         let tables = group.tables()?;
         cookie_hw::Tables::new(&group.layout, tables.as_slice()).map_err(|_| EINVAL)?;
         Ok(group)
@@ -326,26 +342,23 @@ impl ArmedGroup {
             .directory(rx))
     }
 
-    /// Construct the one shared immutable group routing index. IDs are the
-    /// firmware's device indices in the original physical inventory order.
-    /// The caller retains the routing owner only for this boot epoch.
+    /// Construct the shared immutable routing index from the original
+    /// physical inventory. Discovery and allocation order never renumber it.
     pub fn routing(
         &self,
-        ids: &[u8],
         links: [Option<wireless_ath12k::rx_route::Link>; wireless_ath12k::rx_route::LINKS],
     ) -> Result<Arc<wireless_ath12k::rx_route::Group<Pages>>> {
         self.programmed()?;
         let storage = self.storage.as_ref().ok_or(EINVAL)?;
-        if ids.len() != storage.members.len() {
-            return Err(EINVAL);
-        }
         let group = wireless_ath12k::rx_route::Group::new(
-            storage.members.iter().zip(ids).map(|(member, &id)| {
-                wireless_ath12k::rx_route::Device {
-                    id,
+            &storage.physical,
+            storage
+                .members
+                .iter()
+                .map(|member| wireless_ath12k::rx_route::Device {
+                    id: member.device_index,
                     directory: member.rx.clone(),
-                }
-            }),
+                }),
             links,
         )
         .map_err(|_| EINVAL)?;
@@ -354,18 +367,14 @@ impl ArmedGroup {
 
     /// A partial fence must not unmap even a single partner view. Call in
     /// resource release after all group packet/command owners are drained.
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if let Some(storage) = &self.storage {
-            if storage
-                .layout
-                .members()
-                .any(|member| !proof.contains(member.boot))
-            {
+            if &storage.physical != proof.quiesced().inventory() {
                 return Err(EINVAL);
             }
         }
         if let Some(programmed) = &mut self.programmed {
-            programmed.retire(proof).map_err(|_| EINVAL)?;
+            programmed.retire(proof.quiesced()).map_err(|_| EINVAL)?;
         }
         self.programmed = None;
         self.attempted = true;

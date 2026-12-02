@@ -12,8 +12,8 @@ use kernel::{
     sync::{Arc, lock::Lock},
 };
 use wireless_ath12k::{
-    peer::{self, Capacity, Inventory, LinkSlot, MAX_DEVICES, Member, Registry, StationSlot},
-    platform_lifecycle::Quiesced,
+    peer::{self, Capacity, LinkSlot, Member, Registry, StationSlot},
+    platform_lifecycle::{DevicesDrained, Inventory, MAX_DEVICES, Restart},
 };
 
 struct Slots<T>(KVVec<T>);
@@ -63,7 +63,7 @@ pub struct Group {
 
 impl Group {
     /// Bind the physical inventory before creating the radio controllers.
-    pub fn new(inventory: Inventory) -> Result<Self> {
+    pub fn new(inventory: &Inventory) -> Result<Self> {
         let shared = Arc::pin_init(
             pin_init!(Shared {
                 storage <- Lock::new(Authority::new(inventory), kernel::c_str!("wireless-redox-group-peers"), kernel::static_lock_class!()),
@@ -109,12 +109,12 @@ impl Group {
 
     /// After closing admission, joining callbacks and draining station/key
     /// owners, retire the exact group epoch without discarding generations.
-    pub fn retire(&self, proof: &Quiesced) -> core::result::Result<(), peer::Error> {
+    pub fn retire(&self, proof: &DevicesDrained<'_>) -> core::result::Result<(), peer::Error> {
         self.shared.storage.lock().retire(proof)
     }
 
     /// Begin the new boot before creating replacement controllers.
-    pub fn begin_restart(&self, inventory: &Inventory) -> core::result::Result<(), peer::Error> {
-        self.shared.storage.lock().begin_restart(inventory)
+    pub fn begin_restart(&self, restart: &Restart) -> core::result::Result<(), peer::Error> {
+        self.shared.storage.lock().begin_restart(restart)
     }
 }

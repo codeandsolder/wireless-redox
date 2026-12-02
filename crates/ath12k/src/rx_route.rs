@@ -5,40 +5,61 @@
 
 use crate::{
     cookie::{self, COOKIE_PAGES, ConversionPage, Cookie, Directory},
+    platform_lifecycle::{Inventory, MAX_DEVICES, Quiesced},
     qmi_host::MAX_CHIPS,
     rx_wire::{BufferType, Mpdu, Msdu, PhysicalAddress, PushReason, ReoDestination, WbmRelease},
     transport::BootIdentity,
 };
 
+/// Number of source-link indices representable by REO receive descriptors.
 pub const LINKS: usize = 8;
 const UNREGISTERED: u8 = u8::MAX;
 // Three physical radios fit into two bits; 3 denotes an unregistered page.
 const PAGE_OWNER_BYTES: usize = COOKIE_PAGES as usize / 4;
 const _: () = assert!(MAX_CHIPS <= 3);
 
+/// Physical origin associated with a firmware source-link index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Link {
+    /// Stable descriptor-device index of the producer.
     pub device: u8,
+    /// Radio index on the originating device.
     pub pdev: u8,
 }
 
+/// Boot-qualified receive cookie directory for one physical producer.
 #[derive(Clone, Debug)]
 pub struct Device<P> {
+    /// Stable descriptor-device index in the platform inventory.
     pub id: u8,
+    /// Immutable validated RX conversion directory.
     pub directory: Directory<P>,
 }
 
+/// Rejected receive route, producer identity or descriptor conversion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Device index or directory geometry is invalid.
     InvalidDevice,
+    /// Directories do not exactly match the expected physical boot inventory.
+    InventoryMismatch,
+    /// A physical device or descriptor index is registered twice.
     DuplicateDevice,
+    /// Two devices own the same receive cookie page.
     OverlappingCookiePage,
+    /// Two directories contain ambiguous converted descriptor identities.
     OverlappingConversion,
+    /// Ring belongs to an unregistered or stale physical boot.
     UnknownRingBoot,
+    /// Source link does not identify a registered physical radio.
     UnknownLink,
+    /// Link, boot and cookie directory disagree about the producer.
     WrongOrigin,
+    /// Descriptor refers to a link rather than a packet, or vice versa.
     LinkDescriptor,
+    /// Inline capture records cannot enter ordinary receive ownership.
     InlineCapture,
+    /// Cookie conversion validation failed.
     Conversion(cookie::Error),
 }
 
@@ -52,24 +73,36 @@ impl From<cookie::Error> for Error {
 /// from the synchronized RX TLV rather than the release descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Origin {
+    /// Stable descriptor-device index of the packet owner.
     pub device: u8,
+    /// Physical boot owning the packet allocation.
     pub boot: BootIdentity,
+    /// Firmware source-link index, if already resolved.
     pub link: Option<u8>,
+    /// Radio index on the originating device, if already resolved.
     pub pdev: Option<u8>,
 }
 
+/// Validated receive descriptor metadata from the completion or link chain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
+    /// Ordinary REO destination entry.
     Reo(ReoDestination),
+    /// WBM receive exception release.
     Wbm(WbmRelease),
+    /// Child buffer identified by an owned REO link descriptor.
     Link {
+        /// Child packet and MSDU metadata.
         packet: crate::rx_link::Entry,
+        /// Parent MPDU metadata.
         mpdu: Mpdu,
+        /// Parent REO push reason.
         reason: PushReason,
     },
 }
 
 impl Event {
+    /// MSDU boundary and packet metadata from the original receive descriptor.
     #[must_use = "inspect the logical MSDU boundary"]
     pub const fn msdu(self) -> Msdu {
         match self {
@@ -79,6 +112,7 @@ impl Event {
         }
     }
 
+    /// MPDU metadata from the destination, exception or parent link.
     #[must_use = "inspect MPDU metadata"]
     pub const fn mpdu(self) -> Mpdu {
         match self {
@@ -88,6 +122,7 @@ impl Event {
         }
     }
 
+    /// Hardware push reason selecting the receive disposition.
     #[must_use = "select the receive or error path"]
     pub const fn reason(self) -> PushReason {
         match self {
@@ -97,6 +132,7 @@ impl Event {
         }
     }
 
+    /// Available physical DMA address evidence for this buffer.
     #[must_use = "retain available DMA address bits"]
     pub const fn physical(self) -> PhysicalAddress {
         match self {
@@ -118,16 +154,19 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    /// Original physical boot and device index for this resolved packet.
     #[must_use = "return the descriptor to its originating device"]
     pub const fn origin(&self) -> Origin {
         self.origin
     }
 
+    /// Checked raw cookie identifying the descriptor owner.
     #[must_use = "select the published RX descriptor slot"]
     pub const fn cookie(&self) -> Cookie {
         self.cookie
     }
 
+    /// Validated metadata retained for subsequent packet processing.
     #[must_use = "retain receive metadata for processing outside the ring lock"]
     pub const fn event(&self) -> Event {
         self.event
@@ -139,35 +178,41 @@ impl Resolved {
 /// allocated for different memory profiles.
 #[derive(Debug)]
 pub struct Group<P> {
+    physical: Inventory,
     devices: [Option<Device<P>>; MAX_CHIPS],
     links: [Option<Link>; LINKS],
     page_owner: [u8; PAGE_OWNER_BYTES],
-    device_index: [u8; LINKS],
+    device_index: [u8; MAX_DEVICES],
 }
 
 impl<P: AsRef<[ConversionPage]>> Group<P> {
     /// Verify that every physical producer in this routing epoch is fenced.
     #[must_use = "require a fence covering all originating devices"]
-    pub fn covers(&self, proof: &crate::platform_lifecycle::Quiesced) -> bool {
-        self.devices
-            .iter()
-            .flatten()
-            .all(|device| proof.contains(device.directory.boot()))
+    pub fn covers(&self, proof: &Quiesced) -> bool {
+        &self.physical == proof.inventory()
+    }
+
+    /// The physical inventory used to establish all packet origins.
+    #[must_use = "reuse this inventory for peer and recovery ownership"]
+    pub const fn inventory(&self) -> &Inventory {
+        &self.physical
     }
 
     /// # Errors
-    /// Rejects duplicate devices, overlapping RX cookie pages, unregistered
-    /// link origins, ambiguous converted addresses and more than three physical chips.
+    /// Rejects directories outside the physical inventory, duplicate devices,
+    /// overlapping RX cookie pages, unregistered link origins and ambiguous
+    /// converted addresses.
     pub fn new(
+        physical: &Inventory,
         devices: impl IntoIterator<Item = Device<P>>,
         links: [Option<Link>; LINKS],
     ) -> Result<Self, Error> {
         let mut inventory = [const { None }; MAX_CHIPS];
         let mut page_owner = [UNREGISTERED; PAGE_OWNER_BYTES];
-        let mut device_index = [UNREGISTERED; LINKS];
+        let mut device_index = [UNREGISTERED; MAX_DEVICES];
         for (index, device) in devices.into_iter().enumerate() {
             if index >= MAX_CHIPS
-                || usize::from(device.id) >= LINKS
+                || usize::from(device.id) >= MAX_DEVICES
                 || device.directory.pages().is_empty()
             {
                 return Err(Error::InvalidDevice);
@@ -192,6 +237,9 @@ impl<P: AsRef<[ConversionPage]>> Group<P> {
                     return Err(Error::OverlappingConversion);
                 }
             }
+            if physical.device_index(device.directory.boot()) != Some(device.id) {
+                return Err(Error::InventoryMismatch);
+            }
             let slot = u8::try_from(index).map_err(|_| Error::InvalidDevice)?;
             device_index[usize::from(device.id)] = slot;
             for page in device.directory.pages() {
@@ -202,8 +250,8 @@ impl<P: AsRef<[ConversionPage]>> Group<P> {
             }
             inventory[index] = Some(device);
         }
-        if inventory[0].is_none() {
-            return Err(Error::InvalidDevice);
+        if inventory.iter().flatten().count() != physical.boots().iter().flatten().count() {
+            return Err(Error::InventoryMismatch);
         }
         if links.iter().flatten().any(|link| {
             device_index
@@ -213,6 +261,7 @@ impl<P: AsRef<[ConversionPage]>> Group<P> {
             return Err(Error::UnknownLink);
         }
         Ok(Self {
+            physical: *physical,
             devices: inventory,
             links,
             page_owner,
@@ -230,12 +279,7 @@ impl<P: AsRef<[ConversionPage]>> Group<P> {
     /// # Errors
     /// Rejects a producer outside the original registered group epoch.
     pub fn check_boot(&self, boot: BootIdentity) -> Result<(), Error> {
-        if !self
-            .devices
-            .iter()
-            .flatten()
-            .any(|device| device.directory.boot() == boot)
-        {
+        if !self.physical.contains(boot) {
             return Err(Error::UnknownRingBoot);
         }
         Ok(())
