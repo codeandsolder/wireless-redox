@@ -3729,30 +3729,39 @@ fn unexpected_peer_unmap_or_exact_timeout_faults_the_producer() -> Result<(), St
     Ok(())
 }
 
+fn mapped_association_peer(
+    transport: &mut Transport,
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    vif: wireless_ath12k::transport::VifTarget,
+) -> Result<wireless_ath12k::peer::LinkId, String> {
+    use wireless_ath12k::{peer::Command, wmi_peer::Kind};
+    let address = [2, 0, 0, 0, 0, 1];
+    let link = reserve_link(peers, vif, address)?;
+    let create = check(transport.prepare_peer(
+        peers,
+        Command::Create {
+            link,
+            kind: Kind::Default,
+        },
+    ))?;
+    check(transport.published(create.into_reservation(), Some(peers)))?;
+    check(transport.receive(PIPE.boot, 5, &peer_map(vif, 11, address)?, Some(peers)))?;
+    Ok(link)
+}
+
 #[test]
 fn peer_association_confirmation_is_owned_by_ce_publication() -> Result<(), String> {
     use wireless_ath12k::{
         peer::{self, Command, Phase, Receipt},
         wmi::{Header, MessageId},
         wmi_assoc::Association,
-        wmi_peer::Kind,
     };
     with_peer_registry(|peers| {
         let (mut transport, endpoint) = vdev_runtime()?;
         let vif = check(transport.allocate_vdev())?;
         let create = check(transport.prepare_vdev(vdev_create(vif), Some(peers)))?;
         check(transport.published(create.into_reservation(), Some(peers)))?;
-        let address = [2, 0, 0, 0, 0, 1];
-        let link = reserve_link(peers, vif, address)?;
-        let create = check(transport.prepare_peer(
-            peers,
-            Command::Create {
-                link,
-                kind: Kind::Default,
-            },
-        ))?;
-        check(transport.published(create.into_reservation(), Some(peers)))?;
-        check(transport.receive(PIPE.boot, 5, &peer_map(vif, 11, address)?, Some(peers)))?;
+        let link = mapped_association_peer(&mut transport, peers, vif)?;
         let parameters = Association {
             nss: 2,
             new_assoc: true,
