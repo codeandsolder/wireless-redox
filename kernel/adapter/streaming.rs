@@ -22,14 +22,14 @@ unsafe extern "C" {
     fn wireless_redox_skb_tailroom(packet: *const sk_buff) -> u32;
     fn wireless_redox_skb_put(packet: *mut sk_buff, bytes: u32);
     fn wireless_redox_dma_map_single(
-        device: *mut device,
+        device: *mut c_void,
         data: *mut u8,
         bytes: u32,
         direction: u32,
         address: *mut u64,
     ) -> c_int;
     fn wireless_redox_dma_unmap_single(
-        device: *mut device,
+        device: *mut c_void,
         address: u64,
         bytes: u32,
         direction: u32,
@@ -40,14 +40,14 @@ unsafe extern "C" {
 /// The platform must keep its DMA configuration and binding intact until
 /// the group has drained all mappings.
 #[derive(Clone)]
-pub struct DeviceRef(ARef<Device>);
+pub(crate) struct DeviceRef(ARef<Device>);
 
 impl DeviceRef {
     /// # Safety
     /// The caller must guarantee that the bound device's DMA configuration
     /// remains valid through all mappings created from this handle,
     /// including during unbind and recovery.
-    pub unsafe fn from_bound(bound: &Device<Bound>) -> Self {
+    pub(crate) unsafe fn from_bound(bound: &Device<Bound>) -> Self {
         // Device<Ctx> is repr(transparent) over the underlying struct device.
         let raw = core::ptr::from_ref(bound).cast::<device>().cast_mut();
         // SAFETY: bound proves the pointer is live; get_device retains it.
@@ -153,7 +153,7 @@ impl Mapping {
         // The helper reports mapping_error before returning success.
         kernel::error::to_result(unsafe {
             wireless_redox_dma_map_single(
-                device.raw(),
+                device.raw().cast(),
                 packet.data.as_ptr(),
                 u32::from(bytes.get()),
                 direction as u32,
@@ -175,7 +175,7 @@ impl Drop for Mapping {
         // retains it while the device can access it. All arguments match map.
         unsafe {
             wireless_redox_dma_unmap_single(
-                self.device.raw(),
+                self.device.raw().cast(),
                 self.address,
                 u32::from(self.bytes.get()),
                 self.direction as u32,
@@ -185,7 +185,7 @@ impl Drop for Mapping {
 }
 
 /// Device-owned TX bytes. The field order retires the DMA map before the skb.
-pub struct Tx {
+pub(crate) struct Tx {
     _mapping: Mapping,
     _packet: Packet,
 }
@@ -214,7 +214,7 @@ impl Tx {
 }
 
 /// RX mapping, inaccessible to the CPU until completion and unmap.
-pub struct Rx {
+pub(crate) struct Rx {
     mapping: Mapping,
     packet: Packet,
 }
@@ -283,13 +283,13 @@ impl Rx {
 }
 
 /// Unmapped packet with only the validated completed data visible to Rust.
-pub struct CpuPacket {
+pub(crate) struct CpuPacket {
     packet: Packet,
     bytes: u16,
 }
 
 impl CpuPacket {
-    pub fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: this distinct owner is created only after unmapping.
         // All bytes in the original extent were initialized before map,
         // and the validated completion length is bounded by that extent.
@@ -299,7 +299,7 @@ impl CpuPacket {
 
 /// Rare reassembly path: one independently mapped skb and its replay ticket.
 /// Unlike RXDMA pages, the reconstructed frame uses bidirectional DMA.
-pub struct Reassembled<R> {
+pub(crate) struct Reassembled<R> {
     mapping: Option<Mapping>,
     packet: Packet,
     extent: NonZeroU16,
@@ -307,7 +307,7 @@ pub struct Reassembled<R> {
 }
 
 impl<R: Default> Reassembled<R> {
-    pub fn new(extent: NonZeroU16) -> Result<Self> {
+    pub(crate) fn new(extent: NonZeroU16) -> Result<Self> {
         let mut packet = Packet::allocate(extent)?;
         packet.initialize(extent)?;
         Ok(Self {
@@ -318,7 +318,7 @@ impl<R: Default> Reassembled<R> {
         })
     }
 
-    pub fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         if self.mapping.is_some() {
             return &[];
         }
@@ -328,7 +328,7 @@ impl<R: Default> Reassembled<R> {
         }
     }
 
-    pub fn bytes_mut(&mut self) -> &mut [u8] {
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         if self.mapping.is_some() {
             return &mut [];
         }
@@ -377,7 +377,7 @@ impl<R: Default> Reassembled<R> {
         Ok(())
     }
 
-    pub fn replay(&mut self) -> &mut R {
+    pub(crate) fn replay(&mut self) -> &mut R {
         &mut self.replay
     }
 }

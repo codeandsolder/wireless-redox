@@ -13,7 +13,7 @@ use wireless_ath12k::{
 use super::streaming::{CpuPacket, DeviceRef, Reassembled, Rx, RxExtent, Tx};
 
 impl Tx {
-    pub fn prepare(
+    pub(crate) fn prepare(
         device: DeviceRef,
         bytes: NonZeroU16,
         encode: impl FnOnce(&mut [u8]) -> Result,
@@ -27,7 +27,7 @@ impl Tx {
 
 impl Rx {
     /// CE posts the actual linear tailroom returned by the skb allocator.
-    pub fn prepare(device: DeviceRef, bytes: NonZeroU16) -> Result<Buffer<Self>> {
+    pub(crate) fn prepare(device: DeviceRef, bytes: NonZeroU16) -> Result<Buffer<Self>> {
         let owner = Self::prepare_raw(device, bytes, RxExtent::Tailroom)?;
         let (address, bytes) = owner.extent();
         let window = Window::new(address, bytes).map_err(|_| EOVERFLOW)?;
@@ -35,7 +35,7 @@ impl Rx {
     }
 
     /// Retire the exact original mapping even when the completion is empty.
-    pub fn complete(
+    pub(crate) fn complete(
         self,
         window: Window,
         length: Option<NonZeroU16>,
@@ -53,7 +53,7 @@ impl Rx {
 }
 
 impl Reassembled<ReplaySlot> {
-    pub fn map(&mut self, device: DeviceRef, frame: u16) -> Result<rx_reinject::Window> {
+    pub(crate) fn map(&mut self, device: DeviceRef, frame: u16) -> Result<rx_reinject::Window> {
         let bytes = wireless_ath12k::rx_compact::DESCRIPTOR_BYTES_U16
             .checked_add(frame)
             .and_then(NonZeroU16::new)

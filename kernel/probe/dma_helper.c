@@ -62,9 +62,9 @@ void wireless_redox_skb_free(struct sk_buff *packet);
 u8 *wireless_redox_skb_data(struct sk_buff *packet);
 u32 wireless_redox_skb_tailroom(const struct sk_buff *packet);
 void wireless_redox_skb_put(struct sk_buff *packet, u32 bytes);
-int wireless_redox_dma_map_single(struct device *device, u8 *data,
+int wireless_redox_dma_map_single(void *device, u8 *data,
 				 u32 bytes, u32 direction, u64 *address);
-void wireless_redox_dma_unmap_single(struct device *device, u64 address,
+void wireless_redox_dma_unmap_single(void *device, u64 address,
 				     u32 bytes, u32 direction);
 
 struct sk_buff *wireless_redox_skb_alloc(u32 bytes)
@@ -92,7 +92,7 @@ void wireless_redox_skb_put(struct sk_buff *packet, u32 bytes)
 	skb_put(packet, bytes);
 }
 
-int wireless_redox_dma_map_single(struct device *device, u8 *data,
+int wireless_redox_dma_map_single(void *device, u8 *data,
 				 u32 bytes, u32 direction, u64 *address)
 {
 	dma_addr_t mapped;
@@ -104,16 +104,16 @@ int wireless_redox_dma_map_single(struct device *device, u8 *data,
 	return 0;
 }
 
-void wireless_redox_dma_unmap_single(struct device *device, u64 address,
+void wireless_redox_dma_unmap_single(void *device, u64 address,
 				     u32 bytes, u32 direction)
 {
 	dma_unmap_single(device, (dma_addr_t)address, bytes,
 			 (enum dma_data_direction)direction);
 }
 
-int wireless_redox_dma_mask_32(struct device *device);
+int wireless_redox_dma_mask_32(void *device);
 
-int wireless_redox_dma_mask_32(struct device *device)
+int wireless_redox_dma_mask_32(void *device)
 {
 	return dma_set_mask_and_coherent(device, DMA_BIT_MASK(32));
 }

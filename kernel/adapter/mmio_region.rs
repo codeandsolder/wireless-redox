@@ -11,7 +11,7 @@ use kernel::{
 
 /// An owned mapping of an exclusive platform resource. Arc references
 /// keep the CPU mapping alive until the last register/doorbell user leaves.
-pub struct MmioRegion {
+pub(crate) struct MmioRegion {
     raw: IoRaw,
 }
 
@@ -20,7 +20,7 @@ impl MmioRegion {
     /// The caller owns the physical device resource for this entire range,
     /// has established that it is MMIO, and will not release or remap the
     /// resource until every returned reference has been dropped.
-    pub unsafe fn map(physical: PhysAddr, bytes: usize) -> Result<Arc<Self>> {
+    pub(crate) unsafe fn map(physical: PhysAddr, bytes: usize) -> Result<Arc<Self>> {
         if bytes == 0 || !physical.is_multiple_of(4) || !bytes.is_multiple_of(4) {
             return Err(EINVAL);
         }
