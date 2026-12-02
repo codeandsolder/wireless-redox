@@ -99,7 +99,7 @@ impl ce_irq::Io for LinuxIo {
 /// The latter may be called in hard IRQ context: it must not sleep or
 /// synchronously join this work item.
 pub trait Service: Send + Sync + 'static {
-    fn service(&self, identity: Identity) -> Disposition;
+    fn service(&self, identity: Identity, request_poll: impl FnMut(u8)) -> Disposition;
     fn fault(&self, identity: Identity, reason: Option<ce_irq::Error>);
 }
 
@@ -141,6 +141,7 @@ impl<S: Service> Shared<S> {
 struct Worker<S: Service> {
     identity: Identity,
     shared: Arc<Shared<S>>,
+    pollers: Option<Arc<Pollers<S>>>,
     #[pin]
     work: DelayedWork<Self>,
 }
@@ -150,11 +151,16 @@ kernel::impl_has_delayed_work! {
 }
 
 impl<S: Service> Worker<S> {
-    fn new(identity: Identity, shared: Arc<Shared<S>>) -> Result<Arc<Self>> {
+    fn new(
+        identity: Identity,
+        shared: Arc<Shared<S>>,
+        pollers: Option<Arc<Pollers<S>>>,
+    ) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 identity,
                 shared,
+                pollers,
                 work <- DelayedWork::new(
                     kernel::c_str!("wireless-redox-ce-work"),
                     kernel::static_lock_class!(),
@@ -194,6 +200,14 @@ impl<S: Service> Worker<S> {
                 true
             }
         }
+    }
+
+    fn request_poll(this: &Arc<Self>) -> core::result::Result<(), ce_irq::Error> {
+        let mut state = this.shared.state.lock();
+        if let Some(ticket) = state.gate.request_poll(this.identity, &mut LinuxIo)? {
+            Self::queue(this, &mut state, ticket);
+        }
+        Ok(())
     }
 
     fn flush(&self) {
@@ -237,7 +251,17 @@ impl<S: Service> WorkItem for Worker<S> {
                 }
             }
         };
-        let disposition = this.shared.service.service(this.identity);
+        let disposition = this.shared.service.service(this.identity, |pipe| {
+            if let Some(pollers) = &this.pollers {
+                let identity = Identity {
+                    boot: this.identity.boot,
+                    pipe,
+                };
+                if let Err(reason) = pollers.request(identity) {
+                    this.shared.service.fault(identity, Some(reason));
+                }
+            }
+        });
         let mut state = this.shared.state.lock();
         match state.gate.finish(running, disposition, &mut LinuxIo) {
             Ok(Some(ticket)) => Self::queue(&this, &mut state, ticket),
@@ -255,6 +279,57 @@ impl<S: Service> WorkItem for Worker<S> {
                     .fault(this.identity, Some(rejected.reason));
             }
         }
+    }
+}
+
+/// Poll-only workers have no references back to this inventory, so the
+/// IRQ workers can retain it without creating a reference cycle.
+struct Pollers<S: Service> {
+    boot: BootIdentity,
+    workers: [Option<Arc<Worker<S>>>; PIPE_COUNT],
+}
+
+impl<S: Service> Pollers<S> {
+    fn new(boot: BootIdentity, shared: &Arc<Shared<S>>) -> Result<Arc<Self>> {
+        use wireless_ath12k::ce_profile::{DISABLE_INTERRUPT, HOST};
+        let mut workers = core::array::from_fn(|_| None);
+        for (index, (worker, profile)) in workers.iter_mut().zip(HOST).enumerate() {
+            if profile.source_entries != 0 && profile.flags & DISABLE_INTERRUPT != 0 {
+                let pipe = u8::try_from(index).map_err(|_| EINVAL)?;
+                *worker = Some(Worker::new(Identity { boot, pipe }, shared.clone(), None)?);
+            }
+        }
+        Ok(Arc::new(Self { boot, workers }, GFP_KERNEL)?)
+    }
+
+    fn request(&self, identity: Identity) -> core::result::Result<(), ce_irq::Error> {
+        if identity.boot != self.boot {
+            return Err(ce_irq::Error::WrongBoot);
+        }
+        if let Some(worker) = self
+            .workers
+            .get(usize::from(identity.pipe))
+            .ok_or(ce_irq::Error::Pipe)?
+        {
+            Worker::request_poll(worker)?;
+        }
+        Ok(())
+    }
+
+    fn join(&self) {
+        for worker in self.workers.iter().flatten() {
+            worker.flush();
+        }
+    }
+}
+
+/// A non-owning shutdown handle for requesting service on a poll-only
+/// TX pipe. The shared gate rejects all requests after closure.
+pub struct PollReporter<S: Service>(Arc<Pollers<S>>);
+
+impl<S: Service> PollReporter<S> {
+    pub fn request(&self, identity: Identity) -> core::result::Result<(), ce_irq::Error> {
+        self.0.request(identity)
     }
 }
 
@@ -318,6 +393,7 @@ pub struct Irqs<S: Service> {
     lines: Lines,
     shared: Arc<Shared<S>>,
     registrations: [Option<Registration<S>>; PIPE_COUNT],
+    pollers: Arc<Pollers<S>>,
 }
 
 impl<S: Service> Irqs<S> {
@@ -331,11 +407,16 @@ impl<S: Service> Irqs<S> {
     /// never from one of these handlers or workers.
     pub unsafe fn register(boot: BootIdentity, lines: Lines, service: S) -> Result<Self> {
         let shared = Shared::new(boot, lines, service)?;
+        let pollers = Pollers::new(boot, &shared)?;
         let mut registrations = core::array::from_fn(|_| None);
         for (index, registration) in registrations.iter_mut().enumerate() {
             let pipe = u8::try_from(index).map_err(|_| EINVAL)?;
             if let Some(line) = lines.line(pipe) {
-                let worker = Worker::new(Identity { boot, pipe }, shared.clone())?;
+                let worker = Worker::new(
+                    Identity { boot, pipe },
+                    shared.clone(),
+                    Some(pollers.clone()),
+                )?;
                 *registration = Some(Registration::new(line, worker)?);
             }
         }
@@ -344,6 +425,7 @@ impl<S: Service> Irqs<S> {
             lines,
             shared,
             registrations,
+            pollers,
         })
     }
 
@@ -379,6 +461,7 @@ impl<S: Service> Irqs<S> {
         for registration in self.registrations.iter().flatten() {
             registration.worker.flush();
         }
+        self.pollers.join();
         let state = self.shared.state.lock();
         if !state.gate.drained()
             || state.pending.iter().any(Option::is_some)
@@ -389,15 +472,10 @@ impl<S: Service> Irqs<S> {
         Ok(())
     }
 
-    /// Query poll-only CE admission. The caller must independently own
-    /// and join its polling callback (for example the HTC TX ingress path).
-    pub fn poll_tx_allowed(&self, identity: Identity) -> Result<bool> {
-        self.shared
-            .state
-            .lock()
-            .gate
-            .poll_tx(identity)
-            .map_err(|_| EINVAL)
+    /// Request deferred polling after a successful TX publication, or
+    /// retain a reporter for callers that do not own IRQ registration.
+    pub fn poll_reporter(&self) -> PollReporter<S> {
+        PollReporter(self.pollers.clone())
     }
 }
 

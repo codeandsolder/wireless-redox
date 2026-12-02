@@ -136,6 +136,16 @@ impl<S: Service> WorkItem for Worker<S> {
     }
 }
 
+/// A reporting reference is not a shutdown owner. It can be held by the
+/// IRQ service without closing or joining the retry worker when dropped.
+pub struct Reporter<S: Service>(Arc<Worker<S>>);
+
+impl<S: Service> Reporter<S> {
+    pub fn update(&self, identity: Identity, needed: u32) -> Result<(), ce_refill::Error> {
+        Worker::update(&self.0, identity, needed)
+    }
+}
+
 /// One device's actual refill retry work. Drop and join must occur in
 /// process context, outside all pipe locks and outside this worker.
 pub struct Refill<S: Service>(Arc<Worker<S>>);
@@ -143,6 +153,10 @@ pub struct Refill<S: Service>(Arc<Worker<S>>);
 impl<S: Service> Refill<S> {
     pub fn new(boot: BootIdentity, service: S) -> Result<Self> {
         Ok(Self(Worker::new(boot, service)?))
+    }
+
+    pub fn reporter(&self) -> Reporter<S> {
+        Reporter(self.0.clone())
     }
 
     /// Report actual debt while holding the pipe owner serialization.

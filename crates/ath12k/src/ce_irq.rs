@@ -98,9 +98,17 @@ enum IrqState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Pipe {
-    PollOnly,
-    Interrupt { line: NonZeroU32, state: IrqState },
+struct Pipe {
+    line: Option<NonZeroU32>,
+    active: bool,
+    state: IrqState,
+    retrigger: bool,
+}
+
+impl Pipe {
+    const fn poll_only(self) -> bool {
+        self.active && self.line.is_none()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -195,11 +203,11 @@ impl Gate {
         Self {
             boot,
             phase: Phase::Initial,
-            pipes: lines.0.map(|line| {
-                line.map_or(Pipe::PollOnly, |line| Pipe::Interrupt {
-                    line,
-                    state: IrqState::Masked,
-                })
+            pipes: core::array::from_fn(|index| Pipe {
+                line: lines.0[index],
+                active: lines.0[index].is_some() || HOST[index].source_entries != 0,
+                state: IrqState::Masked,
+                retrigger: false,
             }),
             serial: 0,
         }
@@ -216,15 +224,16 @@ impl Gate {
         Ok(index)
     }
 
-    fn work_index(&self, work: &Queued, expected: IrqState) -> Result<(usize, NonZeroU32), Error> {
+    fn work_index(&self, work: &Queued, expected: IrqState) -> Result<usize, Error> {
         let index = self.index(work.identity)?;
-        match self.pipes[index] {
-            Pipe::Interrupt { line, state } if state == expected => Ok((index, line)),
-            _ => Err(Error::StaleWork),
+        if self.pipes[index].active && self.pipes[index].state == expected {
+            Ok(index)
+        } else {
+            Err(Error::StaleWork)
         }
     }
 
-    /// Enable exactly the registered interrupt-driven pipes once.
+    /// Open all service lanes and enable registered IRQs once.
     ///
     /// # Errors
     /// Rejects any restart of an existing boot's gate.
@@ -234,9 +243,11 @@ impl Gate {
         }
         self.phase = Phase::Open;
         for pipe in &mut self.pipes {
-            if let Pipe::Interrupt { line, state } = pipe {
-                *state = IrqState::Armed;
-                io.unmask(*line);
+            if pipe.active {
+                pipe.state = IrqState::Armed;
+                if let Some(line) = pipe.line {
+                    io.unmask(line);
+                }
             }
         }
         Ok(())
@@ -253,30 +264,56 @@ impl Gate {
         io: &mut impl Io,
     ) -> Result<Option<Queued>, Error> {
         let index = self.index(identity)?;
-        let Pipe::Interrupt {
-            line,
-            state: IrqState::Armed,
-        } = self.pipes[index]
-        else {
-            return Ok(None);
-        };
-        if self.phase != Phase::Open {
+        if self.pipes[index].line.is_none() {
             return Ok(None);
         }
-        let Some(serial) = self.serial.checked_add(1).and_then(NonZeroU64::new) else {
-            self.pipes[index] = Pipe::Interrupt {
-                line,
-                state: IrqState::Masked,
-            };
+        self.claim(index, identity, io)
+    }
+
+    /// Request deferred service for an interrupt-disabled TX pipe.
+    ///
+    /// A trigger while running requires another snapshot even if that pass
+    /// saw no remaining completions. A queued trigger is already covered by
+    /// its forthcoming snapshot. No physical IRQ operation is performed.
+    ///
+    /// # Errors
+    /// Rejects stale boot, invalid pipe or exhausted work serials.
+    pub fn request_poll(
+        &mut self,
+        identity: Identity,
+        io: &mut impl Io,
+    ) -> Result<Option<Queued>, Error> {
+        let index = self.index(identity)?;
+        let pipe = &mut self.pipes[index];
+        if !pipe.poll_only() || self.phase != Phase::Open {
+            return Ok(None);
+        }
+        if matches!(pipe.state, IrqState::Running(_)) {
+            pipe.retrigger = true;
+            return Ok(None);
+        }
+        self.claim(index, identity, io)
+    }
+
+    fn claim(
+        &mut self,
+        index: usize,
+        identity: Identity,
+        io: &mut impl Io,
+    ) -> Result<Option<Queued>, Error> {
+        let pipe = &mut self.pipes[index];
+        if self.phase != Phase::Open || pipe.state != IrqState::Armed {
+            return Ok(None);
+        }
+        if let Some(line) = pipe.line {
             io.mask_nosync(line);
+        }
+        let Some(serial) = self.serial.checked_add(1).and_then(NonZeroU64::new) else {
+            pipe.state = IrqState::Masked;
             return Err(Error::SerialExhausted);
         };
         self.serial = serial.get();
-        self.pipes[index] = Pipe::Interrupt {
-            line,
-            state: IrqState::Queued(serial),
-        };
-        io.mask_nosync(line);
+        pipe.state = IrqState::Queued(serial);
         Ok(Some(Queued {
             identity,
             serial,
@@ -290,7 +327,7 @@ impl Gate {
     /// # Errors
     /// Rejects stale or mismatched work, retaining the ticket.
     pub fn begin(&mut self, queued: Queued) -> Result<Option<Running>, WorkError<Queued>> {
-        let (index, line) = match self.work_index(&queued, IrqState::Queued(queued.serial)) {
+        let index = match self.work_index(&queued, IrqState::Queued(queued.serial)) {
             Ok(binding) => binding,
             Err(reason) => {
                 return Err(WorkError {
@@ -300,16 +337,10 @@ impl Gate {
             }
         };
         if self.phase == Phase::Open {
-            self.pipes[index] = Pipe::Interrupt {
-                line,
-                state: IrqState::Running(queued.serial),
-            };
+            self.pipes[index].state = IrqState::Running(queued.serial);
             Ok(Some(Running(queued)))
         } else {
-            self.pipes[index] = Pipe::Interrupt {
-                line,
-                state: IrqState::Masked,
-            };
+            self.pipes[index].state = IrqState::Masked;
             Ok(None)
         }
     }
@@ -326,7 +357,7 @@ impl Gate {
         disposition: Disposition,
         io: &mut impl Io,
     ) -> Result<Option<Queued>, WorkError<Running>> {
-        let (index, line) = match self.work_index(&running.0, IrqState::Running(running.0.serial)) {
+        let index = match self.work_index(&running.0, IrqState::Running(running.0.serial)) {
             Ok(binding) => binding,
             Err(reason) => {
                 return Err(WorkError {
@@ -336,6 +367,13 @@ impl Gate {
             }
         };
         let mut queued = running.0;
+        let pipe = &mut self.pipes[index];
+        let retrigger = core::mem::take(&mut pipe.retrigger);
+        let disposition = if retrigger && disposition != Disposition::Fault {
+            Disposition::Continue(Schedule::Immediate)
+        } else {
+            disposition
+        };
         let (state, next) = if self.phase == Phase::Open {
             match disposition {
                 Disposition::Rearm => (IrqState::Armed, None),
@@ -348,8 +386,10 @@ impl Gate {
         } else {
             (IrqState::Masked, None)
         };
-        self.pipes[index] = Pipe::Interrupt { line, state };
-        if state == IrqState::Armed {
+        pipe.state = state;
+        if state == IrqState::Armed
+            && let Some(line) = pipe.line
+        {
             io.unmask(line);
         }
         Ok(next)
@@ -362,15 +402,14 @@ impl Gate {
     pub fn close(&mut self, io: &mut impl Io) -> Closed {
         self.phase = Phase::Closed;
         let lines = self.pipes.each_mut().map(|pipe| {
-            if let Pipe::Interrupt { line, state } = pipe {
-                if *state == IrqState::Armed {
-                    *state = IrqState::Masked;
-                    io.mask_nosync(*line);
+            pipe.retrigger = false;
+            if pipe.state == IrqState::Armed {
+                pipe.state = IrqState::Masked;
+                if let Some(line) = pipe.line {
+                    io.mask_nosync(line);
                 }
-                Some(*line)
-            } else {
-                None
             }
+            pipe.line
         });
         Closed {
             boot: self.boot,
@@ -384,7 +423,7 @@ impl Gate {
     /// # Errors
     /// Requires closed admission and the exact still-queued operation.
     pub fn cancel(&mut self, queued: Queued) -> Result<(), WorkError<Queued>> {
-        let (index, line) = match self.work_index(&queued, IrqState::Queued(queued.serial)) {
+        let index = match self.work_index(&queued, IrqState::Queued(queued.serial)) {
             Ok(binding) => binding,
             Err(reason) => {
                 return Err(WorkError {
@@ -399,10 +438,7 @@ impl Gate {
                 work: queued,
             });
         }
-        self.pipes[index] = Pipe::Interrupt {
-            line,
-            state: IrqState::Masked,
-        };
+        self.pipes[index].state = IrqState::Masked;
         Ok(())
     }
 
@@ -416,28 +452,6 @@ impl Gate {
     /// join timers and other callbacks, and establish DMA quiescence.
     #[must_use = "verify the software CE work is retired before freeing resources"]
     pub fn drained(&self) -> bool {
-        self.phase == Phase::Closed
-            && self.pipes.iter().all(|pipe| {
-                matches!(
-                    pipe,
-                    Pipe::PollOnly
-                        | Pipe::Interrupt {
-                            state: IrqState::Masked,
-                            ..
-                        }
-                )
-            })
-    }
-
-    /// Interrupt-disabled TX (CE4 on Wave 7) is serviced by polling
-    /// while the transport is open, never after closing admission.
-    ///
-    /// # Errors
-    /// Rejects wrong boot and invalid pipe.
-    pub fn poll_tx(&self, identity: Identity) -> Result<bool, Error> {
-        let index = self.index(identity)?;
-        Ok(self.phase == Phase::Open
-            && self.pipes[index] == Pipe::PollOnly
-            && HOST[index].source_entries != 0)
+        self.phase == Phase::Closed && self.pipes.iter().all(|pipe| pipe.state == IrqState::Masked)
     }
 }
