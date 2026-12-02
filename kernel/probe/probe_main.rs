@@ -21,6 +21,10 @@ mod ce;
 #[path = "../adapter/streaming.rs"]
 mod streaming;
 
+#[allow(dead_code, reason = "compile-only kernel IRQ adapter qualification")]
+#[path = "../adapter/irq.rs"]
+mod irq;
+
 module! {
     type: WirelessRedoxProbe,
     name: "wireless_redox_probe",
