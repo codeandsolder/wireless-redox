@@ -1631,3 +1631,279 @@ fn datapath_preflights_every_region_and_boot_before_mmio() -> Result<(), String>
     }
     Ok(())
 }
+
+fn lmac_memory(
+    chip: wireless_ath12k::ce_hw::Chip,
+) -> Result<wireless_ath12k::dp_lmac::Memory, String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        dp_lmac::Memory,
+        srng_hw::{DmaRegion, Msi},
+    };
+    Ok(Memory {
+        rings: [
+            check(DmaRegion::new(0x1010_0000, 32768))?,
+            check(DmaRegion::new(0x1012_0000, 65536))?,
+            check(DmaRegion::new(0x1014_0000, 129_472))?,
+        ],
+        write_pointers: check(DmaRegion::new(0x1016_0000, 256))?,
+        monitor_msi: (chip == Chip::Qcn6432).then_some(Msi {
+            address: 0x2000_0000,
+            data: 2,
+        }),
+    })
+}
+
+#[test]
+fn lmac_profiles_preserve_exact_geometry_and_pointer_slots() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        dp_lmac::{Kind, Plan},
+        wmi_init::MemoryProfile,
+    };
+    let endpoint = Endpoint::new(1).ok_or("endpoint")?;
+    for chip in [Chip::Ipq5332, Chip::Qcn6432] {
+        for profile in [
+            MemoryProfile::Default,
+            MemoryProfile::Low512,
+            MemoryProfile::Low256,
+        ] {
+            let init = wmi_fixture::profile_plan(PIPE.boot, endpoint, chip, profile)?;
+            let hardware = wmi_fixture::hardware(init)?;
+            let memory = lmac_memory(chip)?;
+            let plan = check(Plan::new(&hardware, memory))?;
+            let mut expected = Vec::new();
+            for (index, (ring, kind)) in plan
+                .rings()
+                .iter()
+                .zip([Kind::Refill, Kind::MonitorBuffer, Kind::MonitorDestination])
+                .enumerate()
+            {
+                let setup = ring.setup();
+                assert_eq!(ring.kind, kind);
+                assert_eq!(
+                    u32::from(setup.geometry.entries().get()),
+                    kind.entries(profile)
+                );
+                assert_eq!(u32::from(setup.geometry.entry_bytes()), kind.entry_bytes());
+                assert_eq!(
+                    ring.memory,
+                    check(
+                        memory.rings[index].slice(0, kind.entries(profile) * kind.entry_bytes())
+                    )?
+                );
+                assert_eq!(
+                    ring.remote,
+                    check(hardware.read_pointers().slice(kind.id() * 4, 4))?
+                );
+                assert_eq!(
+                    ring.host,
+                    check(memory.write_pointers.slice((kind.id() - 160) * 4, 4))?
+                );
+                let destination = kind == Kind::MonitorDestination;
+                let (head, tail) = if destination {
+                    (ring.remote, ring.host)
+                } else {
+                    (ring.host, ring.remote)
+                };
+                assert_eq!(
+                    (setup.addresses.head, setup.addresses.tail),
+                    (head.address(), tail.address())
+                );
+                assert_eq!(setup.route.pdev, 1);
+                assert_eq!(setup.interrupt.batch_entries, u32::from(destination));
+                assert_eq!(
+                    setup.interrupt.timer_us,
+                    if destination { 256 } else { 500 }
+                );
+                assert_eq!(
+                    setup.interrupt.low_threshold,
+                    if destination {
+                        None
+                    } else {
+                        Some(check(u16::try_from(kind.entries(profile) / 8))?)
+                    }
+                );
+                expected.extend([
+                    DpWrite::Zero(ring.memory),
+                    DpWrite::Zero(ring.remote),
+                    DpWrite::Zero(ring.host),
+                ]);
+            }
+            expected.push(DpWrite::Barrier);
+            let mut io = DpIo::default();
+            let initialized = check(plan.initialize(&mut io))?;
+            assert_eq!(initialized.init(), &init);
+            assert_eq!(io.trace, expected);
+            for fail_at in 0..expected.len() {
+                let mut failed = DpIo {
+                    trace: Vec::new(),
+                    fail_at: Some(fail_at),
+                };
+                assert_eq!(
+                    check(Plan::new(&hardware, memory))?
+                        .initialize(&mut failed)
+                        .err(),
+                    Some("bus")
+                );
+                assert_eq!(failed.trace, expected[..fail_at]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn lmac_preflight_rejects_overlaps_short_storage_and_irq_mismatch() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        dp_lmac::{Error, Plan},
+        srng_hw::{self, DmaRegion},
+    };
+    let init = wmi_fixture::plan(PIPE.boot, Endpoint::new(1).ok_or("endpoint")?)?;
+    let hardware = wmi_fixture::hardware(init)?;
+    let memory = lmac_memory(Chip::Qcn6432)?;
+    let mut invalid = memory;
+    invalid.rings[1] = invalid.rings[0];
+    assert_eq!(
+        Plan::new(&hardware, invalid).err(),
+        Some(Error::Hardware(srng_hw::Error::Overlap))
+    );
+    invalid = memory;
+    invalid.rings[0] = hardware.rings()[0].ring;
+    assert_eq!(
+        Plan::new(&hardware, invalid).err(),
+        Some(Error::Hardware(srng_hw::Error::Overlap))
+    );
+    invalid = memory;
+    invalid.write_pointers = check(DmaRegion::new(0x1016_0000, 96))?;
+    assert_eq!(
+        Plan::new(&hardware, invalid).err(),
+        Some(Error::Hardware(srng_hw::Error::Extent))
+    );
+    invalid = memory;
+    invalid.monitor_msi = None;
+    assert_eq!(Plan::new(&hardware, invalid).err(), Some(Error::Interrupt));
+    Ok(())
+}
+
+#[test]
+fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
+    use wireless_ath12k::{
+        dp_lmac::{Plan, Step},
+        htt::MetadataVersion,
+    };
+    let (mut transport, _) = radio_initialized()?;
+    let init = *transport.radio_ready().ok_or("radio")?.plan();
+    let hardware = wmi_fixture::hardware(init)?;
+    let rings = check(
+        check(Plan::new(&hardware, lmac_memory(init.chip())?))?.initialize(&mut DpIo::default()),
+    )?;
+    assert_eq!(
+        transport.begin_lmac(&rings),
+        Err(transport::Error::HttNotReady)
+    );
+    let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    check(transport.published(frame.into_reservation()))?;
+    check(transport.receive(PIPE.boot, 5, &[0, 0, 3, 0]))?;
+    check(transport.begin_lmac(&rings))?;
+    assert_eq!(
+        transport.begin_lmac(&rings),
+        Err(transport::Error::LmacAlreadyStarted)
+    );
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    for (index, step) in [
+        Step::Refill,
+        Step::MonitorBuffer,
+        Step::CompactFilter,
+        Step::MonitorDestination,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(transport.lmac_step(), Some(step));
+        assert!(!transport.lmac_published());
+        let frame = check(transport.prepare_lmac())?.ok_or("frame")?;
+        let expected = frame.bytes()[8..].to_vec();
+        assert_lmac_payload(step, &expected, &rings)?;
+        let length = check(u16::try_from(frame.bytes().len()))?;
+        let owner = check(u32::try_from(index))? + 1;
+        let mut pending = [Some(ce_owner::HtcSend {
+            buffer: buffer(owner, length)?.ok_or("buffer")?,
+            reservation: frame.into_reservation(),
+        })];
+        backend.fail(true);
+        assert_eq!(
+            tx.submit_htc(TX_PIPE, &mut transport, &mut pending),
+            Err(IoError::Io("write"))
+        );
+        assert_eq!(transport.lmac_step(), Some(step));
+        check(transport.cancel(pending[0].take().ok_or("pending")?.reservation))?;
+        let retry = check(transport.prepare_lmac())?.ok_or("retry")?;
+        assert_eq!(&retry.bytes()[8..], expected);
+        pending[0] = Some(ce_owner::HtcSend {
+            buffer: buffer(owner, length)?.ok_or("buffer")?,
+            reservation: retry.into_reservation(),
+        });
+        backend.fail(false);
+        assert_eq!(
+            check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending))?,
+            1
+        );
+        backend.remote((owner % 4) * 4);
+        assert_eq!(check(tx.refresh(TX_PIPE))?, 1);
+        assert_eq!(
+            check(tx.complete(TX_PIPE))?.ok_or("complete")?.into_owner(),
+            owner
+        );
+    }
+    assert!(transport.lmac_published());
+    assert_eq!(transport.lmac_step(), Some(Step::Complete));
+    assert!(check(transport.prepare_lmac())?.is_none());
+    Ok(())
+}
+
+fn assert_lmac_payload(
+    step: wireless_ath12k::dp_lmac::Step,
+    expected: &[u8],
+    rings: &wireless_ath12k::dp_lmac::Initialized,
+) -> Result<(), String> {
+    use wireless_ath12k::dp_lmac::Step;
+    if step == Step::CompactFilter {
+        assert_eq!(
+            expected,
+            [
+                0x1400_010c_u32,
+                2048,
+                0,
+                0,
+                0x0100_0000,
+                0x0124_0000,
+                13,
+                128,
+                0x0030_0000,
+                0,
+                0,
+                0x0080_0000,
+                0,
+                0,
+                0x0ffc,
+                0x0001_3441,
+                0
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+        );
+    } else {
+        let ring_index = match step {
+            Step::Refill => 0,
+            Step::MonitorBuffer => 1,
+            _ => 2,
+        };
+        assert_eq!(expected, check(rings.rings()[ring_index].setup().encode())?);
+    }
+    Ok(())
+}

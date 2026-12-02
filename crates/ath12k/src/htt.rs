@@ -52,6 +52,7 @@ pub enum Error {
     InvalidLowThreshold,
     UnalignedAddress,
     InvalidPdevMask,
+    InvalidFilter,
 }
 
 /// HTT-facing ring direction, distinct from DMA mapping direction.
@@ -400,5 +401,113 @@ impl<'a> Event<'a> {
             }
             _ => Ok(Self::Unknown { id: *id, bytes }),
         }
+    }
+}
+
+/// Explicit offsets in the RX buffer, in bytes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RxOffsets {
+    pub packet: u16,
+    pub header: u16,
+    pub mpdu_end: u16,
+    pub mpdu_start: u16,
+    pub msdu_end: u16,
+    pub msdu_start: u16,
+    pub attention: u16,
+}
+
+/// Selected compact TLV words. Both start and MSDU-end masks must be nonzero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompactMasks {
+    pub mpdu_start: u16,
+    pub mpdu_end: u8,
+    pub msdu_end: u32,
+}
+
+pub const RX_FILTER_BYTES: usize = 68;
+
+/// RX ring selection, independent of the number of descriptors in the ring.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RxFilter {
+    pub route: Route,
+    pub swaps: Swaps,
+    pub buffer_bytes: u16,
+    /// Management, control and data capture lengths, in firmware units.
+    pub capture_lengths: [u8; 3],
+    pub packet_flags: [u32; 4],
+    pub tlvs: u32,
+    pub offsets: Option<RxOffsets>,
+    pub compact: Option<CompactMasks>,
+    pub drop_threshold: Option<u16>,
+    pub logs: [bool; 3],
+    pub packet_tlv_offset: Option<u16>,
+    pub monitor_enabled: bool,
+}
+
+impl RxFilter {
+    /// Encode the complete RX ring selection command.
+    ///
+    /// # Errors
+    /// Rejects unrepresentable capture lengths, offsets, thresholds and masks.
+    pub fn encode(self) -> Result<[u8; RX_FILTER_BYTES], Error> {
+        if self.buffer_bytes == 0
+            || self.capture_lengths.iter().any(|length| *length > 7)
+            || self
+                .drop_threshold
+                .is_some_and(|threshold| threshold > 1023)
+            || self.packet_tlv_offset.is_some_and(|offset| offset > 0x3fff)
+            || self.compact.is_some_and(|mask| {
+                mask.mpdu_start == 0
+                    || mask.mpdu_end > 7
+                    || mask.msdu_end == 0
+                    || mask.msdu_end > 0x1_ffff
+            })
+        {
+            return Err(Error::InvalidFilter);
+        }
+        let offsets = self.offsets.unwrap_or_default();
+        let masks = self.compact.map_or([0, 0], |mask| {
+            [
+                u32::from(mask.mpdu_start) | (u32::from(mask.mpdu_end) << 16),
+                mask.msdu_end,
+            ]
+        });
+        let [management, control, data] = self.capture_lengths.map(u32::from);
+        let [log_management, log_control, log_data] = self.logs.map(u32::from);
+        let words = [
+            0x0c | (u32::from(self.route.pdev) << 8)
+                | ((self.route.id as u32) << 16)
+                | (u32::from(self.swaps.msi) << 24)
+                | (u32::from(self.swaps.tlv) << 25)
+                | (u32::from(self.offsets.is_some()) << 26)
+                | (u32::from(self.drop_threshold.is_some()) << 27)
+                | (u32::from(self.monitor_enabled) << 28),
+            u32::from(self.buffer_bytes) | (management << 16) | (control << 19) | (data << 22),
+            self.packet_flags[0],
+            self.packet_flags[1],
+            self.packet_flags[2],
+            self.packet_flags[3],
+            self.tlvs,
+            u32::from(offsets.packet) | (u32::from(offsets.header) << 16),
+            u32::from(offsets.mpdu_end) | (u32::from(offsets.mpdu_start) << 16),
+            u32::from(offsets.msdu_end) | (u32::from(offsets.msdu_start) << 16),
+            u32::from(offsets.attention),
+            u32::from(self.drop_threshold.unwrap_or_default())
+                | (log_management << 17)
+                | (log_control << 18)
+                | (log_data << 19)
+                | (u32::from(self.compact.is_some()) << 23),
+            0,
+            0,
+            masks[0],
+            masks[1],
+            u32::from(self.packet_tlv_offset.is_some())
+                | (u32::from(self.packet_tlv_offset.unwrap_or_default()) << 1),
+        ];
+        let mut output = [0; RX_FILTER_BYTES];
+        for (destination, source) in output.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *destination = source.to_le_bytes();
+        }
+        Ok(output)
     }
 }

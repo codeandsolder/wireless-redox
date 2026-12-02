@@ -111,6 +111,7 @@ pub struct Memory {
 pub struct Plan {
     init: wmi_init::Plan,
     cmem: Cmem,
+    read_pointers: DmaRegion,
     rings: [srng_hw::Plan; REO_COUNT],
 }
 
@@ -138,6 +139,7 @@ impl Plan {
         Ok(Self {
             init,
             cmem,
+            read_pointers: memory.read_pointers,
             rings: [
                 build(0, first, irq0)?,
                 build(1, second, irq1)?,
@@ -162,6 +164,7 @@ impl Plan {
         Ok(Initialized {
             init: self.init,
             cmem: self.cmem,
+            read_pointers: self.read_pointers,
             rings: parameters,
         })
     }
@@ -207,6 +210,7 @@ fn reo_plan(
 pub struct Initialized {
     init: wmi_init::Plan,
     cmem: Cmem,
+    read_pointers: DmaRegion,
     rings: [Parameters; REO_COUNT],
 }
 
@@ -219,6 +223,11 @@ impl Initialized {
     #[must_use = "use the configured CMEM aperture for cookie page setup"]
     pub const fn cmem(&self) -> Cmem {
         self.cmem
+    }
+
+    #[must_use = "reuse the same device-wide pointer table for LMAC rings"]
+    pub const fn read_pointers(&self) -> DmaRegion {
+        self.read_pointers
     }
 
     #[must_use = "construct consumers with the actual initialized DMA geometry"]
