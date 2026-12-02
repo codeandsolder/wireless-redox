@@ -18,16 +18,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn sample(i: u32, stdout: &mut impl Write) -> Result<(), Box<dyn std::error::Error>> {
-    let kinds = [Kind::Ap, Kind::Station, Kind::Ibss, Kind::Monitor];
-    let subtypes = [
-        Subtype::None,
-        Subtype::P2pDevice,
-        Subtype::P2pClient,
-        Subtype::P2pGo,
-        Subtype::ProxyStation,
-        Subtype::MeshNon11s,
-        Subtype::Mesh11s,
-    ];
     let mac = [2, 3, 4, 5, 6, 7];
     let mld = [2, 8, 9, 10, 11, 12];
     let ssid: Vec<u8> = (0..32).collect();
@@ -54,25 +44,7 @@ fn sample(i: u32, stdout: &mut impl Write) -> Result<(), Box<dyn std::error::Err
         flags: 1 << (i % 5),
         transmitting_vdev: 100 + i,
     };
-    let create = Create {
-        target,
-        kind: kinds[usize::from(small(4)?)],
-        subtype: subtypes[usize::from(small(7)?)],
-        address: mac,
-        streams_2g: Streams {
-            tx: small(4)?,
-            rx: small(8)?,
-        },
-        streams_5g: Streams {
-            tx: small(8)?,
-            rx: small(4)?,
-        },
-        mbssid,
-        stats_id: flag(1).then_some(small(48)?),
-        mld: flag(2).then_some(mld),
-    };
-    let len = create.write(&mut buffer).map_err(|e| format!("{e:?}"))?;
-    stdout.write_all(&buffer[..len])?;
+    write_create(i, target, mbssid, stdout, &mut buffer)?;
     let flags = [
         (1, 7),
         (2, 8),
@@ -145,5 +117,48 @@ fn sample(i: u32, stdout: &mut impl Write) -> Result<(), Box<dyn std::error::Err
     for simple in [Simple::Down, Simple::Stop, Simple::Delete] {
         stdout.write_all(&simple.encode(target))?;
     }
+    Ok(())
+}
+
+fn write_create(
+    i: u32,
+    target: VifTarget,
+    mbssid: Mbssid,
+    stdout: &mut impl Write,
+    buffer: &mut [u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let kinds = [Kind::Ap, Kind::Station, Kind::Ibss, Kind::Monitor];
+    let subtypes = [
+        Subtype::None,
+        Subtype::P2pDevice,
+        Subtype::P2pClient,
+        Subtype::P2pGo,
+        Subtype::ProxyStation,
+        Subtype::MeshNon11s,
+        Subtype::Mesh11s,
+    ];
+    let mac = [2, 3, 4, 5, 6, 7];
+    let mld = [2, 8, 9, 10, 11, 12];
+    let flag = |bit| i & bit != 0;
+    let small = |modulus| u8::try_from(i % modulus);
+    let create = Create {
+        target,
+        kind: kinds[usize::from(small(4)?)],
+        subtype: subtypes[usize::from(small(7)?)],
+        address: mac,
+        streams_2g: Streams {
+            tx: small(4)?,
+            rx: small(8)?,
+        },
+        streams_5g: Streams {
+            tx: small(8)?,
+            rx: small(4)?,
+        },
+        mbssid,
+        stats_id: flag(1).then_some(small(48)?),
+        mld: flag(2).then_some(mld),
+    };
+    let len = create.write(buffer).map_err(|e| format!("{e:?}"))?;
+    stdout.write_all(&buffer[..len])?;
     Ok(())
 }
