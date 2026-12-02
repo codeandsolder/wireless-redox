@@ -196,6 +196,11 @@ impl Retry {
         self.begin(ticket).map(|_| ())
     }
 
+    #[must_use = "do not admit another refill attempt after closure"]
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     #[must_use = "join actual work before freeing ring or timer resources"]
     pub const fn drained(&self) -> bool {
         self.closed && matches!(self.state, State::Idle)

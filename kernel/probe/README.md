@@ -67,3 +67,23 @@ hardware DMA fencing, long-lived cross-context ring integration, page
 pools, or firmware transport.
 The diagnostic never invokes the hardware-facing adapter. Actual target
 compilation and link qualification remain pending.
+
+## CE IRQ and refill work
+
+The compile-only modules `kernel/adapter/irq.rs` and
+`kernel/adapter/refill.rs` connect the native generation-bound gates to
+the target Linux IRQ/workqueue APIs. The IRQ set registers each actual
+dedicated GIC line with NO_AUTOEN and preallocates one delayed work item
+per line. An IRQ-save raw spinlock serializes the small gate and queue
+handoff, not packet work. Continuations keep the line masked; a pending
+destination-pointer visibility retry delays one jiffy. The refill retry
+uses a single delayed work item per device and the original 50-jiffy
+interval. The service must update debt under its ring serialization.
+Close prevents new scheduling and rearming; join synchronizes each
+registered IRQ and flushes the actual delayed work outside all locks.
+Flushing rather than cancellation returns queued Arc references through
+the Rust work trampoline. The platform must still join poll-only TX,
+NAPI, QRTR and other callbacks and actually fence all device DMA before
+releasing any mappings. IRQ-domain acquisition and the service callback
+implementation are platform obligations. These modules remain subject to
+target Kbuild qualification; host CI only qualifies the native gates.

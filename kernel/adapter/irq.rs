@@ -38,7 +38,7 @@ unsafe extern "C" {
     fn wireless_redox_raw_lock_assert_held(lock: *mut bindings::raw_spinlock_t);
 }
 
-struct IrqSave;
+pub(super) struct IrqSave;
 
 // SAFETY: the raw kernel spinlock provides CPU exclusion, including when
 // the same lock is acquired from a hard IRQ. Its irqsave/restore pair
@@ -203,7 +203,7 @@ impl<S: Service> Worker<S> {
 
 /// Force a pending delayed callback to run and join it. Unlike cancellation,
 /// this allows the Rust WorkItem trampoline to reclaim its queued Arc.
-fn flush<T: WorkItem>(work: &DelayedWork<T>) {
+pub(super) fn flush<T: WorkItem>(work: &DelayedWork<T>) {
     // SAFETY: the caller holds the pinned worker alive; the work pointer
     // is embedded in this exact DelayedWork for the synchronous flush.
     unsafe {
