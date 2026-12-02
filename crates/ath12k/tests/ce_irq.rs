@@ -12,13 +12,7 @@ const BOOT: BootIdentity = BootIdentity {
 };
 
 fn inventory() -> [Option<NonZeroU32>; 12] {
-    core::array::from_fn(|index| {
-        if [0, 1, 2, 3, 5, 9].contains(&index) {
-            NonZeroU32::new(100 + index as u32 * 3)
-        } else {
-            None
-        }
-    })
+    [100, 103, 106, 109, 0, 115, 0, 0, 0, 127, 0, 0].map(NonZeroU32::new)
 }
 
 const fn pipe(pipe: u8) -> Identity {
@@ -28,8 +22,8 @@ const fn pipe(pipe: u8) -> Identity {
 #[derive(Debug, Default)]
 struct Backend {
     depth: [u8; 12],
-    masks: Vec<u8>,
-    unmasks: Vec<u8>,
+    masks: Vec<u32>,
+    unmasks: Vec<u32>,
 }
 
 impl Backend {
@@ -43,14 +37,14 @@ impl Backend {
 
 impl Io for Backend {
     fn mask_nosync(&mut self, line: NonZeroU32) {
-        let pipe = ((line.get() - 100) / 3) as u8;
-        self.depth[usize::from(pipe)] += 1;
-        self.masks.push(pipe);
+        let pipe = ((line.get() - 100) / 3) as usize;
+        self.depth[pipe] += 1;
+        self.masks.push(line.get());
     }
     fn unmask(&mut self, line: NonZeroU32) {
-        let pipe = ((line.get() - 100) / 3) as u8;
-        self.depth[usize::from(pipe)] -= 1;
-        self.unmasks.push(pipe);
+        let pipe = ((line.get() - 100) / 3) as usize;
+        self.depth[pipe] -= 1;
+        self.unmasks.push(line.get());
     }
 }
 
@@ -60,7 +54,7 @@ fn shutdown_cannot_double_mask_or_rearm_running_work() -> Result<(), Error> {
     let mut io = Backend::registered();
     assert!(gate.interrupt(pipe(1), &mut io)?.is_none());
     gate.start(&mut io)?;
-    assert_eq!(io.unmasks, [0, 1, 2, 3, 5, 9]);
+    assert_eq!(io.unmasks, [100, 103, 106, 109, 115, 127]);
     assert!(gate.poll_tx(pipe(4))?);
     assert!(!gate.poll_tx(pipe(3))?);
     let queued = gate.interrupt(pipe(1), &mut io)?.ok_or(Error::State)?;
@@ -81,7 +75,7 @@ fn shutdown_cannot_double_mask_or_rearm_running_work() -> Result<(), Error> {
             .collect::<Vec<_>>(),
         [100, 103, 106, 109, 115, 127]
     );
-    assert_eq!(io.masks, [1, 2, 3, 0, 5, 9]);
+    assert_eq!(io.masks, [103, 106, 109, 100, 115, 127]);
     assert_eq!(io.depth, [1; 12]);
     assert!(!gate.poll_tx(pipe(4))?);
     assert!(!gate.drained());
@@ -96,8 +90,8 @@ fn shutdown_cannot_double_mask_or_rearm_running_work() -> Result<(), Error> {
     gate.cancel(cancel).map_err(|failure| failure.reason)?;
     assert!(gate.drained());
     let _closed = gate.close(&mut io);
-    assert_eq!(io.masks, [1, 2, 3, 0, 5, 9]);
-    assert_eq!(io.unmasks, [0, 1, 2, 3, 5, 9]);
+    assert_eq!(io.masks, [103, 106, 109, 100, 115, 127]);
+    assert_eq!(io.unmasks, [100, 103, 106, 109, 115, 127]);
     assert_eq!(gate.start(&mut io), Err(Error::State));
     Ok(())
 }
@@ -133,8 +127,8 @@ fn completed_work_rearms_exactly_once_and_stale_boot_cannot_touch_irqs() -> Resu
         gate.complete(running, &mut io)
             .map_err(|failure| failure.reason)?;
     }
-    assert_eq!(io.masks, [1; 10]);
-    assert_eq!(&io.unmasks[6..], &[1; 10]);
+    assert_eq!(io.masks, [103; 10]);
+    assert_eq!(&io.unmasks[6..], &[103; 10]);
     assert_eq!(io.depth[1], 0);
     let _closed = gate.close(&mut io);
     assert!(gate.drained());
