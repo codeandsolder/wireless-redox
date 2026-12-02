@@ -113,12 +113,12 @@ fn output(dst: &mut [u8], len: usize) -> Result<&mut [u8], Error> {
 impl Create {
     /// Encode creation, both band stream records and optional MLD address.
     /// # Errors
-    /// Invalid unicast address, reserved statistics ID or short output.
+    /// Invalid unicast address, out-of-range statistics ID or short output.
     pub fn write(self, dst: &mut [u8]) -> Result<usize, Error> {
         if !unicast(self.address) || self.mld.is_some_and(|address| !unicast(address)) {
             return Err(Error::InvalidAddress);
         }
-        if self.stats_id == Some(u8::MAX) {
+        if self.stats_id.is_some_and(|id| id >= 48) {
             return Err(Error::InvalidRequest);
         }
         let len = if self.mld.is_some() { 104 } else { 88 };
@@ -237,7 +237,7 @@ pub struct MultiLink<'a> {
 }
 
 impl MultiLink<'_> {
-    fn validate(self, target: VifTarget) -> Result<u16, Error> {
+    fn validate(self) -> Result<u16, Error> {
         if self.partners.len() > MAX_PARTNERS {
             return Err(Error::InvalidRequest);
         }
@@ -245,10 +245,11 @@ impl MultiLink<'_> {
             if !unicast(partner.address) {
                 return Err(Error::InvalidAddress);
             }
-            if partner.vdev == target.vdev
-                || self.partners[..index].iter().any(|other| {
-                    other.vdev == partner.vdev || other.hardware_link == partner.hardware_link
-                })
+            // VDEV IDs are local to a physical device; partner hardware
+            // link IDs distinguish otherwise identical numeric VDEV IDs.
+            if self.partners[..index]
+                .iter()
+                .any(|other| other.hardware_link == partner.hardware_link)
             {
                 return Err(Error::InvalidRequest);
             }

@@ -32,7 +32,7 @@ fn sample(i: u32, stdout: &mut impl Write) -> Result<(), Box<dyn std::error::Err
     let mld = [2, 8, 9, 10, 11, 12];
     let ssid: Vec<u8> = (0..32).collect();
     let partners = [0, 1, 2, 3].map(|link| Partner {
-        vdev: 100 + link,
+        vdev: i % 64,
         hardware_link: link,
         address: mld,
     });

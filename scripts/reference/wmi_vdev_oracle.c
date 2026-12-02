@@ -67,7 +67,7 @@ int main(void) {
         struct wmi_vdev_start_req_arg start={.vdev_id=vdev,.freq=i&1?6115:6095,.band_center_freq1=6105,.mode=i%33,.passive=!!(i&1),.allow_ibss=!!(i&2),.allow_ht=!!(i&4),.allow_vht=!!(i&8),.ht40plus=!!(i&16),.chan_radar=!!(i&32),.freq2_radar=!!(i&64),.allow_he=!!(i&128),.max_power=i%64,.max_reg_power=i%32,.max_antenna_gain=i%16,.bcn_intval=100+i,.dtim_period=1+i%3,.ssid=ssid,.ssid_len=i%33,.bcn_tx_rate=i%12,.hidden_ssid=!!(i&1),.pmf_enabled=!!(i&2),.he_ops=i*7,.cac_duration_ms=i*100,.regdomain=i%17,.pref_rx_streams=i%4,.pref_tx_streams=i%8,.mbssid_flags=create.mbssid_flags,.mbssid_tx_vdev_id=create.mbssid_tx_vdev_id,.punct_bitmap=i*123};
         if (i&2) {
             start.ml.enabled=true; start.ml.assoc_link=!!(i&4); start.ml.mcast_link=!!(i&8); start.ml.link_add=!!(i&16); start.ml.num_partner_links=(u8)(i%5);
-            for (u32 j=0;j<start.ml.num_partner_links;j++) { start.ml.partner_info[j].vdev_id=100+j; start.ml.partner_info[j].hw_link_id=j; memcpy(start.ml.partner_info[j].addr,mld,6); }
+            for (u32 j=0;j<start.ml.num_partner_links;j++) { start.ml.partner_info[j].vdev_id=vdev; start.ml.partner_info[j].hw_link_id=j; memcpy(start.ml.partner_info[j].addr,mld,6); }
         }
         struct ath12k_wmi_vdev_up_params up={.vdev_id=vdev,.aid=i%2008,.bssid=mac,.tx_bssid=i&4?mld:NULL,.nontx_profile_idx=i%4,.nontx_profile_cnt=4};
         if(ath12k_wmi_vdev_create(&ar,mac,&create)||ath12k_wmi_vdev_start(&ar,&start,false)||ath12k_wmi_vdev_up(&ar,&up)||ath12k_wmi_vdev_start(&ar,&start,true)||ath12k_wmi_vdev_down(&ar,vdev)||ath12k_wmi_vdev_stop(&ar,vdev)||ath12k_wmi_vdev_delete(&ar,vdev)) return 1;

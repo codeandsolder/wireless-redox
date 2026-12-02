@@ -113,7 +113,7 @@ fn wire_geometry_and_padding() -> Result<(), wmi_vdev::Error> {
     );
     assert!(buffer[len..].iter().all(|&byte| byte == 0xaa));
     let partners = [Partner {
-        vdev: 8,
+        vdev: TARGET.vdev,
         hardware_link: 2,
         address: ADDRESS,
     }];
