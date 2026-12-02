@@ -69,6 +69,7 @@ enum State {
 }
 
 /// Higher-level ownership that must be armed with the data-ring doorbell.
+///
 /// The caller serializes the whole publication against its evidence sources.
 /// Validation must not mutate reservations; arm/rollback operate on exactly
 /// the original owner. Any inconsistency after arming faults the queue.

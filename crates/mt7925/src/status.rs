@@ -12,7 +12,7 @@ use core::{mem::replace, num::NonZeroU64};
 
 use crate::{mac_txs::Status, session::Epoch};
 
-/// MT792x firmware station inventory, including the reserved global entry.
+/// `MT792x` firmware station inventory, including the reserved global entry.
 pub const STATION_COUNT: usize = 20;
 /// First host-allocated status PID (0..=2 are firmware policy IDs).
 pub const FIRST_PID: u8 = 3;
@@ -391,7 +391,7 @@ impl<S: Storage> Pool<S> {
             retired: None,
         });
         self.free &= !(1_u128 << index);
-        self.cursor = (index + 1) % (PID_COUNT as u32);
+        self.cursor = (index + 1) % u32::from(END_PID - FIRST_PID);
         self.serial = serial;
         Ok(ticket)
     }
