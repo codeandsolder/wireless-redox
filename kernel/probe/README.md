@@ -39,3 +39,31 @@ field offsets or suppress compiler diagnostics.
 The mixed-object probe is an integration prototype pending actual target
 Kbuild, symbol-table/modpost and runtime qualification. Do not treat this
 source as a successful module build.
+
+## CE kernel adapter
+
+The diagnostic includes `kernel/adapter/ce.rs` and
+`kernel/adapter/streaming.rs` for target-kernel type checking. They supply:
+
+- checked coherent allocation with a prepared/armed ownership transition;
+  armed allocations remain retained even after a partially successful
+  ring initialization and require a matching group quiescence proof for
+  release;
+- direct IPQ5332 resource access and verified QCN6432 fixed BAR windows;
+- exact backing-region validation, bounded DMA word writes and the
+  architecture's DMA write barrier before ring enable;
+- exclusive descriptor leases, checked word access, single-copy remote
+  pointer loads, ordered UMAC source head writes and full-barrier
+  destination tail writes;
+- uniquely owned linear skb streaming mappings, with exact unmap extent
+  and direction. RX initializes the mapped tailroom, unmaps before CPU
+  access and exposes only validated completed bytes.
+
+The adapter requires the owning platform to configure the actual DMA
+mask, obtain mapped resource guards, establish a fresh device epoch,
+serialize reset and selector changes, and perform real IRQ/work/DMA
+quiescence. It does not own platform registration, IRQs, callback joining, actual
+hardware DMA fencing, long-lived cross-context ring integration, page
+pools, or firmware transport.
+The diagnostic never invokes the hardware-facing adapter. Actual target
+compilation and link qualification remain pending.

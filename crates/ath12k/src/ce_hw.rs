@@ -247,14 +247,38 @@ impl RingPlan {
         })
     }
 
-    fn initialize(self, io: &mut impl Io) -> InitializedRing {
+    fn initialize<I: Io>(self, io: &mut I) -> Result<InitializedRing, InitError<I::Error>> {
         let parameters = self.program.parameters();
-        self.program.initialize(io);
+        let failed = |reason| InitError::Io {
+            identity: self.setup.identity,
+            kind: self.setup.kind,
+            reason,
+        };
+        self.program.initialize(io).map_err(failed)?;
         if let Some(register) = self.destination_control {
-            let old = io.read32(register);
-            io.write32(register, (old & !0xffff) | self.setup.profile.max_bytes);
+            let old = io.read32(register).map_err(failed)?;
+            io.write32(register, (old & !0xffff) | self.setup.profile.max_bytes)
+                .map_err(failed)?;
         }
-        InitializedRing { parameters }
+        Ok(InitializedRing { parameters })
+    }
+}
+
+/// A failed setup cannot be used as evidence that the ring is stopped.
+/// Even the failing pipe's mappings must be retained for recovery.
+#[derive(Debug, Eq, PartialEq)]
+pub enum InitError<E> {
+    Plan(Error),
+    Io {
+        identity: Identity,
+        kind: Kind,
+        reason: E,
+    },
+}
+
+impl<E> From<Error> for InitError<E> {
+    fn from(error: Error) -> Self {
+        Self::Plan(error)
     }
 }
 
@@ -360,20 +384,33 @@ impl Plan {
     /// Initialize all allocated rings and issue their ownership witnesses.
     /// Requires actual device reset/quiescence and the adapter's exclusive
     /// mapping of every resource. No descriptor is published by this step.
-    #[must_use = "consume the initialized ring witnesses exactly once"]
-    pub fn initialize(self, io: &mut impl Io) -> Initialized {
-        let tx = self.tx.map(|plan| InitializedTx {
-            identity: self.identity,
-            profile: self.profile,
-            ring: plan.initialize(io),
-        });
-        let rx = self.rx.map(|(destination, status)| InitializedRx {
-            identity: self.identity,
-            profile: self.profile,
-            destination: destination.initialize(io),
-            status: status.initialize(io),
-        });
-        Initialized { tx, rx }
+    ///
+    /// # Errors
+    /// Stops at the first adapter error, without a witness for an incomplete
+    /// pipe. All mappings remain owned by the platform for recovery.
+    pub fn initialize<I: Io>(self, io: &mut I) -> Result<Initialized, InitError<I::Error>> {
+        let tx = self
+            .tx
+            .map(|plan| {
+                Ok::<_, InitError<I::Error>>(InitializedTx {
+                    identity: self.identity,
+                    profile: self.profile,
+                    ring: plan.initialize(io)?,
+                })
+            })
+            .transpose()?;
+        let rx = self
+            .rx
+            .map(|(destination, status)| {
+                Ok::<_, InitError<I::Error>>(InitializedRx {
+                    identity: self.identity,
+                    profile: self.profile,
+                    destination: destination.initialize(io)?,
+                    status: status.initialize(io)?,
+                })
+            })
+            .transpose()?;
+        Ok(Initialized { tx, rx })
     }
 }
 
@@ -449,20 +486,21 @@ impl<'a> DevicePlan<'a> {
     /// Requires fresh hardware and exclusive mapped resources.
     ///
     /// # Errors
-    /// Rejects occupied output before touching hardware. The immutable
+    /// Rejects occupied output before touching hardware or stops at the first
+    /// adapter failure. Earlier completed pipe witnesses remain in output. The immutable
     /// setup is re-evaluated one pipe at a time, keeping stack use bounded.
-    pub fn initialize<'out>(
+    pub fn initialize<'out, I: Io>(
         self,
-        io: &mut impl Io,
+        io: &mut I,
         output: &'out mut [Option<Initialized>; PIPE_COUNT],
-    ) -> Result<Device<'out>, Error> {
+    ) -> Result<Device<'out>, InitError<I::Error>> {
         if output.iter().any(Option::is_some) {
-            return Err(Error::OccupiedOutput);
+            return Err(Error::OccupiedOutput.into());
         }
         for (index, slot) in output.iter_mut().enumerate() {
             let plan = self.setup.plan_at(index)?;
             if plan.tx.is_some() || plan.rx.is_some() {
-                *slot = Some(plan.initialize(io));
+                *slot = Some(plan.initialize(io)?);
             }
         }
         Ok(Device {

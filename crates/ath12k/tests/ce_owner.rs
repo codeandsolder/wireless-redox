@@ -44,6 +44,7 @@ enum Event {
 struct Device {
     remote: u32,
     fail: bool,
+    fail_clear: bool,
     fail_at: Option<u32>,
     events: Vec<Event>,
     status: [[u8; 16]; 4],
@@ -110,10 +111,14 @@ impl StatusIo for Backend {
         dev.events.push(Event::Status(slot.index()));
         dev.status.get(slot.index() as usize).copied().ok_or("slot")
     }
-    fn clear_length(&mut self, slot: Slot, flags: [u8; 4]) {
+    fn clear_length(&mut self, slot: Slot, flags: [u8; 4]) -> Result<(), Self::Error> {
         let mut dev = self.0.borrow_mut();
+        if dev.fail_clear {
+            return Err("clear");
+        }
         dev.events.push(Event::Clear(slot.index(), flags));
         dev.status[slot.index() as usize][..4].copy_from_slice(&flags);
+        Ok(())
     }
 }
 
@@ -263,6 +268,11 @@ fn rx_requires_fifo_status_and_destination_progress() -> Result<(), String> {
     status.fail(true);
     assert!(matches!(rx.complete(PIPE), Err(IoError::Io("read"))));
     status.fail(false);
+    status.0.borrow_mut().fail_clear = true;
+    assert!(matches!(rx.complete(PIPE), Err(IoError::Io("clear"))));
+    assert_eq!(check(rx.release(PIPE))?, 0);
+    assert_eq!(&status.0.borrow().status[0][..4], &[0, 2, 0, 8]);
+    status.0.borrow_mut().fail_clear = false;
     let first = check(rx.complete(PIPE))?.ok_or("missing")?;
     assert_eq!(first.valid_length().map(NonZeroU16::get), Some(2048));
     assert_eq!(first.into_buffer().into_owner(), 1);
@@ -363,12 +373,23 @@ fn status_cannot_claim_unpublished_or_future_owner() -> Result<(), String> {
 struct InitIo;
 
 impl wireless_ath12k::srng_hw::Io for InitIo {
-    fn write32(&mut self, _: wireless_ath12k::srng_hw::Register, _: u32) {}
-    fn read32(&mut self, _: wireless_ath12k::srng_hw::Register) -> u32 {
-        0
+    type Error = core::convert::Infallible;
+    fn write32(
+        &mut self,
+        _: wireless_ath12k::srng_hw::Register,
+        _: u32,
+    ) -> Result<(), Self::Error> {
+        Ok(())
     }
-    fn zero_dma(&mut self, _: wireless_ath12k::srng_hw::DmaRegion) {}
-    fn publish_dma(&mut self) {}
+    fn read32(&mut self, _: wireless_ath12k::srng_hw::Register) -> Result<u32, Self::Error> {
+        Ok(0)
+    }
+    fn zero_dma(&mut self, _: wireless_ath12k::srng_hw::DmaRegion) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn publish_dma(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 fn initialize(identity: Identity) -> Result<wireless_ath12k::ce_hw::Initialized, String> {
@@ -402,15 +423,17 @@ fn initialize(identity: Identity) -> Result<wireless_ath12k::ce_hw::Initialized,
             },
         )
     };
-    Ok(check(Plan::new(Setup {
-        chip: Chip::Ipq5332,
-        identity,
-        profile,
-        memory,
-        read_pointers: check(DmaRegion::new(0x30000, 512))?,
-        msi: None,
-    }))?
-    .initialize(&mut InitIo))
+    check(
+        check(Plan::new(Setup {
+            chip: Chip::Ipq5332,
+            identity,
+            profile,
+            memory,
+            read_pointers: check(DmaRegion::new(0x30000, 512))?,
+            msi: None,
+        }))?
+        .initialize(&mut InitIo),
+    )
 }
 
 fn tx_ring(backend: Backend, slots: &mut [OwnerSlot<u32>]) -> Result<Tx<'_, u32, Backend>, String> {
@@ -617,14 +640,20 @@ fn synchronized_ce_rx_delivers_htc_and_accounts_for_credits_once() -> Result<(),
     let received = receive_frame(identity, frame, 19)?;
     assert_eq!(received.identity(), identity);
     let error = received
-        .sync(|_, _| Err::<(), _>("sync failed"))
+        .sync(|owner, _, _| {
+            Err::<(), _>(ce_owner::SyncFailure {
+                reason: "sync failed",
+                owner,
+            })
+        })
         .err()
         .ok_or("failed sync")?;
-    let cpu = check(error.received.sync(|bytes, window| {
+    let cpu = check(error.received.sync(|bytes, window, length| {
         assert_eq!(bytes.len(), usize::from(window.bytes()));
-        Ok::<(), String>(())
+        assert_eq!(length.map(NonZeroU16::get), Some(19));
+        Ok::<_, ce_owner::SyncFailure<_, String>>(bytes.into_boxed_slice())
     }))?;
-    let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
+    let delivered = cpu.dispatch(&mut transport, AsRef::as_ref, |event| {
         assert_eq!(
             event,
             Inbound::Service {
@@ -637,7 +666,7 @@ fn synchronized_ce_rx_delivers_htc_and_accounts_for_credits_once() -> Result<(),
     });
     check(delivered.result)?;
     assert_eq!(transport.available(endpoint), 10);
-    assert_eq!(delivered.buffer.into_owner().len(), 2048);
+    assert_eq!(delivered.owner.len(), 2048);
     Ok(())
 }
 
@@ -670,13 +699,17 @@ fn ce_rx_rejects_bad_origins_and_lengths_without_credit_mutation() -> Result<(),
         ),
     ] {
         let received = receive_frame(origin, frame.clone(), length)?;
-        let cpu = check(received.sync(|_, _| Ok::<(), String>(())))?;
+        let cpu =
+            check(received.sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)))?;
         let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |_| ());
         assert_eq!(delivered.result, Err(expected));
-        assert_eq!(delivered.buffer.into_owner().len(), 2048);
+        assert_eq!(delivered.owner.len(), 2048);
         assert_eq!(transport.available(endpoint), 8);
     }
-    let cpu = check(receive_frame(identity, frame, 16)?.sync(|_, _| Ok::<(), String>(())))?;
+    let cpu = check(
+        receive_frame(identity, frame, 16)?
+            .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
+    )?;
     let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
         assert_eq!(event, transport::Inbound::Credits);
     });
@@ -690,7 +723,7 @@ fn ce5_raw_htt_bypasses_htc_framing() -> Result<(), String> {
     let (mut transport, _) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
     let cpu = check(
         receive_frame(Identity { pipe: 5, ..PIPE }, vec![0xff, 1, 2, 3], 4)?
-            .sync(|_, _| Ok::<(), String>(())),
+            .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
     )?;
     let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
         assert_eq!(event, transport::Inbound::RawHtt(&[0xff, 1, 2, 3]));

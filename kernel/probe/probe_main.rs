@@ -8,6 +8,19 @@ use wireless_cfg80211::nl80211::{ATTR_IFINDEX, Attributes};
 use wireless_ieee80211::{frame::Frame, sequence::Sequence};
 use wireless_mac80211::pmf::{self, Peer, Plan};
 
+// Type-check the production-facing adapter against the target kernel API.
+// The diagnostic has no device, so it must never invoke its hardware paths.
+#[allow(dead_code, reason = "compile-only kernel adapter qualification")]
+#[path = "../adapter/ce.rs"]
+mod ce;
+
+#[allow(
+    dead_code,
+    reason = "compile-only kernel streaming adapter qualification"
+)]
+#[path = "../adapter/streaming.rs"]
+mod streaming;
+
 module! {
     type: WirelessRedoxProbe,
     name: "wireless_redox_probe",

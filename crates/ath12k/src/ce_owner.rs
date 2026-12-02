@@ -116,7 +116,9 @@ pub trait StatusIo: DestinationIo {
     /// # Errors
     /// A failed read must leave the status descriptor available for retry.
     fn read_status(&mut self, slot: Slot) -> Result<[u8; 16], Self::Error>;
-    fn clear_length(&mut self, slot: Slot, flags: [u8; 4]);
+    /// # Errors
+    /// A failed clear must leave the flags word unchanged and the slot owned.
+    fn clear_length(&mut self, slot: Slot, flags: [u8; 4]) -> Result<(), Self::Error>;
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -425,23 +427,42 @@ impl<T> Received<T> {
         self.buffer
     }
 
-    /// Transfer the completed buffer to the CPU access state.
-    /// Synchronize the original streaming DMA window, not the reported length.
+    /// Transfer the completed DMA owner to a distinct CPU owner.
+    ///
+    /// Synchronize or unmap the original streaming window, not the reported
+    /// length. Invalid lengths still need DMA retirement. The returned CPU
+    /// owner has no reusable DMA window.
     ///
     /// # Errors
     /// Synchronization failure returns the unchanged receive owner for retry or recycling.
-    pub fn sync<E>(
-        mut self,
-        synchronize: impl FnOnce(&mut T, Window) -> Result<(), E>,
-    ) -> Result<CpuReceived<T>, SyncError<T, E>> {
-        let window = self.buffer.window;
-        if let Err(reason) = synchronize(&mut self.buffer.owner, window) {
-            return Err(SyncError {
+    pub fn sync<U, E>(
+        self,
+        synchronize: impl FnOnce(T, Window, Option<NonZeroU16>) -> Result<U, SyncFailure<T, E>>,
+    ) -> Result<CpuReceived<U>, SyncError<T, E>> {
+        let length = self.valid_length();
+        let Self {
+            identity,
+            buffer,
+            status,
+            max_bytes,
+        } = self;
+        let Buffer { window, owner } = buffer;
+        match synchronize(owner, window, length) {
+            Ok(owner) => Ok(CpuReceived {
+                identity,
+                length,
+                owner,
+            }),
+            Err(SyncFailure { reason, owner }) => Err(SyncError {
                 reason,
-                received: self,
-            });
+                received: Self {
+                    identity,
+                    buffer: Buffer::new(window, owner),
+                    status,
+                    max_bytes,
+                },
+            }),
         }
-        Ok(CpuReceived(self))
     }
 
     /// Reject zero or oversized data but still return the original DMA owner
@@ -457,6 +478,13 @@ impl<T> Received<T> {
     }
 }
 
+/// Failed DMA ownership transfer returns the original mapping owner.
+#[derive(Debug)]
+pub struct SyncFailure<T, E> {
+    pub reason: E,
+    pub owner: T,
+}
+
 #[derive(Debug)]
 pub struct SyncError<T, E> {
     pub reason: E,
@@ -466,38 +494,42 @@ pub struct SyncError<T, E> {
 /// Unique synchronized receive owner. Dispatch consumes it so that a credit
 /// trailer cannot be applied twice through the normal receive path.
 #[derive(Debug)]
-pub struct CpuReceived<T>(Received<T>);
+pub struct CpuReceived<T> {
+    identity: Identity,
+    length: Option<NonZeroU16>,
+    owner: T,
+}
 
 #[derive(Debug)]
 pub struct Dispatch<T, R> {
-    pub buffer: Buffer<T>,
+    pub owner: T,
     pub result: Result<R, Error>,
 }
 
 impl<T> CpuReceived<T> {
-    /// Deliver only bytes covered by the hardware completion and original
-    /// mapping. Return the buffer for recycling even for malformed messages.
+    /// Deliver only bytes covered by the hardware completion and original mapping.
+    ///
+    /// Return the CPU owner for recycling even for malformed messages.
     /// The callback cannot retain a borrow beyond the dispatch.
-    #[must_use = "recycle the returned owner and handle the dispatch result"]
+    #[must_use = "recycle the returned CPU owner and handle the dispatch result"]
     pub fn dispatch<R>(
         self,
         transport: &mut Transport,
         bytes: impl FnOnce(&T) -> &[u8],
         deliver: impl FnOnce(transport::Inbound<'_>) -> R,
     ) -> Dispatch<T, R> {
-        let received = self.0;
-        let result = received
-            .valid_length()
-            .and_then(|length| bytes(&received.buffer.owner).get(..usize::from(length.get())))
+        let result = self
+            .length
+            .and_then(|length| bytes(&self.owner).get(..usize::from(length.get())))
             .ok_or(Error::Length)
             .and_then(|payload| {
                 transport
-                    .receive(received.identity.boot, received.identity.pipe, payload)
+                    .receive(self.identity.boot, self.identity.pipe, payload)
                     .map_err(Error::Transport)
             })
             .map(deliver);
         Dispatch {
-            buffer: received.buffer,
+            owner: self.owner,
             result,
         }
     }
@@ -603,8 +635,9 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
             let consumed = status_ring.consume(|io, status_slot| {
                 let status =
                     ce_wire::Status::decode(io.read_status(status_slot).map_err(IoError::Io)?);
+                io.clear_length(status_slot, status.cleared_flags())
+                    .map_err(IoError::Io)?;
                 let buffer = storage.take().ok_or(Error::MissingOwner)?;
-                io.clear_length(status_slot, status.cleared_flags());
                 result = Some(Received {
                     identity,
                     buffer,
