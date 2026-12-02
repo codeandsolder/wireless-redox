@@ -444,11 +444,13 @@ fn tx_ring(
     check(Tx::new(&mut Some((initialized, backend, slots))))
 }
 
+type BorrowedRx<'a> = Rx<u32, Backend, Backend, &'a mut [OwnerSlot<u32>]>;
+
 fn rx_ring(
     dest: Backend,
     status: Backend,
     slots: &mut [OwnerSlot<u32>],
-) -> Result<Rx<u32, Backend, Backend, &mut [OwnerSlot<u32>]>, String> {
+) -> Result<BorrowedRx<'_>, String> {
     let initialized = initialize(PIPE)?.rx.ok_or("receive")?;
     check(Rx::new(&mut Some((initialized, dest, status, slots))))
 }
