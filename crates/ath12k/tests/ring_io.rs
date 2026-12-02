@@ -113,7 +113,7 @@ fn source_prefix_preserves_metadata_and_batches_one_publication() -> Result<(), 
     assert_eq!(ring.publish(), 3);
     {
         let dev = io.0.borrow();
-        for descriptor in dev.words[..12].chunks_exact(4) {
+        for descriptor in dev.words[..12].as_chunks::<4>().0 {
             assert_eq!(
                 descriptor,
                 [0x0403_0201, 0x0807_0605, 0x0c0b_0a09, 0xdead_beef]
