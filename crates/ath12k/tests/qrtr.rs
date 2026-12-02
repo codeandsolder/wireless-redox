@@ -57,7 +57,7 @@ fn discovery() -> Result<Discovery, Error> {
     )
 }
 
-fn origin(endpoint: Endpoint) -> Identity {
+const fn origin(endpoint: Endpoint) -> Identity {
     Identity {
         boot: BOOT,
         endpoint,
