@@ -185,7 +185,7 @@ fn responses() -> Result<(), Error> {
 }
 
 #[test]
-fn raw_scatter_has_one_representation() -> Result<(), Error> {
+fn raw_scatter_has_one_representation() {
     let alias = Command::Legacy {
         id: 0xee,
         kind: LegacyKind::Basic,
@@ -201,5 +201,4 @@ fn raw_scatter_has_one_representation() -> Result<(), Error> {
         alias.response(Sequence::FIRST, &[]),
         Err(Error::ScatterAlias)
     );
-    Ok(())
 }
