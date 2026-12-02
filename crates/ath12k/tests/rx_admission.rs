@@ -54,6 +54,50 @@ fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
 fn number(pn: u64) -> Result<PacketNumber, String> {
     PacketNumber::new(pn).ok_or_else(|| "PN".to_owned())
 }
+fn associate_fixture(
+    registry: &mut Registry<'_>,
+    link: wireless_ath12k::peer::LinkId,
+    device: u8,
+    address: [u8; 6],
+    boot: BootIdentity,
+) -> TestResult {
+    let params = Association {
+        nss: 1,
+        new_assoc: true,
+        mlo: Some(Mlo {
+            address: MLD,
+            flags: LinkFlags {
+                association: device == 0,
+                ..LinkFlags::default()
+            },
+            peer_id: None,
+            ieee_link: u32::from(device),
+            eml_cap: 0,
+            partners: &[],
+        }),
+        ..Association::default()
+    };
+    let command = check(registry.prepare_associate(link, &params, &mut [0; MAX_BYTES]))?;
+    check(registry.publication(command.ticket()))?.commit();
+    if device == 0 {
+        check(registry.map_mld(
+            device,
+            boot,
+            MloPeerMap {
+                firmware_id: 9,
+                address: MLD,
+            },
+        ))?;
+    }
+    check(registry.receive(
+        boot,
+        WireEvent::Wmi(PeerEvent::Associated(Address {
+            vdev: u32::from(device),
+            peer: address,
+        })),
+    ))?;
+    check(registry.activate(link))
+}
 fn with_registry(test: impl FnOnce(&mut Registry<'_>, Scope, Scope) -> TestResult) -> TestResult {
     let mut generations = Generations::default();
     let mut stations = [StationSlot::default(); 2];
@@ -108,42 +152,7 @@ fn with_registry(test: impl FnOnce(&mut Registry<'_>, Scope, Scope) -> TestResul
                 hardware: None,
             },
         ))?;
-        let params = Association {
-            nss: 1,
-            new_assoc: true,
-            mlo: Some(Mlo {
-                address: MLD,
-                flags: LinkFlags {
-                    association: device == 0,
-                    ..LinkFlags::default()
-                },
-                peer_id: None,
-                ieee_link: u32::from(device),
-                eml_cap: 0,
-                partners: &[],
-            }),
-            ..Association::default()
-        };
-        let command = check(registry.prepare_associate(link, &params, &mut [0; MAX_BYTES]))?;
-        check(registry.publication(command.ticket()))?.commit();
-        if device == 0 {
-            check(registry.map_mld(
-                device,
-                boot,
-                MloPeerMap {
-                    firmware_id: 9,
-                    address: MLD,
-                },
-            ))?;
-        }
-        check(registry.receive(
-            boot,
-            WireEvent::Wmi(PeerEvent::Associated(Address {
-                vdev: u32::from(device),
-                peer: address,
-            })),
-        ))?;
-        check(registry.activate(link))?;
+        associate_fixture(&mut registry, link, device, address, boot)?;
         if device == 0 {
             first = Some(link);
         }
