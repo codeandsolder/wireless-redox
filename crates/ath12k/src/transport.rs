@@ -10,9 +10,9 @@
 use crate::{
     dp_lmac,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
-    htt,
+    htt, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    vdev, wmi, wmi_init, wmi_startup, wmi_vdev,
+    vdev, wmi, wmi_init, wmi_peer, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -43,6 +43,9 @@ pub struct VifTarget {
 pub enum Error {
     InvalidReady,
     Vdev(vdev::Error),
+    Peer(peer::Error),
+    PeerRegistryRequired,
+    DependentPeers,
     WmiReady(wmi_startup::Error),
     RadioAlreadyReady,
     RadioNotReady,
@@ -55,6 +58,7 @@ pub enum Error {
     WrongReoLookup,
     HttAlreadyReady,
     HttVersion(htt::Error),
+    HttEvent(htt::Error),
     HttSetup(htt::Error),
     UnsupportedHttVersion(htt::Version),
     InvalidWmiCount,
@@ -80,6 +84,12 @@ pub enum Error {
 impl From<vdev::Error> for Error {
     fn from(error: vdev::Error) -> Self {
         Self::Vdev(error)
+    }
+}
+
+impl From<peer::Error> for Error {
+    fn from(error: peer::Error) -> Self {
+        Self::Peer(error)
     }
 }
 
@@ -171,6 +181,7 @@ pub type HttVersionFrame = CommandFrame<16>;
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 
 pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Ticket>;
+pub type PeerFrame = CommandFrame<44, peer::Ticket>;
 
 impl<const N: usize, T: Copy> CommandFrame<N, T> {
     #[must_use = "map the complete encoded frame before transferring its reservation"]
@@ -204,7 +215,8 @@ pub(crate) struct Publication {
 enum Purpose {
     Service,
     Startup(ControlTicket),
-    Vdev(vdev::Ticket),
+    Vdev { ticket: vdev::Ticket, delete: bool },
+    Peer(peer::Ticket),
 }
 
 /// A unique prepublication reservation, independent of packet/DMA ownership.
@@ -230,6 +242,13 @@ impl Reservation {
     #[must_use = "the credit count describes the pending firmware resource use"]
     pub const fn credits(&self) -> u32 {
         self.credits
+    }
+
+    pub(crate) const fn peer_ticket(&self) -> Option<peer::Ticket> {
+        match self.purpose {
+            Purpose::Peer(ticket) => Some(ticket),
+            _ => None,
+        }
     }
 }
 
@@ -265,6 +284,10 @@ pub enum Inbound<'a> {
     Vdev {
         receipt: vdev::Receipt,
         poll_tx_pipe: u8,
+    },
+    Peer {
+        receipt: peer::Receipt,
+        poll_tx_pipe: Option<u8>,
     },
     RawHtt(&'a [u8]),
     Discard,
@@ -767,7 +790,12 @@ impl Transport {
     /// drained ordered ingress, dependent peer/packet owners and readers.
     /// # Errors
     /// Stale, nonterminal or occupied target.
-    pub fn release_vdev_drained(&mut self, target: VifTarget) -> Result<(), Error> {
+    pub fn release_vdev_drained(
+        &mut self,
+        target: VifTarget,
+        peers: &peer::Registry<'_>,
+    ) -> Result<(), Error> {
+        Self::check_peer_drain(Some(peers), target)?;
         Ok(self.vdevs.release_drained(target)?)
     }
 
@@ -776,7 +804,15 @@ impl Transport {
     /// # Errors
     /// Incomplete startup, stale target, illegal transition or insufficient
     /// credits/message capacity.
-    pub fn prepare_vdev(&mut self, command: vdev::Command<'_>) -> Result<VdevFrame, Error> {
+    pub fn prepare_vdev(
+        &mut self,
+        command: vdev::Command<'_>,
+        peers: Option<&peer::Registry<'_>>,
+    ) -> Result<VdevFrame, Error> {
+        let delete = matches!(command, vdev::Command::Delete(_));
+        if delete {
+            Self::check_peer_drain(peers, command.target())?;
+        }
         let ready = self.runtime_radio()?;
         let endpoint = ready.plan().endpoint();
         let mut frame = [0; wmi_vdev::MAX_COMMAND_BYTES + 8];
@@ -789,12 +825,105 @@ impl Transport {
             }
         };
         frame[..8].copy_from_slice(&reservation.header.to_wire());
-        reservation.purpose = Purpose::Vdev(prepared.ticket);
+        reservation.purpose = Purpose::Vdev {
+            ticket: prepared.ticket,
+            delete,
+        };
         Ok(CommandFrame {
             frame,
             reservation,
             ticket: prepared.ticket,
         })
+    }
+
+    fn check_peer_drain(
+        peers: Option<&peer::Registry<'_>>,
+        target: VifTarget,
+    ) -> Result<(), Error> {
+        let peers = peers.ok_or(Error::PeerRegistryRequired)?;
+        peers.device_for_boot(target.radio.boot)?;
+        if peers.has_vif(target) {
+            return Err(Error::DependentPeers);
+        }
+        Ok(())
+    }
+
+    fn check_peer_vif(&self, target: VifTarget) -> Result<(), Error> {
+        let ready = self.runtime_radio()?;
+        if target.radio != ready.radio() {
+            return Err(Error::WrongRadioPlan);
+        }
+        let state = self.vdevs.state(target)?;
+        if state.busy
+            || !matches!(
+                state.phase,
+                vdev::Phase::Created
+                    | vdev::Phase::Started
+                    | vdev::Phase::Up
+                    | vdev::Phase::StoppedUp
+            )
+        {
+            return Err(Error::Vdev(vdev::Error::WrongPhase));
+        }
+        Ok(())
+    }
+
+    /// Reserve an exact group peer command together with device-local HTC
+    /// credits. Self/BSS peer creation is valid on a created, not yet started VDEV.
+    /// # Errors
+    /// Wrong VIF incarnation/phase, peer state, or unavailable HTC credits.
+    pub fn prepare_peer(
+        &mut self,
+        peers: &mut peer::Registry<'_>,
+        command: peer::Command,
+    ) -> Result<PeerFrame, Error> {
+        let target = peers.target(command.link())?.vif;
+        self.check_peer_vif(target)?;
+        let endpoint = self.runtime_radio()?.plan().endpoint();
+        let prepared = peers.prepare(command)?;
+        let ticket = prepared.ticket();
+        let mut frame = [0; 44];
+        let bytes = prepared.bytes();
+        frame[8..8 + bytes.len()].copy_from_slice(bytes);
+        let mut reservation = match self.reserve(endpoint, bytes.len()) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                peers.cancel(ticket)?;
+                return Err(error);
+            }
+        };
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        reservation.purpose = Purpose::Peer(ticket);
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        })
+    }
+
+    fn validate_dependencies(
+        &self,
+        reservation: &Reservation,
+        peers: Option<&peer::Registry<'_>>,
+        publish: bool,
+    ) -> Result<(), Error> {
+        match reservation.purpose {
+            Purpose::Vdev {
+                ticket,
+                delete: true,
+            } if publish => Self::check_peer_drain(peers, ticket.target()),
+            Purpose::Peer(ticket) => {
+                let peers = peers.ok_or(Error::PeerRegistryRequired)?;
+                if publish {
+                    self.check_peer_vif(peers.target(ticket.link())?.vif)?;
+                    peers.validate_publication(ticket)?;
+                } else {
+                    peers.validate_unpublished(ticket)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Fault this boot on an exact published VDEV response timeout. Old or
@@ -961,9 +1090,10 @@ impl Transport {
         }
         let binding = self.binding(endpoint).ok_or(Error::UnboundEndpoint)?;
         if binding.service.credit_flow()
-            && payload
-                .first_chunk::<4>()
-                .is_some_and(|header| wmi_vdev::is_command(wmi::Header::from_wire(*header).id))
+            && payload.first_chunk::<4>().is_some_and(|header| {
+                let id = wmi::Header::from_wire(*header).id;
+                wmi_vdev::is_command(id) || wmi_peer::is_command(id)
+            })
         {
             return Err(Error::ControlState);
         }
@@ -1008,7 +1138,7 @@ impl Transport {
             (Lane::Prepared(expected), Purpose::Startup(ticket)) if expected.ticket == ticket => {
                 Ok(Some(expected))
             }
-            (Lane::Running, Purpose::Service | Purpose::Vdev(_)) => Ok(None),
+            (Lane::Running, Purpose::Service | Purpose::Vdev { .. } | Purpose::Peer(_)) => Ok(None),
             _ => Err(Error::ControlState),
         }
     }
@@ -1032,6 +1162,7 @@ impl Transport {
         &mut self,
         reservation: Reservation,
         retirement: Retirement,
+        peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
         if reservation.boot != self.boot {
             return Err(RetirementError {
@@ -1047,7 +1178,11 @@ impl Transport {
                 Ok(Some(command))
             }
             (Retirement::Cancelled, Lane::Faulted, _)
-            | (Retirement::Cancelled, _, Purpose::Service | Purpose::Vdev(_)) => Ok(None),
+            | (
+                Retirement::Cancelled,
+                _,
+                Purpose::Service | Purpose::Vdev { .. } | Purpose::Peer(_),
+            ) => Ok(None),
             _ => Err(Error::ControlState),
         };
         let command = match command {
@@ -1059,8 +1194,18 @@ impl Transport {
                 });
             }
         };
+        if let Err(reason) = self.validate_dependencies(
+            &reservation,
+            peers.as_deref(),
+            retirement == Retirement::Published,
+        ) {
+            return Err(RetirementError {
+                reason,
+                reservation,
+            });
+        }
         let vdev = match reservation.purpose {
-            Purpose::Vdev(ticket) => match self
+            Purpose::Vdev { ticket, .. } => match self
                 .vdevs
                 .validate(ticket, retirement == Retirement::Published)
             {
@@ -1072,7 +1217,7 @@ impl Transport {
                     });
                 }
             },
-            Purpose::Service | Purpose::Startup(_) => None,
+            Purpose::Service | Purpose::Startup(_) | Purpose::Peer(_) => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
         if state.binding.is_none() || reservation.credits > state.reserved {
@@ -1084,6 +1229,9 @@ impl Transport {
         state.reserved -= reservation.credits;
         if retirement == Retirement::Cancelled {
             state.available += reservation.credits;
+        }
+        if let (Some(ticket), Some(peers)) = (reservation.peer_ticket(), peers) {
+            peers.commit_prevalidated(ticket, retirement == Retirement::Published);
         }
         if let Some(vdev) = vdev {
             self.vdevs.commit(vdev);
@@ -1111,6 +1259,7 @@ impl Transport {
         reservation: &Reservation,
         frame_bytes: u16,
         publication: &mut Publication,
+        peers: Option<&peer::Registry<'_>>,
     ) -> Result<(), Error> {
         if self.boot != boot || reservation.boot != boot {
             return Err(Error::WrongBoot);
@@ -1135,7 +1284,8 @@ impl Transport {
         if next > state.reserved {
             return Err(Error::InvalidReservation);
         }
-        if let Purpose::Vdev(ticket) = reservation.purpose {
+        self.validate_dependencies(reservation, peers, true)?;
+        if let Purpose::Vdev { ticket, .. } = reservation.purpose {
             self.vdevs
                 .validate_publication(ticket, &mut publication.vdevs)?;
         }
@@ -1164,16 +1314,24 @@ impl Transport {
     ///
     /// # Errors
     /// Returns the original token if its boot identity is wrong.
-    pub fn published(&mut self, reservation: Reservation) -> Result<(), RetirementError> {
-        self.retire(reservation, Retirement::Published)
+    pub fn published(
+        &mut self,
+        reservation: Reservation,
+        peers: Option<&mut peer::Registry<'_>>,
+    ) -> Result<(), RetirementError> {
+        self.retire(reservation, Retirement::Published, peers)
     }
 
     /// Roll back an unpublished frame after DMA mapping or CE setup failure.
     ///
     /// # Errors
     /// Returns the original token if its boot identity is wrong.
-    pub fn cancel(&mut self, reservation: Reservation) -> Result<(), RetirementError> {
-        self.retire(reservation, Retirement::Cancelled)
+    pub fn cancel(
+        &mut self,
+        reservation: Reservation,
+        peers: Option<&mut peer::Registry<'_>>,
+    ) -> Result<(), RetirementError> {
+        self.retire(reservation, Retirement::Cancelled, peers)
     }
 
     /// Receive one CPU-synchronized CE packet from the current boot.
@@ -1187,6 +1345,7 @@ impl Transport {
         boot: BootIdentity,
         pipe: u8,
         bytes: &'a [u8],
+        peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<Inbound<'a>, Error> {
         if boot != self.boot {
             return Err(Error::WrongBoot);
@@ -1198,10 +1357,13 @@ impl Transport {
             .get(usize::from(pipe))
             .ok_or(Error::WrongPipe)?;
         match profile.receive {
-            crate::ce_profile::Receive::Htc => self.receive_htc(pipe, bytes),
+            crate::ce_profile::Receive::Htc => self.receive_htc(pipe, bytes, peers),
             crate::ce_profile::Receive::Htt => {
                 if bytes.first() == Some(&0) {
                     self.accept_htt_version(None, bytes, None)?;
+                }
+                if let Some(event) = Self::htt_peer_event(bytes)? {
+                    return self.accept_peer(peers, event, None);
                 }
                 Ok(Inbound::RawHtt(bytes))
             }
@@ -1209,7 +1371,12 @@ impl Transport {
         }
     }
 
-    fn receive_htc<'a>(&mut self, pipe: u8, bytes: &'a [u8]) -> Result<Inbound<'a>, Error> {
+    fn receive_htc<'a>(
+        &mut self,
+        pipe: u8,
+        bytes: &'a [u8],
+        peers: Option<&mut peer::Registry<'_>>,
+    ) -> Result<Inbound<'a>, Error> {
         let frame = htc::Frame::parse(bytes)?;
         let endpoint = frame.header.endpoint;
         let binding = self.binding(endpoint).ok_or(Error::UnboundEndpoint)?;
@@ -1275,6 +1442,26 @@ impl Transport {
                     poll_tx_pipe: binding.tx_pipe,
                 });
             }
+            if binding.service == Service::HTT {
+                if let Some(event) = Self::htt_peer_event(frame.payload)? {
+                    self.apply_credits(frame.trailer)?;
+                    return self.accept_peer(peers, event, Some(binding.tx_pipe));
+                }
+            } else if WMI_SERVICES.contains(&binding.service)
+                && frame
+                    .payload
+                    .first_chunk::<4>()
+                    .is_some_and(|header| wmi_peer::is_event(wmi::Header::from_wire(*header).id))
+            {
+                self.apply_credits(frame.trailer)?;
+                if endpoint != self.runtime_radio()?.plan().endpoint() {
+                    return Err(Error::InvalidService);
+                }
+                let message = wmi::Message::parse(frame.payload)
+                    .map_err(|_| peer::Error::Wire(wmi_peer::Error::InvalidEvent))?;
+                let event = wmi_peer::Event::parse(message).map_err(peer::Error::from)?;
+                return self.accept_peer(peers, peer::WireEvent::Wmi(event), Some(binding.tx_pipe));
+            }
             Inbound::Service {
                 endpoint,
                 service: binding.service,
@@ -1284,6 +1471,56 @@ impl Transport {
         };
         self.apply_credits(frame.trailer)?;
         Ok(message)
+    }
+
+    fn htt_peer_event(bytes: &[u8]) -> Result<Option<peer::WireEvent>, Error> {
+        if !matches!(bytes.first(), Some(3 | 4 | 0x1e | 0x1f | 0x29 | 0x2b)) {
+            return Ok(None);
+        }
+        Ok(match htt::Event::parse(bytes).map_err(Error::HttEvent)? {
+            htt::Event::LinkMap(map) => Some(peer::WireEvent::Map(map)),
+            htt::Event::LinkUnmap { peer } => Some(peer::WireEvent::Unmap(peer)),
+            htt::Event::MloMap(map) => Some(peer::WireEvent::MldMap(map)),
+            _ => None,
+        })
+    }
+
+    fn accept_peer<'a>(
+        &mut self,
+        peers: Option<&mut peer::Registry<'_>>,
+        event: peer::WireEvent,
+        poll_tx_pipe: Option<u8>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.runtime_radio()?;
+        let receipt = peers
+            .ok_or(Error::PeerRegistryRequired)?
+            .receive(self.boot, event)?;
+        if matches!(receipt, peer::Receipt::Unmapped(unmap) if unmap.recovery_required) {
+            self.lane = Lane::Faulted;
+        }
+        Ok(Inbound::Peer {
+            receipt,
+            poll_tx_pipe,
+        })
+    }
+
+    /// Fence this boot only when an exact published peer operation timed out.
+    /// # Errors
+    /// Wrong producer, stale operation or closed transport.
+    pub fn peer_timeout(
+        &mut self,
+        peers: &mut peer::Registry<'_>,
+        ticket: peer::Ticket,
+    ) -> Result<(), Error> {
+        if self.lane != Lane::Running {
+            return Err(Error::ControlState);
+        }
+        if peers.target(ticket.link())?.vif.radio.boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        peers.timeout(ticket)?;
+        self.lane = Lane::Faulted;
+        Ok(())
     }
 
     fn accept_vdev(&mut self, endpoint: Endpoint, payload: &[u8]) -> Result<vdev::Receipt, Error> {
@@ -1479,7 +1716,9 @@ mod tests {
         assert_eq!(transport.available(Endpoint::CONTROL), 0);
         assert_eq!(transport.available(endpoint), u32::MAX - 1);
         assert_eq!(transport.reserved(endpoint), 1);
-        transport.cancel(token).map_err(|error| error.reason)?;
+        transport
+            .cancel(token, None)
+            .map_err(|error| error.reason)?;
         assert_eq!(transport.available(endpoint), u32::MAX);
         Ok(())
     }

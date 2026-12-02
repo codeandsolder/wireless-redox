@@ -685,15 +685,15 @@ fn ingress_retains_ready_until_hif_and_drives_required_connections() -> Result<(
         assert_eq!(&frame.bytes()[10..12], &service.0.to_le_bytes());
         assert!(check(ingress.next_control())?.is_none());
         let transport = check(ingress.transport_mut())?;
-        check(transport.published(frame.into_reservation()))?;
+        check(transport.published(frame.into_reservation(), None))?;
         let mut reply = [
             0, 0, 12, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, endpoint, 0, 8, 0, 0, 0, 0,
         ];
         reply[10..12].copy_from_slice(&service.0.to_le_bytes());
-        check(transport.receive(ORIGIN.boot, 1, &reply))?;
+        check(transport.receive(ORIGIN.boot, 1, &reply, None))?;
     }
     let setup = check(ingress.next_control())?.ok_or("setup")?;
-    check(check(ingress.transport_mut())?.published(setup.into_reservation()))?;
+    check(check(ingress.transport_mut())?.published(setup.into_reservation(), None))?;
     assert_eq!(
         check(ingress.transport_mut())?.control_phase(),
         ControlPhase::Running

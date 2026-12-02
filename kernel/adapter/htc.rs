@@ -2,8 +2,8 @@
 //! Connect the native HTC ingress owner to the concrete CE service.
 //!
 //! Mapping and protocol dispatch occur outside IRQ-save locks. Publication
-//! holds the transport lock before the CE pipe lock. A hard-IRQ fault can
-//! close admission without acquiring either lock or calling into recovery
+//! holds the group peer registry, transport lock, then CE pipe lock. A hard-IRQ
+//! fault can close admission without acquiring these locks or calling into recovery
 //! synchronously. The platform joins all admitted callers before teardown.
 
 use core::{
@@ -20,7 +20,7 @@ use wireless_ath12k::{
     firmware_boot::Boot,
     htc::{Endpoint, Service},
     htc_ingress::{self, Event, Ingress},
-    htt, qmi_session, ring_io,
+    htt, peer, qmi_session, ring_io,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
     vdev,
 };
@@ -36,6 +36,12 @@ use super::{
 /// callback. Fault notification may occur in hard IRQ context and must be
 /// nonblocking, including if publication still holds the transport lock.
 pub trait Protocol: Send + Sync + 'static {
+    /// Execute with the authoritative group registry serialized. Before
+    /// inventory installation the closure receives None. The closure must
+    /// run synchronously, with no allocation or sleeping; lock order is
+    /// group registry, device ingress, then CE pipe. No protocol callbacks
+    /// or group lock reacquisition while the closure is active.
+    fn with_peers<R>(&self, f: impl FnOnce(Option<&mut peer::Registry<'_>>) -> R) -> R;
     fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
     fn rejected(&self, boot: BootIdentity, reason: htc_ingress::Error);
     fn fault(&self, boot: BootIdentity, reason: Fault);
@@ -51,6 +57,8 @@ pub enum Fault {
     Timeout(ControlTicket),
     VdevTimeout(vdev::Ticket),
     VdevFailed(vdev::Receipt),
+    PeerTimeout(peer::Ticket),
+    PeerLost(peer::Unmap),
 }
 
 #[derive(Debug)]
@@ -88,6 +96,7 @@ pub enum PublishError {
 pub enum Ticket {
     Startup(ControlTicket),
     Vdev(vdev::Ticket),
+    Peer(peer::Ticket),
 }
 
 /// A unique mapped but unpublished HTC packet, with the original credit
@@ -359,9 +368,14 @@ impl<P: Protocol> Controller<P> {
         &self,
         target: VifTarget,
     ) -> core::result::Result<(), PrepareError> {
-        let mut ingress = self.shared.ingress.lock();
-        self.admission()?;
-        Ok(ingress.transport_mut()?.release_vdev_drained(target)?)
+        self.shared.protocol.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            Ok(ingress.transport_mut()?.release_vdev_drained(
+                target,
+                peers.ok_or(transport::Error::PeerRegistryRequired)?,
+            )?)
+        })
     }
 
     /// Map the typed VDEV frame outside the transport lock. Its lifecycle
@@ -370,7 +384,7 @@ impl<P: Protocol> Controller<P> {
         &self,
         command: vdev::Command<'_>,
     ) -> core::result::Result<Pending, PrepareError> {
-        let (pipe, frame) = {
+        let (pipe, frame) = self.shared.protocol.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let transport = ingress.transport_mut()?;
@@ -381,13 +395,43 @@ impl<P: Protocol> Controller<P> {
                 .binding(ready.plan().endpoint())
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
-            (pipe, transport.prepare_vdev(command)?)
-        };
+            Ok::<_, PrepareError>((pipe, transport.prepare_vdev(command, peers.as_deref())?))
+        })?;
         let ticket = frame.ticket();
         let mapped = self.map(frame.bytes());
         self.finish_mapping(
             pipe,
             Some(Ticket::Vdev(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+    }
+
+    /// Reserve the exact group link transition and HTC credits, then map
+    /// outside both group and device ingress locks.
+    pub fn prepare_peer(
+        &self,
+        command: peer::Command,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = self.shared.protocol.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            Ok::<_, PrepareError>((pipe, transport.prepare_peer(peers, command)?))
+        })?;
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Peer(ticket)),
             frame.into_reservation(),
             mapped,
         )
@@ -461,7 +505,11 @@ impl<P: Protocol> Controller<P> {
                 ticket,
             }),
             Err(reason) => {
-                let retirement = self.shared.ingress.lock().cancel(reservation).err();
+                let retirement = self
+                    .shared
+                    .protocol
+                    .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers))
+                    .err();
                 Err(PrepareError::Mapping { reason, retirement })
             }
         }
@@ -481,16 +529,19 @@ impl<P: Protocol> Controller<P> {
         if pending.send.is_none() {
             return Err(PublishError::AlreadyPublished);
         }
-        let mut ingress = self.shared.ingress.lock();
-        self.admission().map_err(PublishError::Ingress)?;
-        let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
-        hif.submit(
-            pending.identity,
-            transport,
-            core::slice::from_mut(&mut pending.send),
-        )
-        .map(|count| count != 0)
-        .map_err(PublishError::Ring)
+        self.shared.protocol.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(PublishError::Ingress)?;
+            let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            hif.submit(
+                pending.identity,
+                transport,
+                core::slice::from_mut(&mut pending.send),
+                peers,
+            )
+            .map(|count| count != 0)
+            .map_err(PublishError::Ring)
+        })
     }
 
     /// Cancel only an unpublished packet, including after closure. Drop
@@ -504,7 +555,10 @@ impl<P: Protocol> Controller<P> {
             buffer,
             reservation,
         } = pending.send.take().ok_or(PublishError::AlreadyPublished)?;
-        let cancelled = self.shared.ingress.lock().cancel(reservation);
+        let cancelled = self
+            .shared
+            .protocol
+            .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers));
         match cancelled {
             Ok(()) => {
                 drop(buffer);
@@ -546,6 +600,25 @@ impl<P: Protocol> Controller<P> {
         Ok(())
     }
 
+    /// Fence this boot for an exact unresolved published peer operation.
+    pub fn peer_timeout(
+        &self,
+        ticket: peer::Ticket,
+    ) -> core::result::Result<(), htc_ingress::Error> {
+        self.shared.protocol.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            ingress.peer_timeout(
+                peers.ok_or(htc_ingress::Error::Transport(
+                    transport::Error::PeerRegistryRequired,
+                ))?,
+                ticket,
+            )
+        })?;
+        self.report_fault(Fault::PeerTimeout(ticket));
+        Ok(())
+    }
+
     /// Close transport admission, then the platform closes and joins HIF
     /// and all protocol work before fencing/draining the hardware owners.
     pub fn close(&self) {
@@ -556,16 +629,21 @@ impl<P: Protocol> Controller<P> {
 
 impl<P: Protocol> service::Handler for Controller<P> {
     fn receive(&self, packet: CpuReceived<CpuPacket>) -> Option<u8> {
-        let (received, terminal) = {
+        let received = self.shared.protocol.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
             if self.admission().is_err() {
-                drop(ingress);
+                return Err(packet);
+            }
+            let received = ingress.receive(packet, CpuPacket::bytes, peers);
+            let terminal = ingress.is_closed();
+            Ok((received, terminal))
+        });
+        let (received, terminal) = match received {
+            Ok(received) => received,
+            Err(packet) => {
                 drop(packet);
                 return None;
             }
-            let received = ingress.receive(packet, CpuPacket::bytes);
-            let terminal = ingress.is_closed();
-            (received, terminal)
         };
         match received.result {
             Ok(event) => {
@@ -573,6 +651,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     Event::Service { poll_tx_pipe, .. } | Event::Vdev { poll_tx_pipe, .. } => {
                         Some(poll_tx_pipe)
                     }
+                    Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
                     _ => None,
                 };
                 self.shared
@@ -582,6 +661,14 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     && matches!(receipt.completion, vdev::Completion::StartFailed(_))
                 {
                     self.report_fault(Fault::VdevFailed(receipt));
+                }
+                if let Event::Peer {
+                    receipt: peer::Receipt::Unmapped(unmap),
+                    ..
+                } = event
+                    && unmap.recovery_required
+                {
+                    self.report_fault(Fault::PeerLost(unmap));
                 }
                 poll
             }

@@ -285,6 +285,7 @@ impl<H: Handler> Core<H> {
         identity: Identity,
         transport: &mut Transport,
         packets: &mut [Option<HtcSend<streaming::Tx>>],
+        peers: Option<&mut wireless_ath12k::peer::Registry<'_>>,
     ) -> Result<(u32, Option<Schedule>), RingError> {
         let pipe = self.pipe(identity)?;
         let mut state = pipe.state.lock();
@@ -292,7 +293,7 @@ impl<H: Handler> Core<H> {
             return Err(ce_owner::Error::Inactive.into());
         }
         let tx = state.owners.tx.as_mut().ok_or(ce_owner::Error::WrongPipe)?;
-        let count = tx.submit_htc(identity, transport, packets)?;
+        let count = tx.submit_htc(identity, transport, packets, peers)?;
         let poll = if count != 0
             && HOST[usize::from(identity.pipe)].flags & ce_profile::DISABLE_INTERRUPT != 0
         {
@@ -743,8 +744,9 @@ impl<H: Handler> Hif<H> {
         identity: Identity,
         transport: &mut Transport,
         packets: &mut [Option<HtcSend<streaming::Tx>>],
+        peers: Option<&mut wireless_ath12k::peer::Registry<'_>>,
     ) -> Result<u32, RingError> {
-        let (published, schedule) = self.core.submit(identity, transport, packets)?;
+        let (published, schedule) = self.core.submit(identity, transport, packets, peers)?;
         if let Some(schedule) = schedule
             && let Err(reason) = self.irqs.poll_reporter().request(identity, schedule)
         {
