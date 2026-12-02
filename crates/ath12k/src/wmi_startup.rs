@@ -14,24 +14,46 @@ use crate::{
     wmi::{self, Message, MessageId, Services, Tag, Tlv, Tlvs},
 };
 
+/// Service bitmap index requiring the second service-ready extension.
 pub const EXT2_SERVICE: u16 = 220;
+/// Fixed word count of the base service-ready capability record.
 pub const BASE_WORDS: usize = 32;
+/// Fixed word count of the first service-ready extension.
 pub const EXT_WORDS: usize = 19;
+/// Fixed word count of the second service-ready extension.
 pub const EXT2_WORDS: usize = 13;
+/// Mandatory prefix word count of the unified-ready event.
 pub const READY_MIN_WORDS: usize = 13;
 
+/// Startup capability parsing or discovery state failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Underlying WMI message or TLV validation failure.
     Wire(wmi::Error),
+    /// Event message identifier differs from the expected startup event.
     WrongMessage,
+    /// Mandatory capability tag is absent.
     Missing(Tag),
+    /// Mandatory unique capability tag occurs more than once.
     Duplicate(Tag),
+    /// Capability record is shorter than its mandatory prefix.
     Short(Tag),
-    ArrayTag { expected: Tag, actual: Tag },
+    /// Typed array entry does not have the required tag.
+    ArrayTag {
+        /// Required nested record tag.
+        expected: Tag,
+        /// Tag actually present in the nested array.
+        actual: Tag,
+    },
+    /// Capability array length disagrees with its advertised count.
     Count(Tag),
+    /// Event belongs to a different firmware boot.
     WrongBoot,
+    /// Event arrived on an unrelated HTC endpoint.
     WrongEndpoint,
+    /// Startup event is out of order or the discovery barrier is closed.
     Order,
+    /// Firmware rejected initialization with the given status.
     Rejected(u32),
 }
 
@@ -67,7 +89,9 @@ fn words<const N: usize>(tlv: Tlv<'_>) -> Result<[u32; N], Error> {
 /// Firmware ABI is six independent words, not one packed version number.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Abi {
+    /// Original two firmware ABI version words.
     pub version: [u32; 2],
+    /// Original four firmware ABI namespace words.
     pub namespace: [u32; 4],
 }
 
@@ -83,28 +107,51 @@ impl Abi {
 /// Fixed service-ready capabilities from the target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Base {
+    /// Firmware build version word.
     pub build: u32,
+    /// Firmware ABI version and namespace.
     pub abi: Abi,
+    /// Raw physical-layer capability mask.
     pub phy_capability: u32,
+    /// Maximum firmware fragment-table entry count.
     pub max_frag_entry: u32,
+    /// Advertised RF chain count.
     pub num_rf_chains: u32,
+    /// Raw HT capability information.
     pub ht_cap_info: u32,
+    /// Raw VHT capability information.
     pub vht_cap_info: u32,
+    /// Advertised VHT MCS support word.
     pub vht_supp_mcs: u32,
+    /// Minimum advertised transmit-power value.
     pub min_tx_power: u32,
+    /// Maximum advertised transmit-power value.
     pub max_tx_power: u32,
+    /// Raw system capability flags.
     pub sys_cap_info: u32,
+    /// Minimum packet size capability flag.
     pub min_pkt_size_enable: u32,
+    /// Maximum supported beacon information-element size.
     pub max_bcn_ie_size: u32,
+    /// Advertised host memory request count.
     pub num_mem_reqs: u32,
+    /// Maximum supported scan-channel count.
     pub max_scan_channels: u32,
+    /// Firmware board identifier.
     pub board_id: u32,
+    /// Original five board-information words.
     pub board_info: [u32; 5],
+    /// Maximum supported MAC count.
     pub max_supported_macs: u32,
+    /// Raw firmware subfeature capability flags.
     pub fw_sub_feat_caps: u32,
+    /// Number of supported DBS hardware modes.
     pub num_dbs_hw_modes: u32,
+    /// Raw combined TX/RX chainmask.
     pub txrx_chainmask: u32,
+    /// Firmware default hardware-mode identifier.
     pub default_hw_mode: u32,
+    /// Advertised MSDU descriptor count.
     pub num_msdu_desc: u32,
 }
 
@@ -174,25 +221,32 @@ impl<'a> Records<'a> {
         Ok(Self { tlvs, count })
     }
 
+    /// Number of validated typed nested records.
     #[must_use = "compare declared hardware inventory with its decoded records"]
     pub const fn len(self) -> usize {
         self.count
     }
 
+    /// Whether the validated nested record array is empty.
     #[must_use = "check whether the advertised record array is empty"]
     pub const fn is_empty(self) -> bool {
         self.count == 0
     }
 
+    /// Iterate validated nested TLVs in wire order.
     pub fn iter(self) -> impl Iterator<Item = Tlv<'a>> {
         self.tlvs.iter()
     }
 }
 
+/// Hardware-mode capability record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Mode {
+    /// Firmware hardware-mode identifier.
     pub id: u32,
+    /// PHY membership bitmap for this mode.
     pub phy_map: u32,
+    /// Firmware hardware-mode configuration type.
     pub config_type: u32,
 }
 
@@ -219,19 +273,33 @@ impl Mode {
 /// chain masks; retain the complete original record for HE/EHT selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Phy<'a> {
+    /// Firmware hardware mode to which this PHY belongs.
     pub mode: u32,
+    /// Firmware physical-device identifier.
     pub pdev: u16,
+    /// Hardware link identifier.
     pub hw_link: u16,
+    /// PHY identifier within the mode inventory.
     pub id: u32,
+    /// Raw supported capability flags.
     pub supported_flags: u32,
+    /// Supported frequency-band bitmap.
     pub supported_bands: u32,
+    /// Advertised A-MPDU density value.
     pub ampdu_density: u32,
+    /// Maximum bandwidth selector for the 2.4 GHz band.
     pub max_bw_2g: u32,
+    /// Supported 2.4 GHz transmit chainmask.
     pub tx_chain_2g: u32,
+    /// Supported 2.4 GHz receive chainmask.
     pub rx_chain_2g: u32,
+    /// Maximum bandwidth selector for the 5 GHz capability record.
     pub max_bw_5g: u32,
+    /// Supported 5 GHz transmit chainmask.
     pub tx_chain_5g: u32,
+    /// Supported 5 GHz receive chainmask.
     pub rx_chain_5g: u32,
+    /// Original validated capability record retaining additional fields.
     pub record: Tlv<'a>,
 }
 
@@ -266,14 +334,22 @@ impl<'a> Phy<'a> {
     }
 }
 
+/// Per-PHY extended regulatory capability record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Regulatory {
+    /// Firmware PHY identifier.
     pub phy: u32,
+    /// Regulatory domain identifier.
     pub domain: u32,
+    /// Extended regulatory domain identifier.
     pub domain_ext: u32,
+    /// Original regulatory capability words.
     pub regcap: [u32; 2],
+    /// Raw permitted wireless-mode bitmap.
     pub wireless_modes: u32,
+    /// Low and high bounds of the 2.4 GHz channel range.
     pub range_2g: [u32; 2],
+    /// Low and high bounds of the 5 GHz channel range.
     pub range_5g: [u32; 2],
 }
 
@@ -300,15 +376,22 @@ impl Regulatory {
     }
 }
 
+/// Validated first service-ready extension and its typed arrays.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Extension<'a> {
+    /// Original fixed extension capability words.
     pub fixed: [u32; EXT_WORDS],
+    /// Advertised chainmask-table count.
     pub chainmask_tables: u32,
+    /// Validated hardware-mode records.
     pub modes: Records<'a>,
+    /// Validated per-mode MAC/PHY capability records.
     pub phys: Records<'a>,
+    /// Validated per-PHY extended regulatory records.
     pub regulatory: Records<'a>,
     // Other arrays are retained in the original validated TLV stream,
     // including DMA ring capability and chainmask records.
+    /// Original validated message retaining additional capability arrays.
     pub message: Message<'a>,
 }
 
@@ -371,21 +454,37 @@ impl<'a> Extension<'a> {
 /// Complete per-mode EHT capability prefix from the EXT2 PHY array.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EhtPhy {
+    /// Firmware hardware-mode identifier.
     pub mode: u32,
+    /// Firmware physical-device identifier.
     pub pdev: u16,
+    /// Hardware link identifier.
     pub hw_link: u16,
+    /// PHY identifier associated with this extended record.
     pub phy: u32,
+    /// Raw supported wireless-mode bitmap.
     pub wireless_modes: u32,
+    /// EHT MAC capability words for the 2.4 GHz band.
     pub mac_2g: [u32; 2],
+    /// EHT MAC capability words for the 5 GHz capability record.
     pub mac_5g: [u32; 2],
+    /// EHT PHY capability words for the 2.4 GHz band.
     pub phy_2g: [u32; 3],
+    /// EHT PHY capability words for the 5 GHz capability record.
     pub phy_5g: [u32; 3],
+    /// Original 2.4 GHz PPE threshold capability words.
     pub ppe_2g: [u32; 10],
+    /// Original 5 GHz PPE threshold capability words.
     pub ppe_5g: [u32; 10],
+    /// Raw internal EHT capability word.
     pub internal: u32,
+    /// Advertised EHT MCS words for 2.4 GHz.
     pub mcs_2g: [u32; 2],
+    /// Advertised EHT MCS words for the 5 GHz capability record.
     pub mcs_5g: [u32; 4],
+    /// Enhanced multi-link capability word.
     pub eml: u32,
+    /// Multi-link device capability word.
     pub mld: u32,
 }
 
@@ -422,10 +521,14 @@ impl EhtPhy {
     }
 }
 
+/// Validated second service-ready extension and its retained arrays.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Extension2<'a> {
+    /// Original fixed EXT2 capability words.
     pub fixed: [u32; EXT2_WORDS],
+    /// Extended per-mode PHY capability records, if advertised.
     pub phys: Option<Records<'a>>,
+    /// Original message retaining additional validated capability arrays.
     pub message: Message<'a>,
 }
 
@@ -455,22 +558,33 @@ impl<'a> Extension2<'a> {
         })
     }
 
+    /// Firmware-advertised peer metadata layout selector.
     #[must_use = "negotiate the advertised datapath peer metadata version"]
     pub const fn peer_metadata_version(self) -> u32 {
         self.fixed[7] & 3
     }
 }
 
+/// Unified-ready event associated with firmware initialization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnifiedReady<'a> {
+    /// Firmware ABI reported after initialization.
     pub abi: Abi,
+    /// Primary device MAC address.
     pub mac: [u8; 6],
+    /// Firmware initialization status.
     pub status: u32,
+    /// Advertised DSCP table count.
     pub dscp_tables: u32,
+    /// Advertised additional MAC address count.
     pub extra_mac_count: u32,
+    /// Total firmware peer capacity.
     pub total_peers: u32,
+    /// Additional firmware peer capacity.
     pub extra_peers: u32,
+    /// Maximum address-search-table index, when supplied.
     pub max_ast_index: Option<u32>,
+    /// Packet-log checksum, when supplied.
     pub pktlog_checksum: Option<u32>,
     extra: &'a [[u8; 8]],
 }
@@ -533,6 +647,7 @@ impl<'a> UnifiedReady<'a> {
         }
     }
 
+    /// Iterate additional MAC addresses from the validated array.
     pub fn extra_macs(self) -> impl Iterator<Item = [u8; 6]> + 'a {
         self.extra
             .iter()
@@ -544,22 +659,34 @@ impl<'a> UnifiedReady<'a> {
 /// the radio initialized until a separately published WMI INIT succeeds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
+    /// Await the base service-ready event.
     Base,
+    /// Await the mandatory first capability extension.
     Extension,
+    /// Await the second capability extension advertised by the service bitmap.
     Extension2,
+    /// All required startup capabilities have arrived.
     Complete,
+    /// Discovery closed permanently for this firmware boot.
     Closed,
 }
 
+/// Validated event received during capability discovery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiscoveryEvent<'a> {
+    /// Service bitmap updated without advancing the discovery milestone.
     Services,
+    /// Base service-ready capability record accepted.
     Base(Base),
+    /// First service-ready extension accepted.
     Extension(Extension<'a>),
+    /// Second service-ready extension accepted.
     Extension2(Extension2<'a>),
+    /// Other WMI event preserved for the normal dispatcher.
     Other(Message<'a>),
 }
 
+/// Per-boot service discovery state and negotiated endpoint.
 #[derive(Debug)]
 pub struct Discovery {
     boot: BootIdentity,
@@ -569,6 +696,7 @@ pub struct Discovery {
 }
 
 impl Discovery {
+    /// Initialize an empty discovery state bound to the exact boot and endpoint.
     #[must_use = "retain per-device capability discovery until WMI initialization"]
     pub fn new(boot: BootIdentity, endpoint: Endpoint) -> Self {
         Self {
@@ -579,11 +707,13 @@ impl Discovery {
         }
     }
 
+    /// Current required discovery milestone.
     #[must_use = "do not initialize radio before all advertised extensions arrive"]
     pub const fn phase(&self) -> Phase {
         self.phase
     }
 
+    /// Service bitmap accumulated only for the current firmware boot.
     #[must_use = "the map belongs only to the current firmware epoch"]
     pub const fn services(&self) -> &Services {
         &self.services
@@ -651,6 +781,7 @@ impl Discovery {
         }
     }
 
+    /// Permanently close this discovery state against subsequent events.
     pub const fn close(&mut self) {
         self.phase = Phase::Closed;
     }
