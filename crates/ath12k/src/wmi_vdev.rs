@@ -236,6 +236,55 @@ pub struct MultiLink<'a> {
     pub partners: &'a [Partner],
 }
 
+impl MultiLink<'_> {
+    fn validate(self, target: VifTarget) -> Result<u16, Error> {
+        if self.partners.len() > MAX_PARTNERS {
+            return Err(Error::InvalidRequest);
+        }
+        for (index, partner) in self.partners.iter().enumerate() {
+            if !unicast(partner.address) {
+                return Err(Error::InvalidAddress);
+            }
+            if partner.vdev == target.vdev
+                || self.partners[..index].iter().any(|other| {
+                    other.vdev == partner.vdev || other.hardware_link == partner.hardware_link
+                })
+            {
+                return Err(Error::InvalidRequest);
+            }
+        }
+        u16::try_from(self.partners.len() * 20).map_err(|_| Error::InvalidRequest)
+    }
+
+    fn write(self, out: &mut [u8], partner_bytes: u16) {
+        let flags = 1
+            | (u32::from(self.association_link) << 1)
+            | (u32::from(self.multicast_link) << 5)
+            | (u32::from(self.link_add) << 8);
+        words(
+            out,
+            &[
+                tlv(ARRAY, 8),
+                tlv(MLO_START, 4),
+                flags,
+                tlv(ARRAY, partner_bytes),
+            ],
+        );
+        for (record, partner) in out[16..]
+            .as_chunks_mut::<20>()
+            .0
+            .iter_mut()
+            .zip(self.partners)
+        {
+            words(
+                record,
+                &[tlv(PARTNER, 16), partner.vdev, partner.hardware_link],
+            );
+            record[12..18].copy_from_slice(&partner.address);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StartKind<'a> {
     Initial {
@@ -287,25 +336,10 @@ impl Start<'_> {
         }
         let ssid_len = u32::try_from(ssid.len()).map_err(|_| Error::InvalidRequest)?;
         let channel = self.channel.record()?;
-        let mut len = 152;
-        if let Some(mlo) = multi_link {
-            if mlo.partners.len() > MAX_PARTNERS {
-                return Err(Error::InvalidRequest);
-            }
-            for (index, partner) in mlo.partners.iter().enumerate() {
-                if !unicast(partner.address) {
-                    return Err(Error::InvalidAddress);
-                }
-                if partner.vdev == self.target.vdev
-                    || mlo.partners[..index].iter().any(|other| {
-                        other.vdev == partner.vdev || other.hardware_link == partner.hardware_link
-                    })
-                {
-                    return Err(Error::InvalidRequest);
-                }
-            }
-            len += 16 + mlo.partners.len() * 20;
-        }
+        let partner_bytes = multi_link
+            .map(|mlo| mlo.validate(self.target))
+            .transpose()?;
+        let len = 152 + partner_bytes.map_or(0, |bytes| 16 + usize::from(bytes));
         let out = output(dst, len)?;
         words(
             out,
@@ -342,34 +376,8 @@ impl Start<'_> {
         );
         words(&mut out[120..], &channel);
         words(&mut out[148..], &[tlv(ARRAY, 0)]);
-        if let Some(mlo) = multi_link {
-            let partner_bytes =
-                u16::try_from(mlo.partners.len() * 20).map_err(|_| Error::InvalidRequest)?;
-            let flags = 1
-                | (u32::from(mlo.association_link) << 1)
-                | (u32::from(mlo.multicast_link) << 5)
-                | (u32::from(mlo.link_add) << 8);
-            words(
-                &mut out[152..],
-                &[
-                    tlv(ARRAY, 8),
-                    tlv(MLO_START, 4),
-                    flags,
-                    tlv(ARRAY, partner_bytes),
-                ],
-            );
-            for (record, partner) in out[168..]
-                .as_chunks_mut::<20>()
-                .0
-                .iter_mut()
-                .zip(mlo.partners)
-            {
-                words(
-                    record,
-                    &[tlv(PARTNER, 16), partner.vdev, partner.hardware_link],
-                );
-                record[12..18].copy_from_slice(&partner.address);
-            }
+        if let (Some(mlo), Some(bytes)) = (multi_link, partner_bytes) {
+            mlo.write(&mut out[152..], bytes);
         }
         Ok(len)
     }
