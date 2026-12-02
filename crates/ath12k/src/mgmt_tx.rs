@@ -16,12 +16,17 @@ use crate::{
 use core::{mem::ManuallyDrop, num::NonZeroU64};
 use wireless_ieee80211::{frame::Frame, management};
 
+/// Maximum bounded management packet descriptors per radio.
 pub const MAX_PENDING: usize = 512;
+/// Maximum inline frame prefix transmitted with the WMI command.
 pub const INLINE_BYTES: usize = 64;
+/// Maximum encoded management transmission command size.
 pub const COMMAND_BYTES: usize = 132;
 
+/// Firmware management transmission link selection policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkSelection {
+    /// Transmit through the explicitly selected live link.
     Explicit,
     /// The caller has qualified the MLO frame as link-agnostic for the
     /// active hardware profile and selected a live MLD VIF.
@@ -29,6 +34,7 @@ pub enum LinkSelection {
 }
 
 impl LinkSelection {
+    /// Select agnostic transmission only when the hardware profile and MLD qualify it.
     #[must_use = "preserve the hardware-qualified MLO frame selection"]
     pub const fn select(mld: bool, mlo_station: bool, qualified: bool) -> Self {
         if mld && mlo_station && qualified {
@@ -39,8 +45,10 @@ impl LinkSelection {
     }
 }
 
+/// Firmware management transmission frequency selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Frequency {
+    /// Transmit on the current firmware channel.
     Current,
     /// Only a live ROC operation on a single-pdev device may request an
     /// explicit offchannel frequency in this WMI command.
@@ -48,6 +56,7 @@ pub enum Frequency {
 }
 
 impl Frequency {
+    /// Select an explicit frequency only for a qualified single-device ROC operation.
     #[must_use = "preserve firmware offchannel selection semantics"]
     pub const fn select(
         single_pdev: bool,
@@ -68,6 +77,7 @@ impl Frequency {
     }
 }
 
+/// Validated original management packet DMA extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Mapping {
     address: NonZeroU64,
@@ -86,34 +96,54 @@ impl Mapping {
         Ok(Self { address, bytes })
     }
 
+    /// Exact original device-visible mapping address.
     #[must_use = "unmap this exact address at terminal completion"]
     pub const fn address(self) -> NonZeroU64 {
         self.address
     }
+    /// Full original mapped byte extent.
     #[must_use = "unmap this exact extent at terminal completion"]
     pub const fn bytes(self) -> u32 {
         self.bytes
     }
 }
 
+/// Management transmission preparation, publication or retirement failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Invalid management frame or unsupported frame semantics.
     Frame,
+    /// Invalid DMA extent or mismatch between mapped and encoded frame length.
     Extent,
+    /// Caller-provided command buffer is too short.
     ShortOutput,
+    /// Descriptor identifier or table geometry is outside its bounded domain.
     Descriptor,
+    /// No vacant management packet descriptor is available.
     Exhausted,
+    /// Host allocation serial cannot advance without reuse.
     SerialExhausted,
+    /// Supplied descriptor storage is already occupied.
     OccupiedStorage,
+    /// Command or completion belongs to another radio.
     WrongRadio,
+    /// Reservation does not match the current original packet owner.
     WrongReservation,
+    /// Required original packet DMA mapping is absent.
     NotMapped,
+    /// Original packet already has a recorded mapping.
     AlreadyMapped,
+    /// Completion does not identify a published packet owner.
     NotPublished,
+    /// Event identifier does not identify management transmit completion.
     WrongMessage,
+    /// Required completion record is absent.
     MissingCompletion,
+    /// More than one completion record is present.
     DuplicateCompletion,
+    /// Completion record lacks its mandatory prefix.
     ShortCompletion,
+    /// Underlying WMI message or TLV validation failure.
     Wire(wmi::Error),
 }
 
@@ -126,16 +156,22 @@ impl From<wmi::Error> for Error {
 /// MAC/firmware routing and accounting are fixed before queue publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Intent {
+    /// Original live virtual-device incarnation used for transmission.
     pub target: VifTarget,
+    /// Qualified current-channel or remain-on-channel selection.
     pub frequency: Frequency,
+    /// Explicit or hardware-qualified agnostic link selection.
     pub link: LinkSelection,
+    /// Whether acknowledgment is not requested.
     pub no_ack: bool,
 }
 
 /// Metadata retained with the original packet owner, not the command skb.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Request {
+    /// Original MAC routing and accounting intent.
     pub intent: Intent,
+    /// Original packet DMA extent retained independently of the WMI command.
     pub mapping: Mapping,
 }
 
@@ -219,10 +255,15 @@ impl Request {
 /// host allocation serial or VIF incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Completion {
+    /// Firmware descriptor identifier echoed by the completion.
     pub descriptor: u16,
+    /// Raw firmware transmit completion status.
     pub status: u32,
+    /// Firmware physical-device identifier.
     pub firmware_pdev: u32,
+    /// PPDU identifier reported for this transmission.
     pub ppdu: u32,
+    /// Reported signed acknowledgment signal strength.
     pub ack_rssi: i32,
 }
 
@@ -263,48 +304,75 @@ impl Completion {
     }
 }
 
+/// Terminal management packet outcome reported to the original owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
-    Acked { rssi: i32 },
+    /// Transmission acknowledged.
+    Acked {
+        /// Signed acknowledgment signal strength reported by firmware.
+        rssi: i32,
+    },
+    /// Transmission completed without requesting an acknowledgment.
     NoAckTransmitted,
-    Failed { firmware_status: u32 },
+    /// Firmware reported transmission failure.
+    Failed {
+        /// Original firmware failure status.
+        firmware_status: u32,
+    },
+    /// Prepared but unpublished transmission cancelled.
     Cancelled,
+    /// Published owner retired after confirmed reset quiescence.
     Reset,
 }
 
+/// Host allocation identity of one management transmit packet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
+    /// Original live virtual-device incarnation.
     pub target: VifTarget,
+    /// Bounded radio-local firmware descriptor identifier.
     pub descriptor: u16,
+    /// Unique nonzero host allocation serial.
     pub serial: NonZeroU64,
 }
 
+/// Exclusive reservation for a prepared management packet owner.
 #[derive(Debug)]
 #[must_use = "publish or cancel the prepared management owner"]
 pub struct Reservation(Identity);
 
 impl Reservation {
+    /// Exact original reserved packet allocation identity.
     #[must_use = "encode the exact reserved descriptor number"]
     pub const fn identity(&self) -> Identity {
         self.0
     }
 }
 
+/// Failure establishing the original packet DMA mapping.
 #[derive(Debug, Eq, PartialEq)]
 pub enum MapError<E> {
+    /// Reservation or state validation failed before mapping.
     State(Error),
+    /// Platform DMA mapping operation failed.
     Mapping(E),
 }
 
+/// Rejected reservation retaining the original packet owner.
 #[derive(Debug)]
 pub struct ReserveError<T> {
+    /// Reason the reservation could not be established.
     pub reason: Error,
+    /// Original unconsumed packet owner.
     pub owner: T,
 }
 
+/// Rejected reservation transition retaining the reservation.
 #[derive(Debug)]
 pub struct ReservationError {
+    /// Reason the transition failed.
     pub reason: Error,
+    /// Original unconsumed reservation.
     pub reservation: Reservation,
 }
 
@@ -329,17 +397,23 @@ enum State<T> {
 pub struct Slot<T>(State<T>);
 
 impl<T> Slot<T> {
+    /// Initialize an empty management packet ownership slot.
     #[must_use = "initialize bounded radio-local descriptor storage"]
     pub const fn vacant() -> Self {
         Self(State::Vacant)
     }
 }
 
+/// Terminal retirement transferring original packet and mapping ownership.
 #[derive(Debug)]
 pub struct Retirement<T> {
+    /// Exact original management packet allocation identity.
     pub identity: Identity,
+    /// Original DMA mapping, when one was established.
     pub mapping: Option<Mapping>,
+    /// Terminal outcome reported to the owner.
     pub status: Status,
+    /// Original packet owner returned for unmap and status delivery.
     pub owner: T,
 }
 
@@ -377,6 +451,7 @@ impl<'a, T> Table<'a, T> {
         })
     }
 
+    /// Number of prepared and published management packet owners.
     #[must_use = "account prepared and published packet owners before queue visibility"]
     pub const fn pending(&self) -> usize {
         self.pending

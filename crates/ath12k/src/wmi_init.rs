@@ -14,25 +14,43 @@ use crate::{
     wmi_startup::{self, Base, Extension, Mode, Phy, Regulatory},
 };
 
+/// Encoded Wave 7 initialization command size in bytes.
 pub const INIT_BYTES: usize = 368;
+/// Service identifier enabling extended country-code regulatory events.
 pub const REG_CC_EXT: u16 = 281;
+/// Service identifier enabling version 1A/1B peer metadata.
 pub const PEER_METADATA_V1AB: u16 = 365;
+/// Service identifier enabling WDS null-frame support.
 pub const WDS_NULL_FRAME: u16 = 421;
 
+/// Firmware capability selection or initialization preparation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Startup discovery or capability record validation failed.
     Discovery(wmi_startup::Error),
+    /// No supported single-PHY hardware mode was advertised.
     NoMode,
+    /// More than one capability record identifies the selected hardware mode.
     DuplicateMode,
+    /// Selected mode lacks its matching PHY capability record.
     MissingPhy,
+    /// Multiple PHY capability records match the same selected mode and PHY.
     DuplicatePhy,
+    /// Selected PHY lacks its extended regulatory capability record.
     MissingRegulatory,
+    /// Multiple regulatory records match the selected PHY.
     DuplicateRegulatory,
+    /// Supported band bitmap cannot be represented by this hardware selection.
     UnsupportedBands,
+    /// Advertised channel-frequency mapping has invalid bounds.
     InvalidFrequencyRange,
+    /// Advertised RF chain geometry is invalid for the selected profile.
     InvalidChains,
+    /// QMI memory mode is not recognized.
     UnsupportedMemoryMode(u8),
+    /// Firmware requests host-memory chunks that the current command does not supply.
     HostMemoryRequired(u32),
+    /// Required startup discovery extensions have not arrived.
     DiscoveryIncomplete,
 }
 
@@ -45,8 +63,11 @@ impl From<wmi_startup::Error> for Error {
 /// The memory profile announced to QMI, including the downstream 256 MiB mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemoryProfile {
+    /// Default firmware memory profile.
     Default,
+    /// Reduced 512 MiB memory profile.
     Low512,
+    /// Reduced 256 MiB memory profile.
     Low256,
 }
 
@@ -73,9 +94,12 @@ impl MemoryProfile {
     }
 }
 
+/// Firmware receive decapsulation policy selected for initialization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Decap {
+    /// Receive raw wireless frames.
     Raw,
+    /// Receive hardware native Wi-Fi decapsulated frames.
     NativeWifi,
 }
 
@@ -137,26 +161,31 @@ impl Radio {
         })
     }
 
+    /// Firmware hardware-mode identifier selected from capabilities.
     #[must_use = "retain the selected firmware hardware mode"]
     pub const fn mode(self) -> u32 {
         self.mode
     }
 
+    /// PHY identifier selected within the firmware hardware mode.
     #[must_use = "route operations to this physical firmware PHY"]
     pub const fn phy(self) -> u32 {
         self.phy
     }
 
+    /// Firmware physical-device identifier.
     #[must_use = "route commands to the selected firmware pdev"]
     pub const fn pdev(self) -> u16 {
         self.pdev
     }
 
+    /// Hardware link identifier for datapath routing.
     #[must_use = "correlate hardware link identity with datapath metadata"]
     pub const fn hw_link(self) -> u16 {
         self.hw_link
     }
 
+    /// Selected firmware band-to-MAC frequency range, not a regulatory authorization.
     #[must_use = "retain the firmware band mapping, not a channel authorization"]
     pub const fn frequency(self) -> [u32; 2] {
         self.frequency
@@ -233,16 +262,19 @@ impl Resources {
         })
     }
 
+    /// Receive metadata version configured for WMI/HTT agreement.
     #[must_use = "configure RX and HTT decoding with the same metadata format"]
     pub const fn metadata(self) -> MetadataVersion {
         self.metadata
     }
 
+    /// Configured virtual-device capacity.
     #[must_use = "bound the virtual device allocator"]
     pub const fn vdevs(self) -> u32 {
         self.vdevs
     }
 
+    /// Configured peer capacity including virtual-device self peers.
     #[must_use = "bound the peer allocator, including vdev self peers"]
     pub const fn peers(self) -> u32 {
         self.peers
@@ -348,11 +380,13 @@ pub struct Init {
 }
 
 impl Init {
+    /// Prepare initialization from the selected resource and physical radio records.
     #[must_use = "initialize firmware with the selected resources and radio"]
     pub const fn new(resources: Resources, radio: Radio) -> Self {
         Self { resources, radio }
     }
 
+    /// Encode the complete fixed-size Wave 7 WMI initialization command.
     #[must_use = "retain the complete wire command for HTC publication"]
     pub fn encode(self) -> [u8; INIT_BYTES] {
         let mut output = [0; INIT_BYTES];
@@ -419,31 +453,37 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Original physical firmware boot for which initialization was prepared.
     #[must_use = "identify the original discovery epoch"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
+    /// Physical chip selected for this initialization.
     #[must_use = "configure the physical hardware for the selected chip"]
     pub const fn chip(&self) -> Chip {
         self.chip
     }
 
+    /// Memory profile governing the associated DMA resource geometry.
     #[must_use = "size datapath allocations with the same memory profile"]
     pub const fn profile(&self) -> MemoryProfile {
         self.profile
     }
 
+    /// Exact firmware resource limits selected for this initialization.
     #[must_use = "configure the datapath before publishing INIT"]
     pub const fn resources(&self) -> Resources {
         self.init.resources
     }
 
+    /// Selected physical radio and band mapping.
     #[must_use = "configure the selected physical radio"]
     pub const fn radio(&self) -> Radio {
         self.init.radio
     }
 
+    /// Negotiated HTC endpoint for initialization publication.
     #[must_use = "route the initialized radio to its negotiated endpoint"]
     pub const fn endpoint(&self) -> Endpoint {
         self.endpoint
@@ -451,6 +491,7 @@ impl Plan {
 }
 
 impl Startup {
+    /// Initialize startup discovery bound to the exact boot and WMI endpoint.
     #[must_use = "retain discovery for the whole firmware startup"]
     pub fn new(boot: BootIdentity, endpoint: Endpoint) -> Self {
         Self {

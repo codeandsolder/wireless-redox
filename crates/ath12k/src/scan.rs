@@ -21,17 +21,28 @@ const PREFIX: u32 = 0xa000;
 const LIMIT: u32 = 1 << 24;
 const FIXED_COMMAND_BYTES: usize = 164;
 
+/// Scan command preparation, correlation or lifecycle failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Another scan operation already owns this radio's lane.
     Busy,
+    /// Request or event belongs to another radio.
     WrongRadio,
+    /// Event or ticket does not match the active scan identity.
     WrongScan,
+    /// Requested operation is invalid in the current scan phase.
     WrongState,
+    /// Echoed scan and requestor identifier space cannot advance without reuse.
     Exhausted,
+    /// Scan request exceeds supported wire geometry or contains invalid parameters.
     InvalidRequest,
+    /// Caller-provided output cannot hold the complete encoded scan command.
     ShortOutput,
+    /// Event identifier does not identify the expected scan event.
     WrongMessage,
+    /// Scan event kind or fixed record is malformed.
     InvalidEvent,
+    /// Underlying WMI message or TLV validation failure.
     Wire(wmi::Error),
 }
 
@@ -50,16 +61,19 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// Original live virtual-device incarnation associated with the scan.
     #[must_use = "retain the original VIF incarnation"]
     pub const fn target(self) -> VifTarget {
         self.target
     }
 
+    /// Firmware scan identifier derived from the low serial bits.
     #[must_use = "encode and correlate the scan ID"]
     pub const fn scan_id(self) -> u32 {
         PREFIX | (self.serial & 0xfff)
     }
 
+    /// Firmware requestor identifier derived from the high serial bits.
     #[must_use = "encode and correlate the requestor ID"]
     pub const fn requestor(self) -> u32 {
         PREFIX | (self.serial >> 12)
@@ -85,29 +99,49 @@ impl Identity {
     }
 }
 
+/// Firmware scan scheduling priority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Priority {
+    /// Lowest scan scheduling priority.
     VeryLow,
+    /// Low scan scheduling priority.
     Low,
+    /// Medium scan scheduling priority.
     Medium,
+    /// High scan scheduling priority.
     High,
+    /// Highest scan scheduling priority.
     VeryHigh,
 }
 
+/// Firmware scan dwell, rest and probe timing parameters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Dwell {
+    /// Default active channel dwell time.
     pub active: u32,
+    /// Default passive channel dwell time.
     pub passive: u32,
+    /// Active dwell override for the 2.4 GHz band.
     pub active_2g: u32,
+    /// Active dwell override for the 6 GHz band.
     pub active_6g: u32,
+    /// Passive dwell override for the 6 GHz band.
     pub passive_6g: u32,
+    /// Minimum rest time between scan excursions.
     pub min_rest: u32,
+    /// Maximum rest time between scan excursions.
     pub max_rest: u32,
+    /// Repeat-probe interval.
     pub repeat_probe: u32,
+    /// Spacing between probe transmissions.
     pub probe_spacing: u32,
+    /// Idle timing parameter.
     pub idle: u32,
+    /// Maximum complete scan duration.
     pub max_scan: u32,
+    /// Delay before transmitting a probe.
     pub probe_delay: u32,
+    /// Scan burst-duration parameter.
     pub burst: u32,
 }
 
@@ -131,15 +165,21 @@ impl Default for Dwell {
     }
 }
 
+/// Firmware channel hint using a short SSID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShortHint {
+    /// Qualified channel frequency and firmware flags.
     pub frequency_flags: u32,
+    /// Short SSID value.
     pub ssid: u32,
 }
 
+/// Firmware channel hint using a BSSID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BssidHint {
+    /// Qualified channel frequency and firmware flags.
     pub frequency_flags: u32,
+    /// BSSID associated with the hint.
     pub address: [u8; 6],
 }
 
@@ -147,16 +187,27 @@ pub struct BssidHint {
 /// the caller, including any firmware channel flags.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
+    /// Exact original reserved scan identity.
     pub identity: Identity,
+    /// Requested firmware scheduling priority.
     pub priority: Priority,
+    /// Selected dwell and probe timing parameters.
     pub dwell: Dwell,
+    /// Raw firmware scan policy flags.
     pub flags: u32,
+    /// Requested probe count.
     pub probes: u32,
+    /// Borrowed regulatory-qualified channel words.
     pub channels: &'a [u32],
+    /// Borrowed SSIDs to probe.
     pub ssids: &'a [&'a [u8]],
+    /// Borrowed target BSSID addresses.
     pub bssids: &'a [[u8; 6]],
+    /// Borrowed probe request information elements.
     pub ies: &'a [u8],
+    /// Borrowed short-SSID channel hints.
     pub short_hints: &'a [ShortHint],
+    /// Borrowed BSSID channel hints.
     pub bssid_hints: &'a [BssidHint],
 }
 
@@ -327,29 +378,49 @@ impl Request<'_> {
     }
 }
 
+/// Decoded firmware scan lifecycle notification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
+    /// Scan execution started.
     Started,
+    /// Scan execution reached terminal completion.
     Completed,
+    /// Returned to the BSS channel.
     BssChannel,
+    /// Entered a foreign scan channel.
     ForeignChannel,
+    /// Scan dequeued by firmware.
     Dequeued,
+    /// Scan preempted by firmware.
     Preempted,
+    /// Firmware reported scan start failure.
     StartFailed,
+    /// Scan execution restarted.
     Restarted,
+    /// Exited a foreign scan channel.
     ForeignExit,
+    /// Scan suspended.
     Suspended,
+    /// Scan resumed.
     Resumed,
 }
 
+/// Parsed fixed firmware scan event record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Event {
+    /// Decoded scan lifecycle event kind.
     pub kind: Kind,
+    /// Raw firmware scan reason.
     pub reason: u32,
+    /// Reported channel frequency.
     pub frequency: u32,
+    /// Echoed scan requestor identifier.
     pub requestor: u32,
+    /// Echoed scan identifier.
     pub scan_id: u32,
+    /// Echoed firmware virtual-device identifier.
     pub vdev: u32,
+    /// Firmware event timestamp value.
     pub tsf: u32,
 }
 
@@ -393,27 +464,42 @@ impl Event {
     }
 }
 
+/// Active host scan ownership phase.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
+    /// Operation reserved but command not yet published.
     Prepared,
+    /// Start command published, awaiting firmware start.
     Starting,
+    /// Firmware has started the scan.
     Running,
+    /// Stop requested, awaiting terminal firmware evidence.
     Stopping,
+    /// Firmware reported scan suspension.
     Suspended,
 }
 
+/// Correlated host scan notification after applying a firmware event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Update {
+    /// Scan start accepted.
     Started,
+    /// Scan channel changed, with a frequency when known.
     Channel(Option<NonZeroU32>),
+    /// Nonterminal scan progress notification.
     Progress,
+    /// Terminal scan outcome for the exact original operation.
     Finished {
+        /// Original scan operation identity.
         identity: Identity,
+        /// Whether firmware reported successful completion.
         success: bool,
+        /// Raw terminal firmware reason.
         reason: u32,
     },
 }
 
+/// Serialized scan owner for one physical radio boot.
 #[derive(Debug)]
 pub struct Lane {
     radio: Radio,
@@ -422,6 +508,7 @@ pub struct Lane {
 }
 
 impl Lane {
+    /// Construct the empty scan lane for the exact original radio.
     #[must_use = "retain one scan lane for the entire radio boot"]
     pub const fn new(radio: Radio) -> Self {
         Self {
