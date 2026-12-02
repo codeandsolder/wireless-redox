@@ -14,7 +14,7 @@ fn vectors() -> [Vector; HYBRID_COUNT] {
         Vector {
             irq,
             message: Msi {
-                address: 0x1000 + u64::from(irq.get() % 3) * 4,
+                address: 0x1000 + u64::from(irq.get() % 2) * 4,
                 data: u32::MAX - irq.get() * 5,
             },
         }

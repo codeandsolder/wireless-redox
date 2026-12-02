@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Physical Wave 7 interrupt allocation and exact hardware message routing.
+//!
 //! The hybrid profile follows downstream patch 701: 32 allocated GIC
 //! vectors, CE indices 1..6 and DP indices 6..21. Unused allocations are
 //! retained with the original domain, not invented as additional workers.

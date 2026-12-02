@@ -42,7 +42,7 @@ static int wireless_redox_msi_message(unsigned int irq, struct msi_msg *msg)
 	 * allocated parent just as irq_chip_compose_msi_msg does at activation.
 	 * The original domain and descriptors are retained by the caller.
 	 */
-	for (data = irq_get_irq_data(irq); data; data = irqd_get_parent_data(data)) {
+	for (data = irq_get_irq_data(irq); data; data = data->parent_data) {
 		if (data->chip && data->chip->irq_compose_msi_msg) {
 			data->chip->irq_compose_msi_msg(data, msg);
 			return 0;
