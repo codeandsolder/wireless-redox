@@ -6,7 +6,7 @@
 //! through retirement. CE TX completion retires DMA, not HTC credits.
 //! RX destination consumption alone never retires a buffer.
 
-use core::{mem::ManuallyDrop, num::NonZeroU16};
+use core::{marker::PhantomData, mem::ManuallyDrop, num::NonZeroU16};
 
 use crate::{
     ce_hw::{InitializedRx, InitializedTx},
@@ -184,23 +184,36 @@ fn collect<T, E>(
     Ok(count)
 }
 
+/// Retain initialized resources when construction fails.
 #[derive(Debug)]
-struct Posted<'a, T, B> {
-    identity: Identity,
-    ring: Source<B>,
-    slots: &'a mut [OwnerSlot<T>],
-    max_bytes: NonZeroU16,
-    active: bool,
+pub struct CreateFailure<R> {
+    pub reason: Error,
+    pub resources: R,
 }
 
-impl<'a, T, B: SourceIo> Posted<'a, T, B> {
-    fn new(
-        identity: Identity,
-        io: B,
-        slots: &'a mut [OwnerSlot<T>],
+/// Retain the entire pipe on an unsuccessful retirement attempt.
+#[derive(Debug)]
+pub struct RetireFailure<R> {
+    pub reason: Error,
+    pub owner: R,
+}
+
+#[derive(Debug)]
+struct Posted<T, B, O> {
+    identity: Identity,
+    ring: Source<B>,
+    slots: O,
+    max_bytes: NonZeroU16,
+    active: bool,
+    _owner: PhantomData<T>,
+}
+
+impl<T, B: SourceIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Posted<T, B, O> {
+    fn validate(
+        slots: &[OwnerSlot<T>],
         geometry: Geometry,
         max_bytes: u32,
-    ) -> Result<Self, Error> {
+    ) -> Result<NonZeroU16, Error> {
         let max_bytes = NonZeroU16::new(u16::try_from(max_bytes).map_err(|_| Error::Geometry)?)
             .ok_or(Error::Geometry)?;
         if usize::try_from(geometry.entries()).ok() != Some(slots.len())
@@ -208,13 +221,35 @@ impl<'a, T, B: SourceIo> Posted<'a, T, B> {
         {
             return Err(Error::Geometry);
         }
-        Ok(Self {
+        Ok(max_bytes)
+    }
+
+    fn new(identity: Identity, io: B, slots: O, geometry: Geometry, max_bytes: NonZeroU16) -> Self {
+        Self {
             identity,
             ring: Source::new(geometry, io),
             slots,
             max_bytes,
             active: true,
-        })
+            _owner: PhantomData,
+        }
+    }
+
+    fn validate_retirement(&self, proof: &Quiesced) -> Result<(), Error> {
+        if !proof.contains(self.identity.boot) {
+            return Err(Error::WrongPipe);
+        }
+        if self.active {
+            return Err(Error::Inactive);
+        }
+        if self.slots.as_ref().iter().any(OwnerSlot::occupied) {
+            return Err(Error::Occupied);
+        }
+        Ok(())
+    }
+
+    fn into_parts(self) -> (B, O) {
+        (self.ring.into_io(), self.slots)
     }
 
     fn live(&self, identity: Identity) -> Result<(), Error> {
@@ -241,7 +276,7 @@ impl<'a, T, B: SourceIo> Posted<'a, T, B> {
         {
             return Err(Error::Length.into());
         }
-        let slots = &mut self.slots;
+        let slots = self.slots.as_mut();
         self.ring.stage(|io, slot| {
             let storage = slots
                 .get_mut(usize::try_from(slot.index()).map_err(|_| Error::Geometry)?)
@@ -280,7 +315,12 @@ impl<'a, T, B: SourceIo> Posted<'a, T, B> {
         if self.active {
             return Err(Error::Inactive);
         }
-        Ok(self.slots.get_mut(index).ok_or(Error::Geometry)?.take())
+        Ok(self
+            .slots
+            .as_mut()
+            .get_mut(index)
+            .ok_or(Error::Geometry)?
+            .take())
     }
 }
 
@@ -294,23 +334,37 @@ pub struct HtcSend<T> {
 
 /// One CE TX pipe; source-tail progress is the terminal DMA completion.
 #[derive(Debug)]
-pub struct Tx<'a, T, B> {
-    posted: Posted<'a, T, B>,
+pub struct Tx<T, B, O> {
+    posted: Posted<T, B, O>,
     byte_swap: bool,
 }
 
-impl<'a, T, B: TxIo> Tx<'a, T, B> {
+impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
     /// # Errors
     /// Requires initialized source geometry and empty owner storage matching
     /// the host pipe's configured source count and maximum buffer size.
     pub fn new(
         initialized: InitializedTx,
         io: B,
-        slots: &'a mut [OwnerSlot<T>],
-    ) -> Result<Self, Error> {
-        let (identity, profile, parameters) = initialized.into_parts();
+        slots: O,
+    ) -> Result<Self, CreateFailure<(InitializedTx, B, O)>> {
+        let geometry = initialized.parameters().geometry;
+        let max_bytes = match Posted::<T, B, O>::validate(
+            slots.as_ref(),
+            geometry,
+            initialized.profile.max_bytes,
+        ) {
+            Ok(max_bytes) => max_bytes,
+            Err(reason) => {
+                return Err(CreateFailure {
+                    reason,
+                    resources: (initialized, io, slots),
+                });
+            }
+        };
+        let (identity, profile, _) = initialized.into_parts();
         Ok(Self {
-            posted: Posted::new(identity, io, slots, parameters.geometry, profile.max_bytes)?,
+            posted: Posted::new(identity, io, slots, geometry, max_bytes),
             byte_swap: profile.flags & ce_profile::BYTE_SWAP != 0,
         })
     }
@@ -359,7 +413,7 @@ impl<'a, T, B: TxIo> Tx<'a, T, B> {
         }
         let first = self.posted.ring.next_slot().ok_or(Error::Geometry)?;
         let start = usize::try_from(first.index()).map_err(|_| Error::Geometry)?;
-        let (before, after) = self.posted.slots.split_at_mut(start);
+        let (before, after) = self.posted.slots.as_mut().split_at_mut(start);
         let mut totals = [0; htc::ENDPOINT_COUNT as usize];
         for (slot, send) in after.iter().chain(before.iter()).zip(pending.iter()) {
             let send = send.as_ref().ok_or(Error::MissingInput)?;
@@ -421,7 +475,7 @@ impl<'a, T, B: TxIo> Tx<'a, T, B> {
     pub fn complete(&mut self, identity: Identity) -> Result<Option<Buffer<T>>, Error> {
         self.posted.live(identity)?;
         let mut result = None;
-        let slots = &mut self.posted.slots;
+        let slots = self.posted.slots.as_mut();
         self.posted.ring.reclaim(|_, slot| {
             result = Some(
                 slots
@@ -493,6 +547,21 @@ impl<'a, T, B: TxIo> Tx<'a, T, B> {
         index: usize,
     ) -> Result<Option<Buffer<T>>, Error> {
         self.posted.drain(proof, index)
+    }
+
+    /// Recover the original backends and slot storage after fenced shutdown.
+    ///
+    /// # Errors
+    /// Retains the entire owner if the proof does not cover this boot,
+    /// admission remains active, or any mapped packets remain in the slots.
+    pub fn retire(self, proof: &Quiesced) -> Result<(B, O), RetireFailure<Self>> {
+        if let Err(reason) = self.posted.validate_retirement(proof) {
+            return Err(RetireFailure {
+                reason,
+                owner: self,
+            });
+        }
+        Ok(self.posted.into_parts())
     }
 }
 
@@ -631,23 +700,37 @@ impl<T> CpuReceived<T> {
 /// RX buffer source and completion status ring. Owner reuse is constrained
 /// by both destination consumption and FIFO status completion.
 #[derive(Debug)]
-pub struct Rx<'a, T, B, S> {
-    posted: Posted<'a, T, B>,
+pub struct Rx<T, B, S, O> {
+    posted: Posted<T, B, O>,
     status: Destination<S>,
 }
 
-impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
+impl<T, B: RxIo, S: StatusIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Rx<T, B, S, O> {
     /// # Errors
     /// Requires matching destination/status geometry and empty storage.
     pub fn new(
         initialized: InitializedRx,
         io: B,
         status_io: S,
-        slots: &'a mut [OwnerSlot<T>],
-    ) -> Result<Self, Error> {
-        let (identity, profile, destination, status) = initialized.into_parts();
+        slots: O,
+    ) -> Result<Self, CreateFailure<(InitializedRx, B, S, O)>> {
+        let (destination, status) = initialized.parameters();
+        let max_bytes = match Posted::<T, B, O>::validate(
+            slots.as_ref(),
+            destination.geometry,
+            initialized.profile.max_bytes,
+        ) {
+            Ok(max_bytes) => max_bytes,
+            Err(reason) => {
+                return Err(CreateFailure {
+                    reason,
+                    resources: (initialized, io, status_io, slots),
+                });
+            }
+        };
+        let (identity, _, _, _) = initialized.into_parts();
         Ok(Self {
-            posted: Posted::new(identity, io, slots, destination.geometry, profile.max_bytes)?,
+            posted: Posted::new(identity, io, slots, destination.geometry, max_bytes),
             status: Destination::new(status.geometry, status_io),
         })
     }
@@ -717,7 +800,7 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
         let mut result = None;
         let max_bytes = self.posted.max_bytes;
         let status_ring = &mut self.status;
-        let slots = &mut self.posted.slots;
+        let slots = self.posted.slots.as_mut();
         self.posted.ring.reclaim(|_, slot| {
             let storage = slots
                 .get_mut(usize::try_from(slot.index()).map_err(|_| Error::Geometry)?)
@@ -853,5 +936,23 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
         index: usize,
     ) -> Result<Option<Buffer<T>>, Error> {
         self.posted.drain(proof, index)
+    }
+
+    /// Recover the original backends and slot storage after fenced shutdown.
+    ///
+    /// # Errors
+    /// Retains the entire owner if the proof does not cover this boot,
+    /// admission remains active, or any mapped packets remain in the slots.
+    pub fn retire(self, proof: &Quiesced) -> Result<(B, S, O), RetireFailure<Self>> {
+        if let Err(reason) = self.posted.validate_retirement(proof) {
+            return Err(RetireFailure {
+                reason,
+                owner: self,
+            });
+        }
+        Ok({
+            let (io, slots) = self.posted.into_parts();
+            (io, self.status.into_io(), slots)
+        })
     }
 }

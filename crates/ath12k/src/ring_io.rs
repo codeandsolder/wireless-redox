@@ -118,6 +118,12 @@ impl<M: Words, P: SourceIo> Source<M, P> {
         })
     }
 
+    /// Recover the descriptor and pointer resources after owner retirement.
+    #[must_use = "retain both original hardware resource owners"]
+    pub fn into_parts(self) -> (M, P) {
+        (self.descriptors.memory, self.pointer)
+    }
+
     /// Write part or all of a private descriptor without publishing it.
     ///
     /// # Errors
@@ -186,6 +192,12 @@ impl<M: Words, P: DestinationIo> Destination<M, P> {
             descriptors: Descriptors::new(geometry, memory)?,
             pointer,
         })
+    }
+
+    /// Recover the descriptor and pointer resources after owner retirement.
+    #[must_use = "retain both original hardware resource owners"]
+    pub fn into_parts(self) -> (M, P) {
+        (self.descriptors.memory, self.pointer)
     }
 
     /// Read only the acquired descriptor, never a borrowed DMA slice.
