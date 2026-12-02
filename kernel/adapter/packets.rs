@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Runtime-owned RX/TX cookie inventories and concrete RXDMA page owners.
 
-use super::{ce, page_pool, spt, streaming};
+use super::{ce, irq::IrqSave, page_pool, spt, streaming};
 use core::num::NonZeroU16;
 use kernel::{
     device::{Bound, Device},
     prelude::*,
+    sync::{Arc, lock::Lock},
 };
 use wireless_ath12k::{
-    cookie_hw::DeviceLayout,
     cookie_pool::{self, Slot},
-    dp_lmac,
+    dp_hw, dp_lmac,
     platform_lifecycle::Quiesced,
     release_layout::WAVE7,
     rx_fragment, rx_owner, rx_reinject, rx_route, srng,
@@ -88,9 +88,77 @@ impl rx_fragment::ReplayOwner for RxPacket {
     }
 }
 
-type RxSlots = rx_owner::Pool<RxPacket, Slots<rx_owner::Buffer<RxPacket>>>;
+pub(super) type RxSlots = rx_owner::Pool<RxPacket, Slots<rx_owner::Buffer<RxPacket>>>;
 type RefillRing = srng::Source<ce::LmacSource>;
 const BATCH: usize = 32;
+
+/// Independent claim authority for the original RX cookie inventory.
+/// The refill allocator and its ring remain a single movable owner, but
+/// terminal claims may run on any NAPI worker. Never hold this lock while
+/// allocating pages, synchronizing CPU data, or delivering packets.
+#[derive(Clone)]
+pub struct RxClaims {
+    directory: spt::OwnedDirectory,
+    slots: Arc<Lock<Option<RxSlots>, IrqSave>>,
+}
+
+impl RxClaims {
+    fn new(directory: spt::OwnedDirectory, slots: RxSlots) -> Result<Self> {
+        let slots = Arc::pin_init(
+            Lock::new(
+                Some(slots),
+                kernel::c_str!("wireless-redox-rx-cookies"),
+                kernel::static_lock_class!(),
+            ),
+            GFP_KERNEL,
+        )?;
+        Ok(Self { directory, slots })
+    }
+
+    pub const fn boot(&self) -> BootIdentity {
+        self.directory.boot()
+    }
+
+    pub fn matches(&self, directory: &spt::OwnedDirectory) -> bool {
+        self.boot() == directory.boot() && self.directory.pages() == directory.pages()
+    }
+
+    pub(super) fn with<R>(&self, action: impl FnOnce(&mut RxSlots) -> R) -> Result<R> {
+        let mut slots = self.slots.lock();
+        Ok(action(slots.as_mut().ok_or(EINVAL)?))
+    }
+
+    pub fn claim(
+        &self,
+        completion: rx_route::Resolved,
+    ) -> core::result::Result<rx_owner::Reaped<RxPacket>, rx_owner::ClaimError> {
+        let mut slots = self.slots.lock();
+        match slots.as_mut() {
+            Some(slots) => slots.claim(completion),
+            None => Err(rx_owner::ClaimError {
+                reason: rx_owner::Error::Pool(cookie_pool::Error::Inactive),
+                completion,
+            }),
+        }
+    }
+
+    /// The group fence and callback join make taking the pool permanent.
+    /// Drain and page recycling run outside the IRQ-save lock.
+    fn release(&self, proof: &Quiesced) -> Result {
+        if !proof.contains(self.boot()) {
+            return Err(EINVAL);
+        }
+        let input = self.slots.lock().take();
+        let Some(mut slots) = input else {
+            return Ok(());
+        };
+        if slots.drain_all(proof, drop).is_err() {
+            *self.slots.lock() = Some(slots);
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+}
 
 pub struct RefillProgress {
     pub posted: u32,
@@ -100,7 +168,7 @@ pub struct RefillProgress {
 pub struct Rx {
     boot: BootIdentity,
     device: streaming::DeviceRef,
-    slots: RxSlots,
+    claims: RxClaims,
     pages: page_pool::Pool,
     refill: Option<RefillRing>,
     retired: bool,
@@ -138,6 +206,7 @@ impl Rx {
             &mut Some(Slots::new(layout.rx.slots_per_pool())?),
         )
         .map_err(|_| EINVAL)?;
+        let claims = RxClaims::new(spt.directory(boot, true)?.clone(), slots)?;
         // SAFETY: caller provides original device and lifetime contract.
         let device = unsafe { streaming::DeviceRef::from_bound(device) };
         let pool = page_pool::Prepared::new(device.clone(), boot, entries)?;
@@ -145,7 +214,7 @@ impl Rx {
         Ok(Self {
             boot,
             device,
-            slots,
+            claims,
             pages: pool.arm(),
             refill: Some(srng::Source::new(geometry, io)),
             retired: false,
@@ -171,7 +240,7 @@ impl Rx {
         ring.reclaim_consumed();
         let limit = limit
             .min(ring.free())
-            .min(u32::try_from(self.slots.free()).map_err(|_| EOVERFLOW)?);
+            .min(u32::try_from(self.claims.with(|slots| slots.free())?).map_err(|_| EOVERFLOW)?);
         let mut progress = RefillProgress {
             posted: 0,
             blocked: None,
@@ -197,13 +266,15 @@ impl Rx {
             if filled == 0 {
                 break;
             }
-            let report = match self
-                .slots
-                .refill(ring, &mut batch[..filled], |io, slot, bytes| {
+            // Allocate and initialize outside the cookie lock; serialize
+            // only owner reservations, descriptor writes and publication.
+            let report = match self.claims.with(|slots| {
+                slots.refill(ring, &mut batch[..filled], |io, slot, bytes| {
                     io.write(slot, 0, bytes)
-                }) {
-                Ok(report) => report,
-                Err(_) => {
+                })
+            }) {
+                Ok(Ok(report)) => report,
+                Ok(Err(_)) | Err(_) => {
                     progress.blocked = Some(EIO);
                     break;
                 }
@@ -224,11 +295,8 @@ impl Rx {
         Ok(progress)
     }
 
-    pub fn claim(
-        &mut self,
-        completion: rx_route::Resolved,
-    ) -> core::result::Result<rx_owner::Reaped<RxPacket>, rx_owner::ClaimError> {
-        self.slots.claim(completion)
+    pub fn claims(&self) -> &RxClaims {
+        &self.claims
     }
 
     pub fn sync(
@@ -269,10 +337,6 @@ impl Rx {
         }
     }
 
-    pub fn slots(&mut self) -> &mut RxSlots {
-        &mut self.slots
-    }
-
     /// Retire in process context after all group DMA producers are fenced.
     /// A busy pool remains intact until every completed page is returned.
     pub fn release(&mut self, proof: &Quiesced) -> Result {
@@ -280,7 +344,7 @@ impl Rx {
             return Err(EINVAL);
         }
         self.retired = true;
-        self.slots.drain_all(proof, drop).map_err(|_| EINVAL)?;
+        self.claims.release(proof)?;
         self.pages.release(proof)?;
         if let Some(ring) = self.refill.take() {
             let (words, _) = ring.into_io().into_parts();
@@ -295,13 +359,18 @@ pub type TxPool<T> = cookie_pool::Pool<T, Slots<T>>;
 /// Four native TCL pools from the exact per-radio SPT allocation.
 /// The worker supplies its concrete TX packet/mapping type.
 pub struct Tx<T> {
-    boot: BootIdentity,
+    directory: spt::OwnedDirectory,
     layout: cookie_pool::Layout,
     pools: [TxPool<T>; 4],
 }
 
 impl<T> Tx<T> {
-    pub fn new(layout: DeviceLayout) -> Result<Self> {
+    pub fn new(spt: &spt::ArmedGroup, initialized: &dp_hw::Initialized) -> Result<Self> {
+        let layout = spt
+            .programmed()?
+            .member(initialized.cmem(), initialized.init().profile())
+            .map_err(|_| EINVAL)?;
+        let directory = spt.directory(layout.boot, false)?.clone();
         let allocate = |index| {
             cookie_pool::Pool::new(
                 layout.boot,
@@ -312,7 +381,7 @@ impl<T> Tx<T> {
             .map_err(|_| EINVAL)
         };
         Ok(Self {
-            boot: layout.boot,
+            directory,
             layout: layout.tx,
             pools: [allocate(0)?, allocate(1)?, allocate(2)?, allocate(3)?],
         })
@@ -332,7 +401,11 @@ impl<T> Tx<T> {
     }
 
     pub const fn boot(&self) -> BootIdentity {
-        self.boot
+        self.directory.boot()
+    }
+
+    pub fn matches(&self, directory: &spt::OwnedDirectory) -> bool {
+        self.boot() == directory.boot() && self.directory.pages() == directory.pages()
     }
 
     /// Resolve consecutive runs before taking any packet owner. The
@@ -351,7 +424,7 @@ impl<T> Tx<T> {
         // Every terminal has already passed the same registered directory.
         // Preflight nevertheless, so no owner disappears on layout mismatch.
         for terminal in releases.iter().flatten() {
-            if terminal.boot() != self.boot {
+            if terminal.boot() != self.boot() {
                 return Err(cookie_pool::Error::WrongBoot);
             }
             let pool = self.layout.pool(terminal.cookie())?;
@@ -372,7 +445,7 @@ impl<T> Tx<T> {
     }
 
     pub fn release(&mut self, proof: &Quiesced, mut retire: impl FnMut(T)) -> Result {
-        if !proof.contains(self.boot) {
+        if !proof.contains(self.boot()) {
             return Err(EINVAL);
         }
         for pool in &mut self.pools {

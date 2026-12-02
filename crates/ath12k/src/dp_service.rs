@@ -43,6 +43,11 @@ impl Group {
         self.index
     }
 
+    #[must_use = "use the physical chip's own datapath service layout"]
+    pub const fn chip(self) -> Chip {
+        self.chip
+    }
+
     /// The status ring precedes budget-consuming RX (patch 764).
     /// Monitor groups are retained as explicit work, not silently ignored.
     /// Both chips also settle originating-device refill debt after data RX.
@@ -105,12 +110,18 @@ pub struct Progress {
     pub pending: Pending,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub struct WorkError<E> {
+    pub packets: u32,
+    pub reason: E,
+}
+
 pub trait Io {
     type Error;
 
     /// # Errors
     /// A failed service retains the affected worker's ownership for recovery.
-    fn service(&mut self, work: Work, limit: u32) -> Result<Progress, Self::Error>;
+    fn service(&mut self, work: Work, limit: u32) -> Result<Progress, WorkError<Self::Error>>;
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -170,12 +181,15 @@ pub fn poll<I: Io>(group: Group, budget: u32, io: &mut I) -> Report<I::Error> {
             }
             _ => remaining,
         };
-        let progress = match io.service(work, limit) {
-            Ok(progress) => progress,
-            Err(reason) => {
-                fault = Some(Failure::Worker { work, reason });
-                break;
-            }
+        let (progress, failure) = match io.service(work, limit) {
+            Ok(progress) => (progress, None),
+            Err(error) => (
+                Progress {
+                    packets: error.packets,
+                    pending: Pending::Idle,
+                },
+                Some(error.reason),
+            ),
         };
         match work {
             Work::Tx(_) if progress.packets <= limit => {}
@@ -193,6 +207,10 @@ pub fn poll<I: Io>(group: Group, budget: u32, io: &mut I) -> Report<I::Error> {
             }
         }
         pending = pending.max(progress.pending);
+        if let Some(reason) = failure {
+            fault = Some(Failure::Worker { work, reason });
+            break;
+        }
     }
     Report {
         packets: budget - remaining,

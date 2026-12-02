@@ -23,7 +23,7 @@ use wireless_ath12k::{
     rx_link::{self, Chain, Disposition, Held, ReturnRequest, ReturnStop},
     rx_owner::{self, Reaped},
     rx_poll::Budget,
-    rx_route::{LINKS, Origin},
+    rx_route::Origin,
     srng,
     transport::BootIdentity,
 };
@@ -50,7 +50,7 @@ impl LinkReturnRing {
         })
     }
 
-    fn publish(
+    pub(super) fn publish(
         &mut self,
         idle: &mut ce::IdleBanks,
         origin: Origin,
@@ -64,6 +64,10 @@ impl LinkReturnRing {
         let (pool, _memory) = idle.bank(bank)?;
         pool.return_batch(ring, requests, |io, slot, bytes| io.write(slot, 0, bytes))
             .map_err(|_| EIO)
+    }
+
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
     }
 
     pub fn release(&mut self, proof: &Quiesced) -> Result {
@@ -87,56 +91,23 @@ pub trait Sink {
     fn invalid(&mut self);
 }
 
-pub struct Access<'a, S> {
-    pub rx: &'a mut [Option<packets::Rx>; LINKS],
-    pub idle: &'a mut [Option<ce::IdleBanks>; LINKS],
-    pub returns: &'a mut [Option<LinkReturnRing>; LINKS],
-    pub sink: &'a mut S,
-}
+/// Access to the original per-device owners. Ordinary cookie claims do
+/// not borrow the refill allocator. Coherent bank and return-ring service
+/// must be exclusive to that origin, not to the entire MLO group.
+pub trait Io: Sink {
+    fn claims(&self, origin: Origin) -> Result<&packets::RxClaims>;
 
-impl<S> Access<'_, S> {
-    fn rx(&mut self, origin: Origin) -> Result<&mut packets::Rx> {
-        let rx = self
-            .rx
-            .get_mut(usize::from(origin.device))
-            .and_then(Option::as_mut)
-            .ok_or(EINVAL)?;
-        if rx.boot() != origin.boot {
-            return Err(EINVAL);
-        }
-        Ok(rx)
-    }
-
-    fn idle(&mut self, origin: Origin) -> Result<&mut ce::IdleBanks> {
-        let idle = self
-            .idle
-            .get_mut(usize::from(origin.device))
-            .and_then(Option::as_mut)
-            .ok_or(EINVAL)?;
-        if idle.initialized().boot() != origin.boot {
-            return Err(EINVAL);
-        }
-        Ok(idle)
-    }
+    fn with_idle<R>(
+        &self,
+        origin: Origin,
+        action: impl FnOnce(&mut ce::IdleBanks) -> Result<R>,
+    ) -> Result<R>;
 
     fn publish(
-        &mut self,
+        &self,
         run: &rx_exception::Run,
         requests: &mut [Option<ReturnRequest>],
-    ) -> Result<rx_link::ReturnReport<ring_io::Error<Error>>> {
-        let index = usize::from(run.origin.device);
-        let ring = self
-            .returns
-            .get_mut(index)
-            .and_then(Option::as_mut)
-            .ok_or(EINVAL)?;
-        let idle = self
-            .idle
-            .get_mut(index)
-            .and_then(Option::as_mut)
-            .ok_or(EINVAL)?;
-        ring.publish(idle, run.origin, run.bank, requests)
-    }
+    ) -> Result<rx_link::ReturnReport<ring_io::Error<Error>>>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -240,7 +211,7 @@ impl Handler {
 
     /// Return already-accounted links before another exception is accepted.
     /// Full return rings preserve the precise unpublished prefix.
-    pub fn flush<S: Sink>(&mut self, access: &mut Access<'_, S>, work: &mut u32) -> Result<bool> {
+    pub fn flush(&mut self, access: &mut impl Io, work: &mut u32) -> Result<bool> {
         if self.phase == Phase::Faulted {
             return Err(EIO);
         }
@@ -280,12 +251,12 @@ impl Handler {
         }
     }
 
-    pub fn handle<S: Sink>(
+    pub fn handle(
         &mut self,
         group: &Routing,
         input: &mut Option<Exception>,
         budget: &mut Budget,
-        access: &mut Access<'_, S>,
+        access: &mut impl Io,
         work: &mut u32,
     ) -> Result {
         if self.phase == Phase::Faulted || self.phase == Phase::Returning || self.returns.pending()
@@ -313,11 +284,11 @@ impl Handler {
         Ok(())
     }
 
-    fn direct<S: Sink>(
+    fn direct(
         record: RxRecord,
         input: &mut Option<Exception>,
         budget: &mut Budget,
-        access: &mut Access<'_, S>,
+        access: &mut impl Io,
     ) -> Result {
         // Original exception path counts actual reaped buffers, not the
         // normal REO continuation flag. A direct unassociated-client
@@ -325,7 +296,7 @@ impl Handler {
         let owner = match record {
             RxRecord::Packet(packet) => {
                 let origin = packet.origin();
-                let rx = match access.rx(origin) {
+                let rx = match access.claims(origin) {
                     Ok(rx) => rx,
                     Err(error) => {
                         *input = Some(Exception::Packet(RxRecord::Packet(packet)));
@@ -340,43 +311,41 @@ impl Handler {
             budget.record_exception(&[Some(owner)]).map_err(|_| EIO)?;
         } else {
             budget.record_invalid(None).map_err(|_| EIO)?;
-            access.sink.invalid();
+            access.invalid();
         }
         Ok(())
     }
 
-    fn traverse<S>(&mut self, access: &mut Access<'_, S>, work: &mut u32) -> Result<bool> {
-        let chain = self.chain.as_mut().ok_or(EIO)?;
-        let idle = access.idle(chain.origin())?;
-        let limit = idle.initialized().capacity();
-        while *work != 0 {
-            if chain.len() >= limit {
-                return self.fail();
-            }
-            if chain.len() == chain.capacity() {
-                self.growth = Some(Growth::Links(chain.capacity().saturating_mul(2).min(limit)));
-                return Ok(false);
-            }
-            *work -= 1;
-            match idle.advance(chain) {
-                Ok(true) => {
-                    self.phase = Phase::Ready;
-                    return Ok(true);
+    fn traverse(&mut self, access: &mut impl Io, work: &mut u32) -> Result<bool> {
+        let origin = self.chain.as_ref().ok_or(EIO)?.origin();
+        access.with_idle(origin, |idle| {
+            let chain = self.chain.as_mut().ok_or(EIO)?;
+            let limit = idle.initialized().capacity();
+            while *work != 0 {
+                if chain.len() >= limit {
+                    return self.fail();
                 }
-                Ok(false) => {}
-                Err(rx_link::StepError::Read(_)) => return Err(EIO),
-                Err(rx_link::StepError::Chain(_)) => return self.fail(),
+                if chain.len() == chain.capacity() {
+                    self.growth =
+                        Some(Growth::Links(chain.capacity().saturating_mul(2).min(limit)));
+                    return Ok(false);
+                }
+                *work -= 1;
+                match idle.advance(chain) {
+                    Ok(true) => {
+                        self.phase = Phase::Ready;
+                        return Ok(true);
+                    }
+                    Ok(false) => {}
+                    Err(rx_link::StepError::Read(_)) => return Err(EIO),
+                    Err(rx_link::StepError::Chain(_)) => return self.fail(),
+                }
             }
-        }
-        Ok(false)
+            Ok(false)
+        })
     }
 
-    fn drain<S: Sink>(
-        &mut self,
-        group: &Routing,
-        budget: &mut Budget,
-        access: &mut Access<'_, S>,
-    ) -> Result {
+    fn drain(&mut self, group: &Routing, budget: &mut Budget, access: &mut impl Io) -> Result {
         let chain = self.chain.as_mut().ok_or(EIO)?;
         let origin = chain.origin();
         let count = chain.packet_count().map_err(|_| EIO)?;
@@ -393,16 +362,18 @@ impl Handler {
             return Ok(());
         }
         let disposition = chain.disposition().map_err(|_| EIO)?;
-        let rx = access.rx(origin)?;
+        let rx = access.claims(origin)?;
         // One exclusive pool transaction preflights every child and
         // duplicate cookie before claiming any. No refill interleaves.
-        if chain
-            .claim_packets(
-                group,
-                rx.slots(),
-                self.cookies.as_mut_slice(),
-                self.packets.as_mut_slice(),
-            )
+        if rx
+            .with(|slots| {
+                chain.claim_packets(
+                    group,
+                    slots,
+                    self.cookies.as_mut_slice(),
+                    self.packets.as_mut_slice(),
+                )
+            })?
             .is_err()
         {
             return self.fail();
@@ -422,9 +393,9 @@ impl Handler {
                 let link = chain.take_fragment().map_err(|_| EIO)?;
                 let packet = self.packets.as_mut_slice()[0].take().ok_or(EIO)?;
                 let idle = match packets::Rx::sync(packet) {
-                    Ok(buffer) => access.sink.fragment(rx_fragment::Input { link, buffer }),
+                    Ok(buffer) => access.fragment(rx_fragment::Input { link, buffer }),
                     Err(_) => {
-                        access.sink.invalid();
+                        access.invalid();
                         Some(link.return_idle())
                     }
                 };

@@ -685,3 +685,27 @@ fn exception_chain_charges_every_origin_even_when_packet_quota_is_one() -> Resul
         },
     )
 }
+
+#[test]
+fn poll_local_debt_transfers_once_and_preserves_overflowing_inputs() -> Result<(), String> {
+    let mut group = rx_poll::Debt::default();
+    let mut local = rx_poll::Debt::default();
+    check(group.add(0, u32::MAX))?;
+    check(local.add(0, 1))?;
+    check(local.add(2, 4))?;
+    assert_eq!(group.merge(&mut local), Err(rx_poll::Error::Overflow));
+    assert_eq!(
+        (group.outstanding()[0], group.outstanding()[2]),
+        (u32::MAX, 0)
+    );
+    assert_eq!((local.outstanding()[0], local.outstanding()[2]), (1, 4));
+    check(group.posted(0, 1))?;
+    check(group.merge(&mut local))?;
+    check(group.merge(&mut local))?;
+    assert_eq!(
+        (group.outstanding()[0], group.outstanding()[2]),
+        (u32::MAX, 4)
+    );
+    assert_eq!(*local.outstanding(), [0; LINKS]);
+    Ok(())
+}

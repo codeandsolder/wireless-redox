@@ -58,6 +58,12 @@ mod packets;
 )]
 #[path = "../adapter/completions.rs"]
 mod completions;
+#[allow(
+    dead_code,
+    reason = "compile-only concrete datapath runtime qualification"
+)]
+#[path = "../adapter/datapath.rs"]
+mod datapath;
 #[allow(dead_code, reason = "compile-only REO exception runtime qualification")]
 #[path = "../adapter/exception.rs"]
 mod exception;

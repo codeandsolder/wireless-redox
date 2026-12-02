@@ -191,6 +191,20 @@ impl Debt {
         Ok(())
     }
 
+    /// Transfer another poll's originating-device obligations.
+    ///
+    /// # Errors
+    /// Overflow leaves both debt owners intact.
+    pub fn merge(&mut self, other: &mut Self) -> Result<(), Error> {
+        let mut next = self.0;
+        for (total, count) in next.iter_mut().zip(other.0) {
+            *total = total.checked_add(count).ok_or(Error::Overflow)?;
+        }
+        self.0 = next;
+        other.0.fill(0);
+        Ok(())
+    }
+
     /// Pay off only the number of descriptors actually published.
     ///
     /// # Errors

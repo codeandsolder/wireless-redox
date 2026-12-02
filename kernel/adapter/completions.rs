@@ -23,12 +23,13 @@ use wireless_ath12k::{
 
 const BATCH: usize = 32;
 // 14-bit MSDU length, first window may lose up to three bytes of padding.
-const RX_WINDOWS: usize = 1
-    + (0x3fffusize - (2048 - rx_compact::DESCRIPTOR_BYTES - 3))
-        .div_ceil(2048 - rx_compact::DESCRIPTOR_BYTES);
+const RX_WINDOW_PAYLOAD: u32 =
+    wireless_ath12k::rx_wire::RX_DMA_BYTES as u32 - rx_compact::DESCRIPTOR_BYTES_U16 as u32;
+pub(super) const RX_WINDOWS: u32 =
+    1 + (0x3fff - (RX_WINDOW_PAYLOAD - 3)).div_ceil(RX_WINDOW_PAYLOAD);
 
 type Worker = dp_poll::Worker<ce::Destination>;
-type ReadFault = Fault<ring_io::Error<Error>>;
+pub(super) type ReadFault = Fault<ring_io::Error<Error>>;
 pub(super) type Routing = rx_route::Group<spt::Pages>;
 
 pub(super) fn geometry(bindings: &ce::UmacBindings<'_>, role: Role) -> Result<srng::Geometry> {
@@ -109,6 +110,16 @@ pub struct RxRing {
 }
 
 impl RxRing {
+    pub fn identity(&self) -> Option<(BootIdentity, Role)> {
+        self.worker
+            .as_ref()
+            .map(|worker| (worker.boot(), worker.role()))
+    }
+
+    pub fn uses_routing(&self, routing: &Arc<Routing>) -> bool {
+        Arc::ptr_eq(&self.group, routing)
+    }
+
     pub fn bind(
         bindings: &mut ce::UmacBindings<'_>,
         role: Role,
@@ -121,7 +132,10 @@ impl RxRing {
         group
             .check_boot(bindings.initialized().init().boot())
             .map_err(|_| EINVAL)?;
-        let assembler = rx_msdu::Assembler::new(Slots(vacant(RX_WINDOWS)?)).map_err(|_| EINVAL)?;
+        let assembler = rx_msdu::Assembler::new(Slots(vacant(
+            usize::try_from(RX_WINDOWS).map_err(|_| EOVERFLOW)?,
+        )?))
+        .map_err(|_| EINVAL)?;
         let scratch = vacant(BATCH)?;
         let worker = destination(bindings, role, allocation)?;
         Ok(Self {
@@ -134,12 +148,11 @@ impl RxRing {
 
     pub fn poll<I: rx_poll::Io<Packet = RxPacket>>(
         &mut self,
-        packets: u32,
-        descriptor_limit: u32,
+        budget: &mut rx_poll::Budget,
         debt: &mut rx_poll::Debt,
         io: &mut I,
     ) -> Result<Report> {
-        if packets == 0 || descriptor_limit == 0 {
+        if !budget.can_consume() {
             return Ok(Report {
                 descriptors: 0,
                 packets: 0,
@@ -149,7 +162,6 @@ impl RxRing {
             });
         }
         let worker = self.worker.as_mut().ok_or(EINVAL)?;
-        let mut budget = rx_poll::Budget::new(packets, descriptor_limit);
         let (remaining, fault) = {
             let mut poll = worker.snapshot().map_err(|_| EIO)?;
             let mut fault = None;
@@ -167,14 +179,14 @@ impl RxRing {
                     .map_err(|_| EIO)?;
                 let copied = usize::try_from(report.copied).map_err(|_| EOVERFLOW)?;
                 let processed = rx_poll::process(
-                    &mut budget,
+                    budget,
                     &self.group,
                     &mut self.assembler,
                     &mut self.scratch.as_mut_slice()[..copied],
                     io,
                 );
                 // Even on an accounting failure, preserve already earned debt.
-                debt.absorb(&mut budget).map_err(|_| EOVERFLOW)?;
+                debt.absorb(budget).map_err(|_| EOVERFLOW)?;
                 processed.map_err(|_| EIO)?;
                 fault = report.fault;
                 if fault.is_some() || copied == 0 {
@@ -213,116 +225,24 @@ impl RxRing {
     }
 }
 
-/// Actual packet pools indexed by firmware device ID. This is an exclusive
-/// group access view; the eventual NAPI adapter may implement the same
-/// native Io trait using shorter per-device locks.
-pub trait RxSink {
-    fn deliver(&mut self, packet: rx_msdu::Packet<'_, RxPacket>, metadata: rx_compact::Metadata);
-    fn rejected(&mut self, failure: rx_poll::Failure<Error>);
-}
-
-pub struct RxAccess<'a, S> {
-    pub devices: &'a mut [Option<packets::Rx>; rx_route::LINKS],
-    pub sink: &'a mut S,
-}
-
-impl<S: RxSink> rx_poll::Io for RxAccess<'_, S> {
-    type Packet = RxPacket;
-    type Error = Error;
-
-    fn claim(&mut self, resolved: rx_route::Resolved) -> Result<rx_owner::Reaped<RxPacket>> {
-        let origin = resolved.origin();
-        let rx = self
-            .devices
-            .get_mut(usize::from(origin.device))
-            .and_then(Option::as_mut)
-            .ok_or(EINVAL)?;
-        if rx.boot() != origin.boot {
-            return Err(EINVAL);
-        }
-        rx.claim(resolved).map_err(|_| EIO)
-    }
-
-    fn synchronize(&mut self, packet: &mut RxPacket, mapping: rx_owner::Mapping) -> Result {
-        packet.synchronize(mapping)
-    }
-
-    fn bytes(packet: &RxPacket) -> &[u8] {
-        packet.bytes()
-    }
-
-    fn deliver(&mut self, packet: rx_msdu::Packet<'_, RxPacket>, metadata: rx_compact::Metadata) {
-        self.sink.deliver(packet, metadata);
-    }
-
-    fn rejected(&mut self, failure: rx_poll::Failure<Error>) {
-        self.sink.rejected(failure);
-    }
-}
-
-/// Build initial refill debt from the actual original ring inventories,
-/// rejecting mismatched or missing devices before any page allocation.
-pub fn initial_debt(
-    group: &Routing,
-    devices: &[Option<packets::Rx>; rx_route::LINKS],
-) -> Result<rx_poll::Debt> {
-    let mut debt = rx_poll::Debt::default();
-    for (index, rx) in devices.iter().enumerate() {
-        let id = u8::try_from(index).map_err(|_| EINVAL)?;
-        match (group.member(id), rx) {
-            (Some(member), Some(rx)) if member.directory.boot() == rx.boot() => {
-                debt.add(id, rx.capacity()?).map_err(|_| EOVERFLOW)?;
-            }
-            (None, None) => {}
-            _ => return Err(EINVAL),
-        }
-    }
-    Ok(debt)
-}
-
-/// Service originating-device refill obligations with a finite per-device
-/// limit. Partial publication always repays debt before reporting failure.
-/// A zero-budget NAPI poll must not call this page-pool path.
-pub fn refill(
-    debt: &mut rx_poll::Debt,
-    devices: &mut [Option<packets::Rx>; rx_route::LINKS],
-    limit: u32,
-) -> Result<u32> {
-    let mut posted = 0u32;
-    let mut blocked = None;
-    for (index, rx) in devices.iter_mut().enumerate() {
-        let count = debt.outstanding()[index].min(limit);
-        if count == 0 {
-            continue;
-        }
-        let rx = rx.as_mut().ok_or(EINVAL)?;
-        let result = match rx.refill(count) {
-            Ok(progress) => progress,
-            Err(error) => {
-                blocked = Some(error);
-                continue;
-            }
-        };
-        debt.posted(u8::try_from(index).map_err(|_| EINVAL)?, result.posted)
-            .map_err(|_| EIO)?;
-        posted = posted.checked_add(result.posted).ok_or(EOVERFLOW)?;
-        if result.blocked.is_some() {
-            blocked = result.blocked;
-        }
-    }
-    if let Some(error) = blocked {
-        return Err(error);
-    }
-    Ok(posted)
-}
-
-type TxResult<T> = core::result::Result<tx_owner::Retirement<T>, cookie_pool::Error>;
+pub(super) type TxResult<T> = core::result::Result<tx_owner::Retirement<T>, cookie_pool::Error>;
 
 pub trait TxSink<T> {
-    fn eligible(&mut self, owner: &T) -> bool;
     fn retire(&mut self, outcome: TxResult<T>);
     fn notification(&mut self, completion: wbm::Completion);
     fn invalid(&mut self, completion: wbm::Completion, reason: wireless_ath12k::cookie::Error);
+}
+
+/// Claims are performed under the TX pool's short exclusive access.
+/// Retirement, notifications and DMA unmapping remain outside that lock.
+pub trait TxAccess<T>: TxSink<T> {
+    fn boot(&self) -> BootIdentity;
+
+    fn claim_batch(
+        &mut self,
+        releases: &mut [Option<wbm::Terminal>],
+        output: &mut [Option<TxResult<T>>],
+    ) -> Result<usize>;
 }
 
 pub struct TxRing<T> {
@@ -334,6 +254,16 @@ pub struct TxRing<T> {
 }
 
 impl<T> TxRing<T> {
+    pub fn identity(&self) -> Option<(BootIdentity, Role)> {
+        self.worker
+            .as_ref()
+            .map(|worker| (worker.boot(), worker.role()))
+    }
+
+    pub fn directory(&self) -> &spt::OwnedDirectory {
+        &self.directory
+    }
+
     pub fn bind(
         bindings: &mut ce::UmacBindings<'_>,
         role: Role,
@@ -359,14 +289,9 @@ impl<T> TxRing<T> {
     }
 
     /// TX completion processing is independent of the RX/NAPI packet budget.
-    pub fn poll(
-        &mut self,
-        limit: u32,
-        owners: &mut packets::Tx<T>,
-        sink: &mut impl TxSink<T>,
-    ) -> Result<Report> {
+    pub fn poll(&mut self, limit: u32, sink: &mut impl TxAccess<T>) -> Result<Report> {
         let worker = self.worker.as_mut().ok_or(EINVAL)?;
-        if worker.boot() != owners.boot() {
+        if worker.boot() != sink.boot() {
             return Err(EINVAL);
         }
         let mut poll = worker.snapshot().map_err(|_| EIO)?;
@@ -396,13 +321,10 @@ impl<T> TxRing<T> {
                     }
                 }
             }
-            let count = owners
-                .claim_batch(
-                    &mut self.terminals.as_mut_slice()[..copied],
-                    &mut self.retired.as_mut_slice()[..copied],
-                    |owner| sink.eligible(owner),
-                )
-                .map_err(|_| EIO)?;
+            let count = sink.claim_batch(
+                &mut self.terminals.as_mut_slice()[..copied],
+                &mut self.retired.as_mut_slice()[..copied],
+            )?;
             completed += u32::try_from(count).map_err(|_| EOVERFLOW)?;
             for result in self.retired.as_mut_slice()[..copied]
                 .iter_mut()
@@ -444,6 +366,10 @@ pub struct Command {
 }
 
 impl Command {
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
     pub fn bind(
         bindings: &mut ce::UmacBindings<'_>,
         allocation: &mut Option<ce::Armed>,
@@ -508,6 +434,12 @@ pub struct Status {
 }
 
 impl Status {
+    pub fn identity(&self) -> Option<(BootIdentity, Role)> {
+        self.worker
+            .as_ref()
+            .map(|worker| (worker.boot(), worker.role()))
+    }
+
     pub fn bind(
         bindings: &mut ce::UmacBindings<'_>,
         allocation: &mut Option<ce::Armed>,
@@ -597,6 +529,16 @@ pub struct ExceptionRing {
 }
 
 impl ExceptionRing {
+    pub fn identity(&self) -> Option<(BootIdentity, Role)> {
+        self.worker
+            .as_ref()
+            .map(|worker| (worker.boot(), worker.role()))
+    }
+
+    pub fn uses_routing(&self, routing: &Arc<Routing>) -> bool {
+        Arc::ptr_eq(&self.group, routing)
+    }
+
     pub fn bind(
         bindings: &mut ce::UmacBindings<'_>,
         allocation: &mut Option<ce::Armed>,
@@ -624,7 +566,7 @@ impl ExceptionRing {
         &mut self,
         budget: &mut rx_poll::Budget,
         debt: &mut rx_poll::Debt,
-        access: &mut super::exception::Access<'_, impl super::exception::Sink>,
+        access: &mut impl super::exception::Io,
         link_limit: u32,
     ) -> Result<Report> {
         if self.faulted {
