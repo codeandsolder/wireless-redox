@@ -443,3 +443,143 @@ the active operation. The two 12-bit namespaces give 24 bits of nonreused
 correlation per radio boot; firmware acceptance/echo of variable requestor
 IDs requires target qualification. A stop request or host timeout cannot
 release a published operation without a terminal event or quiesced reset.
+
+### QMI memory negotiation and fixed reservations
+
+`scripts/qmi-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+uses the original QMI encoding functions from Linux v6.18.64
+and the original ath12k EI tables from the pinned backports archive.
+The kernel source and header hashes are checked before extraction.
+The native Rust decoder validates 4,096 generated original C requests,
+and its complete grant datagrams are compared against the C encoder,
+including empty grants for the split-allocation retry. The tests cover
+all request counts, signed memory types and zero to two nested subregions.
+
+`firmware_memory` implements the fixed-reservation geometry of Wave 7
+patches 701, 711, 716 and 717. Q6-owned hybrid DDR and BDF advertise
+physical addresses without a host mapping. M3 and hybrid AFC use
+bounded physical spans; CAL and nonhybrid AFC advertise address zero.
+Unsupported fixed-profile requests remain explicit ungranted entries.
+MLO retains the logical QMI length while bounding the physical APSS
+span to the actual reservation, and compares both lengths and address
+across group members. No allocator, mapping, reset, or security policy
+is implied by a validated layout; those require the kernel adapter.
+
+### QMI discovery, host capability and service lifetime
+
+The QMI parity script additionally compares 4,096 full host-capability
+requests using the original host-capability EI schema and the original
+`ath12k_host_cap_hw_link_id_init` helper. Hardware link IDs follow WSI
+order, not discovery order. The three-chip table uses an exact 18-byte
+wire layout; host capability preserves the optional clock, M3, features,
+and MLO fields. Tests cover invalid chip/radio counts and duplicate WSI
+indices. `qmi_boot` implements PHY capability, indication registration,
+firmware status and readiness; its schema decoder checks duplicates,
+field sizes and mandatory unknown tags, including optional-field presence.
+
+`qmi_session` binds a serialized command lane to a boot generation,
+QRTR endpoint and service incarnation. A published timeout or malformed
+correlated response faults the session; it does not release firmware
+resources. Indications are independent of request correlation. IDs are
+never reused within the session. `qmi_group` requires all inventoried
+members to register before sealing a topology, prefers valid firmware
+image features over the single-chip QMI MLO flag, and requires unanimous
+firmware support for multi-chip MLO. Service loss invalidates the group.
+PHY fallback applies to absent/rejected firmware capability, not a
+transport failure. The platform adapter must bind the session and group
+with memory grants, board-data transfers and actual remoteproc lifecycle.
+
+### Native WLFW bootstrap and hybrid handoff
+
+`firmware_boot` owns the serialized QMI session through PHY discovery,
+registration, group sealing, host capability, memory request/grant/ready,
+target capabilities, regulatory database, board data, calibration, M3,
+auxiliary image and firmware-ready. On QCN6432 the downstream patch 712
+INI file download follows host capability and precedes memory negotiation.
+Patch 701 requires the device-info response and a confirmed 2 MiB device
+BAR mapping/static window setup before regulatory and board data, and
+confirmed GIC MSI readiness after firmware-ready before core startup.
+The adapter must acknowledge those operations for the same boot/service;
+a wire response alone is not proof of mapping, IRQ setup or DMA quiescence.
+
+`qmi_target` preserves optional firmware identity and device-memory fields,
+board ID, calibration selection and M3/AUX image extents. `qmi_download`
+uses an immutable borrowed source, 6,144-byte chunks and acknowledged
+progress only. BDF total size denotes remaining bytes; INI total size
+is constant. EEPROM calibration uses one 64-byte logical request without
+a data TLV. INI (0x56) is distinct from WLAN_INI (0x2f).
+The original-C parity corpus now includes 512 complete file transfers
+around single- and multi-segment boundaries, using the original BDF EI
+table and the exact INI EI table extracted from patch 712 at
+cddc97c3999149e28f42fe0a2f5ede28868d7506 (SHA-256
+0bbab79560ba20e45cb87c319a5bb895108cb578a73b1398f76dfc170be387a0).
+WLAN configuration, logging and operating-mode negotiation follow this
+bootstrap; actual Linux/remoteproc integration remains a separate gate.
+
+### WLAN start, stop and shared copy-engine configuration
+
+After the firmware-ready and platform gates, the same QMI owner sends
+WLAN_INI (0x2f, firmware logging), WLAN_CFG (0x23), then WLAN_MODE (0x22).
+The runtime is admitted only after the mode acknowledgment. The original
+firmware host-version string is WIN, not the operating system identity.
+The target CE/service arrays carry explicit one-byte counts, little-endian
+records and optional shadow v3 addresses. The original driver does not
+send legacy shadow-register records. Count limits are checked without
+silent truncation. An empty optional array differs from absence.
+
+`ce_profile` shares the IPQ5332/QCN6432 12 target and host CE entries and
+19 service mappings from backports-7.2 `ath12k/wifi7/ce.c` (QCN6432
+explicitly reuses the tables in Wave 7 patch 701). `firmware_boot`
+retains the exact advertised configuration; its HTC startup resolves
+control pipes from that table, validates service identity and permits
+only one transport initialization per service. Subsequent HTC service
+routes use the same table, rejecting ambiguous assignments and missing
+directions; one-way log/diagnostic services remain representable.
+An acknowledged OFF disables runtime admission, but neither OFF nor
+QRTR removal proves DMA quiescence. The kernel owner must still stop
+and drain interrupts, CE, SRNG and packet mappings.
+
+The QMI reference script extends its corpus with 512 generated WLAN
+INI/config/mode-on/mode-off sequences and a sequence using the exact
+original IPQ5332 target and service tables extracted from the archive.
+
+### Native CE transport and hardware initialization
+
+`scripts/ce-parity.sh ARCHIVE SCRATCH_DIR CARGO_TARGET_DIR COMPILER [ARGS...]`
+extracts the original `ath12k_wifi7_hal_ce_src_set_desc`,
+`ath12k_wifi7_hal_ce_dst_set_desc` and
+`ath12k_wifi7_hal_ce_dst_status_get_length` helpers and their definitions
+from the pinned `wifi7/hal.c`, `hal.h` and `hal_desc.h`. The 131,072 cases
+exercise 40-bit address boundaries, every nonzero 16-bit transfer length,
+all transfer IDs, both byte-swap states, and status length clearing while
+preserving all other status fields and the fourth source descriptor word.
+This oracle compares descriptor bytes, not actual device execution.
+
+CE ownership uses the existing SRNG staged/published/consumed/reclaimed
+cursors. Receive buffers remain owned until both FIFO destination progress
+and a completion status are visible. Replenishment reserves two ring slots
+and accounts for unreleased status entries. An impossible status count
+faults the pipe; a zero or oversized transfer still retires its DMA owner
+without admitting payload. The CPU handoff synchronizes the original DMA
+window, binds the completion to its boot and pipe, and consumes the
+synchronized owner once for dispatch. CE1/2 carry HTC frames, CE5 carries
+raw HTT messages, and CE9 has no receive callback in the reference profile.
+HTC receive validates the complete frame/trailer, endpoint binding and
+physical receive pipe before committing credits. TX batches preflight every
+owner, endpoint, physical pipe, extent and aggregate credit reservation,
+then stage descriptors transactionally, consume credits and transfer owners
+before the single doorbell. The reference HTC RX/TX dispatch is in `htc.c`
+and the raw HTT callback in `dp_htt.c`.
+
+`srng_hw` and `ce_hw` derive ring programming from `wifi7/hal.c`,
+`wifi7/hal_qcn9274.c`, `wifi7/hal.h`, `ce.c`, `wifi7/ce.c` and
+Wave 7 patch 701. They distinguish IPQ5332 dedicated CE resource offsets
+from QCN6432 device-window offsets, validate full disjoint 40-bit coherent
+allocations and pointer slots, and use the exact interrupt thresholds,
+ring IDs and source/destination strides. The hybrid BAR window selector
+retains both static CE/UMAC selectors and verifies dynamic page selection
+before access. The caller serializes MMIO and provides actual mapped
+resources, DMA barriers, interrupt delivery and reset semantics. Device-wide
+CE initialization must be confirmed before HTC startup, after WLAN_MODE
+acknowledgment. Tests model register ordering, selector failure and ring
+ownership using synthetic backends; physical silicon validation is separate.

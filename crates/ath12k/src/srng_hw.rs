@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+// Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+// Register programming: backports-7.2 ath12k/wifi7/hal.c and hal.h.
+//! Shared Wi-Fi 7 UMAC source/destination ring initialization.
+
+use crate::srng::Geometry;
+
+const ADDRESS_LIMIT: u64 = 1 << 40;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Address,
+    Extent,
+    Overlap,
+    Register,
+    Field,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmaRegion {
+    address: u64,
+    bytes: u32,
+}
+
+impl DmaRegion {
+    /// # Errors
+    /// Requires a positive extent inside the hardware's 40-bit domain.
+    pub const fn new(address: u64, bytes: u32) -> Result<Self, Error> {
+        if bytes == 0 || address > ADDRESS_LIMIT - bytes as u64 {
+            return Err(Error::Address);
+        }
+        Ok(Self { address, bytes })
+    }
+
+    #[must_use = "use the validated DMA address"]
+    pub const fn address(self) -> u64 {
+        self.address
+    }
+
+    #[must_use = "bound coherent accesses to the validated extent"]
+    pub const fn bytes(self) -> u32 {
+        self.bytes
+    }
+
+    /// # Errors
+    /// Rejects any slice outside the original extent.
+    pub const fn slice(self, offset: u32, bytes: u32) -> Result<Self, Error> {
+        if offset > self.bytes || bytes > self.bytes - offset {
+            return Err(Error::Extent);
+        }
+        Self::new(self.address + offset as u64, bytes)
+    }
+
+    #[must_use = "distinct rings and pointer words must not alias"]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.address < other.address + other.bytes as u64
+            && other.address < self.address + self.bytes as u64
+    }
+
+    const fn words(self) -> (u32, u32) {
+        let [lo0, lo1, lo2, lo3, hi, ..] = self.address.to_le_bytes();
+        (u32::from_le_bytes([lo0, lo1, lo2, lo3]), hi as u32)
+    }
+}
+
+/// IPQ5332 CE registers are relative to the dedicated remapped resource;
+/// QCN6432 registers use device offsets resolved by the windowed BAR adapter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Space {
+    Device,
+    CopyEngine,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Register {
+    pub space: Space,
+    pub offset: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Direction {
+    Source,
+    Destination,
+}
+
+/// Register offsets shared by IPQ5332 and QCN6432's Wi-Fi 7 UMAC HAL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Registers {
+    space: Space,
+    base: u32,
+    head: u32,
+}
+
+impl Registers {
+    /// # Errors
+    /// Rejects unaligned or overflowing register blocks.
+    pub const fn new(space: Space, base: u32, head: u32) -> Result<Self, Error> {
+        if !base.is_multiple_of(4)
+            || !head.is_multiple_of(4)
+            || base > u32::MAX - 0x50
+            || head > u32::MAX - 4
+        {
+            return Err(Error::Register);
+        }
+        Ok(Self { space, base, head })
+    }
+
+    const fn register(self, offset: u32) -> Register {
+        Register {
+            space: self.space,
+            offset: self.base + offset,
+        }
+    }
+
+    #[must_use = "source owners publish to the head; destination owners to the tail"]
+    pub const fn doorbell(self, direction: Direction) -> Register {
+        Register {
+            space: self.space,
+            offset: self.head
+                + match direction {
+                    Direction::Source => 0,
+                    Direction::Destination => 4,
+                },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Msi {
+    pub address: u64,
+    pub data: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Interrupt {
+    pub msi: Option<Msi>,
+    pub batch_entries: u32,
+    pub timer_us: u32,
+    pub low_entries: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Parameters {
+    pub registers: Registers,
+    pub direction: Direction,
+    pub ring_id: u8,
+    pub geometry: Geometry,
+    pub ring: DmaRegion,
+    pub remote: DmaRegion,
+    pub interrupt: Interrupt,
+}
+
+/// The platform owns MMIO mappings and coherent DMA regions.
+///
+/// Register access must use the appropriate bus/window lock and ordered writes.
+/// No method may silently fail; map all required resources before setup.
+pub trait Io {
+    fn write32(&mut self, register: Register, value: u32);
+    fn read32(&mut self, register: Register) -> u32;
+    fn zero_dma(&mut self, region: DmaRegion);
+    fn publish_dma(&mut self);
+}
+
+/// Fully validated initialization of a fresh UMAC ring.
+#[derive(Debug)]
+pub struct Plan {
+    parameters: Parameters,
+    ring: DmaRegion,
+    remote: DmaRegion,
+    interrupt_word: u32,
+    low_words: u32,
+    msi_region: Option<DmaRegion>,
+}
+
+impl Plan {
+    /// Validate every field before the first hardware access.
+    ///
+    /// # Errors
+    /// Rejects unrepresentable fields, invalid DMA extents and aliasing.
+    pub fn new(parameters: Parameters) -> Result<Self, Error> {
+        let geometry = parameters.geometry;
+        let ring = parameters
+            .ring
+            .slice(0, geometry.words().checked_mul(4).ok_or(Error::Field)?)?;
+        let remote = parameters.remote.slice(0, 4)?;
+        if !ring.address().is_multiple_of(8) || !remote.address().is_multiple_of(4) {
+            return Err(Error::Address);
+        }
+        if ring.overlaps(remote) {
+            return Err(Error::Overlap);
+        }
+        if geometry.words() > 0x000f_ffff || geometry.stride_words() > 0xff {
+            return Err(Error::Field);
+        }
+        let interrupt = parameters.interrupt;
+        let timer = match parameters.direction {
+            Direction::Source => interrupt.timer_us,
+            Direction::Destination => interrupt.timer_us >> 3,
+        };
+        let batch = interrupt
+            .batch_entries
+            .checked_mul(geometry.stride_words())
+            .ok_or(Error::Field)?;
+        let low_words = interrupt
+            .low_entries
+            .checked_mul(geometry.stride_words())
+            .ok_or(Error::Field)?;
+        if timer > 0xffff
+            || batch > 0x7fff
+            || low_words > 0xffff
+            || interrupt.low_entries > geometry.capacity()
+            || (parameters.direction == Direction::Destination && low_words != 0)
+        {
+            return Err(Error::Field);
+        }
+        let msi_region = interrupt
+            .msi
+            .map(|msi| {
+                if !msi.address.is_multiple_of(4) {
+                    return Err(Error::Address);
+                }
+                DmaRegion::new(msi.address, 4)
+            })
+            .transpose()?;
+        Ok(Self {
+            parameters,
+            ring,
+            remote,
+            interrupt_word: (timer << 16) | batch,
+            low_words,
+            msi_region,
+        })
+    }
+
+    #[must_use = "retain exact coherent allocation and pointer geometry"]
+    pub const fn parameters(&self) -> Parameters {
+        self.parameters
+    }
+
+    /// Program the fresh ring in the original HAL order, with DMA
+    /// publication before the enable register. The caller must establish
+    /// actual device quiescence before programming or reprogramming.
+    pub fn initialize(self, io: &mut impl Io) {
+        let Parameters {
+            registers,
+            direction,
+            ring_id,
+            geometry,
+            interrupt,
+            ..
+        } = self.parameters;
+        io.zero_dma(self.ring);
+        if let (Some(msi), Some(region)) = (interrupt.msi, self.msi_region) {
+            let (low, high) = region.words();
+            io.write32(registers.register(0x48), low);
+            io.write32(registers.register(0x4c), high | 0x100);
+            io.write32(registers.register(0x50), msi.data);
+        }
+        let (low, high) = self.ring.words();
+        io.write32(registers.register(0), low);
+        io.write32(registers.register(4), high | (geometry.words() << 8));
+        let id = match direction {
+            Direction::Source => 0,
+            Direction::Destination => u32::from(ring_id) << 8,
+        };
+        io.write32(registers.register(8), id | geometry.stride_words());
+        let (remote_offset, irq_offset, misc) = match direction {
+            Direction::Source => (0x1c, 0x30, 0x42),
+            Direction::Destination => (0x14, 0x24, 0x40),
+        };
+        io.write32(registers.register(irq_offset), self.interrupt_word);
+        if direction == Direction::Source {
+            io.write32(registers.register(0x34), self.low_words);
+        }
+        let (low, high) = self.remote.words();
+        io.write32(registers.register(remote_offset), low);
+        io.write32(registers.register(remote_offset + 4), high);
+        io.write32(registers.doorbell(Direction::Source), 0);
+        io.write32(registers.doorbell(Direction::Destination), 0);
+        io.zero_dma(self.remote);
+        io.publish_dma();
+        io.write32(registers.register(0x10), misc);
+    }
+}

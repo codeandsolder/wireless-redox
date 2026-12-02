@@ -5,13 +5,28 @@
 //! publication and recovery. No Linux ABI or packet allocation here.
 #![no_std]
 
+pub mod ce_hw;
+pub mod ce_owner;
+pub mod ce_profile;
+pub mod ce_wire;
 pub mod cookie;
 pub mod cookie_pool;
+pub mod firmware_boot;
+pub mod firmware_memory;
 pub mod htc;
 pub mod htt;
 pub mod key_program;
 pub mod mgmt_tx;
+pub mod mmio;
 pub mod peer;
+pub mod qmi;
+pub mod qmi_boot;
+pub mod qmi_download;
+pub mod qmi_group;
+pub mod qmi_host;
+pub mod qmi_session;
+pub mod qmi_target;
+pub mod qmi_wlan;
 pub mod release_layout;
 pub mod reo;
 pub mod reo_wire;
@@ -28,6 +43,7 @@ pub mod rx_route;
 pub mod rx_wire;
 pub mod scan;
 pub mod srng;
+pub mod srng_hw;
 pub mod tcl;
 pub mod transport;
 pub mod tso_admission;

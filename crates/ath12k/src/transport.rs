@@ -49,6 +49,8 @@ pub enum Error {
     CreditOverflow,
     WrongBoot,
     InvalidReservation,
+    WrongPipe,
+    FrameLength,
     Wire(htc::Error),
 }
 
@@ -113,6 +115,21 @@ pub struct RetirementError {
 enum Retirement {
     Published,
     Cancelled,
+}
+
+/// A validated receive event borrowed from the synchronized CE buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Inbound<'a> {
+    Credits,
+    Control(htc::Control<'a>),
+    Service {
+        endpoint: Endpoint,
+        service: Service,
+        payload: &'a [u8],
+        poll_tx_pipe: u8,
+    },
+    RawHtt(&'a [u8]),
+    Discard,
 }
 
 /// Fixed-size endpoint state, initialized from the HTC ready event.
@@ -334,6 +351,46 @@ impl Transport {
         Ok(())
     }
 
+    pub(crate) fn validate_ce_publication(
+        &self,
+        boot: BootIdentity,
+        pipe: u8,
+        reservation: &Reservation,
+        frame_bytes: u16,
+        totals: &mut [u32; htc::ENDPOINT_COUNT as usize],
+    ) -> Result<(), Error> {
+        if self.boot != boot || reservation.boot != boot {
+            return Err(Error::WrongBoot);
+        }
+        let endpoint = reservation.header.endpoint;
+        let state = self.state(endpoint);
+        let binding = state.binding.ok_or(Error::InvalidReservation)?;
+        if binding.tx_pipe != pipe {
+            return Err(Error::WrongPipe);
+        }
+        if u32::from(frame_bytes) != u32::from(reservation.header.payload_len) + 8 {
+            return Err(Error::FrameLength);
+        }
+        let total = &mut totals[usize::from(endpoint.get())];
+        let next = total
+            .checked_add(reservation.credits)
+            .ok_or(Error::InvalidReservation)?;
+        if next > state.reserved {
+            return Err(Error::InvalidReservation);
+        }
+        *total = next;
+        Ok(())
+    }
+
+    // Only the CE owner calls this after validating the entire batch with
+    // exclusive access to this transport and successfully staging every
+    // descriptor. No fallible operation remains before the doorbell.
+    pub(crate) fn commit_ce_publications(&mut self, totals: [u32; htc::ENDPOINT_COUNT as usize]) {
+        for (state, credits) in self.endpoints.iter_mut().zip(totals) {
+            state.reserved -= credits;
+        }
+    }
+
     /// Consume the reservation after successful CE publication. Do not
     /// return credits on DMA completion, because firmware owns them now.
     ///
@@ -349,6 +406,48 @@ impl Transport {
     /// Returns the original token if its boot identity is wrong.
     pub fn cancel(&mut self, reservation: Reservation) -> Result<(), RetirementError> {
         self.retire(reservation, Retirement::Cancelled)
+    }
+
+    pub(crate) fn receive<'a>(
+        &mut self,
+        boot: BootIdentity,
+        pipe: u8,
+        bytes: &'a [u8],
+    ) -> Result<Inbound<'a>, Error> {
+        if boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        let profile = crate::ce_profile::HOST
+            .get(usize::from(pipe))
+            .ok_or(Error::WrongPipe)?;
+        match profile.receive {
+            crate::ce_profile::Receive::Htc => self.receive_htc(pipe, bytes),
+            crate::ce_profile::Receive::Htt => Ok(Inbound::RawHtt(bytes)),
+            crate::ce_profile::Receive::None => Ok(Inbound::Discard),
+        }
+    }
+
+    fn receive_htc<'a>(&mut self, pipe: u8, bytes: &'a [u8]) -> Result<Inbound<'a>, Error> {
+        let frame = htc::Frame::parse(bytes)?;
+        let endpoint = frame.header.endpoint;
+        let binding = self.binding(endpoint).ok_or(Error::UnboundEndpoint)?;
+        if binding.rx_pipe != pipe {
+            return Err(Error::WrongPipe);
+        }
+        let message = if frame.payload.is_empty() {
+            Inbound::Credits
+        } else if endpoint == Endpoint::CONTROL {
+            Inbound::Control(htc::Control::parse(frame.payload)?)
+        } else {
+            Inbound::Service {
+                endpoint,
+                service: binding.service,
+                payload: frame.payload,
+                poll_tx_pipe: binding.tx_pipe,
+            }
+        };
+        self.apply_credits(frame.trailer)?;
+        Ok(message)
     }
 
     /// Apply a fully validated firmware trailer transactionally. Reports

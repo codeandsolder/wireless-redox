@@ -1,0 +1,683 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::{NonZeroU16, NonZeroU64};
+use std::{cell::RefCell, rc::Rc};
+use wireless_ath12k::{
+    ce_owner::{self, Buffer, Identity, IoError, OwnerSlot, Rx, RxIo, StatusIo, Tx, TxIo},
+    ce_profile::{self, HostPipe},
+    ce_wire::{self, Window},
+    htc::{ConnectResponse, Endpoint, Ready, Service},
+    srng::{self, DestinationIo, RemoteIo, Slot, SourceIo},
+    transport::{self, BootIdentity, Transport},
+};
+
+const PIPE: Identity = Identity {
+    boot: BootIdentity {
+        device: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    },
+    pipe: 1,
+};
+const STALE: Identity = Identity {
+    boot: BootIdentity {
+        generation: NonZeroU64::MIN.saturating_add(1),
+        ..PIPE.boot
+    },
+    ..PIPE
+};
+const TX_PIPE: Identity = Identity { pipe: 4, ..PIPE };
+const HTC_PIPE: Identity = Identity { pipe: 3, ..PIPE };
+const STALE_TX: Identity = Identity { pipe: 4, ..STALE };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Event {
+    Read,
+    Acquire,
+    Source(u32, [u8; 12]),
+    Destination(u32, [u8; 8]),
+    Status(u32),
+    Clear(u32, [u8; 4]),
+    Head(u32),
+    Tail(u32),
+}
+
+#[derive(Debug, Default)]
+struct Device {
+    remote: u32,
+    fail: bool,
+    fail_at: Option<u32>,
+    events: Vec<Event>,
+    status: [[u8; 16]; 4],
+}
+
+#[derive(Clone, Debug, Default)]
+struct Backend(Rc<RefCell<Device>>);
+
+impl RemoteIo for Backend {
+    fn read_remote(&mut self) -> u32 {
+        let mut dev = self.0.borrow_mut();
+        dev.events.push(Event::Read);
+        dev.remote
+    }
+    fn acquire_remote(&mut self) {
+        self.0.borrow_mut().events.push(Event::Acquire);
+    }
+}
+
+impl SourceIo for Backend {
+    fn publish_head(&mut self, words: u32) {
+        self.0.borrow_mut().events.push(Event::Head(words));
+    }
+}
+
+impl DestinationIo for Backend {
+    fn publish_tail(&mut self, words: u32) {
+        self.0.borrow_mut().events.push(Event::Tail(words));
+    }
+}
+
+impl TxIo for Backend {
+    type Error = &'static str;
+    fn write_source(&mut self, slot: Slot, prefix: &[u8; 12]) -> Result<(), Self::Error> {
+        let mut dev = self.0.borrow_mut();
+        if dev.fail || dev.fail_at == Some(slot.index()) {
+            return Err("write");
+        }
+        dev.events.push(Event::Source(slot.index(), *prefix));
+        Ok(())
+    }
+}
+
+impl RxIo for Backend {
+    type Error = &'static str;
+    fn write_destination(&mut self, slot: Slot, descriptor: [u8; 8]) -> Result<(), Self::Error> {
+        let mut dev = self.0.borrow_mut();
+        if dev.fail {
+            return Err("write");
+        }
+        dev.events
+            .push(Event::Destination(slot.index(), descriptor));
+        Ok(())
+    }
+}
+
+impl StatusIo for Backend {
+    type Error = &'static str;
+    fn read_status(&mut self, slot: Slot) -> Result<[u8; 16], Self::Error> {
+        let mut dev = self.0.borrow_mut();
+        if dev.fail {
+            return Err("read");
+        }
+        dev.events.push(Event::Status(slot.index()));
+        dev.status.get(slot.index() as usize).copied().ok_or("slot")
+    }
+    fn clear_length(&mut self, slot: Slot, flags: [u8; 4]) {
+        let mut dev = self.0.borrow_mut();
+        dev.events.push(Event::Clear(slot.index(), flags));
+        dev.status[slot.index() as usize][..4].copy_from_slice(&flags);
+    }
+}
+
+impl Backend {
+    fn remote(&self, words: u32) {
+        self.0.borrow_mut().remote = words;
+    }
+    fn fail(&self, fail: bool) {
+        self.0.borrow_mut().fail = fail;
+    }
+    fn status(&self, slot: usize, len: u16) {
+        let mut dev = self.0.borrow_mut();
+        dev.status[slot][..4].copy_from_slice(&(0x200 | (u32::from(len) << 16)).to_le_bytes());
+        dev.status[slot][4..].fill(0x55);
+    }
+}
+
+fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| format!("{e:?}"))
+}
+
+fn buffer(owner: u32, bytes: u16) -> Result<Option<Buffer<u32>>, String> {
+    let len = NonZeroU16::new(bytes).ok_or("zero len")?;
+    let window = check(Window::new(0x12_0000_0000 + u64::from(owner) * 0x1000, len))?;
+    Ok(Some(Buffer::new(window, owner)))
+}
+
+#[test]
+fn descriptor_fields_and_extent_bounds() -> Result<(), String> {
+    let len = NonZeroU16::new(0x1234).ok_or("length")?;
+    let w = check(Window::new(0xab_1234_5678, len))?;
+    assert_eq!(
+        w.source(0x9876, true),
+        [
+            0x78, 0x56, 0x34, 0x12, 0xab, 2, 0x34, 0x12, 0x76, 0x98, 0, 0
+        ]
+    );
+    assert_eq!(w.destination(), [0x78, 0x56, 0x34, 0x12, 0xab, 0, 0, 0]);
+    assert!(Window::new((1 << 40) - u64::from(len.get()), len).is_ok());
+    assert_eq!(
+        Window::new((1 << 40) - u64::from(len.get()) + 1, len),
+        Err(ce_wire::Error::InvalidExtent)
+    );
+    let status = ce_wire::Status::decode([
+        0xff, 0x12, 0x34, 0x12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    ]);
+    assert_eq!(status.length(), 0x1234);
+    assert_eq!(status.cleared_flags(), [0xff, 0x12, 0, 0]);
+    assert_eq!(status.hash, [0x0403_0201, 0x0807_0605]);
+    assert_eq!(status.metadata, 0x0c0b_0a09);
+    Ok(())
+}
+
+#[test]
+fn tx_owner_retires_only_consumed_published_slots_and_wraps() -> Result<(), String> {
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let mut input = buffer(1, 256)?;
+    backend.fail(true);
+    assert_eq!(tx.stage(TX_PIPE, &mut input, 1), Err(IoError::Io("write")));
+    assert!(input.is_some());
+    backend.fail(false);
+    assert!(check(tx.stage(TX_PIPE, &mut input, 1))?);
+    assert!(input.is_none());
+    assert!(check(tx.complete(TX_PIPE))?.is_none());
+    backend.remote(4);
+    assert_eq!(
+        tx.refresh(TX_PIPE),
+        Err(ce_owner::Error::Ring(
+            srng::Error::RemoteAdvancedBeyondPublished
+        ))
+    );
+    assert_eq!(check(tx.publish(TX_PIPE))?, 1);
+    assert_eq!(check(tx.refresh(TX_PIPE))?, 1);
+    assert!(matches!(
+        tx.complete(STALE_TX),
+        Err(ce_owner::Error::WrongPipe)
+    ));
+    assert_eq!(
+        check(tx.complete(TX_PIPE))?.ok_or("missing")?.into_owner(),
+        1
+    );
+    assert!(check(tx.complete(TX_PIPE))?.is_none());
+    for id in 2..5 {
+        let mut input = buffer(id, 64)?;
+        assert!(check(tx.stage(TX_PIPE, &mut input, 0))?);
+    }
+    let mut full = buffer(5, 64)?;
+    assert!(!check(tx.stage(TX_PIPE, &mut full, 0))?);
+    assert!(full.is_some());
+    assert_eq!(check(tx.publish(TX_PIPE))?, 3);
+    backend.remote(0);
+    assert_eq!(check(tx.refresh(TX_PIPE))?, 3);
+    for id in 2..5 {
+        assert_eq!(
+            check(tx.complete(TX_PIPE))?.ok_or("missing")?.into_owner(),
+            id
+        );
+    }
+    assert!(check(tx.complete(TX_PIPE))?.is_none());
+    assert!(check(tx.stage(TX_PIPE, &mut full, 0))?);
+    assert_eq!(check(tx.publish(TX_PIPE))?, 1);
+    assert!(matches!(
+        tx.drain_quiesced(TX_PIPE, 0),
+        Err(ce_owner::Error::Inactive)
+    ));
+    check(tx.stop(TX_PIPE))?;
+    assert_eq!(tx.publish(TX_PIPE), Err(ce_owner::Error::Inactive));
+    assert_eq!(
+        check(tx.drain_quiesced(TX_PIPE, 0))?
+            .ok_or("missing")?
+            .into_owner(),
+        5
+    );
+    assert!(check(tx.drain_quiesced(TX_PIPE, 0))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn rx_requires_fifo_status_and_destination_progress() -> Result<(), String> {
+    let dest = Backend::default();
+    let status = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut rx = rx_ring(dest.clone(), status.clone(), &mut slots)?;
+    assert_eq!(rx.needed(), 2);
+    let mut too_short = buffer(0, 2047)?;
+    assert_eq!(
+        rx.stage(PIPE, &mut too_short),
+        Err(IoError::Owner(ce_owner::Error::Length))
+    );
+    for id in 1..=2 {
+        assert!(check(rx.stage(PIPE, &mut buffer(id, 4096)?))?);
+    }
+    assert_eq!(rx.needed(), 0);
+    assert_eq!(check(rx.publish(PIPE))?, 2);
+    dest.remote(2);
+    check(rx.refresh(PIPE))?;
+    assert!(check(rx.complete(PIPE))?.is_none());
+    assert_eq!(rx.needed(), 0);
+    status.status(0, 2048);
+    status.status(1, 2049);
+    status.remote(8);
+    assert_eq!(check(rx.refresh(PIPE))?, 2);
+    status.fail(true);
+    assert!(matches!(rx.complete(PIPE), Err(IoError::Io("read"))));
+    status.fail(false);
+    let first = check(rx.complete(PIPE))?.ok_or("missing")?;
+    assert_eq!(first.valid_length().map(NonZeroU16::get), Some(2048));
+    assert_eq!(first.into_buffer().into_owner(), 1);
+    assert!(check(rx.complete(PIPE))?.is_none());
+    assert_eq!(rx.needed(), 0);
+    assert_eq!(check(rx.release(PIPE))?, 1);
+    assert_eq!(rx.needed(), 1);
+    dest.remote(4);
+    check(rx.refresh(PIPE))?;
+    let second = check(rx.complete(PIPE))?.ok_or("missing")?;
+    assert_eq!(second.valid_length(), None);
+    assert_eq!(second.into_buffer().into_owner(), 2);
+    assert_eq!(check(rx.release(PIPE))?, 1);
+    assert_eq!(rx.needed(), 2);
+    assert_eq!(&status.0.borrow().status[0][..4], &[0, 2, 0, 0]);
+    assert_eq!(&status.0.borrow().status[0][4..], &[0x55; 12]);
+    Ok(())
+}
+
+#[test]
+fn receive_wrap_and_zero_status_retire_exactly_once() -> Result<(), String> {
+    let dest = Backend::default();
+    let status = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut rx = rx_ring(dest.clone(), status.clone(), &mut slots)?;
+    for round in 0..6 {
+        let slot = round % 4;
+        let next = (round + 1) % 4;
+        assert!(check(rx.stage(PIPE, &mut buffer(round, 2048)?))?);
+        assert_eq!(check(rx.publish(PIPE))?, 1);
+        status.status(slot as usize, 0);
+        status.remote(next * 4);
+        dest.remote(next * 2);
+        check(rx.refresh(PIPE))?;
+        let completed = check(rx.complete(PIPE))?.ok_or("missing")?;
+        assert_eq!(completed.valid_length(), None);
+        assert_eq!(completed.into_buffer().into_owner(), round);
+        assert!(check(rx.complete(PIPE))?.is_none());
+        assert_eq!(check(rx.release(PIPE))?, 1);
+    }
+    assert!(check(rx.stage(PIPE, &mut buffer(7, 2048)?))?);
+    check(rx.stop(PIPE))?;
+    assert!(matches!(
+        rx.complete(PIPE),
+        Err(IoError::Owner(ce_owner::Error::Inactive))
+    ));
+    assert_eq!(
+        check(rx.drain_quiesced(PIPE, 2))?
+            .ok_or("missing")?
+            .into_owner(),
+        7
+    );
+    Ok(())
+}
+
+#[test]
+fn status_cannot_claim_unpublished_or_future_owner() -> Result<(), String> {
+    let dest = Backend::default();
+    let status = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut rx = rx_ring(dest, status.clone(), &mut slots)?;
+    assert!(check(rx.stage(PIPE, &mut buffer(1, 2048)?))?);
+    status.status(0, 64);
+    status.remote(4);
+    assert_eq!(
+        rx.refresh(PIPE),
+        Err(ce_owner::Error::StatusBeyondPublished)
+    );
+    assert_eq!(rx.publish(PIPE), Err(ce_owner::Error::Inactive));
+    assert!(matches!(
+        rx.complete(PIPE),
+        Err(IoError::Owner(ce_owner::Error::Inactive))
+    ));
+    assert_eq!(
+        check(rx.drain_quiesced(PIPE, 0))?
+            .ok_or("missing")?
+            .into_owner(),
+        1
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct InitIo;
+
+impl wireless_ath12k::srng_hw::Io for InitIo {
+    fn write32(&mut self, _: wireless_ath12k::srng_hw::Register, _: u32) {}
+    fn read32(&mut self, _: wireless_ath12k::srng_hw::Register) -> u32 {
+        0
+    }
+    fn zero_dma(&mut self, _: wireless_ath12k::srng_hw::DmaRegion) {}
+    fn publish_dma(&mut self) {}
+}
+
+fn initialize(identity: Identity) -> Result<wireless_ath12k::ce_hw::Initialized, String> {
+    use wireless_ath12k::{
+        ce_hw::{Chip, Memory, Plan, Setup},
+        srng_hw::DmaRegion,
+    };
+    let (profile, memory) = if ce_profile::HOST[usize::from(identity.pipe)].destination_entries != 0
+    {
+        (
+            HostPipe {
+                destination_entries: 4,
+                ..ce_profile::HOST[usize::from(identity.pipe)]
+            },
+            Memory {
+                source: None,
+                destination: Some(check(DmaRegion::new(0x10000, 32))?),
+                status: Some(check(DmaRegion::new(0x20000, 64))?),
+            },
+        )
+    } else {
+        (
+            HostPipe {
+                source_entries: 4,
+                ..ce_profile::HOST[usize::from(identity.pipe)]
+            },
+            Memory {
+                source: Some(check(DmaRegion::new(0x10000, 64))?),
+                destination: None,
+                status: None,
+            },
+        )
+    };
+    Ok(check(Plan::new(Setup {
+        chip: Chip::Ipq5332,
+        identity,
+        profile,
+        memory,
+        read_pointers: check(DmaRegion::new(0x30000, 512))?,
+        msi: None,
+    }))?
+    .initialize(&mut InitIo))
+}
+
+fn tx_ring(backend: Backend, slots: &mut [OwnerSlot<u32>]) -> Result<Tx<'_, u32, Backend>, String> {
+    let initialized = initialize(TX_PIPE)?.tx.ok_or("source")?;
+    check(Tx::new(initialized, backend, slots))
+}
+
+fn rx_ring(
+    dest: Backend,
+    status: Backend,
+    slots: &mut [OwnerSlot<u32>],
+) -> Result<Rx<'_, u32, Backend, Backend>, String> {
+    let initialized = initialize(PIPE)?.rx.ok_or("receive")?;
+    check(Rx::new(initialized, dest, status, slots))
+}
+
+fn htc_transport(boot: BootIdentity, pipe: u8) -> Result<(Transport, Endpoint), String> {
+    let mut transport = check(Transport::new(
+        boot,
+        Ready {
+            credits: 8,
+            credit_size: 256,
+            max_endpoints: 9,
+            extended: None,
+        },
+        1,
+        (0, 1),
+    ))?;
+    let endpoint = check(transport.bind(
+        Service::WMI,
+        ConnectResponse {
+            service: Service::WMI,
+            status: 0,
+            endpoint: 1,
+            max_message: 2048,
+            metadata: &[],
+        },
+        (pipe, 2),
+    ))?;
+    Ok((transport, endpoint))
+}
+
+fn htc_send(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    owner: u32,
+    length: u16,
+) -> Result<Option<ce_owner::HtcSend<u32>>, String> {
+    let reservation = check(transport.prepare(endpoint, usize::from(length - 8)))?;
+    Ok(Some(ce_owner::HtcSend {
+        buffer: buffer(owner, length)?.ok_or("missing buffer")?,
+        reservation,
+    }))
+}
+
+#[test]
+fn htc_batch_preserves_credits_and_owners_until_one_doorbell() -> Result<(), String> {
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(initialized, backend.clone(), &mut slots))?;
+    let (mut transport, endpoint) = htc_transport(HTC_PIPE.boot, HTC_PIPE.pipe)?;
+    let mut pending = [
+        htc_send(&mut transport, endpoint, 1, 256)?,
+        htc_send(&mut transport, endpoint, 2, 257)?,
+        htc_send(&mut transport, endpoint, 3, 128)?,
+    ];
+    assert_eq!(transport.reserved(endpoint), 4);
+    backend.0.borrow_mut().fail_at = Some(1);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending),
+        Err(IoError::Io("write"))
+    );
+    assert!(pending.iter().all(Option::is_some));
+    assert_eq!(transport.reserved(endpoint), 4);
+    assert_eq!(
+        backend
+            .0
+            .borrow()
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Head(_)))
+            .count(),
+        0
+    );
+    backend.0.borrow_mut().fail_at = None;
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending))?,
+        3
+    );
+    assert!(pending.iter().all(Option::is_none));
+    assert_eq!(transport.reserved(endpoint), 0);
+    assert_eq!(transport.available(endpoint), 4);
+    assert_eq!(
+        backend
+            .0
+            .borrow()
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::Head(_)))
+            .count(),
+        1
+    );
+    let mut retry = [htc_send(&mut transport, endpoint, 4, 256)?];
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut retry))?,
+        0
+    );
+    assert_eq!(transport.reserved(endpoint), 1);
+    backend.remote(12);
+    assert_eq!(check(tx.refresh(HTC_PIPE))?, 3);
+    for id in 1..=3 {
+        assert_eq!(
+            check(tx.complete(HTC_PIPE))?
+                .ok_or("missing completion")?
+                .into_owner(),
+            id
+        );
+    }
+    assert_eq!(transport.available(endpoint), 3);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut retry))?,
+        1
+    );
+    backend.remote(0);
+    assert_eq!(check(tx.refresh(HTC_PIPE))?, 1);
+    assert_eq!(
+        check(tx.complete(HTC_PIPE))?
+            .ok_or("missing completion")?
+            .into_owner(),
+        4
+    );
+    assert_eq!(transport.available(endpoint), 3);
+    Ok(())
+}
+
+#[test]
+fn htc_preflight_rejects_wrong_pipe_boot_and_extent_without_writes() -> Result<(), String> {
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(initialized, backend.clone(), &mut slots))?;
+    for (boot, pipe, expected) in [
+        (HTC_PIPE.boot, TX_PIPE.pipe, transport::Error::WrongPipe),
+        (STALE.boot, HTC_PIPE.pipe, transport::Error::WrongBoot),
+        (HTC_PIPE.boot, HTC_PIPE.pipe, transport::Error::FrameLength),
+    ] {
+        let (mut transport, endpoint) = htc_transport(boot, pipe)?;
+        let mut pending = [htc_send(&mut transport, endpoint, 1, 256)?];
+        if expected == transport::Error::FrameLength {
+            pending.as_mut_slice()[0]
+                .as_mut()
+                .ok_or("missing send")?
+                .buffer = buffer(1, 255)?.ok_or("missing buffer")?;
+        }
+        assert_eq!(
+            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending),
+            Err(IoError::Owner(ce_owner::Error::Transport(expected)))
+        );
+        let send = pending[0].take().ok_or("missing rejected send")?;
+        check(transport.cancel(send.reservation))?;
+        assert_eq!(transport.available(endpoint), 8);
+    }
+    assert_eq!(backend.0.borrow().events, [] as [Event; 0]);
+    Ok(())
+}
+
+fn receive_frame(
+    identity: Identity,
+    mut bytes: Vec<u8>,
+    length: u16,
+) -> Result<ce_owner::Received<Vec<u8>>, String> {
+    let dest = Backend::default();
+    let status = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(identity)?.rx.ok_or("receive")?;
+    let mut rx = check(Rx::new(
+        initialized,
+        dest.clone(),
+        status.clone(),
+        &mut slots,
+    ))?;
+    bytes.resize(2048, 0xab);
+    let window = check(Window::new(0x40000, NonZeroU16::new(2048).ok_or("length")?))?;
+    assert!(check(
+        rx.stage(identity, &mut Some(Buffer::new(window, bytes)))
+    )?);
+    assert_eq!(check(rx.publish(identity))?, 1);
+    dest.remote(2);
+    status.status(0, length);
+    status.remote(4);
+    check(rx.refresh(identity))?;
+    let received = check(rx.complete(identity))?.ok_or("completion")?;
+    assert_eq!(check(rx.release(identity))?, 1);
+    Ok(received)
+}
+
+#[test]
+fn synchronized_ce_rx_delivers_htc_and_accounts_for_credits_once() -> Result<(), String> {
+    use transport::Inbound;
+    let identity = Identity { pipe: 2, ..PIPE };
+    let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let frame = vec![1, 2, 11, 0, 8, 0, 0, 0, 9, 8, 7, 1, 4, 0, 0, 1, 2, 0, 0];
+    let received = receive_frame(identity, frame, 19)?;
+    assert_eq!(received.identity(), identity);
+    let error = received
+        .sync(|_, _| Err::<(), _>("sync failed"))
+        .err()
+        .ok_or("failed sync")?;
+    let cpu = check(error.received.sync(|bytes, window| {
+        assert_eq!(bytes.len(), usize::from(window.bytes()));
+        Ok::<(), String>(())
+    }))?;
+    let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
+        assert_eq!(
+            event,
+            Inbound::Service {
+                endpoint,
+                service: Service::WMI,
+                payload: &[9, 8, 7],
+                poll_tx_pipe: 3
+            }
+        );
+    });
+    check(delivered.result)?;
+    assert_eq!(transport.available(endpoint), 10);
+    assert_eq!(delivered.buffer.into_owner().len(), 2048);
+    Ok(())
+}
+
+#[test]
+fn ce_rx_rejects_bad_origins_and_lengths_without_credit_mutation() -> Result<(), String> {
+    let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let identity = Identity { pipe: 2, ..PIPE };
+    let frame = vec![1, 2, 8, 0, 8, 0, 0, 0, 1, 4, 0, 0, 1, 2, 0, 0];
+    for (origin, length, expected) in [
+        (
+            PIPE,
+            16,
+            ce_owner::Error::Transport(transport::Error::WrongPipe),
+        ),
+        (
+            Identity {
+                boot: STALE.boot,
+                ..identity
+            },
+            16,
+            ce_owner::Error::Transport(transport::Error::WrongBoot),
+        ),
+        (identity, 2049, ce_owner::Error::Length),
+        (
+            identity,
+            15,
+            ce_owner::Error::Transport(transport::Error::Wire(
+                wireless_ath12k::htc::Error::TruncatedPayload,
+            )),
+        ),
+    ] {
+        let received = receive_frame(origin, frame.clone(), length)?;
+        let cpu = check(received.sync(|_, _| Ok::<(), String>(())))?;
+        let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |_| ());
+        assert_eq!(delivered.result, Err(expected));
+        assert_eq!(delivered.buffer.into_owner().len(), 2048);
+        assert_eq!(transport.available(endpoint), 8);
+    }
+    let cpu = check(receive_frame(identity, frame, 16)?.sync(|_, _| Ok::<(), String>(())))?;
+    let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
+        assert_eq!(event, transport::Inbound::Credits);
+    });
+    check(delivered.result)?;
+    assert_eq!(transport.available(endpoint), 10);
+    Ok(())
+}
+
+#[test]
+fn ce5_raw_htt_bypasses_htc_framing() -> Result<(), String> {
+    let (mut transport, _) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let cpu = check(
+        receive_frame(Identity { pipe: 5, ..PIPE }, vec![0xff, 1, 2, 3], 4)?
+            .sync(|_, _| Ok::<(), String>(())),
+    )?;
+    let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
+        assert_eq!(event, transport::Inbound::RawHtt(&[0xff, 1, 2, 3]));
+    });
+    check(delivered.result)
+}
