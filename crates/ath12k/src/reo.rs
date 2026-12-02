@@ -161,12 +161,39 @@ impl Status {
     }
 }
 
+#[derive(Debug)]
+enum StatusOwner<T> {
+    Prepared(T),
+    Published(ManuallyDrop<T>),
+}
+
+impl<T> StatusOwner<T> {
+    const fn published(&self) -> bool {
+        matches!(self, Self::Published(_))
+    }
+
+    fn publish(self) -> Self {
+        match self {
+            Self::Prepared(owner) => Self::Published(ManuallyDrop::new(owner)),
+            Self::Published(_) => self,
+        }
+    }
+
+    fn into_owner(self) -> T {
+        match self {
+            Self::Prepared(owner) => owner,
+            Self::Published(owner) => ManuallyDrop::into_inner(owner),
+        }
+    }
+}
+
 /// Pending storage is supplied by the owning device, not allocated per command.
+/// Published status owners cannot drop implicitly before terminal status or
+/// a complete group quiescence proof.
 #[derive(Debug)]
 pub struct Pending<T> {
     kind: Kind,
-    owner: T,
-    published: bool,
+    owner: StatusOwner<T>,
     submitted_ns: u64,
 }
 
@@ -189,6 +216,15 @@ pub struct Completion<T> {
     pub owner: T,
     pub status: Status,
     pub submitted_ns: u64,
+}
+
+/// A command retired without a correlated successful terminal status.
+#[derive(Debug)]
+pub struct Aborted<T> {
+    pub kind: Kind,
+    pub submitted_ns: u64,
+    pub published: bool,
+    pub owner: T,
 }
 
 /// Source command ring and fixed, per-slot status owners.
@@ -292,8 +328,7 @@ impl<'a, B: SourceIo, T> CommandRing<'a, B, T> {
             Ok(true) => {
                 *pending = owner.map(|owner| Pending {
                     kind,
-                    owner,
-                    published: false,
+                    owner: StatusOwner::Prepared(owner),
                     submitted_ns,
                 });
                 Ok(number)
@@ -313,11 +348,15 @@ impl<'a, B: SourceIo, T> CommandRing<'a, B, T> {
     pub fn publish(&mut self) -> u32 {
         let pending = &mut self.pending;
         self.source.publish_with(|slot| {
-            if let Some(Some(entry)) = usize::try_from(slot.index())
+            if let Some(entry) = usize::try_from(slot.index())
                 .ok()
                 .and_then(|index| pending.get_mut(index))
+                && let Some(old) = entry.take()
             {
-                entry.published = true;
+                *entry = Some(Pending {
+                    owner: old.owner.publish(),
+                    ..old
+                });
             }
         })
     }
@@ -342,15 +381,41 @@ impl<'a, B: SourceIo, T> CommandRing<'a, B, T> {
         if pending.kind != status.kind {
             return Err(Error::UnmatchedStatus);
         }
-        if !pending.published {
+        if !pending.owner.published() {
             return Err(Error::UnpublishedStatus);
         }
         let pending = slot.take().ok_or(Error::UnmatchedStatus)?;
         Ok(Completion {
-            owner: pending.owner,
+            owner: pending.owner.into_owner(),
             status,
             submitted_ns: pending.submitted_ns,
         })
+    }
+
+    /// Consume the old command namespace after every hardware and software
+    /// status producer is quiesced. This does not claim successful command
+    /// completion; the owning operation must recover as unknown.
+    ///
+    /// # Errors
+    /// Returns the original ring if the proof does not cover this boot.
+    pub fn drain_quiesced(
+        self,
+        proof: &crate::platform_lifecycle::Quiesced,
+        mut retire: impl FnMut(Aborted<T>),
+    ) -> Result<(), Self> {
+        if !proof.contains(self.boot) {
+            return Err(self);
+        }
+        for entry in self.pending.iter_mut().filter_map(Option::take) {
+            let published = entry.owner.published();
+            retire(Aborted {
+                kind: entry.kind,
+                submitted_ns: entry.submitted_ns,
+                published,
+                owner: entry.owner.into_owner(),
+            });
+        }
+        Ok(())
     }
 
     /// Inspect pending ages without disturbing ownership. The caller
@@ -359,7 +424,7 @@ impl<'a, B: SourceIo, T> CommandRing<'a, B, T> {
         self.pending
             .iter()
             .flatten()
-            .filter(|entry| entry.published)
+            .filter(|entry| entry.owner.published())
             .map(|entry| now.saturating_sub(entry.submitted_ns))
             .max()
     }

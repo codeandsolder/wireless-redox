@@ -27,6 +27,7 @@ pub enum Error {
     WrongStep,
     Pending,
     Faulted,
+    WrongBoot,
 }
 
 impl From<rx_security::Error> for Error {
@@ -463,8 +464,24 @@ impl<'a> Transaction<'a> {
     /// even when the device could not deliver its outstanding acknowledgements.
     ///
     /// # Errors
-    /// Requires the original key operation.
-    pub fn fail_quiesced<K>(&mut self, keys: &mut Keys<K>) -> Result<(), Error> {
+    /// Requires the original key operation and a fence covering every link and queue.
+    pub fn fail_quiesced<K>(
+        &mut self,
+        proof: &crate::platform_lifecycle::Quiesced,
+        keys: &mut Keys<K>,
+    ) -> Result<(), Error> {
+        if self
+            .links
+            .iter()
+            .flatten()
+            .any(|link| !proof.contains(link.peer.boot))
+            || self
+                .queues
+                .iter()
+                .any(|queue| !proof.contains(queue.allocation.id().boot))
+        {
+            return Err(Error::WrongBoot);
+        }
         self.finish_key(keys, Outcome::Unknown)
     }
 
