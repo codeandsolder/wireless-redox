@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::{NonZeroU32, NonZeroU64};
 use wireless_ath12k::{
-    ce_irq::{Error, Gate, Io, Lines},
+    ce_irq::{Disposition, Error, Gate, Io, Lines, Schedule},
     ce_owner::Identity,
     transport::BootIdentity,
 };
@@ -79,8 +79,11 @@ fn shutdown_cannot_double_mask_or_rearm_running_work() -> Result<(), Error> {
     assert_eq!(io.depth, [1; 12]);
     assert!(!gate.poll_tx(pipe(4))?);
     assert!(!gate.drained());
-    gate.complete(running, &mut io)
-        .map_err(|failure| failure.reason)?;
+    assert!(
+        gate.finish(running, Disposition::Rearm, &mut io)
+            .map_err(|failure| failure.reason)?
+            .is_none()
+    );
     assert!(
         gate.begin(queued)
             .map_err(|failure| failure.reason)?
@@ -124,8 +127,11 @@ fn completed_work_rearms_exactly_once_and_stale_boot_cannot_touch_irqs() -> Resu
             .map_err(|failure| failure.reason)?
             .ok_or(Error::State)?;
         assert!(gate.interrupt(pipe(1), &mut io)?.is_none());
-        gate.complete(running, &mut io)
-            .map_err(|failure| failure.reason)?;
+        assert!(
+            gate.finish(running, Disposition::Rearm, &mut io)
+                .map_err(|failure| failure.reason)?
+                .is_none()
+        );
     }
     assert_eq!(io.masks, [103; 10]);
     assert_eq!(&io.unmasks[6..], &[103; 10]);
@@ -169,11 +175,94 @@ fn rejected_work_handoffs_return_the_original_ticket() -> Result<(), Error> {
         .begin(rejected.work)
         .map_err(|failure| failure.reason)?
         .ok_or(Error::State)?;
-    let rejected = stale.complete(running, &mut io).err().ok_or(Error::State)?;
+    let rejected = stale
+        .finish(running, Disposition::Rearm, &mut io)
+        .err()
+        .ok_or(Error::State)?;
     assert_eq!(rejected.reason, Error::WrongBoot);
     let _closed = gate.close(&mut io);
-    gate.complete(rejected.work, &mut io)
-        .map_err(|failure| failure.reason)?;
+    assert!(
+        gate.finish(rejected.work, Disposition::Rearm, &mut io)
+            .map_err(|failure| failure.reason)?
+            .is_none()
+    );
+    assert!(gate.drained());
+    assert_eq!(io.depth, [1; 12]);
+    Ok(())
+}
+
+#[test]
+fn budget_continuations_keep_single_mask_and_shutdown_cancels_retry() -> Result<(), Error> {
+    use wireless_ath12k::ce_owner::Reaped;
+    let mut gate = Gate::new(BOOT, Lines::new(inventory())?);
+    let mut io = Backend::registered();
+    gate.start(&mut io)?;
+    let ticket = gate.interrupt(pipe(1), &mut io)?.ok_or(Error::State)?;
+    assert_eq!(ticket.schedule(), Schedule::Immediate);
+    let running = gate
+        .begin(ticket)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    let more = Reaped {
+        completed: 8,
+        ready: 4,
+        blocked: 0,
+    };
+    let ticket = gate
+        .finish(running, more.into(), &mut io)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    assert_eq!(ticket.schedule(), Schedule::Immediate);
+    let running = gate
+        .begin(ticket)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    let blocked = Reaped {
+        completed: 4,
+        ready: 0,
+        blocked: 1,
+    };
+    let ticket = gate
+        .finish(running, blocked.into(), &mut io)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    assert_eq!(ticket.schedule(), Schedule::Delayed);
+    assert_eq!(io.masks, [103]);
+    assert_eq!(io.depth[1], 1);
+    assert_eq!(io.unmasks.len(), 6);
+    let running = gate
+        .begin(ticket)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    let _closed = gate.close(&mut io);
+    assert!(
+        gate.finish(running, Disposition::Continue(Schedule::Immediate), &mut io)
+            .map_err(|failure| failure.reason)?
+            .is_none()
+    );
+    assert!(gate.drained());
+    assert_eq!(io.depth, [1; 12]);
+    Ok(())
+}
+
+#[test]
+fn faulted_service_remains_masked_until_recovery() -> Result<(), Error> {
+    let mut gate = Gate::new(BOOT, Lines::new(inventory())?);
+    let mut io = Backend::registered();
+    gate.start(&mut io)?;
+    let ticket = gate.interrupt(pipe(2), &mut io)?.ok_or(Error::State)?;
+    let running = gate
+        .begin(ticket)
+        .map_err(|failure| failure.reason)?
+        .ok_or(Error::State)?;
+    assert!(
+        gate.finish(running, Disposition::Fault, &mut io)
+            .map_err(|failure| failure.reason)?
+            .is_none()
+    );
+    assert!(gate.interrupt(pipe(2), &mut io)?.is_none());
+    assert_eq!(io.depth[2], 1);
+    let _closed = gate.close(&mut io);
     assert!(gate.drained());
     assert_eq!(io.depth, [1; 12]);
     Ok(())
