@@ -358,7 +358,12 @@ impl Start<'_> {
                     tlv(ARRAY, partner_bytes),
                 ],
             );
-            for (record, partner) in out[168..].chunks_exact_mut(20).zip(mlo.partners) {
+            for (record, partner) in out[168..]
+                .as_chunks_mut::<20>()
+                .0
+                .iter_mut()
+                .zip(mlo.partners)
+            {
                 words(
                     record,
                     &[tlv(PARTNER, 16), partner.vdev, partner.hardware_link],
