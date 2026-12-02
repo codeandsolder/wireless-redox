@@ -160,7 +160,8 @@ impl wireless_ath12k::srng_hw::Io for Hardware {
 pub fn idle<'a>(
     hardware: &wireless_ath12k::dp_hw::Initialized,
     slots: &'a mut [wireless_ath12k::rx_link::State; 2],
-) -> Result<wireless_ath12k::dp_idle::Initialized<'a>, String> {
+) -> Result<wireless_ath12k::dp_idle::Initialized<&'a mut [wireless_ath12k::rx_link::State]>, String>
+{
     use wireless_ath12k::{dp_idle, srng_hw::DmaRegion};
     let regions = [check(DmaRegion::new(0x7000_0000, 256))?];
     let plan = check(dp_idle::Plan::new(
@@ -169,7 +170,9 @@ pub fn idle<'a>(
         check(DmaRegion::new(0x7100_0000, 24))?,
         &regions,
     ))?;
-    check(check(plan.prepare(slots))?.initialize(&mut Hardware))
+    let mut storage = [const { None }; dp_idle::MAX_BANKS];
+    storage[0] = Some(slots.as_mut_slice());
+    check(check(plan.prepare(&mut storage))?.initialize(&mut Hardware))
 }
 
 impl wireless_ath12k::dp_idle::Io for Hardware {

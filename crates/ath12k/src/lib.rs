@@ -17,6 +17,7 @@ pub mod cookie_pool;
 pub mod dp_hw;
 pub mod dp_idle;
 pub mod dp_lmac;
+pub mod dp_resources;
 pub mod firmware_boot;
 pub mod firmware_memory;
 pub mod htc;

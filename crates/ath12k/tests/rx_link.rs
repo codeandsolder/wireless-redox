@@ -187,9 +187,9 @@ fn partner_bank_claim_and_partial_return_preserve_unposted_owners() -> Result<()
     let group = check(Group::new(&devices, links))?;
     let bank = check(Bank::new(2, 0x0020_0000, nz16(4)?))?;
     let mut states = [State::Vacant; 4];
-    let mut pool = check(Pool::new(b, bank, 2, &mut states))?;
+    let mut pool = check(Pool::new(b, bank, 2, &mut states[..]))?;
     let mut other_states = [State::Vacant; 4];
-    let mut other = check(Pool::new(a, bank, 1, &mut other_states))?;
+    let mut other = check(Pool::new(a, bank, 1, &mut other_states[..]))?;
     let addresses = [
         check(bank.address(0, 2))?,
         check(bank.address(1, 2))?,
@@ -451,8 +451,8 @@ struct ChainFixture {
 
 fn exercise_bank_reads(
     chain: &mut rx_link::Chain<'_>,
-    pool_a: &mut Pool<'_>,
-    pool_b: &mut Pool<'_>,
+    pool_a: &mut Pool<&mut [State]>,
+    pool_b: &mut Pool<&mut [State]>,
     fixture: &ChainFixture,
     bad: BufferAddress,
 ) -> Result<(), String> {
@@ -532,8 +532,8 @@ fn verify_chain_case(
     } = *fixture;
     let mut state_a = [State::Vacant; 2];
     let mut state_b = [State::Vacant; 2];
-    let mut pool_a = check(Pool::new(producer, bank_a, 1, &mut state_a))?;
-    let mut pool_b = check(Pool::new(producer, bank_b, 1, &mut state_b))?;
+    let mut pool_a = check(Pool::new(producer, bank_a, 1, &mut state_a[..]))?;
+    let mut pool_b = check(Pool::new(producer, bank_b, 1, &mut state_b[..]))?;
     let mut held = [None, None];
     let mut chain = check(Chain::new(&mut held, arrival(group, producer, root, 5)?))?;
     exercise_bank_reads(&mut chain, &mut pool_a, &mut pool_b, fixture, bad)?;
@@ -594,7 +594,7 @@ fn chain_cycle_and_capacity_never_release_acquired_links() -> Result<(), String>
     let root = check(bank.address(0, 1))?;
     for capacity in [1, 2] {
         let mut states = [State::Vacant; 2];
-        let mut pool = check(Pool::new(producer, bank, 1, &mut states))?;
+        let mut pool = check(Pool::new(producer, bank, 1, &mut states[..]))?;
         let mut held = [None, None];
         let mut chain = check(Chain::new(
             &mut held[..capacity],
@@ -832,7 +832,7 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
         check(bank.address(2, 1))?,
     ];
     let mut states = [State::Vacant; 3];
-    let mut link_pool = check(Pool::new(producer, bank, 1, &mut states))?;
+    let mut link_pool = check(Pool::new(producer, bank, 1, &mut states[..]))?;
     let mut packet_slots = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
     let mut packet_pool = check(PacketPool::new(
         producer,
@@ -1009,7 +1009,7 @@ struct Fixture<'a, 'l, 'p> {
     producer: BootIdentity,
     group: &'a Group<'a>,
     roots: [BufferAddress; 3],
-    link_pool: &'a mut Pool<'l>,
+    link_pool: &'a mut Pool<&'l mut [State]>,
     packet_pool: &'a mut PacketPool<'p, TestOwner>,
 }
 

@@ -21,7 +21,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     ce_hw::{self, DeviceSetup, Initialized, PIPE_COUNT},
-    cookie_hw, dp_hw, dp_idle, dp_lmac,
+    cookie_hw, dp_hw, dp_idle, dp_lmac, dp_resources,
     mmio::{self, FixedWindows},
     platform_lifecycle::Quiesced,
     rx_link, rx_owner, rx_reinject,
@@ -102,6 +102,262 @@ impl Armed {
         for word in words {
             kernel::dma_write!(allocation, word, = 0u32)?;
         }
+        Ok(())
+    }
+}
+
+fn release_slots(allocations: &mut [Option<Armed>], proof: &Quiesced) -> Result {
+    if allocations
+        .iter()
+        .flatten()
+        .any(|allocation| !proof.contains(allocation.boot))
+    {
+        return Err(EINVAL);
+    }
+    for allocation in allocations.iter_mut().filter_map(Option::take) {
+        // Matching fence checked for every allocation before moving any.
+        drop(ManuallyDrop::into_inner(allocation.allocation));
+    }
+    Ok(())
+}
+
+/// Allocate a fixed inventory with automatic rollback before any DMA
+/// storage is armed. No allocation can fail after converting the set.
+struct PreparedSet<const N: usize>([Option<Prepared>; N]);
+
+impl<const N: usize> PreparedSet<N> {
+    fn allocate(device: &Device<Bound>, boot: BootIdentity, bytes: [u32; N]) -> Result<Self> {
+        let mut slots = [const { None }; N];
+        for (slot, bytes) in slots.iter_mut().zip(bytes) {
+            *slot = Some(Prepared::allocate(device, boot, bytes)?);
+        }
+        Ok(Self(slots))
+    }
+
+    fn regions(&self) -> impl Iterator<Item = DmaRegion> + '_ {
+        self.0.iter().flatten().map(Prepared::region)
+    }
+
+    fn arm(self) -> [Option<Armed>; N] {
+        self.0.map(|slot| slot.map(Prepared::arm))
+    }
+}
+
+/// All profile-sized datapath coherent allocations and host link states.
+/// CE has already established the one shared RDP table. Before arming,
+/// dropping this inventory releases every allocation normally.
+pub struct PreparedDatapath {
+    init: wmi_init::Plan,
+    umac: PreparedSet<{ dp_hw::RING_COUNT }>,
+    lmac: PreparedSet<{ dp_lmac::RING_COUNT }>,
+    write: Prepared,
+    idle: PreparedSet<{ dp_resources::IDLE_ALLOCATIONS }>,
+    link_slots: [Option<LinkSlots>; dp_idle::MAX_BANKS],
+}
+
+impl PreparedDatapath {
+    pub fn allocate(
+        device: &Device<Bound>,
+        init: wmi_init::Plan,
+        read: &ReadPointers,
+    ) -> Result<Self> {
+        let boot = init.boot();
+        if read.table.storage.boot != boot
+            || read.table.retired.load(Ordering::Acquire)
+            || read.table.storage.region.bytes() < dp_resources::READ_POINTER_BYTES
+        {
+            return Err(EINVAL);
+        }
+        let layout = dp_resources::Layout::new(init.profile()).map_err(|_| EINVAL)?;
+        let umac = PreparedSet::allocate(device, boot, layout.umac)?;
+        let lmac = PreparedSet::allocate(device, boot, layout.lmac)?;
+        let write = Prepared::allocate(device, boot, layout.write_pointers)?;
+        let idle = PreparedSet::allocate(device, boot, layout.idle)?;
+        let mut link_slots = [const { None }; dp_idle::MAX_BANKS];
+        for (slot, count) in link_slots.iter_mut().zip(layout.link_counts) {
+            *slot = Some(LinkSlots::allocate(count)?);
+        }
+        let allocations = umac
+            .regions()
+            .chain(lmac.regions())
+            .chain(core::iter::once(write.region()))
+            .chain(idle.regions());
+        // Check the entire inventory, not merely each ring family's subset.
+        // Restart the small iterator rather than allocating another table.
+        for (index, region) in allocations.enumerate() {
+            if region.overlaps(read.table.storage.region)
+                || umac
+                    .regions()
+                    .chain(lmac.regions())
+                    .chain(core::iter::once(write.region()))
+                    .chain(idle.regions())
+                    .take(index)
+                    .any(|other| other.overlaps(region))
+            {
+                return Err(EINVAL);
+            }
+        }
+        if idle
+            .regions()
+            .skip(1)
+            .any(|region| !region.address().is_multiple_of(rx_link::BYTES as u64))
+        {
+            return Err(EINVAL);
+        }
+        Ok(Self {
+            init,
+            umac,
+            lmac,
+            write,
+            idle,
+            link_slots,
+        })
+    }
+
+    /// The platform retains the returned inventory through partial setup
+    /// failures. Moving individual slots into workers transfers ownership,
+    /// never allocates a replacement coherent descriptor region.
+    pub fn arm(self) -> DatapathStorage {
+        DatapathStorage {
+            init: self.init,
+            umac: self.umac.arm(),
+            lmac: self.lmac.arm(),
+            write: Some(self.write.arm()),
+            idle: Some(IdleStorage {
+                allocations: self.idle.arm(),
+                slots: self.link_slots,
+                prepared: None,
+            }),
+            phase: DatapathPhase::Prepared,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DatapathPhase {
+    Prepared,
+    Attempted,
+    Initialized,
+    Retired,
+}
+
+pub struct DatapathStorage {
+    init: wmi_init::Plan,
+    umac: [Option<Armed>; dp_hw::RING_COUNT],
+    lmac: [Option<Armed>; dp_lmac::RING_COUNT],
+    write: Option<Armed>,
+    idle: Option<IdleStorage>,
+    phase: DatapathPhase,
+}
+
+#[derive(Debug)]
+pub enum DatapathFailure {
+    Resource(Error),
+    Umac(DatapathInitFailure),
+    Lmac(LmacInitFailure),
+    Idle(IdleInitFailure),
+}
+
+/// The idle owner is now independent of the setup stack. The UMAC and
+/// LMAC witnesses transfer into their respective binding inventories.
+pub struct DatapathHardware {
+    pub umac: Option<dp_hw::Initialized>,
+    pub lmac: Option<dp_lmac::Initialized>,
+    pub idle: IdleBanks,
+}
+
+impl DatapathStorage {
+    /// Initialize once, retaining every armed slot on failure. The platform
+    /// serializes this whole operation with firmware and device recovery.
+    pub fn initialize(
+        &mut self,
+        cmem: dp_hw::Cmem,
+        device: u8,
+        mapping: &Mapping,
+        read: &ReadPointers,
+        msi: Option<dp_hw::MsiRange>,
+    ) -> core::result::Result<DatapathHardware, DatapathFailure> {
+        if self.phase != DatapathPhase::Prepared {
+            return Err(DatapathFailure::Resource(EBUSY));
+        }
+        if device >= 3
+            || cmem.boot() != self.init.boot()
+            || mapping.boot != self.init.boot()
+            || read.table.storage.boot != self.init.boot()
+            || read.table.storage.region.bytes() < dp_resources::READ_POINTER_BYTES
+        {
+            return Err(DatapathFailure::Resource(EINVAL));
+        }
+        let write = self
+            .write
+            .as_ref()
+            .ok_or(DatapathFailure::Resource(EINVAL))?;
+        self.phase = DatapathPhase::Attempted;
+        let umac = initialize_datapath(self.init, cmem, mapping, read, &self.umac, msi)
+            .map_err(DatapathFailure::Umac)?;
+        let lmac = initialize_lmac(&umac, mapping, read, write, &self.lmac)
+            .map_err(DatapathFailure::Lmac)?;
+        let idle = initialize_idle(&umac, device, mapping, read, &mut self.idle)
+            .map_err(DatapathFailure::Idle)?;
+        self.phase = DatapathPhase::Initialized;
+        Ok(DatapathHardware {
+            umac: Some(umac),
+            lmac: Some(lmac),
+            idle,
+        })
+    }
+
+    pub fn umac_slot(&mut self, role: dp_hw::Role) -> Result<&mut Option<Armed>> {
+        if self.phase != DatapathPhase::Initialized {
+            return Err(EINVAL);
+        }
+        let index = dp_hw::RINGS
+            .iter()
+            .position(|spec| spec.role == role)
+            .ok_or(EINVAL)?;
+        self.umac.get_mut(index).ok_or(EINVAL)
+    }
+
+    pub fn lmac_slot(&mut self, kind: dp_lmac::Kind) -> Result<&mut Option<Armed>> {
+        if self.phase != DatapathPhase::Initialized {
+            return Err(EINVAL);
+        }
+        let index = match kind {
+            dp_lmac::Kind::Refill => 0,
+            dp_lmac::Kind::MonitorBuffer => 1,
+            dp_lmac::Kind::MonitorDestination => 2,
+        };
+        Ok(&mut self.lmac[index])
+    }
+
+    pub fn write_pointers(&mut self) -> Result<&mut Option<Armed>> {
+        if self.phase != DatapathPhase::Initialized {
+            return Err(EINVAL);
+        }
+        Ok(&mut self.write)
+    }
+
+    /// Release only leftover, unbound allocations in the group resource
+    /// release phase. Successful worker bindings own their own storage.
+    pub fn release(&mut self, proof: &Quiesced) -> Result {
+        if !proof.contains(self.init.boot())
+            || self
+                .umac
+                .iter()
+                .chain(&self.lmac)
+                .chain(core::iter::once(&self.write))
+                .flatten()
+                .any(|allocation| !proof.contains(allocation.boot))
+        {
+            return Err(EINVAL);
+        }
+        if let Some(idle) = &mut self.idle {
+            idle.release(proof)?;
+        }
+        release_slots(&mut self.umac, proof)?;
+        release_slots(&mut self.lmac, proof)?;
+        release_slots(core::slice::from_mut(&mut self.write), proof)?;
+        self.phase = DatapathPhase::Retired;
         Ok(())
     }
 }
@@ -418,9 +674,40 @@ pub fn program_cookie_tables<'a>(
     tables.program(&mut CookieIo(devices))
 }
 
+enum Allocations<'a> {
+    Flat(&'a [Armed]),
+    Slots(&'a [Option<Armed>]),
+}
+
+impl Allocations<'_> {
+    fn find(&self, region: DmaRegion) -> Option<&Armed> {
+        let matches = |allocation: &&Armed| allocation.region.word_range(region).is_ok();
+        match self {
+            Self::Flat(allocations) => allocations.iter().find(matches),
+            Self::Slots(allocations) => allocations.iter().flatten().find(matches),
+        }
+    }
+}
+
 struct Initializer<'a> {
     mapping: &'a Mapping,
-    allocations: &'a mut [Armed],
+    allocations: Allocations<'a>,
+}
+
+fn regions<const N: usize>(
+    rings: &[Option<Armed>; N],
+    boot: BootIdentity,
+) -> Result<[DmaRegion; N]> {
+    let first = rings.first().and_then(Option::as_ref).ok_or(EINVAL)?.region;
+    let mut regions = [first; N];
+    for (region, ring) in regions.iter_mut().zip(rings) {
+        let ring = ring.as_ref().ok_or(EINVAL)?;
+        if ring.boot != boot {
+            return Err(EINVAL);
+        }
+        *region = ring.region;
+    }
+    Ok(regions)
 }
 
 impl srng_hw::Io for Initializer<'_> {
@@ -437,11 +724,7 @@ impl srng_hw::Io for Initializer<'_> {
     }
 
     fn zero_dma(&mut self, region: DmaRegion) -> Result {
-        self.allocations
-            .iter_mut()
-            .find(|allocation| allocation.region.word_range(region).is_ok())
-            .ok_or(EINVAL)?
-            .zero(region)
+        self.allocations.find(region).ok_or(EINVAL)?.zero(region)
     }
 
     fn publish_dma(&mut self) -> Result {
@@ -496,7 +779,7 @@ pub fn initialize<'out>(
     let plan = ce_hw::DevicePlan::new(setup).map_err(|error| InitFailure::Setup(error.into()))?;
     let mut io = Initializer {
         mapping,
-        allocations,
+        allocations: Allocations::Flat(allocations),
     };
     plan.initialize(&mut io, output).map_err(InitFailure::Setup)
 }
@@ -518,19 +801,18 @@ pub fn initialize_datapath(
     cmem: dp_hw::Cmem,
     mapping: &Mapping,
     pointers: &ReadPointers,
-    rings: &mut [Armed; dp_hw::RING_COUNT],
+    rings: &[Option<Armed>; dp_hw::RING_COUNT],
     msi: Option<dp_hw::MsiRange>,
 ) -> core::result::Result<dp_hw::Initialized, DatapathInitFailure> {
     let boot = init.boot();
     if mapping.boot != boot
         || pointers.table.storage.boot != boot
         || pointers.table.retired.load(Ordering::Acquire)
-        || rings.iter().any(|ring| ring.boot != boot)
     {
         return Err(DatapathInitFailure::Resource(EINVAL));
     }
     let memory = dp_hw::Memory {
-        rings: rings.each_ref().map(Armed::region),
+        rings: regions(rings, boot).map_err(DatapathInitFailure::Resource)?,
         read_pointers: pointers.table.storage.region,
         msi,
     };
@@ -542,7 +824,7 @@ pub fn initialize_datapath(
     let mut io = DatapathInitializer {
         base: Initializer {
             mapping,
-            allocations: rings,
+            allocations: Allocations::Slots(rings),
         },
         pointers,
         pointer_words: &pointer_words,
@@ -558,71 +840,116 @@ pub enum IdleInitFailure {
     Io(dp_idle::InitError<Error>),
 }
 
-/// Publish the hardware idle list from the actual ring and aligned link
-/// bank allocations. The original armed storage survives partial failures.
-pub fn initialize_idle<'slots, 'dma>(
+/// Owned, allocated link-state storage; independent of the setup stack.
+pub struct LinkSlots(KVec<rx_link::State>);
+
+impl LinkSlots {
+    fn allocate(count: u16) -> Result<Self> {
+        let mut slots = KVec::with_capacity(usize::from(count), GFP_KERNEL)?;
+        for _ in 0..count {
+            slots.push(rx_link::State::Vacant, GFP_KERNEL)?;
+        }
+        Ok(Self(slots))
+    }
+}
+
+impl AsRef<[rx_link::State]> for LinkSlots {
+    fn as_ref(&self) -> &[rx_link::State] {
+        self.0.as_slice()
+    }
+}
+
+impl AsMut<[rx_link::State]> for LinkSlots {
+    fn as_mut(&mut self) -> &mut [rx_link::State] {
+        self.0.as_mut_slice()
+    }
+}
+
+/// Failed initialization retains both armed DMA and the complete native
+/// attempted ownership state. This inventory is not reusable in the boot.
+pub struct IdleStorage {
+    allocations: [Option<Armed>; dp_resources::IDLE_ALLOCATIONS],
+    slots: [Option<LinkSlots>; dp_idle::MAX_BANKS],
+    prepared: Option<dp_idle::Prepared<LinkSlots>>,
+}
+
+impl IdleStorage {
+    pub fn release(&mut self, proof: &Quiesced) -> Result {
+        if let Some(prepared) = &mut self.prepared {
+            prepared.retire(proof).map_err(|_| EINVAL)?;
+        }
+        release_slots(&mut self.allocations, proof)
+    }
+}
+
+/// Publish the hardware idle list and transfer its actual allocations and
+/// state into a worker-owned object. Failure leaves input armed and intact.
+pub fn initialize_idle(
     hardware: &dp_hw::Initialized,
     device: u8,
     mapping: &Mapping,
     pointers: &ReadPointers,
-    allocations: &'dma mut [Armed],
-    slots: &'slots mut [wireless_ath12k::rx_link::State],
-) -> core::result::Result<IdleBanks<'slots, 'dma>, IdleInitFailure> {
+    input: &mut Option<IdleStorage>,
+) -> core::result::Result<IdleBanks, IdleInitFailure> {
     let boot = hardware.init().boot();
+    let storage = input.as_mut().ok_or(IdleInitFailure::Resource(EINVAL))?;
     if mapping.boot != boot
         || pointers.table.storage.boot != boot
         || pointers.table.storage.region != hardware.read_pointers()
         || pointers.table.retired.load(Ordering::Acquire)
         || !pointers.umac_claimed.load(Ordering::Acquire)
-        || allocations.iter().any(|allocation| allocation.boot != boot)
+        || storage.prepared.is_some()
     {
         return Err(IdleInitFailure::Resource(EINVAL));
     }
-    let (ring, banks) = allocations
-        .split_first()
-        .ok_or(IdleInitFailure::Resource(EINVAL))?;
-    let ring = ring.region;
-    let mut regions = [ring; dp_idle::MAX_BANKS];
-    let regions = regions
-        .get_mut(..banks.len())
-        .ok_or(IdleInitFailure::Resource(EINVAL))?;
-    for (region, bank) in regions.iter_mut().zip(banks) {
-        *region = bank.region;
-    }
-    let plan =
-        dp_idle::Plan::new(hardware, device, ring, regions).map_err(IdleInitFailure::Setup)?;
+    let [ring, first, second] =
+        regions(&storage.allocations, boot).map_err(IdleInitFailure::Resource)?;
+    let plan = dp_idle::Plan::new(hardware, device, ring, &[first, second])
+        .map_err(IdleInitFailure::Setup)?;
     let pointer_words = [plan.parameters().remote];
     if pointers.idle_claimed.swap(true, Ordering::AcqRel) {
         return Err(IdleInitFailure::Resource(EBUSY));
     }
-    let prepared = plan.prepare(slots).map_err(IdleInitFailure::Setup)?;
+    storage.prepared = Some(
+        plan.prepare(&mut storage.slots)
+            .map_err(IdleInitFailure::Setup)?,
+    );
     let mut io = DatapathInitializer {
         base: Initializer {
             mapping,
-            allocations,
+            allocations: Allocations::Slots(&storage.allocations),
         },
         pointers,
         pointer_words: &pointer_words,
         write_pointers: None,
     };
-    let initialized = prepared.initialize(&mut io).map_err(IdleInitFailure::Io)?;
+    let initialized = storage
+        .prepared
+        .as_mut()
+        .ok_or(IdleInitFailure::Resource(EINVAL))?
+        .initialize(&mut io)
+        .map_err(IdleInitFailure::Io)?;
+    let storage = input.take().ok_or(IdleInitFailure::Resource(EINVAL))?;
     Ok(IdleBanks {
         initialized,
-        allocations,
+        allocations: storage.allocations,
     })
 }
 
-/// Keep the actual idle-list and link-bank allocations exclusively borrowed
-/// for the full lifetime of the live ownership state. Returning these
-/// borrows does not release armed DMA; the group fence is still required.
-pub struct IdleBanks<'slots, 'dma> {
-    initialized: dp_idle::Initialized<'slots>,
-    allocations: &'dma mut [Armed],
+/// Real link bank owner, movable into a long-lived worker.
+pub struct IdleBanks {
+    initialized: dp_idle::Initialized<LinkSlots>,
+    allocations: [Option<Armed>; dp_resources::IDLE_ALLOCATIONS],
 }
 
-impl<'slots> IdleBanks<'slots, '_> {
-    pub const fn initialized(&self) -> &dp_idle::Initialized<'slots> {
+impl IdleBanks {
+    pub const fn initialized(&self) -> &dp_idle::Initialized<LinkSlots> {
         &self.initialized
+    }
+
+    pub fn release(&mut self, proof: &Quiesced) -> Result {
+        self.retire(proof)?;
+        release_slots(&mut self.allocations, proof)
     }
 
     /// Read the next exception descriptor from its checked coherent bank.
@@ -691,12 +1018,13 @@ impl<'slots> IdleBanks<'slots, '_> {
         &mut self,
         bank: u8,
     ) -> Result<(
-        &mut wireless_ath12k::rx_link::Pool<'slots>,
+        &mut wireless_ath12k::rx_link::Pool<LinkSlots>,
         wireless_ath12k::rx_link::BankMemory<BankWords<'_>>,
     )> {
         let allocation = self
             .allocations
             .get_mut(usize::from(bank) + 1)
+            .and_then(Option::as_mut)
             .ok_or(EINVAL)?;
         let pool = self.initialized.pool_mut(bank).ok_or(EINVAL)?;
         let memory = wireless_ath12k::rx_link::BankMemory::new(
@@ -767,7 +1095,7 @@ pub fn initialize_lmac(
     mapping: &Mapping,
     pointers: &ReadPointers,
     write_pointers: &Armed,
-    rings: &mut [Armed; dp_lmac::RING_COUNT],
+    rings: &[Option<Armed>; dp_lmac::RING_COUNT],
 ) -> core::result::Result<dp_lmac::Initialized, LmacInitFailure> {
     let boot = hardware.init().boot();
     if mapping.boot != boot
@@ -776,12 +1104,11 @@ pub fn initialize_lmac(
         || pointers.table.retired.load(Ordering::Acquire)
         || !pointers.umac_claimed.load(Ordering::Acquire)
         || write_pointers.boot != boot
-        || rings.iter().any(|ring| ring.boot != boot)
     {
         return Err(LmacInitFailure::Resource(EINVAL));
     }
     let memory = dp_lmac::Memory {
-        rings: rings.each_ref().map(Armed::region),
+        rings: regions(rings, boot).map_err(LmacInitFailure::Resource)?,
         write_pointers: write_pointers.region,
     };
     let plan = dp_lmac::Plan::new(hardware, memory).map_err(LmacInitFailure::Setup)?;
@@ -792,7 +1119,7 @@ pub fn initialize_lmac(
     let mut io = DatapathInitializer {
         base: Initializer {
             mapping,
-            allocations: rings,
+            allocations: Allocations::Slots(rings),
         },
         pointers,
         pointer_words: &pointer_words,
@@ -845,12 +1172,7 @@ impl dp_idle::Io for DatapathInitializer<'_> {
         if region.bytes() != 8 {
             return Err(EINVAL);
         }
-        let allocation = self
-            .base
-            .allocations
-            .iter()
-            .find(|allocation| allocation.region.word_range(region).is_ok())
-            .ok_or(EINVAL)?;
+        let allocation = self.base.allocations.find(region).ok_or(EINVAL)?;
         let word = allocation
             .region
             .word_range(region)
@@ -1505,5 +1827,6 @@ fn worker_resource_types() {
     require::<Rx>();
     require::<LmacSource>();
     require::<LmacDestination>();
+    require::<IdleBanks>();
     require::<super::streaming::DeviceRef>();
 }

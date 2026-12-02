@@ -8,7 +8,7 @@ use core::num::NonZeroU16;
 
 use crate::{
     dp_hw,
-    rx_link::{self, Bank, Pool, State},
+    rx_link::{self, Bank, Pool, State, StateStorage},
     srng::Geometry,
     srng_hw::{self, Direction, DmaRegion, Interrupt, Parameters, Registers, Space},
     transport::BootIdentity,
@@ -27,6 +27,7 @@ pub enum Error {
     Device,
     Banks,
     Capacity,
+    Attempted,
     Hardware(srng_hw::Error),
     Link(rx_link::Error),
 }
@@ -59,15 +60,15 @@ pub trait Io: srng_hw::Io {
 }
 
 #[derive(Debug)]
-pub struct Plan<'a> {
+pub struct Plan {
     init: wmi_init::Plan,
     manager: u8,
     ring: srng_hw::Plan,
-    regions: &'a [DmaRegion],
+    regions: [Option<DmaRegion>; MAX_BANKS],
     banks: [Option<Bank>; MAX_BANKS],
 }
 
-impl<'a> Plan<'a> {
+impl Plan {
     /// The platform supplies aligned banks containing only publishable
     /// descriptors. Each bank may be partially populated. The ring must
     /// have room for every registered descriptor plus the reserved slot.
@@ -78,7 +79,7 @@ impl<'a> Plan<'a> {
         hardware: &dp_hw::Initialized,
         device: u8,
         ring: DmaRegion,
-        regions: &'a [DmaRegion],
+        regions: &[DmaRegion],
     ) -> Result<Self, Error> {
         if device >= 3 {
             return Err(Error::Device);
@@ -143,7 +144,7 @@ impl<'a> Plan<'a> {
             init: *hardware.init(),
             manager: device + 1,
             ring,
-            regions,
+            regions: core::array::from_fn(|index| regions.get(index).copied()),
             banks,
         })
     }
@@ -157,50 +158,84 @@ impl<'a> Plan<'a> {
     ///
     /// # Errors
     /// Requires exactly one vacant state entry for every link descriptor.
-    pub fn prepare<'slots>(
+    pub fn prepare<S: StateStorage>(
         self,
-        slots: &'slots mut [State],
-    ) -> Result<Prepared<'a, 'slots>, Error> {
-        if u32::try_from(slots.len()).ok() != Some(self.parameters().geometry.capacity()) {
-            return Err(rx_link::Error::InvalidStorage.into());
-        }
-        if slots.iter().any(|state| *state != State::Vacant) {
-            return Err(rx_link::Error::OccupiedStorage.into());
+        slots: &mut [Option<S>; MAX_BANKS],
+    ) -> Result<Prepared<S>, Error> {
+        // Validate every bank and every state slot before consuming any
+        // storage. A failed preflight leaves all input allocations intact.
+        for (bank, storage) in self.banks.iter().zip(slots.iter()) {
+            match (bank, storage) {
+                (Some(bank), Some(storage)) => {
+                    let states = storage.as_ref();
+                    if states.len() != usize::from(bank.slots()) {
+                        return Err(rx_link::Error::InvalidStorage.into());
+                    }
+                    if states.iter().any(|state| *state != State::Vacant) {
+                        return Err(rx_link::Error::OccupiedStorage.into());
+                    }
+                }
+                (None, None) => {}
+                _ => return Err(rx_link::Error::InvalidStorage.into()),
+            }
         }
         let mut pools = [const { None }; MAX_BANKS];
-        let mut remaining = slots;
-        for (target, bank) in pools
-            .iter_mut()
-            .zip(self.banks)
-            .filter_map(|(target, bank)| bank.map(|bank| (target, bank)))
-        {
-            let (storage, tail) = remaining
-                .split_at_mut_checked(usize::from(bank.slots()))
-                .ok_or(rx_link::Error::InvalidStorage)?;
-            *target = Some(Pool::new(self.init.boot(), bank, self.manager, storage)?);
-            remaining = tail;
+        for ((target, bank), storage) in pools.iter_mut().zip(self.banks).zip(slots) {
+            if let Some(bank) = bank {
+                let storage = storage.take().ok_or(rx_link::Error::InvalidStorage)?;
+                *target = Some(Pool::new(self.init.boot(), bank, self.manager, storage)?);
+            }
         }
-        Ok(Prepared { plan: self, pools })
+        Ok(Prepared {
+            plan: self,
+            pools,
+            attempted: false,
+        })
     }
 }
 
 /// A complete set of host ownership records, not yet visible to WBM.
 #[derive(Debug)]
-pub struct Prepared<'a, 'slots> {
-    plan: Plan<'a>,
-    pools: [Option<Pool<'slots>>; MAX_BANKS],
+pub struct Prepared<S> {
+    plan: Plan,
+    pools: [Option<Pool<S>>; MAX_BANKS],
+    attempted: bool,
 }
 
-impl<'slots> Prepared<'_, 'slots> {
+impl<S: StateStorage> Prepared<S> {
+    #[must_use = "retain attempted setup state until fenced retirement"]
+    pub fn pool(&self, bank: u8) -> Option<&Pool<S>> {
+        self.pools.get(usize::from(bank))?.as_ref()
+    }
+
+    /// Retire a failed or unpublished preparation after group quiescence.
+    ///
+    /// # Errors
+    /// The fence must cover the original boot.
+    pub fn retire(&mut self, proof: &crate::platform_lifecycle::Quiesced) -> Result<(), Error> {
+        if !proof.contains(self.plan.init.boot()) {
+            return Err(rx_link::Error::WrongOrigin.into());
+        }
+        for pool in self.pools.iter_mut().flatten() {
+            pool.retire(proof)?;
+        }
+        self.attempted = true;
+        Ok(())
+    }
+
     /// Populate the list, order DMA writes, then advertise it in one head
     /// publication. There is no scatter list for these bank limits.
     ///
     /// # Errors
     /// Any failed access prevents a success witness. The platform retains
     /// all DMA allocations and ownership storage until a hardware fence.
-    pub fn initialize<I: Io>(self, io: &mut I) -> Result<Initialized<'slots>, InitError<I::Error>> {
-        let plan = self.plan;
-        for &region in plan.regions {
+    pub fn initialize<I: Io>(&mut self, io: &mut I) -> Result<Initialized<S>, InitError<I::Error>> {
+        if self.attempted {
+            return Err(InitError::Invalid(Error::Attempted));
+        }
+        self.attempted = true;
+        let plan = &self.plan;
+        for region in plan.regions.into_iter().flatten() {
             io.zero_dma(region).map_err(InitError::Io)?;
         }
         let parameters = plan.parameters();
@@ -227,7 +262,7 @@ impl<'slots> Prepared<'_, 'slots> {
             init: plan.init,
             manager: plan.manager,
             parameters,
-            pools: self.pools,
+            pools: core::mem::take(&mut self.pools),
             retired: false,
         })
     }
@@ -235,15 +270,15 @@ impl<'slots> Prepared<'_, 'slots> {
 
 /// The original idle-list publication and unique link-bank owners.
 #[derive(Debug)]
-pub struct Initialized<'a> {
+pub struct Initialized<S> {
     init: wmi_init::Plan,
     manager: u8,
     parameters: Parameters,
-    pools: [Option<Pool<'a>>; MAX_BANKS],
+    pools: [Option<Pool<S>>; MAX_BANKS],
     retired: bool,
 }
 
-impl<'a> Initialized<'a> {
+impl<S: StateStorage> Initialized<S> {
     #[must_use = "bind packet admission to the same hardware boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.init.boot()
@@ -285,7 +320,7 @@ impl<'a> Initialized<'a> {
     }
 
     #[must_use = "retain the unique ownership state of all published banks"]
-    pub fn pool_mut(&mut self, bank: u8) -> Option<&mut Pool<'a>> {
+    pub fn pool_mut(&mut self, bank: u8) -> Option<&mut Pool<S>> {
         if self.retired {
             return None;
         }

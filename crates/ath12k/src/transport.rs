@@ -563,10 +563,10 @@ impl Transport {
     /// # Errors
     /// Rejects stale plans, non-WMI endpoints, duplicate initialization,
     /// overlapping commands, and insufficient credits or message capacity.
-    pub fn prepare_init(
+    pub fn prepare_init<S: crate::rx_link::StateStorage>(
         &mut self,
         hardware: &crate::dp_hw::Initialized,
-        idle: &crate::dp_idle::Initialized<'_>,
+        idle: &crate::dp_idle::Initialized<S>,
     ) -> Result<InitFrame, Error> {
         let plan = *hardware.init();
         if plan.boot != self.boot {

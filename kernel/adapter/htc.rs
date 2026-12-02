@@ -198,7 +198,7 @@ impl<P: Protocol> Controller<P> {
     pub fn prepare_init(
         &self,
         hardware: &dp_hw::Initialized,
-        idle: &super::ce::IdleBanks<'_, '_>,
+        idle: &super::ce::IdleBanks,
     ) -> core::result::Result<Pending, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
