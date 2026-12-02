@@ -333,9 +333,7 @@ impl Gate {
             }
         };
         let mut queued = running.0;
-        let (state, next) = if self.phase != Phase::Open {
-            (IrqState::Masked, None)
-        } else {
+        let (state, next) = if self.phase == Phase::Open {
             match disposition {
                 Disposition::Rearm => (IrqState::Armed, None),
                 Disposition::Fault => (IrqState::Masked, None),
@@ -344,6 +342,8 @@ impl Gate {
                     (IrqState::Queued(queued.serial), Some(queued))
                 }
             }
+        } else {
+            (IrqState::Masked, None)
         };
         self.pipes[index] = Pipe::Interrupt { line, state };
         if state == IrqState::Armed {

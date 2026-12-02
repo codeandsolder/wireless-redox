@@ -41,7 +41,15 @@ pub struct Pass {
 impl Pass {
     /// The receive pipes that had debt at the start of the pass.
     pub fn pipes(&self) -> impl Iterator<Item = u8> + '_ {
-        (0..u16::BITS as u8).filter(|pipe| self.pipes & (1 << pipe) != 0)
+        let mut bits = self.pipes;
+        core::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let pipe = u8::try_from(bits.trailing_zeros()).ok()?;
+            bits &= bits - 1;
+            Some(pipe)
+        })
     }
 }
 
