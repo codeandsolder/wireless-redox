@@ -29,7 +29,7 @@ pub enum Queue {
 /// Hardware encapsulation mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
-    /// Ethernet header, translated by hardware; peer QoS capability.
+    /// Ethernet header, translated by hardware; peer `QoS` capability.
     Ethernet {
         /// Peer supports WMM.
         qos: bool,
@@ -56,7 +56,7 @@ pub struct Link {
     pub own_mac: u8,
     /// WMM set (0..=3).
     pub wmm: u8,
-    /// Hardware band index; None is firmware BAND_AUTO.
+    /// Hardware band index; None is firmware `BAND_AUTO`.
     pub band: Option<u8>,
     /// Multi-link device interface.
     pub mld: bool,
@@ -299,7 +299,7 @@ fn apply_timing(words: &mut [u32; 8], kind: u32, timing: Timing) -> Result<(), E
 pub struct Descriptor(pub [u32; 8]);
 
 impl Descriptor {
-    /// Encode the MT7925 PCIe TXD using the original logical packet bytes.
+    /// Encode the MT7925 `PCIe` TXD using the original logical packet bytes.
     ///
     /// # Errors
     /// Invalid header, policy, context or byte count.
