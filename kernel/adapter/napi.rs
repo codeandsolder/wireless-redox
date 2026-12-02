@@ -46,6 +46,9 @@ unsafe extern "C" {
 /// never reenter this gate or take a sleeping lock.
 pub trait Service: Send + Sync + 'static {
     fn identity(&self) -> (BootIdentity, wireless_ath12k::ce_hw::Chip);
+    // These two operations must not sleep or acquire the IRQ gate.
+    fn close_admission(&self);
+    fn admission_drained(&self) -> bool;
     fn poll(&self, group: Group, budget: u32) -> Poll;
     fn process(&self, group: Group) -> Process;
     fn fault(&self, group: u8, reason: Option<dp_irq::Error>);
@@ -135,6 +138,19 @@ struct Shared<S: Service> {
 }
 
 impl<S: Service> Shared<S> {
+    fn fail(&self, state: &mut State, groups: u16, reason: Option<dp_irq::Error>) {
+        // Stop new work on this boot, including other physical vectors.
+        // A failure to schedule an already-masked group is not idle.
+        self.service.close_admission();
+        state.closed = true;
+        state.gate.close(&mut LinuxIo);
+        for group in 0u8..GROUPS {
+            if groups & (1u16 << group) != 0 {
+                self.service.fault(group, reason);
+            }
+        }
+    }
+
     fn new(boot: BootIdentity, inventory: Inventory, service: S) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
@@ -251,7 +267,7 @@ impl<S: Service> Worker<S> {
                 // the scheduled NAPI. Only successful completion followed
                 // by a native retrigger needs an explicit new schedule.
                 if state.queue(ticket, finish.reschedule).is_err() {
-                    this.shared.service.fault(this.index, None);
+                    this.shared.fail(&mut state, 1u16 << this.index, None);
                 }
             }
             Ok(Next::Process(ticket)) => Self::process_later(this, &mut state, ticket, 1),
@@ -305,7 +321,9 @@ impl<S: Service> WorkItem for Worker<S> {
         match result {
             Process::Ready => match state.gate.resume(ticket) {
                 Ok(Some(ticket)) => {
-                    let _ = state.queue(ticket, true);
+                    if state.queue(ticket, true).is_err() {
+                        this.shared.fail(&mut state, 1u16 << this.index, None);
+                    }
                 }
                 Ok(None) => {}
                 Err(rejected) => {
@@ -405,14 +423,18 @@ impl<S: Service> Line<S> {
             return bindings::irqreturn::IRQ_NONE;
         };
         let mut state = shared.state.lock();
-        let result = state.gate.interrupt(shared.boot, irq, &mut LinuxIo);
-        match result {
+        let Some(groups) = state.gate.groups(irq) else {
+            return bindings::irqreturn::IRQ_NONE;
+        };
+        match state.gate.interrupt(shared.boot, irq, &mut LinuxIo) {
             Ok(batch) => {
-                let _ = state.schedule(batch);
-                bindings::irqreturn::IRQ_HANDLED
+                if state.schedule(batch).is_err() {
+                    shared.fail(&mut state, groups, None);
+                }
             }
-            Err(_) => bindings::irqreturn::IRQ_NONE,
+            Err(reason) => shared.fail(&mut state, groups, Some(reason)),
         }
+        bindings::irqreturn::IRQ_HANDLED
     }
 }
 
@@ -436,7 +458,11 @@ impl<S: Service> Irqs<S> {
     /// separate from CE IRQs, for this boot. The GIC supports atomic masking.
     /// Registration and lifecycle calls run in process context. Service
     /// obeys its non-sleeping callback contract and does not use dummy GRO.
-    pub unsafe fn register(boot: BootIdentity, inventory: Inventory, service: S) -> Result<Self> {
+    pub unsafe fn register(inventory: Inventory, service: S) -> Result<Self> {
+        let (boot, chip) = service.identity();
+        if chip != inventory.chip() {
+            return Err(EINVAL);
+        }
         let shared = Shared::new(boot, inventory, service)?;
         let mut groups = core::array::from_fn(|_| None);
         for (index, slot) in (0u8..GROUPS).zip(&mut groups) {
@@ -488,10 +514,15 @@ impl<S: Service> Irqs<S> {
             .gate
             .request(self.shared.boot, group, &mut LinuxIo)
             .map_err(|_| EINVAL)?;
-        state.schedule(batch)
+        if let Err(error) = state.schedule(batch) {
+            self.shared.fail(&mut state, 1u16 << group, None);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn close(&self) {
+        self.shared.service.close_admission();
         let mut state = self.shared.state.lock();
         state.closed = true;
         state.gate.close(&mut LinuxIo);
@@ -524,7 +555,10 @@ impl<S: Service> Irqs<S> {
                 }
             }
         }
-        if !state.gate.drained() || state.rejected.iter().any(Option::is_some) {
+        if !state.gate.drained()
+            || state.rejected.iter().any(Option::is_some)
+            || !self.shared.service.admission_drained()
+        {
             return Err(EBUSY);
         }
         state.napi.fill(None);

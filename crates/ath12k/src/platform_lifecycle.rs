@@ -6,7 +6,80 @@
 //! is not a hardware DMA fence. The backend must actually establish each
 //! barrier; failures preserve all subsequent owners and resources.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::{qmi_host::MAX_CHIPS, transport::BootIdentity};
+
+const CLOSED: usize = 1 << (usize::BITS - 1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdmissionError {
+    Closed,
+    Exhausted,
+}
+
+/// One-way software admission barrier for a single boot. An admitted
+/// operation retains its lease until all of its resource access is over.
+/// Closing is nonblocking, including from interrupt context; the platform
+/// must wait for drainage before claiming that host producers are joined.
+#[derive(Debug, Default)]
+pub struct Admission {
+    state: AtomicUsize,
+}
+
+impl Admission {
+    #[must_use = "retain the barrier for this boot's complete lifetime"]
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicUsize::new(0),
+        }
+    }
+
+    /// # Errors
+    /// Rejects a permanently closed barrier or exhausted activity count.
+    pub fn enter(&self) -> Result<Activity<'_>, AdmissionError> {
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            if state & CLOSED != 0 {
+                return Err(AdmissionError::Closed);
+            }
+            if state == CLOSED - 1 {
+                return Err(AdmissionError::Exhausted);
+            }
+            match self.state.compare_exchange_weak(
+                state,
+                state + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Activity(self)),
+                Err(current) => state = current,
+            }
+        }
+    }
+
+    /// Permanently refuse new operations. Existing leases can finish.
+    pub fn close(&self) {
+        self.state.fetch_or(CLOSED, Ordering::AcqRel);
+    }
+
+    /// Software admission is closed and all admitted operations returned.
+    /// This does not replace callback synchronization or a hardware fence.
+    #[must_use = "verify closure and drainage before resource retirement"]
+    pub fn drained(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CLOSED
+    }
+}
+
+#[derive(Debug)]
+#[must_use = "retain the activity lease through the last resource access"]
+pub struct Activity<'a>(&'a Admission);
+
+impl Drop for Activity<'_> {
+    fn drop(&mut self) {
+        self.0.state.fetch_sub(1, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

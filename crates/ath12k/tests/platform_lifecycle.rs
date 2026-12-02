@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::NonZeroU64;
 use wireless_ath12k::{
-    platform_lifecycle::{Error, Ops, Phase, Progress, Quiesced, Recovery, Shutdown},
+    platform_lifecycle::{
+        Admission, AdmissionError, Error, Ops, Phase, Progress, Quiesced, Recovery, Shutdown,
+    },
     transport::BootIdentity,
 };
 
@@ -127,4 +129,55 @@ fn rejects_duplicate_devices_and_preserves_early_restart_owner() -> Result<(), S
     );
     assert!(error.recovery.quiesced().is_none());
     Ok(())
+}
+
+#[test]
+fn closure_is_permanent_and_waits_for_every_admitted_producer() -> Result<(), String> {
+    let admission = Admission::new();
+    let tx = check(admission.enter())?;
+    let command = check(admission.enter())?;
+    let callback = check(admission.enter())?;
+    assert!(!admission.drained());
+    admission.close();
+    assert_eq!(admission.enter().err(), Some(AdmissionError::Closed));
+    drop(tx);
+    admission.close();
+    assert!(!admission.drained());
+    drop(command);
+    assert!(!admission.drained());
+    drop(callback);
+    assert!(admission.drained());
+    admission.close();
+    assert!(admission.drained());
+    assert_eq!(admission.enter().err(), Some(AdmissionError::Closed));
+    Ok(())
+}
+
+#[test]
+fn concurrent_producer_holds_activity_across_close() -> Result<(), String> {
+    use std::{sync::Barrier, thread};
+    let admission = Admission::new();
+    let entered = Barrier::new(2);
+    let closed = Barrier::new(2);
+    thread::scope(|scope| {
+        let producer = scope.spawn(|| {
+            let activity = admission.enter();
+            entered.wait();
+            closed.wait();
+            assert!(activity.is_ok());
+            assert!(!admission.drained());
+            assert_eq!(admission.enter().err(), Some(AdmissionError::Closed));
+            drop(activity);
+        });
+        entered.wait();
+        admission.close();
+        let drained = admission.drained();
+        closed.wait();
+        producer
+            .join()
+            .map_err(|_| "producer thread failed".to_owned())?;
+        assert!(!drained);
+        assert!(admission.drained());
+        Ok(())
+    })
 }
