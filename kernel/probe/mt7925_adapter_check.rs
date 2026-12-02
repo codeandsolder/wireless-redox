@@ -52,3 +52,7 @@ mod mt7925_setup;
 #[allow(dead_code, reason = "compile-only MT7925 TX token qualification")]
 #[path = "../adapter/mt7925_tx.rs"]
 mod mt7925_tx;
+
+#[allow(dead_code, reason = "compile-only MT7925 MAC descriptor qualification")]
+#[path = "../adapter/mt7925_mac.rs"]
+mod mt7925_mac;

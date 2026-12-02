@@ -208,6 +208,42 @@ impl Tx {
         })
     }
 
+    /// Map an existing uniquely owned linear skb without copying payload.
+    /// On mapping failure return the original CPU packet intact.
+    pub(super) fn from_cpu(
+        device: DeviceRef,
+        mut packet: CpuPacket,
+    ) -> core::result::Result<Self, SyncFailure<CpuPacket>> {
+        let Some(bytes) = NonZeroU16::new(packet.bytes) else {
+            return Err(SyncFailure {
+                reason: EINVAL,
+                owner: packet,
+            });
+        };
+        match Mapping::new(device, &mut packet.packet, bytes, DataDirection::ToDevice) {
+            Ok(mapping) => Ok(Self {
+                _mapping: mapping,
+                _packet: packet.packet,
+            }),
+            Err(reason) => Err(SyncFailure {
+                reason,
+                owner: packet,
+            }),
+        }
+    }
+
+    /// Retire the exact streaming mapping before exposing its original skb.
+    /// The caller must have terminal completion or an actual DMA fence.
+    pub(super) fn into_cpu(self) -> CpuPacket {
+        let Self {
+            _mapping: mapping,
+            _packet: packet,
+        } = self;
+        let bytes = mapping.bytes.get();
+        drop(mapping);
+        CpuPacket { packet, bytes }
+    }
+
     pub(super) fn extent(&self) -> (u64, NonZeroU16) {
         (self._mapping.address, self._mapping.bytes)
     }
@@ -289,6 +325,21 @@ pub(crate) struct CpuPacket {
 }
 
 impl CpuPacket {
+    /// Construct a CPU-owned linear skb directly from an encoder. The
+    /// same allocation can subsequently be mapped for native transmission.
+    pub(crate) fn prepare(
+        bytes: NonZeroU16,
+        encode: impl FnOnce(&mut [u8]) -> Result,
+    ) -> Result<Self> {
+        let mut packet = Packet::allocate(bytes)?;
+        encode(packet.initialize(bytes)?)?;
+        packet.set_length(bytes.get());
+        Ok(Self {
+            packet,
+            bytes: bytes.get(),
+        })
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: this distinct owner is created only after unmapping.
         // All bytes in the original extent were initialized before map,

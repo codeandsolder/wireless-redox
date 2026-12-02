@@ -14,7 +14,8 @@ pub const TX_POINTER_BYTES: usize = 32;
 pub const TX_POINTER_SEGMENTS: usize = 4;
 /// Maximum length representable in a 14-bit WFDMA segment.
 pub const DMA_LEN_MAX: u16 = 0x3fff;
-const TX_POINTER_LEN_MAX: u16 = 0x0fff;
+/// Maximum payload extent in one Connac3 TX pointer.
+pub const TX_POINTER_LEN_MAX: u16 = 0x0fff;
 /// Ownership bit set by hardware when a descriptor has completed.
 pub const DMA_DONE: u32 = 1 << 31;
 const LAST0: u32 = 1 << 30;
