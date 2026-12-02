@@ -92,7 +92,7 @@ pub struct Failure<E> {
 }
 
 /// No per-device restart before the complete group's retirement.
-/// The inventory must include every SoC able to access shared MLO
+/// The inventory must include every `SoC` able to access shared MLO
 /// allocations, even if its own service has already disappeared.
 #[derive(Debug)]
 pub struct Recovery {
@@ -145,7 +145,7 @@ impl Recovery {
         }
     }
 
-    fn next_phase(&mut self) {
+    const fn next_phase(&mut self) {
         self.index = 0;
         self.phase = match self.phase {
             Phase::Shutdown(Shutdown::CloseAdmission) => Phase::Shutdown(Shutdown::MaskInterrupts),
