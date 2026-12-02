@@ -200,7 +200,7 @@ impl Route {
 
 /// A station-wide unicast `QoS` sequence domain.
 ///
-/// MLO links share the negotiated TID agreement; group-addressed and non-QoS frames do not.
+/// MLO links share the negotiated TID agreement; group-addressed and non-`QoS` frames do not.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlockAckDomain {
     pub station: StationId,
@@ -248,10 +248,10 @@ impl Lookup {
 
     #[must_use = "select the original pairwise or per-link group table"]
     pub fn key_scope(self) -> Option<Scope> {
-        (self.cipher != Cipher::Open).then(|| scope(self.peer, self.receiver))
+        (self.cipher != Cipher::Open).then_some(scope(self.peer, self.receiver))
     }
 
-    #[must_use = "select the negotiated unicast QoS reorder agreement"]
+    #[must_use = "select the negotiated unicast `QoS` reorder agreement"]
     pub fn block_ack_domain(self) -> Option<BlockAckDomain> {
         block_ack_domain(self.peer, self.receiver, self.traffic, self.exception)
     }
