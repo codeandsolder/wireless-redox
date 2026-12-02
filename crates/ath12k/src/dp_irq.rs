@@ -420,9 +420,7 @@ impl Gate {
         let lane = &mut self.lanes[index];
         let retrigger = core::mem::take(&mut lane.retrigger);
         let ticket = owner.0;
-        let (state, next) = if self.phase != Phase::Open {
-            (State::Idle, Next::Idle)
-        } else {
+        let (state, next) = if self.phase == Phase::Open {
             match disposition {
                 Disposition::Fault => (State::Faulted, Next::Idle),
                 Disposition::Defer => (
@@ -435,6 +433,8 @@ impl Gate {
                 }
                 Disposition::Rearm => (State::Idle, Next::Idle),
             }
+        } else {
+            (State::Idle, Next::Idle)
         };
         lane.state = state;
         self.reconcile(io);
