@@ -282,7 +282,9 @@ impl Initialized {
     }
 }
 
-/// One per-device inventory of worker bindings. A claim survives worker
+/// One per-device inventory of worker bindings.
+///
+/// A claim survives worker
 /// destruction: restarting a worker requires recovering its original owner,
 /// not reconstructing another cursor over live firmware memory.
 #[derive(Debug)]
@@ -292,6 +294,7 @@ pub struct Workers {
 }
 
 impl Workers {
+    #[must_use = "retain the initialized ring inventory"]
     pub const fn new(initialized: Initialized) -> Self {
         Self {
             initialized,
