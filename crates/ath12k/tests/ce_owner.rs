@@ -1012,3 +1012,26 @@ fn owned_rx_storage_returns_both_backends_after_drain() -> Result<(), String> {
     assert!(slots.iter().all(|slot| !slot.occupied()));
     Ok(())
 }
+
+#[test]
+fn ready_frame_can_be_received_before_transport_exists() -> Result<(), String> {
+    let frame = vec![
+        0, 2, 16, 0, 8, 0, 0, 0, 1, 0, 16, 0, 0, 1, 9, 0, 1, 4, 0, 0, 0, 3, 0, 0,
+    ];
+    let received = receive_frame(PIPE, frame.clone(), 24)?;
+    let cpu = check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
+    let event = cpu.startup(AsRef::as_ref);
+    assert!(event.result.is_ok());
+    assert_eq!(event.owner.len(), 2048);
+    let received = receive_frame(PIPE, frame, 24)?;
+    let cpu = check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
+    let (mut transport, _) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let before = transport.available(Endpoint::CONTROL);
+    let delivered = cpu.dispatch(&mut transport, AsRef::as_ref, |_| ());
+    assert_eq!(
+        delivered.result,
+        Err(ce_owner::Error::Transport(transport::Error::InvalidReady))
+    );
+    assert_eq!(transport.available(Endpoint::CONTROL), before);
+    Ok(())
+}

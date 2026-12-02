@@ -662,6 +662,24 @@ pub struct Dispatch<T, R> {
 }
 
 impl<T> CpuReceived<T> {
+    /// Decode the initial HTC Ready before a transport exists.
+    /// The event carries the original boot/pipe and all credit reports.
+    #[must_use = "retire the CPU packet and retain the startup event"]
+    pub fn startup(self, bytes: impl FnOnce(&T) -> &[u8]) -> Dispatch<T, transport::ReadyEvent> {
+        let result = self
+            .length
+            .and_then(|length| bytes(&self.owner).get(..usize::from(length.get())))
+            .ok_or(Error::Length)
+            .and_then(|payload| {
+                transport::ReadyEvent::parse(self.identity.boot, self.identity.pipe, payload)
+                    .map_err(Error::Transport)
+            });
+        Dispatch {
+            owner: self.owner,
+            result,
+        }
+    }
+
     /// Deliver only bytes covered by the hardware completion and original mapping.
     ///
     /// Return the CPU owner for recycling even for malformed messages.
