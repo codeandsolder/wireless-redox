@@ -387,3 +387,78 @@ void wireless_redox_napi_destroy(struct wireless_redox_napi *owner)
 	free_netdev(owner->dev);
 	kfree(owner);
 }
+
+/* The skb owner is retained by Rust across all streaming DMA mappings. */
+int wireless_redox_tx_shape(const struct sk_buff *skb, u32 *head, u32 *total,
+			   u32 *fragments, bool *partial, bool *gso);
+int wireless_redox_tx_fragment(const struct sk_buff *skb, u32 index, u32 *bytes);
+int wireless_redox_tx_map(struct device *dev, struct sk_buff *skb, u32 piece,
+			 u32 bytes, u64 *address);
+void wireless_redox_tx_unmap(struct device *dev, u64 address, u32 bytes,
+			     bool fragment);
+
+int wireless_redox_tx_shape(const struct sk_buff *skb, u32 *head, u32 *total,
+			   u32 *fragments, bool *partial, bool *gso)
+{
+	if (skb_shared(skb) || skb_has_frag_list(skb))
+		return -EOPNOTSUPP;
+	*head = skb_headlen(skb);
+	*total = skb->len;
+	*fragments = skb_shinfo(skb)->nr_frags;
+	*partial = skb->ip_summed == CHECKSUM_PARTIAL;
+	*gso = skb_is_gso(skb);
+	return 0;
+}
+
+int wireless_redox_tx_fragment(const struct sk_buff *skb, u32 index, u32 *bytes)
+{
+	const skb_frag_t *frag;
+
+	if (index >= skb_shinfo(skb)->nr_frags)
+		return -EINVAL;
+	frag = &skb_shinfo(skb)->frags[index];
+	/* Provider-owned net_iov DMA mappings have a different lifetime and
+	 * must not be released with dma_unmap_page. Do not advertise them.
+	 */
+	if (skb_frag_is_net_iov(frag))
+		return -EOPNOTSUPP;
+	*bytes = skb_frag_size(frag);
+	return 0;
+}
+
+int wireless_redox_tx_map(struct device *dev, struct sk_buff *skb, u32 piece,
+			 u32 bytes, u64 *address)
+{
+	dma_addr_t mapped;
+	u32 length;
+	int ret;
+
+	if (!bytes)
+		return -EINVAL;
+	if (!piece) {
+		if (bytes != skb_headlen(skb))
+			return -EINVAL;
+		mapped = dma_map_single(dev, skb->data, bytes, DMA_TO_DEVICE);
+	} else {
+		ret = wireless_redox_tx_fragment(skb, piece - 1, &length);
+		if (ret)
+			return ret;
+		if (bytes != length)
+			return -EINVAL;
+		mapped = skb_frag_dma_map(dev, &skb_shinfo(skb)->frags[piece - 1],
+					  0, bytes, DMA_TO_DEVICE);
+	}
+	if (dma_mapping_error(dev, mapped))
+		return -EIO;
+	*address = mapped;
+	return 0;
+}
+
+void wireless_redox_tx_unmap(struct device *dev, u64 address, u32 bytes,
+			     bool fragment)
+{
+	if (fragment)
+		dma_unmap_page(dev, (dma_addr_t)address, bytes, DMA_TO_DEVICE);
+	else
+		dma_unmap_single(dev, (dma_addr_t)address, bytes, DMA_TO_DEVICE);
+}
