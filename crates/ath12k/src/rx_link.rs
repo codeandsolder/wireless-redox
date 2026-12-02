@@ -12,9 +12,11 @@ use core::num::{NonZeroU16, NonZeroU64};
 use crate::{
     cookie::Cookie,
     cookie_pool::Identity,
+    ring_io::Words,
     rx_route::Origin,
     rx_wire::{self, BufferAddress, Msdu, ReoDestination},
     srng::{self, Source, SourceIo},
+    srng_hw::DmaRegion,
     transport::BootIdentity,
 };
 
@@ -377,38 +379,39 @@ pub enum State {
     Host(NonZeroU64),
 }
 
+/// Storage may be a borrowed slice in tests or an owned kernel allocation.
+/// Runtime workers do not borrow their state from the setup stack.
+pub trait StateStorage: AsRef<[State]> + AsMut<[State]> {}
+
+impl<S: AsRef<[State]> + AsMut<[State]>> StateStorage for S {}
+
 /// One origin's coherent bank state. The outer adapter owns the allocation
 /// until every producer is quiesced; this state machine never unmaps it.
 #[derive(Debug)]
-pub struct Pool<'a> {
+pub struct Pool<S> {
     boot: BootIdentity,
     bank: Bank,
     manager: u8,
-    slots: &'a mut [State],
+    slots: S,
     serial: u64,
 }
 
-impl<'a> Pool<'a> {
+impl<S: StateStorage> Pool<S> {
     /// # Errors
     /// Requires the exact caller-owned slot storage, a device idle-list
     /// manager in the hardware domain and previously vacant state.
     /// Initialize once before publishing the idle list.
-    pub fn new(
-        boot: BootIdentity,
-        bank: Bank,
-        manager: u8,
-        slots: &'a mut [State],
-    ) -> Result<Self, Error> {
+    pub fn new(boot: BootIdentity, bank: Bank, manager: u8, mut slots: S) -> Result<Self, Error> {
         if !(1..=3).contains(&manager) {
             return Err(Error::WrongManager);
         }
-        if slots.len() != usize::from(bank.slots()) {
+        if slots.as_ref().len() != usize::from(bank.slots()) {
             return Err(Error::InvalidStorage);
         }
-        if slots.iter().any(|state| *state != State::Vacant) {
+        if slots.as_ref().iter().any(|state| *state != State::Vacant) {
             return Err(Error::OccupiedStorage);
         }
-        slots.fill(State::Device);
+        slots.as_mut().fill(State::Device);
         Ok(Self {
             boot,
             bank,
@@ -416,6 +419,24 @@ impl<'a> Pool<'a> {
             slots,
             serial: 0,
         })
+    }
+
+    #[must_use = "inspect retained bank ownership without changing it"]
+    pub fn states(&self) -> &[State] {
+        self.slots.as_ref()
+    }
+
+    /// Retire the entire old bank only once every producer has been fenced.
+    /// No outstanding claim may be used again in this epoch.
+    ///
+    /// # Errors
+    /// The group fence does not cover the original bank boot.
+    pub fn retire(&mut self, proof: &crate::platform_lifecycle::Quiesced) -> Result<(), Error> {
+        if !proof.contains(self.boot) {
+            return Err(Error::WrongOrigin);
+        }
+        self.slots.as_mut().fill(State::Vacant);
+        Ok(())
     }
 
     fn check_arrival(
@@ -432,7 +453,7 @@ impl<'a> Pool<'a> {
             return Err(Error::WrongManager);
         }
         let index = usize::from(self.bank.resolve(address)?);
-        if self.slots[index] != State::Device {
+        if self.slots.as_ref()[index] != State::Device {
             return Err(Error::AlreadyClaimed);
         }
         let serial = self
@@ -453,7 +474,7 @@ impl<'a> Pool<'a> {
             Err(reason) => return Err(ClaimError { reason, arrival }),
         };
         self.serial = serial.get();
-        self.slots[index] = State::Host(serial);
+        self.slots.as_mut()[index] = State::Host(serial);
         Ok(Claim {
             origin: arrival.origin,
             address,
@@ -468,7 +489,9 @@ impl<'a> Pool<'a> {
             return Err(Error::WrongOrigin);
         }
         let index = usize::from(self.bank.resolve(claim.address)?);
-        if claim.address.manager != self.manager || self.slots[index] != State::Host(claim.serial) {
+        if claim.address.manager != self.manager
+            || self.slots.as_ref()[index] != State::Host(claim.serial)
+        {
             return Err(Error::StaleClaim);
         }
         Ok(index)
@@ -482,8 +505,8 @@ impl<'a> Pool<'a> {
         self.check_claim(&link.claim)
     }
 
-    pub(crate) const fn publish_fragment(&mut self, index: usize) {
-        self.slots[index] = State::Device;
+    pub(crate) fn publish_fragment(&mut self, index: usize) {
+        self.slots.as_mut()[index] = State::Device;
     }
 
     /// Publish independent link returns with one ordered doorbell. The
@@ -533,7 +556,7 @@ impl<'a> Pool<'a> {
             };
             match ring.stage(|io, slot| write(io, slot, &bytes)) {
                 Ok(true) => {
-                    self.slots[index] = State::Device;
+                    self.slots.as_mut()[index] = State::Device;
                     *request = None;
                 }
                 Ok(false) => {
@@ -550,6 +573,107 @@ impl<'a> Pool<'a> {
             posted: ring.publish(),
             stop,
         })
+    }
+}
+
+/// Checked coherent storage for exactly one registered bank. The adapter
+/// supplies numerical little-endian words, never CPU slices over DMA.
+#[derive(Debug)]
+pub struct BankMemory<M> {
+    boot: BootIdentity,
+    bank: Bank,
+    memory: M,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum MemoryError<E> {
+    Link(Error),
+    Access(E),
+}
+
+impl<M: Words> BankMemory<M> {
+    /// Bind an allocation to the exact registered bank extent.
+    ///
+    /// # Errors
+    /// Rejects stale generations, wrong addresses and incorrect word counts.
+    pub fn new<S: StateStorage>(
+        pool: &Pool<S>,
+        boot: BootIdentity,
+        region: DmaRegion,
+        memory: M,
+    ) -> Result<Self, Error> {
+        if pool.boot != boot {
+            return Err(Error::WrongOrigin);
+        }
+        let bytes = u32::from(pool.bank.slots()) * 128;
+        if region.address() != pool.bank.base
+            || region.bytes() != bytes
+            || memory.words() != bytes / 4
+        {
+            return Err(Error::InvalidExtent);
+        }
+        Ok(Self {
+            boot,
+            bank: pool.bank,
+            memory,
+        })
+    }
+
+    fn offset<S: StateStorage>(
+        &self,
+        pool: &Pool<S>,
+        claim: &Claim,
+    ) -> Result<u32, MemoryError<M::Error>> {
+        if pool.boot != self.boot {
+            return Err(MemoryError::Link(Error::WrongOrigin));
+        }
+        if pool.bank != self.bank {
+            return Err(MemoryError::Link(Error::InvalidBank));
+        }
+        let index = pool.check_claim(claim).map_err(MemoryError::Link)?;
+        Ok(u32::try_from(index).map_err(|_| MemoryError::Link(Error::InvalidExtent))? * 32)
+    }
+
+    /// Copy the complete descriptor only while its validated claim is live.
+    ///
+    /// # Errors
+    /// Wrong or stale ownership, invalid extent, or a failed DMA word read.
+    pub fn snapshot<S: StateStorage>(
+        &mut self,
+        pool: &Pool<S>,
+        claim: &Claim,
+    ) -> Result<Descriptor, MemoryError<M::Error>> {
+        let start = self.offset(pool, claim)?;
+        let mut bytes = [0; BYTES];
+        for (index, word) in (start..start + 32).zip(bytes.as_chunks_mut::<4>().0) {
+            *word = self
+                .memory
+                .read_word(index)
+                .map_err(MemoryError::Access)?
+                .to_le_bytes();
+        }
+        Descriptor::parse(&bytes).map_err(MemoryError::Link)
+    }
+
+    /// Replace all six packet entries of a retained fragment, preserving
+    /// the first 32 bytes. No DMA publication is performed here. A failed
+    /// partial write leaves the link host-owned for a complete retry.
+    ///
+    /// # Errors
+    /// Wrong or stale ownership, invalid extent, or a failed DMA word write.
+    pub fn replace_entries<S: StateStorage>(
+        &mut self,
+        pool: &Pool<S>,
+        link: &FragmentLink,
+        entries: &[u8; 96],
+    ) -> Result<(), MemoryError<M::Error>> {
+        let start = self.offset(pool, &link.claim)? + 8;
+        for (index, word) in (start..start + 24).zip(entries.as_chunks::<4>().0) {
+            self.memory
+                .write_word(index, u32::from_le_bytes(*word))
+                .map_err(MemoryError::Access)?;
+        }
+        Ok(())
     }
 }
 
@@ -660,10 +784,10 @@ impl<'a> Chain<'a> {
     /// # Errors
     /// Wrong bank, cycle, exhausted storage or read failure preserve all
     /// already acquired claims and the pending input for recovery/retry.
-    pub fn advance<E>(
+    pub fn advance<E, S: StateStorage>(
         &mut self,
-        pool: &mut Pool<'_>,
-        read: impl FnOnce(&Claim) -> Result<Descriptor, E>,
+        pool: &mut Pool<S>,
+        read: impl FnOnce(&Pool<S>, &Claim) -> Result<Descriptor, E>,
     ) -> Result<bool, StepError<E>> {
         if self.phase != Phase::Reading {
             return Err(StepError::Chain(ChainError::NotReady));
@@ -686,7 +810,13 @@ impl<'a> Chain<'a> {
                 }
             },
         };
-        let descriptor = match read(&claim) {
+        // Retry may be routed to a different bank after a failed read.
+        // Never allow that retry to access storage without revalidation.
+        if let Err(error) = pool.check_claim(&claim) {
+            self.pending = Some(Pending::Read(claim));
+            return Err(StepError::Chain(ChainError::Link(error)));
+        }
+        let descriptor = match read(pool, &claim) {
             Ok(descriptor) => descriptor,
             Err(error) => {
                 self.pending = Some(Pending::Read(claim));

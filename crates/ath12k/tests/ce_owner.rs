@@ -1163,11 +1163,12 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
     let hardware = wmi_fixture::hardware(plan)?;
     let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
-    let cancelled = check(transport.prepare_init(&hardware, &idle))?;
+    let lookup = wmi_fixture::lookup(&hardware)?;
+    let cancelled = check(transport.prepare_init(&hardware, &idle, &lookup))?;
     check(transport.cancel(cancelled.into_reservation()))?;
     assert_eq!(transport.control_phase(), ControlPhase::Running);
     assert_eq!(transport.available(endpoint), 8);
-    let frame = check(transport.prepare_init(&hardware, &idle))?;
+    let frame = check(transport.prepare_init(&hardware, &idle, &lookup))?;
     let ticket = frame.ticket();
     let len = check(u16::try_from(frame.bytes().len()))?;
     let mut pending = [Some(ce_owner::HtcSend {
@@ -1218,7 +1219,7 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
     assert_eq!(ready.total_peers(), 137);
     assert_eq!(transport.available(endpoint), 8);
     assert_eq!(
-        transport.prepare_init(&hardware, &idle).err(),
+        transport.prepare_init(&hardware, &idle, &lookup).err(),
         Some(transport::Error::RadioAlreadyReady)
     );
     assert_eq!(
@@ -1238,19 +1239,31 @@ fn wmi_ready_before_publication_or_after_rejection_never_grants_radio() -> Resul
         let stale = wmi_fixture::hardware(wmi_fixture::plan(STALE.boot, endpoint)?)?;
         let mut stale_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
         let stale_idle = wmi_fixture::idle(&stale, &mut stale_slots)?;
+        let stale_lookup = wmi_fixture::lookup(&stale)?;
         assert_eq!(
-            transport.prepare_init(&stale, &stale_idle).err(),
+            transport
+                .prepare_init(&stale, &stale_idle, &stale_lookup)
+                .err(),
             Some(Error::WrongBoot)
         );
         let plan = wmi_fixture::plan(PIPE.boot, endpoint)?;
         let hardware = wmi_fixture::hardware(plan)?;
         let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
         let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
+        let lookup = wmi_fixture::lookup(&hardware)?;
         assert_eq!(
-            transport.prepare_init(&hardware, &stale_idle).err(),
+            transport
+                .prepare_init(&hardware, &stale_idle, &lookup)
+                .err(),
             Some(Error::WrongIdleList)
         );
-        let frame = check(transport.prepare_init(&hardware, &idle))?;
+        assert_eq!(
+            transport
+                .prepare_init(&hardware, &idle, &stale_lookup)
+                .err(),
+            Some(Error::WrongReoLookup)
+        );
+        let frame = check(transport.prepare_init(&hardware, &idle, &lookup))?;
         let reply = wmi_fixture::ready(endpoint, 7)?;
         if published {
             check(transport.published(frame.into_reservation()))?;
@@ -1271,7 +1284,7 @@ fn wmi_ready_before_publication_or_after_rejection_never_grants_radio() -> Resul
         assert_eq!(transport.radio_ready(), None);
         assert_eq!(transport.available(endpoint), if published { 6 } else { 8 });
         assert_eq!(
-            transport.prepare_init(&hardware, &idle).err(),
+            transport.prepare_init(&hardware, &idle, &lookup).err(),
             Some(Error::ControlState)
         );
     }
@@ -1285,10 +1298,11 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
     let hardware = wmi_fixture::hardware(plan)?;
     let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
-    let frame = check(transport.prepare_init(&hardware, &idle))?;
+    let lookup = wmi_fixture::lookup(&hardware)?;
+    let frame = check(transport.prepare_init(&hardware, &idle, &lookup))?;
     let stale = frame.ticket();
     check(transport.cancel(frame.into_reservation()))?;
-    let frame = check(transport.prepare_init(&hardware, &idle))?;
+    let frame = check(transport.prepare_init(&hardware, &idle, &lookup))?;
     let ticket = frame.ticket();
     check(transport.published(frame.into_reservation()))?;
     assert_eq!(
@@ -1307,7 +1321,8 @@ fn radio_initialized() -> Result<(Transport, Endpoint), String> {
     let hardware = wmi_fixture::hardware(plan)?;
     let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
-    let init = check(transport.prepare_init(&hardware, &idle))?;
+    let lookup = wmi_fixture::lookup(&hardware)?;
+    let init = check(transport.prepare_init(&hardware, &idle, &lookup))?;
     check(transport.published(init.into_reservation()))?;
     check(transport.receive(PIPE.boot, 2, &wmi_fixture::ready(wmi, 0)?))?;
     let endpoint = transport
@@ -2262,7 +2277,9 @@ fn full_idle_list_publishes_all_registered_descriptors_once() -> Result<(), Stri
         check(DmaRegion::new(0x7100_0000, 16383 * 128))?,
     ];
     let ring = check(DmaRegion::new(0x7200_0000, 32768 * 8))?;
-    let mut slots = vec![State::Vacant; 32767];
+    let mut slots = [const { None }; dp_idle::MAX_BANKS];
+    slots[0] = Some(vec![State::Vacant; 16384]);
+    slots[1] = Some(vec![State::Vacant; 16383]);
     let mut io = DpIo::default();
     let plan = check(dp_idle::Plan::new(&hardware, 2, ring, &banks))?;
     let params = plan.parameters();
@@ -2318,14 +2335,43 @@ fn full_idle_list_publishes_all_registered_descriptors_once() -> Result<(), Stri
             .count(),
         32767
     );
-    assert!(slots.iter().all(|slot| *slot == State::Device));
+    assert!(slots.iter().all(Option::is_none));
+    check_idle_retirement(&mut idle, &hardware)
+}
+
+fn check_idle_retirement(
+    idle: &mut wireless_ath12k::dp_idle::Initialized<Vec<wireless_ath12k::rx_link::State>>,
+    hardware: &wireless_ath12k::dp_hw::Initialized,
+) -> Result<(), String> {
+    use wireless_ath12k::{dp_idle, rx_link::State};
+    for bank in 0..2 {
+        assert!(
+            idle.pool_mut(bank)
+                .ok_or("pool")?
+                .states()
+                .iter()
+                .all(|slot| *slot == State::Device)
+        );
+    }
+    let wrong = check(quiescence::fenced(STALE.boot))?;
+    assert_eq!(
+        idle.retire(wrong.quiesced().ok_or("fence")?),
+        Err(dp_idle::Error::Link(
+            wireless_ath12k::rx_link::Error::WrongOrigin
+        ))
+    );
+    assert!(idle.matches(hardware));
+    let recovery = check(quiescence::fenced(PIPE.boot))?;
+    check(idle.retire(recovery.quiesced().ok_or("fence")?))?;
+    assert!(!idle.matches(hardware));
+    assert!(idle.pool_mut(0).is_none());
     Ok(())
 }
 
 #[test]
 fn idle_list_validates_storage_and_fails_closed_at_every_io_boundary() -> Result<(), String> {
     use wireless_ath12k::{
-        dp_idle::{self, Error, InitError},
+        dp_idle::{self, Error},
         rx_link::{self, State},
         srng_hw::{self, DmaRegion},
     };
@@ -2358,33 +2404,501 @@ fn idle_list_validates_storage_and_fails_closed_at_every_io_boundary() -> Result
         dp_idle::Plan::new(&hardware, 0, ring, &banks[..1]).err(),
         Some(Error::Capacity)
     );
-    let mut slots = [State::Vacant; 3];
     let plan = || dp_idle::Plan::new(&hardware, 0, ring, &banks);
+    let mut slots = idle_storage();
+    slots[0] = Some(vec![State::Vacant; 1]);
     assert_eq!(
-        check(plan())?.prepare(&mut slots[..2]).err(),
+        check(plan())?.prepare(&mut slots).err(),
         Some(Error::Link(rx_link::Error::InvalidStorage))
     );
-    slots[2] = State::Device;
+    slots = idle_storage();
+    slots[1] = Some(vec![State::Device]);
     assert_eq!(
         check(plan())?.prepare(&mut slots).err(),
         Some(Error::Link(rx_link::Error::OccupiedStorage))
     );
-    assert_eq!(slots, [State::Vacant, State::Vacant, State::Device]);
-    slots.fill(State::Vacant);
+    assert_eq!(slots[0].as_deref(), Some([State::Vacant; 2].as_slice()));
+    assert_eq!(slots[1].as_deref(), Some([State::Device].as_slice()));
+    exercise_idle_failures(plan)?;
+    Ok(())
+}
+
+fn idle_storage()
+-> [Option<Vec<wireless_ath12k::rx_link::State>>; wireless_ath12k::dp_idle::MAX_BANKS] {
+    use wireless_ath12k::rx_link::State;
+    let mut slots = [const { None }; wireless_ath12k::dp_idle::MAX_BANKS];
+    slots[0] = Some(vec![State::Vacant; 2]);
+    slots[1] = Some(vec![State::Vacant]);
+    slots
+}
+
+fn exercise_idle_failures(
+    plan: impl Fn() -> Result<wireless_ath12k::dp_idle::Plan, wireless_ath12k::dp_idle::Error>,
+) -> Result<(), String> {
+    use wireless_ath12k::{
+        dp_idle::{Error, InitError},
+        rx_link::State,
+    };
     let mut complete = DpIo::default();
-    let _initialized = check(check(check(plan())?.prepare(&mut slots))?.initialize(&mut complete))?;
+    let mut prepared = check(check(plan())?.prepare(&mut idle_storage()))?;
+    let _initialized = check(prepared.initialize(&mut complete))?;
+    assert!(prepared.pool(0).is_none());
+    assert!(matches!(
+        prepared.initialize(&mut complete),
+        Err(InitError::Invalid(Error::Attempted))
+    ));
+    let recovery = check(quiescence::fenced(PIPE.boot))?;
+    let proof = recovery.quiesced().ok_or("fence")?;
     for failure in 0..complete.trace.len() {
         let mut io = DpIo {
             trace: Vec::new(),
             fail_at: Some(failure),
         };
-        slots.fill(State::Vacant);
+        let mut slots = idle_storage();
+        let mut prepared = check(check(plan())?.prepare(&mut slots))?;
+        assert!(slots.iter().all(Option::is_none));
         assert!(matches!(
-            check(check(plan())?.prepare(&mut slots))?.initialize(&mut io),
+            prepared.initialize(&mut io),
             Err(InitError::Io("bus"))
         ));
         assert_eq!(io.trace, complete.trace[..failure]);
-        assert!(slots.iter().all(|slot| *slot == State::Device));
+        assert!(matches!(
+            prepared.initialize(&mut io),
+            Err(InitError::Invalid(Error::Attempted))
+        ));
+        for bank in 0..2 {
+            assert!(
+                prepared
+                    .pool(bank)
+                    .ok_or("pool")?
+                    .states()
+                    .iter()
+                    .all(|slot| *slot == State::Device)
+            );
+        }
+        check(prepared.retire(proof))?;
+        for bank in 0..2 {
+            assert!(
+                prepared
+                    .pool(bank)
+                    .ok_or("pool")?
+                    .states()
+                    .iter()
+                    .all(|slot| *slot == State::Vacant)
+            );
+        }
     }
+    Ok(())
+}
+
+fn exact_regions<const N: usize>(
+    bytes: [u32; N],
+    next: &mut u64,
+) -> Result<[wireless_ath12k::srng_hw::DmaRegion; N], String> {
+    use wireless_ath12k::srng_hw::DmaRegion;
+    let mut regions = [check(DmaRegion::new(*next, 4))?; N];
+    for (region, bytes) in regions.iter_mut().zip(bytes) {
+        *region = check(DmaRegion::new(*next, bytes))?;
+        *next += u64::from(bytes).next_multiple_of(4096);
+    }
+    Ok(regions)
+}
+
+#[test]
+fn profile_allocation_inventory_matches_every_hardware_plan() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip, dp_hw, dp_idle, dp_lmac, dp_resources, qmi_target::DeviceMemory,
+        srng_hw::DmaRegion, wmi_init::MemoryProfile,
+    };
+    let endpoint = Endpoint::new(1).ok_or("endpoint")?;
+    let cmem = check(dp_hw::Cmem::new(
+        PIPE.boot,
+        DeviceMemory {
+            start: 0x0010_0000,
+            size: 4096,
+        },
+    ))?;
+    assert_eq!(dp_resources::READ_POINTER_BYTES, 828);
+    assert_eq!(dp_resources::WRITE_POINTER_BYTES, 188);
+    for chip in [Chip::Ipq5332, Chip::Qcn6432] {
+        for profile in [
+            MemoryProfile::Default,
+            MemoryProfile::Low512,
+            MemoryProfile::Low256,
+        ] {
+            let init = wmi_fixture::profile_plan(PIPE.boot, endpoint, chip, profile)?;
+            let layout = check(dp_resources::Layout::new(profile))?;
+            assert_eq!(
+                layout.coherent_bytes(),
+                if profile == MemoryProfile::Default {
+                    10_536_444
+                } else {
+                    7_994_428
+                }
+            );
+            assert_eq!(layout.link_counts, [16384, 16383]);
+            assert_eq!(layout.idle, [262_144, 2_097_152, 2_097_024]);
+            let mut next = 0x3000_0000;
+            let umac = exact_regions(layout.umac, &mut next)?;
+            let lmac = exact_regions(layout.lmac, &mut next)?;
+            let [write_pointers] = exact_regions([layout.write_pointers], &mut next)?;
+            let [idle, first, second] = exact_regions(layout.idle, &mut next)?;
+            let lookup = exact_regions(layout.lookup, &mut next)?;
+            let memory = dp_hw::Memory {
+                rings: umac,
+                read_pointers: check(DmaRegion::new(
+                    0x1004_0000,
+                    dp_resources::READ_POINTER_BYTES,
+                ))?,
+                msi: wmi_fixture::dp_memory(chip)?.msi,
+            };
+            let mut io = DpIo::default();
+            let hardware =
+                check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
+            for (ring, region) in hardware.rings().iter().zip(umac) {
+                assert_eq!(ring.ring, region);
+                assert_eq!(ring.geometry.words() * 4, region.bytes());
+            }
+            let lmac = check(dp_lmac::Plan::new(
+                &hardware,
+                dp_lmac::Memory {
+                    rings: lmac,
+                    write_pointers,
+                },
+            ))?;
+            for (ring, bytes) in lmac.rings().iter().zip(layout.lmac) {
+                assert_eq!(ring.memory.bytes(), bytes);
+            }
+            let idle = check(dp_idle::Plan::new(&hardware, 0, idle, &[first, second]))?;
+            assert_eq!(idle.parameters().geometry.capacity(), 32767);
+            assert_eq!(idle.parameters().ring.bytes(), layout.idle[0]);
+            check(wireless_ath12k::reo_lookup::Owner::new(
+                &hardware,
+                lookup,
+                vec![None; wireless_ath12k::reo_lookup::SLOTS],
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LookupWrite {
+    Read(u32),
+    Register(u32, u32),
+    Zero(wireless_ath12k::srng_hw::DmaRegion),
+    Entry(wireless_ath12k::srng_hw::DmaRegion, [u32; 2]),
+    Barrier,
+}
+
+#[derive(Default)]
+struct LookupIo {
+    control: u32,
+    trace: Vec<LookupWrite>,
+    fail_at: Option<usize>,
+}
+
+impl LookupIo {
+    fn record(&mut self, op: LookupWrite) -> Result<(), &'static str> {
+        if self.fail_at == Some(self.trace.len()) {
+            return Err("bus");
+        }
+        self.trace.push(op);
+        Ok(())
+    }
+}
+
+impl wireless_ath12k::srng_hw::Io for LookupIo {
+    type Error = &'static str;
+    fn write32(
+        &mut self,
+        reg: wireless_ath12k::srng_hw::Register,
+        value: u32,
+    ) -> Result<(), Self::Error> {
+        self.record(LookupWrite::Register(reg.offset, value))?;
+        if reg.offset == 0x00a3_807c {
+            self.control = value;
+        }
+        Ok(())
+    }
+    fn read32(&mut self, reg: wireless_ath12k::srng_hw::Register) -> Result<u32, Self::Error> {
+        self.record(LookupWrite::Read(reg.offset))?;
+        Ok(self.control)
+    }
+    fn zero_dma(&mut self, region: wireless_ath12k::srng_hw::DmaRegion) -> Result<(), Self::Error> {
+        self.record(LookupWrite::Zero(region))
+    }
+    fn publish_dma(&mut self) -> Result<(), Self::Error> {
+        self.record(LookupWrite::Barrier)
+    }
+}
+
+impl wireless_ath12k::reo_lookup::Io for LookupIo {
+    fn write_entry(
+        &mut self,
+        region: wireless_ath12k::srng_hw::DmaRegion,
+        words: [u32; 2],
+    ) -> Result<(), Self::Error> {
+        self.record(LookupWrite::Entry(region, words))
+    }
+}
+
+type LookupOwner =
+    wireless_ath12k::reo_lookup::Owner<Vec<Option<wireless_ath12k::reo_lookup::Entry>>>;
+
+fn lookup_regions() -> Result<[wireless_ath12k::srng_hw::DmaRegion; 2], String> {
+    use wireless_ath12k::{reo_lookup::TABLE_BYTES, srng_hw::DmaRegion};
+    Ok([
+        check(DmaRegion::new(0x7200_0000, TABLE_BYTES))?,
+        check(DmaRegion::new(0x12_7300_0000, TABLE_BYTES))?,
+    ])
+}
+
+fn lookup_hardware() -> Result<wireless_ath12k::dp_hw::Initialized, String> {
+    wmi_fixture::hardware(wmi_fixture::plan(
+        PIPE.boot,
+        Endpoint::new(1).ok_or("endpoint")?,
+    )?)
+}
+
+fn new_lookup(hardware: &wireless_ath12k::dp_hw::Initialized) -> Result<LookupOwner, String> {
+    use wireless_ath12k::reo_lookup::{Owner, SLOTS};
+    check(Owner::new(hardware, lookup_regions()?, vec![None; SLOTS]))
+}
+
+#[test]
+fn reo_lookup_bounds_registers_to_allocated_rows_and_faults_on_each_init_operation()
+-> Result<(), String> {
+    use wireless_ath12k::reo_lookup::{Error, Failure, PEERS, Phase, TABLE_BYTES};
+    let hardware = lookup_hardware()?;
+    let [link, mld] = lookup_regions()?;
+    assert_eq!(TABLE_BYTES, 278_528);
+    let mut lookup = new_lookup(&hardware)?;
+    let mut io = LookupIo {
+        control: 0x8000_00c0,
+        ..LookupIo::default()
+    };
+    assert!(!lookup.matches(&hardware));
+    check(lookup.initialize(&mut io))?;
+    assert!(lookup.matches(&hardware));
+    assert_eq!(
+        io.trace,
+        [
+            LookupWrite::Read(0x00a3_807c),
+            LookupWrite::Register(0x00a3_807c, 0x8000_0000),
+            LookupWrite::Zero(link),
+            LookupWrite::Zero(mld),
+            LookupWrite::Barrier,
+            LookupWrite::Register(0x00a3_8074, 0x0072_0000),
+            LookupWrite::Register(0x00a3_8078, 0x1273_0000),
+            LookupWrite::Register(0x00a3_8088, u32::from(PEERS - 1)),
+            LookupWrite::Register(0x00a3_807c, 0x8000_00c0),
+            LookupWrite::Register(0x00a3_807c, 0x8000_0080)
+        ]
+    );
+    for index in 0..io.trace.len() {
+        let mut lookup = new_lookup(&hardware)?;
+        let mut failed = LookupIo {
+            control: 0x8000_00c0,
+            fail_at: Some(index),
+            ..LookupIo::default()
+        };
+        assert_eq!(lookup.initialize(&mut failed), Err(Failure::Io("bus")));
+        assert_eq!(lookup.phase(), Phase::Faulted);
+        assert!(!lookup.matches(&hardware));
+        assert_eq!(failed.trace, io.trace[..index]);
+        assert_eq!(
+            lookup.initialize(&mut failed),
+            Err(Failure::State(Error::State))
+        );
+    }
+    let wrong = check(quiescence::fenced(STALE.boot))?;
+    assert_eq!(
+        lookup.retire(wrong.quiesced().ok_or("fence")?),
+        Err(Error::Boot)
+    );
+    let retired = check(quiescence::fenced(PIPE.boot))?;
+    check(lookup.retire(retired.quiesced().ok_or("fence")?))?;
+    assert_eq!(lookup.phase(), Phase::Retired);
+    Ok(())
+}
+
+fn lookup_queue(
+    boot: BootIdentity,
+    serial: NonZeroU64,
+    peer: wireless_ath12k::reo::Peer,
+    tid: wireless_ath12k::reo::Tid,
+) -> Result<wireless_ath12k::reo::Queue<()>, String> {
+    use wireless_ath12k::reo::{Allocation, AllocationId, Queue};
+    Ok(Queue::new(
+        check(Allocation::new(
+            AllocationId { boot, serial },
+            0x12_3456_7800,
+            128,
+            peer,
+            tid,
+        ))?,
+        (),
+    ))
+}
+
+#[test]
+fn reo_lookup_namespaces_bounds_and_stale_allocation_retirement() -> Result<(), String> {
+    use wireless_ath12k::{
+        reo::{Peer, Reference, Tid},
+        reo_lookup::{Error, Failure, PEERS, TABLE_BYTES},
+    };
+    let hardware = lookup_hardware()?;
+    let mut lookup = new_lookup(&hardware)?;
+    let mut io = LookupIo::default();
+    check(lookup.initialize(&mut io))?;
+    let tid = Tid::NON_QOS;
+    let [link, mld] = lookup_regions()?;
+    let serial = NonZeroU64::MIN;
+    let mut old = lookup_queue(PIPE.boot, serial, Peer::Link(PEERS - 1), tid)?;
+    let other = lookup_queue(
+        PIPE.boot,
+        serial.saturating_add(1),
+        Peer::Mld(PEERS - 1),
+        tid,
+    )?;
+    for (queue, table) in [(&old, link), (&other, mld)] {
+        io.trace.clear();
+        check(lookup.install(queue, &mut io))?;
+        assert_eq!(
+            io.trace,
+            [
+                LookupWrite::Entry(
+                    check(table.slice(TABLE_BYTES - 8, 8))?,
+                    [0x3456_7800, 0x0010_0012]
+                ),
+                LookupWrite::Barrier,
+                LookupWrite::Read(0x00a3_807c),
+                LookupWrite::Register(0x00a3_807c, 0xc0),
+                LookupWrite::Register(0x00a3_807c, 0x80)
+            ]
+        );
+        assert_eq!(
+            check(lookup.reference(queue.allocation().peer(), tid))?,
+            Some(Reference::from_allocation(queue.allocation()))
+        );
+    }
+    let replacement = lookup_queue(
+        PIPE.boot,
+        serial.saturating_add(2),
+        old.allocation().peer(),
+        tid,
+    )?;
+    assert_eq!(
+        lookup.install(&replacement, &mut io),
+        Err(Failure::State(Error::Occupied))
+    );
+    check(old.detach(0, |allocation| {
+        lookup.unlink(allocation, &mut io).map(|_| ())
+    }))?;
+    check(lookup.install(&replacement, &mut io))?;
+    io.trace.clear();
+    assert!(!check(lookup.unlink(old.allocation(), &mut io))?);
+    assert_eq!(io.trace, [] as [LookupWrite; 0]);
+    assert_eq!(
+        check(lookup.reference(replacement.allocation().peer(), tid))?,
+        Some(Reference::from_allocation(replacement.allocation()))
+    );
+    let invalid = lookup_queue(PIPE.boot, serial, Peer::Link(PEERS), tid)?;
+    assert_eq!(
+        lookup.install(&invalid, &mut io),
+        Err(Failure::State(Error::Peer))
+    );
+    let wrong = lookup_queue(STALE.boot, serial, Peer::Link(0), tid)?;
+    assert_eq!(
+        lookup.install(&wrong, &mut io),
+        Err(Failure::State(Error::Boot))
+    );
+    Ok(())
+}
+
+#[test]
+fn reo_lookup_partial_updates_fault_admission_and_preserve_queue_retirement() -> Result<(), String>
+{
+    use wireless_ath12k::{
+        reo::{Peer, QueueStageError, State, Tid},
+        reo_lookup::{Error, Failure, Phase},
+    };
+    let hardware = lookup_hardware()?;
+    for unlink in [false, true] {
+        for fault in 0..5 {
+            let mut lookup = new_lookup(&hardware)?;
+            let mut io = LookupIo::default();
+            check(lookup.initialize(&mut io))?;
+            let mut queue = lookup_queue(PIPE.boot, NonZeroU64::MIN, Peer::Link(0), Tid::NON_QOS)?;
+            if unlink {
+                check(lookup.install(&queue, &mut io))?;
+            }
+            io.trace.clear();
+            io.fail_at = Some(fault);
+            if unlink {
+                assert!(matches!(
+                    queue.detach(0, |allocation| lookup
+                        .unlink(allocation, &mut io)
+                        .map(|_| ())),
+                    Err(QueueStageError::Submit(Failure::Io("bus")))
+                ));
+            } else {
+                assert_eq!(lookup.install(&queue, &mut io), Err(Failure::Io("bus")));
+            }
+            assert_eq!(queue.state(), State::Live);
+            assert_eq!(lookup.phase(), Phase::Faulted);
+            assert_eq!(
+                lookup.reference(Peer::Link(0), Tid::NON_QOS),
+                Err(Error::State)
+            );
+            assert_eq!(
+                lookup.unlink(queue.allocation(), &mut io),
+                Err(Failure::State(Error::State))
+            );
+            assert_eq!(io.trace.len(), fault);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reo_lookup_rejects_bad_extents_and_unexpected_hardware_disable() -> Result<(), String> {
+    use wireless_ath12k::{
+        reo::{Peer, Tid},
+        reo_lookup::{Error, Failure, Owner, Phase, SLOTS, TABLE_BYTES},
+        srng_hw::DmaRegion,
+    };
+    let hardware = lookup_hardware()?;
+    let [link, mld] = lookup_regions()?;
+    for wrong in [
+        check(DmaRegion::new(link.address() + 4, TABLE_BYTES))?,
+        check(DmaRegion::new(link.address(), TABLE_BYTES - 8))?,
+        check(DmaRegion::new(0, TABLE_BYTES))?,
+    ] {
+        assert_eq!(
+            Owner::new(&hardware, [wrong, mld], vec![None; SLOTS]).err(),
+            Some(Error::Extent)
+        );
+    }
+    assert_eq!(
+        Owner::new(&hardware, [link, link], vec![None; SLOTS]).err(),
+        Some(Error::Overlap)
+    );
+    assert_eq!(
+        Owner::new(&hardware, [link, mld], vec![None; SLOTS - 1]).err(),
+        Some(Error::Extent)
+    );
+    let mut lookup = new_lookup(&hardware)?;
+    let mut io = LookupIo::default();
+    check(lookup.initialize(&mut io))?;
+    io.control = 0;
+    let queue = lookup_queue(PIPE.boot, NonZeroU64::MIN, Peer::Link(0), Tid::NON_QOS)?;
+    assert_eq!(
+        lookup.install(&queue, &mut io),
+        Err(Failure::State(Error::State))
+    );
+    assert_eq!(lookup.phase(), Phase::Faulted);
+    assert!(!lookup.matches(&hardware));
     Ok(())
 }

@@ -160,7 +160,8 @@ impl wireless_ath12k::srng_hw::Io for Hardware {
 pub fn idle<'a>(
     hardware: &wireless_ath12k::dp_hw::Initialized,
     slots: &'a mut [wireless_ath12k::rx_link::State; 2],
-) -> Result<wireless_ath12k::dp_idle::Initialized<'a>, String> {
+) -> Result<wireless_ath12k::dp_idle::Initialized<&'a mut [wireless_ath12k::rx_link::State]>, String>
+{
     use wireless_ath12k::{dp_idle, srng_hw::DmaRegion};
     let regions = [check(DmaRegion::new(0x7000_0000, 256))?];
     let plan = check(dp_idle::Plan::new(
@@ -169,7 +170,9 @@ pub fn idle<'a>(
         check(DmaRegion::new(0x7100_0000, 24))?,
         &regions,
     ))?;
-    check(check(plan.prepare(slots))?.initialize(&mut Hardware))
+    let mut storage = [const { None }; dp_idle::MAX_BANKS];
+    storage[0] = Some(slots.as_mut_slice());
+    check(check(plan.prepare(&mut storage))?.initialize(&mut Hardware))
 }
 
 impl wireless_ath12k::dp_idle::Io for Hardware {
@@ -177,6 +180,36 @@ impl wireless_ath12k::dp_idle::Io for Hardware {
         &mut self,
         _: wireless_ath12k::srng_hw::DmaRegion,
         _: [u8; 8],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+pub fn lookup(
+    hardware: &wireless_ath12k::dp_hw::Initialized,
+) -> Result<
+    wireless_ath12k::reo_lookup::Owner<Vec<Option<wireless_ath12k::reo_lookup::Entry>>>,
+    String,
+> {
+    use wireless_ath12k::{reo_lookup, srng_hw::DmaRegion};
+    let regions = [
+        check(DmaRegion::new(0x7200_0000, reo_lookup::TABLE_BYTES))?,
+        check(DmaRegion::new(0x7300_0000, reo_lookup::TABLE_BYTES))?,
+    ];
+    let mut owner = check(reo_lookup::Owner::new(
+        hardware,
+        regions,
+        vec![None; reo_lookup::SLOTS],
+    ))?;
+    check(owner.initialize(&mut Hardware))?;
+    Ok(owner)
+}
+
+impl wireless_ath12k::reo_lookup::Io for Hardware {
+    fn write_entry(
+        &mut self,
+        _: wireless_ath12k::srng_hw::DmaRegion,
+        _: [u32; 2],
     ) -> Result<(), Self::Error> {
         Ok(())
     }

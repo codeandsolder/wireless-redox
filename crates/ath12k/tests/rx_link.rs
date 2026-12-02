@@ -187,9 +187,9 @@ fn partner_bank_claim_and_partial_return_preserve_unposted_owners() -> Result<()
     let group = check(Group::new(&devices, links))?;
     let bank = check(Bank::new(2, 0x0020_0000, nz16(4)?))?;
     let mut states = [State::Vacant; 4];
-    let mut pool = check(Pool::new(b, bank, 2, &mut states))?;
+    let mut pool = check(Pool::new(b, bank, 2, &mut states[..]))?;
     let mut other_states = [State::Vacant; 4];
-    let mut other = check(Pool::new(a, bank, 1, &mut other_states))?;
+    let mut other = check(Pool::new(a, bank, 1, &mut other_states[..]))?;
     let addresses = [
         check(bank.address(0, 2))?,
         check(bank.address(1, 2))?,
@@ -268,10 +268,66 @@ fn partner_bank_claim_and_partial_return_preserve_unposted_owners() -> Result<()
     Ok(())
 }
 
-fn link_descriptor(
+#[derive(Clone, Debug)]
+struct BankWords {
+    words: Rc<RefCell<Vec<u32>>>,
+    fail: Rc<Cell<Option<u32>>>,
+}
+
+impl BankWords {
+    fn new(count: usize) -> Self {
+        Self {
+            words: Rc::new(RefCell::new(vec![0; count])),
+            fail: Rc::new(Cell::new(None)),
+        }
+    }
+
+    fn set_descriptor(&self, index: usize, bytes: &[u8; 128]) {
+        let start = index * 32;
+        for (word, bytes) in self.words.borrow_mut()[start..start + 32]
+            .iter_mut()
+            .zip(bytes.as_chunks::<4>().0)
+        {
+            *word = u32::from_le_bytes(*bytes);
+        }
+    }
+}
+
+impl wireless_ath12k::ring_io::Words for BankWords {
+    type Error = u32;
+
+    fn words(&self) -> u32 {
+        u32::try_from(self.words.borrow().len()).unwrap_or_default()
+    }
+
+    fn read_word(&mut self, index: u32) -> Result<u32, Self::Error> {
+        if self.fail.get() == Some(index) {
+            return Err(index);
+        }
+        self.words
+            .borrow()
+            .get(usize::try_from(index).map_err(|_| index)?)
+            .copied()
+            .ok_or(index)
+    }
+
+    fn write_word(&mut self, index: u32, value: u32) -> Result<(), Self::Error> {
+        if self.fail.get() == Some(index) {
+            return Err(index);
+        }
+        *self
+            .words
+            .borrow_mut()
+            .get_mut(usize::try_from(index).map_err(|_| index)?)
+            .ok_or(index)? = value;
+        Ok(())
+    }
+}
+
+fn link_bytes(
     next: Option<BufferAddress>,
     packets: &[BufferAddress],
-) -> Result<Descriptor, String> {
+) -> Result<[u8; rx_link::BYTES], String> {
     let mut bytes = [0; rx_link::BYTES];
     if let Some(address) = next {
         bytes[4..12].copy_from_slice(&check(address.encode())?);
@@ -281,7 +337,14 @@ fn link_descriptor(
         entry[8..12].copy_from_slice(&3u32.to_le_bytes());
         entry[12..16].copy_from_slice(&(5u32 << 27).to_le_bytes());
     }
-    check(Descriptor::parse(&bytes))
+    Ok(bytes)
+}
+
+fn link_descriptor(
+    next: Option<BufferAddress>,
+    packets: &[BufferAddress],
+) -> Result<Descriptor, String> {
+    check(Descriptor::parse(&link_bytes(next, packets)?))
 }
 
 #[test]
@@ -386,6 +449,67 @@ struct ChainFixture {
     second: BufferAddress,
 }
 
+fn exercise_bank_reads(
+    chain: &mut rx_link::Chain<'_>,
+    pool_a: &mut Pool<&mut [State]>,
+    pool_b: &mut Pool<&mut [State]>,
+    fixture: &ChainFixture,
+    bad: BufferAddress,
+) -> Result<(), String> {
+    use wireless_ath12k::{
+        rx_link::{BankMemory, ChainError, MemoryError, StepError},
+        srng_hw::DmaRegion,
+    };
+    let root = fixture.root;
+    let tail = fixture.tail;
+    let a = BankWords::new(64);
+    let b = BankWords::new(64);
+    a.set_descriptor(0, &link_bytes(Some(tail), &[fixture.first])?);
+    b.set_descriptor(0, &link_bytes(None, &[bad])?);
+    let mut memory_a = check(BankMemory::new(
+        pool_a,
+        fixture.producer,
+        check(DmaRegion::new(root.address, 256))?,
+        a.clone(),
+    ))?;
+    let mut memory_b = check(BankMemory::new(
+        pool_b,
+        fixture.producer,
+        check(DmaRegion::new(tail.address, 256))?,
+        b,
+    ))?;
+    assert_eq!(chain.pending_address(), Ok(root));
+    for word in 0..32 {
+        a.fail.set(Some(word));
+        assert!(
+            matches!(chain.advance(pool_a, |pool, claim| memory_a.snapshot(pool,claim)), Err(StepError::Read(MemoryError::Access(index))) if index == word)
+        );
+        assert_eq!(chain.pending_address(), Ok(root));
+    }
+    assert!(matches!(
+        chain.advance(pool_b, |pool, claim| memory_b.snapshot(pool, claim)),
+        Err(StepError::Chain(ChainError::Link(
+            rx_link::Error::InvalidBank
+        )))
+    ));
+    assert_eq!(chain.pending_address(), Ok(root));
+    a.fail.set(None);
+    assert!(!check(
+        chain.advance(pool_a, |pool, claim| memory_a.snapshot(pool, claim))
+    )?);
+    assert!(matches!(
+        chain.advance(pool_a, |pool, claim| memory_a.snapshot(pool, claim)),
+        Err(StepError::Chain(ChainError::Link(
+            rx_link::Error::InvalidBank
+        )))
+    ));
+    assert_eq!(chain.pending_address(), Ok(tail));
+    assert!(check(
+        chain.advance(pool_b, |pool, claim| memory_b.snapshot(pool, claim))
+    )?);
+    Ok(())
+}
+
 fn verify_chain_case(
     fixture: &ChainFixture,
     group: &Group<'_>,
@@ -394,7 +518,7 @@ fn verify_chain_case(
     expected: Option<rx_link::ChainError>,
 ) -> Result<(), String> {
     use wireless_ath12k::{
-        rx_link::{Chain, ChainError, Disposition, StepError},
+        rx_link::{Chain, ChainError, Disposition},
         rx_route::Event as RxEvent,
     };
     let ChainFixture {
@@ -408,31 +532,11 @@ fn verify_chain_case(
     } = *fixture;
     let mut state_a = [State::Vacant; 2];
     let mut state_b = [State::Vacant; 2];
-    let mut pool_a = check(Pool::new(producer, bank_a, 1, &mut state_a))?;
-    let mut pool_b = check(Pool::new(producer, bank_b, 1, &mut state_b))?;
+    let mut pool_a = check(Pool::new(producer, bank_a, 1, &mut state_a[..]))?;
+    let mut pool_b = check(Pool::new(producer, bank_b, 1, &mut state_b[..]))?;
     let mut held = [None, None];
     let mut chain = check(Chain::new(&mut held, arrival(group, producer, root, 5)?))?;
-    assert_eq!(chain.pending_address(), Ok(root));
-    assert!(matches!(
-        chain.advance(&mut pool_a, |_| Err::<Descriptor, _>("read fault")),
-        Err(StepError::Read("read fault"))
-    ));
-    assert_eq!(chain.pending_address(), Ok(root));
-    assert!(!check(chain.advance(&mut pool_a, |claim| {
-        assert_eq!(claim.address(), root);
-        link_descriptor(Some(tail), &[first])
-    }))?);
-    assert!(matches!(
-        chain.advance(&mut pool_a, |_| link_descriptor(None, &[])),
-        Err(StepError::Chain(ChainError::Link(
-            rx_link::Error::InvalidBank
-        )))
-    ));
-    assert_eq!(chain.pending_address(), Ok(tail));
-    assert!(check(chain.advance(&mut pool_b, |claim| {
-        assert_eq!(claim.address(), tail);
-        link_descriptor(None, &[bad])
-    }))?);
+    exercise_bank_reads(&mut chain, &mut pool_a, &mut pool_b, fixture, bad)?;
     assert_eq!(chain.packet_count(), Ok(2));
     assert_eq!(chain.disposition(), Ok(Disposition::Drop));
     let mut cookies = [0; 2];
@@ -490,16 +594,16 @@ fn chain_cycle_and_capacity_never_release_acquired_links() -> Result<(), String>
     let root = check(bank.address(0, 1))?;
     for capacity in [1, 2] {
         let mut states = [State::Vacant; 2];
-        let mut pool = check(Pool::new(producer, bank, 1, &mut states))?;
+        let mut pool = check(Pool::new(producer, bank, 1, &mut states[..]))?;
         let mut held = [None, None];
         let mut chain = check(Chain::new(
             &mut held[..capacity],
             arrival(&group, producer, root, 5)?,
         ))?;
         assert!(!check(
-            chain.advance(&mut pool, |_| link_descriptor(Some(root), &[]))
+            chain.advance(&mut pool, |_, _| link_descriptor(Some(root), &[]))
         )?);
-        let result = chain.advance(&mut pool, |_| link_descriptor(None, &[]));
+        let result = chain.advance(&mut pool, |_, _| link_descriptor(None, &[]));
         if capacity == 1 {
             assert!(matches!(
                 result,
@@ -728,7 +832,7 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
         check(bank.address(2, 1))?,
     ];
     let mut states = [State::Vacant; 3];
-    let mut link_pool = check(Pool::new(producer, bank, 1, &mut states))?;
+    let mut link_pool = check(Pool::new(producer, bank, 1, &mut states[..]))?;
     let mut packet_slots = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
     let mut packet_pool = check(PacketPool::new(
         producer,
@@ -905,7 +1009,7 @@ struct Fixture<'a, 'l, 'p> {
     producer: BootIdentity,
     group: &'a Group<'a>,
     roots: [BufferAddress; 3],
-    link_pool: &'a mut Pool<'l>,
+    link_pool: &'a mut Pool<&'l mut [State]>,
     packet_pool: &'a mut PacketPool<'p, TestOwner>,
 }
 
@@ -970,7 +1074,7 @@ impl Fixture<'_, '_, '_> {
                     },
                 )?,
             ))?;
-            assert!(check(chain.advance(self.link_pool, |_| {
+            assert!(check(chain.advance(self.link_pool, |_, _| {
                 let mut bytes = [0; rx_link::BYTES];
                 bytes[32..40].copy_from_slice(&check(address.encode())?);
                 bytes[40..44].copy_from_slice(&3u32.to_le_bytes());
@@ -1006,7 +1110,7 @@ impl Fixture<'_, '_, '_> {
                 live,
                 &mut publication.ring,
                 &mut publication.request,
-                |_, _, _| Ok::<(), ()>(())
+                |_, _, _, _, _| Ok::<(), ()>(())
             ),
             Err(wireless_ath12k::rx_owner::Error::Reinjection(
                 rx_reinject::Error::WrongQueue
@@ -1021,7 +1125,7 @@ impl Fixture<'_, '_, '_> {
                     live,
                     &mut publication.ring,
                     &mut publication.request,
-                    |_, _, _| Err::<(), _>("must not write")
+                    |_, _, _, _, _| Err::<(), _>("must not write")
                 ),
                 Err(wireless_ath12k::rx_owner::Error::Reinjection(
                     rx_reinject::Error::Replay(Error::Peer(_))
@@ -1046,7 +1150,7 @@ impl Fixture<'_, '_, '_> {
             live,
             &mut publication.ring,
             &mut publication.request,
-            |_, _, _| Err::<(), _>("must not write"),
+            |_, _, _, _, _| Err::<(), _>("must not write"),
         ))?;
         assert_eq!(report.posted, 0);
         assert_eq!(report.stop, Some(Stop::RingFull));
@@ -1058,7 +1162,7 @@ impl Fixture<'_, '_, '_> {
             live,
             &mut publication.ring,
             &mut publication.request,
-            |_, _, _| Err::<(), _>("write failed"),
+            |_, _, _, _, _| Err::<(), _>("write failed"),
         ))?;
         assert_eq!(report.stop, Some(Stop::Write("write failed")));
         assert_eq!(self.packet_pool.free(), 512);
@@ -1095,7 +1199,7 @@ impl Fixture<'_, '_, '_> {
                 live,
                 &mut publication.ring,
                 &mut publication.request,
-                |_, _, _| Err::<(), _>("must not write")
+                |_, _, _, _, _| Err::<(), _>("must not write")
             ),
             Err(wireless_ath12k::rx_owner::Error::Reinjection(
                 rx_reinject::Error::Replay(Error::Key(_))
@@ -1121,6 +1225,36 @@ impl Fixture<'_, '_, '_> {
         live: &TestLive<'_, '_>,
         publication: &mut Publication,
     ) -> Result<Wire, String> {
+        let words = BankWords::new(96);
+        words.words.borrow_mut().fill(0x1234_5678);
+        let mut memory = check(rx_link::BankMemory::new(
+            self.link_pool,
+            self.producer,
+            check(wireless_ath12k::srng_hw::DmaRegion::new(
+                self.roots[0].address,
+                384,
+            ))?,
+            words.clone(),
+        ))?;
+        for index in 8..32 {
+            words.fail.set(Some(index));
+            let report = check(self.packet_pool.reinject(
+                self.link_pool,
+                &publication.queue,
+                live,
+                &mut publication.ring,
+                &mut publication.request,
+                |pool, link, _, _, wire| memory.replace_entries(pool, link, &wire.entries),
+            ))?;
+            assert_eq!(report.posted, 0);
+            assert_eq!(
+                report.stop,
+                Some(Stop::Write(rx_link::MemoryError::Access(index)))
+            );
+            assert!(publication.request.is_some());
+            assert_eq!(self.packet_pool.free(), 512);
+        }
+        words.fail.set(None);
         let mut captured: Option<Wire> = None;
         let report = check(self.packet_pool.reinject(
             self.link_pool,
@@ -1128,10 +1262,11 @@ impl Fixture<'_, '_, '_> {
             live,
             &mut publication.ring,
             &mut publication.request,
-            |_, slot, wire| {
+            |pool, link, _, slot, wire| {
                 assert_eq!(slot.index(), 1);
+                memory.replace_entries(pool, link, &wire.entries)?;
                 captured = Some(wire.clone());
-                Ok::<(), ()>(())
+                Ok::<(), rx_link::MemoryError<u32>>(())
             },
         ))?;
         assert_eq!(report.posted, 1);
@@ -1150,6 +1285,12 @@ impl Fixture<'_, '_, '_> {
         );
         assert_eq!(&wire.entries[12..16], &((5u32 << 27) | 3).to_le_bytes());
         assert!(wire.entries[16..].iter().all(|byte| *byte == 0));
+        let words = words.words.borrow();
+        assert_eq!(&words[..8], &[0x1234_5678; 8]);
+        assert_eq!(&words[32..], &[0x1234_5678; 64]);
+        for (word, bytes) in words[8..32].iter().zip(wire.entries.as_chunks::<4>().0) {
+            assert_eq!(*word, u32::from_le_bytes(*bytes));
+        }
 
         Ok(wire)
     }

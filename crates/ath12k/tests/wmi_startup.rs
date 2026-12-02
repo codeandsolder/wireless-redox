@@ -298,7 +298,6 @@ fn exact_fixed_minima_match_reference_layouts() -> Result<(), String> {
 #[test]
 fn init_resources_and_band_mapping_match_the_wave7_profiles() -> Result<(), String> {
     use wireless_ath12k::{
-        ce_hw::Chip,
         rx_wire::MetadataVersion,
         wmi_init::{Decap, Init, MemoryProfile, Radio, Resources},
     };
@@ -326,7 +325,6 @@ fn init_resources_and_band_mapping_match_the_wave7_profiles() -> Result<(), Stri
     );
     check(services.service_available(check(Message::parse(&avail))?))?;
     let resources = check(Resources::new(
-        Chip::Qcn6432,
         MemoryProfile::Low256,
         Decap::NativeWifi,
         &base,
@@ -370,35 +368,20 @@ fn init_resources_and_band_mapping_match_the_wave7_profiles() -> Result<(), Stri
 
 #[test]
 fn init_does_not_invent_memory_or_chain_configuration() -> Result<(), String> {
-    use wireless_ath12k::{
-        ce_hw::Chip,
-        wmi_init::{Decap, Error, MemoryProfile, Resources},
-    };
+    use wireless_ath12k::wmi_init::{Decap, Error, MemoryProfile, Resources};
 
     let base = base()?;
     let mut services = Services::default();
     let mut base = check(Base::parse(check(Message::parse(&base))?, &mut services))?;
     assert_eq!(
-        Resources::new(
-            Chip::Ipq5332,
-            MemoryProfile::Default,
-            Decap::Raw,
-            &base,
-            &services
-        ),
+        Resources::new(MemoryProfile::Default, Decap::Raw, &base, &services),
         Err(Error::HostMemoryRequired(118))
     );
     base.num_mem_reqs = 0;
     for chains in [0, 9, u32::MAX] {
         base.num_rf_chains = chains;
         assert_eq!(
-            Resources::new(
-                Chip::Ipq5332,
-                MemoryProfile::Default,
-                Decap::Raw,
-                &base,
-                &services
-            ),
+            Resources::new(MemoryProfile::Default, Decap::Raw, &base, &services),
             Err(Error::InvalidChains)
         );
     }
@@ -408,7 +391,6 @@ fn init_does_not_invent_memory_or_chain_configuration() -> Result<(), String> {
     );
     base.num_rf_chains = 2;
     let resources = check(Resources::new(
-        Chip::Ipq5332,
         MemoryProfile::Default,
         Decap::Raw,
         &base,

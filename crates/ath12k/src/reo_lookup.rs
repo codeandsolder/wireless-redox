@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Allocation-bound REO queue lookup for the two Wave 7 peer namespaces.
+//!
+//! Both IPQ5332 (downstream patch 730) and QCN6432 support these registers.
+//! The device lifecycle serializes updates with peer/queue admission and
+//! retirement. An uncertain coherent or register update closes this owner;
+//! only group quiescence permits retirement of its backing allocations.
+
+use core::num::NonZeroU64;
+
+use crate::{
+    dp_hw,
+    platform_lifecycle::Quiesced,
+    reo::{Allocation, AllocationId, Peer, Queue, Reference, State, Tid},
+    srng_hw::{self, DmaRegion, Register, Space},
+    wmi_init,
+};
+
+pub const PEERS: u16 = 2048;
+pub const TIDS: u32 = 17;
+pub const TABLE_BYTES: u32 = PEERS as u32 * TIDS * 8;
+pub const TABLES: usize = 2;
+pub const SLOTS: usize = PEERS as usize * TIDS as usize * TABLES;
+const BASE: u32 = 0x00a3_8000;
+const LINK_BASE: Register = reg(0x74);
+const MLD_BASE: Register = reg(0x78);
+const CONTROL: Register = reg(0x7c);
+const MAX_PEER: Register = reg(0x88);
+const CLEAR: u32 = 1 << 6;
+const ENABLE: u32 = 1 << 7;
+
+const fn reg(offset: u32) -> Register {
+    Register {
+        space: Space::Device,
+        offset: BASE + offset,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Extent,
+    Overlap,
+    Peer,
+    Boot,
+    Occupied,
+    QueueState,
+    State,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Failure<E> {
+    State(Error),
+    Io(E),
+}
+
+/// The host's compact per-slot ownership identity. The boot is implicit in
+/// the enclosing owner. Neither a peer ID nor a recycled DMA address alone
+/// identifies the allocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Entry {
+    serial: NonZeroU64,
+    address: u64,
+}
+
+impl Entry {
+    const fn new(allocation: Allocation) -> Self {
+        Self {
+            serial: allocation.id().serial,
+            address: allocation.address(),
+        }
+    }
+}
+
+pub trait Io: srng_hw::Io {
+    /// Write the two little-endian words of the queue reference. The caller
+    /// must keep the queue and both LUT mappings alive on uncertain failure.
+    /// # Errors
+    /// The coherent slot could not be completely written.
+    fn write_entry(&mut self, slot: DmaRegion, words: [u32; 2]) -> Result<(), Self::Error>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Prepared,
+    Ready,
+    Faulted,
+    Retired,
+}
+
+#[derive(Debug)]
+pub struct Owner<S> {
+    init: wmi_init::Plan,
+    regions: [DmaRegion; TABLES],
+    entries: S,
+    phase: Phase,
+}
+
+impl<S: AsRef<[Option<Entry>]> + AsMut<[Option<Entry>]>> Owner<S> {
+    /// Bind exactly sized, 256-byte aligned coherent tables and empty state.
+    /// # Errors
+    /// Wrong storage geometry, aliases or nonempty ownership state.
+    pub fn new(
+        hardware: &dp_hw::Initialized,
+        regions: [DmaRegion; TABLES],
+        entries: S,
+    ) -> Result<Self, Error> {
+        if entries.as_ref().len() != SLOTS
+            || entries.as_ref().iter().any(Option::is_some)
+            || regions.iter().any(|r| {
+                r.bytes() != TABLE_BYTES || r.address() == 0 || !r.address().is_multiple_of(256)
+            })
+        {
+            return Err(Error::Extent);
+        }
+        if regions[0].overlaps(regions[1])
+            || regions.iter().any(|r| {
+                r.overlaps(hardware.read_pointers())
+                    || hardware.rings().iter().any(|ring| r.overlaps(ring.ring))
+            })
+        {
+            return Err(Error::Overlap);
+        }
+        Ok(Self {
+            init: *hardware.init(),
+            regions,
+            entries,
+            phase: Phase::Prepared,
+        })
+    }
+
+    #[must_use = "WMI INIT requires the same initialized radio lookup"]
+    pub fn matches(&self, hardware: &dp_hw::Initialized) -> bool {
+        self.phase == Phase::Ready && self.init == *hardware.init()
+    }
+
+    #[must_use = "observe whether queue lookup admission is still open"]
+    pub const fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// Publish zeroed tables, bound hardware indexing to the actual 2048
+    /// rows (unlike the reference's 8191 limit), and enable lookup last.
+    /// # Errors
+    /// A failed attempt cannot be repeated without a fresh boot.
+    pub fn initialize<I: Io>(&mut self, io: &mut I) -> Result<(), Failure<I::Error>> {
+        if self.phase != Phase::Prepared {
+            return Err(Failure::State(Error::State));
+        }
+        self.phase = Phase::Faulted;
+        let control = io.read32(CONTROL).map_err(Failure::Io)? & !(ENABLE | CLEAR);
+        io.write32(CONTROL, control).map_err(Failure::Io)?;
+        for region in self.regions {
+            io.zero_dma(region).map_err(Failure::Io)?;
+        }
+        io.publish_dma().map_err(Failure::Io)?;
+        for (reg, region) in [LINK_BASE, MLD_BASE].into_iter().zip(self.regions) {
+            let base =
+                u32::try_from(region.address() >> 8).map_err(|_| Failure::State(Error::Extent))?;
+            io.write32(reg, base).map_err(Failure::Io)?;
+        }
+        io.write32(MAX_PEER, u32::from(PEERS - 1))
+            .map_err(Failure::Io)?;
+        io.write32(CONTROL, control | ENABLE | CLEAR)
+            .map_err(Failure::Io)?;
+        io.write32(CONTROL, control | ENABLE).map_err(Failure::Io)?;
+        self.phase = Phase::Ready;
+        Ok(())
+    }
+
+    fn locate(&self, peer: Peer, tid: Tid) -> Result<(usize, DmaRegion), Error> {
+        let (table, id) = match peer {
+            Peer::Link(id) => (0, id),
+            Peer::Mld(id) => (1, id),
+        };
+        if id >= PEERS {
+            return Err(Error::Peer);
+        }
+        let row = u32::from(id) * TIDS + u32::from(tid.get());
+        let slot = self.regions[table]
+            .slice(row * 8, 8)
+            .map_err(|_| Error::Extent)?;
+        let index = table * (SLOTS / TABLES) + usize::try_from(row).map_err(|_| Error::Extent)?;
+        Ok((index, slot))
+    }
+
+    fn check(&self, allocation: Allocation) -> Result<(usize, DmaRegion), Error> {
+        if self.phase != Phase::Ready {
+            return Err(Error::State);
+        }
+        if allocation.id().boot != self.init.boot() {
+            return Err(Error::Boot);
+        }
+        self.locate(allocation.peer(), allocation.tid())
+    }
+
+    fn update<I: Io>(
+        &mut self,
+        io: &mut I,
+        slot: DmaRegion,
+        tid: Tid,
+        address: u64,
+    ) -> Result<(), Failure<I::Error>> {
+        self.phase = Phase::Faulted;
+        let [low0, low1, low2, low3, high, ..] = address.to_le_bytes();
+        io.write_entry(
+            slot,
+            [
+                u32::from_le_bytes([low0, low1, low2, low3]),
+                u32::from(high) | (u32::from(tid.get()) << 16),
+            ],
+        )
+        .map_err(Failure::Io)?;
+        io.publish_dma().map_err(Failure::Io)?;
+        let control = io.read32(CONTROL).map_err(Failure::Io)?;
+        if control & (ENABLE | CLEAR) != ENABLE {
+            return Err(Failure::State(Error::State));
+        }
+        io.write32(CONTROL, control | CLEAR).map_err(Failure::Io)?;
+        io.write32(CONTROL, control & !CLEAR).map_err(Failure::Io)?;
+        self.phase = Phase::Ready;
+        Ok(())
+    }
+
+    /// Publish a live queue in an empty slot. The adapter serializes this
+    /// operation with peer admission; replacing a live allocation requires
+    /// explicit detach first. An uncertain write faults the entire lookup.
+    /// # Errors
+    /// Wrong boot, occupied slot, non-live queue or failed hardware update.
+    pub fn install<T, I: Io>(
+        &mut self,
+        queue: &Queue<T>,
+        io: &mut I,
+    ) -> Result<(), Failure<I::Error>> {
+        if queue.state() != State::Live {
+            return Err(Failure::State(Error::QueueState));
+        }
+        let allocation = queue.allocation();
+        let (index, slot) = self.check(allocation).map_err(Failure::State)?;
+        if self.entries.as_ref()[index].is_some() {
+            return Err(Failure::State(Error::Occupied));
+        }
+        self.update(io, slot, allocation.tid(), allocation.address())?;
+        self.entries.as_mut()[index] = Some(Entry::new(allocation));
+        Ok(())
+    }
+
+    /// Clear only the exact allocation. A stale detach cannot clear a new
+    /// queue even when the DMA address is recycled. The caller must prevent
+    /// new users of the queue before invoking its detach callback.
+    /// # Errors
+    /// Wrong boot, faulted lookup or failed hardware update.
+    pub fn unlink<I: Io>(
+        &mut self,
+        allocation: Allocation,
+        io: &mut I,
+    ) -> Result<bool, Failure<I::Error>> {
+        let (index, slot) = self.check(allocation).map_err(Failure::State)?;
+        if self.entries.as_ref()[index] != Some(Entry::new(allocation)) {
+            return Ok(false);
+        }
+        self.update(io, slot, allocation.tid(), 0)?;
+        self.entries.as_mut()[index] = None;
+        Ok(true)
+    }
+
+    /// Read the authoritative reference only while admission is healthy.
+    /// # Errors
+    /// Invalid peer or closed lookup.
+    pub fn reference(&self, peer: Peer, tid: Tid) -> Result<Option<Reference>, Error> {
+        if self.phase != Phase::Ready {
+            return Err(Error::State);
+        }
+        let (index, _) = self.locate(peer, tid)?;
+        Ok(self.entries.as_ref()[index].map(|entry| Reference {
+            id: AllocationId {
+                boot: self.init.boot(),
+                serial: entry.serial,
+            },
+            address: entry.address,
+        }))
+    }
+
+    /// Invalidate the host inventory after actual group DMA quiescence.
+    /// No register access is required after the producer has been stopped.
+    /// # Errors
+    /// The fence does not cover this boot.
+    pub fn retire(&mut self, proof: &Quiesced) -> Result<(), Error> {
+        if !proof.contains(self.init.boot()) {
+            return Err(Error::Boot);
+        }
+        self.entries.as_mut().fill(None);
+        self.phase = Phase::Retired;
+        Ok(())
+    }
+}

@@ -648,3 +648,26 @@ DMA mappings through the group fence. Tests exercise profile combinations,
 exact local/partner programming and failure boundaries, selector access
 errors and alias rejection. Actual partner DMA mapping acquisition and
 hardware startup orchestration remain platform integration work.
+
+### REO queue lookup and owned datapath allocations
+
+`reo_lookup` binds the link and MLD queue-reference tables to the discovered
+boot and radio plan. Backports 7.2 `ath12k/dp.h`, `wifi7/dp_rx.c`,
+`wifi7/hal.c`, `wifi7/hal_rx.c` and `wifi7/hal_qcn9274.c` supply the
+2,048-peer × 17-TID × 8-byte layout and register offsets. Wave 7 patch
+730 enables the same protocol on IPQ5332 as QCN6432 (including the missing
+control/max-peer registers), so both resource configurations advertise
+QREF support. The original C WMI INIT parity harness applies that capability
+and compares 1,152 distinct commands, rather than duplicating identical
+chip profiles. Queue-reference updates follow patches 745/746's ordered
+coherent write and shared-cache invalidation; host identity additionally
+includes the allocation serial, not just its DMA address. The native owner
+programs the maximum peer ID to 2,047 to match the actual allocated extent
+instead of the reference's 8,191 value. This deliberate register difference
+requires actual target qualification. Both 272 KiB coherent tables are
+allocated before arming DMA; identity metadata is CPU-only. An uncertain
+update faults lookup admission, retains the queue owner and requires group
+quiescence before resources can be released. WMI INIT requires the live,
+matching lookup and idle-list witnesses. `dp_resources` includes the lookup
+allocations in its profile-specific coherent allocation budget. Packet
+buffers, SPT pages, shared RDP and CPU-only owner metadata are separate.

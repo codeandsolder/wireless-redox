@@ -2,7 +2,6 @@
 //! Compare the complete host INIT command against the original C policy.
 use std::io::{self, Write};
 use wireless_ath12k::{
-    ce_hw::Chip,
     wmi::{Header, Message, MessageId, Services, Tag, Tlv},
     wmi_init::{Decap, Init, MemoryProfile, Radio, Resources},
     wmi_startup::{Base, Extension},
@@ -99,22 +98,19 @@ fn radio(bands: u32) -> Result<Radio> {
 
 fn main() -> Result<()> {
     let mut output = io::stdout().lock();
-    for chip in [Chip::Ipq5332, Chip::Qcn6432] {
-        for profile in [
-            MemoryProfile::Default,
-            MemoryProfile::Low512,
-            MemoryProfile::Low256,
-        ] {
-            for decap in [Decap::Raw, Decap::NativeWifi] {
-                for chains in 1..=8 {
-                    let base = base(chains)?;
-                    for flags in 0..8 {
-                        let services = capabilities(flags)?;
-                        let resources =
-                            check(Resources::new(chip, profile, decap, &base, &services))?;
-                        for bands in 1..=3 {
-                            output.write_all(&Init::new(resources, radio(bands)?).encode())?;
-                        }
+    for profile in [
+        MemoryProfile::Default,
+        MemoryProfile::Low512,
+        MemoryProfile::Low256,
+    ] {
+        for decap in [Decap::Raw, Decap::NativeWifi] {
+            for chains in 1..=8 {
+                let base = base(chains)?;
+                for flags in 0..8 {
+                    let services = capabilities(flags)?;
+                    let resources = check(Resources::new(profile, decap, &base, &services))?;
+                    for bands in 1..=3 {
+                        output.write_all(&Init::new(resources, radio(bands)?).encode())?;
                     }
                 }
             }
