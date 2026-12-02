@@ -33,6 +33,10 @@ mod refill;
 #[path = "../adapter/service.rs"]
 mod service;
 
+#[allow(dead_code, reason = "compile-only HTC service qualification")]
+#[path = "../adapter/htc.rs"]
+mod htc;
+
 module! {
     type: WirelessRedoxProbe,
     name: "wireless_redox_probe",
