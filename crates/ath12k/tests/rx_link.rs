@@ -377,7 +377,7 @@ fn chain_claims_each_packet_independently_and_rejects_bad_tail_transactionally()
         30,
         NonZeroU16::MIN,
         WAVE7.rx(),
-        &mut packet_slots,
+        &mut Some(packet_slots.as_mut_slice()),
     ))?;
     let mut refill = Source::new(check(Geometry::new(4, 8))?, Io::default());
     let mut buffers = [
@@ -513,7 +513,10 @@ fn exercise_bank_reads(
 fn verify_chain_case(
     fixture: &ChainFixture,
     group: &Group<'_>,
-    packet_pool: &mut wireless_ath12k::rx_owner::Pool<'_, i32>,
+    packet_pool: &mut wireless_ath12k::rx_owner::Pool<
+        i32,
+        &mut [wireless_ath12k::rx_owner::OwnerSlot<i32>],
+    >,
     bad: BufferAddress,
     expected: Option<rx_link::ChainError>,
 ) -> Result<(), String> {
@@ -839,7 +842,7 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
         30,
         NonZeroU16::MIN,
         WAVE7.rx(),
-        &mut packet_slots,
+        &mut Some(packet_slots.as_mut_slice()),
     ))?;
     let mut generations = Generations::default();
     let mut stations = [StationSlot::default()];
@@ -1010,7 +1013,7 @@ struct Fixture<'a, 'l, 'p> {
     group: &'a Group<'a>,
     roots: [BufferAddress; 3],
     link_pool: &'a mut Pool<&'l mut [State]>,
-    packet_pool: &'a mut PacketPool<'p, TestOwner>,
+    packet_pool: &'a mut PacketPool<TestOwner, &'p mut [OwnerSlot<TestOwner>]>,
 }
 
 impl Fixture<'_, '_, '_> {

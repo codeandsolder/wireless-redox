@@ -77,7 +77,7 @@ const fn error(device: u8, flags: u32, code: u8) -> Spec {
 
 fn create_one(
     group: &Group<'_>,
-    pool: &mut Pool<'_, Page>,
+    pool: &mut Pool<Page, &mut [OwnerSlot<Page>]>,
     ring: &mut Source<Io>,
     cookie: Cookie,
     spec: Spec,
@@ -145,14 +145,14 @@ fn fixture(
             10,
             NonZeroU16::MIN,
             WAVE7.rx(),
-            &mut storage_a,
+            &mut Some(storage_a.as_mut_slice()),
         ))?,
         check(Pool::new(
             boots[1],
             11,
             NonZeroU16::MIN,
             WAVE7.rx(),
-            &mut storage_b,
+            &mut Some(storage_b.as_mut_slice()),
         ))?,
     ];
     let geometry = check(Geometry::new(64, 8))?;

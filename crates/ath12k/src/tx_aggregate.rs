@@ -11,7 +11,7 @@ use core::mem::{ManuallyDrop, replace};
 use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{
-    cookie_pool::Pool,
+    cookie_pool::{Pool, Storage},
     srng::{Slot, Source, SourceIo},
     tcl,
     transport::BootIdentity,
@@ -168,9 +168,9 @@ impl<T> Aggregate<T> {
         })
     }
 
-    fn validate_batch<P, E>(
+    fn validate_batch<P, E, S: Storage<Owner<P, E>>>(
         &self,
-        pool: &Pool<'_, Owner<P, E>>,
+        pool: &Pool<Owner<P, E>, S>,
         entries: &[Submission<Owner<P, E>>],
     ) -> Result<(), Error> {
         if !matches!(self.state, State::Prepared(_)) {
@@ -205,9 +205,9 @@ impl<T> Aggregate<T> {
     /// Rejects partial, reordered or mixed aggregates. A failed TX transaction
     /// restores the prepared shared owner and returns every extension owner
     /// to its submission record, with no visible descriptor or accounting.
-    pub fn submit<B: SourceIo, P, E, W>(
+    pub fn submit<B: SourceIo, P, E, W, S: Storage<Owner<P, E>>>(
         &mut self,
-        pool: &mut Pool<'_, Owner<P, E>>,
+        pool: &mut Pool<Owner<P, E>, S>,
         ring: &mut Source<B>,
         entries: &mut [Submission<Owner<P, E>>],
         write: impl FnMut(&mut B, Slot, &[u8; tcl::COMMAND_BYTES]) -> Result<(), W>,

@@ -97,7 +97,7 @@ impl Drop for Resource<'_> {
 }
 
 fn ordinary_packet_uses_same_pool<E: Debug>(
-    pool: &mut Pool<'_, Owner<u32, E>>,
+    pool: &mut Pool<Owner<u32, E>, impl wireless_ath12k::cookie_pool::Storage<Owner<u32, E>>>,
     ring: &mut Source<Backend>,
     backend: &Backend,
     directory: &Directory<'_>,
@@ -126,9 +126,12 @@ fn ordinary_packet_uses_same_pool<E: Debug>(
     Ok(())
 }
 
-fn complete_out_of_order(
+fn complete_out_of_order<'a>(
     aggregate: &mut Aggregate<Resource<'_>>,
-    pool: &mut Pool<'_, Owner<u32, Resource<'_>>>,
+    pool: &mut Pool<
+        Owner<u32, Resource<'a>>,
+        impl wireless_ath12k::cookie_pool::Storage<Owner<u32, Resource<'a>>>,
+    >,
     entries: &[Submission<Owner<u32, Resource<'_>>>],
     directory: &Directory<'_>,
     epoch: BootIdentity,
@@ -210,7 +213,7 @@ fn shared_resources_retire_after_last_out_of_order_terminal() -> Result<(), Stri
         })
         .collect::<Result<Vec<_>, String>>()?;
     let mut slots = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
-    let mut pool = check(Pool::new(epoch, layout, 0, &mut slots))?;
+    let mut pool = check(Pool::new(epoch, layout, 0, &mut Some(slots.as_mut_slice())))?;
     let backend = Backend::default();
     let mut ring = Source::new(check(Geometry::new(8, 32))?, backend.clone());
     backend.fail.set(Some(2));
@@ -271,7 +274,7 @@ fn quiesced_drain_and_unpublished_cancellation() -> Result<(), String> {
     let epoch = boot()?;
     let layout = check(Layout::new(0, nz16(1)?, nz16(1)?))?;
     let mut slots = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
-    let mut pool = check(Pool::new(epoch, layout, 0, &mut slots))?;
+    let mut pool = check(Pool::new(epoch, layout, 0, &mut Some(slots.as_mut_slice())))?;
     let mut aggregate = Aggregate::new(identity(1)?, nz16(2)?, 42);
     let mut entries = [
         Submission::new(

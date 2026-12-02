@@ -240,12 +240,12 @@ impl<T> CpuBuffer<T> {
 }
 
 #[derive(Debug)]
-pub struct Pool<'a, T> {
-    slots: CookiePool<'a, Buffer<T>>,
+pub struct Pool<T, S> {
+    slots: CookiePool<Buffer<T>, S>,
     managers: RxManagers,
 }
 
-impl<'a, T> Pool<'a, T> {
+impl<T, S: cookie_pool::Storage<Buffer<T>>> Pool<T, S> {
     /// # Errors
     /// Rejects invalid page geometry, occupied storage.
     pub fn new(
@@ -253,13 +253,30 @@ impl<'a, T> Pool<'a, T> {
         first_page: u16,
         pages: NonZeroU16,
         managers: RxManagers,
-        slots: &'a mut [OwnerSlot<T>],
+        slots: &mut Option<S>,
     ) -> Result<Self, Error> {
         let layout = Layout::new(first_page, pages, NonZeroU16::MIN)?;
         Ok(Self {
             slots: CookiePool::new(boot, layout, 0, slots)?,
             managers,
         })
+    }
+
+    #[must_use = "bind the original RX ownership epoch"]
+    pub const fn boot(&self) -> BootIdentity {
+        self.slots.boot_identity()
+    }
+
+    /// Retire the entire old RX descriptor inventory after the group fence.
+    ///
+    /// # Errors
+    /// Rejects a fence which does not include this pool's original boot.
+    pub fn drain_all(
+        &mut self,
+        proof: &crate::platform_lifecycle::Quiesced,
+        retire: impl FnMut(Buffer<T>),
+    ) -> Result<(), Error> {
+        Ok(self.slots.drain_all(proof, retire)?)
     }
 
     #[must_use = "bound replenishment by free RX descriptor ownership"]
@@ -389,15 +406,15 @@ impl<'a, T> Pool<'a, T> {
     /// A failed write, full ring or exhausted cookie pool retains both
     /// owners in the request. Queue replacement, wrong origin, wrong
     /// geometry and invalid ring progress reject publication.
-    pub fn reinject<B: SourceIo, Q, E, K, S: rx_link::StateStorage>(
+    pub fn reinject<B: SourceIo, Q, E, K, L: rx_link::StateStorage>(
         &mut self,
-        links: &mut rx_link::Pool<S>,
+        links: &mut rx_link::Pool<L>,
         queue: &reo::Queue<Q>,
         live: &Live<'_, '_, K>,
         ring: &mut Source<B>,
         pending: &mut Option<rx_reinject::Request<T>>,
         write: impl FnOnce(
-            &rx_link::Pool<S>,
+            &rx_link::Pool<L>,
             &rx_link::FragmentLink,
             &mut B,
             Slot,
