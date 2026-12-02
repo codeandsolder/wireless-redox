@@ -2861,3 +2861,44 @@ fn reo_lookup_partial_updates_fault_admission_and_preserve_queue_retirement() ->
     }
     Ok(())
 }
+
+#[test]
+fn reo_lookup_rejects_bad_extents_and_unexpected_hardware_disable() -> Result<(), String> {
+    use wireless_ath12k::{
+        reo::{Peer, Tid},
+        reo_lookup::{Error, Failure, Owner, Phase, SLOTS, TABLE_BYTES},
+        srng_hw::DmaRegion,
+    };
+    let hardware = lookup_hardware()?;
+    let [link, mld] = lookup_regions()?;
+    for wrong in [
+        check(DmaRegion::new(link.address() + 4, TABLE_BYTES))?,
+        check(DmaRegion::new(link.address(), TABLE_BYTES - 8))?,
+        check(DmaRegion::new(0, TABLE_BYTES))?,
+    ] {
+        assert_eq!(
+            Owner::new(&hardware, [wrong, mld], vec![None; SLOTS]).err(),
+            Some(Error::Extent)
+        );
+    }
+    assert_eq!(
+        Owner::new(&hardware, [link, link], vec![None; SLOTS]).err(),
+        Some(Error::Overlap)
+    );
+    assert_eq!(
+        Owner::new(&hardware, [link, mld], vec![None; SLOTS - 1]).err(),
+        Some(Error::Extent)
+    );
+    let mut lookup = new_lookup(&hardware)?;
+    let mut io = LookupIo::default();
+    check(lookup.initialize(&mut io))?;
+    io.control = 0;
+    let queue = lookup_queue(PIPE.boot, NonZeroU64::MIN, Peer::Link(0), Tid::NON_QOS)?;
+    assert_eq!(
+        lookup.install(&queue, &mut io),
+        Err(Failure::State(Error::State))
+    );
+    assert_eq!(lookup.phase(), Phase::Faulted);
+    assert!(!lookup.matches(&hardware));
+    Ok(())
+}

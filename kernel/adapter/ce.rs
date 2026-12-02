@@ -1997,5 +1997,6 @@ fn worker_resource_types() {
     require::<LmacSource>();
     require::<LmacDestination>();
     require::<IdleBanks>();
+    require::<LookupStorage>();
     require::<super::streaming::DeviceRef>();
 }

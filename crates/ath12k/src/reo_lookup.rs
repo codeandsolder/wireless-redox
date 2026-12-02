@@ -201,17 +201,20 @@ impl<S: AsRef<[Option<Entry>]> + AsMut<[Option<Entry>]>> Owner<S> {
         address: u64,
     ) -> Result<(), Failure<I::Error>> {
         self.phase = Phase::Faulted;
-        let [a, b, c, d, e, ..] = address.to_le_bytes();
+        let [low0, low1, low2, low3, high, ..] = address.to_le_bytes();
         io.write_entry(
             slot,
             [
-                u32::from_le_bytes([a, b, c, d]),
-                u32::from(e) | (u32::from(tid.get()) << 16),
+                u32::from_le_bytes([low0, low1, low2, low3]),
+                u32::from(high) | (u32::from(tid.get()) << 16),
             ],
         )
         .map_err(Failure::Io)?;
         io.publish_dma().map_err(Failure::Io)?;
         let control = io.read32(CONTROL).map_err(Failure::Io)?;
+        if control & (ENABLE | CLEAR) != ENABLE {
+            return Err(Failure::State(Error::State));
+        }
         io.write32(CONTROL, control | CLEAR).map_err(Failure::Io)?;
         io.write32(CONTROL, control & !CLEAR).map_err(Failure::Io)?;
         self.phase = Phase::Ready;
