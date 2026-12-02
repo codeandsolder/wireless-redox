@@ -3,15 +3,33 @@
 
 use core::{mem::ManuallyDrop, ptr::NonNull};
 use kernel::{bindings::device, prelude::*};
-use wireless_ath12k::remoteproc_power::{self, Io, Phase, Power, Snapshot, State};
+use wireless_ath12k::{
+    ce_hw::Chip,
+    qrtr::Instance,
+    remoteproc_power::{self, Io, Phase, Power, Snapshot, State},
+    transport::BootIdentity,
+};
 
 use super::streaming::DeviceRef;
 
 unsafe extern "C" {
-    fn wireless_redox_userpd_get(device: *mut device, handle: *mut *mut c_void) -> c_int;
+    fn wireless_redox_userpd_get(
+        device: *mut device,
+        handle: *mut *mut c_void,
+        pd: *mut u32,
+        hybrid: *mut bool,
+    ) -> c_int;
+    fn wireless_redox_userpd_root_snapshot(
+        handle: *mut c_void,
+        references: *mut u32,
+        state: *mut u32,
+    ) -> c_int;
+    fn wireless_redox_userpd_same_root(first: *mut c_void, second: *mut c_void) -> bool;
     fn wireless_redox_userpd_put(handle: *mut c_void);
     fn wireless_redox_userpd_snapshot(
-        handle: *mut c_void, references: *mut u32, state: *mut u32,
+        handle: *mut c_void,
+        references: *mut u32,
+        state: *mut u32,
     ) -> c_int;
     fn wireless_redox_userpd_boot(handle: *mut c_void) -> c_int;
     fn wireless_redox_userpd_shutdown(handle: *mut c_void) -> c_int;
@@ -37,16 +55,19 @@ impl Drop for Handle {
     }
 }
 
-impl Io for Handle {
-    type Error = Error;
-
-    fn snapshot(&mut self) -> Result<Snapshot> {
+impl Handle {
+    fn inspect(&mut self, root: bool) -> Result<Snapshot> {
         let mut references = 0;
         let mut state = 0;
         // SAFETY: the retained child handle and both output locations are live.
-        status(unsafe {
-            wireless_redox_userpd_snapshot(self.raw.as_ptr(), &mut references, &mut state)
-        })?;
+        let result = unsafe {
+            if root {
+                wireless_redox_userpd_root_snapshot(self.raw.as_ptr(), &mut references, &mut state)
+            } else {
+                wireless_redox_userpd_snapshot(self.raw.as_ptr(), &mut references, &mut state)
+            }
+        };
+        status(result)?;
         let state = match state {
             0 => State::Offline,
             1 => State::Running,
@@ -55,6 +76,14 @@ impl Io for Handle {
             _ => return Err(EIO),
         };
         Ok(Snapshot { references, state })
+    }
+}
+
+impl Io for Handle {
+    type Error = Error;
+
+    fn snapshot(&mut self) -> Result<Snapshot> {
+        self.inspect(false)
     }
 
     fn boot(&mut self) -> Result {
@@ -73,6 +102,8 @@ impl Io for Handle {
 pub struct UserPd {
     handle: ManuallyDrop<Handle>,
     power: Power,
+    boot: BootIdentity,
+    instance: Instance,
 }
 
 impl UserPd {
@@ -80,17 +111,55 @@ impl UserPd {
     /// The platform owns exclusive child power control for this binding.
     /// Root SSR callbacks must schedule process-context recovery rather than
     /// recursively shutting down a child under the root processor lock.
-    pub unsafe fn acquire(device: DeviceRef) -> Result<Self> {
+    pub unsafe fn acquire(device: DeviceRef, boot: BootIdentity, chip: Chip) -> Result<Self> {
         let mut raw = core::ptr::null_mut();
-        // SAFETY: original bound device and writable output pointer.
-        status(unsafe { wireless_redox_userpd_get(device.raw(), &mut raw) })?;
+        let mut pd = 0;
+        let mut hybrid = false;
+        // SAFETY: original bound device and writable output pointers.
+        status(unsafe { wireless_redox_userpd_get(device.raw(), &mut raw, &mut pd, &mut hybrid) })?;
+        let handle = Handle {
+            raw: NonNull::new(raw).ok_or(EIO)?,
+            _device: device,
+        };
+        if hybrid != (chip == Chip::Qcn6432) {
+            return Err(EINVAL);
+        }
+        let pd = u8::try_from(pd).map_err(|_| EINVAL)?;
+        let instance = Instance::wave7(chip, pd).map_err(|_| EINVAL)?;
         Ok(Self {
-            handle: ManuallyDrop::new(Handle {
-                raw: NonNull::new(raw).ok_or(EIO)?,
-                _device: device,
-            }),
+            handle: ManuallyDrop::new(handle),
             power: Power::new(),
+            boot,
+            instance,
         })
+    }
+
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    pub const fn instance(&self) -> Instance {
+        self.instance
+    }
+
+    pub fn same_root(&self, other: &Self) -> bool {
+        // SAFETY: both original referenced children are alive.
+        unsafe {
+            wireless_redox_userpd_same_root(self.handle.raw.as_ptr(), other.handle.raw.as_ptr())
+        }
+    }
+
+    /// The shared root must be offline after all child boot references
+    /// have been released. This still does not fence autonomous DMA.
+    pub fn verify_root_offline(&mut self) -> Result {
+        if self.power.phase() != Phase::Offline {
+            return Err(EBUSY);
+        }
+        let snapshot = self.handle.inspect(true)?;
+        if snapshot.state != State::Offline || snapshot.references != 0 {
+            return Err(EBUSY);
+        }
+        Ok(())
     }
 
     pub fn start(&mut self) -> core::result::Result<(), remoteproc_power::Error<Error>> {
