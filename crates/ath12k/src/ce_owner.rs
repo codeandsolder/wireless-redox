@@ -18,24 +18,39 @@ use crate::{
     transport::{self, BootIdentity, Reservation, Transport},
 };
 
+/// Identity of a CE pipe for one device boot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Identity {
+    /// Device boot epoch.
     pub boot: BootIdentity,
+    /// Hardware copy-engine index.
     pub pipe: u8,
 }
 
+/// Copy-engine ownership or ring state failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Operation identifies a different pipe.
     WrongPipe,
+    /// Pipe has stopped accepting new operations.
     Inactive,
+    /// Ring, transfer or owner storage geometry is invalid.
     Geometry,
+    /// Required ownership slot or output storage is occupied.
     Occupied,
+    /// Expected posted owner is absent.
     MissingOwner,
+    /// Required initialization or submission input is absent.
     MissingInput,
+    /// Receive status advances beyond the number of published buffers.
     StatusBeyondPublished,
+    /// Ring has outstanding staged operations.
     RingBusy,
+    /// HTC transport validation or reservation failure.
     Transport(transport::Error),
+    /// Invalid completed payload length.
     Length,
+    /// Source or destination ring cursor failure.
     Ring(srng::Error),
 }
 
@@ -45,6 +60,7 @@ impl From<srng::Error> for Error {
     }
 }
 
+/// Original mapping window and its unique owner.
 #[derive(Debug)]
 pub struct Buffer<T> {
     window: Window,
@@ -52,15 +68,18 @@ pub struct Buffer<T> {
 }
 
 impl<T> Buffer<T> {
+    /// Bind the mapping window to its original owner.
     pub const fn new(window: Window, owner: T) -> Self {
         Self { window, owner }
     }
 
+    /// Original mapped DMA window.
     #[must_use = "retain the exact DMA mapping"]
     pub const fn window(&self) -> Window {
         self.window
     }
 
+    /// Transfer the original resource owner.
     #[must_use = "recover the original packet and mapping owner"]
     pub fn into_owner(self) -> T {
         self.owner
@@ -78,6 +97,7 @@ impl<T> Default for OwnerSlot<T> {
 }
 
 impl<T> OwnerSlot<T> {
+    /// Whether this slot retains a posted owner.
     #[must_use = "observe the slot's ownership without transferring it"]
     pub const fn occupied(&self) -> bool {
         self.0.is_some()
@@ -91,6 +111,7 @@ impl<T> OwnerSlot<T> {
 /// The source ring backend writes the source descriptor prefix without
 /// altering the fourth word. Failure must not publish the descriptor.
 pub trait TxIo: SourceIo {
+    /// Backend source descriptor write failure.
     type Error;
     /// # Errors
     /// A failed descriptor write must leave the slot unpublished.
@@ -103,6 +124,7 @@ pub trait TxIo: SourceIo {
 
 /// Host-produced receive-buffer ring backend.
 pub trait RxIo: SourceIo {
+    /// Backend destination descriptor write failure.
     type Error;
     /// # Errors
     /// A failed descriptor write must leave the slot unpublished.
@@ -112,6 +134,7 @@ pub trait RxIo: SourceIo {
 /// Hardware-produced RX status ring backend. Read the flags word once
 /// after acquire; clearing writes just that word before release.
 pub trait StatusIo: DestinationIo {
+    /// Backend status descriptor read or clear failure.
     type Error;
     /// # Errors
     /// A failed read must leave the status descriptor available for retry.
@@ -121,9 +144,12 @@ pub trait StatusIo: DestinationIo {
     fn clear_length(&mut self, slot: Slot, flags: [u8; 4]) -> Result<(), Self::Error>;
 }
 
+/// Pipe operation failure before ownership transfer.
 #[derive(Debug, Eq, PartialEq)]
 pub enum IoError<E> {
+    /// Ownership or ring validation failed.
     Owner(Error),
+    /// Descriptor backend operation failed.
     Io(E),
 }
 
@@ -139,8 +165,11 @@ impl<E> From<Error> for IoError<E> {
 /// count means a receive status is visible before its destination pointer.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Reaped {
+    /// Owners completed during this pass.
     pub completed: u32,
+    /// Completed entries remaining in the acquired snapshot.
     pub ready: u32,
+    /// Status entries blocked by destination pointer progress.
     pub blocked: u32,
 }
 
@@ -148,7 +177,9 @@ pub struct Reaped {
 /// platform's refill scheduler, not by spinning on allocation failure.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Refilled {
+    /// Receive buffers newly posted.
     pub posted: u32,
+    /// Remaining replenishment debt.
     pub needed: u32,
 }
 
@@ -156,7 +187,9 @@ pub struct Refilled {
 /// descriptor access fails. The caller retains every returned owner.
 #[derive(Debug, Eq, PartialEq)]
 pub struct BatchFailure<E> {
+    /// Operations completed before the failure.
     pub completed: u32,
+    /// Reason the batch stopped.
     pub reason: E,
 }
 
@@ -187,7 +220,9 @@ fn collect<T, E>(
 /// Retain the entire pipe on an unsuccessful retirement attempt.
 #[derive(Debug)]
 pub struct RetireFailure<R> {
+    /// Reason retirement cannot proceed.
     pub reason: Error,
+    /// Original pipe or resource owner.
     pub owner: R,
 }
 
@@ -327,7 +362,9 @@ impl<T, B: SourceIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Posted<T,
 /// The adapter must have encoded the reservation header into the frame.
 #[derive(Debug)]
 pub struct HtcSend<T> {
+    /// Mapped HTC frame and its original owner.
     pub buffer: Buffer<T>,
+    /// Unique unpublished HTC credit reservation.
     pub reservation: Reservation,
 }
 
@@ -358,11 +395,13 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
         })
     }
 
+    /// Identity of this initialized TX pipe.
     #[must_use = "bind service and retirement to the actual initialized pipe"]
     pub const fn identity(&self) -> Identity {
         self.posted.identity
     }
 
+    /// Number of entries in the TX source ring.
     #[must_use = "size service storage and drain the exact ring"]
     pub const fn entries(&self) -> u32 {
         self.posted.ring.geometry().entries()
@@ -577,6 +616,7 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
     }
 }
 
+/// Completed receive buffer awaiting CPU ownership transfer.
 #[derive(Debug)]
 pub struct Received<T> {
     identity: Identity,
@@ -586,16 +626,19 @@ pub struct Received<T> {
 }
 
 impl<T> Received<T> {
+    /// Original receive pipe identity.
     #[must_use = "retain the source pipe and boot generation"]
     pub const fn identity(&self) -> Identity {
         self.identity
     }
 
+    /// Original completion status.
     #[must_use = "retain the original completion metadata"]
     pub const fn status(&self) -> ce_wire::Status {
         self.status
     }
 
+    /// Recover the original completed DMA buffer.
     #[must_use = "recover the completed DMA owner for recycling"]
     pub fn into_buffer(self) -> Buffer<T> {
         self.buffer
@@ -655,13 +698,18 @@ impl<T> Received<T> {
 /// Failed DMA ownership transfer returns the original mapping owner.
 #[derive(Debug)]
 pub struct SyncFailure<T, E> {
+    /// Synchronization backend failure.
     pub reason: E,
+    /// Original mapping owner returned on failure.
     pub owner: T,
 }
 
+/// Failed CPU ownership transfer with recoverable receive buffer.
 #[derive(Debug)]
 pub struct SyncError<T, E> {
+    /// Synchronization backend failure.
     pub reason: E,
+    /// Original receive buffer, retaining completion metadata.
     pub received: Received<T>,
 }
 
@@ -674,18 +722,23 @@ pub struct CpuReceived<T> {
     owner: T,
 }
 
+/// CPU owner and outcome of a single ingress dispatch.
 #[derive(Debug)]
 pub struct Dispatch<T, R> {
+    /// Original CPU packet owner.
     pub owner: T,
+    /// Decoded ingress outcome or rejection.
     pub result: Result<R, Error>,
 }
 
 impl<T> CpuReceived<T> {
+    /// Identity of the original receive pipe.
     #[must_use = "retain the original completion identity"]
     pub const fn identity(&self) -> Identity {
         self.identity
     }
 
+    /// Recover the CPU owner without dispatching.
     #[must_use = "return the CPU owner even for rejected ingress"]
     pub fn into_owner(self) -> T {
         self.owner
@@ -768,11 +821,13 @@ impl<T, B: RxIo, S: StatusIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> 
         })
     }
 
+    /// Identity of this initialized RX pipe.
     #[must_use = "bind service and retirement to the actual initialized pipe"]
     pub const fn identity(&self) -> Identity {
         self.posted.identity
     }
 
+    /// Number of entries in the receive destination ring.
     #[must_use = "size service storage and drain the exact ring"]
     pub const fn entries(&self) -> u32 {
         self.posted.ring.geometry().entries()

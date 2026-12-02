@@ -4,6 +4,7 @@
 //! The wire layer borrows buffers; the device layer will own DMA, endpoint
 //! publication and recovery. No Linux ABI or packet allocation here.
 #![no_std]
+#![deny(missing_docs)]
 
 pub mod ce_hw;
 pub mod ce_irq;

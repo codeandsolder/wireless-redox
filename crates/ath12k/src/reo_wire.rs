@@ -14,11 +14,16 @@ pub const COMMAND_BYTES: usize = 48;
 /// Status ring stride: eight-byte TLV header plus 104-byte largest body.
 pub const STATUS_BYTES: usize = 112;
 
+/// Invalid REO wire representation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Invalid queue or cache-line DMA address.
     InvalidAddress,
+    /// Queue operation requires a completion status.
     StatusRequired,
+    /// Status TLV does not contain its declared payload.
     TruncatedTlv,
+    /// Invalid decoded command status.
     Status(reo::Error),
 }
 
@@ -31,11 +36,19 @@ impl From<reo::Error> for Error {
 /// Typed queue operations and statistics, without the original flag union.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
-    QueueStats { address: u64, clear: bool },
+    /// Request the statistics of a queue.
+    QueueStats {
+        /// DMA address of the queue.
+        address: u64,
+        /// Whether to clear statistics after reading.
+        clear: bool,
+    },
+    /// Submit an allocation-bound queue operation.
     Queue(Operation),
 }
 
 impl Command {
+    /// Command family for the encoded descriptor.
     #[must_use = "correlate the resulting status with this command kind"]
     pub const fn kind(self) -> Kind {
         match self {

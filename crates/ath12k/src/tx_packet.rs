@@ -10,11 +10,16 @@ use crate::{
     },
 };
 
+/// Ordinary TX packet admission or command preparation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Inconsistent packet length or unsupported scatter geometry.
     Geometry,
+    /// Actual DMA mappings differ from admitted pieces.
     MappingMismatch,
+    /// Invalid TCL wire fields or buffer representation.
     Wire(tcl::Error),
+    /// Unknown or unsupported TCL release-ring mapping.
     Ring(release_layout::Error),
 }
 
@@ -64,6 +69,7 @@ impl<'a> Admission<'a> {
         })
     }
 
+    /// Validated total packet length.
     #[must_use = "retain the original packet length for accounting"]
     pub const fn total(&self) -> NonZeroU16 {
         self.total
@@ -115,9 +121,12 @@ impl<'a> Admission<'a> {
     }
 }
 
+/// Direct or extension-based representation of an admitted packet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Payload {
+    /// Packet addressed directly by the TCL command.
     Direct(CommandBuffer),
+    /// Encoded scatter extension requiring a separate mapping.
     Extension([u8; tcl::EXTENSION_BYTES]),
 }
 
@@ -125,11 +134,17 @@ pub enum Payload {
 /// The actual return manager always derives from the selected TCL ring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Policy {
+    /// Hardware bank selected for the live link.
     pub bank: u8,
+    /// Firmware metadata field.
     pub metadata: u16,
+    /// Independent checksum offload enables.
     pub checksums: Checksums,
+    /// Route the packet to firmware.
     pub to_firmware: bool,
+    /// Classification and routing fields.
     pub classification: Classification,
+    /// Address-search fields.
     pub search: Search,
 }
 

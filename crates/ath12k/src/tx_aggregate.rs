@@ -22,22 +22,33 @@ use crate::{
 /// The owning device must allocate serials without reuse in that boot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Identity {
+    /// Original device boot epoch.
     pub boot: BootIdentity,
+    /// Unique aggregate serial within the boot.
     pub serial: NonZeroU64,
 }
 
+/// Aggregate ownership or preparation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Segment belongs to another aggregate.
     WrongAggregate,
+    /// Segment belongs to another boot.
     WrongBoot,
+    /// Requested ownership transition is not permitted.
     WrongState,
+    /// All segment owners have already been issued.
     AllSegmentsIssued,
+    /// Batch does not match the prepared aggregate.
     InvalidBatch,
 }
 
+/// Failed ownership transition returning the input resource.
 #[derive(Debug)]
 pub struct OwnerError<T> {
+    /// Reason the operation failed.
     pub reason: Error,
+    /// Original resource owner.
     pub owner: T,
 }
 
@@ -50,16 +61,19 @@ pub struct Segment<T> {
 }
 
 impl<T> Segment<T> {
+    /// Original aggregate identity.
     #[must_use = "locate the original aggregate before retiring a segment"]
     pub const fn aggregate(&self) -> Identity {
         self.aggregate
     }
 
+    /// Segment index within the aggregate.
     #[must_use = "associate the extension with its segment"]
     pub const fn index(&self) -> u16 {
         self.index
     }
 
+    /// Private extension descriptor owner.
     #[must_use = "locate the exact aggregate and extension owner"]
     pub const fn extension(&self) -> &T {
         &self.extension
@@ -81,7 +95,9 @@ impl<T> Segment<T> {
 /// Ordinary packets and TSO segments share the same hardware cookie pools.
 #[derive(Debug)]
 pub enum Owner<P, E> {
+    /// Ordinary nonsegmented packet owner.
     Packet(P),
+    /// Segment owner sharing an aggregate.
     Segment(Segment<E>),
 }
 
@@ -96,15 +112,21 @@ enum State<T> {
     Finished,
 }
 
+/// Final aggregate completion and recovered shared owner.
 #[derive(Debug)]
 pub struct Completed<T> {
+    /// Original shared packet, mappings and accounting owner.
     pub owner: T,
+    /// Whether every segment reported acknowledgment.
     pub acknowledged: bool,
 }
 
+/// Failed aggregate batch submission.
 #[derive(Debug, Eq, PartialEq)]
 pub enum SubmitError<E> {
+    /// Aggregate preparation or ownership failure.
     Aggregate(Error),
+    /// TX pool or ring submission failure.
     Tx(tx_owner::SubmitError<E>),
 }
 
@@ -123,6 +145,7 @@ pub struct Aggregate<T> {
 }
 
 impl<T> Aggregate<T> {
+    /// Create a prepared aggregate with an exact segment count.
     pub const fn new(identity: Identity, count: NonZeroU16, shared: T) -> Self {
         Self {
             identity,
@@ -132,16 +155,19 @@ impl<T> Aggregate<T> {
         }
     }
 
+    /// Original aggregate identity.
     #[must_use = "route segment owners to this aggregate"]
     pub const fn identity(&self) -> Identity {
         self.identity
     }
 
+    /// Required segment count.
     #[must_use = "prepare exactly this many extension owners"]
     pub const fn count(&self) -> u16 {
         self.count.get()
     }
 
+    /// Remaining segment count after publication, or none before publication.
     #[must_use = "observe the number of segments still owning shared DMA"]
     pub const fn remaining(&self) -> Option<u16> {
         match self.state {
