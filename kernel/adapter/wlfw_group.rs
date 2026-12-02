@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! One native WLFW capability barrier for the original physical inventory.
+//! Callback wakeup never acquires the per-device process mutex. Publication
+//! and invalidation are serialized by the same group lock.
+
+use kernel::{
+    prelude::*,
+    sync::{Arc, Mutex},
+};
+use wireless_ath12k::{
+    firmware_boot::{self, Boot, HostSettings},
+    platform_lifecycle::{Inventory, MAX_DEVICES},
+    qmi_group::{self, Member, Status},
+    qmi_session::{Identity, Ticket},
+    transport::BootIdentity,
+};
+
+/// Only queue the original process worker; never take its state mutex.
+pub(super) trait Kick: Send + Sync {
+    fn kick(&self);
+}
+
+struct State {
+    native: qmi_group::Group,
+    workers: [Option<Arc<dyn Kick>>; MAX_DEVICES],
+    reporter: Option<BootIdentity>,
+}
+
+impl State {
+    fn wake_all(&self) {
+        for worker in self.workers.iter().flatten() {
+            worker.kick();
+        }
+    }
+}
+
+#[pin_data]
+struct Shared {
+    inventory: Inventory,
+    #[pin]
+    state: Mutex<State>,
+}
+
+/// Group boot authority retained across all discovery callbacks and recovery.
+#[derive(Clone)]
+pub(crate) struct Group(Arc<Shared>);
+
+impl Group {
+    pub(crate) fn new(
+        id: u8,
+        inventory: &Inventory,
+        members: &[Member],
+        test_mode: bool,
+    ) -> Result<Self> {
+        let native =
+            qmi_group::Group::new(id, inventory, members, test_mode).map_err(|_| EINVAL)?;
+        Ok(Self(Arc::pin_init(
+            pin_init!(Shared {
+                inventory: *inventory,
+                state <- kernel::new_mutex!(State {
+                    native, workers: core::array::from_fn(|_| None), reporter: None,
+                }, "ath12k-wlfw-group"),
+            }),
+            GFP_KERNEL,
+        )?))
+    }
+
+    pub(super) fn inventory(&self) -> &Inventory {
+        &self.0.inventory
+    }
+
+    pub(super) fn same_group(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(super) fn attach(&self, boot: BootIdentity, worker: Arc<dyn Kick>) -> Result {
+        let slot = usize::from(self.inventory().device_index(boot).ok_or(EINVAL)?);
+        let mut state = self.0.state.lock();
+        if state.native.status() != Status::Collecting || state.workers[slot].is_some() {
+            return Err(EBUSY);
+        }
+        state.workers[slot] = Some(worker);
+        Ok(())
+    }
+
+    pub(super) fn connect(&self, origin: Identity) -> core::result::Result<(), qmi_group::Error> {
+        self.0.state.lock().native.connect(origin)
+    }
+
+    /// The last successful observation seals the complete capability
+    /// intersection and wakes earlier members without blocking their workers.
+    pub(super) fn prepare_host<B: AsRef<[u8]>>(
+        &self,
+        boot: &mut Boot<B>,
+        settings: HostSettings<'_>,
+        output: &mut [u8],
+    ) -> core::result::Result<Option<(Ticket, usize)>, firmware_boot::Error> {
+        let mut state = self.0.state.lock();
+        if state.native.status() == Status::Collecting {
+            boot.observe_group(&mut state.native)?;
+            match state.native.seal() {
+                Ok(()) => state.wake_all(),
+                Err(qmi_group::Error::Incomplete) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        boot.prepare_host(&state.native, settings, output).map(Some)
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.0.state.lock().native.status() != Status::Invalidated
+    }
+
+    /// Hold group admission through the actual nonblocking socket send.
+    /// No new command can be published after the group is invalidated.
+    pub(super) fn publish<R, E>(
+        &self,
+        boot: BootIdentity,
+        send: impl FnOnce() -> core::result::Result<R, E>,
+    ) -> Result<core::result::Result<R, E>> {
+        let mut state = self.0.state.lock();
+        if state.native.status() == Status::Invalidated || !self.inventory().contains(boot) {
+            return Err(ENODEV);
+        }
+        let result = send();
+        // Latch the failure under the same lock as publication. Another
+        // physical member cannot publish between failed send and fencing.
+        if result.is_err() && state.native.invalidate(boot) == Ok(true) {
+            state.reporter = Some(boot);
+            state.wake_all();
+        }
+        Ok(result)
+    }
+
+    /// Invalidate before any new member can publish and wake all other
+    /// services. The first failing member owns the sole recovery report.
+    pub(super) fn fail(&self, boot: BootIdentity) -> bool {
+        let mut state = self.0.state.lock();
+        if state.native.invalidate(boot) == Ok(true) {
+            state.reporter = Some(boot);
+            state.wake_all();
+        }
+        if state.reporter == Some(boot) {
+            state.reporter = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn close(&self) {
+        let mut state = self.0.state.lock();
+        if let Some(boot) = self.inventory().boots().iter().flatten().next()
+            && state.native.invalidate(*boot) == Ok(true)
+        {
+            state.wake_all();
+        }
+    }
+
+    pub(super) fn detach(&self, boot: BootIdentity) {
+        self.close();
+        if let Some(slot) = self.inventory().device_index(boot) {
+            let removed = self.0.state.lock().workers[usize::from(slot)].take();
+            drop(removed);
+        }
+    }
+
+    pub(super) fn joined(&self) -> bool {
+        let state = self.0.state.lock();
+        state.native.status() == Status::Invalidated && state.workers.iter().all(Option::is_none)
+    }
+}

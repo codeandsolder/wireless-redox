@@ -3,11 +3,12 @@
 //! owns socket operations and the callback lock, not discovery or QMI.
 
 use core::{num::NonZeroU64, ptr::NonNull};
-use kernel::{prelude::*, sync::Arc};
+use kernel::{
+    prelude::*,
+    sync::{Arc, ArcBorrow},
+};
 use wireless_ath12k::{
-    firmware_boot::{self, Boot},
-    qmi::Datagram,
-    qmi_session::{Endpoint, Identity, Ticket},
+    qmi_session::{Endpoint, Identity},
     qrtr::{self, Discovery, Event, Instance, Phase},
     transport::BootIdentity,
 };
@@ -39,8 +40,8 @@ unsafe extern "C" {
 /// Callback runs under the socket callback read lock, potentially in
 /// atomic context. Queue the original owner's work only; never take a
 /// sleeping lock, reenter the socket, or synchronously recover.
-pub(crate) trait Wake: Send + Sync + 'static {
-    fn wake(&self);
+pub(crate) trait Wake: Send + Sync + Sized + 'static {
+    fn wake(this: ArcBorrow<'_, Self>);
 }
 
 struct Handle(NonNull<c_void>);
@@ -69,6 +70,7 @@ fn status(result: c_int) -> Result {
 /// current command completes; this owner never overwrites that storage.
 pub(crate) const RECEIVE_BYTES: usize = 65_535;
 
+#[derive(Debug)]
 pub(crate) enum ReceiveError {
     Inactive,
     Buffer,
@@ -78,20 +80,10 @@ pub(crate) enum ReceiveError {
     },
 }
 
+#[derive(Debug)]
 pub(crate) enum ConnectionError {
     Socket(Error),
     Discovery(qrtr::Error),
-}
-
-pub(crate) enum SendError {
-    Inactive,
-    Header,
-    Boot(firmware_boot::Error),
-    Published {
-        origin: Identity,
-        error: Error,
-        fault: Option<firmware_boot::Error>,
-    },
 }
 
 /// One lookup, one original socket, one selected service. All operations
@@ -124,8 +116,8 @@ impl<W: Wake> Socket<W> {
 
     unsafe extern "C" fn notify(cookie: *mut c_void) {
         // SAFETY: attachment retains the Arc through callback-lock join.
-        let wake = unsafe { &*cookie.cast::<W>() };
-        wake.wake();
+        let wake = unsafe { ArcBorrow::from_raw(cookie.cast::<W>()) };
+        W::wake(wake);
     }
 
     /// Register the wake callback only after the platform owns this socket
@@ -133,7 +125,7 @@ impl<W: Wake> Socket<W> {
     /// only lookup. A failed send invalidates the socket, never retries it.
     pub(crate) fn start(&mut self) -> Result {
         let lookup = self.discovery.lookup().map_err(|_| EINVAL)?;
-        let cookie = core::ptr::from_ref(&*self.wake).cast_mut().cast();
+        let cookie = Arc::as_ptr(&self.wake).cast_mut().cast();
         // SAFETY: stable Arc pointee, retained until detach joins callbacks.
         let raw = self.handle.as_ref().ok_or(EINVAL)?.0.as_ptr();
         let attached = status(unsafe { wireless_redox_qrtr_attach(raw, cookie, Self::notify) });
@@ -146,7 +138,7 @@ impl<W: Wake> Socket<W> {
             return Err(error);
         }
         // Also service notifications/errors that were queued before attach.
-        self.wake.wake();
+        W::wake(self.wake.as_arc_borrow());
         Ok(())
     }
 
@@ -168,40 +160,17 @@ impl<W: Wake> Socket<W> {
         self.discovery.phase()
     }
 
-    /// Publish the exact prepared native ticket immediately before the
-    /// actual datagram submission. Failed sends fault the boot; a caller
-    /// must never retry or refund the transaction.
-    pub(crate) fn publish(
-        &mut self,
-        boot: &mut Boot<'_>,
-        ticket: Ticket,
-        bytes: &[u8],
-    ) -> core::result::Result<(), SendError> {
-        let Phase::Connected(origin) = self.phase() else {
-            return Err(SendError::Inactive);
-        };
-        if origin != boot.identity() {
-            return Err(SendError::Inactive);
+    /// Submit only to the original discovered connection. The native WLFW
+    /// lane owns transaction publication, timeout and fault state.
+    pub(super) fn send_command(&mut self, origin: Identity, bytes: &[u8]) -> Result {
+        if self.phase() != Phase::Connected(origin) {
+            return Err(ENODEV);
         }
-        if Datagram::parse(bytes)
-            .map_err(|_| SendError::Header)?
-            .header
-            != ticket.header()
-        {
-            return Err(SendError::Header);
-        }
-        boot.publish(ticket).map_err(SendError::Boot)?;
-        if let Err(error) = self.send(origin.endpoint, bytes) {
-            // The exact published ticket remains pending on failure.
-            let fault = boot.fault(ticket).err();
+        let result = self.send(origin.endpoint, bytes);
+        if result.is_err() {
             self.close();
-            return Err(SendError::Published {
-                origin,
-                error,
-                fault,
-            });
         }
-        Ok(())
+        result
     }
 
     fn connection_failure(&mut self, reason: ConnectionError) -> ReceiveError {

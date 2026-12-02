@@ -294,7 +294,7 @@ impl Ingress {
     /// Requires the same device epoch and acknowledged firmware session.
     pub fn activate(
         &mut self,
-        boot: &mut Boot<'_>,
+        boot: &mut Boot<impl AsRef<[u8]>>,
         origin: qmi_session::Identity,
     ) -> Result<bool, Error> {
         if self.closed {

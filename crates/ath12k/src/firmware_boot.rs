@@ -334,7 +334,7 @@ struct TargetSelection {
 /// The sole QMI command owner for one boot. File bytes are borrowed until
 /// the acknowledged transfer ends. No in-place boot reset or ID reuse.
 #[derive(Debug)]
-pub struct Boot<'a> {
+pub struct Boot<B> {
     session: Session,
     phase: Phase,
     policy: Policy,
@@ -344,13 +344,13 @@ pub struct Boot<'a> {
     bar: Option<Span>,
     memory_serial: u32,
     pending: Option<Pending>,
-    transfer: Option<Transfer<'a>>,
+    transfer: Option<Transfer<B>>,
     calibration_rejection: Option<FirmwareResult>,
     hif: Option<ce_hw::Ready>,
     transport_started: bool,
 }
 
-impl<'a> Boot<'a> {
+impl<B: AsRef<[u8]>> Boot<B> {
     /// Start a fresh command owner for the exact discovered service incarnation.
     #[must_use = "retain the boot owner for the service incarnation"]
     pub const fn new(origin: Identity, policy: Policy) -> Self {
@@ -381,6 +381,12 @@ impl<'a> Boot<'a> {
     #[must_use = "match platform resources to the firmware boot policy"]
     pub const fn policy(&self) -> Policy {
         self.policy
+    }
+
+    /// Whether a retained file still needs acknowledged segments.
+    #[must_use = "continue the original immutable file transfer"]
+    pub const fn file_active(&self) -> bool {
+        self.transfer.is_some()
     }
 
     /// Current serialized bootstrap or runtime phase.
@@ -670,7 +676,7 @@ impl<'a> Boot<'a> {
         Ok(())
     }
 
-    fn file_matches(&self, file: File<'_>) -> Result<bool, Error> {
+    fn file_matches(&self, file: &File<B>) -> Result<bool, Error> {
         if self.phase == Phase::Ini {
             return Ok(matches!(file, File::Ini(_)));
         }
@@ -691,7 +697,7 @@ impl<'a> Boot<'a> {
                     kind: BoardKind::Binary | BoardKind::Elf,
                     ..
                 },
-            ) => board_id == selection.board_id,
+            ) => *board_id == selection.board_id,
             (
                 Phase::Calibration,
                 File::Board {
@@ -699,9 +705,9 @@ impl<'a> Boot<'a> {
                     kind: BoardKind::Calibration,
                     ..
                 },
-            ) => !selection.eeprom && board_id == selection.board_id,
+            ) => !selection.eeprom && *board_id == selection.board_id,
             (Phase::Calibration, File::Eeprom { board_id }) => {
-                selection.eeprom && board_id == selection.board_id
+                selection.eeprom && *board_id == selection.board_id
             }
             _ => false,
         })
@@ -712,11 +718,11 @@ impl<'a> Boot<'a> {
     /// # Errors
     /// Requires the current file type and resolved board ID; EEPROM and
     /// host-provided calibration are mutually exclusive.
-    pub fn start_file(&mut self, file: File<'a>) -> Result<(), Error> {
+    pub fn start_file(&mut self, file: File<B>) -> Result<(), Error> {
         if self.pending.is_some() || self.transfer.is_some() {
             return Err(Error::Busy);
         }
-        if !self.file_matches(file)? {
+        if !self.file_matches(&file)? {
             return Err(Error::WrongFile);
         }
         self.transfer = Some(Transfer::new(self.session.identity(), file)?);

@@ -133,7 +133,10 @@ fn segmented_files_preserve_exact_bytes_and_protocol_lengths() -> Result<(), Str
 #[test]
 fn eeprom_is_one_request_without_data_tlv() -> Result<(), String> {
     let mut session = Session::new(ORIGIN);
-    let mut transfer = check(Transfer::new(ORIGIN, File::Eeprom { board_id: 0x1234 }))?;
+    let mut transfer = check(Transfer::new(
+        ORIGIN,
+        File::<&[u8]>::Eeprom { board_id: 0x1234 },
+    ))?;
     let mut out = [0; 40];
     let (ticket, length) = check(transfer.prepare(&mut session, &mut out))?;
     assert_eq!(length, 40);
@@ -225,5 +228,45 @@ fn uncertain_publication_and_malformed_replies_fault_the_transfer() -> Result<()
         assert_eq!(session.status(), qmi_session::Status::Faulted);
         assert_eq!(transfer.acknowledged_bytes(), 0);
     }
+    Ok(())
+}
+
+#[test]
+fn owned_file_lives_until_transfer_is_retired() -> Result<(), String> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Source {
+        bytes: Vec<u8>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl AsRef<[u8]> for Source {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    impl Drop for Source {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+    let dropped = Arc::new(AtomicBool::new(false));
+    let source = Source {
+        bytes: vec![0x42; usize::from(CHUNK_BYTES) + 1],
+        dropped: dropped.clone(),
+    };
+    let mut transfer = check(Transfer::new(ORIGIN, File::Ini(source)))?;
+    let mut session = Session::new(ORIGIN);
+    let mut out = vec![0; MAX_DATAGRAM_BYTES];
+    for _ in 0..2 {
+        let (ticket, _) = check(transfer.prepare(&mut session, &mut out))?;
+        check(transfer.publish(&mut session, ticket))?;
+        check(transfer.response(&mut session, ORIGIN, reply(ticket, SUCCESS)))?;
+        assert!(!dropped.load(Ordering::Acquire));
+    }
+    assert_eq!(transfer.status(), Status::Complete);
+    drop(transfer);
+    assert!(dropped.load(Ordering::Acquire));
     Ok(())
 }

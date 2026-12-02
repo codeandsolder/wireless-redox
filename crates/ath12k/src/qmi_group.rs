@@ -13,13 +13,14 @@ use crate::{
     qmi_boot::{PhyResponse, RegistrationResponse},
     qmi_host::{self, Chip, MAX_CHIPS, MloMember, Topology},
     qmi_session::Identity,
+    transport::BootIdentity,
 };
 
-/// Platform inventory for a single currently connected WLFW service.
+/// Platform profile of one physical device, before its WLFW socket connects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Member {
-    /// Exact current QRTR service identity.
-    pub origin: Identity,
+    /// Exact expected physical boot, independent of QRTR discovery.
+    pub boot: BootIdentity,
     /// Firmware chip identifier.
     pub chip_id: u8,
     /// Physical device index in WSI order, distinct from firmware chip and link IDs.
@@ -76,6 +77,8 @@ pub enum Error {
     InventoryMismatch,
     /// QRTR service identity is not part of the current group.
     UnknownService,
+    /// Attempted to replace a connected service within the same boot.
+    ConflictingService,
     /// The capability barrier is no longer collecting or ready as required.
     Inactive(Status),
     /// Firmware declined the required indication registration.
@@ -102,13 +105,14 @@ pub struct Group {
     physical: Inventory,
     count: usize,
     members: [Option<Member>; MAX_CHIPS],
+    origins: [Option<Identity>; MAX_CHIPS],
     observations: [Option<Observation>; MAX_CHIPS],
     test_mode: bool,
     state: State,
 }
 
 impl Group {
-    /// Bind the complete physical inventory to current service incarnations.
+    /// Establish the complete physical inventory before QRTR discovery.
     ///
     /// # Errors
     /// Requires exact membership of the pre-existing platform inventory, unique
@@ -149,8 +153,9 @@ impl Group {
                     )));
                 }
             }
-            boots[usize::from(member.wsi_index)] = Some(member.origin.boot);
-            inventory[index] = Some(*member);
+            let slot = usize::from(member.wsi_index);
+            boots[slot] = Some(member.boot);
+            inventory[slot] = Some(*member);
         }
         if &boots != physical.boots() {
             return Err(Error::InventoryMismatch);
@@ -160,6 +165,7 @@ impl Group {
             physical: *physical,
             count: members.len(),
             members: inventory,
+            origins: [None; MAX_CHIPS],
             observations: [None; MAX_CHIPS],
             test_mode,
             state: State::Collecting,
@@ -176,11 +182,39 @@ impl Group {
         }
     }
 
+    /// Connect a discovered service to its original physical boot.
+    /// No replacement endpoint or incarnation may reuse this group's slot.
+    ///
+    /// # Errors
+    /// Rejects an unexpected boot, inactive group or conflicting service.
+    pub fn connect(&mut self, origin: Identity) -> Result<(), Error> {
+        if self.status() != Status::Collecting {
+            return Err(Error::Inactive(self.status()));
+        }
+        let index = usize::from(
+            self.physical
+                .device_index(origin.boot)
+                .ok_or(Error::UnknownService)?,
+        );
+        let slot = &mut self.origins[index];
+        if slot.is_some_and(|old| old != origin) {
+            return Err(Error::ConflictingService);
+        }
+        *slot = Some(origin);
+        Ok(())
+    }
+
     fn index(&self, origin: Identity) -> Result<usize, Error> {
-        self.members[..self.count]
-            .iter()
-            .position(|member| member.is_some_and(|member| member.origin == origin))
-            .ok_or(Error::UnknownService)
+        let index = usize::from(
+            self.physical
+                .device_index(origin.boot)
+                .ok_or(Error::UnknownService)?,
+        );
+        if self.origins[index] == Some(origin) {
+            Ok(index)
+        } else {
+            Err(Error::UnknownService)
+        }
     }
 
     /// Record PHY discovery after successful indication registration.
@@ -314,13 +348,27 @@ impl Group {
         Recovery::new(&self.physical)
     }
 
+    /// Invalidate the physical group even before every socket connects.
+    /// Return true only on the first invalidation, to enqueue one recovery.
+    ///
+    /// # Errors
+    /// Rejects a boot outside the original physical inventory.
+    pub fn invalidate(&mut self, boot: BootIdentity) -> Result<bool, Error> {
+        if !self.physical.contains(boot) {
+            return Err(Error::UnknownService);
+        }
+        let first = self.status() != Status::Invalidated;
+        self.state = State::Invalidated;
+        Ok(first)
+    }
+
     /// Invalidate the complete group when one of its services is lost.
     ///
     /// # Errors
     /// A stale service removal cannot invalidate the current group.
     pub fn service_lost(&mut self, origin: Identity) -> Result<(), Error> {
         self.index(origin)?;
-        self.state = State::Invalidated;
+        let _ = self.invalidate(origin.boot)?;
         Ok(())
     }
 }

@@ -7,7 +7,7 @@ use kernel::{
     bindings,
     device::{Bound, Device},
     prelude::*,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use wireless_ath12k::{
     ce_hw::Chip,
@@ -219,13 +219,24 @@ impl Prepared {
     }
 
     /// Retain the original resources across every partial startup outcome.
-    pub(crate) fn arm(self) -> Armed {
-        Armed(ManuallyDrop::new(self.0))
+    pub(crate) fn share(self) -> Result<Owner> {
+        let shared = Arc::pin_init(
+            pin_init!(Shared {
+                boot: self.0.boot,
+                chip: self.0.chip,
+                resources <- kernel::new_mutex!(None, "ath12k-platform-resources"),
+            }),
+            GFP_KERNEL,
+        )?;
+        // Allocate the shared owner before arming, so allocation failure
+        // still rolls back this unpublished platform acquisition.
+        *shared.resources.lock() = Some(Armed(ManuallyDrop::new(self.0)));
+        Ok(Owner(shared))
     }
 }
 
 /// Platform ownership retained across hardware publication and group drain.
-pub(crate) struct Armed(ManuallyDrop<Resources>);
+pub(super) struct Armed(ManuallyDrop<Resources>);
 
 impl Armed {
     pub(crate) fn boot(&self) -> BootIdentity {
@@ -250,7 +261,7 @@ impl Armed {
     /// remapping or clearing the original allocation.
     pub(crate) fn prepare_memory(
         &mut self,
-        boot: &mut Boot<'_>,
+        boot: &mut Boot<impl AsRef<[u8]>>,
         token: &MemoryToken<'_>,
         group: &firmware_memory::Group,
         output: &mut [u8],
@@ -303,7 +314,7 @@ impl Armed {
 
     /// Map the correlated QCN6432 BAR and establish its fixed windows
     /// before advancing the firmware boot state.
-    pub(crate) fn map_bar(&mut self, boot: &mut Boot<'_>) -> Result {
+    pub(crate) fn map_bar(&mut self, boot: &mut Boot<impl AsRef<[u8]>>) -> Result {
         if self.chip() != Chip::Qcn6432 || self.boot() != boot.identity().boot {
             return Err(EINVAL);
         }
@@ -332,6 +343,56 @@ impl Armed {
             return Err(self);
         }
         drop(ManuallyDrop::into_inner(self.0));
+        Ok(())
+    }
+}
+
+#[pin_data]
+struct Shared {
+    boot: BootIdentity,
+    chip: Chip,
+    #[pin]
+    resources: Mutex<Option<Armed>>,
+}
+
+/// Shared serialized access to the sole physical resource owner. The
+/// WLFW worker and recovery retain clones, never separate allocations.
+#[derive(Clone)]
+pub(crate) struct Owner(Arc<Shared>);
+
+impl Owner {
+    pub(crate) fn boot(&self) -> BootIdentity {
+        self.0.boot
+    }
+
+    pub(crate) fn chip(&self) -> Chip {
+        self.0.chip
+    }
+
+    pub(super) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Borrow the original resources only while this process lock is held.
+    /// No synchronous callback join or reentrant resource lock is allowed.
+    pub(super) fn with<R>(&self, f: impl FnOnce(&mut Armed) -> Result<R>) -> Result<R> {
+        let mut resources = self.0.resources.lock();
+        f(resources.as_mut().ok_or(ENODEV)?)
+    }
+
+    /// # Safety
+    /// Every callback and original register user has been retired. The
+    /// exact group proof must cover these original hardware resources.
+    pub(super) unsafe fn release(&self, proof: &GroupDrained<'_>) -> Result {
+        let mut resources = self.0.resources.lock();
+        let Some(armed) = resources.take() else {
+            return Ok(());
+        };
+        // SAFETY: caller provides the original callback and hardware fence.
+        if let Err(armed) = unsafe { armed.release(proof) } {
+            *resources = Some(armed);
+            return Err(EINVAL);
+        }
         Ok(())
     }
 }
