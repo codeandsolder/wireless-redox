@@ -161,9 +161,9 @@ impl Payload {
         match (self, extension) {
             (Self::Direct(buffer), None) => Ok(buffer),
             (Self::Extension(_), Some(mapping))
-                if mapping.length() == tcl::EXTENSION_BYTES as u32 =>
+                if mapping.length() == u32::from(tcl::EXTENSION_BYTES_U16) =>
             {
-                let length = NonZeroU16::new(tcl::EXTENSION_BYTES as u16).ok_or(Error::Geometry)?;
+                let length = NonZeroU16::new(tcl::EXTENSION_BYTES_U16).ok_or(Error::Geometry)?;
                 Ok(CommandBuffer::Extension(mapping.buffer(0, length)?))
             }
             _ => Err(Error::MappingMismatch),

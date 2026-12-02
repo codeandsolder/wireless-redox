@@ -187,6 +187,38 @@ impl Drop for Maps {
     }
 }
 
+// Keep the preallocated cookie slots small. Only an actual SG/override
+// packet allocates the larger extension owner. The usual one-buffer
+// transmission stores just its original mapping and DMA device inline.
+struct Single {
+    device: streaming::DeviceRef,
+    raw: RawMap,
+}
+
+impl Drop for Single {
+    fn drop(&mut self) {
+        // SAFETY: this is the sole transferred original DMA map.
+        unsafe {
+            wireless_redox_tx_unmap(
+                self.device.raw(),
+                self.raw.address,
+                self.raw.bytes.get(),
+                self.raw.fragment,
+            )
+        };
+    }
+}
+
+struct Extended {
+    _extension: streaming::Tx,
+    _maps: Maps,
+}
+
+enum Dma {
+    Direct(Single),
+    Extended(KBox<Extended>),
+}
+
 /// Upper-layer identity/accounting travels with the original skb, not
 /// the completion ring or current vdev selection.
 #[derive(Clone, Copy)]
@@ -197,8 +229,7 @@ pub struct Charge<M> {
 
 /// Field order also guarantees unmap-before-skb-free on aborted preparation.
 pub struct Mapped<M> {
-    extension: Option<streaming::Tx>,
-    maps: Maps,
+    dma: Dma,
     packet: Skb,
     charge: Charge<M>,
 }
@@ -212,13 +243,14 @@ impl<M> Mapped<M> {
     /// extension and packet before handing the original skb back.
     pub fn complete(self) -> (Skb, Charge<M>) {
         let Self {
-            extension,
-            maps,
+            dma,
             packet,
             charge,
         } = self;
-        drop(extension);
-        drop(maps);
+        match dma {
+            Dma::Direct(map) => drop(map),
+            Dma::Extended(owner) => drop(owner),
+        }
         (packet, charge)
     }
 }
@@ -274,10 +306,20 @@ impl Device {
         let payload = admission
             .mapped(&actual[..maps.count], mode)
             .map_err(|_| EINVAL)?;
-        let (extension, mapping) = match payload {
-            Payload::Direct(_) => (None, None),
+        let (dma, buffer) = match payload {
+            Payload::Direct(_) => {
+                let buffer = payload.buffer(None).map_err(|_| EINVAL)?;
+                let raw = maps.raw[0].take().ok_or(EINVAL)?;
+                (
+                    Dma::Direct(Single {
+                        device: self.dma.clone(),
+                        raw,
+                    }),
+                    buffer,
+                )
+            }
             Payload::Extension(bytes) => {
-                let size = NonZeroU16::new(tcl::EXTENSION_BYTES as u16).ok_or(EINVAL)?;
+                let size = NonZeroU16::new(tcl::EXTENSION_BYTES_U16).ok_or(EINVAL)?;
                 let extension = streaming::Tx::prepare(self.dma.clone(), size, |target| {
                     target.copy_from_slice(&bytes);
                     Ok(())
@@ -285,18 +327,24 @@ impl Device {
                 let window = extension.window();
                 let mapping = Mapping::new(window.address(), NonZeroU32::from(size))
                     .map_err(|_| EOVERFLOW)?;
-                (Some(extension.into_owner()), Some(mapping))
+                let buffer = payload.buffer(Some(mapping)).map_err(|_| EINVAL)?;
+                let extended = KBox::new(
+                    Extended {
+                        _extension: extension.into_owner(),
+                        _maps: maps,
+                    },
+                    GFP_ATOMIC,
+                )?;
+                (Dma::Extended(extended), buffer)
             }
         };
-        let buffer = payload.buffer(mapping).map_err(|_| EINVAL)?;
         policy.command(0, buffer).map_err(|_| EINVAL)?;
         Ok(Prepared {
             boot: self.boot,
             buffer,
             policy,
             owner: Some(Mapped {
-                extension,
-                maps,
+                dma,
                 packet: input.take().ok_or(EINVAL)?,
                 charge: Charge {
                     context,

@@ -13,7 +13,8 @@ use crate::cookie::Cookie;
 
 pub const COMMAND_WORDS: u32 = 8;
 pub const COMMAND_BYTES: usize = COMMAND_WORDS as usize * 4;
-pub const EXTENSION_BYTES: usize = 72;
+pub const EXTENSION_BYTES_U16: u16 = 72;
+pub const EXTENSION_BYTES: usize = EXTENSION_BYTES_U16 as usize;
 pub const EXTENSION_BUFFERS: usize = 6;
 const DMA_LIMIT: u64 = 1 << 40;
 
