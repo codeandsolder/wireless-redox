@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let bytes = words.map(u32::to_le_bytes);
         let note = Notification::parse(bytes.iter().map(<[u8; 4]>::as_slice))
             .map_err(|error| format!("{error:?}"))?;
-        let mut stats = [(0_u8, 0_u8); 2];
+        let mut totals = [(0_u8, 0_u8); 2];
         for record in note.records() {
             match record {
                 Record::Pair { wlan } => write!(out, "P{wlan} ")?,
@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     attempts,
                     status,
                 } => {
-                    let slot = &mut stats[usize::from(u32::from(wlan) == b)];
+                    let slot = &mut totals[usize::from(u32::from(wlan) == b)];
                     slot.0 += attempts.saturating_sub(1);
                     slot.1 += u8::from(status != 0);
                 }
@@ -52,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(
             out,
             "S{a}:{}:{} S{b}:{}:{}",
-            stats[0].0, stats[0].1, stats[1].0, stats[1].1
+            totals[0].0, totals[0].1, totals[1].0, totals[1].1
         )?;
     }
     out.flush()?;

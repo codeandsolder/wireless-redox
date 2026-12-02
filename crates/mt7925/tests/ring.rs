@@ -422,7 +422,7 @@ mod data_tx {
         generation: NonZeroU64::MIN.saturating_add(1),
     };
 
-    fn release(id: u16) -> Release {
+    const fn release(id: u16) -> Release {
         Release { id, wlan: Some(17) }
     }
 
@@ -651,7 +651,6 @@ mod data_tx {
         let (ticket, ()) = check(pool.reserve_with(|_| Ok::<_, ()>((Owner(&count), ()))))?;
         check(pool.publish(ticket))?;
         let _ = check(pool.reserve_with(|_| Ok::<_, ()>((Owner(&count), ()))))?;
-        drop(pool);
         drop(slots);
         assert_eq!(count.get(), 1);
         Ok(())
