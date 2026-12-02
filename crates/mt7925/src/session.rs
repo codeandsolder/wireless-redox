@@ -101,6 +101,22 @@ pub struct Session {
 }
 
 impl Session {
+    /// The epoch of this serialized device session.
+    #[must_use = "match the RX and boot device generation"]
+    pub const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    #[must_use = "do not negotiate firmware ownership while a command is active"]
+    pub const fn is_idle(&self) -> bool {
+        matches!(self.state, State::Idle)
+    }
+
+    /// A transport-wide fault invalidates even an otherwise idle session.
+    pub const fn invalidate(&mut self) {
+        self.state = State::Faulted;
+    }
+
     #[must_use = "retain a single owner per live device epoch"]
     pub const fn new(epoch: Epoch) -> Self {
         Self {

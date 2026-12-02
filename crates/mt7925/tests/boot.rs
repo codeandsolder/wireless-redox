@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use std::{cell::Cell, collections::BTreeMap, num::NonZeroU64, rc::Rc};
+use wireless_mt7925::{
+    boot::{Boot, DownloadError, Error, Phase, State, Time},
+    dma,
+    firmware::{Patch, PatchOutcome, Ram},
+    mmio::{Address, Io, Registers},
+    pci::{RINGS, RingMemory},
+    session::{Epoch, Event, Session},
+    transport::{Link, Publication, Received, SessionTransport},
+};
+
+const DEVICE: NonZeroU64 = NonZeroU64::MIN;
+const EPOCH: Epoch = Epoch {
+    device: DEVICE,
+    generation: NonZeroU64::MIN,
+};
+const LP: u32 = 0xe_0010;
+const MISC: u32 = 0xe_00f0;
+const RESET: u32 = 0xf_0140;
+const L1: u32 = 0x15_5024;
+
+#[derive(Debug, Default)]
+struct Clock(u64);
+impl Time for Clock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+    fn sleep_ms(&mut self, milliseconds: u64) {
+        self.0 += milliseconds;
+    }
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+enum Fault {
+    #[default]
+    None,
+    FirmwareOwn,
+    DriverOwn,
+    Reset,
+    Unplug,
+}
+
+#[derive(Debug)]
+struct Mock {
+    words: BTreeMap<u32, u32>,
+    writes: Vec<(u32, u32)>,
+    misc: Rc<Cell<u32>>,
+    chip: u32,
+    fault: Fault,
+    own_requests: usize,
+}
+
+impl Mock {
+    fn new() -> Self {
+        Self {
+            words: BTreeMap::new(),
+            writes: Vec::new(),
+            misc: Rc::new(Cell::new(0)),
+            chip: 0x7925,
+            fault: Fault::None,
+            own_requests: 0,
+        }
+    }
+
+    fn key(&self, offset: u32) -> u32 {
+        if (0x13_0000..0x14_0000).contains(&offset) {
+            (self.words.get(&L1).copied().unwrap_or_default() & 0xffff_0000) | (offset - 0x13_0000)
+        } else {
+            offset
+        }
+    }
+
+    fn get(&self, offset: u32) -> u32 {
+        self.words.get(&offset).copied().unwrap_or_default()
+    }
+}
+
+impl Io for Mock {
+    type Error = u8;
+    fn read32(&mut self, offset: u32) -> Result<u32, u8> {
+        if self.fault == Fault::Unplug {
+            return Ok(u32::MAX);
+        }
+        Ok(match self.key(offset) {
+            MISC => self.misc.get(),
+            0x7001_0200 => self.chip,
+            0x7001_0204 => 0x1234,
+            key => self.get(key),
+        })
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), u8> {
+        let key = self.key(offset);
+        self.writes.push((key, value));
+        if key == LP {
+            self.own_requests += 1;
+            let value = match value {
+                1 if self.fault != Fault::FirmwareOwn => 4,
+                2 if self.fault != Fault::DriverOwn => 0,
+                _ => self.get(key),
+            };
+            self.words.insert(key, value);
+        } else if key == RESET {
+            self.words.insert(
+                key,
+                if value & 1 != 0 && self.fault != Fault::Reset {
+                    value | 16
+                } else {
+                    value & !16
+                },
+            );
+        } else {
+            self.words.insert(key, value);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct MockLink {
+    epoch: Epoch,
+    misc: Rc<Cell<u32>>,
+    last: Option<(u8, u8, u8)>,
+    commands: Vec<u8>,
+    scatter: Vec<Vec<u8>>,
+    flushes: usize,
+    clock: u64,
+    power_ready: bool,
+    final_ready: bool,
+}
+
+impl MockLink {
+    const fn new(epoch: Epoch, misc: Rc<Cell<u32>>) -> Self {
+        Self {
+            epoch,
+            misc,
+            last: None,
+            commands: Vec::new(),
+            scatter: Vec::new(),
+            flushes: 0,
+            clock: 0,
+            power_ready: true,
+            final_ready: true,
+        }
+    }
+}
+
+impl Link for MockLink {
+    type Error = u8;
+
+    fn publish(
+        &mut self,
+        ring: wireless_mt7925::pci::RingKind,
+        header: &[u8],
+        payload: &[u8],
+    ) -> Result<(), Publication<u8>> {
+        use wireless_mt7925::pci::RingKind;
+        if ring == RingKind::TxFirmware {
+            assert_eq!(header, []);
+            self.scatter.push(payload.to_vec());
+            return Ok(());
+        }
+        assert_eq!(ring, RingKind::TxMcu);
+        let id = header[36];
+        self.commands.push(id);
+        if id == 4 {
+            assert_eq!(payload, [1, 0, 0, 0]);
+            if self.power_ready {
+                self.misc.set(1);
+            }
+            return Ok(());
+        }
+        if id == 2 && self.final_ready {
+            self.misc.set(3);
+        }
+        let status = match id {
+            0x10 if payload[0] == 1 => 2,
+            0x10 => 3,
+            _ => 0,
+        };
+        self.last = Some((id, header[39], status));
+        Ok(())
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock
+    }
+
+    fn receive(&mut self, scratch: &mut [u8], deadline_ms: u64) -> Result<Option<Received>, u8> {
+        let Some((id, seq, status)) = self.last.take() else {
+            self.clock = deadline_ms;
+            return Ok(None);
+        };
+        self.clock += 1;
+        scratch[..44].fill(0);
+        scratch[37] = seq;
+        scratch[40] = status;
+        Ok(Some(Received {
+            epoch: self.epoch,
+            len: if matches!(id, 7 | 0x10) { 41 } else { 44 },
+        }))
+    }
+
+    fn event(&mut self, _: Event<'_>) -> Result<(), u8> {
+        Err(1)
+    }
+
+    fn flush_firmware(&mut self, _: u64) -> Result<(), u8> {
+        self.flushes += 1;
+        Ok(())
+    }
+}
+
+fn check<T, E: core::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
+    result.map_err(|error| format!("{error:?}"))
+}
+
+fn dma_running(regs: &mut Registers<Mock>) -> Result<dma::Controller, String> {
+    let mut ctrl = dma::Controller::new();
+    check(ctrl.begin_stop(regs))?;
+    assert!(check(ctrl.poll_stopped(regs))?);
+    let mut rings = [check(RingMemory::new(
+        RINGS[0],
+        0x1_0000,
+        RINGS[0].spec().count * 16,
+    ))?; 5];
+    for (index, kind) in RINGS.into_iter().enumerate() {
+        let base = (u64::try_from(index).map_err(|e| e.to_string())? + 1) * 0x1_0000;
+        rings[index] = check(RingMemory::new(kind, base, kind.spec().count * 16))?;
+    }
+    check(ctrl.configure(regs, rings, false))?;
+    for kind in RINGS.into_iter().filter(|kind| !kind.is_tx()) {
+        check(regs.write(Address::Bar(kind.spec().registers.cpu_index), 8))?;
+    }
+    check(ctrl.start(regs))?;
+    Ok(ctrl)
+}
+
+fn images() -> ([u8; 161], [u8; 77]) {
+    let mut patch = [0; 161];
+    for (offset, value) in [
+        (44, 1_u32),
+        (96, 2),
+        (100, 160),
+        (104, 1),
+        (108, 0x90_0000),
+        (112, 1),
+    ] {
+        patch[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    patch[160] = 0x55;
+    let mut ram = [0; 77];
+    ram[0] = 0x66;
+    ram[17..21].copy_from_slice(&0x90_d000_u32.to_le_bytes());
+    ram[21..25].copy_from_slice(&1_u32.to_le_bytes());
+    ram[25] = 0x20;
+    ram[43] = 1;
+    (patch, ram)
+}
+
+#[test]
+fn complete_boot_and_runtime_ownership() -> Result<(), String> {
+    let backend = Mock::new();
+    let misc = Rc::clone(&backend.misc);
+    let mut regs = Registers::new(backend, 0x20_0000);
+    let mut clock = Clock::default();
+    let mut boot = Boot::new(DEVICE);
+    let chip = check(boot.reset_after_fence(&mut regs, &mut clock, EPOCH, true))?;
+    assert_eq!(chip.id, 0x7925);
+    assert_eq!(chip.revision, 0x34);
+    assert_eq!(clock.0, 52);
+    assert_eq!(boot.state(), State::Reset);
+    let ctrl = dma_running(&mut regs)?;
+    let (patch, ram) = images();
+    let pair = (check(Patch::parse(&patch))?, check(Ram::parse(&ram))?);
+    let mut session = Session::new(EPOCH);
+    let mut link = MockLink::new(EPOCH, misc);
+    let mut scratch = [0; 64];
+    {
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert_eq!(
+            check(boot.download(&mut regs, &mut clock, &ctrl, &mut transport, pair, true))?,
+            PatchOutcome::Downloaded
+        );
+    }
+    assert_eq!(boot.state(), State::Ready);
+    assert_eq!(clock.0, 54);
+    assert_eq!(link.commands, [4, 0x10, 5, 7, 0x10, 1, 2]);
+    assert_eq!(link.scatter, [vec![0x55], vec![0x66]]);
+    assert_eq!(link.flushes, 2);
+    assert_eq!(boot.epoch(), Some(EPOCH));
+    check(boot.release_to_firmware(&mut regs, &mut clock))?;
+    assert_eq!(boot.state(), State::FirmwareOwned);
+    check(boot.regain_from_firmware(&mut regs, &mut clock, true))?;
+    assert_eq!(boot.state(), State::ResumePending);
+    check(regs.write(Address::Bar(0x2120), 0))?;
+    assert_eq!(
+        boot.resume_after_dma(&mut regs, &ctrl),
+        Err(Error::ReinitRequired)
+    );
+    check(regs.write(Address::Bar(0x2120), 2))?;
+    check(boot.resume_after_dma(&mut regs, &ctrl))?;
+    assert_eq!(boot.state(), State::Ready);
+    let backend = regs.into_backend();
+    assert_eq!(backend.get(0x1801_1100), 2);
+    assert_eq!(backend.get(0x1_0194), 1 << 8);
+    assert_eq!(backend.own_requests, 6);
+    Ok(())
+}
+
+#[test]
+fn ownership_reset_and_identity_failures_are_bounded() {
+    for case in 0..5 {
+        let mut backend = Mock::new();
+        let (expected, duration) = match case {
+            0 => {
+                backend.fault = Fault::FirmwareOwn;
+                (Error::Timeout(Phase::FirmwareOwnership), 500)
+            }
+            1 => {
+                backend.fault = Fault::DriverOwn;
+                (Error::Timeout(Phase::DriverOwnership), 520)
+            }
+            2 => {
+                backend.fault = Fault::Reset;
+                (Error::Timeout(Phase::Reset), 552)
+            }
+            3 => {
+                backend.chip = 0x7927;
+                (Error::UnexpectedChip(0x7927), 2)
+            }
+            _ => {
+                backend.fault = Fault::Unplug;
+                (Error::Unavailable, 0)
+            }
+        };
+        let mut regs = Registers::new(backend, 0x20_0000);
+        let mut clock = Clock::default();
+        let mut boot = Boot::new(DEVICE);
+        assert_eq!(
+            boot.reset_after_fence(&mut regs, &mut clock, EPOCH, true),
+            Err(expected)
+        );
+        assert_eq!(clock.0, duration);
+        assert_eq!(boot.state(), State::Faulted);
+        assert_eq!(
+            boot.reset_after_fence(&mut regs, &mut clock, EPOCH, true),
+            Err(Error::WrongEpoch)
+        );
+        let backend = regs.into_backend();
+        if case <= 1 {
+            assert_eq!(backend.own_requests, if case == 0 { 10 } else { 11 });
+        }
+    }
+}
+
+#[test]
+fn boot_admission_requires_matching_epoch_and_running_dma() -> Result<(), String> {
+    let backend = Mock::new();
+    let misc = Rc::clone(&backend.misc);
+    let mut regs = Registers::new(backend, 0x20_0000);
+    let mut clock = Clock::default();
+    let mut boot = Boot::new(DEVICE);
+    check(boot.reset_after_fence(&mut regs, &mut clock, EPOCH, false))?;
+    let (patch, ram) = images();
+    let pair = (check(Patch::parse(&patch))?, check(Ram::parse(&ram))?);
+    let other = Epoch {
+        generation: NonZeroU64::MIN.saturating_add(1),
+        ..EPOCH
+    };
+    let mut session = Session::new(other);
+    let mut link = MockLink::new(other, misc);
+    let mut scratch = [0; 64];
+    let ctrl = dma::Controller::new();
+    {
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert_eq!(
+            boot.download(&mut regs, &mut clock, &ctrl, &mut transport, pair, false),
+            Err(DownloadError::Boot(Error::WrongEpoch))
+        );
+    }
+    session = Session::new(EPOCH);
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    assert_eq!(
+        boot.download(&mut regs, &mut clock, &ctrl, &mut transport, pair, false),
+        Err(DownloadError::Boot(Error::DmaState(dma::State::Unknown)))
+    );
+    assert_eq!(boot.state(), State::Reset);
+    assert_eq!(link.commands, [] as [u8; 0]);
+    Ok(())
+}
+
+#[test]
+fn download_ready_and_final_ready_timeouts_fault_session() -> Result<(), String> {
+    for initial in [false, true] {
+        let backend = Mock::new();
+        let misc = Rc::clone(&backend.misc);
+        let mut regs = Registers::new(backend, 0x20_0000);
+        let mut clock = Clock::default();
+        let mut boot = Boot::new(DEVICE);
+        check(boot.reset_after_fence(&mut regs, &mut clock, EPOCH, false))?;
+        let ctrl = dma_running(&mut regs)?;
+        let (patch, ram) = images();
+        let pair = (check(Patch::parse(&patch))?, check(Ram::parse(&ram))?);
+        let mut session = Session::new(EPOCH);
+        let mut link = MockLink::new(EPOCH, misc);
+        link.power_ready = initial;
+        link.final_ready = false;
+        let mut scratch = [0; 64];
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        let phase = if initial {
+            Phase::FirmwareReady
+        } else {
+            Phase::DownloadReady
+        };
+        assert_eq!(
+            boot.download(&mut regs, &mut clock, &ctrl, &mut transport, pair, false),
+            Err(DownloadError::Boot(Error::Timeout(phase)))
+        );
+        assert_eq!(clock.0, if initial { 1550 } else { 1050 });
+        assert_eq!(boot.state(), State::Faulted);
+        assert_eq!(
+            transport.send(wireless_mt7925::mcu::Command::FirmwareScatter, &[1]),
+            Err(wireless_mt7925::transport::Error::Session(
+                wireless_mt7925::session::Error::RecoveryRequired
+            ))
+        );
+        assert_eq!(link.commands.len(), if initial { 7 } else { 1 });
+    }
+    Ok(())
+}
