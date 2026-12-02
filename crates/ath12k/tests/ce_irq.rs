@@ -373,13 +373,13 @@ fn poll_fault_beats_retrigger_and_close_joins_running_poll() -> Result<(), Error
 }
 
 fn hybrid_inventory() -> Result<Lines, Error> {
-    let [a, b, c, d, e] = [100, 103, 106, 109, 115].map(NonZeroU32::new);
+    let [first, second, third, fourth, fifth] = [100, 103, 106, 109, 115].map(NonZeroU32::new);
     Lines::hybrid([
-        a.ok_or(Error::Inventory)?,
-        b.ok_or(Error::Inventory)?,
-        c.ok_or(Error::Inventory)?,
-        d.ok_or(Error::Inventory)?,
-        e.ok_or(Error::Inventory)?,
+        first.ok_or(Error::Inventory)?,
+        second.ok_or(Error::Inventory)?,
+        third.ok_or(Error::Inventory)?,
+        fourth.ok_or(Error::Inventory)?,
+        fifth.ok_or(Error::Inventory)?,
     ])
 }
 
