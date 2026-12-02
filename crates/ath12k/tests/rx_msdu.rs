@@ -653,7 +653,7 @@ fn failed_sync_still_earns_refill_and_discards_the_incomplete_chain() -> Result<
         assert_eq!(budget.refill()[1], 2);
         assert_eq!(budget.completed(), 1);
         assert_eq!(io.rejected, 1);
-        assert!(io.delivered.is_empty());
+        assert_eq!(io.delivered, [] as [(u8, u16, usize); 0]);
         assert!(assembler.ends().is_none());
         assert_eq!(*drops.borrow(), [0, 1]);
         Ok(())
