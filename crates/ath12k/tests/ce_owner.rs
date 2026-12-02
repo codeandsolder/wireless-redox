@@ -1644,7 +1644,7 @@ fn lmac_memory(
         rings: [
             check(DmaRegion::new(0x1010_0000, 32768))?,
             check(DmaRegion::new(0x1012_0000, 65536))?,
-            check(DmaRegion::new(0x1014_0000, 129472))?,
+            check(DmaRegion::new(0x1014_0000, 129_472))?,
         ],
         write_pointers: check(DmaRegion::new(0x1016_0000, 256))?,
         monitor_msi: (chip == Chip::Qcn6432).then_some(Msi {
@@ -1827,40 +1827,7 @@ fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
         assert!(!transport.lmac_published());
         let frame = check(transport.prepare_lmac())?.ok_or("frame")?;
         let expected = frame.bytes()[8..].to_vec();
-        if step == Step::CompactFilter {
-            assert_eq!(
-                expected,
-                [
-                    0x1400_010c_u32,
-                    2048,
-                    0,
-                    0,
-                    0x0100_0000,
-                    0x0124_0000,
-                    13,
-                    128,
-                    0x0030_0000,
-                    0,
-                    0,
-                    0x0080_0000,
-                    0,
-                    0,
-                    0x0ffc,
-                    0x0001_3441,
-                    0
-                ]
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
-                .collect::<Vec<_>>()
-            );
-        } else {
-            let ring_index = match step {
-                Step::Refill => 0,
-                Step::MonitorBuffer => 1,
-                _ => 2,
-            };
-            assert_eq!(expected, check(rings.rings()[ring_index].setup().encode())?);
-        }
+        assert_lmac_payload(step, &expected, &rings)?;
         let length = check(u16::try_from(frame.bytes().len()))?;
         let owner = check(u32::try_from(index))? + 1;
         let mut pending = [Some(ce_owner::HtcSend {
@@ -1895,5 +1862,48 @@ fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
     assert!(transport.lmac_published());
     assert_eq!(transport.lmac_step(), Some(Step::Complete));
     assert!(check(transport.prepare_lmac())?.is_none());
+    Ok(())
+}
+
+fn assert_lmac_payload(
+    step: wireless_ath12k::dp_lmac::Step,
+    expected: &[u8],
+    rings: &wireless_ath12k::dp_lmac::Initialized,
+) -> Result<(), String> {
+    use wireless_ath12k::dp_lmac::Step;
+    if step == Step::CompactFilter {
+        assert_eq!(
+            expected,
+            [
+                0x1400_010c_u32,
+                2048,
+                0,
+                0,
+                0x0100_0000,
+                0x0124_0000,
+                13,
+                128,
+                0x0030_0000,
+                0,
+                0,
+                0x0080_0000,
+                0,
+                0,
+                0x0ffc,
+                0x0001_3441,
+                0
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+        );
+    } else {
+        let ring_index = match step {
+            Step::Refill => 0,
+            Step::MonitorBuffer => 1,
+            _ => 2,
+        };
+        assert_eq!(expected, check(rings.rings()[ring_index].setup().encode())?);
+    }
     Ok(())
 }
