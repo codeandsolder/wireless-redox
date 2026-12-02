@@ -306,13 +306,20 @@ fn fifo_reservation_publication_and_retirement() -> Result<(), String> {
         (full.reason, full.owner),
         (cookie_pool::Error::Exhausted, 77)
     );
+    let recovery = check(quiescence::fenced(epoch))?;
+    let proof = recovery.quiesced().ok_or("missing fence")?;
     for entry in 0..512 {
         assert_eq!(
-            check(pool.drain_quiesced(epoch, check(Cookie::new(10, entry))?))?,
+            check(pool.drain_quiesced(proof, check(Cookie::new(10, entry))?))?,
             Some(u32::from(entry))
         );
     }
     assert_eq!(pool.free(), 512);
+    let rejected = pool.reserve(77).err().ok_or("retired pool reopened")?;
+    assert_eq!(
+        (rejected.reason, rejected.owner),
+        (cookie_pool::Error::Inactive, 77)
+    );
     Ok(())
 }
 
@@ -436,3 +443,6 @@ fn occupied_pool_cannot_reinitialize_and_abandonment_does_not_unmap() -> Result<
     assert_eq!(dropped.get(), 0);
     Ok(())
 }
+
+#[path = "support/quiescence.rs"]
+mod quiescence;

@@ -313,17 +313,19 @@ fn quiesced_drain_and_unpublished_cancellation() -> Result<(), String> {
         .err()
         .ok_or_else(|| "published aggregate cancelled".to_owned())?;
     let mut extensions = Vec::new();
+    let recovery = check(quiescence::fenced(epoch))?;
+    let proof = recovery.quiesced().ok_or("missing fence")?;
     for (index, entry) in entries.iter().enumerate() {
         let identity = entry
             .identity()
             .ok_or_else(|| "missing identity".to_owned())?;
-        let segment = check(pool.drain_quiesced(epoch, identity.cookie))?
+        let segment = check(pool.drain_quiesced(proof, identity.cookie))?
             .ok_or_else(|| "owner missing".to_owned())?;
         let Owner::Segment(segment) = segment else {
             return Err("unexpected ordinary packet".to_owned());
         };
         let done = check(
-            aggregate.drain_quiesced(epoch, segment, |extension| extensions.push(extension)),
+            aggregate.drain_quiesced(proof, segment, |extension| extensions.push(extension)),
         )?;
         if index == 0 {
             assert!(done.is_none());
@@ -346,3 +348,6 @@ fn quiesced_drain_and_unpublished_cancellation() -> Result<(), String> {
     assert_eq!(check(prepared.cancel())?, 77);
     Ok(())
 }
+
+#[path = "support/quiescence.rs"]
+mod quiescence;

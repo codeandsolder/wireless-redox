@@ -315,11 +315,11 @@ impl<T> Aggregate<T> {
     /// Returns the original segment on wrong boot or aggregate state.
     pub fn drain_quiesced<E>(
         &mut self,
-        boot: BootIdentity,
+        proof: &crate::platform_lifecycle::Quiesced,
         segment: Segment<E>,
         cleanup: impl FnOnce(E),
     ) -> Result<Option<Completed<T>>, OwnerError<Segment<E>>> {
-        if boot != self.identity.boot {
+        if !proof.contains(self.identity.boot) {
             return Err(OwnerError {
                 reason: Error::WrongBoot,
                 owner: segment,

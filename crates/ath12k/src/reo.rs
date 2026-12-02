@@ -778,8 +778,8 @@ impl<T> Queue<T> {
     ///
     /// # Errors
     /// Returns the owner unchanged if the quiesced boot does not match.
-    pub fn reclaim_quiesced(self, boot: BootIdentity) -> Result<T, Self> {
-        if boot == self.allocation.id.boot {
+    pub fn reclaim_quiesced(self, proof: &crate::platform_lifecycle::Quiesced) -> Result<T, Self> {
+        if proof.contains(self.allocation.id.boot) {
             Ok(ManuallyDrop::into_inner(self.owner))
         } else {
             Err(self)

@@ -270,7 +270,9 @@ fn cancellation_and_quiesced_drain_retain_mapping_and_incarnation() -> TestResul
     );
     assert_eq!(table.pending(), 2);
     let mut drained = Vec::new();
-    table.drain_quiesced(|owner| drained.push(owner));
+    let recovery = check(quiescence::fenced(BOOT))?;
+    let proof = recovery.quiesced().ok_or("missing fence")?;
+    check(table.drain_quiesced(proof, |owner| drained.push(owner)))?;
     assert_eq!(drained.len(), 2);
     assert!(drained.iter().all(|p| p.status == Status::Reset));
     assert!(
@@ -318,3 +320,6 @@ fn completion_decode_checks_tlv_boundaries_and_descriptor_namespace() -> TestRes
     assert_eq!(Completion::parse(&out), Err(Error::Descriptor));
     Ok(())
 }
+
+#[path = "support/quiescence.rs"]
+mod quiescence;

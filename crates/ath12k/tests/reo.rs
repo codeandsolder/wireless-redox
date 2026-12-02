@@ -378,13 +378,23 @@ fn replacement_lookup_and_quiesced_boot_are_distinct() -> Result<(), Error> {
         }
     );
     queue = queue
-        .reclaim_quiesced(boot(1, 2)?)
+        .reclaim_quiesced(
+            quiescence::fenced(boot(1, 2)?)
+                .map_err(|_| Error::WrongState)?
+                .quiesced()
+                .ok_or(Error::WrongState)?,
+        )
         .err()
         .ok_or(Error::WrongState)?;
     assert_eq!(counter.get(), 0);
     // Model a reset that has actually quiesced the original device.
     let owner = queue
-        .reclaim_quiesced(boot(1, 1)?)
+        .reclaim_quiesced(
+            quiescence::fenced(boot(1, 1)?)
+                .map_err(|_| Error::WrongState)?
+                .quiesced()
+                .ok_or(Error::WrongState)?,
+        )
         .map_err(|_| Error::WrongState)?;
     drop(owner);
     assert_eq!(counter.get(), 1);
@@ -416,3 +426,6 @@ fn queue_dma_extent_and_tid_validation() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[path = "support/quiescence.rs"]
+mod quiescence;
