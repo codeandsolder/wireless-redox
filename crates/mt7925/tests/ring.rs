@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use std::{cell::RefCell, rc::Rc};
+use wireless_mt7925::{
+    descriptor::{Buffer, Error as DescriptorError, RawDescriptor, TxDescriptor},
+    pci::{RingKind, RingMemory},
+    ring::{Error, InitProblem, Io, Ring, Slot},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Event {
+    Write(usize, RawDescriptor),
+    PublishBarrier,
+    Producer(usize),
+    ReadConsumer,
+    ConsumeBarrier,
+    ReadRx(usize),
+}
+
+#[derive(Debug)]
+struct Device {
+    descriptors: Vec<RawDescriptor>,
+    events: Vec<Event>,
+    failure: Option<Event>,
+    consumer: u32,
+}
+
+#[derive(Clone, Debug)]
+struct Backend(Rc<RefCell<Device>>);
+
+impl Backend {
+    fn new(count: usize) -> Self {
+        Self(Rc::new(RefCell::new(Device {
+            descriptors: vec![RawDescriptor::FREE; count],
+            events: Vec::new(),
+            failure: None,
+            consumer: 0,
+        })))
+    }
+
+    fn record(&self, event: Event) -> Result<(), Event> {
+        let mut dev = self.0.borrow_mut();
+        dev.events.push(event);
+        if dev.failure == Some(event) {
+            dev.failure = None;
+            Err(event)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Io for Backend {
+    type Error = Event;
+
+    fn write_descriptor(&mut self, index: usize, descriptor: RawDescriptor) -> Result<(), Event> {
+        self.0.borrow_mut().descriptors[index] = descriptor;
+        self.record(Event::Write(index, descriptor))
+    }
+    fn publish_barrier(&mut self) -> Result<(), Event> {
+        self.record(Event::PublishBarrier)
+    }
+    fn write_producer(&mut self, index: usize) -> Result<(), Event> {
+        self.record(Event::Producer(index))
+    }
+    fn read_consumer(&mut self) -> Result<u32, Event> {
+        self.record(Event::ReadConsumer)?;
+        Ok(self.0.borrow().consumer)
+    }
+    fn consume_barrier(&mut self) -> Result<(), Event> {
+        self.record(Event::ConsumeBarrier)
+    }
+    fn read_rx_descriptor(&mut self, index: usize) -> Result<RawDescriptor, Event> {
+        self.record(Event::ReadRx(index))?;
+        Ok(self.0.borrow().descriptors[index])
+    }
+}
+
+fn check<T, E: core::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
+    result.map_err(|error| format!("{error:?}"))
+}
+
+fn slots(kind: RingKind) -> Vec<Slot<u32>> {
+    (0..kind.spec().count).map(|_| Slot::empty()).collect()
+}
+
+fn setup<'a>(
+    kind: RingKind,
+    slots: &'a mut [Slot<u32>],
+    initial: usize,
+) -> Result<(Ring<'a, Backend, u32>, Backend), String> {
+    let memory = check(RingMemory::new(kind, 0x10000, kind.spec().count * 16))?;
+    let backend = Backend::new(kind.spec().count);
+    let ring = check(Ring::new_after_reset(
+        memory,
+        slots,
+        initial,
+        backend.clone(),
+    ))?;
+    Ok((ring, backend))
+}
+
+#[test]
+fn tx_chain_publication_wrap_and_batched_retirement() -> Result<(), String> {
+    let kind = RingKind::TxFirmware;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, 126)?;
+    let first = check(Buffer::new(0x4000, 10))?;
+    let second = check(Buffer::new(0x8000, 20))?;
+    let pair = TxDescriptor::pair(first, second, false);
+    let last = TxDescriptor::single(first);
+    check(ring.stage_tx(pair, 1))?;
+    assert_eq!(ring.publish(), Err(Error::IncompleteChain));
+    assert_eq!(check(ring.poll_tx())?, None);
+    check(ring.stage_tx(last, 2))?;
+    assert_eq!(check(ring.cancel_last_staged())?, Some(2));
+    assert_eq!(ring.publish(), Err(Error::IncompleteChain));
+    check(ring.stage_tx(last, 3))?;
+    assert_eq!(check(ring.publish())?, 2);
+    assert_eq!(
+        backend.0.borrow().events,
+        [
+            Event::Write(126, pair.raw()),
+            Event::Write(127, last.raw()),
+            Event::Write(127, last.raw()),
+            Event::PublishBarrier,
+            Event::Producer(0),
+        ]
+    );
+    backend.0.borrow_mut().consumer = 0;
+    assert_eq!(check(ring.poll_tx())?, Some(1));
+    assert_eq!(check(ring.poll_tx())?, Some(3));
+    assert_eq!(check(ring.poll_tx())?, None);
+    assert_eq!(
+        &backend.0.borrow().events[5..],
+        [Event::ReadConsumer, Event::ConsumeBarrier]
+    );
+    assert_eq!(ring.queued(), 0);
+    Ok(())
+}
+
+#[test]
+fn tx_capacity_and_consumer_cannot_cross_unpublished() -> Result<(), String> {
+    let kind = RingKind::TxFirmware;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, 0)?;
+    let desc = TxDescriptor::single(check(Buffer::new(0x4000, 1))?);
+    for id in 0..126 {
+        check(ring.stage_tx(desc, id))?;
+    }
+    let error = ring.stage_tx(desc, 126).err().ok_or("full")?;
+    assert_eq!(error.error, Error::Full);
+    assert_eq!(error.owner, 126);
+    assert_eq!(check(ring.cancel_last_staged())?, Some(125));
+    assert_eq!(check(ring.publish())?, 125);
+    check(ring.stage_tx(desc, 125))?;
+    backend.0.borrow_mut().consumer = 126;
+    assert_eq!(ring.poll_tx(), Err(Error::CompletionOutsidePublished));
+    assert!(ring.is_faulted());
+    assert_eq!(ring.drain_next(), Err(Error::NotDraining));
+    ring.begin_drain_after_fence();
+    for id in 0..126 {
+        assert_eq!(check(ring.drain_next())?, Some(id));
+    }
+    assert_eq!(check(ring.drain_next())?, None);
+    Ok(())
+}
+
+#[test]
+fn failed_write_barrier_and_ambiguous_doorbell() -> Result<(), String> {
+    let kind = RingKind::TxFirmware;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, 0)?;
+    let desc = TxDescriptor::single(check(Buffer::new(0x4000, 1))?);
+    backend.0.borrow_mut().failure = Some(Event::Write(0, desc.raw()));
+    let failure = ring.stage_tx(desc, 42).err().ok_or("write failure")?;
+    assert_eq!(failure.owner, 42);
+    assert_eq!(failure.error, Error::Io(Event::Write(0, desc.raw())));
+    assert_eq!(ring.queued(), 0);
+    check(ring.stage_tx(desc, 42))?;
+    backend.0.borrow_mut().failure = Some(Event::PublishBarrier);
+    assert_eq!(ring.publish(), Err(Error::Io(Event::PublishBarrier)));
+    assert_eq!(ring.published(), 0);
+    assert!(!ring.is_faulted());
+    check(ring.stage_tx(desc, 43))?;
+    backend.0.borrow_mut().failure = Some(Event::Producer(2));
+    assert_eq!(ring.publish(), Err(Error::Io(Event::Producer(2))));
+    assert!(ring.is_faulted());
+    assert_eq!(ring.poll_tx(), Err(Error::Faulted));
+    assert_eq!(ring.cancel_last_staged(), Err(Error::Faulted));
+    assert_eq!(ring.queued(), 2);
+    ring.begin_drain_after_fence();
+    assert_eq!(check(ring.drain_next())?, Some(42));
+    assert_eq!(check(ring.drain_next())?, Some(43));
+    assert_eq!(check(ring.drain_next())?, None);
+    Ok(())
+}
+
+#[test]
+fn non_power_of_two_rx_wrap_and_invalid_extent() -> Result<(), String> {
+    let kind = RingKind::RxData;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, 1535)?;
+    let buf = check(Buffer::new(0x4000, 1024))?;
+    assert_eq!(ring.poll_tx(), Err(Error::WrongDirection));
+    check(ring.stage_rx(buf, 1))?;
+    check(ring.stage_rx(buf, 2))?;
+    assert_eq!(check(ring.publish())?, 2);
+    assert_eq!(backend.0.borrow().events[3], Event::Producer(1));
+    assert_eq!(check(ring.poll_rx())?, None);
+    backend.0.borrow_mut().descriptors[1535] = RawDescriptor([0, (3 << 30) | (512 << 16), 0, 9]);
+    let received = check(ring.poll_rx())?.ok_or("RX completion")?;
+    assert_eq!(received.owner, 1);
+    assert_eq!(received.buffer, buf);
+    assert_eq!(received.completion.len, 512);
+    assert!(received.completion.last);
+    backend.0.borrow_mut().descriptors[0] = RawDescriptor([0, (1 << 31) | (1025 << 16), 0, 0]);
+    assert_eq!(
+        ring.poll_rx(),
+        Err(Error::Descriptor(DescriptorError::RxLengthExceedsBuffer))
+    );
+    assert!(ring.is_faulted());
+    ring.begin_drain_after_fence();
+    assert_eq!(check(ring.drain_next())?, Some(2));
+    assert_eq!(check(ring.drain_next())?, None);
+    Ok(())
+}
+
+#[test]
+fn invalid_index_and_barrier_never_retire_owner() -> Result<(), String> {
+    let kind = RingKind::TxFirmware;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, 0)?;
+    let desc = TxDescriptor::single(check(Buffer::new(0x4000, 1))?);
+    check(ring.stage_tx(desc, 1))?;
+    check(ring.publish())?;
+    backend.0.borrow_mut().consumer = 1;
+    backend.0.borrow_mut().failure = Some(Event::ConsumeBarrier);
+    assert_eq!(ring.poll_tx(), Err(Error::Io(Event::ConsumeBarrier)));
+    assert_eq!(ring.published(), 1);
+    backend.0.borrow_mut().consumer = u32::MAX;
+    assert_eq!(ring.poll_tx(), Err(Error::InvalidConsumer(u32::MAX)));
+    assert!(ring.is_faulted());
+    ring.begin_drain_after_fence();
+    assert_eq!(check(ring.drain_next())?, Some(1));
+    Ok(())
+}
+
+#[test]
+fn initial_storage_is_exact() -> Result<(), String> {
+    let kind = RingKind::TxFirmware;
+    let memory = check(RingMemory::new(kind, 0, 2048))?;
+    let backend = Backend::new(128);
+    let mut storage = slots(kind);
+    let fail = Ring::new_after_reset(memory, &mut storage[..127], 0, backend.clone())
+        .err()
+        .ok_or("storage error")?;
+    assert_eq!(fail.problem, InitProblem::Storage);
+    let fail = Ring::new_after_reset(memory, &mut storage, 128, backend)
+        .err()
+        .ok_or("index error")?;
+    assert_eq!(fail.problem, InitProblem::InitialIndex);
+    Ok(())
+}
