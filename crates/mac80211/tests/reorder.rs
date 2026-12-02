@@ -336,7 +336,7 @@ fn complete_receive_needs_no_split_owner_and_replaces_stale_partial()
     )?;
     let mut events = Vec::new();
     rx.receive_complete(seq(101), 7, 0, |event| events.push(event));
-    assert!(events.is_empty());
+    assert_eq!(events, []);
     rx.receive_complete(seq(100), 6, 1, |event| events.push(event));
     assert_eq!(
         events,

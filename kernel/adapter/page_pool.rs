@@ -139,9 +139,10 @@ impl Pool {
 
     /// Retire only in process context after a group fence. If completed
     /// Rust-owned pages are still held by upper layers, leave the original pool intact.
-    /// Linux 6.18 page_pool_destroy synchronously unmaps outstanding pages
-    /// in page_pool_scrub; skb-owned references can outlive that DMA fence.
-    /// The kernel retains its pool/device reference until their final return.
+    /// With DMA-index tracking enabled, Linux 6.18 page_pool_destroy
+    /// unmaps outstanding pages in page_pool_scrub. The kernel retains the
+    /// pool until skb-owned references return; our bound-device reference
+    /// remains live through the synchronous DMA teardown.
     pub fn release(&mut self, proof: &Quiesced) -> Result {
         let Some(inner) = self.inner.as_ref() else {
             return Ok(());

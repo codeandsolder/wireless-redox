@@ -269,6 +269,11 @@ struct page_pool *wireless_redox_rx_pool_create(struct device *dev, u32 count)
 	};
 
 	BUILD_BUG_ON(REDOX_RX_HEADROOM + REDOX_RX_BYTES > PAGE_SIZE);
+	/* RX skbs may outlive the driver. This kernel must track outstanding
+	 * page-pool DMA maps so destruction unmaps them before device teardown.
+	 */
+	if (!PP_DMA_INDEX_BITS)
+		return ERR_PTR(-EOPNOTSUPP);
 	return page_pool_create(&params);
 }
 
