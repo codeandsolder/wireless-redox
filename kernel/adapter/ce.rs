@@ -21,7 +21,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     ce_hw::{self, DeviceSetup, Initialized, PIPE_COUNT},
-    cookie_hw, dp_hw, dp_lmac,
+    cookie_hw, dp_hw, dp_idle, dp_lmac,
     mmio::{self, FixedWindows},
     platform_lifecycle::Quiesced,
     srng_hw::{self, DmaRegion, Register, Space},
@@ -551,6 +551,63 @@ pub fn initialize_datapath(
 }
 
 #[derive(Debug)]
+pub enum IdleInitFailure {
+    Resource(Error),
+    Setup(dp_idle::Error),
+    Io(dp_idle::InitError<Error>),
+}
+
+/// Publish the hardware idle list from the actual ring and aligned link
+/// bank allocations. The original armed storage survives partial failures.
+pub fn initialize_idle<'slots>(
+    hardware: &dp_hw::Initialized,
+    device: u8,
+    mapping: &Mapping,
+    pointers: &ReadPointers,
+    allocations: &mut [Armed],
+    slots: &'slots mut [wireless_ath12k::rx_link::State],
+) -> core::result::Result<dp_idle::Initialized<'slots>, IdleInitFailure> {
+    let boot = hardware.init().boot();
+    if mapping.boot != boot
+        || pointers.table.storage.boot != boot
+        || pointers.table.storage.region != hardware.read_pointers()
+        || pointers.table.retired.load(Ordering::Acquire)
+        || !pointers.umac_claimed.load(Ordering::Acquire)
+        || allocations.iter().any(|allocation| allocation.boot != boot)
+    {
+        return Err(IdleInitFailure::Resource(EINVAL));
+    }
+    let (ring, banks) = allocations
+        .split_first()
+        .ok_or(IdleInitFailure::Resource(EINVAL))?;
+    let ring = ring.region;
+    let mut regions = [ring; dp_idle::MAX_BANKS];
+    let regions = regions
+        .get_mut(..banks.len())
+        .ok_or(IdleInitFailure::Resource(EINVAL))?;
+    for (region, bank) in regions.iter_mut().zip(banks) {
+        *region = bank.region;
+    }
+    let plan =
+        dp_idle::Plan::new(hardware, device, ring, regions).map_err(IdleInitFailure::Setup)?;
+    let pointer_words = [plan.parameters().remote];
+    if pointers.idle_claimed.swap(true, Ordering::AcqRel) {
+        return Err(IdleInitFailure::Resource(EBUSY));
+    }
+    let prepared = plan.prepare(slots).map_err(IdleInitFailure::Setup)?;
+    let mut io = DatapathInitializer {
+        base: Initializer {
+            mapping,
+            allocations,
+        },
+        pointers,
+        pointer_words: &pointer_words,
+        write_pointers: None,
+    };
+    prepared.initialize(&mut io).map_err(IdleInitFailure::Io)
+}
+
+#[derive(Debug)]
 pub enum LmacInitFailure {
     Resource(Error),
     Setup(dp_lmac::Error),
@@ -635,6 +692,31 @@ impl srng_hw::Io for DatapathInitializer<'_> {
 
     fn publish_dma(&mut self) -> Result {
         srng_hw::Io::publish_dma(&mut self.base)
+    }
+}
+
+impl dp_idle::Io for DatapathInitializer<'_> {
+    fn write_entry(&mut self, region: DmaRegion, bytes: [u8; 8]) -> Result {
+        if region.bytes() != 8 {
+            return Err(EINVAL);
+        }
+        let allocation = self
+            .base
+            .allocations
+            .iter()
+            .find(|allocation| allocation.region.word_range(region).is_ok())
+            .ok_or(EINVAL)?;
+        let word = allocation
+            .region
+            .word_range(region)
+            .map_err(|_| EINVAL)?
+            .start;
+        let [a, b, c, d, e, f, g, h] = bytes;
+        let low = u32::from_le_bytes([a, b, c, d]).to_le();
+        let high = u32::from_le_bytes([e, f, g, h]).to_le();
+        let allocation = &*allocation.allocation;
+        kernel::dma_write!(allocation, word, = low)?;
+        kernel::dma_write!(allocation, word + 1, = high)
     }
 }
 
@@ -797,6 +879,7 @@ impl Drop for SharedPointerStorage {
 pub struct ReadPointers {
     table: SharedPointerStorage,
     umac_claimed: AtomicBool,
+    idle_claimed: AtomicBool,
     umac_bound: AtomicBool,
     lmac_claimed: AtomicBool,
     lmac_bound: AtomicBool,
@@ -813,6 +896,7 @@ impl ReadPointers {
             .write(Self {
                 table: SharedPointerStorage::new(storage),
                 umac_claimed: AtomicBool::new(false),
+                idle_claimed: AtomicBool::new(false),
                 umac_bound: AtomicBool::new(false),
                 lmac_claimed: AtomicBool::new(false),
                 lmac_bound: AtomicBool::new(false),
