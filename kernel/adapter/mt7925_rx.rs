@@ -143,25 +143,28 @@ impl Queued {
         tables: &KeyTables<'_, K>,
     ) -> core::result::Result<Self, ReceiveError> {
         let count = frame.owner_count();
-        let mut inline = [&[][..]; 2];
-        let mut allocated;
-        let slices = if count <= 1 {
-            &mut inline[..]
-        } else {
-            allocated = scratch(count.checked_add(1).ok_or(EOVERFLOW)?)?;
-            allocated.as_mut_slice()
-        };
-        let input = Input {
-            metadata: frame.metadata(),
-            format: frame.plan().format(),
-            first_info: frame.first_info(),
-            bytes: frame.span(slices)?,
-        };
-        let binding = rx_admission::capture(epoch, link, input, policy, tables)?;
-        let fragment = if binding.fragmented() {
-            Some(binding.fragment(input)?)
-        } else {
-            None
+        let (binding, fragment) = {
+            let mut inline = [&[][..]; 2];
+            let mut allocated;
+            let slices = if count <= 1 {
+                &mut inline[..]
+            } else {
+                allocated = scratch(count.checked_add(1).ok_or(EOVERFLOW)?)?;
+                allocated.as_mut_slice()
+            };
+            let input = Input {
+                metadata: frame.metadata(),
+                format: frame.plan().format(),
+                first_info: frame.first_info(),
+                bytes: frame.span(slices)?,
+            };
+            let binding = rx_admission::capture(epoch, link, input, policy, tables)?;
+            let fragment = if binding.fragmented() {
+                Some(binding.fragment(input)?)
+            } else {
+                None
+            };
+            (binding, fragment)
         };
         let slots = Ranges::allocate(count)?;
         let original = frame.detach(slots)?;
