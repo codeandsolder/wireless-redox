@@ -22,14 +22,34 @@ fn config() -> Result<Reservations, Box<dyn std::error::Error>> {
     })
 }
 
+type Segment<'a> = (MemoryType, u32, &'a [(u64, u32, u8)]);
+
 fn payload(entries: &[(MemoryType, u32)]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let len = u16::try_from(1 + entries.len() * 9)?;
+    let segments: Vec<Segment<'_>> = entries
+        .iter()
+        .map(|&(kind, size)| (kind, size, &[][..]))
+        .collect();
+    with_subregions(&segments)
+}
+
+fn with_subregions(entries: &[Segment<'_>]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let len = u16::try_from(
+        1 + entries
+            .iter()
+            .map(|entry| 9 + entry.2.len() * 13)
+            .sum::<usize>(),
+    )?;
     let [l0, l1] = len.to_le_bytes();
     let mut bytes = vec![1, l0, l1, u8::try_from(entries.len())?];
-    for &(kind, size) in entries {
+    for &(kind, size, subregions) in entries {
         bytes.extend(size.to_le_bytes());
         bytes.extend(kind.0.to_le_bytes());
-        bytes.push(0);
+        bytes.push(u8::try_from(subregions.len())?);
+        for &(offset, size, secure) in subregions {
+            bytes.extend(offset.to_le_bytes());
+            bytes.extend(size.to_le_bytes());
+            bytes.push(secure);
+        }
     }
     Ok(bytes)
 }
@@ -199,5 +219,95 @@ fn other_fixed_bus_keeps_ddr_mapping_but_does_not_grant_afc() -> TestResult {
         .map_err(|e| format!("{e:?}"))?;
     assert!(matches!(entries[0].placement, Placement::HostMapped(_)));
     assert_eq!(entries[1].placement, Placement::Unavailable);
+    Ok(())
+}
+
+fn visible(plan: FixedLayout<'_>) -> Result<Vec<(u64, u32)>, Box<dyn std::error::Error>> {
+    let mut spans = Vec::new();
+    for entry in plan.entries() {
+        let windows = entry
+            .map_err(|e| format!("{e:?}"))?
+            .host_windows()
+            .map_err(|e| format!("{e:?}"))?;
+        spans.extend(
+            windows
+                .spans()
+                .map(|span| (span.address.get(), span.size.get())),
+        );
+    }
+    Ok(spans)
+}
+
+#[test]
+fn secure_subregions_form_order_independent_unions() -> TestResult {
+    let bytes = with_subregions(&[(
+        MemoryType::M3,
+        0x10000,
+        &[(0x8000, 0x2000, 1), (0x2000, 0x2000, 1)],
+    )])?;
+    let plan = FixedLayout::new(request(&bytes)?, config()?).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        visible(plan)?,
+        [
+            (0x9000_0000, 0x2000),
+            (0x9000_4000, 0x4000),
+            (0x9000_a000, 0x6000)
+        ]
+    );
+    let bytes = with_subregions(&[(
+        MemoryType::M3,
+        0x10000,
+        &[(0x4000, 0x8000, 1), (0x2000, 0x4000, 1)],
+    )])?;
+    let plan = FixedLayout::new(request(&bytes)?, config()?).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        visible(plan)?,
+        [(0x9000_0000, 0x2000), (0x9000_c000, 0x4000)]
+    );
+    Ok(())
+}
+
+#[test]
+fn clipped_mlo_windows_and_group_signature() -> TestResult {
+    let bytes = with_subregions(&[(
+        MemoryType::MLO_GLOBAL,
+        12 * 1024 * 1024,
+        &[(8 * 1024 * 1024, 3 * 1024 * 1024, 1)],
+    )])?;
+    let plan = FixedLayout::new(request(&bytes)?, config()?).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(visible(plan)?, [(0xa000_0000, 8 * 1024 * 1024)]);
+    let entry = plan
+        .shared()
+        .next()
+        .ok_or("missing shared entry")?
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(entry.logical_size, 12 * 1024 * 1024);
+    assert_eq!(entry.span.size.get(), 9 * 1024 * 1024);
+    let bytes = payload(&[(MemoryType::MLO_GLOBAL, 12 * 1024 * 1024)])?;
+    let other = FixedLayout::new(request(&bytes)?, config()?).map_err(|e| format!("{e:?}"))?;
+    assert!(!plan.same_mlo_layout(other).map_err(|e| format!("{e:?}"))?);
+    Ok(())
+}
+
+#[test]
+fn rejects_aliases_and_invalid_subregions_before_mapping() -> TestResult {
+    let bytes = with_subregions(&[
+        (MemoryType::DDR, 0x0200_0000, &[(0x01f0_0000, 4096, 1)]),
+        (MemoryType::BDF, 4096, &[]),
+    ])?;
+    let mut regions = config()?;
+    regions.bus = Bus::OtherFixed;
+    assert_eq!(
+        FixedLayout::new(request(&bytes)?, regions).err(),
+        Some(Error::SecureAlias)
+    );
+    let bytes = with_subregions(&[(MemoryType::M3, 4096, &[(4096, 1, 0)])])?;
+    assert_eq!(
+        FixedLayout::new(request(&bytes)?, regions).err(),
+        Some(Error::Subregion(MemoryType::M3))
+    );
+    let bytes = with_subregions(&[(MemoryType::DDR, 4096, &[(0, 4096, 1)])])?;
+    let plan = FixedLayout::new(request(&bytes)?, config()?).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(visible(plan)?, [] as [(u64, u32); 0]);
     Ok(())
 }

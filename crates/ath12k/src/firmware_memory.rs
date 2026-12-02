@@ -7,7 +7,7 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 
-use crate::qmi::{MemoryGrant, MemoryRequest, MemorySegment, MemoryType};
+use crate::qmi::{MAX_MEMORY_SUBREGIONS, MemoryGrant, MemoryRequest, MemorySegment, MemoryType};
 
 const AFC_OFFSET: u64 = 0xd8000;
 const AFC_MAX_SIZE: u32 = 0x2000;
@@ -25,6 +25,10 @@ pub enum Error {
     OutsideReservation(MemoryType),
     /// AFC request exceeds the reserved maximum size.
     AfcTooLarge,
+    /// Firmware subregion extends outside its advertised logical segment.
+    Subregion(MemoryType),
+    /// A host-visible mapping would alias a secure subregion of another grant.
+    SecureAlias,
 }
 
 /// Checked physical reservation with a nonzero base and length.
@@ -105,6 +109,63 @@ pub struct Span {
     pub size: NonZeroU32,
 }
 
+impl Span {
+    fn end(self) -> Result<u64, Error> {
+        self.address
+            .get()
+            .checked_add(u64::from(self.size.get()))
+            .ok_or(Error::AddressOverflow)
+    }
+
+    fn slice(self, start: u64, end: u64) -> Result<Option<Self>, Error> {
+        if start == end {
+            return Ok(None);
+        }
+        let length = end.checked_sub(start).ok_or(Error::AddressOverflow)?;
+        if end > u64::from(self.size.get()) {
+            return Err(Error::AddressOverflow);
+        }
+        Ok(Some(Self {
+            address: self
+                .address
+                .checked_add(start)
+                .ok_or(Error::AddressOverflow)?,
+            size: NonZeroU32::new(u32::try_from(length).map_err(|_| Error::AddressOverflow)?)
+                .ok_or(Error::AddressOverflow)?,
+        }))
+    }
+
+    fn overlaps(self, other: Self) -> Result<bool, Error> {
+        Ok(self.address.get() < other.end()? && other.address.get() < self.end()?)
+    }
+}
+
+/// Host-accessible physical windows after removing secure subregions.
+/// There are at most two protected subregions and therefore three windows.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HostWindows([Option<Span>; MAX_MEMORY_SUBREGIONS + 1]);
+
+impl HostWindows {
+    /// Iterate only actual CPU-accessible extents, in physical address order.
+    #[must_use = "map only these nonsecure portions of the physical reservation"]
+    pub fn spans(self) -> impl Iterator<Item = Span> {
+        self.0.into_iter().flatten()
+    }
+}
+
+/// Exact shared allocation signature for group-wide ownership and mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SharedEntry {
+    /// Index in firmware MLO request order.
+    pub slot: u8,
+    /// Complete physically reserved portion, which may be clipped.
+    pub span: Span,
+    /// Original logical byte count advertised back to firmware.
+    pub logical_size: u32,
+    /// Host-accessible portions of the clipped physical span.
+    pub windows: HostWindows,
+}
+
 /// Fixed-memory addressing policy of the physical bus.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bus {
@@ -162,6 +223,71 @@ pub struct Entry<'a> {
 }
 
 impl Entry<'_> {
+    fn physical(self) -> Result<Option<Span>, Error> {
+        match self.placement {
+            Placement::HostMapped(span) | Placement::SharedMlo { span, .. } => Ok(Some(span)),
+            Placement::FirmwareOnly { address } => Ok(Some(Span {
+                address,
+                size: NonZeroU32::new(self.request.size)
+                    .ok_or(Error::EmptySegment(self.request.kind))?,
+            })),
+            Placement::Unavailable | Placement::Unsupported => Ok(None),
+        }
+    }
+
+    fn secure(self) -> Result<[Option<Span>; MAX_MEMORY_SUBREGIONS], Error> {
+        let mut spans = [None; MAX_MEMORY_SUBREGIONS];
+        let Some(physical) = self.physical()? else {
+            return Ok(spans);
+        };
+        let _ = physical.end()?;
+        let limit = u64::from(physical.size.get());
+        for (slot, region) in spans.iter_mut().zip(self.request.subregions()) {
+            let end = region
+                .offset
+                .checked_add(u64::from(region.size))
+                .ok_or(Error::Subregion(self.request.kind))?;
+            if end > u64::from(self.request.size) {
+                return Err(Error::Subregion(self.request.kind));
+            }
+            if region.secure_flag != 0 && region.offset < limit {
+                *slot = physical.slice(region.offset, end.min(limit))?;
+            }
+        }
+        spans.sort_unstable_by_key(|span| span.map_or(u64::MAX, |span| span.address.get()));
+        Ok(spans)
+    }
+
+    /// Compute the actual CPU-visible ranges, excluding secure subregions
+    /// and bytes outside the physical reservation. Firmware-only grants
+    /// always have no host windows.
+    /// # Errors
+    /// Malformed subregion geometry or overflowing physical addresses.
+    pub fn host_windows(self) -> Result<HostWindows, Error> {
+        let protected = self.secure()?;
+        let (Placement::HostMapped(physical) | Placement::SharedMlo { span: physical, .. }) =
+            self.placement
+        else {
+            return Ok(HostWindows::default());
+        };
+        let mut windows = HostWindows::default();
+        let base = physical.address.get();
+        let mut cursor = 0;
+        let mut output = windows.0.iter_mut();
+        for blocked in protected.into_iter().flatten() {
+            let start = blocked.address.get() - base;
+            if start > cursor {
+                *output.next().ok_or(Error::AddressOverflow)? = physical.slice(cursor, start)?;
+            }
+            cursor = cursor.max(blocked.end()? - base);
+        }
+        if cursor < u64::from(physical.size.get()) {
+            *output.next().ok_or(Error::AddressOverflow)? =
+                physical.slice(cursor, u64::from(physical.size.get()))?;
+        }
+        Ok(windows)
+    }
+
     /// QMI advertisement retains the original logical size, even for MLO.
     #[must_use = "publish only the firmware grant associated with this placement"]
     pub const fn grant(self) -> Option<MemoryGrant> {
@@ -261,9 +387,9 @@ impl Cursor {
 
 /// Immutable plan whose complete request has passed reservation validation.
 ///
-/// The actual allocator must still establish permissions and ownership before
-/// mapping or clearing any range. Original secure-subregion fields remain
-/// available on each entry; this geometry check does not interpret them.
+/// The actual allocator establishes ownership before mapping or clearing
+/// only the validated nonsecure host windows. The firmware receives the
+/// original logical sizes and physical base addresses.
 #[derive(Clone, Copy, Debug)]
 pub struct FixedLayout<'a> {
     request: MemoryRequest<'a>,
@@ -278,7 +404,24 @@ impl<'a> FixedLayout<'a> {
     /// invalid host-visible sizes. Unsupported types remain explicit entries.
     pub fn new(request: MemoryRequest<'a>, regions: Reservations) -> Result<Self, Error> {
         let plan = Self { request, regions };
-        plan.entries().try_for_each(|entry| entry.map(|_| ()))?;
+        // Validate the entire plan, including secure subregions, before
+        // allowing any host mapping. BDF/DDR and AFC/M3 may intentionally
+        // overlap, but no host window may alias a protected physical span.
+        for entry in plan.entries() {
+            let protected = entry?.secure()?;
+            if protected.iter().all(Option::is_none) {
+                continue;
+            }
+            for other in plan.entries() {
+                for window in other?.host_windows()?.spans() {
+                    for blocked in protected.into_iter().flatten() {
+                        if window.overlaps(blocked)? {
+                            return Err(Error::SecureAlias);
+                        }
+                    }
+                }
+            }
+        }
         Ok(plan)
     }
 
@@ -298,31 +441,37 @@ impl<'a> FixedLayout<'a> {
         })
     }
 
+    /// Iterate shared memory signatures without allocating or borrowing
+    /// storage from a previous firmware epoch.
+    #[must_use = "compare or map the shared MLO allocation in request order"]
+    pub fn shared(self) -> impl Iterator<Item = Result<SharedEntry, Error>> + 'a {
+        self.entries().filter_map(|entry| {
+            entry
+                .and_then(|entry| {
+                    if let Placement::SharedMlo { slot, span } = entry.placement {
+                        Ok(Some(SharedEntry {
+                            slot,
+                            span,
+                            logical_size: entry.request.size,
+                            windows: entry.host_windows()?,
+                        }))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .transpose()
+        })
+    }
+
     /// Check the exact shared logical and physical layout across group devices.
-    ///
     /// A nonparticipating device is not compared by the group owner; this
-    /// method compares all shared entries, including count and slot ordering.
-    ///
+    /// method compares all shared entries, including count, slot ordering
+    /// and CPU-accessible windows.
     /// # Errors
     /// Propagates any failure while traversing the validated layouts.
     pub fn same_mlo_layout(self, partner: Self) -> Result<bool, Error> {
-        fn signature(
-            plan: FixedLayout<'_>,
-        ) -> impl Iterator<Item = Result<(u8, Span, u32), Error>> {
-            plan.entries().filter_map(|entry| {
-                entry
-                    .map(|entry| {
-                        if let Placement::SharedMlo { slot, span } = entry.placement {
-                            Some((slot, span, entry.request.size))
-                        } else {
-                            None
-                        }
-                    })
-                    .transpose()
-            })
-        }
-        let mut left = signature(self);
-        let mut right = signature(partner);
+        let mut left = self.shared();
+        let mut right = partner.shared();
         loop {
             let a = left.next().transpose()?;
             let b = right.next().transpose()?;

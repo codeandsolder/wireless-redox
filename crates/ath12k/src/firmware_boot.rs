@@ -377,6 +377,12 @@ impl<'a> Boot<'a> {
         self.session.identity()
     }
 
+    /// Hardware and memory policy selected for this boot.
+    #[must_use = "match platform resources to the firmware boot policy"]
+    pub const fn policy(&self) -> Policy {
+        self.policy
+    }
+
     /// Current serialized bootstrap or runtime phase.
     #[must_use = "drive the next command using the actual boot phase"]
     pub const fn phase(&self) -> Phase {
@@ -527,6 +533,21 @@ impl<'a> Boot<'a> {
         })
     }
 
+    /// Validate a memory token before acquiring or modifying platform memory.
+    ///
+    /// # Errors
+    /// Rejects stale tokens, incorrect phases and outstanding commands.
+    pub fn check_memory_request(&self, request: &MemoryToken<'_>) -> Result<(), Error> {
+        self.require(Phase::MemoryRequested)?;
+        if request.origin != self.session.identity() || request.serial != self.memory_serial {
+            return Err(Error::WrongRequest);
+        }
+        if self.pending.is_some() || self.transfer.is_some() {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
     /// Respond only to the current allocation request and verified layout.
     ///
     /// # Errors
@@ -537,10 +558,7 @@ impl<'a> Boot<'a> {
         grants: Grants<'_>,
         out: &mut [u8],
     ) -> Result<(Ticket, usize), Error> {
-        self.require(Phase::MemoryRequested)?;
-        if request.origin != self.session.identity() || request.serial != self.memory_serial {
-            return Err(Error::WrongRequest);
-        }
+        self.check_memory_request(request)?;
         let (grants, split_retry) = grants.validate(self.policy.memory, request.request)?;
         self.reserve(
             Phase::MemoryRequested,

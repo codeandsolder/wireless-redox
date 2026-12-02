@@ -17,11 +17,12 @@ use wireless_ath12k::{
 };
 
 use super::{
-    datapath, htc, napi, peer_group, platform_irq, platform_resources, remoteproc, service, spt,
+    datapath, firmware_memory, htc, napi, peer_group, platform_irq, platform_resources, remoteproc,
+    service, spt,
 };
 
 /// Bus-specific resources and callbacks not owned by CE/NAPI.
-/// Includes the original firmware-memory allocations and external producers.
+/// Includes external callback producers not owned by the native adapters.
 /// MMIO, clock and IRQ resources belong to the concrete device owner.
 /// The real hardware DMA fence is a required operation, not a notification
 /// or an inference from IRQ shutdown. All operations are retry-safe.
@@ -278,6 +279,7 @@ pub(crate) trait GroupUpper {
 /// The original shared DMA and peer resources, retained through recovery.
 pub(crate) struct GroupResources {
     pub peers: peer_group::Group,
+    pub memory: firmware_memory::Group,
     pub pools: Option<Arc<datapath::Pools>>,
     pub spt: Option<spt::ArmedGroup>,
 }
@@ -285,6 +287,7 @@ pub(crate) struct GroupResources {
 impl GroupResources {
     fn matches(&self, inventory: &Inventory) -> bool {
         self.peers.inventory() == *inventory
+            && self.memory.inventory() == inventory
             && self
                 .pools
                 .as_ref()
@@ -339,6 +342,7 @@ impl<U: GroupUpper> SharedOps for Shared<U> {
     }
 
     fn close(&mut self) -> Result {
+        self.resources.memory.close();
         if let Some(pools) = &self.resources.pools {
             pools.close_admission();
         }
@@ -385,6 +389,7 @@ impl<U: GroupUpper> SharedOps for Shared<U> {
         if let Some(spt) = &mut self.resources.spt {
             spt.release(proof)?;
         }
+        self.resources.memory.release(proof)?;
         drop(self.resources.pools.take());
         drop(self.resources.spt.take());
         self.released = true;
@@ -425,6 +430,7 @@ pub(crate) fn bind<
     for device in devices_ref.iter().flatten() {
         let resources_match = device.resources.as_ref().is_some_and(|platform| {
             platform.boot() == device.boot()
+                && platform.uses_memory(&resources.memory)
                 && platform.device().raw() == device.firmware.device().raw()
                 && device
                     .parts
