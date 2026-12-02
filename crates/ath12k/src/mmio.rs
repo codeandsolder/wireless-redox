@@ -7,26 +7,39 @@
 
 use crate::srng_hw::{Register, Space};
 
+/// Size in bytes of each hybrid BAR aperture window.
 pub const WINDOW_BYTES: u32 = 0x8_0000;
+/// Total required extent of the hybrid BAR mapping.
 pub const BAR_BYTES: u32 = 4 * WINDOW_BYTES;
+/// BAR offset of the shared window selector register.
 pub const SELECTOR: u32 = 0x310c;
 const ENABLE: u32 = 0x4000_0000;
 const PAGE_MASK: u32 = 0x3f;
 const OFFSET_MASK: u32 = WINDOW_BYTES - 1;
 const DEVICE_BYTES: u32 = 64 * WINDOW_BYTES;
+/// Device register base routed through the fixed CE window.
 pub const CE_BASE: u32 = 0x01b8_0000;
+/// Device register base routed through the fixed UMAC window.
 pub const UMAC_BASE: u32 = 0x00a0_0000;
 const STATIC_SELECTOR: u32 =
     ENABLE | ((UMAC_BASE / WINDOW_BYTES) << 12) | ((CE_BASE / WINDOW_BYTES) << 6);
 
+/// Register addressing, window selection or MMIO access failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Address is unaligned or outside the device address domain.
     Address,
+    /// Register access extends beyond the mapped resource.
     Extent,
+    /// Register space is not available through this routing mode.
     Space,
+    /// Access would bypass the exclusive selector owner.
     SelectorAccess,
+    /// Fixed window selector is not correctly configured.
     NotConfigured,
+    /// Selector readback did not converge within the retry limit.
     SelectorTimeout,
+    /// Adapter MMIO access failed.
     Access,
 }
 
@@ -34,7 +47,9 @@ pub enum Error {
 /// copy-engine resource are relative to that resource, not device offsets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Direct {
+    /// Length of the direct device register mapping in bytes.
     pub device_bytes: u32,
+    /// Length of the separate direct CE mapping in bytes.
     pub ce_bytes: u32,
 }
 
@@ -59,11 +74,13 @@ impl Direct {
 /// A resolved BAR access, optionally requiring the first window's page.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Route {
+    /// Resolved byte offset within the mapped BAR.
     pub bar_offset: u32,
     page: Option<u32>,
 }
 
 impl Route {
+    /// Required dynamic window page, or none for an already accessible aperture.
     #[must_use = "dynamic accesses need selector serialization"]
     pub const fn dynamic_page(self) -> Option<u32> {
         self.page
@@ -182,6 +199,7 @@ pub trait BarIo {
     /// # Errors
     /// Reports an adapter MMIO access failure.
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), Error>;
+    /// Wait one millisecond without sleeping while the selector lock is held.
     fn delay_millisecond(&mut self);
 }
 

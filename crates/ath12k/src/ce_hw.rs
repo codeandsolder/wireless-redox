@@ -15,9 +15,12 @@ use crate::{
     transport::BootIdentity,
 };
 
+/// Physical Wave 7 chip profile for CE register and interrupt routing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Chip {
+    /// IPQ5332 integrated radio with direct register resources and interrupts.
     Ipq5332,
+    /// QCN6432 hybrid radio with windowed registers and MSI delivery.
     Qcn6432,
 }
 
@@ -32,14 +35,19 @@ impl Chip {
     }
 }
 
+/// Descriptor ring role within one copy engine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
+    /// Host-produced transmit descriptor ring.
     Source,
+    /// Host-produced receive-buffer descriptor ring.
     Destination,
+    /// Hardware-produced receive completion status ring.
     Status,
 }
 
 impl Kind {
+    /// Exact hardware descriptor stride in bytes for this ring role.
     #[must_use = "use the exact descriptor stride for this CE ring"]
     pub const fn descriptor_bytes(self) -> u32 {
         match self {
@@ -72,15 +80,24 @@ impl Kind {
     }
 }
 
+/// Invalid CE geometry, profile, interrupt assignment or ownership transition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// CE pipe index is outside the supported inventory.
     Pipe,
+    /// Ring allocation presence or geometry differs from the configured pipe.
     Geometry,
+    /// MSI assignment differs from the chip and interrupt policy.
     Interrupt,
+    /// Pipe configuration disagrees with the required hardware profile.
     Profile,
+    /// Device handoff is incomplete or already sealed.
     Incomplete,
+    /// Output already contains a ring witness.
     OccupiedOutput,
+    /// SRNG geometry validation failed.
     Ring(srng::Error),
+    /// Hardware register or DMA extent validation failed.
     Hardware(srng_hw::Error),
 }
 
@@ -124,6 +141,7 @@ pub struct InitializedTx {
 }
 
 impl InitializedTx {
+    /// Register parameters bound to the initialized transmit ring.
     #[must_use = "bind the source backend to the actual initialized DMA geometry"]
     pub const fn parameters(&self) -> Parameters {
         self.ring.parameters
@@ -144,6 +162,7 @@ pub struct InitializedRx {
 }
 
 impl InitializedRx {
+    /// Register parameters for the receive-buffer and completion rings, respectively.
     #[must_use = "bind the receive backend to the exact initialized ring pair"]
     pub const fn parameters(&self) -> (Parameters, Parameters) {
         (self.destination.parameters, self.status.parameters)
@@ -159,9 +178,12 @@ impl InitializedRx {
     }
 }
 
+/// Successfully initialized ownership witnesses for one host pipe.
 #[derive(Debug)]
 pub struct Initialized {
+    /// Transmit witness when the pipe has a source ring.
     pub tx: Option<InitializedTx>,
+    /// Paired receive witness when the pipe has a destination ring.
     pub rx: Option<InitializedRx>,
 }
 
@@ -279,10 +301,15 @@ impl RingPlan {
 /// Even the failing pipe's mappings must be retained for recovery.
 #[derive(Debug, Eq, PartialEq)]
 pub enum InitError<E> {
+    /// Complete plan validation failed before initialization.
     Plan(Error),
+    /// MMIO initialization failed; mappings may still be hardware-visible.
     Io {
+        /// Physical boot and pipe of the failing register operation.
         identity: Identity,
+        /// Ring role being initialized when the operation failed.
         kind: Kind,
+        /// Original adapter register access failure.
         reason: E,
     },
 }
@@ -297,18 +324,28 @@ impl<E> From<Error> for InitError<E> {
 /// Receive rings are created and validated as a pair.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Memory {
+    /// Coherent allocation for the host transmit ring, if present.
     pub source: Option<DmaRegion>,
+    /// Coherent allocation for the host receive-buffer ring, if present.
     pub destination: Option<DmaRegion>,
+    /// Coherent allocation for the matching receive completion ring, if present.
     pub status: Option<DmaRegion>,
 }
 
+/// Complete inputs for validating and programming one physical CE pipe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Setup {
+    /// Physical chip controlling register and interrupt layout.
     pub chip: Chip,
+    /// Original physical boot and CE pipe identity.
     pub identity: Identity,
+    /// Host ring counts and required pipe attributes.
     pub profile: HostPipe,
+    /// Coherent ring allocations for this pipe.
     pub memory: Memory,
+    /// Shared coherent read-pointer table covering the actual ring IDs.
     pub read_pointers: DmaRegion,
+    /// Actual assigned MSI message when required by the chip and pipe.
     pub msi: Option<Msi>,
 }
 
@@ -425,6 +462,7 @@ impl Plan {
     }
 }
 
+/// Number of CE pipes in the shared Wave 7 host profile.
 pub const PIPE_COUNT: usize = ce_profile::HOST.len();
 
 impl Memory {
@@ -438,14 +476,21 @@ impl Memory {
 /// policy and callback type must agree with the selected hardware.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceSetup {
+    /// Physical chip controlling all device register programming.
     pub chip: Chip,
+    /// Identity of the physical firmware boot.
     pub boot: BootIdentity,
+    /// Host pipe configurations in CE index order.
     pub profiles: [HostPipe; PIPE_COUNT],
+    /// Coherent allocations in the same CE index order.
     pub memory: [Memory; PIPE_COUNT],
+    /// Device-wide coherent read-pointer table.
     pub read_pointers: DmaRegion,
+    /// Actual MSI assignments indexed by physical CE pipe.
     pub msi: [Option<Msi>; PIPE_COUNT],
 }
 
+/// Borrowed, validated initialization plan for every pipe of one device.
 #[derive(Debug)]
 pub struct DevicePlan<'a> {
     setup: &'a DeviceSetup,
@@ -583,6 +628,7 @@ pub struct Ready {
 }
 
 impl Ready {
+    /// Physical chip associated with the initialized HIF witness.
     #[must_use = "identify the initialized hardware profile"]
     pub const fn chip(&self) -> Chip {
         self.chip

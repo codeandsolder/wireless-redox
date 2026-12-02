@@ -12,15 +12,22 @@ use crate::qmi::{MemoryGrant, MemoryRequest, MemorySegment, MemoryType};
 const AFC_OFFSET: u64 = 0xd8000;
 const AFC_MAX_SIZE: u32 = 0x2000;
 
+/// Fixed-memory reservation or placement validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// A physical address or extent cannot be represented.
     AddressOverflow,
+    /// A supported memory segment requires a nonzero size.
     EmptySegment(MemoryType),
+    /// Required physical reservation is absent.
     MissingReservation(MemoryType),
+    /// Requested extent does not fit its reserved physical range.
     OutsideReservation(MemoryType),
+    /// AFC request exceeds the reserved maximum size.
     AfcTooLarge,
 }
 
+/// Checked physical reservation with a nonzero base and length.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reservation {
     base: NonZeroU64,
@@ -72,35 +79,51 @@ impl Reservation {
 /// Physical extent; never a CPU pointer or proof of mapping permission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Span {
+    /// Start of the physical extent.
     pub address: NonZeroU64,
+    /// Length of the physical extent in bytes.
     pub size: NonZeroU32,
 }
 
+/// Fixed-memory addressing policy of the physical bus.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bus {
+    /// Hybrid Q6-managed DDR and board-data memory are firmware-only.
     HybridQ6,
+    /// Other fixed-memory profiles expose DDR and board data to the host.
     OtherFixed,
 }
 
+/// Complete resolved fixed-memory resources for one device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reservations {
+    /// Physical bus addressing policy.
     pub bus: Bus,
+    /// Reserved firmware DDR physical extent.
     pub host_ddr: Reservation,
     /// Resolved DT mode-specific address or hardware-profile BDF offset.
     pub bdf_address: NonZeroU64,
+    /// Optional M3 dump reservation, also containing hybrid AFC storage.
     pub m3_dump: Option<Reservation>,
+    /// Optional shared multi-link global memory reservation.
     pub mlo_global: Option<Reservation>,
 }
 
 /// Distinguish firmware address advertisement from APSS-accessible memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Placement {
+    /// Advertise a firmware address without granting CPU mapping permission.
     FirmwareOnly {
+        /// Firmware-owned physical base address.
         address: NonZeroU64,
     },
+    /// Host-accessible physical extent; mapping remains a platform operation.
     HostMapped(Span),
+    /// Shared multi-link allocation whose host extent may be clipped.
     SharedMlo {
+        /// Shared allocation index in firmware request order.
         slot: u8,
+        /// Host-accessible extent of the shared allocation.
         span: Span,
     },
     /// Firmware receives address zero (cold-boot CAL or unsupported AFC).
@@ -109,9 +132,12 @@ pub enum Placement {
     Unsupported,
 }
 
+/// One validated request record with its physical placement decision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Entry<'a> {
+    /// Original requested logical extent and security subregions.
     pub request: MemorySegment<'a>,
+    /// Placement selected from the resolved physical reservations.
     pub placement: Placement,
 }
 
@@ -236,11 +262,13 @@ impl<'a> FixedLayout<'a> {
         Ok(plan)
     }
 
+    /// Original request from which the complete plan was validated.
     #[must_use = "compare the layout with its exact firmware request"]
     pub const fn request(self) -> MemoryRequest<'a> {
         self.request
     }
 
+    /// Reconstruct the validated placement decisions in firmware order.
     #[must_use = "consume the validated placements in firmware request order"]
     pub fn entries(self) -> impl Iterator<Item = Result<Entry<'a>, Error>> {
         let mut cursor = Cursor::default();

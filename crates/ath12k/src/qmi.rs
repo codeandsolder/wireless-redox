@@ -7,65 +7,108 @@
 //! QRTR endpoints and transaction lifetime belong to the transport. This module
 //! validates wire data without allocating or interpreting DMA addresses.
 
+/// QRTR service number for the WLAN firmware service.
 pub const WLFW_SERVICE: u32 = 0x45;
+/// WLAN firmware service protocol version.
 pub const WLFW_VERSION: u32 = 1;
+/// Maximum number of segments in one memory request or grant.
 pub const MAX_MEMORY_SEGMENTS: usize = 52;
+/// Maximum number of secure-subregion descriptors per memory segment.
 pub const MAX_MEMORY_SUBREGIONS: usize = 2;
 
+/// QMI message kind encoded in the first header byte.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Kind {
+    /// Host command request.
     Request = 0,
+    /// Response correlated to a command transaction.
     Response = 2,
+    /// Asynchronous firmware indication.
     Indication = 4,
 }
 
+/// Complete 16-bit firmware message identifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct MessageId(pub u16);
 
 impl MessageId {
+    /// Select WLAN operating mode.
     pub const WLAN_MODE: Self = Self(0x22);
+    /// Advertise WLAN CE and service routing configuration.
     pub const WLAN_CONFIG: Self = Self(0x23);
+    /// Configure firmware logging.
     pub const WLAN_INI: Self = Self(0x2f);
+    /// Query the hybrid device BAR.
     pub const DEVICE_INFO: Self = Self(0x4c);
+    /// Query target capabilities and hardware identity.
     pub const TARGET_CAPABILITY: Self = Self(0x24);
+    /// Advertise the M3 image.
     pub const M3_INFO: Self = Self(0x3c);
+    /// Advertise an auxiliary firmware image.
     pub const AUX_INFO: Self = Self(0x5a);
+    /// Transfer board, calibration or regulatory data.
     pub const BOARD_DOWNLOAD: Self = Self(0x25);
+    /// Transfer the segmented INI file.
     pub const INI_DOWNLOAD: Self = Self(0x56);
+    /// Register for firmware indications.
     pub const INDICATION_REGISTER: Self = Self(0x20);
+    /// Query PHY capabilities.
     pub const PHY_CAPABILITY: Self = Self(0x57);
+    /// Advertise host capabilities.
     pub const HOST_CAPABILITY: Self = Self(0x34);
+    /// Firmware memory request indication.
     pub const REQUEST_MEMORY: Self = Self(0x35);
+    /// Respond with memory grants or request split-memory retry.
     pub const RESPOND_MEMORY: Self = Self(0x36);
+    /// Firmware memory-ready indication.
     pub const MEMORY_READY: Self = Self(0x37);
+    /// Firmware-ready indication.
     pub const FIRMWARE_READY: Self = Self(0x38);
 }
 
+/// QMI framing, field validation or encoding failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// A required header, field or record is truncated.
     Truncated,
+    /// Header contains an unsupported message kind.
     InvalidKind(u8),
+    /// Advertised or expected length differs from the actual byte extent.
     LengthMismatch,
+    /// Message kind or identifier differs from the expected command.
     WrongMessage,
+    /// Schema does not recognize this mandatory field tag.
     UnknownMandatory(u8),
+    /// A recognized field appeared more than once.
     DuplicateField(u8),
+    /// A required field tag is absent.
     MissingField(u8),
+    /// Array or record count exceeds the supported wire range.
     CountOutOfRange,
+    /// Output cannot hold the complete encoded message.
     BufferTooShort,
+    /// Payload length does not fit its wire field.
     PayloadTooLong,
 }
 
+/// Logical fields of the seven-byte QRTR QMI header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {
+    /// Request, response or indication discriminator.
     pub kind: Kind,
+    /// Transaction identifier in the service session namespace.
     pub transaction: u16,
+    /// Firmware message identifier.
     pub message: MessageId,
 }
 
+/// One validated QMI frame borrowing its original payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Datagram<'a> {
+    /// Parsed header fields.
     pub header: Header,
+    /// Complete payload, excluding the seven-byte header.
     pub payload: &'a [u8],
 }
 
@@ -153,33 +196,51 @@ impl<'a> Datagram<'a> {
 pub struct MemoryType(pub i32);
 
 impl MemoryType {
+    /// Modem shared-area memory type.
     pub const MSA: Self = Self(0);
+    /// Firmware DDR memory type.
     pub const DDR: Self = Self(1);
+    /// Board-data memory type.
     pub const BDF: Self = Self(2);
+    /// M3 firmware memory type.
     pub const M3: Self = Self(3);
+    /// Calibration memory type.
     pub const CAL: Self = Self(4);
+    /// Digital predistortion memory type.
     pub const DPD: Self = Self(5);
+    /// Shared multi-link global memory type.
     pub const MLO_GLOBAL: Self = Self(8);
+    /// Pageable firmware memory type.
     pub const PAGEABLE: Self = Self(9);
+    /// Automated frequency coordination memory type.
     pub const AFC: Self = Self(10);
+    /// Low-power audio subsystem shared memory type.
     pub const LPASS_SHARED: Self = Self(11);
 }
 
+/// One requested subregion within a firmware memory segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Subregion {
+    /// Byte offset from the requested segment base.
     pub offset: u64,
+    /// Subregion size in bytes.
     pub size: u32,
+    /// Original firmware security flag; allocation policy interprets it.
     pub secure_flag: u8,
 }
 
+/// One validated memory request record borrowing its subregion list.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemorySegment<'a> {
+    /// Logical requested segment size in bytes.
     pub size: u32,
+    /// Original signed firmware memory type.
     pub kind: MemoryType,
     subregions: &'a [[u8; 13]],
 }
 
 impl<'a> MemorySegment<'a> {
+    /// Decode the validated subregion records in request order.
     #[must_use = "use the requested subregions when selecting an allocation"]
     pub fn subregions(self) -> impl ExactSizeIterator<Item = Subregion> + 'a {
         self.subregions.iter().map(|bytes| {
@@ -246,11 +307,13 @@ impl<'a> MemoryRequest<'a> {
         Ok(Self { count, segments })
     }
 
+    /// Number of validated requested memory segments.
     #[must_use = "use the number of segments to size the allocation plan"]
     pub const fn count(self) -> u8 {
         self.count
     }
 
+    /// Traverse every validated memory segment in firmware order.
     #[must_use = "consume the requested segments in firmware order"]
     pub fn segments(self) -> impl Iterator<Item = MemorySegment<'a>> {
         let mut bytes = self.segments;
@@ -265,9 +328,13 @@ impl<'a> MemoryRequest<'a> {
 /// A firmware-visible extent selected by the platform allocator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryGrant {
+    /// Firmware-visible address; zero is meaningful for unavailable fixed memory.
     pub address: u64,
+    /// Advertised logical size in bytes.
     pub size: u32,
+    /// Firmware memory type corresponding to the request.
     pub kind: MemoryType,
+    /// Firmware restore flag for this grant.
     pub restore: u8,
 }
 
@@ -313,9 +380,12 @@ pub fn encode_memory_grants(
     Ok(total)
 }
 
+/// Common QMI command result and firmware error code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FirmwareResult {
+    /// Result status; zero denotes success.
     pub result: u16,
+    /// Firmware-specific error code.
     pub error: u16,
 }
 
