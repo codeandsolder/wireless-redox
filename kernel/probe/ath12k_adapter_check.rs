@@ -111,3 +111,10 @@ mod tx_skb;
 )]
 #[path = "../adapter/platform_resources.rs"]
 mod platform_resources;
+
+#[allow(
+    dead_code,
+    reason = "compile-only fixed firmware memory ownership qualification"
+)]
+#[path = "../adapter/firmware_memory.rs"]
+mod firmware_memory;

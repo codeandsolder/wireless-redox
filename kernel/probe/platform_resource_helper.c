@@ -2,6 +2,7 @@
 #include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
+#include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
@@ -176,4 +177,14 @@ int wireless_redox_platform_claim(u64 base, u64 bytes)
 void wireless_redox_platform_release(u64 base, u64 bytes)
 {
 	release_mem_region(base, bytes);
+}
+
+void wireless_redox_reserved_zero(void __iomem *address, size_t bytes);
+
+void wireless_redox_reserved_zero(void __iomem *address, size_t bytes)
+{
+	memset_io(address, 0, bytes);
+	wmb();
+	/* Complete the last posted write before allowing the QMI grant. */
+	readb(address + bytes - 1);
 }

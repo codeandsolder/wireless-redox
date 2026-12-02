@@ -11,15 +11,16 @@ use kernel::{
 };
 use wireless_ath12k::{
     ce_hw::Chip,
-    firmware_boot::Boot,
-    firmware_memory::Reservation,
+    firmware_boot::{Boot, Grants, MemoryMode, MemoryToken},
+    firmware_memory::{FixedLayout, Reservation},
     platform_lifecycle::GroupDrained,
     platform_resources::{self, Direct, Fixed, Memory, RegisterRange},
+    qmi_session::Ticket,
     transport::BootIdentity,
 };
 
 use super::{
-    ce,
+    ce, firmware_memory,
     mmio_region::{MappingOwner, MmioRegion},
     streaming::DeviceRef,
 };
@@ -155,6 +156,7 @@ struct Resources {
     chip: Chip,
     fixed: Fixed,
     mapping: Option<ce::Mapping>,
+    memory: Option<firmware_memory::Owned>,
 }
 
 /// Acquired platform resources before firmware startup. Rollback is
@@ -212,6 +214,7 @@ impl Prepared {
             chip,
             fixed,
             mapping,
+            memory: None,
         }))
     }
 
@@ -239,6 +242,63 @@ impl Armed {
 
     pub(super) fn device(&self) -> &DeviceRef {
         &self.0.device
+    }
+
+    /// Prepare a fixed memory response only after acquiring and retaining
+    /// the actual private mappings and shared MLO group allocation.
+    /// A cancelled unpublished command can be prepared again without
+    /// remapping or clearing the original allocation.
+    pub(crate) fn prepare_memory(
+        &mut self,
+        boot: &mut Boot<'_>,
+        token: &MemoryToken<'_>,
+        group: &firmware_memory::Group,
+        output: &mut [u8],
+    ) -> Result<(Ticket, usize)> {
+        if self.boot() != boot.identity().boot
+            || boot.policy().memory != MemoryMode::Fixed
+            || boot.policy().chip != self.chip()
+        {
+            return Err(EINVAL);
+        }
+        boot.check_memory_request(token).map_err(|_| EINVAL)?;
+        let layout =
+            FixedLayout::new(token.request(), self.fixed().reservations).map_err(|_| EINVAL)?;
+        if let Some(memory) = &self.0.memory {
+            if !memory.matches(self.boot(), group) {
+                return Err(EINVAL);
+            }
+            return boot
+                .prepare_memory(
+                    token,
+                    Grants::Fixed {
+                        layout,
+                        grants: memory.grants(),
+                    },
+                    output,
+                )
+                .map_err(|_| EINVAL);
+        }
+        let memory = firmware_memory::Owned::prepare(self.boot(), group, layout)?;
+        let result = boot
+            .prepare_memory(
+                token,
+                Grants::Fixed {
+                    layout,
+                    grants: memory.grants(),
+                },
+                output,
+            )
+            .map_err(|_| EINVAL)?;
+        self.0.memory = Some(memory);
+        Ok(result)
+    }
+
+    pub(super) fn uses_memory(&self, group: &firmware_memory::Group) -> bool {
+        self.0
+            .memory
+            .as_ref()
+            .is_none_or(|memory| memory.matches(self.boot(), group))
     }
 
     /// Map the correlated QCN6432 BAR and establish its fixed windows

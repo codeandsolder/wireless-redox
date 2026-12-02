@@ -125,6 +125,7 @@ fn discover(policy: Policy) -> Result<Boot<'static>, String> {
         boot.memory_request(ORIGIN, memory_request()).err(),
         Some(Error::WrongPhase(Phase::Group))
     );
+    assert_eq!(boot.check_memory_request(&first), Err(Error::Busy));
     check(boot.publish(ticket))?;
     assert_eq!(
         boot.memory_request(ORIGIN, memory_request()).err(),
@@ -169,6 +170,7 @@ fn dynamic_split_retry_and_early_indications_preserve_order() -> Result<(), Stri
     let mut boot = discover(POLICY)?;
     let mut out = [0; 128];
     let first = check(boot.memory_request(ORIGIN, memory_request()))?;
+    check(boot.check_memory_request(&first))?;
     assert_eq!(
         boot.prepare_memory(&first, Grants::Dynamic(&[]), &mut out),
         Err(Error::InvalidGrants)
@@ -182,6 +184,8 @@ fn dynamic_split_retry_and_early_indications_preserve_order() -> Result<(), Stri
     check(boot.response(ORIGIN, reply(ticket, &[2, 4, 0, 1, 0, 0, 0])))?;
     assert_eq!(boot.phase(), Phase::AwaitMemory);
     let second = check(boot.memory_request(ORIGIN, memory_request()))?;
+    assert_eq!(boot.check_memory_request(&first), Err(Error::WrongRequest));
+    check(boot.check_memory_request(&second))?;
     assert_eq!(
         boot.prepare_memory(&first, Grants::Dynamic(&[GRANT]), &mut out),
         Err(Error::WrongRequest)
