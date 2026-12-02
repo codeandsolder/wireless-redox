@@ -24,6 +24,10 @@ pub enum Error {
     Rate,
     /// Invalid channel encoding.
     Channel,
+    /// Station/BSS context required to recover a translated fragment is unavailable.
+    Context,
+    /// Hardware security metadata cannot describe the required IV.
+    Security,
 }
 
 impl From<wireless_ieee80211::scatter::Error> for Error {
@@ -248,7 +252,10 @@ pub enum Payload {
     },
     /// Translated first fragment needs reverse header translation using
     /// station and BSS context; not safe to deliver directly as Ethernet.
-    ReverseTranslation,
+    ReverseTranslation {
+        /// Restore the stripped extended IV after reconstructing the MAC header.
+        ccmp_iv: bool,
+    },
 }
 
 /// Complete validated receive descriptor and exact original payload span.
@@ -344,7 +351,7 @@ fn payload<'a>(
             return Err(Error::Truncated);
         }
         if header.is_some_and(|header| header.control.more_fragments()) {
-            Payload::ReverseTranslation
+            Payload::ReverseTranslation { ccmp_iv }
         } else {
             cursor.skip(12)?;
             let ethertype = u16::from_be_bytes(cursor.read()?);
@@ -367,6 +374,31 @@ fn payload<'a>(
         }
         Payload::Native { pad, ccmp_iv }
     })
+}
+
+fn fragmented_payload(
+    translated: bool,
+    two: u32,
+    header: Option<MacHeader>,
+    decrypted: bool,
+    cipher: u8,
+    pn: Option<[u8; 6]>,
+) -> Result<bool, Error> {
+    let ccmp_iv = decrypted && matches!(cipher, 4 | 9 | 10) && two & (1 << 27) != 0;
+    if ccmp_iv && pn.is_none() {
+        return Err(Error::Security);
+    }
+    // Translation can recover only fragment zero, which contains LLC
+    // encapsulation. Do not silently classify a fragmented packet with
+    // missing/inconsistent group 4 metadata as ordinary Ethernet.
+    if translated
+        && (header.is_some_and(|header| header.sequence & 0xf != 0)
+            || two & (1 << 27) != 0
+                && !header.is_some_and(|header| header.control.more_fragments()))
+    {
+        return Err(Error::Hardware);
+    }
+    Ok(ccmp_iv)
 }
 
 /// Parse all optional groups and validate the native/translated payload
@@ -438,7 +470,7 @@ pub fn parse<'a, I: Iterator<Item = &'a [u8]> + Clone>(fragments: I) -> Result<M
     cursor.skip(usize::from(bits(two, 13, 7)) * 2)?;
     let offset = cursor.offset();
     let length = cursor.clone().remaining()?;
-    let ccmp_iv = pn.is_some() && matches!(cipher, 4 | 9 | 10) && two & (1 << 27) != 0;
+    let ccmp_iv = fragmented_payload(translated, two, header, decrypted, cipher, pn)?;
     let payload = payload(
         cursor,
         translated,

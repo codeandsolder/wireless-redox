@@ -348,6 +348,12 @@ impl CpuPacket {
     }
 }
 
+impl AsRef<[u8]> for CpuPacket {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
+    }
+}
+
 /// Rare reassembly path: one independently mapped skb and its replay ticket.
 /// Unlike RXDMA pages, the reconstructed frame uses bidirectional DMA.
 pub(crate) struct Reassembled<R> {

@@ -15,6 +15,7 @@ use wireless_mt7925::{
     mac_txs::{Reports, Status},
     pci::RingKind,
     rx::{self, PacketKind},
+    rx_normalize::{self, Context},
     session::Epoch,
     status,
     token::{self, ReserveError},
@@ -288,16 +289,12 @@ impl<T, C: Completions<Mapped<T>>> TxService<Mapped<T>, C> {
     }
 }
 
-/// MAC-side consumer of checked native receive metadata. It must apply
-/// the normalization plan before delivery, and match status by station
-/// and PID in the current epoch rather than treating TX-free as an ACK.
+/// MAC-side consumer of checked, already normalized receive frames.
+/// Reverse translation resolves station and BSS addresses in the same
+/// epoch before the original CPU packet owners can be delivered.
 pub(crate) trait MacRx {
-    fn data(
-        &mut self,
-        epoch: Epoch,
-        metadata: Metadata,
-        frame: &mut rx::Frame<'_, CpuPacket>,
-    ) -> Result;
+    fn reverse_context(&mut self, epoch: Epoch, metadata: &Metadata) -> Option<Context>;
+    fn data(&mut self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result;
     fn status(&mut self, epoch: Epoch, status: Status) -> Result;
     fn malformed(&mut self, epoch: Epoch, packet: PacketKind, error: mac_rx::Error);
 }
@@ -318,10 +315,11 @@ impl<M: MacRx, S: ReceiveSink> ReceiveSink for MacSink<M, S> {
     ) -> Result {
         match packet {
             PacketKind::Normal => {
-                let parsed =
-                    mac_rx::parse(frame.fragments().map(|fragment| fragment.owner.bytes()));
+                let parsed = rx_normalize::Frame::parse(frame, |metadata| {
+                    self.mac.reverse_context(epoch, metadata)
+                });
                 match parsed {
-                    Ok(metadata) => self.mac.data(epoch, metadata, frame),
+                    Ok(frame) => self.mac.data(epoch, frame),
                     Err(error) => {
                         self.mac.malformed(epoch, packet, error);
                         Ok(())

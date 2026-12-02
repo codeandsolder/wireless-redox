@@ -459,3 +459,16 @@ impl<'a> Iterator for Subframes<'a> {
 
 impl ExactSizeIterator for Subframes<'_> {}
 impl core::iter::FusedIterator for Subframes<'_> {}
+
+/// LLC/SNAP prefix required when recovering a translated Ethernet payload.
+///
+/// AARP and IPX use bridge-tunnel encapsulation; IEEE 802.3 length fields
+/// already precede LLC data and must not be encoded as an `EtherType`.
+#[must_use = "prepend the matching LLC/SNAP prefix only for Ethernet-II"]
+pub const fn encapsulation_prefix(protocol: u16) -> Option<[u8; 6]> {
+    match protocol {
+        0x80f3 | 0x8137 => Some(BRIDGE_TUNNEL),
+        0x0600..=u16::MAX => Some(RFC1042),
+        _ => None,
+    }
+}

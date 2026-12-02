@@ -145,6 +145,8 @@ pub enum HeaderError {
     Truncated,
     /// Frame uses an unsupported protocol version.
     UnsupportedVersion(u8),
+    /// Header fields contradict their frame-control layout.
+    InvalidLayout,
 }
 
 /// A borrowed, length-checked version-zero MAC frame.
@@ -269,5 +271,75 @@ impl<'a> Frame<'a> {
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub fn tid(self) -> Option<Tid> {
         self.qos_control().map(QosControl::tid)
+    }
+}
+
+/// Maximum fixed data-header extent: four addresses, `QoS` and HT control.
+pub const MAX_DATA_HEADER_BYTES: usize = 36;
+
+/// Fields of a native data header, in wire address order.
+///
+/// This is also useful when recovering a hardware-translated MSDU.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DataHeader {
+    /// Original frame control.
+    pub control: FrameControl,
+    /// Duration/ID.
+    pub duration: u16,
+    /// Immediate receiver.
+    pub receiver: [u8; 6],
+    /// Immediate transmitter.
+    pub transmitter: [u8; 6],
+    /// Third address, whose role depends on the DS bits.
+    pub third: [u8; 6],
+    /// Fourth address, exactly when both DS bits are set.
+    pub fourth: Option<[u8; 6]>,
+    /// Original sequence and fragment control.
+    pub sequence: SequenceControl,
+    /// `QoS` control, exactly when the subtype has it.
+    pub qos: Option<QosControl>,
+    /// HT control, exactly when `QoS` and Order select it.
+    pub ht: Option<u32>,
+}
+
+impl DataHeader {
+    /// Encode the checked fixed data header, without modifying its body.
+    ///
+    /// # Errors
+    /// Invalid version, non-data control, inconsistent optional fields or
+    /// insufficient output space. Invalid input leaves the output untouched.
+    pub fn encode(self, output: &mut [u8]) -> Result<usize, HeaderError> {
+        let control = self.control;
+        if control.version() != 0 {
+            return Err(HeaderError::UnsupportedVersion(control.version()));
+        }
+        if control.frame_type() != FrameType::Data
+            || self.fourth.is_some() != control.four_address()
+            || self.qos.is_some() != control.qos_data()
+            || self.ht.is_some() != (control.qos_data() && control.order())
+        {
+            return Err(HeaderError::InvalidLayout);
+        }
+        let length = control.fixed_header_len();
+        let header = output.get_mut(..length).ok_or(HeaderError::Truncated)?;
+        header[..2].copy_from_slice(&control.to_wire());
+        header[2..4].copy_from_slice(&self.duration.to_le_bytes());
+        header[4..10].copy_from_slice(&self.receiver);
+        header[10..16].copy_from_slice(&self.transmitter);
+        header[16..22].copy_from_slice(&self.third);
+        header[22..24].copy_from_slice(&self.sequence.to_wire());
+        let mut offset = 24;
+        if let Some(address) = self.fourth {
+            header[offset..offset + 6].copy_from_slice(&address);
+            offset += 6;
+        }
+        if let Some(qos) = self.qos {
+            header[offset..offset + 2].copy_from_slice(&qos.to_wire());
+            offset += 2;
+        }
+        if let Some(ht) = self.ht {
+            header[offset..offset + 4].copy_from_slice(&ht.to_le_bytes());
+        }
+        Ok(length)
     }
 }

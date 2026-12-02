@@ -22,6 +22,30 @@ pub struct Fragment<T> {
     pub completion: RxCompletion,
 }
 
+/// Original CPU fragment with a checked surviving suffix of its data.
+///
+/// The consumer owns the original backing allocation; descriptor metadata
+/// remains unchanged, even if the front of the buffer is no longer needed.
+#[derive(Debug)]
+pub struct FragmentRange<T> {
+    /// Original fragment and completion.
+    pub fragment: Fragment<T>,
+    /// First surviving byte within that fragment.
+    offset: usize,
+}
+
+impl<T> FragmentRange<T> {
+    /// Offset and length of the surviving original range.
+    #[must_use = "retain only the normalized byte range"]
+    pub fn range(&self) -> core::ops::Range<usize> {
+        self.offset..usize::from(self.fragment.completion.len)
+    }
+}
+
+/// A suffix cannot be transferred from a partially consumed or short frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RangeError;
+
 /// Result of admitting one synchronized descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Progress {
@@ -126,6 +150,33 @@ impl<T> Frame<'_, T> {
     /// Take each still-owned fragment in wire order.
     pub fn take_fragments(&mut self) -> impl Iterator<Item = Fragment<T>> + '_ {
         self.slots.iter_mut().filter_map(Option::take)
+    }
+    /// Transfer the original owners intersecting a checked suffix, dropping
+    /// prefix-only fragments. A partially transferred frame cannot be reused.
+    ///
+    /// # Errors
+    /// Offset exceeds the original length or some owners were already taken.
+    pub fn take_suffix(
+        &mut self,
+        offset: usize,
+    ) -> Result<impl Iterator<Item = FragmentRange<T>> + '_, RangeError> {
+        let remaining = self.fragments().try_fold(0usize, |length, fragment| {
+            length.checked_add(usize::from(fragment.completion.len))
+        });
+        if remaining != Some(*self.length) || offset > *self.length {
+            return Err(RangeError);
+        }
+        let mut skip = offset;
+        Ok(self.take_fragments().filter_map(move |fragment| {
+            let length = usize::from(fragment.completion.len);
+            if skip >= length {
+                skip -= length;
+                None
+            } else {
+                let offset = core::mem::take(&mut skip);
+                Some(FragmentRange { fragment, offset })
+            }
+        }))
     }
 }
 
