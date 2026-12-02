@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use wireless_ath12k::{
     ce_hw::Chip,
-    dp_service::{self, Error, Failure, Group, Io, Pending, Progress, Work},
+    dp_service::{self, Error, Failure, Group, Io, Pending, Progress, Work, WorkError},
 };
 
 #[derive(Default)]
@@ -23,10 +23,13 @@ enum Exception {
 
 impl Io for Fake {
     type Error = ();
-    fn service(&mut self, work: Work, limit: u32) -> Result<Progress, ()> {
+    fn service(&mut self, work: Work, limit: u32) -> Result<Progress, WorkError<()>> {
         self.calls.push((work, limit));
         if self.fail == Some(work) {
-            return Err(());
+            return Err(WorkError {
+                packets: 1,
+                reason: (),
+            });
         }
         let packets = match work {
             Work::Tx(_) => limit,
@@ -160,7 +163,7 @@ fn deferred_work_and_completed_prefix_survive_later_worker_fault() -> Result<(),
     assert_eq!(report.disposition(), Disposition::Defer);
     io.fail = Some(Work::RxRelease);
     let report = dp_service::poll(group, 8, &mut io);
-    assert_eq!(report.packets, 2);
+    assert_eq!(report.packets, 3);
     assert_eq!(report.disposition(), Disposition::Fault);
     assert_eq!(
         report.fault,

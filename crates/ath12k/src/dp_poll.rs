@@ -161,6 +161,11 @@ impl<B: Io> Worker<B> {
         self.boot
     }
 
+    #[must_use = "bind the worker to its actual initialized ring role"]
+    pub const fn role(&self) -> Role {
+        self.role
+    }
+
     #[must_use = "observe TX release counters without taking packet owner locks"]
     pub const fn statistics(&self) -> &wbm::Statistics {
         &self.statistics

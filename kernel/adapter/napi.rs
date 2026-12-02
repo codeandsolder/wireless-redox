@@ -45,6 +45,7 @@ unsafe extern "C" {
 /// with the IRQ gate locked; it must only enqueue asynchronous recovery,
 /// never reenter this gate or take a sleeping lock.
 pub trait Service: Send + Sync + 'static {
+    fn identity(&self) -> (BootIdentity, wireless_ath12k::ce_hw::Chip);
     fn poll(&self, group: Group, budget: u32) -> Poll;
     fn process(&self, group: Group) -> Process;
     fn fault(&self, group: u8, reason: Option<dp_irq::Error>);
@@ -253,7 +254,7 @@ impl<S: Service> Worker<S> {
                     this.shared.service.fault(this.index, None);
                 }
             }
-            Ok(Next::Process(ticket)) => Self::process_later(this, &mut state, ticket, 0),
+            Ok(Next::Process(ticket)) => Self::process_later(this, &mut state, ticket, 1),
             Err(rejected) => {
                 state.rejected[index] = Some(rejected.owner);
                 this.shared.service.fault(this.index, Some(rejected.reason));
