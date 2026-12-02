@@ -70,3 +70,10 @@ mod mt7925_status;
 )]
 #[path = "../adapter/mt7925_rx.rs"]
 mod mt7925_rx;
+
+#[allow(
+    dead_code,
+    reason = "compile-only MT7925 station lifecycle qualification"
+)]
+#[path = "../adapter/mt7925_station.rs"]
+mod mt7925_station;

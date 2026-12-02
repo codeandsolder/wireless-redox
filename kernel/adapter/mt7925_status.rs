@@ -12,7 +12,6 @@ use super::{
     mt7925_tx::{Completions, Queue, TxService},
     streaming::{CpuPacket, DeviceRef},
 };
-use core::num::NonZeroU64;
 use kernel::{
     prelude::*,
     sync::{Arc, Mutex},
@@ -96,7 +95,7 @@ type Terminal<T> = status::Completion<Retired<T>>;
 
 struct Table<T> {
     stations: KVVec<Option<StationPool<T>>>,
-    serial: u64,
+    generations: [u64; status::STATION_COUNT],
     closed: bool,
     armed: bool,
 }
@@ -109,7 +108,7 @@ impl<T> Table<T> {
         }
         Ok(Self {
             stations,
-            serial: 0,
+            generations: [0; status::STATION_COUNT],
             closed: false,
             armed: false,
         })
@@ -190,38 +189,42 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
         )
     }
 
-    /// Register only a vacant hardware WCID. Old incarnations must be
-    /// explicitly removed after fencing; never replace one implicitly.
-    pub(crate) fn register(&self, wlan: u16) -> Result<Station> {
+    pub(crate) const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    pub(crate) fn quiesced(&self, key: Station) -> core::result::Result<(), status::Error> {
+        self.table.lock().station(key)?.finish_after_fence()
+    }
+
+    /// Install status storage for the exact identity allocated by the
+    /// device-wide station registry. No second station serial is minted.
+    pub(crate) fn register(&self, key: Station) -> Result {
+        if key.epoch != self.epoch || usize::from(key.wlan) >= status::STATION_COUNT {
+            return Err(EINVAL);
+        }
         let slots = Slots::allocate()?;
         let mut table = self.table.lock();
         if table.closed {
             return Err(ENODEV);
         }
-        let index = usize::from(wlan);
-        if table
-            .stations
-            .as_slice()
-            .get(index)
-            .ok_or(EINVAL)?
-            .is_some()
-        {
+        let index = usize::from(key.wlan);
+        if table.stations[index].is_some() || key.incarnation.get() <= table.generations[index] {
             return Err(EBUSY);
         }
-        let incarnation = table
-            .serial
-            .checked_add(1)
-            .and_then(NonZeroU64::new)
-            .ok_or(EOVERFLOW)?;
-        let key = Station {
-            epoch: self.epoch,
-            wlan,
-            incarnation,
-        };
         let pool = Pool::new(key, slots).map_err(|_| EINVAL)?;
-        table.stations.as_mut_slice()[index] = Some(pool);
-        table.serial = incarnation.get();
-        Ok(key)
+        table.stations[index] = Some(pool);
+        table.generations[index] = key.incarnation.get();
+        Ok(())
+    }
+
+    /// Reopen an existing, quiesced status pool after a firmware update.
+    pub(crate) fn reopen_station(&self, key: Station) -> core::result::Result<(), status::Error> {
+        let mut table = self.table.lock();
+        if table.closed {
+            return Err(status::Error::Closed);
+        }
+        table.station(key)?.reopen_quiesced()
     }
 
     fn admit(

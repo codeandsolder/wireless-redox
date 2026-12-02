@@ -307,6 +307,17 @@ impl<S: Storage> Pool<S> {
         self.closing = true;
     }
 
+    /// Reopen the same station after a quiesced update. Quarantined PIDs
+    /// retain their quarantine; no identity or sequence counter is reset.
+    ///
+    /// # Errors
+    /// Admission is not closed or an original packet remains live.
+    pub fn reopen_quiesced(&mut self) -> Result<(), Error> {
+        self.finish_after_fence()?;
+        self.closing = false;
+        Ok(())
+    }
+
     /// Admit a packet without a host status PID. This still prevents the
     /// station from being removed while the original token remains live.
     ///

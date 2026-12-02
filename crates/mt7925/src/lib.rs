@@ -9,6 +9,7 @@
 pub mod boot;
 pub mod capability;
 pub mod clc;
+pub mod control;
 pub mod descriptor;
 pub mod device_config;
 pub mod dma;
@@ -29,6 +30,7 @@ pub mod rx_admission;
 pub mod rx_dispatch;
 pub mod rx_normalize;
 pub mod session;
+pub mod station;
 pub mod status;
 pub mod tlv;
 pub mod token;

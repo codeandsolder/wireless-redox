@@ -161,6 +161,21 @@ impl Context {
         outcome.map_err(Failure::Download)
     }
 
+    pub(crate) fn ready_for(&self, epoch: Epoch) -> bool {
+        self.boot.state() == boot::State::Ready && self.boot.epoch() == Some(epoch)
+    }
+
+    pub(crate) fn clear_station_counters(
+        &self,
+        station: wireless_mt7925::status::Station,
+    ) -> core::result::Result<(), boot::Error<Error>> {
+        self.boot.clear_station_counters(
+            &mut ControlPlane::port(&self.control),
+            &mut LinuxTime,
+            station,
+        )
+    }
+
     /// Discover the boot-ready device under the serialized command owner.
     /// The selected vendor tables borrow the retained firmware image.
     pub(crate) fn configure<EV: Events, S: ReceiveSink, T, F>(
