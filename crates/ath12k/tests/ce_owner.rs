@@ -1945,7 +1945,8 @@ fn lmac_worker_inventory_preserves_unclaimed_allocations_and_rejects_rebinding()
 }
 
 // HAL id, default entries, reduced entries, bytes, base, head, MSI group.
-const EXPECTED_UMAC: [(u8, u32, u32, u32, u32, u32, Option<u8>); 18] = [
+type ExpectedRing = (u8, u32, u32, u32, u32, u32, Option<u8>);
+const EXPECTED_UMAC: [ExpectedRing; 18] = [
     (1, 2048, 2048, 32, 0x00a3_8500, 0x00a3_b048, Some(4)),
     (2, 2048, 2048, 32, 0x00a3_8578, 0x00a3_b050, Some(5)),
     (3, 2048, 2048, 32, 0x00a3_85f0, 0x00a3_b058, Some(6)),
