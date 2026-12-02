@@ -143,7 +143,9 @@ impl<E> Report<E> {
 }
 
 /// Service a logical group once, preserving independent TX work and
-/// status progress even under RX saturation. A zero-budget poll never
+/// status progress even under RX saturation.
+///
+/// A zero-budget poll never
 /// calls RX, monitor, status or refill workers. A fault preserves the
 /// actual work completed by the preceding workers.
 #[must_use = "return actual RX work and scheduling disposition"]

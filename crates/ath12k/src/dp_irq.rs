@@ -227,6 +227,7 @@ pub enum Disposition {
 }
 
 /// The Linux callback must never call completion with a zero budget.
+///
 /// Full-budget repolls leave the NAPI scheduled; a deliberate completion
 /// returns at most budget minus one, including when a deferred retry is
 /// needed after exactly exhausting RX quota.
