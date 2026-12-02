@@ -196,7 +196,7 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
         self.state == State::Faulted
     }
 
-    fn require_active(&self) -> Result<(), Error<B::Error>> {
+    const fn require_active(&self) -> Result<(), Error<B::Error>> {
         match self.state {
             State::Active => Ok(()),
             State::Faulted => Err(Error::Faulted),
@@ -436,7 +436,7 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
 
     /// Stop normal operations after the platform has fenced all old DMA.
     /// The caller must not assert this fence merely because an IRQ stopped.
-    pub fn begin_drain_after_fence(&mut self) {
+    pub const fn begin_drain_after_fence(&mut self) {
         self.state = State::Draining;
         self.confirmed = 0;
     }

@@ -71,7 +71,7 @@ impl RawDescriptor {
     #[must_use = "publish the descriptor in little-endian hardware order"]
     pub fn bytes(self) -> [u8; DESCRIPTOR_BYTES] {
         let mut output = [0; DESCRIPTOR_BYTES];
-        for (dst, word) in output.chunks_exact_mut(4).zip(self.0) {
+        for (dst, word) in output.as_chunks_mut::<4>().0.iter_mut().zip(self.0) {
             dst.copy_from_slice(&word.to_le_bytes());
         }
         output

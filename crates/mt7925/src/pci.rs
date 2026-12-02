@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 // Copyright (C) 2023 MediaTek Inc.
 // Hardware constants: mt7925/pci.c, mt7925/mt7925.h, mt792x_regs.h.
-//! MT7925 PCIe identity and WFDMA ring inventory.
+//! MT7925 `PCIe` identity and WFDMA ring inventory.
 
 pub const VENDOR_ID: u16 = 0x14c3;
 pub const RAM_FIRMWARE: &str = "mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin";
