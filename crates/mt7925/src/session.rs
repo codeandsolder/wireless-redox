@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Serialized MCU transaction ownership, event routing and reset admission.
+
+use core::num::NonZeroU64;
+
+use crate::mcu::{self, Command, Response, Sequence};
+
+/// Boot identity supplied by the device owner, including device instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Epoch {
+    pub device: NonZeroU64,
+    pub generation: NonZeroU64,
+}
+
+/// Unique host-side transaction identity. Never encoded into the wire frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    epoch: Epoch,
+    serial: u64,
+    sequence: Sequence,
+}
+
+impl Ticket {
+    #[must_use = "the sequence identifies the MCU request"]
+    pub const fn sequence(self) -> Sequence {
+        self.sequence
+    }
+}
+
+/// The command-specific caller knows whether the firmware sends a reply;
+/// this is not equivalent to the unified descriptor ACK bit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reply {
+    None,
+    Expected,
+    /// Match a command-specific firmware event identifier as well as sequence.
+    Event(u8),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Pending {
+    ticket: Ticket,
+    command: Command,
+    reply: Reply,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Idle,
+    Prepared(Pending),
+    Waiting(Pending),
+    Faulted,
+}
+
+/// Failure to reserve, publish, retire or receive a transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Busy,
+    RecoveryRequired,
+    WrongTicket,
+    WrongEpoch,
+    Exhausted,
+    ScatterReply,
+    Wire(mcu::Error),
+}
+
+/// Unsolicited event view; unknown identifiers remain available to dispatch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Event<'a> {
+    pub id: u8,
+    pub extended_id: u8,
+    pub sequence: u8,
+    pub options: u8,
+    pub source_destination: u8,
+    pub payload: &'a [u8],
+}
+
+/// Ingress disposition. Only a matching solicited result retires the owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ingress<'a> {
+    Event(Event<'a>),
+    Unmatched,
+    Completed {
+        ticket: Ticket,
+        response: Response<'a>,
+    },
+}
+
+/// Device-epoch MCU owner.
+///
+/// The kernel adapter must serialize operations and
+/// DMA publication, fence old RX on reset, and propagate the RX epoch.
+/// The firmware wire sequence is only four bits: it cannot authenticate
+/// arbitrarily delayed duplicates after a successful sequence wrap.
+#[derive(Debug)]
+pub struct Session {
+    epoch: Epoch,
+    serial: u64,
+    next: Sequence,
+    state: State,
+}
+
+impl Session {
+    #[must_use = "retain a single owner per live device epoch"]
+    pub const fn new(epoch: Epoch) -> Self {
+        Self {
+            epoch,
+            serial: 0,
+            next: Sequence::FIRST,
+            state: State::Idle,
+        }
+    }
+
+    /// Reserve a command and encode its header before DMA publication.
+    ///
+    /// # Errors
+    /// An owner is already active, recovery is required, the frame is invalid,
+    /// or the unique transaction counter has been exhausted.
+    pub fn prepare(
+        &mut self,
+        command: Command,
+        reply: Reply,
+        payload_len: usize,
+        header: &mut [u8],
+    ) -> Result<Ticket, Error> {
+        match self.state {
+            State::Idle => {}
+            State::Faulted => return Err(Error::RecoveryRequired),
+            _ => return Err(Error::Busy),
+        }
+        if command == Command::FirmwareScatter && reply != Reply::None {
+            return Err(Error::ScatterReply);
+        }
+        let serial = self.serial.checked_add(1).ok_or(Error::Exhausted)?;
+        command
+            .encode_header(self.next, payload_len, header)
+            .map_err(Error::Wire)?;
+        let ticket = Ticket {
+            epoch: self.epoch,
+            serial,
+            sequence: self.next,
+        };
+        self.serial = serial;
+        self.next = self.next.next();
+        self.state = State::Prepared(Pending {
+            ticket,
+            command,
+            reply,
+        });
+        Ok(ticket)
+    }
+
+    /// Commit a successfully published DMA command under the ingress lock.
+    ///
+    /// # Errors
+    /// The ticket does not own the prepared reservation.
+    pub fn published(&mut self, ticket: Ticket) -> Result<(), Error> {
+        let pending = self.prepared(ticket)?;
+        self.state = match pending.reply {
+            Reply::None => State::Idle,
+            Reply::Expected | Reply::Event(_) => State::Waiting(pending),
+        };
+        Ok(())
+    }
+
+    /// Cancel only when the DMA producer has not been made visible.
+    ///
+    /// # Errors
+    /// The ticket does not own the prepared reservation.
+    pub fn cancel_unpublished(&mut self, ticket: Ticket) -> Result<(), Error> {
+        self.prepared(ticket)?;
+        self.state = State::Idle;
+        Ok(())
+    }
+
+    fn prepared(&self, ticket: Ticket) -> Result<Pending, Error> {
+        match self.state {
+            State::Prepared(pending) if pending.ticket == ticket => Ok(pending),
+            _ => Err(Error::WrongTicket),
+        }
+    }
+
+    /// An ambiguous publication or a response timeout requires a reset fence.
+    ///
+    /// # Errors
+    /// The ticket is no longer the current prepared or waiting owner.
+    pub fn fail(&mut self, ticket: Ticket) -> Result<(), Error> {
+        match self.state {
+            State::Prepared(pending) | State::Waiting(pending) if pending.ticket == ticket => {
+                self.state = State::Faulted;
+                Ok(())
+            }
+            _ => Err(Error::WrongTicket),
+        }
+    }
+
+    /// Complete device recovery after old DMA, firmware and queued events
+    /// have been fenced. The adapter supplies a strictly newer epoch.
+    ///
+    /// # Errors
+    /// The epoch is unrelated or not newer.
+    pub fn restart_after_fence(&mut self, epoch: Epoch) -> Result<(), Error> {
+        if epoch.device != self.epoch.device || epoch.generation <= self.epoch.generation {
+            return Err(Error::WrongEpoch);
+        }
+        *self = Self::new(epoch);
+        Ok(())
+    }
+
+    /// Route an RX packet. Unsolicited events never retire a waiting command.
+    /// The short patch result is solicited only, and has no complete RX header.
+    ///
+    /// # Errors
+    /// Wrong device epoch or malformed packet; a faulted owner rejects ingress.
+    pub fn receive<'a>(&mut self, epoch: Epoch, packet: &'a [u8]) -> Result<Ingress<'a>, Error> {
+        if epoch != self.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        if self.state == State::Faulted {
+            return Err(Error::RecoveryRequired);
+        }
+        let prefix = packet
+            .first_chunk::<40>()
+            .ok_or(Error::Wire(mcu::Error::TruncatedResponse))?;
+        if prefix[38] & 4 != 0 {
+            let header = packet
+                .first_chunk::<{ mcu::RX_HEADER_LEN }>()
+                .ok_or(Error::Wire(mcu::Error::TruncatedResponse))?;
+            return Ok(Ingress::Event(Event {
+                id: header[36],
+                extended_id: header[40],
+                sequence: header[37],
+                options: header[38],
+                source_destination: header[43],
+                payload: &packet[mcu::RX_HEADER_LEN..],
+            }));
+        }
+        let State::Waiting(pending) = self.state else {
+            return Ok(Ingress::Unmatched);
+        };
+        if let Reply::Event(id) = pending.reply
+            && prefix[36] != id
+        {
+            return Ok(Ingress::Unmatched);
+        }
+        match pending.command.response(pending.ticket.sequence, packet) {
+            Ok(response) => {
+                self.state = State::Idle;
+                Ok(Ingress::Completed {
+                    ticket: pending.ticket,
+                    response,
+                })
+            }
+            Err(mcu::Error::WrongSequence | mcu::Error::WrongCommand) => Ok(Ingress::Unmatched),
+            Err(error) => Err(Error::Wire(error)),
+        }
+    }
+}
