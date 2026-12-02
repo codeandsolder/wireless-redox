@@ -9,28 +9,51 @@
 pub struct MessageId(u32);
 
 impl MessageId {
+    /// Initialize firmware using the negotiated resource configuration.
     pub const INIT: Self = Self(1);
+    /// Base service-ready capability event.
     pub const SERVICE_READY: Self = Self(1);
+    /// Unified-ready initialization response event.
     pub const READY: Self = Self(2);
+    /// Additional firmware service bitmap event.
     pub const SERVICE_AVAILABLE: Self = Self(3);
+    /// First service-ready capability extension event.
     pub const SERVICE_READY_EXT: Self = Self(0x4009);
+    /// Second service-ready capability extension event.
     pub const SERVICE_READY_EXT2: Self = Self(0x4022);
+    /// Install or remove a firmware key.
     pub const INSTALL_KEY: Self = Self(0x5009);
+    /// Firmware key programming completion event.
     pub const INSTALL_KEY_COMPLETE: Self = Self(0x5003);
+    /// Firmware management receive event.
     pub const MGMT_RX: Self = Self(0x7001);
+    /// Management frame transmission command.
     pub const MGMT_TX: Self = Self(0x7008);
+    /// Management frame transmission completion event.
     pub const MGMT_TX_COMPLETE: Self = Self(0x7006);
+    /// Start-scan command and scan event identifier in their respective directions.
     pub const SCAN: Self = Self(0x3001);
+    /// Stop a firmware scan.
     pub const STOP_SCAN: Self = Self(0x3002);
+    /// Create a firmware virtual device.
     pub const VDEV_CREATE: Self = Self(0x5001);
+    /// Delete a firmware virtual device.
     pub const VDEV_DELETE: Self = Self(0x5002);
+    /// Start a firmware virtual device.
     pub const VDEV_START: Self = Self(0x5003);
+    /// Restart a firmware virtual device.
     pub const VDEV_RESTART: Self = Self(0x5004);
+    /// Bring a started firmware virtual device up.
     pub const VDEV_UP: Self = Self(0x5005);
+    /// Stop a firmware virtual device.
     pub const VDEV_STOP: Self = Self(0x5006);
+    /// Bring a firmware virtual device down.
     pub const VDEV_DOWN: Self = Self(0x5007);
+    /// Virtual-device start or restart response event.
     pub const VDEV_STARTED: Self = Self(0x5001);
+    /// Virtual-device stop response event.
     pub const VDEV_STOPPED: Self = Self(0x5002);
+    /// Virtual-device deletion response event.
     pub const VDEV_DELETED: Self = Self(0x5006);
     /// Create a link peer context.
     pub const PEER_CREATE: Self = Self(0x6001);
@@ -43,6 +66,7 @@ impl MessageId {
     /// Peer deletion confirmation event.
     pub const PEER_DELETED: Self = Self(0x6007);
 
+    /// Validate that an identifier fits the 24-bit WMI header field.
     #[must_use = "the identifier must fit the wire field"]
     pub const fn new(value: u32) -> Option<Self> {
         if value <= 0x00ff_ffff {
@@ -52,6 +76,7 @@ impl MessageId {
         }
     }
 
+    /// Numeric 24-bit message identifier for encoding or dispatch.
     #[must_use = "use the identifier to dispatch the message"]
     pub const fn get(self) -> u32 {
         self.0
@@ -61,11 +86,14 @@ impl MessageId {
 /// The high byte is preserved for receive inspection, not part of the ID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {
+    /// Command or event identifier in the low 24 header bits.
     pub id: MessageId,
+    /// Original high header byte retained independently of the identifier.
     pub upper: u8,
 }
 
 impl Header {
+    /// Decode the little-endian four-byte WMI message header.
     #[must_use = "the header identifies the firmware message"]
     pub const fn from_wire(bytes: [u8; 4]) -> Self {
         Self {
@@ -74,67 +102,113 @@ impl Header {
         }
     }
 
+    /// Encode the complete four-byte WMI message header.
     #[must_use = "the returned bytes encode the message header"]
     pub const fn to_wire(self) -> [u8; 4] {
         (self.id.0 | ((self.upper as u32) << 24)).to_le_bytes()
     }
 }
 
+/// Numeric 16-bit WMI TLV tag, separate from message identifiers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Tag(pub u16);
 
 impl Tag {
+    /// Fixed firmware initialization command record.
     pub const INIT: Self = Self(74);
+    /// Firmware resource configuration record.
     pub const RESOURCE_CONFIG: Self = Self(75);
+    /// Physical-device hardware-mode selection record.
     pub const PDEV_SET_HW_MODE: Self = Self(515);
+    /// Band-to-MAC mapping record.
     pub const PDEV_BAND_TO_MAC: Self = Self(587);
 
+    /// Array of little-endian unsigned 32-bit words.
     pub const ARRAY_U32: Self = Self(16);
+    /// Array of bytes.
     pub const ARRAY_BYTE: Self = Self(17);
+    /// Array of nested typed TLV records.
     pub const ARRAY_STRUCT: Self = Self(18);
+    /// Array of fixed-size untagged structures.
     pub const ARRAY_FIXED_STRUCT: Self = Self(19);
+    /// Array of signed 16-bit values.
     pub const ARRAY_I16: Self = Self(20);
+    /// Base service-ready capability record.
     pub const SERVICE_READY: Self = Self(32);
+    /// Unified-ready response record.
     pub const READY: Self = Self(35);
+    /// First service-ready extension record.
     pub const SERVICE_READY_EXT: Self = Self(428);
+    /// Per-mode MAC/PHY capability record.
     pub const MAC_PHY_CAPABILITIES: Self = Self(528);
+    /// Hardware-mode capability record.
     pub const HW_MODE_CAPABILITIES: Self = Self(529);
+    /// Aggregate MAC/PHY hardware-mode capability record.
     pub const SOC_MAC_PHY_HW_MODE_CAPS: Self = Self(530);
+    /// Extended per-PHY regulatory capability record.
     pub const HAL_REG_CAPABILITIES_EXT: Self = Self(531);
+    /// Aggregate regulatory capability record.
     pub const SOC_HAL_REG_CAPABILITIES: Self = Self(532);
+    /// Second service-ready extension record.
     pub const SERVICE_READY_EXT2: Self = Self(820);
+    /// Extended MAC/PHY capability record.
     pub const MAC_PHY_CAPABILITIES_EXT: Self = Self(879);
+    /// Additional service bitmap record.
     pub const SERVICE_AVAILABLE: Self = Self(559);
+    /// Fixed key programming command record.
     pub const INSTALL_KEY: Self = Self(96);
+    /// Fixed key programming completion record.
     pub const INSTALL_KEY_COMPLETE: Self = Self(42);
+    /// Management receive header record.
     pub const MGMT_RX_HEADER: Self = Self(44);
+    /// Fixed management transmit command record.
     pub const MGMT_TX: Self = Self(422);
+    /// Fixed management transmit completion record.
     pub const MGMT_TX_COMPLETE: Self = Self(423);
+    /// Management transmission parameter record.
     pub const TX_SEND_PARAMS: Self = Self(644);
+    /// Multi-link transmission parameter record.
     pub const MLO_TX_SEND_PARAMS: Self = Self(966);
 }
 
+/// WMI message, TLV or service capability validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Input is shorter than its required message or TLV header.
     TruncatedHeader,
+    /// TLV value extends beyond the available input bytes.
     TruncatedValue {
+        /// Tag of the truncated record.
         tag: Tag,
+        /// Advertised byte length of the record's value.
         declared: u16,
+        /// Number of bytes remaining for the record's value.
         remaining: usize,
     },
+    /// TLV value length exceeds its 16-bit wire field.
     ValueTooLong,
+    /// Caller-provided destination is too short for the encoded record.
     BufferTooShort,
+    /// Word array contains a partial trailing word.
     UnalignedArray,
+    /// Required base service bitmap is absent.
     MissingBaseBitmap,
+    /// Base service bitmap is shorter than its mandatory prefix.
     ShortBaseBitmap,
+    /// Additional service bitmap segment is too short.
     ShortServiceSegment,
+    /// Advertised segment offset is outside the supported service domain.
     InvalidSegmentOffset(u32),
+    /// Event identifier does not match the requested parser.
     WrongMessage,
 }
 
+/// Validated borrowed TLV record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Tlv<'a> {
+    /// Numeric record tag.
     pub tag: Tag,
+    /// Borrowed record value excluding its header.
     pub value: &'a [u8],
 }
 
@@ -210,12 +284,14 @@ impl<'a> Tlvs<'a> {
         Ok(Self(bytes))
     }
 
+    /// Iterate the complete validated sequence of records.
     #[must_use = "iterate the validated TLV records"]
     pub const fn iter(self) -> Iter<'a> {
         Iter(self.0)
     }
 }
 
+/// Iterator over the validated original TLV byte sequence.
 #[derive(Clone, Debug)]
 pub struct Iter<'a>(&'a [u8]);
 
@@ -229,9 +305,12 @@ impl<'a> Iterator for Iter<'a> {
 }
 impl core::iter::FusedIterator for Iter<'_> {}
 
+/// Complete parsed WMI message and validated TLV sequence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Message<'a> {
+    /// Parsed WMI message header.
     pub header: Header,
+    /// Validated borrowed sequence of message TLVs.
     pub tlvs: Tlvs<'a>,
 }
 impl<'a> Message<'a> {
@@ -252,6 +331,7 @@ impl<'a> Message<'a> {
 
 /// Supported service identifiers are 0..462 in the pinned source.
 pub const SERVICE_LIMIT: u16 = 462;
+/// Firmware service identifier for Ethernet offload.
 pub const ETH_OFFLOAD: u16 = 461;
 const BASE_LIMIT: u16 = 128;
 const EXT_LIMIT: u16 = 256;
@@ -261,6 +341,7 @@ const EXT_LIMIT: u16 = 256;
 pub struct Services([u64; 8]);
 
 impl Services {
+    /// Whether the specified service is advertised by the current firmware.
     #[must_use = "the capability determines whether an operation is available"]
     pub fn contains(&self, service: u16) -> bool {
         service < SERVICE_LIMIT
@@ -381,6 +462,7 @@ impl Services {
         map
     }
 
+    /// Iterate advertised service identifiers in ascending numeric order.
     pub fn iter(&self) -> impl Iterator<Item = u16> + '_ {
         (0..SERVICE_LIMIT).filter(|&id| self.contains(id))
     }

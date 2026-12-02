@@ -19,9 +19,12 @@ use wireless_mac80211::{
     rx_security::{Algorithm, BipAlgorithm, Operation, Outcome, Scope},
 };
 
+/// Firmware key target class controlling index bounds and flags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
+    /// Pairwise key associated with a link peer.
     Pairwise,
+    /// Group or group-integrity key associated with a virtual device.
     Group,
 }
 
@@ -34,11 +37,16 @@ impl Kind {
     }
 }
 
+/// Exact firmware destination of a key programming operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Target {
+    /// Firmware virtual-device identifier.
     pub vdev: u32,
+    /// Peer MAC address associated with this command.
     pub peer: [u8; 6],
+    /// Key index within its pairwise or group domain.
     pub index: u8,
+    /// Pairwise or group key class.
     pub kind: Kind,
 }
 
@@ -51,9 +59,12 @@ impl Target {
     }
 }
 
+/// Supported cipher class for firmware key programming.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cipher {
+    /// Data confidentiality and integrity cipher.
     Data(Algorithm),
+    /// Broadcast integrity protection cipher.
     Bip(BipAlgorithm),
 }
 
@@ -76,12 +87,18 @@ impl Cipher {
     }
 }
 
+/// Key programming action borrowing any required key material.
 pub enum Action<'a> {
+    /// Install the specified key and optional initial receive counter.
     Install {
+        /// Firmware cipher and key-length selection.
         cipher: Cipher,
+        /// Borrowed key bytes, deliberately excluded from debug output.
         material: &'a [u8],
+        /// Optional initial receive packet number.
         receive_counter: Option<PacketNumber>,
     },
+    /// Remove the specified key without publishing key material.
     Remove,
 }
 
@@ -102,26 +119,43 @@ impl fmt::Debug for Action<'_> {
     }
 }
 
+/// Prepared firmware key programming command.
 #[derive(Debug)]
 pub struct Command<'a> {
+    /// Exact target to program or remove.
     pub target: Target,
+    /// Requested key programming operation.
     pub action: Action<'a>,
 }
 
+/// Firmware key wire or command-lane ownership failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Key target or index is outside its permitted domain.
     InvalidTarget,
+    /// Key material or receive-counter combination is invalid.
     InvalidMaterial,
+    /// Caller-provided output cannot hold the full encoded command.
     ShortBuffer,
+    /// Underlying WMI message or TLV validation failure.
     Wire(wmi::Error),
+    /// Event identifier does not identify a key programming completion.
     WrongMessage,
+    /// Required key completion record is absent.
     MissingCompletion,
+    /// More than one key completion record is present.
     DuplicateCompletion,
+    /// Key completion record contains invalid fields.
     InvalidCompletion,
+    /// Response or ticket belongs to a different physical boot.
     WrongBoot,
+    /// Another key operation already owns this radio's lane.
     Busy,
+    /// Lane cannot accept commands until quiesced recovery.
     Poisoned,
+    /// Ticket, target or operation does not match the outstanding command.
     WrongOperation,
+    /// Host operation serial cannot advance without reuse.
     Exhausted,
 }
 
@@ -193,9 +227,12 @@ impl Command<'_> {
     }
 }
 
+/// Parsed firmware key programming completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Completion {
+    /// Firmware target echoed by the completion.
     pub target: Target,
+    /// Raw firmware operation status.
     pub status: u32,
 }
 
@@ -281,6 +318,7 @@ enum State {
     Poisoned,
 }
 
+/// Serialized per-radio owner of untagged firmware key responses.
 #[derive(Debug)]
 pub struct Lane {
     boot: BootIdentity,
@@ -302,11 +340,13 @@ impl Lane {
         }
     }
 
+    /// Physical firmware boot owning this command lane.
     #[must_use = "bind programming to the actual radio boot"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
+    /// Physical-device index associated with this command lane.
     #[must_use = "select the exact radio lane"]
     pub const fn pdev(&self) -> u8 {
         self.pdev

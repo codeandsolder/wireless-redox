@@ -24,65 +24,101 @@ use wireless_mac80211::{
     rx_security::{BipKeys, Keys, Scope},
 };
 
+/// Original firmware management receive status bitfield.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Status(u32);
 
 impl Status {
+    /// Raw firmware receive status flags.
     #[must_use = "retain firmware RX status flags"]
     pub const fn raw(self) -> u32 {
         self.0
     }
 
+    /// Whether firmware reported a CRC, decryption or key-cache failure.
     #[must_use = "drop CRC, decrypt and key-cache failures"]
     pub const fn fatal(self) -> bool {
         self.0 & 0x29 != 0
     }
 
+    /// Whether firmware reported a Michael integrity failure.
     #[must_use = "route Michael MIC failures to the security event path"]
     pub const fn michael_failed(self) -> bool {
         self.0 & 0x10 != 0
     }
 
+    /// Whether all firmware receive error flags are clear.
     #[must_use = "BIP admission requires an error-free management event"]
     pub const fn clean(self) -> bool {
         self.0 == 0
     }
 }
 
+/// Firmware management receive metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Metadata {
+    /// Reported channel number.
     pub channel: u32,
+    /// Reported signal-to-noise ratio value.
     pub snr: u32,
+    /// Firmware receive rate value.
     pub rate: u32,
+    /// Firmware physical-layer mode selector.
     pub phy_mode: u32,
+    /// Decoded firmware receive status flags.
     pub status: Status,
+    /// Four original per-chain RSSI words.
     pub chain_rssi: [u32; 4],
+    /// Raw firmware receive metadata flags.
     pub flags: u32,
+    /// Reported signed receive signal strength.
     pub rssi: i32,
+    /// Reported TSF delta.
     pub tsf_delta: u32,
+    /// Reported 64-bit timestamp synchronization value.
     pub tsf: u64,
+    /// Firmware physical-device identifier.
     pub pdev: u32,
+    /// Reported receive frequency.
     pub frequency: u32,
 }
 
+/// Management receive parsing, routing or admission failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Underlying WMI message or TLV validation failure.
     Wire(wmi::Error),
+    /// Event identifier does not identify management receive.
     WrongMessage,
+    /// Required fixed receive header is absent.
     MissingHeader,
+    /// More than one fixed receive header is present.
     DuplicateHeader,
+    /// Fixed receive header lacks its mandatory prefix.
     ShortHeader,
+    /// Frame byte-array record is absent.
     MissingFrame,
+    /// Advertised frame extent exceeds its enclosing array.
     InvalidExtent,
+    /// Received management frame header or subtype is invalid.
     InvalidFrame,
+    /// Firmware receive status does not permit the requested admission path.
     ReceiveStatus,
+    /// Received physical-device identity does not match the selected radio.
     WrongRadio,
+    /// Channel availability check prevents management receive admission.
     Cac,
+    /// Live peer registry validation failed.
     Peer(peer::Error),
+    /// Protected management frame admission or integrity verification failed.
     Protection(pmf::Error),
+    /// Received frame does not match the selected live association.
     WrongAssociation,
+    /// Received frequency does not match the qualified channel.
     WrongChannel,
+    /// Receiver address does not match the selected local interface.
     WrongReceiver,
+    /// Shared MAC discovery-frame decoding or validation failed.
     Discovery(discovery::Error),
 }
 
@@ -182,11 +218,13 @@ impl<'a> Received<'a> {
         })
     }
 
+    /// Original decoded firmware receive metadata.
     #[must_use = "retain the original radio and PHY metadata"]
     pub const fn metadata(&self) -> Metadata {
         self.metadata
     }
 
+    /// Exact borrowed frame bytes excluding enclosing TLV padding.
     #[must_use = "use only the validated frame array"]
     pub const fn bytes(&self) -> &'a [u8] {
         self.bytes
@@ -343,13 +381,21 @@ impl<'a> Received<'a> {
 /// to the association selected by the native VIF routing layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReceiveLink {
+    /// Original physical firmware boot.
     pub boot: BootIdentity,
+    /// Physical device index within the group.
     pub device: u8,
+    /// Local physical-device index.
     pub pdev: u8,
+    /// Firmware physical-device identifier echoed by receive events.
     pub firmware_pdev: u32,
+    /// Exact native link incarnation.
     pub link: LinkId,
+    /// Current associated BSSID.
     pub bssid: [u8; 6],
+    /// Local interface address of the selected link.
     pub local: [u8; 6],
+    /// Whether channel availability checking is in progress.
     pub cac_running: bool,
 }
 
@@ -357,15 +403,23 @@ pub struct ReceiveLink {
 /// channel. Frequency is not inferred from a band-ambiguous channel number.
 #[derive(Clone, Copy, Debug)]
 pub struct DiscoveryRoute<'a> {
+    /// Selected live virtual-device incarnation.
     pub target: VifTarget,
+    /// Regulatory-qualified receive channel.
     pub channel: Channel,
+    /// Local interface addresses admitted for discovery routing.
     pub local_addresses: &'a [[u8; 6]],
 }
 
+/// Decoded discovery observation associated with the selected live interface.
 #[derive(Clone, Copy, Debug)]
 pub struct Discovery<'a> {
+    /// Selected live virtual-device incarnation.
     pub target: VifTarget,
+    /// Qualified channel on which the observation was received.
     pub channel: Channel,
+    /// Original firmware management receive metadata.
     pub metadata: Metadata,
+    /// Parsed shared MAC discovery observation.
     pub observation: Observation<'a>,
 }

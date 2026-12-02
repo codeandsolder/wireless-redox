@@ -17,16 +17,26 @@ use wireless_mac80211::rx_security::{
     self, Algorithm, Keys, Operation, Outcome, Phase, ProgrammingClaim, Scope,
 };
 
+/// Multi-link data-key programming barrier failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Shared MAC key transaction or replay security validation failed.
     Key(rx_security::Error),
+    /// Live peer topology could not be validated.
     Peer(peer::Error),
+    /// Firmware key command preparation or correlation failed.
     Wmi(wmi_key::Error),
+    /// REO queue programming or ownership validation failed.
     Reo(reo::Error),
+    /// Supplied links or queue inventory is incomplete or inconsistent.
     Inventory,
+    /// Operation does not match the expected programming step.
     WrongStep,
+    /// Required programming completion remains outstanding.
     Pending,
+    /// Transaction is faulted and requires recovery.
     Faulted,
+    /// Step belongs to another physical boot.
     WrongBoot,
 }
 
@@ -59,12 +69,14 @@ enum Step<T> {
     Failed,
 }
 
+/// Per-link firmware key programming step retaining its operation ticket.
 #[derive(Clone, Copy, Debug)]
 pub struct LinkStep {
     peer: Resolved,
     state: Step<wmi_key::Ticket>,
 }
 
+/// Per-allocation REO queue programming step retaining its operation ticket.
 #[derive(Clone, Copy, Debug)]
 pub struct QueueStep {
     allocation: Allocation,
@@ -72,6 +84,7 @@ pub struct QueueStep {
 }
 
 impl QueueStep {
+    /// Prepare a queue step for one unique live REO allocation.
     #[must_use = "include every unique active queue allocation in the transition"]
     pub const fn new(allocation: Allocation) -> Self {
         Self {
@@ -501,8 +514,11 @@ fn queue_matches(a: Allocation, peer: &Resolved) -> bool {
         }
 }
 
+/// Failure preparing or publishing one REO queue programming step.
 #[derive(Debug)]
 pub enum StageError<E> {
+    /// Transaction state does not permit the requested step.
     State(Error),
+    /// REO queue submission failed, retaining its original ownership evidence.
     Queue(reo::QueueSubmitError<E>),
 }
