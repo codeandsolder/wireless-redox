@@ -88,11 +88,16 @@ pub struct LinearEthernet {
     end: usize,
 }
 
+/// Failure to locate or rewrite an Ethernet frame in linear storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinearError {
+    /// A scattered payload cannot be exposed as one linear range.
     Scattered,
+    /// The decoded payload is outside the original backing allocation.
     UnrelatedPayload,
+    /// The backing has no space for an Ethernet header before the payload.
     Headroom,
+    /// The supplied mutable backing is too short for the checked range.
     Extent,
 }
 
