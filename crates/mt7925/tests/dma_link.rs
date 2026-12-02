@@ -505,7 +505,15 @@ fn installed_image(name: &str) -> Result<Vec<u8>, String> {
 #[test]
 #[ignore = "requires uncompressed vendor firmware fixtures; simulation only"]
 fn installed_vendor_firmware_download() -> Result<(), String> {
-    let patch = installed_image(wireless_mt7925::pci::ROM_PATCH)?;
-    let ram = installed_image(wireless_mt7925::pci::RAM_FIRMWARE)?;
+    let patch = installed_image(
+        wireless_mt7925::pci::ROM_PATCH
+            .to_str()
+            .map_err(|e| e.to_string())?,
+    )?;
+    let ram = installed_image(
+        wireless_mt7925::pci::RAM_FIRMWARE
+            .to_str()
+            .map_err(|e| e.to_string())?,
+    )?;
     simulate_vendor_download(&patch, &ram)
 }
