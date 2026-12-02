@@ -542,3 +542,171 @@ fn irq_can_access_registers_during_download_and_closed_epoch_cannot_be_ready() -
     }
     Ok(())
 }
+
+#[derive(Debug)]
+struct ConfigExchange {
+    command: u8,
+    request: Vec<u8>,
+    event: u8,
+    response: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct ConfigLink {
+    exchanges: std::collections::VecDeque<ConfigExchange>,
+    next: Option<(u8, ConfigExchange)>,
+}
+
+impl Link for ConfigLink {
+    type Error = u8;
+
+    fn publish(
+        &mut self,
+        ring: wireless_mt7925::pci::RingKind,
+        header: &[u8],
+        payload: &[u8],
+    ) -> Result<(), Publication<u8>> {
+        let exchange = self
+            .exchanges
+            .pop_front()
+            .ok_or(Publication::Unpublished(1))?;
+        assert_eq!(ring, wireless_mt7925::pci::RingKind::TxMcu);
+        assert_eq!(header.len(), 48);
+        assert_eq!(header[34], exchange.command);
+        assert_eq!(payload, exchange.request);
+        assert!(self.next.is_none());
+        self.next = Some((header[39], exchange));
+        Ok(())
+    }
+
+    fn now_ms(&self) -> u64 {
+        0
+    }
+
+    fn receive(&mut self, scratch: &mut [u8], _: u64) -> Result<Option<Received>, u8> {
+        let (seq, exchange) = self.next.take().ok_or(1_u8)?;
+        let len = 44 + exchange.response.len();
+        scratch[..44].fill(0);
+        scratch[36] = exchange.event;
+        scratch[37] = seq;
+        scratch[44..len].copy_from_slice(&exchange.response);
+        Ok(Some(Received { epoch: EPOCH, len }))
+    }
+
+    fn event(&mut self, _: Event<'_>) -> Result<(), u8> {
+        Err(1)
+    }
+    fn flush_firmware(&mut self, _: u64) -> Result<(), u8> {
+        Err(1)
+    }
+}
+
+fn config_image() -> Vec<u8> {
+    let mut image = vec![0x66];
+    // One board-specific EHT record in a host-only region.
+    let mut clc = [0; 32];
+    clc[0] = 32;
+    clc[4] = 2;
+    clc[5] = 2;
+    clc[6] = 1;
+    clc[16] = 1;
+    clc[20..22].copy_from_slice(b"PL");
+    image.extend(clc);
+    let mut regions = [0; 80];
+    regions[16..20].copy_from_slice(&0x90_d000u32.to_le_bytes());
+    regions[20] = 1;
+    regions[24] = 0x20;
+    regions[60] = 32;
+    regions[64] = 0x40;
+    regions[65] = 2;
+    image.extend(regions);
+    let mut trailer = [0; 36];
+    trailer[2] = 2;
+    image.extend(trailer);
+    image
+}
+
+#[test]
+fn runtime_configuration_is_epoch_bound_and_checks_result() -> Result<(), String> {
+    use wireless_mt7925::{capability, clc::Country, device_config, eeprom};
+    let backend = Mock::new();
+    let misc = Rc::clone(&backend.misc);
+    let mut port = Port::new(backend);
+    let mut clock = Clock::default();
+    let mut boot = Boot::new(DEVICE);
+    let mut session = Session::new(EPOCH);
+    let mut link = MockLink::new(EPOCH, misc);
+    let mut scratch = [0; 128];
+    let (patch, ram) = images();
+    let ram = check(Ram::parse(&ram))?;
+    {
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert!(matches!(
+            device_config::Config::configure(&boot, &mut transport, ram),
+            Err(device_config::Error::NotReady)
+        ));
+        check(boot.reset_after_fence(&mut port, &mut clock, EPOCH, false))?;
+        port.start_dma()?;
+        check(boot.download(
+            &mut port,
+            &mut clock,
+            &mut transport,
+            (check(Patch::parse(&patch))?, ram),
+            false,
+        ))?;
+    }
+    let image = config_image();
+    let ram = check(Ram::parse(&image))?;
+    for status in [0_u8, 9] {
+        let caps = vec![1, 0, 0, 0, 8, 0, 15, 0, 1, 1, 1, 3, 2, 0, 1, 1, 1, 1, 3];
+        let mut board = vec![0; 80];
+        board[4] = 1;
+        board[6] = 76;
+        board[12..16].copy_from_slice(&0xa70u32.to_le_bytes());
+        board[16] = 1;
+        board[49] = 1;
+        let mut link = ConfigLink {
+            exchanges: [
+                ConfigExchange {
+                    command: 0x0e,
+                    request: capability::REQUEST.to_vec(),
+                    event: 0x43,
+                    response: caps,
+                },
+                ConfigExchange {
+                    command: 0x2d,
+                    request: eeprom::read_request(0xa71).to_vec(),
+                    event: 0x2d,
+                    response: board,
+                },
+                ConfigExchange {
+                    command: 0x2d,
+                    request: eeprom::SELECT_REQUEST.to_vec(),
+                    event: 1,
+                    response: vec![0x2d, 0, 0, 0, status, 0, 0, 0],
+                },
+            ]
+            .into(),
+            next: None,
+        };
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        let result = device_config::Config::configure(&boot, &mut transport, ram);
+        if status == 0 {
+            let config = check(result)?;
+            assert_eq!(config.epoch(), EPOCH);
+            assert_eq!(config.board.map(eeprom::Encapsulation::get), Some(1));
+            assert!(
+                config
+                    .clc
+                    .and_then(|c| c.eht)
+                    .ok_or("EHT record")?
+                    .blocks_eht(check(Country::new(*b"PL"))?)
+            );
+        } else {
+            assert!(matches!(result, Err(device_config::Error::Status(9))));
+        }
+        assert!(transport.is_idle());
+        assert!(link.exchanges.is_empty());
+    }
+    Ok(())
+}

@@ -259,16 +259,20 @@ impl Command {
             operation: Operation::Set,
         } = self
         {
-            let result = payload.first_chunk::<8>().ok_or(Error::TruncatedResponse)?;
-            if result[0] != id {
-                return Err(Error::WrongCommand);
-            }
-            return Ok(Response::Status(u32::from_le_bytes([
-                result[4], result[5], result[6], result[7],
-            ])));
+            return unified_result(id, payload);
         }
         Ok(Response::Data(payload))
     }
+}
+
+pub(crate) fn unified_result(id: u8, payload: &[u8]) -> Result<Response<'_>, Error> {
+    let result = payload.first_chunk::<8>().ok_or(Error::TruncatedResponse)?;
+    if result[0] != id {
+        return Err(Error::WrongCommand);
+    }
+    Ok(Response::Status(u32::from_le_bytes([
+        result[4], result[5], result[6], result[7],
+    ])))
 }
 
 /// Solicited MCU response, borrowing raw data where applicable.

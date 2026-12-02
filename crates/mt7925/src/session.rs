@@ -40,6 +40,38 @@ pub enum Reply {
     Expected,
     /// Match a command-specific firmware event identifier as well as sequence.
     Event(u8),
+    /// Match the unified result event and its command identifier, then decode status.
+    UnifiedResult,
+}
+
+impl Reply {
+    pub(crate) const fn event_id(self) -> Option<u8> {
+        match self {
+            Self::Event(id) => Some(id),
+            Self::UnifiedResult => Some(1),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn decode(
+        self,
+        command: Command,
+        sequence: mcu::Sequence,
+        packet: &[u8],
+    ) -> Result<Response<'_>, mcu::Error> {
+        let response = command.response(sequence, packet)?;
+        if self != Self::UnifiedResult {
+            return Ok(response);
+        }
+        let Command::Unified { id, .. } = command else {
+            return Err(mcu::Error::WrongCommand);
+        };
+        match response {
+            Response::Status(_) => Ok(response),
+            Response::Data(payload) => mcu::unified_result(id, payload),
+            Response::PatchStatus(_) => Err(mcu::Error::WrongCommand),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +104,8 @@ pub enum Error {
     Exhausted,
     /// Raw firmware scatter cannot reserve a solicited response.
     ScatterReply,
+    /// A result policy was requested for a command without a unified ACK.
+    ReplyPolicy,
     /// MCU header or response validation failed.
     Wire(mcu::Error),
 }
@@ -172,6 +206,11 @@ impl Session {
         if command == Command::FirmwareScatter && reply != Reply::None {
             return Err(Error::ScatterReply);
         }
+        if reply == Reply::UnifiedResult
+            && !matches!(command, Command::Unified { id, operation: mcu::Operation::Set } if !matches!(id, 0x07 | 0x0e | 0x32 | 0x46))
+        {
+            return Err(Error::ReplyPolicy);
+        }
         let serial = self.serial.checked_add(1).ok_or(Error::Exhausted)?;
         command
             .encode_header(self.next, payload_len, header)
@@ -199,7 +238,7 @@ impl Session {
         let pending = self.prepared(ticket)?;
         self.state = match pending.reply {
             Reply::None => State::Idle,
-            Reply::Expected | Reply::Event(_) => State::Waiting(pending),
+            Reply::Expected | Reply::Event(_) | Reply::UnifiedResult => State::Waiting(pending),
         };
         Ok(())
     }
@@ -279,12 +318,15 @@ impl Session {
         let State::Waiting(pending) = self.state else {
             return Ok(Ingress::Unmatched);
         };
-        if let Reply::Event(id) = pending.reply
+        if let Some(id) = pending.reply.event_id()
             && prefix[36] != id
         {
             return Ok(Ingress::Unmatched);
         }
-        match pending.command.response(pending.ticket.sequence, packet) {
+        match pending
+            .reply
+            .decode(pending.command, pending.ticket.sequence, packet)
+        {
             Ok(response) => {
                 self.state = State::Idle;
                 Ok(Ingress::Completed {
