@@ -645,6 +645,7 @@ fn exercise_returns(
     );
     assert_eq!(pool_a.states(), &[State::Device; 2]);
     assert_eq!(pool_b.states(), &[State::Device; 2]);
+    assert_eq!(*io.events.borrow(), [Event::Publish(8), Event::Publish(16)]);
     Ok(())
 }
 
