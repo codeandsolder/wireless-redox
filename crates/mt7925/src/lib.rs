@@ -7,6 +7,7 @@
 
 pub mod descriptor;
 pub mod mcu;
+pub mod mmio;
 pub mod pci;
 pub mod ring;
 pub mod session;
