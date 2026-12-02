@@ -228,6 +228,7 @@ impl<'slots> Prepared<'_, 'slots> {
             manager: plan.manager,
             parameters,
             pools: self.pools,
+            retired: false,
         })
     }
 }
@@ -239,6 +240,7 @@ pub struct Initialized<'a> {
     manager: u8,
     parameters: Parameters,
     pools: [Option<Pool<'a>>; MAX_BANKS],
+    retired: bool,
 }
 
 impl<'a> Initialized<'a> {
@@ -249,7 +251,8 @@ impl<'a> Initialized<'a> {
 
     #[must_use = "publish INIT only against its original initialized idle list"]
     pub fn matches(&self, hardware: &dp_hw::Initialized) -> bool {
-        self.init == *hardware.init()
+        !self.retired
+            && self.init == *hardware.init()
             && hardware
                 .read_pointers()
                 .slice(u32::from(srng_hw::WBM_IDLE_RING_ID) * 4, 4)
@@ -266,8 +269,26 @@ impl<'a> Initialized<'a> {
         &self.parameters
     }
 
+    /// Invalidate the published inventory after the full producer fence.
+    ///
+    /// # Errors
+    /// A mismatched fence leaves every bank owner and witness untouched.
+    pub fn retire(&mut self, proof: &crate::platform_lifecycle::Quiesced) -> Result<(), Error> {
+        if !proof.contains(self.boot()) {
+            return Err(rx_link::Error::WrongOrigin.into());
+        }
+        for pool in self.pools.iter_mut().flatten() {
+            pool.retire(proof)?;
+        }
+        self.retired = true;
+        Ok(())
+    }
+
     #[must_use = "retain the unique ownership state of all published banks"]
     pub fn pool_mut(&mut self, bank: u8) -> Option<&mut Pool<'a>> {
+        if self.retired {
+            return None;
+        }
         self.pools.get_mut(usize::from(bank))?.as_mut()
     }
 }
