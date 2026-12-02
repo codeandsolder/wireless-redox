@@ -15,10 +15,14 @@ use crate::{
     wbm::Terminal,
 };
 
+/// Terminal TX ownership transfer for cleanup outside the pool lock.
 #[derive(Debug)]
 pub struct Retirement<T> {
+    /// Original published slot identity.
     pub identity: Identity,
+    /// Terminal hardware completion evidence.
     pub terminal: Terminal,
+    /// Original packet, mappings and accounting owner.
     pub owner: T,
 }
 
@@ -78,9 +82,12 @@ impl Layout {
     }
 }
 
+/// Consecutive completion records belonging to one pool.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Run {
+    /// Pool index to lock for this run.
     pub pool: u16,
+    /// Range of completion records to process under that lock.
     pub records: Range<usize>,
 }
 
@@ -129,6 +136,7 @@ pub struct Submission<T> {
 }
 
 impl<T> Submission<T> {
+    /// Prepare an unpublished submission with its command and owner.
     pub const fn new(owner: T, command: tcl::Command) -> Self {
         Self {
             command,
@@ -137,6 +145,7 @@ impl<T> Submission<T> {
         }
     }
 
+    /// Command fields retained for this submission.
     #[must_use = "retain all fields when retrying another hardware queue"]
     pub const fn command(&self) -> tcl::Command {
         self.command
@@ -153,30 +162,41 @@ impl<T> Submission<T> {
         true
     }
 
+    /// Original owner while the submission remains unpublished.
     #[must_use = "inspect the owner when submission has not succeeded"]
     pub const fn owner(&self) -> Option<&T> {
         self.owner.as_ref()
     }
 
+    /// Published slot identity after successful submission.
     #[must_use = "identify the published descriptor after successful submission"]
     pub const fn identity(&self) -> Option<Identity> {
         self.identity
     }
 
+    /// Recover the original unpublished resource owner.
     #[must_use = "recover the original unpublished owner"]
     pub fn into_owner(self) -> Option<T> {
         self.owner
     }
 }
 
+/// TX batch preparation or publication failure.
 #[derive(Debug, Eq, PartialEq)]
 pub enum SubmitError<E> {
+    /// Cookie pool allocation or ownership failure.
     Pool(Error),
+    /// Insufficient free ring entries.
     RingFull,
+    /// Ring already has staged operations.
     RingBusy,
+    /// Ring does not match the required descriptor geometry.
     InvalidRing,
+    /// Submission lacks a valid unpublished owner.
     InvalidSubmission,
+    /// Descriptor encoding failed.
     Descriptor(tcl::Error),
+    /// Backend descriptor write failed.
     Write(E),
 }
 

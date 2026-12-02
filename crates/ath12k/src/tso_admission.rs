@@ -12,36 +12,62 @@ use core::num::NonZeroU16;
 
 use crate::tcl::{self, Buffer, Headers, Ip, Mapping, TsoPlan};
 
+/// TCP segmentation mode selected by the packet adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
-    Tcp4 { fixed_id: bool, accecn: bool },
-    Tcp6 { accecn: bool },
+    /// Segment `IPv4` TCP traffic.
+    Tcp4 {
+        /// Keep the IPv4 identification unchanged.
+        fixed_id: bool,
+        /// Enable accurate ECN handling.
+        accecn: bool,
+    },
+    /// Segment `IPv6` TCP traffic.
+    Tcp6 {
+        /// Enable accurate ECN handling.
+        accecn: bool,
+    },
 }
 
 /// The adapter reports unsupported packet shape explicitly; none of these
 /// shapes can be submitted through this hardware TSO path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Shape {
+    /// Ordinary Ethernet packet.
     Ethernet,
+    /// Encapsulated packet.
     Encapsulated,
+    /// Packet represented using a fragment list.
     FragmentList,
+    /// Packet with accelerated VLAN metadata.
     AcceleratedVlan,
 }
 
+/// Validated partial checksum geometry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PartialChecksum {
+    /// Offset of the checksummed transport header.
     pub start: u16,
+    /// Checksum field offset relative to its start.
     pub offset: u16,
 }
 
+/// Narrowed metadata for TCP segmentation admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Metadata {
+    /// Selected TCP segmentation mode.
     pub mode: Mode,
+    /// Original packet shape.
     pub shape: Shape,
+    /// Partial checksum geometry if supplied.
     pub checksum: Option<PartialChecksum>,
+    /// Network header offset from packet base.
     pub network: u16,
+    /// Transport header offset from packet base.
     pub transport: u16,
+    /// Nonzero maximum segment payload size.
     pub mss: NonZeroU16,
+    /// Nonzero number of segments reported by the adapter.
     pub segments: NonZeroU16,
 }
 
@@ -49,14 +75,23 @@ pub struct Metadata {
 /// the kernel's TCP segmentation flags. Unknown flags are never ignored.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinuxGso {
+    /// Original Linux GSO flags.
     pub flags: u32,
+    /// Original packet shape.
     pub shape: Shape,
+    /// Whether checksum state is partial.
     pub partial: bool,
+    /// Signed network header offset.
     pub network: i32,
+    /// Signed transport header offset.
     pub transport: i32,
+    /// Signed checksum start offset.
     pub checksum_start: i32,
+    /// Checksum field offset relative to start.
     pub checksum_offset: u16,
+    /// Maximum segment payload size.
     pub mss: u16,
+    /// Number of segments reported by Linux.
     pub segments: u16,
 }
 
@@ -105,20 +140,32 @@ impl TryFrom<LinuxGso> for Metadata {
 /// Actual hardware ring geometry and shared header allocation capacity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
+    /// Actual TCL ring entry count.
     pub ring_entries: u32,
+    /// Capacity in bytes of the shared header allocation.
     pub header_capacity: u32,
 }
 
+/// TCP segmentation admission or mapping failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Unsupported packet shape or segmentation flags.
     UnsupportedShape,
+    /// Missing or invalid partial checksum geometry.
     InvalidChecksum,
+    /// Invalid Ethernet header.
     InvalidEthernet,
+    /// Invalid network header or offsets.
     InvalidNetwork,
+    /// Invalid TCP header or offsets.
     InvalidTcp,
+    /// Shared header exceeds available capacity.
     HeaderCapacity,
+    /// Segments exceed ring capacity.
     RingCapacity,
+    /// Actual mappings differ from the admitted scatter geometry.
     MappingMismatch,
+    /// Invalid hardware segmentation geometry.
     Geometry(tcl::Error),
 }
 
@@ -286,11 +333,13 @@ impl<'a> Admission<'a> {
         })
     }
 
+    /// Validated shared header geometry.
     #[must_use = "copy or map exactly the admitted shared header"]
     pub const fn headers(&self) -> Headers {
         self.headers
     }
 
+    /// Number of admitted segments.
     #[must_use = "reserve the admitted number of TCL entries"]
     pub const fn segments(&self) -> u16 {
         self.segments.get()

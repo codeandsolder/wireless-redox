@@ -38,9 +38,18 @@ offsets compile successfully after this correction. Apply the patch only
 if the target source still has the packed attribute. It does not change
 field offsets or suppress compiler diagnostics.
 
-The mixed-object probe is an integration prototype pending actual target
-Kbuild, symbol-table/modpost and runtime qualification. Do not treat this
-source as a successful module build.
+The IEEE 802.11, MAC, ath12k and cfg80211 kernel objects and the independent
+`ath12k_adapter_check.o` target compile with the target's strict Kbuild
+flags, through the managed compiler cache. Use the same command above with
+`ath12k_adapter_check.o` instead of `modules` for compile-only qualification.
+No invocation-level lint overrides are needed. The ath12k and cfg80211
+crates enforce `missing_docs` independently of Kbuild.
+
+The composite `wireless_redox_probe.o` still fails in the module-entry
+procedural macro because the managed remote compilation does not preserve
+`RUST_MODFILE` (sccache-deduplicated #608). A complete kernel symbol table,
+module link, modpost and runtime qualification remain required. Do not
+treat the successful adapter compilation as a loadable module.
 
 ## CE kernel adapter
 
@@ -63,16 +72,18 @@ The diagnostic includes `kernel/adapter/ce.rs` and
 
 The owning platform still configures the DMA mask, obtains mapped resource
 guards, establishes the boot epoch and serializes reset and selector changes.
-The diagnostic never invokes the hardware-facing adapter. Actual target
-compilation and link qualification remain pending.
+The diagnostic never invokes the hardware-facing adapter. Strict target
+compilation passes; link and hardware qualification remain pending.
 
 ## CE IRQ and refill work
 
 The compile-only modules `kernel/adapter/irq.rs` and
 `kernel/adapter/refill.rs` connect the native generation-bound gates to
-the target Linux IRQ/workqueue APIs. The IRQ set registers each actual
-dedicated GIC line with NO_AUTOEN and preallocates one delayed work item
-per line. An IRQ-save raw spinlock serializes the small gate and queue
+the target Linux IRQ/workqueue APIs. The IRQ set registers each distinct
+physical line once with NO_AUTOEN and preallocates delayed work per pipe.
+QCN6432 assigns six interrupt-driven CE pipes to five GIC MSI vectors:
+CE0 and CE9 share a line and rearm it only after both owners complete.
+IPQ5332 resolves the individual named direct IRQ resources. An IRQ-save raw spinlock serializes the small gate and queue
 handoff, not packet work. Continuations keep the line masked; a pending
 destination-pointer visibility retry delays one jiffy. The refill retry
 uses a single delayed work item per device and the original 50-jiffy
@@ -97,10 +108,14 @@ Shutdown closes admission, masks, joins and then drains each pipe only
 with a matching group DMA fence. Retired coherent allocations remain
 owned until the group resource-release phase.
 
-The platform must supply the actual IRQ-domain inventory, hardware DMA
-stop/reset fence, protocol handler, firmware transport, and external
-NAPI and QRTR callback retirement. These modules remain subject to target
-Kbuild qualification; host CI qualifies only the native state machines.
+The physical IRQ allocation adapter resolves the exact MSI messages and
+Linux IRQ assignments, retaining the allocation through HIF and NAPI
+shutdown. Native QRTR and remoteproc adapters provide firmware transport
+and a MultiPD firmware-stop barrier. The production platform must compose
+these owners, join external callbacks and prove autonomous hardware DMA
+quiescence before freeing resources. A firmware-stop barrier is not a
+DMA fence. Strict target Kbuild checks the Rust adapters; host CI tests
+the native state machines. Neither runs the device-facing code.
 
 ## MT7925 Linux adapter
 

@@ -12,10 +12,14 @@ use core::{marker::PhantomData, mem::ManuallyDrop};
 use crate::srng::{self, Slot, Source, SourceIo};
 use crate::transport::BootIdentity;
 
+/// Command family used to correlate the expected status descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
+    /// Query queue statistics.
     QueueStats,
+    /// Flush a cached queue descriptor.
     FlushCache,
+    /// Update a queue descriptor.
     UpdateQueue,
 }
 
@@ -40,21 +44,36 @@ impl Kind {
     }
 }
 
+/// REO command, queue ownership or status validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Invalid pending command table geometry.
     InvalidTable,
+    /// No free command ring slot.
     RingFull,
+    /// Pending command still owns the selected slot.
     SlotBusy,
+    /// Unrecognized status TLV tag.
     InvalidStatusTag(u16),
+    /// Incomplete status descriptor.
     TruncatedStatus,
+    /// Invalid command number in the status.
     InvalidCommandNumber,
+    /// Status belongs to a different device boot.
     WrongBoot,
+    /// No corresponding pending command.
     UnmatchedStatus,
+    /// Status refers to a command not yet published.
     UnpublishedStatus,
+    /// Invalid queue allocation geometry.
     InvalidAllocation,
+    /// Operation is not permitted in the current queue state.
     WrongState,
+    /// Completion ticket does not match the outstanding attempt.
     WrongTicket,
+    /// Queue operation attempt identity exhausted.
     AttemptExhausted,
+    /// Source ring cursor or geometry failure.
     Ring(srng::Error),
 }
 
@@ -67,22 +86,30 @@ impl From<srng::Error> for Error {
 /// The uniform command header is encoded separately from the command body.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommandHeader {
+    /// Nonzero command number echoed by hardware.
     pub number: NonZeroU16,
+    /// Whether a status descriptor is requested.
     pub status_required: bool,
 }
 
 impl CommandHeader {
+    /// Encode the command number and status request into the wire header.
     #[must_use = "write the command number and status request into the descriptor"]
     pub const fn encode(self) -> [u8; 4] {
         ((self.number.get() as u32) | ((self.status_required as u32) << 16)).to_le_bytes()
     }
 }
 
+/// Hardware result of a command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
+    /// Command completed successfully.
     Success,
+    /// Command was blocked.
     Blocked,
+    /// Command failed.
     Failed,
+    /// Hardware resource blockage prevented execution.
     ResourceBlocked,
 }
 
@@ -135,26 +162,31 @@ impl Status {
         })
     }
 
+    /// Command number echoed by hardware.
     #[must_use = "the number identifies the outstanding command slot"]
     pub const fn number(self) -> NonZeroU16 {
         self.number
     }
 
+    /// Command family identified by the status tag.
     #[must_use = "correlate the status with its expected command kind"]
     pub const fn kind(self) -> Kind {
         self.kind
     }
 
+    /// Decoded hardware outcome.
     #[must_use = "queue ownership advances only on a successful outcome"]
     pub const fn outcome(self) -> Outcome {
         self.outcome
     }
 
+    /// Reported execution time in microseconds.
     #[must_use = "the execution time excludes command queueing delay"]
     pub const fn execution_us(self) -> u16 {
         self.execution_us
     }
 
+    /// Raw hardware completion timestamp.
     #[must_use = "the timestamp is in the device clock domain"]
     pub const fn timestamp(self) -> u32 {
         self.timestamp
@@ -197,33 +229,45 @@ pub struct Pending<T> {
     submitted_ns: u64,
 }
 
+/// Failure while preparing a command.
 #[derive(Debug)]
 pub enum StageFailure<E> {
+    /// Invalid command ownership or ring state.
     State(Error),
+    /// Descriptor encoding failed.
     Encode(E),
 }
 
 /// Unsuccessful staging returns the original status owner.
 #[derive(Debug)]
 pub struct StageError<E, T> {
+    /// Reason the command could not be staged.
     pub reason: StageFailure<E>,
+    /// Original owner when it can be returned.
     pub owner: Option<T>,
 }
 
 /// Completion transfers the owner for processing outside the ring lock.
 #[derive(Debug)]
 pub struct Completion<T> {
+    /// Original owner associated with the completed command.
     pub owner: T,
+    /// Decoded hardware status.
     pub status: Status,
+    /// Host submission timestamp in nanoseconds.
     pub submitted_ns: u64,
 }
 
 /// A command retired without a correlated successful terminal status.
 #[derive(Debug)]
 pub struct Aborted<T> {
+    /// Original command family.
     pub kind: Kind,
+    /// Host submission timestamp in nanoseconds.
     pub submitted_ns: u64,
+    /// Whether the command was made visible to hardware.
     pub published: bool,
+    /// Original command owner recovered after quiescence.
     pub owner: T,
 }
 
@@ -443,27 +487,36 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
 /// A distinct allocation serial within the device boot, never a peer number.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct AllocationId {
+    /// Original device boot epoch.
     pub boot: BootIdentity,
+    /// Unique nonzero allocation serial within that boot.
     pub serial: NonZeroU64,
 }
 
+/// Hardware peer namespace for queue lookup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Peer {
+    /// Individual link peer identifier.
     Link(u16),
+    /// Multi-link device peer identifier.
     Mld(u16),
 }
 
+/// REO traffic identifier including the non-`QoS` queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Tid(u8);
 
 impl Tid {
+    /// Traffic identifier reserved for non-`QoS` traffic.
     pub const NON_QOS: Self = Self(16);
 
+    /// Validate a numerical traffic identifier.
     #[must_use = "reject invalid REO queue TIDs"]
     pub const fn new(value: u8) -> Option<Self> {
         if value <= 16 { Some(Self(value)) } else { None }
     }
 
+    /// Return the queue traffic identifier.
     #[must_use = "select the queue reference for this TID"]
     pub const fn get(self) -> u8 {
         self.0
@@ -472,7 +525,9 @@ impl Tid {
 
 /// Wi-Fi 7 REO cache and descriptor alignment.
 pub const CACHE_LINE_BYTES: u32 = 128;
+/// Retry interval for unsuccessful retirement operations in milliseconds.
 pub const RETRY_MS: u64 = 100;
+/// Minimum settling delay after deleting a queue in milliseconds.
 pub const DELETE_SETTLE_MS: u64 = 1000;
 const ADDRESS_LIMIT: u64 = 1 << 40;
 
@@ -517,26 +572,31 @@ impl Allocation {
         })
     }
 
+    /// Unique allocation identity.
     #[must_use = "identify this allocation independently of the peer"]
     pub const fn id(self) -> AllocationId {
         self.id
     }
 
+    /// Checked DMA base address.
     #[must_use = "compare against the currently installed queue reference"]
     pub const fn address(self) -> u64 {
         self.address
     }
 
+    /// Complete mapped byte extent.
     #[must_use = "invalidate the entire allocation rather than just the base"]
     pub const fn bytes(self) -> u32 {
         self.bytes
     }
 
+    /// Peer namespace and identifier for this queue.
     #[must_use = "identify the lookup slot"]
     pub const fn peer(self) -> Peer {
         self.peer
     }
 
+    /// Traffic identifier for this queue.
     #[must_use = "identify the lookup slot"]
     pub const fn tid(self) -> Tid {
         self.tid
@@ -551,11 +611,14 @@ impl Allocation {
 /// matches this exact identity, not just the peer or a recycled address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reference {
+    /// Allocation identity required for a conditional lookup clear.
     pub id: AllocationId,
+    /// DMA address of that allocation.
     pub address: u64,
 }
 
 impl Reference {
+    /// Construct the exact reference to the original allocation.
     #[must_use = "compare the reference before clearing the hardware lookup"]
     pub const fn from_allocation(allocation: Allocation) -> Self {
         Self {
@@ -571,29 +634,42 @@ impl Reference {
 /// key transition. The host key's authenticated floor is retained separately.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Replay {
+    /// Enable 48-bit packet-number replay checking.
     Enable48,
+    /// Disable hardware replay checking.
     Disable,
 }
 
 /// An allocation-bound queue operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
+    /// Configure hardware replay state during a quiesced key transition.
     ConfigureReplay {
+        /// DMA base address of the live queue.
         address: u64,
+        /// Requested replay configuration.
         replay: Replay,
     },
+    /// Delete the queue descriptor.
     Delete {
+        /// DMA base address of the queue to delete.
         address: u64,
     },
+    /// Flush an individual cache line of the retired queue.
     Flush {
+        /// DMA address of the cache line.
         address: u64,
+        /// Offset of this cache line in the original allocation.
         offset: u32,
+        /// Request forwarding of buffered traffic.
         forward_all: bool,
+        /// Select the extended bitmap flush format.
         bitmap_1k: bool,
     },
 }
 
 impl Operation {
+    /// Command family corresponding to this queue operation.
     #[must_use = "select the matching REO command and status"]
     pub const fn kind(self) -> Kind {
         match self {
@@ -613,24 +689,46 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    /// Allocation owning this command attempt.
     #[must_use = "dispatch completion to the allocation rather than peer/TID"]
     pub const fn allocation(self) -> AllocationId {
         self.id
     }
 
+    /// Exact operation associated with this attempt.
     #[must_use = "encode the exact requested retirement operation"]
     pub const fn operation(self) -> Operation {
         self.operation
     }
 }
 
+/// Queue lifetime and retirement state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
+    /// Queue is installed and available for operation.
     Live,
+    /// Replay programming failed and the queue must not be used.
     ReplayFaulted,
-    DeletePending { not_before_ms: u64 },
-    FlushPending { offset: u32, not_before_ms: u64 },
-    InFlight { ticket: Ticket, since_ms: u64 },
+    /// Queue detached and waiting for deletion.
+    DeletePending {
+        /// Earliest deletion attempt in host milliseconds.
+        not_before_ms: u64,
+    },
+    /// Queue deleted and waiting for a cache-line flush.
+    FlushPending {
+        /// Next cache-line offset to flush.
+        offset: u32,
+        /// Earliest flush attempt in host milliseconds.
+        not_before_ms: u64,
+    },
+    /// One command attempt is awaiting its matching status.
+    InFlight {
+        /// Outstanding unique command attempt.
+        ticket: Ticket,
+        /// Host time when the attempt was submitted.
+        since_ms: u64,
+    },
+    /// All required retirement operations completed.
     Reclaimable,
 }
 
@@ -648,13 +746,17 @@ pub struct Queue<T> {
     attempt: u64,
 }
 
+/// Failure while submitting a queue operation.
 #[derive(Debug)]
 pub enum QueueStageError<E> {
+    /// Operation cannot be submitted in the current state.
     State(Error),
+    /// Backend command submission failed.
     Submit(E),
 }
 
 impl<T> Queue<T> {
+    /// Bind the original mapping owner to its validated allocation.
     pub const fn new(allocation: Allocation, owner: T) -> Self {
         Self {
             allocation,
@@ -664,11 +766,13 @@ impl<T> Queue<T> {
         }
     }
 
+    /// Original queue allocation.
     #[must_use = "identify the current queue allocation"]
     pub const fn allocation(&self) -> Allocation {
         self.allocation
     }
 
+    /// Current state without transferring mapping ownership.
     #[must_use = "observe the retirement state without releasing the resource"]
     pub const fn state(&self) -> State {
         self.state
@@ -865,7 +969,9 @@ impl<T> Queue<T> {
 /// Failures while encoding or writing an actual REO command descriptor.
 #[derive(Debug)]
 pub enum DescriptorError<E> {
+    /// Command wire encoding failed.
     Wire(crate::reo_wire::Error),
+    /// Backend descriptor write failed.
     Write(E),
 }
 

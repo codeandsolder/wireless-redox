@@ -10,32 +10,51 @@ use wireless_mac80211::{
     rx_security::{MichaelFailure, Scope},
 };
 
+/// Command reporting a verified Michael MIC failure.
 pub const CMD_MICHAEL_MIC_FAILURE: u8 = 41;
+/// Command reporting an unprotected deauthentication frame.
 pub const CMD_UNPROT_DEAUTHENTICATE: u8 = 70;
+/// Command reporting an unprotected disassociation frame.
 pub const CMD_UNPROT_DISASSOCIATE: u8 = 71;
+/// Command reporting an unprotected beacon.
 pub const CMD_UNPROT_BEACON: u8 = 138;
+/// Attribute identifying the wireless physical device.
 pub const ATTR_WIPHY: u16 = 1;
+/// Attribute identifying the network interface.
 pub const ATTR_IFINDEX: u16 = 3;
+/// Attribute containing the transmitter MAC address.
 pub const ATTR_MAC: u16 = 6;
+/// Attribute containing the key index.
 pub const ATTR_KEY_IDX: u16 = 8;
+/// Attribute containing the key sequence bytes.
 pub const ATTR_KEY_SEQ: u16 = 10;
+/// Attribute containing the original management frame.
 pub const ATTR_FRAME: u16 = 51;
+/// Attribute identifying the pairwise or group key type.
 pub const ATTR_KEY_TYPE: u16 = 55;
 
+/// Live interface identity supplied by the kernel adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Interface {
+    /// Wireless physical-device index.
     pub wiphy: u32,
+    /// Nonzero network interface index.
     pub ifindex: NonZeroU32,
 }
 
+/// Generic netlink multicast group selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Multicast {
+    /// Management-layer notification group.
     Mlme,
 }
 
+/// Generic netlink payload encoding failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Output cannot contain the complete encoded message.
     ShortOutput,
+    /// Attribute length cannot be represented in the wire header.
     AttributeLength,
 }
 
@@ -51,6 +70,7 @@ pub struct Attributes<'a> {
 }
 
 impl<'a> Attributes<'a> {
+    /// Create a cursor over caller-provided output storage.
     #[must_use = "retain the attribute cursor"]
     pub const fn new(output: &'a mut [u8]) -> Self {
         Self { remaining: output }
@@ -106,8 +126,10 @@ pub struct UnprotectedReporter {
 }
 
 impl UnprotectedReporter {
+    /// Multicast group for unprotected management notifications.
     pub const GROUP: Multicast = Multicast::Mlme;
 
+    /// Create an independent reporting state for a live interface.
     #[must_use = "retain the per-interface beacon report state"]
     pub const fn new(interface: Interface) -> Self {
         Self {
@@ -163,13 +185,17 @@ impl UnprotectedReporter {
 /// group. `hostapd` and `wpa_supplicant` own the countermeasure policy and timers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MichaelEvent {
+    /// Live interface associated with the verified MIC failure.
     pub interface: Interface,
+    /// Locally verified security failure and key identity.
     pub failure: MichaelFailure,
 }
 
 impl MichaelEvent {
+    /// Complete generic netlink payload size, excluding the outer header.
     pub const PAYLOAD_BYTES: usize = 60;
 
+    /// Multicast group for verified MIC failure notifications.
     pub const GROUP: Multicast = Multicast::Mlme;
 
     /// Encode genlmsghdr and attributes; the outer netlink header is

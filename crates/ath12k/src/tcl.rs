@@ -11,21 +11,34 @@ use core::num::{NonZeroU16, NonZeroU32};
 
 use crate::cookie::Cookie;
 
+/// Number of words in a TCL command.
 pub const COMMAND_WORDS: u32 = 8;
+/// Byte extent of a TCL command.
 pub const COMMAND_BYTES: usize = COMMAND_WORDS as usize * 4;
+/// Byte extent of an extension descriptor in the wire length type.
 pub const EXTENSION_BYTES_U16: u16 = 72;
+/// Byte extent of an extension descriptor.
 pub const EXTENSION_BYTES: usize = EXTENSION_BYTES_U16 as usize;
+/// Maximum scatter buffers in one extension descriptor.
 pub const EXTENSION_BUFFERS: usize = 6;
 const DMA_LIMIT: u64 = 1 << 40;
 
+/// Descriptor encoding or DMA geometry failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// DMA extent exceeds the descriptor address range.
     DmaRange,
+    /// Invalid descriptor-addressable buffer length or subrange.
     BufferLength,
+    /// Scatter list exceeds extension buffer capacity.
     TooManyBuffers,
+    /// Hardware field value cannot be represented.
     InvalidField,
+    /// Invalid network or transport header geometry.
     InvalidHeader,
+    /// Invalid segmentation count.
     InvalidSegmentCount,
+    /// Inconsistent scatter mapping geometry.
     InvalidScatterGeometry,
 }
 
@@ -47,6 +60,7 @@ impl Mapping {
         Ok(Self { address, length })
     }
 
+    /// Complete mapped byte extent.
     #[must_use = "bound subranges by the mapped extent"]
     pub const fn length(self) -> u32 {
         self.length.get()
@@ -73,10 +87,12 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    /// Checked DMA address of this subrange.
     #[must_use = "program the checked DMA address"]
     pub const fn address(self) -> u64 {
         self.address
     }
+    /// Checked byte length of this subrange.
     #[must_use = "program the checked buffer length"]
     pub const fn length(self) -> u16 {
         self.length.get()
@@ -92,11 +108,16 @@ impl Buffer {
 /// Extended buffers contain the descriptor (and optional HTT metadata).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommandBuffer {
+    /// Packet directly addressed by its TCL command.
     Direct {
+        /// Original streaming mapping.
         mapping: Mapping,
+        /// Offset from mapped base to packet data.
         packet_offset: u16,
+        /// Nonzero packet data length.
         data_length: NonZeroU16,
     },
+    /// Mapped extension descriptor and optional metadata.
     Extension(Buffer),
 }
 
@@ -130,13 +151,20 @@ impl CommandBuffer {
 pub struct Checksums(u32);
 
 impl Checksums {
+    /// Enable `IPv4` header checksum generation.
     pub const IPV4: Self = Self(1 << 16);
+    /// Enable UDP checksum generation over `IPv4`.
     pub const UDP4: Self = Self(1 << 17);
+    /// Enable UDP checksum generation over `IPv6`.
     pub const UDP6: Self = Self(1 << 18);
+    /// Enable TCP checksum generation over `IPv4`.
     pub const TCP4: Self = Self(1 << 19);
+    /// Enable TCP checksum generation over `IPv6`.
     pub const TCP6: Self = Self(1 << 20);
+    /// Enable all supported checksum operations.
     pub const ALL: Self = Self(0x1f << 16);
 
+    /// Combine independent checksum enable bits.
     #[must_use = "combine the required independent checksum enables"]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -147,39 +175,61 @@ impl Checksums {
     }
 }
 
+/// Packet classification and routing fields.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Classification {
+    /// Traffic identifier supplied to classification.
     pub tid: u8,
+    /// Whether to override the classified traffic identifier.
     pub overwrite_tid: bool,
+    /// Optional explicit flow classification.
     pub flow: Option<FlowOverride>,
+    /// Physical MAC selector.
     pub pmac: u8,
+    /// Packet classification color.
     pub color: u8,
+    /// Firmware virtual-device identifier.
     pub vdev: u8,
 }
 
+/// Explicit flow-classification override.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FlowOverride {
+    /// Hardware flow pair selector.
     pub pair: u8,
+    /// Whether the flow is UDP.
     pub udp: bool,
 }
 
+/// Address-search table lookup fields.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Search {
+    /// Search table index.
     pub index: u32,
+    /// Search hash field.
     pub hash: u8,
+    /// Whether the supplied lookup fields override hardware selection.
     pub override_lookup: bool,
 }
 
 /// Fields used by the Wi-Fi 7 driver for one TCL command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Command {
+    /// Original packet mapping or mapped extension descriptor.
     pub buffer: CommandBuffer,
+    /// Buffer return manager selected for this ring.
     pub return_manager: u8,
+    /// Hardware bank identifier.
     pub bank: u8,
+    /// Firmware transmit metadata field.
     pub metadata: u16,
+    /// Independent checksum offload enables.
     pub checksums: Checksums,
+    /// Route the packet to firmware.
     pub to_firmware: bool,
+    /// Classification and routing fields.
     pub classification: Classification,
+    /// Address-search fields.
     pub search: Search,
 }
 
@@ -239,37 +289,60 @@ fn encode_words<const WORDS: usize, const BYTES: usize>(words: [u32; WORDS]) -> 
     bytes
 }
 
+/// Hardware packet encapsulation selector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Encapsulation {
+    /// Raw wireless frame.
     Raw,
+    /// Native Wi-Fi packet.
     NativeWifi,
+    /// Ethernet frame.
     Ethernet,
+    /// IEEE 802.3 frame.
     Ieee8023,
 }
 
+/// Hardware encryption selector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Encryption {
+    /// 40-bit WEP.
     Wep40,
+    /// 104-bit WEP.
     Wep104,
+    /// TKIP without MIC.
     TkipNoMic,
+    /// 128-bit WEP.
     Wep128,
+    /// TKIP with MIC.
     TkipMic,
+    /// WAPI cipher.
     Wapi,
+    /// 128-bit CCMP.
     Ccmp128,
+    /// No encryption.
     Open,
+    /// 256-bit CCMP.
     Ccmp256,
+    /// 128-bit GCMP.
     Gcmp128,
+    /// 256-bit GCMP.
     Gcmp256,
+    /// WAPI GCM using SM4.
     WapiGcmSm4,
 }
 
+/// How extension descriptors select encapsulation and encryption.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExtensionMode {
+    /// Use the configured TCL bank policy.
     InheritBank,
+    /// Override the bank encapsulation and encryption fields.
     Override {
+        /// Explicit packet encapsulation.
         encapsulation: Encapsulation,
+        /// Explicit encryption selector.
         encryption: Encryption,
     },
 }
@@ -304,21 +377,36 @@ pub fn extension(buffers: &[Buffer], mode: ExtensionMode) -> Result<[u8; EXTENSI
     Ok(encode_words(words))
 }
 
+/// IP-specific header update policy for segmentation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ip {
-    V4 { identification: u16, fixed_id: bool },
+    /// `IPv4` identification handling.
+    V4 {
+        /// Original IPv4 identification field.
+        identification: u16,
+        /// Keep the identification unchanged across segments.
+        fixed_id: bool,
+    },
+    /// `IPv6`, without an `IPv4` identification field.
     V6,
 }
 
 /// Header geometry validated independently of the scatter-list slicing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Headers {
+    /// Network header offset from the packet base.
     pub network: u16,
+    /// TCP header offset from the packet base.
     pub transport: u16,
+    /// Offset immediately after the complete TCP header.
     pub end: u16,
+    /// Original TCP sequence number.
     pub sequence: u32,
+    /// TCP flags used when encoding segment headers.
     pub tcp_flags: u16,
+    /// Whether accurate ECN handling is requested.
     pub accecn: bool,
+    /// IP-specific header update policy.
     pub ip: Ip,
 }
 
@@ -485,11 +573,13 @@ impl<'a> TsoPlan<'a> {
         })
     }
 
+    /// Number of segments validated by admission.
     #[must_use = "reserve all segment owners and ring slots before publication"]
     pub const fn count(&self) -> u16 {
         self.count.get()
     }
 
+    /// Iterate segment descriptors using the admitted geometry.
     #[must_use = "encode every segment using the preflighted geometry"]
     pub const fn segments(&self) -> Segments<'_> {
         Segments {
@@ -507,14 +597,20 @@ impl<'a> TsoPlan<'a> {
     }
 }
 
+/// Encoded extension descriptor for one TCP segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Segment {
+    /// Zero-based segment index.
     pub index: u16,
+    /// Offset within the original TCP payload.
     pub payload_offset: u32,
+    /// TCP payload bytes in this segment.
     pub payload_length: u16,
+    /// Encoded extension descriptor.
     pub descriptor: [u8; EXTENSION_BYTES],
 }
 
+/// Iterator over the validated segmentation plan.
 #[derive(Debug)]
 pub struct Segments<'a> {
     mappings: &'a [Mapping],

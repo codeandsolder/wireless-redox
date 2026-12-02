@@ -12,19 +12,29 @@ use crate::{
     transport::BootIdentity,
 };
 
+/// Byte extent of a hardware TX completion.
 pub const COMPLETION_BYTES: usize = 32;
+/// Completion decoding failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Input does not contain a complete descriptor.
     Truncated,
 }
 
+/// Hardware block that released or reported the buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {
+    /// Transmit queue manager.
     Tqm,
+    /// Receive DMA.
     Rxdma,
+    /// Receive reorder engine.
     Reo,
+    /// Firmware.
     Firmware,
+    /// Host software.
     Software,
+    /// Unrecognized source value.
     Unknown(u8),
 }
 
@@ -41,15 +51,24 @@ impl Source {
     }
 }
 
+/// Firmware completion or notification code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FirmwareStatus {
+    /// Transmission succeeded.
     Ok,
+    /// Packet dropped.
     Drop,
+    /// Packet lifetime expired.
     Ttl,
+    /// Reinject request.
     Reinject,
+    /// Inspect request.
     Inspect,
+    /// Nonterminal multicast echo notification.
     MecNotify,
+    /// Firmware virtual-device mismatch.
     VdevMismatch,
+    /// Unrecognized firmware code.
     Unknown(u8),
 }
 
@@ -72,11 +91,17 @@ impl FirmwareStatus {
 /// but do not describe a valid TX status (patch 752).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Release {
-    Tqm { reason: u8 },
+    /// Terminal release from the transmit queue manager.
+    Tqm {
+        /// Original TQM release reason.
+        reason: u8,
+    },
+    /// Terminal firmware release.
     Firmware(FirmwareStatus),
 }
 
 impl Release {
+    /// Whether the terminal result reports acknowledgment.
     #[must_use = "distinguish successful TX from a terminal drop"]
     pub const fn acknowledged(self) -> bool {
         matches!(
@@ -85,6 +110,7 @@ impl Release {
         )
     }
 
+    /// Whether the completion reason is suitable for reporting TX status.
     #[must_use = "a reserved TQM reason must not be reported as valid rate/status"]
     pub const fn known_status(self) -> bool {
         !matches!(self, Self::Tqm { reason: 15 })
@@ -94,37 +120,63 @@ impl Release {
 /// Raw rate fields; interpretation into mac80211 rates is a separate step.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rate {
+    /// Hardware bandwidth selector.
     pub bandwidth: u8,
+    /// Hardware packet type selector.
     pub packet_type: u8,
+    /// Space-time block coding enabled.
     pub stbc: bool,
+    /// Low-density parity-check coding enabled.
     pub ldpc: bool,
+    /// Guard interval selector.
     pub guard_interval: u8,
+    /// Modulation and coding scheme index.
     pub mcs: u8,
+    /// Whether the transmission used OFDMA.
     pub ofdma: bool,
+    /// Reported OFDMA tone count.
     pub tones: u16,
+    /// Hardware TSF value.
     pub tsf: u32,
 }
 
+/// Transmit queue manager completion fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TqmStatus {
+    /// Reported PPDU identifier.
     pub ppdu: u32,
+    /// Transmission attempt count.
     pub transmit_count: u8,
+    /// Whether the detail fields are valid.
     pub details_valid: bool,
+    /// Raw acknowledgment RSSI field.
     pub ack_rssi: u8,
+    /// First MSDU indication.
     pub first_msdu: bool,
+    /// Last MSDU indication.
     pub last_msdu: bool,
+    /// Raw notification field.
     pub notification: u8,
+    /// Raw completion timestamp field.
     pub timestamp: u32,
+    /// Hardware peer identifier.
     pub peer: u16,
+    /// Traffic identifier.
     pub tid: u8,
+    /// Rate information when hardware marks it valid.
     pub rate: Option<Rate>,
 }
 
+/// Firmware-specific completion fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FirmwareDetails {
+    /// Raw reinjection reason.
     pub reinject_reason: u8,
+    /// Whether the frame followed the exception path.
     pub exception_frame: bool,
+    /// Raw acknowledgment RSSI from the firmware overlay.
     pub ack_rssi: u8,
+    /// Hardware peer identifier.
     pub peer: u16,
 }
 
@@ -149,16 +201,19 @@ impl Completion {
         Ok(Self { words })
     }
 
+    /// Decode the releasing hardware block.
     #[must_use = "classify the source before resolving an owner"]
     pub const fn source(self) -> Source {
         Source::decode((self.words[2] & 7) as u8)
     }
 
+    /// Raw source-dependent reason field.
     #[must_use = "the release/status field is source dependent"]
     pub const fn reason(self) -> u8 {
         ((self.words[2] >> 13) & 15) as u8
     }
 
+    /// Terminal ownership evidence, if this entry releases a packet.
     #[must_use = "only terminal releases may transfer DMA ownership"]
     pub const fn release(self) -> Option<Release> {
         match self.source() {
@@ -173,6 +228,7 @@ impl Completion {
         }
     }
 
+    /// Converted identity or original hardware cookie.
     #[must_use = "choose hardware conversion or the original cookie"]
     pub const fn reference(self) -> Reference {
         if self.words[2] & (1 << 30) != 0 {
@@ -189,11 +245,13 @@ impl Completion {
         Cookie::from_field(((self.words[7] >> 20) & 255) << 12 | ((self.words[2] >> 18) & 4095))
     }
 
+    /// Whether hardware reports an internal error.
     #[must_use = "expose hardware error separately from release classification"]
     pub const fn internal_error(self) -> bool {
         self.words[2] & (1 << 31) != 0
     }
 
+    /// Decode the TQM-specific overlay when applicable.
     #[must_use = "the TQM and firmware status layouts differ"]
     pub const fn tqm(self) -> Option<TqmStatus> {
         if !matches!(self.source(), Source::Tqm) {
@@ -231,6 +289,7 @@ impl Completion {
         })
     }
 
+    /// Decode the firmware-specific overlay when applicable.
     #[must_use = "firmware uses the high RSSI byte, not the TQM field"]
     pub const fn firmware(self) -> Option<FirmwareDetails> {
         if !matches!(self.source(), Source::Firmware) {
@@ -282,21 +341,25 @@ pub struct Terminal {
 }
 
 impl Terminal {
+    /// Original boot epoch of the completion ring.
     #[must_use = "preserve the completion ring epoch"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
+    /// Validated ownership cookie.
     #[must_use = "select the owner pool"]
     pub const fn cookie(&self) -> Cookie {
         self.cookie
     }
 
+    /// Terminal release outcome.
     #[must_use = "report the terminal outcome"]
     pub const fn release(&self) -> Release {
         self.release
     }
 
+    /// Original hardware completion.
     #[must_use = "retain the original status for delivery outside the pool lock"]
     pub const fn completion(&self) -> Completion {
         self.completion
@@ -307,14 +370,23 @@ impl Terminal {
 /// per-packet atomic operation is needed to maintain these counters.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Statistics {
+    /// Counts indexed by recognized completion source.
     pub sources: [u64; 5],
+    /// Counts indexed by recognized TQM reason.
     pub tqm_reasons: [u64; 15],
+    /// Counts indexed by recognized firmware status.
     pub firmware_statuses: [u64; 7],
+    /// Entries with unknown completion source.
     pub invalid_sources: u64,
+    /// Entries with reserved TQM reason.
     pub invalid_tqm_reasons: u64,
+    /// Entries from sources not expected on this ring.
     pub unexpected_sources: u64,
+    /// Entries with unknown firmware status.
     pub unknown_firmware_statuses: u64,
+    /// Entries with the internal error indication.
     pub internal_errors: u64,
+    /// Terminal release count before owner lookup.
     pub terminal: u64,
 }
 
