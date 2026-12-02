@@ -226,7 +226,7 @@ impl Mpdu {
         self.metadata
     }
 
-    /// QoS TID when the descriptor marks QoS control valid.
+    /// `QoS` TID when the descriptor marks `QoS` control valid.
     #[must_use = "interpret TID only when QoS control is valid"]
     pub const fn tid(self) -> Option<u8> {
         if self.flags & (1 << 27) == 0 {

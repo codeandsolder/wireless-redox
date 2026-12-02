@@ -25,23 +25,40 @@ use wireless_mac80211::{
     rx_security::{self, Algorithm, KeyEpoch, Keys, MichaelFailure, Proof, Scope, Traffic},
 };
 
+/// Failure capturing or admitting a complete received MPDU.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Live peer identity could not be resolved or revalidated.
     Peer(peer::Error),
+    /// Key identity or replay security validation failed.
     Key(rx_security::Error),
+    /// Receive format normalization or address policy failed.
     Normalize(rx_decap::Error),
+    /// Captured wireless header is invalid or inconsistent.
     InvalidHeader,
+    /// Protected-frame metadata does not establish the required security context.
     InvalidProtection,
+    /// Key scope does not match the live peer and receiver.
     WrongScope,
+    /// Required live key material is absent.
     MissingKey,
+    /// Captured peer or key incarnation changed before admission.
     ChangedBinding,
+    /// MSDU position or hardware-split MPDU boundary is inconsistent.
     InvalidBoundary,
+    /// Ring route evidence does not establish a valid receive origin.
     InvalidRoute,
+    /// Exception cannot enter the requested receive delivery path.
     ExceptionPolicy,
+    /// Caller-provided output storage is unsuitable for admission.
     InvalidStorage,
+    /// Required retained or independently verified Michael MIC is unavailable.
     MissingMic,
+    /// Computed Michael MIC disagrees with the retained MIC.
     MichaelMismatch,
+    /// Verified MIC failure notification bound to the current key.
     MichaelFailure(MichaelFailure),
+    /// Cleartext frame is rejected under the active security policy.
     Unencrypted,
 }
 
@@ -63,13 +80,20 @@ impl From<rx_decap::Error> for Error {
 
 pub use wireless_mac80211::rx_data::Cleartext;
 
+/// Current receive role, authorization and cleartext admission policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Policy {
+    /// Interface role controlling address and forwarding semantics.
     pub role: Role,
+    /// Local interface address for receive-role validation.
     pub local: [u8; 6],
+    /// Whether four-address operation is authorized.
     pub four_address: bool,
+    /// Whether this peer uses direct-link addressing.
     pub direct_link_peer: bool,
+    /// Whether the receiving controlled port is authorized.
     pub authorized: bool,
+    /// Policy for admitting unencrypted data.
     pub cleartext: Cleartext,
 }
 
@@ -174,7 +198,9 @@ impl Route {
 /// MLO links share the negotiated TID agreement; group-addressed and non-`QoS` frames do not.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlockAckDomain {
+    /// Station incarnation sharing the unicast sequence space.
     pub station: StationId,
+    /// Negotiated traffic identifier of the Block Ack agreement.
     pub tid: Tid,
 }
 
@@ -212,16 +238,19 @@ pub struct Lookup {
 }
 
 impl Lookup {
+    /// Resolved current peer identity for station and link lookup.
     #[must_use = "select the exact live station and link owner"]
     pub const fn peer(self) -> Resolved {
         self.peer
     }
 
+    /// Select the protected frame's pairwise or per-link group key scope.
     #[must_use = "select the original pairwise or per-link group table"]
     pub fn key_scope(self) -> Option<Scope> {
         (self.cipher != Cipher::Open).then_some(scope(self.peer, self.receiver))
     }
 
+    /// Station-wide reorder domain for eligible unicast `QoS` traffic.
     #[must_use = "select the negotiated unicast `QoS` reorder agreement"]
     pub fn block_ack_domain(self) -> Option<BlockAckDomain> {
         block_ack_domain(self.peer, self.receiver, self.traffic, self.exception)
@@ -241,11 +270,13 @@ pub struct Binding {
 }
 
 impl Binding {
+    /// Original live peer and link identity captured on receipt.
     #[must_use = "route deferred data to the resolved station and link"]
     pub const fn peer(&self) -> Resolved {
         self.peer
     }
 
+    /// Station-wide reorder domain associated with the captured binding.
     #[must_use = "select the negotiated station-wide reorder owner"]
     pub fn block_ack_domain(&self) -> Option<BlockAckDomain> {
         block_ack_domain(
@@ -256,6 +287,7 @@ impl Binding {
         )
     }
 
+    /// Whether the captured `QoS` header indicates an A-MSDU.
     #[must_use = "enforce the negotiated A-MSDU receive capability"]
     pub const fn aggregate(&self) -> bool {
         let control = wireless_ieee80211::frame::FrameControl::from_wire(
@@ -266,11 +298,13 @@ impl Binding {
                 .amsdu_present()
     }
 
+    /// Captured authenticated sequence number.
     #[must_use = "retain the original authenticated sequence number"]
     pub const fn sequence(&self) -> Sequence {
         Sequence::new(self.mpdu.sequence())
     }
 
+    /// Captured protected key incarnation, absent for open frames.
     #[must_use = "retain the captured key incarnation across queueing"]
     pub const fn key_epoch(&self) -> Option<KeyEpoch> {
         match self.security {
@@ -299,6 +333,7 @@ impl Binding {
         Ok(())
     }
 
+    /// Original receive exception classification.
     #[must_use = "retain the exception semantics with deferred packets"]
     pub const fn exception(&self) -> Option<Exception> {
         self.route.exception()
@@ -443,10 +478,14 @@ pub fn capture<K>(
     })
 }
 
+/// One synchronized MSDU part with its captured admission evidence.
 #[derive(Clone, Copy, Debug)]
 pub struct Part<'a> {
+    /// Live identities and security metadata captured before reorder.
     pub binding: Binding,
+    /// Hardware metadata from the first and terminal buffers.
     pub metadata: Metadata,
+    /// Borrowed logical data extent across the synchronized buffers.
     pub bytes: Span<'a>,
 }
 
@@ -455,11 +494,15 @@ pub struct Part<'a> {
 /// verifies the retained MIC using the current key material.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MichaelStatus {
+    /// Whole-MSDU MIC verification succeeded.
     Verified,
+    /// Verified whole-MSDU MIC mismatch.
     Mismatch,
+    /// Evidence is insufficient to establish a complete MIC result.
     Unavailable,
 }
 
+/// Adapter verification of hardware-stripped TKIP Michael MIC evidence.
 pub trait MichaelVerifier<K> {
     /// For an RXDMA Michael exception, only return Mismatch when the
     /// negotiated hardware profile proves a complete TKIP MIC failure,
@@ -539,16 +582,19 @@ pub use wireless_mac80211::rx_assembly::{
 pub struct Assembly(wireless_mac80211::rx_assembly::Assembly<Binding>);
 
 impl Assembly {
+    /// Initialize a bounded hardware-specific MPDU assembly state.
     #[must_use = "retain assembly state in the original receive domain"]
     pub const fn new(limits: AssemblyLimits) -> Self {
         Self(wireless_mac80211::rx_assembly::Assembly::new(limits))
     }
 
+    /// Count of retained parts in the current incomplete MPDU.
     #[must_use = "account retained owners when discarding an incomplete MPDU"]
     pub const fn parts(&self) -> u16 {
         self.0.parts()
     }
 
+    /// Reset assembly metadata after the caller retires the retained owners.
     pub fn clear(&mut self) {
         self.0.clear();
     }
@@ -645,7 +691,9 @@ fn normalize_part<'a>(part: &Part<'a>, policy: Policy) -> Result<Received<'a>, E
 /// Successful replay evidence for the entire input MPDU.
 #[derive(Debug)]
 pub enum Admitted {
+    /// Successful open-frame admission without a replay ticket.
     Open,
+    /// Successful protected-frame admission with committed replay evidence.
     Protected(Proof),
 }
 
@@ -804,8 +852,11 @@ pub fn report_hardware_michael<K>(
 /// identity independently revalidated at terminal REO completion.
 #[derive(Debug)]
 pub struct Reinjected<'a> {
+    /// Original revalidated peer, key and queue identity.
     pub route: crate::rx_fragment::ReinjectionRoute,
+    /// Normalized received data borrowing the synchronized owner.
     pub received: Received<'a>,
+    /// Successful replay evidence for the reassembled MPDU.
     pub admitted: Admitted,
     backing: &'a [u8],
 }

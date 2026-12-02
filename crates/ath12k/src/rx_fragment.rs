@@ -35,9 +35,13 @@ use wireless_mac80211::rx_security::{
 /// Live receive context supplied under the adapter's peer/key lifetime lock.
 #[derive(Debug)]
 pub struct Live<'a, 'r, K> {
+    /// Current live station and link registry.
     pub registry: &'a Registry<'r>,
+    /// Current key inventory, when protected traffic is admitted.
     pub keys: Option<&'a Keys<K>>,
+    /// Live REO queue allocation associated with this fragment.
     pub allocation: Allocation,
+    /// Negotiated peer metadata layout for the physical device.
     pub metadata_version: MetadataVersion,
 }
 
@@ -76,24 +80,42 @@ impl Session {
     }
 }
 
+/// Fragment capture, authentication, reassembly or reinjection failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Packet owner does not match the retained coherent fragment link.
     WrongOwner,
+    /// Fragment no longer belongs to the captured live session.
     WrongSession,
+    /// Peer identity does not match the fragment's receive metadata.
     WrongPeer,
+    /// REO queue identity is invalid or no longer current.
     WrongQueue,
+    /// Compact descriptor metadata is inconsistent with fragment handling.
     InvalidMetadata,
+    /// Hardware encryption selector is unsupported for raw fragment processing.
     UnsupportedCipher,
+    /// Protected fragment lacks current authenticated security evidence.
     Unauthenticated,
+    /// Raw fragment or reassembled DMA extent is invalid.
     InvalidExtent,
+    /// Wireless header does not match captured metadata or expected frame semantics.
     Header,
+    /// Compact receive descriptor decoding failed.
     Compact(rx_compact::Error),
+    /// Raw fragment layout or authentication validation failed.
     Raw(raw::Error),
+    /// Shared MAC fragment sequence processing failed.
     Mac(rx_fragments::Error),
+    /// Fragment zero or its retained coherent link is missing.
     MissingFirst,
+    /// Fragment sequence has already failed and requires retirement.
     FailedSequence,
+    /// Live peer registry validation failed.
     Peer(peer::Error),
+    /// Current key or replay security validation failed.
     Key(rx_security::Error),
+    /// Final receive-format normalization failed.
     Normalize(rx_decap::Error),
 }
 
@@ -101,7 +123,9 @@ pub enum Error {
 /// Keep this richer result out of the descriptor and DMA-owner errors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FinishError {
+    /// Reassembly rejected without a verified MIC-failure notification.
     Rejected(Error),
+    /// Verified whole-MSDU Michael integrity failure.
     MichaelFailure(MichaelFailure),
 }
 
@@ -114,7 +138,9 @@ impl From<Error> for FinishError {
 /// A coherent link and its exact synchronized packet owner.
 #[derive(Debug)]
 pub struct Input<T> {
+    /// Original coherent link claim associated with the packet.
     pub link: FragmentLink,
+    /// Synchronized original packet buffer.
     pub buffer: CpuBuffer<T>,
 }
 
@@ -128,6 +154,7 @@ pub struct Packet<T> {
 }
 
 impl<T> Packet<T> {
+    /// Recover the synchronized original buffer for recycling or retirement.
     #[must_use = "recycle the original CPU-owned buffer with its mapping"]
     pub fn into_buffer(self) -> CpuBuffer<T> {
         self.buffer
@@ -277,10 +304,13 @@ fn inspect<T, K>(
 /// retained fragment zero link is released only on drain or reinjection.
 #[derive(Debug)]
 pub struct Admitted {
+    /// Shared MAC fragment collector's admission progress.
     pub progress: Progress,
+    /// Non-first fragment link ready for independent idle-list return.
     pub idle: Option<ReturnRequest>,
 }
 
+/// Bounded collector retaining a fragment session and the first coherent link.
 #[derive(Debug)]
 pub struct Collector<'a, T> {
     set: Set<'a, Packet<T>>,
@@ -305,6 +335,7 @@ impl<'a, T> Collector<'a, T> {
         })
     }
 
+    /// Deadline for the incomplete fragment sequence.
     #[must_use = "schedule expiration of retained fragment owners"]
     pub const fn deadline(&self) -> Option<u64> {
         self.set.deadline()
@@ -512,16 +543,19 @@ pub struct Prepared<T> {
 }
 
 impl<T> Prepared<T> {
+    /// Origin whose original link will be reinjected or returned.
     #[must_use = "map the reassembled frame on its original device"]
     pub const fn origin(&self) -> crate::rx_route::Origin {
         self.link.origin()
     }
 
+    /// Validated reassembled frame length excluding the RX descriptor prefix.
     #[must_use = "map the complete reconstructed prefix and frame"]
     pub const fn frame_bytes(&self) -> u16 {
         self.frame_bytes
     }
 
+    /// Cancel unpublished reassembly and recover both link and packet owners.
     pub fn cancel(self) -> (ReturnRequest, T) {
         (self.link.return_idle(), self.owner)
     }
@@ -533,6 +567,7 @@ impl<T> Prepared<T> {
         &mut self.owner
     }
 
+    /// Borrow the retained original reassembly owner.
     #[must_use = "inspect the authenticated streaming buffer"]
     pub const fn owner(&self) -> &T {
         &self.owner
@@ -581,14 +616,20 @@ pub struct ReplaySlot(Option<Reassembly>);
 /// only a lookup key; it is not replay admission or proof of a live queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReinjectionRoute {
+    /// Resolved live peer identity captured for the reassembly.
     pub peer: Resolved,
+    /// Exact original live REO queue allocation.
     pub allocation: Allocation,
+    /// Protected key incarnation, absent for open traffic.
     pub key: Option<KeyEpoch>,
+    /// Traffic class controlling the replay floor.
     pub traffic: Traffic,
+    /// Reassembled wireless sequence number.
     pub sequence: u16,
 }
 
 impl ReplaySlot {
+    /// Original routing identity when a reinjection replay ticket is present.
     #[must_use = "resolve the original live peer, key and REO allocation"]
     pub fn route(&self) -> Option<ReinjectionRoute> {
         self.0.as_ref().map(Reassembly::route)
@@ -619,6 +660,7 @@ impl ReplaySlot {
 /// The adapter exposes evidence storage only for independently mapped
 /// streaming owners. Ordinary page-pool owners need no extra storage.
 pub trait ReplayOwner {
+    /// Borrow the owner's retained reinjection replay state, if present.
     fn replay_slot(&mut self) -> Option<&mut ReplaySlot>;
 }
 

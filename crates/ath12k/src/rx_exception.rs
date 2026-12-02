@@ -10,13 +10,20 @@ use crate::{
     rx_route::Origin,
 };
 
+/// Failure staging or retiring acquired exception-chain link returns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Previous return requests are still pending.
     Busy,
+    /// No usable bounded return scratch is available.
     EmptyScratch,
+    /// Caller-provided scratch already contains return owners.
     OccupiedScratch,
+    /// Link return belongs to a different physical receive origin.
     WrongOrigin,
+    /// Exception-chain state does not permit the requested transfer.
     Chain(ChainError),
+    /// Coherent bank identity or return publication validation failed.
     Link(rx_link::Error),
 }
 
@@ -30,8 +37,11 @@ impl From<ChainError> for Error {
 /// publish these requests. A partially posted run is retryable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Run {
+    /// Original physical receive origin of this run.
     pub origin: Origin,
+    /// Registered coherent bank index shared by all requests in the run.
     pub bank: u8,
+    /// Consecutive indices of retained return requests in scratch.
     pub records: core::ops::Range<usize>,
 }
 
@@ -55,6 +65,7 @@ impl<S: AsRef<[Option<ReturnRequest>]> + AsMut<[Option<ReturnRequest>]>> Returns
         Ok(Self { storage, next: 0 })
     }
 
+    /// Whether any link return request remains owned by this scratch.
     #[must_use = "do not abandon retained return requests"]
     pub fn pending(&self) -> bool {
         self.storage.as_ref().iter().any(Option::is_some)

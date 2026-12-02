@@ -268,7 +268,7 @@ pub struct Mpdu {
     pub addresses: [[u8; 6]; 4],
     /// Captured 802.11 sequence control field, subject to validity.
     pub sequence_control: u16,
-    /// Captured 802.11 QoS control field, subject to validity.
+    /// Captured 802.11 `QoS` control field, subject to validity.
     pub qos_control: u16,
 }
 
