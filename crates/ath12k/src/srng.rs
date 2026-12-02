@@ -167,6 +167,11 @@ impl<B: SourceIo> Source<B> {
         }
     }
 
+    /// Extract the backend after the enclosing owner has fenced retirement.
+    pub(crate) fn into_io(self) -> B {
+        self.io
+    }
+
     #[must_use = "ring geometry bounds descriptors and pending owner storage"]
     pub const fn geometry(&self) -> Geometry {
         self.geometry
@@ -336,6 +341,11 @@ impl<B: DestinationIo> Destination<B> {
             released: 0,
             remote: 0,
         }
+    }
+
+    /// Extract the backend after the enclosing owner has fenced retirement.
+    pub(crate) fn into_io(self) -> B {
+        self.io
     }
 
     #[must_use = "available entries may be read after the DMA acquire"]

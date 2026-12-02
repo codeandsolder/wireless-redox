@@ -436,18 +436,23 @@ fn initialize(identity: Identity) -> Result<wireless_ath12k::ce_hw::Initialized,
     )
 }
 
-fn tx_ring(backend: Backend, slots: &mut [OwnerSlot<u32>]) -> Result<Tx<'_, u32, Backend>, String> {
+fn tx_ring(
+    backend: Backend,
+    slots: &mut [OwnerSlot<u32>],
+) -> Result<Tx<u32, Backend, &mut [OwnerSlot<u32>]>, String> {
     let initialized = initialize(TX_PIPE)?.tx.ok_or("source")?;
-    check(Tx::new(initialized, backend, slots))
+    check(Tx::new(&mut Some((initialized, backend, slots))))
 }
+
+type BorrowedRx<'a> = Rx<u32, Backend, Backend, &'a mut [OwnerSlot<u32>]>;
 
 fn rx_ring(
     dest: Backend,
     status: Backend,
     slots: &mut [OwnerSlot<u32>],
-) -> Result<Rx<'_, u32, Backend, Backend>, String> {
+) -> Result<BorrowedRx<'_>, String> {
     let initialized = initialize(PIPE)?.rx.ok_or("receive")?;
-    check(Rx::new(initialized, dest, status, slots))
+    check(Rx::new(&mut Some((initialized, dest, status, slots))))
 }
 
 fn htc_transport(boot: BootIdentity, pipe: u8) -> Result<(Transport, Endpoint), String> {
@@ -494,7 +499,11 @@ fn htc_batch_preserves_credits_and_owners_until_one_doorbell() -> Result<(), Str
     let backend = Backend::default();
     let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
     let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
-    let mut tx = check(Tx::new(initialized, backend.clone(), &mut slots))?;
+    let mut tx = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
     let (mut transport, endpoint) = htc_transport(HTC_PIPE.boot, HTC_PIPE.pipe)?;
     let mut pending = [
         htc_send(&mut transport, endpoint, 1, 256)?,
@@ -575,7 +584,11 @@ fn htc_preflight_rejects_wrong_pipe_boot_and_extent_without_writes() -> Result<(
     let backend = Backend::default();
     let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
     let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
-    let mut tx = check(Tx::new(initialized, backend.clone(), &mut slots))?;
+    let mut tx = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
     for (boot, pipe, expected) in [
         (HTC_PIPE.boot, TX_PIPE.pipe, transport::Error::WrongPipe),
         (STALE.boot, HTC_PIPE.pipe, transport::Error::WrongBoot),
@@ -610,12 +623,12 @@ fn receive_frame(
     let status = Backend::default();
     let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
     let initialized = initialize(identity)?.rx.ok_or("receive")?;
-    let mut rx = check(Rx::new(
+    let mut rx = check(Rx::new(&mut Some((
         initialized,
         dest.clone(),
         status.clone(),
         &mut slots,
-    ))?;
+    ))))?;
     bytes.resize(2048, 0xab);
     let window = check(Window::new(0x40000, NonZeroU16::new(2048).ok_or("length")?))?;
     assert!(check(
@@ -921,5 +934,81 @@ fn rx_reap_reports_status_waiting_for_destination_without_consuming_it() -> Resu
             .into_owner(),
         2
     );
+    Ok(())
+}
+
+#[test]
+fn owned_tx_storage_and_failed_constructor_preserve_resources() -> Result<(), String> {
+    let initialized = initialize(TX_PIPE)?.tx.ok_or("source")?;
+    let backend = Backend::default();
+    let mut input = Some((initialized, backend.clone(), Vec::<OwnerSlot<u32>>::new()));
+    assert_eq!(Tx::new(&mut input).err(), Some(ce_owner::Error::Geometry));
+    let (_, _, slots) = input.as_mut().ok_or("lost constructor resources")?;
+    slots.resize_with(4, OwnerSlot::default);
+    let mut tx = check(Tx::new(&mut input))?;
+    assert!(input.is_none());
+    assert!(check(tx.stage(TX_PIPE, &mut buffer(42, 64)?, 0))?);
+    assert_eq!(check(tx.publish(TX_PIPE))?, 1);
+    let recovery = check(quiescence::fenced(TX_PIPE.boot))?;
+    let proof = recovery.quiesced().ok_or("missing fence")?;
+    let failure = tx.retire(proof).err().ok_or("active retirement")?;
+    assert_eq!(failure.reason, ce_owner::Error::Inactive);
+    let mut tx = failure.owner;
+    check(tx.stop(TX_PIPE))?;
+    let stale = check(quiescence::fenced(STALE_TX.boot))?;
+    let failure = tx
+        .retire(stale.quiesced().ok_or("missing fence")?)
+        .err()
+        .ok_or("wrong generation retirement")?;
+    assert_eq!(failure.reason, ce_owner::Error::WrongPipe);
+    let failure = failure
+        .owner
+        .retire(proof)
+        .err()
+        .ok_or("occupied retirement")?;
+    assert_eq!(failure.reason, ce_owner::Error::Occupied);
+    let mut tx = failure.owner;
+    assert_eq!(
+        check(tx.drain_quiesced(proof, 0))?
+            .ok_or("missing owner")?
+            .into_owner(),
+        42
+    );
+    let (io, slots) = check(tx.retire(proof))?;
+    assert!(Rc::ptr_eq(&io.0, &backend.0));
+    assert_eq!(slots.len(), 4);
+    assert!(slots.iter().all(|slot| !slot.occupied()));
+    Ok(())
+}
+
+#[test]
+fn owned_rx_storage_returns_both_backends_after_drain() -> Result<(), String> {
+    let initialized = initialize(PIPE)?.rx.ok_or("receive")?;
+    let dest = Backend::default();
+    let status = Backend::default();
+    let slots: [OwnerSlot<u32>; 4] = core::array::from_fn(|_| OwnerSlot::default());
+    let mut rx = check(Rx::new(&mut Some((
+        initialized,
+        dest.clone(),
+        status.clone(),
+        slots,
+    ))))?;
+    assert!(check(rx.stage(PIPE, &mut buffer(7, 2048)?))?);
+    let recovery = check(quiescence::fenced(PIPE.boot))?;
+    let proof = recovery.quiesced().ok_or("missing fence")?;
+    check(rx.stop(PIPE))?;
+    let failure = rx.retire(proof).err().ok_or("staged buffer still owned")?;
+    assert_eq!(failure.reason, ce_owner::Error::Occupied);
+    let mut rx = failure.owner;
+    assert_eq!(
+        check(rx.drain_quiesced(proof, 0))?
+            .ok_or("missing owner")?
+            .into_owner(),
+        7
+    );
+    let (io, status_io, slots) = check(rx.retire(proof))?;
+    assert!(Rc::ptr_eq(&io.0, &dest.0));
+    assert!(Rc::ptr_eq(&status_io.0, &status.0));
+    assert!(slots.iter().all(|slot| !slot.occupied()));
     Ok(())
 }
