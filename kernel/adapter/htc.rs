@@ -270,11 +270,16 @@ impl<P: Protocol> Controller<P> {
     pub fn begin_lmac(
         &self,
         rings: &dp_lmac::Initialized,
-        cookies: &wireless_ath12k::cookie_hw::Programmed<'_>,
+        cookies: &super::spt::ArmedGroup,
     ) -> core::result::Result<(), PrepareError> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
-        ingress.transport_mut()?.begin_lmac(rings, cookies)?;
+        ingress.transport_mut()?.begin_lmac(
+            rings,
+            cookies.programmed().map_err(|_| {
+                transport::Error::CookieTables(wireless_ath12k::cookie_hw::Error::Inactive)
+            })?,
+        )?;
         Ok(())
     }
 

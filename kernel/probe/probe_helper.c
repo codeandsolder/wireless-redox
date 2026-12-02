@@ -2,6 +2,8 @@
 #include <linux/skbuff.h>
 #include <linux/netdevice.h>
 #include <linux/dma-mapping.h>
+#include <linux/highmem.h>
+#include <linux/mm.h>
 #include <linux/delay.h>
 #include <linux/spinlock.h>
 #include <asm/barrier.h>
@@ -172,4 +174,60 @@ void wireless_redox_raw_unlock_irqrestore(raw_spinlock_t *lock, unsigned long fl
 void wireless_redox_raw_lock_assert_held(raw_spinlock_t *lock)
 {
 	lockdep_assert_held(lock);
+}
+
+/*
+ * SPTs are immutable device-read-only RAM pages. Never export coherent DMA
+ * allocations via dma_get_sgtable() into streaming mappings (alias/cache
+ * hazards). Allocate ordinary RAM and acquire a real mapping on each device.
+ */
+
+struct page *wireless_redox_spt_alloc(void);
+void wireless_redox_spt_free(struct page *page);
+int wireless_redox_spt_write(struct page *page, u32 offset, const u8 *data,
+			     u32 bytes);
+int wireless_redox_spt_map(struct device *device, struct page *page, u32 bytes,
+			   u64 *address);
+void wireless_redox_spt_unmap(struct device *device, u64 address, u32 bytes);
+
+struct page *wireless_redox_spt_alloc(void)
+{
+	return alloc_page(GFP_KERNEL | __GFP_ZERO);
+}
+
+void wireless_redox_spt_free(struct page *page)
+{
+	__free_page(page);
+}
+
+int wireless_redox_spt_write(struct page *page, u32 offset, const u8 *data,
+			     u32 bytes)
+{
+	void *vaddr;
+
+	if (offset > PAGE_SIZE || bytes > PAGE_SIZE - offset)
+		return -EINVAL;
+	vaddr = kmap_local_page(page);
+	memcpy((u8 *)vaddr + offset, data, bytes);
+	kunmap_local(vaddr);
+	return 0;
+}
+
+int wireless_redox_spt_map(struct device *device, struct page *page, u32 bytes,
+			   u64 *address)
+{
+	dma_addr_t mapped;
+
+	if (!bytes || bytes > PAGE_SIZE)
+		return -EINVAL;
+	mapped = dma_map_page(device, page, 0, bytes, DMA_TO_DEVICE);
+	if (dma_mapping_error(device, mapped))
+		return -EIO;
+	*address = mapped;
+	return 0;
+}
+
+void wireless_redox_spt_unmap(struct device *device, u64 address, u32 bytes)
+{
+	dma_unmap_page(device, (dma_addr_t)address, bytes, DMA_TO_DEVICE);
 }

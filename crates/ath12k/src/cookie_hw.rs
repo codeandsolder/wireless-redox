@@ -6,7 +6,7 @@
 //! prefix or a partner RX range. Hardware receives numeric identities, not
 //! pointers which host code can dereference.
 
-use core::num::NonZeroU16;
+use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 use crate::{
     cookie::{ConversionPage, PPT_ENTRIES, SPT_ENTRIES},
@@ -31,6 +31,7 @@ pub enum Error {
     DmaView,
     OverlappingDma,
     OverlappingIdentity,
+    Inactive,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,6 +75,16 @@ impl DeviceLayout {
     #[must_use = "allocate the complete local SPT inventory"]
     pub const fn pages(self) -> u16 {
         self.tx_pages + self.rx_pages
+    }
+
+    #[must_use = "map only RX pages into partner devices"]
+    pub const fn is_rx(self, index: u16) -> bool {
+        index >= self.tx_pages && index < self.pages()
+    }
+
+    #[must_use = "split the immutable TX and RX conversion directories"]
+    pub const fn tx_pages(self) -> u16 {
+        self.tx_pages
     }
 
     #[must_use = "translate the local SPT index to its hardware PPT slot"]
@@ -143,8 +154,138 @@ impl GroupLayout {
         })
     }
 
+    /// Assign distinct numeric identities to every descriptor across the
+    /// physical inventory, including TX pages whose PPT slots overlap on
+    /// different devices. No CPU pointer is stored in the hardware table.
+    /// The group fence prevents a completion from a previous epoch from
+    /// being admitted to a reconstructed directory.
+    ///
+    /// # Errors
+    /// Unknown boot or page outside this member's layout.
+    pub fn conversion(&self, boot: BootIdentity, index: u16) -> Result<ConversionPage, Error> {
+        let mut offset = 1u64;
+        for member in self.members() {
+            if member.boot == boot {
+                let slot = member.ppt_slot(index).ok_or(Error::Page)?;
+                let base = NonZeroU64::new((offset + u64::from(index)) * u64::from(SPT_BYTES))
+                    .ok_or(Error::Page)?;
+                return ConversionPage::new(slot, base, NonZeroU32::MIN.saturating_add(7))
+                    .map_err(|_| Error::Page);
+            }
+            offset += u64::from(member.pages());
+        }
+        Err(Error::WrongBoot)
+    }
+
     pub fn members(&self) -> impl Iterator<Item = DeviceLayout> + '_ {
         self.members.iter().flatten().copied()
+    }
+}
+
+/// Allocation backend for an immutable SPT and its per-device DMA views.
+///
+/// Owners must release their unpublished resources on destruction; the
+/// platform arms the complete inventory before advertising it to hardware.
+pub trait PageIo {
+    type Error;
+    type Ram;
+    type View;
+
+    /// Allocate ordinary RAM and fill all 512 little-endian identities
+    /// before any mapping. Do not retain a CPU-write path after mapping.
+    ///
+    /// # Errors
+    /// Allocation or initialization failure.
+    fn fill(&mut self, conversion: ConversionPage) -> Result<Self::Ram, Self::Error>;
+
+    /// Map the original immutable RAM for device reads in the target's
+    /// DMA address space. The returned owner unmaps its exact handle.
+    /// The backend must keep the original device binding valid.
+    ///
+    /// # Errors
+    /// Mapping failure, including failure to establish device visibility.
+    fn map(&mut self, ram: &Self::Ram, target: usize) -> Result<(Self::View, u64), Self::Error>;
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum MapError<E> {
+    Layout(Error),
+    Io(E),
+}
+
+/// Unpublished page ownership. Mapping owners drop before the backing
+/// RAM. The caller must retain this object through all device use after
+/// publication, and only drop it after the complete group fence.
+#[derive(Debug)]
+pub struct MappedPage<R, V> {
+    _views: [Option<V>; MAX_CHIPS],
+    _ram: R,
+    page: Page,
+}
+
+impl<R, V> MappedPage<R, V> {
+    #[must_use = "publish the actual acquired mapping extents"]
+    pub const fn metadata(&self) -> Page {
+        self.page
+    }
+}
+
+/// Result of acquiring one backend-owned SPT and its device mappings.
+pub type Acquired<B> =
+    Result<MappedPage<<B as PageIo>::Ram, <B as PageIo>::View>, MapError<<B as PageIo>::Error>>;
+
+impl GroupLayout {
+    /// Acquire exactly one immutable RAM page and all required DMA views.
+    /// TX is local; RX is mapped on every member of the physical group.
+    /// On any failure every successful view is destroyed before RAM.
+    ///
+    /// # Errors
+    /// Invalid boot/page, allocation, mapping or hardware DMA extent.
+    pub fn allocate_page<B: PageIo>(
+        &self,
+        boot: BootIdentity,
+        index: u16,
+        io: &mut B,
+    ) -> Acquired<B> {
+        let (source, layout) = self
+            .members()
+            .enumerate()
+            .find(|(_, member)| member.boot == boot)
+            .ok_or(MapError::Layout(Error::WrongBoot))?;
+        let conversion = self.conversion(boot, index).map_err(MapError::Layout)?;
+        let ram = io.fill(conversion).map_err(MapError::Io)?;
+        let mut views = [const { None }; MAX_CHIPS];
+        let mut addresses = [None; MAX_CHIPS];
+        for (target, (owner, address)) in views
+            .iter_mut()
+            .zip(&mut addresses)
+            .take(self.count)
+            .enumerate()
+        {
+            if source == target || layout.is_rx(index) {
+                let (view, raw) = io.map(&ram, target).map_err(MapError::Io)?;
+                *owner = Some(view);
+                *address = Some(
+                    SptAddress::new(
+                        DmaRegion::new(raw, SPT_BYTES)
+                            .map_err(|_| MapError::Layout(Error::DmaView))?,
+                    )
+                    .map_err(MapError::Layout)?,
+                );
+            }
+        }
+        let local = addresses[source]
+            .take()
+            .ok_or(MapError::Layout(Error::DmaView))?;
+        Ok(MappedPage {
+            _views: views,
+            _ram: ram,
+            page: Page {
+                conversion,
+                local,
+                partners: addresses,
+            },
+        })
     }
 }
 
@@ -210,14 +351,14 @@ pub trait Io {
     type Error;
 
     /// # Errors
-    /// Propagates coherent memory access failures.
-    fn write_spt(
-        &mut self,
-        boot: BootIdentity,
-        page: DmaRegion,
-        entry: u16,
-        identity: u64,
-    ) -> Result<(), Self::Error>;
+    /// Establish that the exact immutable page contents and every supplied
+    /// DMA view are ready for device reads. A backend may fill an unmapped
+    /// page and then map it, or confirm an already filled/mapped owner.
+    /// No CPU writes to a streaming-mapped SPT are permitted.
+    ///
+    /// # Errors
+    /// Propagates page preparation or mapping validation failures.
+    fn prepare_spt(&mut self, boot: BootIdentity, page: Page) -> Result<(), Self::Error>;
 
     /// # Errors
     /// Propagates DMA publication failures.
@@ -253,7 +394,7 @@ fn validate_table(
         if Some(page.conversion.page()) != layout.ppt_slot(index) {
             return Err(Error::Page);
         }
-        let rx = index >= layout.tx_pages;
+        let rx = layout.is_rx(index);
         for (target, view) in page.partners.iter().enumerate() {
             if view.is_some() != (rx && target != source && target < count) {
                 return Err(Error::DmaView);
@@ -315,68 +456,109 @@ impl<'a> Tables<'a> {
         self.tables
     }
 
+    fn ppt_word(&self, target: usize, slot: u16) -> u32 {
+        // TX slots are local to the target, RX slots are globally disjoint.
+        // Look up by validated layout rather than searching every page.
+        for (source, (member, table)) in self.layout.members().zip(self.tables).enumerate() {
+            let index = if source == target && slot < member.tx_pages {
+                Some(slot)
+            } else {
+                slot.checked_sub(member.rx_first)
+                    .filter(|&offset| offset < member.rx_pages)
+                    .map(|offset| member.tx_pages + offset)
+            };
+            if let Some(view) = index
+                .and_then(|index| table.pages.get(usize::from(index)))
+                .and_then(|page| page.view(source, target))
+            {
+                return view.ppt_word;
+            }
+        }
+        0
+    }
+
     /// Fill every SPT before publishing any local or partner PPT entry.
     ///
-    /// The platform must keep data rings quiescent throughout this operation.
+    /// Clear every unused PPT slot as well, so a warm restart cannot leave
+    /// stale pointers outside the new profile. The platform must keep data
+    /// rings quiescent throughout this operation.
     /// # Errors
     /// Returns the first adapter failure; no successful witness is returned.
-    pub fn program<I: Io>(self, io: &mut I) -> Result<Programmed<'a>, I::Error> {
+    pub fn program<I: Io>(self, io: &mut I) -> Result<Programmed, I::Error> {
         for table in self.tables {
             let boot = table.cmem.boot();
-            for page in table.pages {
-                for (entry, identity) in (0..SPT_ENTRIES).zip(page.conversion.entries()) {
-                    io.write_spt(boot, page.local.region, entry, identity)?;
-                }
+            for &page in table.pages {
+                io.prepare_spt(boot, page)?;
             }
             io.publish_dma(boot)?;
         }
         for (target, table) in self.tables.iter().enumerate() {
-            for (source, owner) in self.tables.iter().enumerate() {
-                for page in owner.pages.iter().copied() {
-                    if let Some(view) = page.view(source, target) {
-                        let address = table.cmem.base() + u32::from(page.conversion.page()) * 4;
-                        io.write_ppt(table.cmem.boot(), address, view.ppt_word)?;
-                    }
-                }
+            for slot in 0..PPT_ENTRIES {
+                let word = self.ppt_word(target, slot);
+                let address = table.cmem.base() + u32::from(slot) * 4;
+                io.write_ppt(table.cmem.boot(), address, word)?;
             }
         }
+        let mut members = [None; MAX_CHIPS];
+        for (slot, (layout, table)) in members
+            .iter_mut()
+            .zip(self.layout.members().zip(self.tables))
+        {
+            *slot = Some((layout, table.cmem));
+        }
         Ok(Programmed {
-            layout: self.layout,
-            tables: self.tables,
+            members,
+            active: true,
         })
     }
 }
 
-/// Witness that the entire group copy-cache table has been published.
+/// Movable witness of successful publication. The platform retains it
+/// inside the owner of the actual mappings and invalidates it before release.
 #[derive(Debug)]
-pub struct Programmed<'a> {
-    layout: &'a GroupLayout,
-    tables: &'a [Table<'a>],
+pub struct Programmed {
+    members: [Option<(DeviceLayout, Cmem)>; MAX_CHIPS],
+    active: bool,
 }
 
-impl<'a> Programmed<'a> {
+impl Programmed {
     /// Bind successful group publication to the exact discovered member.
     ///
     /// # Errors
-    /// Rejects a different boot, CMEM aperture or selected memory profile.
+    /// Rejects retirement, different boot, aperture or memory profile.
     pub fn member(&self, cmem: Cmem, profile: MemoryProfile) -> Result<DeviceLayout, Error> {
-        let (member, table) = self
-            .layout
-            .members()
-            .zip(self.tables)
+        if !self.active {
+            return Err(Error::Inactive);
+        }
+        let (member, aperture) = self
+            .members
+            .iter()
+            .flatten()
             .find(|(member, _)| member.boot == cmem.boot())
             .ok_or(Error::WrongBoot)?;
-        if table.cmem != cmem {
+        if *aperture != cmem {
             return Err(Error::DmaView);
         }
         if member.profile != profile {
             return Err(Error::Layout);
         }
-        Ok(member)
+        Ok(*member)
     }
 
-    #[must_use = "keep the validated mapping inventory live"]
-    pub const fn tables(&self) -> &'a [Table<'a>] {
-        self.tables
+    #[must_use = "inspect the group publication inventory"]
+    pub fn members(&self) -> impl Iterator<Item = DeviceLayout> + '_ {
+        self.members.iter().flatten().map(|(layout, _)| *layout)
+    }
+
+    /// The complete group must be fenced before invalidating the witness.
+    ///
+    /// # Errors
+    /// A partial or stale fence leaves publication unchanged.
+    pub fn retire(&mut self, proof: &crate::platform_lifecycle::Quiesced) -> Result<(), Error> {
+        if self.members().any(|member| !proof.contains(member.boot)) {
+            return Err(Error::WrongBoot);
+        }
+        self.active = false;
+        Ok(())
     }
 }

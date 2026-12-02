@@ -37,6 +37,13 @@ mod service;
 #[path = "../adapter/htc.rs"]
 mod htc;
 
+#[allow(
+    dead_code,
+    reason = "compile-only immutable SPT DMA mapping qualification"
+)]
+#[path = "../adapter/spt.rs"]
+mod spt;
+
 module! {
     type: WirelessRedoxProbe,
     name: "wireless_redox_probe",

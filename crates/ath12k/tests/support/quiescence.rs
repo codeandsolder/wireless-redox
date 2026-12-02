@@ -26,7 +26,11 @@ impl Ops for Mock {
 }
 
 pub fn fenced(boot: BootIdentity) -> Result<Recovery, Error> {
-    let mut recovery = Recovery::new(&[boot])?;
+    fenced_group(&[boot])
+}
+
+pub fn fenced_group(boots: &[BootIdentity]) -> Result<Recovery, Error> {
+    let mut recovery = Recovery::new(boots)?;
     while matches!(recovery.phase(), Phase::Shutdown(_)) {
         match recovery.advance(&mut Mock) {
             Ok(_) => {}
