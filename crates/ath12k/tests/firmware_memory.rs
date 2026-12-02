@@ -9,11 +9,7 @@ use wireless_ath12k::{
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn region(base: u64, size: u64) -> Result<Reservation, Box<dyn std::error::Error>> {
-    Reservation::new(
-        NonZeroU64::new(base).ok_or("base")?,
-        NonZeroU64::new(size).ok_or("size")?,
-    )
-    .map_err(|e| format!("{e:?}").into())
+    Reservation::new(base, size).map_err(|e| format!("{e:?}").into())
 }
 
 fn config() -> Result<Reservations, Box<dyn std::error::Error>> {

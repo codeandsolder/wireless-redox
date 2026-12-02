@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Exclusive Wave 7 platform register and clock acquisition.
+//! All acquired resources survive partial startup until group retirement.
+
+use core::{mem::ManuallyDrop, ptr::NonNull};
+use kernel::{
+    bindings,
+    device::{Bound, Device},
+    prelude::*,
+    sync::Arc,
+};
+use wireless_ath12k::{
+    ce_hw::Chip,
+    firmware_boot::Boot,
+    firmware_memory::Reservation,
+    platform_lifecycle::GroupDrained,
+    platform_resources::{self, Direct, Fixed, Memory, RegisterRange},
+    transport::BootIdentity,
+};
+
+use super::{
+    ce,
+    mmio_region::{MappingOwner, MmioRegion},
+    streaming::DeviceRef,
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawRange {
+    base: u64,
+    bytes: u64,
+}
+
+impl RawRange {
+    fn required(self) -> Result<Reservation> {
+        Reservation::new(self.base, self.bytes).map_err(|_| EINVAL)
+    }
+
+    fn optional(self) -> Result<Option<Reservation>> {
+        if self.base == 0 && self.bytes == 0 {
+            Ok(None)
+        } else {
+            self.required().map(Some)
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RawInfo {
+    registers: RawRange,
+    ddr: RawRange,
+    m3: RawRange,
+    mlo: RawRange,
+    chip: u32,
+    mode: u32,
+    bdf: u32,
+    has_bdf: u32,
+}
+
+unsafe extern "C" {
+    fn wireless_redox_platform_info(device: *mut c_void, info: *mut RawInfo) -> c_int;
+    fn wireless_redox_platform_dma_mask(device: *mut c_void) -> c_int;
+    fn wireless_redox_platform_xo_get(device: *mut c_void, handle: *mut *mut c_void) -> c_int;
+    fn wireless_redox_platform_xo_put(handle: *mut c_void);
+    fn wireless_redox_platform_claim(base: u64, bytes: u64) -> c_int;
+    fn wireless_redox_platform_release(base: u64, bytes: u64);
+}
+
+struct Clock {
+    raw: NonNull<c_void>,
+    _device: DeviceRef,
+}
+
+// SAFETY: Linux clock references may be moved and shared across threads.
+// The owner does not expose mutable clock operations and disables it only
+// after every reference has been released in process context.
+unsafe impl Send for Clock {}
+// SAFETY: the retained clock is immutable except for the final release.
+unsafe impl Sync for Clock {}
+
+impl Clock {
+    fn acquire(device: &DeviceRef) -> Result<Arc<Self>> {
+        let mut raw = core::ptr::null_mut();
+        // SAFETY: original exclusively bound IPQ5332 and writable output.
+        kernel::error::to_result(unsafe {
+            wireless_redox_platform_xo_get(device.raw().cast(), &mut raw)
+        })?;
+        let clock = Self {
+            raw: NonNull::new(raw).ok_or(EIO)?,
+            _device: device.clone(),
+        };
+        Ok(Arc::new(clock, GFP_KERNEL)?)
+    }
+}
+
+impl Drop for Clock {
+    fn drop(&mut self) {
+        // SAFETY: exactly one enabled clock reference, last owner retired.
+        unsafe { wireless_redox_platform_xo_put(self.raw.as_ptr()) };
+    }
+}
+
+struct Claim {
+    range: RegisterRange,
+    _device: DeviceRef,
+    _clock: Option<Arc<Clock>>,
+}
+
+impl Claim {
+    fn map(
+        device: &DeviceRef,
+        range: RegisterRange,
+        clock: Option<&Arc<Clock>>,
+    ) -> Result<Arc<MmioRegion>> {
+        let span = range.span();
+        // SAFETY: range geometry validated and the platform exclusively
+        // controls the selected register resource; conflict is rejected.
+        kernel::error::to_result(unsafe {
+            wireless_redox_platform_claim(span.address.get(), u64::from(span.size.get()))
+        })?;
+        let claim = Self {
+            range,
+            _device: device.clone(),
+            _clock: clock.cloned(),
+        };
+        let lease: Arc<dyn MappingOwner> = Arc::new(claim, GFP_KERNEL)?;
+        let base = span.address.get().try_into().map_err(|_| EOVERFLOW)?;
+        let bytes = usize::try_from(span.size.get()).map_err(|_| EOVERFLOW)?;
+        // SAFETY: exclusive original physical resource, retained by lease.
+        let address = NonNull::new(unsafe { bindings::ioremap(base, bytes) }).ok_or(ENOMEM)?;
+        // SAFETY: transfer the unique mapping together with its claim.
+        unsafe { MmioRegion::from_mapping(address, bytes, lease) }
+    }
+}
+
+impl MappingOwner for Claim {
+    unsafe fn unmap(&self, address: NonNull<c_void>) {
+        // SAFETY: the original mapping is still covered by this claim.
+        unsafe { bindings::iounmap(address.as_ptr()) };
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let span = self.range.span();
+        // SAFETY: original exclusive resource, no remaining MMIO mappings.
+        unsafe { wireless_redox_platform_release(span.address.get(), u64::from(span.size.get())) };
+    }
+}
+
+struct Resources {
+    boot: BootIdentity,
+    device: DeviceRef,
+    chip: Chip,
+    fixed: Fixed,
+    mapping: Option<ce::Mapping>,
+}
+
+/// Acquired platform resources before firmware startup. Rollback is
+/// automatic while no firmware or hardware owner has been published.
+pub(crate) struct Prepared(Resources);
+
+impl Prepared {
+    /// # Safety
+    /// The caller owns exclusive probe/remove and reset serialization for
+    /// this bound device. DMA configuration is not yet in use by any owner.
+    pub(crate) unsafe fn acquire(bound: &Device<Bound>, boot: BootIdentity) -> Result<Self> {
+        // SAFETY: caller holds the binding for the complete resource lifetime.
+        let device = unsafe { DeviceRef::from_bound(bound) };
+        let mut raw = RawInfo::default();
+        // SAFETY: the bound platform device and writable C-layout output are live.
+        kernel::error::to_result(unsafe {
+            wireless_redox_platform_info(device.raw().cast(), &mut raw)
+        })?;
+        let chip = match raw.chip {
+            0 => Chip::Ipq5332,
+            1 => Chip::Qcn6432,
+            _ => return Err(ENODEV),
+        };
+        let bdf = match raw.has_bdf {
+            0 => None,
+            1 => Some(raw.bdf),
+            _ => return Err(EINVAL),
+        };
+        let fixed = Fixed::new(
+            chip,
+            raw.mode,
+            Memory {
+                ddr: raw.ddr.required()?,
+                m3: raw.m3.optional()?,
+                mlo: raw.mlo.optional()?,
+            },
+            bdf,
+        )
+        .map_err(|_| EINVAL)?;
+        // SAFETY: no streaming/coherent allocations yet exist for this binding.
+        kernel::error::to_result(unsafe { wireless_redox_platform_dma_mask(device.raw().cast()) })?;
+        let mapping = if chip == Chip::Ipq5332 {
+            let direct =
+                Direct::new(chip, raw.registers.base, raw.registers.bytes).map_err(|_| EINVAL)?;
+            let clock = Clock::acquire(&device)?;
+            let registers = Claim::map(&device, direct.device, Some(&clock))?;
+            let ce = Claim::map(&device, direct.ce, Some(&clock))?;
+            Some(ce::Mapping::direct(boot, registers, ce)?)
+        } else {
+            None
+        };
+        Ok(Self(Resources {
+            boot,
+            device,
+            chip,
+            fixed,
+            mapping,
+        }))
+    }
+
+    /// Retain the original resources across every partial startup outcome.
+    pub(crate) fn arm(self) -> Armed {
+        Armed(ManuallyDrop::new(self.0))
+    }
+}
+
+/// Platform ownership retained across hardware publication and group drain.
+pub(crate) struct Armed(ManuallyDrop<Resources>);
+
+impl Armed {
+    pub(crate) fn boot(&self) -> BootIdentity {
+        self.0.boot
+    }
+
+    pub(crate) fn chip(&self) -> Chip {
+        self.0.chip
+    }
+
+    pub(crate) fn fixed(&self) -> Fixed {
+        self.0.fixed
+    }
+
+    pub(super) fn device(&self) -> &DeviceRef {
+        &self.0.device
+    }
+
+    /// Map the correlated QCN6432 BAR and establish its fixed windows
+    /// before advancing the firmware boot state.
+    pub(crate) fn map_bar(&mut self, boot: &mut Boot<'_>) -> Result {
+        if self.chip() != Chip::Qcn6432 || self.boot() != boot.identity().boot {
+            return Err(EINVAL);
+        }
+        let span = boot.pending_bar().ok_or(EINVAL)?;
+        let range = platform_resources::hybrid(self.chip(), span).map_err(|_| EINVAL)?;
+        if self.0.mapping.is_some() {
+            return Err(EBUSY);
+        }
+        let bar = Claim::map(self.device(), range, None)?;
+        let mapping = ce::Mapping::hybrid(self.boot(), bar)?;
+        // The owner retains the validated mapping even if phase advancement
+        // unexpectedly fails; recovery can still release the original range.
+        self.0.mapping = Some(mapping);
+        boot.confirm_bar(boot.identity(), span).map_err(|_| EINVAL)
+    }
+
+    pub(crate) fn mapping(&mut self) -> Result<&mut ce::Mapping> {
+        self.0.mapping.as_mut().ok_or(ENODEV)
+    }
+
+    /// # Safety
+    /// All original register users and their Arc references are retired.
+    /// This proof covers the exact original physical boot.
+    pub(crate) unsafe fn release(self, proof: &GroupDrained<'_>) -> core::result::Result<(), Self> {
+        if !proof.quiesced().contains(self.boot()) {
+            return Err(self);
+        }
+        drop(ManuallyDrop::into_inner(self.0));
+        Ok(())
+    }
+}

@@ -39,11 +39,31 @@ impl Reservation {
     ///
     /// # Errors
     /// The physical range must not overflow.
-    pub fn new(base: NonZeroU64, size: NonZeroU64) -> Result<Self, Error> {
+    pub fn new(base: u64, size: u64) -> Result<Self, Error> {
+        let base = NonZeroU64::new(base).ok_or(Error::AddressOverflow)?;
+        let size = NonZeroU64::new(size).ok_or(Error::AddressOverflow)?;
         base.get()
             .checked_add(size.get())
             .ok_or(Error::AddressOverflow)?;
         Ok(Self { base, size })
+    }
+
+    /// Starting physical address of the reservation.
+    #[must_use = "use the actual reserved memory base"]
+    pub const fn base(self) -> NonZeroU64 {
+        self.base
+    }
+
+    /// Whether this physical address belongs to the reservation.
+    #[must_use = "validate firmware placement against the reservation"]
+    pub const fn contains(self, address: u64) -> bool {
+        address >= self.base.get() && address - self.base.get() < self.size.get()
+    }
+
+    /// Whether two reserved physical extents share any bytes.
+    #[must_use = "reject aliasing independently owned reservations"]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.contains(other.base.get()) || other.contains(self.base.get())
     }
 
     fn exact(self, offset: u64, size: NonZeroU32, kind: MemoryType) -> Result<Span, Error> {
