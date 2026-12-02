@@ -17,9 +17,9 @@ use kernel::{
 use wireless_ath12k::{
     ce_owner::{self, CpuReceived, HtcSend, Identity},
     firmware_boot::Boot,
-    htc::Endpoint,
+    htc::{Endpoint, Service},
     htc_ingress::{self, Event, Ingress},
-    qmi_session, ring_io,
+    htt, qmi_session, ring_io,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError},
     wmi_init,
 };
@@ -223,6 +223,40 @@ impl<P: Protocol> Controller<P> {
         Ok(ingress.transport_mut()?.radio_ready())
     }
 
+    /// Negotiate the target HTT protocol after firmware accepted WMI INIT.
+    /// Metadata is selected by the platform operating mode, not the WMI
+    /// RX peer metadata version (these are independent wire formats).
+    pub fn prepare_htt_version(
+        &self,
+        metadata: htt::MetadataVersion,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let endpoint = transport
+                .service_endpoint(Service::HTT)
+                .ok_or(transport::Error::MissingService)?;
+            let pipe = transport
+                .binding(endpoint)
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_htt_version(metadata)?)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(pipe, Some(ticket), frame.into_reservation(), mapped)
+    }
+
+    /// Expose the accepted version for firmware ring setup.
+    pub fn htt_version(
+        &self,
+    ) -> core::result::Result<Option<transport::HttVersion>, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.htt_version())
+    }
+
     /// Reserve service credits and map the full encoded HTC frame outside
     /// the transport lock. The pipe comes from the negotiated binding.
     pub fn prepare_service(
@@ -236,6 +270,9 @@ impl<P: Protocol> Controller<P> {
             let transport = ingress.transport_mut()?;
             if transport.radio_ready().is_none() {
                 return Err(transport::Error::RadioNotReady.into());
+            }
+            if transport.htt_version().is_none() {
+                return Err(transport::Error::HttNotReady.into());
             }
             let pipe = transport
                 .binding(endpoint)
