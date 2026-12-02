@@ -56,6 +56,7 @@ pub mod tx_aggregate;
 pub mod tx_owner;
 pub mod wbm;
 pub mod wmi;
+pub mod wmi_init;
 pub mod wmi_key;
 pub mod wmi_mgmt;
 pub mod wmi_startup;

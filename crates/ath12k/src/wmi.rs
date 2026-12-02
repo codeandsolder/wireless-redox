@@ -9,6 +9,7 @@
 pub struct MessageId(u32);
 
 impl MessageId {
+    pub const INIT: Self = Self(1);
     pub const SERVICE_READY: Self = Self(1);
     pub const READY: Self = Self(2);
     pub const SERVICE_AVAILABLE: Self = Self(3);
@@ -63,6 +64,11 @@ impl Header {
 pub struct Tag(pub u16);
 
 impl Tag {
+    pub const INIT: Self = Self(74);
+    pub const RESOURCE_CONFIG: Self = Self(75);
+    pub const PDEV_SET_HW_MODE: Self = Self(515);
+    pub const PDEV_BAND_TO_MAC: Self = Self(587);
+
     pub const ARRAY_U32: Self = Self(16);
     pub const ARRAY_BYTE: Self = Self(17);
     pub const ARRAY_STRUCT: Self = Self(18);

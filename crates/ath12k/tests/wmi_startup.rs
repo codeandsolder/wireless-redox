@@ -294,3 +294,126 @@ fn exact_fixed_minima_match_reference_layouts() -> Result<(), String> {
     check(Extension2::parse(check(Message::parse(&ext2))?))?;
     Ok(())
 }
+
+#[test]
+fn init_resources_and_band_mapping_match_the_wave7_profiles() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        rx_wire::MetadataVersion,
+        wmi_init::{Decap, Init, MemoryProfile, Radio, Resources},
+    };
+
+    let ext = extension(1, Tag::MAC_PHY_CAPABILITIES)?;
+    let ext = check(Extension::parse(check(Message::parse(&ext))?))?;
+    let radio = check(Radio::select(&ext))?;
+    assert_eq!(
+        (radio.mode(), radio.phy(), radio.pdev(), radio.hw_link()),
+        (0, 0, 42, 0xabcd)
+    );
+    assert_eq!(radio.frequency(), [2400, 7100]);
+
+    let base = base()?;
+    let mut services = Services::default();
+    let mut base = check(Base::parse(check(Message::parse(&base))?, &mut services))?;
+    base.num_rf_chains = 4;
+    base.num_mem_reqs = 0;
+    let avail = message(
+        MessageId::SERVICE_AVAILABLE,
+        &[record(
+            Tag::ARRAY_U32,
+            &[1 << 25, 0, 0, 1 << 13, 0, 1 << 5],
+        )?],
+    );
+    check(services.service_available(check(Message::parse(&avail))?))?;
+    let resources = check(Resources::new(
+        Chip::Qcn6432,
+        MemoryProfile::Low256,
+        Decap::NativeWifi,
+        &base,
+        &services,
+    ))?;
+    assert_eq!(
+        (resources.vdevs(), resources.peers(), resources.metadata()),
+        (9, 137, MetadataVersion::V1B)
+    );
+    let bytes = Init::new(resources, radio).encode();
+    let init = check(Message::parse(&bytes))?;
+    assert_eq!(init.header.id, MessageId::INIT);
+    let mut tlvs = init.tlvs.iter();
+    let fixed = tlvs.next().ok_or("INIT")?;
+    assert_eq!(fixed.tag, Tag::INIT);
+    assert_eq!(fixed.value, &[0; 28]);
+    let cfg = tlvs.next().ok_or("resource config")?;
+    assert_eq!(cfg.tag, Tag::RESOURCE_CONFIG);
+    let words: Vec<_> = check(cfg.words())?.collect();
+    assert_eq!(words.len(), 72);
+    assert_eq!(&words[..9], &[9, 137, 4, 4, 2, 0, 16, 15, 15]);
+    assert_eq!(words[67], 0x0044_0230);
+    assert_eq!(words[68], 0x1010);
+    assert_eq!(
+        tlvs.next(),
+        Some(Tlv {
+            tag: Tag::ARRAY_STRUCT,
+            value: &[]
+        })
+    );
+    let mode = tlvs.next().ok_or("hardware mode")?;
+    assert_eq!(mode.tag, Tag::PDEV_SET_HW_MODE);
+    assert!(check(mode.words())?.eq([0, 0, 1]));
+    let bands = check(tlvs.next().ok_or("bands")?.nested())?;
+    let band = bands.iter().next().ok_or("band")?;
+    assert_eq!(band.tag, Tag::PDEV_BAND_TO_MAC);
+    assert!(check(band.words())?.eq([42, 2400, 7100]));
+    assert_eq!(tlvs.next(), None);
+    Ok(())
+}
+
+#[test]
+fn init_does_not_invent_memory_or_chain_configuration() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        wmi_init::{Decap, Error, MemoryProfile, Resources},
+    };
+
+    let base = base()?;
+    let mut services = Services::default();
+    let mut base = check(Base::parse(check(Message::parse(&base))?, &mut services))?;
+    assert_eq!(
+        Resources::new(
+            Chip::Ipq5332,
+            MemoryProfile::Default,
+            Decap::Raw,
+            &base,
+            &services
+        ),
+        Err(Error::HostMemoryRequired(118))
+    );
+    base.num_mem_reqs = 0;
+    for chains in [0, 9, u32::MAX] {
+        base.num_rf_chains = chains;
+        assert_eq!(
+            Resources::new(
+                Chip::Ipq5332,
+                MemoryProfile::Default,
+                Decap::Raw,
+                &base,
+                &services
+            ),
+            Err(Error::InvalidChains)
+        );
+    }
+    assert_eq!(
+        MemoryProfile::from_mode(3),
+        Err(Error::UnsupportedMemoryMode(3))
+    );
+    base.num_rf_chains = 2;
+    let resources = check(Resources::new(
+        Chip::Ipq5332,
+        MemoryProfile::Default,
+        Decap::Raw,
+        &base,
+        &services,
+    ))?;
+    assert_eq!((resources.vdevs(), resources.peers()), (17, 273));
+    Ok(())
+}

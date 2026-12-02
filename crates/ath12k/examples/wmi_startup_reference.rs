@@ -188,6 +188,7 @@ fn main() -> Result<()> {
     if input.read(&mut [0])? != 0 {
         return Err("trailing events".into());
     }
+    drop(input);
     println!("Matched 4,096 original C WMI startup event layouts.");
     Ok(())
 }
