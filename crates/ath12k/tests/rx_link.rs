@@ -447,7 +447,7 @@ struct ChainFixture {
 }
 
 fn exercise_bank_reads(
-    chain: &mut rx_link::Chain<impl rx_link::ChainStorage>,
+    chain: &mut rx_link::Chain<Vec<Option<rx_link::Held>>>,
     pool_a: &mut Pool<&mut [State]>,
     pool_b: &mut Pool<&mut [State]>,
     fixture: &ChainFixture,
@@ -494,6 +494,23 @@ fn exercise_bank_reads(
     assert!(!check(
         chain.advance(pool_a, |pool, claim| memory_a.snapshot(pool, claim))
     )?);
+    assert_eq!(chain.len(), 1);
+    assert_eq!(chain.capacity(), 1);
+    let mut too_short = Some(Vec::new());
+    assert_eq!(
+        chain.replace_storage(&mut too_short),
+        Err(ChainError::StorageFull)
+    );
+    assert_eq!(chain.pending_address(), Ok(tail));
+    let mut replacement = Some(Vec::from([None, None]));
+    check(chain.replace_storage(&mut replacement))?;
+    assert_eq!(replacement.as_ref().map(Vec::len), Some(1));
+    assert!(
+        replacement
+            .as_ref()
+            .is_some_and(|slots| slots.iter().all(Option::is_none))
+    );
+    assert_eq!(chain.capacity(), 2);
     assert!(matches!(
         chain.advance(pool_a, |pool, claim| memory_a.snapshot(pool, claim)),
         Err(StepError::Chain(ChainError::Link(
@@ -526,7 +543,7 @@ fn verify_chain_case(
         bank_a,
         bank_b,
         root,
-        tail,
+        tail: _,
         first,
         second,
     } = *fixture;
@@ -534,11 +551,9 @@ fn verify_chain_case(
     let mut state_b = [State::Vacant; 2];
     let mut pool_a = check(Pool::new(producer, bank_a, 1, &mut state_a[..]))?;
     let mut pool_b = check(Pool::new(producer, bank_b, 1, &mut state_b[..]))?;
-    let mut held = [None, None];
-    let mut chain = check(Chain::new(
-        &mut Some(held.as_mut_slice()),
-        arrival(group, producer, root, 5)?,
-    ))?;
+    let mut storage = Some(Vec::from([None]));
+    let mut chain = check(Chain::new(&mut storage, arrival(group, producer, root, 5)?))?;
+    assert!(storage.is_none());
     exercise_bank_reads(&mut chain, &mut pool_a, &mut pool_b, fixture, bad)?;
     assert_eq!(chain.packet_count(), Ok(2));
     assert_eq!(chain.disposition(), Ok(Disposition::Drop));
@@ -572,10 +587,64 @@ fn verify_chain_case(
             let cpu = check(owner.sync(|_, _| Ok::<(), ()>(())))?;
             assert_eq!(cpu.into_owner(), value);
         }
-        assert_eq!(check(chain.take_idle(0))?.address(), root);
-        assert_eq!(check(chain.take_idle(1))?.address(), tail);
+        return exercise_returns(chain, storage, &mut pool_a, &mut pool_b);
     }
     assert!(matches!(chain.take_idle(0), Err(ChainError::NotReady)));
+    let mut input = Some(chain);
+    assert_eq!(
+        Chain::recycle(&mut input, &mut storage),
+        Err(ChainError::NotReady)
+    );
+    assert!(input.is_some());
+    Ok(())
+}
+
+fn exercise_returns(
+    chain: rx_link::Chain<Vec<Option<rx_link::Held>>>,
+    mut storage: Option<Vec<Option<rx_link::Held>>>,
+    pool_a: &mut Pool<&mut [State]>,
+    pool_b: &mut Pool<&mut [State]>,
+) -> Result<(), String> {
+    use wireless_ath12k::rx_exception::{Error, Returns};
+    let mut chain = Some(chain);
+    let mut queue = check(Returns::new([None, None]))?;
+    assert_eq!(check(queue.fill(chain.as_mut().ok_or("chain")?))?, 2);
+    assert_eq!(queue.finish(&mut chain, &mut storage), Err(Error::Busy));
+    let first = check(queue.run())?.ok_or("first bank")?;
+    assert_eq!((first.bank, first.records.clone()), (2, 0..1));
+    let io = Io::default();
+    let mut ring = Source::new(check(Geometry::new(4, 32))?, io.clone());
+    let report =
+        check(pool_a.return_batch(&mut ring, check(queue.records(&first))?, |_, _, _| Err(())))?;
+    assert_eq!(report.posted, 0);
+    assert_eq!(report.stop, Some(ReturnStop::Write(())));
+    assert_eq!(check(queue.run())?, Some(first.clone()));
+    let report = check(pool_a.return_batch(
+        &mut ring,
+        check(queue.records(&first))?,
+        |_, _, _| Ok::<(), ()>(()),
+    ))?;
+    assert_eq!(report.posted, 1);
+    let second = check(queue.run())?.ok_or("second bank")?;
+    assert_eq!((second.bank, second.records.clone()), (3, 1..2));
+    assert!(matches!(queue.records(&first), Err(Error::WrongOrigin)));
+    let report = check(pool_b.return_batch(
+        &mut ring,
+        check(queue.records(&second))?,
+        |_, _, _| Ok::<(), ()>(()),
+    ))?;
+    assert_eq!(report.posted, 1);
+    assert!(!queue.pending());
+    check(queue.finish(&mut chain, &mut storage))?;
+    assert!(chain.is_none());
+    assert_eq!(storage.as_ref().map(Vec::len), Some(2));
+    assert!(
+        storage
+            .as_ref()
+            .is_some_and(|slots| slots.iter().all(Option::is_none))
+    );
+    assert_eq!(pool_a.states(), &[State::Device; 2]);
+    assert_eq!(pool_b.states(), &[State::Device; 2]);
     Ok(())
 }
 

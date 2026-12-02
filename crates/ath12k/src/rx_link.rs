@@ -856,10 +856,10 @@ impl<S: ChainStorage> Chain<S> {
     /// # Errors
     /// Wrong bank, cycle, exhausted storage or read failure preserve all
     /// already acquired claims and the pending input for recovery/retry.
-    pub fn advance<E, S: StateStorage>(
+    pub fn advance<E, B: StateStorage>(
         &mut self,
-        pool: &mut Pool<S>,
-        read: impl FnOnce(&Pool<S>, &Claim) -> Result<Descriptor, E>,
+        pool: &mut Pool<B>,
+        read: impl FnOnce(&Pool<B>, &Claim) -> Result<Descriptor, E>,
     ) -> Result<bool, StepError<E>> {
         if self.phase != Phase::Reading {
             return Err(StepError::Chain(ChainError::NotReady));
@@ -971,10 +971,10 @@ impl<S: ChainStorage> Chain<S> {
     /// already acquired output and blocks further draining or release;
     /// the device must be recovered. The caller must not refill while
     /// this exclusive pool transaction is in progress.
-    pub fn claim_packets<T, S: crate::cookie_pool::Storage<crate::rx_owner::Buffer<T>>>(
+    pub fn claim_packets<T, B: crate::cookie_pool::Storage<crate::rx_owner::Buffer<T>>>(
         &mut self,
         group: &crate::rx_route::Group<impl AsRef<[crate::cookie::ConversionPage]>>,
-        pool: &mut crate::rx_owner::Pool<T, S>,
+        pool: &mut crate::rx_owner::Pool<T, B>,
         cookies: &mut [u32],
         output: &mut [Option<crate::rx_owner::Reaped<T>>],
     ) -> Result<usize, ChainError> {
