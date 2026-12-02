@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Serialized MCU session binding for the command and firmware DMA rings.
+//!
+//! The platform link owns actual DMA mappings and wait queues. This adapter
+//! supplies command framing, publication classification, response routing,
+//! event delivery, deadline handling and firmware ring fencing.
+
+use crate::{
+    firmware::Transport,
+    mcu::{self, Command, Response},
+    pci::RingKind,
+    session::{self, Epoch, Event, Ingress, Reply, Session, Ticket},
+};
+
+/// Time budget used by the MT7925 `PCIe` MCU message path.
+pub const MCU_TIMEOUT_MS: u64 = 3000;
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Publication<E> {
+    Unpublished(E),
+    Ambiguous(E),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Received {
+    pub epoch: Epoch,
+    pub len: usize,
+}
+
+/// Platform-specific DMA and RX wait-queue adapter.
+///
+/// Publication must retain or copy all bytes before returning. A successful
+/// result means the producer is visible, not that DMA has consumed the data.
+/// The caller serializes the session with ingress and the ring producer.
+/// Only one command waiter may consume MCU responses; unsolicited events
+/// received during a wait are delivered via the event callback.
+pub trait Link {
+    type Error;
+
+    /// Publish on the specified physical TX ring.
+    ///
+    /// # Errors
+    /// Distinguish a known-unpublished request from an uncertain doorbell.
+    fn publish(
+        &mut self,
+        ring: RingKind,
+        header: &[u8],
+        payload: &[u8],
+    ) -> Result<(), Publication<Self::Error>>;
+
+    /// Monotonic milliseconds in the same time domain as receive deadlines.
+    fn now_ms(&self) -> u64;
+
+    /// Copy the next queued MCU RX frame into caller-owned storage.
+    /// Return None only when the absolute deadline is reached. The reported
+    /// length is the actual frame length, never a silently truncated packet.
+    ///
+    /// # Errors
+    /// RX queue, buffer or wait failure.
+    fn receive(
+        &mut self,
+        scratch: &mut [u8],
+        deadline_ms: u64,
+    ) -> Result<Option<Received>, Self::Error>;
+
+    /// Deliver an unsolicited event to the native event dispatcher.
+    ///
+    /// # Errors
+    /// The event could not be accepted.
+    fn event(&mut self, event: Event<'_>) -> Result<(), Self::Error>;
+
+    /// Wait for all previously published firmware scatter descriptors to be
+    /// consumed and reclaim their DMA mappings.
+    ///
+    /// # Errors
+    /// Deadline or ring failure.
+    fn flush_firmware(&mut self, deadline_ms: u64) -> Result<(), Self::Error>;
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Error<E> {
+    Session(session::Error),
+    Wire(mcu::Error),
+    Publication(Publication<E>),
+    Receive(E),
+    Event(E),
+    Flush(E),
+    Timeout,
+    FrameExtent,
+    UnexpectedTicket,
+    ClockOverflow,
+    InvalidCommand,
+}
+
+/// Synchronous adapter implementing the firmware loader's transport contract.
+/// The RX scratch buffer belongs to the caller, not to the firmware image.
+#[derive(Debug)]
+pub struct SessionTransport<'a, L> {
+    session: &'a mut Session,
+    link: &'a mut L,
+    scratch: &'a mut [u8],
+}
+
+impl<'a, L: Link> SessionTransport<'a, L> {
+    #[must_use = "retain the existing MCU session across commands"]
+    pub const fn new(session: &'a mut Session, link: &'a mut L, scratch: &'a mut [u8]) -> Self {
+        Self {
+            session,
+            link,
+            scratch,
+        }
+    }
+
+    #[must_use = "bind boot to the matching device epoch"]
+    pub const fn epoch(&self) -> Epoch {
+        self.session.epoch()
+    }
+
+    #[must_use = "ensure the session is idle before changing device ownership"]
+    pub const fn is_idle(&self) -> bool {
+        self.session.is_idle()
+    }
+
+    pub(crate) const fn invalidate(&mut self) {
+        self.session.invalidate();
+    }
+
+    fn deadline(&self) -> Result<u64, Error<L::Error>> {
+        self.link
+            .now_ms()
+            .checked_add(MCU_TIMEOUT_MS)
+            .ok_or(Error::ClockOverflow)
+    }
+
+    fn publish(
+        &mut self,
+        command: Command,
+        reply: Reply,
+        payload: &[u8],
+    ) -> Result<Ticket, Error<L::Error>> {
+        let mut header = [0; mcu::LEGACY_HEADER_LEN];
+        let ticket = self
+            .session
+            .prepare(command, reply, payload.len(), &mut header)
+            .map_err(Error::Session)?;
+        let ring = if command == Command::FirmwareScatter {
+            RingKind::TxFirmware
+        } else {
+            RingKind::TxMcu
+        };
+        match self
+            .link
+            .publish(ring, &header[..command.header_len()], payload)
+        {
+            Ok(()) => self.session.published(ticket).map_err(Error::Session)?,
+            Err(error) => {
+                match &error {
+                    Publication::Unpublished(_) => self.session.cancel_unpublished(ticket),
+                    Publication::Ambiguous(_) => self.session.fail(ticket),
+                }
+                .map_err(Error::Session)?;
+                return Err(Error::Publication(error));
+            }
+        }
+        Ok(ticket)
+    }
+
+    /// Publish a command that has no solicited response.
+    ///
+    /// # Errors
+    /// The command reservation or publication failed.
+    pub fn send(&mut self, command: Command, payload: &[u8]) -> Result<(), Error<L::Error>> {
+        self.publish(command, Reply::None, payload)?;
+        Ok(())
+    }
+
+    /// Wait for a matching response, retaining the original absolute deadline
+    /// across unrelated packets and unsolicited events.
+    ///
+    /// # Errors
+    /// Publication, protocol decoding, timeout, RX or event dispatch failed.
+    pub fn transact(
+        &mut self,
+        command: Command,
+        reply: Reply,
+        payload: &[u8],
+    ) -> Result<Response<'_>, Error<L::Error>> {
+        if command == Command::FirmwareScatter || reply == Reply::None {
+            return Err(Error::InvalidCommand);
+        }
+        let deadline = self.deadline()?;
+        let ticket = self.publish(command, reply, payload)?;
+        let len = match self.wait(ticket, deadline) {
+            Ok(len) => len,
+            Err(error) => {
+                self.session.invalidate();
+                return Err(error);
+            }
+        };
+        command
+            .response(ticket.sequence(), &self.scratch[..len])
+            .map_err(Error::Wire)
+    }
+
+    fn wait(&mut self, ticket: Ticket, deadline: u64) -> Result<usize, Error<L::Error>> {
+        loop {
+            if self.link.now_ms() >= deadline {
+                return Err(Error::Timeout);
+            }
+            let frame = self
+                .link
+                .receive(self.scratch, deadline)
+                .map_err(Error::Receive)?
+                .ok_or(Error::Timeout)?;
+            if self.link.now_ms() >= deadline {
+                return Err(Error::Timeout);
+            }
+            if frame.epoch != self.session.epoch() {
+                continue;
+            }
+            let packet = self.scratch.get(..frame.len).ok_or(Error::FrameExtent)?;
+            match self
+                .session
+                .receive(frame.epoch, packet)
+                .map_err(Error::Session)?
+            {
+                Ingress::Event(event) => self.link.event(event).map_err(Error::Event)?,
+                Ingress::Unmatched => {}
+                Ingress::Completed {
+                    ticket: completed, ..
+                } => {
+                    if completed != ticket {
+                        return Err(Error::UnexpectedTicket);
+                    }
+                    return Ok(frame.len);
+                }
+            }
+        }
+    }
+}
+
+impl<L: Link> Transport for SessionTransport<'_, L> {
+    type Error = Error<L::Error>;
+
+    fn request(&mut self, command: Command, payload: &[u8]) -> Result<Response<'_>, Self::Error> {
+        self.transact(command, Reply::Expected, payload)
+    }
+
+    fn scatter(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.send(Command::FirmwareScatter, bytes)
+    }
+
+    fn flush_scatter(&mut self) -> Result<(), Self::Error> {
+        let deadline = match self.deadline() {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                self.session.invalidate();
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.link.flush_firmware(deadline) {
+            self.session.invalidate();
+            return Err(Error::Flush(error));
+        }
+        Ok(())
+    }
+}
