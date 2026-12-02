@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use wireless_ath12k::{
     ce_hw::Chip,
-    dp_service::{self, Error, Failure, Group, Io, Progress, Work},
+    dp_service::{self, Error, Failure, Group, Io, Pending, Progress, Work},
 };
 
 #[derive(Default)]
@@ -10,12 +10,17 @@ struct Fake {
     saturate: bool,
     tx_more: bool,
     invalid: bool,
+    deferred: bool,
+    fail_release: bool,
 }
 
 impl Io for Fake {
     type Error = ();
     fn service(&mut self, work: Work, limit: u32) -> Result<Progress, ()> {
         self.calls.push((work, limit));
+        if work == Work::RxRelease && self.fail_release {
+            return Err(());
+        }
         let packets = match work {
             Work::Tx(_) => limit,
             Work::Exception if self.invalid => limit + 1,
@@ -26,7 +31,13 @@ impl Io for Fake {
         };
         Ok(Progress {
             packets,
-            more: matches!(work, Work::Tx(_)) && self.tx_more,
+            pending: if work == Work::Exception && self.deferred {
+                Pending::Deferred
+            } else if matches!(work, Work::Tx(_)) && self.tx_more {
+                Pending::Immediate
+            } else {
+                Pending::Idle
+            },
         })
     }
 }
@@ -74,14 +85,14 @@ fn zero_budget_only_services_tx_and_positive_budget_prioritizes_status() -> Resu
         tx_more: true,
         ..Fake::default()
     };
-    let report = dp_service::poll(group, 0, &mut io).map_err(|error| format!("{error:?}"))?;
+    let report = dp_service::poll(group, 0, &mut io);
     assert_eq!(io.calls, [(Work::Tx(3), 64)]);
     assert_eq!(
-        (report.packets, report.napi_return, report.more),
-        (0, 0, true)
+        (report.packets, report.pending, report.fault),
+        (0, Pending::Immediate, None)
     );
     io.calls.clear();
-    let report = dp_service::poll(group, 8, &mut io).map_err(|error| format!("{error:?}"))?;
+    let report = dp_service::poll(group, 8, &mut io);
     assert_eq!(
         io.calls,
         [
@@ -93,8 +104,8 @@ fn zero_budget_only_services_tx_and_positive_budget_prioritizes_status() -> Resu
         ]
     );
     assert_eq!(
-        (report.packets, report.napi_return, report.more),
-        (3, 8, true)
+        (report.packets, report.pending, report.fault),
+        (3, Pending::Immediate, None)
     );
     Ok(())
 }
@@ -106,7 +117,7 @@ fn saturation_does_not_skip_status_or_refill() -> Result<(), String> {
         saturate: true,
         ..Fake::default()
     };
-    let report = dp_service::poll(group, 4, &mut io).map_err(|error| format!("{error:?}"))?;
+    let report = dp_service::poll(group, 4, &mut io);
     assert_eq!(
         io.calls,
         [
@@ -117,13 +128,39 @@ fn saturation_does_not_skip_status_or_refill() -> Result<(), String> {
         ]
     );
     assert_eq!(
-        (report.packets, report.napi_return, report.more),
-        (4, 4, true)
+        (report.packets, report.pending, report.fault),
+        (4, Pending::Immediate, None)
     );
     io.invalid = true;
     assert_eq!(
-        dp_service::poll(group, 4, &mut io),
-        Err(Failure::Policy(Error::InvalidProgress))
+        dp_service::poll(group, 4, &mut io).fault,
+        Some(Failure::Policy(Error::InvalidProgress))
+    );
+    Ok(())
+}
+
+#[test]
+fn deferred_work_and_completed_prefix_survive_later_worker_fault() -> Result<(), String> {
+    use wireless_ath12k::dp_irq::Disposition;
+    let group = group(Chip::Ipq5332, 3)?;
+    let mut io = Fake {
+        deferred: true,
+        tx_more: true,
+        ..Fake::default()
+    };
+    let report = dp_service::poll(group, 8, &mut io);
+    assert_eq!(report.packets, 3);
+    assert_eq!(report.disposition(), Disposition::Defer);
+    io.fail_release = true;
+    let report = dp_service::poll(group, 8, &mut io);
+    assert_eq!(report.packets, 2);
+    assert_eq!(report.disposition(), Disposition::Fault);
+    assert_eq!(
+        report.fault,
+        Some(Failure::Worker {
+            work: Work::RxRelease,
+            reason: ()
+        })
     );
     Ok(())
 }

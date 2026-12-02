@@ -255,3 +255,64 @@ fn closing_running_queued_deferred_and_faulted_groups_never_rearms() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn napi_completion_plan_respects_every_budget_and_kernel_handshake() {
+    use wireless_ath12k::dp_irq::PollPlan;
+    for budget in 0..=64 {
+        for packets in 0..=budget + 1 {
+            for disposition in [
+                Disposition::Rearm,
+                Disposition::Repoll,
+                Disposition::Defer,
+                Disposition::Fault,
+            ] {
+                for closed in [false, true] {
+                    let actual = if packets > budget {
+                        Disposition::Fault
+                    } else {
+                        disposition
+                    };
+                    let plan = PollPlan::new(budget, packets, disposition, closed);
+                    match plan {
+                        PollPlan::Retain { returned } => {
+                            assert_eq!(returned, budget);
+                            assert!(budget == 0 || (!closed && actual == Disposition::Repoll));
+                            for completed in [false, true] {
+                                let result = plan.finish(completed);
+                                assert_eq!(result.returned, budget);
+                                assert_eq!(result.disposition, Disposition::Repoll);
+                                assert!(!result.reschedule);
+                            }
+                        }
+                        PollPlan::Complete {
+                            returned,
+                            disposition,
+                        } => {
+                            assert!(budget > 0);
+                            assert_eq!(
+                                returned,
+                                if packets > budget {
+                                    0
+                                } else {
+                                    packets.min(budget - 1)
+                                }
+                            );
+                            assert_eq!(
+                                disposition,
+                                if closed { Disposition::Rearm } else { actual }
+                            );
+                            let failed = plan.finish(false);
+                            assert_eq!(failed.disposition, Disposition::Repoll);
+                            assert!(!failed.reschedule);
+                            let completed = plan.finish(true);
+                            assert_eq!(completed.disposition, disposition);
+                            assert!(completed.reschedule);
+                            assert_eq!(completed.returned, returned);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

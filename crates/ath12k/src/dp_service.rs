@@ -38,6 +38,11 @@ impl Group {
         Ok(Self { chip, index })
     }
 
+    #[must_use = "bind the callback to its original logical interrupt group"]
+    pub const fn index(self) -> u8 {
+        self.index
+    }
+
     /// The status ring precedes budget-consuming RX (patch 764).
     /// Monitor groups are retained as explicit work, not silently ignored.
     /// Both chips also settle originating-device refill debt after data RX.
@@ -83,11 +88,21 @@ pub enum Error {
     InvalidProgress,
 }
 
+/// Immediate work and process-context retries are distinct. A deferred
+/// exception or allocation must not monopolize softirq through repolling.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Pending {
+    #[default]
+    Idle,
+    Immediate,
+    Deferred,
+}
+
 /// Actual work, independently from the NAPI return value.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Progress {
     pub packets: u32,
-    pub more: bool,
+    pub pending: Pending,
 }
 
 pub trait Io {
@@ -104,22 +119,38 @@ pub enum Failure<E> {
     Worker { work: Work, reason: E },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Report {
+#[derive(Debug, Eq, PartialEq)]
+pub struct Report<E> {
     pub packets: u32,
-    pub more: bool,
-    pub napi_return: u32,
+    pub pending: Pending,
+    pub fault: Option<Failure<E>>,
+}
+
+impl<E> Report<E> {
+    #[must_use = "translate the actual pass into a native scheduling decision"]
+    pub const fn disposition(&self) -> crate::dp_irq::Disposition {
+        use crate::dp_irq::Disposition;
+        if self.fault.is_some() {
+            Disposition::Fault
+        } else {
+            match self.pending {
+                Pending::Idle => Disposition::Rearm,
+                Pending::Immediate => Disposition::Repoll,
+                Pending::Deferred => Disposition::Defer,
+            }
+        }
+    }
 }
 
 /// Service a logical group once, preserving independent TX work and
 /// status progress even under RX saturation. A zero-budget poll never
-/// calls RX, monitor, status or refill workers.
-///
-/// # Errors
-/// Invalid worker progress or a failed worker aborts the pass.
-pub fn poll<I: Io>(group: Group, budget: u32, io: &mut I) -> Result<Report, Failure<I::Error>> {
+/// calls RX, monitor, status or refill workers. A fault preserves the
+/// actual work completed by the preceding workers.
+#[must_use = "return actual RX work and scheduling disposition"]
+pub fn poll<I: Io>(group: Group, budget: u32, io: &mut I) -> Report<I::Error> {
     let mut remaining = budget;
-    let mut more = false;
+    let mut pending = Pending::Idle;
+    let mut fault = None;
     for work in group.work() {
         let limit = match work {
             Work::Tx(_) => {
@@ -132,32 +163,38 @@ pub fn poll<I: Io>(group: Group, budget: u32, io: &mut I) -> Result<Report, Fail
             _ if budget == 0 => continue,
             Work::ReoStatus | Work::Refill => budget,
             _ if remaining == 0 => {
-                more = true;
+                pending = pending.max(Pending::Immediate);
                 continue;
             }
             _ => remaining,
         };
-        let progress = io
-            .service(work, limit)
-            .map_err(|reason| Failure::Worker { work, reason })?;
+        let progress = match io.service(work, limit) {
+            Ok(progress) => progress,
+            Err(reason) => {
+                fault = Some(Failure::Worker { work, reason });
+                break;
+            }
+        };
         match work {
             Work::Tx(_) if progress.packets <= limit => {}
             Work::ReoStatus | Work::Refill if progress.packets == 0 => {}
             Work::Tx(_) | Work::ReoStatus | Work::Refill => {
-                return Err(Failure::Policy(Error::InvalidProgress));
+                fault = Some(Failure::Policy(Error::InvalidProgress));
+                break;
             }
             _ => {
-                remaining = remaining
-                    .checked_sub(progress.packets)
-                    .ok_or(Failure::Policy(Error::InvalidProgress))?;
+                let Some(next) = remaining.checked_sub(progress.packets) else {
+                    fault = Some(Failure::Policy(Error::InvalidProgress));
+                    break;
+                };
+                remaining = next;
             }
         }
-        more |= progress.more;
+        pending = pending.max(progress.pending);
     }
-    let packets = budget - remaining;
-    Ok(Report {
-        packets,
-        more,
-        napi_return: if more { budget } else { packets },
-    })
+    Report {
+        packets: budget - remaining,
+        pending,
+        fault,
+    }
 }

@@ -7,7 +7,9 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 
-use crate::{ce_irq::Io, dp_hw::MsiRange, dp_service::GROUPS, transport::BootIdentity};
+use crate::{
+    ce_hw::Chip, ce_irq::Io, dp_hw::MsiRange, dp_service::GROUPS, transport::BootIdentity,
+};
 
 const COUNT: usize = GROUPS as usize;
 const MAX_LINES: usize = 12;
@@ -44,6 +46,7 @@ struct Line {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Inventory {
+    chip: Chip,
     lines: [Option<Line>; MAX_LINES],
     active: u16,
 }
@@ -71,6 +74,7 @@ impl Inventory {
     /// Requires twelve distinct direct IRQs from the actual platform.
     pub fn direct(lines: Direct) -> Result<Self, Error> {
         let mut inventory = Self {
+            chip: Chip::Ipq5332,
             lines: [None; MAX_LINES],
             active: 0,
         };
@@ -104,6 +108,7 @@ impl Inventory {
             return Err(Error::AliasedLine);
         }
         let mut inventory = Self {
+            chip: Chip::Qcn6432,
             lines: [None; MAX_LINES],
             active: 0,
         };
@@ -119,6 +124,11 @@ impl Inventory {
             }
         }
         Ok(inventory)
+    }
+
+    #[must_use = "use the hardware service layout belonging to this IRQ inventory"]
+    pub const fn chip(&self) -> Chip {
+        self.chip
     }
 
     pub fn lines(&self) -> impl Iterator<Item = NonZeroU32> + '_ {
@@ -214,6 +224,87 @@ pub enum Disposition {
     Repoll,
     Defer,
     Fault,
+}
+
+/// The Linux callback must never call completion with a zero budget.
+/// Full-budget repolls leave the NAPI scheduled; a deliberate completion
+/// returns at most budget minus one, including when a deferred retry is
+/// needed after exactly exhausting RX quota.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PollPlan {
+    Retain {
+        returned: u32,
+    },
+    Complete {
+        returned: u32,
+        disposition: Disposition,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PollFinish {
+    pub returned: u32,
+    pub disposition: Disposition,
+    /// A native retrigger after successful completion needs an explicit
+    /// new NAPI schedule. A retained Linux scheduling owner does not.
+    pub reschedule: bool,
+}
+
+impl PollPlan {
+    #[must_use = "respect Linux completion and zero-budget rules"]
+    pub const fn new(
+        budget: u32,
+        packets: u32,
+        mut disposition: Disposition,
+        closed: bool,
+    ) -> Self {
+        let packets = if packets > budget {
+            disposition = Disposition::Fault;
+            0
+        } else {
+            packets
+        };
+        if budget == 0 || (!closed && matches!(disposition, Disposition::Repoll)) {
+            return Self::Retain { returned: budget };
+        }
+        let returned = if packets == budget {
+            budget - 1
+        } else {
+            packets
+        };
+        Self::Complete {
+            returned,
+            disposition: if closed {
+                Disposition::Rearm
+            } else {
+                disposition
+            },
+        }
+    }
+
+    /// Finalize with the actual kernel completion result, not a prediction.
+    #[must_use = "transfer the same native ticket using actual NAPI completion"]
+    pub const fn finish(self, completed: bool) -> PollFinish {
+        match self {
+            Self::Retain { returned } => PollFinish {
+                returned,
+                disposition: Disposition::Repoll,
+                reschedule: false,
+            },
+            Self::Complete {
+                returned,
+                disposition,
+            } => PollFinish {
+                returned,
+                disposition: if completed {
+                    disposition
+                } else {
+                    Disposition::Repoll
+                },
+                reschedule: completed,
+            },
+        }
+    }
 }
 
 #[derive(Debug)]

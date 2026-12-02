@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Grouped physical IRQ registration and private Linux NAPI callbacks.
+//!
+//! The native gate alone owns IRQ disable depth. Poll and process tickets
+//! never coexist for a lane. The callback's final gate critical section
+//! serializes successful NAPI completion, ticket transfer and shutdown.
+//! All sleeping operations occur outside that critical section.
+
+use super::irq::{IrqSave, LinuxIo, flush};
+use core::{ffi::c_void, num::NonZeroU32, ptr::NonNull};
+use kernel::{
+    bindings,
+    prelude::*,
+    sync::{Arc, lock::Lock},
+    time::Jiffies,
+    workqueue::{self, DelayedWork, WorkItem},
+};
+use wireless_ath12k::{
+    dp_irq::{
+        self, Batch, Deferred, Disposition, Gate, Inventory, Next, PollPlan, Queued, Running,
+    },
+    dp_service::{GROUPS, Group},
+    transport::BootIdentity,
+};
+
+const COUNT: usize = GROUPS as usize;
+
+unsafe extern "C" {
+    fn wireless_redox_napi_create(
+        cookie: *mut c_void,
+        poll: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+        weight: c_int,
+    ) -> *mut c_void;
+    fn wireless_redox_napi_enable(owner: *mut c_void);
+    fn wireless_redox_napi_disable(owner: *mut c_void);
+    fn wireless_redox_napi_schedule(owner: *mut c_void);
+    fn wireless_redox_napi_complete(owner: *mut c_void, done: c_int) -> bool;
+    fn wireless_redox_napi_destroy(owner: *mut c_void);
+}
+
+/// The service may run in softirq context: no sleeping, no GRO submission
+/// through this dummy NAPI, and no direct manipulation of scheduling/IRQs.
+/// Process work is exclusive to the corresponding group ticket, and must
+/// not synchronously join this registration. Fault notification may run
+/// with the IRQ gate locked; it must only enqueue asynchronous recovery,
+/// never reenter this gate or take a sleeping lock.
+pub trait Service: Send + Sync + 'static {
+    fn poll(&self, group: Group, budget: u32) -> Poll;
+    fn process(&self, group: Group) -> Process;
+    fn fault(&self, group: u8, reason: Option<dp_irq::Error>);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Poll {
+    pub packets: u32,
+    pub disposition: Disposition,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Process {
+    Ready,
+    Retry,
+    Fault,
+}
+
+#[derive(Clone, Copy)]
+struct Napi(NonNull<c_void>);
+
+// SAFETY: Napi refers to the pinned C registration, whose lifetime is
+// controlled by Irqs. Access through Shared requires the IRQ gate lock;
+// deletion follows closed admission, napi_disable and callback join.
+unsafe impl Send for Napi {}
+// SAFETY: the methods perform kernel-synchronized scheduling operations.
+// Registration enable/disable/destruction remain process-owner operations.
+unsafe impl Sync for Napi {}
+
+impl Napi {
+    fn schedule(self) {
+        // SAFETY: gate serialization guarantees a live enabled registration.
+        unsafe { wireless_redox_napi_schedule(self.0.as_ptr()) };
+    }
+
+    fn complete(self, packets: c_int) -> bool {
+        // SAFETY: called only by this registration's active NAPI callback.
+        // The private dummy NAPI never uses GRO, netpoll or busy polling.
+        unsafe { wireless_redox_napi_complete(self.0.as_ptr(), packets) }
+    }
+}
+
+struct State {
+    gate: Gate,
+    napi: [Option<Napi>; COUNT],
+    queued: Batch,
+    deferred: [Option<Deferred>; COUNT],
+    rejected: [Option<Running>; COUNT],
+    closed: bool,
+}
+
+impl State {
+    fn queue(&mut self, ticket: Queued, schedule: bool) -> Result {
+        let index = usize::from(ticket.group());
+        // Both slots are private to the unique gate ticket.
+        // The gate guarantees that this lane has no other pending ticket.
+        // Store the owner before accessing the platform registration, so
+        // a missing registration can still be cancelled on shutdown.
+        if self.queued[index].is_some() || self.deferred[index].is_some() {
+            return Err(EIO);
+        }
+        self.queued[index] = Some(ticket);
+        let napi = self.napi[index].ok_or(EINVAL)?;
+        if schedule {
+            napi.schedule();
+        }
+        Ok(())
+    }
+
+    fn schedule(&mut self, batch: Batch) -> Result {
+        let mut result = Ok(());
+        for ticket in batch.into_iter().flatten() {
+            if let Err(error) = self.queue(ticket, true) {
+                result = Err(error);
+            }
+        }
+        result
+    }
+}
+
+#[pin_data]
+struct Shared<S: Service> {
+    boot: BootIdentity,
+    #[pin]
+    state: Lock<State, IrqSave>,
+    service: S,
+}
+
+impl<S: Service> Shared<S> {
+    fn new(boot: BootIdentity, inventory: Inventory, service: S) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                boot,
+                state <- Lock::new(State {
+                    gate: Gate::new(boot, inventory),
+                    napi: [None; COUNT],
+                    queued: core::array::from_fn(|_| None),
+                    deferred: core::array::from_fn(|_| None),
+                    rejected: core::array::from_fn(|_| None),
+                    closed: false,
+                }, kernel::c_str!("wireless-redox-dp-gate"), kernel::static_lock_class!()),
+                service,
+            }),
+            GFP_KERNEL,
+        )
+    }
+}
+
+#[pin_data]
+struct Worker<S: Service> {
+    index: u8,
+    group: Group,
+    shared: Arc<Shared<S>>,
+    #[pin]
+    work: DelayedWork<Self>,
+}
+
+kernel::impl_has_delayed_work! {
+    impl{S: Service} HasDelayedWork<Worker<S>> for Worker<S> { self.work }
+}
+
+impl<S: Service> Worker<S> {
+    fn new(index: u8, group: Group, shared: Arc<Shared<S>>) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                index, group, shared,
+                work <- DelayedWork::new(
+                    kernel::c_str!("wireless-redox-dp-process"),
+                    kernel::static_lock_class!(),
+                    kernel::c_str!("wireless-redox-dp-retry"),
+                    kernel::static_lock_class!(),
+                ),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    fn process_later(this: &Arc<Self>, state: &mut State, owner: Deferred, delay: Jiffies) {
+        state.deferred[usize::from(this.index)] = Some(owner);
+        let _ = workqueue::system().enqueue_delayed(this.clone(), delay);
+    }
+
+    fn poll(this: &Arc<Self>, budget: c_int) -> c_int {
+        let Ok(quota) = u32::try_from(budget) else {
+            return 0;
+        };
+        let index = usize::from(this.index);
+        let running = {
+            let mut state = this.shared.state.lock();
+            let Some(napi) = state.napi[index] else {
+                return 0;
+            };
+            let Some(ticket) = state.queued[index].take() else {
+                if quota != 0 {
+                    let _ = napi.complete(0);
+                }
+                return 0;
+            };
+            match state.gate.begin(ticket) {
+                Ok(Some(running)) => running,
+                Ok(None) => {
+                    if quota != 0 {
+                        let _ = napi.complete(0);
+                    }
+                    return 0;
+                }
+                Err(rejected) => {
+                    state.queued[index] = Some(rejected.owner);
+                    if quota != 0 {
+                        let _ = napi.complete(0);
+                    }
+                    this.shared.service.fault(this.index, Some(rejected.reason));
+                    return 0;
+                }
+            }
+        };
+
+        // No gate lock while consuming DMA, taking packet locks or
+        // delivering packets. The running ticket keeps this lane exclusive.
+        let result = this.shared.service.poll(this.group, quota);
+        let (packets, disposition) = if result.packets <= quota {
+            (result.packets, result.disposition)
+        } else {
+            (0, Disposition::Fault)
+        };
+        let mut state = this.shared.state.lock();
+        let Some(napi) = state.napi[index] else {
+            state.rejected[index] = Some(running);
+            return 0;
+        };
+        let plan = PollPlan::new(quota, packets, disposition, state.closed);
+        let completed = match plan {
+            PollPlan::Complete { returned, .. } => {
+                napi.complete(c_int::try_from(returned).unwrap_or(0))
+            }
+            PollPlan::Retain { .. } => false,
+        };
+        let finish = plan.finish(completed);
+        match state.gate.finish(running, finish.disposition, &mut LinuxIo) {
+            Ok(Next::Idle) => {}
+            Ok(Next::Poll(ticket)) => {
+                // A failed completion handshake means Linux still owns
+                // the scheduled NAPI. Only successful completion followed
+                // by a native retrigger needs an explicit new schedule.
+                if state.queue(ticket, finish.reschedule).is_err() {
+                    this.shared.service.fault(this.index, None);
+                }
+            }
+            Ok(Next::Process(ticket)) => Self::process_later(this, &mut state, ticket, 0),
+            Err(rejected) => {
+                state.rejected[index] = Some(rejected.owner);
+                this.shared.service.fault(this.index, Some(rejected.reason));
+            }
+        }
+        if disposition == Disposition::Fault {
+            this.shared.service.fault(this.index, None);
+        }
+        // No access to callback-owned data after releasing this lock.
+        // napi_disable may already have returned following completion.
+        c_int::try_from(finish.returned).unwrap_or(0)
+    }
+
+    unsafe extern "C" fn callback(cookie: *mut c_void, budget: c_int) -> c_int {
+        // SAFETY: the NAPI registration owns this stable boxed Arc until
+        // disabled, deleted, and the final critical section is joined.
+        let worker = unsafe { &*cookie.cast::<Arc<Self>>() };
+        Self::poll(worker, budget)
+    }
+}
+
+impl<S: Service> WorkItem for Worker<S> {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        let index = usize::from(this.index);
+        let ticket = {
+            let mut state = this.shared.state.lock();
+            let Some(ticket) = state.deferred[index].take() else {
+                return;
+            };
+            if state.closed {
+                if let Err(rejected) = state.gate.cancel_process(ticket) {
+                    state.deferred[index] = Some(rejected.owner);
+                }
+                return;
+            }
+            ticket
+        };
+        let result = this.shared.service.process(this.group);
+        let mut state = this.shared.state.lock();
+        if state.closed {
+            if let Err(rejected) = state.gate.cancel_process(ticket) {
+                state.deferred[index] = Some(rejected.owner);
+            }
+            return;
+        }
+        match result {
+            Process::Ready => match state.gate.resume(ticket) {
+                Ok(Some(ticket)) => {
+                    let _ = state.queue(ticket, true);
+                }
+                Ok(None) => {}
+                Err(rejected) => {
+                    state.deferred[index] = Some(rejected.owner);
+                    this.shared.service.fault(this.index, Some(rejected.reason));
+                }
+            },
+            Process::Retry => Self::process_later(&this, &mut state, ticket, 1),
+            Process::Fault => {
+                // Preserve the deferred ticket and the disabled vector
+                // until recovery closes this boot's gate.
+                state.deferred[index] = Some(ticket);
+                this.shared.service.fault(this.index, None);
+            }
+        }
+    }
+}
+
+struct Registration<S: Service> {
+    napi: Napi,
+    worker: KBox<Arc<Worker<S>>>,
+    enabled: bool,
+}
+
+impl<S: Service> Registration<S> {
+    fn new(worker: Arc<Worker<S>>, weight: c_int) -> Result<Self> {
+        let worker = KBox::new(worker, GFP_KERNEL)?;
+        let cookie = core::ptr::from_ref(&*worker).cast_mut().cast();
+        // SAFETY: the boxed cookie is stable and owned until NAPI deletion.
+        // Creation is in process context and leaves NAPI disabled.
+        let raw = unsafe { wireless_redox_napi_create(cookie, Worker::<S>::callback, weight) };
+        let napi = Napi(NonNull::new(raw).ok_or(ENOMEM)?);
+        Ok(Self {
+            napi,
+            worker,
+            enabled: false,
+        })
+    }
+
+    fn enable(&mut self) {
+        if !self.enabled {
+            // SAFETY: process context, no concurrent lifecycle transition.
+            unsafe { wireless_redox_napi_enable(self.napi.0.as_ptr()) };
+            self.enabled = true;
+        }
+    }
+
+    fn join(&mut self) {
+        if self.enabled {
+            // SAFETY: the gate is closed before this synchronous disable.
+            unsafe { wireless_redox_napi_disable(self.napi.0.as_ptr()) };
+            self.enabled = false;
+        }
+        flush(&self.worker.work);
+    }
+}
+
+impl<S: Service> Drop for Registration<S> {
+    fn drop(&mut self) {
+        self.join();
+        // SAFETY: disabled, joined, and no future schedule can occur.
+        unsafe { wireless_redox_napi_destroy(self.napi.0.as_ptr()) };
+    }
+}
+
+struct Line<S: Service> {
+    irq: NonZeroU32,
+    shared: KBox<Arc<Shared<S>>>,
+}
+
+impl<S: Service> Line<S> {
+    fn cookie(shared: &Arc<Shared<S>>) -> *mut c_void {
+        core::ptr::from_ref(shared).cast_mut().cast()
+    }
+
+    fn new(irq: NonZeroU32, shared: Arc<Shared<S>>) -> Result<Self> {
+        let shared = KBox::new(shared, GFP_KERNEL)?;
+        // SAFETY: caller supplies exclusive allocated GIC lines, each
+        // registered exactly once. Stable cookie survives free_irq.
+        kernel::error::to_result(unsafe {
+            bindings::request_threaded_irq(
+                irq.get(),
+                Some(Self::handler),
+                None,
+                c_ulong::from(bindings::IRQF_NO_AUTOEN),
+                kernel::c_str!("wireless-redox-dp").as_char_ptr(),
+                Self::cookie(&shared),
+            )
+        })?;
+        Ok(Self { irq, shared })
+    }
+
+    unsafe extern "C" fn handler(irq: c_int, cookie: *mut c_void) -> bindings::irqreturn_t {
+        // SAFETY: this exact registration's stable cookie.
+        let shared = unsafe { &*cookie.cast::<Arc<Shared<S>>>() };
+        let Some(irq) = u32::try_from(irq).ok().and_then(NonZeroU32::new) else {
+            return bindings::irqreturn::IRQ_NONE;
+        };
+        let mut state = shared.state.lock();
+        let result = state.gate.interrupt(shared.boot, irq, &mut LinuxIo);
+        match result {
+            Ok(batch) => {
+                let _ = state.schedule(batch);
+                bindings::irqreturn::IRQ_HANDLED
+            }
+            Err(_) => bindings::irqreturn::IRQ_NONE,
+        }
+    }
+}
+
+impl<S: Service> Drop for Line<S> {
+    fn drop(&mut self) {
+        // SAFETY: exact line and cookie; the kernel joins the hard handler.
+        unsafe { bindings::free_irq(self.irq.get(), Self::cookie(&self.shared)) };
+    }
+}
+
+pub struct Irqs<S: Service> {
+    shared: Arc<Shared<S>>,
+    lines: KVVec<Line<S>>,
+    groups: [Option<Registration<S>>; COUNT],
+    started: bool,
+}
+
+impl<S: Service> Irqs<S> {
+    /// # Safety
+    /// The caller retains the original exclusive DP IRQ domain allocation,
+    /// separate from CE IRQs, for this boot. The GIC supports atomic masking.
+    /// Registration and lifecycle calls run in process context. Service
+    /// obeys its non-sleeping callback contract and does not use dummy GRO.
+    pub unsafe fn register(boot: BootIdentity, inventory: Inventory, service: S) -> Result<Self> {
+        let shared = Shared::new(boot, inventory, service)?;
+        let mut groups = core::array::from_fn(|_| None);
+        for (index, slot) in (0u8..GROUPS).zip(&mut groups) {
+            if !inventory.active(index) {
+                continue;
+            }
+            let group = Group::new(inventory.chip(), index).map_err(|_| EINVAL)?;
+            let worker = Worker::new(index, group, shared.clone())?;
+            *slot = Some(Registration::new(worker, 64)?);
+        }
+        {
+            let mut state = shared.state.lock();
+            for (slot, registration) in state.napi.iter_mut().zip(&groups) {
+                *slot = registration.as_ref().map(|registration| registration.napi);
+            }
+        }
+        let mut lines = KVVec::with_capacity(inventory.lines().count(), GFP_KERNEL)?;
+        for irq in inventory.lines() {
+            lines.push(Line::new(irq, shared.clone())?, GFP_KERNEL)?;
+        }
+        Ok(Self {
+            shared,
+            lines,
+            groups,
+            started: false,
+        })
+    }
+
+    pub fn start(&mut self) -> Result {
+        if self.started || self.shared.state.lock().closed {
+            return Err(EINVAL);
+        }
+        for group in self.groups.iter_mut().flatten() {
+            group.enable();
+        }
+        self.shared
+            .state
+            .lock()
+            .gate
+            .start(&mut LinuxIo)
+            .map_err(|_| EINVAL)?;
+        self.started = true;
+        Ok(())
+    }
+
+    pub fn request(&self, group: u8) -> Result {
+        let mut state = self.shared.state.lock();
+        let batch = state
+            .gate
+            .request(self.shared.boot, group, &mut LinuxIo)
+            .map_err(|_| EINVAL)?;
+        state.schedule(batch)
+    }
+
+    pub fn close(&self) {
+        let mut state = self.shared.state.lock();
+        state.closed = true;
+        state.gate.close(&mut LinuxIo);
+    }
+
+    pub fn join(&mut self) -> Result {
+        if !self.shared.state.lock().closed {
+            return Err(EINVAL);
+        }
+        for line in self.lines.iter() {
+            // SAFETY: closed gate, still-registered IRQ.
+            unsafe { bindings::synchronize_irq(line.irq.get()) };
+        }
+        for group in self.groups.iter_mut().flatten() {
+            group.join();
+        }
+        // napi_disable waits for NAPI ownership, not necessarily the
+        // callback return. The final gate critical section and deletion's
+        // synchronize_net join all remaining accesses before freeing.
+        let mut state = self.shared.state.lock();
+        for index in 0..COUNT {
+            if let Some(ticket) = state.queued[index].take() {
+                if let Err(rejected) = state.gate.cancel_poll(ticket) {
+                    state.queued[index] = Some(rejected.owner);
+                }
+            }
+            if let Some(ticket) = state.deferred[index].take() {
+                if let Err(rejected) = state.gate.cancel_process(ticket) {
+                    state.deferred[index] = Some(rejected.owner);
+                }
+            }
+        }
+        if !state.gate.drained() || state.rejected.iter().any(Option::is_some) {
+            return Err(EBUSY);
+        }
+        state.napi.fill(None);
+        Ok(())
+    }
+}
+
+impl<S: Service> Drop for Irqs<S> {
+    fn drop(&mut self) {
+        self.close();
+        let _ = self.join();
+    }
+}
