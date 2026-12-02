@@ -307,3 +307,98 @@ fn owns_metadata_and_releases_backend_only_after_fenced_drain() -> Result<(), St
     assert_eq!(drops.get(), 1);
     Ok(())
 }
+
+#[test]
+fn rx_refill_batches_prefix_on_allocation_pressure_and_tracks_actual_debt() -> Result<(), String> {
+    use wireless_mt7925::rx::{self, Refill};
+
+    let kind = RingKind::RxMcu;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, 0)?;
+    let buffer = check(Buffer::new(0x4000, 2048))?;
+    let mut count = 0;
+    let result = check(rx::refill(&mut ring, 32, || {
+        count += 1;
+        if count == 5 {
+            Err("allocation")
+        } else {
+            Ok((buffer, count))
+        }
+    }))?;
+    assert_eq!(
+        result,
+        Refill {
+            posted: 4,
+            debt: kind.capacity() - 4,
+            shortage: Some("allocation"),
+        }
+    );
+    assert_eq!(ring.queued(), 4);
+    assert_eq!(ring.published(), 4);
+    {
+        let events = &backend.0.borrow().events;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Producer(_)))
+                .count(),
+            1
+        );
+        assert_eq!(events.last(), Some(&Event::Producer(4)));
+    }
+    let rest = check(rx::refill(&mut ring, kind.capacity(), || {
+        Ok::<_, ()>((buffer, 5))
+    }))?;
+    assert_eq!(rest.posted, kind.capacity() - 4);
+    assert_eq!(rest.debt, 0);
+    assert_eq!(ring.published(), kind.capacity());
+    let mut calls = 0;
+    let full = check(rx::refill(&mut ring, 32, || {
+        calls += 1;
+        Ok::<_, ()>((buffer, 6))
+    }))?;
+    assert_eq!(calls, 0);
+    assert_eq!(full.posted, 0);
+    assert_eq!(full.debt, 0);
+    let events = &backend.0.borrow().events;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::Producer(_)))
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn rx_refill_ambiguous_publication_retains_every_owner_until_fenced() -> Result<(), String> {
+    use wireless_mt7925::rx::{self, RefillError};
+
+    let kind = RingKind::RxMcu;
+    let mut storage = slots(kind);
+    let (mut ring, backend) = setup(kind, &mut storage, 0)?;
+    let buffer = check(Buffer::new(0x4000, 2048))?;
+    backend.0.borrow_mut().failure = Some(Event::Producer(3));
+    let mut count = 0;
+    let result = rx::refill(&mut ring, 3, || {
+        count += 1;
+        Ok::<_, ()>((buffer, count))
+    });
+    assert_eq!(
+        result,
+        Err(RefillError::Ring(Error::Io(Event::Producer(3))))
+    );
+    assert_eq!(ring.queued(), 3);
+    assert!(ring.is_faulted());
+    assert_eq!(
+        rx::refill(&mut ring, 4, || Ok::<_, ()>((buffer, 0))),
+        Err(RefillError::Staged)
+    );
+    ring.begin_drain_after_fence();
+    for owner in 1..=3 {
+        assert_eq!(check(ring.drain_next())?, Some(owner));
+    }
+    assert_eq!(check(ring.drain_next())?, None);
+    Ok(())
+}

@@ -5,7 +5,10 @@
 //! keeps the exclusive BAR and bound device alive, and serializes reset,
 //! remap and ring ownership. No hardware is touched by the Kbuild probe.
 
-use core::{mem::ManuallyDrop, num::NonZeroU16};
+use core::{
+    mem::ManuallyDrop,
+    num::{NonZeroU16, NonZeroUsize},
+};
 use kernel::{
     device::{Bound, Device},
     dma::CoherentAllocation,
@@ -19,7 +22,7 @@ use wireless_mt7925::{
     dma_link::{self, Owners},
     mmio,
     pci::{RingKind, RingMemory},
-    ring,
+    ring, rx,
     session::{Epoch, Event},
     transport::Received,
 };
@@ -360,15 +363,14 @@ impl streaming::Rx {
         Ok(dma_link::Mapping { buffer, owner })
     }
 
-    /// Complete the exact original mapping before exposing RX bytes.
+    /// Complete the original mapping before exposing RX bytes. The assembler
+    /// consumes drop and terminal metadata even when hardware rejects a segment.
     pub(crate) fn complete_mt7925(
         self,
         buffer: wireless_mt7925::descriptor::Buffer,
         completion: wireless_mt7925::descriptor::RxCompletion,
-    ) -> core::result::Result<Option<streaming::CpuPacket>, streaming::SyncFailure<Self>> {
-        let packet =
-            self.complete_raw(u64::from(buffer.address()), buffer.length(), completion.len)?;
-        Ok(if completion.drop { None } else { Some(packet) })
+    ) -> core::result::Result<streaming::CpuPacket, streaming::SyncFailure<Self>> {
+        self.complete_raw(u64::from(buffer.address()), buffer.length(), completion.len)
     }
 }
 
@@ -399,6 +401,198 @@ impl boot::Time for LinuxTime {
             let chunk = milliseconds.min(2_000_000);
             fsleep(Delta::from_millis(chunk as i64));
             milliseconds -= chunk;
+        }
+    }
+}
+
+/// Preallocated CPU-only receive-chain storage. No allocation during assembly.
+pub(crate) struct FragmentSlots(KVVec<Option<rx::Fragment<streaming::CpuPacket>>>);
+
+impl FragmentSlots {
+    pub(crate) fn allocate(count: NonZeroUsize) -> Result<Self> {
+        let mut slots = KVVec::with_capacity(count.get(), GFP_KERNEL)?;
+        for _ in 0..count.get() {
+            slots.push(None, GFP_KERNEL)?;
+        }
+        Ok(Self(slots))
+    }
+}
+
+impl rx::Storage for FragmentSlots {
+    type Owner = streaming::CpuPacket;
+
+    fn slots(&self) -> &[Option<rx::Fragment<Self::Owner>>] {
+        self.0.as_slice()
+    }
+
+    fn slots_mut(&mut self) -> &mut [Option<rx::Fragment<Self::Owner>>] {
+        self.0.as_mut_slice()
+    }
+}
+
+/// Receives the complete CPU-owned frame in fragment order. The sink may
+/// take the original skb owners, or copy a complete MCU response into its
+/// queue. Packet parsing and queue routing are independent of DMA mapping.
+pub(crate) trait ReceiveSink {
+    fn frame(
+        &mut self,
+        kind: RingKind,
+        packet: rx::PacketKind,
+        frame: &mut rx::Frame<'_, streaming::CpuPacket>,
+    ) -> Result;
+}
+
+#[derive(Debug)]
+pub(crate) enum ReceiveError {
+    Faulted,
+    Ring(ring::Error<Error>),
+    Mapping(Error),
+    Sink(Error),
+    Refill(rx::RefillError<Error>),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PollReport {
+    pub(crate) descriptors: usize,
+    pub(crate) frames: usize,
+    pub(crate) discarded: usize,
+    /// False when the descriptor budget was consumed; schedule another poll.
+    pub(crate) idle: bool,
+}
+
+/// Exclusive logical RX poll owner. The surrounding worker serializes all
+/// operations. A mapping-identity mismatch is quarantined until the actual
+/// device fence, rather than silently dropping the disputed streaming owner.
+pub(crate) struct ReceiveQueue {
+    ring: ReceiveRing,
+    assembly: rx::Assembler<FragmentSlots>,
+    quarantine: Option<ManuallyDrop<streaming::Rx>>,
+    faulted: bool,
+}
+
+impl ReceiveQueue {
+    pub(crate) fn new(
+        ring: ReceiveRing,
+        assembly: rx::Assembler<FragmentSlots>,
+    ) -> core::result::Result<Self, (ReceiveRing, rx::Assembler<FragmentSlots>)> {
+        if ring.kind().is_tx() {
+            return Err((ring, assembly));
+        }
+        Ok(Self {
+            ring,
+            assembly,
+            quarantine: None,
+            faulted: false,
+        })
+    }
+
+    pub(crate) fn refill(
+        &mut self,
+        device: &DeviceRef,
+        extent: NonZeroU16,
+        budget: usize,
+    ) -> core::result::Result<rx::Refill<Error>, ReceiveError> {
+        if self.faulted {
+            return Err(ReceiveError::Faulted);
+        }
+        let result = rx::refill(&mut self.ring, budget, || {
+            let mapping = rx_buffer(device.clone(), extent)?;
+            Ok((mapping.buffer, mapping.owner))
+        });
+        if result.is_err() {
+            self.faulted = true;
+        }
+        result.map_err(ReceiveError::Refill)
+    }
+
+    /// Bound work by descriptors, including drops and continuations. A
+    /// malformed chain cannot monopolize a worker by avoiding frame counts.
+    pub(crate) fn poll(
+        &mut self,
+        budget: usize,
+        sink: &mut impl ReceiveSink,
+    ) -> core::result::Result<PollReport, ReceiveError> {
+        if self.faulted {
+            return Err(ReceiveError::Faulted);
+        }
+        let result = self.poll_inner(budget, sink);
+        if result.is_err() {
+            self.faulted = true;
+        }
+        result
+    }
+
+    fn poll_inner(
+        &mut self,
+        budget: usize,
+        sink: &mut impl ReceiveSink,
+    ) -> core::result::Result<PollReport, ReceiveError> {
+        let mut report = PollReport::default();
+        for _ in 0..budget {
+            let Some(received) = self.ring.poll_rx().map_err(ReceiveError::Ring)? else {
+                report.idle = true;
+                break;
+            };
+            report.descriptors += 1;
+            let completion = received.completion;
+            let owner = match received.owner.complete_mt7925(received.buffer, completion) {
+                Ok(owner) => owner,
+                Err(failure) => {
+                    self.quarantine = Some(ManuallyDrop::new(failure.owner));
+                    return Err(ReceiveError::Mapping(failure.reason));
+                }
+            };
+            match self.assembly.push(rx::Fragment { owner, completion }) {
+                Ok(rx::Progress::Pending) => {}
+                Ok(rx::Progress::Discarded) => report.discarded += 1,
+                Ok(rx::Progress::Complete) => {
+                    let Some(mut frame) = self.assembly.take_ready() else {
+                        return Err(ReceiveError::Faulted);
+                    };
+                    if let Some(packet) =
+                        rx::classify_fragments(frame.fragments().map(|f| f.owner.bytes()))
+                    {
+                        sink.frame(self.ring.kind(), packet, &mut frame)
+                            .map_err(ReceiveError::Sink)?;
+                        report.frames += 1;
+                    } else {
+                        report.discarded += 1;
+                    }
+                }
+                Err(_) => return Err(ReceiveError::Faulted),
+            }
+        }
+        Ok(report)
+    }
+
+    /// The caller has synchronized workers and fenced this exact device epoch.
+    /// Returning the backend separately keeps coherent allocation retirement
+    /// subject to HardwareRing::release and the matching external fence.
+    pub(crate) fn drain_after_fence(
+        mut self,
+        fence: &Fence,
+    ) -> core::result::Result<HardwareRing, Self> {
+        if fence.epoch != self.ring.backend().epoch {
+            return Err(self);
+        }
+        self.ring.begin_drain_after_fence();
+        loop {
+            match self.ring.drain_next() {
+                Ok(Some(owner)) => drop(owner),
+                Ok(None) => break,
+                Err(_) => return Err(self),
+            }
+        }
+        self.assembly.reset_after_fence();
+        if let Some(owner) = self.quarantine.take() {
+            drop(ManuallyDrop::into_inner(owner));
+        }
+        match self.ring.into_parts_after_drain() {
+            Ok((backend, _)) => Ok(backend),
+            Err(ring) => {
+                self.ring = ring;
+                Err(self)
+            }
         }
     }
 }

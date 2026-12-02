@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Bounded ownership of complete WFDMA receive chains.
+//!
+//! Only CPU-synchronized fragments enter this assembler. A corrupt fragment
+//! discards the entire chain through its terminal descriptor, including
+//! across poll boundaries. Packet storage stays owned by the platform and
+//! is not copied by the assembler.
+
+use core::num::NonZeroUsize;
+
+use crate::{
+    descriptor::{Buffer, RxCompletion},
+    ring::{self, Ring},
+};
+
+/// One CPU-owned receive fragment and its validated descriptor metadata.
+#[derive(Debug)]
+pub struct Fragment<T> {
+    /// Platform packet owner; its bytes are CPU-accessible.
+    pub owner: T,
+    /// Length, terminal indication, drop indication and descriptor metadata.
+    pub completion: RxCompletion,
+}
+
+/// Result of admitting one synchronized descriptor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Progress {
+    /// The frame is incomplete, possibly being discarded.
+    Pending,
+    /// A complete frame can now be taken.
+    Complete,
+    /// The terminal descriptor of an invalid chain has been consumed.
+    Discarded,
+}
+
+/// Failure to construct an empty assembler.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InitError {
+    /// Storage has no fragment slots or already contains an owner.
+    Storage,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Collecting,
+    Discarding,
+    Ready,
+    Leased,
+}
+
+/// Exclusive storage for receive fragments, stable while borrowed.
+pub trait Storage {
+    /// CPU-only packet owner type.
+    type Owner;
+
+    /// Inspect the fixed sequence of fragment slots.
+    fn slots(&self) -> &[Option<Fragment<Self::Owner>>];
+
+    /// Mutate the same fixed sequence of fragment slots.
+    fn slots_mut(&mut self) -> &mut [Option<Fragment<Self::Owner>>];
+}
+
+impl<T> Storage for &mut [Option<Fragment<T>>] {
+    type Owner = T;
+
+    fn slots(&self) -> &[Option<Fragment<T>>] {
+        self
+    }
+
+    fn slots_mut(&mut self) -> &mut [Option<Fragment<T>>] {
+        self
+    }
+}
+
+impl<T, const N: usize> Storage for [Option<Fragment<T>>; N] {
+    type Owner = T;
+
+    fn slots(&self) -> &[Option<Fragment<T>>] {
+        self
+    }
+
+    fn slots_mut(&mut self) -> &mut [Option<Fragment<T>>] {
+        self
+    }
+}
+
+/// A complete received frame with its original, independently owned fragments.
+///
+/// Dropping the frame releases any remaining CPU-only owners. Consumers may
+/// take them individually for zero-copy packet delivery or inspect them in
+/// order for a contiguous MCU response copy.
+#[derive(Debug)]
+pub struct Frame<'a, T> {
+    slots: &'a mut [Option<Fragment<T>>],
+    state: &'a mut State,
+    count: &'a mut usize,
+    length: &'a mut usize,
+    first_info: u32,
+    last_info: u32,
+}
+
+impl<T> Frame<'_, T> {
+    /// Total received length, excluding any allocator padding.
+    #[must_use = "bound downstream parsing to the validated received extent"]
+    pub const fn length(&self) -> usize {
+        *self.length
+    }
+
+    /// Raw information word from the first DMA descriptor.
+    #[must_use = "retain the original packet head metadata"]
+    pub const fn first_info(&self) -> u32 {
+        self.first_info
+    }
+
+    /// Raw information word from the terminal DMA descriptor.
+    #[must_use = "retain terminal descriptor metadata"]
+    pub const fn last_info(&self) -> u32 {
+        self.last_info
+    }
+
+    /// Borrow each still-owned fragment in wire order.
+    pub fn fragments(&self) -> impl Iterator<Item = &Fragment<T>> {
+        self.slots.iter().filter_map(Option::as_ref)
+    }
+
+    /// Take each still-owned fragment in wire order.
+    pub fn take_fragments(&mut self) -> impl Iterator<Item = Fragment<T>> + '_ {
+        self.slots.iter_mut().filter_map(Option::take)
+    }
+}
+
+impl<T> Drop for Frame<'_, T> {
+    fn drop(&mut self) {
+        for slot in &mut *self.slots {
+            *slot = None;
+        }
+        *self.count = 0;
+        *self.length = 0;
+        *self.state = State::Collecting;
+    }
+}
+
+/// Receive chain assembler with caller-owned fixed-capacity metadata storage.
+#[derive(Debug)]
+pub struct Assembler<S> {
+    storage: S,
+    limit: NonZeroUsize,
+    count: usize,
+    length: usize,
+    first_info: u32,
+    last_info: u32,
+    state: State,
+}
+
+impl<S: Storage> Assembler<S> {
+    /// Create an empty assembler with explicit frame-length and fragment limits.
+    ///
+    /// # Errors
+    /// The storage is empty or contains an existing fragment owner. On
+    /// failure the original storage is returned.
+    pub fn new(storage: S, limit: NonZeroUsize) -> Result<Self, (InitError, S)> {
+        if storage.slots().is_empty() || storage.slots().iter().any(Option::is_some) {
+            return Err((InitError::Storage, storage));
+        }
+        Ok(Self {
+            storage,
+            limit,
+            count: 0,
+            length: 0,
+            first_info: 0,
+            last_info: 0,
+            state: State::Collecting,
+        })
+    }
+
+    fn clear(&mut self) {
+        for slot in &mut self.storage.slots_mut()[..self.count] {
+            *slot = None;
+        }
+        self.count = 0;
+        self.length = 0;
+    }
+
+    /// Admit a synchronized descriptor, preserving partial frames over polls.
+    ///
+    /// A hardware drop, empty segment, total length overflow or exhausted
+    /// fragment storage invalidates the entire chain. Its tail is discarded
+    /// until a terminal descriptor establishes the next frame boundary.
+    ///
+    /// # Errors
+    /// A completed frame has not yet been taken; the new fragment is returned
+    /// without changing the existing frame.
+    pub fn push(&mut self, fragment: Fragment<S::Owner>) -> Result<Progress, Fragment<S::Owner>> {
+        if matches!(self.state, State::Ready | State::Leased) {
+            return Err(fragment);
+        }
+        let completion = fragment.completion;
+        let length = self.length.checked_add(usize::from(completion.len));
+        if self.state == State::Discarding
+            || completion.drop
+            || completion.len == 0
+            || length.is_none_or(|length| length > self.limit.get())
+            || self.count == self.storage.slots().len()
+        {
+            self.clear();
+            self.state = if completion.last {
+                State::Collecting
+            } else {
+                State::Discarding
+            };
+            return Ok(if completion.last {
+                Progress::Discarded
+            } else {
+                Progress::Pending
+            });
+        }
+        if self.count == 0 {
+            self.first_info = completion.info;
+        }
+        self.last_info = completion.info;
+        self.storage.slots_mut()[self.count] = Some(fragment);
+        self.count += 1;
+        self.length += usize::from(completion.len);
+        if completion.last {
+            self.state = State::Ready;
+            Ok(Progress::Complete)
+        } else {
+            Ok(Progress::Pending)
+        }
+    }
+
+    /// Borrow a complete frame and transfer its CPU-only fragment owners.
+    ///
+    /// The mutable borrow prevents reuse of the storage until the frame is
+    /// dropped, which releases any unclaimed fragments.
+    pub fn take_ready(&mut self) -> Option<Frame<'_, S::Owner>> {
+        if self.state != State::Ready {
+            return None;
+        }
+        self.state = State::Leased;
+        Some(Frame {
+            slots: &mut self.storage.slots_mut()[..self.count],
+            state: &mut self.state,
+            count: &mut self.count,
+            length: &mut self.length,
+            first_info: self.first_info,
+            last_info: self.last_info,
+        })
+    }
+
+    /// Discard CPU-owned partial or ready frames after an external epoch fence.
+    pub fn reset_after_fence(&mut self) {
+        self.clear();
+        self.state = State::Collecting;
+    }
+}
+
+/// Normalized Connac3 receive packet type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PacketKind {
+    /// Data/management frame for MAC receive processing.
+    Normal,
+    /// Normal MAC frame originating from the MCU path.
+    NormalMcu,
+    /// MCU command response or unsolicited event.
+    McuEvent,
+    /// TX token-free notification, independent of WFDMA completion.
+    TxFree,
+    /// TX status records.
+    TxStatus,
+    /// Unhandled raw five-bit hardware packet type.
+    Other(u8),
+}
+
+/// Classify the first receive descriptor word, preserving the Connac3
+/// software-frame override and the event-to-normal-MCU flag conversion.
+///
+/// This only classifies the packet; the appropriate protocol parser must
+/// validate the rest of the complete frame before dispatch.
+#[must_use = "route each RX frame to its correct native consumer"]
+pub const fn classify(word: u32) -> PacketKind {
+    let kind = word.to_le_bytes()[3] >> 3;
+    let flags = (word >> 16) & 0xf;
+    if kind == 2 || (word >> 16) & 0x380f == 0x3801 {
+        PacketKind::Normal
+    } else {
+        match kind {
+            0 => PacketKind::TxStatus,
+            6 => PacketKind::TxFree,
+            7 if flags == 1 => PacketKind::NormalMcu,
+            7 => PacketKind::McuEvent,
+            8 => PacketKind::NormalMcu,
+            _ => PacketKind::Other(kind),
+        }
+    }
+}
+
+/// Read the first word from a sequence of synchronized fragments, even when
+/// the word straddles the first two or more buffers.
+///
+/// Returns no classification if the entire prefix does not fit.
+#[must_use = "reject incomplete packet type headers"]
+pub fn classify_fragments<'a>(mut fragments: impl Iterator<Item = &'a [u8]>) -> Option<PacketKind> {
+    let mut prefix = [0; 4];
+    let mut tail: &mut [u8] = &mut prefix;
+    while !tail.is_empty() {
+        let bytes = fragments.next()?;
+        let count = bytes.len().min(tail.len());
+        let (target, rest) = tail.split_at_mut(count);
+        target.copy_from_slice(&bytes[..count]);
+        tail = rest;
+    }
+    Some(classify(u32::from_le_bytes(prefix)))
+}
+
+/// Result of a bounded refill pass, including the actual remaining deficit.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Refill<E> {
+    /// Newly published receive descriptors.
+    pub posted: usize,
+    /// Unoccupied receive slots below the hardware ring capacity.
+    pub debt: usize,
+    /// The allocation/mapping failure that stopped this pass, if any.
+    pub shortage: Option<E>,
+}
+
+/// Refill failure that requires the caller to handle ring ownership.
+#[derive(Debug, Eq, PartialEq)]
+pub enum RefillError<E> {
+    /// Receive refill must not be used on a TX ring.
+    WrongDirection,
+    /// Earlier unpublished owners require explicit resolution first.
+    Staged,
+    /// Ring access or publication failed. Any still-staged mappings remain
+    /// owned by the ring and must be resolved or drained after a fence.
+    Ring(ring::Error<E>),
+}
+
+/// Replenish a receive ring with one producer update for the entire batch.
+///
+/// Allocation pressure publishes the successfully staged prefix and returns
+/// the real remaining deficit. A ring failure is not an allocation shortage:
+/// the caller must close admission and recover any retained owners. Mappings
+/// returned by a failed stage were never published and may be dropped.
+///
+/// # Errors
+/// Wrong ring direction, preexisting staged entries, or ring access failure.
+pub fn refill<B: ring::Io, S: ring::Storage, E>(
+    ring: &mut Ring<B, S>,
+    budget: usize,
+    mut allocate: impl FnMut() -> Result<(Buffer, S::Owner), E>,
+) -> Result<Refill<E>, RefillError<B::Error>> {
+    if ring.kind().is_tx() {
+        return Err(RefillError::WrongDirection);
+    }
+    if ring.queued() != ring.published() {
+        return Err(RefillError::Staged);
+    }
+    let available = ring.available().map_err(RefillError::Ring)?;
+    let mut shortage = None;
+    for _ in 0..available.min(budget) {
+        let (buffer, owner) = match allocate() {
+            Ok(mapped) => mapped,
+            Err(error) => {
+                shortage = Some(error);
+                break;
+            }
+        };
+        if let Err(failure) = ring.stage_rx(buffer, owner) {
+            drop(failure.owner);
+            return Err(RefillError::Ring(failure.error));
+        }
+    }
+    let posted = ring.publish().map_err(RefillError::Ring)?;
+    Ok(Refill {
+        posted,
+        debt: available - posted,
+        shortage,
+    })
+}
