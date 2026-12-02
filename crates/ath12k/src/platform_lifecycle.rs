@@ -539,6 +539,7 @@ pub enum OwnedError<E> {
     Backend(E),
 }
 
+#[derive(Debug)]
 struct BoundOps<D, G> {
     devices: [Option<D>; MAX_DEVICES],
     shared: G,
@@ -603,6 +604,7 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> Ops for BoundOps<D, G> {
 ///
 /// The group cannot dispatch a barrier to a different backend on retry.
 /// All constructors preflight the inventory before transferring any owner.
+#[derive(Debug)]
 pub struct OwnedRecovery<D, G> {
     recovery: Recovery,
     ops: BoundOps<D, G>,

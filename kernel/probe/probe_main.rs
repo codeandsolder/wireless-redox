@@ -92,6 +92,9 @@ mod napi;
 )]
 #[path = "../adapter/recovery.rs"]
 mod recovery;
+#[allow(dead_code, reason = "compile-only UserPD reference qualification")]
+#[path = "../adapter/remoteproc.rs"]
+mod remoteproc;
 #[allow(dead_code, reason = "compile-only skb RX ownership qualification")]
 #[path = "../adapter/rx_skb.rs"]
 mod rx_skb;
