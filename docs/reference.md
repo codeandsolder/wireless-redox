@@ -704,3 +704,15 @@ The inputs exercise radio IDs, interface types, SSIDs, stream counts, MBSSID,
 MLO partner arrays, puncturing and HE/EHT channel-center transformations.
 The Rust lifecycle tests separately cover ownership, completion correlation,
 monitor ordering, cancellation, timeout and malformed event handling.
+
+## Qualcomm peer lifetime command oracle
+
+`scripts/wmi-peer-parity.sh` extracts the original peer create/delete builders,
+command/event enumerations, and event structures from the pinned backports
+archive. It compares all 256 wire VDEV values, three peer types and both MLO
+flags (3,072 commands and 3,072 fixed completion records). The Rust decoder
+checks the address-qualified deletion and association events independently.
+The host lifecycle tests cover independent HTT unmap and WMI delete response
+ordering, publication rollback, cancellation, stale reservations and reset
+proof. Neither event embeds a host incarnation: ordered ingress and dependent
+owner drain are mandatory before firmware ID reuse.

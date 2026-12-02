@@ -72,5 +72,6 @@ pub mod wmi;
 pub mod wmi_init;
 pub mod wmi_key;
 pub mod wmi_mgmt;
+pub mod wmi_peer;
 pub mod wmi_startup;
 pub mod wmi_vdev;

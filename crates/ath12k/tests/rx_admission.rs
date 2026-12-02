@@ -77,10 +77,20 @@ fn with_registry(test: impl FnOnce(&mut Registry<'_>, Scope, Scope) -> TestResul
             pdev: 0,
             hardware_link: device,
             logical_link: device,
-            vdev: device,
+            vif: wireless_ath12k::transport::VifTarget {
+                radio: wireless_ath12k::transport::Radio {
+                    boot,
+                    firmware_pdev: 0,
+                },
+                vdev: u32::from(device),
+                incarnation: NonZeroU64::MIN,
+            },
             address,
         };
         let link = check(registry.create_link(station, spec))?;
+        let command =
+            check(registry.prepare_create(link, wireless_ath12k::wmi_peer::Kind::Default))?;
+        check(registry.publication(command.ticket()))?.commit();
         check(registry.map_link(
             device,
             boot,

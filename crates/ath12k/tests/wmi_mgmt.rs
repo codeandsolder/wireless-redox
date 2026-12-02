@@ -171,10 +171,19 @@ fn registered_management_link(
             pdev: 1,
             hardware_link: 3,
             logical_link: 0,
-            vdev: 2,
+            vif: wireless_ath12k::transport::VifTarget {
+                radio: wireless_ath12k::transport::Radio {
+                    boot: BOOT,
+                    firmware_pdev: 7,
+                },
+                vdev: 2,
+                incarnation: NonZeroU64::MIN,
+            },
             address: ADDRESS,
         },
     ))?;
+    let command = check(registry.prepare_create(link, wireless_ath12k::wmi_peer::Kind::Default))?;
+    check(registry.publication(command.ticket()))?.commit();
     check(registry.map_link(
         0,
         BOOT,
