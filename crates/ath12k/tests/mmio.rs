@@ -24,30 +24,38 @@ struct Backend {
     selector: u32,
     delay_reads: u8,
     stuck: bool,
+    fail_at: Option<usize>,
 }
 
 impl BarIo for Backend {
-    fn read32(&mut self, offset: u32) -> u32 {
+    fn read32(&mut self, offset: u32) -> Result<u32, Error> {
+        if self.fail_at == Some(self.events.len()) {
+            return Err(Error::Access);
+        }
         self.events.push(Event::Read(offset));
         if offset == mmio::SELECTOR {
             if self.stuck {
-                return 0;
+                return Ok(0);
             }
             if self.delay_reads != 0 {
                 self.delay_reads -= 1;
-                return 0;
+                return Ok(0);
             }
-            self.selector
+            Ok(self.selector)
         } else {
-            0x1234_5678
+            Ok(0x1234_5678)
         }
     }
 
-    fn write32(&mut self, offset: u32, value: u32) {
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), Error> {
+        if self.fail_at == Some(self.events.len()) {
+            return Err(Error::Access);
+        }
         self.events.push(Event::Write(offset, value));
         if offset == mmio::SELECTOR {
             self.selector = value;
         }
+        Ok(())
     }
 
     fn delay_millisecond(&mut self) {
@@ -184,5 +192,45 @@ fn fixed_window_witness_checks_static_fields_and_rejects_dynamic_routes() -> Res
         mmio::FixedWindows::verify(mmio::BAR_BYTES - 1, selector),
         Err(Error::Extent)
     ));
+    Ok(())
+}
+
+#[test]
+fn attach_uses_current_dynamic_page_and_preserves_static_windows() -> Result<(), Error> {
+    let backend = Backend {
+        selector: 0x4001_4dc2,
+        ..Backend::default()
+    };
+    let mut bar = Hybrid::attach(backend, mmio::BAR_BYTES)?;
+    bar.write_cmem(0x12_0008, 7)?;
+    bar.write_cmem(0x24, 9)?;
+    bar.write_cmem(0x1a_0000, 11)?;
+    assert_eq!(
+        bar.into_inner().events,
+        [
+            Event::Read(mmio::SELECTOR),
+            Event::Write(0xa_0008, 7),
+            Event::Write(0x24, 9),
+            Event::Write(mmio::SELECTOR, 0x4001_4dc3),
+            Event::Read(mmio::SELECTOR),
+            Event::Write(0xa_0000, 11),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_selector_access_invalidates_dynamic_owner() -> Result<(), Error> {
+    for fail_at in [1, 2] {
+        let backend = Backend {
+            selector: 0x4001_4dc0,
+            fail_at: Some(fail_at),
+            ..Backend::default()
+        };
+        let mut bar = Hybrid::attach(backend, mmio::BAR_BYTES)?;
+        assert_eq!(bar.write_cmem(0x12_0000, 7), Err(Error::Access));
+        assert_eq!(bar.write_cmem(0x12_0000, 8), Err(Error::NotConfigured));
+        assert_eq!(bar.into_inner().events.len(), fail_at);
+    }
     Ok(())
 }

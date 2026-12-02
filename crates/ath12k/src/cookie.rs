@@ -100,6 +100,22 @@ impl ConversionPage {
         })
     }
 
+    #[must_use = "identify the PPT entry that owns this conversion page"]
+    pub const fn page(self) -> u16 {
+        self.page
+    }
+
+    /// The numeric descriptor identities stored in the SPT, in entry order.
+    pub fn entries(self) -> impl Iterator<Item = u64> {
+        (0..SPT_ENTRIES)
+            .map(move |entry| self.base.get() + u64::from(entry) * u64::from(self.stride.get()))
+    }
+
+    #[must_use = "reject ambiguous converted descriptor identities"]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.base.get() < other.end && other.base.get() < self.end
+    }
+
     /// # Errors
     /// Rejects a cookie belonging to a different primary page.
     pub const fn address(self, cookie: Cookie) -> Result<u64, Error> {

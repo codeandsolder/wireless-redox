@@ -67,6 +67,11 @@ impl Cmem {
         Ok(Self { boot, base: start })
     }
 
+    #[must_use = "bind the CMEM aperture to the same hardware boot"]
+    pub const fn boot(self) -> BootIdentity {
+        self.boot
+    }
+
     #[must_use = "use the validated device aperture for PPT programming"]
     pub const fn base(self) -> u32 {
         self.base

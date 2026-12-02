@@ -21,7 +21,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     ce_hw::{self, DeviceSetup, Initialized, PIPE_COUNT},
-    dp_hw, dp_lmac,
+    cookie_hw, dp_hw, dp_lmac,
     mmio::{self, FixedWindows},
     platform_lifecycle::Quiesced,
     srng_hw::{self, DmaRegion, Register, Space},
@@ -220,6 +220,201 @@ impl Mapping {
         };
         Ok((region, usize::try_from(offset).map_err(|_| EOVERFLOW)?))
     }
+}
+
+/// Checked access to the already mapped hybrid BAR. Static CE/UMAC
+/// users may continue accessing their fixed windows; the mutable Mapping
+/// borrow excludes other dynamic-selector users during group setup.
+struct CookieBar<'a>(&'a MmioRegion);
+
+impl mmio::BarIo for CookieBar<'_> {
+    fn read32(&mut self, offset: u32) -> core::result::Result<u32, mmio::Error> {
+        self.0
+            .io()
+            .try_read32(offset as usize)
+            .map_err(|_| mmio::Error::Access)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> core::result::Result<(), mmio::Error> {
+        self.0
+            .io()
+            .try_write32(value, offset as usize)
+            .map_err(|_| mmio::Error::Access)
+    }
+
+    fn delay_millisecond(&mut self) {
+        // SAFETY: the helper performs a busy delay without dereferencing any pointer.
+        unsafe { wireless_redox_delay_ms() };
+    }
+}
+
+unsafe extern "C" {
+    fn wireless_redox_delay_ms();
+}
+
+enum CookieCmem<'a> {
+    Direct(&'a MmioRegion),
+    Hybrid(mmio::Hybrid<CookieBar<'a>>),
+}
+
+impl<'a> CookieCmem<'a> {
+    fn new(mapping: &'a mut Mapping, cmem: dp_hw::Cmem) -> Result<Self> {
+        if mapping.boot != cmem.boot() {
+            return Err(EINVAL);
+        }
+        let base = cmem.base();
+        let last = base.checked_add(dp_hw::PPT_BYTES - 4).ok_or(EOVERFLOW)?;
+        match &mut mapping.registers {
+            Registers::Direct {
+                device, extents, ..
+            } => {
+                for offset in [base, last] {
+                    extents
+                        .resolve(Register {
+                            space: Space::Device,
+                            offset,
+                        })
+                        .map_err(|_| EINVAL)?;
+                }
+                Ok(Self::Direct(device))
+            }
+            Registers::Hybrid { bar, .. } => {
+                for offset in (base..=last).step_by(4) {
+                    mmio::hybrid_cmem(offset).map_err(|_| EINVAL)?;
+                }
+                let bytes = u32::try_from(bar.raw.maxsize()).map_err(|_| EOVERFLOW)?;
+                let access = mmio::Hybrid::attach(CookieBar(bar), bytes).map_err(|_| EIO)?;
+                Ok(Self::Hybrid(access))
+            }
+        }
+    }
+
+    fn write(&mut self, address: u32, word: u32) -> Result {
+        match self {
+            Self::Direct(region) => region.io().try_write32(word, address as usize),
+            Self::Hybrid(bar) => bar.write_cmem(address, word).map_err(|_| EIO),
+        }
+    }
+}
+
+/// Borrow the armed local SPT allocations in layout order and hold the
+/// exclusive dynamic CMEM access for one member of a quiescent group.
+/// Partner DMA mappings must retain the same backing pages until the
+/// group fence; their validated addresses are supplied in the table.
+pub struct CookieDevice<'a> {
+    cmem: dp_hw::Cmem,
+    access: CookieCmem<'a>,
+    pages: &'a [Armed],
+    current_page: usize,
+}
+
+impl<'a> CookieDevice<'a> {
+    pub fn new(
+        mapping: &'a mut Mapping,
+        table: &cookie_hw::Table<'_>,
+        pages: &'a [Armed],
+    ) -> Result<Self> {
+        let device = Self {
+            cmem: table.cmem,
+            access: CookieCmem::new(mapping, table.cmem)?,
+            pages,
+            current_page: 0,
+        };
+        if !device.matches(table) {
+            return Err(EINVAL);
+        }
+        Ok(device)
+    }
+
+    fn matches(&self, table: &cookie_hw::Table<'_>) -> bool {
+        self.cmem == table.cmem
+            && self.pages.len() == table.pages.len()
+            && self
+                .pages
+                .iter()
+                .zip(table.pages)
+                .all(|(allocation, page)| {
+                    allocation.boot == self.cmem.boot() && allocation.region == page.local.region()
+                })
+    }
+
+    fn write_spt(&mut self, region: DmaRegion, entry: u16, identity: u64) -> Result {
+        if entry >= wireless_ath12k::cookie::SPT_ENTRIES {
+            return Err(EINVAL);
+        }
+        if self
+            .pages
+            .get(self.current_page)
+            .is_none_or(|page| page.region != region)
+        {
+            self.current_page = self
+                .pages
+                .iter()
+                .position(|page| page.region == region)
+                .ok_or(EINVAL)?;
+        }
+        let page = self.pages.get(self.current_page).ok_or(EINVAL)?;
+        let word = usize::from(entry) * 2;
+        let [a, b, c, d, e, f, g, h] = identity.to_le_bytes();
+        let low = u32::from_le_bytes([a, b, c, d]).to_le();
+        let high = u32::from_le_bytes([e, f, g, h]).to_le();
+        let allocation = &*page.allocation;
+        kernel::dma_write!(allocation, word, = low)?;
+        kernel::dma_write!(allocation, word + 1, = high)
+    }
+}
+
+struct CookieIo<'a, 'b>(&'a mut [CookieDevice<'b>]);
+
+impl<'a, 'b> CookieIo<'a, 'b> {
+    fn device(&mut self, boot: BootIdentity) -> Result<&mut CookieDevice<'b>> {
+        self.0
+            .iter_mut()
+            .find(|device| device.cmem.boot() == boot)
+            .ok_or(EINVAL)
+    }
+}
+
+impl cookie_hw::Io for CookieIo<'_, '_> {
+    type Error = Error;
+
+    fn write_spt(
+        &mut self,
+        boot: BootIdentity,
+        page: DmaRegion,
+        entry: u16,
+        identity: u64,
+    ) -> Result {
+        self.device(boot)?.write_spt(page, entry, identity)
+    }
+
+    fn publish_dma(&mut self, boot: BootIdentity) -> Result {
+        self.device(boot)?;
+        // SAFETY: the helper orders all preceding coherent writes.
+        unsafe { wireless_redox_dma_wmb() };
+        Ok(())
+    }
+
+    fn write_ppt(&mut self, boot: BootIdentity, address: u32, word: u32) -> Result {
+        self.device(boot)?.access.write(address, word)
+    }
+}
+
+/// Publish the already validated group inventory using its real allocations.
+/// Failure preserves all armed storage; only group fencing authorizes release.
+pub fn program_cookie_tables<'a>(
+    tables: cookie_hw::Tables<'a>,
+    devices: &mut [CookieDevice<'_>],
+) -> Result<cookie_hw::Programmed<'a>> {
+    if devices.len() != tables.tables().len()
+        || !devices
+            .iter()
+            .zip(tables.tables())
+            .all(|(device, table)| device.matches(table))
+    {
+        return Err(EINVAL);
+    }
+    tables.program(&mut CookieIo(devices))
 }
 
 struct Initializer<'a> {

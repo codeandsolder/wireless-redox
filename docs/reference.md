@@ -598,8 +598,8 @@ The register and interrupt values follow `wifi7/hal.c`, `wifi7/hal_qcn9274.c`,
 The REO ring allocations each hold 2,048 32-byte descriptors, and use slots
 1–4 of the shared RDP table. Tests compare the register trace for both chips
 and inject every initialization failure. A successful initialization witness
-is required for WMI INIT, not just an encoded command. This does not yet
-populate the PPT/SPT tables or establish operational DMA.
+is required for WMI INIT, not just an encoded command. The separate copy-cache publication below populates the PPT/SPT tables;
+these witnesses alone do not establish operational DMA.
 
 `dp_lmac` uses the exact firmware-managed RX ring configuration from
 `dp.c`, `dp_rx.c`, `wifi7/dp_rx.c` and `wifi7/hal_qcn9274.c`, including
@@ -620,3 +620,31 @@ dma_mb followed by WRITE_ONCE of the tail. The kernel probe exposes those
 narrow operations; allocation retirement requires a matching quiescence
 fence and the last worker reference. Kernel compilation and real hardware
 qualification are separate from the hosted native tests.
+
+### Group copy-cache conversion tables
+
+`cookie_hw` follows backports 7.2 `dp.c` (ath12k_dp_cc_init,
+ath12k_dp_cc_desc_init, ath12k_dp_cmem_init, ath12k_dp_partner_cc_init),
+`dp.h`, `core.c` and Wave 7 patches 702 and 720. The default profile
+allocates 256 local TX SPT pages (four pools of 64) and 24 RX pages.
+Both reduced profiles allocate 128 TX pages (four pools of 32) and 12 RX
+pages. Each SPT is exactly 4 KiB with 512 eight-byte numeric descriptor
+identities; the CMEM PPT entries hold the DMA page address shifted by 12.
+The native group planner reserves the largest local TX prefix and then
+assigns disjoint RX ranges in inventory order. Homogeneous groups match
+the original device-index formula; heterogeneous groups avoid its
+overlap risk. Each destination radio receives its own TX mappings and all
+group RX mappings, with explicit per-device DMA views of the same backing
+pages. Preflight rejects stale devices, wrong page slots, missing peer
+views, overlapping DMA regions and ambiguous numeric identity ranges.
+
+The adapter fills all SPTs, orders coherent DMA publication, and only then
+writes the PPTs. For QCN6432 the exclusive dynamic CMEM selector owner
+attaches to the existing BAR setup, preserving the fixed CE and UMAC
+windows. MMIO access errors and selector readback failures stop the
+transaction, with no successful group witness. IPQ5332 uses checked direct
+register offsets. The platform retains all armed allocations and partner
+DMA mappings through the group fence. Tests exercise profile combinations,
+exact local/partner programming and failure boundaries, selector access
+errors and alias rejection. Actual partner DMA mapping acquisition and
+hardware startup orchestration remain platform integration work.
