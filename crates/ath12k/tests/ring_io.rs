@@ -94,7 +94,10 @@ fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
 fn source_prefix_preserves_metadata_and_batches_one_publication() -> Result<(), String> {
     let geometry = check(Geometry::new(4, 16))?;
     let io = Io::new(geometry.words());
-    let backend = check(ring_io::Source::new(geometry, io.clone(), io.clone()))?;
+    let backend = check(ring_io::Source::new(
+        geometry,
+        &mut Some((io.clone(), io.clone())),
+    ))?;
     let mut ring = srng::Source::new(geometry, backend);
     let prefix = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
     io.0.borrow_mut().fail_write = Some(1);
@@ -146,7 +149,10 @@ fn destination_acquires_before_read_and_clears_only_length_word() -> Result<(), 
     let io = Io::new(geometry.words());
     io.0.borrow_mut().words[..4].copy_from_slice(&[0x1234_5678, 1, 2, 3]);
     io.0.borrow_mut().remote = 4;
-    let backend = check(ring_io::Destination::new(geometry, io.clone(), io.clone()))?;
+    let backend = check(ring_io::Destination::new(
+        geometry,
+        &mut Some((io.clone(), io.clone())),
+    ))?;
     let mut ring = srng::Destination::new(geometry, backend);
     assert_eq!(check(ring.refresh())?, 1);
     assert!(check(ring.consume(|backend, slot| {
@@ -179,10 +185,13 @@ fn exact_extent_and_slot_geometry_reject_cross_descriptor_access() -> Result<(),
     let geometry = check(Geometry::new(3, 8))?;
     let io = Io::new(geometry.words());
     assert!(matches!(
-        ring_io::Source::new(geometry, Io::new(7), io.clone()),
+        ring_io::Source::new(geometry, &mut Some((Io::new(7), io.clone()))),
         Err(Error::Extent)
     ));
-    let mut backend = check(ring_io::Source::new(geometry, io.clone(), io.clone()))?;
+    let mut backend = check(ring_io::Source::new(
+        geometry,
+        &mut Some((io.clone(), io.clone())),
+    ))?;
     let mut foreign = srng::Source::new(check(Geometry::new(4, 16))?, io.clone());
     assert!(check(foreign.stage(|_, _| Ok::<(), String>(())))?);
     assert!(check(foreign.stage(|_, slot| {
@@ -201,5 +210,25 @@ fn exact_extent_and_slot_geometry_reject_cross_descriptor_access() -> Result<(),
         io.0.borrow().events,
         [Event::Write(0, 0x0403_0201), Event::Write(1, 0x0807_0605)]
     );
+    Ok(())
+}
+
+#[test]
+fn rejected_geometry_retains_both_resource_owners() -> Result<(), String> {
+    let geometry = check(Geometry::new(4, 16))?;
+    let memory = Io::new(7);
+    let pointer = Io::new(1);
+    let mut input = Some((memory.clone(), pointer.clone()));
+    assert_eq!(
+        ring_io::Source::new(geometry, &mut input).err(),
+        Some(Error::Extent)
+    );
+    assert_eq!(
+        ring_io::Destination::new(geometry, &mut input).err(),
+        Some(Error::Extent)
+    );
+    let (actual_memory, actual_pointer) = input.take().ok_or("lost resources")?;
+    assert!(Rc::ptr_eq(&actual_memory.0, &memory.0));
+    assert!(Rc::ptr_eq(&actual_pointer.0, &pointer.0));
     Ok(())
 }

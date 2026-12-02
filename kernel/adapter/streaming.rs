@@ -6,12 +6,13 @@
 //! or fenced retirement; ordinary destruction before publication unmaps them.
 //! RX returns a different CPU-only type after unmapping the original extent.
 
-use core::{marker::PhantomData, num::NonZeroU16, ptr::NonNull};
+use core::{num::NonZeroU16, ptr::NonNull};
 use kernel::{
     bindings::{device, sk_buff},
     device::{Bound, Device},
     dma::DataDirection,
     prelude::*,
+    sync::aref::ARef,
 };
 use wireless_ath12k::{
     ce_owner::{Buffer, SyncFailure},
@@ -39,24 +40,26 @@ unsafe extern "C" {
     );
 }
 
-/// Borrowed raw device access for the narrow streaming DMA C ABI.
-/// The platform registration adapter supplies the original device pointer.
-#[derive(Clone, Copy)]
-pub struct DeviceRef<'a> {
-    raw: NonNull<device>,
-    _bound: PhantomData<&'a Device<Bound>>,
-}
+/// Retain the original Linux device for every streaming DMA mapping.
+/// The platform must keep its DMA configuration and binding intact until
+/// the group has drained all mappings.
+#[derive(Clone)]
+pub struct DeviceRef(ARef<Device>);
 
-impl<'a> DeviceRef<'a> {
+impl DeviceRef {
     /// # Safety
-    /// The pointer must be the same device as the live bound reference.
-    /// The platform must keep its DMA configuration and device binding
-    /// intact until all mappings have been retired.
-    pub unsafe fn from_raw(raw: *mut device, _bound: &'a Device<Bound>) -> Result<Self> {
-        Ok(Self {
-            raw: NonNull::new(raw).ok_or(EINVAL)?,
-            _bound: PhantomData,
-        })
+    /// The caller must guarantee that the bound device's DMA configuration
+    /// remains valid through all mappings created from this handle,
+    /// including during unbind and recovery.
+    pub unsafe fn from_bound(bound: &Device<Bound>) -> Self {
+        // Device<Ctx> is repr(transparent) over the underlying struct device.
+        let raw = core::ptr::from_ref(bound).cast::<device>().cast_mut();
+        // SAFETY: bound proves the pointer is live; get_device retains it.
+        Self(unsafe { Device::get_device(raw) })
+    }
+
+    fn raw(&self) -> *mut device {
+        core::ptr::from_ref(&*self.0).cast::<device>().cast_mut()
     }
 }
 
@@ -67,6 +70,11 @@ struct Packet {
     data: NonNull<u8>,
     capacity: u32,
 }
+
+// SAFETY: Packet exclusively owns a newly allocated linear skb. No CPU
+// slice escapes an operation and the kernel permits skb destruction on
+// another CPU. Moving the owner does not move its packet storage.
+unsafe impl Send for Packet {}
 
 impl Packet {
     fn allocate(bytes: NonZeroU16) -> Result<Self> {
@@ -126,16 +134,16 @@ impl Drop for Packet {
 
 /// The exact streaming mapping. Its destructor always uses the same device,
 /// address, size and direction as the successful map.
-struct Mapping<'a> {
-    device: DeviceRef<'a>,
+struct Mapping {
+    device: DeviceRef,
     address: u64,
     bytes: NonZeroU16,
     direction: DataDirection,
 }
 
-impl<'a> Mapping<'a> {
+impl Mapping {
     fn new(
-        device: DeviceRef<'a>,
+        device: DeviceRef,
         packet: &mut Packet,
         bytes: NonZeroU16,
         direction: DataDirection,
@@ -149,7 +157,7 @@ impl<'a> Mapping<'a> {
         // The helper reports mapping_error before returning success.
         kernel::error::to_result(unsafe {
             wireless_redox_dma_map_single(
-                device.raw.as_ptr(),
+                device.raw(),
                 packet.data.as_ptr(),
                 u32::from(bytes.get()),
                 direction as u32,
@@ -169,13 +177,13 @@ impl<'a> Mapping<'a> {
     }
 }
 
-impl Drop for Mapping<'_> {
+impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: the guard owns precisely one successful map; the caller
         // retains it while the device can access it. All arguments match map.
         unsafe {
             wireless_redox_dma_unmap_single(
-                self.device.raw.as_ptr(),
+                self.device.raw(),
                 self.address,
                 u32::from(self.bytes.get()),
                 self.direction as u32,
@@ -185,16 +193,16 @@ impl Drop for Mapping<'_> {
 }
 
 /// Device-owned TX bytes. The field order retires the DMA map before the skb.
-pub struct Tx<'a> {
-    _mapping: Mapping<'a>,
+pub struct Tx {
+    _mapping: Mapping,
     _packet: Packet,
 }
 
-impl<'a> Tx<'a> {
+impl Tx {
     /// Encode straight into initialized skb storage, then map only the
     /// transmitted bytes. Failure drops any never-published resources.
     pub fn prepare(
-        device: DeviceRef<'a>,
+        device: DeviceRef,
         bytes: NonZeroU16,
         encode: impl FnOnce(&mut [u8]) -> Result,
     ) -> Result<Buffer<Self>> {
@@ -214,15 +222,15 @@ impl<'a> Tx<'a> {
 }
 
 /// RX mapping, inaccessible to the CPU until completion and unmap.
-pub struct Rx<'a> {
-    mapping: Mapping<'a>,
+pub struct Rx {
+    mapping: Mapping,
     packet: Packet,
 }
 
-impl<'a> Rx<'a> {
+impl Rx {
     /// Use the actual linear tailroom returned by the kernel, not just
     /// the requested pipe buffer size, exactly as the reference CE driver.
-    pub fn prepare(device: DeviceRef<'a>, bytes: NonZeroU16) -> Result<Buffer<Self>> {
+    pub fn prepare(device: DeviceRef, bytes: NonZeroU16) -> Result<Buffer<Self>> {
         let mut packet = Packet::allocate(bytes)?;
         let extent = u16::try_from(packet.capacity)
             .ok()
