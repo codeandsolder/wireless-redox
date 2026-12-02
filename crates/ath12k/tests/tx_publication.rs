@@ -263,7 +263,7 @@ fn private_command_can_be_retargeted_without_replacing_owner() -> Result<(), Str
         &mut Some(storage.as_mut_slice()),
     ))?;
     let backend = Backend::default();
-    let mut ring = Source::new(check(Geometry::new(8, 32))?, backend.clone());
+    let mut ring = Source::new(check(Geometry::new(8, 32))?, backend);
     let mut batch = [entry];
     check(pool.submit_batch(&mut ring, &mut batch, Backend::write, |_| {}))?;
     assert!(!batch[0].replace_command(first));
