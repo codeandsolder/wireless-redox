@@ -9,7 +9,7 @@
 use core::num::NonZeroU16;
 
 use crate::{
-    cookie::{ConversionPage, SPT_ENTRIES},
+    cookie::{ConversionPage, PPT_ENTRIES, SPT_ENTRIES},
     cookie_pool::Layout,
     dp_hw::Cmem,
     qmi_host::MAX_CHIPS,
@@ -19,7 +19,6 @@ use crate::{
 };
 
 const TX_POOLS: NonZeroU16 = NonZeroU16::MIN.saturating_add(3);
-const PPT_LIMIT: u16 = 1024;
 pub const SPT_BYTES: u32 = SPT_ENTRIES as u32 * 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,7 +132,7 @@ impl GroupLayout {
             });
             rx_first += member.rx_pages().get();
         }
-        if rx_first > PPT_LIMIT {
+        if rx_first > PPT_ENTRIES {
             return Err(Error::Layout);
         }
         Ok(Self {

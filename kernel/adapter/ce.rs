@@ -508,7 +508,7 @@ pub enum DatapathInitFailure {
 }
 
 /// The shared RDP table has already moved into the HIF's Arc. Use its
-/// disjoint REO pointer slots rather than allocating another RDP table.
+/// disjoint UMAC pointer slots rather than allocating another RDP table.
 /// On partial initialization all armed ring storage remains with the
 /// platform, and the per-boot claim is never reused. The caller serializes
 /// this operation with the boot lifecycle and device reset.
@@ -517,8 +517,8 @@ pub fn initialize_datapath(
     cmem: dp_hw::Cmem,
     mapping: &Mapping,
     pointers: &ReadPointers,
-    rings: &mut [Armed; dp_hw::REO_COUNT],
-    msi: [Option<srng_hw::Msi>; dp_hw::REO_COUNT],
+    rings: &mut [Armed; dp_hw::RING_COUNT],
+    msi: Option<dp_hw::MsiRange>,
 ) -> core::result::Result<dp_hw::Initialized, DatapathInitFailure> {
     let boot = init.boot();
     if mapping.boot != boot
@@ -533,23 +533,18 @@ pub fn initialize_datapath(
         read_pointers: pointers.table.storage.region,
         msi,
     };
-    let plan = dp_hw::Plan::new(init, cmem, memory).map_err(DatapathInitFailure::Setup)?;
-    if pointers.reo_claimed.swap(true, Ordering::AcqRel) {
+    let plan = dp_hw::Plan::new(init, cmem, &memory).map_err(DatapathInitFailure::Setup)?;
+    if pointers.umac_claimed.swap(true, Ordering::AcqRel) {
         return Err(DatapathInitFailure::Resource(EBUSY));
     }
-    let pointer_words = pointers
-        .table
-        .storage
-        .region
-        .slice(4, 4 * dp_hw::REO_COUNT as u32)
-        .map_err(|_| DatapathInitFailure::Resource(EINVAL))?;
+    let pointer_words = plan.parameters().map(|ring| ring.remote);
     let mut io = DatapathInitializer {
         base: Initializer {
             mapping,
             allocations: rings,
         },
         pointers,
-        pointer_words: &[pointer_words],
+        pointer_words: &pointer_words,
         write_pointers: None,
     };
     plan.initialize(&mut io).map_err(DatapathInitFailure::Io)
@@ -571,14 +566,13 @@ pub fn initialize_lmac(
     pointers: &ReadPointers,
     write_pointers: &Armed,
     rings: &mut [Armed; dp_lmac::RING_COUNT],
-    monitor_msi: Option<srng_hw::Msi>,
 ) -> core::result::Result<dp_lmac::Initialized, LmacInitFailure> {
     let boot = hardware.init().boot();
     if mapping.boot != boot
         || pointers.table.storage.boot != boot
         || pointers.table.storage.region != hardware.read_pointers()
         || pointers.table.retired.load(Ordering::Acquire)
-        || !pointers.reo_claimed.load(Ordering::Acquire)
+        || !pointers.umac_claimed.load(Ordering::Acquire)
         || write_pointers.boot != boot
         || rings.iter().any(|ring| ring.boot != boot)
     {
@@ -587,7 +581,6 @@ pub fn initialize_lmac(
     let memory = dp_lmac::Memory {
         rings: rings.each_ref().map(Armed::region),
         write_pointers: write_pointers.region,
-        monitor_msi,
     };
     let plan = dp_lmac::Plan::new(hardware, memory).map_err(LmacInitFailure::Setup)?;
     if pointers.lmac_claimed.swap(true, Ordering::AcqRel) {
@@ -803,7 +796,7 @@ impl Drop for SharedPointerStorage {
 /// setup of disjoint slots, before the corresponding workers are bound.
 pub struct ReadPointers {
     table: SharedPointerStorage,
-    reo_claimed: AtomicBool,
+    umac_claimed: AtomicBool,
     lmac_claimed: AtomicBool,
     lmac_bound: AtomicBool,
 }
@@ -818,7 +811,7 @@ impl ReadPointers {
         Ok(arc
             .write(Self {
                 table: SharedPointerStorage::new(storage),
-                reo_claimed: AtomicBool::new(false),
+                umac_claimed: AtomicBool::new(false),
                 lmac_claimed: AtomicBool::new(false),
                 lmac_bound: AtomicBool::new(false),
             })

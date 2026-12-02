@@ -106,22 +106,20 @@ pub fn ready(endpoint: Endpoint, status: u32) -> Result<Vec<u8>, String> {
 }
 
 pub fn dp_memory(chip: Chip) -> Result<wireless_ath12k::dp_hw::Memory, String> {
-    use wireless_ath12k::{
-        dp_hw,
-        srng_hw::{DmaRegion, Msi},
-    };
+    use wireless_ath12k::{dp_hw, srng_hw::DmaRegion};
+    let mut rings = [check(DmaRegion::new(0x1000_0000, 0x20_0000))?; dp_hw::RING_COUNT];
+    for (index, ring) in rings.iter_mut().enumerate() {
+        let offset = check(u64::try_from(index))? * 0x20_0000;
+        *ring = check(DmaRegion::new(0x3000_0000 + offset, 0x20_0000))?;
+    }
     Ok(dp_hw::Memory {
-        rings: [
-            check(DmaRegion::new(0x1000_0000, 65536))?,
-            check(DmaRegion::new(0x1001_0000, 65536))?,
-            check(DmaRegion::new(0x1002_0000, 65536))?,
-            check(DmaRegion::new(0x1003_0000, 65536))?,
-        ],
+        rings,
         read_pointers: check(DmaRegion::new(0x1004_0000, 1024))?,
-        msi: [(chip == Chip::Qcn6432).then_some(Msi {
-            address: 0x2000_0000,
-            data: 1,
-        }); 4],
+        msi: (chip == Chip::Qcn6432).then_some(check(dp_hw::MsiRange::new(
+            0x2000_0000,
+            1,
+            core::num::NonZeroU32::MIN.saturating_add(3),
+        ))?),
     })
 }
 
@@ -134,7 +132,7 @@ pub fn hardware(plan: Plan) -> Result<wireless_ath12k::dp_hw::Initialized, Strin
             size: 8192,
         },
     ))?;
-    check(check(dp_hw::Plan::new(plan, cmem, dp_memory(plan.chip())?))?.initialize(&mut Hardware))
+    check(check(dp_hw::Plan::new(plan, cmem, &dp_memory(plan.chip())?))?.initialize(&mut Hardware))
 }
 
 struct Hardware;
