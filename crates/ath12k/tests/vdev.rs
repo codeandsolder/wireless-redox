@@ -139,7 +139,7 @@ fn wire_geometry_and_padding() -> Result<(), wmi_vdev::Error> {
     assert_eq!(&records[0].value[24..30], b"native");
     assert_eq!(
         records[1].words()?.collect::<Vec<_>>(),
-        vec![6275, 6185, 6105, 0x2001e, 0x1e1800, 0x1806]
+        vec![6275, 6185, 6105, 0x0002_001e, 0x001e_1800, 0x1806]
     );
     assert_eq!(records[2].value, &[]);
     assert_eq!(
@@ -175,7 +175,7 @@ fn wire_geometry_and_padding() -> Result<(), wmi_vdev::Error> {
 fn event_shape_and_extensions() -> Result<(), wmi_vdev::Error> {
     let mut bytes = [0; 52];
     bytes[..4].copy_from_slice(&MessageId::VDEV_STARTED.get().to_le_bytes());
-    bytes[4..8].copy_from_slice(&(40_u32 << 16 | 40).to_le_bytes());
+    bytes[4..8].copy_from_slice(&(0x0028_u32 << 16 | 0x0028).to_le_bytes());
     for (dst, value) in bytes[8..48]
         .as_chunks_mut::<4>()
         .0
