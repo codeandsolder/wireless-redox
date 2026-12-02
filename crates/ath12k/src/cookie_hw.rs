@@ -62,6 +62,7 @@ impl Member {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceLayout {
     pub boot: BootIdentity,
+    pub profile: MemoryProfile,
     pub tx: Layout,
     pub rx: Layout,
     tx_pages: u16,
@@ -124,6 +125,7 @@ impl GroupLayout {
                 .map_err(|_| Error::Layout)?;
             layouts[index] = Some(DeviceLayout {
                 boot: member.boot,
+                profile: member.profile,
                 tx,
                 rx,
                 tx_pages: member.tx_pages(),
@@ -230,6 +232,7 @@ pub trait Io {
 /// Complete preflight of local and partner mappings, before any writes.
 #[derive(Debug)]
 pub struct Tables<'a> {
+    layout: &'a GroupLayout,
     tables: &'a [Table<'a>],
 }
 
@@ -296,7 +299,7 @@ fn validate_overlap(tables: &[Table<'_>]) -> Result<(), Error> {
 impl<'a> Tables<'a> {
     /// # Errors
     /// Rejects incorrect boot, count, cookie slots, DMA views or aliases.
-    pub fn new(layout: &GroupLayout, tables: &'a [Table<'a>]) -> Result<Self, Error> {
+    pub fn new(layout: &'a GroupLayout, tables: &'a [Table<'a>]) -> Result<Self, Error> {
         if tables.len() != layout.count {
             return Err(Error::Count);
         }
@@ -304,7 +307,7 @@ impl<'a> Tables<'a> {
             validate_table(member, table, source, layout.count)?;
         }
         validate_overlap(tables)?;
-        Ok(Self { tables })
+        Ok(Self { layout, tables })
     }
 
     #[must_use = "preflight actual adapter allocations against the validated metadata"]
@@ -338,6 +341,7 @@ impl<'a> Tables<'a> {
             }
         }
         Ok(Programmed {
+            layout: self.layout,
             tables: self.tables,
         })
     }
@@ -346,10 +350,31 @@ impl<'a> Tables<'a> {
 /// Witness that the entire group copy-cache table has been published.
 #[derive(Debug)]
 pub struct Programmed<'a> {
+    layout: &'a GroupLayout,
     tables: &'a [Table<'a>],
 }
 
 impl<'a> Programmed<'a> {
+    /// Bind successful group publication to the exact discovered member.
+    ///
+    /// # Errors
+    /// Rejects a different boot, CMEM aperture or selected memory profile.
+    pub fn member(&self, cmem: Cmem, profile: MemoryProfile) -> Result<DeviceLayout, Error> {
+        let (member, table) = self
+            .layout
+            .members()
+            .zip(self.tables)
+            .find(|(member, _)| member.boot == cmem.boot())
+            .ok_or(Error::WrongBoot)?;
+        if table.cmem != cmem {
+            return Err(Error::DmaView);
+        }
+        if member.profile != profile {
+            return Err(Error::Layout);
+        }
+        Ok(member)
+    }
+
     #[must_use = "keep the validated mapping inventory live"]
     pub const fn tables(&self) -> &'a [Table<'a>] {
         self.tables

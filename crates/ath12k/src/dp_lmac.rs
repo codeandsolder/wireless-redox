@@ -178,6 +178,7 @@ fn ring(
 #[derive(Debug)]
 pub struct Plan {
     init: wmi_init::Plan,
+    cmem: dp_hw::Cmem,
     read_pointers: DmaRegion,
     write_pointers: DmaRegion,
     rings: [Ring; RING_COUNT],
@@ -207,6 +208,7 @@ impl Plan {
         let build = |kind, region, msi| ring(kind, init.profile(), region, rdp, wrp, msi);
         Ok(Self {
             init,
+            cmem: hardware.cmem(),
             read_pointers: rdp,
             write_pointers: wrp,
             rings: [
@@ -231,6 +233,7 @@ impl Plan {
         io.publish_dma()?;
         Ok(Initialized {
             init: self.init,
+            cmem: self.cmem,
             read_pointers: self.read_pointers,
             write_pointers: self.write_pointers,
             rings: self.rings,
@@ -246,6 +249,7 @@ impl Plan {
 #[derive(Debug)]
 pub struct Initialized {
     init: wmi_init::Plan,
+    cmem: dp_hw::Cmem,
     read_pointers: DmaRegion,
     write_pointers: DmaRegion,
     rings: [Ring; RING_COUNT],
@@ -255,6 +259,11 @@ impl Initialized {
     #[must_use = "bind the ring set to the exact acknowledged radio plan"]
     pub const fn init(&self) -> &wmi_init::Plan {
         &self.init
+    }
+
+    #[must_use = "require the corresponding programmed copy-cache table"]
+    pub const fn cmem(&self) -> dp_hw::Cmem {
+        self.cmem
     }
 
     #[must_use = "retain the same coherent hardware pointer table"]

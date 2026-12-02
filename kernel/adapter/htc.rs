@@ -261,10 +261,11 @@ impl<P: Protocol> Controller<P> {
     pub fn begin_lmac(
         &self,
         rings: &dp_lmac::Initialized,
+        cookies: &wireless_ath12k::cookie_hw::Programmed<'_>,
     ) -> core::result::Result<(), PrepareError> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
-        ingress.transport_mut()?.begin_lmac(rings)?;
+        ingress.transport_mut()?.begin_lmac(rings, cookies)?;
         Ok(())
     }
 

@@ -1773,29 +1773,95 @@ fn lmac_preflight_rejects_overlaps_and_short_storage() -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
+#[path = "support/cookie_hw.rs"]
+mod cookie_fixture;
+
+struct CookieIo;
+
+impl wireless_ath12k::cookie_hw::Io for CookieIo {
+    type Error = core::convert::Infallible;
+    fn write_spt(
+        &mut self,
+        _: BootIdentity,
+        _: wireless_ath12k::srng_hw::DmaRegion,
+        _: u16,
+        _: u64,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn publish_dma(&mut self, _: BootIdentity) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn write_ppt(&mut self, _: BootIdentity, _: u32, _: u32) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+fn begin_lmac_with_cookie_tables(
+    transport: &mut Transport,
+    rings: &wireless_ath12k::dp_lmac::Initialized,
+) -> Result<(), String> {
     use wireless_ath12k::{
-        dp_lmac::{Plan, Step},
+        cookie_hw::{self, GroupLayout, Member, Table, Tables},
         htt::MetadataVersion,
+        wmi_init::MemoryProfile,
     };
-    let (mut transport, _) = radio_initialized()?;
-    let init = *transport.radio_ready().ok_or("radio")?.plan();
-    let hardware = wmi_fixture::hardware(init)?;
-    let rings =
-        check(check(Plan::new(&hardware, lmac_memory()?))?.initialize(&mut DpIo::default()))?;
+    let init = rings.init();
+    let layout = check(GroupLayout::new(&[Member {
+        boot: init.boot(),
+        profile: init.profile(),
+    }]))?;
+    let member = layout.members().next().ok_or("member")?;
+    let pages = cookie_fixture::pages(member, 0, 1)?;
+    let table = [Table {
+        cmem: rings.cmem(),
+        pages: &pages,
+    }];
+    let cookies = check(check(Tables::new(&layout, &table))?.program(&mut CookieIo))?;
     assert_eq!(
-        transport.begin_lmac(&rings),
+        transport.begin_lmac(rings, &cookies),
         Err(transport::Error::HttNotReady)
     );
     let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
     check(transport.published(frame.into_reservation()))?;
     check(transport.receive(PIPE.boot, 5, &[0, 0, 3, 0]))?;
-    check(transport.begin_lmac(&rings))?;
+    let wrong = if init.profile() == MemoryProfile::Default {
+        MemoryProfile::Low256
+    } else {
+        MemoryProfile::Default
+    };
+    let other = check(GroupLayout::new(&[Member {
+        boot: init.boot(),
+        profile: wrong,
+    }]))?;
+    let wrong_pages = cookie_fixture::pages(other.members().next().ok_or("member")?, 0, 1)?;
+    let wrong_table = [Table {
+        cmem: rings.cmem(),
+        pages: &wrong_pages,
+    }];
+    let wrong_cookies = check(check(Tables::new(&other, &wrong_table))?.program(&mut CookieIo))?;
     assert_eq!(
-        transport.begin_lmac(&rings),
+        transport.begin_lmac(rings, &wrong_cookies),
+        Err(transport::Error::CookieTables(cookie_hw::Error::Layout))
+    );
+    assert_eq!(transport.lmac_step(), None);
+    check(transport.begin_lmac(rings, &cookies))?;
+    assert_eq!(
+        transport.begin_lmac(rings, &cookies),
         Err(transport::Error::LmacAlreadyStarted)
     );
+    Ok(())
+}
+
+#[test]
+fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
+    use wireless_ath12k::dp_lmac::{Plan, Step};
+    let (mut transport, _) = radio_initialized()?;
+    let init = *transport.radio_ready().ok_or("radio")?.plan();
+    let hardware = wmi_fixture::hardware(init)?;
+    let rings =
+        check(check(Plan::new(&hardware, lmac_memory()?))?.initialize(&mut DpIo::default()))?;
+    begin_lmac_with_cookie_tables(&mut transport, &rings)?;
     let backend = Backend::default();
     let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
     let mut tx = tx_ring(backend.clone(), &mut slots)?;

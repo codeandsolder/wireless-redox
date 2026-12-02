@@ -2,15 +2,17 @@
 use core::num::{NonZeroU32, NonZeroU64};
 use wireless_ath12k::{
     cookie::{ConversionPage, Cookie, SPT_ENTRIES},
-    cookie_hw::{
-        DeviceLayout, Error, GroupLayout, Io, Member, Page, SPT_BYTES, SptAddress, Table, Tables,
-    },
+    cookie_hw::{Error, GroupLayout, Io, Member, Page, SptAddress, Table, Tables},
     dp_hw::Cmem,
     qmi_target::DeviceMemory,
     srng_hw::DmaRegion,
     transport::BootIdentity,
     wmi_init::MemoryProfile,
 };
+
+#[path = "support/cookie_hw.rs"]
+mod fixture;
+use fixture::{pages, spt};
 
 const PROFILES: [MemoryProfile; 3] = [
     MemoryProfile::Default,
@@ -96,42 +98,6 @@ fn reject_duplicate_physical_devices_even_with_different_generations() {
     );
     assert_eq!(GroupLayout::new(&[]).err(), Some(Error::Count));
     assert_eq!(GroupLayout::new(&[a; 4]).err(), Some(Error::Count));
-}
-
-fn spt(address: u64) -> Result<SptAddress, String> {
-    checked(SptAddress::new(checked(DmaRegion::new(
-        address, SPT_BYTES,
-    ))?))
-}
-
-fn pages(layout: DeviceLayout, source: usize, count: usize) -> Result<Vec<Page>, String> {
-    let source_base = u64::try_from(source).map_err(|error| format!("{error:?}"))? * 0x0100_0000;
-    (0..layout.pages())
-        .map(|index| {
-            let slot = layout.ppt_slot(index).ok_or("invalid slot")?;
-            let identity = NonZeroU64::new(0x1000_0000 + source_base + u64::from(index) * 4096)
-                .ok_or("identity")?;
-            let local = spt(0x0010_0000 + source_base + u64::from(index) * 4096)?;
-            let conversion = checked(ConversionPage::new(
-                slot,
-                identity,
-                NonZeroU32::MIN.saturating_add(7),
-            ))?;
-            let mut partners = [None; 3];
-            if layout.rx.first_page(0).is_ok_and(|first| slot >= first) {
-                for (target, view) in partners[..count].iter_mut().enumerate() {
-                    if target != source {
-                        *view = Some(spt(local.region().address() + 0x0800_0000)?);
-                    }
-                }
-            }
-            Ok(Page {
-                conversion,
-                local,
-                partners,
-            })
-        })
-        .collect()
 }
 
 fn cmem(boot: BootIdentity) -> Result<Cmem, String> {
@@ -255,6 +221,32 @@ fn program_all_spts_before_local_and_partner_ppts_and_stop_on_failure() -> Resul
     let mut trace = Trace::default();
     let programmed = checked(checked(Tables::new(&layout, &tables))?.program(&mut trace))?;
     assert_eq!(programmed.tables().len(), 3);
+    for (member, table) in layout.members().zip(&tables) {
+        assert_eq!(
+            checked(programmed.member(table.cmem, member.profile))?,
+            member
+        );
+        let wrong_cmem = checked(Cmem::new(
+            member.boot,
+            DeviceMemory {
+                start: 0x0010_1000,
+                size: 4096,
+            },
+        ))?;
+        assert_eq!(
+            programmed.member(wrong_cmem, member.profile),
+            Err(Error::DmaView)
+        );
+        let stale = BootIdentity {
+            generation: member.boot.generation.saturating_add(1),
+            ..member.boot
+        };
+        assert_eq!(
+            programmed.member(cmem(stale)?, member.profile),
+            Err(Error::WrongBoot)
+        );
+    }
+
     assert_eq!(trace.events, expected);
     let first_ppt = expected
         .iter()
