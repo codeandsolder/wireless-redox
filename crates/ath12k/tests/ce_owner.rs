@@ -3802,7 +3802,7 @@ fn peer_association_confirmation_is_owned_by_ce_publication() -> Result<(), Stri
         let mut pending = [vdev_packet(frame, 1)?];
         let credits = transport.reserved(endpoint);
         assert!(credits > 0);
-        backend.0.borrow_mut().fail_at = Some(1);
+        backend.0.borrow_mut().fail_at = Some(0);
         assert_eq!(
             tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, Some(peers)),
             Err(IoError::Io("write"))

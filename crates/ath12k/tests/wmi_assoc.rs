@@ -114,6 +114,7 @@ fn authorization_policy_and_zero_padded_rate_arrays() -> Result<(), Error> {
         Flags::PTK | Flags::GTK | Flags::PMF | Flags::QOS
     );
     assert_eq!(word(&out, 180)?, 3);
+    assert_eq!(word(&out, 76)?, 3);
     assert_eq!(&out[256..260], &[1, 2, 3, 0]);
     assert_eq!(out[n], 0xff);
     let p = Association {
