@@ -70,6 +70,9 @@ mod exception;
 #[allow(dead_code, reason = "compile-only grouped NAPI callback qualification")]
 #[path = "../adapter/napi.rs"]
 mod napi;
+#[allow(dead_code, reason = "compile-only skb TX ownership qualification")]
+#[path = "../adapter/tx_skb.rs"]
+mod tx_skb;
 
 #[allow(
     dead_code,

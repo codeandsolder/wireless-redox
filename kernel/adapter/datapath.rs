@@ -16,6 +16,7 @@ use super::{
     irq::IrqSave,
     napi,
     packets::{self, RxClaims, RxPacket},
+    tx_skb::{self, Tcl},
 };
 use kernel::{
     prelude::*,
@@ -320,6 +321,7 @@ impl Common {
 
 pub struct RadioOwners<T> {
     pub tx: packets::Tx<T>,
+    pub tcl: [Tcl; 4],
     pub tx_rings: [TxRing<T>; 4],
     pub reo_rings: [RxRing; 4],
     pub common: Common,
@@ -329,6 +331,9 @@ pub struct RadioOwners<T> {
 impl<T> RadioOwners<T> {
     fn matches(&self, boot: BootIdentity, routing: &Arc<Routing>) -> bool {
         self.tx.boot() == boot
+            && (0u8..4)
+                .zip(&self.tcl)
+                .all(|(index, ring)| ring.identity() == (boot, index))
             && self.command.boot() == boot
             && self.common.matches(boot, routing)
             && (0u8..4).zip(&self.tx_rings).all(|(index, ring)| {
@@ -351,6 +356,7 @@ pub struct Radio<T, S> {
     chip: Chip,
     pools: Arc<Pools>,
     tx: Slot<packets::Tx<T>>,
+    tcl: [Slot<Tcl>; 4],
     tx_rings: [Slot<TxRing<T>>; 4],
     reo_rings: [Slot<Receive>; 4],
     common: Slot<Common>,
@@ -381,6 +387,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
                 chip,
                 pools,
                 tx: slot()?,
+                tcl: four()?,
                 tx_rings: four()?,
                 reo_rings: four()?,
                 common: slot()?,
@@ -391,6 +398,9 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         )?;
         let owners = input.take().ok_or(EINVAL)?;
         *radio.tx.lock() = Some(owners.tx);
+        for (slot, ring) in radio.tcl.iter().zip(owners.tcl) {
+            *slot.lock() = Some(ring);
+        }
         for (slot, ring) in radio.tx_rings.iter().zip(owners.tx_rings) {
             *slot.lock() = Some(ring);
         }
@@ -400,13 +410,6 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         *radio.common.lock() = Some(owners.common);
         *radio.command.lock() = Some(owners.command);
         Ok(radio)
-    }
-
-    /// TX submission shares the same cookie authority as completion.
-    /// The closure must only reserve/publish descriptors and owners.
-    pub fn tx<R>(&self, action: impl FnOnce(&mut packets::Tx<T>) -> Result<R>) -> Result<R> {
-        let _activity = self.admission.enter().map_err(|_| EBUSY)?;
-        self.with_tx(action)
     }
 
     // An already admitted poll retains its lease even if shutdown closes
@@ -439,6 +442,9 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         if !self.admission_drained() {
             return Err(EBUSY);
         }
+        for slot in &self.tcl {
+            with(slot, |ring| ring.release(proof))?;
+        }
         for slot in &self.tx_rings {
             with(slot, |ring| ring.release(proof))?;
         }
@@ -457,6 +463,23 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
             tx.release(proof, |owner| self.sink.tx_aborted(owner))
         })?;
         self.sink.release(proof)
+    }
+}
+
+impl<M: Copy + Send + 'static, S: Sink<tx_skb::Mapped<M>>> Radio<tx_skb::Mapped<M>, S> {
+    /// Select a TCL ring only at publication. EBUSY leaves the exact
+    /// original prepared packet available to retry another ring.
+    pub fn submit(
+        &self,
+        index: u8,
+        packet: &mut tx_skb::Prepared<M>,
+        account: impl FnOnce(tx_skb::Charge<M>, wireless_ath12k::cookie_pool::Identity),
+    ) -> Result<wireless_ath12k::cookie_pool::Identity> {
+        let _activity = self.admission.enter().map_err(|_| EBUSY)?;
+        let ring = self.tcl.get(usize::from(index)).ok_or(EINVAL)?;
+        with(ring, |ring| {
+            self.with_tx(|owners| ring.submit(owners, packet, account))
+        })
     }
 }
 
