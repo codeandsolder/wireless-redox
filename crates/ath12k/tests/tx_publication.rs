@@ -241,3 +241,32 @@ fn admission_and_encoding_errors_never_publish_or_charge() -> Result<(), String>
     assert_eq!(ring.staged(), 1);
     Ok(())
 }
+
+#[test]
+fn private_command_can_be_retargeted_without_replacing_owner() -> Result<(), String> {
+    let first = command(0)?;
+    let mut entry = Submission::new(77u32, first);
+    let next = Command {
+        return_manager: 8,
+        ..first
+    };
+    assert!(entry.replace_command(next));
+    assert_eq!(entry.owner(), Some(&77));
+    assert_eq!(entry.command(), next);
+    let epoch = boot()?;
+    let layout = check(Layout::new(3, nz16(1)?, nz16(1)?))?;
+    let mut storage = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
+    let mut pool = check(Pool::new(
+        epoch,
+        layout,
+        0,
+        &mut Some(storage.as_mut_slice()),
+    ))?;
+    let backend = Backend::default();
+    let mut ring = Source::new(check(Geometry::new(8, 32))?, backend.clone());
+    let mut batch = [entry];
+    check(pool.submit_batch(&mut ring, &mut batch, Backend::write, |_| {}))?;
+    assert!(!batch[0].replace_command(first));
+    assert_eq!(batch[0].command(), next);
+    Ok(())
+}

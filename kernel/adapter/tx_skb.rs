@@ -1,32 +1,38 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Concrete skb and DMA ownership for ordinary TCL data transmission.
+//! Concrete skb and DMA ownership for TCL data transmission.
 //!
 //! Every successful map is retained before validating its wire address.
 //! Failed preparation leaves the original skb unmapped and with its caller.
 //! No mapped payload is copied; only the hardware extension is allocated.
 
-use super::{ce, completions, packets, streaming};
+use super::{ce, completions, irq::IrqSave, packets, streaming};
 use core::{
-    num::{NonZeroU16, NonZeroU32},
+    num::{NonZeroU16, NonZeroU32, NonZeroU64},
     ptr::NonNull,
+    sync::atomic::{AtomicU64, Ordering},
 };
 use kernel::{
     bindings::{device, sk_buff},
     prelude::*,
+    sync::{Arc, lock::Lock},
 };
 use wireless_ath12k::{
     cookie_pool::{self, Identity},
     dp_hw::{self, Role},
-    platform_lifecycle::Quiesced,
+    platform_lifecycle::{Activity, Quiesced},
     srng,
     tcl::{self, Checksums, CommandBuffer, ExtensionMode, Mapping},
     transport::BootIdentity,
-    tx_owner::{Submission, SubmitError},
+    tso_admission, tx_aggregate,
+    tx_owner::{Retirement, Submission, SubmitError},
     tx_packet::{Admission, Payload, Policy},
+    wbm,
 };
 
 unsafe extern "C" {
     fn wireless_redox_skb_free(packet: *mut sk_buff);
+    fn wireless_redox_skb_data(packet: *mut sk_buff) -> *mut u8;
+    fn wireless_redox_gso_metadata(packet: *const sk_buff, metadata: *mut GsoMetadata);
     fn wireless_redox_tx_shape(
         packet: *const sk_buff,
         head: *mut u32,
@@ -81,9 +87,9 @@ impl Drop for Skb {
 struct Shape {
     head: u32,
     total: u32,
-    fragments: [u32; tcl::EXTENSION_BUFFERS],
     count: usize,
     partial: bool,
+    gso: bool,
 }
 
 impl Shape {
@@ -91,13 +97,12 @@ impl Shape {
         let mut shape = Self {
             head: 0,
             total: 0,
-            fragments: [0; tcl::EXTENSION_BUFFERS],
             count: 0,
             partial: false,
+            gso: false,
         };
         let mut count = 0;
-        let mut gso = false;
-        // SAFETY: unique live immutable packet; out parameters are valid.
+        // SAFETY: immutable live skb and correctly typed out parameters.
         kernel::error::to_result(unsafe {
             wireless_redox_tx_shape(
                 packet.0.as_ptr(),
@@ -105,22 +110,90 @@ impl Shape {
                 &mut shape.total,
                 &mut count,
                 &mut shape.partial,
-                &mut gso,
+                &mut shape.gso,
             )
         })?;
-        if gso {
-            return Err(EOPNOTSUPP);
-        }
         shape.count = usize::try_from(count).map_err(|_| EOVERFLOW)?;
-        let fragments = shape.fragments.get_mut(..shape.count).ok_or(EOPNOTSUPP)?;
-        for (index, length) in (0u32..).zip(fragments) {
+        Ok(shape)
+    }
+
+    fn fragments(&self, packet: &Skb, lengths: &mut [u32]) -> Result {
+        if lengths.len() != self.count {
+            return Err(EINVAL);
+        }
+        for (index, length) in (0u32..).zip(lengths) {
             // SAFETY: immutable fragment table and checked index.
             kernel::error::to_result(unsafe {
                 wireless_redox_tx_fragment(packet.0.as_ptr(), index, length)
             })?;
         }
-        Ok(shape)
+        let total = lengths
+            .iter()
+            .try_fold(self.head, |sum, &bytes| sum.checked_add(bytes))
+            .ok_or(EOVERFLOW)?;
+        if total != self.total {
+            return Err(EINVAL);
+        }
+        Ok(())
     }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct GsoMetadata {
+    flags: u32,
+    network: i32,
+    transport: i32,
+    checksum_start: i32,
+    checksum_offset: u16,
+    mss: u16,
+    segments: u16,
+    encapsulated: u8,
+    vlan: u8,
+}
+
+impl GsoMetadata {
+    fn read(packet: &Skb, shape: &Shape) -> Result<tso_admission::Metadata> {
+        if !shape.gso {
+            return Err(EINVAL);
+        }
+        let mut metadata = Self::default();
+        // SAFETY: sole live skb and matching repr(C) output.
+        unsafe { wireless_redox_gso_metadata(packet.0.as_ptr(), &mut metadata) };
+        let shape_kind = if metadata.encapsulated != 0 {
+            tso_admission::Shape::Encapsulated
+        } else if metadata.vlan != 0 {
+            tso_admission::Shape::AcceleratedVlan
+        } else {
+            tso_admission::Shape::Ethernet
+        };
+        tso_admission::Metadata::try_from(tso_admission::LinuxGso {
+            flags: metadata.flags,
+            shape: shape_kind,
+            partial: shape.partial,
+            network: metadata.network,
+            transport: metadata.transport,
+            checksum_start: metadata.checksum_start,
+            checksum_offset: metadata.checksum_offset,
+            mss: metadata.mss,
+            segments: metadata.segments,
+        })
+        .map_err(|_| EOPNOTSUPP)
+    }
+}
+
+/// # Safety
+/// Bytes are the exact linear length of this skb, and no head mapping
+/// exists. The returned borrow ends before a new streaming map is made.
+unsafe fn head(packet: &Skb, bytes: u32) -> Result<&[u8]> {
+    let count = usize::try_from(bytes).map_err(|_| EOVERFLOW)?;
+    if count == 0 || count > isize::MAX as usize {
+        return Err(EINVAL);
+    }
+    // SAFETY: the live exclusive skb's checked head length is the actual
+    // linear initialized byte extent, and its streaming mapping is absent.
+    let data = NonNull::new(unsafe { wireless_redox_skb_data(packet.0.as_ptr()) }).ok_or(EINVAL)?;
+    Ok(unsafe { core::slice::from_raw_parts(data.as_ptr(), count) })
 }
 
 #[derive(Clone, Copy)]
@@ -128,6 +201,44 @@ struct RawMap {
     address: u64,
     bytes: NonZeroU32,
     fragment: bool,
+}
+
+impl RawMap {
+    fn map(
+        device: &streaming::DeviceRef,
+        packet: &Skb,
+        piece: usize,
+        bytes: NonZeroU32,
+    ) -> Result<Self> {
+        let piece = u32::try_from(piece).map_err(|_| EOVERFLOW)?;
+        let mut address = 0;
+        // SAFETY: immutable payload and live original DMA device.
+        kernel::error::to_result(unsafe {
+            wireless_redox_tx_map(
+                device.raw(),
+                packet.0.as_ptr(),
+                piece,
+                bytes.get(),
+                &mut address,
+            )
+        })?;
+        Ok(Self {
+            address,
+            bytes,
+            fragment: piece != 0,
+        })
+    }
+
+    fn wire(self) -> Result<Mapping> {
+        Mapping::new(self.address, self.bytes).map_err(|_| EOVERFLOW)
+    }
+
+    fn unmap(self, device: &streaming::DeviceRef) {
+        // SAFETY: only called by the sole guard of a successful map.
+        unsafe {
+            wireless_redox_tx_unmap(device.raw(), self.address, self.bytes.get(), self.fragment)
+        };
+    }
 }
 
 struct Maps {
@@ -147,42 +258,17 @@ impl Maps {
 
     fn map(&mut self, packet: &Skb, piece: usize, bytes: NonZeroU32) -> Result<Mapping> {
         let slot = self.raw.get_mut(self.count).ok_or(EINVAL)?;
-        let piece = u32::try_from(piece).map_err(|_| EOVERFLOW)?;
-        let mut address = 0;
-        // SAFETY: exclusive skb metadata and immutable payload, exactly
-        // the previously checked piece. Maps owns the original DMA device.
-        kernel::error::to_result(unsafe {
-            wireless_redox_tx_map(
-                self.device.raw(),
-                packet.0.as_ptr(),
-                piece,
-                bytes.get(),
-                &mut address,
-            )
-        })?;
-        *slot = Some(RawMap {
-            address,
-            bytes,
-            fragment: piece != 0,
-        });
+        let raw = RawMap::map(&self.device, packet, piece, bytes)?;
+        *slot = Some(raw);
         self.count += 1;
-        Mapping::new(address, bytes).map_err(|_| EOVERFLOW)
+        raw.wire()
     }
 }
 
 impl Drop for Maps {
     fn drop(&mut self) {
         for map in self.raw.iter().rev().flatten() {
-            // SAFETY: each record represents one successful map; the
-            // original extent, device and mapping API are retained.
-            unsafe {
-                wireless_redox_tx_unmap(
-                    self.device.raw(),
-                    map.address,
-                    map.bytes.get(),
-                    map.fragment,
-                )
-            };
+            map.unmap(&self.device);
         }
     }
 }
@@ -195,17 +281,23 @@ struct Single {
     raw: RawMap,
 }
 
+impl Single {
+    fn map(
+        device: &streaming::DeviceRef,
+        packet: &Skb,
+        piece: usize,
+        bytes: NonZeroU32,
+    ) -> Result<Self> {
+        Ok(Self {
+            raw: RawMap::map(device, packet, piece, bytes)?,
+            device: device.clone(),
+        })
+    }
+}
+
 impl Drop for Single {
     fn drop(&mut self) {
-        // SAFETY: this is the sole transferred original DMA map.
-        unsafe {
-            wireless_redox_tx_unmap(
-                self.device.raw(),
-                self.raw.address,
-                self.raw.bytes.get(),
-                self.raw.fragment,
-            )
-        };
+        self.raw.unmap(&self.device);
     }
 }
 
@@ -224,7 +316,7 @@ enum Dma {
 #[derive(Clone, Copy)]
 pub struct Charge<M> {
     pub context: M,
-    pub bytes: NonZeroU16,
+    pub bytes: NonZeroU32,
 }
 
 /// Field order also guarantees unmap-before-skb-free on aborted preparation.
@@ -259,39 +351,65 @@ impl<M> Mapped<M> {
 pub struct Device {
     dma: streaming::DeviceRef,
     boot: BootIdentity,
+    serial: AtomicU64,
+    ring_entries: u32,
 }
 
 impl Device {
     /// # Safety
     /// The bound device is the original DMA producer for initialized and
-    /// remains configured until every packet owner is retired.
+    /// remains configured until every packet owner is retired. Create
+    /// exactly one Device per original radio boot; all preparers share it.
     pub unsafe fn new(
         device: &kernel::device::Device<kernel::device::Bound>,
         initialized: &dp_hw::Initialized,
-    ) -> Self {
+    ) -> Result<Arc<Self>> {
+        let ring_entries = dp_hw::RINGS
+            .iter()
+            .zip(initialized.rings())
+            .filter_map(|(spec, parameters)| {
+                matches!(spec.role, Role::Tcl(_)).then_some(parameters.geometry.entries())
+            })
+            .min()
+            .ok_or(EINVAL)?;
         // SAFETY: the caller guarantees the original DMA configuration.
-        Self {
-            dma: unsafe { streaming::DeviceRef::from_bound(device) },
-            boot: initialized.init().boot(),
-        }
+        Ok(Arc::new(
+            Self {
+                dma: unsafe { streaming::DeviceRef::from_bound(device) },
+                boot: initialized.init().boot(),
+                serial: AtomicU64::new(0),
+                ring_entries,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
     }
 
     /// No ownership is transferred until shape, policy, DMA and extension
     /// encoding have succeeded. On failure input remains the original skb.
-    pub fn prepare<M: Copy>(
+    pub(super) fn prepare<'a, M: Copy>(
         &self,
+        activity: Activity<'a>,
         input: &mut Option<Skb>,
         context: M,
         policy: Policy,
         mode: ExtensionMode,
-    ) -> Result<Prepared<M>> {
+    ) -> Result<Prepared<'a, M>> {
         let packet = input.as_ref().ok_or(EINVAL)?;
         let shape = Shape::read(packet)?;
+        if shape.gso {
+            return Err(EOPNOTSUPP);
+        }
         if shape.partial != (policy.checksums != Checksums::default()) {
             return Err(EINVAL);
         }
-        let admission = Admission::new(shape.head, &shape.fragments[..shape.count], shape.total)
-            .map_err(|_| EOPNOTSUPP)?;
+        let mut lengths = [0; tcl::EXTENSION_BUFFERS];
+        let lengths = lengths.get_mut(..shape.count).ok_or(EOPNOTSUPP)?;
+        shape.fragments(packet, lengths)?;
+        let admission = Admission::new(shape.head, lengths, shape.total).map_err(|_| EOPNOTSUPP)?;
         let mut maps = Maps::new(self.dma.clone());
         // The small native map array lives on the stack, not on the heap.
         let mut geometry = [None; tcl::EXTENSION_BUFFERS];
@@ -348,9 +466,10 @@ impl Device {
                 packet: input.take().ok_or(EINVAL)?,
                 charge: Charge {
                     context,
-                    bytes: admission.total(),
+                    bytes: NonZeroU32::from(admission.total()),
                 },
             }),
+            activity: Some(activity),
         })
     }
 }
@@ -358,14 +477,15 @@ impl Device {
 /// Retryable preparation, independent of the selected TCL ring. Failed
 /// ring capacity checks and descriptor writes leave the same DMA owner
 /// here. A successful submission leaves no caller-owned packet.
-pub struct Prepared<M> {
+pub struct Prepared<'a, M> {
     boot: BootIdentity,
     buffer: CommandBuffer,
     policy: Policy,
     owner: Option<Mapped<M>>,
+    activity: Option<Activity<'a>>,
 }
 
-impl<M> Prepared<M> {
+impl<M> Prepared<'_, M> {
     pub fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
         self.owner.take().map(Mapped::complete)
     }
@@ -403,8 +523,8 @@ impl Tcl {
     /// lock. Account is nonfallible, nonblocking and must not reenter them.
     pub fn submit<M: Copy>(
         &mut self,
-        owners: &mut packets::Tx<Mapped<M>>,
-        prepared: &mut Prepared<M>,
+        owners: &mut packets::Tx<Owner<M>>,
+        prepared: &mut Prepared<'_, M>,
         account: impl FnOnce(Charge<M>, Identity),
     ) -> Result<Identity> {
         if prepared.boot != self.boot || owners.boot() != self.boot {
@@ -420,7 +540,7 @@ impl Tcl {
             .map_err(|_| EINVAL)?;
         let owner = prepared.owner.take().ok_or(EINVAL)?;
         let charge = owner.charge;
-        let mut entry = [Submission::new(owner, command)];
+        let mut entry = [Submission::new(Owner::Packet(owner), command)];
         let result = pool.submit_batch(
             ring,
             &mut entry,
@@ -433,13 +553,22 @@ impl Tcl {
         );
         let [entry] = entry;
         match result {
-            Ok(1) => entry.identity().ok_or(EIO),
+            Ok(1) => {
+                drop(prepared.activity.take());
+                entry.identity().ok_or(EIO)
+            }
             Ok(_) => {
-                prepared.owner = entry.into_owner();
+                prepared.owner = match entry.into_owner() {
+                    Some(Owner::Packet(owner)) => Some(owner),
+                    _ => None,
+                };
                 Err(EIO)
             }
             Err(error) => {
-                prepared.owner = entry.into_owner();
+                prepared.owner = match entry.into_owner() {
+                    Some(Owner::Packet(owner)) => Some(owner),
+                    _ => None,
+                };
                 Err(match error {
                     SubmitError::RingFull
                     | SubmitError::RingBusy
@@ -459,5 +588,459 @@ impl Tcl {
             words.into_storage().release(proof).map_err(|_| EINVAL)?;
         }
         Ok(())
+    }
+}
+
+/// Shared header capacity, independent of the extension's 72-byte prefix.
+/// Native admission checks actual aligned header size before mapping.
+/// The separate allocation need not include the C driver's host metadata.
+const HEADER_CAPACITY: u32 = 256;
+
+struct Shared {
+    header: Option<streaming::Tx>,
+    mappings: KVec<Single>,
+    packet: Option<Skb>,
+}
+
+impl Shared {
+    fn complete(self) -> Option<Skb> {
+        let Self {
+            header,
+            mappings,
+            packet,
+        } = self;
+        drop(header);
+        drop(mappings);
+        packet
+    }
+}
+
+type Aggregate = tx_aggregate::Aggregate<Shared>;
+
+#[pin_data]
+struct AggregateOwner<M> {
+    charge: Charge<M>,
+    #[pin]
+    state: Lock<Option<Aggregate>, IrqSave>,
+}
+
+type AggregateCell<M> = Arc<AggregateOwner<M>>;
+
+/// Every segment has independent extension storage. The shared aggregate
+/// is referenced directly, never looked up by a recycled cookie or vdev.
+pub struct SegmentDma<M> {
+    extension: Option<streaming::Tx>,
+    aggregate: AggregateCell<M>,
+}
+
+pub type Owner<M> = tx_aggregate::Owner<Mapped<M>, SegmentDma<M>>;
+
+/// The packet and one accounting charge are returned only after the final
+/// terminal segment. A single segment's rate metadata is not the aggregate's.
+pub struct Completed<M> {
+    pub packet: Skb,
+    pub charge: Charge<M>,
+    pub acknowledged: bool,
+    pub status: Option<wbm::Completion>,
+}
+
+impl<M> Completed<M> {
+    fn aggregate(completed: tx_aggregate::Completed<Shared>, charge: Charge<M>) -> Option<Self> {
+        completed.owner.complete().map(|packet| Self {
+            packet,
+            charge,
+            acknowledged: completed.acknowledged,
+            status: None,
+        })
+    }
+}
+
+/// One physical terminal or fenced descriptor retirement. The original
+/// per-packet charge is available for pending-credit accounting on every
+/// segment, while only completed returns the final skb/AQL retirement.
+pub struct Retired<M> {
+    pub charge: Charge<M>,
+    pub segment: Option<u16>,
+    pub terminal: Option<wbm::Completion>,
+    pub completed: Option<Completed<M>>,
+}
+
+/// Terminal ownership has already been checked by the original cookie
+/// pool. Free the individual extension before taking the aggregate lock.
+pub fn complete<M: Copy>(
+    retirement: Retirement<Owner<M>>,
+) -> core::result::Result<Retired<M>, Retirement<Owner<M>>> {
+    let Retirement {
+        identity,
+        terminal,
+        owner,
+    } = retirement;
+    match owner {
+        Owner::Packet(owner) => {
+            let (packet, charge) = owner.complete();
+            let completion = terminal.completion();
+            Ok(Retired {
+                charge,
+                segment: None,
+                terminal: Some(completion),
+                completed: Some(Completed {
+                    packet,
+                    charge,
+                    acknowledged: terminal.release().acknowledged(),
+                    status: Some(completion),
+                }),
+            })
+        }
+        Owner::Segment(mut segment) => {
+            let aggregate = segment.extension().aggregate.clone();
+            let index = segment.index();
+            let completion = terminal.completion();
+            drop(segment.extension_mut().extension.take());
+            let result = {
+                let mut state = aggregate.state.lock();
+                let Some(state) = state.as_mut() else {
+                    return Err(Retirement {
+                        identity,
+                        terminal,
+                        owner: Owner::Segment(segment),
+                    });
+                };
+                state.complete(
+                    Retirement {
+                        identity,
+                        terminal,
+                        owner: segment,
+                    },
+                    drop,
+                )
+            };
+            // Do not unmap shared payload or free the skb under this lock.
+            match result {
+                Ok(completed) => Ok(Retired {
+                    charge: aggregate.charge,
+                    segment: Some(index),
+                    terminal: Some(completion),
+                    completed: completed
+                        .and_then(|owner| Completed::aggregate(owner, aggregate.charge)),
+                }),
+                Err(error) => {
+                    let Retirement {
+                        identity,
+                        terminal,
+                        owner,
+                    } = error.owner;
+                    Err(Retirement {
+                        identity,
+                        terminal,
+                        owner: Owner::Segment(owner),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Quiesced cookie-pool drain is the only nonterminal retirement route.
+pub fn aborted<M: Copy>(
+    owner: Owner<M>,
+    proof: &Quiesced,
+) -> core::result::Result<Retired<M>, Owner<M>> {
+    match owner {
+        Owner::Packet(owner) => {
+            let (packet, charge) = owner.complete();
+            Ok(Retired {
+                charge,
+                segment: None,
+                terminal: None,
+                completed: Some(Completed {
+                    packet,
+                    charge,
+                    acknowledged: false,
+                    status: None,
+                }),
+            })
+        }
+        Owner::Segment(mut segment) => {
+            if !proof.contains(segment.aggregate().boot) {
+                return Err(Owner::Segment(segment));
+            }
+            let aggregate = segment.extension().aggregate.clone();
+            let index = segment.index();
+            drop(segment.extension_mut().extension.take());
+            let result = {
+                let mut state = aggregate.state.lock();
+                let Some(state) = state.as_mut() else {
+                    return Err(Owner::Segment(segment));
+                };
+                state.drain_quiesced(proof, segment, drop)
+            };
+            match result {
+                Ok(completed) => Ok(Retired {
+                    charge: aggregate.charge,
+                    segment: Some(index),
+                    terminal: None,
+                    completed: completed
+                        .and_then(|owner| Completed::aggregate(owner, aggregate.charge)),
+                }),
+                Err(error) => Err(Owner::Segment(error.owner)),
+            }
+        }
+    }
+}
+
+/// Unpublished aggregate retaining all extension and shared packet maps.
+/// The producer lease remains live through failed publication and retry.
+pub struct PreparedTso<'a, M> {
+    entries: KVec<Submission<Owner<M>>>,
+    aggregate: AggregateCell<M>,
+    boot: BootIdentity,
+    activity: Option<Activity<'a>>,
+}
+
+impl<M: Copy> PreparedTso<'_, M> {
+    pub fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
+        self.entries.clear();
+        let aggregate = {
+            let mut state = self.aggregate.state.lock();
+            if state.as_ref()?.remaining().is_some() {
+                return None;
+            }
+            state.take()?
+        };
+        aggregate
+            .cancel()
+            .ok()?
+            .complete()
+            .map(|packet| (packet, self.aggregate.charge))
+    }
+}
+
+impl Device {
+    fn serial(&self) -> Result<NonZeroU64> {
+        let previous = self
+            .serial
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| EOVERFLOW)?;
+        NonZeroU64::new(previous + 1).ok_or(EOVERFLOW)
+    }
+
+    fn copied_header(
+        &self,
+        packet: &Skb,
+        shape: &Shape,
+        end: u16,
+    ) -> Result<(streaming::Tx, tcl::Buffer)> {
+        let padded = end
+            .checked_add(7)
+            .map(|value| value & !7)
+            .and_then(NonZeroU16::new)
+            .ok_or(EOVERFLOW)?;
+        let offset = padded.get() - end;
+        // SAFETY: the previous streaming head map was dropped before
+        // entering this helper; Shape was read from this same skb.
+        let bytes = unsafe { head(packet, shape.head) }?
+            .get(..usize::from(end))
+            .ok_or(EINVAL)?;
+        let owner = streaming::Tx::prepare(self.dma.clone(), padded, |target| {
+            let (padding, header) = target.split_at_mut(usize::from(offset));
+            padding.fill(0);
+            header.copy_from_slice(bytes);
+            Ok(())
+        })?;
+        let mapping = Mapping::new(owner.window().address(), NonZeroU32::from(padded))
+            .map_err(|_| EOVERFLOW)?;
+        let header = mapping
+            .buffer(u32::from(offset), NonZeroU16::new(end).ok_or(EINVAL)?)
+            .map_err(|_| EINVAL)?;
+        if !(header.address() + u64::from(header.length())).is_multiple_of(8) {
+            return Err(EINVAL);
+        }
+        Ok((owner.into_owner(), header))
+    }
+
+    /// Preflight the actual Linux skb without changing its ownership.
+    /// Copy only a header whose DMA end cannot meet the hardware alignment.
+    pub(super) fn prepare_tso<'a, M: Copy>(
+        &self,
+        activity: Activity<'a>,
+        input: &mut Option<Skb>,
+        context: M,
+        policy: Policy,
+    ) -> Result<PreparedTso<'a, M>> {
+        let packet = input.as_ref().ok_or(EINVAL)?;
+        let shape = Shape::read(packet)?;
+        let metadata = GsoMetadata::read(packet, &shape)?;
+        if policy.to_firmware || policy.checksums == Checksums::default() {
+            return Err(EOPNOTSUPP);
+        }
+        let mut lengths = KVec::with_capacity(shape.count, GFP_ATOMIC)?;
+        for _ in 0..shape.count {
+            lengths.push(0, GFP_ATOMIC)?;
+        }
+        shape.fragments(packet, lengths.as_mut_slice())?;
+        let admission = tso_admission::Admission::new(
+            // SAFETY: still in pre-DMA admission, exact skb head length.
+            unsafe { head(packet, shape.head) }?,
+            lengths.as_slice(),
+            metadata,
+            tso_admission::Limits {
+                ring_entries: self.ring_entries,
+                header_capacity: HEADER_CAPACITY,
+            },
+        )
+        .map_err(|_| EOPNOTSUPP)?;
+        let end = admission.headers().end;
+        let count = NonZeroU16::new(admission.segments()).ok_or(EINVAL)?;
+        let total = NonZeroU32::new(shape.total).ok_or(EINVAL)?;
+        let mut maps = KVec::with_capacity(shape.count + 1, GFP_ATOMIC)?;
+        let mut geometry = KVec::with_capacity(shape.count + 1, GFP_ATOMIC)?;
+        let mut entries = KVec::with_capacity(usize::from(count.get()), GFP_ATOMIC)?;
+        let identity = tx_aggregate::Identity {
+            boot: self.boot,
+            serial: self.serial()?,
+        };
+        let charge = Charge {
+            context,
+            bytes: total,
+        };
+        let cell: AggregateCell<M> = Arc::pin_init(
+            pin_init!(AggregateOwner {
+                charge,
+                state <- Lock::new(None,kernel::c_str!("wireless-redox-tso"),kernel::static_lock_class!()),
+            }),
+            GFP_ATOMIC,
+        )?;
+
+        // The first map may have a different alignment from the CPU
+        // pointer. Never read or copy bytes until that map is unmapped.
+        let mut header_owner = None;
+        let head_bytes = NonZeroU32::new(shape.head).ok_or(EINVAL)?;
+        let mut head_map = Single::map(&self.dma, packet, 0, head_bytes)?;
+        let mut head_wire = head_map.raw.wire()?;
+        let header_bytes = NonZeroU16::new(end).ok_or(EINVAL)?;
+        let mut header = head_wire.buffer(0, header_bytes).map_err(|_| EINVAL)?;
+        if !(header.address() + u64::from(header.length())).is_multiple_of(8) {
+            drop(head_map);
+            let (owner, copied) = self.copied_header(packet, &shape, end)?;
+            header_owner = Some(owner);
+            header = copied;
+            head_map = Single::map(&self.dma, packet, 0, head_bytes)?;
+            head_wire = head_map.raw.wire()?;
+        }
+        geometry.push(head_wire, GFP_ATOMIC)?;
+        maps.push(head_map, GFP_ATOMIC)?;
+        for (index, &bytes) in lengths.iter().enumerate() {
+            let map = Single::map(
+                &self.dma,
+                packet,
+                index + 1,
+                NonZeroU32::new(bytes).ok_or(EINVAL)?,
+            )?;
+            geometry.push(map.raw.wire()?, GFP_ATOMIC)?;
+            maps.push(map, GFP_ATOMIC)?;
+        }
+        let plan = admission
+            .mapped_plan(geometry.as_slice(), header)
+            .map_err(|_| EINVAL)?;
+        let mut aggregate = Aggregate::new(
+            identity,
+            count,
+            Shared {
+                header: header_owner,
+                mappings: maps,
+                packet: None,
+            },
+        );
+        for segment in plan.segments() {
+            let segment = segment.map_err(|_| EINVAL)?;
+            let bytes = segment.descriptor;
+            let size = NonZeroU16::new(tcl::EXTENSION_BYTES_U16).ok_or(EINVAL)?;
+            let extension = streaming::Tx::prepare(self.dma.clone(), size, |target| {
+                target.copy_from_slice(&bytes);
+                Ok(())
+            })?;
+            let window = extension.window();
+            let mapping =
+                Mapping::new(window.address(), NonZeroU32::from(size)).map_err(|_| EOVERFLOW)?;
+            let buffer = CommandBuffer::Extension(mapping.buffer(0, size).map_err(|_| EINVAL)?);
+            let command = policy.command(0, buffer).map_err(|_| EINVAL)?;
+            let owner = aggregate
+                .segment(SegmentDma {
+                    extension: Some(extension.into_owner()),
+                    aggregate: cell.clone(),
+                })
+                .map_err(|_| EIO)?;
+            entries.push(Submission::new(Owner::Segment(owner), command), GFP_ATOMIC)?;
+        }
+        if entries.len() != usize::from(count.get()) {
+            return Err(EIO);
+        }
+        // All allocation, encoding, and token issuance is finished before
+        // taking the original skb. Failures above never consume input.
+        aggregate.prepared_mut().ok_or(EIO)?.packet = input.take();
+        *cell.state.lock() = Some(aggregate);
+        Ok(PreparedTso {
+            entries,
+            aggregate: cell,
+            boot: self.boot,
+            activity: Some(activity),
+        })
+    }
+}
+
+impl Tcl {
+    /// Atomically submit all segments or leave every extension and the
+    /// shared owner prepared for a retry on any of the four TCL rings.
+    pub fn submit_tso<M: Copy>(
+        &mut self,
+        owners: &mut packets::Tx<Owner<M>>,
+        prepared: &mut PreparedTso<'_, M>,
+        account: impl FnOnce(Charge<M>, &[Submission<Owner<M>>]),
+    ) -> Result<u32> {
+        if prepared.boot != self.boot || owners.boot() != self.boot {
+            return Err(EINVAL);
+        }
+        let ring = self.ring.as_mut().ok_or(EINVAL)?;
+        let pool = owners.pool(u16::from(self.index))?;
+        ring.refresh().map_err(|_| EIO)?;
+        ring.reclaim_consumed();
+        let manager = wireless_ath12k::release_layout::WAVE7
+            .tx(self.index)
+            .map_err(|_| EINVAL)?
+            .manager;
+        for entry in prepared.entries.as_mut_slice() {
+            let command = tcl::Command {
+                return_manager: manager,
+                ..entry.command()
+            };
+            if !entry.replace_command(command) {
+                return Err(EINVAL);
+            }
+        }
+        let result = {
+            let mut aggregate = prepared.aggregate.state.lock();
+            let aggregate = aggregate.as_mut().ok_or(EINVAL)?;
+            aggregate.submit(
+                pool,
+                ring,
+                prepared.entries.as_mut_slice(),
+                |io, slot, bytes| io.write(slot, 0, bytes),
+                |entries| account(prepared.aggregate.charge, entries),
+            )
+        };
+        match result {
+            Ok(count) => {
+                drop(prepared.activity.take());
+                Ok(count)
+            }
+            Err(tx_aggregate::SubmitError::Tx(
+                SubmitError::RingFull
+                | SubmitError::RingBusy
+                | SubmitError::Pool(cookie_pool::Error::Exhausted),
+            )) => Err(EBUSY),
+            Err(_) => Err(EIO),
+        }
     }
 }

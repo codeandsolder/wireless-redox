@@ -60,6 +60,17 @@ impl<T> Segment<T> {
         self.index
     }
 
+    #[must_use = "locate the exact aggregate and extension owner"]
+    pub const fn extension(&self) -> &T {
+        &self.extension
+    }
+
+    /// Mutate only this segment's private extension owner, not its identity.
+    /// The adapter can finish DMA cleanup before acquiring aggregate state.
+    pub const fn extension_mut(&mut self) -> &mut T {
+        &mut self.extension
+    }
+
     /// Recover the extension when an unpublished preparation is abandoned.
     #[must_use = "retire the returned extension resource"]
     pub fn into_extension(self) -> T {
@@ -137,6 +148,15 @@ impl<T> Aggregate<T> {
             State::Prepared(_) => None,
             State::Published { remaining, .. } => Some(remaining),
             State::Finished => Some(0),
+        }
+    }
+
+    /// Complete fallible adapter preparation before transferring the packet.
+    /// Published shared resources cannot be accessed through this method.
+    pub const fn prepared_mut(&mut self) -> Option<&mut T> {
+        match &mut self.state {
+            State::Prepared(shared) => Some(shared),
+            _ => None,
         }
     }
 

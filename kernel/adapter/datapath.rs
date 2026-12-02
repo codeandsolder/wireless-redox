@@ -256,7 +256,7 @@ pub trait Sink<T>: Send + Sync + 'static {
     fn tx_retired(&self, result: TxResult<T>);
     fn tx_notification(&self, completion: wbm::Completion);
     fn tx_invalid(&self, completion: wbm::Completion, reason: cookie::Error);
-    fn tx_aborted(&self, owner: T);
+    fn tx_aborted(&self, owner: T, proof: &Quiesced);
     fn rx(&self, packet: rx_msdu::Packet<'_, RxPacket>, metadata: rx_compact::Metadata);
     fn rx_rejected(&self, failure: rx_poll::Failure<Error>);
     fn fragment(&self, input: rx_fragment::Input<RxPacket>) -> Option<ReturnRequest>;
@@ -320,6 +320,7 @@ impl Common {
 }
 
 pub struct RadioOwners<T> {
+    pub device: Arc<tx_skb::Device>,
     pub tx: packets::Tx<T>,
     pub tcl: [Tcl; 4],
     pub tx_rings: [TxRing<T>; 4],
@@ -330,7 +331,8 @@ pub struct RadioOwners<T> {
 
 impl<T> RadioOwners<T> {
     fn matches(&self, boot: BootIdentity, routing: &Arc<Routing>) -> bool {
-        self.tx.boot() == boot
+        self.device.boot() == boot
+            && self.tx.boot() == boot
             && (0u8..4)
                 .zip(&self.tcl)
                 .all(|(index, ring)| ring.identity() == (boot, index))
@@ -355,6 +357,7 @@ pub struct Radio<T, S> {
     boot: BootIdentity,
     chip: Chip,
     pools: Arc<Pools>,
+    device: Arc<tx_skb::Device>,
     tx: Slot<packets::Tx<T>>,
     tcl: [Slot<Tcl>; 4],
     tx_rings: [Slot<TxRing<T>>; 4],
@@ -386,6 +389,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
                 boot,
                 chip,
                 pools,
+                device: input.as_ref().ok_or(EINVAL)?.device.clone(),
                 tx: slot()?,
                 tcl: four()?,
                 tx_rings: four()?,
@@ -460,25 +464,62 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
             command.release(proof, |aborted| self.sink.reo_aborted(aborted))
         })?;
         with(&self.tx, |tx| {
-            tx.release(proof, |owner| self.sink.tx_aborted(owner))
+            tx.release(proof, |owner| self.sink.tx_aborted(owner, proof))
         })?;
         self.sink.release(proof)
     }
 }
 
-impl<M: Copy + Send + 'static, S: Sink<tx_skb::Mapped<M>>> Radio<tx_skb::Mapped<M>, S> {
+impl<M: Copy + Send + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::Owner<M>, S> {
+    pub fn prepare(
+        &self,
+        input: &mut Option<tx_skb::Skb>,
+        context: M,
+        policy: wireless_ath12k::tx_packet::Policy,
+        mode: wireless_ath12k::tcl::ExtensionMode,
+    ) -> Result<tx_skb::Prepared<'_, M>> {
+        let activity = self.admission.enter().map_err(|_| EBUSY)?;
+        self.device.prepare(activity, input, context, policy, mode)
+    }
+
+    pub fn prepare_tso(
+        &self,
+        input: &mut Option<tx_skb::Skb>,
+        context: M,
+        policy: wireless_ath12k::tx_packet::Policy,
+    ) -> Result<tx_skb::PreparedTso<'_, M>> {
+        let activity = self.admission.enter().map_err(|_| EBUSY)?;
+        self.device.prepare_tso(activity, input, context, policy)
+    }
+
     /// Select a TCL ring only at publication. EBUSY leaves the exact
     /// original prepared packet available to retry another ring.
     pub fn submit(
         &self,
         index: u8,
-        packet: &mut tx_skb::Prepared<M>,
+        packet: &mut tx_skb::Prepared<'_, M>,
         account: impl FnOnce(tx_skb::Charge<M>, wireless_ath12k::cookie_pool::Identity),
     ) -> Result<wireless_ath12k::cookie_pool::Identity> {
         let _activity = self.admission.enter().map_err(|_| EBUSY)?;
         let ring = self.tcl.get(usize::from(index)).ok_or(EINVAL)?;
         with(ring, |ring| {
             self.with_tx(|owners| ring.submit(owners, packet, account))
+        })
+    }
+
+    pub fn submit_tso(
+        &self,
+        index: u8,
+        packet: &mut tx_skb::PreparedTso<'_, M>,
+        account: impl FnOnce(
+            tx_skb::Charge<M>,
+            &[wireless_ath12k::tx_owner::Submission<tx_skb::Owner<M>>],
+        ),
+    ) -> Result<u32> {
+        let _activity = self.admission.enter().map_err(|_| EBUSY)?;
+        let ring = self.tcl.get(usize::from(index)).ok_or(EINVAL)?;
+        with(ring, |ring| {
+            self.with_tx(|owners| ring.submit_tso(owners, packet, account))
         })
     }
 }
