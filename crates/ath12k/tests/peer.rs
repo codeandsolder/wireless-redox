@@ -562,6 +562,41 @@ fn association_requires_exact_published_link_and_handles_reassociation() -> Resu
     })
 }
 
+fn complete_firmware_association(
+    table: &mut Registry<'_>,
+    station: wireless_ath12k::peer::StationId,
+    link: LinkId,
+    a: LinkSpec,
+    ticket: Ticket,
+    mld: MloPeerMap,
+    wmi_first: bool,
+) -> Result<(), Error> {
+    if wmi_first {
+        assert_eq!(confirm(table, a), Ok(Receipt::AssociationPending(ticket)));
+        assert_eq!(confirm(table, a), Err(Error::WrongOperation));
+        assert_eq!(table.associated(link), Ok(false));
+        assert_eq!(
+            table.map_mld(5, boot(5), mld),
+            Ok(MldReceipt {
+                station,
+                association: Some(ticket)
+            })
+        );
+    } else {
+        assert_eq!(
+            table.map_mld(5, boot(5), mld),
+            Ok(MldReceipt {
+                station,
+                association: None
+            })
+        );
+        assert_eq!(table.associated(link), Ok(false));
+        assert_eq!(table.activate(link), Err(Error::WrongPhase));
+        assert_eq!(confirm(table, a), Ok(Receipt::Associated(ticket)));
+    }
+    Ok(())
+}
+
 #[test]
 fn mld_map_and_wmi_confirmation_in_either_order_across_group() -> Result<(), Error> {
     use wireless_ath12k::wmi_assoc::Partner;
@@ -637,29 +672,7 @@ fn mld_map_and_wmi_confirmation_in_either_order_across_group() -> Result<(), Err
             table.cancel(first)?;
             let ticket = publish_assoc(table, l0, &params)?;
             assert_eq!(table.begin_delete(l1), Err(Error::Busy));
-            if wmi_first {
-                assert_eq!(confirm(table, a), Ok(Receipt::AssociationPending(ticket)));
-                assert_eq!(confirm(table, a), Err(Error::WrongOperation));
-                assert_eq!(table.associated(l0), Ok(false));
-                assert_eq!(
-                    table.map_mld(5, boot(5), mld),
-                    Ok(MldReceipt {
-                        station,
-                        association: Some(ticket)
-                    })
-                );
-            } else {
-                assert_eq!(
-                    table.map_mld(5, boot(5), mld),
-                    Ok(MldReceipt {
-                        station,
-                        association: None
-                    })
-                );
-                assert_eq!(table.associated(l0), Ok(false));
-                assert_eq!(table.activate(l0), Err(Error::WrongPhase));
-                assert_eq!(confirm(table, a), Ok(Receipt::Associated(ticket)));
-            }
+            complete_firmware_association(table, station, l0, a, ticket, mld, wmi_first)?;
             assert_eq!(table.associated(l0), Ok(true));
             assert_eq!(table.timeout(ticket), Err(Error::WrongOperation));
             table.activate(l0)?;
