@@ -343,3 +343,195 @@ fn unexpected_dma_restart_faults_before_programming_rings() -> Result<(), String
     assert_eq!(backend.get(OUTER), 0);
     Ok(())
 }
+
+mod plane {
+    use super::*;
+    use std::{cell::RefCell, num::NonZeroU64, rc::Rc};
+    use wireless_mt7925::{
+        boot::Control,
+        mmio::Address,
+        plane::{Disposition, Error as PlaneError, Plane, Schedule},
+        session::Epoch,
+    };
+
+    #[derive(Debug, Clone, Default)]
+    struct Bus(Rc<RefCell<Mock>>);
+
+    impl Io for Bus {
+        type Error = usize;
+
+        fn read32(&mut self, offset: u32) -> Result<u32, usize> {
+            self.0.borrow_mut().read32(offset)
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), usize> {
+            self.0.borrow_mut().write32(offset, value)
+        }
+    }
+
+    fn setup() -> Result<(Plane<Bus>, Bus), String> {
+        let bus = Bus::default();
+        let epoch = Epoch {
+            device: NonZeroU64::MIN,
+            generation: NonZeroU64::MIN,
+        };
+        let mut plane = Plane::new(epoch, Registers::new(bus.clone(), 0x20_0000));
+        check(plane.begin_stop())?;
+        assert!(check(plane.poll_stopped())?);
+        check(plane.configure(memories()?, true))?;
+        check(plane.transaction(|regs, _| {
+            for kind in [RingKind::RxMcu, RingKind::RxData] {
+                regs.write(Address::Bar(kind.spec().registers.cpu_index), 8)
+                    .map_err(wireless_mt7925::boot::Error::Register)?;
+            }
+            Ok(())
+        }))?;
+        check(plane.start())?;
+        Ok((plane, bus))
+    }
+
+    fn inject(
+        plane: &mut Plane<Bus>,
+        bus: &Bus,
+        status: u32,
+        wake: bool,
+    ) -> Result<wireless_mt7925::plane::Dispatch, String> {
+        {
+            let mut io = bus.0.borrow_mut();
+            let previous = io.get(STATUS);
+            io.set(STATUS, previous | status);
+            io.set(MCU_STATUS, u32::from(wake));
+        }
+        check(plane.interrupt())?.ok_or_else(|| "interrupt not admitted".to_owned())
+    }
+
+    #[test]
+    fn tx_progress_does_not_wait_for_busy_command_reap() -> Result<(), String> {
+        let (mut plane, bus) = setup()?;
+        let first = inject(&mut plane, &bus, 1 << 4, false)?;
+        assert!(first.tx_progress);
+        assert_eq!(
+            first.schedule[0],
+            Some(Schedule {
+                poll: Poll::Tx,
+                delayed: false
+            })
+        );
+        assert_eq!(bus.0.borrow().get(ENABLE), ALL);
+        let work = check(plane.begin(Poll::Tx))?.ok_or("TX work")?;
+        assert_eq!(plane.begin(Poll::Tx), Err(PlaneError::Busy));
+        let next = inject(&mut plane, &bus, 1 << 25, false)?;
+        assert!(next.tx_progress);
+        assert!(next.schedule[0].is_some());
+        let third = inject(&mut plane, &bus, 1 << 26, false)?;
+        assert!(third.tx_progress);
+        assert_eq!(third.schedule, [None; 3]);
+        assert_eq!(bus.0.borrow().get(ENABLE), ALL);
+        assert_eq!(check(plane.finish(work, Disposition::Retry))?, None);
+        let queued = check(plane.begin(Poll::Tx))?.ok_or("coalesced IRQ")?;
+        assert_ne!(work, queued);
+        assert_eq!(
+            plane.finish(work, Disposition::Idle),
+            Err(PlaneError::WrongTicket)
+        );
+        assert_eq!(check(plane.finish(queued, Disposition::Idle))?, None);
+        assert_eq!(check(plane.begin(Poll::Tx))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn rx_retains_mask_for_budget_and_retry_then_handles_deferred_wake() -> Result<(), String> {
+        let (mut plane, bus) = setup()?;
+        let initial = inject(&mut plane, &bus, RX_DATA | RX_MCU, false)?;
+        assert!(initial.schedule[1].is_some() && initial.schedule[2].is_some());
+        assert_eq!(bus.0.borrow().get(ENABLE), ALL & !(RX_DATA | RX_MCU));
+        let data = check(plane.begin(Poll::RxData))?.ok_or("data")?;
+        let mcu = check(plane.begin(Poll::RxMcu))?.ok_or("MCU")?;
+        assert_eq!(
+            check(plane.finish(data, Disposition::More))?,
+            Some(Schedule {
+                poll: Poll::RxData,
+                delayed: false
+            })
+        );
+        assert_eq!(check(plane.begin(Poll::RxData))?, Some(data));
+        let wake = inject(&mut plane, &bus, SW | RX_DATA, true)?;
+        assert_eq!(wake.acknowledged, SW);
+        assert_eq!(wake.schedule, [None; 3]);
+        assert_eq!(
+            check(plane.finish(data, Disposition::Retry))?,
+            Some(Schedule {
+                poll: Poll::RxData,
+                delayed: true
+            })
+        );
+        assert_eq!(check(plane.begin(Poll::RxData))?, Some(data));
+        assert_eq!(
+            check(plane.finish(data, Disposition::Idle))?,
+            Some(Schedule {
+                poll: Poll::RxData,
+                delayed: false
+            })
+        );
+        let again = check(plane.begin(Poll::RxData))?.ok_or("deferred wake")?;
+        assert_ne!(data, again);
+        assert_eq!(check(plane.finish(again, Disposition::Idle))?, None);
+        assert_eq!(bus.0.borrow().get(ENABLE), ALL & !RX_MCU);
+        assert_eq!(check(plane.finish(mcu, Disposition::Idle))?, None);
+        assert_eq!(bus.0.borrow().get(ENABLE), ALL);
+        Ok(())
+    }
+
+    #[test]
+    fn close_cancels_admission_without_claiming_dma_quiescence() -> Result<(), String> {
+        let (mut plane, bus) = setup()?;
+        assert_eq!(plane.begin_stop(), Err(PlaneError::AdmissionOpen));
+        inject(&mut plane, &bus, RX_MCU | RX_DATA | (1 << 4), false)?;
+        let rx = check(plane.begin(Poll::RxMcu))?.ok_or("RX ticket")?;
+        check(plane.close())?;
+        assert!(plane.is_closed());
+        assert_eq!(plane.dma_state(), State::Quiescing);
+        assert_eq!(bus.0.borrow().get(ENABLE), 0);
+        assert_eq!(bus.0.borrow().get(OUTER), 0);
+        assert_eq!(bus.0.borrow().get(GLOBAL) & 5, 5);
+        assert_eq!(check(plane.finish(rx, Disposition::More))?, None);
+        assert_eq!(check(plane.begin(Poll::Tx))?, None);
+        assert_eq!(check(plane.begin(Poll::RxData))?, None);
+        assert_eq!(check(plane.interrupt())?, None);
+        assert_eq!(
+            plane.transaction(|_, _| Ok(())),
+            Err(wireless_mt7925::boot::Error::Closed)
+        );
+        assert_eq!(plane.start(), Err(PlaneError::Closed));
+        check(plane.begin_stop())?;
+        assert!(check(plane.poll_stopped())?);
+        assert_eq!(plane.dma_state(), State::Idle);
+        Ok(())
+    }
+    #[test]
+    fn idle_mcu_event_kicks_maintenance_without_tx_interrupt() -> Result<(), String> {
+        let (mut plane, bus) = setup()?;
+        let rx = inject(&mut plane, &bus, RX_MCU, false)?;
+        assert!(!rx.tx_progress);
+        let work = check(plane.begin(Poll::RxMcu))?.ok_or("RX work")?;
+        assert_eq!(check(plane.finish(work, Disposition::Idle))?, None);
+        assert_eq!(
+            check(plane.request_maintenance())?,
+            Some(Schedule {
+                poll: Poll::Tx,
+                delayed: false
+            })
+        );
+        assert_eq!(check(plane.request_maintenance())?, None);
+        assert_eq!(bus.0.borrow().get(ENABLE), ALL);
+        let first = check(plane.begin(Poll::Tx))?.ok_or("maintenance")?;
+        assert!(check(plane.request_maintenance())?.is_some());
+        assert_eq!(check(plane.finish(first, Disposition::Retry))?, None);
+        let second = check(plane.begin(Poll::Tx))?.ok_or("new maintenance")?;
+        assert_ne!(first, second);
+        assert_eq!(check(plane.finish(second, Disposition::Idle))?, None);
+        check(plane.close())?;
+        assert_eq!(plane.request_maintenance(), Err(PlaneError::Closed));
+        Ok(())
+    }
+}

@@ -11,7 +11,7 @@ use kernel::{
     bindings,
     prelude::*,
     sync::{Arc, lock::Lock},
-    workqueue::{self, DelayedWork, Work, WorkItem},
+    workqueue::{self, DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
     ce_hw::PIPE_COUNT,
@@ -20,7 +20,7 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
-pub(super) use super::irq_lock::IrqSave;
+pub(super) use super::irq_lock::{IrqSave, flush};
 
 /// The gate is private to the set of live, exclusively registered lines.
 /// No caller may independently change their IRQ disable depth.
@@ -162,19 +162,6 @@ impl<S: Service> Worker<S> {
 
     fn flush(&self) {
         flush(&self.work);
-    }
-}
-
-/// Force a pending delayed callback to run and join it. Unlike cancellation,
-/// this allows the Rust WorkItem trampoline to reclaim its queued Arc.
-pub(super) fn flush<T: WorkItem>(work: &DelayedWork<T>) {
-    // SAFETY: the caller holds the pinned worker alive; the work pointer
-    // is embedded in this exact DelayedWork for the synchronous flush.
-    unsafe {
-        let work = DelayedWork::raw_as_work(core::ptr::from_ref(work));
-        let work = Work::raw_get(work);
-        let delayed = kernel::container_of!(work, bindings::delayed_work, work);
-        let _ = bindings::flush_delayed_work(delayed);
     }
 }
 
