@@ -21,6 +21,7 @@ use wireless_ath12k::{
     htc_ingress::{self, Event, Ingress},
     qmi_session, ring_io,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError},
+    wmi_init,
 };
 
 use super::{
@@ -192,6 +193,36 @@ impl<P: Protocol> Controller<P> {
             .map(Some)
     }
 
+    /// Map the discovered WMI INIT after HAL and REO setup has completed.
+    /// The same CE publication transaction advances its response barrier.
+    pub fn prepare_init(
+        &self,
+        plan: wmi_init::Plan,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let pipe = transport
+                .binding(plan.endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_init(plan)?)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(pipe, Some(ticket), frame.into_reservation(), mapped)
+    }
+
+    /// Observe the accepted radio only after Unified Ready, not INIT TX.
+    pub fn radio_ready(
+        &self,
+    ) -> core::result::Result<Option<transport::RadioReady>, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.radio_ready())
+    }
+
     /// Reserve service credits and map the full encoded HTC frame outside
     /// the transport lock. The pipe comes from the negotiated binding.
     pub fn prepare_service(
@@ -203,6 +234,9 @@ impl<P: Protocol> Controller<P> {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let transport = ingress.transport_mut()?;
+            if transport.radio_ready().is_none() {
+                return Err(transport::Error::RadioNotReady.into());
+            }
             let pipe = transport
                 .binding(endpoint)
                 .ok_or(transport::Error::UnboundEndpoint)?

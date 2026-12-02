@@ -1143,3 +1143,142 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
     assert_eq!(ingress.next_control().err(), Some(Error::Closed));
     Ok(())
 }
+
+#[path = "support/wmi_init.rs"]
+mod wmi_fixture;
+
+#[test]
+fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result<(), String> {
+    use transport::{ControlPhase, Inbound};
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let plan = wmi_fixture::plan(PIPE.boot, endpoint)?;
+    let cancelled = check(transport.prepare_init(plan))?;
+    check(transport.cancel(cancelled.into_reservation()))?;
+    assert_eq!(transport.control_phase(), ControlPhase::Running);
+    assert_eq!(transport.available(endpoint), 8);
+    let frame = check(transport.prepare_init(plan))?;
+    let ticket = frame.ticket();
+    let len = check(u16::try_from(frame.bytes().len()))?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, len)?.ok_or("buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.control_phase(), ControlPhase::Prepared);
+    assert_eq!(transport.radio_ready(), None);
+    assert_eq!(transport.available(endpoint), 6);
+    assert_eq!(transport.reserved(endpoint), 2);
+    assert_eq!(
+        transport.timeout(ticket),
+        Err(transport::Error::ControlState)
+    );
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending))?,
+        1
+    );
+    assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
+    assert_eq!(transport.reserved(endpoint), 0);
+    let reply = wmi_fixture::ready(endpoint, 0)?;
+    assert_eq!(
+        transport.receive(STALE.boot, 2, &reply),
+        Err(transport::Error::WrongBoot)
+    );
+    assert_eq!(
+        transport.receive(PIPE.boot, 1, &reply),
+        Err(transport::Error::WrongPipe)
+    );
+    assert_eq!(transport.radio_ready(), None);
+    assert!(matches!(
+        check(transport.receive(PIPE.boot, 2, &reply))?,
+        Inbound::Service {
+            service: Service::WMI,
+            ..
+        }
+    ));
+    let ready = transport.radio_ready().ok_or("unified ready")?;
+    assert_eq!(ready.plan(), &plan);
+    assert_eq!(ready.radio().firmware_pdev, 42);
+    assert_eq!(ready.mac(), [2, 0x22, 0x33, 0x44, 0x55, 0x66]);
+    assert_eq!(ready.total_peers(), 137);
+    assert_eq!(transport.available(endpoint), 8);
+    assert_eq!(
+        transport.prepare_init(plan).err(),
+        Some(transport::Error::RadioAlreadyReady)
+    );
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &reply),
+        Err(transport::Error::ControlState)
+    );
+    assert_eq!(transport.available(endpoint), 8);
+    assert_eq!(transport.radio_ready(), None);
+    Ok(())
+}
+
+#[test]
+fn wmi_ready_before_publication_or_after_rejection_never_grants_radio() -> Result<(), String> {
+    use transport::{ControlPhase, Error};
+    for published in [false, true] {
+        let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+        let stale = wmi_fixture::plan(STALE.boot, endpoint)?;
+        assert_eq!(transport.prepare_init(stale).err(), Some(Error::WrongBoot));
+        let plan = wmi_fixture::plan(PIPE.boot, endpoint)?;
+        let frame = check(transport.prepare_init(plan))?;
+        let reply = wmi_fixture::ready(endpoint, 7)?;
+        if published {
+            check(transport.published(frame.into_reservation()))?;
+            assert_eq!(
+                transport.receive(PIPE.boot, 2, &reply),
+                Err(Error::WmiReady(
+                    wireless_ath12k::wmi_startup::Error::Rejected(7)
+                ))
+            );
+        } else {
+            assert_eq!(
+                transport.receive(PIPE.boot, 2, &reply),
+                Err(Error::ControlState)
+            );
+            check(transport.cancel(frame.into_reservation()))?;
+        }
+        assert_eq!(transport.control_phase(), ControlPhase::Faulted);
+        assert_eq!(transport.radio_ready(), None);
+        assert_eq!(transport.available(endpoint), if published { 6 } else { 8 });
+        assert_eq!(
+            transport.prepare_init(plan).err(),
+            Some(Error::ControlState)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
+    let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let plan = wmi_fixture::plan(PIPE.boot, endpoint)?;
+    let frame = check(transport.prepare_init(plan))?;
+    let stale = frame.ticket();
+    check(transport.cancel(frame.into_reservation()))?;
+    let frame = check(transport.prepare_init(plan))?;
+    let ticket = frame.ticket();
+    check(transport.published(frame.into_reservation()))?;
+    assert_eq!(
+        transport.timeout(stale),
+        Err(transport::Error::ControlState)
+    );
+    check(transport.timeout(ticket))?;
+    assert_eq!(transport.radio_ready(), None);
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Faulted);
+    Ok(())
+}
