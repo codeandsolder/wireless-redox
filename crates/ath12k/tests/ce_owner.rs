@@ -1282,3 +1282,160 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
     assert_eq!(transport.control_phase(), transport::ControlPhase::Faulted);
     Ok(())
 }
+
+fn radio_initialized() -> Result<(Transport, Endpoint), String> {
+    let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let plan = wmi_fixture::plan(PIPE.boot, wmi)?;
+    let init = check(transport.prepare_init(plan))?;
+    check(transport.published(init.into_reservation()))?;
+    check(transport.receive(PIPE.boot, 2, &wmi_fixture::ready(wmi, 0)?))?;
+    let endpoint = transport
+        .service_endpoint(Service::HTT)
+        .ok_or("HTT endpoint")?;
+    Ok((transport, endpoint))
+}
+
+#[test]
+fn htt_version_is_owned_by_ce_publication_and_direct_receive() -> Result<(), String> {
+    use transport::{ControlPhase, Error, Inbound};
+    use wireless_ath12k::htt::{MetadataVersion, Version};
+    let (mut transport, endpoint) = radio_initialized()?;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let cancelled = check(transport.prepare_htt_version(MetadataVersion::V1))?;
+    check(transport.cancel(cancelled.into_reservation()))?;
+    let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    assert_eq!(&frame.bytes()[8..], &MetadataVersion::V2.request());
+    let ticket = frame.ticket();
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, 16)?.ok_or("buffer")?,
+        reservation: frame.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(TX_PIPE, &mut transport, &mut pending),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.control_phase(), ControlPhase::Prepared);
+    assert_eq!(transport.htt_version(), None);
+    assert_eq!(transport.timeout(ticket), Err(Error::ControlState));
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending))?,
+        1
+    );
+    assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
+    let reply = [0, 7, 3, 0];
+    assert_eq!(
+        transport.receive(STALE.boot, 5, &reply),
+        Err(Error::WrongBoot)
+    );
+    assert_eq!(transport.htt_version(), None);
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 5, &reply))?,
+        Inbound::RawHtt(&reply)
+    );
+    let version = transport.htt_version().ok_or("accepted version")?;
+    assert_eq!(version.boot(), PIPE.boot);
+    assert_eq!(version.metadata(), MetadataVersion::V2);
+    assert_eq!(version.version(), Version { major: 3, minor: 7 });
+    assert_eq!(transport.available(endpoint), 0);
+    assert_eq!(
+        transport.prepare_htt_version(MetadataVersion::V1).err(),
+        Some(Error::HttAlreadyReady)
+    );
+    assert_eq!(
+        transport.receive(PIPE.boot, 5, &reply),
+        Err(Error::ControlState)
+    );
+    assert_eq!(transport.htt_version(), None);
+    Ok(())
+}
+
+#[test]
+fn htt_version_requires_initialized_radio_and_matching_endpoint() -> Result<(), String> {
+    use transport::{Error, Inbound};
+    use wireless_ath12k::htt::MetadataVersion;
+    let (mut transport, _) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    assert_eq!(
+        transport.prepare_htt_version(MetadataVersion::V2).err(),
+        Some(Error::RadioNotReady)
+    );
+    let (mut transport, endpoint) = radio_initialized()?;
+    let frame = check(transport.prepare_htt_version(MetadataVersion::V1))?;
+    check(transport.published(frame.into_reservation()))?;
+    let payload = [0, 1, 3, 0];
+    let header = check(wireless_ath12k::htc::Header::tx(
+        endpoint,
+        payload.len(),
+        0,
+        false,
+    ))?;
+    let mut reply = header.to_wire().to_vec();
+    reply.extend_from_slice(&payload);
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &reply),
+        Err(Error::WrongPipe)
+    );
+    assert_eq!(transport.htt_version(), None);
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 1, &reply))?,
+        Inbound::Service {
+            endpoint,
+            service: Service::HTT,
+            payload: &payload,
+            poll_tx_pipe: 4
+        }
+    );
+    assert_eq!(
+        transport.htt_version().ok_or("version")?.metadata(),
+        MetadataVersion::V1
+    );
+    Ok(())
+}
+
+#[test]
+fn unsupported_or_premature_htt_version_faults_the_epoch() -> Result<(), String> {
+    use transport::{ControlPhase, Error};
+    use wireless_ath12k::htt::{MetadataVersion, Version};
+    for published in [false, true] {
+        let (mut transport, _) = radio_initialized()?;
+        let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+        let reply = [0, 2, 4, 0];
+        if published {
+            check(transport.published(frame.into_reservation()))?;
+            assert_eq!(
+                transport.receive(PIPE.boot, 5, &reply),
+                Err(Error::UnsupportedHttVersion(Version { major: 4, minor: 2 }))
+            );
+        } else {
+            assert_eq!(
+                transport.receive(PIPE.boot, 5, &reply),
+                Err(Error::ControlState)
+            );
+            check(transport.cancel(frame.into_reservation()))?;
+        }
+        assert_eq!(transport.control_phase(), ControlPhase::Faulted);
+        assert_eq!(transport.radio_ready(), None);
+        assert_eq!(transport.htt_version(), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn htt_version_timeout_rejects_late_confirmation() -> Result<(), String> {
+    use transport::Error;
+    use wireless_ath12k::htt::MetadataVersion;
+    let (mut transport, _) = radio_initialized()?;
+    let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    let ticket = frame.ticket();
+    check(transport.published(frame.into_reservation()))?;
+    check(transport.timeout(ticket))?;
+    assert_eq!(
+        transport.receive(PIPE.boot, 5, &[0, 0, 3, 0]),
+        Err(Error::ControlState)
+    );
+    assert_eq!(transport.htt_version(), None);
+    Ok(())
+}

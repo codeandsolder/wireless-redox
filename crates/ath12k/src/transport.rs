@@ -9,6 +9,7 @@
 
 use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
+    htt,
     qmi_wlan::{Configuration, Route, RouteError},
     wmi, wmi_init, wmi_startup,
 };
@@ -43,6 +44,10 @@ pub enum Error {
     WmiReady(wmi_startup::Error),
     RadioAlreadyReady,
     RadioNotReady,
+    HttNotReady,
+    HttAlreadyReady,
+    HttVersion(htt::Error),
+    UnsupportedHttVersion(htt::Version),
     InvalidWmiCount,
     CreditAllocationOverflow,
     InvalidService,
@@ -106,9 +111,16 @@ pub struct ControlTicket {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operation {
-    Connect { service: Service, pipes: (u8, u8) },
+    Connect {
+        service: Service,
+        pipes: (u8, u8),
+    },
     Setup,
     WmiInit(wmi_init::Plan),
+    HttVersion {
+        endpoint: Endpoint,
+        metadata: htt::MetadataVersion,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,6 +151,7 @@ pub struct CommandFrame<const N: usize> {
 
 pub type ControlFrame = CommandFrame<20>;
 pub type InitFrame = CommandFrame<{ wmi_init::INIT_BYTES + 8 }>;
+pub type HttVersionFrame = CommandFrame<16>;
 
 impl<const N: usize> CommandFrame<N> {
     #[must_use = "map the complete encoded frame before transferring its reservation"]
@@ -349,6 +362,32 @@ impl RadioReady {
     }
 }
 
+/// Accepted HTT target version and the TCL metadata format selected in its
+/// published request. Firmware ring configuration still follows this step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HttVersion {
+    boot: BootIdentity,
+    version: htt::Version,
+    metadata: htt::MetadataVersion,
+}
+
+impl HttVersion {
+    #[must_use = "correlate datapath setup to the current firmware epoch"]
+    pub const fn boot(self) -> BootIdentity {
+        self.boot
+    }
+
+    #[must_use = "inspect the accepted target version"]
+    pub const fn version(self) -> htt::Version {
+        self.version
+    }
+
+    #[must_use = "encode TCL descriptors with the negotiated metadata format"]
+    pub const fn metadata(self) -> htt::MetadataVersion {
+        self.metadata
+    }
+}
+
 /// Fixed-size endpoint state, initialized from the HTC ready event.
 #[derive(Debug)]
 pub struct Transport {
@@ -361,6 +400,7 @@ pub struct Transport {
     lane: Lane,
     serial: u64,
     radio_ready: Option<RadioReady>,
+    htt_version: Option<HttVersion>,
 }
 
 impl Transport {
@@ -417,6 +457,7 @@ impl Transport {
             lane: Lane::Connecting,
             serial: 0,
             radio_ready: None,
+            htt_version: None,
         })
     }
 
@@ -533,6 +574,51 @@ impl Transport {
         }
     }
 
+    /// Prepare the reference HTT version request after Unified Ready.
+    /// Normal operation uses TCL metadata V2; factory test mode uses V1.
+    ///
+    /// # Errors
+    /// Rejects requests before WMI initialization, missing HTT binding,
+    /// duplicate version negotiation, and an occupied control lane.
+    pub fn prepare_htt_version(
+        &mut self,
+        metadata: htt::MetadataVersion,
+    ) -> Result<HttVersionFrame, Error> {
+        if self.radio_ready.is_none() {
+            return Err(Error::RadioNotReady);
+        }
+        if self.htt_version.is_some() {
+            return Err(Error::HttAlreadyReady);
+        }
+        let endpoint = self
+            .service_endpoint(Service::HTT)
+            .ok_or(Error::MissingService)?;
+        self.prepare_command(
+            Operation::HttVersion { endpoint, metadata },
+            endpoint,
+            &metadata.request(),
+        )
+    }
+
+    /// Resolve a negotiated endpoint without assuming a firmware endpoint ID.
+    #[must_use = "route service messages through the negotiated endpoint"]
+    pub fn service_endpoint(&self, service: Service) -> Option<Endpoint> {
+        (0..htc::ENDPOINT_COUNT)
+            .filter_map(Endpoint::new)
+            .find(|endpoint| {
+                self.binding(*endpoint)
+                    .is_some_and(|binding| binding.service == service)
+            })
+    }
+
+    #[must_use = "configure firmware rings only after HTT version negotiation"]
+    pub const fn htt_version(&self) -> Option<HttVersion> {
+        match self.lane {
+            Lane::Running => self.htt_version,
+            _ => None,
+        }
+    }
+
     fn prepare_control(
         &mut self,
         operation: Operation,
@@ -548,7 +634,7 @@ impl Transport {
         payload: &[u8],
     ) -> Result<CommandFrame<N>, Error> {
         let expected = match operation {
-            Operation::WmiInit(_) => Lane::Running,
+            Operation::WmiInit(_) | Operation::HttVersion { .. } => Lane::Running,
             _ => Lane::Connecting,
         };
         if self.lane != expected {
@@ -731,7 +817,9 @@ impl Transport {
 
     const fn publish_command(&mut self, command: Command) {
         self.lane = match command.operation {
-            Operation::Connect { .. } | Operation::WmiInit(_) => Lane::Awaiting(command),
+            Operation::Connect { .. } | Operation::WmiInit(_) | Operation::HttVersion { .. } => {
+                Lane::Awaiting(command)
+            }
             Operation::Setup => Lane::Running,
         };
     }
@@ -784,7 +872,7 @@ impl Transport {
                 Retirement::Published => self.publish_command(command),
                 Retirement::Cancelled => {
                     self.lane = match command.operation {
-                        Operation::WmiInit(_) => Lane::Running,
+                        Operation::WmiInit(_) | Operation::HttVersion { .. } => Lane::Running,
                         _ => Lane::Connecting,
                     };
                 }
@@ -883,7 +971,12 @@ impl Transport {
             .ok_or(Error::WrongPipe)?;
         match profile.receive {
             crate::ce_profile::Receive::Htc => self.receive_htc(pipe, bytes),
-            crate::ce_profile::Receive::Htt => Ok(Inbound::RawHtt(bytes)),
+            crate::ce_profile::Receive::Htt => {
+                if bytes.first() == Some(&0) {
+                    self.accept_htt_version(None, bytes, None)?;
+                }
+                Ok(Inbound::RawHtt(bytes))
+            }
             crate::ce_profile::Receive::None => Ok(Inbound::Discard),
         }
     }
@@ -919,6 +1012,15 @@ impl Transport {
             }
             Inbound::Control(control)
         } else {
+            if binding.service == Service::HTT && frame.payload.first() == Some(&0) {
+                self.accept_htt_version(Some(endpoint), frame.payload, Some(frame.trailer))?;
+                return Ok(Inbound::Service {
+                    endpoint,
+                    service: binding.service,
+                    payload: frame.payload,
+                    poll_tx_pipe: binding.tx_pipe,
+                });
+            }
             if WMI_SERVICES.contains(&binding.service)
                 && frame.payload.first_chunk::<4>().is_some_and(|header| {
                     wmi::Header::from_wire(*header).id == wmi::MessageId::READY
@@ -990,6 +1092,65 @@ impl Transport {
             mac: ready.mac,
             total_peers: ready.total_peers,
             dscp_tables: ready.dscp_tables,
+        })
+    }
+
+    fn accept_htt_version(
+        &mut self,
+        endpoint: Option<Endpoint>,
+        payload: &[u8],
+        trailer: Option<Trailer<'_>>,
+    ) -> Result<(), Error> {
+        let result = self.validate_htt_version(endpoint, payload, trailer);
+        match result {
+            Ok(version) => {
+                self.htt_version = Some(version);
+                self.lane = Lane::Running;
+                Ok(())
+            }
+            Err(error) => {
+                self.lane = Lane::Faulted;
+                Err(error)
+            }
+        }
+    }
+
+    fn validate_htt_version(
+        &mut self,
+        endpoint: Option<Endpoint>,
+        payload: &[u8],
+        trailer: Option<Trailer<'_>>,
+    ) -> Result<HttVersion, Error> {
+        let Lane::Awaiting(Command {
+            operation:
+                Operation::HttVersion {
+                    endpoint: expected,
+                    metadata,
+                },
+            ..
+        }) = self.lane
+        else {
+            return Err(Error::ControlState);
+        };
+        // Both the HTC HTT service and the profile's direct CE5 callback
+        // feed the original target-to-host HTT message handler.
+        if endpoint.is_some_and(|endpoint| endpoint != expected) {
+            return Err(Error::InvalidService);
+        }
+        let htt::Event::Version(version) = htt::Event::parse(payload).map_err(Error::HttVersion)?
+        else {
+            return Err(Error::ControlState);
+        };
+        if !version.supported() {
+            return Err(Error::UnsupportedHttVersion(version));
+        }
+        if let Some(trailer) = trailer {
+            self.apply_credits(trailer)?;
+        }
+        Ok(HttVersion {
+            boot: self.boot,
+            version,
+            metadata,
         })
     }
 
