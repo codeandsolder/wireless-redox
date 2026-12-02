@@ -207,6 +207,18 @@ impl From<rx_admission::Error> for DeliveryError {
 }
 
 impl Queued {
+    /// Resolve station and key inventory before capturing any replay
+    /// evidence. The caller serializes lookup/capture with peer changes.
+    pub fn lookup(
+        packet: &Packet<'_, RxPacket>,
+        metadata: Metadata,
+        version: MetadataVersion,
+        registry: &Registry<'_>,
+    ) -> core::result::Result<rx_admission::Lookup, DeliveryError> {
+        let route = Route::from_packet(packet, version)?;
+        Ok(rx_admission::lookup(registry, route, metadata)?)
+    }
+
     /// Capture the current security identity, then release the ring's
     /// scratch slots while retaining every synchronized payload owner.
     pub fn capture<K>(
@@ -273,6 +285,12 @@ impl Complete {
     }
     pub fn parts(&self) -> &[Queued] {
         &self.packets
+    }
+}
+
+impl wireless_ath12k::rx_dispatch::Mpdu for Complete {
+    fn binding(&self) -> &Binding {
+        &self.binding
     }
 }
 
