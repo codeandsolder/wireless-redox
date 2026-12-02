@@ -6,9 +6,11 @@
 /// `MediaTek` PCI vendor identifier.
 pub const VENDOR_ID: u16 = 0x14c3;
 /// Linux firmware request path for the MT7925 WM RAM image.
-pub const RAM_FIRMWARE: &str = "mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin";
+pub const RAM_FIRMWARE: &core::ffi::CStr = c"mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin";
 /// Linux firmware request path for the MT7925 ROM patch.
-pub const ROM_PATCH: &str = "mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin";
+pub const ROM_PATCH: &core::ffi::CStr = c"mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin";
+/// Complete MT7925 BAR0 register aperture required by the fixed map.
+pub const BAR_BYTES: usize = 0x20_0000;
 /// Supported DMA address width for both coherent and streaming mappings.
 pub const DMA_ADDRESS_BITS: u32 = 32;
 /// Reference allocation size of each receive buffer before host metadata.

@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Compose a native data WFDMA ring and the firmware-owned TX token pool.
+//!
+//! The descriptor contains a TXD/TXP mapping, not the payload mappings.
+//! The ring keeps only the host ticket; the token pool owns ALL resources
+//! until both the ring consumer and firmware release have been observed.
+
+use crate::{
+    descriptor::{Buffer, TX_POINTER_BYTES, TxDescriptor},
+    pci::RingKind,
+    ring::{self, Ring},
+    session::Epoch,
+    token::{self, Completion, FirmwareProgress, Pool, ReserveError, Ticket},
+    txfree::Release,
+};
+
+/// Exact Connac3 TXD plus hardware TXP extent.
+pub const METADATA_BYTES: usize = 32 + TX_POINTER_BYTES;
+
+/// A failure requiring the caller to retain or recover the queue.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Error<E> {
+    /// Queue already faulted or draining.
+    Inactive,
+    /// Ring access or ownership failure.
+    Ring(ring::Error<E>),
+    /// Token ownership failure.
+    Token(token::Error),
+    /// Ring or token metadata disagrees with the publication inventory.
+    Inconsistent,
+}
+
+/// Data staging failure, including original resources on definite failure.
+#[derive(Debug, Eq, PartialEq)]
+pub enum StageError<E, M, T> {
+    /// The ring or token admission rejected the operation.
+    Queue(Error<E>),
+    /// Token allocation or resource builder failed.
+    Prepare(ReserveError<M>),
+    /// TXD/TXP mapping did not have the exact expected extent.
+    Metadata(T),
+    /// A descriptor write failed before publication; owner returned.
+    Descriptor {
+        /// Hardware/backend failure.
+        error: ring::Error<E>,
+        /// Original prepared packet and mappings.
+        owner: T,
+    },
+}
+
+/// One bounded WFDMA reap observation.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Reap<T> {
+    /// No more completed descriptors are visible.
+    Idle,
+    /// Consumed descriptor; firmware still owns the token.
+    Pending,
+    /// Both completion sources have arrived.
+    Complete(Completion<T>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Open,
+    Faulted,
+    Draining,
+}
+
+/// Exclusive data TX owner; serialize staging, publication and both
+/// completion paths under the same queue ownership boundary.
+#[derive(Debug)]
+pub struct Queue<B, S, P> {
+    ring: Ring<B, S>,
+    tokens: Pool<P>,
+    state: State,
+}
+
+impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, S, P> {
+    /// Bind an empty data ring and token inventory.
+    ///
+    /// # Errors
+    /// Wrong ring, outstanding descriptors, or occupied tokens; returns both
+    /// owners unchanged.
+    pub fn new(ring: Ring<B, S>, tokens: Pool<P>) -> Result<Self, (Ring<B, S>, Pool<P>)> {
+        if ring.kind() != RingKind::TxData
+            || ring.queued() != 0
+            || ring.available().is_err()
+            || tokens.occupied() != 0
+            || tokens.available() == 0
+        {
+            return Err((ring, tokens));
+        }
+        Ok(Self {
+            ring,
+            tokens,
+            state: State::Open,
+        })
+    }
+
+    /// Maximum number of additional packets that can currently be staged.
+    ///
+    /// # Errors
+    /// The queue is closed or the ring has faulted.
+    pub fn available(&self) -> Result<usize, Error<B::Error>> {
+        self.require_open()?;
+        Ok(self
+            .ring
+            .available()
+            .map_err(Error::Ring)?
+            .min(self.tokens.available()))
+    }
+
+    /// Device generation shared by all token and ring owners.
+    #[must_use = "match the queue with its device generation"]
+    pub const fn epoch(&self) -> Epoch {
+        self.tokens.epoch()
+    }
+
+    /// Number of resources still retained by the token pool.
+    #[must_use = "observe firmware and WFDMA completion pressure"]
+    pub fn occupied(&self) -> usize {
+        self.tokens.occupied()
+    }
+
+    fn require_open(&self) -> Result<(), Error<B::Error>> {
+        if self.state != State::Open {
+            return Err(Error::Inactive);
+        }
+        Ok(())
+    }
+
+    const fn token_failure(&mut self, error: token::Error) -> Error<B::Error> {
+        self.state = State::Faulted;
+        Error::Token(error)
+    }
+
+    /// Prepare one token-dependent TXD/TXP and original resource owner,
+    /// then write the WFDMA descriptor without publishing it.
+    ///
+    /// # Errors
+    /// No space, invalid metadata extent, builder/descriptor failure or
+    /// inconsistent ownership. A definite descriptor failure returns the
+    /// original owner for retry or release.
+    pub fn stage<M>(
+        &mut self,
+        build: impl FnOnce(u16) -> Result<(P::Owner, Buffer), M>,
+    ) -> Result<Ticket, StageError<B::Error, M, P::Owner>> {
+        self.require_open().map_err(StageError::Queue)?;
+        if self
+            .ring
+            .available()
+            .map_err(|error| StageError::Queue(Error::Ring(error)))?
+            == 0
+        {
+            return Err(StageError::Queue(Error::Ring(ring::Error::Full)));
+        }
+        let (ticket, metadata) = self
+            .tokens
+            .reserve_with(build)
+            .map_err(StageError::Prepare)?;
+        if usize::from(metadata.length()) != METADATA_BYTES {
+            let owner = self
+                .tokens
+                .cancel(ticket)
+                .map_err(|error| StageError::Queue(self.token_failure(error)))?;
+            return Err(StageError::Metadata(owner));
+        }
+        if let Err(failure) = self.ring.stage_tx(TxDescriptor::single(metadata), ticket) {
+            let owner = self
+                .tokens
+                .cancel(failure.owner)
+                .map_err(|error| StageError::Queue(self.token_failure(error)))?;
+            if self.ring.is_faulted() {
+                self.state = State::Faulted;
+            }
+            return Err(StageError::Descriptor {
+                error: failure.error,
+                owner,
+            });
+        }
+        Ok(ticket)
+    }
+
+    /// Cancel the last staged descriptor and return its unpublished owner.
+    ///
+    /// # Errors
+    /// Closed queue, ring failure or inconsistent token metadata.
+    pub fn cancel_last(&mut self) -> Result<Option<P::Owner>, Error<B::Error>> {
+        self.require_open()?;
+        let Some(ticket) = self.ring.cancel_last_staged().map_err(Error::Ring)? else {
+            return Ok(None);
+        };
+        self.tokens
+            .cancel(ticket)
+            .map(Some)
+            .map_err(|error| self.token_failure(error))
+    }
+
+    /// Publish the complete staged batch with one WFDMA producer update.
+    /// Mark every token first. If the pre-doorbell barrier fails, restore
+    /// prepared state and retain the staged batch for retry/cancellation.
+    /// An ambiguous producer write faults the queue and retains all owners.
+    ///
+    /// # Errors
+    /// Ring/backend failure or an inconsistent token/descriptor inventory.
+    pub fn publish(&mut self) -> Result<usize, Error<B::Error>> {
+        self.require_open()?;
+        let count = self.ring.queued() - self.ring.published();
+        if self.ring.staged_owners().count() != count {
+            self.state = State::Faulted;
+            return Err(Error::Inconsistent);
+        }
+        for ticket in self.ring.staged_owners().copied() {
+            if let Err(error) = self.tokens.check_prepared(ticket) {
+                self.state = State::Faulted;
+                return Err(Error::Token(error));
+            }
+        }
+        for ticket in self.ring.staged_owners().copied() {
+            if let Err(error) = self.tokens.publish(ticket) {
+                self.state = State::Faulted;
+                return Err(Error::Token(error));
+            }
+        }
+        match self.ring.publish() {
+            Ok(published) if published == count => Ok(published),
+            Ok(_) => {
+                self.state = State::Faulted;
+                Err(Error::Inconsistent)
+            }
+            Err(error) => {
+                if self.ring.is_faulted() {
+                    self.state = State::Faulted;
+                } else {
+                    for ticket in self.ring.staged_owners().copied() {
+                        if let Err(error) = self.tokens.undo_publish(ticket) {
+                            self.state = State::Faulted;
+                            return Err(Error::Token(error));
+                        }
+                    }
+                }
+                Err(Error::Ring(error))
+            }
+        }
+    }
+
+    /// Reap one WFDMA descriptor and apply its full host ticket.
+    ///
+    /// # Errors
+    /// Queue closed, backend failed, or token metadata is inconsistent.
+    pub fn reap(&mut self) -> Result<Reap<P::Owner>, Error<B::Error>> {
+        self.require_open()?;
+        let ticket = match self.ring.poll_tx() {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.state = State::Faulted;
+                return Err(Error::Ring(error));
+            }
+        };
+        let Some(ticket) = ticket else {
+            return Ok(Reap::Idle);
+        };
+        let completion = self
+            .tokens
+            .dma_done(ticket)
+            .map_err(|error| self.token_failure(error))?;
+        Ok(completion.map_or(Reap::Pending, Reap::Complete))
+    }
+
+    /// Apply one decoded firmware terminal indication, independently of
+    /// descriptor consumption. Unknown/duplicate IDs do not free an owner.
+    ///
+    /// # Errors
+    /// Queue closed, wrong generation, or unpublished token.
+    pub fn firmware_free(
+        &mut self,
+        epoch: Epoch,
+        release: Release,
+    ) -> Result<FirmwareProgress<P::Owner>, Error<B::Error>> {
+        self.require_open()?;
+        self.tokens
+            .firmware_free(epoch, release)
+            .map_err(Error::Token)
+    }
+
+    /// Close all ownership transitions after a real external epoch fence.
+    ///
+    /// # Errors
+    /// Fence belongs to a different device generation.
+    pub fn begin_drain_after_fence(&mut self, epoch: Epoch) -> Result<(), Error<B::Error>> {
+        self.tokens
+            .begin_drain_after_fence(epoch)
+            .map_err(Error::Token)?;
+        self.ring.begin_drain_after_fence();
+        self.state = State::Draining;
+        Ok(())
+    }
+
+    /// Drain all remaining descriptors and return one resource owner after
+    /// fencing. Descriptor tickets themselves own no DMA mappings.
+    ///
+    /// # Errors
+    /// Missing fence or inconsistent ring/token metadata.
+    pub fn drain_next(&mut self) -> Result<Option<P::Owner>, Error<B::Error>> {
+        if self.state != State::Draining {
+            return Err(Error::Inactive);
+        }
+        while self.ring.drain_next().map_err(Error::Ring)?.is_some() {}
+        self.tokens.drain_next().map_err(Error::Token)
+    }
+
+    /// Recover both metadata stores and the ring backend after fenced drain.
+    ///
+    /// # Errors
+    /// Queue not draining or still owns resources; returns the queue.
+    pub fn into_parts_after_drain(self) -> Result<(B, S, Pool<P>), Self> {
+        if self.state != State::Draining || self.tokens.occupied() != 0 || self.ring.queued() != 0 {
+            return Err(self);
+        }
+        let Self {
+            ring,
+            tokens,
+            state,
+        } = self;
+        let (backend, slots) = match ring.into_parts_after_drain() {
+            Ok(parts) => parts,
+            Err(ring) => {
+                return Err(Self {
+                    ring,
+                    tokens,
+                    state,
+                });
+            }
+        };
+        Ok((backend, slots, tokens))
+    }
+}

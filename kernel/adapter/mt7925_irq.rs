@@ -70,6 +70,14 @@ impl ControlPlane {
         )
     }
 
+    pub(crate) const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    pub(crate) fn dma_state(&self) -> dma::State {
+        self.state.lock().dma_state()
+    }
+
     pub(crate) fn port(this: &Arc<Self>) -> BootPort {
         BootPort(this.clone())
     }
@@ -308,6 +316,10 @@ impl<S: Service> Workers<S> {
             service,
             workers,
         })
+    }
+
+    pub(crate) fn control(&self) -> Arc<ControlPlane> {
+        self.control.clone()
     }
 
     /// After closing admission and synchronizing the IRQ registration, join

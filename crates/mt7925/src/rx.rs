@@ -119,7 +119,7 @@ impl<T> Frame<'_, T> {
     }
 
     /// Borrow each still-owned fragment in wire order.
-    pub fn fragments(&self) -> impl Iterator<Item = &Fragment<T>> {
+    pub fn fragments(&self) -> impl Iterator<Item = &Fragment<T>> + Clone {
         self.slots.iter().filter_map(Option::as_ref)
     }
 

@@ -9,10 +9,24 @@ use kernel::{
     sync::Arc,
 };
 
+/// Own the external resource claim and release the exact mapping created
+/// by that resource's bus API.
+pub(crate) trait MappingOwner: Send + Sync {
+    /// # Safety
+    /// Address is the unique still-live mapping produced by this owner.
+    unsafe fn unmap(&self, address: NonNull<c_void>);
+}
+
+enum Backing {
+    Platform,
+    Leased(Arc<dyn MappingOwner>),
+}
+
 /// An owned mapping of an exclusive platform resource. Arc references
 /// keep the CPU mapping alive until the last register/doorbell user leaves.
 pub(crate) struct MmioRegion {
     raw: IoRaw,
+    backing: Backing,
 }
 
 impl MmioRegion {
@@ -37,7 +51,41 @@ impl MmioRegion {
             }
         };
         // Failure drops Self and therefore the just-created mapping.
-        Ok(Arc::new(Self { raw }, GFP_KERNEL)?)
+        Ok(Arc::new(
+            Self {
+                raw,
+                backing: Backing::Platform,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    /// Take ownership of a bus-specific mapping and its resource lease.
+    ///
+    /// # Safety
+    /// The caller transfers the only mapping owner, for a live aligned
+    /// MMIO range of exactly bytes. The lease retains the resource claim
+    /// and knows the corresponding bus-specific unmap operation.
+    pub(crate) unsafe fn from_mapping(
+        address: NonNull<c_void>,
+        bytes: usize,
+        lease: Arc<dyn MappingOwner>,
+    ) -> Result<Arc<Self>> {
+        let raw = match IoRaw::new(address.as_ptr().addr(), bytes) {
+            Ok(raw) => raw,
+            Err(error) => {
+                // SAFETY: this is the unique mapping transferred by the caller.
+                unsafe { lease.unmap(address) };
+                return Err(error);
+            }
+        };
+        Ok(Arc::new(
+            Self {
+                raw,
+                backing: Backing::Leased(lease),
+            },
+            GFP_KERNEL,
+        )?)
     }
 
     pub(super) fn io(&self) -> &Io {
@@ -49,6 +97,17 @@ impl MmioRegion {
 impl Drop for MmioRegion {
     fn drop(&mut self) {
         // SAFETY: this object is the sole mapping owner; all Arc users are gone.
-        unsafe { bindings::iounmap(self.raw.addr() as *mut c_void) };
+        let address = self.raw.addr() as *mut c_void;
+        match &self.backing {
+            Backing::Platform => {
+                // SAFETY: this mapping came from ioremap.
+                unsafe { bindings::iounmap(address) };
+            }
+            Backing::Leased(lease) => {
+                // SAFETY: from_mapping required a unique non-null mapping
+                // and retained its matching bus-specific resource owner.
+                unsafe { lease.unmap(NonNull::new_unchecked(address)) };
+            }
+        }
     }
 }

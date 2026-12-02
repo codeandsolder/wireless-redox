@@ -275,6 +275,18 @@ impl<B: Io, S: Storage> Ring<B, S> {
         self.published
     }
 
+    /// Borrow the not-yet-published descriptor owners in producer order.
+    /// The caller can preflight the corresponding ownership transitions
+    /// before the single producer doorbell.
+    pub fn staged_owners(&self) -> impl Iterator<Item = &S::Owner> {
+        (0..self.staged).filter_map(|index| {
+            self.slots.slots()[self.offset(self.published + index)]
+                .0
+                .as_ref()
+                .map(|entry| &entry.owner)
+        })
+    }
+
     /// Whether the ring requires fenced recovery before reuse.
     #[must_use = "check whether device recovery is required"]
     pub fn is_faulted(&self) -> bool {

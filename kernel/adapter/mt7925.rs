@@ -8,6 +8,7 @@
 use core::{
     mem::ManuallyDrop,
     num::{NonZeroU16, NonZeroUsize},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use kernel::{
     device::{Bound, Device},
@@ -93,6 +94,10 @@ pub(crate) struct Fence {
 }
 
 impl Fence {
+    pub(crate) const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
     /// # Safety
     /// The PCI owner has stopped submissions, synchronized IRQ and NAPI,
     /// stopped/reset all device DMA and firmware access to this epoch's
@@ -131,21 +136,20 @@ impl Prepared {
         self.memory
     }
 
-    /// Once armed, the storage will not be freed implicitly even if register
-    /// setup fails. Arm before programming the coherent ring address.
-    pub(crate) fn arm(self, bar: &Bar) -> core::result::Result<HardwareRing, Self> {
+    /// Bind an unarmed coherent allocation to its exact BAR and epoch.
+    /// No device-visible ring addresses exist yet; failure or ordinary
+    /// destruction before arming releases the allocation normally.
+    pub(crate) fn bind(self, bar: &Bar) -> core::result::Result<HardwareRing, Self> {
         let last = self.memory.kind().spec().registers.dma_index as usize;
         if bar.epoch != self.epoch || last + 4 > bar.region.io().maxsize() {
             return Err(self);
         }
-        // SAFETY: the initialized coherent descriptor words must precede
-        // any MMIO register programming that makes them device-visible.
-        unsafe { wireless_redox_dma_wmb() };
         Ok(HardwareRing {
             epoch: self.epoch,
             memory: self.memory,
             allocation: ManuallyDrop::new(self.allocation),
-            bar: bar.region.clone(),
+            bar: ManuallyDrop::new(bar.region.clone()),
+            armed: AtomicBool::new(false),
         })
     }
 }
@@ -155,7 +159,8 @@ pub(crate) struct HardwareRing {
     epoch: Epoch,
     memory: RingMemory,
     allocation: ManuallyDrop<CoherentAllocation<u32>>,
-    bar: Arc<MmioRegion>,
+    bar: ManuallyDrop<Arc<MmioRegion>>,
+    armed: AtomicBool,
 }
 
 impl HardwareRing {
@@ -167,13 +172,29 @@ impl HardwareRing {
         self.memory
     }
 
+    /// Arm before publishing any coherent address. From this point an
+    /// accidental drop retains both the DMA allocation and the BAR lease.
+    pub(crate) fn arm(&self) {
+        // SAFETY: all initial descriptor words precede hardware publication.
+        unsafe { wireless_redox_dma_wmb() };
+        self.armed.store(true, Ordering::Release);
+    }
+
+    fn require_armed(&self) -> Result {
+        if self.armed.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(EINVAL)
+        }
+    }
+
     /// Consume only after Ring::into_parts_after_drain and a matching
     /// external device fence. A mismatched proof retains the allocation.
     pub(crate) fn release(self, fence: &Fence) -> core::result::Result<(), Self> {
         if fence.epoch != self.epoch {
             return Err(self);
         }
-        drop(ManuallyDrop::into_inner(self.allocation));
+        self.armed.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -190,10 +211,25 @@ impl HardwareRing {
     }
 }
 
+impl Drop for HardwareRing {
+    fn drop(&mut self) {
+        if !self.armed.load(Ordering::Acquire) {
+            // SAFETY: the ring was never device-visible, or release consumed
+            // a matching external fence after draining every mapping. These
+            // ManuallyDrop fields are extracted exactly once.
+            unsafe {
+                ManuallyDrop::drop(&mut self.allocation);
+                ManuallyDrop::drop(&mut self.bar);
+            }
+        }
+    }
+}
+
 impl ring::Io for HardwareRing {
     type Error = Error;
 
     fn write_descriptor(&mut self, index: usize, desc: RawDescriptor) -> Result {
+        self.require_armed()?;
         let base = self.index(index)?;
         let allocation = &*self.allocation;
         for (word, value) in desc.0.into_iter().enumerate() {
@@ -203,12 +239,14 @@ impl ring::Io for HardwareRing {
     }
 
     fn publish_barrier(&mut self) -> Result {
+        self.require_armed()?;
         // SAFETY: order coherent descriptor writes before the doorbell.
         unsafe { wireless_redox_dma_wmb() };
         Ok(())
     }
 
     fn write_producer(&mut self, index: usize) -> Result {
+        self.require_armed()?;
         self.index(index)?;
         let offset = self.memory.kind().spec().registers.cpu_index as usize;
         self.bar
@@ -217,17 +255,20 @@ impl ring::Io for HardwareRing {
     }
 
     fn read_consumer(&mut self) -> Result<u32> {
+        self.require_armed()?;
         let offset = self.memory.kind().spec().registers.dma_index as usize;
         self.bar.io().try_read32(offset)
     }
 
     fn consume_barrier(&mut self) -> Result {
+        self.require_armed()?;
         // SAFETY: the validated consumer observation precedes mapping release.
         unsafe { wireless_redox_dma_rmb() };
         Ok(())
     }
 
     fn read_rx_descriptor(&mut self, index: usize) -> Result<RawDescriptor> {
+        self.require_armed()?;
         let base = self.index(index)?;
         // Read done exactly once. Other writeback words are not observed
         // until the device has transferred ownership and the DMA acquire
@@ -504,6 +545,20 @@ impl ReceiveQueue {
 
     pub(crate) const fn kind(&self) -> RingKind {
         self.ring.kind()
+    }
+
+    pub(crate) const fn memory(&self) -> RingMemory {
+        self.ring.backend().memory()
+    }
+
+    pub(crate) fn arm(&self) {
+        self.ring.backend().arm();
+    }
+
+    pub(crate) fn fully_posted(&self) -> bool {
+        !self.faulted
+            && self.ring.published() == self.kind().capacity()
+            && self.ring.queued() == self.ring.published()
     }
 
     pub(crate) fn refill(

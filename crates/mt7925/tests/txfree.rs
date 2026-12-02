@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use wireless_mt7925::txfree::{Error, Header, Notification, Record, Release};
+
+fn frame(count: u16, version: u8, records: &[u32]) -> Vec<u8> {
+    let len = u16::try_from((records.len() + 2) * 4).unwrap_or_default();
+    let mut bytes = Vec::new();
+    for word in [
+        (6 << 27) | (u32::from(count) << 16) | u32::from(len),
+        u32::from(version) << 16,
+    ]
+    .into_iter()
+    .chain(records.iter().copied())
+    {
+        bytes.extend(word.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn pair_priority_status_sentinels_and_every_fragment_partition() -> Result<(), Error> {
+    let bytes = frame(
+        3,
+        4,
+        &[
+            0xc000_0000 | (0x123 << 12),
+            0x4000_0000 | (5 << 24) | (2 << 28),
+            0x7fff | (8191 << 15),
+            0x8000_0000 | (0x456 << 12),
+            0x456 | (0x789 << 15),
+            0xffff_ffff,
+        ],
+    );
+    let records = [
+        Record::Pair { wlan: 0x123 },
+        Record::Header {
+            wlan: Some(0x123),
+            attempts: 5,
+            status: 2,
+        },
+        Record::Tokens {
+            wlan: Some(0x123),
+            ids: [None, Some(8191)],
+        },
+        Record::Pair { wlan: 0x456 },
+        Record::Tokens {
+            wlan: Some(0x456),
+            ids: [Some(0x456), Some(0x789)],
+        },
+    ];
+    let releases = [
+        Release {
+            id: 8191,
+            wlan: Some(0x123),
+        },
+        Release {
+            id: 0x456,
+            wlan: Some(0x456),
+        },
+        Release {
+            id: 0x789,
+            wlan: Some(0x456),
+        },
+    ];
+    for first in 0..=bytes.len() {
+        for second in first..=bytes.len() {
+            let input = [&bytes[..first], &bytes[first..second], &bytes[second..]];
+            let notification = Notification::parse(input.into_iter())?;
+            assert_eq!(
+                notification.header(),
+                Header {
+                    count: 3,
+                    rx_bytes: 32,
+                    version: 4
+                }
+            );
+            assert_eq!(notification.records().collect::<Vec<_>>(), records);
+            assert_eq!(notification.releases().collect::<Vec<_>>(), releases);
+        }
+    }
+    let bytes = bytes.chunks(1);
+    assert_eq!(
+        Notification::parse(bytes)?.releases().collect::<Vec<_>>(),
+        releases
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_count_and_truncation_are_rejected_before_records_escape() {
+    let valid = frame(
+        3,
+        4,
+        &[0x8000_0000, 0x4000_0000, 1 | (2 << 15), 3 | (0x7fff << 15)],
+    );
+    for length in 0..valid.len() {
+        let result = Notification::parse(core::iter::once(&valid[..length]));
+        assert_eq!(
+            result.err(),
+            Some(if length < 8 {
+                Error::Header
+            } else {
+                Error::Truncated
+            })
+        );
+    }
+    let extra = frame(1, 4, &[1 | (2 << 15)]);
+    assert_eq!(
+        Notification::parse(core::iter::once(extra.as_slice())).err(),
+        Some(Error::Count)
+    );
+    let padding = frame(1, 4, &[0x3fff_ffff, 1 | (0x7fff << 15)]);
+    assert_eq!(
+        Notification::parse(core::iter::once(padding.as_slice()))
+            .map(|notice| notice.releases().count()),
+        Ok(1)
+    );
+    let mut wrong = valid;
+    wrong[3] = 0;
+    assert_eq!(
+        Notification::parse(core::iter::once(wrong.as_slice())).err(),
+        Some(Error::PacketType)
+    );
+}
+
+#[test]
+fn full_wire_id_version_and_statistics_domains() -> Result<(), Error> {
+    for version in 0..=15 {
+        let bytes = frame(0, version, &[0xffff_ffff]);
+        let result = Notification::parse(core::iter::once(bytes.as_slice()));
+        if version < 4 {
+            assert_eq!(result.err(), Some(Error::Version(version)));
+        } else {
+            assert_eq!(result?.records().count(), 0);
+        }
+    }
+    for id in 0..0x7fff_u16 {
+        let bytes = frame(1, 4, &[u32::from(id) | (0x7fff << 15)]);
+        let notice = Notification::parse(core::iter::once(bytes.as_slice()))?;
+        assert_eq!(notice.releases().next(), Some(Release { id, wlan: None }));
+    }
+    for attempts in 0..16_u8 {
+        for status in 0..4_u8 {
+            let bytes = frame(
+                1,
+                15,
+                &[
+                    0x4000_0000 | (u32::from(attempts) << 24) | (u32::from(status) << 28),
+                    0x7fff,
+                ],
+            );
+            let notice = Notification::parse(core::iter::once(bytes.as_slice()))?;
+            assert_eq!(
+                notice.records().next(),
+                Some(Record::Header {
+                    wlan: None,
+                    attempts,
+                    status
+                })
+            );
+        }
+    }
+    let records: Vec<_> = (0..511_u32)
+        .map(|id| id | ((id + 511) << 15))
+        .chain(core::iter::once(0x03fe | (0x7fff << 15)))
+        .collect();
+    let bytes = frame(1023, 4, &records);
+    assert_eq!(
+        Notification::parse(bytes.chunks(3))?.releases().count(),
+        1023
+    );
+    Ok(())
+}

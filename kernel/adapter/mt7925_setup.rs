@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Compose the native boot, PCI, mailbox and five WFDMA ring owners.
+//!
+//! Allocate before exposing descriptor addresses. Once addresses may be
+//! visible, failure returns the still-owned setup for explicit fenced
+//! retirement instead of implicitly freeing a hardware-owned mapping.
+
+use core::num::{NonZeroU16, NonZeroUsize};
+use kernel::{
+    device::{Bound, Core, Device},
+    pci,
+    prelude::*,
+    sync::Arc,
+};
+use wireless_mt7925::{
+    boot::{self, Boot, Time},
+    dma, dma_link,
+    firmware::PatchOutcome,
+    pci::{RingKind, RingMemory},
+    plane, ring, rx,
+    session::Epoch,
+};
+
+use super::{
+    mt7925::ReceiveSink,
+    mt7925::{
+        Bar, CommandRing, Fence, FragmentSlots, HardwareRing, LinuxTime, Prepared, ReceiveError,
+        ReceiveQueue, Slots,
+    },
+    mt7925_inbox::{Events, Mailbox},
+    mt7925_irq::{ControlPlane, Service},
+    mt7925_pci::{ImageFailure, Images, Registered, Resources},
+    mt7925_service::Engine,
+};
+
+pub(crate) type DataRing<T> = ring::Ring<HardwareRing, Slots<T>>;
+
+fn allocate_ring<T>(device: &Device<Bound>, bar: &Bar, kind: RingKind) -> Result<DataRing<T>> {
+    let prepared = Prepared::allocate(device, bar.epoch(), kind)?;
+    let memory = prepared.memory();
+    let slots = Slots::allocate(kind)?;
+    let backend = prepared.bind(bar).map_err(|_| EINVAL)?;
+    // No address has been published. The initial CPU-only ring is empty;
+    // configure below verifies hardware is stopped and sets both indices.
+    ring::Ring::new_after_reset(memory, slots, 0, backend).map_err(|_| EINVAL)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReceiveLimits {
+    pub(crate) fragments: NonZeroUsize,
+    pub(crate) bytes: NonZeroUsize,
+    pub(crate) extent: NonZeroU16,
+}
+
+fn allocate_receive(
+    device: &Device<Bound>,
+    bar: &Bar,
+    kind: RingKind,
+    limits: ReceiveLimits,
+) -> Result<ReceiveQueue> {
+    let ring = allocate_ring(device, bar, kind)?;
+    let assembly = rx::Assembler::new(FragmentSlots::allocate(limits.fragments)?, limits.bytes)
+        .map_err(|_| EINVAL)?;
+    ReceiveQueue::new(ring, assembly).map_err(|_| EINVAL)
+}
+
+/// All five owners together until ring programming and receive prefill
+/// succeed. Data TX metadata is supplied by the MAC/token layer.
+pub(crate) struct RingSet<T> {
+    pub(crate) data: DataRing<T>,
+    pub(crate) mcu: CommandRing,
+    pub(crate) firmware: CommandRing,
+    pub(crate) rx_mcu: ReceiveQueue,
+    pub(crate) rx_data: ReceiveQueue,
+}
+
+impl<T> RingSet<T> {
+    fn allocate(device: &Device<Bound>, bar: &Bar, limits: ReceiveLimits) -> Result<Self> {
+        Ok(Self {
+            data: allocate_ring(device, bar, RingKind::TxData)?,
+            mcu: allocate_ring(device, bar, RingKind::TxMcu)?,
+            firmware: allocate_ring(device, bar, RingKind::TxFirmware)?,
+            rx_mcu: allocate_receive(device, bar, RingKind::RxMcu, limits)?,
+            rx_data: allocate_receive(device, bar, RingKind::RxData, limits)?,
+        })
+    }
+
+    fn memories(&self) -> [RingMemory; 5] {
+        [
+            self.data.backend().memory(),
+            self.mcu.backend().memory(),
+            self.firmware.backend().memory(),
+            self.rx_mcu.memory(),
+            self.rx_data.memory(),
+        ]
+    }
+
+    fn arm(&self) {
+        self.data.backend().arm();
+        self.mcu.backend().arm();
+        self.firmware.backend().arm();
+        self.rx_mcu.arm();
+        self.rx_data.arm();
+    }
+
+    fn fully_posted(&self) -> bool {
+        self.rx_mcu.fully_posted() && self.rx_data.fully_posted()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Failure {
+    Kernel(Error),
+    Image(ImageFailure),
+    Boot(boot::Error<Error>),
+    Plane(plane::Error<Error>),
+    StopTimeout,
+    Refill { kind: RingKind, error: ReceiveError },
+    Download(boot::DownloadError<Error, dma_link::Error<Error, Error>>),
+    Start(super::mt7925_pci::StartFailure),
+}
+
+#[derive(Debug)]
+pub(crate) struct InitialRefill {
+    pub(crate) mcu: rx::Refill<Error>,
+    pub(crate) data: rx::Refill<Error>,
+}
+
+/// PCI/firmware and control owner independent of the installed ring workers.
+pub(crate) struct Context {
+    pub(crate) resources: Resources,
+    pub(crate) control: Arc<ControlPlane>,
+    pub(crate) mailbox: Arc<Mailbox>,
+    receive_extent: NonZeroU16,
+    boot: Boot,
+    images: Images,
+}
+
+impl Context {
+    pub(crate) const fn receive_extent(&self) -> NonZeroU16 {
+        self.receive_extent
+    }
+
+    /// Download using the exact installed command engine after IRQ and DMA
+    /// start. Ordinary MAC commands remain the caller's responsibility until
+    /// this operation reaches the firmware-ready state.
+    pub(crate) fn download<EV: Events, S: ReceiveSink, T, F>(
+        &mut self,
+        engine: &Engine<EV, S, T, F>,
+    ) -> core::result::Result<PatchOutcome, Failure> {
+        let images = self.images.parsed().map_err(Failure::Image)?;
+        let mut port = ControlPlane::port(&self.control);
+        let aspm = self.resources.aspm();
+        let outcome = engine
+            .command(|transport| {
+                self.boot
+                    .download(&mut port, &mut LinuxTime, transport, images, aspm)
+            })
+            .map_err(Failure::Kernel)?;
+        outcome.map_err(Failure::Download)
+    }
+}
+
+/// All fallible CPU allocation and image validation precedes ring arming.
+pub(crate) struct PreparedDevice<T> {
+    context: Context,
+    rings: RingSet<T>,
+}
+
+impl<T> PreparedDevice<T> {
+    pub(crate) fn prepare(
+        pdev: &pci::Device<Core>,
+        epoch: Epoch,
+        limits: ReceiveLimits,
+        records: NonZeroUsize,
+    ) -> core::result::Result<Self, Failure> {
+        if limits.extent.get() > wireless_mt7925::descriptor::DMA_LEN_MAX {
+            return Err(Failure::Kernel(EINVAL));
+        }
+        let mut resources = Resources::acquire(pdev, epoch).map_err(Failure::Kernel)?;
+        let images = Images::request(pdev).map_err(Failure::Image)?;
+        let mailbox =
+            Mailbox::allocate(epoch, records, limits.fragments).map_err(Failure::Kernel)?;
+        let bar = resources.take_bar().map_err(Failure::Kernel)?;
+        let device: &Device<Core> = pdev.as_ref();
+        let rings = RingSet::allocate(device, &bar, limits).map_err(Failure::Kernel)?;
+        let control = ControlPlane::new(bar, mailbox.clone()).map_err(Failure::Kernel)?;
+        Ok(Self {
+            context: Context {
+                resources,
+                control,
+                mailbox,
+                receive_extent: limits.extent,
+                boot: Boot::new(epoch.device),
+                images,
+            },
+            rings,
+        })
+    }
+
+    pub(crate) fn context(&mut self) -> &mut Context {
+        &mut self.context
+    }
+
+    /// # Safety
+    /// Probe/remove serialization is held, any previous generation has
+    /// been fenced, and no workers or command producers access these
+    /// rings. Keep this object on any error after arming.
+    pub(crate) unsafe fn reset_and_configure(
+        &mut self,
+    ) -> core::result::Result<boot::Chip, Failure> {
+        let context = &mut self.context;
+        if context.boot.state() != boot::State::Cold {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        let mut time = LinuxTime;
+        let mut port = ControlPlane::port(&context.control);
+        let chip = context
+            .boot
+            .reset_after_fence(
+                &mut port,
+                &mut time,
+                context.resources.epoch(),
+                context.resources.aspm(),
+            )
+            .map_err(Failure::Boot)?;
+        context.control.begin_stop().map_err(Failure::Plane)?;
+        let deadline = time.now_ms().saturating_add(100);
+        loop {
+            if context.control.poll_stopped().map_err(Failure::Plane)? {
+                break;
+            }
+            if time.now_ms() >= deadline {
+                return Err(Failure::StopTimeout);
+            }
+            time.sleep_ms(1);
+        }
+        self.rings.arm();
+        context
+            .control
+            .configure(self.rings.memories(), true)
+            .map_err(Failure::Plane)?;
+        Ok(chip)
+    }
+
+    /// Retry an allocation shortage without resetting producer indices.
+    /// On any ring fault the caller retains both queues for fenced drain.
+    pub(crate) fn prefill(&mut self) -> core::result::Result<InitialRefill, Failure> {
+        let extent = self.context.receive_extent;
+        if self.context.control.dma_state() != dma::State::Configured {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        let device = self.context.resources.device();
+        let mcu = self
+            .rings
+            .rx_mcu
+            .refill(device, extent, RingKind::RxMcu.capacity())
+            .map_err(|error| Failure::Refill {
+                kind: RingKind::RxMcu,
+                error,
+            })?;
+        let data = self
+            .rings
+            .rx_data
+            .refill(device, extent, RingKind::RxData.capacity())
+            .map_err(|error| Failure::Refill {
+                kind: RingKind::RxData,
+                error,
+            })?;
+        Ok(InitialRefill { mcu, data })
+    }
+
+    /// Transfer the fully posted rings for installation in the independent
+    /// command/RX/TX worker owners. No worker has been admitted yet.
+    pub(crate) fn into_ready(self) -> core::result::Result<(Context, RingSet<T>), Self> {
+        if self.context.control.dma_state() != dma::State::Configured || !self.rings.fully_posted()
+        {
+            return Err(self);
+        }
+        Ok((self.context, self.rings))
+    }
+
+    /// Failure recovery keeps the resource and ring owners available.
+    pub(crate) fn into_recovery(self) -> (Context, RingSet<T>) {
+        (self.context, self.rings)
+    }
+}
+
+/// Start the already registered worker engine, after all five owners have
+/// been installed and prefill has succeeded.
+pub(crate) unsafe fn start<S: Service>(
+    context: &Context,
+    registered: &Registered<S>,
+) -> core::result::Result<(), Failure> {
+    // SAFETY: the caller holds setup serialization and has installed
+    // the exact fully posted native ring owners in the registered engine.
+    unsafe { registered.start(&context.resources, &context.control) }.map_err(Failure::Start)
+}
+
+/// A failed retirement retains the ring or its coherent backend.
+pub(crate) enum RetireFailure<R> {
+    Ring(R),
+    Backend(HardwareRing),
+}
+
+/// Consume streaming owners before the matching coherent allocation.
+/// A DMA idle observation alone cannot authorize this operation.
+pub(crate) fn retire<T>(
+    mut ring: DataRing<T>,
+    fence: &Fence,
+) -> core::result::Result<(), RetireFailure<DataRing<T>>> {
+    if ring.backend().epoch() != fence.epoch() {
+        return Err(RetireFailure::Ring(ring));
+    }
+    ring.begin_drain_after_fence();
+    loop {
+        match ring.drain_next() {
+            Ok(Some(owner)) => drop(owner),
+            Ok(None) => break,
+            Err(_) => return Err(RetireFailure::Ring(ring)),
+        }
+    }
+    let (backend, _) = ring.into_parts_after_drain().map_err(RetireFailure::Ring)?;
+    backend.release(fence).map_err(RetireFailure::Backend)
+}
+
+pub(crate) fn retire_receive(
+    queue: ReceiveQueue,
+    fence: &Fence,
+) -> core::result::Result<(), RetireFailure<ReceiveQueue>> {
+    queue
+        .drain_after_fence(fence)
+        .map_err(RetireFailure::Ring)?
+        .release(fence)
+        .map_err(RetireFailure::Backend)
+}
