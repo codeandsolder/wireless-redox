@@ -32,6 +32,14 @@ impl MessageId {
     pub const VDEV_STARTED: Self = Self(0x5001);
     pub const VDEV_STOPPED: Self = Self(0x5002);
     pub const VDEV_DELETED: Self = Self(0x5006);
+    /// Create a link peer context.
+    pub const PEER_CREATE: Self = Self(0x6001);
+    /// Delete a link peer context.
+    pub const PEER_DELETE: Self = Self(0x6002);
+    /// Association confirmation event.
+    pub const PEER_ASSOCIATED: Self = Self(0x6006);
+    /// Peer deletion confirmation event.
+    pub const PEER_DELETED: Self = Self(0x6007);
 
     #[must_use = "the identifier must fit the wire field"]
     pub const fn new(value: u32) -> Option<Self> {

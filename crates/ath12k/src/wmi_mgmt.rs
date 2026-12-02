@@ -253,6 +253,7 @@ impl<'a> Received<'a> {
         if peer.boot != route.boot
             || peer.spec.device != route.device
             || peer.spec.pdev != route.pdev
+            || peer.spec.vif.radio.firmware_pdev != route.firmware_pdev
         {
             return Err(Error::WrongRadio);
         }

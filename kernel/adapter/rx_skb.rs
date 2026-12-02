@@ -314,7 +314,7 @@ impl Collector {
         };
         let progress = match self
             .assembly
-            .push(packet.binding, packet.metadata, packet.length())
+            .push(&packet.binding, packet.metadata, packet.length())
         {
             Ok(progress) => progress,
             Err(error) => {

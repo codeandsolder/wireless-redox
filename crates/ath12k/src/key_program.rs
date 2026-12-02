@@ -199,7 +199,7 @@ impl<'a> Transaction<'a> {
             .find(|step| step.peer.link == link)
             .ok_or(Error::WrongStep)?;
         Ok(Target {
-            vdev: u32::from(step.peer.spec.vdev),
+            vdev: step.peer.spec.vif.vdev,
             peer: step.peer.spec.address,
             index: self.operation.identity().index,
             kind: if matches!(self.operation.identity().scope, Scope::Pairwise { .. }) {

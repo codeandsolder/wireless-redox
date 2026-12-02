@@ -77,3 +77,12 @@ single doorbell. The typed ingress receipt includes the original incarnation
 and command serial. A failed start or exact published timeout closes the boot
 for recovery; unapplied reservations can still be cancelled. ID reuse requires
 an explicit drain from the platform after terminal firmware deletion.
+
+The peer registry reserves an exact VIF incarnation before encoding a peer
+create; the HTT map is not admissible before committed descriptor publication.
+Deletion closes packet admission before command preparation and retains peer
+and MLD IDs until both HTT unmap and address-qualified WMI response have
+arrived and dependent owners are drained. Unexpected unmap or timeout leaves
+an uncertain owner fenced until physical-producer shutdown. Peer publication
+preflight borrows the registry exclusively; the next adapter integration must
+hold that serialization across descriptor staging and the CE doorbell.
