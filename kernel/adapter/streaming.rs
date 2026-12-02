@@ -206,18 +206,50 @@ impl Tx {
         bytes: NonZeroU16,
         encode: impl FnOnce(&mut [u8]) -> Result,
     ) -> Result<Buffer<Self>> {
+        let owner = Self::prepare_raw(device, bytes, encode)?;
+        let window = owner._mapping.window()?;
+        Ok(Buffer::new(window, owner))
+    }
+
+    fn prepare_raw(
+        device: DeviceRef,
+        bytes: NonZeroU16,
+        encode: impl FnOnce(&mut [u8]) -> Result,
+    ) -> Result<Self> {
         let mut packet = Packet::allocate(bytes)?;
         encode(packet.initialize(bytes)?)?;
         packet.set_length(bytes.get());
         let mapping = Mapping::new(device, &mut packet, bytes, DataDirection::ToDevice)?;
-        let window = mapping.window()?;
-        Ok(Buffer::new(
-            window,
-            Self {
-                _mapping: mapping,
-                _packet: packet,
-            },
-        ))
+        Ok(Self {
+            _mapping: mapping,
+            _packet: packet,
+        })
+    }
+
+    /// The WFDMA backend shares skb allocation and the exact streaming-map
+    /// guard with CE, but validates its own 32-bit/14-bit wire geometry.
+    pub fn prepare_mt7925(
+        device: DeviceRef,
+        first: &[u8],
+        second: &[u8],
+    ) -> Result<wireless_mt7925::dma_link::Mapping<Self>> {
+        let length = first.len().checked_add(second.len()).ok_or(EOVERFLOW)?;
+        let bytes = u16::try_from(length)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .ok_or(EINVAL)?;
+        if bytes.get() > wireless_mt7925::descriptor::DMA_LEN_MAX {
+            return Err(EINVAL);
+        }
+        let owner = Self::prepare_raw(device, bytes, |target| {
+            let (a, b) = target.split_at_mut(first.len());
+            a.copy_from_slice(first);
+            b.copy_from_slice(second);
+            Ok(())
+        })?;
+        let buffer = wireless_mt7925::descriptor::Buffer::new(owner._mapping.address, length)
+            .map_err(|_| EOVERFLOW)?;
+        Ok(wireless_mt7925::dma_link::Mapping { buffer, owner })
     }
 }
 
@@ -240,6 +272,57 @@ impl Rx {
         let mapping = Mapping::new(device, &mut packet, extent, DataDirection::FromDevice)?;
         let window = mapping.window()?;
         Ok(Buffer::new(window, Self { mapping, packet }))
+    }
+
+    /// Map exactly the advertised WFDMA RX extent, not the allocator padding.
+    pub fn prepare_mt7925(
+        device: DeviceRef,
+        bytes: NonZeroU16,
+    ) -> Result<wireless_mt7925::dma_link::Mapping<Self>> {
+        if bytes.get() > wireless_mt7925::descriptor::DMA_LEN_MAX {
+            return Err(EINVAL);
+        }
+        let mut packet = Packet::allocate(bytes)?;
+        packet.initialize(bytes)?;
+        let mapping = Mapping::new(device, &mut packet, bytes, DataDirection::FromDevice)?;
+        let buffer =
+            wireless_mt7925::descriptor::Buffer::new(mapping.address, usize::from(bytes.get()))
+                .map_err(|_| EOVERFLOW)?;
+        Ok(wireless_mt7925::dma_link::Mapping {
+            buffer,
+            owner: Self { mapping, packet },
+        })
+    }
+
+    /// Consume the exact completed WFDMA mapping; no CPU slice exists before
+    /// unmap. A device drop indication returns no packet.
+    pub fn complete_mt7925(
+        self,
+        buffer: wireless_mt7925::descriptor::Buffer,
+        completion: wireless_mt7925::descriptor::RxCompletion,
+    ) -> core::result::Result<Option<CpuPacket>, SyncFailure<Self, Error>> {
+        if self.mapping.address != u64::from(buffer.address())
+            || self.mapping.bytes.get() != buffer.length()
+            || completion.len > buffer.length()
+        {
+            return Err(SyncFailure {
+                reason: EINVAL,
+                owner: self,
+            });
+        }
+        let Self {
+            mapping,
+            mut packet,
+        } = self;
+        drop(mapping);
+        if completion.drop {
+            return Ok(None);
+        }
+        packet.set_length(completion.len);
+        Ok(Some(CpuPacket {
+            packet,
+            bytes: completion.len,
+        }))
     }
 
     /// Pass directly to Received::sync. Unmap even malformed completions,

@@ -1,6 +1,6 @@
 # Native Kbuild integration probe
 
-This diagnostic module compiles the four existing no_std crates as kernel
+This diagnostic module compiles the five existing no_std crates as kernel
 objects using the selected kernel's Rust flags and generated core metadata.
 It links them and one C layout witness into a single GPL module. No Cargo
 userspace target, separate Rust runtime, raw packet pointer, or driver
@@ -99,3 +99,22 @@ The platform must supply the actual IRQ-domain inventory, hardware DMA
 stop/reset fence, protocol handler, firmware transport, and external
 NAPI and QRTR callback retirement. These modules remain subject to target
 Kbuild qualification; host CI qualifies only the native state machines.
+
+## MT7925 Linux adapter
+
+The probe also links the native MT7925 core as a real Kbuild object and
+type-checks `kernel/adapter/mt7925.rs`. The latter binds fixed WFDMA
+register blocks to an exclusive BAR mapping, allocates and initializes
+coherent descriptors, arms them before register publication, and retains
+coherent and streaming owners until explicit retirement. Its RX readback
+observes DMA-done once and applies the architecture's acquire barrier
+before the other descriptor fields. The shared streaming skb allocator
+and exact mapping guard are reused for the MT7925 32-bit/14-bit geometry.
+The metadata storage belongs to the ring, so it can move into a kernel
+worker without self-referential borrows. Device and epoch matching is
+required before a coherent allocation can be released.
+
+The diagnostic never invokes the hardware-facing paths. Actual PCI
+registration, IRQ/NAPI synchronization, wait queues, firmware request and
+live qualification are still required. The compile-only adapter needs a
+prepared target kernel; host Cargo CI qualifies the portable core.

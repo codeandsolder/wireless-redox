@@ -4,7 +4,7 @@
 use crate::{
     descriptor::{Buffer, DMA_LEN_MAX, TxDescriptor},
     pci::RingKind,
-    ring::{self, Ring},
+    ring::{self, Ring, Storage},
     session::Event,
     transport::{Link, MCU_TIMEOUT_MS, Publication, Received},
 };
@@ -101,7 +101,6 @@ pub enum Error<R, P> {
     PublicationCount,
 }
 
-type TxRing<'r, B, M> = Ring<'r, B, Owners<M>>;
 type Failure<B, P> = Error<<B as ring::Io>::Error, <P as Platform>::Error>;
 type PublishResult<B, P> = Result<(), Publication<Failure<B, P>>>;
 type Mapped<P> = Mapping<<P as Platform>::Mapping>;
@@ -109,20 +108,20 @@ type Mapped<P> = Mapping<<P as Platform>::Mapping>;
 /// Borrows the two exclusive WFDMA TX ring owners. RX ingress and the
 /// platform wait queue are separate from the ring publication path.
 #[derive(Debug)]
-pub struct DmaLink<'a, 'r, B, P: Platform> {
-    mcu: &'a mut TxRing<'r, B, P::Mapping>,
-    firmware: &'a mut TxRing<'r, B, P::Mapping>,
+pub struct DmaLink<'a, B, P: Platform, S: Storage<Owner = Owners<P::Mapping>>> {
+    mcu: &'a mut Ring<B, S>,
+    firmware: &'a mut Ring<B, S>,
     platform: &'a mut P,
 }
 
-impl<'a, 'r, B: ring::Io, P: Platform> DmaLink<'a, 'r, B, P> {
+impl<'a, B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>> DmaLink<'a, B, P, S> {
     /// Bind the command and raw firmware rings, not the data TX ring.
     ///
     /// # Errors
     /// Either ring is not the expected hardware queue.
     pub fn new(
-        mcu: &'a mut TxRing<'r, B, P::Mapping>,
-        firmware: &'a mut TxRing<'r, B, P::Mapping>,
+        mcu: &'a mut Ring<B, S>,
+        firmware: &'a mut Ring<B, S>,
         platform: &'a mut P,
     ) -> Result<Self, InitError> {
         if mcu.kind() != RingKind::TxMcu || firmware.kind() != RingKind::TxFirmware {
@@ -147,7 +146,9 @@ impl<'a, 'r, B: ring::Io, P: Platform> DmaLink<'a, 'r, B, P> {
     }
 }
 
-impl<B: ring::Io, P: Platform> Link for DmaLink<'_, '_, B, P> {
+impl<B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>> Link
+    for DmaLink<'_, B, P, S>
+{
     type Error = Failure<B, P>;
 
     fn publish(&mut self, ring: RingKind, header: &[u8], payload: &[u8]) -> PublishResult<B, P> {
@@ -191,8 +192,8 @@ impl<B: ring::Io, P: Platform> Link for DmaLink<'_, '_, B, P> {
     }
 }
 
-fn reap<B: ring::Io, P: Platform>(
-    ring: &mut TxRing<'_, B, P::Mapping>,
+fn reap<B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>>(
+    ring: &mut Ring<B, S>,
     platform: &mut P,
 ) -> Result<usize, Failure<B, P>> {
     let mut count = 0;
@@ -250,8 +251,8 @@ fn map<R, P: Platform>(
     Ok(mapping)
 }
 
-fn stage<B: ring::Io, P: Platform>(
-    ring: &mut TxRing<'_, B, P::Mapping>,
+fn stage<B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>>(
+    ring: &mut Ring<B, S>,
     platform: &mut P,
     mut segments: Segments<'_>,
 ) -> Result<(), Failure<B, P>> {
@@ -281,8 +282,8 @@ fn stage<B: ring::Io, P: Platform>(
     Ok(())
 }
 
-fn abort<B: ring::Io, P: Platform>(
-    ring: &mut TxRing<'_, B, P::Mapping>,
+fn abort<B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>>(
+    ring: &mut Ring<B, S>,
     platform: &mut P,
     primary: Failure<B, P>,
 ) -> Publication<Failure<B, P>> {
@@ -297,8 +298,8 @@ fn abort<B: ring::Io, P: Platform>(
     }
 }
 
-fn publish<B: ring::Io, P: Platform>(
-    ring: &mut TxRing<'_, B, P::Mapping>,
+fn publish<B: ring::Io, P: Platform, S: Storage<Owner = Owners<P::Mapping>>>(
+    ring: &mut Ring<B, S>,
     platform: &mut P,
     header: &[u8],
     payload: &[u8],

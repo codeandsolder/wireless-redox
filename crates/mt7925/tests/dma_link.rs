@@ -201,7 +201,7 @@ impl Platform for Mock {
     }
 }
 
-type TestRing<'a> = Ring<'a, Backend, Owners<usize>>;
+type TestRing<'a> = Ring<Backend, &'a mut [Slot<Owners<usize>>]>;
 
 fn check<T, E: core::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|error| format!("{error:?}"))

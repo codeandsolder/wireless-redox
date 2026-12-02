@@ -71,6 +71,13 @@ mod exception;
 #[path = "../adapter/napi.rs"]
 mod napi;
 
+#[allow(
+    dead_code,
+    reason = "compile-only MT7925 Linux DMA adapter qualification"
+)]
+#[path = "../adapter/mt7925.rs"]
+mod mt7925;
+
 module! {
     type: WirelessRedoxProbe,
     name: "wireless_redox_probe",
@@ -101,6 +108,18 @@ impl kernel::Module for WirelessRedoxProbe {
         let bytes = [1, 0, 0, 0];
         let message = Message::parse(&bytes).map_err(|_| EINVAL)?;
         if message.header.id != MessageId::SERVICE_READY {
+            return Err(EINVAL);
+        }
+        let mut mcu_header = [0; wireless_mt7925::mcu::LEGACY_HEADER_LEN];
+        let command = wireless_mt7925::mcu::Command::Legacy {
+            id: 4,
+            kind: wireless_mt7925::mcu::LegacyKind::Basic,
+            destination: wireless_mt7925::mcu::Destination::Network,
+        };
+        let encoded = command
+            .encode_header(wireless_mt7925::mcu::Sequence::FIRST, 4, &mut mcu_header)
+            .map_err(|_| EINVAL)?;
+        if encoded != mcu_header.len() || mcu_header[36] != 4 {
             return Err(EINVAL);
         }
         let mut attribute = [0; 8];
