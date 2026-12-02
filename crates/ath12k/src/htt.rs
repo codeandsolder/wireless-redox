@@ -9,15 +9,20 @@
 
 use core::num::NonZeroU16;
 
+/// HTT major protocol version supported by this implementation.
 pub const TARGET_MAJOR: u8 = 3;
 
+/// Host peer metadata format requested in the HTT version message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MetadataVersion {
+    /// Request metadata format version one.
     V1,
+    /// Request metadata format version two.
     V2,
 }
 
 impl MetadataVersion {
+    /// Encode the version request with the selected metadata format.
     #[must_use = "send the HTT version request before configuring rings"]
     pub const fn request(self) -> [u8; 8] {
         let version = match self {
@@ -28,30 +33,45 @@ impl MetadataVersion {
     }
 }
 
+/// Firmware HTT protocol version response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Version {
+    /// Major protocol version reported by firmware.
     pub major: u8,
+    /// Minor protocol version reported by firmware.
     pub minor: u8,
 }
 
 impl Version {
+    /// Whether the reported major protocol version is supported.
     #[must_use = "reject incompatible HTT major versions before configuring rings"]
     pub const fn supported(self) -> bool {
         self.major == TARGET_MAJOR
     }
 }
 
+/// HTT message decoding or ring setup validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Event does not contain its required wire fields.
     Truncated,
+    /// MAC index cannot fit the derived firmware physical-device field.
     InvalidMacId,
+    /// Descriptor size cannot be represented in wire words.
     InvalidEntrySize,
+    /// Ring entry count or total word size cannot be represented.
     InvalidRingSize,
+    /// Batch interrupt threshold exceeds its wire field.
     InvalidBatchThreshold,
+    /// Timer interrupt threshold exceeds its wire field.
     InvalidTimerThreshold,
+    /// Low-watermark threshold exceeds its wire field.
     InvalidLowThreshold,
+    /// Ring or pointer address is not word-aligned.
     UnalignedAddress,
+    /// Physical-device mask cannot represent the requested selection.
     InvalidPdevMask,
+    /// RX filter geometry or options are inconsistent.
     InvalidFilter,
 }
 
@@ -59,8 +79,11 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Direction {
+    /// Hardware produces entries consumed by host software.
     HardwareToSoftware = 0,
+    /// Host software produces entries consumed by hardware.
     SoftwareToHardware = 1,
+    /// Host software and firmware communicate through the ring.
     SoftwareToSoftware = 2,
 }
 
@@ -68,18 +91,31 @@ pub enum Direction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum RingId {
+    /// Host-provided receive data buffer ring.
     RxHostBuffer = 0,
+    /// Receive monitor status ring.
     RxMonitorStatus = 1,
+    /// Receive monitor buffer ring.
     RxMonitorBuffer = 2,
+    /// Receive monitor descriptor ring.
     RxMonitorDescriptor = 3,
+    /// Receive monitor destination ring.
     RxMonitorDestination = 4,
+    /// First host-to-firmware receive buffer ring.
     Host1ToFirmwareRxBuffer = 5,
+    /// Second host-to-firmware receive buffer ring.
     Host2ToFirmwareRxBuffer = 6,
+    /// Non-monitor receive destination ring.
     RxNonMonitorDestination = 7,
+    /// Secondary host receive buffer ring.
     RxHostBuffer2 = 8,
+    /// Host-provided transmit monitor buffer ring.
     TxMonitorHostBuffer = 9,
+    /// Transmit monitor destination ring.
     TxMonitorHostDestination = 10,
+    /// Host-provided receive monitor buffer ring.
     RxMonitorHostBuffer = 11,
+    /// Host-facing receive monitor destination ring.
     RxMonitorHostDestination = 12,
 }
 
@@ -87,12 +123,19 @@ pub enum RingId {
 /// seven roles; HAL profile selection decides the buffer-refill topology.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
+    /// Ordinary receive buffer refill role.
     RxBuffer,
+    /// Firmware-facing receive buffer refill role.
     FirmwareRefill,
+    /// Ordinary receive destination role.
     RxDestination,
+    /// Receive monitor buffer supply role.
     MonitorBuffer,
+    /// Receive monitor status-buffer supply role.
     MonitorStatus,
+    /// Receive monitor destination role.
     MonitorDestination,
+    /// Receive monitor descriptor supply role.
     MonitorDescriptor,
 }
 
@@ -111,10 +154,14 @@ impl Role {
     }
 }
 
+/// Wire ring identity and physical-device routing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Route {
+    /// Firmware ring identifier.
     pub id: RingId,
+    /// Firmware-defined producer and consumer direction.
     pub direction: Direction,
+    /// Physical-device selector encoded in the HTT command.
     pub pdev: u8,
 }
 
@@ -173,51 +220,76 @@ impl Geometry {
         })
     }
 
+    /// Validated physical ring entry count.
     #[must_use = "the DMA ring must contain the negotiated entry count"]
     pub const fn entries(self) -> NonZeroU16 {
         self.entries
     }
 
+    /// Validated descriptor stride in bytes.
     #[must_use = "the descriptor stride is used by the DMA ring"]
     pub const fn entry_bytes(self) -> u16 {
         (self.entry_words as u16) * 4
     }
 }
 
+/// Byte-swap options encoded in ring setup or filter selection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Swaps {
+    /// Enable MSI byte swapping.
     pub msi: bool,
+    /// Enable host/firmware data byte swapping.
     pub host_firmware: bool,
+    /// Enable TLV byte swapping.
     pub tlv: bool,
 }
 
+/// Firmware prefetch interval selector.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Prefetch {
+    /// Disable prefetch.
     #[default]
     Disabled = 0,
+    /// Prefetch at the one-microsecond interval.
     Us1 = 1,
+    /// Prefetch at the four-microsecond interval.
     Us4 = 2,
+    /// Prefetch at the eight-microsecond interval.
     Us8 = 3,
+    /// Prefetch at the sixteen-microsecond interval.
     Us16 = 4,
 }
 
+/// Firmware ring interrupt configuration.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Interrupt {
+    /// Interrupt batch threshold in descriptors.
     pub batch_entries: u32,
+    /// Interrupt timer threshold in microseconds.
     pub timer_us: u32,
+    /// Select level-sensitive interrupt behavior.
     pub level: bool,
+    /// Optional low-watermark threshold in entries.
     pub low_threshold: Option<u16>,
+    /// Firmware prefetch interval selector.
     pub prefetch: Prefetch,
+    /// Request a firmware response to ring setup.
     pub response_required: bool,
 }
 
+/// Original DMA addresses for a host-facing ring and its interrupt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Addresses {
+    /// Device-visible descriptor ring base.
     pub ring: u64,
+    /// Device-visible head-pointer address.
     pub head: u64,
+    /// Device-visible tail-pointer address.
     pub tail: u64,
+    /// Assigned MSI doorbell address.
     pub msi: u64,
+    /// Assigned MSI message data.
     pub msi_data: u32,
 }
 
@@ -225,10 +297,15 @@ pub struct Addresses {
 /// are responsible for alignment stronger than the wire's word alignment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RingSetup {
+    /// Firmware ring identity, direction and physical-device selector.
     pub route: Route,
+    /// Validated ring size and descriptor geometry.
     pub geometry: Geometry,
+    /// Original allocated ring, pointer and MSI addresses.
     pub addresses: Addresses,
+    /// Byte-swap configuration.
     pub swaps: Swaps,
+    /// Interrupt thresholds and response policy.
     pub interrupt: Interrupt,
 }
 
@@ -309,34 +386,58 @@ pub const fn ppdu_stats_request(pdev_mask: u8, soc: bool, tags: u16) -> Result<[
     Ok([0x11, (pdev_mask << 1) | soc as u8, lo, hi])
 }
 
+/// Optional hardware identity supplied by newer peer-map events.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerHardware {
+    /// Hardware address-search-table hash.
     pub ast_hash: u16,
+    /// Hardware peer identifier.
     pub hardware_peer: u16,
 }
 
+/// Normalized firmware link-peer mapping event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerMap {
+    /// Firmware virtual-device identifier.
     pub vdev: u8,
+    /// Firmware link-peer identifier.
     pub peer: u16,
+    /// Link-peer MAC address.
     pub address: [u8; 6],
+    /// Optional hardware peer and address-search identity.
     pub hardware: Option<PeerHardware>,
 }
 
 /// An MLD peer identity is not a link peer ID with a magic validity bit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MloPeerMap {
+    /// Firmware multi-link peer identifier.
     pub firmware_id: u16,
+    /// Multi-link device MAC address.
     pub address: [u8; 6],
 }
 
+/// Decoded HTT event retaining unknown message bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event<'a> {
+    /// Firmware protocol version response.
     Version(Version),
+    /// Link-peer mapping notification.
     LinkMap(PeerMap),
-    LinkUnmap { peer: u16 },
+    /// Link-peer unmapping notification.
+    LinkUnmap {
+        /// Firmware link-peer identifier to unmap.
+        peer: u16,
+    },
+    /// Multi-link peer mapping notification.
     MloMap(MloPeerMap),
-    Unknown { id: u8, bytes: &'a [u8] },
+    /// Unrecognized HTT event retained for diagnostics or dispatch.
+    Unknown {
+        /// Original HTT event type identifier.
+        id: u8,
+        /// Complete original event bytes.
+        bytes: &'a [u8],
+    },
 }
 
 fn peer_address(body: &[u8]) -> Result<[u8; 6], Error> {
@@ -407,40 +508,62 @@ impl<'a> Event<'a> {
 /// Explicit offsets in the RX buffer, in bytes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RxOffsets {
+    /// Packet payload offset.
     pub packet: u16,
+    /// Captured wireless header offset.
     pub header: u16,
+    /// MPDU-end TLV offset.
     pub mpdu_end: u16,
+    /// MPDU-start TLV offset.
     pub mpdu_start: u16,
+    /// MSDU-end TLV offset.
     pub msdu_end: u16,
+    /// MSDU-start TLV offset.
     pub msdu_start: u16,
+    /// Attention TLV offset.
     pub attention: u16,
 }
 
 /// Selected compact TLV words. Both start and MSDU-end masks must be nonzero.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CompactMasks {
+    /// MPDU-start compact word-selection mask.
     pub mpdu_start: u16,
+    /// MPDU-end compact word-selection mask.
     pub mpdu_end: u8,
+    /// MSDU-end compact word-selection mask.
     pub msdu_end: u32,
 }
 
+/// Encoded RX ring selection command size in bytes.
 pub const RX_FILTER_BYTES: usize = 68;
 
 /// RX ring selection, independent of the number of descriptors in the ring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RxFilter {
+    /// Firmware ring identity and physical-device selection.
     pub route: Route,
+    /// Byte-swap configuration for the selected RX ring.
     pub swaps: Swaps,
+    /// Receive buffer size in bytes.
     pub buffer_bytes: u16,
     /// Management, control and data capture lengths, in firmware units.
     pub capture_lengths: [u8; 3],
+    /// Raw packet-category and subtype selection flags.
     pub packet_flags: [u32; 4],
+    /// Raw receive TLV selection bitmap.
     pub tlvs: u32,
+    /// Optional explicit RX buffer offsets.
     pub offsets: Option<RxOffsets>,
+    /// Optional compact receive metadata word masks.
     pub compact: Option<CompactMasks>,
+    /// Optional firmware receive-drop threshold.
     pub drop_threshold: Option<u16>,
+    /// Raw per-category receive logging enables.
     pub logs: [bool; 3],
+    /// Optional packet TLV offset override.
     pub packet_tlv_offset: Option<u16>,
+    /// Whether monitor capture is enabled.
     pub monitor_enabled: bool,
 }
 
