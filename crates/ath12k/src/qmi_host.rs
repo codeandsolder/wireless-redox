@@ -8,24 +8,38 @@ use core::num::NonZeroU64;
 
 use crate::qmi::{Error as WireError, Header, Kind, MessageId, encode_fields};
 
+/// Maximum number of physical chips advertised by the WLFW MLO schema.
 pub const MAX_CHIPS: usize = 3;
+/// Maximum hardware radio links advertised by one physical chip.
 pub const MAX_LINKS_PER_CHIP: u8 = 2;
 
+/// Discovered physical chip and its position in the hardware-link topology.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Chip {
+    /// Firmware chip identifier, distinct from descriptor device index.
     pub id: u8,
+    /// Chip position in WSI ordering.
     pub wsi_index: u8,
+    /// Number of radio links on this chip.
     pub radios: u8,
 }
 
+/// Failure to construct a representable MLO chip topology.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// The physical chip count is outside the supported range.
     ChipCount,
+    /// Chip identifier collides with the reserved invalid value.
     InvalidChip(u8),
+    /// WSI position lies outside the group.
     InvalidWsi(u8),
+    /// Radio count is outside the supported per-chip range.
     InvalidRadioCount(u8),
+    /// Firmware chip identifier occurs more than once.
     DuplicateChip(u8),
+    /// WSI position occurs more than once.
     DuplicateWsi(u8),
+    /// Local chip is not present in the validated topology.
     UnknownLocalChip(u8),
 }
 
@@ -127,12 +141,19 @@ pub struct MloMember<'a> {
 /// Platform inputs used by the original ath12k host-capability request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostCapabilities<'a> {
+    /// Firmware memory profile selector.
     pub memory_mode: u8,
+    /// Calibration state advertised to firmware.
     pub calibration_done: u8,
+    /// Whether the host driver supplies the M3 image rather than remoteproc.
     pub host_loads_m3: bool,
+    /// Whether the platform provides the internal sleep clock.
     pub internal_sleep_clock: bool,
+    /// Optional host feature bitmap.
     pub features: Option<NonZeroU64>,
+    /// Optional platform name, encoded as bounded firmware bytes.
     pub platform_name: Option<&'a [u8]>,
+    /// Validated local member of the shared MLO topology, when enabled.
     pub mlo: Option<MloMember<'a>>,
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::{NonZeroU8, NonZeroU64};
 use wireless_ath12k::{
+    platform_lifecycle::{Inventory, MAX_DEVICES, Recovery},
     qmi::FirmwareResult,
     qmi_boot::{PhyResponse, RegistrationResponse},
     qmi_group::{Error, Group, Member, RadioSource, Status},
@@ -37,6 +38,7 @@ const fn member(device: NonZeroU64, chip_id: u8, wsi_index: u8) -> Member {
             },
             incarnation: NonZeroU64::MIN,
         },
+        device_index: chip_id,
         chip_id,
         wsi_index,
         default_radios: NonZeroU8::MIN,
@@ -48,9 +50,18 @@ const fn member(device: NonZeroU64, chip_id: u8, wsi_index: u8) -> Member {
 const A: Member = member(NonZeroU64::MIN, 5, 1);
 const B: Member = member(NonZeroU64::MIN.saturating_add(1), 7, 0);
 
+fn physical(both: bool) -> Result<Inventory, Error> {
+    let mut slots = [None; MAX_DEVICES];
+    slots[usize::from(A.device_index)] = Some(A.origin.boot);
+    if both {
+        slots[usize::from(B.device_index)] = Some(B.origin.boot);
+    }
+    Inventory::new(&slots).map_err(|_| Error::InventoryMismatch)
+}
+
 #[test]
 fn all_current_services_must_register_before_advertisement() -> Result<(), Error> {
-    let mut group = Group::new(0, &[A, B], false)?;
+    let mut group = Group::new(0, &physical(true)?, &[A, B], false)?;
     assert_eq!(group.status(), Status::Collecting);
     assert_eq!(group.seal(), Err(Error::Incomplete));
     assert_eq!(
@@ -112,6 +123,7 @@ fn all_current_services_must_register_before_advertisement() -> Result<(), Error
 fn profile_fallback_and_image_feature_precedence() -> Result<(), Error> {
     let mut group = Group::new(
         0,
+        &physical(false)?,
         &[Member {
             wsi_index: 0,
             firmware_mlo: None,
@@ -131,6 +143,7 @@ fn profile_fallback_and_image_feature_precedence() -> Result<(), Error> {
 
     let mut group = Group::new(
         0,
+        &physical(false)?,
         &[Member {
             wsi_index: 0,
             firmware_mlo: Some(false),
@@ -162,6 +175,7 @@ fn multi_chip_requires_all_image_features_and_valid_geometry() -> Result<(), Err
     for test_mode in [false, true] {
         let mut group = Group::new(
             0,
+            &physical(true)?,
             &[
                 A,
                 Member {
@@ -176,7 +190,7 @@ fn multi_chip_requires_all_image_features_and_valid_geometry() -> Result<(), Err
         group.seal()?;
         assert_eq!(group.mlo_member(A.origin), Ok(None));
     }
-    let mut group = Group::new(0, &[A, B], false)?;
+    let mut group = Group::new(0, &physical(true)?, &[A, B], false)?;
     group.observe(
         A.origin,
         PhyResponse {
@@ -199,6 +213,7 @@ fn inventory_rejects_duplicate_devices_and_zero_phy() -> Result<(), Error> {
     assert_eq!(
         Group::new(
             0,
+            &physical(true)?,
             &[
                 A,
                 Member {
@@ -209,11 +224,12 @@ fn inventory_rejects_duplicate_devices_and_zero_phy() -> Result<(), Error> {
             false
         )
         .err(),
-        Some(Error::DuplicateDevice)
+        Some(Error::InventoryMismatch)
     );
     assert_eq!(
         Group::new(
             0,
+            &physical(true)?,
             &[
                 A,
                 Member {
@@ -229,6 +245,7 @@ fn inventory_rejects_duplicate_devices_and_zero_phy() -> Result<(), Error> {
     assert_eq!(
         Group::new(
             0,
+            &physical(true)?,
             &[
                 A,
                 Member {
@@ -241,7 +258,7 @@ fn inventory_rejects_duplicate_devices_and_zero_phy() -> Result<(), Error> {
         .err(),
         Some(Error::Topology(qmi_host::Error::DuplicateWsi(1)))
     );
-    let mut group = Group::new(0, &[Member { wsi_index: 0, ..A }], true)?;
+    let mut group = Group::new(0, &physical(false)?, &[Member { wsi_index: 0, ..A }], true)?;
     assert_eq!(
         group.observe(
             A.origin,
@@ -257,5 +274,67 @@ fn inventory_rejects_duplicate_devices_and_zero_phy() -> Result<(), Error> {
     group.observe(A.origin, PHY, REGISTERED)?;
     group.seal()?;
     assert_eq!(group.mlo_member(A.origin), Ok(None));
+    Ok(())
+}
+
+#[test]
+fn discovery_and_recovery_share_the_complete_sparse_platform_inventory() -> Result<(), Error> {
+    let physical = physical(true)?;
+    let missing = Member { wsi_index: 0, ..A };
+    assert_eq!(
+        Group::new(0, &physical, &[missing], false).err(),
+        Some(Error::InventoryMismatch)
+    );
+    let stale = Member {
+        origin: Identity {
+            boot: BootIdentity {
+                generation: NonZeroU64::MIN.saturating_add(1),
+                ..B.origin.boot
+            },
+            ..B.origin
+        },
+        ..B
+    };
+    assert_eq!(
+        Group::new(0, &physical, &[A, stale], false).err(),
+        Some(Error::InventoryMismatch)
+    );
+    let wrong = Member {
+        device_index: 0,
+        ..B
+    };
+    assert_eq!(
+        Group::new(0, &physical, &[A, wrong], false).err(),
+        Some(Error::InventoryMismatch)
+    );
+    let duplicate = Member {
+        device_index: A.device_index,
+        ..B
+    };
+    assert_eq!(
+        Group::new(0, &physical, &[A, duplicate], false).err(),
+        Some(Error::InvalidDeviceIndex)
+    );
+    let invalid = Member {
+        device_index: u8::MAX,
+        ..B
+    };
+    assert_eq!(
+        Group::new(0, &physical, &[A, invalid], false).err(),
+        Some(Error::InvalidDeviceIndex)
+    );
+    let mut group = Group::new(0, &physical, &[B, A], false)?;
+    assert_eq!(group.inventory(), &physical);
+    group.service_lost(B.origin)?;
+    let recovery: Recovery = group.begin_recovery();
+    assert_eq!(recovery.inventory(), &physical);
+    assert_eq!(
+        recovery.inventory().device_index(A.origin.boot),
+        Some(A.device_index)
+    );
+    assert_eq!(
+        recovery.inventory().device_index(B.origin.boot),
+        Some(B.device_index)
+    );
     Ok(())
 }

@@ -19,24 +19,38 @@ use crate::{
 };
 
 const TX_POOLS: NonZeroU16 = NonZeroU16::MIN.saturating_add(3);
+/// Size of one complete secondary pointer table in bytes.
 pub const SPT_BYTES: u32 = SPT_ENTRIES as u32 * 8;
 
+/// Failure to validate or publish the complete cookie conversion inventory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Physical group or table count is outside the supported range.
     Count,
+    /// More than one member names the same physical device.
     DuplicateDevice,
+    /// The supplied boot is absent from the group.
     WrongBoot,
+    /// Pool geometry or memory profile does not match the layout.
     Layout,
+    /// The requested secondary-table index or contents are invalid.
     Page,
+    /// DMA view or hardware aperture is inconsistent.
     DmaView,
+    /// DMA extents alias in a single target address space.
     OverlappingDma,
+    /// Numeric descriptor identity ranges alias across pages.
     OverlappingIdentity,
+    /// The publication witness has already been retired.
     Inactive,
 }
 
+/// Cookie-conversion memory profile of one physical producer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Member {
+    /// Physical producer boot that owns the allocation.
     pub boot: BootIdentity,
+    /// Acknowledged firmware memory profile controlling TX and RX pool sizes.
     pub profile: MemoryProfile,
 }
 
@@ -60,11 +74,16 @@ impl Member {
     }
 }
 
+/// Validated local TX and group RX pointer-table layout for one device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceLayout {
+    /// Physical producer boot owning the local tables.
     pub boot: BootIdentity,
+    /// Memory profile used to derive table geometry.
     pub profile: MemoryProfile,
+    /// Device-local transmit pool layout.
     pub tx: Layout,
+    /// Group-disjoint receive pool layout.
     pub rx: Layout,
     tx_pages: u16,
     rx_first: u16,
@@ -72,21 +91,25 @@ pub struct DeviceLayout {
 }
 
 impl DeviceLayout {
+    /// Number of local secondary tables, including TX and RX.
     #[must_use = "allocate the complete local SPT inventory"]
     pub const fn pages(self) -> u16 {
         self.tx_pages + self.rx_pages
     }
 
+    /// Whether a local allocation index is in the receive range.
     #[must_use = "map only RX pages into partner devices"]
     pub const fn is_rx(self, index: u16) -> bool {
         index >= self.tx_pages && index < self.pages()
     }
 
+    /// Number of device-local transmit secondary tables.
     #[must_use = "split the immutable TX and RX conversion directories"]
     pub const fn tx_pages(self) -> u16 {
         self.tx_pages
     }
 
+    /// Hardware primary-table slot for a local secondary-table index.
     #[must_use = "translate the local SPT index to its hardware PPT slot"]
     pub const fn ppt_slot(self, index: u16) -> Option<u16> {
         if index < self.tx_pages {
@@ -177,6 +200,7 @@ impl GroupLayout {
         Err(Error::WrongBoot)
     }
 
+    /// Device layouts in the allocation inventory order.
     pub fn members(&self) -> impl Iterator<Item = DeviceLayout> + '_ {
         self.members.iter().flatten().copied()
     }
@@ -187,8 +211,11 @@ impl GroupLayout {
 /// Owners must release their unpublished resources on destruction; the
 /// platform arms the complete inventory before advertising it to hardware.
 pub trait PageIo {
+    /// Allocation backend failure.
     type Error;
+    /// Owner of the original immutable table RAM.
     type Ram;
+    /// Owner of one streaming DMA mapping of the table.
     type View;
 
     /// Allocate ordinary RAM and fill all 512 little-endian identities
@@ -207,9 +234,12 @@ pub trait PageIo {
     fn map(&mut self, ram: &Self::Ram, target: usize) -> Result<(Self::View, u64), Self::Error>;
 }
 
+/// Allocation failure separating validation from backend I/O.
 #[derive(Debug, Eq, PartialEq)]
 pub enum MapError<E> {
+    /// Group or DMA layout failed validation.
     Layout(Error),
+    /// Backend RAM allocation or mapping failed.
     Io(E),
 }
 
@@ -224,6 +254,7 @@ pub struct MappedPage<R, V> {
 }
 
 impl<R, V> MappedPage<R, V> {
+    /// Exact immutable conversion and DMA extent metadata of the acquired page.
     #[must_use = "publish the actual acquired mapping extents"]
     pub const fn metadata(&self) -> Page {
         self.page
@@ -310,15 +341,19 @@ impl SptAddress {
         Ok(Self { region, ppt_word })
     }
 
+    /// Original secondary-table DMA extent.
     #[must_use = "retain the original coherent allocation"]
     pub const fn region(self) -> DmaRegion {
         self.region
     }
 }
 
+/// Validated local and partner DMA views of one immutable secondary table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Page {
+    /// Numeric descriptor identities contained in the table.
     pub conversion: ConversionPage,
+    /// DMA view for the originating physical device.
     pub local: SptAddress,
     /// DMA views in the other radios' address spaces, indexed by group
     /// inventory order. TX pages have no partner views. The platform must
@@ -336,8 +371,10 @@ impl Page {
     }
 }
 
+/// Local primary-table aperture and all secondary-table metadata.
 #[derive(Debug)]
 pub struct Table<'a> {
+    /// CMEM aperture that receives the primary-table programming.
     pub cmem: Cmem,
     /// Local TX pages first, followed by this member's RX pages.
     pub pages: &'a [Page],
@@ -348,6 +385,7 @@ pub struct Table<'a> {
 /// A failed operation may have partially modified hardware; the caller
 /// must retain every mapping until the matching group fence.
 pub trait Io {
+    /// Backend preparation or register-write failure.
     type Error;
 
     /// # Errors
@@ -451,6 +489,7 @@ impl<'a> Tables<'a> {
         Ok(Self { layout, tables })
     }
 
+    /// Original tables after complete preflight.
     #[must_use = "preflight actual adapter allocations against the validated metadata"]
     pub const fn tables(&self) -> &'a [Table<'a>] {
         self.tables
@@ -545,6 +584,7 @@ impl Programmed {
         Ok(*member)
     }
 
+    /// Member layouts retained by the successful publication witness.
     #[must_use = "inspect the group publication inventory"]
     pub fn members(&self) -> impl Iterator<Item = DeviceLayout> + '_ {
         self.members.iter().flatten().map(|(layout, _)| *layout)

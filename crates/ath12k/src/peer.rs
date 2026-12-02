@@ -12,7 +12,7 @@ use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{
     htt::{MloPeerMap, PeerMap},
-    platform_lifecycle::Quiesced,
+    platform_lifecycle::{DevicesDrained, Inventory, MAX_DEVICES, Quiesced, Restart},
     rx_route::Origin,
     rx_wire::{LinkMetadata, PeerMetadata},
     transport::{BootIdentity, VifTarget},
@@ -23,8 +23,6 @@ use crate::{
 pub const MLD_BIT: u16 = 1 << 13;
 /// Number of group-wide multi-link peer identifiers supported by the lookup table.
 pub const MLD_COUNT: usize = 256;
-/// Number of possible physical device indices in a peer registry.
-pub const MAX_DEVICES: usize = 8;
 const HARDWARE_LINKS: usize = 16;
 
 /// Failure to validate peer identity, resources, state, or firmware ownership.
@@ -452,61 +450,6 @@ pub struct Registry<'a> {
     by_mld: &'a mut [Option<NonZeroU16>],
 }
 
-/// Complete physical boot inventory, with stable descriptor device indices.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Inventory {
-    boots: [Option<BootIdentity>; MAX_DEVICES],
-}
-
-impl Inventory {
-    /// Validate the complete physical group before any controller starts.
-    /// # Errors
-    /// Empty inventory, duplicate physical devices or unsupported group size.
-    pub fn new(boots: &[Option<BootIdentity>; MAX_DEVICES]) -> Result<Self, Error> {
-        let count = boots.iter().flatten().count();
-        if count == 0
-            || count > crate::qmi_host::MAX_CHIPS
-            || boots.iter().enumerate().any(|(i, boot)| {
-                boot.is_some_and(|boot| {
-                    boots[..i]
-                        .iter()
-                        .flatten()
-                        .any(|other| other.device == boot.device)
-                })
-            })
-        {
-            return Err(Error::InvalidLayout);
-        }
-        Ok(Self { boots: *boots })
-    }
-
-    /// Verify that the exact physical boot belongs to the inventory.
-    #[must_use = "register only controllers belonging to this group epoch"]
-    pub fn contains(&self, boot: BootIdentity) -> bool {
-        self.boots.contains(&Some(boot))
-    }
-
-    fn accepts(&self, members: &[Option<Member>; MAX_DEVICES]) -> bool {
-        self.boots
-            .iter()
-            .zip(members)
-            .all(|(boot, member)| *boot == member.map(Member::boot))
-    }
-
-    fn successor(&self, next: &Self) -> bool {
-        self.boots
-            .iter()
-            .zip(next.boots.iter())
-            .all(|(old, new)| match (old, new) {
-                (None, None) => true,
-                (Some(old), Some(new)) => {
-                    old.device == new.device && old.generation < new.generation
-                }
-                _ => false,
-            })
-    }
-}
-
 /// Movable backing allocation, prepared outside protocol serialization.
 #[derive(Debug)]
 pub struct Storage<S, L, I> {
@@ -618,28 +561,17 @@ impl Capacity {
     /// # Errors
     /// Empty or aliased group, or unrepresentable capacity.
     pub fn for_members(members: &[Option<Member>; MAX_DEVICES]) -> Result<Self, Error> {
-        let mut peers = 0usize;
-        let mut count = 0;
-        for (index, member) in members.iter().enumerate() {
-            if let Some(member) = member {
-                if members[..index]
-                    .iter()
-                    .flatten()
-                    .any(|other| other.boot.device == member.boot.device)
-                {
-                    return Err(Error::InvalidLayout);
-                }
-                peers += member.peers;
-                count += 1;
-            }
-        }
-        if count == 0
-            || count > crate::qmi_host::MAX_CHIPS
-            || peers == 0
-            || peers > usize::from(u16::MAX)
-        {
+        let boots = members.map(|member| member.map(Member::boot));
+        let inventory = Inventory::new(&boots).map_err(|_| Error::InvalidLayout)?;
+        let peers = members
+            .iter()
+            .flatten()
+            .map(|member| member.peers)
+            .sum::<usize>();
+        if peers == 0 || peers > usize::from(u16::MAX) {
             return Err(Error::InvalidLayout);
         }
+        let count = inventory.boots().iter().flatten().count();
         Ok(Self {
             peers,
             indices: count * usize::from(crate::reo_lookup::PEERS),
@@ -655,10 +587,10 @@ impl Capacity {
 impl<S, L, I> Group<S, L, I> {
     /// Bind the group before allocating any peer storage or starting WMI.
     #[must_use = "retain this authority through the physical group's lifetime"]
-    pub const fn new(inventory: Inventory) -> Self {
+    pub const fn new(inventory: &Inventory) -> Self {
         Self {
             generations: Generations(0),
-            inventory,
+            inventory: *inventory,
             limits: [0; MAX_DEVICES],
             offsets: [0; MAX_DEVICES],
             storage: None,
@@ -674,15 +606,15 @@ impl<S, L, I> Group<S, L, I> {
 
     /// Begin a fresh boot only after all previous producers and owners retired.
     /// # Errors
-    /// Active group, changed physical device indices or non-advancing epoch.
-    pub fn begin_restart(&mut self, next: &Inventory) -> Result<(), Error> {
+    /// Active group or recovery proof for another physical inventory.
+    pub fn begin_restart(&mut self, restart: &Restart) -> Result<(), Error> {
         if self.phase != GroupPhase::Retired {
             return Err(Error::WrongPhase);
         }
-        if !self.inventory.successor(next) {
+        if &self.inventory != restart.old() {
             return Err(Error::WrongBoot);
         }
-        self.inventory = *next;
+        self.inventory = *restart.next();
         self.phase = GroupPhase::Waiting;
         Ok(())
     }
@@ -698,7 +630,13 @@ where
         if self.phase != GroupPhase::Waiting {
             return Err(Error::WrongPhase);
         }
-        if !self.inventory.accepts(members) {
+        if self
+            .inventory
+            .boots()
+            .iter()
+            .zip(members)
+            .any(|(boot, member)| *boot != member.map(Member::boot))
+        {
             return Err(Error::WrongBoot);
         }
         Capacity::for_members(members)
@@ -745,7 +683,7 @@ where
         }
         self.limits = members.map(|member| member.map_or(0, |member| member.peers));
         let mut next = 0;
-        for (offset, boot) in self.offsets.iter_mut().zip(self.inventory.boots) {
+        for (offset, boot) in self.offsets.iter_mut().zip(self.inventory.boots()) {
             if boot.is_some() {
                 *offset = next;
                 next += usize::from(crate::reo_lookup::PEERS);
@@ -767,7 +705,7 @@ where
         let (by_link, by_mld) = storage.indices.as_mut().split_at_mut(split);
         Some(Registry {
             generations: &mut self.generations,
-            boots: self.inventory.boots,
+            boots: *self.inventory.boots(),
             stride: usize::from(crate::reo_lookup::PEERS),
             offsets: self.offsets,
             limits: self.limits,
@@ -784,18 +722,12 @@ where
     /// physical fence must cover even idle group members. Keep allocations and
     /// incarnation numbering for the next epoch.
     /// # Errors
-    /// Incomplete producer proof or outstanding station/link ownership.
-    pub fn retire(&mut self, proof: &Quiesced) -> Result<(), Error> {
+    /// Wrong group proof or outstanding station/link ownership.
+    pub fn retire(&mut self, proof: &DevicesDrained<'_>) -> Result<(), Error> {
         if self.phase == GroupPhase::Retired {
             return Err(Error::WrongPhase);
         }
-        if self
-            .inventory
-            .boots
-            .iter()
-            .flatten()
-            .any(|boot| !proof.contains(*boot))
-        {
+        if &self.inventory != proof.quiesced().inventory() {
             return Err(Error::WrongBoot);
         }
         if self
@@ -842,18 +774,11 @@ impl<'a> Registry<'a> {
         by_link: &'a mut [Option<NonZeroU16>],
         by_mld: &'a mut [Option<NonZeroU16>],
     ) -> Result<Self, Error> {
+        let inventory = Inventory::new(&boots).map_err(|_| Error::InvalidLayout)?;
         if stride == 0
             || stride > usize::from(MLD_BIT)
-            || by_link.len() != stride * boots.iter().flatten().count()
+            || by_link.len() != stride * inventory.boots().iter().flatten().count()
             || by_mld.len() != MLD_COUNT
-            || boots.iter().enumerate().any(|(i, boot)| {
-                boot.is_some_and(|boot| {
-                    boots[..i]
-                        .iter()
-                        .flatten()
-                        .any(|other| other.device == boot.device)
-                })
-            })
             || stations.len() > usize::from(u16::MAX)
             || links.len() > usize::from(u16::MAX)
             || stations.iter().any(|slot| slot.0.is_some())

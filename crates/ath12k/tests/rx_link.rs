@@ -12,6 +12,9 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
+#[path = "support/routing.rs"]
+mod routing_fixture;
+
 fn check<T, E: Debug>(value: Result<T, E>) -> Result<T, String> {
     value.map_err(|error| format!("{error:?}"))
 }
@@ -184,7 +187,7 @@ fn partner_bank_claim_and_partial_return_preserve_unposted_owners() -> Result<()
     ];
     let mut links = [None; LINKS];
     links[5] = Some(Link { device: 1, pdev: 0 });
-    let group = check(Group::new(devices, links))?;
+    let group = check(routing_fixture::group(devices, links))?;
     let bank = check(Bank::new(2, 0x0020_0000, nz16(4)?))?;
     let mut states = [State::Vacant; 4];
     let mut pool = check(Pool::new(b, bank, 2, &mut states[..]))?;
@@ -363,7 +366,7 @@ fn chain_claims_each_packet_independently_and_rejects_bad_tail_transactionally()
     let devices = [Device { id: 0, directory }];
     let mut links = [None; LINKS];
     links[5] = Some(Link { device: 0, pdev: 0 });
-    let group = check(Group::new(devices, links))?;
+    let group = check(routing_fixture::group(devices, links))?;
     let bank_a = check(Bank::new(2, 0x0020_0000, nz16(2)?))?;
     let bank_b = check(Bank::new(3, 0x0040_0000, nz16(2)?))?;
     let root = check(bank_a.address(0, 1))?;
@@ -659,7 +662,7 @@ fn chain_cycle_and_capacity_never_release_acquired_links() -> Result<(), String>
     let devices = [Device { id: 0, directory }];
     let mut links = [None; LINKS];
     links[5] = Some(Link { device: 0, pdev: 0 });
-    let group = check(Group::new(devices, links))?;
+    let group = check(routing_fixture::group(devices, links))?;
     let bank = check(Bank::new(2, 0x0020_0000, nz16(2)?))?;
     let root = check(bank.address(0, 1))?;
     for capacity in [1, 2] {
@@ -891,7 +894,7 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
     let devices = [Device { id: 0, directory }];
     let mut links = [None; LINKS];
     links[5] = Some(Link { device: 0, pdev: 0 });
-    let group = check(Group::new(devices, links))?;
+    let group = check(routing_fixture::group(devices, links))?;
     let bank = check(Bank::new(2, 0x0020_0000, nz16(3)?))?;
     let roots = [
         check(bank.address(0, 1))?,

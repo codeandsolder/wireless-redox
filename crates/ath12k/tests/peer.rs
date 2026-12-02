@@ -452,7 +452,9 @@ fn delete_requires_both_events_in_either_order() -> Result<(), Error> {
 
 #[test]
 fn published_timeout_fences_vif_until_producer_reset() -> Result<(), Error> {
-    use wireless_ath12k::platform_lifecycle::{Ops, Quiesced, Recovery, Shutdown};
+    use wireless_ath12k::platform_lifecycle::{
+        DevicesDrained, GroupDrained, Inventory, MAX_DEVICES, Ops, Quiesced, Recovery, Shutdown,
+    };
     struct Backend;
     impl Ops for Backend {
         type Error = Error;
@@ -462,12 +464,20 @@ fn published_timeout_fences_vif_until_producer_reset() -> Result<(), Error> {
         fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), Error> {
             Ok(())
         }
-        fn release(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), Error> {
+        fn drain_group(&mut self, _: &DevicesDrained<'_>) -> Result<(), Error> {
+            Ok(())
+        }
+        fn release(&mut self, _: BootIdentity, _: &GroupDrained<'_>) -> Result<(), Error> {
             Ok(())
         }
     }
     fn fenced(boots: &[BootIdentity]) -> Result<Recovery, Error> {
-        let mut recovery = Recovery::new(boots).map_err(|_| Error::InvalidDevice)?;
+        let mut slots = [None; MAX_DEVICES];
+        for (slot, boot) in slots.iter_mut().zip(boots) {
+            *slot = Some(*boot);
+        }
+        let inventory = Inventory::new(&slots).map_err(|_| Error::InvalidDevice)?;
+        let mut recovery = Recovery::new(&inventory);
         while recovery.quiesced().is_none() {
             recovery
                 .advance(&mut Backend)

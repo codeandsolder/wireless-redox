@@ -12,6 +12,9 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
+#[path = "support/routing.rs"]
+mod routing_fixture;
+
 fn check<T, E: Debug>(value: Result<T, E>) -> Result<T, String> {
     value.map_err(|error| format!("{error:?}"))
 }
@@ -228,7 +231,7 @@ fn cross_radio_origin_and_paired_conversion_validation() -> Result<(), String> {
     let mut links = [None; LINKS];
     links[2] = Some(Link { device: 0, pdev: 0 });
     links[5] = Some(Link { device: 1, pdev: 1 });
-    let group = check(Group::new(devices.clone(), links))?;
+    let group = check(routing_fixture::group(devices.clone(), links))?;
     let c = check(Cookie::new(41, 7))?;
     let converted = check(pages_b[0].address(c))?;
     let resolved = check(group.reo(a, reo(c, 0x0010_0000, converted, 5)?))?;
@@ -286,7 +289,7 @@ fn cross_radio_origin_and_paired_conversion_validation() -> Result<(), String> {
         },
     ];
     assert!(matches!(
-        Group::new(duplicate, links),
+        Group::new(group.inventory(), duplicate, links),
         Err(rx_route::Error::DuplicateDevice)
     ));
     let overlapping = check(Directory::new(b, pages_a.as_slice()))?;
@@ -298,9 +301,68 @@ fn cross_radio_origin_and_paired_conversion_validation() -> Result<(), String> {
         },
     ];
     assert!(matches!(
-        Group::new(duplicate, links),
+        Group::new(group.inventory(), duplicate, links),
         Err(rx_route::Error::OverlappingCookiePage)
     ));
+    Ok(())
+}
+
+#[test]
+fn routing_requires_exact_device_inventory_regardless_of_discovery_order() -> Result<(), String> {
+    let a = boot(1, 2)?;
+    let b = boot(2, 3)?;
+    let pages_a = [page(40, 0x10000)?];
+    let pages_b = [page(41, 0x20000)?];
+    let devices = [
+        Device {
+            id: 2,
+            directory: check(Directory::new(a, pages_a.as_slice()))?,
+        },
+        Device {
+            id: 7,
+            directory: check(Directory::new(b, pages_b.as_slice()))?,
+        },
+    ];
+    let physical = check(routing_fixture::inventory(&devices))?;
+    let mut links = [None; LINKS];
+    links[1] = Some(Link { device: 2, pdev: 0 });
+    links[5] = Some(Link { device: 7, pdev: 1 });
+    assert!(matches!(
+        Group::new(&physical, [devices[0].clone()], links),
+        Err(rx_route::Error::InventoryMismatch)
+    ));
+    let wrong = Device {
+        id: 6,
+        ..devices[1].clone()
+    };
+    assert!(matches!(
+        Group::new(&physical, [devices[0].clone(), wrong], links),
+        Err(rx_route::Error::InventoryMismatch)
+    ));
+    let stale = Device {
+        id: 7,
+        directory: check(Directory::new(boot(2, 2)?, pages_b.as_slice()))?,
+    };
+    assert!(matches!(
+        Group::new(&physical, [devices[0].clone(), stale], links),
+        Err(rx_route::Error::InventoryMismatch)
+    ));
+    let group = check(Group::new(
+        &physical,
+        [devices[1].clone(), devices[0].clone()],
+        links,
+    ))?;
+    assert_eq!(group.inventory(), &physical);
+    assert_eq!(group.member(7).ok_or("member")?.directory.boot(), b);
+    assert_eq!(group.member(2).ok_or("member")?.directory.boot(), a);
+    let c = check(Cookie::new(41, 7))?;
+    let converted = check(pages_b[0].address(c))?;
+    assert_eq!(
+        check(group.reo(a, reo(c, 0x0010_0000, converted, 5)?))?
+            .origin()
+            .device,
+        7
+    );
     Ok(())
 }
 
@@ -312,7 +374,7 @@ fn malformed_ring_entries_cannot_become_packet_owners() -> Result<(), String> {
     let devices = [Device { id: 0, directory }];
     let mut links = [None; LINKS];
     links[0] = Some(Link { device: 0, pdev: 0 });
-    let group = check(Group::new(devices, links))?;
+    let group = check(routing_fixture::group(devices, links))?;
     for length in 0..32 {
         assert_eq!(
             ReoDestination::parse(&[0; 32][..length]),

@@ -12,9 +12,12 @@ use crate::{qmi_host::MAX_CHIPS, transport::BootIdentity};
 
 const CLOSED: usize = 1 << (usize::BITS - 1);
 
+/// Failure to acquire a software activity lease.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionError {
+    /// Admission was permanently closed.
     Closed,
+    /// The concurrent activity counter cannot represent another lease.
     Exhausted,
 }
 
@@ -29,6 +32,7 @@ pub struct Admission {
 }
 
 impl Admission {
+    /// Construct an open admission barrier with no admitted operations.
     #[must_use = "retain the barrier for this boot's complete lifetime"]
     pub const fn new() -> Self {
         Self {
@@ -72,6 +76,7 @@ impl Admission {
     }
 }
 
+/// Lease for one admitted operation, released on drop.
 #[derive(Debug)]
 #[must_use = "retain the activity lease through the last resource access"]
 pub struct Activity<'a>(&'a Admission);
@@ -82,28 +87,111 @@ impl Drop for Activity<'_> {
     }
 }
 
+/// Maximum number of descriptor device indices (distinct from physical chip count).
+pub const MAX_DEVICES: usize = 8;
+
+/// Complete physical producer inventory, preserving sparse descriptor indices.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Inventory {
+    boots: [Option<BootIdentity>; MAX_DEVICES],
+}
+
+impl Inventory {
+    /// Validate the complete physical group before any controller starts.
+    /// # Errors
+    /// Empty inventory, duplicate physical devices or unsupported group size.
+    pub fn new(boots: &[Option<BootIdentity>; MAX_DEVICES]) -> Result<Self, Error> {
+        let count = boots.iter().flatten().count();
+        if count == 0 || count > MAX_CHIPS {
+            return Err(Error::Inventory);
+        }
+        for (index, boot) in boots.iter().enumerate() {
+            if boot.is_some_and(|boot| {
+                boots[..index]
+                    .iter()
+                    .flatten()
+                    .any(|other| other.device == boot.device)
+            }) {
+                return Err(Error::DuplicateDevice);
+            }
+        }
+        Ok(Self { boots: *boots })
+    }
+
+    /// The fixed descriptor-index assignment, including unpopulated slots.
+    #[must_use = "preserve descriptor device indices throughout recovery"]
+    pub const fn boots(&self) -> &[Option<BootIdentity>; MAX_DEVICES] {
+        &self.boots
+    }
+
+    /// Verify that the exact physical boot belongs to the inventory.
+    #[must_use = "reject producers belonging to a different group or epoch"]
+    pub fn contains(&self, boot: BootIdentity) -> bool {
+        self.boots.contains(&Some(boot))
+    }
+
+    /// Return the stable descriptor-device index of this exact physical boot.
+    #[must_use = "use the original descriptor index, not the discovery order"]
+    pub fn device_index(&self, boot: BootIdentity) -> Option<u8> {
+        self.boots
+            .iter()
+            .position(|entry| *entry == Some(boot))
+            .and_then(|index| u8::try_from(index).ok())
+    }
+
+    fn successor(&self) -> Result<Self, Error> {
+        let mut next = *self;
+        for boot in next.boots.iter_mut().flatten() {
+            boot.generation = boot
+                .generation
+                .checked_add(1)
+                .ok_or(Error::GenerationExhausted)?;
+        }
+        Ok(next)
+    }
+}
+
+/// Invalid physical inventory or impossible recovery transition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Empty inventory or too many physical producers.
     Inventory,
+    /// Two entries name the same physical producer.
     DuplicateDevice,
+    /// A physical boot generation cannot advance without wrapping.
     GenerationExhausted,
+    /// Resource release has not completed for every physical producer.
     NotRetired,
 }
 
+/// Ordered shutdown barriers, each completed across all physical members.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Shutdown {
+    /// Permanently refuse new operations.
     CloseAdmission,
+    /// Disable interrupt producers without permitting a deferred unmask.
     MaskInterrupts,
+    /// Join all software callbacks and admitted operations.
     JoinCallbacks,
+    /// Establish the physical DMA fence for the device.
     StopDma,
 }
 
+/// Current barrier in whole-group recovery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
+    /// Close and fence all physical producers.
     Shutdown(Shutdown),
+    /// Drain per-device packet, descriptor and command owners.
     DrainOwners,
+    /// Drain shared station, key and peer authorities after every device.
+    DrainGroup,
+    /// Release resources only after all device and group ownership is drained.
     ReleaseResources,
+    /// Every producer's resources have been released.
     Retired,
+    /// The successor boot inventory has already been issued.
+    Restarted,
 }
 
 /// Evidence that every member of the physical producer inventory has
@@ -111,14 +199,70 @@ pub enum Phase {
 /// generation number alone. Borrow it for the old epoch's retirement.
 #[derive(Debug)]
 pub struct Quiesced {
-    boots: [BootIdentity; MAX_CHIPS],
-    count: usize,
+    inventory: Inventory,
 }
 
 impl Quiesced {
+    /// Whether this fence covers the exact physical boot.
     #[must_use = "verify the original device and boot before releasing ownership"]
     pub fn contains(&self, boot: BootIdentity) -> bool {
-        self.boots[..self.count].contains(&boot)
+        self.inventory.contains(boot)
+    }
+
+    /// Exact inventory covered by the fence, including device indices.
+    #[must_use = "compare the entire physical group before retiring shared owners"]
+    pub const fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+}
+
+/// Proof that every physical producer is fenced and every per-device
+/// packet, descriptor and command owner has drained.
+///
+/// Shared group owners may now be retired; this is not yet a
+/// resource-release or restart proof.
+#[derive(Debug)]
+pub struct DevicesDrained<'a>(&'a Quiesced);
+
+impl DevicesDrained<'_> {
+    /// Complete producer fence underlying this owner-drain barrier.
+    #[must_use = "verify the exact group before draining shared ownership"]
+    pub const fn quiesced(&self) -> &Quiesced {
+        self.0
+    }
+}
+
+/// Evidence that every device and shared group owner has drained.
+#[derive(Debug)]
+pub struct GroupDrained<'a>(&'a Quiesced);
+
+impl GroupDrained<'_> {
+    /// Physical fence retained for hardware resource release.
+    #[must_use = "release only resources belonging to this fenced group"]
+    pub const fn quiesced(&self) -> &Quiesced {
+        self.0
+    }
+}
+
+/// Evidence of complete device and shared-owner retirement and resource
+/// release, with the exact successor boot inventory derived without wrap.
+#[derive(Debug)]
+pub struct Restart {
+    old: Inventory,
+    next: Inventory,
+}
+
+impl Restart {
+    /// Old group covered by all recovery barriers.
+    #[must_use = "match the old physical inventory before restarting"]
+    pub const fn old(&self) -> &Inventory {
+        &self.old
+    }
+
+    /// New inventory with the original descriptor indices and advanced epochs.
+    #[must_use = "bind all replacement controllers to this inventory"]
+    pub const fn next(&self) -> &Inventory {
+        &self.next
     }
 }
 
@@ -135,6 +279,7 @@ pub trait Ops {
     /// A failed or uncertain hardware/software operation is not a barrier.
     fn shutdown(&mut self, boot: BootIdentity, action: Shutdown) -> Result<(), Self::Error>;
 
+    /// Error returned by a failed platform barrier.
     type Error;
 
     /// Retire all packet/command/descriptor owners for this member after
@@ -145,23 +290,41 @@ pub trait Ops {
     /// Failed retirement preserves the remaining owners for retry.
     fn drain(&mut self, boot: BootIdentity, proof: &Quiesced) -> Result<(), Self::Error>;
 
+    /// Retire shared station, key and peer ownership exactly once after
+    /// every per-device owner drained. This includes shared software reorder
+    /// and replay state. The proof cannot be produced during per-device drain.
+    /// # Errors
+    /// Failure blocks every resource release and retains the group barrier.
+    fn drain_group(&mut self, proof: &DevicesDrained<'_>) -> Result<(), Self::Error>;
+
     /// Release retired ring, pointer-table, firmware-memory and platform
-    /// resources. All members' packet and command owners have been drained.
+    /// resources. All per-device and group owners have been drained.
     ///
     /// # Errors
     /// Failed resource release is retryable without reopening the epoch.
-    fn release(&mut self, boot: BootIdentity, proof: &Quiesced) -> Result<(), Self::Error>;
+    fn release(&mut self, boot: BootIdentity, proof: &GroupDrained<'_>) -> Result<(), Self::Error>;
 }
 
+/// Exact barrier action completed, or awaiting retry after failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Progress {
-    pub boot: BootIdentity,
-    pub phase: Phase,
+pub enum Progress {
+    /// Per-device barrier operation.
+    Device {
+        /// Physical producer being processed.
+        boot: BootIdentity,
+        /// Barrier phase.
+        phase: Phase,
+    },
+    /// Group-wide shared-owner drain, independent of any one producer.
+    Group,
 }
 
+/// Failed barrier action and backend error.
 #[derive(Debug)]
 pub struct Failure<E> {
+    /// Exact action retained for retry.
     pub step: Progress,
+    /// Backend failure.
     pub reason: E,
 }
 
@@ -176,46 +339,52 @@ pub struct Recovery {
 }
 
 impl Recovery {
-    /// Capture the authoritative physical group inventory. The caller
-    /// serializes group invalidation and stops creation of new epochs.
-    ///
-    /// # Errors
-    /// Requires a nonempty bounded inventory of distinct physical devices.
-    pub fn new(boots: &[BootIdentity]) -> Result<Self, Error> {
-        if boots.is_empty() || boots.len() > MAX_CHIPS {
-            return Err(Error::Inventory);
-        }
-        let first = boots.first().copied().ok_or(Error::Inventory)?;
-        let mut inventory = [first; MAX_CHIPS];
-        for (index, boot) in boots.iter().enumerate() {
-            if boots[..index]
-                .iter()
-                .any(|previous| previous.device == boot.device)
-            {
-                return Err(Error::DuplicateDevice);
-            }
-            inventory[index] = *boot;
-        }
-        Ok(Self {
+    /// Capture the validated physical group inventory. The caller serializes
+    /// group invalidation and stops creation of new epochs.
+    #[must_use = "retain the recovery owner until every barrier completes"]
+    pub const fn new(inventory: &Inventory) -> Self {
+        Self {
             proof: Quiesced {
-                boots: inventory,
-                count: boots.len(),
+                inventory: *inventory,
             },
             index: 0,
             phase: Phase::Shutdown(Shutdown::CloseAdmission),
-        })
+        }
     }
 
+    /// Exact physical inventory retained through shutdown and restart.
+    #[must_use = "use the same inventory for every ownership barrier"]
+    pub const fn inventory(&self) -> &Inventory {
+        self.proof.inventory()
+    }
+
+    /// Current recovery barrier.
     #[must_use = "inspect the current group recovery barrier"]
     pub const fn phase(&self) -> Phase {
         self.phase
     }
 
+    /// Producer fence, available only after all physical shutdown actions.
     #[must_use = "drain ownership only after all DMA producers are fenced"]
     pub const fn quiesced(&self) -> Option<&Quiesced> {
         match self.phase {
             Phase::Shutdown(_) => None,
-            Phase::DrainOwners | Phase::ReleaseResources | Phase::Retired => Some(&self.proof),
+            Phase::DrainOwners
+            | Phase::DrainGroup
+            | Phase::ReleaseResources
+            | Phase::Retired
+            | Phase::Restarted => Some(&self.proof),
+        }
+    }
+
+    /// Proof for shared-owner retirement, unavailable during device drainage.
+    #[must_use = "shared owners require every device owner to be drained"]
+    pub const fn devices_drained(&self) -> Option<DevicesDrained<'_>> {
+        match self.phase {
+            Phase::DrainGroup | Phase::ReleaseResources | Phase::Retired | Phase::Restarted => {
+                Some(DevicesDrained(&self.proof))
+            }
+            Phase::Shutdown(_) | Phase::DrainOwners => None,
         }
     }
 
@@ -226,8 +395,10 @@ impl Recovery {
             Phase::Shutdown(Shutdown::MaskInterrupts) => Phase::Shutdown(Shutdown::JoinCallbacks),
             Phase::Shutdown(Shutdown::JoinCallbacks) => Phase::Shutdown(Shutdown::StopDma),
             Phase::Shutdown(Shutdown::StopDma) => Phase::DrainOwners,
-            Phase::DrainOwners => Phase::ReleaseResources,
+            Phase::DrainOwners => Phase::DrainGroup,
+            Phase::DrainGroup => Phase::ReleaseResources,
             Phase::ReleaseResources | Phase::Retired => Phase::Retired,
+            Phase::Restarted => Phase::Restarted,
         };
     }
 
@@ -238,23 +409,46 @@ impl Recovery {
     /// # Errors
     /// Returns the failed adapter operation without advancing its cursor.
     pub fn advance<O: Ops>(&mut self, ops: &mut O) -> Result<Option<Progress>, Failure<O::Error>> {
-        if self.phase == Phase::Retired {
+        if matches!(self.phase, Phase::Retired | Phase::Restarted) {
             return Ok(None);
         }
-        let boot = self.proof.boots[self.index];
-        let step = Progress {
+        if self.phase == Phase::DrainGroup {
+            let step = Progress::Group;
+            ops.drain_group(&DevicesDrained(&self.proof))
+                .map_err(|reason| Failure { step, reason })?;
+            self.next_phase();
+            return Ok(Some(step));
+        }
+        // The validated inventory is nonempty. Advance over sparse descriptor
+        // indices without changing their meaning in the replacement epoch.
+        let Some((index, boot)) = self
+            .proof
+            .inventory
+            .boots
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(self.index)
+            .find_map(|(index, boot)| boot.map(|boot| (index, boot)))
+        else {
+            return Ok(None);
+        };
+        let step = Progress::Device {
             boot,
             phase: self.phase,
         };
         let result = match self.phase {
             Phase::Shutdown(action) => ops.shutdown(boot, action),
             Phase::DrainOwners => ops.drain(boot, &self.proof),
-            Phase::ReleaseResources => ops.release(boot, &self.proof),
-            Phase::Retired => return Ok(None),
+            Phase::ReleaseResources => ops.release(boot, &GroupDrained(&self.proof)),
+            Phase::DrainGroup | Phase::Retired | Phase::Restarted => return Ok(None),
         };
         result.map_err(|reason| Failure { step, reason })?;
-        self.index += 1;
-        if self.index == self.proof.count {
+        self.index = index + 1;
+        if self.proof.inventory.boots[self.index..]
+            .iter()
+            .all(Option::is_none)
+        {
             self.next_phase();
         }
         Ok(Some(step))
@@ -266,29 +460,15 @@ impl Recovery {
     /// # Errors
     /// Requires complete retirement and a representable next generation for
     /// every member; an exhausted generation prevents the entire restart.
-    pub fn restart(self) -> Result<[Option<BootIdentity>; MAX_CHIPS], RestartError> {
+    pub fn restart(&mut self) -> Result<Restart, Error> {
         if self.phase != Phase::Retired {
-            return Err(RestartError {
-                reason: Error::NotRetired,
-                recovery: self,
-            });
+            return Err(Error::NotRetired);
         }
-        let mut next = [None; MAX_CHIPS];
-        for (old, new) in self.proof.boots[..self.proof.count].iter().zip(&mut next) {
-            let Some(generation) = old.generation.checked_add(1) else {
-                return Err(RestartError {
-                    reason: Error::GenerationExhausted,
-                    recovery: self,
-                });
-            };
-            *new = Some(BootIdentity { generation, ..*old });
-        }
-        Ok(next)
+        let next = self.proof.inventory.successor()?;
+        self.phase = Phase::Restarted;
+        Ok(Restart {
+            old: self.proof.inventory,
+            next,
+        })
     }
-}
-
-#[derive(Debug)]
-pub struct RestartError {
-    pub reason: Error,
-    pub recovery: Recovery,
 }

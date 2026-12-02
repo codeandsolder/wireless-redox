@@ -106,8 +106,14 @@ budget is the smaller of the requested and reported peer capacities, while
 the per-device lookup table spans the programmed 2,048-entry QREF namespace.
 The MLD lookup is group-wide. Allocate or replace buffers in process context,
 outside the group lock. An epoch retires only after every physical producer
-is fenced and every station/link owner and mapping has drained. Recovery
-requires a strictly newer boot for each of the same physical members and
-preserves the monotonic station/link generations even across memory profile
-changes. Platform registration still has to coordinate those lifecycle calls,
-including shutdown and data-path owner drainage.
+is fenced and every station/link owner and mapping has drained. The canonical physical inventory preserves descriptor device indices (including
+sparse slots) independently of chip IDs, discovery order and firmware links.
+QMI discovery, peer ownership, RX routing and SPT allocation all require the
+exact same boot inventory. Recovery closes admission, masks and joins producers,
+fences DMA and drains device-local owners across the whole inventory before
+issuing DevicesDrained for group-wide owner retirement. Only successful group
+drainage issues GroupDrained for shared SPT and platform resource release.
+After all releases, Restart carries the exact old and successor inventories;
+each epoch advances once without wrap, retaining descriptor indices and
+monotonic station/link generations across memory profile changes. Platform
+registration must supply the actual shutdown, drainage and resource operations.

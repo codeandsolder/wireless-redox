@@ -13,6 +13,9 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
+#[path = "support/routing.rs"]
+mod routing_fixture;
+
 fn check<T, E: Debug>(value: Result<T, E>) -> Result<T, String> {
     value.map_err(|error| format!("{error:?}"))
 }
@@ -175,7 +178,7 @@ fn group() -> Result<Group<Vec<ConversionPage>>, String> {
     let mut links = [None; LINKS];
     links[1] = Some(Link { device: 0, pdev: 0 });
     links[5] = Some(Link { device: 2, pdev: 1 });
-    check(Group::new(devices, links))
+    check(routing_fixture::group(devices, links))
 }
 
 fn reo(cookie: Cookie, flags: u32, info: u32) -> Result<Vec<u8>, String> {
@@ -296,7 +299,7 @@ fn owned_routing_rejects_numeric_aliases_and_moves_to_worker() -> Result<(), Str
         },
     ];
     assert!(matches!(
-        Group::new(devices, links),
+        routing_fixture::group(devices, links),
         Err(wireless_ath12k::rx_route::Error::OverlappingConversion)
     ));
     let group = group()?;

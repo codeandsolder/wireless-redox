@@ -59,9 +59,13 @@ fn optional<const N: usize>(value: Option<&[u8]>) -> Result<Option<[u8; N]>, Err
 /// Physical capabilities are independent of group-level MLO policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PhyResponse {
+    /// Firmware result of the PHY capability query.
     pub result: FirmwareResult,
+    /// Optional number of physical radio links.
     pub radios: Option<u8>,
+    /// Optional firmware board identifier.
     pub board_id: Option<u32>,
+    /// Optional single-chip MLO capability byte.
     pub single_chip_mlo: Option<u8>,
 }
 
@@ -85,7 +89,9 @@ impl PhyResponse {
 /// Firmware status reported when the indication subscription is accepted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RegistrationResponse {
+    /// Firmware result of indication registration.
     pub result: FirmwareResult,
+    /// Optional firmware status bitmap reported at registration.
     pub firmware_status: Option<u64>,
 }
 
@@ -107,7 +113,9 @@ impl RegistrationResponse {
 /// Distinct firmware milestones; neither proves DMA quiescence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ready {
+    /// Firmware memory grants have been accepted and initialized.
     Memory,
+    /// Firmware reports its startup milestone.
     Firmware,
 }
 

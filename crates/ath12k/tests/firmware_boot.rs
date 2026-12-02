@@ -7,6 +7,7 @@ use wireless_ath12k::{
         Boot, Calibration, Error, Grants, HostSettings, M3Loader, MemoryMode, Phase, Policy,
     },
     firmware_memory::{Bus, FixedLayout, Reservation, Reservations, Span},
+    platform_lifecycle::{Inventory, MAX_DEVICES},
     qmi::{Datagram, FirmwareResult, Header, Kind, MemoryGrant, MemoryType, MessageId},
     qmi_download::{BoardKind, File, MAX_DATAGRAM_BYTES},
     qmi_group::{Group, Member},
@@ -25,6 +26,7 @@ const ORIGIN: Identity = Identity {
 };
 const MEMBER: Member = Member {
     origin: ORIGIN,
+    device_index: 0,
     chip_id: 1,
     wsi_index: 0,
     default_radios: NonZeroU8::MIN,
@@ -97,7 +99,10 @@ fn accept(boot: &mut Boot<'_>, ticket: Ticket, payload: &[u8]) -> Result<(), Str
 
 fn discover(policy: Policy) -> Result<Boot<'static>, String> {
     let mut boot = Boot::new(ORIGIN, policy);
-    let mut group = check(Group::new(0, &[MEMBER], false))?;
+    let mut slots = [None; MAX_DEVICES];
+    slots[usize::from(MEMBER.device_index)] = Some(ORIGIN.boot);
+    let physical = check(Inventory::new(&slots))?;
+    let mut group = check(Group::new(0, &physical, &[MEMBER], false))?;
     let mut out = [0; 268];
     assert_eq!(
         boot.prepare_registration(&mut out),

@@ -14,18 +14,30 @@ use core::{
     mem::{ManuallyDrop, replace},
 };
 
+/// Descriptor pool validation, lifecycle or resource admission failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Storage extent or cookie pool geometry is invalid.
     InvalidGeometry,
+    /// Storage contains a prepared or published descriptor owner.
     OccupiedStorage,
+    /// All slots are currently reserved or published.
     Exhausted,
+    /// Host-only allocation serial cannot advance without wrapping.
     SerialExhausted,
+    /// Descriptor identity belongs to another device boot.
     WrongBoot,
+    /// Cookie lies outside this pool's primary-table range.
     WrongPool,
+    /// Reservation no longer names the outstanding allocation.
     StaleReservation,
+    /// Descriptor ownership has not been published.
     NotPublished,
+    /// The expected descriptor owner is absent.
     OwnerUnavailable,
+    /// Caller output already contains an owner.
     OccupiedOutput,
+    /// Pool has been retired and cannot accept work.
     Inactive,
 }
 
@@ -52,6 +64,7 @@ pub struct Slot<T> {
 }
 
 impl<T> Slot<T> {
+    /// Empty caller-owned descriptor slot before free-list construction.
     #[must_use = "initialize caller-owned pool storage"]
     pub const fn vacant() -> Self {
         Self {
@@ -63,11 +76,15 @@ impl<T> Slot<T> {
 /// Host-only identity; the wire cookie itself has no allocation serial.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Identity {
+    /// Physical device boot that owns the descriptor.
     pub boot: BootIdentity,
+    /// Packed hardware cookie selecting this slot.
     pub cookie: Cookie,
+    /// Non-repeating host allocation serial within the pool epoch.
     pub serial: NonZeroU64,
 }
 
+/// Unique unpublished descriptor reservation.
 #[derive(Debug)]
 #[must_use = "publish or cancel the prepared descriptor owner"]
 pub struct Reservation {
@@ -75,21 +92,28 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    /// Exact boot, cookie and allocation serial associated with this reservation.
     #[must_use = "use the cookie in the ring descriptor"]
     pub const fn identity(&self) -> Identity {
         self.identity
     }
 }
 
+/// Rejected reservation returning the original packet owner intact.
 #[derive(Debug)]
 pub struct ReserveError<T> {
+    /// Reason slot reservation failed.
     pub reason: Error,
+    /// Owner that never entered the pool.
     pub owner: T,
 }
 
+/// Rejected publication or cancellation returning the outstanding reservation.
 #[derive(Debug)]
 pub struct ReservationError {
+    /// Reason the reservation transition was rejected.
     pub reason: Error,
+    /// Unique unpublished reservation returned to the caller.
     pub reservation: Reservation,
 }
 
@@ -161,11 +185,13 @@ impl<T, S: Storage<T>> Pool<T, S> {
         })
     }
 
+    /// Physical device boot owning this pool.
     #[must_use = "bind packet ownership to the device boot"]
     pub const fn boot_identity(&self) -> BootIdentity {
         self.boot
     }
 
+    /// Number of currently free descriptor slots.
     #[must_use = "check available descriptor owners"]
     pub const fn free(&self) -> usize {
         self.free
@@ -529,6 +555,7 @@ impl Layout {
         Ok(self.first_page + pool * self.pages_per_pool.get())
     }
 
+    /// Number of descriptor slots to allocate for each pool.
     #[must_use = "allocate the exact slot count per pool"]
     pub const fn slots_per_pool(self) -> usize {
         self.pages_per_pool.get() as usize * SPT_ENTRIES as usize
