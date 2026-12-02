@@ -656,7 +656,7 @@ impl Transport {
     pub fn begin_lmac(
         &mut self,
         rings: &dp_lmac::Initialized,
-        cookies: &crate::cookie_hw::Programmed<'_>,
+        cookies: &crate::cookie_hw::Programmed,
     ) -> Result<(), Error> {
         if rings.init().boot() != self.boot {
             return Err(Error::WrongBoot);

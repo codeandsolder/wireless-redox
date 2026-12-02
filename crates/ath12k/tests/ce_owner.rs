@@ -1813,12 +1813,10 @@ struct CookieIo;
 
 impl wireless_ath12k::cookie_hw::Io for CookieIo {
     type Error = core::convert::Infallible;
-    fn write_spt(
+    fn prepare_spt(
         &mut self,
         _: BootIdentity,
-        _: wireless_ath12k::srng_hw::DmaRegion,
-        _: u16,
-        _: u64,
+        _: wireless_ath12k::cookie_hw::Page,
     ) -> Result<(), Self::Error> {
         Ok(())
     }

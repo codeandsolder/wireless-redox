@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::{NonZeroU32, NonZeroU64};
 use wireless_ath12k::{
-    cookie::{ConversionPage, Cookie, SPT_ENTRIES},
+    cookie::{ConversionPage, Cookie, PPT_ENTRIES, SPT_ENTRIES},
     cookie_hw::{Error, GroupLayout, Io, Member, Page, SptAddress, Table, Tables},
     dp_hw::Cmem,
     qmi_target::DeviceMemory,
@@ -149,14 +149,11 @@ impl Trace {
 impl Io for Trace {
     type Error = usize;
 
-    fn write_spt(
-        &mut self,
-        boot: BootIdentity,
-        page: DmaRegion,
-        entry: u16,
-        identity: u64,
-    ) -> Result<(), usize> {
-        self.record(Event::Spt(boot, page, entry, identity))
+    fn prepare_spt(&mut self, boot: BootIdentity, page: Page) -> Result<(), usize> {
+        for (entry, identity) in (0..SPT_ENTRIES).zip(page.conversion.entries()) {
+            self.record(Event::Spt(boot, page.local.region(), entry, identity))?;
+        }
+        Ok(())
     }
 
     fn publish_dma(&mut self, boot: BootIdentity) -> Result<(), usize> {
@@ -186,6 +183,7 @@ fn expected(tables: &[Table<'_>]) -> Result<Vec<Event>, String> {
         result.push(Event::Barrier(table.cmem.boot()));
     }
     for (target, table) in tables.iter().enumerate() {
+        let mut ppt = vec![0; usize::from(PPT_ENTRIES)];
         for (source, owner) in tables.iter().enumerate() {
             for page in owner.pages {
                 let view = if source == target {
@@ -194,11 +192,17 @@ fn expected(tables: &[Table<'_>]) -> Result<Vec<Event>, String> {
                     page.partners[target]
                 };
                 if let Some(view) = view {
-                    let address = table.cmem.base() + u32::from(page.conversion.page()) * 4;
-                    let word = checked(u32::try_from(view.region().address() / 4096))?;
-                    result.push(Event::Ppt(table.cmem.boot(), address, word));
+                    ppt[usize::from(page.conversion.page())] =
+                        checked(u32::try_from(view.region().address() / 4096))?;
                 }
             }
+        }
+        for (slot, word) in (0..PPT_ENTRIES).zip(ppt) {
+            result.push(Event::Ppt(
+                table.cmem.boot(),
+                table.cmem.base() + u32::from(slot) * 4,
+                word,
+            ));
         }
     }
     Ok(result)
@@ -220,7 +224,7 @@ fn program_all_spts_before_local_and_partner_ppts_and_stop_on_failure() -> Resul
     let expected = expected(&tables)?;
     let mut trace = Trace::default();
     let programmed = checked(checked(Tables::new(&layout, &tables))?.program(&mut trace))?;
-    assert_eq!(programmed.tables().len(), 3);
+    assert_eq!(programmed.members().count(), 3);
     for (member, table) in layout.members().zip(&tables) {
         assert_eq!(
             checked(programmed.member(table.cmem, member.profile))?,
@@ -334,5 +338,292 @@ fn require_exact_aligned_spt_page() -> Result<(), String> {
         );
     }
     assert!(spt((1_u64 << 40) - 4096).is_ok());
+    Ok(())
+}
+
+#[test]
+fn generated_conversion_ids_are_unique_and_sorted_across_all_profiles() -> Result<(), String> {
+    use wireless_ath12k::cookie::{Directory, Reference};
+    for a in PROFILES {
+        for b in PROFILES {
+            for c in PROFILES {
+                let group = checked(GroupLayout::new(&[
+                    member(0, a),
+                    member(1, b),
+                    member(2, c),
+                ]))?;
+                let mut expected = 4096u64;
+                for layout in group.members() {
+                    let pages = (0..layout.pages())
+                        .map(|index| checked(group.conversion(layout.boot, index)))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let (tx, rx) = pages.split_at(usize::from(layout.tx_pages()));
+                    for directory in [
+                        checked(Directory::new(layout.boot, tx))?,
+                        checked(Directory::new(layout.boot, rx))?,
+                    ] {
+                        for page in pages.iter().filter(|page| directory.owns_page(page.page())) {
+                            for index in [0, 511] {
+                                let cookie = checked(Cookie::new(page.page(), index))?;
+                                let identity = checked(page.address(cookie))?;
+                                assert_eq!(
+                                    checked(directory.resolve(Reference::Converted(identity)))?,
+                                    cookie
+                                );
+                                assert_eq!(identity, expected + u64::from(index) * 8);
+                            }
+                            expected += 4096;
+                        }
+                    }
+                    assert_eq!(
+                        group.conversion(layout.boot, layout.pages()),
+                        Err(Error::Page)
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Acquisition {
+    Fill,
+    Map(usize),
+    Unmap(usize),
+    Free,
+}
+
+#[derive(Debug)]
+struct Ram(std::rc::Rc<std::cell::RefCell<Vec<Acquisition>>>);
+
+impl Drop for Ram {
+    fn drop(&mut self) {
+        self.0.borrow_mut().push(Acquisition::Free);
+    }
+}
+
+#[derive(Debug)]
+struct View {
+    trace: std::rc::Rc<std::cell::RefCell<Vec<Acquisition>>>,
+    target: usize,
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.trace
+            .borrow_mut()
+            .push(Acquisition::Unmap(self.target));
+    }
+}
+
+#[derive(Debug, Default)]
+struct AcquireIo {
+    trace: std::rc::Rc<std::cell::RefCell<Vec<Acquisition>>>,
+    fail: Option<Acquisition>,
+    invalid: Option<usize>,
+}
+
+impl wireless_ath12k::cookie_hw::PageIo for AcquireIo {
+    type Error = Acquisition;
+    type Ram = Ram;
+    type View = View;
+
+    fn fill(&mut self, _: ConversionPage) -> Result<Ram, Self::Error> {
+        self.trace.borrow_mut().push(Acquisition::Fill);
+        if self.fail == Some(Acquisition::Fill) {
+            return Err(Acquisition::Fill);
+        }
+        Ok(Ram(self.trace.clone()))
+    }
+
+    fn map(&mut self, ram: &Ram, target: usize) -> Result<(View, u64), Self::Error> {
+        assert!(std::rc::Rc::ptr_eq(&ram.0, &self.trace));
+        let event = Acquisition::Map(target);
+        self.trace.borrow_mut().push(event);
+        if self.fail == Some(event) {
+            return Err(event);
+        }
+        let address = if self.invalid == Some(target) {
+            1
+        } else {
+            (target as u64 + 1) * 4096
+        };
+        Ok((
+            View {
+                trace: self.trace.clone(),
+                target,
+            },
+            address,
+        ))
+    }
+}
+
+fn expected_rollback(mapped: usize, failure: Acquisition, invalid: bool) -> Vec<Acquisition> {
+    let mut trace = vec![Acquisition::Fill];
+    for target in 0..mapped {
+        trace.push(Acquisition::Map(target));
+    }
+    trace.push(failure);
+    let count = mapped + usize::from(invalid);
+    trace.extend((0..count).map(Acquisition::Unmap));
+    trace.push(Acquisition::Free);
+    trace
+}
+
+#[test]
+fn actual_page_acquisition_maps_each_rx_view_and_rolls_back_before_free() -> Result<(), String> {
+    use wireless_ath12k::cookie_hw::MapError;
+    let group = checked(GroupLayout::new(&[
+        member(0, MemoryProfile::Default),
+        member(1, MemoryProfile::Low256),
+        member(2, MemoryProfile::Low512),
+    ]))?;
+    let layout = group.members().nth(1).ok_or("member")?;
+    let index = layout.tx_pages();
+    let mut io = AcquireIo {
+        fail: Some(Acquisition::Fill),
+        ..AcquireIo::default()
+    };
+    assert_eq!(
+        group.allocate_page(layout.boot, index, &mut io).err(),
+        Some(MapError::Io(Acquisition::Fill))
+    );
+    assert_eq!(*io.trace.borrow(), [Acquisition::Fill]);
+    for target in 0..3 {
+        let failure = Acquisition::Map(target);
+        let mut io = AcquireIo {
+            fail: Some(failure),
+            ..AcquireIo::default()
+        };
+        assert_eq!(
+            group.allocate_page(layout.boot, index, &mut io).err(),
+            Some(MapError::Io(failure))
+        );
+        assert_eq!(
+            *io.trace.borrow(),
+            expected_rollback(target, failure, false)
+        );
+        let mut io = AcquireIo {
+            invalid: Some(target),
+            ..AcquireIo::default()
+        };
+        assert_eq!(
+            group.allocate_page(layout.boot, index, &mut io).err(),
+            Some(MapError::Layout(Error::DmaView))
+        );
+        assert_eq!(*io.trace.borrow(), expected_rollback(target, failure, true));
+    }
+    let mut io = AcquireIo::default();
+    let owner = checked(group.allocate_page(layout.boot, index, &mut io))?;
+    let meta = owner.metadata();
+    assert_eq!(meta.local.region().address(), 8192);
+    assert_eq!(meta.partners, [Some(spt(4096)?), None, Some(spt(12288)?)]);
+    assert_eq!(
+        *io.trace.borrow(),
+        [
+            Acquisition::Fill,
+            Acquisition::Map(0),
+            Acquisition::Map(1),
+            Acquisition::Map(2)
+        ]
+    );
+    drop(owner);
+    assert_eq!(
+        *io.trace.borrow(),
+        [
+            Acquisition::Fill,
+            Acquisition::Map(0),
+            Acquisition::Map(1),
+            Acquisition::Map(2),
+            Acquisition::Unmap(0),
+            Acquisition::Unmap(1),
+            Acquisition::Unmap(2),
+            Acquisition::Free
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn tx_pages_never_map_partner_devices_and_unknown_pages_never_allocate() -> Result<(), String> {
+    use wireless_ath12k::cookie_hw::MapError;
+    let group = checked(GroupLayout::new(&[
+        member(0, MemoryProfile::Default),
+        member(1, MemoryProfile::Low256),
+    ]))?;
+    let layout = group.members().nth(1).ok_or("member")?;
+    let mut io = AcquireIo::default();
+    let owner = checked(group.allocate_page(layout.boot, 0, &mut io))?;
+    assert_eq!(owner.metadata().local.region().address(), 8192);
+    assert_eq!(owner.metadata().partners, [None; 3]);
+    drop(owner);
+    assert_eq!(
+        *io.trace.borrow(),
+        [
+            Acquisition::Fill,
+            Acquisition::Map(1),
+            Acquisition::Unmap(1),
+            Acquisition::Free
+        ]
+    );
+    io.trace.borrow_mut().clear();
+    assert_eq!(
+        group
+            .allocate_page(layout.boot, layout.pages(), &mut io)
+            .err(),
+        Some(MapError::Layout(Error::Page))
+    );
+    let stale = BootIdentity {
+        generation: layout.boot.generation.saturating_add(1),
+        ..layout.boot
+    };
+    assert_eq!(
+        group.allocate_page(stale, 0, &mut io).err(),
+        Some(MapError::Layout(Error::WrongBoot))
+    );
+    assert_eq!(*io.trace.borrow(), [] as [Acquisition; 0]);
+    Ok(())
+}
+
+#[path = "support/quiescence.rs"]
+mod quiescence;
+
+#[test]
+fn publication_witness_is_movable_and_only_full_group_fence_retires_it() -> Result<(), String> {
+    let members = [
+        member(0, MemoryProfile::Low256),
+        member(1, MemoryProfile::Default),
+    ];
+    let mut programmed = {
+        let layout = checked(GroupLayout::new(&members))?;
+        let pages = layout
+            .members()
+            .enumerate()
+            .map(|(index, layout)| pages(layout, index, 2))
+            .collect::<Result<Vec<_>, _>>()?;
+        let tables = tables(&layout, &pages)?;
+        checked(checked(Tables::new(&layout, &tables))?.program(&mut Trace::default()))?
+    };
+    let partial = checked(quiescence::fenced(members[0].boot))?;
+    assert_eq!(
+        programmed.retire(partial.quiesced().ok_or("partial fence")?),
+        Err(Error::WrongBoot)
+    );
+    for member in members {
+        assert!(
+            programmed
+                .member(cmem(member.boot)?, member.profile)
+                .is_ok()
+        );
+    }
+    let full = checked(quiescence::fenced_group(&members.map(|member| member.boot)))?;
+    checked(programmed.retire(full.quiesced().ok_or("group fence")?))?;
+    for member in members {
+        assert_eq!(
+            programmed.member(cmem(member.boot)?, member.profile),
+            Err(Error::Inactive)
+        );
+    }
     Ok(())
 }

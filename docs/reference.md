@@ -671,3 +671,25 @@ quiescence before resources can be released. WMI INIT requires the live,
 matching lookup and idle-list witnesses. `dp_resources` includes the lookup
 allocations in its profile-specific coherent allocation budget. Packet
 buffers, SPT pages, shared RDP and CPU-only owner metadata are separate.
+
+### Immutable SPT RAM and device DMA views
+
+The original `ath12k/dp.c` allocates 4 KiB coherent SPT pages and writes
+the owner's DMA handle into each partner's CMEM. This assumes identical
+DMA translation. The native implementation instead allocates ordinary RAM,
+fills all 512 little-endian numeric descriptor identities once, and maps the
+immutable page separately on every actual DMA device with `DMA_TO_DEVICE`.
+TX pages map only to their source; RX pages map to all group members.
+This avoids the coherent-memory-to-streaming alias hazards explicitly
+documented in Linux 6.18 `kernel/dma/mapping.c` above
+`dma_get_sgtable_attrs`. Mappings are checked for exact 4 KiB extent and
+alignment, and each map's own handle is used for the target PPT entry.
+A DMA API bounce view, if used, is valid because the contents never change.
+The native acquisition transaction releases every successful mapping before
+freeing RAM on any prepublication failure. After arming, all mappings remain
+owned until every physical producer is fenced. The publication witness is
+owned by the mapping group rather than borrowing setup-stack metadata.
+All 1024 PPT entries per radio are rewritten, including zero for unused
+slots, eliminating stale addresses outside a new profile after recovery.
+The actual Wave 7 target mapping and hardware cookie-conversion behavior
+remain target qualification items.
