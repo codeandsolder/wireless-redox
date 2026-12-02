@@ -29,6 +29,7 @@ pub trait Mpdu {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     WrongDomain,
+    Aggregation,
     Admission(rx_admission::Error),
     Peer(crate::peer::Error),
 }
@@ -99,6 +100,9 @@ impl<P: Mpdu, S: DerefMut<Target = [Slot<P>]>> Software<P, S> {
     ) -> Result<(), Error> {
         if binding.block_ack_domain() != Some(self.domain) {
             return Err(Error::WrongDomain);
+        }
+        if binding.aggregate() && !self.session.agreement().amsdu() {
+            return Err(Error::Aggregation);
         }
         binding
             .check_current(registry, tables)

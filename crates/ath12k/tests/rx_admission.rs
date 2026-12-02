@@ -1057,7 +1057,7 @@ impl wireless_ath12k::rx_dispatch::Mpdu for OrderedPacket {
     }
 }
 
-fn agreement(tid: u8) -> Result<wireless_mac80211::rx_ba::Agreement, String> {
+fn agreement(tid: u8, amsdu: bool) -> Result<wireless_mac80211::rx_ba::Agreement, String> {
     use core::num::NonZeroU16;
     use wireless_ieee80211::{
         block_ack::{AddRequest, Encoding, Parameters},
@@ -1078,7 +1078,7 @@ fn agreement(tid: u8) -> Result<wireless_mac80211::rx_ba::Agreement, String> {
         admit: true,
         delayed_policy: false,
         encoding: Encoding::Normal,
-        receive_amsdu: true,
+        receive_amsdu: amsdu,
     };
     let Decision::Install(agreement) = check(rx_ba::negotiate(request, caps, None))? else {
         return Err("not installed".into());
@@ -1118,7 +1118,13 @@ fn software_reorder_lane_rejects_stale_keys_and_shares_mlo_sequence_domain() -> 
         let station = a.peer().station;
         let clock = NonZeroU32::new(1000).ok_or("clock")?;
         let slots = || (0..8).map(|_| Slot::empty()).collect::<Vec<_>>();
-        let mut wrong = check(Software::new(station, agreement(6)?, slots(), clock, 0))?;
+        let mut wrong = check(Software::new(
+            station,
+            agreement(6, true)?,
+            slots(),
+            clock,
+            0,
+        ))?;
         let err = wrong
             .receive(
                 OrderedPacket { binding: a, id: 0 },
@@ -1131,7 +1137,13 @@ fn software_reorder_lane_rejects_stale_keys_and_shares_mlo_sequence_domain() -> 
             .ok_or("wrong TID accepted")?;
         assert_eq!(err.reason, rx_dispatch::Error::WrongDomain);
         assert_eq!(err.owner.id, 0);
-        let mut lane = check(Software::new(station, agreement(7)?, slots(), clock, 0))?;
+        let mut lane = check(Software::new(
+            station,
+            agreement(7, true)?,
+            slots(),
+            clock,
+            0,
+        ))?;
         let mut events = Vec::new();
         check(lane.receive(
             OrderedPacket { binding: a, id: 1 },
@@ -1183,6 +1195,51 @@ fn software_reorder_lane_rejects_stale_keys_and_shares_mlo_sequence_domain() -> 
         assert_eq!(error.owner.id, 3);
         assert_eq!(lane.inactivity_deadline(), deadline);
         assert_eq!(events.len(), 2);
+        Ok(())
+    })
+}
+
+#[test]
+fn software_reorder_lane_rejects_unnegotiated_aggregate_and_null_data() -> TestResult {
+    use core::num::NonZeroU32;
+    use wireless_ath12k::rx_dispatch::{self, Software};
+    use wireless_mac80211::reorder::Slot;
+    with_registry(|registry, scope, _| {
+        let mut keys = Keys::new(scope, false);
+        install(&mut keys, Algorithm::Gcmp256)?;
+        let tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let bytes = ethernet(0, 0x0800);
+        let mut metadata = descriptor(0, 10, true, 2, bytes.len(), 5, (true, true))?;
+        let route = route(0, metadata, u32::from(MLD_BIT | 9))?;
+        let binding = check(rx_admission::capture(registry, route, metadata, &tables))?;
+        let mut lane = check(Software::new(
+            binding.peer().station,
+            agreement(7, false)?,
+            (0..8).map(|_| Slot::empty()).collect::<Vec<_>>(),
+            NonZeroU32::new(1000).ok_or("clock")?,
+            0,
+        ))?;
+        let deadline = lane.inactivity_deadline();
+        let err = lane
+            .receive(
+                OrderedPacket { binding, id: 0 },
+                registry,
+                &tables,
+                10,
+                |_| {},
+            )
+            .err()
+            .ok_or("aggregate accepted")?;
+        assert_eq!(err.reason, rx_dispatch::Error::Aggregation);
+        assert_eq!(lane.inactivity_deadline(), deadline);
+        metadata.mpdu.frame_control |= 1 << 6;
+        assert_eq!(
+            rx_admission::lookup(registry, route, metadata),
+            Err(Error::InvalidHeader)
+        );
         Ok(())
     })
 }

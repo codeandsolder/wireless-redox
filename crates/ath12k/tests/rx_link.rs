@@ -1623,7 +1623,9 @@ fn verify_admission(
         .ok_or("missing route")?;
     assert_eq!(route.allocation, queue.allocation());
     assert_eq!(
-        route.key.map(wireless_mac80211::rx_security::KeyEpoch::identity),
+        route
+            .key
+            .map(wireless_mac80211::rx_security::KeyEpoch::identity),
         (!matches!(scenario, Scenario::Open)).then_some(identity)
     );
     let result = rx_admission::admit_reinjected(

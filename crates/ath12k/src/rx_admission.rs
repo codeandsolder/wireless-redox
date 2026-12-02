@@ -285,6 +285,16 @@ impl Binding {
         )
     }
 
+    #[must_use = "enforce the negotiated A-MSDU receive capability"]
+    pub const fn aggregate(&self) -> bool {
+        let control = wireless_ieee80211::frame::FrameControl::from_wire(
+            self.mpdu.frame_control.to_le_bytes(),
+        );
+        control.qos_data()
+            && wireless_ieee80211::qos::QosControl::from_wire(self.mpdu.qos_control.to_le_bytes())
+                .amsdu_present()
+    }
+
     #[must_use = "retain the original authenticated sequence number"]
     pub const fn sequence(&self) -> Sequence {
         Sequence::new(self.mpdu.sequence())
@@ -381,7 +391,9 @@ pub fn lookup(registry: &Registry<'_>, route: Route, metadata: Metadata) -> Resu
     let (bytes, length) = rx_decap::captured_header(metadata)?;
     let frame = Frame::parse(&bytes[..length]).map_err(|_| Error::InvalidHeader)?;
     let addresses = frame.addresses().ok_or(Error::InvalidHeader)?;
-    if frame.control().frame_type() != FrameType::Data || addresses.transmitter != peer.spec.address
+    if frame.control().frame_type() != FrameType::Data
+        || frame.control().subtype() & 4 != 0
+        || addresses.transmitter != peer.spec.address
     {
         return Err(Error::InvalidHeader);
     }
