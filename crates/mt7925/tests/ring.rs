@@ -402,3 +402,258 @@ fn rx_refill_ambiguous_publication_retains_every_owner_until_fenced() -> Result<
     assert_eq!(check(ring.drain_next())?, None);
     Ok(())
 }
+
+mod data_tx {
+    use super::*;
+    use std::{cell::Cell, num::NonZeroU64};
+    use wireless_mt7925::{
+        session::Epoch,
+        token::{self, FirmwareProgress, Pool, Ticket},
+        tx::{self, Queue, Reap, StageError},
+        txfree::Release,
+    };
+
+    const EPOCH: Epoch = Epoch {
+        device: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    };
+    const OLD: Epoch = Epoch {
+        device: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN.saturating_add(1),
+    };
+
+    fn release(id: u16) -> Release {
+        Release { id, wlan: Some(17) }
+    }
+
+    type TestQueue<'a, T> = Queue<Backend, &'a mut [Slot<Ticket>], &'a mut [token::Slot<T>]>;
+
+    fn queue<'a, T: core::fmt::Debug>(
+        descriptors: &'a mut [Slot<Ticket>],
+        tokens: &'a mut [token::Slot<T>],
+        start: usize,
+    ) -> Result<(TestQueue<'a, T>, Backend), String> {
+        let kind = RingKind::TxData;
+        let memory = check(RingMemory::new(kind, 0x10000, kind.spec().count * 16))?;
+        let backend = Backend::new(kind.spec().count);
+        backend.0.borrow_mut().consumer =
+            u32::try_from(start).map_err(|error| error.to_string())?;
+        let ring = check(Ring::new_after_reset(
+            memory,
+            descriptors,
+            start,
+            backend.clone(),
+        ))?;
+        let pool = check(Pool::new(EPOCH, tokens))?;
+        Ok((check(Queue::new(ring, pool))?, backend))
+    }
+
+    fn descriptor_slots() -> Vec<Slot<Ticket>> {
+        (0..RingKind::TxData.spec().count)
+            .map(|_| Slot::empty())
+            .collect()
+    }
+
+    #[test]
+    fn firmware_and_dma_can_arrive_in_either_order_across_ring_wrap() -> Result<(), String> {
+        let mut descriptors = descriptor_slots();
+        let mut tokens = core::array::from_fn::<_, 3, _>(|_| token::Slot::vacant());
+        let (mut queue, backend) = queue(&mut descriptors, &mut tokens, 2047)?;
+        let metadata = check(Buffer::new(0x4000, tx::METADATA_BYTES))?;
+        let a = check(queue.stage(|id| Ok::<_, ()>((100 + u32::from(id), metadata))))?;
+        let b = check(queue.stage(|id| Ok::<_, ()>((100 + u32::from(id), metadata))))?;
+        assert_eq!((a.id(), b.id()), (0, 1));
+        assert_eq!(
+            queue.firmware_free(EPOCH, release(a.id())),
+            Err(tx::Error::Token(token::Error::NotPublished))
+        );
+        assert_eq!(check(queue.publish())?, 2);
+        assert_eq!(
+            backend.0.borrow().events,
+            [
+                Event::Write(2047, TxDescriptor::single(metadata).raw()),
+                Event::Write(0, TxDescriptor::single(metadata).raw()),
+                Event::PublishBarrier,
+                Event::Producer(1),
+            ]
+        );
+        assert_eq!(
+            queue.firmware_free(OLD, release(0)),
+            Err(tx::Error::Token(token::Error::WrongEpoch))
+        );
+        assert_eq!(
+            check(queue.firmware_free(EPOCH, release(0)))?,
+            FirmwareProgress::Pending
+        );
+        assert_eq!(
+            check(queue.firmware_free(EPOCH, release(0)))?,
+            FirmwareProgress::Duplicate
+        );
+        assert_eq!(check(queue.reap())?, Reap::Idle);
+        assert_eq!(queue.occupied(), 2);
+        backend.0.borrow_mut().consumer = 1;
+        assert_eq!(
+            check(queue.reap())?,
+            Reap::Complete(token::Completion {
+                ticket: a,
+                firmware: release(0),
+                owner: 100
+            })
+        );
+        assert_eq!(check(queue.reap())?, Reap::Pending);
+        assert_eq!(queue.occupied(), 1);
+        assert_eq!(
+            check(queue.firmware_free(EPOCH, release(1)))?,
+            FirmwareProgress::Complete(token::Completion {
+                ticket: b,
+                firmware: release(1),
+                owner: 101
+            })
+        );
+        assert_eq!(
+            check(queue.firmware_free(EPOCH, release(1)))?,
+            FirmwareProgress::Unknown
+        );
+        assert_eq!(
+            check(queue.firmware_free(EPOCH, release(0x7ffe)))?,
+            FirmwareProgress::Unknown
+        );
+        let next = check(queue.stage(|id| Ok::<_, ()>((u32::from(id), metadata))))?;
+        assert_eq!(next.id(), 2);
+        assert_eq!(check(queue.cancel_last())?, Some(2));
+        let next = check(queue.stage(|id| Ok::<_, ()>((u32::from(id), metadata))))?;
+        assert_eq!(next.id(), 0);
+        assert_ne!(a, next);
+        assert_eq!(check(queue.cancel_last())?, Some(0));
+        assert_eq!(queue.occupied(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn predoorbell_rollback_retry_and_ambiguous_publication_fenced_drain() -> Result<(), String> {
+        let mut descriptors = descriptor_slots();
+        let mut tokens = core::array::from_fn::<_, 4, _>(|_| token::Slot::vacant());
+        let (mut queue, backend) = queue(&mut descriptors, &mut tokens, 0)?;
+        let metadata = check(Buffer::new(0x4000, tx::METADATA_BYTES))?;
+        let wrong = check(Buffer::new(0x4000, tx::METADATA_BYTES - 1))?;
+        assert_eq!(
+            queue.stage(|_| Ok::<_, ()>((4, wrong))),
+            Err(StageError::Metadata(4))
+        );
+        backend.0.borrow_mut().failure =
+            Some(Event::Write(0, TxDescriptor::single(metadata).raw()));
+        assert_eq!(
+            queue.stage(|_| Ok::<_, ()>((5, metadata))),
+            Err(StageError::Descriptor {
+                error: Error::Io(Event::Write(0, TxDescriptor::single(metadata).raw())),
+                owner: 5,
+            })
+        );
+        let a = check(queue.stage(|_| Ok::<_, ()>((6, metadata))))?;
+        let b = check(queue.stage(|_| Ok::<_, ()>((7, metadata))))?;
+        backend.0.borrow_mut().failure = Some(Event::PublishBarrier);
+        assert_eq!(
+            queue.publish(),
+            Err(tx::Error::Ring(Error::Io(Event::PublishBarrier)))
+        );
+        assert_eq!(
+            queue.firmware_free(EPOCH, release(a.id())),
+            Err(tx::Error::Token(token::Error::NotPublished))
+        );
+        assert_eq!(check(queue.cancel_last())?, Some(7));
+        let c = check(queue.stage(|_| Ok::<_, ()>((8, metadata))))?;
+        assert_ne!(b, c);
+        backend.0.borrow_mut().failure = Some(Event::Producer(2));
+        assert_eq!(
+            queue.publish(),
+            Err(tx::Error::Ring(Error::Io(Event::Producer(2))))
+        );
+        assert_eq!(queue.occupied(), 2);
+        assert_eq!(queue.reap(), Err(tx::Error::Inactive));
+        assert_eq!(
+            queue.begin_drain_after_fence(OLD),
+            Err(tx::Error::Token(token::Error::WrongEpoch))
+        );
+        assert_eq!(queue.drain_next(), Err(tx::Error::Inactive));
+        check(queue.begin_drain_after_fence(EPOCH))?;
+        let mut retired = Vec::new();
+        while let Some(owner) = check(queue.drain_next())? {
+            retired.push(owner);
+        }
+        retired.sort_unstable();
+        assert_eq!(retired, [6, 8]);
+        let (_, _, pool) = check(queue.into_parts_after_drain())?;
+        assert_eq!(pool.occupied(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn all_8192_tokens_and_stale_host_tickets() -> Result<(), String> {
+        let mut slots: Vec<_> = (0..wireless_mt7925::pci::TX_TOKEN_COUNT)
+            .map(|_| token::Slot::vacant())
+            .collect();
+        let mut pool = check(Pool::new(EPOCH, slots.as_mut_slice()))?;
+        let mut tickets = Vec::new();
+        for id in 0..wireless_mt7925::pci::TX_TOKEN_COUNT {
+            let (ticket, ()) = check(pool.reserve_with(|actual| Ok::<_, ()>((actual, ()))))?;
+            assert_eq!(ticket.id(), id);
+            check(pool.publish(ticket))?;
+            tickets.push(ticket);
+        }
+        assert_eq!(pool.available(), 0);
+        assert_eq!(
+            pool.reserve_with(|_| Err::<(u16, ()), _>("builder called")),
+            Err(token::ReserveError::Pool(token::Error::Full))
+        );
+        for &ticket in &tickets {
+            assert_eq!(check(pool.dma_done(ticket))?, None);
+            assert_eq!(pool.dma_done(ticket), Err(token::Error::DuplicateDma));
+        }
+        for &ticket in tickets.iter().rev() {
+            assert_eq!(
+                check(pool.firmware_free(EPOCH, release(ticket.id())))?,
+                FirmwareProgress::Complete(token::Completion {
+                    ticket,
+                    firmware: release(ticket.id()),
+                    owner: ticket.id(),
+                })
+            );
+        }
+        for &old in tickets.iter().rev() {
+            let (ticket, ()) = check(pool.reserve_with(|id| Ok::<_, ()>((id, ()))))?;
+            assert_eq!(ticket.id(), old.id());
+            assert_ne!(ticket, old);
+            assert_eq!(pool.dma_done(old), Err(token::Error::Stale));
+            check(pool.publish(ticket))?;
+        }
+        check(pool.begin_drain_after_fence(EPOCH))?;
+        let mut count = 0;
+        while check(pool.drain_next())?.is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 8192);
+        assert_eq!(pool.occupied(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn published_owner_never_drops_implicitly() -> Result<(), String> {
+        #[derive(Debug)]
+        struct Owner<'a>(&'a Cell<u32>);
+        impl Drop for Owner<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let count = Cell::new(0);
+        let mut slots = [token::Slot::vacant(), token::Slot::vacant()];
+        let mut pool = check(Pool::new(EPOCH, slots.as_mut_slice()))?;
+        let (ticket, ()) = check(pool.reserve_with(|_| Ok::<_, ()>((Owner(&count), ()))))?;
+        check(pool.publish(ticket))?;
+        let _ = check(pool.reserve_with(|_| Ok::<_, ()>((Owner(&count), ()))))?;
+        drop(pool);
+        drop(slots);
+        assert_eq!(count.get(), 1);
+        Ok(())
+    }
+}

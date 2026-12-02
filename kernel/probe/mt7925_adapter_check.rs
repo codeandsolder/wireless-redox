@@ -48,3 +48,7 @@ mod mt7925_pci;
 )]
 #[path = "../adapter/mt7925_setup.rs"]
 mod mt7925_setup;
+
+#[allow(dead_code, reason = "compile-only MT7925 TX token qualification")]
+#[path = "../adapter/mt7925_tx.rs"]
+mod mt7925_tx;

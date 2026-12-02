@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Serialize data submission, WFDMA reap and firmware token-free processing.
+use super::{
+    mt7925::{Fence, HardwareRing, ReceiveSink, Slots},
+    mt7925_service::DataTx,
+    mt7925_setup::DataRing,
+    streaming,
+};
+use kernel::{
+    prelude::*,
+    sync::{Arc, Mutex},
+};
+use wireless_mt7925::{
+    descriptor::Buffer,
+    pci::{RingKind, TX_TOKEN_COUNT},
+    plane::Disposition,
+    rx::{self, PacketKind},
+    session::Epoch,
+    token::{self, Completion, FirmwareProgress, Pool, Ticket},
+    tx::{self, Reap, StageError},
+    txfree::{Notification, Record},
+};
+
+pub(crate) struct TokenSlots<T>(KVVec<token::Slot<T>>);
+
+impl<T> TokenSlots<T> {
+    pub(crate) fn allocate() -> Result<Self> {
+        let count = usize::from(TX_TOKEN_COUNT);
+        let mut slots = KVVec::with_capacity(count, GFP_KERNEL)?;
+        for _ in 0..count {
+            slots.push(token::Slot::vacant(), GFP_KERNEL)?;
+        }
+        Ok(Self(slots))
+    }
+}
+
+impl<T> token::Storage for TokenSlots<T> {
+    type Owner = T;
+    fn slots(&self) -> &[token::Slot<T>] {
+        self.0.as_slice()
+    }
+    fn slots_mut(&mut self) -> &mut [token::Slot<T>] {
+        self.0.as_mut_slice()
+    }
+}
+
+pub(crate) type Queue<T> = tx::Queue<HardwareRing, Slots<Ticket>, TokenSlots<T>>;
+type Bound<T> = core::result::Result<Queue<T>, (DataRing<Ticket>, Pool<TokenSlots<T>>)>;
+type Stage<T, E> = core::result::Result<Ticket, StageError<Error, E, T>>;
+
+/// Report original owners after releasing the queue mutex. Do not treat
+/// firmware aggregate status as a per-packet 802.11 ACK.
+pub(crate) trait Completions<T>: Send + Sync + 'static {
+    fn complete(&self, completion: Completion<T>);
+    fn record(&self, epoch: Epoch, record: Record);
+    fn canceled(&self, owner: T);
+}
+
+pub(crate) enum DrainError<T> {
+    Queue(Queue<T>),
+    Backend(HardwareRing),
+}
+
+/// The actual data ring and token inventory, shared by TX and both RX workers.
+#[pin_data]
+pub(crate) struct TxService<T, C> {
+    epoch: Epoch,
+    completions: C,
+    #[pin]
+    queue: Mutex<Option<Queue<T>>>,
+}
+
+impl<T, C: Completions<T>> TxService<T, C> {
+    pub(crate) fn allocate(epoch: Epoch, completions: C) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                epoch, completions,
+                queue <- kernel::new_mutex!(None, "mt7925-data-tx"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// Construct the queue without discarding either armed owner on error.
+    pub(crate) fn bind(ring: DataRing<Ticket>, tokens: Pool<TokenSlots<T>>) -> Bound<T> {
+        if ring.backend().epoch() != tokens.epoch() {
+            return Err((ring, tokens));
+        }
+        Queue::new(ring, tokens)
+    }
+
+    pub(crate) fn install(&self, queue: Queue<T>) -> core::result::Result<(), Queue<T>> {
+        let mut slot = self.queue.lock();
+        if slot.is_some() || queue.epoch() != self.epoch {
+            return Err(queue);
+        }
+        *slot = Some(queue);
+        Ok(())
+    }
+
+    /// Stage under exclusive ownership; the builder may map sleepable DMA.
+    pub(crate) fn stage<E>(
+        &self,
+        build: impl FnOnce(u16) -> core::result::Result<(T, Buffer), E>,
+    ) -> Stage<T, E> {
+        self.queue
+            .lock()
+            .as_mut()
+            .ok_or(StageError::Queue(tx::Error::Inactive))?
+            .stage(build)
+    }
+
+    pub(crate) fn publish(&self) -> core::result::Result<usize, tx::Error<Error>> {
+        self.queue
+            .lock()
+            .as_mut()
+            .ok_or(tx::Error::Inactive)?
+            .publish()
+    }
+
+    /// Take the queue only once submission and IRQ work are quiesced.
+    pub(crate) fn detach(&self, fence: &Fence) -> Result<Queue<T>> {
+        if fence.epoch() != self.epoch {
+            return Err(EINVAL);
+        }
+        let mut slot = self.queue.lock();
+        let queue = slot.as_mut().ok_or(ENODEV)?;
+        queue
+            .begin_drain_after_fence(fence.epoch())
+            .map_err(|_| EIO)?;
+        slot.take().ok_or(ENODEV)
+    }
+
+    /// Drain off-lock after detachment. Return the queue on error, retaining
+    /// any resources that cannot yet be retired.
+    pub(crate) fn drain(
+        &self,
+        mut queue: Queue<T>,
+        fence: &Fence,
+    ) -> core::result::Result<(), DrainError<T>> {
+        if fence.epoch() != self.epoch || queue.epoch() != self.epoch {
+            return Err(DrainError::Queue(queue));
+        }
+        loop {
+            match queue.drain_next() {
+                Ok(Some(owner)) => self.completions.canceled(owner),
+                Ok(None) => break,
+                Err(_) => return Err(DrainError::Queue(queue)),
+            }
+        }
+        let (backend, _, _) = queue.into_parts_after_drain().map_err(DrainError::Queue)?;
+        backend.release(fence).map_err(DrainError::Backend)
+    }
+}
+
+impl<T: Send + 'static, C: Completions<T>> DataTx for Arc<TxService<T, C>> {
+    fn reap(&self, budget: usize) -> Result<Disposition> {
+        for _ in 0..budget {
+            let progress = {
+                let mut slot = self.queue.lock();
+                slot.as_mut().ok_or(ENODEV)?.reap().map_err(|_| EIO)?
+            };
+            match progress {
+                Reap::Idle => return Ok(Disposition::Idle),
+                Reap::Pending => {}
+                Reap::Complete(completion) => self.completions.complete(completion),
+            }
+        }
+        Ok(Disposition::More)
+    }
+}
+
+/// Each RX worker owns a preallocated terminal batch. No token ID can be
+/// reused by submission while interpreting the same counted notification.
+pub(crate) struct TxFreeSink<T, C, S> {
+    tx: Arc<TxService<T, C>>,
+    other: S,
+    retired: KVVec<Completion<T>>,
+}
+
+impl<T, C: Completions<T>, S: ReceiveSink> TxFreeSink<T, C, S> {
+    pub(crate) fn new(tx: Arc<TxService<T, C>>, other: S) -> Result<Self> {
+        Ok(Self {
+            tx,
+            other,
+            retired: KVVec::with_capacity(1023, GFP_KERNEL)?,
+        })
+    }
+}
+
+impl<T, C: Completions<T>, S: ReceiveSink> ReceiveSink for TxFreeSink<T, C, S> {
+    fn frame(
+        &mut self,
+        epoch: Epoch,
+        kind: RingKind,
+        packet: PacketKind,
+        frame: &mut rx::Frame<'_, streaming::CpuPacket>,
+    ) -> Result {
+        if packet != PacketKind::TxFree {
+            return self.other.frame(epoch, kind, packet, frame);
+        }
+        let note =
+            Notification::parse(frame.fragments().map(|f| f.owner.bytes())).map_err(|_| EPROTO)?;
+        if epoch != self.tx.epoch {
+            return Err(EINVAL);
+        }
+        let result = {
+            let mut slot = self.tx.queue.lock();
+            let queue = slot.as_mut().ok_or(ENODEV)?;
+            note.releases().try_for_each(|release| {
+                if let FirmwareProgress::Complete(owner) =
+                    queue.firmware_free(epoch, release).map_err(|_| EIO)?
+                {
+                    // Wire count <= 1023, each indication can return at
+                    // most one owner. The entire batch capacity is reserved.
+                    self.retired
+                        .push_within_capacity(owner)
+                        .map_err(|_| EOVERFLOW)?;
+                }
+                Ok(())
+            })
+        };
+        // Even a later bad ownership transition must not discard earlier
+        // terminal owners or report callbacks under the token mutex.
+        for completion in self.retired.drain_all() {
+            self.tx.completions.complete(completion);
+        }
+        result?;
+        for record in note.records() {
+            self.tx.completions.record(epoch, record);
+        }
+        Ok(())
+    }
+}
