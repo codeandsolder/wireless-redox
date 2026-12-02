@@ -2,7 +2,8 @@
 //! Ownership of complete native receive MPDUs in a negotiated software
 //! Block Ack lane.
 //!
-//! The original captured identity survives reorder and is checked before modifying the window and again at final admission.
+//! The original captured identity survives reorder and is checked before
+//! modifying the window and again at final admission.
 //! Hardware-offloaded agreements do not instantiate this owner.
 
 use core::{num::NonZeroU32, ops::DerefMut};
@@ -18,6 +19,7 @@ use crate::{
 };
 
 /// A complete MPDU with its original arrival-time admission identity.
+///
 /// The adapter must assemble hardware-split parts before implementing this
 /// interface; individual MSDUs must never mutate a BA window.
 pub trait Mpdu {
@@ -40,7 +42,8 @@ pub struct Rejected<P> {
 /// One negotiated station/TID lane.
 ///
 /// The outer station owner serializes receive, BAR, filtered indications,
-/// timers and teardown. Callbacks transfer owners to a delivery queue, not the network stack under lock.
+/// timers and teardown. Callbacks transfer owners to a delivery queue,
+/// not the network stack under lock.
 #[derive(Debug)]
 pub struct Software<P, S> {
     domain: BlockAckDomain,
@@ -102,9 +105,10 @@ impl<P: Mpdu, S: DerefMut<Target = [Slot<P>]>> Software<P, S> {
             .map_err(Error::Admission)
     }
 
-    /// Accept a complete, currently bound MPDU from any live link of this
-    /// station. Reject stale or wrong-domain owners without advancing the
-    /// window, extending its timers or touching the replay floor.
+    /// Accept a complete MPDU from any live link of this station.
+    ///
+    /// Reject stale or wrong-domain owners without advancing the window,
+    /// extending its timers or touching the replay floor.
     ///
     /// # Errors
     /// Returns the original owner when its peer, key or domain is stale.
