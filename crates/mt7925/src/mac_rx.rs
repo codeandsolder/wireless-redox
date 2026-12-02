@@ -376,6 +376,31 @@ fn payload<'a>(
     })
 }
 
+fn fragmented_payload(
+    translated: bool,
+    two: u32,
+    header: Option<MacHeader>,
+    decrypted: bool,
+    cipher: u8,
+    pn: Option<[u8; 6]>,
+) -> Result<bool, Error> {
+    let ccmp_iv = decrypted && matches!(cipher, 4 | 9 | 10) && two & (1 << 27) != 0;
+    if ccmp_iv && pn.is_none() {
+        return Err(Error::Security);
+    }
+    // Translation can recover only fragment zero, which contains LLC
+    // encapsulation. Do not silently classify a fragmented packet with
+    // missing/inconsistent group 4 metadata as ordinary Ethernet.
+    if translated
+        && (header.is_some_and(|header| header.sequence & 0xf != 0)
+            || two & (1 << 27) != 0
+                && !header.is_some_and(|header| header.control.more_fragments()))
+    {
+        return Err(Error::Hardware);
+    }
+    Ok(ccmp_iv)
+}
+
 /// Parse all optional groups and validate the native/translated payload
 /// geometry before exposing metadata. No frame payload is copied.
 ///
@@ -445,20 +470,7 @@ pub fn parse<'a, I: Iterator<Item = &'a [u8]> + Clone>(fragments: I) -> Result<M
     cursor.skip(usize::from(bits(two, 13, 7)) * 2)?;
     let offset = cursor.offset();
     let length = cursor.clone().remaining()?;
-    let ccmp_iv = decrypted && matches!(cipher, 4 | 9 | 10) && two & (1 << 27) != 0;
-    if ccmp_iv && pn.is_none() {
-        return Err(Error::Security);
-    }
-    // Translation can recover only fragment zero, which contains LLC
-    // encapsulation. Do not silently classify a fragmented packet with
-    // missing/inconsistent group 4 metadata as ordinary Ethernet.
-    if translated
-        && (header.is_some_and(|header| header.sequence & 0xf != 0)
-            || two & (1 << 27) != 0
-                && !header.is_some_and(|header| header.control.more_fragments()))
-    {
-        return Err(Error::Hardware);
-    }
+    let ccmp_iv = fragmented_payload(translated, two, header, decrypted, cipher, pn)?;
     let payload = payload(
         cursor,
         translated,
