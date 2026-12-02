@@ -15,15 +15,21 @@ use crate::{
 /// Time budget used by the MT7925 `PCIe` MCU message path.
 pub const MCU_TIMEOUT_MS: u64 = 3000;
 
+/// Publication failure classified by whether DMA may have seen the request.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Publication<E> {
+    /// The producer definitely did not expose the new descriptors.
     Unpublished(E),
+    /// The request may be device-visible and must survive until recovery.
     Ambiguous(E),
 }
 
+/// Extent and device generation of a complete received MCU frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Received {
+    /// Device epoch assigned when the frame entered the receive path.
     pub epoch: Epoch,
+    /// Actual byte count copied to the caller-provided receive storage.
     pub len: usize,
 }
 
@@ -35,6 +41,7 @@ pub struct Received {
 /// Only one command waiter may consume MCU responses; unsolicited events
 /// received during a wait are delivered via the event callback.
 pub trait Link {
+    /// Platform ring, queue, wait, or event operation failure.
     type Error;
 
     /// Publish on the specified physical TX ring.
@@ -77,18 +84,30 @@ pub trait Link {
     fn flush_firmware(&mut self, deadline_ms: u64) -> Result<(), Self::Error>;
 }
 
+/// Failure of serialized MCU command transport.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
+    /// Session reservation, publication, or ingress validation failed.
     Session(session::Error),
+    /// MCU response framing failed.
     Wire(mcu::Error),
+    /// DMA publication failed with the recorded visibility classification.
     Publication(Publication<E>),
+    /// Receive queue or wait operation failed.
     Receive(E),
+    /// Unsolicited event dispatch failed.
     Event(E),
+    /// Firmware download ring consumption could not be fenced.
     Flush(E),
+    /// Matching response was not received before the absolute deadline.
     Timeout,
+    /// Reported receive extent exceeds caller-owned scratch storage.
     FrameExtent,
+    /// Completed host ticket differs from the transaction being awaited.
     UnexpectedTicket,
+    /// Absolute timeout cannot be represented.
     ClockOverflow,
+    /// Requested response policy conflicts with the command.
     InvalidCommand,
 }
 
@@ -102,6 +121,7 @@ pub struct SessionTransport<'a, L> {
 }
 
 impl<'a, L: Link> SessionTransport<'a, L> {
+    /// Borrow the persistent session, platform link, and receive scratch.
     #[must_use = "retain the existing MCU session across commands"]
     pub const fn new(session: &'a mut Session, link: &'a mut L, scratch: &'a mut [u8]) -> Self {
         Self {
@@ -111,11 +131,13 @@ impl<'a, L: Link> SessionTransport<'a, L> {
         }
     }
 
+    /// Return the device epoch shared with the boot owner.
     #[must_use = "bind boot to the matching device epoch"]
     pub const fn epoch(&self) -> Epoch {
         self.session.epoch()
     }
 
+    /// Whether the persistent session is ready to reserve a command.
     #[must_use = "ensure the session is idle before changing device ownership"]
     pub const fn is_idle(&self) -> bool {
         self.session.is_idle()

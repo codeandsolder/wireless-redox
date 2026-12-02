@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! CE streaming packet mappings using the target kernel's skb and DMA APIs.
+//! Shared streaming packet mappings using the target kernel's skb and DMA APIs.
 //!
 //! The platform keeps the original bound device alive for the lifetime of
-//! every mapping. The CE owner holds mapped packets until terminal completion
+//! every mapping. Ring owners hold mapped packets until terminal completion
 //! or fenced retirement; ordinary destruction before publication unmaps them.
 //! RX returns a different CPU-only type after unmapping the original extent.
 
@@ -13,10 +13,6 @@ use kernel::{
     dma::DataDirection,
     prelude::*,
     sync::aref::ARef,
-};
-use wireless_ath12k::{
-    ce_owner::{Buffer, SyncFailure},
-    ce_wire::Window,
 };
 
 unsafe extern "C" {
@@ -171,10 +167,6 @@ impl Mapping {
             direction,
         })
     }
-
-    fn window(&self) -> Result<Window> {
-        Window::new(self.address, self.bytes).map_err(|_| EOVERFLOW)
-    }
 }
 
 impl Drop for Mapping {
@@ -201,17 +193,7 @@ pub struct Tx {
 impl Tx {
     /// Encode straight into initialized skb storage, then map only the
     /// transmitted bytes. Failure drops any never-published resources.
-    pub fn prepare(
-        device: DeviceRef,
-        bytes: NonZeroU16,
-        encode: impl FnOnce(&mut [u8]) -> Result,
-    ) -> Result<Buffer<Self>> {
-        let owner = Self::prepare_raw(device, bytes, encode)?;
-        let window = owner._mapping.window()?;
-        Ok(Buffer::new(window, owner))
-    }
-
-    fn prepare_raw(
+    pub(super) fn prepare_raw(
         device: DeviceRef,
         bytes: NonZeroU16,
         encode: impl FnOnce(&mut [u8]) -> Result,
@@ -226,30 +208,8 @@ impl Tx {
         })
     }
 
-    /// The WFDMA backend shares skb allocation and the exact streaming-map
-    /// guard with CE, but validates its own 32-bit/14-bit wire geometry.
-    pub fn prepare_mt7925(
-        device: DeviceRef,
-        first: &[u8],
-        second: &[u8],
-    ) -> Result<wireless_mt7925::dma_link::Mapping<Self>> {
-        let length = first.len().checked_add(second.len()).ok_or(EOVERFLOW)?;
-        let bytes = u16::try_from(length)
-            .ok()
-            .and_then(NonZeroU16::new)
-            .ok_or(EINVAL)?;
-        if bytes.get() > wireless_mt7925::descriptor::DMA_LEN_MAX {
-            return Err(EINVAL);
-        }
-        let owner = Self::prepare_raw(device, bytes, |target| {
-            let (a, b) = target.split_at_mut(first.len());
-            a.copy_from_slice(first);
-            b.copy_from_slice(second);
-            Ok(())
-        })?;
-        let buffer = wireless_mt7925::descriptor::Buffer::new(owner._mapping.address, length)
-            .map_err(|_| EOVERFLOW)?;
-        Ok(wireless_mt7925::dma_link::Mapping { buffer, owner })
+    pub(super) fn extent(&self) -> (u64, NonZeroU16) {
+        (self._mapping.address, self._mapping.bytes)
     }
 }
 
@@ -259,51 +219,50 @@ pub struct Rx {
     packet: Packet,
 }
 
-impl Rx {
-    /// Use the actual linear tailroom returned by the kernel, not just
-    /// the requested pipe buffer size, exactly as the reference CE driver.
-    pub fn prepare(device: DeviceRef, bytes: NonZeroU16) -> Result<Buffer<Self>> {
-        let mut packet = Packet::allocate(bytes)?;
-        let extent = u16::try_from(packet.capacity)
-            .ok()
-            .and_then(NonZeroU16::new)
-            .ok_or(EOVERFLOW)?;
-        packet.initialize(extent)?;
-        let mapping = Mapping::new(device, &mut packet, extent, DataDirection::FromDevice)?;
-        let window = mapping.window()?;
-        Ok(Buffer::new(window, Self { mapping, packet }))
-    }
+/// Select the posted extent before the streaming mapping is established.
+pub(super) enum RxExtent {
+    Requested,
+    Tailroom,
+}
 
-    /// Map exactly the advertised WFDMA RX extent, not the allocator padding.
-    pub fn prepare_mt7925(
+/// A failed CPU transition preserves the exact original mapping owner.
+pub(super) struct SyncFailure<T> {
+    pub reason: Error,
+    pub owner: T,
+}
+
+impl Rx {
+    pub(super) fn prepare_raw(
         device: DeviceRef,
         bytes: NonZeroU16,
-    ) -> Result<wireless_mt7925::dma_link::Mapping<Self>> {
-        if bytes.get() > wireless_mt7925::descriptor::DMA_LEN_MAX {
-            return Err(EINVAL);
-        }
+        extent: RxExtent,
+    ) -> Result<Self> {
         let mut packet = Packet::allocate(bytes)?;
-        packet.initialize(bytes)?;
-        let mapping = Mapping::new(device, &mut packet, bytes, DataDirection::FromDevice)?;
-        let buffer =
-            wireless_mt7925::descriptor::Buffer::new(mapping.address, usize::from(bytes.get()))
-                .map_err(|_| EOVERFLOW)?;
-        Ok(wireless_mt7925::dma_link::Mapping {
-            buffer,
-            owner: Self { mapping, packet },
-        })
+        let extent = match extent {
+            RxExtent::Requested => bytes,
+            RxExtent::Tailroom => u16::try_from(packet.capacity)
+                .ok()
+                .and_then(NonZeroU16::new)
+                .ok_or(EOVERFLOW)?,
+        };
+        packet.initialize(extent)?;
+        let mapping = Mapping::new(device, &mut packet, extent, DataDirection::FromDevice)?;
+        Ok(Self { mapping, packet })
     }
 
-    /// Consume the exact completed WFDMA mapping; no CPU slice exists before
-    /// unmap. A device drop indication returns no packet.
-    pub fn complete_mt7925(
+    pub(super) fn extent(&self) -> (u64, NonZeroU16) {
+        (self.mapping.address, self.mapping.bytes)
+    }
+
+    /// The completed descriptor must describe this mapping exactly.
+    /// CPU access starts only after unmapping the original extent.
+    pub(super) fn complete_raw(
         self,
-        buffer: wireless_mt7925::descriptor::Buffer,
-        completion: wireless_mt7925::descriptor::RxCompletion,
-    ) -> core::result::Result<Option<CpuPacket>, SyncFailure<Self, Error>> {
-        if self.mapping.address != u64::from(buffer.address())
-            || self.mapping.bytes.get() != buffer.length()
-            || completion.len > buffer.length()
+        address: u64,
+        extent: u16,
+        length: u16,
+    ) -> core::result::Result<CpuPacket, SyncFailure<Self>> {
+        if self.mapping.address != address || self.mapping.bytes.get() != extent || length > extent
         {
             return Err(SyncFailure {
                 reason: EINVAL,
@@ -315,39 +274,11 @@ impl Rx {
             mut packet,
         } = self;
         drop(mapping);
-        if completion.drop {
-            return Ok(None);
-        }
-        packet.set_length(completion.len);
-        Ok(Some(CpuPacket {
+        packet.set_length(length);
+        Ok(CpuPacket {
             packet,
-            bytes: completion.len,
-        }))
-    }
-
-    /// Pass directly to Received::sync. Unmap even malformed completions,
-    /// but do not expose any data for an invalid reported length.
-    pub fn complete(
-        self,
-        window: Window,
-        length: Option<NonZeroU16>,
-    ) -> core::result::Result<CpuPacket, SyncFailure<Self, Error>> {
-        if self.mapping.window().ok() != Some(window)
-            || length.is_some_and(|length| length.get() > window.bytes())
-        {
-            return Err(SyncFailure {
-                reason: EINVAL,
-                owner: self,
-            });
-        }
-        let Self {
-            mapping,
-            mut packet,
-        } = self;
-        drop(mapping);
-        let bytes = length.map_or(0, NonZeroU16::get);
-        packet.set_length(bytes);
-        Ok(CpuPacket { packet, bytes })
+            bytes: length,
+        })
     }
 }
 
@@ -368,14 +299,14 @@ impl CpuPacket {
 
 /// Rare reassembly path: one independently mapped skb and its replay ticket.
 /// Unlike RXDMA pages, the reconstructed frame uses bidirectional DMA.
-pub struct Reassembled {
+pub struct Reassembled<R> {
     mapping: Option<Mapping>,
     packet: Packet,
     extent: NonZeroU16,
-    replay: wireless_ath12k::rx_fragment::ReplaySlot,
+    replay: R,
 }
 
-impl Reassembled {
+impl<R: Default> Reassembled<R> {
     pub fn new(extent: NonZeroU16) -> Result<Self> {
         let mut packet = Packet::allocate(extent)?;
         packet.initialize(extent)?;
@@ -410,19 +341,17 @@ impl Reassembled {
         }
     }
 
-    pub fn map(
+    /// Map a reconstructed frame, validating the driver-specific DMA
+    /// window before retaining the successful mapping.
+    pub(super) fn map_raw<W>(
         &mut self,
         device: DeviceRef,
-        frame: u16,
-    ) -> Result<wireless_ath12k::rx_reinject::Window> {
-        use wireless_ath12k::{rx_compact::DESCRIPTOR_BYTES_U16, rx_reinject::Window};
+        bytes: NonZeroU16,
+        validate: impl FnOnce(u64, u32) -> Result<W>,
+    ) -> Result<W> {
         if self.mapping.is_some() {
             return Err(EBUSY);
         }
-        let bytes = DESCRIPTOR_BYTES_U16
-            .checked_add(frame)
-            .and_then(NonZeroU16::new)
-            .ok_or(EOVERFLOW)?;
         if bytes > self.extent {
             return Err(EINVAL);
         }
@@ -432,18 +361,15 @@ impl Reassembled {
             bytes,
             DataDirection::Bidirectional,
         )?;
-        let window =
-            Window::new(mapping.address, u32::from(bytes.get()), frame).map_err(|_| EINVAL)?;
+        let window = validate(mapping.address, u32::from(bytes.get()))?;
         self.extent = bytes;
         self.mapping = Some(mapping);
         Ok(window)
     }
 
-    pub(super) fn sync(&mut self, window: wireless_ath12k::rx_reinject::Window) -> Result {
+    pub(super) fn sync_raw(&mut self, address: u64, bytes: u32) -> Result {
         let mapping = self.mapping.as_ref().ok_or(EINVAL)?;
-        if mapping.address != window.address()
-            || u32::from(mapping.bytes.get()) != window.mapped_bytes()
-        {
+        if mapping.address != address || u32::from(mapping.bytes.get()) != bytes {
             return Err(EINVAL);
         }
         // Unmap before any CPU byte access.
@@ -451,7 +377,7 @@ impl Reassembled {
         Ok(())
     }
 
-    pub fn replay(&mut self) -> &mut wireless_ath12k::rx_fragment::ReplaySlot {
+    pub fn replay(&mut self) -> &mut R {
         &mut self.replay
     }
 }

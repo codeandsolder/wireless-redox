@@ -14,9 +14,13 @@ use crate::{
 /// The protocol-version-zero frame type field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameType {
+    /// Management frame type.
     Management,
+    /// Control frame type.
     Control,
+    /// Data frame type.
     Data,
+    /// Extension frame type.
     Extension,
 }
 
@@ -25,21 +29,25 @@ pub enum FrameType {
 pub struct FrameControl(u16);
 
 impl FrameControl {
+    /// Decode the complete little-endian Frame Control field.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn from_wire(bytes: [u8; 2]) -> Self {
         Self(u16::from_le_bytes(bytes))
     }
 
+    /// Return the original two Frame Control octets.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn to_wire(self) -> [u8; 2] {
         self.0.to_le_bytes()
     }
 
+    /// Protocol version field.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn version(self) -> u8 {
         self.0.to_le_bytes()[0] & 3
     }
 
+    /// Decode the two-bit frame type.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn frame_type(self) -> FrameType {
         match (self.0 >> 2) & 3 {
@@ -50,46 +58,55 @@ impl FrameControl {
         }
     }
 
+    /// Four-bit subtype within the frame type.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn subtype(self) -> u8 {
         self.0.to_le_bytes()[0] >> 4
     }
 
+    /// Whether the To DS bit is set.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn is_to_ds(self) -> bool {
         self.0 & 0x0100 != 0
     }
 
+    /// Whether the From DS bit is set.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn is_from_ds(self) -> bool {
         self.0 & 0x0200 != 0
     }
 
+    /// Whether both DS bits select a four-address header.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn four_address(self) -> bool {
         self.is_to_ds() && self.is_from_ds()
     }
 
+    /// Whether further fragments of this frame follow.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn more_fragments(self) -> bool {
         self.0 & 0x0400 != 0
     }
 
+    /// Whether the sender marked the frame as a retransmission.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn retry(self) -> bool {
         self.0 & 0x0800 != 0
     }
 
+    /// Whether the protected frame indication is set.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn protected(self) -> bool {
         self.0 & 0x4000 != 0
     }
 
+    /// Whether the Order/HT Control indication is set.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn order(self) -> bool {
         self.0 & 0x8000 != 0
     }
 
+    /// Whether the subtype selects the data `QoS` control field.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn qos_data(self) -> bool {
         matches!(self.frame_type(), FrameType::Data) && self.subtype() & 8 != 0
@@ -124,7 +141,9 @@ impl FrameControl {
 /// Errors encountered while validating a fixed MAC header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HeaderError {
+    /// Frame does not contain its required header fields.
     Truncated,
+    /// Frame uses an unsupported protocol version.
     UnsupportedVersion(u8),
 }
 
@@ -139,10 +158,15 @@ pub struct Frame<'a> {
 /// MAC address roles for a management or data frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Addresses {
+    /// Immediate receiver address.
     pub receiver: [u8; 6],
+    /// Immediate transmitter address.
     pub transmitter: [u8; 6],
+    /// Final destination address after distribution-system role decoding.
     pub destination: [u8; 6],
+    /// Original source address after distribution-system role decoding.
     pub source: [u8; 6],
+    /// BSS identifier, absent for four-address distribution frames.
     pub bssid: Option<[u8; 6]>,
 }
 
@@ -169,16 +193,19 @@ impl<'a> Frame<'a> {
         })
     }
 
+    /// Decoded Frame Control of this validated frame.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn control(self) -> FrameControl {
         self.control
     }
 
+    /// Borrow the complete validated MAC header.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn header(self) -> &'a [u8] {
         self.header
     }
 
+    /// Borrow bytes following the MAC header.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn body(self) -> &'a [u8] {
         self.body
@@ -214,6 +241,7 @@ impl<'a> Frame<'a> {
         })
     }
 
+    /// Sequence Control where the frame layout supplies it.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub fn sequence_control(self) -> Option<SequenceControl> {
         if !matches!(
@@ -226,6 +254,7 @@ impl<'a> Frame<'a> {
         Some(SequenceControl::from_wire(bytes))
     }
 
+    /// `QoS` Control where the frame layout supplies it.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub fn qos_control(self) -> Option<QosControl> {
         if !self.control.qos_data() {
@@ -236,6 +265,7 @@ impl<'a> Frame<'a> {
         Some(QosControl::from_wire(bytes))
     }
 
+    /// Traffic identifier from the `QoS` Control, when present.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub fn tid(self) -> Option<Tid> {
         self.qos_control().map(QosControl::tid)

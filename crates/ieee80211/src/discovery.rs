@@ -8,26 +8,40 @@ use crate::{
     management::Header,
 };
 
+/// Management subtype used to advertise a BSS.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
+    /// Periodically transmitted beacon.
     Beacon,
+    /// Response to a probe request.
     ProbeResponse,
 }
 
+/// SSID presentation in the received information elements.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ssid<'a> {
+    /// No SSID information element was present.
     Missing,
+    /// SSID element contains a hidden network representation.
     Hidden,
+    /// Non-hidden SSID, borrowed as arbitrary octets.
     Named(&'a [u8]),
 }
 
+/// Failure to decode a BSS advertisement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Not a supported beacon or probe response.
     InvalidFrame,
+    /// Management address roles are invalid.
     InvalidAddress,
+    /// Fixed advertisement fields are truncated.
     Truncated,
+    /// SSID exceeds the permitted length.
     InvalidSsid,
+    /// More than one SSID element was present.
     DuplicateSsid,
+    /// Malformed information-element stream.
     Element(ElementError),
 }
 
@@ -44,14 +58,23 @@ impl From<ElementError> for Error {
 /// from the retained elements; this is only the actual observed frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Observation<'a> {
+    /// Advertisement subtype.
     pub kind: Kind,
+    /// Advertised BSS identifier.
     pub bssid: [u8; 6],
+    /// Transmitting station address.
     pub transmitter: [u8; 6],
+    /// Receiving station or group address.
     pub receiver: [u8; 6],
+    /// TSF timestamp from the advertisement.
     pub timestamp: u64,
+    /// Beacon interval in time units of 1024 microseconds.
     pub interval_tu: u16,
+    /// Raw capability information field.
     pub capability: u16,
+    /// Decoded SSID presentation.
     pub ssid: Ssid<'a>,
+    /// Original information-element bytes after the fixed fields.
     pub ies: &'a [u8],
 }
 

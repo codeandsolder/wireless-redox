@@ -63,20 +63,31 @@ const PREFETCH: [(u32, u32); 10] = [
     (0x640, 0x0540_0004),
 ];
 
+/// WFDMA controller lifecycle, independent of firmware token ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
+    /// Initial hardware state has not been established.
     Unknown,
+    /// DMA disable requested; busy and enable bits still need confirmation.
     Stopping,
+    /// Both engines are stopped and register configuration may proceed.
     Idle,
+    /// Ring geometry is programmed but DMA has not started.
     Configured,
+    /// DMA and interrupt admission are enabled.
     Running,
+    /// Hardware state is ambiguous and requires a stop/recovery transition.
     Faulted,
 }
 
+/// Interrupt group whose poll reservation owns its source mask.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Poll {
+    /// All host TX completion sources.
     Tx,
+    /// MCU receive ring.
     RxMcu,
+    /// Data receive ring, including firmware wake-driven work.
     RxData,
 }
 
@@ -103,28 +114,44 @@ impl Poll {
 /// A host poll reservation. Tickets never repeat across controller restarts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket {
+    /// Poll group owned by this reservation.
     pub poll: Poll,
     serial: u64,
 }
 
+/// Snapshot of an interrupt acknowledged under the controller lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Interrupt {
+    /// Enabled host interrupt bits acknowledged by this invocation.
     pub acknowledged: u32,
+    /// Raw firmware software-interrupt status, or zero when absent.
     pub firmware_status: u32,
+    /// Newly reserved TX, MCU RX, and data RX poll tickets in that order.
     pub schedule: [Option<Ticket>; 3],
 }
 
+/// Failure of WFDMA configuration, access, or poll ownership.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
+    /// Operation is incompatible with the reported lifecycle state.
     State(State),
+    /// Checked register transaction failed.
     Register(mmio::Error<E>),
+    /// Register returned the all-ones unavailable value.
     Unavailable,
+    /// DMA is enabled or busy during an operation requiring idle hardware.
     UnexpectedDmaActive,
+    /// Ring inventory is missing or duplicates a profile ring.
     RingProfile,
+    /// Coherent descriptor extents overlap.
     RingOverlap,
+    /// Register readback or cursor is outside the configured profile.
     RingIndex,
+    /// A receive ring has no posted descriptors at start.
     RxUnposted,
+    /// Poll completion does not own the active reservation.
     WrongTicket,
+    /// Monotonically increasing poll ticket counter has been exhausted.
     TicketExhausted,
 }
 
@@ -144,6 +171,7 @@ pub struct Controller {
 }
 
 impl Controller {
+    /// Create the controller before establishing hardware state.
     #[must_use = "retain one controller for the device lifetime"]
     pub const fn new() -> Self {
         Self {
@@ -155,6 +183,7 @@ impl Controller {
         }
     }
 
+    /// Inspect the last confirmed WFDMA lifecycle state.
     #[must_use = "inspect the DMA lifecycle before handing over memory"]
     pub const fn state(&self) -> State {
         self.state

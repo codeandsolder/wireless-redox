@@ -4,6 +4,7 @@
 //! Protocol buffers are borrowed; hardware ownership and Linux integration
 //! belong to separate layers.
 #![no_std]
+#![deny(missing_docs)]
 
 pub mod boot;
 pub mod descriptor;

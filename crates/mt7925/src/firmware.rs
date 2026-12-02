@@ -18,13 +18,20 @@ const OVERRIDE: u8 = 1 << 5;
 const NEED_REPLY: u32 = 1 << 31;
 const CHUNK: usize = 4096;
 
+/// Invalid vendor firmware container geometry or unsupported section metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageError {
+    /// The fixed header or trailer is truncated.
     Header,
+    /// The declared section table does not fit the container.
     Table,
+    /// A region extent is unrepresentable or overlaps metadata or the image end.
     Extent,
+    /// Patch section is not a supported information section.
     SectionType,
+    /// Patch metadata specifies an unsupported download mode.
     UnsupportedMode,
+    /// The image has no downloadable region or contains an empty one.
     EmptyDownload,
 }
 
@@ -39,23 +46,30 @@ const fn be(bytes: &[u8], at: usize) -> u32 {
 /// One region from the vendor RAM image, including host-only CLC regions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RamRegion<'a> {
+    /// Device-provided destination address for this region.
     pub address: u32,
+    /// Raw RAM region feature flags, including host-only and entry override.
     pub features: u8,
+    /// Vendor region type byte, retained for host metadata consumers.
     pub kind: u8,
+    /// Original region payload borrowed from the image.
     pub bytes: &'a [u8],
 }
 
 impl RamRegion<'_> {
+    /// Whether the region must be transmitted to the device.
     #[must_use = "host-only regions must not be sent over the firmware ring"]
     pub const fn downloadable(self) -> bool {
         self.features & NON_DOWNLOAD == 0
     }
 
+    /// Whether the downloaded region provides the firmware entry address.
     #[must_use = "preserve the firmware-provided start address"]
     pub const fn overrides_entry(self) -> bool {
         self.downloadable() && self.features & OVERRIDE != 0
     }
 
+    /// Encode the vendor feature flags into the MCU download mode.
     #[must_use = "forward the firmware download flags without changing the image"]
     pub fn mode(self) -> u32 {
         ram_mode(self.features)
@@ -113,6 +127,7 @@ impl<'a> Ram<'a> {
         })
     }
 
+    /// Return the original fixed-length RAM image trailer.
     #[must_use = "retain the original trailer metadata"]
     pub const fn trailer(self) -> &'a [u8; RAM_TRAILER] {
         self.trailer
@@ -143,11 +158,15 @@ impl<'a> Ram<'a> {
 /// One patch section. The bytes are the original vendor-supplied payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PatchRegion<'a> {
+    /// Target address supplied by the patch section.
     pub address: u32,
+    /// Original patch payload, excluding the container metadata.
     pub bytes: &'a [u8],
+    /// Validated MCU download mode derived from patch metadata.
     pub mode: u32,
 }
 
+/// Validated patch image with its borrowed header and section table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Patch<'a> {
     image: &'a [u8],
@@ -217,11 +236,13 @@ impl<'a> Patch<'a> {
         })
     }
 
+    /// Return the original fixed patch header.
     #[must_use = "retain the original patch header"]
     pub const fn header(self) -> &'a [u8; PATCH_HEADER] {
         self.header
     }
 
+    /// Iterate over the validated patch sections without copying payloads.
     pub fn regions(self) -> impl Iterator<Item = PatchRegion<'a>> {
         let metadata_end = PATCH_HEADER + self.table.len() * PATCH_SECTION;
         self.table
@@ -268,6 +289,7 @@ const fn legacy(id: u8) -> Command {
 /// DMA ring, preserves byte order, and retains each backing mapping until
 /// consumption. It must not report success for ambiguous publication.
 pub trait Transport {
+    /// Error reported by the serialized firmware transport.
     type Error;
 
     /// Send a command and wait for its matching response.
@@ -290,35 +312,63 @@ pub trait Transport {
     fn flush_scatter(&mut self) -> Result<(), Self::Error>;
 }
 
+/// Protocol stage associated with a firmware loading failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
+    /// Acquire or inspect the firmware patch semaphore.
     AcquirePatch,
+    /// Initialize the target address, length, and mode of a region.
     InitRegion,
+    /// Publish a raw fragment on the dedicated firmware ring.
     Scatter,
+    /// Fence consumption of all published region fragments.
     FlushScatter,
+    /// Send the patch finish request.
     FinishPatch,
+    /// Release the acquired patch semaphore.
     ReleasePatch,
+    /// Request start of the downloaded RAM firmware.
     StartRam,
 }
 
+/// Failure of a standard firmware download operation.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Failure<E> {
-    Transport { step: Step, error: E },
+    /// A transport operation failed at the recorded protocol stage.
+    Transport {
+        /// Failed download operation.
+        step: Step,
+        /// Transport-specific cause.
+        error: E,
+    },
+    /// The received response kind did not match the command contract.
     UnexpectedResponse(Step),
-    Status { step: Step, status: u8 },
+    /// Firmware returned an unexpected patch status.
+    Status {
+        /// Command returning the unexpected status.
+        step: Step,
+        /// Raw firmware status byte.
+        status: u8,
+    },
+    /// Region length cannot be represented in the command.
     Extent,
 }
 
 /// Preserve both the original failure and any failed semaphore cleanup.
 #[derive(Debug, Eq, PartialEq)]
 pub struct LoadError<E> {
+    /// Original transfer or semaphore operation failure.
     pub primary: Failure<E>,
+    /// Secondary failure while fencing fragments or releasing the semaphore.
     pub cleanup: Option<Failure<E>>,
 }
 
+/// Result of successfully completing the patch-loading operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PatchOutcome {
+    /// Firmware indicated that the patch had already been installed.
     AlreadyLoaded,
+    /// The patch was transferred, finished, and its semaphore released.
     Downloaded,
 }
 

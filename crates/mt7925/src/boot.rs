@@ -35,56 +35,91 @@ const READY_TIMEOUT_MS: u64 = 1500;
 /// Sleepable platform timing. The clock must be monotonic and sleep must
 /// not return before the requested interval has elapsed.
 pub trait Time {
+    /// Monotonic time in milliseconds, in the same domain as boot deadlines.
     fn now_ms(&self) -> u64;
+    /// Sleep in process context for at least the requested milliseconds.
     fn sleep_ms(&mut self, milliseconds: u64);
 }
 
+/// Admission state of the device boot owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
+    /// No device epoch has been admitted.
     Cold,
+    /// Driver owns the reset subsystem; DMA and download can be prepared.
     Reset,
+    /// Firmware startup is in progress; ordinary requests remain excluded.
     Downloading,
+    /// Firmware-ready polling and admission checks have succeeded.
     Ready,
+    /// Driver relinquished ownership to firmware.
     FirmwareOwned,
+    /// Driver ownership regained, but DMA resume is not yet confirmed.
     ResumePending,
 
+    /// An ambiguous or failed transition requires recovery.
     Faulted,
 }
 
+/// Hardware handshake whose polling budget may be exhausted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
+    /// Wait for firmware to acknowledge ownership.
     FirmwareOwnership,
+    /// Wait for driver ownership to be acknowledged.
     DriverOwnership,
+    /// Wait for subsystem initialization after reset release.
     Reset,
+    /// Wait for the ROM download-ready state.
     DownloadReady,
+    /// Wait for N9 firmware readiness after RAM start.
     FirmwareReady,
 }
 
+/// Identification read from device registers before reset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Chip {
+    /// Hardware chip identifier, required to equal 0x7925.
     pub id: u32,
+    /// Low byte of the hardware revision register.
     pub revision: u8,
 }
 
+/// Failure of a boot admission or register handshake.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
+    /// Requested transition is not permitted from the reported state.
     State(State),
+    /// Epoch belongs to another device or is not strictly newer.
     WrongEpoch,
+    /// The MCU session already owns a request or requires recovery.
     SessionNotIdle,
+    /// WFDMA has not reached the required running state.
     DmaState(dma::State),
+    /// Checked register access or remap failed.
     Register(mmio::Error<E>),
+    /// A register returned the all-ones unavailable value.
     Unavailable,
+    /// Hardware chip ID differs from the MT7925 profile.
     UnexpectedChip(u32),
+    /// Resume requires restoring the WFDMA reinitialization indication.
     ReinitRequired,
+    /// The named handshake did not finish within its polling budget.
     Timeout(Phase),
+    /// The absolute deadline cannot be represented.
     ClockOverflow,
 }
 
+/// Failure while bringing the firmware from ROM to ready state.
 #[derive(Debug, Eq, PartialEq)]
 pub enum DownloadError<R, T> {
+    /// Ownership, register access, or boot admission failed.
     Boot(Error<R>),
+    /// The restart command could not be published.
     Restart(transport::Error<T>),
+    /// Patch acquisition, transfer, finish, or cleanup failed.
     Patch(firmware::LoadError<transport::Error<T>>),
+    /// RAM region download or firmware start failed.
     Ram(firmware::Failure<transport::Error<T>>),
 }
 
@@ -99,6 +134,7 @@ pub struct Boot {
 }
 
 impl Boot {
+    /// Create the cold boot owner for a unique device instance.
     #[must_use = "retain a single boot owner per device"]
     pub const fn new(device: NonZeroU64) -> Self {
         Self {
@@ -108,11 +144,13 @@ impl Boot {
         }
     }
 
+    /// Inspect the current boot admission state.
     #[must_use = "check the boot stage before admitting ordinary MCU commands"]
     pub const fn state(&self) -> State {
         self.state
     }
 
+    /// Return the latest admitted epoch, including a failed reset attempt.
     #[must_use = "tag all runtime RX and session owners with the same epoch"]
     pub const fn epoch(&self) -> Option<Epoch> {
         self.epoch

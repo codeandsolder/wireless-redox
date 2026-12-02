@@ -3,12 +3,14 @@
 //!
 //! Wire-format data is borrowed from byte slices, not cast to packed C structs.
 #![no_std]
+#![deny(missing_docs)]
 
 pub mod block_ack;
 pub mod channel;
 pub mod discovery;
 pub mod element;
 pub mod frame;
+/// Management header parsing and plaintext action classification.
 pub mod management;
 pub mod msdu;
 pub mod qos;

@@ -25,7 +25,7 @@ use wireless_mt7925::{
 };
 
 use super::{
-    ce::MmioRegion,
+    mmio_region::MmioRegion,
     streaming::{self, DeviceRef},
 };
 
@@ -312,6 +312,60 @@ impl<Q: Queues> dma_link::Platform for Platform<'_, Q> {
 
     fn event(&mut self, event: Event<'_>) -> Result {
         self.queues.event(event)
+    }
+}
+
+/// WFDMA-specific streaming geometry; the allocation and exact mapping
+/// guard are shared with CE, but no CE protocol dependency is needed.
+impl streaming::Tx {
+    pub fn prepare_mt7925(
+        device: DeviceRef,
+        first: &[u8],
+        second: &[u8],
+    ) -> Result<dma_link::Mapping<Self>> {
+        let length = first.len().checked_add(second.len()).ok_or(EOVERFLOW)?;
+        let bytes = u16::try_from(length)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .ok_or(EINVAL)?;
+        if bytes.get() > wireless_mt7925::descriptor::DMA_LEN_MAX {
+            return Err(EINVAL);
+        }
+        let owner = Self::prepare_raw(device, bytes, |target| {
+            let (a, b) = target.split_at_mut(first.len());
+            a.copy_from_slice(first);
+            b.copy_from_slice(second);
+            Ok(())
+        })?;
+        let (address, _) = owner.extent();
+        let buffer =
+            wireless_mt7925::descriptor::Buffer::new(address, length).map_err(|_| EOVERFLOW)?;
+        Ok(dma_link::Mapping { buffer, owner })
+    }
+}
+
+impl streaming::Rx {
+    /// Map exactly the advertised RX extent rather than allocator padding.
+    pub fn prepare_mt7925(device: DeviceRef, bytes: NonZeroU16) -> Result<dma_link::Mapping<Self>> {
+        if bytes.get() > wireless_mt7925::descriptor::DMA_LEN_MAX {
+            return Err(EINVAL);
+        }
+        let owner = Self::prepare_raw(device, bytes, streaming::RxExtent::Requested)?;
+        let (address, _) = owner.extent();
+        let buffer = wireless_mt7925::descriptor::Buffer::new(address, usize::from(bytes.get()))
+            .map_err(|_| EOVERFLOW)?;
+        Ok(dma_link::Mapping { buffer, owner })
+    }
+
+    /// Complete the exact original mapping before exposing RX bytes.
+    pub fn complete_mt7925(
+        self,
+        buffer: wireless_mt7925::descriptor::Buffer,
+        completion: wireless_mt7925::descriptor::RxCompletion,
+    ) -> core::result::Result<Option<streaming::CpuPacket>, streaming::SyncFailure<Self>> {
+        let packet =
+            self.complete_raw(u64::from(buffer.address()), buffer.length(), completion.len)?;
+        Ok(if completion.drop { None } else { Some(packet) })
     }
 }
 

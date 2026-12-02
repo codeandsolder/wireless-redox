@@ -4,16 +4,22 @@
 /// A validated record, borrowing its body.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Record<'a> {
+    /// Little-endian record type identifier.
     pub tag: u16,
+    /// Borrowed body excluding the four-byte TLV header.
     pub body: &'a [u8],
 }
 
 /// A malformed or unrepresentable record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Input does not contain a complete tag and length.
     TruncatedHeader,
+    /// Inclusive length is smaller than the header or exceeds the wire field.
     InvalidLength,
+    /// Declared record length exceeds the available input bytes.
     TruncatedRecord,
+    /// Caller-provided output cannot hold the complete encoded record.
     BufferTooShort,
 }
 

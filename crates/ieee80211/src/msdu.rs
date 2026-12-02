@@ -12,18 +12,24 @@
 
 use crate::scatter::Span;
 
+/// Six-byte RFC 1042 LLC/SNAP encapsulation prefix.
 pub const RFC1042: [u8; 6] = [0xaa, 0xaa, 3, 0, 0, 0];
+/// Six-byte bridge-tunnel LLC/SNAP encapsulation prefix.
 pub const BRIDGE_TUNNEL: [u8; 6] = [0xaa, 0xaa, 3, 0, 0, 0xf8];
 
+/// Ethernet header with decoded addresses and host-endian type/length.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EthernetHeader {
+    /// Final Ethernet destination address.
     pub destination: [u8; 6],
+    /// Original Ethernet source address.
     pub source: [u8; 6],
     /// The Ethernet type/length field in host byte order.
     pub protocol: u16,
 }
 
 impl EthernetHeader {
+    /// Encode the 14-byte Ethernet header in network byte order.
     #[must_use = "prepend this header to the borrowed Ethernet payload"]
     pub const fn to_wire(self) -> [u8; 14] {
         let [d0, d1, d2, d3, d4, d5] = self.destination;
@@ -36,7 +42,9 @@ impl EthernetHeader {
 /// A decapsulated Ethernet frame represented by a header and original payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ethernet<'a> {
+    /// Decoded Ethernet header to prepend to the retained payload.
     pub header: EthernetHeader,
+    /// Borrowed Ethernet payload, possibly spread across input segments.
     pub payload: Span<'a>,
 }
 
@@ -99,12 +107,18 @@ pub const fn tunnel_header(header: [u8; 8]) -> Option<u16> {
     }
 }
 
+/// Address extensions carried by a decoded mesh control field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MeshAddresses {
+    /// No address extension octets.
     None,
+    /// One extended source address.
     Source([u8; 6]),
+    /// Extended destination and source addresses.
     DestinationAndSource {
+        /// Final destination supplied by mesh address extension.
         destination: [u8; 6],
+        /// Original source supplied by mesh address extension.
         source: [u8; 6],
     },
 }
@@ -113,9 +127,13 @@ pub enum MeshAddresses {
 /// can still inspect TTL, sequence number and address extensions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MeshControl {
+    /// Raw mesh control flags.
     pub flags: u8,
+    /// Remaining mesh time to live.
     pub ttl: u8,
+    /// Mesh sequence number.
     pub sequence: u32,
+    /// Address extension fields decoded from the mesh flags.
     pub addresses: MeshAddresses,
 }
 
@@ -148,6 +166,7 @@ impl MeshControl {
         Ok((header, payload))
     }
 
+    /// Length in bytes of the complete mesh control field.
     #[must_use = "the mesh header length determines the payload position"]
     pub const fn header_len(self) -> usize {
         match self.addresses {
@@ -186,29 +205,46 @@ pub enum MeshLength {
     ExcludedLittleEndian,
 }
 
+/// Aggregate interpretation selected after validating the complete payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Layout {
+    /// Ordinary non-mesh A-MSDU layout.
     Plain,
+    /// Mesh layout with the specified length convention.
     Mesh(MeshLength),
 }
 
+/// Failure to decode or safely decapsulate an MSDU aggregate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Aggregate contains no subframes.
     EmptyAggregate,
+    /// Remaining bytes cannot hold a complete subframe header.
     TruncatedSubframeHeader,
+    /// Subframe payload or required padding exceeds the aggregate.
     TruncatedSubframe,
+    /// Mesh control fields are truncated.
     TruncatedMeshControl,
+    /// Mesh address-extension mode is reserved.
     ReservedMeshAddressMode,
+    /// Length arithmetic or Ethernet length conversion overflowed.
     LengthOverflow,
+    /// Single MSDU encapsulation would be misinterpreted as an aggregate.
     AggregationInjection,
+    /// No supported mesh length convention validates the complete aggregate.
     InvalidMeshLayout,
+    /// Multiple mesh conventions validate with different interpretations.
     AmbiguousMeshLayout,
 }
 
+/// Decoded aggregate subframe with borrowed MSDU data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Subframe<'a> {
+    /// Destination address in the subframe header.
     pub destination: [u8; 6],
+    /// Source address in the subframe header.
     pub source: [u8; 6],
+    /// Optional mesh control decoded before final delivery.
     pub mesh: Option<MeshControl>,
     /// Original MSDU payload, with per-subframe header, mesh control and
     /// padding removed; LLC/SNAP remains until final Ethernet delivery.
@@ -364,21 +400,25 @@ impl<'a> Aggregate<'a> {
         found.ok_or(Error::InvalidMeshLayout)
     }
 
+    /// Return the validated aggregate layout.
     #[must_use = "retain the selected layout for subsequent aggregates from this peer"]
     pub const fn layout(self) -> Layout {
         self.layout
     }
 
+    /// Number of subframes in the completely validated aggregate.
     #[must_use = "the validated count bounds the required output storage"]
     pub const fn len(self) -> usize {
         self.count
     }
 
+    /// Whether the aggregate contains no subframes.
     #[must_use = "a validated aggregate contains at least one subframe"]
     pub const fn is_empty(self) -> bool {
         self.count == 0
     }
 
+    /// Iterate over validated subframes without allocating or copying payloads.
     #[must_use = "iterate only after validating the complete aggregate"]
     pub const fn subframes(self) -> Subframes<'a> {
         Subframes {

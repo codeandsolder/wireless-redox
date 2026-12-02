@@ -6,7 +6,9 @@
 /// Normal and extension information element identifiers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ElementId {
+    /// Ordinary one-byte information element identifier.
     Standard(u8),
+    /// Extension element identified by its first payload octet.
     Extension(u8),
 }
 
@@ -14,14 +16,20 @@ pub enum ElementId {
 /// from the payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Element<'a> {
+    /// Element identifier after interpreting the extension form.
     pub id: ElementId,
+    /// Borrowed element payload excluding any extension identifier.
     pub payload: &'a [u8],
 }
 
+/// Malformed information-element geometry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ElementError {
+    /// Fewer than two bytes remain for the element header.
     TruncatedHeader,
+    /// Declared payload extends beyond the available bytes.
     TruncatedPayload,
+    /// Extension element has no extension identifier octet.
     MissingExtensionId,
 }
 
@@ -32,6 +40,7 @@ pub struct Elements<'a> {
 }
 
 impl<'a> Elements<'a> {
+    /// Start iterating over a borrowed information-element stream.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn new(bytes: &'a [u8]) -> Self {
         Self { remaining: bytes }
@@ -119,9 +128,13 @@ pub fn write_element<'a>(
     Ok(output)
 }
 
+/// Failure to encode an information element.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteError {
+    /// Identifier cannot be represented in the requested element form.
     InvalidId,
+    /// Encoded payload including any extension ID exceeds 255 bytes.
     PayloadTooLong,
+    /// Destination lacks space for the complete element.
     BufferTooShort,
 }

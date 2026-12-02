@@ -14,6 +14,7 @@ use crate::{
 
 /// Backend bound to one coherent ring and its producer/consumer registers.
 pub trait Io {
+    /// Backend failure from coherent descriptor or ring register access.
     type Error;
 
     /// Write an unpublished coherent descriptor.
@@ -79,6 +80,7 @@ struct Entry<T> {
 pub struct Slot<T>(Option<ManuallyDrop<Entry<T>>>);
 
 impl<T> Slot<T> {
+    /// Construct an empty CPU-only metadata slot.
     #[must_use = "allocate empty metadata before starting the ring"]
     pub const fn empty() -> Self {
         Self(None)
@@ -91,9 +93,12 @@ impl<T> Slot<T> {
 /// Implementations must keep the slice extent and slot order stable for
 /// the entire time the storage belongs to a ring.
 pub trait Storage {
+    /// Unique resource owner associated with one descriptor.
     type Owner;
 
+    /// Borrow the entire stable CPU metadata slot sequence.
     fn slots(&self) -> &[Slot<Self::Owner>];
+    /// Exclusively borrow the same slots for ownership transitions.
     fn slots_mut(&mut self) -> &mut [Slot<Self::Owner>];
 }
 
@@ -122,36 +127,56 @@ impl<T, const N: usize> Storage for [Slot<T>; N] {
 /// Invalid initial ring geometry; both input owners are returned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InitProblem {
+    /// Storage extent or initial occupancy does not match the profile.
     Storage,
+    /// Initial hardware index is outside the allocated ring.
     InitialIndex,
 }
 
+/// Failed ring construction, returning both original input owners.
 #[derive(Debug)]
 pub struct InitFailure<B, S> {
+    /// Reason the constructor could not establish an empty ring.
     pub problem: InitProblem,
+    /// Original backend, never transferred into the ring.
     pub backend: B,
+    /// Original CPU-only metadata storage.
     pub storage: S,
 }
 
+/// Ring admission, completion, or backend failure.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
+    /// No free descriptor remains within the reserved capacity.
     Full,
+    /// Operation does not match the physical ring direction.
     WrongDirection,
+    /// Ambiguous or inconsistent ownership requires a device fence.
     Faulted,
+    /// Normal admission is closed for fenced resource retirement.
     Draining,
+    /// Drain was attempted before the external fence was asserted.
     NotDraining,
+    /// A staged TX chain has no terminal descriptor yet.
     IncompleteChain,
+    /// Device consumer index is outside the profile ring extent.
     InvalidConsumer(u32),
+    /// Device consumer would retire descriptors not yet published.
     CompletionOutsidePublished,
+    /// CPU slot occupancy disagrees with cursor ownership.
     MissingOwner,
+    /// Hardware receive metadata violates the retained buffer extent.
     Descriptor(descriptor::Error),
+    /// Coherent descriptor, barrier, or register operation failed.
     Io(E),
 }
 
 /// Unpublished stage failure preserves the caller's DMA mapping owner.
 #[derive(Debug)]
 pub struct StageFailure<T, E> {
+    /// Reason staging failed before taking ownership of the mapping.
     pub error: Error<E>,
+    /// Original mapping returned to the caller.
     pub owner: T,
 }
 
@@ -159,8 +184,11 @@ pub struct StageFailure<T, E> {
 /// mapping for CPU access before interpreting any payload.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Received<T> {
+    /// Streaming mapping owner, still requiring CPU synchronization.
     pub owner: T,
+    /// Exact validated mapping extent used when posting the descriptor.
     pub buffer: Buffer,
+    /// Completion metadata read after the device acquire barrier.
     pub completion: RxCompletion,
 }
 
@@ -226,16 +254,19 @@ impl<B: Io, S: Storage> Ring<B, S> {
         })
     }
 
+    /// Count of published and unpublished descriptor owners.
     #[must_use = "account for both published and unpublished descriptor owners"]
     pub const fn queued(&self) -> usize {
         self.published + self.staged
     }
 
+    /// Count of descriptor owners visible to the device.
     #[must_use = "only published owners can be retired by the device"]
     pub const fn published(&self) -> usize {
         self.published
     }
 
+    /// Whether the ring requires fenced recovery before reuse.
     #[must_use = "check whether device recovery is required"]
     pub fn is_faulted(&self) -> bool {
         self.state == State::Faulted
@@ -249,6 +280,7 @@ impl<B: Io, S: Storage> Ring<B, S> {
         }
     }
 
+    /// Physical queue bound to this ring and its backend.
     #[must_use = "bind the ring to its hardware queue"]
     pub const fn kind(&self) -> RingKind {
         self.memory.kind()
