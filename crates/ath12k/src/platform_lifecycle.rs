@@ -18,8 +18,9 @@ pub enum AdmissionError {
     Exhausted,
 }
 
-/// One-way software admission barrier for a single boot. An admitted
-/// operation retains its lease until all of its resource access is over.
+/// One-way software admission barrier for a single boot.
+///
+/// An admitted operation retains its lease until all resource access is over.
 /// Closing is nonblocking, including from interrupt context; the platform
 /// must wait for drainage before claiming that host producers are joined.
 #[derive(Debug, Default)]
