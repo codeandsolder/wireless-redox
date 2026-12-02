@@ -127,7 +127,7 @@ pub struct RingSpec {
     pub direction: Direction,
     base: u32,
     head: u32,
-    pub descriptor_bytes: u32,
+    pub descriptor_bytes: usize,
     /// Actual group in the QCN6432 external interrupt mask, before modulo
     /// assignment to the allocated DP MSI vectors.
     pub msi_group: Option<u8>,
@@ -166,7 +166,10 @@ impl RingSpec {
             Role::TxCompletion(_) => (256, 1000),
             _ => (1, 256),
         };
-        let geometry = Geometry::new(self.entries(profile), self.descriptor_bytes)?;
+        let geometry = Geometry::new(
+            self.entries(profile),
+            u32::try_from(self.descriptor_bytes).map_err(|_| srng_hw::Error::Field)?,
+        )?;
         Ok(srng_hw::Plan::new(Parameters {
             registers: Registers::new(Space::Device, self.base, self.head)?,
             direction: self.direction,
@@ -191,7 +194,7 @@ const fn reo(index: u8) -> RingSpec {
         direction: Direction::Destination,
         base: REO_BASE + 0x500 + index as u32 * 0x78,
         head: REO_BASE + 0x3048 + index as u32 * 8,
-        descriptor_bytes: crate::rx_wire::RECEIVE_BYTES as u32,
+        descriptor_bytes: crate::rx_wire::RECEIVE_BYTES,
         msi_group: Some(index + 4),
     }
 }
@@ -203,7 +206,7 @@ const fn tcl(index: u8) -> RingSpec {
         direction: Direction::Source,
         base: TCL_BASE + 0x910 + index as u32 * 0x78,
         head: TCL_BASE + 0x2000 + index as u32 * 8,
-        descriptor_bytes: crate::tcl::COMMAND_BYTES as u32,
+        descriptor_bytes: crate::tcl::COMMAND_BYTES,
         msi_group: None,
     }
 }
@@ -215,7 +218,7 @@ const fn release(role: Role, physical: u8, group: u8) -> RingSpec {
         direction: Direction::Destination,
         base: WBM_BASE + 0xe08 + physical as u32 * 0x78,
         head: WBM_BASE + 0x30c8 + physical as u32 * 8,
-        descriptor_bytes: crate::wbm::COMPLETION_BYTES as u32,
+        descriptor_bytes: crate::wbm::COMPLETION_BYTES,
         msi_group: Some(group),
     }
 }
@@ -233,7 +236,7 @@ pub const RINGS: [RingSpec; RING_COUNT] = [
         direction: Direction::Source,
         base: WBM_BASE + 0x37c,
         head: WBM_BASE + 0x3010,
-        descriptor_bytes: crate::wbm::COMPLETION_BYTES as u32,
+        descriptor_bytes: crate::wbm::COMPLETION_BYTES,
         msi_group: None,
     },
     tcl(0),
@@ -260,7 +263,7 @@ pub const RINGS: [RingSpec; RING_COUNT] = [
         direction: Direction::Destination,
         base: REO_BASE + 0x8c0,
         head: REO_BASE + 0x3088,
-        descriptor_bytes: crate::rx_wire::RECEIVE_BYTES as u32,
+        descriptor_bytes: crate::rx_wire::RECEIVE_BYTES,
         msi_group: Some(3),
     },
     RingSpec {
@@ -269,7 +272,7 @@ pub const RINGS: [RingSpec; RING_COUNT] = [
         direction: Direction::Source,
         base: REO_BASE + 0x2a8,
         head: REO_BASE + 0x3020,
-        descriptor_bytes: crate::reo_wire::COMMAND_BYTES as u32,
+        descriptor_bytes: crate::reo_wire::COMMAND_BYTES,
         msi_group: None,
     },
     RingSpec {
@@ -278,7 +281,7 @@ pub const RINGS: [RingSpec; RING_COUNT] = [
         direction: Direction::Destination,
         base: REO_BASE + 0xaa0,
         head: REO_BASE + 0x30a8,
-        descriptor_bytes: crate::reo_wire::STATUS_BYTES as u32,
+        descriptor_bytes: crate::reo_wire::STATUS_BYTES,
         msi_group: Some(3),
     },
 ];

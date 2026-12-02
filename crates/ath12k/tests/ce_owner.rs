@@ -1944,32 +1944,33 @@ fn lmac_worker_inventory_preserves_unclaimed_allocations_and_rejects_rebinding()
     Ok(())
 }
 
+// HAL id, default entries, reduced entries, bytes, base, head, MSI group.
+const EXPECTED_UMAC: [(u8, u32, u32, u32, u32, u32, Option<u8>); 18] = [
+    (1, 2048, 2048, 32, 0x00a3_8500, 0x00a3_b048, Some(4)),
+    (2, 2048, 2048, 32, 0x00a3_8578, 0x00a3_b050, Some(5)),
+    (3, 2048, 2048, 32, 0x00a3_85f0, 0x00a3_b058, Some(6)),
+    (4, 2048, 2048, 32, 0x00a3_8668, 0x00a3_b060, Some(7)),
+    (121, 64, 64, 32, 0x00a3_437c, 0x00a3_7010, None),
+    (24, 512, 512, 32, 0x00a4_4910, 0x00a4_6000, None),
+    (128, 32768, 16384, 32, 0x00a3_4e08, 0x00a3_70c8, Some(0)),
+    (25, 512, 512, 32, 0x00a4_4988, 0x00a4_6008, None),
+    (129, 32768, 16384, 32, 0x00a3_4e80, 0x00a3_70d0, Some(1)),
+    (26, 512, 512, 32, 0x00a4_4a00, 0x00a4_6010, None),
+    (130, 32768, 16384, 32, 0x00a3_4ef8, 0x00a3_70d8, Some(2)),
+    (27, 512, 512, 32, 0x00a4_4a78, 0x00a4_6018, None),
+    (131, 32768, 16384, 32, 0x00a3_4f70, 0x00a3_70e0, Some(11)),
+    (16, 32, 32, 32, 0x00a3_8320, 0x00a3_b028, None),
+    (133, 16384, 8192, 32, 0x00a3_5060, 0x00a3_70f0, Some(3)),
+    (0, 128, 128, 32, 0x00a3_88c0, 0x00a3_b088, Some(3)),
+    (20, 256, 256, 48, 0x00a3_82a8, 0x00a3_b020, None),
+    (21, 2048, 2048, 112, 0x00a3_8aa0, 0x00a3_b0a8, Some(3)),
+];
+
 #[test]
 fn common_umac_ring_inventory_matches_both_chips_and_all_profiles() -> Result<(), String> {
     use wireless_ath12k::{
         ce_hw::Chip, dp_hw, qmi_target::DeviceMemory, srng_hw::Direction, wmi_init::MemoryProfile,
     };
-    // HAL id, default entries, reduced entries, bytes, base, head, MSI group.
-    let expected = [
-        (1, 2048, 2048, 32, 0x00a3_8500, 0x00a3_b048, Some(4)),
-        (2, 2048, 2048, 32, 0x00a3_8578, 0x00a3_b050, Some(5)),
-        (3, 2048, 2048, 32, 0x00a3_85f0, 0x00a3_b058, Some(6)),
-        (4, 2048, 2048, 32, 0x00a3_8668, 0x00a3_b060, Some(7)),
-        (121, 64, 64, 32, 0x00a3_437c, 0x00a3_7010, None),
-        (24, 512, 512, 32, 0x00a4_4910, 0x00a4_6000, None),
-        (128, 32768, 16384, 32, 0x00a3_4e08, 0x00a3_70c8, Some(0)),
-        (25, 512, 512, 32, 0x00a4_4988, 0x00a4_6008, None),
-        (129, 32768, 16384, 32, 0x00a3_4e80, 0x00a3_70d0, Some(1)),
-        (26, 512, 512, 32, 0x00a4_4a00, 0x00a4_6010, None),
-        (130, 32768, 16384, 32, 0x00a3_4ef8, 0x00a3_70d8, Some(2)),
-        (27, 512, 512, 32, 0x00a4_4a78, 0x00a4_6018, None),
-        (131, 32768, 16384, 32, 0x00a3_4f70, 0x00a3_70e0, Some(11)),
-        (16, 32, 32, 32, 0x00a3_8320, 0x00a3_b028, None),
-        (133, 16384, 8192, 32, 0x00a3_5060, 0x00a3_70f0, Some(3)),
-        (0, 128, 128, 32, 0x00a3_88c0, 0x00a3_b088, Some(3)),
-        (20, 256, 256, 48, 0x00a3_82a8, 0x00a3_b020, None),
-        (21, 2048, 2048, 112, 0x00a3_8aa0, 0x00a3_b0a8, Some(3)),
-    ];
     let endpoint = Endpoint::new(1).ok_or("endpoint")?;
     let cmem = check(dp_hw::Cmem::new(
         PIPE.boot,
@@ -1990,7 +1991,7 @@ fn common_umac_ring_inventory_matches_both_chips_and_all_profiles() -> Result<()
             let hardware =
                 check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
             for ((ring, spec), (id, default, low, bytes, base, head, group)) in
-                hardware.rings().iter().zip(dp_hw::RINGS).zip(expected)
+                hardware.rings().iter().zip(dp_hw::RINGS).zip(EXPECTED_UMAC)
             {
                 let entries = if profile == MemoryProfile::Default {
                     default
@@ -2022,7 +2023,7 @@ fn common_umac_ring_inventory_matches_both_chips_and_all_profiles() -> Result<()
                 assert!(io.trace.contains(&DpWrite::Zero(region)));
                 assert!(
                     io.trace
-                        .contains(&DpWrite::Register(base + 4, entries * (bytes / 4) << 8))
+                        .contains(&DpWrite::Register(base + 4, (entries * (bytes / 4)) << 8))
                 );
                 let irq = if ring.direction == Direction::Source {
                     base + 0x30
