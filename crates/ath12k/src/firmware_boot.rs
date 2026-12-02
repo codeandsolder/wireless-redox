@@ -290,6 +290,12 @@ impl<'a> Boot<'a> {
         }
     }
 
+    /// Exact socket and boot identity of this command owner.
+    #[must_use = "reject transport from a different service incarnation"]
+    pub const fn identity(&self) -> Identity {
+        self.session.identity()
+    }
+
     #[must_use = "drive the next command using the actual boot phase"]
     pub const fn phase(&self) -> Phase {
         self.phase

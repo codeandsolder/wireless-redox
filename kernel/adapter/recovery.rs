@@ -16,7 +16,7 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
-use super::{datapath, htc, napi, peer_group, service, spt};
+use super::{datapath, htc, napi, peer_group, remoteproc, service, spt};
 
 /// Bus-specific resources and callbacks not owned by CE/NAPI.
 /// Includes the original firmware-memory, MMIO and IRQ-domain allocations.
@@ -87,14 +87,16 @@ impl<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Parts<P, T, S> {
 pub struct Device<B, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> {
     platform: ManuallyDrop<B>,
     parts: ManuallyDrop<Parts<P, T, S>>,
+    firmware: ManuallyDrop<remoteproc::UserPd>,
     released: bool,
 }
 
 impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Device<B, P, T, S> {
-    pub fn new(platform: B, parts: Parts<P, T, S>) -> Self {
+    pub fn new(platform: B, firmware: remoteproc::UserPd, parts: Parts<P, T, S>) -> Self {
         Self {
             platform: ManuallyDrop::new(platform),
             parts: ManuallyDrop::new(parts),
+            firmware: ManuallyDrop::new(firmware),
             released: false,
         }
     }
@@ -155,7 +157,20 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
             Shutdown::CloseAdmission => self.close(),
             Shutdown::MaskInterrupts => self.mask(),
             Shutdown::JoinCallbacks => self.join(),
-            Shutdown::StopDma => self.platform.fence_dma(),
+            Shutdown::StopFirmware => self.firmware.stop_firmware().map_err(|reason| {
+                use wireless_ath12k::remoteproc_power::Error as PowerError;
+                match reason {
+                    PowerError::State(_) => EBUSY,
+                    PowerError::Observe(error)
+                    | PowerError::Boot(error)
+                    | PowerError::Shutdown(error) => error,
+                    PowerError::Phase(_) => EIO,
+                }
+            }),
+            Shutdown::StopDma => {
+                self.firmware.verify_root_offline()?;
+                self.platform.fence_dma()
+            }
         }
     }
 
@@ -203,6 +218,7 @@ impl<B, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Drop for Devi
             // SAFETY: all original callbacks and resources are retired.
             unsafe {
                 ManuallyDrop::drop(&mut self.parts);
+                ManuallyDrop::drop(&mut self.firmware);
                 ManuallyDrop::drop(&mut self.platform);
             }
         }
@@ -362,8 +378,13 @@ pub fn bind<
     shared: &mut Option<Shared<U>>,
 ) -> Result<Group<B, P, T, S, U>> {
     let resources = &shared.as_ref().ok_or(EINVAL)?.resources;
-    for device in devices.as_ref().ok_or(EINVAL)?.iter().flatten() {
-        if !device.parts.matches(device.boot(), resources) {
+    let devices_ref = devices.as_ref().ok_or(EINVAL)?;
+    let first = devices_ref.iter().flatten().next().ok_or(EINVAL)?;
+    for device in devices_ref.iter().flatten() {
+        if device.firmware.boot() != device.boot()
+            || !first.firmware.same_root(&device.firmware)
+            || !device.parts.matches(device.boot(), resources)
+        {
             return Err(EINVAL);
         }
     }

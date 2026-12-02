@@ -39,6 +39,7 @@ pub mod qmi_host;
 pub mod qmi_session;
 pub mod qmi_target;
 pub mod qmi_wlan;
+pub mod qrtr;
 pub mod release_layout;
 pub mod remoteproc_power;
 pub mod reo;

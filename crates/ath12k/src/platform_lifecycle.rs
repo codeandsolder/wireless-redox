@@ -173,6 +173,8 @@ pub enum Shutdown {
     MaskInterrupts,
     /// Join all software callbacks and admitted operations.
     JoinCallbacks,
+    /// Stop the original firmware execution owner, independently of DMA.
+    StopFirmware,
     /// Establish the physical DMA fence for the device.
     StopDma,
 }
@@ -271,8 +273,8 @@ impl Restart {
 /// No resources may be freed by a shutdown action.
 pub trait Ops {
     /// Close all new ingress, mask interrupt producers, join software
-    /// activity (including QRTR, BH work, NAPI and retry timers), or
-    /// establish a real device DMA fence as requested. The adapter must
+    /// activity (including QRTR, BH work, NAPI and retry timers), stop
+    /// firmware execution, or establish a real device DMA fence as requested. The adapter must
     /// also prevent a queued interrupt worker from re-enabling IRQs.
     ///
     /// # Errors
@@ -393,7 +395,8 @@ impl Recovery {
         self.phase = match self.phase {
             Phase::Shutdown(Shutdown::CloseAdmission) => Phase::Shutdown(Shutdown::MaskInterrupts),
             Phase::Shutdown(Shutdown::MaskInterrupts) => Phase::Shutdown(Shutdown::JoinCallbacks),
-            Phase::Shutdown(Shutdown::JoinCallbacks) => Phase::Shutdown(Shutdown::StopDma),
+            Phase::Shutdown(Shutdown::JoinCallbacks) => Phase::Shutdown(Shutdown::StopFirmware),
+            Phase::Shutdown(Shutdown::StopFirmware) => Phase::Shutdown(Shutdown::StopDma),
             Phase::Shutdown(Shutdown::StopDma) => Phase::DrainOwners,
             Phase::DrainOwners => Phase::DrainGroup,
             Phase::DrainGroup => Phase::ReleaseResources,

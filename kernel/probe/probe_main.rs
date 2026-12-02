@@ -86,6 +86,9 @@ mod exception;
 #[allow(dead_code, reason = "compile-only grouped NAPI callback qualification")]
 #[path = "../adapter/napi.rs"]
 mod napi;
+#[allow(dead_code, reason = "compile-only native QRTR socket qualification")]
+#[path = "../adapter/qrtr.rs"]
+mod qrtr;
 #[allow(
     dead_code,
     reason = "compile-only physical recovery composition qualification"

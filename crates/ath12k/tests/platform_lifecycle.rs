@@ -130,6 +130,7 @@ fn every_group_barrier_covers_all_producers_and_failure_is_retryable() -> Result
         Phase::Shutdown(Shutdown::CloseAdmission),
         Phase::Shutdown(Shutdown::MaskInterrupts),
         Phase::Shutdown(Shutdown::JoinCallbacks),
+        Phase::Shutdown(Shutdown::StopFirmware),
         Phase::Shutdown(Shutdown::StopDma),
         Phase::DrainOwners,
     ];
@@ -153,7 +154,7 @@ fn every_group_barrier_covers_all_producers_and_failure_is_retryable() -> Result
     }
     assert_eq!(recovery.phase(), Phase::Retired);
     assert_eq!(check(recovery.advance(&mut ops))?, None);
-    assert_eq!(ops.events.len(), 13);
+    assert_eq!(ops.events.len(), 15);
     let restart = check(recovery.restart())?;
     assert_eq!(restart.old(), &inventory);
     let mut next = [None; MAX_DEVICES];
@@ -412,6 +413,7 @@ mod bound {
             expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(action))));
         }
         expected.push(Event::Join);
+        expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::StopFirmware))));
         expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::StopDma))));
         expected.extend([A, B].map(|boot| local(boot, Phase::DrainOwners)));
         expected.extend([Event::Drain, Event::Release]);
@@ -419,6 +421,7 @@ mod bound {
         for event in [
             Event::Close,
             Event::Join,
+            local(B, Phase::Shutdown(Shutdown::StopFirmware)),
             Event::Drain,
             Event::Release,
             local(A, Phase::ReleaseResources),
