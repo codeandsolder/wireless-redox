@@ -2799,7 +2799,7 @@ fn reo_lookup_namespaces_bounds_and_stale_allocation_retirement() -> Result<(), 
     check(lookup.install(&replacement, &mut io))?;
     io.trace.clear();
     assert!(!check(lookup.unlink(old.allocation(), &mut io))?);
-    assert!(io.trace.is_empty());
+    assert_eq!(io.trace, [] as [LookupWrite; 0]);
     assert_eq!(
         check(lookup.reference(replacement.allocation().peer(), tid))?,
         Some(Reference::from_allocation(replacement.allocation()))
