@@ -184,13 +184,6 @@ fn collect<T, E>(
     Ok(count)
 }
 
-/// Retain initialized resources when construction fails.
-#[derive(Debug)]
-pub struct CreateFailure<R> {
-    pub reason: Error,
-    pub resources: R,
-}
-
 /// Retain the entire pipe on an unsuccessful retirement attempt.
 #[derive(Debug)]
 pub struct RetireFailure<R> {
@@ -224,7 +217,13 @@ impl<T, B: SourceIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Posted<T,
         Ok(max_bytes)
     }
 
-    fn new(identity: Identity, io: B, slots: O, geometry: Geometry, max_bytes: NonZeroU16) -> Self {
+    const fn new(
+        identity: Identity,
+        io: B,
+        slots: O,
+        geometry: Geometry,
+        max_bytes: NonZeroU16,
+    ) -> Self {
         Self {
             identity,
             ring: Source::new(geometry, io),
@@ -340,28 +339,18 @@ pub struct Tx<T, B, O> {
 }
 
 impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
+    /// Transfer initialized resources only after validating their storage.
+    ///
     /// # Errors
     /// Requires initialized source geometry and empty owner storage matching
     /// the host pipe's configured source count and maximum buffer size.
-    pub fn new(
-        initialized: InitializedTx,
-        io: B,
-        slots: O,
-    ) -> Result<Self, CreateFailure<(InitializedTx, B, O)>> {
+    /// On failure the input retains all three resources.
+    pub fn new(input: &mut Option<(InitializedTx, B, O)>) -> Result<Self, Error> {
+        let (initialized, _, slots) = input.as_ref().ok_or(Error::MissingInput)?;
         let geometry = initialized.parameters().geometry;
-        let max_bytes = match Posted::<T, B, O>::validate(
-            slots.as_ref(),
-            geometry,
-            initialized.profile.max_bytes,
-        ) {
-            Ok(max_bytes) => max_bytes,
-            Err(reason) => {
-                return Err(CreateFailure {
-                    reason,
-                    resources: (initialized, io, slots),
-                });
-            }
-        };
+        let max_bytes =
+            Posted::<T, B, O>::validate(slots.as_ref(), geometry, initialized.profile.max_bytes)?;
+        let (initialized, io, slots) = input.take().ok_or(Error::MissingInput)?;
         let (identity, profile, _) = initialized.into_parts();
         Ok(Self {
             posted: Posted::new(identity, io, slots, geometry, max_bytes),
@@ -413,7 +402,11 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
         }
         let first = self.posted.ring.next_slot().ok_or(Error::Geometry)?;
         let start = usize::try_from(first.index()).map_err(|_| Error::Geometry)?;
-        let (before, after) = self.posted.slots.as_mut().split_at_mut(start);
+        let slots = self.posted.slots.as_mut();
+        if u32::try_from(slots.len()).ok() != Some(self.posted.ring.geometry().entries()) {
+            return Err(Error::Geometry.into());
+        }
+        let (before, after) = slots.split_at_mut_checked(start).ok_or(Error::Geometry)?;
         let mut totals = [0; htc::ENDPOINT_COUNT as usize];
         for (slot, send) in after.iter().chain(before.iter()).zip(pending.iter()) {
             let send = send.as_ref().ok_or(Error::MissingInput)?;
@@ -706,28 +699,20 @@ pub struct Rx<T, B, S, O> {
 }
 
 impl<T, B: RxIo, S: StatusIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Rx<T, B, S, O> {
+    /// Transfer initialized resources only after validating their storage.
+    ///
     /// # Errors
     /// Requires matching destination/status geometry and empty storage.
-    pub fn new(
-        initialized: InitializedRx,
-        io: B,
-        status_io: S,
-        slots: O,
-    ) -> Result<Self, CreateFailure<(InitializedRx, B, S, O)>> {
+    /// On failure the input retains both backends, the witness and storage.
+    pub fn new(input: &mut Option<(InitializedRx, B, S, O)>) -> Result<Self, Error> {
+        let (initialized, _, _, slots) = input.as_ref().ok_or(Error::MissingInput)?;
         let (destination, status) = initialized.parameters();
-        let max_bytes = match Posted::<T, B, O>::validate(
+        let max_bytes = Posted::<T, B, O>::validate(
             slots.as_ref(),
             destination.geometry,
             initialized.profile.max_bytes,
-        ) {
-            Ok(max_bytes) => max_bytes,
-            Err(reason) => {
-                return Err(CreateFailure {
-                    reason,
-                    resources: (initialized, io, status_io, slots),
-                });
-            }
-        };
+        )?;
+        let (initialized, io, status_io, slots) = input.take().ok_or(Error::MissingInput)?;
         let (identity, _, _, _) = initialized.into_parts();
         Ok(Self {
             posted: Posted::new(identity, io, slots, destination.geometry, max_bytes),
