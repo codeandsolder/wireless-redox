@@ -155,9 +155,11 @@ fn partial_refill_retries_unposted_pages_and_consumption_does_not_free_owner() -
         })
         .collect::<Vec<_>>();
     // The failed third descriptor's cookie was never published.
+    let recovery = check(quiescence::fenced(epoch))?;
+    let proof = recovery.quiesced().ok_or("missing fence")?;
     for cookie in [cookies[0], cookies[1], cookies[3], cookies[4]] {
         drop(
-            check(pool.drain_quiesced(epoch, cookie))?
+            check(pool.drain_quiesced(proof, cookie))?
                 .ok_or_else(|| "missing published buffer".to_owned())?,
         );
     }
@@ -256,3 +258,6 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
     assert_eq!(*drops.borrow(), [42]);
     Ok(())
 }
+
+#[path = "support/quiescence.rs"]
+mod quiescence;

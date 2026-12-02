@@ -8,6 +8,7 @@
 use core::num::NonZeroU8;
 
 use crate::{
+    platform_lifecycle::{self, Recovery},
     qmi::FirmwareResult,
     qmi_boot::{PhyResponse, RegistrationResponse},
     qmi_host::{self, Chip, MAX_CHIPS, MloMember, Topology},
@@ -58,6 +59,7 @@ pub enum Error {
     ZeroRadios,
     ConflictingObservation,
     Incomplete,
+    Recovery(platform_lifecycle::Error),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -258,6 +260,21 @@ impl Group {
                     .map_err(Error::Topology)
             })
             .transpose()
+    }
+
+    /// Consume the capability barrier and capture every physical member for
+    /// recovery, not just the service that disappeared.
+    ///
+    /// # Errors
+    /// Rejects inconsistent inventory. The caller serializes the remaining
+    /// runtime admission gates with this transition.
+    pub fn begin_recovery(self) -> Result<Recovery, Error> {
+        let first = self.members[0].ok_or(Error::Incomplete)?.origin.boot;
+        let mut boots = [first; MAX_CHIPS];
+        for (boot, member) in boots.iter_mut().zip(&self.members[..self.count]) {
+            *boot = member.ok_or(Error::Incomplete)?.origin.boot;
+        }
+        Recovery::new(&boots[..self.count]).map_err(Error::Recovery)
     }
 
     /// Invalidate the complete group when one of its services is lost.

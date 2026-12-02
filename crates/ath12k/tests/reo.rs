@@ -378,13 +378,23 @@ fn replacement_lookup_and_quiesced_boot_are_distinct() -> Result<(), Error> {
         }
     );
     queue = queue
-        .reclaim_quiesced(boot(1, 2)?)
+        .reclaim_quiesced(
+            quiescence::fenced(boot(1, 2)?)
+                .map_err(|_| Error::WrongState)?
+                .quiesced()
+                .ok_or(Error::WrongState)?,
+        )
         .err()
         .ok_or(Error::WrongState)?;
     assert_eq!(counter.get(), 0);
     // Model a reset that has actually quiesced the original device.
     let owner = queue
-        .reclaim_quiesced(boot(1, 1)?)
+        .reclaim_quiesced(
+            quiescence::fenced(boot(1, 1)?)
+                .map_err(|_| Error::WrongState)?
+                .quiesced()
+                .ok_or(Error::WrongState)?,
+        )
         .map_err(|_| Error::WrongState)?;
     drop(owner);
     assert_eq!(counter.get(), 1);
@@ -414,5 +424,60 @@ fn queue_dma_extent_and_tid_validation() -> Result<(), Error> {
     for tid in 0..=u8::MAX {
         assert_eq!(Tid::new(tid).is_some(), tid <= 16);
     }
+    Ok(())
+}
+
+#[path = "support/quiescence.rs"]
+mod quiescence;
+
+#[test]
+fn command_status_owners_require_real_fence_for_abort() -> Result<(), Error> {
+    let identity = boot(1, 1)?;
+    let backend = Backend::default();
+    let source = Source::new(Geometry::new(4, 40)?, backend);
+    let mut pending = core::array::from_fn::<_, 4, _>(|_| None);
+    let mut ring = CommandRing::new(identity, source, &mut pending)?;
+    let first = ring
+        .stage(Kind::UpdateQueue, Some(10), 100, Backend::encode)
+        .map_err(|_| Error::WrongState)?;
+    assert_eq!(first.get(), 1);
+    assert_eq!(ring.publish(), 1);
+    let second = ring
+        .stage(Kind::FlushCache, Some(11), 200, Backend::encode)
+        .map_err(|_| Error::WrongState)?;
+    assert_eq!(second.get(), 2);
+    let stale = quiescence::fenced(boot(1, 2)?).map_err(|_| Error::WrongState)?;
+    let mut aborted = Vec::new();
+    let ring = ring
+        .drain_quiesced(stale.quiesced().ok_or(Error::WrongState)?, |owner| {
+            aborted.push(owner);
+        })
+        .err()
+        .ok_or(Error::WrongState)?;
+    assert_eq!(aborted.len(), 0);
+    let current = quiescence::fenced(identity).map_err(|_| Error::WrongState)?;
+    ring.drain_quiesced(current.quiesced().ok_or(Error::WrongState)?, |owner| {
+        aborted.push(owner);
+    })
+    .map_err(|_| Error::WrongState)?;
+    assert_eq!(aborted.len(), 2);
+    assert_eq!(
+        (
+            aborted[0].owner,
+            aborted[0].kind,
+            aborted[0].published,
+            aborted[0].submitted_ns
+        ),
+        (10, Kind::UpdateQueue, true, 100)
+    );
+    assert_eq!(
+        (
+            aborted[1].owner,
+            aborted[1].kind,
+            aborted[1].published,
+            aborted[1].submitted_ns
+        ),
+        (11, Kind::FlushCache, false, 200)
+    );
     Ok(())
 }

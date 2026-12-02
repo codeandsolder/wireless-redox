@@ -5,6 +5,7 @@
 
 use crate::{
     cookie::{COOKIE_PAGES, Cookie, SPT_ENTRIES},
+    platform_lifecycle::Quiesced,
     transport::BootIdentity,
 };
 use core::mem::{ManuallyDrop, replace};
@@ -22,6 +23,7 @@ pub enum Error {
     NotPublished,
     OwnerUnavailable,
     OccupiedOutput,
+    Inactive,
 }
 
 #[derive(Debug)]
@@ -102,6 +104,7 @@ pub struct Pool<'a, T> {
     tail: Option<usize>,
     free: usize,
     last_serial: u64,
+    retired: bool,
 }
 
 impl<'a, T> Pool<'a, T> {
@@ -140,6 +143,7 @@ impl<'a, T> Pool<'a, T> {
             tail: Some(count - 1),
             free: count,
             last_serial: 0,
+            retired: false,
         })
     }
 
@@ -177,6 +181,12 @@ impl<'a, T> Pool<'a, T> {
     /// # Errors
     /// Rejects exhausted slots or exhausted host allocation serials.
     pub fn reserve(&mut self, owner: T) -> Result<Reservation, ReserveError<T>> {
+        if self.retired {
+            return Err(ReserveError {
+                reason: Error::Inactive,
+                owner,
+            });
+        }
         let Some(index) = self.head else {
             return Err(ReserveError {
                 reason: Error::Exhausted,
@@ -216,6 +226,9 @@ impl<'a, T> Pool<'a, T> {
     }
 
     fn prepared_index(&self, reservation: &Reservation) -> Result<usize, Error> {
+        if self.retired {
+            return Err(Error::Inactive);
+        }
         if reservation.identity.boot != self.boot {
             return Err(Error::WrongBoot);
         }
@@ -305,6 +318,9 @@ impl<'a, T> Pool<'a, T> {
         cookie: Cookie,
         eligible: impl FnOnce(&T) -> bool,
     ) -> Result<usize, Error> {
+        if self.retired {
+            return Err(Error::Inactive);
+        }
         if boot != self.boot {
             return Err(Error::WrongBoot);
         }
@@ -345,6 +361,9 @@ impl<'a, T> Pool<'a, T> {
     }
 
     pub(crate) fn preflight(&self, count: u32) -> Result<(), Error> {
+        if self.retired {
+            return Err(Error::Inactive);
+        }
         if u64::from(count) > self.free as u64 {
             return Err(Error::Exhausted);
         }
@@ -358,6 +377,9 @@ impl<'a, T> Pool<'a, T> {
     /// published. This is private: a hardware-visible owner is never
     /// cancellable by the submission path.
     pub(crate) fn retract(&mut self, identity: Identity) -> Result<T, Error> {
+        if self.retired {
+            return Err(Error::Inactive);
+        }
         if identity.boot != self.boot {
             return Err(Error::WrongBoot);
         }
@@ -389,15 +411,12 @@ impl<'a, T> Pool<'a, T> {
     ///
     /// # Errors
     /// Rejects a wrong epoch or cookie outside this pool.
-    pub fn drain_quiesced(
-        &mut self,
-        boot: BootIdentity,
-        cookie: Cookie,
-    ) -> Result<Option<T>, Error> {
-        if boot != self.boot {
+    pub fn drain_quiesced(&mut self, proof: &Quiesced, cookie: Cookie) -> Result<Option<T>, Error> {
+        if !proof.contains(self.boot) {
             return Err(Error::WrongBoot);
         }
         let index = self.index(cookie)?;
+        self.retired = true;
         let state = replace(&mut self.slots[index].state, State::Free { next: None });
         let owner = match state {
             State::Prepared { owner, .. } => owner,

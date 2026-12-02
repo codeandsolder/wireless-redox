@@ -593,7 +593,17 @@ impl<'a, T> Table<'a, T> {
     /// After actual DMA and event quiescence, transfer all remaining
     /// owners. The caller must abandon this boot epoch before reusing IDs.
     /// This consumes the table so the same epoch cannot be reopened here.
-    pub fn drain_quiesced(self, mut retire: impl FnMut(Retirement<T>)) {
+    ///
+    /// # Errors
+    /// Returns the original table if the proof does not cover its device.
+    pub fn drain_quiesced(
+        self,
+        proof: &crate::platform_lifecycle::Quiesced,
+        mut retire: impl FnMut(Retirement<T>),
+    ) -> Result<(), Self> {
+        if !proof.contains(self.radio.boot) {
+            return Err(self);
+        }
         for slot in self.slots {
             let packet = match core::mem::replace(&mut slot.0, State::Vacant) {
                 State::Vacant => continue,
@@ -607,5 +617,6 @@ impl<'a, T> Table<'a, T> {
                 owner: packet.owner,
             });
         }
+        Ok(())
     }
 }

@@ -563,9 +563,9 @@ impl<'a, T> Pool<'a, T> {
     /// Rejects wrong boot or cookie outside this pool.
     pub fn drain_quiesced(
         &mut self,
-        boot: BootIdentity,
+        proof: &crate::platform_lifecycle::Quiesced,
         cookie: Cookie,
     ) -> Result<Option<Buffer<T>>, Error> {
-        Ok(self.slots.drain_quiesced(boot, cookie)?)
+        Ok(self.slots.drain_quiesced(proof, cookie)?)
     }
 }

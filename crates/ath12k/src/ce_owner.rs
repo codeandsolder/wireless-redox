@@ -13,6 +13,7 @@ use crate::{
     ce_profile,
     ce_wire::{self, Window},
     htc,
+    platform_lifecycle::Quiesced,
     srng::{self, Destination, DestinationIo, Geometry, Slot, Source, SourceIo},
     transport::{self, BootIdentity, Reservation, Transport},
 };
@@ -219,8 +220,8 @@ impl<'a, T, B: SourceIo> Posted<'a, T, B> {
         Ok(())
     }
 
-    fn drain(&mut self, identity: Identity, index: usize) -> Result<Option<Buffer<T>>, Error> {
-        if identity != self.identity {
+    fn drain(&mut self, proof: &Quiesced, index: usize) -> Result<Option<Buffer<T>>, Error> {
+        if !proof.contains(self.identity.boot) {
             return Err(Error::WrongPipe);
         }
         if self.active {
@@ -393,10 +394,10 @@ impl<'a, T, B: TxIo> Tx<'a, T, B> {
     /// Requires the stopped pipe identity and valid slot index.
     pub fn drain_quiesced(
         &mut self,
-        identity: Identity,
+        proof: &Quiesced,
         index: usize,
     ) -> Result<Option<Buffer<T>>, Error> {
-        self.posted.drain(identity, index)
+        self.posted.drain(proof, index)
     }
 }
 
@@ -638,9 +639,9 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
     /// Requires actual external quiescence, stopped pipe and valid slot index.
     pub fn drain_quiesced(
         &mut self,
-        identity: Identity,
+        proof: &Quiesced,
         index: usize,
     ) -> Result<Option<Buffer<T>>, Error> {
-        self.posted.drain(identity, index)
+        self.posted.drain(proof, index)
     }
 }

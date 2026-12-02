@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Synthetic platform barrier for ownership tests.
+use core::convert::Infallible;
+use wireless_ath12k::{
+    platform_lifecycle::{Error, Ops, Phase, Quiesced, Recovery, Shutdown},
+    transport::BootIdentity,
+};
+
+#[derive(Debug)]
+struct Mock;
+
+impl Ops for Mock {
+    type Error = Infallible;
+
+    fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn release(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+pub fn fenced(boot: BootIdentity) -> Result<Recovery, Error> {
+    let mut recovery = Recovery::new(&[boot])?;
+    while matches!(recovery.phase(), Phase::Shutdown(_)) {
+        match recovery.advance(&mut Mock) {
+            Ok(_) => {}
+            Err(failure) => match failure.reason {},
+        }
+    }
+    Ok(recovery)
+}

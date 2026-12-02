@@ -6,6 +6,7 @@
 #![no_std]
 
 pub mod ce_hw;
+pub mod ce_irq;
 pub mod ce_owner;
 pub mod ce_profile;
 pub mod ce_wire;
@@ -19,6 +20,7 @@ pub mod key_program;
 pub mod mgmt_tx;
 pub mod mmio;
 pub mod peer;
+pub mod platform_lifecycle;
 pub mod qmi;
 pub mod qmi_boot;
 pub mod qmi_download;
