@@ -137,7 +137,8 @@ fn timeout_is_not_ack_and_quarantine_prevents_misattribution() -> Result<(), Err
             available: 0,
             live: 0,
             waiting: 0,
-            quarantined: 1
+            quarantined: 1,
+            untracked: 0
         }
     );
     assert_eq!(
@@ -288,7 +289,7 @@ fn fence_closes_admission_and_drains_only_cpu_owners() -> Result<(), Error> {
 fn all_pid_slots_and_deadlines_under_mixed_completion_orders() -> Result<(), Error> {
     let key = station(19, 1, 1)?;
     let mut pool = pool::<{ status::PID_COUNT }>(key)?;
-    for value in 0..status::PID_COUNT as u32 {
+    for value in 0..u32::from(status::END_PID - status::FIRST_PID) {
         let ticket = pool.reserve()?;
         pool.publish(ticket)?;
         assert_eq!(
@@ -298,7 +299,7 @@ fn all_pid_slots_and_deadlines_under_mixed_completion_orders() -> Result<(), Err
         );
     }
     assert_eq!(pool.available(), 0);
-    for value in 0..status::PID_COUNT as u32 {
+    for value in 0..u32::from(status::END_PID - status::FIRST_PID) {
         assert_eq!(
             pool.next_deadline(),
             Some(u64::from(value) + status::TIMEOUT_MS)
