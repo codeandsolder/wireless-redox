@@ -27,3 +27,7 @@ version = "0.1.0"
 dependencies = [
  "wireless-ieee80211",
 ]
+
+[[package]]
+name = "wireless-mt7925"
+version = "0.1.0"

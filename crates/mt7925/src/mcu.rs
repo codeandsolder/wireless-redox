@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+// Copyright (C) 2020, 2023 MediaTek Inc.
+// Layouts and behavior: mt7925/mcu.c, mt7925/mcu.h,
+// mt76_connac_mcu.h and mt76_connac3_mac.h.
+//! Connac3 MCU command framing and solicited response decoding.
+
+/// Legacy command header length, including the hardware descriptor.
+pub const LEGACY_HEADER_LEN: usize = 64;
+/// Unified command header length, including the hardware descriptor.
+pub const UNIFIED_HEADER_LEN: usize = 48;
+/// Normal MT7925 receive descriptor length (not Connac2's 36 bytes).
+pub const RX_HEADER_LEN: usize = 44;
+const PATCH_STATUS_OFFSET: usize = RX_HEADER_LEN - 4;
+const TX_DESCRIPTOR_LEN: usize = 32;
+
+/// Nonzero four-bit MCU transaction sequence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Sequence(u8);
+
+impl Sequence {
+    /// Construct a valid on-wire sequence.
+    #[must_use]
+    pub const fn new(value: u8) -> Option<Self> {
+        if value > 0 && value <= 15 {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    /// Value written to the command descriptor.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    /// Advance the sequence, skipping the asynchronous-event value zero.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self((self.0 % 15) + 1)
+    }
+}
+
+/// Firmware request direction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    Query,
+    Set,
+}
+
+/// Command destination for legacy commands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Destination {
+    Network,
+    Accelerator,
+}
+
+/// Legacy command dialect. Extended commands request an extended ACK.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LegacyKind {
+    Basic,
+    Ce(Operation),
+    Extended {
+        id: core::num::NonZeroU8,
+        operation: Operation,
+    },
+}
+
+/// Command descriptor selection; scatter firmware fragments have no header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Command {
+    Legacy {
+        id: u8,
+        kind: LegacyKind,
+        destination: Destination,
+    },
+    Unified {
+        id: u8,
+        operation: Operation,
+    },
+    FirmwareScatter,
+}
+
+/// Invalid framing or unrelated response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    FrameTooLong,
+    BufferTooShort,
+    ScatterHasNoResponse,
+    TruncatedResponse,
+    WrongSequence,
+    Unsolicited,
+    WrongCommand,
+}
+
+impl Command {
+    /// Number of bytes to reserve before the payload.
+    #[must_use]
+    pub const fn header_len(self) -> usize {
+        match self {
+            Self::Legacy { .. } => LEGACY_HEADER_LEN,
+            Self::Unified { .. } => UNIFIED_HEADER_LEN,
+            Self::FirmwareScatter => 0,
+        }
+    }
+
+    /// Write only the descriptor; the caller owns the payload and DMA buffer.
+    ///
+    /// # Errors
+    /// The output must fit the descriptor and the complete framed transfer
+    /// must fit its 16-bit hardware length field.
+    pub fn encode_header(
+        self,
+        sequence: Sequence,
+        payload_len: usize,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        let header_len = self.header_len();
+        if header_len == 0 {
+            return Ok(0);
+        }
+        let total = payload_len
+            .checked_add(header_len)
+            .ok_or(Error::FrameTooLong)?;
+        let total = u16::try_from(total).map_err(|_| Error::FrameTooLong)?;
+        let header = output.get_mut(..header_len).ok_or(Error::BufferTooShort)?;
+        header.fill(0);
+        let dw0 = u32::from(total) | (2 << 23) | (0x20 << 25);
+        header[..4].copy_from_slice(&dw0.to_le_bytes());
+        header[4..8].copy_from_slice(&(1_u32 << 14).to_le_bytes());
+        let firmware_len = total - 32;
+        header[TX_DESCRIPTOR_LEN..34].copy_from_slice(&firmware_len.to_le_bytes());
+        header[37] = 0xa0;
+        header[39] = sequence.get();
+        match self {
+            Self::Unified { id, operation } => {
+                header[34] = id;
+                let option = match operation {
+                    Operation::Query => 3,
+                    Operation::Set => 7,
+                };
+                header[43] = if matches!(id, 0x32 | 0x46)
+                    || (matches!(id, 0x07 | 0x0e) && operation == Operation::Set)
+                {
+                    option & !1
+                } else {
+                    option
+                };
+            }
+            Self::Legacy {
+                id,
+                kind,
+                destination,
+            } => {
+                // MCU_PQ_ID(1, 0x20) = 0x8000 (overlapping bits).
+                header[34..36].copy_from_slice(&0x8000_u16.to_le_bytes());
+                header[36] = id;
+                header[38] = match kind {
+                    LegacyKind::Basic => 3,
+                    LegacyKind::Ce(operation) | LegacyKind::Extended { operation, .. } => {
+                        u8::from(operation == Operation::Set)
+                    }
+                };
+                if let LegacyKind::Extended { id, .. } = kind {
+                    header[41] = id.get();
+                    header[43] = 1;
+                }
+                header[42] = u8::from(destination == Destination::Accelerator) * 2;
+            }
+            Self::FirmwareScatter => {}
+        }
+        Ok(header_len)
+    }
+
+    /// Decode a response after matching its sequence and, for result
+    /// commands, the returned command identifier. No payload is copied.
+    ///
+    /// # Errors
+    /// Rejects truncated, unsolicited, or unrelated responses. Scatter
+    /// fragments have no solicited response.
+    pub fn response(self, sequence: Sequence, packet: &[u8]) -> Result<Response<'_>, Error> {
+        if self == Self::FirmwareScatter {
+            return Err(Error::ScatterHasNoResponse);
+        }
+        let patch = matches!(
+            self,
+            Self::Legacy {
+                id: 0x07 | 0x10,
+                kind: LegacyKind::Basic,
+                destination: Destination::Network,
+            }
+        );
+        let required = if patch {
+            PATCH_STATUS_OFFSET + 1
+        } else {
+            RX_HEADER_LEN
+        };
+        if packet.len() < required {
+            return Err(Error::TruncatedResponse);
+        }
+        if packet[37] != sequence.get() {
+            return Err(Error::WrongSequence);
+        }
+        if patch {
+            return Ok(Response::PatchStatus(packet[PATCH_STATUS_OFFSET]));
+        }
+        if packet[38] & 4 != 0 {
+            return Err(Error::Unsolicited);
+        }
+        let payload = &packet[RX_HEADER_LEN..];
+        if let Self::Unified {
+            id: id @ (1 | 2 | 3 | 5 | 6 | 0x56),
+            operation: Operation::Set,
+        } = self
+        {
+            let result = payload.first_chunk::<8>().ok_or(Error::TruncatedResponse)?;
+            if result[0] != id {
+                return Err(Error::WrongCommand);
+            }
+            return Ok(Response::Status(u32::from_le_bytes([
+                result[4], result[5], result[6], result[7],
+            ])));
+        }
+        Ok(Response::Data(payload))
+    }
+}
+
+/// Solicited MCU response, borrowing raw data where applicable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Response<'a> {
+    PatchStatus(u8),
+    Status(u32),
+    Data(&'a [u8]),
+}
