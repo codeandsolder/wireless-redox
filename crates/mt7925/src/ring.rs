@@ -204,7 +204,8 @@ impl<'a, B: Io, T> Ring<'a, B, T> {
         }
     }
 
-    const fn kind(&self) -> RingKind {
+    #[must_use = "bind the ring to its hardware queue"]
+    pub const fn kind(&self) -> RingKind {
         self.memory.kind()
     }
 

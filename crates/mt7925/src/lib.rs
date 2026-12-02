@@ -5,8 +5,10 @@
 //! belong to separate layers.
 #![no_std]
 
+pub mod boot;
 pub mod descriptor;
 pub mod dma;
+pub mod dma_link;
 pub mod firmware;
 pub mod mcu;
 pub mod mmio;
@@ -14,3 +16,4 @@ pub mod pci;
 pub mod ring;
 pub mod session;
 pub mod tlv;
+pub mod transport;

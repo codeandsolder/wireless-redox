@@ -9,7 +9,7 @@ use core::num::NonZeroU16;
 pub const DESCRIPTOR_BYTES: usize = 16;
 pub const TX_POINTER_BYTES: usize = 32;
 pub const TX_POINTER_SEGMENTS: usize = 4;
-const DMA_LEN_MAX: u16 = 0x3fff;
+pub const DMA_LEN_MAX: u16 = 0x3fff;
 const TX_POINTER_LEN_MAX: u16 = 0x0fff;
 const DMA_DONE: u32 = 1 << 31;
 const LAST0: u32 = 1 << 30;
