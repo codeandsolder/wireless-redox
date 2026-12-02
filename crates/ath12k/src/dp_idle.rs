@@ -21,7 +21,6 @@ pub const DEFAULT_ENTRIES: u32 =
     (128u32 * 128 / 6 + (128 * 128 / 6) / 12 + 128 * 2 * 128 / 7 + 128 * 128 * 4 / 6)
         .next_power_of_two();
 pub const MAX_BANKS: usize = rx_link::BANKS as usize;
-pub const RING_ID: u8 = 120;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -99,6 +98,7 @@ impl<'a> Plan<'a> {
         }
         let mut banks = [None; MAX_BANKS];
         let mut count = 0u32;
+        let link_bytes = u32::try_from(rx_link::BYTES).map_err(|_| Error::Banks)?;
         for (index, &region) in regions.iter().enumerate() {
             if conflicts(region)
                 || region.overlaps(ring)
@@ -106,10 +106,10 @@ impl<'a> Plan<'a> {
             {
                 return Err(srng_hw::Error::Overlap.into());
             }
-            if !region.bytes().is_multiple_of(rx_link::BYTES as u32) {
+            if !region.bytes().is_multiple_of(link_bytes) {
                 return Err(Error::Banks);
             }
-            let slots = u16::try_from(region.bytes() / rx_link::BYTES as u32)
+            let slots = u16::try_from(region.bytes() / link_bytes)
                 .ok()
                 .and_then(NonZeroU16::new)
                 .ok_or(Error::Banks)?;
@@ -127,10 +127,12 @@ impl<'a> Plan<'a> {
         let ring = srng_hw::Plan::new(Parameters {
             registers: Registers::new(Space::Device, 0x00a3_4d3c, 0x00a3_70b8)?,
             direction: Direction::Source,
-            ring_id: RING_ID,
+            ring_id: srng_hw::WBM_IDLE_RING_ID,
             geometry,
             ring,
-            remote: hardware.read_pointers().slice(u32::from(RING_ID) * 4, 4)?,
+            remote: hardware
+                .read_pointers()
+                .slice(u32::from(srng_hw::WBM_IDLE_RING_ID) * 4, 4)?,
             interrupt: Interrupt {
                 batch_entries: 1,
                 timer_us: 256,
@@ -248,7 +250,9 @@ impl<'a> Initialized<'a> {
     #[must_use = "publish INIT only against its original initialized idle list"]
     pub fn matches(&self, hardware: &dp_hw::Initialized) -> bool {
         self.init == *hardware.init()
-            && hardware.read_pointers().slice(u32::from(RING_ID) * 4, 4)
+            && hardware
+                .read_pointers()
+                .slice(u32::from(srng_hw::WBM_IDLE_RING_ID) * 4, 4)
                 == Ok(self.parameters.remote)
     }
 

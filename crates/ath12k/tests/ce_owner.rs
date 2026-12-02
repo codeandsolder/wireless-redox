@@ -2287,6 +2287,12 @@ fn full_idle_list_publishes_all_registered_descriptors_once() -> Result<(), Stri
         io.trace[io.trace.len() - 2..],
         [DpWrite::Barrier, DpWrite::Register(0x00a3_70b8, 65534)]
     );
+    assert!(io.trace.contains(&DpWrite::Register(0x00a3_4d4c, 0x43)));
+    assert!(
+        !io.trace
+            .iter()
+            .any(|write| matches!(write, DpWrite::Register(0x00a3_4d58 | 0x00a3_4d5c, _)))
+    );
     let entries = io.trace.iter().filter_map(|write| match write {
         DpWrite::Idle(region, bytes) => Some((*region, u64::from_le_bytes(*bytes))),
         _ => None,
@@ -2312,7 +2318,6 @@ fn full_idle_list_publishes_all_registered_descriptors_once() -> Result<(), Stri
             .count(),
         32767
     );
-    drop(idle);
     assert!(slots.iter().all(|slot| *slot == State::Device));
     Ok(())
 }
@@ -2367,9 +2372,7 @@ fn idle_list_validates_storage_and_fails_closed_at_every_io_boundary() -> Result
     assert_eq!(slots, [State::Vacant, State::Vacant, State::Device]);
     slots.fill(State::Vacant);
     let mut complete = DpIo::default();
-    drop(check(
-        check(check(plan())?.prepare(&mut slots))?.initialize(&mut complete),
-    )?);
+    let _initialized = check(check(check(plan())?.prepare(&mut slots))?.initialize(&mut complete))?;
     for failure in 0..complete.trace.len() {
         let mut io = DpIo {
             trace: Vec::new(),
