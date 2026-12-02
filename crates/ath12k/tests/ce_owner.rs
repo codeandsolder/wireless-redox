@@ -1480,7 +1480,7 @@ impl wireless_ath12k::srng_hw::Io for DpIo {
     }
     fn read32(&mut self, reg: wireless_ath12k::srng_hw::Register) -> Result<u32, Self::Error> {
         self.record(DpWrite::Read(reg.offset))?;
-        Ok(0x80000000)
+        Ok(0x8000_0000)
     }
     fn zero_dma(&mut self, region: wireless_ath12k::srng_hw::DmaRegion) -> Result<(), Self::Error> {
         self.record(DpWrite::Zero(region))
@@ -1499,7 +1499,7 @@ fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), Stri
     let cmem = check(dp_hw::Cmem::new(
         PIPE.boot,
         DeviceMemory {
-            start: 0x100000,
+            start: 0x0010_0000,
             size: 8192,
         },
     ))?;
@@ -1513,19 +1513,19 @@ fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), Stri
         assert_eq!(
             &io.trace[..8],
             &[
-                DpWrite::Register(0xa3806c, 0x100000),
-                DpWrite::Register(0xa38070, 0x1d1310),
-                DpWrite::Register(0xa34040, 0x100000),
-                DpWrite::Register(0xa34044, 0x51310),
-                DpWrite::Read(0xa34090),
-                DpWrite::Register(0xa34090, 0x8000000b),
-                DpWrite::Read(0xa34094),
-                DpWrite::Register(0xa34094, 0x8000015e),
+                DpWrite::Register(0x00a3_806c, 0x0010_0000),
+                DpWrite::Register(0x00a3_8070, 0x001d_1310),
+                DpWrite::Register(0x00a3_4040, 0x0010_0000),
+                DpWrite::Register(0x00a3_4044, 0x0005_1310),
+                DpWrite::Read(0x00a3_4090),
+                DpWrite::Register(0x00a3_4090, 0x8000_000b),
+                DpWrite::Read(0x00a3_4094),
+                DpWrite::Register(0x00a3_4094, 0x8000_015e),
             ]
         );
         for (index, ring) in hardware.rings().iter().enumerate() {
             let i = check(u32::try_from(index))?;
-            let base = 0xa38500 + i * 0x78;
+            let base = 0x00a3_8500 + i * 0x78;
             assert_eq!(u32::from(ring.ring_id), i + 1);
             assert_eq!(ring.geometry.entries(), 2048);
             assert_eq!(ring.geometry.stride_words(), 8);
@@ -1535,16 +1535,16 @@ fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), Stri
             );
             assert_eq!(
                 ring.registers.doorbell(Direction::Destination).offset,
-                0xa3b04c + i * 8
+                0x00a3_b04c + i * 8
             );
-            assert!(io.trace.contains(&DpWrite::Register(base + 4, 0x00400000)));
+            assert!(io.trace.contains(&DpWrite::Register(base + 4, 0x0040_0000)));
             assert!(
                 io.trace
                     .contains(&DpWrite::Register(base + 8, ((i + 1) << 8) | 8))
             );
             assert!(
                 io.trace
-                    .contains(&DpWrite::Register(base + 0x24, 0x003e0400))
+                    .contains(&DpWrite::Register(base + 0x24, 0x003e_0400))
             );
             assert!(
                 io.trace.windows(2).any(
@@ -1584,14 +1584,14 @@ fn datapath_preflights_every_region_and_boot_before_mmio() -> Result<(), String>
     let cmem = check(dp_hw::Cmem::new(
         PIPE.boot,
         DeviceMemory {
-            start: 0x100000,
+            start: 0x0010_0000,
             size: 8192,
         },
     ))?;
     let stale = check(dp_hw::Cmem::new(
         STALE.boot,
         DeviceMemory {
-            start: 0x100000,
+            start: 0x0010_0000,
             size: 8192,
         },
     ))?;
@@ -1606,7 +1606,7 @@ fn datapath_preflights_every_region_and_boot_before_mmio() -> Result<(), String>
         Some(Error::Hardware(srng_hw::Error::Overlap))
     );
     invalid = memory;
-    invalid.read_pointers = check(DmaRegion::new(0x10040000, 16))?;
+    invalid.read_pointers = check(DmaRegion::new(0x1004_0000, 16))?;
     assert_eq!(
         dp_hw::Plan::new(plan, cmem, invalid).err(),
         Some(Error::Hardware(srng_hw::Error::Extent))
@@ -1620,7 +1620,7 @@ fn datapath_preflights_every_region_and_boot_before_mmio() -> Result<(), String>
     for (start, size) in [
         (0, 8192),
         (1, 8192),
-        (0x100000, 8191),
+        (0x0010_0000, 8191),
         (0x1_0000_0000, 8192),
         (0xffff_fffc, 8192),
     ] {

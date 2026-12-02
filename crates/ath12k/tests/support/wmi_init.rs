@@ -112,14 +112,14 @@ pub fn dp_memory(chip: Chip) -> Result<wireless_ath12k::dp_hw::Memory, String> {
     };
     Ok(dp_hw::Memory {
         rings: [
-            check(DmaRegion::new(0x10000000, 65536))?,
-            check(DmaRegion::new(0x10010000, 65536))?,
-            check(DmaRegion::new(0x10020000, 65536))?,
-            check(DmaRegion::new(0x10030000, 65536))?,
+            check(DmaRegion::new(0x1000_0000, 65536))?,
+            check(DmaRegion::new(0x1001_0000, 65536))?,
+            check(DmaRegion::new(0x1002_0000, 65536))?,
+            check(DmaRegion::new(0x1003_0000, 65536))?,
         ],
-        read_pointers: check(DmaRegion::new(0x10040000, 1024))?,
+        read_pointers: check(DmaRegion::new(0x1004_0000, 1024))?,
         msi: [(chip == Chip::Qcn6432).then_some(Msi {
-            address: 0x20000000,
+            address: 0x2000_0000,
             data: 1,
         }); 4],
     })
@@ -130,7 +130,7 @@ pub fn hardware(plan: Plan) -> Result<wireless_ath12k::dp_hw::Initialized, Strin
     let cmem = check(dp_hw::Cmem::new(
         plan.boot(),
         DeviceMemory {
-            start: 0x100000,
+            start: 0x0010_0000,
             size: 8192,
         },
     ))?;
