@@ -36,12 +36,6 @@ use super::{
 /// callback. Fault notification may occur in hard IRQ context and must be
 /// nonblocking, including if publication still holds the transport lock.
 pub trait Protocol: Send + Sync + 'static {
-    /// Execute with the authoritative group registry serialized. Before
-    /// inventory installation the closure receives None. The closure must
-    /// run synchronously, with no allocation or sleeping; lock order is
-    /// group registry, device ingress, then CE pipe. No protocol callbacks
-    /// or group lock reacquisition while the closure is active.
-    fn with_peers<R>(&self, f: impl FnOnce(Option<&mut peer::Registry<'_>>) -> R) -> R;
     fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
     fn rejected(&self, boot: BootIdentity, reason: htc_ingress::Error);
     fn fault(&self, boot: BootIdentity, reason: Fault);
@@ -124,6 +118,7 @@ struct Shared<P: Protocol> {
     boot: BootIdentity,
     device: DeviceRef,
     protocol: P,
+    peers: super::peer_group::Group,
     closed: AtomicBool,
     #[pin]
     ingress: Lock<Ingress, IrqSave>,
@@ -144,12 +139,21 @@ impl<P: Protocol> Clone for Controller<P> {
 }
 
 impl<P: Protocol> Controller<P> {
-    pub fn new(boot: BootIdentity, device: DeviceRef, protocol: P) -> Result<Self> {
+    pub fn new(
+        boot: BootIdentity,
+        device: DeviceRef,
+        peers: &super::peer_group::Group,
+        protocol: P,
+    ) -> Result<Self> {
+        if !peers.contains(boot) {
+            return Err(EINVAL);
+        }
         let shared = Arc::pin_init(
             pin_init!(Shared {
                 boot,
                 device,
                 protocol,
+                peers: peers.clone(),
                 closed: AtomicBool::new(false),
                 ingress <- Lock::new(
                     Ingress::new(boot),
@@ -349,11 +353,29 @@ impl<P: Protocol> Controller<P> {
         Ok(ingress.transport_mut()?.lmac_published())
     }
 
-    /// Allocate an incarnation under the initialized radio's VDEV limit.
-    pub fn allocate_vdev(&self) -> core::result::Result<VifTarget, PrepareError> {
+    /// Snapshot this member's acknowledged peer resource budget. The group
+    /// owner installs storage only when every expected member has replied.
+    pub fn peer_member(&self) -> core::result::Result<peer::Member, PrepareError> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
-        Ok(ingress.transport_mut()?.allocate_vdev()?)
+        let ready = ingress
+            .transport_mut()?
+            .radio_ready()
+            .ok_or(transport::Error::RadioNotReady)?;
+        Ok(peer::Member::from_ready(&ready).map_err(transport::Error::Peer)?)
+    }
+
+    /// Allocate an incarnation under the initialized radio's VDEV limit.
+    pub fn allocate_vdev(&self) -> core::result::Result<VifTarget, PrepareError> {
+        self.shared.peers.with_peers(|peers| {
+            peers
+                .ok_or(transport::Error::PeerRegistryRequired)?
+                .device_for_boot(self.shared.boot)
+                .map_err(transport::Error::Peer)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            Ok(ingress.transport_mut()?.allocate_vdev()?)
+        })
     }
 
     pub fn vdev_state(&self, target: VifTarget) -> core::result::Result<vdev::State, PrepareError> {
@@ -368,7 +390,7 @@ impl<P: Protocol> Controller<P> {
         &self,
         target: VifTarget,
     ) -> core::result::Result<(), PrepareError> {
-        self.shared.protocol.with_peers(|peers| {
+        self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             Ok(ingress.transport_mut()?.release_vdev_drained(
@@ -384,7 +406,7 @@ impl<P: Protocol> Controller<P> {
         &self,
         command: vdev::Command<'_>,
     ) -> core::result::Result<Pending, PrepareError> {
-        let (pipe, frame) = self.shared.protocol.with_peers(|peers| {
+        let (pipe, frame) = self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let transport = ingress.transport_mut()?;
@@ -413,7 +435,7 @@ impl<P: Protocol> Controller<P> {
         &self,
         command: peer::Command<'_>,
     ) -> core::result::Result<Pending, PrepareError> {
-        let (pipe, frame) = self.shared.protocol.with_peers(|peers| {
+        let (pipe, frame) = self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let transport = ingress.transport_mut()?;
@@ -507,7 +529,7 @@ impl<P: Protocol> Controller<P> {
             Err(reason) => {
                 let retirement = self
                     .shared
-                    .protocol
+                    .peers
                     .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers))
                     .err();
                 Err(PrepareError::Mapping { reason, retirement })
@@ -529,7 +551,7 @@ impl<P: Protocol> Controller<P> {
         if pending.send.is_none() {
             return Err(PublishError::AlreadyPublished);
         }
-        self.shared.protocol.with_peers(|peers| {
+        self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
             self.admission().map_err(PublishError::Ingress)?;
             let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
@@ -557,7 +579,7 @@ impl<P: Protocol> Controller<P> {
         } = pending.send.take().ok_or(PublishError::AlreadyPublished)?;
         let cancelled = self
             .shared
-            .protocol
+            .peers
             .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers));
         match cancelled {
             Ok(()) => {
@@ -605,7 +627,7 @@ impl<P: Protocol> Controller<P> {
         &self,
         ticket: peer::Ticket,
     ) -> core::result::Result<(), htc_ingress::Error> {
-        self.shared.protocol.with_peers(|peers| {
+        self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             ingress.peer_timeout(
@@ -629,7 +651,7 @@ impl<P: Protocol> Controller<P> {
 
 impl<P: Protocol> service::Handler for Controller<P> {
     fn receive(&self, packet: CpuReceived<CpuPacket>) -> Option<u8> {
-        let received = self.shared.protocol.with_peers(|peers| {
+        let received = self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
             if self.admission().is_err() {
                 return Err(packet);

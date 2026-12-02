@@ -20,15 +20,24 @@ use crate::{
     vdev,
 };
 
+/// Rejection of a receive packet or boot transition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// The ingress owner is permanently closed.
     Closed,
+    /// Packet or session belongs to another physical boot.
     WrongBoot,
+    /// Packet arrived on a pipe not valid for its startup phase.
     WrongPipe,
+    /// More than one ready event was observed for the boot.
     DuplicateReady,
+    /// No active HTC transport has been established.
     NotStarted,
+    /// Firmware boot controller rejected activation.
     Boot(firmware_boot::Error),
+    /// Native HTC transport rejected the operation.
     Transport(transport::Error),
+    /// Copy-engine packet validation or dispatch failed.
     Completion(ce_owner::Error),
 }
 
@@ -41,44 +50,75 @@ pub struct Extent {
 }
 
 impl Extent {
+    /// Borrow this validated extent from the exact returned packet.
     #[must_use = "bound the protocol payload to the validated CE completion"]
     pub fn bytes(self, packet: &[u8]) -> Option<&[u8]> {
         packet.get(self.start..self.start.checked_add(self.len)?)
     }
 }
 
+/// Owned metadata for a non-service HTC control event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Control {
+    /// Firmware acknowledged suspension.
     SuspendAck,
+    /// Firmware declined suspension.
     SuspendNack,
+    /// Firmware reported wakeup.
     Wakeup,
-    Unknown { id: u16, body: Extent },
+    /// Unrecognized control message with a validated payload extent.
+    Unknown {
+        /// Firmware control message identifier.
+        id: u16,
+        /// Body extent excluding the control message header.
+        body: Extent,
+    },
 }
 
+/// Owned receive disposition, safe to dispatch after releasing the ingress lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
+    /// Early ready event retained pending firmware controller activation.
     ReadyRetained,
+    /// Credit report consumed without a service payload.
     Credits,
+    /// Firmware connected a requested service.
     Connected {
+        /// Assigned endpoint for the service.
         endpoint: Endpoint,
+        /// Newly connected service.
         service: Service,
     },
+    /// Non-service HTC control notification.
     Control(Control),
+    /// Validated service payload.
     Service {
+        /// Endpoint carrying the payload.
         endpoint: Endpoint,
+        /// Negotiated service associated with the endpoint.
         service: Service,
+        /// Payload extent within the returned packet owner.
         payload: Extent,
+        /// Transmit pipe to poll for completion progress.
         poll_tx_pipe: u8,
     },
+    /// Virtual device lifecycle notification.
     Vdev {
+        /// Exact virtual device operation receipt.
         receipt: vdev::Receipt,
+        /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Peer lifecycle notification.
     Peer {
+        /// Validated peer operation receipt.
         receipt: peer::Receipt,
+        /// Transmit pipe to poll when the notification used HTC.
         poll_tx_pipe: Option<u8>,
     },
+    /// Raw HTT payload extent within the returned packet.
     RawHtt(Extent),
+    /// Frame consumed without further protocol dispatch.
     Discard,
 }
 
@@ -138,12 +178,16 @@ impl Event {
     }
 }
 
+/// Receive outcome retaining ownership of the completed packet.
 #[derive(Debug)]
 pub struct Received<T> {
+    /// Original packet owner, returned even when validation fails.
     pub owner: T,
+    /// Owned receive disposition or rejection reason.
     pub result: Result<Event, Error>,
 }
 
+/// Single-device ingress authority from early ready through runtime closure.
 #[derive(Debug)]
 pub struct Ingress {
     boot: BootIdentity,
@@ -153,6 +197,7 @@ pub struct Ingress {
 }
 
 impl Ingress {
+    /// Bind an empty ingress owner to a physical device boot.
     #[must_use = "retain one ingress owner for the entire boot"]
     pub const fn new(boot: BootIdentity) -> Self {
         Self {
@@ -301,6 +346,7 @@ impl Ingress {
         self.transport.as_mut().ok_or(Error::NotStarted)
     }
 
+    /// Whether this ingress or its transport has permanently faulted.
     #[must_use = "do not admit protocol work after an epoch fault"]
     pub fn is_closed(&self) -> bool {
         self.closed

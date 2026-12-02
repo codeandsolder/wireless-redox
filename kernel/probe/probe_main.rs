@@ -45,6 +45,10 @@ mod refill;
 #[path = "../adapter/service.rs"]
 mod service;
 
+#[allow(dead_code, reason = "compile-only shared peer registry qualification")]
+#[path = "../adapter/peer_group.rs"]
+mod peer_group;
+
 #[allow(dead_code, reason = "compile-only HTC service qualification")]
 #[path = "../adapter/htc.rs"]
 mod htc;
