@@ -6,7 +6,10 @@
 //! serializes successful NAPI completion, ticket transfer and shutdown.
 //! All sleeping operations occur outside that critical section.
 
-use super::irq::{IrqSave, LinuxIo, flush};
+use super::{
+    irq::{IrqSave, LinuxIo, flush},
+    platform_irq,
+};
 use core::{ffi::c_void, num::NonZeroU32, ptr::NonNull};
 use kernel::{
     bindings,
@@ -44,7 +47,7 @@ unsafe extern "C" {
 /// not synchronously join this registration. Fault notification may run
 /// with the IRQ gate locked; it must only enqueue asynchronous recovery,
 /// never reenter this gate or take a sleeping lock.
-pub trait Service: Send + Sync + 'static {
+pub(crate) trait Service: Send + Sync + 'static {
     fn identity(&self) -> (BootIdentity, wireless_ath12k::ce_hw::Chip);
     // These two operations must not sleep or acquire the IRQ gate.
     fn close_admission(&self);
@@ -55,13 +58,13 @@ pub trait Service: Send + Sync + 'static {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Poll {
+pub(crate) struct Poll {
     pub packets: u32,
     pub disposition: Disposition,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Process {
+pub(crate) enum Process {
     Ready,
     Retry,
     Fault,
@@ -156,7 +159,7 @@ impl<S: Service> Shared<S> {
             pin_init!(Self {
                 boot,
                 state <- Lock::new(State {
-                    gate: Gate::new(boot, inventory),
+                    gate: Gate::new(*boot, inventory),
                     napi: [None; COUNT],
                     queued: core::array::from_fn(|_| None),
                     deferred: core::array::from_fn(|_| None),
@@ -408,7 +411,7 @@ impl<S: Service> Line<S> {
                 irq.get(),
                 Some(Self::handler),
                 None,
-                c_ulong::from(bindings::IRQF_NO_AUTOEN),
+                bindings::IRQF_NO_AUTOEN as c_ulong,
                 kernel::c_str!("wireless-redox-dp").as_char_ptr(),
                 Self::cookie(&shared),
             )
@@ -445,11 +448,12 @@ impl<S: Service> Drop for Line<S> {
     }
 }
 
-pub struct Irqs<S: Service> {
+pub(crate) struct Irqs<S: Service> {
     shared: Arc<Shared<S>>,
     lines: KVVec<Line<S>>,
     groups: [Option<Registration<S>>; COUNT],
     started: bool,
+    inventory: Inventory,
 }
 
 impl<S: Service> Irqs<S> {
@@ -458,9 +462,10 @@ impl<S: Service> Irqs<S> {
     /// separate from CE IRQs, for this boot. The GIC supports atomic masking.
     /// Registration and lifecycle calls run in process context. Service
     /// obeys its non-sleeping callback contract and does not use dummy GRO.
-    pub unsafe fn register(inventory: Inventory, service: S) -> Result<Self> {
+    pub(crate) unsafe fn register(interrupts: &platform_irq::Armed, service: S) -> Result<Self> {
+        let inventory = interrupts.routing().dp();
         let (boot, chip) = service.identity();
-        if chip != inventory.chip() {
+        if boot != interrupts.boot() || chip != inventory.chip() {
             return Err(EINVAL);
         }
         let shared = Shared::new(boot, inventory, service)?;
@@ -488,14 +493,19 @@ impl<S: Service> Irqs<S> {
             lines,
             groups,
             started: false,
+            inventory,
         })
+    }
+
+    pub(super) fn uses_interrupts(&self, interrupts: &platform_irq::Armed) -> bool {
+        self.shared.boot == interrupts.boot() && self.inventory == interrupts.routing().dp()
     }
 
     pub(super) fn service(&self) -> &S {
         &self.shared.service
     }
 
-    pub fn start(&mut self) -> Result {
+    pub(crate) fn start(&mut self) -> Result {
         if self.started || self.shared.state.lock().closed {
             return Err(EINVAL);
         }
@@ -512,7 +522,7 @@ impl<S: Service> Irqs<S> {
         Ok(())
     }
 
-    pub fn request(&self, group: u8) -> Result {
+    pub(crate) fn request(&self, group: u8) -> Result {
         let mut state = self.shared.state.lock();
         let batch = state
             .gate
@@ -525,14 +535,14 @@ impl<S: Service> Irqs<S> {
         Ok(())
     }
 
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         self.shared.service.close_admission();
         let mut state = self.shared.state.lock();
         state.closed = true;
         state.gate.close(&mut LinuxIo);
     }
 
-    pub fn join(&mut self) -> Result {
+    pub(crate) fn join(&mut self) -> Result {
         if !self.shared.state.lock().closed {
             return Err(EINVAL);
         }

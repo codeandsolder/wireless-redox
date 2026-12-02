@@ -638,7 +638,8 @@ impl<'a> Boot<'a> {
         Ok(())
     }
 
-    /// Confirm the QCN6432 platform MSI handler is installed and enabled.
+    /// Confirm the QCN6432 platform MSI domain and messages are allocated.
+    /// CE/DP registration and enablement remain subsequent HIF operations.
     ///
     /// # Errors
     /// Requires the current service and prior firmware-ready indication.

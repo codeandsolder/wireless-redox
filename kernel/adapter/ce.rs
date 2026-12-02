@@ -12,7 +12,6 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use kernel::{
-    bindings,
     device::{Bound, Device},
     dma::CoherentAllocation,
     io::{Io, IoRaw},
@@ -30,21 +29,21 @@ use wireless_ath12k::{
     wmi_init,
 };
 
-use super::mmio_region::MmioRegion;
+use super::{mmio_region::MmioRegion, platform_irq};
 
 unsafe extern "C" {
     fn wireless_redox_dma_wmb();
 }
 
 /// DMA storage which has not yet been advertised to hardware.
-pub struct Prepared {
+pub(crate) struct Prepared {
     boot: BootIdentity,
     region: DmaRegion,
     allocation: CoherentAllocation<u32>,
 }
 
 impl Prepared {
-    pub fn allocate(device: &Device<Bound>, boot: BootIdentity, bytes: u32) -> Result<Self> {
+    pub(crate) fn allocate(device: &Device<Bound>, boot: BootIdentity, bytes: u32) -> Result<Self> {
         if bytes == 0 || !bytes.is_multiple_of(4) {
             return Err(EINVAL);
         }
@@ -63,7 +62,7 @@ impl Prepared {
 
     /// Arm only after all resource allocation/preflight has succeeded.
     /// The allocation can no longer be implicitly freed on a setup error.
-    pub fn arm(self) -> Armed {
+    pub(crate) fn arm(self) -> Armed {
         Armed {
             boot: self.boot,
             region: self.region,
@@ -71,26 +70,26 @@ impl Prepared {
         }
     }
 
-    pub const fn region(&self) -> DmaRegion {
+    pub(crate) const fn region(&self) -> DmaRegion {
         self.region
     }
 }
 
 /// Storage which may already be visible to the device.
-pub struct Armed {
+pub(crate) struct Armed {
     boot: BootIdentity,
     region: DmaRegion,
     allocation: ManuallyDrop<CoherentAllocation<u32>>,
 }
 
 impl Armed {
-    pub const fn region(&self) -> DmaRegion {
+    pub(crate) const fn region(&self) -> DmaRegion {
         self.region
     }
 
     /// Call in the resource-release phase after draining all packet and
     /// command owners. A mismatched fence preserves the allocation.
-    pub fn release(self, proof: &GroupDrained<'_>) -> core::result::Result<(), Self> {
+    pub(crate) fn release(self, proof: &GroupDrained<'_>) -> core::result::Result<(), Self> {
         if !proof.quiesced().contains(self.boot) {
             return Err(self);
         }
@@ -148,7 +147,7 @@ impl<const N: usize> PreparedSet<N> {
 /// All profile-sized datapath coherent allocations and host link states.
 /// CE has already established the one shared RDP table. Before arming,
 /// dropping this inventory releases every allocation normally.
-pub struct PreparedDatapath {
+pub(crate) struct PreparedDatapath {
     init: wmi_init::Plan,
     umac: PreparedSet<{ dp_hw::RING_COUNT }>,
     lmac: PreparedSet<{ dp_lmac::RING_COUNT }>,
@@ -160,7 +159,7 @@ pub struct PreparedDatapath {
 }
 
 impl PreparedDatapath {
-    pub fn allocate(
+    pub(crate) fn allocate(
         device: &Device<Bound>,
         init: wmi_init::Plan,
         read: &ReadPointers,
@@ -183,22 +182,18 @@ impl PreparedDatapath {
         for (slot, count) in link_slots.iter_mut().zip(layout.link_counts) {
             *slot = Some(LinkSlots::allocate(count)?);
         }
-        let allocations = umac
-            .regions()
-            .chain(lmac.regions())
-            .chain(core::iter::once(write.region()))
-            .chain(idle.regions())
-            .chain(lookup.regions());
+        let allocations = || {
+            use core::iter::{chain, once};
+            chain(
+                chain(chain(umac.regions(), lmac.regions()), once(write.region())),
+                chain(idle.regions(), lookup.regions()),
+            )
+        };
         // Check the entire inventory, not merely each ring family's subset.
         // Restart the small iterator rather than allocating another table.
-        for (index, region) in allocations.enumerate() {
+        for (index, region) in allocations().enumerate() {
             if region.overlaps(read.table.storage.region)
-                || umac
-                    .regions()
-                    .chain(lmac.regions())
-                    .chain(core::iter::once(write.region()))
-                    .chain(idle.regions())
-                    .chain(lookup.regions())
+                || allocations()
                     .take(index)
                     .any(|other| other.overlaps(region))
             {
@@ -233,7 +228,7 @@ impl PreparedDatapath {
     /// The platform retains the returned inventory through partial setup
     /// failures. Moving individual slots into workers transfers ownership,
     /// never allocates a replacement coherent descriptor region.
-    pub fn arm(self) -> DatapathStorage {
+    pub(crate) fn arm(self) -> DatapathStorage {
         DatapathStorage {
             init: self.init,
             umac: self.umac.arm(),
@@ -263,7 +258,7 @@ enum DatapathPhase {
     Retired,
 }
 
-pub struct DatapathStorage {
+pub(crate) struct DatapathStorage {
     init: wmi_init::Plan,
     umac: [Option<Armed>; dp_hw::RING_COUNT],
     lmac: [Option<Armed>; dp_lmac::RING_COUNT],
@@ -274,7 +269,7 @@ pub struct DatapathStorage {
 }
 
 #[derive(Debug)]
-pub enum DatapathFailure {
+pub(crate) enum DatapathFailure {
     Resource(Error),
     Umac(DatapathInitFailure),
     Lmac(LmacInitFailure),
@@ -284,7 +279,7 @@ pub enum DatapathFailure {
 
 /// The idle owner is now independent of the setup stack. The UMAC and
 /// LMAC witnesses transfer into their respective binding inventories.
-pub struct DatapathHardware {
+pub(crate) struct DatapathHardware {
     pub umac: Option<dp_hw::Initialized>,
     pub lmac: Option<dp_lmac::Initialized>,
     pub idle: IdleBanks,
@@ -294,18 +289,20 @@ pub struct DatapathHardware {
 impl DatapathStorage {
     /// Initialize once, retaining every armed slot on failure. The platform
     /// serializes this whole operation with firmware and device recovery.
-    pub fn initialize(
+    pub(crate) fn initialize(
         &mut self,
         cmem: dp_hw::Cmem,
         device: u8,
         mapping: &Mapping,
         read: &ReadPointers,
-        msi: Option<&dp_hw::MsiVectors>,
+        interrupts: &platform_irq::Armed,
     ) -> core::result::Result<DatapathHardware, DatapathFailure> {
         if self.phase != DatapathPhase::Prepared {
             return Err(DatapathFailure::Resource(EBUSY));
         }
         if usize::from(device) >= wireless_ath12k::platform_lifecycle::MAX_DEVICES
+            || interrupts.boot() != self.init.boot()
+            || interrupts.chip() != self.init.chip()
             || cmem.boot() != self.init.boot()
             || mapping.boot != self.init.boot()
             || read.table.storage.boot != self.init.boot()
@@ -318,8 +315,15 @@ impl DatapathStorage {
             .as_ref()
             .ok_or(DatapathFailure::Resource(EINVAL))?;
         self.phase = DatapathPhase::Attempted;
-        let umac = initialize_datapath(self.init, cmem, mapping, read, &self.umac, msi)
-            .map_err(DatapathFailure::Umac)?;
+        let umac = initialize_datapath(
+            self.init,
+            cmem,
+            mapping,
+            read,
+            &self.umac,
+            interrupts.routing().dp_messages(),
+        )
+        .map_err(DatapathFailure::Umac)?;
         let lmac = initialize_lmac(&umac, mapping, read, write, &self.lmac)
             .map_err(DatapathFailure::Lmac)?;
         self.lookup
@@ -341,7 +345,7 @@ impl DatapathStorage {
         })
     }
 
-    pub fn umac_slot(&mut self, role: dp_hw::Role) -> Result<&mut Option<Armed>> {
+    pub(crate) fn umac_slot(&mut self, role: dp_hw::Role) -> Result<&mut Option<Armed>> {
         if self.phase != DatapathPhase::Initialized {
             return Err(EINVAL);
         }
@@ -352,7 +356,7 @@ impl DatapathStorage {
         self.umac.get_mut(index).ok_or(EINVAL)
     }
 
-    pub fn lmac_slot(&mut self, kind: dp_lmac::Kind) -> Result<&mut Option<Armed>> {
+    pub(crate) fn lmac_slot(&mut self, kind: dp_lmac::Kind) -> Result<&mut Option<Armed>> {
         if self.phase != DatapathPhase::Initialized {
             return Err(EINVAL);
         }
@@ -364,7 +368,7 @@ impl DatapathStorage {
         Ok(&mut self.lmac[index])
     }
 
-    pub fn write_pointers(&mut self) -> Result<&mut Option<Armed>> {
+    pub(crate) fn write_pointers(&mut self) -> Result<&mut Option<Armed>> {
         if self.phase != DatapathPhase::Initialized {
             return Err(EINVAL);
         }
@@ -373,15 +377,14 @@ impl DatapathStorage {
 
     /// Release only leftover, unbound allocations in the group resource
     /// release phase. Successful worker bindings own their own storage.
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if !proof.quiesced().contains(self.init.boot())
-            || self
-                .umac
-                .iter()
-                .chain(&self.lmac)
-                .chain(core::iter::once(&self.write))
-                .flatten()
-                .any(|allocation| !proof.quiesced().contains(allocation.boot))
+            || core::iter::chain(
+                core::iter::chain(self.umac.iter(), &self.lmac),
+                core::iter::once(&self.write),
+            )
+            .flatten()
+            .any(|allocation| !proof.quiesced().contains(allocation.boot))
         {
             return Err(EINVAL);
         }
@@ -400,7 +403,7 @@ impl DatapathStorage {
 }
 
 /// CPU-only identity metadata does not require physically contiguous pages.
-pub struct LookupEntries(KVVec<Option<reo_lookup::Entry>>);
+pub(crate) struct LookupEntries(KVVec<Option<reo_lookup::Entry>>);
 
 impl LookupEntries {
     fn allocate() -> Result<Self> {
@@ -426,7 +429,7 @@ impl AsMut<[Option<reo_lookup::Entry>]> for LookupEntries {
 
 /// The two coherent REO lookup tables and their boot-bound queue identities.
 /// The platform serializes these operations with peer/queue admission.
-pub struct LookupStorage {
+pub(crate) struct LookupStorage {
     boot: BootIdentity,
     allocations: [Option<Armed>; reo_lookup::TABLES],
     entries: Option<LookupEntries>,
@@ -461,13 +464,13 @@ impl LookupStorage {
             .initialize(&mut io)
     }
 
-    pub fn owner(&self) -> Option<&reo_lookup::Owner<LookupEntries>> {
+    pub(crate) fn owner(&self) -> Option<&reo_lookup::Owner<LookupEntries>> {
         self.owner.as_ref()
     }
 
     /// The caller retains the queue owner before publication. An I/O error
     /// closes this lookup and requires lifecycle recovery, not queue free.
-    pub fn install<T>(
+    pub(crate) fn install<T>(
         &mut self,
         queue: &reo::Queue<T>,
         mapping: &Mapping,
@@ -488,7 +491,7 @@ impl LookupStorage {
 
     /// Prevent new queue users before detaching its exact lookup reference.
     /// A failed update leaves the queue in its previous retirement state.
-    pub fn detach<T>(
+    pub(crate) fn detach<T>(
         &mut self,
         queue: &mut reo::Queue<T>,
         now_ms: u64,
@@ -511,7 +514,7 @@ impl LookupStorage {
         })
     }
 
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if !proof.quiesced().contains(self.boot) {
             return Err(EINVAL);
         }
@@ -536,13 +539,13 @@ enum Registers {
 
 /// Owned register mapping for one boot. Fixed hybrid windows remain
 /// unchanged until all users have been stopped and joined.
-pub struct Mapping {
+pub(crate) struct Mapping {
     boot: BootIdentity,
     registers: Registers,
 }
 
 impl Mapping {
-    pub fn direct(
+    pub(crate) fn direct(
         boot: BootIdentity,
         device: Arc<MmioRegion>,
         ce: Arc<MmioRegion>,
@@ -563,7 +566,7 @@ impl Mapping {
 
     /// The platform has already configured the static BAR windows and
     /// holds the selector/reset serialization for the duration of setup.
-    pub fn hybrid(boot: BootIdentity, bar: Arc<MmioRegion>) -> Result<Self> {
+    pub(crate) fn hybrid(boot: BootIdentity, bar: Arc<MmioRegion>) -> Result<Self> {
         let bytes = u32::try_from(bar.io().maxsize()).map_err(|_| EOVERFLOW)?;
         let selector = bar.io().try_read32(mmio::SELECTOR as usize)?;
         let windows = FixedWindows::verify(bytes, selector).map_err(|_| EIO)?;
@@ -732,7 +735,7 @@ impl srng_hw::Io for Initializer<'_> {
 }
 
 #[derive(Debug)]
-pub enum InitFailure {
+pub(crate) enum InitFailure {
     Resource(Error),
     Setup(ce_hw::InitError<Error>),
 }
@@ -740,13 +743,18 @@ pub enum InitFailure {
 /// Validate real backing storage and run the complete CE setup.
 /// The returned device borrows only the output witnesses; all allocations
 /// stay with the platform, on success and on partial hardware failure.
-pub fn initialize<'out>(
+pub(crate) fn initialize<'out>(
     setup: &DeviceSetup,
+    interrupts: &platform_irq::Armed,
     mapping: &Mapping,
     allocations: &mut [Armed],
     output: &'out mut [Option<Initialized>; PIPE_COUNT],
 ) -> core::result::Result<ce_hw::Device<'out>, InitFailure> {
-    if mapping.boot != setup.boot {
+    if mapping.boot != setup.boot
+        || interrupts.boot() != setup.boot
+        || interrupts.chip() != setup.chip
+        || interrupts.routing().ce_messages() != &setup.msi
+    {
         return Err(InitFailure::Resource(EINVAL));
     }
     for (index, allocation) in allocations.iter().enumerate() {
@@ -758,12 +766,14 @@ pub fn initialize<'out>(
             return Err(InitFailure::Resource(EINVAL));
         }
     }
-    let regions =
-        core::iter::once(setup.read_pointers).chain(setup.memory.iter().flat_map(|memory| {
+    let regions = core::iter::chain(
+        core::iter::once(setup.read_pointers),
+        setup.memory.iter().flat_map(|memory| {
             [memory.source, memory.destination, memory.status]
                 .into_iter()
                 .flatten()
-        }));
+        }),
+    );
     for region in regions {
         if !allocations
             .iter()
@@ -781,7 +791,7 @@ pub fn initialize<'out>(
 }
 
 #[derive(Debug)]
-pub enum DatapathInitFailure {
+pub(crate) enum DatapathInitFailure {
     Resource(Error),
     Setup(dp_hw::Error),
     Io(Error),
@@ -792,7 +802,7 @@ pub enum DatapathInitFailure {
 /// On partial initialization all armed ring storage remains with the
 /// platform, and the per-boot claim is never reused. The caller serializes
 /// this operation with the boot lifecycle and device reset.
-pub fn initialize_datapath(
+fn initialize_datapath(
     init: wmi_init::Plan,
     cmem: dp_hw::Cmem,
     mapping: &Mapping,
@@ -830,14 +840,14 @@ pub fn initialize_datapath(
 }
 
 #[derive(Debug)]
-pub enum IdleInitFailure {
+pub(crate) enum IdleInitFailure {
     Resource(Error),
     Setup(dp_idle::Error),
     Io(dp_idle::InitError<Error>),
 }
 
 /// Owned, allocated link-state storage; independent of the setup stack.
-pub struct LinkSlots(KVec<rx_link::State>);
+pub(crate) struct LinkSlots(KVec<rx_link::State>);
 
 impl LinkSlots {
     fn allocate(count: u16) -> Result<Self> {
@@ -863,14 +873,14 @@ impl AsMut<[rx_link::State]> for LinkSlots {
 
 /// Failed initialization retains both armed DMA and the complete native
 /// attempted ownership state. This inventory is not reusable in the boot.
-pub struct IdleStorage {
+pub(crate) struct IdleStorage {
     allocations: [Option<Armed>; dp_resources::IDLE_ALLOCATIONS],
     slots: [Option<LinkSlots>; dp_idle::MAX_BANKS],
     prepared: Option<dp_idle::Prepared<LinkSlots>>,
 }
 
 impl IdleStorage {
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if let Some(prepared) = &mut self.prepared {
             prepared.retire(proof.quiesced()).map_err(|_| EINVAL)?;
         }
@@ -880,7 +890,7 @@ impl IdleStorage {
 
 /// Publish the hardware idle list and transfer its actual allocations and
 /// state into a worker-owned object. Failure leaves input armed and intact.
-pub fn initialize_idle(
+pub(crate) fn initialize_idle(
     hardware: &dp_hw::Initialized,
     device: u8,
     mapping: &Mapping,
@@ -933,24 +943,24 @@ pub fn initialize_idle(
 }
 
 /// Real link bank owner, movable into a long-lived worker.
-pub struct IdleBanks {
+pub(crate) struct IdleBanks {
     initialized: dp_idle::Initialized<LinkSlots>,
     allocations: [Option<Armed>; dp_resources::IDLE_ALLOCATIONS],
 }
 
 impl IdleBanks {
-    pub const fn initialized(&self) -> &dp_idle::Initialized<LinkSlots> {
+    pub(crate) const fn initialized(&self) -> &dp_idle::Initialized<LinkSlots> {
         &self.initialized
     }
 
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         self.retire(proof.quiesced())?;
         release_slots(&mut self.allocations, proof)
     }
 
     /// Read the next exception descriptor from its checked coherent bank.
     /// The caller has already selected the origin radio from the group.
-    pub fn advance(
+    pub(crate) fn advance(
         &mut self,
         chain: &mut rx_link::Chain<impl rx_link::ChainStorage>,
     ) -> core::result::Result<bool, rx_link::StepError<rx_link::MemoryError<Error>>> {
@@ -965,7 +975,7 @@ impl IdleBanks {
 
     /// Retain the same link, packet and entrance ring on either coherent
     /// write failure. The native transaction alone publishes the head.
-    pub fn reinject<T, Q, K, S: wireless_ath12k::cookie_pool::Storage<rx_owner::Buffer<T>>>(
+    pub(crate) fn reinject<T, Q, K, S: wireless_ath12k::cookie_pool::Storage<rx_owner::Buffer<T>>>(
         &mut self,
         packets: &mut rx_owner::Pool<T, S>,
         queue: &wireless_ath12k::reo::Queue<Q>,
@@ -1004,13 +1014,13 @@ impl IdleBanks {
 
     /// Invalidate the native bank inventory after the group DMA fence.
     /// Armed allocations remain with the platform until resource release.
-    pub fn retire(&mut self, proof: &Quiesced) -> Result {
+    pub(crate) fn retire(&mut self, proof: &Quiesced) -> Result {
         self.initialized.retire(proof).map_err(|_| EINVAL)
     }
 
     /// Bind one bank to its original coherent allocation, alongside its
     /// exclusive ownership state. Neither can be rebound independently.
-    pub fn bank(
+    pub(crate) fn bank(
         &mut self,
         bank: u8,
     ) -> Result<(
@@ -1035,20 +1045,20 @@ impl IdleBanks {
 }
 
 #[derive(Debug)]
-pub enum ReinjectFailure {
+pub(crate) enum ReinjectFailure {
     Resource(Error),
     Owner(rx_owner::Error),
 }
 
 #[derive(Debug)]
-pub enum ReinjectWrite {
+pub(crate) enum ReinjectWrite {
     Link(rx_link::MemoryError<Error>),
     Ring(wireless_ath12k::ring_io::Error<Error>),
 }
 
 /// Checked word operations over a borrowed armed link bank. Only
 /// BankMemory exposes the validated claim-based access path.
-pub struct BankWords<'a>(&'a mut Armed);
+pub(crate) struct BankWords<'a>(&'a mut Armed);
 
 impl wireless_ath12k::ring_io::Words for BankWords<'_> {
     type Error = Error;
@@ -1077,7 +1087,7 @@ impl wireless_ath12k::ring_io::Words for BankWords<'_> {
 }
 
 #[derive(Debug)]
-pub enum LmacInitFailure {
+pub(crate) enum LmacInitFailure {
     Resource(Error),
     Setup(dp_lmac::Error),
     Io(Error),
@@ -1086,7 +1096,7 @@ pub enum LmacInitFailure {
 /// Prepare actual DMAC/PMAC ring storage and shared coherent pointer
 /// slots. LMAC has no MMIO doorbell initialization; firmware receives
 /// the addresses through the later HTT transaction.
-pub fn initialize_lmac(
+pub(crate) fn initialize_lmac(
     hardware: &dp_hw::Initialized,
     mapping: &Mapping,
     pointers: &ReadPointers,
@@ -1196,7 +1206,7 @@ impl dp_idle::Io for DatapathInitializer<'_> {
 
 /// Exclusive coherent descriptor access, owning the original allocation.
 /// It can move into a worker without borrowing the platform's storage.
-pub struct DescriptorWords {
+pub(crate) struct DescriptorWords {
     storage: Armed,
     base: usize,
     words: u32,
@@ -1234,7 +1244,7 @@ impl DescriptorWords {
     }
 
     /// Return the original allocation after the enclosing ring is retired.
-    pub fn into_storage(self) -> Armed {
+    pub(crate) fn into_storage(self) -> Armed {
         self.storage
     }
 
@@ -1350,7 +1360,7 @@ impl Drop for SharedPointerStorage {
 
 /// Hardware-updated pointer table. CPU writes are restricted to initial
 /// setup of disjoint slots, before the corresponding workers are bound.
-pub struct ReadPointers {
+pub(crate) struct ReadPointers {
     table: SharedPointerStorage,
     umac_claimed: AtomicBool,
     idle_claimed: AtomicBool,
@@ -1360,7 +1370,7 @@ pub struct ReadPointers {
 }
 
 impl ReadPointers {
-    pub fn share(input: &mut Option<Armed>, boot: BootIdentity) -> Result<Arc<Self>> {
+    pub(crate) fn share(input: &mut Option<Armed>, boot: BootIdentity) -> Result<Arc<Self>> {
         if input.as_ref().ok_or(EINVAL)?.boot != boot {
             return Err(EINVAL);
         }
@@ -1379,7 +1389,7 @@ impl ReadPointers {
     }
 
     /// Authorize deferred release only in the group's resource-release phase.
-    pub fn retire(&self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn retire(&self, proof: &GroupDrained<'_>) -> Result {
         self.table.retire(proof)
     }
 
@@ -1389,7 +1399,7 @@ impl ReadPointers {
 }
 
 /// One initialized UMAC pointer pair. Direction is fixed in the type.
-pub struct Pointer<const DESTINATION: bool> {
+pub(crate) struct Pointer<const DESTINATION: bool> {
     remote: NonNull<u32>,
     _table: Arc<ReadPointers>,
     doorbell: Doorbell,
@@ -1457,12 +1467,12 @@ impl wireless_ath12k::srng::DestinationIo for Pointer<true> {
     }
 }
 
-pub type Source = wireless_ath12k::ring_io::Source<DescriptorWords, Pointer<false>>;
-pub type Destination = wireless_ath12k::ring_io::Destination<DescriptorWords, Pointer<true>>;
+pub(crate) type Source = wireless_ath12k::ring_io::Source<DescriptorWords, Pointer<false>>;
+pub(crate) type Destination = wireless_ath12k::ring_io::Destination<DescriptorWords, Pointer<true>>;
 
 /// Bind the initialized source to its exact descriptor and pointer storage.
 /// All resources remain with the input on validation failure.
-pub fn ce_source(
+pub(crate) fn ce_source(
     boot: BootIdentity,
     parameters: &srng_hw::Parameters,
     ring: &mut Option<Armed>,
@@ -1484,7 +1494,7 @@ pub fn ce_source(
 }
 
 /// Bind the initialized destination to its exact descriptor and pointer storage.
-pub fn ce_destination(
+pub(crate) fn ce_destination(
     boot: BootIdentity,
     parameters: &srng_hw::Parameters,
     ring: &mut Option<Armed>,
@@ -1528,14 +1538,14 @@ fn parts<const DESTINATION: bool>(
 /// Consume the one UMAC initialization witness and bind each actual DMA
 /// ring to its sole cursor. Doorbells and RDP storage survive the inventory
 /// through worker-owned mapping references.
-pub struct UmacBindings<'a> {
+pub(crate) struct UmacBindings<'a> {
     workers: dp_hw::Workers,
     read: Arc<ReadPointers>,
     mapping: &'a Mapping,
 }
 
 impl<'a> UmacBindings<'a> {
-    pub fn new(
+    pub(crate) fn new(
         initialized: &mut Option<dp_hw::Initialized>,
         read: &Arc<ReadPointers>,
         mapping: &'a Mapping,
@@ -1560,15 +1570,15 @@ impl<'a> UmacBindings<'a> {
         })
     }
 
-    pub const fn initialized(&self) -> &dp_hw::Initialized {
+    pub(crate) const fn initialized(&self) -> &dp_hw::Initialized {
         self.workers.initialized()
     }
 
-    pub fn complete(&self) -> bool {
+    pub(crate) fn complete(&self) -> bool {
         self.workers.complete()
     }
 
-    pub fn source(&mut self, role: dp_hw::Role, ring: &mut Option<Armed>) -> Result<Source> {
+    pub(crate) fn source(&mut self, role: dp_hw::Role, ring: &mut Option<Armed>) -> Result<Source> {
         let (geometry, memory, pointer) = self.parts(role, ring)?;
         let mut input = Some((memory, pointer));
         match Source::new(geometry, &mut input) {
@@ -1580,7 +1590,7 @@ impl<'a> UmacBindings<'a> {
         }
     }
 
-    pub fn destination(
+    pub(crate) fn destination(
         &mut self,
         role: dp_hw::Role,
         ring: &mut Option<Armed>,
@@ -1623,7 +1633,7 @@ impl<'a> UmacBindings<'a> {
 
 /// One firmware-managed coherent head/tail pointer pair, with both tables
 /// retained for the entire worker lifetime.
-pub struct LmacPointer<const DESTINATION: bool> {
+pub(crate) struct LmacPointer<const DESTINATION: bool> {
     remote: NonNull<u32>,
     host: NonNull<u32>,
     _read: Arc<ReadPointers>,
@@ -1665,21 +1675,21 @@ impl wireless_ath12k::srng::DestinationIo for LmacPointer<true> {
     }
 }
 
-pub type LmacSource = wireless_ath12k::ring_io::Source<DescriptorWords, LmacPointer<false>>;
-pub type LmacDestination =
+pub(crate) type LmacSource = wireless_ath12k::ring_io::Source<DescriptorWords, LmacPointer<false>>;
+pub(crate) type LmacDestination =
     wireless_ath12k::ring_io::Destination<DescriptorWords, LmacPointer<true>>;
 
 /// Sole inventory of LMAC workers for an initialized device. A worker
 /// binding consumes its original descriptor owner and may never be repeated
 /// in this epoch. WRP release is deferred until the last worker leaves.
-pub struct LmacBindings {
+pub(crate) struct LmacBindings {
     workers: dp_lmac::Workers,
     read: Arc<ReadPointers>,
     write: Arc<SharedPointerStorage>,
 }
 
 impl LmacBindings {
-    pub fn new(
+    pub(crate) fn new(
         initialized: &mut Option<dp_lmac::Initialized>,
         read: &Arc<ReadPointers>,
         write: &mut Option<Armed>,
@@ -1711,19 +1721,23 @@ impl LmacBindings {
         })
     }
 
-    pub const fn initialized(&self) -> &dp_lmac::Initialized {
+    pub(crate) const fn initialized(&self) -> &dp_lmac::Initialized {
         self.workers.initialized()
     }
 
-    pub fn complete(&self) -> bool {
+    pub(crate) fn complete(&self) -> bool {
         self.workers.complete()
     }
 
-    pub fn retire(&self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn retire(&self, proof: &GroupDrained<'_>) -> Result {
         self.write.retire(proof)
     }
 
-    pub fn source(&mut self, kind: dp_lmac::Kind, ring: &mut Option<Armed>) -> Result<LmacSource> {
+    pub(crate) fn source(
+        &mut self,
+        kind: dp_lmac::Kind,
+        ring: &mut Option<Armed>,
+    ) -> Result<LmacSource> {
         let (geometry, memory, pointer) = self.parts(kind, ring)?;
         let mut input = Some((memory, pointer));
         match LmacSource::new(geometry, &mut input) {
@@ -1735,7 +1749,7 @@ impl LmacBindings {
         }
     }
 
-    pub fn destination(&mut self, ring: &mut Option<Armed>) -> Result<LmacDestination> {
+    pub(crate) fn destination(&mut self, ring: &mut Option<Armed>) -> Result<LmacDestination> {
         let (geometry, memory, pointer) = self.parts(dp_lmac::Kind::MonitorDestination, ring)?;
         let mut input = Some((memory, pointer));
         match LmacDestination::new(geometry, &mut input) {
@@ -1789,10 +1803,10 @@ impl LmacBindings {
 
 /// Kernel-owned, fixed-size CE packet owner slots. Unlike a borrowed
 /// slice, this allocation can move with the ring into a worker.
-pub struct Slots<T>(KVec<wireless_ath12k::ce_owner::OwnerSlot<T>>);
+pub(crate) struct Slots<T>(KVec<wireless_ath12k::ce_owner::OwnerSlot<T>>);
 
 impl<T> Slots<T> {
-    pub fn allocate(entries: u32) -> Result<Self> {
+    pub(crate) fn allocate(entries: u32) -> Result<Self> {
         let count = usize::try_from(entries).map_err(|_| EOVERFLOW)?;
         let mut slots = KVec::with_capacity(count, GFP_KERNEL)?;
         for _ in 0..count {
@@ -1816,9 +1830,9 @@ impl<T> AsMut<[wireless_ath12k::ce_owner::OwnerSlot<T>]> for Slots<T> {
 
 /// Concrete pipe owners for the kernel CE workers. Their resource types
 /// own mappings and slots rather than borrow a platform stack frame.
-pub type Tx =
+pub(crate) type Tx =
     wireless_ath12k::ce_owner::Tx<super::streaming::Tx, Source, Slots<super::streaming::Tx>>;
-pub type Rx = wireless_ath12k::ce_owner::Rx<
+pub(crate) type Rx = wireless_ath12k::ce_owner::Rx<
     super::streaming::Rx,
     Source,
     Destination,

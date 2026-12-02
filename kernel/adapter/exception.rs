@@ -21,7 +21,7 @@ use wireless_ath12k::{
     rx_exception::{self, Returns},
     rx_fragment,
     rx_link::{self, Chain, Disposition, Held, ReturnRequest, ReturnStop},
-    rx_owner::{self, Reaped},
+    rx_owner::Reaped,
     rx_poll::Budget,
     rx_route::Origin,
     srng,
@@ -31,13 +31,13 @@ use wireless_ath12k::{
 const INITIAL_LINKS: usize = 32;
 const RETURN_BATCH: usize = 32;
 
-pub struct LinkReturnRing {
+pub(crate) struct LinkReturnRing {
     boot: BootIdentity,
     ring: Option<srng::Source<ce::Source>>,
 }
 
 impl LinkReturnRing {
-    pub fn bind(
+    pub(crate) fn bind(
         bindings: &mut ce::UmacBindings<'_>,
         allocation: &mut Option<ce::Armed>,
     ) -> Result<Self> {
@@ -66,11 +66,11 @@ impl LinkReturnRing {
             .map_err(|_| EIO)
     }
 
-    pub const fn boot(&self) -> BootIdentity {
+    pub(crate) const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if !proof.quiesced().contains(self.boot) {
             return Err(EINVAL);
         }
@@ -86,7 +86,7 @@ impl LinkReturnRing {
 /// its exact coherent link together. It must retain the link in the
 /// collector/reinjection transaction, or return it for idle publication.
 /// Any additional expired collector returns remain owned by that subsystem.
-pub trait Sink {
+pub(crate) trait Sink {
     fn fragment(&mut self, input: rx_fragment::Input<RxPacket>) -> Option<ReturnRequest>;
     fn invalid(&mut self);
 }
@@ -94,7 +94,7 @@ pub trait Sink {
 /// Access to the original per-device owners. Ordinary cookie claims do
 /// not borrow the refill allocator. Coherent bank and return-ring service
 /// must be exclusive to that origin, not to the entire MLO group.
-pub trait Io: Sink {
+pub(crate) trait Io: Sink {
     fn claims(&self, origin: Origin) -> Result<&packets::RxClaims>;
 
     fn with_idle<R>(
@@ -111,7 +111,7 @@ pub trait Io: Sink {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Growth {
+pub(crate) enum Growth {
     Links(usize),
     Packets(usize),
 }
@@ -126,7 +126,7 @@ enum Phase {
     Faulted,
 }
 
-pub struct Handler {
+pub(crate) struct Handler {
     chain: Option<Traversal>,
     spare: Option<Slots<Held>>,
     returns: Returns<Slots<ReturnRequest>>,
@@ -145,7 +145,7 @@ fn cookie_storage(count: usize) -> Result<KVVec<u32>> {
 }
 
 impl Handler {
-    pub fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let packets = INITIAL_LINKS * rx_link::ENTRIES;
         Ok(Self {
             chain: None,
@@ -158,12 +158,12 @@ impl Handler {
         })
     }
 
-    pub const fn growth(&self) -> Option<Growth> {
+    pub(crate) const fn growth(&self) -> Option<Growth> {
         self.growth
     }
 
     /// Called only from process context, serialized with polling.
-    pub fn grow(&mut self) -> Result {
+    pub(crate) fn grow(&mut self) -> Result {
         match self.growth {
             Some(Growth::Links(count)) => {
                 let mut replacement = Some(Slots(vacant(count)?));
@@ -188,13 +188,13 @@ impl Handler {
         Ok(())
     }
 
-    pub fn pending(&self) -> bool {
+    pub(crate) fn pending(&self) -> bool {
         self.chain.is_some() || self.returns.pending()
     }
 
     /// The caller has established the complete group fence. Native idle
     /// bank and RX pool retirement invalidates every surviving identity.
-    pub fn retire(&mut self) {
+    pub(crate) fn retire(&mut self) {
         self.chain = None;
         self.spare = None;
         self.packets.as_mut_slice().fill_with(|| None);
@@ -211,7 +211,7 @@ impl Handler {
 
     /// Return already-accounted links before another exception is accepted.
     /// Full return rings preserve the precise unpublished prefix.
-    pub fn flush(&mut self, access: &mut impl Io, work: &mut u32) -> Result<bool> {
+    pub(crate) fn flush(&mut self, access: &mut impl Io, work: &mut u32) -> Result<bool> {
         if self.phase == Phase::Faulted {
             return Err(EIO);
         }
@@ -251,7 +251,7 @@ impl Handler {
         }
     }
 
-    pub fn handle(
+    pub(crate) fn handle(
         &mut self,
         group: &Routing,
         input: &mut Option<Exception>,

@@ -12,7 +12,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use kernel::{
-    bindings::{device, sk_buff},
+    bindings::sk_buff,
     prelude::*,
     sync::{Arc, lock::Lock},
 };
@@ -43,18 +43,24 @@ unsafe extern "C" {
     ) -> c_int;
     fn wireless_redox_tx_fragment(packet: *const sk_buff, index: u32, bytes: *mut u32) -> c_int;
     fn wireless_redox_tx_map(
-        dev: *mut device,
+        dev: *mut c_void,
         packet: *mut sk_buff,
         piece: u32,
         bytes: u32,
         address: *mut u64,
     ) -> c_int;
-    fn wireless_redox_tx_unmap(dev: *mut device, address: u64, bytes: u32, fragment: bool);
+    fn wireless_redox_tx_unmap(dev: *mut c_void, address: u64, bytes: u32, fragment: bool);
+}
+
+// The target's Rust error module exposes ENOTSUPP (524), not the
+// userspace-visible EOPNOTSUPP (95). Preserve the real network errno.
+fn unsupported() -> Error {
+    Error::from_errno(-(kernel::bindings::EOPNOTSUPP as c_int))
 }
 
 /// One owned kernel skb reference. No operation exposes mutable packet
 /// storage while a prepared or published transmission owns its DMA maps.
-pub struct Skb(NonNull<sk_buff>);
+pub(crate) struct Skb(NonNull<sk_buff>);
 
 // SAFETY: the unique skb reference is transferred, not shared mutably;
 // the kernel permits freeing and consuming an skb on any CPU.
@@ -65,12 +71,12 @@ impl Skb {
     /// The caller transfers one live skb reference, exclusive metadata
     /// access, and immutable payload for the full lifetime of its DMA.
     /// No other producer may modify the packet or its fragment list.
-    pub unsafe fn from_raw(raw: *mut sk_buff) -> Result<Self> {
+    pub(crate) unsafe fn from_raw(raw: *mut sk_buff) -> Result<Self> {
         Ok(Self(NonNull::new(raw).ok_or(EINVAL)?))
     }
 
     /// Transfer the unmapped skb back to its upper-layer owner.
-    pub fn into_raw(self) -> *mut sk_buff {
+    pub(crate) fn into_raw(self) -> *mut sk_buff {
         let raw = self.0.as_ptr();
         core::mem::forget(self);
         raw
@@ -121,7 +127,7 @@ impl Shape {
         if lengths.len() != self.count {
             return Err(EINVAL);
         }
-        for (index, length) in (0u32..).zip(lengths) {
+        for (index, length) in (0u32..).zip(lengths.iter_mut()) {
             // SAFETY: immutable fragment table and checked index.
             kernel::error::to_result(unsafe {
                 wireless_redox_tx_fragment(packet.0.as_ptr(), index, length)
@@ -178,7 +184,7 @@ impl GsoMetadata {
             mss: metadata.mss,
             segments: metadata.segments,
         })
-        .map_err(|_| EOPNOTSUPP)
+        .map_err(|_| unsupported())
     }
 }
 
@@ -215,7 +221,7 @@ impl RawMap {
         // SAFETY: immutable payload and live original DMA device.
         kernel::error::to_result(unsafe {
             wireless_redox_tx_map(
-                device.raw(),
+                device.raw().cast(),
                 packet.0.as_ptr(),
                 piece,
                 bytes.get(),
@@ -236,7 +242,12 @@ impl RawMap {
     fn unmap(self, device: &streaming::DeviceRef) {
         // SAFETY: only called by the sole guard of a successful map.
         unsafe {
-            wireless_redox_tx_unmap(device.raw(), self.address, self.bytes.get(), self.fragment)
+            wireless_redox_tx_unmap(
+                device.raw().cast(),
+                self.address,
+                self.bytes.get(),
+                self.fragment,
+            )
         };
     }
 }
@@ -314,26 +325,26 @@ enum Dma {
 /// Upper-layer identity/accounting travels with the original skb, not
 /// the completion ring or current vdev selection.
 #[derive(Clone, Copy)]
-pub struct Charge<M> {
+pub(crate) struct Charge<M> {
     pub context: M,
     pub bytes: NonZeroU32,
 }
 
 /// Field order also guarantees unmap-before-skb-free on aborted preparation.
-pub struct Mapped<M> {
+pub(crate) struct Mapped<M> {
     dma: Dma,
     packet: Skb,
     charge: Charge<M>,
 }
 
 impl<M> Mapped<M> {
-    pub fn charge(&self) -> &Charge<M> {
+    pub(crate) fn charge(&self) -> &Charge<M> {
         &self.charge
     }
 
     /// After terminal WBM ownership or a group fence, unmap both the
     /// extension and packet before handing the original skb back.
-    pub fn complete(self) -> (Skb, Charge<M>) {
+    pub(crate) fn complete(self) -> (Skb, Charge<M>) {
         let Self {
             dma,
             packet,
@@ -348,7 +359,7 @@ impl<M> Mapped<M> {
 }
 
 /// One original bound DMA device and its boot.
-pub struct Device {
+pub(crate) struct Device {
     dma: streaming::DeviceRef,
     boot: BootIdentity,
     serial: AtomicU64,
@@ -360,7 +371,7 @@ impl Device {
     /// The bound device is the original DMA producer for initialized and
     /// remains configured until every packet owner is retired. Create
     /// exactly one Device per original radio boot; all preparers share it.
-    pub unsafe fn new(
+    pub(crate) unsafe fn new(
         device: &kernel::device::Device<kernel::device::Bound>,
         initialized: &dp_hw::Initialized,
     ) -> Result<Arc<Self>> {
@@ -384,7 +395,7 @@ impl Device {
         )?)
     }
 
-    pub const fn boot(&self) -> BootIdentity {
+    pub(crate) const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
@@ -401,15 +412,16 @@ impl Device {
         let packet = input.as_ref().ok_or(EINVAL)?;
         let shape = Shape::read(packet)?;
         if shape.gso {
-            return Err(EOPNOTSUPP);
+            return Err(unsupported());
         }
         if shape.partial != (policy.checksums != Checksums::default()) {
             return Err(EINVAL);
         }
         let mut lengths = [0; tcl::EXTENSION_BUFFERS];
-        let lengths = lengths.get_mut(..shape.count).ok_or(EOPNOTSUPP)?;
+        let lengths = lengths.get_mut(..shape.count).ok_or_else(unsupported)?;
         shape.fragments(packet, lengths)?;
-        let admission = Admission::new(shape.head, lengths, shape.total).map_err(|_| EOPNOTSUPP)?;
+        let admission =
+            Admission::new(shape.head, lengths, shape.total).map_err(|_| unsupported())?;
         let mut maps = Maps::new(self.dma.clone());
         // The small native map array lives on the stack, not on the heap.
         let mut geometry = [None; tcl::EXTENSION_BUFFERS];
@@ -477,7 +489,7 @@ impl Device {
 /// Retryable preparation, independent of the selected TCL ring. Failed
 /// ring capacity checks and descriptor writes leave the same DMA owner
 /// here. A successful submission leaves no caller-owned packet.
-pub struct Prepared<'a, M> {
+pub(crate) struct Prepared<'a, M> {
     boot: BootIdentity,
     buffer: CommandBuffer,
     policy: Policy,
@@ -486,20 +498,20 @@ pub struct Prepared<'a, M> {
 }
 
 impl<M> Prepared<'_, M> {
-    pub fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
+    pub(crate) fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
         self.owner.take().map(Mapped::complete)
     }
 }
 
 /// The unique source cursor for a physical TCL ring.
-pub struct Tcl {
+pub(crate) struct Tcl {
     boot: BootIdentity,
     index: u8,
     ring: Option<srng::Source<ce::Source>>,
 }
 
 impl Tcl {
-    pub fn bind(
+    pub(crate) fn bind(
         bindings: &mut ce::UmacBindings<'_>,
         index: u8,
         allocation: &mut Option<ce::Armed>,
@@ -515,13 +527,13 @@ impl Tcl {
         })
     }
 
-    pub const fn identity(&self) -> (BootIdentity, u8) {
+    pub(crate) const fn identity(&self) -> (BootIdentity, u8) {
         (self.boot, self.index)
     }
 
     /// The caller holds only this ring lease and the original TX cookie
     /// lock. Account is nonfallible, nonblocking and must not reenter them.
-    pub fn submit<M: Copy>(
+    pub(crate) fn submit<M: Copy>(
         &mut self,
         owners: &mut packets::Tx<Owner<M>>,
         prepared: &mut Prepared<'_, M>,
@@ -579,7 +591,7 @@ impl Tcl {
         }
     }
 
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if !proof.quiesced().contains(self.boot) {
             return Err(EINVAL);
         }
@@ -628,16 +640,16 @@ type AggregateCell<M> = Arc<AggregateOwner<M>>;
 
 /// Every segment has independent extension storage. The shared aggregate
 /// is referenced directly, never looked up by a recycled cookie or vdev.
-pub struct SegmentDma<M> {
+pub(crate) struct SegmentDma<M> {
     extension: Option<streaming::Tx>,
     aggregate: AggregateCell<M>,
 }
 
-pub type Owner<M> = tx_aggregate::Owner<Mapped<M>, SegmentDma<M>>;
+pub(crate) type Owner<M> = tx_aggregate::Owner<Mapped<M>, SegmentDma<M>>;
 
 /// The packet and one accounting charge are returned only after the final
 /// terminal segment. A single segment's rate metadata is not the aggregate's.
-pub struct Completed<M> {
+pub(crate) struct Completed<M> {
     pub packet: Skb,
     pub charge: Charge<M>,
     pub acknowledged: bool,
@@ -658,7 +670,7 @@ impl<M> Completed<M> {
 /// One physical terminal or fenced descriptor retirement. The original
 /// per-packet charge is available for pending-credit accounting on every
 /// segment, while only completed returns the final skb/AQL retirement.
-pub struct Retired<M> {
+pub(crate) struct Retired<M> {
     pub charge: Charge<M>,
     pub segment: Option<u16>,
     pub terminal: Option<wbm::Completion>,
@@ -667,7 +679,7 @@ pub struct Retired<M> {
 
 /// Terminal ownership has already been checked by the original cookie
 /// pool. Free the individual extension before taking the aggregate lock.
-pub fn complete<M: Copy>(
+pub(crate) fn complete<M: Copy>(
     retirement: Retirement<Owner<M>>,
 ) -> core::result::Result<Retired<M>, Retirement<Owner<M>>> {
     let Retirement {
@@ -741,7 +753,7 @@ pub fn complete<M: Copy>(
 }
 
 /// Quiesced cookie-pool drain is the only nonterminal retirement route.
-pub fn aborted<M: Copy>(
+pub(crate) fn aborted<M: Copy>(
     owner: Owner<M>,
     proof: &Quiesced,
 ) -> core::result::Result<Retired<M>, Owner<M>> {
@@ -790,7 +802,7 @@ pub fn aborted<M: Copy>(
 
 /// Unpublished aggregate retaining all extension and shared packet maps.
 /// The producer lease remains live through failed publication and retry.
-pub struct PreparedTso<'a, M> {
+pub(crate) struct PreparedTso<'a, M> {
     entries: KVec<Submission<Owner<M>>>,
     aggregate: AggregateCell<M>,
     boot: BootIdentity,
@@ -798,7 +810,7 @@ pub struct PreparedTso<'a, M> {
 }
 
 impl<M: Copy> PreparedTso<'_, M> {
-    pub fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
+    pub(crate) fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
         self.entries.clear();
         let aggregate = {
             let mut state = self.aggregate.state.lock();
@@ -819,7 +831,7 @@ impl Device {
     fn serial(&self) -> Result<NonZeroU64> {
         let previous = self
             .serial
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| EOVERFLOW)?;
@@ -873,7 +885,7 @@ impl Device {
         let shape = Shape::read(packet)?;
         let metadata = GsoMetadata::read(packet, &shape)?;
         if policy.to_firmware || policy.checksums == Checksums::default() {
-            return Err(EOPNOTSUPP);
+            return Err(unsupported());
         }
         let mut lengths = KVec::with_capacity(shape.count, GFP_ATOMIC)?;
         for _ in 0..shape.count {
@@ -890,7 +902,7 @@ impl Device {
                 header_capacity: HEADER_CAPACITY,
             },
         )
-        .map_err(|_| EOPNOTSUPP)?;
+        .map_err(|_| unsupported())?;
         let end = admission.headers().end;
         let count = NonZeroU16::new(admission.segments()).ok_or(EINVAL)?;
         let total = NonZeroU32::new(shape.total).ok_or(EINVAL)?;
@@ -993,7 +1005,7 @@ impl Device {
 impl Tcl {
     /// Atomically submit all segments or leave every extension and the
     /// shared owner prepared for a retry on any of the four TCL rings.
-    pub fn submit_tso<M: Copy>(
+    pub(crate) fn submit_tso<M: Copy>(
         &mut self,
         owners: &mut packets::Tx<Owner<M>>,
         prepared: &mut PreparedTso<'_, M>,

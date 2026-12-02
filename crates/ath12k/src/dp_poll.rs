@@ -20,6 +20,7 @@ use crate::{
 /// Copy the complete acquired descriptor through the platform's DMA access
 /// primitives. It must not publish the tail or retain a DMA memory borrow.
 pub trait Io: DestinationIo {
+    /// Platform descriptor-read failure type.
     type Error;
 
     /// # Errors
@@ -27,12 +28,18 @@ pub trait Io: DestinationIo {
     fn read_entry(&mut self, slot: Slot, output: &mut [u8]) -> Result<(), Self::Error>;
 }
 
+/// Completion snapshot construction or binding validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Physical ring role does not support the requested operation.
     Role,
+    /// Ring geometry or owner storage does not match the initialized hardware.
     Geometry,
+    /// Ring or directory belongs to another physical boot.
     WrongBoot,
+    /// Caller output scratch already contains an unconsumed owner.
     Scratch,
+    /// SRNG pointer or progress validation failed.
     Ring(srng::Error),
 }
 
@@ -48,38 +55,58 @@ impl From<srng::OccupiedScratch> for Error {
     }
 }
 
+/// Failure while copying or interpreting an acquired descriptor.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Fault<E> {
+    /// Platform descriptor access failed.
     Io(E),
+    /// WBM TX completion framing is invalid.
     TxWire(wbm::Error),
+    /// RX descriptor wire framing is invalid.
     RxWire(rx_wire::Error),
+    /// RX origin or cookie routing failed.
     Route(rx_route::Error),
+    /// A link descriptor appeared where the configured ring expects a packet.
     UnexpectedLink,
+    /// Hardware emitted inline capture entries despite capture being disabled.
     InlineCapture,
 }
 
+/// Result of a bounded descriptor copy, including successful prefix and fault.
 pub type Batch<E> = Result<srng::BatchReport<Fault<E>>, Error>;
 
+/// Classified TX completion without consuming the packet owner.
 #[derive(Debug)]
 pub enum TxRecord {
+    /// Terminal completion that may retire its correlated packet owner.
     Terminal(wbm::Terminal),
+    /// Nonterminal firmware notification that must not retire an owner.
     Notification(wbm::Completion),
+    /// Terminal completion whose cookie cannot be resolved.
     Invalid {
+        /// Original completion record retained for diagnostics.
         completion: wbm::Completion,
+        /// Cookie conversion failure.
         reason: cookie::Error,
     },
 }
 
+/// Rejected receive completion with available boundary evidence.
 #[derive(Debug, Eq, PartialEq)]
 pub enum InvalidRx {
+    /// Invalid wire framing prevents reliable boundary determination.
     Wire(rx_wire::Error),
+    /// Wire framing is valid but packet routing failed.
     Route {
+        /// Origin or cookie routing failure.
         reason: rx_route::Error,
+        /// Original continuation flag from the validated descriptor.
         continuation: bool,
     },
 }
 
 impl InvalidRx {
+    /// Known MSDU continuation bit, or none if the descriptor framing failed.
     #[must_use = "invalidate the current MSDU chain at the known boundary"]
     pub const fn continuation(&self) -> Option<bool> {
         match self {
@@ -89,13 +116,17 @@ impl InvalidRx {
     }
 }
 
+/// Classified receive completion before packet-owner transfer.
 #[derive(Debug)]
 pub enum RxRecord {
+    /// Resolved original receive packet and routing evidence.
     Packet(rx_route::Resolved),
+    /// Rejected completion retaining any validated boundary information.
     Invalid(InvalidRx),
 }
 
 impl RxRecord {
+    /// Known continuation flag for logical packet-budget accounting.
     #[must_use = "charge the logical packet budget only at an MSDU boundary"]
     pub const fn continuation(&self) -> Option<bool> {
         match self {
@@ -112,10 +143,13 @@ impl RxRecord {
 /// after validating and draining that chain. Read at most one at a time.
 #[derive(Debug)]
 pub enum Exception {
+    /// Directly returned receive packet record.
     Packet(RxRecord),
+    /// Coherent link-chain arrival requiring a separate ownership transfer.
     Link(rx_link::Arrival),
 }
 
+/// Decoded REO status record or wire validation failure.
 pub type StatusRecord = Result<reo::Status, reo_wire::Error>;
 
 /// Sole consumer of an initialized physical UMAC destination.
@@ -156,16 +190,19 @@ impl<B: Io> Worker<B> {
         })
     }
 
+    /// Physical boot identity of this destination ring owner.
     #[must_use = "route completions in the original ring epoch"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
+    /// Logical role bound to the initialized physical ring.
     #[must_use = "bind the worker to its actual initialized ring role"]
     pub const fn role(&self) -> Role {
         self.role
     }
 
+    /// TX completion classification counters for this worker.
     #[must_use = "observe TX release counters without taking packet owner locks"]
     pub const fn statistics(&self) -> &wbm::Statistics {
         &self.statistics
@@ -207,6 +244,7 @@ impl<B: Io> Worker<B> {
     }
 }
 
+/// Finite acquired completion snapshot borrowing its original worker.
 #[derive(Debug)]
 pub struct Poll<'a, B> {
     boot: BootIdentity,
@@ -246,6 +284,7 @@ fn read_reo<B: Io>(io: &mut B, slot: Slot) -> Result<rx_wire::ReoDestination, Fa
 }
 
 impl<B: Io> Poll<'_, B> {
+    /// Number of entries left in the original acquired head snapshot.
     #[must_use = "continue only within the original snapshot"]
     pub const fn remaining(&self) -> u32 {
         self.snapshot.remaining()

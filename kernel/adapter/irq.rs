@@ -42,7 +42,7 @@ impl ce_irq::Io for LinuxIo {
 /// A bounded CE service pass and asynchronous recovery notification.
 /// The latter may be called in hard IRQ context: it must not sleep or
 /// synchronously join this work item.
-pub trait Service: Send + Sync + 'static {
+pub(crate) trait Service: Send + Sync + 'static {
     fn service(&self, identity: Identity, request_poll: impl FnMut(u8)) -> Disposition;
     fn fault(&self, identity: Identity, reason: Option<ce_irq::Error>);
 }
@@ -247,10 +247,10 @@ impl<S: Service> Pollers<S> {
 
 /// A non-owning shutdown handle for requesting service on a poll-only
 /// TX pipe. The shared gate rejects all requests after closure.
-pub struct PollReporter<S: Service>(Arc<Pollers<S>>);
+pub(crate) struct PollReporter<S: Service>(Arc<Pollers<S>>);
 
 impl<S: Service> PollReporter<S> {
-    pub fn request(
+    pub(crate) fn request(
         &self,
         identity: Identity,
         schedule: Schedule,
@@ -355,7 +355,7 @@ impl<S: Service> Registration<S> {
                 line.get(),
                 Some(Self::handler),
                 None,
-                c_ulong::from(bindings::IRQF_NO_AUTOEN),
+                bindings::IRQF_NO_AUTOEN as c_ulong,
                 kernel::c_str!("wireless-redox-ce").as_char_ptr(),
                 Self::cookie(&workers),
             )
@@ -386,7 +386,7 @@ impl<S: Service> Drop for Registration<S> {
 /// Owns the complete physical CE IRQ set and its deferred workers.
 /// The platform keeps its direct IRQ or MSI-domain allocation alive until
 /// this set is closed, joined and dropped, before freeing DMA resources.
-pub struct Irqs<S: Service> {
+pub(crate) struct Irqs<S: Service> {
     boot: BootIdentity,
     lines: Lines,
     shared: Arc<Shared<S>>,
@@ -404,7 +404,7 @@ impl<S: Service> Irqs<S> {
     /// No other code changes their enable depth or releases/rebinds the
     /// lines while this set exists. Drop/join occur in process context,
     /// never from one of these handlers or workers.
-    pub unsafe fn register(boot: BootIdentity, lines: Lines, service: S) -> Result<Self> {
+    pub(crate) unsafe fn register(boot: BootIdentity, lines: Lines, service: S) -> Result<Self> {
         let shared = Shared::new(boot, lines, service)?;
         let pollers = Pollers::new(boot, &shared)?;
         let workers = InterruptWorkers::new(boot, lines, &shared, &pollers)?;
@@ -422,8 +422,12 @@ impl<S: Service> Irqs<S> {
         })
     }
 
+    pub(super) fn lines(&self) -> Lines {
+        self.lines
+    }
+
     /// Enable delivery only after hardware, ring owners and service are ready.
-    pub fn start(&self) -> Result {
+    pub(crate) fn start(&self) -> Result {
         self.shared
             .state
             .lock()
@@ -433,14 +437,14 @@ impl<S: Service> Irqs<S> {
     }
 
     /// Stop rearming, then return the exact masked inventory for group join.
-    pub fn close(&self) -> Closed {
+    pub(crate) fn close(&self) -> Closed {
         self.shared.state.lock().gate.close(&mut LinuxIo)
     }
 
     /// Join the hard handlers and every delayed service pass outside the
     /// raw spinlock. The closed gate prevents callbacks from queueing again.
     /// This does not stop device DMA or join unrelated NAPI/timers.
-    pub fn join(&self, closed: &Closed) -> Result {
+    pub(crate) fn join(&self, closed: &Closed) -> Result {
         if closed.boot() != self.boot
             || closed.lines() != &self.lines
             || !self.shared.state.lock().gate.is_closed()
@@ -465,7 +469,7 @@ impl<S: Service> Irqs<S> {
 
     /// Request deferred polling after a successful TX publication, or
     /// retain a reporter for callers that do not own IRQ registration.
-    pub fn poll_reporter(&self) -> PollReporter<S> {
+    pub(crate) fn poll_reporter(&self) -> PollReporter<S> {
         PollReporter(self.pollers.clone())
     }
 }

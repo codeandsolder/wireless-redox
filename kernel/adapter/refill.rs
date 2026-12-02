@@ -21,7 +21,7 @@ use super::irq::{IrqSave, flush};
 /// The refill implementation may allocate/map packets before acquiring
 /// its ring lock. Report the actual remaining debt while still holding
 /// that ring lock. Omitting the report retains the old debt for retry.
-pub trait Service: Send + Sync + 'static {
+pub(crate) trait Service: Send + Sync + 'static {
     fn refill(&self, identity: Identity, report: impl FnOnce(u32));
     /// Notify the platform's recovery owner; never synchronously join.
     fn fault(&self, reason: ce_refill::Error);
@@ -54,7 +54,7 @@ impl<S: Service> Worker<S> {
                 boot,
                 service,
                 state <- Lock::new(
-                    State { retry: Retry::new(boot), ticket: None, rejected: None },
+                    State { retry: Retry::new(*boot), ticket: None, rejected: None },
                     kernel::c_str!("wireless-redox-refill-gate"),
                     kernel::static_lock_class!(),
                 ),
@@ -73,7 +73,7 @@ impl<S: Service> Worker<S> {
         // Retry transitions Idle -> Queued only once per ticket. Queue
         // inside the gate lock so shutdown cannot miss a pending submission.
         state.ticket = Some(ticket);
-        let _ = workqueue::system().enqueue_delayed(this.clone(), c_ulong::from(RETRY_JIFFIES));
+        let _ = workqueue::system().enqueue_delayed(this.clone(), RETRY_JIFFIES as c_ulong);
     }
 
     fn update(this: &Arc<Self>, identity: Identity, needed: u32) -> Result<(), ce_refill::Error> {
@@ -138,40 +138,40 @@ impl<S: Service> WorkItem for Worker<S> {
 
 /// A reporting reference is not a shutdown owner. It can be held by the
 /// IRQ service without closing or joining the retry worker when dropped.
-pub struct Reporter<S: Service>(Arc<Worker<S>>);
+pub(crate) struct Reporter<S: Service>(Arc<Worker<S>>);
 
 impl<S: Service> Reporter<S> {
-    pub fn update(&self, identity: Identity, needed: u32) -> Result<(), ce_refill::Error> {
+    pub(crate) fn update(&self, identity: Identity, needed: u32) -> Result<(), ce_refill::Error> {
         Worker::update(&self.0, identity, needed)
     }
 }
 
 /// One device's actual refill retry work. Drop and join must occur in
 /// process context, outside all pipe locks and outside this worker.
-pub struct Refill<S: Service>(Arc<Worker<S>>);
+pub(crate) struct Refill<S: Service>(Arc<Worker<S>>);
 
 impl<S: Service> Refill<S> {
-    pub fn new(boot: BootIdentity, service: S) -> Result<Self> {
+    pub(crate) fn new(boot: BootIdentity, service: S) -> Result<Self> {
         Ok(Self(Worker::new(boot, service)?))
     }
 
-    pub fn reporter(&self) -> Reporter<S> {
+    pub(crate) fn reporter(&self) -> Reporter<S> {
         Reporter(self.0.clone())
     }
 
     /// Report actual debt while holding the pipe owner serialization.
-    pub fn update(&self, identity: Identity, needed: u32) -> Result<(), ce_refill::Error> {
+    pub(crate) fn update(&self, identity: Identity, needed: u32) -> Result<(), ce_refill::Error> {
         Worker::update(&self.0, identity, needed)
     }
 
     /// Close retry admission, separate from joining the actual work.
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         self.0.state.lock().retry.close();
     }
 
     /// After close, force queued work to run its closed-ticket path and
     /// join the callback. No new work can queue after the gate is closed.
-    pub fn join(&self) -> Result {
+    pub(crate) fn join(&self) -> Result {
         if !self.0.state.lock().retry.is_closed() {
             return Err(EINVAL);
         }

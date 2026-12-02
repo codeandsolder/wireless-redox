@@ -16,13 +16,14 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
-use super::{datapath, htc, napi, peer_group, remoteproc, service, spt};
+use super::{datapath, htc, napi, peer_group, platform_irq, remoteproc, service, spt};
 
 /// Bus-specific resources and callbacks not owned by CE/NAPI.
-/// Includes the original firmware-memory, MMIO and IRQ-domain allocations.
+/// Includes the original firmware-memory and MMIO allocations. The IRQ
+/// domain belongs to the concrete device recovery parts.
 /// The real hardware DMA fence is a required operation, not a notification
 /// or an inference from IRQ shutdown. All operations are retry-safe.
-pub trait Platform {
+pub(crate) trait Platform {
     fn boot(&self) -> BootIdentity;
     fn close(&mut self) -> Result;
     fn mask(&mut self) -> Result;
@@ -34,7 +35,8 @@ pub trait Platform {
 
 /// Device-local runtime. Optional owners represent partial startup, not
 /// alternative paths: each successfully acquired owner must be transferred.
-pub struct Parts<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> {
+pub(crate) struct Parts<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> {
+    pub interrupts: Option<platform_irq::Armed>,
     pub htc: Option<htc::Controller<P>>,
     pub hif: Option<service::Hif<htc::Controller<P>>>,
     pub radio: Option<Arc<datapath::Radio<T, S>>>,
@@ -42,14 +44,24 @@ pub struct Parts<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> {
 }
 
 impl<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Parts<P, T, S> {
-    fn matches(&self, boot: BootIdentity, shared: &GroupResources) -> bool {
+    fn matches(&self, firmware: &remoteproc::UserPd, shared: &GroupResources) -> bool {
+        let boot = firmware.boot();
+        if self.interrupts.as_ref().is_some_and(|interrupts| {
+            interrupts.boot() != boot || interrupts.device().raw() != firmware.device().raw()
+        }) {
+            return false;
+        }
         if let Some(controller) = &self.htc {
             if controller.boot() != boot || !controller.uses_peers(&shared.peers) {
                 return false;
             }
         }
         if let Some(hif) = &self.hif {
-            if hif.boot() != boot
+            if !self
+                .interrupts
+                .as_ref()
+                .is_some_and(|interrupts| hif.uses_interrupts(interrupts))
+                || hif.boot() != boot
                 || !self
                     .htc
                     .as_ref()
@@ -70,9 +82,13 @@ impl<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Parts<P, T, S> {
         }
         if let Some(napi) = &self.napi {
             if !self
-                .radio
+                .interrupts
                 .as_ref()
-                .is_some_and(|radio| Arc::ptr_eq(radio, napi.service()))
+                .is_some_and(|interrupts| napi.uses_interrupts(interrupts))
+                || !self
+                    .radio
+                    .as_ref()
+                    .is_some_and(|radio| Arc::ptr_eq(radio, napi.service()))
             {
                 return false;
             }
@@ -84,7 +100,7 @@ impl<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Parts<P, T, S> {
 /// Physical member, retaining every acquired owner until fenced release.
 /// Dropping an incomplete recovery deliberately retains the original
 /// binding rather than freeing possibly hardware-visible resources.
-pub struct Device<B, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> {
+pub(crate) struct Device<B, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> {
     platform: ManuallyDrop<B>,
     parts: ManuallyDrop<Parts<P, T, S>>,
     firmware: ManuallyDrop<remoteproc::UserPd>,
@@ -92,7 +108,7 @@ pub struct Device<B, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> 
 }
 
 impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Device<B, P, T, S> {
-    pub fn new(platform: B, firmware: remoteproc::UserPd, parts: Parts<P, T, S>) -> Self {
+    pub(crate) fn new(platform: B, firmware: remoteproc::UserPd, parts: Parts<P, T, S>) -> Self {
         Self {
             platform: ManuallyDrop::new(platform),
             parts: ManuallyDrop::new(parts),
@@ -201,11 +217,19 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
             radio.release(proof)?;
         }
         // Registration destruction joins and unregisters the original
-        // physical IRQs before the platform frees its IRQ domain.
+        // physical IRQs before releasing their actual allocated domain.
         drop(self.parts.napi.take());
         drop(self.parts.hif.take());
         drop(self.parts.radio.take());
         drop(self.parts.htc.take());
+        if let Some(interrupts) = self.parts.interrupts.take() {
+            // SAFETY: group-wide drain passed; both actual registration
+            // sets were destroyed above and cannot be reopened.
+            if let Err(interrupts) = unsafe { interrupts.release(proof) } {
+                self.parts.interrupts = Some(interrupts);
+                return Err(EINVAL);
+            }
+        }
         self.platform.release(proof)?;
         self.released = true;
         Ok(())
@@ -227,14 +251,14 @@ impl<B, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Drop for Devi
 
 /// Other station-wide owners, including external callback producers,
 /// shared station/key/reorder storage and pending management operations.
-pub trait GroupUpper {
+pub(crate) trait GroupUpper {
     fn close(&mut self) -> Result;
     fn join(&mut self) -> Result;
     fn drain(&mut self, proof: &DevicesDrained<'_>) -> Result;
 }
 
 /// The original shared DMA and peer resources, retained through recovery.
-pub struct GroupResources {
+pub(crate) struct GroupResources {
     pub peers: peer_group::Group,
     pub pools: Option<Arc<datapath::Pools>>,
     pub spt: Option<spt::ArmedGroup>,
@@ -255,7 +279,7 @@ impl GroupResources {
 }
 
 /// Group backend, including the shared peer handle retained across restart.
-pub struct Shared<U> {
+pub(crate) struct Shared<U> {
     inventory: Inventory,
     resources: ManuallyDrop<GroupResources>,
     upper: ManuallyDrop<U>,
@@ -264,7 +288,7 @@ pub struct Shared<U> {
 
 impl<U: GroupUpper> Shared<U> {
     /// Transfer the original resources only after exact inventory preflight.
-    pub fn new(
+    pub(crate) fn new(
         inventory: &Inventory,
         resources: &mut Option<GroupResources>,
         upper: &mut Option<U>,
@@ -284,7 +308,7 @@ impl<U: GroupUpper> Shared<U> {
         })
     }
 
-    pub fn peers(&self) -> &peer_group::Group {
+    pub(crate) fn peers(&self) -> &peer_group::Group {
         &self.resources.peers
     }
 }
@@ -362,11 +386,11 @@ impl<U> Drop for Shared<U> {
     }
 }
 
-pub type Group<B, P, T, S, U> = OwnedRecovery<Device<B, P, T, S>, Shared<U>>;
+pub(crate) type Group<B, P, T, S, U> = OwnedRecovery<Device<B, P, T, S>, Shared<U>>;
 
 /// Bind the concrete Linux owners to the sole group recovery cursor.
 /// Failed preflight leaves every original resource in its input slot.
-pub fn bind<
+pub(crate) fn bind<
     B: Platform,
     P: htc::Protocol,
     T: Send + 'static,
@@ -383,7 +407,7 @@ pub fn bind<
     for device in devices_ref.iter().flatten() {
         if device.firmware.boot() != device.boot()
             || !first.firmware.same_root(&device.firmware)
-            || !device.parts.matches(device.boot(), resources)
+            || !device.parts.matches(&device.firmware, resources)
         {
             return Err(EINVAL);
         }

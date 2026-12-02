@@ -8,12 +8,18 @@
 //! This layer neither dereferences device memory nor substitutes Rust atomics
 //! for Linux DMA barriers. One host producer or consumer owns each ring.
 
+/// Ring cursor geometry or remote progress validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Descriptor count or word stride is invalid.
     InvalidGeometry,
+    /// Hardware pointer is outside the ring or not descriptor-aligned.
     InvalidRemotePointer(u32),
+    /// Device consumed more source descriptors than the host published.
     RemoteAdvancedBeyondPublished,
+    /// Device produced more destination descriptors than the host released.
     RemoteOverranConsumer,
+    /// A new snapshot would abandon processed but unreleased slots.
     UnreleasedDestination,
 }
 
@@ -45,21 +51,25 @@ impl Geometry {
         })
     }
 
+    /// Total physical descriptor slots including the reserved empty slot.
     #[must_use = "allocate the ring with this descriptor count"]
     pub const fn entries(self) -> u32 {
         self.entries
     }
 
+    /// Maximum simultaneous outstanding descriptors.
     #[must_use = "the ring reserves one slot"]
     pub const fn capacity(self) -> u32 {
         self.entries - 1
     }
 
+    /// Total ring extent in 32-bit words.
     #[must_use = "program the hardware ring size in words"]
     pub const fn words(self) -> u32 {
         self.words
     }
 
+    /// Descriptor stride in 32-bit words.
     #[must_use = "program the descriptor stride in words"]
     pub const fn stride_words(self) -> u32 {
         self.stride
@@ -107,11 +117,13 @@ pub struct Slot {
     offset_words: u32,
 }
 impl Slot {
+    /// Logical descriptor index within the physical ring.
     #[must_use = "use the slot to address the descriptor or pending owner"]
     pub const fn index(self) -> u32 {
         self.index
     }
 
+    /// Byte-addressable descriptor location expressed in 32-bit words.
     #[must_use = "the offset addresses the DMA descriptor in words"]
     pub const fn offset_words(self) -> u32 {
         self.offset_words
@@ -125,6 +137,7 @@ impl Slot {
 /// LMAC memory or UMAC MMIO), not just an atomic release store. The backend
 /// must not independently advance host pointers or reset the hardware.
 pub trait RemoteIo {
+    /// Read the remote pointer as a single-copy word offset.
     fn read_remote(&mut self) -> u32;
     /// Order descriptor access after observing remote pointer progress.
     fn acquire_remote(&mut self);
@@ -173,26 +186,31 @@ impl<B: SourceIo> Source<B> {
         self.io
     }
 
+    /// Validated physical source-ring geometry.
     #[must_use = "ring geometry bounds descriptors and pending owner storage"]
     pub const fn geometry(&self) -> Geometry {
         self.geometry
     }
 
+    /// Number of descriptor slots available for staging.
     #[must_use = "source free space excludes unreclaimed and staged entries"]
     pub const fn free(&self) -> u32 {
         self.geometry.capacity() - self.geometry.distance(self.reclaimed, self.head)
     }
 
+    /// Number of staged descriptors not yet published to the device.
     #[must_use = "staged entries still belong to the host"]
     pub const fn staged(&self) -> u32 {
         self.geometry.distance(self.published, self.head)
     }
 
+    /// Number of published descriptors not yet reclaimed by the host.
     #[must_use = "bound completion progress to published, unreclaimed entries"]
     pub const fn outstanding(&self) -> u32 {
         self.geometry.distance(self.reclaimed, self.published)
     }
 
+    /// Number of remotely consumed descriptors ready for reclamation.
     #[must_use = "consumed descriptors are ready for software reclamation"]
     pub const fn consumed(&self) -> u32 {
         self.geometry.distance(self.reclaimed, self.remote)
@@ -349,6 +367,7 @@ impl<B: DestinationIo> Destination<B> {
         self.io
     }
 
+    /// Validated physical destination-ring geometry.
     #[must_use = "match the physical destination ring descriptor geometry"]
     pub const fn geometry(&self) -> Geometry {
         self.geometry
@@ -371,11 +390,13 @@ impl<B: DestinationIo> Destination<B> {
         })
     }
 
+    /// Number of acquired destination descriptors not yet processed.
     #[must_use = "available entries may be read after the DMA acquire"]
     pub const fn available(&self) -> u32 {
         self.geometry.distance(self.tail, self.remote)
     }
 
+    /// Number of processed descriptors not yet returned to the device.
     #[must_use = "processed descriptors remain private until released"]
     pub const fn processed(&self) -> u32 {
         self.geometry.distance(self.released, self.tail)
@@ -435,8 +456,11 @@ pub struct OccupiedScratch;
 /// descriptor remains device-owned and available for explicit retry.
 #[derive(Debug, Eq, PartialEq)]
 pub struct BatchReport<E> {
+    /// Number of descriptors copied and released in this batch.
     pub copied: u32,
+    /// Number of entries remaining in the original acquired snapshot.
     pub remaining: u32,
+    /// Read fault that stopped the batch, retaining its successful prefix.
     pub fault: Option<E>,
 }
 
@@ -451,6 +475,7 @@ pub struct Snapshot<'a, B> {
 }
 
 impl<B: DestinationIo> Snapshot<'_, B> {
+    /// Number of entries remaining in the original finite snapshot.
     #[must_use = "bound this poll by the original acquired head"]
     pub const fn remaining(&self) -> u32 {
         self.remaining

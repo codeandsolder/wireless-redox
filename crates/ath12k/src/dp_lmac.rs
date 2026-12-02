@@ -13,15 +13,22 @@ use crate::{
     wmi_init::{self, MemoryProfile},
 };
 
+/// Number of firmware-managed LMAC rings in the selected single-PHY profile.
 pub const RING_COUNT: usize = 3;
+/// Receive-buffer mapped extent in bytes.
 pub const RX_BUFFER_BYTES: u16 = 2048;
+/// Largest HTT command required by the LMAC publication sequence.
 pub const MAX_COMMAND_BYTES: usize = htt::RX_FILTER_BYTES;
 const DMAC_START: u32 = 160;
 
+/// LMAC hardware geometry, wire encoding or ownership failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Invalid coherent extent or ring hardware parameters.
     Hardware(srng_hw::Error),
+    /// HTT setup or compact filter encoding failed.
     Wire(htt::Error),
+    /// Worker binding does not match the initialized allocation.
     Claim(ring_claim::Error),
 }
 
@@ -40,12 +47,16 @@ impl From<htt::Error> for Error {
 /// Actual HAL ring identities for the selected single-PHY Wave 7 device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
+    /// Firmware receive-buffer refill ring.
     Refill,
+    /// Firmware receive monitor buffer ring.
     MonitorBuffer,
+    /// Hardware receive monitor destination ring.
     MonitorDestination,
 }
 
 impl Kind {
+    /// Physical HAL ring identifier used to select pointer table slots.
     #[must_use = "select the exact device-wide RDP and WRP slots"]
     pub const fn id(self) -> u32 {
         match self {
@@ -71,11 +82,13 @@ impl Kind {
         }
     }
 
+    /// Whether the host produces descriptors on this ring.
     #[must_use = "bind the matching ring pointer direction"]
     pub const fn source(self) -> bool {
         !matches!(self, Self::MonitorDestination)
     }
 
+    /// Descriptor count selected by the firmware memory profile.
     #[must_use = "allocate the ring with the selected memory profile"]
     pub const fn entries(self, profile: MemoryProfile) -> u32 {
         match (self, profile) {
@@ -86,6 +99,7 @@ impl Kind {
         }
     }
 
+    /// Hardware descriptor stride in bytes.
     #[must_use = "allocate the exact hardware descriptor stride"]
     pub const fn entry_bytes(self) -> u32 {
         match self {
@@ -95,23 +109,31 @@ impl Kind {
     }
 }
 
+/// Coherent allocations for the firmware-managed LMAC rings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Memory {
+    /// Ring backing extents in LMAC kind order.
     pub rings: [DmaRegion; RING_COUNT],
+    /// Device-wide coherent write-pointer table.
     pub write_pointers: DmaRegion,
 }
 
 /// The allocation layout used by both the native ring owner and HTT.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ring {
+    /// Physical ring role.
     pub kind: Kind,
+    /// Exact coherent descriptor memory extent.
     pub memory: DmaRegion,
+    /// Coherent pointer word updated by the remote producer or consumer.
     pub remote: DmaRegion,
+    /// Coherent host publication pointer word.
     pub host: DmaRegion,
     setup: RingSetup,
 }
 
 impl Ring {
+    /// HTT setup command describing the same physical ring allocation.
     #[must_use = "use exactly the prepared physical ring geometry"]
     pub const fn setup(&self) -> RingSetup {
         self.setup
@@ -175,6 +197,7 @@ fn ring(
     })
 }
 
+/// Validated LMAC ring initialization and firmware-publication geometry.
 #[derive(Debug)]
 pub struct Plan {
     init: wmi_init::Plan,
@@ -240,12 +263,14 @@ impl Plan {
         })
     }
 
+    /// Planned ring allocations and pointer words in LMAC kind order.
     #[must_use = "reserve only the disjoint RDP slots used by the planned rings"]
     pub const fn rings(&self) -> &[Ring; RING_COUNT] {
         &self.rings
     }
 }
 
+/// Successfully initialized LMAC ring and pointer inventory.
 #[derive(Debug)]
 pub struct Initialized {
     init: wmi_init::Plan,
@@ -256,26 +281,31 @@ pub struct Initialized {
 }
 
 impl Initialized {
+    /// Original WMI resource plan for this physical boot.
     #[must_use = "bind the ring set to the exact acknowledged radio plan"]
     pub const fn init(&self) -> &wmi_init::Plan {
         &self.init
     }
 
+    /// CMEM aperture shared with common UMAC cookie conversion.
     #[must_use = "require the corresponding programmed copy-cache table"]
     pub const fn cmem(&self) -> dp_hw::Cmem {
         self.cmem
     }
 
+    /// Shared coherent remote pointer table.
     #[must_use = "retain the same coherent hardware pointer table"]
     pub const fn read_pointers(&self) -> DmaRegion {
         self.read_pointers
     }
 
+    /// Coherent host publication pointer table for firmware-managed rings.
     #[must_use = "retain the same coherent firmware doorbell table"]
     pub const fn write_pointers(&self) -> DmaRegion {
         self.write_pointers
     }
 
+    /// Exact initialized ring geometry for native workers.
     #[must_use = "bind ring workers to their prepared allocation extents"]
     pub const fn rings(&self) -> &[Ring; RING_COUNT] {
         &self.rings
@@ -294,6 +324,7 @@ pub struct Workers {
 }
 
 impl Workers {
+    /// Transfer the initialized inventory into exclusive worker claim ownership.
     #[must_use = "retain the initialized ring inventory"]
     pub const fn new(initialized: Initialized) -> Self {
         Self {
@@ -302,11 +333,13 @@ impl Workers {
         }
     }
 
+    /// Original initialized LMAC hardware inventory.
     #[must_use = "use the original initialized inventory for HTT publication"]
     pub const fn initialized(&self) -> &Initialized {
         &self.initialized
     }
 
+    /// Whether every LMAC ring has been claimed.
     #[must_use = "all ring workers must be bound before admitting runtime packets"]
     pub fn complete(&self) -> bool {
         self.claims.complete()
@@ -353,10 +386,15 @@ impl Workers {
 /// filter must be published before the monitor destination is advertised.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
+    /// Publish the receive-buffer refill ring.
     Refill,
+    /// Publish the monitor-buffer ring.
     MonitorBuffer,
+    /// Publish the compact receive metadata filter.
     CompactFilter,
+    /// Publish the monitor destination ring after the filter.
     MonitorDestination,
+    /// Every required LMAC publication step completed.
     Complete,
 }
 

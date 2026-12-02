@@ -18,20 +18,29 @@ use crate::{
     wmi_init::{self, MemoryProfile},
 };
 
+/// Number of common UMAC rings in the Wave 7 datapath profile.
 pub const RING_COUNT: usize = 18;
+/// Byte extent required for the complete cookie conversion primary table.
 pub const PPT_BYTES: u32 = 4 * crate::cookie::PPT_ENTRIES as u32;
 
 const REO_BASE: u32 = 0x00a3_8000;
 const WBM_BASE: u32 = 0x00a3_4000;
 const TCL_BASE: u32 = 0x00a4_4000;
 
+/// Datapath register, geometry or binding validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// CMEM aperture is absent, unaligned or too short for the primary table.
     Cmem,
+    /// Hardware witness belongs to another physical boot.
     WrongBoot,
+    /// SRNG cursor or geometry validation failed.
     Ring(srng::Error),
+    /// Register or DMA extent validation failed.
     Hardware(srng_hw::Error),
+    /// Interrupt resources disagree with the physical chip.
     Interrupt,
+    /// Ring allocation ownership or claim validation failed.
     Claim(ring_claim::Error),
 }
 
@@ -70,11 +79,13 @@ impl Cmem {
         Ok(Self { boot, base: start })
     }
 
+    /// Original physical boot identity of the validated CMEM aperture.
     #[must_use = "bind the CMEM aperture to the same hardware boot"]
     pub const fn boot(self) -> BootIdentity {
         self.boot
     }
 
+    /// Validated device register offset for primary-table programming.
     #[must_use = "use the validated device aperture for PPT programming"]
     pub const fn base(self) -> u32 {
         self.base
@@ -110,25 +121,38 @@ const fn device(offset: u32) -> Register {
 /// Logical owner of each common UMAC ring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
+    /// Host receive completion ring selected by REO destination index.
     ReoDestination(u8),
+    /// Host-produced link-descriptor release ring.
     LinkRelease,
+    /// Host-produced transmit data ring selected by logical TCL index.
     Tcl(u8),
+    /// Hardware-produced transmit completion ring for a logical TCL index.
     TxCompletion(u8),
+    /// Host-produced REO reinjection ring.
     Reinject,
+    /// Hardware-produced WBM receive release ring.
     RxRelease,
+    /// Hardware-produced REO exception destination.
     Exception,
+    /// Host-produced REO command ring.
     ReoCommand,
+    /// Hardware-produced REO command status ring.
     ReoStatus,
 }
 
 /// Physical ring specification shared by both Wave 7 chips.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RingSpec {
+    /// Logical role served by this physical ring.
     pub role: Role,
+    /// Physical hardware ring identifier used for pointer-table indexing.
     pub id: u8,
+    /// Whether the host produces or consumes descriptors.
     pub direction: Direction,
     base: u32,
     head: u32,
+    /// Hardware descriptor stride in bytes.
     pub descriptor_bytes: usize,
     /// Actual group in the QCN6432 external interrupt mask, before modulo
     /// assignment to the allocated DP MSI vectors.
@@ -136,6 +160,7 @@ pub struct RingSpec {
 }
 
 impl RingSpec {
+    /// Descriptor count selected by the firmware memory profile.
     #[must_use = "allocate the exact selected profile geometry"]
     pub const fn entries(self, profile: MemoryProfile) -> u32 {
         match self.role {
@@ -366,8 +391,10 @@ impl MsiVectors {
     }
 }
 
+/// Coherent allocations and interrupt messages required for common UMAC setup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Memory {
+    /// Ring allocations indexed in the order of the common hardware specification.
     pub rings: [DmaRegion; RING_COUNT],
     /// The same device-wide RDP table used by CE.
     pub read_pointers: DmaRegion,
@@ -428,6 +455,7 @@ impl Plan {
         })
     }
 
+    /// Exact validated register parameters for every planned UMAC ring.
     #[must_use = "claim only the matching coherent RDP slots"]
     pub fn parameters(&self) -> [Parameters; RING_COUNT] {
         self.rings.each_ref().map(srng_hw::Plan::parameters)
@@ -470,21 +498,25 @@ pub struct Initialized {
 }
 
 impl Initialized {
+    /// Original WMI initialization plan associated with this hardware.
     #[must_use = "publish INIT only for this exact discovered radio plan"]
     pub const fn init(&self) -> &wmi_init::Plan {
         &self.init
     }
 
+    /// CMEM aperture programmed for cookie conversion.
     #[must_use = "use the configured CMEM aperture for cookie page setup"]
     pub const fn cmem(&self) -> Cmem {
         self.cmem
     }
 
+    /// Device-wide coherent hardware read-pointer table.
     #[must_use = "reuse the same device-wide pointer table for LMAC rings"]
     pub const fn read_pointers(&self) -> DmaRegion {
         self.read_pointers
     }
 
+    /// Actual interrupt message assigned to a logical DP group, if hybrid.
     #[must_use = "share one DP vector allocation with firmware-managed rings"]
     pub const fn msi(&self, group: u8) -> Option<Msi> {
         match &self.msi {
@@ -493,6 +525,7 @@ impl Initialized {
         }
     }
 
+    /// Initialized ring parameters indexed by the hardware specification.
     #[must_use = "construct consumers with the actual initialized DMA geometry"]
     pub const fn rings(&self) -> &[Parameters; RING_COUNT] {
         &self.rings
@@ -507,6 +540,7 @@ pub struct Workers {
 }
 
 impl Workers {
+    /// Transfer the initialized ring inventory into exclusive worker claim ownership.
     #[must_use = "keep the original initialized inventory"]
     pub const fn new(initialized: Initialized) -> Self {
         Self {
@@ -515,11 +549,13 @@ impl Workers {
         }
     }
 
+    /// Original initialized hardware witness retained by the worker inventory.
     #[must_use = "retain the original hardware witness for WMI INIT"]
     pub const fn initialized(&self) -> &Initialized {
         &self.initialized
     }
 
+    /// Whether every common UMAC ring has been claimed.
     #[must_use = "require every UMAC ring worker before packet admission"]
     pub fn complete(&self) -> bool {
         self.claims.complete()

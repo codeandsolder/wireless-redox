@@ -2,10 +2,11 @@
 //! Original direct IRQ or GIC domain allocation for the Wave 7 boot.
 
 use core::{mem::ManuallyDrop, num::NonZeroU32};
-use kernel::{bindings::device, prelude::*};
+use kernel::prelude::*;
 use wireless_ath12k::{
     ce_hw::{Chip, PIPE_COUNT},
     dp_irq::Direct,
+    firmware_boot::{self, Boot},
     platform_irq::{HYBRID_COUNT, Routing, Vector},
     platform_lifecycle::GroupDrained,
     srng_hw::Msi,
@@ -23,18 +24,18 @@ struct RawVector {
 }
 
 unsafe extern "C" {
-    fn wireless_redox_direct_irq(device: *mut device, name: *const c_char) -> c_int;
+    fn wireless_redox_direct_irq(device: *mut c_void, name: *const c_char) -> c_int;
     fn wireless_redox_msi_allocate(
-        device: *mut device,
+        device: *mut c_void,
         vectors: *mut RawVector,
         count: u32,
     ) -> c_int;
-    fn wireless_redox_msi_release(device: *mut device);
+    fn wireless_redox_msi_release(device: *mut c_void);
 }
 
 fn direct_irq(device: &DeviceRef, name: &kernel::str::CStr) -> Result<NonZeroU32> {
     // SAFETY: retained original device, valid nul-terminated name.
-    let irq = unsafe { wireless_redox_direct_irq(device.raw(), name.as_char_ptr()) };
+    let irq = unsafe { wireless_redox_direct_irq(device.raw().cast(), name.as_char_ptr()) };
     if irq < 0 {
         return Err(Error::from_errno(irq));
     }
@@ -83,7 +84,7 @@ impl Drop for Domain {
     fn drop(&mut self) {
         // SAFETY: exclusive original allocation; release only after its
         // physical registrations are gone and its producers are fenced.
-        unsafe { wireless_redox_msi_release(self.0.raw()) };
+        unsafe { wireless_redox_msi_release(self.0.raw().cast()) };
     }
 }
 
@@ -91,7 +92,7 @@ fn hybrid(device: &DeviceRef) -> Result<(Domain, Routing)> {
     let mut raw = [RawVector::default(); HYBRID_COUNT];
     // SAFETY: platform device is exclusively bound; output covers count.
     kernel::error::to_result(unsafe {
-        wireless_redox_msi_allocate(device.raw(), raw.as_mut_ptr(), HYBRID_COUNT as u32)
+        wireless_redox_msi_allocate(device.raw().cast(), raw.as_mut_ptr(), HYBRID_COUNT as u32)
     })?;
     let domain = Domain(device.clone());
     let mut vectors = [Vector {
@@ -116,7 +117,7 @@ fn hybrid(device: &DeviceRef) -> Result<(Domain, Routing)> {
 
 /// Unpublished interrupt allocation. Automatic rollback remains possible
 /// until any hardware message is programmed or physical line registered.
-pub struct Prepared {
+pub(crate) struct Prepared {
     boot: BootIdentity,
     device: DeviceRef,
     routing: Routing,
@@ -128,7 +129,11 @@ impl Prepared {
     /// The caller exclusively controls this bound platform device and its
     /// interrupt domain. Do not register handlers or publish MSI messages
     /// until the prepared allocation is armed and retained.
-    pub unsafe fn allocate(device: DeviceRef, boot: BootIdentity, chip: Chip) -> Result<Self> {
+    pub(crate) unsafe fn allocate(
+        device: DeviceRef,
+        boot: BootIdentity,
+        chip: Chip,
+    ) -> Result<Self> {
         let (domain, routing) = match chip {
             Chip::Ipq5332 => (None, direct(&device)?),
             Chip::Qcn6432 => {
@@ -145,7 +150,7 @@ impl Prepared {
     }
 
     /// Retain the domain even on incomplete ring initialization.
-    pub fn arm(self) -> Armed {
+    pub(crate) fn arm(self) -> Armed {
         Armed {
             boot: self.boot,
             device: ManuallyDrop::new(self.device),
@@ -156,7 +161,7 @@ impl Prepared {
 }
 
 /// Interrupt resources that may be visible to device hardware.
-pub struct Armed {
+pub(crate) struct Armed {
     boot: BootIdentity,
     device: ManuallyDrop<DeviceRef>,
     domain: ManuallyDrop<Option<Domain>>,
@@ -164,18 +169,40 @@ pub struct Armed {
 }
 
 impl Armed {
-    pub const fn boot(&self) -> BootIdentity {
+    pub(crate) const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
-    pub const fn routing(&self) -> &Routing {
+    pub(crate) const fn routing(&self) -> &Routing {
         &self.routing
+    }
+
+    pub(crate) fn chip(&self) -> Chip {
+        self.routing.dp().chip()
+    }
+
+    pub(super) fn device(&self) -> &DeviceRef {
+        &self.device
+    }
+
+    /// The firmware-ready gate requires the actual allocated hybrid
+    /// domain. Handler registration and enablement occur during HIF
+    /// startup, after the WLAN configuration has been acknowledged.
+    pub(crate) fn confirm_firmware_msi(
+        &self,
+        boot: &mut Boot<'_>,
+    ) -> core::result::Result<(), firmware_boot::Error> {
+        let origin = boot.identity();
+        if self.boot != origin.boot || self.chip() != Chip::Qcn6432 {
+            return Err(firmware_boot::Error::WrongHif);
+        }
+        boot.confirm_msi(origin)
     }
 
     /// # Safety
     /// All original CE and DP registrations have been destroyed; group
     /// proof establishes device quiescence. A failed proof retains owner.
-    pub unsafe fn release(self, proof: &GroupDrained<'_>) -> core::result::Result<(), Self> {
+    pub(crate) unsafe fn release(self, proof: &GroupDrained<'_>) -> core::result::Result<(), Self> {
         if !proof.quiesced().contains(self.boot) {
             return Err(self);
         }
