@@ -22,6 +22,16 @@ impl MessageId {
     pub const MGMT_TX_COMPLETE: Self = Self(0x7006);
     pub const SCAN: Self = Self(0x3001);
     pub const STOP_SCAN: Self = Self(0x3002);
+    pub const VDEV_CREATE: Self = Self(0x5001);
+    pub const VDEV_DELETE: Self = Self(0x5002);
+    pub const VDEV_START: Self = Self(0x5003);
+    pub const VDEV_RESTART: Self = Self(0x5004);
+    pub const VDEV_UP: Self = Self(0x5005);
+    pub const VDEV_STOP: Self = Self(0x5006);
+    pub const VDEV_DOWN: Self = Self(0x5007);
+    pub const VDEV_STARTED: Self = Self(0x5001);
+    pub const VDEV_STOPPED: Self = Self(0x5002);
+    pub const VDEV_DELETED: Self = Self(0x5006);
 
     #[must_use = "the identifier must fit the wire field"]
     pub const fn new(value: u32) -> Option<Self> {
