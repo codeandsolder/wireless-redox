@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! CE streaming packet mappings using the target kernel's skb and DMA APIs.
+//!
+//! The platform keeps the original bound device alive for the lifetime of
+//! every mapping. The CE owner holds mapped packets until terminal completion
+//! or fenced retirement; ordinary destruction before publication unmaps them.
+//! RX returns a different CPU-only type after unmapping the original extent.
+
+use core::{marker::PhantomData, num::NonZeroU16, ptr::NonNull};
+use kernel::{
+    bindings::{device, sk_buff},
+    device::{Bound, Device},
+    dma::DataDirection,
+    prelude::*,
+};
+use wireless_ath12k::{
+    ce_owner::{Buffer, SyncFailure},
+    ce_wire::Window,
+};
+
+unsafe extern "C" {
+    fn wireless_redox_skb_alloc(bytes: u32) -> *mut sk_buff;
+    fn wireless_redox_skb_free(packet: *mut sk_buff);
+    fn wireless_redox_skb_data(packet: *mut sk_buff) -> *mut u8;
+    fn wireless_redox_skb_tailroom(packet: *const sk_buff) -> u32;
+    fn wireless_redox_skb_put(packet: *mut sk_buff, bytes: u32);
+    fn wireless_redox_dma_map_single(
+        device: *mut device,
+        data: *mut u8,
+        bytes: u32,
+        direction: u32,
+        address: *mut u64,
+    ) -> c_int;
+    fn wireless_redox_dma_unmap_single(
+        device: *mut device,
+        address: u64,
+        bytes: u32,
+        direction: u32,
+    );
+}
+
+/// Borrowed raw device access for the narrow streaming DMA C ABI.
+/// The platform registration adapter supplies the original device pointer.
+#[derive(Clone, Copy)]
+pub struct DeviceRef<'a> {
+    raw: NonNull<device>,
+    _bound: PhantomData<&'a Device<Bound>>,
+}
+
+impl<'a> DeviceRef<'a> {
+    /// # Safety
+    /// The pointer must be the same device as the live bound reference.
+    /// The platform must keep its DMA configuration and device binding
+    /// intact until all mappings have been retired.
+    pub unsafe fn from_raw(raw: *mut device, _bound: &'a Device<Bound>) -> Result<Self> {
+        Ok(Self {
+            raw: NonNull::new(raw).ok_or(EINVAL)?,
+            _bound: PhantomData,
+        })
+    }
+}
+
+/// A fresh, uniquely owned linear skb. Never expose a mutable slice while
+/// a streaming DMA mapping exists.
+struct Packet {
+    raw: NonNull<sk_buff>,
+    data: NonNull<u8>,
+    capacity: u32,
+}
+
+impl Packet {
+    fn allocate(bytes: NonZeroU16) -> Result<Self> {
+        // SAFETY: dev_alloc_skb returns a new linear, unshared skb, or null.
+        let raw = NonNull::new(unsafe { wireless_redox_skb_alloc(u32::from(bytes.get())) })
+            .ok_or(ENOMEM)?;
+        // SAFETY: raw is the uniquely owned fresh skb, with zero data length.
+        let data = NonNull::new(unsafe { wireless_redox_skb_data(raw.as_ptr()) });
+        // SAFETY: the skb is still live and no other owner can change it.
+        let capacity = unsafe { wireless_redox_skb_tailroom(raw.as_ptr()) };
+        let Some(data) = data.filter(|data| data.as_ptr().addr().is_multiple_of(4)) else {
+            // SAFETY: this is the only owner of the never-mapped skb.
+            unsafe { wireless_redox_skb_free(raw.as_ptr()) };
+            return Err(EINVAL);
+        };
+        let packet = Self {
+            raw,
+            data,
+            capacity,
+        };
+        if capacity < u32::from(bytes.get()) {
+            return Err(EINVAL);
+        }
+        Ok(packet)
+    }
+
+    /// Initialize only the extent that will be mapped. RX uses the original
+    /// tailroom, including allocator padding: a malformed completion must
+    /// never make Rust read uninitialized bytes.
+    fn initialize(&mut self, bytes: NonZeroU16) -> Result<&mut [u8]> {
+        if u32::from(bytes.get()) > self.capacity {
+            return Err(EINVAL);
+        }
+        let count = usize::from(bytes.get());
+        // SAFETY: unique unmapped allocation, checked linear extent, u8
+        // alignment. Initialize every byte before forming a Rust slice.
+        unsafe {
+            self.data.as_ptr().write_bytes(0, count);
+            Ok(core::slice::from_raw_parts_mut(self.data.as_ptr(), count))
+        }
+    }
+
+    fn set_length(&mut self, bytes: u16) {
+        // SAFETY: all callers have bounded length by the original tailroom,
+        // this skb is uniquely owned, linear and unmapped with zero length.
+        unsafe { wireless_redox_skb_put(self.raw.as_ptr(), u32::from(bytes)) };
+    }
+}
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        // SAFETY: sole skb owner, and its streaming mapping (if any) is
+        // retired before Packet destruction.
+        unsafe { wireless_redox_skb_free(self.raw.as_ptr()) };
+    }
+}
+
+/// The exact streaming mapping. Its destructor always uses the same device,
+/// address, size and direction as the successful map.
+struct Mapping<'a> {
+    device: DeviceRef<'a>,
+    address: u64,
+    bytes: NonZeroU16,
+    direction: DataDirection,
+}
+
+impl<'a> Mapping<'a> {
+    fn new(
+        device: DeviceRef<'a>,
+        packet: &mut Packet,
+        bytes: NonZeroU16,
+        direction: DataDirection,
+    ) -> Result<Self> {
+        if u32::from(bytes.get()) > packet.capacity {
+            return Err(EINVAL);
+        }
+        let mut address = 0;
+        // SAFETY: packet is uniquely owned and contains a checked initialized
+        // linear extent. DeviceRef retains the exact DMA-capable device.
+        // The helper reports mapping_error before returning success.
+        kernel::error::to_result(unsafe {
+            wireless_redox_dma_map_single(
+                device.raw.as_ptr(),
+                packet.data.as_ptr(),
+                u32::from(bytes.get()),
+                direction as u32,
+                &mut address,
+            )
+        })?;
+        Ok(Self {
+            device,
+            address,
+            bytes,
+            direction,
+        })
+    }
+
+    fn window(&self) -> Result<Window> {
+        Window::new(self.address, self.bytes).map_err(|_| EOVERFLOW)
+    }
+}
+
+impl Drop for Mapping<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the guard owns precisely one successful map; the caller
+        // retains it while the device can access it. All arguments match map.
+        unsafe {
+            wireless_redox_dma_unmap_single(
+                self.device.raw.as_ptr(),
+                self.address,
+                u32::from(self.bytes.get()),
+                self.direction as u32,
+            )
+        };
+    }
+}
+
+/// Device-owned TX bytes. The field order retires the DMA map before the skb.
+pub struct Tx<'a> {
+    _mapping: Mapping<'a>,
+    _packet: Packet,
+}
+
+impl<'a> Tx<'a> {
+    /// Encode straight into initialized skb storage, then map only the
+    /// transmitted bytes. Failure drops any never-published resources.
+    pub fn prepare(
+        device: DeviceRef<'a>,
+        bytes: NonZeroU16,
+        encode: impl FnOnce(&mut [u8]) -> Result,
+    ) -> Result<Buffer<Self>> {
+        let mut packet = Packet::allocate(bytes)?;
+        encode(packet.initialize(bytes)?)?;
+        packet.set_length(bytes.get());
+        let mapping = Mapping::new(device, &mut packet, bytes, DataDirection::ToDevice)?;
+        let window = mapping.window()?;
+        Ok(Buffer::new(
+            window,
+            Self {
+                _mapping: mapping,
+                _packet: packet,
+            },
+        ))
+    }
+}
+
+/// RX mapping, inaccessible to the CPU until completion and unmap.
+pub struct Rx<'a> {
+    mapping: Mapping<'a>,
+    packet: Packet,
+}
+
+impl<'a> Rx<'a> {
+    /// Use the actual linear tailroom returned by the kernel, not just
+    /// the requested pipe buffer size, exactly as the reference CE driver.
+    pub fn prepare(device: DeviceRef<'a>, bytes: NonZeroU16) -> Result<Buffer<Self>> {
+        let mut packet = Packet::allocate(bytes)?;
+        let extent = u16::try_from(packet.capacity)
+            .ok()
+            .and_then(NonZeroU16::new)
+            .ok_or(EOVERFLOW)?;
+        packet.initialize(extent)?;
+        let mapping = Mapping::new(device, &mut packet, extent, DataDirection::FromDevice)?;
+        let window = mapping.window()?;
+        Ok(Buffer::new(window, Self { mapping, packet }))
+    }
+
+    /// Pass directly to Received::sync. Unmap even malformed completions,
+    /// but do not expose any data for an invalid reported length.
+    pub fn complete(
+        self,
+        window: Window,
+        length: Option<NonZeroU16>,
+    ) -> core::result::Result<CpuPacket, SyncFailure<Self, Error>> {
+        if self.mapping.window().ok() != Some(window)
+            || length.is_some_and(|length| length.get() > window.bytes())
+        {
+            return Err(SyncFailure {
+                reason: EINVAL,
+                owner: self,
+            });
+        }
+        let Self {
+            mapping,
+            mut packet,
+        } = self;
+        drop(mapping);
+        let bytes = length.map_or(0, NonZeroU16::get);
+        packet.set_length(bytes);
+        Ok(CpuPacket { packet, bytes })
+    }
+}
+
+/// Unmapped packet with only the validated completed data visible to Rust.
+pub struct CpuPacket {
+    packet: Packet,
+    bytes: u16,
+}
+
+impl CpuPacket {
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: this distinct owner is created only after unmapping.
+        // All bytes in the original extent were initialized before map,
+        // and the validated completion length is bounded by that extent.
+        unsafe { core::slice::from_raw_parts(self.packet.data.as_ptr(), usize::from(self.bytes)) }
+    }
+}

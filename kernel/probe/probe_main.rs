@@ -14,6 +14,13 @@ use wireless_mac80211::pmf::{self, Peer, Plan};
 #[path = "../adapter/ce.rs"]
 mod ce;
 
+#[allow(
+    dead_code,
+    reason = "compile-only kernel streaming adapter qualification"
+)]
+#[path = "../adapter/streaming.rs"]
+mod streaming;
+
 module! {
     type: WirelessRedoxProbe,
     name: "wireless_redox_probe",

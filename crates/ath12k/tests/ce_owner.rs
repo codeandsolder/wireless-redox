@@ -640,14 +640,20 @@ fn synchronized_ce_rx_delivers_htc_and_accounts_for_credits_once() -> Result<(),
     let received = receive_frame(identity, frame, 19)?;
     assert_eq!(received.identity(), identity);
     let error = received
-        .sync(|_, _| Err::<(), _>("sync failed"))
+        .sync(|owner, _, _| {
+            Err::<(), _>(ce_owner::SyncFailure {
+                reason: "sync failed",
+                owner,
+            })
+        })
         .err()
         .ok_or("failed sync")?;
-    let cpu = check(error.received.sync(|bytes, window| {
+    let cpu = check(error.received.sync(|bytes, window, length| {
         assert_eq!(bytes.len(), usize::from(window.bytes()));
-        Ok::<(), String>(())
+        assert_eq!(length.map(NonZeroU16::get), Some(19));
+        Ok::<_, ce_owner::SyncFailure<_, String>>(bytes.into_boxed_slice())
     }))?;
-    let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
+    let delivered = cpu.dispatch(&mut transport, AsRef::as_ref, |event| {
         assert_eq!(
             event,
             Inbound::Service {
@@ -660,7 +666,7 @@ fn synchronized_ce_rx_delivers_htc_and_accounts_for_credits_once() -> Result<(),
     });
     check(delivered.result)?;
     assert_eq!(transport.available(endpoint), 10);
-    assert_eq!(delivered.buffer.into_owner().len(), 2048);
+    assert_eq!(delivered.owner.len(), 2048);
     Ok(())
 }
 
@@ -693,13 +699,17 @@ fn ce_rx_rejects_bad_origins_and_lengths_without_credit_mutation() -> Result<(),
         ),
     ] {
         let received = receive_frame(origin, frame.clone(), length)?;
-        let cpu = check(received.sync(|_, _| Ok::<(), String>(())))?;
+        let cpu =
+            check(received.sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)))?;
         let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |_| ());
         assert_eq!(delivered.result, Err(expected));
-        assert_eq!(delivered.buffer.into_owner().len(), 2048);
+        assert_eq!(delivered.owner.len(), 2048);
         assert_eq!(transport.available(endpoint), 8);
     }
-    let cpu = check(receive_frame(identity, frame, 16)?.sync(|_, _| Ok::<(), String>(())))?;
+    let cpu = check(
+        receive_frame(identity, frame, 16)?
+            .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
+    )?;
     let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
         assert_eq!(event, transport::Inbound::Credits);
     });
@@ -713,7 +723,7 @@ fn ce5_raw_htt_bypasses_htc_framing() -> Result<(), String> {
     let (mut transport, _) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
     let cpu = check(
         receive_frame(Identity { pipe: 5, ..PIPE }, vec![0xff, 1, 2, 3], 4)?
-            .sync(|_, _| Ok::<(), String>(())),
+            .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
     )?;
     let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
         assert_eq!(event, transport::Inbound::RawHtt(&[0xff, 1, 2, 3]));
