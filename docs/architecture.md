@@ -53,3 +53,14 @@ Full reference audit and work packages are in Notion:
 https://app.notion.com/p/429f74be902081e3a0f6ee35bf6a6e54
 https://app.notion.com/p/429f74be902081bebc85f76653452793
 The expanded native wireless scope supersedes the earlier driver-only proposal.
+
+## Firmware VDEV ownership
+
+A VDEV lane is bound to the boot and allocated VIF incarnation. Reserve and
+encode first, publish only on transport acceptance, and correlate the expected
+firmware event before advancing acknowledged transitions. Create, up and down
+are submission-only commands; the lane does not itself authorize data traffic.
+Channel restart requires an up VDEV; beacon/CSA policy and up refresh remain
+caller responsibilities. A missing or failed firmware completion fences the
+incarnation until recovery; deleting an ID does not replace the device's
+obligation to drain peer, event and DMA owners before reusing it.

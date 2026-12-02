@@ -693,3 +693,14 @@ All 1024 PPT entries per radio are rewritten, including zero for unused
 slots, eliminating stale addresses outside a new profile after recovery.
 The actual Wave 7 target mapping and hardware cookie-conversion behavior
 remain target qualification items.
+
+## Qualcomm VDEV command oracle
+
+`scripts/wmi-vdev-parity.sh` accepts the pinned backports archive, scratch
+and Cargo target directories, and the configured compiler command. It extracts
+original ath12k WMI command builders and compares 3,696 serialized commands
+(528 parameter sets across create, start, up, restart, down, stop and delete).
+The inputs exercise radio IDs, interface types, SSIDs, stream counts, MBSSID,
+MLO partner arrays, puncturing and HE/EHT channel-center transformations.
+The Rust lifecycle tests separately cover ownership, completion correlation,
+monitor ordering, cancellation, timeout and malformed event handling.
