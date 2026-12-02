@@ -389,15 +389,15 @@ impl<'a, T> Pool<'a, T> {
     /// A failed write, full ring or exhausted cookie pool retains both
     /// owners in the request. Queue replacement, wrong origin, wrong
     /// geometry and invalid ring progress reject publication.
-    pub fn reinject<B: SourceIo, Q, E, K>(
+    pub fn reinject<B: SourceIo, Q, E, K, S: rx_link::StateStorage>(
         &mut self,
-        links: &mut rx_link::Pool<'_>,
+        links: &mut rx_link::Pool<S>,
         queue: &reo::Queue<Q>,
         live: &Live<'_, '_, K>,
         ring: &mut Source<B>,
         pending: &mut Option<rx_reinject::Request<T>>,
         write: impl FnOnce(
-            &rx_link::Pool<'_>,
+            &rx_link::Pool<S>,
             &rx_link::FragmentLink,
             &mut B,
             Slot,

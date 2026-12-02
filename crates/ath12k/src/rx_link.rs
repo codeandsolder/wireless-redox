@@ -379,38 +379,39 @@ pub enum State {
     Host(NonZeroU64),
 }
 
+/// Storage may be a borrowed slice in tests or an owned kernel allocation.
+/// Runtime workers do not borrow their state from the setup stack.
+pub trait StateStorage: AsRef<[State]> + AsMut<[State]> {}
+
+impl<S: AsRef<[State]> + AsMut<[State]>> StateStorage for S {}
+
 /// One origin's coherent bank state. The outer adapter owns the allocation
 /// until every producer is quiesced; this state machine never unmaps it.
 #[derive(Debug)]
-pub struct Pool<'a> {
+pub struct Pool<S> {
     boot: BootIdentity,
     bank: Bank,
     manager: u8,
-    slots: &'a mut [State],
+    slots: S,
     serial: u64,
 }
 
-impl<'a> Pool<'a> {
+impl<S: StateStorage> Pool<S> {
     /// # Errors
     /// Requires the exact caller-owned slot storage, a device idle-list
     /// manager in the hardware domain and previously vacant state.
     /// Initialize once before publishing the idle list.
-    pub fn new(
-        boot: BootIdentity,
-        bank: Bank,
-        manager: u8,
-        slots: &'a mut [State],
-    ) -> Result<Self, Error> {
+    pub fn new(boot: BootIdentity, bank: Bank, manager: u8, mut slots: S) -> Result<Self, Error> {
         if !(1..=3).contains(&manager) {
             return Err(Error::WrongManager);
         }
-        if slots.len() != usize::from(bank.slots()) {
+        if slots.as_ref().len() != usize::from(bank.slots()) {
             return Err(Error::InvalidStorage);
         }
-        if slots.iter().any(|state| *state != State::Vacant) {
+        if slots.as_ref().iter().any(|state| *state != State::Vacant) {
             return Err(Error::OccupiedStorage);
         }
-        slots.fill(State::Device);
+        slots.as_mut().fill(State::Device);
         Ok(Self {
             boot,
             bank,
@@ -418,6 +419,11 @@ impl<'a> Pool<'a> {
             slots,
             serial: 0,
         })
+    }
+
+    #[must_use = "inspect retained bank ownership without changing it"]
+    pub fn states(&self) -> &[State] {
+        self.slots.as_ref()
     }
 
     /// Retire the entire old bank only once every producer has been fenced.
@@ -429,7 +435,7 @@ impl<'a> Pool<'a> {
         if !proof.contains(self.boot) {
             return Err(Error::WrongOrigin);
         }
-        self.slots.fill(State::Vacant);
+        self.slots.as_mut().fill(State::Vacant);
         Ok(())
     }
 
@@ -447,7 +453,7 @@ impl<'a> Pool<'a> {
             return Err(Error::WrongManager);
         }
         let index = usize::from(self.bank.resolve(address)?);
-        if self.slots[index] != State::Device {
+        if self.slots.as_ref()[index] != State::Device {
             return Err(Error::AlreadyClaimed);
         }
         let serial = self
@@ -468,7 +474,7 @@ impl<'a> Pool<'a> {
             Err(reason) => return Err(ClaimError { reason, arrival }),
         };
         self.serial = serial.get();
-        self.slots[index] = State::Host(serial);
+        self.slots.as_mut()[index] = State::Host(serial);
         Ok(Claim {
             origin: arrival.origin,
             address,
@@ -483,7 +489,9 @@ impl<'a> Pool<'a> {
             return Err(Error::WrongOrigin);
         }
         let index = usize::from(self.bank.resolve(claim.address)?);
-        if claim.address.manager != self.manager || self.slots[index] != State::Host(claim.serial) {
+        if claim.address.manager != self.manager
+            || self.slots.as_ref()[index] != State::Host(claim.serial)
+        {
             return Err(Error::StaleClaim);
         }
         Ok(index)
@@ -497,8 +505,8 @@ impl<'a> Pool<'a> {
         self.check_claim(&link.claim)
     }
 
-    pub(crate) const fn publish_fragment(&mut self, index: usize) {
-        self.slots[index] = State::Device;
+    pub(crate) fn publish_fragment(&mut self, index: usize) {
+        self.slots.as_mut()[index] = State::Device;
     }
 
     /// Publish independent link returns with one ordered doorbell. The
@@ -548,7 +556,7 @@ impl<'a> Pool<'a> {
             };
             match ring.stage(|io, slot| write(io, slot, &bytes)) {
                 Ok(true) => {
-                    self.slots[index] = State::Device;
+                    self.slots.as_mut()[index] = State::Device;
                     *request = None;
                 }
                 Ok(false) => {
@@ -588,8 +596,8 @@ impl<M: Words> BankMemory<M> {
     ///
     /// # Errors
     /// Rejects stale generations, wrong addresses and incorrect word counts.
-    pub fn new(
-        pool: &Pool<'_>,
+    pub fn new<S: StateStorage>(
+        pool: &Pool<S>,
         boot: BootIdentity,
         region: DmaRegion,
         memory: M,
@@ -611,7 +619,11 @@ impl<M: Words> BankMemory<M> {
         })
     }
 
-    fn offset(&self, pool: &Pool<'_>, claim: &Claim) -> Result<u32, MemoryError<M::Error>> {
+    fn offset<S: StateStorage>(
+        &self,
+        pool: &Pool<S>,
+        claim: &Claim,
+    ) -> Result<u32, MemoryError<M::Error>> {
         if pool.boot != self.boot {
             return Err(MemoryError::Link(Error::WrongOrigin));
         }
@@ -626,9 +638,9 @@ impl<M: Words> BankMemory<M> {
     ///
     /// # Errors
     /// Wrong or stale ownership, invalid extent, or a failed DMA word read.
-    pub fn snapshot(
+    pub fn snapshot<S: StateStorage>(
         &mut self,
-        pool: &Pool<'_>,
+        pool: &Pool<S>,
         claim: &Claim,
     ) -> Result<Descriptor, MemoryError<M::Error>> {
         let start = self.offset(pool, claim)?;
@@ -649,9 +661,9 @@ impl<M: Words> BankMemory<M> {
     ///
     /// # Errors
     /// Wrong or stale ownership, invalid extent, or a failed DMA word write.
-    pub fn replace_entries(
+    pub fn replace_entries<S: StateStorage>(
         &mut self,
-        pool: &Pool<'_>,
+        pool: &Pool<S>,
         link: &FragmentLink,
         entries: &[u8; 96],
     ) -> Result<(), MemoryError<M::Error>> {
@@ -772,10 +784,10 @@ impl<'a> Chain<'a> {
     /// # Errors
     /// Wrong bank, cycle, exhausted storage or read failure preserve all
     /// already acquired claims and the pending input for recovery/retry.
-    pub fn advance<E>(
+    pub fn advance<E, S: StateStorage>(
         &mut self,
-        pool: &mut Pool<'_>,
-        read: impl FnOnce(&Pool<'_>, &Claim) -> Result<Descriptor, E>,
+        pool: &mut Pool<S>,
+        read: impl FnOnce(&Pool<S>, &Claim) -> Result<Descriptor, E>,
     ) -> Result<bool, StepError<E>> {
         if self.phase != Phase::Reading {
             return Err(StepError::Chain(ChainError::NotReady));

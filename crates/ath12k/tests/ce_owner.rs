@@ -2262,7 +2262,9 @@ fn full_idle_list_publishes_all_registered_descriptors_once() -> Result<(), Stri
         check(DmaRegion::new(0x7100_0000, 16383 * 128))?,
     ];
     let ring = check(DmaRegion::new(0x7200_0000, 32768 * 8))?;
-    let mut slots = vec![State::Vacant; 32767];
+    let mut slots = [const { None }; dp_idle::MAX_BANKS];
+    slots[0] = Some(vec![State::Vacant; 16384]);
+    slots[1] = Some(vec![State::Vacant; 16383]);
     let mut io = DpIo::default();
     let plan = check(dp_idle::Plan::new(&hardware, 2, ring, &banks))?;
     let params = plan.parameters();
@@ -2318,14 +2320,43 @@ fn full_idle_list_publishes_all_registered_descriptors_once() -> Result<(), Stri
             .count(),
         32767
     );
-    assert!(slots.iter().all(|slot| *slot == State::Device));
+    assert!(slots.iter().all(Option::is_none));
+    check_idle_retirement(&mut idle, &hardware)
+}
+
+fn check_idle_retirement(
+    idle: &mut wireless_ath12k::dp_idle::Initialized<Vec<wireless_ath12k::rx_link::State>>,
+    hardware: &wireless_ath12k::dp_hw::Initialized,
+) -> Result<(), String> {
+    use wireless_ath12k::{dp_idle, rx_link::State};
+    for bank in 0..2 {
+        assert!(
+            idle.pool_mut(bank)
+                .ok_or("pool")?
+                .states()
+                .iter()
+                .all(|slot| *slot == State::Device)
+        );
+    }
+    let wrong = check(quiescence::fenced(STALE.boot))?;
+    assert_eq!(
+        idle.retire(wrong.quiesced().ok_or("fence")?),
+        Err(dp_idle::Error::Link(
+            wireless_ath12k::rx_link::Error::WrongOrigin
+        ))
+    );
+    assert!(idle.matches(hardware));
+    let recovery = check(quiescence::fenced(PIPE.boot))?;
+    check(idle.retire(recovery.quiesced().ok_or("fence")?))?;
+    assert!(!idle.matches(hardware));
+    assert!(idle.pool_mut(0).is_none());
     Ok(())
 }
 
 #[test]
 fn idle_list_validates_storage_and_fails_closed_at_every_io_boundary() -> Result<(), String> {
     use wireless_ath12k::{
-        dp_idle::{self, Error, InitError},
+        dp_idle::{self, Error},
         rx_link::{self, State},
         srng_hw::{self, DmaRegion},
     };
@@ -2358,33 +2389,174 @@ fn idle_list_validates_storage_and_fails_closed_at_every_io_boundary() -> Result
         dp_idle::Plan::new(&hardware, 0, ring, &banks[..1]).err(),
         Some(Error::Capacity)
     );
-    let mut slots = [State::Vacant; 3];
     let plan = || dp_idle::Plan::new(&hardware, 0, ring, &banks);
+    let mut slots = idle_storage();
+    slots[0] = Some(vec![State::Vacant; 1]);
     assert_eq!(
-        check(plan())?.prepare(&mut slots[..2]).err(),
+        check(plan())?.prepare(&mut slots).err(),
         Some(Error::Link(rx_link::Error::InvalidStorage))
     );
-    slots[2] = State::Device;
+    slots = idle_storage();
+    slots[1] = Some(vec![State::Device]);
     assert_eq!(
         check(plan())?.prepare(&mut slots).err(),
         Some(Error::Link(rx_link::Error::OccupiedStorage))
     );
-    assert_eq!(slots, [State::Vacant, State::Vacant, State::Device]);
-    slots.fill(State::Vacant);
+    assert_eq!(slots[0].as_deref(), Some([State::Vacant; 2].as_slice()));
+    assert_eq!(slots[1].as_deref(), Some([State::Device].as_slice()));
+    exercise_idle_failures(plan)?;
+    Ok(())
+}
+
+fn idle_storage()
+-> [Option<Vec<wireless_ath12k::rx_link::State>>; wireless_ath12k::dp_idle::MAX_BANKS] {
+    use wireless_ath12k::rx_link::State;
+    let mut slots = [const { None }; wireless_ath12k::dp_idle::MAX_BANKS];
+    slots[0] = Some(vec![State::Vacant; 2]);
+    slots[1] = Some(vec![State::Vacant]);
+    slots
+}
+
+fn exercise_idle_failures(
+    plan: impl Fn() -> Result<wireless_ath12k::dp_idle::Plan, wireless_ath12k::dp_idle::Error>,
+) -> Result<(), String> {
+    use wireless_ath12k::{
+        dp_idle::{Error, InitError},
+        rx_link::State,
+    };
     let mut complete = DpIo::default();
-    let _initialized = check(check(check(plan())?.prepare(&mut slots))?.initialize(&mut complete))?;
+    let mut prepared = check(check(plan())?.prepare(&mut idle_storage()))?;
+    let _initialized = check(prepared.initialize(&mut complete))?;
+    assert!(prepared.pool(0).is_none());
+    assert!(matches!(
+        prepared.initialize(&mut complete),
+        Err(InitError::Invalid(Error::Attempted))
+    ));
+    let recovery = check(quiescence::fenced(PIPE.boot))?;
+    let proof = recovery.quiesced().ok_or("fence")?;
     for failure in 0..complete.trace.len() {
         let mut io = DpIo {
             trace: Vec::new(),
             fail_at: Some(failure),
         };
-        slots.fill(State::Vacant);
+        let mut slots = idle_storage();
+        let mut prepared = check(check(plan())?.prepare(&mut slots))?;
+        assert!(slots.iter().all(Option::is_none));
         assert!(matches!(
-            check(check(plan())?.prepare(&mut slots))?.initialize(&mut io),
+            prepared.initialize(&mut io),
             Err(InitError::Io("bus"))
         ));
         assert_eq!(io.trace, complete.trace[..failure]);
-        assert!(slots.iter().all(|slot| *slot == State::Device));
+        assert!(matches!(
+            prepared.initialize(&mut io),
+            Err(InitError::Invalid(Error::Attempted))
+        ));
+        for bank in 0..2 {
+            assert!(
+                prepared
+                    .pool(bank)
+                    .ok_or("pool")?
+                    .states()
+                    .iter()
+                    .all(|slot| *slot == State::Device)
+            );
+        }
+        check(prepared.retire(proof))?;
+        for bank in 0..2 {
+            assert!(
+                prepared
+                    .pool(bank)
+                    .ok_or("pool")?
+                    .states()
+                    .iter()
+                    .all(|slot| *slot == State::Vacant)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn exact_regions<const N: usize>(
+    bytes: [u32; N],
+    next: &mut u64,
+) -> Result<[wireless_ath12k::srng_hw::DmaRegion; N], String> {
+    use wireless_ath12k::srng_hw::DmaRegion;
+    let mut regions = [check(DmaRegion::new(*next, 4))?; N];
+    for (region, bytes) in regions.iter_mut().zip(bytes) {
+        *region = check(DmaRegion::new(*next, bytes))?;
+        *next += u64::from(bytes).next_multiple_of(4096);
+    }
+    Ok(regions)
+}
+
+#[test]
+fn profile_allocation_inventory_matches_every_hardware_plan() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip, dp_hw, dp_idle, dp_lmac, dp_resources, qmi_target::DeviceMemory,
+        srng_hw::DmaRegion, wmi_init::MemoryProfile,
+    };
+    let endpoint = Endpoint::new(1).ok_or("endpoint")?;
+    let cmem = check(dp_hw::Cmem::new(
+        PIPE.boot,
+        DeviceMemory {
+            start: 0x0010_0000,
+            size: 4096,
+        },
+    ))?;
+    assert_eq!(dp_resources::READ_POINTER_BYTES, 828);
+    assert_eq!(dp_resources::WRITE_POINTER_BYTES, 188);
+    for chip in [Chip::Ipq5332, Chip::Qcn6432] {
+        for profile in [
+            MemoryProfile::Default,
+            MemoryProfile::Low512,
+            MemoryProfile::Low256,
+        ] {
+            let init = wmi_fixture::profile_plan(PIPE.boot, endpoint, chip, profile)?;
+            let layout = check(dp_resources::Layout::new(profile))?;
+            assert_eq!(
+                layout.coherent_bytes(),
+                if profile == MemoryProfile::Default {
+                    9_979_388
+                } else {
+                    7_437_372
+                }
+            );
+            assert_eq!(layout.link_counts, [16384, 16383]);
+            assert_eq!(layout.idle, [262_144, 2_097_152, 2_097_024]);
+            let mut next = 0x3000_0000;
+            let umac = exact_regions(layout.umac, &mut next)?;
+            let lmac = exact_regions(layout.lmac, &mut next)?;
+            let [write_pointers] = exact_regions([layout.write_pointers], &mut next)?;
+            let [idle, first, second] = exact_regions(layout.idle, &mut next)?;
+            let memory = dp_hw::Memory {
+                rings: umac,
+                read_pointers: check(DmaRegion::new(
+                    0x1004_0000,
+                    dp_resources::READ_POINTER_BYTES,
+                ))?,
+                msi: wmi_fixture::dp_memory(chip)?.msi,
+            };
+            let mut io = DpIo::default();
+            let hardware =
+                check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
+            for (ring, region) in hardware.rings().iter().zip(umac) {
+                assert_eq!(ring.ring, region);
+                assert_eq!(ring.geometry.words() * 4, region.bytes());
+            }
+            let lmac = check(dp_lmac::Plan::new(
+                &hardware,
+                dp_lmac::Memory {
+                    rings: lmac,
+                    write_pointers,
+                },
+            ))?;
+            for (ring, bytes) in lmac.rings().iter().zip(layout.lmac) {
+                assert_eq!(ring.memory.bytes(), bytes);
+            }
+            let idle = check(dp_idle::Plan::new(&hardware, 0, idle, &[first, second]))?;
+            assert_eq!(idle.parameters().geometry.capacity(), 32767);
+            assert_eq!(idle.parameters().ring.bytes(), layout.idle[0]);
+        }
     }
     Ok(())
 }
