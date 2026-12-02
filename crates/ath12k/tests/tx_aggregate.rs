@@ -97,7 +97,7 @@ impl Drop for Resource<'_> {
 }
 
 fn ordinary_packet_uses_same_pool<E: Debug>(
-    pool: &mut Pool<Owner<u32, E>, &mut [OwnerSlot<Owner<u32, E>>]>,
+    pool: &mut Pool<Owner<u32, E>, impl wireless_ath12k::cookie_pool::Storage<Owner<u32, E>>>,
     ring: &mut Source<Backend>,
     backend: &Backend,
     directory: &Directory<'_>,
