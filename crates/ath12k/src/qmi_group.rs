@@ -20,11 +20,9 @@ use crate::{
 pub struct Member {
     /// Exact current QRTR service identity.
     pub origin: Identity,
-    /// Stable physical descriptor-device index, independent of chip ID and WSI order.
-    pub device_index: u8,
     /// Firmware chip identifier.
     pub chip_id: u8,
-    /// Position in the WSI hardware-link ordering.
+    /// Physical device index in WSI order, distinct from firmware chip and link IDs.
     pub wsi_index: u8,
     /// Radio count from the platform profile if PHY discovery is unavailable.
     pub default_radios: NonZeroU8,
@@ -76,8 +74,6 @@ pub enum Error {
     Topology(qmi_host::Error),
     /// Services do not exactly cover the current physical boot inventory.
     InventoryMismatch,
-    /// A descriptor-device index is out of range or assigned twice.
-    InvalidDeviceIndex,
     /// QRTR service identity is not part of the current group.
     UnknownService,
     /// The capability barrier is no longer collecting or ready as required.
@@ -153,13 +149,7 @@ impl Group {
                     )));
                 }
             }
-            let slot = boots
-                .get_mut(usize::from(member.device_index))
-                .ok_or(Error::InvalidDeviceIndex)?;
-            if slot.is_some() {
-                return Err(Error::InvalidDeviceIndex);
-            }
-            *slot = Some(member.origin.boot);
+            boots[usize::from(member.wsi_index)] = Some(member.origin.boot);
             inventory[index] = Some(*member);
         }
         if &boots != physical.boots() {
@@ -310,7 +300,7 @@ impl Group {
     }
 
     /// One authoritative physical inventory shared by startup, peer ownership,
-    /// packet routing and recovery. WSI ordering does not renumber it.
+    /// packet routing and recovery. Physical device indices are WSI indices.
     #[must_use = "use the same boot inventory for all group owners"]
     pub const fn inventory(&self) -> &Inventory {
         &self.physical

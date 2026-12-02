@@ -5,16 +5,22 @@
 //! Zero-budget NAPI polls are TX-only, including no page-pool operations.
 
 use crate::{
+    platform_lifecycle::MAX_DEVICES,
     rx_owner::{Mapping, Reaped},
-    rx_route::LINKS,
 };
 
+/// Failure to account descriptor work or originating-device refill obligations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Poll packet or descriptor budget is exhausted.
     Exhausted,
+    /// Physical origin index is outside the supported WSI inventory.
     InvalidOrigin,
+    /// Refill or accounting addition would overflow.
     Overflow,
+    /// Refill completion exceeds the outstanding obligation.
     InvalidRefill,
+    /// Descriptor or processing batch has an invalid extent.
     InvalidBatch,
 }
 
@@ -28,10 +34,11 @@ pub struct Budget {
     consumed: u32,
     completed: u32,
     invalid: u32,
-    refill: [u32; LINKS],
+    refill: [u32; MAX_DEVICES],
 }
 
 impl Budget {
+    /// Construct independent packet and descriptor budgets with no refill debt.
     #[must_use = "track descriptor and packet work for this poll"]
     pub const fn new(packets: u32, descriptor_limit: u32) -> Self {
         Self {
@@ -40,42 +47,49 @@ impl Budget {
             consumed: 0,
             completed: 0,
             invalid: 0,
-            refill: [0; LINKS],
+            refill: [0; MAX_DEVICES],
         }
     }
 
+    /// Whether another destination descriptor can be consumed.
     #[must_use = "do not consume another RX descriptor after either limit"]
     pub const fn can_consume(&self) -> bool {
         self.completed < self.packets && self.consumed < self.descriptor_limit
     }
 
+    /// Remaining logical packet budget.
     #[must_use = "carry packet budget between receive rings"]
     pub const fn remaining(&self) -> u32 {
         self.packets - self.completed
     }
 
+    /// Remaining destination descriptor budget.
     #[must_use = "bound batches by remaining descriptor work"]
     pub const fn descriptor_remaining(&self) -> u32 {
         self.descriptor_limit - self.consumed
     }
 
+    /// Number of logical packet units charged to this poll.
     #[must_use = "report logical MSDU work, including dropped terminal records"]
     pub const fn completed(&self) -> u32 {
         self.completed
     }
 
+    /// Number of physical destination descriptors consumed.
     #[must_use = "report physical descriptor work separately"]
     pub const fn consumed(&self) -> u32 {
         self.consumed
     }
 
+    /// Number of consumed entries classified as invalid.
     #[must_use = "diagnose malformed or unowned descriptor entries"]
     pub const fn invalid(&self) -> u32 {
         self.invalid
     }
 
+    /// Pending replacement buffers by originating physical WSI index.
     #[must_use = "replenish every originating device even without a complete MSDU"]
-    pub const fn refill(&self) -> &[u32; LINKS] {
+    pub const fn refill(&self) -> &[u32; MAX_DEVICES] {
         &self.refill
     }
 
@@ -156,11 +170,12 @@ impl Budget {
 /// successful publication repays debt. A budget transfers its accounting
 /// exactly once, including RX buffers dropped during admission.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Debt([u32; LINKS]);
+pub struct Debt([u32; MAX_DEVICES]);
 
 impl Debt {
+    /// Current unpublished replacement-buffer obligations.
     #[must_use = "retry only the outstanding originating-device work"]
-    pub const fn outstanding(&self) -> &[u32; LINKS] {
+    pub const fn outstanding(&self) -> &[u32; MAX_DEVICES] {
         &self.0
     }
 
@@ -234,7 +249,9 @@ use crate::{
 /// synchronize may establish CPU access. Delivery runs outside ring and
 /// descriptor pool locks, with the original packet owners intact.
 pub trait Io {
+    /// Exact platform packet owner returned by descriptor claim.
     type Packet;
+    /// Platform descriptor claim or CPU synchronization failure.
     type Error;
 
     /// # Errors
@@ -249,26 +266,39 @@ pub trait Io {
         mapping: Mapping,
     ) -> Result<(), Self::Error>;
 
+    /// CPU-visible bytes of the already synchronized packet.
     fn bytes(packet: &Self::Packet) -> &[u8];
 
+    /// Deliver one assembled packet with its resolved receive metadata.
     fn deliver(&mut self, packet: Packet<'_, Self::Packet>, metadata: Metadata);
 
+    /// Report a rejected descriptor or packet assembly.
     fn rejected(&mut self, failure: Failure<Self::Error>);
 }
 
+/// Failure encountered while processing one copied receive descriptor.
 #[derive(Debug)]
 pub enum Failure<E> {
+    /// Descriptor validation failed before owner transfer.
     Descriptor(InvalidRx),
+    /// Originating packet claim failed.
     Claim(E),
+    /// CPU synchronization failed after owner transfer.
     Synchronize(E),
+    /// Packet assembly rejected the synchronized owner.
     Assembly(rx_msdu::Error),
+    /// Previous assembled output has not been consumed.
     OccupiedAssembler,
 }
 
+/// Results of one copied-descriptor processing batch.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Processed {
+    /// Number of original packet owners successfully claimed.
     pub claimed: u32,
+    /// Number of complete packets assembled for delivery.
     pub assembled: u32,
+    /// Number of processing failures reported.
     pub rejected: u32,
 }
 

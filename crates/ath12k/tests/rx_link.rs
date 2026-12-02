@@ -916,7 +916,7 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
     let mut registry_links = [LinkSlot::default()];
     let mut ids = [None; 128];
     let mut mlds = [None; MLD_COUNT];
-    let mut boots = [None; 8];
+    let mut boots = [None; wireless_ath12k::platform_lifecycle::MAX_DEVICES];
     boots[0] = Some(producer);
     let mut registry = check(Registry::new(
         &mut generations,

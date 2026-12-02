@@ -286,7 +286,7 @@ fn bip_admission_is_bound_to_boot_radio_association_and_error_free_event() -> Te
     let mut links = [LinkSlot::default()];
     let mut by_link = [None; 64];
     let mut by_mld = [None; MLD_COUNT];
-    let mut boots = [None; 8];
+    let mut boots = [None; wireless_ath12k::platform_lifecycle::MAX_DEVICES];
     boots[0] = Some(BOOT);
     let mut registry = check(Registry::new(
         &mut generations,

@@ -19,7 +19,7 @@ use kernel::{
 use wireless_ath12k::{
     cookie_pool::{self, Identity},
     dp_hw::{self, Role},
-    platform_lifecycle::{Activity, Quiesced},
+    platform_lifecycle::{Activity, GroupDrained, Quiesced},
     srng,
     tcl::{self, Checksums, CommandBuffer, ExtensionMode, Mapping},
     transport::BootIdentity,
@@ -579,8 +579,8 @@ impl Tcl {
         }
     }
 
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
-        if !proof.contains(self.boot) {
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if !proof.quiesced().contains(self.boot) {
             return Err(EINVAL);
         }
         if let Some(ring) = self.ring.take() {

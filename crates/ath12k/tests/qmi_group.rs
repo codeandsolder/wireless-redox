@@ -38,7 +38,6 @@ const fn member(device: NonZeroU64, chip_id: u8, wsi_index: u8) -> Member {
             },
             incarnation: NonZeroU64::MIN,
         },
-        device_index: chip_id,
         chip_id,
         wsi_index,
         default_radios: NonZeroU8::MIN,
@@ -52,9 +51,9 @@ const B: Member = member(NonZeroU64::MIN.saturating_add(1), 7, 0);
 
 fn physical(both: bool) -> Result<Inventory, Error> {
     let mut slots = [None; MAX_DEVICES];
-    slots[usize::from(A.device_index)] = Some(A.origin.boot);
+    slots[if both { usize::from(A.wsi_index) } else { 0 }] = Some(A.origin.boot);
     if both {
-        slots[usize::from(B.device_index)] = Some(B.origin.boot);
+        slots[usize::from(B.wsi_index)] = Some(B.origin.boot);
     }
     Inventory::new(&slots).map_err(|_| Error::InventoryMismatch)
 }
@@ -278,7 +277,7 @@ fn inventory_rejects_duplicate_devices_and_zero_phy() -> Result<(), Error> {
 }
 
 #[test]
-fn discovery_and_recovery_share_the_complete_sparse_platform_inventory() -> Result<(), Error> {
+fn discovery_and_recovery_share_the_complete_wsi_inventory() -> Result<(), Error> {
     let physical = physical(true)?;
     let missing = Member { wsi_index: 0, ..A };
     assert_eq!(
@@ -299,29 +298,33 @@ fn discovery_and_recovery_share_the_complete_sparse_platform_inventory() -> Resu
         Group::new(0, &physical, &[A, stale], false).err(),
         Some(Error::InventoryMismatch)
     );
-    let wrong = Member {
-        device_index: 0,
+    let swapped = Member {
+        origin: A.origin,
         ..B
     };
     assert_eq!(
-        Group::new(0, &physical, &[A, wrong], false).err(),
+        Group::new(
+            0,
+            &physical,
+            &[
+                Member {
+                    origin: B.origin,
+                    ..A
+                },
+                swapped
+            ],
+            false
+        )
+        .err(),
         Some(Error::InventoryMismatch)
     );
-    let duplicate = Member {
-        device_index: A.device_index,
-        ..B
-    };
-    assert_eq!(
-        Group::new(0, &physical, &[A, duplicate], false).err(),
-        Some(Error::InvalidDeviceIndex)
-    );
     let invalid = Member {
-        device_index: u8::MAX,
+        wsi_index: u8::MAX,
         ..B
     };
     assert_eq!(
         Group::new(0, &physical, &[A, invalid], false).err(),
-        Some(Error::InvalidDeviceIndex)
+        Some(Error::Topology(qmi_host::Error::InvalidWsi(u8::MAX)))
     );
     let mut group = Group::new(0, &physical, &[B, A], false)?;
     assert_eq!(group.inventory(), &physical);
@@ -330,11 +333,11 @@ fn discovery_and_recovery_share_the_complete_sparse_platform_inventory() -> Resu
     assert_eq!(recovery.inventory(), &physical);
     assert_eq!(
         recovery.inventory().device_index(A.origin.boot),
-        Some(A.device_index)
+        Some(A.wsi_index)
     );
     assert_eq!(
         recovery.inventory().device_index(B.origin.boot),
-        Some(B.device_index)
+        Some(B.wsi_index)
     );
     Ok(())
 }

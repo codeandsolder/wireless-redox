@@ -73,6 +73,14 @@ impl Group {
         Ok(Self { shared })
     }
 
+    pub(super) fn same_group(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    pub(super) fn inventory(&self) -> Inventory {
+        *self.shared.storage.lock().inventory()
+    }
+
     /// Reject a controller that does not belong to the current group epoch.
     pub fn contains(&self, boot: wireless_ath12k::transport::BootIdentity) -> bool {
         self.shared.storage.lock().contains(boot)

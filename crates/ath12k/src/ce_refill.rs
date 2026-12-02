@@ -7,13 +7,19 @@
 
 use crate::{ce_owner::Identity, ce_profile::HOST, transport::BootIdentity};
 
+/// Delayed refill retry interval in kernel jiffies.
 pub const RETRY_JIFFIES: u32 = 50;
 
+/// Failure to update or retire the coalesced refill state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Operation belongs to a different firmware boot.
     WrongBoot,
+    /// Pipe is absent or has no receive destination ring.
     Pipe,
+    /// Callback ownership or admission state does not permit the operation.
     State,
+    /// Retry ticket serial cannot advance without wrapping.
     Exhausted,
 }
 
@@ -24,6 +30,7 @@ enum State {
     Running(u64),
 }
 
+/// Unique queued delayed-work ticket for this CE boot.
 #[derive(Debug)]
 #[must_use = "schedule the delayed refill callback or return its ticket after shutdown"]
 pub struct Ticket {
@@ -31,6 +38,7 @@ pub struct Ticket {
     serial: u64,
 }
 
+/// Unique running refill pass and its initial pending pipe set.
 #[derive(Debug)]
 #[must_use = "finish the pass after updating its pipe debts"]
 pub struct Pass {
@@ -53,12 +61,16 @@ impl Pass {
     }
 }
 
+/// Rejected transition retaining the original work owner.
 #[derive(Debug)]
 pub struct Rejected<T> {
+    /// Reason the transition failed.
     pub reason: Error,
+    /// Original ticket or running pass returned intact.
     pub owner: T,
 }
 
+/// Coalesced refill retry state for all receive pipes of one boot.
 #[derive(Debug)]
 pub struct Retry {
     boot: BootIdentity,
@@ -69,6 +81,7 @@ pub struct Retry {
 }
 
 impl Retry {
+    /// Construct idle retry state with no outstanding receive buffers.
     #[must_use = "retain a single retry owner for all CE receive pipes"]
     pub const fn new(boot: BootIdentity) -> Self {
         Self {
@@ -196,11 +209,13 @@ impl Retry {
         self.begin(ticket).map(|_| ())
     }
 
+    /// Whether this boot permanently refuses new refill work.
     #[must_use = "do not admit another refill attempt after closure"]
     pub const fn is_closed(&self) -> bool {
         self.closed
     }
 
+    /// Whether admission is closed and no callback remains owned.
     #[must_use = "join actual work before freeing ring or timer resources"]
     pub const fn drained(&self) -> bool {
         self.closed && matches!(self.state, State::Idle)

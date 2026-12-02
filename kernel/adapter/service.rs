@@ -19,7 +19,7 @@ use wireless_ath12k::{
     ce_owner::{self, Buffer, CpuReceived, HtcSend, Identity, IoError, Received},
     ce_profile::{self, HOST},
     ce_refill,
-    platform_lifecycle::Quiesced,
+    platform_lifecycle::{GroupDrained, Quiesced},
     ring_io,
     transport::{BootIdentity, Transport},
 };
@@ -548,8 +548,8 @@ impl Retired {
 
     /// Release only in the group resource-release phase. A rejected
     /// allocation remains in its slot for retry.
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
-        if !proof.contains(self.identity.boot) {
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if !proof.quiesced().contains(self.identity.boot) {
             return Err(EINVAL);
         }
         for slot in [&mut self.source, &mut self.destination, &mut self.status] {
@@ -652,6 +652,8 @@ pub struct Hif<H: Handler> {
     phase: Phase,
     closed: Option<ce_irq::Closed>,
     joined: bool,
+    drained: bool,
+    retired: KVec<Retired>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -677,6 +679,11 @@ impl<H: Handler> Hif<H> {
         input: &mut [Owners; PIPE_COUNT],
     ) -> Result<Self> {
         Core::<H>::validate(boot, input)?;
+        let mut retired = KVec::with_capacity(PIPE_COUNT, GFP_KERNEL)?;
+        for index in 0..PIPE_COUNT {
+            let pipe = u8::try_from(index).map_err(|_| EINVAL)?;
+            retired.push(Retired::new(Identity { boot, pipe }), GFP_KERNEL)?;
+        }
         let core = Core::allocate(boot, device, handler)?;
         let refill = refill::Refill::new(boot, RefillService::new(core.clone()))?;
         let service = InterruptService::new(core.clone(), refill.reporter());
@@ -692,6 +699,8 @@ impl<H: Handler> Hif<H> {
             phase: Phase::Initial,
             closed: None,
             joined: false,
+            drained: false,
+            retired,
         })
     }
 
@@ -785,17 +794,39 @@ impl<H: Handler> Hif<H> {
         Ok(())
     }
 
-    /// Only the group DMA fence permits retiring posted packet mappings.
-    pub fn drain(
-        &self,
-        identity: Identity,
-        proof: &Quiesced,
-        output: &mut Retired,
-    ) -> Result<(), ce_owner::Error> {
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    pub(super) fn handler(&self) -> &H {
+        &self.core.handler
+    }
+
+    /// Retire every pipe into the HIF's own fixed resource inventory.
+    /// No new allocation and no release of coherent memory occurs here.
+    pub fn drain(&mut self, proof: &Quiesced) -> Result<(), ce_owner::Error> {
         if !self.joined {
             return Err(ce_owner::Error::RingBusy);
         }
-        self.core.drain(identity, proof, output)
+        if !proof.contains(self.boot) {
+            return Err(ce_owner::Error::Inactive);
+        }
+        for output in self.retired.iter_mut() {
+            self.core.drain(output.identity, proof, output)?;
+        }
+        self.drained = true;
+        Ok(())
+    }
+
+    /// Coherent resources remain with the HIF until group-wide release.
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if !self.drained || !proof.quiesced().contains(self.boot) {
+            return Err(EINVAL);
+        }
+        for output in self.retired.iter_mut() {
+            output.release(proof)?;
+        }
+        Ok(())
     }
 }
 

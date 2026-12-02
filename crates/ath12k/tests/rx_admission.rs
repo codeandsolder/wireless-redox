@@ -104,7 +104,7 @@ fn with_registry(test: impl FnOnce(&mut Registry<'_>, Scope, Scope) -> TestResul
     let mut links = [LinkSlot::default(); 2];
     let mut ids = [None; 128];
     let mut mlds = [None; MLD_COUNT];
-    let mut boots = [None; 8];
+    let mut boots = [None; wireless_ath12k::platform_lifecycle::MAX_DEVICES];
     boots[0] = Some(BOOT);
     boots[1] = Some(BOOT2);
     let mut registry = check(Registry::new(

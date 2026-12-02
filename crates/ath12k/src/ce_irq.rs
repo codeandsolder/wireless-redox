@@ -16,14 +16,22 @@ use crate::{
     transport::BootIdentity,
 };
 
+/// Invalid interrupt inventory or bottom-half ownership transition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Work belongs to another firmware boot.
     WrongBoot,
+    /// CE pipe index or interrupt mode is unsupported.
     Pipe,
+    /// Gate or pipe is not in the required state.
     State,
+    /// Work ticket does not match the queued or running operation.
     StaleWork,
+    /// Work serial cannot advance without wrapping.
     SerialExhausted,
+    /// Registered interrupt inventory differs from the active CE profile.
     Inventory,
+    /// Multiple interrupt-driven pipes alias one physical IRQ.
     AliasedLine,
 }
 
@@ -32,7 +40,9 @@ pub enum Error {
 /// Operations are synchronous, using the platform's nonblocking mask API.
 /// Never call a synchronizing IRQ disable while holding this gate.
 pub trait Io {
+    /// Mask one physical IRQ without waiting for its current callback.
     fn mask_nosync(&mut self, line: NonZeroU32);
+    /// Reenable a previously masked physical IRQ.
     fn unmask(&mut self, line: NonZeroU32);
 }
 
@@ -59,11 +69,13 @@ impl Lines {
         Ok(Self(lines))
     }
 
+    /// Registered physical interrupt for the specified CE pipe.
     #[must_use = "use the physical IRQ line assigned to this CE pipe"]
     pub fn line(&self, pipe: u8) -> Option<NonZeroU32> {
         self.0.get(usize::from(pipe)).copied().flatten()
     }
 
+    /// Iterate every registered physical IRQ line.
     pub fn iter(&self) -> impl Iterator<Item = NonZeroU32> + '_ {
         self.0.iter().flatten().copied()
     }
@@ -78,11 +90,13 @@ pub struct Closed {
 }
 
 impl Closed {
+    /// Boot whose interrupt gate was permanently closed.
     #[must_use = "join only the closed boot's IRQ handlers"]
     pub const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
+    /// Complete physical IRQ inventory requiring callback synchronization.
     #[must_use = "synchronize every registered IRQ outside the gate lock"]
     pub const fn lines(&self) -> &Lines {
         &self.lines
@@ -121,7 +135,9 @@ enum Phase {
 /// How the adapter schedules the next bounded service pass.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Schedule {
+    /// Schedule a further service pass without a delay.
     Immediate,
+    /// Schedule a delayed pass after a temporarily blocked owner.
     Delayed,
 }
 
@@ -129,8 +145,11 @@ pub enum Schedule {
 /// for another pass, or leaves the pipe masked for recovery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Disposition {
+    /// Rearm the physical IRQ after completing the service pass.
     Rearm,
+    /// Retain masking while scheduling another bounded service pass.
     Continue(Schedule),
+    /// Keep the pipe masked and request recovery.
     Fault,
 }
 
@@ -157,20 +176,25 @@ pub struct Queued {
 }
 
 impl Queued {
+    /// Original physical boot and CE pipe of the work ticket.
     #[must_use = "route the work to its original CE pipe"]
     pub const fn identity(&self) -> Identity {
         self.identity
     }
 
+    /// Requested immediate or delayed scheduling mode.
     #[must_use = "delay pointer-lag retries rather than busy-looping"]
     pub const fn schedule(&self) -> Schedule {
         self.schedule
     }
 }
 
+/// Rejected bottom-half transition retaining the work owner.
 #[derive(Debug)]
 pub struct WorkError<T> {
+    /// Reason the work transition failed.
     pub reason: Error,
+    /// Original queued or running work returned intact.
     pub work: T,
 }
 
@@ -181,12 +205,14 @@ pub struct WorkError<T> {
 pub struct Running(Queued);
 
 impl Running {
+    /// Original physical boot and CE pipe of the running work.
     #[must_use = "service only the pipe owned by this work"]
     pub const fn identity(&self) -> Identity {
         self.0.identity
     }
 }
 
+/// Exclusive interrupt and bottom-half ownership gate for one CE boot.
 #[derive(Debug)]
 pub struct Gate {
     boot: BootIdentity,
@@ -444,6 +470,7 @@ impl Gate {
         Ok(())
     }
 
+    /// Whether this boot permanently refuses interrupt and work admission.
     #[must_use = "confirm closure before joining hardware callbacks"]
     pub const fn is_closed(&self) -> bool {
         matches!(self.phase, Phase::Closed)

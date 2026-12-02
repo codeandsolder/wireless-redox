@@ -23,7 +23,7 @@ use wireless_ath12k::{
     ce_hw::{self, DeviceSetup, Initialized, PIPE_COUNT},
     dp_hw, dp_idle, dp_lmac, dp_resources,
     mmio::{self, FixedWindows},
-    platform_lifecycle::Quiesced,
+    platform_lifecycle::{GroupDrained, Quiesced},
     reo, reo_lookup, rx_link, rx_owner, rx_reinject,
     srng_hw::{self, DmaRegion, Register, Space},
     transport::BootIdentity,
@@ -90,8 +90,8 @@ impl Armed {
 
     /// Call in the resource-release phase after draining all packet and
     /// command owners. A mismatched fence preserves the allocation.
-    pub fn release(self, proof: &Quiesced) -> core::result::Result<(), Self> {
-        if !proof.contains(self.boot) {
+    pub fn release(self, proof: &GroupDrained<'_>) -> core::result::Result<(), Self> {
+        if !proof.quiesced().contains(self.boot) {
             return Err(self);
         }
         drop(ManuallyDrop::into_inner(self.allocation));
@@ -108,11 +108,11 @@ impl Armed {
     }
 }
 
-fn release_slots(allocations: &mut [Option<Armed>], proof: &Quiesced) -> Result {
+pub(super) fn release_slots(allocations: &mut [Option<Armed>], proof: &GroupDrained<'_>) -> Result {
     if allocations
         .iter()
         .flatten()
-        .any(|allocation| !proof.contains(allocation.boot))
+        .any(|allocation| !proof.quiesced().contains(allocation.boot))
     {
         return Err(EINVAL);
     }
@@ -305,7 +305,7 @@ impl DatapathStorage {
         if self.phase != DatapathPhase::Prepared {
             return Err(DatapathFailure::Resource(EBUSY));
         }
-        if device >= 3
+        if usize::from(device) >= wireless_ath12k::platform_lifecycle::MAX_DEVICES
             || cmem.boot() != self.init.boot()
             || mapping.boot != self.init.boot()
             || read.table.storage.boot != self.init.boot()
@@ -373,15 +373,15 @@ impl DatapathStorage {
 
     /// Release only leftover, unbound allocations in the group resource
     /// release phase. Successful worker bindings own their own storage.
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
-        if !proof.contains(self.init.boot())
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if !proof.quiesced().contains(self.init.boot())
             || self
                 .umac
                 .iter()
                 .chain(&self.lmac)
                 .chain(core::iter::once(&self.write))
                 .flatten()
-                .any(|allocation| !proof.contains(allocation.boot))
+                .any(|allocation| !proof.quiesced().contains(allocation.boot))
         {
             return Err(EINVAL);
         }
@@ -511,12 +511,12 @@ impl LookupStorage {
         })
     }
 
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
-        if !proof.contains(self.boot) {
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if !proof.quiesced().contains(self.boot) {
             return Err(EINVAL);
         }
         if let Some(owner) = &mut self.owner {
-            owner.retire(proof).map_err(|_| EINVAL)?;
+            owner.retire(proof.quiesced()).map_err(|_| EINVAL)?;
         }
         release_slots(&mut self.allocations, proof)
     }
@@ -870,9 +870,9 @@ pub struct IdleStorage {
 }
 
 impl IdleStorage {
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if let Some(prepared) = &mut self.prepared {
-            prepared.retire(proof).map_err(|_| EINVAL)?;
+            prepared.retire(proof.quiesced()).map_err(|_| EINVAL)?;
         }
         release_slots(&mut self.allocations, proof)
     }
@@ -943,8 +943,8 @@ impl IdleBanks {
         &self.initialized
     }
 
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
-        self.retire(proof)?;
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        self.retire(proof.quiesced())?;
         release_slots(&mut self.allocations, proof)
     }
 
@@ -1321,8 +1321,8 @@ impl SharedPointerStorage {
         }
     }
 
-    fn retire(&self, proof: &Quiesced) -> Result {
-        if !proof.contains(self.storage.boot) {
+    fn retire(&self, proof: &GroupDrained<'_>) -> Result {
+        if !proof.quiesced().contains(self.storage.boot) {
             return Err(EINVAL);
         }
         self.retired.store(true, Ordering::Release);
@@ -1379,7 +1379,7 @@ impl ReadPointers {
     }
 
     /// Authorize deferred release only in the group's resource-release phase.
-    pub fn retire(&self, proof: &Quiesced) -> Result {
+    pub fn retire(&self, proof: &GroupDrained<'_>) -> Result {
         self.table.retire(proof)
     }
 
@@ -1719,7 +1719,7 @@ impl LmacBindings {
         self.workers.complete()
     }
 
-    pub fn retire(&self, proof: &Quiesced) -> Result {
+    pub fn retire(&self, proof: &GroupDrained<'_>) -> Result {
         self.write.retire(proof)
     }
 

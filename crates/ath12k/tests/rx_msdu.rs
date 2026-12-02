@@ -738,6 +738,9 @@ fn poll_local_debt_transfers_once_and_preserves_overflowing_inputs() -> Result<(
         (group.outstanding()[0], group.outstanding()[2]),
         (u32::MAX, 4)
     );
-    assert_eq!(*local.outstanding(), [0; LINKS]);
+    assert_eq!(
+        *local.outstanding(),
+        [0; wireless_ath12k::platform_lifecycle::MAX_DEVICES]
+    );
     Ok(())
 }

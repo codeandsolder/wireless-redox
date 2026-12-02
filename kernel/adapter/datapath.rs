@@ -28,12 +28,14 @@ use wireless_ath12k::{
     dp_hw::Role,
     dp_irq,
     dp_service::{self, Group, Pending, Progress, Work, WorkError},
-    platform_lifecycle::{Admission, AdmissionError, Quiesced},
+    platform_lifecycle::{
+        Admission, AdmissionError, DevicesDrained, GroupDrained, MAX_DEVICES, Quiesced,
+    },
     reo, ring_io, rx_compact, rx_exception, rx_fragment,
     rx_link::{self, ReturnRequest},
     rx_msdu, rx_owner,
     rx_poll::{self, Budget, Debt},
-    rx_route::{LINKS, Origin, Resolved},
+    rx_route::{Origin, Resolved},
     transport::BootIdentity,
     wbm,
 };
@@ -93,7 +95,7 @@ struct Device {
 pub struct Pools {
     admission: Admission,
     routing: Arc<Routing>,
-    devices: [Option<Device>; LINKS],
+    devices: [Option<Device>; MAX_DEVICES],
     #[pin]
     debt: Lock<Debt, IrqSave>,
 }
@@ -102,10 +104,10 @@ impl Pools {
     /// Allocate every ownership lock before taking any armed resource.
     pub fn new(
         routing: Arc<Routing>,
-        input: &mut Option<[Option<OriginOwners>; LINKS]>,
+        input: &mut Option<[Option<OriginOwners>; MAX_DEVICES]>,
     ) -> Result<Arc<Self>> {
         let owners = input.as_ref().ok_or(EINVAL)?;
-        let mut devices = [const { None }; LINKS];
+        let mut devices = [const { None }; MAX_DEVICES];
         let mut debt = Debt::default();
         for (index, (owner, device)) in owners.iter().zip(&mut devices).enumerate() {
             let id = u8::try_from(index).map_err(|_| EINVAL)?;
@@ -227,14 +229,25 @@ impl Pools {
         self.admission.drained()
     }
 
-    /// Release only after every radio callback set and its ring workers
-    /// have been joined and retired. CPU-owned pages may require retry.
-    pub fn release(&self, proof: &Quiesced) -> Result {
-        if !self.routing.covers(proof) {
+    /// Shared RX claims outlive all radio-specific completion assemblers.
+    /// Drain after every radio has retired its local owners.
+    pub fn drain(&self, proof: &DevicesDrained<'_>) -> Result {
+        if !self.routing.covers(proof.quiesced()) {
             return Err(EINVAL);
         }
         if !self.admission_drained() {
             return Err(EBUSY);
+        }
+        for device in self.devices.iter().flatten() {
+            with(&device.refill, |rx| rx.drain(proof.quiesced()))?;
+        }
+        Ok(())
+    }
+
+    /// Release only after every shared packet consumer has drained.
+    pub fn release(&self, proof: &GroupDrained<'_>) -> Result {
+        if !self.routing.covers(proof.quiesced()) || !self.admission_drained() {
+            return Err(EINVAL);
         }
         for device in self.devices.iter().flatten() {
             with(&device.refill, |rx| rx.release(proof))?;
@@ -244,6 +257,10 @@ impl Pools {
             })?;
         }
         Ok(())
+    }
+
+    pub fn inventory(&self) -> &wireless_ath12k::platform_lifecycle::Inventory {
+        self.routing.inventory()
     }
 }
 
@@ -267,9 +284,9 @@ pub trait Sink<T>: Send + Sync + 'static {
     fn process(&self, group: Group) -> napi::Process;
     fn ring_fault(&self, work: Work, fault: ReadFault);
     fn fault(&self, group: u8, reason: Fault);
-    // Drain upper-layer fragment, replay, queued delivery and monitor
-    // ownership after callback join and the complete group fence.
-    fn release(&self, proof: &Quiesced) -> Result;
+    // Drain only device-local upper-layer fragment, command and monitor
+    // ownership. Shared station/key/reorder owners drain at the group barrier.
+    fn drain(&self, proof: &Quiesced) -> Result;
 }
 
 #[derive(Debug)]
@@ -437,14 +454,48 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         self.admission.drained()
     }
 
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    pub fn uses_pools(&self, pools: &Arc<Pools>) -> bool {
+        Arc::ptr_eq(&self.pools, pools)
+    }
+
     /// Full group fence plus actual Linux callback join are required.
-    /// The shared Pools owner is released only after every Radio retires.
-    pub fn release(&self, proof: &Quiesced) -> Result {
+    /// Drain packet/command owners without freeing coherent ring storage.
+    pub fn drain(&self, proof: &Quiesced) -> Result {
         if !self.pools.routing.covers(proof) {
             return Err(EINVAL);
         }
         if !self.admission_drained() {
             return Err(EBUSY);
+        }
+        for slot in &self.tx_rings {
+            with(slot, |ring| {
+                ring.drain(proof, |result| self.sink.tx_retired(result))
+            })?;
+        }
+        for slot in &self.reo_rings {
+            with(slot, |receive| receive.ring.drain(proof))?;
+        }
+        with(&self.common, |common| {
+            common.rx_release.ring.drain(proof)?;
+            common.exception.drain(proof)
+        })?;
+        with(&self.command, |command| {
+            command.drain(proof, |aborted| self.sink.reo_aborted(aborted))
+        })?;
+        with(&self.tx, |tx| {
+            tx.drain(proof, |owner| self.sink.tx_aborted(owner, proof))
+        })?;
+        self.sink.drain(proof)
+    }
+
+    /// All shared owners have drained; only now release coherent rings.
+    pub fn release(&self, proof: &GroupDrained<'_>) -> Result {
+        if !self.pools.routing.covers(proof.quiesced()) || !self.admission_drained() {
+            return Err(EINVAL);
         }
         for slot in &self.tcl {
             with(slot, |ring| ring.release(proof))?;
@@ -460,13 +511,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
             common.exception.release(proof)?;
             common.status.release(proof)
         })?;
-        with(&self.command, |command| {
-            command.release(proof, |aborted| self.sink.reo_aborted(aborted))
-        })?;
-        with(&self.tx, |tx| {
-            tx.release(proof, |owner| self.sink.tx_aborted(owner, proof))
-        })?;
-        self.sink.release(proof)
+        with(&self.command, |command| command.release(proof))
     }
 }
 
