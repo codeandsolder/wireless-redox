@@ -130,31 +130,12 @@ impl<S: Service> Worker<S> {
         let _ = workqueue::system().enqueue_delayed(this.clone(), delay);
     }
 
-    fn interrupt(this: &Arc<Self>) -> bool {
-        let mut state = this.shared.state.lock();
-        match state.gate.interrupt(this.identity, &mut LinuxIo) {
-            Ok(Some(ticket)) => {
-                Self::queue(this, &mut state, ticket);
-                true
-            }
-            Ok(None) => false,
-            Err(reason) => {
-                drop(state);
-                this.shared.service.fault(this.identity, Some(reason));
-                true
-            }
-        }
-    }
-
     fn request_poll(
         this: &Arc<Self>,
         schedule: Schedule,
     ) -> core::result::Result<(), ce_irq::Error> {
         let mut state = this.shared.state.lock();
-        if let Some(ticket) = state
-            .gate
-            .request_poll(this.identity, schedule, &mut LinuxIo)?
-        {
+        if let Some(ticket) = state.gate.request_poll(this.identity, schedule)? {
             Self::queue(this, &mut state, ticket);
         }
         Ok(())
@@ -278,25 +259,97 @@ impl<S: Service> PollReporter<S> {
     }
 }
 
-// One stable callback cookie per IRQ; KBox never moves its pointee.
-// Registration teardown synchronizes the handler before dropping it.
+// Every registered line refers to the same pinned per-pipe workers.
+// A shared MSI is registered once; each attached pipe receives its own
+// work ticket under the physical gate's lock.
+struct InterruptWorkers<S: Service> {
+    boot: BootIdentity,
+    lines: Lines,
+    shared: Arc<Shared<S>>,
+    workers: [Option<Arc<Worker<S>>>; PIPE_COUNT],
+}
+
+impl<S: Service> InterruptWorkers<S> {
+    fn new(
+        boot: BootIdentity,
+        lines: Lines,
+        shared: &Arc<Shared<S>>,
+        pollers: &Arc<Pollers<S>>,
+    ) -> Result<Arc<Self>> {
+        let mut workers = core::array::from_fn(|_| None);
+        for (index, slot) in workers.iter_mut().enumerate() {
+            let pipe = u8::try_from(index).map_err(|_| EINVAL)?;
+            if lines.line(pipe).is_some() {
+                *slot = Some(Worker::new(
+                    Identity { boot, pipe },
+                    shared.clone(),
+                    Some(pollers.clone()),
+                )?);
+            }
+        }
+        Ok(Arc::new(
+            Self {
+                boot,
+                lines,
+                shared: shared.clone(),
+                workers,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    fn interrupt(&self, line: NonZeroU32) -> bool {
+        let mut state = self.shared.state.lock();
+        match state.gate.interrupt(self.boot, line, &mut LinuxIo) {
+            Ok(batch) => {
+                let mut claimed = false;
+                for (worker, ticket) in self.workers.iter().zip(batch) {
+                    if let (Some(worker), Some(ticket)) = (worker, ticket) {
+                        Worker::queue(worker, &mut state, ticket);
+                        claimed = true;
+                    }
+                }
+                claimed
+            }
+            Err(reason) => {
+                drop(state);
+                for pipe in self.lines.pipes(line) {
+                    self.shared.service.fault(
+                        Identity {
+                            boot: self.boot,
+                            pipe,
+                        },
+                        Some(reason),
+                    );
+                }
+                true
+            }
+        }
+    }
+
+    fn join(&self) {
+        for worker in self.workers.iter().flatten() {
+            worker.flush();
+        }
+    }
+}
+
+// One stable callback cookie per physical IRQ. Registration teardown
+// synchronizes the handler before dropping its reference to the workers.
 struct Registration<S: Service> {
     line: NonZeroU32,
-    worker: KBox<Arc<Worker<S>>>,
+    workers: KBox<Arc<InterruptWorkers<S>>>,
 }
 
 impl<S: Service> Registration<S> {
-    fn cookie(worker: &Arc<Worker<S>>) -> *mut c_void {
-        core::ptr::from_ref(worker).cast_mut().cast()
+    fn cookie(workers: &Arc<InterruptWorkers<S>>) -> *mut c_void {
+        core::ptr::from_ref(workers).cast_mut().cast()
     }
 
-    // Only the owning IrqSet constructor may call this, after verifying
-    // all lines and constructing the corresponding pinned worker.
-    fn new(line: NonZeroU32, worker: Arc<Worker<S>>) -> Result<Self> {
-        let worker = KBox::new(worker, GFP_KERNEL)?;
-        // SAFETY: the set's registration contract establishes exclusive,
-        // allocated GIC lines. The stable cookie remains live until free_irq.
-        // NO_AUTOEN keeps every line disabled until the whole set is ready.
+    fn new(line: NonZeroU32, workers: Arc<InterruptWorkers<S>>) -> Result<Self> {
+        let workers = KBox::new(workers, GFP_KERNEL)?;
+        // SAFETY: the set owns the allocated physical GIC line. NO_AUTOEN
+        // keeps it disabled until the entire inventory is initialized.
         kernel::error::to_result(unsafe {
             bindings::request_threaded_irq(
                 line.get(),
@@ -304,17 +357,18 @@ impl<S: Service> Registration<S> {
                 None,
                 c_ulong::from(bindings::IRQF_NO_AUTOEN),
                 kernel::c_str!("wireless-redox-ce").as_char_ptr(),
-                Self::cookie(&worker),
+                Self::cookie(&workers),
             )
         })?;
-        Ok(Self { line, worker })
+        Ok(Self { line, workers })
     }
 
-    unsafe extern "C" fn handler(_: c_int, cookie: *mut c_void) -> bindings::irqreturn_t {
-        // SAFETY: request_threaded_irq receives this exact stable Arc cookie;
-        // free_irq synchronizes the callback before releasing the KBox.
-        let worker = unsafe { &*cookie.cast::<Arc<Worker<S>>>() };
-        if Worker::interrupt(worker) {
+    unsafe extern "C" fn handler(irq: c_int, cookie: *mut c_void) -> bindings::irqreturn_t {
+        // SAFETY: free_irq joins this callback before releasing the stable cookie.
+        let workers = unsafe { &*cookie.cast::<Arc<InterruptWorkers<S>>>() };
+        if let Some(line) = u32::try_from(irq).ok().and_then(NonZeroU32::new)
+            && workers.interrupt(line)
+        {
             bindings::irqreturn::IRQ_HANDLED
         } else {
             bindings::irqreturn::IRQ_NONE
@@ -324,9 +378,8 @@ impl<S: Service> Registration<S> {
 
 impl<S: Service> Drop for Registration<S> {
     fn drop(&mut self) {
-        // SAFETY: this is exactly the registered line/cookie pair.
-        // free_irq joins its hard handler before the cookie is destroyed.
-        unsafe { bindings::free_irq(self.line.get(), Self::cookie(&self.worker)) };
+        // SAFETY: exactly the registered line/cookie pair, still live.
+        unsafe { bindings::free_irq(self.line.get(), Self::cookie(&self.workers)) };
     }
 }
 
@@ -338,6 +391,7 @@ pub struct Irqs<S: Service> {
     lines: Lines,
     shared: Arc<Shared<S>>,
     registrations: [Option<Registration<S>>; PIPE_COUNT],
+    workers: Arc<InterruptWorkers<S>>,
     pollers: Arc<Pollers<S>>,
 }
 
@@ -345,31 +399,25 @@ impl<S: Service> Irqs<S> {
     /// Register all validated CE IRQs initially masked.
     ///
     /// # Safety
-    /// The caller owns the exact allocated IRQ inventory, with one dedicated
-    /// GIC line per interrupt-driven pipe, supporting atomic mask/unmask.
+    /// The caller owns the exact allocated physical GIC lines, supporting
+    /// atomic mask/unmask. Multiple CE pipes can share an allocated vector.
     /// No other code changes their enable depth or releases/rebinds the
     /// lines while this set exists. Drop/join occur in process context,
     /// never from one of these handlers or workers.
     pub unsafe fn register(boot: BootIdentity, lines: Lines, service: S) -> Result<Self> {
         let shared = Shared::new(boot, lines, service)?;
         let pollers = Pollers::new(boot, &shared)?;
+        let workers = InterruptWorkers::new(boot, lines, &shared, &pollers)?;
         let mut registrations = core::array::from_fn(|_| None);
-        for (index, registration) in registrations.iter_mut().enumerate() {
-            let pipe = u8::try_from(index).map_err(|_| EINVAL)?;
-            if let Some(line) = lines.line(pipe) {
-                let worker = Worker::new(
-                    Identity { boot, pipe },
-                    shared.clone(),
-                    Some(pollers.clone()),
-                )?;
-                *registration = Some(Registration::new(line, worker)?);
-            }
+        for (slot, line) in registrations.iter_mut().zip(lines.iter()) {
+            *slot = Some(Registration::new(line, workers.clone())?);
         }
         Ok(Self {
             boot,
             lines,
             shared,
             registrations,
+            workers,
             pollers,
         })
     }
@@ -403,9 +451,7 @@ impl<S: Service> Irqs<S> {
             // SAFETY: all lines are still registered and have been masked.
             unsafe { bindings::synchronize_irq(line.get()) };
         }
-        for registration in self.registrations.iter().flatten() {
-            registration.worker.flush();
-        }
+        self.workers.join();
         self.pollers.join();
         let state = self.shared.state.lock();
         if !state.gate.drained()

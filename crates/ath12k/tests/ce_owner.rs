@@ -2195,22 +2195,53 @@ fn assert_reo_routing(trace: &[DpWrite]) {
 }
 
 #[test]
-fn dp_msi_range_is_shared_and_checks_overflow() -> Result<(), String> {
-    use core::num::NonZeroU32;
-    use wireless_ath12k::dp_hw::{Error, MsiRange};
-    let count = NonZeroU32::MIN.saturating_add(3);
-    let range = check(MsiRange::new(0x2000_0000, 20, count))?;
+fn dp_msi_vectors_preserve_actual_noncontiguous_messages() -> Result<(), String> {
+    use wireless_ath12k::{
+        dp_hw::{Error, MsiVectors},
+        srng_hw::Msi,
+    };
+    let messages = [
+        Msi {
+            address: 0x2000_0000,
+            data: 20,
+        },
+        Msi {
+            address: 0x2000_0004,
+            data: 0xffff_ffff,
+        },
+        Msi {
+            address: 0x2000_0000,
+            data: 7,
+        },
+        Msi {
+            address: 0x2000_0008,
+            data: 20,
+        },
+    ];
+    let vectors = check(MsiVectors::new(&messages))?;
     for group in 0..=u8::MAX {
-        let msi = range.group(group);
-        assert_eq!(msi.address, 0x2000_0000);
-        assert_eq!(msi.data, 20 + u32::from(group) % 4);
+        assert_eq!(
+            vectors.group(group),
+            messages[usize::from(group) % messages.len()]
+        );
     }
+    assert_eq!(MsiVectors::new(&[]), Err(Error::Interrupt));
+    assert_eq!(MsiVectors::new(&[messages[0]; 17]), Err(Error::Interrupt));
+    assert_eq!(MsiVectors::new(&[messages[0]; 2]), Err(Error::Interrupt));
     assert_eq!(
-        MsiRange::new(0x2000_0000, u32::MAX, count),
+        MsiVectors::new(&[Msi {
+            address: 0,
+            data: 20
+        }]),
         Err(Error::Interrupt)
     );
-    assert_eq!(MsiRange::new(0, 20, count), Err(Error::Interrupt));
-    assert_eq!(MsiRange::new(0x2000_0001, 20, count), Err(Error::Interrupt));
+    assert_eq!(
+        MsiVectors::new(&[Msi {
+            address: 0x2000_0001,
+            data: 20
+        }]),
+        Err(Error::Interrupt)
+    );
     Ok(())
 }
 

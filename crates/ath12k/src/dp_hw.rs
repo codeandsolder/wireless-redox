@@ -311,43 +311,58 @@ fn configure_reo<I: Io>(io: &mut I) -> Result<(), I::Error> {
     Ok(())
 }
 
-/// The one DP MSI vector allocation supplied by the PCI platform.
+/// Maximum DP vector allocation supported by the native group map.
+pub const MAX_MSI_VECTORS: usize = 16;
+
+/// Actual MSI messages for the platform's allocated DP vectors. GIC MSI
+/// data and doorbell addresses need not form a contiguous numerical range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MsiRange {
-    address: u64,
-    first_data: u32,
+pub struct MsiVectors {
+    messages: [Msi; MAX_MSI_VECTORS],
     count: NonZeroU32,
 }
 
-impl MsiRange {
+impl MsiVectors {
+    /// Validate every allocated message before ring programming.
     /// # Errors
-    /// Requires a valid aligned DMA address and a representable data range.
-    pub fn new(address: u64, first_data: u32, count: NonZeroU32) -> Result<Self, Error> {
-        DmaRegion::new(address, 4)?;
-        if address == 0
-            || !address.is_multiple_of(4)
-            || first_data.checked_add(count.get() - 1).is_none()
-        {
+    /// Requires a nonempty supported count, valid doorbell addresses and
+    /// distinct address/data pairs for distinct vectors.
+    pub fn new(messages: &[Msi]) -> Result<Self, Error> {
+        let count = u32::try_from(messages.len())
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or(Error::Interrupt)?;
+        let first = *messages.first().ok_or(Error::Interrupt)?;
+        if messages.len() > MAX_MSI_VECTORS {
             return Err(Error::Interrupt);
         }
+        for (index, message) in messages.iter().enumerate() {
+            DmaRegion::new(message.address, 4)?;
+            if message.address == 0
+                || !message.address.is_multiple_of(4)
+                || messages[..index].contains(message)
+            {
+                return Err(Error::Interrupt);
+            }
+        }
+        let mut stored = [first; MAX_MSI_VECTORS];
+        stored[..messages.len()].copy_from_slice(messages);
         Ok(Self {
-            address,
-            first_data,
+            messages: stored,
             count,
         })
     }
 
+    /// Number of actually allocated vectors, not active NAPI groups.
     #[must_use = "match the exact Linux IRQ vector inventory"]
-    pub const fn vector_count(self) -> NonZeroU32 {
+    pub const fn vector_count(&self) -> NonZeroU32 {
         self.count
     }
 
+    /// Use the actual message for the vector assigned to this group.
     #[must_use = "use the reference modulo mapping of interrupt groups to MSI vectors"]
-    pub const fn group(self, group: u8) -> Msi {
-        Msi {
-            address: self.address,
-            data: self.first_data + group as u32 % self.count.get(),
-        }
+    pub const fn group(&self, group: u8) -> Msi {
+        self.messages[(group as u32 % self.count.get()) as usize]
     }
 }
 
@@ -356,8 +371,8 @@ pub struct Memory {
     pub rings: [DmaRegion; RING_COUNT],
     /// The same device-wide RDP table used by CE.
     pub read_pointers: DmaRegion,
-    /// Platform DP vector range on QCN6432, absent on direct IPQ5332.
-    pub msi: Option<MsiRange>,
+    /// Platform DP vector messages on QCN6432, absent on direct IPQ5332.
+    pub msi: Option<MsiVectors>,
 }
 
 /// Validate the complete configuration before changing hardware.
@@ -366,7 +381,7 @@ pub struct Plan {
     init: wmi_init::Plan,
     cmem: Cmem,
     read_pointers: DmaRegion,
-    msi: Option<MsiRange>,
+    msi: Option<MsiVectors>,
     rings: [srng_hw::Plan; RING_COUNT],
 }
 
@@ -397,7 +412,7 @@ impl Plan {
                 memory.rings[index],
                 RINGS[index]
                     .msi_group
-                    .and_then(|group| memory.msi.map(|range| range.group(group))),
+                    .and_then(|group| memory.msi.as_ref().map(|vectors| vectors.group(group))),
             )
         };
         let mut rings = [build(0)?; RING_COUNT];
@@ -450,7 +465,7 @@ pub struct Initialized {
     init: wmi_init::Plan,
     cmem: Cmem,
     read_pointers: DmaRegion,
-    msi: Option<MsiRange>,
+    msi: Option<MsiVectors>,
     rings: [Parameters; RING_COUNT],
 }
 
@@ -470,10 +485,10 @@ impl Initialized {
         self.read_pointers
     }
 
-    #[must_use = "share one DP vector range with firmware-managed rings"]
+    #[must_use = "share one DP vector allocation with firmware-managed rings"]
     pub const fn msi(&self, group: u8) -> Option<Msi> {
-        match self.msi {
-            Some(range) => Some(range.group(group)),
+        match &self.msi {
+            Some(vectors) => Some(vectors.group(group)),
             None => None,
         }
     }

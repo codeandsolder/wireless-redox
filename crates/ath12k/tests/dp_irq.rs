@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use wireless_ath12k::{
     ce_irq::Io,
-    dp_hw::MsiRange,
+    dp_hw::MsiVectors,
     dp_irq::{Batch, Direct, Disposition, Error, Gate, Inventory, Next, Queued, Running},
     dp_service::GROUPS,
+    srng_hw::Msi,
     transport::BootIdentity,
 };
 
@@ -21,6 +22,15 @@ const fn boot() -> BootIdentity {
         device: NonZeroU64::MIN,
         generation: NonZeroU64::MIN,
     }
+}
+fn messages(count: u32) -> Result<MsiVectors, String> {
+    let messages = (0..count)
+        .map(|index| Msi {
+            address: 0x1000 + u64::from(index % 2) * 4,
+            data: 40 + index * 3,
+        })
+        .collect::<Vec<_>>();
+    check(MsiVectors::new(&messages))
 }
 fn direct() -> Result<Direct, String> {
     Ok(Direct {
@@ -139,8 +149,8 @@ fn direct_group_masks_all_four_lines_exactly_once_and_coalesces_irqs() -> Result
 fn every_msi_vector_count_matches_hardware_modulo_group_mapping() -> Result<(), String> {
     for count in 1..=16 {
         let vectors = (100..100 + count).map(nz).collect::<Result<Vec<_>, _>>()?;
-        let msi = check(MsiRange::new(0x1000, 40, nz(count)?))?;
-        let inventory = check(Inventory::hybrid(msi, &vectors))?;
+        let msi = messages(count)?;
+        let inventory = check(Inventory::hybrid(&msi, &vectors))?;
         assert_eq!(
             inventory.lines().count(),
             usize::try_from(count.min(u32::from(GROUPS))).map_err(|error| error.to_string())?
@@ -149,7 +159,7 @@ fn every_msi_vector_count_matches_hardware_modulo_group_mapping() -> Result<(), 
             let vector =
                 usize::try_from(u32::from(group) % count).map_err(|error| error.to_string())?;
             assert!(inventory.active(group));
-            assert_eq!(msi.group(group).data, 40 + u32::from(group) % count);
+            assert_eq!(msi.group(group).data, 40 + (u32::from(group) % count) * 3);
             for (index, irq) in vectors.iter().copied().enumerate() {
                 assert_eq!(
                     inventory
@@ -163,10 +173,10 @@ fn every_msi_vector_count_matches_hardware_modulo_group_mapping() -> Result<(), 
     let mut duplicate = direct()?;
     duplicate.status = duplicate.tx[0];
     assert_eq!(Inventory::direct(duplicate), Err(Error::AliasedLine));
-    let msi = check(MsiRange::new(0x1000, 40, nz(2)?))?;
-    assert_eq!(Inventory::hybrid(msi, &[nz(1)?]), Err(Error::Inventory));
+    let msi = messages(2)?;
+    assert_eq!(Inventory::hybrid(&msi, &[nz(1)?]), Err(Error::Inventory));
     assert_eq!(
-        Inventory::hybrid(msi, &[nz(1)?, nz(1)?]),
+        Inventory::hybrid(&msi, &[nz(1)?, nz(1)?]),
         Err(Error::AliasedLine)
     );
     Ok(())
@@ -176,8 +186,8 @@ fn every_msi_vector_count_matches_hardware_modulo_group_mapping() -> Result<(), 
 fn shared_vector_rearms_only_after_all_groups_finish_including_deferred_retry() -> Result<(), String>
 {
     let lines = [nz(100)?, nz(101)?, nz(102)?, nz(103)?];
-    let msi = check(MsiRange::new(0x1000, 40, nz(4)?))?;
-    let (mut gate, mut io) = start(check(Inventory::hybrid(msi, &lines))?)?;
+    let msi = messages(4)?;
+    let (mut gate, mut io) = start(check(Inventory::hybrid(&msi, &lines))?)?;
     let mut batch = check(gate.request(boot(), 0, &mut io))?;
     assert_eq!(
         batch

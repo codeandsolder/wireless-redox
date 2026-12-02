@@ -110,7 +110,10 @@ pub fn ready_with_peers(endpoint: Endpoint, status: u32, peers: u32) -> Result<V
 }
 
 pub fn dp_memory(chip: Chip) -> Result<wireless_ath12k::dp_hw::Memory, String> {
-    use wireless_ath12k::{dp_hw, srng_hw::DmaRegion};
+    use wireless_ath12k::{
+        dp_hw,
+        srng_hw::{DmaRegion, Msi},
+    };
     let mut rings = [check(DmaRegion::new(0x1000_0000, 0x20_0000))?; dp_hw::RING_COUNT];
     for (index, ring) in rings.iter_mut().enumerate() {
         let offset = check(u64::try_from(index))? * 0x20_0000;
@@ -119,11 +122,12 @@ pub fn dp_memory(chip: Chip) -> Result<wireless_ath12k::dp_hw::Memory, String> {
     Ok(dp_hw::Memory {
         rings,
         read_pointers: check(DmaRegion::new(0x1004_0000, 1024))?,
-        msi: (chip == Chip::Qcn6432).then_some(check(dp_hw::MsiRange::new(
-            0x2000_0000,
-            1,
-            core::num::NonZeroU32::MIN.saturating_add(3),
-        ))?),
+        msi: (chip == Chip::Qcn6432).then_some(check(dp_hw::MsiVectors::new(&[1, 2, 3, 4].map(
+            |data| Msi {
+                address: 0x2000_0000,
+                data,
+            },
+        )))?),
     })
 }
 
