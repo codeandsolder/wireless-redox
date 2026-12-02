@@ -305,7 +305,7 @@ impl PowerRule<'_> {
         self.bytes
     }
 
-    /// Encode the SET_POWER_LIMIT request body without modifying the vendor data.
+    /// Encode the `SET_POWER_LIMIT` request body without modifying the vendor data.
     ///
     /// # Errors
     /// Output too small or request exceeds the unified wire extent.
