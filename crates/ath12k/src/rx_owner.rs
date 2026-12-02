@@ -27,11 +27,14 @@ use crate::{
 /// reinjection owns a separate bidirectional streaming mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mapping {
+    /// Ordinary persistent RXDMA page-pool mapping.
     Refill(Window),
+    /// Separate bidirectional streaming mapping of a reinjected packet.
     Reinjected(rx_reinject::Window),
 }
 
 impl Mapping {
+    /// Start address of the original device-accessible mapping.
     #[must_use = "compare against the returned physical DMA address"]
     pub const fn address(self) -> u64 {
         match self {
@@ -40,6 +43,7 @@ impl Mapping {
         }
     }
 
+    /// Full mapped byte extent to synchronize, not just received payload.
     #[must_use = "synchronize only the originally mapped DMA extent"]
     pub const fn mapped_bytes(self) -> u32 {
         match self {
@@ -58,6 +62,7 @@ pub struct Buffer<T> {
 }
 
 impl<T> Buffer<T> {
+    /// Prepare an unpublished RXDMA owner with its checked data window.
     pub const fn new(window: Window, owner: T) -> Self {
         Self {
             mapping: Mapping::Refill(window),
@@ -65,30 +70,44 @@ impl<T> Buffer<T> {
         }
     }
 
+    /// Mapping identity and extent attached to this unpublished owner.
     #[must_use = "use the checked DMA window for posting"]
     pub const fn mapping(&self) -> Mapping {
         self.mapping
     }
 
+    /// Recover the underlying owner before publication or after quiescence.
     #[must_use = "recover a never-published or quiesced page owner"]
     pub fn into_owner(self) -> T {
         self.owner
     }
 }
 
+/// Cookie slot retaining the corresponding RX buffer owner.
 pub type OwnerSlot<T> = cookie_pool::Slot<Buffer<T>>;
 
+/// Receive ownership or refill-ring operation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Packet cookie pool could not establish the requested ownership.
     Pool(cookie_pool::Error),
+    /// Underlying SRNG cursor or progress failure.
     Ring(srng::Error),
+    /// RX descriptor or buffer-address encoding failure.
     Wire(rx_wire::Error),
+    /// Refill ring does not have the required geometry.
     InvalidRing,
+    /// Refill ring contains another outstanding operation.
     RingBusy,
+    /// Required packet owner is absent from caller storage.
     MissingBuffer,
+    /// Completion or publication uses the wrong return manager.
     WrongManager,
+    /// Returned physical mapping does not match the original buffer.
     WrongMapping,
+    /// Reinjection validation or publication failure.
     Reinjection(rx_reinject::Error),
+    /// Coherent link ownership or return failure.
     Link(rx_link::Error),
 }
 
@@ -108,23 +127,34 @@ impl From<rx_wire::Error> for Error {
     }
 }
 
+/// Reason a bounded refill batch stopped.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Stop<E> {
+    /// No further prepared buffer is available.
     Exhausted,
+    /// Hardware refill ring cannot accept another entry.
     RingFull,
+    /// Native ownership or descriptor validation failed.
     Failure(Error),
+    /// Platform failed to write the next descriptor.
     Write(E),
 }
 
+/// Outcome of a bounded refill batch.
 #[derive(Debug, Eq, PartialEq)]
 pub struct RefillReport<E> {
+    /// Number of buffer owners published to hardware.
     pub posted: u32,
+    /// First stop reason, leaving remaining buffers unpublished.
     pub stop: Option<Stop<E>>,
 }
 
+/// Rejected receive claim retaining the resolved terminal completion.
 #[derive(Debug)]
 pub struct ClaimError {
+    /// Reason the packet ownership transfer failed.
     pub reason: Error,
+    /// Unconsumed completion for diagnostics or retry.
     pub completion: Resolved,
 }
 
@@ -140,21 +170,25 @@ pub struct Reaped<T> {
 }
 
 impl<T> Reaped<T> {
+    /// Original cookie allocation identity associated with the returned buffer.
     #[must_use = "bind the completed buffer to its exact allocation serial"]
     pub const fn identity(&self) -> Identity {
         self.identity
     }
 
+    /// Origin whose refill debt must be accounted for.
     #[must_use = "replenish the original device's refill ring"]
     pub const fn origin(&self) -> Origin {
         self.origin
     }
 
+    /// Terminal RX ring metadata retained before CPU synchronization.
     #[must_use = "retain terminal RX descriptor metadata"]
     pub const fn event(&self) -> Event {
         self.event
     }
 
+    /// Original mapping type and extent to synchronize.
     #[must_use = "distinguish page-pool refill debt from streaming reinjection"]
     pub const fn mapping(&self) -> Mapping {
         self.buffer.mapping
@@ -186,9 +220,12 @@ impl<T> Reaped<T> {
     }
 }
 
+/// Failed CPU synchronization retaining the completed DMA owner.
 #[derive(Debug)]
 pub struct SyncError<T, E> {
+    /// Platform synchronization failure.
     pub reason: E,
+    /// Original completed buffer not exposed to the CPU data path.
     pub reaped: Reaped<T>,
 }
 
@@ -203,42 +240,50 @@ pub struct CpuBuffer<T> {
 }
 
 impl<T> CpuBuffer<T> {
+    /// Exact original boot and descriptor allocation identity.
     #[must_use = "retain the original boot and descriptor allocation identity"]
     pub const fn identity(&self) -> Identity {
         self.identity
     }
 
+    /// Physical receive origin and link.
     #[must_use = "retain the original RX device and link"]
     pub const fn origin(&self) -> Origin {
         self.origin
     }
 
+    /// Terminal ring event used for continuation assembly.
     #[must_use = "retain the ring metadata for assembly"]
     pub const fn event(&self) -> Event {
         self.event
     }
 
+    /// Original synchronized DMA mapping type and extent.
     #[must_use = "bound payload reads to the synchronized window"]
     pub const fn mapping(&self) -> Mapping {
         self.buffer.mapping
     }
 
+    /// Borrow the synchronized underlying packet owner.
     #[must_use = "access the synchronized buffer"]
     pub const fn owner(&self) -> &T {
         &self.buffer.owner
     }
 
+    /// Mutably borrow the synchronized underlying packet owner.
     #[must_use = "access the synchronized buffer"]
     pub const fn owner_mut(&mut self) -> &mut T {
         &mut self.buffer.owner
     }
 
+    /// Transfer ownership of the synchronized packet or page.
     #[must_use = "transfer the synchronized packet/page owner"]
     pub fn into_owner(self) -> T {
         self.buffer.owner
     }
 }
 
+/// Per-origin RX packet cookie pool and return-manager authority.
 #[derive(Debug)]
 pub struct Pool<T, S> {
     slots: CookiePool<Buffer<T>, S>,
@@ -262,6 +307,7 @@ impl<T, S: cookie_pool::Storage<Buffer<T>>> Pool<T, S> {
         })
     }
 
+    /// Physical boot epoch owning this packet pool.
     #[must_use = "bind the original RX ownership epoch"]
     pub const fn boot(&self) -> BootIdentity {
         self.slots.boot_identity()
@@ -279,6 +325,7 @@ impl<T, S: cookie_pool::Storage<Buffer<T>>> Pool<T, S> {
         Ok(self.slots.drain_all(proof, retire)?)
     }
 
+    /// Number of free cookie ownership slots.
     #[must_use = "bound replenishment by free RX descriptor ownership"]
     pub const fn free(&self) -> usize {
         self.slots.free()

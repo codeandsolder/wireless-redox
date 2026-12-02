@@ -12,21 +12,36 @@ use crate::{
     rx_wire::{PushReason, RX_DMA_BYTES},
 };
 
+/// Continuation assembly, geometry or ownership validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Caller-provided continuation storage has invalid geometry.
     InvalidStorage,
+    /// Required continuation storage already contains an owner.
     OccupiedStorage,
+    /// Complete chain is not available for the requested transition.
     NotReady,
+    /// Terminal event does not permit receive delivery.
     RejectedEvent,
+    /// Ring continuation state is incompatible with the current chain.
     InvalidContinuation,
+    /// Buffers do not belong to the same physical receive origin.
     OriginMismatch,
+    /// Chain combines incompatible ring event kinds.
     MixedRingTypes,
+    /// Chain combines incompatible exception classifications.
     MixedException,
+    /// Continuation chain exceeds its bounded storage.
     StorageFull,
+    /// Completed terminal MSDU metadata is absent.
     MissingEnd,
+    /// Payload length is inconsistent with the available buffer extents.
     InvalidLength,
+    /// RX descriptor prefix geometry is invalid.
     InvalidDescriptor,
+    /// Captured hardware link disagrees with the resolved origin.
     InvalidLink,
+    /// Terminal hardware completion is not established.
     Incomplete,
 }
 
@@ -51,9 +66,13 @@ impl Layout {
 /// not an arbitrary intermediate buffer's incomplete `MSDU_END` data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct End {
+    /// Completed logical MSDU payload length in bytes.
     pub length: u16,
+    /// Padding before the L3 header within the first buffer.
     pub l3_padding: u8,
+    /// Terminal hardware MSDU completion indication.
     pub done: bool,
+    /// Optional validated terminal hardware source-link selector.
     pub hardware_link: Option<u8>,
 }
 
@@ -65,15 +84,21 @@ enum State {
     Ready,
 }
 
+/// Outcome of adding a synchronized buffer to the assembler.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Progress {
+    /// Await further continuation buffers.
     Pending,
+    /// Complete chain available for final geometry validation.
     Ready,
+    /// Chain rejected for the given reason; discard its owners.
     Dropped(Error),
 }
 
+/// Rejected push retaining its incoming synchronized buffer.
 #[derive(Debug)]
 pub struct PushError<T> {
+    /// Buffer that could not be consumed by the assembler.
     pub owner: CpuBuffer<T>,
 }
 
@@ -235,6 +260,7 @@ impl<T, S: Storage<T>> Assembler<T, S> {
         }
     }
 
+    /// Borrow first and final buffers of the assembled chain, if present.
     #[must_use = "decode first and final TLVs only after the terminal buffer arrives"]
     pub fn ends(&self) -> Option<(&CpuBuffer<T>, &CpuBuffer<T>)> {
         if self.state != State::Ready {
@@ -400,16 +426,22 @@ struct Geometry {
 /// A CPU-owned page and the validated payload span within its DMA window.
 #[derive(Debug)]
 pub struct Fragment<T> {
+    /// Original synchronized buffer owner.
     pub buffer: CpuBuffer<T>,
+    /// Payload byte offset inside the original DMA window.
     pub offset: u16,
+    /// Validated payload byte length in this buffer.
     pub length: u16,
 }
 
 /// A borrowed subrange of an original synchronized receive buffer.
 #[derive(Debug)]
 pub struct FragmentRef<'a, T> {
+    /// Borrowed synchronized packet or page owner.
     pub owner: &'a T,
+    /// Payload byte offset inside the original DMA window.
     pub offset: u16,
+    /// Validated payload byte length in this buffer.
     pub length: u16,
 }
 
@@ -467,21 +499,25 @@ impl<T, S: Storage<T>> Chain<T, S> {
             .any(|buffer| matches!(buffer.mapping(), Mapping::Reinjected(_)))
     }
 
+    /// Physical receive origin of the complete chain.
     #[must_use = "route the complete packet to its originating pdev"]
     pub const fn origin(&self) -> Origin {
         self.geometry.origin
     }
 
+    /// Total validated logical payload length in bytes.
     #[must_use = "preserve the total validated payload size"]
     pub const fn length(&self) -> u16 {
         self.geometry.length
     }
 
+    /// Original ring event from the first buffer.
     #[must_use = "preserve first descriptor metadata"]
     pub const fn first_event(&self) -> Event {
         self.geometry.first
     }
 
+    /// Original ring event from the terminal buffer.
     #[must_use = "preserve final descriptor metadata"]
     pub const fn last_event(&self) -> Event {
         self.geometry.last

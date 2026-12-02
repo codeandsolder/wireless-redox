@@ -9,17 +9,27 @@
 
 use crate::{cookie::Cookie, release_layout::RxManagers};
 
+/// Byte length of one RXDMA refill address entry.
 pub const REFILL_BYTES: usize = 8;
+/// Byte length of a REO destination or WBM RX release entry.
 pub const RECEIVE_BYTES: usize = 32;
+/// Device-accessible mapped data extent of one ordinary RX buffer.
 pub const RX_DMA_BYTES: u16 = 2048;
+/// RXDMA address alignment in bytes.
 pub const RX_DMA_ALIGNMENT: u64 = 128;
 
+/// RX descriptor or DMA window validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Input does not contain a complete descriptor.
     Truncated,
+    /// DMA address or full window violates the hardware address domain.
     InvalidDmaWindow,
+    /// Return manager is invalid for this descriptor or configured RX ring.
     InvalidReturnManager,
+    /// WBM release is not an MSDU buffer descriptor.
     UnexpectedReleaseType,
+    /// WBM release does not originate from RXDMA or REO.
     UnexpectedReleaseSource,
 }
 
@@ -40,6 +50,7 @@ impl Window {
         Ok(Self(address))
     }
 
+    /// Validated start address of the mapped RXDMA data window.
     #[must_use = "use the checked mapped data address"]
     pub const fn address(self) -> u64 {
         self.0
@@ -61,11 +72,14 @@ impl Window {
 /// conversion has replaced the address pair with a descriptor VA.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PhysicalAddress {
+    /// Full 40-bit address from an unconverted descriptor.
     Full(u64),
+    /// Low 32 address bits retained in the converted WBM overlay.
     Low(u32),
 }
 
 impl PhysicalAddress {
+    /// Compare all available address bits against the original DMA mapping.
     #[must_use = "validate returned DMA identity against the published window"]
     pub const fn matches(self, mapped_address: u64) -> bool {
         match self {
@@ -78,10 +92,14 @@ impl PhysicalAddress {
     }
 }
 
+/// Hardware address entry including ownership cookie and return manager.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BufferAddress {
+    /// Full device-visible DMA address.
     pub address: u64,
+    /// Numeric packet or coherent-link ownership cookie.
     pub cookie: Cookie,
+    /// Four-bit WBM return-manager selector.
     pub manager: u8,
 }
 
@@ -114,28 +132,42 @@ impl BufferAddress {
 /// another version for an unknown negotiation result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MetadataVersion {
+    /// Legacy 16-bit peer and 8-bit VDEV metadata.
     V0,
+    /// Fourteen-bit peer with two-bit logical link and LMAC fields.
     V1,
+    /// Fourteen-bit peer with four-bit logical link field.
     V1A,
+    /// Fourteen-bit peer with four-bit hardware link field.
     V1B,
 }
 
+/// Interpretation of the negotiated peer metadata link selector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkMetadata {
+    /// Logical multi-link index.
     Logical(u8),
+    /// Physical hardware link index.
     Hardware(u8),
 }
 
+/// Peer and routing identity decoded according to the negotiated version.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerMetadata {
+    /// Firmware peer identifier in the negotiated layout.
     pub peer: u16,
+    /// Firmware virtual-device identifier.
     pub vdev: u8,
+    /// Link selector, if present in the negotiated version.
     pub link: Option<LinkMetadata>,
+    /// Local MAC index, if present in the negotiated version.
     pub lmac: Option<u8>,
+    /// Device index, if present in the negotiated version.
     pub device: Option<u8>,
 }
 
 impl MetadataVersion {
+    /// Decode the exact negotiated metadata version from its raw word.
     #[must_use = "decode the firmware-negotiated layout"]
     pub const fn decode(self, raw: u32) -> PeerMetadata {
         if matches!(self, Self::V0) {
@@ -174,6 +206,7 @@ impl MetadataVersion {
     }
 }
 
+/// MPDU flags and version-dependent peer metadata from an RX ring entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Mpdu {
     flags: u32,
@@ -181,16 +214,19 @@ pub struct Mpdu {
 }
 
 impl Mpdu {
+    /// Original MPDU descriptor flags.
     #[must_use = "retain the raw hardware flags"]
     pub const fn flags(self) -> u32 {
         self.flags
     }
 
+    /// Raw negotiated peer metadata word.
     #[must_use = "retain the negotiated peer metadata"]
     pub const fn metadata(self) -> u32 {
         self.metadata
     }
 
+    /// QoS TID when the descriptor marks QoS control valid.
     #[must_use = "interpret TID only when QoS control is valid"]
     pub const fn tid(self) -> Option<u8> {
         if self.flags & (1 << 27) == 0 {
@@ -200,12 +236,14 @@ impl Mpdu {
         }
     }
 
+    /// Hardware-reported number of MSDUs in the MPDU.
     #[must_use = "read the MPDU MSDU-count field"]
     pub const fn msdu_count(self) -> u8 {
         (self.flags & 255) as u8
     }
 }
 
+/// Packed MSDU status and continuation word.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Msdu(u32);
 
@@ -214,47 +252,59 @@ impl Msdu {
         Self(word)
     }
 
+    /// Original packed MSDU word.
     #[must_use = "retain raw RX descriptor status"]
     pub const fn raw(self) -> u32 {
         self.0
     }
 
+    /// Whether this is the first MSDU in the MPDU.
     #[must_use = "identify first MSDU in the MPDU"]
     pub const fn first(self) -> bool {
         self.0 & 1 != 0
     }
 
+    /// Whether this is the last MSDU in the MPDU.
     #[must_use = "identify last MSDU in the MPDU"]
     pub const fn last(self) -> bool {
         self.0 & 2 != 0
     }
 
+    /// Whether the logical MSDU continues into another buffer.
     #[must_use = "assemble all buffers before delivering a logical MSDU"]
     pub const fn continuation(self) -> bool {
         self.0 & 4 != 0
     }
 
+    /// Raw 14-bit MSDU length field, subject to descriptor context.
     #[must_use = "interpret length only in the applicable hardware context"]
     pub const fn length_field(self) -> u16 {
         ((self.0 >> 3) & 0x3fff) as u16
     }
 
+    /// Whether the descriptor requests that this MSDU be dropped.
     #[must_use = "discard an MSDU marked for drop"]
     pub const fn drop_requested(self) -> bool {
         self.0 & (1 << 17) != 0
     }
 
+    /// Raw two-bit decapsulation format selector.
     #[must_use = "interpret decapsulation with the chip-specific RX TLVs"]
     pub const fn decap_field(self) -> u8 {
         ((self.0 >> 29) & 3) as u8
     }
 }
 
+/// Hardware push classification from the originating error domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PushReason {
+    /// Error push with source-specific error code.
     Error(u8),
+    /// Normal routing push.
     Routing,
+    /// RXDMA flush push.
     Flush,
+    /// Unrecognized raw push-reason code.
     Unknown(u8),
 }
 
@@ -266,9 +316,12 @@ const fn reo_reason(reason: u8, error: u8) -> PushReason {
     }
 }
 
+/// Kind of buffer referenced by a REO destination entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BufferType {
+    /// Ordinary packet data buffer.
     Msdu,
+    /// Coherent MSDU link descriptor.
     LinkDescriptor,
 }
 
@@ -283,6 +336,7 @@ fn words(bytes: &[u8]) -> Result<[u32; 8], Error> {
     Ok(result)
 }
 
+/// Complete copied REO destination descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReoDestination {
     words: [u32; 8],
@@ -297,6 +351,7 @@ impl ReoDestination {
         })
     }
 
+    /// Classify the address entry as packet or coherent link ownership.
     #[must_use = "distinguish link descriptors from packet buffers"]
     pub const fn buffer_type(self) -> BufferType {
         if self.words[7] & 1 == 0 {
@@ -306,27 +361,32 @@ impl ReoDestination {
         }
     }
 
+    /// Original address, cookie and return-manager entry.
     #[must_use = "route packet or link-descriptor ownership"]
     pub const fn buffer(self) -> BufferAddress {
         BufferAddress::decode(self.words[0], self.words[1])
     }
 
+    /// Converted numeric descriptor identity when present.
     #[must_use = "validate converted numeric identity against the raw cookie"]
     pub const fn converted(self) -> Option<u64> {
         let address = (self.words[5] as u64) | ((self.words[6] as u64) << 32);
         if address == 0 { None } else { Some(address) }
     }
 
+    /// Hardware source-link selector for origin routing.
     #[must_use = "route to the originating radio, not the polling device"]
     pub const fn source_link(self) -> u8 {
         ((self.words[7] >> 13) & 7) as u8
     }
 
+    /// Number of inline captured entries following this descriptor.
     #[must_use = "never parse captured inline data as further ring entries"]
     pub const fn captured_entries(self) -> u8 {
         ((self.words[7] >> 8) & 15) as u8
     }
 
+    /// Decoded REO push reason and error classification.
     #[must_use = "retain the route or error classification"]
     pub const fn reason(self) -> PushReason {
         reo_reason(
@@ -335,6 +395,7 @@ impl ReoDestination {
         )
     }
 
+    /// MPDU flags and negotiated peer metadata.
     #[must_use = "decode MPDU metadata"]
     pub const fn mpdu(self) -> Mpdu {
         Mpdu {
@@ -343,25 +404,31 @@ impl ReoDestination {
         }
     }
 
+    /// Packed MSDU flags, length and continuation metadata.
     #[must_use = "decode MSDU metadata"]
     pub const fn msdu(self) -> Msdu {
         Msdu(self.words[4])
     }
 
+    /// Hardware ring identifier retained for diagnostics.
     #[must_use = "retain hardware ring diagnostics"]
     pub const fn ring_id(self) -> u8 {
         ((self.words[7] >> 20) & 255) as u8
     }
 
+    /// Four-bit producer looping counter.
     #[must_use = "retain the producer looping counter"]
     pub const fn looping_count(self) -> u8 {
         (self.words[7] >> 28) as u8
     }
 }
 
+/// Hardware block that generated an RX release.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorSource {
+    /// RXDMA receive-engine release source.
     Rxdma,
+    /// Receive reorder engine release source.
     Reo,
 }
 
@@ -381,8 +448,11 @@ impl ErrorSource {
 /// All other codes still retire their DMA owner, but cannot deliver data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Exception {
+    /// REO reported a missing receive queue.
     MissingQueue,
+    /// RXDMA reported an unauthorized WDS frame.
     UnauthorizedWds,
+    /// RXDMA reported a Michael integrity-related exception.
     Michael,
 }
 
@@ -415,11 +485,13 @@ impl WbmRelease {
         Ok(release)
     }
 
+    /// Original RXDMA or REO release source.
     #[must_use = "select the error domain"]
     pub const fn source(self) -> ErrorSource {
         self.source
     }
 
+    /// Supported MAC exception classification, excluding internal errors.
     #[must_use = "select the exception-specific MAC admission path"]
     pub const fn exception(self) -> Option<Exception> {
         if self.internal_error() {
@@ -433,6 +505,7 @@ impl WbmRelease {
         }
     }
 
+    /// RX return manager decoded from the active descriptor overlay.
     #[must_use = "decode the actual WBM RX overlay"]
     pub const fn manager(self) -> u8 {
         if self.converted().is_some() {
@@ -442,6 +515,7 @@ impl WbmRelease {
         }
     }
 
+    /// Converted numeric descriptor identity when hardware conversion succeeded.
     #[must_use = "validate both identities if conversion succeeded"]
     pub const fn converted(self) -> Option<u64> {
         if self.words[2] & (1 << 16) == 0 {
@@ -451,6 +525,7 @@ impl WbmRelease {
         }
     }
 
+    /// Original ownership cookie from the applicable WBM overlay.
     #[must_use = "resolve the original RX cookie"]
     pub const fn cookie(self) -> Cookie {
         if self.converted().is_some() {
@@ -460,6 +535,7 @@ impl WbmRelease {
         }
     }
 
+    /// Physical address evidence retained by the applicable WBM overlay.
     #[must_use = "match the available physical address bits"]
     pub const fn physical(self) -> PhysicalAddress {
         if self.converted().is_some() {
@@ -469,6 +545,7 @@ impl WbmRelease {
         }
     }
 
+    /// Source-specific push reason and error code.
     #[must_use = "classify the source-specific push reason"]
     pub const fn reason(self) -> PushReason {
         match self.source {
@@ -485,11 +562,13 @@ impl WbmRelease {
         }
     }
 
+    /// Whether WBM reports an internal hardware error.
     #[must_use = "record hardware internal error independently of source"]
     pub const fn internal_error(self) -> bool {
         self.words[2] >> 31 != 0
     }
 
+    /// MPDU flags and negotiated peer metadata from the release entry.
     #[must_use = "decode MPDU metadata"]
     pub const fn mpdu(self) -> Mpdu {
         Mpdu {
@@ -498,6 +577,7 @@ impl WbmRelease {
         }
     }
 
+    /// Packed MSDU flags, length and continuation metadata.
     #[must_use = "decode MSDU continuation and status"]
     pub const fn msdu(self) -> Msdu {
         Msdu(self.words[5])
