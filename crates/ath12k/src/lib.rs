@@ -16,6 +16,7 @@ pub mod cookie_hw;
 pub mod cookie_pool;
 pub mod dp_hw;
 pub mod dp_idle;
+pub mod dp_irq;
 pub mod dp_lmac;
 pub mod dp_poll;
 pub mod dp_resources;

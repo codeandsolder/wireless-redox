@@ -337,6 +337,11 @@ impl MsiRange {
         })
     }
 
+    #[must_use = "match the exact Linux IRQ vector inventory"]
+    pub const fn vector_count(self) -> NonZeroU32 {
+        self.count
+    }
+
     #[must_use = "use the reference modulo mapping of interrupt groups to MSI vectors"]
     pub const fn group(self, group: u8) -> Msi {
         Msi {
