@@ -337,9 +337,7 @@ impl Start<'_> {
         }
         let ssid_len = u32::try_from(ssid.len()).map_err(|_| Error::InvalidRequest)?;
         let channel = self.channel.record()?;
-        let partner_bytes = multi_link
-            .map(|mlo| mlo.validate(self.target))
-            .transpose()?;
+        let partner_bytes = multi_link.map(MultiLink::validate).transpose()?;
         let len = 152 + partner_bytes.map_or(0, |bytes| 16 + usize::from(bytes));
         let out = output(dst, len)?;
         words(
