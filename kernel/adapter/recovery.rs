@@ -16,11 +16,13 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
-use super::{datapath, htc, napi, peer_group, platform_irq, remoteproc, service, spt};
+use super::{
+    datapath, htc, napi, peer_group, platform_irq, platform_resources, remoteproc, service, spt,
+};
 
 /// Bus-specific resources and callbacks not owned by CE/NAPI.
-/// Includes the original firmware-memory and MMIO allocations. The IRQ
-/// domain belongs to the concrete device recovery parts.
+/// Includes the original firmware-memory allocations and external producers.
+/// MMIO, clock and IRQ resources belong to the concrete device owner.
 /// The real hardware DMA fence is a required operation, not a notification
 /// or an inference from IRQ shutdown. All operations are retry-safe.
 pub(crate) trait Platform {
@@ -102,15 +104,22 @@ impl<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Parts<P, T, S> {
 /// binding rather than freeing possibly hardware-visible resources.
 pub(crate) struct Device<B, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> {
     platform: ManuallyDrop<B>,
+    resources: ManuallyDrop<Option<platform_resources::Armed>>,
     parts: ManuallyDrop<Parts<P, T, S>>,
     firmware: ManuallyDrop<remoteproc::UserPd>,
     released: bool,
 }
 
 impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Device<B, P, T, S> {
-    pub(crate) fn new(platform: B, firmware: remoteproc::UserPd, parts: Parts<P, T, S>) -> Self {
+    pub(crate) fn new(
+        platform: B,
+        resources: platform_resources::Armed,
+        firmware: remoteproc::UserPd,
+        parts: Parts<P, T, S>,
+    ) -> Self {
         Self {
             platform: ManuallyDrop::new(platform),
+            resources: ManuallyDrop::new(Some(resources)),
             parts: ManuallyDrop::new(parts),
             firmware: ManuallyDrop::new(firmware),
             released: false,
@@ -231,6 +240,14 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
             }
         }
         self.platform.release(proof)?;
+        if let Some(resources) = self.resources.take() {
+            // SAFETY: all original register users and their callbacks have
+            // been retired, and platform release completed.
+            if let Err(resources) = unsafe { resources.release(proof) } {
+                *self.resources = Some(resources);
+                return Err(EINVAL);
+            }
+        }
         self.released = true;
         Ok(())
     }
@@ -242,6 +259,7 @@ impl<B, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Drop for Devi
             // SAFETY: all original callbacks and resources are retired.
             unsafe {
                 ManuallyDrop::drop(&mut self.parts);
+                ManuallyDrop::drop(&mut self.resources);
                 ManuallyDrop::drop(&mut self.firmware);
                 ManuallyDrop::drop(&mut self.platform);
             }
@@ -405,7 +423,17 @@ pub(crate) fn bind<
     let devices_ref = devices.as_ref().ok_or(EINVAL)?;
     let first = devices_ref.iter().flatten().next().ok_or(EINVAL)?;
     for device in devices_ref.iter().flatten() {
-        if device.firmware.boot() != device.boot()
+        let resources_match = device.resources.as_ref().is_some_and(|platform| {
+            platform.boot() == device.boot()
+                && platform.device().raw() == device.firmware.device().raw()
+                && device
+                    .parts
+                    .interrupts
+                    .as_ref()
+                    .is_none_or(|interrupts| interrupts.chip() == platform.chip())
+        });
+        if !resources_match
+            || device.firmware.boot() != device.boot()
             || !first.firmware.same_root(&device.firmware)
             || !device.parts.matches(&device.firmware, resources)
         {

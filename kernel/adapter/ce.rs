@@ -564,10 +564,15 @@ impl Mapping {
         })
     }
 
-    /// The platform has already configured the static BAR windows and
-    /// holds the selector/reset serialization for the duration of setup.
+    /// Configure and verify the fixed BAR windows once, before publishing
+    /// any register access or DMA owner. The caller exclusively controls
+    /// the device's selector and reset for this entire boot.
     pub(crate) fn hybrid(boot: BootIdentity, bar: Arc<MmioRegion>) -> Result<Self> {
         let bytes = u32::try_from(bar.io().maxsize()).map_err(|_| EOVERFLOW)?;
+        {
+            let mut access = mmio::Hybrid::new(CookieBar(&bar), bytes).map_err(|_| EINVAL)?;
+            access.configure().map_err(|_| EIO)?;
+        }
         let selector = bar.io().try_read32(mmio::SELECTOR as usize)?;
         let windows = FixedWindows::verify(bytes, selector).map_err(|_| EIO)?;
         Ok(Self {

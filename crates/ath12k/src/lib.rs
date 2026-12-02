@@ -33,6 +33,7 @@ pub mod mmio;
 pub mod peer;
 pub mod platform_irq;
 pub mod platform_lifecycle;
+pub mod platform_resources;
 pub mod qmi;
 pub mod qmi_boot;
 pub mod qmi_download;

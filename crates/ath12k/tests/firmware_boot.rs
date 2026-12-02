@@ -261,10 +261,7 @@ fn fixed_target(policy: Policy, payload: &[u8]) -> Result<Boot<'static>, String>
     let address = NonZeroU64::new(GRANT.address).ok_or("address")?;
     let regions = Reservations {
         bus: Bus::HybridQ6,
-        host_ddr: check(Reservation::new(
-            address,
-            NonZeroU64::new(65536).ok_or("size")?,
-        ))?,
+        host_ddr: check(Reservation::new(address.get(), 65536))?,
         bdf_address: address,
         m3_dump: None,
         mlo_global: None,

@@ -104,3 +104,10 @@ mod rx_skb;
 #[allow(dead_code, reason = "compile-only skb TX ownership qualification")]
 #[path = "../adapter/tx_skb.rs"]
 mod tx_skb;
+
+#[allow(
+    dead_code,
+    reason = "compile-only platform resource acquisition qualification"
+)]
+#[path = "../adapter/platform_resources.rs"]
+mod platform_resources;
