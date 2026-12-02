@@ -342,7 +342,7 @@ impl<'a> Extension<'a> {
         let mut max_phys = 0usize;
         for mode in modes.iter() {
             let mode = Mode::parse(mode)?;
-            let width = u32::BITS - mode.phy_map.leading_zeros();
+            let width = mode.phy_map.bit_width();
             max_phys = max_phys
                 .checked_add(
                     usize::try_from(width).map_err(|_| Error::Count(Tag::MAC_PHY_CAPABILITIES))?,

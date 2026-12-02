@@ -74,7 +74,7 @@ pub enum Event {
 }
 
 impl Event {
-    fn from_inbound(event: Inbound<'_>) -> Self {
+    const fn from_inbound(event: Inbound<'_>) -> Self {
         match event {
             Inbound::Credits => Self::Credits,
             Inbound::Connected { endpoint, service } => Self::Connected { endpoint, service },
