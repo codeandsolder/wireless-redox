@@ -394,7 +394,7 @@ mod bound {
         assert!(shared.is_none());
         assert_eq!(Group::restart(&mut group).err(), Some(Error::NotRetired));
         assert!(group.is_some());
-        assert!(log.borrow().events.is_empty());
+        assert_eq!(log.borrow().events.len(), 0);
         Ok(())
     }
 
