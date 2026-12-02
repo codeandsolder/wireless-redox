@@ -137,6 +137,22 @@ impl<T> Submission<T> {
         }
     }
 
+    #[must_use = "retain all fields when retrying another hardware queue"]
+    pub const fn command(&self) -> tcl::Command {
+        self.command
+    }
+
+    /// Retarget a fully rolled-back or never-published submission.
+    /// A published cookie's original command cannot be modified.
+    #[must_use = "only submit after successfully replacing the private command"]
+    pub const fn replace_command(&mut self, command: tcl::Command) -> bool {
+        if self.owner.is_none() || self.identity.is_some() {
+            return false;
+        }
+        self.command = command;
+        true
+    }
+
     #[must_use = "inspect the owner when submission has not succeeded"]
     pub const fn owner(&self) -> Option<&T> {
         self.owner.as_ref()

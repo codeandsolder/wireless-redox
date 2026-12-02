@@ -294,3 +294,85 @@ fn unsupported_shapes_offsets_checksums_and_malformed_headers() -> Result<(), St
     ));
     Ok(())
 }
+
+#[test]
+fn linux_gso_flags_and_signed_offsets_are_checked() -> Result<(), String> {
+    use wireless_ath12k::tso_admission::{LinuxGso, Metadata, Mode, Shape};
+    let base = LinuxGso {
+        flags: 1,
+        shape: Shape::Ethernet,
+        partial: true,
+        network: 14,
+        transport: 34,
+        checksum_start: 34,
+        checksum_offset: 16,
+        mss: 1460,
+        segments: 3,
+    };
+    for tcp in [1, 16] {
+        for options in 0u32..16 {
+            let flags = tcp
+                | ((options & 1) << 2)
+                | ((options & 2) << 2)
+                | ((options & 4) << 17)
+                | ((options & 8) << 27);
+            let meta = Metadata::try_from(LinuxGso { flags, ..base })
+                .map_err(|error| format!("{error:?}"))?;
+            let accecn = options & 4 != 0;
+            assert_eq!(
+                meta.mode,
+                if tcp == 1 {
+                    Mode::Tcp4 {
+                        fixed_id: options & 0b1010 != 0,
+                        accecn,
+                    }
+                } else {
+                    Mode::Tcp6 { accecn }
+                }
+            );
+            for bit in 0..32 {
+                if (1u32 << bit) & (1 | 4 | 8 | 16 | (1 << 19) | (1 << 30)) == 0 {
+                    assert!(
+                        Metadata::try_from(LinuxGso {
+                            flags: flags | (1 << bit),
+                            ..base
+                        })
+                        .is_err()
+                    );
+                }
+            }
+        }
+    }
+    for bad in [
+        LinuxGso { flags: 0, ..base },
+        LinuxGso { flags: 17, ..base },
+        LinuxGso {
+            network: -1,
+            ..base
+        },
+        LinuxGso {
+            transport: 65536,
+            ..base
+        },
+        LinuxGso {
+            checksum_start: -1,
+            ..base
+        },
+        LinuxGso {
+            partial: false,
+            ..base
+        },
+        LinuxGso { mss: 0, ..base },
+        LinuxGso {
+            segments: 0,
+            ..base
+        },
+        LinuxGso {
+            shape: Shape::AcceleratedVlan,
+            ..base
+        },
+    ] {
+        assert!(Metadata::try_from(bad).is_err());
+    }
+    Ok(())
+}

@@ -45,6 +45,63 @@ pub struct Metadata {
     pub segments: NonZeroU16,
 }
 
+/// Linux 6.18 skb GSO metadata, before narrowing offsets or interpreting
+/// the kernel's TCP segmentation flags. Unknown flags are never ignored.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinuxGso {
+    pub flags: u32,
+    pub shape: Shape,
+    pub partial: bool,
+    pub network: i32,
+    pub transport: i32,
+    pub checksum_start: i32,
+    pub checksum_offset: u16,
+    pub mss: u16,
+    pub segments: u16,
+}
+
+impl TryFrom<LinuxGso> for Metadata {
+    type Error = Error;
+
+    fn try_from(value: LinuxGso) -> Result<Self, Error> {
+        // include/linux/skbuff.h, Linux 6.18.64; downstream patch 779.
+        const TCP4: u32 = 1;
+        const ECN: u32 = 1 << 2;
+        const FIXED_ID_LEGACY: u32 = 1 << 3;
+        const TCP6: u32 = 1 << 4;
+        const ACCECN: u32 = 1 << 19;
+        const FIXED_ID: u32 = 1 << 30;
+        const ALLOWED: u32 = TCP4 | TCP6 | ECN | FIXED_ID_LEGACY | FIXED_ID | ACCECN;
+        if value.flags & !ALLOWED != 0 || value.shape != Shape::Ethernet {
+            return Err(Error::UnsupportedShape);
+        }
+        let accecn = value.flags & ACCECN != 0;
+        let mode = match value.flags & (TCP4 | TCP6) {
+            TCP4 => Mode::Tcp4 {
+                fixed_id: value.flags & (FIXED_ID | FIXED_ID_LEGACY) != 0,
+                accecn,
+            },
+            TCP6 => Mode::Tcp6 { accecn },
+            _ => return Err(Error::UnsupportedShape),
+        };
+        if !value.partial {
+            return Err(Error::InvalidChecksum);
+        }
+        Ok(Self {
+            mode,
+            shape: value.shape,
+            checksum: Some(PartialChecksum {
+                start: u16::try_from(value.checksum_start).map_err(|_| Error::InvalidChecksum)?,
+                offset: value.checksum_offset,
+            }),
+            network: u16::try_from(value.network).map_err(|_| Error::InvalidNetwork)?,
+            transport: u16::try_from(value.transport).map_err(|_| Error::InvalidTcp)?,
+            mss: NonZeroU16::new(value.mss).ok_or(tcl::Error::InvalidSegmentCount)?,
+            segments: NonZeroU16::new(value.segments).ok_or(tcl::Error::InvalidSegmentCount)?,
+        })
+    }
+}
+
 /// Actual hardware ring geometry and shared header allocation capacity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {

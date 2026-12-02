@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/skbuff.h>
+#include <linux/if_vlan.h>
 #include <linux/slab.h>
 #include <linux/netdevice.h>
 #include <linux/dma-mapping.h>
@@ -461,4 +462,35 @@ void wireless_redox_tx_unmap(struct device *dev, u64 address, u32 bytes,
 		dma_unmap_page(dev, (dma_addr_t)address, bytes, DMA_TO_DEVICE);
 	else
 		dma_unmap_single(dev, (dma_addr_t)address, bytes, DMA_TO_DEVICE);
+}
+
+/* Only extract Linux skb metadata. TCP validation and admission stay in Rust. */
+struct wireless_redox_gso_metadata {
+	u32 flags;
+	s32 network;
+	s32 transport;
+	s32 checksum_start;
+	u16 checksum_offset;
+	u16 mss;
+	u16 segments;
+	u8 encapsulated;
+	u8 vlan;
+};
+
+void wireless_redox_gso_metadata(const struct sk_buff *skb,
+			       struct wireless_redox_gso_metadata *out);
+
+void wireless_redox_gso_metadata(const struct sk_buff *skb,
+			       struct wireless_redox_gso_metadata *out)
+{
+	out->flags = skb_shinfo(skb)->gso_type;
+	out->network = skb_network_offset(skb);
+	out->transport = skb_transport_header_was_set(skb) ?
+		skb_transport_offset(skb) : -1;
+	out->checksum_start = skb_checksum_start_offset(skb);
+	out->checksum_offset = skb->csum_offset;
+	out->mss = skb_shinfo(skb)->gso_size;
+	out->segments = skb_shinfo(skb)->gso_segs;
+	out->encapsulated = skb->encapsulation;
+	out->vlan = skb_vlan_tag_present(skb);
 }
