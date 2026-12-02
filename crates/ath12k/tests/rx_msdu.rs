@@ -207,7 +207,7 @@ fn three_pages_form_one_zero_copy_packet_and_three_refills() -> Result<(), Strin
         |group, mut queue, drops| {
             let mut budget = Budget::new(1, 8);
             let mut storage = scratch(8);
-            let mut assembler = check(Assembler::new(&mut Some(storage.as_mut_slice())))?;
+            let mut assembler = check(Assembler::new(&mut storage))?;
             for expected in [Progress::Pending, Progress::Pending, Progress::Ready] {
                 assert_eq!(
                     check(assembler.push(cpu(&mut queue, &mut budget)?))?,
@@ -249,7 +249,7 @@ fn crossed_origin_and_orphan_tail_cannot_become_a_packet() -> Result<(), String>
         |group, mut queue, drops| {
             let mut budget = Budget::new(2, 8);
             let mut storage = scratch(4);
-            let mut assembler = check(Assembler::new(&mut Some(storage.as_mut_slice())))?;
+            let mut assembler = check(Assembler::new(&mut storage))?;
             for expected in [
                 Progress::Pending,
                 Progress::Dropped(Error::OriginMismatch),
@@ -280,7 +280,7 @@ fn incomplete_snapshot_and_invalid_entries_preserve_refill_accounting() -> Resul
         |group, mut queue, drops| {
             let mut budget = Budget::new(1, 1);
             let mut storage = scratch(2);
-            let mut assembler = check(Assembler::new(&mut Some(storage.as_mut_slice())))?;
+            let mut assembler = check(Assembler::new(&mut storage))?;
             assert_eq!(
                 check(assembler.push(cpu(&mut queue, &mut budget)?))?,
                 Progress::Pending
@@ -340,7 +340,7 @@ fn wbm_requires_final_link_and_complete_tlv_geometry() -> Result<(), String> {
         |group, mut queue, drops| {
             let mut budget = Budget::new(5, 12);
             let mut storage = scratch(4);
-            let mut assembler = check(Assembler::new(&mut Some(storage.as_mut_slice())))?;
+            let mut assembler = check(Assembler::new(&mut storage))?;
             let layout = check(Layout::new(128))?;
             for _ in 0..2 {
                 check(assembler.push(cpu(&mut queue, &mut budget)?))?;
@@ -404,7 +404,7 @@ fn bounded_storage_discards_tail_and_ready_state_returns_unconsumed_owner() -> R
         |group, mut queue, drops| {
             let mut budget = Budget::new(3, 8);
             let mut storage = scratch(1);
-            let mut assembler = check(Assembler::new(&mut Some(storage.as_mut_slice())))?;
+            let mut assembler = check(Assembler::new(&mut storage))?;
             for expected in [
                 Progress::Pending,
                 Progress::Dropped(Error::StorageFull),
@@ -445,7 +445,7 @@ fn actual_compact_prefixes_drive_scattered_wbm_packet() -> Result<(), String> {
         |group, mut queue, drops| {
             let mut budget = Budget::new(1, 2);
             let mut storage = scratch(2);
-            let mut assembler = check(Assembler::new(&mut Some(storage.as_mut_slice())))?;
+            let mut assembler = check(Assembler::new(&mut storage))?;
             let mut first = cpu(&mut queue, &mut budget)?;
             // First buffer contains a deliberately invalid/incomplete MSDU end.
             first.owner_mut().descriptor[16..20].copy_from_slice(&7u32.to_le_bytes());
@@ -490,7 +490,7 @@ fn different_wbm_error_codes_cannot_form_one_chain() -> Result<(), String> {
         |group, mut queue, drops| {
             let mut budget = Budget::new(2, 8);
             let mut storage = scratch(4);
-            let mut assembler = check(Assembler::new(&mut Some(storage.as_mut_slice())))?;
+            let mut assembler = check(Assembler::new(&mut storage))?;
             for expected in [
                 Progress::Pending,
                 Progress::Dropped(Error::MixedException),
