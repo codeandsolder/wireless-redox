@@ -2,18 +2,18 @@
 //! Internal checked cursor over synchronized DMA fragments.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Truncated;
+pub(super) struct Truncated;
 
 /// Sequential cursor over the original synchronized fragments.
 #[derive(Clone, Debug)]
-pub(crate) struct Cursor<'a, I> {
+pub(super) struct Cursor<'a, I> {
     fragments: I,
     current: &'a [u8],
-    pub(crate) offset: usize,
+    pub(super) offset: usize,
 }
 
 impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
-    pub(crate) const fn new(fragments: I) -> Self {
+    pub(super) const fn new(fragments: I) -> Self {
         Self {
             fragments,
             current: &[],
@@ -21,7 +21,7 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
         }
     }
 
-    pub(crate) fn read<const N: usize>(&mut self) -> Result<[u8; N], Truncated> {
+    pub(super) fn read<const N: usize>(&mut self) -> Result<[u8; N], Truncated> {
         let mut bytes = [0; N];
         if let Some((head, tail)) = self.current.split_first_chunk::<N>() {
             self.current = tail;
@@ -45,11 +45,11 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
         Ok(bytes)
     }
 
-    pub(crate) fn word(&mut self) -> Result<u32, Truncated> {
+    pub(super) fn word(&mut self) -> Result<u32, Truncated> {
         self.read().map(u32::from_le_bytes)
     }
 
-    pub(crate) fn words<const N: usize>(&mut self) -> Result<[u32; N], Truncated> {
+    pub(super) fn words<const N: usize>(&mut self) -> Result<[u32; N], Truncated> {
         let mut words = [0; N];
         for word in &mut words {
             *word = self.word()?;
@@ -57,7 +57,7 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
         Ok(words)
     }
 
-    pub(crate) fn skip(&mut self, mut count: usize) -> Result<(), Truncated> {
+    pub(super) fn skip(&mut self, mut count: usize) -> Result<(), Truncated> {
         self.offset = self.offset.checked_add(count).ok_or(Truncated)?;
         while count > 0 {
             if self.current.is_empty() {
@@ -71,7 +71,7 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
         Ok(())
     }
 
-    pub(crate) fn remaining(mut self) -> Result<usize, Truncated> {
+    pub(super) fn remaining(mut self) -> Result<usize, Truncated> {
         self.fragments
             .try_fold(self.current.len(), |sum, fragment| {
                 sum.checked_add(fragment.len()).ok_or(Truncated)

@@ -28,4 +28,4 @@ pub mod transport;
 pub mod tx;
 pub mod txfree;
 
-pub(crate) mod wire;
+mod wire;
