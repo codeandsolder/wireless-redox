@@ -411,6 +411,32 @@ impl<P, S: DerefMut<Target = [Slot<P>]>> ReorderBuffer<P, S> {
             }
             return;
         }
+        let Some(packet) = self.claim_slot(index, sequence, packet, join, &mut emit) else {
+            return;
+        };
+        if more {
+            self.storage[index].0 = State::Partial(packet);
+        } else {
+            self.storage[index].0 = State::Complete {
+                packet,
+                arrival: now,
+            };
+            self.complete += 1;
+            if self.nearest.is_none_or(|(nearest, _)| distance < nearest) {
+                self.nearest = Some((distance, now));
+            }
+            self.release(now, emit);
+        }
+    }
+
+    fn claim_slot(
+        &mut self,
+        index: usize,
+        sequence: Sequence,
+        packet: P,
+        join: impl FnOnce(P, P) -> (P, Option<P>),
+        emit: &mut impl FnMut(Event<P>),
+    ) -> Option<P> {
         let packet = match mem::replace(&mut self.storage[index].0, State::Empty) {
             State::Partial(head) => {
                 let (packet, discarded) = join(head, packet);
@@ -431,7 +457,7 @@ impl<P, S: DerefMut<Target = [Slot<P>]>> ReorderBuffer<P, S> {
                     packet,
                     reason: Discard::FilteredSequence,
                 });
-                return;
+                return None;
             }
             State::Complete {
                 packet: existing,
@@ -446,22 +472,10 @@ impl<P, S: DerefMut<Target = [Slot<P>]>> ReorderBuffer<P, S> {
                     packet,
                     reason: Discard::Duplicate,
                 });
-                return;
+                return None;
             }
         };
-        if more {
-            self.storage[index].0 = State::Partial(packet);
-        } else {
-            self.storage[index].0 = State::Complete {
-                packet,
-                arrival: now,
-            };
-            self.complete += 1;
-            if self.nearest.is_none_or(|(nearest, _)| distance < nearest) {
-                self.nearest = Some((distance, now));
-            }
-            self.release(now, emit);
-        }
+        Some(packet)
     }
 
     /// Apply a received Block Ack Request's starting sequence. As in Linux,
