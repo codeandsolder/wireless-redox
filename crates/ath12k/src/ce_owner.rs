@@ -12,6 +12,7 @@ use crate::{
     ce_hw::{InitializedRx, InitializedTx},
     ce_profile,
     ce_wire::{self, Window},
+    peer,
     platform_lifecycle::Quiesced,
     srng::{self, Destination, DestinationIo, Geometry, Slot, Source, SourceIo},
     transport::{self, BootIdentity, Reservation, Transport},
@@ -400,6 +401,7 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
         identity: Identity,
         transport: &mut Transport,
         pending: &mut [Option<HtcSend<T>>],
+        mut peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<u32, IoError<B::Error>> {
         self.posted.live(identity)?;
         if self.posted.ring.staged() != 0 {
@@ -433,6 +435,7 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
                     &send.reservation,
                     bytes,
                     &mut publication,
+                    peers.as_deref(),
                 )
                 .map_err(Error::Transport)?;
         }
@@ -452,7 +455,14 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
         // Every slot and input was checked above while exclusively borrowed.
         // Moving the packet and dropping its non-copy reservation cannot fail.
         for (slot, send) in after.iter_mut().chain(before.iter_mut()).zip(pending) {
-            slot.0 = send.take().map(|send| ManuallyDrop::new(send.buffer));
+            slot.0 = send.take().map(|send| {
+                if let (Some(ticket), Some(peers)) =
+                    (send.reservation.peer_ticket(), peers.as_deref_mut())
+                {
+                    peers.commit_prevalidated(ticket, true);
+                }
+                ManuallyDrop::new(send.buffer)
+            });
         }
         transport.commit_ce_publications(publication);
         Ok(self.posted.ring.publish())
@@ -709,6 +719,7 @@ impl<T> CpuReceived<T> {
         transport: &mut Transport,
         bytes: impl FnOnce(&T) -> &[u8],
         deliver: impl FnOnce(transport::Inbound<'_>) -> R,
+        peers: Option<&mut peer::Registry<'_>>,
     ) -> Dispatch<T, R> {
         let result = self
             .length
@@ -716,7 +727,7 @@ impl<T> CpuReceived<T> {
             .ok_or(Error::Length)
             .and_then(|payload| {
                 transport
-                    .receive(self.identity.boot, self.identity.pipe, payload)
+                    .receive(self.identity.boot, self.identity.pipe, payload, peers)
                     .map_err(Error::Transport)
             })
             .map(deliver);

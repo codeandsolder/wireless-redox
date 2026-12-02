@@ -513,7 +513,7 @@ fn htc_batch_preserves_credits_and_owners_until_one_doorbell() -> Result<(), Str
     assert_eq!(transport.reserved(endpoint), 4);
     backend.0.borrow_mut().fail_at = Some(1);
     assert_eq!(
-        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending),
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
         Err(IoError::Io("write"))
     );
     assert!(pending.iter().all(Option::is_some));
@@ -530,7 +530,7 @@ fn htc_batch_preserves_credits_and_owners_until_one_doorbell() -> Result<(), Str
     );
     backend.0.borrow_mut().fail_at = None;
     assert_eq!(
-        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending))?,
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
         3
     );
     assert!(pending.iter().all(Option::is_none));
@@ -548,7 +548,7 @@ fn htc_batch_preserves_credits_and_owners_until_one_doorbell() -> Result<(), Str
     );
     let mut retry = [htc_send(&mut transport, endpoint, 4, 256)?];
     assert_eq!(
-        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut retry))?,
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut retry, None))?,
         0
     );
     assert_eq!(transport.reserved(endpoint), 1);
@@ -564,7 +564,7 @@ fn htc_batch_preserves_credits_and_owners_until_one_doorbell() -> Result<(), Str
     }
     assert_eq!(transport.available(endpoint), 3);
     assert_eq!(
-        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut retry))?,
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut retry, None))?,
         1
     );
     backend.remote(0);
@@ -603,11 +603,11 @@ fn htc_preflight_rejects_wrong_pipe_boot_and_extent_without_writes() -> Result<(
                 .buffer = buffer(1, 255)?.ok_or("missing buffer")?;
         }
         assert_eq!(
-            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending),
+            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
             Err(IoError::Owner(ce_owner::Error::Transport(expected)))
         );
         let send = pending[0].take().ok_or("missing rejected send")?;
-        check(transport.cancel(send.reservation))?;
+        check(transport.cancel(send.reservation, None))?;
         assert_eq!(transport.available(endpoint), 8);
     }
     assert_eq!(backend.0.borrow().events, [] as [Event; 0]);
@@ -666,17 +666,22 @@ fn synchronized_ce_rx_delivers_htc_and_accounts_for_credits_once() -> Result<(),
         assert_eq!(length.map(NonZeroU16::get), Some(19));
         Ok::<_, ce_owner::SyncFailure<_, String>>(bytes.into_boxed_slice())
     }))?;
-    let delivered = cpu.dispatch(&mut transport, AsRef::as_ref, |event| {
-        assert_eq!(
-            event,
-            Inbound::Service {
-                endpoint,
-                service: Service::WMI,
-                payload: &[9, 8, 7],
-                poll_tx_pipe: 3
-            }
-        );
-    });
+    let delivered = cpu.dispatch(
+        &mut transport,
+        AsRef::as_ref,
+        |event| {
+            assert_eq!(
+                event,
+                Inbound::Service {
+                    endpoint,
+                    service: Service::WMI,
+                    payload: &[9, 8, 7],
+                    poll_tx_pipe: 3
+                }
+            );
+        },
+        None,
+    );
     check(delivered.result)?;
     assert_eq!(transport.available(endpoint), 10);
     assert_eq!(delivered.owner.len(), 2048);
@@ -714,7 +719,7 @@ fn ce_rx_rejects_bad_origins_and_lengths_without_credit_mutation() -> Result<(),
         let received = receive_frame(origin, frame.clone(), length)?;
         let cpu =
             check(received.sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)))?;
-        let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |_| ());
+        let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |_| (), None);
         assert_eq!(delivered.result, Err(expected));
         assert_eq!(delivered.owner.len(), 2048);
         assert_eq!(transport.available(endpoint), 8);
@@ -723,9 +728,14 @@ fn ce_rx_rejects_bad_origins_and_lengths_without_credit_mutation() -> Result<(),
         receive_frame(identity, frame, 16)?
             .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
     )?;
-    let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
-        assert_eq!(event, transport::Inbound::Credits);
-    });
+    let delivered = cpu.dispatch(
+        &mut transport,
+        Vec::as_slice,
+        |event| {
+            assert_eq!(event, transport::Inbound::Credits);
+        },
+        None,
+    );
     check(delivered.result)?;
     assert_eq!(transport.available(endpoint), 10);
     Ok(())
@@ -738,9 +748,14 @@ fn ce5_raw_htt_bypasses_htc_framing() -> Result<(), String> {
         receive_frame(Identity { pipe: 5, ..PIPE }, vec![0xff, 1, 2, 3], 4)?
             .sync(|owner, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(owner)),
     )?;
-    let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
-        assert_eq!(event, transport::Inbound::RawHtt(&[0xff, 1, 2, 3]));
-    });
+    let delivered = cpu.dispatch(
+        &mut transport,
+        Vec::as_slice,
+        |event| {
+            assert_eq!(event, transport::Inbound::RawHtt(&[0xff, 1, 2, 3]));
+        },
+        None,
+    );
     check(delivered.result)
 }
 
@@ -1027,7 +1042,7 @@ fn ready_frame_can_be_received_before_transport_exists() -> Result<(), String> {
     let cpu = check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
     let (mut transport, _) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
     let before = transport.available(Endpoint::CONTROL);
-    let delivered = cpu.dispatch(&mut transport, AsRef::as_ref, |_| ());
+    let delivered = cpu.dispatch(&mut transport, AsRef::as_ref, |_| (), None);
     assert_eq!(
         delivered.result,
         Err(ce_owner::Error::Transport(transport::Error::InvalidReady))
@@ -1068,7 +1083,7 @@ fn htc_control_lane_advances_only_with_ce_doorbell() -> Result<(), String> {
     })];
     backend.fail(true);
     assert_eq!(
-        tx.submit_htc(identity, &mut transport, &mut pending),
+        tx.submit_htc(identity, &mut transport, &mut pending, None),
         Err(IoError::Io("write"))
     );
     assert_eq!(transport.control_phase(), ControlPhase::Prepared);
@@ -1079,7 +1094,7 @@ fn htc_control_lane_advances_only_with_ce_doorbell() -> Result<(), String> {
     assert!(pending[0].is_some());
     backend.fail(false);
     assert_eq!(
-        check(tx.submit_htc(identity, &mut transport, &mut pending))?,
+        check(tx.submit_htc(identity, &mut transport, &mut pending, None))?,
         1
     );
     assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
@@ -1089,7 +1104,8 @@ fn htc_control_lane_advances_only_with_ce_doorbell() -> Result<(), String> {
         check(transport.receive(
             identity.boot,
             1,
-            &htc_fixture::response(Service::HTT, 8, 256)
+            &htc_fixture::response(Service::HTT, 8, 256),
+            None
         ))?,
         Inbound::Connected {
             endpoint,
@@ -1124,7 +1140,7 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         let received = receive_frame(identity, frame.clone(), 24)?;
         let cpu =
             check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
-        let routed = ingress.receive(cpu, Vec::as_slice);
+        let routed = ingress.receive(cpu, Vec::as_slice, None);
         assert_eq!(routed.result, Err(expected));
         assert_eq!(routed.owner.len(), 2048);
     }
@@ -1136,7 +1152,7 @@ fn ingress_retains_only_current_control_ready_and_returns_cpu_owners() -> Result
         let received = receive_frame(PIPE, frame.clone(), 24)?;
         let cpu =
             check(received.sync(|bytes, _, _| Ok::<_, ce_owner::SyncFailure<_, String>>(bytes)))?;
-        let routed = ingress.receive(cpu, Vec::as_slice);
+        let routed = ingress.receive(cpu, Vec::as_slice, None);
         assert_eq!(routed.result, expected);
         assert_eq!(routed.owner.len(), 2048);
     }
@@ -1165,7 +1181,7 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
     let lookup = wmi_fixture::lookup(&hardware)?;
     let cancelled = check(transport.prepare_init(&hardware, &idle, &lookup))?;
-    check(transport.cancel(cancelled.into_reservation()))?;
+    check(transport.cancel(cancelled.into_reservation(), None))?;
     assert_eq!(transport.control_phase(), ControlPhase::Running);
     assert_eq!(transport.available(endpoint), 8);
     let frame = check(transport.prepare_init(&hardware, &idle, &lookup))?;
@@ -1177,7 +1193,7 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
     })];
     backend.fail(true);
     assert_eq!(
-        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending),
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
         Err(IoError::Io("write"))
     );
     assert_eq!(transport.control_phase(), ControlPhase::Prepared);
@@ -1190,23 +1206,23 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
     );
     backend.fail(false);
     assert_eq!(
-        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending))?,
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
         1
     );
     assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
     assert_eq!(transport.reserved(endpoint), 0);
     let reply = wmi_fixture::ready(endpoint, 0)?;
     assert_eq!(
-        transport.receive(STALE.boot, 2, &reply),
+        transport.receive(STALE.boot, 2, &reply, None),
         Err(transport::Error::WrongBoot)
     );
     assert_eq!(
-        transport.receive(PIPE.boot, 1, &reply),
+        transport.receive(PIPE.boot, 1, &reply, None),
         Err(transport::Error::WrongPipe)
     );
     assert_eq!(transport.radio_ready(), None);
     assert!(matches!(
-        check(transport.receive(PIPE.boot, 2, &reply))?,
+        check(transport.receive(PIPE.boot, 2, &reply, None))?,
         Inbound::Service {
             service: Service::WMI,
             ..
@@ -1223,7 +1239,7 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
         Some(transport::Error::RadioAlreadyReady)
     );
     assert_eq!(
-        transport.receive(PIPE.boot, 2, &reply),
+        transport.receive(PIPE.boot, 2, &reply, None),
         Err(transport::Error::ControlState)
     );
     assert_eq!(transport.available(endpoint), 8);
@@ -1266,19 +1282,19 @@ fn wmi_ready_before_publication_or_after_rejection_never_grants_radio() -> Resul
         let frame = check(transport.prepare_init(&hardware, &idle, &lookup))?;
         let reply = wmi_fixture::ready(endpoint, 7)?;
         if published {
-            check(transport.published(frame.into_reservation()))?;
+            check(transport.published(frame.into_reservation(), None))?;
             assert_eq!(
-                transport.receive(PIPE.boot, 2, &reply),
+                transport.receive(PIPE.boot, 2, &reply, None),
                 Err(Error::WmiReady(
                     wireless_ath12k::wmi_startup::Error::Rejected(7)
                 ))
             );
         } else {
             assert_eq!(
-                transport.receive(PIPE.boot, 2, &reply),
+                transport.receive(PIPE.boot, 2, &reply, None),
                 Err(Error::ControlState)
             );
-            check(transport.cancel(frame.into_reservation()))?;
+            check(transport.cancel(frame.into_reservation(), None))?;
         }
         assert_eq!(transport.control_phase(), ControlPhase::Faulted);
         assert_eq!(transport.radio_ready(), None);
@@ -1301,10 +1317,10 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
     let lookup = wmi_fixture::lookup(&hardware)?;
     let frame = check(transport.prepare_init(&hardware, &idle, &lookup))?;
     let stale = frame.ticket();
-    check(transport.cancel(frame.into_reservation()))?;
+    check(transport.cancel(frame.into_reservation(), None))?;
     let frame = check(transport.prepare_init(&hardware, &idle, &lookup))?;
     let ticket = frame.ticket();
-    check(transport.published(frame.into_reservation()))?;
+    check(transport.published(frame.into_reservation(), None))?;
     assert_eq!(
         transport.timeout(stale),
         Err(transport::Error::ControlState)
@@ -1323,8 +1339,8 @@ fn radio_initialized() -> Result<(Transport, Endpoint), String> {
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
     let lookup = wmi_fixture::lookup(&hardware)?;
     let init = check(transport.prepare_init(&hardware, &idle, &lookup))?;
-    check(transport.published(init.into_reservation()))?;
-    check(transport.receive(PIPE.boot, 2, &wmi_fixture::ready(wmi, 0)?))?;
+    check(transport.published(init.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 2, &wmi_fixture::ready(wmi, 0)?, None))?;
     let endpoint = transport
         .service_endpoint(Service::HTT)
         .ok_or("HTT endpoint")?;
@@ -1340,7 +1356,7 @@ fn htt_version_is_owned_by_ce_publication_and_direct_receive() -> Result<(), Str
     let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
     let mut tx = tx_ring(backend.clone(), &mut slots)?;
     let cancelled = check(transport.prepare_htt_version(MetadataVersion::V1))?;
-    check(transport.cancel(cancelled.into_reservation()))?;
+    check(transport.cancel(cancelled.into_reservation(), None))?;
     let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
     assert_eq!(&frame.bytes()[8..], &MetadataVersion::V2.request());
     let ticket = frame.ticket();
@@ -1350,7 +1366,7 @@ fn htt_version_is_owned_by_ce_publication_and_direct_receive() -> Result<(), Str
     })];
     backend.fail(true);
     assert_eq!(
-        tx.submit_htc(TX_PIPE, &mut transport, &mut pending),
+        tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None),
         Err(IoError::Io("write"))
     );
     assert_eq!(transport.control_phase(), ControlPhase::Prepared);
@@ -1358,18 +1374,18 @@ fn htt_version_is_owned_by_ce_publication_and_direct_receive() -> Result<(), Str
     assert_eq!(transport.timeout(ticket), Err(Error::ControlState));
     backend.fail(false);
     assert_eq!(
-        check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending))?,
+        check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None))?,
         1
     );
     assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
     let reply = [0, 7, 3, 0];
     assert_eq!(
-        transport.receive(STALE.boot, 5, &reply),
+        transport.receive(STALE.boot, 5, &reply, None),
         Err(Error::WrongBoot)
     );
     assert_eq!(transport.htt_version(), None);
     assert_eq!(
-        check(transport.receive(PIPE.boot, 5, &reply))?,
+        check(transport.receive(PIPE.boot, 5, &reply, None))?,
         Inbound::RawHtt(&reply)
     );
     let version = transport.htt_version().ok_or("accepted version")?;
@@ -1382,7 +1398,7 @@ fn htt_version_is_owned_by_ce_publication_and_direct_receive() -> Result<(), Str
         Some(Error::HttAlreadyReady)
     );
     assert_eq!(
-        transport.receive(PIPE.boot, 5, &reply),
+        transport.receive(PIPE.boot, 5, &reply, None),
         Err(Error::ControlState)
     );
     assert_eq!(transport.htt_version(), None);
@@ -1400,7 +1416,7 @@ fn htt_version_requires_initialized_radio_and_matching_endpoint() -> Result<(), 
     );
     let (mut transport, endpoint) = radio_initialized()?;
     let frame = check(transport.prepare_htt_version(MetadataVersion::V1))?;
-    check(transport.published(frame.into_reservation()))?;
+    check(transport.published(frame.into_reservation(), None))?;
     let payload = [0, 1, 3, 0];
     let header = check(wireless_ath12k::htc::Header::tx(
         endpoint,
@@ -1411,12 +1427,12 @@ fn htt_version_requires_initialized_radio_and_matching_endpoint() -> Result<(), 
     let mut reply = header.to_wire().to_vec();
     reply.extend_from_slice(&payload);
     assert_eq!(
-        transport.receive(PIPE.boot, 2, &reply),
+        transport.receive(PIPE.boot, 2, &reply, None),
         Err(Error::WrongPipe)
     );
     assert_eq!(transport.htt_version(), None);
     assert_eq!(
-        check(transport.receive(PIPE.boot, 1, &reply))?,
+        check(transport.receive(PIPE.boot, 1, &reply, None))?,
         Inbound::Service {
             endpoint,
             service: Service::HTT,
@@ -1440,17 +1456,17 @@ fn unsupported_or_premature_htt_version_faults_the_epoch() -> Result<(), String>
         let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
         let reply = [0, 2, 4, 0];
         if published {
-            check(transport.published(frame.into_reservation()))?;
+            check(transport.published(frame.into_reservation(), None))?;
             assert_eq!(
-                transport.receive(PIPE.boot, 5, &reply),
+                transport.receive(PIPE.boot, 5, &reply, None),
                 Err(Error::UnsupportedHttVersion(Version { major: 4, minor: 2 }))
             );
         } else {
             assert_eq!(
-                transport.receive(PIPE.boot, 5, &reply),
+                transport.receive(PIPE.boot, 5, &reply, None),
                 Err(Error::ControlState)
             );
-            check(transport.cancel(frame.into_reservation()))?;
+            check(transport.cancel(frame.into_reservation(), None))?;
         }
         assert_eq!(transport.control_phase(), ControlPhase::Faulted);
         assert_eq!(transport.radio_ready(), None);
@@ -1466,10 +1482,10 @@ fn htt_version_timeout_rejects_late_confirmation() -> Result<(), String> {
     let (mut transport, _) = radio_initialized()?;
     let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
     let ticket = frame.ticket();
-    check(transport.published(frame.into_reservation()))?;
+    check(transport.published(frame.into_reservation(), None))?;
     check(transport.timeout(ticket))?;
     assert_eq!(
-        transport.receive(PIPE.boot, 5, &[0, 0, 3, 0]),
+        transport.receive(PIPE.boot, 5, &[0, 0, 3, 0], None),
         Err(Error::ControlState)
     );
     assert_eq!(transport.htt_version(), None);
@@ -1854,8 +1870,8 @@ fn begin_lmac_with_cookie_tables(
         Err(transport::Error::HttNotReady)
     );
     let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
-    check(transport.published(frame.into_reservation()))?;
-    check(transport.receive(PIPE.boot, 5, &[0, 0, 3, 0]))?;
+    check(transport.published(frame.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 5, &[0, 0, 3, 0], None))?;
     let wrong = if init.profile() == MemoryProfile::Default {
         MemoryProfile::Low256
     } else {
@@ -1918,11 +1934,11 @@ fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
         })];
         backend.fail(true);
         assert_eq!(
-            tx.submit_htc(TX_PIPE, &mut transport, &mut pending),
+            tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None),
             Err(IoError::Io("write"))
         );
         assert_eq!(transport.lmac_step(), Some(step));
-        check(transport.cancel(pending[0].take().ok_or("pending")?.reservation))?;
+        check(transport.cancel(pending[0].take().ok_or("pending")?.reservation, None))?;
         let retry = check(transport.prepare_lmac())?.ok_or("retry")?;
         assert_eq!(&retry.bytes()[8..], expected);
         pending[0] = Some(ce_owner::HtcSend {
@@ -1931,7 +1947,7 @@ fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
         });
         backend.fail(false);
         assert_eq!(
-            check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending))?,
+            check(tx.submit_htc(TX_PIPE, &mut transport, &mut pending, None))?,
             1
         );
         backend.remote((owner % 4) * 4);
@@ -2918,7 +2934,7 @@ fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
         Err(transport::Error::LmacNotReady)
     );
     while let Some(frame) = check(transport.prepare_lmac())? {
-        check(transport.published(frame.into_reservation()))?;
+        check(transport.published(frame.into_reservation(), None))?;
     }
     Ok((transport, init.endpoint()))
 }
@@ -2981,8 +2997,8 @@ const fn vdev_start(target: transport::VifTarget) -> wireless_ath12k::vdev::Comm
     })
 }
 
-fn vdev_packet(
-    frame: transport::VdevFrame,
+fn vdev_packet<const N: usize, T: Copy>(
+    frame: transport::CommandFrame<N, T>,
     owner: u32,
 ) -> Result<Option<ce_owner::HtcSend<u32>>, String> {
     let len = check(u16::try_from(frame.bytes().len()))?;
@@ -3020,6 +3036,23 @@ fn vdev_registry_is_bounded_by_initialized_profile_and_reuse_requires_drain() ->
 {
     use transport::Error;
     use wireless_ath12k::vdev::{self, Command, Phase, State};
+
+    let mut generations = wireless_ath12k::peer::Generations::default();
+    let mut stations = [];
+    let mut links = [];
+    let mut by_link = [None];
+    let mut by_mld = [None; wireless_ath12k::peer::MLD_COUNT];
+    let mut boots = [None; wireless_ath12k::peer::MAX_DEVICES];
+    boots[0] = Some(PIPE.boot);
+    let mut peers = check(wireless_ath12k::peer::Registry::new(
+        &mut generations,
+        boots,
+        1,
+        &mut stations,
+        &mut links,
+        &mut by_link,
+        &mut by_mld,
+    ))?;
     let (mut pre, _) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
     assert_eq!(pre.allocate_vdev(), Err(Error::RadioNotReady));
     let (mut transport, endpoint) = vdev_runtime()?;
@@ -3042,19 +3075,19 @@ fn vdev_registry_is_bounded_by_initialized_profile_and_reuse_requires_drain() ->
         Err(Error::Vdev(vdev::Error::Full))
     );
     let target = targets[0];
-    let create = check(transport.prepare_vdev(vdev_create(target)))?;
+    let create = check(transport.prepare_vdev(vdev_create(target), None))?;
     assert_eq!(
-        transport.release_vdev_drained(target),
+        transport.release_vdev_drained(target, &peers),
         Err(Error::Vdev(vdev::Error::Busy))
     );
-    check(transport.published(create.into_reservation()))?;
+    check(transport.published(create.into_reservation(), None))?;
     assert_eq!(
-        transport.release_vdev_drained(target),
+        transport.release_vdev_drained(target, &peers),
         Err(Error::Vdev(vdev::Error::WrongPhase))
     );
-    let delete = check(transport.prepare_vdev(Command::Delete(target)))?;
+    let delete = check(transport.prepare_vdev(Command::Delete(target), Some(&peers)))?;
     let ticket = delete.ticket();
-    check(transport.published(delete.into_reservation()))?;
+    check(transport.published(delete.into_reservation(), Some(&mut peers)))?;
     assert_eq!(
         transport.allocate_vdev(),
         Err(Error::Vdev(vdev::Error::Full))
@@ -3066,7 +3099,7 @@ fn vdev_registry_is_bounded_by_initialized_profile_and_reuse_requires_drain() ->
         &[target.vdev],
     )?;
     assert_eq!(
-        check(transport.receive(PIPE.boot, 2, &event))?,
+        check(transport.receive(PIPE.boot, 2, &event, None))?,
         transport::Inbound::Vdev {
             receipt: vdev::Receipt {
                 ticket,
@@ -3079,7 +3112,7 @@ fn vdev_registry_is_bounded_by_initialized_profile_and_reuse_requires_drain() ->
         transport.allocate_vdev(),
         Err(Error::Vdev(vdev::Error::Full))
     );
-    check(transport.release_vdev_drained(target))?;
+    check(transport.release_vdev_drained(target, &peers))?;
     let replacement = check(transport.allocate_vdev())?;
     assert_eq!(replacement.vdev, target.vdev);
     assert_ne!(replacement.incarnation, target.incarnation);
@@ -3088,11 +3121,11 @@ fn vdev_registry_is_bounded_by_initialized_profile_and_reuse_requires_drain() ->
         Err(Error::Vdev(vdev::Error::WrongTarget))
     );
     assert_eq!(
-        transport.prepare_vdev(vdev_create(target)).err(),
+        transport.prepare_vdev(vdev_create(target), None).err(),
         Some(Error::Vdev(vdev::Error::WrongTarget))
     );
     assert_eq!(
-        transport.receive(PIPE.boot, 2, &event),
+        transport.receive(PIPE.boot, 2, &event, None),
         Err(Error::Vdev(vdev::Error::WrongEvent))
     );
     Ok(())
@@ -3102,6 +3135,24 @@ fn vdev_registry_is_bounded_by_initialized_profile_and_reuse_requires_drain() ->
 fn vdev_credit_failure_and_unpublished_cancellation_restore_lane() -> Result<(), String> {
     use transport::Error;
     use wireless_ath12k::vdev::{self, Phase, State};
+
+    let mut generations = wireless_ath12k::peer::Generations::default();
+    let mut stations = [];
+    let mut links = [];
+    let mut by_link = [None];
+    let mut by_mld = [None; wireless_ath12k::peer::MLD_COUNT];
+    let mut boots = [None; wireless_ath12k::peer::MAX_DEVICES];
+    boots[0] = Some(PIPE.boot);
+    let peers = check(wireless_ath12k::peer::Registry::new(
+        &mut generations,
+        boots,
+        1,
+        &mut stations,
+        &mut links,
+        &mut by_link,
+        &mut by_mld,
+    ))?;
+
     let (mut transport, endpoint) = vdev_runtime()?;
     let target = check(transport.allocate_vdev())?;
     let available = transport.available(endpoint);
@@ -3116,7 +3167,7 @@ fn vdev_credit_failure_and_unpublished_cancellation_restore_lane() -> Result<(),
         credits.push(check(transport.prepare(endpoint, &[0]))?);
     }
     assert_eq!(
-        transport.prepare_vdev(vdev_create(target)).err(),
+        transport.prepare_vdev(vdev_create(target), None).err(),
         Some(Error::NoCredits {
             required: 1,
             available: 0
@@ -3130,23 +3181,23 @@ fn vdev_credit_failure_and_unpublished_cancellation_restore_lane() -> Result<(),
         }
     );
     for reservation in credits {
-        check(transport.cancel(reservation))?;
+        check(transport.cancel(reservation, None))?;
     }
-    let frame = check(transport.prepare_vdev(vdev_create(target)))?;
+    let frame = check(transport.prepare_vdev(vdev_create(target), None))?;
     let stale = frame.ticket();
     assert_eq!(
         transport.vdev_timeout(stale),
         Err(Error::Vdev(vdev::Error::NotPublished))
     );
-    check(transport.cancel(frame.into_reservation()))?;
-    let next = check(transport.prepare_vdev(vdev_create(target)))?;
+    check(transport.cancel(frame.into_reservation(), None))?;
+    let next = check(transport.prepare_vdev(vdev_create(target), None))?;
     assert_ne!(next.ticket(), stale);
     assert_eq!(
         transport.vdev_timeout(stale),
         Err(Error::Vdev(vdev::Error::WrongTicket))
     );
-    check(transport.cancel(next.into_reservation()))?;
-    check(transport.release_vdev_drained(target))?;
+    check(transport.cancel(next.into_reservation(), None))?;
+    check(transport.release_vdev_drained(target, &peers))?;
     Ok(())
 }
 
@@ -3164,14 +3215,14 @@ fn vdev_batch_doorbell_commits_all_lanes_or_none() -> Result<(), String> {
         &mut slots,
     ))))?;
     let mut pending = [
-        vdev_packet(check(transport.prepare_vdev(vdev_create(a)))?, 1)?,
-        vdev_packet(check(transport.prepare_vdev(vdev_create(b)))?, 2)?,
+        vdev_packet(check(transport.prepare_vdev(vdev_create(a), None))?, 1)?,
+        vdev_packet(check(transport.prepare_vdev(vdev_create(b), None))?, 2)?,
     ];
     let initial_credits = transport.available(endpoint);
     assert_eq!(transport.reserved(endpoint), 2);
     backend.0.borrow_mut().fail_at = Some(1);
     assert_eq!(
-        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending),
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
         Err(IoError::Io("write"))
     );
     assert!(pending.iter().all(Option::is_some));
@@ -3195,7 +3246,7 @@ fn vdev_batch_doorbell_commits_all_lanes_or_none() -> Result<(), String> {
     );
     backend.0.borrow_mut().fail_at = None;
     assert_eq!(
-        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending))?,
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
         2
     );
     assert!(pending.iter().all(Option::is_none));
@@ -3235,11 +3286,11 @@ fn vdev_runtime_dispatch_correlates_interleaved_responses_and_faults_on_failure(
     let a = check(transport.allocate_vdev())?;
     let b = check(transport.allocate_vdev())?;
     for target in [a, b] {
-        let frame = check(transport.prepare_vdev(vdev_create(target)))?;
-        check(transport.published(frame.into_reservation()))?;
+        let frame = check(transport.prepare_vdev(vdev_create(target), None))?;
+        check(transport.published(frame.into_reservation(), None))?;
     }
-    let first = check(transport.prepare_vdev(vdev_start(a)))?;
-    let second = check(transport.prepare_vdev(vdev_start(b)))?;
+    let first = check(transport.prepare_vdev(vdev_start(a), None))?;
+    let second = check(transport.prepare_vdev(vdev_start(b), None))?;
     let ticket_a = first.ticket();
     let ticket_b = second.ticket();
     let success = vdev_response(
@@ -3249,26 +3300,26 @@ fn vdev_runtime_dispatch_correlates_interleaved_responses_and_faults_on_failure(
         &[b.vdev, 0, 0, 0, 3, 0, 42, 2, 2, 24],
     )?;
     assert_eq!(
-        transport.receive(PIPE.boot, 2, &success),
+        transport.receive(PIPE.boot, 2, &success, None),
         Err(Error::Vdev(vdev::Error::NotPublished))
     );
-    check(transport.published(first.into_reservation()))?;
-    check(transport.published(second.into_reservation()))?;
+    check(transport.published(first.into_reservation(), None))?;
+    check(transport.published(second.into_reservation(), None))?;
     assert_eq!(
-        transport.receive(STALE.boot, 2, &success),
+        transport.receive(STALE.boot, 2, &success, None),
         Err(Error::WrongBoot)
     );
     assert_eq!(
-        transport.receive(PIPE.boot, 1, &success),
+        transport.receive(PIPE.boot, 1, &success, None),
         Err(Error::WrongPipe)
     );
     let wrong = vdev_response(endpoint, MessageId::VDEV_STOPPED, 41, &[b.vdev])?;
     assert_eq!(
-        transport.receive(PIPE.boot, 2, &wrong),
+        transport.receive(PIPE.boot, 2, &wrong, None),
         Err(Error::Vdev(vdev::Error::WrongEvent))
     );
     assert!(
-        matches!(check(transport.receive(PIPE.boot, 2, &success))?, transport::Inbound::Vdev { receipt: vdev::Receipt { ticket, completion: Completion::Started(_) }, .. } if ticket == ticket_b)
+        matches!(check(transport.receive(PIPE.boot, 2, &success, None))?, transport::Inbound::Vdev { receipt: vdev::Receipt { ticket, completion: Completion::Started(_) }, .. } if ticket == ticket_b)
     );
     assert_eq!(
         check(transport.vdev_state(b))?,
@@ -3285,7 +3336,7 @@ fn vdev_runtime_dispatch_correlates_interleaved_responses_and_faults_on_failure(
         }
     );
     assert_eq!(
-        transport.receive(PIPE.boot, 2, &success),
+        transport.receive(PIPE.boot, 2, &success, None),
         Err(Error::Vdev(vdev::Error::WrongEvent))
     );
     let failure = vdev_response(
@@ -3295,7 +3346,7 @@ fn vdev_runtime_dispatch_correlates_interleaved_responses_and_faults_on_failure(
         &[a.vdev, 0, 0, 3, 0, 0, 42, 0, 0, 0],
     )?;
     assert!(
-        matches!(check(transport.receive(PIPE.boot, 2, &failure))?, transport::Inbound::Vdev { receipt: vdev::Receipt { ticket, completion: Completion::StartFailed(_) }, .. } if ticket == ticket_a)
+        matches!(check(transport.receive(PIPE.boot, 2, &failure, None))?, transport::Inbound::Vdev { receipt: vdev::Receipt { ticket, completion: Completion::StartFailed(_) }, .. } if ticket == ticket_a)
     );
     assert_eq!(
         check(transport.vdev_state(a))?,
@@ -3316,12 +3367,12 @@ fn exact_vdev_timeout_faults_epoch_and_preserves_other_unpublished_owners() -> R
     let (mut transport, endpoint) = vdev_runtime()?;
     let a = check(transport.allocate_vdev())?;
     let b = check(transport.allocate_vdev())?;
-    let create = check(transport.prepare_vdev(vdev_create(a)))?;
-    check(transport.published(create.into_reservation()))?;
-    let start = check(transport.prepare_vdev(vdev_start(a)))?;
+    let create = check(transport.prepare_vdev(vdev_create(a), None))?;
+    check(transport.published(create.into_reservation(), None))?;
+    let start = check(transport.prepare_vdev(vdev_start(a), None))?;
     let ticket = start.ticket();
-    check(transport.published(start.into_reservation()))?;
-    let other = check(transport.prepare_vdev(vdev_create(b)))?;
+    check(transport.published(start.into_reservation(), None))?;
+    let other = check(transport.prepare_vdev(vdev_create(b), None))?;
     assert_eq!(
         transport.vdev_timeout(other.ticket()),
         Err(Error::Vdev(vdev::Error::NotPublished))
@@ -3329,9 +3380,345 @@ fn exact_vdev_timeout_faults_epoch_and_preserves_other_unpublished_owners() -> R
     check(transport.vdev_timeout(ticket))?;
     assert_eq!(check(transport.vdev_state(a))?.phase, Phase::Faulted);
     let before = transport.available(endpoint);
-    check(transport.cancel(other.into_reservation()))?;
+    check(transport.cancel(other.into_reservation(), None))?;
     assert_eq!(transport.available(endpoint), before + 1);
     assert_eq!(transport.reserved(endpoint), 0);
     assert!(!check(transport.vdev_state(b))?.busy);
+    Ok(())
+}
+
+fn with_peer_registry(
+    f: impl FnOnce(&mut wireless_ath12k::peer::Registry<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    use wireless_ath12k::peer::{
+        Generations, LinkSlot, MAX_DEVICES, MLD_COUNT, Registry, StationSlot,
+    };
+    let mut generations = Generations::default();
+    let mut stations = [StationSlot::default(); 4];
+    let mut links = [LinkSlot::default(); 4];
+    let mut by_link = [None; 64];
+    let mut by_mld = [None; MLD_COUNT];
+    let mut boots = [None; MAX_DEVICES];
+    boots[0] = Some(PIPE.boot);
+    let mut peers = check(Registry::new(
+        &mut generations,
+        boots,
+        64,
+        &mut stations,
+        &mut links,
+        &mut by_link,
+        &mut by_mld,
+    ))?;
+    f(&mut peers)
+}
+
+fn reserve_link(
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    vif: transport::VifTarget,
+    address: [u8; 6],
+) -> Result<wireless_ath12k::peer::LinkId, String> {
+    use wireless_ath12k::peer::{LinkSpec, Mode};
+    let station = check(peers.create_station(address, Mode::Single))?;
+    check(peers.create_link(
+        station,
+        LinkSpec {
+            device: 0,
+            pdev: 0,
+            hardware_link: 0,
+            logical_link: 0,
+            vif,
+            address,
+        },
+    ))
+}
+
+fn peer_map(vif: transport::VifTarget, id: u8, address: [u8; 6]) -> Result<[u8; 12], String> {
+    let mut bytes = [0; 12];
+    bytes[..4].copy_from_slice(&[3, check(u8::try_from(vif.vdev))?, id, 0]);
+    bytes[4..10].copy_from_slice(&address);
+    Ok(bytes)
+}
+
+#[test]
+fn peer_batch_commit_and_ingress_share_the_group_owner() -> Result<(), String> {
+    use wireless_ath12k::{
+        peer::{self, Command, Phase, Receipt},
+        wmi_peer::Kind,
+    };
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = vdev_runtime()?;
+        let vif = check(transport.allocate_vdev())?;
+        let create = check(transport.prepare_vdev(vdev_create(vif), Some(peers)))?;
+        check(transport.published(create.into_reservation(), Some(peers)))?;
+        let a = [2, 0, 0, 0, 0, 1];
+        let b = [2, 0, 0, 0, 0, 2];
+        let first = reserve_link(peers, vif, a)?;
+        let second = reserve_link(peers, vif, b)?;
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        let mut pending = [
+            vdev_packet(
+                check(transport.prepare_peer(
+                    peers,
+                    Command::Create {
+                        link: first,
+                        kind: Kind::Default,
+                    },
+                ))?,
+                1,
+            )?,
+            vdev_packet(
+                check(transport.prepare_peer(
+                    peers,
+                    Command::Create {
+                        link: second,
+                        kind: Kind::Bss,
+                    },
+                ))?,
+                2,
+            )?,
+        ];
+        assert_eq!(transport.reserved(endpoint), 2);
+        assert_eq!(
+            transport.receive(PIPE.boot, 5, &peer_map(vif, 11, a)?, Some(peers)),
+            Err(transport::Error::Peer(peer::Error::WrongPhase))
+        );
+        assert_eq!(
+            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
+            Err(IoError::Owner(ce_owner::Error::Transport(
+                transport::Error::PeerRegistryRequired
+            )))
+        );
+        backend.0.borrow_mut().fail_at = Some(1);
+        assert_eq!(
+            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, Some(peers)),
+            Err(IoError::Io("write"))
+        );
+        for link in [first, second] {
+            assert_eq!(peers.phase(link), Ok(Phase::Reserved));
+        }
+        assert_eq!(transport.reserved(endpoint), 2);
+        assert!(pending.iter().all(Option::is_some));
+        assert!(
+            !backend
+                .0
+                .borrow()
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Head(_)))
+        );
+        backend.0.borrow_mut().fail_at = None;
+        assert_eq!(
+            check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, Some(peers)))?,
+            2
+        );
+        assert_eq!(transport.reserved(endpoint), 0);
+        for link in [first, second] {
+            assert_eq!(peers.phase(link), Ok(Phase::Creating));
+        }
+        for (link, id, address) in [(first, 11, a), (second, 12, b)] {
+            assert_eq!(
+                check(transport.receive(PIPE.boot, 5, &peer_map(vif, id, address)?, Some(peers)))?,
+                transport::Inbound::Peer {
+                    receipt: Receipt::Mapped(link),
+                    poll_tx_pipe: None
+                }
+            );
+            assert_eq!(peers.phase(link), Ok(Phase::Mapped));
+        }
+        backend.remote(8);
+        assert_eq!(check(tx.refresh(HTC_PIPE))?, 2);
+        for owner in [1, 2] {
+            assert_eq!(
+                check(tx.complete(HTC_PIPE))?
+                    .ok_or("completion")?
+                    .into_owner(),
+                owner
+            );
+        }
+        Ok(())
+    })
+}
+
+fn exhaust_peer_credits(
+    transport: &mut transport::Transport,
+    endpoint: wireless_ath12k::htc::Endpoint,
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    request: wireless_ath12k::peer::Command,
+) -> Result<(), String> {
+    let mut credits = Vec::new();
+    while transport.available(endpoint) != 0 {
+        credits.push(check(transport.prepare(endpoint, &[0]))?);
+    }
+    assert!(matches!(
+        transport.prepare_peer(peers, request).err(),
+        Some(transport::Error::NoCredits { .. })
+    ));
+    for reservation in credits {
+        check(transport.cancel(reservation, Some(peers)))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn peer_credit_rollback_and_dual_acknowledgements_fence_vdev_reuse() -> Result<(), String> {
+    use wireless_ath12k::{
+        peer::{self, Command, Phase, Receipt},
+        wmi::MessageId,
+        wmi_peer::Kind,
+    };
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = vdev_runtime()?;
+        let vif = check(transport.allocate_vdev())?;
+        let a = [2, 0, 0, 0, 0, 1];
+        let link = reserve_link(peers, vif, a)?;
+        let request = Command::Create {
+            link,
+            kind: Kind::Default,
+        };
+        assert_eq!(
+            transport.prepare_peer(peers, request).err(),
+            Some(transport::Error::Vdev(
+                wireless_ath12k::vdev::Error::WrongPhase
+            ))
+        );
+        let create = check(transport.prepare_vdev(vdev_create(vif), Some(peers)))?;
+        check(transport.published(create.into_reservation(), Some(peers)))?;
+        exhaust_peer_credits(&mut transport, endpoint, peers, request)?;
+        let frame = check(transport.prepare_peer(peers, request))?;
+        let first = frame.ticket();
+        let error = transport
+            .cancel(frame.into_reservation(), None)
+            .err()
+            .ok_or("registry required")?;
+        assert_eq!(error.reason, transport::Error::PeerRegistryRequired);
+        check(transport.cancel(error.reservation, Some(peers)))?;
+        let frame = check(transport.prepare_peer(peers, request))?;
+        assert_ne!(frame.ticket(), first);
+        let ticket = frame.ticket();
+        assert_eq!(
+            transport.peer_timeout(peers, first),
+            Err(transport::Error::Peer(peer::Error::WrongOperation))
+        );
+        check(transport.published(frame.into_reservation(), Some(peers)))?;
+        check(transport.receive(PIPE.boot, 5, &peer_map(vif, 11, a)?, Some(peers)))?;
+        assert_eq!(
+            transport.peer_timeout(peers, ticket),
+            Err(transport::Error::Peer(peer::Error::WrongOperation))
+        );
+        check(peers.activate(link))?;
+        assert_eq!(
+            transport
+                .prepare_vdev(wireless_ath12k::vdev::Command::Delete(vif), Some(peers))
+                .err(),
+            Some(transport::Error::DependentPeers)
+        );
+        check(peers.begin_delete(link))?;
+        let del = check(transport.prepare_peer(peers, Command::Delete(link)))?;
+        check(transport.published(del.into_reservation(), Some(peers)))?;
+        let deleted = vdev_response(
+            endpoint,
+            MessageId::PEER_DELETED,
+            451,
+            &[vif.vdev, 2, 0x0100],
+        )?;
+        assert_eq!(
+            check(transport.receive(PIPE.boot, 2, &deleted, Some(peers)))?,
+            transport::Inbound::Peer {
+                receipt: Receipt::Deleted(link),
+                poll_tx_pipe: Some(HTC_PIPE.pipe)
+            }
+        );
+        assert_eq!(peers.phase(link), Ok(Phase::Deleting));
+        assert_eq!(
+            peers.retire_link_drained(link),
+            Err(peer::Error::WrongPhase)
+        );
+        assert_eq!(
+            transport
+                .prepare_vdev(wireless_ath12k::vdev::Command::Delete(vif), Some(peers))
+                .err(),
+            Some(transport::Error::DependentPeers)
+        );
+        assert_eq!(
+            check(transport.receive(PIPE.boot, 5, &[4, 0, 11, 0], Some(peers)))?,
+            transport::Inbound::Peer {
+                receipt: Receipt::Unmapped(peer::Unmap {
+                    link,
+                    recovery_required: false
+                }),
+                poll_tx_pipe: None
+            }
+        );
+        check(peers.retire_link_drained(link))?;
+        let del = check(
+            transport.prepare_vdev(wireless_ath12k::vdev::Command::Delete(vif), Some(peers)),
+        )?;
+        // A newly retained dependent owner invalidates the previously prepared delete.
+        let late = reserve_link(peers, vif, [2, 0, 0, 0, 0, 3])?;
+        let error = transport
+            .published(del.into_reservation(), Some(peers))
+            .err()
+            .ok_or("dependency")?;
+        assert_eq!(error.reason, transport::Error::DependentPeers);
+        check(peers.retire_link_drained(late))?;
+        check(transport.published(error.reservation, Some(peers)))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn unexpected_peer_unmap_or_exact_timeout_faults_the_producer() -> Result<(), String> {
+    use wireless_ath12k::{
+        peer::{self, Command, Phase, Receipt},
+        wmi_peer::Kind,
+    };
+    for mapped in [false, true] {
+        with_peer_registry(|peers| {
+            let (mut transport, _) = vdev_runtime()?;
+            let vif = check(transport.allocate_vdev())?;
+            let create = check(transport.prepare_vdev(vdev_create(vif), Some(peers)))?;
+            check(transport.published(create.into_reservation(), Some(peers)))?;
+            let a = [2, 0, 0, 0, 0, 1];
+            let link = reserve_link(peers, vif, a)?;
+            let create = check(transport.prepare_peer(
+                peers,
+                Command::Create {
+                    link,
+                    kind: Kind::Default,
+                },
+            ))?;
+            let ticket = create.ticket();
+            check(transport.published(create.into_reservation(), Some(peers)))?;
+            if mapped {
+                check(transport.receive(PIPE.boot, 5, &peer_map(vif, 11, a)?, Some(peers)))?;
+                check(peers.activate(link))?;
+                assert_eq!(
+                    check(transport.receive(PIPE.boot, 5, &[4, 0, 11, 0], Some(peers)))?,
+                    transport::Inbound::Peer {
+                        receipt: Receipt::Unmapped(peer::Unmap {
+                            link,
+                            recovery_required: true
+                        }),
+                        poll_tx_pipe: None
+                    }
+                );
+            } else {
+                check(transport.peer_timeout(peers, ticket))?;
+            }
+            assert_eq!(transport.control_phase(), transport::ControlPhase::Faulted);
+            assert_eq!(peers.phase(link), Ok(Phase::Faulted));
+            assert_eq!(
+                peers.retire_link_drained(link),
+                Err(peer::Error::WrongPhase)
+            );
+            Ok(())
+        })?;
+    }
     Ok(())
 }

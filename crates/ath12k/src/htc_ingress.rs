@@ -11,7 +11,7 @@ use crate::{
     ce_profile,
     firmware_boot::{self, Boot},
     htc::{self, Endpoint, Service},
-    qmi_session,
+    peer, qmi_session,
     qmi_wlan::Route,
     transport::{
         self, BootIdentity, ControlFrame, ControlPhase, ControlTicket, Inbound, ReadyEvent,
@@ -74,6 +74,10 @@ pub enum Event {
         receipt: vdev::Receipt,
         poll_tx_pipe: u8,
     },
+    Peer {
+        receipt: peer::Receipt,
+        poll_tx_pipe: Option<u8>,
+    },
     RawHtt(Extent),
     Discard,
 }
@@ -101,6 +105,13 @@ impl Event {
                 receipt,
                 poll_tx_pipe,
             } => Self::Vdev {
+                receipt,
+                poll_tx_pipe,
+            },
+            Inbound::Peer {
+                receipt,
+                poll_tx_pipe,
+            } => Self::Peer {
                 receipt,
                 poll_tx_pipe,
             },
@@ -159,6 +170,7 @@ impl Ingress {
         &mut self,
         packet: CpuReceived<T>,
         bytes: impl FnOnce(&T) -> &[u8],
+        peers: Option<&mut peer::Registry<'_>>,
     ) -> Received<T> {
         let identity = packet.identity();
         if self.closed || identity.boot != self.boot {
@@ -172,7 +184,8 @@ impl Ingress {
             };
         }
         if let Some(transport) = &mut self.transport {
-            let Dispatch { owner, result } = packet.dispatch(transport, bytes, Event::from_inbound);
+            let Dispatch { owner, result } =
+                packet.dispatch(transport, bytes, Event::from_inbound, peers);
             if transport.control_phase() == ControlPhase::Faulted {
                 self.closed = true;
             }
@@ -320,14 +333,33 @@ impl Ingress {
         Ok(())
     }
 
+    /// Close this boot only for the exact published peer response timeout.
+    /// # Errors
+    /// Stale operation, wrong producer or closed transport.
+    pub fn peer_timeout(
+        &mut self,
+        peers: &mut peer::Registry<'_>,
+        ticket: peer::Ticket,
+    ) -> Result<(), Error> {
+        self.transport_mut()?
+            .peer_timeout(peers, ticket)
+            .map_err(Error::Transport)?;
+        self.closed = true;
+        Ok(())
+    }
+
     /// Cancel an unpublished reservation, including after admission closed.
     /// No new credits can be used to publish while the epoch is closed.
     ///
     /// # Errors
     /// Returns the original reservation for missing or mismatched transport.
-    pub fn cancel(&mut self, reservation: Reservation) -> Result<(), RetirementError> {
+    pub fn cancel(
+        &mut self,
+        reservation: Reservation,
+        peers: Option<&mut peer::Registry<'_>>,
+    ) -> Result<(), RetirementError> {
         match &mut self.transport {
-            Some(transport) => transport.cancel(reservation),
+            Some(transport) => transport.cancel(reservation, peers),
             None => Err(RetirementError {
                 reason: transport::Error::ControlState,
                 reservation,

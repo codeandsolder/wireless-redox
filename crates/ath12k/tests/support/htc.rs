@@ -60,11 +60,11 @@ pub fn install(
 ) -> Result<Endpoint, Error> {
     let prepared = transport.prepare_connect(service)?;
     transport
-        .published(prepared.into_reservation())
+        .published(prepared.into_reservation(), None)
         .map_err(|error| error.reason)?;
     let endpoint = Endpoint::new(eid).ok_or(Error::UnboundEndpoint)?;
     assert_eq!(
-        transport.receive(boot, 1, &response(service, eid, max_message))?,
+        transport.receive(boot, 1, &response(service, eid, max_message), None)?,
         Inbound::Connected { endpoint, service }
     );
     Ok(endpoint)
@@ -80,6 +80,6 @@ pub fn finish(transport: &mut Transport, boot: BootIdentity) -> Result<(), Error
     }
     let setup = transport.prepare_setup()?;
     transport
-        .published(setup.into_reservation())
+        .published(setup.into_reservation(), None)
         .map_err(|error| error.reason)
 }

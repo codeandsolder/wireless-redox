@@ -51,7 +51,7 @@ fn credit_allocation_and_endpoint_admission() -> Result<(), Error> {
                 (128 / u16::from(count)) << 8
             );
             transport
-                .cancel(request.into_reservation())
+                .cancel(request.into_reservation(), None)
                 .map_err(|failure| failure.reason)?;
             let eid = u8::try_from(index + 1).map_err(|_| Error::InvalidReady)?;
             let endpoint = install(&mut transport, identity, service, eid, 1536)?;
@@ -64,7 +64,7 @@ fn credit_allocation_and_endpoint_admission() -> Result<(), Error> {
         let htt = transport.prepare_connect(Service::HTT)?;
         assert_eq!(&htt.bytes()[12..14], &[8, 0]);
         transport
-            .cancel(htt.into_reservation())
+            .cancel(htt.into_reservation(), None)
             .map_err(|failure| failure.reason)?;
         assert_eq!(
             transport.prepare_connect(Service(0)).err(),
@@ -140,16 +140,20 @@ fn prepare_publish_cancel_and_reports() -> Result<(), Error> {
     let bytes = [1, 4, 0, 0, 1, 4, 0, 0];
     transport.apply_credits(Trailer::parse(&bytes)?)?;
     assert_eq!(transport.available(endpoint), 4);
-    transport.published(first).map_err(|error| error.reason)?;
+    transport
+        .published(first, None)
+        .map_err(|error| error.reason)?;
     assert_eq!(transport.available(endpoint), 4);
     assert_eq!(transport.reserved(endpoint), 2);
-    transport.cancel(second).map_err(|error| error.reason)?;
+    transport
+        .cancel(second, None)
+        .map_err(|error| error.reason)?;
     assert_eq!(transport.available(endpoint), 6);
     assert_eq!(transport.reserved(endpoint), 0);
     let next = transport.prepare(endpoint, &[0; 2048])?;
     assert_eq!(next.credits(), 5);
     assert_eq!(next.header().control, [0, 2]);
-    transport.cancel(next).map_err(|error| error.reason)?;
+    transport.cancel(next, None).map_err(|error| error.reason)?;
     assert_eq!(
         transport.prepare(endpoint, &[0; 2049]).err(),
         Some(Error::MessageTooLong)
@@ -170,12 +174,14 @@ fn no_flow_and_sequence_wrap() -> Result<(), Error> {
         assert_eq!(prepared.header().flags, 0);
         assert_eq!(prepared.header().control, [0, sequence]);
         transport
-            .published(prepared)
+            .published(prepared, None)
             .map_err(|error| error.reason)?;
     }
     let prepared = transport.prepare(endpoint, &[0; 0])?;
     assert_eq!(prepared.header().control, [0, 0]);
-    transport.cancel(prepared).map_err(|error| error.reason)?;
+    transport
+        .cancel(prepared, None)
+        .map_err(|error| error.reason)?;
     assert_eq!(
         transport.prepare(endpoint, &[0; 4089]).err(),
         Some(Error::Wire(wireless_ath12k::htc::Error::FrameTooLong))
@@ -205,10 +211,13 @@ fn wrong_boot_or_device_cannot_retire_a_reservation() -> Result<(), Error> {
     finish(&mut other, boot(2, 1)?)?;
     install(&mut next, boot(1, 2)?, Service::WMI, 1, 1536)?;
     finish(&mut next, boot(1, 2)?)?;
-    let error = other.cancel(token).err().ok_or(Error::InvalidReservation)?;
+    let error = other
+        .cancel(token, None)
+        .err()
+        .ok_or(Error::InvalidReservation)?;
     assert_eq!(error.reason, Error::WrongBoot);
     let error = next
-        .published(error.reservation)
+        .published(error.reservation, None)
         .err()
         .ok_or(Error::InvalidReservation)?;
     assert_eq!(error.reason, Error::WrongBoot);
@@ -216,7 +225,7 @@ fn wrong_boot_or_device_cannot_retire_a_reservation() -> Result<(), Error> {
     assert_eq!(next.available(endpoint), 128);
     assert_eq!(original.reserved(endpoint), 2);
     original
-        .cancel(error.reservation)
+        .cancel(error.reservation, None)
         .map_err(|error| error.reason)?;
     assert_eq!(original.available(endpoint), 128);
     assert_eq!(original.reserved(endpoint), 0);
@@ -238,28 +247,28 @@ fn control_publication_orders_connections_and_setup() -> Result<(), Error> {
     );
     assert_eq!(transport.timeout(first), Err(Error::ControlState));
     transport
-        .cancel(prepared.into_reservation())
+        .cancel(prepared.into_reservation(), None)
         .map_err(|failure| failure.reason)?;
     let prepared = transport.prepare_connect(Service::HTT)?;
     let second = prepared.ticket();
     assert_ne!(first, second);
     transport
-        .published(prepared.into_reservation())
+        .published(prepared.into_reservation(), None)
         .map_err(|failure| failure.reason)?;
     assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
     assert_eq!(transport.timeout(first), Err(Error::ControlState));
     assert_eq!(
-        transport.receive(boot(1, 2)?, 1, &response(Service::HTT, 8, 256)),
+        transport.receive(boot(1, 2)?, 1, &response(Service::HTT, 8, 256), None),
         Err(Error::WrongBoot)
     );
     assert_eq!(
-        transport.receive(identity, 2, &response(Service::HTT, 8, 256)),
+        transport.receive(identity, 2, &response(Service::HTT, 8, 256), None),
         Err(Error::WrongPipe)
     );
     let endpoint = Endpoint::new(8).ok_or(Error::UnboundEndpoint)?;
     assert!(transport.binding(endpoint).is_none());
     assert_eq!(
-        transport.receive(identity, 1, &response(Service::HTT, 8, 256))?,
+        transport.receive(identity, 1, &response(Service::HTT, 8, 256), None)?,
         wireless_ath12k::transport::Inbound::Connected {
             endpoint,
             service: Service::HTT
@@ -283,11 +292,13 @@ fn control_publication_orders_connections_and_setup() -> Result<(), Error> {
         Some(Error::ControlState)
     );
     transport
-        .published(setup.into_reservation())
+        .published(setup.into_reservation(), None)
         .map_err(|failure| failure.reason)?;
     assert_eq!(transport.control_phase(), ControlPhase::Running);
     let packet = transport.prepare(endpoint, &[0; 4])?;
-    transport.cancel(packet).map_err(|failure| failure.reason)?;
+    transport
+        .cancel(packet, None)
+        .map_err(|failure| failure.reason)?;
     assert_eq!(transport.prepare_setup().err(), Some(Error::ControlState));
     Ok(())
 }
@@ -301,21 +312,21 @@ fn control_timeout_and_uncorrelated_responses_fault_without_binding() -> Result<
         let ticket = prepared.ticket();
         if fault == 0 {
             assert_eq!(
-                transport.receive(identity, 1, &response(Service::HTT, 8, 256)),
+                transport.receive(identity, 1, &response(Service::HTT, 8, 256), None),
                 Err(Error::ControlState)
             );
             transport
-                .cancel(prepared.into_reservation())
+                .cancel(prepared.into_reservation(), None)
                 .map_err(|failure| failure.reason)?;
         } else {
             transport
-                .published(prepared.into_reservation())
+                .published(prepared.into_reservation(), None)
                 .map_err(|failure| failure.reason)?;
             if fault == 1 {
                 transport.timeout(ticket)?;
             } else {
                 assert_eq!(
-                    transport.receive(identity, 1, &response(Service::WMI, 8, 256)),
+                    transport.receive(identity, 1, &response(Service::WMI, 8, 256), None),
                     Err(Error::Wire(wireless_ath12k::htc::Error::WrongService))
                 );
             }
@@ -327,7 +338,7 @@ fn control_timeout_and_uncorrelated_responses_fault_without_binding() -> Result<
                 .is_none()
         );
         assert_eq!(
-            transport.receive(identity, 1, &response(Service::HTT, 8, 256)),
+            transport.receive(identity, 1, &response(Service::HTT, 8, 256), None),
             Err(Error::ControlState)
         );
         assert_eq!(

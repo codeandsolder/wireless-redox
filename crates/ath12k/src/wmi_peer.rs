@@ -12,6 +12,18 @@ use crate::{
     wmi::{Message, MessageId, Tag},
 };
 
+/// Whether this message requires a peer lifetime reservation.
+#[must_use = "do not send these commands through the generic service API"]
+pub const fn is_command(id: MessageId) -> bool {
+    matches!(id, MessageId::PEER_CREATE | MessageId::PEER_DELETE)
+}
+
+/// Whether this message contains a peer completion.
+#[must_use = "route peer completions through the group owner"]
+pub const fn is_event(id: MessageId) -> bool {
+    matches!(id, MessageId::PEER_ASSOCIATED | MessageId::PEER_DELETED)
+}
+
 /// Type of firmware peer context requested at creation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]

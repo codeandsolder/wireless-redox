@@ -83,6 +83,14 @@ create; the HTT map is not admissible before committed descriptor publication.
 Deletion closes packet admission before command preparation and retains peer
 and MLD IDs until both HTT unmap and address-qualified WMI response have
 arrived and dependent owners are drained. Unexpected unmap or timeout leaves
-an uncertain owner fenced until physical-producer shutdown. Peer publication
-preflight borrows the registry exclusively; the next adapter integration must
-hold that serialization across descriptor staging and the CE doorbell.
+an uncertain owner fenced until physical-producer shutdown. Peer and VDEV publication are
+serialized with the group registry across descriptor staging and the CE
+doorbell. Peer commands reserve both group operation and device-local HTC
+credits; cancellation releases both, while a failed descriptor batch retains
+both. The same group registry resolves typed HTT and WMI peer receipts;
+association notices are not yet association-operation acknowledgements.
+VDEV deletion and reuse require the group to have no dependent links; deletion
+rechecks this dependency at publication. The kernel HTC adapter acquires the
+group registry before the device ingress and CE pipe locks, maps DMA outside
+these locks and dispatches callbacks after release. Platform registration must
+supply the concrete group storage and ordered ingress/drain coordination.

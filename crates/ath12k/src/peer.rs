@@ -176,7 +176,6 @@ impl Link {
             ticket: Ticket {
                 link: self.id,
                 operation,
-                target: self.target(),
                 serial,
             },
             command,
@@ -184,10 +183,7 @@ impl Link {
     }
 
     fn pending(self, ticket: Ticket) -> Result<Pending, Error> {
-        if self.id != ticket.link
-            || self.target() != ticket.target
-            || self.serial != ticket.serial.get()
-        {
+        if self.id != ticket.link || self.serial != ticket.serial.get() {
             return Err(Error::WrongOperation);
         }
         self.pending
@@ -209,12 +205,30 @@ struct Pending {
     published: bool,
 }
 
+/// Peer lifetime command for the group registry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Command {
+    /// Create an already reserved link incarnation.
+    Create { link: LinkId, kind: wmi_peer::Kind },
+    /// Delete a link whose packet admission is fenced.
+    Delete(LinkId),
+}
+
+impl Command {
+    /// The exact link incarnation affected by this operation.
+    #[must_use = "route the command through its owning VIF"]
+    pub const fn link(self) -> LinkId {
+        match self {
+            Self::Create { link, .. } | Self::Delete(link) => link,
+        }
+    }
+}
+
 /// Exact transition identity; timers and publication cannot name a replacement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket {
     link: LinkId,
     operation: Operation,
-    target: wmi_peer::Target,
     serial: NonZeroU64,
 }
 
@@ -223,11 +237,6 @@ impl Ticket {
     #[must_use = "correlate completion and timeout with this incarnation"]
     pub const fn link(self) -> LinkId {
         self.link
-    }
-    /// Original VIF and link address for routing the command.
-    #[must_use = "use the exact original VIF"]
-    pub const fn target(self) -> wmi_peer::Target {
-        self.target
     }
 }
 
@@ -273,6 +282,34 @@ impl Publication<'_> {
             ..self.pending
         });
     }
+}
+
+/// Peer lifecycle notifications decoded from the validated producer's WMI or HTT pipe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WireEvent {
+    /// A link acquired a firmware-local peer ID.
+    Map(PeerMap),
+    /// A link lost its firmware-local peer ID.
+    Unmap(u16),
+    /// The firmware assigned or confirmed an MLD ID.
+    MldMap(MloPeerMap),
+    /// Address-qualified WMI response.
+    Wmi(wmi_peer::Event),
+}
+
+/// Registry-resolved event; no association state is committed by a notice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Receipt {
+    /// Link-map accepted for this incarnation.
+    Mapped(LinkId),
+    /// HTT unmap and whether recovery is required.
+    Unmapped(Unmap),
+    /// MLD-map accepted for this station.
+    MldMapped(StationId),
+    /// WMI deletion response accepted for this incarnation.
+    Deleted(LinkId),
+    /// Address-qualified association notice; the association owner must validate its operation.
+    AssociationNotice(LinkId),
 }
 
 /// HTT unmap result. Unexpected loss of a live peer is a recovery fault.
@@ -350,6 +387,14 @@ impl<'a> Registry<'a> {
             || stride > usize::from(MLD_BIT)
             || by_link.len() != stride * boots.iter().flatten().count()
             || by_mld.len() != MLD_COUNT
+            || boots.iter().enumerate().any(|(i, boot)| {
+                boot.is_some_and(|boot| {
+                    boots[..i]
+                        .iter()
+                        .flatten()
+                        .any(|other| other.device == boot.device)
+                })
+            })
             || stations.len() > usize::from(u16::MAX)
             || links.len() > usize::from(u16::MAX)
             || stations.iter().any(|slot| slot.0.is_some())
@@ -400,6 +445,18 @@ impl<'a> Registry<'a> {
             .and_then(|slot| slot.0.as_mut())
             .filter(|link| link.id == id)
             .ok_or(Error::UnknownLink)
+    }
+
+    /// Identify the original producer in this exact group inventory.
+    /// # Errors
+    /// The boot is not part of this group.
+    pub fn device_for_boot(&self, boot: BootIdentity) -> Result<u8, Error> {
+        let index = self
+            .boots
+            .iter()
+            .position(|entry| *entry == Some(boot))
+            .ok_or(Error::WrongBoot)?;
+        u8::try_from(index).map_err(|_| Error::InvalidDevice)
     }
 
     fn boot(&self, device: u8) -> Result<BootIdentity, Error> {
@@ -577,27 +634,73 @@ impl<'a> Registry<'a> {
         Ok(())
     }
 
+    /// Look up the VIF and address owned by an exact link incarnation.
+    /// # Errors
+    /// Stale or unknown link.
+    pub fn target(&self, id: LinkId) -> Result<wmi_peer::Target, Error> {
+        Ok(self.link(id)?.target())
+    }
+
+    /// Prepare a lifecycle command with its unique serial.
+    /// # Errors
+    /// Rejects wrong phase, stale identity and busy reservations.
+    pub fn prepare(&mut self, command: Command) -> Result<Prepared, Error> {
+        match command {
+            Command::Create { link, kind } => self.prepare_create(link, kind),
+            Command::Delete(link) => self.prepare_delete(link),
+        }
+    }
+
+    pub(crate) fn validate_unpublished(&self, ticket: Ticket) -> Result<(), Error> {
+        if self.link(ticket.link)?.pending(ticket)?.published {
+            return Err(Error::WrongPhase);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_publication(&self, ticket: Ticket) -> Result<Phase, Error> {
+        self.validate_unpublished(ticket)?;
+        let link = self.link(ticket.link)?;
+        match (link.phase, ticket.operation) {
+            (Phase::Reserved, Operation::Create) => {
+                if self.station(link.station)?.deleting {
+                    return Err(Error::WrongPhase);
+                }
+                Ok(Phase::Creating)
+            }
+            (Phase::DeletePending, Operation::Delete) => Ok(Phase::Deleting),
+            _ => Err(Error::WrongPhase),
+        }
+    }
+
+    // Called only after checking every reservation under the same exclusive
+    // registry borrow. The CE owner has staged all descriptors, and each
+    // ticket is unique because transport reservation tokens are non-copy.
+    pub(crate) const fn commit_prevalidated(&mut self, ticket: Ticket, publish: bool) {
+        if let Some(link) = self.links[index(ticket.link.slot)].0.as_mut() {
+            if publish {
+                link.phase = match ticket.operation {
+                    Operation::Create => Phase::Creating,
+                    Operation::Delete => Phase::Deleting,
+                };
+                link.pending = Some(Pending {
+                    operation: ticket.operation,
+                    published: true,
+                });
+            } else {
+                link.pending = None;
+            }
+        }
+    }
+
     /// Validate exact ownership and hold it exclusively while the caller
     /// stages CE descriptors. Commit is infallible; a failed stage leaves the
     /// command pending for retry or cancellation.
     /// # Errors
     /// Stale target, duplicate or wrong-phase publication.
     pub fn publication(&mut self, ticket: Ticket) -> Result<Publication<'_>, Error> {
-        let link = self.link(ticket.link)?;
-        let pending = link.pending(ticket)?;
-        if pending.published {
-            return Err(Error::WrongPhase);
-        }
-        let next = match (link.phase, pending.operation) {
-            (Phase::Reserved, Operation::Create) => {
-                if self.station(link.station)?.deleting {
-                    return Err(Error::WrongPhase);
-                }
-                Phase::Creating
-            }
-            (Phase::DeletePending, Operation::Delete) => Phase::Deleting,
-            _ => return Err(Error::WrongPhase),
-        };
+        let next = self.validate_publication(ticket)?;
+        let pending = self.link(ticket.link)?.pending(ticket)?;
         Ok(Publication {
             link: self.link_mut(ticket.link)?,
             next,
@@ -620,6 +723,39 @@ impl<'a> Registry<'a> {
             .iter()
             .filter_map(|slot| slot.0)
             .any(|link| link.spec.vif == vif)
+    }
+
+    /// Deliver one ordered event under the same registry serialization as CE publication.
+    /// # Errors
+    /// Stale boot, unknown owner, invalid or unsolicited transition.
+    pub fn receive(&mut self, boot: BootIdentity, event: WireEvent) -> Result<Receipt, Error> {
+        let device = self.device_for_boot(boot)?;
+        match event {
+            WireEvent::Map(map) => self.map_link(device, boot, map).map(Receipt::Mapped),
+            WireEvent::Unmap(peer) => self.unmap_link(device, boot, peer).map(Receipt::Unmapped),
+            WireEvent::MldMap(map) => self.map_mld(device, boot, map).map(Receipt::MldMapped),
+            WireEvent::Wmi(wmi_peer::Event::Deleted(address)) => self
+                .delete_response(device, boot, address)
+                .map(Receipt::Deleted),
+            WireEvent::Wmi(wmi_peer::Event::Associated(address)) => {
+                let link = self
+                    .links
+                    .iter()
+                    .filter_map(|slot| slot.0.as_ref())
+                    .find(|link| {
+                        link.spec.device == device
+                            && link.spec.vif.vdev == address.vdev
+                            && link.spec.address == address.peer
+                    })
+                    .ok_or(Error::UnknownLink)?;
+                if !matches!(link.phase, Phase::Mapped | Phase::Live)
+                    || self.station(link.station)?.deleting
+                {
+                    return Err(Error::WrongPhase);
+                }
+                Ok(Receipt::AssociationNotice(link.id))
+            }
+        }
     }
 
     /// Handle an ordered HTT link-map event. Duplicate identical events
