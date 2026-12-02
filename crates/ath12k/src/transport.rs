@@ -178,7 +178,7 @@ pub struct Reservation {
     boot: BootIdentity,
     header: Header,
     credits: u32,
-    command: Option<Command>,
+    command: Option<ControlTicket>,
 }
 
 impl Reservation {
@@ -571,7 +571,7 @@ impl Transport {
             .copy_from_slice(payload);
         let mut reservation = self.reserve(endpoint, payload.len())?;
         frame[..8].copy_from_slice(&reservation.header.to_wire());
-        reservation.command = Some(command);
+        reservation.command = Some(ticket);
         self.serial = serial.get();
         self.lane = Lane::Prepared(command);
         Ok(CommandFrame {
@@ -719,10 +719,12 @@ impl Transport {
         })
     }
 
-    fn check_publication(&self, reservation: &Reservation) -> Result<(), Error> {
+    fn check_publication(&self, reservation: &Reservation) -> Result<Option<Command>, Error> {
         match (self.lane, reservation.command) {
-            (Lane::Prepared(expected), Some(command)) if expected == command => Ok(()),
-            (Lane::Running, None) => Ok(()),
+            (Lane::Prepared(expected), Some(ticket)) if expected.ticket == ticket => {
+                Ok(Some(expected))
+            }
+            (Lane::Running, None) => Ok(None),
             _ => Err(Error::ControlState),
         }
     }
@@ -745,22 +747,27 @@ impl Transport {
                 reservation,
             });
         }
-        if retirement == Retirement::Published {
-            if let Err(reason) = self.check_publication(&reservation) {
+        let command = match (retirement, self.lane, reservation.command) {
+            (Retirement::Published, _, _) => self.check_publication(&reservation),
+            (Retirement::Cancelled, Lane::Prepared(command), Some(ticket))
+                if command.ticket == ticket =>
+            {
+                Ok(Some(command))
+            }
+            (Retirement::Cancelled, Lane::Faulted, _) | (Retirement::Cancelled, _, None) => {
+                Ok(None)
+            }
+            _ => Err(Error::ControlState),
+        };
+        let command = match command {
+            Ok(command) => command,
+            Err(reason) => {
                 return Err(RetirementError {
                     reason,
                     reservation,
                 });
             }
-        } else if let Some(command) = reservation.command
-            && self.lane != Lane::Prepared(command)
-            && self.lane != Lane::Faulted
-        {
-            return Err(RetirementError {
-                reason: Error::ControlState,
-                reservation,
-            });
-        }
+        };
         let state = self.state_mut(reservation.header.endpoint);
         if state.binding.is_none() || reservation.credits > state.reserved {
             return Err(RetirementError {
@@ -772,16 +779,15 @@ impl Transport {
         if retirement == Retirement::Cancelled {
             state.available += reservation.credits;
         }
-        if let Some(command) = reservation.command {
+        if let Some(command) = command {
             match retirement {
                 Retirement::Published => self.publish_command(command),
-                Retirement::Cancelled if self.lane != Lane::Faulted => {
+                Retirement::Cancelled => {
                     self.lane = match command.operation {
                         Operation::WmiInit(_) => Lane::Running,
                         _ => Lane::Connecting,
                     };
                 }
-                Retirement::Cancelled => {}
             }
         }
         Ok(())
@@ -798,8 +804,8 @@ impl Transport {
         if self.boot != boot || reservation.boot != boot {
             return Err(Error::WrongBoot);
         }
-        self.check_publication(reservation)?;
-        if reservation.command.is_some() && publication.command.is_some() {
+        let command = self.check_publication(reservation)?;
+        if command.is_some() && publication.command.is_some() {
             return Err(Error::InvalidReservation);
         }
         let endpoint = reservation.header.endpoint;
@@ -819,7 +825,7 @@ impl Transport {
             return Err(Error::InvalidReservation);
         }
         *total = next;
-        if let Some(command) = reservation.command {
+        if let Some(command) = command {
             publication.command = Some(ValidatedCommand(command));
         }
         Ok(())
