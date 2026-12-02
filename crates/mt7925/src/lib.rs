@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Native MediaTek MT7925 firmware transport and hardware primitives.
+//! Native `MediaTek` MT7925 firmware transport and hardware primitives.
 //!
 //! Protocol buffers are borrowed; hardware ownership and Linux integration
 //! belong to separate layers.
 #![no_std]
 
 pub mod mcu;
+pub mod session;
+pub mod tlv;

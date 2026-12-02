@@ -18,8 +18,10 @@ const TX_DESCRIPTOR_LEN: usize = 32;
 pub struct Sequence(u8);
 
 impl Sequence {
+    /// First nonzero sequence after reset.
+    pub const FIRST: Self = Self(1);
     /// Construct a valid on-wire sequence.
-    #[must_use]
+    #[must_use = "use the validated MCU protocol value"]
     pub const fn new(value: u8) -> Option<Self> {
         if value > 0 && value <= 15 {
             Some(Self(value))
@@ -29,13 +31,13 @@ impl Sequence {
     }
 
     /// Value written to the command descriptor.
-    #[must_use]
+    #[must_use = "use the validated MCU protocol value"]
     pub const fn get(self) -> u8 {
         self.0
     }
 
     /// Advance the sequence, skipping the asynchronous-event value zero.
-    #[must_use]
+    #[must_use = "use the validated MCU protocol value"]
     pub const fn next(self) -> Self {
         Self((self.0 % 15) + 1)
     }
@@ -87,6 +89,7 @@ pub enum Error {
     FrameTooLong,
     BufferTooShort,
     ScatterHasNoResponse,
+    ScatterAlias,
     TruncatedResponse,
     WrongSequence,
     Unsolicited,
@@ -94,8 +97,19 @@ pub enum Error {
 }
 
 impl Command {
+    const fn is_scatter_alias(self) -> bool {
+        matches!(
+            self,
+            Self::Legacy {
+                id: 0xee,
+                kind: LegacyKind::Basic,
+                destination: Destination::Network
+            }
+        )
+    }
+
     /// Number of bytes to reserve before the payload.
-    #[must_use]
+    #[must_use = "use the validated MCU protocol value"]
     pub const fn header_len(self) -> usize {
         match self {
             Self::Legacy { .. } => LEGACY_HEADER_LEN,
@@ -108,13 +122,17 @@ impl Command {
     ///
     /// # Errors
     /// The output must fit the descriptor and the complete framed transfer
-    /// must fit its 16-bit hardware length field.
+    /// must fit its 16-bit hardware length field. The raw firmware scatter
+    /// command must use the dedicated variant.
     pub fn encode_header(
         self,
         sequence: Sequence,
         payload_len: usize,
         output: &mut [u8],
     ) -> Result<usize, Error> {
+        if self.is_scatter_alias() {
+            return Err(Error::ScatterAlias);
+        }
         let header_len = self.header_len();
         if header_len == 0 {
             return Ok(0);
@@ -177,8 +195,11 @@ impl Command {
     ///
     /// # Errors
     /// Rejects truncated, unsolicited, or unrelated responses. Scatter
-    /// fragments have no solicited response.
+    /// fragments have no solicited response and must use the dedicated variant.
     pub fn response(self, sequence: Sequence, packet: &[u8]) -> Result<Response<'_>, Error> {
+        if self.is_scatter_alias() {
+            return Err(Error::ScatterAlias);
+        }
         if self == Self::FirmwareScatter {
             return Err(Error::ScatterHasNoResponse);
         }
@@ -201,11 +222,11 @@ impl Command {
         if packet[37] != sequence.get() {
             return Err(Error::WrongSequence);
         }
-        if patch {
-            return Ok(Response::PatchStatus(packet[PATCH_STATUS_OFFSET]));
-        }
         if packet[38] & 4 != 0 {
             return Err(Error::Unsolicited);
+        }
+        if patch {
+            return Ok(Response::PatchStatus(packet[PATCH_STATUS_OFFSET]));
         }
         let payload = &packet[RX_HEADER_LEN..];
         if let Self::Unified {

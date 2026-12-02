@@ -183,3 +183,23 @@ fn responses() -> Result<(), Error> {
     assert_eq!(cmd.response(seq, &packet), Err(Error::WrongSequence));
     Ok(())
 }
+
+#[test]
+fn raw_scatter_has_one_representation() -> Result<(), Error> {
+    let alias = Command::Legacy {
+        id: 0xee,
+        kind: LegacyKind::Basic,
+        destination: Destination::Network,
+    };
+    let mut buffer = [0xff; 64];
+    assert_eq!(
+        alias.encode_header(Sequence::FIRST, 0, &mut buffer),
+        Err(Error::ScatterAlias)
+    );
+    assert_eq!(buffer, [0xff; 64]);
+    assert_eq!(
+        alias.response(Sequence::FIRST, &[]),
+        Err(Error::ScatterAlias)
+    );
+    Ok(())
+}
