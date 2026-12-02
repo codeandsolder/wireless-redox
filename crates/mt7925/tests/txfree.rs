@@ -161,7 +161,7 @@ fn full_wire_id_version_and_statistics_domains() -> Result<(), Error> {
     }
     let records: Vec<_> = (0..511_u32)
         .map(|id| id | ((id + 511) << 15))
-        .chain(core::iter::once(1022 | (0x7fff << 15)))
+        .chain(core::iter::once(0x03fe | (0x7fff << 15)))
         .collect();
     let bytes = frame(1023, 4, &records);
     assert_eq!(
