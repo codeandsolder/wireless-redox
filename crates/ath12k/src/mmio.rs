@@ -27,6 +27,7 @@ pub enum Error {
     SelectorAccess,
     NotConfigured,
     SelectorTimeout,
+    Access,
 }
 
 /// Direct resources are already mapped by the platform. Offsets in the
@@ -175,8 +176,12 @@ pub const fn hybrid_cmem(offset: u32) -> Result<Route, Error> {
 /// the lock and the actual MMIO operations; delay must not sleep under a
 /// spinlock. Readback is required before accessing a newly selected page.
 pub trait BarIo {
-    fn read32(&mut self, offset: u32) -> u32;
-    fn write32(&mut self, offset: u32, value: u32);
+    /// # Errors
+    /// Reports an adapter MMIO access failure.
+    fn read32(&mut self, offset: u32) -> Result<u32, Error>;
+    /// # Errors
+    /// Reports an adapter MMIO access failure.
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), Error>;
     fn delay_millisecond(&mut self);
 }
 
@@ -197,12 +202,25 @@ impl<B: BarIo> Hybrid<B> {
         Ok(Self { io, selected: None })
     }
 
+    /// Attach to an already configured BAR without changing its windows.
+    ///
+    /// The caller exclusively owns the dynamic selector for this lifetime.
+    /// # Errors
+    /// Reports an invalid BAR, selector readback, or MMIO access failure.
+    pub fn attach(io: B, bytes: u32) -> Result<Self, Error> {
+        let mut bar = Self::new(io, bytes)?;
+        let selector = bar.io.read32(SELECTOR)?;
+        FixedWindows::verify(bytes, selector)?;
+        bar.selected = Some(selector & PAGE_MASK);
+        Ok(bar)
+    }
+
     fn select(&mut self, page: u32) -> Result<(), Error> {
         let expected = STATIC_SELECTOR | (page & PAGE_MASK);
         self.selected = None;
-        self.io.write32(SELECTOR, expected);
+        self.io.write32(SELECTOR, expected)?;
         for attempt in 0..=10 {
-            if self.io.read32(SELECTOR) == expected {
+            if self.io.read32(SELECTOR)? == expected {
                 self.selected = Some(page);
                 return Ok(());
             }
@@ -240,30 +258,28 @@ impl<B: BarIo> Hybrid<B> {
     /// Invalid addresses, unconfigured windows and selector timeouts.
     pub fn read(&mut self, register: Register) -> Result<u32, Error> {
         let offset = self.prepare(hybrid_register(register)?)?;
-        Ok(self.io.read32(offset))
+        self.io.read32(offset)
     }
 
     /// # Errors
     /// Invalid addresses, unconfigured windows and selector timeouts.
     pub fn write(&mut self, register: Register, value: u32) -> Result<(), Error> {
         let offset = self.prepare(hybrid_register(register)?)?;
-        self.io.write32(offset, value);
-        Ok(())
+        self.io.write32(offset, value)
     }
 
     /// # Errors
     /// Invalid CMEM addresses, unconfigured windows and selector timeouts.
     pub fn read_cmem(&mut self, address: u32) -> Result<u32, Error> {
         let offset = self.prepare(hybrid_cmem(address)?)?;
-        Ok(self.io.read32(offset))
+        self.io.read32(offset)
     }
 
     /// # Errors
     /// Invalid CMEM addresses, unconfigured windows and selector timeouts.
     pub fn write_cmem(&mut self, address: u32, value: u32) -> Result<(), Error> {
         let offset = self.prepare(hybrid_cmem(address)?)?;
-        self.io.write32(offset, value);
-        Ok(())
+        self.io.write32(offset, value)
     }
 
     /// Recover the owned platform mapping after quiescing its users.

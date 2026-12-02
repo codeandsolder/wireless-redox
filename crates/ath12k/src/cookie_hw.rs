@@ -179,12 +179,13 @@ pub struct Page {
     pub conversion: ConversionPage,
     pub local: SptAddress,
     /// DMA views in the other radios' address spaces, indexed by group
-    /// inventory order. TX pages have no partner views.
+    /// inventory order. TX pages have no partner views. The platform must
+    /// keep the same backing page mapped into every supplied DMA view.
     pub partners: [Option<SptAddress>; MAX_CHIPS],
 }
 
 impl Page {
-    fn view(self, source: usize, target: usize) -> Option<SptAddress> {
+    const fn view(self, source: usize, target: usize) -> Option<SptAddress> {
         if source == target {
             Some(self.local)
         } else {
@@ -305,6 +306,11 @@ impl<'a> Tables<'a> {
         }
         validate_overlap(tables)?;
         Ok(Self { tables })
+    }
+
+    #[must_use = "preflight actual adapter allocations against the validated metadata"]
+    pub const fn tables(&self) -> &'a [Table<'a>] {
+        self.tables
     }
 
     /// Fill every SPT before publishing any local or partner PPT entry.

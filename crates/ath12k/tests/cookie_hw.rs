@@ -22,7 +22,7 @@ fn checked<T, E: core::fmt::Debug>(value: Result<T, E>) -> Result<T, String> {
     value.map_err(|error| format!("{error:?}"))
 }
 
-fn member(index: u64, profile: MemoryProfile) -> Member {
+const fn member(index: u64, profile: MemoryProfile) -> Member {
     Member {
         boot: BootIdentity {
             device: NonZeroU64::MIN.saturating_add(index),
@@ -301,11 +301,35 @@ fn preflight_rejects_missing_partner_views_and_aliases() -> Result<(), String> {
         Some(Error::OverlappingDma)
     );
     pages[0][128] = original;
+    let original = pages[0][1];
     pages[0][1].local = pages[0][0].local;
     assert_eq!(
         Tables::new(&layout, &tables(&layout, &pages)?).err(),
         Some(Error::OverlappingDma)
     );
+    pages[0][1] = original;
+    let base = NonZeroU64::new(checked(
+        pages[0][0].conversion.address(checked(Cookie::new(0, 0))?),
+    )?)
+    .ok_or("identity")?;
+    pages[0][1].conversion = checked(ConversionPage::new(
+        1,
+        base,
+        NonZeroU32::MIN.saturating_add(7),
+    ))?;
+    assert_eq!(
+        Tables::new(&layout, &tables(&layout, &pages)?).err(),
+        Some(Error::OverlappingIdentity)
+    );
+    pages[0][1] = pages[0][0];
+    assert_eq!(
+        Tables::new(&layout, &tables(&layout, &pages)?).err(),
+        Some(Error::Page)
+    );
+    pages[0][1] = original;
+    let mut invalid = tables(&layout, &pages)?;
+    invalid[1].cmem = invalid[0].cmem;
+    assert_eq!(Tables::new(&layout, &invalid).err(), Some(Error::WrongBoot));
     Ok(())
 }
 

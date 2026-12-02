@@ -2,6 +2,7 @@
 #include <linux/skbuff.h>
 #include <linux/netdevice.h>
 #include <linux/dma-mapping.h>
+#include <linux/delay.h>
 #include <linux/spinlock.h>
 #include <asm/barrier.h>
 #include <net/mac80211.h>
@@ -60,6 +61,14 @@ void wireless_redox_dma_publish_tail(u32 *address, u32 words)
 {
 	dma_mb();
 	WRITE_ONCE(*address, words);
+}
+
+/* Hybrid CMEM selector readback uses the reference non-sleeping delay. */
+void wireless_redox_delay_ms(void);
+
+void wireless_redox_delay_ms(void)
+{
+	mdelay(1);
 }
 
 /* Narrow kernel operations: ownership and transfer policy stay in Rust. */
