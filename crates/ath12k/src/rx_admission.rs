@@ -493,7 +493,7 @@ impl Assembly {
     /// may discard the entire incomplete MPDU before resynchronizing.
     pub fn push(
         &mut self,
-        binding: Binding,
+        binding: &Binding,
         metadata: Metadata,
         length: u16,
     ) -> Result<AssemblyProgress, AssemblyError> {
@@ -513,7 +513,10 @@ impl Assembly {
                 .route
                 .boundaries
                 .is_some_and(|bounds| bounds != (first, last))
-            || self.first.is_some_and(|head| !same_mpdu(&head, &binding))
+            || self
+                .first
+                .as_ref()
+                .is_some_and(|head| !same_mpdu(head, binding))
         {
             return Err(AssemblyError::Binding);
         }
@@ -527,7 +530,9 @@ impl Assembly {
             .checked_add(u32::from(length))
             .filter(|bytes| *bytes <= self.limits.bytes.get())
             .ok_or(AssemblyError::Limit)?;
-        self.first = Some(self.first.unwrap_or(binding));
+        if self.first.is_none() {
+            self.first = Some(*binding);
+        }
         self.parts = parts;
         self.bytes = bytes;
         self.ready = last;

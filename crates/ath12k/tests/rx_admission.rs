@@ -352,41 +352,41 @@ fn hardware_split_assembly_is_bounded_and_transactional() -> TestResult {
             bytes: NonZeroU32::new(u32::from(len) * 2).ok_or("bytes")?,
         });
         assert_eq!(
-            assembly.push(b.binding, b.metadata, len),
+            assembly.push(&b.binding, b.metadata, len),
             Err(AssemblyError::Boundary)
         );
         assert_eq!(
-            assembly.push(a.binding, a.metadata, len - 1),
+            assembly.push(&a.binding, a.metadata, len - 1),
             Err(AssemblyError::Length)
         );
         assert_eq!(
-            assembly.push(a.binding, a.metadata, len),
+            assembly.push(&a.binding, a.metadata, len),
             Ok(AssemblyProgress::Pending)
         );
         assert_eq!(
-            assembly.push(wrong.binding, wrong.metadata, len),
+            assembly.push(&wrong.binding, wrong.metadata, len),
             Err(AssemblyError::Binding)
         );
         assert_eq!(assembly.parts(), 1);
         assert_eq!(
-            assembly.push(b.binding, b.metadata, len),
+            assembly.push(&b.binding, b.metadata, len),
             Ok(AssemblyProgress::Ready)
         );
         assert_eq!(
-            assembly.push(b.binding, b.metadata, len),
+            assembly.push(&b.binding, b.metadata, len),
             Err(AssemblyError::Complete)
         );
         assembly.clear();
         assert_eq!(
-            assembly.push(a.binding, a.metadata, len),
+            assembly.push(&a.binding, a.metadata, len),
             Ok(AssemblyProgress::Pending)
         );
         assert_eq!(
-            assembly.push(middle.binding, middle.metadata, len),
+            assembly.push(&middle.binding, middle.metadata, len),
             Ok(AssemblyProgress::Pending)
         );
         assert_eq!(
-            assembly.push(b.binding, b.metadata, len),
+            assembly.push(&b.binding, b.metadata, len),
             Err(AssemblyError::Limit)
         );
         assert_eq!(assembly.parts(), 2);
