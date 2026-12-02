@@ -14,7 +14,7 @@ use kernel::{
 };
 use wireless_mt7925::{
     boot::{self, Boot, Time},
-    dma, dma_link,
+    device_config, dma, dma_link,
     firmware::PatchOutcome,
     pci::{RingKind, RingMemory},
     plane, ring, rx,
@@ -117,6 +117,7 @@ pub(crate) enum Failure {
     StopTimeout,
     Refill { kind: RingKind, error: ReceiveError },
     Download(boot::DownloadError<Error, dma_link::Error<Error, Error>>),
+    Configuration(device_config::Error<dma_link::Error<Error, Error>>),
     Start(super::mt7925_pci::StartFailure),
 }
 
@@ -158,6 +159,19 @@ impl Context {
             })
             .map_err(Failure::Kernel)?;
         outcome.map_err(Failure::Download)
+    }
+
+    /// Discover the boot-ready device under the serialized command owner.
+    /// The selected vendor tables borrow the retained firmware image.
+    pub(crate) fn configure<EV: Events, S: ReceiveSink, T, F>(
+        &self,
+        engine: &Engine<EV, S, T, F>,
+    ) -> core::result::Result<device_config::Config<'_>, Failure> {
+        let (_, ram) = self.images.parsed().map_err(Failure::Image)?;
+        engine
+            .command(|transport| device_config::Config::configure(&self.boot, transport, ram))
+            .map_err(Failure::Kernel)?
+            .map_err(Failure::Configuration)
     }
 }
 

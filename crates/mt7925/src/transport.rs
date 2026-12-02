@@ -219,8 +219,8 @@ impl<'a, L: Link> SessionTransport<'a, L> {
                 return Err(error);
             }
         };
-        command
-            .response(ticket.sequence(), &self.scratch[..len])
+        reply
+            .decode(command, ticket.sequence(), &self.scratch[..len])
             .map_err(Error::Wire)
     }
 

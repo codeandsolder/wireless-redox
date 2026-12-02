@@ -7,9 +7,13 @@
 #![deny(missing_docs)]
 
 pub mod boot;
+pub mod capability;
+pub mod clc;
 pub mod descriptor;
+pub mod device_config;
 pub mod dma;
 pub mod dma_link;
+pub mod eeprom;
 pub mod firmware;
 pub mod inbox;
 pub mod mac_rx;
