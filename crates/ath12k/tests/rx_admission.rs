@@ -1004,3 +1004,185 @@ fn hardware_mic_flag_must_be_real_tkip_without_unrelated_errors() -> TestResult 
         Ok(())
     })
 }
+
+#[test]
+fn lookup_selects_shared_mlo_pairwise_and_per_link_group_key_scope() -> TestResult {
+    with_registry(|registry, pair, group| {
+        let bytes = ethernet(0, 0x0800);
+        let mut keys = Keys::new(pair, false);
+        install(&mut keys, Algorithm::Gcmp256)?;
+        let tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let mut domains = [None; 2];
+        for device in [0u8, 1] {
+            let metadata = descriptor(device, 10, false, 2, bytes.len(), 5, (true, true))?;
+            let route = route(
+                device,
+                metadata,
+                u32::from(MLD_BIT | 9) | (u32::from(device) << 16),
+            )?;
+            let lookup = check(rx_admission::lookup(registry, route, metadata))?;
+            assert_eq!(lookup.key_scope(), Some(pair));
+            assert_eq!(lookup.peer().spec.device, device);
+            let binding = check(rx_admission::capture(registry, route, metadata, &tables))?;
+            assert_eq!(lookup.peer(), binding.peer());
+            assert_eq!(lookup.block_ack_domain(), binding.block_ack_domain());
+            assert_eq!(binding.sequence().get(), 0x123);
+            domains[usize::from(device)] = binding.block_ack_domain();
+        }
+        assert_eq!(domains[0], domains[1]);
+        assert!(domains[0].is_some());
+        // The group address in the captured wireless header, rather than
+        // a decapsulated Ethernet DA, selects the per-link replay table.
+        let metadata = multicast_descriptor(0, true, bytes.len(), 5)?;
+        let route = route(0, metadata, 12)?;
+        let lookup = check(rx_admission::lookup(registry, route, metadata))?;
+        assert_eq!(lookup.key_scope(), Some(group));
+        assert_eq!(lookup.block_ack_domain(), None);
+        Ok(())
+    })
+}
+
+#[derive(Debug)]
+struct OrderedPacket {
+    binding: rx_admission::Binding,
+    id: u8,
+}
+
+impl wireless_ath12k::rx_dispatch::Mpdu for OrderedPacket {
+    fn binding(&self) -> &rx_admission::Binding {
+        &self.binding
+    }
+}
+
+fn agreement(tid: u8) -> Result<wireless_mac80211::rx_ba::Agreement, String> {
+    use core::num::NonZeroU16;
+    use wireless_ieee80211::{
+        block_ack::{AddRequest, Encoding, Parameters},
+        sequence::SequenceControl,
+    };
+    use wireless_mac80211::rx_ba::{self, AggregationMode, Capabilities, Decision};
+    let request = AddRequest {
+        encoding: Encoding::Normal,
+        dialog_token: 7,
+        parameters: Parameters::from_wire((8u16 << 6 | u16::from(tid) << 2 | 3).to_le_bytes()),
+        timeout_tu: 200,
+        start: SequenceControl::from_wire([0x30, 0x12]),
+        elements: &[],
+    };
+    let caps = Capabilities {
+        mode: Some(AggregationMode::MultiLink),
+        max_window: NonZeroU16::new(8).ok_or("window")?,
+        admit: true,
+        delayed_policy: false,
+        encoding: Encoding::Normal,
+        receive_amsdu: true,
+    };
+    let Decision::Install(agreement) = check(rx_ba::negotiate(request, caps, None))? else {
+        return Err("not installed".into());
+    };
+    Ok(agreement)
+}
+
+#[test]
+fn software_reorder_lane_rejects_stale_keys_and_shares_mlo_sequence_domain() -> TestResult {
+    use core::num::NonZeroU32;
+    use wireless_ath12k::rx_dispatch::{self, Software};
+    use wireless_mac80211::reorder::{Discard, Event, Slot};
+    with_registry(|registry, scope, _| {
+        let mut keys = Keys::new(scope, false);
+        install(&mut keys, Algorithm::Gcmp256)?;
+        let mut tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let bytes = ethernet(0, 0x0800);
+        let a = part(
+            registry,
+            &tables,
+            0,
+            descriptor(0, 10, false, 2, bytes.len(), 5, (true, true))?,
+            Span::linear(&bytes),
+        )?
+        .binding;
+        let b = part(
+            registry,
+            &tables,
+            1,
+            descriptor(1, 10, false, 2, bytes.len(), 6, (true, true))?,
+            Span::linear(&bytes),
+        )?
+        .binding;
+        let station = a.peer().station;
+        let clock = NonZeroU32::new(1000).ok_or("clock")?;
+        let slots = || (0..8).map(|_| Slot::empty()).collect::<Vec<_>>();
+        let mut wrong = check(Software::new(station, agreement(6)?, slots(), clock, 0))?;
+        let err = wrong
+            .receive(
+                OrderedPacket { binding: a, id: 0 },
+                registry,
+                &tables,
+                10,
+                |_| {},
+            )
+            .err()
+            .ok_or("wrong TID accepted")?;
+        assert_eq!(err.reason, rx_dispatch::Error::WrongDomain);
+        assert_eq!(err.owner.id, 0);
+        let mut lane = check(Software::new(station, agreement(7)?, slots(), clock, 0))?;
+        let mut events = Vec::new();
+        check(lane.receive(
+            OrderedPacket { binding: a, id: 1 },
+            registry,
+            &tables,
+            11,
+            |event| events.push(event),
+        ))?;
+        check(lane.receive(
+            OrderedPacket { binding: b, id: 2 },
+            registry,
+            &tables,
+            12,
+            |event| events.push(event),
+        ))?;
+        assert!(matches!(
+            &events[..],
+            [
+                Event::Deliver {
+                    packet: OrderedPacket { id: 1, .. },
+                    ..
+                },
+                Event::Discard {
+                    packet: OrderedPacket { id: 2, .. },
+                    reason: Discard::OldSequence,
+                    ..
+                }
+            ]
+        ));
+        let deadline = lane.inactivity_deadline();
+        let key = a.key_epoch().ok_or("missing key")?;
+        let table = tables.pairwise.as_deref_mut().ok_or("missing table")?;
+        let operation = check(table.begin_remove(key.identity()))?;
+        check(table.finish_remove(operation, Outcome::Accepted))?;
+        let error = lane
+            .receive(
+                OrderedPacket { binding: a, id: 3 },
+                registry,
+                &tables,
+                13,
+                |event| events.push(event),
+            )
+            .err()
+            .ok_or("stale key accepted")?;
+        assert!(matches!(
+            error.reason,
+            rx_dispatch::Error::Admission(Error::Key(_))
+        ));
+        assert_eq!(error.owner.id, 3);
+        assert_eq!(lane.inactivity_deadline(), deadline);
+        assert_eq!(events.len(), 2);
+        Ok(())
+    })
+}

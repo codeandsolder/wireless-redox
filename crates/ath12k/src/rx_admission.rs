@@ -7,7 +7,7 @@
 //! unpublished until every part has been checked and the key floor committed.
 
 use crate::{
-    peer::{self, Registry, Resolved},
+    peer::{self, Registry, Resolved, StationId},
     rx_compact::{self, Metadata, Mpdu},
     rx_decap::{self, Admission, Received},
     rx_route::{Event, Origin},
@@ -15,7 +15,9 @@ use crate::{
 };
 use wireless_ieee80211::{
     frame::{Frame, FrameType},
+    qos::Tid,
     scatter::Span,
+    sequence::Sequence,
 };
 use wireless_mac80211::{
     rx_data::Role,
@@ -196,6 +198,65 @@ impl Route {
     }
 }
 
+/// A station-wide unicast `QoS` sequence domain.
+///
+/// MLO links share the negotiated TID agreement; group-addressed and non-QoS frames do not.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockAckDomain {
+    pub station: StationId,
+    pub tid: Tid,
+}
+
+fn block_ack_domain(
+    peer: Resolved,
+    receiver: [u8; 6],
+    traffic: Traffic,
+    exception: Option<Exception>,
+) -> Option<BlockAckDomain> {
+    let Traffic::Qos(tid) = traffic else {
+        return None;
+    };
+    (receiver[0] & 1 == 0
+        && !matches!(
+            exception,
+            Some(Exception::Michael | Exception::UnauthorizedWds)
+        ))
+    .then_some(BlockAckDomain {
+        station: peer.station,
+        tid,
+    })
+}
+
+/// Validated lookup information for the adapter's station/key inventory.
+///
+/// This is not a replay ticket or admission. Capture revalidates the
+/// route and the selected current key epoch before buffering the owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Lookup {
+    peer: Resolved,
+    receiver: [u8; 6],
+    cipher: Cipher,
+    traffic: Traffic,
+    exception: Option<Exception>,
+}
+
+impl Lookup {
+    #[must_use = "select the exact live station and link owner"]
+    pub const fn peer(self) -> Resolved {
+        self.peer
+    }
+
+    #[must_use = "select the original pairwise or per-link group table"]
+    pub fn key_scope(self) -> Option<Scope> {
+        (self.cipher != Cipher::Open).then(|| scope(self.peer, self.receiver))
+    }
+
+    #[must_use = "select the negotiated unicast QoS reorder agreement"]
+    pub fn block_ack_domain(self) -> Option<BlockAckDomain> {
+        block_ack_domain(self.peer, self.receiver, self.traffic, self.exception)
+    }
+}
+
 /// Metadata and live identities captured while the packet is received.
 /// The adapter retains this with the exact synchronized buffer owners.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -212,6 +273,49 @@ impl Binding {
     #[must_use = "route deferred data to the resolved station and link"]
     pub const fn peer(&self) -> Resolved {
         self.peer
+    }
+
+    #[must_use = "select the negotiated station-wide reorder owner"]
+    pub fn block_ack_domain(&self) -> Option<BlockAckDomain> {
+        block_ack_domain(
+            self.peer,
+            self.mpdu.addresses[0],
+            self.traffic,
+            self.route.exception(),
+        )
+    }
+
+    #[must_use = "retain the original authenticated sequence number"]
+    pub const fn sequence(&self) -> Sequence {
+        Sequence::new(self.mpdu.sequence())
+    }
+
+    #[must_use = "retain the captured key incarnation across queueing"]
+    pub const fn key_epoch(&self) -> Option<KeyEpoch> {
+        match self.security {
+            Security::Open => None,
+            Security::Protected { key, .. } => Some(key),
+        }
+    }
+
+    /// Check that a deferred owner still belongs to the same live peer
+    /// and key before it can modify a software reorder window.
+    ///
+    /// # Errors
+    /// Rejects retired/recreated links, changed firmware mappings and
+    /// stale key incarnations. Final replay is still checked at delivery.
+    pub fn check_current<K>(
+        &self,
+        registry: &Registry<'_>,
+        tables: &KeyTables<'_, K>,
+    ) -> Result<(), Error> {
+        if registry.live_link(self.peer.link)? != self.peer {
+            return Err(Error::ChangedBinding);
+        }
+        if let Some(key) = self.key_epoch() {
+            tables.get(key.identity().scope)?.check_epoch(key)?;
+        }
+        Ok(())
     }
 
     #[must_use = "retain the exception semantics with deferred packets"]
@@ -259,17 +363,14 @@ fn protected<K>(
     Ok(Security::Protected { key, number })
 }
 
-/// Capture live identities before buffering or reordering the packet.
+/// Resolve the exact station, link, key scope and reorder domain before
+/// the adapter selects its live key tables.
+///
+/// Validate actual captured header roles instead of assuming multicast from an Ethernet DA flag.
 ///
 /// # Errors
-/// Rejects invalid peer/header metadata, wrong key scope, and invalid
-/// hardware crypto evidence.
-pub fn capture<K>(
-    registry: &Registry<'_>,
-    route: Route,
-    metadata: Metadata,
-    tables: &KeyTables<'_, K>,
-) -> Result<Binding, Error> {
+/// Rejects invalid peer/header metadata, route, or unsupported protection.
+pub fn lookup(registry: &Registry<'_>, route: Route, metadata: Metadata) -> Result<Lookup, Error> {
     // The original Wi-Fi 7 receive path uses the compact software peer
     // ID for MCBC destinations. Normal unicast uses negotiated ring metadata.
     let peer = if metadata.msdu.multicast() || route.exception.is_some() {
@@ -319,17 +420,38 @@ pub fn capture<K>(
     {
         return Err(Error::ExceptionPolicy);
     }
+    Ok(Lookup {
+        peer,
+        receiver: addresses.receiver,
+        cipher,
+        traffic,
+        exception: route.exception,
+    })
+}
+
+/// Capture live identities before buffering or reordering the packet.
+///
+/// # Errors
+/// Rejects invalid peer/header metadata, wrong key scope, and invalid
+/// hardware crypto evidence.
+pub fn capture<K>(
+    registry: &Registry<'_>,
+    route: Route,
+    metadata: Metadata,
+    tables: &KeyTables<'_, K>,
+) -> Result<Binding, Error> {
+    let lookup = lookup(registry, route, metadata)?;
+    let Lookup {
+        peer,
+        receiver,
+        cipher,
+        traffic,
+        exception,
+    } = lookup;
     let security = if cipher == Cipher::Open {
         Security::Open
     } else {
-        protected(
-            metadata,
-            peer,
-            addresses.receiver,
-            cipher,
-            route.exception,
-            tables,
-        )?
+        protected(metadata, peer, receiver, cipher, exception, tables)?
     };
     Ok(Binding {
         peer,
