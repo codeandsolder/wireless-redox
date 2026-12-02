@@ -663,6 +663,8 @@ fn ingress_retains_ready_until_hif_and_drives_required_connections() -> Result<(
         Err(htc_ingress::Error::Boot(Error::WrongPhase(Phase::Ready)))
     );
     let mut out = [0; MAX_CONFIG_DATAGRAM];
+    let (logging, _) = check(boot.prepare_logging(true, &mut out))?;
+    accept(&mut boot, logging, GOOD)?;
     let (config, _) = check(boot.prepare_configuration(&mut out))?;
     accept(&mut boot, config, GOOD)?;
     let (start, _) = check(boot.prepare_start(OperatingMode::Normal, &mut out))?;
