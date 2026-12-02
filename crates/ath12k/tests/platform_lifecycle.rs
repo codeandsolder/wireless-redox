@@ -85,8 +85,8 @@ fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
 
 fn inventory(a: BootIdentity, b: BootIdentity) -> Result<Inventory, Error> {
     let mut slots = [None; MAX_DEVICES];
-    slots[2] = Some(a);
-    slots[7] = Some(b);
+    slots[0] = Some(a);
+    slots[2] = Some(b);
     Inventory::new(&slots)
 }
 
@@ -157,11 +157,11 @@ fn every_group_barrier_covers_all_producers_and_failure_is_retryable() -> Result
     let restart = check(recovery.restart())?;
     assert_eq!(restart.old(), &inventory);
     let mut next = [None; MAX_DEVICES];
-    next[2] = Some(BootIdentity {
+    next[0] = Some(BootIdentity {
         generation: A.generation.saturating_add(1),
         ..A
     });
-    next[7] = Some(BootIdentity {
+    next[2] = Some(BootIdentity {
         generation: B.generation.saturating_add(1),
         ..B
     });
@@ -252,4 +252,202 @@ fn concurrent_producer_holds_activity_across_close() -> Result<(), String> {
         assert!(admission.drained());
         Ok(())
     })
+}
+
+mod bound {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+    use wireless_ath12k::platform_lifecycle::{DeviceOps, OwnedError, OwnedRecovery, SharedOps};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Event {
+        Local(Progress),
+        Close,
+        Join,
+        Drain,
+        Release,
+    }
+
+    #[derive(Default)]
+    struct Trace {
+        events: Vec<Event>,
+        fail: Option<Event>,
+    }
+
+    type Log = Rc<RefCell<Trace>>;
+
+    fn record(log: &Log, event: Event) -> Result<(), &'static str> {
+        let mut log = log.borrow_mut();
+        if log.fail == Some(event) {
+            log.fail = None;
+            return Err("injected");
+        }
+        log.events.push(event);
+        Ok(())
+    }
+
+    struct Device {
+        boot: BootIdentity,
+        log: Log,
+    }
+
+    impl DeviceOps for Device {
+        type Error = &'static str;
+
+        fn boot(&self) -> BootIdentity {
+            self.boot
+        }
+
+        fn shutdown(&mut self, action: Shutdown) -> Result<(), Self::Error> {
+            record(&self.log, local(self.boot, Phase::Shutdown(action)))
+        }
+
+        fn drain(&mut self, proof: &Quiesced) -> Result<(), Self::Error> {
+            assert!(proof.contains(self.boot));
+            record(&self.log, local(self.boot, Phase::DrainOwners))
+        }
+
+        fn release(&mut self, proof: &GroupDrained<'_>) -> Result<(), Self::Error> {
+            assert!(proof.quiesced().contains(self.boot));
+            record(&self.log, local(self.boot, Phase::ReleaseResources))
+        }
+    }
+
+    struct Shared {
+        inventory: Inventory,
+        log: Log,
+    }
+
+    impl SharedOps for Shared {
+        type Error = &'static str;
+
+        fn inventory(&self) -> &Inventory {
+            &self.inventory
+        }
+
+        fn close(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::Close)
+        }
+
+        fn join(&mut self) -> Result<(), Self::Error> {
+            record(&self.log, Event::Join)
+        }
+
+        fn drain(&mut self, proof: &DevicesDrained<'_>) -> Result<(), Self::Error> {
+            assert_eq!(proof.quiesced().inventory(), &self.inventory);
+            record(&self.log, Event::Drain)
+        }
+
+        fn release(&mut self, proof: &GroupDrained<'_>) -> Result<(), Self::Error> {
+            assert_eq!(proof.quiesced().inventory(), &self.inventory);
+            record(&self.log, Event::Release)
+        }
+    }
+
+    const fn local(boot: BootIdentity, phase: Phase) -> Event {
+        Event::Local(Progress::Device { boot, phase })
+    }
+
+    type Group = OwnedRecovery<Device, Shared>;
+
+    fn inputs(inventory: Inventory, log: &Log) -> ([Option<Device>; MAX_DEVICES], Shared) {
+        (
+            inventory.boots().map(|boot| {
+                boot.map(|boot| Device {
+                    boot,
+                    log: log.clone(),
+                })
+            }),
+            Shared {
+                inventory,
+                log: log.clone(),
+            },
+        )
+    }
+
+    fn group(inventory: Inventory, log: &Log) -> Result<Group, String> {
+        let (devices, shared) = inputs(inventory, log);
+        check(Group::new(
+            &inventory,
+            &mut Some(devices),
+            &mut Some(shared),
+        ))
+    }
+
+    #[test]
+    fn exact_owners_are_transferred_only_on_valid_inventory() -> Result<(), String> {
+        let inventory = check(inventory(A, B))?;
+        let log = Log::default();
+        let (mut devices, shared) = inputs(inventory, &log);
+        devices.swap(0, 2);
+        let mut devices = Some(devices);
+        let mut shared = Some(shared);
+        assert_eq!(
+            Group::new(&inventory, &mut devices, &mut shared).err(),
+            Some(OwnedError::Inventory)
+        );
+        assert!(devices.is_some());
+        assert!(shared.is_some());
+        devices.as_mut().ok_or("lost devices")?.swap(0, 2);
+        let mut group = Some(check(Group::new(&inventory, &mut devices, &mut shared))?);
+        assert!(devices.is_none());
+        assert!(shared.is_none());
+        assert_eq!(Group::restart(&mut group).err(), Some(Error::NotRetired));
+        assert!(group.is_some());
+        assert_eq!(log.borrow().events.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_barriers_preserve_original_owners_through_every_failure() -> Result<(), String> {
+        let inventory = check(inventory(A, B))?;
+        let log = Log::default();
+        let mut group = group(inventory, &log)?;
+        let mut expected = vec![Event::Close];
+        for action in [
+            Shutdown::CloseAdmission,
+            Shutdown::MaskInterrupts,
+            Shutdown::JoinCallbacks,
+        ] {
+            expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(action))));
+        }
+        expected.push(Event::Join);
+        expected.extend([A, B].map(|boot| local(boot, Phase::Shutdown(Shutdown::StopDma))));
+        expected.extend([A, B].map(|boot| local(boot, Phase::DrainOwners)));
+        expected.extend([Event::Drain, Event::Release]);
+        expected.extend([A, B].map(|boot| local(boot, Phase::ReleaseResources)));
+        for event in [
+            Event::Close,
+            Event::Join,
+            Event::Drain,
+            Event::Release,
+            local(A, Phase::ReleaseResources),
+        ] {
+            log.borrow_mut().fail = Some(event);
+            loop {
+                let phase = group.phase();
+                match group.advance() {
+                    Err(failure) => {
+                        assert_eq!(failure.reason, OwnedError::Backend("injected"));
+                        assert_eq!(group.phase(), phase);
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Err("failed to encounter injected barrier".into()),
+                }
+            }
+        }
+        while check(group.advance())?.is_some() {}
+        assert_eq!(group.phase(), Phase::Retired);
+        // Retrying shared join revisits the idempotent final local join;
+        // every other successful action is performed exactly once.
+        let mut actual = log.borrow().events.clone();
+        actual.dedup();
+        assert_eq!(actual, expected);
+        let (restart, shared) = check(Group::restart(&mut Some(group)))?;
+        assert_eq!(restart.old(), &inventory);
+        assert_eq!(shared.inventory(), &inventory);
+        assert!(Rc::ptr_eq(&shared.log, &log));
+        Ok(())
+    }
 }

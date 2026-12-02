@@ -26,7 +26,6 @@ const ORIGIN: Identity = Identity {
 };
 const MEMBER: Member = Member {
     origin: ORIGIN,
-    device_index: 0,
     chip_id: 1,
     wsi_index: 0,
     default_radios: NonZeroU8::MIN,
@@ -100,7 +99,7 @@ fn accept(boot: &mut Boot<'_>, ticket: Ticket, payload: &[u8]) -> Result<(), Str
 fn discover(policy: Policy) -> Result<Boot<'static>, String> {
     let mut boot = Boot::new(ORIGIN, policy);
     let mut slots = [None; MAX_DEVICES];
-    slots[usize::from(MEMBER.device_index)] = Some(ORIGIN.boot);
+    slots[usize::from(MEMBER.wsi_index)] = Some(ORIGIN.boot);
     let physical = check(Inventory::new(&slots))?;
     let mut group = check(Group::new(0, &physical, &[MEMBER], false))?;
     let mut out = [0; 268];

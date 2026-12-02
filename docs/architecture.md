@@ -106,8 +106,8 @@ budget is the smaller of the requested and reported peer capacities, while
 the per-device lookup table spans the programmed 2,048-entry QREF namespace.
 The MLD lookup is group-wide. Allocate or replace buffers in process context,
 outside the group lock. An epoch retires only after every physical producer
-is fenced and every station/link owner and mapping has drained. The canonical physical inventory preserves descriptor device indices (including
-sparse slots) independently of chip IDs, discovery order and firmware links.
+is fenced and every station/link owner and mapping has drained. The canonical physical inventory preserves the three physical WSI device indices
+independently of firmware chip IDs, discovery order and the eight REO source links.
 QMI discovery, peer ownership, RX routing and SPT allocation all require the
 exact same boot inventory. Recovery closes admission, masks and joins producers,
 fences DMA and drains device-local owners across the whole inventory before

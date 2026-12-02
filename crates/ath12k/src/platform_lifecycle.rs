@@ -87,8 +87,8 @@ impl Drop for Activity<'_> {
     }
 }
 
-/// Maximum number of descriptor device indices (distinct from physical chip count).
-pub const MAX_DEVICES: usize = 8;
+/// Physical WSI device slots; distinct from the eight REO source-link indices.
+pub const MAX_DEVICES: usize = MAX_CHIPS;
 
 /// Complete physical producer inventory, preserving sparse descriptor indices.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,7 +102,7 @@ impl Inventory {
     /// Empty inventory, duplicate physical devices or unsupported group size.
     pub fn new(boots: &[Option<BootIdentity>; MAX_DEVICES]) -> Result<Self, Error> {
         let count = boots.iter().flatten().count();
-        if count == 0 || count > MAX_CHIPS {
+        if count == 0 {
             return Err(Error::Inventory);
         }
         for (index, boot) in boots.iter().enumerate() {
@@ -470,5 +470,208 @@ impl Recovery {
             old: self.proof.inventory,
             next,
         })
+    }
+}
+
+/// Concrete boot-qualified device owner used by the group recovery driver.
+///
+/// A backend must retain its actual resources through partial startup and
+/// failed shutdown. Successful operations are permanent; retries must be
+/// idempotent. No DMA resource is released by `shutdown` or `drain`.
+pub trait DeviceOps {
+    /// Backend failure, also used by the shared group owner.
+    type Error;
+
+    /// Original physical boot of the device and all its resources.
+    fn boot(&self) -> BootIdentity;
+
+    /// Perform the specified real shutdown operation on this device.
+    /// # Errors
+    /// Failure prevents the group from advancing to the next barrier.
+    fn shutdown(&mut self, action: Shutdown) -> Result<(), Self::Error>;
+
+    /// Retire local packet and command owners; retain the armed allocations.
+    /// # Errors
+    /// Outstanding device ownership or failed retirement.
+    fn drain(&mut self, proof: &Quiesced) -> Result<(), Self::Error>;
+
+    /// Release local allocations after all shared owners have drained.
+    /// # Errors
+    /// Outstanding references or failed resource release.
+    fn release(&mut self, proof: &GroupDrained<'_>) -> Result<(), Self::Error>;
+}
+
+/// Concrete owner of resources and callback producers shared by the group.
+pub trait SharedOps {
+    /// Backend failure, matching the device owner error.
+    type Error;
+
+    /// Complete original physical inventory of shared ownership.
+    fn inventory(&self) -> &Inventory;
+
+    /// Close shared admission before closing any individual producer.
+    /// # Errors
+    /// Failure retains the close barrier.
+    fn close(&mut self) -> Result<(), Self::Error>;
+
+    /// Join shared callback producers after every device callback has joined.
+    /// # Errors
+    /// Remaining shared activity blocks DMA fencing.
+    fn join(&mut self) -> Result<(), Self::Error>;
+
+    /// Drain shared packet, key, station and peer ownership.
+    /// # Errors
+    /// Remaining ownership blocks release of every resource.
+    fn drain(&mut self, proof: &DevicesDrained<'_>) -> Result<(), Self::Error>;
+
+    /// Release shared hardware resources before the physical bindings go away.
+    /// # Errors
+    /// Remaining shared resource references block device release.
+    fn release(&mut self, proof: &GroupDrained<'_>) -> Result<(), Self::Error>;
+}
+
+/// Error from binding or operating an owned recovery group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnedError<E> {
+    /// Missing, stale or incorrectly indexed device or shared inventory.
+    Inventory,
+    /// Error from a concrete device or shared operation.
+    Backend(E),
+}
+
+#[derive(Debug)]
+struct BoundOps<D, G> {
+    devices: [Option<D>; MAX_DEVICES],
+    shared: G,
+    inventory: Inventory,
+    closed: bool,
+    released: bool,
+}
+
+impl<D: DeviceOps, G: SharedOps<Error = D::Error>> BoundOps<D, G> {
+    fn device(&mut self, boot: BootIdentity) -> Result<&mut D, OwnedError<D::Error>> {
+        let index = self
+            .inventory
+            .device_index(boot)
+            .ok_or(OwnedError::Inventory)?;
+        self.devices[usize::from(index)]
+            .as_mut()
+            .ok_or(OwnedError::Inventory)
+    }
+}
+
+impl<D: DeviceOps, G: SharedOps<Error = D::Error>> Ops for BoundOps<D, G> {
+    type Error = OwnedError<D::Error>;
+
+    fn shutdown(&mut self, boot: BootIdentity, action: Shutdown) -> Result<(), Self::Error> {
+        if action == Shutdown::CloseAdmission && !self.closed {
+            self.shared.close().map_err(OwnedError::Backend)?;
+            self.closed = true;
+        }
+        self.device(boot)?
+            .shutdown(action)
+            .map_err(OwnedError::Backend)?;
+        // Join shared work only after the last device in the fixed physical
+        // order. If join fails, retry this exact (idempotent) device step.
+        if action == Shutdown::JoinCallbacks
+            && self.inventory.boots().iter().flatten().next_back() == Some(&boot)
+        {
+            self.shared.join().map_err(OwnedError::Backend)?;
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self, boot: BootIdentity, proof: &Quiesced) -> Result<(), Self::Error> {
+        self.device(boot)?.drain(proof).map_err(OwnedError::Backend)
+    }
+
+    fn drain_group(&mut self, proof: &DevicesDrained<'_>) -> Result<(), Self::Error> {
+        self.shared.drain(proof).map_err(OwnedError::Backend)
+    }
+
+    fn release(&mut self, boot: BootIdentity, proof: &GroupDrained<'_>) -> Result<(), Self::Error> {
+        if !self.released {
+            self.shared.release(proof).map_err(OwnedError::Backend)?;
+            self.released = true;
+        }
+        self.device(boot)?
+            .release(proof)
+            .map_err(OwnedError::Backend)
+    }
+}
+
+/// Recovery owner that retains the actual device and shared resources.
+///
+/// The group cannot dispatch a barrier to a different backend on retry.
+/// All constructors preflight the inventory before transferring any owner.
+#[derive(Debug)]
+pub struct OwnedRecovery<D, G> {
+    recovery: Recovery,
+    ops: BoundOps<D, G>,
+}
+
+impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
+    /// Bind exactly the expected physical and shared owners.
+    /// # Errors
+    /// Missing or mismatched owners leave both input slots intact.
+    pub fn new(
+        inventory: &Inventory,
+        devices: &mut Option<[Option<D>; MAX_DEVICES]>,
+        shared: &mut Option<G>,
+    ) -> Result<Self, OwnedError<D::Error>> {
+        let input = devices.as_ref().ok_or(OwnedError::Inventory)?;
+        let group = shared.as_ref().ok_or(OwnedError::Inventory)?;
+        if group.inventory() != inventory
+            || input
+                .iter()
+                .zip(inventory.boots())
+                .any(|(device, boot)| device.as_ref().map(DeviceOps::boot) != *boot)
+        {
+            return Err(OwnedError::Inventory);
+        }
+        let devices = devices.take().ok_or(OwnedError::Inventory)?;
+        let shared = shared.take().ok_or(OwnedError::Inventory)?;
+        Ok(Self {
+            recovery: Recovery::new(inventory),
+            ops: BoundOps {
+                devices,
+                shared,
+                inventory: *inventory,
+                closed: false,
+                released: false,
+            },
+        })
+    }
+
+    /// Current ordered recovery barrier.
+    #[must_use = "do not construct replacement owners before retirement"]
+    pub const fn phase(&self) -> Phase {
+        self.recovery.phase()
+    }
+
+    /// Advance the original bound backend exactly one step.
+    /// # Errors
+    /// Retains all original owners and the failed barrier cursor.
+    pub fn advance(&mut self) -> Result<Option<Progress>, Failure<OwnedError<D::Error>>> {
+        self.recovery.advance(&mut self.ops)
+    }
+
+    /// Consume the retired group and return its shared owner for restart.
+    ///
+    /// The physical device owners have completed resource release and may
+    /// now be dropped. The caller retains the shared owner to preserve
+    /// station and link incarnation numbering across firmware boots.
+    ///
+    /// # Errors
+    /// Requires complete retirement and a representable successor epoch.
+    /// On failure the original group remains in the input slot.
+    pub fn restart(input: &mut Option<Self>) -> Result<(Restart, G), Error> {
+        let restart = input
+            .as_mut()
+            .ok_or(Error::NotRetired)?
+            .recovery
+            .restart()?;
+        let owner = input.take().ok_or(Error::NotRetired)?;
+        Ok((restart, owner.ops.shared))
     }
 }

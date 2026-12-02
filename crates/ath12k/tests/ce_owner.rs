@@ -3908,7 +3908,7 @@ mod group_registry {
     fn inventory(a: BootIdentity, b: BootIdentity) -> Result<Inventory, String> {
         let mut boots = [None; MAX_DEVICES];
         boots[0] = Some(a);
-        boots[5] = Some(b);
+        boots[2] = Some(b);
         check(Inventory::new(&boots))
     }
     fn members(
@@ -3918,7 +3918,7 @@ mod group_registry {
     ) -> Result<[Option<Member>; MAX_DEVICES], String> {
         let mut members = [None; MAX_DEVICES];
         members[0] = Some(ready_peer_member(a, MemoryProfile::Low256, budgets[0])?);
-        members[5] = Some(ready_peer_member(b, MemoryProfile::Default, budgets[1])?);
+        members[2] = Some(ready_peer_member(b, MemoryProfile::Default, budgets[1])?);
         Ok(members)
     }
     fn allocate(capacity: Capacity) -> Buffers {
@@ -4107,7 +4107,7 @@ mod group_registry {
             Err(platform_lifecycle::Error::Inventory)
         );
         boots[0] = Some(PIPE.boot);
-        boots[5] = Some(next(PIPE.boot));
+        boots[2] = Some(next(PIPE.boot));
         assert_eq!(
             Inventory::new(&boots),
             Err(platform_lifecycle::Error::DuplicateDevice)
@@ -4119,7 +4119,7 @@ mod group_registry {
         assert!(group.registry().is_none());
         let ready = members(PIPE.boot, B, [2, 1000])?;
         let mut missing = ready;
-        missing[5] = None;
+        missing[2] = None;
         assert_eq!(
             group.allocation_required(&missing),
             Err(peer::Error::WrongBoot)
@@ -4154,7 +4154,7 @@ mod group_registry {
         check(group.install(&ready, &mut Some(allocate(capacity))))?;
         let a = spec(PIPE.boot, 0, 1);
         let a2 = spec(PIPE.boot, 0, 2);
-        let b = spec(B, 5, 1);
+        let b = spec(B, 2, 1);
         let (s0, l0) = register(&mut group.registry().ok_or("registry")?, a)?;
         let (s1, l1) = register(&mut group.registry().ok_or("registry")?, a2)?;
         let (s2, l2) = register(&mut group.registry().ok_or("registry")?, b)?;

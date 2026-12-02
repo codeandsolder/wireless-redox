@@ -6,10 +6,14 @@ use crate::{
     transport::BootIdentity,
 };
 
+/// Failure to acquire exclusive initialized ring resources.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Requested boot differs from the original allocation owner.
     WrongBoot,
+    /// Ring allocation or ownership is no longer available.
     Unavailable,
+    /// Hardware ring parameter validation failed.
     Hardware(srng_hw::Error),
 }
 

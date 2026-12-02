@@ -598,6 +598,12 @@ impl<S, L, I> Group<S, L, I> {
         }
     }
 
+    /// Exact physical inventory retained through installation and restart.
+    #[must_use = "verify the original group before binding its controllers"]
+    pub const fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+
     /// Current controller registration identity, including before WMI INIT.
     #[must_use = "reject controllers from a different or retired boot"]
     pub fn contains(&self, boot: BootIdentity) -> bool {

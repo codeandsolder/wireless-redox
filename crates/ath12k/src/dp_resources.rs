@@ -7,22 +7,32 @@ use crate::{dp_hw, dp_idle, dp_lmac, reo_lookup, rx_link, wmi_init::MemoryProfil
 pub const WRITE_POINTER_BYTES: u32 = (23 + 3 * 8) * 4;
 /// Device-wide HAL RDP count, including the CE and all PMAC slots.
 pub const READ_POINTER_BYTES: u32 = (183 + 3 * 8) * 4;
+/// Number of coherent descriptor banks required by the default idle list.
 pub const IDLE_BANK_COUNT: usize = 2;
+/// Count of coherent allocations for the idle ring and descriptor banks.
 pub const IDLE_ALLOCATIONS: usize = IDLE_BANK_COUNT + 1;
 
+/// Complete coherent allocation sizes for one initialized datapath.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Layout {
+    /// Per-ring UMAC allocation sizes in bytes.
     pub umac: [u32; dp_hw::RING_COUNT],
+    /// Per-ring LMAC allocation sizes in bytes.
     pub lmac: [u32; dp_lmac::RING_COUNT],
+    /// Host-written remote pointer table size in bytes.
     pub write_pointers: u32,
     /// Idle ring, followed by its descriptor banks.
     pub idle: [u32; IDLE_ALLOCATIONS],
+    /// Coherent REO queue lookup table sizes in bytes.
     pub lookup: [u32; reo_lookup::TABLES],
+    /// Number of published link descriptors per idle bank.
     pub link_counts: [u16; IDLE_BANK_COUNT],
 }
 
+/// Failure to derive a representable coherent allocation layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Descriptor size or allocation extent exceeds its representation.
     Extent,
 }
 

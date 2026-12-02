@@ -14,7 +14,7 @@ use wireless_ath12k::{
     cookie_pool,
     dp_hw::{RINGS, Role},
     dp_poll::{self, Fault, RxRecord, TxRecord},
-    platform_lifecycle::Quiesced,
+    platform_lifecycle::{GroupDrained, Quiesced},
     release_layout::WAVE7,
     reo, reo_wire, ring_io, rx_compact, rx_msdu, rx_owner, rx_poll, rx_route, srng,
     transport::BootIdentity,
@@ -62,11 +62,11 @@ fn destination(
     }
 }
 
-fn release(worker: &mut Option<Worker>, proof: &Quiesced) -> Result {
+fn release(worker: &mut Option<Worker>, proof: &GroupDrained<'_>) -> Result {
     if worker.is_none() {
         return Ok(());
     }
-    let io = Worker::retire(worker, proof).map_err(|_| EINVAL)?;
+    let io = Worker::retire(worker, proof.quiesced()).map_err(|_| EINVAL)?;
     let (words, _) = io.into_parts();
     words.into_storage().release(proof).map_err(|_| EINVAL)
 }
@@ -213,14 +213,20 @@ impl RxRing {
         })
     }
 
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
+    pub fn drain(&mut self, proof: &Quiesced) -> Result {
         if !self.group.covers(proof) {
             return Err(EINVAL);
         }
         self.assembler.invalidate(Some(false));
-        // Copied but unclaimed entries do not own DMA buffers; the cookie
-        // pools retire those only after the group fence.
+        // Copied but unclaimed entries do not own DMA buffers.
         self.scratch.as_mut_slice().fill_with(|| None);
+        Ok(())
+    }
+
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if !self.group.covers(proof.quiesced()) {
+            return Err(EINVAL);
+        }
         release(&mut self.worker, proof)
     }
 }
@@ -349,12 +355,22 @@ impl<T> TxRing<T> {
         })
     }
 
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
-        release(&mut self.worker, proof)?;
+    pub fn drain(&mut self, proof: &Quiesced, mut retire: impl FnMut(TxResult<T>)) -> Result {
+        if !proof.contains(self.directory.boot()) {
+            return Err(EINVAL);
+        }
+        // A partial claim may have detached a packet before reporting an
+        // error. Deliver every terminal owner exactly once.
+        for result in self.retired.iter_mut().filter_map(Option::take) {
+            retire(result);
+        }
         self.records.as_mut_slice().fill_with(|| None);
         self.terminals.as_mut_slice().fill_with(|| None);
-        self.retired.as_mut_slice().fill_with(|| None);
         Ok(())
+    }
+
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        release(&mut self.worker, proof)
     }
 }
 
@@ -363,6 +379,7 @@ pub type CommandRing = reo::CommandRing<ce::Source, reo::Ticket, Slots<reo::Pend
 pub struct Command {
     boot: BootIdentity,
     ring: Option<CommandRing>,
+    retired: Option<ce::Armed>,
 }
 
 impl Command {
@@ -385,6 +402,7 @@ impl Command {
             Ok(ring) => Ok(Self {
                 boot,
                 ring: Some(ring),
+                retired: None,
             }),
             Err(_) => {
                 if let Some((source, _)) = input.take() {
@@ -400,7 +418,7 @@ impl Command {
         self.ring.as_mut().ok_or(EINVAL)
     }
 
-    pub fn release(
+    pub fn drain(
         &mut self,
         proof: &Quiesced,
         retire: impl FnMut(reo::Aborted<reo::Ticket>),
@@ -419,7 +437,15 @@ impl Command {
             }
         };
         let (words, _) = io.into_parts();
-        words.into_storage().release(proof).map_err(|_| EINVAL)
+        self.retired = Some(words.into_storage());
+        Ok(())
+    }
+
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if self.ring.is_some() {
+            return Err(EBUSY);
+        }
+        ce::release_slots(core::slice::from_mut(&mut self.retired), proof)
     }
 }
 
@@ -511,7 +537,7 @@ impl Status {
         })
     }
 
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         release(&mut self.worker, proof)
     }
 }
@@ -647,15 +673,21 @@ impl ExceptionRing {
         self.handler.grow()
     }
 
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
+    pub fn drain(&mut self, proof: &Quiesced) -> Result {
         if !self.group.covers(proof) {
             return Err(EINVAL);
         }
-        release(&mut self.worker, proof)?;
         self.handler.retire();
         self.pending = None;
         self.active = false;
         self.faulted = false;
         Ok(())
+    }
+
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if !self.group.covers(proof.quiesced()) {
+            return Err(EINVAL);
+        }
+        release(&mut self.worker, proof)
     }
 }

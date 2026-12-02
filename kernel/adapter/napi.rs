@@ -491,6 +491,10 @@ impl<S: Service> Irqs<S> {
         })
     }
 
+    pub(super) fn service(&self) -> &S {
+        &self.shared.service
+    }
+
     pub fn start(&mut self) -> Result {
         if self.started || self.shared.state.lock().closed {
             return Err(EINVAL);

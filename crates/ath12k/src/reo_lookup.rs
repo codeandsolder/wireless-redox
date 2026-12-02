@@ -16,10 +16,15 @@ use crate::{
     wmi_init,
 };
 
+/// Number of peer rows provisioned in each queue reference table.
 pub const PEERS: u16 = 2048;
+/// Traffic identifiers per peer, including the non-QoS identifier.
 pub const TIDS: u32 = 17;
+/// Byte size of one complete coherent queue lookup table.
 pub const TABLE_BYTES: u32 = PEERS as u32 * TIDS * 8;
+/// Separate link-peer and MLD-peer queue-reference namespaces.
 pub const TABLES: usize = 2;
+/// Total host-side ownership entries for both tables.
 pub const SLOTS: usize = PEERS as usize * TIDS as usize * TABLES;
 const BASE: u32 = 0x00a3_8000;
 const LINK_BASE: Register = reg(0x74);
@@ -36,20 +41,31 @@ const fn reg(offset: u32) -> Register {
     }
 }
 
+/// Validation or lifecycle failure for REO queue lookup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Table or ownership storage extent is invalid.
     Extent,
+    /// Lookup table aliases another coherent hardware region.
     Overlap,
+    /// Peer index or traffic identifier exceeds the allocated namespace.
     Peer,
+    /// Queue allocation belongs to another firmware boot.
     Boot,
+    /// Queue reference slot is already occupied by another allocation.
     Occupied,
+    /// Queue lifecycle does not permit the requested lookup transition.
     QueueState,
+    /// Lookup owner is not in the required phase.
     State,
 }
 
+/// Lookup operation failure distinguishing validation from hardware access.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Failure<E> {
+    /// Queue or table ownership validation failed.
     State(Error),
+    /// Platform register or coherent memory access failed.
     Io(E),
 }
 
@@ -71,6 +87,7 @@ impl Entry {
     }
 }
 
+/// Platform access to the REO queue-reference table memory and registers.
 pub trait Io: srng_hw::Io {
     /// Write the two little-endian words of the queue reference. The caller
     /// must keep the queue and both LUT mappings alive on uncertain failure.
@@ -79,14 +96,20 @@ pub trait Io: srng_hw::Io {
     fn write_entry(&mut self, slot: DmaRegion, words: [u32; 2]) -> Result<(), Self::Error>;
 }
 
+/// Lifecycle of the boot-specific hardware lookup table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
+    /// Coherent tables allocated but not published.
     Prepared,
+    /// Hardware lookup initialized and available for queue updates.
     Ready,
+    /// An uncertain update prevents further admission until recovery.
     Faulted,
+    /// Queue ownership retired after the complete group fence.
     Retired,
 }
 
+/// Exclusive lookup owner binding both tables to one initialized datapath.
 #[derive(Debug)]
 pub struct Owner<S> {
     init: wmi_init::Plan,
@@ -128,11 +151,13 @@ impl<S: AsRef<[Option<Entry>]> + AsMut<[Option<Entry>]>> Owner<S> {
         })
     }
 
+    /// Whether this ready lookup belongs to the supplied hardware initialization.
     #[must_use = "WMI INIT requires the same initialized radio lookup"]
     pub fn matches(&self, hardware: &dp_hw::Initialized) -> bool {
         self.phase == Phase::Ready && self.init == *hardware.init()
     }
 
+    /// Current table lifecycle phase.
     #[must_use = "observe whether queue lookup admission is still open"]
     pub const fn phase(&self) -> Phase {
         self.phase

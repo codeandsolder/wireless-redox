@@ -2,7 +2,7 @@
 # The protocol crates are real kernel objects, not Cargo-built userspace
 # archives. All use the exact target flags and core metadata from Kbuild.
 obj-m += wireless_redox_probe.o wireless_mt7925_probe.o
-wireless_redox_probe-y := probe_main.o probe_helper.o dma_helper.o irq_helper.o wireless_ieee80211.o \
+wireless_redox_probe-y := probe_main.o probe_helper.o dma_helper.o irq_helper.o remoteproc_helper.o wireless_ieee80211.o \
 	wireless_mac80211.o wireless_ath12k.o wireless_cfg80211.o
 
 wireless_mt7925_probe-y := mt7925_probe_main.o mt7925_adapter_check.o dma_helper.o irq_helper.o pci_helper.o wireless_ieee80211.o wireless_mt7925.o

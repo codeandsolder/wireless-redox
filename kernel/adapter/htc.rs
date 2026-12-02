@@ -641,6 +641,18 @@ impl<P: Protocol> Controller<P> {
         Ok(())
     }
 
+    pub fn boot(&self) -> BootIdentity {
+        self.shared.boot
+    }
+
+    pub(super) fn same_controller(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    pub(super) fn uses_peers(&self, peers: &super::peer_group::Group) -> bool {
+        self.shared.peers.same_group(peers)
+    }
+
     /// Close transport admission, then the platform closes and joins HIF
     /// and all protocol work before fencing/draining the hardware owners.
     pub fn close(&self) {

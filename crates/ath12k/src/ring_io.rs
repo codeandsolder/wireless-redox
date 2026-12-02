@@ -12,19 +12,26 @@ use crate::{
     srng::{DestinationIo, Geometry, RemoteIo, Slot, SourceIo},
 };
 
+/// Failure to access one validated descriptor slot.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
+    /// Requested byte range extends outside the descriptor.
     Extent,
+    /// Slot index or word offset does not match the ring geometry.
     Slot,
+    /// Byte count is not representable as complete descriptor words.
     Stride,
+    /// Underlying exclusive memory access failed.
     Access(E),
 }
 
 /// Exclusive descriptor memory. A failed word write must not modify that
 /// word. No publication or pointer updates are performed by this interface.
 pub trait Words {
+    /// Backend word-access failure.
     type Error;
 
+    /// Size of the complete descriptor memory region in words.
     fn words(&self) -> u32;
     /// # Errors
     /// Invalid or inaccessible descriptor word.

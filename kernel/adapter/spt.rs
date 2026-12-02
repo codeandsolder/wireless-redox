@@ -237,6 +237,11 @@ impl PreparedGroup {
             {
                 return Err(EINVAL);
             }
+        }
+        let mut ordered = KVec::with_capacity(input.len(), GFP_KERNEL)?;
+        for boot in physical.boots().iter().flatten() {
+            let item = input.iter().find(|item| item.hardware.init().boot() == *boot).ok_or(EINVAL)?;
+            ordered.push(item, GFP_KERNEL)?;
             inventory.push(
                 Member {
                     boot: item.hardware.init().boot(),
@@ -249,7 +254,7 @@ impl PreparedGroup {
         }
         let layout = GroupLayout::new(inventory.as_slice()).map_err(|_| EINVAL)?;
         let mut members = KVVec::with_capacity(input.len(), GFP_KERNEL)?;
-        for (member, item) in layout.members().zip(input) {
+        for (member, item) in layout.members().zip(ordered.iter()) {
             members.push(
                 MemberStorage::allocate(
                     &layout,
@@ -298,6 +303,7 @@ pub struct ArmedGroup {
 impl ArmedGroup {
     /// All pages/views already exist. Hold every dynamic CMEM selector
     /// exclusively for the complete publication; no SPT CPU writes occur.
+    /// Supply mappings in ascending physical WSI index order.
     pub fn program(&mut self, mappings: &mut [Mapping]) -> Result {
         if self.attempted {
             return Err(EBUSY);
@@ -323,6 +329,10 @@ impl ArmedGroup {
         self.attempted = true;
         self.programmed = Some(tables.program(&mut Publication(devices.as_mut_slice()))?);
         Ok(())
+    }
+
+    pub(super) fn inventory(&self) -> Option<&Inventory> {
+        self.storage.as_ref().map(|storage| &storage.physical)
     }
 
     pub fn programmed(&self) -> Result<&cookie_hw::Programmed> {
