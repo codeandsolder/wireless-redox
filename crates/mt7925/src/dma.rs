@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+// Copyright (C) 2023 MediaTek Inc.
+// Register definitions and initialization order: mt792x_dma.c, mt792x_regs.h,
+// mt7925/pci.c, mt7925/regs.h in the pinned mt76 reference.
+//! WFDMA initialization, quiescence and interrupt/poll ownership.
+
+use crate::{
+    mmio::{self, Address, Registers},
+    pci::{RINGS, RingMemory, WFDMA_BASE},
+};
+
+const fn reg(offset: u32) -> Address {
+    Address::Bar(WFDMA_BASE + offset)
+}
+
+const RESET: Address = reg(0x100);
+const MCU_STATUS: Address = reg(0x1f0);
+const MCU_ENABLE: Address = reg(0x1f4);
+const HOST_STATUS: Address = reg(0x200);
+const HOST_ENABLE: Address = reg(0x204);
+const GLOBAL: Address = reg(0x208);
+const RESET_TX: Address = reg(0x20c);
+const RESET_RX: Address = reg(0x280);
+const RX_PRIORITY: Address = reg(0x298);
+const EXT0: Address = reg(0x2b0);
+const EXT1: Address = reg(0x2b4);
+const DELAY: Address = reg(0x2f0);
+const SCHEDULER: Address = Address::Physical(0x7c02_6004);
+const REINIT: Address = Address::Physical(0x5400_0120);
+const PCIE_MASK: Address = Address::Bar(0x1_0188);
+
+const DMA_ENABLE: u32 = (1 << 0) | (1 << 2);
+const DMA_BUSY: u32 = (1 << 1) | (1 << 3);
+const CONFIG: u32 = (3 << 4)
+    | (1 << 6)
+    | (1 << 11)
+    | (1 << 12)
+    | (1 << 13)
+    | (1 << 15)
+    | (1 << 21)
+    | (1 << 28)
+    | (1 << 30);
+const STOP_MASK: u32 = DMA_ENABLE | (1 << 15) | (1 << 21) | (1 << 27) | (1 << 28);
+const RESET_MASK: u32 = (1 << 4) | (1 << 5);
+const WAKE_RX: u32 = 1;
+const IRQ_MCU: u32 = 1 << 29;
+const IRQ_TX: u32 = (0x7fff << 4) | (7 << 25);
+const IRQ_RX_MCU: u32 = 1;
+const IRQ_RX_DATA: u32 = 1 << 2;
+const IRQ_ALL: u32 = IRQ_TX | IRQ_RX_MCU | IRQ_RX_DATA | IRQ_MCU;
+
+/// Firmware and device-specific prefetch windows, including unused rings.
+const PREFETCH: [(u32, u32); 10] = [
+    (0x680, 0x0000_0004),
+    (0x684, 0x0040_0004),
+    (0x688, 0x0080_0004),
+    (0x68c, 0x00c0_0004),
+    (0x600, 0x0100_0010),
+    (0x604, 0x0200_0010),
+    (0x608, 0x0300_0010),
+    (0x60c, 0x0400_0010),
+    (0x63c, 0x0500_0004),
+    (0x640, 0x0540_0004),
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    Unknown,
+    Stopping,
+    Idle,
+    Configured,
+    Running,
+    Faulted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Poll {
+    Tx,
+    RxMcu,
+    RxData,
+}
+
+impl Poll {
+    const ALL: [Self; 3] = [Self::Tx, Self::RxMcu, Self::RxData];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Tx => 0,
+            Self::RxMcu => 1,
+            Self::RxData => 2,
+        }
+    }
+
+    const fn mask(self) -> u32 {
+        match self {
+            Self::Tx => IRQ_TX,
+            Self::RxMcu => IRQ_RX_MCU,
+            Self::RxData => IRQ_RX_DATA,
+        }
+    }
+}
+
+/// A host poll reservation. Tickets never repeat across controller restarts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    pub poll: Poll,
+    serial: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Interrupt {
+    pub acknowledged: u32,
+    pub firmware_status: u32,
+    pub schedule: [Option<Ticket>; 3],
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Error<E> {
+    State(State),
+    Register(mmio::Error<E>),
+    Unavailable,
+    UnexpectedDmaActive,
+    RingProfile,
+    RingOverlap,
+    RingIndex,
+    RxUnposted,
+    WrongTicket,
+    TicketExhausted,
+}
+
+/// Exclusive logical owner of WFDMA and its interrupt mask.
+///
+/// The adapter serializes all operations with the same register owner, stops
+/// new submissions before stopping DMA, and synchronizes IRQ/NAPI before
+/// releasing old mappings. Idle only means the WFDMA busy bits cleared; it
+/// does not fence firmware tokens or other engines.
+#[derive(Debug)]
+pub struct Controller {
+    state: State,
+    serial: u64,
+    pending: [Option<Ticket>; 3],
+    wake_again: bool,
+    rings: Option<[RingMemory; 5]>,
+}
+
+impl Controller {
+    #[must_use = "retain one controller for the device lifetime"]
+    pub const fn new() -> Self {
+        Self {
+            state: State::Unknown,
+            serial: 0,
+            pending: [None; 3],
+            wake_again: false,
+            rings: None,
+        }
+    }
+
+    #[must_use = "inspect the DMA lifecycle before handing over memory"]
+    pub const fn state(&self) -> State {
+        self.state
+    }
+
+    fn require<E>(&self, state: State) -> Result<(), Error<E>> {
+        if self.state != state {
+            return Err(Error::State(self.state));
+        }
+        Ok(())
+    }
+
+    fn execute<B: mmio::Io, T>(
+        &mut self,
+        registers: &mut Registers<B>,
+        operation: impl FnOnce(&mut Self, &mut Registers<B>) -> Result<T, Error<B::Error>>,
+    ) -> Result<T, Error<B::Error>> {
+        let result = operation(self, registers);
+        if matches!(
+            result,
+            Err(Error::Register(_)
+                | Error::Unavailable
+                | Error::UnexpectedDmaActive
+                | Error::TicketExhausted)
+        ) {
+            self.state = State::Faulted;
+            // Keep the original error. A failed mask is also ambiguous.
+            let _ = registers.write(HOST_ENABLE, 0);
+            let _ = registers.write(PCIE_MASK, 0);
+        }
+        result
+    }
+
+    /// Mask interrupts and request DMA stop. May also recover from a fault.
+    ///
+    /// # Errors
+    /// Device register access failed.
+    pub fn begin_stop<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+    ) -> Result<(), Error<B::Error>> {
+        self.execute(registers, |owner, regs| {
+            owner.pending = [None; 3];
+            owner.rings = None;
+            owner.wake_again = false;
+            regs.write(HOST_ENABLE, 0).map_err(Error::Register)?;
+            regs.write(PCIE_MASK, 0).map_err(Error::Register)?;
+            update(regs, MCU_ENABLE, WAKE_RX, 0)?;
+            update(regs, GLOBAL, STOP_MASK, 0)?;
+            owner.state = State::Stopping;
+            Ok(())
+        })
+    }
+
+    /// Sample quiescence once. The adapter supplies the polling deadline and
+    /// interval (reference: 100 ms maximum, 1 ms interval).
+    ///
+    /// # Errors
+    /// Not stopping or register access failed.
+    pub fn poll_stopped<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+    ) -> Result<bool, Error<B::Error>> {
+        self.require(State::Stopping)?;
+        self.execute(registers, |owner, regs| {
+            if read(regs, GLOBAL)? & (DMA_BUSY | DMA_ENABLE) != 0 {
+                return Ok(false);
+            }
+            update(regs, EXT0, 1 << 6, 0)?;
+            update(regs, SCHEDULER, 1 << 28, 1 << 28)?;
+            owner.state = State::Idle;
+            Ok(true)
+        })
+    }
+
+    /// Configure all five rings while DMA is stopped.
+    ///
+    /// The caller must first synchronize IRQ/NAPI, fence old DMA/firmware and
+    /// initialize the coherent descriptors. Post RX owners after this call;
+    /// no producer index is reset after posting.
+    ///
+    /// # Errors
+    /// Wrong state, incorrect ring profile, overlapping allocations or I/O.
+    pub fn configure<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        rings: [RingMemory; 5],
+        force_reset: bool,
+    ) -> Result<(), Error<B::Error>> {
+        self.require(State::Idle)?;
+        let rings = validate_rings(rings)?;
+        self.execute(registers, |owner, regs| {
+            require_idle(regs)?;
+            if force_reset {
+                update(regs, RESET, RESET_MASK, 0)?;
+                update(regs, RESET, RESET_MASK, RESET_MASK)?;
+            }
+            require_idle(regs)?;
+            for (offset, value) in PREFETCH {
+                regs.write(reg(offset), value).map_err(Error::Register)?;
+            }
+            regs.write(RESET_TX, u32::MAX).map_err(Error::Register)?;
+            regs.write(RESET_RX, u32::MAX).map_err(Error::Register)?;
+            regs.write(DELAY, 0).map_err(Error::Register)?;
+            for ring in rings {
+                let spec = ring.kind().spec();
+                let r = spec.registers;
+                let count = u32::try_from(spec.count).map_err(|_| Error::RingIndex)?;
+                for (offset, value) in [
+                    (r.cpu_index, 0),
+                    (r.dma_index, 0),
+                    (r.count, count),
+                    (r.descriptor_base, ring.base()),
+                ] {
+                    regs.write(Address::Bar(offset), value)
+                        .map_err(Error::Register)?;
+                }
+            }
+            update(regs, GLOBAL, CONFIG | DMA_ENABLE | (1 << 27), CONFIG)?;
+            owner.rings = Some(rings);
+            owner.state = State::Configured;
+            Ok(())
+        })
+    }
+
+    /// Enable DMA after the adapter posted RX buffers and installed pollers.
+    ///
+    /// The adapter owns coherent descriptor publication barriers and must
+    /// prevent submissions until this operation succeeds.
+    ///
+    /// # Errors
+    /// Wrong state, invalid ring cursors, absent RX buffers, or failed I/O.
+    pub fn start<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+    ) -> Result<(), Error<B::Error>> {
+        self.require(State::Configured)?;
+        self.execute(registers, |owner, regs| {
+            require_idle(regs)?;
+            let rings = owner.rings.ok_or(Error::RingProfile)?;
+            for ring in rings {
+                let kind = ring.kind();
+                let r = kind.spec().registers;
+                if read(regs, Address::Bar(r.descriptor_base))? != ring.base()
+                    || usize::try_from(read(regs, Address::Bar(r.count))?).ok()
+                        != Some(kind.spec().count)
+                {
+                    return Err(Error::RingIndex);
+                }
+                let cpu = read(regs, Address::Bar(r.cpu_index))?;
+                let dma = read(regs, Address::Bar(r.dma_index))?;
+                if dma != 0
+                    || (kind.is_tx() && cpu != 0)
+                    || usize::try_from(cpu).map_or(true, |index| index > kind.capacity())
+                {
+                    return Err(Error::RingIndex);
+                }
+                if !kind.is_tx() && cpu == 0 {
+                    return Err(Error::RxUnposted);
+                }
+            }
+            // Clear stale enabled-source status before DMA can generate new work.
+            regs.write(HOST_STATUS, IRQ_ALL).map_err(Error::Register)?;
+            let sw = read(regs, MCU_STATUS)?;
+            regs.write(MCU_STATUS, sw).map_err(Error::Register)?;
+            update(regs, GLOBAL, DMA_ENABLE, DMA_ENABLE)?;
+            update(regs, EXT1, 1 << 28, 1 << 28)?;
+            update(regs, RX_PRIORITY, 0x0f00, 0x0f00)?;
+            update(regs, REINIT, 1 << 1, 1 << 1)?;
+            update(regs, MCU_ENABLE, WAKE_RX, WAKE_RX)?;
+            regs.write(HOST_ENABLE, IRQ_ALL).map_err(Error::Register)?;
+            regs.write(PCIE_MASK, 0xff).map_err(Error::Register)?;
+            owner.state = State::Running;
+            Ok(())
+        })
+    }
+
+    fn enabled(&self) -> u32 {
+        Poll::ALL.into_iter().fold(IRQ_ALL, |mask, poll| {
+            if self.pending[poll.index()].is_some() {
+                mask & !poll.mask()
+            } else {
+                mask
+            }
+        })
+    }
+
+    fn reserve<E>(&mut self, poll: Poll) -> Result<Ticket, Error<E>> {
+        self.serial = self.serial.checked_add(1).ok_or(Error::TicketExhausted)?;
+        let ticket = Ticket {
+            poll,
+            serial: self.serial,
+        };
+        self.pending[poll.index()] = Some(ticket);
+        Ok(ticket)
+    }
+
+    /// Snapshot and acknowledge enabled interrupt sources; mask a whole poll
+    /// group until its matching ticket completes.
+    ///
+    /// # Errors
+    /// Not running, failed I/O or exhausted host ticket space.
+    pub fn interrupt<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+    ) -> Result<Interrupt, Error<B::Error>> {
+        self.require(State::Running)?;
+        self.execute(registers, |owner, regs| {
+            regs.write(HOST_ENABLE, 0).map_err(Error::Register)?;
+            let acknowledged = read(regs, HOST_STATUS)? & owner.enabled();
+            regs.write(HOST_STATUS, acknowledged)
+                .map_err(Error::Register)?;
+            let firmware_status = if acknowledged & IRQ_MCU != 0 {
+                let status = read(regs, MCU_STATUS)?;
+                regs.write(MCU_STATUS, status).map_err(Error::Register)?;
+                status
+            } else {
+                0
+            };
+            let mut work = acknowledged;
+            if firmware_status & WAKE_RX != 0 {
+                if owner.pending[Poll::RxData.index()].is_some() {
+                    owner.wake_again = true;
+                }
+                work |= IRQ_RX_DATA;
+            }
+            let mut schedule = [None; 3];
+            for poll in Poll::ALL {
+                if work & poll.mask() != 0 && owner.pending[poll.index()].is_none() {
+                    schedule[poll.index()] = Some(owner.reserve(poll)?);
+                }
+            }
+            regs.write(HOST_ENABLE, owner.enabled())
+                .map_err(Error::Register)?;
+            Ok(Interrupt {
+                acknowledged,
+                firmware_status,
+                schedule,
+            })
+        })
+    }
+
+    /// Retire the ticket only after the OS successfully completed its poll.
+    /// A concurrent MCU wake returns a fresh RX ticket rather than losing it.
+    ///
+    /// # Errors
+    /// Not running, stale ticket, failed I/O or exhausted ticket space.
+    pub fn complete<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+        ticket: Ticket,
+    ) -> Result<Option<Ticket>, Error<B::Error>> {
+        self.require(State::Running)?;
+        if self.pending[ticket.poll.index()] != Some(ticket) {
+            return Err(Error::WrongTicket);
+        }
+        self.execute(registers, |owner, regs| {
+            if ticket.poll == Poll::RxData && owner.wake_again {
+                owner.wake_again = false;
+                return owner.reserve(ticket.poll).map(Some);
+            }
+            owner.pending[ticket.poll.index()] = None;
+            regs.write(HOST_ENABLE, owner.enabled())
+                .map_err(Error::Register)?;
+            Ok(None)
+        })
+    }
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn read<B: mmio::Io>(regs: &mut Registers<B>, address: Address) -> Result<u32, Error<B::Error>> {
+    let value = regs.read(address).map_err(Error::Register)?;
+    if value == u32::MAX {
+        return Err(Error::Unavailable);
+    }
+    Ok(value)
+}
+
+fn update<B: mmio::Io>(
+    regs: &mut Registers<B>,
+    address: Address,
+    mask: u32,
+    value: u32,
+) -> Result<(), Error<B::Error>> {
+    let old = read(regs, address)?;
+    regs.write(address, (old & !mask) | value)
+        .map_err(Error::Register)
+}
+
+fn validate_rings<E>(mut rings: [RingMemory; 5]) -> Result<[RingMemory; 5], Error<E>> {
+    rings.sort_unstable_by_key(|ring| RINGS.iter().position(|kind| *kind == ring.kind()));
+    for (index, ring) in rings.iter().enumerate() {
+        if ring.kind() != RINGS[index] {
+            return Err(Error::RingProfile);
+        }
+        let start = u64::from(ring.base());
+        let end =
+            start + u64::try_from(ring.kind().spec().count * 16).map_err(|_| Error::RingIndex)?;
+        for other in &rings[..index] {
+            let other_start = u64::from(other.base());
+            let other_end = other_start
+                + u64::try_from(other.kind().spec().count * 16).map_err(|_| Error::RingIndex)?;
+            if start < other_end && other_start < end {
+                return Err(Error::RingOverlap);
+            }
+        }
+    }
+    Ok(rings)
+}
+
+fn require_idle<B: mmio::Io>(regs: &mut Registers<B>) -> Result<(), Error<B::Error>> {
+    if read(regs, GLOBAL)? & (DMA_BUSY | DMA_ENABLE) != 0 {
+        return Err(Error::UnexpectedDmaActive);
+    }
+    Ok(())
+}
