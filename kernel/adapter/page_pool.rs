@@ -10,7 +10,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use kernel::{
-    bindings::{device, page, page_pool, sk_buff},
+    bindings::{page_pool, sk_buff},
     prelude::*,
     sync::Arc,
 };
@@ -21,19 +21,19 @@ use wireless_ath12k::{
 };
 
 unsafe extern "C" {
-    fn wireless_redox_rx_pool_create(dev: *mut device, count: u32) -> *mut page_pool;
+    fn wireless_redox_rx_pool_create(dev: *mut c_void, count: u32) -> *mut page_pool;
     fn wireless_redox_rx_pool_destroy(pool: *mut page_pool);
     fn wireless_redox_rx_page_alloc(
         pool: *mut page_pool,
-        out: *mut *mut page,
+        out: *mut *mut c_void,
         data: *mut *mut u8,
         address: *mut u64,
     ) -> c_int;
-    fn wireless_redox_rx_page_sync(pool: *mut page_pool, page: *mut page);
-    fn wireless_redox_rx_page_put(pool: *mut page_pool, page: *mut page);
+    fn wireless_redox_rx_page_sync(pool: *mut page_pool, page: *mut c_void);
+    fn wireless_redox_rx_page_put(pool: *mut page_pool, page: *mut c_void);
     fn wireless_redox_rx_skb_fragment(
         skb: *mut sk_buff,
-        page: *mut page,
+        page: *mut c_void,
         offset: u32,
         bytes: u32,
     ) -> c_int;
@@ -55,18 +55,18 @@ unsafe impl Send for Inner {}
 unsafe impl Sync for Inner {}
 
 /// A prepared pool has not exposed any DMA owner. Destruction may sleep.
-pub struct Prepared {
+pub(crate) struct Prepared {
     inner: Option<Arc<Inner>>,
 }
 
 impl Prepared {
-    pub fn new(device: DeviceRef, boot: BootIdentity, count: u32) -> Result<Self> {
+    pub(crate) fn new(device: DeviceRef, boot: BootIdentity, count: u32) -> Result<Self> {
         if count == 0 {
             return Err(EINVAL);
         }
         // SAFETY: DeviceRef retains the bound DMA device, and creation runs
         // in process context. The helper returns a pool or ERR_PTR.
-        let raw = unsafe { wireless_redox_rx_pool_create(device.raw(), count) };
+        let raw = unsafe { wireless_redox_rx_pool_create(device.raw().cast(), count) };
         let pool = NonNull::new(kernel::error::from_err_ptr(raw)?).ok_or(ENOMEM)?;
         let inner = match Arc::new(
             Inner {
@@ -87,7 +87,7 @@ impl Prepared {
         Ok(Self { inner: Some(inner) })
     }
 
-    pub fn arm(mut self) -> Pool {
+    pub(crate) fn arm(mut self) -> Pool {
         Pool {
             inner: self.inner.take().map(ManuallyDrop::new),
         }
@@ -103,13 +103,13 @@ impl Drop for Prepared {
     }
 }
 
-pub struct Pool {
+pub(crate) struct Pool {
     inner: Option<ManuallyDrop<Arc<Inner>>>,
 }
 
 impl Pool {
     /// Allocation and refill are serialized by the originating worker.
-    pub fn allocate(&mut self) -> Result<Page> {
+    pub(crate) fn allocate(&mut self) -> Result<Page> {
         let inner = self.inner.as_ref().ok_or(EINVAL)?;
         let mut raw = ptr::null_mut();
         let mut data = ptr::null_mut();
@@ -143,7 +143,7 @@ impl Pool {
     /// unmaps outstanding pages in page_pool_scrub. The kernel retains the
     /// pool until skb-owned references return; our bound-device reference
     /// remains live through the synchronous DMA teardown.
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         let Some(inner) = self.inner.as_ref() else {
             return Ok(());
         };
@@ -161,9 +161,9 @@ impl Pool {
     }
 }
 
-pub struct Page {
+pub(crate) struct Page {
     inner: Arc<Inner>,
-    raw: NonNull<page>,
+    raw: NonNull<c_void>,
     data: NonNull<u8>,
     window: Window,
     cpu: bool,
@@ -174,7 +174,7 @@ pub struct Page {
 unsafe impl Send for Page {}
 
 impl Page {
-    pub const fn window(&self) -> Window {
+    pub(crate) const fn window(&self) -> Window {
         self.window
     }
 
@@ -211,7 +211,7 @@ impl Page {
         })
     }
 
-    pub fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         if !self.cpu {
             return &[];
         }

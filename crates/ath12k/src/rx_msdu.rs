@@ -548,11 +548,11 @@ impl<T, S: Storage<T>> Chain<T, S> {
     /// # Errors
     /// Requires an unconsumed packet, enough slice slots and complete
     /// synchronized data for every validated span.
-    pub fn borrow<'b>(
-        &'b self,
+    pub fn borrow<'data: 'scratch, 'scratch>(
+        &'data self,
         bytes: impl for<'c> Fn(&'c T) -> &'c [u8],
-        slices: &'b mut [&'b [u8]],
-    ) -> Result<wireless_ieee80211::scatter::Span<'b>, Error> {
+        slices: &'scratch mut [&'data [u8]],
+    ) -> Result<wireless_ieee80211::scatter::Span<'scratch>, Error> {
         if self.index != 0 {
             return Err(Error::NotReady);
         }

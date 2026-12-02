@@ -7,21 +7,33 @@
 
 use crate::ce_hw::Chip;
 
+/// Number of logical interrupt groups in the Wave 7 mask profile.
 pub const GROUPS: u8 = 12;
+/// TX completion limit for a zero-RX-budget NAPI pass.
 pub const DEFAULT_TX_LIMIT: u32 = 64;
 
+/// One bounded physical datapath service operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Work {
+    /// Retire TX completions for the logical transmit ring.
     Tx(u8),
+    /// Retire correlated REO command status records.
     ReoStatus,
+    /// Service REO exceptions, including coherent link chains.
     Exception,
+    /// Service WBM receive release records.
     RxRelease,
+    /// Consume receive completions for the logical REO destination.
     ReoDestination(u8),
+    /// Service a physical RX monitor group.
     RxMonitor(u8),
+    /// Service a physical TX monitor group.
     TxMonitor(u8),
+    /// Settle receive refill debt for the original device.
     Refill,
 }
 
+/// Validated logical service group for one physical chip.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Group {
     chip: Chip,
@@ -38,11 +50,13 @@ impl Group {
         Ok(Self { chip, index })
     }
 
+    /// Index in the chip-specific group mask.
     #[must_use = "bind the callback to its original logical interrupt group"]
     pub const fn index(self) -> u8 {
         self.index
     }
 
+    /// Chip controlling the group's physical service layout.
     #[must_use = "use the physical chip's own datapath service layout"]
     pub const fn chip(self) -> Chip {
         self.chip
@@ -87,9 +101,12 @@ impl Group {
     }
 }
 
+/// Service group or reported progress validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Logical interrupt group index is out of range.
     InvalidGroup,
+    /// Worker reported progress outside its assigned budget.
     InvalidProgress,
 }
 
@@ -97,26 +114,36 @@ pub enum Error {
 /// exception or allocation must not monopolize softirq through repolling.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Pending {
+    /// No known service work remains.
     #[default]
     Idle,
+    /// Another bounded immediate poll is required.
     Immediate,
+    /// Process-context work must finish before the next poll.
     Deferred,
 }
 
 /// Actual work, independently from the NAPI return value.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Progress {
+    /// Number of actual packets or records processed by the worker.
     pub packets: u32,
+    /// Scheduling debt remaining after this service operation.
     pub pending: Pending,
 }
 
+/// Failed service retaining its completed prefix.
 #[derive(Debug, Eq, PartialEq)]
 pub struct WorkError<E> {
+    /// Actual progress completed before the fault.
     pub packets: u32,
+    /// Original worker failure.
     pub reason: E,
 }
 
+/// Platform service interface for a bounded logical group pass.
 pub trait Io {
+    /// Original worker failure type.
     type Error;
 
     /// # Errors
@@ -124,20 +151,33 @@ pub trait Io {
     fn service(&mut self, work: Work, limit: u32) -> Result<Progress, WorkError<Self::Error>>;
 }
 
+/// Failure recorded during a bounded group service pass.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Failure<E> {
+    /// Native group or budget policy violation.
     Policy(Error),
-    Worker { work: Work, reason: E },
+    /// Platform worker failed after its completed prefix.
+    Worker {
+        /// Logical operation that failed.
+        work: Work,
+        /// Original worker failure.
+        reason: E,
+    },
 }
 
+/// Complete accounting and scheduling report of one group service pass.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Report<E> {
+    /// RX packet budget actually consumed by the pass.
     pub packets: u32,
+    /// Strongest scheduling requirement of the serviced workers.
     pub pending: Pending,
+    /// First policy or worker fault, if any.
     pub fault: Option<Failure<E>>,
 }
 
 impl<E> Report<E> {
+    /// Translate actual service progress and failure into the native IRQ decision.
     #[must_use = "translate the actual pass into a native scheduling decision"]
     pub const fn disposition(&self) -> crate::dp_irq::Disposition {
         use crate::dp_irq::Disposition;

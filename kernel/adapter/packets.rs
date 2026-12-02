@@ -17,7 +17,7 @@ use wireless_ath12k::{
     transport::BootIdentity,
 };
 
-pub struct Slots<T>(KVVec<Slot<T>>);
+pub(crate) struct Slots<T>(KVVec<Slot<T>>);
 
 impl<T> Slots<T> {
     fn new(count: usize) -> Result<Self> {
@@ -41,27 +41,27 @@ impl<T> AsMut<[Slot<T>]> for Slots<T> {
     }
 }
 
-pub enum RxPacket {
+pub(crate) enum RxPacket {
     Page(page_pool::Page),
     Reassembled(KBox<streaming::Reassembled<rx_fragment::ReplaySlot>>),
 }
 
 impl RxPacket {
-    pub fn reassembly(bytes: NonZeroU16) -> Result<Self> {
+    pub(crate) fn reassembly(bytes: NonZeroU16) -> Result<Self> {
         Ok(Self::Reassembled(KBox::new(
             streaming::Reassembled::new(bytes)?,
             GFP_ATOMIC,
         )?))
     }
 
-    pub fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             Self::Page(page) => page.bytes(),
             Self::Reassembled(packet) => packet.bytes(),
         }
     }
 
-    pub fn bytes_mut(&mut self) -> &mut [u8] {
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         match self {
             Self::Page(_) => &mut [],
             Self::Reassembled(packet) => packet.bytes_mut(),
@@ -97,7 +97,7 @@ const BATCH: usize = 32;
 /// terminal claims may run on any NAPI worker. Never hold this lock while
 /// allocating pages, synchronizing CPU data, or delivering packets.
 #[derive(Clone)]
-pub struct RxClaims {
+pub(crate) struct RxClaims {
     directory: spt::OwnedDirectory,
     slots: Arc<Lock<Option<RxSlots>, IrqSave>>,
 }
@@ -115,11 +115,11 @@ impl RxClaims {
         Ok(Self { directory, slots })
     }
 
-    pub const fn boot(&self) -> BootIdentity {
+    pub(crate) const fn boot(&self) -> BootIdentity {
         self.directory.boot()
     }
 
-    pub fn matches(&self, directory: &spt::OwnedDirectory) -> bool {
+    pub(crate) fn matches(&self, directory: &spt::OwnedDirectory) -> bool {
         self.boot() == directory.boot() && self.directory.pages() == directory.pages()
     }
 
@@ -128,7 +128,7 @@ impl RxClaims {
         Ok(action(slots.as_mut().ok_or(EINVAL)?))
     }
 
-    pub fn claim(
+    pub(crate) fn claim(
         &self,
         completion: rx_route::Resolved,
     ) -> core::result::Result<rx_owner::Reaped<RxPacket>, rx_owner::ClaimError> {
@@ -160,12 +160,12 @@ impl RxClaims {
     }
 }
 
-pub struct RefillProgress {
+pub(crate) struct RefillProgress {
     pub posted: u32,
     pub blocked: Option<Error>,
 }
 
-pub struct Rx {
+pub(crate) struct Rx {
     boot: BootIdentity,
     device: streaming::DeviceRef,
     claims: RxClaims,
@@ -181,7 +181,7 @@ impl Rx {
     /// # Safety
     /// The caller must pass the original bound DMA device of this boot and
     /// retain its DMA configuration until group retirement.
-    pub unsafe fn new(
+    pub(crate) unsafe fn new(
         device: &Device<Bound>,
         bindings: &mut ce::LmacBindings,
         allocation: &mut Option<ce::Armed>,
@@ -221,17 +221,17 @@ impl Rx {
         })
     }
 
-    pub const fn boot(&self) -> BootIdentity {
+    pub(crate) const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
-    pub fn capacity(&self) -> Result<u32> {
+    pub(crate) fn capacity(&self) -> Result<u32> {
         Ok(self.refill.as_ref().ok_or(EINVAL)?.geometry().capacity())
     }
 
     /// Report every successful publication even when a later allocation,
     /// pointer refresh or descriptor write fails in the same service pass.
-    pub fn refill(&mut self, limit: u32) -> Result<RefillProgress> {
+    pub(crate) fn refill(&mut self, limit: u32) -> Result<RefillProgress> {
         if self.retired {
             return Err(EINVAL);
         }
@@ -295,18 +295,18 @@ impl Rx {
         Ok(progress)
     }
 
-    pub fn claims(&self) -> &RxClaims {
+    pub(crate) fn claims(&self) -> &RxClaims {
         &self.claims
     }
 
-    pub fn sync(
+    pub(crate) fn sync(
         reaped: rx_owner::Reaped<RxPacket>,
     ) -> core::result::Result<rx_owner::CpuBuffer<RxPacket>, rx_owner::SyncError<RxPacket, Error>>
     {
         reaped.sync(RxPacket::synchronize)
     }
 
-    pub fn map_reassembly(
+    pub(crate) fn map_reassembly(
         &self,
         prepared: &mut Option<rx_fragment::Prepared<RxPacket>>,
         mode: rx_reinject::QueueMode,
@@ -339,7 +339,7 @@ impl Rx {
 
     /// Return every published buffer to its original owner. Keep the
     /// page pool and coherent ring until shared packet consumers drain.
-    pub fn drain(&mut self, proof: &Quiesced) -> Result {
+    pub(crate) fn drain(&mut self, proof: &Quiesced) -> Result {
         if !proof.contains(self.boot) {
             return Err(EINVAL);
         }
@@ -349,7 +349,7 @@ impl Rx {
 
     /// The group barrier has drained any remaining CPU-owned packet chains.
     /// Keep a busy page pool intact for retry.
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if !proof.quiesced().contains(self.boot) || !self.retired {
             return Err(EINVAL);
         }
@@ -362,18 +362,18 @@ impl Rx {
     }
 }
 
-pub type TxPool<T> = cookie_pool::Pool<T, Slots<T>>;
+pub(crate) type TxPool<T> = cookie_pool::Pool<T, Slots<T>>;
 
 /// Four native TCL pools from the exact per-radio SPT allocation.
 /// The worker supplies its concrete TX packet/mapping type.
-pub struct Tx<T> {
+pub(crate) struct Tx<T> {
     directory: spt::OwnedDirectory,
     layout: cookie_pool::Layout,
     pools: [TxPool<T>; 4],
 }
 
 impl<T> Tx<T> {
-    pub fn new(spt: &spt::ArmedGroup, initialized: &dp_hw::Initialized) -> Result<Self> {
+    pub(crate) fn new(spt: &spt::ArmedGroup, initialized: &dp_hw::Initialized) -> Result<Self> {
         let layout = spt
             .programmed()?
             .member(initialized.cmem(), initialized.init().profile())
@@ -395,11 +395,11 @@ impl<T> Tx<T> {
         })
     }
 
-    pub fn pool(&mut self, index: u16) -> Result<&mut TxPool<T>> {
+    pub(crate) fn pool(&mut self, index: u16) -> Result<&mut TxPool<T>> {
         self.pools.get_mut(usize::from(index)).ok_or(EINVAL)
     }
 
-    pub fn claim(
+    pub(crate) fn claim(
         &mut self,
         terminal: wireless_ath12k::wbm::Terminal,
         eligible: impl FnOnce(&T) -> bool,
@@ -408,17 +408,17 @@ impl<T> Tx<T> {
         self.pools[usize::from(pool)].claim(terminal, eligible)
     }
 
-    pub const fn boot(&self) -> BootIdentity {
+    pub(crate) const fn boot(&self) -> BootIdentity {
         self.directory.boot()
     }
 
-    pub fn matches(&self, directory: &spt::OwnedDirectory) -> bool {
+    pub(crate) fn matches(&self, directory: &spt::OwnedDirectory) -> bool {
         self.boot() == directory.boot() && self.directory.pages() == directory.pages()
     }
 
     /// Resolve consecutive runs before taking any packet owner. The
     /// caller retires the resulting owners outside pool access.
-    pub fn claim_batch(
+    pub(crate) fn claim_batch(
         &mut self,
         releases: &mut [Option<wireless_ath12k::wbm::Terminal>],
         output: &mut [Option<
@@ -452,7 +452,7 @@ impl<T> Tx<T> {
         Ok(retired)
     }
 
-    pub fn drain(&mut self, proof: &Quiesced, mut retire: impl FnMut(T)) -> Result {
+    pub(crate) fn drain(&mut self, proof: &Quiesced, mut retire: impl FnMut(T)) -> Result {
         if !proof.contains(self.boot()) {
             return Err(EINVAL);
         }

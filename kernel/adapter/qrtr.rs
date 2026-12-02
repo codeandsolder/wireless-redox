@@ -39,7 +39,7 @@ unsafe extern "C" {
 /// Callback runs under the socket callback read lock, potentially in
 /// atomic context. Queue the original owner's work only; never take a
 /// sleeping lock, reenter the socket, or synchronously recover.
-pub trait Wake: Send + Sync + 'static {
+pub(crate) trait Wake: Send + Sync + 'static {
     fn wake(&self);
 }
 
@@ -67,9 +67,9 @@ fn status(result: c_int) -> Result {
 /// A receive buffer must be large enough for a full QRTR datagram. The
 /// platform may retain the received bytes to defer an indication until the
 /// current command completes; this owner never overwrites that storage.
-pub const RECEIVE_BYTES: usize = 65_535;
+pub(crate) const RECEIVE_BYTES: usize = 65_535;
 
-pub enum ReceiveError {
+pub(crate) enum ReceiveError {
     Inactive,
     Buffer,
     Connection {
@@ -78,12 +78,12 @@ pub enum ReceiveError {
     },
 }
 
-pub enum ConnectionError {
+pub(crate) enum ConnectionError {
     Socket(Error),
     Discovery(qrtr::Error),
 }
 
-pub enum SendError {
+pub(crate) enum SendError {
     Inactive,
     Header,
     Boot(firmware_boot::Error),
@@ -96,14 +96,14 @@ pub enum SendError {
 
 /// One lookup, one original socket, one selected service. All operations
 /// except the wake callback run in serialized process context.
-pub struct Socket<W: Wake> {
+pub(crate) struct Socket<W: Wake> {
     handle: Option<Handle>,
     discovery: Discovery,
     wake: Arc<W>,
 }
 
 impl<W: Wake> Socket<W> {
-    pub fn new(
+    pub(crate) fn new(
         boot: BootIdentity,
         incarnation: NonZeroU64,
         instance: Instance,
@@ -131,7 +131,7 @@ impl<W: Wake> Socket<W> {
     /// Register the wake callback only after the platform owns this socket
     /// and has installed its serialized process worker. Then publish the
     /// only lookup. A failed send invalidates the socket, never retries it.
-    pub fn start(&mut self) -> Result {
+    pub(crate) fn start(&mut self) -> Result {
         let lookup = self.discovery.lookup().map_err(|_| EINVAL)?;
         let cookie = core::ptr::from_ref(&*self.wake).cast_mut().cast();
         // SAFETY: stable Arc pointee, retained until detach joins callbacks.
@@ -164,14 +164,14 @@ impl<W: Wake> Socket<W> {
         })
     }
 
-    pub const fn phase(&self) -> Phase {
+    pub(crate) const fn phase(&self) -> Phase {
         self.discovery.phase()
     }
 
     /// Publish the exact prepared native ticket immediately before the
     /// actual datagram submission. Failed sends fault the boot; a caller
     /// must never retry or refund the transaction.
-    pub fn publish(
+    pub(crate) fn publish(
         &mut self,
         boot: &mut Boot<'_>,
         ticket: Ticket,
@@ -214,7 +214,7 @@ impl<W: Wake> Socket<W> {
     /// Nonblocking receive of a complete datagram. The original socket
     /// is permanently closed on any network, truncation or framing error,
     /// with the selected identity returned for boot/group invalidation.
-    pub fn receive<'a>(
+    pub(crate) fn receive<'a>(
         &mut self,
         buffer: &'a mut [u8],
     ) -> core::result::Result<Option<Event<'a>>, ReceiveError> {
@@ -269,7 +269,7 @@ impl<W: Wake> Socket<W> {
     /// Permanently close callback admission, join callback invocations
     /// and destroy the original socket (including its lookup). The external
     /// process worker separately joins before device DMA is fenced.
-    pub fn close(&mut self) -> Option<Identity> {
+    pub(crate) fn close(&mut self) -> Option<Identity> {
         // Handle destruction detaches and joins every original callback,
         // before wake can be released or a replacement socket is created.
         drop(self.handle.take());

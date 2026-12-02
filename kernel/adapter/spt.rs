@@ -13,7 +13,6 @@ use super::{
 };
 use core::{mem::ManuallyDrop, ptr::NonNull};
 use kernel::{
-    bindings::{device, page},
     device::{Bound, Device},
     prelude::*,
     sync::Arc,
@@ -28,21 +27,25 @@ use wireless_ath12k::{
 };
 
 unsafe extern "C" {
-    fn wireless_redox_spt_alloc() -> *mut page;
-    fn wireless_redox_spt_free(page: *mut page);
-    fn wireless_redox_spt_write(page: *mut page, offset: u32, data: *const u8, bytes: u32)
-    -> c_int;
+    fn wireless_redox_spt_alloc() -> *mut c_void;
+    fn wireless_redox_spt_free(page: *mut c_void);
+    fn wireless_redox_spt_write(
+        page: *mut c_void,
+        offset: u32,
+        data: *const u8,
+        bytes: u32,
+    ) -> c_int;
     fn wireless_redox_spt_map(
-        device: *mut device,
-        page: *mut page,
+        device: *mut c_void,
+        page: *mut c_void,
         bytes: u32,
         address: *mut u64,
     ) -> c_int;
-    fn wireless_redox_spt_unmap(device: *mut device, address: u64, bytes: u32);
+    fn wireless_redox_spt_unmap(device: *mut c_void, address: u64, bytes: u32);
     fn wireless_redox_dma_wmb();
 }
 
-struct Ram(NonNull<page>);
+struct Ram(NonNull<c_void>);
 
 // SAFETY: Ram uniquely owns an ordinary kernel page, and can be released
 // on another CPU. No mapping or CPU pointer is exposed by this type.
@@ -90,7 +93,7 @@ impl View {
         // SAFETY: the device binding remains configured, and the original
         // initialized RAM page outlives every view. No subsequent CPU writes.
         let status = unsafe {
-            wireless_redox_spt_map(device.raw(), ram.0.as_ptr(), SPT_BYTES, &mut address)
+            wireless_redox_spt_map(device.raw().cast(), ram.0.as_ptr(), SPT_BYTES, &mut address)
         };
         if status != 0 {
             return Err(Error::from_errno(status));
@@ -103,7 +106,7 @@ impl Drop for View {
     fn drop(&mut self) {
         // SAFETY: exact successful map, same device/extent/direction.
         // Either unpublished, or the complete producer group is fenced.
-        unsafe { wireless_redox_spt_unmap(self.device.raw(), self.address, SPT_BYTES) };
+        unsafe { wireless_redox_spt_unmap(self.device.raw().cast(), self.address, SPT_BYTES) };
     }
 }
 
@@ -128,13 +131,13 @@ impl cookie_hw::PageIo for AllocationIo<'_> {
 type Backing = MappedPage<Ram, View>;
 
 /// One member's original bound device and initialized register geometry.
-pub struct Input<'a> {
+pub(crate) struct Input<'a> {
     pub device: &'a Device<Bound>,
     pub hardware: &'a dp_hw::Initialized,
 }
 
 #[derive(Clone)]
-pub struct Pages(Arc<KVVec<ConversionPage>>);
+pub(crate) struct Pages(Arc<KVVec<ConversionPage>>);
 
 impl AsRef<[ConversionPage]> for Pages {
     fn as_ref(&self) -> &[ConversionPage] {
@@ -142,7 +145,7 @@ impl AsRef<[ConversionPage]> for Pages {
     }
 }
 
-pub type OwnedDirectory = Directory<Pages>;
+pub(crate) type OwnedDirectory = Directory<Pages>;
 
 struct MemberStorage {
     device_index: u8,
@@ -211,7 +214,7 @@ impl MemberStorage {
 
 /// Fully mapped but never published. Dropping this object rolls back every
 /// mapping, on allocation or preflight failure as well as normal abandonment.
-pub struct PreparedGroup {
+pub(crate) struct PreparedGroup {
     physical: Inventory,
     layout: GroupLayout,
     members: KVVec<MemberStorage>,
@@ -222,7 +225,7 @@ impl PreparedGroup {
     /// All original Linux DMA device configurations and bindings must stay
     /// valid until the group is retired, including unbind/error recovery.
     /// No datapath producer may use the PPTs before group publication.
-    pub unsafe fn allocate(physical: &Inventory, input: &[Input<'_>]) -> Result<Self> {
+    pub(crate) unsafe fn allocate(physical: &Inventory, input: &[Input<'_>]) -> Result<Self> {
         if input.len() != physical.boots().iter().flatten().count() || input.len() > MAX_CHIPS {
             return Err(EINVAL);
         }
@@ -240,7 +243,10 @@ impl PreparedGroup {
         }
         let mut ordered = KVec::with_capacity(input.len(), GFP_KERNEL)?;
         for boot in physical.boots().iter().flatten() {
-            let item = input.iter().find(|item| item.hardware.init().boot() == *boot).ok_or(EINVAL)?;
+            let item = input
+                .iter()
+                .find(|item| item.hardware.init().boot() == *boot)
+                .ok_or(EINVAL)?;
             ordered.push(item, GFP_KERNEL)?;
             inventory.push(
                 Member {
@@ -271,8 +277,10 @@ impl PreparedGroup {
             layout,
             members,
         };
-        let tables = group.tables()?;
-        cookie_hw::Tables::new(&group.layout, tables.as_slice()).map_err(|_| EINVAL)?;
+        {
+            let tables = group.tables()?;
+            cookie_hw::Tables::new(&group.layout, tables.as_slice()).map_err(|_| EINVAL)?;
+        }
         Ok(group)
     }
 
@@ -285,7 +293,7 @@ impl PreparedGroup {
     }
 
     /// Retain the complete group even if the first CMEM write fails.
-    pub fn arm(self) -> ArmedGroup {
+    pub(crate) fn arm(self) -> ArmedGroup {
         ArmedGroup {
             storage: Some(ManuallyDrop::new(self)),
             attempted: false,
@@ -294,7 +302,7 @@ impl PreparedGroup {
     }
 }
 
-pub struct ArmedGroup {
+pub(crate) struct ArmedGroup {
     storage: Option<ManuallyDrop<PreparedGroup>>,
     attempted: bool,
     programmed: Option<cookie_hw::Programmed>,
@@ -304,7 +312,7 @@ impl ArmedGroup {
     /// All pages/views already exist. Hold every dynamic CMEM selector
     /// exclusively for the complete publication; no SPT CPU writes occur.
     /// Supply mappings in ascending physical WSI index order.
-    pub fn program(&mut self, mappings: &mut [Mapping]) -> Result {
+    pub(crate) fn program(&mut self, mappings: &mut [Mapping]) -> Result {
         if self.attempted {
             return Err(EBUSY);
         }
@@ -335,11 +343,11 @@ impl ArmedGroup {
         self.storage.as_ref().map(|storage| &storage.physical)
     }
 
-    pub fn programmed(&self) -> Result<&cookie_hw::Programmed> {
+    pub(crate) fn programmed(&self) -> Result<&cookie_hw::Programmed> {
         self.programmed.as_ref().ok_or(EINVAL)
     }
 
-    pub fn directory(&self, boot: BootIdentity, rx: bool) -> Result<&OwnedDirectory> {
+    pub(crate) fn directory(&self, boot: BootIdentity, rx: bool) -> Result<&OwnedDirectory> {
         self.programmed()?;
         Ok(self
             .storage
@@ -354,7 +362,7 @@ impl ArmedGroup {
 
     /// Construct the shared immutable routing index from the original
     /// physical inventory. Discovery and allocation order never renumber it.
-    pub fn routing(
+    pub(crate) fn routing(
         &self,
         links: [Option<wireless_ath12k::rx_route::Link>; wireless_ath12k::rx_route::LINKS],
     ) -> Result<Arc<wireless_ath12k::rx_route::Group<Pages>>> {
@@ -377,7 +385,7 @@ impl ArmedGroup {
 
     /// A partial fence must not unmap even a single partner view. Call in
     /// resource release after all group packet/command owners are drained.
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if let Some(storage) = &self.storage {
             if &storage.physical != proof.quiesced().inventory() {
                 return Err(EINVAL);

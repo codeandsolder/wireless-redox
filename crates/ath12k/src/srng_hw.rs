@@ -11,15 +11,22 @@ const ADDRESS_LIMIT: u64 = 1 << 40;
 /// WBM idle link list is a source ring without DMA tail writeback.
 pub const WBM_IDLE_RING_ID: u8 = 120;
 
+/// DMA extent, register geometry or hardware field validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Address or extent cannot be represented in the hardware DMA domain.
     Address,
+    /// Requested subregion does not fit the original allocation.
     Extent,
+    /// Independently owned DMA extents overlap.
     Overlap,
+    /// Register offset or register block geometry is invalid.
     Register,
+    /// Ring or interrupt parameter cannot be represented by the hardware field.
     Field,
 }
 
+/// Validated contiguous device-visible DMA extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DmaRegion {
     address: u64,
@@ -36,11 +43,13 @@ impl DmaRegion {
         Ok(Self { address, bytes })
     }
 
+    /// Start of the validated DMA extent.
     #[must_use = "use the validated DMA address"]
     pub const fn address(self) -> u64 {
         self.address
     }
 
+    /// Length of the validated DMA extent in bytes.
     #[must_use = "bound coherent accesses to the validated extent"]
     pub const fn bytes(self) -> u32 {
         self.bytes
@@ -79,6 +88,7 @@ impl DmaRegion {
         Ok(start..end)
     }
 
+    /// Whether two validated DMA extents share any bytes.
     #[must_use = "distinct rings and pointer words must not alias"]
     pub const fn overlaps(self, other: Self) -> bool {
         self.address < other.address + other.bytes as u64
@@ -95,19 +105,27 @@ impl DmaRegion {
 /// QCN6432 registers use device offsets resolved by the windowed BAR adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Space {
+    /// Normal device register address space.
     Device,
+    /// Separate IPQ5332 copy-engine resource address space.
     CopyEngine,
 }
 
+/// Logical register reference before platform MMIO routing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Register {
+    /// Register address space.
     pub space: Space,
+    /// Byte offset within the selected register space.
     pub offset: u32,
 }
 
+/// Host direction of an initialized hardware ring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Direction {
+    /// Host produces source descriptors.
     Source,
+    /// Host consumes destination descriptors.
     Destination,
 }
 
@@ -140,6 +158,7 @@ impl Registers {
         }
     }
 
+    /// Register to which the host publishes its head or tail pointer.
     #[must_use = "source owners publish to the head; destination owners to the tail"]
     pub const fn doorbell(self, direction: Direction) -> Register {
         Register {
@@ -153,28 +172,44 @@ impl Registers {
     }
 }
 
+/// Actual hardware message-signaled interrupt transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Msi {
+    /// Device-visible MSI doorbell address.
     pub address: u64,
+    /// MSI data value assigned by the original interrupt domain.
     pub data: u32,
 }
 
+/// Interrupt coalescing and delivery parameters for an SRNG.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Interrupt {
+    /// Actual MSI message for hybrid delivery; direct IRQ uses none.
     pub msi: Option<Msi>,
+    /// Number of descriptors triggering batch interrupt.
     pub batch_entries: u32,
+    /// Interrupt timer threshold in microseconds.
     pub timer_us: u32,
+    /// Source ring low-entry threshold.
     pub low_entries: u32,
 }
 
+/// Complete validated-input description of one physical ring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Parameters {
+    /// Physical register block and doorbell offsets.
     pub registers: Registers,
+    /// Host producer or consumer direction.
     pub direction: Direction,
+    /// Hardware ring identifier.
     pub ring_id: u8,
+    /// Descriptor count and word stride.
     pub geometry: Geometry,
+    /// Coherent descriptor DMA extent.
     pub ring: DmaRegion,
+    /// Coherent remote pointer writeback word.
     pub remote: DmaRegion,
+    /// Interrupt message and moderation parameters.
     pub interrupt: Interrupt,
 }
 
@@ -185,6 +220,7 @@ pub struct Parameters {
 /// must retain every mapping until actual quiescence. Never issue an initialized
 /// ring witness for a failed operation.
 pub trait Io {
+    /// Original platform register or DMA operation failure type.
     type Error;
 
     /// # Errors
@@ -275,6 +311,7 @@ impl Plan {
         })
     }
 
+    /// Exact validated parameters retained by the initialization plan.
     #[must_use = "retain exact coherent allocation and pointer geometry"]
     pub const fn parameters(&self) -> Parameters {
         self.parameters

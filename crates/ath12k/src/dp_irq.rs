@@ -14,15 +14,24 @@ use crate::{
 const COUNT: usize = GROUPS as usize;
 const MAX_LINES: usize = 12;
 
+/// Physical interrupt inventory or logical service ticket failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Inconsistent or unsupported physical vector inventory.
     Inventory,
+    /// Distinct physical allocations identify the same Linux IRQ.
     AliasedLine,
+    /// Interrupt does not belong to the registered device.
     UnknownLine,
+    /// Work belongs to another physical boot.
     WrongBoot,
+    /// Logical interrupt group is absent or out of range.
     Group,
+    /// Gate is not in the required lifecycle state.
     State,
+    /// Ticket does not match the outstanding work owner.
     StaleWork,
+    /// Work serial domain cannot advance without reuse.
     SerialExhausted,
 }
 
@@ -30,11 +39,17 @@ pub enum Error {
 /// All four TX lines are mandatory (Wave 7 patches 721 and 731).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Direct {
+    /// Physical TX-completion IRQs in logical TCL order.
     pub tx: [NonZeroU32; 4],
+    /// Physical REO destination IRQs in logical receive-ring order.
     pub reo: [NonZeroU32; 4],
+    /// Physical REO exception IRQ.
     pub exception: NonZeroU32,
+    /// Physical WBM receive release IRQ.
     pub rx_release: NonZeroU32,
+    /// Physical REO command status IRQ.
     pub status: NonZeroU32,
+    /// Physical receive monitor completion IRQ.
     pub monitor: NonZeroU32,
 }
 
@@ -44,6 +59,7 @@ struct Line {
     groups: u16,
 }
 
+/// Validated physical IRQ to logical service group mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Inventory {
     chip: Chip,
@@ -126,15 +142,18 @@ impl Inventory {
         Ok(inventory)
     }
 
+    /// Physical chip whose group service layout applies.
     #[must_use = "use the hardware service layout belonging to this IRQ inventory"]
     pub const fn chip(&self) -> Chip {
         self.chip
     }
 
+    /// Iterate each physical registered line once.
     pub fn lines(&self) -> impl Iterator<Item = NonZeroU32> + '_ {
         self.lines.iter().flatten().map(|line| line.irq)
     }
 
+    /// Bit mask of logical groups attached to the supplied physical IRQ.
     #[must_use = "dispatch every logical group sharing the actual line"]
     pub fn groups(&self, irq: NonZeroU32) -> Option<u16> {
         self.lines
@@ -144,6 +163,7 @@ impl Inventory {
             .map(|line| line.groups)
     }
 
+    /// Whether the logical group has a registered physical interrupt.
     #[must_use = "allocate workers only for the actual group inventory"]
     pub const fn active(&self, group: u8) -> bool {
         group < GROUPS && self.active & bit(group) != 0
@@ -179,50 +199,64 @@ struct Ticket {
     serial: NonZeroU64,
 }
 
+/// Unique queued NAPI scheduling owner.
 #[derive(Debug)]
 #[must_use = "schedule the unique queued group or cancel it after closing"]
 pub struct Queued(Ticket);
 
 impl Queued {
+    /// Logical group whose queued operation must be scheduled.
     #[must_use = "route scheduling to the original logical group"]
     pub const fn group(&self) -> u8 {
         self.0.group
     }
 }
 
+/// Unique actively running NAPI service owner.
 #[derive(Debug)]
 #[must_use = "complete the unique running group"]
 pub struct Running(Ticket);
 
 impl Running {
+    /// Logical group whose bounded poll is running.
     #[must_use = "service the original logical group"]
     pub const fn group(&self) -> u8 {
         self.0.group
     }
 }
 
+/// Unique retained process-context retry owner.
 #[derive(Debug)]
 #[must_use = "retain the group while process-context work is pending"]
 pub struct Deferred(Ticket);
 
 impl Deferred {
+    /// Logical group awaiting process-context service.
     #[must_use = "resume the same group after process-context service"]
     pub const fn group(&self) -> u8 {
         self.0.group
     }
 }
 
+/// Rejected ownership transfer retaining its original work ticket.
 #[derive(Debug)]
 pub struct Rejected<T> {
+    /// Reason the transition failed.
     pub reason: Error,
+    /// Unconsumed original ticket.
     pub owner: T,
 }
 
+/// Native scheduling decision after a service pass.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Disposition {
+    /// All known work complete; allow the physical line to rearm.
     Rearm,
+    /// Known immediately available work requires another NAPI pass.
     Repoll,
+    /// Retain ownership for process-context work before resuming the poll.
     Defer,
+    /// Uncertain service failure requires recovery without rearming.
     Fault,
 }
 
@@ -233,18 +267,26 @@ pub enum Disposition {
 /// needed after exactly exhausting RX quota.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PollPlan {
+    /// Keep Linux's existing scheduled NAPI owner.
     Retain {
+        /// Value returned to the NAPI callback without completing it.
         returned: u32,
     },
+    /// Attempt completion of the current Linux scheduling owner.
     Complete {
+        /// Packet count returned on successful completion, below budget.
         returned: u32,
+        /// Native scheduling action requested after successful completion.
         disposition: Disposition,
     },
 }
 
+/// Final native scheduling decision and Linux callback result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PollFinish {
+    /// Packet-budget return value for Linux.
     pub returned: u32,
+    /// Actual native disposition after attempting Linux completion.
     pub disposition: Disposition,
     /// A native retrigger after successful completion needs an explicit
     /// new NAPI schedule. A retained Linux scheduling owner does not.
@@ -252,6 +294,7 @@ pub struct PollFinish {
 }
 
 impl PollPlan {
+    /// Resolve zero-budget, full-budget, shutdown and deferred completion policy.
     #[must_use = "respect Linux completion and zero-budget rules"]
     pub const fn new(
         budget: u32,
@@ -308,16 +351,22 @@ impl PollPlan {
     }
 }
 
+/// Resulting logical service ownership after a completed native pass.
 #[derive(Debug)]
 #[must_use = "schedule the retained poll or process-context ticket"]
 pub enum Next {
+    /// No further ticket remains for the current pass.
     Idle,
+    /// Retain a unique queued NAPI pass.
     Poll(Queued),
+    /// Retain a unique process-context retry.
     Process(Deferred),
 }
 
+/// All newly queued logical groups claimed by an interrupt or software request.
 pub type Batch = [Option<Queued>; COUNT];
 
+/// Exclusive per-boot DP scheduling and physical IRQ mask authority.
 #[derive(Debug)]
 pub struct Gate {
     boot: BootIdentity,
@@ -595,6 +644,7 @@ impl Gate {
         Ok(())
     }
 
+    /// Whether admission is closed and all software work tickets have retired.
     #[must_use = "join every callback separately before DMA retirement"]
     pub fn drained(&self) -> bool {
         self.phase == Phase::Closed && self.lanes.iter().all(|lane| lane.state == State::Idle)

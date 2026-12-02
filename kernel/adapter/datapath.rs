@@ -70,7 +70,7 @@ fn four<T>() -> Result<[Slot<T>; 4]> {
     Ok([slot()?, slot()?, slot()?, slot()?])
 }
 
-pub struct OriginOwners {
+pub(crate) struct OriginOwners {
     pub rx: packets::Rx,
     pub idle: ce::IdleBanks,
     pub returns: LinkReturnRing,
@@ -102,7 +102,7 @@ pub struct Pools {
 
 impl Pools {
     /// Allocate every ownership lock before taking any armed resource.
-    pub fn new(
+    pub(crate) fn new(
         routing: Arc<Routing>,
         input: &mut Option<[Option<OriginOwners>; MAX_DEVICES]>,
     ) -> Result<Arc<Self>> {
@@ -174,7 +174,7 @@ impl Pools {
     /// The refill lease precedes the debt observation. A second worker
     /// cannot repay the same debt concurrently, while newly completed
     /// packets can increase debt throughout allocation and publication.
-    pub fn refill(&self, limit: u32) -> Result<Pending> {
+    pub(crate) fn refill(&self, limit: u32) -> Result<Pending> {
         let _activity = match self.admission.enter() {
             Ok(activity) => activity,
             Err(AdmissionError::Closed) => return Ok(Pending::Idle),
@@ -221,17 +221,17 @@ impl Pools {
         Ok(pending)
     }
 
-    pub fn close_admission(&self) {
+    pub(crate) fn close_admission(&self) {
         self.admission.close();
     }
 
-    pub fn admission_drained(&self) -> bool {
+    pub(crate) fn admission_drained(&self) -> bool {
         self.admission.drained()
     }
 
     /// Shared RX claims outlive all radio-specific completion assemblers.
     /// Drain after every radio has retired its local owners.
-    pub fn drain(&self, proof: &DevicesDrained<'_>) -> Result {
+    pub(crate) fn drain(&self, proof: &DevicesDrained<'_>) -> Result {
         if !self.routing.covers(proof.quiesced()) {
             return Err(EINVAL);
         }
@@ -245,7 +245,7 @@ impl Pools {
     }
 
     /// Release only after every shared packet consumer has drained.
-    pub fn release(&self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&self, proof: &GroupDrained<'_>) -> Result {
         if !self.routing.covers(proof.quiesced()) || !self.admission_drained() {
             return Err(EINVAL);
         }
@@ -259,7 +259,7 @@ impl Pools {
         Ok(())
     }
 
-    pub fn inventory(&self) -> &wireless_ath12k::platform_lifecycle::Inventory {
+    pub(crate) fn inventory(&self) -> &wireless_ath12k::platform_lifecycle::Inventory {
         self.routing.inventory()
     }
 }
@@ -268,7 +268,7 @@ impl Pools {
 /// Callbacks may run concurrently on different NAPI groups. Eligibility
 /// is a pure check under the short TX cookie lock; other callbacks are
 /// outside that lock. Fault only schedules recovery and never joins it.
-pub trait Sink<T>: Send + Sync + 'static {
+pub(crate) trait Sink<T>: Send + Sync + 'static {
     fn tx_eligible(&self, owner: &T) -> bool;
     fn tx_retired(&self, result: TxResult<T>);
     fn tx_notification(&self, completion: wbm::Completion);
@@ -290,7 +290,7 @@ pub trait Sink<T>: Send + Sync + 'static {
 }
 
 #[derive(Debug)]
-pub enum Fault {
+pub(crate) enum Fault {
     Service(dp_service::Failure<Error>),
     Gate(Option<dp_irq::Error>),
     Process(Error),
@@ -310,7 +310,7 @@ impl Receive {
     }
 }
 
-pub struct Common {
+pub(crate) struct Common {
     status: Status,
     exception: ExceptionRing,
     rx_release: Receive,
@@ -318,7 +318,7 @@ pub struct Common {
 }
 
 impl Common {
-    pub fn new(status: Status, exception: ExceptionRing, rx_release: RxRing) -> Self {
+    pub(crate) fn new(status: Status, exception: ExceptionRing, rx_release: RxRing) -> Self {
         Self {
             status,
             exception,
@@ -336,7 +336,7 @@ impl Common {
     }
 }
 
-pub struct RadioOwners<T> {
+pub(crate) struct RadioOwners<T> {
     pub device: Arc<tx_skb::Device>,
     pub tx: packets::Tx<T>,
     pub tcl: [Tcl; 4],
@@ -369,7 +369,7 @@ impl<T> RadioOwners<T> {
 /// One physical radio's independent destination workers and shared
 /// per-origin packet access. The caller retains an Arc for retirement
 /// after the Linux IRQ/NAPI set has been closed and joined.
-pub struct Radio<T, S> {
+pub(crate) struct Radio<T, S> {
     admission: Admission,
     boot: BootIdentity,
     chip: Chip,
@@ -385,7 +385,7 @@ pub struct Radio<T, S> {
 }
 
 impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
-    pub fn new(
+    pub(crate) fn new(
         initialized: &wireless_ath12k::dp_hw::Initialized,
         pools: Arc<Pools>,
         input: &mut Option<RadioOwners<T>>,
@@ -441,30 +441,30 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
     }
 
     /// Run control publication against the original REO command owner.
-    pub fn command<R>(&self, action: impl FnOnce(&mut Command) -> Result<R>) -> Result<R> {
+    pub(crate) fn command<R>(&self, action: impl FnOnce(&mut Command) -> Result<R>) -> Result<R> {
         let _activity = self.admission.enter().map_err(|_| EBUSY)?;
         with(&self.command, action)
     }
 
-    pub fn close_admission(&self) {
+    pub(crate) fn close_admission(&self) {
         self.admission.close();
     }
 
-    pub fn admission_drained(&self) -> bool {
+    pub(crate) fn admission_drained(&self) -> bool {
         self.admission.drained()
     }
 
-    pub const fn boot(&self) -> BootIdentity {
+    pub(crate) const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
-    pub fn uses_pools(&self, pools: &Arc<Pools>) -> bool {
+    pub(crate) fn uses_pools(&self, pools: &Arc<Pools>) -> bool {
         Arc::ptr_eq(&self.pools, pools)
     }
 
     /// Full group fence plus actual Linux callback join are required.
     /// Drain packet/command owners without freeing coherent ring storage.
-    pub fn drain(&self, proof: &Quiesced) -> Result {
+    pub(crate) fn drain(&self, proof: &Quiesced) -> Result {
         if !self.pools.routing.covers(proof) {
             return Err(EINVAL);
         }
@@ -493,7 +493,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
     }
 
     /// All shared owners have drained; only now release coherent rings.
-    pub fn release(&self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&self, proof: &GroupDrained<'_>) -> Result {
         if !self.pools.routing.covers(proof.quiesced()) || !self.admission_drained() {
             return Err(EINVAL);
         }
@@ -515,8 +515,8 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
     }
 }
 
-impl<M: Copy + Send + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::Owner<M>, S> {
-    pub fn prepare(
+impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::Owner<M>, S> {
+    pub(crate) fn prepare(
         &self,
         input: &mut Option<tx_skb::Skb>,
         context: M,
@@ -527,7 +527,7 @@ impl<M: Copy + Send + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::Owner<M>
         self.device.prepare(activity, input, context, policy, mode)
     }
 
-    pub fn prepare_tso(
+    pub(crate) fn prepare_tso(
         &self,
         input: &mut Option<tx_skb::Skb>,
         context: M,
@@ -539,7 +539,7 @@ impl<M: Copy + Send + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::Owner<M>
 
     /// Select a TCL ring only at publication. EBUSY leaves the exact
     /// original prepared packet available to retry another ring.
-    pub fn submit(
+    pub(crate) fn submit(
         &self,
         index: u8,
         packet: &mut tx_skb::Prepared<'_, M>,
@@ -552,7 +552,7 @@ impl<M: Copy + Send + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::Owner<M>
         })
     }
 
-    pub fn submit_tso(
+    pub(crate) fn submit_tso(
         &self,
         index: u8,
         packet: &mut tx_skb::PreparedTso<'_, M>,

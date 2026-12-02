@@ -2,7 +2,7 @@
 //! Original Wave 7 UserPD child reference, independent of DMA fencing.
 
 use core::{mem::ManuallyDrop, ptr::NonNull};
-use kernel::{bindings::device, prelude::*};
+use kernel::prelude::*;
 use wireless_ath12k::{
     ce_hw::Chip,
     qrtr::Instance,
@@ -14,7 +14,7 @@ use super::streaming::DeviceRef;
 
 unsafe extern "C" {
     fn wireless_redox_userpd_get(
-        device: *mut device,
+        device: *mut c_void,
         handle: *mut *mut c_void,
         pd: *mut u32,
         hybrid: *mut bool,
@@ -99,7 +99,7 @@ impl Io for Handle {
 
 /// Child processor for one firmware epoch. Do not treat its offline state as
 /// proof that autonomous DMA engines have stopped.
-pub struct UserPd {
+pub(crate) struct UserPd {
     handle: ManuallyDrop<Handle>,
     power: Power,
     boot: BootIdentity,
@@ -111,12 +111,18 @@ impl UserPd {
     /// The platform owns exclusive child power control for this binding.
     /// Root SSR callbacks must schedule process-context recovery rather than
     /// recursively shutting down a child under the root processor lock.
-    pub unsafe fn acquire(device: DeviceRef, boot: BootIdentity, chip: Chip) -> Result<Self> {
+    pub(crate) unsafe fn acquire(
+        device: DeviceRef,
+        boot: BootIdentity,
+        chip: Chip,
+    ) -> Result<Self> {
         let mut raw = core::ptr::null_mut();
         let mut pd = 0;
         let mut hybrid = false;
         // SAFETY: original bound device and writable output pointers.
-        status(unsafe { wireless_redox_userpd_get(device.raw(), &mut raw, &mut pd, &mut hybrid) })?;
+        status(unsafe {
+            wireless_redox_userpd_get(device.raw().cast(), &mut raw, &mut pd, &mut hybrid)
+        })?;
         let handle = Handle {
             raw: NonNull::new(raw).ok_or(EIO)?,
             _device: device,
@@ -134,15 +140,19 @@ impl UserPd {
         })
     }
 
-    pub const fn boot(&self) -> BootIdentity {
+    pub(crate) const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
-    pub const fn instance(&self) -> Instance {
+    pub(super) fn device(&self) -> &DeviceRef {
+        &self.handle._device
+    }
+
+    pub(crate) const fn instance(&self) -> Instance {
         self.instance
     }
 
-    pub fn same_root(&self, other: &Self) -> bool {
+    pub(crate) fn same_root(&self, other: &Self) -> bool {
         // SAFETY: both original referenced children are alive.
         unsafe {
             wireless_redox_userpd_same_root(self.handle.raw.as_ptr(), other.handle.raw.as_ptr())
@@ -151,7 +161,7 @@ impl UserPd {
 
     /// The shared root must be offline after all child boot references
     /// have been released. This still does not fence autonomous DMA.
-    pub fn verify_root_offline(&mut self) -> Result {
+    pub(crate) fn verify_root_offline(&mut self) -> Result {
         if self.power.phase() != Phase::Offline {
             return Err(EBUSY);
         }
@@ -162,15 +172,17 @@ impl UserPd {
         Ok(())
     }
 
-    pub fn start(&mut self) -> core::result::Result<(), remoteproc_power::Error<Error>> {
+    pub(crate) fn start(&mut self) -> core::result::Result<(), remoteproc_power::Error<Error>> {
         self.power.start(&mut *self.handle)
     }
 
-    pub fn stop_firmware(&mut self) -> core::result::Result<(), remoteproc_power::Error<Error>> {
+    pub(crate) fn stop_firmware(
+        &mut self,
+    ) -> core::result::Result<(), remoteproc_power::Error<Error>> {
         self.power.stop(&mut *self.handle)
     }
 
-    pub fn phase(&self) -> Phase {
+    pub(crate) fn phase(&self) -> Phase {
         self.power.phase()
     }
 }

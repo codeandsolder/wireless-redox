@@ -47,7 +47,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-pub struct Frame {
+pub(crate) struct Frame {
     skb: Skb,
     checksum_verified: bool,
 }
@@ -59,7 +59,7 @@ impl Frame {
     /// The caller is in a valid RX softirq context and retains a live,
     /// registered target netdev for this admitted interface. The device
     /// must remain valid for normal Linux receive processing.
-    pub unsafe fn deliver(self, dev: NonNull<net_device>) -> c_int {
+    pub(crate) unsafe fn deliver(self, dev: NonNull<net_device>) -> c_int {
         // SAFETY: staging has ended, native RX owners were released, the
         // skb is uniquely owned and contains a complete Ethernet header.
         unsafe {
@@ -71,7 +71,7 @@ impl Frame {
 /// Private receive staging. A caller may choose multiple Ethernet frames
 /// from the original fully admitted packet, including A-MSDU subframes.
 /// Frames cannot escape this object before all receive borrows end.
-pub struct Stage<'a, S: Storage<RxPacket>> {
+pub(crate) struct Stage<'a, S: Storage<RxPacket>> {
     packet: &'a Chain<RxPacket, S>,
     frames: KVec<Frame>,
     failed: bool,
@@ -80,7 +80,7 @@ pub struct Stage<'a, S: Storage<RxPacket>> {
 impl<S: Storage<RxPacket>> Stage<'_, S> {
     /// Stage an Ethernet result from the native admission/delivery path.
     /// The caller must pass the qualified checksum result for this frame.
-    pub fn ethernet(&mut self, frame: Ethernet<'_>, checksum_verified: bool) -> Result {
+    pub(crate) fn ethernet(&mut self, frame: Ethernet<'_>, checksum_verified: bool) -> Result {
         if self.failed {
             return Err(EINVAL);
         }
@@ -148,7 +148,7 @@ fn append(raw: NonNull<sk_buff>, chunk: &[u8]) -> Result {
 /// been staged. The admission callback must finish replay/authentication
 /// and resolve all Ethernet subframes before returning success. A failure
 /// drops every staged skb; no partially delivered aggregate escapes.
-pub fn prepare<S: Storage<RxPacket>>(
+pub(crate) fn prepare<S: Storage<RxPacket>>(
     packet: Chain<RxPacket, S>,
     admit: impl for<'a> FnOnce(&'a Chain<RxPacket, S>, &mut Stage<'a, S>) -> Result,
 ) -> Result<KVec<Frame>> {
@@ -187,14 +187,14 @@ impl AsMut<[Option<CpuBuffer<RxPacket>>]> for CpuSlots {
 
 /// Live station/link/key identity captured before buffering or reorder.
 /// The owned chain can move between receive workers without copying bytes.
-pub struct Queued {
+pub(crate) struct Queued {
     packet: Chain<RxPacket, CpuSlots>,
     metadata: Metadata,
     binding: Binding,
 }
 
 #[derive(Debug)]
-pub enum DeliveryError {
+pub(crate) enum DeliveryError {
     Kernel(Error),
     Admission(rx_admission::Error),
     Assembly(AssemblyError),
@@ -217,7 +217,7 @@ impl From<rx_admission::Error> for DeliveryError {
 impl Queued {
     /// Resolve station and key inventory before capturing any replay
     /// evidence. The caller serializes lookup/capture with peer changes.
-    pub fn lookup(
+    pub(crate) fn lookup(
         packet: &Packet<'_, RxPacket>,
         metadata: Metadata,
         version: MetadataVersion,
@@ -229,7 +229,7 @@ impl Queued {
 
     /// Capture the current security identity, then release the ring's
     /// scratch slots while retaining every synchronized payload owner.
-    pub fn capture<K>(
+    pub(crate) fn capture<K>(
         packet: Packet<'_, RxPacket>,
         metadata: Metadata,
         version: MetadataVersion,
@@ -250,19 +250,22 @@ impl Queued {
         })
     }
 
-    pub const fn binding(&self) -> Binding {
+    pub(crate) const fn binding(&self) -> Binding {
         self.binding
     }
 
-    pub const fn metadata(&self) -> Metadata {
+    pub(crate) const fn metadata(&self) -> Metadata {
         self.metadata
     }
 
-    pub const fn length(&self) -> u16 {
+    pub(crate) const fn length(&self) -> u16 {
         self.packet.length()
     }
 
-    pub fn part<'a>(&'a self, slices: &'a mut [&'a [u8]]) -> Result<Part<'a>> {
+    pub(crate) fn part<'data: 'scratch, 'scratch>(
+        &'data self,
+        slices: &'scratch mut [&'data [u8]],
+    ) -> Result<Part<'scratch>> {
         let bytes = self
             .packet
             .borrow(RxPacket::bytes, slices)
@@ -277,19 +280,21 @@ impl Queued {
 
 /// The exact returned reassembly owner and its opaque routing hint.
 /// The queue/key owners must still be revalidated at ordered admission.
-pub struct Returned {
+pub(crate) struct Returned {
     fragment: Fragment<RxPacket>,
     route: ReinjectionRoute,
 }
 
-pub struct ReassembledBatch {
+pub(crate) struct ReassembledBatch {
     pub route: ReinjectionRoute,
     pub admitted: Admitted,
     pub frame: Frame,
 }
 
 impl Returned {
-    pub fn capture(mut packet: Packet<'_, RxPacket>) -> core::result::Result<Self, DeliveryError> {
+    pub(crate) fn capture(
+        mut packet: Packet<'_, RxPacket>,
+    ) -> core::result::Result<Self, DeliveryError> {
         if !packet.reinjected() || packet.len() != 1 {
             return Err(EINVAL.into());
         }
@@ -303,7 +308,7 @@ impl Returned {
         Ok(Self { fragment, route })
     }
 
-    pub const fn route(&self) -> ReinjectionRoute {
+    pub(crate) const fn route(&self) -> ReinjectionRoute {
         self.route
     }
 
@@ -311,7 +316,7 @@ impl Returned {
     /// the authenticated PN range against its live queue/key incarnation.
     /// Fragment reassembly excludes A-MSDU; the Ethernet payload remains
     /// in its original allocation and only the discarded header changes.
-    pub fn prepare<K, Q>(
+    pub(crate) fn prepare<K, Q>(
         mut self,
         registry: &Registry<'_>,
         keys: Option<&mut Keys<K>>,
@@ -371,7 +376,7 @@ impl Returned {
 impl Queued {
     /// The MIC exception is notification-only. Consuming the original
     /// owner here prevents it from ever entering ordinary data delivery.
-    pub fn report_michael<K>(
+    pub(crate) fn report_michael<K>(
         self,
         registry: &Registry<'_>,
         tables: &KeyTables<'_, K>,
@@ -389,20 +394,20 @@ impl Queued {
 /// One complete MPDU with its original arrival-time peer/key evidence.
 /// Its owner is accepted directly by the complete-packet BA receive API;
 /// no partial hardware MSDU can enter that reorder window.
-pub struct Complete {
+pub(crate) struct Complete {
     packets: KVec<Queued>,
     binding: Binding,
     sequence: Sequence,
 }
 
 impl Complete {
-    pub const fn binding(&self) -> Binding {
+    pub(crate) const fn binding(&self) -> Binding {
         self.binding
     }
-    pub const fn sequence(&self) -> Sequence {
+    pub(crate) const fn sequence(&self) -> Sequence {
         self.sequence
     }
-    pub fn parts(&self) -> &[Queued] {
+    pub(crate) fn parts(&self) -> &[Queued] {
         &self.packets
     }
 }
@@ -413,7 +418,7 @@ impl wireless_ath12k::rx_dispatch::Mpdu for Complete {
     }
 }
 
-pub struct Collected {
+pub(crate) struct Collected {
     /// A new first MSDU resynchronizes an incomplete old aggregate.
     pub discarded: u16,
     pub complete: Option<Complete>,
@@ -422,13 +427,13 @@ pub struct Collected {
 /// One collector per hardware receive domain. Boundaries, peer/key epochs,
 /// lengths and negotiated storage limits are checked before buffering.
 /// Allocation or validation failure drops the whole incomplete aggregate.
-pub struct Collector {
+pub(crate) struct Collector {
     assembly: Assembly,
     packets: KVec<Queued>,
 }
 
 impl Collector {
-    pub const fn new(limits: AssemblyLimits) -> Self {
+    pub(crate) const fn new(limits: AssemblyLimits) -> Self {
         Self {
             assembly: Assembly::new(limits),
             packets: KVec::new(),
@@ -436,14 +441,17 @@ impl Collector {
     }
 
     /// Expire or flush this domain before changing its station/key owner.
-    pub fn clear(&mut self) -> u16 {
+    pub(crate) fn clear(&mut self) -> u16 {
         let count = self.assembly.parts();
         self.packets.clear();
         self.assembly.clear();
         count
     }
 
-    pub fn push(&mut self, packet: Queued) -> core::result::Result<Collected, DeliveryError> {
+    pub(crate) fn push(
+        &mut self,
+        packet: Queued,
+    ) -> core::result::Result<Collected, DeliveryError> {
         let discarded = if packet.metadata.msdu.first() {
             self.clear()
         } else {
@@ -489,9 +497,9 @@ impl Collector {
 // metadata and up to three bytes of first-window padding.
 const WINDOW_PAYLOAD: usize =
     wireless_ath12k::rx_wire::RX_DMA_BYTES as usize - wireless_ath12k::rx_compact::DESCRIPTOR_BYTES;
-pub const WINDOWS: usize = 1 + (0x3fffusize - (WINDOW_PAYLOAD - 3)).div_ceil(WINDOW_PAYLOAD);
+pub(crate) const WINDOWS: usize = 1 + (0x3fffusize - (WINDOW_PAYLOAD - 3)).div_ceil(WINDOW_PAYLOAD);
 
-pub struct Batch {
+pub(crate) struct Batch {
     pub binding: Binding,
     pub admitted: Admitted,
     pub frames: KVec<Frame>,
@@ -502,7 +510,7 @@ pub struct Batch {
 /// incarnations, and commit replay exactly once for hardware-split MSDUs.
 /// No skb escapes until all native packet owners have been released.
 /// Mesh and reinjected fragment traffic use their own admission routes.
-pub fn prepare_mpdu<K: AsRef<[u8]>>(
+pub(crate) fn prepare_mpdu<K: AsRef<[u8]>>(
     complete: Complete,
     registry: &Registry<'_>,
     tables: &mut KeyTables<'_, K>,

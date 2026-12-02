@@ -27,7 +27,7 @@ use wireless_ath12k::{
 use super::{
     ce,
     irq::{self, IrqSave},
-    refill, streaming,
+    platform_irq, refill, streaming,
 };
 
 const COMPLETION_BATCH: u32 = 32;
@@ -43,13 +43,13 @@ type Scratch<T> = KVec<Option<T>>;
 /// dispatch HTC or raw HTT, or request polling of a poll-only TX pipe.
 /// Fault notification may originate in hard IRQ context; it must only
 /// enqueue recovery, never synchronously join or acquire sleeping locks.
-pub trait Handler: Send + Sync + 'static {
+pub(crate) trait Handler: Send + Sync + 'static {
     fn receive(&self, packet: CpuReceived<streaming::CpuPacket>) -> Option<u8>;
     fn fault(&self, pipe: Option<Identity>, reason: Fault);
 }
 
 #[derive(Debug)]
-pub enum Fault {
+pub(crate) enum Fault {
     Owner(ce_owner::Error),
     Ring(RingError),
     Synchronize(Error),
@@ -60,7 +60,7 @@ pub enum Fault {
 }
 
 #[derive(Default)]
-pub struct Owners {
+pub(crate) struct Owners {
     pub tx: Option<ce::Tx>,
     pub rx: Option<ce::Rx>,
 }
@@ -412,7 +412,7 @@ impl<H: Handler> Core<H> {
 
     /// Initial RX posting or a refill after a receive completion. Update
     /// the device's single delayed retry with the real remaining debt.
-    pub fn replenish(
+    pub(crate) fn replenish(
         &self,
         identity: Identity,
         reporter: &refill::Reporter<RefillService<H>>,
@@ -434,7 +434,7 @@ impl<H: Handler> Core<H> {
 
     /// Close all admission, then serialize against any in-flight ring
     /// operations. The IRQ/refill owners still have to mask and join.
-    pub fn close(&self) -> Result<(), ce_owner::Error> {
+    pub(crate) fn close(&self) -> Result<(), ce_owner::Error> {
         self.open.store(false, Ordering::Release);
         for pipe in &self.pipes {
             let mut state = pipe.state.lock();
@@ -451,7 +451,7 @@ impl<H: Handler> Core<H> {
     /// Detach one pipe after callbacks are joined and group DMA is fenced.
     /// Retain all coherent allocations in output for the later group
     /// resource-release phase, including on partial retirement failure.
-    pub fn drain(
+    pub(crate) fn drain(
         &self,
         identity: Identity,
         proof: &Quiesced,
@@ -485,7 +485,7 @@ impl<H: Handler> Core<H> {
 }
 
 /// Exact retired coherent resources; nothing is freed during drain.
-pub struct Retired {
+pub(crate) struct Retired {
     identity: Identity,
     source: Option<ce::Armed>,
     destination: Option<ce::Armed>,
@@ -493,7 +493,7 @@ pub struct Retired {
 }
 
 impl Retired {
-    pub const fn new(identity: Identity) -> Self {
+    pub(crate) const fn new(identity: Identity) -> Self {
         Self {
             identity,
             source: None,
@@ -548,7 +548,7 @@ impl Retired {
 
     /// Release only in the group resource-release phase. A rejected
     /// allocation remains in its slot for retry.
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if !proof.quiesced().contains(self.identity.boot) {
             return Err(EINVAL);
         }
@@ -567,7 +567,7 @@ impl Retired {
 struct RefillService<H: Handler>(Arc<Core<H>>);
 
 impl<H: Handler> RefillService<H> {
-    pub fn new(core: Arc<Core<H>>) -> Self {
+    pub(crate) fn new(core: Arc<Core<H>>) -> Self {
         Self(core)
     }
 }
@@ -590,7 +590,7 @@ struct InterruptService<H: Handler> {
 }
 
 impl<H: Handler> InterruptService<H> {
-    pub fn new(core: Arc<Core<H>>, reporter: refill::Reporter<RefillService<H>>) -> Self {
+    pub(crate) fn new(core: Arc<Core<H>>, reporter: refill::Reporter<RefillService<H>>) -> Self {
         Self { core, reporter }
     }
 
@@ -644,7 +644,7 @@ impl<H: Handler> irq::Service for InterruptService<H> {
 /// Whole-device HIF ownership. Registration is transactional with respect
 /// to the initialized DMA owners. The platform retains this value through
 /// partial startup failure and through the complete group shutdown.
-pub struct Hif<H: Handler> {
+pub(crate) struct Hif<H: Handler> {
     boot: BootIdentity,
     core: Arc<Core<H>>,
     irqs: irq::Irqs<InterruptService<H>>,
@@ -671,13 +671,14 @@ impl<H: Handler> Hif<H> {
     /// The caller retains the exact DMA-capable device configuration, the
     /// assigned exclusive IRQ inventory and MMIO resources for the full
     /// boot epoch. Drop/join occur in process context, never in callbacks.
-    pub unsafe fn register(
-        boot: BootIdentity,
-        device: streaming::DeviceRef,
-        lines: ce_irq::Lines,
+    pub(crate) unsafe fn register(
+        interrupts: &platform_irq::Armed,
         handler: H,
         input: &mut [Owners; PIPE_COUNT],
     ) -> Result<Self> {
+        let boot = interrupts.boot();
+        let device = interrupts.device().clone();
+        let lines = interrupts.routing().ce();
         Core::<H>::validate(boot, input)?;
         let mut retired = KVec::with_capacity(PIPE_COUNT, GFP_KERNEL)?;
         for index in 0..PIPE_COUNT {
@@ -707,7 +708,7 @@ impl<H: Handler> Hif<H> {
     /// Start the actual CE IRQ path and initial RX posting. Allocation
     /// pressure is handled by the single reference-interval retry. Fatal
     /// setup failures close admission while retaining every hardware owner.
-    pub fn start(&mut self, device: &mut ce_hw::Device<'_>) -> Result<ce_hw::Ready, Fault> {
+    pub(crate) fn start(&mut self, device: &mut ce_hw::Device<'_>) -> Result<ce_hw::Ready, Fault> {
         if self.phase != Phase::Initial {
             return Err(Fault::Owner(ce_owner::Error::Inactive));
         }
@@ -748,7 +749,7 @@ impl<H: Handler> Hif<H> {
     /// Publish under the caller's serialized transport owner. For CE4,
     /// schedule a bounded poll even at low traffic; high occupancy and
     /// incoming HTC events request immediate service.
-    pub fn submit(
+    pub(crate) fn submit(
         &self,
         identity: Identity,
         transport: &mut Transport,
@@ -767,14 +768,14 @@ impl<H: Handler> Hif<H> {
     }
 
     /// Close all new ring/packet admission before masking physical IRQs.
-    pub fn close_admission(&mut self) -> Result<(), ce_owner::Error> {
+    pub(crate) fn close_admission(&mut self) -> Result<(), ce_owner::Error> {
         self.phase = Phase::Closed;
         let result = self.core.close();
         self.refill.close();
         result
     }
 
-    pub fn mask_interrupts(&mut self) -> Result {
+    pub(crate) fn mask_interrupts(&mut self) -> Result {
         if self.phase != Phase::Closed {
             return Err(EINVAL);
         }
@@ -784,7 +785,7 @@ impl<H: Handler> Hif<H> {
 
     /// Join the exact registered callbacks and delayed work. The platform
     /// separately joins external ingress, NAPI, QRTR and firmware callbacks.
-    pub fn join(&mut self) -> Result {
+    pub(crate) fn join(&mut self) -> Result {
         let closed = self.closed.as_ref().ok_or(EINVAL)?;
         let irq_result = self.irqs.join(closed);
         let refill_result = self.refill.join();
@@ -794,8 +795,14 @@ impl<H: Handler> Hif<H> {
         Ok(())
     }
 
-    pub const fn boot(&self) -> BootIdentity {
+    pub(crate) const fn boot(&self) -> BootIdentity {
         self.boot
+    }
+
+    pub(super) fn uses_interrupts(&self, interrupts: &platform_irq::Armed) -> bool {
+        self.boot == interrupts.boot()
+            && self.core.device.raw() == interrupts.device().raw()
+            && self.irqs.lines() == interrupts.routing().ce()
     }
 
     pub(super) fn handler(&self) -> &H {
@@ -804,7 +811,7 @@ impl<H: Handler> Hif<H> {
 
     /// Retire every pipe into the HIF's own fixed resource inventory.
     /// No new allocation and no release of coherent memory occurs here.
-    pub fn drain(&mut self, proof: &Quiesced) -> Result<(), ce_owner::Error> {
+    pub(crate) fn drain(&mut self, proof: &Quiesced) -> Result<(), ce_owner::Error> {
         if !self.joined {
             return Err(ce_owner::Error::RingBusy);
         }
@@ -819,7 +826,7 @@ impl<H: Handler> Hif<H> {
     }
 
     /// Coherent resources remain with the HIF until group-wide release.
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if !self.drained || !proof.quiesced().contains(self.boot) {
             return Err(EINVAL);
         }

@@ -4,11 +4,7 @@
 //! for packet claims, link processing and refill. Delivery and command
 //! callbacks run after copied ring descriptors have been released.
 
-use super::{
-    ce,
-    packets::{self, RxPacket},
-    spt,
-};
+use super::{ce, packets::RxPacket, spt};
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     cookie_pool,
@@ -79,7 +75,7 @@ pub(super) fn vacant<T>(count: usize) -> Result<KVVec<Option<T>>> {
     Ok(values)
 }
 
-pub struct Slots<T>(pub(super) KVVec<Option<T>>);
+pub(crate) struct Slots<T>(pub(super) KVVec<Option<T>>);
 impl<T> AsRef<[Option<T>]> for Slots<T> {
     fn as_ref(&self) -> &[Option<T>] {
         self.0.as_slice()
@@ -94,7 +90,7 @@ impl<T> AsMut<[Option<T>]> for Slots<T> {
 /// Poll report separates packet budget from physical descriptor work.
 /// Any read fault leaves the failed ring entry pending for retry/recovery.
 #[derive(Debug)]
-pub struct Report {
+pub(crate) struct Report {
     pub descriptors: u32,
     pub packets: u32,
     pub invalid: u32,
@@ -102,7 +98,7 @@ pub struct Report {
     pub fault: Option<ReadFault>,
 }
 
-pub struct RxRing {
+pub(crate) struct RxRing {
     worker: Option<Worker>,
     group: Arc<Routing>,
     assembler: rx_msdu::Assembler<RxPacket, Slots<rx_owner::CpuBuffer<RxPacket>>>,
@@ -110,17 +106,17 @@ pub struct RxRing {
 }
 
 impl RxRing {
-    pub fn identity(&self) -> Option<(BootIdentity, Role)> {
+    pub(crate) fn identity(&self) -> Option<(BootIdentity, Role)> {
         self.worker
             .as_ref()
             .map(|worker| (worker.boot(), worker.role()))
     }
 
-    pub fn uses_routing(&self, routing: &Arc<Routing>) -> bool {
+    pub(crate) fn uses_routing(&self, routing: &Arc<Routing>) -> bool {
         Arc::ptr_eq(&self.group, routing)
     }
 
-    pub fn bind(
+    pub(crate) fn bind(
         bindings: &mut ce::UmacBindings<'_>,
         role: Role,
         allocation: &mut Option<ce::Armed>,
@@ -146,7 +142,7 @@ impl RxRing {
         })
     }
 
-    pub fn poll<I: rx_poll::Io<Packet = RxPacket>>(
+    pub(crate) fn poll<I: rx_poll::Io<Packet = RxPacket>>(
         &mut self,
         budget: &mut rx_poll::Budget,
         debt: &mut rx_poll::Debt,
@@ -213,7 +209,7 @@ impl RxRing {
         })
     }
 
-    pub fn drain(&mut self, proof: &Quiesced) -> Result {
+    pub(crate) fn drain(&mut self, proof: &Quiesced) -> Result {
         if !self.group.covers(proof) {
             return Err(EINVAL);
         }
@@ -223,7 +219,7 @@ impl RxRing {
         Ok(())
     }
 
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if !self.group.covers(proof.quiesced()) {
             return Err(EINVAL);
         }
@@ -233,7 +229,7 @@ impl RxRing {
 
 pub(super) type TxResult<T> = core::result::Result<tx_owner::Retirement<T>, cookie_pool::Error>;
 
-pub trait TxSink<T> {
+pub(crate) trait TxSink<T> {
     fn retire(&mut self, outcome: TxResult<T>);
     fn notification(&mut self, completion: wbm::Completion);
     fn invalid(&mut self, completion: wbm::Completion, reason: wireless_ath12k::cookie::Error);
@@ -241,7 +237,7 @@ pub trait TxSink<T> {
 
 /// Claims are performed under the TX pool's short exclusive access.
 /// Retirement, notifications and DMA unmapping remain outside that lock.
-pub trait TxAccess<T>: TxSink<T> {
+pub(crate) trait TxAccess<T>: TxSink<T> {
     fn boot(&self) -> BootIdentity;
 
     fn claim_batch(
@@ -251,7 +247,7 @@ pub trait TxAccess<T>: TxSink<T> {
     ) -> Result<usize>;
 }
 
-pub struct TxRing<T> {
+pub(crate) struct TxRing<T> {
     worker: Option<Worker>,
     directory: spt::OwnedDirectory,
     records: KVVec<Option<TxRecord>>,
@@ -260,17 +256,17 @@ pub struct TxRing<T> {
 }
 
 impl<T> TxRing<T> {
-    pub fn identity(&self) -> Option<(BootIdentity, Role)> {
+    pub(crate) fn identity(&self) -> Option<(BootIdentity, Role)> {
         self.worker
             .as_ref()
             .map(|worker| (worker.boot(), worker.role()))
     }
 
-    pub fn directory(&self) -> &spt::OwnedDirectory {
+    pub(crate) fn directory(&self) -> &spt::OwnedDirectory {
         &self.directory
     }
 
-    pub fn bind(
+    pub(crate) fn bind(
         bindings: &mut ce::UmacBindings<'_>,
         role: Role,
         allocation: &mut Option<ce::Armed>,
@@ -295,7 +291,7 @@ impl<T> TxRing<T> {
     }
 
     /// TX completion processing is independent of the RX/NAPI packet budget.
-    pub fn poll(&mut self, limit: u32, sink: &mut impl TxAccess<T>) -> Result<Report> {
+    pub(crate) fn poll(&mut self, limit: u32, sink: &mut impl TxAccess<T>) -> Result<Report> {
         let worker = self.worker.as_mut().ok_or(EINVAL)?;
         if worker.boot() != sink.boot() {
             return Err(EINVAL);
@@ -355,7 +351,11 @@ impl<T> TxRing<T> {
         })
     }
 
-    pub fn drain(&mut self, proof: &Quiesced, mut retire: impl FnMut(TxResult<T>)) -> Result {
+    pub(crate) fn drain(
+        &mut self,
+        proof: &Quiesced,
+        mut retire: impl FnMut(TxResult<T>),
+    ) -> Result {
         if !proof.contains(self.directory.boot()) {
             return Err(EINVAL);
         }
@@ -369,25 +369,26 @@ impl<T> TxRing<T> {
         Ok(())
     }
 
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         release(&mut self.worker, proof)
     }
 }
 
-pub type CommandRing = reo::CommandRing<ce::Source, reo::Ticket, Slots<reo::Pending<reo::Ticket>>>;
+pub(crate) type CommandRing =
+    reo::CommandRing<ce::Source, reo::Ticket, Slots<reo::Pending<reo::Ticket>>>;
 
-pub struct Command {
+pub(crate) struct Command {
     boot: BootIdentity,
     ring: Option<CommandRing>,
     retired: Option<ce::Armed>,
 }
 
 impl Command {
-    pub const fn boot(&self) -> BootIdentity {
+    pub(crate) const fn boot(&self) -> BootIdentity {
         self.boot
     }
 
-    pub fn bind(
+    pub(crate) fn bind(
         bindings: &mut ce::UmacBindings<'_>,
         allocation: &mut Option<ce::Armed>,
     ) -> Result<Self> {
@@ -414,11 +415,11 @@ impl Command {
         }
     }
 
-    pub fn ring(&mut self) -> Result<&mut CommandRing> {
+    pub(crate) fn ring(&mut self) -> Result<&mut CommandRing> {
         self.ring.as_mut().ok_or(EINVAL)
     }
 
-    pub fn drain(
+    pub(crate) fn drain(
         &mut self,
         proof: &Quiesced,
         retire: impl FnMut(reo::Aborted<reo::Ticket>),
@@ -441,7 +442,7 @@ impl Command {
         Ok(())
     }
 
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if self.ring.is_some() {
             return Err(EBUSY);
         }
@@ -449,24 +450,24 @@ impl Command {
     }
 }
 
-pub enum StatusFailure {
+pub(crate) enum StatusFailure {
     Wire(reo_wire::Error),
     Owner(reo::Error),
 }
 
-pub struct Status {
+pub(crate) struct Status {
     worker: Option<Worker>,
     scratch: KVVec<Option<dp_poll::StatusRecord>>,
 }
 
 impl Status {
-    pub fn identity(&self) -> Option<(BootIdentity, Role)> {
+    pub(crate) fn identity(&self) -> Option<(BootIdentity, Role)> {
         self.worker
             .as_ref()
             .map(|worker| (worker.boot(), worker.role()))
     }
 
-    pub fn bind(
+    pub(crate) fn bind(
         bindings: &mut ce::UmacBindings<'_>,
         allocation: &mut Option<ce::Armed>,
     ) -> Result<Self> {
@@ -480,7 +481,7 @@ impl Status {
 
     /// Positive-budget NAPI services this finite status snapshot before
     /// ordinary RX/exception work, irrespective of the RX packet quota.
-    pub fn poll(
+    pub(crate) fn poll(
         &mut self,
         budget: u32,
         command: &mut Command,
@@ -537,7 +538,7 @@ impl Status {
         })
     }
 
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         release(&mut self.worker, proof)
     }
 }
@@ -545,7 +546,7 @@ impl Status {
 /// Exception entries are delivered one at a time because a link chain may
 /// consume several RX buffers. The caller retains the active chain, link
 /// returns and any fragment state until it explicitly resolves the entry.
-pub struct ExceptionRing {
+pub(crate) struct ExceptionRing {
     worker: Option<Worker>,
     group: Arc<Routing>,
     pending: Option<dp_poll::Exception>,
@@ -555,17 +556,17 @@ pub struct ExceptionRing {
 }
 
 impl ExceptionRing {
-    pub fn identity(&self) -> Option<(BootIdentity, Role)> {
+    pub(crate) fn identity(&self) -> Option<(BootIdentity, Role)> {
         self.worker
             .as_ref()
             .map(|worker| (worker.boot(), worker.role()))
     }
 
-    pub fn uses_routing(&self, routing: &Arc<Routing>) -> bool {
+    pub(crate) fn uses_routing(&self, routing: &Arc<Routing>) -> bool {
         Arc::ptr_eq(&self.group, routing)
     }
 
-    pub fn bind(
+    pub(crate) fn bind(
         bindings: &mut ce::UmacBindings<'_>,
         allocation: &mut Option<ce::Armed>,
         group: Arc<Routing>,
@@ -588,7 +589,7 @@ impl ExceptionRing {
     /// A handler must either finish the entry and charge its actual buffer
     /// count or retain it (including any partially acquired link chain).
     /// Never read a second exception while ownership of the first is unclear.
-    pub fn poll(
+    pub(crate) fn poll(
         &mut self,
         budget: &mut rx_poll::Budget,
         debt: &mut rx_poll::Debt,
@@ -665,15 +666,15 @@ impl ExceptionRing {
 
     /// A process-context work item must service this request before
     /// rescheduling NAPI. Never grow KVVec storage from the softirq.
-    pub fn growth(&self) -> Option<super::exception::Growth> {
+    pub(crate) fn growth(&self) -> Option<super::exception::Growth> {
         self.handler.growth()
     }
 
-    pub fn grow(&mut self) -> Result {
+    pub(crate) fn grow(&mut self) -> Result {
         self.handler.grow()
     }
 
-    pub fn drain(&mut self, proof: &Quiesced) -> Result {
+    pub(crate) fn drain(&mut self, proof: &Quiesced) -> Result {
         if !self.group.covers(proof) {
             return Err(EINVAL);
         }
@@ -684,7 +685,7 @@ impl ExceptionRing {
         Ok(())
     }
 
-    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+    pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if !self.group.covers(proof.quiesced()) {
             return Err(EINVAL);
         }

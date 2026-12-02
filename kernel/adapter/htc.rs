@@ -35,14 +35,14 @@ use super::{
 /// work. It must not synchronously join CE work or destroy the HIF from a
 /// callback. Fault notification may occur in hard IRQ context and must be
 /// nonblocking, including if publication still holds the transport lock.
-pub trait Protocol: Send + Sync + 'static {
+pub(crate) trait Protocol: Send + Sync + 'static {
     fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
     fn rejected(&self, boot: BootIdentity, reason: htc_ingress::Error);
     fn fault(&self, boot: BootIdentity, reason: Fault);
 }
 
 #[derive(Debug)]
-pub enum Fault {
+pub(crate) enum Fault {
     Hif {
         pipe: Option<Identity>,
         reason: service::Fault,
@@ -56,7 +56,7 @@ pub enum Fault {
 }
 
 #[derive(Debug)]
-pub enum PrepareError {
+pub(crate) enum PrepareError {
     Ingress(htc_ingress::Error),
     /// On a failed mapping, cancellation normally succeeds. If the
     /// reservation cannot be cancelled, return its unique owner.
@@ -79,7 +79,7 @@ impl From<transport::Error> for PrepareError {
 }
 
 #[derive(Debug)]
-pub enum PublishError {
+pub(crate) enum PublishError {
     Ingress(htc_ingress::Error),
     Ring(ce_owner::IoError<ring_io::Error<Error>>),
     AlreadyPublished,
@@ -87,7 +87,7 @@ pub enum PublishError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Ticket {
+pub(crate) enum Ticket {
     Startup(ControlTicket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
@@ -97,18 +97,18 @@ pub enum Ticket {
 /// reservation. A failed submission leaves this owner intact for retry or
 /// cancellation; a successful submission consumes only the mapped packet.
 #[must_use = "publish or cancel the mapped packet before abandoning this boot"]
-pub struct Pending {
+pub(crate) struct Pending {
     identity: Identity,
     send: Option<HtcSend<streaming::Tx>>,
     ticket: Option<Ticket>,
 }
 
 impl Pending {
-    pub const fn ticket(&self) -> Option<Ticket> {
+    pub(crate) const fn ticket(&self) -> Option<Ticket> {
         self.ticket
     }
 
-    pub const fn pending(&self) -> bool {
+    pub(crate) const fn pending(&self) -> bool {
         self.send.is_some()
     }
 }
@@ -126,7 +126,7 @@ struct Shared<P: Protocol> {
 
 /// One shared ingress controller per physical device boot. Clones refer
 /// to the same lock, reservations and protocol dispatcher.
-pub struct Controller<P: Protocol> {
+pub(crate) struct Controller<P: Protocol> {
     shared: Arc<Shared<P>>,
 }
 
@@ -139,7 +139,7 @@ impl<P: Protocol> Clone for Controller<P> {
 }
 
 impl<P: Protocol> Controller<P> {
-    pub fn new(
+    pub(crate) fn new(
         boot: BootIdentity,
         device: DeviceRef,
         peers: &super::peer_group::Group,
@@ -156,7 +156,7 @@ impl<P: Protocol> Controller<P> {
                 peers: peers.clone(),
                 closed: AtomicBool::new(false),
                 ingress <- Lock::new(
-                    Ingress::new(boot),
+                    Ingress::new(*boot),
                     kernel::c_str!("wireless-redox-htc-ingress"),
                     kernel::static_lock_class!(),
                 ),
@@ -182,7 +182,7 @@ impl<P: Protocol> Controller<P> {
 
     /// The caller owns the firmware session and has confirmed HIF startup.
     /// No new Ready is needed if one arrived before that confirmation.
-    pub fn activate(
+    pub(crate) fn activate(
         &self,
         boot: &mut Boot<'_>,
         origin: qmi_session::Identity,
@@ -195,7 +195,7 @@ impl<P: Protocol> Controller<P> {
     /// Reserve the next mandatory HTC command and map it outside the lock.
     /// The returned ticket identifies a connection timeout only after
     /// successful publication. Setup-complete has no firmware response.
-    pub fn prepare_control(&self) -> core::result::Result<Option<Pending>, PrepareError> {
+    pub(crate) fn prepare_control(&self) -> core::result::Result<Option<Pending>, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
@@ -222,7 +222,7 @@ impl<P: Protocol> Controller<P> {
 
     /// Map the discovered WMI INIT after HAL and REO setup has completed.
     /// The same CE publication transaction advances its response barrier.
-    pub fn prepare_init(
+    pub(crate) fn prepare_init(
         &self,
         hardware: &dp_hw::Initialized,
         idle: &super::ce::IdleBanks,
@@ -256,7 +256,7 @@ impl<P: Protocol> Controller<P> {
     }
 
     /// Observe the accepted radio only after Unified Ready, not INIT TX.
-    pub fn radio_ready(
+    pub(crate) fn radio_ready(
         &self,
     ) -> core::result::Result<Option<transport::RadioReady>, htc_ingress::Error> {
         let mut ingress = self.shared.ingress.lock();
@@ -267,7 +267,7 @@ impl<P: Protocol> Controller<P> {
     /// Negotiate the target HTT protocol after firmware accepted WMI INIT.
     /// Metadata is selected by the platform operating mode, not the WMI
     /// RX peer metadata version (these are independent wire formats).
-    pub fn prepare_htt_version(
+    pub(crate) fn prepare_htt_version(
         &self,
         metadata: htt::MetadataVersion,
     ) -> core::result::Result<Pending, PrepareError> {
@@ -295,7 +295,7 @@ impl<P: Protocol> Controller<P> {
     }
 
     /// Expose the accepted version for firmware ring setup.
-    pub fn htt_version(
+    pub(crate) fn htt_version(
         &self,
     ) -> core::result::Result<Option<transport::HttVersion>, htc_ingress::Error> {
         let mut ingress = self.shared.ingress.lock();
@@ -304,7 +304,7 @@ impl<P: Protocol> Controller<P> {
     }
 
     /// Bind the initialized coherent RXDMA/monitor inventory.
-    pub fn begin_lmac(
+    pub(crate) fn begin_lmac(
         &self,
         rings: &dp_lmac::Initialized,
         cookies: &super::spt::ArmedGroup,
@@ -322,7 +322,7 @@ impl<P: Protocol> Controller<P> {
 
     /// Map the next ring or RX filter command outside the transport lock.
     /// These commands complete on publication, not a firmware ACK.
-    pub fn prepare_lmac(&self) -> core::result::Result<Option<Pending>, PrepareError> {
+    pub(crate) fn prepare_lmac(&self) -> core::result::Result<Option<Pending>, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
@@ -347,7 +347,7 @@ impl<P: Protocol> Controller<P> {
 
     /// Publication is not hardware readiness. Packet workers still need
     /// their actual initialized rings, cookie tables and buffer owners.
-    pub fn lmac_published(&self) -> core::result::Result<bool, htc_ingress::Error> {
+    pub(crate) fn lmac_published(&self) -> core::result::Result<bool, htc_ingress::Error> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
         Ok(ingress.transport_mut()?.lmac_published())
@@ -355,7 +355,7 @@ impl<P: Protocol> Controller<P> {
 
     /// Snapshot this member's acknowledged peer resource budget. The group
     /// owner installs storage only when every expected member has replied.
-    pub fn peer_member(&self) -> core::result::Result<peer::Member, PrepareError> {
+    pub(crate) fn peer_member(&self) -> core::result::Result<peer::Member, PrepareError> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
         let ready = ingress
@@ -366,7 +366,7 @@ impl<P: Protocol> Controller<P> {
     }
 
     /// Allocate an incarnation under the initialized radio's VDEV limit.
-    pub fn allocate_vdev(&self) -> core::result::Result<VifTarget, PrepareError> {
+    pub(crate) fn allocate_vdev(&self) -> core::result::Result<VifTarget, PrepareError> {
         self.shared.peers.with_peers(|peers| {
             peers
                 .ok_or(transport::Error::PeerRegistryRequired)?
@@ -378,7 +378,10 @@ impl<P: Protocol> Controller<P> {
         })
     }
 
-    pub fn vdev_state(&self, target: VifTarget) -> core::result::Result<vdev::State, PrepareError> {
+    pub(crate) fn vdev_state(
+        &self,
+        target: VifTarget,
+    ) -> core::result::Result<vdev::State, PrepareError> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
         Ok(ingress.transport_mut()?.vdev_state(target)?)
@@ -386,7 +389,7 @@ impl<P: Protocol> Controller<P> {
 
     /// Call only after dependent peers/packets, WMI events and deferred
     /// readers of this VIF have been drained by the owning platform.
-    pub fn release_vdev_drained(
+    pub(crate) fn release_vdev_drained(
         &self,
         target: VifTarget,
     ) -> core::result::Result<(), PrepareError> {
@@ -402,7 +405,7 @@ impl<P: Protocol> Controller<P> {
 
     /// Map the typed VDEV frame outside the transport lock. Its lifecycle
     /// ticket and HTC credits retire in the same CE doorbell transaction.
-    pub fn prepare_vdev(
+    pub(crate) fn prepare_vdev(
         &self,
         command: vdev::Command<'_>,
     ) -> core::result::Result<Pending, PrepareError> {
@@ -431,7 +434,7 @@ impl<P: Protocol> Controller<P> {
 
     /// Reserve the exact group link transition and HTC credits, then map
     /// outside both group and device ingress locks.
-    pub fn prepare_peer(
+    pub(crate) fn prepare_peer(
         &self,
         command: peer::Command<'_>,
     ) -> core::result::Result<Pending, PrepareError> {
@@ -461,7 +464,7 @@ impl<P: Protocol> Controller<P> {
 
     /// Reserve service credits and map the full encoded HTC frame outside
     /// the transport lock. The pipe comes from the negotiated binding.
-    pub fn prepare_service(
+    pub(crate) fn prepare_service(
         &self,
         endpoint: Endpoint,
         payload: &[u8],
@@ -540,7 +543,7 @@ impl<P: Protocol> Controller<P> {
     /// Publish at most one mapped packet. Ring-full and descriptor failures
     /// preserve the complete input, not just its reservation. The actual
     /// HIF doorbell consumes transport ownership before notifying the caller.
-    pub fn publish(
+    pub(crate) fn publish(
         &self,
         hif: &Hif<Self>,
         pending: &mut Pending,
@@ -569,7 +572,7 @@ impl<P: Protocol> Controller<P> {
     /// Cancel only an unpublished packet, including after closure. Drop
     /// its DMA mapping outside the transport lock. A rejected cancellation
     /// restores the whole pending packet so the caller may retire it later.
-    pub fn cancel(&self, pending: &mut Pending) -> core::result::Result<(), PublishError> {
+    pub(crate) fn cancel(&self, pending: &mut Pending) -> core::result::Result<(), PublishError> {
         if pending.identity.boot != self.shared.boot {
             return Err(PublishError::WrongBoot);
         }
@@ -599,7 +602,10 @@ impl<P: Protocol> Controller<P> {
     }
 
     /// Fault only the exact published control operation that timed out.
-    pub fn timeout(&self, ticket: ControlTicket) -> core::result::Result<(), htc_ingress::Error> {
+    pub(crate) fn timeout(
+        &self,
+        ticket: ControlTicket,
+    ) -> core::result::Result<(), htc_ingress::Error> {
         {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
@@ -609,7 +615,7 @@ impl<P: Protocol> Controller<P> {
         Ok(())
     }
 
-    pub fn vdev_timeout(
+    pub(crate) fn vdev_timeout(
         &self,
         ticket: vdev::Ticket,
     ) -> core::result::Result<(), htc_ingress::Error> {
@@ -623,7 +629,7 @@ impl<P: Protocol> Controller<P> {
     }
 
     /// Fence this boot for an exact unresolved published peer operation.
-    pub fn peer_timeout(
+    pub(crate) fn peer_timeout(
         &self,
         ticket: peer::Ticket,
     ) -> core::result::Result<(), htc_ingress::Error> {
@@ -641,7 +647,7 @@ impl<P: Protocol> Controller<P> {
         Ok(())
     }
 
-    pub fn boot(&self) -> BootIdentity {
+    pub(crate) fn boot(&self) -> BootIdentity {
         self.shared.boot
     }
 
@@ -655,7 +661,7 @@ impl<P: Protocol> Controller<P> {
 
     /// Close transport admission, then the platform closes and joins HIF
     /// and all protocol work before fencing/draining the hardware owners.
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         self.shared.closed.store(true, Ordering::Release);
         self.shared.ingress.lock().close();
     }

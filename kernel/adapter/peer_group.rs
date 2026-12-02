@@ -57,13 +57,13 @@ struct Shared {
 
 /// The sole group registry authority. Clones share both storage and lock.
 #[derive(Clone)]
-pub struct Group {
+pub(crate) struct Group {
     shared: Arc<Shared>,
 }
 
 impl Group {
     /// Bind the physical inventory before creating the radio controllers.
-    pub fn new(inventory: &Inventory) -> Result<Self> {
+    pub(crate) fn new(inventory: &Inventory) -> Result<Self> {
         let shared = Arc::pin_init(
             pin_init!(Shared {
                 storage <- Lock::new(Authority::new(inventory), kernel::c_str!("wireless-redox-group-peers"), kernel::static_lock_class!()),
@@ -82,13 +82,13 @@ impl Group {
     }
 
     /// Reject a controller that does not belong to the current group epoch.
-    pub fn contains(&self, boot: wireless_ath12k::transport::BootIdentity) -> bool {
+    pub(crate) fn contains(&self, boot: wireless_ath12k::transport::BootIdentity) -> bool {
         self.shared.storage.lock().contains(boot)
     }
 
     /// Install peer storage after every radio acknowledges WMI INIT. Allocate
     /// before locking and drop any replaced empty storage after unlocking.
-    pub fn install(&self, members: &[Option<Member>; MAX_DEVICES]) -> Result {
+    pub(crate) fn install(&self, members: &[Option<Member>; MAX_DEVICES]) -> Result {
         let capacity = self
             .shared
             .storage
@@ -109,7 +109,7 @@ impl Group {
     /// Borrow the active registry under the group IRQ-save lock. No sleep,
     /// allocation, protocol callback or nested group acquisition is allowed.
     /// This is the outermost lock before HTC ingress and CE publication.
-    pub fn with_peers<R>(&self, f: impl FnOnce(Option<&mut Registry<'_>>) -> R) -> R {
+    pub(crate) fn with_peers<R>(&self, f: impl FnOnce(Option<&mut Registry<'_>>) -> R) -> R {
         let mut storage = self.shared.storage.lock();
         let mut view = storage.registry();
         f(view.as_mut())
@@ -117,12 +117,15 @@ impl Group {
 
     /// After closing admission, joining callbacks and draining station/key
     /// owners, retire the exact group epoch without discarding generations.
-    pub fn retire(&self, proof: &DevicesDrained<'_>) -> core::result::Result<(), peer::Error> {
+    pub(crate) fn retire(
+        &self,
+        proof: &DevicesDrained<'_>,
+    ) -> core::result::Result<(), peer::Error> {
         self.shared.storage.lock().retire(proof)
     }
 
     /// Begin the new boot before creating replacement controllers.
-    pub fn begin_restart(&self, restart: &Restart) -> core::result::Result<(), peer::Error> {
+    pub(crate) fn begin_restart(&self, restart: &Restart) -> core::result::Result<(), peer::Error> {
         self.shared.storage.lock().begin_restart(restart)
     }
 }
