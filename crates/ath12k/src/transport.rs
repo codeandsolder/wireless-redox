@@ -259,6 +259,14 @@ impl ReadyEvent {
         })
     }
 
+    #[must_use = "retain the original synchronized receive origin"]
+    pub const fn origin(&self) -> crate::ce_owner::Identity {
+        crate::ce_owner::Identity {
+            boot: self.boot,
+            pipe: self.pipe,
+        }
+    }
+
     /// Check the acknowledged boot and actual CE route before creating
     /// the transport, applying the Ready frame's credit trailer once.
     ///

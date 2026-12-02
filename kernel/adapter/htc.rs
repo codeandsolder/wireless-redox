@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Connect the native HTC ingress owner to the concrete CE service.
+//!
+//! Mapping and protocol dispatch occur outside IRQ-save locks. Publication
+//! holds the transport lock before the CE pipe lock. A hard-IRQ fault can
+//! close admission without acquiring either lock or calling into recovery
+//! synchronously. The platform joins all admitted callers before teardown.
+
+use core::{
+    num::NonZeroU16,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use kernel::{
+    prelude::*,
+    sync::{Arc, lock::Lock},
+};
+use wireless_ath12k::{
+    ce_owner::{self, CpuReceived, HtcSend, Identity},
+    firmware_boot::Boot,
+    htc::Endpoint,
+    htc_ingress::{self, Event, Ingress},
+    qmi_session, ring_io,
+    transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError},
+};
+
+use super::{
+    irq::IrqSave,
+    service::{self, Hif},
+    streaming::{self, CpuPacket, DeviceRef},
+};
+
+/// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
+/// work. It must not synchronously join CE work or destroy the HIF from a
+/// callback. Fault notification may occur in hard IRQ context and must be
+/// nonblocking, including if publication still holds the transport lock.
+pub trait Protocol: Send + Sync + 'static {
+    fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
+    fn rejected(&self, boot: BootIdentity, reason: htc_ingress::Error);
+    fn fault(&self, boot: BootIdentity, reason: Fault);
+}
+
+#[derive(Debug)]
+pub enum Fault {
+    Hif {
+        pipe: Option<Identity>,
+        reason: service::Fault,
+    },
+    Ingress(htc_ingress::Error),
+    Timeout(ControlTicket),
+}
+
+#[derive(Debug)]
+pub enum PrepareError {
+    Ingress(htc_ingress::Error),
+    /// On a failed mapping, cancellation normally succeeds. If the
+    /// reservation cannot be cancelled, return its unique owner.
+    Mapping {
+        reason: Error,
+        retirement: Option<RetirementError>,
+    },
+}
+
+impl From<htc_ingress::Error> for PrepareError {
+    fn from(reason: htc_ingress::Error) -> Self {
+        Self::Ingress(reason)
+    }
+}
+
+impl From<transport::Error> for PrepareError {
+    fn from(reason: transport::Error) -> Self {
+        Self::Ingress(htc_ingress::Error::Transport(reason))
+    }
+}
+
+#[derive(Debug)]
+pub enum PublishError {
+    Ingress(htc_ingress::Error),
+    Ring(ce_owner::IoError<ring_io::Error<Error>>),
+    AlreadyPublished,
+    WrongBoot,
+}
+
+/// A unique mapped but unpublished HTC packet, with the original credit
+/// reservation. A failed submission leaves this owner intact for retry or
+/// cancellation; a successful submission consumes only the mapped packet.
+#[must_use = "publish or cancel the mapped packet before abandoning this boot"]
+pub struct Pending {
+    identity: Identity,
+    send: Option<HtcSend<streaming::Tx>>,
+    ticket: Option<ControlTicket>,
+}
+
+impl Pending {
+    pub const fn ticket(&self) -> Option<ControlTicket> {
+        self.ticket
+    }
+
+    pub const fn pending(&self) -> bool {
+        self.send.is_some()
+    }
+}
+
+#[pin_data]
+struct Shared<P: Protocol> {
+    boot: BootIdentity,
+    device: DeviceRef,
+    protocol: P,
+    closed: AtomicBool,
+    #[pin]
+    ingress: Lock<Ingress, IrqSave>,
+}
+
+/// One shared ingress controller per physical device boot. Clones refer
+/// to the same lock, reservations and protocol dispatcher.
+pub struct Controller<P: Protocol> {
+    shared: Arc<Shared<P>>,
+}
+
+impl<P: Protocol> Clone for Controller<P> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<P: Protocol> Controller<P> {
+    pub fn new(boot: BootIdentity, device: DeviceRef, protocol: P) -> Result<Self> {
+        let shared = Arc::pin_init(
+            pin_init!(Shared {
+                boot,
+                device,
+                protocol,
+                closed: AtomicBool::new(false),
+                ingress <- Lock::new(
+                    Ingress::new(boot),
+                    kernel::c_str!("wireless-redox-htc-ingress"),
+                    kernel::static_lock_class!(),
+                ),
+            }),
+            GFP_KERNEL,
+        )?;
+        Ok(Self { shared })
+    }
+
+    fn admission(&self) -> core::result::Result<(), htc_ingress::Error> {
+        if self.shared.closed.load(Ordering::Acquire) {
+            Err(htc_ingress::Error::Closed)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn report_fault(&self, reason: Fault) {
+        if !self.shared.closed.swap(true, Ordering::AcqRel) {
+            self.shared.protocol.fault(self.shared.boot, reason);
+        }
+    }
+
+    /// The caller owns the firmware session and has confirmed HIF startup.
+    /// No new Ready is needed if one arrived before that confirmation.
+    pub fn activate(
+        &self,
+        boot: &mut Boot<'_>,
+        origin: qmi_session::Identity,
+    ) -> core::result::Result<bool, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        ingress.activate(boot, origin)
+    }
+
+    /// Reserve the next mandatory HTC command and map it outside the lock.
+    /// The returned ticket identifies a connection timeout only after
+    /// successful publication. Setup-complete has no firmware response.
+    pub fn prepare_control(&self) -> core::result::Result<Option<Pending>, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let pipe = ingress
+                .transport_mut()?
+                .binding(Endpoint::CONTROL)
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            let Some(frame) = ingress.next_control()? else {
+                return Ok(None);
+            };
+            (pipe, frame)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(pipe, Some(ticket), frame.into_reservation(), mapped)
+            .map(Some)
+    }
+
+    /// Reserve service credits and map the full encoded HTC frame outside
+    /// the transport lock. The pipe comes from the negotiated binding.
+    pub fn prepare_service(
+        &self,
+        endpoint: Endpoint,
+        payload: &[u8],
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, reservation) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let pipe = transport
+                .binding(endpoint)
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare(endpoint, payload.len())?)
+        };
+        let header = reservation.header().to_wire();
+        let mapped = self.map_parts(&header, payload);
+        self.finish_mapping(pipe, None, reservation, mapped)
+    }
+
+    fn map(&self, bytes: &[u8]) -> Result<ce_owner::Buffer<streaming::Tx>> {
+        self.map_parts(bytes, &[])
+    }
+
+    fn map_parts(&self, first: &[u8], second: &[u8]) -> Result<ce_owner::Buffer<streaming::Tx>> {
+        let extent = first.len().checked_add(second.len()).ok_or(EINVAL)?;
+        let bytes = NonZeroU16::new(u16::try_from(extent).map_err(|_| EINVAL)?).ok_or(EINVAL)?;
+        streaming::Tx::prepare(self.shared.device.clone(), bytes, |target| {
+            let (prefix, tail) = target.split_at_mut_checked(first.len()).ok_or(EINVAL)?;
+            prefix.copy_from_slice(first);
+            if tail.len() != second.len() {
+                return Err(EINVAL);
+            }
+            tail.copy_from_slice(second);
+            Ok(())
+        })
+    }
+
+    fn finish_mapping(
+        &self,
+        pipe: u8,
+        ticket: Option<ControlTicket>,
+        reservation: Reservation,
+        mapped: Result<ce_owner::Buffer<streaming::Tx>>,
+    ) -> core::result::Result<Pending, PrepareError> {
+        match mapped {
+            Ok(buffer) => Ok(Pending {
+                identity: Identity {
+                    boot: self.shared.boot,
+                    pipe,
+                },
+                send: Some(HtcSend {
+                    buffer,
+                    reservation,
+                }),
+                ticket,
+            }),
+            Err(reason) => {
+                let retirement = self.shared.ingress.lock().cancel(reservation).err();
+                Err(PrepareError::Mapping { reason, retirement })
+            }
+        }
+    }
+
+    /// Publish at most one mapped packet. Ring-full and descriptor failures
+    /// preserve the complete input, not just its reservation. The actual
+    /// HIF doorbell consumes transport ownership before notifying the caller.
+    pub fn publish(
+        &self,
+        hif: &Hif<Self>,
+        pending: &mut Pending,
+    ) -> core::result::Result<bool, PublishError> {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        if pending.send.is_none() {
+            return Err(PublishError::AlreadyPublished);
+        }
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().map_err(PublishError::Ingress)?;
+        let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+        hif.submit(
+            pending.identity,
+            transport,
+            core::slice::from_mut(&mut pending.send),
+        )
+        .map(|count| count != 0)
+        .map_err(PublishError::Ring)
+    }
+
+    /// Cancel only an unpublished packet, including after closure. Drop
+    /// its DMA mapping outside the transport lock. A rejected cancellation
+    /// restores the whole pending packet so the caller may retire it later.
+    pub fn cancel(&self, pending: &mut Pending) -> core::result::Result<(), PublishError> {
+        if pending.identity.boot != self.shared.boot {
+            return Err(PublishError::WrongBoot);
+        }
+        let HtcSend {
+            buffer,
+            reservation,
+        } = pending.send.take().ok_or(PublishError::AlreadyPublished)?;
+        let cancelled = self.shared.ingress.lock().cancel(reservation);
+        match cancelled {
+            Ok(()) => {
+                drop(buffer);
+                Ok(())
+            }
+            Err(error) => {
+                pending.send = Some(HtcSend {
+                    buffer,
+                    reservation: error.reservation,
+                });
+                Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                    error.reason,
+                )))
+            }
+        }
+    }
+
+    /// Fault only the exact published control operation that timed out.
+    pub fn timeout(&self, ticket: ControlTicket) -> core::result::Result<(), htc_ingress::Error> {
+        {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            ingress.timeout(ticket)?;
+        }
+        self.report_fault(Fault::Timeout(ticket));
+        Ok(())
+    }
+
+    /// Close transport admission, then the platform closes and joins HIF
+    /// and all protocol work before fencing/draining the hardware owners.
+    pub fn close(&self) {
+        self.shared.closed.store(true, Ordering::Release);
+        self.shared.ingress.lock().close();
+    }
+}
+
+impl<P: Protocol> service::Handler for Controller<P> {
+    fn receive(&self, packet: CpuReceived<CpuPacket>) -> Option<u8> {
+        let (received, terminal) = {
+            let mut ingress = self.shared.ingress.lock();
+            if self.admission().is_err() {
+                drop(ingress);
+                drop(packet);
+                return None;
+            }
+            let received = ingress.receive(packet, CpuPacket::bytes);
+            let terminal = ingress.is_closed();
+            (received, terminal)
+        };
+        match received.result {
+            Ok(event) => {
+                let poll = match event {
+                    Event::Service { poll_tx_pipe, .. } => Some(poll_tx_pipe),
+                    _ => None,
+                };
+                self.shared
+                    .protocol
+                    .receive(self.shared.boot, event, received.owner);
+                poll
+            }
+            Err(reason) => {
+                drop(received.owner);
+                if terminal {
+                    self.report_fault(Fault::Ingress(reason));
+                } else {
+                    self.shared.protocol.rejected(self.shared.boot, reason);
+                }
+                None
+            }
+        }
+    }
+
+    fn fault(&self, pipe: Option<Identity>, reason: service::Fault) {
+        self.report_fault(Fault::Hif { pipe, reason });
+    }
+}

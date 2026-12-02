@@ -9,9 +9,12 @@
 pub struct MessageId(u32);
 
 impl MessageId {
+    pub const INIT: Self = Self(1);
     pub const SERVICE_READY: Self = Self(1);
     pub const READY: Self = Self(2);
     pub const SERVICE_AVAILABLE: Self = Self(3);
+    pub const SERVICE_READY_EXT: Self = Self(0x4009);
+    pub const SERVICE_READY_EXT2: Self = Self(0x4022);
     pub const INSTALL_KEY: Self = Self(0x5009);
     pub const INSTALL_KEY_COMPLETE: Self = Self(0x5003);
     pub const MGMT_RX: Self = Self(0x7001);
@@ -61,12 +64,26 @@ impl Header {
 pub struct Tag(pub u16);
 
 impl Tag {
+    pub const INIT: Self = Self(74);
+    pub const RESOURCE_CONFIG: Self = Self(75);
+    pub const PDEV_SET_HW_MODE: Self = Self(515);
+    pub const PDEV_BAND_TO_MAC: Self = Self(587);
+
     pub const ARRAY_U32: Self = Self(16);
     pub const ARRAY_BYTE: Self = Self(17);
     pub const ARRAY_STRUCT: Self = Self(18);
     pub const ARRAY_FIXED_STRUCT: Self = Self(19);
     pub const ARRAY_I16: Self = Self(20);
     pub const SERVICE_READY: Self = Self(32);
+    pub const READY: Self = Self(35);
+    pub const SERVICE_READY_EXT: Self = Self(428);
+    pub const MAC_PHY_CAPABILITIES: Self = Self(528);
+    pub const HW_MODE_CAPABILITIES: Self = Self(529);
+    pub const SOC_MAC_PHY_HW_MODE_CAPS: Self = Self(530);
+    pub const HAL_REG_CAPABILITIES_EXT: Self = Self(531);
+    pub const SOC_HAL_REG_CAPABILITIES: Self = Self(532);
+    pub const SERVICE_READY_EXT2: Self = Self(820);
+    pub const MAC_PHY_CAPABILITIES_EXT: Self = Self(879);
     pub const SERVICE_AVAILABLE: Self = Self(559);
     pub const INSTALL_KEY: Self = Self(96);
     pub const INSTALL_KEY_COMPLETE: Self = Self(42);

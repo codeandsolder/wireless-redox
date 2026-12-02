@@ -1,0 +1,396 @@
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+// Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+// Wire definitions and profile policy from backports 7.2 ath12k/wmi.c,
+// wifi7/wmi.c, hw.h, wifi7/hw.c, core.c and Wave 7 patches 701/702.
+//! Select the physical radio and encode the Wave 7 WMI initialization command.
+
+use crate::{
+    ce_hw::Chip,
+    rx_wire::MetadataVersion,
+    wmi::{MessageId, Services, Tag},
+    wmi_startup::{self, Base, Extension, Mode, Phy, Regulatory},
+};
+
+pub const INIT_BYTES: usize = 368;
+pub const REG_CC_EXT: u16 = 281;
+pub const PEER_METADATA_V1AB: u16 = 365;
+pub const WDS_NULL_FRAME: u16 = 421;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Discovery(wmi_startup::Error),
+    NoMode,
+    DuplicateMode,
+    MissingPhy,
+    DuplicatePhy,
+    MissingRegulatory,
+    DuplicateRegulatory,
+    UnsupportedBands,
+    InvalidFrequencyRange,
+    InvalidChains,
+    UnsupportedMemoryMode(u8),
+    HostMemoryRequired(u32),
+}
+
+impl From<wmi_startup::Error> for Error {
+    fn from(error: wmi_startup::Error) -> Self {
+        Self::Discovery(error)
+    }
+}
+
+/// The memory profile announced to QMI, including the downstream 256 MiB mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryProfile {
+    Default,
+    Low512,
+    Low256,
+}
+
+impl MemoryProfile {
+    /// Decode the same numeric memory mode used during QMI boot.
+    ///
+    /// # Errors
+    /// An unknown profile cannot be silently replaced by the default.
+    pub const fn from_mode(mode: u8) -> Result<Self, Error> {
+        match mode {
+            0 => Ok(Self::Default),
+            1 => Ok(Self::Low512),
+            2 => Ok(Self::Low256),
+            _ => Err(Error::UnsupportedMemoryMode(mode)),
+        }
+    }
+
+    const fn limits(self) -> (u32, u32) {
+        match self {
+            // Both supported chips have max_client_single = 256.
+            Self::Default => (17, 256),
+            Self::Low512 | Self::Low256 => (9, 128),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Decap {
+    Raw,
+    NativeWifi,
+}
+
+/// The mode and band mapping selected from the firmware's advertised records.
+/// Each Wave 7 device instance owns one PHY; group MLO spans device instances.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Radio {
+    mode: u32,
+    phy: u32,
+    pdev: u16,
+    hw_link: u16,
+    frequency: [u32; 2],
+}
+
+impl Radio {
+    /// Select a known, physically compatible mode using the original mode
+    /// preference order. Match capabilities by identifiers, not array offsets.
+    ///
+    /// # Errors
+    /// Missing, ambiguous or incompatible mode/PHY/regulatory records.
+    pub fn select(extension: &Extension<'_>) -> Result<Self, Error> {
+        // Original WMI_HOST_HW_MODE_*_PRI order, highest preference first.
+        let priority = [4, 1, 5, 3, 2, 0];
+        let mut selected = None;
+        for id in priority {
+            let mut candidates = extension
+                .modes
+                .iter()
+                .filter_map(|record| Mode::parse(record).ok().filter(|mode| mode.id == id));
+            if let Some(mode) = candidates.next() {
+                if candidates.next().is_some() {
+                    return Err(Error::DuplicateMode);
+                }
+                if mode.phy_map.is_power_of_two() {
+                    selected = Some(mode);
+                    break;
+                }
+            }
+        }
+        let mode = selected.ok_or(Error::NoMode)?;
+        let phy_id = mode.phy_map.trailing_zeros();
+        let phy = matching_phy(extension, mode.id, phy_id)?;
+        let regulatory = matching_regulatory(extension, phy_id)?;
+        let frequency = match phy.supported_bands & 3 {
+            1 => regulatory.range_2g,
+            2 => regulatory.range_5g,
+            3 => [regulatory.range_2g[0], regulatory.range_5g[1]],
+            _ => return Err(Error::UnsupportedBands),
+        };
+        if frequency[0] == 0 || frequency[0] > frequency[1] {
+            return Err(Error::InvalidFrequencyRange);
+        }
+        Ok(Self {
+            mode: mode.id,
+            phy: phy_id,
+            pdev: phy.pdev,
+            hw_link: phy.hw_link,
+            frequency,
+        })
+    }
+
+    #[must_use = "retain the selected firmware hardware mode"]
+    pub const fn mode(self) -> u32 {
+        self.mode
+    }
+
+    #[must_use = "route operations to this physical firmware PHY"]
+    pub const fn phy(self) -> u32 {
+        self.phy
+    }
+
+    #[must_use = "route commands to the selected firmware pdev"]
+    pub const fn pdev(self) -> u16 {
+        self.pdev
+    }
+
+    #[must_use = "correlate hardware link identity with datapath metadata"]
+    pub const fn hw_link(self) -> u16 {
+        self.hw_link
+    }
+
+    #[must_use = "retain the firmware band mapping, not a channel authorization"]
+    pub const fn frequency(self) -> [u32; 2] {
+        self.frequency
+    }
+}
+
+fn matching_phy<'a>(extension: &Extension<'a>, mode: u32, phy: u32) -> Result<Phy<'a>, Error> {
+    let mut matched = None;
+    for record in extension.phys.iter() {
+        let candidate = Phy::parse(record)?;
+        if candidate.mode == mode && candidate.id == phy && matched.replace(candidate).is_some() {
+            return Err(Error::DuplicatePhy);
+        }
+    }
+    matched.ok_or(Error::MissingPhy)
+}
+
+fn matching_regulatory(extension: &Extension<'_>, phy: u32) -> Result<Regulatory, Error> {
+    let mut matched = None;
+    for record in extension.regulatory.iter() {
+        let candidate = Regulatory::parse(record)?;
+        if candidate.phy == phy && matched.replace(candidate).is_some() {
+            return Err(Error::DuplicateRegulatory);
+        }
+    }
+    matched.ok_or(Error::MissingRegulatory)
+}
+
+/// Host resource allocation parameters, with reserved fields emitted as zero.
+/// The datapath must use the exact same negotiated metadata layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Resources {
+    vdevs: u32,
+    peers: u32,
+    chains: u32,
+    decap: Decap,
+    metadata: MetadataVersion,
+    reg_cc_ext: bool,
+    wds_null: bool,
+    reo_qref: bool,
+}
+
+impl Resources {
+    /// Apply the QCN9274-family profile used by both supported Wave 7 chips.
+    ///
+    /// # Errors
+    /// Refuses invalid RF chain counts and nonzero WMI host-memory requests
+    /// until a matching physical host-memory allocator is connected. QMI
+    /// firmware memory grants are separate and do not satisfy these requests.
+    pub fn new(
+        chip: Chip,
+        profile: MemoryProfile,
+        decap: Decap,
+        base: &Base,
+        services: &Services,
+    ) -> Result<Self, Error> {
+        if base.num_mem_reqs != 0 {
+            return Err(Error::HostMemoryRequired(base.num_mem_reqs));
+        }
+        if !(1..=8).contains(&base.num_rf_chains) {
+            return Err(Error::InvalidChains);
+        }
+        let (vdevs, stations) = profile.limits();
+        Ok(Self {
+            vdevs,
+            peers: stations + vdevs,
+            chains: (1 << base.num_rf_chains) - 1,
+            decap,
+            metadata: if services.contains(PEER_METADATA_V1AB) {
+                MetadataVersion::V1B
+            } else {
+                MetadataVersion::V0
+            },
+            reg_cc_ext: services.contains(REG_CC_EXT),
+            wds_null: services.contains(WDS_NULL_FRAME),
+            reo_qref: chip == Chip::Qcn6432,
+        })
+    }
+
+    #[must_use = "configure RX and HTT decoding with the same metadata format"]
+    pub const fn metadata(self) -> MetadataVersion {
+        self.metadata
+    }
+
+    #[must_use = "bound the virtual device allocator"]
+    pub const fn vdevs(self) -> u32 {
+        self.vdevs
+    }
+
+    #[must_use = "bound the peer allocator, including vdev self peers"]
+    pub const fn peers(self) -> u32 {
+        self.peers
+    }
+
+    const fn words(self) -> [u32; 72] {
+        let decap = match self.decap {
+            Decap::Raw => 0,
+            Decap::NativeWifi => 1,
+        };
+        let metadata = match self.metadata {
+            MetadataVersion::V0 => 0,
+            MetadataVersion::V1 => 1,
+            MetadataVersion::V1A => 2,
+            MetadataVersion::V1B => 3,
+        };
+        let flags2 = (metadata << 4) | (1 << 9) | (1 << 18) | ((self.wds_null as u32) << 22);
+        let host_flags = ((self.reg_cc_ext as u32) << 4) | ((self.reo_qref as u32) << 12);
+        [
+            self.vdevs,
+            self.peers,
+            4,
+            4,
+            2,
+            0,
+            16, // Offload peers/reorder, keys, TIDs, AST skid.
+            self.chains,
+            self.chains,
+            100,
+            100,
+            100,
+            40, // RX priority timeouts.
+            decap,
+            4,
+            3,
+            3,
+            8, // Scan, beacon miss and roam.
+            12,
+            64,
+            2,
+            1024,
+            32,
+            1,
+            0,
+            1,
+            0,
+            3,
+            2500,
+            0,
+            0,
+            0,
+            17, // Fragment/TDLS and beacon offload incl. EMA.
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            (1 << 5) | (1 << 18), // flag1: BSS channel info, ACK RSSI.
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0x32,
+            0,
+            1,
+            1000, // Peer map/unmap version and TWT.
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            flags2,
+            host_flags,
+            0,
+            1,
+            8, // EMA capacity and profile period.
+        ]
+    }
+}
+
+/// The original Wave 7 INIT command has one band-to-MAC record and an
+/// empty host-memory array. The wire extent is independent of the profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Init {
+    resources: Resources,
+    radio: Radio,
+}
+
+impl Init {
+    #[must_use = "initialize firmware with the selected resources and radio"]
+    pub const fn new(resources: Resources, radio: Radio) -> Self {
+        Self { resources, radio }
+    }
+
+    #[must_use = "retain the complete wire command for HTC publication"]
+    pub fn encode(self) -> [u8; INIT_BYTES] {
+        let mut output = [0; INIT_BYTES];
+        let prefix: [u32; 10] = [
+            MessageId::INIT.get(),
+            tlv_header(Tag::INIT, 28),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0, // Host ABI and host-memory chunk count.
+            tlv_header(Tag::RESOURCE_CONFIG, 288),
+        ];
+        let tail: [u32; 10] = [
+            tlv_header(Tag::ARRAY_STRUCT, 0),
+            tlv_header(Tag::PDEV_SET_HW_MODE, 12),
+            0,
+            self.radio.mode,
+            1, // SOC pdev, selected mode, one band record.
+            tlv_header(Tag::ARRAY_STRUCT, 16),
+            tlv_header(Tag::PDEV_BAND_TO_MAC, 12),
+            u32::from(self.radio.pdev),
+            self.radio.frequency[0],
+            self.radio.frequency[1],
+        ];
+        for (destination, source) in output
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(prefix.into_iter().chain(self.resources.words()).chain(tail))
+        {
+            *destination = source.to_le_bytes();
+        }
+        output
+    }
+}
+
+const fn tlv_header(tag: Tag, bytes: u16) -> u32 {
+    ((tag.0 as u32) << 16) | bytes as u32
+}
