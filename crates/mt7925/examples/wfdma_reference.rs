@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for flags in 0..16_u32 {
         for reason in 0..16_u32 {
             for frag in 0..2_u32 {
-                let ctrl = (1 << 31) | (512 << 16) | ((flags & 1) << 7) | ((flags & 14) << 11);
+                let ctrl = (1 << 31) | (512 << 16) | ((flags & 1) << 7) | ((flags & 0xe) << 11);
                 let raw = RawDescriptor([0, ctrl, reason << 12, frag << 9]);
                 let done = raw
                     .rx_completion(buffer)
