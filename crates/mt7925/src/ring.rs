@@ -254,6 +254,15 @@ impl<B: Io, S: Storage> Ring<B, S> {
         })
     }
 
+    /// Number of descriptors available to stage on an active ring.
+    ///
+    /// # Errors
+    /// The ring is faulted or draining.
+    pub fn available(&self) -> Result<usize, Error<B::Error>> {
+        self.require_active()?;
+        Ok(self.kind().capacity() - self.queued())
+    }
+
     /// Count of published and unpublished descriptor owners.
     #[must_use = "account for both published and unpublished descriptor owners"]
     pub const fn queued(&self) -> usize {
@@ -520,6 +529,13 @@ impl<B: Io, S: Storage> Ring<B, S> {
             buffer,
             completion,
         }))
+    }
+
+    /// Borrow the bound backend for identity checks without allowing register
+    /// mutation outside the ring owner.
+    #[must_use = "inspect the bound backend identity"]
+    pub const fn backend(&self) -> &B {
+        &self.io
     }
 
     /// Recover both owners only after a fenced drain emptied all slots.
