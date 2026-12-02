@@ -666,7 +666,6 @@ mod data_tx {
             return Err("missing terminal token".into());
         };
         assert_eq!(check(tracker.retire(completion.owner, 21, 13))?, None);
-        let mut raw = raw;
         raw[3] = u32::from(b.pid()) << 24;
         let report = Status::decode(raw);
         let Observation::Complete(completion) = tracker.report(EPOCH, report, 14) else {
