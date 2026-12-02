@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/skbuff.h>
+#include <linux/slab.h>
 #include <linux/netdevice.h>
 #include <linux/dma-mapping.h>
 #include <linux/highmem.h>
@@ -300,4 +301,82 @@ void wireless_redox_rx_page_put(struct page_pool *pool, struct page *page)
 {
 	/* Returns can run on any CPU, not just the allocation worker. */
 	page_pool_put_full_page(pool, page, false);
+}
+
+/*
+ * Private dummy netdev/NAPI pair. No busy poll, netpoll, or GRO submission
+ * is exposed through this interface. The callback cookie is retained by
+ * the Rust registration until deletion and synchronization.
+ */
+struct wireless_redox_napi {
+	struct napi_struct napi;
+	struct net_device *dev;
+	void *cookie;
+	int (*poll)(void *, int);
+};
+
+struct wireless_redox_napi *wireless_redox_napi_create(
+	void *cookie, int (*poll)(void *, int), int weight);
+void wireless_redox_napi_enable(struct wireless_redox_napi *owner);
+void wireless_redox_napi_disable(struct wireless_redox_napi *owner);
+void wireless_redox_napi_schedule(struct wireless_redox_napi *owner);
+bool wireless_redox_napi_complete(struct wireless_redox_napi *owner, int done);
+void wireless_redox_napi_destroy(struct wireless_redox_napi *owner);
+
+static int wireless_redox_napi_poll(struct napi_struct *napi, int budget)
+{
+	struct wireless_redox_napi *owner =
+		container_of(napi, struct wireless_redox_napi, napi);
+
+	return owner->poll(owner->cookie, budget);
+}
+
+struct wireless_redox_napi *wireless_redox_napi_create(
+	void *cookie, int (*poll)(void *, int), int weight)
+{
+	struct wireless_redox_napi *owner;
+
+	if (weight <= 0 || weight > NAPI_POLL_WEIGHT)
+		return NULL;
+	owner = kzalloc(sizeof(*owner), GFP_KERNEL);
+	if (!owner)
+		return NULL;
+	owner->dev = alloc_netdev_dummy(0);
+	if (!owner->dev) {
+		kfree(owner);
+		return NULL;
+	}
+	owner->cookie = cookie;
+	owner->poll = poll;
+	set_bit(NAPI_STATE_NO_BUSY_POLL, &owner->napi.state);
+	netif_napi_add_weight(owner->dev, &owner->napi,
+			     wireless_redox_napi_poll, weight);
+	return owner;
+}
+
+void wireless_redox_napi_enable(struct wireless_redox_napi *owner)
+{
+	napi_enable(&owner->napi);
+}
+
+void wireless_redox_napi_disable(struct wireless_redox_napi *owner)
+{
+	napi_disable(&owner->napi);
+}
+
+void wireless_redox_napi_schedule(struct wireless_redox_napi *owner)
+{
+	napi_schedule(&owner->napi);
+}
+
+bool wireless_redox_napi_complete(struct wireless_redox_napi *owner, int done)
+{
+	return napi_complete_done(&owner->napi, done);
+}
+
+void wireless_redox_napi_destroy(struct wireless_redox_napi *owner)
+{
+	netif_napi_del(&owner->napi);
+	free_netdev(owner->dev);
+	kfree(owner);
 }

@@ -80,7 +80,7 @@ unsafe impl Backend for IrqSave {
 
 /// The gate is private to the set of live, exclusively registered lines.
 /// No caller may independently change their IRQ disable depth.
-struct LinuxIo;
+pub(super) struct LinuxIo;
 
 impl ce_irq::Io for LinuxIo {
     fn mask_nosync(&mut self, line: NonZeroU32) {

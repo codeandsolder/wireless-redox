@@ -61,6 +61,9 @@ mod completions;
 #[allow(dead_code, reason = "compile-only REO exception runtime qualification")]
 #[path = "../adapter/exception.rs"]
 mod exception;
+#[allow(dead_code, reason = "compile-only grouped NAPI callback qualification")]
+#[path = "../adapter/napi.rs"]
+mod napi;
 
 module! {
     type: WirelessRedoxProbe,
