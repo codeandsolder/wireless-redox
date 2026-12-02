@@ -64,7 +64,7 @@ fn shutdown_cannot_double_mask_or_rearm_running_work() -> Result<(), Error> {
     gate.complete(running, &mut io)?;
     assert!(gate.begin(queued)?.is_none());
     assert!(!gate.drained());
-    gate.cancel(cancel)?;
+    gate.cancel(cancel).map_err(|failure| failure.reason)?;
     assert!(gate.drained());
     gate.close(&mut io)?;
     assert_eq!(io.masks, [1, 2, 3, 0, 5, 9]);

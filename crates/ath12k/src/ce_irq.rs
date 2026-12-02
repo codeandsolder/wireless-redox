@@ -25,7 +25,9 @@ pub enum Error {
     SerialExhausted,
 }
 
-/// Actual registered IRQs are initially disabled. Both operations are
+/// Actual registered IRQs are initially disabled.
+///
+/// Both operations are
 /// synchronous state changes, using the platform's nonblocking IRQ mask
 /// API. Never call a synchronizing IRQ disable while holding this gate.
 pub trait Io {
@@ -65,6 +67,12 @@ impl Queued {
     }
 }
 
+#[derive(Debug)]
+pub struct WorkError<T> {
+    pub reason: Error,
+    pub work: T,
+}
+
 /// One currently executing bottom half. Complete under the same gate
 /// serialization even if service failed or teardown began concurrently.
 #[derive(Debug)]
@@ -89,6 +97,7 @@ pub struct Gate {
 impl Gate {
     /// Construct before enabling any CE interrupt, after registration with
     /// the appropriate direct or hybrid MSI IRQ initially disabled.
+    #[must_use = "retain the per-boot IRQ ownership gate"]
     pub fn new(boot: BootIdentity) -> Self {
         Self {
             boot,
@@ -221,13 +230,28 @@ impl Gate {
     ///
     /// # Errors
     /// Requires closed admission and the exact still-queued operation.
-    pub fn cancel(&mut self, queued: Queued) -> Result<(), Error> {
-        let index = self.index(queued.identity)?;
-        if self.phase != Phase::Closed {
-            return Err(Error::State);
-        }
-        if self.pipes[index] != Pipe::Queued(queued.serial) {
-            return Err(Error::StaleWork);
+    pub fn cancel(&mut self, queued: Queued) -> Result<(), WorkError<Queued>> {
+        let index = match self.index(queued.identity) {
+            Ok(index) => index,
+            Err(reason) => {
+                return Err(WorkError {
+                    reason,
+                    work: queued,
+                });
+            }
+        };
+        let reason = if self.phase != Phase::Closed {
+            Some(Error::State)
+        } else if self.pipes[index] != Pipe::Queued(queued.serial) {
+            Some(Error::StaleWork)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(WorkError {
+                reason,
+                work: queued,
+            });
         }
         self.pipes[index] = Pipe::Masked;
         Ok(())
