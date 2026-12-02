@@ -117,7 +117,7 @@ impl Algorithm {
 /// uses a distinct domain, not the non-QoS sequence-number counter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Traffic {
-    /// Data traffic with a QoS traffic identifier.
+    /// Data traffic with a `QoS` traffic identifier.
     Qos(Tid),
     /// Data traffic sharing the TID-zero replay counter.
     NonQos,
