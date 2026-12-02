@@ -59,8 +59,8 @@ fn chip_specific_groups_follow_hardware_masks() -> Result<(), String> {
         let mut expected = vec![Work::ReoStatus, Work::Exception, Work::RxRelease];
         if chip == Chip::Ipq5332 {
             expected.insert(0, Work::Tx(3));
-            expected.push(Work::Refill);
         }
+        expected.push(Work::Refill);
         assert_eq!(common, expected);
     }
     assert_eq!(Group::new(Chip::Ipq5332, 12), Err(Error::InvalidGroup));

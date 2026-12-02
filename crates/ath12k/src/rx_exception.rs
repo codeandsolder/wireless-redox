@@ -71,7 +71,7 @@ impl<S: AsRef<[Option<ReturnRequest>]> + AsMut<[Option<ReturnRequest>]>> Returns
         }
         let mut count = 0;
         for slot in self.storage.as_mut() {
-            if self.next == chain.len() {
+            if self.next >= chain.len() {
                 break;
             }
             *slot = Some(chain.take_idle(self.next)?);
@@ -141,7 +141,7 @@ impl<S: AsRef<[Option<ReturnRequest>]> + AsMut<[Option<ReturnRequest>]>> Returns
     }
 
     /// Recycle the original traversal allocation after every link return
-    /// has been published. A retained fragment uses Chain::recycle directly.
+    /// has been published. A retained fragment uses `Chain::recycle` directly.
     ///
     /// # Errors
     /// Rejects live return requests and incomplete chain transfer.

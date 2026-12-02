@@ -58,6 +58,9 @@ mod packets;
 )]
 #[path = "../adapter/completions.rs"]
 mod completions;
+#[allow(dead_code, reason = "compile-only REO exception runtime qualification")]
+#[path = "../adapter/exception.rs"]
+mod exception;
 
 module! {
     type: WirelessRedoxProbe,

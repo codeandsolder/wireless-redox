@@ -40,6 +40,7 @@ impl Group {
 
     /// The status ring precedes budget-consuming RX (patch 764).
     /// Monitor groups are retained as explicit work, not silently ignored.
+    /// Both chips also settle originating-device refill debt after data RX.
     #[must_use = "visit only the work selected by the hardware group"]
     pub fn work(self) -> impl Iterator<Item = Work> {
         let tx = match (self.chip, self.index) {
@@ -69,7 +70,7 @@ impl Group {
             reo,
             monitor,
             tx_monitor,
-            (common && self.chip == Chip::Ipq5332).then_some(Work::Refill),
+            (common || reo.is_some()).then_some(Work::Refill),
         ]
         .into_iter()
         .flatten()
