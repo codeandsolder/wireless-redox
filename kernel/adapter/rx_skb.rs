@@ -18,12 +18,19 @@ use wireless_ath12k::{
         KeyTables, MichaelVerifier, Part, Policy, Route,
     },
     rx_compact::Metadata,
-    rx_msdu::{Chain, Packet, Storage},
+    rx_fragment::{self, ReinjectionRoute, ReplayOwner},
+    rx_msdu::{Chain, Fragment, Packet, Storage},
     rx_owner::CpuBuffer,
     rx_wire::MetadataVersion,
 };
-use wireless_ieee80211::{msdu::Ethernet, sequence::Sequence};
-use wireless_mac80211::rx_data::{AggregateFormat, DeliveryFrame};
+use wireless_ieee80211::{
+    msdu::{Ethernet, LinearEthernet},
+    sequence::Sequence,
+};
+use wireless_mac80211::{
+    rx_data::{AggregateFormat, DeliveryFrame},
+    rx_security::{Keys, MichaelFailure},
+};
 
 use super::{packets::RxPacket, tx_skb::Skb};
 
@@ -191,6 +198,7 @@ pub enum DeliveryError {
     Kernel(Error),
     Admission(rx_admission::Error),
     Assembly(AssemblyError),
+    Fragment(rx_fragment::Error),
     Mesh,
 }
 
@@ -252,6 +260,117 @@ impl Queued {
             metadata: self.metadata,
             bytes,
         })
+    }
+}
+
+/// The exact returned reassembly owner and its opaque routing hint.
+/// The queue/key owners must still be revalidated at ordered admission.
+pub struct Returned {
+    fragment: Fragment<RxPacket>,
+    route: ReinjectionRoute,
+}
+
+pub struct ReassembledBatch {
+    pub route: ReinjectionRoute,
+    pub admitted: Admitted,
+    pub frame: Frame,
+}
+
+impl Returned {
+    pub fn capture(mut packet: Packet<'_, RxPacket>) -> core::result::Result<Self, DeliveryError> {
+        if !packet.reinjected() || packet.len() != 1 {
+            return Err(EINVAL.into());
+        }
+        let mut fragment = packet.next().ok_or(EINVAL)?;
+        let route = fragment
+            .buffer
+            .owner_mut()
+            .replay_slot()
+            .and_then(|slot| slot.route())
+            .ok_or(EINVAL)?;
+        Ok(Self { fragment, route })
+    }
+
+    pub const fn route(&self) -> ReinjectionRoute {
+        self.route
+    }
+
+    /// Consume the single original skb only after the native code commits
+    /// the authenticated PN range against its live queue/key incarnation.
+    /// Fragment reassembly excludes A-MSDU; the Ethernet payload remains
+    /// in its original allocation and only the discarded header changes.
+    pub fn prepare<K, Q>(
+        mut self,
+        registry: &Registry<'_>,
+        keys: Option<&mut Keys<K>>,
+        queue: &wireless_ath12k::reo::Queue<Q>,
+        policy: Policy,
+    ) -> core::result::Result<ReassembledBatch, DeliveryError> {
+        let (route, admitted, plan, checksum_verified) = {
+            let admitted = rx_admission::admit_reinjected(
+                registry,
+                keys,
+                queue,
+                &mut self.fragment,
+                policy,
+                RxPacket::bytes,
+            )
+            .map_err(DeliveryError::Fragment)?;
+            let checksum_verified = admitted.received.checksum_verified;
+            let mut deliveries = admitted
+                .received
+                .deliveries(AggregateFormat::Plain)
+                .map_err(rx_admission::Error::Normalize)?;
+            let frame = deliveries
+                .next()
+                .transpose()
+                .map_err(|error| {
+                    rx_admission::Error::Normalize(wireless_ath12k::rx_decap::Error::Mac(error))
+                })?
+                .ok_or(EINVAL)?;
+            let DeliveryFrame::Ethernet(frame) = frame else {
+                return Err(DeliveryError::Mesh);
+            };
+            if deliveries.next().is_some() {
+                return Err(EINVAL.into());
+            }
+            let plan = LinearEthernet::new(frame, admitted.backing()).map_err(|_| EINVAL)?;
+            (admitted.route, admitted.admitted, plan, checksum_verified)
+        };
+        let RxPacket::Reassembled(mut packet) = self.fragment.buffer.into_owner() else {
+            return Err(EINVAL.into());
+        };
+        plan.apply(packet.bytes_mut()).map_err(|_| EINVAL)?;
+        let raw = KBox::into_inner(packet).into_raw(plan.range())?;
+        // SAFETY: into_raw transferred the original exclusive, unmapped
+        // linear skb, now containing the checked Ethernet extent.
+        let skb = unsafe { Skb::from_raw(raw.as_ptr()) }?;
+        Ok(ReassembledBatch {
+            route,
+            admitted,
+            frame: Frame {
+                skb,
+                checksum_verified,
+            },
+        })
+    }
+}
+
+impl Queued {
+    /// The MIC exception is notification-only. Consuming the original
+    /// owner here prevents it from ever entering ordinary data delivery.
+    pub fn report_michael<K>(
+        self,
+        registry: &Registry<'_>,
+        tables: &KeyTables<'_, K>,
+        policy: Policy,
+        verifier: &mut impl MichaelVerifier<K>,
+    ) -> core::result::Result<MichaelFailure, DeliveryError> {
+        let mut slices = [&[][..]; WINDOWS];
+        let part = self.part(&mut slices)?;
+        Ok(rx_admission::report_hardware_michael(
+            registry, &part, tables, policy, verifier,
+        )?)
     }
 }
 

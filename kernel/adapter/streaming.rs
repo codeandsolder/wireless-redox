@@ -21,6 +21,7 @@ unsafe extern "C" {
     fn wireless_redox_skb_data(packet: *mut sk_buff) -> *mut u8;
     fn wireless_redox_skb_tailroom(packet: *const sk_buff) -> u32;
     fn wireless_redox_skb_put(packet: *mut sk_buff, bytes: u32);
+    fn wireless_redox_skb_expose(packet: *mut sk_buff, offset: u32, bytes: u32) -> c_int;
     fn wireless_redox_dma_map_single(
         device: *mut c_void,
         data: *mut u8,
@@ -432,6 +433,29 @@ impl<R: Default> Reassembled<R> {
         // Unmap before any CPU byte access.
         drop(self.mapping.take());
         Ok(())
+    }
+
+    /// Expose a subrange of the original initialized linear allocation
+    /// after all DMA and CPU borrows have ended. No payload is copied.
+    /// The caller must retire any private protocol evidence first.
+    pub(crate) fn into_raw(self, range: core::ops::Range<usize>) -> Result<NonNull<sk_buff>> {
+        if self.mapping.is_some()
+            || range.start >= range.end
+            || range.end > usize::from(self.extent.get())
+        {
+            return Err(EINVAL);
+        }
+        let offset = u32::try_from(range.start).map_err(|_| EOVERFLOW)?;
+        let bytes = u32::try_from(range.len()).map_err(|_| EOVERFLOW)?;
+        let Self { packet, .. } = self;
+        // SAFETY: the unique packet remains linear and empty until now;
+        // the complete exposed extent is initialized and unmapped.
+        kernel::error::to_result(unsafe {
+            wireless_redox_skb_expose(packet.raw.as_ptr(), offset, bytes)
+        })?;
+        let raw = packet.raw;
+        core::mem::forget(packet);
+        Ok(raw)
     }
 
     pub(crate) fn replay(&mut self) -> &mut R {

@@ -417,3 +417,63 @@ fn scattered_aggregate_headers_padding_and_mesh_extensions() -> Result<(), Error
     check_scatter(&injected, Layout::Mesh(MeshLength::Included))?;
     Ok(())
 }
+
+#[test]
+fn in_place_linear_ethernet_keeps_payload_at_original_address() -> Result<(), String> {
+    use wireless_ieee80211::{
+        msdu::{Ethernet, EthernetHeader, LinearError, LinearEthernet},
+        scatter::Span,
+    };
+    const HEADER: EthernetHeader = EthernetHeader {
+        destination: [2, 1, 2, 3, 4, 5],
+        source: [2, 6, 7, 8, 9, 10],
+        protocol: 0x0800,
+    };
+    for offset in 14..=128 {
+        let mut bytes = [0x5a; 256];
+        let plan = LinearEthernet::new(
+            Ethernet {
+                header: HEADER,
+                payload: Span::linear(&bytes[offset..offset + 64]),
+            },
+            &bytes,
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(plan.range(), offset - 14..offset + 64);
+        plan.apply(&mut bytes)
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(&bytes[offset - 14..offset], &HEADER.to_wire());
+        assert_eq!(&bytes[offset..offset + 64], &[0x5a; 64]);
+        assert!(bytes[..offset - 14].iter().all(|byte| *byte == 0x5a));
+        assert!(bytes[offset + 64..].iter().all(|byte| *byte == 0x5a));
+    }
+    let bytes = [0; 64];
+    let other = [0; 64];
+    let frame = |payload| Ethernet {
+        header: HEADER,
+        payload,
+    };
+    assert_eq!(
+        LinearEthernet::new(frame(Span::linear(&other)), &bytes),
+        Err(LinearError::UnrelatedPayload)
+    );
+    assert_eq!(
+        LinearEthernet::new(frame(Span::linear(&bytes[13..14])), &bytes),
+        Err(LinearError::Headroom)
+    );
+    let slices = [&bytes[14..20], &bytes[30..40]];
+    let span = Span::new(&slices).map_err(|error| format!("{error:?}"))?;
+    assert_eq!(
+        LinearEthernet::new(frame(span), &bytes),
+        Err(LinearError::Scattered)
+    );
+    let plan = LinearEthernet::new(frame(Span::linear(&bytes[20..40])), &bytes)
+        .map_err(|error| format!("{error:?}"))?;
+    let mut short = [0; 39];
+    assert_eq!(plan.apply(&mut short), Err(LinearError::Extent));
+    assert_eq!(short, [0; 39]);
+    let plan = LinearEthernet::new(frame(Span::linear(&[])), &bytes)
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(plan.range(), 50..64);
+    Ok(())
+}

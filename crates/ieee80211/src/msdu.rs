@@ -79,6 +79,72 @@ impl<'a> Ethernet<'a> {
     }
 }
 
+/// A checked in-place Ethernet header rewrite for an exclusive linear
+/// receive allocation. The payload does not move.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinearEthernet {
+    header: EthernetHeader,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinearError {
+    Scattered,
+    UnrelatedPayload,
+    Headroom,
+    Extent,
+}
+
+impl LinearEthernet {
+    /// Locate the decoded frame in its original initialized backing.
+    ///
+    /// # Errors
+    /// Requires a contiguous payload within the backing allocation and
+    /// room for an Ethernet header immediately before it. Empty payloads
+    /// have no backing identity and use the end of the given allocation.
+    pub fn new(frame: Ethernet<'_>, backing: &[u8]) -> Result<Self, LinearError> {
+        let payload = frame.payload.contiguous().ok_or(LinearError::Scattered)?;
+        let offset = if payload.is_empty() {
+            backing.len()
+        } else {
+            payload
+                .as_ptr()
+                .addr()
+                .checked_sub(backing.as_ptr().addr())
+                .ok_or(LinearError::UnrelatedPayload)?
+        };
+        let end = offset
+            .checked_add(payload.len())
+            .filter(|end| *end <= backing.len())
+            .ok_or(LinearError::UnrelatedPayload)?;
+        let start = offset.checked_sub(14).ok_or(LinearError::Headroom)?;
+        Ok(Self {
+            header: frame.header,
+            start,
+            end,
+        })
+    }
+
+    /// The range includes only the Ethernet header and decoded payload.
+    #[must_use = "publish only the original decoded Ethernet extent"]
+    pub const fn range(self) -> core::ops::Range<usize> {
+        self.start..self.end
+    }
+
+    /// Rewrite the discarded prefix after every immutable payload borrow
+    /// has ended. The caller retains the original exclusive allocation.
+    ///
+    /// # Errors
+    /// Rejects a backing extent too short for the original plan without
+    /// modifying any bytes.
+    pub fn apply(self, backing: &mut [u8]) -> Result<(), LinearError> {
+        let frame = backing.get_mut(self.range()).ok_or(LinearError::Extent)?;
+        frame[..14].copy_from_slice(&self.header.to_wire());
+        Ok(())
+    }
+}
+
 /// Decode the six-byte SNAP encapsulation and `EtherType` if Linux would
 /// translate it to Ethernet-II.
 #[must_use = "the tunnel determines which octets to remove from the MSDU"]
