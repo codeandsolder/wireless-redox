@@ -213,22 +213,22 @@ fn cross_radio_origin_and_paired_conversion_validation() -> Result<(), String> {
     let b = boot(2, 7)?;
     let pages_a = [page(40, 0x10000)?];
     let pages_b = [page(41, 0x20000)?];
-    let dir_a = check(Directory::new(a, &pages_a))?;
-    let dir_b = check(Directory::new(b, &pages_b))?;
+    let dir_a = check(Directory::new(a, pages_a.as_slice()))?;
+    let dir_b = check(Directory::new(b, pages_b.as_slice()))?;
     let devices = [
         Device {
             id: 0,
-            directory: &dir_a,
+            directory: dir_a.clone(),
         },
         Device {
             id: 1,
-            directory: &dir_b,
+            directory: dir_b.clone(),
         },
     ];
     let mut links = [None; LINKS];
     links[2] = Some(Link { device: 0, pdev: 0 });
     links[5] = Some(Link { device: 1, pdev: 1 });
-    let group = check(Group::new(&devices, links))?;
+    let group = check(Group::new(devices.clone(), links))?;
     let c = check(Cookie::new(41, 7))?;
     let converted = check(pages_b[0].address(c))?;
     let resolved = check(group.reo(a, reo(c, 0x0010_0000, converted, 5)?))?;
@@ -278,27 +278,27 @@ fn cross_radio_origin_and_paired_conversion_validation() -> Result<(), String> {
     let duplicate = [
         Device {
             id: 0,
-            directory: &dir_a,
+            directory: dir_a.clone(),
         },
         Device {
             id: 1,
-            directory: &dir_a,
+            directory: dir_a.clone(),
         },
     ];
     assert!(matches!(
-        Group::new(&duplicate, links),
+        Group::new(duplicate, links),
         Err(rx_route::Error::DuplicateDevice)
     ));
-    let overlapping = check(Directory::new(b, &pages_a))?;
+    let overlapping = check(Directory::new(b, pages_a.as_slice()))?;
     let duplicate = [
-        devices[0],
+        devices[0].clone(),
         Device {
             id: 1,
-            directory: &overlapping,
+            directory: overlapping,
         },
     ];
     assert!(matches!(
-        Group::new(&duplicate, links),
+        Group::new(duplicate, links),
         Err(rx_route::Error::OverlappingCookiePage)
     ));
     Ok(())
@@ -308,14 +308,11 @@ fn cross_radio_origin_and_paired_conversion_validation() -> Result<(), String> {
 fn malformed_ring_entries_cannot_become_packet_owners() -> Result<(), String> {
     let epoch = boot(1, 1)?;
     let pages = [page(0, 0x10000)?];
-    let directory = check(Directory::new(epoch, &pages))?;
-    let devices = [Device {
-        id: 0,
-        directory: &directory,
-    }];
+    let directory = check(Directory::new(epoch, pages.as_slice()))?;
+    let devices = [Device { id: 0, directory }];
     let mut links = [None; LINKS];
     links[0] = Some(Link { device: 0, pdev: 0 });
-    let group = check(Group::new(&devices, links))?;
+    let group = check(Group::new(devices, links))?;
     for length in 0..32 {
         assert_eq!(
             ReoDestination::parse(&[0; 32][..length]),

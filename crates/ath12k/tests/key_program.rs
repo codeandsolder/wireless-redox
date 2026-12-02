@@ -133,9 +133,9 @@ impl SourceIo for Io {
 fn ring(
     boot: BootIdentity,
     pending: &mut [Option<Pending<Ticket>>],
-) -> Result<CommandRing<'_, Io, Ticket>, String> {
+) -> Result<CommandRing<Io, Ticket, &mut [Option<Pending<Ticket>>]>, String> {
     let source = Source::new(check(Geometry::new(3, 48))?, Io::default());
-    check(CommandRing::new(boot, source, pending))
+    check(CommandRing::new(boot, &mut Some((source, pending))))
 }
 fn write(io: &mut Io, slot: Slot, bytes: &[u8; 48]) -> Result<(), reo::Error> {
     let number = u16::from_le_bytes([bytes[8], bytes[9]]);

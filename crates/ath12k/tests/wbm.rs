@@ -63,7 +63,7 @@ fn completion(reference: Reference, source: u8, reason: u8) -> Result<Completion
     ])))
 }
 fn terminal(
-    directory: &Directory<'_>,
+    directory: &Directory<&[ConversionPage]>,
     epoch: BootIdentity,
     reference: Reference,
 ) -> Result<Terminal, String> {
@@ -171,7 +171,7 @@ fn exhaustive_wire_cookie_geometry_and_checked_conversion() -> Result<(), String
     assert_eq!(Cookie::new(0, 512), Err(cookie::Error::InvalidCookie));
     let epoch = boot(1)?;
     let pages = [page(42, 0x1000, 96)?, page(9, 0x10000, 128)?];
-    let directory = check(Directory::new(epoch, &pages))?;
+    let directory = check(Directory::new(epoch, pages.as_slice()))?;
     for (index, conversion) in [42, 9].into_iter().zip(pages) {
         for entry in 0..512 {
             let cookie = check(Cookie::new(index, entry))?;
@@ -235,7 +235,7 @@ fn fifo_reservation_publication_and_retirement() -> Result<(), String> {
     let epoch = boot(1)?;
     let layout = check(Layout::new(10, nz16(1)?, nz16(2)?))?;
     let pages = [page(10, 0x10000, 128)?, page(11, 0x20000, 128)?];
-    let directory = check(Directory::new(epoch, &pages))?;
+    let directory = check(Directory::new(epoch, pages.as_slice()))?;
     let mut storage = (0..512).map(|_| Slot::vacant()).collect::<Vec<_>>();
     let mut pool = check(Pool::new(
         epoch,
@@ -269,7 +269,7 @@ fn fifo_reservation_publication_and_retirement() -> Result<(), String> {
         pool.claim(wrong, |_| true),
         Err(cookie_pool::Error::WrongPool)
     ));
-    let old_directory = check(Directory::new(boot(2)?, &pages))?;
+    let old_directory = check(Directory::new(boot(2)?, pages.as_slice()))?;
     let wrong_epoch = terminal(
         &old_directory,
         boot(2)?,
@@ -333,7 +333,7 @@ fn ordered_pool_runs_and_batch_claims() -> Result<(), String> {
     let epoch = boot(1)?;
     let layout = check(Layout::new(0, nz16(1)?, nz16(2)?))?;
     let pages = [page(0, 0x10000, 128)?, page(1, 0x20000, 128)?];
-    let directory = check(Directory::new(epoch, &pages))?;
+    let directory = check(Directory::new(epoch, pages.as_slice()))?;
     let mut a = (0..512).map(|_| Slot::vacant()).collect::<Vec<_>>();
     let mut b = (0..512).map(|_| Slot::vacant()).collect::<Vec<_>>();
     let mut pools = [

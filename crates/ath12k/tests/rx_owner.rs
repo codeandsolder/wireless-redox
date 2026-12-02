@@ -74,7 +74,7 @@ impl Drop for Page<'_> {
     }
 }
 fn completion(
-    group: &Group<'_>,
+    group: &Group<&[ConversionPage]>,
     producer: BootIdentity,
     cookie: Cookie,
     address: u64,
@@ -175,21 +175,21 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
     let stride = NonZeroU32::new(64).ok_or_else(|| "zero".to_owned())?;
     let pages_a = [check(ConversionPage::new(20, nz64(0x10000)?, stride))?];
     let pages_b = [check(ConversionPage::new(21, nz64(0x20000)?, stride))?];
-    let dir_a = check(Directory::new(a, &pages_a))?;
-    let dir_b = check(Directory::new(b, &pages_b))?;
+    let dir_a = check(Directory::new(a, pages_a.as_slice()))?;
+    let dir_b = check(Directory::new(b, pages_b.as_slice()))?;
     let devices = [
         Device {
             id: 0,
-            directory: &dir_a,
+            directory: dir_a,
         },
         Device {
             id: 1,
-            directory: &dir_b,
+            directory: dir_b,
         },
     ];
     let mut links = [None; LINKS];
     links[5] = Some(Link { device: 1, pdev: 0 });
-    let group = check(Group::new(&devices, links))?;
+    let group = check(Group::new(devices, links))?;
     let drops = RefCell::new(Vec::new());
     let mut slots_a = (0..512)
         .map(|_| OwnerSlot::<Page<'_>>::vacant())

@@ -133,20 +133,20 @@ impl ConversionPage {
 /// Register pages belonging to one descriptor class and device boot,
 /// sorted by numeric base.
 /// Binary search keeps the converted fast path independent of packet count.
-#[derive(Debug)]
-pub struct Directory<'a> {
+#[derive(Clone, Debug)]
+pub struct Directory<P> {
     boot: BootIdentity,
-    pages: &'a [ConversionPage],
+    pages: P,
     registered: [u64; 32],
 }
 
-impl<'a> Directory<'a> {
+impl<P: AsRef<[ConversionPage]>> Directory<P> {
     /// # Errors
     /// Rejects duplicate primary pages and unsorted/overlapping ranges.
-    pub fn new(boot: BootIdentity, pages: &'a [ConversionPage]) -> Result<Self, Error> {
+    pub fn new(boot: BootIdentity, pages: P) -> Result<Self, Error> {
         let mut registered = [0u64; 32];
         let mut previous_end = 0;
-        for page in pages {
+        for page in pages.as_ref() {
             if page.base.get() < previous_end {
                 return Err(Error::OverlappingPages);
             }
@@ -175,6 +175,30 @@ impl<'a> Directory<'a> {
         page < COOKIE_PAGES && self.registered[(page / 64) as usize] & (1u64 << (page % 64)) != 0
     }
 
+    #[must_use = "register only the validated conversion pages"]
+    pub fn pages(&self) -> &[ConversionPage] {
+        self.pages.as_ref()
+    }
+
+    /// Check cross-directory numeric identities with a linear merge of the
+    /// two already sorted page lists.
+    #[must_use = "reject ambiguous converted identities across devices"]
+    pub fn overlaps<Q: AsRef<[ConversionPage]>>(&self, other: &Directory<Q>) -> bool {
+        let mut a = self.pages().iter().peekable();
+        let mut b = other.pages().iter().peekable();
+        while let (Some(left), Some(right)) = (a.peek(), b.peek()) {
+            if left.overlaps(**right) {
+                return true;
+            }
+            if left.end <= right.base.get() {
+                a.next();
+            } else {
+                b.next();
+            }
+        }
+        false
+    }
+
     /// # Errors
     /// Rejects unregistered raw cookies, unknown converted addresses and
     /// addresses inside a registered range but not at a descriptor boundary.
@@ -189,10 +213,11 @@ impl<'a> Directory<'a> {
             Reference::Converted(address) => {
                 let index = self
                     .pages
+                    .as_ref()
                     .partition_point(|page| page.base.get() <= address);
                 let page = index
                     .checked_sub(1)
-                    .and_then(|i| self.pages.get(i))
+                    .and_then(|i| self.pages.as_ref().get(i))
                     .ok_or(Error::UnknownConversion)?;
                 if address >= page.end {
                     return Err(Error::UnknownConversion);

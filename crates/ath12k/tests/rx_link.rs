@@ -151,7 +151,7 @@ impl Io {
     }
 }
 fn arrival(
-    group: &Group<'_>,
+    group: &Group<&[ConversionPage]>,
     producer: BootIdentity,
     address: BufferAddress,
     link: u8,
@@ -170,21 +170,21 @@ fn partner_bank_claim_and_partial_return_preserve_unposted_owners() -> Result<()
     let stride = NonZeroU32::new(64).ok_or_else(|| "zero".to_owned())?;
     let pages_a = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
     let pages_b = [check(ConversionPage::new(31, nz64(0x20000)?, stride))?];
-    let dir_a = check(Directory::new(a, &pages_a))?;
-    let dir_b = check(Directory::new(b, &pages_b))?;
+    let dir_a = check(Directory::new(a, pages_a.as_slice()))?;
+    let dir_b = check(Directory::new(b, pages_b.as_slice()))?;
     let devices = [
         Device {
             id: 0,
-            directory: &dir_a,
+            directory: dir_a,
         },
         Device {
             id: 1,
-            directory: &dir_b,
+            directory: dir_b,
         },
     ];
     let mut links = [None; LINKS];
     links[5] = Some(Link { device: 1, pdev: 0 });
-    let group = check(Group::new(&devices, links))?;
+    let group = check(Group::new(devices, links))?;
     let bank = check(Bank::new(2, 0x0020_0000, nz16(4)?))?;
     let mut states = [State::Vacant; 4];
     let mut pool = check(Pool::new(b, bank, 2, &mut states[..]))?;
@@ -359,14 +359,11 @@ fn chain_claims_each_packet_independently_and_rejects_bad_tail_transactionally()
     let producer = boot(1)?;
     let stride = NonZeroU32::new(64).ok_or_else(|| "zero".to_owned())?;
     let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
-    let directory = check(Directory::new(producer, &pages))?;
-    let devices = [Device {
-        id: 0,
-        directory: &directory,
-    }];
+    let directory = check(Directory::new(producer, pages.as_slice()))?;
+    let devices = [Device { id: 0, directory }];
     let mut links = [None; LINKS];
     links[5] = Some(Link { device: 0, pdev: 0 });
-    let group = check(Group::new(&devices, links))?;
+    let group = check(Group::new(devices, links))?;
     let bank_a = check(Bank::new(2, 0x0020_0000, nz16(2)?))?;
     let bank_b = check(Bank::new(3, 0x0040_0000, nz16(2)?))?;
     let root = check(bank_a.address(0, 1))?;
@@ -512,7 +509,7 @@ fn exercise_bank_reads(
 
 fn verify_chain_case(
     fixture: &ChainFixture,
-    group: &Group<'_>,
+    group: &Group<&[ConversionPage]>,
     packet_pool: &mut wireless_ath12k::rx_owner::Pool<
         i32,
         &mut [wireless_ath12k::rx_owner::OwnerSlot<i32>],
@@ -585,14 +582,11 @@ fn chain_cycle_and_capacity_never_release_acquired_links() -> Result<(), String>
     let producer = boot(1)?;
     let stride = NonZeroU32::new(64).ok_or_else(|| "zero".to_owned())?;
     let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
-    let directory = check(Directory::new(producer, &pages))?;
-    let devices = [Device {
-        id: 0,
-        directory: &directory,
-    }];
+    let directory = check(Directory::new(producer, pages.as_slice()))?;
+    let devices = [Device { id: 0, directory }];
     let mut links = [None; LINKS];
     links[5] = Some(Link { device: 0, pdev: 0 });
-    let group = check(Group::new(&devices, links))?;
+    let group = check(Group::new(devices, links))?;
     let bank = check(Bank::new(2, 0x0020_0000, nz16(2)?))?;
     let root = check(bank.address(0, 1))?;
     for capacity in [1, 2] {
@@ -781,7 +775,7 @@ fn reinjection_transaction_preserves_link_and_streaming_owner_until_doorbell() -
 }
 
 fn fragment_arrival(
-    group: &Group<'_>,
+    group: &Group<&[ConversionPage]>,
     producer: BootIdentity,
     address: BufferAddress,
     peer: u32,
@@ -820,14 +814,11 @@ fn exercise_reinjection(scenario: Scenario) -> Result<(), String> {
     let producer = boot(1)?;
     let stride = NonZeroU32::new(64).ok_or("zero stride")?;
     let pages = [check(ConversionPage::new(30, nz64(0x10000)?, stride))?];
-    let directory = check(Directory::new(producer, &pages))?;
-    let devices = [Device {
-        id: 0,
-        directory: &directory,
-    }];
+    let directory = check(Directory::new(producer, pages.as_slice()))?;
+    let devices = [Device { id: 0, directory }];
     let mut links = [None; LINKS];
     links[5] = Some(Link { device: 0, pdev: 0 });
-    let group = check(Group::new(&devices, links))?;
+    let group = check(Group::new(devices, links))?;
     let bank = check(Bank::new(2, 0x0020_0000, nz16(3)?))?;
     let roots = [
         check(bank.address(0, 1))?,
@@ -1010,7 +1001,7 @@ fn queues(producer: BootIdentity) -> Result<(Queue<()>, Queue<()>), String> {
 
 struct Fixture<'a, 'l, 'p> {
     producer: BootIdentity,
-    group: &'a Group<'a>,
+    group: &'a Group<&'a [ConversionPage]>,
     roots: [BufferAddress; 3],
     link_pool: &'a mut Pool<&'l mut [State]>,
     packet_pool: &'a mut PacketPool<TestOwner, &'p mut [OwnerSlot<TestOwner>]>,

@@ -338,7 +338,7 @@ impl<'a> Transaction<'a> {
     /// Rejects unrelated allocations, repeated updates or incomplete WMI.
     pub fn stage_reo<B: SourceIo, Q, E>(
         &mut self,
-        ring: &mut reo::CommandRing<'_, B, reo::Ticket>,
+        ring: &mut reo::CommandRing<B, reo::Ticket, impl reo::PendingStorage<reo::Ticket>>,
         queue: &mut Queue<Q>,
         now_ns: u64,
         write: impl FnOnce(&mut B, Slot, &[u8; crate::reo_wire::COMMAND_BYTES]) -> Result<(), E>,

@@ -76,7 +76,7 @@ const fn error(device: u8, flags: u32, code: u8) -> Spec {
 }
 
 fn create_one(
-    group: &Group<'_>,
+    group: &Group<&[ConversionPage]>,
     pool: &mut Pool<Page, &mut [OwnerSlot<Page>]>,
     ring: &mut Source<Io>,
     cookie: Cookie,
@@ -115,28 +115,28 @@ type Queue = VecDeque<Reaped<Page>>;
 
 fn fixture(
     specs: &[Spec],
-    test: impl FnOnce(&Group<'_>, Queue, &RefCell<Vec<usize>>) -> Result<(), String>,
+    test: impl FnOnce(&Group<&[ConversionPage]>, Queue, &RefCell<Vec<usize>>) -> Result<(), String>,
 ) -> Result<(), String> {
     let boots = [boot(1)?, boot(2)?];
     let stride = NonZeroU32::new(64).ok_or_else(|| "zero".to_owned())?;
     let pages_a = [check(ConversionPage::new(10, nz64(0x10000)?, stride))?];
     let pages_b = [check(ConversionPage::new(11, nz64(0x20000)?, stride))?];
-    let dir_a = check(Directory::new(boots[0], &pages_a))?;
-    let dir_b = check(Directory::new(boots[1], &pages_b))?;
+    let dir_a = check(Directory::new(boots[0], pages_a.as_slice()))?;
+    let dir_b = check(Directory::new(boots[1], pages_b.as_slice()))?;
     let devices = [
         Device {
             id: 0,
-            directory: &dir_a,
+            directory: dir_a,
         },
         Device {
             id: 1,
-            directory: &dir_b,
+            directory: dir_b,
         },
     ];
     let mut links = [None; LINKS];
     links[1] = Some(Link { device: 0, pdev: 0 });
     links[5] = Some(Link { device: 1, pdev: 1 });
-    let group = check(Group::new(&devices, links))?;
+    let group = check(Group::new(devices, links))?;
     let mut storage_a = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
     let mut storage_b = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
     let mut pools = [

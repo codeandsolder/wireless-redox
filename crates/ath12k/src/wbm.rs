@@ -245,7 +245,7 @@ impl Completion {
     }
 }
 
-impl Directory<'_> {
+impl<P: AsRef<[cookie::ConversionPage]>> Directory<P> {
     /// Resolve only terminal completions. A nonterminal notification is not
     /// an invalid cookie, and is intentionally not looked up at all.
     ///

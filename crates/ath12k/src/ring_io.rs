@@ -252,6 +252,16 @@ impl<M, P: DestinationIo> DestinationIo for Destination<M, P> {
     }
 }
 
+impl<M: Words, P: DestinationIo> crate::dp_poll::Io for Destination<M, P> {
+    type Error = Error<M::Error>;
+
+    fn read_entry(&mut self, slot: Slot, output: &mut [u8]) -> Result<(), Self::Error> {
+        let bytes = u32::try_from(output.len()).map_err(|_| Error::Extent)?;
+        self.descriptors.require_stride(bytes)?;
+        self.read(slot, 0, output)
+    }
+}
+
 impl<M: Words, P: DestinationIo> StatusIo for Destination<M, P> {
     type Error = Error<M::Error>;
 
