@@ -130,12 +130,14 @@ impl RemoteIo for Io {
 impl SourceIo for Io {
     fn publish_head(&mut self, _words: u32) {}
 }
+type TestRing<'a> = CommandRing<Io, Ticket, &'a mut [Option<Pending<Ticket>>]>;
+
 fn ring(
     boot: BootIdentity,
     pending: &mut [Option<Pending<Ticket>>],
-) -> Result<CommandRing<'_, Io, Ticket>, String> {
+) -> Result<TestRing<'_>, String> {
     let source = Source::new(check(Geometry::new(3, 48))?, Io::default());
-    check(CommandRing::new(boot, source, pending))
+    check(CommandRing::new(boot, &mut Some((source, pending))))
 }
 fn write(io: &mut Io, slot: Slot, bytes: &[u8; 48]) -> Result<(), reo::Error> {
     let number = u16::from_le_bytes([bytes[8], bytes[9]]);

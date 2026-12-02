@@ -100,7 +100,7 @@ fn ordinary_packet_uses_same_pool<E: Debug>(
     pool: &mut Pool<Owner<u32, E>, impl wireless_ath12k::cookie_pool::Storage<Owner<u32, E>>>,
     ring: &mut Source<Backend>,
     backend: &Backend,
-    directory: &Directory<'_>,
+    directory: &Directory<&[ConversionPage]>,
     epoch: BootIdentity,
 ) -> Result<(), String> {
     // Ordinary TX uses the very same cookie pool while the aggregate is live.
@@ -133,7 +133,7 @@ fn complete_out_of_order<'a>(
         impl wireless_ath12k::cookie_pool::Storage<Owner<u32, Resource<'a>>>,
     >,
     entries: &[Submission<Owner<u32, Resource<'_>>>],
-    directory: &Directory<'_>,
+    directory: &Directory<&[ConversionPage]>,
     epoch: BootIdentity,
     drops: &RefCell<Vec<u32>>,
 ) -> Result<(), String> {
@@ -191,7 +191,7 @@ fn shared_resources_retire_after_last_out_of_order_terminal() -> Result<(), Stri
     let epoch = boot()?;
     let layout = check(Layout::new(0, nz16(1)?, nz16(1)?))?;
     let pages = [check(ConversionPage::new(0, nz64(0x40000)?, nz32(64)?))?];
-    let directory = check(Directory::new(epoch, &pages))?;
+    let directory = check(Directory::new(epoch, pages.as_slice()))?;
     let drops = RefCell::new(Vec::new());
     let mut aggregate = Aggregate::new(
         identity(1)?,

@@ -52,6 +52,13 @@ mod page_pool;
 #[path = "../adapter/packets.rs"]
 mod packets;
 
+#[allow(
+    dead_code,
+    reason = "compile-only datapath completion worker qualification"
+)]
+#[path = "../adapter/completions.rs"]
+mod completions;
+
 module! {
     type: WirelessRedoxProbe,
     name: "wireless_redox_probe",

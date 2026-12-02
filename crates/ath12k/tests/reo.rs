@@ -138,7 +138,7 @@ fn ring_slot_remains_reserved_after_device_consumes_descriptor() -> Result<(), E
     let backend = Backend::default();
     let source = Source::new(Geometry::new(3, 40)?, backend.clone());
     let mut pending: [Option<Pending<u32>>; 3] = core::array::from_fn(|_| None);
-    let mut ring = CommandRing::new(identity, source, &mut pending)?;
+    let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
     let first = ring
         .stage(Kind::UpdateQueue, Some(10), 100, Backend::encode)
         .map_err(|_| Error::WrongState)?;
@@ -436,7 +436,7 @@ fn command_status_owners_require_real_fence_for_abort() -> Result<(), Error> {
     let backend = Backend::default();
     let source = Source::new(Geometry::new(4, 40)?, backend);
     let mut pending = core::array::from_fn::<_, 4, _>(|_| None);
-    let mut ring = CommandRing::new(identity, source, &mut pending)?;
+    let mut ring = CommandRing::new(identity, &mut Some((source, pending.as_mut_slice())))?;
     let first = ring
         .stage(Kind::UpdateQueue, Some(10), 100, Backend::encode)
         .map_err(|_| Error::WrongState)?;

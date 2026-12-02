@@ -16,6 +16,7 @@ use kernel::{
     bindings::{device, page},
     device::{Bound, Device},
     prelude::*,
+    sync::Arc,
 };
 use wireless_ath12k::{
     cookie::{ConversionPage, Directory},
@@ -132,12 +133,24 @@ pub struct Input<'a> {
     pub hardware: &'a dp_hw::Initialized,
 }
 
+#[derive(Clone)]
+pub struct Pages(Arc<KVVec<ConversionPage>>);
+
+impl AsRef<[ConversionPage]> for Pages {
+    fn as_ref(&self) -> &[ConversionPage] {
+        self.0.as_slice()
+    }
+}
+
+pub type OwnedDirectory = Directory<Pages>;
+
 struct MemberStorage {
     layout: DeviceLayout,
     cmem: Cmem,
     backing: KVVec<Backing>,
     pages: KVVec<Page>,
-    conversion: KVVec<ConversionPage>,
+    tx: OwnedDirectory,
+    rx: OwnedDirectory,
 }
 
 impl MemberStorage {
@@ -150,7 +163,9 @@ impl MemberStorage {
         let count = usize::from(layout.pages());
         let mut backing = KVVec::with_capacity(count, GFP_KERNEL)?;
         let mut pages = KVVec::with_capacity(count, GFP_KERNEL)?;
-        let mut conversion = KVVec::with_capacity(count, GFP_KERNEL)?;
+        let tx_count = usize::from(layout.tx_pages());
+        let mut tx = KVVec::with_capacity(tx_count, GFP_KERNEL)?;
+        let mut rx = KVVec::with_capacity(count - tx_count, GFP_KERNEL)?;
         for index in 0..layout.pages() {
             let owner = group
                 .allocate_page(layout.boot, index, &mut AllocationIo(devices))
@@ -161,14 +176,21 @@ impl MemberStorage {
             let meta = owner.metadata();
             backing.push(owner, GFP_KERNEL)?;
             pages.push(meta, GFP_KERNEL)?;
-            conversion.push(meta.conversion, GFP_KERNEL)?;
+            if layout.is_rx(index) {
+                rx.push(meta.conversion, GFP_KERNEL)?;
+            } else {
+                tx.push(meta.conversion, GFP_KERNEL)?;
+            }
         }
         Ok(Self {
             layout,
             cmem,
             backing,
             pages,
-            conversion,
+            tx: Directory::new(layout.boot, Pages(Arc::new(tx, GFP_KERNEL)?))
+                .map_err(|_| EINVAL)?,
+            rx: Directory::new(layout.boot, Pages(Arc::new(rx, GFP_KERNEL)?))
+                .map_err(|_| EINVAL)?,
         })
     }
 
@@ -179,12 +201,8 @@ impl MemberStorage {
         }
     }
 
-    fn directory(&self, rx: bool) -> Result<Directory<'_>> {
-        let (tx, receive) = self
-            .conversion
-            .as_slice()
-            .split_at(usize::from(self.layout.tx_pages()));
-        Directory::new(self.layout.boot, if rx { receive } else { tx }).map_err(|_| EINVAL)
+    fn directory(&self, rx: bool) -> &OwnedDirectory {
+        if rx { &self.rx } else { &self.tx }
     }
 }
 
@@ -295,16 +313,43 @@ impl ArmedGroup {
         self.programmed.as_ref().ok_or(EINVAL)
     }
 
-    pub fn directory(&self, boot: BootIdentity, rx: bool) -> Result<Directory<'_>> {
+    pub fn directory(&self, boot: BootIdentity, rx: bool) -> Result<&OwnedDirectory> {
         self.programmed()?;
-        self.storage
+        Ok(self
+            .storage
             .as_ref()
             .ok_or(EINVAL)?
             .members
             .iter()
             .find(|member| member.layout.boot == boot)
             .ok_or(EINVAL)?
-            .directory(rx)
+            .directory(rx))
+    }
+
+    /// Construct the one shared immutable group routing index. IDs are the
+    /// firmware's device indices in the original physical inventory order.
+    /// The caller retains the routing owner only for this boot epoch.
+    pub fn routing(
+        &self,
+        ids: &[u8],
+        links: [Option<wireless_ath12k::rx_route::Link>; wireless_ath12k::rx_route::LINKS],
+    ) -> Result<Arc<wireless_ath12k::rx_route::Group<Pages>>> {
+        self.programmed()?;
+        let storage = self.storage.as_ref().ok_or(EINVAL)?;
+        if ids.len() != storage.members.len() {
+            return Err(EINVAL);
+        }
+        let group = wireless_ath12k::rx_route::Group::new(
+            storage.members.iter().zip(ids).map(|(member, &id)| {
+                wireless_ath12k::rx_route::Device {
+                    id,
+                    directory: member.rx.clone(),
+                }
+            }),
+            links,
+        )
+        .map_err(|_| EINVAL)?;
+        Ok(Arc::new(group, GFP_KERNEL)?)
     }
 
     /// A partial fence must not unmap even a single partner view. Call in

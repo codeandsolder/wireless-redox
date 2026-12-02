@@ -6,8 +6,8 @@
 //! Queue retirement is by allocation identity, not peer/TID or DMA address.
 //! Semantics follow Wave 7 patches 744, 745, 746, 748 and 765.
 
-use core::mem::ManuallyDrop;
 use core::num::{NonZeroU16, NonZeroU64};
+use core::{marker::PhantomData, mem::ManuallyDrop};
 
 use crate::srng::{self, Slot, Source, SourceIo};
 use crate::transport::BootIdentity;
@@ -232,23 +232,28 @@ pub struct Aborted<T> {
 /// The caller serializes submission and status consumption on the same
 /// lock. Publication marks every pending entry before ringing the doorbell.
 #[derive(Debug)]
-pub struct CommandRing<'a, B, T> {
+pub struct CommandRing<B, T, S> {
     boot: BootIdentity,
     source: Source<B>,
-    pending: &'a mut [Option<Pending<T>>],
+    pending: S,
+    owner: PhantomData<T>,
 }
 
-impl<'a, B: SourceIo, T> CommandRing<'a, B, T> {
+/// Stable exclusive command-status storage, borrowed or owned.
+pub trait PendingStorage<T>: AsRef<[Option<Pending<T>>]> + AsMut<[Option<Pending<T>>]> {}
+
+impl<T, S: AsRef<[Option<Pending<T>>]> + AsMut<[Option<Pending<T>>]>> PendingStorage<T> for S {}
+
+impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
     /// Bind an empty pending table to a freshly initialized source ring.
     ///
     /// # Errors
     /// Every descriptor needs exactly one table entry and a nonzero u16
-    /// command number; all entries must initially be vacant.
-    pub fn new(
-        boot: BootIdentity,
-        source: Source<B>,
-        pending: &'a mut [Option<Pending<T>>],
-    ) -> Result<Self, Error> {
+    /// command number; all entries must initially be vacant. Failure leaves
+    /// the original source ring and storage in the input slot.
+    pub fn new(boot: BootIdentity, input: &mut Option<(Source<B>, S)>) -> Result<Self, Error> {
+        let (source, storage) = input.as_ref().ok_or(Error::InvalidTable)?;
+        let pending = storage.as_ref();
         if u32::try_from(pending.len()).ok() != Some(source.geometry().entries())
             || pending.len() > usize::from(u16::MAX)
             || source.free() != source.geometry().capacity()
@@ -257,10 +262,12 @@ impl<'a, B: SourceIo, T> CommandRing<'a, B, T> {
         {
             return Err(Error::InvalidTable);
         }
+        let (source, pending) = input.take().ok_or(Error::InvalidTable)?;
         Ok(Self {
             boot,
             source,
             pending,
+            owner: PhantomData,
         })
     }
 
@@ -299,7 +306,7 @@ impl<'a, B: SourceIo, T> CommandRing<'a, B, T> {
                 owner,
             });
         };
-        let Some(pending) = self.pending.get_mut(index) else {
+        let Some(pending) = self.pending.as_mut().get_mut(index) else {
             return Err(StageError {
                 reason: StageFailure::State(Error::InvalidTable),
                 owner,
@@ -346,7 +353,7 @@ impl<'a, B: SourceIo, T> CommandRing<'a, B, T> {
 
     /// Make all pending status owners visible before publishing descriptors.
     pub fn publish(&mut self) -> u32 {
-        let pending = &mut self.pending;
+        let pending = self.pending.as_mut();
         self.source.publish_with(|slot| {
             if let Some(entry) = usize::try_from(slot.index())
                 .ok()
@@ -375,6 +382,7 @@ impl<'a, B: SourceIo, T> CommandRing<'a, B, T> {
         }
         let slot = self
             .pending
+            .as_mut()
             .get_mut(usize::from(status.number.get() - 1))
             .ok_or(Error::UnmatchedStatus)?;
         let pending = slot.as_ref().ok_or(Error::UnmatchedStatus)?;
@@ -398,15 +406,16 @@ impl<'a, B: SourceIo, T> CommandRing<'a, B, T> {
     ///
     /// # Errors
     /// Returns the original ring if the proof does not cover this boot.
+    /// On success the actual DMA backend is returned for resource release.
     pub fn drain_quiesced(
-        self,
+        mut self,
         proof: &crate::platform_lifecycle::Quiesced,
         mut retire: impl FnMut(Aborted<T>),
-    ) -> Result<(), Self> {
+    ) -> Result<B, Self> {
         if !proof.contains(self.boot) {
             return Err(self);
         }
-        for entry in self.pending.iter_mut().filter_map(Option::take) {
+        for entry in self.pending.as_mut().iter_mut().filter_map(Option::take) {
             let published = entry.owner.published();
             retire(Aborted {
                 kind: entry.kind,
@@ -415,13 +424,14 @@ impl<'a, B: SourceIo, T> CommandRing<'a, B, T> {
                 owner: entry.owner.into_owner(),
             });
         }
-        Ok(())
+        Ok(self.source.into_io())
     }
 
     /// Inspect pending ages without disturbing ownership. The caller
     /// supplies monotonic time and may use this to trigger device recovery.
     pub fn oldest_pending_ns(&self, now: u64) -> Option<u64> {
         self.pending
+            .as_ref()
             .iter()
             .flatten()
             .filter(|entry| entry.owner.published())
@@ -862,7 +872,7 @@ pub enum DescriptorError<E> {
 /// Staging failures for a retirement command with its status ticket.
 pub type QueueSubmitError<E> = QueueStageError<StageError<DescriptorError<E>, Ticket>>;
 
-impl<B: SourceIo> CommandRing<'_, B, Ticket> {
+impl<B: SourceIo, S: PendingStorage<Ticket>> CommandRing<B, Ticket, S> {
     /// Stage the next queue retirement operation, if eligible, on this
     /// command ring. Neither the queue nor its status slot is published
     /// until the caller explicitly publishes the ring after staging.

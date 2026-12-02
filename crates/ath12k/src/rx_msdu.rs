@@ -77,11 +77,17 @@ pub struct PushError<T> {
     pub owner: CpuBuffer<T>,
 }
 
+/// Exclusive storage for the bounded continuation chain.
+pub trait Storage<T>: AsRef<[Option<CpuBuffer<T>>]> + AsMut<[Option<CpuBuffer<T>>]> {}
+
+impl<T, S: AsRef<[Option<CpuBuffer<T>>]> + AsMut<[Option<CpuBuffer<T>>]>> Storage<T> for S {}
+
 /// One assembler per hardware destination ring. Storage is provided by
 /// the adapter; an incomplete or corrupted chain cannot grow without bound.
 #[derive(Debug)]
-pub struct Assembler<'a, T> {
-    slots: &'a mut [Option<CpuBuffer<T>>],
+pub struct Assembler<T, S: Storage<T>> {
+    slots: S,
+    owner: core::marker::PhantomData<T>,
     count: usize,
     state: State,
 }
@@ -124,25 +130,26 @@ fn compatible<T>(first: &CpuBuffer<T>, next: &CpuBuffer<T>) -> Result<(), Error>
     Ok(())
 }
 
-impl<'a, T> Assembler<'a, T> {
+impl<T, S: Storage<T>> Assembler<T, S> {
     /// # Errors
     /// Requires nonempty, vacant caller-owned scratch.
-    pub fn new(slots: &'a mut [Option<CpuBuffer<T>>]) -> Result<Self, Error> {
-        if slots.is_empty() {
+    pub fn new(slots: S) -> Result<Self, Error> {
+        if slots.as_ref().is_empty() {
             return Err(Error::InvalidStorage);
         }
-        if slots.iter().any(Option::is_some) {
+        if slots.as_ref().iter().any(Option::is_some) {
             return Err(Error::OccupiedStorage);
         }
         Ok(Self {
             slots,
+            owner: core::marker::PhantomData,
             count: 0,
             state: State::Idle,
         })
     }
 
     fn clear(&mut self) {
-        for slot in &mut self.slots[..self.count] {
+        for slot in &mut self.slots.as_mut()[..self.count] {
             *slot = None;
         }
         self.count = 0;
@@ -209,12 +216,12 @@ impl<'a, T> Assembler<'a, T> {
         {
             return Ok(self.reject(Error::InvalidContinuation, true));
         }
-        if let Some(first) = self.slots[0].as_ref()
+        if let Some(first) = self.slots.as_ref()[0].as_ref()
             && let Err(reason) = compatible(first, &buffer)
         {
             return Ok(self.reject(reason, continuation));
         }
-        let Some(slot) = self.slots.get_mut(self.count) else {
+        let Some(slot) = self.slots.as_mut().get_mut(self.count) else {
             return Ok(self.reject(Error::StorageFull, continuation));
         };
         *slot = Some(buffer);
@@ -234,12 +241,20 @@ impl<'a, T> Assembler<'a, T> {
             return None;
         }
         Some((
-            self.slots.first()?.as_ref()?,
-            self.slots.get(self.count.checked_sub(1)?)?.as_ref()?,
+            self.slots.as_ref().first()?.as_ref()?,
+            self.slots
+                .as_ref()
+                .get(self.count.checked_sub(1)?)?
+                .as_ref()?,
         ))
     }
 
-    fn geometry(&self, layout: Layout, end: End, group: &Group<'_>) -> Result<Geometry, Error> {
+    fn geometry(
+        &self,
+        layout: Layout,
+        end: End,
+        group: &Group<impl AsRef<[crate::cookie::ConversionPage]>>,
+    ) -> Result<Geometry, Error> {
         let (first, last) = self.ends().ok_or(Error::NotReady)?;
         if !end.done {
             return Err(Error::MissingEnd);
@@ -305,7 +320,7 @@ impl<'a, T> Assembler<'a, T> {
     /// retained until it has a terminal buffer.
     pub fn finish_compact(
         &mut self,
-        group: &Group<'_>,
+        group: &Group<impl AsRef<[crate::cookie::ConversionPage]>>,
         bytes: impl for<'b> Fn(&'b T) -> &'b [u8],
     ) -> Result<(Packet<'_, T>, crate::rx_compact::Metadata), Error> {
         let (first, last) = self.ends().ok_or(Error::NotReady)?;
@@ -340,7 +355,7 @@ impl<'a, T> Assembler<'a, T> {
         &mut self,
         layout: Layout,
         end: End,
-        group: &Group<'_>,
+        group: &Group<impl AsRef<[crate::cookie::ConversionPage]>>,
     ) -> Result<Packet<'_, T>, Error> {
         if self.state != State::Ready {
             return Err(Error::NotReady);
@@ -356,7 +371,7 @@ impl<'a, T> Assembler<'a, T> {
         self.count = 0;
         self.state = State::Idle;
         Ok(Packet {
-            slots: &mut self.slots[..count],
+            slots: &mut self.slots.as_mut()[..count],
             index: 0,
             remaining: geometry.length,
             geometry,
@@ -364,7 +379,7 @@ impl<'a, T> Assembler<'a, T> {
     }
 }
 
-impl<T> Drop for Assembler<'_, T> {
+impl<T, S: Storage<T>> Drop for Assembler<T, S> {
     fn drop(&mut self) {
         self.clear();
     }

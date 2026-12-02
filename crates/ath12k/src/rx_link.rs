@@ -900,7 +900,7 @@ impl<'a> Chain<'a> {
     /// this exclusive pool transaction is in progress.
     pub fn claim_packets<T, S: crate::cookie_pool::Storage<crate::rx_owner::Buffer<T>>>(
         &mut self,
-        group: &crate::rx_route::Group<'_>,
+        group: &crate::rx_route::Group<impl AsRef<[crate::cookie::ConversionPage]>>,
         pool: &mut crate::rx_owner::Pool<T, S>,
         cookies: &mut [u32],
         output: &mut [Option<crate::rx_owner::Reaped<T>>],

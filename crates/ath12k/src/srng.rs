@@ -14,6 +14,7 @@ pub enum Error {
     InvalidRemotePointer(u32),
     RemoteAdvancedBeyondPublished,
     RemoteOverranConsumer,
+    UnreleasedDestination,
 }
 
 /// A ring with word offsets, an arbitrary descriptor stride and one unused
@@ -344,8 +345,30 @@ impl<B: DestinationIo> Destination<B> {
     }
 
     /// Extract the backend after the enclosing owner has fenced retirement.
-    pub(crate) fn into_io(self) -> B {
+    pub fn into_io(self) -> B {
         self.io
+    }
+
+    #[must_use = "match the physical destination ring descriptor geometry"]
+    pub const fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+
+    /// Take one finite acquired head-pointer snapshot. No further head
+    /// refresh is permitted until the snapshot is released by its caller.
+    ///
+    /// # Errors
+    /// Rejects an invalid or impossible device head pointer.
+    pub fn snapshot(&mut self) -> Result<Snapshot<'_, B>, Error> {
+        if self.processed() != 0 {
+            return Err(Error::UnreleasedDestination);
+        }
+        self.refresh()?;
+        let remaining = self.available();
+        Ok(Snapshot {
+            ring: self,
+            remaining,
+        })
     }
 
     #[must_use = "available entries may be read after the DMA acquire"]
@@ -401,5 +424,85 @@ impl<B: DestinationIo> Destination<B> {
             self.io.publish_tail(self.geometry.offset(self.tail));
         }
         count
+    }
+}
+
+/// Caller-provided bounded scratch must be vacant before any ring work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OccupiedScratch;
+
+/// Successful prefix and read fault are reported together. A failed
+/// descriptor remains device-owned and available for explicit retry.
+#[derive(Debug, Eq, PartialEq)]
+pub struct BatchReport<E> {
+    pub copied: u32,
+    pub remaining: u32,
+    pub fault: Option<E>,
+}
+
+/// One finite acquired snapshot, even when processed in multiple batches.
+///
+/// Descriptor slots are released after copying, before packet/queue owner
+/// callbacks, so the ring cursor is independent of those locks.
+#[derive(Debug)]
+pub struct Snapshot<'a, B> {
+    ring: &'a mut Destination<B>,
+    remaining: u32,
+}
+
+impl<B: DestinationIo> Snapshot<'_, B> {
+    #[must_use = "bound this poll by the original acquired head"]
+    pub const fn remaining(&self) -> u32 {
+        self.remaining
+    }
+
+    /// Copy an acquired prefix into vacant output storage. The reader may
+    /// stop after a successful record (e.g. at the logical MSDU budget).
+    /// Failure leaves that descriptor unconsumed and returns all earlier
+    /// records. The original snapshot never follows a moving producer.
+    ///
+    /// # Errors
+    /// Occupied scratch is rejected before touching any ring slot.
+    pub fn batch<T, E>(
+        &mut self,
+        output: &mut [Option<T>],
+        mut read: impl FnMut(&mut B, Slot) -> Result<(T, bool), E>,
+    ) -> Result<BatchReport<E>, OccupiedScratch> {
+        if output.iter().any(Option::is_some) {
+            return Err(OccupiedScratch);
+        }
+        let mut copied = 0;
+        let mut fault = None;
+        for target in output {
+            if self.remaining == 0 {
+                break;
+            }
+            let mut stop = false;
+            match self.ring.consume(|io, slot| {
+                let (record, done) = read(io, slot)?;
+                *target = Some(record);
+                stop = done;
+                Ok(())
+            }) {
+                Ok(true) => {
+                    self.remaining -= 1;
+                    copied += 1;
+                    if stop {
+                        break;
+                    }
+                }
+                Ok(false) => break,
+                Err(error) => {
+                    fault = Some(error);
+                    break;
+                }
+            }
+        }
+        self.ring.release();
+        Ok(BatchReport {
+            copied,
+            remaining: self.remaining,
+            fault,
+        })
     }
 }

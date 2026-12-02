@@ -4,13 +4,17 @@
 //! device, and never trust a returned virtual address as a Rust pointer.
 
 use crate::{
-    cookie::{self, COOKIE_PAGES, Cookie, Directory},
+    cookie::{self, COOKIE_PAGES, ConversionPage, Cookie, Directory},
+    qmi_host::MAX_CHIPS,
     rx_wire::{BufferType, Mpdu, Msdu, PhysicalAddress, PushReason, ReoDestination, WbmRelease},
     transport::BootIdentity,
 };
 
 pub const LINKS: usize = 8;
 const UNREGISTERED: u8 = u8::MAX;
+// Three physical radios fit into two bits; 3 denotes an unregistered page.
+const PAGE_OWNER_BYTES: usize = COOKIE_PAGES as usize / 4;
+const _: () = assert!(MAX_CHIPS <= 3);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Link {
@@ -18,10 +22,10 @@ pub struct Link {
     pub pdev: u8,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Device<'a> {
+#[derive(Clone, Debug)]
+pub struct Device<P> {
     pub id: u8,
-    pub directory: &'a Directory<'a>,
+    pub directory: Directory<P>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,6 +33,7 @@ pub enum Error {
     InvalidDevice,
     DuplicateDevice,
     OverlappingCookiePage,
+    OverlappingConversion,
     UnknownRingBoot,
     UnknownLink,
     WrongOrigin,
@@ -133,64 +138,102 @@ impl Resolved {
 /// disjoint across the originating devices, including the RX PPT offsets
 /// allocated for different memory profiles.
 #[derive(Debug)]
-pub struct Group<'a> {
-    devices: &'a [Device<'a>],
+pub struct Group<P> {
+    devices: [Option<Device<P>>; MAX_CHIPS],
     links: [Option<Link>; LINKS],
-    page_owner: [u8; COOKIE_PAGES as usize],
+    page_owner: [u8; PAGE_OWNER_BYTES],
     device_index: [u8; LINKS],
 }
 
-impl<'a> Group<'a> {
-    /// # Errors
-    /// Rejects duplicate devices, overlapping RX cookie pages, unregistered
-    /// link origins and more devices than the hardware link domain.
-    pub fn new(devices: &'a [Device<'a>], links: [Option<Link>; LINKS]) -> Result<Self, Error> {
-        if devices.is_empty() || devices.len() > LINKS {
-            return Err(Error::InvalidDevice);
-        }
-        let mut page_owner = [UNREGISTERED; COOKIE_PAGES as usize];
-        let mut device_index = [UNREGISTERED; LINKS];
-        for (index, device) in devices.iter().enumerate() {
-            if usize::from(device.id) >= LINKS {
-                return Err(Error::InvalidDevice);
-            }
-            if devices[..index].iter().any(|other| {
-                other.id == device.id
-                    || other.directory.boot().device == device.directory.boot().device
-            }) {
-                return Err(Error::DuplicateDevice);
-            }
-            let index = u8::try_from(index).map_err(|_| Error::InvalidDevice)?;
-            device_index[usize::from(device.id)] = index;
-            for page in 0..COOKIE_PAGES {
-                if device.directory.owns_page(page) {
-                    let owner = &mut page_owner[usize::from(page)];
-                    if *owner != UNREGISTERED {
-                        return Err(Error::OverlappingCookiePage);
-                    }
-                    *owner = index;
-                }
-            }
-        }
-        if links
+impl<P: AsRef<[ConversionPage]>> Group<P> {
+    /// Verify that every physical producer in this routing epoch is fenced.
+    #[must_use = "require a fence covering all originating devices"]
+    pub fn covers(&self, proof: &crate::platform_lifecycle::Quiesced) -> bool {
+        self.devices
             .iter()
             .flatten()
-            .any(|link| !devices.iter().any(|device| device.id == link.device))
-        {
+            .all(|device| proof.contains(device.directory.boot()))
+    }
+
+    /// # Errors
+    /// Rejects duplicate devices, overlapping RX cookie pages, unregistered
+    /// link origins, ambiguous converted addresses and more than three physical chips.
+    pub fn new(
+        devices: impl IntoIterator<Item = Device<P>>,
+        links: [Option<Link>; LINKS],
+    ) -> Result<Self, Error> {
+        let mut inventory = [const { None }; MAX_CHIPS];
+        let mut page_owner = [UNREGISTERED; PAGE_OWNER_BYTES];
+        let mut device_index = [UNREGISTERED; LINKS];
+        for (index, device) in devices.into_iter().enumerate() {
+            if index >= MAX_CHIPS
+                || usize::from(device.id) >= LINKS
+                || device.directory.pages().is_empty()
+            {
+                return Err(Error::InvalidDevice);
+            }
+            for other in inventory[..index].iter().flatten() {
+                let other: &Device<P> = other;
+                if other.id == device.id
+                    || other.directory.boot().device == device.directory.boot().device
+                {
+                    return Err(Error::DuplicateDevice);
+                }
+                // Report raw-cookie collisions first, then numeric aliases.
+                if device
+                    .directory
+                    .pages()
+                    .iter()
+                    .any(|page| other.directory.owns_page(page.page()))
+                {
+                    return Err(Error::OverlappingCookiePage);
+                }
+                if other.directory.overlaps(&device.directory) {
+                    return Err(Error::OverlappingConversion);
+                }
+            }
+            let slot = u8::try_from(index).map_err(|_| Error::InvalidDevice)?;
+            device_index[usize::from(device.id)] = slot;
+            for page in device.directory.pages() {
+                let page = usize::from(page.page());
+                let shift = (page % 4) * 2;
+                let entry = &mut page_owner[page / 4];
+                *entry = (*entry & !(3 << shift)) | (slot << shift);
+            }
+            inventory[index] = Some(device);
+        }
+        if inventory[0].is_none() {
+            return Err(Error::InvalidDevice);
+        }
+        if links.iter().flatten().any(|link| {
+            device_index
+                .get(usize::from(link.device))
+                .is_none_or(|&index| index == UNREGISTERED)
+        }) {
             return Err(Error::UnknownLink);
         }
         Ok(Self {
-            devices,
+            devices: inventory,
             links,
             page_owner,
             device_index,
         })
     }
 
-    fn ring_boot(&self, boot: BootIdentity) -> Result<(), Error> {
+    /// Get the original directory for a registered device ID.
+    #[must_use = "bind runtime packet ownership to the same group inventory"]
+    pub fn member(&self, id: u8) -> Option<&Device<P>> {
+        let index = *self.device_index.get(usize::from(id))?;
+        self.devices.get(usize::from(index))?.as_ref()
+    }
+
+    /// # Errors
+    /// Rejects a producer outside the original registered group epoch.
+    pub fn check_boot(&self, boot: BootIdentity) -> Result<(), Error> {
         if !self
             .devices
             .iter()
+            .flatten()
             .any(|device| device.directory.boot() == boot)
         {
             return Err(Error::UnknownRingBoot);
@@ -198,9 +241,12 @@ impl<'a> Group<'a> {
         Ok(())
     }
 
-    fn device(&self, cookie: Cookie) -> Result<&Device<'a>, Error> {
+    fn device(&self, cookie: Cookie) -> Result<&Device<P>, Error> {
+        let page = usize::from(cookie.page());
+        let index = (self.page_owner[page / 4] >> ((page % 4) * 2)) & 3;
         self.devices
-            .get(usize::from(self.page_owner[usize::from(cookie.page())]))
+            .get(usize::from(index))
+            .and_then(Option::as_ref)
             .ok_or(Error::Conversion(cookie::Error::UnknownCookie))
     }
 
@@ -209,16 +255,13 @@ impl<'a> Group<'a> {
         ring_boot: BootIdentity,
         entry: ReoDestination,
     ) -> Result<Origin, Error> {
-        self.ring_boot(ring_boot)?;
+        self.check_boot(ring_boot)?;
         if entry.captured_entries() != 0 {
             return Err(Error::InlineCapture);
         }
         let link = entry.source_link();
         let route = self.links[usize::from(link)].ok_or(Error::UnknownLink)?;
-        let device = self
-            .devices
-            .get(usize::from(self.device_index[usize::from(route.device)]))
-            .ok_or(Error::UnknownLink)?;
+        let device = self.member(route.device).ok_or(Error::UnknownLink)?;
         Ok(Origin {
             device: device.id,
             boot: device.directory.boot(),
@@ -299,7 +342,7 @@ impl<'a> Group<'a> {
     /// between the raw cookie and converted address in the WBM overlay.
     /// The source link must be read from valid, synchronized RX TLVs later.
     pub fn wbm(&self, ring_boot: BootIdentity, entry: WbmRelease) -> Result<Resolved, Error> {
-        self.ring_boot(ring_boot)?;
+        self.check_boot(ring_boot)?;
         let cookie = entry.cookie();
         let device = self.device(cookie)?;
         device.directory.resolve_pair(cookie, entry.converted())?;
@@ -331,6 +374,7 @@ impl<'a> Group<'a> {
             || !self
                 .devices
                 .iter()
+                .flatten()
                 .any(|device| device.id == route.device && device.directory.boot() == origin.boot)
             || origin.link.is_some_and(|known| known != link)
         {

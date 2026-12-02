@@ -228,7 +228,7 @@ fn actual_retirement_commands_and_status_ring_correlate() -> Result<(), TestErro
     let backend = Backend::default();
     let mut pending: [Option<Pending<Ticket>>; 3] = core::array::from_fn(|_| None);
     let source = Source::new(Geometry::new(3, 48)?, backend.clone());
-    let mut ring = CommandRing::new(boot, source, &mut pending)?;
+    let mut ring = CommandRing::new(boot, &mut Some((source, pending.as_mut_slice())))?;
     queue
         .detach(0, |_| Ok::<_, reo::Error>(()))
         .map_err(|_| TestError::Stage)?;
@@ -320,7 +320,7 @@ fn replay_configuration_holds_queue_until_correlated_completion() -> Result<(), 
     let backend = Backend::default();
     let mut pending: [Option<Pending<Ticket>>; 3] = core::array::from_fn(|_| None);
     let source = Source::new(Geometry::new(3, 48)?, backend.clone());
-    let mut ring = CommandRing::new(boot, source, &mut pending)?;
+    let mut ring = CommandRing::new(boot, &mut Some((source, pending.as_mut_slice())))?;
     ring.stage_replay(&mut queue, Replay::Enable48, 0, Backend::write)
         .map_err(|_| TestError::Stage)?;
     assert!(matches!(queue.state(), State::InFlight { .. }));

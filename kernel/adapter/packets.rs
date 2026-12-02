@@ -68,7 +68,7 @@ impl RxPacket {
         }
     }
 
-    fn synchronize(&mut self, mapping: rx_owner::Mapping) -> Result {
+    pub(super) fn synchronize(&mut self, mapping: rx_owner::Mapping) -> Result {
         match (self, mapping) {
             (Self::Page(page), rx_owner::Mapping::Refill(window)) => page.sync(window),
             (Self::Reassembled(packet), rx_owner::Mapping::Reinjected(window)) => {
@@ -91,6 +91,11 @@ impl rx_fragment::ReplayOwner for RxPacket {
 type RxSlots = rx_owner::Pool<RxPacket, Slots<rx_owner::Buffer<RxPacket>>>;
 type RefillRing = srng::Source<ce::LmacSource>;
 const BATCH: usize = 32;
+
+pub struct RefillProgress {
+    pub posted: u32,
+    pub blocked: Option<Error>,
+}
 
 pub struct Rx {
     boot: BootIdentity,
@@ -147,7 +152,17 @@ impl Rx {
         })
     }
 
-    pub fn refill(&mut self, limit: u32) -> Result<u32> {
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    pub fn capacity(&self) -> Result<u32> {
+        Ok(self.refill.as_ref().ok_or(EINVAL)?.geometry().capacity())
+    }
+
+    /// Report every successful publication even when a later allocation,
+    /// pointer refresh or descriptor write fails in the same service pass.
+    pub fn refill(&mut self, limit: u32) -> Result<RefillProgress> {
         if self.retired {
             return Err(EINVAL);
         }
@@ -157,35 +172,56 @@ impl Rx {
         let limit = limit
             .min(ring.free())
             .min(u32::try_from(self.slots.free()).map_err(|_| EOVERFLOW)?);
-        let mut posted = 0;
-        while posted < limit {
-            let count = usize::try_from(limit - posted)
+        let mut progress = RefillProgress {
+            posted: 0,
+            blocked: None,
+        };
+        while progress.posted < limit {
+            let count = usize::try_from(limit - progress.posted)
                 .map_err(|_| EOVERFLOW)?
                 .min(BATCH);
             let mut batch = [const { None }; BATCH];
             let mut filled = 0;
             for entry in &mut batch[..count] {
-                let Ok(page) = self.pages.allocate() else {
-                    break;
-                };
-                *entry = Some(rx_owner::Buffer::new(page.window(), RxPacket::Page(page)));
-                filled += 1;
+                match self.pages.allocate() {
+                    Ok(page) => {
+                        *entry = Some(rx_owner::Buffer::new(page.window(), RxPacket::Page(page)));
+                        filled += 1;
+                    }
+                    Err(error) => {
+                        progress.blocked = Some(error);
+                        break;
+                    }
+                }
             }
             if filled == 0 {
                 break;
             }
-            let report = self
+            let report = match self
                 .slots
                 .refill(ring, &mut batch[..filled], |io, slot, bytes| {
                     io.write(slot, 0, bytes)
-                })
-                .map_err(|_| EIO)?;
-            posted += report.posted;
-            if report.stop.is_some() || filled < count {
+                }) {
+                Ok(report) => report,
+                Err(_) => {
+                    progress.blocked = Some(EIO);
+                    break;
+                }
+            };
+            progress.posted += report.posted;
+            match report.stop {
+                None => {}
+                Some(rx_owner::Stop::Exhausted | rx_owner::Stop::RingFull) => break,
+                Some(_) => {
+                    progress.blocked = Some(EIO);
+                    break;
+                }
+            }
+            if filled < count {
                 break;
             }
         }
-        Ok(posted)
+        Ok(progress)
     }
 
     pub fn claim(
@@ -293,6 +329,46 @@ impl<T> Tx<T> {
     ) -> core::result::Result<wireless_ath12k::tx_owner::Retirement<T>, cookie_pool::Error> {
         let pool = self.layout.pool(terminal.cookie())?;
         self.pools[usize::from(pool)].claim(terminal, eligible)
+    }
+
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    /// Resolve consecutive runs before taking any packet owner. The
+    /// caller retires the resulting owners outside pool access.
+    pub fn claim_batch(
+        &mut self,
+        releases: &mut [Option<wireless_ath12k::wbm::Terminal>],
+        output: &mut [Option<
+            core::result::Result<wireless_ath12k::tx_owner::Retirement<T>, cookie_pool::Error>,
+        >],
+        mut eligible: impl FnMut(&T) -> bool,
+    ) -> core::result::Result<usize, cookie_pool::Error> {
+        if releases.len() != output.len() || output.iter().any(Option::is_some) {
+            return Err(cookie_pool::Error::InvalidGeometry);
+        }
+        // Every terminal has already passed the same registered directory.
+        // Preflight nevertheless, so no owner disappears on layout mismatch.
+        for terminal in releases.iter().flatten() {
+            if terminal.boot() != self.boot {
+                return Err(cookie_pool::Error::WrongBoot);
+            }
+            let pool = self.layout.pool(terminal.cookie())?;
+            if self.pools.get(usize::from(pool)).is_none() {
+                return Err(cookie_pool::Error::WrongPool);
+            }
+        }
+        let mut cursor = 0;
+        let mut retired = 0;
+        while let Some(run) = self.layout.next_run(releases, &mut cursor) {
+            retired += self.pools[usize::from(run.pool)].claim_batch(
+                &mut releases[run.records.clone()],
+                &mut output[run.records],
+                &mut eligible,
+            )?;
+        }
+        Ok(retired)
     }
 
     pub fn release(&mut self, proof: &Quiesced, mut retire: impl FnMut(T)) -> Result {
