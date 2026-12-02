@@ -52,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 wmm: ((id >> 6) & 3) as u8,
                 band: match (id >> 8) & 3 {
                     3 => None,
-                    band => Some(band as u8),
+                    band => Some(u8::try_from(band)?),
                 },
                 mld: id & 8 != 0,
                 basic_rate: 14,
