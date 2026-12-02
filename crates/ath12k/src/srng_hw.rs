@@ -8,6 +8,9 @@ use crate::srng::Geometry;
 
 const ADDRESS_LIMIT: u64 = 1 << 40;
 
+/// WBM idle link list is a source ring without DMA tail writeback.
+pub const WBM_IDLE_RING_ID: u8 = 120;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Address,
@@ -215,6 +218,9 @@ impl Plan {
     /// # Errors
     /// Rejects unrepresentable fields, invalid DMA extents and aliasing.
     pub fn new(parameters: Parameters) -> Result<Self, Error> {
+        if parameters.ring_id == WBM_IDLE_RING_ID && parameters.direction != Direction::Source {
+            return Err(Error::Field);
+        }
         let geometry = parameters.geometry;
         let ring = parameters
             .ring
@@ -313,13 +319,16 @@ impl Plan {
         if direction == Direction::Source {
             io.write32(registers.register(0x34), self.low_words)?;
         }
-        let (low, high) = self.remote.words();
-        io.write32(registers.register(remote_offset), low)?;
-        io.write32(registers.register(remote_offset + 4), high)?;
+        let idle = ring_id == WBM_IDLE_RING_ID;
+        if !idle {
+            let (low, high) = self.remote.words();
+            io.write32(registers.register(remote_offset), low)?;
+            io.write32(registers.register(remote_offset + 4), high)?;
+        }
         io.write32(registers.doorbell(Direction::Source), 0)?;
         io.write32(registers.doorbell(Direction::Destination), 0)?;
         io.zero_dma(self.remote)?;
         io.publish_dma()?;
-        io.write32(registers.register(0x10), misc)
+        io.write32(registers.register(0x10), misc | u32::from(idle))
     }
 }

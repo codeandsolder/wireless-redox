@@ -15,6 +15,7 @@ pub mod cookie;
 pub mod cookie_hw;
 pub mod cookie_pool;
 pub mod dp_hw;
+pub mod dp_idle;
 pub mod dp_lmac;
 pub mod firmware_boot;
 pub mod firmware_memory;

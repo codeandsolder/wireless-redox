@@ -50,6 +50,7 @@ pub enum Error {
     CookieTables(crate::cookie_hw::Error),
     LmacAlreadyStarted,
     WrongRadioPlan,
+    WrongIdleList,
     HttAlreadyReady,
     HttVersion(htt::Error),
     HttSetup(htt::Error),
@@ -565,10 +566,14 @@ impl Transport {
     pub fn prepare_init(
         &mut self,
         hardware: &crate::dp_hw::Initialized,
+        idle: &crate::dp_idle::Initialized<'_>,
     ) -> Result<InitFrame, Error> {
         let plan = *hardware.init();
         if plan.boot != self.boot {
             return Err(Error::WrongBoot);
+        }
+        if !idle.matches(hardware) {
+            return Err(Error::WrongIdleList);
         }
         if self.radio_ready.is_some() {
             return Err(Error::RadioAlreadyReady);
