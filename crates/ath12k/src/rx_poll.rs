@@ -5,8 +5,8 @@
 //! Zero-budget NAPI polls are TX-only, including no page-pool operations.
 
 use crate::{
+    platform_lifecycle::MAX_DEVICES,
     rx_owner::{Mapping, Reaped},
-    rx_route::LINKS,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,7 +28,7 @@ pub struct Budget {
     consumed: u32,
     completed: u32,
     invalid: u32,
-    refill: [u32; LINKS],
+    refill: [u32; MAX_DEVICES],
 }
 
 impl Budget {
@@ -40,7 +40,7 @@ impl Budget {
             consumed: 0,
             completed: 0,
             invalid: 0,
-            refill: [0; LINKS],
+            refill: [0; MAX_DEVICES],
         }
     }
 
@@ -75,7 +75,7 @@ impl Budget {
     }
 
     #[must_use = "replenish every originating device even without a complete MSDU"]
-    pub const fn refill(&self) -> &[u32; LINKS] {
+    pub const fn refill(&self) -> &[u32; MAX_DEVICES] {
         &self.refill
     }
 
@@ -156,11 +156,11 @@ impl Budget {
 /// successful publication repays debt. A budget transfers its accounting
 /// exactly once, including RX buffers dropped during admission.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Debt([u32; LINKS]);
+pub struct Debt([u32; MAX_DEVICES]);
 
 impl Debt {
     #[must_use = "retry only the outstanding originating-device work"]
-    pub const fn outstanding(&self) -> &[u32; LINKS] {
+    pub const fn outstanding(&self) -> &[u32; MAX_DEVICES] {
         &self.0
     }
 

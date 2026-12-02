@@ -16,7 +16,7 @@ use wireless_ath12k::{
     cookie::SPT_ENTRIES,
     dp_hw::Role,
     dp_poll::{Exception, RxRecord},
-    platform_lifecycle::Quiesced,
+    platform_lifecycle::GroupDrained,
     ring_io,
     rx_exception::{self, Returns},
     rx_fragment,
@@ -70,8 +70,8 @@ impl LinkReturnRing {
         self.boot
     }
 
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
-        if !proof.contains(self.boot) {
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if !proof.quiesced().contains(self.boot) {
             return Err(EINVAL);
         }
         if let Some(ring) = self.ring.take() {

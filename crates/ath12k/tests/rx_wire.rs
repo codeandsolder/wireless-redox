@@ -315,24 +315,24 @@ fn routing_requires_exact_device_inventory_regardless_of_discovery_order() -> Re
     let pages_b = [page(41, 0x20000)?];
     let devices = [
         Device {
-            id: 2,
+            id: 0,
             directory: check(Directory::new(a, pages_a.as_slice()))?,
         },
         Device {
-            id: 7,
+            id: 2,
             directory: check(Directory::new(b, pages_b.as_slice()))?,
         },
     ];
     let physical = check(routing_fixture::inventory(&devices))?;
     let mut links = [None; LINKS];
-    links[1] = Some(Link { device: 2, pdev: 0 });
-    links[5] = Some(Link { device: 7, pdev: 1 });
+    links[1] = Some(Link { device: 0, pdev: 0 });
+    links[5] = Some(Link { device: 2, pdev: 1 });
     assert!(matches!(
         Group::new(&physical, [devices[0].clone()], links),
         Err(rx_route::Error::InventoryMismatch)
     ));
     let wrong = Device {
-        id: 6,
+        id: 1,
         ..devices[1].clone()
     };
     assert!(matches!(
@@ -340,7 +340,7 @@ fn routing_requires_exact_device_inventory_regardless_of_discovery_order() -> Re
         Err(rx_route::Error::InventoryMismatch)
     ));
     let stale = Device {
-        id: 7,
+        id: 2,
         directory: check(Directory::new(boot(2, 2)?, pages_b.as_slice()))?,
     };
     assert!(matches!(
@@ -353,15 +353,15 @@ fn routing_requires_exact_device_inventory_regardless_of_discovery_order() -> Re
         links,
     ))?;
     assert_eq!(group.inventory(), &physical);
-    assert_eq!(group.member(7).ok_or("member")?.directory.boot(), b);
-    assert_eq!(group.member(2).ok_or("member")?.directory.boot(), a);
+    assert_eq!(group.member(2).ok_or("member")?.directory.boot(), b);
+    assert_eq!(group.member(0).ok_or("member")?.directory.boot(), a);
     let c = check(Cookie::new(41, 7))?;
     let converted = check(pages_b[0].address(c))?;
     assert_eq!(
         check(group.reo(a, reo(c, 0x0010_0000, converted, 5)?))?
             .origin()
             .device,
-        7
+        2
     );
     Ok(())
 }

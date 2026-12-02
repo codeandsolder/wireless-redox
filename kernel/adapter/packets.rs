@@ -11,7 +11,7 @@ use kernel::{
 use wireless_ath12k::{
     cookie_pool::{self, Slot},
     dp_hw, dp_lmac,
-    platform_lifecycle::Quiesced,
+    platform_lifecycle::{GroupDrained, Quiesced},
     release_layout::WAVE7,
     rx_fragment, rx_owner, rx_reinject, rx_route, srng,
     transport::BootIdentity,
@@ -337,14 +337,22 @@ impl Rx {
         }
     }
 
-    /// Retire in process context after all group DMA producers are fenced.
-    /// A busy pool remains intact until every completed page is returned.
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
+    /// Return every published buffer to its original owner. Keep the
+    /// page pool and coherent ring until shared packet consumers drain.
+    pub fn drain(&mut self, proof: &Quiesced) -> Result {
         if !proof.contains(self.boot) {
             return Err(EINVAL);
         }
         self.retired = true;
-        self.claims.release(proof)?;
+        self.claims.release(proof)
+    }
+
+    /// The group barrier has drained any remaining CPU-owned packet chains.
+    /// Keep a busy page pool intact for retry.
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if !proof.quiesced().contains(self.boot) || !self.retired {
+            return Err(EINVAL);
+        }
         self.pages.release(proof)?;
         if let Some(ring) = self.refill.take() {
             let (words, _) = ring.into_io().into_parts();
@@ -444,7 +452,7 @@ impl<T> Tx<T> {
         Ok(retired)
     }
 
-    pub fn release(&mut self, proof: &Quiesced, mut retire: impl FnMut(T)) -> Result {
+    pub fn drain(&mut self, proof: &Quiesced, mut retire: impl FnMut(T)) -> Result {
         if !proof.contains(self.boot()) {
             return Err(EINVAL);
         }

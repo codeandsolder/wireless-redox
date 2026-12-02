@@ -81,7 +81,7 @@ impl Plan {
         ring: DmaRegion,
         regions: &[DmaRegion],
     ) -> Result<Self, Error> {
-        if device >= 3 {
+        if usize::from(device) >= crate::platform_lifecycle::MAX_DEVICES {
             return Err(Error::Device);
         }
         if regions.is_empty() || regions.len() > MAX_BANKS {

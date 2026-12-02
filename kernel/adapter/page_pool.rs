@@ -15,7 +15,7 @@ use kernel::{
     sync::Arc,
 };
 use wireless_ath12k::{
-    platform_lifecycle::Quiesced,
+    platform_lifecycle::GroupDrained,
     rx_wire::{RX_DMA_BYTES, Window},
     transport::BootIdentity,
 };
@@ -143,11 +143,11 @@ impl Pool {
     /// unmaps outstanding pages in page_pool_scrub. The kernel retains the
     /// pool until skb-owned references return; our bound-device reference
     /// remains live through the synchronous DMA teardown.
-    pub fn release(&mut self, proof: &Quiesced) -> Result {
+    pub fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         let Some(inner) = self.inner.as_ref() else {
             return Ok(());
         };
-        if !proof.contains(inner.boot) {
+        if !proof.quiesced().contains(inner.boot) {
             return Err(EINVAL);
         }
         if inner.outstanding.load(Ordering::Acquire) != 0 {

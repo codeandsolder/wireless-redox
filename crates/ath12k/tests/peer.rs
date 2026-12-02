@@ -28,12 +28,13 @@ const fn boot(device: u8) -> BootIdentity {
     }
 }
 const fn spec(device: u8, address: [u8; 6]) -> LinkSpec {
+    let link = if device == 2 { 5 } else { device };
     LinkSpec {
         device,
         pdev: 0,
-        hardware_link: device,
-        logical_link: device,
-        ieee_link: device,
+        hardware_link: link,
+        logical_link: link,
+        ieee_link: link,
         vif: VifTarget {
             radio: Radio {
                 boot: boot(device),
@@ -67,9 +68,9 @@ fn with_registry(test: impl FnOnce(&mut Registry<'_>) -> Result<(), Error>) -> R
     let mut links = [LinkSlot::default(); 8];
     let mut by_link = vec![None; STRIDE * 2];
     let mut by_mld = [None; MLD_COUNT];
-    let mut boots = [None; 8];
+    let mut boots = [None; wireless_ath12k::platform_lifecycle::MAX_DEVICES];
     boots[0] = Some(boot(0));
-    boots[5] = Some(boot(5));
+    boots[2] = Some(boot(2));
     let mut table = Registry::new(
         &mut generations,
         boots,
@@ -126,7 +127,7 @@ fn firmware_mld_and_device_local_namespaces() -> Result<(), Error> {
     with_registry(|table| {
         let sta = table.create_station(M, Mode::FirmwareMld)?;
         let a = spec(0, A);
-        let b = spec(5, B);
+        let b = spec(2, B);
         let l0 = table.create_link(sta, a)?;
         let cmd = table.prepare_create(l0, Kind::Default, &mut [0; 36])?;
         table.publication(cmd.ticket())?.commit();
@@ -136,7 +137,7 @@ fn firmware_mld_and_device_local_namespaces() -> Result<(), Error> {
         assert_eq!(table.map_link(0, boot(0), map(a, 42)), Ok(l0));
         assert_eq!(table.activate(l0), Err(Error::MissingMap));
         assert_eq!(table.resolve(origin(a), 42), Err(Error::WrongPhase));
-        assert_eq!(table.map_link(5, boot(5), map(b, 42)), Ok(l1));
+        assert_eq!(table.map_link(2, boot(2), map(b, 42)), Ok(l1));
         let mld_map = MloPeerMap {
             firmware_id: 17,
             address: M,
@@ -227,7 +228,7 @@ fn map_conflicts_and_retirement_before_id_reuse() -> Result<(), Error> {
             Err(Error::InvalidPeer)
         );
         assert_eq!(
-            table.map_link(0, boot(5), map(a, 42)),
+            table.map_link(0, boot(2), map(a, 42)),
             Err(Error::WrongBoot)
         );
         table.map_link(0, boot(0), map(a, 42))?;
@@ -286,8 +287,8 @@ fn host_mld_reservation_and_unexpected_unmap() -> Result<(), Error> {
         table.publication(cmd.ticket())?.commit();
         assert_eq!(
             table.map_mld(
-                5,
-                boot(5),
+                2,
+                boot(2),
                 MloPeerMap {
                     firmware_id: 3,
                     address: M
@@ -500,12 +501,12 @@ fn published_timeout_fences_vif_until_producer_reset() -> Result<(), Error> {
             Err(Error::WrongPhase)
         );
         assert_eq!(table.retire_link_drained(link), Err(Error::WrongPhase));
-        let wrong = fenced(&[boot(5)])?;
+        let wrong = fenced(&[boot(2)])?;
         assert_eq!(
             table.retire_link_after_reset(link, wrong.quiesced().ok_or(Error::WrongPhase)?),
             Err(Error::WrongBoot)
         );
-        let correct = fenced(&[boot(0), boot(5)])?;
+        let correct = fenced(&[boot(0), boot(2)])?;
         table.retire_link_after_reset(link, correct.quiesced().ok_or(Error::WrongPhase)?)?;
         assert!(!table.has_vif(a.vif));
         Ok(())
@@ -546,7 +547,7 @@ fn association_requires_exact_published_link_and_handles_reassociation() -> Resu
         let second = publish_assoc(table, link, &params)?;
         assert_ne!(first, second);
         assert_eq!(table.timeout(first), Err(Error::WrongOperation));
-        assert_eq!(confirm(table, spec(5, A)), Err(Error::UnknownLink));
+        assert_eq!(confirm(table, spec(2, A)), Err(Error::UnknownLink));
         assert_eq!(confirm(table, a), Ok(Receipt::Associated(second)));
         assert_eq!(confirm(table, a), Err(Error::WrongOperation));
         assert_eq!(table.associated(link), Ok(true));
@@ -586,7 +587,7 @@ fn complete_firmware_association(
         assert_eq!(confirm(table, a), Err(Error::WrongOperation));
         assert_eq!(table.associated(link), Ok(false));
         assert_eq!(
-            table.map_mld(5, boot(5), mld),
+            table.map_mld(2, boot(2), mld),
             Ok(MldReceipt {
                 station,
                 association: Some(ticket)
@@ -594,7 +595,7 @@ fn complete_firmware_association(
         );
     } else {
         assert_eq!(
-            table.map_mld(5, boot(5), mld),
+            table.map_mld(2, boot(2), mld),
             Ok(MldReceipt {
                 station,
                 association: None
@@ -618,9 +619,9 @@ fn mld_map_and_wmi_confirmation_in_either_order_across_group() -> Result<(), Err
                 ieee_link: 3,
                 vif: VifTarget {
                     vdev: a.vif.vdev,
-                    ..spec(5, B).vif
+                    ..spec(2, B).vif
                 },
-                ..spec(5, B)
+                ..spec(2, B)
             };
             let l0 = table.create_link(station, a)?;
             let l1 = table.create_link(station, b)?;
@@ -708,7 +709,7 @@ fn partner_unmap_invalidates_prepared_association_before_publication() -> Result
     with_registry(|table| {
         let station = table.create_station(M, Mode::FirmwareMld)?;
         let a = spec(0, A);
-        let b = spec(5, B);
+        let b = spec(2, B);
         let l0 = table.create_link(station, a)?;
         let l1 = table.create_link(station, b)?;
         for (link, spec) in [(l0, a), (l1, b)] {
@@ -734,7 +735,7 @@ fn partner_unmap_invalidates_prepared_association_before_publication() -> Result
         let ticket = table
             .prepare_associate(l0, &params, &mut [0; MAX_BYTES])?
             .ticket();
-        assert!(table.unmap_link(5, boot(5), 42)?.recovery_required);
+        assert!(table.unmap_link(2, boot(2), 42)?.recovery_required);
         assert_eq!(table.publication(ticket).err(), Some(Error::WrongPhase));
         table.cancel(ticket)?;
         Ok(())
