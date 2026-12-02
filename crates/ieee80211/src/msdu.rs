@@ -49,6 +49,40 @@ pub struct Ethernet<'a> {
 }
 
 impl<'a> Ethernet<'a> {
+    /// Decode an already-translated Ethernet frame without copying data.
+    ///
+    /// Ethernet-II keeps its `EtherType`. IEEE 802.3 length framing bounds
+    /// the LLC body (excluding padding) and uses the ordinary SNAP decoder.
+    ///
+    /// # Errors
+    /// Truncated header/body or reserved type/length field.
+    pub fn from_wire(bytes: Span<'a>) -> Result<Self, Error> {
+        let [d0, d1, d2, d3, d4, d5, s0, s1, s2, s3, s4, s5, hi, lo] =
+            bytes.read(0).map_err(|_| Error::TruncatedSubframeHeader)?;
+        let destination = [d0, d1, d2, d3, d4, d5];
+        let source = [s0, s1, s2, s3, s4, s5];
+        let protocol = u16::from_be_bytes([hi, lo]);
+        let payload = bytes.suffix(14).map_err(|_| Error::TruncatedSubframe)?;
+        match protocol {
+            0..=1500 => Self::from_msdu(
+                destination,
+                source,
+                payload
+                    .range(0, usize::from(protocol))
+                    .map_err(|_| Error::TruncatedSubframe)?,
+            ),
+            1536..=u16::MAX => Ok(Self {
+                header: EthernetHeader {
+                    destination,
+                    source,
+                    protocol,
+                },
+                payload,
+            }),
+            _ => Err(Error::EthernetTypeLength),
+        }
+    }
+
     /// Strip RFC1042/Bridge-Tunnel encapsulation when appropriate. AARP and
     /// IPX in RFC1042 keep their LLC headers; Bridge-Tunnel permits both.
     /// Non-tunnel data keeps its complete LLC payload and a length field.
@@ -129,6 +163,12 @@ impl LinearEthernet {
             start,
             end,
         })
+    }
+
+    /// The decoded replacement Ethernet header.
+    #[must_use = "write the checked header at the planned range start"]
+    pub const fn header(self) -> EthernetHeader {
+        self.header
     }
 
     /// The range includes only the Ethernet header and decoded payload.
@@ -300,6 +340,8 @@ pub enum Error {
     ReservedMeshAddressMode,
     /// Length arithmetic or Ethernet length conversion overflowed.
     LengthOverflow,
+    /// Ethernet type/length lies in the reserved interval.
+    EthernetTypeLength,
     /// Single MSDU encapsulation would be misinterpreted as an aggregate.
     AggregationInjection,
     /// No supported mesh length convention validates the complete aggregate.

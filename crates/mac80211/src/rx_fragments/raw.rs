@@ -161,7 +161,7 @@ impl Context {
             }
             _ => return Err(Error::Key),
         };
-        let mut fragment = Fragment::parse_payload(self.domain, frame, protection, payload.len())
+        let mut fragment = Fragment::parse_plaintext(self.domain, frame, protection, payload.len())
             .map_err(Error::Admission)?;
         fragment.signature.raw_layout = Some(Layout {
             cipher: self.cipher,

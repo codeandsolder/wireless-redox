@@ -666,6 +666,10 @@ pub(crate) struct RxStatus<T: Send + 'static, C: Delivery<T>, M> {
 }
 
 impl<T: Send + 'static, C: Delivery<T>, M: MacRx> MacRx for RxStatus<T, C, M> {
+    fn discontinuity(&mut self, epoch: Epoch) {
+        self.mac.discontinuity(epoch);
+    }
+
     fn reverse_context(&mut self, epoch: Epoch, metadata: &Metadata) -> Option<Context> {
         self.mac.reverse_context(epoch, metadata)
     }

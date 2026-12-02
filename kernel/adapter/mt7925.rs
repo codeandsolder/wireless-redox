@@ -486,6 +486,9 @@ impl rx::Storage for FragmentSlots {
 /// take the original skb owners, or copy a complete MCU response into its
 /// queue. Packet parsing and queue routing are independent of DMA mapping.
 pub(crate) trait ReceiveSink {
+    /// A discarded descriptor chain has broken hardware frame continuity.
+    fn discontinuity(&mut self, epoch: Epoch, kind: RingKind);
+
     fn frame(
         &mut self,
         epoch: Epoch,
@@ -619,7 +622,10 @@ impl ReceiveQueue {
             };
             match self.assembly.push(rx::Fragment { owner, completion }) {
                 Ok(rx::Progress::Pending) => {}
-                Ok(rx::Progress::Discarded) => report.discarded += 1,
+                Ok(rx::Progress::Discarded) => {
+                    sink.discontinuity(self.epoch(), self.kind());
+                    report.discarded += 1;
+                }
                 Ok(rx::Progress::Complete) => {
                     let Some(mut frame) = self.assembly.take_ready() else {
                         return Err(ReceiveError::Faulted);
@@ -636,6 +642,7 @@ impl ReceiveQueue {
                         .map_err(ReceiveError::Sink)?;
                         report.frames += 1;
                     } else {
+                        sink.discontinuity(self.ring.backend().epoch, self.ring.kind());
                         report.discarded += 1;
                     }
                 }

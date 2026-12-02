@@ -158,25 +158,10 @@ void wireless_redox_rx_page_put(struct page_pool *pool, struct page *page)
 }
 
 /* RX delivery uses an aligned linear header and referenced page fragments. */
-struct sk_buff *wireless_redox_rx_skb_alloc(u32 bytes);
-int wireless_redox_rx_skb_append(struct sk_buff *skb, const u8 *data, u32 bytes);
 int wireless_redox_rx_skb_fragment(struct sk_buff *skb, struct page *page,
                                   u32 offset, u32 bytes);
 int wireless_redox_rx_skb_deliver(struct sk_buff *skb, struct net_device *dev,
                                  bool checksum_verified);
-
-struct sk_buff *wireless_redox_rx_skb_alloc(u32 bytes)
-{
-	return netdev_alloc_skb_ip_align(NULL, bytes);
-}
-
-int wireless_redox_rx_skb_append(struct sk_buff *skb, const u8 *data, u32 bytes)
-{
-	if (skb_is_nonlinear(skb) || bytes > skb_tailroom(skb))
-		return -EINVAL;
-	skb_put_data(skb, data, bytes);
-	return 0;
-}
 
 int wireless_redox_rx_skb_fragment(struct sk_buff *skb, struct page *page,
                                   u32 offset, u32 bytes)

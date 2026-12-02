@@ -12,7 +12,7 @@ use wireless_ieee80211::{
     frame::{DataHeader, FrameControl, FrameType, MAX_DATA_HEADER_BYTES},
     msdu::encapsulation_prefix,
     qos::QosControl,
-    scatter::Cursor,
+    scatter::{Cursor, Span},
     security::ExtendedIv,
     sequence::SequenceControl,
 };
@@ -363,6 +363,62 @@ impl<'f, 'a, T: AsRef<[u8]>> Frame<'f, 'a, T> {
         )
     }
 
+    /// Count the original owners intersecting the surviving suffix.
+    #[must_use = "allocate only the required original-fragment metadata"]
+    pub fn owner_count(&self) -> usize {
+        let mut skip = self.plan.tail_offset;
+        self.original
+            .fragments()
+            .filter(|fragment| {
+                let length = usize::from(fragment.completion.len);
+                if skip >= length {
+                    skip -= length;
+                    false
+                } else {
+                    skip = 0;
+                    true
+                }
+            })
+            .count()
+    }
+
+    /// Borrow the normalized frame as a checked shared scatter span.
+    ///
+    /// # Errors
+    /// The original backing or scratch table is inconsistent.
+    pub fn span<'b>(&'b self, scratch: &'b mut [&'b [u8]]) -> Result<Span<'b>, Error> {
+        Ok(Span::from_chunks(self.chunks()?, scratch)?)
+    }
+
+    /// Detach the normalized frame into caller-owned metadata storage.
+    ///
+    /// Ring scratch slots may be reused immediately. No data bytes are copied.
+    ///
+    /// # Errors
+    /// Occupied or undersized storage, or inconsistent original frame.
+    pub fn detach<S: AsMut<[Option<FragmentRange<T>>]> + AsRef<[Option<FragmentRange<T>>]>>(
+        self,
+        mut storage: S,
+    ) -> Result<Owned<T, S>, Error> {
+        let count = self.owner_count();
+        if storage.as_ref().len() < count || storage.as_ref().iter().any(Option::is_some) {
+            return Err(Error::Truncated);
+        }
+        let metadata = self.metadata;
+        let first_info = self.first_info();
+        let (plan, ranges) = self.into_parts()?;
+        for (slot, range) in storage.as_mut().iter_mut().zip(ranges) {
+            *slot = Some(range);
+        }
+        Ok(Owned {
+            metadata,
+            plan,
+            first_info,
+            storage,
+            owner: core::marker::PhantomData,
+        })
+    }
+
     /// Transfer the bounded rewritten prefix and surviving original owners.
     ///
     /// # Errors
@@ -373,5 +429,76 @@ impl<'f, 'a, T: AsRef<[u8]>> Frame<'f, 'a, T> {
             .take_suffix(self.plan.tail_offset())
             .map_err(|_| Error::Truncated)?;
         Ok((self.plan, suffix))
+    }
+}
+
+/// Detached normalized CPU packet with exclusive original fragment storage.
+#[derive(Debug)]
+pub struct Owned<T, S> {
+    metadata: Metadata,
+    plan: Plan,
+    first_info: u32,
+    storage: S,
+    owner: core::marker::PhantomData<T>,
+}
+
+impl<T: AsRef<[u8]>, S: AsRef<[Option<FragmentRange<T>>]>> Owned<T, S> {
+    /// Original hardware metadata.
+    #[must_use = "retain original receive evidence through deferral"]
+    pub const fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    /// Normalized packet plan.
+    #[must_use = "use the checked normalized byte extent"]
+    pub const fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// Original first descriptor information word.
+    #[must_use = "retain checksum evidence"]
+    pub const fn first_info(&self) -> u32 {
+        self.first_info
+    }
+
+    /// Original retained packet fragments, in receive order.
+    ///
+    /// The replacement prefix is separate from the original allocations.
+    pub fn fragments(&self) -> impl Iterator<Item = &FragmentRange<T>> + Clone {
+        self.storage.as_ref().iter().flatten()
+    }
+
+    /// Number of slice-table entries needed for a normalized span.
+    #[must_use = "size caller-owned scratch metadata"]
+    pub fn chunk_count(&self) -> usize {
+        usize::from(!self.plan.prefix().is_empty()) + self.storage.as_ref().iter().flatten().count()
+    }
+
+    /// Borrow the exact normalized original bytes after leaving the ring.
+    ///
+    /// # Errors
+    /// Owner extent or scratch geometry is inconsistent.
+    pub fn span<'a>(&'a self, scratch: &'a mut [&'a [u8]]) -> Result<Span<'a>, Error> {
+        let mut count = 0;
+        if !self.plan.prefix().is_empty() {
+            *scratch.get_mut(count).ok_or(Error::Truncated)? = self.plan.prefix();
+            count += 1;
+        }
+        for fragment in self.storage.as_ref().iter().flatten() {
+            *scratch.get_mut(count).ok_or(Error::Truncated)? =
+                fragment.bytes().map_err(|_| Error::Truncated)?;
+            count += 1;
+        }
+        let span = Span::new(&scratch[..count])?;
+        if span.len() != self.plan.len() {
+            return Err(Error::Truncated);
+        }
+        Ok(span)
+    }
+
+    /// Return the original packet metadata and storage for exclusive delivery.
+    #[must_use = "consume original owners exactly once"]
+    pub fn into_parts(self) -> (Plan, S) {
+        (self.plan, self.storage)
     }
 }

@@ -61,14 +61,7 @@ impl From<rx_decap::Error> for Error {
     }
 }
 
-/// Clear data policy belongs to the negotiated association, not the RX
-/// descriptor. An encrypted association may still admit clear EAPOL.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Cleartext {
-    Allowed,
-    ControlPortOnly,
-    Rejected,
-}
+pub use wireless_mac80211::rx_data::Cleartext;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Policy {
@@ -80,36 +73,14 @@ pub struct Policy {
     pub cleartext: Cleartext,
 }
 
-/// The caller supplies the live shared pairwise and per-link group tables.
-#[derive(Debug)]
-pub struct KeyTables<'a, K> {
-    pub pairwise: Option<&'a mut Keys<K>>,
-    pub group: Option<&'a mut Keys<K>>,
-}
+pub use wireless_mac80211::rx_security::KeyTables;
 
-impl<K> KeyTables<'_, K> {
-    fn get(&self, scope: Scope) -> Result<&Keys<K>, Error> {
-        let table = match scope {
-            Scope::Pairwise { .. } => self.pairwise.as_deref(),
-            Scope::Group { .. } => self.group.as_deref(),
+impl From<rx_security::TableError> for Error {
+    fn from(error: rx_security::TableError) -> Self {
+        match error {
+            rx_security::TableError::Missing => Self::MissingKey,
+            rx_security::TableError::Scope => Self::WrongScope,
         }
-        .ok_or(Error::MissingKey)?;
-        if table.scope() != scope {
-            return Err(Error::WrongScope);
-        }
-        Ok(table)
-    }
-
-    fn get_mut(&mut self, scope: Scope) -> Result<&mut Keys<K>, Error> {
-        let table = match scope {
-            Scope::Pairwise { .. } => self.pairwise.as_deref_mut(),
-            Scope::Group { .. } => self.group.as_deref_mut(),
-        }
-        .ok_or(Error::MissingKey)?;
-        if table.scope() != scope {
-            return Err(Error::WrongScope);
-        }
-        Ok(table)
     }
 }
 
@@ -335,16 +306,7 @@ impl Binding {
 }
 
 const fn scope(peer: Resolved, receiver: [u8; 6]) -> Scope {
-    if receiver[0] & 1 == 0 {
-        Scope::Pairwise {
-            peer: peer.station.generation(),
-        }
-    } else {
-        Scope::Group {
-            peer: peer.station.generation(),
-            link: peer.link.generation(),
-        }
-    }
+    Scope::for_receiver(peer.station.generation(), peer.link.generation(), receiver)
 }
 
 fn protected<K>(
@@ -363,14 +325,20 @@ fn protected<K>(
     }
     let table = tables.get(scope(peer, receiver))?;
     let index = metadata.mpdu.info5().to_le_bytes()[0];
-    let key = table.epoch(index).ok_or(Error::MissingKey)?;
-    if algorithm != key.algorithm() {
-        return Err(Error::InvalidProtection);
-    }
     let [pn0, pn1, pn2, pn3, pn4, pn5, ..] = metadata.mpdu.packet_number;
-    let number = PacketNumber::new(u64::from_le_bytes([pn0, pn1, pn2, pn3, pn4, pn5, 0, 0]))
-        .ok_or(Error::InvalidProtection)?;
-    Ok(Security::Protected { key, number })
+    let number = PacketNumber::from_le_octets([pn0, pn1, pn2, pn3, pn4, pn5]);
+    let captured =
+        rx_security::CapturedKey::capture(table, index, algorithm, number).map_err(|error| {
+            if error == rx_security::Error::WrongPhase {
+                Error::MissingKey
+            } else {
+                Error::InvalidProtection
+            }
+        })?;
+    Ok(Security::Protected {
+        key: captured.epoch(),
+        number: captured.number(),
+    })
 }
 
 /// Resolve the exact station, link, key scope and reorder domain before
@@ -562,84 +530,45 @@ fn same_mpdu(first: &Binding, other: &Binding) -> bool {
         && (!control.four_address() || first.mpdu.addresses[3] == other.mpdu.addresses[3])
 }
 
-/// Explicit per-receive-domain storage limits for hardware-split MPDUs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AssemblyLimits {
-    pub parts: core::num::NonZeroU16,
-    pub bytes: core::num::NonZeroU32,
-}
+pub use wireless_mac80211::rx_assembly::{
+    Error as AssemblyError, Limits as AssemblyLimits, Progress as AssemblyProgress,
+};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AssemblyError {
-    Boundary,
-    Binding,
-    Length,
-    Limit,
-    Complete,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AssemblyProgress {
-    Pending,
-    Ready,
-}
-
-/// Validate each hardware-split MSDU before retaining its owner.
-/// Replay is committed only later, by admission of the complete MPDU.
+/// Validate hardware-specific evidence before the shared MPDU collector.
 #[derive(Debug)]
-pub struct Assembly {
-    limits: AssemblyLimits,
-    first: Option<Binding>,
-    parts: u16,
-    bytes: u32,
-    ready: bool,
-}
+pub struct Assembly(wireless_mac80211::rx_assembly::Assembly<Binding>);
 
 impl Assembly {
     #[must_use = "retain assembly state in the original receive domain"]
     pub const fn new(limits: AssemblyLimits) -> Self {
-        Self {
-            limits,
-            first: None,
-            parts: 0,
-            bytes: 0,
-            ready: false,
-        }
+        Self(wireless_mac80211::rx_assembly::Assembly::new(limits))
     }
 
     #[must_use = "account retained owners when discarding an incomplete MPDU"]
     pub const fn parts(&self) -> u16 {
-        self.parts
+        self.0.parts()
     }
 
-    /// Clear only when the adapter has released or transferred its owners.
-    pub const fn clear(&mut self) {
-        self.first = None;
-        self.parts = 0;
-        self.bytes = 0;
-        self.ready = false;
+    pub fn clear(&mut self) {
+        self.0.clear();
     }
 
-    /// Validate boundary, identity and storage bounds transactionally.
-    ///
+    /// Validate hardware routing evidence and common assembly geometry.
     /// # Errors
-    /// A rejected part leaves the original assembly unchanged; callers
-    /// may discard the entire incomplete MPDU before resynchronizing.
+    /// Rejects inconsistent metadata or incomplete raw MPDU boundaries.
     pub fn push(
         &mut self,
         binding: &Binding,
         metadata: Metadata,
         length: u16,
     ) -> Result<AssemblyProgress, AssemblyError> {
-        if self.ready {
-            return Err(AssemblyError::Complete);
-        }
-        if length == 0 || length != metadata.msdu.end(false).length {
+        use wireless_mac80211::rx_assembly::Boundary;
+        if length != metadata.msdu.end(false).length {
             return Err(AssemblyError::Length);
         }
         let first = metadata.msdu.first();
         let last = metadata.msdu.last();
-        if first != self.first.is_none() || ((!first || !last) && metadata.msdu.decap() == 0) {
+        if (!first || !last) && metadata.msdu.decap() == 0 {
             return Err(AssemblyError::Boundary);
         }
         if binding.mpdu != metadata.mpdu
@@ -647,34 +576,15 @@ impl Assembly {
                 .route
                 .boundaries
                 .is_some_and(|bounds| bounds != (first, last))
-            || self
-                .first
-                .as_ref()
-                .is_some_and(|head| !same_mpdu(head, binding))
         {
             return Err(AssemblyError::Binding);
         }
-        let parts = self
-            .parts
-            .checked_add(1)
-            .filter(|parts| *parts <= self.limits.parts.get())
-            .ok_or(AssemblyError::Limit)?;
-        let bytes = self
-            .bytes
-            .checked_add(u32::from(length))
-            .filter(|bytes| *bytes <= self.limits.bytes.get())
-            .ok_or(AssemblyError::Limit)?;
-        if self.first.is_none() {
-            self.first = Some(*binding);
-        }
-        self.parts = parts;
-        self.bytes = bytes;
-        self.ready = last;
-        Ok(if last {
-            AssemblyProgress::Ready
-        } else {
-            AssemblyProgress::Pending
-        })
+        self.0.push(
+            *binding,
+            Boundary::from_bits(first, last),
+            u32::from(length),
+            same_mpdu,
+        )
     }
 }
 
@@ -708,15 +618,10 @@ fn verify_raw(part: &Part<'_>) -> Result<(), Error> {
 fn normalize_part<'a>(part: &Part<'a>, policy: Policy) -> Result<Received<'a>, Error> {
     let binding = &part.binding;
     verify_raw(part)?;
-    let authorized = if binding.cipher == Cipher::Open {
-        match policy.cleartext {
-            Cleartext::Allowed => policy.authorized,
-            Cleartext::ControlPortOnly => false,
-            Cleartext::Rejected => return Err(Error::Unencrypted),
-        }
-    } else {
-        policy.authorized
-    };
+    let authorized = policy
+        .cleartext
+        .authorized(binding.cipher != Cipher::Open, policy.authorized)
+        .map_err(|_| Error::Unencrypted)?;
     let received = rx_decap::normalize_verified(
         part.metadata,
         part.bytes,

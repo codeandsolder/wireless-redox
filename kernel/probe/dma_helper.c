@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/skbuff.h>
 #include <linux/netdevice.h>
+#include <linux/etherdevice.h>
+#include <linux/overflow.h>
 #include <linux/dma-mapping.h>
 #include <linux/delay.h>
 #include <asm/barrier.h>
@@ -132,3 +134,90 @@ int wireless_redox_dma_mask_32(void *device)
 	return dma_set_mask_and_coherent(device, DMA_BIT_MASK(32));
 }
 
+
+/* Common linear RX head and checked skb range-sharing operations. */
+struct sk_buff *wireless_redox_rx_skb_alloc(u32 bytes);
+int wireless_redox_rx_skb_append(struct sk_buff *skb, const u8 *data, u32 bytes);
+struct sk_buff *wireless_redox_rx_skb_clone_range(struct sk_buff *skb,
+                                                  u32 offset, u32 bytes);
+int wireless_redox_rx_skb_chain(struct sk_buff *head, struct sk_buff *part);
+int wireless_redox_rx_skb_rewrite(struct sk_buff *skb, u32 offset, u32 bytes,
+                                  const u8 *header);
+int wireless_redox_rx_skb_enqueue(struct sk_buff *skb, struct net_device *dev,
+                                  bool checksum_verified);
+
+struct sk_buff *wireless_redox_rx_skb_alloc(u32 bytes)
+{
+	return netdev_alloc_skb_ip_align(NULL, bytes);
+}
+
+int wireless_redox_rx_skb_append(struct sk_buff *skb, const u8 *data, u32 bytes)
+{
+	if (skb_is_nonlinear(skb) || bytes > skb_tailroom(skb))
+		return -EINVAL;
+	skb_put_data(skb, data, bytes);
+	return 0;
+}
+
+/* An original RX owner remains immutable while this shared range exists. */
+struct sk_buff *wireless_redox_rx_skb_clone_range(struct sk_buff *skb,
+                                                  u32 offset, u32 bytes)
+{
+	struct sk_buff *part;
+
+	if (!bytes || skb_is_nonlinear(skb) || offset > skb->len ||
+	    bytes > skb->len - offset)
+		return NULL;
+	part = skb_clone(skb, GFP_KERNEL);
+	if (!part)
+		return NULL;
+	skb_pull(part, offset);
+	skb_trim(part, bytes);
+	return part;
+}
+
+/* On success the head owns part; on failure both owners remain unchanged. */
+int wireless_redox_rx_skb_chain(struct sk_buff *head, struct sk_buff *part)
+{
+	struct sk_buff **tail;
+	u32 length, data_len, truesize;
+
+	if (skb_shared(head) || skb_cloned(head) || skb_shared(part) ||
+	    skb_is_nonlinear(part) || !part->len || part->next ||
+	    skb_shinfo(head)->nr_frags ||
+	    check_add_overflow(head->len, part->len, &length) ||
+	    check_add_overflow(head->data_len, part->len, &data_len) ||
+	    check_add_overflow(head->truesize, part->truesize, &truesize))
+		return -EINVAL;
+	tail = &skb_shinfo(head)->frag_list;
+	while (*tail)
+		tail = &(*tail)->next;
+	*tail = part;
+	head->len = length;
+	head->data_len = data_len;
+	head->truesize = truesize;
+	skb_shinfo(head)->flags |= SKBFL_SHARED_FRAG;
+	return 0;
+}
+
+/* Rewrite only a uniquely owned linear skb after all Rust borrows end. */
+int wireless_redox_rx_skb_rewrite(struct sk_buff *skb, u32 offset, u32 bytes,
+                                  const u8 *header)
+{
+	if (skb_shared(skb) || skb_cloned(skb) || skb_is_nonlinear(skb) ||
+	    bytes < ETH_HLEN || offset > skb->len || bytes > skb->len - offset)
+		return -EINVAL;
+	memcpy(skb->data + offset, header, ETH_HLEN);
+	skb_pull(skb, offset);
+	skb_trim(skb, bytes);
+	return 0;
+}
+
+/* The MT7925 RX workers run in process context, not NAPI softirq. */
+int wireless_redox_rx_skb_enqueue(struct sk_buff *skb, struct net_device *dev,
+                                  bool checksum_verified)
+{
+	skb->protocol = eth_type_trans(skb, dev);
+	skb->ip_summed = checksum_verified ? CHECKSUM_UNNECESSARY : CHECKSUM_NONE;
+	return netif_rx(skb);
+}

@@ -87,6 +87,8 @@ pub enum Error {
     UnexpectedMeshLayout,
     /// Controlled port is closed to non-EAPOL traffic.
     ClosedPort,
+    /// Cleartext data is forbidden by the association.
+    Unencrypted,
     /// Malformed MSDU, Ethernet encapsulation or aggregate geometry.
     Wire(WireError),
 }
@@ -117,6 +119,23 @@ const fn multicast(address: [u8; 6]) -> bool {
     address[0] & 1 != 0
 }
 
+/// Validate data presence and distribution independently of packet storage.
+///
+/// # Errors
+/// Rejects a non-data frame or DS routing inconsistent with the interface.
+pub const fn check_distribution(
+    control: wireless_ieee80211::frame::FrameControl,
+    role: Role,
+) -> Result<(), Error> {
+    if !matches!(control.frame_type(), FrameType::Data) || control.subtype() & 4 != 0 {
+        return Err(Error::NoData);
+    }
+    if !role.accepts_ds(control.is_to_ds(), control.is_from_ds()) {
+        return Err(Error::InvalidDistribution);
+    }
+    Ok(())
+}
+
 /// Validate the distribution and reflection policy independent of the
 /// backing packet geometry.
 ///
@@ -128,21 +147,32 @@ pub fn check_header(
     local_address: [u8; 6],
 ) -> Result<Addresses, Error> {
     let control = frame.control();
-    if control.frame_type() != FrameType::Data || control.subtype() & 4 != 0 {
-        return Err(Error::NoData);
-    }
+    check_distribution(control, role)?;
     let addresses = frame.addresses().ok_or(Error::Truncated)?;
-    if !role.accepts_ds(control.is_to_ds(), control.is_from_ds()) {
-        return Err(Error::InvalidDistribution);
-    }
-    if !control.is_to_ds()
-        && control.is_from_ds()
-        && multicast(addresses.destination)
-        && addresses.source == local_address
-    {
-        return Err(Error::ReflectedMulticast);
-    }
+    check_reflection(
+        control,
+        local_address,
+        addresses.destination,
+        addresses.source,
+    )?;
     Ok(addresses)
+}
+
+/// Reject a downlink multicast reflected from the receiving interface.
+///
+/// # Errors
+/// Returns `ReflectedMulticast` when the packet is the interface's own data.
+pub fn check_reflection(
+    control: wireless_ieee80211::frame::FrameControl,
+    local: [u8; 6],
+    destination: [u8; 6],
+    source: [u8; 6],
+) -> Result<(), Error> {
+    if !control.is_to_ds() && control.is_from_ds() && multicast(destination) && source == local {
+        Err(Error::ReflectedMulticast)
+    } else {
+        Ok(())
+    }
 }
 
 impl Header {
@@ -191,22 +221,12 @@ impl Header {
         if !self.aggregate {
             return Err(Error::SingleMsduRequired);
         }
-        if self.four_address
-            && !(self.role == Role::Mesh
-                || (matches!(self.role, Role::ApVlan | Role::Station) && admission.four_address))
-        {
-            return Err(Error::InvalidFourAddress);
-        }
-        if !admission.known_peer {
-            return Err(Error::UnknownPeer);
-        }
-        if multicast(self.addresses.receiver) {
-            return Err(Error::MulticastReceiver);
-        }
-        if admission.cipher == CipherClass::Legacy {
-            return Err(Error::LegacyCipher);
-        }
-        Ok(())
+        check_aggregate(
+            self.role,
+            self.four_address,
+            self.addresses.receiver,
+            admission,
+        )
     }
 }
 
@@ -287,6 +307,35 @@ impl<'a> Data<'a> {
     }
 }
 
+/// Check aggregate eligibility from the wireless receiver and DS layout.
+///
+/// # Errors
+/// Rejects invalid four-address operation, unknown peers, multicast
+/// receivers and legacy ciphers.
+pub fn check_aggregate(
+    role: Role,
+    four_address: bool,
+    receiver: [u8; 6],
+    admission: Admission,
+) -> Result<(), Error> {
+    if four_address
+        && !(role == Role::Mesh
+            || (matches!(role, Role::ApVlan | Role::Station) && admission.four_address))
+    {
+        return Err(Error::InvalidFourAddress);
+    }
+    if !admission.known_peer {
+        return Err(Error::UnknownPeer);
+    }
+    if multicast(receiver) {
+        return Err(Error::MulticastReceiver);
+    }
+    if admission.cipher == CipherClass::Legacy {
+        return Err(Error::LegacyCipher);
+    }
+    Ok(())
+}
+
 /// Derive address checks shared by software and hardware A-MSDU deaggregation.
 #[must_use = "enforce address policy on every delivered subframe"]
 pub const fn subframe_addresses(
@@ -337,6 +386,34 @@ pub enum CipherClass {
     Modern,
     /// Legacy WEP or TKIP cipher, disallowed for A-MSDUs.
     Legacy,
+}
+
+/// Cleartext policy of the current association, independent of packet format.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cleartext {
+    /// Ordinary cleartext is allowed subject to the controlled port.
+    Allowed,
+    /// Only control-port traffic can be accepted without protection.
+    ControlPortOnly,
+    /// The association rejects all unprotected data.
+    Rejected,
+}
+
+impl Cleartext {
+    /// Apply the cleartext policy before the shared delivery port check.
+    ///
+    /// # Errors
+    /// Cleartext is forbidden by the negotiated association.
+    pub const fn authorized(self, protected: bool, authorized: bool) -> Result<bool, Error> {
+        if protected {
+            return Ok(authorized);
+        }
+        match self {
+            Self::Allowed => Ok(authorized),
+            Self::ControlPortOnly => Ok(false),
+            Self::Rejected => Err(Error::Unencrypted),
+        }
+    }
 }
 
 /// Peer and cipher evidence supplied by the live receive owner.
