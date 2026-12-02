@@ -41,11 +41,8 @@ struct Descriptors<M> {
 }
 
 impl<M: Words> Descriptors<M> {
-    fn new(geometry: Geometry, memory: M) -> Result<Self, Error<M::Error>> {
-        if memory.words() != geometry.words() {
-            return Err(Error::Extent);
-        }
-        Ok(Self { geometry, memory })
+    const fn new(geometry: Geometry, memory: M) -> Self {
+        Self { geometry, memory }
     }
 
     fn range(
@@ -111,9 +108,15 @@ pub struct Source<M, P> {
 impl<M: Words, P: SourceIo> Source<M, P> {
     /// # Errors
     /// The mapped descriptor extent must match the ring exactly.
-    pub fn new(geometry: Geometry, memory: M, pointer: P) -> Result<Self, Error<M::Error>> {
+    /// A rejected input retains both original resource owners.
+    pub fn new(geometry: Geometry, input: &mut Option<(M, P)>) -> Result<Self, Error<M::Error>> {
+        let (memory, _) = input.as_ref().ok_or(Error::Extent)?;
+        if memory.words() != geometry.words() {
+            return Err(Error::Extent);
+        }
+        let (memory, pointer) = input.take().ok_or(Error::Extent)?;
         Ok(Self {
-            descriptors: Descriptors::new(geometry, memory)?,
+            descriptors: Descriptors::new(geometry, memory),
             pointer,
         })
     }
@@ -187,9 +190,15 @@ pub struct Destination<M, P> {
 impl<M: Words, P: DestinationIo> Destination<M, P> {
     /// # Errors
     /// The mapped descriptor extent must match the ring exactly.
-    pub fn new(geometry: Geometry, memory: M, pointer: P) -> Result<Self, Error<M::Error>> {
+    /// A rejected input retains both original resource owners.
+    pub fn new(geometry: Geometry, input: &mut Option<(M, P)>) -> Result<Self, Error<M::Error>> {
+        let (memory, _) = input.as_ref().ok_or(Error::Extent)?;
+        if memory.words() != geometry.words() {
+            return Err(Error::Extent);
+        }
+        let (memory, pointer) = input.take().ok_or(Error::Extent)?;
         Ok(Self {
-            descriptors: Descriptors::new(geometry, memory)?,
+            descriptors: Descriptors::new(geometry, memory),
             pointer,
         })
     }
