@@ -292,7 +292,7 @@ pub struct SoftwareSession<P, S> {
     last_rx: u64,
 }
 
-impl<P: PacketChain, S: DerefMut<Target = [Slot<P>]>> SoftwareSession<P, S> {
+impl<P, S: DerefMut<Target = [Slot<P>]>> SoftwareSession<P, S> {
     /// Prepare a session before publishing it. Clock ticks are monotonic,
     /// wrap modulo 2^64, and elapsed intervals must be below half-range.
     /// The reorder timeout is HZ/10 ticks, as in Linux.
@@ -349,9 +349,24 @@ impl<P: PacketChain, S: DerefMut<Target = [Slot<P>]>> SoftwareSession<P, S> {
     }
 
     /// Receive a packet already classified into this peer and TID.
-    pub fn receive(&mut self, packet: Received<P>, now: u64, emit: impl FnMut(Event<P>)) {
+    pub fn receive(&mut self, packet: Received<P>, now: u64, emit: impl FnMut(Event<P>))
+    where
+        P: PacketChain,
+    {
         self.last_rx = now;
         self.reorder.receive(packet, now, emit);
+    }
+
+    /// Receive a complete MPDU assembled before reorder and replay admission.
+    pub fn receive_complete(
+        &mut self,
+        sequence: Sequence,
+        packet: P,
+        now: u64,
+        emit: impl FnMut(Event<P>),
+    ) {
+        self.last_rx = now;
+        self.reorder.receive_complete(sequence, packet, now, emit);
     }
 
     /// Apply a BAR for this agreement, extending inactivity even when the

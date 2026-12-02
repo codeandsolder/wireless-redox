@@ -144,7 +144,7 @@ pub struct ReorderBuffer<P, S> {
     packet: PhantomData<P>,
 }
 
-impl<P: PacketChain, S: DerefMut<Target = [Slot<P>]>> ReorderBuffer<P, S> {
+impl<P, S: DerefMut<Target = [Slot<P>]>> ReorderBuffer<P, S> {
     /// Start a receive window with already allocated empty slots.
     ///
     /// Time values are caller-provided wrapping monotonic ticks; elapsed
@@ -313,7 +313,45 @@ impl<P: PacketChain, S: DerefMut<Target = [Slot<P>]>> ReorderBuffer<P, S> {
     /// valid frame are retired. At the exactly opposite serial number no
     /// direction can be established, so the frame is discarded rather than
     /// arbitrarily moving the window.
-    pub fn receive(&mut self, received: Received<P>, now: u64, mut emit: impl FnMut(Event<P>)) {
+    pub fn receive(&mut self, received: Received<P>, now: u64, emit: impl FnMut(Event<P>))
+    where
+        P: PacketChain,
+    {
+        self.receive_with(received, now, emit, |mut head, tail| {
+            head.append(tail);
+            (head, None)
+        });
+    }
+
+    /// Receive an already complete MPDU, without requiring a split-packet
+    /// append operation on its owner. A stale partial from a split receive
+    /// is discarded, never spliced into the complete MPDU.
+    pub fn receive_complete(
+        &mut self,
+        sequence: Sequence,
+        packet: P,
+        now: u64,
+        emit: impl FnMut(Event<P>),
+    ) {
+        self.receive_with(
+            Received {
+                sequence,
+                packet,
+                more: false,
+            },
+            now,
+            emit,
+            |head, tail| (tail, Some(head)),
+        );
+    }
+
+    fn receive_with(
+        &mut self,
+        received: Received<P>,
+        now: u64,
+        mut emit: impl FnMut(Event<P>),
+        join: impl FnOnce(P, P) -> (P, Option<P>),
+    ) {
         let Received {
             sequence,
             packet,
@@ -374,9 +412,16 @@ impl<P: PacketChain, S: DerefMut<Target = [Slot<P>]>> ReorderBuffer<P, S> {
             return;
         }
         let packet = match mem::replace(&mut self.storage[index].0, State::Empty) {
-            State::Partial(mut head) => {
-                head.append(packet);
-                head
+            State::Partial(head) => {
+                let (packet, discarded) = join(head, packet);
+                if let Some(packet) = discarded {
+                    emit(Event::Discard {
+                        sequence,
+                        packet,
+                        reason: Discard::Incomplete,
+                    });
+                }
+                packet
             }
             State::Empty => packet,
             State::Filtered => {

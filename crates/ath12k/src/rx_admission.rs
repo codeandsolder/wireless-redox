@@ -134,8 +134,8 @@ impl Route {
     /// # Errors
     /// Requires a resolved origin and normal REO routing or a supported
     /// WBM exception. Exception buffers must not span RXDMA continuations.
-    pub fn from_packet<T>(
-        packet: &crate::rx_msdu::Packet<'_, T>,
+    pub fn from_packet<T, S: crate::rx_msdu::Storage<T>>(
+        packet: &crate::rx_msdu::Chain<T, S>,
         version: MetadataVersion,
     ) -> Result<Self, Error> {
         if packet.reinjected() {
@@ -426,6 +426,117 @@ fn same_mpdu(first: &Binding, other: &Binding) -> bool {
         && (!control.qos_data() || first.mpdu.qos_control == other.mpdu.qos_control)
         && first.mpdu.addresses[..3] == other.mpdu.addresses[..3]
         && (!control.four_address() || first.mpdu.addresses[3] == other.mpdu.addresses[3])
+}
+
+/// Explicit per-receive-domain storage limits for hardware-split MPDUs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AssemblyLimits {
+    pub parts: core::num::NonZeroU16,
+    pub bytes: core::num::NonZeroU32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AssemblyError {
+    Boundary,
+    Binding,
+    Length,
+    Limit,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AssemblyProgress {
+    Pending,
+    Ready,
+}
+
+/// Validate each hardware-split MSDU before retaining its owner.
+/// Replay is committed only later, by admission of the complete MPDU.
+#[derive(Debug)]
+pub struct Assembly {
+    limits: AssemblyLimits,
+    first: Option<Binding>,
+    parts: u16,
+    bytes: u32,
+    ready: bool,
+}
+
+impl Assembly {
+    #[must_use = "retain assembly state in the original receive domain"]
+    pub const fn new(limits: AssemblyLimits) -> Self {
+        Self {
+            limits,
+            first: None,
+            parts: 0,
+            bytes: 0,
+            ready: false,
+        }
+    }
+
+    #[must_use = "account retained owners when discarding an incomplete MPDU"]
+    pub const fn parts(&self) -> u16 {
+        self.parts
+    }
+
+    /// Clear only when the adapter has released or transferred its owners.
+    pub const fn clear(&mut self) {
+        self.first = None;
+        self.parts = 0;
+        self.bytes = 0;
+        self.ready = false;
+    }
+
+    /// Validate boundary, identity and storage bounds transactionally.
+    ///
+    /// # Errors
+    /// A rejected part leaves the original assembly unchanged; callers
+    /// may discard the entire incomplete MPDU before resynchronizing.
+    pub fn push(
+        &mut self,
+        binding: Binding,
+        metadata: Metadata,
+        length: u16,
+    ) -> Result<AssemblyProgress, AssemblyError> {
+        if self.ready {
+            return Err(AssemblyError::Complete);
+        }
+        if length == 0 || length != metadata.msdu.end(false).length {
+            return Err(AssemblyError::Length);
+        }
+        let first = metadata.msdu.first();
+        let last = metadata.msdu.last();
+        if first != self.first.is_none() || ((!first || !last) && metadata.msdu.decap() == 0) {
+            return Err(AssemblyError::Boundary);
+        }
+        if binding.mpdu != metadata.mpdu
+            || binding
+                .route
+                .boundaries
+                .is_some_and(|bounds| bounds != (first, last))
+            || self.first.is_some_and(|head| !same_mpdu(&head, &binding))
+        {
+            return Err(AssemblyError::Binding);
+        }
+        let parts = self
+            .parts
+            .checked_add(1)
+            .filter(|parts| *parts <= self.limits.parts.get())
+            .ok_or(AssemblyError::Limit)?;
+        let bytes = self
+            .bytes
+            .checked_add(u32::from(length))
+            .filter(|bytes| *bytes <= self.limits.bytes.get())
+            .ok_or(AssemblyError::Limit)?;
+        self.first = Some(self.first.unwrap_or(binding));
+        self.parts = parts;
+        self.bytes = bytes;
+        self.ready = last;
+        Ok(if last {
+            AssemblyProgress::Ready
+        } else {
+            AssemblyProgress::Pending
+        })
+    }
 }
 
 fn verify_raw(part: &Part<'_>) -> Result<(), Error> {
