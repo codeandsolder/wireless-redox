@@ -74,22 +74,22 @@ fn maximum_command_and_all_array_boundaries() -> Result<(), Error> {
     assert_eq!(len, MAX_BYTES);
     assert_eq!(dst[MAX_BYTES], 0xcc);
     assert_eq!(word(&dst, 0)?, 0x6005);
-    assert_eq!(word(&dst, 4)?, 101 << 16 | 244);
-    assert_eq!(word(&dst, 252)?, 17 << 16 | 128);
-    assert_eq!(word(&dst, 384)?, 17 << 16 | 128);
-    assert_eq!(word(&dst, 516)?, 102 << 16 | 20);
+    assert_eq!(word(&dst, 4)?, 101 << 16 | 0xf4);
+    assert_eq!(word(&dst, 252)?, 17 << 16 | 0x80);
+    assert_eq!(word(&dst, 384)?, 17 << 16 | 0x80);
+    assert_eq!(word(&dst, 516)?, 102 << 16 | 0x14);
     assert_eq!(word(&dst, 520)?, 20);
     assert_eq!(word(&dst, 524)?, 40);
     assert_eq!(word(&dst, 528)?, 10);
     assert_eq!(word(&dst, 532)?, 30);
-    assert_eq!(word(&dst, 540)?, 18 << 16 | 36);
-    assert_eq!(word(&dst, 544)?, 645 << 16 | 8);
-    assert_eq!(word(&dst, 580)?, 18 << 16 | 40);
-    assert_eq!(word(&dst, 584)?, 976 << 16 | 36);
-    assert_eq!(word(&dst, 624)?, 18 << 16 | 36);
-    assert_eq!(word(&dst, 628)?, 964 << 16 | 8);
-    assert_eq!(word(&dst, 664)?, 18 << 16 | 80);
-    assert_eq!(word(&dst, 668)?, 968 << 16 | 16);
+    assert_eq!(word(&dst, 540)?, 18 << 16 | 0x24);
+    assert_eq!(word(&dst, 544)?, 645 << 16 | 0x8);
+    assert_eq!(word(&dst, 580)?, 18 << 16 | 0x28);
+    assert_eq!(word(&dst, 584)?, 976 << 16 | 0x24);
+    assert_eq!(word(&dst, 624)?, 18 << 16 | 0x24);
+    assert_eq!(word(&dst, 628)?, 964 << 16 | 0x8);
+    assert_eq!(word(&dst, 664)?, 18 << 16 | 0x50);
+    assert_eq!(word(&dst, 668)?, 968 << 16 | 0x10);
     Ok(())
 }
 #[test]

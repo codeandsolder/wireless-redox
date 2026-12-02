@@ -208,7 +208,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for s in 0..=u32::from(u16::MAX) {
         sample(&mut input, s)?;
     }
-    if input.read(&mut [0])? != 0 {
+    let trailing = input.read(&mut [0])?;
+    drop(input);
+    if trailing != 0 {
         return Err("trailing records".into());
     }
     Ok(())
