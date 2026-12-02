@@ -16,12 +16,12 @@ use kernel::{
 };
 use wireless_ath12k::{
     ce_owner::{self, CpuReceived, HtcSend, Identity},
+    dp_hw,
     firmware_boot::Boot,
     htc::{Endpoint, Service},
     htc_ingress::{self, Event, Ingress},
     htt, qmi_session, ring_io,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError},
-    wmi_init,
 };
 
 use super::{
@@ -197,17 +197,17 @@ impl<P: Protocol> Controller<P> {
     /// The same CE publication transaction advances its response barrier.
     pub fn prepare_init(
         &self,
-        plan: wmi_init::Plan,
+        hardware: &dp_hw::Initialized,
     ) -> core::result::Result<Pending, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
             let transport = ingress.transport_mut()?;
             let pipe = transport
-                .binding(plan.endpoint())
+                .binding(hardware.init().endpoint())
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
-            (pipe, transport.prepare_init(plan)?)
+            (pipe, transport.prepare_init(hardware)?)
         };
         let ticket = frame.ticket();
         let mapped = self.map(frame.bytes());

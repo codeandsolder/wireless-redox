@@ -13,6 +13,7 @@ pub mod ce_refill;
 pub mod ce_wire;
 pub mod cookie;
 pub mod cookie_pool;
+pub mod dp_hw;
 pub mod firmware_boot;
 pub mod firmware_memory;
 pub mod htc;

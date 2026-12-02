@@ -413,12 +413,29 @@ pub struct Startup {
 /// Validated WMI initialization for exactly one boot and endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Plan {
+    chip: Chip,
+    profile: MemoryProfile,
     pub(crate) boot: BootIdentity,
     pub(crate) endpoint: Endpoint,
     pub(crate) init: Init,
 }
 
 impl Plan {
+    #[must_use = "identify the original discovery epoch"]
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    #[must_use = "configure the physical hardware for the selected chip"]
+    pub const fn chip(&self) -> Chip {
+        self.chip
+    }
+
+    #[must_use = "size datapath allocations with the same memory profile"]
+    pub const fn profile(&self) -> MemoryProfile {
+        self.profile
+    }
+
     #[must_use = "configure the datapath before publishing INIT"]
     pub const fn resources(&self) -> Resources {
         self.init.resources
@@ -488,6 +505,8 @@ impl Startup {
         let radio = self.radio.ok_or(Error::DiscoveryIncomplete)?;
         let resources = Resources::new(chip, profile, decap, base, self.discovery.services())?;
         Ok(Plan {
+            chip,
+            profile,
             boot: self.boot,
             endpoint: self.endpoint,
             init: Init::new(resources, radio),
