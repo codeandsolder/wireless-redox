@@ -323,7 +323,7 @@ fn linux_gso_flags_and_signed_offsets_are_checked() -> Result<(), String> {
                 meta.mode,
                 if tcp == 1 {
                     Mode::Tcp4 {
-                        fixed_id: options & 10 != 0,
+                        fixed_id: options & 0b1010 != 0,
                         accecn,
                     }
                 } else {
