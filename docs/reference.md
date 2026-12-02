@@ -133,13 +133,17 @@ separate campaign work.
 
 `scripts/htt-parity.sh ARCHIVE SCRATCH_DIR CARGO_TARGET_DIR COMPILER [ARGS...]`
 extracts the original `ath12k_dp_tx_get_ring_id_type`,
-`ath12k_dp_tx_htt_srng_setup` and `ath12k_dp_tx_htt_h2t_ver_req_msg` from
+`ath12k_dp_tx_htt_srng_setup`, `ath12k_dp_tx_htt_h2t_ver_req_msg`, and
+`ath12k_dp_tx_htt_rx_filter_setup` from
 backports 7.2 dp_htt.c and their definitions from dp_htt.h, dp.h and hal.h.
 The harness supplies fake HAL geometry and packet allocation, not kernel
 DMA or firmware behavior. It compares both metadata version requests and
 220,320 ring setup messages: nine reference routing cases, three MAC IDs,
 255 descriptor widths, one-entry and maximum representable geometry, and
-all 16 swap/low-threshold flag combinations. Output is compared as bytes.
+all 16 swap/low-threshold flag combinations. The RX selection corpus adds
+6,912 commands across the same nine routes and three MAC IDs, covering
+256 combinations of swaps, capture lengths, offsets, compact masks,
+thresholds, logging and monitor enable. Output is compared as bytes.
 
 The native API separates HAL ring roles, firmware ring IDs and pdev
 indices. Hardware-facing LMAC rings use MAC+1, software-to-software rings
@@ -583,3 +587,36 @@ resources, DMA barriers, interrupt delivery and reset semantics. Device-wide
 CE initialization must be confirmed before HTC startup, after WLAN_MODE
 acknowledgment. Tests model register ordering, selector failure and ring
 ownership using synthetic backends; physical silicon validation is separate.
+
+
+### Wave 7 datapath startup and ring ownership
+
+`dp_hw` requires the QMI-provided CMEM aperture and exact WMI hardware plan
+before programming cookie-conversion registers and four REO destination rings.
+The register and interrupt values follow `wifi7/hal.c`, `wifi7/hal_qcn9274.c`,
+`dp.c` and the Wave 7 patch 733 WBM conversion mask (release rings 0–3 and 5).
+The REO ring allocations each hold 2,048 32-byte descriptors, and use slots
+1–4 of the shared RDP table. Tests compare the register trace for both chips
+and inject every initialization failure. A successful initialization witness
+is required for WMI INIT, not just an encoded command. This does not yet
+populate the PPT/SPT tables or establish operational DMA.
+
+`dp_lmac` uses the exact firmware-managed RX ring configuration from
+`dp.c`, `dp_rx.c`, `wifi7/dp_rx.c` and `wifi7/hal_qcn9274.c`, including
+the default monitor destination count of 8,092 (not rounded to 8,192).
+HAL IDs 160, 168 and 184 select the refill, monitor buffer and monitor
+destination. The RDP slot is the HAL ID; the WRP slot is ID minus 160.
+The compact RX selection subscribes to MPDU_START, RX_PACKET and MSDU_END,
+with 48-byte MSDU-end and 80-byte MPDU-start layouts. The four HTT commands
+advance on successful CE publication, not an imaginary firmware ACK.
+Tests cover all three memory profiles on both chips, initialization and
+publication failures, retries, and stale or duplicate worker bindings.
+
+LMAC worker bindings own the descriptor allocation and retain both
+coherent pointer tables. Each host pointer slot has a single writer.
+`hal.c`'s `ath12k_hal_srng_access_end` defines the publication boundary:
+source uses dma_wmb followed by WRITE_ONCE of the head, destination uses
+dma_mb followed by WRITE_ONCE of the tail. The kernel probe exposes those
+narrow operations; allocation retirement requires a matching quiescence
+fence and the last worker reference. Kernel compilation and real hardware
+qualification are separate from the hosted native tests.

@@ -259,3 +259,87 @@ fn ppdu_stats_mask() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn rx_filter_checks_field_widths_without_truncating() -> Result<(), Error> {
+    let filter = htt::RxFilter {
+        route: Route::lmac(Role::RxBuffer, 0)?,
+        swaps: Swaps::default(),
+        buffer_bytes: u16::MAX,
+        capture_lengths: [7; 3],
+        packet_flags: [u32::MAX; 4],
+        tlvs: u32::MAX,
+        offsets: Some(htt::RxOffsets {
+            packet: u16::MAX,
+            header: u16::MAX,
+            mpdu_end: u16::MAX,
+            mpdu_start: u16::MAX,
+            msdu_end: u16::MAX,
+            msdu_start: u16::MAX,
+            attention: u16::MAX,
+        }),
+        compact: Some(htt::CompactMasks {
+            mpdu_start: u16::MAX,
+            mpdu_end: 7,
+            msdu_end: 0x0001_ffff,
+        }),
+        drop_threshold: Some(1023),
+        logs: [true; 3],
+        packet_tlv_offset: Some(0x3fff),
+        monitor_enabled: true,
+    };
+    assert_eq!(filter.encode()?.len(), 68);
+    for invalid in [
+        htt::RxFilter {
+            buffer_bytes: 0,
+            ..filter
+        },
+        htt::RxFilter {
+            capture_lengths: [8, 0, 0],
+            ..filter
+        },
+        htt::RxFilter {
+            drop_threshold: Some(1024),
+            ..filter
+        },
+        htt::RxFilter {
+            packet_tlv_offset: Some(0x4000),
+            ..filter
+        },
+        htt::RxFilter {
+            compact: Some(htt::CompactMasks {
+                mpdu_start: 0,
+                mpdu_end: 0,
+                msdu_end: 1,
+            }),
+            ..filter
+        },
+        htt::RxFilter {
+            compact: Some(htt::CompactMasks {
+                mpdu_start: 1,
+                mpdu_end: 8,
+                msdu_end: 1,
+            }),
+            ..filter
+        },
+        htt::RxFilter {
+            compact: Some(htt::CompactMasks {
+                mpdu_start: 1,
+                mpdu_end: 0,
+                msdu_end: 0,
+            }),
+            ..filter
+        },
+        htt::RxFilter {
+            compact: Some(htt::CompactMasks {
+                mpdu_start: 1,
+                mpdu_end: 0,
+                msdu_end: 0x0002_0000,
+            }),
+            ..filter
+        },
+    ] {
+        assert_eq!(invalid.encode(), Err(Error::InvalidFilter));
+    }
+    Ok(())
+}

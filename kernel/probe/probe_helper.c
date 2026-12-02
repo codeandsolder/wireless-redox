@@ -47,6 +47,21 @@ void wireless_redox_mmio_mb(void)
 }
 
 
+void wireless_redox_dma_publish_head(u32 *address, u32 words);
+void wireless_redox_dma_publish_tail(u32 *address, u32 words);
+
+void wireless_redox_dma_publish_head(u32 *address, u32 words)
+{
+	dma_wmb();
+	WRITE_ONCE(*address, words);
+}
+
+void wireless_redox_dma_publish_tail(u32 *address, u32 words)
+{
+	dma_mb();
+	WRITE_ONCE(*address, words);
+}
+
 /* Narrow kernel operations: ownership and transfer policy stay in Rust. */
 struct sk_buff *wireless_redox_skb_alloc(u32 bytes);
 void wireless_redox_skb_free(struct sk_buff *packet);
