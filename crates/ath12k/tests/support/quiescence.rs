@@ -2,7 +2,10 @@
 //! Synthetic platform barrier for ownership tests.
 use core::convert::Infallible;
 use wireless_ath12k::{
-    platform_lifecycle::{Error, Ops, Phase, Quiesced, Recovery, Shutdown},
+    platform_lifecycle::{
+        DevicesDrained, Error, GroupDrained, Inventory, MAX_DEVICES, Ops, Phase, Quiesced,
+        Recovery, Shutdown,
+    },
     transport::BootIdentity,
 };
 
@@ -20,7 +23,11 @@ impl Ops for Mock {
         Ok(())
     }
 
-    fn release(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), Self::Error> {
+    fn drain_group(&mut self, _: &DevicesDrained<'_>) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn release(&mut self, _: BootIdentity, _: &GroupDrained<'_>) -> Result<(), Self::Error> {
         Ok(())
     }
 }
@@ -29,8 +36,19 @@ pub fn fenced(boot: BootIdentity) -> Result<Recovery, Error> {
     fenced_group(&[boot])
 }
 
+pub fn inventory(boots: &[BootIdentity]) -> Result<Inventory, Error> {
+    if boots.len() > MAX_DEVICES {
+        return Err(Error::Inventory);
+    }
+    let mut slots = [None; MAX_DEVICES];
+    for (slot, boot) in slots.iter_mut().zip(boots) {
+        *slot = Some(*boot);
+    }
+    Inventory::new(&slots)
+}
+
 pub fn fenced_group(boots: &[BootIdentity]) -> Result<Recovery, Error> {
-    let mut recovery = Recovery::new(boots)?;
+    let mut recovery = Recovery::new(&inventory(boots)?);
     while matches!(recovery.phase(), Phase::Shutdown(_)) {
         match recovery.advance(&mut Mock) {
             Ok(_) => {}

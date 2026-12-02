@@ -7,11 +7,16 @@
 const SW0: u8 = 5;
 const SOFTWARE_RINGS: u8 = 7;
 
+/// Invalid assignment of physical WBM rings or RXDMA managers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Physical ring or logical TX queue is outside its configured range.
     InvalidRing,
+    /// RXDMA refill manager is not a supported software manager.
     InvalidManager,
+    /// Two completion paths claim the same physical WBM ring.
     DuplicateRing,
+    /// TX queue count is outside the supported range.
     InvalidTxCount,
 }
 
@@ -24,34 +29,44 @@ pub struct RxManagers {
 }
 
 impl RxManagers {
+    /// Return-buffer manager encoded in RXDMA refill descriptors.
     #[must_use = "encode the configured RXDMA refill manager"]
     pub const fn refill(self) -> u8 {
         self.refill
     }
 
+    /// Return-buffer manager associated with the WBM RX release ring.
     #[must_use = "accept releases only from the configured WBM RX ring"]
     pub const fn release(self) -> u8 {
         SW0 + self.release_ring
     }
 
+    /// Physical WBM ring index carrying receive error completions.
     #[must_use = "configure the physical RX release ring"]
     pub const fn release_ring(self) -> u8 {
         self.release_ring
     }
 }
 
+/// Physical WBM ring and manager assigned to a logical TX queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TxRelease {
+    /// Physical release-ring index.
     pub ring: u8,
+    /// Return-buffer manager value encoded for this ring.
     pub manager: u8,
 }
 
+/// Runtime completion path selected by a physical WBM ring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
+    /// Transmit completion for the corresponding logical TCL queue.
     Tx(u8),
+    /// Receive error or exception completion path.
     Rx,
 }
 
+/// Validated mapping of logical TX and RX paths to physical release rings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Layout<'a> {
     tx: &'a [u8],
@@ -121,11 +136,13 @@ impl<'a> Layout<'a> {
         ))
     }
 
+    /// RXDMA refill and WBM RX release configuration.
     #[must_use = "configure refill and error release from the same hardware profile"]
     pub const fn rx(self) -> RxManagers {
         self.rx
     }
 
+    /// Bit mask selecting hardware cookie conversion for every used release ring.
     #[must_use = "program the per-ring hardware cookie-conversion enable bits"]
     pub const fn conversion_mask(self) -> u32 {
         let mut mask = 1u32 << (self.rx.release_ring() + 1);

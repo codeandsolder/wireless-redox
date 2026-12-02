@@ -2,7 +2,8 @@
 use core::num::NonZeroU64;
 use wireless_ath12k::{
     platform_lifecycle::{
-        Admission, AdmissionError, Error, Ops, Phase, Progress, Quiesced, Recovery, Shutdown,
+        Admission, AdmissionError, DevicesDrained, Error, GroupDrained, Inventory, MAX_DEVICES,
+        Ops, Phase, Progress, Quiesced, Recovery, Shutdown,
     },
     transport::BootIdentity,
 };
@@ -27,8 +28,7 @@ struct Backend {
 }
 
 impl Backend {
-    fn record(&mut self, boot: BootIdentity, phase: Phase) -> Result<(), &'static str> {
-        let step = Progress { boot, phase };
+    fn record(&mut self, step: Progress) -> Result<(), &'static str> {
         if self.fail == Some(step) {
             return Err("failed");
         }
@@ -41,21 +41,41 @@ impl Ops for Backend {
     type Error = &'static str;
 
     fn shutdown(&mut self, boot: BootIdentity, action: Shutdown) -> Result<(), Self::Error> {
-        self.record(boot, Phase::Shutdown(action))
+        self.record(Progress::Device {
+            boot,
+            phase: Phase::Shutdown(action),
+        })
     }
 
     fn drain(&mut self, boot: BootIdentity, proof: &Quiesced) -> Result<(), Self::Error> {
         assert!(proof.contains(boot));
-        assert!(proof.contains(A));
+        assert_eq!(proof.contains(A), !proof.contains(OLD));
         assert!(proof.contains(B));
-        assert!(!proof.contains(OLD));
-        self.record(boot, Phase::DrainOwners)
+        self.record(Progress::Device {
+            boot,
+            phase: Phase::DrainOwners,
+        })
     }
 
-    fn release(&mut self, boot: BootIdentity, proof: &Quiesced) -> Result<(), Self::Error> {
-        assert!(proof.contains(A));
-        assert!(proof.contains(B));
-        self.record(boot, Phase::ReleaseResources)
+    fn drain_group(&mut self, proof: &DevicesDrained<'_>) -> Result<(), Self::Error> {
+        assert_eq!(
+            proof.quiesced().contains(A),
+            !proof.quiesced().contains(OLD)
+        );
+        assert!(proof.quiesced().contains(B));
+        self.record(Progress::Group)
+    }
+
+    fn release(&mut self, boot: BootIdentity, proof: &GroupDrained<'_>) -> Result<(), Self::Error> {
+        assert_eq!(
+            proof.quiesced().contains(A),
+            !proof.quiesced().contains(OLD)
+        );
+        assert!(proof.quiesced().contains(B));
+        self.record(Progress::Device {
+            boot,
+            phase: Phase::ReleaseResources,
+        })
     }
 }
 
@@ -63,9 +83,48 @@ fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
     r.map_err(|error| format!("{error:?}"))
 }
 
+fn inventory(a: BootIdentity, b: BootIdentity) -> Result<Inventory, Error> {
+    let mut slots = [None; MAX_DEVICES];
+    slots[2] = Some(a);
+    slots[7] = Some(b);
+    Inventory::new(&slots)
+}
+
+fn fail_then_pass(
+    recovery: &mut Recovery,
+    ops: &mut Backend,
+    step: Progress,
+) -> Result<(), String> {
+    let phase = recovery.phase();
+    let count = ops.events.len();
+    ops.fail = Some(step);
+    let failure = recovery
+        .advance(ops)
+        .err()
+        .ok_or("accepted failed barrier")?;
+    assert_eq!(failure.step, step);
+    assert_eq!(recovery.phase(), phase);
+    assert_eq!(ops.events.len(), count);
+    assert_eq!(
+        recovery.quiesced().is_some(),
+        !matches!(phase, Phase::Shutdown(_))
+    );
+    assert_eq!(
+        recovery.devices_drained().is_some(),
+        matches!(
+            phase,
+            Phase::DrainGroup | Phase::ReleaseResources | Phase::Retired
+        )
+    );
+    ops.fail = None;
+    assert_eq!(check(recovery.advance(ops))?, Some(step));
+    Ok(())
+}
+
 #[test]
 fn every_group_barrier_covers_all_producers_and_failure_is_retryable() -> Result<(), String> {
-    let mut recovery = check(Recovery::new(&[A, B]))?;
+    let inventory = check(inventory(A, B))?;
+    let mut recovery = Recovery::new(&inventory);
     let mut ops = Backend::default();
     let stages = [
         Phase::Shutdown(Shutdown::CloseAdmission),
@@ -73,61 +132,74 @@ fn every_group_barrier_covers_all_producers_and_failure_is_retryable() -> Result
         Phase::Shutdown(Shutdown::JoinCallbacks),
         Phase::Shutdown(Shutdown::StopDma),
         Phase::DrainOwners,
-        Phase::ReleaseResources,
     ];
     for phase in stages {
         for boot in [A, B] {
-            let step = Progress { boot, phase };
-            let count = ops.events.len();
-            ops.fail = Some(step);
-            let failure = recovery
-                .advance(&mut ops)
-                .err()
-                .ok_or("accepted failed barrier")?;
-            assert_eq!(failure.step, step);
-            assert_eq!(recovery.phase(), phase);
-            assert_eq!(ops.events.len(), count);
-            assert_eq!(
-                recovery.quiesced().is_some(),
-                !matches!(phase, Phase::Shutdown(_))
-            );
-            ops.fail = None;
-            assert_eq!(check(recovery.advance(&mut ops))?, Some(step));
+            fail_then_pass(&mut recovery, &mut ops, Progress::Device { boot, phase })?;
         }
+    }
+    assert_eq!(recovery.phase(), Phase::DrainGroup);
+    assert!(recovery.restart().is_err());
+    fail_then_pass(&mut recovery, &mut ops, Progress::Group)?;
+    for boot in [A, B] {
+        fail_then_pass(
+            &mut recovery,
+            &mut ops,
+            Progress::Device {
+                boot,
+                phase: Phase::ReleaseResources,
+            },
+        )?;
     }
     assert_eq!(recovery.phase(), Phase::Retired);
     assert_eq!(check(recovery.advance(&mut ops))?, None);
-    assert_eq!(ops.events.len(), 12);
-    let next = check(recovery.restart())?;
-    assert_eq!(
-        next,
-        [
-            Some(BootIdentity {
-                generation: A.generation.saturating_add(1),
-                ..A
-            }),
-            Some(BootIdentity {
-                generation: B.generation.saturating_add(1),
-                ..B
-            }),
-            None,
-        ]
-    );
+    assert_eq!(ops.events.len(), 13);
+    let restart = check(recovery.restart())?;
+    assert_eq!(restart.old(), &inventory);
+    let mut next = [None; MAX_DEVICES];
+    next[2] = Some(BootIdentity {
+        generation: A.generation.saturating_add(1),
+        ..A
+    });
+    next[7] = Some(BootIdentity {
+        generation: B.generation.saturating_add(1),
+        ..B
+    });
+    assert_eq!(restart.next().boots(), &next);
+    assert_eq!(recovery.phase(), Phase::Restarted);
+    assert_eq!(recovery.restart().err(), Some(Error::NotRetired));
+    assert_eq!(check(recovery.advance(&mut ops))?, None);
     Ok(())
 }
 
 #[test]
 fn rejects_duplicate_devices_and_preserves_early_restart_owner() -> Result<(), String> {
-    assert_eq!(Recovery::new(&[]).err(), Some(Error::Inventory));
-    assert_eq!(Recovery::new(&[A, OLD]).err(), Some(Error::DuplicateDevice));
-    let recovery = check(Recovery::new(&[A, B]))?;
-    let error = recovery.restart().err().ok_or("premature restart")?;
-    assert_eq!(error.reason, Error::NotRetired);
     assert_eq!(
-        error.recovery.phase(),
-        Phase::Shutdown(Shutdown::CloseAdmission)
+        Inventory::new(&[None; MAX_DEVICES]).err(),
+        Some(Error::Inventory)
     );
-    assert!(error.recovery.quiesced().is_none());
+    assert_eq!(inventory(A, OLD).err(), Some(Error::DuplicateDevice));
+    let mut recovery = Recovery::new(&check(inventory(A, B))?);
+    assert_eq!(recovery.restart().err(), Some(Error::NotRetired));
+    assert_eq!(recovery.phase(), Phase::Shutdown(Shutdown::CloseAdmission));
+    assert!(recovery.quiesced().is_none());
+    assert!(recovery.devices_drained().is_none());
+    Ok(())
+}
+
+#[test]
+fn generation_exhaustion_preserves_retired_inventory_without_issuing_successor()
+-> Result<(), String> {
+    let inventory = check(inventory(OLD, B))?;
+    let mut recovery = Recovery::new(&inventory);
+    let mut ops = Backend::default();
+    while recovery.phase() != Phase::Retired {
+        check(recovery.advance(&mut ops))?;
+    }
+    assert_eq!(recovery.restart().err(), Some(Error::GenerationExhausted));
+    assert_eq!(recovery.phase(), Phase::Retired);
+    assert_eq!(recovery.inventory(), &inventory);
+    assert_eq!(recovery.restart().err(), Some(Error::GenerationExhausted));
     Ok(())
 }
 

@@ -3042,7 +3042,7 @@ fn vdev_registry_is_bounded_by_initialized_profile_and_reuse_requires_drain() ->
     let mut links = [];
     let mut by_link = [None];
     let mut by_mld = [None; wireless_ath12k::peer::MLD_COUNT];
-    let mut boots = [None; wireless_ath12k::peer::MAX_DEVICES];
+    let mut boots = [None; wireless_ath12k::platform_lifecycle::MAX_DEVICES];
     boots[0] = Some(PIPE.boot);
     let mut peers = check(wireless_ath12k::peer::Registry::new(
         &mut generations,
@@ -3141,7 +3141,7 @@ fn vdev_credit_failure_and_unpublished_cancellation_restore_lane() -> Result<(),
     let mut links = [];
     let mut by_link = [None];
     let mut by_mld = [None; wireless_ath12k::peer::MLD_COUNT];
-    let mut boots = [None; wireless_ath12k::peer::MAX_DEVICES];
+    let mut boots = [None; wireless_ath12k::platform_lifecycle::MAX_DEVICES];
     boots[0] = Some(PIPE.boot);
     let peers = check(wireless_ath12k::peer::Registry::new(
         &mut generations,
@@ -3390,9 +3390,8 @@ fn exact_vdev_timeout_faults_epoch_and_preserves_other_unpublished_owners() -> R
 fn with_peer_registry(
     f: impl FnOnce(&mut wireless_ath12k::peer::Registry<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
-    use wireless_ath12k::peer::{
-        Generations, LinkSlot, MAX_DEVICES, MLD_COUNT, Registry, StationSlot,
-    };
+    use wireless_ath12k::peer::{Generations, LinkSlot, MLD_COUNT, Registry, StationSlot};
+    use wireless_ath12k::platform_lifecycle::MAX_DEVICES;
     let mut generations = Generations::default();
     let mut stations = [StationSlot::default(); 4];
     let mut links = [LinkSlot::default(); 4];
@@ -3882,10 +3881,13 @@ mod group_registry {
     use wireless_ath12k::{
         htt::PeerMap,
         peer::{
-            self, Capacity, Group, Inventory, LinkId, LinkSlot, LinkSpec, MAX_DEVICES, MLD_COUNT,
-            Member, Mode, Registry, StationId, StationSlot, Storage,
+            self, Capacity, Group, LinkId, LinkSlot, LinkSpec, MLD_COUNT, Member, Mode, Registry,
+            StationId, StationSlot, Storage,
         },
-        platform_lifecycle::{Ops, Quiesced, Recovery, Shutdown},
+        platform_lifecycle::{
+            self, DevicesDrained, GroupDrained, Inventory, MAX_DEVICES, Ops, Phase, Quiesced,
+            Recovery, Shutdown,
+        },
         rx_route::Origin,
         transport::{BootIdentity, Radio, VifTarget},
         wmi_init::MemoryProfile,
@@ -3935,16 +3937,102 @@ mod group_registry {
         fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), String> {
             Ok(())
         }
-        fn release(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), String> {
+        fn drain_group(&mut self, _: &DevicesDrained<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        fn release(&mut self, _: BootIdentity, _: &GroupDrained<'_>) -> Result<(), String> {
             Ok(())
         }
     }
-    fn fenced(boots: &[BootIdentity]) -> Result<Recovery, String> {
-        let mut recovery = check(Recovery::new(boots))?;
-        while recovery.quiesced().is_none() {
+    struct GroupOps<'a> {
+        owner: &'a mut Owner,
+        released: usize,
+    }
+
+    impl Ops for GroupOps<'_> {
+        type Error = peer::Error;
+        fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn drain_group(&mut self, proof: &DevicesDrained<'_>) -> Result<(), Self::Error> {
+            self.owner.retire(proof)
+        }
+        fn release(
+            &mut self,
+            boot: BootIdentity,
+            proof: &GroupDrained<'_>,
+        ) -> Result<(), Self::Error> {
+            assert!(proof.quiesced().contains(boot));
+            assert!(self.owner.registry().is_none());
+            self.released += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn recovery_cannot_release_resources_while_a_shared_peer_owner_survives() -> Result<(), String>
+    {
+        let inventory = inventory(PIPE.boot, B)?;
+        let mut group = Owner::new(&inventory);
+        let ready = members(PIPE.boot, B, [1, 1])?;
+        let capacity = check(group.allocation_required(&ready))?.ok_or("allocation")?;
+        check(group.install(&ready, &mut Some(allocate(capacity))))?;
+        let (station, link) = register(
+            &mut group.registry().ok_or("registry")?,
+            spec(PIPE.boot, 0, 1),
+        )?;
+        let mut recovery = drained(&inventory)?;
+        let mut ops = GroupOps {
+            owner: &mut group,
+            released: 0,
+        };
+        let failure = recovery
+            .advance(&mut ops)
+            .err()
+            .ok_or("premature retirement")?;
+        assert_eq!(failure.step, platform_lifecycle::Progress::Group);
+        assert_eq!(failure.reason, peer::Error::Busy);
+        assert_eq!(recovery.phase(), Phase::DrainGroup);
+        assert_eq!(ops.released, 0);
+        assert!(recovery.restart().is_err());
+        let proof = recovery.devices_drained().ok_or("device drain proof")?;
+        retire(ops.owner, proof.quiesced(), &[(station, link)])?;
+        assert_eq!(
+            check(recovery.advance(&mut ops))?,
+            Some(platform_lifecycle::Progress::Group)
+        );
+        assert_eq!(ops.released, 0);
+        while recovery.phase() != Phase::Retired {
+            check(recovery.advance(&mut ops))?;
+        }
+        assert_eq!(ops.released, 2);
+        let restart = check(recovery.restart())?;
+        check(ops.owner.begin_restart(&restart))?;
+        assert!(!ops.owner.contains(PIPE.boot));
+        assert!(ops.owner.contains(next(PIPE.boot)));
+        assert_eq!(
+            ops.owner.begin_restart(&restart),
+            Err(peer::Error::WrongPhase)
+        );
+        Ok(())
+    }
+
+    fn drained(inventory: &Inventory) -> Result<Recovery, String> {
+        let mut recovery = Recovery::new(inventory);
+        while recovery.devices_drained().is_none() {
             check(recovery.advance(&mut Fences))?;
         }
         Ok(recovery)
+    }
+
+    fn finish(recovery: &mut Recovery) -> Result<platform_lifecycle::Restart, String> {
+        while recovery.phase() != Phase::Retired {
+            check(recovery.advance(&mut Fences))?;
+        }
+        check(recovery.restart())
     }
     const fn spec(boot: BootIdentity, device: u8, ordinal: u8) -> LinkSpec {
         LinkSpec {
@@ -4014,12 +4102,18 @@ mod group_registry {
     #[test]
     fn physical_inventory_and_ready_budget_are_validated() -> Result<(), String> {
         let mut boots = [None; MAX_DEVICES];
-        assert_eq!(Inventory::new(&boots), Err(peer::Error::InvalidLayout));
+        assert_eq!(
+            Inventory::new(&boots),
+            Err(platform_lifecycle::Error::Inventory)
+        );
         boots[0] = Some(PIPE.boot);
         boots[5] = Some(next(PIPE.boot));
-        assert_eq!(Inventory::new(&boots), Err(peer::Error::InvalidLayout));
+        assert_eq!(
+            Inventory::new(&boots),
+            Err(platform_lifecycle::Error::DuplicateDevice)
+        );
         let inventory = inventory(PIPE.boot, B)?;
-        let mut group = Owner::new(inventory);
+        let mut group = Owner::new(&inventory);
         assert!(group.contains(PIPE.boot));
         assert!(!group.contains(next(PIPE.boot)));
         assert!(group.registry().is_none());
@@ -4054,7 +4148,7 @@ mod group_registry {
 
     #[test]
     fn all_radios_share_live_state_and_each_has_its_own_budget() -> Result<(), String> {
-        let mut group = Owner::new(inventory(PIPE.boot, B)?);
+        let mut group = Owner::new(&inventory(PIPE.boot, B)?);
         let ready = members(PIPE.boot, B, [2, 3])?;
         let capacity = check(group.allocation_required(&ready))?.ok_or("allocation")?;
         check(group.install(&ready, &mut Some(allocate(capacity))))?;
@@ -4083,25 +4177,32 @@ mod group_registry {
         map(&mut table, a, l0, 2047)?;
         map(&mut table, a2, l1, 42)?;
         map(&mut table, b, l2, 2047)?;
-        let incomplete = fenced(&[PIPE.boot])?;
+        let mut incomplete_slots = [None; MAX_DEVICES];
+        incomplete_slots[0] = Some(PIPE.boot);
+        let mut incomplete = drained(&check(Inventory::new(&incomplete_slots))?)?;
         assert_eq!(
-            group.retire(incomplete.quiesced().ok_or("proof")?),
+            group.retire(&incomplete.devices_drained().ok_or("proof")?),
             Err(peer::Error::WrongBoot)
         );
-        let recovery = fenced(&[PIPE.boot, B])?;
-        let proof = recovery.quiesced().ok_or("proof")?;
-        assert_eq!(group.retire(proof), Err(peer::Error::Busy));
-        retire(&mut group, proof, &[(s0, l0), (s1, l1), (s2, l2)])?;
-        check(group.retire(proof))?;
+        let mut recovery = drained(&inventory(PIPE.boot, B)?)?;
+        let proof = recovery.devices_drained().ok_or("proof")?;
+        assert_eq!(group.retire(&proof), Err(peer::Error::Busy));
+        retire(
+            &mut group,
+            proof.quiesced(),
+            &[(s0, l0), (s1, l1), (s2, l2)],
+        )?;
+        check(group.retire(&proof))?;
         assert!(group.registry().is_none());
         assert!(!group.contains(PIPE.boot));
         assert_eq!(
-            group.begin_restart(&inventory(PIPE.boot, B)?),
+            group.begin_restart(&finish(&mut incomplete)?),
             Err(peer::Error::WrongBoot)
         );
+        assert!(recovery.restart().is_err());
         let a_new = next(PIPE.boot);
         let b_new = next(B);
-        check(group.begin_restart(&inventory(a_new, b_new)?))?;
+        check(group.begin_restart(&finish(&mut recovery)?))?;
         assert!(group.contains(a_new));
         assert!(group.registry().is_none());
         let smaller = members(a_new, b_new, [1, 1])?;
@@ -4121,23 +4222,23 @@ mod group_registry {
     #[test]
     fn failed_initial_boot_and_larger_profile_replacement_keep_generation_authority()
     -> Result<(), String> {
-        let mut group = Owner::new(inventory(PIPE.boot, B)?);
-        let failed = fenced(&[PIPE.boot, B])?;
-        check(group.retire(failed.quiesced().ok_or("proof")?))?;
+        let mut group = Owner::new(&inventory(PIPE.boot, B)?);
+        let mut failed = drained(&inventory(PIPE.boot, B)?)?;
+        check(group.retire(&failed.devices_drained().ok_or("proof")?))?;
         let a = next(PIPE.boot);
         let b = next(B);
-        check(group.begin_restart(&inventory(a, b)?))?;
+        check(group.begin_restart(&finish(&mut failed)?))?;
         let ready = members(a, b, [1, 1])?;
         let capacity = check(group.allocation_required(&ready))?.ok_or("allocation")?;
         check(group.install(&ready, &mut Some(allocate(capacity))))?;
         let (station, link) = register(&mut group.registry().ok_or("registry")?, spec(a, 0, 1))?;
-        let fenced = fenced(&[a, b])?;
-        let proof = fenced.quiesced().ok_or("proof")?;
-        retire(&mut group, proof, &[(station, link)])?;
-        check(group.retire(proof))?;
+        let mut recovery = drained(&inventory(a, b)?)?;
+        let proof = recovery.devices_drained().ok_or("proof")?;
+        retire(&mut group, proof.quiesced(), &[(station, link)])?;
+        check(group.retire(&proof))?;
         let a = next(a);
         let b = next(b);
-        check(group.begin_restart(&inventory(a, b)?))?;
+        check(group.begin_restart(&finish(&mut recovery)?))?;
         let larger = members(a, b, [137, 273])?;
         let capacity = check(group.allocation_required(&larger))?.ok_or("allocation")?;
         assert_eq!(capacity.peers, 410);

@@ -13,43 +13,65 @@ use crate::{
     transport::BootIdentity,
 };
 
+/// QRTR socket address of one firmware service.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Endpoint {
+    /// QRTR node identifier.
     pub node: u32,
+    /// QRTR port identifier.
     pub port: u32,
 }
 
 /// Origin stamped by the socket owner when a service connection is created.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Identity {
+    /// Physical device and firmware boot generation.
     pub boot: BootIdentity,
+    /// Socket address associated with this service incarnation.
     pub endpoint: Endpoint,
     /// Never reuse an incarnation while callbacks from it can exist.
     pub incarnation: NonZeroU64,
 }
 
+/// Admission state of a serialized QMI service connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
+    /// The service admits further transactions.
     Live,
+    /// An uncertain send, response or timeout fenced the command lane.
     Faulted,
+    /// Service disappearance permanently invalidated the connection.
     Lost,
 }
 
+/// Failure to validate a service transaction or its publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Operation belongs to another QRTR service incarnation.
     WrongService,
+    /// Service no longer admits commands.
     Inactive(Status),
+    /// Another transaction owns the serialized lane.
     Busy,
+    /// Non-reusable wire transaction identifiers are exhausted.
     Exhausted,
+    /// No outstanding transaction exists.
     NoPending,
+    /// Transaction identifier does not match the pending ticket.
     WrongTransaction,
+    /// Message identifier does not match the pending request.
     WrongMessage,
+    /// Datagram kind is not the expected response or indication.
     WrongKind,
+    /// Request publication was already committed.
     AlreadyPublished,
+    /// The request has not yet been published.
     NotPublished,
+    /// QMI wire header or field validation failed.
     Wire(qmi::Error),
 }
 
+/// Exact identity of a reserved command on one service incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket {
     origin: Identity,
@@ -95,6 +117,7 @@ pub struct Session {
 }
 
 impl Session {
+    /// Bind an empty command lane to a new service incarnation.
     #[must_use = "retain the service transaction owner for this incarnation"]
     pub const fn new(origin: Identity) -> Self {
         Self {
@@ -105,11 +128,13 @@ impl Session {
         }
     }
 
+    /// Current service admission status.
     #[must_use = "gate further operations on the service state"]
     pub const fn status(&self) -> Status {
         self.status
     }
 
+    /// Original socket and physical boot identity of the command lane.
     #[must_use = "associate queued operations with their actual connection"]
     pub const fn identity(&self) -> Identity {
         self.origin

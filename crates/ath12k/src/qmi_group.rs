@@ -8,7 +8,7 @@
 use core::num::NonZeroU8;
 
 use crate::{
-    platform_lifecycle::{self, Recovery},
+    platform_lifecycle::{Inventory, MAX_DEVICES, Recovery},
     qmi::FirmwareResult,
     qmi_boot::{PhyResponse, RegistrationResponse},
     qmi_host::{self, Chip, MAX_CHIPS, MloMember, Topology},
@@ -18,48 +18,78 @@ use crate::{
 /// Platform inventory for a single currently connected WLFW service.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Member {
+    /// Exact current QRTR service identity.
     pub origin: Identity,
+    /// Stable physical descriptor-device index, independent of chip ID and WSI order.
+    pub device_index: u8,
+    /// Firmware chip identifier.
     pub chip_id: u8,
+    /// Position in the WSI hardware-link ordering.
     pub wsi_index: u8,
+    /// Radio count from the platform profile if PHY discovery is unavailable.
     pub default_radios: NonZeroU8,
     /// Firmware-image feature IE; absent on firmware using QMI capability.
     pub firmware_mlo: Option<bool>,
+    /// Maximum peers advertised in this member's host MLO capabilities.
     pub max_peers: u16,
 }
 
+/// Source of the radio count used by the group capability barrier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RadioSource {
+    /// Accepted PHY response supplied an explicit radio count.
     Firmware,
+    /// Firmware omitted the count; use the hardware profile.
     ProfileMissing,
+    /// Firmware rejected PHY discovery; use the hardware profile.
     ProfileRejected(FirmwareResult),
 }
 
+/// Validated discovery result for one current service.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Observation {
+    /// Effective physical radio count.
     pub radios: NonZeroU8,
+    /// Source of the effective radio count.
     pub source: RadioSource,
+    /// Single-chip MLO capability from the PHY response.
     pub single_chip_mlo: bool,
+    /// Board identifier reported by successful PHY discovery.
     pub board_id: Option<u32>,
 }
 
+/// Group capability-admission state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
+    /// Waiting for all expected service observations.
     Collecting,
+    /// Complete capability intersection is sealed.
     Ready,
+    /// A current service disappeared; the whole group must recover.
     Invalidated,
 }
 
+/// Rejected group inventory, discovery result or capability transition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Firmware chip or hardware-link topology is invalid.
     Topology(qmi_host::Error),
-    DuplicateDevice,
+    /// Services do not exactly cover the current physical boot inventory.
+    InventoryMismatch,
+    /// A descriptor-device index is out of range or assigned twice.
+    InvalidDeviceIndex,
+    /// QRTR service identity is not part of the current group.
     UnknownService,
+    /// The capability barrier is no longer collecting or ready as required.
     Inactive(Status),
+    /// Firmware declined the required indication registration.
     RegistrationRejected(FirmwareResult),
+    /// A successful PHY response reports zero radios.
     ZeroRadios,
+    /// A second observation contradicts the accepted result.
     ConflictingObservation,
+    /// Not all physical members have completed discovery.
     Incomplete,
-    Recovery(platform_lifecycle::Error),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,6 +103,7 @@ enum State {
 #[derive(Debug)]
 pub struct Group {
     id: u8,
+    physical: Inventory,
     count: usize,
     members: [Option<Member>; MAX_CHIPS],
     observations: [Option<Observation>; MAX_CHIPS],
@@ -84,14 +115,21 @@ impl Group {
     /// Bind the complete physical inventory to current service incarnations.
     ///
     /// # Errors
-    /// Requires unique physical devices, chip IDs and valid WSI ordering.
-    pub fn new(id: u8, members: &[Member], test_mode: bool) -> Result<Self, Error> {
-        if members.is_empty() || members.len() > MAX_CHIPS {
-            return Err(Error::Topology(qmi_host::Error::ChipCount));
+    /// Requires exact membership of the pre-existing platform inventory, unique
+    /// device indices and chip IDs, and valid WSI ordering.
+    pub fn new(
+        id: u8,
+        physical: &Inventory,
+        members: &[Member],
+        test_mode: bool,
+    ) -> Result<Self, Error> {
+        if members.len() != physical.boots().iter().flatten().count() {
+            return Err(Error::InventoryMismatch);
         }
         let count =
             u8::try_from(members.len()).map_err(|_| Error::Topology(qmi_host::Error::ChipCount))?;
         let mut inventory = [None; MAX_CHIPS];
+        let mut boots = [None; MAX_DEVICES];
         for (index, member) in members.iter().enumerate() {
             if member.chip_id == u8::MAX {
                 return Err(Error::Topology(qmi_host::Error::InvalidChip(
@@ -104,9 +142,6 @@ impl Group {
                 )));
             }
             for previous in &members[..index] {
-                if previous.origin.boot.device == member.origin.boot.device {
-                    return Err(Error::DuplicateDevice);
-                }
                 if previous.chip_id == member.chip_id {
                     return Err(Error::Topology(qmi_host::Error::DuplicateChip(
                         member.chip_id,
@@ -118,10 +153,21 @@ impl Group {
                     )));
                 }
             }
+            let slot = boots
+                .get_mut(usize::from(member.device_index))
+                .ok_or(Error::InvalidDeviceIndex)?;
+            if slot.is_some() {
+                return Err(Error::InvalidDeviceIndex);
+            }
+            *slot = Some(member.origin.boot);
             inventory[index] = Some(*member);
+        }
+        if &boots != physical.boots() {
+            return Err(Error::InventoryMismatch);
         }
         Ok(Self {
             id,
+            physical: *physical,
             count: members.len(),
             members: inventory,
             observations: [None; MAX_CHIPS],
@@ -130,6 +176,7 @@ impl Group {
         })
     }
 
+    /// Current capability barrier state.
     #[must_use = "gate host capability publication on the group state"]
     pub const fn status(&self) -> Status {
         match self.state {
@@ -262,19 +309,19 @@ impl Group {
             .transpose()
     }
 
-    /// Consume the capability barrier and capture every physical member for
-    /// recovery, not just the service that disappeared.
-    ///
-    /// # Errors
-    /// Rejects inconsistent inventory. The caller serializes the remaining
-    /// runtime admission gates with this transition.
-    pub fn begin_recovery(self) -> Result<Recovery, Error> {
-        let first = self.members[0].ok_or(Error::Incomplete)?.origin.boot;
-        let mut boots = [first; MAX_CHIPS];
-        for (boot, member) in boots.iter_mut().zip(&self.members[..self.count]) {
-            *boot = member.ok_or(Error::Incomplete)?.origin.boot;
-        }
-        Recovery::new(&boots[..self.count]).map_err(Error::Recovery)
+    /// One authoritative physical inventory shared by startup, peer ownership,
+    /// packet routing and recovery. WSI ordering does not renumber it.
+    #[must_use = "use the same boot inventory for all group owners"]
+    pub const fn inventory(&self) -> &Inventory {
+        &self.physical
+    }
+
+    /// Consume the capability barrier and recover every physical producer,
+    /// including devices whose QRTR service already disappeared.
+    /// The caller serializes the remaining runtime admission gates.
+    #[must_use = "complete all recovery barriers before restarting the group"]
+    pub const fn begin_recovery(self) -> Recovery {
+        Recovery::new(&self.physical)
     }
 
     /// Invalidate the complete group when one of its services is lost.
