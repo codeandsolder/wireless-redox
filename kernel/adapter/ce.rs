@@ -327,15 +327,15 @@ pub fn initialize_datapath(
 ) -> core::result::Result<dp_hw::Initialized, DatapathInitFailure> {
     let boot = init.boot();
     if mapping.boot != boot
-        || pointers.storage.boot != boot
-        || pointers.retired.load(Ordering::Acquire)
+        || pointers.table.storage.boot != boot
+        || pointers.table.retired.load(Ordering::Acquire)
         || rings.iter().any(|ring| ring.boot != boot)
     {
         return Err(DatapathInitFailure::Resource(EINVAL));
     }
     let memory = dp_hw::Memory {
         rings: rings.each_ref().map(Armed::region),
-        read_pointers: pointers.storage.region,
+        read_pointers: pointers.table.storage.region,
         msi,
     };
     let plan = dp_hw::Plan::new(init, cmem, memory).map_err(DatapathInitFailure::Setup)?;
@@ -343,6 +343,7 @@ pub fn initialize_datapath(
         return Err(DatapathInitFailure::Resource(EBUSY));
     }
     let pointer_words = pointers
+        .table
         .storage
         .region
         .slice(4, 4 * dp_hw::REO_COUNT as u32)
@@ -379,9 +380,9 @@ pub fn initialize_lmac(
 ) -> core::result::Result<dp_lmac::Initialized, LmacInitFailure> {
     let boot = hardware.init().boot();
     if mapping.boot != boot
-        || pointers.storage.boot != boot
-        || pointers.storage.region != hardware.read_pointers()
-        || pointers.retired.load(Ordering::Acquire)
+        || pointers.table.storage.boot != boot
+        || pointers.table.storage.region != hardware.read_pointers()
+        || pointers.table.retired.load(Ordering::Acquire)
         || !pointers.reo_claimed.load(Ordering::Acquire)
         || write_pointers.boot != boot
         || rings.iter().any(|ring| ring.boot != boot)
@@ -434,7 +435,7 @@ impl srng_hw::Io for DatapathInitializer<'_> {
             .iter()
             .any(|slot| slot.word_range(region).is_ok())
         {
-            self.pointers.storage.zero(region)
+            self.pointers.table.storage.zero(region)
         } else if let Some(wrp) = self.write_pointers
             && wrp.region.word_range(region).is_ok()
         {
@@ -463,13 +464,22 @@ impl DescriptorWords {
         boot: BootIdentity,
         parameters: &srng_hw::Parameters,
     ) -> Result<Self> {
-        let storage = input.as_ref().ok_or(EINVAL)?;
-        if storage.boot != boot {
-            return Err(EINVAL);
-        }
         let words = parameters.geometry.words();
         let bytes = words.checked_mul(4).ok_or(EOVERFLOW)?;
         let region = parameters.ring.slice(0, bytes).map_err(|_| EINVAL)?;
+        Self::new_region(input, boot, region, words)
+    }
+
+    fn new_region(
+        input: &mut Option<Armed>,
+        boot: BootIdentity,
+        region: DmaRegion,
+        words: u32,
+    ) -> Result<Self> {
+        let storage = input.as_ref().ok_or(EINVAL)?;
+        if storage.boot != boot || region.bytes() != words.checked_mul(4).ok_or(EOVERFLOW)? {
+            return Err(EINVAL);
+        }
         let range = storage.region.word_range(region).map_err(|_| EINVAL)?;
         let storage = input.take().ok_or(EINVAL)?;
         Ok(Self {
@@ -547,44 +557,27 @@ unsafe extern "C" {
     fn wireless_redox_mmio_mb();
 }
 
-/// The hardware-updated pointer table has no host writers after setup.
-/// Every ring holds a reference to it. Only a group fence authorizes
-/// freeing its allocation, and actual release waits for the last reader.
-pub struct ReadPointers {
+/// Shared coherent pointer storage, released only after the group fence
+/// and the last worker reference. No CPU slices over DMA memory are exposed.
+struct SharedPointerStorage {
     storage: Armed,
     retired: AtomicBool,
-    reo_claimed: AtomicBool,
-    lmac_claimed: AtomicBool,
 }
 
-// SAFETY: the sole shared access to storage after construction is checked
-// word address calculation and hardware READ_ONCE. REO pointer initialization
-// has one exclusive per-boot claim, before any REO consumers are installed;
-// those slots are disjoint from CE's pointer words. No slices are exposed.
-// Drop can run only after the last reference is gone.
-unsafe impl Sync for ReadPointers {}
+// SAFETY: shared access is restricted to checked coherent word pointers.
+// The ring owner controls writes, with exactly one CPU writer per WRP slot;
+// initialization writes only unclaimed slots. DMA accesses use kernel macros.
+unsafe impl Sync for SharedPointerStorage {}
 
-impl ReadPointers {
-    pub fn share(input: &mut Option<Armed>, boot: BootIdentity) -> Result<Arc<Self>> {
-        if input.as_ref().ok_or(EINVAL)?.boot != boot {
-            return Err(EINVAL);
+impl SharedPointerStorage {
+    fn new(storage: Armed) -> Self {
+        Self {
+            storage,
+            retired: AtomicBool::new(false),
         }
-        // Allocate first: an allocation failure must retain the armed table.
-        let arc = UniqueArc::new_uninit(GFP_KERNEL)?;
-        let storage = input.take().ok_or(EINVAL)?;
-        Ok(arc
-            .write(Self {
-                storage,
-                retired: AtomicBool::new(false),
-                reo_claimed: AtomicBool::new(false),
-                lmac_claimed: AtomicBool::new(false),
-            })
-            .into())
     }
 
-    /// Authorize deferred release only in the group's resource-release phase.
-    /// No new ring may bind the old table after retirement.
-    pub fn retire(&self, proof: &Quiesced) -> Result {
+    fn retire(&self, proof: &Quiesced) -> Result {
         if !proof.contains(self.storage.boot) {
             return Err(EINVAL);
         }
@@ -602,14 +595,48 @@ impl ReadPointers {
     }
 }
 
-impl Drop for ReadPointers {
+impl Drop for SharedPointerStorage {
     fn drop(&mut self) {
         if self.retired.load(Ordering::Acquire) {
-            // SAFETY: the matching group fence authorized release and this
-            // is the last Arc. The allocation has never been taken before;
-            // Armed's remaining destructor cannot free it a second time.
+            // SAFETY: matching group fence and final reference authorize release.
             unsafe { ManuallyDrop::drop(&mut self.storage.allocation) };
         }
+    }
+}
+
+/// Hardware-updated pointer table. CPU writes are restricted to initial
+/// setup of disjoint slots, before the corresponding workers are bound.
+pub struct ReadPointers {
+    table: SharedPointerStorage,
+    reo_claimed: AtomicBool,
+    lmac_claimed: AtomicBool,
+    lmac_bound: AtomicBool,
+}
+
+impl ReadPointers {
+    pub fn share(input: &mut Option<Armed>, boot: BootIdentity) -> Result<Arc<Self>> {
+        if input.as_ref().ok_or(EINVAL)?.boot != boot {
+            return Err(EINVAL);
+        }
+        let arc = UniqueArc::new_uninit(GFP_KERNEL)?;
+        let storage = input.take().ok_or(EINVAL)?;
+        Ok(arc
+            .write(Self {
+                table: SharedPointerStorage::new(storage),
+                reo_claimed: AtomicBool::new(false),
+                lmac_claimed: AtomicBool::new(false),
+                lmac_bound: AtomicBool::new(false),
+            })
+            .into())
+    }
+
+    /// Authorize deferred release only in the group's resource-release phase.
+    pub fn retire(&self, proof: &Quiesced) -> Result {
+        self.table.retire(proof)
+    }
+
+    fn word(&self, boot: BootIdentity, region: DmaRegion) -> Result<NonNull<u32>> {
+        self.table.word(boot, region)
     }
 }
 
@@ -735,13 +762,175 @@ fn parts<const DESTINATION: bool>(
         .as_ref()
         .ok_or(EINVAL)?
         .region
-        .overlaps(table.storage.region)
+        .overlaps(table.table.storage.region)
     {
         return Err(EINVAL);
     }
     let pointer = Pointer::new(boot, parameters, table, mapping)?;
     let memory = DescriptorWords::new(ring, boot, parameters)?;
     Ok((memory, pointer))
+}
+
+/// One firmware-managed coherent head/tail pointer pair, with both tables
+/// retained for the entire worker lifetime.
+pub struct LmacPointer<const DESTINATION: bool> {
+    remote: NonNull<u32>,
+    host: NonNull<u32>,
+    _read: Arc<ReadPointers>,
+    _write: Arc<SharedPointerStorage>,
+}
+
+// SAFETY: checked pointers refer to retained coherent allocations. Exactly
+// one worker claims each host slot; transfers do not create another writer.
+unsafe impl<const DESTINATION: bool> Send for LmacPointer<DESTINATION> {}
+
+unsafe extern "C" {
+    fn wireless_redox_dma_publish_head(address: *mut u32, words: u32);
+    fn wireless_redox_dma_publish_tail(address: *mut u32, words: u32);
+}
+
+impl<const DESTINATION: bool> wireless_ath12k::srng::RemoteIo for LmacPointer<DESTINATION> {
+    fn read_remote(&mut self) -> u32 {
+        // SAFETY: checked word in the retained hardware pointer table.
+        u32::from_le(unsafe { wireless_redox_dma_read_once(self.remote.as_ptr()) })
+    }
+
+    fn acquire_remote(&mut self) {
+        // SAFETY: architecture DMA read barrier.
+        unsafe { wireless_redox_dma_rmb() };
+    }
+}
+
+impl wireless_ath12k::srng::SourceIo for LmacPointer<false> {
+    fn publish_head(&mut self, words: u32) {
+        // SAFETY: exclusive host head slot. Helper performs dma_wmb and WRITE_ONCE.
+        unsafe { wireless_redox_dma_publish_head(self.host.as_ptr(), words.to_le()) };
+    }
+}
+
+impl wireless_ath12k::srng::DestinationIo for LmacPointer<true> {
+    fn publish_tail(&mut self, words: u32) {
+        // SAFETY: exclusive host tail slot. Helper performs dma_mb and WRITE_ONCE.
+        unsafe { wireless_redox_dma_publish_tail(self.host.as_ptr(), words.to_le()) };
+    }
+}
+
+pub type LmacSource = wireless_ath12k::ring_io::Source<DescriptorWords, LmacPointer<false>>;
+pub type LmacDestination =
+    wireless_ath12k::ring_io::Destination<DescriptorWords, LmacPointer<true>>;
+
+/// Sole inventory of LMAC workers for an initialized device. A worker
+/// binding consumes its original descriptor owner and may never be repeated
+/// in this epoch. WRP release is deferred until the last worker leaves.
+pub struct LmacBindings {
+    workers: dp_lmac::Workers,
+    read: Arc<ReadPointers>,
+    write: Arc<SharedPointerStorage>,
+}
+
+impl LmacBindings {
+    pub fn new(
+        initialized: &mut Option<dp_lmac::Initialized>,
+        read: &Arc<ReadPointers>,
+        write: &mut Option<Armed>,
+    ) -> Result<Self> {
+        let plan = initialized.as_ref().ok_or(EINVAL)?;
+        let wrp = write.as_ref().ok_or(EINVAL)?;
+        let boot = plan.init().boot();
+        if read.table.storage.boot != boot
+            || wrp.boot != boot
+            || read.table.storage.region != plan.read_pointers()
+            || wrp.region != plan.write_pointers()
+            || read.table.retired.load(Ordering::Acquire)
+            || !read.lmac_claimed.load(Ordering::Acquire)
+        {
+            return Err(EINVAL);
+        }
+        let arc = UniqueArc::new_uninit(GFP_KERNEL)?;
+        if read.lmac_bound.swap(true, Ordering::AcqRel) {
+            return Err(EBUSY);
+        }
+        let workers = dp_lmac::Workers::new(initialized.take().ok_or(EINVAL)?);
+        let write = arc
+            .write(SharedPointerStorage::new(write.take().ok_or(EINVAL)?))
+            .into();
+        Ok(Self {
+            workers,
+            read: read.clone(),
+            write,
+        })
+    }
+
+    pub const fn initialized(&self) -> &dp_lmac::Initialized {
+        self.workers.initialized()
+    }
+
+    pub fn retire(&self, proof: &Quiesced) -> Result {
+        self.write.retire(proof)
+    }
+
+    pub fn source(&mut self, kind: dp_lmac::Kind, ring: &mut Option<Armed>) -> Result<LmacSource> {
+        let (geometry, memory, pointer) = self.parts(kind, ring)?;
+        let mut input = Some((memory, pointer));
+        match LmacSource::new(geometry, &mut input) {
+            Ok(source) => Ok(source),
+            Err(_) => {
+                *ring = input.take().map(|(memory, _)| memory.into_storage());
+                Err(EINVAL)
+            }
+        }
+    }
+
+    pub fn destination(&mut self, ring: &mut Option<Armed>) -> Result<LmacDestination> {
+        let (geometry, memory, pointer) = self.parts(dp_lmac::Kind::MonitorDestination, ring)?;
+        let mut input = Some((memory, pointer));
+        match LmacDestination::new(geometry, &mut input) {
+            Ok(destination) => Ok(destination),
+            Err(_) => {
+                *ring = input.take().map(|(memory, _)| memory.into_storage());
+                Err(EINVAL)
+            }
+        }
+    }
+
+    fn parts<const DESTINATION: bool>(
+        &mut self,
+        kind: dp_lmac::Kind,
+        input: &mut Option<Armed>,
+    ) -> Result<(
+        wireless_ath12k::srng::Geometry,
+        DescriptorWords,
+        LmacPointer<DESTINATION>,
+    )> {
+        let allocation = input.as_ref().ok_or(EINVAL)?;
+        let boot = allocation.boot;
+        let region = allocation.region;
+        if kind.source() == DESTINATION {
+            return Err(EINVAL);
+        }
+        let ring = self
+            .workers
+            .candidate(boot, kind, region)
+            .map_err(|_| EINVAL)?;
+        let setup = ring.setup();
+        let geometry = wireless_ath12k::srng::Geometry::new(
+            u32::from(setup.geometry.entries().get()),
+            u32::from(setup.geometry.entry_bytes()),
+        )
+        .map_err(|_| EINVAL)?;
+        let pointer = LmacPointer {
+            remote: self.read.word(boot, ring.remote)?,
+            host: self.write.word(boot, ring.host)?,
+            _read: self.read.clone(),
+            _write: self.write.clone(),
+        };
+        let memory = DescriptorWords::new_region(input, boot, ring.memory, geometry.words())?;
+        if self.workers.claim(boot, kind, region).is_err() {
+            *input = Some(memory.into_storage());
+            return Err(EINVAL);
+        }
+        Ok((geometry, memory, pointer))
+    }
 }
 
 /// Kernel-owned, fixed-size CE packet owner slots. Unlike a borrowed
@@ -789,5 +978,7 @@ fn worker_resource_types() {
     fn require<T: Send + 'static>() {}
     require::<Tx>();
     require::<Rx>();
+    require::<LmacSource>();
+    require::<LmacDestination>();
     require::<super::streaming::DeviceRef>();
 }

@@ -24,6 +24,8 @@ pub enum Error {
     Hardware(srng_hw::Error),
     Wire(htt::Error),
     Interrupt,
+    WorkerClaim,
+    WrongBoot,
 }
 
 impl From<srng_hw::Error> for Error {
@@ -56,6 +58,14 @@ impl Kind {
         }
     }
 
+    const fn index(self) -> usize {
+        match self {
+            Self::Refill => 0,
+            Self::MonitorBuffer => 1,
+            Self::MonitorDestination => 2,
+        }
+    }
+
     const fn role(self) -> Role {
         match self {
             Self::Refill => Role::RxBuffer,
@@ -64,7 +74,8 @@ impl Kind {
         }
     }
 
-    const fn source(self) -> bool {
+    #[must_use = "bind the matching ring pointer direction"]
+    pub const fn source(self) -> bool {
         !matches!(self, Self::MonitorDestination)
     }
 
@@ -173,6 +184,8 @@ fn ring(
 #[derive(Debug)]
 pub struct Plan {
     init: wmi_init::Plan,
+    read_pointers: DmaRegion,
+    write_pointers: DmaRegion,
     rings: [Ring; RING_COUNT],
 }
 
@@ -203,6 +216,8 @@ impl Plan {
         let build = |kind, region, msi| ring(kind, init.profile(), region, rdp, wrp, msi);
         Ok(Self {
             init,
+            read_pointers: rdp,
+            write_pointers: wrp,
             rings: [
                 build(Kind::Refill, refill, None)?,
                 build(Kind::MonitorBuffer, monitor, None)?,
@@ -225,6 +240,8 @@ impl Plan {
         io.publish_dma()?;
         Ok(Initialized {
             init: self.init,
+            read_pointers: self.read_pointers,
+            write_pointers: self.write_pointers,
             rings: self.rings,
         })
     }
@@ -238,6 +255,8 @@ impl Plan {
 #[derive(Debug)]
 pub struct Initialized {
     init: wmi_init::Plan,
+    read_pointers: DmaRegion,
+    write_pointers: DmaRegion,
     rings: [Ring; RING_COUNT],
 }
 
@@ -247,9 +266,80 @@ impl Initialized {
         &self.init
     }
 
+    #[must_use = "retain the same coherent hardware pointer table"]
+    pub const fn read_pointers(&self) -> DmaRegion {
+        self.read_pointers
+    }
+
+    #[must_use = "retain the same coherent firmware doorbell table"]
+    pub const fn write_pointers(&self) -> DmaRegion {
+        self.write_pointers
+    }
+
     #[must_use = "bind ring workers to their prepared allocation extents"]
     pub const fn rings(&self) -> &[Ring; RING_COUNT] {
         &self.rings
+    }
+}
+
+/// One per-device inventory of worker bindings. A claim survives worker
+/// destruction: restarting a worker requires recovering its original owner,
+/// not reconstructing another cursor over live firmware memory.
+#[derive(Debug)]
+pub struct Workers {
+    initialized: Initialized,
+    claimed: [bool; RING_COUNT],
+}
+
+impl Workers {
+    pub const fn new(initialized: Initialized) -> Self {
+        Self {
+            initialized,
+            claimed: [false; RING_COUNT],
+        }
+    }
+
+    #[must_use = "use the original initialized inventory for HTT publication"]
+    pub const fn initialized(&self) -> &Initialized {
+        &self.initialized
+    }
+
+    /// Check that the supplied allocation belongs to an unclaimed worker.
+    ///
+    /// # Errors
+    /// Rejects stale boots, duplicate claims, wrong allocation bases and short
+    /// allocations without changing the inventory.
+    pub fn candidate(
+        &self,
+        boot: crate::transport::BootIdentity,
+        kind: Kind,
+        allocation: DmaRegion,
+    ) -> Result<Ring, Error> {
+        if self.initialized.init().boot() != boot {
+            return Err(Error::WrongBoot);
+        }
+        let index = kind.index();
+        let ring = self.initialized.rings[index];
+        if self.claimed[index] || allocation.address() != ring.memory.address() {
+            return Err(Error::WorkerClaim);
+        }
+        allocation.word_range(ring.memory)?;
+        Ok(ring)
+    }
+
+    /// Transfer a previously checked ring into its sole worker.
+    ///
+    /// # Errors
+    /// Same validation as candidate; failures leave all claims unchanged.
+    pub fn claim(
+        &mut self,
+        boot: crate::transport::BootIdentity,
+        kind: Kind,
+        allocation: DmaRegion,
+    ) -> Result<Ring, Error> {
+        let ring = self.candidate(boot, kind, allocation)?;
+        self.claimed[kind.index()] = true;
+        Ok(ring)
     }
 }
 
