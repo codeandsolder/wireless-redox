@@ -1008,6 +1008,7 @@ fn install_peer(
             pdev: 0,
             hardware_link: 5,
             logical_link: 0,
+            ieee_link: 0,
             vif: wireless_ath12k::transport::VifTarget {
                 radio: wireless_ath12k::transport::Radio {
                     boot: producer,
@@ -1019,7 +1020,11 @@ fn install_peer(
             address,
         },
     ))?;
-    let command = check(registry.prepare_create(link, wireless_ath12k::wmi_peer::Kind::Default))?;
+    let command = check(registry.prepare_create(
+        link,
+        wireless_ath12k::wmi_peer::Kind::Default,
+        &mut [0; 36],
+    ))?;
     check(registry.publication(command.ticket()))?.commit();
     check(registry.map_link(
         0,

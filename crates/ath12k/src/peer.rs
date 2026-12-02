@@ -16,39 +16,69 @@ use crate::{
     rx_route::Origin,
     rx_wire::{LinkMetadata, PeerMetadata},
     transport::{BootIdentity, VifTarget},
-    wmi_peer,
+    wmi_assoc, wmi_peer,
 };
 
+/// Firmware flag distinguishing multi-link peer identifiers from link-local identifiers.
 pub const MLD_BIT: u16 = 1 << 13;
+/// Number of group-wide multi-link peer identifiers supported by the lookup table.
 pub const MLD_COUNT: usize = 256;
+/// Number of possible physical device indices in a peer registry.
 pub const MAX_DEVICES: usize = 8;
 const HARDWARE_LINKS: usize = 16;
 
+/// Failure to validate peer identity, resources, state, or firmware ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Backing storage or physical device inventory has an incompatible layout.
     InvalidLayout,
+    /// Address is not valid for the requested peer identity.
     InvalidAddress,
+    /// Physical device index is absent or out of range.
     InvalidDevice,
+    /// Link index does not identify a valid link.
     InvalidLink,
+    /// Peer identifier is outside its allocated namespace.
     InvalidPeer,
+    /// The requested identity or mapping already exists.
     Duplicate,
+    /// No matching resource slot is available within the configured budget.
     Full,
+    /// Monotonic identity or operation sequence space is exhausted.
     Exhausted,
+    /// No live station matches the supplied identity.
     UnknownStation,
+    /// No live link matches the supplied identity.
     UnknownLink,
+    /// The operation is incompatible with the current lifecycle phase.
     WrongPhase,
+    /// The physical device or boot generation does not match.
     WrongBoot,
+    /// A firmware mapping contradicts the registered peer ownership.
     ConflictingMap,
+    /// Required firmware peer mapping is not installed.
     MissingMap,
+    /// An operation or dependent owner is still outstanding.
     Busy,
+    /// Firmware descriptor metadata disagrees with the resolved link.
     MetadataMismatch,
+    /// The completion does not match the outstanding operation.
     WrongOperation,
+    /// Firmware peer command or event encoding failed.
     Wire(wmi_peer::Error),
+    /// Firmware association command validation or encoding failed.
+    Association(wmi_assoc::Error),
 }
 
 impl From<wmi_peer::Error> for Error {
     fn from(error: wmi_peer::Error) -> Self {
         Self::Wire(error)
+    }
+}
+
+impl From<wmi_assoc::Error> for Error {
+    fn from(error: wmi_assoc::Error) -> Self {
+        Self::Association(error)
     }
 }
 
@@ -69,6 +99,7 @@ impl Generations {
     }
 }
 
+/// Stable station identity with a non-repeating generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StationId {
     slot: NonZeroU16,
@@ -76,12 +107,14 @@ pub struct StationId {
 }
 
 impl StationId {
+    /// Incarnation of the station slot.
     #[must_use = "retain the station incarnation in shared MAC state"]
     pub const fn generation(self) -> NonZeroU64 {
         self.generation
     }
 }
 
+/// Stable link identity with a non-repeating generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinkId {
     slot: NonZeroU16,
@@ -89,38 +122,61 @@ pub struct LinkId {
 }
 
 impl LinkId {
+    /// Incarnation of the link slot.
     #[must_use = "retain the link incarnation in per-link state"]
     pub const fn generation(self) -> NonZeroU64 {
         self.generation
     }
 }
 
+/// Station topology and ownership of the multi-link peer identifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
+    /// Independent single-link station.
     Single,
+    /// Multi-link station with an explicit host-assigned identifier.
     HostMld(u16),
+    /// Multi-link station whose identifier is assigned by firmware.
     FirmwareMld,
 }
 
+/// Committed lifecycle state of a firmware link peer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
+    /// Link identity is reserved but creation is not published.
     Reserved,
+    /// Creation is published and awaits its firmware mapping.
     Creating,
+    /// Firmware mapping exists, but data-path admission is not enabled.
     Mapped,
+    /// Link is admitted for data-path resolution.
     Live,
+    /// Deletion is prepared but not yet published.
     DeletePending,
+    /// Deletion is published and awaits the required terminal events.
     Deleting,
+    /// Firmware mapping has been removed.
     Unmapped,
+    /// The operation failed and requires recovery or explicit retirement.
     Faulted,
 }
 
+/// Identity and routing information required to register a link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinkSpec {
+    /// Physical device index in the group inventory.
     pub device: u8,
+    /// Physical radio identifier in firmware events.
     pub pdev: u8,
+    /// Hardware link identifier used for descriptor routing.
     pub hardware_link: u8,
+    /// Logical link index within the station.
     pub logical_link: u8,
+    /// IEEE multi-link element link ID, independent of firmware logical index.
+    pub ieee_link: u8,
+    /// Virtual interface incarnation owning the link.
     pub vif: VifTarget,
+    /// Link peer MAC address.
     pub address: [u8; 6],
 }
 
@@ -142,6 +198,7 @@ struct Link {
     map: Option<PeerMap>,
     phase: Phase,
     delete_ack: bool,
+    associated: bool,
     serial: u64,
     pending: Option<Pending>,
 }
@@ -157,7 +214,8 @@ impl Link {
     fn prepare(
         &mut self,
         operation: Operation,
-        command: wmi_peer::Command,
+        bytes: usize,
+        dependencies: AssociationDependencies,
     ) -> Result<Prepared, Error> {
         if self.pending.is_some() {
             return Err(Error::Busy);
@@ -171,6 +229,8 @@ impl Link {
         self.pending = Some(Pending {
             operation,
             published: false,
+            dependencies,
+            confirmed: false,
         });
         Ok(Prepared {
             ticket: Ticket {
@@ -178,7 +238,7 @@ impl Link {
                 operation,
                 serial,
             },
-            command,
+            bytes,
         })
     }
 
@@ -192,34 +252,55 @@ impl Link {
     }
 }
 
-/// One firmware create or delete, each performed at most once per link incarnation.
+/// Create/delete occur once per incarnation; association may update repeatedly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operation {
     Create,
+    Associate,
     Delete,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AssociationDependencies {
+    wait_mld: bool,
+    partners: u16,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Pending {
     operation: Operation,
     published: bool,
+    dependencies: AssociationDependencies,
+    confirmed: bool,
 }
 
 /// Peer lifetime command for the group registry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Command {
+pub enum Command<'a> {
     /// Create an already reserved link incarnation.
-    Create { link: LinkId, kind: wmi_peer::Kind },
+    Create {
+        /// Exact link identity reserved for creation.
+        link: LinkId,
+        /// Firmware peer classification.
+        kind: wmi_peer::Kind,
+    },
+    /// Configure an existing link and wait for address-qualified confirmation.
+    Associate {
+        /// Link whose firmware association is being configured.
+        link: LinkId,
+        /// Borrowed association parameters to encode for this link.
+        parameters: &'a wmi_assoc::Association<'a>,
+    },
     /// Delete a link whose packet admission is fenced.
     Delete(LinkId),
 }
 
-impl Command {
+impl Command<'_> {
     /// The exact link incarnation affected by this operation.
     #[must_use = "route the command through its owning VIF"]
     pub const fn link(self) -> LinkId {
         match self {
-            Self::Create { link, .. } | Self::Delete(link) => link,
+            Self::Create { link, .. } | Self::Associate { link, .. } | Self::Delete(link) => link,
         }
     }
 }
@@ -246,7 +327,7 @@ impl Ticket {
 #[derive(Debug)]
 pub struct Prepared {
     ticket: Ticket,
-    command: wmi_peer::Command,
+    bytes: usize,
 }
 
 impl Prepared {
@@ -255,10 +336,10 @@ impl Prepared {
     pub const fn ticket(&self) -> Ticket {
         self.ticket
     }
-    /// Complete WMI payload (HTC header excluded).
-    #[must_use = "map these exact bytes for publication"]
-    pub const fn bytes(&self) -> &[u8] {
-        self.command.bytes()
+    /// Exact serialized WMI payload length (HTC header excluded).
+    #[must_use = "map only the written bytes for publication"]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
     }
 }
 
@@ -297,19 +378,30 @@ pub enum WireEvent {
     Wmi(wmi_peer::Event),
 }
 
-/// Registry-resolved event; no association state is committed by a notice.
+/// Registry-resolved event, carrying exact host completion identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Receipt {
     /// Link-map accepted for this incarnation.
     Mapped(LinkId),
     /// HTT unmap and whether recovery is required.
     Unmapped(Unmap),
-    /// MLD-map accepted for this station.
-    MldMapped(StationId),
+    /// MLD-map accepted for this station, possibly completing association.
+    MldMapped(MldReceipt),
     /// WMI deletion response accepted for this incarnation.
     Deleted(LinkId),
-    /// Address-qualified association notice; the association owner must validate its operation.
-    AssociationNotice(LinkId),
+    /// WMI acknowledgement received; firmware MLD allocation is outstanding.
+    AssociationPending(Ticket),
+    /// All required association completion evidence has arrived.
+    Associated(Ticket),
+}
+
+/// MLD map result; the second event may complete an association transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MldReceipt {
+    /// MLD station incarnation.
+    pub station: StationId,
+    /// Association ticket, if WMI acknowledgement arrived first.
+    pub association: Option<Ticket>,
 }
 
 /// HTT unmap result. Unexpected loss of a live peer is a recovery fault.
@@ -321,20 +413,28 @@ pub struct Unmap {
     pub recovery_required: bool,
 }
 
+/// Storage for one station identity and its lifecycle state.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StationSlot(Option<Station>);
 
+/// Storage for one link identity and its firmware ownership.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LinkSlot(Option<Link>);
 
 /// The resolved identity is independent of the firmware number's lifetime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Resolved {
+    /// Resolved station identity.
     pub station: StationId,
+    /// Resolved link identity.
     pub link: LinkId,
+    /// Registered routing and interface information.
     pub spec: LinkSpec,
+    /// Physical device boot owning the resolved link.
     pub boot: BootIdentity,
+    /// Firmware mapping used to resolve the peer identifier.
     pub peer: PeerMap,
+    /// Group-wide multi-link identifier, if assigned.
     pub mld: Option<u16>,
 }
 
@@ -345,10 +445,369 @@ pub struct Registry<'a> {
     boots: [Option<BootIdentity>; MAX_DEVICES],
     stride: usize,
     offsets: [usize; MAX_DEVICES],
+    limits: [usize; MAX_DEVICES],
     stations: &'a mut [StationSlot],
     links: &'a mut [LinkSlot],
     by_link: &'a mut [Option<NonZeroU16>],
     by_mld: &'a mut [Option<NonZeroU16>],
+}
+
+/// Complete physical boot inventory, with stable descriptor device indices.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Inventory {
+    boots: [Option<BootIdentity>; MAX_DEVICES],
+}
+
+impl Inventory {
+    /// Validate the complete physical group before any controller starts.
+    /// # Errors
+    /// Empty inventory, duplicate physical devices or unsupported group size.
+    pub fn new(boots: &[Option<BootIdentity>; MAX_DEVICES]) -> Result<Self, Error> {
+        let count = boots.iter().flatten().count();
+        if count == 0
+            || count > crate::qmi_host::MAX_CHIPS
+            || boots.iter().enumerate().any(|(i, boot)| {
+                boot.is_some_and(|boot| {
+                    boots[..i]
+                        .iter()
+                        .flatten()
+                        .any(|other| other.device == boot.device)
+                })
+            })
+        {
+            return Err(Error::InvalidLayout);
+        }
+        Ok(Self { boots: *boots })
+    }
+
+    /// Verify that the exact physical boot belongs to the inventory.
+    #[must_use = "register only controllers belonging to this group epoch"]
+    pub fn contains(&self, boot: BootIdentity) -> bool {
+        self.boots.contains(&Some(boot))
+    }
+
+    fn accepts(&self, members: &[Option<Member>; MAX_DEVICES]) -> bool {
+        self.boots
+            .iter()
+            .zip(members)
+            .all(|(boot, member)| *boot == member.map(Member::boot))
+    }
+
+    fn successor(&self, next: &Self) -> bool {
+        self.boots
+            .iter()
+            .zip(next.boots.iter())
+            .all(|(old, new)| match (old, new) {
+                (None, None) => true,
+                (Some(old), Some(new)) => {
+                    old.device == new.device && old.generation < new.generation
+                }
+                _ => false,
+            })
+    }
+}
+
+/// Movable backing allocation, prepared outside protocol serialization.
+#[derive(Debug)]
+pub struct Storage<S, L, I> {
+    stations: S,
+    links: L,
+    indices: I,
+}
+
+impl<S, L, I> Storage<S, L, I> {
+    /// Package station, link and combined lookup buffers for installation.
+    #[must_use = "install the allocation only into the authoritative group"]
+    pub const fn new(stations: S, links: L, indices: I) -> Self {
+        Self {
+            stations,
+            links,
+            indices,
+        }
+    }
+}
+
+impl<S, L, I> Storage<S, L, I>
+where
+    S: AsMut<[StationSlot]> + AsRef<[StationSlot]>,
+    L: AsMut<[LinkSlot]> + AsRef<[LinkSlot]>,
+    I: AsMut<[Option<NonZeroU16>]> + AsRef<[Option<NonZeroU16>]>,
+{
+    fn fits(&self, capacity: Capacity) -> bool {
+        (capacity.peers..=usize::from(u16::MAX)).contains(&self.stations.as_ref().len())
+            && (capacity.peers..=usize::from(u16::MAX)).contains(&self.links.as_ref().len())
+            && self.indices.as_ref().len() == capacity.lookup_entries()
+    }
+
+    fn empty(&self) -> bool {
+        self.stations.as_ref().iter().all(|slot| slot.0.is_none())
+            && self.links.as_ref().iter().all(|slot| slot.0.is_none())
+            && self.indices.as_ref().iter().all(Option::is_none)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GroupPhase {
+    Waiting,
+    Active,
+    Retired,
+}
+
+/// Persistent, allocation-independent group peer authority.
+///
+/// Controllers can register against the physical inventory before WMI INIT.
+/// Peer storage is installed only after every member acknowledges its own
+/// resource plan. All ingress and packet workers borrow the same registry;
+/// the group retains incarnation numbering through fenced recovery, even
+/// when the backing allocation is replaced.
+#[derive(Debug)]
+pub struct Group<S, L, I> {
+    generations: Generations,
+    inventory: Inventory,
+    limits: [usize; MAX_DEVICES],
+    offsets: [usize; MAX_DEVICES],
+    storage: Option<Storage<S, L, I>>,
+    phase: GroupPhase,
+}
+
+/// Validated per-device peer capacity and boot identity. The count is the
+/// WMI INIT resource budget, not the size of the firmware peer-ID namespace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Member {
+    boot: BootIdentity,
+    peers: usize,
+}
+
+impl Member {
+    /// Derive the peer budget from acknowledged WMI INIT. The firmware's
+    /// total peer report may reduce, but cannot enlarge, the host allocation.
+    /// # Errors
+    /// Zero or inconsistent negotiated capacity.
+    pub fn from_ready(ready: &crate::transport::RadioReady) -> Result<Self, Error> {
+        let count = ready.plan().resources().peers().min(ready.total_peers());
+        let peers = usize::try_from(count).map_err(|_| Error::InvalidLayout)?;
+        if peers == 0 || peers > usize::from(crate::reo_lookup::PEERS) {
+            return Err(Error::InvalidLayout);
+        }
+        Ok(Self {
+            boot: ready.radio().boot,
+            peers,
+        })
+    }
+
+    /// Physical producer identity for the acknowledged resource plan.
+    #[must_use = "match the same device boot in the group inventory"]
+    pub const fn boot(self) -> BootIdentity {
+        self.boot
+    }
+}
+
+/// Required backing storage for a group of initialized radios.
+///
+/// Link peer IDs are sparse, so lookup storage is sized to the actual programmed QREF
+/// namespace, independently of the smaller number of allocatable peers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Capacity {
+    /// Maximum simultaneous station or firmware link-peer slots.
+    pub peers: usize,
+    /// Number of direct device-local peer-ID lookup entries.
+    pub indices: usize,
+}
+
+impl Capacity {
+    /// # Errors
+    /// Empty or aliased group, or unrepresentable capacity.
+    pub fn for_members(members: &[Option<Member>; MAX_DEVICES]) -> Result<Self, Error> {
+        let mut peers = 0usize;
+        let mut count = 0;
+        for (index, member) in members.iter().enumerate() {
+            if let Some(member) = member {
+                if members[..index]
+                    .iter()
+                    .flatten()
+                    .any(|other| other.boot.device == member.boot.device)
+                {
+                    return Err(Error::InvalidLayout);
+                }
+                peers += member.peers;
+                count += 1;
+            }
+        }
+        if count == 0
+            || count > crate::qmi_host::MAX_CHIPS
+            || peers == 0
+            || peers > usize::from(u16::MAX)
+        {
+            return Err(Error::InvalidLayout);
+        }
+        Ok(Self {
+            peers,
+            indices: count * usize::from(crate::reo_lookup::PEERS),
+        })
+    }
+    /// Total lookup entries, including the group-wide MLD namespace.
+    #[must_use = "allocate both device-local and MLD lookup slots"]
+    pub const fn lookup_entries(self) -> usize {
+        self.indices + MLD_COUNT
+    }
+}
+
+impl<S, L, I> Group<S, L, I> {
+    /// Bind the group before allocating any peer storage or starting WMI.
+    #[must_use = "retain this authority through the physical group's lifetime"]
+    pub const fn new(inventory: Inventory) -> Self {
+        Self {
+            generations: Generations(0),
+            inventory,
+            limits: [0; MAX_DEVICES],
+            offsets: [0; MAX_DEVICES],
+            storage: None,
+            phase: GroupPhase::Waiting,
+        }
+    }
+
+    /// Current controller registration identity, including before WMI INIT.
+    #[must_use = "reject controllers from a different or retired boot"]
+    pub fn contains(&self, boot: BootIdentity) -> bool {
+        self.phase != GroupPhase::Retired && self.inventory.contains(boot)
+    }
+
+    /// Begin a fresh boot only after all previous producers and owners retired.
+    /// # Errors
+    /// Active group, changed physical device indices or non-advancing epoch.
+    pub fn begin_restart(&mut self, next: &Inventory) -> Result<(), Error> {
+        if self.phase != GroupPhase::Retired {
+            return Err(Error::WrongPhase);
+        }
+        if !self.inventory.successor(next) {
+            return Err(Error::WrongBoot);
+        }
+        self.inventory = *next;
+        self.phase = GroupPhase::Waiting;
+        Ok(())
+    }
+}
+
+impl<S, L, I> Group<S, L, I>
+where
+    S: AsMut<[StationSlot]> + AsRef<[StationSlot]>,
+    L: AsMut<[LinkSlot]> + AsRef<[LinkSlot]>,
+    I: AsMut<[Option<NonZeroU16>]> + AsRef<[Option<NonZeroU16>]>,
+{
+    fn capacity(&self, members: &[Option<Member>; MAX_DEVICES]) -> Result<Capacity, Error> {
+        if self.phase != GroupPhase::Waiting {
+            return Err(Error::WrongPhase);
+        }
+        if !self.inventory.accepts(members) {
+            return Err(Error::WrongBoot);
+        }
+        Capacity::for_members(members)
+    }
+
+    /// Determine whether process-context allocation is required.
+    /// # Errors
+    /// Incomplete, stale or already installed acknowledged inventory.
+    pub fn allocation_required(
+        &self,
+        members: &[Option<Member>; MAX_DEVICES],
+    ) -> Result<Option<Capacity>, Error> {
+        let capacity = self.capacity(members)?;
+        Ok(self
+            .storage
+            .as_ref()
+            .is_none_or(|storage| !storage.fits(capacity))
+            .then_some(capacity))
+    }
+
+    /// Install the complete group's acknowledged WMI resource plan.
+    ///
+    /// If new storage is supplied, successful installation replaces it with
+    /// the old empty buffers (or none). The caller can free those outside the
+    /// lock. Without new storage, reuse the previous allocation if it fits.
+    /// Failure leaves the group and the caller's allocation unchanged.
+    /// # Errors
+    /// Incorrect epoch, missing member, invalid or occupied backing storage.
+    pub fn install(
+        &mut self,
+        members: &[Option<Member>; MAX_DEVICES],
+        replacement: &mut Option<Storage<S, L, I>>,
+    ) -> Result<(), Error> {
+        let capacity = self.capacity(members)?;
+        let candidate = replacement
+            .as_ref()
+            .or(self.storage.as_ref())
+            .ok_or(Error::InvalidLayout)?;
+        if !candidate.fits(capacity) || !candidate.empty() {
+            return Err(Error::InvalidLayout);
+        }
+        if replacement.is_some() {
+            core::mem::swap(&mut self.storage, replacement);
+        }
+        self.limits = members.map(|member| member.map_or(0, |member| member.peers));
+        let mut next = 0;
+        for (offset, boot) in self.offsets.iter_mut().zip(self.inventory.boots) {
+            if boot.is_some() {
+                *offset = next;
+                next += usize::from(crate::reo_lookup::PEERS);
+            }
+        }
+        self.phase = GroupPhase::Active;
+        Ok(())
+    }
+
+    /// Borrow the live authority without allocation or rescanning its storage.
+    /// The caller holds the group lock through publication or packet admission.
+    #[must_use = "use the same registry for every member of this group"]
+    pub fn registry(&mut self) -> Option<Registry<'_>> {
+        if self.phase != GroupPhase::Active {
+            return None;
+        }
+        let storage = self.storage.as_mut()?;
+        let split = storage.indices.as_ref().len() - MLD_COUNT;
+        let (by_link, by_mld) = storage.indices.as_mut().split_at_mut(split);
+        Some(Registry {
+            generations: &mut self.generations,
+            boots: self.inventory.boots,
+            stride: usize::from(crate::reo_lookup::PEERS),
+            offsets: self.offsets,
+            limits: self.limits,
+            stations: storage.stations.as_mut(),
+            links: storage.links.as_mut(),
+            by_link,
+            by_mld,
+        })
+    }
+
+    /// Retire the epoch after all protocol, packet and key owners drain.
+    ///
+    /// This also handles a startup failure before storage installation. The
+    /// physical fence must cover even idle group members. Keep allocations and
+    /// incarnation numbering for the next epoch.
+    /// # Errors
+    /// Incomplete producer proof or outstanding station/link ownership.
+    pub fn retire(&mut self, proof: &Quiesced) -> Result<(), Error> {
+        if self.phase == GroupPhase::Retired {
+            return Err(Error::WrongPhase);
+        }
+        if self
+            .inventory
+            .boots
+            .iter()
+            .flatten()
+            .any(|boot| !proof.contains(*boot))
+        {
+            return Err(Error::WrongBoot);
+        }
+        if self
+            .storage
+            .as_ref()
+            .is_some_and(|storage| !storage.empty())
+        {
+            return Err(Error::Busy);
+        }
+        self.phase = GroupPhase::Retired;
+        Ok(())
+    }
 }
 
 fn valid_address(address: [u8; 6]) -> bool {
@@ -416,6 +875,7 @@ impl<'a> Registry<'a> {
             boots,
             stride,
             offsets,
+            limits: boots.map(|boot| if boot.is_some() { stride } else { 0 }),
             stations,
             links,
             by_link,
@@ -512,6 +972,11 @@ impl<'a> Registry<'a> {
         } else {
             None
         };
+        if self.stations.iter().filter(|slot| slot.0.is_some()).count()
+            >= self.limits.iter().sum::<usize>()
+        {
+            return Err(Error::Full);
+        }
         let slot = slot_number(
             self.stations
                 .iter()
@@ -550,6 +1015,7 @@ impl<'a> Registry<'a> {
         }
         if usize::from(spec.hardware_link) >= HARDWARE_LINKS
             || usize::from(spec.logical_link) >= HARDWARE_LINKS
+            || usize::from(spec.ieee_link) >= HARDWARE_LINKS
         {
             return Err(Error::InvalidLink);
         }
@@ -557,16 +1023,31 @@ impl<'a> Registry<'a> {
         if parent.deleting {
             return Err(Error::WrongPhase);
         }
+        if self.partner_referenced(parent, spec.hardware_link) {
+            return Err(Error::Busy);
+        }
         if parent.links[usize::from(spec.hardware_link)].is_some()
             || matches!(parent.mode, Mode::Single) && parent.links.iter().any(Option::is_some)
             || self.links.iter().filter_map(|slot| slot.0).any(|link| {
-                (link.station == station && link.spec.logical_link == spec.logical_link)
+                (link.station == station
+                    && (link.spec.logical_link == spec.logical_link
+                        || link.spec.ieee_link == spec.ieee_link))
                     || (link.spec.device == spec.device
                         && (link.spec.vif.vdev == spec.vif.vdev || link.spec.pdev == spec.pdev)
                         && link.spec.address == spec.address)
             })
         {
             return Err(Error::Duplicate);
+        }
+        if self
+            .links
+            .iter()
+            .filter_map(|slot| slot.0.as_ref())
+            .filter(|link| link.spec.device == spec.device)
+            .count()
+            >= self.limits[usize::from(spec.device)]
+        {
+            return Err(Error::Full);
         }
         let slot = slot_number(
             self.links
@@ -585,6 +1066,7 @@ impl<'a> Registry<'a> {
             map: None,
             phase: Phase::Reserved,
             delete_ack: false,
+            associated: false,
             serial: 0,
             pending: None,
         });
@@ -598,27 +1080,184 @@ impl<'a> Registry<'a> {
     /// supplies MLO enablement. Only one prepared command can own this lane.
     /// # Errors
     /// Stale incarnation, wrong phase, deleting station, busy lane or wire error.
-    pub fn prepare_create(&mut self, id: LinkId, kind: wmi_peer::Kind) -> Result<Prepared, Error> {
+    pub fn prepare_create(
+        &mut self,
+        id: LinkId,
+        kind: wmi_peer::Kind,
+        dst: &mut [u8],
+    ) -> Result<Prepared, Error> {
         let link = self.link(id)?;
         let station = self.station(link.station)?;
         if link.phase != Phase::Reserved || station.deleting {
             return Err(Error::WrongPhase);
         }
+        if link.pending.is_some() {
+            return Err(Error::Busy);
+        }
         let command =
             wmi_peer::Command::create(link.target(), kind, !matches!(station.mode, Mode::Single))?;
-        self.link_mut(id)?.prepare(Operation::Create, command)
+        let bytes = command.bytes();
+        dst.get_mut(..bytes.len())
+            .ok_or(wmi_assoc::Error::Buffer)?
+            .copy_from_slice(bytes);
+        self.link_mut(id)?.prepare(
+            Operation::Create,
+            bytes.len(),
+            AssociationDependencies::default(),
+        )
     }
 
     /// Reserve and encode deletion after new packet admission has been fenced.
     /// # Errors
     /// Stale incarnation, wrong phase, busy lane or invalid wire target.
-    pub fn prepare_delete(&mut self, id: LinkId) -> Result<Prepared, Error> {
+    pub fn prepare_delete(&mut self, id: LinkId, dst: &mut [u8]) -> Result<Prepared, Error> {
         let link = self.link_mut(id)?;
         if link.phase != Phase::DeletePending {
             return Err(Error::WrongPhase);
         }
+        if link.pending.is_some() {
+            return Err(Error::Busy);
+        }
         let command = wmi_peer::Command::delete(link.target())?;
-        link.prepare(Operation::Delete, command)
+        let bytes = command.bytes();
+        dst.get_mut(..bytes.len())
+            .ok_or(wmi_assoc::Error::Buffer)?
+            .copy_from_slice(bytes);
+        link.prepare(
+            Operation::Delete,
+            bytes.len(),
+            AssociationDependencies::default(),
+        )
+    }
+
+    fn partner_referenced(&self, station: &Station, hardware_link: u8) -> bool {
+        let mask = 1u16 << hardware_link;
+        station.links.iter().flatten().any(|slot| {
+            self.links[index(*slot)].0.as_ref().is_some_and(|link| {
+                link.pending
+                    .is_some_and(|p| p.dependencies.partners & mask != 0)
+            })
+        })
+    }
+
+    const fn partner_available(link: &Link) -> bool {
+        !matches!(
+            link.phase,
+            Phase::DeletePending | Phase::Deleting | Phase::Unmapped | Phase::Faulted
+        )
+    }
+
+    fn association_dependencies(
+        &self,
+        link: &Link,
+        station: &Station,
+        parameters: &wmi_assoc::Association<'_>,
+    ) -> Result<AssociationDependencies, Error> {
+        match (station.mode, parameters.mlo) {
+            (Mode::Single, None) => Ok(AssociationDependencies::default()),
+            (Mode::Single, Some(_)) | (_, None) => Err(Error::MetadataMismatch),
+            (mode, Some(ml)) => {
+                let expected_id = match mode {
+                    Mode::HostMld(id) => Some(u32::from(id)),
+                    _ => None,
+                };
+                if ml.address != station.address
+                    || ml.peer_id != expected_id
+                    || ml.ieee_link != u32::from(link.spec.ieee_link)
+                    || ml
+                        .flags
+                        .logical
+                        .is_some_and(|logical| logical != u32::from(link.spec.logical_link))
+                {
+                    return Err(Error::MetadataMismatch);
+                }
+                let mut partners = 0u16;
+                for partner in ml.partners {
+                    let hw = usize::try_from(partner.hardware_link)
+                        .map_err(|_| Error::MetadataMismatch)?;
+                    let slot = station
+                        .links
+                        .get(hw)
+                        .copied()
+                        .flatten()
+                        .ok_or(Error::MetadataMismatch)?;
+                    let other = self.links[index(slot)]
+                        .0
+                        .as_ref()
+                        .ok_or(Error::MetadataMismatch)?;
+                    if other.id == link.id
+                        || other.spec.vif.vdev != partner.vdev
+                        || !Self::partner_available(other)
+                        || partner
+                            .flags
+                            .logical
+                            .is_some_and(|logical| logical != u32::from(other.spec.logical_link))
+                        || partners & (1u16 << hw) != 0
+                    {
+                        return Err(Error::MetadataMismatch);
+                    }
+                    partners |= 1u16 << hw;
+                }
+                let wait_mld = mode == Mode::FirmwareMld && station.mld.is_none();
+                if wait_mld && !ml.flags.association {
+                    return Err(Error::MissingMap);
+                }
+                if wait_mld
+                    && station.links.iter().flatten().any(|slot| {
+                        self.links[index(*slot)].0.as_ref().is_some_and(|other| {
+                            other.pending.is_some_and(|p| p.dependencies.wait_mld)
+                        })
+                    })
+                {
+                    return Err(Error::Busy);
+                }
+                Ok(AssociationDependencies { wait_mld, partners })
+            }
+        }
+    }
+
+    fn validate_association_dependencies(
+        &self,
+        link: &Link,
+        pending: Pending,
+    ) -> Result<(), Error> {
+        let station = self.station(link.station)?;
+        if station.deleting
+            || station.links.iter().enumerate().any(|(hw, slot)| {
+                pending.dependencies.partners & (1u16 << hw) != 0
+                    && slot
+                        .and_then(|slot| self.links[index(slot)].0.as_ref())
+                        .is_none_or(|other| !Self::partner_available(other))
+            })
+        {
+            return Err(Error::WrongPhase);
+        }
+        Ok(())
+    }
+
+    /// Prepare a peer association or rate update. The existing MAC packet
+    /// admission phase is independent of the firmware confirmation, so a
+    /// live peer does not have to lose RX admission during a rate update.
+    /// # Errors
+    /// Invalid topology/capabilities, stale link, busy lane or insufficient storage.
+    pub fn prepare_associate(
+        &mut self,
+        id: LinkId,
+        parameters: &wmi_assoc::Association<'_>,
+        dst: &mut [u8],
+    ) -> Result<Prepared, Error> {
+        let link = self.link(id)?;
+        let station = self.station(link.station)?;
+        if !matches!(link.phase, Phase::Mapped | Phase::Live) || station.deleting {
+            return Err(Error::WrongPhase);
+        }
+        if link.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        let dependencies = self.association_dependencies(link, station, parameters)?;
+        let bytes = parameters.write(link.target(), dst)?;
+        self.link_mut(id)?
+            .prepare(Operation::Associate, bytes, dependencies)
     }
 
     /// Cancel only an unpublished reservation, without reopening RX admission
@@ -644,10 +1283,13 @@ impl<'a> Registry<'a> {
     /// Prepare a lifecycle command with its unique serial.
     /// # Errors
     /// Rejects wrong phase, stale identity and busy reservations.
-    pub fn prepare(&mut self, command: Command) -> Result<Prepared, Error> {
+    pub fn prepare(&mut self, command: Command<'_>, dst: &mut [u8]) -> Result<Prepared, Error> {
         match command {
-            Command::Create { link, kind } => self.prepare_create(link, kind),
-            Command::Delete(link) => self.prepare_delete(link),
+            Command::Create { link, kind } => self.prepare_create(link, kind, dst),
+            Command::Associate { link, parameters } => {
+                self.prepare_associate(link, parameters, dst)
+            }
+            Command::Delete(link) => self.prepare_delete(link, dst),
         }
     }
 
@@ -668,6 +1310,10 @@ impl<'a> Registry<'a> {
                 }
                 Ok(Phase::Creating)
             }
+            (Phase::Mapped | Phase::Live, Operation::Associate) => {
+                self.validate_association_dependencies(link, link.pending(ticket)?)?;
+                Ok(link.phase)
+            }
             (Phase::DeletePending, Operation::Delete) => Ok(Phase::Deleting),
             _ => Err(Error::WrongPhase),
         }
@@ -681,12 +1327,12 @@ impl<'a> Registry<'a> {
             if publish {
                 link.phase = match ticket.operation {
                     Operation::Create => Phase::Creating,
+                    Operation::Associate => link.phase,
                     Operation::Delete => Phase::Deleting,
                 };
-                link.pending = Some(Pending {
-                    operation: ticket.operation,
-                    published: true,
-                });
+                if let Some(pending) = &mut link.pending {
+                    pending.published = true;
+                }
             } else {
                 link.pending = None;
             }
@@ -738,24 +1384,77 @@ impl<'a> Registry<'a> {
                 .delete_response(device, boot, address)
                 .map(Receipt::Deleted),
             WireEvent::Wmi(wmi_peer::Event::Associated(address)) => {
-                let link = self
-                    .links
-                    .iter()
-                    .filter_map(|slot| slot.0.as_ref())
-                    .find(|link| {
-                        link.spec.device == device
-                            && link.spec.vif.vdev == address.vdev
-                            && link.spec.address == address.peer
-                    })
-                    .ok_or(Error::UnknownLink)?;
-                if !matches!(link.phase, Phase::Mapped | Phase::Live)
-                    || self.station(link.station)?.deleting
-                {
-                    return Err(Error::WrongPhase);
-                }
-                Ok(Receipt::AssociationNotice(link.id))
+                self.association_response(device, address)
             }
         }
+    }
+
+    /// Whether this link has a completed association and no association
+    /// update in flight. Separate from MAC queues and key admission.
+    /// # Errors
+    /// Unknown or replaced link.
+    pub fn associated(&self, id: LinkId) -> Result<bool, Error> {
+        let link = self.link(id)?;
+        Ok(link.associated
+            && matches!(link.phase, Phase::Mapped | Phase::Live)
+            && link.pending.is_none())
+    }
+
+    fn finish_association(link: &mut Link, mld_ready: bool) -> Option<Ticket> {
+        let pending = link.pending?;
+        if !pending.published
+            || pending.operation != Operation::Associate
+            || !pending.confirmed
+            || (pending.dependencies.wait_mld && !mld_ready)
+        {
+            return None;
+        }
+        let serial = NonZeroU64::new(link.serial)?;
+        link.pending = None;
+        link.associated = true;
+        Some(Ticket {
+            link: link.id,
+            operation: Operation::Associate,
+            serial,
+        })
+    }
+
+    fn association_response(
+        &mut self,
+        device: u8,
+        address: wmi_peer::Address,
+    ) -> Result<Receipt, Error> {
+        let link = self
+            .links
+            .iter()
+            .filter_map(|slot| slot.0.as_ref())
+            .find(|link| {
+                link.spec.device == device
+                    && link.spec.vif.vdev == address.vdev
+                    && link.spec.address == address.peer
+            })
+            .ok_or(Error::UnknownLink)?;
+        let id = link.id;
+        let mld_ready = self.station(link.station)?.mld.is_some();
+        let link = self.link_mut(id)?;
+        if !matches!(link.phase, Phase::Mapped | Phase::Live) {
+            return Err(Error::WrongPhase);
+        }
+        let pending = link
+            .pending
+            .as_mut()
+            .filter(|pending| {
+                pending.operation == Operation::Associate && pending.published && !pending.confirmed
+            })
+            .ok_or(Error::WrongOperation)?;
+        pending.confirmed = true;
+        let ticket = Ticket {
+            link: id,
+            operation: Operation::Associate,
+            serial: NonZeroU64::new(link.serial).ok_or(Error::WrongOperation)?,
+        };
+        Ok(Self::finish_association(link, mld_ready)
+            .map_or(Receipt::AssociationPending(ticket), Receipt::Associated))
     }
 
     /// Handle an ordered HTT link-map event. Duplicate identical events
@@ -806,7 +1505,7 @@ impl<'a> Registry<'a> {
         device: u8,
         boot: BootIdentity,
         map: MloPeerMap,
-    ) -> Result<StationId, Error> {
+    ) -> Result<MldReceipt, Error> {
         self.check_boot(device, boot)?;
         let entry = self
             .by_mld
@@ -826,12 +1525,15 @@ impl<'a> Registry<'a> {
         }) {
             return Err(Error::InvalidDevice);
         }
-        if station.deleting {
+        if station.deleting && station.mld.is_some() {
             return Err(Error::WrongPhase);
         }
         if let Some(raw) = station.mld {
             return if raw == map.firmware_id && *entry == Some(station.id.slot) {
-                Ok(station.id)
+                Ok(MldReceipt {
+                    station: station.id,
+                    association: None,
+                })
             } else {
                 Err(Error::ConflictingMap)
             };
@@ -839,9 +1541,32 @@ impl<'a> Registry<'a> {
         if entry.is_some() {
             return Err(Error::ConflictingMap);
         }
+        let owner = station
+            .links
+            .iter()
+            .flatten()
+            .copied()
+            .find(|slot| {
+                self.links[index(*slot)].0.is_some_and(|link| {
+                    matches!(link.phase, Phase::Mapped | Phase::Live)
+                        && link.pending.is_some_and(|p| {
+                            p.operation == Operation::Associate
+                                && p.published
+                                && p.dependencies.wait_mld
+                        })
+                })
+            })
+            .ok_or(Error::WrongOperation)?;
+        let link = self.links[index(owner)]
+            .0
+            .as_mut()
+            .ok_or(Error::UnknownLink)?;
         station.mld = Some(map.firmware_id);
         *entry = Some(station.id.slot);
-        Ok(station.id)
+        Ok(MldReceipt {
+            station: station.id,
+            association: Self::finish_association(link, true),
+        })
     }
 
     /// Publish RX lookup only after queues and the MAC context are ready.
@@ -851,7 +1576,7 @@ impl<'a> Registry<'a> {
     pub fn activate(&mut self, id: LinkId) -> Result<(), Error> {
         let link = *self.link(id)?;
         let station = self.station(link.station)?;
-        if station.deleting || link.phase != Phase::Mapped {
+        if station.deleting || link.phase != Phase::Mapped || link.pending.is_some() {
             return Err(Error::WrongPhase);
         }
         if !matches!(station.mode, Mode::Single) && station.mld.is_none() {
@@ -989,6 +1714,11 @@ impl<'a> Registry<'a> {
         if !matches!(link.phase, Phase::Live | Phase::Mapped) {
             return Err(Error::WrongPhase);
         }
+        if link.pending.is_some()
+            || self.partner_referenced(self.station(link.station)?, link.spec.hardware_link)
+        {
+            return Err(Error::Busy);
+        }
         if let Some(link) = self.links[index(id.slot)].0.as_mut() {
             link.phase = Phase::DeletePending;
         }
@@ -1065,12 +1795,18 @@ impl<'a> Registry<'a> {
             return Err(Error::WrongPhase);
         }
         match (link.phase, ticket.operation) {
-            (Phase::Creating, Operation::Create) | (Phase::Deleting, Operation::Delete) => (),
+            (Phase::Creating, Operation::Create)
+            | (Phase::Deleting, Operation::Delete)
+            | (Phase::Mapped | Phase::Live, Operation::Associate) => (),
             (Phase::Unmapped, Operation::Delete) if !link.delete_ack => (),
             _ => return Err(Error::WrongPhase),
         }
         link.phase = Phase::Faulted;
-        link.pending = None;
+        // A published association may still refer to partners until the
+        // producer is fenced. Retain the dependency mask for reset retirement.
+        if ticket.operation != Operation::Associate {
+            link.pending = None;
+        }
         Ok(())
     }
 
@@ -1086,6 +1822,9 @@ impl<'a> Registry<'a> {
         {
             return Err(Error::WrongPhase);
         }
+        if self.partner_referenced(self.station(link.station)?, link.spec.hardware_link) {
+            return Err(Error::Busy);
+        }
         self.retire_link(link)
     }
 
@@ -1097,6 +1836,29 @@ impl<'a> Registry<'a> {
         let link = *self.link(id)?;
         if !proof.contains(link.spec.vif.radio.boot) {
             return Err(Error::WrongBoot);
+        }
+        let station = self.station(link.station)?;
+        let mask = 1u16 << link.spec.hardware_link;
+        let dependencies = station.links;
+        for slot in dependencies.iter().flatten() {
+            if self.links[index(*slot)].0.as_ref().is_some_and(|other| {
+                other
+                    .pending
+                    .is_some_and(|p| p.dependencies.partners & mask != 0)
+                    && !proof.contains(other.spec.vif.radio.boot)
+            }) {
+                return Err(Error::WrongBoot);
+            }
+        }
+        for slot in dependencies.iter().flatten() {
+            if let Some(other) = self.links[index(*slot)].0.as_mut()
+                && other
+                    .pending
+                    .is_some_and(|p| p.dependencies.partners & mask != 0)
+            {
+                other.phase = Phase::Faulted;
+                other.pending = None;
+            }
         }
         self.retire_link(link)
     }

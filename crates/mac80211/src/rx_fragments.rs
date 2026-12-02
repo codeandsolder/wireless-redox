@@ -16,12 +16,15 @@ use wireless_ieee80211::{
 mod michael;
 pub mod raw;
 
+/// Maximum number of fragments in the four-bit fragment-number domain.
 pub const FRAGMENTS: usize = 16;
 
+/// Validated 48-bit cipher packet number without wraparound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PacketNumber(u64);
 
 impl PacketNumber {
+    /// Construct a packet number only within the 48-bit wire domain.
     #[must_use = "reject packet numbers outside the 48-bit cipher domain"]
     pub const fn new(value: u64) -> Option<Self> {
         if value < 1u64 << 48 {
@@ -46,6 +49,7 @@ impl PacketNumber {
         ])))
     }
 
+    /// Packet number as an unsigned host integer.
     #[must_use = "retain authenticated packet-number metadata"]
     pub const fn get(self) -> u64 {
         self.0
@@ -57,10 +61,25 @@ impl PacketNumber {
 /// CCMP/GCMP; TKIP also requires a deferred whole-MSDU Michael MIC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Protection {
+    /// Frame was admitted without cryptographic protection.
     Open,
-    Authenticated { key: NonZeroU64 },
-    Consecutive { key: NonZeroU64, pn: PacketNumber },
-    DeferredMic { key: NonZeroU64 },
+    /// Fragment authenticated using the current key; no consecutive-PN requirement.
+    Authenticated {
+        /// Key incarnation proven by individual fragment authentication.
+        key: NonZeroU64,
+    },
+    /// Authenticated CCMP or GCMP fragment requiring consecutive packet numbers.
+    Consecutive {
+        /// Key incarnation shared by the entire sequence.
+        key: NonZeroU64,
+        /// Authenticated 48-bit packet number for this fragment.
+        pn: PacketNumber,
+    },
+    /// Individually admitted TKIP fragment awaiting the whole-MSDU MIC.
+    DeferredMic {
+        /// Key incarnation supplying the eventual Michael verification key.
+        key: NonZeroU64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,10 +90,14 @@ enum Security {
     DeferredMic(NonZeroU64),
 }
 
+/// Remaining integrity requirement after collecting the entire sequence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Integrity {
+    /// No cryptographic authentication was required by the accepted policy.
     Open,
+    /// Each constituent fragment was already individually authenticated.
     PerFragment,
+    /// A deferred Michael MIC must verify over the complete MSDU.
     WholeMsduMicRequired,
 }
 
@@ -104,7 +127,9 @@ impl Security {
 /// A separate link is required for fragmented traffic even in an MLD.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Domain {
+    /// Non-reusable station incarnation in the MAC security domain.
     pub peer: NonZeroU64,
+    /// Link identity within that station's fragment domain.
     pub link: u8,
 }
 
@@ -121,27 +146,48 @@ struct Signature {
     raw_layout: Option<raw::Layout>,
 }
 
+/// Fragment admission, reassembly or owner-storage failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Required MAC header or crypto metadata is truncated.
     Truncated,
+    /// Frame is not a legal member of a fragmented sequence.
     NotFragment,
+    /// Frame class cannot carry fragmented data or management payload.
     InvalidFrame,
+    /// Fragment receiver is multicast.
     Multicast,
+    /// An A-MSDU cannot be admitted as a fragment.
     Aggregate,
+    /// Frame protection flag conflicts with authenticated security metadata.
     ProtectionMismatch,
+    /// Packet number is outside the valid sequence range.
     InvalidPacketNumber,
+    /// Fragment belongs to a different peer, link or traffic domain.
     WrongDomain,
+    /// Fragment has a different MPDU sequence number.
     DifferentSequence,
+    /// Immutable MAC header shape or address roles disagree.
     HeaderMismatch,
+    /// Fragment uses a different key incarnation, protection class or raw cipher layout.
     KeyMismatch,
+    /// Packet numbers do not have the same consecutive-sequence base.
     ReplayMismatch,
+    /// This fragment number already has an owner.
     Duplicate,
+    /// The terminal fragment marker conflicts with previously retained fragments.
     ConflictingLast,
+    /// Combined normalized payload exceeds the configured bound.
     PayloadLimit,
+    /// Fragment set has expired and must be drained before reuse.
     Expired,
+    /// Fragment sequence is already complete.
     Complete,
+    /// Caller storage does not have the required fragment-slot geometry.
     InvalidStorage,
+    /// Caller storage or output already retains packet owners.
     OccupiedStorage,
+    /// Output cannot hold all retained fragment owners.
     OutputTooSmall,
 }
 
@@ -228,50 +274,68 @@ impl Fragment {
         })
     }
 
+    /// MPDU sequence shared by all fragments of this MSDU.
     #[must_use = "retain the original sequence for reassembly"]
     pub const fn sequence(self) -> Sequence {
         self.signature.sequence
     }
 
+    /// Four-bit fragment ordinal within the sequence.
     #[must_use = "retain the fragment number and ordering"]
     pub const fn number(self) -> u8 {
         self.number
     }
 
+    /// Validated original MAC header length in bytes.
     #[must_use = "retain the checked normalized header length"]
     pub const fn header_bytes(self) -> usize {
         self.header_bytes
     }
 
+    /// Normalized payload length excluding per-fragment crypto overhead.
     #[must_use = "retain the exact normalized payload length"]
     pub const fn payload_bytes(self) -> usize {
         self.payload_bytes
     }
 }
 
+/// Fragment metadata paired with its exclusive backing packet owner.
 #[derive(Debug)]
 pub struct Stored<T> {
+    /// Checked metadata retained at original admission.
     pub fragment: Fragment,
+    /// Packet owner consumed by this fragment slot.
     pub owner: T,
 }
 
+/// Failed fragment insertion returning the original owner untouched.
 #[derive(Debug)]
 pub struct Rejected<T> {
+    /// Reason the proposed fragment was not accepted.
     pub reason: Error,
+    /// Original fragment and packet owner returned for reclamation.
     pub fragment: Stored<T>,
 }
 
+/// State of the sequence after successful fragment admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Progress {
+    /// At least one fragment or the terminal marker is missing.
     Pending,
+    /// Every fragment through the terminal marker is present.
     Complete,
 }
 
+/// Metadata for an explicitly drained sequence and its returned owners.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Drained {
+    /// True only when the complete fragment sequence was retained.
     pub complete: bool,
+    /// Number of returned fragment owners.
     pub count: usize,
+    /// Total normalized payload bytes before final integrity processing.
     pub payload_bytes: usize,
+    /// Remaining integrity requirement for the drained sequence.
     pub integrity: Integrity,
 }
 
@@ -320,16 +384,19 @@ impl<'a, T> Set<'a, T> {
         self.slots.iter().flatten()
     }
 
+    /// Borrow the fragment-zero owner, when present.
     #[must_use = "access the original first fragment after admission"]
     pub fn first(&self) -> Option<&Stored<T>> {
         self.slots.first().and_then(Option::as_ref)
     }
 
+    /// Count of retained packet owners, including incomplete sequences.
     #[must_use = "reserve explicit output slots for all retained packet owners"]
     pub const fn count(&self) -> usize {
         self.bitmap.count_ones() as usize
     }
 
+    /// Expiration time in the caller's monotonic clock domain, or none when empty.
     #[must_use = "schedule expiration only for a live fragment sequence"]
     pub const fn deadline(&self) -> Option<u64> {
         if self.bitmap == 0 {
@@ -339,11 +406,13 @@ impl<'a, T> Set<'a, T> {
         }
     }
 
+    /// Whether a nonempty sequence has reached its expiration time.
     #[must_use = "do not splice a new packet into an expired fragment sequence"]
     pub const fn expired(&self, now: u64) -> bool {
         self.bitmap != 0 && now >= self.deadline
     }
 
+    /// Whether all fragments from zero through the terminal ordinal are present.
     #[must_use = "release payload only after every fragment is present"]
     pub const fn complete(&self) -> bool {
         if let Some(last) = self.last {

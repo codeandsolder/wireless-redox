@@ -84,12 +84,16 @@ pub fn profile_plan(
 }
 
 pub fn ready(endpoint: Endpoint, status: u32) -> Result<Vec<u8>, String> {
+    ready_with_peers(endpoint, status, 137)
+}
+
+pub fn ready_with_peers(endpoint: Endpoint, status: u32, peers: u32) -> Result<Vec<u8>, String> {
     let mut fields = [0; 13];
     fields[6] = 0x4433_2202;
     fields[7] = 0x6655;
     fields[8] = status;
     fields[9] = 4;
-    fields[11] = 137;
+    fields[11] = peers;
     let payload = event(MessageId::READY, &[record(Tag::READY, &fields)?]);
     let mut header = check(wireless_ath12k::htc::Header::tx(
         endpoint,

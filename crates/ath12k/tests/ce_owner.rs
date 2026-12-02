@@ -3426,6 +3426,7 @@ fn reserve_link(
             pdev: 0,
             hardware_link: 0,
             logical_link: 0,
+            ieee_link: 0,
             vif,
             address,
         },
@@ -3546,7 +3547,7 @@ fn exhaust_peer_credits(
     transport: &mut transport::Transport,
     endpoint: wireless_ath12k::htc::Endpoint,
     peers: &mut wireless_ath12k::peer::Registry<'_>,
-    request: wireless_ath12k::peer::Command,
+    request: wireless_ath12k::peer::Command<'_>,
 ) -> Result<(), String> {
     let mut credits = Vec::new();
     while transport.available(endpoint) != 0 {
@@ -3726,4 +3727,431 @@ fn unexpected_peer_unmap_or_exact_timeout_faults_the_producer() -> Result<(), St
         })?;
     }
     Ok(())
+}
+
+fn mapped_association_peer(
+    transport: &mut Transport,
+    peers: &mut wireless_ath12k::peer::Registry<'_>,
+    vif: wireless_ath12k::transport::VifTarget,
+) -> Result<wireless_ath12k::peer::LinkId, String> {
+    use wireless_ath12k::{peer::Command, wmi_peer::Kind};
+    let address = [2, 0, 0, 0, 0, 1];
+    let link = reserve_link(peers, vif, address)?;
+    let create = check(transport.prepare_peer(
+        peers,
+        Command::Create {
+            link,
+            kind: Kind::Default,
+        },
+    ))?;
+    check(transport.published(create.into_reservation(), Some(peers)))?;
+    check(transport.receive(PIPE.boot, 5, &peer_map(vif, 11, address)?, Some(peers)))?;
+    Ok(link)
+}
+
+#[test]
+fn peer_association_confirmation_is_owned_by_ce_publication() -> Result<(), String> {
+    use wireless_ath12k::{
+        peer::{self, Command, Phase, Receipt},
+        wmi::{Header, MessageId},
+        wmi_assoc::Association,
+    };
+    with_peer_registry(|peers| {
+        let (mut transport, endpoint) = vdev_runtime()?;
+        let vif = check(transport.allocate_vdev())?;
+        let create = check(transport.prepare_vdev(vdev_create(vif), Some(peers)))?;
+        check(transport.published(create.into_reservation(), Some(peers)))?;
+        let link = mapped_association_peer(&mut transport, peers, vif)?;
+        let parameters = Association {
+            nss: 2,
+            new_assoc: true,
+            legacy_rates: &[2, 4, 11, 22],
+            ..Association::default()
+        };
+        let request = Command::Associate {
+            link,
+            parameters: &parameters,
+        };
+        assert_eq!(
+            transport
+                .prepare(
+                    endpoint,
+                    &Header {
+                        id: MessageId::PEER_ASSOC,
+                        upper: 0
+                    }
+                    .to_wire()
+                )
+                .err(),
+            Some(transport::Error::ControlState)
+        );
+        let confirmation = vdev_response(
+            endpoint,
+            MessageId::PEER_ASSOCIATED,
+            434,
+            &[vif.vdev, 2, 0x0100],
+        )?;
+        let frame = check(transport.prepare_peer(peers, request))?;
+        let ticket = frame.ticket();
+        assert_eq!(
+            frame.bytes().get(8..12),
+            Some(MessageId::PEER_ASSOC.get().to_le_bytes().as_slice())
+        );
+        assert_eq!(
+            transport.receive(PIPE.boot, 2, &confirmation, Some(peers)),
+            Err(transport::Error::Peer(peer::Error::WrongOperation))
+        );
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let mut tx = check(Tx::new(&mut Some((
+            initialize(HTC_PIPE)?.tx.ok_or("source")?,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        let mut pending = [vdev_packet(frame, 1)?];
+        let credits = transport.reserved(endpoint);
+        assert!(credits > 0);
+        backend.0.borrow_mut().fail_at = Some(0);
+        assert_eq!(
+            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, Some(peers)),
+            Err(IoError::Io("write"))
+        );
+        assert_eq!(transport.reserved(endpoint), credits);
+        assert_eq!(
+            transport.receive(PIPE.boot, 2, &confirmation, Some(peers)),
+            Err(transport::Error::Peer(peer::Error::WrongOperation))
+        );
+        assert_eq!(peers.phase(link), Ok(Phase::Mapped));
+        backend.0.borrow_mut().fail_at = None;
+        assert_eq!(
+            check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, Some(peers)))?,
+            1
+        );
+        assert_eq!(transport.reserved(endpoint), 0);
+        assert_eq!(
+            check(transport.receive(PIPE.boot, 2, &confirmation, Some(peers)))?,
+            transport::Inbound::Peer {
+                receipt: Receipt::Associated(ticket),
+                poll_tx_pipe: Some(HTC_PIPE.pipe)
+            }
+        );
+        assert_eq!(peers.associated(link), Ok(true));
+        assert_eq!(
+            transport.peer_timeout(peers, ticket),
+            Err(transport::Error::Peer(peer::Error::WrongOperation))
+        );
+        check(peers.activate(link))?;
+        Ok(())
+    })
+}
+
+// Exercise the actual Ready parser and acknowledged INIT plan, rather than
+// manufacturing a Member with unqualified capacity.
+fn ready_peer_member(
+    boot: BootIdentity,
+    profile: wireless_ath12k::wmi_init::MemoryProfile,
+    peers: u32,
+) -> Result<wireless_ath12k::peer::Member, String> {
+    let (mut transport, endpoint) = htc_transport(boot, HTC_PIPE.pipe)?;
+    let plan = wmi_fixture::profile_plan(
+        boot,
+        endpoint,
+        wireless_ath12k::ce_hw::Chip::Qcn6432,
+        profile,
+    )?;
+    let hardware = wmi_fixture::hardware(plan)?;
+    let mut slots = [wireless_ath12k::rx_link::State::Vacant; 2];
+    let idle = wmi_fixture::idle(&hardware, &mut slots)?;
+    let lookup = wmi_fixture::lookup(&hardware)?;
+    let init = check(transport.prepare_init(&hardware, &idle, &lookup))?;
+    check(transport.published(init.into_reservation(), None))?;
+    check(transport.receive(
+        boot,
+        2,
+        &wmi_fixture::ready_with_peers(endpoint, 0, peers)?,
+        None,
+    ))?;
+    check(wireless_ath12k::peer::Member::from_ready(
+        &transport.radio_ready().ok_or("ready")?,
+    ))
+}
+
+mod group_registry {
+    use super::{PIPE, check, ready_peer_member};
+    use core::num::{NonZeroU16, NonZeroU64};
+    use wireless_ath12k::{
+        htt::PeerMap,
+        peer::{
+            self, Capacity, Group, Inventory, LinkId, LinkSlot, LinkSpec, MAX_DEVICES, MLD_COUNT,
+            Member, Mode, Registry, StationId, StationSlot, Storage,
+        },
+        platform_lifecycle::{Ops, Quiesced, Recovery, Shutdown},
+        rx_route::Origin,
+        transport::{BootIdentity, Radio, VifTarget},
+        wmi_init::MemoryProfile,
+        wmi_peer::Kind,
+    };
+    type Buffers = Storage<Vec<StationSlot>, Vec<LinkSlot>, Vec<Option<NonZeroU16>>>;
+    type Owner = Group<Vec<StationSlot>, Vec<LinkSlot>, Vec<Option<NonZeroU16>>>;
+    const B: BootIdentity = BootIdentity {
+        device: NonZeroU64::MIN.saturating_add(5),
+        ..PIPE.boot
+    };
+    const fn next(boot: BootIdentity) -> BootIdentity {
+        BootIdentity {
+            generation: boot.generation.saturating_add(1),
+            ..boot
+        }
+    }
+    fn inventory(a: BootIdentity, b: BootIdentity) -> Result<Inventory, String> {
+        let mut boots = [None; MAX_DEVICES];
+        boots[0] = Some(a);
+        boots[5] = Some(b);
+        check(Inventory::new(&boots))
+    }
+    fn members(
+        a: BootIdentity,
+        b: BootIdentity,
+        budgets: [u32; 2],
+    ) -> Result<[Option<Member>; MAX_DEVICES], String> {
+        let mut members = [None; MAX_DEVICES];
+        members[0] = Some(ready_peer_member(a, MemoryProfile::Low256, budgets[0])?);
+        members[5] = Some(ready_peer_member(b, MemoryProfile::Default, budgets[1])?);
+        Ok(members)
+    }
+    fn allocate(capacity: Capacity) -> Buffers {
+        Storage::new(
+            vec![StationSlot::default(); capacity.peers],
+            vec![LinkSlot::default(); capacity.peers],
+            vec![None; capacity.lookup_entries()],
+        )
+    }
+    struct Fences;
+    impl Ops for Fences {
+        type Error = String;
+        fn shutdown(&mut self, _: BootIdentity, _: Shutdown) -> Result<(), String> {
+            Ok(())
+        }
+        fn drain(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), String> {
+            Ok(())
+        }
+        fn release(&mut self, _: BootIdentity, _: &Quiesced) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    fn fenced(boots: &[BootIdentity]) -> Result<Recovery, String> {
+        let mut recovery = check(Recovery::new(boots))?;
+        while recovery.quiesced().is_none() {
+            check(recovery.advance(&mut Fences))?;
+        }
+        Ok(recovery)
+    }
+    const fn spec(boot: BootIdentity, device: u8, ordinal: u8) -> LinkSpec {
+        LinkSpec {
+            device,
+            pdev: 0,
+            hardware_link: device,
+            logical_link: 0,
+            ieee_link: 0,
+            vif: VifTarget {
+                radio: Radio {
+                    boot,
+                    firmware_pdev: 42,
+                },
+                vdev: 0,
+                incarnation: NonZeroU64::MIN,
+            },
+            address: [2, 0, 0, 0, device, ordinal],
+        }
+    }
+    fn register(table: &mut Registry<'_>, spec: LinkSpec) -> Result<(StationId, LinkId), String> {
+        let station = check(table.create_station(spec.address, Mode::Single))?;
+        let link = check(table.create_link(station, spec))?;
+        let command = check(table.prepare_create(link, Kind::Default, &mut [0; 36]))?;
+        check(table.publication(command.ticket()))?.commit();
+        Ok((station, link))
+    }
+    fn map(
+        table: &mut Registry<'_>,
+        spec: LinkSpec,
+        link: LinkId,
+        peer: u16,
+    ) -> Result<(), String> {
+        let event = PeerMap {
+            vdev: 0,
+            peer,
+            address: spec.address,
+            hardware: None,
+        };
+        assert_eq!(
+            table.map_link(spec.device, spec.vif.radio.boot, event),
+            Ok(link)
+        );
+        check(table.activate(link))?;
+        let origin = Origin {
+            device: spec.device,
+            boot: spec.vif.radio.boot,
+            link: Some(spec.hardware_link),
+            pdev: Some(spec.pdev),
+        };
+        assert_eq!(check(table.resolve(origin, peer))?.link, link);
+        Ok(())
+    }
+    fn retire(
+        group: &mut Owner,
+        proof: &Quiesced,
+        entries: &[(StationId, LinkId)],
+    ) -> Result<(), String> {
+        let mut table = group.registry().ok_or("registry")?;
+        for (station, link) in entries {
+            check(table.begin_station_delete(*station))?;
+            check(table.retire_link_after_reset(*link, proof))?;
+            check(table.retire_station_quiesced(*station))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn physical_inventory_and_ready_budget_are_validated() -> Result<(), String> {
+        let mut boots = [None; MAX_DEVICES];
+        assert_eq!(Inventory::new(&boots), Err(peer::Error::InvalidLayout));
+        boots[0] = Some(PIPE.boot);
+        boots[5] = Some(next(PIPE.boot));
+        assert_eq!(Inventory::new(&boots), Err(peer::Error::InvalidLayout));
+        let inventory = inventory(PIPE.boot, B)?;
+        let mut group = Owner::new(inventory);
+        assert!(group.contains(PIPE.boot));
+        assert!(!group.contains(next(PIPE.boot)));
+        assert!(group.registry().is_none());
+        let ready = members(PIPE.boot, B, [2, 1000])?;
+        let mut missing = ready;
+        missing[5] = None;
+        assert_eq!(
+            group.allocation_required(&missing),
+            Err(peer::Error::WrongBoot)
+        );
+        let capacity = check(group.allocation_required(&ready))?.ok_or("allocation")?;
+        assert_eq!(capacity.peers, 275);
+        assert_eq!(capacity.indices, 4096);
+        assert_eq!(capacity.lookup_entries(), 4096 + MLD_COUNT);
+        let mut invalid = Some(Storage::new(vec![], vec![], vec![]));
+        assert_eq!(
+            group.install(&ready, &mut invalid),
+            Err(peer::Error::InvalidLayout)
+        );
+        assert!(invalid.is_some());
+        assert!(group.registry().is_none());
+        let mut allocation = Some(allocate(capacity));
+        check(group.install(&ready, &mut allocation))?;
+        assert!(allocation.is_none());
+        assert_eq!(
+            group.install(&ready, &mut allocation),
+            Err(peer::Error::WrongPhase)
+        );
+        assert!(ready_peer_member(PIPE.boot, MemoryProfile::Default, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn all_radios_share_live_state_and_each_has_its_own_budget() -> Result<(), String> {
+        let mut group = Owner::new(inventory(PIPE.boot, B)?);
+        let ready = members(PIPE.boot, B, [2, 3])?;
+        let capacity = check(group.allocation_required(&ready))?.ok_or("allocation")?;
+        check(group.install(&ready, &mut Some(allocate(capacity))))?;
+        let a = spec(PIPE.boot, 0, 1);
+        let a2 = spec(PIPE.boot, 0, 2);
+        let b = spec(B, 5, 1);
+        let (s0, l0) = register(&mut group.registry().ok_or("registry")?, a)?;
+        let (s1, l1) = register(&mut group.registry().ok_or("registry")?, a2)?;
+        let (s2, l2) = register(&mut group.registry().ok_or("registry")?, b)?;
+        let mut table = group.registry().ok_or("registry")?;
+        let overflow = spec(PIPE.boot, 0, 3);
+        let station = check(table.create_station(overflow.address, Mode::Single))?;
+        assert_eq!(table.create_link(station, overflow), Err(peer::Error::Full));
+        check(table.begin_station_delete(station))?;
+        check(table.retire_station_quiesced(station))?;
+        let out_of_range = PeerMap {
+            vdev: 0,
+            peer: 2048,
+            address: a.address,
+            hardware: None,
+        };
+        assert_eq!(
+            table.map_link(0, PIPE.boot, out_of_range),
+            Err(peer::Error::InvalidPeer)
+        );
+        map(&mut table, a, l0, 2047)?;
+        map(&mut table, a2, l1, 42)?;
+        map(&mut table, b, l2, 2047)?;
+        let incomplete = fenced(&[PIPE.boot])?;
+        assert_eq!(
+            group.retire(incomplete.quiesced().ok_or("proof")?),
+            Err(peer::Error::WrongBoot)
+        );
+        let recovery = fenced(&[PIPE.boot, B])?;
+        let proof = recovery.quiesced().ok_or("proof")?;
+        assert_eq!(group.retire(proof), Err(peer::Error::Busy));
+        retire(&mut group, proof, &[(s0, l0), (s1, l1), (s2, l2)])?;
+        check(group.retire(proof))?;
+        assert!(group.registry().is_none());
+        assert!(!group.contains(PIPE.boot));
+        assert_eq!(
+            group.begin_restart(&inventory(PIPE.boot, B)?),
+            Err(peer::Error::WrongBoot)
+        );
+        let a_new = next(PIPE.boot);
+        let b_new = next(B);
+        check(group.begin_restart(&inventory(a_new, b_new)?))?;
+        assert!(group.contains(a_new));
+        assert!(group.registry().is_none());
+        let smaller = members(a_new, b_new, [1, 1])?;
+        assert_eq!(group.allocation_required(&smaller), Ok(None));
+        check(group.install(&smaller, &mut None))?;
+        let (new_station, new_link) =
+            register(&mut group.registry().ok_or("registry")?, spec(a_new, 0, 1))?;
+        assert!(new_station.generation() > s2.generation());
+        assert!(new_link.generation() > l2.generation());
+        assert_eq!(
+            group.registry().ok_or("registry")?.phase(l0),
+            Err(peer::Error::UnknownLink)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_initial_boot_and_larger_profile_replacement_keep_generation_authority()
+    -> Result<(), String> {
+        let mut group = Owner::new(inventory(PIPE.boot, B)?);
+        let failed = fenced(&[PIPE.boot, B])?;
+        check(group.retire(failed.quiesced().ok_or("proof")?))?;
+        let a = next(PIPE.boot);
+        let b = next(B);
+        check(group.begin_restart(&inventory(a, b)?))?;
+        let ready = members(a, b, [1, 1])?;
+        let capacity = check(group.allocation_required(&ready))?.ok_or("allocation")?;
+        check(group.install(&ready, &mut Some(allocate(capacity))))?;
+        let (station, link) = register(&mut group.registry().ok_or("registry")?, spec(a, 0, 1))?;
+        let fenced = fenced(&[a, b])?;
+        let proof = fenced.quiesced().ok_or("proof")?;
+        retire(&mut group, proof, &[(station, link)])?;
+        check(group.retire(proof))?;
+        let a = next(a);
+        let b = next(b);
+        check(group.begin_restart(&inventory(a, b)?))?;
+        let larger = members(a, b, [137, 273])?;
+        let capacity = check(group.allocation_required(&larger))?.ok_or("allocation")?;
+        assert_eq!(capacity.peers, 410);
+        assert_eq!(
+            group.install(&larger, &mut None),
+            Err(peer::Error::InvalidLayout)
+        );
+        let mut replacement = Some(allocate(capacity));
+        check(group.install(&larger, &mut replacement))?;
+        assert!(replacement.is_some());
+        let (new_station, new_link) =
+            register(&mut group.registry().ok_or("registry")?, spec(a, 0, 1))?;
+        assert!(new_station.generation() > station.generation());
+        assert!(new_link.generation() > link.generation());
+        Ok(())
+    }
 }

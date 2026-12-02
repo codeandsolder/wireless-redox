@@ -3,6 +3,7 @@
 //!
 //! The caller provides packet owners, storage, time and synchronization.
 #![no_std]
+#![deny(missing_docs)]
 
 pub mod bip;
 pub mod pmf;

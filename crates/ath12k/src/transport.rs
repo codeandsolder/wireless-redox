@@ -12,7 +12,7 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    vdev, wmi, wmi_init, wmi_peer, wmi_startup, wmi_vdev,
+    vdev, wmi, wmi_assoc, wmi_init, wmi_peer, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -21,63 +21,115 @@ use core::num::{NonZeroU16, NonZeroU64};
 /// while tokens from an older generation still exist.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct BootIdentity {
+    /// Non-repeating identity of the physical device.
     pub device: NonZeroU64,
+    /// Generation of the device boot.
     pub generation: NonZeroU64,
 }
 
+/// Physical radio within an acknowledged firmware boot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Radio {
+    /// Device and boot incarnation owning the radio.
     pub boot: BootIdentity,
+    /// Firmware physical device identifier.
     pub firmware_pdev: u32,
 }
 
+/// Firmware virtual device qualified by its radio and host incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VifTarget {
+    /// Physical radio owning the virtual interface.
     pub radio: Radio,
+    /// Firmware-local virtual device identifier.
     pub vdev: u32,
     /// Host VIF incarnation, even when the firmware vdev number is reused.
     pub incarnation: NonZeroU64,
 }
 
+/// Transport validation, resource admission, or firmware lifecycle failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    /// Initial HTC readiness information is invalid.
     InvalidReady,
+    /// Virtual device lifecycle validation failed.
     Vdev(vdev::Error),
+    /// Peer lifecycle validation failed.
     Peer(peer::Error),
+    /// The operation requires the shared group peer registry.
     PeerRegistryRequired,
+    /// Dependent peer ownership prevents the requested interface operation.
     DependentPeers,
+    /// Firmware WMI readiness decoding or validation failed.
     WmiReady(wmi_startup::Error),
+    /// WMI initialization has already established the radio.
     RadioAlreadyReady,
+    /// The firmware has not acknowledged WMI initialization.
     RadioNotReady,
+    /// HTT version negotiation has not completed.
     HttNotReady,
+    /// Required firmware ring commands have not been published.
     LmacNotReady,
+    /// Cookie table validation or initialization failed.
     CookieTables(crate::cookie_hw::Error),
+    /// Firmware ring setup has already started.
     LmacAlreadyStarted,
+    /// The initialized radio plan does not match the acknowledged plan.
     WrongRadioPlan,
+    /// The idle link descriptor inventory does not match the radio.
     WrongIdleList,
+    /// The REO lookup inventory does not match the radio.
     WrongReoLookup,
+    /// HTT version negotiation has already completed.
     HttAlreadyReady,
+    /// HTT version request or response validation failed.
     HttVersion(htt::Error),
+    /// An HTT firmware event could not be decoded.
     HttEvent(htt::Error),
+    /// HTT ring setup encoding or validation failed.
     HttSetup(htt::Error),
+    /// The firmware HTT version is incompatible with this transport.
     UnsupportedHttVersion(htt::Version),
+    /// The requested number of WMI services exceeds supported endpoints.
     InvalidWmiCount,
+    /// The initial distribution of HTC credits overflowed.
     CreditAllocationOverflow,
+    /// A service identifier or endpoint association is invalid.
     InvalidService,
+    /// The requested service already has an endpoint binding.
     ServiceAlreadyBound,
+    /// The firmware-assigned endpoint is already bound.
     EndpointAlreadyBound,
+    /// The endpoint has no installed service binding.
     UnboundEndpoint,
+    /// The payload exceeds the negotiated message size.
     MessageTooLong,
-    NoCredits { required: u32, available: u32 },
+    /// The endpoint has insufficient credits for this frame.
+    NoCredits {
+        /// Credits required by the complete encoded transmission.
+        required: u32,
+        /// Credits currently available to this endpoint.
+        available: u32,
+    },
+    /// A credit report or cancellation would overflow accounting.
     CreditOverflow,
+    /// The operation or receive packet belongs to another device boot.
     WrongBoot,
+    /// Reservation accounting or operation identity is inconsistent.
     InvalidReservation,
+    /// The control lane is not in the required phase.
     ControlState,
+    /// A mandatory service has not been connected.
     MissingService,
+    /// The monotonic control operation sequence is exhausted.
     SerialExhausted,
+    /// The firmware service-to-pipe route is invalid.
     Route(RouteError),
+    /// The packet arrived on an unexpected copy-engine pipe.
     WrongPipe,
+    /// The received or encoded frame length is inconsistent.
     FrameLength,
+    /// HTC frame or control message decoding failed.
     Wire(htc::Error),
 }
 
@@ -103,9 +155,13 @@ impl From<htc::Error> for Error {
 /// must have succeeded before this connection is installed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
+    /// Firmware service carried by the endpoint.
     pub service: Service,
+    /// Maximum negotiated message payload length in bytes.
     pub max_message: u16,
+    /// Physical copy-engine transmit pipe.
     pub tx_pipe: u8,
+    /// Physical copy-engine receive pipe.
     pub rx_pipe: u8,
 }
 
@@ -119,15 +175,22 @@ struct State {
 
 const WMI_SERVICES: [Service; 3] = [Service::WMI, Service::WMI_MAC1, Service::WMI_MAC2];
 
+/// Observable control-lane publication and response state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlPhase {
+    /// Mandatory service connections are still being established.
     Connecting,
+    /// A command is reserved but has not reached the firmware.
     Prepared,
+    /// A published command is awaiting its response.
     Awaiting,
+    /// Service traffic is admitted, subject to runtime initialization gates.
     Running,
+    /// Control traffic is permanently closed for this boot.
     Faulted,
 }
 
+/// Exact identity of one control operation in a device boot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ControlTicket {
     boot: BootIdentity,
@@ -175,25 +238,34 @@ pub struct CommandFrame<const N: usize, T = ControlTicket> {
     ticket: T,
 }
 
+/// Encoded HTC service connection or setup-complete command.
 pub type ControlFrame = CommandFrame<20>;
+/// Encoded WMI initialization command with HTC header.
 pub type InitFrame = CommandFrame<{ wmi_init::INIT_BYTES + 8 }>;
+/// Encoded HTT version negotiation request.
 pub type HttVersionFrame = CommandFrame<16>;
+/// Encoded firmware ring setup command.
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 
+/// Encoded virtual device lifecycle command.
 pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Ticket>;
-pub type PeerFrame = CommandFrame<44, peer::Ticket>;
+/// Encoded peer creation, association, or deletion command.
+pub type PeerFrame = CommandFrame<{ wmi_assoc::MAX_BYTES + 8 }, peer::Ticket>;
 
 impl<const N: usize, T: Copy> CommandFrame<N, T> {
+    /// Complete header and payload bytes to map for transmission.
     #[must_use = "map the complete encoded frame before transferring its reservation"]
     pub fn bytes(&self) -> &[u8] {
         &self.frame[..8 + usize::from(self.reservation.header.payload_len)]
     }
 
+    /// Operation identity associated with this prepared frame.
     #[must_use = "correlate a response timeout to this exact operation"]
     pub const fn ticket(&self) -> T {
         self.ticket
     }
 
+    /// Transfer the unique reservation to the publication owner.
     #[must_use = "publish the mapped frame or cancel this reservation"]
     pub const fn into_reservation(self) -> Reservation {
         self.reservation
@@ -234,11 +306,13 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    /// Header to encode before DMA mapping.
     #[must_use = "encode this header in the DMA-owned packet before publication"]
     pub const fn header(&self) -> Header {
         self.header
     }
 
+    /// Number of HTC credits reserved by this transmission.
     #[must_use = "the credit count describes the pending firmware resource use"]
     pub const fn credits(&self) -> u32 {
         self.credits
@@ -256,7 +330,9 @@ impl Reservation {
 /// wrong device/epoch cannot destroy another device's reservation.
 #[derive(Debug)]
 pub struct RetirementError {
+    /// Reason publication or cancellation was rejected.
     pub reason: Error,
+    /// Original reservation returned intact to its owner.
     pub reservation: Reservation,
 }
 
@@ -269,27 +345,45 @@ enum Retirement {
 /// A validated receive event borrowed from the synchronized CE buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Inbound<'a> {
+    /// Credit report consumed without a protocol payload.
     Credits,
+    /// Validated non-service HTC control notification.
     Control(htc::Control<'a>),
+    /// Successful service connection.
     Connected {
+        /// Firmware-assigned endpoint.
         endpoint: Endpoint,
+        /// Newly connected service.
         service: Service,
     },
+    /// Payload on a negotiated service endpoint.
     Service {
+        /// Endpoint on which the packet arrived.
         endpoint: Endpoint,
+        /// Service owning the payload.
         service: Service,
+        /// Payload borrowed from the synchronized receive buffer.
         payload: &'a [u8],
+        /// Transmit pipe to poll for completion progress.
         poll_tx_pipe: u8,
     },
+    /// Matched virtual device lifecycle event.
     Vdev {
+        /// Exact lifecycle completion and its operation identity.
         receipt: vdev::Receipt,
+        /// Transmit pipe to poll after handling the event.
         poll_tx_pipe: u8,
     },
+    /// Matched peer lifecycle notification.
     Peer {
+        /// Validated peer operation receipt.
         receipt: peer::Receipt,
+        /// Transmit pipe to poll, if the event used an HTC endpoint.
         poll_tx_pipe: Option<u8>,
     },
+    /// Raw HTT payload on the data receive path.
     RawHtt(&'a [u8]),
+    /// Frame consumed without further protocol dispatch.
     Discard,
 }
 
@@ -334,6 +428,7 @@ impl ReadyEvent {
         })
     }
 
+    /// Physical device and receive pipe that produced the ready event.
     #[must_use = "retain the original synchronized receive origin"]
     pub const fn origin(&self) -> crate::ce_owner::Identity {
         crate::ce_owner::Identity {
@@ -387,6 +482,7 @@ pub struct RadioReady {
 }
 
 impl RadioReady {
+    /// Physical radio acknowledged by firmware.
     #[must_use = "bind radio operations to the acknowledged boot and pdev"]
     pub const fn radio(&self) -> Radio {
         Radio {
@@ -395,21 +491,25 @@ impl RadioReady {
         }
     }
 
+    /// Resource plan acknowledged by the initialization response.
     #[must_use = "use the acknowledged resource plan"]
     pub const fn plan(&self) -> &wmi_init::Plan {
         &self.plan
     }
 
+    /// Radio MAC address supplied by firmware.
     #[must_use = "register the firmware-provided MAC address"]
     pub const fn mac(&self) -> [u8; 6] {
         self.mac
     }
 
+    /// Total peer capacity reported by the firmware.
     #[must_use = "retain the firmware peer capacity report"]
     pub const fn total_peers(&self) -> u32 {
         self.total_peers
     }
 
+    /// Number of DSCP mapping tables reported by firmware.
     #[must_use = "retain the firmware DSCP table capacity"]
     pub const fn dscp_tables(&self) -> u32 {
         self.dscp_tables
@@ -426,16 +526,19 @@ pub struct HttVersion {
 }
 
 impl HttVersion {
+    /// Boot in which the version response was accepted.
     #[must_use = "correlate datapath setup to the current firmware epoch"]
     pub const fn boot(self) -> BootIdentity {
         self.boot
     }
 
+    /// Accepted firmware HTT version.
     #[must_use = "inspect the accepted target version"]
     pub const fn version(self) -> htt::Version {
         self.version
     }
 
+    /// Metadata format selected for transmit descriptors.
     #[must_use = "encode TCL descriptors with the negotiated metadata format"]
     pub const fn metadata(self) -> htt::MetadataVersion {
         self.metadata
@@ -551,6 +654,7 @@ impl Transport {
         Ok(allocation)
     }
 
+    /// Current phase of the control publication lane.
     #[must_use = "observe the current control publication and response barrier"]
     pub const fn control_phase(&self) -> ControlPhase {
         match self.lane {
@@ -639,6 +743,7 @@ impl Transport {
         self.prepare_command(Operation::WmiInit(plan), plan.endpoint, &plan.init.encode())
     }
 
+    /// Acknowledged radio while the control lane is running.
     #[must_use = "runtime radio admission requires a successful Unified Ready"]
     pub const fn radio_ready(&self) -> Option<RadioReady> {
         match self.lane {
@@ -684,6 +789,7 @@ impl Transport {
             })
     }
 
+    /// Accepted HTT version while the control lane is running.
     #[must_use = "configure firmware rings only after HTT version negotiation"]
     pub const fn htt_version(&self) -> Option<HttVersion> {
         match self.lane {
@@ -746,6 +852,7 @@ impl Transport {
             .map(Some)
     }
 
+    /// Next firmware ring setup step, unless the transport faulted.
     #[must_use = "observe the next unpublished firmware ring command"]
     pub fn lmac_step(&self) -> Option<dp_lmac::Step> {
         if self.lane == Lane::Faulted {
@@ -754,6 +861,7 @@ impl Transport {
         self.lmac.as_ref().map(|program| program.step)
     }
 
+    /// Whether all required ring commands have been published.
     #[must_use = "require all firmware ring commands to be published before runtime service admission"]
     pub fn lmac_published(&self) -> bool {
         self.lane == Lane::Running && self.lmac_step() == Some(dp_lmac::Step::Complete)
@@ -875,17 +983,15 @@ impl Transport {
     pub fn prepare_peer(
         &mut self,
         peers: &mut peer::Registry<'_>,
-        command: peer::Command,
+        command: peer::Command<'_>,
     ) -> Result<PeerFrame, Error> {
         let target = peers.target(command.link())?.vif;
         self.check_peer_vif(target)?;
         let endpoint = self.runtime_radio()?.plan().endpoint();
-        let prepared = peers.prepare(command)?;
+        let mut frame = [0; wmi_assoc::MAX_BYTES + 8];
+        let prepared = peers.prepare(command, &mut frame[8..])?;
         let ticket = prepared.ticket();
-        let mut frame = [0; 44];
-        let bytes = prepared.bytes();
-        frame[8..8 + bytes.len()].copy_from_slice(bytes);
-        let mut reservation = match self.reserve(endpoint, bytes.len()) {
+        let mut reservation = match self.reserve(endpoint, prepared.bytes()) {
             Ok(reservation) => reservation,
             Err(error) => {
                 peers.cancel(ticket)?;
@@ -1062,16 +1168,19 @@ impl Transport {
         })
     }
 
+    /// Negotiated binding for the endpoint.
     #[must_use = "only a bound endpoint can transmit"]
     pub fn binding(&self, endpoint: Endpoint) -> Option<Binding> {
         self.state(endpoint).binding
     }
 
+    /// Credits available for new transmissions on the endpoint.
     #[must_use = "the available count controls whether another frame can be prepared"]
     pub fn available(&self, endpoint: Endpoint) -> u32 {
         self.state(endpoint).available
     }
 
+    /// Credits held by prepared but unpublished transmissions.
     #[must_use = "prepublication credits are still cancelable"]
     pub fn reserved(&self, endpoint: Endpoint) -> u32 {
         self.state(endpoint).reserved
@@ -1083,7 +1192,7 @@ impl Transport {
     ///
     /// # Errors
     /// Rejects unbound endpoints, oversized messages, insufficient credits,
-    /// and attempts to bypass typed VDEV ownership.
+    /// and attempts to bypass typed VDEV or peer ownership.
     pub fn prepare(&mut self, endpoint: Endpoint, payload: &[u8]) -> Result<Reservation, Error> {
         if self.lane != Lane::Running || endpoint == Endpoint::CONTROL {
             return Err(Error::ControlState);
