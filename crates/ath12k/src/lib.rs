@@ -30,6 +30,7 @@ pub mod key_program;
 pub mod mgmt_tx;
 pub mod mmio;
 pub mod peer;
+pub mod platform_irq;
 pub mod platform_lifecycle;
 pub mod qmi;
 pub mod qmi_boot;

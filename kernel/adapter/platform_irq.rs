@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Original direct IRQ or GIC domain allocation for the Wave 7 boot.
+
+use core::{mem::ManuallyDrop, num::NonZeroU32};
+use kernel::{bindings::device, prelude::*};
+use wireless_ath12k::{
+    ce_hw::{Chip, PIPE_COUNT},
+    dp_irq::Direct,
+    platform_irq::{HYBRID_COUNT, Routing, Vector},
+    platform_lifecycle::GroupDrained,
+    srng_hw::Msi,
+    transport::BootIdentity,
+};
+
+use super::streaming::DeviceRef;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawVector {
+    address: u64,
+    data: u32,
+    irq: u32,
+}
+
+unsafe extern "C" {
+    fn wireless_redox_direct_irq(device: *mut device, name: *const c_char) -> c_int;
+    fn wireless_redox_msi_allocate(
+        device: *mut device,
+        vectors: *mut RawVector,
+        count: u32,
+    ) -> c_int;
+    fn wireless_redox_msi_release(device: *mut device);
+}
+
+fn direct_irq(device: &DeviceRef, name: &kernel::str::CStr) -> Result<NonZeroU32> {
+    // SAFETY: retained original device, valid nul-terminated name.
+    let irq = unsafe { wireless_redox_direct_irq(device.raw(), name.as_char_ptr()) };
+    if irq < 0 {
+        return Err(Error::from_errno(irq));
+    }
+    NonZeroU32::new(u32::try_from(irq).map_err(|_| EINVAL)?).ok_or(EINVAL)
+}
+
+fn direct(device: &DeviceRef) -> Result<Routing> {
+    let mut ce = [None; PIPE_COUNT];
+    for (index, name) in [
+        (0, kernel::c_str!("ce0")),
+        (1, kernel::c_str!("ce1")),
+        (2, kernel::c_str!("ce2")),
+        (3, kernel::c_str!("ce3")),
+        (5, kernel::c_str!("ce5")),
+        (9, kernel::c_str!("ce9")),
+    ] {
+        ce[index] = Some(direct_irq(device, name)?);
+    }
+    let dp = Direct {
+        tx: [
+            direct_irq(device, kernel::c_str!("wbm2host-tx-completions-ring1"))?,
+            direct_irq(device, kernel::c_str!("wbm2host-tx-completions-ring2"))?,
+            direct_irq(device, kernel::c_str!("wbm2host-tx-completions-ring3"))?,
+            direct_irq(device, kernel::c_str!("wbm2host-tx-completions-ring4"))?,
+        ],
+        reo: [
+            direct_irq(device, kernel::c_str!("reo2host-destination-ring1"))?,
+            direct_irq(device, kernel::c_str!("reo2host-destination-ring2"))?,
+            direct_irq(device, kernel::c_str!("reo2host-destination-ring3"))?,
+            direct_irq(device, kernel::c_str!("reo2host-destination-ring4"))?,
+        ],
+        exception: direct_irq(device, kernel::c_str!("reo2ost-exception"))?,
+        rx_release: direct_irq(device, kernel::c_str!("wbm2host-rx-release"))?,
+        status: direct_irq(device, kernel::c_str!("reo2host-status"))?,
+        monitor: direct_irq(
+            device,
+            kernel::c_str!("rxdma2host-monitor-destination-mac1"),
+        )?,
+    };
+    Routing::direct(ce, dp).map_err(|_| EINVAL)
+}
+
+struct Domain(DeviceRef);
+
+impl Drop for Domain {
+    fn drop(&mut self) {
+        // SAFETY: exclusive original allocation; release only after its
+        // physical registrations are gone and its producers are fenced.
+        unsafe { wireless_redox_msi_release(self.0.raw()) };
+    }
+}
+
+fn hybrid(device: &DeviceRef) -> Result<(Domain, Routing)> {
+    let mut raw = [RawVector::default(); HYBRID_COUNT];
+    // SAFETY: platform device is exclusively bound; output covers count.
+    kernel::error::to_result(unsafe {
+        wireless_redox_msi_allocate(device.raw(), raw.as_mut_ptr(), HYBRID_COUNT as u32)
+    })?;
+    let domain = Domain(device.clone());
+    let mut vectors = [Vector {
+        irq: NonZeroU32::MIN,
+        message: Msi {
+            address: 0,
+            data: 0,
+        },
+    }; HYBRID_COUNT];
+    for (vector, raw) in vectors.iter_mut().zip(raw) {
+        *vector = Vector {
+            irq: NonZeroU32::new(raw.irq).ok_or(EINVAL)?,
+            message: Msi {
+                address: raw.address,
+                data: raw.data,
+            },
+        };
+    }
+    let routing = Routing::hybrid(&vectors).map_err(|_| EINVAL)?;
+    Ok((domain, routing))
+}
+
+/// Unpublished interrupt allocation. Automatic rollback remains possible
+/// until any hardware message is programmed or physical line registered.
+pub struct Prepared {
+    boot: BootIdentity,
+    device: DeviceRef,
+    routing: Routing,
+    domain: Option<Domain>,
+}
+
+impl Prepared {
+    /// # Safety
+    /// The caller exclusively controls this bound platform device and its
+    /// interrupt domain. Do not register handlers or publish MSI messages
+    /// until the prepared allocation is armed and retained.
+    pub unsafe fn allocate(device: DeviceRef, boot: BootIdentity, chip: Chip) -> Result<Self> {
+        let (domain, routing) = match chip {
+            Chip::Ipq5332 => (None, direct(&device)?),
+            Chip::Qcn6432 => {
+                let (domain, routing) = hybrid(&device)?;
+                (Some(domain), routing)
+            }
+        };
+        Ok(Self {
+            boot,
+            device,
+            routing,
+            domain,
+        })
+    }
+
+    /// Retain the domain even on incomplete ring initialization.
+    pub fn arm(self) -> Armed {
+        Armed {
+            boot: self.boot,
+            device: ManuallyDrop::new(self.device),
+            domain: ManuallyDrop::new(self.domain),
+            routing: self.routing,
+        }
+    }
+}
+
+/// Interrupt resources that may be visible to device hardware.
+pub struct Armed {
+    boot: BootIdentity,
+    device: ManuallyDrop<DeviceRef>,
+    domain: ManuallyDrop<Option<Domain>>,
+    routing: Routing,
+}
+
+impl Armed {
+    pub const fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+
+    pub const fn routing(&self) -> &Routing {
+        &self.routing
+    }
+
+    /// # Safety
+    /// All original CE and DP registrations have been destroyed; group
+    /// proof establishes device quiescence. A failed proof retains owner.
+    pub unsafe fn release(self, proof: &GroupDrained<'_>) -> core::result::Result<(), Self> {
+        if !proof.quiesced().contains(self.boot) {
+            return Err(self);
+        }
+        drop(ManuallyDrop::into_inner(self.domain));
+        drop(ManuallyDrop::into_inner(self.device));
+        Ok(())
+    }
+}

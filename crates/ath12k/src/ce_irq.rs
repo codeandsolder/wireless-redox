@@ -2,7 +2,7 @@
 //! CE interrupt and bottom-half ownership.
 //!
 //! The platform serializes this gate with interrupt delivery and work
-//! completion. An IRQ is masked exactly once before scheduling its work.
+//! completion. An IRQ is masked exactly once before scheduling all its pipes.
 //! Closing admission prevents a queued or running worker from re-enabling
 //! the interrupt during teardown. Joining work is still an external
 //! operation; neither a masked IRQ nor an empty software gate fences DMA.
@@ -31,8 +31,10 @@ pub enum Error {
     SerialExhausted,
     /// Registered interrupt inventory differs from the active CE profile.
     Inventory,
-    /// Multiple interrupt-driven pipes alias one physical IRQ.
+    /// Distinct allocated vectors alias a physical IRQ.
     AliasedLine,
+    /// Interrupt does not belong to this device inventory.
+    UnknownLine,
 }
 
 /// Actual registered IRQs are initially disabled.
@@ -46,27 +48,53 @@ pub trait Io {
     fn unmask(&mut self, line: NonZeroU32);
 }
 
+/// Number of GIC MSI vectors reserved for CE in the hybrid profile.
+pub const HYBRID_VECTORS: usize = 5;
+
 /// Exact Linux IRQ inventory, not CE pipe indices or MSI message data.
-/// Wave 7 uses a separate direct or GIC MSI interrupt for each active
-/// interrupt-driven CE pipe.
+/// Direct AHB lines are distinct; hybrid CE pipes share five vectors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Lines([Option<NonZeroU32>; PIPE_COUNT]);
+
+const fn enabled(index: usize) -> bool {
+    let profile = HOST[index];
+    profile.flags & DISABLE_INTERRUPT == 0
+        && (profile.source_entries != 0 || profile.destination_entries != 0)
+}
 
 impl Lines {
     /// # Errors
     /// Requires exactly the interrupt-driven pipes with distinct IRQ lines.
-    pub fn new(lines: [Option<NonZeroU32>; PIPE_COUNT]) -> Result<Self, Error> {
-        for (index, (profile, line)) in HOST.iter().zip(lines).enumerate() {
-            let enabled = profile.flags & DISABLE_INTERRUPT == 0
-                && (profile.source_entries != 0 || profile.destination_entries != 0);
-            if enabled != line.is_some() {
+    pub fn direct(lines: [Option<NonZeroU32>; PIPE_COUNT]) -> Result<Self, Error> {
+        for (index, line) in lines.iter().enumerate() {
+            if enabled(index) != line.is_some() {
                 return Err(Error::Inventory);
             }
-            if line.is_some() && lines[..index].contains(&line) {
+            if line.is_some() && lines[..index].contains(line) {
                 return Err(Error::AliasedLine);
             }
         }
         Ok(Self(lines))
+    }
+
+    /// Assign enabled pipes in CE index order, wrapping over the actual five
+    /// vectors as in the Wave 7 hybrid allocation (CE0 and CE9 share one).
+    /// # Errors
+    /// Distinct vector allocations may not alias the same Linux IRQ.
+    pub fn hybrid(vectors: [NonZeroU32; HYBRID_VECTORS]) -> Result<Self, Error> {
+        for (index, vector) in vectors.iter().enumerate() {
+            if vectors[..index].contains(vector) {
+                return Err(Error::AliasedLine);
+            }
+        }
+        let mut next = 0;
+        Ok(Self(core::array::from_fn(|index| {
+            enabled(index).then(|| {
+                let line = vectors[next % HYBRID_VECTORS];
+                next += 1;
+                line
+            })
+        })))
     }
 
     /// Registered physical interrupt for the specified CE pipe.
@@ -75,9 +103,22 @@ impl Lines {
         self.0.get(usize::from(pipe)).copied().flatten()
     }
 
-    /// Iterate every registered physical IRQ line.
+    /// Iterate each unique physical IRQ exactly once, in CE order.
     pub fn iter(&self) -> impl Iterator<Item = NonZeroU32> + '_ {
-        self.0.iter().flatten().copied()
+        self.0.iter().enumerate().filter_map(|(index, line)| {
+            if self.0[..index].contains(line) {
+                None
+            } else {
+                *line
+            }
+        })
+    }
+
+    /// Iterate all pipes attached to the supplied physical IRQ.
+    pub fn pipes(&self, irq: NonZeroU32) -> impl Iterator<Item = u8> + '_ {
+        (0u8..)
+            .zip(self.0)
+            .filter_map(move |(pipe, line)| (line == Some(irq)).then_some(pipe))
     }
 }
 
@@ -219,7 +260,12 @@ pub struct Gate {
     phase: Phase,
     pipes: [Pipe; PIPE_COUNT],
     serial: u64,
+    lines: Lines,
+    masked: [bool; PIPE_COUNT],
 }
+
+/// All pipe work owners claimed by one physical interrupt.
+pub type Batch = [Option<Queued>; PIPE_COUNT];
 
 impl Gate {
     /// Construct before enabling any CE interrupt, after registration with
@@ -236,6 +282,8 @@ impl Gate {
                 retrigger: false,
             }),
             serial: 0,
+            lines,
+            masked: [true; PIPE_COUNT],
         }
     }
 
@@ -259,7 +307,34 @@ impl Gate {
         }
     }
 
-    /// Open all service lanes and enable registered IRQs once.
+    fn reconcile(&mut self, irq: NonZeroU32, io: &mut impl Io) {
+        let Some(first) = self.lines.pipes(irq).next() else {
+            return;
+        };
+        let next = self.phase != Phase::Open
+            || self
+                .lines
+                .pipes(irq)
+                .any(|pipe| self.pipes[usize::from(pipe)].state != IrqState::Armed);
+        let masked = &mut self.masked[usize::from(first)];
+        if *masked != next {
+            if next {
+                io.mask_nosync(irq);
+            } else {
+                io.unmask(irq);
+            }
+            *masked = next;
+        }
+    }
+
+    fn reconcile_all(&mut self, io: &mut impl Io) {
+        let lines = self.lines;
+        for irq in lines.iter() {
+            self.reconcile(irq, io);
+        }
+    }
+
+    /// Open all service lanes and enable each physical IRQ once.
     ///
     /// # Errors
     /// Rejects any restart of an existing boot's gate.
@@ -271,29 +346,66 @@ impl Gate {
         for pipe in &mut self.pipes {
             if pipe.active {
                 pipe.state = IrqState::Armed;
-                if let Some(line) = pipe.line {
-                    io.unmask(line);
-                }
             }
         }
+        self.reconcile_all(io);
         Ok(())
     }
 
-    /// Claim one interrupt for deferred service. Duplicate interrupts are
-    /// coalesced without increasing the Linux IRQ disable depth.
-    ///
+    /// Claim every pipe on a physical interrupt line. A new snapshot is
+    /// required for idle siblings; a running sibling records a retrigger.
+    /// The caller schedules each returned ticket under the same gate lock.
     /// # Errors
-    /// Rejects stale boot, invalid pipe or exhausted work serials.
+    /// Rejects stale boot, unknown line or exhausted work serials.
     pub fn interrupt(
         &mut self,
-        identity: Identity,
+        boot: BootIdentity,
+        irq: NonZeroU32,
         io: &mut impl Io,
-    ) -> Result<Option<Queued>, Error> {
-        let index = self.index(identity)?;
-        if self.pipes[index].line.is_none() {
-            return Ok(None);
+    ) -> Result<Batch, Error> {
+        if self.boot != boot {
+            return Err(Error::WrongBoot);
         }
-        self.claim(index, identity, Schedule::Immediate, io)
+        let lines = self.lines;
+        let mut batch = [const { None }; PIPE_COUNT];
+        if lines.pipes(irq).next().is_none() {
+            return Err(Error::UnknownLine);
+        }
+        if self.phase != Phase::Open
+            || lines
+                .pipes(irq)
+                .any(|pipe| self.pipes[usize::from(pipe)].state == IrqState::Masked)
+        {
+            return Ok(batch);
+        }
+        let count = u64::try_from(
+            lines
+                .pipes(irq)
+                .filter(|&pipe| self.pipes[usize::from(pipe)].state == IrqState::Armed)
+                .count(),
+        )
+        .map_err(|_| Error::SerialExhausted)?;
+        if self.serial.checked_add(count).is_none() {
+            for pipe in lines.pipes(irq) {
+                if self.pipes[usize::from(pipe)].state == IrqState::Armed {
+                    self.pipes[usize::from(pipe)].state = IrqState::Masked;
+                }
+            }
+            self.reconcile(irq, io);
+            return Err(Error::SerialExhausted);
+        }
+        for pipe in lines.pipes(irq) {
+            let index = usize::from(pipe);
+            if matches!(self.pipes[index].state, IrqState::Running(_)) {
+                self.pipes[index].retrigger = true;
+            }
+            if self.pipes[index].state == IrqState::Armed {
+                batch[index] =
+                    Some(self.queue(index, Identity { boot, pipe }, Schedule::Immediate)?);
+            }
+        }
+        self.reconcile(irq, io);
+        Ok(batch)
     }
 
     /// Request deferred service for an interrupt-disabled TX pipe.
@@ -308,7 +420,6 @@ impl Gate {
         &mut self,
         identity: Identity,
         schedule: Schedule,
-        io: &mut impl Io,
     ) -> Result<Option<Queued>, Error> {
         let index = self.index(identity)?;
         let pipe = &mut self.pipes[index];
@@ -319,34 +430,30 @@ impl Gate {
             pipe.retrigger = true;
             return Ok(None);
         }
-        self.claim(index, identity, schedule, io)
+        if pipe.state != IrqState::Armed {
+            return Ok(None);
+        }
+        self.queue(index, identity, schedule).map(Some)
     }
 
-    fn claim(
+    fn queue(
         &mut self,
         index: usize,
         identity: Identity,
         schedule: Schedule,
-        io: &mut impl Io,
-    ) -> Result<Option<Queued>, Error> {
+    ) -> Result<Queued, Error> {
         let pipe = &mut self.pipes[index];
-        if self.phase != Phase::Open || pipe.state != IrqState::Armed {
-            return Ok(None);
-        }
-        if let Some(line) = pipe.line {
-            io.mask_nosync(line);
-        }
         let Some(serial) = self.serial.checked_add(1).and_then(NonZeroU64::new) else {
             pipe.state = IrqState::Masked;
             return Err(Error::SerialExhausted);
         };
         self.serial = serial.get();
         pipe.state = IrqState::Queued(serial);
-        Ok(Some(Queued {
+        Ok(Queued {
             identity,
             serial,
             schedule,
-        }))
+        })
     }
 
     /// Begin the queued work, or discard it without touching DMA if the
@@ -415,10 +522,8 @@ impl Gate {
             (IrqState::Masked, None)
         };
         pipe.state = state;
-        if state == IrqState::Armed
-            && let Some(line) = pipe.line
-        {
-            io.unmask(line);
+        if let Some(line) = pipe.line {
+            self.reconcile(line, io);
         }
         Ok(next)
     }
@@ -429,19 +534,16 @@ impl Gate {
     /// The returned exact IRQ inventory is used for external synchronization.
     pub fn close(&mut self, io: &mut impl Io) -> Closed {
         self.phase = Phase::Closed;
-        let lines = self.pipes.each_mut().map(|pipe| {
+        for pipe in &mut self.pipes {
             pipe.retrigger = false;
             if pipe.state == IrqState::Armed {
                 pipe.state = IrqState::Masked;
-                if let Some(line) = pipe.line {
-                    io.mask_nosync(line);
-                }
             }
-            pipe.line
-        });
+        }
+        self.reconcile_all(io);
         Closed {
             boot: self.boot,
-            lines: Lines(lines),
+            lines: self.lines,
         }
     }
 

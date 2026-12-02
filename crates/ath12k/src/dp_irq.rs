@@ -8,7 +8,7 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
-    ce_hw::Chip, ce_irq::Io, dp_hw::MsiRange, dp_service::GROUPS, transport::BootIdentity,
+    ce_hw::Chip, ce_irq::Io, dp_hw::MsiVectors, dp_service::GROUPS, transport::BootIdentity,
 };
 
 const COUNT: usize = GROUPS as usize;
@@ -96,7 +96,7 @@ impl Inventory {
     ///
     /// # Errors
     /// Rejects inconsistent vector count or aliases between distinct vectors.
-    pub fn hybrid(msi: MsiRange, vectors: &[NonZeroU32]) -> Result<Self, Error> {
+    pub fn hybrid(msi: &MsiVectors, vectors: &[NonZeroU32]) -> Result<Self, Error> {
         if u32::try_from(vectors.len()).ok() != Some(msi.vector_count().get()) {
             return Err(Error::Inventory);
         }

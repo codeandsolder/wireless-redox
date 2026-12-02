@@ -300,7 +300,7 @@ impl DatapathStorage {
         device: u8,
         mapping: &Mapping,
         read: &ReadPointers,
-        msi: Option<dp_hw::MsiRange>,
+        msi: Option<&dp_hw::MsiVectors>,
     ) -> core::result::Result<DatapathHardware, DatapathFailure> {
         if self.phase != DatapathPhase::Prepared {
             return Err(DatapathFailure::Resource(EBUSY));
@@ -798,7 +798,7 @@ pub fn initialize_datapath(
     mapping: &Mapping,
     pointers: &ReadPointers,
     rings: &[Option<Armed>; dp_hw::RING_COUNT],
-    msi: Option<dp_hw::MsiRange>,
+    msi: Option<&dp_hw::MsiVectors>,
 ) -> core::result::Result<dp_hw::Initialized, DatapathInitFailure> {
     let boot = init.boot();
     if mapping.boot != boot
@@ -810,7 +810,7 @@ pub fn initialize_datapath(
     let memory = dp_hw::Memory {
         rings: regions(rings, boot).map_err(DatapathInitFailure::Resource)?,
         read_pointers: pointers.table.storage.region,
-        msi,
+        msi: msi.copied(),
     };
     let plan = dp_hw::Plan::new(init, cmem, &memory).map_err(DatapathInitFailure::Setup)?;
     if pointers.umac_claimed.swap(true, Ordering::AcqRel) {
