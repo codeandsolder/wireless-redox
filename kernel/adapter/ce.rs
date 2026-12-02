@@ -1007,9 +1007,9 @@ impl IdleBanks {
 
     /// Retain the same link, packet and entrance ring on either coherent
     /// write failure. The native transaction alone publishes the head.
-    pub fn reinject<T, Q, K>(
+    pub fn reinject<T, Q, K, S: wireless_ath12k::cookie_pool::Storage<rx_owner::Buffer<T>>>(
         &mut self,
-        packets: &mut rx_owner::Pool<'_, T>,
+        packets: &mut rx_owner::Pool<T, S>,
         queue: &wireless_ath12k::reo::Queue<Q>,
         live: &wireless_ath12k::rx_fragment::Live<'_, '_, K>,
         ring: &mut wireless_ath12k::srng::Source<Source>,

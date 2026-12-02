@@ -10,7 +10,7 @@
 use core::ops::Range;
 
 use crate::{
-    cookie_pool::{Error, Identity, Layout, Pool},
+    cookie_pool::{Error, Identity, Layout, Pool, Storage},
     srng, tcl,
     wbm::Terminal,
 };
@@ -22,7 +22,7 @@ pub struct Retirement<T> {
     pub owner: T,
 }
 
-impl<T> Pool<'_, T> {
+impl<T, S: Storage<T>> Pool<T, S> {
     /// Transfer a terminal owner exactly once, with its original pdev,
     /// packet, DMA and accounting metadata intact. Eligibility is checked
     /// while serialized with teardown; a disappearing pdev leaves its
@@ -84,7 +84,7 @@ pub struct Run {
     pub records: Range<usize>,
 }
 
-impl<T> Pool<'_, T> {
+impl<T, S: Storage<T>> Pool<T, S> {
     /// Claim one run while the caller holds this pool's lock. The
     /// output is preallocated; retire DMA and call TX status callbacks
     /// only after releasing the pool lock.
@@ -164,7 +164,7 @@ pub enum SubmitError<E> {
     Write(E),
 }
 
-impl<T> Pool<'_, T> {
+impl<T, S: Storage<T>> Pool<T, S> {
     fn arm<E>(
         &mut self,
         entry: &mut Submission<T>,

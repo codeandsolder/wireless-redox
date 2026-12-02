@@ -282,3 +282,93 @@ impl CpuPacket {
         unsafe { core::slice::from_raw_parts(self.packet.data.as_ptr(), usize::from(self.bytes)) }
     }
 }
+
+/// Rare reassembly path: one independently mapped skb and its replay ticket.
+/// Unlike RXDMA pages, the reconstructed frame uses bidirectional DMA.
+pub struct Reassembled {
+    mapping: Option<Mapping>,
+    packet: Packet,
+    extent: NonZeroU16,
+    replay: wireless_ath12k::rx_fragment::ReplaySlot,
+}
+
+impl Reassembled {
+    pub fn new(extent: NonZeroU16) -> Result<Self> {
+        let mut packet = Packet::allocate(extent)?;
+        packet.initialize(extent)?;
+        Ok(Self {
+            mapping: None,
+            packet,
+            extent,
+            replay: Default::default(),
+        })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        if self.mapping.is_some() {
+            return &[];
+        }
+        // SAFETY: uniquely owned initialized skb extent, not mapped.
+        unsafe {
+            core::slice::from_raw_parts(self.packet.data.as_ptr(), usize::from(self.extent.get()))
+        }
+    }
+
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        if self.mapping.is_some() {
+            return &mut [];
+        }
+        // SAFETY: exclusive access to initialized unmapped skb extent.
+        unsafe {
+            core::slice::from_raw_parts_mut(
+                self.packet.data.as_ptr(),
+                usize::from(self.extent.get()),
+            )
+        }
+    }
+
+    pub fn map(
+        &mut self,
+        device: DeviceRef,
+        frame: u16,
+    ) -> Result<wireless_ath12k::rx_reinject::Window> {
+        use wireless_ath12k::{rx_compact::DESCRIPTOR_BYTES_U16, rx_reinject::Window};
+        if self.mapping.is_some() {
+            return Err(EBUSY);
+        }
+        let bytes = DESCRIPTOR_BYTES_U16
+            .checked_add(frame)
+            .and_then(NonZeroU16::new)
+            .ok_or(EOVERFLOW)?;
+        if bytes > self.extent {
+            return Err(EINVAL);
+        }
+        let mapping = Mapping::new(
+            device,
+            &mut self.packet,
+            bytes,
+            DataDirection::Bidirectional,
+        )?;
+        let window =
+            Window::new(mapping.address, u32::from(bytes.get()), frame).map_err(|_| EINVAL)?;
+        self.extent = bytes;
+        self.mapping = Some(mapping);
+        Ok(window)
+    }
+
+    pub(super) fn sync(&mut self, window: wireless_ath12k::rx_reinject::Window) -> Result {
+        let mapping = self.mapping.as_ref().ok_or(EINVAL)?;
+        if mapping.address != window.address()
+            || u32::from(mapping.bytes.get()) != window.mapped_bytes()
+        {
+            return Err(EINVAL);
+        }
+        // Unmap before any CPU byte access.
+        drop(self.mapping.take());
+        Ok(())
+    }
+
+    pub fn replay(&mut self) -> &mut wireless_ath12k::rx_fragment::ReplaySlot {
+        &mut self.replay
+    }
+}

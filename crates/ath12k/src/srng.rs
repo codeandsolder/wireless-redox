@@ -168,7 +168,7 @@ impl<B: SourceIo> Source<B> {
     }
 
     /// Extract the backend after the enclosing owner has fenced retirement.
-    pub(crate) fn into_io(self) -> B {
+    pub fn into_io(self) -> B {
         self.io
     }
 
