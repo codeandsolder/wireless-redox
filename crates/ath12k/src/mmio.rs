@@ -104,6 +104,43 @@ pub const fn hybrid_register(register: Register) -> Result<Route, Error> {
     })
 }
 
+/// Verified fixed BAR windows for CE and UMAC register access.
+///
+/// This witness is valid only while the caller owns the same configured
+/// mapping and boot epoch. Dynamic selector updates must preserve its fixed
+/// fields; reset invalidates the witness.
+#[derive(Debug)]
+pub struct FixedWindows {
+    _verified: (),
+}
+
+impl FixedWindows {
+    /// # Errors
+    /// Rejects a short BAR or incorrect selector readback.
+    pub const fn verify(bar_bytes: u32, selector: u32) -> Result<Self, Error> {
+        if bar_bytes < BAR_BYTES {
+            return Err(Error::Extent);
+        }
+        if selector & !PAGE_MASK != STATIC_SELECTOR {
+            return Err(Error::NotConfigured);
+        }
+        Ok(Self { _verified: () })
+    }
+
+    /// # Errors
+    /// Rejects addresses outside the two fixed windows.
+    pub const fn resolve(&self, register: Register) -> Result<u32, Error> {
+        let route = match hybrid_register(register) {
+            Ok(route) => route,
+            Err(error) => return Err(error),
+        };
+        if route.dynamic_page().is_some() {
+            return Err(Error::Space);
+        }
+        Ok(route.bar_offset)
+    }
+}
+
 /// CMEM uses the direct aperture below 512 KiB, and the dynamic window
 /// above it, including addresses which would normally use a fixed window.
 ///

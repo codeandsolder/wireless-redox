@@ -449,3 +449,32 @@ fn failed_device_initialization_preserves_completed_pipe_witnesses() -> Result<(
     assert_eq!(io.attempts, baseline.attempts + 1);
     Ok(())
 }
+
+#[test]
+fn coherent_word_ranges_reject_partial_outside_and_unaligned_extents() -> Result<(), srng_hw::Error>
+{
+    let allocation = DmaRegion::new(0x12_0000_0000, 512)?;
+    assert_eq!(allocation.word_range(allocation), Ok(0..128));
+    for offset in (0..512).step_by(4) {
+        let word = allocation.slice(offset, 4)?;
+        let index = usize::try_from(offset / 4).map_err(|_| srng_hw::Error::Extent)?;
+        assert_eq!(allocation.word_range(word), Ok(index..index + 1));
+    }
+    assert_eq!(
+        allocation.word_range(DmaRegion::new(allocation.address() - 4, 8)?),
+        Err(srng_hw::Error::Extent)
+    );
+    assert_eq!(
+        allocation.word_range(DmaRegion::new(allocation.address() + 508, 8)?),
+        Err(srng_hw::Error::Extent)
+    );
+    assert_eq!(
+        allocation.word_range(allocation.slice(1, 4)?),
+        Err(srng_hw::Error::Address)
+    );
+    assert_eq!(
+        allocation.word_range(allocation.slice(0, 3)?),
+        Err(srng_hw::Error::Address)
+    );
+    Ok(())
+}

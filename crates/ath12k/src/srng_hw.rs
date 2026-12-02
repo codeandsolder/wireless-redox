@@ -52,6 +52,30 @@ impl DmaRegion {
         Self::new(self.address + offset as u64, bytes)
     }
 
+    /// Locate a DMA subregion as a range of native 32-bit allocation words.
+    ///
+    /// # Errors
+    /// Requires aligned whole words within the original allocation.
+    pub fn word_range(self, region: Self) -> Result<core::ops::Range<usize>, Error> {
+        if !self.address.is_multiple_of(4)
+            || !region.address.is_multiple_of(4)
+            || !region.bytes.is_multiple_of(4)
+        {
+            return Err(Error::Address);
+        }
+        let offset = region
+            .address
+            .checked_sub(self.address)
+            .ok_or(Error::Extent)?;
+        let offset = u32::try_from(offset).map_err(|_| Error::Extent)?;
+        if offset > self.bytes || region.bytes > self.bytes - offset {
+            return Err(Error::Extent);
+        }
+        let start = usize::try_from(offset / 4).map_err(|_| Error::Extent)?;
+        let end = usize::try_from((offset + region.bytes) / 4).map_err(|_| Error::Extent)?;
+        Ok(start..end)
+    }
+
     #[must_use = "distinct rings and pointer words must not alias"]
     pub const fn overlaps(self, other: Self) -> bool {
         self.address < other.address + other.bytes as u64

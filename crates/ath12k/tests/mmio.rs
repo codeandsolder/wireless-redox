@@ -164,3 +164,25 @@ fn selector_timeout_never_accesses_the_wrong_page() -> Result<(), Error> {
     assert_eq!(events.len(), 22);
     Ok(())
 }
+
+#[test]
+fn fixed_window_witness_checks_static_fields_and_rejects_dynamic_routes() -> Result<(), Error> {
+    let selector = 0x4001_4dc0;
+    for page in 0..64 {
+        let windows = mmio::FixedWindows::verify(mmio::BAR_BYTES, selector | page)?;
+        assert_eq!(
+            windows.resolve(device(mmio::CE_BASE + 0x8400)),
+            Ok(0x10_8400)
+        );
+        assert_eq!(windows.resolve(device(mmio::UMAC_BASE + 8)), Ok(0x18_0008));
+        assert_eq!(windows.resolve(device(0x24)), Err(Error::Space));
+    }
+    for bit in 6..32 {
+        assert!(mmio::FixedWindows::verify(mmio::BAR_BYTES, selector ^ (1 << bit)).is_err());
+    }
+    assert!(matches!(
+        mmio::FixedWindows::verify(mmio::BAR_BYTES - 1, selector),
+        Err(Error::Extent)
+    ));
+    Ok(())
+}
