@@ -47,6 +47,7 @@ pub enum Error {
     RadioNotReady,
     HttNotReady,
     LmacNotReady,
+    CookieTables(crate::cookie_hw::Error),
     LmacAlreadyStarted,
     WrongRadioPlan,
     HttAlreadyReady,
@@ -637,8 +638,13 @@ impl Transport {
     ///
     /// # Errors
     /// Rejects stale or different radio plans, incomplete startup, and
-    /// attempts to replace the ring set within the same boot.
-    pub fn begin_lmac(&mut self, rings: &dp_lmac::Initialized) -> Result<(), Error> {
+    /// attempts to replace the ring set within the same boot, or a
+    /// mismatched programmed cookie inventory.
+    pub fn begin_lmac(
+        &mut self,
+        rings: &dp_lmac::Initialized,
+        cookies: &crate::cookie_hw::Programmed<'_>,
+    ) -> Result<(), Error> {
         if rings.init().boot() != self.boot {
             return Err(Error::WrongBoot);
         }
@@ -650,6 +656,9 @@ impl Transport {
         if self.lmac.is_some() {
             return Err(Error::LmacAlreadyStarted);
         }
+        cookies
+            .member(rings.cmem(), rings.init().profile())
+            .map_err(Error::CookieTables)?;
         self.lmac = Some(dp_lmac::Program::new(rings));
         Ok(())
     }

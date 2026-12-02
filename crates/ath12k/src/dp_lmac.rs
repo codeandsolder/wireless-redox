@@ -8,7 +8,7 @@
 use crate::{
     dp_hw,
     htt::{self, Addresses, Interrupt, RingSetup, Role, Swaps},
-    rx_compact,
+    ring_claim, rx_compact,
     srng_hw::{self, DmaRegion, Io, Msi},
     wmi_init::{self, MemoryProfile},
 };
@@ -22,8 +22,7 @@ const DMAC_START: u32 = 160;
 pub enum Error {
     Hardware(srng_hw::Error),
     Wire(htt::Error),
-    WorkerClaim,
-    WrongBoot,
+    Claim(ring_claim::Error),
 }
 
 impl From<srng_hw::Error> for Error {
@@ -179,6 +178,7 @@ fn ring(
 #[derive(Debug)]
 pub struct Plan {
     init: wmi_init::Plan,
+    cmem: dp_hw::Cmem,
     read_pointers: DmaRegion,
     write_pointers: DmaRegion,
     rings: [Ring; RING_COUNT],
@@ -208,6 +208,7 @@ impl Plan {
         let build = |kind, region, msi| ring(kind, init.profile(), region, rdp, wrp, msi);
         Ok(Self {
             init,
+            cmem: hardware.cmem(),
             read_pointers: rdp,
             write_pointers: wrp,
             rings: [
@@ -232,6 +233,7 @@ impl Plan {
         io.publish_dma()?;
         Ok(Initialized {
             init: self.init,
+            cmem: self.cmem,
             read_pointers: self.read_pointers,
             write_pointers: self.write_pointers,
             rings: self.rings,
@@ -247,6 +249,7 @@ impl Plan {
 #[derive(Debug)]
 pub struct Initialized {
     init: wmi_init::Plan,
+    cmem: dp_hw::Cmem,
     read_pointers: DmaRegion,
     write_pointers: DmaRegion,
     rings: [Ring; RING_COUNT],
@@ -256,6 +259,11 @@ impl Initialized {
     #[must_use = "bind the ring set to the exact acknowledged radio plan"]
     pub const fn init(&self) -> &wmi_init::Plan {
         &self.init
+    }
+
+    #[must_use = "require the corresponding programmed copy-cache table"]
+    pub const fn cmem(&self) -> dp_hw::Cmem {
+        self.cmem
     }
 
     #[must_use = "retain the same coherent hardware pointer table"]
@@ -282,21 +290,26 @@ impl Initialized {
 #[derive(Debug)]
 pub struct Workers {
     initialized: Initialized,
-    claimed: [bool; RING_COUNT],
+    claims: ring_claim::Claims<RING_COUNT>,
 }
 
 impl Workers {
     #[must_use = "retain the initialized ring inventory"]
     pub const fn new(initialized: Initialized) -> Self {
         Self {
+            claims: ring_claim::Claims::new(initialized.init().boot()),
             initialized,
-            claimed: [false; RING_COUNT],
         }
     }
 
     #[must_use = "use the original initialized inventory for HTT publication"]
     pub const fn initialized(&self) -> &Initialized {
         &self.initialized
+    }
+
+    #[must_use = "all ring workers must be bound before admitting runtime packets"]
+    pub fn complete(&self) -> bool {
+        self.claims.complete()
     }
 
     /// Check that the supplied allocation belongs to an unclaimed worker.
@@ -310,15 +323,11 @@ impl Workers {
         kind: Kind,
         allocation: DmaRegion,
     ) -> Result<Ring, Error> {
-        if self.initialized.init().boot() != boot {
-            return Err(Error::WrongBoot);
-        }
         let index = kind.index();
         let ring = self.initialized.rings[index];
-        if self.claimed[index] || allocation.address() != ring.memory.address() {
-            return Err(Error::WorkerClaim);
-        }
-        allocation.word_range(ring.memory)?;
+        self.claims
+            .check(boot, index, ring.memory, allocation)
+            .map_err(Error::Claim)?;
         Ok(ring)
     }
 
@@ -333,7 +342,9 @@ impl Workers {
         allocation: DmaRegion,
     ) -> Result<Ring, Error> {
         let ring = self.candidate(boot, kind, allocation)?;
-        self.claimed[kind.index()] = true;
+        self.claims
+            .claim(boot, kind.index(), ring.memory, allocation)
+            .map_err(Error::Claim)?;
         Ok(ring)
     }
 }

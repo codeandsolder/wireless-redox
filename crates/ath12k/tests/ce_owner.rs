@@ -1773,29 +1773,95 @@ fn lmac_preflight_rejects_overlaps_and_short_storage() -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
+#[path = "support/cookie_hw.rs"]
+mod cookie_fixture;
+
+struct CookieIo;
+
+impl wireless_ath12k::cookie_hw::Io for CookieIo {
+    type Error = core::convert::Infallible;
+    fn write_spt(
+        &mut self,
+        _: BootIdentity,
+        _: wireless_ath12k::srng_hw::DmaRegion,
+        _: u16,
+        _: u64,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn publish_dma(&mut self, _: BootIdentity) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn write_ppt(&mut self, _: BootIdentity, _: u32, _: u32) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+fn begin_lmac_with_cookie_tables(
+    transport: &mut Transport,
+    rings: &wireless_ath12k::dp_lmac::Initialized,
+) -> Result<(), String> {
     use wireless_ath12k::{
-        dp_lmac::{Plan, Step},
+        cookie_hw::{self, GroupLayout, Member, Table, Tables},
         htt::MetadataVersion,
+        wmi_init::MemoryProfile,
     };
-    let (mut transport, _) = radio_initialized()?;
-    let init = *transport.radio_ready().ok_or("radio")?.plan();
-    let hardware = wmi_fixture::hardware(init)?;
-    let rings =
-        check(check(Plan::new(&hardware, lmac_memory()?))?.initialize(&mut DpIo::default()))?;
+    let init = rings.init();
+    let layout = check(GroupLayout::new(&[Member {
+        boot: init.boot(),
+        profile: init.profile(),
+    }]))?;
+    let member = layout.members().next().ok_or("member")?;
+    let pages = cookie_fixture::pages(member, 0, 1)?;
+    let table = [Table {
+        cmem: rings.cmem(),
+        pages: &pages,
+    }];
+    let cookies = check(check(Tables::new(&layout, &table))?.program(&mut CookieIo))?;
     assert_eq!(
-        transport.begin_lmac(&rings),
+        transport.begin_lmac(rings, &cookies),
         Err(transport::Error::HttNotReady)
     );
     let frame = check(transport.prepare_htt_version(MetadataVersion::V2))?;
     check(transport.published(frame.into_reservation()))?;
     check(transport.receive(PIPE.boot, 5, &[0, 0, 3, 0]))?;
-    check(transport.begin_lmac(&rings))?;
+    let wrong = if init.profile() == MemoryProfile::Default {
+        MemoryProfile::Low256
+    } else {
+        MemoryProfile::Default
+    };
+    let other = check(GroupLayout::new(&[Member {
+        boot: init.boot(),
+        profile: wrong,
+    }]))?;
+    let wrong_pages = cookie_fixture::pages(other.members().next().ok_or("member")?, 0, 1)?;
+    let wrong_table = [Table {
+        cmem: rings.cmem(),
+        pages: &wrong_pages,
+    }];
+    let wrong_cookies = check(check(Tables::new(&other, &wrong_table))?.program(&mut CookieIo))?;
     assert_eq!(
-        transport.begin_lmac(&rings),
+        transport.begin_lmac(rings, &wrong_cookies),
+        Err(transport::Error::CookieTables(cookie_hw::Error::Layout))
+    );
+    assert_eq!(transport.lmac_step(), None);
+    check(transport.begin_lmac(rings, &cookies))?;
+    assert_eq!(
+        transport.begin_lmac(rings, &cookies),
         Err(transport::Error::LmacAlreadyStarted)
     );
+    Ok(())
+}
+
+#[test]
+fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
+    use wireless_ath12k::dp_lmac::{Plan, Step};
+    let (mut transport, _) = radio_initialized()?;
+    let init = *transport.radio_ready().ok_or("radio")?.plan();
+    let hardware = wmi_fixture::hardware(init)?;
+    let rings =
+        check(check(Plan::new(&hardware, lmac_memory()?))?.initialize(&mut DpIo::default()))?;
+    begin_lmac_with_cookie_tables(&mut transport, &rings)?;
     let backend = Backend::default();
     let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
     let mut tx = tx_ring(backend.clone(), &mut slots)?;
@@ -1913,34 +1979,44 @@ fn lmac_worker_inventory_preserves_unclaimed_allocations_and_rejects_rebinding()
         workers.initialized().write_pointers(),
         memory.write_pointers
     );
+    assert!(!workers.complete());
     let kinds = [Kind::Refill, Kind::MonitorBuffer, Kind::MonitorDestination];
     for (index, kind) in kinds.into_iter().enumerate() {
         let region = memory.rings[index];
         assert_eq!(
             workers.claim(STALE.boot, kind, region),
-            Err(Error::WrongBoot)
+            Err(Error::Claim(wireless_ath12k::ring_claim::Error::WrongBoot))
         );
         assert_eq!(
             workers.claim(PIPE.boot, kind, memory.rings[(index + 1) % 3]),
-            Err(Error::WorkerClaim)
+            Err(Error::Claim(
+                wireless_ath12k::ring_claim::Error::Unavailable
+            ))
         );
         let short = check(DmaRegion::new(region.address(), 4))?;
         assert_eq!(
             workers.claim(PIPE.boot, kind, short),
-            Err(Error::Hardware(srng_hw::Error::Extent))
+            Err(Error::Claim(wireless_ath12k::ring_claim::Error::Hardware(
+                srng_hw::Error::Extent
+            )))
         );
         let expected = check(workers.candidate(PIPE.boot, kind, region))?;
         assert_eq!(check(workers.claim(PIPE.boot, kind, region))?, expected);
         assert_eq!(
             workers.candidate(PIPE.boot, kind, region),
-            Err(Error::WorkerClaim)
+            Err(Error::Claim(
+                wireless_ath12k::ring_claim::Error::Unavailable
+            ))
         );
         assert_eq!(
             workers.claim(PIPE.boot, kind, region),
-            Err(Error::WorkerClaim)
+            Err(Error::Claim(
+                wireless_ath12k::ring_claim::Error::Unavailable
+            ))
         );
         assert_eq!(workers.initialized().rings()[index], expected);
     }
+    assert!(workers.complete());
     Ok(())
 }
 
@@ -2088,5 +2164,59 @@ fn dp_msi_range_is_shared_and_checks_overflow() -> Result<(), String> {
     );
     assert_eq!(MsiRange::new(0, 20, count), Err(Error::Interrupt));
     assert_eq!(MsiRange::new(0x2000_0001, 20, count), Err(Error::Interrupt));
+    Ok(())
+}
+
+#[test]
+fn umac_worker_claims_cover_every_ring_without_rebinding() -> Result<(), String> {
+    use wireless_ath12k::{
+        dp_hw::{Error, RINGS, Role, Workers},
+        ring_claim,
+        srng_hw::{self, DmaRegion},
+    };
+    let init = wmi_fixture::plan(PIPE.boot, Endpoint::new(1).ok_or("endpoint")?)?;
+    let hardware = wmi_fixture::hardware(init)?;
+    let memory = wmi_fixture::dp_memory(init.chip())?;
+    let mut workers = Workers::new(hardware);
+    let unavailable = Error::Claim(ring_claim::Error::Unavailable);
+    assert!(!workers.complete());
+    assert_eq!(
+        workers.claim(PIPE.boot, Role::Tcl(4), memory.rings[0]),
+        Err(unavailable)
+    );
+    for (index, spec) in RINGS.iter().enumerate() {
+        let region = memory.rings[index];
+        assert!(!workers.complete());
+        assert_eq!(
+            workers.claim(STALE.boot, spec.role, region),
+            Err(Error::Claim(ring_claim::Error::WrongBoot))
+        );
+        assert_eq!(
+            workers.claim(
+                PIPE.boot,
+                spec.role,
+                memory.rings[(index + 1) % RINGS.len()]
+            ),
+            Err(unavailable)
+        );
+        let short = check(DmaRegion::new(region.address(), 4))?;
+        assert_eq!(
+            workers.claim(PIPE.boot, spec.role, short),
+            Err(Error::Claim(ring_claim::Error::Hardware(
+                srng_hw::Error::Extent
+            )))
+        );
+        let expected = check(workers.candidate(PIPE.boot, spec.role, region))?;
+        assert_eq!(expected, workers.initialized().rings()[index]);
+        assert_eq!(
+            check(workers.claim(PIPE.boot, spec.role, region))?,
+            expected
+        );
+        assert_eq!(
+            workers.claim(PIPE.boot, spec.role, region),
+            Err(unavailable)
+        );
+    }
+    assert!(workers.complete());
     Ok(())
 }
