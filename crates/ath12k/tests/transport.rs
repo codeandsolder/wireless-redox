@@ -2,9 +2,14 @@
 
 use core::num::NonZeroU64;
 use wireless_ath12k::{
-    htc::{ConnectResponse, Endpoint, Ready, Service, Trailer},
-    transport::{BootIdentity, Error, Transport},
+    htc::{Endpoint, Ready, Service, Trailer},
+    transport::{BootIdentity, ControlPhase, Error, Transport},
 };
+
+#[path = "support/htc.rs"]
+mod fixture;
+
+use fixture::{configuration, finish, install, response};
 
 const READY: Ready = Ready {
     credits: 128,
@@ -20,31 +25,11 @@ fn boot(device: u64, generation: u64) -> Result<BootIdentity, Error> {
     })
 }
 
-const fn response(service: Service, endpoint: u8, max_message: u16) -> ConnectResponse<'static> {
-    ConnectResponse {
-        service,
-        status: 0,
-        endpoint,
-        max_message,
-        metadata: &[],
-    }
-}
-
-fn install(
-    transport: &mut Transport,
-    service: Service,
-    eid: u8,
-    max_message: u16,
-) -> Result<Endpoint, Error> {
-    let resp = response(service, eid, max_message);
-    assert_eq!(transport.check_response(service, resp)?.get(), eid);
-    transport.bind(service, resp, (2, 3))
-}
-
 #[test]
 fn credit_allocation_and_endpoint_admission() -> Result<(), Error> {
+    let identity = boot(1, 1)?;
     for count in 1..=3 {
-        let mut transport = Transport::new(boot(1, 1)?, READY, count, (0, 1))?;
+        let mut transport = Transport::new(identity, READY, count, configuration(3))?;
         assert_eq!(
             transport
                 .binding(Endpoint::CONTROL)
@@ -55,46 +40,49 @@ fn credit_allocation_and_endpoint_admission() -> Result<(), Error> {
         for (index, service) in services.into_iter().enumerate() {
             if index >= usize::from(count) {
                 assert_eq!(
-                    transport.connect_request(service),
-                    Err(Error::InvalidService)
+                    transport.prepare_connect(service).err(),
+                    Some(Error::InvalidService)
                 );
                 continue;
             }
-            let request = transport.connect_request(service)?;
-            assert_eq!(request.flags, ((128 / u16::from(count)) << 8));
+            let request = transport.prepare_connect(service)?;
+            assert_eq!(
+                u16::from_le_bytes([request.bytes()[12], request.bytes()[13]]),
+                (128 / u16::from(count)) << 8
+            );
+            transport
+                .cancel(request.into_reservation())
+                .map_err(|failure| failure.reason)?;
             let eid = u8::try_from(index + 1).map_err(|_| Error::InvalidReady)?;
-            let endpoint = install(&mut transport, service, eid, 1536)?;
+            let endpoint = install(&mut transport, identity, service, eid, 1536)?;
             assert_eq!(transport.available(endpoint), 128 / u32::from(count));
             assert_eq!(
-                transport.connect_request(service),
-                Err(Error::ServiceAlreadyBound)
+                transport.prepare_connect(service).err(),
+                Some(Error::ServiceAlreadyBound)
             );
         }
-        let htt = transport.connect_request(Service::HTT)?;
-        assert_eq!(htt.flags, 8);
+        let htt = transport.prepare_connect(Service::HTT)?;
+        assert_eq!(&htt.bytes()[12..14], &[8, 0]);
+        transport
+            .cancel(htt.into_reservation())
+            .map_err(|failure| failure.reason)?;
         assert_eq!(
-            transport.check_response(Service::HTT, response(Service::WMI, 7, 1536)),
-            Err(Error::Wire(wireless_ath12k::htc::Error::WrongService))
+            transport.prepare_connect(Service(0)).err(),
+            Some(Error::InvalidService)
         );
         assert_eq!(
-            transport.check_response(Service::HTT, response(Service::HTT, 1, 1536)),
-            Err(Error::EndpointAlreadyBound)
+            transport.prepare_connect(Service::CONTROL).err(),
+            Some(Error::InvalidService)
         );
-        assert_eq!(
-            transport.connect_request(Service(0)),
-            Err(Error::InvalidService)
-        );
-        assert_eq!(
-            transport.connect_request(Service::CONTROL),
-            Err(Error::InvalidService)
-        );
+        finish(&mut transport, identity)?;
+        assert_eq!(transport.control_phase(), ControlPhase::Running);
     }
     assert!(matches!(
-        Transport::new(boot(1, 1)?, READY, 0, (0, 1)),
+        Transport::new(boot(1, 1)?, READY, 0, configuration(3)),
         Err(Error::InvalidWmiCount)
     ));
     assert!(matches!(
-        Transport::new(boot(1, 1)?, READY, 4, (0, 1)),
+        Transport::new(boot(1, 1)?, READY, 4, configuration(3)),
         Err(Error::InvalidWmiCount)
     ));
     assert!(matches!(
@@ -105,7 +93,7 @@ fn credit_allocation_and_endpoint_admission() -> Result<(), Error> {
                 ..READY
             },
             1,
-            (0, 1)
+            configuration(3)
         ),
         Err(Error::CreditAllocationOverflow)
     ));
@@ -117,7 +105,7 @@ fn credit_allocation_and_endpoint_admission() -> Result<(), Error> {
                 ..READY
             },
             1,
-            (0, 1)
+            configuration(3)
         ),
         Err(Error::InvalidReady)
     ));
@@ -130,8 +118,9 @@ fn prepare_publish_cancel_and_reports() -> Result<(), Error> {
         credits: 3,
         ..READY
     };
-    let mut transport = Transport::new(boot(1, 1)?, ready, 1, (0, 1))?;
-    let endpoint = install(&mut transport, Service::WMI, 1, 2048)?;
+    let mut transport = Transport::new(boot(1, 1)?, ready, 1, configuration(3))?;
+    let endpoint = install(&mut transport, boot(1, 1)?, Service::WMI, 1, 2048)?;
+    finish(&mut transport, boot(1, 1)?)?;
     let first = transport.prepare(endpoint, 504)?;
     let second = transport.prepare(endpoint, 505)?;
     assert_eq!(first.credits(), 1);
@@ -171,8 +160,9 @@ fn prepare_publish_cancel_and_reports() -> Result<(), Error> {
 
 #[test]
 fn no_flow_and_sequence_wrap() -> Result<(), Error> {
-    let mut transport = Transport::new(boot(1, 1)?, READY, 1, (0, 1))?;
-    let endpoint = install(&mut transport, Service::HTT, 8, u16::MAX)?;
+    let mut transport = Transport::new(boot(1, 1)?, READY, 1, configuration(3))?;
+    let endpoint = install(&mut transport, boot(1, 1)?, Service::HTT, 8, u16::MAX)?;
+    finish(&mut transport, boot(1, 1)?)?;
     assert_eq!(transport.available(endpoint), 0);
     for sequence in 0u8..=u8::MAX {
         let prepared = transport.prepare(endpoint, 4088)?;
@@ -192,7 +182,7 @@ fn no_flow_and_sequence_wrap() -> Result<(), Error> {
     );
     assert_eq!(
         transport.prepare(Endpoint::CONTROL, 257).err(),
-        Some(Error::MessageTooLong)
+        Some(Error::ControlState)
     );
     assert_eq!(
         transport
@@ -205,13 +195,16 @@ fn no_flow_and_sequence_wrap() -> Result<(), Error> {
 
 #[test]
 fn wrong_boot_or_device_cannot_retire_a_reservation() -> Result<(), Error> {
-    let mut original = Transport::new(boot(1, 1)?, READY, 1, (0, 1))?;
-    let endpoint = install(&mut original, Service::WMI, 1, 1536)?;
+    let mut original = Transport::new(boot(1, 1)?, READY, 1, configuration(3))?;
+    let endpoint = install(&mut original, boot(1, 1)?, Service::WMI, 1, 1536)?;
+    finish(&mut original, boot(1, 1)?)?;
     let token = original.prepare(endpoint, 512)?;
-    let mut other = Transport::new(boot(2, 1)?, READY, 1, (0, 1))?;
-    let mut next = Transport::new(boot(1, 2)?, READY, 1, (0, 1))?;
-    install(&mut other, Service::WMI, 1, 1536)?;
-    install(&mut next, Service::WMI, 1, 1536)?;
+    let mut other = Transport::new(boot(2, 1)?, READY, 1, configuration(3))?;
+    let mut next = Transport::new(boot(1, 2)?, READY, 1, configuration(3))?;
+    install(&mut other, boot(2, 1)?, Service::WMI, 1, 1536)?;
+    finish(&mut other, boot(2, 1)?)?;
+    install(&mut next, boot(1, 2)?, Service::WMI, 1, 1536)?;
+    finish(&mut next, boot(1, 2)?)?;
     let error = other.cancel(token).err().ok_or(Error::InvalidReservation)?;
     assert_eq!(error.reason, Error::WrongBoot);
     let error = next
@@ -227,5 +220,120 @@ fn wrong_boot_or_device_cannot_retire_a_reservation() -> Result<(), Error> {
         .map_err(|error| error.reason)?;
     assert_eq!(original.available(endpoint), 128);
     assert_eq!(original.reserved(endpoint), 0);
+    Ok(())
+}
+
+#[test]
+fn control_publication_orders_connections_and_setup() -> Result<(), Error> {
+    let identity = boot(1, 1)?;
+    let mut transport = Transport::new(identity, READY, 1, configuration(3))?;
+    assert_eq!(transport.next_required_service(), Some(Service::HTT));
+    assert_eq!(transport.prepare_setup().err(), Some(Error::MissingService));
+    let prepared = transport.prepare_connect(Service::HTT)?;
+    let first = prepared.ticket();
+    assert_eq!(transport.control_phase(), ControlPhase::Prepared);
+    assert_eq!(
+        transport.prepare_connect(Service::WMI).err(),
+        Some(Error::ControlState)
+    );
+    assert_eq!(transport.timeout(first), Err(Error::ControlState));
+    transport
+        .cancel(prepared.into_reservation())
+        .map_err(|failure| failure.reason)?;
+    let prepared = transport.prepare_connect(Service::HTT)?;
+    let second = prepared.ticket();
+    assert_ne!(first, second);
+    transport
+        .published(prepared.into_reservation())
+        .map_err(|failure| failure.reason)?;
+    assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
+    assert_eq!(transport.timeout(first), Err(Error::ControlState));
+    assert_eq!(
+        transport.receive(boot(1, 2)?, 1, &response(Service::HTT, 8, 256)),
+        Err(Error::WrongBoot)
+    );
+    assert_eq!(
+        transport.receive(identity, 2, &response(Service::HTT, 8, 256)),
+        Err(Error::WrongPipe)
+    );
+    let endpoint = Endpoint::new(8).ok_or(Error::UnboundEndpoint)?;
+    assert!(transport.binding(endpoint).is_none());
+    assert_eq!(
+        transport.receive(identity, 1, &response(Service::HTT, 8, 256))?,
+        wireless_ath12k::transport::Inbound::Connected {
+            endpoint,
+            service: Service::HTT
+        }
+    );
+    assert_eq!(
+        transport.binding(endpoint).map(|binding| binding.tx_pipe),
+        Some(4)
+    );
+    assert_eq!(
+        transport.prepare(endpoint, 4).err(),
+        Some(Error::ControlState)
+    );
+    assert_eq!(transport.next_required_service(), Some(Service::WMI));
+    install(&mut transport, identity, Service::WMI, 1, 1536)?;
+    assert_eq!(transport.next_required_service(), None);
+    let setup = transport.prepare_setup()?;
+    assert_eq!(&setup.bytes()[8..], &wireless_ath12k::htc::SETUP_COMPLETE);
+    assert_eq!(
+        transport.prepare(endpoint, 4).err(),
+        Some(Error::ControlState)
+    );
+    transport
+        .published(setup.into_reservation())
+        .map_err(|failure| failure.reason)?;
+    assert_eq!(transport.control_phase(), ControlPhase::Running);
+    let packet = transport.prepare(endpoint, 4)?;
+    transport.cancel(packet).map_err(|failure| failure.reason)?;
+    assert_eq!(transport.prepare_setup().err(), Some(Error::ControlState));
+    Ok(())
+}
+
+#[test]
+fn control_timeout_and_uncorrelated_responses_fault_without_binding() -> Result<(), Error> {
+    let identity = boot(1, 1)?;
+    for fault in 0..3 {
+        let mut transport = Transport::new(identity, READY, 1, configuration(3))?;
+        let prepared = transport.prepare_connect(Service::HTT)?;
+        let ticket = prepared.ticket();
+        if fault == 0 {
+            assert_eq!(
+                transport.receive(identity, 1, &response(Service::HTT, 8, 256)),
+                Err(Error::ControlState)
+            );
+            transport
+                .cancel(prepared.into_reservation())
+                .map_err(|failure| failure.reason)?;
+        } else {
+            transport
+                .published(prepared.into_reservation())
+                .map_err(|failure| failure.reason)?;
+            if fault == 1 {
+                transport.timeout(ticket)?;
+            } else {
+                assert_eq!(
+                    transport.receive(identity, 1, &response(Service::WMI, 8, 256)),
+                    Err(Error::Wire(wireless_ath12k::htc::Error::WrongService))
+                );
+            }
+        }
+        assert_eq!(transport.control_phase(), ControlPhase::Faulted);
+        assert!(
+            transport
+                .binding(Endpoint::new(8).ok_or(Error::UnboundEndpoint)?)
+                .is_none()
+        );
+        assert_eq!(
+            transport.receive(identity, 1, &response(Service::HTT, 8, 256)),
+            Err(Error::ControlState)
+        );
+        assert_eq!(
+            transport.prepare_connect(Service::HTT).err(),
+            Some(Error::ControlState)
+        );
+    }
     Ok(())
 }

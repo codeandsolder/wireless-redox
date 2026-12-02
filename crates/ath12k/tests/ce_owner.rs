@@ -5,10 +5,13 @@ use wireless_ath12k::{
     ce_owner::{self, Buffer, Identity, IoError, OwnerSlot, Rx, RxIo, StatusIo, Tx, TxIo},
     ce_profile::{self, HostPipe},
     ce_wire::{self, Window},
-    htc::{ConnectResponse, Endpoint, Ready, Service},
+    htc::{Endpoint, Ready, Service},
     srng::{self, DestinationIo, RemoteIo, Slot, SourceIo},
     transport::{self, BootIdentity, Transport},
 };
+
+#[path = "support/htc.rs"]
+mod htc_fixture;
 
 const PIPE: Identity = Identity {
     boot: BootIdentity {
@@ -465,19 +468,16 @@ fn htc_transport(boot: BootIdentity, pipe: u8) -> Result<(Transport, Endpoint), 
             extended: None,
         },
         1,
-        (0, 1),
+        htc_fixture::configuration(pipe),
     ))?;
-    let endpoint = check(transport.bind(
+    let endpoint = check(htc_fixture::install(
+        &mut transport,
+        boot,
         Service::WMI,
-        ConnectResponse {
-            service: Service::WMI,
-            status: 0,
-            endpoint: 1,
-            max_message: 2048,
-            metadata: &[],
-        },
-        (pipe, 2),
+        1,
+        2048,
     ))?;
+    check(htc_fixture::finish(&mut transport, boot))?;
     Ok((transport, endpoint))
 }
 
@@ -1033,5 +1033,79 @@ fn ready_frame_can_be_received_before_transport_exists() -> Result<(), String> {
         Err(ce_owner::Error::Transport(transport::Error::InvalidReady))
     );
     assert_eq!(transport.available(Endpoint::CONTROL), before);
+    Ok(())
+}
+
+#[test]
+fn htc_control_lane_advances_only_with_ce_doorbell() -> Result<(), String> {
+    use transport::{ControlPhase, Inbound};
+    let identity = Identity { pipe: 0, ..PIPE };
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(identity)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let mut transport = check(Transport::new(
+        identity.boot,
+        Ready {
+            credits: 16,
+            credit_size: 256,
+            max_endpoints: 9,
+            extended: None,
+        },
+        1,
+        wireless_ath12k::ce_profile::WLAN,
+    ))?;
+    let command = check(transport.prepare_connect(Service::HTT))?;
+    let ticket = command.ticket();
+    let length = check(u16::try_from(command.bytes().len()))?;
+    let mut pending = [Some(ce_owner::HtcSend {
+        buffer: buffer(1, length)?.ok_or("missing")?,
+        reservation: command.into_reservation(),
+    })];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(identity, &mut transport, &mut pending),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.control_phase(), ControlPhase::Prepared);
+    assert_eq!(
+        transport.timeout(ticket),
+        Err(transport::Error::ControlState)
+    );
+    assert!(pending[0].is_some());
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(identity, &mut transport, &mut pending))?,
+        1
+    );
+    assert_eq!(transport.control_phase(), ControlPhase::Awaiting);
+    assert!(pending[0].is_none());
+    let endpoint = Endpoint::new(8).ok_or("endpoint")?;
+    assert_eq!(
+        check(transport.receive(
+            identity.boot,
+            1,
+            &htc_fixture::response(Service::HTT, 8, 256)
+        ))?,
+        Inbound::Connected {
+            endpoint,
+            service: Service::HTT
+        }
+    );
+    assert_eq!(transport.control_phase(), ControlPhase::Connecting);
+    assert_eq!(transport.binding(endpoint).ok_or("binding")?.tx_pipe, 4);
+    backend.remote(4);
+    assert_eq!(check(tx.refresh(identity))?, 1);
+    assert_eq!(
+        check(tx.complete(identity))?
+            .ok_or("completion")?
+            .into_owner(),
+        1
+    );
+    assert_eq!(transport.control_phase(), ControlPhase::Connecting);
     Ok(())
 }
