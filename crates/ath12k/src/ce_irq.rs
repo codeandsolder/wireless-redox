@@ -267,7 +267,7 @@ impl Gate {
         if self.pipes[index].line.is_none() {
             return Ok(None);
         }
-        self.claim(index, identity, io)
+        self.claim(index, identity, Schedule::Immediate, io)
     }
 
     /// Request deferred service for an interrupt-disabled TX pipe.
@@ -281,6 +281,7 @@ impl Gate {
     pub fn request_poll(
         &mut self,
         identity: Identity,
+        schedule: Schedule,
         io: &mut impl Io,
     ) -> Result<Option<Queued>, Error> {
         let index = self.index(identity)?;
@@ -292,13 +293,14 @@ impl Gate {
             pipe.retrigger = true;
             return Ok(None);
         }
-        self.claim(index, identity, io)
+        self.claim(index, identity, schedule, io)
     }
 
     fn claim(
         &mut self,
         index: usize,
         identity: Identity,
+        schedule: Schedule,
         io: &mut impl Io,
     ) -> Result<Option<Queued>, Error> {
         let pipe = &mut self.pipes[index];
@@ -317,7 +319,7 @@ impl Gate {
         Ok(Some(Queued {
             identity,
             serial,
-            schedule: Schedule::Immediate,
+            schedule,
         }))
     }
 

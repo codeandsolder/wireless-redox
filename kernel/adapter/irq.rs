@@ -202,9 +202,15 @@ impl<S: Service> Worker<S> {
         }
     }
 
-    fn request_poll(this: &Arc<Self>) -> core::result::Result<(), ce_irq::Error> {
+    fn request_poll(
+        this: &Arc<Self>,
+        schedule: Schedule,
+    ) -> core::result::Result<(), ce_irq::Error> {
         let mut state = this.shared.state.lock();
-        if let Some(ticket) = state.gate.request_poll(this.identity, &mut LinuxIo)? {
+        if let Some(ticket) = state
+            .gate
+            .request_poll(this.identity, schedule, &mut LinuxIo)?
+        {
             Self::queue(this, &mut state, ticket);
         }
         Ok(())
@@ -257,7 +263,7 @@ impl<S: Service> WorkItem for Worker<S> {
                     boot: this.identity.boot,
                     pipe,
                 };
-                if let Err(reason) = pollers.request(identity) {
+                if let Err(reason) = pollers.request(identity, Schedule::Immediate) {
                     this.shared.service.fault(identity, Some(reason));
                 }
             }
@@ -302,7 +308,11 @@ impl<S: Service> Pollers<S> {
         Ok(Arc::new(Self { boot, workers }, GFP_KERNEL)?)
     }
 
-    fn request(&self, identity: Identity) -> core::result::Result<(), ce_irq::Error> {
+    fn request(
+        &self,
+        identity: Identity,
+        schedule: Schedule,
+    ) -> core::result::Result<(), ce_irq::Error> {
         if identity.boot != self.boot {
             return Err(ce_irq::Error::WrongBoot);
         }
@@ -311,7 +321,7 @@ impl<S: Service> Pollers<S> {
             .get(usize::from(identity.pipe))
             .ok_or(ce_irq::Error::Pipe)?
         {
-            Worker::request_poll(worker)?;
+            Worker::request_poll(worker, schedule)?;
         }
         Ok(())
     }
@@ -328,8 +338,12 @@ impl<S: Service> Pollers<S> {
 pub struct PollReporter<S: Service>(Arc<Pollers<S>>);
 
 impl<S: Service> PollReporter<S> {
-    pub fn request(&self, identity: Identity) -> core::result::Result<(), ce_irq::Error> {
-        self.0.request(identity)
+    pub fn request(
+        &self,
+        identity: Identity,
+        schedule: Schedule,
+    ) -> core::result::Result<(), ce_irq::Error> {
+        self.0.request(identity, schedule)
     }
 }
 

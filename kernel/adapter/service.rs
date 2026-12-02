@@ -14,7 +14,7 @@ use kernel::{
     sync::{Arc, lock::Lock},
 };
 use wireless_ath12k::{
-    ce_hw::PIPE_COUNT,
+    ce_hw::{self, PIPE_COUNT},
     ce_irq::{self, Disposition, Schedule},
     ce_owner::{self, Buffer, CpuReceived, HtcSend, Identity, IoError, Received},
     ce_profile::{self, HOST},
@@ -56,6 +56,7 @@ pub enum Fault {
     Irq(ce_irq::Error),
     Retry(ce_refill::Error),
     Resource(Error),
+    Setup(ce_hw::Error),
 }
 
 #[derive(Default)]
@@ -106,7 +107,12 @@ impl Pipe {
     fn allocate(identity: Identity, profile: ce_profile::HostPipe) -> Result<Arc<Self>> {
         let tx_done = scratch(profile.source_entries.min(COMPLETION_BATCH))?;
         let rx_done = scratch(profile.destination_entries.min(COMPLETION_BATCH))?;
-        let refill = scratch(profile.destination_entries.saturating_sub(2))?;
+        let refill = scratch(
+            profile
+                .destination_entries
+                .saturating_sub(2)
+                .min(COMPLETION_BATCH),
+        )?;
         Arc::pin_init(
             pin_init!(Self {
                 identity,
@@ -123,7 +129,7 @@ impl Pipe {
     }
 }
 
-pub struct Core<H: Handler> {
+struct Core<H: Handler> {
     boot: BootIdentity,
     device: streaming::DeviceRef,
     handler: H,
@@ -132,14 +138,7 @@ pub struct Core<H: Handler> {
 }
 
 impl<H: Handler> Core<H> {
-    /// Transfer all initialized owners only after preallocating service
-    /// storage for the exact configured Wave 7 pipe inventory.
-    pub fn new(
-        boot: BootIdentity,
-        device: streaming::DeviceRef,
-        handler: H,
-        input: &mut [Owners; PIPE_COUNT],
-    ) -> Result<Arc<Self>> {
+    fn validate(boot: BootIdentity, input: &[Owners; PIPE_COUNT]) -> Result {
         for (index, (owners, profile)) in input.iter().zip(HOST).enumerate() {
             let identity = Identity {
                 boot,
@@ -149,6 +148,10 @@ impl<H: Handler> Core<H> {
                 return Err(EINVAL);
             }
         }
+        Ok(())
+    }
+
+    fn allocate(boot: BootIdentity, device: streaming::DeviceRef, handler: H) -> Result<Arc<Self>> {
         let mut pipes = KVec::with_capacity(PIPE_COUNT, GFP_KERNEL)?;
         for (index, profile) in HOST.into_iter().enumerate() {
             let identity = Identity {
@@ -157,20 +160,32 @@ impl<H: Handler> Core<H> {
             };
             pipes.push(Pipe::allocate(identity, profile)?, GFP_KERNEL)?;
         }
-        let core = Arc::new(
+        Ok(Arc::new(
             Self {
                 boot,
                 device,
                 handler,
                 pipes,
-                open: AtomicBool::new(true),
+                open: AtomicBool::new(false),
             },
             GFP_KERNEL,
-        )?;
-        for (pipe, owners) in core.pipes.iter().zip(input) {
+        )?)
+    }
+
+    // Only the exclusive HIF constructor calls this after all fallible
+    // worker and IRQ registration operations have completed.
+    fn install(&self, input: &mut [Owners; PIPE_COUNT]) {
+        for (pipe, owners) in self.pipes.iter().zip(input) {
             pipe.state.lock().owners = core::mem::take(owners);
         }
-        Ok(core)
+    }
+
+    fn fault(&self, pipe: Option<Identity>, reason: Fault) {
+        // Close new DMA admission immediately, even from a hard handler.
+        // The group recovery owner subsequently joins callbacks and fences DMA.
+        if self.open.swap(false, Ordering::AcqRel) {
+            self.handler.fault(pipe, reason);
+        }
     }
 
     fn pipe(&self, identity: Identity) -> Result<&Pipe, ce_owner::Error> {
@@ -188,9 +203,9 @@ impl<H: Handler> Core<H> {
     }
 
     fn tx(&self, pipe: &Pipe) -> Result<Disposition, Fault> {
-        let (mut batch, progress) = {
+        let (mut batch, progress, outstanding) = {
             let mut state = pipe.state.lock();
-            if !self.active() || state.owners.tx.is_none() {
+            if !self.active() || HOST[usize::from(pipe.identity.pipe)].source_entries == 0 {
                 return Ok(Disposition::Rearm);
             }
             let Some(mut batch) = state.tx_done.take() else {
@@ -202,20 +217,28 @@ impl<H: Handler> Core<H> {
                     .map_err(|failure| Fault::Owner(failure.reason)),
                 None => Err(Fault::Owner(ce_owner::Error::MissingOwner)),
             };
-            (batch, progress)
+            let outstanding = state.owners.tx.as_ref().map_or(0, ce::Tx::in_flight);
+            (batch, progress, outstanding)
         };
         // Earlier completions are valid even if a later pointer/slot failed.
         for packet in batch.iter_mut().filter_map(Option::take) {
             drop(packet.into_owner());
         }
         pipe.state.lock().tx_done = Some(batch);
-        progress.map(Disposition::from)
+        let disposition = Disposition::from(progress?);
+        if disposition == Disposition::Rearm
+            && outstanding != 0
+            && HOST[usize::from(pipe.identity.pipe)].flags & ce_profile::DISABLE_INTERRUPT != 0
+        {
+            return Ok(Disposition::Continue(Schedule::Delayed));
+        }
+        Ok(disposition)
     }
 
     fn rx(&self, pipe: &Pipe, mut request_poll: impl FnMut(u8)) -> Result<Disposition, Fault> {
         let (mut batch, progress) = {
             let mut state = pipe.state.lock();
-            if !self.active() || state.owners.rx.is_none() {
+            if !self.active() || HOST[usize::from(pipe.identity.pipe)].destination_entries == 0 {
                 return Ok(Disposition::Rearm);
             }
             let Some(mut batch) = state.rx_done.take() else {
@@ -257,12 +280,12 @@ impl<H: Handler> Core<H> {
     /// The caller serializes its transport owner before entering the pipe
     /// lock. RX protocol callbacks never run while a pipe lock is held.
     /// Input mappings and reservations remain with the caller on failure.
-    pub fn submit(
+    fn submit(
         &self,
         identity: Identity,
         transport: &mut Transport,
         packets: &mut [Option<HtcSend<streaming::Tx>>],
-    ) -> Result<(u32, bool), RingError> {
+    ) -> Result<(u32, Option<Schedule>), RingError> {
         let pipe = self.pipe(identity)?;
         let mut state = pipe.state.lock();
         if !self.active() {
@@ -270,8 +293,17 @@ impl<H: Handler> Core<H> {
         }
         let tx = state.owners.tx.as_mut().ok_or(ce_owner::Error::WrongPipe)?;
         let count = tx.submit_htc(identity, transport, packets)?;
-        let poll = HOST[usize::from(identity.pipe)].flags & ce_profile::DISABLE_INTERRUPT != 0
-            && tx.in_flight() > POLL_THRESHOLD;
+        let poll = if count != 0
+            && HOST[usize::from(identity.pipe)].flags & ce_profile::DISABLE_INTERRUPT != 0
+        {
+            Some(if tx.in_flight() > POLL_THRESHOLD {
+                Schedule::Immediate
+            } else {
+                Schedule::Delayed
+            })
+        } else {
+            None
+        };
         Ok((count, poll))
     }
 
@@ -299,14 +331,38 @@ impl<H: Handler> Core<H> {
             };
             (batch, needed)
         };
-        // Preallocated metadata covers the complete receive target. The
-        // only allocations here are actual skbs and their streaming maps.
-        let bytes = u16::try_from(HOST[usize::from(identity.pipe)].max_bytes)
+        // A startup deficit can span the whole ring. Bound each critical
+        // section to one scratch batch, with allocation and unmap outside it,
+        // and cap the entire pass by the original deficit snapshot.
+        let result = self.fill_snapshot(pipe, &mut batch, needed);
+        let mut state = pipe.state.lock();
+        state.refill = Some(batch);
+        let remaining = if self.active() && result.is_ok() {
+            state.owners.rx.as_ref().map_or(0, ce::Rx::needed)
+        } else {
+            0
+        };
+        // Restore scratch and report actual debt under the same pipe lock.
+        // Another refill may have observed the scratch lease while we worked.
+        report(remaining);
+        result
+    }
+
+    fn fill_snapshot(
+        &self,
+        pipe: &Pipe,
+        batch: &mut Scratch<RxPacket>,
+        mut budget: u32,
+    ) -> Result<(), Fault> {
+        let bytes = u16::try_from(HOST[usize::from(pipe.identity.pipe)].max_bytes)
             .ok()
-            .and_then(NonZeroU16::new);
-        let mut allocation_error = None;
-        if let Some(bytes) = bytes {
-            for slot in batch.iter_mut().take(needed as usize) {
+            .and_then(NonZeroU16::new)
+            .ok_or(Fault::Resource(EINVAL))?;
+        let mut remaining = budget;
+        while budget != 0 && remaining != 0 && self.active() {
+            let count = budget.min(remaining).min(COMPLETION_BATCH);
+            let mut allocation_error = None;
+            for slot in batch.iter_mut().take(count as usize) {
                 match streaming::Rx::prepare(self.device.clone(), bytes) {
                     Ok(packet) => *slot = Some(packet),
                     Err(error) => {
@@ -315,40 +371,40 @@ impl<H: Handler> Core<H> {
                     }
                 }
             }
-        } else {
-            allocation_error = Some(EINVAL);
-        }
-        let result = {
-            let mut state = pipe.state.lock();
-            if self.active() {
-                match state.owners.rx.as_mut() {
-                    Some(rx) => {
-                        let result = rx.refill(identity, batch.as_mut_slice());
-                        // Debt and retry admission are serialized with RX progress.
-                        report(rx.needed());
-                        result
-                            .map(|_| ())
-                            .map_err(|failure| Fault::Ring(failure.reason))
+            let progress = {
+                let mut state = pipe.state.lock();
+                if self.active() {
+                    match state.owners.rx.as_mut() {
+                        Some(rx) => rx
+                            .refill(pipe.identity, batch.as_mut_slice())
+                            .map_err(|failure| Fault::Ring(failure.reason)),
+                        None => Err(Fault::Owner(ce_owner::Error::MissingOwner)),
                     }
-                    None => Err(Fault::Owner(ce_owner::Error::MissingOwner)),
+                } else {
+                    Ok(ce_owner::Refilled {
+                        posted: 0,
+                        needed: 0,
+                    })
                 }
-            } else {
-                report(0);
-                Ok(())
+            };
+            // Unpublished remainder maps can be dropped outside the lock,
+            // including on a partially successful descriptor write.
+            for packet in batch.iter_mut().filter_map(Option::take) {
+                drop(packet.into_owner());
             }
-        };
-        // Unpublished remainder maps can be dropped outside the ring lock.
-        for packet in batch.iter_mut().filter_map(Option::take) {
-            drop(packet.into_owner());
-        }
-        pipe.state.lock().refill = Some(batch);
-        result?;
-        // Allocation/mapping pressure is retried using actual remaining
-        // debt. An impossible profile/extent is a configuration fault.
-        if let Some(error) = allocation_error
-            && (error == EINVAL || error == EOVERFLOW)
-        {
-            return Err(Fault::Resource(error));
+            let progress = progress?;
+            if let Some(error) = allocation_error {
+                if error == EINVAL || error == EOVERFLOW {
+                    return Err(Fault::Resource(error));
+                }
+                // Retry actual allocation/mapping debt after 50 jiffies.
+                break;
+            }
+            if progress.posted == 0 {
+                break;
+            }
+            budget = budget.saturating_sub(progress.posted);
+            remaining = progress.needed;
         }
         Ok(())
     }
@@ -507,7 +563,7 @@ impl Retired {
     }
 }
 
-pub struct RefillService<H: Handler>(Arc<Core<H>>);
+struct RefillService<H: Handler>(Arc<Core<H>>);
 
 impl<H: Handler> RefillService<H> {
     pub fn new(core: Arc<Core<H>>) -> Self {
@@ -518,16 +574,16 @@ impl<H: Handler> RefillService<H> {
 impl<H: Handler> refill::Service for RefillService<H> {
     fn refill(&self, identity: Identity, report: impl FnOnce(u32)) {
         if let Err(error) = self.0.refill(identity, report) {
-            self.0.handler.fault(Some(identity), error);
+            self.0.fault(Some(identity), error);
         }
     }
 
     fn fault(&self, reason: ce_refill::Error) {
-        self.0.handler.fault(None, Fault::Retry(reason));
+        self.0.fault(None, Fault::Retry(reason));
     }
 }
 
-pub struct InterruptService<H: Handler> {
+struct InterruptService<H: Handler> {
     core: Arc<Core<H>>,
     reporter: refill::Reporter<RefillService<H>>,
 }
@@ -538,11 +594,17 @@ impl<H: Handler> InterruptService<H> {
     }
 
     fn pass(&self, identity: Identity, request_poll: impl FnMut(u8)) -> Result<Disposition, Fault> {
+        if !self.core.active() {
+            return Ok(Disposition::Fault);
+        }
         let pipe = self.core.pipe(identity).map_err(Fault::Owner)?;
         let tx = self.core.tx(pipe)?;
         let rx = self.core.rx(pipe, request_poll)?;
         if HOST[usize::from(identity.pipe)].destination_entries != 0 {
             self.core.replenish(identity, &self.reporter)?;
+        }
+        if !self.core.active() {
+            return Ok(Disposition::Fault);
         }
         Ok(match (tx, rx) {
             (Disposition::Fault, _) | (_, Disposition::Fault) => Disposition::Fault,
@@ -564,7 +626,7 @@ impl<H: Handler> irq::Service for InterruptService<H> {
         match self.pass(identity, request_poll) {
             Ok(disposition) => disposition,
             Err(error) => {
-                self.core.handler.fault(Some(identity), error);
+                self.core.fault(Some(identity), error);
                 Disposition::Fault
             }
         }
@@ -573,7 +635,174 @@ impl<H: Handler> irq::Service for InterruptService<H> {
     fn fault(&self, identity: Identity, reason: Option<ce_irq::Error>) {
         // A Fault disposition already reported the concrete ring error.
         if let Some(reason) = reason {
-            self.core.handler.fault(Some(identity), Fault::Irq(reason));
+            self.core.fault(Some(identity), Fault::Irq(reason));
         }
+    }
+}
+
+/// Whole-device HIF ownership. Registration is transactional with respect
+/// to the initialized DMA owners. The platform retains this value through
+/// partial startup failure and through the complete group shutdown.
+pub struct Hif<H: Handler> {
+    boot: BootIdentity,
+    core: Arc<Core<H>>,
+    irqs: irq::Irqs<InterruptService<H>>,
+    refill: refill::Refill<RefillService<H>>,
+    phase: Phase,
+    closed: Option<ce_irq::Closed>,
+    joined: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Phase {
+    Initial,
+    Started,
+    Closed,
+}
+
+impl<H: Handler> Hif<H> {
+    /// Allocate all software storage and register every line masked before
+    /// transferring initialized ring owners. On failure input is unchanged.
+    ///
+    /// # Safety
+    /// The caller retains the exact DMA-capable device configuration, the
+    /// assigned exclusive IRQ inventory and MMIO resources for the full
+    /// boot epoch. Drop/join occur in process context, never in callbacks.
+    pub unsafe fn register(
+        boot: BootIdentity,
+        device: streaming::DeviceRef,
+        lines: ce_irq::Lines,
+        handler: H,
+        input: &mut [Owners; PIPE_COUNT],
+    ) -> Result<Self> {
+        Core::<H>::validate(boot, input)?;
+        let core = Core::allocate(boot, device, handler)?;
+        let refill = refill::Refill::new(boot, RefillService::new(core.clone()))?;
+        let service = InterruptService::new(core.clone(), refill.reporter());
+        // SAFETY: the HIF registration contract retains the assigned
+        // physical IRQs and device through all callback retirement.
+        let irqs = unsafe { irq::Irqs::register(boot, lines, service) }?;
+        core.install(input);
+        Ok(Self {
+            boot,
+            core,
+            irqs,
+            refill,
+            phase: Phase::Initial,
+            closed: None,
+            joined: false,
+        })
+    }
+
+    /// Start the actual CE IRQ path and initial RX posting. Allocation
+    /// pressure is handled by the single reference-interval retry. Fatal
+    /// setup failures close admission while retaining every hardware owner.
+    pub fn start(&mut self, device: &mut ce_hw::Device<'_>) -> Result<ce_hw::Ready, Fault> {
+        if self.phase != Phase::Initial {
+            return Err(Fault::Owner(ce_owner::Error::Inactive));
+        }
+        device.validate_handoff(self.boot).map_err(Fault::Setup)?;
+        self.phase = Phase::Started;
+        self.core.open.store(true, Ordering::Release);
+        match self.start_live(device) {
+            Ok(ready) => Ok(ready),
+            Err(error) => {
+                let _ = self.close_admission();
+                let _ = self.mask_interrupts();
+                Err(error)
+            }
+        }
+    }
+
+    fn start_live(&self, device: &mut ce_hw::Device<'_>) -> Result<ce_hw::Ready, Fault> {
+        self.irqs.start().map_err(Fault::Resource)?;
+        let reporter = self.refill.reporter();
+        for (index, profile) in HOST.iter().enumerate() {
+            if profile.destination_entries != 0 {
+                let pipe = u8::try_from(index).map_err(|_| Fault::Resource(EINVAL))?;
+                self.core.replenish(
+                    Identity {
+                        boot: self.boot,
+                        pipe,
+                    },
+                    &reporter,
+                )?;
+            }
+        }
+        if !self.core.active() {
+            return Err(Fault::Owner(ce_owner::Error::Inactive));
+        }
+        device.confirm_hif_started().map_err(Fault::Setup)
+    }
+
+    /// Publish under the caller's serialized transport owner. For CE4,
+    /// schedule a bounded poll even at low traffic; high occupancy and
+    /// incoming HTC events request immediate service.
+    pub fn submit(
+        &self,
+        identity: Identity,
+        transport: &mut Transport,
+        packets: &mut [Option<HtcSend<streaming::Tx>>],
+    ) -> Result<u32, RingError> {
+        let (published, schedule) = self.core.submit(identity, transport, packets)?;
+        if let Some(schedule) = schedule
+            && let Err(reason) = self.irqs.poll_reporter().request(identity, schedule)
+        {
+            // Publication is already committed. Do not return an error
+            // that would let the caller retry or refund the sent packet.
+            self.core.fault(Some(identity), Fault::Irq(reason));
+        }
+        Ok(published)
+    }
+
+    /// Close all new ring/packet admission before masking physical IRQs.
+    pub fn close_admission(&mut self) -> Result<(), ce_owner::Error> {
+        self.phase = Phase::Closed;
+        let result = self.core.close();
+        self.refill.close();
+        result
+    }
+
+    pub fn mask_interrupts(&mut self) -> Result {
+        if self.phase != Phase::Closed {
+            return Err(EINVAL);
+        }
+        self.closed = Some(self.irqs.close());
+        Ok(())
+    }
+
+    /// Join the exact registered callbacks and delayed work. The platform
+    /// separately joins external ingress, NAPI, QRTR and firmware callbacks.
+    pub fn join(&mut self) -> Result {
+        let closed = self.closed.as_ref().ok_or(EINVAL)?;
+        let irq_result = self.irqs.join(closed);
+        let refill_result = self.refill.join();
+        irq_result?;
+        refill_result?;
+        self.joined = true;
+        Ok(())
+    }
+
+    /// Only the group DMA fence permits retiring posted packet mappings.
+    pub fn drain(
+        &self,
+        identity: Identity,
+        proof: &Quiesced,
+        output: &mut Retired,
+    ) -> Result<(), ce_owner::Error> {
+        if !self.joined {
+            return Err(ce_owner::Error::RingBusy);
+        }
+        self.core.drain(identity, proof, output)
+    }
+}
+
+impl<H: Handler> Drop for Hif<H> {
+    fn drop(&mut self) {
+        let _ = self.close_admission();
+        let _ = self.mask_interrupts();
+        let _ = self.join();
+        // Armed resources and posted DMA mappings intentionally cannot
+        // implicitly free before the group's explicit fenced drain.
     }
 }
