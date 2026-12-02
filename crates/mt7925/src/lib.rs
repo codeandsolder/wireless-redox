@@ -5,6 +5,9 @@
 //! belong to separate layers.
 #![no_std]
 
+pub mod descriptor;
 pub mod mcu;
+pub mod pci;
+pub mod ring;
 pub mod session;
 pub mod tlv;
