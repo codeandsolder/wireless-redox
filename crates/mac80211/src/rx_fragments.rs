@@ -39,14 +39,12 @@ impl PacketNumber {
     /// # Errors
     /// Requires a complete IV and a set extended-IV bit.
     pub fn from_ext_iv(bytes: &[u8]) -> Result<Self, Error> {
-        let [pn0, pn1, _, flags, pn2, pn3, pn4, pn5] =
-            *bytes.first_chunk::<8>().ok_or(Error::Truncated)?;
-        if flags & 0x20 == 0 {
-            return Err(Error::InvalidPacketNumber);
-        }
-        Ok(Self(u64::from_le_bytes([
-            pn0, pn1, pn2, pn3, pn4, pn5, 0, 0,
-        ])))
+        use wireless_ieee80211::security::{Error as IvError, ExtendedIv};
+        let iv = ExtendedIv::decode(bytes).map_err(|error| match error {
+            IvError::Truncated => Error::Truncated,
+            IvError::MissingExtendedIv | IvError::KeyIndex => Error::InvalidPacketNumber,
+        })?;
+        Ok(Self(iv.packet_number()))
     }
 
     /// Packet number as an unsigned host integer.

@@ -21,7 +21,8 @@ use kernel::{
 };
 use wireless_mt7925::{
     mac_rx::{self, Metadata},
-    rx::{self, PacketKind},
+    rx::PacketKind,
+    rx_normalize::{self, Context},
 };
 use wireless_mt7925::{
     mac_tx::Flags,
@@ -665,13 +666,12 @@ pub(crate) struct RxStatus<T: Send + 'static, C: Delivery<T>, M> {
 }
 
 impl<T: Send + 'static, C: Delivery<T>, M: MacRx> MacRx for RxStatus<T, C, M> {
-    fn data(
-        &mut self,
-        epoch: Epoch,
-        metadata: Metadata,
-        frame: &mut rx::Frame<'_, CpuPacket>,
-    ) -> Result {
-        self.mac.data(epoch, metadata, frame)
+    fn reverse_context(&mut self, epoch: Epoch, metadata: &Metadata) -> Option<Context> {
+        self.mac.reverse_context(epoch, metadata)
+    }
+
+    fn data(&mut self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result {
+        self.mac.data(epoch, frame)
     }
 
     fn status(&mut self, epoch: Epoch, report: Status) -> Result {

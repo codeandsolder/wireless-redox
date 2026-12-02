@@ -21,6 +21,7 @@ pub mod pci;
 pub mod plane;
 pub mod ring;
 pub mod rx;
+pub mod rx_normalize;
 pub mod session;
 pub mod status;
 pub mod tlv;

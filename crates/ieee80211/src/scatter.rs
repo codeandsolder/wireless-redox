@@ -239,7 +239,19 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
             self.offset = self.offset.checked_add(N).ok_or(Error::OutOfBounds)?;
             return Ok(*head);
         }
-        let mut rest = bytes.as_mut_slice();
+        self.read_into(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Copy an arbitrarily sized field across fragment boundaries.
+    ///
+    /// # Errors
+    /// The complete destination does not fit the remaining packet.
+    pub fn read_into(&mut self, mut rest: &mut [u8]) -> Result<(), Error> {
+        let offset = self
+            .offset
+            .checked_add(rest.len())
+            .ok_or(Error::OutOfBounds)?;
         while !rest.is_empty() {
             if self.current.is_empty() {
                 self.current = self.fragments.next().ok_or(Error::OutOfBounds)?;
@@ -252,8 +264,8 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
             dst.copy_from_slice(src);
             rest = tail;
         }
-        self.offset = self.offset.checked_add(N).ok_or(Error::OutOfBounds)?;
-        Ok(bytes)
+        self.offset = offset;
+        Ok(())
     }
 
     /// Read one little-endian 32-bit word.
@@ -292,6 +304,14 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
             count -= n;
         }
         Ok(())
+    }
+
+    /// Consume the cursor and iterate the remaining borrowed byte ranges.
+    #[must_use = "retain the original packet fragments without copying"]
+    pub fn into_chunks(self) -> impl Iterator<Item = &'a [u8]> {
+        core::iter::once(self.current)
+            .chain(self.fragments)
+            .filter(|chunk| !chunk.is_empty())
     }
 
     /// Count all remaining bytes, consuming the cursor.
