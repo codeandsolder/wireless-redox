@@ -1907,3 +1907,54 @@ fn assert_lmac_payload(
     }
     Ok(())
 }
+
+#[test]
+fn lmac_worker_inventory_preserves_unclaimed_allocations_and_rejects_rebinding()
+-> Result<(), String> {
+    use wireless_ath12k::{
+        dp_lmac::{Error, Kind, Plan, Workers},
+        srng_hw::{self, DmaRegion},
+    };
+    let init = wmi_fixture::plan(PIPE.boot, Endpoint::new(1).ok_or("endpoint")?)?;
+    let hardware = wmi_fixture::hardware(init)?;
+    let memory = lmac_memory(init.chip())?;
+    let initialized = check(check(Plan::new(&hardware, memory))?.initialize(&mut DpIo::default()))?;
+    let mut workers = Workers::new(initialized);
+    assert_eq!(
+        workers.initialized().read_pointers(),
+        hardware.read_pointers()
+    );
+    assert_eq!(
+        workers.initialized().write_pointers(),
+        memory.write_pointers
+    );
+    let kinds = [Kind::Refill, Kind::MonitorBuffer, Kind::MonitorDestination];
+    for (index, kind) in kinds.into_iter().enumerate() {
+        let region = memory.rings[index];
+        assert_eq!(
+            workers.claim(STALE.boot, kind, region),
+            Err(Error::WrongBoot)
+        );
+        assert_eq!(
+            workers.claim(PIPE.boot, kind, memory.rings[(index + 1) % 3]),
+            Err(Error::WorkerClaim)
+        );
+        let short = check(DmaRegion::new(region.address(), 4))?;
+        assert_eq!(
+            workers.claim(PIPE.boot, kind, short),
+            Err(Error::Hardware(srng_hw::Error::Extent))
+        );
+        let expected = check(workers.candidate(PIPE.boot, kind, region))?;
+        assert_eq!(check(workers.claim(PIPE.boot, kind, region))?, expected);
+        assert_eq!(
+            workers.candidate(PIPE.boot, kind, region),
+            Err(Error::WorkerClaim)
+        );
+        assert_eq!(
+            workers.claim(PIPE.boot, kind, region),
+            Err(Error::WorkerClaim)
+        );
+        assert_eq!(workers.initialized().rings()[index], expected);
+    }
+    Ok(())
+}
