@@ -6,6 +6,7 @@
 #![no_std]
 
 pub mod ce_hw;
+pub mod ce_irq;
 pub mod ce_owner;
 pub mod ce_profile;
 pub mod ce_wire;
