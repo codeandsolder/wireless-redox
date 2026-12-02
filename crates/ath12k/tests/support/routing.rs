@@ -3,7 +3,7 @@
 use wireless_ath12k::{
     cookie::ConversionPage,
     platform_lifecycle::{Inventory, MAX_DEVICES},
-    rx_route::{Device, Error},
+    rx_route::{Device, Error, Group, LINKS, Link},
 };
 
 pub fn inventory<P: AsRef<[ConversionPage]>>(devices: &[Device<P>]) -> Result<Inventory, Error> {
@@ -18,4 +18,12 @@ pub fn inventory<P: AsRef<[ConversionPage]>>(devices: &[Device<P>]) -> Result<In
         *slot = Some(device.directory.boot());
     }
     Inventory::new(&boots).map_err(|_| Error::InventoryMismatch)
+}
+
+/// Construct a test route from its device fixture without duplicating inventory setup.
+pub fn group<P: AsRef<[ConversionPage]>, const N: usize>(
+    devices: [Device<P>; N],
+    links: [Option<Link>; LINKS],
+) -> Result<Group<P>, Error> {
+    Group::new(&inventory(&devices)?, devices, links)
 }

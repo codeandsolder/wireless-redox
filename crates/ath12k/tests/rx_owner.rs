@@ -192,11 +192,7 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
     ];
     let mut links = [None; LINKS];
     links[5] = Some(Link { device: 1, pdev: 0 });
-    let group = check(Group::new(
-        &check(routing_fixture::inventory(&devices))?,
-        devices,
-        links,
-    ))?;
+    let group = check(routing_fixture::group(devices, links))?;
     let drops = RefCell::new(Vec::new());
     let mut slots_a = (0..512)
         .map(|_| OwnerSlot::<Page<'_>>::vacant())

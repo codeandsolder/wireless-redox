@@ -138,11 +138,7 @@ fn fixture(
     let mut links = [None; LINKS];
     links[1] = Some(Link { device: 0, pdev: 0 });
     links[5] = Some(Link { device: 1, pdev: 1 });
-    let group = check(Group::new(
-        &check(routing_fixture::inventory(&devices))?,
-        devices,
-        links,
-    ))?;
+    let group = check(routing_fixture::group(devices, links))?;
     let mut storage_a = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
     let mut storage_b = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
     let mut pools = [

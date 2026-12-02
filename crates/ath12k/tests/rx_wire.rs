@@ -231,11 +231,7 @@ fn cross_radio_origin_and_paired_conversion_validation() -> Result<(), String> {
     let mut links = [None; LINKS];
     links[2] = Some(Link { device: 0, pdev: 0 });
     links[5] = Some(Link { device: 1, pdev: 1 });
-    let group = check(Group::new(
-        &check(routing_fixture::inventory(&devices))?,
-        devices.clone(),
-        links,
-    ))?;
+    let group = check(routing_fixture::group(devices.clone(), links))?;
     let c = check(Cookie::new(41, 7))?;
     let converted = check(pages_b[0].address(c))?;
     let resolved = check(group.reo(a, reo(c, 0x0010_0000, converted, 5)?))?;
@@ -378,11 +374,7 @@ fn malformed_ring_entries_cannot_become_packet_owners() -> Result<(), String> {
     let devices = [Device { id: 0, directory }];
     let mut links = [None; LINKS];
     links[0] = Some(Link { device: 0, pdev: 0 });
-    let group = check(Group::new(
-        &check(routing_fixture::inventory(&devices))?,
-        devices,
-        links,
-    ))?;
+    let group = check(routing_fixture::group(devices, links))?;
     for length in 0..32 {
         assert_eq!(
             ReoDestination::parse(&[0; 32][..length]),
