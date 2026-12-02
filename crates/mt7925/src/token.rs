@@ -319,6 +319,14 @@ impl<S: Storage> Pool<S> {
         }
     }
 
+    pub(crate) fn prepared_owner(&self, ticket: Ticket) -> Result<&S::Owner, Error> {
+        let index = self.check(ticket)?;
+        match &self.storage.slots()[index].0 {
+            State::Prepared { owner, .. } => Ok(owner),
+            _ => Err(Error::NotPrepared),
+        }
+    }
+
     /// Mark a reservation firmware-visible before the doorbell. This is
     /// fail-retentive if the subsequent doorbell is ambiguous.
     ///

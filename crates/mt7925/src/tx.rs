@@ -26,6 +26,8 @@ pub enum Error<E> {
     Ring(ring::Error<E>),
     /// Token ownership failure.
     Token(token::Error),
+    /// Higher-level packet publication admission failed.
+    Publication(E),
     /// Ring or token metadata disagrees with the publication inventory.
     Inconsistent,
 }
@@ -64,6 +66,41 @@ enum State {
     Open,
     Faulted,
     Draining,
+}
+
+/// Higher-level ownership that must be armed with the data-ring doorbell.
+///
+/// The caller serializes the whole publication against its evidence sources.
+/// Validation must not mutate reservations; arm/rollback operate on exactly
+/// the original owner. Any inconsistency after arming faults the queue.
+pub trait Publication<T, E> {
+    /// Validate one original staged owner without changing state.
+    ///
+    /// # Errors
+    /// The owner's higher-level reservation is not ready to publish.
+    fn validate(&mut self, owner: &T) -> Result<(), E>;
+    /// Arm one validated reservation before producer publication.
+    ///
+    /// # Errors
+    /// The previously validated owner became inconsistent.
+    fn arm(&mut self, owner: &T) -> Result<(), E>;
+    /// Undo publication after a definite pre-doorbell failure.
+    ///
+    /// # Errors
+    /// The reservation could not be restored to prepared state.
+    fn rollback(&mut self, owner: &T) -> Result<(), E>;
+}
+
+impl<T, E> Publication<T, E> for () {
+    fn validate(&mut self, _: &T) -> Result<(), E> {
+        Ok(())
+    }
+    fn arm(&mut self, _: &T) -> Result<(), E> {
+        Ok(())
+    }
+    fn rollback(&mut self, _: &T) -> Result<(), E> {
+        Ok(())
+    }
 }
 
 /// Exclusive data TX owner; serialize staging, publication and both
@@ -196,6 +233,12 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
             .map_err(|error| self.token_failure(error))
     }
 
+    /// Whether ordinary staging and publication remain permitted.
+    #[must_use = "roll back only a definite pre-doorbell failure"]
+    pub fn is_open(&self) -> bool {
+        self.state == State::Open && !self.ring.is_faulted()
+    }
+
     /// Publish the complete staged batch with one WFDMA producer update.
     /// Mark every token first. If the pre-doorbell barrier fails, restore
     /// prepared state and retain the staged batch for retry/cancellation.
@@ -203,7 +246,10 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
     ///
     /// # Errors
     /// Ring/backend failure or an inconsistent token/descriptor inventory.
-    pub fn publish(&mut self) -> Result<usize, Error<B::Error>> {
+    pub fn publish(
+        &mut self,
+        publication: &mut impl Publication<P::Owner, B::Error>,
+    ) -> Result<usize, Error<B::Error>> {
         self.require_open()?;
         let count = self.ring.queued() - self.ring.published();
         if self.ring.staged_owners().count() != count {
@@ -211,12 +257,27 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
             return Err(Error::Inconsistent);
         }
         for ticket in self.ring.staged_owners().copied() {
-            if let Err(error) = self.tokens.check_prepared(ticket) {
-                self.state = State::Faulted;
-                return Err(Error::Token(error));
-            }
+            let owner = match self.tokens.prepared_owner(ticket) {
+                Ok(owner) => owner,
+                Err(error) => {
+                    self.state = State::Faulted;
+                    return Err(Error::Token(error));
+                }
+            };
+            publication.validate(owner).map_err(Error::Publication)?;
         }
         for ticket in self.ring.staged_owners().copied() {
+            let owner = match self.tokens.prepared_owner(ticket) {
+                Ok(owner) => owner,
+                Err(error) => {
+                    self.state = State::Faulted;
+                    return Err(Error::Token(error));
+                }
+            };
+            if let Err(error) = publication.arm(owner) {
+                self.state = State::Faulted;
+                return Err(Error::Publication(error));
+            }
             if let Err(error) = self.tokens.publish(ticket) {
                 self.state = State::Faulted;
                 return Err(Error::Token(error));
@@ -236,6 +297,17 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
                         if let Err(error) = self.tokens.undo_publish(ticket) {
                             self.state = State::Faulted;
                             return Err(Error::Token(error));
+                        }
+                        let owner = match self.tokens.prepared_owner(ticket) {
+                            Ok(owner) => owner,
+                            Err(error) => {
+                                self.state = State::Faulted;
+                                return Err(Error::Token(error));
+                            }
+                        };
+                        if let Err(error) = publication.rollback(owner) {
+                            self.state = State::Faulted;
+                            return Err(Error::Publication(error));
                         }
                     }
                 }

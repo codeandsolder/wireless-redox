@@ -11,11 +11,12 @@ use wireless_ieee80211::scatter::Span;
 use wireless_mt7925::{
     descriptor::{Buffer, TX_POINTER_LEN_MAX, TX_POINTER_SEGMENTS},
     mac_rx::{self, Metadata},
-    mac_tx::{self, Descriptor, Request},
+    mac_tx::{self, Descriptor, Flags, Request},
     mac_txs::{Reports, Status},
     pci::RingKind,
     rx::{self, PacketKind},
     session::Epoch,
+    status,
     token::{self, ReserveError},
     tx::{self, StageError},
 };
@@ -26,6 +27,23 @@ pub(crate) struct Packet<T> {
     pub(crate) request: Request,
     pub(crate) fragments: [Option<CpuPacket>; TX_POINTER_SEGMENTS],
     pub(crate) account: T,
+    pub(crate) station: status::Station,
+    pub(super) lease: Option<Lease>,
+}
+
+/// Exactly one admitted station lease for each staged packet.
+pub(super) enum Lease {
+    Tracked(status::Ticket),
+    Untracked(status::Untracked),
+}
+
+impl Lease {
+    pub(super) fn station(&self) -> status::Station {
+        match self {
+            Self::Tracked(ticket) => ticket.station(),
+            Self::Untracked(lease) => lease.station(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -42,12 +60,52 @@ pub(crate) struct Mapped<T> {
     fragments: [Option<Tx>; TX_POINTER_SEGMENTS],
     metadata: Tx,
     account: T,
+    station: status::Station,
+    lease: Option<Lease>,
 }
 
 type Preparation<T> = core::result::Result<(Mapped<T>, Buffer), (PrepareError, Packet<T>)>;
 
 impl<T> Packet<T> {
+    pub(crate) fn new(
+        mut request: Request,
+        station: status::Station,
+        fragments: [Option<CpuPacket>; TX_POINTER_SEGMENTS],
+        account: T,
+    ) -> Self {
+        request.pid = if request.flags.has(Flags::NO_ACK) {
+            0
+        } else {
+            1
+        };
+        Self {
+            request,
+            fragments,
+            account,
+            station,
+            lease: None,
+        }
+    }
+
     fn descriptor(&self) -> core::result::Result<Descriptor, PrepareError> {
+        let valid = match self.lease.as_ref() {
+            Some(Lease::Tracked(ticket)) => {
+                ticket.pid() == self.request.pid && !self.request.flags.has(Flags::NO_ACK)
+            }
+            Some(Lease::Untracked(_)) => {
+                self.request.pid == u8::from(!self.request.flags.has(Flags::NO_ACK))
+            }
+            None => false,
+        };
+        if !valid
+            || self
+                .lease
+                .as_ref()
+                .is_none_or(|lease| lease.station() != self.station)
+            || self.station.wlan != self.request.wlan
+        {
+            return Err(PrepareError::Geometry);
+        }
         let mut slices = [&[][..]; TX_POINTER_SEGMENTS];
         let mut pointers = 0;
         for (index, packet) in self.fragments.iter().enumerate() {
@@ -122,6 +180,8 @@ impl<T> Packet<T> {
                     fragments: mappings,
                     metadata: metadata.owner,
                     account: self.account,
+                    station: self.station,
+                    lease: self.lease,
                 },
                 metadata.buffer,
             )),
@@ -134,6 +194,13 @@ impl<T> Packet<T> {
 }
 
 impl<T> Mapped<T> {
+    pub(super) fn lease(&self) -> Option<&Lease> {
+        self.lease.as_ref()
+    }
+    pub(super) fn station(&self) -> status::Station {
+        self.station
+    }
+
     /// Recover original CPU packet owners only after terminal completion,
     /// known-unpublished cancellation, or matching fenced retirement.
     pub(crate) fn into_packet(self) -> Packet<T> {
@@ -142,12 +209,16 @@ impl<T> Mapped<T> {
             fragments,
             metadata,
             account,
+            station,
+            lease,
         } = self;
         drop(metadata);
         Packet {
             request,
             fragments: fragments.map(|mapping| mapping.map(Tx::into_cpu)),
             account,
+            station,
+            lease,
         }
     }
 }
@@ -159,6 +230,7 @@ pub(crate) enum SubmitProblem {
     Prepare(PrepareError),
     Descriptor(wireless_mt7925::ring::Error<Error>),
     Geometry,
+    Status(status::Error),
 }
 
 /// A definite failure returns the original CPU packet. If the queue
@@ -173,7 +245,7 @@ impl<T, C: Completions<Mapped<T>>> TxService<Mapped<T>, C> {
     /// Stage one actual skb packet. Existing staged packets may share the
     /// next producer update. No payload mapping occurs until a token and
     /// a descriptor are available.
-    pub(crate) fn stage_packet(
+    pub(super) fn stage_packet(
         &self,
         device: &DeviceRef,
         packet: Packet<T>,
