@@ -361,7 +361,7 @@ impl Descriptor {
             words[3] |= 1 << 28;
             words[3] &= !(1 << 5);
         }
-        words[6] = 1 << 4;
+        words[6] = (1 << 4) | (1 << 2);
         if request.link.is_some() && (!link.mld || (0x10..=0x12).contains(&queue)) {
             words[6] |= 1 << 3;
         }

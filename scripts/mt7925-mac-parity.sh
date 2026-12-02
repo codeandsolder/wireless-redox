@@ -32,5 +32,16 @@ sed -n '/^mt7925_mac_write_txwi(/,/^}/p' mt7925/mac.c >> helpers.inc
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example mac_reference > "$work/rust-values"
-cmp "$work/c-values" "$work/rust-values"
+if ! cmp "$work/c-values" "$work/rust-values"; then
+    byte=$(cmp -l "$work/c-values" "$work/rust-values" | awk 'NR == 1 { print $1; exit }')
+    if [ -n "$byte" ]; then
+        record=$(( (byte - 1) / 32 ))
+        printf 'First differing descriptor: case %s\n' "$record"
+        for stream in c-values rust-values; do
+            printf '%s: ' "$stream"
+            od -An -tx4 -j "$((record * 32))" -N 32 "$work/$stream"
+        done
+    fi
+    exit 1
+fi
 printf 'MT7925 PCIe MAC TX descriptor parity (65536 cases) passed.\n'

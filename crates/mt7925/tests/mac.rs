@@ -52,7 +52,7 @@ fn native_qos_mlo_and_injected_sequence() -> Result<(), mac_tx::Error> {
         (15 << 11) | 0x23,
         0,
         0,
-        0x10,
+        0x14,
         0,
     ];
     for split in 0..=packet.len() {
@@ -91,7 +91,7 @@ fn management_beacon_bip_and_bar() -> Result<(), mac_tx::Error> {
     assert_eq!(words[0], 0x44 | (3 << 23) | (0x12 << 25));
     assert_eq!(words[1] >> 31, 1);
     assert_eq!(words[3], (1 << 28) | (0x1f << 11) | 0x10);
-    assert_eq!(words[6], (23 << 16) | 0x18);
+    assert_eq!(words[6], (23 << 16) | 0x1c);
     let mut action = native(0x00d0, 26, true);
     action[24..].copy_from_slice(&[3, 0]);
     let words = Descriptor::encode(
