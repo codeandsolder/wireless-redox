@@ -513,3 +513,175 @@ fn different_wbm_error_codes_cannot_form_one_chain() -> Result<(), String> {
         },
     )
 }
+
+struct ProcessIo {
+    queue: Queue,
+    delivered: Vec<(u8, u16, usize)>,
+    rejected: usize,
+    fail_sync: Option<usize>,
+}
+
+impl rx_poll::Io for ProcessIo {
+    type Packet = Page;
+    type Error = ();
+
+    fn claim(&mut self, resolved: wireless_ath12k::rx_route::Resolved) -> Result<Reaped<Page>, ()> {
+        let next = self.queue.front().ok_or(())?;
+        if next.identity().cookie != resolved.cookie()
+            || next.origin() != resolved.origin()
+            || next.event() != resolved.event()
+        {
+            return Err(());
+        }
+        self.queue.pop_front().ok_or(())
+    }
+
+    fn synchronize(
+        &mut self,
+        packet: &mut Page,
+        _: wireless_ath12k::rx_owner::Mapping,
+    ) -> Result<(), ()> {
+        if self.fail_sync == Some(packet.id) {
+            return Err(());
+        }
+        packet.descriptor[16..20].copy_from_slice(&2000u32.to_le_bytes());
+        packet.descriptor[44..48].copy_from_slice(&(1u32 << 31).to_le_bytes());
+        Ok(())
+    }
+
+    fn bytes(packet: &Page) -> &[u8] {
+        &packet.descriptor
+    }
+
+    fn deliver(
+        &mut self,
+        packet: wireless_ath12k::rx_msdu::Packet<'_, Page>,
+        _: wireless_ath12k::rx_compact::Metadata,
+    ) {
+        self.delivered
+            .push((packet.origin().device, packet.length(), packet.len()));
+    }
+
+    fn rejected(&mut self, _: rx_poll::Failure<()>) {
+        self.rejected += 1;
+    }
+}
+
+fn records(
+    group: &Group<&[ConversionPage]>,
+    queue: &Queue,
+) -> Result<Vec<Option<wireless_ath12k::dp_poll::RxRecord>>, String> {
+    queue
+        .iter()
+        .map(|buffer| {
+            let wireless_ath12k::rx_route::Event::Reo(entry) = buffer.event() else {
+                return Err("expected REO".to_owned());
+            };
+            Ok(Some(wireless_ath12k::dp_poll::RxRecord::Packet(check(
+                group.reo(boot(1)?, entry),
+            )?)))
+        })
+        .collect()
+}
+
+#[test]
+fn copied_rx_prefix_survives_poll_boundary_and_preserves_origin_debt() -> Result<(), String> {
+    fixture(&[normal(1, 5), normal(1, 2)], |group, queue, drops| {
+        let mut records = records(group, &queue)?;
+        let mut io = ProcessIo {
+            queue,
+            delivered: Vec::new(),
+            rejected: 0,
+            fail_sync: None,
+        };
+        let mut assembler = check(Assembler::new(scratch(2)))?;
+        let mut debt = rx_poll::Debt::default();
+        for index in 0..2 {
+            let mut budget = Budget::new(1, 1);
+            let result = check(rx_poll::process(
+                &mut budget,
+                group,
+                &mut assembler,
+                &mut records[index..=index],
+                &mut io,
+            ))?;
+            assert_eq!(result.claimed, 1);
+            assert_eq!(
+                result.assembled,
+                u32::try_from(index).map_err(|error| error.to_string())?
+            );
+            check(debt.absorb(&mut budget))?;
+            check(debt.absorb(&mut budget))?;
+            assert_eq!(
+                debt.outstanding()[1],
+                u32::try_from(index).map_err(|error| error.to_string())? + 1
+            );
+        }
+        assert_eq!(io.delivered, [(1, 2000, 2)]);
+        assert_eq!(*drops.borrow(), [0, 1]);
+        assert_eq!(io.rejected, 0);
+        check(debt.posted(1, 1))?;
+        assert_eq!(debt.outstanding()[1], 1);
+        assert!(debt.posted(1, 2).is_err());
+        assert_eq!(debt.outstanding()[1], 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn failed_sync_still_earns_refill_and_discards_the_incomplete_chain() -> Result<(), String> {
+    fixture(&[normal(1, 5), normal(1, 2)], |group, queue, drops| {
+        let mut records = records(group, &queue)?;
+        let mut io = ProcessIo {
+            queue,
+            delivered: Vec::new(),
+            rejected: 0,
+            fail_sync: Some(1),
+        };
+        let mut assembler = check(Assembler::new(scratch(2)))?;
+        let mut budget = Budget::new(1, 2);
+        let result = check(rx_poll::process(
+            &mut budget,
+            group,
+            &mut assembler,
+            &mut records,
+            &mut io,
+        ))?;
+        assert_eq!(result.claimed, 2);
+        assert_eq!(result.assembled, 0);
+        assert_eq!(result.rejected, 1);
+        assert_eq!(budget.refill()[1], 2);
+        assert_eq!(budget.completed(), 1);
+        assert_eq!(io.rejected, 1);
+        assert!(io.delivered.is_empty());
+        assert!(assembler.ends().is_none());
+        assert_eq!(*drops.borrow(), [0, 1]);
+        Ok(())
+    })
+}
+
+#[test]
+fn exception_chain_charges_every_origin_even_when_packet_quota_is_one() -> Result<(), String> {
+    fixture(
+        &[normal(1, 5), normal(1, 2), normal(0, 3)],
+        |_, queue, _| {
+            let chain = queue.into_iter().map(Some).collect::<Vec<_>>();
+            let mut budget = Budget::new(1, 1);
+            check(budget.record_exception(&chain))?;
+            assert_eq!(budget.consumed(), 1);
+            assert_eq!(budget.completed(), 1);
+            assert_eq!(budget.refill()[0], 1);
+            assert_eq!(budget.refill()[1], 2);
+            let mut debt = rx_poll::Debt::default();
+            check(debt.add(1, u32::MAX))?;
+            assert_eq!(debt.absorb(&mut budget), Err(rx_poll::Error::Overflow));
+            assert_eq!(debt.outstanding()[0], 0);
+            assert_eq!(budget.refill()[0], 1);
+            check(debt.posted(1, 2))?;
+            check(debt.absorb(&mut budget))?;
+            assert_eq!(debt.outstanding()[0], 1);
+            assert_eq!(debt.outstanding()[1], u32::MAX);
+            Ok(())
+        },
+    )
+}
