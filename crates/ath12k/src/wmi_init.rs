@@ -106,7 +106,7 @@ impl Radio {
                 if candidates.next().is_some() {
                     return Err(Error::DuplicateMode);
                 }
-                if mode.phy_map.count_ones() == 1 {
+                if mode.phy_map.is_power_of_two() {
                     selected = Some(mode);
                     break;
                 }
