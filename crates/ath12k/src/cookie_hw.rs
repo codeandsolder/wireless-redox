@@ -183,6 +183,7 @@ impl GroupLayout {
 }
 
 /// Allocation backend for an immutable SPT and its per-device DMA views.
+///
 /// Owners must release their unpublished resources on destruction; the
 /// platform arms the complete inventory before advertising it to hardware.
 pub trait PageIo {
@@ -229,6 +230,10 @@ impl<R, V> MappedPage<R, V> {
     }
 }
 
+/// Result of acquiring one backend-owned SPT and its device mappings.
+pub type Acquired<B> =
+    Result<MappedPage<<B as PageIo>::Ram, <B as PageIo>::View>, MapError<<B as PageIo>::Error>>;
+
 impl GroupLayout {
     /// Acquire exactly one immutable RAM page and all required DMA views.
     /// TX is local; RX is mapped on every member of the physical group.
@@ -241,7 +246,7 @@ impl GroupLayout {
         boot: BootIdentity,
         index: u16,
         io: &mut B,
-    ) -> Result<MappedPage<B::Ram, B::View>, MapError<B::Error>> {
+    ) -> Acquired<B> {
         let (source, layout) = self
             .members()
             .enumerate()

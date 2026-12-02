@@ -518,7 +518,7 @@ fn actual_page_acquisition_maps_each_rx_view_and_rolls_back_before_free() -> Res
     let owner = checked(group.allocate_page(layout.boot, index, &mut io))?;
     let meta = owner.metadata();
     assert_eq!(meta.local.region().address(), 8192);
-    assert_eq!(meta.partners, [Some(spt(4096)?), None, Some(spt(12288)?)]);
+    assert_eq!(meta.partners, [Some(spt(4096)?), None, Some(spt(12_288)?)]);
     assert_eq!(
         *io.trace.borrow(),
         [
