@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Device-wide station control owner; status storage uses the same identities.
+//!
+//! The registry lock is never held across an MCU transaction or callback.
+//! Caller serializes control operations and quiesces packet ownership before
+//! beginning update/removal. RX resolves only active records.
+
+use core::num::NonZeroU64;
+use kernel::{
+    prelude::*,
+    sync::{Arc, Mutex},
+};
+use wireless_mt7925::{
+    boot, control, dma_link,
+    session::Epoch,
+    station::{self, Operation, Outcome, Phase, Record, Registry, Ticket},
+    status::{self, Station},
+};
+
+use super::{
+    mt7925::ReceiveSink,
+    mt7925_inbox::Events,
+    mt7925_service::Engine,
+    mt7925_setup::Context,
+    mt7925_status::{Delivery, StationFence, StatusService},
+};
+
+#[derive(Debug)]
+pub(crate) enum Failure {
+    Registry(station::Error),
+    Status(status::Error),
+    Kernel(Error),
+    Control(control::Error),
+    Hardware(boot::Error<Error>),
+    Firmware(control::Failure<dma_link::Error<Error, Error>>),
+}
+
+impl From<station::Error> for Failure {
+    fn from(error: station::Error) -> Self {
+        Self::Registry(error)
+    }
+}
+impl From<status::Error> for Failure {
+    fn from(error: status::Error) -> Self {
+        Self::Status(error)
+    }
+}
+
+#[pin_data]
+pub(crate) struct Stations<T: Send + 'static, C: Delivery<T>> {
+    status: Arc<StatusService<T, C>>,
+    #[pin]
+    registry: Mutex<Registry>,
+    #[pin]
+    operation: Mutex<()>,
+}
+
+impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
+    pub(crate) fn allocate(epoch: Epoch, status: Arc<StatusService<T, C>>) -> Result<Arc<Self>> {
+        if status.epoch() != epoch {
+            return Err(EINVAL);
+        }
+        Arc::pin_init(
+            pin_init!(Self {
+                status,
+                operation <- kernel::new_mutex!((), "mt7925-station-operation"),
+                registry <- kernel::new_mutex!(Registry::new(epoch), "mt7925-stations"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    pub(crate) fn reserve_global(&self) -> core::result::Result<Station, Failure> {
+        let _operation = self.operation.lock();
+        Ok(self.registry.lock().reserve_global()?)
+    }
+
+    pub(crate) fn reserve_interface(&self) -> core::result::Result<Station, Failure> {
+        let _operation = self.operation.lock();
+        Ok(self.registry.lock().reserve_interface()?)
+    }
+
+    pub(crate) fn reserve_peer(
+        &self,
+        interface: Station,
+        peer: NonZeroU64,
+        link: u8,
+    ) -> core::result::Result<Station, Failure> {
+        let _operation = self.operation.lock();
+        Ok(self.registry.lock().reserve_peer(interface, peer, link)?)
+    }
+
+    pub(crate) fn cancel(&self, station: Station) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        Ok(self.registry.lock().cancel(station)?)
+    }
+
+    pub(crate) fn active(&self, epoch: Epoch, wlan: u16) -> Option<Record> {
+        self.registry.lock().active(epoch, wlan)
+    }
+
+    pub(crate) fn close(&self, station: Station) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        let mut registry = self.registry.lock();
+        registry.close(station)?;
+        // Both admission gates are now closed under registry -> status lock
+        // order. Existing tokens/status callbacks can still retire.
+        self.status.close_station(station)?;
+        Ok(())
+    }
+
+    /// Reserve a firmware operation; the returned ticket does not borrow
+    /// the registry. Never hold this lock while waiting for firmware.
+    pub(crate) fn begin(
+        &self,
+        station: Station,
+        operation: Operation,
+    ) -> core::result::Result<Ticket, Failure> {
+        let _operation = self.operation.lock();
+        if operation != Operation::Install {
+            self.status.quiesced(station)?;
+        }
+        Ok(self.registry.lock().begin(station, operation)?)
+    }
+
+    /// Construct immutable command payloads under the registry lock. The
+    /// callback must not perform blocking firmware operations or reenter us.
+    pub(crate) fn encode<R>(&self, encode: impl FnOnce(&Registry) -> R) -> R {
+        encode(&self.registry.lock())
+    }
+
+    /// Abort a reservation which has never been submitted.
+    pub(crate) fn abort(&self, ticket: Ticket) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        Ok(self
+            .registry
+            .lock()
+            .complete(ticket, Outcome::Unpublished)?)
+    }
+
+    /// Execute a whole validated batch under the device's MCU command owner.
+    /// RX/status callbacks can use the registry during firmware waits.
+    pub(crate) fn program<EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        context: &Context,
+        engine: &Engine<EV, S, D, F>,
+        ticket: Ticket,
+        requests: &[control::Request<'_>],
+    ) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        let plan = control::Plan::new(&self.registry.lock(), ticket, requests)
+            .map_err(Failure::Control)?;
+        if !context.ready_for(ticket.station().epoch) {
+            return Err(Failure::Hardware(boot::Error::WrongEpoch));
+        }
+        if ticket.operation() == Operation::Install
+            && let Err(error) = context.clear_station_counters(ticket.station())
+        {
+            self.registry.lock().complete(ticket, Outcome::Failed)?;
+            return Err(Failure::Hardware(error));
+        }
+        let result = engine.command(|transport| plan.execute(transport));
+        let outcome = match &result {
+            Ok(Ok(())) => Outcome::Accepted,
+            Ok(Err(failure)) => failure.outcome,
+            Err(_) => Outcome::Unpublished,
+        };
+        if outcome == Outcome::Accepted
+            && ticket.operation() == Operation::Remove
+            && let Err(error) = context.clear_station_counters(ticket.station())
+        {
+            self.registry.lock().complete(ticket, Outcome::Failed)?;
+            return Err(Failure::Hardware(error));
+        }
+        self.registry.lock().complete(ticket, outcome)?;
+        result.map_err(Failure::Kernel)?.map_err(Failure::Firmware)
+    }
+
+    /// The global station is reserved by firmware startup, not STA_REC.
+    pub(crate) fn prepare_global(
+        &self,
+        context: &Context,
+        station: Station,
+    ) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        let mut registry = self.registry.lock();
+        if registry.record(station)?.kind != station::Kind::Global
+            || !context.ready_for(station.epoch)
+        {
+            return Err(station::Error::Phase.into());
+        }
+        let ticket = registry.begin(station, Operation::Install)?;
+        Ok(registry.complete(ticket, Outcome::Accepted)?)
+    }
+
+    pub(crate) fn cancel_close(&self, station: Station) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        Ok(self.registry.lock().cancel_close(station)?)
+    }
+
+    /// The caller has installed all link/key/queue state before opening the
+    /// status and RX admission gates. The status pool is never replaced
+    /// during reconfiguration of the same incarnation.
+    pub(crate) fn activate(&self, station: Station) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        let mut registry = self.registry.lock();
+        registry.check_activation(station)?;
+        let phase = registry.record(station)?.phase;
+        let result = match phase {
+            Phase::Prepared => self.status.register(station).map_err(Failure::Kernel),
+            Phase::Reconfigured => self.status.reopen_station(station).map_err(Failure::Status),
+            _ => return Err(station::Error::Phase.into()),
+        };
+        if let Err(error) = result {
+            if !matches!(error, Failure::Status(status::Error::Busy)) {
+                registry.fail_prepared(station)?;
+            }
+            return Err(error);
+        }
+        if let Err(error) = registry.activate(station) {
+            self.status.close_station(station)?;
+            registry.fail_prepared(station)?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Remove status owners and release the WCID only after the external
+    /// fence. Status retirement can invoke callbacks, so the registry lock
+    /// is deliberately not retained across it.
+    ///
+    /// # Safety
+    /// The caller serialized this removal; firmware deletion is complete,
+    /// all submissions and tokens are retired, and all prior WCID RX/TXS
+    /// events have been drained before calling this method.
+    pub(crate) unsafe fn release_after_fence(
+        &self,
+        station: Station,
+    ) -> core::result::Result<(), Failure> {
+        if self.registry.lock().record(station)?.phase != Phase::Retired {
+            return Err(station::Error::Phase.into());
+        }
+        // SAFETY: the caller provides the exact station fence described above.
+        let fence = unsafe { StationFence::after_platform_fence(station) };
+        self.status.remove_station(fence)?;
+        self.registry.lock().release_after_fence(station)?;
+        Ok(())
+    }
+}

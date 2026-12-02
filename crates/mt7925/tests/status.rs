@@ -349,3 +349,24 @@ fn untracked_packets_also_hold_station_incarnation_until_retirement() -> Result<
     first.finish_after_fence()?;
     Ok(())
 }
+
+#[test]
+fn quiesced_reopen_retains_pid_quarantine() -> Result<(), Error> {
+    let key = station(1, 1, 1)?;
+    let mut pool = pool::<1>(key)?;
+    let ticket = pool.reserve()?;
+    pool.publish(ticket)?;
+    pool.close();
+    assert_eq!(pool.reopen_quiesced(), Err(Error::Busy));
+    pool.retire(ticket, 1, 0)
+        .map_err(|failure| failure.reason)?;
+    assert!(pool.expire_one(status::TIMEOUT_MS).is_some());
+    pool.reopen_quiesced()?;
+    assert_eq!(pool.reserve(), Err(Error::Full));
+    assert_eq!(
+        pool.report(key.epoch, wire(ticket, false), status::TIMEOUT_MS + 1),
+        Observation::Late
+    );
+    assert_ne!(pool.reserve()?, ticket);
+    Ok(())
+}

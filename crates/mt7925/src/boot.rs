@@ -102,6 +102,10 @@ pub enum Phase {
     DownloadReady,
     /// Wait for N9 firmware readiness after RAM start.
     FirmwareReady,
+    /// Wait for the station-table update engine to become idle.
+    WtblIdle,
+    /// Wait for the station admission-counter clear to finish.
+    WtblUpdate,
 }
 
 /// Identification read from device registers before reset.
@@ -136,6 +140,8 @@ pub enum Error<E> {
     ReinitRequired,
     /// The named handshake did not finish within its polling budget.
     Timeout(Phase),
+    /// Station index lies outside the hardware table.
+    InvalidStation,
     /// The absolute deadline cannot be represented.
     ClockOverflow,
 }
@@ -164,6 +170,52 @@ pub struct Boot {
 }
 
 impl Boot {
+    /// Clear admission counters for a quiesced station in this epoch.
+    /// The caller serializes all WTBL operations; this is not a station fence.
+    ///
+    /// # Errors
+    /// Device is not ready, index or epoch is invalid, or the update fails.
+    pub fn clear_station_counters<C: Control, T: Time>(
+        &self,
+        control: &mut C,
+        time: &mut T,
+        station: crate::status::Station,
+    ) -> Result<(), Error<C::BusError>> {
+        const BUSY: u32 = 1 << 31;
+        const CLEAR: u32 = 1 << 14;
+        if self.state != State::Ready {
+            return Err(Error::State(self.state));
+        }
+        if self.epoch != Some(station.epoch) || control.epoch() != station.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        if usize::from(station.wlan) >= crate::status::STATION_COUNT {
+            return Err(Error::InvalidStation);
+        }
+        require_running(control)?;
+        let address = Address::Physical(0x820d_4380);
+        // The mt76 reference uses a 5000-microsecond polling budget.
+        // Sleep between polls rather than holding an IRQ-safe lock.
+        if !poll(control, time, address, BUSY, 0, 5)? {
+            return Err(Error::Timeout(Phase::WtblIdle));
+        }
+        control.transaction(|regs, _| {
+            let old = read_register(regs, address)?;
+            if old & BUSY != 0 {
+                return Err(Error::Timeout(Phase::WtblIdle));
+            }
+            regs.write(
+                address,
+                (old & !(0xfff | CLEAR)) | CLEAR | u32::from(station.wlan),
+            )
+            .map_err(Error::Register)
+        })?;
+        if !poll(control, time, address, BUSY, 0, 5)? {
+            return Err(Error::Timeout(Phase::WtblUpdate));
+        }
+        Ok(())
+    }
+
     /// Create the cold boot owner for a unique device instance.
     #[must_use = "retain a single boot owner per device"]
     pub const fn new(device: NonZeroU64) -> Self {
