@@ -21,6 +21,17 @@ pub enum Chip {
     Qcn6432,
 }
 
+impl Chip {
+    /// Physical WMI endpoint count from the corresponding hardware profile.
+    /// Both Wave 7 chips use one radio per `SoC`; MLO spans device instances.
+    #[must_use = "derive HTC startup from the selected hardware profile"]
+    pub const fn wmi_endpoints(self) -> u8 {
+        match self {
+            Self::Ipq5332 | Self::Qcn6432 => 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
     Source,
