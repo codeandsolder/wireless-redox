@@ -735,18 +735,24 @@ impl<'a> Boot<'a> {
     ///
     /// # Errors
     /// Rejects stale callbacks, nonrunning firmware, invalid pipe or credit geometry.
+    /// A rejected event stays in the input for later admission or explicit disposal.
     pub fn start_transport(
         &mut self,
         origin: Identity,
-        ready: htc::Ready,
+        ready: &mut Option<transport::ReadyEvent>,
         wmi_count: u8,
     ) -> Result<transport::Transport, Error> {
         let pipes = self.service_pipes(origin, htc::Service::CONTROL)?;
         if self.transport_started {
             return Err(Error::TransportStarted);
         }
-        let transport = transport::Transport::new(origin.boot, ready, wmi_count, pipes)
+        let event = ready
+            .as_ref()
+            .ok_or(Error::Transport(transport::Error::InvalidReady))?;
+        let transport = event
+            .transport(origin.boot, wmi_count, pipes)
             .map_err(Error::Transport)?;
+        *ready = None;
         self.transport_started = true;
         Ok(transport)
     }

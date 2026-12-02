@@ -132,6 +132,74 @@ pub enum Inbound<'a> {
     Discard,
 }
 
+/// A validated, not-yet-consumed firmware Ready event from the control CE.
+/// Owns its decoded credit reports so the receive skb can be retired
+/// before the boot controller completes the HIF startup handshake.
+#[derive(Debug)]
+pub struct ReadyEvent {
+    boot: BootIdentity,
+    pipe: u8,
+    ready: Ready,
+    credits: [u32; htc::ENDPOINT_COUNT as usize],
+}
+
+impl ReadyEvent {
+    /// Decode the complete synchronized HTC control frame.
+    ///
+    /// # Errors
+    /// Rejects malformed headers/trailers, noncontrol endpoints and
+    /// control messages other than Ready.
+    pub fn parse(boot: BootIdentity, pipe: u8, bytes: &[u8]) -> Result<Self, Error> {
+        let frame = htc::Frame::parse(bytes)?;
+        if frame.header.endpoint != Endpoint::CONTROL {
+            return Err(Error::InvalidReady);
+        }
+        let htc::Control::Ready(ready) = htc::Control::parse(frame.payload)? else {
+            return Err(Error::InvalidReady);
+        };
+        let mut credits = [0u32; htc::ENDPOINT_COUNT as usize];
+        for report in frame.trailer.credits() {
+            let count = &mut credits[usize::from(report.endpoint.get())];
+            *count = count
+                .checked_add(u32::from(report.count))
+                .ok_or(Error::CreditOverflow)?;
+        }
+        Ok(Self {
+            boot,
+            pipe,
+            ready,
+            credits,
+        })
+    }
+
+    /// Check the acknowledged boot and actual CE route before creating
+    /// the transport, applying the Ready frame's credit trailer once.
+    ///
+    /// # Errors
+    /// Rejects stale generations, wrong pipes and invalid credit geometry.
+    pub(crate) fn transport(
+        &self,
+        boot: BootIdentity,
+        wmi_count: u8,
+        control_pipes: (u8, u8),
+    ) -> Result<Transport, Error> {
+        if self.boot != boot {
+            return Err(Error::WrongBoot);
+        }
+        if self.pipe != control_pipes.1 {
+            return Err(Error::WrongPipe);
+        }
+        let mut transport = Transport::new(boot, self.ready, wmi_count, control_pipes)?;
+        for (state, credits) in transport.endpoints.iter_mut().zip(self.credits) {
+            state.available = state
+                .available
+                .checked_add(credits)
+                .ok_or(Error::CreditOverflow)?;
+        }
+        Ok(transport)
+    }
+}
+
 /// Fixed-size endpoint state, initialized from the HTC ready event.
 #[derive(Debug)]
 pub struct Transport {
@@ -437,7 +505,11 @@ impl Transport {
         let message = if frame.payload.is_empty() {
             Inbound::Credits
         } else if endpoint == Endpoint::CONTROL {
-            Inbound::Control(htc::Control::parse(frame.payload)?)
+            let control = htc::Control::parse(frame.payload)?;
+            if matches!(control, htc::Control::Ready(_)) {
+                return Err(Error::InvalidReady);
+            }
+            Inbound::Control(control)
         } else {
             Inbound::Service {
                 endpoint,
