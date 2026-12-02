@@ -254,7 +254,7 @@ impl Packet {
     }
 }
 
-fn table(keys: &mut Keys<Vec<u8>>) -> KeyTables<'_, Vec<u8>> {
+const fn table(keys: &mut Keys<Vec<u8>>) -> KeyTables<'_, Vec<u8>> {
     KeyTables {
         pairwise: Some(keys),
         group: None,
@@ -413,6 +413,41 @@ fn station_wide_reorder_precedes_replay_and_rejects_stale_link_and_key() -> Resu
     Ok(())
 }
 
+fn verify_split_assembly(
+    first_part: Part<'_>,
+    middle_part: Part<'_>,
+    last_part: Part<'_>,
+    wrong_pn: Part<'_>,
+) -> Result<(), String> {
+    let limits = Limits {
+        parts: NonZeroU16::new(3).ok_or("parts")?,
+        bytes: NonZeroU32::new(1024).ok_or("bytes")?,
+    };
+    let mut assembly = Assembly::new(limits);
+    assert_eq!(
+        assembly.push(middle_part.binding),
+        Err(rx_admission::AssemblyError::Boundary)
+    );
+    assert_eq!(check(assembly.push(first_part.binding))?, Progress::Pending);
+    assert_eq!(
+        check(assembly.push(middle_part.binding))?,
+        Progress::Pending
+    );
+    assert_eq!(
+        assembly.push(wrong_pn.binding),
+        Err(rx_admission::AssemblyError::Binding)
+    );
+    assert_eq!(assembly.parts(), 2);
+    assert_eq!(check(assembly.push(last_part.binding))?, Progress::Ready);
+    assert_eq!(
+        assembly.push(last_part.binding),
+        Err(rx_admission::AssemblyError::Complete)
+    );
+    assembly.clear();
+    assert_eq!(assembly.parts(), 0);
+    Ok(())
+}
+
 #[test]
 fn split_mpdu_has_one_replay_commit_and_no_partial_output() -> Result<(), String> {
     let mut keys = Keys::new(SCOPE, false);
@@ -448,34 +483,17 @@ fn split_mpdu_has_one_replay_commit_and_no_partial_output() -> Result<(), String
         ..spec
     }
     .packet(&[0; 12])?;
-    let a = first.part(LINK, POLICY, &tables)?;
-    let b = middle.part(LINK, POLICY, &tables)?;
-    let c = last.part(LINK, POLICY, &tables)?;
-    let d = bad_pn.part(LINK, POLICY, &tables)?;
-    let e = malformed.part(LINK, POLICY, &tables)?;
-    let limits = Limits {
-        parts: NonZeroU16::new(3).ok_or("parts")?,
-        bytes: NonZeroU32::new(1024).ok_or("bytes")?,
-    };
-    let mut assembly = Assembly::new(limits);
-    assert_eq!(
-        assembly.push(b.binding),
-        Err(rx_admission::AssemblyError::Boundary)
-    );
-    assert_eq!(check(assembly.push(a.binding))?, Progress::Pending);
-    assert_eq!(check(assembly.push(b.binding))?, Progress::Pending);
-    assert_eq!(
-        assembly.push(d.binding),
-        Err(rx_admission::AssemblyError::Binding)
-    );
-    assert_eq!(assembly.parts(), 2);
-    assert_eq!(check(assembly.push(c.binding))?, Progress::Ready);
-    assert_eq!(
-        assembly.push(c.binding),
-        Err(rx_admission::AssemblyError::Complete)
-    );
+    let first_part = first.part(LINK, POLICY, &tables)?;
+    let middle_part = middle.part(LINK, POLICY, &tables)?;
+    let last_part = last.part(LINK, POLICY, &tables)?;
+    let wrong_pn = bad_pn.part(LINK, POLICY, &tables)?;
+    let broken_part = malformed.part(LINK, POLICY, &tables)?;
+    verify_split_assembly(first_part, middle_part, last_part, wrong_pn)?;
     let mut out = [None, None, None];
-    for parts in [[a, b, d], [a, b, e]] {
+    for parts in [
+        [first_part, middle_part, wrong_pn],
+        [first_part, middle_part, broken_part],
+    ] {
         assert!(
             rx_admission::admit(
                 &parts,
@@ -492,7 +510,7 @@ fn split_mpdu_has_one_replay_commit_and_no_partial_output() -> Result<(), String
     }
     assert!(
         rx_admission::admit(
-            &[a],
+            &[first_part],
             LINK,
             POLICY,
             AggregateFormat::Plain,
@@ -502,7 +520,7 @@ fn split_mpdu_has_one_replay_commit_and_no_partial_output() -> Result<(), String
         .is_err()
     );
     let Admitted::Protected(proof) = check(rx_admission::admit(
-        &[a, b, c],
+        &[first_part, middle_part, last_part],
         LINK,
         POLICY,
         AggregateFormat::Plain,
@@ -520,7 +538,7 @@ fn split_mpdu_has_one_replay_commit_and_no_partial_output() -> Result<(), String
     let mut out = [None, None, None];
     assert!(matches!(
         rx_admission::admit(
-            &[a, b, c],
+            &[first_part, middle_part, last_part],
             LINK,
             POLICY,
             AggregateFormat::Plain,
@@ -530,8 +548,6 @@ fn split_mpdu_has_one_replay_commit_and_no_partial_output() -> Result<(), String
         Err(Error::Key(rx_security::Error::Replay))
     ));
     assert!(out.iter().all(Option::is_none));
-    assembly.clear();
-    assert_eq!(assembly.parts(), 0);
     Ok(())
 }
 
@@ -562,7 +578,9 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
     assert!(part.checksum_verified(0x0800));
     assert!(!part.checksum_verified(0x888e));
     assert_eq!(
-        part.binding.key_epoch().map(|key| key.identity()),
+        part.binding
+            .key_epoch()
+            .map(rx_security::KeyEpoch::identity),
         Some(pairwise_id)
     );
     let mut out = [None];
@@ -599,7 +617,9 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
     .packet(&ethernet(GROUP, SOURCE, 0x0800, b"group"))?;
     let part = group.part(LINK, POLICY, &tables)?;
     assert_eq!(
-        part.binding.key_epoch().map(|key| key.identity()),
+        part.binding
+            .key_epoch()
+            .map(rx_security::KeyEpoch::identity),
         Some(group_id)
     );
     assert_eq!(part.binding.block_ack_domain(), None);
@@ -631,6 +651,18 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
         Err(Error::Header)
     ));
     assert_eq!(floor(&tables, pairwise_id)?, Some(pn(2)?));
+    Ok(())
+}
+
+#[test]
+fn translation_requires_programmed_offload() -> Result<(), String> {
+    let packet = Spec {
+        translated: true,
+        ..Spec::native(1, 1)
+    }
+    .packet(&ethernet(LOCAL, SOURCE, 0x0800, b"ip"))?;
+    let mut keys = Keys::new(SCOPE, false);
+    let tables = table(&mut keys);
     let disabled = Policy {
         offload: Offload {
             translation: false,
@@ -639,7 +671,7 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
         ..POLICY
     };
     assert_eq!(
-        rx_admission::capture(EPOCH, LINK, ip.input(), disabled, &tables),
+        rx_admission::capture(EPOCH, LINK, packet.input(), disabled, &tables),
         Err(Error::Translation)
     );
     Ok(())
@@ -775,7 +807,7 @@ fn retained_tkip_michael_is_verified_before_replay() -> Result<(), String> {
             &mut tables,
             &mut out
         ),
-        Err(Error::Michael)
+        Err(Error::Changed)
     ));
     let _admitted = check(rx_admission::admit(
         &[good],

@@ -386,7 +386,10 @@ impl<'f, 'a, T: AsRef<[u8]>> Frame<'f, 'a, T> {
     ///
     /// # Errors
     /// The original backing or scratch table is inconsistent.
-    pub fn span<'b>(&'b self, scratch: &'b mut [&'b [u8]]) -> Result<Span<'b>, Error> {
+    pub fn span<'data: 'view, 'view>(
+        &'data self,
+        scratch: &'view mut [&'data [u8]],
+    ) -> Result<Span<'view>, Error> {
         Ok(Span::from_chunks(self.chunks()?, scratch)?)
     }
 
@@ -478,7 +481,10 @@ impl<T: AsRef<[u8]>, S: AsRef<[Option<FragmentRange<T>>]>> Owned<T, S> {
     ///
     /// # Errors
     /// Owner extent or scratch geometry is inconsistent.
-    pub fn span<'a>(&'a self, scratch: &'a mut [&'a [u8]]) -> Result<Span<'a>, Error> {
+    pub fn span<'data: 'view, 'view>(
+        &'data self,
+        scratch: &'view mut [&'data [u8]],
+    ) -> Result<Span<'view>, Error> {
         let mut count = 0;
         if !self.plan.prefix().is_empty() {
             *scratch.get_mut(count).ok_or(Error::Truncated)? = self.plan.prefix();

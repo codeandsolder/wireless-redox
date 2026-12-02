@@ -200,6 +200,7 @@ pub struct Binding {
     receiver: [u8; 6],
     native_addresses: Option<Addresses>,
     key: Option<CapturedKey>,
+    tkip: Option<TkipMic>,
     traffic: Traffic,
     boundary: Boundary,
     format: Format,
@@ -292,6 +293,7 @@ impl Binding {
             && self.receiver == other.receiver
             && self.native_addresses == other.native_addresses
             && self.key == other.key
+            && self.tkip == other.tkip
             && self.traffic == other.traffic
             && self.format == other.format
     }
@@ -486,6 +488,9 @@ pub fn capture<K>(
         receiver: header.receiver,
         native_addresses: header.native_addresses,
         key,
+        tkip: key
+            .filter(|key| key.epoch().algorithm() == Algorithm::Tkip)
+            .map(|_| policy.offload.tkip),
         traffic: header.traffic(),
         boundary: boundary(input.metadata.aggregate),
         format: input.format,
@@ -874,13 +879,13 @@ pub struct Reassembled<'a> {
 /// # Errors
 /// Missing/mismatched fragment, changed key, incomplete payload, invalid
 /// whole-MSDU MIC, replay, or insufficient scratch metadata.
-pub fn admit_fragments<'a, K: AsRef<[u8]>>(
-    parts: &[Part<'a>],
+pub fn admit_fragments<'data: 'a, 'a, K: AsRef<[u8]>>(
+    parts: &[Part<'data>],
     link: Link,
     policy: Policy,
     tables: &mut KeyTables<'_, K>,
     payload_limit: usize,
-    scratch: &'a mut [&'a [u8]],
+    scratch: &'a mut [&'data [u8]],
 ) -> Result<Reassembled<'a>, Error> {
     if !(2..=rx_fragments::FRAGMENTS).contains(&parts.len()) || payload_limit == 0 {
         return Err(Error::Boundary);

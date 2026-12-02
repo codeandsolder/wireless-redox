@@ -176,10 +176,10 @@ impl Queued {
         self.binding
     }
 
-    fn part<'a>(
-        &'a self,
-        slices: &'a mut [&'a [u8]],
-    ) -> core::result::Result<Part<'a>, ReceiveError> {
+    fn part<'data: 'view, 'view>(
+        &'data self,
+        slices: &'view mut [&'data [u8]],
+    ) -> core::result::Result<Part<'view>, ReceiveError> {
         Ok(Part {
             binding: self.binding,
             input: Input {

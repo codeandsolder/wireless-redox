@@ -443,7 +443,7 @@ impl ReceiveSkb {
         })
     }
 
-    fn chain(&mut self, part: Self) -> Result {
+    fn append_fragment(&mut self, part: Self) -> Result {
         // SAFETY: distinct private skb metadata; helper consumes part only
         // on success, and validates all skb geometry before changing head.
         kernel::error::to_result(unsafe {
@@ -480,7 +480,7 @@ impl ReceiveSkb {
                         })
                 })
                 .ok_or(EINVAL)?;
-            result.chain(source.share_range(bytes)?)?;
+            result.append_fragment(source.share_range(bytes)?)?;
         }
         Ok(result)
     }

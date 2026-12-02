@@ -94,9 +94,9 @@ impl<'a> Span<'a> {
     ///
     /// # Errors
     /// Too many chunks for the scratch table or combined extent overflow.
-    pub fn from_chunks(
-        chunks: impl IntoIterator<Item = &'a [u8]>,
-        scratch: &'a mut [&'a [u8]],
+    pub fn from_chunks<'data: 'a>(
+        chunks: impl IntoIterator<Item = &'data [u8]>,
+        scratch: &'a mut [&'data [u8]],
     ) -> Result<Self, Error> {
         let mut count = 0;
         for chunk in chunks.into_iter().filter(|chunk| !chunk.is_empty()) {
