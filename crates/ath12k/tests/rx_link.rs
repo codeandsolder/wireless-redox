@@ -1618,6 +1618,16 @@ fn verify_admission(
         authorized: true,
         cleartext: Cleartext::Allowed,
     };
+    let route = wireless_ath12k::rx_fragment::ReplayOwner::replay_slot(part.buffer.owner_mut())
+        .and_then(|slot| slot.route())
+        .ok_or("missing route")?;
+    assert_eq!(route.allocation, queue.allocation());
+    assert_eq!(
+        route
+            .key
+            .map(wireless_mac80211::rx_security::KeyEpoch::identity),
+        (!matches!(scenario, Scenario::Open)).then_some(identity)
+    );
     let result = rx_admission::admit_reinjected(
         registry,
         Some(&mut *keys),
@@ -1628,10 +1638,14 @@ fn verify_admission(
     );
     match scenario {
         Scenario::Open => {
-            assert!(matches!(check(result)?.1, Admitted::Open));
+            let admitted = check(result)?;
+            assert_eq!(admitted.route, route);
+            assert!(matches!(admitted.admitted, Admitted::Open));
         }
         Scenario::Protected => {
-            let (_, Admitted::Protected(proof)) = check(result)? else {
+            let admitted = check(result)?;
+            assert_eq!(admitted.route, route);
+            let Admitted::Protected(proof) = admitted.admitted else {
                 return Err("missing proof".to_owned());
             };
             assert_eq!(proof.range().0.get(), 10);

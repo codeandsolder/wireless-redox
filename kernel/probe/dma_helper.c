@@ -61,6 +61,7 @@ struct sk_buff *wireless_redox_skb_alloc(u32 bytes);
 void wireless_redox_skb_free(struct sk_buff *packet);
 u8 *wireless_redox_skb_data(struct sk_buff *packet);
 u32 wireless_redox_skb_tailroom(const struct sk_buff *packet);
+int wireless_redox_skb_expose(struct sk_buff *packet, u32 offset, u32 bytes);
 void wireless_redox_skb_put(struct sk_buff *packet, u32 bytes);
 int wireless_redox_dma_map_single(void *device, u8 *data,
 				 u32 bytes, u32 direction, u64 *address);
@@ -85,6 +86,19 @@ u8 *wireless_redox_skb_data(struct sk_buff *packet)
 u32 wireless_redox_skb_tailroom(const struct sk_buff *packet)
 {
 	return skb_tailroom(packet);
+}
+
+/* Publish a checked subrange of a uniquely owned, unmapped, empty skb. */
+int wireless_redox_skb_expose(struct sk_buff *packet, u32 offset, u32 bytes)
+{
+	u32 capacity = skb_tailroom(packet);
+
+	if (packet->len || skb_is_nonlinear(packet) || skb_shared(packet) ||
+	    skb_cloned(packet) || offset > capacity || bytes > capacity - offset)
+		return -EINVAL;
+	skb_reserve(packet, offset);
+	skb_put(packet, bytes);
+	return 0;
 }
 
 void wireless_redox_skb_put(struct sk_buff *packet, u32 bytes)

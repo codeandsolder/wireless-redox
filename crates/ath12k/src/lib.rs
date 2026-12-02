@@ -49,6 +49,7 @@ pub mod ring_io;
 pub mod rx_admission;
 pub mod rx_compact;
 pub mod rx_decap;
+pub mod rx_dispatch;
 pub mod rx_exception;
 pub mod rx_fragment;
 pub mod rx_link;

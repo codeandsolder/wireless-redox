@@ -7,7 +7,7 @@
 //! unpublished until every part has been checked and the key floor committed.
 
 use crate::{
-    peer::{self, Registry, Resolved},
+    peer::{self, Registry, Resolved, StationId},
     rx_compact::{self, Metadata, Mpdu},
     rx_decap::{self, Admission, Received},
     rx_route::{Event, Origin},
@@ -15,7 +15,9 @@ use crate::{
 };
 use wireless_ieee80211::{
     frame::{Frame, FrameType},
+    qos::Tid,
     scatter::Span,
+    sequence::Sequence,
 };
 use wireless_mac80211::{
     rx_data::Role,
@@ -196,6 +198,65 @@ impl Route {
     }
 }
 
+/// A station-wide unicast `QoS` sequence domain.
+///
+/// MLO links share the negotiated TID agreement; group-addressed and non-`QoS` frames do not.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockAckDomain {
+    pub station: StationId,
+    pub tid: Tid,
+}
+
+fn block_ack_domain(
+    peer: Resolved,
+    receiver: [u8; 6],
+    traffic: Traffic,
+    exception: Option<Exception>,
+) -> Option<BlockAckDomain> {
+    let Traffic::Qos(tid) = traffic else {
+        return None;
+    };
+    (receiver[0] & 1 == 0
+        && !matches!(
+            exception,
+            Some(Exception::Michael | Exception::UnauthorizedWds)
+        ))
+    .then_some(BlockAckDomain {
+        station: peer.station,
+        tid,
+    })
+}
+
+/// Validated lookup information for the adapter's station/key inventory.
+///
+/// This is not a replay ticket or admission. Capture revalidates the
+/// route and the selected current key epoch before buffering the owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Lookup {
+    peer: Resolved,
+    receiver: [u8; 6],
+    cipher: Cipher,
+    traffic: Traffic,
+    exception: Option<Exception>,
+}
+
+impl Lookup {
+    #[must_use = "select the exact live station and link owner"]
+    pub const fn peer(self) -> Resolved {
+        self.peer
+    }
+
+    #[must_use = "select the original pairwise or per-link group table"]
+    pub fn key_scope(self) -> Option<Scope> {
+        (self.cipher != Cipher::Open).then_some(scope(self.peer, self.receiver))
+    }
+
+    #[must_use = "select the negotiated unicast `QoS` reorder agreement"]
+    pub fn block_ack_domain(self) -> Option<BlockAckDomain> {
+        block_ack_domain(self.peer, self.receiver, self.traffic, self.exception)
+    }
+}
+
 /// Metadata and live identities captured while the packet is received.
 /// The adapter retains this with the exact synchronized buffer owners.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -212,6 +273,59 @@ impl Binding {
     #[must_use = "route deferred data to the resolved station and link"]
     pub const fn peer(&self) -> Resolved {
         self.peer
+    }
+
+    #[must_use = "select the negotiated station-wide reorder owner"]
+    pub fn block_ack_domain(&self) -> Option<BlockAckDomain> {
+        block_ack_domain(
+            self.peer,
+            self.mpdu.addresses[0],
+            self.traffic,
+            self.route.exception(),
+        )
+    }
+
+    #[must_use = "enforce the negotiated A-MSDU receive capability"]
+    pub const fn aggregate(&self) -> bool {
+        let control = wireless_ieee80211::frame::FrameControl::from_wire(
+            self.mpdu.frame_control.to_le_bytes(),
+        );
+        control.qos_data()
+            && wireless_ieee80211::qos::QosControl::from_wire(self.mpdu.qos_control.to_le_bytes())
+                .amsdu_present()
+    }
+
+    #[must_use = "retain the original authenticated sequence number"]
+    pub const fn sequence(&self) -> Sequence {
+        Sequence::new(self.mpdu.sequence())
+    }
+
+    #[must_use = "retain the captured key incarnation across queueing"]
+    pub const fn key_epoch(&self) -> Option<KeyEpoch> {
+        match self.security {
+            Security::Open => None,
+            Security::Protected { key, .. } => Some(key),
+        }
+    }
+
+    /// Check that a deferred owner still belongs to the same live peer
+    /// and key before it can modify a software reorder window.
+    ///
+    /// # Errors
+    /// Rejects retired/recreated links, changed firmware mappings and
+    /// stale key incarnations. Final replay is still checked at delivery.
+    pub fn check_current<K>(
+        &self,
+        registry: &Registry<'_>,
+        tables: &KeyTables<'_, K>,
+    ) -> Result<(), Error> {
+        if registry.live_link(self.peer.link)? != self.peer {
+            return Err(Error::ChangedBinding);
+        }
+        if let Some(key) = self.key_epoch() {
+            tables.get(key.identity().scope)?.check_epoch(key)?;
+        }
+        Ok(())
     }
 
     #[must_use = "retain the exception semantics with deferred packets"]
@@ -259,17 +373,14 @@ fn protected<K>(
     Ok(Security::Protected { key, number })
 }
 
-/// Capture live identities before buffering or reordering the packet.
+/// Resolve the exact station, link, key scope and reorder domain before
+/// the adapter selects its live key tables.
+///
+/// Validate actual captured header roles instead of assuming multicast from an Ethernet DA flag.
 ///
 /// # Errors
-/// Rejects invalid peer/header metadata, wrong key scope, and invalid
-/// hardware crypto evidence.
-pub fn capture<K>(
-    registry: &Registry<'_>,
-    route: Route,
-    metadata: Metadata,
-    tables: &KeyTables<'_, K>,
-) -> Result<Binding, Error> {
+/// Rejects invalid peer/header metadata, route, or unsupported protection.
+pub fn lookup(registry: &Registry<'_>, route: Route, metadata: Metadata) -> Result<Lookup, Error> {
     // The original Wi-Fi 7 receive path uses the compact software peer
     // ID for MCBC destinations. Normal unicast uses negotiated ring metadata.
     let peer = if metadata.msdu.multicast() || route.exception.is_some() {
@@ -280,7 +391,9 @@ pub fn capture<K>(
     let (bytes, length) = rx_decap::captured_header(metadata)?;
     let frame = Frame::parse(&bytes[..length]).map_err(|_| Error::InvalidHeader)?;
     let addresses = frame.addresses().ok_or(Error::InvalidHeader)?;
-    if frame.control().frame_type() != FrameType::Data || addresses.transmitter != peer.spec.address
+    if frame.control().frame_type() != FrameType::Data
+        || frame.control().subtype() & 4 != 0
+        || addresses.transmitter != peer.spec.address
     {
         return Err(Error::InvalidHeader);
     }
@@ -319,17 +432,38 @@ pub fn capture<K>(
     {
         return Err(Error::ExceptionPolicy);
     }
+    Ok(Lookup {
+        peer,
+        receiver: addresses.receiver,
+        cipher,
+        traffic,
+        exception: route.exception,
+    })
+}
+
+/// Capture live identities before buffering or reordering the packet.
+///
+/// # Errors
+/// Rejects invalid peer/header metadata, wrong key scope, and invalid
+/// hardware crypto evidence.
+pub fn capture<K>(
+    registry: &Registry<'_>,
+    route: Route,
+    metadata: Metadata,
+    tables: &KeyTables<'_, K>,
+) -> Result<Binding, Error> {
+    let lookup = lookup(registry, route, metadata)?;
+    let Lookup {
+        peer,
+        receiver,
+        cipher,
+        traffic,
+        exception,
+    } = lookup;
     let security = if cipher == Cipher::Open {
         Security::Open
     } else {
-        protected(
-            metadata,
-            peer,
-            addresses.receiver,
-            cipher,
-            route.exception,
-            tables,
-        )?
+        protected(metadata, peer, receiver, cipher, exception, tables)?
     };
     Ok(Binding {
         peer,
@@ -761,6 +895,24 @@ pub fn report_hardware_michael<K>(
     Ok(table.michael_failure(ticket, binding.peer.spec.address)?)
 }
 
+/// Successful reinjected receive, including the original peer/key/queue
+/// identity independently revalidated at terminal REO completion.
+#[derive(Debug)]
+pub struct Reinjected<'a> {
+    pub route: crate::rx_fragment::ReinjectionRoute,
+    pub received: Received<'a>,
+    pub admitted: Admitted,
+    backing: &'a [u8],
+}
+
+impl<'a> Reinjected<'a> {
+    /// Original synchronized extent, including the discarded RX prefix.
+    #[must_use = "locate in-place delivery within the original skb"]
+    pub const fn backing(&self) -> &'a [u8] {
+        self.backing
+    }
+}
+
 /// Consume the authenticated fragment-range evidence on its exact returned
 /// streaming DMA owner, then commit the full PN range after ordered REO.
 ///
@@ -774,7 +926,7 @@ pub fn admit_reinjected<'a, K, T: crate::rx_fragment::ReplayOwner, Q>(
     fragment: &'a mut crate::rx_msdu::Fragment<T>,
     policy: Policy,
     bytes: impl for<'b> Fn(&'b T) -> &'b [u8],
-) -> Result<(Received<'a>, Admitted), crate::rx_fragment::Error> {
+) -> Result<Reinjected<'a>, crate::rx_fragment::Error> {
     use crate::{rx_fragment::Error, rx_owner::Mapping};
     let Mapping::Reinjected(window) = fragment.buffer.mapping() else {
         return Err(Error::WrongOwner);
@@ -796,18 +948,25 @@ pub fn admit_reinjected<'a, K, T: crate::rx_fragment::ReplayOwner, Q>(
         .replay_slot()
         .and_then(crate::rx_fragment::ReplaySlot::take)
         .ok_or(Error::WrongOwner)?;
+    let route = evidence.route();
     let data = bytes(fragment.buffer.owner());
     let metadata = Metadata::decode(data, data).map_err(Error::Compact)?;
     let start = usize::from(fragment.offset);
     let raw = data
         .get(start..start + usize::from(fragment.length))
         .ok_or(Error::InvalidExtent)?;
-    evidence.admit(
+    let (received, admitted) = evidence.admit(
         registry,
         keys,
         queue,
         (fragment.buffer.origin(), metadata, event),
         raw,
         policy,
-    )
+    )?;
+    Ok(Reinjected {
+        route,
+        received,
+        admitted,
+        backing: data,
+    })
 }

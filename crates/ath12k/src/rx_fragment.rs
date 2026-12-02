@@ -577,7 +577,23 @@ impl<T> Prepared<T> {
 #[derive(Debug, Default)]
 pub struct ReplaySlot(Option<Reassembly>);
 
+/// Routing information retained by the exact reassembly owner. This is
+/// only a lookup key; it is not replay admission or proof of a live queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReinjectionRoute {
+    pub peer: Resolved,
+    pub allocation: Allocation,
+    pub key: Option<KeyEpoch>,
+    pub traffic: Traffic,
+    pub sequence: u16,
+}
+
 impl ReplaySlot {
+    #[must_use = "resolve the original live peer, key and REO allocation"]
+    pub fn route(&self) -> Option<ReinjectionRoute> {
+        self.0.as_ref().map(Reassembly::route)
+    }
+
     pub(crate) fn check_live<K>(
         &self,
         live: &Live<'_, '_, K>,
@@ -618,6 +634,16 @@ pub(crate) struct Reassembly {
 }
 
 impl Reassembly {
+    pub(crate) const fn route(&self) -> ReinjectionRoute {
+        ReinjectionRoute {
+            peer: self.session.peer,
+            allocation: self.session.allocation,
+            key: self.session.key,
+            traffic: self.session.traffic,
+            sequence: self.sequence,
+        }
+    }
+
     pub(crate) fn check_live<K>(
         &self,
         live: &Live<'_, '_, K>,
