@@ -21,6 +21,14 @@ mod ce;
 #[path = "../adapter/streaming.rs"]
 mod streaming;
 
+#[allow(dead_code, reason = "compile-only kernel IRQ adapter qualification")]
+#[path = "../adapter/irq.rs"]
+mod irq;
+
+#[allow(dead_code, reason = "compile-only kernel refill work qualification")]
+#[path = "../adapter/refill.rs"]
+mod refill;
+
 module! {
     type: WirelessRedoxProbe,
     name: "wireless_redox_probe",

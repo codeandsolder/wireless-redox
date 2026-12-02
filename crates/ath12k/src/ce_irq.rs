@@ -263,11 +263,14 @@ impl Gate {
         if self.phase != Phase::Open {
             return Ok(None);
         }
-        let serial = self
-            .serial
-            .checked_add(1)
-            .and_then(NonZeroU64::new)
-            .ok_or(Error::SerialExhausted)?;
+        let Some(serial) = self.serial.checked_add(1).and_then(NonZeroU64::new) else {
+            self.pipes[index] = Pipe::Interrupt {
+                line,
+                state: IrqState::Masked,
+            };
+            io.mask_nosync(line);
+            return Err(Error::SerialExhausted);
+        };
         self.serial = serial.get();
         self.pipes[index] = Pipe::Interrupt {
             line,
@@ -401,6 +404,11 @@ impl Gate {
             state: IrqState::Masked,
         };
         Ok(())
+    }
+
+    #[must_use = "confirm closure before joining hardware callbacks"]
+    pub const fn is_closed(&self) -> bool {
+        matches!(self.phase, Phase::Closed)
     }
 
     /// True only when the old IRQ gate is closed and all tracked work has
