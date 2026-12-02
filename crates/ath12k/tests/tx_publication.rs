@@ -104,7 +104,12 @@ fn rollback_every_write_failure_and_retry_without_remapping() -> Result<(), Stri
     let directory = check(Directory::new(epoch, &pages))?;
     for failure in 0..7 {
         let mut storage = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
-        let mut pool = check(Pool::new(epoch, layout, 0, &mut storage))?;
+        let mut pool = check(Pool::new(
+            epoch,
+            layout,
+            0,
+            &mut Some(storage.as_mut_slice()),
+        ))?;
         let backend = Backend::default();
         let mut ring = Source::new(check(Geometry::new(8, 32))?, backend.clone());
         let mut entries = (0..7)
@@ -183,7 +188,12 @@ fn admission_and_encoding_errors_never_publish_or_charge() -> Result<(), String>
     let epoch = boot()?;
     let layout = check(Layout::new(0, nz16(1)?, nz16(1)?))?;
     let mut storage = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
-    let mut pool = check(Pool::new(epoch, layout, 0, &mut storage))?;
+    let mut pool = check(Pool::new(
+        epoch,
+        layout,
+        0,
+        &mut Some(storage.as_mut_slice()),
+    ))?;
     let backend = Backend::default();
     let mut ring = Source::new(check(Geometry::new(3, 32))?, backend.clone());
     let mut invalid = command(1)?;

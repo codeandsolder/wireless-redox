@@ -898,10 +898,10 @@ impl<'a> Chain<'a> {
     /// already acquired output and blocks further draining or release;
     /// the device must be recovered. The caller must not refill while
     /// this exclusive pool transaction is in progress.
-    pub fn claim_packets<T>(
+    pub fn claim_packets<T, S: crate::cookie_pool::Storage<crate::rx_owner::Buffer<T>>>(
         &mut self,
         group: &crate::rx_route::Group<'_>,
-        pool: &mut crate::rx_owner::Pool<'_, T>,
+        pool: &mut crate::rx_owner::Pool<T, S>,
         cookies: &mut [u32],
         output: &mut [Option<crate::rx_owner::Reaped<T>>],
     ) -> Result<usize, ChainError> {

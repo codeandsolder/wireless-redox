@@ -44,6 +44,14 @@ mod htc;
 #[path = "../adapter/spt.rs"]
 mod spt;
 
+#[allow(dead_code, reason = "compile-only RX page-pool adapter qualification")]
+#[path = "../adapter/page_pool.rs"]
+mod page_pool;
+
+#[allow(dead_code, reason = "compile-only runtime packet owner qualification")]
+#[path = "../adapter/packets.rs"]
+mod packets;
+
 module! {
     type: WirelessRedoxProbe,
     name: "wireless_redox_probe",

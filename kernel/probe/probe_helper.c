@@ -231,3 +231,73 @@ void wireless_redox_spt_unmap(struct device *device, u64 address, u32 bytes)
 {
 	dma_unmap_page(device, (dma_addr_t)address, bytes, DMA_TO_DEVICE);
 }
+
+/* RXDMA uses the original page-pool mapping, excluding skb headroom. */
+#include <net/page_pool/helpers.h>
+
+#define REDOX_RX_BYTES 2048U
+#define REDOX_RX_HEADROOM ALIGN(NET_SKB_PAD, 128)
+
+struct page_pool *wireless_redox_rx_pool_create(struct device *dev, u32 count);
+void wireless_redox_rx_pool_destroy(struct page_pool *pool);
+int wireless_redox_rx_page_alloc(struct page_pool *pool, struct page **out,
+                                 u8 **data, u64 *address);
+void wireless_redox_rx_page_sync(struct page_pool *pool, struct page *page);
+void wireless_redox_rx_page_put(struct page_pool *pool, struct page *page);
+
+struct page_pool *wireless_redox_rx_pool_create(struct device *dev, u32 count)
+{
+	struct page_pool_params params = {
+		.order = 0,
+		.pool_size = count,
+		.nid = NUMA_NO_NODE,
+		.dev = dev,
+		.dma_dir = DMA_FROM_DEVICE,
+		.max_len = REDOX_RX_BYTES,
+		.offset = REDOX_RX_HEADROOM,
+		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
+	};
+
+	BUILD_BUG_ON(REDOX_RX_HEADROOM + REDOX_RX_BYTES > PAGE_SIZE);
+	return page_pool_create(&params);
+}
+
+void wireless_redox_rx_pool_destroy(struct page_pool *pool)
+{
+	page_pool_destroy(pool);
+}
+
+int wireless_redox_rx_page_alloc(struct page_pool *pool, struct page **out,
+				 u8 **data, u64 *address)
+{
+	struct page *page;
+	u64 dma;
+
+	/* All bytes Rust can later read must have been initialized. Fresh
+	 * pages are zeroed; recycled pages were initialized at allocation.
+	 */
+	page = page_pool_alloc_pages(pool, GFP_ATOMIC | __GFP_ZERO | __GFP_NOWARN);
+	if (!page)
+		return -ENOMEM;
+	if (!page_address(page) ||
+	    check_add_overflow((u64)page_pool_get_dma_addr(page),
+			       (u64)REDOX_RX_HEADROOM, &dma)) {
+		page_pool_put_full_page(pool, page, false);
+		return -EINVAL;
+	}
+	*out = page;
+	*data = (u8 *)page_address(page) + REDOX_RX_HEADROOM;
+	*address = dma;
+	return 0;
+}
+
+void wireless_redox_rx_page_sync(struct page_pool *pool, struct page *page)
+{
+	page_pool_dma_sync_for_cpu(pool, page, 0, REDOX_RX_BYTES);
+}
+
+void wireless_redox_rx_page_put(struct page_pool *pool, struct page *page)
+{
+	/* Returns can run on any CPU, not just the allocation worker. */
+	page_pool_put_full_page(pool, page, false);
+}

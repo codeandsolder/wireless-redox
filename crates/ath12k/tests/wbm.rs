@@ -237,7 +237,12 @@ fn fifo_reservation_publication_and_retirement() -> Result<(), String> {
     let pages = [page(10, 0x10000, 128)?, page(11, 0x20000, 128)?];
     let directory = check(Directory::new(epoch, &pages))?;
     let mut storage = (0..512).map(|_| Slot::vacant()).collect::<Vec<_>>();
-    let mut pool = check(Pool::new(epoch, layout, 0, &mut storage))?;
+    let mut pool = check(Pool::new(
+        epoch,
+        layout,
+        0,
+        &mut Some(storage.as_mut_slice()),
+    ))?;
     let first = check(pool.reserve(11u32))?;
     let identity = first.identity();
     assert!(matches!(
@@ -332,8 +337,8 @@ fn ordered_pool_runs_and_batch_claims() -> Result<(), String> {
     let mut a = (0..512).map(|_| Slot::vacant()).collect::<Vec<_>>();
     let mut b = (0..512).map(|_| Slot::vacant()).collect::<Vec<_>>();
     let mut pools = [
-        check(Pool::new(epoch, layout, 0, &mut a))?,
-        check(Pool::new(epoch, layout, 1, &mut b))?,
+        check(Pool::new(epoch, layout, 0, &mut Some(a.as_mut_slice())))?,
+        check(Pool::new(epoch, layout, 1, &mut Some(b.as_mut_slice())))?,
     ];
     let mut release = |pool: usize, owner: u8| -> Result<Option<Terminal>, String> {
         let reservation = check(pools[pool].reserve(owner))?;
@@ -431,12 +436,12 @@ fn occupied_pool_cannot_reinitialize_and_abandonment_does_not_unmap() -> Result<
     let dropped = Cell::new(0);
     let mut slots = (0..512).map(|_| Slot::vacant()).collect::<Vec<_>>();
     {
-        let mut pool = check(Pool::new(epoch, layout, 0, &mut slots))?;
+        let mut pool = check(Pool::new(epoch, layout, 0, &mut Some(slots.as_mut_slice())))?;
         let pending = check(pool.reserve(Tracked(&dropped)))?;
         check(pool.publish(pending))?;
     }
     assert!(matches!(
-        Pool::new(boot(2)?, layout, 0, &mut slots),
+        Pool::new(boot(2)?, layout, 0, &mut Some(slots.as_mut_slice())),
         Err(cookie_pool::Error::OccupiedStorage)
     ));
     drop(slots);
@@ -446,3 +451,47 @@ fn occupied_pool_cannot_reinitialize_and_abandonment_does_not_unmap() -> Result<
 
 #[path = "support/quiescence.rs"]
 mod quiescence;
+
+#[test]
+fn owned_slots_move_and_drain_the_complete_inventory() -> Result<(), String> {
+    let epoch = boot(3)?;
+    let layout = check(Layout::new(10, nz16(1)?, nz16(1)?))?;
+    let mut invalid = Some(vec![Slot::<u32>::vacant()]);
+    assert_eq!(
+        Pool::new(epoch, layout, 0, &mut invalid).err(),
+        Some(cookie_pool::Error::InvalidGeometry)
+    );
+    assert_eq!(invalid.as_ref().map(Vec::len), Some(1));
+
+    let mut storage = Some((0..512).map(|_| Slot::vacant()).collect::<Vec<_>>());
+    let mut pool = check(Pool::new(epoch, layout, 0, &mut storage))?;
+    assert!(storage.is_none());
+    let first = check(pool.reserve(11u32))?;
+    check(pool.publish(first))?;
+    let prepared = check(pool.reserve(22u32))?;
+    let old = check(quiescence::fenced(boot(2)?))?;
+    assert_eq!(
+        pool.drain_all(old.quiesced().ok_or("missing fence")?, |_| {}),
+        Err(cookie_pool::Error::WrongBoot)
+    );
+    assert_eq!(pool.free(), 510);
+    let worker = std::thread::spawn(move || -> Result<(), String> {
+        let recovery = check(quiescence::fenced(epoch))?;
+        let proof = recovery.quiesced().ok_or("missing fence")?;
+        let mut retired = Vec::new();
+        check(pool.drain_all(proof, |owner| retired.push(owner)))?;
+        assert_eq!(retired, [11, 22]);
+        assert_eq!(pool.free(), 512);
+        assert_eq!(
+            pool.publish(prepared)
+                .err()
+                .ok_or("stale reservation")?
+                .reason,
+            cookie_pool::Error::Inactive
+        );
+        check(pool.drain_all(proof, |owner| retired.push(owner)))?;
+        assert_eq!(retired, [11, 22]);
+        Ok(())
+    });
+    worker.join().map_err(|_| "worker panicked".to_owned())?
+}

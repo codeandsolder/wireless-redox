@@ -8,8 +8,11 @@ use crate::{
     platform_lifecycle::Quiesced,
     transport::BootIdentity,
 };
-use core::mem::{ManuallyDrop, replace};
 use core::num::{NonZeroU16, NonZeroU64};
+use core::{
+    marker::PhantomData,
+    mem::{ManuallyDrop, replace},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -90,16 +93,23 @@ pub struct ReservationError {
     pub reservation: Reservation,
 }
 
+/// Exclusive descriptor storage with a stable extent. It may be borrowed
+/// in tests or owned by a movable runtime worker.
+pub trait Storage<T>: AsRef<[Slot<T>]> + AsMut<[Slot<T>]> {}
+
+impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Storage<T> for S {}
+
 /// One descriptor pool occupies consecutive full SPT pages.
 ///
 /// Distinct pools
 /// in an epoch must have disjoint cookie ranges; the device configures them
 /// once, before publication. FIFO reuse matches the C driver's free lists.
 #[derive(Debug)]
-pub struct Pool<'a, T> {
+pub struct Pool<T, S> {
     boot: BootIdentity,
     first_page: u16,
-    slots: &'a mut [Slot<T>],
+    slots: S,
+    owner: PhantomData<T>,
     head: Option<usize>,
     tail: Option<usize>,
     free: usize,
@@ -107,19 +117,21 @@ pub struct Pool<'a, T> {
     retired: bool,
 }
 
-impl<'a, T> Pool<'a, T> {
+impl<T, S: Storage<T>> Pool<T, S> {
     /// Initialize a fresh pool using vacant caller storage.
     ///
     /// # Errors
     /// Requires a positive integral number of SPT pages, fitting the wire
-    /// page range, and no outstanding owners.
+    /// page range, and no outstanding owners. A failed preflight leaves
+    /// the original storage in the input slot.
     pub fn new(
         boot: BootIdentity,
         layout: Layout,
         pool: u16,
-        slots: &'a mut [Slot<T>],
+        storage: &mut Option<S>,
     ) -> Result<Self, Error> {
         let first_page = layout.first_page(pool)?;
+        let slots = storage.as_ref().ok_or(Error::InvalidGeometry)?.as_ref();
         if slots.len() != layout.slots_per_pool() {
             return Err(Error::InvalidGeometry);
         }
@@ -130,7 +142,8 @@ impl<'a, T> Pool<'a, T> {
             return Err(Error::OccupiedStorage);
         }
         let count = slots.len();
-        for (index, slot) in slots.iter_mut().enumerate() {
+        let mut slots = storage.take().ok_or(Error::InvalidGeometry)?;
+        for (index, slot) in slots.as_mut().iter_mut().enumerate() {
             slot.state = State::Free {
                 next: (index + 1 < count).then_some(index + 1),
             };
@@ -139,6 +152,7 @@ impl<'a, T> Pool<'a, T> {
             boot,
             first_page,
             slots,
+            owner: PhantomData,
             head: Some(0),
             tail: Some(count - 1),
             free: count,
@@ -163,7 +177,7 @@ impl<'a, T> Pool<'a, T> {
             .checked_sub(self.first_page)
             .ok_or(Error::WrongPool)?;
         let index = usize::from(page) * usize::from(SPT_ENTRIES) + usize::from(cookie.entry());
-        if index >= self.slots.len() {
+        if index >= self.slots.as_ref().len() {
             return Err(Error::WrongPool);
         }
         Ok(index)
@@ -203,7 +217,7 @@ impl<'a, T> Pool<'a, T> {
             Ok(cookie) => cookie,
             Err(reason) => return Err(ReserveError { reason, owner }),
         };
-        let State::Free { next } = self.slots[index].state else {
+        let State::Free { next } = self.slots.as_ref()[index].state else {
             return Err(ReserveError {
                 reason: Error::OccupiedStorage,
                 owner,
@@ -215,7 +229,7 @@ impl<'a, T> Pool<'a, T> {
         }
         self.free -= 1;
         self.last_serial = serial.get();
-        self.slots[index].state = State::Prepared { serial, owner };
+        self.slots.as_mut()[index].state = State::Prepared { serial, owner };
         Ok(Reservation {
             identity: Identity {
                 boot: self.boot,
@@ -233,7 +247,7 @@ impl<'a, T> Pool<'a, T> {
             return Err(Error::WrongBoot);
         }
         let index = self.index(reservation.identity.cookie)?;
-        if !matches!(self.slots[index].state, State::Prepared { serial, .. } if serial == reservation.identity.serial)
+        if !matches!(self.slots.as_ref()[index].state, State::Prepared { serial, .. } if serial == reservation.identity.serial)
         {
             return Err(Error::StaleReservation);
         }
@@ -254,15 +268,18 @@ impl<'a, T> Pool<'a, T> {
                 });
             }
         };
-        let state = replace(&mut self.slots[index].state, State::Free { next: None });
+        let state = replace(
+            &mut self.slots.as_mut()[index].state,
+            State::Free { next: None },
+        );
         if let State::Prepared { serial, owner } = state {
-            self.slots[index].state = State::Published {
+            self.slots.as_mut()[index].state = State::Published {
                 serial,
                 owner: ManuallyDrop::new(owner),
             };
             Ok(reservation.identity)
         } else {
-            self.slots[index].state = state;
+            self.slots.as_mut()[index].state = state;
             Err(ReservationError {
                 reason: Error::StaleReservation,
                 reservation,
@@ -271,9 +288,9 @@ impl<'a, T> Pool<'a, T> {
     }
 
     fn append_free(&mut self, index: usize) {
-        self.slots[index].state = State::Free { next: None };
+        self.slots.as_mut()[index].state = State::Free { next: None };
         if let Some(tail) = self.tail {
-            self.slots[tail].state = State::Free { next: Some(index) };
+            self.slots.as_mut()[tail].state = State::Free { next: Some(index) };
         } else {
             self.head = Some(index);
         }
@@ -295,12 +312,15 @@ impl<'a, T> Pool<'a, T> {
                 });
             }
         };
-        let state = replace(&mut self.slots[index].state, State::Free { next: None });
+        let state = replace(
+            &mut self.slots.as_mut()[index].state,
+            State::Free { next: None },
+        );
         if let State::Prepared { owner, .. } = state {
             self.append_free(index);
             Ok(owner)
         } else {
-            self.slots[index].state = state;
+            self.slots.as_mut()[index].state = state;
             Err(ReservationError {
                 reason: Error::StaleReservation,
                 reservation,
@@ -325,7 +345,7 @@ impl<'a, T> Pool<'a, T> {
             return Err(Error::WrongBoot);
         }
         let index = self.index(cookie)?;
-        let State::Published { owner, .. } = &self.slots[index].state else {
+        let State::Published { owner, .. } = &self.slots.as_ref()[index].state else {
             return Err(Error::NotPublished);
         };
         if !eligible(owner) {
@@ -343,7 +363,10 @@ impl<'a, T> Pool<'a, T> {
         eligible: impl FnOnce(&T) -> bool,
     ) -> Result<(Identity, T), Error> {
         let index = self.check_published(boot, cookie, eligible)?;
-        let state = replace(&mut self.slots[index].state, State::Free { next: None });
+        let state = replace(
+            &mut self.slots.as_mut()[index].state,
+            State::Free { next: None },
+        );
         if let State::Published { serial, owner } = state {
             self.append_free(index);
             Ok((
@@ -355,7 +378,7 @@ impl<'a, T> Pool<'a, T> {
                 ManuallyDrop::into_inner(owner),
             ))
         } else {
-            self.slots[index].state = state;
+            self.slots.as_mut()[index].state = state;
             Err(Error::NotPublished)
         }
     }
@@ -384,19 +407,22 @@ impl<'a, T> Pool<'a, T> {
             return Err(Error::WrongBoot);
         }
         let index = self.index(identity.cookie)?;
-        let serial = match &self.slots[index].state {
+        let serial = match &self.slots.as_ref()[index].state {
             State::Prepared { serial, .. } | State::Published { serial, .. } => *serial,
             State::Free { .. } => return Err(Error::StaleReservation),
         };
         if serial != identity.serial {
             return Err(Error::StaleReservation);
         }
-        let state = replace(&mut self.slots[index].state, State::Free { next: None });
+        let state = replace(
+            &mut self.slots.as_mut()[index].state,
+            State::Free { next: None },
+        );
         let owner = match state {
             State::Prepared { owner, .. } => owner,
             State::Published { owner, .. } => ManuallyDrop::into_inner(owner),
             State::Free { .. } => {
-                self.slots[index].state = state;
+                self.slots.as_mut()[index].state = state;
                 return Err(Error::StaleReservation);
             }
         };
@@ -417,17 +443,38 @@ impl<'a, T> Pool<'a, T> {
         }
         let index = self.index(cookie)?;
         self.retired = true;
-        let state = replace(&mut self.slots[index].state, State::Free { next: None });
+        let state = replace(
+            &mut self.slots.as_mut()[index].state,
+            State::Free { next: None },
+        );
         let owner = match state {
             State::Prepared { owner, .. } => owner,
             State::Published { owner, .. } => ManuallyDrop::into_inner(owner),
             State::Free { .. } => {
-                self.slots[index].state = state;
+                self.slots.as_mut()[index].state = state;
                 return Ok(None);
             }
         };
         self.append_free(index);
         Ok(Some(owner))
+    }
+
+    /// Drain the complete pool after the producer group has quiesced.
+    /// No slot from this epoch may be reserved again.
+    ///
+    /// # Errors
+    /// Rejects a fence from another boot without changing any owner.
+    pub fn drain_all(&mut self, proof: &Quiesced, mut retire: impl FnMut(T)) -> Result<(), Error> {
+        if !proof.contains(self.boot) {
+            return Err(Error::WrongBoot);
+        }
+        self.retired = true;
+        for index in 0..self.slots.as_ref().len() {
+            if let Some(owner) = self.drain_quiesced(proof, self.cookie(index)?)? {
+                retire(owner);
+            }
+        }
+        Ok(())
     }
 }
 

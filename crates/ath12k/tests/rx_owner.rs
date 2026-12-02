@@ -100,7 +100,7 @@ fn partial_refill_retries_unposted_pages_and_consumption_does_not_free_owner() -
         20,
         NonZeroU16::MIN,
         WAVE7.rx(),
-        &mut storage,
+        &mut Some(storage.as_mut_slice()),
     ))?;
     let io = Io::default();
     let mut ring = Source::new(check(Geometry::new(4, 8))?, io.clone());
@@ -195,8 +195,20 @@ fn partner_completion_transfers_page_once_and_requires_cpu_sync() -> Result<(), 
         .map(|_| OwnerSlot::<Page<'_>>::vacant())
         .collect::<Vec<_>>();
     let mut slots_b = (0..512).map(|_| OwnerSlot::vacant()).collect::<Vec<_>>();
-    let mut pool_a = check(Pool::new(a, 20, NonZeroU16::MIN, WAVE7.rx(), &mut slots_a))?;
-    let mut pool_b = check(Pool::new(b, 21, NonZeroU16::MIN, WAVE7.rx(), &mut slots_b))?;
+    let mut pool_a = check(Pool::new(
+        a,
+        20,
+        NonZeroU16::MIN,
+        WAVE7.rx(),
+        &mut Some(slots_a.as_mut_slice()),
+    ))?;
+    let mut pool_b = check(Pool::new(
+        b,
+        21,
+        NonZeroU16::MIN,
+        WAVE7.rx(),
+        &mut Some(slots_b.as_mut_slice()),
+    ))?;
     let io = Io::default();
     let mut ring = Source::new(check(Geometry::new(4, 8))?, io);
     let mut entries = [Some(Buffer::new(

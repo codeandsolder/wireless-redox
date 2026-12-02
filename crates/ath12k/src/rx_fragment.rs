@@ -512,6 +512,11 @@ pub struct Prepared<T> {
 }
 
 impl<T> Prepared<T> {
+    #[must_use = "map the reassembled frame on its original device"]
+    pub const fn origin(&self) -> crate::rx_route::Origin {
+        self.link.origin()
+    }
+
     #[must_use = "map the complete reconstructed prefix and frame"]
     pub const fn frame_bytes(&self) -> u16 {
         self.frame_bytes
