@@ -450,14 +450,14 @@ fn command_status_owners_require_real_fence_for_abort() -> Result<(), Error> {
     let mut aborted = Vec::new();
     let ring = ring
         .drain_quiesced(stale.quiesced().ok_or(Error::WrongState)?, |owner| {
-            aborted.push(owner)
+            aborted.push(owner);
         })
         .err()
         .ok_or(Error::WrongState)?;
     assert_eq!(aborted.len(), 0);
     let current = quiescence::fenced(identity).map_err(|_| Error::WrongState)?;
     ring.drain_quiesced(current.quiesced().ok_or(Error::WrongState)?, |owner| {
-        aborted.push(owner)
+        aborted.push(owner);
     })
     .map_err(|_| Error::WrongState)?;
     assert_eq!(aborted.len(), 2);
