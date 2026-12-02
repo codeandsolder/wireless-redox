@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! WFDMA ring cursor and streaming DMA ownership.
+//!
+//! CPU-only metadata is separate from coherent descriptors. An exclusive
+//! backend binds the validated ring memory and register block. Data TX
+//! packet/token ownership must outlive the WFDMA descriptor independently.
+
+use crate::{
+    descriptor::{self, Buffer, RawDescriptor, RxCompletion, TxDescriptor},
+    pci::{RingKind, RingMemory},
+};
+
+/// Backend bound to one coherent ring and its producer/consumer registers.
+pub trait Io {
+    type Error;
+
+    /// Write an unpublished coherent descriptor.
+    ///
+    /// # Errors
+    /// The backend could not write the descriptor.
+    fn write_descriptor(
+        &mut self,
+        index: usize,
+        descriptor: RawDescriptor,
+    ) -> Result<(), Self::Error>;
+
+    /// Order all descriptor writes before notifying the device.
+    ///
+    /// # Errors
+    /// The backend could not establish the publication barrier.
+    fn publish_barrier(&mut self) -> Result<(), Self::Error>;
+
+    /// Publish the new CPU producer index. Failure may be ambiguous.
+    ///
+    /// # Errors
+    /// The doorbell write failed or its visibility is unknown.
+    fn write_producer(&mut self, index: usize) -> Result<(), Self::Error>;
+
+    /// Read the TX DMA consumer index.
+    ///
+    /// # Errors
+    /// The device register could not be read.
+    fn read_consumer(&mut self) -> Result<u32, Self::Error>;
+
+    /// Acquire device completion before releasing TX metadata.
+    ///
+    /// # Errors
+    /// The backend could not establish the completion barrier.
+    fn consume_barrier(&mut self) -> Result<(), Self::Error>;
+
+    /// Read an RX descriptor. If done is set, perform the DMA acquire
+    /// barrier before reading the other writeback fields.
+    ///
+    /// # Errors
+    /// The coherent descriptor could not be read.
+    fn read_rx_descriptor(&mut self, index: usize) -> Result<RawDescriptor, Self::Error>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EntryKind {
+    Tx { terminal: bool },
+    Rx(Buffer),
+}
+
+#[derive(Debug)]
+struct Entry<T> {
+    kind: EntryKind,
+    owner: T,
+}
+
+/// Caller-allocated CPU-only ownership slot, initially empty.
+#[derive(Debug)]
+pub struct Slot<T>(Option<Entry<T>>);
+
+impl<T> Slot<T> {
+    #[must_use = "allocate empty metadata before starting the ring"]
+    pub const fn empty() -> Self {
+        Self(None)
+    }
+}
+
+/// Invalid initial ring geometry; the backend is returned to its caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InitProblem {
+    Storage,
+    InitialIndex,
+}
+
+#[derive(Debug)]
+pub struct InitFailure<B> {
+    pub problem: InitProblem,
+    pub backend: B,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Error<E> {
+    Full,
+    WrongDirection,
+    Faulted,
+    Draining,
+    NotDraining,
+    IncompleteChain,
+    InvalidConsumer(u32),
+    CompletionOutsidePublished,
+    MissingOwner,
+    Descriptor(descriptor::Error),
+    Io(E),
+}
+
+/// Unpublished stage failure preserves the caller's DMA mapping owner.
+#[derive(Debug)]
+pub struct StageFailure<T, E> {
+    pub error: Error<E>,
+    pub owner: T,
+}
+
+/// RX buffer returned to the caller, which must synchronize its streaming
+/// mapping for CPU access before interpreting any payload.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Received<T> {
+    pub owner: T,
+    pub buffer: Buffer,
+    pub completion: RxCompletion,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Active,
+    Faulted,
+    Draining,
+}
+
+/// Exclusive CPU owner for a hardware WFDMA ring.
+#[derive(Debug)]
+pub struct Ring<'a, B, T> {
+    memory: RingMemory,
+    slots: &'a mut [Slot<T>],
+    io: B,
+    tail: usize,
+    published: usize,
+    staged: usize,
+    confirmed: usize,
+    open_tx_chain: bool,
+    state: State,
+}
+
+impl<'a, B: Io, T> Ring<'a, B, T> {
+    /// Construct after the device is stopped and the ring is empty, with
+    /// the verified hardware CPU/DMA index and the exact bound backend.
+    ///
+    /// # Errors
+    /// Metadata storage or initial index does not match the ring profile.
+    pub fn new_after_reset(
+        memory: RingMemory,
+        slots: &'a mut [Slot<T>],
+        initial_index: usize,
+        io: B,
+    ) -> Result<Self, InitFailure<B>> {
+        if slots.len() != memory.kind().spec().count || slots.iter().any(|slot| slot.0.is_some()) {
+            return Err(InitFailure {
+                problem: InitProblem::Storage,
+                backend: io,
+            });
+        }
+        if initial_index >= slots.len() {
+            return Err(InitFailure {
+                problem: InitProblem::InitialIndex,
+                backend: io,
+            });
+        }
+        Ok(Self {
+            memory,
+            slots,
+            io,
+            tail: initial_index,
+            published: 0,
+            staged: 0,
+            confirmed: 0,
+            open_tx_chain: false,
+            state: State::Active,
+        })
+    }
+
+    #[must_use = "account for both published and unpublished descriptor owners"]
+    pub const fn queued(&self) -> usize {
+        self.published + self.staged
+    }
+
+    #[must_use = "only published owners can be retired by the device"]
+    pub const fn published(&self) -> usize {
+        self.published
+    }
+
+    #[must_use = "check whether device recovery is required"]
+    pub fn is_faulted(&self) -> bool {
+        self.state == State::Faulted
+    }
+
+    const fn require_active(&self) -> Result<(), Error<B::Error>> {
+        match self.state {
+            State::Active => Ok(()),
+            State::Faulted => Err(Error::Faulted),
+            State::Draining => Err(Error::Draining),
+        }
+    }
+
+    const fn kind(&self) -> RingKind {
+        self.memory.kind()
+    }
+
+    const fn offset(&self, distance: usize) -> usize {
+        (self.tail + distance) % self.slots.len()
+    }
+
+    fn stage(
+        &mut self,
+        owner: T,
+        kind: EntryKind,
+        descriptor: RawDescriptor,
+    ) -> Result<(), StageFailure<T, B::Error>> {
+        if let Err(error) = self.require_active() {
+            return Err(StageFailure { error, owner });
+        }
+        if self.queued() == self.kind().capacity() {
+            return Err(StageFailure {
+                error: Error::Full,
+                owner,
+            });
+        }
+        let index = self.offset(self.queued());
+        if self.slots[index].0.is_some() {
+            self.state = State::Faulted;
+            return Err(StageFailure {
+                error: Error::MissingOwner,
+                owner,
+            });
+        }
+        if let Err(error) = self.io.write_descriptor(index, descriptor) {
+            return Err(StageFailure {
+                error: Error::Io(error),
+                owner,
+            });
+        }
+        self.slots[index].0 = Some(Entry { kind, owner });
+        self.staged += 1;
+        if let EntryKind::Tx { terminal } = kind {
+            self.open_tx_chain = !terminal;
+        }
+        Ok(())
+    }
+
+    /// Stage a TX descriptor while retaining its mapping owner.
+    ///
+    /// # Errors
+    /// Wrong direction, inactive/full ring, or backend write failure.
+    pub fn stage_tx(
+        &mut self,
+        descriptor: TxDescriptor,
+        owner: T,
+    ) -> Result<(), StageFailure<T, B::Error>> {
+        if !self.kind().is_tx() {
+            return Err(StageFailure {
+                error: Error::WrongDirection,
+                owner,
+            });
+        }
+        self.stage(
+            owner,
+            EntryKind::Tx {
+                terminal: descriptor.terminal(),
+            },
+            descriptor.raw(),
+        )
+    }
+
+    /// Stage an RX buffer and its streaming mapping owner.
+    ///
+    /// # Errors
+    /// Wrong direction, inactive/full ring, or backend write failure.
+    pub fn stage_rx(&mut self, buffer: Buffer, owner: T) -> Result<(), StageFailure<T, B::Error>> {
+        if self.kind().is_tx() {
+            return Err(StageFailure {
+                error: Error::WrongDirection,
+                owner,
+            });
+        }
+        self.stage(owner, EntryKind::Rx(buffer), descriptor::rx(buffer))
+    }
+
+    /// Roll back the most recently staged (not yet published) owner.
+    ///
+    /// # Errors
+    /// The ring is inactive or its CPU metadata is inconsistent.
+    pub fn cancel_last_staged(&mut self) -> Result<Option<T>, Error<B::Error>> {
+        self.require_active()?;
+        if self.staged == 0 {
+            return Ok(None);
+        }
+        let index = self.offset(self.queued() - 1);
+        let Some(entry) = self.slots[index].0.take() else {
+            self.state = State::Faulted;
+            return Err(Error::MissingOwner);
+        };
+        self.staged -= 1;
+        self.open_tx_chain = if self.staged == 0 {
+            false
+        } else {
+            let previous = self.offset(self.queued() - 1);
+            matches!(
+                self.slots[previous].0.as_ref().map(|entry| entry.kind),
+                Some(EntryKind::Tx { terminal: false })
+            )
+        };
+        Ok(Some(entry.owner))
+    }
+
+    /// Publish all staged owners with one producer update.
+    ///
+    /// # Errors
+    /// The ring is inactive, the TX chain incomplete, or publication failed.
+    /// Ambiguous doorbell failure faults the ring and retains every owner.
+    pub fn publish(&mut self) -> Result<usize, Error<B::Error>> {
+        self.require_active()?;
+        if self.open_tx_chain {
+            return Err(Error::IncompleteChain);
+        }
+        let count = self.staged;
+        if count == 0 {
+            return Ok(0);
+        }
+        self.io.publish_barrier().map_err(Error::Io)?;
+        let producer = self.offset(self.queued());
+        if let Err(error) = self.io.write_producer(producer) {
+            self.state = State::Faulted;
+            return Err(Error::Io(error));
+        }
+        self.published += count;
+        self.staged = 0;
+        Ok(count)
+    }
+
+    fn refresh_tx(&mut self) -> Result<(), Error<B::Error>> {
+        let raw = self.io.read_consumer().map_err(Error::Io)?;
+        let Ok(index) = usize::try_from(raw) else {
+            self.state = State::Faulted;
+            return Err(Error::InvalidConsumer(raw));
+        };
+        if index >= self.slots.len() {
+            self.state = State::Faulted;
+            return Err(Error::InvalidConsumer(raw));
+        }
+        let distance = if index >= self.tail {
+            index - self.tail
+        } else {
+            self.slots.len() - self.tail + index
+        };
+        if distance > self.published {
+            self.state = State::Faulted;
+            return Err(Error::CompletionOutsidePublished);
+        }
+        if distance > self.confirmed {
+            self.io.consume_barrier().map_err(Error::Io)?;
+            self.confirmed = distance;
+        }
+        Ok(())
+    }
+
+    fn take_front(&mut self) -> Result<Entry<T>, Error<B::Error>> {
+        let Some(entry) = self.slots[self.tail].0.take() else {
+            self.state = State::Faulted;
+            return Err(Error::MissingOwner);
+        };
+        self.tail = self.offset(1);
+        Ok(entry)
+    }
+
+    /// Retire the next consumed TX descriptor. A cached consumer observation
+    /// amortizes register reads across a batch.
+    ///
+    /// # Errors
+    /// Wrong direction, inactive ring, invalid hardware index or backend error.
+    pub fn poll_tx(&mut self) -> Result<Option<T>, Error<B::Error>> {
+        self.require_active()?;
+        if !self.kind().is_tx() {
+            return Err(Error::WrongDirection);
+        }
+        if self.published == 0 {
+            return Ok(None);
+        }
+        if self.confirmed == 0 {
+            self.refresh_tx()?;
+        }
+        if self.confirmed == 0 {
+            return Ok(None);
+        }
+        let entry = self.take_front()?;
+        self.confirmed -= 1;
+        self.published -= 1;
+        Ok(Some(entry.owner))
+    }
+
+    /// Retire the next DMA-done RX descriptor, validating its returned extent.
+    ///
+    /// # Errors
+    /// Wrong direction, inactive ring, invalid RX geometry or backend error.
+    pub fn poll_rx(&mut self) -> Result<Option<Received<T>>, Error<B::Error>> {
+        self.require_active()?;
+        if self.kind().is_tx() {
+            return Err(Error::WrongDirection);
+        }
+        if self.published == 0 {
+            return Ok(None);
+        }
+        let Some(EntryKind::Rx(buffer)) = self.slots[self.tail].0.as_ref().map(|entry| entry.kind)
+        else {
+            self.state = State::Faulted;
+            return Err(Error::MissingOwner);
+        };
+        let raw = self.io.read_rx_descriptor(self.tail).map_err(Error::Io)?;
+        let completion = match raw.rx_completion(buffer) {
+            Ok(Some(completion)) => completion,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                self.state = State::Faulted;
+                return Err(Error::Descriptor(error));
+            }
+        };
+        let entry = self.take_front()?;
+        self.published -= 1;
+        Ok(Some(Received {
+            owner: entry.owner,
+            buffer,
+            completion,
+        }))
+    }
+
+    /// Stop normal operations after the platform has fenced all old DMA.
+    /// The caller must not assert this fence merely because an IRQ stopped.
+    pub const fn begin_drain_after_fence(&mut self) {
+        self.state = State::Draining;
+        self.confirmed = 0;
+    }
+
+    /// Return all remaining owners, including ambiguous publication and
+    /// unpublished descriptors, only after the external DMA fence.
+    ///
+    /// # Errors
+    /// Drain was not enabled or CPU ownership metadata is inconsistent.
+    pub fn drain_next(&mut self) -> Result<Option<T>, Error<B::Error>> {
+        if self.state != State::Draining {
+            return Err(Error::NotDraining);
+        }
+        if self.queued() == 0 {
+            return Ok(None);
+        }
+        let entry = self.take_front()?;
+        if self.published != 0 {
+            self.published -= 1;
+        } else {
+            self.staged -= 1;
+        }
+        Ok(Some(entry.owner))
+    }
+}
