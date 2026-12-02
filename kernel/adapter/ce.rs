@@ -24,7 +24,7 @@ use wireless_ath12k::{
     cookie_hw, dp_hw, dp_idle, dp_lmac, dp_resources,
     mmio::{self, FixedWindows},
     platform_lifecycle::Quiesced,
-    rx_link, rx_owner, rx_reinject,
+    reo, reo_lookup, rx_link, rx_owner, rx_reinject,
     srng_hw::{self, DmaRegion, Register, Space},
     transport::BootIdentity,
     wmi_init,
@@ -153,6 +153,8 @@ pub struct PreparedDatapath {
     write: Prepared,
     idle: PreparedSet<{ dp_resources::IDLE_ALLOCATIONS }>,
     link_slots: [Option<LinkSlots>; dp_idle::MAX_BANKS],
+    lookup: PreparedSet<{ reo_lookup::TABLES }>,
+    lookup_entries: LookupEntries,
 }
 
 impl PreparedDatapath {
@@ -173,6 +175,8 @@ impl PreparedDatapath {
         let lmac = PreparedSet::allocate(device, boot, layout.lmac)?;
         let write = Prepared::allocate(device, boot, layout.write_pointers)?;
         let idle = PreparedSet::allocate(device, boot, layout.idle)?;
+        let lookup = PreparedSet::allocate(device, boot, layout.lookup)?;
+        let lookup_entries = LookupEntries::allocate()?;
         let mut link_slots = [const { None }; dp_idle::MAX_BANKS];
         for (slot, count) in link_slots.iter_mut().zip(layout.link_counts) {
             *slot = Some(LinkSlots::allocate(count)?);
@@ -181,7 +185,8 @@ impl PreparedDatapath {
             .regions()
             .chain(lmac.regions())
             .chain(core::iter::once(write.region()))
-            .chain(idle.regions());
+            .chain(idle.regions())
+            .chain(lookup.regions());
         // Check the entire inventory, not merely each ring family's subset.
         // Restart the small iterator rather than allocating another table.
         for (index, region) in allocations.enumerate() {
@@ -191,6 +196,7 @@ impl PreparedDatapath {
                     .chain(lmac.regions())
                     .chain(core::iter::once(write.region()))
                     .chain(idle.regions())
+                    .chain(lookup.regions())
                     .take(index)
                     .any(|other| other.overlaps(region))
             {
@@ -204,6 +210,12 @@ impl PreparedDatapath {
         {
             return Err(EINVAL);
         }
+        if lookup
+            .regions()
+            .any(|region| region.address() == 0 || !region.address().is_multiple_of(256))
+        {
+            return Err(EINVAL);
+        }
         Ok(Self {
             init,
             umac,
@@ -211,6 +223,8 @@ impl PreparedDatapath {
             write,
             idle,
             link_slots,
+            lookup,
+            lookup_entries,
         })
     }
 
@@ -227,6 +241,12 @@ impl PreparedDatapath {
                 allocations: self.idle.arm(),
                 slots: self.link_slots,
                 prepared: None,
+            }),
+            lookup: Some(LookupStorage {
+                boot: self.init.boot(),
+                allocations: self.lookup.arm(),
+                entries: Some(self.lookup_entries),
+                owner: None,
             }),
             phase: DatapathPhase::Prepared,
         }
@@ -247,6 +267,7 @@ pub struct DatapathStorage {
     lmac: [Option<Armed>; dp_lmac::RING_COUNT],
     write: Option<Armed>,
     idle: Option<IdleStorage>,
+    lookup: Option<LookupStorage>,
     phase: DatapathPhase,
 }
 
@@ -256,6 +277,7 @@ pub enum DatapathFailure {
     Umac(DatapathInitFailure),
     Lmac(LmacInitFailure),
     Idle(IdleInitFailure),
+    Lookup(reo_lookup::Failure<Error>),
 }
 
 /// The idle owner is now independent of the setup stack. The UMAC and
@@ -264,6 +286,7 @@ pub struct DatapathHardware {
     pub umac: Option<dp_hw::Initialized>,
     pub lmac: Option<dp_lmac::Initialized>,
     pub idle: IdleBanks,
+    pub lookup: LookupStorage,
 }
 
 impl DatapathStorage {
@@ -297,6 +320,11 @@ impl DatapathStorage {
             .map_err(DatapathFailure::Umac)?;
         let lmac = initialize_lmac(&umac, mapping, read, write, &self.lmac)
             .map_err(DatapathFailure::Lmac)?;
+        self.lookup
+            .as_mut()
+            .ok_or(DatapathFailure::Resource(EINVAL))?
+            .initialize(&umac, mapping)
+            .map_err(DatapathFailure::Lookup)?;
         let idle = initialize_idle(&umac, device, mapping, read, &mut self.idle)
             .map_err(DatapathFailure::Idle)?;
         self.phase = DatapathPhase::Initialized;
@@ -304,6 +332,10 @@ impl DatapathStorage {
             umac: Some(umac),
             lmac: Some(lmac),
             idle,
+            lookup: self
+                .lookup
+                .take()
+                .ok_or(DatapathFailure::Resource(EINVAL))?,
         })
     }
 
@@ -354,11 +386,137 @@ impl DatapathStorage {
         if let Some(idle) = &mut self.idle {
             idle.release(proof)?;
         }
+        if let Some(lookup) = &mut self.lookup {
+            lookup.release(proof)?;
+        }
         release_slots(&mut self.umac, proof)?;
         release_slots(&mut self.lmac, proof)?;
         release_slots(core::slice::from_mut(&mut self.write), proof)?;
         self.phase = DatapathPhase::Retired;
         Ok(())
+    }
+}
+
+/// CPU-only identity metadata does not require physically contiguous pages.
+pub struct LookupEntries(KVVec<Option<reo_lookup::Entry>>);
+
+impl LookupEntries {
+    fn allocate() -> Result<Self> {
+        let mut entries = KVVec::with_capacity(reo_lookup::SLOTS, GFP_KERNEL)?;
+        for _ in 0..reo_lookup::SLOTS {
+            entries.push(None, GFP_KERNEL)?;
+        }
+        Ok(Self(entries))
+    }
+}
+
+impl AsRef<[Option<reo_lookup::Entry>]> for LookupEntries {
+    fn as_ref(&self) -> &[Option<reo_lookup::Entry>] {
+        self.0.as_slice()
+    }
+}
+
+impl AsMut<[Option<reo_lookup::Entry>]> for LookupEntries {
+    fn as_mut(&mut self) -> &mut [Option<reo_lookup::Entry>] {
+        self.0.as_mut_slice()
+    }
+}
+
+/// The two coherent REO lookup tables and their boot-bound queue identities.
+/// The platform serializes these operations with peer/queue admission.
+pub struct LookupStorage {
+    boot: BootIdentity,
+    allocations: [Option<Armed>; reo_lookup::TABLES],
+    entries: Option<LookupEntries>,
+    owner: Option<reo_lookup::Owner<LookupEntries>>,
+}
+
+impl LookupStorage {
+    fn initialize(
+        &mut self,
+        hardware: &dp_hw::Initialized,
+        mapping: &Mapping,
+    ) -> core::result::Result<(), reo_lookup::Failure<Error>> {
+        use reo_lookup::Failure;
+        if self.boot != hardware.init().boot() || self.boot != mapping.boot || self.owner.is_some()
+        {
+            return Err(Failure::State(reo_lookup::Error::Boot));
+        }
+        let regions = regions(&self.allocations, self.boot).map_err(Failure::Io)?;
+        let entries = self
+            .entries
+            .take()
+            .ok_or(Failure::State(reo_lookup::Error::State))?;
+        self.owner =
+            Some(reo_lookup::Owner::new(hardware, regions, entries).map_err(Failure::State)?);
+        let mut io = Initializer {
+            mapping,
+            allocations: Allocations::Slots(&self.allocations),
+        };
+        self.owner
+            .as_mut()
+            .ok_or(Failure::State(reo_lookup::Error::State))?
+            .initialize(&mut io)
+    }
+
+    pub fn owner(&self) -> Option<&reo_lookup::Owner<LookupEntries>> {
+        self.owner.as_ref()
+    }
+
+    /// The caller retains the queue owner before publication. An I/O error
+    /// closes this lookup and requires lifecycle recovery, not queue free.
+    pub fn install<T>(
+        &mut self,
+        queue: &reo::Queue<T>,
+        mapping: &Mapping,
+    ) -> core::result::Result<(), reo_lookup::Failure<Error>> {
+        use reo_lookup::Failure;
+        if mapping.boot != self.boot {
+            return Err(Failure::State(reo_lookup::Error::Boot));
+        }
+        let mut io = Initializer {
+            mapping,
+            allocations: Allocations::Slots(&self.allocations),
+        };
+        self.owner
+            .as_mut()
+            .ok_or(Failure::State(reo_lookup::Error::State))?
+            .install(queue, &mut io)
+    }
+
+    /// Prevent new queue users before detaching its exact lookup reference.
+    /// A failed update leaves the queue in its previous retirement state.
+    pub fn detach<T>(
+        &mut self,
+        queue: &mut reo::Queue<T>,
+        now_ms: u64,
+        mapping: &Mapping,
+    ) -> core::result::Result<(), reo::QueueStageError<reo_lookup::Failure<Error>>> {
+        use reo_lookup::Failure;
+        queue.detach(now_ms, |allocation| {
+            if mapping.boot != self.boot {
+                return Err(Failure::State(reo_lookup::Error::Boot));
+            }
+            let mut io = Initializer {
+                mapping,
+                allocations: Allocations::Slots(&self.allocations),
+            };
+            self.owner
+                .as_mut()
+                .ok_or(Failure::State(reo_lookup::Error::State))?
+                .unlink(allocation, &mut io)
+                .map(|_| ())
+        })
+    }
+
+    pub fn release(&mut self, proof: &Quiesced) -> Result {
+        if !proof.contains(self.boot) {
+            return Err(EINVAL);
+        }
+        if let Some(owner) = &mut self.owner {
+            owner.retire(proof).map_err(|_| EINVAL)?;
+        }
+        release_slots(&mut self.allocations, proof)
     }
 }
 
@@ -1167,23 +1325,34 @@ impl srng_hw::Io for DatapathInitializer<'_> {
     }
 }
 
-impl dp_idle::Io for DatapathInitializer<'_> {
-    fn write_entry(&mut self, region: DmaRegion, bytes: [u8; 8]) -> Result {
+impl reo_lookup::Io for Initializer<'_> {
+    fn write_entry(&mut self, region: DmaRegion, words: [u32; 2]) -> Result {
         if region.bytes() != 8 {
             return Err(EINVAL);
         }
-        let allocation = self.base.allocations.find(region).ok_or(EINVAL)?;
+        let allocation = self.allocations.find(region).ok_or(EINVAL)?;
         let word = allocation
             .region
             .word_range(region)
             .map_err(|_| EINVAL)?
             .start;
-        let [a, b, c, d, e, f, g, h] = bytes;
-        let low = u32::from_le_bytes([a, b, c, d]).to_le();
-        let high = u32::from_le_bytes([e, f, g, h]).to_le();
         let allocation = &*allocation.allocation;
-        kernel::dma_write!(allocation, word, = low)?;
-        kernel::dma_write!(allocation, word + 1, = high)
+        kernel::dma_write!(allocation, word, = words[0].to_le())?;
+        kernel::dma_write!(allocation, word + 1, = words[1].to_le())
+    }
+}
+
+impl dp_idle::Io for DatapathInitializer<'_> {
+    fn write_entry(&mut self, region: DmaRegion, bytes: [u8; 8]) -> Result {
+        let [a, b, c, d, e, f, g, h] = bytes;
+        reo_lookup::Io::write_entry(
+            &mut self.base,
+            region,
+            [
+                u32::from_le_bytes([a, b, c, d]),
+                u32::from_le_bytes([e, f, g, h]),
+            ],
+        )
     }
 }
 
@@ -1828,5 +1997,6 @@ fn worker_resource_types() {
     require::<LmacSource>();
     require::<LmacDestination>();
     require::<IdleBanks>();
+    require::<LookupStorage>();
     require::<super::streaming::DeviceRef>();
 }

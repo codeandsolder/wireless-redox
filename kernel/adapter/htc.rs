@@ -199,6 +199,7 @@ impl<P: Protocol> Controller<P> {
         &self,
         hardware: &dp_hw::Initialized,
         idle: &super::ce::IdleBanks,
+        lookup: &super::ce::LookupStorage,
     ) -> core::result::Result<Pending, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
@@ -208,7 +209,14 @@ impl<P: Protocol> Controller<P> {
                 .binding(hardware.init().endpoint())
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
-            (pipe, transport.prepare_init(hardware, idle.initialized())?)
+            (
+                pipe,
+                transport.prepare_init(
+                    hardware,
+                    idle.initialized(),
+                    lookup.owner().ok_or(transport::Error::WrongReoLookup)?,
+                )?,
+            )
         };
         let ticket = frame.ticket();
         let mapped = self.map(frame.bytes());

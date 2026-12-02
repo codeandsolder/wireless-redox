@@ -87,13 +87,13 @@ static int ath12k_wmi_cmd_send(struct ath12k_wmi_pdev *wmi,struct sk_buff *skb,u
 
 int main(void) {
     const struct profile profiles[] = {{17,512},{9,128},{9,128}};
-    for (u32 chip=0; chip<2; ++chip)
     for (u32 profile=0; profile<3; ++profile)
     for (u32 decap=0; decap<2; ++decap)
     for (u32 chains=1; chains<=8; ++chains)
     for (u32 flags=0; flags<8; ++flags)
     for (u32 bands=1; bands<=3; ++bands) {
-        struct hw hw = {.reoq_lut_support=chip!=0,.client={256}};
+        /* Wave 7 patch 730 enables the same capability on IPQ5332. */
+        struct hw hw = {.reoq_lut_support=true,.client={256}};
         struct ath12k_base ab = {
             .num_radios=1,.target_caps={chains},.dev_flags=decap==0,
             .profile_param=&profiles[profile],.hw_params=&hw,
