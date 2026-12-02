@@ -319,7 +319,7 @@ fn poll_only_service_coalesces_queued_triggers_and_replays_running_trigger() -> 
         .finish(running, Disposition::Continue(Schedule::Immediate), &mut io)
         .map_err(|failure| failure.reason)?
         .ok_or(Error::State)?;
-    assert!(io.masks.is_empty());
+    assert_eq!(io.masks, [] as [u32; 0]);
     assert_eq!(io.unmasks.len(), 6);
     let _closed = gate.close(&mut io);
     assert!(!gate.drained());
