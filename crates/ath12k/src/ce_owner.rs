@@ -105,7 +105,7 @@ pub trait RxIo: SourceIo {
     type Error;
     /// # Errors
     /// A failed descriptor write must leave the slot unpublished.
-    fn write_destination(&mut self, slot: Slot, descriptor: &[u8; 8]) -> Result<(), Self::Error>;
+    fn write_destination(&mut self, slot: Slot, descriptor: [u8; 8]) -> Result<(), Self::Error>;
 }
 
 /// Hardware-produced RX status ring backend. Read the flags word once
@@ -549,7 +549,7 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
         }
         self.posted
             .stage(identity, input, true, |io, slot, window| {
-                io.write_destination(slot, &window.destination())
+                io.write_destination(slot, window.destination())
             })
     }
 

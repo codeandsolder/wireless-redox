@@ -89,13 +89,13 @@ impl TxIo for Backend {
 
 impl RxIo for Backend {
     type Error = &'static str;
-    fn write_destination(&mut self, slot: Slot, descriptor: &[u8; 8]) -> Result<(), Self::Error> {
+    fn write_destination(&mut self, slot: Slot, descriptor: [u8; 8]) -> Result<(), Self::Error> {
         let mut dev = self.0.borrow_mut();
         if dev.fail {
             return Err("write");
         }
         dev.events
-            .push(Event::Destination(slot.index(), *descriptor));
+            .push(Event::Destination(slot.index(), descriptor));
         Ok(())
     }
 }
