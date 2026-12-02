@@ -27,7 +27,7 @@ use wireless_ath12k::{
     dp_hw::Role,
     dp_irq,
     dp_service::{self, Group, Pending, Progress, Work, WorkError},
-    platform_lifecycle::Quiesced,
+    platform_lifecycle::{Admission, AdmissionError, Quiesced},
     reo, ring_io, rx_compact, rx_exception, rx_fragment,
     rx_link::{self, ReturnRequest},
     rx_msdu, rx_owner,
@@ -90,6 +90,7 @@ struct Device {
 /// original cookie pool, even when its refill worker is busy.
 #[pin_data]
 pub struct Pools {
+    admission: Admission,
     routing: Arc<Routing>,
     devices: [Option<Device>; LINKS],
     #[pin]
@@ -132,7 +133,7 @@ impl Pools {
         }
         let pools = Arc::pin_init(
             pin_init!(Self{
-                routing,devices,
+                admission: Admission::new(), routing,devices,
                 debt <- Lock::new(debt,kernel::c_str!("wireless-redox-dp-refill-debt"),kernel::static_lock_class!()),
             }),
             GFP_KERNEL,
@@ -171,6 +172,11 @@ impl Pools {
     /// cannot repay the same debt concurrently, while newly completed
     /// packets can increase debt throughout allocation and publication.
     pub fn refill(&self, limit: u32) -> Result<Pending> {
+        let _activity = match self.admission.enter() {
+            Ok(activity) => activity,
+            Err(AdmissionError::Closed) => return Ok(Pending::Idle),
+            Err(_) => return Err(EOVERFLOW),
+        };
         let mut pending = Pending::Idle;
         for (index, device) in self.devices.iter().enumerate() {
             if self.debt.lock().outstanding()[index] == 0 {
@@ -212,11 +218,22 @@ impl Pools {
         Ok(pending)
     }
 
+    pub fn close_admission(&self) {
+        self.admission.close();
+    }
+
+    pub fn admission_drained(&self) -> bool {
+        self.admission.drained()
+    }
+
     /// Release only after every radio callback set and its ring workers
     /// have been joined and retired. CPU-owned pages may require retry.
     pub fn release(&self, proof: &Quiesced) -> Result {
         if !self.routing.covers(proof) {
             return Err(EINVAL);
+        }
+        if !self.admission_drained() {
+            return Err(EBUSY);
         }
         for device in self.devices.iter().flatten() {
             with(&device.refill, |rx| rx.release(proof))?;
@@ -329,6 +346,7 @@ impl<T> RadioOwners<T> {
 /// per-origin packet access. The caller retains an Arc for retirement
 /// after the Linux IRQ/NAPI set has been closed and joined.
 pub struct Radio<T, S> {
+    admission: Admission,
     boot: BootIdentity,
     chip: Chip,
     pools: Arc<Pools>,
@@ -358,6 +376,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         }
         let radio = Arc::new(
             Self {
+                admission: Admission::new(),
                 boot,
                 chip,
                 pools,
@@ -386,13 +405,29 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
     /// TX submission shares the same cookie authority as completion.
     /// The closure must only reserve/publish descriptors and owners.
     pub fn tx<R>(&self, action: impl FnOnce(&mut packets::Tx<T>) -> Result<R>) -> Result<R> {
+        let _activity = self.admission.enter().map_err(|_| EBUSY)?;
+        self.with_tx(action)
+    }
+
+    // An already admitted poll retains its lease even if shutdown closes
+    // new submissions while this completion batch is being processed.
+    fn with_tx<R>(&self, action: impl FnOnce(&mut packets::Tx<T>) -> Result<R>) -> Result<R> {
         let mut tx = self.tx.lock();
         action(tx.as_mut().ok_or(EINVAL)?)
     }
 
     /// Run control publication against the original REO command owner.
     pub fn command<R>(&self, action: impl FnOnce(&mut Command) -> Result<R>) -> Result<R> {
+        let _activity = self.admission.enter().map_err(|_| EBUSY)?;
         with(&self.command, action)
+    }
+
+    pub fn close_admission(&self) {
+        self.admission.close();
+    }
+
+    pub fn admission_drained(&self) -> bool {
+        self.admission.drained()
     }
 
     /// Full group fence plus actual Linux callback join are required.
@@ -400,6 +435,9 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
     pub fn release(&self, proof: &Quiesced) -> Result {
         if !self.pools.routing.covers(proof) {
             return Err(EINVAL);
+        }
+        if !self.admission_drained() {
+            return Err(EBUSY);
         }
         for slot in &self.tx_rings {
             with(slot, |ring| ring.release(proof))?;
@@ -512,7 +550,7 @@ impl<T: Send + 'static, S: Sink<T>> TxAccess<T> for Access<'_, T, S> {
         releases: &mut [Option<wbm::Terminal>],
         output: &mut [Option<TxResult<T>>],
     ) -> Result<usize> {
-        self.0.tx(|tx| {
+        self.0.with_tx(|tx| {
             tx.claim_batch(releases, output, |owner| self.0.sink.tx_eligible(owner))
                 .map_err(|_| EIO)
         })
@@ -670,7 +708,30 @@ impl<T: Send + 'static, S: Sink<T>> napi::Service for Arc<Radio<T, S>> {
         (self.boot, self.chip)
     }
 
+    fn close_admission(&self) {
+        Radio::close_admission(self);
+    }
+
+    fn admission_drained(&self) -> bool {
+        Radio::admission_drained(self)
+    }
+
     fn poll(&self, group: Group, budget: u32) -> napi::Poll {
+        let _activity = match self.admission.enter() {
+            Ok(activity) => activity,
+            Err(AdmissionError::Closed) => {
+                return napi::Poll {
+                    packets: 0,
+                    disposition: dp_irq::Disposition::Rearm,
+                };
+            }
+            Err(AdmissionError::Exhausted) => {
+                return napi::Poll {
+                    packets: 0,
+                    disposition: dp_irq::Disposition::Fault,
+                };
+            }
+        };
         let report = dp_service::poll(group, budget, &mut Access(self));
         let disposition = report.disposition();
         if let Some(reason) = report.fault {
@@ -683,6 +744,11 @@ impl<T: Send + 'static, S: Sink<T>> napi::Service for Arc<Radio<T, S>> {
     }
 
     fn process(&self, group: Group) -> napi::Process {
+        let _activity = match self.admission.enter() {
+            Ok(activity) => activity,
+            Err(AdmissionError::Closed) => return napi::Process::Ready,
+            Err(AdmissionError::Exhausted) => return napi::Process::Fault,
+        };
         if group.index() == 3 {
             match with(&self.common, |common| common.exception.grow()) {
                 Ok(()) => {}

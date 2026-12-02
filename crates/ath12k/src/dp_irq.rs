@@ -345,6 +345,12 @@ impl Gate {
         }
     }
 
+    /// Report failures to every logical worker sharing a physical IRQ.
+    #[must_use = "use the same inventory that owns masking and scheduling"]
+    pub fn groups(&self, irq: NonZeroU32) -> Option<u16> {
+        self.inventory.groups(irq)
+    }
+
     fn reconcile(&mut self, io: &mut impl Io) {
         let mut blocked = 0u16;
         for (group, lane) in (0u8..GROUPS).zip(self.lanes) {
