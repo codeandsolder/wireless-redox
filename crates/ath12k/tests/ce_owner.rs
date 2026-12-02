@@ -662,7 +662,7 @@ fn ce_rx_rejects_bad_origins_and_lengths_without_credit_mutation() -> Result<(),
     }
     let cpu = check(receive_frame(identity, frame, 16)?.sync(|_, _| Ok::<(), String>(())))?;
     let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
-        assert_eq!(event, transport::Inbound::Credits)
+        assert_eq!(event, transport::Inbound::Credits);
     });
     check(delivered.result)?;
     assert_eq!(transport.available(endpoint), 10);
@@ -677,7 +677,7 @@ fn ce5_raw_htt_bypasses_htc_framing() -> Result<(), String> {
             .sync(|_, _| Ok::<(), String>(())),
     )?;
     let delivered = cpu.dispatch(&mut transport, Vec::as_slice, |event| {
-        assert_eq!(event, transport::Inbound::RawHtt(&[0xff, 1, 2, 3]))
+        assert_eq!(event, transport::Inbound::RawHtt(&[0xff, 1, 2, 3]));
     });
     check(delivered.result)
 }
