@@ -339,7 +339,7 @@ struct FaultIo {
 }
 
 impl FaultIo {
-    fn attempt(&mut self) -> Result<(), usize> {
+    const fn attempt(&mut self) -> Result<(), usize> {
         let index = self.attempts;
         self.attempts += 1;
         if index == self.fail_at {

@@ -32,6 +32,7 @@ pub mod qmi_wlan;
 pub mod release_layout;
 pub mod reo;
 pub mod reo_wire;
+pub mod ring_io;
 pub mod rx_admission;
 pub mod rx_compact;
 pub mod rx_decap;

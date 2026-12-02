@@ -116,7 +116,9 @@ pub trait StatusIo: DestinationIo {
     /// # Errors
     /// A failed read must leave the status descriptor available for retry.
     fn read_status(&mut self, slot: Slot) -> Result<[u8; 16], Self::Error>;
-    fn clear_length(&mut self, slot: Slot, flags: [u8; 4]);
+    /// # Errors
+    /// A failed clear must leave the flags word unchanged and the slot owned.
+    fn clear_length(&mut self, slot: Slot, flags: [u8; 4]) -> Result<(), Self::Error>;
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -603,8 +605,9 @@ impl<'a, T, B: RxIo, S: StatusIo> Rx<'a, T, B, S> {
             let consumed = status_ring.consume(|io, status_slot| {
                 let status =
                     ce_wire::Status::decode(io.read_status(status_slot).map_err(IoError::Io)?);
+                io.clear_length(status_slot, status.cleared_flags())
+                    .map_err(IoError::Io)?;
                 let buffer = storage.take().ok_or(Error::MissingOwner)?;
-                io.clear_length(status_slot, status.cleared_flags());
                 result = Some(Received {
                     identity,
                     buffer,

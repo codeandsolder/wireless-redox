@@ -44,6 +44,7 @@ enum Event {
 struct Device {
     remote: u32,
     fail: bool,
+    fail_clear: bool,
     fail_at: Option<u32>,
     events: Vec<Event>,
     status: [[u8; 16]; 4],
@@ -110,10 +111,14 @@ impl StatusIo for Backend {
         dev.events.push(Event::Status(slot.index()));
         dev.status.get(slot.index() as usize).copied().ok_or("slot")
     }
-    fn clear_length(&mut self, slot: Slot, flags: [u8; 4]) {
+    fn clear_length(&mut self, slot: Slot, flags: [u8; 4]) -> Result<(), Self::Error> {
         let mut dev = self.0.borrow_mut();
+        if dev.fail_clear {
+            return Err("clear");
+        }
         dev.events.push(Event::Clear(slot.index(), flags));
         dev.status[slot.index() as usize][..4].copy_from_slice(&flags);
+        Ok(())
     }
 }
 
@@ -263,6 +268,11 @@ fn rx_requires_fifo_status_and_destination_progress() -> Result<(), String> {
     status.fail(true);
     assert!(matches!(rx.complete(PIPE), Err(IoError::Io("read"))));
     status.fail(false);
+    status.0.borrow_mut().fail_clear = true;
+    assert!(matches!(rx.complete(PIPE), Err(IoError::Io("clear"))));
+    assert_eq!(check(rx.release(PIPE))?, 0);
+    assert_eq!(&status.0.borrow().status[0][..4], &[0, 2, 0, 8]);
+    status.0.borrow_mut().fail_clear = false;
     let first = check(rx.complete(PIPE))?.ok_or("missing")?;
     assert_eq!(first.valid_length().map(NonZeroU16::get), Some(2048));
     assert_eq!(first.into_buffer().into_owner(), 1);

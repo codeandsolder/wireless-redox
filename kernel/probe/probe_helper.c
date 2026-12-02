@@ -23,3 +23,22 @@ void wireless_redox_dma_wmb(void)
 {
 	dma_wmb();
 }
+
+u32 wireless_redox_dma_read_once(const u32 *address);
+void wireless_redox_dma_rmb(void);
+void wireless_redox_mmio_mb(void);
+
+u32 wireless_redox_dma_read_once(const u32 *address)
+{
+	return READ_ONCE(*address);
+}
+
+void wireless_redox_dma_rmb(void)
+{
+	dma_rmb();
+}
+
+void wireless_redox_mmio_mb(void)
+{
+	mb();
+}

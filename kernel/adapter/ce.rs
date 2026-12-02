@@ -235,3 +235,200 @@ pub fn initialize<'out>(
     };
     plan.initialize(&mut io, output).map_err(InitFailure::Setup)
 }
+
+/// Exclusive coherent descriptor access. The allocation remains with the
+/// platform and cannot be freed or rebound until this lease is returned.
+pub struct DescriptorWords<'a> {
+    storage: &'a mut Armed,
+    base: usize,
+    words: u32,
+}
+
+impl<'a> DescriptorWords<'a> {
+    fn new(
+        storage: &'a mut Armed,
+        boot: BootIdentity,
+        parameters: &srng_hw::Parameters,
+    ) -> Result<Self> {
+        if storage.boot != boot {
+            return Err(EINVAL);
+        }
+        let words = parameters.geometry.words();
+        let bytes = words.checked_mul(4).ok_or(EOVERFLOW)?;
+        let region = parameters.ring.slice(0, bytes).map_err(|_| EINVAL)?;
+        let range = storage.region.word_range(region).map_err(|_| EINVAL)?;
+        Ok(Self {
+            storage,
+            base: range.start,
+            words,
+        })
+    }
+
+    fn index(&self, index: u32) -> Result<usize> {
+        if index >= self.words {
+            return Err(EINVAL);
+        }
+        let index = usize::try_from(index).map_err(|_| EOVERFLOW)?;
+        self.base.checked_add(index).ok_or(EOVERFLOW)
+    }
+}
+
+impl wireless_ath12k::ring_io::Words for DescriptorWords<'_> {
+    type Error = Error;
+
+    fn words(&self) -> u32 {
+        self.words
+    }
+
+    fn read_word(&mut self, index: u32) -> Result<u32> {
+        let index = self.index(index)?;
+        let allocation = &*self.storage.allocation;
+        kernel::dma_read!(allocation, index,).map(u32::from_le)
+    }
+
+    fn write_word(&mut self, index: u32, value: u32) -> Result {
+        let index = self.index(index)?;
+        let allocation = &*self.storage.allocation;
+        kernel::dma_write!(allocation, index, = value.to_le())
+    }
+}
+
+/// A checked doorbell submapping. The original mapping guard outlives it.
+struct Doorbell<'a> {
+    raw: kernel::io::IoRaw<4>,
+    _mapping: &'a Io,
+}
+
+impl<'a> Doorbell<'a> {
+    fn new(mapping: &'a Mapping<'_>, register: Register) -> Result<Self> {
+        let (io, offset) = mapping.resolve(register)?;
+        if !offset.is_multiple_of(4) || offset.checked_add(4).ok_or(EOVERFLOW)? > io.maxsize() {
+            return Err(EINVAL);
+        }
+        let address = io.addr().checked_add(offset).ok_or(EOVERFLOW)?;
+        Ok(Self {
+            raw: kernel::io::IoRaw::new(address, 4)?,
+            _mapping: io,
+        })
+    }
+
+    fn write(&self, words: u32) {
+        // SAFETY: the constructor checked alignment and the entire word
+        // inside a live mapping. The shared borrow retains that mapping.
+        let io = unsafe { Io::from_raw(&self.raw) };
+        io.write32(words, 0);
+    }
+}
+
+unsafe extern "C" {
+    fn wireless_redox_dma_read_once(address: *const u32) -> u32;
+    fn wireless_redox_dma_rmb();
+    fn wireless_redox_mmio_mb();
+}
+
+/// One initialized UMAC pointer pair. Direction is fixed in the type.
+pub struct Pointer<'a, const DESTINATION: bool> {
+    remote: *const u32,
+    _table: &'a Armed,
+    doorbell: Doorbell<'a>,
+}
+
+impl<'a, const DESTINATION: bool> Pointer<'a, DESTINATION> {
+    fn new(
+        boot: BootIdentity,
+        parameters: &srng_hw::Parameters,
+        table: &'a Armed,
+        mapping: &'a Mapping<'_>,
+    ) -> Result<Self> {
+        use srng_hw::Direction;
+        let direction = if DESTINATION {
+            Direction::Destination
+        } else {
+            Direction::Source
+        };
+        if table.boot != boot || parameters.direction != direction || parameters.remote.bytes() != 4
+        {
+            return Err(EINVAL);
+        }
+        let range = table
+            .region
+            .word_range(parameters.remote)
+            .map_err(|_| EINVAL)?;
+        let remote = table.allocation.item_from_index(range.start)?.cast_const();
+        let doorbell = Doorbell::new(mapping, parameters.registers.doorbell(direction))?;
+        Ok(Self {
+            remote,
+            _table: table,
+            doorbell,
+        })
+    }
+}
+
+impl<const DESTINATION: bool> wireless_ath12k::srng::RemoteIo for Pointer<'_, DESTINATION> {
+    fn read_remote(&mut self) -> u32 {
+        // SAFETY: remote is a single checked coherent word in the retained
+        // allocation. The C helper uses the kernel's hardware READ_ONCE.
+        u32::from_le(unsafe { wireless_redox_dma_read_once(self.remote) })
+    }
+
+    fn acquire_remote(&mut self) {
+        // SAFETY: architecture DMA read barrier, no pointer arguments.
+        unsafe { wireless_redox_dma_rmb() };
+    }
+}
+
+impl wireless_ath12k::srng::SourceIo for Pointer<'_, false> {
+    fn publish_head(&mut self, offset_words: u32) {
+        // The ordered kernel writel accessor orders descriptor writes before
+        // MMIO publication, as required by the original UMAC HAL.
+        self.doorbell.write(offset_words);
+    }
+}
+
+impl wireless_ath12k::srng::DestinationIo for Pointer<'_, true> {
+    fn publish_tail(&mut self, offset_words: u32) {
+        // SAFETY: the full architecture barrier has no pointer arguments.
+        // Match ath12k_hal_srng_access_end for a UMAC destination: order
+        // prior descriptor reads and writes before the tail doorbell.
+        unsafe { wireless_redox_mmio_mb() };
+        self.doorbell.write(offset_words);
+    }
+}
+
+pub type Source<'a> = wireless_ath12k::ring_io::Source<DescriptorWords<'a>, Pointer<'a, false>>;
+pub type Destination<'a> =
+    wireless_ath12k::ring_io::Destination<DescriptorWords<'a>, Pointer<'a, true>>;
+
+/// Bind the initialized source to its exact descriptor and pointer storage.
+/// The distinct exclusive ring lease and read-only pointer-table lease
+/// prevent host-side aliasing of descriptor storage.
+pub fn source<'a>(
+    boot: BootIdentity,
+    parameters: &srng_hw::Parameters,
+    ring: &'a mut Armed,
+    table: &'a Armed,
+    mapping: &'a Mapping<'_>,
+) -> Result<Source<'a>> {
+    if ring.region.overlaps(table.region) {
+        return Err(EINVAL);
+    }
+    let pointer = Pointer::new(boot, parameters, table, mapping)?;
+    let memory = DescriptorWords::new(ring, boot, parameters)?;
+    Source::new(parameters.geometry, memory, pointer).map_err(|_| EINVAL)
+}
+
+/// Bind the initialized destination to its exact descriptor and pointer storage.
+pub fn destination<'a>(
+    boot: BootIdentity,
+    parameters: &srng_hw::Parameters,
+    ring: &'a mut Armed,
+    table: &'a Armed,
+    mapping: &'a Mapping<'_>,
+) -> Result<Destination<'a>> {
+    if ring.region.overlaps(table.region) {
+        return Err(EINVAL);
+    }
+    let pointer = Pointer::new(boot, parameters, table, mapping)?;
+    let memory = DescriptorWords::new(ring, boot, parameters)?;
+    Destination::new(parameters.geometry, memory, pointer).map_err(|_| EINVAL)
+}
