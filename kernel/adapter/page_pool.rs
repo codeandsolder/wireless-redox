@@ -10,7 +10,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use kernel::{
-    bindings::{device, page, page_pool},
+    bindings::{device, page, page_pool, sk_buff},
     prelude::*,
     sync::Arc,
 };
@@ -31,6 +31,12 @@ unsafe extern "C" {
     ) -> c_int;
     fn wireless_redox_rx_page_sync(pool: *mut page_pool, page: *mut page);
     fn wireless_redox_rx_page_put(pool: *mut page_pool, page: *mut page);
+    fn wireless_redox_rx_skb_fragment(
+        skb: *mut sk_buff,
+        page: *mut page,
+        offset: u32,
+        bytes: u32,
+    ) -> c_int;
 }
 
 struct Inner {
@@ -132,7 +138,10 @@ impl Pool {
     }
 
     /// Retire only in process context after a group fence. If completed
-    /// pages are still held by upper layers, leave the original pool intact.
+    /// Rust-owned pages are still held by upper layers, leave the original pool intact.
+    /// Linux 6.18 page_pool_destroy synchronously unmaps outstanding pages
+    /// in page_pool_scrub; skb-owned references can outlive that DMA fence.
+    /// The kernel retains its pool/device reference until their final return.
     pub fn release(&mut self, proof: &Quiesced) -> Result {
         let Some(inner) = self.inner.as_ref() else {
             return Ok(());
@@ -177,6 +186,28 @@ impl Page {
         unsafe { wireless_redox_rx_page_sync(self.inner.pool.as_ptr(), self.raw.as_ptr()) };
         self.cpu = true;
         Ok(())
+    }
+
+    /// Add a reference to a private, staged skb. No delivery until all
+    /// original Rust packet borrows have ended.
+    ///
+    /// # Safety
+    /// skb must be uniquely owned and unpublished; its contents must not
+    /// be accessed mutably while the original CPU packet is borrowed.
+    pub(super) unsafe fn attach(&self, skb: NonNull<sk_buff>, offset: u16, length: u16) -> Result {
+        if !self.cpu || length == 0 || offset > RX_DMA_BYTES || length > RX_DMA_BYTES - offset {
+            return Err(EINVAL);
+        }
+        // SAFETY: this live CPU-synchronized owner retains the pool page;
+        // C validates skb fragment capacity and takes one separate reference.
+        kernel::error::to_result(unsafe {
+            wireless_redox_rx_skb_fragment(
+                skb.as_ptr(),
+                self.raw.as_ptr(),
+                u32::from(offset),
+                u32::from(length),
+            )
+        })
     }
 
     pub fn bytes(&self) -> &[u8] {

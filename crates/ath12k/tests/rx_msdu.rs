@@ -7,12 +7,11 @@ use std::rc::Rc;
 use wireless_ath12k::{
     cookie::{ConversionPage, Cookie, Directory},
     release_layout::WAVE7,
-    rx_compact::DESCRIPTOR_BYTES,
     rx_msdu::{Assembler, End, Error, Layout, Progress},
     rx_owner::{Buffer, CpuBuffer, OwnerSlot, Pool, Reaped},
     rx_poll::{self, Budget},
     rx_route::{Device, Group, LINKS, Link},
-    rx_wire::{ReoDestination, WbmRelease, Window},
+    rx_wire::{RX_DMA_BYTES, ReoDestination, WbmRelease, Window},
     srng::{Geometry, RemoteIo, Source, SourceIo},
     transport::BootIdentity,
 };
@@ -33,7 +32,7 @@ fn boot(device: u64) -> Result<BootIdentity, String> {
 #[derive(Debug)]
 struct Page {
     id: usize,
-    descriptor: [u8; DESCRIPTOR_BYTES],
+    descriptor: [u8; RX_DMA_BYTES as usize],
     drops: Rc<RefCell<Vec<usize>>>,
 }
 impl Drop for Page {
@@ -172,7 +171,7 @@ fn fixture(
             spec,
             Page {
                 id,
-                descriptor: [0; DESCRIPTOR_BYTES],
+                descriptor: [0; RX_DMA_BYTES as usize],
                 drops: drops.clone(),
             },
         )?);
@@ -229,6 +228,31 @@ fn three_pages_form_one_zero_copy_packet_and_three_refills() -> Result<(), Strin
             assert!(packet.first_event().msdu().first());
             assert!(packet.last_event().msdu().last());
             assert_eq!(packet.len(), 3);
+            {
+                let mut slices = [&[][..]; 3];
+                let payload = check(packet.borrow(|page| &page.descriptor, &mut slices))?;
+                let mut offset = 0;
+                for (id, chunk) in payload.chunks().enumerate() {
+                    let backing = check(packet.locate(chunk, |page| &page.descriptor))?;
+                    assert_eq!(backing.owner.id, id);
+                    assert_eq!(usize::from(backing.length), chunk.len());
+                    let clipped = &chunk[1..chunk.len() - 1];
+                    let sub = check(packet.locate(clipped, |page| &page.descriptor))?;
+                    assert_eq!(sub.offset, backing.offset + 1);
+                    assert_eq!(sub.length, backing.length - 2);
+                    let metadata = &backing.owner.descriptor[..128];
+                    assert!(matches!(
+                        packet.locate(metadata, |page| &page.descriptor),
+                        Err(Error::InvalidLength)
+                    ));
+                    offset += chunk.len();
+                }
+                assert_eq!(offset, 4000);
+                assert!(matches!(
+                    packet.locate(&[0; 8], |page| &page.descriptor),
+                    Err(Error::InvalidLength)
+                ));
+            }
             let mut fragments = Vec::new();
             for fragment in &mut packet {
                 fragments.push((fragment.buffer.owner().id, fragment.offset, fragment.length));

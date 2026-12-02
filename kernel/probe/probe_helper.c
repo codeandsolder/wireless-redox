@@ -311,6 +311,54 @@ void wireless_redox_rx_page_put(struct page_pool *pool, struct page *page)
 	page_pool_put_full_page(pool, page, false);
 }
 
+/* RX delivery uses an aligned linear header and referenced page fragments. */
+struct sk_buff *wireless_redox_rx_skb_alloc(u32 bytes);
+int wireless_redox_rx_skb_append(struct sk_buff *skb, const u8 *data, u32 bytes);
+int wireless_redox_rx_skb_fragment(struct sk_buff *skb, struct page *page,
+                                  u32 offset, u32 bytes);
+int wireless_redox_rx_skb_deliver(struct sk_buff *skb, struct net_device *dev,
+                                 bool checksum_verified);
+
+struct sk_buff *wireless_redox_rx_skb_alloc(u32 bytes)
+{
+	return netdev_alloc_skb_ip_align(NULL, bytes);
+}
+
+int wireless_redox_rx_skb_append(struct sk_buff *skb, const u8 *data, u32 bytes)
+{
+	if (skb_is_nonlinear(skb) || bytes > skb_tailroom(skb))
+		return -EINVAL;
+	skb_put_data(skb, data, bytes);
+	return 0;
+}
+
+int wireless_redox_rx_skb_fragment(struct sk_buff *skb, struct page *page,
+                                  u32 offset, u32 bytes)
+{
+	unsigned int index = skb_shinfo(skb)->nr_frags;
+
+	if (!bytes || offset > REDOX_RX_BYTES ||
+	    bytes > REDOX_RX_BYTES - offset || index >= MAX_SKB_FRAGS)
+		return -EINVAL;
+	/* The Rust CPU owner remains live through staging. Each skb owns a
+	 * separate page-pool reference, including sibling A-MSDU subframes.
+	 */
+	page_pool_ref_page(page);
+	skb_mark_for_recycle(skb);
+	skb_add_rx_frag(skb, index, page, REDOX_RX_HEADROOM + offset,
+	                bytes, PAGE_SIZE);
+	skb_shinfo(skb)->flags |= SKBFL_SHARED_FRAG;
+	return 0;
+}
+
+int wireless_redox_rx_skb_deliver(struct sk_buff *skb, struct net_device *dev,
+                                 bool checksum_verified)
+{
+	skb->protocol = eth_type_trans(skb, dev);
+	skb->ip_summed = checksum_verified ? CHECKSUM_UNNECESSARY : CHECKSUM_NONE;
+	return netif_receive_skb(skb);
+}
+
 /*
  * Private dummy netdev/NAPI pair. No busy poll, netpoll, or GRO submission
  * is exposed through this interface. The callback cookie is retained by

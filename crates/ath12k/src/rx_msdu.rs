@@ -404,6 +404,14 @@ pub struct Fragment<T> {
     pub length: u16,
 }
 
+/// A borrowed subrange of an original synchronized receive buffer.
+#[derive(Debug)]
+pub struct FragmentRef<'a, T> {
+    pub owner: &'a T,
+    pub offset: u16,
+    pub length: u16,
+}
+
 /// Owns the complete chain until all pages have been transferred or
 /// discarded. Dropping early recycles any unconsumed page owners.
 #[derive(Debug)]
@@ -446,6 +454,57 @@ impl<T> Packet<'_, T> {
 }
 
 impl<T> Packet<'_, T> {
+    /// Identify the original backing owner of a decoded payload chunk.
+    ///
+    /// # Errors
+    /// Rejects empty chunks, consumed packets, metadata/headroom, unrelated
+    /// storage, overlapping backing ranges, and invalid synchronized extents.
+    pub fn locate<'b>(
+        &'b self,
+        chunk: &[u8],
+        bytes: impl for<'c> Fn(&'c T) -> &'c [u8],
+    ) -> Result<FragmentRef<'b, T>, Error> {
+        if self.index != 0 {
+            return Err(Error::NotReady);
+        }
+        if chunk.is_empty() {
+            return Err(Error::InvalidLength);
+        }
+        let mut remaining = self.geometry.length;
+        let mut found = None;
+        for (index, slot) in self.slots.iter().enumerate() {
+            let owner = slot.as_ref().ok_or(Error::InvalidStorage)?.owner();
+            let (offset, capacity) = self.geometry.span(index);
+            let length = remaining.min(capacity);
+            let start = usize::from(offset);
+            let span = bytes(owner)
+                .get(start..start + usize::from(length))
+                .ok_or(Error::InvalidLength)?;
+            remaining -= length;
+            let Some(delta) = chunk.as_ptr().addr().checked_sub(span.as_ptr().addr()) else {
+                continue;
+            };
+            if delta > span.len() || chunk.len() > span.len() - delta {
+                continue;
+            }
+            if found.is_some() {
+                return Err(Error::InvalidStorage);
+            }
+            let offset = offset
+                .checked_add(u16::try_from(delta).map_err(|_| Error::InvalidLength)?)
+                .ok_or(Error::InvalidLength)?;
+            found = Some(FragmentRef {
+                owner,
+                offset,
+                length: u16::try_from(chunk.len()).map_err(|_| Error::InvalidLength)?,
+            });
+        }
+        if remaining != 0 {
+            return Err(Error::InvalidLength);
+        }
+        found.ok_or(Error::InvalidLength)
+    }
+
     /// Borrow the remaining complete packet's exact synchronized spans.
     /// The caller supplies small slice storage (at most nine RXDMA
     /// windows for a 14-bit MSDU on the compact Wave 7 profile).
