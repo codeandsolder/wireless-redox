@@ -149,10 +149,14 @@ impl ControlFrame {
     }
 }
 
+// Single-use authorization to advance the command lane at a successful
+// CE publication, retained with the validated batch until its commit.
+struct ValidatedCommand(Command);
+
 #[derive(Default)]
 pub(crate) struct Publication {
     credits: [u32; htc::ENDPOINT_COUNT as usize],
-    command: Option<Command>,
+    command: Option<ValidatedCommand>,
 }
 
 /// A unique prepublication reservation, independent of packet/DMA ownership.
@@ -624,7 +628,7 @@ impl Transport {
         }
     }
 
-    fn publish_command(&mut self, command: Command) {
+    const fn publish_command(&mut self, command: Command) {
         self.lane = match command.operation {
             Operation::Connect { .. } => Lane::Awaiting(command),
             Operation::Setup => Lane::Running,
@@ -712,7 +716,7 @@ impl Transport {
         }
         *total = next;
         if let Some(command) = reservation.command {
-            publication.command = Some(command);
+            publication.command = Some(ValidatedCommand(command));
         }
         Ok(())
     }
@@ -725,7 +729,7 @@ impl Transport {
             state.reserved -= credits;
         }
         if let Some(command) = publication.command {
-            self.publish_command(command);
+            self.publish_command(command.0);
         }
     }
 
@@ -794,7 +798,10 @@ impl Transport {
                 }
             };
             match control {
-                htc::Control::Ready(_) => return Err(Error::InvalidReady),
+                htc::Control::Ready(_) => {
+                    self.lane = Lane::Faulted;
+                    return Err(Error::InvalidReady);
+                }
                 htc::Control::Connect(response) => {
                     return self.connect_response(response, frame.trailer);
                 }

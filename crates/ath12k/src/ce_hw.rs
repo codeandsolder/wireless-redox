@@ -23,7 +23,7 @@ pub enum Chip {
 
 impl Chip {
     /// Physical WMI endpoint count from the corresponding hardware profile.
-    /// Both Wave 7 chips use one radio per SoC; MLO spans device instances.
+    /// Both Wave 7 chips use one radio per `SoC`; MLO spans device instances.
     #[must_use = "derive HTC startup from the selected hardware profile"]
     pub const fn wmi_endpoints(self) -> u8 {
         match self {
