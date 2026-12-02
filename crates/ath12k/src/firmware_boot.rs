@@ -740,9 +740,8 @@ impl<'a> Boot<'a> {
         &mut self,
         origin: Identity,
         ready: &mut Option<transport::ReadyEvent>,
-        wmi_count: u8,
     ) -> Result<transport::Transport, Error> {
-        let pipes = self.service_pipes(origin, htc::Service::CONTROL)?;
+        self.service_pipes(origin, htc::Service::CONTROL)?;
         if self.transport_started {
             return Err(Error::TransportStarted);
         }
@@ -750,7 +749,11 @@ impl<'a> Boot<'a> {
             .as_ref()
             .ok_or(Error::Transport(transport::Error::InvalidReady))?;
         let transport = event
-            .transport(origin.boot, wmi_count, pipes)
+            .transport(
+                origin.boot,
+                self.policy.chip.wmi_endpoints(),
+                ce_profile::WLAN,
+            )
             .map_err(Error::Transport)?;
         *ready = None;
         self.transport_started = true;

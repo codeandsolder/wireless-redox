@@ -7,8 +7,9 @@
 //! consumes credits, cancellation returns them. DMA completion alone never
 //! returns HTC credits. A new boot identity requires actual device quiescence.
 
-use crate::htc::{
-    self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer,
+use crate::{
+    htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
+    qmi_wlan::{Configuration, Route, RouteError},
 };
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -49,6 +50,10 @@ pub enum Error {
     CreditOverflow,
     WrongBoot,
     InvalidReservation,
+    ControlState,
+    MissingService,
+    SerialExhausted,
+    Route(RouteError),
     WrongPipe,
     FrameLength,
     Wire(htc::Error),
@@ -78,6 +83,78 @@ struct State {
     sequence: u8,
 }
 
+const WMI_SERVICES: [Service; 3] = [Service::WMI, Service::WMI_MAC1, Service::WMI_MAC2];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlPhase {
+    Connecting,
+    Prepared,
+    Awaiting,
+    Running,
+    Faulted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlTicket {
+    boot: BootIdentity,
+    serial: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Operation {
+    Connect { service: Service, pipes: (u8, u8) },
+    Setup,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Command {
+    ticket: ControlTicket,
+    operation: Operation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Lane {
+    Connecting,
+    Prepared(Command),
+    Awaiting(Command),
+    Running,
+    Faulted,
+}
+
+/// Complete encoded control frame and its unique publication reservation.
+///
+/// The adapter maps these bytes, then transfers the reservation and mapped
+/// packet together to CE. Cancellation is only valid before publication.
+#[derive(Debug)]
+pub struct ControlFrame {
+    frame: [u8; 20],
+    reservation: Reservation,
+    ticket: ControlTicket,
+}
+
+impl ControlFrame {
+    #[must_use = "map the complete encoded frame before transferring its reservation"]
+    pub fn bytes(&self) -> &[u8] {
+        &self.frame[..8 + usize::from(self.reservation.header.payload_len)]
+    }
+
+    #[must_use = "correlate a connection response timeout to this exact operation"]
+    pub const fn ticket(&self) -> ControlTicket {
+        self.ticket
+    }
+
+    #[must_use = "publish the mapped frame or cancel this reservation"]
+    pub const fn into_reservation(self) -> Reservation {
+        self.reservation
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Publication {
+    credits: [u32; htc::ENDPOINT_COUNT as usize],
+    command: Option<Command>,
+}
+
 /// A unique prepublication reservation, independent of packet/DMA ownership.
 ///
 /// The caller keeps this token with the pending packet and must publish or
@@ -89,6 +166,7 @@ pub struct Reservation {
     boot: BootIdentity,
     header: Header,
     credits: u32,
+    command: Option<Command>,
 }
 
 impl Reservation {
@@ -122,6 +200,10 @@ enum Retirement {
 pub enum Inbound<'a> {
     Credits,
     Control(htc::Control<'a>),
+    Connected {
+        endpoint: Endpoint,
+        service: Service,
+    },
     Service {
         endpoint: Endpoint,
         service: Service,
@@ -182,15 +264,21 @@ impl ReadyEvent {
         &self,
         boot: BootIdentity,
         wmi_count: u8,
-        control_pipes: (u8, u8),
+        configuration: Configuration<'static>,
     ) -> Result<Transport, Error> {
         if self.boot != boot {
             return Err(Error::WrongBoot);
         }
-        if self.pipe != control_pipes.1 {
+        let mut transport = Transport::new(boot, self.ready, wmi_count, configuration)?;
+        if transport
+            .state(Endpoint::CONTROL)
+            .binding
+            .ok_or(Error::UnboundEndpoint)?
+            .rx_pipe
+            != self.pipe
+        {
             return Err(Error::WrongPipe);
         }
-        let mut transport = Transport::new(boot, self.ready, wmi_count, control_pipes)?;
         for (state, credits) in transport.endpoints.iter_mut().zip(self.credits) {
             state.available = state
                 .available
@@ -209,6 +297,9 @@ pub struct Transport {
     wmi_count: u8,
     wmi_allocation: u8,
     endpoints: [State; htc::ENDPOINT_COUNT as usize],
+    configuration: Configuration<'static>,
+    lane: Lane,
+    serial: u64,
 }
 
 impl Transport {
@@ -222,7 +313,7 @@ impl Transport {
         boot: BootIdentity,
         ready: Ready,
         wmi_count: u8,
-        control_pipes: (u8, u8),
+        configuration: Configuration<'static>,
     ) -> Result<Self, Error> {
         let credit_size = NonZeroU16::new(ready.credit_size).ok_or(Error::InvalidReady)?;
         if ready.credits == 0 {
@@ -235,6 +326,19 @@ impl Transport {
         // narrow a firmware credit count by truncating the on-wire field.
         let wmi_allocation = u8::try_from(ready.credits / u16::from(wmi_count))
             .map_err(|_| Error::CreditAllocationOverflow)?;
+        let control_pipes = configuration
+            .route(Service::CONTROL)
+            .and_then(Route::paired)
+            .map_err(Error::Route)?;
+        // Validate every mandatory connection before accepting the Ready event.
+        for service in core::iter::once(Service::HTT)
+            .chain(WMI_SERVICES[..usize::from(wmi_count)].iter().copied())
+        {
+            configuration
+                .route(service)
+                .and_then(Route::paired)
+                .map_err(Error::Route)?;
+        }
         let mut endpoints = [State::default(); htc::ENDPOINT_COUNT as usize];
         endpoints[0].binding = Some(Binding {
             service: Service::CONTROL,
@@ -248,6 +352,9 @@ impl Transport {
             wmi_count,
             wmi_allocation,
             endpoints,
+            configuration,
+            lane: Lane::Connecting,
+            serial: 0,
         })
     }
 
@@ -283,59 +390,165 @@ impl Transport {
         Ok(allocation)
     }
 
-    /// Construct a service connection request for this boot's credit policy.
-    /// The caller serializes control transactions, including timeout handling:
-    /// HTC has no request cookie for matching a late identical response.
-    ///
-    /// # Errors
-    /// Rejects reserved or already-bound services, and disabled WMI radios.
-    pub fn connect_request(&self, service: Service) -> Result<ConnectRequest<'static>, Error> {
-        let allocation = self.check_unbound_service(service)?;
-        Ok(ConnectRequest::for_service(service, allocation))
+    #[must_use = "observe the current control publication and response barrier"]
+    pub const fn control_phase(&self) -> ControlPhase {
+        match self.lane {
+            Lane::Connecting => ControlPhase::Connecting,
+            Lane::Prepared(_) => ControlPhase::Prepared,
+            Lane::Awaiting(_) => ControlPhase::Awaiting,
+            Lane::Running => ControlPhase::Running,
+            Lane::Faulted => ControlPhase::Faulted,
+        }
     }
 
-    /// Check the response against the expected service before mapping pipes.
+    /// The reference starts HTT, then its configured WMI endpoints.
+    #[must_use = "connect all required services before publishing setup-complete"]
+    pub fn next_required_service(&self) -> Option<Service> {
+        core::iter::once(Service::HTT)
+            .chain(WMI_SERVICES[..usize::from(self.wmi_count)].iter().copied())
+            .find(|service| {
+                !self.endpoints.iter().any(|state| {
+                    state
+                        .binding
+                        .is_some_and(|binding| binding.service == *service)
+                })
+            })
+    }
+
+    /// Prepare one serialized service connection using the acknowledged
+    /// firmware routing table. The lane advances only at CE publication.
     ///
     /// # Errors
-    /// Rejects incorrect service, failure status, invalid endpoint geometry
-    /// and duplicate service/endpoint assignments.
-    pub fn check_response(
+    /// Rejects overlapping commands, invalid services or absent routes.
+    pub fn prepare_connect(&mut self, service: Service) -> Result<ControlFrame, Error> {
+        let allocation = self.check_unbound_service(service)?;
+        let pipes = self
+            .configuration
+            .route(service)
+            .and_then(Route::paired)
+            .map_err(Error::Route)?;
+        let mut payload = [0; 8];
+        ConnectRequest::for_service(service, allocation).write(&mut payload)?;
+        self.prepare_control(Operation::Connect { service, pipes }, &payload)
+    }
+
+    /// Prepare the standard setup-complete-extended command.
+    ///
+    /// # Errors
+    /// Requires every mandatory service to have acknowledged its connection.
+    pub fn prepare_setup(&mut self) -> Result<ControlFrame, Error> {
+        if self.next_required_service().is_some() {
+            return Err(Error::MissingService);
+        }
+        self.prepare_control(Operation::Setup, &htc::SETUP_COMPLETE)
+    }
+
+    fn prepare_control(
+        &mut self,
+        operation: Operation,
+        payload: &[u8],
+    ) -> Result<ControlFrame, Error> {
+        if self.lane != Lane::Connecting {
+            return Err(Error::ControlState);
+        }
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::SerialExhausted)?;
+        let ticket = ControlTicket {
+            boot: self.boot,
+            serial,
+        };
+        let command = Command { ticket, operation };
+        let mut frame = [0; 20];
+        frame[8..]
+            .get_mut(..payload.len())
+            .ok_or(Error::MessageTooLong)?
+            .copy_from_slice(payload);
+        let mut reservation = self.reserve(Endpoint::CONTROL, payload.len())?;
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        reservation.command = Some(command);
+        self.serial = serial.get();
+        self.lane = Lane::Prepared(command);
+        Ok(ControlFrame {
+            frame,
+            reservation,
+            ticket,
+        })
+    }
+
+    /// A response timeout faults only the exact published command. Since
+    /// HTC has no wire transaction ID, never reuse the lane after timeout.
+    ///
+    /// # Errors
+    /// Rejects stale tickets, prepared-only commands and other boot epochs.
+    pub fn timeout(&mut self, ticket: ControlTicket) -> Result<(), Error> {
+        if ticket.boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        if !matches!(self.lane, Lane::Awaiting(command) if command.ticket == ticket) {
+            return Err(Error::ControlState);
+        }
+        self.lane = Lane::Faulted;
+        Ok(())
+    }
+
+    fn response_binding(
         &self,
-        expected: Service,
         response: ConnectResponse<'_>,
-    ) -> Result<Endpoint, Error> {
-        self.check_unbound_service(expected)?;
-        let endpoint = response.accepted(expected)?;
+    ) -> Result<(Endpoint, Binding, u32), Error> {
+        let Lane::Awaiting(Command {
+            operation: Operation::Connect { service, pipes },
+            ..
+        }) = self.lane
+        else {
+            return Err(Error::ControlState);
+        };
+        let endpoint = response.accepted(service)?;
         if self.state(endpoint).binding.is_some() {
             return Err(Error::EndpointAlreadyBound);
         }
-        Ok(endpoint)
-    }
-
-    /// Install a successful response after the owning bus maps its pipes.
-    ///
-    /// # Errors
-    /// Same checks as response validation; no mutation on error.
-    pub fn bind(
-        &mut self,
-        expected: Service,
-        response: ConnectResponse<'_>,
-        pipes: (u8, u8),
-    ) -> Result<Endpoint, Error> {
-        let endpoint = self.check_response(expected, response)?;
-        let allocation = self.allocation(expected)?;
-        *self.state_mut(endpoint) = State {
-            binding: Some(Binding {
-                service: expected,
+        let allocation = self.check_unbound_service(service)?;
+        Ok((
+            endpoint,
+            Binding {
+                service,
                 max_message: response.max_message,
                 tx_pipe: pipes.0,
                 rx_pipe: pipes.1,
-            }),
-            available: u32::from(allocation),
+            },
+            u32::from(allocation),
+        ))
+    }
+
+    fn connect_response<'a>(
+        &mut self,
+        response: ConnectResponse<'a>,
+        trailer: Trailer<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        let (endpoint, binding, available) =
+            match self.response_binding(response).and_then(|binding| {
+                self.apply_credits(trailer)?;
+                Ok(binding)
+            }) {
+                Ok(binding) => binding,
+                Err(error) => {
+                    self.lane = Lane::Faulted;
+                    return Err(error);
+                }
+            };
+        *self.state_mut(endpoint) = State {
+            binding: Some(binding),
+            available,
             reserved: 0,
             sequence: 0,
         };
-        Ok(endpoint)
+        self.lane = Lane::Connecting;
+        Ok(Inbound::Connected {
+            endpoint,
+            service: binding.service,
+        })
     }
 
     #[must_use = "only a bound endpoint can transmit"]
@@ -364,6 +577,13 @@ impl Transport {
         endpoint: Endpoint,
         payload_len: usize,
     ) -> Result<Reservation, Error> {
+        if self.lane != Lane::Running || endpoint == Endpoint::CONTROL {
+            return Err(Error::ControlState);
+        }
+        self.reserve(endpoint, payload_len)
+    }
+
+    fn reserve(&mut self, endpoint: Endpoint, payload_len: usize) -> Result<Reservation, Error> {
         let boot = self.boot;
         let size = u32::from(self.credit_size.get());
         let state = self.state_mut(endpoint);
@@ -392,7 +612,23 @@ impl Transport {
             boot,
             header,
             credits,
+            command: None,
         })
+    }
+
+    fn check_publication(&self, reservation: &Reservation) -> Result<(), Error> {
+        match (self.lane, reservation.command) {
+            (Lane::Prepared(expected), Some(command)) if expected == command => Ok(()),
+            (Lane::Running, None) => Ok(()),
+            _ => Err(Error::ControlState),
+        }
+    }
+
+    fn publish_command(&mut self, command: Command) {
+        self.lane = match command.operation {
+            Operation::Connect { .. } => Lane::Awaiting(command),
+            Operation::Setup => Lane::Running,
+        };
     }
 
     fn retire(
@@ -403,6 +639,22 @@ impl Transport {
         if reservation.boot != self.boot {
             return Err(RetirementError {
                 reason: Error::WrongBoot,
+                reservation,
+            });
+        }
+        if retirement == Retirement::Published {
+            if let Err(reason) = self.check_publication(&reservation) {
+                return Err(RetirementError {
+                    reason,
+                    reservation,
+                });
+            }
+        } else if let Some(command) = reservation.command
+            && self.lane != Lane::Prepared(command)
+            && self.lane != Lane::Faulted
+        {
+            return Err(RetirementError {
+                reason: Error::ControlState,
                 reservation,
             });
         }
@@ -417,6 +669,13 @@ impl Transport {
         if retirement == Retirement::Cancelled {
             state.available += reservation.credits;
         }
+        if let Some(command) = reservation.command {
+            match retirement {
+                Retirement::Published => self.publish_command(command),
+                Retirement::Cancelled if self.lane != Lane::Faulted => self.lane = Lane::Connecting,
+                Retirement::Cancelled => {}
+            }
+        }
         Ok(())
     }
 
@@ -426,10 +685,14 @@ impl Transport {
         pipe: u8,
         reservation: &Reservation,
         frame_bytes: u16,
-        totals: &mut [u32; htc::ENDPOINT_COUNT as usize],
+        publication: &mut Publication,
     ) -> Result<(), Error> {
         if self.boot != boot || reservation.boot != boot {
             return Err(Error::WrongBoot);
+        }
+        self.check_publication(reservation)?;
+        if reservation.command.is_some() && publication.command.is_some() {
+            return Err(Error::InvalidReservation);
         }
         let endpoint = reservation.header.endpoint;
         let state = self.state(endpoint);
@@ -440,7 +703,7 @@ impl Transport {
         if u32::from(frame_bytes) != u32::from(reservation.header.payload_len) + 8 {
             return Err(Error::FrameLength);
         }
-        let total = &mut totals[usize::from(endpoint.get())];
+        let total = &mut publication.credits[usize::from(endpoint.get())];
         let next = total
             .checked_add(reservation.credits)
             .ok_or(Error::InvalidReservation)?;
@@ -448,15 +711,21 @@ impl Transport {
             return Err(Error::InvalidReservation);
         }
         *total = next;
+        if let Some(command) = reservation.command {
+            publication.command = Some(command);
+        }
         Ok(())
     }
 
     // Only the CE owner calls this after validating the entire batch with
     // exclusive access to this transport and successfully staging every
     // descriptor. No fallible operation remains before the doorbell.
-    pub(crate) fn commit_ce_publications(&mut self, totals: [u32; htc::ENDPOINT_COUNT as usize]) {
-        for (state, credits) in self.endpoints.iter_mut().zip(totals) {
+    pub(crate) fn commit_ce_publications(&mut self, publication: Publication) {
+        for (state, credits) in self.endpoints.iter_mut().zip(publication.credits) {
             state.reserved -= credits;
+        }
+        if let Some(command) = publication.command {
+            self.publish_command(command);
         }
     }
 
@@ -477,7 +746,13 @@ impl Transport {
         self.retire(reservation, Retirement::Cancelled)
     }
 
-    pub(crate) fn receive<'a>(
+    /// Receive one CPU-synchronized CE packet from the current boot.
+    ///
+    /// # Errors
+    /// Rejects stale origins, malformed frames, invalid control responses
+    /// and invalid credit accounting. An ambiguous control response faults
+    /// the lane before any new endpoint can be installed.
+    pub fn receive<'a>(
         &mut self,
         boot: BootIdentity,
         pipe: u8,
@@ -485,6 +760,9 @@ impl Transport {
     ) -> Result<Inbound<'a>, Error> {
         if boot != self.boot {
             return Err(Error::WrongBoot);
+        }
+        if self.lane == Lane::Faulted {
+            return Err(Error::ControlState);
         }
         let profile = crate::ce_profile::HOST
             .get(usize::from(pipe))
@@ -506,9 +784,21 @@ impl Transport {
         let message = if frame.payload.is_empty() {
             Inbound::Credits
         } else if endpoint == Endpoint::CONTROL {
-            let control = htc::Control::parse(frame.payload)?;
-            if matches!(control, htc::Control::Ready(_)) {
-                return Err(Error::InvalidReady);
+            let control = match htc::Control::parse(frame.payload) {
+                Ok(control) => control,
+                Err(error) => {
+                    if matches!(self.lane, Lane::Awaiting(_)) {
+                        self.lane = Lane::Faulted;
+                    }
+                    return Err(error.into());
+                }
+            };
+            match control {
+                htc::Control::Ready(_) => return Err(Error::InvalidReady),
+                htc::Control::Connect(response) => {
+                    return self.connect_response(response, frame.trailer);
+                }
+                _ => {}
             }
             Inbound::Control(control)
         } else {
@@ -570,19 +860,17 @@ mod tests {
                 extended: None,
             },
             1,
-            (0, 1),
+            crate::ce_profile::WLAN,
         )?;
-        let endpoint = transport.bind(
-            Service::WMI,
-            ConnectResponse {
-                service: Service::WMI,
-                status: 0,
-                endpoint: 1,
-                max_message: 4096,
-                metadata: &[],
-            },
-            (2, 3),
-        )?;
+        let endpoint = Endpoint::new(1).ok_or(Error::UnboundEndpoint)?;
+        // Set the numeric test's already-negotiated state directly.
+        transport.lane = Lane::Running;
+        transport.state_mut(endpoint).binding = Some(Binding {
+            service: Service::WMI,
+            max_message: 4096,
+            tx_pipe: 3,
+            rx_pipe: 2,
+        });
         transport.state_mut(endpoint).available = u32::MAX;
         let token = transport.prepare(endpoint, 504)?;
         let report = [1, 8, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0];

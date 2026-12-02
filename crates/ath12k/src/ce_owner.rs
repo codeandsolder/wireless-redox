@@ -12,7 +12,6 @@ use crate::{
     ce_hw::{InitializedRx, InitializedTx},
     ce_profile,
     ce_wire::{self, Window},
-    htc,
     platform_lifecycle::Quiesced,
     srng::{self, Destination, DestinationIo, Geometry, Slot, Source, SourceIo},
     transport::{self, BootIdentity, Reservation, Transport},
@@ -407,7 +406,7 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
             return Err(Error::Geometry.into());
         }
         let (before, after) = slots.split_at_mut_checked(start).ok_or(Error::Geometry)?;
-        let mut totals = [0; htc::ENDPOINT_COUNT as usize];
+        let mut publication = transport::Publication::default();
         for (slot, send) in after.iter().chain(before.iter()).zip(pending.iter()) {
             let send = send.as_ref().ok_or(Error::MissingInput)?;
             if slot.occupied() {
@@ -423,7 +422,7 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
                     identity.pipe,
                     &send.reservation,
                     bytes,
-                    &mut totals,
+                    &mut publication,
                 )
                 .map_err(Error::Transport)?;
         }
@@ -445,7 +444,7 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
         for (slot, send) in after.iter_mut().chain(before.iter_mut()).zip(pending) {
             slot.0 = send.take().map(|send| ManuallyDrop::new(send.buffer));
         }
-        transport.commit_ce_publications(totals);
+        transport.commit_ce_publications(publication);
         Ok(self.posted.ring.publish())
     }
 

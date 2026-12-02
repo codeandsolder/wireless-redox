@@ -472,7 +472,7 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
     let mut ready = Some(check(ReadyEvent::parse(ORIGIN.boot, 1, &frame))?);
     assert_eq!(boot.running_identity(), None);
     assert!(matches!(
-        boot.start_transport(ORIGIN, &mut ready, 1),
+        boot.start_transport(ORIGIN, &mut ready),
         Err(Error::WrongPhase(Phase::Ready))
     ));
     assert_eq!(
@@ -497,7 +497,7 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
     assert_eq!(boot.phase(), Phase::AwaitHif);
     assert_eq!(boot.running_identity(), None);
     assert!(matches!(
-        boot.start_transport(ORIGIN, &mut ready, 1),
+        boot.start_transport(ORIGIN, &mut ready),
         Err(Error::WrongPhase(Phase::AwaitHif))
     ));
     let wrong_boot = BootIdentity {
@@ -523,12 +523,12 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
         ..ORIGIN
     };
     assert!(matches!(
-        boot.start_transport(stale, &mut ready, 1),
+        boot.start_transport(stale, &mut ready),
         Err(Error::Session(qmi_session::Error::WrongService))
     ));
     assert!(ready.is_some());
     verify_ready_origin(&mut boot, wrong_boot, &frame)?;
-    let transport = check(boot.start_transport(ORIGIN, &mut ready, 1))?;
+    let transport = check(boot.start_transport(ORIGIN, &mut ready))?;
     assert!(ready.is_none());
     assert_eq!(transport.available(htc::Endpoint::CONTROL), 3);
     let binding = transport
@@ -536,7 +536,7 @@ fn wlan_acknowledgments_gate_htc_start_and_shutdown() -> Result<(), String> {
         .ok_or("missing control binding")?;
     assert_eq!((binding.tx_pipe, binding.rx_pipe), (0, 1));
     assert!(matches!(
-        boot.start_transport(ORIGIN, &mut ready, 1),
+        boot.start_transport(ORIGIN, &mut ready),
         Err(Error::TransportStarted)
     ));
     let (stop, _) = check(boot.prepare_stop(&mut out))?;
@@ -559,13 +559,13 @@ fn verify_ready_origin(
     use wireless_ath12k::transport::{self, ReadyEvent};
     let mut wrong_pipe = Some(check(ReadyEvent::parse(ORIGIN.boot, 2, frame))?);
     assert!(matches!(
-        boot.start_transport(ORIGIN, &mut wrong_pipe, 1),
+        boot.start_transport(ORIGIN, &mut wrong_pipe),
         Err(Error::Transport(transport::Error::WrongPipe))
     ));
     assert!(wrong_pipe.is_some());
     let mut wrong_epoch = Some(check(ReadyEvent::parse(wrong_boot, 1, frame))?);
     assert!(matches!(
-        boot.start_transport(ORIGIN, &mut wrong_epoch, 1),
+        boot.start_transport(ORIGIN, &mut wrong_epoch),
         Err(Error::Transport(transport::Error::WrongBoot))
     ));
     assert!(wrong_epoch.is_some());
