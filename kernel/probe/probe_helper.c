@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/skbuff.h>
+#include <linux/netdevice.h>
 #include <linux/dma-mapping.h>
 #include <asm/barrier.h>
 #include <net/mac80211.h>
