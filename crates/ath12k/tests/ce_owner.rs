@@ -363,12 +363,23 @@ fn status_cannot_claim_unpublished_or_future_owner() -> Result<(), String> {
 struct InitIo;
 
 impl wireless_ath12k::srng_hw::Io for InitIo {
-    fn write32(&mut self, _: wireless_ath12k::srng_hw::Register, _: u32) {}
-    fn read32(&mut self, _: wireless_ath12k::srng_hw::Register) -> u32 {
-        0
+    type Error = core::convert::Infallible;
+    fn write32(
+        &mut self,
+        _: wireless_ath12k::srng_hw::Register,
+        _: u32,
+    ) -> Result<(), Self::Error> {
+        Ok(())
     }
-    fn zero_dma(&mut self, _: wireless_ath12k::srng_hw::DmaRegion) {}
-    fn publish_dma(&mut self) {}
+    fn read32(&mut self, _: wireless_ath12k::srng_hw::Register) -> Result<u32, Self::Error> {
+        Ok(0)
+    }
+    fn zero_dma(&mut self, _: wireless_ath12k::srng_hw::DmaRegion) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn publish_dma(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 fn initialize(identity: Identity) -> Result<wireless_ath12k::ce_hw::Initialized, String> {
@@ -402,15 +413,17 @@ fn initialize(identity: Identity) -> Result<wireless_ath12k::ce_hw::Initialized,
             },
         )
     };
-    Ok(check(Plan::new(Setup {
-        chip: Chip::Ipq5332,
-        identity,
-        profile,
-        memory,
-        read_pointers: check(DmaRegion::new(0x30000, 512))?,
-        msi: None,
-    }))?
-    .initialize(&mut InitIo))
+    check(
+        check(Plan::new(Setup {
+            chip: Chip::Ipq5332,
+            identity,
+            profile,
+            memory,
+            read_pointers: check(DmaRegion::new(0x30000, 512))?,
+            msi: None,
+        }))?
+        .initialize(&mut InitIo),
+    )
 }
 
 fn tx_ring(backend: Backend, slots: &mut [OwnerSlot<u32>]) -> Result<Tx<'_, u32, Backend>, String> {

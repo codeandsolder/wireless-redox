@@ -25,18 +25,22 @@ enum Event {
 struct Backend(Vec<Event>);
 
 impl Io for Backend {
-    fn write32(&mut self, register: Register, value: u32) {
+    type Error = core::convert::Infallible;
+    fn write32(&mut self, register: Register, value: u32) -> Result<(), Self::Error> {
         self.0.push(Event::Write(register, value));
+        Ok(())
     }
-    fn read32(&mut self, register: Register) -> u32 {
+    fn read32(&mut self, register: Register) -> Result<u32, Self::Error> {
         self.0.push(Event::Read(register));
-        0xdead_1234
+        Ok(0xdead_1234)
     }
-    fn zero_dma(&mut self, region: DmaRegion) {
+    fn zero_dma(&mut self, region: DmaRegion) -> Result<(), Self::Error> {
         self.0.push(Event::Zero(region));
+        Ok(())
     }
-    fn publish_dma(&mut self) {
+    fn publish_dma(&mut self) -> Result<(), Self::Error> {
         self.0.push(Event::Barrier);
+        Ok(())
     }
 }
 
@@ -88,7 +92,7 @@ fn ipq5332_interruptless_tx_uses_remapped_ce_resource() -> Result<(), String> {
         msi: None,
     };
     let mut io = Backend::default();
-    let initialized = check(Plan::new(setup))?.initialize(&mut io);
+    let initialized = check(check(Plan::new(setup))?.initialize(&mut io))?;
     assert!(initialized.rx.is_none());
     let tx = initialized.tx.ok_or("tx")?;
     let params = tx.parameters();
@@ -129,7 +133,7 @@ fn ipq5332_interruptless_tx_uses_remapped_ce_resource() -> Result<(), String> {
 fn qcn6432_rx_pair_programs_exact_msi_and_pointer_words() -> Result<(), String> {
     let setup = hybrid()?;
     let mut io = Backend::default();
-    let initialized = check(Plan::new(setup))?.initialize(&mut io);
+    let initialized = check(check(Plan::new(setup))?.initialize(&mut io))?;
     assert!(initialized.tx.is_none());
     let rx = initialized.rx.ok_or("rx")?;
     let (destination, status) = rx.parameters();
@@ -325,5 +329,123 @@ fn whole_device_plan_preflights_cross_pipe_aliases_and_seals_once() -> Result<()
         device.confirm_hif_started().err(),
         Some(ce_hw::Error::Incomplete)
     );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct FaultIo {
+    attempts: usize,
+    fail_at: usize,
+}
+
+impl FaultIo {
+    fn attempt(&mut self) -> Result<(), usize> {
+        let index = self.attempts;
+        self.attempts += 1;
+        if index == self.fail_at {
+            Err(index)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Io for FaultIo {
+    type Error = usize;
+
+    fn write32(&mut self, _: Register, _: u32) -> Result<(), Self::Error> {
+        self.attempt()
+    }
+
+    fn read32(&mut self, _: Register) -> Result<u32, Self::Error> {
+        self.attempt().map(|()| 0)
+    }
+
+    fn zero_dma(&mut self, _: DmaRegion) -> Result<(), Self::Error> {
+        self.attempt()
+    }
+
+    fn publish_dma(&mut self) -> Result<(), Self::Error> {
+        self.attempt()
+    }
+}
+
+#[test]
+fn partial_register_initialization_never_issues_receive_witness() -> Result<(), String> {
+    let setup = hybrid()?;
+    let mut baseline = FaultIo {
+        attempts: 0,
+        fail_at: usize::MAX,
+    };
+    let _ready = check(check(Plan::new(setup))?.initialize(&mut baseline))?;
+    for fail_at in 0..baseline.attempts {
+        let mut io = FaultIo {
+            attempts: 0,
+            fail_at,
+        };
+        let failure = check(Plan::new(setup))?
+            .initialize(&mut io)
+            .err()
+            .ok_or("partial setup accepted")?;
+        assert_eq!(io.attempts, fail_at + 1);
+        assert!(matches!(failure, ce_hw::InitError::Io {
+            identity,
+            kind: ce_hw::Kind::Destination | ce_hw::Kind::Status,
+            reason
+        } if identity == setup.identity && reason == fail_at));
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_device_initialization_preserves_completed_pipe_witnesses() -> Result<(), String> {
+    let setup = check(ce_fixture::device_setup(BOOT, Chip::Ipq5332))?;
+    let pipe = Setup {
+        chip: setup.chip,
+        identity: Identity {
+            boot: BOOT,
+            pipe: 0,
+        },
+        profile: setup.profiles[0],
+        memory: setup.memory[0],
+        read_pointers: setup.read_pointers,
+        msi: None,
+    };
+    let mut baseline = FaultIo {
+        attempts: 0,
+        fail_at: usize::MAX,
+    };
+    let _first = check(check(Plan::new(pipe))?.initialize(&mut baseline))?;
+    let mut io = FaultIo {
+        attempts: 0,
+        fail_at: baseline.attempts,
+    };
+    let mut output = core::array::from_fn(|_| None);
+    let error = check(ce_hw::DevicePlan::new(&setup))?
+        .initialize(&mut io, &mut output)
+        .err()
+        .ok_or("partial device accepted")?;
+    assert_eq!(
+        error,
+        ce_hw::InitError::Io {
+            identity: Identity {
+                boot: BOOT,
+                pipe: 1
+            },
+            kind: ce_hw::Kind::Destination,
+            reason: baseline.attempts,
+        }
+    );
+    assert!(output[0].is_some());
+    assert!(output[1..].iter().all(Option::is_none));
+    // Reinitialization cannot overwrite retained witnesses; the platform
+    // must stop/fence/recover the old epoch instead.
+    assert_eq!(
+        check(ce_hw::DevicePlan::new(&setup))?
+            .initialize(&mut io, &mut output)
+            .err(),
+        Some(ce_hw::InitError::Plan(ce_hw::Error::OccupiedOutput))
+    );
+    assert_eq!(io.attempts, baseline.attempts + 1);
     Ok(())
 }

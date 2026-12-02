@@ -153,13 +153,25 @@ pub struct Parameters {
 
 /// The platform owns MMIO mappings and coherent DMA regions.
 ///
-/// Register access must use the appropriate bus/window lock and ordered writes.
-/// No method may silently fail; map all required resources before setup.
+/// Register access must use the appropriate bus/window lock and ordered
+/// writes. A failed operation may have partially modified hardware; callers
+/// must retain every mapping until actual quiescence. Never issue an initialized
+/// ring witness for a failed operation.
 pub trait Io {
-    fn write32(&mut self, register: Register, value: u32);
-    fn read32(&mut self, register: Register) -> u32;
-    fn zero_dma(&mut self, region: DmaRegion);
-    fn publish_dma(&mut self);
+    type Error;
+
+    /// # Errors
+    /// Invalid or unavailable register mapping, or uncertain publication.
+    fn write32(&mut self, register: Register, value: u32) -> Result<(), Self::Error>;
+    /// # Errors
+    /// Invalid or unavailable register mapping.
+    fn read32(&mut self, register: Register) -> Result<u32, Self::Error>;
+    /// # Errors
+    /// The exact DMA extent is not mapped or cannot be initialized.
+    fn zero_dma(&mut self, region: DmaRegion) -> Result<(), Self::Error>;
+    /// # Errors
+    /// The adapter cannot establish ordered DMA publication.
+    fn publish_dma(&mut self) -> Result<(), Self::Error>;
 }
 
 /// Fully validated initialization of a fresh UMAC ring.
@@ -241,7 +253,11 @@ impl Plan {
     /// Program the fresh ring in the original HAL order, with DMA
     /// publication before the enable register. The caller must establish
     /// actual device quiescence before programming or reprogramming.
-    pub fn initialize(self, io: &mut impl Io) {
+    ///
+    /// # Errors
+    /// Stops at the first adapter error. Hardware may be partly initialized;
+    /// recovery must fence the device before releasing any allocation.
+    pub fn initialize<I: Io>(self, io: &mut I) -> Result<(), I::Error> {
         let Parameters {
             registers,
             direction,
@@ -250,36 +266,36 @@ impl Plan {
             interrupt,
             ..
         } = self.parameters;
-        io.zero_dma(self.ring);
+        io.zero_dma(self.ring)?;
         if let (Some(msi), Some(region)) = (interrupt.msi, self.msi_region) {
             let (low, high) = region.words();
-            io.write32(registers.register(0x48), low);
-            io.write32(registers.register(0x4c), high | 0x100);
-            io.write32(registers.register(0x50), msi.data);
+            io.write32(registers.register(0x48), low)?;
+            io.write32(registers.register(0x4c), high | 0x100)?;
+            io.write32(registers.register(0x50), msi.data)?;
         }
         let (low, high) = self.ring.words();
-        io.write32(registers.register(0), low);
-        io.write32(registers.register(4), high | (geometry.words() << 8));
+        io.write32(registers.register(0), low)?;
+        io.write32(registers.register(4), high | (geometry.words() << 8))?;
         let id = match direction {
             Direction::Source => 0,
             Direction::Destination => u32::from(ring_id) << 8,
         };
-        io.write32(registers.register(8), id | geometry.stride_words());
+        io.write32(registers.register(8), id | geometry.stride_words())?;
         let (remote_offset, irq_offset, misc) = match direction {
             Direction::Source => (0x1c, 0x30, 0x42),
             Direction::Destination => (0x14, 0x24, 0x40),
         };
-        io.write32(registers.register(irq_offset), self.interrupt_word);
+        io.write32(registers.register(irq_offset), self.interrupt_word)?;
         if direction == Direction::Source {
-            io.write32(registers.register(0x34), self.low_words);
+            io.write32(registers.register(0x34), self.low_words)?;
         }
         let (low, high) = self.remote.words();
-        io.write32(registers.register(remote_offset), low);
-        io.write32(registers.register(remote_offset + 4), high);
-        io.write32(registers.doorbell(Direction::Source), 0);
-        io.write32(registers.doorbell(Direction::Destination), 0);
-        io.zero_dma(self.remote);
-        io.publish_dma();
-        io.write32(registers.register(0x10), misc);
+        io.write32(registers.register(remote_offset), low)?;
+        io.write32(registers.register(remote_offset + 4), high)?;
+        io.write32(registers.doorbell(Direction::Source), 0)?;
+        io.write32(registers.doorbell(Direction::Destination), 0)?;
+        io.zero_dma(self.remote)?;
+        io.publish_dma()?;
+        io.write32(registers.register(0x10), misc)
     }
 }

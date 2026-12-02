@@ -587,12 +587,23 @@ mod ce_fixture;
 struct MockRegisters;
 
 impl wireless_ath12k::srng_hw::Io for MockRegisters {
-    fn write32(&mut self, _: wireless_ath12k::srng_hw::Register, _: u32) {}
-    fn read32(&mut self, _: wireless_ath12k::srng_hw::Register) -> u32 {
-        0
+    type Error = core::convert::Infallible;
+    fn write32(
+        &mut self,
+        _: wireless_ath12k::srng_hw::Register,
+        _: u32,
+    ) -> Result<(), Self::Error> {
+        Ok(())
     }
-    fn zero_dma(&mut self, _: wireless_ath12k::srng_hw::DmaRegion) {}
-    fn publish_dma(&mut self) {}
+    fn read32(&mut self, _: wireless_ath12k::srng_hw::Register) -> Result<u32, Self::Error> {
+        Ok(0)
+    }
+    fn zero_dma(&mut self, _: wireless_ath12k::srng_hw::DmaRegion) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn publish_dma(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 fn hif_ready(boot: BootIdentity, chip: Chip) -> Result<ce_hw::Ready, String> {
