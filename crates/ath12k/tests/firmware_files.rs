@@ -216,7 +216,7 @@ fn wave7_names_use_real_hardware_profile_and_child_number() -> Result<(), Error>
             calibration.as_bytes()
         );
         assert_eq!(
-            profile.device_calibration("c000000.wifi")?.terminated(),
+            Profile::device_calibration("c000000.wifi")?.terminated(),
             b"cal-ahb-c000000.wifi.bin\0"
         );
     }
@@ -229,7 +229,7 @@ fn wave7_names_use_real_hardware_profile_and_child_number() -> Result<(), Error>
     );
     assert_eq!(profile.path("a\0b", "regdb.bin"), Err(Error::Name));
     assert_eq!(
-        profile.device_calibration(&"a".repeat(64)),
+        Profile::device_calibration(&"a".repeat(64)),
         Err(Error::Name)
     );
     let id = BoardIdentity {

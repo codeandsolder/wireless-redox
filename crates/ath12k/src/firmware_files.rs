@@ -376,7 +376,7 @@ impl Profile {
     /// Per-device calibration filename, before the hardware-profile default.
     /// # Errors
     /// Invalid or overlong name.
-    pub fn device_calibration(self, device: &str) -> Result<Name<64>, Error> {
+    pub fn device_calibration(device: &str) -> Result<Name<64>, Error> {
         if device.is_empty() {
             return Err(Error::Name);
         }
@@ -624,7 +624,7 @@ impl Selector<'_> {
         self,
         loader: &mut L,
     ) -> Result<Option<Selected<L::Blob>>, LoadError<L::Error>> {
-        let device = self.profile.device_calibration(self.device)?;
+        let device = Profile::device_calibration(self.device)?;
         let name = core::str::from_utf8(device.bytes()).map_err(|_| Error::Name)?;
         let blob = if let Some(blob) = self.request(loader, name)? {
             Some(blob)
