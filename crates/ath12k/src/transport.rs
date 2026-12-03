@@ -666,6 +666,16 @@ impl Transport {
         }
     }
 
+    /// Exact published control ticket, absent before publication or after
+    /// its response. A scheduled timeout must recheck this under the lock.
+    #[must_use = "do not fault a later command from a stale timeout"]
+    pub const fn awaiting_control(&self) -> Option<ControlTicket> {
+        match self.lane {
+            Lane::Awaiting(command) => Some(command.ticket),
+            _ => None,
+        }
+    }
+
     /// The reference starts HTT, then its configured WMI endpoints.
     #[must_use = "connect all required services before publishing setup-complete"]
     pub fn next_required_service(&self) -> Option<Service> {

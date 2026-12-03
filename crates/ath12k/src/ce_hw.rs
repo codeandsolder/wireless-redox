@@ -78,6 +78,34 @@ impl Kind {
             Self::Destination | Self::Status => profile.destination_entries,
         }
     }
+
+    fn geometry(self, profile: HostPipe) -> Result<Geometry, Error> {
+        let entries = self
+            .entries(profile)
+            .checked_next_power_of_two()
+            .ok_or(Error::Geometry)?;
+        let geometry = Geometry::new(entries, self.descriptor_bytes())?;
+        if geometry.words() > 0xffff
+            || profile.max_bytes == 0
+            || profile.max_bytes > 0xffff
+            || (self != Self::Source && entries < 3)
+        {
+            return Err(Error::Geometry);
+        }
+        Ok(geometry)
+    }
+
+    /// Exact coherent allocation size, or absence for a disabled ring.
+    /// Uses the same rounded geometry as the hardware programming plan.
+    ///
+    /// # Errors
+    /// Invalid ring geometry or transfer size.
+    pub fn allocation_bytes(self, profile: HostPipe) -> Result<Option<u32>, Error> {
+        if self.entries(profile) == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.geometry(profile)?.words() * 4))
+    }
 }
 
 /// Invalid CE geometry, profile, interrupt assignment or ownership transition.
@@ -231,19 +259,7 @@ impl RingPlan {
         if usize::from(pipe) >= ce_profile::HOST.len() {
             return Err(Error::Pipe);
         }
-        let entries = setup
-            .kind
-            .entries(setup.profile)
-            .checked_next_power_of_two()
-            .ok_or(Error::Geometry)?;
-        let geometry = Geometry::new(entries, setup.kind.descriptor_bytes())?;
-        if geometry.words() > 0xffff
-            || setup.profile.max_bytes == 0
-            || setup.profile.max_bytes > 0xffff
-            || (setup.kind != Kind::Source && entries < 3)
-        {
-            return Err(Error::Geometry);
-        }
+        let geometry = setup.kind.geometry(setup.profile)?;
         let (space, base) = match setup.chip {
             Chip::Ipq5332 => (Space::CopyEngine, 0),
             Chip::Qcn6432 => (Space::Device, crate::mmio::CE_BASE),

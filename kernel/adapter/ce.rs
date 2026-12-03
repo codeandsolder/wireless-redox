@@ -456,7 +456,7 @@ impl LookupStorage {
             Some(reo_lookup::Owner::new(hardware, regions, entries).map_err(Failure::State)?);
         let mut io = Initializer {
             mapping,
-            allocations: Allocations::Slots(&self.allocations),
+            allocations: &self.allocations,
         };
         self.owner
             .as_mut()
@@ -481,7 +481,7 @@ impl LookupStorage {
         }
         let mut io = Initializer {
             mapping,
-            allocations: Allocations::Slots(&self.allocations),
+            allocations: &self.allocations,
         };
         self.owner
             .as_mut()
@@ -504,7 +504,7 @@ impl LookupStorage {
             }
             let mut io = Initializer {
                 mapping,
-                allocations: Allocations::Slots(&self.allocations),
+                allocations: &self.allocations,
             };
             self.owner
                 .as_mut()
@@ -678,24 +678,19 @@ impl<'a> CookieCmem<'a> {
     }
 }
 
-enum Allocations<'a> {
-    Flat(&'a [Armed]),
-    Slots(&'a [Option<Armed>]),
-}
-
-impl Allocations<'_> {
-    fn find(&self, region: DmaRegion) -> Option<&Armed> {
-        let matches = |allocation: &&Armed| allocation.region.word_range(region).is_ok();
-        match self {
-            Self::Flat(allocations) => allocations.iter().find(matches),
-            Self::Slots(allocations) => allocations.iter().flatten().find(matches),
-        }
-    }
-}
-
 struct Initializer<'a> {
     mapping: &'a Mapping,
-    allocations: Allocations<'a>,
+    allocations: &'a [Option<Armed>],
+}
+
+impl Initializer<'_> {
+    fn allocation(&self, region: DmaRegion) -> Result<&Armed> {
+        self.allocations
+            .iter()
+            .flatten()
+            .find(|allocation| allocation.region.word_range(region).is_ok())
+            .ok_or(EINVAL)
+    }
 }
 
 fn regions<const N: usize>(
@@ -728,7 +723,7 @@ impl srng_hw::Io for Initializer<'_> {
     }
 
     fn zero_dma(&mut self, region: DmaRegion) -> Result {
-        self.allocations.find(region).ok_or(EINVAL)?.zero(region)
+        self.allocation(region)?.zero(region)
     }
 
     fn publish_dma(&mut self) -> Result {
@@ -752,7 +747,7 @@ pub(crate) fn initialize<'out>(
     setup: &DeviceSetup,
     interrupts: &platform_irq::Armed,
     mapping: &Mapping,
-    allocations: &mut [Armed],
+    allocations: &[Option<Armed>],
     output: &'out mut [Option<Initialized>; PIPE_COUNT],
 ) -> core::result::Result<ce_hw::Device<'out>, InitFailure> {
     if mapping.boot != setup.boot
@@ -762,10 +757,12 @@ pub(crate) fn initialize<'out>(
     {
         return Err(InitFailure::Resource(EINVAL));
     }
-    for (index, allocation) in allocations.iter().enumerate() {
+    for (index, allocation) in allocations.iter().flatten().enumerate() {
         if allocation.boot != setup.boot
-            || allocations[..index]
+            || allocations
                 .iter()
+                .flatten()
+                .take(index)
                 .any(|previous| previous.region.overlaps(allocation.region))
         {
             return Err(InitFailure::Resource(EINVAL));
@@ -782,6 +779,7 @@ pub(crate) fn initialize<'out>(
     for region in regions {
         if !allocations
             .iter()
+            .flatten()
             .any(|allocation| allocation.region.word_range(region).is_ok())
         {
             return Err(InitFailure::Resource(EINVAL));
@@ -790,7 +788,7 @@ pub(crate) fn initialize<'out>(
     let plan = ce_hw::DevicePlan::new(setup).map_err(|error| InitFailure::Setup(error.into()))?;
     let mut io = Initializer {
         mapping,
-        allocations: Allocations::Flat(allocations),
+        allocations: allocations,
     };
     plan.initialize(&mut io, output).map_err(InitFailure::Setup)
 }
@@ -835,7 +833,7 @@ fn initialize_datapath(
     let mut io = DatapathInitializer {
         base: Initializer {
             mapping,
-            allocations: Allocations::Slots(rings),
+            allocations: rings,
         },
         pointers,
         pointer_words: &pointer_words,
@@ -928,7 +926,7 @@ pub(crate) fn initialize_idle(
     let mut io = DatapathInitializer {
         base: Initializer {
             mapping,
-            allocations: Allocations::Slots(&storage.allocations),
+            allocations: &storage.allocations,
         },
         pointers,
         pointer_words: &pointer_words,
@@ -1130,7 +1128,7 @@ pub(crate) fn initialize_lmac(
     let mut io = DatapathInitializer {
         base: Initializer {
             mapping,
-            allocations: Allocations::Slots(rings),
+            allocations: rings,
         },
         pointers,
         pointer_words: &pointer_words,
@@ -1183,7 +1181,7 @@ impl reo_lookup::Io for Initializer<'_> {
         if region.bytes() != 8 {
             return Err(EINVAL);
         }
-        let allocation = self.allocations.find(region).ok_or(EINVAL)?;
+        let allocation = self.allocation(region)?;
         let word = allocation
             .region
             .word_range(region)

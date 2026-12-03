@@ -146,3 +146,92 @@ mod wlfw_group;
 )]
 #[path = "../adapter/wlfw_files.rs"]
 mod wlfw_files;
+
+#[allow(dead_code, reason = "compile-only concrete HIF startup qualification")]
+#[path = "../adapter/hif_start.rs"]
+mod hif_start;
+
+// Instantiate the generic worker graph, not just its interfaces. These
+// retained function pointers are never called by the diagnostic module.
+mod startup_codegen {
+    use super::{
+        firmware_memory, hif_start, htc, peer_group, platform_resources, remoteproc, streaming,
+        wlfw, wlfw_files, wlfw_group,
+    };
+    use core::num::NonZeroU64;
+    use kernel::{
+        device::{Bound, Device},
+        prelude::*,
+    };
+    use wireless_ath12k::{
+        firmware_boot::HostSettings, htc_ingress, qmi_session::Identity,
+        qmi_target::TargetResponse, transport::BootIdentity,
+    };
+
+    struct ProbeProtocol;
+    impl htc::Protocol for ProbeProtocol {
+        fn receive(&self, _: BootIdentity, _: htc_ingress::Event, _: streaming::CpuPacket) {}
+        fn rejected(&self, _: BootIdentity, _: htc_ingress::Error) {}
+        fn fault(&self, _: BootIdentity, _: htc::Fault) {}
+    }
+
+    struct ProbeControl;
+    impl wlfw::Control for ProbeControl {
+        type Protocol = ProbeProtocol;
+        fn host_settings(&self) -> HostSettings<'_> {
+            HostSettings {
+                memory_mode: 0,
+                calibration_done: 0,
+                internal_sleep_clock: false,
+                features: None,
+                platform_name: None,
+            }
+        }
+        fn target(&mut self, _: TargetResponse<'_>) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn runtime(&mut self, _: &hif_start::Owner<ProbeProtocol>) -> Result<bool> {
+            Err(ENOTSUPP)
+        }
+        fn logging(&self) -> bool {
+            false
+        }
+        fn failed(&mut self, _: BootIdentity, _: Option<Identity>, _: wlfw::Failure) {}
+    }
+
+    type Owner = hif_start::Owner<ProbeProtocol>;
+    type Registration = wlfw::Registration<ProbeControl>;
+    #[used]
+    static PREPARE: fn(
+        &Device<Bound>,
+        &platform_resources::Owner,
+        &peer_group::Group,
+        ProbeProtocol,
+    ) -> Result<Owner> = Owner::prepare;
+    #[used]
+    static REGISTER: fn(
+        platform_resources::Owner,
+        firmware_memory::Group,
+        wlfw_group::Group,
+        wlfw_files::Files,
+        Owner,
+        ProbeControl,
+    ) -> Result<Registration> = Registration::new;
+    #[used]
+    static START: fn(&Registration, &remoteproc::UserPd, NonZeroU64) -> Result =
+        Registration::start;
+    #[used]
+    static CLOSE: fn(&Owner) -> Result = Owner::close;
+    #[used]
+    static MASK: fn(&Owner) -> Result = Owner::mask;
+    #[used]
+    static JOIN: fn(&Owner) -> Result = Owner::join;
+    #[used]
+    static DRAIN: fn(&Owner, &wireless_ath12k::platform_lifecycle::Quiesced) -> Result =
+        Owner::drain;
+    #[used]
+    static RELEASE: unsafe fn(
+        &Owner,
+        &wireless_ath12k::platform_lifecycle::GroupDrained<'_>,
+    ) -> Result = Owner::release;
+}

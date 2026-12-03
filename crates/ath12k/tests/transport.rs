@@ -348,3 +348,95 @@ fn control_timeout_and_uncorrelated_responses_fault_without_binding() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn htc_ready_deadlines_poll_once_then_expire_and_cannot_restart()
+-> Result<(), wireless_ath12k::htc_startup::Error> {
+    use wireless_ath12k::htc_startup::{Clock, Due, Error as ClockError};
+    let mut clock = Clock::new();
+    assert_eq!(clock.deadline(), None);
+    assert_eq!(clock.ready(), Err(ClockError::State));
+    assert_eq!(clock.start(u64::MAX), Err(ClockError::Time));
+    clock.start(100)?;
+    assert_eq!(clock.start(101), Err(ClockError::State));
+    assert_eq!(clock.deadline(), Some(1100));
+    assert_eq!(clock.due(1099), Due::Wait);
+    assert_eq!(clock.polled(1099), Err(ClockError::State));
+    assert_eq!(clock.due(1100), Due::PollReady);
+    // A delayed worker starts the second wait after the actual poll.
+    clock.polled(1300)?;
+    assert_eq!(clock.deadline(), Some(2300));
+    assert_eq!(clock.due(2299), Due::Wait);
+    assert_eq!(clock.due(2300), Due::ReadyTimeout);
+    assert_eq!(clock.polled(2300), Err(ClockError::State));
+    clock.ready()?;
+    assert_eq!(clock.deadline(), None);
+    assert_eq!(clock.start(2300), Err(ClockError::State));
+    Ok(())
+}
+
+#[test]
+fn startup_clock_tracks_actual_publication_and_exact_connection_receipts() -> Result<(), String> {
+    use wireless_ath12k::htc_startup::{Clock, Due, Error as ClockError};
+    let err = |e| format!("{e:?}");
+    let identity = boot(1, 1).map_err(err)?;
+    let mut transport = Transport::new(identity, READY, 1, configuration(3)).map_err(err)?;
+    let mut clock = Clock::new();
+    clock.start(0).map_err(|e| format!("{e:?}"))?;
+    clock.ready().map_err(|e| format!("{e:?}"))?;
+    for (index, service) in [Service::HTT, Service::WMI].into_iter().enumerate() {
+        let start = 10 + u64::try_from(index).map_err(|e| format!("{e:?}"))? * 2500;
+        let command = transport.prepare_connect(service).map_err(err)?;
+        let ticket = command.ticket();
+        assert_eq!(transport.awaiting_control(), None);
+        clock
+            .prepared(ticket, start)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(clock.due(start), Due::Publish(ticket));
+        clock.retry(ticket, start).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(clock.due(start), Due::Wait);
+        assert_eq!(clock.deadline(), Some(start + 1));
+        assert_eq!(clock.due(start + 1), Due::Publish(ticket));
+        clock
+            .retry(ticket, start + 999)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(clock.due(start + 1000), Due::PublicationTimeout(ticket));
+        assert_eq!(transport.awaiting_control(), None);
+        // Actual publication in the retry budget starts a fresh deadline.
+        transport
+            .published(command.into_reservation(), None)
+            .map_err(|e| format!("{:?}", e.reason))?;
+        let published = start + 999;
+        clock
+            .published(ticket, published, true)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(transport.awaiting_control(), Some(ticket));
+        assert_eq!(clock.response(), Some(ticket));
+        assert_eq!(clock.deadline(), Some(published + 1000));
+        assert_eq!(clock.due(published + 999), Due::Wait);
+        assert_eq!(clock.due(published + 1000), Due::ResponseTimeout(ticket));
+        let eid = u8::try_from(index + 1).map_err(|e| format!("{e:?}"))?;
+        transport
+            .receive(identity, 1, &response(service, eid, 2048), None)
+            .map_err(err)?;
+        // A scheduled timeout can run after the accepted response.
+        assert_eq!(transport.awaiting_control(), None);
+        assert_eq!(transport.timeout(ticket), Err(Error::ControlState));
+        clock.completed(ticket).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(clock.completed(ticket), Err(ClockError::State));
+    }
+    let setup = transport.prepare_setup().map_err(err)?;
+    let ticket = setup.ticket();
+    clock.prepared(ticket, 5000).map_err(|e| format!("{e:?}"))?;
+    transport
+        .published(setup.into_reservation(), None)
+        .map_err(|e| format!("{:?}", e.reason))?;
+    assert_eq!(transport.control_phase(), ControlPhase::Running);
+    assert_eq!(transport.awaiting_control(), None);
+    clock
+        .published(ticket, 5001, false)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(clock.due(6001), Due::Idle);
+    assert_eq!(clock.deadline(), None);
+    Ok(())
+}

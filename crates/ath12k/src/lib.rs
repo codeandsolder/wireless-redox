@@ -27,6 +27,7 @@ pub mod firmware_files;
 pub mod firmware_memory;
 pub mod htc;
 pub mod htc_ingress;
+pub mod htc_startup;
 pub mod htt;
 pub mod key_program;
 pub mod mgmt_tx;

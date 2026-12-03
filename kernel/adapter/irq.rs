@@ -467,6 +467,26 @@ impl<S: Service> Irqs<S> {
         Ok(())
     }
 
+    /// First HTC Ready wait expired. Request service through the same
+    /// physical-line gate and poll-only workers, never a second cursor.
+    pub(super) fn poll_all(&self) -> Result {
+        for line in self.lines.iter() {
+            self.workers.interrupt(line);
+        }
+        for (index, worker) in self.pollers.workers.iter().enumerate() {
+            if worker.is_some() {
+                let identity = Identity {
+                    boot: self.boot,
+                    pipe: u8::try_from(index).map_err(|_| EINVAL)?,
+                };
+                self.pollers
+                    .request(identity, Schedule::Immediate)
+                    .map_err(|_| EIO)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Request deferred polling after a successful TX publication, or
     /// retain a reporter for callers that do not own IRQ registration.
     pub(crate) fn poll_reporter(&self) -> PollReporter<S> {

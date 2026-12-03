@@ -116,6 +116,15 @@ impl Group {
         boot.prepare_host(&state.native, settings, output).map(Some)
     }
 
+    pub(super) fn mode(&self) -> wireless_ath12k::qmi_wlan::OperatingMode {
+        use wireless_ath12k::qmi_wlan::OperatingMode;
+        if self.0.state.lock().native.test_mode() {
+            OperatingMode::FactoryTest
+        } else {
+            OperatingMode::Normal
+        }
+    }
+
     pub(super) fn active(&self) -> bool {
         self.0.state.lock().native.status() != Status::Invalidated
     }

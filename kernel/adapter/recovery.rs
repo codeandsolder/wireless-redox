@@ -17,8 +17,8 @@ use wireless_ath12k::{
 };
 
 use super::{
-    datapath, firmware_memory, htc, napi, peer_group, platform_irq, platform_resources, remoteproc,
-    service, spt, wlfw, wlfw_group,
+    datapath, firmware_memory, hif_start, htc, napi, peer_group, platform_resources, remoteproc,
+    spt, wlfw, wlfw_group,
 };
 
 /// Bus-specific resources and callbacks not owned by CE/NAPI.
@@ -39,10 +39,8 @@ pub(crate) trait Platform {
 /// Device-local runtime. Optional owners represent partial startup, not
 /// alternative paths: each successfully acquired owner must be transferred.
 pub(crate) struct Parts<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> {
-    pub qmi: Option<Arc<dyn wlfw::Callbacks>>,
-    pub interrupts: Option<platform_irq::Armed>,
-    pub htc: Option<htc::Controller<P>>,
-    pub hif: Option<service::Hif<htc::Controller<P>>>,
+    pub qmi: Option<Arc<dyn wlfw::Callbacks<P>>>,
+    pub hif: Option<hif_start::Owner<P>>,
     pub radio: Option<Arc<datapath::Radio<T, S>>>,
     pub napi: Option<napi::Irqs<Arc<datapath::Radio<T, S>>>>,
 }
@@ -50,29 +48,8 @@ pub(crate) struct Parts<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T
 impl<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Parts<P, T, S> {
     fn matches(&self, firmware: &remoteproc::UserPd, shared: &GroupResources) -> bool {
         let boot = firmware.boot();
-        if self.interrupts.as_ref().is_some_and(|interrupts| {
-            interrupts.boot() != boot || interrupts.device().raw() != firmware.device().raw()
-        }) {
+        if self.hif.as_ref().is_some_and(|hif| hif.boot() != boot) {
             return false;
-        }
-        if let Some(controller) = &self.htc {
-            if controller.boot() != boot || !controller.uses_peers(&shared.peers) {
-                return false;
-            }
-        }
-        if let Some(hif) = &self.hif {
-            if !self
-                .interrupts
-                .as_ref()
-                .is_some_and(|interrupts| hif.uses_interrupts(interrupts))
-                || hif.boot() != boot
-                || !self
-                    .htc
-                    .as_ref()
-                    .is_some_and(|controller| hif.handler().same_controller(controller))
-            {
-                return false;
-            }
         }
         if let Some(radio) = &self.radio {
             if radio.boot() != boot
@@ -85,14 +62,12 @@ impl<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Parts<P, T, S> {
             }
         }
         if let Some(napi) = &self.napi {
-            if !self
-                .interrupts
+            if !self.hif.as_ref().is_some_and(|hif| {
+                hif.with_interrupts(|interrupts| napi.uses_interrupts(interrupts)) == Some(true)
+            }) || !self
+                .radio
                 .as_ref()
-                .is_some_and(|interrupts| napi.uses_interrupts(interrupts))
-                || !self
-                    .radio
-                    .as_ref()
-                    .is_some_and(|radio| Arc::ptr_eq(radio, napi.service()))
+                .is_some_and(|radio| Arc::ptr_eq(radio, napi.service()))
             {
                 return false;
             }
@@ -132,21 +107,18 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
         if let Some(qmi) = &self.parts.qmi {
             qmi.close();
         }
-        if let Some(controller) = &self.parts.htc {
-            controller.close();
-        }
         if let Some(radio) = &self.parts.radio {
             radio.close_admission();
         }
-        if let Some(hif) = &mut self.parts.hif {
-            hif.close_admission().map_err(|_| EIO)?;
+        if let Some(hif) = &self.parts.hif {
+            hif.close()?;
         }
         self.platform.close()
     }
 
     fn mask(&mut self) -> Result {
-        if let Some(hif) = &mut self.parts.hif {
-            hif.mask_interrupts()?;
+        if let Some(hif) = &self.parts.hif {
+            hif.mask()?;
         }
         if let Some(napi) = &self.parts.napi {
             napi.close();
@@ -158,7 +130,7 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
         if let Some(qmi) = &self.parts.qmi {
             qmi.join()?;
         }
-        if let Some(hif) = &mut self.parts.hif {
+        if let Some(hif) = &self.parts.hif {
             hif.join()?;
         }
         if let Some(napi) = &mut self.parts.napi {
@@ -211,8 +183,8 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
         if !proof.contains(self.boot()) {
             return Err(EINVAL);
         }
-        if let Some(hif) = &mut self.parts.hif {
-            hif.drain(proof).map_err(|_| EIO)?;
+        if let Some(hif) = &self.parts.hif {
+            hif.drain(proof)?;
         }
         if let Some(radio) = &self.parts.radio {
             radio.drain(proof)?;
@@ -227,9 +199,6 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
         if self.released {
             return Ok(());
         }
-        if let Some(hif) = &mut self.parts.hif {
-            hif.release(proof)?;
-        }
         if let Some(radio) = &self.parts.radio {
             radio.release(proof)?;
         }
@@ -237,17 +206,12 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
         // physical IRQs before releasing their actual allocated domain.
         drop(self.parts.qmi.take());
         drop(self.parts.napi.take());
-        drop(self.parts.hif.take());
         drop(self.parts.radio.take());
-        drop(self.parts.htc.take());
-        if let Some(interrupts) = self.parts.interrupts.take() {
-            // SAFETY: group-wide drain passed; both actual registration
-            // sets were destroyed above and cannot be reopened.
-            if let Err(interrupts) = unsafe { interrupts.release(proof) } {
-                self.parts.interrupts = Some(interrupts);
-                return Err(EINVAL);
-            }
+        if let Some(hif) = &self.parts.hif {
+            // SAFETY: all original NAPI registrations were destroyed above.
+            unsafe { hif.release(proof) }?;
         }
+        drop(self.parts.hif.take());
         self.platform.release(proof)?;
         if let Some(resources) = self.resources.as_ref() {
             // SAFETY: all original register users and their callbacks have
@@ -444,7 +408,9 @@ pub(crate) fn bind<
             platform.boot() == device.boot()
                 && device.parts.qmi.as_ref().is_none_or(|qmi| {
                     qmi.boot() == device.boot()
-                        && qmi.uses(platform, &resources.memory, &resources.wlfw)
+                        && device.parts.hif.as_ref().is_some_and(|hif| {
+                            qmi.uses(platform, &resources.memory, &resources.wlfw, hif)
+                        })
                 })
                 && platform
                     .with(|armed| {
@@ -454,9 +420,9 @@ pub(crate) fn bind<
                     .unwrap_or(false)
                 && device
                     .parts
-                    .interrupts
+                    .hif
                     .as_ref()
-                    .is_none_or(|interrupts| interrupts.chip() == platform.chip())
+                    .is_none_or(|hif| hif.uses(platform, &resources.peers))
         });
         if !resources_match
             || device.firmware.boot() != device.boot()

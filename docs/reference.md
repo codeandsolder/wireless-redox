@@ -613,6 +613,40 @@ acknowledgment. Tests model register ordering, selector failure and ring
 ownership using synthetic backends; physical silicon validation is separate.
 
 
+### Concrete CE/HIF and HTC startup
+
+`kernel/adapter/hif_start.rs` acquires one boot-specific HIF owner from the
+original bound device and platform resources. `ce_hw::Kind::allocation_bytes`
+uses the same rounded geometry as the hardware programming plan. The shared
+Wave 7 configuration owns 11 CE rings (64,256 descriptor bytes), a shared
+828-byte read-pointer table, and per-pipe packet-owner storage. MSI allocation
+precedes the firmware MSI acknowledgment; direct IPQ5332 IRQ acquisition
+occurs at HIF start. Actual ring programming and RX posting follow the
+WLAN_MODE acknowledgment. Only successful HIF startup can advance the
+native firmware state. Partial preparation and initialization retain the
+original allocations through group recovery.
+
+The native `htc_startup` clock follows the original `htc.c` Ready wait:
+wait one second, request a CE service pass through the existing IRQ/work
+owners, then wait one further second. The process worker publishes mandatory
+HTT and WMI connections and Setup Complete in native transport order.
+Each response deadline is one second from successful CE publication, with
+exact-ticket expiry checked under the ingress lock. The unpublished ring-full
+case retains the original mapping and reservation, retrying after at least
+one millisecond for a bounded one-second budget. That retry policy is a
+native design decision rather than a C wire-protocol requirement. Ready and
+connection ingress wake the original WLFW worker; there is no second
+transport cursor or independent deadline publisher.
+
+The group recovery owner retains the same HIF Arc as the WLFW registration.
+After admission closure, IRQ masking and callback join, coherent and
+streaming storage can drain only with the group DMA quiescence proof. The
+interrupt domain is released only after destruction of its CE and NAPI
+registrations. Upper-layer WMI/HTT setup follows mandatory HTC startup.
+The real kernel adapter check explicitly instantiates the generic worker
+graph using retained, never-invoked function pointers. This qualifies
+code generation, not execution on hardware.
+
 ### Wave 7 datapath startup and ring ownership
 
 `dp_hw` requires the QMI-provided CMEM aperture and exact WMI hardware plan

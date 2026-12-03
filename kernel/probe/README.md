@@ -117,6 +117,24 @@ quiescence before freeing resources. A firmware-stop barrier is not a
 DMA fence. Strict target Kbuild checks the Rust adapters; host CI tests
 the native state machines. Neither runs the device-facing code.
 
+## Concrete CE/HIF and HTC startup
+
+The serialized WLFW worker owns actual MSI acquisition, CE ring programming,
+HIF startup and mandatory HTC connection/setup publication. The shared HIF
+owner binds the original device, resources and peer group, preallocates all
+11 CE rings (64,256 bytes), an 828-byte shared read-pointer table and packet
+slots, and retains partial initialization for recovery. Ready ingress wakes
+the same worker; the first one-second Ready timeout queues CE service using
+the existing IRQ gate, and the second terminates startup. Connection
+responses use exact publication-bound deadlines. A ring-full unpublished
+command retains its mapping and reservation for bounded deferred retries.
+
+The compile-only adapter explicitly instantiates the generic HIF/HTC/WLFW
+worker graph and fenced HIF teardown with a diagnostic protocol/control type.
+Retained function pointers force target code generation; no diagnostic
+entry point invokes them. This is stronger than generic type checking but
+not physical execution, production binding or full module-link qualification.
+
 ## MT7925 Linux adapter
 
 The independent `wireless_mt7925_probe.o` target links the native MT7925

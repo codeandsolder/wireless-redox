@@ -77,6 +77,17 @@ impl Owners {
         };
         tx && rx
     }
+
+    /// Close an unregistered pipe, or the exact live owner after admission closes.
+    pub(super) fn stop(&mut self, identity: Identity) -> Result<(), ce_owner::Error> {
+        if let Some(tx) = &mut self.tx {
+            tx.stop(identity)?;
+        }
+        if let Some(rx) = &mut self.rx {
+            rx.stop(identity)?;
+        }
+        Ok(())
+    }
 }
 
 fn scratch<T>(entries: u32) -> Result<Scratch<T>> {
@@ -438,12 +449,7 @@ impl<H: Handler> Core<H> {
         self.open.store(false, Ordering::Release);
         for pipe in &self.pipes {
             let mut state = pipe.state.lock();
-            if let Some(tx) = &mut state.owners.tx {
-                tx.stop(pipe.identity)?;
-            }
-            if let Some(rx) = &mut state.owners.rx {
-                rx.stop(pipe.identity)?;
-            }
+            state.owners.stop(pipe.identity)?;
         }
         Ok(())
     }
@@ -502,7 +508,11 @@ impl Retired {
         }
     }
 
-    fn drain(&mut self, owners: &mut Owners, proof: &Quiesced) -> Result<(), ce_owner::Error> {
+    pub(super) fn drain(
+        &mut self,
+        owners: &mut Owners,
+        proof: &Quiesced,
+    ) -> Result<(), ce_owner::Error> {
         if let Some(tx) = &mut owners.tx {
             if self.source.is_some() {
                 return Err(ce_owner::Error::Occupied);
@@ -799,14 +809,12 @@ impl<H: Handler> Hif<H> {
         self.boot
     }
 
-    pub(super) fn uses_interrupts(&self, interrupts: &platform_irq::Armed) -> bool {
-        self.boot == interrupts.boot()
-            && self.core.device.raw() == interrupts.device().raw()
-            && self.irqs.lines() == interrupts.routing().ce()
-    }
-
-    pub(super) fn handler(&self) -> &H {
-        &self.core.handler
+    /// Request the reference Ready-timeout poll through the live IRQ gate.
+    pub(super) fn poll_ready(&self) -> Result {
+        if !self.core.active() {
+            return Err(ENODEV);
+        }
+        self.irqs.poll_all()
     }
 
     /// Retire every pipe into the HIF's own fixed resource inventory.

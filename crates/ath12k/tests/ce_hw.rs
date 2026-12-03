@@ -478,3 +478,45 @@ fn coherent_word_ranges_reject_partial_outside_and_unaligned_extents() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn wave7_allocation_geometry_matches_all_active_ring_strides()
+-> Result<(), wireless_ath12k::ce_hw::Error> {
+    use wireless_ath12k::{ce_hw::Kind, ce_profile::HOST};
+    let mut total = 0;
+    let mut count = 0;
+    for (profile, expected) in HOST.into_iter().zip([
+        [Some(256), None, None],
+        [None, Some(4096), Some(8192)],
+        [None, Some(1024), Some(2048)],
+        [Some(512), None, None],
+        [Some(32768), None, None],
+        [None, Some(4096), Some(8192)],
+        [None; 3],
+        [None; 3],
+        [None; 3],
+        [None, Some(1024), Some(2048)],
+        [None; 3],
+        [None; 3],
+    ]) {
+        for (kind, expected) in [Kind::Source, Kind::Destination, Kind::Status]
+            .into_iter()
+            .zip(expected)
+        {
+            let bytes = kind.allocation_bytes(profile)?;
+            assert_eq!(bytes, expected);
+            if let Some(bytes) = bytes {
+                total += bytes;
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 11);
+    assert_eq!(total, 64256);
+    let mut rounded = HOST[0];
+    rounded.source_entries = 17;
+    assert_eq!(Kind::Source.allocation_bytes(rounded)?, Some(512));
+    rounded.source_entries = u32::MAX;
+    assert!(Kind::Source.allocation_bytes(rounded).is_err());
+    Ok(())
+}

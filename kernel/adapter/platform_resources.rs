@@ -157,6 +157,7 @@ struct Resources {
     fixed: Fixed,
     mapping: Option<ce::Mapping>,
     memory: Option<firmware_memory::Owned>,
+    hif_claimed: bool,
 }
 
 /// Acquired platform resources before firmware startup. Rollback is
@@ -215,6 +216,7 @@ impl Prepared {
             fixed,
             mapping,
             memory: None,
+            hif_claimed: false,
         }))
     }
 
@@ -329,6 +331,16 @@ impl Armed {
         // unexpectedly fails; recovery can still release the original range.
         self.0.mapping = Some(mapping);
         boot.confirm_bar(boot.identity(), span).map_err(|_| EINVAL)
+    }
+
+    /// One HIF owner for this immutable physical boot. A successful claim
+    /// is never reused, even if a later boot operation fails.
+    pub(super) fn claim_hif(&mut self) -> Result {
+        if self.0.hif_claimed {
+            return Err(EBUSY);
+        }
+        self.0.hif_claimed = true;
+        Ok(())
     }
 
     pub(crate) fn mapping(&mut self) -> Result<&mut ce::Mapping> {
