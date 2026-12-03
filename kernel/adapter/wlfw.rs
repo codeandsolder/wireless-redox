@@ -14,7 +14,7 @@ use kernel::{
     workqueue::{self, DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
-    firmware_boot::{Boot, HostSettings, M3Loader, MemoryMode, Phase},
+    firmware_boot::{HostSettings, M3Loader, MemoryMode, Phase},
     qmi::{Datagram, Kind, MessageId},
     qmi_download::MAX_DATAGRAM_BYTES,
     qmi_session::{Identity, Ticket},
@@ -25,7 +25,7 @@ use wireless_ath12k::{
 };
 
 use super::{
-    firmware_memory,
+    firmware_memory, hif_start, htc,
     irq_lock::{IrqSave, flush},
     platform_resources,
     qrtr::{self, Socket, Wake},
@@ -40,14 +40,6 @@ fn elapsed_ms(epoch: Instant<Monotonic>) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(0)
 }
 
-/// A platform-dependent boot operation. Ordinary native command preparation
-/// and acknowledgment processing are not delegated to this interface.
-pub(crate) enum Step {
-    Wait,
-    Advanced,
-    Command(Ticket, usize),
-}
-
 #[derive(Debug)]
 pub(crate) enum Failure {
     Kernel(Error),
@@ -56,6 +48,7 @@ pub(crate) enum Failure {
     Group(wireless_ath12k::qmi_group::Error),
     Boot(wireless_ath12k::firmware_boot::Error),
     Files(wireless_ath12k::firmware_files::LoadError<Error>),
+    Hif(hif_start::Failure),
     Publish(wlfw::PublishError<Error>),
 }
 
@@ -77,19 +70,20 @@ impl From<wireless_ath12k::firmware_boot::Error> for Failure {
 
 type Outcome<T> = core::result::Result<T, Failure>;
 
-/// Platform image selection and runtime integration of one service.
+/// Upper-layer runtime integration of one service. Native WLFW and
+/// HIF startup do not delegate phase transitions or wire commands here.
 /// All methods run in its serialized process worker. Group negotiation,
 /// memory grants and BAR mapping are owned by the native worker itself.
 /// Never synchronously join this worker in a callback.
 pub(crate) trait Control: Send + 'static {
     fn host_settings(&self) -> HostSettings<'_>;
     fn target(&mut self, target: TargetResponse<'_>) -> Result;
-    fn advance(
-        &mut self,
-        boot: &mut Boot<File>,
-        resources: &platform_resources::Owner,
-        output: &mut [u8],
-    ) -> Result<Step>;
+    type Protocol: htc::Protocol;
+    /// Progress upper-layer WMI/HTT setup or runtime operations using
+    /// the original live HIF. Runs under the group publication gate: do not
+    /// reenter the group or join callbacks. Return true only if another pass
+    /// can progress.
+    fn runtime(&mut self, hif: &hif_start::Owner<Self::Protocol>) -> Result<bool>;
     fn logging(&self) -> bool;
     /// Notify the original group coordinator exactly once. It must
     /// enqueue recovery for the already-invalidated group, not join inline.
@@ -106,6 +100,7 @@ impl AsRef<[u8]> for Retained {
 
 struct Engine<C: Control> {
     control: C,
+    hif: hif_start::Owner<C::Protocol>,
     resources: platform_resources::Owner,
     memory: firmware_memory::Group,
     group: wlfw_group::Group,
@@ -290,21 +285,39 @@ impl<C: Control> Engine<C> {
             | Phase::AwaitFirmwareReady
             | Phase::Stopped => return Ok(false),
             Phase::Faulted | Phase::Lost => return Err(ENODEV.into()),
-            // Immutable image selection, MSI/HIF and operating-mode
-            // policy require actual platform ownership.
-            _ => match self
-                .control
-                .advance(boot, &self.resources, &mut self.output)?
-            {
-                Step::Wait => return Ok(false),
-                Step::Advanced => {
-                    if boot.phase() == phase && boot.file_active() == file_active {
-                        return Err(EIO.into());
-                    }
-                    return Ok(true);
-                }
-                Step::Command(ticket, length) => (ticket, length),
-            },
+            Phase::AwaitMsi => {
+                self.group
+                    .publish(boot.identity().boot, || self.hif.confirm_msi(boot))?
+                    .map_err(Failure::Hif)?;
+                return Ok(true);
+            }
+            Phase::Mode => boot.prepare_start(self.group.mode(), &mut self.output)?,
+            Phase::AwaitHif => {
+                self.group
+                    .publish(boot.identity().boot, || {
+                        self.hif.start(boot, || elapsed_ms(self.epoch))
+                    })?
+                    .map_err(Failure::Hif)?;
+                return Ok(true);
+            }
+            Phase::Running => {
+                return match self
+                    .group
+                    .publish(boot.identity().boot, || {
+                        self.hif.progress(boot, || elapsed_ms(self.epoch))
+                    })?
+                    .map_err(Failure::Hif)?
+                {
+                    hif_start::Progress::Wait => Ok(false),
+                    hif_start::Progress::Advanced => Ok(true),
+                    hif_start::Progress::Runtime => self
+                        .group
+                        .publish(boot.identity().boot, || self.control.runtime(&self.hif))?
+                        .map_err(Failure::Kernel),
+                };
+            }
+            // Wave 7 uses remoteproc-owned M3 and no auxiliary image.
+            Phase::M3 | Phase::Auxiliary => return Err(EINVAL.into()),
         };
         Self::send(
             &self.group,
@@ -322,6 +335,7 @@ impl<C: Control> Engine<C> {
         if let Some(lane) = &mut self.lane {
             let _ = lane.close();
         }
+        self.hif.detach_wake();
         self.backlog = Backlog::new();
     }
 
@@ -383,7 +397,13 @@ impl<C: Control> State<C> {
     }
 
     fn deadline(&self) -> Option<u64> {
-        self.engine.lane.as_ref().and_then(Lane::deadline)
+        [
+            self.engine.lane.as_ref().and_then(Lane::deadline),
+            self.engine.hif.deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 }
 
@@ -484,13 +504,14 @@ impl<C: Control> WorkItem<1> for Worker<C> {
 
 /// The recovery owner closes and joins this concrete callback registration
 /// before stopping firmware or releasing the original platform mappings.
-pub(crate) trait Callbacks: Send + Sync {
+pub(crate) trait Callbacks<P: htc::Protocol>: Send + Sync {
     fn boot(&self) -> BootIdentity;
     fn uses(
         &self,
         resources: &platform_resources::Owner,
         memory: &firmware_memory::Group,
         group: &wlfw_group::Group,
+        hif: &hif_start::Owner<P>,
     ) -> bool;
     fn close(&self);
     fn join(&self) -> Result;
@@ -500,6 +521,7 @@ pub(crate) trait Callbacks: Send + Sync {
 /// fails. The socket callback holds a worker Arc; close breaks that cycle.
 pub(crate) struct Registration<C: Control> {
     worker: Arc<Worker<C>>,
+    hif: hif_start::Owner<C::Protocol>,
     resources: platform_resources::Owner,
     memory: firmware_memory::Group,
     group: wlfw_group::Group,
@@ -519,11 +541,13 @@ impl<C: Control> Registration<C> {
         memory: firmware_memory::Group,
         group: wlfw_group::Group,
         files: Files,
+        hif: hif_start::Owner<C::Protocol>,
         control: C,
     ) -> Result<Self> {
         let boot = resources.boot();
         let policy = files.policy();
-        if files.boot() != boot
+        if !hif.uses_resources(&resources)
+            || files.boot() != boot
             || !resources.with(|armed| Ok(armed.device().raw() == files.device().raw()))?
             || !memory.inventory().contains(boot)
             || group.inventory() != memory.inventory()
@@ -541,6 +565,7 @@ impl<C: Control> Registration<C> {
         let state = State {
             engine: Engine {
                 control,
+                hif: hif.clone(),
                 resources: resources.clone(),
                 memory: memory.clone(),
                 group: group.clone(),
@@ -571,9 +596,14 @@ impl<C: Control> Registration<C> {
             GFP_KERNEL,
         )?;
         let wake: Arc<dyn wlfw_group::Kick> = Arc::new(GroupWake(worker.clone()), GFP_KERNEL)?;
-        group.attach(boot, wake)?;
+        group.attach(boot, wake.clone())?;
+        if let Err(error) = hif.attach_wake(wake) {
+            group.detach(boot);
+            return Err(error);
+        }
         Ok(Self {
             worker,
+            hif,
             resources,
             memory,
             group,
@@ -610,7 +640,7 @@ impl<C: Control> Registration<C> {
     }
 }
 
-impl<C: Control> Callbacks for Registration<C> {
+impl<C: Control> Callbacks<C::Protocol> for Registration<C> {
     fn boot(&self) -> BootIdentity {
         self.worker.boot
     }
@@ -620,8 +650,10 @@ impl<C: Control> Callbacks for Registration<C> {
         resources: &platform_resources::Owner,
         memory: &firmware_memory::Group,
         group: &wlfw_group::Group,
+        hif: &hif_start::Owner<C::Protocol>,
     ) -> bool {
-        self.resources.same_owner(resources)
+        self.hif.same_owner(hif)
+            && self.resources.same_owner(resources)
             && self.memory.same_group(memory)
             && self.group.same_group(group)
     }

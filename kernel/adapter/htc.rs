@@ -33,7 +33,9 @@ use super::{
 
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
-/// callback. Fault notification may occur in hard IRQ context and must be
+/// callback. Callbacks must not acquire the HIF owner or WLFW group mutex;
+/// enqueue work to progress startup or recovery. Fault notification may occur
+/// in hard IRQ context and must be
 /// nonblocking, including if publication still holds the transport lock.
 pub(crate) trait Protocol: Send + Sync + 'static {
     fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
@@ -122,6 +124,8 @@ struct Shared<P: Protocol> {
     closed: AtomicBool,
     #[pin]
     ingress: Lock<Ingress, IrqSave>,
+    #[pin]
+    wake: Lock<Option<Arc<dyn super::wlfw_group::Kick>>, IrqSave>,
 }
 
 /// One shared ingress controller per physical device boot. Clones refer
@@ -155,6 +159,7 @@ impl<P: Protocol> Controller<P> {
                 protocol,
                 peers: peers.clone(),
                 closed: AtomicBool::new(false),
+                wake <- Lock::new(None, kernel::c_str!("ath12k-htc-start-wake"), kernel::static_lock_class!()),
                 ingress <- Lock::new(
                     Ingress::new(*boot),
                     kernel::c_str!("wireless-redox-htc-ingress"),
@@ -164,6 +169,27 @@ impl<P: Protocol> Controller<P> {
             GFP_KERNEL,
         )?;
         Ok(Self { shared })
+    }
+
+    pub(super) fn attach_wake(&self, worker: Arc<dyn super::wlfw_group::Kick>) -> Result {
+        let mut wake = self.shared.wake.lock();
+        if wake.is_some() || self.shared.closed.load(Ordering::Acquire) {
+            return Err(EBUSY);
+        }
+        *wake = Some(worker);
+        Ok(())
+    }
+
+    pub(super) fn detach_wake(&self) {
+        let worker = self.shared.wake.lock().take();
+        drop(worker);
+    }
+
+    fn kick(&self) {
+        let worker = self.shared.wake.lock().as_ref().cloned();
+        if let Some(worker) = worker {
+            worker.kick();
+        }
     }
 
     fn admission(&self) -> core::result::Result<(), htc_ingress::Error> {
@@ -177,6 +203,7 @@ impl<P: Protocol> Controller<P> {
     fn report_fault(&self, reason: Fault) {
         if !self.shared.closed.swap(true, Ordering::AcqRel) {
             self.shared.protocol.fault(self.shared.boot, reason);
+            self.kick();
         }
     }
 
@@ -190,6 +217,34 @@ impl<P: Protocol> Controller<P> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
         ingress.activate(boot, origin)
+    }
+
+    pub(super) fn startup_state(
+        &self,
+    ) -> core::result::Result<(transport::ControlPhase, Option<ControlTicket>), htc_ingress::Error>
+    {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        let transport = ingress.transport_mut()?;
+        Ok((transport.control_phase(), transport.awaiting_control()))
+    }
+
+    /// Recheck the exact published ticket and fault it under one lock.
+    /// A response that won the race makes this timeout harmless.
+    pub(super) fn expire_startup(
+        &self,
+        ticket: ControlTicket,
+    ) -> core::result::Result<bool, htc_ingress::Error> {
+        {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            if ingress.transport_mut()?.awaiting_control() != Some(ticket) {
+                return Ok(false);
+            }
+            ingress.timeout(ticket)?;
+        }
+        self.report_fault(Fault::Timeout(ticket));
+        Ok(true)
     }
 
     /// Reserve the next mandatory HTC command and map it outside the lock.
@@ -651,10 +706,6 @@ impl<P: Protocol> Controller<P> {
         self.shared.boot
     }
 
-    pub(super) fn same_controller(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.shared, &other.shared)
-    }
-
     pub(super) fn uses_peers(&self, peers: &super::peer_group::Group) -> bool {
         self.shared.peers.same_group(peers)
     }
@@ -664,6 +715,7 @@ impl<P: Protocol> Controller<P> {
     pub(crate) fn close(&self) {
         self.shared.closed.store(true, Ordering::Release);
         self.shared.ingress.lock().close();
+        self.detach_wake();
     }
 }
 
@@ -697,6 +749,9 @@ impl<P: Protocol> service::Handler for Controller<P> {
                 self.shared
                     .protocol
                     .receive(self.shared.boot, event, received.owner);
+                if matches!(event, Event::ReadyRetained | Event::Connected { .. }) {
+                    self.kick();
+                }
                 if let Event::Vdev { receipt, .. } = event
                     && matches!(receipt.completion, vdev::Completion::StartFailed(_))
                 {

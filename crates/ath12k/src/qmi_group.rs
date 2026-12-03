@@ -286,6 +286,12 @@ impl Group {
         Ok(observation)
     }
 
+    /// Whether this physical group was created for factory test operation.
+    #[must_use = "use the group mode for every member's WLAN mode command"]
+    pub const fn test_mode(&self) -> bool {
+        self.test_mode
+    }
+
     /// Finish the group capability barrier and freeze its WSI topology.
     ///
     /// Single-chip firmware uses its image feature IE when present, otherwise
