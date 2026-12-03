@@ -228,6 +228,12 @@ pub struct Resources {
 }
 
 impl Resources {
+    /// Receive decapsulation policy of this exact resource plan.
+    #[must_use = "use the same decapsulation policy throughout startup"]
+    pub const fn decap(self) -> Decap {
+        self.decap
+    }
+
     /// Apply the QCN9274-family profile used by both supported Wave 7 chips.
     ///
     /// # Errors
@@ -501,6 +507,12 @@ impl Startup {
             base: None,
             radio: None,
         }
+    }
+
+    /// Current discovery milestone for the original primary WMI endpoint.
+    #[must_use = "wait for all required capabilities before allocating datapath resources"]
+    pub const fn phase(&self) -> wmi_startup::Phase {
+        self.discovery.phase()
     }
 
     /// Process the validated WMI receive event, retaining the selected radio.

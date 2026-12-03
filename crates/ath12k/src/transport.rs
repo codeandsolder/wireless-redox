@@ -62,6 +62,8 @@ pub enum Error {
     DependentPeers,
     /// Firmware WMI readiness decoding or validation failed.
     WmiReady(wmi_startup::Error),
+    /// Primary WMI capability discovery or resource selection failed.
+    WmiDiscovery(wmi_init::Error),
     /// WMI initialization has already established the radio.
     RadioAlreadyReady,
     /// The firmware has not acknowledged WMI initialization.
@@ -556,6 +558,8 @@ pub struct Transport {
     configuration: Configuration<'static>,
     lane: Lane,
     serial: u64,
+    discovery: Option<wmi_init::Startup>,
+    discovered_plan: Option<wmi_init::Plan>,
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
     lmac: Option<dp_lmac::Program>,
@@ -615,6 +619,8 @@ impl Transport {
             configuration,
             lane: Lane::Connecting,
             serial: 0,
+            discovery: None,
+            discovered_plan: None,
             radio_ready: None,
             htt_version: None,
             lmac: None,
@@ -718,8 +724,39 @@ impl Transport {
         self.prepare_control(Operation::Setup, &htc::SETUP_COMPLETE)
     }
 
+    /// Derive the plan only from this transport's original primary WMI
+    /// discovery, including capability events that preceded Setup Complete.
+    /// # Errors
+    /// Rejects missing or faulted discovery and unsupported resources.
+    pub fn wmi_plan(
+        &mut self,
+        chip: crate::ce_hw::Chip,
+        profile: wmi_init::MemoryProfile,
+        decap: wmi_init::Decap,
+    ) -> Result<Option<wmi_init::Plan>, Error> {
+        if self.lane == Lane::Faulted {
+            return Err(Error::ControlState);
+        }
+        let discovery = self.discovery.as_ref().ok_or(Error::MissingService)?;
+        if discovery.phase() != wmi_startup::Phase::Complete {
+            return Ok(None);
+        }
+        let plan = discovery
+            .plan(chip, profile, decap)
+            .map_err(Error::WmiDiscovery)?;
+        if self
+            .discovered_plan
+            .is_some_and(|original| original != plan)
+        {
+            return Err(Error::WrongRadioPlan);
+        }
+        self.discovered_plan = Some(plan);
+        Ok(Some(plan))
+    }
+
     /// Prepare WMI INIT after capability discovery and physical datapath setup.
-    /// The plan must belong to this boot and its primary WMI endpoint.
+    /// The plan must be sealed by this boot's primary WMI discovery; the
+    /// original idle list, REO lookup and published cookie table must match.
     ///
     /// # Errors
     /// Rejects stale plans, non-WMI endpoints, duplicate initialization,
@@ -732,6 +769,7 @@ impl Transport {
         hardware: &crate::dp_hw::Initialized,
         idle: &crate::dp_idle::Initialized<S>,
         lookup: &crate::reo_lookup::Owner<L>,
+        cookies: &crate::cookie_hw::Programmed,
     ) -> Result<InitFrame, Error> {
         let plan = *hardware.init();
         if plan.boot != self.boot {
@@ -746,6 +784,15 @@ impl Transport {
         if self.radio_ready.is_some() {
             return Err(Error::RadioAlreadyReady);
         }
+        if self.lane != Lane::Running {
+            return Err(Error::ControlState);
+        }
+        if self.discovered_plan != Some(plan) {
+            return Err(Error::WrongRadioPlan);
+        }
+        cookies
+            .member(hardware.cmem(), plan.profile())
+            .map_err(Error::CookieTables)?;
         let binding = self.binding(plan.endpoint).ok_or(Error::UnboundEndpoint)?;
         if binding.service != Service::WMI {
             return Err(Error::InvalidService);
@@ -1171,6 +1218,9 @@ impl Transport {
             reserved: 0,
             sequence: 0,
         };
+        if binding.service == Service::WMI {
+            self.discovery = Some(wmi_init::Startup::new(self.boot, endpoint));
+        }
         self.lane = Lane::Connecting;
         Ok(Inbound::Connected {
             endpoint,
@@ -1505,29 +1555,23 @@ impl Transport {
         let message = if frame.payload.is_empty() {
             Inbound::Credits
         } else if endpoint == Endpoint::CONTROL {
-            let control = match htc::Control::parse(frame.payload) {
-                Ok(control) => control,
-                Err(error) => {
-                    if matches!(self.lane, Lane::Awaiting(_)) {
-                        self.lane = Lane::Faulted;
-                    }
-                    return Err(error.into());
-                }
-            };
-            match control {
-                htc::Control::Ready(_) => {
-                    self.lane = Lane::Faulted;
-                    return Err(Error::InvalidReady);
-                }
-                htc::Control::Connect(response) => {
-                    return self.connect_response(response, frame.trailer);
-                }
-                _ => {}
-            }
-            Inbound::Control(control)
+            return self.receive_control(frame.payload, frame.trailer);
         } else {
             if binding.service == Service::HTT && frame.payload.first() == Some(&0) {
                 self.accept_htt_version(Some(endpoint), frame.payload, Some(frame.trailer))?;
+                return Ok(Inbound::Service {
+                    endpoint,
+                    service: binding.service,
+                    payload: frame.payload,
+                    poll_tx_pipe: binding.tx_pipe,
+                });
+            }
+            if WMI_SERVICES.contains(&binding.service)
+                && frame.payload.first_chunk::<4>().is_some_and(|header| {
+                    wmi_startup::is_discovery(wmi::Header::from_wire(*header).id)
+                })
+            {
+                self.accept_discovery(endpoint, frame.payload, frame.trailer)?;
                 return Ok(Inbound::Service {
                     endpoint,
                     service: binding.service,
@@ -1590,6 +1634,64 @@ impl Transport {
         };
         self.apply_credits(frame.trailer)?;
         Ok(message)
+    }
+
+    fn receive_control<'a>(
+        &mut self,
+        payload: &'a [u8],
+        trailer: Trailer<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        let control = match htc::Control::parse(payload) {
+            Ok(control) => control,
+            Err(error) => {
+                if matches!(self.lane, Lane::Awaiting(_)) {
+                    self.lane = Lane::Faulted;
+                }
+                return Err(error.into());
+            }
+        };
+        match control {
+            htc::Control::Ready(_) => {
+                self.lane = Lane::Faulted;
+                Err(Error::InvalidReady)
+            }
+            htc::Control::Connect(response) => self.connect_response(response, trailer),
+            _ => {
+                self.apply_credits(trailer)?;
+                Ok(Inbound::Control(control))
+            }
+        }
+    }
+
+    fn accept_discovery(
+        &mut self,
+        endpoint: Endpoint,
+        payload: &[u8],
+        trailer: Trailer<'_>,
+    ) -> Result<(), Error> {
+        let result = self.apply_credits(trailer).and_then(|()| {
+            let discovery = self.discovery.as_mut().ok_or(Error::MissingService)?;
+            let message = wmi::Message::parse(payload)
+                .map_err(wmi_startup::Error::from)
+                .map_err(wmi_init::Error::from)
+                .map_err(Error::WmiDiscovery)?;
+            discovery
+                .receive(self.boot, endpoint, message)
+                .map_err(Error::WmiDiscovery)?;
+            if let Some(plan) = self.discovered_plan
+                && discovery
+                    .plan(plan.chip(), plan.profile(), plan.resources().decap())
+                    .map_err(Error::WmiDiscovery)?
+                    != plan
+            {
+                return Err(Error::WrongRadioPlan);
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            self.lane = Lane::Faulted;
+        }
+        result
     }
 
     fn htt_peer_event(bytes: &[u8]) -> Result<Option<peer::WireEvent>, Error> {

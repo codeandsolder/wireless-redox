@@ -18,7 +18,7 @@ use wireless_ath12k::{
 
 use super::{
     datapath, firmware_memory, hif_start, htc, napi, peer_group, platform_resources, remoteproc,
-    spt, wlfw, wlfw_group,
+    wlfw, wlfw_group,
 };
 
 /// Bus-specific resources and callbacks not owned by CE/NAPI.
@@ -252,7 +252,6 @@ pub(crate) struct GroupResources {
     pub memory: firmware_memory::Group,
     pub wlfw: wlfw_group::Group,
     pub pools: Option<Arc<datapath::Pools>>,
-    pub spt: Option<spt::ArmedGroup>,
 }
 
 impl GroupResources {
@@ -264,10 +263,7 @@ impl GroupResources {
                 .pools
                 .as_ref()
                 .is_none_or(|pools| pools.inventory() == inventory)
-            && self
-                .spt
-                .as_ref()
-                .is_none_or(|spt| spt.inventory() == Some(inventory))
+            && self.wlfw.uses_peers(&self.peers)
     }
 }
 
@@ -362,12 +358,9 @@ impl<U: GroupUpper> SharedOps for Shared<U> {
         if let Some(pools) = &self.resources.pools {
             pools.release(proof)?;
         }
-        if let Some(spt) = &mut self.resources.spt {
-            spt.release(proof)?;
-        }
+        self.resources.wlfw.release_datapath(proof)?;
         self.resources.memory.release(proof)?;
         drop(self.resources.pools.take());
-        drop(self.resources.spt.take());
         self.released = true;
         Ok(())
     }

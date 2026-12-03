@@ -124,11 +124,11 @@ pub(super) fn release_slots(allocations: &mut [Option<Armed>], proof: &GroupDrai
 
 /// Allocate a fixed inventory with automatic rollback before any DMA
 /// storage is armed. No allocation can fail after converting the set.
-struct PreparedSet<const N: usize>([Option<Prepared>; N]);
+struct PreparedSet<const N: usize>(KBox<[Option<Prepared>; N]>);
 
 impl<const N: usize> PreparedSet<N> {
     fn allocate(device: &Device<Bound>, boot: BootIdentity, bytes: [u32; N]) -> Result<Self> {
-        let mut slots = [const { None }; N];
+        let mut slots = KBox::new([const { None }; N], GFP_KERNEL)?;
         for (slot, bytes) in slots.iter_mut().zip(bytes) {
             *slot = Some(Prepared::allocate(device, boot, bytes)?);
         }
@@ -139,8 +139,10 @@ impl<const N: usize> PreparedSet<N> {
         self.0.iter().flatten().map(Prepared::region)
     }
 
-    fn arm(self) -> [Option<Armed>; N] {
-        self.0.map(|slot| slot.map(Prepared::arm))
+    fn arm_into(mut self, output: &mut [Option<Armed>; N]) {
+        for (input, output) in self.0.iter_mut().zip(output) {
+            *output = input.take().map(Prepared::arm);
+        }
     }
 }
 
@@ -159,6 +161,7 @@ pub(crate) struct PreparedDatapath {
 }
 
 impl PreparedDatapath {
+    #[inline(never)]
     pub(crate) fn allocate(
         device: &Device<Bound>,
         init: wmi_init::Plan,
@@ -228,25 +231,22 @@ impl PreparedDatapath {
     /// The platform retains the returned inventory through partial setup
     /// failures. Moving individual slots into workers transfers ownership,
     /// never allocates a replacement coherent descriptor region.
-    pub(crate) fn arm(self) -> DatapathStorage {
-        DatapathStorage {
-            init: self.init,
-            umac: self.umac.arm(),
-            lmac: self.lmac.arm(),
-            write: Some(self.write.arm()),
-            idle: Some(IdleStorage {
-                allocations: self.idle.arm(),
-                slots: self.link_slots,
-                prepared: None,
-            }),
-            lookup: Some(LookupStorage {
-                boot: self.init.boot(),
-                allocations: self.lookup.arm(),
-                entries: Some(self.lookup_entries),
-                owner: None,
-            }),
-            phase: DatapathPhase::Prepared,
-        }
+    #[inline(never)]
+    pub(crate) fn arm(self) -> Result<KBox<DatapathStorage>> {
+        // Allocate every host owner before turning even the first DMA
+        // allocation into an armed slot. No fallible work follows transfer.
+        let mut output = DatapathStorage::allocate(self.init)?;
+        let target: &mut DatapathStorage = &mut output;
+        let idle = target.idle.as_mut().ok_or(EINVAL)?;
+        let lookup = target.lookup.as_mut().ok_or(EINVAL)?;
+        self.umac.arm_into(&mut target.umac);
+        self.lmac.arm_into(&mut target.lmac);
+        target.write = Some(self.write.arm());
+        self.idle.arm_into(&mut idle.allocations);
+        idle.slots = self.link_slots;
+        self.lookup.arm_into(&mut lookup.allocations);
+        lookup.entries = Some(self.lookup_entries);
+        Ok(output)
     }
 }
 
@@ -263,8 +263,8 @@ pub(crate) struct DatapathStorage {
     umac: [Option<Armed>; dp_hw::RING_COUNT],
     lmac: [Option<Armed>; dp_lmac::RING_COUNT],
     write: Option<Armed>,
-    idle: Option<IdleStorage>,
-    lookup: Option<LookupStorage>,
+    idle: Option<KBox<IdleStorage>>,
+    lookup: Option<KBox<LookupStorage>>,
     phase: DatapathPhase,
 }
 
@@ -282,22 +282,85 @@ pub(crate) enum DatapathFailure {
 pub(crate) struct DatapathHardware {
     pub umac: Option<dp_hw::Initialized>,
     pub lmac: Option<dp_lmac::Initialized>,
-    pub idle: IdleBanks,
-    pub lookup: LookupStorage,
+    pub idle: Option<IdleBanks>,
+    pub lookup: Option<KBox<LookupStorage>>,
+}
+
+impl DatapathHardware {
+    pub(super) fn allocate() -> Result<KBox<Self>> {
+        KBox::try_init(
+            try_init!(Self {
+                umac: None,
+                lmac: None,
+                idle: None,
+                lookup: None
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// Retire the original untransferred hardware owners after the group
+    /// fence. Runtime workers retire any slots already moved to them.
+    pub(super) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if let Some(idle) = &mut self.idle {
+            idle.release(proof)?;
+        }
+        if let Some(lookup) = &mut self.lookup {
+            lookup.release(proof)?;
+        }
+        self.idle = None;
+        self.lookup = None;
+        self.umac = None;
+        self.lmac = None;
+        Ok(())
+    }
 }
 
 impl DatapathStorage {
+    #[inline(never)]
+    fn allocate(init: wmi_init::Plan) -> Result<KBox<Self>> {
+        let idle = IdleStorage::allocate()?;
+        let lookup = KBox::new(
+            LookupStorage {
+                boot: init.boot(),
+                allocations: [const { None }; reo_lookup::TABLES],
+                entries: None,
+                owner: None,
+            },
+            GFP_KERNEL,
+        )?;
+        KBox::try_init(
+            try_init!(Self {
+                init,
+                umac: [const { None }; dp_hw::RING_COUNT],
+                lmac: [const { None }; dp_lmac::RING_COUNT],
+                write: None,
+                idle: Some(idle),
+                lookup: Some(lookup),
+                phase: DatapathPhase::Prepared,
+            }),
+            GFP_KERNEL,
+        )
+    }
+
     /// Initialize once, retaining every armed slot on failure. The platform
     /// serializes this whole operation with firmware and device recovery.
+    #[inline(never)]
     pub(crate) fn initialize(
         &mut self,
+        output: &mut DatapathHardware,
         cmem: dp_hw::Cmem,
         device: u8,
         mapping: &Mapping,
         read: &ReadPointers,
         interrupts: &platform_irq::Armed,
-    ) -> core::result::Result<DatapathHardware, DatapathFailure> {
-        if self.phase != DatapathPhase::Prepared {
+    ) -> core::result::Result<(), DatapathFailure> {
+        if self.phase != DatapathPhase::Prepared
+            || output.umac.is_some()
+            || output.lmac.is_some()
+            || output.idle.is_some()
+            || output.lookup.is_some()
+        {
             return Err(DatapathFailure::Resource(EBUSY));
         }
         if usize::from(device) >= wireless_ath12k::platform_lifecycle::MAX_DEVICES
@@ -315,34 +378,37 @@ impl DatapathStorage {
             .as_ref()
             .ok_or(DatapathFailure::Resource(EINVAL))?;
         self.phase = DatapathPhase::Attempted;
-        let umac = initialize_datapath(
-            self.init,
-            cmem,
-            mapping,
-            read,
-            &self.umac,
-            interrupts.routing().dp_messages(),
-        )
-        .map_err(DatapathFailure::Umac)?;
-        let lmac = initialize_lmac(&umac, mapping, read, write, &self.lmac)
-            .map_err(DatapathFailure::Lmac)?;
+        output.umac = Some(
+            initialize_datapath(
+                self.init,
+                cmem,
+                mapping,
+                read,
+                &self.umac,
+                interrupts.routing().dp_messages(),
+            )
+            .map_err(DatapathFailure::Umac)?,
+        );
+        let umac = output
+            .umac
+            .as_ref()
+            .ok_or(DatapathFailure::Resource(EINVAL))?;
+        output.lmac = Some(
+            initialize_lmac(umac, mapping, read, write, &self.lmac)
+                .map_err(DatapathFailure::Lmac)?,
+        );
         self.lookup
             .as_mut()
             .ok_or(DatapathFailure::Resource(EINVAL))?
-            .initialize(&umac, mapping)
+            .initialize(umac, mapping)
             .map_err(DatapathFailure::Lookup)?;
-        let idle = initialize_idle(&umac, device, mapping, read, &mut self.idle)
-            .map_err(DatapathFailure::Idle)?;
+        output.idle = Some(
+            initialize_idle(umac, device, mapping, read, &mut self.idle)
+                .map_err(DatapathFailure::Idle)?,
+        );
+        output.lookup = self.lookup.take();
         self.phase = DatapathPhase::Initialized;
-        Ok(DatapathHardware {
-            umac: Some(umac),
-            lmac: Some(lmac),
-            idle,
-            lookup: self
-                .lookup
-                .take()
-                .ok_or(DatapathFailure::Resource(EINVAL))?,
-        })
+        Ok(())
     }
 
     pub(crate) fn umac_slot(&mut self, role: dp_hw::Role) -> Result<&mut Option<Armed>> {
@@ -797,7 +863,7 @@ pub(crate) fn initialize<'out>(
 pub(crate) enum DatapathInitFailure {
     Resource(Error),
     Setup(dp_hw::Error),
-    Io(Error),
+    Io(dp_hw::InitError<Error>),
 }
 
 /// The shared RDP table has already moved into the HIF's Arc. Use its
@@ -829,7 +895,7 @@ fn initialize_datapath(
     if pointers.umac_claimed.swap(true, Ordering::AcqRel) {
         return Err(DatapathInitFailure::Resource(EBUSY));
     }
-    let pointer_words = plan.parameters().map(|ring| ring.remote);
+    let pointer_words = plan.pointer_words().map_err(DatapathInitFailure::Setup)?;
     let mut io = DatapathInitializer {
         base: Initializer {
             mapping,
@@ -883,6 +949,18 @@ pub(crate) struct IdleStorage {
 }
 
 impl IdleStorage {
+    #[inline(never)]
+    fn allocate() -> Result<KBox<Self>> {
+        KBox::try_init(
+            try_init!(Self {
+                allocations: [const { None }; dp_resources::IDLE_ALLOCATIONS],
+                slots: [const { None }; dp_idle::MAX_BANKS],
+                prepared: None,
+            }),
+            GFP_KERNEL,
+        )
+    }
+
     pub(crate) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if let Some(prepared) = &mut self.prepared {
             prepared.retire(proof.quiesced()).map_err(|_| EINVAL)?;
@@ -898,10 +976,12 @@ pub(crate) fn initialize_idle(
     device: u8,
     mapping: &Mapping,
     pointers: &ReadPointers,
-    input: &mut Option<IdleStorage>,
+    input: &mut Option<KBox<IdleStorage>>,
 ) -> core::result::Result<IdleBanks, IdleInitFailure> {
     let boot = hardware.init().boot();
-    let storage = input.as_mut().ok_or(IdleInitFailure::Resource(EINVAL))?;
+    let storage = input
+        .as_deref_mut()
+        .ok_or(IdleInitFailure::Resource(EINVAL))?;
     if mapping.boot != boot
         || pointers.table.storage.boot != boot
         || pointers.table.storage.region != hardware.read_pointers()
@@ -938,10 +1018,11 @@ pub(crate) fn initialize_idle(
         .ok_or(IdleInitFailure::Resource(EINVAL))?
         .initialize(&mut io)
         .map_err(IdleInitFailure::Io)?;
-    let storage = input.take().ok_or(IdleInitFailure::Resource(EINVAL))?;
+    let allocations = core::mem::take(&mut storage.allocations);
+    *input = None;
     Ok(IdleBanks {
         initialized,
-        allocations: storage.allocations,
+        allocations,
     })
 }
 

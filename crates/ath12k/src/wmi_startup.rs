@@ -655,6 +655,18 @@ impl<'a> UnifiedReady<'a> {
     }
 }
 
+/// Whether an event belongs to the primary WMI capability discovery lane.
+#[must_use = "route capability events to the original discovery owner"]
+pub const fn is_discovery(id: MessageId) -> bool {
+    matches!(
+        id,
+        MessageId::SERVICE_AVAILABLE
+            | MessageId::SERVICE_READY
+            | MessageId::SERVICE_READY_EXT
+            | MessageId::SERVICE_READY_EXT2
+    )
+}
+
 /// Native service discovery barrier. It intentionally does not claim
 /// the radio initialized until a separately published WMI INIT succeeds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

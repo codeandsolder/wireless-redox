@@ -160,8 +160,15 @@ impl Io for Trace {
         self.record(Event::Barrier(boot))
     }
 
-    fn write_ppt(&mut self, boot: BootIdentity, address: u32, word: u32) -> Result<(), usize> {
-        self.record(Event::Ppt(boot, address, word))
+    fn write_ppt(
+        &mut self,
+        boot: BootIdentity,
+        entries: impl Iterator<Item = (u32, u32)>,
+    ) -> Result<(), usize> {
+        for (address, word) in entries {
+            self.record(Event::Ppt(boot, address, word))?;
+        }
+        Ok(())
     }
 }
 

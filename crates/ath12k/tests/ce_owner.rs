@@ -1175,16 +1175,22 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
         &mut slots,
     ))))?;
     let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
-    let plan = wmi_fixture::plan(PIPE.boot, endpoint)?;
+    let plan = wmi_fixture::live_plan(
+        &mut transport,
+        PIPE.boot,
+        endpoint,
+        wireless_ath12k::wmi_init::MemoryProfile::Low256,
+    )?;
     let hardware = wmi_fixture::hardware(plan)?;
     let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
     let lookup = wmi_fixture::lookup(&hardware)?;
-    let cancelled = check(transport.prepare_init(&hardware, &idle, &lookup))?;
+    let cookies = programmed_cookies(&hardware)?;
+    let cancelled = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
     check(transport.cancel(cancelled.into_reservation(), None))?;
     assert_eq!(transport.control_phase(), ControlPhase::Running);
     assert_eq!(transport.available(endpoint), 8);
-    let frame = check(transport.prepare_init(&hardware, &idle, &lookup))?;
+    let frame = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
     let ticket = frame.ticket();
     let len = check(u16::try_from(frame.bytes().len()))?;
     let mut pending = [Some(ce_owner::HtcSend {
@@ -1235,7 +1241,9 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
     assert_eq!(ready.total_peers(), 137);
     assert_eq!(transport.available(endpoint), 8);
     assert_eq!(
-        transport.prepare_init(&hardware, &idle, &lookup).err(),
+        transport
+            .prepare_init(&hardware, &idle, &lookup, &cookies)
+            .err(),
         Some(transport::Error::RadioAlreadyReady)
     );
     assert_eq!(
@@ -1256,30 +1264,45 @@ fn wmi_ready_before_publication_or_after_rejection_never_grants_radio() -> Resul
         let mut stale_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
         let stale_idle = wmi_fixture::idle(&stale, &mut stale_slots)?;
         let stale_lookup = wmi_fixture::lookup(&stale)?;
+        let stale_cookies = programmed_cookies(&stale)?;
         assert_eq!(
             transport
-                .prepare_init(&stale, &stale_idle, &stale_lookup)
+                .prepare_init(&stale, &stale_idle, &stale_lookup, &stale_cookies)
                 .err(),
             Some(Error::WrongBoot)
         );
-        let plan = wmi_fixture::plan(PIPE.boot, endpoint)?;
+        let plan = wmi_fixture::live_plan(
+            &mut transport,
+            PIPE.boot,
+            endpoint,
+            wireless_ath12k::wmi_init::MemoryProfile::Low256,
+        )?;
         let hardware = wmi_fixture::hardware(plan)?;
         let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
         let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
         let lookup = wmi_fixture::lookup(&hardware)?;
+        let cookies = programmed_cookies(&hardware)?;
         assert_eq!(
             transport
-                .prepare_init(&hardware, &stale_idle, &lookup)
+                .prepare_init(&hardware, &stale_idle, &lookup, &cookies)
                 .err(),
             Some(Error::WrongIdleList)
         );
         assert_eq!(
             transport
-                .prepare_init(&hardware, &idle, &stale_lookup)
+                .prepare_init(&hardware, &idle, &stale_lookup, &cookies)
                 .err(),
             Some(Error::WrongReoLookup)
         );
-        let frame = check(transport.prepare_init(&hardware, &idle, &lookup))?;
+        assert_eq!(
+            transport
+                .prepare_init(&hardware, &idle, &lookup, &stale_cookies)
+                .err(),
+            Some(Error::CookieTables(
+                wireless_ath12k::cookie_hw::Error::WrongBoot
+            ))
+        );
+        let frame = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
         let reply = wmi_fixture::ready(endpoint, 7)?;
         if published {
             check(transport.published(frame.into_reservation(), None))?;
@@ -1300,7 +1323,9 @@ fn wmi_ready_before_publication_or_after_rejection_never_grants_radio() -> Resul
         assert_eq!(transport.radio_ready(), None);
         assert_eq!(transport.available(endpoint), if published { 6 } else { 8 });
         assert_eq!(
-            transport.prepare_init(&hardware, &idle, &lookup).err(),
+            transport
+                .prepare_init(&hardware, &idle, &lookup, &cookies)
+                .err(),
             Some(Error::ControlState)
         );
     }
@@ -1310,15 +1335,21 @@ fn wmi_ready_before_publication_or_after_rejection_never_grants_radio() -> Resul
 #[test]
 fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
     let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
-    let plan = wmi_fixture::plan(PIPE.boot, endpoint)?;
+    let plan = wmi_fixture::live_plan(
+        &mut transport,
+        PIPE.boot,
+        endpoint,
+        wireless_ath12k::wmi_init::MemoryProfile::Low256,
+    )?;
     let hardware = wmi_fixture::hardware(plan)?;
     let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
     let lookup = wmi_fixture::lookup(&hardware)?;
-    let frame = check(transport.prepare_init(&hardware, &idle, &lookup))?;
+    let cookies = programmed_cookies(&hardware)?;
+    let frame = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
     let stale = frame.ticket();
     check(transport.cancel(frame.into_reservation(), None))?;
-    let frame = check(transport.prepare_init(&hardware, &idle, &lookup))?;
+    let frame = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
     let ticket = frame.ticket();
     check(transport.published(frame.into_reservation(), None))?;
     assert_eq!(
@@ -1333,12 +1364,18 @@ fn wmi_init_timeout_faults_exact_published_ticket() -> Result<(), String> {
 
 fn radio_initialized() -> Result<(Transport, Endpoint), String> {
     let (mut transport, wmi) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
-    let plan = wmi_fixture::plan(PIPE.boot, wmi)?;
+    let plan = wmi_fixture::live_plan(
+        &mut transport,
+        PIPE.boot,
+        wmi,
+        wireless_ath12k::wmi_init::MemoryProfile::Low256,
+    )?;
     let hardware = wmi_fixture::hardware(plan)?;
     let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
     let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
     let lookup = wmi_fixture::lookup(&hardware)?;
-    let init = check(transport.prepare_init(&hardware, &idle, &lookup))?;
+    let cookies = programmed_cookies(&hardware)?;
+    let init = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
     check(transport.published(init.into_reservation(), None))?;
     check(transport.receive(PIPE.boot, 2, &wmi_fixture::ready(wmi, 0)?, None))?;
     let endpoint = transport
@@ -1572,7 +1609,8 @@ fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), Stri
                 DpWrite::Register(0x00a3_4094, 0x8000_015e),
             ]
         );
-        for (index, ring) in hardware.rings()[..4].iter().enumerate() {
+        for (index, ring) in hardware.rings().take(4).enumerate() {
+            let ring = check(ring)?;
             let i = check(u32::try_from(index))?;
             let base = 0x00a3_8500 + i * 0x78;
             assert_eq!(u32::from(ring.ring_id), i + 1);
@@ -1611,7 +1649,7 @@ fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), Stri
                 check(dp_hw::Plan::new(init, cmem, &memory))?
                     .initialize(&mut failed)
                     .err(),
-                Some("bus")
+                Some(dp_hw::InitError::Io("bus"))
             );
             assert_eq!(failed.trace, &io.trace[..fail_at]);
         }
@@ -1808,7 +1846,7 @@ fn lmac_preflight_rejects_overlaps_and_short_storage() -> Result<(), String> {
         Some(Error::Hardware(srng_hw::Error::Overlap))
     );
     invalid = memory;
-    invalid.rings[0] = hardware.rings()[0].ring;
+    invalid.rings[0] = hardware.regions()[0];
     assert_eq!(
         Plan::new(&hardware, invalid).err(),
         Some(Error::Hardware(srng_hw::Error::Overlap))
@@ -1839,9 +1877,31 @@ impl wireless_ath12k::cookie_hw::Io for CookieIo {
     fn publish_dma(&mut self, _: BootIdentity) -> Result<(), Self::Error> {
         Ok(())
     }
-    fn write_ppt(&mut self, _: BootIdentity, _: u32, _: u32) -> Result<(), Self::Error> {
+    fn write_ppt(
+        &mut self,
+        _: BootIdentity,
+        entries: impl Iterator<Item = (u32, u32)>,
+    ) -> Result<(), Self::Error> {
+        for _ in entries {}
         Ok(())
     }
+}
+
+fn programmed_cookies(
+    hardware: &wireless_ath12k::dp_hw::Initialized,
+) -> Result<wireless_ath12k::cookie_hw::Programmed, String> {
+    use wireless_ath12k::cookie_hw::{GroupLayout, Member, Table, Tables};
+    let init = hardware.init();
+    let layout = check(GroupLayout::new(&[Member {
+        boot: init.boot(),
+        profile: init.profile(),
+    }]))?;
+    let pages = cookie_fixture::pages(layout.members().next().ok_or("member")?, 0, 1)?;
+    let table = [Table {
+        cmem: hardware.cmem(),
+        pages: &pages,
+    }];
+    check(check(Tables::new(&layout, &table))?.program(&mut CookieIo))
 }
 
 fn begin_lmac_with_cookie_tables(
@@ -2115,8 +2175,9 @@ fn common_umac_ring_inventory_matches_both_chips_and_all_profiles() -> Result<()
             let hardware =
                 check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
             for ((ring, spec), (id, default, low, bytes, base, head, group)) in
-                hardware.rings().iter().zip(dp_hw::RINGS).zip(EXPECTED_UMAC)
+                hardware.rings().zip(dp_hw::RINGS).zip(EXPECTED_UMAC)
             {
+                let ring = check(ring)?;
                 let entries = if profile == MemoryProfile::Default {
                     default
                 } else {
@@ -2285,7 +2346,7 @@ fn umac_worker_claims_cover_every_ring_without_rebinding() -> Result<(), String>
             )))
         );
         let expected = check(workers.candidate(PIPE.boot, spec.role, region))?;
-        assert_eq!(expected, workers.initialized().rings()[index]);
+        assert_eq!(expected, check(workers.initialized().parameters(index))?);
         assert_eq!(
             check(workers.claim(PIPE.boot, spec.role, region))?,
             expected
@@ -2442,7 +2503,7 @@ fn idle_list_validates_storage_and_fails_closed_at_every_io_boundary() -> Result
         Some(Error::Hardware(srng_hw::Error::Overlap))
     );
     assert_eq!(
-        dp_idle::Plan::new(&hardware, 0, ring, &[hardware.rings()[0].ring]).err(),
+        dp_idle::Plan::new(&hardware, 0, ring, &[hardware.regions()[0]]).err(),
         Some(Error::Hardware(srng_hw::Error::Overlap))
     );
     assert_eq!(
@@ -2600,7 +2661,8 @@ fn profile_allocation_inventory_matches_every_hardware_plan() -> Result<(), Stri
             let mut io = DpIo::default();
             let hardware =
                 check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
-            for (ring, region) in hardware.rings().iter().zip(umac) {
+            for (ring, region) in hardware.rings().zip(umac) {
+                let ring = check(ring)?;
                 assert_eq!(ring.ring, region);
                 assert_eq!(ring.geometry.words() * 4, region.bytes());
             }
@@ -3883,17 +3945,13 @@ fn ready_peer_member(
     peers: u32,
 ) -> Result<wireless_ath12k::peer::Member, String> {
     let (mut transport, endpoint) = htc_transport(boot, HTC_PIPE.pipe)?;
-    let plan = wmi_fixture::profile_plan(
-        boot,
-        endpoint,
-        wireless_ath12k::ce_hw::Chip::Qcn6432,
-        profile,
-    )?;
+    let plan = wmi_fixture::live_plan(&mut transport, boot, endpoint, profile)?;
     let hardware = wmi_fixture::hardware(plan)?;
     let mut slots = [wireless_ath12k::rx_link::State::Vacant; 2];
     let idle = wmi_fixture::idle(&hardware, &mut slots)?;
     let lookup = wmi_fixture::lookup(&hardware)?;
-    let init = check(transport.prepare_init(&hardware, &idle, &lookup))?;
+    let cookies = programmed_cookies(&hardware)?;
+    let init = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
     check(transport.published(init.into_reservation(), None))?;
     check(transport.receive(
         boot,
@@ -4286,4 +4344,194 @@ mod group_registry {
         assert!(new_link.generation() > link.generation());
         Ok(())
     }
+}
+
+#[test]
+fn live_wmi_discovery_seals_exact_plan_and_rejects_replacement() -> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        wmi_init::{Decap, MemoryProfile},
+    };
+    let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let profile = MemoryProfile::Low256;
+    assert_eq!(
+        check(transport.wmi_plan(Chip::Qcn6432, profile, Decap::NativeWifi))?,
+        None
+    );
+    let detached = wmi_fixture::hardware(wmi_fixture::plan(PIPE.boot, endpoint)?)?;
+    let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
+    let idle = wmi_fixture::idle(&detached, &mut link_slots)?;
+    let lookup = wmi_fixture::lookup(&detached)?;
+    let cookies = programmed_cookies(&detached)?;
+    // A perfectly initialized hardware plan from a different discovery
+    // owner does not authorize INIT on the live transport.
+    assert_eq!(
+        transport
+            .prepare_init(&detached, &idle, &lookup, &cookies)
+            .err(),
+        Some(transport::Error::WrongRadioPlan)
+    );
+    let [base, ext] = wmi_fixture::discovery_events()?;
+    check(transport.receive(
+        PIPE.boot,
+        2,
+        &wmi_fixture::htc_event(endpoint, &base)?,
+        None,
+    ))?;
+    assert_eq!(
+        check(transport.wmi_plan(Chip::Qcn6432, profile, Decap::NativeWifi))?,
+        None
+    );
+    check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(endpoint, &ext)?, None))?;
+    assert_eq!(
+        check(transport.wmi_plan(Chip::Qcn6432, profile, Decap::NativeWifi))?,
+        Some(*detached.init())
+    );
+    assert_eq!(
+        transport.wmi_plan(Chip::Ipq5332, profile, Decap::NativeWifi),
+        Err(transport::Error::WrongRadioPlan)
+    );
+    assert_eq!(
+        transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Default, Decap::NativeWifi),
+        Err(transport::Error::WrongRadioPlan)
+    );
+    assert_eq!(
+        transport.wmi_plan(Chip::Qcn6432, profile, Decap::Raw),
+        Err(transport::Error::WrongRadioPlan)
+    );
+    let frame = check(transport.prepare_init(&detached, &idle, &lookup, &cookies))?;
+    check(transport.cancel(frame.into_reservation(), None))?;
+    // Duplicate discovery data must not replace the initialized hardware plan.
+    assert!(matches!(
+        transport.receive(
+            PIPE.boot,
+            2,
+            &wmi_fixture::htc_event(endpoint, &base)?,
+            None
+        ),
+        Err(transport::Error::WmiDiscovery(_))
+    ));
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Faulted);
+    Ok(())
+}
+
+#[test]
+fn primary_wmi_discovery_survives_other_connections_but_rejects_secondary_events()
+-> Result<(), String> {
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        wmi_init::{self, Decap, MemoryProfile},
+        wmi_startup,
+    };
+    let mut transport = check(Transport::new(
+        PIPE.boot,
+        Ready {
+            credits: 32,
+            credit_size: 256,
+            max_endpoints: 9,
+            extended: None,
+        },
+        2,
+        htc_fixture::configuration(HTC_PIPE.pipe),
+    ))?;
+    check(htc_fixture::install(
+        &mut transport,
+        PIPE.boot,
+        Service::HTT,
+        1,
+        2048,
+    ))?;
+    let primary = check(htc_fixture::install(
+        &mut transport,
+        PIPE.boot,
+        Service::WMI,
+        2,
+        2048,
+    ))?;
+    let secondary = check(transport.prepare_connect(Service::WMI_MAC1))?;
+    let ticket = secondary.ticket();
+    check(transport.published(secondary.into_reservation(), None))?;
+    let [base, ext] = wmi_fixture::discovery_events()?;
+    let base = wmi_fixture::htc_event(primary, &base)?;
+    assert_eq!(
+        transport.receive(PIPE.boot, 1, &base, None),
+        Err(transport::Error::WrongPipe)
+    );
+    check(transport.receive(PIPE.boot, 2, &base, None))?;
+    assert_eq!(transport.awaiting_control(), Some(ticket));
+    assert_eq!(
+        check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?,
+        None
+    );
+    check(transport.receive(PIPE.boot, 2, &wmi_fixture::htc_event(primary, &ext)?, None))?;
+    assert_eq!(transport.awaiting_control(), Some(ticket));
+    check(transport.receive(
+        PIPE.boot,
+        1,
+        &htc_fixture::response(Service::WMI_MAC1, 3, 2048),
+        None,
+    ))?;
+    check(htc_fixture::finish(&mut transport, PIPE.boot))?;
+    let plan = check(transport.wmi_plan(Chip::Qcn6432, MemoryProfile::Low256, Decap::NativeWifi))?
+        .ok_or("early discovery")?;
+    assert_eq!(plan, wmi_fixture::plan(PIPE.boot, primary)?);
+    let secondary = Endpoint::new(3).ok_or("secondary endpoint")?;
+    assert_eq!(
+        transport.receive(
+            PIPE.boot,
+            2,
+            &wmi_fixture::htc_event(secondary, &ext)?,
+            None
+        ),
+        Err(transport::Error::WmiDiscovery(wmi_init::Error::Discovery(
+            wmi_startup::Error::WrongEndpoint
+        )))
+    );
+    assert_eq!(transport.control_phase(), transport::ControlPhase::Faulted);
+    Ok(())
+}
+
+#[test]
+fn wmi_and_htt_response_intervals_start_at_their_actual_publication() -> Result<(), String> {
+    use wireless_ath12k::{
+        htc_startup::{Clock, Due, Response},
+        htt::MetadataVersion,
+    };
+    let (mut transport, endpoint) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let plan = wmi_fixture::live_plan(
+        &mut transport,
+        PIPE.boot,
+        endpoint,
+        wireless_ath12k::wmi_init::MemoryProfile::Low256,
+    )?;
+    let hardware = wmi_fixture::hardware(plan)?;
+    let mut link_slots = [wireless_ath12k::rx_link::State::Vacant; 2];
+    let idle = wmi_fixture::idle(&hardware, &mut link_slots)?;
+    let lookup = wmi_fixture::lookup(&hardware)?;
+    let cookies = programmed_cookies(&hardware)?;
+    let mut clock = Clock::new();
+    check(clock.start(0))?;
+    check(clock.ready())?;
+    let init = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
+    let ticket = init.ticket();
+    check(clock.prepared(ticket, 100))?;
+    check(clock.retry(ticket, 100))?;
+    check(transport.published(init.into_reservation(), None))?;
+    check(clock.published(ticket, 900, Some(Response::WmiInit)))?;
+    assert_eq!(clock.deadline(), Some(5900));
+    assert_eq!(clock.due(5899), Due::Wait);
+    assert_eq!(clock.due(5900), Due::ResponseTimeout(ticket));
+    check(transport.receive(PIPE.boot, 2, &wmi_fixture::ready(endpoint, 0)?, None))?;
+    check(clock.completed(ticket))?;
+    let version = check(transport.prepare_htt_version(MetadataVersion::V2))?;
+    let ticket = version.ticket();
+    check(clock.prepared(ticket, 5900))?;
+    check(transport.published(version.into_reservation(), None))?;
+    check(clock.published(ticket, 6000, Some(Response::HttVersion)))?;
+    assert_eq!(clock.deadline(), Some(9000));
+    assert_eq!(clock.due(8999), Due::Wait);
+    assert_eq!(clock.due(9000), Due::ResponseTimeout(ticket));
+    check(transport.timeout(ticket))?;
+    assert_eq!(transport.htt_version(), None);
+    Ok(())
 }

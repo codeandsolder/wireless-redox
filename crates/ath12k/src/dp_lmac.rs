@@ -222,7 +222,7 @@ impl Plan {
         let regions = [memory.rings[0], memory.rings[1], memory.rings[2], rdp, wrp];
         for (index, region) in regions.iter().enumerate() {
             if regions[..index].iter().any(|other| region.overlaps(*other))
-                || hardware.rings().iter().any(|reo| region.overlaps(reo.ring))
+                || hardware.regions().iter().any(|reo| region.overlaps(*reo))
             {
                 return Err(srng_hw::Error::Overlap.into());
             }

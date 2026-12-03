@@ -3,13 +3,14 @@
 //! Callback wakeup never acquires the per-device process mutex. Publication
 //! and invalidation are serialized by the same group lock.
 
+use super::{datapath_group, peer_group};
 use kernel::{
     prelude::*,
     sync::{Arc, Mutex},
 };
 use wireless_ath12k::{
     firmware_boot::{self, Boot, HostSettings},
-    platform_lifecycle::{Inventory, MAX_DEVICES},
+    platform_lifecycle::{GroupDrained, Inventory, MAX_DEVICES},
     qmi_group::{self, Member, Status},
     qmi_session::{Identity, Ticket},
     transport::BootIdentity,
@@ -22,6 +23,7 @@ pub(super) trait Kick: Send + Sync {
 
 struct State {
     native: qmi_group::Group,
+    datapath: datapath_group::Group,
     workers: [Option<Arc<dyn Kick>>; MAX_DEVICES],
     reporter: Option<BootIdentity>,
 }
@@ -51,14 +53,16 @@ impl Group {
         inventory: &Inventory,
         members: &[Member],
         test_mode: bool,
+        peers: &peer_group::Group,
     ) -> Result<Self> {
         let native =
             qmi_group::Group::new(id, inventory, members, test_mode).map_err(|_| EINVAL)?;
+        let datapath = datapath_group::Group::new(inventory, peers)?;
         Ok(Self(Arc::pin_init(
             pin_init!(Shared {
                 inventory: *inventory,
                 state <- kernel::new_mutex!(State {
-                    native, workers: core::array::from_fn(|_| None), reporter: None,
+                    native, datapath, workers: core::array::from_fn(|_| None), reporter: None,
                 }, "ath12k-wlfw-group"),
             }),
             GFP_KERNEL,
@@ -71,6 +75,19 @@ impl Group {
 
     pub(super) fn same_group(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(super) fn uses_peers(&self, peers: &peer_group::Group) -> bool {
+        self.0.state.lock().datapath.uses_peers(peers)
+    }
+
+    pub(super) fn release_datapath(&self, proof: &GroupDrained<'_>) -> Result {
+        let mut state = self.0.state.lock();
+        if state.native.status() != Status::Invalidated || state.workers.iter().any(Option::is_some)
+        {
+            return Err(EBUSY);
+        }
+        state.datapath.release(proof)
     }
 
     pub(super) fn attach(&self, boot: BootIdentity, worker: Arc<dyn Kick>) -> Result {
@@ -136,15 +153,29 @@ impl Group {
         boot: BootIdentity,
         send: impl FnOnce() -> core::result::Result<R, E>,
     ) -> Result<core::result::Result<R, E>> {
+        self.startup(boot, |_, _| send())
+    }
+
+    /// Retain the same group publication gate across actual datapath
+    /// allocation, cookie publication and control-lane advancement.
+    pub(super) fn startup<R, E>(
+        &self,
+        boot: BootIdentity,
+        operation: impl FnOnce(&mut datapath_group::Group, bool) -> core::result::Result<R, E>,
+    ) -> Result<core::result::Result<R, E>> {
         let mut state = self.0.state.lock();
         if state.native.status() == Status::Invalidated || !self.inventory().contains(boot) {
             return Err(ENODEV);
         }
-        let result = send();
-        // Latch the failure under the same lock as publication. Another
-        // physical member cannot publish between failed send and fencing.
+        let milestones = state.datapath.milestones();
+        let test_mode = state.native.test_mode();
+        let result = operation(&mut state.datapath, test_mode);
+        // Fault and new publication remain mutually exclusive.
         if result.is_err() && state.native.invalidate(boot) == Ok(true) {
             state.reporter = Some(boot);
+            state.wake_all();
+        } else if state.datapath.milestones() != milestones {
+            // The final member wakes earlier members at both barriers.
             state.wake_all();
         }
         Ok(result)
