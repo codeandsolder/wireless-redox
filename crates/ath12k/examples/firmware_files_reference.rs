@@ -76,6 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if input.read(&mut [0])? != 0 {
         return Err("unexpected trailing C fixtures".into());
     }
+    drop(input);
     output.flush()?;
     Ok(())
 }
