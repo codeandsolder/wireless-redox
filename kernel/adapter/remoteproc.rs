@@ -5,6 +5,7 @@ use core::{mem::ManuallyDrop, ptr::NonNull};
 use kernel::prelude::*;
 use wireless_ath12k::{
     ce_hw::Chip,
+    firmware_files::Profile,
     qrtr::Instance,
     remoteproc_power::{self, Io, Phase, Power, Snapshot, State},
     transport::BootIdentity,
@@ -104,6 +105,7 @@ pub(crate) struct UserPd {
     power: Power,
     boot: BootIdentity,
     instance: Instance,
+    profile: Profile,
 }
 
 impl UserPd {
@@ -137,6 +139,7 @@ impl UserPd {
             power: Power::new(),
             boot,
             instance,
+            profile: Profile::new(chip, pd).map_err(|_| EINVAL)?,
         })
     }
 
@@ -146,6 +149,10 @@ impl UserPd {
 
     pub(super) fn device(&self) -> &DeviceRef {
         &self.handle._device
+    }
+
+    pub(super) const fn profile(&self) -> Profile {
+        self.profile
     }
 
     pub(crate) const fn instance(&self) -> Instance {

@@ -40,7 +40,8 @@ fn logging_and_mode_commands_match_wire_schema() -> Result<(), Error> {
 #[test]
 fn profile_has_exact_target_service_and_host_geometry() -> Result<(), Error> {
     let mut out = [0xaa; MAX_CONFIG_DATAGRAM];
-    let length = ce_profile::WLAN.encode(2, &mut out)?;
+    let length =
+        ce_profile::configuration(wireless_ath12k::ce_hw::Chip::Qcn6432).encode(2, &mut out)?;
     let datagram = Datagram::parse(&out[..length])?;
     assert_eq!(datagram.header.message, MessageId::WLAN_CONFIG);
     let bytes = datagram.payload;
@@ -59,6 +60,11 @@ fn profile_has_exact_target_service_and_host_geometry() -> Result<(), Error> {
     assert_eq!(&bytes[bytes.len() - 12..], &[0; 12]);
     assert_eq!(length, 489);
     assert_eq!(out[length], 0xaa);
+    let length =
+        ce_profile::configuration(wireless_ath12k::ce_hw::Chip::Ipq5332).encode(2, &mut out)?;
+    let datagram = Datagram::parse(&out[..length])?;
+    assert_eq!(&datagram.payload[250..254], &[0x12, 217, 0, 18]);
+    assert_eq!(length, 477);
     assert_eq!(ce_profile::HOST[4].source_entries, 2048);
     assert_eq!(ce_profile::HOST[1].destination_entries, 512);
     Ok(())
@@ -118,7 +124,7 @@ fn configuration_validates_bounds_before_mutation() -> Result<(), Error> {
 
 #[test]
 fn service_routes_preserve_directions_and_reject_ambiguous_mappings() -> Result<(), RouteError> {
-    let cfg = ce_profile::WLAN;
+    let cfg = ce_profile::configuration(wireless_ath12k::ce_hw::Chip::Qcn6432);
     assert_eq!(cfg.route(Service::CONTROL)?.paired()?, (0, 1));
     assert_eq!(cfg.route(Service::WMI)?.paired()?, (3, 2));
     assert_eq!(cfg.route(Service::HTT)?.paired()?, (4, 1));

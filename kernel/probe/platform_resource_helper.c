@@ -188,3 +188,51 @@ void wireless_redox_reserved_zero(void __iomem *address, size_t bytes)
 	/* Complete the last posted write before allowing the QMI grant. */
 	readb(address + bytes - 1);
 }
+
+/* Only copy immutable DT/device strings. Path and selection logic is Rust. */
+struct wireless_redox_file_names {
+	u8 subdirectory[100];
+	u8 variant[32];
+	u8 device[64];
+};
+
+int wireless_redox_file_names(struct device *device,
+			     struct wireless_redox_file_names *names);
+
+static int wireless_redox_optional_string(struct device_node *node,
+					  const char *property,
+					  char *output, size_t size)
+{
+	const char *value;
+	int ret;
+
+	if (!of_property_present(node, property))
+		return 0;
+	ret = of_property_read_string(node, property, &value);
+	if (ret)
+		return ret;
+	return strscpy(output, value, size) < 0 ? -E2BIG : 0;
+}
+
+int wireless_redox_file_names(struct device *device,
+			     struct wireless_redox_file_names *names)
+{
+	struct device_node *node = device->of_node;
+	int ret;
+
+	if (!node || !dev_is_platform(device))
+		return -EINVAL;
+	*names = (struct wireless_redox_file_names) {};
+	ret = wireless_redox_optional_string(node, "firmware-name",
+					     (char *)names->subdirectory,
+					     sizeof(names->subdirectory));
+	if (ret)
+		return ret;
+	ret = wireless_redox_optional_string(node, "qcom,calibration-variant",
+					     (char *)names->variant,
+					     sizeof(names->variant));
+	if (ret)
+		return ret;
+	return strscpy((char *)names->device, dev_name(device),
+		       sizeof(names->device)) < 0 ? -E2BIG : 0;
+}

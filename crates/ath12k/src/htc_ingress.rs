@@ -421,7 +421,7 @@ impl Ingress {
 }
 
 fn control_pipe(pipe: u8) -> bool {
-    ce_profile::WLAN
+    ce_profile::configuration(crate::ce_hw::Chip::Ipq5332)
         .route(Service::CONTROL)
         .and_then(Route::paired)
         .is_ok_and(|(_, rx)| rx == pipe)

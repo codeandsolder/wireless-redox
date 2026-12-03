@@ -191,6 +191,10 @@ static void wlan(unsigned sample, bool actual)
                              sizeof(ath12k_wifi7_target_ce_config_wlan_ipq5332[0]);
         config.svc_cfg_len = sizeof(ath12k_wifi7_target_service_to_ce_map_wlan_ipq5332) /
                              sizeof(ath12k_wifi7_target_service_to_ce_map_wlan_ipq5332[0]);
+        /* IPQ5332 declares 18 mappings, QCN6432 the full 19-entry
+         * table including the terminal zero record (wifi7/hw.c). */
+        if (sample == 512)
+            --config.svc_cfg_len;
         for (u32 i = 0; i < config.tgt_cfg_len; ++i) {
             const struct ce_pipe_config *p = &ath12k_wifi7_target_ce_config_wlan_ipq5332[i];
             config.tgt_cfg[i] = (struct qmi_wlanfw_ce_tgt_pipe_cfg_s_v01){
@@ -271,5 +275,6 @@ int main(int argc, char **argv)
     for (unsigned sample = 0; sample < 512; ++sample)
         wlan(sample, false);
     wlan(512, true);
+    wlan(513, true);
     return fclose(requests) || fflush(stdout) ? EXIT_FAILURE : EXIT_SUCCESS;
 }

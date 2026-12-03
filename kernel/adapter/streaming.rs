@@ -75,6 +75,10 @@ impl DeviceRef {
         Self(unsafe { Device::get_device(raw) })
     }
 
+    pub(super) fn device(&self) -> &Device {
+        &self.0
+    }
+
     pub(super) fn raw(&self) -> *mut device {
         core::ptr::from_ref(&*self.0).cast::<device>().cast_mut()
     }

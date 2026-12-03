@@ -326,12 +326,12 @@ struct Pending {
 
 #[derive(Clone, Copy, Debug)]
 struct TargetSelection {
-    board_id: i32,
+    board: crate::firmware_files::BoardIdentity,
     eeprom: bool,
     cmem: Option<qmi_target::DeviceMemory>,
 }
 
-/// The sole QMI command owner for one boot. File bytes are borrowed until
+/// The sole QMI command owner for one boot. File bytes are retained until
 /// the acknowledged transfer ends. No in-place boot reset or ID reuse.
 #[derive(Debug)]
 pub struct Boot<B> {
@@ -387,6 +387,21 @@ impl<B: AsRef<[u8]>> Boot<B> {
     #[must_use = "continue the original immutable file transfer"]
     pub const fn file_active(&self) -> bool {
         self.transfer.is_some()
+    }
+
+    /// Board lookup identity from the accepted target response.
+    #[must_use = "select files using the current correlated target"]
+    pub const fn board_identity(&self) -> Option<crate::firmware_files::BoardIdentity> {
+        match self.target {
+            Some(target) => Some(target.board),
+            None => None,
+        }
+    }
+
+    /// Whether the current target requests EEPROM calibration.
+    #[must_use = "do not substitute host calibration for an EEPROM request"]
+    pub const fn reads_eeprom(&self) -> bool {
+        matches!(self.target, Some(target) if target.eeprom)
     }
 
     /// Current serialized bootstrap or runtime phase.
@@ -697,7 +712,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
                     kind: BoardKind::Binary | BoardKind::Elf,
                     ..
                 },
-            ) => *board_id == selection.board_id,
+            ) => *board_id == i32::from_ne_bytes(selection.board.board.to_ne_bytes()),
             (
                 Phase::Calibration,
                 File::Board {
@@ -705,9 +720,13 @@ impl<B: AsRef<[u8]>> Boot<B> {
                     kind: BoardKind::Calibration,
                     ..
                 },
-            ) => !selection.eeprom && *board_id == selection.board_id,
+            ) => {
+                !selection.eeprom
+                    && *board_id == i32::from_ne_bytes(selection.board.board.to_ne_bytes())
+            }
             (Phase::Calibration, File::Eeprom { board_id }) => {
-                selection.eeprom && *board_id == selection.board_id
+                selection.eeprom
+                    && *board_id == i32::from_ne_bytes(selection.board.board.to_ne_bytes())
             }
             _ => false,
         })
@@ -790,8 +809,9 @@ impl<B: AsRef<[u8]>> Boot<B> {
     /// # Errors
     /// Requires acknowledged logging setup and sufficient output.
     pub fn prepare_configuration(&mut self, out: &mut [u8]) -> Result<(Ticket, usize), Error> {
+        let configuration = ce_profile::configuration(self.policy.chip);
         self.reserve(Phase::Configuration, MessageId::WLAN_CONFIG, false, |id| {
-            ce_profile::WLAN.encode(id, out)
+            configuration.encode(id, out)
         })
     }
 
@@ -857,7 +877,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
         {
             return Err(Error::Session(qmi_session::Error::WrongService));
         }
-        ce_profile::WLAN
+        ce_profile::configuration(self.policy.chip)
             .route(service)
             .and_then(qmi_wlan::Route::paired)
             .map_err(Error::Route)
@@ -884,7 +904,7 @@ impl<B: AsRef<[u8]>> Boot<B> {
             .transport(
                 origin.boot,
                 self.policy.chip.wmi_endpoints(),
-                ce_profile::WLAN,
+                ce_profile::configuration(self.policy.chip),
             )
             .map_err(Error::Transport)?;
         *ready = None;
@@ -1042,7 +1062,10 @@ impl<B: AsRef<[u8]>> Boot<B> {
                     return Err(Error::Rejected(response.result));
                 }
                 self.target = Some(TargetSelection {
-                    board_id: i32::from_le_bytes(response.resolved_board_id().to_le_bytes()),
+                    board: crate::firmware_files::BoardIdentity {
+                        chip: response.chip.map_or(0, |chip| chip.id),
+                        board: response.resolved_board_id(),
+                    },
                     eeprom: response.reads_eeprom(),
                     cmem: response.device_memory.map(|regions| regions[0]),
                 });

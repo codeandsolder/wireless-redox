@@ -139,3 +139,10 @@ mod firmware_blob;
 )]
 #[path = "../adapter/wlfw_group.rs"]
 mod wlfw_group;
+
+#[allow(
+    dead_code,
+    reason = "compile-only firmware file selection qualification"
+)]
+#[path = "../adapter/wlfw_files.rs"]
+mod wlfw_files;
