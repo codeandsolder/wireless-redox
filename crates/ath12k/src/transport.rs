@@ -1804,7 +1804,7 @@ mod tests {
                 extended: None,
             },
             1,
-            crate::ce_profile::WLAN,
+            crate::ce_profile::configuration(crate::ce_hw::Chip::Ipq5332),
         )?;
         let endpoint = Endpoint::new(1).ok_or(Error::UnboundEndpoint)?;
         // Set the numeric test's already-negotiated state directly.

@@ -487,8 +487,9 @@ correlated response faults the session; it does not release firmware
 resources. Indications are independent of request correlation. IDs are
 never reused within the session. `qmi_group` requires all inventoried
 members to register before sealing a topology, prefers valid firmware
-image features over the single-chip QMI MLO flag, and requires unanimous
-firmware support for multi-chip MLO. Service loss invalidates the group.
+image features over the single-chip QMI MLO flag. The downstream Wave 7
+multi-chip policy treats an absent manifest as neutral and an explicit
+unsupported feature bit on any member as a veto. Service loss invalidates the group.
 PHY fallback applies to absent/rejected firmware capability, not a
 transport failure. The platform adapter must bind the session and group
 with memory grants, board-data transfers and actual remoteproc lifecycle.
@@ -508,7 +509,7 @@ a wire response alone is not proof of mapping, IRQ setup or DMA quiescence.
 
 `qmi_target` preserves optional firmware identity and device-memory fields,
 board ID, calibration selection and M3/AUX image extents. `qmi_download`
-uses an immutable borrowed source, 6,144-byte chunks and acknowledged
+retains an immutable owned or borrowed source, 6,144-byte chunks and acknowledged
 progress only. BDF total size denotes remaining bytes; INI total size
 is constant. EEPROM calibration uses one 64-byte logical request without
 a data TLV. INI (0x56) is distinct from WLAN_INI (0x2f).
@@ -519,6 +520,27 @@ cddc97c3999149e28f42fe0a2f5ede28868d7506 (SHA-256
 0bbab79560ba20e45cb87c319a5bb895108cb578a73b1398f76dfc170be387a0).
 WLAN configuration, logging and operating-mode negotiation follow this
 bootstrap; actual Linux/remoteproc integration remains a separate gate.
+
+### Firmware file and manifest selection
+
+`firmware_files` implements the API-2 aligned little-endian IE containers
+from `core.c`, `fw.c`, `hw.h` and `fw.h`. It retains the original byte
+allocation with a selected extent, not a copied file. Names use signed
+decimal QMI IDs, optional DT calibration variant, exact/default board ID
+priority, and the per-chip firmware path. AHB and hybrid both use bus
+name ahb. Standalone board.bin and regdb.bin are actual vendor file
+formats. Calibration first selects cal-ahb-DEVICE.bin, then caldata.bin
+for IPQ5332 or caldata_USERPD_MINUS_ONE.bin for QCN6432. EEPROM requests
+never load a host file. Board, regulatory and calibration files retain
+the hardware-table 256 KiB transfer cap; QCN6432 INI transfers are not
+clipped. A missing optional calibration file is distinct from loader
+I/O failure. Corrupt present containers are rejected (not substituted
+with an unrelated file); conflicting selected aliases and malformed
+tails are rejected rather than relying on the C parser's early return.
+A firmware-2.bin feature IE explicitly reporting no MLO vetoes the
+multi-chip group; absence is neutral for the patched Wave 7 policy.
+The real Linux firmware loader uses this native selector and retains
+the original allocation through the final acknowledged segment.
 
 ### WLAN start, stop and shared copy-engine configuration
 
@@ -532,8 +554,10 @@ send legacy shadow-register records. Count limits are checked without
 silent truncation. An empty optional array differs from absence.
 
 `ce_profile` shares the IPQ5332/QCN6432 12 target and host CE entries and
-19 service mappings from backports-7.2 `ath12k/wifi7/ce.c` (QCN6432
-explicitly reuses the tables in Wave 7 patch 701). `firmware_boot`
+18 real service mappings plus a terminal zero entry from backports-7.2
+`ath12k/wifi7/ce.c`. IPQ5332 advertises 18 entries; QCN6432 explicitly
+advertises 19, including the terminal entry, in the hardware profile
+introduced by Wave 7 patch 701. `firmware_boot`
 retains the exact advertised configuration; its HTC startup resolves
 control pipes from that table, validates service identity and permits
 only one transport initialization per service. Subsequent HTC service
@@ -544,8 +568,8 @@ QRTR removal proves DMA quiescence. The kernel owner must still stop
 and drain interrupts, CE, SRNG and packet mappings.
 
 The QMI reference script extends its corpus with 512 generated WLAN
-INI/config/mode-on/mode-off sequences and a sequence using the exact
-original IPQ5332 target and service tables extracted from the archive.
+INI/config/mode-on/mode-off sequences and two sequences using the exact
+original target and service tables with the IPQ5332 and QCN6432 extents.
 
 ### Native CE transport and hardware initialization
 

@@ -1072,7 +1072,7 @@ fn htc_control_lane_advances_only_with_ce_doorbell() -> Result<(), String> {
             extended: None,
         },
         1,
-        wireless_ath12k::ce_profile::WLAN,
+        wireless_ath12k::ce_profile::configuration(wireless_ath12k::ce_hw::Chip::Qcn6432),
     ))?;
     let command = check(transport.prepare_connect(Service::HTT))?;
     let ticket = command.ticket();

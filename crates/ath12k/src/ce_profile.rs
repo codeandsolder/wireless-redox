@@ -4,7 +4,10 @@
 // Tables: backports-7.2 ath12k/wifi7/ce.c; QCN6432 reuses them in Wave 7 patch 701.
 //! Shared IPQ5332/QCN6432 copy-engine profile.
 
-use crate::qmi_wlan::{Configuration, Direction, ServicePipe, TargetPipe};
+use crate::{
+    ce_hw::Chip,
+    qmi_wlan::{Configuration, Direction, ServicePipe, TargetPipe},
+};
 
 /// CE attribute requesting byte swapping.
 pub const BYTE_SWAP: u32 = 2;
@@ -132,9 +135,17 @@ pub const HOST: [HostPipe; 12] = [
     host(DISABLE_INTERRUPT, 0, 0, 0, Receive::None),
 ];
 
-/// WLAN runtime configuration derived from the target and service tables.
-pub const WLAN: Configuration<'static> = Configuration {
-    target: &TARGET,
-    services: &SERVICES,
-    shadow_v3: None,
-};
+/// WLAN configuration for the physical chip's declared table length.
+/// IPQ5332 advertises the 18 actual mappings; QCN6432 includes the
+/// terminating zero record as its nineteenth firmware entry.
+#[must_use = "publish the actual chip's declared service table extent"]
+pub const fn configuration(chip: Chip) -> Configuration<'static> {
+    Configuration {
+        target: &TARGET,
+        services: match chip {
+            Chip::Ipq5332 => SERVICES.split_at(SERVICES.len() - 1).0,
+            Chip::Qcn6432 => &SERVICES,
+        },
+        shadow_v3: None,
+    }
+}

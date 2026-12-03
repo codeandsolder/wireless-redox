@@ -83,6 +83,15 @@ impl Group {
         Ok(())
     }
 
+    pub(super) fn check_image(&self, boot: BootIdentity, mlo: Option<bool>) -> Result {
+        self.0
+            .state
+            .lock()
+            .native
+            .check_image(boot, mlo)
+            .map_err(|_| EINVAL)
+    }
+
     pub(super) fn connect(&self, origin: Identity) -> core::result::Result<(), qmi_group::Error> {
         self.0.state.lock().native.connect(origin)
     }

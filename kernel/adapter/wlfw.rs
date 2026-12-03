@@ -6,7 +6,7 @@
 //! A separate delayed work item wakes the worker for command deadlines;
 //! it cannot dispatch or publish independently.
 
-use core::{num::NonZeroU64, ops::Range};
+use core::num::NonZeroU64;
 use kernel::{
     prelude::*,
     sync::{Arc, ArcBorrow, Mutex, lock::Lock},
@@ -14,7 +14,7 @@ use kernel::{
     workqueue::{self, DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
-    firmware_boot::{Boot, HostSettings, M3Loader, MemoryMode, Phase, Policy},
+    firmware_boot::{Boot, HostSettings, M3Loader, MemoryMode, Phase},
     qmi::{Datagram, Kind, MessageId},
     qmi_download::MAX_DATAGRAM_BYTES,
     qmi_session::{Identity, Ticket},
@@ -25,47 +25,19 @@ use wireless_ath12k::{
 };
 
 use super::{
-    firmware_blob::Firmware,
     firmware_memory,
     irq_lock::{IrqSave, flush},
     platform_resources,
     qrtr::{self, Socket, Wake},
-    remoteproc, wlfw_group,
+    remoteproc,
+    wlfw_files::{File, Files},
+    wlfw_group,
 };
 
 const PASS_BUDGET: usize = 64;
 
 fn elapsed_ms(epoch: Instant<Monotonic>) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(0)
-}
-
-/// An immutable request_firmware allocation, possibly a selected board-data
-/// slice. The native transfer retains this owner through its last reply.
-pub(crate) struct File {
-    firmware: Firmware,
-    range: Range<usize>,
-}
-
-impl File {
-    pub(crate) fn request(name: &core::ffi::CStr, device: &kernel::device::Device) -> Result<Self> {
-        let firmware = Firmware::request(device, name)?;
-        let range = 0..firmware.data().len();
-        Ok(Self { firmware, range })
-    }
-
-    pub(crate) fn select(mut self, range: Range<usize>) -> Result<Self> {
-        if range.is_empty() || range.start < self.range.start || range.end > self.range.end {
-            return Err(EINVAL);
-        }
-        self.range = range;
-        Ok(self)
-    }
-}
-
-impl AsRef<[u8]> for File {
-    fn as_ref(&self) -> &[u8] {
-        &self.firmware.data()[self.range.clone()]
-    }
 }
 
 /// A platform-dependent boot operation. Ordinary native command preparation
@@ -83,6 +55,7 @@ pub(crate) enum Failure {
     Protocol(wlfw::Error),
     Group(wireless_ath12k::qmi_group::Error),
     Boot(wireless_ath12k::firmware_boot::Error),
+    Files(wireless_ath12k::firmware_files::LoadError<Error>),
     Publish(wlfw::PublishError<Error>),
 }
 
@@ -136,7 +109,7 @@ struct Engine<C: Control> {
     resources: platform_resources::Owner,
     memory: firmware_memory::Group,
     group: wlfw_group::Group,
-    policy: Policy,
+    files: Files,
     epoch: Instant<Monotonic>,
     lane: Option<Lane<File>>,
     backlog: Backlog<Retained>,
@@ -149,7 +122,7 @@ impl<C: Control> Engine<C> {
             return Err(EINVAL.into());
         }
         self.group.connect(identity).map_err(Failure::Group)?;
-        self.lane = Some(Lane::new(identity, self.policy));
+        self.lane = Some(Lane::new(identity, self.files.policy()));
         Ok(())
     }
 
@@ -301,6 +274,10 @@ impl<C: Control> Engine<C> {
             }
             Phase::Ini | Phase::Regdb | Phase::Board | Phase::Calibration if file_active => {
                 boot.prepare_file(&mut self.output)?
+            }
+            Phase::Ini | Phase::Regdb | Phase::Board | Phase::Calibration => {
+                self.files.prepare(boot).map_err(Failure::Files)?;
+                return Ok(true);
             }
             Phase::M3 if boot.policy().m3 == M3Loader::Remoteproc => {
                 boot.prepare_image(Image::RemoteprocM3, &mut self.output)?
@@ -541,17 +518,21 @@ impl<C: Control> Registration<C> {
         resources: platform_resources::Owner,
         memory: firmware_memory::Group,
         group: wlfw_group::Group,
-        policy: Policy,
+        files: Files,
         control: C,
     ) -> Result<Self> {
         let boot = resources.boot();
-        if !memory.inventory().contains(boot)
+        let policy = files.policy();
+        if files.boot() != boot
+            || !resources.with(|armed| Ok(armed.device().raw() == files.device().raw()))?
+            || !memory.inventory().contains(boot)
             || group.inventory() != memory.inventory()
             || policy.chip != resources.chip()
             || policy.memory != MemoryMode::Fixed
         {
             return Err(EINVAL);
         }
+        group.check_image(boot, files.mlo())?;
         let mut output = KVVec::with_capacity(MAX_DATAGRAM_BYTES, GFP_KERNEL)?;
         output.resize(MAX_DATAGRAM_BYTES, 0, GFP_KERNEL)?;
         let mut receive = KVVec::with_capacity(qrtr::RECEIVE_BYTES, GFP_KERNEL)?;
@@ -563,7 +544,7 @@ impl<C: Control> Registration<C> {
                 resources: resources.clone(),
                 memory: memory.clone(),
                 group: group.clone(),
-                policy,
+                files,
                 epoch,
                 lane: None,
                 backlog: Backlog::new(),

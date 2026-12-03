@@ -9,7 +9,7 @@ int wireless_redox_request_firmware(struct device *device, const char *name,
                                const void **handle, const u8 **data, size_t *size)
 {
     const struct firmware *fw;
-    int ret = request_firmware(&fw, name, device);
+    int ret = firmware_request_nowarn(&fw, name, device);
 
     if (ret)
         return ret;

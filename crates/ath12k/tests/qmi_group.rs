@@ -187,7 +187,8 @@ fn profile_fallback_and_image_feature_precedence() -> Result<(), Error> {
 }
 
 #[test]
-fn multi_chip_requires_all_image_features_and_valid_geometry() -> Result<(), Error> {
+fn multi_chip_absent_manifest_is_neutral_but_explicit_veto_and_geometry_matter() -> Result<(), Error>
+{
     for test_mode in [false, true] {
         let mut group = connected_group(
             0,
@@ -204,8 +205,24 @@ fn multi_chip_requires_all_image_features_and_valid_geometry() -> Result<(), Err
         group.observe(origin(A), PHY, REGISTERED)?;
         group.observe(origin(B), PHY, REGISTERED)?;
         group.seal()?;
-        assert_eq!(group.mlo_member(origin(A)), Ok(None));
+        assert_eq!(group.mlo_member(origin(A))?.is_some(), !test_mode);
     }
+    let mut group = connected_group(
+        0,
+        &physical(true)?,
+        &[
+            A,
+            Member {
+                firmware_mlo: Some(false),
+                ..B
+            },
+        ],
+        false,
+    )?;
+    group.observe(origin(A), PHY, REGISTERED)?;
+    group.observe(origin(B), PHY, REGISTERED)?;
+    group.seal()?;
+    assert_eq!(group.mlo_member(origin(A)), Ok(None));
     let mut group = connected_group(0, &physical(true)?, &[A, B], false)?;
     group.observe(
         origin(A),
@@ -378,5 +395,31 @@ fn physical_failure_before_discovery_invalidates_entire_group_once() -> Result<(
         ..A.boot
     };
     assert_eq!(group.invalidate(stale), Err(Error::UnknownService));
+    Ok(())
+}
+
+#[test]
+fn wave7_stock_group_advertises_mlo_without_api2_manifest() -> Result<(), Error> {
+    let a = Member {
+        firmware_mlo: None,
+        ..A
+    };
+    let b = Member {
+        firmware_mlo: None,
+        ..B
+    };
+    let mut group = Group::new(0, &physical(true)?, &[a, b], false)?;
+    assert_eq!(group.check_image(a.boot, None), Ok(()));
+    assert_eq!(
+        group.check_image(b.boot, Some(false)),
+        Err(Error::ConflictingObservation)
+    );
+    group.connect(origin(a))?;
+    group.connect(origin(b))?;
+    group.observe(origin(a), PHY, REGISTERED)?;
+    group.observe(origin(b), PHY, REGISTERED)?;
+    group.seal()?;
+    assert!(group.mlo_member(origin(a))?.is_some());
+    assert!(group.mlo_member(origin(b))?.is_some());
     Ok(())
 }

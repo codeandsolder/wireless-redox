@@ -182,6 +182,23 @@ impl Group {
         }
     }
 
+    /// Validate the image feature evidence against the original physical member.
+    ///
+    /// # Errors
+    /// The boot is outside the inventory or its feature evidence differs.
+    pub fn check_image(&self, boot: BootIdentity, mlo: Option<bool>) -> Result<(), Error> {
+        let index = usize::from(
+            self.physical
+                .device_index(boot)
+                .ok_or(Error::UnknownService)?,
+        );
+        if self.members[index].is_some_and(|member| member.firmware_mlo == mlo) {
+            Ok(())
+        } else {
+            Err(Error::ConflictingObservation)
+        }
+    }
+
     /// Connect a discovered service to its original physical boot.
     /// No replacement endpoint or incarnation may reuse this group's slot.
     ///
@@ -272,8 +289,9 @@ impl Group {
     /// Finish the group capability barrier and freeze its WSI topology.
     ///
     /// Single-chip firmware uses its image feature IE when present, otherwise
-    /// the QMI bit. Multi-chip groups require the MLO image feature on every
-    /// member. Factory test mode never advertises MLO.
+    /// the QMI bit. Multi-chip Wave 7 groups permit absent feature manifests;
+    /// an explicit unsupported bit on any member vetoes MLO.
+    /// Factory test mode never advertises MLO.
     ///
     /// # Errors
     /// Requires every member's successful registration and valid MLO geometry.
@@ -293,7 +311,7 @@ impl Group {
             let supported = if self.count == 1 {
                 member.firmware_mlo.unwrap_or(observation.single_chip_mlo)
             } else {
-                member.firmware_mlo == Some(true)
+                member.firmware_mlo != Some(false)
             };
             mlo &= supported;
             *chip = Chip {

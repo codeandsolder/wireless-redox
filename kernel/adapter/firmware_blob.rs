@@ -66,6 +66,12 @@ impl Firmware {
     }
 }
 
+impl AsRef<[u8]> for Firmware {
+    fn as_ref(&self) -> &[u8] {
+        self.data()
+    }
+}
+
 impl Drop for Firmware {
     fn drop(&mut self) {
         // SAFETY: this is the unique owner of the successful request.

@@ -86,6 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         emit_wlan(sample, false, &mut output)?;
     }
     emit_wlan(512, true, &mut output)?;
+    emit_wlan(513, true, &mut output)?;
     output.flush()?;
     Ok(())
 }
@@ -232,7 +233,11 @@ fn emit_wlan(
         .map(|i| 0x1234_0000 + sample * 256 + i * 4)
         .collect();
     let config = if actual {
-        ce_profile::WLAN
+        ce_profile::configuration(if sample == 512 {
+            wireless_ath12k::ce_hw::Chip::Ipq5332
+        } else {
+            wireless_ath12k::ce_hw::Chip::Qcn6432
+        })
     } else {
         Configuration {
             target: &targets,
