@@ -403,13 +403,23 @@ pub struct Memory {
 }
 
 /// Validate the complete configuration before changing hardware.
+///
+/// Keep only the immutable allocation geometry, not an array of expanded
+/// register plans: expanding one ring at a time bounds kernel stack use.
 #[derive(Debug)]
 pub struct Plan {
     init: wmi_init::Plan,
     cmem: Cmem,
-    read_pointers: DmaRegion,
-    msi: Option<MsiVectors>,
-    rings: [srng_hw::Plan; RING_COUNT],
+    memory: Memory,
+}
+
+/// Failure while expanding or publishing a validated configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InitError<E> {
+    /// Register geometry could not be represented.
+    Geometry(Error),
+    /// Actual register or DMA operation failed.
+    Io(E),
 }
 
 impl Plan {
@@ -432,33 +442,39 @@ impl Plan {
                 return Err(Error::Hardware(srng_hw::Error::Overlap));
             }
         }
-        let build = |index: usize| {
-            RINGS[index].plan(
-                init.profile(),
-                memory.read_pointers,
-                memory.rings[index],
-                RINGS[index]
-                    .msi_group
-                    .and_then(|group| memory.msi.as_ref().map(|vectors| vectors.group(group))),
-            )
-        };
-        let mut rings = [build(0)?; RING_COUNT];
-        for (index, ring) in rings.iter_mut().enumerate().skip(1) {
-            *ring = build(index)?;
-        }
-        Ok(Self {
+        let plan = Self {
             init,
             cmem,
-            read_pointers: memory.read_pointers,
-            msi: memory.msi,
-            rings,
-        })
+            memory: *memory,
+        };
+        for index in 0..RING_COUNT {
+            plan.ring(index)?;
+        }
+        Ok(plan)
     }
 
-    /// Exact validated register parameters for every planned UMAC ring.
-    #[must_use = "claim only the matching coherent RDP slots"]
-    pub fn parameters(&self) -> [Parameters; RING_COUNT] {
-        self.rings.each_ref().map(srng_hw::Plan::parameters)
+    fn ring(&self, index: usize) -> Result<srng_hw::Plan, Error> {
+        let spec = *RINGS
+            .get(index)
+            .ok_or(Error::Claim(ring_claim::Error::Unavailable))?;
+        spec.plan(
+            self.init.profile(),
+            self.memory.read_pointers,
+            self.memory.rings[index],
+            spec.msi_group
+                .and_then(|group| self.memory.msi.as_ref().map(|vectors| vectors.group(group))),
+        )
+    }
+
+    /// Exact remote pointer words of the validated UMAC rings.
+    /// # Errors
+    /// A pointer word is not representable in the retained RDP region.
+    pub fn pointer_words(&self) -> Result<[DmaRegion; RING_COUNT], Error> {
+        let mut words = [self.memory.read_pointers; RING_COUNT];
+        for (word, spec) in words.iter_mut().zip(RINGS) {
+            *word = self.memory.read_pointers.slice(u32::from(spec.id) * 4, 4)?;
+        }
+        Ok(words)
     }
 
     /// Initialize common UMAC rings, REO routing and cookie conversion.
@@ -467,68 +483,75 @@ impl Plan {
     /// publication, so pre-seeding unused command headers is unnecessary.
     /// # Errors
     /// Propagates the first failed MMIO or DMA operation; no witness escapes.
-    pub fn initialize<I: Io>(self, io: &mut I) -> Result<Initialized, I::Error> {
-        self.cmem.configure(io)?;
-        let parameters = self.parameters();
-        for ring in &self.rings[4..] {
-            ring.initialize(io)?;
+    pub fn initialize<I: Io>(self, io: &mut I) -> Result<Initialized, InitError<I::Error>> {
+        self.cmem.configure(io).map_err(InitError::Io)?;
+        for index in 4..RING_COUNT {
+            self.ring(index)
+                .map_err(InitError::Geometry)?
+                .initialize(io)
+                .map_err(InitError::Io)?;
         }
-        configure_reo(io)?;
-        for ring in &self.rings[..4] {
-            ring.initialize(io)?;
+        configure_reo(io).map_err(InitError::Io)?;
+        for index in 0..4 {
+            self.ring(index)
+                .map_err(InitError::Geometry)?
+                .initialize(io)
+                .map_err(InitError::Io)?;
         }
-        Ok(Initialized {
-            init: self.init,
-            cmem: self.cmem,
-            read_pointers: self.read_pointers,
-            msi: self.msi,
-            rings: parameters,
-        })
+        Ok(Initialized { plan: self })
     }
 }
 
 /// Witness for initialized pre-INIT hardware.
 #[derive(Debug)]
 pub struct Initialized {
-    init: wmi_init::Plan,
-    cmem: Cmem,
-    read_pointers: DmaRegion,
-    msi: Option<MsiVectors>,
-    rings: [Parameters; RING_COUNT],
+    plan: Plan,
 }
 
 impl Initialized {
     /// Original WMI initialization plan associated with this hardware.
     #[must_use = "publish INIT only for this exact discovered radio plan"]
     pub const fn init(&self) -> &wmi_init::Plan {
-        &self.init
+        &self.plan.init
     }
 
     /// CMEM aperture programmed for cookie conversion.
     #[must_use = "use the configured CMEM aperture for cookie page setup"]
     pub const fn cmem(&self) -> Cmem {
-        self.cmem
+        self.plan.cmem
     }
 
     /// Device-wide coherent hardware read-pointer table.
     #[must_use = "reuse the same device-wide pointer table for LMAC rings"]
     pub const fn read_pointers(&self) -> DmaRegion {
-        self.read_pointers
+        self.plan.memory.read_pointers
     }
 
     /// Actual interrupt message assigned to a logical DP group, if hybrid.
     #[must_use = "share one DP vector allocation with firmware-managed rings"]
     pub const fn msi(&self, group: u8) -> Option<Msi> {
-        match &self.msi {
+        match &self.plan.memory.msi {
             Some(vectors) => Some(vectors.group(group)),
             None => None,
         }
     }
 
-    /// Initialized ring parameters indexed by the hardware specification.
-    #[must_use = "construct consumers with the actual initialized DMA geometry"]
-    pub const fn rings(&self) -> &[Parameters; RING_COUNT] {
-        &self.rings
+    /// Actual allocation regions, for cross-inventory alias checks.
+    #[must_use = "validate every hardware-visible allocation before publication"]
+    pub const fn regions(&self) -> &[DmaRegion; RING_COUNT] {
+        &self.plan.memory.rings
+    }
+
+    /// Exact initialized parameters for one ring, derived from immutable geometry.
+    /// # Errors
+    /// Invalid index or unrepresentable register geometry.
+    pub fn parameters(&self, index: usize) -> Result<Parameters, Error> {
+        Ok(self.plan.ring(index)?.parameters())
+    }
+
+    /// Enumerate ring parameters without materializing a register-plan array.
+    pub fn rings(&self) -> impl ExactSizeIterator<Item = Result<Parameters, Error>> + '_ {
+        (0..RING_COUNT).map(|index| self.parameters(index))
     }
 }
 
@@ -590,7 +613,7 @@ impl Workers {
         allocation: DmaRegion,
     ) -> Result<Parameters, Error> {
         let index = Self::index(role)?;
-        let parameters = self.initialized.rings[index];
+        let parameters = self.initialized.parameters(index)?;
         self.claims
             .check(boot, index, Self::extent(&parameters)?, allocation)
             .map_err(Error::Claim)?;

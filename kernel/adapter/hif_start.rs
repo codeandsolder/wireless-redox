@@ -15,17 +15,20 @@ use wireless_ath12k::{
     ce_hw::{self, DeviceSetup, Initialized, Kind, Memory, PIPE_COUNT},
     ce_owner::Identity,
     ce_profile::HOST,
+    dp_hw,
     dp_resources::READ_POINTER_BYTES,
     firmware_boot::{Boot, Phase},
-    htc_startup::{self, Clock, Due},
+    htc_startup::{self, Clock, Due, Response},
+    htt::MetadataVersion,
     platform_lifecycle::{GroupDrained, Quiesced},
     transport::{BootIdentity, ControlPhase, ControlTicket},
+    wmi_init::{self, Decap, MemoryProfile},
 };
 
 use super::{
-    ce, htc, peer_group, platform_irq, platform_resources,
+    ce, datapath_group, htc, peer_group, platform_irq, platform_resources,
     service::{self, Hif, Owners, Retired},
-    streaming,
+    spt, streaming,
 };
 
 const RINGS: [Kind; 3] = [Kind::Source, Kind::Destination, Kind::Status];
@@ -65,6 +68,10 @@ pub(crate) enum Failure {
     Prepare(htc::PrepareError),
     Publish(htc::PublishError),
     ReadyTimeout,
+    DiscoveryTimeout,
+    Wmi(wmi_init::Error),
+    Datapath(ce::DatapathFailure),
+    Cmem(dp_hw::Error),
     PublicationTimeout(ControlTicket),
     ResponseTimeout(ControlTicket),
 }
@@ -227,6 +234,7 @@ impl Storage {
         }
     }
 
+    #[inline(never)]
     fn initialize<P: htc::Protocol>(
         &mut self,
         interrupts: &platform_irq::Armed,
@@ -344,13 +352,89 @@ impl Storage {
     }
 }
 
+/// The original armed datapath allocation set is recorded before the
+/// first hardware write, even if initialization fails partway through.
+struct Datapath {
+    storage: Option<KBox<ce::DatapathStorage>>,
+    hardware: Option<KBox<ce::DatapathHardware>>,
+}
+
+impl Datapath {
+    const fn new() -> Self {
+        Self {
+            storage: None,
+            hardware: None,
+        }
+    }
+
+    fn initialize(
+        &mut self,
+        resources: &platform_resources::Owner,
+        plan: wmi_init::Plan,
+        cmem: dp_hw::Cmem,
+        index: u8,
+        read: &ce::ReadPointers,
+        interrupts: &platform_irq::Armed,
+    ) -> core::result::Result<spt::Input, Failure> {
+        if self.storage.is_some() || self.hardware.is_some() {
+            return Err(EBUSY.into());
+        }
+        self.hardware = Some(ce::DatapathHardware::allocate()?);
+        resources
+            .with(|armed| {
+                let prepared = ce::PreparedDatapath::allocate(armed.bound(), plan, read)?;
+                self.storage = Some(prepared.arm()?);
+                Ok(self.storage.as_mut().ok_or(EINVAL)?.initialize(
+                    self.hardware.as_mut().ok_or(EINVAL)?,
+                    cmem,
+                    index,
+                    armed.mapping()?,
+                    read,
+                    interrupts,
+                ))
+            })?
+            .map_err(Failure::Datapath)?;
+        let hardware = self
+            .hardware
+            .as_ref()
+            .and_then(|hardware| hardware.umac.as_ref())
+            .ok_or(EINVAL)?;
+        Ok(spt::Input::new(resources, hardware)?)
+    }
+
+    fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if let Some(hardware) = &mut self.hardware {
+            hardware.release(proof)?;
+        }
+        if let Some(storage) = &mut self.storage {
+            storage.release(proof)?;
+        }
+        self.hardware = None;
+        self.storage = None;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Stage {
+    Connect,
+    Discovery { expires: u64 },
+    Cookies,
+    Htt,
+    Group,
+    WaitGroup,
+    Runtime,
+}
+
 struct State<P: htc::Protocol> {
     storage: Storage,
     interrupts: Option<platform_irq::Armed>,
     controller: htc::Controller<P>,
     hif: Option<Hif<htc::Controller<P>>>,
     active: bool,
-    connected: bool,
+    stage: Stage,
+    datapath: Option<Datapath>,
+    response: Option<Response>,
     clock: Clock,
     pending: Option<htc::Pending>,
     closed: bool,
@@ -403,7 +487,9 @@ impl<P: htc::Protocol> Owner<P> {
             interrupts: None,
             hif: None,
             active: false,
-            connected: false,
+            stage: Stage::Connect,
+            datapath: None,
+            response: None,
             clock: Clock::new(),
             pending: None,
             closed: false,
@@ -428,6 +514,11 @@ impl<P: htc::Protocol> Owner<P> {
 
     pub(super) fn same_owner(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(super) fn uses_group(&self, group: &super::wlfw_group::Group) -> bool {
+        let peers = self.0.state.lock().controller.peers().clone();
+        group.uses_peers(&peers)
     }
 
     pub(super) fn uses_resources(&self, resources: &platform_resources::Owner) -> bool {
@@ -514,12 +605,144 @@ impl<P: htc::Protocol> Owner<P> {
         Ok(())
     }
 
-    /// Drive the reference Ready wait and mandatory service connections
-    /// through the original HIF. The caller serializes the whole pass with
-    /// the group's firmware admission. CE callbacks only enqueue this worker.
+    /// Advance the single command clock for every HTC/WMI/HTT startup
+    /// operation. Pending DMA ownership survives ring-full and errors.
+    #[inline(never)]
+    fn advance_command(
+        state: &mut State<P>,
+        now: &impl Fn() -> u64,
+    ) -> core::result::Result<Option<Progress>, Failure> {
+        let (_, awaiting) = state.controller.startup_state().map_err(Failure::Ingress)?;
+        if let Some(ticket) = state.clock.response() {
+            if awaiting == Some(ticket) {
+                if state.clock.due(now()) != Due::ResponseTimeout(ticket) {
+                    return Ok(Some(Progress::Wait));
+                }
+                if state
+                    .controller
+                    .expire_startup(ticket)
+                    .map_err(Failure::Ingress)?
+                {
+                    return Err(Failure::ResponseTimeout(ticket));
+                }
+            } else if awaiting.is_some() {
+                return Err(EINVAL.into());
+            }
+            state.clock.completed(ticket)?;
+            return Ok(Some(Progress::Advanced));
+        }
+        if awaiting.is_some() {
+            return Err(EINVAL.into());
+        }
+        if state.pending.is_none() {
+            return Ok(None);
+        }
+        let State {
+            controller,
+            hif,
+            pending,
+            clock,
+            response,
+            ..
+        } = state;
+        match clock.due(now()) {
+            Due::Wait => Ok(Some(Progress::Wait)),
+            Due::PublicationTimeout(ticket) => Err(Failure::PublicationTimeout(ticket)),
+            Due::Publish(ticket) => {
+                let frame = pending.as_mut().ok_or(EINVAL)?;
+                if frame.ticket() != Some(htc::Ticket::Startup(ticket)) {
+                    return Err(EINVAL.into());
+                }
+                if !controller
+                    .publish(hif.as_ref().ok_or(EINVAL)?, frame)
+                    .map_err(Failure::Publish)?
+                {
+                    clock.retry(ticket, now())?;
+                    return Ok(Some(Progress::Wait));
+                }
+                let published = now();
+                drop(pending.take());
+                let (_, awaiting) = controller.startup_state().map_err(Failure::Ingress)?;
+                if awaiting.is_some_and(|current| current != ticket)
+                    || awaiting.is_some() && response.is_none()
+                {
+                    return Err(EINVAL.into());
+                }
+                let interval = response.take().filter(|_| awaiting.is_some());
+                clock.published(ticket, published, interval)?;
+                Ok(Some(Progress::Advanced))
+            }
+            _ => Err(EINVAL.into()),
+        }
+    }
+
+    fn stage_command(
+        state: &mut State<P>,
+        pending: htc::Pending,
+        response: Response,
+        now: u64,
+    ) -> core::result::Result<Progress, Failure> {
+        state.pending = Some(pending);
+        let Some(htc::Ticket::Startup(ticket)) =
+            state.pending.as_ref().and_then(htc::Pending::ticket)
+        else {
+            return Err(EINVAL.into());
+        };
+        state.response = Some(response);
+        state.clock.prepared(ticket, now)?;
+        Ok(Progress::Advanced)
+    }
+
+    #[inline(never)]
+    fn discover(
+        &self,
+        state: &mut State<P>,
+        boot: &Boot<impl AsRef<[u8]>>,
+        group: &mut datapath_group::Group,
+        decap: Decap,
+        expires: u64,
+        now: u64,
+    ) -> core::result::Result<Progress, Failure> {
+        let mode = self.0.resources.with(|armed| Ok(armed.fixed().mode))?;
+        let profile = MemoryProfile::from_mode(mode).map_err(Failure::Wmi)?;
+        let Some(plan) = state
+            .controller
+            .wmi_plan(self.0.resources.chip(), profile, decap)
+            .map_err(Failure::Ingress)?
+        else {
+            return if now >= expires {
+                Err(Failure::DiscoveryTimeout)
+            } else {
+                Ok(Progress::Wait)
+            };
+        };
+        let cmem = boot.cmem().map_err(Failure::Cmem)?;
+        let read = state.storage.read.as_ref().ok_or(EINVAL)?;
+        let interrupts = state.interrupts.as_ref().ok_or(EINVAL)?;
+        state.datapath = Some(Datapath::new());
+        let input = state.datapath.as_mut().ok_or(EINVAL)?.initialize(
+            &self.0.resources,
+            plan,
+            cmem,
+            group.index(self.boot())?,
+            read,
+            interrupts,
+        )?;
+        // Never hold the current platform mutex during cross-radio PPT setup.
+        group.observe(input)?;
+        state.stage = Stage::Cookies;
+        Ok(Progress::Advanced)
+    }
+
+    /// Drive all mandatory pre-runtime control messages under the same
+    /// publication gate. No peer worker is synchronously joined or waited on.
+    #[inline(never)]
     pub(super) fn progress(
         &self,
         boot: &mut Boot<impl AsRef<[u8]>>,
+        group: &mut datapath_group::Group,
+        test_mode: bool,
+        decap: Decap,
         now: impl Fn() -> u64,
     ) -> core::result::Result<Progress, Failure> {
         let mut state = self.0.state.lock();
@@ -547,89 +770,104 @@ impl<P: htc::Protocol> Owner<P> {
                 _ => Err(EINVAL.into()),
             };
         }
-        let (phase, awaiting) = state.controller.startup_state().map_err(Failure::Ingress)?;
-        if state.connected {
+        if state.stage == Stage::Runtime {
+            state.controller.startup_state().map_err(Failure::Ingress)?;
             return Ok(Progress::Runtime);
         }
-        if let Some(ticket) = state.clock.response() {
-            if awaiting == Some(ticket) {
-                if state.clock.due(now()) == Due::ResponseTimeout(ticket) {
-                    if state
-                        .controller
-                        .expire_startup(ticket)
-                        .map_err(Failure::Ingress)?
-                    {
-                        return Err(Failure::ResponseTimeout(ticket));
+        if let Some(progress) = Self::advance_command(&mut state, &now)? {
+            return Ok(progress);
+        }
+        match state.stage {
+            Stage::Connect => {
+                let (phase, _) = state.controller.startup_state().map_err(Failure::Ingress)?;
+                match phase {
+                    ControlPhase::Running => {
+                        state.stage = Stage::Discovery {
+                            expires: now()
+                                .checked_add(htc_startup::WMI_READY_MS)
+                                .ok_or(EOVERFLOW)?,
+                        };
+                        Ok(Progress::Advanced)
                     }
-                    // The exact completion won the race with this timeout.
-                    state.clock.completed(ticket)?;
-                    return Ok(Progress::Advanced);
+                    ControlPhase::Connecting => {
+                        let pending = state
+                            .controller
+                            .prepare_control()
+                            .map_err(Failure::Prepare)?
+                            .ok_or(EINVAL)?;
+                        Self::stage_command(&mut state, pending, Response::Connect, now())
+                    }
+                    _ => Err(EINVAL.into()),
                 }
-                return Ok(Progress::Wait);
             }
-            if awaiting.is_some() {
-                return Err(EINVAL.into());
+            Stage::Discovery { expires } => {
+                self.discover(&mut state, boot, group, decap, expires, now())
             }
-            state.clock.completed(ticket)?;
-        } else if awaiting.is_some() {
-            return Err(EINVAL.into());
-        }
-
-        if state.pending.is_none() {
-            match phase {
-                ControlPhase::Running => {
-                    state.connected = true;
-                    return Ok(Progress::Runtime);
-                }
-                ControlPhase::Connecting => {
-                    state.pending = state
-                        .controller
-                        .prepare_control()
-                        .map_err(Failure::Prepare)?;
-                    let Some(htc::Ticket::Startup(ticket)) =
-                        state.pending.as_ref().and_then(htc::Pending::ticket)
-                    else {
-                        return Err(EINVAL.into());
-                    };
-                    state.clock.prepared(ticket, now())?;
-                }
-                _ => return Err(EINVAL.into()),
-            }
-        }
-
-        let State {
-            controller,
-            hif,
-            pending,
-            clock,
-            ..
-        } = &mut *state;
-        match clock.due(now()) {
-            Due::Wait => Ok(Progress::Wait),
-            Due::PublicationTimeout(ticket) => Err(Failure::PublicationTimeout(ticket)),
-            Due::Publish(ticket) => {
-                let frame = pending.as_mut().ok_or(EINVAL)?;
-                if frame.ticket() != Some(htc::Ticket::Startup(ticket)) {
-                    return Err(EINVAL.into());
-                }
-                if !controller
-                    .publish(hif.as_ref().ok_or(EINVAL)?, frame)
-                    .map_err(Failure::Publish)?
-                {
-                    clock.retry(ticket, now())?;
+            Stage::Cookies => {
+                let Some(cookies) = group.cookies() else {
                     return Ok(Progress::Wait);
-                }
-                let published = now();
-                drop(pending.take());
-                // The completion may already have reached the ingress owner.
-                let (_, awaiting) = controller.startup_state().map_err(Failure::Ingress)?;
-                if awaiting.is_some_and(|current| current != ticket) {
+                };
+                let hardware = state
+                    .datapath
+                    .as_ref()
+                    .and_then(|dp| dp.hardware.as_ref())
+                    .ok_or(EINVAL)?;
+                let pending = state
+                    .controller
+                    .prepare_init(
+                        hardware.umac.as_ref().ok_or(EINVAL)?,
+                        hardware.idle.as_ref().ok_or(EINVAL)?,
+                        hardware.lookup.as_ref().ok_or(EINVAL)?,
+                        cookies,
+                    )
+                    .map_err(Failure::Prepare)?;
+                state.stage = Stage::Htt;
+                Self::stage_command(&mut state, pending, Response::WmiInit, now())
+            }
+            Stage::Htt => {
+                if state
+                    .controller
+                    .radio_ready()
+                    .map_err(Failure::Ingress)?
+                    .is_none()
+                {
                     return Err(EINVAL.into());
                 }
-                clock.published(ticket, published, awaiting.is_some())?;
+                let metadata = if test_mode {
+                    MetadataVersion::V1
+                } else {
+                    MetadataVersion::V2
+                };
+                let pending = state
+                    .controller
+                    .prepare_htt_version(metadata)
+                    .map_err(Failure::Prepare)?;
+                state.stage = Stage::Group;
+                Self::stage_command(&mut state, pending, Response::HttVersion, now())
+            }
+            Stage::Group => {
+                let radio = state
+                    .controller
+                    .radio_ready()
+                    .map_err(Failure::Ingress)?
+                    .ok_or(EINVAL)?;
+                let version = state
+                    .controller
+                    .htt_version()
+                    .map_err(Failure::Ingress)?
+                    .ok_or(EINVAL)?;
+                group.ready(radio, version)?;
+                state.stage = Stage::WaitGroup;
                 Ok(Progress::Advanced)
             }
-            _ => Err(EINVAL.into()),
+            Stage::WaitGroup => {
+                if !group.installed() {
+                    return Ok(Progress::Wait);
+                }
+                state.stage = Stage::Runtime;
+                Ok(Progress::Runtime)
+            }
+            Stage::Runtime => Ok(Progress::Runtime),
         }
     }
 
@@ -638,12 +876,17 @@ impl<P: htc::Protocol> Owner<P> {
         if state.closed {
             None
         } else {
-            state.clock.deadline()
+            match state.stage {
+                Stage::Discovery { expires } => Some(expires),
+                _ => state.clock.deadline(),
+            }
         }
     }
 
-    /// Borrow live runtime owners without moving them to a separate driver
-    /// stack. Callers must never join callbacks under this lock.
+    /// Borrow the original initialized inventory after the group accepted
+    /// WMI INIT and HTT version. The next runtime assembly must transfer
+    /// slots into retained worker owners before posting packet buffers or
+    /// publishing firmware LMAC setup. Never join callbacks under this lock.
     pub(crate) fn with_runtime<R>(
         &self,
         f: impl FnOnce(
@@ -651,17 +894,33 @@ impl<P: htc::Protocol> Owner<P> {
             &Hif<htc::Controller<P>>,
             &Arc<ce::ReadPointers>,
             &platform_irq::Armed,
+            &mut ce::DatapathStorage,
+            &mut ce::DatapathHardware,
         ) -> Result<R>,
     ) -> Result<R> {
-        let state = self.0.state.lock();
-        if !state.connected || state.closed {
+        let mut state = self.0.state.lock();
+        if state.stage != Stage::Runtime || state.closed {
             return Err(ENODEV);
         }
+        let State {
+            controller,
+            hif,
+            storage,
+            interrupts,
+            datapath,
+            ..
+        } = &mut *state;
+        let Datapath {
+            storage: dp_storage,
+            hardware,
+        } = datapath.as_mut().ok_or(EINVAL)?;
         f(
-            &state.controller,
-            state.hif.as_ref().ok_or(EINVAL)?,
-            state.storage.read.as_ref().ok_or(EINVAL)?,
-            state.interrupts.as_ref().ok_or(EINVAL)?,
+            controller,
+            hif.as_ref().ok_or(EINVAL)?,
+            storage.read.as_ref().ok_or(EINVAL)?,
+            interrupts.as_ref().ok_or(EINVAL)?,
+            dp_storage.as_mut().ok_or(EINVAL)?,
+            hardware.as_mut().ok_or(EINVAL)?,
         )
     }
 
@@ -745,6 +1004,11 @@ impl<P: htc::Protocol> Owner<P> {
             hif.release(proof)?;
         }
         drop(state.hif.take());
+        // Datapath owns the same device-wide RDP and IRQ domain.
+        if let Some(dp) = &mut state.datapath {
+            dp.release(proof)?;
+        }
+        state.datapath = None;
         state.storage.release(proof)?;
         if let Some(interrupts) = state.interrupts.take() {
             // SAFETY: original CE registration destroyed above; recovery

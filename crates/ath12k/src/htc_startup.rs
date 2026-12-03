@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Deadline ownership for mandatory HTC startup.
+//! Deadline ownership for mandatory HTC, WMI and HTT startup.
 //!
 //! The transport remains the sole command/reservation owner. This clock
 //! records only the HIF-ready wait, unpublished retry, and publication-bound
@@ -9,8 +9,31 @@ use crate::transport::ControlTicket;
 
 /// Reference `ATH12K_HTC_WAIT_TIMEOUT_HZ`, for each Ready wait.
 pub const READY_MS: u64 = 1_000;
-/// Reference `ATH12K_HTC_CONN_SVC_TIMEOUT_HZ`, after actual publication.
-pub const RESPONSE_MS: u64 = 1_000;
+/// Reference `WMI_SERVICE_READY_TIMEOUT_HZ`, both discovery and Unified Ready.
+pub const WMI_READY_MS: u64 = 5_000;
+
+/// Response deadline for the actual published startup command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Response {
+    /// HTC connection: reference `ATH12K_HTC_CONN_SVC_TIMEOUT_HZ`.
+    Connect,
+    /// WMI INIT: reference `WMI_SERVICE_READY_TIMEOUT_HZ`.
+    WmiInit,
+    /// HTT version: reference `HTT_TARGET_VERSION_TIMEOUT_HZ`.
+    HttVersion,
+}
+
+impl Response {
+    /// Reference duration in monotonic milliseconds.
+    #[must_use = "use the actual command's response interval"]
+    pub const fn millis(self) -> u64 {
+        match self {
+            Self::Connect => 1_000,
+            Self::WmiInit => WMI_READY_MS,
+            Self::HttVersion => 3_000,
+        }
+    }
+}
 /// Maximum time to retry an unpublished mandatory control frame.
 pub const PUBLICATION_MS: u64 = 1_000;
 /// Minimum deferred retry interval for a full source ring.
@@ -175,7 +198,7 @@ impl Clock {
         &mut self,
         ticket: ControlTicket,
         now: u64,
-        awaits_response: bool,
+        response: Option<Response>,
     ) -> Result<(), Error> {
         let Stage::Publication {
             ticket: original, ..
@@ -186,10 +209,10 @@ impl Clock {
         if original != ticket {
             return Err(Error::Ticket);
         }
-        self.stage = if awaits_response {
+        self.stage = if let Some(response) = response {
             Stage::Response {
                 ticket,
-                expires: add(now, RESPONSE_MS)?,
+                expires: add(now, response.millis())?,
             }
         } else {
             Stage::Idle

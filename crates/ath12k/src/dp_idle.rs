@@ -102,9 +102,9 @@ impl Plan {
         let conflicts = |region: DmaRegion| {
             region.overlaps(hardware.read_pointers())
                 || hardware
-                    .rings()
+                    .regions()
                     .iter()
-                    .any(|other| other.ring.overlaps(region))
+                    .any(|other| other.overlaps(region))
         };
         if conflicts(ring) {
             return Err(srng_hw::Error::Overlap.into());

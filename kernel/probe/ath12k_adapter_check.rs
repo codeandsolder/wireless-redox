@@ -190,7 +190,14 @@ mod startup_codegen {
         fn target(&mut self, _: TargetResponse<'_>) -> Result {
             Err(ENOTSUPP)
         }
-        fn runtime(&mut self, _: &hif_start::Owner<ProbeProtocol>) -> Result<bool> {
+        fn decap(&self) -> wireless_ath12k::wmi_init::Decap {
+            wireless_ath12k::wmi_init::Decap::NativeWifi
+        }
+        fn runtime(
+            &mut self,
+            _: &hif_start::Owner<ProbeProtocol>,
+            _: &super::spt::ArmedGroup,
+        ) -> Result<bool> {
             Err(ENOTSUPP)
         }
         fn logging(&self) -> bool {
@@ -235,3 +242,10 @@ mod startup_codegen {
         &wireless_ath12k::platform_lifecycle::GroupDrained<'_>,
     ) -> Result = Owner::release;
 }
+
+#[allow(
+    dead_code,
+    reason = "compile-only native group datapath startup qualification"
+)]
+#[path = "../adapter/datapath_group.rs"]
+mod datapath_group;

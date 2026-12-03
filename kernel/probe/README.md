@@ -45,11 +45,11 @@ flags, through the managed compiler cache. Use the same command above with
 No invocation-level lint overrides are needed. The ath12k and cfg80211
 crates enforce `missing_docs` independently of Kbuild.
 
-The composite `wireless_redox_probe.o` still fails in the module-entry
-procedural macro because the managed remote compilation does not preserve
-`RUST_MODFILE` (sccache-deduplicated #608). A complete kernel symbol table,
-module link, modpost and runtime qualification remain required. Do not
-treat the successful adapter compilation as a loadable module.
+The composite `wireless_redox_probe.o` now links through the managed
+compiler wrapper, including the module-entry procedural macro (the
+`RUST_MODFILE` issue in sccache-deduplicated #608 is resolved). A complete
+`Module.symvers`, final modpost and runtime qualification remain required.
+Do not treat the successful composite link as a loadable module.
 
 ## CE kernel adapter
 
@@ -134,6 +134,18 @@ worker graph and fenced HIF teardown with a diagnostic protocol/control type.
 Retained function pointers force target code generation; no diagnostic
 entry point invokes them. This is stronger than generic type checking but
 not physical execution, production binding or full module-link qualification.
+
+## Native WMI discovery and group datapath startup
+
+The instantiated WLFW worker now drives primary WMI capability discovery,
+coherent UMAC/LMAC/idle/REO allocations and initialization, group-wide
+SPT/PPT publication, WMI INIT/Unified Ready, HTT version and shared peer
+registry installation. A single physical inventory and publication gate
+coordinate both group barriers. Each member retains the same HIF and
+platform-resource owners; all partial DMA states survive into the existing
+fenced recovery path. Only complete group readiness allows the runtime
+assembly callback. Real packet owner assembly, LMAC publication and NAPI
+admission are separate from this startup qualification.
 
 ## MT7925 Linux adapter
 

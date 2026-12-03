@@ -7,16 +7,9 @@
 //! entire group is fenced. DMA API bounce mappings also see the same immutable
 //! contents; the adapter never assumes equal DMA addresses between devices.
 
-use super::{
-    ce::{CookieCmem, Mapping},
-    streaming::DeviceRef,
-};
+use super::{ce::CookieCmem, platform_resources, streaming::DeviceRef};
 use core::{mem::ManuallyDrop, ptr::NonNull};
-use kernel::{
-    device::{Bound, Device},
-    prelude::*,
-    sync::Arc,
-};
+use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     cookie::{ConversionPage, Directory},
     cookie_hw::{self, DeviceLayout, GroupLayout, MappedPage, Member, Page, SPT_BYTES},
@@ -131,9 +124,40 @@ impl cookie_hw::PageIo for AllocationIo<'_> {
 type Backing = MappedPage<Ram, View>;
 
 /// One member's original bound device and initialized register geometry.
-pub(crate) struct Input<'a> {
-    pub device: &'a Device<Bound>,
-    pub hardware: &'a dp_hw::Initialized,
+pub(super) struct Input {
+    resources: platform_resources::Owner,
+    member: Member,
+    plan: wireless_ath12k::wmi_init::Plan,
+    cmem: Cmem,
+}
+
+impl Input {
+    pub(super) fn new(
+        resources: &platform_resources::Owner,
+        hardware: &dp_hw::Initialized,
+    ) -> Result<Self> {
+        let init = hardware.init();
+        if resources.boot() != init.boot() || resources.chip() != init.chip() {
+            return Err(EINVAL);
+        }
+        Ok(Self {
+            resources: resources.clone(),
+            member: Member {
+                boot: init.boot(),
+                profile: init.profile(),
+            },
+            plan: *init,
+            cmem: hardware.cmem(),
+        })
+    }
+
+    pub(super) fn matches(&self, plan: &wireless_ath12k::wmi_init::Plan) -> bool {
+        &self.plan == plan
+    }
+
+    pub(super) fn boot(&self) -> BootIdentity {
+        self.member.boot
+    }
 }
 
 #[derive(Clone)]
@@ -149,6 +173,7 @@ pub(crate) type OwnedDirectory = Directory<Pages>;
 
 struct MemberStorage {
     device_index: u8,
+    resources: platform_resources::Owner,
     layout: DeviceLayout,
     cmem: Cmem,
     backing: KVVec<Backing>,
@@ -163,7 +188,7 @@ impl MemberStorage {
         devices: &[DeviceRef],
         layout: DeviceLayout,
         device_index: u8,
-        cmem: Cmem,
+        input: &Input,
     ) -> Result<Self> {
         let count = usize::from(layout.pages());
         let mut backing = KVVec::with_capacity(count, GFP_KERNEL)?;
@@ -189,8 +214,9 @@ impl MemberStorage {
         }
         Ok(Self {
             device_index,
+            resources: input.resources.clone(),
             layout,
-            cmem,
+            cmem: input.cmem,
             backing,
             pages,
             tx: Directory::new(layout.boot, Pages(Arc::new(tx, GFP_KERNEL)?))
@@ -221,42 +247,28 @@ pub(crate) struct PreparedGroup {
 }
 
 impl PreparedGroup {
-    /// # Safety
-    /// All original Linux DMA device configurations and bindings must stay
-    /// valid until the group is retired, including unbind/error recovery.
-    /// No datapath producer may use the PPTs before group publication.
-    pub(crate) unsafe fn allocate(physical: &Inventory, input: &[Input<'_>]) -> Result<Self> {
+    /// All input members retain their original exclusive platform binding,
+    /// whose acquisition contract covers DMA views through group recovery.
+    pub(super) fn allocate(physical: &Inventory, input: &[&Input]) -> Result<Self> {
         if input.len() != physical.boots().iter().flatten().count() || input.len() > MAX_CHIPS {
             return Err(EINVAL);
         }
         let mut inventory = KVec::with_capacity(input.len(), GFP_KERNEL)?;
-        let mut devices = KVec::with_capacity(input.len(), GFP_KERNEL)?;
-        for (index, item) in input.iter().enumerate() {
-            let boot = item.hardware.init().boot();
-            if !physical.contains(boot)
-                || input[..index].iter().any(|other| {
-                    core::ptr::eq(other.device, item.device) || other.hardware.init().boot() == boot
-                })
-            {
-                return Err(EINVAL);
-            }
-        }
+        let mut devices: KVec<DeviceRef> = KVec::with_capacity(input.len(), GFP_KERNEL)?;
         let mut ordered = KVec::with_capacity(input.len(), GFP_KERNEL)?;
         for boot in physical.boots().iter().flatten() {
             let item = input
                 .iter()
-                .find(|item| item.hardware.init().boot() == *boot)
+                .copied()
+                .find(|item| item.boot() == *boot)
                 .ok_or(EINVAL)?;
+            let device = item.resources.with(|armed| Ok(armed.device().clone()))?;
+            if devices.iter().any(|other| other.raw() == device.raw()) {
+                return Err(EINVAL);
+            }
+            devices.push(device, GFP_KERNEL)?;
             ordered.push(item, GFP_KERNEL)?;
-            inventory.push(
-                Member {
-                    boot: item.hardware.init().boot(),
-                    profile: item.hardware.init().profile(),
-                },
-                GFP_KERNEL,
-            )?;
-            // SAFETY: caller provides the required lifetime of the binding.
-            devices.push(unsafe { DeviceRef::from_bound(item.device) }, GFP_KERNEL)?;
+            inventory.push(item.member, GFP_KERNEL)?;
         }
         let layout = GroupLayout::new(inventory.as_slice()).map_err(|_| EINVAL)?;
         let mut members = KVVec::with_capacity(input.len(), GFP_KERNEL)?;
@@ -267,7 +279,7 @@ impl PreparedGroup {
                     devices.as_slice(),
                     member,
                     physical.device_index(member.boot).ok_or(EINVAL)?,
-                    item.hardware.cmem(),
+                    item,
                 )?,
                 GFP_KERNEL,
             )?;
@@ -309,33 +321,28 @@ pub(crate) struct ArmedGroup {
 }
 
 impl ArmedGroup {
-    /// All pages/views already exist. Hold every dynamic CMEM selector
-    /// exclusively for the complete publication; no SPT CPU writes occur.
-    /// Supply mappings in ascending physical WSI index order.
-    pub(crate) fn program(&mut self, mappings: &mut [Mapping]) -> Result {
+    /// All pages/views already exist. Preflight every original aperture
+    /// before writing, then take one exclusive platform lease per target
+    /// table. The caller serializes the whole publication against recovery.
+    pub(super) fn program(&mut self) -> Result {
         if self.attempted {
             return Err(EBUSY);
         }
         let storage = self.storage.as_ref().ok_or(EINVAL)?;
-        if mappings.len() != storage.members.len() {
-            return Err(EINVAL);
-        }
         let tables = storage.tables()?;
         let tables =
             cookie_hw::Tables::new(&storage.layout, tables.as_slice()).map_err(|_| EINVAL)?;
-        let mut devices = KVec::with_capacity(mappings.len(), GFP_KERNEL)?;
-        for (member, mapping) in storage.members.iter().zip(mappings) {
-            devices.push(
-                PublicationDevice {
-                    member,
-                    access: CookieCmem::new(mapping, member.cmem)?,
-                    next: 0,
-                },
-                GFP_KERNEL,
-            )?;
+        for member in storage.members.iter() {
+            member.resources.with(|armed| {
+                CookieCmem::new(armed.mapping()?, member.cmem)?;
+                Ok(())
+            })?;
         }
         self.attempted = true;
-        self.programmed = Some(tables.program(&mut Publication(devices.as_mut_slice()))?);
+        self.programmed = Some(tables.program(&mut Publication {
+            members: storage.members.as_slice(),
+            next: [0; MAX_CHIPS],
+        })?);
         Ok(())
     }
 
@@ -403,55 +410,62 @@ impl ArmedGroup {
     }
 }
 
-struct PublicationDevice<'a> {
-    member: &'a MemberStorage,
-    access: CookieCmem<'a>,
-    next: usize,
+struct Publication<'a> {
+    members: &'a [MemberStorage],
+    next: [usize; MAX_CHIPS],
 }
 
-struct Publication<'a, 'b>(&'a mut [PublicationDevice<'b>]);
-
-impl<'a, 'b> Publication<'a, 'b> {
-    fn device(&mut self, boot: BootIdentity) -> Result<&mut PublicationDevice<'b>> {
-        self.0
-            .iter_mut()
-            .find(|device| device.member.layout.boot == boot)
+impl Publication<'_> {
+    fn index(&self, boot: BootIdentity) -> Result<usize> {
+        self.members
+            .iter()
+            .position(|member| member.layout.boot == boot)
             .ok_or(EINVAL)
     }
 }
 
-impl cookie_hw::Io for Publication<'_, '_> {
+impl cookie_hw::Io for Publication<'_> {
     type Error = Error;
 
     fn prepare_spt(&mut self, boot: BootIdentity, page: Page) -> Result {
-        let device = self.device(boot)?;
-        let index = device.next;
-        if device.member.pages.get(index) != Some(&page)
-            || !device
-                .member
+        let index = self.index(boot)?;
+        let member = &self.members[index];
+        let next = &mut self.next[index];
+        if member.pages.get(*next) != Some(&page)
+            || !member
                 .backing
-                .get(index)
+                .get(*next)
                 .is_some_and(|backing| backing.metadata() == page)
         {
             return Err(EINVAL);
         }
-        device.next += 1;
+        *next += 1;
         Ok(())
     }
 
     fn publish_dma(&mut self, boot: BootIdentity) -> Result {
-        let device = self.device(boot)?;
-        if device.next != device.member.pages.len() {
+        let index = self.index(boot)?;
+        if self.next[index] != self.members[index].pages.len() {
             return Err(EINVAL);
         }
         // SAFETY: all immutable streaming mappings are already established.
-        // Order their visibility before the first CMEM pointer publication.
         unsafe { wireless_redox_dma_wmb() };
         Ok(())
     }
 
-    fn write_ppt(&mut self, boot: BootIdentity, address: u32, word: u32) -> Result {
-        self.device(boot)?.access.write(address, word)
+    fn write_ppt(
+        &mut self,
+        boot: BootIdentity,
+        entries: impl Iterator<Item = (u32, u32)>,
+    ) -> Result {
+        let member = &self.members[self.index(boot)?];
+        member.resources.with(|armed| {
+            let mut access = CookieCmem::new(armed.mapping()?, member.cmem)?;
+            for (address, word) in entries {
+                access.write(address, word)?;
+            }
+            Ok(())
+        })
     }
 }
 

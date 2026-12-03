@@ -46,6 +46,13 @@ pub fn profile_plan(
     profile: MemoryProfile,
 ) -> Result<Plan, String> {
     let mut startup = Startup::new(boot, endpoint);
+    for bytes in discovery_events()? {
+        check(startup.receive(boot, endpoint, check(Message::parse(&bytes))?))?;
+    }
+    check(startup.plan(chip, profile, Decap::NativeWifi))
+}
+
+pub fn discovery_events() -> Result<[Vec<u8>; 2], String> {
     let mut fields = [0; 32];
     fields[9] = 4;
     let base = event(
@@ -55,7 +62,6 @@ pub fn profile_plan(
             record(Tag::ARRAY_U32, &[0; 32])?,
         ],
     );
-    check(startup.receive(boot, endpoint, check(Message::parse(&base))?))?;
     let mut phy = [0; 59];
     phy[1] = 0x0001_002a;
     phy[4] = 3;
@@ -79,8 +85,41 @@ pub fn profile_plan(
             )?,
         ],
     );
-    check(startup.receive(boot, endpoint, check(Message::parse(&ext))?))?;
-    check(startup.plan(chip, profile, Decap::NativeWifi))
+    Ok([base, ext])
+}
+
+pub fn htc_event(endpoint: Endpoint, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let header = check(wireless_ath12k::htc::Header::tx(
+        endpoint,
+        payload.len(),
+        0,
+        false,
+    ))?;
+    let mut frame = header.to_wire().to_vec();
+    frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+pub fn discover(
+    transport: &mut wireless_ath12k::transport::Transport,
+    boot: BootIdentity,
+    endpoint: Endpoint,
+) -> Result<(), String> {
+    for payload in discovery_events()? {
+        check(transport.receive(boot, 2, &htc_event(endpoint, &payload)?, None))?;
+    }
+    Ok(())
+}
+
+pub fn live_plan(
+    transport: &mut wireless_ath12k::transport::Transport,
+    boot: BootIdentity,
+    endpoint: Endpoint,
+    profile: MemoryProfile,
+) -> Result<Plan, String> {
+    discover(transport, boot, endpoint)?;
+    check(transport.wmi_plan(Chip::Qcn6432, profile, Decap::NativeWifi))?
+        .ok_or_else(|| "complete discovery".into())
 }
 
 pub fn ready(endpoint: Endpoint, status: u32) -> Result<Vec<u8>, String> {

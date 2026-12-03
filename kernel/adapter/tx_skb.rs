@@ -377,10 +377,8 @@ impl Device {
     ) -> Result<Arc<Self>> {
         let ring_entries = dp_hw::RINGS
             .iter()
-            .zip(initialized.rings())
-            .filter_map(|(spec, parameters)| {
-                matches!(spec.role, Role::Tcl(_)).then_some(parameters.geometry.entries())
-            })
+            .filter(|spec| matches!(spec.role, Role::Tcl(_)))
+            .map(|spec| spec.entries(initialized.init().profile()))
             .min()
             .ok_or(EINVAL)?;
         // SAFETY: the caller guarantees the original DMA configuration.

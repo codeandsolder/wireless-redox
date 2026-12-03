@@ -630,8 +630,8 @@ The native `htc_startup` clock follows the original `htc.c` Ready wait:
 wait one second, request a CE service pass through the existing IRQ/work
 owners, then wait one further second. The process worker publishes mandatory
 HTT and WMI connections and Setup Complete in native transport order.
-Each response deadline is one second from successful CE publication, with
-exact-ticket expiry checked under the ingress lock. The unpublished ring-full
+Each HTC connection response deadline is one second from successful CE
+publication, with exact-ticket expiry checked under the ingress lock. The unpublished ring-full
 case retains the original mapping and reservation, retrying after at least
 one millisecond for a bounded one-second budget. That retry policy is a
 native design decision rather than a C wire-protocol requirement. Ready and
@@ -642,12 +642,46 @@ The group recovery owner retains the same HIF Arc as the WLFW registration.
 After admission closure, IRQ masking and callback join, coherent and
 streaming storage can drain only with the group DMA quiescence proof. The
 interrupt domain is released only after destruction of its CE and NAPI
-registrations. Upper-layer WMI/HTT setup follows mandatory HTC startup.
+registrations. Native WMI discovery and datapath startup follow mandatory HTC startup.
 The real kernel adapter check explicitly instantiates the generic worker
 graph using retained, never-invoked function pointers. This qualifies
 code generation, not execution on hardware.
 
 ### Wave 7 datapath startup and ring ownership
+
+The original primary WMI connection creates a capability discovery owner.
+Discovery events may arrive before Setup Complete; they are checked against
+the negotiated receive endpoint, never a detached plan supplied by the
+platform. A completed plan seals the actual chip, memory mode, decapsulation
+policy and capability-derived resources. A late capability change cannot
+replace that plan. WMI INIT additionally requires the original idle-list,
+REO lookup and published cookie-table witnesses.
+
+The WLFW worker drives the original per-device DMA allocations through the
+fixed-memory profile, QMI-reported CMEM and acquired IRQ messages, reusing
+CE's coherent RDP table. The armed storage and partial hardware witnesses
+remain reachable through the HIF owner even if the first register write
+fails. UMAC geometry retains allocation extents and expands one validated
+ring at a time; large owner inventories are initialized in heap storage
+before any DMA ownership transfer. This bounds the target kernel stack,
+rather than materializing all expanded register plans and DMA owners in
+one worker frame.
+
+The shared WLFW group uses the exact sparse physical inventory. Once all
+members initialize their coherent datapath, it prepares all local and
+partner SPT DMA views, then publishes each target's complete PPT under its
+own original resource lock. No nested platform locks are required. WMI
+INIT follows this group barrier; the last member's publication wakes the
+others without blocking their workers. Each successful INIT is followed
+by HTT version negotiation, then the group installs its sole peer registry
+from all original radio witnesses. The native worker uses five-second
+WMI discovery/Unified Ready and three-second HTT version waits from
+`wmi.c`/`dp_htt.h`; command deadlines start at actual CE publication.
+Factory-test HTT metadata is V1 and normal metadata V2; RX decapsulation
+is an explicit policy. LMAC publication and actual runtime packet/NAPI
+assembly remain downstream of this barrier, not implied by WMI or HTT
+acknowledgment. Group SPT/PPT publication before INIT is a native ownership
+ordering decision requiring physical qualification.
 
 `dp_hw` requires the QMI-provided CMEM aperture and exact WMI hardware plan
 before programming cookie-conversion registers and four REO destination rings.

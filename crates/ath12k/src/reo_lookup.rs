@@ -138,7 +138,7 @@ impl<S: AsRef<[Option<Entry>]> + AsMut<[Option<Entry>]>> Owner<S> {
         if regions[0].overlaps(regions[1])
             || regions.iter().any(|r| {
                 r.overlaps(hardware.read_pointers())
-                    || hardware.rings().iter().any(|ring| r.overlaps(ring.ring))
+                    || hardware.regions().iter().any(|ring| r.overlaps(*ring))
             })
         {
             return Err(Error::Overlap);

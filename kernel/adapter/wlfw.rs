@@ -29,7 +29,7 @@ use super::{
     irq_lock::{IrqSave, flush},
     platform_resources,
     qrtr::{self, Socket, Wake},
-    remoteproc,
+    remoteproc, spt,
     wlfw_files::{File, Files},
     wlfw_group,
 };
@@ -83,7 +83,13 @@ pub(crate) trait Control: Send + 'static {
     /// the original live HIF. Runs under the group publication gate: do not
     /// reenter the group or join callbacks. Return true only if another pass
     /// can progress.
-    fn runtime(&mut self, hif: &hif_start::Owner<Self::Protocol>) -> Result<bool>;
+    fn runtime(
+        &mut self,
+        hif: &hif_start::Owner<Self::Protocol>,
+        cookies: &spt::ArmedGroup,
+    ) -> Result<bool>;
+    /// Explicit RX decapsulation policy; independent of factory-test metadata.
+    fn decap(&self) -> wireless_ath12k::wmi_init::Decap;
     fn logging(&self) -> bool;
     /// Notify the original group coordinator exactly once. It must
     /// enqueue recovery for the already-invalidated group, not join inline.
@@ -303,8 +309,11 @@ impl<C: Control> Engine<C> {
             Phase::Running => {
                 return match self
                     .group
-                    .publish(boot.identity().boot, || {
-                        self.hif.progress(boot, || elapsed_ms(self.epoch))
+                    .startup(boot.identity().boot, |group, test_mode| {
+                        self.hif
+                            .progress(boot, group, test_mode, self.control.decap(), || {
+                                elapsed_ms(self.epoch)
+                            })
                     })?
                     .map_err(Failure::Hif)?
                 {
@@ -312,7 +321,10 @@ impl<C: Control> Engine<C> {
                     hif_start::Progress::Advanced => Ok(true),
                     hif_start::Progress::Runtime => self
                         .group
-                        .publish(boot.identity().boot, || self.control.runtime(&self.hif))?
+                        .startup(boot.identity().boot, |group, _| {
+                            self.control
+                                .runtime(&self.hif, group.cookies().ok_or(EINVAL)?)
+                        })?
                         .map_err(Failure::Kernel),
                 };
             }
@@ -547,6 +559,7 @@ impl<C: Control> Registration<C> {
         let boot = resources.boot();
         let policy = files.policy();
         if !hif.uses_resources(&resources)
+            || !hif.uses_group(&group)
             || files.boot() != boot
             || !resources.with(|armed| Ok(armed.device().raw() == files.device().raw()))?
             || !memory.inventory().contains(boot)

@@ -185,6 +185,37 @@ impl<P: Protocol> Controller<P> {
         drop(worker);
     }
 
+    fn startup_event(event: Event, packet: &CpuPacket) -> bool {
+        use wireless_ath12k::{wmi, wmi_startup};
+        match event {
+            Event::ReadyRetained | Event::Connected { .. } | Event::Credits => true,
+            Event::Service {
+                service, payload, ..
+            } if service == Service::WMI => payload
+                .bytes(packet.bytes())
+                .and_then(|bytes| bytes.first_chunk::<4>())
+                .is_some_and(|header| {
+                    let id = wmi::Header::from_wire(*header).id;
+                    wmi_startup::is_discovery(id) || id == wmi::MessageId::READY
+                }),
+            Event::Service {
+                service, payload, ..
+            } if service == Service::HTT => {
+                payload
+                    .bytes(packet.bytes())
+                    .and_then(|bytes| bytes.first())
+                    == Some(&0)
+            }
+            Event::RawHtt(payload) => {
+                payload
+                    .bytes(packet.bytes())
+                    .and_then(|bytes| bytes.first())
+                    == Some(&0)
+            }
+            _ => false,
+        }
+    }
+
     fn kick(&self) {
         let worker = self.shared.wake.lock().as_ref().cloned();
         if let Some(worker) = worker {
@@ -209,6 +240,9 @@ impl<P: Protocol> Controller<P> {
 
     /// The caller owns the firmware session and has confirmed HIF startup.
     /// No new Ready is needed if one arrived before that confirmation.
+    // The full ingress/transport initialization is a separate stack frame
+    // from the datapath startup state machine.
+    #[inline(never)]
     pub(crate) fn activate(
         &self,
         boot: &mut Boot<impl AsRef<[u8]>>,
@@ -275,6 +309,20 @@ impl<P: Protocol> Controller<P> {
         .map(Some)
     }
 
+    pub(super) fn wmi_plan(
+        &self,
+        chip: wireless_ath12k::ce_hw::Chip,
+        profile: wireless_ath12k::wmi_init::MemoryProfile,
+        decap: wireless_ath12k::wmi_init::Decap,
+    ) -> core::result::Result<Option<wireless_ath12k::wmi_init::Plan>, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        ingress
+            .transport_mut()?
+            .wmi_plan(chip, profile, decap)
+            .map_err(htc_ingress::Error::Transport)
+    }
+
     /// Map the discovered WMI INIT after HAL and REO setup has completed.
     /// The same CE publication transaction advances its response barrier.
     pub(crate) fn prepare_init(
@@ -282,6 +330,7 @@ impl<P: Protocol> Controller<P> {
         hardware: &dp_hw::Initialized,
         idle: &super::ce::IdleBanks,
         lookup: &super::ce::LookupStorage,
+        cookies: &super::spt::ArmedGroup,
     ) -> core::result::Result<Pending, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
@@ -297,6 +346,9 @@ impl<P: Protocol> Controller<P> {
                     hardware,
                     idle.initialized(),
                     lookup.owner().ok_or(transport::Error::WrongReoLookup)?,
+                    cookies.programmed().map_err(|_| {
+                        transport::Error::CookieTables(wireless_ath12k::cookie_hw::Error::Inactive)
+                    })?,
                 )?,
             )
         };
@@ -395,9 +447,15 @@ impl<P: Protocol> Controller<P> {
             (pipe, frame)
         };
         let mapped = self.map(frame.bytes());
-        // No response timer for the original fire-and-forget commands.
-        self.finish_mapping(pipe, None, frame.into_reservation(), mapped)
-            .map(Some)
+        // Publication-only commands still retain their exact startup ticket.
+        let ticket = frame.ticket();
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Startup(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+        .map(Some)
     }
 
     /// Publication is not hardware readiness. Packet workers still need
@@ -706,6 +764,10 @@ impl<P: Protocol> Controller<P> {
         self.shared.boot
     }
 
+    pub(super) fn peers(&self) -> &super::peer_group::Group {
+        &self.shared.peers
+    }
+
     pub(super) fn uses_peers(&self, peers: &super::peer_group::Group) -> bool {
         self.shared.peers.same_group(peers)
     }
@@ -746,10 +808,11 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
                     _ => None,
                 };
+                let wake = Self::startup_event(event, &received.owner);
                 self.shared
                     .protocol
                     .receive(self.shared.boot, event, received.owner);
-                if matches!(event, Event::ReadyRetained | Event::Connected { .. }) {
+                if wake {
                     self.kick();
                 }
                 if let Event::Vdev { receipt, .. } = event

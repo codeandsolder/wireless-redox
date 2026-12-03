@@ -257,6 +257,14 @@ impl Armed {
         &self.0.device
     }
 
+    /// Reborrow the original bound device only under the platform owner
+    /// lock. Acquisition requires exclusive binding lifetime through group
+    /// retirement; the returned reference cannot outlive this borrow.
+    pub(super) fn bound(&self) -> &Device<Bound> {
+        // SAFETY: the original acquisition contract and live armed owner.
+        unsafe { self.0.device.device().as_bound() }
+    }
+
     /// Prepare a fixed memory response only after acquiring and retaining
     /// the actual private mappings and shared MLO group allocation.
     /// A cancelled unpublished command can be prepared again without

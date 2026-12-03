@@ -402,10 +402,15 @@ pub trait Io {
     /// Propagates DMA publication failures.
     fn publish_dma(&mut self, boot: BootIdentity) -> Result<(), Self::Error>;
 
+    /// Publish one complete target table under one exclusive aperture lease.
+    /// Each item is a validated device offset and its primary-table word.
     /// # Errors
     /// Propagates CMEM access failures, including hybrid selector timeout.
-    fn write_ppt(&mut self, boot: BootIdentity, address: u32, word: u32)
-    -> Result<(), Self::Error>;
+    fn write_ppt(
+        &mut self,
+        boot: BootIdentity,
+        entries: impl Iterator<Item = (u32, u32)>,
+    ) -> Result<(), Self::Error>;
 }
 
 /// Complete preflight of local and partner mappings, before any writes.
@@ -532,11 +537,15 @@ impl<'a> Tables<'a> {
             io.publish_dma(boot)?;
         }
         for (target, table) in self.tables.iter().enumerate() {
-            for slot in 0..PPT_ENTRIES {
-                let word = self.ppt_word(target, slot);
-                let address = table.cmem.base() + u32::from(slot) * 4;
-                io.write_ppt(table.cmem.boot(), address, word)?;
-            }
+            io.write_ppt(
+                table.cmem.boot(),
+                (0..PPT_ENTRIES).map(|slot| {
+                    (
+                        table.cmem.base() + u32::from(slot) * 4,
+                        self.ppt_word(target, slot),
+                    )
+                }),
+            )?;
         }
         let mut members = [None; MAX_CHIPS];
         for (slot, (layout, table)) in members

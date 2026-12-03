@@ -408,7 +408,11 @@ fn startup_clock_tracks_actual_publication_and_exact_connection_receipts() -> Re
             .map_err(|e| format!("{:?}", e.reason))?;
         let published = start + 999;
         clock
-            .published(ticket, published, true)
+            .published(
+                ticket,
+                published,
+                Some(wireless_ath12k::htc_startup::Response::Connect),
+            )
             .map_err(|e| format!("{e:?}"))?;
         assert_eq!(transport.awaiting_control(), Some(ticket));
         assert_eq!(clock.response(), Some(ticket));
@@ -434,7 +438,7 @@ fn startup_clock_tracks_actual_publication_and_exact_connection_receipts() -> Re
     assert_eq!(transport.control_phase(), ControlPhase::Running);
     assert_eq!(transport.awaiting_control(), None);
     clock
-        .published(ticket, 5001, false)
+        .published(ticket, 5001, None)
         .map_err(|e| format!("{e:?}"))?;
     assert_eq!(clock.due(6001), Due::Idle);
     assert_eq!(clock.deadline(), None);
