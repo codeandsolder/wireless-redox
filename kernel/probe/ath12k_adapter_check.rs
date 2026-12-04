@@ -217,7 +217,7 @@ mod startup_codegen {
         ) {
         }
         fn reo_aborted(&self, _: wireless_ath12k::reo::Aborted<wireless_ath12k::reo::Ticket>) {}
-        fn monitor_status(&self, _: wireless_ath12k::monitor::Record, _: &[u8]) {}
+        fn monitor(&self, _: wireless_ath12k::monitor_status::Delivery<'_>) {}
         fn process(&self, _: wireless_ath12k::dp_service::Group) -> super::napi::Process {
             super::napi::Process::Ready
         }

@@ -727,15 +727,41 @@ indices do not represent allocated RX rings, and the reference TX monitor
 branch is inactive for these rxdma1 profiles. The native worker rotates
 through three times the source entry count in ID storage and bounds live
 pages to usable source capacity. Source descriptor consumption alone does
-not retire its page. Only a terminal destination record or a matching
-physical fence transfers the original page. Empty records never claim a
+not retire its page. Only a terminal destination record, an embedded capture reference, or a
+matching physical fence transfers the original page. Empty records never claim a
 cookie. Full and PPDU-end records expose only the synchronized, validated
 status extent; flush/truncated records notify the consumer without data.
 Unlike an unconditional refill per destination record, supply debt tracks
 actual returned owners. Separate finite descriptor and PPDU budgets bound
 NAPI work even with empty or continued status fragments. The worker refreshes
 the remote head once after draining a snapshot to catch late arrivals.
-Monitor PPDU/TLV interpretation and capture delivery remain upper-layer work.
+The status stream uses the original 64-bit HAL header (9-bit tag, 12-bit
+length, 6-bit user) with eight-byte alignment. PPDU_END is special: its
+declared length covers subsequent PHY TLVs, but the physical classification
+overview is four bytes. The entire valid fragment is checked before
+interpretation; unknown TLVs remain available. DUMMY ends a buffer, while
+tag zero, STATUS_DONE or a terminal descriptor ends a PPDU. The cursor
+retains a PPDU across polls and explicitly discards replaced, flushed or
+truncated PPDUs. This follows `wifi7/dp_mon.c` and the wire definitions in
+`hal.h` and `wifi7/hal_rx.h`.
+The original `HAL_MON_BUF_ADDR` TLV is a second terminal ownership path:
+`ath12k_dp_mon_parse_status_buf` retires its cookie from the same monitor
+ID inventory and uses the reported DMA length plus the five-byte monitor
+prefix. The native worker resolves each checked reference only after
+returning the copied destination slots, synchronizes its original page,
+and delivers its borrowed bytes together with the original user/TLV
+metadata. Duplicate references cannot claim either a returned status
+page or a previously returned capture page. A consumer fault after batch
+release poisons the epoch and prohibits further publication; remaining
+unreturned pages stay with the original pool until the physical fence.
+Flushed/truncated status buffers are not interpreted as capture ownership
+evidence. The source ring live-page bound remains the usable ring capacity,
+rather than allowing speculative growth into the larger cookie namespace.
+No monitor capture filter is enabled by this startup path; PPDU/MPDU
+assembly, PHY/radiotap interpretation and production capture delivery
+remain upper-layer work. `scripts/monitor-parity.sh` extracts the original
+descriptor structures, masks and capture extent definitions from pinned
+backports-7.2 and compares 102,400 vectors plus 64 embedded references.
 Firmware does not provide an ID generation, so rotation reduces immediate
 reuse but cannot itself distinguish arbitrary delayed duplicate IDs.
 

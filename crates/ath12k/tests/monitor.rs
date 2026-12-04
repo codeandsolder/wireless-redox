@@ -254,11 +254,12 @@ fn prefix_publication_and_terminal_owner_retirement() -> Result<(), String> {
         2,
         &mut scratch,
         |io, slot| io.read(slot),
-        |event| {
+        |_, event| {
             if let Event::Buffer { record, buffer } = event {
                 assert!(!dest.tails.borrow().is_empty());
                 completed.push((record.id, buffer.owner.id));
             }
+            Ok(())
         },
     );
     assert_eq!(
@@ -272,10 +273,11 @@ fn prefix_publication_and_terminal_owner_retirement() -> Result<(), String> {
         9,
         &mut scratch,
         |io, slot| io.read(slot),
-        |event| {
+        |_, event| {
             if let Event::Buffer { record, buffer } = event {
                 completed.push((record.id, buffer.owner.id));
             }
+            Ok(())
         },
     );
     assert_eq!(
@@ -307,7 +309,10 @@ fn prefix_publication_and_terminal_owner_retirement() -> Result<(), String> {
         9,
         &mut scratch,
         |io, slot| io.read(slot),
-        drop,
+        |_, event| {
+            drop(event);
+            Ok(())
+        },
     );
     assert_eq!(report.fault, Some(PollError::State(Error::UnknownId(0))));
     assert_eq!(report.descriptors, 0);
@@ -360,7 +365,10 @@ fn read_fault_keeps_failed_record_and_accounts_prefix() -> Result<(), String> {
         3,
         &mut scratch,
         |io, slot| io.read(slot),
-        drop,
+        |_, event| {
+            drop(event);
+            Ok(())
+        },
     );
     assert_eq!(
         (report.descriptors, report.ppdus, report.more),
@@ -376,7 +384,10 @@ fn read_fault_keeps_failed_record_and_accounts_prefix() -> Result<(), String> {
         3,
         &mut scratch,
         |io, slot| io.read(slot),
-        drop,
+        |_, event| {
+            drop(event);
+            Ok(())
+        },
     );
     assert_eq!(
         (report.descriptors, report.ppdus, report.more),
@@ -428,7 +439,10 @@ fn allocation_fault_publishes_only_prefix_and_empty_snapshot_catches_late_record
         2,
         &mut scratch,
         |io, slot| io.read(slot),
-        drop,
+        |_, event| {
+            drop(event);
+            Ok(())
+        },
     );
     assert_eq!(report.descriptors, 0);
     assert_eq!(pool.live(), 2);
@@ -438,10 +452,11 @@ fn allocation_fault_publishes_only_prefix_and_empty_snapshot_catches_late_record
         2,
         &mut scratch,
         |io, slot| io.read(slot),
-        |event| {
+        |_, event| {
             // A second record arrives after the first snapshot.
             io.remote.set(8);
             drop(event);
+            Ok(())
         },
     );
     assert_eq!(
@@ -455,7 +470,10 @@ fn allocation_fault_publishes_only_prefix_and_empty_snapshot_catches_late_record
         2,
         &mut scratch,
         |io, slot| io.read(slot),
-        drop,
+        |_, event| {
+            drop(event);
+            Ok(())
+        },
     );
     assert_eq!(
         (report.descriptors, report.ppdus, report.more),
@@ -463,5 +481,150 @@ fn allocation_fault_publishes_only_prefix_and_empty_snapshot_catches_late_record
     );
     assert_eq!(*drops.borrow(), [1, 2]);
     assert_eq!(pool.live(), 0);
+    Ok(())
+}
+
+fn capture_address(id: u32) -> Result<wireless_ath12k::monitor_status::PacketAddress, String> {
+    use wireless_ath12k::monitor_status::{BUFFER_ADDRESS, Fragment};
+    let header = (u64::from(BUFFER_ADDRESS) << 1) | (16 << 10);
+    let mut bytes = header.to_le_bytes().to_vec();
+    bytes.extend(u64::from(id).to_le_bytes());
+    bytes.extend(100_u16.to_le_bytes());
+    bytes.extend([0; 6]);
+    check(
+        check(Fragment::parse(&bytes))?
+            .iter()
+            .next()
+            .ok_or("capture reference")?
+            .packet(),
+    )?
+    .ok_or_else(|| "address".into())
+}
+
+#[test]
+fn embedded_capture_retires_original_owner_and_prevents_double_claim() -> Result<(), String> {
+    let geometry = check(Geometry::new(4, 16))?;
+    let drops = RefCell::new(Vec::new());
+    let mut pool = check(Pool::new(BOOT, geometry, storage(geometry)?))?;
+    let mut src = Source::new(geometry, Io::default());
+    let mut serial = 0;
+    let report = pool.refill(
+        &mut src,
+        3,
+        || {
+            serial += 1;
+            page(serial, &drops)
+        },
+        |io, slot, bytes| io.write(slot, bytes),
+    );
+    assert_eq!(report.posted, 3);
+    let addr = capture_address(1)?;
+    let status = capture_address(0)?;
+    let unknown = capture_address(99)?;
+    let io = Io::default();
+    *io.records.borrow_mut() = vec![wire(0, 7, (2 << 16) | 0x18)];
+    io.remote.set(4);
+    let mut ring = Destination::new(geometry, io.clone());
+    let mut scratch = [const { None }; 2];
+    let report = pool.poll(
+        &mut ring,
+        1,
+        3,
+        &mut scratch,
+        |io, slot| io.read(slot),
+        |claims, event| {
+            assert_eq!(*io.tails.borrow(), [4]);
+            let Event::Buffer { buffer, .. } = event else {
+                return Err(1);
+            };
+            assert_eq!(buffer.owner.id, 1);
+            let captured = claims.capture(addr).map_err(|_| 2_u32)?;
+            assert_eq!(captured.owner.id, 2);
+            assert!(matches!(claims.capture(addr), Err(Error::UnknownId(1))));
+            assert!(matches!(claims.capture(status), Err(Error::UnknownId(0))));
+            assert!(matches!(claims.capture(unknown), Err(Error::UnknownId(99))));
+            drop(captured);
+            drop(buffer);
+            Ok(())
+        },
+    );
+    assert_eq!(report.fault, None);
+    assert_eq!(pool.live(), 1);
+    assert_eq!(pool.debt(), 2);
+    assert_eq!(*drops.borrow(), [2, 1]);
+    let fence = fenced(BOOT)?;
+    check(pool.drain(fence.quiesced().ok_or("proof")?, drop))?;
+    assert_eq!(*drops.borrow(), [2, 1, 3]);
+    Ok(())
+}
+
+#[test]
+fn consumer_fault_after_batch_release_preserves_unreturned_capture_owners() -> Result<(), String> {
+    let geometry = check(Geometry::new(4, 16))?;
+    let drops = RefCell::new(Vec::new());
+    let mut pool = check(Pool::new(BOOT, geometry, storage(geometry)?))?;
+    let mut src = Source::new(geometry, Io::default());
+    let mut serial = 0;
+    assert_eq!(
+        pool.refill(
+            &mut src,
+            3,
+            || {
+                serial += 1;
+                page(serial, &drops)
+            },
+            |io, slot, bytes| io.write(slot, bytes)
+        )
+        .posted,
+        3
+    );
+    let io = Io::default();
+    *io.records.borrow_mut() = vec![wire(0, 7, 24), wire(1, 7, (2 << 16) | 0x18)];
+    io.remote.set(8);
+    let mut ring = Destination::new(geometry, io.clone());
+    let mut scratch = [const { None }; 2];
+    let mut calls = 0;
+    let report = pool.poll(
+        &mut ring,
+        1,
+        3,
+        &mut scratch,
+        |io, slot| io.read(slot),
+        |_, event| {
+            calls += 1;
+            assert_eq!(*io.tails.borrow(), [8]);
+            drop(event);
+            Err(42)
+        },
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(report.fault, Some(PollError::Consume(42)));
+    assert_eq!((report.descriptors, report.ppdus), (2, 1));
+    assert!(scratch.iter().all(Option::is_none));
+    assert_eq!(pool.live(), 1);
+    assert_eq!(*drops.borrow(), [1, 2]);
+    // The failed consumer cannot resume a partially interpreted PPDU.
+    let refused = pool.poll(
+        &mut ring,
+        1,
+        3,
+        &mut scratch,
+        |io, slot| io.read(slot),
+        |_, event| {
+            drop(event);
+            Ok(())
+        },
+    );
+    assert_eq!(refused.fault, Some(PollError::State(Error::Inactive)));
+    let refused = pool.refill(
+        &mut src,
+        2,
+        || page(4, &drops),
+        |io, slot, bytes| io.write(slot, bytes),
+    );
+    assert_eq!(refused.stop, Some(RefillStop::State(Error::Inactive)));
+    let fence = fenced(BOOT)?;
+    check(pool.drain(fence.quiesced().ok_or("proof")?, drop))?;
+    assert_eq!(*drops.borrow(), [1, 2, 3]);
     Ok(())
 }

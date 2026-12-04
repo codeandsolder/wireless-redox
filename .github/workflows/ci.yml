@@ -48,6 +48,7 @@ jobs:
         curl --fail --location --retry 3 --output "$reference_dir/761.patch" https://raw.githubusercontent.com/codeandsolder/openwrt-acer-wave-7/cddc97c3999149e28f42fe0a2f5ede28868d7506/package/kernel/mac80211/patches/ath12k/761-wifi-ath12k-decode-WMI-service-segments-and-intersect-offload.patch
         scripts/control-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir/761.patch" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/htt-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
+        scripts/monitor-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/wmi-key-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/wmi-vdev-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/wmi-peer-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
