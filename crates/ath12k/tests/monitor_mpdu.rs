@@ -14,7 +14,7 @@ use wireless_ath12k::{
 const PPDU: u32 = 0x1234_5678;
 const PHY: u32 = 0xabcd;
 
-fn tlv(tag: u16, user: u8, value: &[u8]) -> Tlv<'_> {
+const fn tlv(tag: u16, user: u8, value: &[u8]) -> Tlv<'_> {
     Tlv {
         header: 0,
         tag,
