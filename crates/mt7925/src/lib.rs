@@ -25,6 +25,8 @@ pub mod mcu;
 pub mod mmio;
 pub mod pci;
 pub mod plane;
+pub mod power;
+pub mod regulatory;
 pub mod ring;
 pub mod rx;
 pub mod rx_admission;

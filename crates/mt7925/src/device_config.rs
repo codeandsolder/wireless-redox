@@ -49,11 +49,58 @@ pub struct Config<'a> {
     pub clc: Option<Clc<'a>>,
 }
 
+/// Owned device inventory, with the original firmware epoch and board.
+#[derive(Clone, Copy, Debug)]
+pub struct Inventory {
+    epoch: Epoch,
+    /// Reported device capabilities.
+    pub capabilities: Capabilities,
+    /// Board hardware selector when a CLC region is present.
+    pub board: Option<Encapsulation>,
+}
+
+impl Inventory {
+    /// Recover the borrowed configuration from the original retained
+    /// firmware image without reissuing capability or EEPROM commands.
+    ///
+    /// # Errors
+    /// Vendor table geometry or board selection is inconsistent.
+    pub fn configuration(self, ram: Ram<'_>) -> Result<Config<'_>, clc::Error> {
+        let clc = if let Some(board) = self.board {
+            Some(Clc::from_ram(ram, board)?.ok_or(clc::Error::Board)?)
+        } else {
+            if ram
+                .regions()
+                .any(|region| !region.downloadable() && region.kind == 2)
+            {
+                return Err(clc::Error::Board);
+            }
+            None
+        };
+        Ok(Config {
+            epoch: self.epoch,
+            capabilities: self.capabilities,
+            board: self.board,
+            clc,
+        })
+    }
+}
+
 impl<'a> Config<'a> {
     /// The firmware epoch that supplied this inventory.
     #[must_use = "use the validated protocol value"]
     pub const fn epoch(self) -> Epoch {
         self.epoch
+    }
+
+    /// Retain the discovered epoch and board independent of image borrows.
+    #[must_use = "retain the original validated inventory"]
+    pub const fn inventory(self) -> Inventory {
+        Inventory {
+            epoch: self.epoch,
+            capabilities: self.capabilities,
+            board: self.board,
+        }
     }
 
     /// Discover a boot-ready device, validate its board tables, and select
