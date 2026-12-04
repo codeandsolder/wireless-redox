@@ -38,6 +38,9 @@ mod mt7925_irq;
 #[path = "../adapter/mt7925_service.rs"]
 mod mt7925_service;
 
+#[allow(dead_code, reason = "compile-only MT7925 CQM ownership qualification")]
+#[path = "../adapter/mt7925_cqm.rs"]
+mod mt7925_cqm;
 #[allow(
     dead_code,
     reason = "compile-only MT7925 off-channel ownership qualification"

@@ -10,6 +10,7 @@ pub mod boot;
 pub mod capability;
 pub mod clc;
 pub mod control;
+pub mod cqm;
 pub mod descriptor;
 pub mod device_config;
 pub mod dma;

@@ -28,6 +28,7 @@ use super::{
         Bar, CommandRing, Fence, FragmentSlots, HardwareRing, LinuxTime, Prepared, ReceiveError,
         ReceiveQueue, Slots,
     },
+    mt7925_cqm,
     mt7925_inbox::{Events, Mailbox},
     mt7925_irq::{ControlPlane, Service},
     mt7925_offchannel::{self, Controller, EventRouter, Observer},
@@ -142,11 +143,28 @@ pub(crate) struct Context {
     inventory: Option<device_config::Inventory>,
     radio: regulatory::Regulatory,
     pub(crate) offchannel: Arc<Controller>,
+    pub(crate) cqm: Arc<mt7925_cqm::Controller>,
     channels: KBox<regulatory::Table>,
     policy_scratch: KVVec<u8>,
 }
 
 impl Context {
+    /// Compose both native event owners with the original station registry.
+    pub(crate) fn event_router<
+        E: mt7925_cqm::Observer,
+        T: Send + 'static,
+        C: super::mt7925_status::Delivery<T>,
+    >(
+        &self,
+        stations: &Arc<super::mt7925_station::Stations<T, C>>,
+        other: E,
+    ) -> mt7925_cqm::EventsFor<E, T, C> {
+        Controller::router(
+            &self.offchannel,
+            mt7925_cqm::Controller::router(&self.cqm, stations, other),
+        )
+    }
+
     pub(crate) const fn receive_extent(&self) -> NonZeroU16 {
         self.receive_extent
     }
@@ -456,6 +474,7 @@ impl<T> PreparedDevice<T> {
                 inventory: None,
                 radio: regulatory::Regulatory::new(epoch),
                 offchannel: Controller::allocate(epoch).map_err(Failure::Kernel)?,
+                cqm: mt7925_cqm::Controller::allocate(epoch).map_err(Failure::Kernel)?,
                 channels,
                 policy_scratch,
             },
