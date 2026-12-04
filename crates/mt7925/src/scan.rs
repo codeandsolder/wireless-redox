@@ -25,7 +25,11 @@ pub const EVENT: u8 = 0x0e;
 pub const MAX_CHANNELS: usize = 64;
 /// Maximum named SSIDs or RNR BSSID hints in one request.
 pub const MAX_FILTERS: usize = 10;
-const MAX_PAYLOAD: usize = u16::MAX as usize - UNIFIED_HEADER_LEN;
+/// Per-stream immediate-scan IE limit from the pinned firmware interface.
+pub const MAX_IMMEDIATE_IE_LEN: usize = 600;
+/// Maximum complete probe IE body supported by the Wave 7 scheduled-scan interface.
+pub const MAX_PROBE_IE_LEN: usize = 2304;
+pub(crate) const MAX_PAYLOAD: usize = u16::MAX as usize - UNIFIED_HEADER_LEN;
 const FIXED: usize = 4 + 20 + 368 + 136 + 12;
 
 /// A qualified 6 GHz reduced-neighbor-report BSSID hint.
@@ -53,6 +57,46 @@ pub struct Ies<'a> {
 impl<'a> Ies<'a> {
     const fn streams(self) -> [&'a [u8]; 4] {
         [self.common, self.ghz2, self.ghz5, self.ghz6]
+    }
+
+    pub(crate) fn extent(self, active: bool, max_stream: usize) -> Result<usize, Error> {
+        let mut len = 0_usize;
+        for ies in self.streams() {
+            if ies.is_empty() {
+                continue;
+            }
+            if ies.len() > max_stream || !active || Elements::new(ies).any(|record| record.is_err())
+            {
+                return Err(Error::Geometry);
+            }
+            len = len
+                .checked_add(8)
+                .and_then(|n| n.checked_add(ies.len()))
+                .ok_or(Error::Geometry)?;
+        }
+        if [self.ghz2, self.ghz5, self.ghz6]
+            .into_iter()
+            .any(|ies| self.common.len().saturating_add(ies.len()) > MAX_PROBE_IE_LEN)
+        {
+            return Err(Error::Geometry);
+        }
+        Ok(len)
+    }
+
+    pub(crate) fn append(self, out: &mut [u8], pos: &mut usize) -> Result<(), Error> {
+        for (band, ies) in self.streams().into_iter().enumerate() {
+            if ies.is_empty() {
+                continue;
+            }
+            let wire_len = u16::try_from(8 + ies.len()).map_err(|_| Error::Geometry)?;
+            out[*pos..*pos + 2].copy_from_slice(&13u16.to_le_bytes());
+            out[*pos + 2..*pos + 4].copy_from_slice(&wire_len.to_le_bytes());
+            out[*pos + 4..*pos + 6].copy_from_slice(&(wire_len - 8).to_le_bytes());
+            out[*pos + 6] = u8::try_from(band).map_err(|_| Error::Geometry)?;
+            out[*pos + 8..*pos + usize::from(wire_len)].copy_from_slice(ies);
+            *pos += usize::from(wire_len);
+        }
+        Ok(())
     }
 }
 
@@ -118,29 +162,12 @@ fn unicast(address: [u8; 6]) -> bool {
 
 impl Request<'_> {
     fn validate(&self, regulatory: &Regulatory) -> Result<usize, Error> {
-        if self.channels.is_empty()
-            || self.channels.len() > MAX_CHANNELS
-            || self.ssids.len() > MAX_FILTERS
-            || self.ssids.iter().any(|ssid| ssid.len() > 32)
-            || self.random_mac.is_some_and(|mac| !unicast(mac))
-        {
+        validate_channels(self.channels, regulatory, !self.ssids.is_empty())?;
+        validate_ssids(self.ssids)?;
+        if self.random_mac.is_some_and(|mac| !unicast(mac)) {
             return Err(Error::Geometry);
         }
         let active = !self.ssids.is_empty();
-        for (index, permit) in self.channels.iter().copied().enumerate() {
-            let channel = permit.channel();
-            if channel.width != Bandwidth::Mhz20
-                || band(channel.control.band).is_none()
-                || self.channels[..index]
-                    .iter()
-                    .any(|old| old.channel().control == channel.control)
-            {
-                return Err(Error::Geometry);
-            }
-            if !regulatory.current(permit) || active && permit.access() != Access::Initiate {
-                return Err(Error::Denied);
-            }
-        }
         let filters = match self.filter {
             Filter::Bssid(address) => {
                 if address != [0xff; 6] && !unicast(address) {
@@ -166,22 +193,7 @@ impl Request<'_> {
                 hints.len()
             }
         };
-        let mut len = FIXED + filters * 16;
-        for (index, ies) in self.ies.streams().into_iter().enumerate() {
-            if ies.is_empty() {
-                continue;
-            }
-            if index != 0 && ies.len() > usize::from(u8::MAX)
-                || !active
-                || Elements::new(ies).any(|record| record.is_err())
-            {
-                return Err(Error::Geometry);
-            }
-            len = len
-                .checked_add(8)
-                .and_then(|n| n.checked_add(ies.len()))
-                .ok_or(Error::Geometry)?;
-        }
+        let len = FIXED + filters * 16 + self.ies.extent(active, MAX_IMMEDIATE_IE_LEN)?;
         if len > MAX_PAYLOAD {
             return Err(Error::Geometry);
         }
@@ -201,13 +213,11 @@ impl Request<'_> {
         sequence: u8,
         output: &mut [u8],
     ) -> Result<usize, Error> {
-        if bss >= crate::station::BSS_COUNT || radio > 1 || sequence > 127 {
-            return Err(Error::Geometry);
-        }
+        let header = header(bss, radio, sequence)?;
         let len = self.validate(regulatory)?;
         let out = output.get_mut(..len).ok_or(Error::Output)?;
         out.fill(0);
-        out[..4].copy_from_slice(&[sequence | radio << 7, bss, 0, 0]);
+        out[..4].copy_from_slice(&header);
         let active = !self.ssids.is_empty();
         let mut req = [0; 16];
         req[0] = u8::from(active);
@@ -221,24 +231,7 @@ impl Request<'_> {
         }
         let mut pos = 4;
         append(out, &mut pos, 1, &req)?;
-        let mut ssids = [0; 364];
-        for (slot, ssid) in ssids[4..]
-            .as_chunks_mut::<36>()
-            .0
-            .iter_mut()
-            .zip(self.ssids.iter().copied().filter(|ssid| !ssid.is_empty()))
-        {
-            slot[..4].copy_from_slice(
-                &u32::try_from(ssid.len())
-                    .map_err(|_| Error::Geometry)?
-                    .to_le_bytes(),
-            );
-            slot[4..4 + ssid.len()].copy_from_slice(ssid);
-        }
-        ssids[1] = u8::try_from(self.ssids.iter().filter(|ssid| !ssid.is_empty()).count())
-            .map_err(|_| Error::Geometry)?;
-        ssids[0] = if ssids[1] == 0 { 1 } else { 4 };
-        append(out, &mut pos, 10, &ssids)?;
+        append_ssids(out, &mut pos, self.ssids, SsidMode::Immediate)?;
         match self.filter {
             Filter::Bssid(address) => append_bssid(out, &mut pos, address, None)?,
             Filter::Rnr(hints) => {
@@ -247,41 +240,110 @@ impl Request<'_> {
                 }
             }
         }
-        let mut channels = [0; 132];
-        channels[0] = 4;
-        channels[1] = u8::try_from(self.channels.len()).map_err(|_| Error::Geometry)?;
-        for (slot, permit) in channels[4..]
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(self.channels)
-        {
-            let channel = permit.channel().control;
-            slot[0] = band(channel.band).ok_or(Error::Geometry)?;
-            slot[1] = u8::try_from(channel.number).map_err(|_| Error::Geometry)?;
-        }
-        append(out, &mut pos, 12, &channels)?;
+        append_channels(out, &mut pos, self.channels)?;
         let mut misc = [0; 8];
         if let Some(address) = self.random_mac {
             misc[..6].copy_from_slice(&address);
         }
         append(out, &mut pos, 14, &misc)?;
-        for (band, ies) in self.ies.streams().into_iter().enumerate() {
-            if !ies.is_empty() {
-                let wire_len = u16::try_from(8 + ies.len()).map_err(|_| Error::Geometry)?;
-                out[pos..pos + 2].copy_from_slice(&13u16.to_le_bytes());
-                out[pos + 2..pos + 4].copy_from_slice(&wire_len.to_le_bytes());
-                out[pos + 4..pos + 6].copy_from_slice(&(wire_len - 8).to_le_bytes());
-                out[pos + 6] = u8::try_from(band).map_err(|_| Error::Geometry)?;
-                out[pos + 8..pos + usize::from(wire_len)].copy_from_slice(ies);
-                pos += usize::from(wire_len);
-            }
-        }
+        self.ies.append(out, &mut pos)?;
         Ok(pos)
     }
 }
 
-fn append(out: &mut [u8], pos: &mut usize, tag: u16, body: &[u8]) -> Result<(), Error> {
+pub(crate) const fn header(bss: u8, radio: u8, sequence: u8) -> Result<[u8; 4], Error> {
+    if bss >= crate::station::BSS_COUNT || radio > 1 || sequence > 127 {
+        return Err(Error::Geometry);
+    }
+    Ok([sequence | radio << 7, bss, 0, 0])
+}
+
+pub(crate) fn validate_channels(
+    channels: &[Permit],
+    regulatory: &Regulatory,
+    active: bool,
+) -> Result<(), Error> {
+    if channels.is_empty() || channels.len() > MAX_CHANNELS {
+        return Err(Error::Geometry);
+    }
+    for (index, permit) in channels.iter().copied().enumerate() {
+        let channel = permit.channel();
+        if channel.width != Bandwidth::Mhz20
+            || band(channel.control.band).is_none()
+            || channels[..index]
+                .iter()
+                .any(|old| old.channel().control == channel.control)
+        {
+            return Err(Error::Geometry);
+        }
+        if !regulatory.current(permit) || active && permit.access() != Access::Initiate {
+            return Err(Error::Denied);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_ssids(ssids: &[&[u8]]) -> Result<(), Error> {
+    if ssids.len() > MAX_FILTERS || ssids.iter().any(|ssid| ssid.len() > 32) {
+        return Err(Error::Geometry);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SsidMode {
+    Immediate,
+    Scheduled,
+}
+
+pub(crate) fn append_ssids(
+    out: &mut [u8],
+    pos: &mut usize,
+    ssids: &[&[u8]],
+    mode: SsidMode,
+) -> Result<(), Error> {
+    let mut body = [0; 364];
+    let mut count = 0;
+    for ssid in ssids
+        .iter()
+        .copied()
+        .filter(|ssid| mode == SsidMode::Scheduled || !ssid.is_empty())
+    {
+        let offset = 4 + count * 36;
+        body[offset..offset + 4].copy_from_slice(
+            &u32::try_from(ssid.len())
+                .map_err(|_| Error::Geometry)?
+                .to_le_bytes(),
+        );
+        body[offset + 4..offset + 4 + ssid.len()].copy_from_slice(ssid);
+        count += 1;
+    }
+    body[0] = if mode == SsidMode::Immediate && count == 0 {
+        1
+    } else {
+        4
+    };
+    body[1] = u8::try_from(count).map_err(|_| Error::Geometry)?;
+    append(out, pos, 10, &body)
+}
+
+pub(crate) fn append_channels(
+    out: &mut [u8],
+    pos: &mut usize,
+    channels: &[Permit],
+) -> Result<(), Error> {
+    let mut body = [0; 132];
+    body[0] = 4;
+    body[1] = u8::try_from(channels.len()).map_err(|_| Error::Geometry)?;
+    for (slot, permit) in body[4..].as_chunks_mut::<2>().0.iter_mut().zip(channels) {
+        let channel = permit.channel().control;
+        slot[0] = band(channel.band).ok_or(Error::Geometry)?;
+        slot[1] = u8::try_from(channel.number).map_err(|_| Error::Geometry)?;
+    }
+    append(out, pos, 12, &body)
+}
+
+pub(crate) fn append(out: &mut [u8], pos: &mut usize, tag: u16, body: &[u8]) -> Result<(), Error> {
     *pos += tlv::encode(tag, body, &mut out[*pos..])?;
     Ok(())
 }

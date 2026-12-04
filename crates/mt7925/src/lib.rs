@@ -35,6 +35,7 @@ pub mod rx_admission;
 pub mod rx_dispatch;
 pub mod rx_normalize;
 pub mod scan;
+pub mod scheduled;
 pub mod session;
 pub mod station;
 pub mod status;

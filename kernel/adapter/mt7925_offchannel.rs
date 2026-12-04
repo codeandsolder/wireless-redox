@@ -146,6 +146,38 @@ impl Controller {
         result.map(|()| prepared.ticket)
     }
 
+    /// Execute the independent scheduled enable under the same command
+    /// owner, preserving the configured ticket on unpublished failure.
+    pub(crate) fn enable<E: Observer, S: ReceiveSink, T, F>(
+        controller: &Arc<Self>,
+        engine: &Engine<EventRouter<E>, S, T, F>,
+        prepare: impl FnOnce(
+            &Mutex<Owner>,
+            &mut [u8],
+        ) -> core::result::Result<Prepared, offchannel::Error>,
+    ) -> core::result::Result<(), Failure> {
+        let _operation = controller.operation.lock();
+        let mut scratch = [0; 12];
+        let prepared = prepare(&controller.state, &mut scratch)?;
+        let result = Self::send(controller, engine, prepared, &scratch);
+        controller
+            .state
+            .lock()
+            .enable_result(prepared.ticket, outcome(&result))?;
+        result
+    }
+
+    pub(crate) fn take_scheduled(
+        &self,
+        registry: &Registry,
+        regulatory: &Regulatory,
+        ticket: Ticket,
+    ) -> bool {
+        self.state
+            .lock()
+            .take_scheduled(registry, regulatory, ticket)
+    }
+
     pub(crate) fn stop<E: Observer, S: ReceiveSink, T, F>(
         controller: &Arc<Self>,
         engine: &Engine<EventRouter<E>, S, T, F>,

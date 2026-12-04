@@ -12,7 +12,7 @@ use crate::{
     mcu::Command,
     regulatory::{Access, Permit, Regulatory},
     roc::{self, Grant, Purpose},
-    scan,
+    scan, scheduled,
     session::{Epoch, Event},
     station::{Kind, Outcome, Phase, Registry},
     status::Station,
@@ -77,8 +77,11 @@ impl From<roc::Error> for Error {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stage {
     Starting,
+    Configured,
+    Enabling,
     Running,
     Stopping,
+    StoppingConfigured,
     Draining,
     Faulted,
 }
@@ -92,6 +95,13 @@ struct Scan {
     done: bool,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Scheduled {
+    station: Station,
+    permit: Permit,
+    pending: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Granted {
     grant: Grant,
     expires_ms: u64,
@@ -100,6 +110,7 @@ struct Granted {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Operation {
     Scan(Scan),
+    Scheduled(Scheduled),
     Roc(roc::Prepared),
 }
 
@@ -118,11 +129,15 @@ impl Active {
         matches!(&self.operation, Operation::Scan(scan) if scan.done)
     }
     fn observed(&self) -> bool {
-        self.terminal() || self.abort_required || self.grants.iter().any(Option::is_some)
+        self.terminal()
+            || self.abort_required
+            || self.grants.iter().any(Option::is_some)
+            || matches!(&self.operation, Operation::Scheduled(scan) if scan.pending)
     }
     fn current(&self, regulatory: &Regulatory) -> bool {
         match &self.operation {
             Operation::Scan(scan) => regulatory.current(scan.permit),
+            Operation::Scheduled(scan) => regulatory.current(scan.permit),
             Operation::Roc(request) => request.current(regulatory),
         }
     }
@@ -206,6 +221,12 @@ pub enum Progress {
     Idle,
     /// Start command result is outstanding.
     Starting(Ticket),
+    /// Scheduled configuration accepted; global enable has not been published.
+    Configured(Ticket),
+    /// Scheduled global enable command outstanding.
+    Enabling(Ticket),
+    /// Firmware-owned recurring scan is active.
+    Scheduled(Ticket),
     /// Accepted immediate scan has not reported completion.
     Scanning(Ticket),
     /// Accepted ROC request still awaits one or more grants.
@@ -229,6 +250,8 @@ pub enum Termination {
     ScanComplete,
     /// Scan was canceled or completed after its deadline.
     ScanAborted,
+    /// Scheduled scan disabled and drained.
+    ScheduledStopped,
     /// Channel privilege released.
     RocReleased,
 }
@@ -257,8 +280,9 @@ pub struct Lease {
 pub struct Notice {
     /// Unsolicited country hint, including original third byte.
     pub country: Option<[u8; 3]>,
-    /// Scheduled-scan notification for a separate future owner.
-    pub scheduled: bool,
+    /// An admitted scheduled-result notification is pending for this ticket.
+    /// Take it from the owner under the current policy before delivery.
+    pub scheduled: Option<Ticket>,
 }
 
 /// Immediate scan target and bounded host timeout.
@@ -270,6 +294,15 @@ pub struct ScanTarget {
     pub radio: u8,
     /// Absolute monotonic operation deadline in milliseconds.
     pub deadline_ms: u64,
+}
+
+/// Exact interface and radio for a recurring scan.
+#[derive(Clone, Copy, Debug)]
+pub struct ScheduledTarget {
+    /// Active interface incarnation.
+    pub station: Station,
+    /// Firmware radio index.
+    pub radio: u8,
 }
 
 /// Serialized per-device off-channel lane.
@@ -331,6 +364,32 @@ impl Owner {
         }
     }
 
+    fn scan_target(
+        &self,
+        registry: &Registry,
+        station: Station,
+        channels: &[Permit],
+    ) -> Result<(u8, Permit), Error> {
+        if station.epoch != self.epoch {
+            return Err(Error::Target);
+        }
+        let record = registry.record(station).map_err(|_| Error::Target)?;
+        let Kind::Interface { bss } = record.kind else {
+            return Err(Error::Target);
+        };
+        if record.phase != Phase::Active {
+            return Err(Error::Target);
+        }
+        let permit = channels
+            .first()
+            .copied()
+            .ok_or(Error::Scan(scan::Error::Geometry))?;
+        if permit.generation().epoch() != self.epoch {
+            return Err(Error::Target);
+        }
+        Ok((bss, permit))
+    }
+
     /// Reserve an immediate scan on an active interface.
     ///
     /// # Errors
@@ -345,25 +404,11 @@ impl Owner {
         output: &mut [u8],
     ) -> Result<Prepared, Error> {
         let ticket = self.next()?;
+        if target.deadline_ms <= now_ms {
+            return Err(Error::Target);
+        }
         let station = target.station;
-        if station.epoch != self.epoch || target.deadline_ms <= now_ms {
-            return Err(Error::Target);
-        }
-        let record = registry.record(station).map_err(|_| Error::Target)?;
-        let Kind::Interface { bss } = record.kind else {
-            return Err(Error::Target);
-        };
-        if record.phase != Phase::Active {
-            return Err(Error::Target);
-        }
-        let permit = request
-            .channels
-            .first()
-            .copied()
-            .ok_or(Error::Scan(scan::Error::Geometry))?;
-        if permit.generation().epoch() != self.epoch {
-            return Err(Error::Target);
-        }
+        let (bss, permit) = self.scan_target(registry, station, request.channels)?;
         let sequence = ticket.serial.to_le_bytes()[0] & 127;
         let len = request.encode(regulatory, bss, target.radio, sequence, output)?;
         Ok(self.install(
@@ -379,6 +424,126 @@ impl Owner {
             scan::COMMAND,
             len,
         ))
+    }
+
+    /// Reserve the lane and encode a recurring scan configuration.
+    /// No result is published until the separate global enable succeeds.
+    ///
+    /// # Errors
+    /// Busy lane, invalid interface or policy, or short output.
+    pub fn prepare_scheduled(
+        &mut self,
+        registry: &Registry,
+        regulatory: &Regulatory,
+        target: ScheduledTarget,
+        request: &scheduled::Request<'_>,
+        output: &mut [u8],
+    ) -> Result<Prepared, Error> {
+        let ticket = self.next()?;
+        let station = target.station;
+        let (bss, permit) = self.scan_target(registry, station, request.channels)?;
+        let sequence = ticket.serial.to_le_bytes()[0] & 127;
+        let len = request.encode(regulatory, bss, target.radio, sequence, output)?;
+        Ok(self.install(
+            ticket,
+            &Operation::Scheduled(Scheduled {
+                station,
+                permit,
+                pending: false,
+            }),
+            0,
+            scan::COMMAND,
+            len,
+        ))
+    }
+
+    /// Encode global enable for the exact accepted configuration. Recheck
+    /// policy after the first command and retain ownership on failure.
+    ///
+    /// # Errors
+    /// Stale ticket, wrong phase, revoked policy or short output.
+    pub fn prepare_enable(
+        &mut self,
+        ticket: Ticket,
+        registry: &Registry,
+        regulatory: &Regulatory,
+        output: &mut [u8],
+    ) -> Result<Prepared, Error> {
+        let active = self.exact_mut(ticket)?;
+        if active.stage != Stage::Configured || active.abort_required {
+            return Err(Error::State);
+        }
+        if !active.current(regulatory) {
+            return Err(Error::Scan(scan::Error::Denied));
+        }
+        let Operation::Scheduled(scan) = &active.operation else {
+            return Err(Error::State);
+        };
+        if registry
+            .record(scan.station)
+            .ok()
+            .is_none_or(|record| record.phase != Phase::Active)
+        {
+            return Err(Error::Target);
+        }
+        let bytes = scheduled::enable(true);
+        output
+            .get_mut(..bytes.len())
+            .ok_or(Error::Output)?
+            .copy_from_slice(&bytes);
+        active.stage = Stage::Enabling;
+        Ok(Prepared {
+            ticket,
+            command: scan::COMMAND,
+            len: bytes.len(),
+        })
+    }
+
+    /// Record the separate enable result. An unpublished enable leaves
+    /// the accepted configuration owned and retryable; ambiguity faults.
+    ///
+    /// # Errors
+    /// Wrong ticket or phase.
+    pub fn enable_result(&mut self, ticket: Ticket, outcome: Outcome) -> Result<(), Error> {
+        let active = self.exact_mut(ticket)?;
+        if active.stage != Stage::Enabling {
+            return Err(Error::State);
+        }
+        active.stage = match outcome {
+            Outcome::Accepted => Stage::Running,
+            Outcome::Unpublished if !active.observed() => Stage::Configured,
+            _ => Stage::Faulted,
+        };
+        Ok(())
+    }
+
+    /// Consume one coalesced scheduled result for the exact live ticket.
+    /// Early results remain pending until enable succeeds; stopping or
+    /// policy revocation suppresses delivery.
+    #[must_use = "deliver only the admitted original scheduled result"]
+    pub fn take_scheduled(
+        &mut self,
+        registry: &Registry,
+        regulatory: &Regulatory,
+        ticket: Ticket,
+    ) -> bool {
+        let Ok(active) = self.exact_mut(ticket) else {
+            return false;
+        };
+        if active.stage != Stage::Running || active.abort_required || !active.current(regulatory) {
+            return false;
+        }
+        let Operation::Scheduled(scan) = &mut active.operation else {
+            return false;
+        };
+        if registry
+            .record(scan.station)
+            .ok()
+            .is_none_or(|record| record.phase != Phase::Active)
+        {
+            return false;
+        }
+        core::mem::take(&mut scan.pending)
     }
 
     /// Reserve a single- or multi-link privilege request, retaining all
@@ -437,7 +602,13 @@ impl Owner {
         }
         match outcome {
             Outcome::Accepted => {
-                active.stage = if active.terminal() {
+                active.stage = if matches!(active.operation, Operation::Scheduled(_)) {
+                    if active.abort_required {
+                        Stage::Faulted
+                    } else {
+                        Stage::Configured
+                    }
+                } else if active.terminal() {
                     Stage::Draining
                 } else {
                     Stage::Running
@@ -476,9 +647,30 @@ impl Owner {
                         active.stage = Stage::Draining;
                     }
                 }
+                let mut scheduled = None;
+                if completion.scheduled
+                    && let Some(active) = &mut self.active
+                    && let Operation::Scheduled(scan) = &mut active.operation
+                {
+                    match active.stage {
+                        Stage::Starting | Stage::Configured => {
+                            active.abort_required = true;
+                            if active.stage == Stage::Configured {
+                                active.stage = Stage::Faulted;
+                            }
+                        }
+                        Stage::Enabling | Stage::Running if !active.abort_required => {
+                            scan.pending = true;
+                            if active.stage == Stage::Running {
+                                scheduled = Some(active.ticket);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 Ok(Notice {
                     country: completion.country,
-                    scheduled: completion.scheduled,
+                    scheduled,
                 })
             }
             roc::EVENT => {
@@ -506,7 +698,12 @@ impl Owner {
         let ticket = active.ticket;
         match active.stage {
             Stage::Starting => Progress::Starting(ticket),
-            Stage::Stopping => Progress::Stopping(ticket),
+            Stage::Configured if active.abort_required || !active.current(regulatory) => {
+                Progress::StopRequired(ticket)
+            }
+            Stage::Configured => Progress::Configured(ticket),
+            Stage::Enabling => Progress::Enabling(ticket),
+            Stage::Stopping | Stage::StoppingConfigured => Progress::Stopping(ticket),
             Stage::Draining => Progress::Draining(ticket),
             Stage::Faulted => Progress::Faulted(ticket),
             Stage::Running => {
@@ -518,6 +715,10 @@ impl Owner {
                         Progress::StopRequired(ticket)
                     }
                     Operation::Scan(_) => Progress::Scanning(ticket),
+                    Operation::Scheduled(_) if active.abort_required => {
+                        Progress::StopRequired(ticket)
+                    }
+                    Operation::Scheduled(_) => Progress::Scheduled(ticket),
                     Operation::Roc(_) if active.abort_required || active.expired(now_ms) => {
                         Progress::StopRequired(ticket)
                     }
@@ -541,7 +742,9 @@ impl Owner {
     #[must_use = "schedule the next off-channel timeout"]
     pub fn next_deadline_ms(&self) -> Option<u64> {
         let active = self.active.as_ref()?;
-        if !matches!(active.stage, Stage::Starting | Stage::Running) {
+        if matches!(active.operation, Operation::Scheduled(_))
+            || !matches!(active.stage, Stage::Starting | Stage::Running)
+        {
             return None;
         }
         let expiry = active
@@ -615,6 +818,7 @@ impl Owner {
             .as_ref()
             .is_some_and(|active| match &active.operation {
                 Operation::Scan(scan) => scan.station == station,
+                Operation::Scheduled(scan) => scan.station == station,
                 Operation::Roc(request) => request.stations().any(|target| target == station),
             })
     }
@@ -626,12 +830,20 @@ impl Owner {
     /// Wrong ticket/phase or insufficient output.
     pub fn prepare_stop(&mut self, ticket: Ticket, output: &mut [u8]) -> Result<Prepared, Error> {
         let active = self.exact_mut(ticket)?;
-        if active.stage != Stage::Running {
+        if !matches!(active.stage, Stage::Running | Stage::Configured) {
             return Err(Error::State);
         }
         let (command, len) = match &active.operation {
             Operation::Scan(scan) => {
                 let bytes = scan::cancel(scan.bss, scan.sequence)?;
+                output
+                    .get_mut(..bytes.len())
+                    .ok_or(Error::Output)?
+                    .copy_from_slice(&bytes);
+                (scan::COMMAND, bytes.len())
+            }
+            Operation::Scheduled(_) => {
+                let bytes = scheduled::enable(false);
                 output
                     .get_mut(..bytes.len())
                     .ok_or(Error::Output)?
@@ -648,7 +860,11 @@ impl Owner {
             }
         };
         active.abort_required = true;
-        active.stage = Stage::Stopping;
+        active.stage = if active.stage == Stage::Configured {
+            Stage::StoppingConfigured
+        } else {
+            Stage::Stopping
+        };
         Ok(Prepared {
             ticket,
             command,
@@ -663,12 +879,13 @@ impl Owner {
     /// Wrong ticket or phase.
     pub fn stop_result(&mut self, ticket: Ticket, outcome: Outcome) -> Result<(), Error> {
         let active = self.exact_mut(ticket)?;
-        if active.stage != Stage::Stopping {
+        if !matches!(active.stage, Stage::Stopping | Stage::StoppingConfigured) {
             return Err(Error::State);
         }
         active.stage = match outcome {
             Outcome::Accepted => Stage::Draining,
             Outcome::Unpublished if active.terminal() => Stage::Draining,
+            Outcome::Unpublished if active.stage == Stage::StoppingConfigured => Stage::Configured,
             Outcome::Unpublished => Stage::Running,
             Outcome::Failed => Stage::Faulted,
         };
@@ -691,6 +908,7 @@ impl Owner {
                 Termination::ScanComplete
             }
             Operation::Scan(_) => Termination::ScanAborted,
+            Operation::Scheduled(_) => Termination::ScheduledStopped,
             Operation::Roc(_) => Termination::RocReleased,
         };
         self.active = None;

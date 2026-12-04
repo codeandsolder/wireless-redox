@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Compile the original pinned immediate scan and single-link ROC functions.
+// Compile the original pinned immediate/scheduled scan and single-link ROC functions.
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,6 +28,7 @@ typedef uint32_t __le32;
 #define CMD_CBW_20MHZ 0
 #define NL80211_SCAN_FLAG_RANDOM_ADDR 1
 #define MT76_HW_SCANNING 0
+#define MT76_HW_SCHED_SCANNING 1
 
 #include "definitions.inc"
 
@@ -41,6 +42,15 @@ struct cfg80211_scan_request {
     int n_ssids;
     unsigned int n_channels, n_6ghz_params, flags;
     u8 bssid[6], mac_addr[6], mac_addr_mask[6];
+};
+struct cfg80211_match_set { struct cfg80211_ssid ssid; int32_t rssi_thold; };
+struct cfg80211_sched_scan_plan { unsigned int interval, iterations; };
+struct cfg80211_sched_scan_request {
+    struct ieee80211_channel **channels;
+    struct cfg80211_ssid ssids[10];
+    struct cfg80211_match_set match_sets[16];
+    struct cfg80211_sched_scan_plan scan_plans[10];
+    unsigned int n_channels, n_ssids, n_match_sets, n_scan_plans, flags;
 };
 struct ieee80211_scan_ies { const u8 *ies[4]; u32 len[4]; };
 struct ieee80211_scan_request { struct cfg80211_scan_request req; struct ieee80211_scan_ies ies; };
@@ -71,8 +81,15 @@ static void ieee80211_scan_completed(void *hw, const struct cfg80211_scan_info *
 }
 static struct sk_buff *mt76_mcu_msg_alloc(struct mt76_dev *dev, const void *unused, size_t len)
 {
-    struct sk_buff *skb = calloc(1,sizeof(*skb)+len);
-    if (skb) skb->capacity=len;
+    // MT7925 PCI headroom is a 64-byte legacy MCU header.
+    // Linux SKB_HEAD_ALIGN rounds that extent to a cache line before
+    // kmalloc rounding. Model this lower bound, rather than assuming an
+    // exact-size allocation. The pinned scheduled function undercounts
+    // its IE body; this permits the small parity fixture without hiding
+    // larger overruns or changing the extracted encoder.
+    size_t capacity=ALIGN(len+64,64)-64;
+    struct sk_buff *skb = calloc(1,sizeof(*skb)+capacity);
+    if (skb) skb->capacity=capacity;
     return skb;
 }
 static void *skb_put(struct sk_buff *skb, size_t bytes)
@@ -168,6 +185,46 @@ int main(void)
         for (unsigned int type=0;type<=4;type++) {
             if (mt7925_mcu_set_roc(&roc_phy,&bss,&channels[band],500,(enum mt7925_roc_req)type,255)) return EXIT_FAILURE;
             if (mt7925_mcu_abort_roc(&roc_phy,&bss,255)) return EXIT_FAILURE;
+        }
+    }
+    _Static_assert(sizeof(struct scan_sched_req)==28,"scheduled interval size");
+    _Static_assert(sizeof(struct scan_sched_ssid_match_sets)==648,"scheduled match size");
+    _Static_assert(sizeof(struct scan_sched_enable)==8,"scheduled toggle size");
+    for (unsigned int band=0;band<3;band++) {
+        for (unsigned int mode=0;mode<3;mode++) {
+            for (unsigned int random=0;random<2;random++) {
+                struct ieee80211_vif vif={.drv_priv={{.scan_seq_num=126,.band_idx=1,.idx=2}}};
+                struct cfg80211_sched_scan_request req={0};
+                struct ieee80211_scan_ies ies={0};
+                req.channels=&selected[band];
+                req.n_channels=1;
+                req.n_ssids=mode==2?2:mode;
+                if (mode==2) {
+                    req.ssids[1].ssid_len=4;
+                    memcpy(req.ssids[1].ssid,"test",4);
+                }
+                req.n_scan_plans=mode==2?10:1;
+                for (unsigned int i=0;i<req.n_scan_plans;i++)
+                    req.scan_plans[i].interval=i==9?65535:10+30*i;
+                req.n_match_sets=mode==2?16:mode;
+                for (unsigned int i=0;i<req.n_match_sets;i++) {
+                    req.match_sets[i].rssi_thold=i==15?INT32_MIN:-75-(int32_t)i;
+                    if (i%2==0) {
+                        req.match_sets[i].ssid.ssid_len=4;
+                        memcpy(req.match_sets[i].ssid.ssid,"test",4);
+                    }
+                }
+                req.flags=random?NL80211_SCAN_FLAG_RANDOM_ADDR:0;
+                if (mode) {
+                    ies.ies[channels[band].band]=ie;
+                    ies.len[channels[band].band]=sizeof(ie);
+                }
+                if (mt7925_mcu_sched_scan_req(&phy,&vif,&req,&ies)) return EXIT_FAILURE;
+                if (mt7925_mcu_sched_scan_enable(&phy,&vif,true)) return EXIT_FAILURE;
+                if (!test_bit(MT76_HW_SCHED_SCANNING,&phy.state)) return EXIT_FAILURE;
+                if (mt7925_mcu_sched_scan_enable(&phy,&vif,false)) return EXIT_FAILURE;
+                if (test_bit(MT76_HW_SCHED_SCANNING,&phy.state)) return EXIT_FAILURE;
+            }
         }
     }
     return fflush(stdout)==EOF ? EXIT_FAILURE : EXIT_SUCCESS;
