@@ -773,15 +773,36 @@ exhaustion is reported and drops the affected MPDU, never leaking its DMA
 owner. No packet copying or allocation is required in the NAPI assembly
 path. The sink receives complete original scatter captures, not fabricated
 802.11 frames for hardware-decapped payloads.
-Monitor filter activation, on-air reconstruction of decapped payloads,
-radiotap construction and production capture delivery remain separate work. `scripts/monitor-parity.sh` extracts the original
+The raw-capture sink now receives a native radiotap prefix generated
+synchronously from the same completed PPDU and its matching hardware user.
+The shared IEEE 802.11 radiotap encoder handles relative alignment, zero
+padding, checked 16-bit lengths, legacy rate, HT MCS, VHT, HE/HE-MU,
+A-MPDU status and variable-sized EHT/U-SIG TLVs. No captured payload is
+copied or interpreted as ordinary data RX; corrupt frames remain observable.
+ath12k translates the actual L-SIG rate code, per-user PHY, channel number
+with frequency-qualified band, timing and original error flags. RSSI
+calibration and FCS extent convention are explicit radio-local sink policy;
+unknown FCS provenance or non-raw decapsulation returns a typed output error
+alongside the original scatter capture. Native-Wi-Fi reconstruction cannot
+be inferred from the eight-byte hardware prefix alone.
+The U-SIG mapping preserves both 320 MHz placements, observed validate
+and disregard bits, and converts hardware integrity-pass to BAD_USIG_CRC
+with the correct polarity. It uses all six TB disregard bits, correcting the
+five-bit mask in the pinned kernel header (see
+https://radiotap.org/fields/U-SIG.html). Undefined PHY versions or UL/DL
+and compression-mode combinations retain common metadata only.
+HE reports qualified per-user fields, including NSTS and GI; full HE-SIG
+and EHT-SIG aggregation, extended-SU discrimination and RU/STA-ID radiotap
+metadata remain separate work. Monitor filter activation, reconstruction of
+decapped captures, production delivery and hardware FCS/RSSI qualification
+remain integration gates. `scripts/monitor-parity.sh` extracts the original
 descriptor structures, masks and capture extent definitions from pinned
 backports-7.2 and compares 102,400 vectors plus 64 embedded references.
 Firmware does not provide an ID generation, so rotation reduces immediate
 reuse but cannot itself distinguish arbitrary delayed duplicate IDs.
 
 The monitor telemetry decoder handles PPDU start, combined RSSI, end timing,
-common PHY, per-user PHY and terminal user statistics using the original
+common PHY, legacy L-SIG, HE-SIG-A, EHT U-SIG, per-user PHY and terminal user statistics using the original
 Wave 7 HAL structures. Each six-bit user index retains independent counters,
 validity-qualified header fields, extended FCS bitmaps and per-80 MHz RU
 allocations. Extended records may arrive before the base record. Completed
@@ -792,7 +813,9 @@ NAPI stack. Malformed or contradictory telemetry suppresses only that
 report without preventing retirement of embedded capture cookies.
 The monitor oracle additionally compares 256 patterns across seven original
 telemetry structures (1,792 records), plus 256 MPDU/MSDU pattern pairs
-and the embedded capture flags and prefix offset.
+and the embedded capture flags and prefix offset. A further 16,384 U-SIG
+patterns compare the original HAL and radiotap masks with spec-correct
+TB disregard width, validation bits and integrity polarity.
 
 `dp_hw` requires the QMI-provided CMEM aperture and exact WMI hardware plan
 before programming cookie-conversion registers and four REO destination rings.

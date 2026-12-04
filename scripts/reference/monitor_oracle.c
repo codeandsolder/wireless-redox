@@ -220,6 +220,71 @@ static void mpdu_vectors(void)
     }
 }
 
+/* U-SIG has distinct packed hardware and radiotap layouts. The output
+ * uses the on-air field values, not the C consumer's forced validate bits.
+ * TB disregard is six bits per the radiotap.org U-SIG specification;
+ * the pinned kernel enum is one bit short. CRC error is !integrity_pass.
+ */
+#define SET(mask, value) (((u32)(value) << __builtin_ctzll(mask)) & (u32)(mask))
+#define MAP(source, target, word) SET(target, GET(source, word))
+static void usig_vectors(void)
+{
+    for (u32 seed = 0; seed < 16384; seed++) {
+        struct hal_mon_usig_hdr input;
+        fill_words(&input, sizeof(input), seed);
+        /* Enumerate every combination of version, UL/DL and PPDU type
+         * while varying every other original HAL field. */
+        const u32 first = (le32toh(input.cmn.info0) & ~(UINT32_C(7) | BIT(6))) |
+                          (seed & 7) | (((seed >> 3) & 1) << 6);
+        const u32 second = (le32toh(input.non_cmn.mu.info0) & ~UINT32_C(3)) |
+                           ((seed >> 4) & 3);
+        u32 common = IEEE80211_RADIOTAP_EHT_USIG_COMMON_PHY_VER_KNOWN |
+                     IEEE80211_RADIOTAP_EHT_USIG_COMMON_BW_KNOWN |
+                     IEEE80211_RADIOTAP_EHT_USIG_COMMON_UL_DL_KNOWN |
+                     IEEE80211_RADIOTAP_EHT_USIG_COMMON_BSS_COLOR_KNOWN |
+                     IEEE80211_RADIOTAP_EHT_USIG_COMMON_TXOP_KNOWN |
+                     MAP(HAL_RX_USIG_CMN_INFO0_PHY_VERSION, IEEE80211_RADIOTAP_EHT_USIG_COMMON_PHY_VER, first) |
+                     MAP(HAL_RX_USIG_CMN_INFO0_BW, IEEE80211_RADIOTAP_EHT_USIG_COMMON_BW, first) |
+                     MAP(HAL_RX_USIG_CMN_INFO0_UL_DL, IEEE80211_RADIOTAP_EHT_USIG_COMMON_UL_DL, first) |
+                     MAP(HAL_RX_USIG_CMN_INFO0_BSS_COLOR, IEEE80211_RADIOTAP_EHT_USIG_COMMON_BSS_COLOR, first) |
+                     MAP(HAL_RX_USIG_CMN_INFO0_TXOP, IEEE80211_RADIOTAP_EHT_USIG_COMMON_TXOP, first);
+        if (!GET(HAL_RX_USIG_MU_INFO0_RX_INTEG_CHECK_PASS, second))
+            common |= IEEE80211_RADIOTAP_EHT_USIG_COMMON_BAD_USIG_CRC;
+        u32 value = 0, mask = 0;
+        const u32 mode = GET(HAL_RX_USIG_MU_INFO0_PPDU_TYPE_COMP_MODE, second);
+        const bool ul = GET(HAL_RX_USIG_CMN_INFO0_UL_DL, first);
+        if (GET(HAL_RX_USIG_CMN_INFO0_PHY_VERSION, first) == 0) {
+            if (ul && mode == 0) {
+                value = MAP(HAL_RX_USIG_CMN_INFO0_DISREGARD, GENMASK(5, 0), first) |
+                    MAP(HAL_RX_USIG_TB_INFO0_PPDU_TYPE_COMP_MODE, IEEE80211_RADIOTAP_EHT_USIG2_TB_B0_B1_PPDU_TYPE, second) |
+                    MAP(HAL_RX_USIG_TB_INFO0_VALIDATE, IEEE80211_RADIOTAP_EHT_USIG2_TB_B2_VALIDATE, second) |
+                    MAP(HAL_RX_USIG_TB_INFO0_SPATIAL_REUSE_1, IEEE80211_RADIOTAP_EHT_USIG2_TB_B3_B6_SPATIAL_REUSE_1, second) |
+                    MAP(HAL_RX_USIG_TB_INFO0_SPATIAL_REUSE_2, IEEE80211_RADIOTAP_EHT_USIG2_TB_B7_B10_SPATIAL_REUSE_2, second) |
+                    MAP(HAL_RX_USIG_TB_INFO0_DISREGARD_1, IEEE80211_RADIOTAP_EHT_USIG2_TB_B11_B15_DISREGARD, second) |
+                    MAP(HAL_RX_USIG_TB_INFO0_CRC, IEEE80211_RADIOTAP_EHT_USIG2_TB_B16_B19_CRC, second) |
+                    MAP(HAL_RX_USIG_TB_INFO0_TAIL, IEEE80211_RADIOTAP_EHT_USIG2_TB_B20_B25_TAIL, second);
+                mask = UINT32_MAX;
+            } else if ((!ul && mode <= 2) || (ul && mode == 1)) {
+                value = MAP(HAL_RX_USIG_CMN_INFO0_DISREGARD, IEEE80211_RADIOTAP_EHT_USIG1_MU_B20_B24_DISREGARD, first) |
+                    MAP(HAL_RX_USIG_CMN_INFO0_VALIDATE, IEEE80211_RADIOTAP_EHT_USIG1_MU_B25_VALIDATE, first) |
+                    MAP(HAL_RX_USIG_MU_INFO0_PPDU_TYPE_COMP_MODE, IEEE80211_RADIOTAP_EHT_USIG2_MU_B0_B1_PPDU_TYPE, second) |
+                    MAP(HAL_RX_USIG_MU_INFO0_VALIDATE_1, IEEE80211_RADIOTAP_EHT_USIG2_MU_B2_VALIDATE, second) |
+                    MAP(HAL_RX_USIG_MU_INFO0_PUNC_CH_INFO, IEEE80211_RADIOTAP_EHT_USIG2_MU_B3_B7_PUNCTURED_INFO, second) |
+                    MAP(HAL_RX_USIG_MU_INFO0_VALIDATE_2, IEEE80211_RADIOTAP_EHT_USIG2_MU_B8_VALIDATE, second) |
+                    MAP(HAL_RX_USIG_MU_INFO0_EHT_SIG_MCS, IEEE80211_RADIOTAP_EHT_USIG2_MU_B9_B10_SIG_MCS, second) |
+                    MAP(HAL_RX_USIG_MU_INFO0_NUM_EHT_SIG_SYM, IEEE80211_RADIOTAP_EHT_USIG2_MU_B11_B15_EHT_SIG_SYMBOLS, second) |
+                    MAP(HAL_RX_USIG_MU_INFO0_CRC, IEEE80211_RADIOTAP_EHT_USIG2_MU_B16_B19_CRC, second) |
+                    MAP(HAL_RX_USIG_MU_INFO0_TAIL, IEEE80211_RADIOTAP_EHT_USIG2_MU_B20_B25_TAIL, second);
+                mask = UINT32_MAX;
+            }
+        }
+        EMIT(common); EMIT(value); EMIT(mask);
+        puts("");
+    }
+}
+#undef MAP
+#undef SET
+
 int main(void)
 {
     source_vectors();
@@ -227,5 +292,6 @@ int main(void)
     status_vectors();
     telemetry_vectors();
     mpdu_vectors();
+    usig_vectors();
     return ferror(stdout) ? 1 : 0;
 }

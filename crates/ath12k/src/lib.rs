@@ -34,6 +34,7 @@ pub mod mgmt_tx;
 pub mod mmio;
 pub mod monitor;
 pub mod monitor_mpdu;
+pub mod monitor_output;
 pub mod monitor_status;
 pub mod monitor_telemetry;
 pub mod peer;

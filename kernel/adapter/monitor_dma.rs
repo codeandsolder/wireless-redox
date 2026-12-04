@@ -13,6 +13,7 @@ use wireless_ath12k::{
     dp_service::{Pending, Progress, WorkError},
     monitor::{self, Buffer, Event, RefillStop},
     monitor_mpdu::{self, Frame, MsduRecord, Segment},
+    monitor_output::{self, Policy},
     monitor_status::{self, Cursor, Delivery},
     monitor_telemetry::{self, User},
     platform_lifecycle::{GroupDrained, Quiesced},
@@ -184,6 +185,7 @@ impl Owner {
     pub(crate) fn poll(
         &mut self,
         limit: u32,
+        policy: Policy,
         mut deliver: impl FnMut(Delivery<'_>),
     ) -> core::result::Result<Progress, WorkError<Error>> {
         let fail = |reason, packets| WorkError { reason, packets };
@@ -224,14 +226,23 @@ impl Owner {
                 };
                 cursor
                     .visit(record, bytes, |event| {
-                        if let Some(report) = telemetry.observe(users, event) {
+                        let completed = telemetry.observe(users, event);
+                        if let Some(report) = completed {
                             deliver(Delivery::Telemetry(report));
                         }
+                        let phy = match completed {
+                            Some(monitor_telemetry::Completed::Report(report)) => Some(report),
+                            _ => None,
+                        };
                         assembly.observe(event, |report| {
+                            let mut header = [0; monitor_output::HEADER_BYTES];
                             for (frame, parts) in report.frames() {
+                                let radiotap =
+                                    monitor_output::encode(frame, phy, policy, &mut header);
                                 deliver(Delivery::Mpdu {
                                     frame,
                                     parts: &parts,
+                                    radiotap,
                                 });
                             }
                             deliver(Delivery::Assembly(report.summary));

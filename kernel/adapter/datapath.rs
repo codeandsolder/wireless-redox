@@ -337,6 +337,8 @@ pub(crate) trait Sink<T>: Send + Sync + 'static {
     fn exception_invalid(&self);
     fn reo(&self, result: core::result::Result<reo::Completion<reo::Ticket>, StatusFailure>);
     fn reo_aborted(&self, aborted: reo::Aborted<reo::Ticket>);
+    /// Radio-local FCS and RSSI interpretation for monitor output.
+    fn monitor_policy(&self) -> wireless_ath12k::monitor_output::Policy;
     /// Validated PPDU status and synchronized capture records in descriptor order.
     /// No borrowing of the original DMA pages escapes this callback.
     fn monitor(&self, delivery: wireless_ath12k::monitor_status::Delivery<'_>);
@@ -1297,7 +1299,9 @@ impl<T: Send + 'static, S: Sink<T>> dp_service::Io for Access<'_, T, S> {
                     .map_err(|error| failure(error, 0))?,
             }),
             Work::RxMonitor => self.lane(&radio.monitor, |_, monitor| {
-                monitor.poll(limit, |delivery| radio.sink.monitor(delivery))
+                monitor.poll(limit, radio.sink.monitor_policy(), |delivery| {
+                    radio.sink.monitor(delivery)
+                })
             }),
         }
     }
