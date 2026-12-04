@@ -432,6 +432,22 @@ impl Gate {
         Ok(())
     }
 
+    /// Open with an initial snapshot of every active group. Keep physical
+    /// lines masked until all corresponding snapshots have been serviced.
+    /// # Errors
+    /// Rejects an already opened or closed gate.
+    pub fn start_poll(&mut self, io: &mut impl Io) -> Result<Batch, Error> {
+        if self.phase != Phase::Initial {
+            return Err(Error::State);
+        }
+        self.phase = Phase::Open;
+        let result = self.claim(self.inventory.active, io);
+        if result.is_err() {
+            self.phase = Phase::Initial;
+        }
+        result
+    }
+
     fn claim(&mut self, groups: u16, io: &mut impl Io) -> Result<Batch, Error> {
         let mut queued = [const { None }; COUNT];
         if self.phase != Phase::Open {

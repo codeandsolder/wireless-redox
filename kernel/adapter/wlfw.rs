@@ -29,7 +29,7 @@ use super::{
     irq_lock::{IrqSave, flush},
     platform_resources,
     qrtr::{self, Socket, Wake},
-    remoteproc, spt,
+    remoteproc,
     wlfw_files::{File, Files},
     wlfw_group,
 };
@@ -79,16 +79,11 @@ pub(crate) trait Control: Send + 'static {
     fn host_settings(&self) -> HostSettings<'_>;
     fn target(&mut self, target: TargetResponse<'_>) -> Result;
     type Protocol: htc::Protocol;
-    /// Progress upper-layer WMI/HTT setup or runtime operations using
-    /// the original live HIF. Runs under the group publication gate: do not
-    /// reenter the group or join callbacks. Return true only if another pass
-    /// can progress.
-    fn runtime(
-        &mut self,
-        hif: &hif_start::Owner<Self::Protocol>,
-        cookies: &spt::ArmedGroup,
-        pools: &Arc<super::datapath::Pools>,
-    ) -> Result<bool>;
+    /// Progress upper-layer operations only after all native WMI/HTT,
+    /// packet, LMAC and NAPI startup steps have completed across the group.
+    /// Runs under the group publication gate: do not reenter it or join
+    /// callbacks. Return true only if another pass can progress.
+    fn runtime(&mut self, hif: &hif_start::Owner<Self::Protocol>) -> Result<bool>;
     /// Explicit RX decapsulation policy; independent of factory-test metadata.
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap;
     fn logging(&self) -> bool;
@@ -322,13 +317,7 @@ impl<C: Control> Engine<C> {
                     hif_start::Progress::Advanced => Ok(true),
                     hif_start::Progress::Runtime => self
                         .group
-                        .startup(boot.identity().boot, |group, _| {
-                            self.control.runtime(
-                                &self.hif,
-                                group.cookies().ok_or(EINVAL)?,
-                                group.pools().ok_or(EINVAL)?,
-                            )
-                        })?
+                        .startup(boot.identity().boot, |_, _| self.control.runtime(&self.hif))?
                         .map_err(Failure::Kernel),
                 };
             }

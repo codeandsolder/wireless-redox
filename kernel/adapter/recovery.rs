@@ -17,8 +17,7 @@ use wireless_ath12k::{
 };
 
 use super::{
-    datapath, firmware_memory, hif_start, htc, napi, peer_group, platform_resources, remoteproc,
-    wlfw, wlfw_group,
+    firmware_memory, hif_start, htc, peer_group, platform_resources, remoteproc, wlfw, wlfw_group,
 };
 
 /// Bus-specific resources and callbacks not owned by CE/NAPI.
@@ -38,56 +37,36 @@ pub(crate) trait Platform {
 
 /// Device-local runtime. Optional owners represent partial startup, not
 /// alternative paths: each successfully acquired owner must be transferred.
-pub(crate) struct Parts<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> {
+pub(crate) struct Parts<P: htc::Protocol> {
     pub qmi: Option<Arc<dyn wlfw::Callbacks<P>>>,
     pub hif: Option<hif_start::Owner<P>>,
-    pub radio: Option<Arc<datapath::Radio<T, S>>>,
-    pub napi: Option<napi::Irqs<Arc<datapath::Radio<T, S>>>>,
 }
 
-impl<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Parts<P, T, S> {
+impl<P: htc::Protocol> Parts<P> {
     fn matches(&self, firmware: &remoteproc::UserPd, shared: &GroupResources) -> bool {
-        let boot = firmware.boot();
-        if self.hif.as_ref().is_some_and(|hif| hif.boot() != boot) {
-            return false;
-        }
-        if let Some(radio) = &self.radio {
-            if radio.boot() != boot || !shared.wlfw.uses_pools(&|pools| radio.uses_pools(pools)) {
-                return false;
-            }
-        }
-        if let Some(napi) = &self.napi {
-            if !self.hif.as_ref().is_some_and(|hif| {
-                hif.with_interrupts(|interrupts| napi.uses_interrupts(interrupts)) == Some(true)
-            }) || !self
-                .radio
-                .as_ref()
-                .is_some_and(|radio| Arc::ptr_eq(radio, napi.service()))
-            {
-                return false;
-            }
-        }
-        true
+        self.hif
+            .as_ref()
+            .is_none_or(|hif| hif.boot() == firmware.boot() && hif.uses_group(&shared.wlfw))
     }
 }
 
 /// Physical member, retaining every acquired owner until fenced release.
 /// Dropping an incomplete recovery deliberately retains the original
 /// binding rather than freeing possibly hardware-visible resources.
-pub(crate) struct Device<B, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> {
+pub(crate) struct Device<B, P: htc::Protocol> {
     platform: ManuallyDrop<B>,
     resources: ManuallyDrop<Option<platform_resources::Owner>>,
-    parts: ManuallyDrop<Parts<P, T, S>>,
+    parts: ManuallyDrop<Parts<P>>,
     firmware: ManuallyDrop<remoteproc::UserPd>,
     released: bool,
 }
 
-impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Device<B, P, T, S> {
+impl<B: Platform, P: htc::Protocol> Device<B, P> {
     pub(crate) fn new(
         platform: B,
         resources: platform_resources::Owner,
         firmware: remoteproc::UserPd,
-        parts: Parts<P, T, S>,
+        parts: Parts<P>,
     ) -> Self {
         Self {
             platform: ManuallyDrop::new(platform),
@@ -102,9 +81,6 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
         if let Some(qmi) = &self.parts.qmi {
             qmi.close();
         }
-        if let Some(radio) = &self.parts.radio {
-            radio.close_admission();
-        }
         if let Some(hif) = &self.parts.hif {
             hif.close()?;
         }
@@ -114,9 +90,6 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
     fn mask(&mut self) -> Result {
         if let Some(hif) = &self.parts.hif {
             hif.mask()?;
-        }
-        if let Some(napi) = &self.parts.napi {
-            napi.close();
         }
         self.platform.mask()
     }
@@ -128,24 +101,11 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
         if let Some(hif) = &self.parts.hif {
             hif.join()?;
         }
-        if let Some(napi) = &mut self.parts.napi {
-            napi.join()?;
-        }
-        if self
-            .parts
-            .radio
-            .as_ref()
-            .is_some_and(|radio| !radio.admission_drained())
-        {
-            return Err(EBUSY);
-        }
         self.platform.join()
     }
 }
 
-impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> DeviceOps
-    for Device<B, P, T, S>
-{
+impl<B: Platform, P: htc::Protocol> DeviceOps for Device<B, P> {
     type Error = Error;
 
     fn boot(&self) -> BootIdentity {
@@ -181,9 +141,6 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
         if let Some(hif) = &self.parts.hif {
             hif.drain(proof)?;
         }
-        if let Some(radio) = &self.parts.radio {
-            radio.drain(proof)?;
-        }
         self.platform.drain(proof)
     }
 
@@ -194,16 +151,12 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
         if self.released {
             return Ok(());
         }
-        if let Some(radio) = &self.parts.radio {
-            radio.release(proof)?;
-        }
-        // Registration destruction joins and unregisters the original
-        // physical IRQs before releasing their actual allocated domain.
+        // The HIF releases its native NAPI and CE registrations before
+        // releasing the actual interrupt domain.
         drop(self.parts.qmi.take());
-        drop(self.parts.napi.take());
-        drop(self.parts.radio.take());
         if let Some(hif) = &self.parts.hif {
-            // SAFETY: all original NAPI registrations were destroyed above.
+            // SAFETY: the HIF retains and retires its own DP/NAPI registrations.
+            // All external register users are joined and fenced.
             unsafe { hif.release(proof) }?;
         }
         drop(self.parts.hif.take());
@@ -219,7 +172,7 @@ impl<B: Platform, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Dev
     }
 }
 
-impl<B, P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Drop for Device<B, P, T, S> {
+impl<B, P: htc::Protocol> Drop for Device<B, P> {
     fn drop(&mut self) {
         if self.released {
             // SAFETY: all original callbacks and resources are retired.
@@ -351,21 +304,15 @@ impl<U> Drop for Shared<U> {
     }
 }
 
-pub(crate) type Group<B, P, T, S, U> = OwnedRecovery<Device<B, P, T, S>, Shared<U>>;
+pub(crate) type Group<B, P, U> = OwnedRecovery<Device<B, P>, Shared<U>>;
 
 /// Bind the concrete Linux owners to the sole group recovery cursor.
 /// Failed preflight leaves every original resource in its input slot.
-pub(crate) fn bind<
-    B: Platform,
-    P: htc::Protocol,
-    T: Send + 'static,
-    S: datapath::Sink<T>,
-    U: GroupUpper,
->(
+pub(crate) fn bind<B: Platform, P: htc::Protocol, U: GroupUpper>(
     inventory: &Inventory,
-    devices: &mut Option<[Option<Device<B, P, T, S>>; MAX_DEVICES]>,
+    devices: &mut Option<[Option<Device<B, P>>; MAX_DEVICES]>,
     shared: &mut Option<Shared<U>>,
-) -> Result<Group<B, P, T, S, U>> {
+) -> Result<Group<B, P, U>> {
     let resources = &shared.as_ref().ok_or(EINVAL)?.resources;
     let devices_ref = devices.as_ref().ok_or(EINVAL)?;
     let first = devices_ref.iter().flatten().next().ok_or(EINVAL)?;

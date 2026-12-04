@@ -695,14 +695,49 @@ five-second native allocation retry budget; no LMAC setup or upper-layer
 runtime assembly is authorized before the full group is primed.
 
 UMAC worker claims and the shared LMAC write-pointer owner survive across
-startup passes. The assembly callback receives the original bound device,
-remaining ring slots and persistent claims. Group recovery closes, drains
-and releases the actual pool or its partial origins through the existing
-WLFW group handle, not a separately captured pool snapshot. Unbound ring
-storage and the WRP owner remain with HIF until the group fence. Remaining
-device-local destination/TX/REO/monitor ownership, LMAC publication and
-NAPI admission follow this barrier; the startup callback does not prove
-that packets are operational.
+startup passes. The native HIF now assembles the original TCL, TX completion,
+REO command/status/exception/destination, RX release, reinjection and monitor
+workers into a retained local runtime. All claims remain reachable on partial
+failure; the worker inventory and temporary refill batches use heap-backed
+storage, not by-value stack handoffs. The group pool supplies the original
+origin RX/link/idle owners. All members bind their local workers, prime monitor
+buffers and register masked NAPI IRQs before any LMAC command is published.
+All four LMAC commands advance on successful CE publication, not a firmware
+acknowledgment. All members complete that sequence before any NAPI gate opens.
+Each gate atomically queues every active group's initial snapshot while its
+physical vectors remain masked; a shared vector rearms only after every
+associated group finishes. Only after every member enables NAPI may the
+upper-layer runtime callback access the live HIF/controller/radio/lookup.
+This establishes concrete native ownership and startup ordering, not physical
+packet or firmware qualification.
+
+Recovery closes group and local admission, masks and joins the original
+runtime, drains device-local packet/command/monitor owners and then shared
+origins, and releases coherent storage and IRQ registrations only with the
+group fence. Unclaimed storage and the WRP owner remain with HIF throughout.
+No independently captured runtime or pool snapshot is accepted. A newly
+admitted TX, REO or NAPI operation requires both local and group admission;
+already admitted work retains its ownership until retirement.
+
+Monitor DMA follows backports `dp_mon.c`, `wifi7/dp_mon.c` and
+`wifi7/hal_desc.h`: the 16-byte source contains a 40-bit address and an
+independent 18-bit buffer ID (not an SPT cookie). Both supported profiles
+have one active pdev and one RXDMA monitor ring; the extra logical mask
+indices do not represent allocated RX rings, and the reference TX monitor
+branch is inactive for these rxdma1 profiles. The native worker rotates
+through three times the source entry count in ID storage and bounds live
+pages to usable source capacity. Source descriptor consumption alone does
+not retire its page. Only a terminal destination record or a matching
+physical fence transfers the original page. Empty records never claim a
+cookie. Full and PPDU-end records expose only the synchronized, validated
+status extent; flush/truncated records notify the consumer without data.
+Unlike an unconditional refill per destination record, supply debt tracks
+actual returned owners. Separate finite descriptor and PPDU budgets bound
+NAPI work even with empty or continued status fragments. The worker refreshes
+the remote head once after draining a snapshot to catch late arrivals.
+Monitor PPDU/TLV interpretation and capture delivery remain upper-layer work.
+Firmware does not provide an ID generation, so rotation reduces immediate
+reuse but cannot itself distinguish arbitrary delayed duplicate IDs.
 
 `dp_hw` requires the QMI-provided CMEM aperture and exact WMI hardware plan
 before programming cookie-conversion registers and four REO destination rings.

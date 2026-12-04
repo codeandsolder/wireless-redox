@@ -38,6 +38,14 @@ use super::{
 /// in hard IRQ context and must be
 /// nonblocking, including if publication still holds the transport lock.
 pub(crate) trait Protocol: Send + Sync + 'static {
+    /// Metadata retained by each original mapped TX skb.
+    type Metadata: Copy + Send + Sync + 'static;
+    /// Device-local packet, command and status consumer.
+    type Sink: super::datapath::Sink<super::tx_skb::Owner<Self::Metadata>>;
+    /// Construct the upper consumer for the same boot before NAPI starts.
+    /// It must not acquire the HIF or WLFW group mutex, including in
+    /// any callback or synchronous shutdown method.
+    fn datapath_sink(&self, boot: BootIdentity) -> Result<Self::Sink>;
     fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
     fn rejected(&self, boot: BootIdentity, reason: htc_ingress::Error);
     fn fault(&self, boot: BootIdentity, reason: Fault);
@@ -762,6 +770,10 @@ impl<P: Protocol> Controller<P> {
 
     pub(crate) fn boot(&self) -> BootIdentity {
         self.shared.boot
+    }
+
+    pub(super) fn datapath_sink(&self) -> Result<P::Sink> {
+        self.shared.protocol.datapath_sink(self.shared.boot)
     }
 
     pub(super) fn peers(&self) -> &super::peer_group::Group {

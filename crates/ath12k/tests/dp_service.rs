@@ -76,6 +76,11 @@ fn chip_specific_groups_follow_hardware_masks() -> Result<(), String> {
             };
             assert_eq!(tx, [expected]);
         }
+        assert_eq!(groups[8].work().collect::<Vec<_>>(), [Work::RxMonitor]);
+        assert_eq!(groups[9].work().count(), 0);
+        assert_eq!(groups[10].work().count(), 0);
+        assert_eq!(groups[0].work().collect::<Vec<_>>(), [Work::Tx(0)]);
+        assert_eq!(groups[1].work().collect::<Vec<_>>(), [Work::Tx(1)]);
         let common = groups[3].work().collect::<Vec<_>>();
         let mut expected = vec![Work::ReoStatus, Work::Exception, Work::RxRelease];
         if chip == Chip::Ipq5332 {

@@ -22,12 +22,14 @@ use wireless_ath12k::{
     htc_startup::{self, Clock, Due, Response},
     htt::MetadataVersion,
     platform_lifecycle::{GroupDrained, Quiesced},
+    runtime_start::Stage as GroupStage,
     transport::{BootIdentity, ControlPhase, ControlTicket},
     wmi_init::{self, Decap, MemoryProfile},
 };
 
 use super::{
-    ce, datapath_group, exception, htc, packets, peer_group, platform_irq, platform_resources,
+    ce, datapath, datapath_group, exception, htc, packets, peer_group, platform_irq,
+    platform_resources,
     service::{self, Hif, Owners, Retired},
     spt, streaming,
 };
@@ -356,20 +358,22 @@ impl Storage {
 
 /// The original armed datapath allocation set is recorded before the
 /// first hardware write, even if initialization fails partway through.
-struct Datapath {
+struct Datapath<P: htc::Protocol> {
     storage: Option<KBox<ce::DatapathStorage>>,
     hardware: Option<KBox<ce::DatapathHardware>>,
     umac: Option<ce::UmacInventory>,
     lmac: Option<ce::LmacBindings>,
+    runtime: Option<KBox<datapath::Runtime<P>>>,
 }
 
-impl Datapath {
+impl<P: htc::Protocol> Datapath<P> {
     const fn new() -> Self {
         Self {
             storage: None,
             hardware: None,
             umac: None,
             lmac: None,
+            runtime: None,
         }
     }
 
@@ -442,18 +446,20 @@ impl Datapath {
             let lmac = self.lmac.as_mut().ok_or(EINVAL)?;
             // SAFETY: the retained platform binding supplies this exact DMA
             // configuration and survives group retirement.
-            origin.rx = Some(unsafe {
+            origin.rx = Some(datapath::boxed(|| unsafe {
                 packets::Rx::new(
                     armed.bound(),
                     lmac,
                     storage.lmac_slot(dp_lmac::Kind::Refill)?,
                     cookies,
                 )
-            }?);
-            origin.returns = Some(exception::LinkReturnRing::bind(
-                &mut umac,
-                storage.umac_slot(dp_hw::Role::LinkRelease)?,
-            )?);
+            })?);
+            origin.returns = Some(datapath::boxed(|| {
+                exception::LinkReturnRing::bind(
+                    &mut umac,
+                    storage.umac_slot(dp_hw::Role::LinkRelease)?,
+                )
+            })?);
             origin.idle = hardware.idle.take();
             if !origin.complete() {
                 return Err(EINVAL);
@@ -463,7 +469,58 @@ impl Datapath {
         group.finish_origin()
     }
 
+    #[inline(never)]
+    fn assemble(
+        &mut self,
+        resources: &platform_resources::Owner,
+        group: &datapath_group::Group,
+    ) -> Result {
+        if self.runtime.is_some() {
+            return Err(EBUSY);
+        }
+        self.runtime = Some(KBox::new(datapath::Runtime::new()?, GFP_KERNEL)?);
+        let runtime = self.runtime.as_mut().ok_or(EINVAL)?;
+        let umac = self.umac.as_mut().ok_or(EINVAL)?;
+        let lmac = self.lmac.as_mut().ok_or(EINVAL)?;
+        let storage = self.storage.as_mut().ok_or(EINVAL)?;
+        let cookies = group.cookies().ok_or(EINVAL)?;
+        let pools = group.pools().ok_or(EINVAL)?;
+        resources.with(|armed| {
+            let mut bindings = umac.bind(armed.fixed_mapping()?)?;
+            // SAFETY: the retained original platform binding and ring
+            // claim inventory outlive every runtime worker.
+            unsafe { runtime.bind(armed.bound(), &mut bindings, lmac, storage, cookies, pools) }
+        })
+    }
+
+    fn runtime_mut(&mut self) -> Result<&mut datapath::Runtime<P>> {
+        self.runtime.as_deref_mut().ok_or(EINVAL)
+    }
+
+    fn register(
+        &mut self,
+        group: &datapath_group::Group,
+        interrupts: &platform_irq::Armed,
+        controller: &htc::Controller<P>,
+    ) -> Result {
+        let runtime = self.runtime.as_mut().ok_or(EINVAL)?;
+        let initialized = self.umac.as_ref().ok_or(EINVAL)?.initialized();
+        // SAFETY: the original HIF owns and retains this IRQ domain.
+        unsafe {
+            runtime.register(
+                initialized,
+                group.pools().ok_or(EINVAL)?,
+                interrupts,
+                controller,
+            )
+        }
+    }
+
     fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if let Some(runtime) = &mut self.runtime {
+            runtime.release(proof)?;
+        }
+        self.runtime = None;
         if let Some(hardware) = &mut self.hardware {
             hardware.release(proof)?;
         }
@@ -491,6 +548,13 @@ enum Stage {
     WaitGroup,
     WaitPools,
     Refill { expires: u64, next: u64 },
+    Assemble,
+    MonitorRefill { expires: u64, next: u64 },
+    Register,
+    WaitBound,
+    Lmac,
+    WaitPublished,
+    WaitEnabled,
     Runtime,
 }
 
@@ -501,7 +565,7 @@ struct State<P: htc::Protocol> {
     hif: Option<Hif<htc::Controller<P>>>,
     active: bool,
     stage: Stage,
-    datapath: Option<Datapath>,
+    datapath: Option<Datapath<P>>,
     response: Option<Response>,
     clock: Clock,
     pending: Option<htc::Pending>,
@@ -524,16 +588,13 @@ struct Shared<P: htc::Protocol> {
 /// synchronously join a worker.
 pub(crate) struct Owner<P: htc::Protocol>(Arc<Shared<P>>);
 
-/// Original device-local resources available for runtime assembly.
+/// Live original device-local resources, exposed only after the entire
+/// group has bound its workers, published LMAC and enabled NAPI.
 pub(crate) struct Runtime<'a, P: htc::Protocol> {
     pub controller: &'a htc::Controller<P>,
     pub hif: &'a Hif<htc::Controller<P>>,
-    pub interrupts: &'a platform_irq::Armed,
-    pub device: &'a Device<Bound>,
-    pub umac: ce::UmacBindings<'a>,
-    pub lmac: &'a mut ce::LmacBindings,
-    pub storage: &'a mut ce::DatapathStorage,
-    pub hardware: &'a mut ce::DatapathHardware,
+    pub radio: &'a Arc<datapath::RadioOf<P>>,
+    pub lookup: &'a mut ce::LookupStorage,
 }
 
 impl<P: htc::Protocol> Clone for Owner<P> {
@@ -597,8 +658,20 @@ impl<P: htc::Protocol> Owner<P> {
     }
 
     pub(super) fn uses_group(&self, group: &super::wlfw_group::Group) -> bool {
-        let peers = self.0.state.lock().controller.peers().clone();
+        let (peers, radio) = {
+            let state = self.0.state.lock();
+            (
+                state.controller.peers().clone(),
+                state
+                    .datapath
+                    .as_ref()
+                    .and_then(|dp| dp.runtime.as_ref())
+                    .and_then(|runtime| runtime.installed_radio())
+                    .cloned(),
+            )
+        };
         group.uses_peers(&peers)
+            && radio.is_none_or(|radio| group.uses_pools(&|pools| radio.uses_pools(pools)))
     }
 
     pub(super) fn uses_resources(&self, resources: &platform_resources::Owner) -> bool {
@@ -759,7 +832,7 @@ impl<P: htc::Protocol> Owner<P> {
     fn stage_command(
         state: &mut State<P>,
         pending: htc::Pending,
-        response: Response,
+        response: Option<Response>,
         now: u64,
     ) -> core::result::Result<Progress, Failure> {
         state.pending = Some(pending);
@@ -768,7 +841,7 @@ impl<P: htc::Protocol> Owner<P> {
         else {
             return Err(EINVAL.into());
         };
-        state.response = Some(response);
+        state.response = response;
         state.clock.prepared(ticket, now)?;
         Ok(Progress::Advanced)
     }
@@ -875,7 +948,7 @@ impl<P: htc::Protocol> Owner<P> {
                             .prepare_control()
                             .map_err(Failure::Prepare)?
                             .ok_or(EINVAL)?;
-                        Self::stage_command(&mut state, pending, Response::Connect, now())
+                        Self::stage_command(&mut state, pending, Some(Response::Connect), now())
                     }
                     _ => Err(EINVAL.into()),
                 }
@@ -902,7 +975,7 @@ impl<P: htc::Protocol> Owner<P> {
                     )
                     .map_err(Failure::Prepare)?;
                 state.stage = Stage::Htt;
-                Self::stage_command(&mut state, pending, Response::WmiInit, now())
+                Self::stage_command(&mut state, pending, Some(Response::WmiInit), now())
             }
             Stage::Htt => {
                 if state
@@ -923,7 +996,7 @@ impl<P: htc::Protocol> Owner<P> {
                     .prepare_htt_version(metadata)
                     .map_err(Failure::Prepare)?;
                 state.stage = Stage::Group;
-                Self::stage_command(&mut state, pending, Response::HttVersion, now())
+                Self::stage_command(&mut state, pending, Some(Response::HttVersion), now())
             }
             Stage::Group => {
                 let radio = state
@@ -969,8 +1042,8 @@ impl<P: htc::Protocol> Owner<P> {
             }
             Stage::Refill { expires, next } => {
                 if group.primed() {
-                    state.stage = Stage::Runtime;
-                    return Ok(Progress::Runtime);
+                    state.stage = Stage::Assemble;
+                    return Ok(Progress::Advanced);
                 }
                 let current = now();
                 if current >= expires {
@@ -995,6 +1068,119 @@ impl<P: htc::Protocol> Owner<P> {
                     Progress::Wait
                 })
             }
+            Stage::Assemble => {
+                state
+                    .datapath
+                    .as_mut()
+                    .ok_or(EINVAL)?
+                    .assemble(&self.0.resources, group)?;
+                let next = now();
+                state.stage = Stage::MonitorRefill {
+                    expires: next.checked_add(5_000).ok_or(EOVERFLOW)?,
+                    next,
+                };
+                Ok(Progress::Advanced)
+            }
+            Stage::MonitorRefill { expires, next } => {
+                let current = now();
+                let runtime = state.datapath.as_mut().ok_or(EINVAL)?.runtime_mut()?;
+                if runtime.primed() {
+                    state.stage = Stage::Register;
+                    return Ok(Progress::Advanced);
+                }
+                if current >= expires {
+                    return Err(Failure::RefillTimeout);
+                }
+                if current < next {
+                    return Ok(Progress::Wait);
+                }
+                let pending = runtime.prime(128)?;
+                if runtime.primed() {
+                    state.stage = Stage::Register;
+                    return Ok(Progress::Advanced);
+                }
+                let next = if pending == Pending::Immediate {
+                    current
+                } else {
+                    current.checked_add(1).ok_or(EOVERFLOW)?
+                };
+                state.stage = Stage::MonitorRefill { expires, next };
+                Ok(if pending == Pending::Immediate {
+                    Progress::Advanced
+                } else {
+                    Progress::Wait
+                })
+            }
+            Stage::Register => {
+                let State {
+                    datapath,
+                    interrupts,
+                    controller,
+                    ..
+                } = &mut *state;
+                datapath.as_mut().ok_or(EINVAL)?.register(
+                    group,
+                    interrupts.as_ref().ok_or(EINVAL)?,
+                    controller,
+                )?;
+                group.observe_runtime(self.boot(), GroupStage::Bound)?;
+                state.stage = Stage::WaitBound;
+                Ok(Progress::Advanced)
+            }
+            Stage::WaitBound => {
+                if group.runtime_stage() < GroupStage::Bound {
+                    return Ok(Progress::Wait);
+                }
+                let rings = state
+                    .datapath
+                    .as_ref()
+                    .and_then(|dp| dp.lmac.as_ref())
+                    .ok_or(EINVAL)?
+                    .initialized();
+                state
+                    .controller
+                    .begin_lmac(rings, group.cookies().ok_or(EINVAL)?)
+                    .map_err(Failure::Prepare)?;
+                state.stage = Stage::Lmac;
+                Ok(Progress::Advanced)
+            }
+            Stage::Lmac => {
+                if let Some(pending) = state.controller.prepare_lmac().map_err(Failure::Prepare)? {
+                    // These commands complete on CE publication, not a firmware ACK.
+                    return Self::stage_command(&mut state, pending, None, now());
+                }
+                if !state
+                    .controller
+                    .lmac_published()
+                    .map_err(Failure::Ingress)?
+                {
+                    return Err(EINVAL.into());
+                }
+                group.observe_runtime(self.boot(), GroupStage::Published)?;
+                state.stage = Stage::WaitPublished;
+                Ok(Progress::Advanced)
+            }
+            Stage::WaitPublished => {
+                if group.runtime_stage() < GroupStage::Published {
+                    return Ok(Progress::Wait);
+                }
+                state
+                    .datapath
+                    .as_mut()
+                    .ok_or(EINVAL)?
+                    .runtime_mut()?
+                    .start()?;
+                group.observe_runtime(self.boot(), GroupStage::Enabled)?;
+                state.stage = Stage::WaitEnabled;
+                Ok(Progress::Advanced)
+            }
+            Stage::WaitEnabled => {
+                if group.runtime_stage() < GroupStage::Enabled {
+                    return Ok(Progress::Wait);
+                }
+                state.stage = Stage::Runtime;
+                Ok(Progress::Runtime)
+            }
             Stage::Runtime => Ok(Progress::Runtime),
         }
     }
@@ -1006,15 +1192,16 @@ impl<P: htc::Protocol> Owner<P> {
         } else {
             match state.stage {
                 Stage::Discovery { expires } => Some(expires),
-                Stage::Refill { expires, next } => Some(expires.min(next)),
+                Stage::Refill { expires, next } | Stage::MonitorRefill { expires, next } => {
+                    Some(expires.min(next))
+                }
                 _ => state.clock.deadline(),
             }
         }
     }
 
-    /// Borrow the original remaining ring claims under the device's
-    /// platform lease. Origin rings already belong to the shared pool;
-    /// do not create a replacement RX/idle/return owner. No callback joins.
+    /// Reborrow the original runtime in process context only. Callbacks
+    /// must never acquire this mutex or synchronously join the HIF.
     pub(crate) fn with_runtime<R>(&self, f: impl FnOnce(Runtime<'_, P>) -> Result<R>) -> Result<R> {
         let mut state = self.0.state.lock();
         if state.stage != Stage::Runtime || state.closed {
@@ -1023,41 +1210,33 @@ impl<P: htc::Protocol> Owner<P> {
         let State {
             controller,
             hif,
-            interrupts,
             datapath,
             ..
         } = &mut *state;
-        let Datapath {
-            storage,
-            hardware,
-            umac,
-            lmac,
-        } = datapath.as_mut().ok_or(EINVAL)?;
-        self.0.resources.with(|armed| {
-            f(Runtime {
-                controller,
-                hif: hif.as_ref().ok_or(EINVAL)?,
-                interrupts: interrupts.as_ref().ok_or(EINVAL)?,
-                device: armed.bound(),
-                umac: umac.as_mut().ok_or(EINVAL)?.bind(armed.fixed_mapping()?)?,
-                lmac: lmac.as_mut().ok_or(EINVAL)?,
-                storage: storage.as_mut().ok_or(EINVAL)?,
-                hardware: hardware.as_mut().ok_or(EINVAL)?,
-            })
+        let dp = datapath.as_mut().ok_or(EINVAL)?;
+        f(Runtime {
+            controller,
+            hif: hif.as_ref().ok_or(EINVAL)?,
+            radio: dp
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.radio())
+                .ok_or(EINVAL)?,
+            lookup: dp
+                .hardware
+                .as_mut()
+                .and_then(|hardware| hardware.lookup.as_deref_mut())
+                .ok_or(EINVAL)?,
         })
-    }
-
-    pub(super) fn with_interrupts<R>(
-        &self,
-        f: impl FnOnce(&platform_irq::Armed) -> R,
-    ) -> Option<R> {
-        self.0.state.lock().interrupts.as_ref().map(f)
     }
 
     pub(super) fn close(&self) -> Result {
         let mut state = self.0.state.lock();
         state.closed = true;
         state.controller.close();
+        if let Some(runtime) = state.datapath.as_ref().and_then(|dp| dp.runtime.as_ref()) {
+            runtime.close();
+        }
         if let Some(hif) = &mut state.hif {
             hif.close_admission().map_err(|_| EIO)?;
         }
@@ -1068,6 +1247,9 @@ impl<P: htc::Protocol> Owner<P> {
         let mut state = self.0.state.lock();
         if !state.closed {
             return Err(EBUSY);
+        }
+        if let Some(runtime) = state.datapath.as_ref().and_then(|dp| dp.runtime.as_ref()) {
+            runtime.mask();
         }
         if let Some(hif) = &mut state.hif {
             hif.mask_interrupts()?;
@@ -1083,6 +1265,9 @@ impl<P: htc::Protocol> Owner<P> {
         if let Some(hif) = &mut state.hif {
             hif.join()?;
         }
+        if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
+            runtime.join()?;
+        }
         state.joined = true;
         Ok(())
     }
@@ -1096,6 +1281,9 @@ impl<P: htc::Protocol> Owner<P> {
             hif.drain(proof).map_err(|_| EIO)?;
         }
         state.storage.drain(proof)?;
+        if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
+            runtime.drain(proof)?;
+        }
         // This frame never reached a CE doorbell. Try normal credit
         // cancellation first; if the transport is already faulted, its
         // dead epoch is retained with the controller until group release.
@@ -1113,8 +1301,8 @@ impl<P: htc::Protocol> Owner<P> {
     }
 
     /// # Safety
-    /// All DP and NAPI users of the interrupt domain must have been
-    /// drained and their IRQ registrations destroyed.
+    /// All external register users must have been joined and fenced.
+    /// The original DP/NAPI registrations are retired by this owner.
     pub(super) unsafe fn release(&self, proof: &GroupDrained<'_>) -> Result {
         let mut state = self.0.state.lock();
         if state.released {

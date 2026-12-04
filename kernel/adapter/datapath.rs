@@ -14,11 +14,13 @@ use super::{
     },
     exception::{self, LinkReturnRing},
     irq::IrqSave,
-    napi,
+    monitor_dma, napi,
     packets::{self, RxClaims, RxPacket},
+    spt,
     tx_skb::{self, Tcl},
 };
 use kernel::{
+    device::{Bound, Device as BoundDevice},
     prelude::*,
     sync::{Arc, lock::Lock},
 };
@@ -35,7 +37,9 @@ use wireless_ath12k::{
     rx_link::{self, ReturnRequest},
     rx_msdu, rx_owner,
     rx_poll::{self, Budget, Debt},
+    rx_reinject,
     rx_route::{Origin, Resolved},
+    srng,
     transport::BootIdentity,
     wbm,
 };
@@ -43,7 +47,14 @@ use wireless_ath12k::{
 /// An exclusive, movable worker, not a spinlock held over its work.
 /// A competing worker observes EBUSY and schedules a bounded retry.
 /// Installation occurs once, after all fallible setup has succeeded.
-type Slot<T> = Arc<Lock<Option<T>, IrqSave>>;
+type Slot<T> = Arc<Lock<Option<KBox<T>>, IrqSave>>;
+
+/// Reserve storage before taking ownership of any armed resource.
+#[inline(never)]
+pub(super) fn boxed<T>(build: impl FnOnce() -> Result<T>) -> Result<KBox<T>> {
+    let output = KBox::<T>::new_uninit(GFP_KERNEL)?;
+    Ok(output.write(build()?))
+}
 
 fn slot<T>() -> Result<Slot<T>> {
     Ok(Arc::pin_init(
@@ -73,9 +84,9 @@ fn four<T>() -> Result<[Slot<T>; 4]> {
 /// Partial startup ownership lives in the group before any ring claim.
 #[derive(Default)]
 pub(crate) struct OriginOwners {
-    pub rx: Option<packets::Rx>,
+    pub rx: Option<KBox<packets::Rx>>,
     pub idle: Option<KBox<ce::IdleBanks>>,
-    pub returns: Option<LinkReturnRing>,
+    pub returns: Option<KBox<LinkReturnRing>>,
 }
 
 impl OriginOwners {
@@ -109,7 +120,7 @@ impl OriginOwners {
 
 struct LinkOwners {
     idle: KBox<ce::IdleBanks>,
-    returns: LinkReturnRing,
+    returns: KBox<LinkReturnRing>,
 }
 
 struct Device {
@@ -139,6 +150,7 @@ impl Pools {
     ) -> Result<Arc<Self>> {
         let mut devices = [const { None }; MAX_DEVICES];
         let mut debt = Debt::default();
+        let mut link_boxes = [const { None }; MAX_DEVICES];
         for (index, (owner, device)) in input.iter().zip(&mut devices).enumerate() {
             let id = u8::try_from(index).map_err(|_| EINVAL)?;
             match (routing.member(id), &owner.rx, &owner.idle, &owner.returns) {
@@ -153,6 +165,7 @@ impl Pools {
                         return Err(EINVAL);
                     }
                     debt.add(id, rx.capacity()?).map_err(|_| EOVERFLOW)?;
+                    link_boxes[index] = Some(KBox::<LinkOwners>::new_uninit(GFP_KERNEL)?);
                     *device = Some(Device {
                         boot,
                         claims: rx.claims().clone(),
@@ -171,13 +184,15 @@ impl Pools {
             }),
             GFP_KERNEL,
         )?;
-        for (device, owner) in pools.devices.iter().zip(input) {
+        for ((device, owner), storage) in pools.devices.iter().zip(input).zip(link_boxes) {
             if let Some(device) = device {
                 *device.refill.lock() = owner.rx.take();
                 // Complete inventory was preflighted. No fallible work or
                 // allocation remains after the first transfer.
-                if let (Some(idle), Some(returns)) = (owner.idle.take(), owner.returns.take()) {
-                    *device.links.lock() = Some(LinkOwners { idle, returns });
+                if let (Some(idle), Some(returns), Some(storage)) =
+                    (owner.idle.take(), owner.returns.take(), storage)
+                {
+                    *device.links.lock() = Some(storage.write(LinkOwners { idle, returns }));
                 }
             }
         }
@@ -322,7 +337,9 @@ pub(crate) trait Sink<T>: Send + Sync + 'static {
     fn exception_invalid(&self);
     fn reo(&self, result: core::result::Result<reo::Completion<reo::Ticket>, StatusFailure>);
     fn reo_aborted(&self, aborted: reo::Aborted<reo::Ticket>);
-    fn monitor(&self, work: Work, limit: u32) -> core::result::Result<Progress, WorkError<Error>>;
+    /// Synchronized status fragment, or empty payload for a discarded PPDU.
+    /// No borrowing of the original DMA page escapes this callback.
+    fn monitor_status(&self, record: wireless_ath12k::monitor::Record, bytes: &[u8]);
     fn process(&self, group: Group) -> napi::Process;
     fn ring_fault(&self, work: Work, fault: ReadFault);
     fn fault(&self, group: u8, reason: Fault);
@@ -353,58 +370,287 @@ impl Receive {
 }
 
 pub(crate) struct Common {
-    status: Status,
-    exception: ExceptionRing,
-    rx_release: Receive,
+    status: KBox<Status>,
+    exception: KBox<ExceptionRing>,
+    rx_release: KBox<Receive>,
     debt: Debt,
 }
 
 impl Common {
-    pub(crate) fn new(status: Status, exception: ExceptionRing, rx_release: RxRing) -> Self {
+    fn new(
+        status: KBox<Status>,
+        exception: KBox<ExceptionRing>,
+        rx_release: KBox<Receive>,
+    ) -> Self {
         Self {
             status,
             exception,
-            rx_release: Receive::new(rx_release),
+            rx_release,
             debt: Debt::default(),
         }
     }
+}
 
-    fn matches(&self, boot: BootIdentity, routing: &Arc<Routing>) -> bool {
-        self.status.identity() == Some((boot, Role::ReoStatus))
-            && self.exception.uses_routing(routing)
-            && self.rx_release.ring.uses_routing(routing)
-            && self.exception.identity() == Some((boot, Role::Exception))
-            && self.rx_release.ring.identity() == Some((boot, Role::RxRelease))
+/// One original REO entrance cursor. It is not a second RX refill ring.
+struct Reinject {
+    boot: BootIdentity,
+    ring: Option<srng::Source<ce::Source>>,
+}
+
+impl Reinject {
+    fn bind(
+        bindings: &mut ce::UmacBindings<'_>,
+        allocation: &mut Option<ce::Armed>,
+    ) -> Result<Self> {
+        let boot = bindings.initialized().init().boot();
+        let geometry = completions::geometry(bindings, Role::Reinject)?;
+        let io = bindings.source(Role::Reinject, allocation)?;
+        Ok(Self {
+            boot,
+            ring: Some(srng::Source::new(geometry, io)),
+        })
+    }
+
+    fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if !proof.quiesced().contains(self.boot) {
+            return Err(EINVAL);
+        }
+        if let Some(ring) = self.ring.take() {
+            let (words, _) = ring.into_io().into_parts();
+            words.into_storage().release(proof).map_err(|_| EINVAL)?;
+        }
+        Ok(())
     }
 }
 
+/// Partial device-local worker inventory. Every successful ring claim
+/// is written here immediately; never assemble a fallible aggregate
+/// whose earlier armed owners can disappear on error.
 pub(crate) struct RadioOwners<T> {
-    pub device: Arc<tx_skb::Device>,
-    pub tx: packets::Tx<T>,
-    pub tcl: [Tcl; 4],
-    pub tx_rings: [TxRing<T>; 4],
-    pub reo_rings: [RxRing; 4],
-    pub common: Common,
-    pub command: Command,
+    device: Option<Arc<tx_skb::Device>>,
+    tx: Option<KBox<packets::Tx<T>>>,
+    tcl: [Option<KBox<Tcl>>; 4],
+    tx_rings: [Option<KBox<TxRing<T>>>; 4],
+    reo_rings: [Option<KBox<Receive>>; 4],
+    status: Option<KBox<Status>>,
+    exception: Option<KBox<ExceptionRing>>,
+    rx_release: Option<KBox<Receive>>,
+    command: Option<KBox<Command>>,
+    monitor: Option<KBox<monitor_dma::Owner>>,
+    reinject: Option<KBox<Reinject>>,
 }
 
 impl<T> RadioOwners<T> {
+    pub(super) fn new() -> Result<KBox<Self>> {
+        Ok(KBox::new(
+            Self {
+                device: None,
+                tx: None,
+                tcl: [const { None }; 4],
+                tx_rings: [const { None }; 4],
+                reo_rings: [const { None }; 4],
+                status: None,
+                exception: None,
+                rx_release: None,
+                command: None,
+                monitor: None,
+                reinject: None,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    /// # Safety
+    /// The caller retains the original DMA device configuration and
+    /// mapping until every worker has retired.
+    #[inline(never)]
+    pub(super) unsafe fn bind(
+        &mut self,
+        device: &BoundDevice<Bound>,
+        umac: &mut ce::UmacBindings<'_>,
+        lmac: &mut ce::LmacBindings,
+        storage: &mut ce::DatapathStorage,
+        cookies: &spt::ArmedGroup,
+        pools: &Arc<Pools>,
+    ) -> Result {
+        if self.device.is_some() {
+            return Err(EBUSY);
+        }
+        let boot = umac.initialized().init().boot();
+        pools.routing.check_boot(boot).map_err(|_| EINVAL)?;
+        let directory = cookies.directory(boot, false)?;
+        // SAFETY: original platform binding retained by HIF.
+        self.device = Some(unsafe { tx_skb::Device::new(device, umac.initialized()) }?);
+        self.tx = Some(boxed(|| packets::Tx::new(cookies, umac.initialized()))?);
+        for index in 0u8..4 {
+            let slot = usize::from(index);
+            self.tcl[slot] = Some(boxed(|| {
+                Tcl::bind(umac, index, storage.umac_slot(Role::Tcl(index))?)
+            })?);
+            self.tx_rings[slot] = Some(boxed(|| {
+                TxRing::bind(
+                    umac,
+                    Role::TxCompletion(index),
+                    storage.umac_slot(Role::TxCompletion(index))?,
+                    directory,
+                )
+            })?);
+            self.reo_rings[slot] = Some(boxed(|| {
+                Ok(Receive::new(RxRing::bind(
+                    umac,
+                    Role::ReoDestination(index),
+                    storage.umac_slot(Role::ReoDestination(index))?,
+                    pools.routing.clone(),
+                )?))
+            })?);
+        }
+        self.status = Some(boxed(|| {
+            Status::bind(umac, storage.umac_slot(Role::ReoStatus)?)
+        })?);
+        self.exception = Some(boxed(|| {
+            ExceptionRing::bind(
+                umac,
+                storage.umac_slot(Role::Exception)?,
+                pools.routing.clone(),
+            )
+        })?);
+        self.rx_release = Some(boxed(|| {
+            Ok(Receive::new(RxRing::bind(
+                umac,
+                Role::RxRelease,
+                storage.umac_slot(Role::RxRelease)?,
+                pools.routing.clone(),
+            )?))
+        })?);
+        self.command = Some(boxed(|| {
+            Command::bind(umac, storage.umac_slot(Role::ReoCommand)?)
+        })?);
+        self.reinject = Some(boxed(|| {
+            Reinject::bind(umac, storage.umac_slot(Role::Reinject)?)
+        })?);
+        // SAFETY: the retained device is also the original LMAC producer.
+        self.monitor = Some(boxed(|| unsafe {
+            monitor_dma::Owner::prepare(device, lmac)
+        })?);
+        self.monitor.as_mut().ok_or(EINVAL)?.bind(lmac, storage)?;
+        if !umac.complete() || !lmac.complete() {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
+    pub(super) fn prime(&mut self, limit: u32) -> Result<Pending> {
+        self.monitor.as_mut().ok_or(EINVAL)?.refill(limit)
+    }
+
+    pub(super) fn primed(&self) -> bool {
+        self.monitor
+            .as_deref()
+            .is_some_and(monitor_dma::Owner::primed)
+    }
+
     fn matches(&self, boot: BootIdentity, routing: &Arc<Routing>) -> bool {
-        self.device.boot() == boot
-            && self.tx.boot() == boot
-            && (0u8..4)
-                .zip(&self.tcl)
-                .all(|(index, ring)| ring.identity() == (boot, index))
-            && self.command.boot() == boot
-            && self.common.matches(boot, routing)
+        self.device
+            .as_ref()
+            .is_some_and(|device| device.boot() == boot)
+            && self.tx.as_ref().is_some_and(|tx| tx.boot() == boot)
+            && (0u8..4).zip(&self.tcl).all(|(index, ring)| {
+                ring.as_ref()
+                    .is_some_and(|ring| ring.identity() == (boot, index))
+            })
+            && self
+                .command
+                .as_ref()
+                .is_some_and(|command| command.boot() == boot)
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|status| status.identity() == Some((boot, Role::ReoStatus)))
+            && self.exception.as_ref().is_some_and(|ring| {
+                ring.uses_routing(routing) && ring.identity() == Some((boot, Role::Exception))
+            })
+            && self.rx_release.as_ref().is_some_and(|ring| {
+                ring.ring.uses_routing(routing)
+                    && ring.ring.identity() == Some((boot, Role::RxRelease))
+            })
             && (0u8..4).zip(&self.tx_rings).all(|(index, ring)| {
-                ring.identity() == Some((boot, Role::TxCompletion(index)))
-                    && self.tx.matches(ring.directory())
+                ring.as_ref().is_some_and(|ring| {
+                    ring.identity() == Some((boot, Role::TxCompletion(index)))
+                        && self
+                            .tx
+                            .as_ref()
+                            .is_some_and(|tx| tx.matches(ring.directory()))
+                })
             })
             && (0u8..4).zip(&self.reo_rings).all(|(index, ring)| {
-                ring.identity() == Some((boot, Role::ReoDestination(index)))
-                    && ring.uses_routing(routing)
+                ring.as_ref().is_some_and(|ring| {
+                    ring.ring.identity() == Some((boot, Role::ReoDestination(index)))
+                        && ring.ring.uses_routing(routing)
+                })
             })
+            && self.reinject.as_ref().is_some_and(|ring| ring.boot == boot)
+            && self
+                .monitor
+                .as_ref()
+                .is_some_and(|monitor| monitor.boot() == boot && monitor.primed())
+    }
+
+    /// Only unexposed startup owners remain here. No upper packet submitter
+    /// or NAPI callback could have run before successful Radio installation.
+    pub(super) fn drain(&mut self, proof: &Quiesced) -> Result {
+        for ring in self.tx_rings.iter_mut().flatten() {
+            ring.drain(proof, drop)?;
+        }
+        for ring in self.reo_rings.iter_mut().flatten() {
+            ring.ring.drain(proof)?;
+        }
+        if let Some(ring) = &mut self.rx_release {
+            ring.ring.drain(proof)?;
+        }
+        if let Some(ring) = &mut self.exception {
+            ring.drain(proof)?;
+        }
+        if let Some(command) = &mut self.command {
+            command.drain(proof, drop)?;
+        }
+        if let Some(tx) = &mut self.tx {
+            tx.drain(proof, drop)?;
+        }
+        if let Some(monitor) = &mut self.monitor {
+            monitor.drain(proof)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        for ring in self.tcl.iter_mut().flatten() {
+            ring.release(proof)?;
+        }
+        for ring in self.tx_rings.iter_mut().flatten() {
+            ring.release(proof)?;
+        }
+        for ring in self.reo_rings.iter_mut().flatten() {
+            ring.ring.release(proof)?;
+        }
+        if let Some(ring) = &mut self.rx_release {
+            ring.ring.release(proof)?;
+        }
+        if let Some(ring) = &mut self.exception {
+            ring.release(proof)?;
+        }
+        if let Some(status) = &mut self.status {
+            status.release(proof)?;
+        }
+        if let Some(command) = &mut self.command {
+            command.release(proof)?;
+        }
+        if let Some(reinject) = &mut self.reinject {
+            reinject.release(proof)?;
+        }
+        if let Some(monitor) = &mut self.monitor {
+            monitor.release(proof)?;
+        }
+        Ok(())
     }
 }
 
@@ -423,6 +669,8 @@ pub(crate) struct Radio<T, S> {
     reo_rings: [Slot<Receive>; 4],
     common: Slot<Common>,
     command: Slot<Command>,
+    monitor: Slot<monitor_dma::Owner>,
+    reinject: Slot<Reinject>,
     sink: S,
 }
 
@@ -430,48 +678,54 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
     pub(crate) fn new(
         initialized: &wireless_ath12k::dp_hw::Initialized,
         pools: Arc<Pools>,
-        input: &mut Option<RadioOwners<T>>,
+        input: &mut RadioOwners<T>,
         sink: S,
     ) -> Result<Arc<Self>> {
         let boot = initialized.init().boot();
         let chip = initialized.init().chip();
         pools.routing.check_boot(boot).map_err(|_| EINVAL)?;
-        if !input
-            .as_ref()
-            .is_some_and(|owners| owners.matches(boot, &pools.routing))
-        {
+        if !input.matches(boot, &pools.routing) {
             return Err(EINVAL);
         }
+        let common = KBox::<Common>::new_uninit(GFP_KERNEL)?;
         let radio = Arc::new(
             Self {
                 admission: Admission::new(),
                 boot,
                 chip,
                 pools,
-                device: input.as_ref().ok_or(EINVAL)?.device.clone(),
+                device: input.device.as_ref().ok_or(EINVAL)?.clone(),
                 tx: slot()?,
                 tcl: four()?,
                 tx_rings: four()?,
                 reo_rings: four()?,
                 common: slot()?,
                 command: slot()?,
+                monitor: slot()?,
+                reinject: slot()?,
                 sink,
             },
             GFP_KERNEL,
         )?;
-        let owners = input.take().ok_or(EINVAL)?;
-        *radio.tx.lock() = Some(owners.tx);
-        for (slot, ring) in radio.tcl.iter().zip(owners.tcl) {
-            *slot.lock() = Some(ring);
+        *radio.tx.lock() = input.tx.take();
+        for (slot, ring) in radio.tcl.iter().zip(&mut input.tcl) {
+            *slot.lock() = ring.take();
         }
-        for (slot, ring) in radio.tx_rings.iter().zip(owners.tx_rings) {
-            *slot.lock() = Some(ring);
+        for (slot, ring) in radio.tx_rings.iter().zip(&mut input.tx_rings) {
+            *slot.lock() = ring.take();
         }
-        for (slot, ring) in radio.reo_rings.iter().zip(owners.reo_rings) {
-            *slot.lock() = Some(Receive::new(ring));
+        for (slot, ring) in radio.reo_rings.iter().zip(&mut input.reo_rings) {
+            *slot.lock() = ring.take();
         }
-        *radio.common.lock() = Some(owners.common);
-        *radio.command.lock() = Some(owners.command);
+        *radio.common.lock() = Some(common.write(Common::new(
+            input.status.take().ok_or(EINVAL)?,
+            input.exception.take().ok_or(EINVAL)?,
+            input.rx_release.take().ok_or(EINVAL)?,
+        )));
+        *radio.command.lock() = input.command.take();
+        *radio.monitor.lock() = input.monitor.take();
+        *radio.reinject.lock() = input.reinject.take();
+        input.device = None;
         Ok(radio)
     }
 
@@ -484,8 +738,51 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
 
     /// Run control publication against the original REO command owner.
     pub(crate) fn command<R>(&self, action: impl FnOnce(&mut Command) -> Result<R>) -> Result<R> {
+        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
         let _activity = self.admission.enter().map_err(|_| EBUSY)?;
         with(&self.command, action)
+    }
+
+    /// Publish on the retained origin entrance, under the same coherent
+    /// link lease and RX cookie authority as completion/refill. No
+    /// unrelated ring or owner can be supplied by an upper-layer caller.
+    pub(crate) fn reinject<Q, K>(
+        &self,
+        queue: &reo::Queue<Q>,
+        live: &rx_fragment::Live<'_, '_, K>,
+        pending: &mut Option<rx_reinject::Request<RxPacket>>,
+    ) -> core::result::Result<rx_owner::RefillReport<ce::ReinjectWrite>, ce::ReinjectFailure> {
+        use ce::ReinjectFailure;
+        let _radio = self
+            .admission
+            .enter()
+            .map_err(|_| ReinjectFailure::Resource(EBUSY))?;
+        let _group = self
+            .pools
+            .admission
+            .enter()
+            .map_err(|_| ReinjectFailure::Resource(EBUSY))?;
+        let origin = pending
+            .as_ref()
+            .ok_or(ReinjectFailure::Resource(EINVAL))?
+            .link()
+            .origin();
+        if origin.boot != self.boot {
+            return Err(ReinjectFailure::Resource(EINVAL));
+        }
+        let device = self
+            .pools
+            .device(origin)
+            .map_err(ReinjectFailure::Resource)?;
+        with(&self.reinject, |entrance| {
+            let ring = entrance.ring.as_mut().ok_or(EINVAL)?;
+            with(&device.links, |links| {
+                device
+                    .claims
+                    .with(|packets| links.idle.reinject(packets, queue, live, ring, pending))
+            })
+        })
+        .map_err(ReinjectFailure::Resource)?
     }
 
     pub(crate) fn close_admission(&self) {
@@ -531,6 +828,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         with(&self.tx, |tx| {
             tx.drain(proof, |owner| self.sink.tx_aborted(owner, proof))
         })?;
+        with(&self.monitor, |monitor| monitor.drain(proof))?;
         self.sink.drain(proof)
     }
 
@@ -553,7 +851,152 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
             common.exception.release(proof)?;
             common.status.release(proof)
         })?;
-        with(&self.command, |command| command.release(proof))
+        with(&self.command, |command| command.release(proof))?;
+        with(&self.monitor, |monitor| monitor.release(proof))?;
+        with(&self.reinject, |reinject| reinject.release(proof))
+    }
+}
+
+pub(crate) type RadioOf<P> =
+    Radio<tx_skb::Owner<<P as super::htc::Protocol>::Metadata>, <P as super::htc::Protocol>::Sink>;
+
+/// Device-local runtime acquisition and retirement cursor. The HIF
+/// retains this exact owner from the first ring claim until fenced release.
+pub(super) struct Runtime<P: super::htc::Protocol> {
+    pending: KBox<RadioOwners<tx_skb::Owner<P::Metadata>>>,
+    radio: Option<Arc<RadioOf<P>>>,
+    interrupts: Option<napi::Irqs<Arc<RadioOf<P>>>>,
+    started: bool,
+}
+
+impl<P: super::htc::Protocol> Runtime<P> {
+    pub(super) fn new() -> Result<Self> {
+        Ok(Self {
+            pending: RadioOwners::new()?,
+            radio: None,
+            interrupts: None,
+            started: false,
+        })
+    }
+
+    /// # Safety
+    /// Original retained device and its coherent allocation inventory.
+    pub(super) unsafe fn bind(
+        &mut self,
+        device: &BoundDevice<Bound>,
+        umac: &mut ce::UmacBindings<'_>,
+        lmac: &mut ce::LmacBindings,
+        storage: &mut ce::DatapathStorage,
+        cookies: &spt::ArmedGroup,
+        pools: &Arc<Pools>,
+    ) -> Result {
+        // SAFETY: the HIF retains this original device and resources.
+        unsafe {
+            self.pending
+                .bind(device, umac, lmac, storage, cookies, pools)
+        }
+    }
+
+    pub(super) fn prime(&mut self, limit: u32) -> Result<Pending> {
+        self.pending.prime(limit)
+    }
+
+    pub(super) fn primed(&self) -> bool {
+        self.pending.primed()
+    }
+
+    /// Install every local worker before requesting the masked NAPI IRQs.
+    /// A registration failure retains the original radio for recovery.
+    /// # Safety
+    /// The caller retains the original exclusive interrupt domain.
+    #[inline(never)]
+    pub(super) unsafe fn register(
+        &mut self,
+        initialized: &wireless_ath12k::dp_hw::Initialized,
+        pools: &Arc<Pools>,
+        interrupts: &super::platform_irq::Armed,
+        controller: &super::htc::Controller<P>,
+    ) -> Result {
+        if self.radio.is_some() || self.interrupts.is_some() {
+            return Err(EBUSY);
+        }
+        let sink = controller.datapath_sink()?;
+        self.radio = Some(Radio::new(
+            initialized,
+            pools.clone(),
+            &mut self.pending,
+            sink,
+        )?);
+        // SAFETY: all original rings and domain remain with the HIF.
+        self.interrupts = Some(unsafe {
+            napi::Irqs::register(interrupts, self.radio.as_ref().ok_or(EINVAL)?.clone())
+        }?);
+        Ok(())
+    }
+
+    /// Called only after all physical members have published LMAC setup.
+    /// Poll each active group once to discover completions accumulated
+    /// before the IRQ gate opened, including a potentially lost edge.
+    pub(super) fn start(&mut self) -> Result {
+        if self.started {
+            return Err(EBUSY);
+        }
+        let interrupts = self.interrupts.as_mut().ok_or(EINVAL)?;
+        interrupts.start()?;
+        self.started = true;
+        Ok(())
+    }
+
+    pub(super) fn installed_radio(&self) -> Option<&Arc<RadioOf<P>>> {
+        self.radio.as_ref()
+    }
+
+    pub(super) fn radio(&self) -> Option<&Arc<RadioOf<P>>> {
+        self.radio.as_ref().filter(|_| self.started)
+    }
+
+    pub(super) fn close(&self) {
+        if let Some(radio) = &self.radio {
+            radio.close_admission();
+        }
+    }
+
+    pub(super) fn mask(&self) {
+        if let Some(interrupts) = &self.interrupts {
+            interrupts.close();
+        }
+    }
+
+    pub(super) fn join(&mut self) -> Result {
+        if let Some(interrupts) = &mut self.interrupts {
+            interrupts.join()?;
+        }
+        if self
+            .radio
+            .as_ref()
+            .is_some_and(|radio| !radio.admission_drained())
+        {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    pub(super) fn drain(&mut self, proof: &Quiesced) -> Result {
+        if let Some(radio) = &self.radio {
+            radio.drain(proof)?;
+        }
+        self.pending.drain(proof)
+    }
+
+    pub(super) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if let Some(radio) = &self.radio {
+            radio.release(proof)?;
+        }
+        self.pending.release(proof)?;
+        // Destroy NAPI registrations before the original IRQ allocation.
+        drop(self.interrupts.take());
+        drop(self.radio.take());
+        Ok(())
     }
 }
 
@@ -565,6 +1008,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         policy: wireless_ath12k::tx_packet::Policy,
         mode: wireless_ath12k::tcl::ExtensionMode,
     ) -> Result<tx_skb::Prepared<'_, M>> {
+        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
         let activity = self.admission.enter().map_err(|_| EBUSY)?;
         self.device.prepare(activity, input, context, policy, mode)
     }
@@ -575,6 +1019,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         context: M,
         policy: wireless_ath12k::tx_packet::Policy,
     ) -> Result<tx_skb::PreparedTso<'_, M>> {
+        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
         let activity = self.admission.enter().map_err(|_| EBUSY)?;
         self.device.prepare_tso(activity, input, context, policy)
     }
@@ -587,6 +1032,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         packet: &mut tx_skb::Prepared<'_, M>,
         account: impl FnOnce(tx_skb::Charge<M>, wireless_ath12k::cookie_pool::Identity),
     ) -> Result<wireless_ath12k::cookie_pool::Identity> {
+        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
         let _activity = self.admission.enter().map_err(|_| EBUSY)?;
         let ring = self.tcl.get(usize::from(index)).ok_or(EINVAL)?;
         with(ring, |ring| {
@@ -603,6 +1049,7 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
             &[wireless_ath12k::tx_owner::Submission<tx_skb::Owner<M>>],
         ),
     ) -> Result<u32> {
+        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
         let _activity = self.admission.enter().map_err(|_| EBUSY)?;
         let ring = self.tcl.get(usize::from(index)).ok_or(EINVAL)?;
         with(ring, |ring| {
@@ -849,7 +1296,11 @@ impl<T: Send + 'static, S: Sink<T>> dp_service::Io for Access<'_, T, S> {
                     .refill(limit)
                     .map_err(|error| failure(error, 0))?,
             }),
-            Work::RxMonitor(_) | Work::TxMonitor(_) => radio.sink.monitor(work, limit),
+            Work::RxMonitor => self.lane(&radio.monitor, |_, monitor| {
+                monitor.poll(limit, |record, bytes| {
+                    radio.sink.monitor_status(record, bytes)
+                })
+            }),
         }
     }
 }
@@ -868,6 +1319,19 @@ impl<T: Send + 'static, S: Sink<T>> napi::Service for Arc<Radio<T, S>> {
     }
 
     fn poll(&self, group: Group, budget: u32) -> napi::Poll {
+        let _group = match self.pools.admission.enter() {
+            Ok(activity) => activity,
+            Err(error) => {
+                return napi::Poll {
+                    packets: 0,
+                    disposition: if error == AdmissionError::Closed {
+                        dp_irq::Disposition::Rearm
+                    } else {
+                        dp_irq::Disposition::Fault
+                    },
+                };
+            }
+        };
         let _activity = match self.admission.enter() {
             Ok(activity) => activity,
             Err(AdmissionError::Closed) => {
@@ -895,6 +1359,11 @@ impl<T: Send + 'static, S: Sink<T>> napi::Service for Arc<Radio<T, S>> {
     }
 
     fn process(&self, group: Group) -> napi::Process {
+        let _group = match self.pools.admission.enter() {
+            Ok(activity) => activity,
+            Err(AdmissionError::Closed) => return napi::Process::Ready,
+            Err(AdmissionError::Exhausted) => return napi::Process::Fault,
+        };
         let _activity = match self.admission.enter() {
             Ok(activity) => activity,
             Err(AdmissionError::Closed) => return napi::Process::Ready,
@@ -904,6 +1373,17 @@ impl<T: Send + 'static, S: Sink<T>> napi::Service for Arc<Radio<T, S>> {
             match with(&self.common, |common| common.exception.grow()) {
                 Ok(()) => {}
                 Err(error) if error == ENOMEM || error == EBUSY => return napi::Process::Retry,
+                Err(error) => {
+                    self.sink.fault(group.index(), Fault::Process(error));
+                    return napi::Process::Fault;
+                }
+            }
+        }
+        if group.index() == 8 {
+            match with(&self.monitor, |monitor| monitor.refill(128)) {
+                Ok(Pending::Deferred) => return napi::Process::Retry,
+                Ok(_) => {}
+                Err(error) if error == EBUSY => return napi::Process::Retry,
                 Err(error) => {
                     self.sink.fault(group.index(), Fault::Process(error));
                     return napi::Process::Fault;

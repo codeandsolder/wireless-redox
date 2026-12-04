@@ -326,3 +326,27 @@ fn napi_completion_plan_respects_every_budget_and_kernel_handshake() {
         }
     }
 }
+
+#[test]
+fn startup_snapshots_all_groups_before_any_shared_vector_unmasks() -> Result<(), String> {
+    let line = nz(100)?;
+    let inventory = check(Inventory::hybrid(&messages(1)?, &[line]))?;
+    let mut io = Fake::new(&inventory);
+    let mut gate = Gate::new(boot(), inventory);
+    let mut batch = check(gate.start_poll(&mut io))?;
+    assert_eq!(batch.iter().flatten().count(), usize::from(GROUPS));
+    assert_eq!(io.events, [] as [Event; 0]);
+    assert!(gate.start_poll(&mut io).is_err());
+    for group in 0..GROUPS {
+        let running = begin(&mut gate, &mut batch, group)?;
+        assert!(matches!(
+            check(gate.finish(running, Disposition::Rearm, &mut io))?,
+            Next::Idle
+        ));
+        if group + 1 < GROUPS {
+            assert_eq!(io.events, [] as [Event; 0]);
+        }
+    }
+    assert_eq!(io.events, [Event::Unmask(line)]);
+    Ok(())
+}
