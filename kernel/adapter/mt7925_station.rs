@@ -198,13 +198,14 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         };
         plan.qualify_channel(context.regulatory(), permit)
             .map_err(Failure::Regulatory)?;
-        if !context.ready_for(ticket.station().epoch) {
+        if !context.ready_for(ticket.station().epoch) || !engine.matches_mailbox(&context.mailbox) {
             return Err(Failure::Hardware(boot::Error::WrongEpoch));
         }
         if ticket.operation() == Operation::Install
             && let Err(error) = context.clear_station_counters(ticket.station())
         {
-            self.registry.lock().complete(ticket, Outcome::Failed)?;
+            plan.complete(&mut self.registry.lock(), Outcome::Failed)
+                .map_err(Failure::Control)?;
             return Err(Failure::Hardware(error));
         }
         let result = engine.command(|transport| plan.execute(transport));
@@ -217,10 +218,12 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             && ticket.operation() == Operation::Remove
             && let Err(error) = context.clear_station_counters(ticket.station())
         {
-            self.registry.lock().complete(ticket, Outcome::Failed)?;
+            plan.complete(&mut self.registry.lock(), Outcome::Failed)
+                .map_err(Failure::Control)?;
             return Err(Failure::Hardware(error));
         }
-        self.registry.lock().complete(ticket, outcome)?;
+        plan.complete(&mut self.registry.lock(), outcome)
+            .map_err(Failure::Control)?;
         result.map_err(Failure::Kernel)?.map_err(Failure::Firmware)
     }
 

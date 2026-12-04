@@ -123,6 +123,7 @@ fn unicast(address: [u8; 6]) -> bool {
 enum Form {
     Device(bool),
     Bss(Option<BssState>),
+    Offload,
     Station,
 }
 
@@ -135,6 +136,7 @@ pub struct Request<'a> {
     references: [Option<Station>; 3],
     channel: Option<ChannelContext>,
     role: Option<Connection>,
+    required_profile: Option<BssProfile>,
     bytes: &'a [u8],
 }
 
@@ -152,6 +154,18 @@ impl<'a> Request<'a> {
             Form::Device(_) => DEVICE,
             Form::Bss(_) => BSS,
             Form::Station => STATION,
+            Form::Offload => crate::pm::OFFLOAD,
+        }
+    }
+
+    const fn basic_profile(self) -> Option<BssProfile> {
+        match (self.form, self.role) {
+            (Form::Bss(Some(state)), Some(connection)) => Some(BssProfile {
+                connection,
+                state,
+                revision: self.target.ticket(),
+            }),
+            _ => None,
         }
     }
 
@@ -200,6 +214,7 @@ pub fn device(
         references: [None; 3],
         channel: None,
         role: None,
+        required_profile: None,
         bytes,
     })
 }
@@ -213,6 +228,25 @@ pub enum BssState {
     Disconnected,
     /// Active and connected.
     Connected,
+}
+
+/// Last firmware-acknowledged BSS BASIC role and connection state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BssProfile {
+    /// Firmware connection type.
+    pub connection: Connection,
+    /// Last confirmed activation/association state.
+    pub state: BssState,
+    revision: Ticket,
+}
+
+impl BssProfile {
+    /// Original acknowledged BASIC transaction, changing even when the
+    /// new role and connection state happen to match the previous ones.
+    #[must_use = "do not carry prepared autonomous policy across a BSS revision"]
+    pub const fn revision(self) -> Ticket {
+        self.revision
+    }
 }
 
 /// Basic BSS configuration. Peer WCID is the command target; the
@@ -237,6 +271,80 @@ pub struct BasicBss {
     pub phy_mode: [u8; 2],
     /// Non-HT basic PHY enumeration.
     pub non_ht_phy: u16,
+}
+
+/// Construct a per-BSS power/offload update for the exact owning interface.
+///
+/// Only acknowledged BASIC state qualifies the request; an arbitrary host
+/// role or a reusable numeric BSS index does not establish that authority.
+///
+/// # Errors
+/// Wrong target, inactive/unknown BSS, unsupported role, invalid selectors,
+/// address geometry or output extent.
+pub fn bss_power<'a>(
+    registry: &Registry,
+    target: Target,
+    selectors: Selectors,
+    command: crate::pm::BssCommand<'_>,
+    output: &'a mut [u8],
+) -> Result<Request<'a>, Error> {
+    use crate::pm::{BssCommand, EncodeError, Mode};
+    selectors.validate()?;
+    if registry.target(target.ticket())? != target
+        || !matches!(target.kind(), Kind::Interface { .. })
+        || target.ticket().operation() != Operation::Update
+    {
+        return Err(Error::Target);
+    }
+    let profile = registry
+        .record(target.interface())?
+        .bss_profile()
+        .ok_or(Error::Target)?;
+    let client = matches!(
+        profile.connection,
+        Connection::InfrastructureStation | Connection::P2pClient
+    );
+    let allowed = match command {
+        BssCommand::PowerSave(Mode::Dynamic) => client && profile.state == BssState::Connected,
+        BssCommand::PowerSave(Mode::Awake) => client && profile.state != BssState::Inactive,
+        BssCommand::BeaconTiming(_) => {
+            (client
+                || matches!(
+                    profile.connection,
+                    Connection::InfrastructureAp | Connection::P2pGo
+                ))
+                && profile.state != BssState::Inactive
+        }
+        BssCommand::Disable => profile.state != BssState::Inactive,
+        BssCommand::Arp(addresses) => {
+            client
+                && (profile.state == BssState::Connected
+                    || addresses.is_empty() && profile.state == BssState::Disconnected)
+        }
+    };
+    if !allowed {
+        return Err(Error::Target);
+    }
+    let len = command
+        .encode(target.bss(), output)
+        .map_err(|error| match error {
+            EncodeError::Geometry => Error::Geometry,
+            EncodeError::Storage => Error::Storage,
+        })?;
+    Ok(Request {
+        target,
+        form: if matches!(command, BssCommand::Arp(_)) {
+            Form::Offload
+        } else {
+            Form::Bss(None)
+        },
+        selectors,
+        references: [None; 3],
+        channel: None,
+        role: None,
+        required_profile: Some(profile),
+        bytes: &output[..len],
+    })
 }
 
 /// A reusable bounded TLV writer; each tag occurs at most once.
@@ -552,6 +660,7 @@ impl<'a> Bss<'a> {
             references: self.references,
             channel: self.channel,
             role: self.role,
+            required_profile: None,
             bytes: &self.writer.output[..self.writer.length],
         })
     }
@@ -1310,6 +1419,7 @@ impl<'a> Sta<'a> {
             references: self.references,
             channel: None,
             role: None,
+            required_profile: None,
             bytes: &self.writer.output[..self.writer.length],
         })
     }
@@ -1394,9 +1504,9 @@ impl<'a> Plan<'a> {
                     )
             }
             (Kind::Peer { .. }, Operation::Remove) => requests.len() == 1 && first == Form::Station,
-            (_, Operation::Update) => requests
-                .iter()
-                .all(|request| matches!(request.form, Form::Bss(_) | Form::Station)),
+            (_, Operation::Update) => requests.iter().all(|request| {
+                matches!(request.form, Form::Bss(_) | Form::Station | Form::Offload)
+            }),
             _ => false,
         };
         if !valid {
@@ -1421,7 +1531,16 @@ impl<'a> Plan<'a> {
         if registry.target(self.ticket())? != self.target {
             return Err(Error::Target);
         }
+        let mut profile = registry.record(self.target.interface())?.bss_profile();
         for request in self.requests {
+            if let Some(required) = request.required_profile
+                && profile != Some(required)
+            {
+                return Err(Error::Target);
+            }
+            if let Some(basic) = request.basic_profile() {
+                profile = Some(basic);
+            }
             for reference in request.references.iter().flatten() {
                 if *reference != self.target.station()
                     && !matches!(
@@ -1432,6 +1551,44 @@ impl<'a> Plan<'a> {
                     return Err(Error::Target);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Complete the exact reservation and update the acknowledged BSS
+    /// profile. An uncertain BSS operation removes role authority even
+    /// if the transaction was issued through a dependent peer WCID.
+    ///
+    /// # Errors
+    /// Stale reservation or original interface no longer retained.
+    pub fn complete(&self, registry: &mut Registry, outcome: Outcome) -> Result<(), Error> {
+        if registry.target(self.ticket())? != self.target {
+            return Err(Error::Target);
+        }
+        let interface = self.target.interface();
+        let mut profile = registry.record(interface)?.bss_profile();
+        let touched = self
+            .requests
+            .iter()
+            .any(|request| matches!(request.form, Form::Bss(_) | Form::Offload));
+        if outcome == Outcome::Accepted {
+            for request in self.requests {
+                if let Some(basic) = request.basic_profile() {
+                    profile = Some(basic);
+                }
+            }
+        } else if outcome == Outcome::Failed && touched {
+            profile = None;
+        }
+        if self.ticket().operation() == Operation::Remove
+            && self.target.station() == interface
+            && outcome == Outcome::Accepted
+        {
+            profile = None;
+        }
+        registry.complete(self.ticket(), outcome)?;
+        if outcome != Outcome::Unpublished && touched {
+            registry.set_bss_profile(interface, profile)?;
         }
         Ok(())
     }
@@ -1483,7 +1640,7 @@ impl<'a> Plan<'a> {
     /// # Errors
     /// Wrong device epoch, transport failure, or rejected firmware status.
     pub fn execute<L: Link>(
-        self,
+        &self,
         transport: &mut SessionTransport<'_, L>,
     ) -> Result<(), Failure<L::Error>> {
         if transport.epoch() != self.target.station().epoch || !transport.is_idle() {

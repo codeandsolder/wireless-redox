@@ -13,6 +13,7 @@ use wireless_mt7925::{
     inbox::Progress,
     pci::RingKind,
     plane::Disposition,
+    pm,
     session::{Ingress, Session},
     transport::SessionTransport,
 };
@@ -189,9 +190,9 @@ pub(crate) trait Recovery: Send + Sync + 'static {
 }
 
 #[derive(Debug)]
-pub(crate) enum HifFailure {
+pub(crate) enum PowerFailure {
     Kernel(Error),
-    Protocol(hif::Failure<dma_link::Error<Error, Error>>),
+    Protocol(pm::Failure<dma_link::Error<Error, Error>>),
 }
 
 /// Independent command and RX locks. RX never waits for the command lock,
@@ -286,29 +287,34 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
     /// Close ordinary MCU and data publication atomically under their
     /// respective owners before asking firmware to suspend HIF. Completion
     /// workers remain live to deliver the asynchronous event.
-    pub(crate) fn suspend_hif(&self, owner: &mut hif::Owner) -> core::result::Result<(), HifFailure>
+    pub(crate) fn suspend_hif(
+        &self,
+        owner: &mut hif::Owner,
+        policy: &mut pm::Owner,
+    ) -> core::result::Result<(), PowerFailure>
     where
         T: DataTx,
     {
         let mut slot = self.commands.lock();
-        let commands = slot.as_mut().ok_or(HifFailure::Kernel(ENODEV))?;
+        let commands = slot.as_mut().ok_or(PowerFailure::Kernel(ENODEV))?;
         if !commands.ordinary {
-            return Err(HifFailure::Kernel(EBUSY));
+            return Err(PowerFailure::Kernel(EBUSY));
         }
-        self.tx.pause_empty().map_err(HifFailure::Kernel)?;
+        self.tx.pause_empty().map_err(PowerFailure::Kernel)?;
         commands.ordinary = false;
         let result = commands
-            .with_transport(|transport| owner.transition(transport, true))
-            .map_err(HifFailure::Kernel)
-            .and_then(|result| result.map_err(HifFailure::Protocol));
+            .with_transport(|transport| policy.suspend(transport, owner))
+            .map_err(PowerFailure::Kernel)
+            .and_then(|result| result.map_err(PowerFailure::Protocol));
         // A definitely unpublished failure did not change firmware HIF.
         // Restore the original admission only if both owners agree.
         if result.is_err()
             && owner.state() == hif::State::Active
+            && policy.state() == pm::State::Runtime
             && commands.resources.session.is_idle()
             && !self.mailbox.is_closed()
         {
-            self.tx.resume_empty().map_err(HifFailure::Kernel)?;
+            self.tx.resume_empty().map_err(PowerFailure::Kernel)?;
             commands.ordinary = true;
         }
         result
@@ -316,20 +322,24 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
 
     /// Issue HIF resume over the restored command ring. Reopen ordinary
     /// publication only after firmware confirms resumption.
-    pub(crate) fn resume_hif(&self, owner: &mut hif::Owner) -> core::result::Result<(), HifFailure>
+    pub(crate) fn resume_hif(
+        &self,
+        owner: &mut hif::Owner,
+        policy: &mut pm::Owner,
+    ) -> core::result::Result<(), PowerFailure>
     where
         T: DataTx,
     {
         let mut slot = self.commands.lock();
-        let commands = slot.as_mut().ok_or(HifFailure::Kernel(ENODEV))?;
+        let commands = slot.as_mut().ok_or(PowerFailure::Kernel(ENODEV))?;
         if commands.ordinary {
-            return Err(HifFailure::Kernel(EINVAL));
+            return Err(PowerFailure::Kernel(EINVAL));
         }
         commands
-            .with_transport(|transport| owner.transition(transport, false))
-            .map_err(HifFailure::Kernel)?
-            .map_err(HifFailure::Protocol)?;
-        self.tx.resume_empty().map_err(HifFailure::Kernel)?;
+            .with_transport(|transport| policy.resume(transport, owner))
+            .map_err(PowerFailure::Kernel)?
+            .map_err(PowerFailure::Protocol)?;
+        self.tx.resume_empty().map_err(PowerFailure::Kernel)?;
         commands.ordinary = true;
         Ok(())
     }

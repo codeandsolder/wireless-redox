@@ -177,9 +177,16 @@ pub struct Record {
     pub phase: Phase,
     transaction: Option<Ticket>,
     data_key: Option<Identity>,
+    bss_profile: Option<crate::control::BssProfile>,
 }
 
 impl Record {
+    /// Last acknowledged BSS BASIC role/state, only on the owning interface.
+    #[must_use = "qualify per-BSS commands against the confirmed firmware role"]
+    pub const fn bss_profile(self) -> Option<crate::control::BssProfile> {
+        self.bss_profile
+    }
+
     /// Last confirmed hardware data-key assignment to this WCID.
     #[must_use = "bind packet admission to the actually programmed key"]
     pub const fn data_key(self) -> Option<Identity> {
@@ -256,6 +263,7 @@ impl Registry {
             phase: Phase::Reserved,
             transaction: None,
             data_key: None,
+            bss_profile: None,
         });
         Ok(station)
     }
@@ -363,6 +371,19 @@ impl Registry {
             .flatten()
             .filter(|r| r.station == station)
             .ok_or(Error::Stale)
+    }
+
+    pub(crate) fn set_bss_profile(
+        &mut self,
+        interface: Station,
+        profile: Option<crate::control::BssProfile>,
+    ) -> Result<(), Error> {
+        let record = self.exact_mut(interface)?;
+        if !matches!(record.kind, Kind::Interface { .. }) {
+            return Err(Error::Geometry);
+        }
+        record.bss_profile = profile;
+        Ok(())
     }
 
     /// Resolve the owning BSS of an interface or peer record.
@@ -562,6 +583,11 @@ impl Registry {
             (Operation::Update, Outcome::Accepted) => Phase::Reconfigured,
         };
         record.transaction = None;
+        if outcome == Outcome::Failed
+            || (outcome == Outcome::Accepted && ticket.operation == Operation::Remove)
+        {
+            record.bss_profile = None;
+        }
         if ticket.operation == Operation::Remove && outcome == Outcome::Accepted {
             record.data_key = None;
         }
