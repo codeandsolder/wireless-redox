@@ -4,7 +4,8 @@
 use std::io::{self, Write};
 use wireless_ath12k::{
     monitor::{self, Completion, End},
-    monitor_status::{BUFFER_ADDRESS, Fragment, PPDU_END},
+    monitor_status::{BUFFER_ADDRESS, Fragment, PPDU_END, Tlv},
+    monitor_telemetry::{self as telemetry, Sample},
     rx_wire::Window,
 };
 
@@ -110,10 +111,117 @@ fn status(out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
+fn emit(out: &mut impl Write, values: impl IntoIterator<Item = u32>) -> io::Result<()> {
+    for value in values {
+        write!(out, "{value} ")?;
+    }
+    Ok(())
+}
+
+fn phy_fields(out: &mut impl Write, v: telemetry::UserPhy) -> io::Result<()> {
+    emit(
+        out,
+        [
+            v.phy_id,
+            v.rssi,
+            v.packet_type,
+            v.reception,
+            v.mcs,
+            v.gi,
+            u32::from(v.ranging),
+            v.stream_bitmap,
+            v.bandwidth,
+            v.dl_user,
+            u32::from(v.content_channel),
+            v.nss,
+            v.stream_offset,
+            u32::from(v.coding.stbc),
+            u32::from(v.coding.dcm),
+            u32::from(v.coding.ldpc),
+        ],
+    )?;
+    for ru in v.ru {
+        emit(out, [ru.kind, ru.start])?;
+    }
+    emit(out, v.fd_rssi)
+}
+
+fn stats_fields(out: &mut impl Write, v: telemetry::UserStats) -> io::Result<()> {
+    emit(
+        out,
+        [
+            v.peer,
+            v.device,
+            v.fcs_ok,
+            v.fcs_error,
+            v.packet_type,
+            v.ast,
+        ],
+    )?;
+    for field in [v.frame_control, v.qos_control, v.ht_control] {
+        let value = field.map_or(u64::MAX, u64::from);
+        write!(out, "{value} ")?;
+    }
+    emit(out, v.bitmap)?;
+    emit(out, [v.udp, v.tcp, v.other, v.tcp_ack])?;
+    emit(out, v.response)?;
+    emit(out, [v.tid, v.eosp, v.good_bytes, v.bad_bytes])
+}
+
+fn telemetry_vectors(out: &mut impl Write) -> io::Result<()> {
+    for seed in 0..256_u32 {
+        for (tag, count) in [
+            (telemetry::START, 6),
+            (telemetry::RSSI, 42),
+            (telemetry::TIMING, 28),
+            (telemetry::COMMON_PHY, 4),
+            (telemetry::USER_PHY, 8),
+            (telemetry::USER_STATS, 24),
+            (telemetry::USER_STATS_EXT, 8),
+        ] {
+            let bytes: Vec<u8> = (0..count)
+                .flat_map(|i: u32| {
+                    seed.wrapping_mul(0x9e37_79b9)
+                        .wrapping_add(i.wrapping_mul(0x85eb_ca6b))
+                        .to_le_bytes()
+                })
+                .collect();
+            let tlv = Tlv {
+                header: 0,
+                tag,
+                declared: 0,
+                user: 0,
+                value: &bytes,
+            };
+            let sample = telemetry::decode(tlv)
+                .map_err(error)?
+                .ok_or_else(|| error("missing telemetry"))?;
+            match sample {
+                Sample::Start(v) => {
+                    emit(out, [v.phy_id, v.channel, v.frequency])?;
+                    write!(out, "{} ", v.timestamp)?;
+                }
+                Sample::Rssi(v) => emit(out, [v.reception, v.bandwidth, v.combined])?,
+                Sample::Timing(v) => {
+                    write!(out, "{} ", v.tsft)?;
+                    emit(out, [v.duration])?;
+                }
+                Sample::CommonPhy(v) => emit(out, [v.cp, v.ltf])?,
+                Sample::UserPhy(_, v) => phy_fields(out, v)?,
+                Sample::UserStats(_, v) => stats_fields(out, v)?,
+                Sample::Bitmap(_, v) => emit(out, v)?,
+            }
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     sources(&mut out)?;
     destinations(&mut out)?;
     status(&mut out)?;
+    telemetry_vectors(&mut out)?;
     out.flush()
 }

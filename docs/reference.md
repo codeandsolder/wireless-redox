@@ -747,7 +747,8 @@ truncated PPDUs. This follows `wifi7/dp_mon.c` and the wire definitions in
 The original `HAL_MON_BUF_ADDR` TLV is a second terminal ownership path:
 `ath12k_dp_mon_parse_status_buf` retires its cookie from the same monitor
 ID inventory and uses the reported DMA length plus the five-byte monitor
-prefix. The native worker resolves each checked reference only after
+length adjustment (the reference raw packet pull offset is eight bytes).
+The native worker resolves each checked reference only after
 returning the copied destination slots, synchronizes its original page,
 and delivers its borrowed bytes together with the original user/TLV
 metadata. Duplicate references cannot claim either a returned status
@@ -764,6 +765,19 @@ descriptor structures, masks and capture extent definitions from pinned
 backports-7.2 and compares 102,400 vectors plus 64 embedded references.
 Firmware does not provide an ID generation, so rotation reduces immediate
 reuse but cannot itself distinguish arbitrary delayed duplicate IDs.
+
+The monitor telemetry decoder handles PPDU start, combined RSSI, end timing,
+common PHY, per-user PHY and terminal user statistics using the original
+Wave 7 HAL structures. Each six-bit user index retains independent counters,
+validity-qualified header fields, extended FCS bitmaps and per-80 MHz RU
+allocations. Extended records may arrive before the base record. Completed
+reports are keyed by the full descriptor PPDU identity; narrower PHY
+identities, raw hardware peer IDs, RSSI and bandwidth codes are not resolved
+host metadata. User storage is allocated before ring binding, not on the
+NAPI stack. Malformed or contradictory telemetry suppresses only that
+report without preventing retirement of embedded capture cookies.
+The monitor oracle additionally compares 256 patterns across seven original
+telemetry structures (1,792 records).
 
 `dp_hw` requires the QMI-provided CMEM aperture and exact WMI hardware plan
 before programming cookie-conversion registers and four REO destination rings.

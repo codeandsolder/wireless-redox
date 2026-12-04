@@ -22,6 +22,7 @@ printf 'enum {\n' >> "$work/monitor_definitions.inc"
 sed -n '/^[[:space:]]*HAL_RX_PPDU_END[[:space:]]*=/p; /^[[:space:]]*HAL_MON_BUF_ADDR[[:space:]]*=/p' "$work/wifi7/hal_desc.h" >> "$work/monitor_definitions.inc"
 printf '};\n' >> "$work/monitor_definitions.inc"
 sed -n '/^struct hal_rx_rxpcu_classification_overview {/,/^}/p' "$work/wifi7/hal_rx.h" >> "$work/monitor_definitions.inc"
+sed -n '/^#define HAL_RX_PPDU_START_INFO/p; /^#define HAL_RX_PPDU_END_USER_STATS_INFO/p; /^#define HAL_RX_RSSI_LEGACY_INFO/p; /^#define HAL_RX_PPDU_END_DURATION/p; /^#define HAL_RX_CMN_USR_INFO/p; /^#define HAL_RX_USR_INFO/p; /^struct hal_rx_ppdu_start {/,/^}/p; /^struct hal_rx_ppdu_end_user_stats {/,/^}/p; /^struct hal_rx_ppdu_end_user_stats_ext {/,/^}/p; /^struct hal_rx_phyrx_rssi_legacy_info {/,/^}/p; /^struct hal_rx_ppdu_end_duration {/,/^}/p; /^struct hal_phyrx_common_user_info {/,/^}/p; /^struct hal_receive_user_info {/,/^}/p' "$work/wifi7/hal_rx.h" >> "$work/monitor_definitions.inc"
 sed -n '/^#define DP_RXDMA_BUF_COOKIE_BUF_ID[[:space:]]/p; /^#define DP_RX_BUFFER_SIZE[[:space:]]/p' "$work/dp.h" >> "$work/monitor_definitions.inc"
 sed -n '/^#define ATH12K_MON_RX_DOT11_OFFSET[[:space:]]/p; /^struct dp_mon_packet_info {/,/^};/p' "$work/dp_mon.h" >> "$work/monitor_definitions.inc"
 "$@" -std=c17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/monitor_oracle.c" -o "$work/oracle.o"
@@ -30,4 +31,4 @@ sed -n '/^#define ATH12K_MON_RX_DOT11_OFFSET[[:space:]]/p; /^struct dp_mon_packe
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example monitor_reference > "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
-printf 'Matched original monitor source/destination layouts, HAL TLV masks and embedded capture reference extents.\n'
+printf 'Matched original monitor source/destination layouts, HAL TLV masks, embedded capture reference extents and typed telemetry fields.\n'

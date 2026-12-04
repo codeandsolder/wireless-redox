@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <string.h>
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -95,10 +96,110 @@ static void status_vectors(void)
     }
 }
 
+
+/* Exercise original packed structs, offsets and masks independently of Rust. */
+static void fill_words(void *record, size_t size, u32 seed)
+{
+    u8 *bytes = record;
+    for (size_t offset = 0; offset < size; offset += sizeof(u32)) {
+        const u32 word = htole32(seed * UINT32_C(0x9e3779b9) +
+                                (u32)(offset / sizeof(u32)) * UINT32_C(0x85ebca6b));
+        memcpy(bytes + offset, &word, sizeof(word));
+    }
+}
+
+#define EMIT(value) printf("%" PRIu64 " ", (u64)(value))
+#define FIELD(mask, word) EMIT(GET(mask, le32toh(word)))
+#define RAW(word) EMIT(le32toh(word))
+#define VALID(mask, value) EMIT((le32toh(stats.info1) & (mask)) ? (u64)(value) : UINT64_MAX)
+
+static void telemetry_vectors(void)
+{
+    for (u32 n = 0; n < 256; n++) {
+        struct hal_rx_ppdu_start start;
+        struct hal_rx_phyrx_rssi_legacy_info rssi;
+        struct hal_rx_ppdu_end_duration timing;
+        struct hal_phyrx_common_user_info common;
+        struct hal_receive_user_info phy;
+        struct hal_rx_ppdu_end_user_stats stats;
+        struct hal_rx_ppdu_end_user_stats_ext ext;
+        fill_words(&start, sizeof(start), n);
+        fill_words(&rssi, sizeof(rssi), n);
+        fill_words(&timing, sizeof(timing), n);
+        fill_words(&common, sizeof(common), n);
+        fill_words(&phy, sizeof(phy), n);
+        fill_words(&stats, sizeof(stats), n);
+        fill_words(&ext, sizeof(ext), n);
+        FIELD(HAL_RX_PPDU_START_INFO0_PPDU_ID, start.info0);
+        FIELD(HAL_RX_PPDU_START_INFO1_CHAN_NUM, start.info1);
+        FIELD(HAL_RX_PPDU_START_INFO1_CHAN_FREQ, start.info1);
+        EMIT((u64)le32toh(start.ppdu_start_ts_31_0) |
+             ((u64)le32toh(start.ppdu_start_ts_63_32) << 32));
+        FIELD(HAL_RX_RSSI_LEGACY_INFO_INFO0_RECEPTION, rssi.info0);
+        FIELD(HAL_RX_RSSI_LEGACY_INFO_INFO0_RX_BW, rssi.info0);
+        FIELD(HAL_RX_RSSI_LEGACY_INFO_INFO2_RSSI_COMB_PPDU, rssi.info2);
+        EMIT((u64)le32toh(timing.rsvd0[0]) | ((u64)le32toh(timing.rsvd0[1]) << 32));
+        FIELD(HAL_RX_PPDU_END_DURATION, timing.info0);
+        FIELD(HAL_RX_CMN_USR_INFO0_CP_SETTING, common.info0);
+        FIELD(HAL_RX_CMN_USR_INFO0_LTF_SIZE, common.info0);
+        FIELD(HAL_RX_USR_INFO0_PHY_PPDU_ID, phy.info0);
+        FIELD(HAL_RX_USR_INFO0_USR_RSSI, phy.info0);
+        FIELD(HAL_RX_USR_INFO0_PKT_TYPE, phy.info0);
+        FIELD(HAL_RX_USR_INFO0_RECEPTION_TYPE, phy.info0);
+        FIELD(HAL_RX_USR_INFO1_MCS, phy.info1);
+        FIELD(HAL_RX_USR_INFO1_SGI, phy.info1);
+        FIELD(HAL_RX_USR_INFO1_HE_RANGING_NDP, phy.info1);
+        FIELD(HAL_RX_USR_INFO1_MIMO_SS_BITMAP, phy.info1);
+        FIELD(HAL_RX_USR_INFO1_RX_BW, phy.info1);
+        FIELD(HAL_RX_USR_INFO1_DL_OFMDA_USR_IDX, phy.info1);
+        FIELD(HAL_RX_USR_INFO2_DL_OFDMA_CONTENT_CHAN, phy.info2);
+        EMIT(GET(HAL_RX_USR_INFO2_NSS, le32toh(phy.info2)) + 1);
+        FIELD(HAL_RX_USR_INFO2_STREAM_OFFSET, phy.info2);
+        FIELD(HAL_RX_USR_INFO0_STBC, phy.info0);
+        FIELD(HAL_RX_USR_INFO2_STA_DCM, phy.info2);
+        FIELD(HAL_RX_USR_INFO2_LDPC, phy.info2);
+        FIELD(HAL_RX_USR_INFO2_RU_TYPE_80_0, phy.info2);
+        FIELD(HAL_RX_USR_INFO3_RU_START_IDX_80_0, phy.info3);
+        FIELD(HAL_RX_USR_INFO2_RU_TYPE_80_1, phy.info2);
+        FIELD(HAL_RX_USR_INFO3_RU_START_IDX_80_1, phy.info3);
+        FIELD(HAL_RX_USR_INFO2_RU_TYPE_80_2, phy.info2);
+        FIELD(HAL_RX_USR_INFO3_RU_START_IDX_80_2, phy.info3);
+        FIELD(HAL_RX_USR_INFO2_RU_TYPE_80_3, phy.info2);
+        FIELD(HAL_RX_USR_INFO3_RU_START_IDX_80_3, phy.info3);
+        RAW(phy.user_fd_rssi_seg0); RAW(phy.user_fd_rssi_seg1);
+        RAW(phy.user_fd_rssi_seg2); RAW(phy.user_fd_rssi_seg3);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO0_PEER_ID, stats.info0);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO0_DEVICE_ID, stats.info0);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO1_MPDU_CNT_FCS_OK, stats.info1);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO0_MPDU_CNT_FCS_ERR, stats.info0);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO1_PKT_TYPE, stats.info1);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO2_AST_INDEX, stats.info2);
+        VALID(HAL_RX_PPDU_END_USER_STATS_INFO1_FC_VALID,
+              GET(HAL_RX_PPDU_END_USER_STATS_INFO2_FRAME_CTRL, le32toh(stats.info2)));
+        VALID(HAL_RX_PPDU_END_USER_STATS_INFO1_QOS_CTRL_VALID,
+              GET(HAL_RX_PPDU_END_USER_STATS_INFO3_QOS_CTRL, le32toh(stats.info3)));
+        VALID(HAL_RX_PPDU_END_USER_STATS_INFO1_HT_CTRL_VALID, le32toh(stats.ht_ctrl));
+        RAW(stats.rsvd1[0]); RAW(stats.rsvd1[1]);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO4_UDP_MSDU_CNT, stats.info4);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO4_TCP_MSDU_CNT, stats.info4);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO5_OTHER_MSDU_CNT, stats.info5);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO5_TCP_ACK_MSDU_CNT, stats.info5);
+        RAW(stats.usr_resp_ref); RAW(stats.usr_resp_ref_ext);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO6_TID_BITMAP, stats.info6);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO6_TID_EOSP_BITMAP, stats.info6);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO7_MPDU_OK_BYTE_COUNT, stats.info7);
+        FIELD(HAL_RX_PPDU_END_USER_STATS_INFO8_MPDU_ERR_BYTE_COUNT, stats.info8);
+        RAW(ext.info1); RAW(ext.info2); RAW(ext.info3);
+        RAW(ext.info4); RAW(ext.info5); RAW(ext.info6);
+        puts("");
+    }
+}
+
 int main(void)
 {
     source_vectors();
     destination_vectors();
     status_vectors();
+    telemetry_vectors();
     return ferror(stdout) ? 1 : 0;
 }
