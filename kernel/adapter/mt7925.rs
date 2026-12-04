@@ -386,7 +386,7 @@ impl streaming::Tx {
         if bytes.get() > wireless_mt7925::descriptor::DMA_LEN_MAX {
             return Err(EINVAL);
         }
-        let owner = Self::prepare_raw(device, bytes, |target| {
+        let owner = Self::prepare_sensitive(device, bytes, |target| {
             let (a, b) = target.split_at_mut(first.len());
             a.copy_from_slice(first);
             b.copy_from_slice(second);

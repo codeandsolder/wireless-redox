@@ -127,6 +127,10 @@ impl<'a> Transaction<'a> {
         queues: &'a mut [QueueStep],
     ) -> Result<Self, Error> {
         let (phase, algorithm) = keys.programming(operation)?;
+        // A live-link extension must never be treated as a removal.
+        if phase == Phase::Extending {
+            return Err(Error::WrongStep);
+        }
         let replay = if keys.single_pairwise_after(operation)? {
             Replay::Enable48
         } else {

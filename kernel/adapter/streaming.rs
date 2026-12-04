@@ -16,6 +16,7 @@ use kernel::{
 };
 
 unsafe extern "C" {
+    fn wireless_redox_memzero(data: *mut u8, bytes: usize);
     fn wireless_redox_skb_alloc(bytes: u32) -> *mut sk_buff;
     fn wireless_redox_skb_free(packet: *mut sk_buff);
     fn wireless_redox_skb_data(packet: *mut sk_buff) -> *mut u8;
@@ -57,6 +58,12 @@ unsafe extern "C" {
     );
 }
 
+/// Erase an initialized, exclusively borrowed byte range.
+pub(super) fn erase(bytes: &mut [u8]) {
+    // SAFETY: the slice owns a writable initialized extent for this call.
+    unsafe { wireless_redox_memzero(bytes.as_mut_ptr(), bytes.len()) };
+}
+
 /// Retain the original Linux device for every streaming DMA mapping.
 /// The platform must keep its DMA configuration and binding intact until
 /// the group has drained all mappings.
@@ -90,6 +97,7 @@ struct Packet {
     raw: NonNull<sk_buff>,
     data: NonNull<u8>,
     capacity: u32,
+    sensitive: u16,
 }
 
 // SAFETY: Packet exclusively owns a newly allocated linear skb. No CPU
@@ -115,6 +123,7 @@ impl Packet {
             raw,
             data,
             capacity,
+            sensitive: 0,
         };
         if capacity < u32::from(bytes.get()) {
             return Err(EINVAL);
@@ -147,6 +156,11 @@ impl Packet {
 
 impl Drop for Packet {
     fn drop(&mut self) {
+        if self.sensitive != 0 {
+            // SAFETY: this is the original uniquely owned linear extent,
+            // bounded by capacity and no longer mapped to the device.
+            unsafe { wireless_redox_memzero(self.data.as_ptr(), usize::from(self.sensitive)) };
+        }
         // SAFETY: sole skb owner, and its streaming mapping (if any) is
         // retired before Packet destruction.
         unsafe { wireless_redox_skb_free(self.raw.as_ptr()) };
@@ -223,7 +237,29 @@ impl Tx {
         bytes: NonZeroU16,
         encode: impl FnOnce(&mut [u8]) -> Result,
     ) -> Result<Self> {
+        Self::prepare(device, bytes, false, encode)
+    }
+
+    /// Command DMA copies can contain keys. Clear the complete initialized
+    /// extent on rollback, terminal completion or fenced retirement.
+    pub(super) fn prepare_sensitive(
+        device: DeviceRef,
+        bytes: NonZeroU16,
+        encode: impl FnOnce(&mut [u8]) -> Result,
+    ) -> Result<Self> {
+        Self::prepare(device, bytes, true, encode)
+    }
+
+    fn prepare(
+        device: DeviceRef,
+        bytes: NonZeroU16,
+        sensitive: bool,
+        encode: impl FnOnce(&mut [u8]) -> Result,
+    ) -> Result<Self> {
         let mut packet = Packet::allocate(bytes)?;
+        if sensitive {
+            packet.sensitive = bytes.get();
+        }
         encode(packet.initialize(bytes)?)?;
         packet.set_length(bytes.get());
         let mapping = Mapping::new(device, &mut packet, bytes, DataDirection::ToDevice)?;

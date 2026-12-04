@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/skbuff.h>
+#include <linux/string.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/overflow.h>
@@ -56,6 +57,13 @@ void wireless_redox_delay_ms(void);
 void wireless_redox_delay_ms(void)
 {
 	mdelay(1);
+}
+
+void wireless_redox_memzero(u8 *data, size_t bytes);
+
+void wireless_redox_memzero(u8 *data, size_t bytes)
+{
+	memzero_explicit(data, bytes);
 }
 
 /* Narrow kernel operations: ownership and transfer policy stay in Rust. */

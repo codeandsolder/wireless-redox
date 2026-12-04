@@ -5,6 +5,7 @@
 //! firmware result is not a fence for old DMA, RX or TX-status events.
 
 use core::num::NonZeroU64;
+use wireless_mac80211::rx_security::{Identity, Scope};
 
 use crate::{
     session::Epoch,
@@ -28,6 +29,11 @@ pub enum Kind {
         /// Firmware BSS index.
         bss: u8,
     },
+    /// Separate broadcast/multicast WCID allocated from the dynamic pool.
+    Broadcast {
+        /// Exact interface station incarnation.
+        interface: Station,
+    },
     /// A peer link belongs to an interface and a station-wide MAC owner.
     Peer {
         /// Exact interface station incarnation.
@@ -37,6 +43,17 @@ pub enum Kind {
         /// Negotiated IEEE link ID.
         link: u8,
     },
+}
+
+impl Kind {
+    /// Parent interface, if this record depends on a separate BSS owner.
+    #[must_use = "retain dependent station identities with their BSS"]
+    pub const fn parent(self) -> Option<Station> {
+        match self {
+            Self::Peer { interface, .. } | Self::Broadcast { interface } => Some(interface),
+            Self::Global | Self::Interface { .. } => None,
+        }
+    }
 }
 
 /// Host/firmware station lifetime.
@@ -159,6 +176,15 @@ pub struct Record {
     /// Current admission phase.
     pub phase: Phase,
     transaction: Option<Ticket>,
+    data_key: Option<Identity>,
+}
+
+impl Record {
+    /// Last confirmed hardware data-key assignment to this WCID.
+    #[must_use = "bind packet admission to the actually programmed key"]
+    pub const fn data_key(self) -> Option<Identity> {
+        self.data_key
+    }
 }
 
 /// Registry admission or transition failure.
@@ -229,6 +255,7 @@ impl Registry {
             kind,
             phase: Phase::Reserved,
             transaction: None,
+            data_key: None,
         });
         Ok(station)
     }
@@ -256,6 +283,43 @@ impl Registry {
         Err(Error::Full)
     }
 
+    fn reserve_dynamic(&mut self, kind: Kind) -> Result<Station, Error> {
+        let wlan = (GLOBAL + 1..PEER_END)
+            .find(|&index| self.records[usize::from(index)].is_none())
+            .ok_or(Error::Full)?;
+        self.reserve(wlan, kind)
+    }
+
+    /// Reserve an additional BMC alias for a live BSS. Firmware creates
+    /// the alias through BSS BASIC, not a peer station record.
+    ///
+    /// # Errors
+    /// Missing/inactive BSS, duplicate alias, or exhausted dynamic pool.
+    pub fn reserve_broadcast(&mut self, interface: Station) -> Result<Station, Error> {
+        let owner = self.record(interface)?;
+        if !matches!(owner.kind, Kind::Interface { .. }) {
+            return Err(Error::Geometry);
+        }
+        if owner.phase != Phase::Active || owner.data_key.is_some() {
+            return Err(Error::Phase);
+        }
+        if self
+            .records
+            .iter()
+            .flatten()
+            .any(|r| r.kind == Kind::Broadcast { interface })
+        {
+            return Err(Error::Duplicate);
+        }
+        self.reserve_dynamic(Kind::Broadcast { interface })
+    }
+
+    /// Visit the complete retained station inventory, including closed,
+    /// programming and faulted records. Do not ignore a pending link.
+    pub fn records(&self) -> impl Iterator<Item = Record> + '_ {
+        self.records.iter().flatten().copied()
+    }
+
     /// Reserve one peer link against an active interface incarnation.
     ///
     /// # Errors
@@ -281,17 +345,11 @@ impl Registry {
         ) {
             return Err(Error::Duplicate);
         }
-        let wlan = (GLOBAL + 1..PEER_END)
-            .find(|&index| self.records[usize::from(index)].is_none())
-            .ok_or(Error::Full)?;
-        self.reserve(
-            wlan,
-            Kind::Peer {
-                interface,
-                peer,
-                link,
-            },
-        )
+        self.reserve_dynamic(Kind::Peer {
+            interface,
+            peer,
+            link,
+        })
     }
 
     /// Look up the exact original station even if admission is closed.
@@ -315,7 +373,7 @@ impl Registry {
         let record = self.record(station)?;
         let interface = match record.kind {
             Kind::Interface { .. } => station,
-            Kind::Peer { interface, .. } => interface,
+            Kind::Peer { interface, .. } | Kind::Broadcast { interface } => interface,
             Kind::Global => return Err(Error::Geometry),
         };
         let Kind::Interface { bss } = self.record(interface)?.kind else {
@@ -350,7 +408,7 @@ impl Registry {
         if record.station.epoch != epoch || record.phase != Phase::Active {
             return None;
         }
-        if let Kind::Peer { interface, .. } = record.kind
+        if let Some(interface) = record.kind.parent()
             && self.record(interface).ok()?.phase != Phase::Active
         {
             return None;
@@ -370,7 +428,7 @@ impl Registry {
         self.records
             .iter()
             .flatten()
-            .any(|r| matches!(r.kind, Kind::Peer { interface, .. } if interface == station))
+            .any(|r| r.kind.parent() == Some(station))
     }
 
     /// Cancel an allocation that has never been exposed to firmware or DMA.
@@ -395,8 +453,9 @@ impl Registry {
             return Err(Error::Phase);
         }
         if self.records.iter().flatten().any(|r| {
-            matches!(r.kind, Kind::Peer { interface, .. } if interface == station)
-                && !matches!(r.phase, Phase::Closing | Phase::Retired)
+            r.kind.parent() == Some(station)
+                && !(matches!(r.phase, Phase::Closing | Phase::Retired)
+                    || matches!(r.kind, Kind::Broadcast { .. }) && r.phase == Phase::Reserved)
         }) {
             return Err(Error::Dependents);
         }
@@ -417,14 +476,61 @@ impl Registry {
             (Phase::Closing, Operation::Remove) => Phase::Removing,
             _ => return Err(Error::Phase),
         };
+        if operation == Operation::Remove
+            && let Some(key) = record.data_key
+        {
+            // A peer-link deletion can retire just that WCID while the
+            // station-wide key survives on other quiesced MLO links.
+            let Kind::Peer { peer, .. } = record.kind else {
+                return Err(Error::Phase);
+            };
+            let mut other = false;
+            for sibling in self.records().filter(|r| {
+                r.station != station
+                    && matches!(r.kind, Kind::Peer { peer:p,.. } if p==peer)
+                    && r.data_key == Some(key)
+            }) {
+                if sibling.phase != Phase::Closing {
+                    return Err(Error::Phase);
+                }
+                other = true;
+            }
+            if !other {
+                return Err(Error::Phase);
+            }
+        }
+        if operation == Operation::Remove
+            && let Kind::Peer {
+                interface, peer, ..
+            } = record.kind
+            && self.record(interface)?.data_key.is_some_and(|key| {
+                key.scope
+                    == Scope::Group {
+                        peer,
+                        link: station.incarnation,
+                    }
+            })
+        {
+            // The receive GTK belongs to this exact remote transmitter.
+            return Err(Error::Phase);
+        }
         if operation == Operation::Remove && self.dependents(station) {
             return Err(Error::Dependents);
         }
-        if operation != Operation::Remove
-            && let Kind::Peer { interface, .. } = record.kind
-            && self.record(interface)?.phase != Phase::Active
-        {
-            return Err(Error::Phase);
+        match record.kind {
+            Kind::Broadcast { interface } => {
+                if operation == Operation::Update || self.record(interface)?.phase != Phase::Closing
+                {
+                    return Err(Error::Phase);
+                }
+            }
+            Kind::Peer { interface, .. }
+                if operation != Operation::Remove
+                    && self.record(interface)?.phase != Phase::Active =>
+            {
+                return Err(Error::Phase);
+            }
+            _ => {}
         }
         let ticket = Ticket {
             station,
@@ -456,6 +562,31 @@ impl Registry {
             (Operation::Update, Outcome::Accepted) => Phase::Reconfigured,
         };
         record.transaction = None;
+        if ticket.operation == Operation::Remove && outcome == Outcome::Accepted {
+            record.data_key = None;
+        }
+        let kind = record.kind;
+        let data_key = record.data_key;
+        if ticket.operation == Operation::Remove
+            && outcome == Outcome::Failed
+            && let Kind::Peer { peer, .. } = kind
+            && let Some(key) = data_key
+        {
+            for sibling in self.records.iter_mut().flatten().filter(|r| {
+                matches!(r.kind, Kind::Peer { peer:p,.. } if p==peer)
+                    && r.data_key == Some(key)
+                    && r.phase == Phase::Closing
+            }) {
+                sibling.phase = Phase::Faulted;
+            }
+        }
+        // A BMC command changes the parent's firmware BSS routing.
+        // On uncertainty the entire closed BSS must stay unavailable.
+        if outcome == Outcome::Failed
+            && let Kind::Broadcast { interface } = kind
+        {
+            self.fail_closed(interface)?;
+        }
         Ok(())
     }
 
@@ -469,8 +600,18 @@ impl Registry {
         if !matches!(current.phase, Phase::Prepared | Phase::Reconfigured) {
             return Err(Error::Phase);
         }
-        if let Kind::Peer { interface, .. } = current.kind
+        if let Some(interface) = current.kind.parent()
             && self.record(interface)?.phase != Phase::Active
+        {
+            return Err(Error::Phase);
+        }
+        if let Kind::Peer { peer, .. } = current.kind
+            && self.records().any(|r| {
+                matches!(r.kind, Kind::Peer { peer:p,.. } if p==peer)
+                    && r.station != station
+                    && (r.phase == Phase::Faulted
+                        || r.data_key.is_some() && r.data_key != current.data_key)
+            })
         {
             return Err(Error::Phase);
         }
@@ -494,11 +635,49 @@ impl Registry {
     /// # Errors
     /// Station is not closed or is stale.
     pub fn cancel_close(&mut self, station: Station) -> Result<(), Error> {
+        if self.records().any(|r| {
+            r.kind == Kind::Broadcast { interface: station }
+                && matches!(
+                    r.phase,
+                    Phase::Programming | Phase::Removing | Phase::Faulted
+                )
+        }) {
+            return Err(Error::Dependents);
+        }
         let record = self.exact_mut(station)?;
         if record.phase != Phase::Closing {
             return Err(Error::Phase);
         }
         record.phase = Phase::Reconfigured;
+        Ok(())
+    }
+
+    pub(crate) fn update_key(
+        &mut self,
+        station: Station,
+        expected: Option<Identity>,
+        next: Option<Identity>,
+    ) -> Result<(), Error> {
+        let record = self.exact_mut(station)?;
+        if !matches!(record.phase, Phase::Closing | Phase::Prepared) || record.data_key != expected
+        {
+            return Err(Error::Phase);
+        }
+        record.data_key = next;
+        Ok(())
+    }
+
+    /// Keep a closed station unavailable after an ambiguous key or BSS
+    /// operation. Recovery must establish a new device epoch.
+    ///
+    /// # Errors
+    /// Station is stale or no longer closed.
+    pub fn fail_closed(&mut self, station: Station) -> Result<(), Error> {
+        let record = self.exact_mut(station)?;
+        if record.phase != Phase::Closing {
+            return Err(Error::Phase);
+        }
+        record.phase = Phase::Faulted;
         Ok(())
     }
 

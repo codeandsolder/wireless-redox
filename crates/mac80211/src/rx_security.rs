@@ -293,6 +293,8 @@ impl CapturedKey {
 pub enum Phase {
     /// Install operation is staged and awaiting definitive firmware completion.
     Installing,
+    /// Add new hardware link coverage without reprogramming existing links.
+    Extending,
     /// Firmware definitively rejected install; the same material may be retried.
     Retryable,
     /// Key is fully programmed and may admit packets.
@@ -461,6 +463,7 @@ struct Record<K, A, const D: usize> {
     material: K,
     phase: Phase,
     claimed: bool,
+    possibly_installed: bool,
     last: [u64; D],
 }
 
@@ -691,12 +694,6 @@ impl<K> BipKeys<K> {
         Ok(Self::new_inner(scope, receive_only))
     }
 
-    /// True for remote-transmitter receive keys, false for host transmit keys.
-    #[must_use = "select the direction of the integrity key owner"]
-    pub const fn receive_only(&self) -> bool {
-        self.receive_only
-    }
-
     /// Once a beacon key has been staged in this association, absence or
     /// retirement of a currently live key cannot reopen clear beacons.
     #[must_use = "retain beacon protection through rekey and recovery"]
@@ -768,12 +765,42 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
             record.identity.index != index
                 && matches!(
                     record.phase,
-                    Phase::Installing | Phase::Removing | Phase::Faulted
+                    Phase::Installing | Phase::Extending | Phase::Removing | Phase::Faulted
                 )
         }) {
             return Err(Error::Busy);
         }
         Ok(())
+    }
+
+    /// Count live key indices after the pending operation succeeds.
+    ///
+    /// # Errors
+    /// Requires an exact pending operation and a stable sibling key set.
+    pub fn live_count_after(&self, operation: Operation) -> Result<usize, Error> {
+        let (phase, _) = self.programming(operation)?;
+        self.check_other_programming(operation.identity.index)?;
+        Ok(self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|record| record.phase == Phase::Live)
+            .count()
+            + usize::from(matches!(phase, Phase::Installing | Phase::Extending)))
+    }
+
+    /// Whether a pending install has never been accepted or ambiguously
+    /// published. Hardware without transmit-PN restoration can only
+    /// program fresh material, or retry a definitely unpublished install.
+    ///
+    /// # Errors
+    /// Requires the exact pending installation.
+    pub fn fresh_install(&self, operation: Operation) -> Result<bool, Error> {
+        let (phase, _) = self.programming(operation)?;
+        if phase != Phase::Installing {
+            return Err(Error::WrongPhase);
+        }
+        Ok(!self.record(operation.identity)?.possibly_installed)
     }
 
     /// The hardware has one replay counter domain per queue, not per key.
@@ -782,16 +809,8 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
     /// # Errors
     /// Requires an exact pending operation and a stable sibling key set.
     pub fn single_pairwise_after(&self, operation: Operation) -> Result<bool, Error> {
-        let (phase, _) = self.programming(operation)?;
-        self.check_other_programming(operation.identity.index)?;
-        let live = self
-            .slots
-            .iter()
-            .flatten()
-            .filter(|record| record.phase == Phase::Live)
-            .count();
-        Ok(matches!(self.scope, Scope::Pairwise { .. })
-            && live + usize::from(phase == Phase::Installing) == 1)
+        let count = self.live_count_after(operation)?;
+        Ok(matches!(self.scope, Scope::Pairwise { .. }) && count == 1)
     }
 
     fn block_scope(&mut self, serial: NonZeroU64) {
@@ -839,7 +858,10 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
         if record.epoch != operation.serial {
             return Err(Error::WrongIdentity);
         }
-        if !matches!(record.phase, Phase::Installing | Phase::Removing) {
+        if !matches!(
+            record.phase,
+            Phase::Installing | Phase::Extending | Phase::Removing
+        ) {
             return Err(Error::WrongPhase);
         }
         Ok((record.phase, record.algorithm))
@@ -876,10 +898,11 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
             return Err(Error::WrongPhase);
         }
         record.claimed = false;
-        if phase == Phase::Installing {
-            self.finish_install(operation, outcome)
-        } else {
-            self.finish_remove(operation, outcome)
+        match phase {
+            Phase::Installing => self.finish_install(operation, outcome),
+            Phase::Extending => self.finish_extension(operation, outcome),
+            Phase::Removing => self.finish_remove(operation, outcome),
+            _ => Err(Error::WrongPhase),
         }
     }
 
@@ -914,6 +937,13 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
             return Err(Error::WrongIdentity);
         }
         Ok(())
+    }
+
+    /// True for a remote-transmitter receive-only key owner, false for
+    /// a key owner that can transmit using the material.
+    #[must_use = "distinguish remote group keys from local transmit keys"]
+    pub const fn receive_only(&self) -> bool {
+        self.receive_only
     }
 
     /// Station or station-link scope owned by this table.
@@ -984,10 +1014,51 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
         if record.claimed {
             return Err(Error::Busy);
         }
+        record.possibly_installed |= outcome != Outcome::Rejected;
         record.phase = match outcome {
             Outcome::Accepted => Phase::Live,
             Outcome::Rejected => Phase::Retryable,
             Outcome::Unknown => Phase::Faulted,
+        };
+        self.blocked = outcome == Outcome::Unknown;
+        Ok(())
+    }
+
+    /// Extend a live pairwise key to previously unprogrammed hardware
+    /// links after quiescing its complete security scope. Existing link
+    /// keys and their transmit counters must not be rewritten.
+    ///
+    /// # Errors
+    /// Requires the exact live pairwise key and stable sibling key set.
+    pub fn begin_extension(&mut self, identity: Identity) -> Result<Operation, Error> {
+        if self.blocked
+            || !matches!(self.scope, Scope::Pairwise { .. })
+            || self.record(identity)?.phase != Phase::Live
+        {
+            return Err(Error::WrongPhase);
+        }
+        self.transition(identity, Phase::Extending)
+    }
+
+    /// Finalize new hardware-link coverage. A definitely unpublished
+    /// operation leaves the existing live key intact, with its floors
+    /// preserved. Unknown coverage requires recovery.
+    ///
+    /// # Errors
+    /// Requires the original, unclaimed extension operation.
+    pub fn finish_extension(
+        &mut self,
+        operation: Operation,
+        outcome: Outcome,
+    ) -> Result<(), Error> {
+        let record = self.pending(operation, Phase::Extending)?;
+        if record.claimed {
+            return Err(Error::Busy);
+        }
+        record.phase = if outcome == Outcome::Unknown {
+            Phase::Faulted
+        } else {
+            Phase::Live
         };
         self.blocked = outcome == Outcome::Unknown;
         Ok(())
@@ -1187,6 +1258,7 @@ impl<K: AsRef<[u8]>, A: Suite, const D: usize> KeyTable<K, A, D> {
             material,
             phase: Phase::Installing,
             claimed: false,
+            possibly_installed: false,
             last: [floor; D],
         };
         if let Some(previous) = self.slots[slot].replace(record) {

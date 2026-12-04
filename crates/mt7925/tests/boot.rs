@@ -24,6 +24,7 @@ const LP: u32 = 0xe_0010;
 const MISC: u32 = 0xe_00f0;
 const RESET: u32 = 0xf_0140;
 const L1: u32 = 0x15_5024;
+const WTBL: u32 = 0x3_4380;
 
 #[derive(Debug, Default)]
 struct Clock(u64);
@@ -44,6 +45,7 @@ enum Fault {
     DriverOwn,
     Reset,
     Unplug,
+    WtblUpdate,
 }
 
 #[derive(Debug)]
@@ -115,6 +117,8 @@ impl Io for Mock {
                     value & !16
                 },
             );
+        } else if key == WTBL && self.fault == Fault::WtblUpdate {
+            self.words.insert(key, value | (1 << 31));
         } else {
             self.words.insert(key, value);
         }
@@ -708,5 +712,90 @@ fn runtime_configuration_is_epoch_bound_and_checks_result() -> Result<(), String
         assert!(transport.is_idle());
         assert!(link.exchanges.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn station_counter_clear_is_epoch_bound_and_bounded() -> Result<(), String> {
+    use wireless_mt7925::status::Station;
+    let backend = Mock::new();
+    let misc = Rc::clone(&backend.misc);
+    let mut port = Port::new(backend);
+    let mut clock = Clock::default();
+    let mut boot = Boot::new(DEVICE);
+    let station = Station {
+        epoch: EPOCH,
+        wlan: 13,
+        incarnation: NonZeroU64::MIN,
+    };
+    assert_eq!(
+        boot.clear_station_counters(&mut port, &mut clock, station),
+        Err(Error::State(State::Cold))
+    );
+    check(boot.reset_after_fence(&mut port, &mut clock, EPOCH, true))?;
+    port.start_dma()?;
+    let (patch, ram) = images();
+    let mut session = Session::new(EPOCH);
+    let mut link = MockLink::new(EPOCH, misc);
+    let mut scratch = [0; 64];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+    check(boot.download(
+        &mut port,
+        &mut clock,
+        &mut transport,
+        (check(Patch::parse(&patch))?, check(Ram::parse(&ram))?),
+        true,
+    ))?;
+    assert_eq!(
+        boot.clear_station_counters(
+            &mut port,
+            &mut clock,
+            Station {
+                wlan: 20,
+                ..station
+            }
+        ),
+        Err(Error::InvalidStation)
+    );
+    assert_eq!(
+        boot.clear_station_counters(
+            &mut port,
+            &mut clock,
+            Station {
+                epoch: Epoch {
+                    generation: NonZeroU64::MIN.saturating_add(1),
+                    ..EPOCH
+                },
+                ..station
+            }
+        ),
+        Err(Error::WrongEpoch)
+    );
+    check(boot.clear_station_counters(&mut port, &mut clock, station))?;
+    check(
+        port.state
+            .borrow_mut()
+            .regs
+            .write(Address::Bar(WTBL), 1 << 31),
+    )?;
+    let before = clock.0;
+    assert_eq!(
+        boot.clear_station_counters(&mut port, &mut clock, station),
+        Err(Error::Timeout(Phase::WtblIdle))
+    );
+    assert_eq!(clock.0 - before, 5);
+    check(port.state.borrow_mut().regs.write(Address::Bar(WTBL), 0))?;
+    // The second mock can assert busy after the trigger write.
+    let mut backend = port.into_backend()?;
+    assert!(backend.writes.contains(&(WTBL, (1 << 14) | 0xd)));
+    backend.fault = Fault::WtblUpdate;
+    let mut port = Port::new(backend);
+    port.start_dma()?;
+    let before = clock.0;
+    assert_eq!(
+        boot.clear_station_counters(&mut port, &mut clock, station),
+        Err(Error::Timeout(Phase::WtblUpdate))
+    );
+    assert_eq!(clock.0 - before, 5);
     Ok(())
 }
