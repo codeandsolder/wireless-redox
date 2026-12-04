@@ -343,3 +343,108 @@ fn rx_filter_checks_field_widths_without_truncating() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn monitor_destination_profiles_keep_full_dma_extent_and_independent_filters() -> Result<(), Error>
+{
+    use htt::MonitorFilter;
+    for mac in 0..u8::MAX {
+        let route = Route::lmac(Role::MonitorDestination, mac)?;
+        for flags in 0..4 {
+            let swaps = Swaps {
+                msi: flags & 1 != 0,
+                tlv: flags & 2 != 0,
+                host_firmware: false,
+            };
+            let header = 0x000c_000c_u32
+                | (u32::from(route.pdev) << 8)
+                | (u32::from(swaps.msi) << 24)
+                | (u32::from(swaps.tlv) << 25);
+            for (mode, expected) in [
+                (
+                    MonitorFilter::Status,
+                    [
+                        header | 0x1000_0000,
+                        2048,
+                        0x0904_9249,
+                        0x1249,
+                        0x0920_0000,
+                        0x0124_9249,
+                        0x3201,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                ),
+                (
+                    MonitorFilter::Capture,
+                    [
+                        header | 0x1800_0000,
+                        0x01ff_0800,
+                        0x2db6_db6d,
+                        0x0002_db6d,
+                        0x2db6_db6d,
+                        0x05b6_db6d,
+                        0x3f7f,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0x000e_0020,
+                        0,
+                        0,
+                        0,
+                        0,
+                        3,
+                    ],
+                ),
+                (
+                    MonitorFilter::Disabled,
+                    [header, 2048, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                ),
+            ] {
+                let wire = mode.encode(route, swaps)?;
+                assert_eq!(
+                    wire.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u32::from_le_bytes)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
+    let valid = Route::lmac(Role::MonitorDestination, 0)?;
+    for invalid in [
+        Route {
+            id: RingId::RxMonitorHostBuffer,
+            ..valid
+        },
+        Route {
+            direction: Direction::SoftwareToHardware,
+            ..valid
+        },
+        Route { pdev: 0, ..valid },
+    ] {
+        for mode in [
+            MonitorFilter::Status,
+            MonitorFilter::Capture,
+            MonitorFilter::Disabled,
+        ] {
+            assert_eq!(
+                mode.encode(invalid, Swaps::default()),
+                Err(Error::InvalidFilter)
+            );
+        }
+    }
+    Ok(())
+}

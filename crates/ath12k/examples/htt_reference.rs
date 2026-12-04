@@ -2,8 +2,8 @@
 //! Replay original HTT constructor inputs across ring geometry boundaries.
 use std::io::{self, Write};
 use wireless_ath12k::htt::{
-    Addresses, CompactMasks, Geometry, Interrupt, MetadataVersion, RingSetup, Role, Route,
-    RxFilter, RxOffsets, Swaps,
+    Addresses, CompactMasks, Geometry, Interrupt, MetadataVersion, MonitorFilter, RingSetup, Role,
+    Route, RxFilter, RxOffsets, Swaps,
 };
 
 fn error(value: impl core::fmt::Debug) -> io::Error {
@@ -70,6 +70,24 @@ fn main() -> io::Result<()> {
             let route = Route::lmac(role, mac).map_err(error)?;
             for n in 0..256_u16 {
                 out.write_all(&filter(route, n)?.encode().map_err(error)?)?;
+            }
+        }
+    }
+    for mac in 0..3 {
+        let route = Route::lmac(Role::MonitorDestination, mac).map_err(error)?;
+        for flags in 0..4 {
+            let swaps = Swaps {
+                msi: flags & 1 != 0,
+                tlv: flags & 2 != 0,
+                host_firmware: false,
+            };
+            for mode in [
+                MonitorFilter::Status,
+                MonitorFilter::Capture,
+                MonitorFilter::Status,
+                MonitorFilter::Disabled,
+            ] {
+                out.write_all(&mode.encode(route, swaps).map_err(error)?)?;
             }
         }
     }

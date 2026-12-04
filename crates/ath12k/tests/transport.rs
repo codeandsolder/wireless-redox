@@ -169,7 +169,7 @@ fn no_flow_and_sequence_wrap() -> Result<(), Error> {
     finish(&mut transport, boot(1, 1)?)?;
     assert_eq!(transport.available(endpoint), 0);
     for sequence in 0u8..=u8::MAX {
-        let prepared = transport.prepare(endpoint, &[0; 4088])?;
+        let prepared = transport.prepare(endpoint, &[0x10; 4088])?;
         assert_eq!(prepared.credits(), 0);
         assert_eq!(prepared.header().flags, 0);
         assert_eq!(prepared.header().control, [0, sequence]);
@@ -183,7 +183,7 @@ fn no_flow_and_sequence_wrap() -> Result<(), Error> {
         .cancel(prepared, None)
         .map_err(|error| error.reason)?;
     assert_eq!(
-        transport.prepare(endpoint, &[0; 4089]).err(),
+        transport.prepare(endpoint, &[0x10; 4089]).err(),
         Some(Error::Wire(wireless_ath12k::htc::Error::FrameTooLong))
     );
     assert_eq!(
@@ -295,7 +295,7 @@ fn control_publication_orders_connections_and_setup() -> Result<(), Error> {
         .published(setup.into_reservation(), None)
         .map_err(|failure| failure.reason)?;
     assert_eq!(transport.control_phase(), ControlPhase::Running);
-    let packet = transport.prepare(endpoint, &[0; 4])?;
+    let packet = transport.prepare(endpoint, &[0x10; 4])?;
     transport
         .cancel(packet, None)
         .map_err(|failure| failure.reason)?;

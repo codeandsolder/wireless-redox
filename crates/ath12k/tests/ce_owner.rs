@@ -1977,12 +1977,14 @@ fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
         Step::MonitorBuffer,
         Step::CompactFilter,
         Step::MonitorDestination,
+        Step::MonitorStatusFilter,
     ]
     .into_iter()
     .enumerate()
     {
         assert_eq!(transport.lmac_step(), Some(step));
         assert!(!transport.lmac_published());
+        assert_eq!(transport.monitor_mode(), None);
         let frame = check(transport.prepare_lmac())?.ok_or("frame")?;
         let expected = frame.bytes()[8..].to_vec();
         assert_lmac_payload(step, &expected, &rings)?;
@@ -2019,6 +2021,10 @@ fn lmac_publication_advances_only_after_ce_commit() -> Result<(), String> {
     }
     assert!(transport.lmac_published());
     assert_eq!(transport.lmac_step(), Some(Step::Complete));
+    assert_eq!(
+        transport.monitor_mode(),
+        Some(wireless_ath12k::dp_lmac::MonitorMode::Status)
+    );
     assert!(check(transport.prepare_lmac())?.is_none());
     Ok(())
 }
@@ -2055,11 +2061,38 @@ fn assert_lmac_payload(
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>()
         );
+    } else if step == Step::MonitorStatusFilter {
+        assert_eq!(
+            expected,
+            [
+                0x100c_010c_u32,
+                2048,
+                0x0904_9249,
+                0x1249,
+                0x0920_0000,
+                0x0124_9249,
+                0x3201,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+        );
     } else {
         let ring_index = match step {
             Step::Refill => 0,
             Step::MonitorBuffer => 1,
-            _ => 2,
+            Step::MonitorDestination => 2,
+            _ => return Err(format!("unexpected ring step {step:?}")),
         };
         assert_eq!(expected, check(rings.rings()[ring_index].setup().encode())?);
     }
@@ -4585,5 +4618,249 @@ fn hardware_source_links_preserve_sparse_physical_origins_and_reject_aliases() -
         Err(Error::DuplicateDevice)
     );
     assert_eq!(check(links.complete())?, expected);
+    Ok(())
+}
+
+fn monitor_create(
+    target: transport::VifTarget,
+) -> Result<wireless_ath12k::vdev::Command<'static>, String> {
+    use wireless_ath12k::{vdev::Command, wmi_vdev::Kind};
+    let Command::Create(mut create) = vdev_create(target) else {
+        return Err("create fixture".into());
+    };
+    create.kind = Kind::Monitor;
+    create.mbssid.flags = 0;
+    Ok(Command::Create(create))
+}
+
+fn publish_vdev_start(
+    transport: &mut Transport,
+    target: transport::VifTarget,
+    endpoint: Endpoint,
+) -> Result<(), String> {
+    use wireless_ath12k::wmi::MessageId;
+    let start = check(transport.prepare_vdev(vdev_start(target), None))?;
+    check(transport.published(start.into_reservation(), None))?;
+    let event = vdev_response(
+        endpoint,
+        MessageId::VDEV_STARTED,
+        40,
+        &[target.vdev, 0, 0, 0, 3, 0, 42, 2, 2, 24],
+    )?;
+    check(transport.receive(PIPE.boot, 2, &event, None))?;
+    Ok(())
+}
+
+fn publish_vdev_up(transport: &mut Transport, target: transport::VifTarget) -> Result<(), String> {
+    let up = check(transport.prepare_vdev(
+        wireless_ath12k::vdev::Command::Up(wireless_ath12k::wmi_vdev::Up {
+            target,
+            aid: 0,
+            bssid: [2, 1, 2, 3, 4, 5],
+            non_transmitting: None,
+        }),
+        None,
+    ))?;
+    check(transport.published(up.into_reservation(), None))
+}
+
+fn publish_monitor_with_ce_retry(
+    transport: &mut Transport,
+    frame: transport::LmacFrame,
+    capture: wireless_ath12k::dp_lmac::MonitorMode,
+    expected: &[u8],
+) -> Result<(), String> {
+    use wireless_ath12k::dp_lmac::MonitorMode;
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = tx_ring(backend.clone(), &mut slots)?;
+    let ticket = frame.ticket();
+    let mut pending = [vdev_packet(frame, 1)?];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(TX_PIPE, transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.monitor_mode(), Some(MonitorMode::Status));
+    check(transport.cancel(pending[0].take().ok_or("pending")?.reservation, None))?;
+    let retry = check(transport.prepare_monitor(capture))?.ok_or("retry")?;
+    assert_ne!(retry.ticket(), ticket);
+    assert_eq!(&retry.bytes()[8..], expected);
+    pending[0] = vdev_packet(retry, 1)?;
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(TX_PIPE, transport, &mut pending, None))?,
+        1
+    );
+    backend.remote(4);
+    assert_eq!(check(tx.refresh(TX_PIPE))?, 1);
+    assert_eq!(
+        check(tx.complete(TX_PIPE))?.ok_or("complete")?.into_owner(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn monitor_filter_is_owned_by_ce_publication_and_exact_up_monitor_vdev() -> Result<(), String> {
+    use transport::{ControlPhase, Error};
+    use wireless_ath12k::{
+        dp_lmac::MonitorMode,
+        htt::{MonitorFilter, Role, Route, Swaps},
+        vdev::{Command, Error as VdevError},
+    };
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let htt = transport
+        .service_endpoint(Service::HTT)
+        .ok_or("HTT endpoint")?;
+    for opcode in [0, 0xb, 0xc] {
+        assert_eq!(
+            transport.prepare(htt, &[opcode, 0, 0, 0]).err(),
+            Some(Error::ControlState)
+        );
+    }
+    assert!(check(transport.prepare_monitor(MonitorMode::Status))?.is_none());
+    let owner = check(transport.allocate_vdev())?;
+    let capture = MonitorMode::Capture(owner);
+    assert_eq!(
+        transport.prepare_monitor(capture).err(),
+        Some(Error::Vdev(VdevError::WrongPhase))
+    );
+    let cancelled = check(transport.prepare_vdev(vdev_create(owner), None))?;
+    check(transport.cancel(cancelled.into_reservation(), None))?;
+    let create = check(transport.prepare_vdev(monitor_create(owner)?, None))?;
+    check(transport.published(create.into_reservation(), None))?;
+    assert_eq!(
+        transport.prepare_monitor(capture).err(),
+        Some(Error::Vdev(VdevError::WrongPhase))
+    );
+    publish_vdev_start(&mut transport, owner, endpoint)?;
+    assert_eq!(
+        transport.prepare_monitor(capture).err(),
+        Some(Error::Vdev(VdevError::WrongPhase))
+    );
+    publish_vdev_up(&mut transport, owner)?;
+    let other = check(transport.allocate_vdev())?;
+    let create = check(transport.prepare_vdev(monitor_create(other)?, None))?;
+    check(transport.published(create.into_reservation(), None))?;
+    let start = check(transport.prepare_vdev(vdev_start(other), None))?;
+    check(transport.published(start.into_reservation(), None))?;
+    let frame = check(transport.prepare_monitor(capture))?.ok_or("capture frame")?;
+    let expected = check(MonitorFilter::Capture.encode(
+        check(Route::lmac(Role::MonitorDestination, 0))?,
+        Swaps::default(),
+    ))?;
+    assert_eq!(&frame.bytes()[8..], expected);
+    assert_eq!(transport.monitor_mode(), Some(MonitorMode::Status));
+    assert_eq!(transport.control_phase(), ControlPhase::Running);
+    assert!(transport.lmac_published());
+    assert_eq!(
+        transport.prepare_monitor(MonitorMode::Disabled).err(),
+        Some(Error::MonitorBusy)
+    );
+    // An unrelated asynchronous VDEV completion arrives before the HTT
+    // filter publication; the independent monitor reservation must not
+    // hide the ready transport or reject this event.
+    let event = vdev_response(
+        endpoint,
+        wireless_ath12k::wmi::MessageId::VDEV_STARTED,
+        40,
+        &[other.vdev, 0, 0, 0, 3, 0, 42, 2, 2, 24],
+    )?;
+    check(transport.receive(PIPE.boot, 2, &event, None))?;
+    publish_vdev_up(&mut transport, other)?;
+    publish_monitor_with_ce_retry(&mut transport, frame, capture, &expected)?;
+    assert_eq!(transport.monitor_mode(), Some(capture));
+    assert!(check(transport.prepare_monitor(capture))?.is_none());
+    assert_eq!(
+        transport.prepare_monitor(MonitorMode::Capture(other)).err(),
+        Some(Error::MonitorOwned)
+    );
+    assert_eq!(
+        transport.prepare_vdev(Command::Delete(owner), None).err(),
+        Some(Error::MonitorOwned)
+    );
+    let status = check(transport.prepare_monitor(MonitorMode::Status))?.ok_or("reset")?;
+    assert_eq!(transport.monitor_mode(), Some(capture));
+    check(transport.published(status.into_reservation(), None))?;
+    assert_eq!(transport.monitor_mode(), Some(MonitorMode::Status));
+    let disabled = check(transport.prepare_monitor(MonitorMode::Disabled))?.ok_or("disable")?;
+    assert_eq!(
+        &disabled.bytes()[8..],
+        check(MonitorFilter::Disabled.encode(
+            check(Route::lmac(Role::MonitorDestination, 0))?,
+            Swaps::default()
+        ))?
+    );
+    check(transport.published(disabled.into_reservation(), None))?;
+    assert_eq!(transport.monitor_mode(), Some(MonitorMode::Disabled));
+    let second = check(transport.prepare_monitor(MonitorMode::Capture(other)))?.ok_or("second")?;
+    check(transport.published(second.into_reservation(), None))?;
+    assert_eq!(transport.monitor_mode(), Some(MonitorMode::Capture(other)));
+    Ok(())
+}
+
+#[test]
+fn monitor_activation_revalidates_vdev_and_preserves_pending_owner_on_fault() -> Result<(), String>
+{
+    use transport::{ControlPhase, Error};
+    use wireless_ath12k::{
+        dp_lmac::MonitorMode,
+        vdev::{Command, Error as VdevError},
+        wmi::MessageId,
+    };
+    let (mut transport, endpoint) = vdev_runtime()?;
+    // A canceled monitor create may not authorize a subsequently created AP.
+    let ap = check(transport.allocate_vdev())?;
+    let cancelled = check(transport.prepare_vdev(monitor_create(ap)?, None))?;
+    check(transport.cancel(cancelled.into_reservation(), None))?;
+    let create = check(transport.prepare_vdev(vdev_create(ap), None))?;
+    check(transport.published(create.into_reservation(), None))?;
+    publish_vdev_start(&mut transport, ap, endpoint)?;
+    publish_vdev_up(&mut transport, ap)?;
+    assert_eq!(
+        transport.prepare_monitor(MonitorMode::Capture(ap)).err(),
+        Some(Error::Vdev(VdevError::WrongPhase))
+    );
+    let target = check(transport.allocate_vdev())?;
+    let create = check(transport.prepare_vdev(monitor_create(target)?, None))?;
+    check(transport.published(create.into_reservation(), None))?;
+    publish_vdev_start(&mut transport, target, endpoint)?;
+    publish_vdev_up(&mut transport, target)?;
+    let capture =
+        check(transport.prepare_monitor(MonitorMode::Capture(target)))?.ok_or("capture")?;
+    let stop = check(transport.prepare_vdev(Command::Stop(target), None))?;
+    // A VDEV transition reserved after filter preparation invalidates the
+    // activation at CE publication, but does not consume its reservation.
+    let failure = transport
+        .published(capture.into_reservation(), None)
+        .err()
+        .ok_or("expected failure")?;
+    assert_eq!(failure.reason, Error::Vdev(VdevError::Busy));
+    check(transport.published(stop.into_reservation(), None))?;
+    let stopped = vdev_response(endpoint, MessageId::VDEV_STOPPED, 41, &[target.vdev])?;
+    check(transport.receive(PIPE.boot, 2, &stopped, None))?;
+    let failure = transport
+        .published(failure.reservation, None)
+        .err()
+        .ok_or("expected wrong phase")?;
+    assert_eq!(failure.reason, Error::Vdev(VdevError::WrongPhase));
+    check(transport.cancel(failure.reservation, None))?;
+    assert_eq!(transport.monitor_mode(), Some(MonitorMode::Status));
+    let disabled = check(transport.prepare_monitor(MonitorMode::Disabled))?.ok_or("disable")?;
+    let stop = check(transport.prepare_vdev(Command::Stop(ap), None))?;
+    let ticket = stop.ticket();
+    check(transport.published(stop.into_reservation(), None))?;
+    check(transport.vdev_timeout(ticket))?;
+    assert_eq!(transport.control_phase(), ControlPhase::Faulted);
+    assert_eq!(transport.monitor_mode(), None);
+    let failure = transport
+        .published(disabled.into_reservation(), None)
+        .err()
+        .ok_or("expected closed transport")?;
+    assert_eq!(failure.reason, Error::ControlState);
+    check(transport.cancel(failure.reservation, None))?;
+    assert_eq!(transport.control_phase(), ControlPhase::Faulted);
+    assert_eq!(transport.monitor_mode(), None);
     Ok(())
 }

@@ -28,6 +28,10 @@ typedef uint64_t dma_addr_t;
 #define ath12k_err(ab, ...) ((void)(ab))
 #define HZ 1000
 
+#define SKB_DATA_ALIGN(x) (((x) + 127) & ~127)
+struct skb_shared_info { u32 dummy; };
+#define lockdep_assert_wiphy(...) ((void)0)
+
 #include "htt_definitions.inc"
 
 struct hal_srng {
@@ -35,11 +39,21 @@ struct hal_srng {
     dma_addr_t head, tail;
 };
 struct ath12k_hal { struct hal_srng srng_list[163]; };
-struct ath12k_hw_params { bool rx_mac_buf_ring; };
+struct ath12k_hw_params {
+    bool rx_mac_buf_ring, rxdma1_enable;
+    int num_rxdma_per_pdev;
+};
+struct ring_id { u32 ring_id; };
+struct ath12k_pdev_dp {
+    struct ring_id rxdma_mon_dst_ring[3];
+    int mac_id;
+};
 struct ath12k_dp {
     int eid;
     int htt_tgt_version_received;
     int htt_tgt_ver_major;
+    struct ring_id rx_mac_buf_ring[3];
+    struct { struct ring_id refill_buf_ring; } rx_mon_status_refill_ring[3];
 };
 struct ath12k_htc { int unused; };
 struct ath12k_base {
@@ -49,6 +63,10 @@ struct ath12k_base {
     struct ath12k_hw_params *hw_params;
     int entry_size;
 };
+struct ath12k { struct ath12k_base *ab; struct ath12k_pdev_dp dp; };
+static bool ath12k_debugfs_is_extd_rx_stats_enabled(struct ath12k *ar) { (void)ar; return false; }
+static u32 ath12k_debugfs_rx_filter(struct ath12k *ar) { (void)ar; return 0; }
+
 struct sk_buff {
     u32 storage[17];
     void *data;
@@ -199,6 +217,24 @@ int main(void)
                     mac, roles[role].type, 1 + n * 127, &filter))
                     return 1;
             }
+    }
+    // Actual Wave 7 monitor destination policy, all relevant MAC IDs and
+    // swap combinations. A monitor stop restores the same status filter.
+    hw.rxdma1_enable = true;
+    hw.num_rxdma_per_pdev = 1;
+    struct ath12k ar = { .ab = &ab, .dp.rxdma_mon_dst_ring[0].ring_id = 1 };
+    for (int mac = 0; mac < 3; mac++) {
+        ar.dp.mac_id = mac;
+        for (u32 flags = 0; flags < 4; flags++) {
+            ab.hal.srng_list[1].params.flags =
+                ((flags & 1) ? HAL_SRNG_FLAGS_MSI_SWAP : 0) |
+                ((flags & 2) ? HAL_SRNG_FLAGS_DATA_TLV_SWAP : 0);
+            if (ath12k_mac_config_mon_status_default(&ar, true) ||
+                ath12k_dp_tx_htt_rx_monitor_mode_ring_config(&ar, false) ||
+                ath12k_dp_tx_htt_rx_monitor_mode_ring_config(&ar, true) ||
+                ath12k_mac_config_mon_status_default(&ar, false))
+                return 1;
+        }
     }
     return ferror(stdout) ? 1 : 0;
 }

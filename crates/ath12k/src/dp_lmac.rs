@@ -383,7 +383,8 @@ impl Workers {
 }
 
 /// Order from `dp_rx_htt_setup` followed by `dp_rx_pdev_alloc`. The compact
-/// filter must be published before the monitor destination is advertised.
+/// filter must be published before the monitor destination is advertised;
+/// its own status filter follows destination setup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     /// Publish the receive-buffer refill ring.
@@ -394,6 +395,8 @@ pub enum Step {
     CompactFilter,
     /// Publish the monitor destination ring after the filter.
     MonitorDestination,
+    /// Enable normal PHY status on the now-advertised monitor destination.
+    MonitorStatusFilter,
     /// Every required LMAC publication step completed.
     Complete,
 }
@@ -404,7 +407,29 @@ impl Step {
             Self::Refill => Self::MonitorBuffer,
             Self::MonitorBuffer => Self::CompactFilter,
             Self::CompactFilter => Self::MonitorDestination,
-            Self::MonitorDestination | Self::Complete => Self::Complete,
+            Self::MonitorDestination => Self::MonitorStatusFilter,
+            Self::MonitorStatusFilter | Self::Complete => Self::Complete,
+        }
+    }
+}
+
+/// Last published monitor filter intent, not an acknowledgement or a DMA fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MonitorMode {
+    /// Normal PHY-only status.
+    Status,
+    /// Full packet capture owned by this exact live monitor VDEV.
+    Capture(crate::transport::VifTarget),
+    /// Global monitor disable.
+    Disabled,
+}
+
+impl MonitorMode {
+    const fn filter(self) -> htt::MonitorFilter {
+        match self {
+            Self::Status => htt::MonitorFilter::Status,
+            Self::Capture(_) => htt::MonitorFilter::Capture,
+            Self::Disabled => htt::MonitorFilter::Disabled,
         }
     }
 }
@@ -413,6 +438,7 @@ impl Step {
 pub(crate) struct Program {
     setups: [RingSetup; RING_COUNT],
     pub(crate) step: Step,
+    pub(crate) monitor: Option<MonitorMode>,
 }
 
 impl Program {
@@ -420,6 +446,7 @@ impl Program {
         Self {
             setups: initialized.rings.each_ref().map(Ring::setup),
             step: Step::Refill,
+            monitor: None,
         }
     }
 
@@ -432,11 +459,22 @@ impl Program {
                 return Ok(bytes.len());
             }
             Step::MonitorDestination => self.setups[2],
+            Step::MonitorStatusFilter => {
+                *bytes = self.monitor_payload(MonitorMode::Status)?;
+                return Ok(bytes.len());
+            }
             Step::Complete => return Ok(0),
         };
         let encoded = setup.encode()?;
         bytes[..encoded.len()].copy_from_slice(&encoded);
         Ok(encoded.len())
+    }
+    pub(crate) fn monitor_payload(
+        &self,
+        mode: MonitorMode,
+    ) -> Result<[u8; MAX_COMMAND_BYTES], htt::Error> {
+        let setup = self.setups[2];
+        mode.filter().encode(setup.route, setup.swaps)
     }
 }
 

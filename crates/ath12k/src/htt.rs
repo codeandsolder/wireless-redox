@@ -634,3 +634,91 @@ impl RxFilter {
         Ok(output)
     }
 }
+
+/// Original firmware RX monitor selection, distinct from normal compact RX.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MonitorFilter {
+    /// Default PHY status without captured packet DMA.
+    Status,
+    /// Full monitor packet and PHY status, including other BSS traffic.
+    Capture,
+    /// Disable the monitor's global register configuration.
+    Disabled,
+}
+
+// Each subtype occupies three adjacent FP/MD/MO bits. The status profile
+// selects only FP and excludes the reserved management subtypes and the
+// first seven control subtypes. Full capture uses FP and MO, never MD.
+const fn packet_categories(subtypes: u32, category: u32) -> u32 {
+    let mut flags = 0;
+    let mut index = 0;
+    while index < 10 {
+        if subtypes & (1 << index) != 0 {
+            flags |= category << (3 * index);
+        }
+        index += 1;
+    }
+    flags
+}
+
+impl MonitorFilter {
+    /// Encode the original monitor destination selection for its bound route.
+    ///
+    /// The buffer extent is the monitor DMA allocation size, not the number
+    /// of descriptors in the refill ring. All monitor TLVs are uncompressed.
+    ///
+    /// # Errors
+    /// Rejects a route other than the hardware-to-host monitor destination.
+    pub fn encode(self, route: Route, swaps: Swaps) -> Result<[u8; RX_FILTER_BYTES], Error> {
+        if route.id != RingId::RxMonitorHostDestination
+            || route.direction != Direction::HardwareToSoftware
+            || route.pdev == 0
+        {
+            return Err(Error::InvalidFilter);
+        }
+        let (packet_flags, tlvs) = match self {
+            Self::Status => (
+                [
+                    packet_categories(0x37f, 1),
+                    packet_categories(0x1f, 1),
+                    packet_categories(0x380, 1),
+                    packet_categories(0x1ff, 1),
+                ],
+                // MPDU_START, PPDU_END, STATUS_DONE, START_USER_INFO
+                0x3201,
+            ),
+            Self::Capture => (
+                [
+                    packet_categories(0x3ff, 5),
+                    packet_categories(0x3f, 5),
+                    packet_categories(0x3ff, 5),
+                    packet_categories(0x1ff, 5),
+                ],
+                // All monitor destination records except ATTENTION.
+                0x3f7f,
+            ),
+            Self::Disabled => ([0; 4], 0),
+        };
+        let capture = self == Self::Capture;
+        RxFilter {
+            route,
+            swaps,
+            buffer_bytes: crate::rx_wire::RX_DMA_BYTES,
+            capture_lengths: if capture { [7; 3] } else { [0; 3] },
+            packet_flags,
+            tlvs,
+            offsets: None,
+            compact: None,
+            drop_threshold: capture.then_some(32),
+            logs: [capture; 3],
+            packet_tlv_offset: capture.then_some(1),
+            monitor_enabled: self != Self::Disabled,
+        }
+        .encode()
+    }
+}
+
+/// HTT messages whose publication state belongs to the native transport.
+pub(crate) const fn owned_command(payload: &[u8]) -> bool {
+    matches!(payload.first(), Some(0 | 0xb | 0xc))
+}

@@ -702,7 +702,7 @@ failure; the worker inventory and temporary refill batches use heap-backed
 storage, not by-value stack handoffs. The group pool supplies the original
 origin RX/link/idle owners. All members bind their local workers, prime monitor
 buffers and register masked NAPI IRQs before any LMAC command is published.
-All four LMAC commands advance on successful CE publication, not a firmware
+All five LMAC commands advance on successful CE publication, not a firmware
 acknowledgment. All members complete that sequence before any NAPI gate opens.
 Each gate atomically queues every active group's initial snapshot while its
 physical vectors remain masked; a shared vector rearms only after every
@@ -793,9 +793,9 @@ https://radiotap.org/fields/U-SIG.html). Undefined PHY versions or UL/DL
 and compression-mode combinations retain common metadata only.
 HE reports qualified per-user fields, including NSTS and GI; full HE-SIG
 and EHT-SIG aggregation, extended-SU discrimination and RU/STA-ID radiotap
-metadata remain separate work. Monitor filter activation, reconstruction of
-decapped captures, production delivery and hardware FCS/RSSI qualification
-remain integration gates. `scripts/monitor-parity.sh` extracts the original
+metadata remain separate work. Physical monitor capture qualification, reconstruction
+of decapped captures, production monitor-VDEV delivery and hardware FCS/RSSI
+qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
 descriptor structures, masks and capture extent definitions from pinned
 backports-7.2 and compares 102,400 vectors plus 64 embedded references.
 Firmware does not provide an ID generation, so rotation reduces immediate
@@ -833,10 +833,28 @@ the default monitor destination count of 8,092 (not rounded to 8,192).
 HAL IDs 160, 168 and 184 select the refill, monitor buffer and monitor
 destination. The RDP slot is the HAL ID; the WRP slot is ID minus 160.
 The compact RX selection subscribes to MPDU_START, RX_PACKET and MSDU_END,
-with 48-byte MSDU-end and 80-byte MPDU-start layouts. The four HTT commands
+with 48-byte MSDU-end and 80-byte MPDU-start layouts. The five HTT commands
 advance on successful CE publication, not an imaginary firmware ACK.
 Tests cover all three memory profiles on both chips, initialization and
 publication failures, retries, and stale or duplicate worker bindings.
+
+The fifth LMAC command selects the default status filter after publishing the
+monitor destination ring. Runtime HTT RX selection changes are independent
+CE reservations: status-only, full capture owned by the exact up monitor VDEV
+incarnation, or globally disabled. The original filter pass/monitor other
+subtype masks, full destination TLVs, 2048-byte DMA extent, capture lengths,
+drop threshold and packet TLV offset are encoded independently of the compact
+data RX selection. No generic HTT service request can bypass ownership of
+version, ring setup or filter commands. A failed publication preserves the
+previous filter; exact cancellation cannot revive a faulted transport. VDEV
+state and kind are checked again at CE publication, and deletion of the
+capture owner requires reverting the filter first. Unrelated WMI/HTT ingress
+remains enabled during a pending runtime change. Published filter intent is
+not an ACK or a DMA fence: late monitor completions still retire the original
+buffers, and disable does not authorize resetting monitor DMA ownership.
+The HTT oracle also invokes the original default-status and monitor-mode
+constructors for 48 mode publications across three MAC IDs and four swap
+combinations.
 
 LMAC worker bindings own the descriptor allocation and retain both
 coherent pointer tables. Each host pointer slot has a single writer.

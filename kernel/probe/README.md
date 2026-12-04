@@ -156,8 +156,12 @@ boundaries and embedded capture-cookie retirement into the same original
 pool. Capture payloads are synchronized and retained across polls until PPDU
 completion; the sink receives bounded scatter-backed MPDUs with independent
 MSDU status records, original decap formats and per-MPDU errors. Monitor
-filter activation, on-air reconstruction and production upper-layer
-delivery remain separate work. The native sink receives a bounded radiotap
+default-status filter is published during startup. The live HTC controller
+exposes transactional full-capture, status-only and disable selections;
+full capture requires an exact up monitor VDEV. Filter publication is not
+a firmware acknowledgment or DMA fence. On-air reconstruction, production
+monitor-VDEV integration and physical capture qualification remain separate
+work. The native sink receives a bounded radiotap
 prefix for qualified raw captures; FCS convention and RSSI conversion
 are explicit radio-local policy. Unknown or decapped output retains the
 original scatter capture with a typed error rather than synthesizing bytes.
