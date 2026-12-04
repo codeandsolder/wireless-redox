@@ -420,7 +420,7 @@ fn output_frame(format: u32, errors: u32) -> Result<Frame, String> {
     status(&mut a, MPDU_END, &[]);
     let mut frame = None;
     complete(&mut a, |report| {
-        frame = report.frames().next().map(|(frame, _)| frame)
+        frame = report.frames().next().map(|(frame, _)| frame);
     });
     frame.ok_or_else(|| "missing frame".into())
 }
@@ -487,10 +487,10 @@ fn per_user_eht_metadata_and_raw_scatter_output() -> Result<(), String> {
     let mut users = [telem::User::default(); telem::USERS];
     let mut state = telem::State::default();
     assert!(state.observe(&mut users, Event::Begin(PPDU)).is_none());
-    let start = words([PHY, (6115 << 16) | 33, 0, 0, 0, 0]);
+    let start = words([PHY, (6115 << 16) | 0x21, 0, 0, 0, 0]);
     let phy = words([
         PHY | (0xd8 << 16) | (6 << 24),
-        13 | (4 << 16),
+        0xd | (4 << 16),
         (1 << 8) | (1 << 15),
         0,
         0,
@@ -597,7 +597,7 @@ fn legacy_ht_vht_and_he_use_the_actual_user_and_qualified_rssi() -> Result<(), S
             4,
             telem::HE_SIG_A_SU,
             vec![1, 0],
-            11 | (2 << 4) | (2 << 16),
+            0xb | (2 << 4) | (2 << 16),
             vec![
                 0, 0, 22, 0, 0x22, 0, 0x80, 0, 0, 0xc4, 0xe0, 0x42, 2, 0, 0, 0x2b, 0, 0, 0x12, 0,
                 2, 0,
