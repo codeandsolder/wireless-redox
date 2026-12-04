@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Compile original hash-checked HIF, chip and per-BSS power commands.
+// Compile original hash-checked HIF, power and EDCA commands.
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -18,13 +18,20 @@ typedef uint32_t __be32;
 #define min_t(t,a,b) ((t)(a)<(t)(b)?(t)(a):(t)(b))
 #define IEEE80211_BSS_ARP_ADDR_LIST_LEN 4
 #define NL80211_IFTYPE_STATION 2
+#define BIT(n) (1U << (n))
+#define IEEE80211_NUM_ACS 4
+enum { IEEE80211_AC_VO, IEEE80211_AC_VI, IEEE80211_AC_BE, IEEE80211_AC_BK };
 
 #include "definitions.inc"
 
 struct mt76_dev { u8 interface; };
 struct mt792x_dev { struct mt76_dev mt76; };
-struct mt792x_bss_conf { struct { u8 idx; } mt76; };
+struct ieee80211_tx_queue_params { u8 aifs; u16 cw_min, cw_max, txop; };
+struct mt792x_bss_conf { struct { u8 idx; } mt76; struct ieee80211_tx_queue_params queue_params[4]; };
+struct mt792x_vif { struct mt792x_bss_conf *link; };
+struct ieee80211_hw { int unused; };
 struct ieee80211_vif {
+    struct mt792x_vif drv_priv[1];
     int type;
     struct {
         bool ps;
@@ -42,6 +49,12 @@ static struct mt792x_bss_conf *mt792x_link_conf_to_mconf(struct ieee80211_bss_co
 {
     return &conf->mconf;
 }
+static struct mt792x_bss_conf *mt792x_vif_to_link(struct mt792x_vif *vif, unsigned int link)
+{
+    if (link != 0) abort();
+    return vif->link;
+}
+static int fls(unsigned int value) { return value ? 32 - __builtin_clz(value) : 0; }
 static bool mt76_is_mmio(struct mt76_dev *dev) { return dev->interface == 2; }
 static bool mt76_is_usb(struct mt76_dev *dev) { return dev->interface == 1; }
 static bool mt76_is_sdio(struct mt76_dev *dev) { return dev->interface == 0; }
@@ -68,6 +81,14 @@ static void skb_put_zero(struct sk_buff *skb,size_t len)
 {
     memset(skb_put(skb,len),0,len);
 }
+struct tlv { __le16 tag, len; };
+static struct tlv *mt76_connac_mcu_add_tlv(struct sk_buff *skb, u16 tag, size_t len)
+{
+    struct tlv *record=skb_put(skb,len);
+    record->tag=cpu_to_le16(tag);
+    record->len=cpu_to_le16(len);
+    return record;
+}
 static int mt76_mcu_send_msg(struct mt76_dev *dev, int cmd, const void *buf,
                             size_t len, bool wait)
 {
@@ -75,6 +96,7 @@ static int mt76_mcu_send_msg(struct mt76_dev *dev, int cmd, const void *buf,
         return -EINVAL;
     if (cmd==MCU_UNI_CMD_CHIP_CONFIG && (wait || len!=336)) return -EINVAL;
     if ((cmd==MCU_UNI_CMD_OFFLOAD || cmd==MCU_UNI_CMD_BSS_INFO_UPDATE) && !wait) return -EINVAL;
+    if (cmd==MCU_UNI_CMD_EDCA_UPDATE && (!wait || len!=52)) return -EINVAL;
     if (len>UINT16_MAX) return -EINVAL;
     u8 header[4]={(u8)cmd,(u8)wait,(u8)len,(u8)(len>>8)};
     return fwrite(header,sizeof(header),1,stdout)==1 && fwrite(buf,len,1,stdout)==1 ? 0 : -EIO;
@@ -121,6 +143,24 @@ int main(void)
         for (int count=0;count<=IEEE80211_BSS_ARP_ADDR_LIST_LEN;++count) {
             vif.cfg.arp_addr_cnt=count;
             if (mt7925_mcu_update_arp_filter(&dev.mt76,&conf)) return EXIT_FAILURE;
+        }
+    }
+    for (u8 bss=0;bss<4;++bss) {
+        struct ieee80211_vif vif={0};
+        struct ieee80211_bss_conf conf={.mconf={.mt76={.idx=bss}},.vif=&vif};
+        vif.drv_priv[0].link = &conf.mconf;
+        struct ieee80211_hw hw = {0};
+        for (unsigned int value=0; value<=UINT16_MAX; ++value) {
+            struct ieee80211_tx_queue_params queues[4] = {
+                [IEEE80211_AC_VO] = {.aifs=2,.cw_min=3,.cw_max=7,.txop=47},
+                [IEEE80211_AC_VI] = {.aifs=3,.cw_min=7,.cw_max=15,.txop=94},
+                [IEEE80211_AC_BE] = {.aifs=(u8)value,.cw_min=(u16)value,.cw_max=UINT16_MAX,.txop=(u16)value},
+                [IEEE80211_AC_BK] = {.aifs=7,.cw_min=1,.cw_max=(u16)value,.txop=(u16)(UINT16_MAX-value)},
+            };
+            for (u16 queue=0; queue<4; ++queue) {
+                if (mt7925_conf_tx(&hw,&vif,0,queue,&queues[queue])) return EXIT_FAILURE;
+            }
+            if (mt7925_mcu_set_tx(&dev,&conf)) return EXIT_FAILURE;
         }
     }
     return fflush(stdout) == EOF ? EXIT_FAILURE : EXIT_SUCCESS;
