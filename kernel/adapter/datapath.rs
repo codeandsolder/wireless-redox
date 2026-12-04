@@ -337,9 +337,9 @@ pub(crate) trait Sink<T>: Send + Sync + 'static {
     fn exception_invalid(&self);
     fn reo(&self, result: core::result::Result<reo::Completion<reo::Ticket>, StatusFailure>);
     fn reo_aborted(&self, aborted: reo::Aborted<reo::Ticket>);
-    /// Synchronized status fragment, or empty payload for a discarded PPDU.
-    /// No borrowing of the original DMA page escapes this callback.
-    fn monitor_status(&self, record: wireless_ath12k::monitor::Record, bytes: &[u8]);
+    /// Validated PPDU status and synchronized capture records in descriptor order.
+    /// No borrowing of the original DMA pages escapes this callback.
+    fn monitor(&self, delivery: wireless_ath12k::monitor_status::Delivery<'_>);
     fn process(&self, group: Group) -> napi::Process;
     fn ring_fault(&self, work: Work, fault: ReadFault);
     fn fault(&self, group: u8, reason: Fault);
@@ -1297,9 +1297,7 @@ impl<T: Send + 'static, S: Sink<T>> dp_service::Io for Access<'_, T, S> {
                     .map_err(|error| failure(error, 0))?,
             }),
             Work::RxMonitor => self.lane(&radio.monitor, |_, monitor| {
-                monitor.poll(limit, |record, bytes| {
-                    radio.sink.monitor_status(record, bytes)
-                })
+                monitor.poll(limit, |delivery| radio.sink.monitor(delivery))
             }),
         }
     }

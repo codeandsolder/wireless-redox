@@ -3,11 +3,13 @@
 //!
 //! The monitor uses an 18-bit buffer ID, not an SPT conversion cookie.
 //! Consuming a source descriptor never releases its buffer. Only a
-//! terminal destination record or a complete physical DMA fence can do so.
+//! terminal destination record, an embedded capture reference, or a complete
+//! physical DMA fence can do so.
 
 use core::mem::ManuallyDrop;
 
 use crate::{
+    monitor_status::PacketAddress,
     platform_lifecycle::Quiesced,
     rx_wire::{RX_DMA_BYTES, Window},
     srng::{self, Destination, DestinationIo, Geometry, Slot as RingSlot, Source, SourceIo},
@@ -201,6 +203,8 @@ pub enum PollError<E> {
     State(Error),
     /// Adapter read failed before the current descriptor was consumed.
     Read(E),
+    /// A consumed terminal buffer could not be processed.
+    Consume(E),
 }
 
 /// Finite acquired snapshot progress, including successful prefix on error.
@@ -212,7 +216,8 @@ pub struct Poll<E> {
     pub ppdus: u32,
     /// More records remain in the acquired snapshot.
     pub more: bool,
-    /// First fault; the offending record was not consumed.
+    /// First fault. Read/state faults leave the offending record unconsumed;
+    /// consumer faults occur after returning the copied batch slots.
     pub fault: Option<PollError<E>>,
 }
 
@@ -228,7 +233,39 @@ pub struct Pool<T, S> {
     next: u32,
     live: u32,
     retired: bool,
+    poisoned: bool,
     marker: core::marker::PhantomData<T>,
+}
+
+/// Restricted owner inventory access after consuming a terminal status batch.
+///
+/// The consumer may retire embedded capture references but
+/// cannot publish new buffers, change ring cursors or drain the pool.
+#[derive(Debug)]
+pub struct Claims<'a, T> {
+    slots: &'a mut [Slot<T>],
+    live: &'a mut u32,
+}
+
+impl<T> Claims<'_, T> {
+    fn take(&mut self, id: u32) -> Result<Buffer<T>, Error> {
+        let slot = self
+            .slots
+            .get_mut(id as usize)
+            .ok_or(Error::UnknownId(id))?;
+        let buffer = slot.0.take().ok_or(Error::UnknownId(id))?;
+        *self.live -= 1;
+        Ok(ManuallyDrop::into_inner(buffer))
+    }
+
+    /// Retire the exact original monitor owner identified by a checked
+    /// embedded capture reference.
+    ///
+    /// # Errors
+    /// The ID is not outstanding, including duplicate references.
+    pub fn capture(&mut self, address: PacketAddress) -> Result<Buffer<T>, Error> {
+        self.take(address.id())
+    }
 }
 
 /// Required host ID slots for the original source geometry.
@@ -262,6 +299,7 @@ impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Pool<T, S> {
             next: 0,
             live: 0,
             retired: false,
+            poisoned: false,
             marker: core::marker::PhantomData,
         })
     }
@@ -305,7 +343,7 @@ impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Pool<T, S> {
             posted: 0,
             stop: None,
         };
-        if self.retired || ring.geometry() != self.geometry || ring.staged() != 0 {
+        if self.retired || self.poisoned || ring.geometry() != self.geometry || ring.staged() != 0 {
             report.stop = Some(RefillStop::State(Error::Inactive));
             return report;
         }
@@ -355,17 +393,15 @@ impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Pool<T, S> {
         let Completion::Buffer(record) = record else {
             return Ok(Event::Empty);
         };
-        let slot = self
-            .storage
-            .as_mut()
-            .get_mut(record.id as usize)
-            .ok_or(Error::UnknownId(record.id))?;
-        let buffer = slot.0.take().ok_or(Error::UnknownId(record.id))?;
-        self.live -= 1;
-        Ok(Event::Buffer {
-            record,
-            buffer: ManuallyDrop::into_inner(buffer),
-        })
+        let buffer = self.claims().take(record.id)?;
+        Ok(Event::Buffer { record, buffer })
+    }
+
+    fn claims(&mut self) -> Claims<'_, T> {
+        Claims {
+            slots: self.storage.as_mut(),
+            live: &mut self.live,
+        }
     }
 
     /// Consume a finite descriptor snapshot bounded independently of PPDU budget.
@@ -378,7 +414,7 @@ impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Pool<T, S> {
         descriptor_limit: u32,
         scratch: &mut [Option<Event<T>>],
         mut read: impl FnMut(&mut B, RingSlot) -> Result<[u8; BYTES], E>,
-        mut consume: impl FnMut(Event<T>),
+        mut consume: impl FnMut(&mut Claims<'_, T>, Event<T>) -> Result<(), E>,
     ) -> Poll<E> {
         let mut report = Poll {
             descriptors: 0,
@@ -387,6 +423,7 @@ impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Pool<T, S> {
             fault: None,
         };
         if self.retired
+            || self.poisoned
             || ring.geometry().stride_words() != 4
             || scratch.is_empty()
             || scratch.iter().any(Option::is_some)
@@ -425,7 +462,17 @@ impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Pool<T, S> {
             };
             report.descriptors += batch.copied;
             for record in scratch[..count].iter_mut().filter_map(Option::take) {
-                consume(record);
+                if report.fault.is_none()
+                    && let Err(error) = consume(&mut self.claims(), record)
+                {
+                    // The status owner has already been consumed. There is
+                    // no safe replay of a partially interpreted capture chain.
+                    self.poisoned = true;
+                    report.fault = Some(PollError::Consume(error));
+                }
+            }
+            if report.fault.is_some() {
+                break;
             }
             if let Some(error) = batch.fault {
                 report.fault = Some(error);

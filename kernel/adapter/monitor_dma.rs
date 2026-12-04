@@ -11,7 +11,8 @@ use kernel::{
 use wireless_ath12k::{
     dp_lmac::Kind,
     dp_service::{Pending, Progress, WorkError},
-    monitor::{self, Buffer, Event, Record, RefillStop},
+    monitor::{self, Buffer, Event, RefillStop},
+    monitor_status::{self, Cursor, Delivery},
     platform_lifecycle::{GroupDrained, Quiesced},
     srng::{self, Geometry},
     transport::BootIdentity,
@@ -41,6 +42,7 @@ pub(crate) struct Owner {
     source: Option<srng::Source<ce::LmacSource>>,
     destination: Option<srng::Destination<ce::LmacDestination>>,
     scratch: KVVec<Option<Event<page_pool::Page>>>,
+    cursor: Cursor,
     drained: bool,
 }
 
@@ -76,6 +78,7 @@ impl Owner {
             source: None,
             destination: None,
             scratch,
+            cursor: Cursor::default(),
             drained: false,
         })
     }
@@ -157,7 +160,7 @@ impl Owner {
     pub(crate) fn poll(
         &mut self,
         limit: u32,
-        mut status: impl FnMut(Record, &[u8]),
+        mut deliver: impl FnMut(Delivery<'_>),
     ) -> core::result::Result<Progress, WorkError<Error>> {
         let fail = |reason, packets| WorkError { reason, packets };
         if !self.bound() {
@@ -166,7 +169,7 @@ impl Owner {
         if limit == 0 {
             return Ok(Progress::default());
         }
-        let mut sync_error = None;
+        let cursor = &mut self.cursor;
         let report = self.ids.poll(
             self.destination.as_mut().ok_or_else(|| fail(EINVAL, 0))?,
             limit,
@@ -174,30 +177,58 @@ impl Owner {
             self.scratch.as_mut_slice(),
             |io, slot| {
                 let mut bytes = [0; monitor::BYTES];
-                io.read(slot, 0, &mut bytes)?;
-                Ok::<_, wireless_ath12k::ring_io::Error<Error>>(bytes)
+                io.read(slot, 0, &mut bytes).map_err(|_| EIO)?;
+                Ok(bytes)
             },
-            |event| {
-                if let Event::Buffer { record, mut buffer } = event {
-                    if !record.end.has_data() {
-                        status(record, &[]);
-                    } else if let Err(error) = buffer.owner.sync(buffer.window) {
-                        sync_error = Some(error);
-                    } else if let Some(bytes) =
-                        buffer.owner.bytes().get(..usize::from(record.bytes))
-                    {
-                        status(record, bytes);
-                    } else {
-                        sync_error = Some(EIO);
-                    }
-                }
+            |claims, event| {
+                let Event::Buffer { record, mut buffer } = event else {
+                    return Ok(());
+                };
+                let bytes = if record.end.has_data() {
+                    buffer.owner.sync(buffer.window)?;
+                    buffer
+                        .owner
+                        .bytes()
+                        .get(..usize::from(record.bytes))
+                        .ok_or(EIO)?
+                } else {
+                    &[]
+                };
+                cursor
+                    .visit(record, bytes, |event| {
+                        if let monitor_status::Event::Tlv { ppdu, tlv } = event
+                            && let Some(address) = tlv.packet().map_err(|_| EIO)?
+                        {
+                            let mut packet = claims.capture(address).map_err(|_| EIO)?;
+                            packet.owner.sync(packet.window)?;
+                            let bytes = packet
+                                .owner
+                                .bytes()
+                                .get(..usize::from(address.extent()))
+                                .ok_or(EIO)?;
+                            deliver(Delivery::Capture {
+                                ppdu,
+                                tlv,
+                                address,
+                                bytes,
+                            });
+                        } else {
+                            deliver(Delivery::Status(event));
+                        }
+                        Ok(())
+                    })
+                    .map_err(|error| match error {
+                        monitor_status::VisitError::Wire(_) => EIO,
+                        monitor_status::VisitError::Consume(error) => error,
+                    })
             },
         );
-        if let Some(error) = sync_error {
-            return Err(fail(error, report.ppdus));
-        }
-        if report.fault.is_some() {
-            return Err(fail(EIO, report.ppdus));
+        if let Some(error) = report.fault {
+            let reason = match error {
+                monitor::PollError::Consume(error) | monitor::PollError::Read(error) => error,
+                monitor::PollError::State(_) => EIO,
+            };
+            return Err(fail(reason, report.ppdus));
         }
         // Replenishment uses actual transferred owners, not empty records.
         let pending = self
@@ -215,6 +246,7 @@ impl Owner {
 
     pub(crate) fn drain(&mut self, proof: &Quiesced) -> Result {
         self.ids.drain(proof, drop).map_err(|_| EINVAL)?;
+        self.cursor = Cursor::default();
         self.drained = true;
         Ok(())
     }

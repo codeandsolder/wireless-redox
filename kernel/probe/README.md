@@ -151,8 +151,12 @@ their workers and masked NAPI registrations, then publish the complete
 LMAC command sequence before any member opens its NAPI gate. Initial
 polls are queued while shared vectors stay masked. The upper-layer runtime
 callback runs only after every member has enabled its NAPI set. Monitor
-DMA ownership is concrete; interpreting status TLVs and delivering capture
-data, and binding the production upper-layer sink, remain separate work.
+DMA ownership includes checked status TLVs, PPDU continuation/discard
+boundaries and embedded capture-cookie retirement into the same original
+pool. Capture payloads are synchronized before passing the borrowed
+original extent to the sink. Monitor filter activation, PPDU/MPDU assembly,
+PHY/radiotap interpretation and production upper-layer delivery remain
+separate work.
 
 ## MT7925 Linux adapter
 
