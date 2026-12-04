@@ -102,6 +102,18 @@ impl ControlPlane {
         self.state.lock().start()
     }
 
+    pub(crate) fn pause(&self) -> core::result::Result<(), Problem> {
+        self.state.lock().pause()
+    }
+
+    pub(crate) fn begin_suspend(&self) -> core::result::Result<(), Problem> {
+        self.state.lock().begin_suspend()
+    }
+
+    pub(crate) fn poll_suspended(&self) -> core::result::Result<bool, Problem> {
+        self.state.lock().poll_suspended()
+    }
+
     /// Mask and close first, then synchronize the registered IRQ and join
     /// command owners and workers before stopping DMA. The caller must
     /// establish a real external device fence before releasing mappings.
@@ -244,7 +256,7 @@ impl<S: Service> WorkItem for Worker<S> {
                         return;
                     }
                 }
-                if !pass.maintenance || state.is_closed() {
+                if !pass.maintenance || state.is_closed() || state.is_paused() {
                     return;
                 }
                 let Some(maintenance) = &this.maintenance else {
@@ -322,14 +334,31 @@ impl<S: Service> Workers<S> {
         self.control.clone()
     }
 
-    /// After closing admission and synchronizing the IRQ registration, join
-    /// each callback. No new enqueue can race the closed plane.
-    pub(crate) fn join_closed(&self) -> Result {
-        if !self.control.state.lock().is_closed() {
-            return Err(EBUSY);
+    pub(crate) fn matches_service(&self, service: &Arc<S>) -> bool {
+        Arc::ptr_eq(&self.service, service)
+    }
+
+    /// After closing or pausing admission and synchronizing the IRQ
+    /// registration, join every callback. No new enqueue can race.
+    pub(crate) fn join_quiesced(&self) -> Result {
+        {
+            let state = self.control.state.lock();
+            if !state.is_closed() && !state.is_paused() {
+                return Err(EBUSY);
+            }
         }
         for worker in &self.workers {
             flush(&worker.work);
+        }
+        Ok(())
+    }
+
+    /// Restore retained DMA and schedule every poll group atomically
+    /// with the IRQ admission transition.
+    pub(crate) fn resume_retained(&self) -> core::result::Result<(), Problem> {
+        let mut state = self.control.state.lock();
+        for schedule in state.resume_retained()?.into_iter().flatten() {
+            Worker::queue(&self.workers[schedule.poll.index()], schedule);
         }
         Ok(())
     }

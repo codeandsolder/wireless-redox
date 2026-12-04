@@ -111,6 +111,15 @@ pub enum Error<E> {
     InvalidCommand,
 }
 
+/// Failure of a command completed by an unsolicited event.
+#[derive(Debug, Eq, PartialEq)]
+pub enum EventFailure<E, V> {
+    /// Publication, receive, timeout or unrelated event delivery failed.
+    Transport(Error<E>),
+    /// The expected event was received but its contents were rejected.
+    Rejected(V),
+}
+
 /// Synchronous adapter implementing the firmware loader's transport contract.
 /// The RX scratch buffer belongs to the caller, not to the firmware image.
 #[derive(Debug)]
@@ -224,7 +233,65 @@ impl<'a, L: Link> SessionTransport<'a, L> {
             .map_err(Error::Wire)
     }
 
-    fn wait(&mut self, ticket: Ticket, deadline: u64) -> Result<usize, Error<L::Error>> {
+    /// Publish a no-reply command and consume its dedicated unsolicited event
+    /// under the same exclusive session owner. Other events are dispatched
+    /// normally. The caller must fence earlier instances of this event
+    /// before issuing the command: the event need not echo a wire sequence.
+    ///
+    /// # Errors
+    /// Publication, timeout, malformed receive, dispatch or validation failure.
+    /// After publication any failure invalidates the session.
+    pub fn send_and_wait_event<T, V>(
+        &mut self,
+        command: Command,
+        payload: &[u8],
+        event_id: u8,
+        validate: impl FnOnce(Event<'_>) -> Result<T, V>,
+    ) -> Result<T, EventFailure<L::Error, V>> {
+        if command == Command::FirmwareScatter {
+            return Err(EventFailure::Transport(Error::InvalidCommand));
+        }
+        let deadline = self.deadline().map_err(EventFailure::Transport)?;
+        self.send(command, payload)
+            .map_err(EventFailure::Transport)?;
+        let result = self.wait_event(event_id, deadline, validate);
+        if result.is_err() {
+            self.session.invalidate();
+        }
+        result
+    }
+
+    fn wait_event<T, V>(
+        &mut self,
+        event_id: u8,
+        deadline: u64,
+        validate: impl FnOnce(Event<'_>) -> Result<T, V>,
+    ) -> Result<T, EventFailure<L::Error, V>> {
+        loop {
+            let len = self
+                .receive_frame(deadline)
+                .map_err(EventFailure::Transport)?;
+            match self
+                .session
+                .receive(self.session.epoch(), &self.scratch[..len])
+                .map_err(|error| EventFailure::Transport(Error::Session(error)))?
+            {
+                Ingress::Event(event) if event.id == event_id => {
+                    return validate(event).map_err(EventFailure::Rejected);
+                }
+                Ingress::Event(event) => self
+                    .link
+                    .event(event)
+                    .map_err(|error| EventFailure::Transport(Error::Event(error)))?,
+                Ingress::Unmatched => {}
+                Ingress::Completed { .. } => {
+                    return Err(EventFailure::Transport(Error::UnexpectedTicket));
+                }
+            }
+        }
+    }
+
+    fn receive_frame(&mut self, deadline: u64) -> Result<usize, Error<L::Error>> {
         loop {
             if self.link.now_ms() >= deadline {
                 return Err(Error::Timeout);
@@ -240,10 +307,18 @@ impl<'a, L: Link> SessionTransport<'a, L> {
             if frame.epoch != self.session.epoch() {
                 continue;
             }
-            let packet = self.scratch.get(..frame.len).ok_or(Error::FrameExtent)?;
+            self.scratch.get(..frame.len).ok_or(Error::FrameExtent)?;
+            return Ok(frame.len);
+        }
+    }
+
+    fn wait(&mut self, ticket: Ticket, deadline: u64) -> Result<usize, Error<L::Error>> {
+        loop {
+            let len = self.receive_frame(deadline)?;
+            let packet = &self.scratch[..len];
             match self
                 .session
-                .receive(frame.epoch, packet)
+                .receive(self.session.epoch(), packet)
                 .map_err(Error::Session)?
             {
                 Ingress::Event(event) => self.link.event(event).map_err(Error::Event)?,
@@ -254,7 +329,7 @@ impl<'a, L: Link> SessionTransport<'a, L> {
                     if completed != ticket {
                         return Err(Error::UnexpectedTicket);
                     }
-                    return Ok(frame.len);
+                    return Ok(len);
                 }
             }
         }

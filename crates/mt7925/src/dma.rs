@@ -78,6 +78,10 @@ pub enum State {
     Running,
     /// Interrupt admission is closed, but DMA is not yet fenced.
     Quiescing,
+    /// Retentive suspension requested; waiting for both engines to stop.
+    Suspending,
+    /// Engines stopped with the original ring geometry and cursors retained.
+    Suspended,
     /// Hardware state is ambiguous and requires a stop/recovery transition.
     Faulted,
 }
@@ -152,6 +156,8 @@ pub enum Error<E> {
     RingOverlap,
     /// Register readback or cursor is outside the configured profile.
     RingIndex,
+    /// Firmware reset or altered the suspended WFDMA configuration.
+    RetentionLost,
     /// A receive ring has no posted descriptors at start.
     RxUnposted,
     /// Poll completion does not own the active reservation.
@@ -173,6 +179,13 @@ pub struct Controller {
     pending: [Option<Ticket>; 3],
     wake_again: bool,
     rings: Option<[RingMemory; 5]>,
+    retained: Option<Retained>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Retained {
+    global: u32,
+    cursors: [[u32; 2]; 5],
 }
 
 impl Controller {
@@ -185,6 +198,7 @@ impl Controller {
             pending: [None; 3],
             wake_again: false,
             rings: None,
+            retained: None,
         }
     }
 
@@ -212,7 +226,8 @@ impl Controller {
             Err(Error::Register(_)
                 | Error::Unavailable
                 | Error::UnexpectedDmaActive
-                | Error::TicketExhausted)
+                | Error::TicketExhausted
+                | Error::RetentionLost)
         ) {
             self.state = State::Faulted;
             // Keep the original error. A failed mask is also ambiguous.
@@ -242,6 +257,111 @@ impl Controller {
         })
     }
 
+    /// Disable the engines without resetting ring geometry or pointers.
+    /// The caller must have obtained HIF idle, closed submissions, masked
+    /// IRQs and joined all descriptor workers. No mapping is freed.
+    ///
+    /// # Errors
+    /// Interrupt admission is not quiescing or register access fails.
+    pub fn begin_suspend<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+    ) -> Result<(), Error<B::Error>> {
+        self.require(State::Quiescing)?;
+        self.execute(registers, |owner, regs| {
+            update(regs, GLOBAL, DMA_ENABLE, 0)?;
+            owner.state = State::Suspending;
+            Ok(())
+        })
+    }
+
+    /// Check hardware stop and capture the exact retained ring indices.
+    ///
+    /// # Errors
+    /// Wrong state, register access or inconsistent ring geometry.
+    pub fn poll_suspended<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+    ) -> Result<bool, Error<B::Error>> {
+        self.require(State::Suspending)?;
+        self.execute(registers, |owner, regs| {
+            let global = read(regs, GLOBAL)?;
+            if global & (DMA_BUSY | DMA_ENABLE) != 0 {
+                return Ok(false);
+            }
+            owner.retained = Some(owner.snapshot(regs, global)?);
+            owner.state = State::Suspended;
+            Ok(true)
+        })
+    }
+
+    fn snapshot<B: mmio::Io>(
+        &self,
+        regs: &mut Registers<B>,
+        global: u32,
+    ) -> Result<Retained, Error<B::Error>> {
+        let rings = self.rings.ok_or(Error::RingProfile)?;
+        let mut cursors = [[0; 2]; 5];
+        for (ring, cursor) in rings.into_iter().zip(&mut cursors) {
+            let spec = ring.kind().spec();
+            let r = spec.registers;
+            if read(regs, Address::Bar(r.descriptor_base))? != ring.base()
+                || usize::try_from(read(regs, Address::Bar(r.count))?).ok() != Some(spec.count)
+            {
+                return Err(Error::RetentionLost);
+            }
+            for (value, offset) in cursor.iter_mut().zip([r.cpu_index, r.dma_index]) {
+                *value = read(regs, Address::Bar(offset))?;
+                if usize::try_from(*value).map_or(true, |index| index >= spec.count) {
+                    return Err(Error::RetentionLost);
+                }
+            }
+        }
+        Ok(Retained {
+            global: global & (CONFIG | STOP_MASK),
+            cursors,
+        })
+    }
+
+    /// Resume the original descriptor owners after driver ownership returns.
+    /// Verify the firmware retention flag, base/count and both cursors for
+    /// every ring before enabling either engine. A lost configuration needs
+    /// recovery, not an in-place index reset. Kick all poll groups to service
+    /// retained completions even if no new interrupt arrives.
+    ///
+    /// # Errors
+    /// Wrong state, lost retention, register access or exhausted tickets.
+    pub fn resume_retained<B: mmio::Io>(
+        &mut self,
+        registers: &mut Registers<B>,
+    ) -> Result<[Ticket; 3], Error<B::Error>> {
+        self.require(State::Suspended)?;
+        self.execute(registers, |owner, regs| {
+            let global = read(regs, GLOBAL)?;
+            if read(regs, REINIT)? & 2 == 0
+                || global & (DMA_ENABLE | DMA_BUSY) != 0
+                || Some(owner.snapshot(regs, global)?) != owner.retained
+            {
+                return Err(Error::RetentionLost);
+            }
+            // Reserve RX masks before enabling hardware. TX completion
+            // interrupts remain enabled independently of command reaping.
+            let tickets = [
+                owner.ticket(Poll::Tx)?,
+                owner.reserve(Poll::RxMcu)?,
+                owner.reserve(Poll::RxData)?,
+            ];
+            update(regs, MCU_ENABLE, WAKE_RX, WAKE_RX)?;
+            update(regs, GLOBAL, DMA_ENABLE, DMA_ENABLE)?;
+            regs.write(HOST_ENABLE, owner.enabled())
+                .map_err(Error::Register)?;
+            regs.write(PCIE_MASK, 0xff).map_err(Error::Register)?;
+            owner.retained = None;
+            owner.state = State::Running;
+            Ok(tickets)
+        })
+    }
+
     /// Mask interrupts and request DMA stop. May also recover from a fault.
     ///
     /// # Errors
@@ -253,6 +373,7 @@ impl Controller {
         self.execute(registers, |owner, regs| {
             owner.pending = [None; 3];
             owner.rings = None;
+            owner.retained = None;
             owner.wake_again = false;
             regs.write(HOST_ENABLE, 0).map_err(Error::Register)?;
             regs.write(PCIE_MASK, 0).map_err(Error::Register)?;

@@ -530,6 +530,45 @@ mod data_tx {
     }
 
     #[test]
+    fn data_pause_waits_for_both_owners_and_blocks_new_publication() -> Result<(), String> {
+        let mut descriptors = descriptor_slots();
+        let mut tokens = core::array::from_fn::<_, 3, _>(|_| token::Slot::vacant());
+        let (mut queue, backend) = queue(&mut descriptors, &mut tokens, 0)?;
+        let metadata = check(Buffer::new(0x4000, tx::METADATA_BYTES))?;
+        let a = check(queue.stage(|_| Ok::<_, ()>((17, metadata))))?;
+        assert_eq!(queue.pause_empty(), Err(tx::Error::Busy));
+        assert!(queue.is_open());
+        assert_eq!(check(queue.publish(&mut ()))?, 1);
+        assert_eq!(queue.pause_empty(), Err(tx::Error::Busy));
+        backend.0.borrow_mut().consumer = 1;
+        assert_eq!(check(queue.reap())?, Reap::Pending);
+        assert_eq!(queue.pause_empty(), Err(tx::Error::Busy));
+        assert!(matches!(
+            check(queue.firmware_free(EPOCH, release(a.id())))?,
+            FirmwareProgress::Complete(_)
+        ));
+        check(queue.pause_empty())?;
+        assert!(!queue.is_open());
+        assert_eq!(queue.available(), Err(tx::Error::Inactive));
+        assert_eq!(
+            queue.stage(|_| Ok::<_, ()>((18, metadata))),
+            Err(StageError::Queue(tx::Error::Inactive))
+        );
+        assert_eq!(queue.publish(&mut ()), Err(tx::Error::Inactive));
+        assert_eq!(check(queue.reap())?, Reap::Idle);
+        assert_eq!(
+            check(queue.firmware_free(EPOCH, release(a.id())))?,
+            FirmwareProgress::Unknown
+        );
+        check(queue.resume_empty())?;
+        assert!(queue.is_open());
+        assert_ne!(check(queue.stage(|_| Ok::<_, ()>((18, metadata))))?, a);
+        assert_eq!(check(queue.cancel_last())?, Some(18));
+        assert_eq!(queue.resume_empty(), Err(tx::Error::Inactive));
+        Ok(())
+    }
+
+    #[test]
     fn predoorbell_rollback_retry_and_ambiguous_publication_fenced_drain() -> Result<(), String> {
         let mut descriptors = descriptor_slots();
         let mut tokens = core::array::from_fn::<_, 4, _>(|_| token::Slot::vacant());

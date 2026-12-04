@@ -22,6 +22,8 @@ pub const METADATA_BYTES: usize = 32 + TX_POINTER_BYTES;
 pub enum Error<E> {
     /// Queue already faulted or draining.
     Inactive,
+    /// A suspend attempt found outstanding descriptor or token owners.
+    Busy,
     /// Ring access or ownership failure.
     Ring(ring::Error<E>),
     /// Token ownership failure.
@@ -64,6 +66,7 @@ pub enum Reap<T> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
     Open,
+    Paused,
     Faulted,
     Draining,
 }
@@ -157,6 +160,46 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
     #[must_use = "observe firmware and WFDMA completion pressure"]
     pub fn occupied(&self) -> usize {
         self.tokens.occupied()
+    }
+
+    /// Atomically close data publication after all owners retire.
+    /// A busy queue remains open so the caller can finish its drain.
+    ///
+    /// # Errors
+    /// Outstanding descriptors/tokens or a queue that is not open.
+    pub fn pause_empty(&mut self) -> Result<(), Error<B::Error>> {
+        self.require_open()?;
+        if self.ring.is_faulted() {
+            return Err(Error::Inactive);
+        }
+        if self.ring.queued() != 0 || self.tokens.occupied() != 0 {
+            return Err(Error::Busy);
+        }
+        self.state = State::Paused;
+        Ok(())
+    }
+
+    /// Restore data publication after the qualified HIF resume event.
+    ///
+    /// # Errors
+    /// Queue not paused, faulted ring or unexpected outstanding resources.
+    pub fn resume_empty(&mut self) -> Result<(), Error<B::Error>> {
+        if self.state != State::Paused || self.ring.is_faulted() {
+            return Err(Error::Inactive);
+        }
+        if self.ring.queued() != 0 || self.tokens.occupied() != 0 {
+            return Err(Error::Busy);
+        }
+        self.state = State::Open;
+        Ok(())
+    }
+
+    const fn require_completion(&self) -> Result<(), Error<B::Error>> {
+        if matches!(self.state, State::Open | State::Paused) {
+            Ok(())
+        } else {
+            Err(Error::Inactive)
+        }
     }
 
     fn require_open(&self) -> Result<(), Error<B::Error>> {
@@ -321,7 +364,7 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
     /// # Errors
     /// Queue closed, backend failed, or token metadata is inconsistent.
     pub fn reap(&mut self) -> Result<Reap<P::Owner>, Error<B::Error>> {
-        self.require_open()?;
+        self.require_completion()?;
         let ticket = match self.ring.poll_tx() {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -349,7 +392,7 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
         epoch: Epoch,
         release: Release,
     ) -> Result<FirmwareProgress<P::Owner>, Error<B::Error>> {
-        self.require_open()?;
+        self.require_completion()?;
         self.tokens
             .firmware_free(epoch, release)
             .map_err(Error::Token)

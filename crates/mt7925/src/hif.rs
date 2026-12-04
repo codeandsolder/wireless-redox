@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Host interface suspend/resume handshake, separate from DMA and bus ownership.
+
+use crate::{
+    mcu::{Command, Operation},
+    session::Epoch,
+    tlv,
+    transport::{self, EventFailure, Link, Publication, SessionTransport},
+};
+
+/// Unsolicited host-interface result event.
+pub const EVENT: u8 = 3;
+/// Unified host-interface control command.
+pub const COMMAND: Command = Command::Unified {
+    id: 7,
+    operation: Operation::Set,
+};
+
+/// Physical host-interface selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Interface {
+    /// SDIO interface.
+    Sdio = 0,
+    /// USB interface.
+    Usb = 1,
+    /// PCI Express interface.
+    Pcie = 2,
+}
+
+/// Encode the interface control request, including the reserved bytes.
+#[must_use = "publish the full HIF request"]
+pub const fn request(interface: Interface, suspend: bool) -> [u8; 16] {
+    [
+        interface as u8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        12,
+        0,
+        suspend as u8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+}
+
+/// Decoded basic event. Raw traffic codes are retained for diagnosis.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Basic {
+    /// Echoed command identifier.
+    pub cid: u8,
+    /// Firmware result code.
+    pub status: u32,
+    /// Firmware interface selector.
+    pub interface: u8,
+    /// TX traffic state.
+    pub tx: u8,
+    /// RX traffic state.
+    pub rx: u8,
+    /// Requested suspension state.
+    pub suspended: bool,
+}
+
+/// Protocol or transition rejection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Truncated event prefix/basic record.
+    Truncated,
+    /// Invalid TLV stream.
+    Tlv(tlv::Error),
+    /// Missing or repeated basic record.
+    BasicCount,
+    /// Unrepresentable suspension flag.
+    Flag,
+    /// Different command or host interface.
+    Identity,
+    /// Nonzero firmware result.
+    Status(u32),
+    /// The reported state does not match the requested direction.
+    Direction,
+    /// HIF reports suspension but traffic is not idle.
+    Traffic {
+        /// TX traffic code.
+        tx: u8,
+        /// RX traffic code.
+        rx: u8,
+    },
+    /// A different firmware epoch owns the command transport.
+    Epoch,
+    /// The state does not admit the requested transition.
+    State,
+}
+
+/// Decode and validate the entire event before exposing any record.
+///
+/// # Errors
+/// Invalid geometry, duplicate basic record or invalid flag.
+pub fn decode(payload: &[u8]) -> Result<Basic, Error> {
+    let mut input = payload.get(4..).ok_or(Error::Truncated)?;
+    let mut basic = None;
+    while !input.is_empty() {
+        let (record, rest) = tlv::split(input).map_err(Error::Tlv)?;
+        input = rest;
+        if record.tag != 0 {
+            continue;
+        }
+        if basic.is_some() {
+            return Err(Error::BasicCount);
+        }
+        let body = record.body.first_chunk::<16>().ok_or(Error::Truncated)?;
+        basic = Some(Basic {
+            cid: body[0],
+            status: u32::from_le_bytes([body[4], body[5], body[6], body[7]]),
+            interface: body[8],
+            tx: body[9],
+            rx: body[10],
+            suspended: match body[11] {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::Flag),
+            },
+        });
+    }
+    basic.ok_or(Error::BasicCount)
+}
+
+impl Basic {
+    /// Qualify this event as the requested transition. Idle traffic is
+    /// required only for suspension, not for successful resumption.
+    ///
+    /// # Errors
+    /// Wrong command/interface/direction, failed result or non-idle traffic.
+    pub const fn confirm(self, interface: Interface, suspended: bool) -> Result<(), Error> {
+        if self.cid != 7 || self.interface != interface as u8 {
+            return Err(Error::Identity);
+        }
+        if self.status != 0 {
+            return Err(Error::Status(self.status));
+        }
+        if self.suspended != suspended {
+            return Err(Error::Direction);
+        }
+        if suspended && (self.tx != 2 || self.rx != 2) {
+            return Err(Error::Traffic {
+                tx: self.tx,
+                rx: self.rx,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Last confirmed firmware HIF state, independent of DMA or PCI ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    /// HIF available after boot or acknowledged resume.
+    Active,
+    /// Firmware explicitly reported both traffic directions idle.
+    Suspended,
+    /// Ambiguous transaction; recover with a fenced new boot epoch.
+    Faulted,
+}
+
+/// Failure of the exclusive HIF operation.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Failure<E> {
+    /// No transaction could be started.
+    Admission(Error),
+    /// Publication or event transaction failed.
+    Transaction(EventFailure<E, Error>),
+}
+
+/// Owns the HIF state for exactly one firmware boot.
+#[derive(Debug)]
+pub struct Owner {
+    epoch: Epoch,
+    interface: Interface,
+    state: State,
+}
+
+impl Owner {
+    /// Initialize alongside the command and boot owners of the same epoch.
+    #[must_use = "retain a single HIF owner across transitions"]
+    pub const fn new(epoch: Epoch, interface: Interface) -> Self {
+        Self {
+            epoch,
+            interface,
+            state: State::Active,
+        }
+    }
+
+    /// Last confirmed state.
+    #[must_use = "gate ordinary commands on the confirmed HIF state"]
+    pub const fn state(&self) -> State {
+        self.state
+    }
+
+    /// Execute a HIF transition while exclusively owning the command path.
+    /// The platform must close ordinary submissions and fence old HIF
+    /// events before entry. HIF idle is not a host DMA or token fence.
+    ///
+    /// # Errors
+    /// Invalid state or epoch, failed publication or unqualified event.
+    /// Only known-unpublished failures leave the original state retryable.
+    pub fn transition<L: Link>(
+        &mut self,
+        transport: &mut SessionTransport<'_, L>,
+        suspend: bool,
+    ) -> Result<(), Failure<L::Error>> {
+        if self.epoch != transport.epoch() {
+            return Err(Failure::Admission(Error::Epoch));
+        }
+        if !transport.is_idle()
+            || self.state
+                != if suspend {
+                    State::Active
+                } else {
+                    State::Suspended
+                }
+        {
+            return Err(Failure::Admission(Error::State));
+        }
+        let result = transport.send_and_wait_event(
+            COMMAND,
+            &request(self.interface, suspend),
+            EVENT,
+            |event| decode(event.payload)?.confirm(self.interface, suspend),
+        );
+        match result {
+            Ok(()) => {
+                self.state = if suspend {
+                    State::Suspended
+                } else {
+                    State::Active
+                };
+                Ok(())
+            }
+            Err(error) => {
+                if !matches!(
+                    error,
+                    EventFailure::Transport(
+                        transport::Error::Publication(Publication::Unpublished(_))
+                            | transport::Error::ClockOverflow
+                    )
+                ) {
+                    self.state = State::Faulted;
+                }
+                Err(Failure::Transaction(error))
+            }
+        }
+    }
+}
