@@ -151,6 +151,13 @@ mod wlfw_files;
 #[path = "../adapter/hif_start.rs"]
 mod hif_start;
 
+#[allow(
+    dead_code,
+    reason = "compile-only native monitor DMA ownership qualification"
+)]
+#[path = "../adapter/monitor_dma.rs"]
+mod monitor_dma;
+
 // Instantiate the generic worker graph, not just its interfaces. These
 // retained function pointers are never called by the diagnostic module.
 mod startup_codegen {
@@ -169,7 +176,68 @@ mod startup_codegen {
     };
 
     struct ProbeProtocol;
+    impl super::datapath::Sink<super::tx_skb::Owner<()>> for ProbeProtocol {
+        fn tx_eligible(&self, _: &super::tx_skb::Owner<()>) -> bool {
+            true
+        }
+        fn tx_retired(&self, _: super::completions::TxResult<super::tx_skb::Owner<()>>) {}
+        fn tx_notification(&self, _: wireless_ath12k::wbm::Completion) {}
+        fn tx_invalid(
+            &self,
+            _: wireless_ath12k::wbm::Completion,
+            _: wireless_ath12k::cookie::Error,
+        ) {
+        }
+        fn tx_aborted(
+            &self,
+            _: super::tx_skb::Owner<()>,
+            _: &wireless_ath12k::platform_lifecycle::Quiesced,
+        ) {
+        }
+        fn rx(
+            &self,
+            _: wireless_ath12k::rx_msdu::Packet<'_, super::packets::RxPacket>,
+            _: wireless_ath12k::rx_compact::Metadata,
+        ) {
+        }
+        fn rx_rejected(&self, _: wireless_ath12k::rx_poll::Failure<Error>) {}
+        fn fragment(
+            &self,
+            _: wireless_ath12k::rx_fragment::Input<super::packets::RxPacket>,
+        ) -> Option<wireless_ath12k::rx_link::ReturnRequest> {
+            None
+        }
+        fn exception_invalid(&self) {}
+        fn reo(
+            &self,
+            _: core::result::Result<
+                wireless_ath12k::reo::Completion<wireless_ath12k::reo::Ticket>,
+                super::completions::StatusFailure,
+            >,
+        ) {
+        }
+        fn reo_aborted(&self, _: wireless_ath12k::reo::Aborted<wireless_ath12k::reo::Ticket>) {}
+        fn monitor_status(&self, _: wireless_ath12k::monitor::Record, _: &[u8]) {}
+        fn process(&self, _: wireless_ath12k::dp_service::Group) -> super::napi::Process {
+            super::napi::Process::Ready
+        }
+        fn ring_fault(
+            &self,
+            _: wireless_ath12k::dp_service::Work,
+            _: super::completions::ReadFault,
+        ) {
+        }
+        fn fault(&self, _: u8, _: super::datapath::Fault) {}
+        fn drain(&self, _: &wireless_ath12k::platform_lifecycle::Quiesced) -> Result {
+            Ok(())
+        }
+    }
     impl htc::Protocol for ProbeProtocol {
+        type Metadata = ();
+        type Sink = Self;
+        fn datapath_sink(&self, _: BootIdentity) -> Result<Self::Sink> {
+            Ok(Self)
+        }
         fn receive(&self, _: BootIdentity, _: htc_ingress::Event, _: streaming::CpuPacket) {}
         fn rejected(&self, _: BootIdentity, _: htc_ingress::Error) {}
         fn fault(&self, _: BootIdentity, _: htc::Fault) {}
@@ -193,12 +261,7 @@ mod startup_codegen {
         fn decap(&self) -> wireless_ath12k::wmi_init::Decap {
             wireless_ath12k::wmi_init::Decap::NativeWifi
         }
-        fn runtime(
-            &mut self,
-            _: &hif_start::Owner<ProbeProtocol>,
-            _: &super::spt::ArmedGroup,
-            _: &kernel::sync::Arc<super::datapath::Pools>,
-        ) -> Result<bool> {
+        fn runtime(&mut self, _: &hif_start::Owner<ProbeProtocol>) -> Result<bool> {
             Err(ENOTSUPP)
         }
         fn logging(&self) -> bool {

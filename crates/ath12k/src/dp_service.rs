@@ -25,10 +25,8 @@ pub enum Work {
     RxRelease,
     /// Consume receive completions for the logical REO destination.
     ReoDestination(u8),
-    /// Service a physical RX monitor group.
-    RxMonitor(u8),
-    /// Service a physical TX monitor group.
-    TxMonitor(u8),
+    /// Service the single populated RX monitor ring.
+    RxMonitor,
     /// Settle receive refill debt for the original device.
     Refill,
 }
@@ -63,7 +61,7 @@ impl Group {
     }
 
     /// The status ring precedes budget-consuming RX (patch 764).
-    /// Monitor groups are retained as explicit work, not silently ignored.
+    /// Service only monitor rings actually allocated by these profiles.
     /// Both chips also settle originating-device refill debt after data RX.
     #[must_use = "visit only the work selected by the hardware group"]
     pub fn work(self) -> impl Iterator<Item = Work> {
@@ -77,15 +75,11 @@ impl Group {
             index @ 4..=7 => Some(Work::ReoDestination(index - 4)),
             _ => None,
         };
-        let monitor = match (self.chip, self.index) {
-            (_, 8) => Some(Work::RxMonitor(0)),
-            (Chip::Qcn6432, index @ 9..=10) => Some(Work::RxMonitor(index - 8)),
-            _ => None,
-        };
-        let tx_monitor = match self.index {
-            index @ 0..=1 => Some(Work::TxMonitor(index)),
-            _ => None,
-        };
+        // Both supported chips have one active pdev, one RXDMA per pdev
+        // and rxdma1_enable. The reference mask arrays contain extra
+        // logical lanes, but its runtime loops never service those RX
+        // indices and its rxdma1 TX-monitor branch is a no-op.
+        let monitor = (self.index == 8).then_some(Work::RxMonitor);
         [
             tx,
             common.then_some(Work::ReoStatus),
@@ -93,7 +87,6 @@ impl Group {
             common.then_some(Work::RxRelease),
             reo,
             monitor,
-            tx_monitor,
             (common || reo.is_some()).then_some(Work::Refill),
         ]
         .into_iter()

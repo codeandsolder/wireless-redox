@@ -512,18 +512,24 @@ impl<S: Service> Irqs<S> {
         for group in self.groups.iter_mut().flatten() {
             group.enable();
         }
-        self.shared
-            .state
-            .lock()
-            .gate
-            .start(&mut LinuxIo)
-            .map_err(|_| EINVAL)?;
+        let mut state = self.shared.state.lock();
+        let batch = state.gate.start_poll(&mut LinuxIo).map_err(|_| EINVAL)?;
+        if let Err(error) = state.schedule(batch) {
+            let groups = (0u8..GROUPS)
+                .filter(|&group| self.inventory.active(group))
+                .fold(0u16, |mask, group| mask | (1 << group));
+            self.shared.fail(&mut state, groups, None);
+            return Err(error);
+        }
         self.started = true;
         Ok(())
     }
 
     pub(crate) fn request(&self, group: u8) -> Result {
         let mut state = self.shared.state.lock();
+        if state.closed || !self.started {
+            return Err(ENODEV);
+        }
         let batch = state
             .gate
             .request(self.shared.boot, group, &mut LinuxIo)

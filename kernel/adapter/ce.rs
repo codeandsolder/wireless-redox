@@ -1690,6 +1690,10 @@ impl UmacBindings<'_> {
         self.inventory.initialized()
     }
 
+    pub(crate) fn complete(&self) -> bool {
+        self.inventory.complete()
+    }
+
     pub(crate) fn source(&mut self, role: dp_hw::Role, ring: &mut Option<Armed>) -> Result<Source> {
         let (geometry, memory, pointer) = self.parts(role, ring)?;
         let mut input = Some((memory, pointer));

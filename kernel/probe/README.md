@@ -145,9 +145,14 @@ coordinate the group barriers. Each member retains the same HIF and
 platform-resource owners; all partial DMA states survive into the existing
 fenced recovery path. The same group also owns the WMI hardware-link routing index, actual
 RXDMA refill/idle/link-return owners and shared packet pool, including
-partial acquisition and bounded initial refill. Only complete group
-priming allows the runtime assembly callback. Remaining device-local
-packet workers, LMAC publication and NAPI admission follow this step.
+partial acquisition and bounded initial refill. Native HIF retains the device-local TX, REO, RX completion, reinjection
+and monitor workers through startup and recovery. All members install
+their workers and masked NAPI registrations, then publish the complete
+LMAC command sequence before any member opens its NAPI gate. Initial
+polls are queued while shared vectors stay masked. The upper-layer runtime
+callback runs only after every member has enabled its NAPI set. Monitor
+DMA ownership is concrete; interpreting status TLVs and delivering capture
+data, and binding the production upper-layer sink, remain separate work.
 
 ## MT7925 Linux adapter
 

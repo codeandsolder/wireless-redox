@@ -237,7 +237,7 @@ impl Tx {
         bytes: NonZeroU16,
         encode: impl FnOnce(&mut [u8]) -> Result,
     ) -> Result<Self> {
-        Self::prepare(device, bytes, false, encode)
+        Self::prepare_mapped(device, bytes, false, encode)
     }
 
     /// Command DMA copies can contain keys. Clear the complete initialized
@@ -247,10 +247,10 @@ impl Tx {
         bytes: NonZeroU16,
         encode: impl FnOnce(&mut [u8]) -> Result,
     ) -> Result<Self> {
-        Self::prepare(device, bytes, true, encode)
+        Self::prepare_mapped(device, bytes, true, encode)
     }
 
-    fn prepare(
+    fn prepare_mapped(
         device: DeviceRef,
         bytes: NonZeroU16,
         sensitive: bool,

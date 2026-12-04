@@ -171,6 +171,7 @@ pub(crate) struct Rx {
     claims: RxClaims,
     pages: page_pool::Pool,
     refill: Option<RefillRing>,
+    scratch: KVVec<Option<rx_owner::Buffer<RxPacket>>>,
     retired: bool,
 }
 
@@ -210,6 +211,7 @@ impl Rx {
         // SAFETY: caller provides original device and lifetime contract.
         let device = unsafe { streaming::DeviceRef::from_bound(device) };
         let pool = page_pool::Prepared::new(device.clone(), boot, entries)?;
+        let scratch = super::completions::vacant(BATCH)?;
         let io = bindings.source(dp_lmac::Kind::Refill, allocation)?;
         Ok(Self {
             boot,
@@ -217,6 +219,7 @@ impl Rx {
             claims,
             pages: pool.arm(),
             refill: Some(srng::Source::new(geometry, io)),
+            scratch,
             retired: false,
         })
     }
@@ -231,8 +234,9 @@ impl Rx {
 
     /// Report every successful publication even when a later allocation,
     /// pointer refresh or descriptor write fails in the same service pass.
+    #[inline(never)]
     pub(crate) fn refill(&mut self, limit: u32) -> Result<RefillProgress> {
-        if self.retired {
+        if self.retired || self.scratch.iter().any(Option::is_some) {
             return Err(EINVAL);
         }
         let ring = self.refill.as_mut().ok_or(EINVAL)?;
@@ -249,7 +253,7 @@ impl Rx {
             let count = usize::try_from(limit - progress.posted)
                 .map_err(|_| EOVERFLOW)?
                 .min(BATCH);
-            let mut batch = [const { None }; BATCH];
+            let batch = self.scratch.as_mut_slice();
             let mut filled = 0;
             for entry in &mut batch[..count] {
                 match self.pages.allocate() {
@@ -268,11 +272,16 @@ impl Rx {
             }
             // Allocate and initialize outside the cookie lock; serialize
             // only owner reservations, descriptor writes and publication.
-            let report = match self.claims.with(|slots| {
+            let result = self.claims.with(|slots| {
                 slots.refill(ring, &mut batch[..filled], |io, slot, bytes| {
                     io.write(slot, 0, bytes)
                 })
-            }) {
+            });
+            // Return unposted pages outside the cookie lock.
+            for entry in &mut batch[..filled] {
+                drop(entry.take());
+            }
+            let report = match result {
                 Ok(Ok(report)) => report,
                 Ok(Err(_)) | Err(_) => {
                     progress.blocked = Some(EIO);

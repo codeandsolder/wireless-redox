@@ -10,7 +10,7 @@ use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     peer,
     platform_lifecycle::{DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
-    rx_route,
+    runtime_start, rx_route,
     transport::{BootIdentity, HttVersion, RadioReady},
 };
 
@@ -32,6 +32,7 @@ pub(super) struct Group {
     origins: KVec<OriginOwners>,
     pools: Option<Arc<Pools>>,
     primed: bool,
+    runtime: runtime_start::Barrier,
 }
 
 impl Group {
@@ -55,6 +56,7 @@ impl Group {
             origins,
             pools: None,
             primed: false,
+            runtime: runtime_start::Barrier::new(inventory),
         })
     }
 
@@ -62,12 +64,13 @@ impl Group {
         self.peers.same_group(peers)
     }
 
-    pub(super) fn milestones(&self) -> (bool, bool, bool, bool) {
+    pub(super) fn milestones(&self) -> (bool, bool, bool, bool, runtime_start::Stage) {
         (
             self.cookies().is_some(),
             self.installed,
             self.pools.is_some(),
             self.primed,
+            self.runtime.stage(),
         )
     }
 
@@ -208,6 +211,22 @@ impl Group {
         let progress = pools.refill(limit)?;
         self.primed = pools.initial_ready();
         Ok(progress)
+    }
+
+    pub(super) fn runtime_stage(&self) -> runtime_start::Stage {
+        self.runtime.stage()
+    }
+
+    pub(super) fn observe_runtime(
+        &mut self,
+        boot: BootIdentity,
+        stage: runtime_start::Stage,
+    ) -> Result {
+        if !self.primed {
+            return Err(EINVAL);
+        }
+        self.runtime.observe(boot, stage).map_err(|_| EINVAL)?;
+        Ok(())
     }
 
     pub(super) fn close(&self) {
