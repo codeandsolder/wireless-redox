@@ -43,11 +43,10 @@ fn destinations(out: &mut impl Write) -> io::Result<()> {
                 };
                 writeln!(
                     out,
-                    "{} {} {} {} {} {} {}",
+                    "{} {} {} {reason} {} {} {}",
                     record.id,
                     record.ppdu,
                     record.bytes,
-                    reason,
                     u8::from(record.initiator),
                     record.ring,
                     record.loops,
