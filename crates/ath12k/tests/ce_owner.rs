@@ -4535,3 +4535,55 @@ fn wmi_and_htt_response_intervals_start_at_their_actual_publication() -> Result<
     assert_eq!(transport.htt_version(), None);
     Ok(())
 }
+
+#[test]
+fn hardware_source_links_preserve_sparse_physical_origins_and_reject_aliases() -> Result<(), String>
+{
+    use wireless_ath12k::{
+        ce_hw::Chip,
+        platform_lifecycle::Inventory,
+        rx_route::{Error, Link, Links},
+        wmi_init::MemoryProfile,
+    };
+    let second = BootIdentity {
+        device: NonZeroU64::new(71).ok_or("device")?,
+        generation: PIPE.boot.generation,
+    };
+    let inventory = check(Inventory::new(&[Some(PIPE.boot), None, Some(second)]))?;
+    let endpoint = Endpoint::new(1).ok_or("endpoint")?;
+    let plan = |boot, chip, link| {
+        wmi_fixture::profile_plan_with_link(boot, endpoint, chip, MemoryProfile::Low256, link)
+    };
+    let first = plan(PIPE.boot, Chip::Ipq5332, 6)?;
+    let partner = plan(second, Chip::Qcn6432, 2)?;
+    let mut links = Links::new(&inventory);
+    assert_eq!(links.complete(), Err(Error::InventoryMismatch));
+    assert_eq!(
+        links.observe(&plan(STALE.boot, Chip::Ipq5332, 4)?),
+        Err(Error::UnknownRingBoot)
+    );
+    // Arrival order differs from both WSI order and source-link order.
+    check(links.observe(&partner))?;
+    assert_eq!(links.observe(&partner), Err(Error::DuplicateDevice));
+    assert_eq!(
+        links.observe(&plan(PIPE.boot, Chip::Ipq5332, 2)?),
+        Err(Error::DuplicateDevice)
+    );
+    assert_eq!(
+        links.observe(&plan(PIPE.boot, Chip::Ipq5332, 8)?),
+        Err(Error::UnknownLink)
+    );
+    assert_eq!(links.complete(), Err(Error::InventoryMismatch));
+    check(links.observe(&first))?;
+    let mut expected = [None; 8];
+    expected[2] = Some(Link { device: 2, pdev: 0 });
+    expected[6] = Some(Link { device: 0, pdev: 0 });
+    assert_eq!(check(links.complete())?, expected);
+    assert_eq!(first.radio().pdev(), 42);
+    assert_eq!(
+        links.observe(&plan(PIPE.boot, Chip::Ipq5332, 5)?),
+        Err(Error::DuplicateDevice)
+    );
+    assert_eq!(check(links.complete())?, expected);
+    Ok(())
+}

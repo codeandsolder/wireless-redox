@@ -197,6 +197,7 @@ mod startup_codegen {
             &mut self,
             _: &hif_start::Owner<ProbeProtocol>,
             _: &super::spt::ArmedGroup,
+            _: &kernel::sync::Arc<super::datapath::Pools>,
         ) -> Result<bool> {
             Err(ENOTSUPP)
         }

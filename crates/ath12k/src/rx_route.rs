@@ -27,6 +27,63 @@ pub struct Link {
     pub pdev: u8,
 }
 
+/// Build the hardware source-link index from each selected physical radio.
+///
+/// Wave 7 has one host pdev per physical device; firmware
+/// pdev identifiers and WSI indices are not hardware link identifiers.
+#[derive(Debug)]
+pub struct Links {
+    physical: Inventory,
+    routes: [Option<Link>; LINKS],
+    observed: [bool; MAX_DEVICES],
+}
+
+impl Links {
+    /// Start with the exact boot inventory, before accepting any radio.
+    #[must_use = "retain the same index until all physical radios are observed"]
+    pub const fn new(physical: &Inventory) -> Self {
+        Self {
+            physical: *physical,
+            routes: [None; LINKS],
+            observed: [false; MAX_DEVICES],
+        }
+    }
+
+    /// Register the actual capability-derived hardware link.
+    /// # Errors
+    /// Stale boot, duplicate device or link, or unrepresentable source link.
+    pub fn observe(&mut self, plan: &crate::wmi_init::Plan) -> Result<(), Error> {
+        let device = self
+            .physical
+            .device_index(plan.boot())
+            .ok_or(Error::UnknownRingBoot)?;
+        let link = usize::from(plan.radio().hw_link());
+        let target = self.routes.get_mut(link).ok_or(Error::UnknownLink)?;
+        if self.observed[usize::from(device)] || target.is_some() {
+            return Err(Error::DuplicateDevice);
+        }
+        *target = Some(Link { device, pdev: 0 });
+        self.observed[usize::from(device)] = true;
+        Ok(())
+    }
+
+    /// Obtain the complete immutable index, never a partial map.
+    /// # Errors
+    /// An expected physical radio has not registered its link.
+    pub fn complete(&self) -> Result<[Option<Link>; LINKS], Error> {
+        if self
+            .physical
+            .boots()
+            .iter()
+            .zip(self.observed)
+            .any(|(boot, observed)| boot.is_some() != observed)
+        {
+            return Err(Error::InventoryMismatch);
+        }
+        Ok(self.routes)
+    }
+}
+
 /// Boot-qualified receive cookie directory for one physical producer.
 #[derive(Clone, Debug)]
 pub struct Device<P> {

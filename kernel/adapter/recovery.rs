@@ -52,12 +52,7 @@ impl<P: htc::Protocol, T: Send + 'static, S: datapath::Sink<T>> Parts<P, T, S> {
             return false;
         }
         if let Some(radio) = &self.radio {
-            if radio.boot() != boot
-                || !shared
-                    .pools
-                    .as_ref()
-                    .is_some_and(|pools| radio.uses_pools(pools))
-            {
+            if radio.boot() != boot || !shared.wlfw.uses_pools(&|pools| radio.uses_pools(pools)) {
                 return false;
             }
         }
@@ -251,7 +246,6 @@ pub(crate) struct GroupResources {
     pub peers: peer_group::Group,
     pub memory: firmware_memory::Group,
     pub wlfw: wlfw_group::Group,
-    pub pools: Option<Arc<datapath::Pools>>,
 }
 
 impl GroupResources {
@@ -259,10 +253,6 @@ impl GroupResources {
         self.peers.inventory() == *inventory
             && self.memory.inventory() == inventory
             && self.wlfw.inventory() == inventory
-            && self
-                .pools
-                .as_ref()
-                .is_none_or(|pools| pools.inventory() == inventory)
             && self.wlfw.uses_peers(&self.peers)
     }
 }
@@ -312,23 +302,12 @@ impl<U: GroupUpper> SharedOps for Shared<U> {
     fn close(&mut self) -> Result {
         self.resources.wlfw.close();
         self.resources.memory.close();
-        if let Some(pools) = &self.resources.pools {
-            pools.close_admission();
-        }
         self.upper.close()
     }
 
     fn join(&mut self) -> Result {
         self.upper.join()?;
         if !self.resources.wlfw.joined() {
-            return Err(EBUSY);
-        }
-        if self
-            .resources
-            .pools
-            .as_ref()
-            .is_some_and(|pools| !pools.admission_drained())
-        {
             return Err(EBUSY);
         }
         Ok(())
@@ -339,9 +318,7 @@ impl<U: GroupUpper> SharedOps for Shared<U> {
             return Err(EINVAL);
         }
         self.upper.drain(proof)?;
-        if let Some(pools) = &self.resources.pools {
-            pools.drain(proof)?;
-        }
+        self.resources.wlfw.drain_datapath(proof)?;
         self.resources
             .peers
             .retire(proof)
@@ -355,12 +332,8 @@ impl<U: GroupUpper> SharedOps for Shared<U> {
         if proof.quiesced().inventory() != &self.inventory {
             return Err(EINVAL);
         }
-        if let Some(pools) = &self.resources.pools {
-            pools.release(proof)?;
-        }
         self.resources.wlfw.release_datapath(proof)?;
         self.resources.memory.release(proof)?;
-        drop(self.resources.pools.take());
         self.released = true;
         Ok(())
     }

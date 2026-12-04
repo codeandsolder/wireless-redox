@@ -6,14 +6,19 @@
 //! Every member retains its own coherent storage; the group owns the single
 //! immutable SPT/PPT mapping set through fenced release.
 
-use kernel::prelude::*;
+use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     peer,
-    platform_lifecycle::{GroupDrained, Inventory, MAX_DEVICES},
+    platform_lifecycle::{DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
+    rx_route,
     transport::{BootIdentity, HttVersion, RadioReady},
 };
 
-use super::{peer_group, spt};
+use super::{
+    completions::Routing,
+    datapath::{OriginOwners, Pools},
+    peer_group, spt,
+};
 
 pub(super) struct Group {
     inventory: Inventory,
@@ -22,12 +27,21 @@ pub(super) struct Group {
     cookies: Option<spt::ArmedGroup>,
     ready: [Option<peer::Member>; MAX_DEVICES],
     installed: bool,
+    links: rx_route::Links,
+    routing: Option<Arc<Routing>>,
+    origins: KVec<OriginOwners>,
+    pools: Option<Arc<Pools>>,
+    primed: bool,
 }
 
 impl Group {
     pub(super) fn new(inventory: &Inventory, peers: &peer_group::Group) -> Result<Self> {
         if peers.inventory() != *inventory {
             return Err(EINVAL);
+        }
+        let mut origins = KVec::with_capacity(MAX_DEVICES, GFP_KERNEL)?;
+        for _ in 0..MAX_DEVICES {
+            origins.push(OriginOwners::default(), GFP_KERNEL)?;
         }
         Ok(Self {
             inventory: *inventory,
@@ -36,6 +50,11 @@ impl Group {
             cookies: None,
             ready: [None; MAX_DEVICES],
             installed: false,
+            links: rx_route::Links::new(inventory),
+            routing: None,
+            origins,
+            pools: None,
+            primed: false,
         })
     }
 
@@ -43,8 +62,13 @@ impl Group {
         self.peers.same_group(peers)
     }
 
-    pub(super) fn milestones(&self) -> (bool, bool) {
-        (self.cookies().is_some(), self.installed)
+    pub(super) fn milestones(&self) -> (bool, bool, bool, bool) {
+        (
+            self.cookies().is_some(),
+            self.installed,
+            self.pools.is_some(),
+            self.primed,
+        )
     }
 
     pub(super) fn index(&self, boot: BootIdentity) -> Result<u8> {
@@ -101,7 +125,9 @@ impl Group {
         {
             return Err(EINVAL);
         }
-        self.ready[index] = Some(peer::Member::from_ready(&radio).map_err(|_| EINVAL)?);
+        let member = peer::Member::from_ready(&radio).map_err(|_| EINVAL)?;
+        self.links.observe(radio.plan()).map_err(|_| EINVAL)?;
+        self.ready[index] = Some(member);
         if self
             .inventory
             .boots()
@@ -111,6 +137,8 @@ impl Group {
         {
             return Ok(());
         }
+        let links = self.links.complete().map_err(|_| EINVAL)?;
+        self.routing = Some(self.cookies().ok_or(EINVAL)?.routing(links)?);
         self.peers.install(&self.ready)?;
         self.installed = true;
         Ok(())
@@ -120,10 +148,106 @@ impl Group {
         self.installed
     }
 
+    /// Store each fallible ring acquisition directly in the original group
+    /// inventory, not in a stack-local handoff.
+    pub(super) fn origin(
+        &mut self,
+        boot: BootIdentity,
+    ) -> Result<(&spt::ArmedGroup, &mut OriginOwners)> {
+        if !self.installed || self.pools.is_some() {
+            return Err(EBUSY);
+        }
+        let index = usize::from(self.index(boot)?);
+        let cookies = self.cookies.as_ref().ok_or(EINVAL)?;
+        let origin = self.origins.get_mut(index).ok_or(EINVAL)?;
+        if origin.complete() {
+            return Err(EBUSY);
+        }
+        Ok((cookies, origin))
+    }
+
+    /// The last origin installs the unique group pool. Failed allocation
+    /// leaves every original ring and packet owner in the partial slots.
+    pub(super) fn finish_origin(&mut self) -> Result {
+        if self.pools.is_some() {
+            return Err(EBUSY);
+        }
+        if self
+            .inventory
+            .boots()
+            .iter()
+            .zip(&self.origins)
+            .any(|(boot, origin)| boot.is_some() != origin.complete())
+        {
+            return Ok(());
+        }
+        let origins = self.origins.as_mut_slice().try_into().map_err(|_| EINVAL)?;
+        self.pools = Some(Pools::new(
+            self.routing.as_ref().ok_or(EINVAL)?.clone(),
+            origins,
+        )?);
+        Ok(())
+    }
+
+    pub(super) fn pools(&self) -> Option<&Arc<Pools>> {
+        self.pools.as_ref()
+    }
+
+    pub(super) fn primed(&self) -> bool {
+        self.primed
+    }
+
+    /// Settle startup refill debt before the first firmware LMAC command.
+    /// Use the same originating-device leases and counters as runtime.
+    pub(super) fn prime(&mut self, limit: u32) -> Result<wireless_ath12k::dp_service::Pending> {
+        use wireless_ath12k::dp_service::Pending;
+        if self.primed {
+            return Ok(Pending::Idle);
+        }
+        let pools = self.pools.as_ref().ok_or(EINVAL)?;
+        let progress = pools.refill(limit)?;
+        self.primed = pools.initial_ready();
+        Ok(progress)
+    }
+
+    pub(super) fn close(&self) {
+        if let Some(pools) = &self.pools {
+            pools.close_admission();
+        }
+    }
+
+    pub(super) fn joined(&self) -> bool {
+        self.pools
+            .as_ref()
+            .is_none_or(|pools| pools.admission_drained())
+    }
+
+    pub(super) fn drain(&mut self, proof: &DevicesDrained<'_>) -> Result {
+        if proof.quiesced().inventory() != &self.inventory {
+            return Err(EINVAL);
+        }
+        if let Some(pools) = &self.pools {
+            pools.drain(proof)?;
+        }
+        for origin in self.origins.iter_mut() {
+            origin.drain(proof.quiesced())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if proof.quiesced().inventory() != &self.inventory {
             return Err(EINVAL);
         }
+        if let Some(pools) = &self.pools {
+            pools.release(proof)?;
+        }
+        for origin in self.origins.iter_mut() {
+            origin.release(proof)?;
+        }
+        self.pools = None;
+        self.primed = false;
+        self.routing = None;
         if let Some(cookies) = &mut self.cookies {
             cookies.release(proof)?;
         }

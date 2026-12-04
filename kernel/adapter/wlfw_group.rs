@@ -10,7 +10,7 @@ use kernel::{
 };
 use wireless_ath12k::{
     firmware_boot::{self, Boot, HostSettings},
-    platform_lifecycle::{GroupDrained, Inventory, MAX_DEVICES},
+    platform_lifecycle::{DevicesDrained, GroupDrained, Inventory, MAX_DEVICES},
     qmi_group::{self, Member, Status},
     qmi_session::{Identity, Ticket},
     transport::BootIdentity,
@@ -79,6 +79,21 @@ impl Group {
 
     pub(super) fn uses_peers(&self, peers: &peer_group::Group) -> bool {
         self.0.state.lock().datapath.uses_peers(peers)
+    }
+
+    pub(super) fn uses_pools(&self, radio: &impl Fn(&Arc<super::datapath::Pools>) -> bool) -> bool {
+        self.0.state.lock().datapath.pools().is_some_and(radio)
+    }
+
+    pub(super) fn drain_datapath(&self, proof: &DevicesDrained<'_>) -> Result {
+        let mut state = self.0.state.lock();
+        if state.native.status() != Status::Invalidated
+            || state.workers.iter().any(Option::is_some)
+            || !state.datapath.joined()
+        {
+            return Err(EBUSY);
+        }
+        state.datapath.drain(proof)
     }
 
     pub(super) fn release_datapath(&self, proof: &GroupDrained<'_>) -> Result {
@@ -172,6 +187,7 @@ impl Group {
         let result = operation(&mut state.datapath, test_mode);
         // Fault and new publication remain mutually exclusive.
         if result.is_err() && state.native.invalidate(boot) == Ok(true) {
+            state.datapath.close();
             state.reporter = Some(boot);
             state.wake_all();
         } else if state.datapath.milestones() != milestones {
@@ -186,6 +202,7 @@ impl Group {
     pub(super) fn fail(&self, boot: BootIdentity) -> bool {
         let mut state = self.0.state.lock();
         if state.native.invalidate(boot) == Ok(true) {
+            state.datapath.close();
             state.reporter = Some(boot);
             state.wake_all();
         }
@@ -199,6 +216,7 @@ impl Group {
 
     pub(super) fn close(&self) {
         let mut state = self.0.state.lock();
+        state.datapath.close();
         if let Some(boot) = self.inventory().boots().iter().flatten().next()
             && state.native.invalidate(*boot) == Ok(true)
         {
@@ -216,6 +234,8 @@ impl Group {
 
     pub(super) fn joined(&self) -> bool {
         let state = self.0.state.lock();
-        state.native.status() == Status::Invalidated && state.workers.iter().all(Option::is_none)
+        state.native.status() == Status::Invalidated
+            && state.workers.iter().all(Option::is_none)
+            && state.datapath.joined()
     }
 }

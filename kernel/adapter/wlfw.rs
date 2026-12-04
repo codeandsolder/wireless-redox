@@ -87,6 +87,7 @@ pub(crate) trait Control: Send + 'static {
         &mut self,
         hif: &hif_start::Owner<Self::Protocol>,
         cookies: &spt::ArmedGroup,
+        pools: &Arc<super::datapath::Pools>,
     ) -> Result<bool>;
     /// Explicit RX decapsulation policy; independent of factory-test metadata.
     fn decap(&self) -> wireless_ath12k::wmi_init::Decap;
@@ -322,8 +323,11 @@ impl<C: Control> Engine<C> {
                     hif_start::Progress::Runtime => self
                         .group
                         .startup(boot.identity().boot, |group, _| {
-                            self.control
-                                .runtime(&self.hif, group.cookies().ok_or(EINVAL)?)
+                            self.control.runtime(
+                                &self.hif,
+                                group.cookies().ok_or(EINVAL)?,
+                                group.pools().ok_or(EINVAL)?,
+                            )
                         })?
                         .map_err(Failure::Kernel),
                 };

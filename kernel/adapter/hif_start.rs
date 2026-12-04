@@ -15,8 +15,9 @@ use wireless_ath12k::{
     ce_hw::{self, DeviceSetup, Initialized, Kind, Memory, PIPE_COUNT},
     ce_owner::Identity,
     ce_profile::HOST,
-    dp_hw,
+    dp_hw, dp_lmac,
     dp_resources::READ_POINTER_BYTES,
+    dp_service::Pending,
     firmware_boot::{Boot, Phase},
     htc_startup::{self, Clock, Due, Response},
     htt::MetadataVersion,
@@ -26,7 +27,7 @@ use wireless_ath12k::{
 };
 
 use super::{
-    ce, datapath_group, htc, peer_group, platform_irq, platform_resources,
+    ce, datapath_group, exception, htc, packets, peer_group, platform_irq, platform_resources,
     service::{self, Hif, Owners, Retired},
     spt, streaming,
 };
@@ -69,6 +70,7 @@ pub(crate) enum Failure {
     Publish(htc::PublishError),
     ReadyTimeout,
     DiscoveryTimeout,
+    RefillTimeout,
     Wmi(wmi_init::Error),
     Datapath(ce::DatapathFailure),
     Cmem(dp_hw::Error),
@@ -357,6 +359,8 @@ impl Storage {
 struct Datapath {
     storage: Option<KBox<ce::DatapathStorage>>,
     hardware: Option<KBox<ce::DatapathHardware>>,
+    umac: Option<ce::UmacInventory>,
+    lmac: Option<ce::LmacBindings>,
 }
 
 impl Datapath {
@@ -364,6 +368,8 @@ impl Datapath {
         Self {
             storage: None,
             hardware: None,
+            umac: None,
+            lmac: None,
         }
     }
 
@@ -388,7 +394,7 @@ impl Datapath {
                     self.hardware.as_mut().ok_or(EINVAL)?,
                     cmem,
                     index,
-                    armed.mapping()?,
+                    armed.fixed_mapping()?,
                     read,
                     interrupts,
                 ))
@@ -402,6 +408,61 @@ impl Datapath {
         Ok(spt::Input::new(resources, hardware)?)
     }
 
+    /// Transfer the refill and link-return cursors directly into the
+    /// group's retained partial origin slot. WRP ownership remains here.
+    #[inline(never)]
+    fn bind_origin(
+        &mut self,
+        resources: &platform_resources::Owner,
+        read: &Arc<ce::ReadPointers>,
+        group: &mut datapath_group::Group,
+    ) -> Result {
+        if self.umac.is_some() || self.lmac.is_some() {
+            return Err(EBUSY);
+        }
+        let storage = self.storage.as_mut().ok_or(EINVAL)?;
+        let hardware = self.hardware.as_mut().ok_or(EINVAL)?;
+        let (cookies, origin) = group.origin(resources.boot())?;
+        resources.with(|armed| {
+            self.umac = Some(ce::UmacInventory::new(
+                &mut hardware.umac,
+                read,
+                armed.fixed_mapping()?,
+            )?);
+            self.lmac = Some(ce::LmacBindings::new(
+                &mut hardware.lmac,
+                read,
+                storage.write_pointers()?,
+            )?);
+            let mut umac = self
+                .umac
+                .as_mut()
+                .ok_or(EINVAL)?
+                .bind(armed.fixed_mapping()?)?;
+            let lmac = self.lmac.as_mut().ok_or(EINVAL)?;
+            // SAFETY: the retained platform binding supplies this exact DMA
+            // configuration and survives group retirement.
+            origin.rx = Some(unsafe {
+                packets::Rx::new(
+                    armed.bound(),
+                    lmac,
+                    storage.lmac_slot(dp_lmac::Kind::Refill)?,
+                    cookies,
+                )
+            }?);
+            origin.returns = Some(exception::LinkReturnRing::bind(
+                &mut umac,
+                storage.umac_slot(dp_hw::Role::LinkRelease)?,
+            )?);
+            origin.idle = hardware.idle.take();
+            if !origin.complete() {
+                return Err(EINVAL);
+            }
+            Ok(())
+        })?;
+        group.finish_origin()
+    }
+
     fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
         if let Some(hardware) = &mut self.hardware {
             hardware.release(proof)?;
@@ -409,6 +470,11 @@ impl Datapath {
         if let Some(storage) = &mut self.storage {
             storage.release(proof)?;
         }
+        if let Some(lmac) = &self.lmac {
+            lmac.retire(proof)?;
+        }
+        self.lmac = None;
+        self.umac = None;
         self.hardware = None;
         self.storage = None;
         Ok(())
@@ -423,6 +489,8 @@ enum Stage {
     Htt,
     Group,
     WaitGroup,
+    WaitPools,
+    Refill { expires: u64, next: u64 },
     Runtime,
 }
 
@@ -455,6 +523,18 @@ struct Shared<P: htc::Protocol> {
 /// Protocol callbacks must only enqueue work, never acquire this mutex or
 /// synchronously join a worker.
 pub(crate) struct Owner<P: htc::Protocol>(Arc<Shared<P>>);
+
+/// Original device-local resources available for runtime assembly.
+pub(crate) struct Runtime<'a, P: htc::Protocol> {
+    pub controller: &'a htc::Controller<P>,
+    pub hif: &'a Hif<htc::Controller<P>>,
+    pub interrupts: &'a platform_irq::Armed,
+    pub device: &'a Device<Bound>,
+    pub umac: ce::UmacBindings<'a>,
+    pub lmac: &'a mut ce::LmacBindings,
+    pub storage: &'a mut ce::DatapathStorage,
+    pub hardware: &'a mut ce::DatapathHardware,
+}
 
 impl<P: htc::Protocol> Clone for Owner<P> {
     fn clone(&self) -> Self {
@@ -597,7 +677,7 @@ impl<P: htc::Protocol> Owner<P> {
         // Hold the original platform mapping only for the actual ring
         // initialization and worker registration. Preserve typed failures.
         let ready = self.0.resources.with(|armed| {
-            Ok(storage.initialize(interrupts, armed.mapping()?, controller, hif))
+            Ok(storage.initialize(interrupts, armed.fixed_mapping()?, controller, hif))
         })??;
         boot.confirm_hif(boot.identity(), ready)
             .map_err(Failure::Firmware)?;
@@ -864,8 +944,56 @@ impl<P: htc::Protocol> Owner<P> {
                 if !group.installed() {
                     return Ok(Progress::Wait);
                 }
-                state.stage = Stage::Runtime;
-                Ok(Progress::Runtime)
+                let State {
+                    storage, datapath, ..
+                } = &mut *state;
+                datapath.as_mut().ok_or(EINVAL)?.bind_origin(
+                    &self.0.resources,
+                    storage.read.as_ref().ok_or(EINVAL)?,
+                    group,
+                )?;
+                state.stage = Stage::WaitPools;
+                Ok(Progress::Advanced)
+            }
+            Stage::WaitPools => {
+                if group.pools().is_none() {
+                    return Ok(Progress::Wait);
+                }
+                let next = now();
+                // Native startup allocation retry budget, not a wire timeout.
+                state.stage = Stage::Refill {
+                    expires: next.checked_add(5_000).ok_or(EOVERFLOW)?,
+                    next,
+                };
+                Ok(Progress::Advanced)
+            }
+            Stage::Refill { expires, next } => {
+                if group.primed() {
+                    state.stage = Stage::Runtime;
+                    return Ok(Progress::Runtime);
+                }
+                let current = now();
+                if current >= expires {
+                    return Err(Failure::RefillTimeout);
+                }
+                if current < next {
+                    return Ok(Progress::Wait);
+                }
+                let progress = group.prime(128)?;
+                if group.primed() {
+                    return Ok(Progress::Advanced);
+                }
+                let next = if progress == Pending::Immediate {
+                    current
+                } else {
+                    current.checked_add(1).ok_or(EOVERFLOW)?
+                };
+                state.stage = Stage::Refill { expires, next };
+                Ok(if progress == Pending::Immediate {
+                    Progress::Advanced
+                } else {
+                    Progress::Wait
+                })
             }
             Stage::Runtime => Ok(Progress::Runtime),
         }
@@ -878,26 +1006,16 @@ impl<P: htc::Protocol> Owner<P> {
         } else {
             match state.stage {
                 Stage::Discovery { expires } => Some(expires),
+                Stage::Refill { expires, next } => Some(expires.min(next)),
                 _ => state.clock.deadline(),
             }
         }
     }
 
-    /// Borrow the original initialized inventory after the group accepted
-    /// WMI INIT and HTT version. The next runtime assembly must transfer
-    /// slots into retained worker owners before posting packet buffers or
-    /// publishing firmware LMAC setup. Never join callbacks under this lock.
-    pub(crate) fn with_runtime<R>(
-        &self,
-        f: impl FnOnce(
-            &htc::Controller<P>,
-            &Hif<htc::Controller<P>>,
-            &Arc<ce::ReadPointers>,
-            &platform_irq::Armed,
-            &mut ce::DatapathStorage,
-            &mut ce::DatapathHardware,
-        ) -> Result<R>,
-    ) -> Result<R> {
+    /// Borrow the original remaining ring claims under the device's
+    /// platform lease. Origin rings already belong to the shared pool;
+    /// do not create a replacement RX/idle/return owner. No callback joins.
+    pub(crate) fn with_runtime<R>(&self, f: impl FnOnce(Runtime<'_, P>) -> Result<R>) -> Result<R> {
         let mut state = self.0.state.lock();
         if state.stage != Stage::Runtime || state.closed {
             return Err(ENODEV);
@@ -905,23 +1023,28 @@ impl<P: htc::Protocol> Owner<P> {
         let State {
             controller,
             hif,
-            storage,
             interrupts,
             datapath,
             ..
         } = &mut *state;
         let Datapath {
-            storage: dp_storage,
+            storage,
             hardware,
+            umac,
+            lmac,
         } = datapath.as_mut().ok_or(EINVAL)?;
-        f(
-            controller,
-            hif.as_ref().ok_or(EINVAL)?,
-            storage.read.as_ref().ok_or(EINVAL)?,
-            interrupts.as_ref().ok_or(EINVAL)?,
-            dp_storage.as_mut().ok_or(EINVAL)?,
-            hardware.as_mut().ok_or(EINVAL)?,
-        )
+        self.0.resources.with(|armed| {
+            f(Runtime {
+                controller,
+                hif: hif.as_ref().ok_or(EINVAL)?,
+                interrupts: interrupts.as_ref().ok_or(EINVAL)?,
+                device: armed.bound(),
+                umac: umac.as_mut().ok_or(EINVAL)?.bind(armed.fixed_mapping()?)?,
+                lmac: lmac.as_mut().ok_or(EINVAL)?,
+                storage: storage.as_mut().ok_or(EINVAL)?,
+                hardware: hardware.as_mut().ok_or(EINVAL)?,
+            })
+        })
     }
 
     pub(super) fn with_interrupts<R>(

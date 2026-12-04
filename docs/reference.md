@@ -678,10 +678,31 @@ from all original radio witnesses. The native worker uses five-second
 WMI discovery/Unified Ready and three-second HTT version waits from
 `wmi.c`/`dp_htt.h`; command deadlines start at actual CE publication.
 Factory-test HTT metadata is V1 and normal metadata V2; RX decapsulation
-is an explicit policy. LMAC publication and actual runtime packet/NAPI
-assembly remain downstream of this barrier, not implied by WMI or HTT
-acknowledgment. Group SPT/PPT publication before INIT is a native ownership
-ordering decision requiring physical qualification.
+is an explicit policy. Group SPT/PPT publication before INIT is a native
+ownership ordering decision requiring physical qualification.
+
+After both firmware acknowledgments, the group's RX routing table is
+derived from the selected WMI PHY hardware-link IDs, not firmware pdev
+numbers or WSI indices. Each supported Wave 7 member contributes one
+host pdev (index zero); duplicate or out-of-range link IDs fault the
+group rather than silently overwrite the origin table. The original
+RXDMA refill cursor, SW2WBM link-return ring and idle banks transfer
+into retained per-origin slots. After every physical member contributes,
+the WLFW group installs the single shared RX pool using the same cookie
+directory, routing index and refill debt as runtime NAPI. Startup fills
+the ring to its usable capacity in bounded 128-buffer passes, with a
+five-second native allocation retry budget; no LMAC setup or upper-layer
+runtime assembly is authorized before the full group is primed.
+
+UMAC worker claims and the shared LMAC write-pointer owner survive across
+startup passes. The assembly callback receives the original bound device,
+remaining ring slots and persistent claims. Group recovery closes, drains
+and releases the actual pool or its partial origins through the existing
+WLFW group handle, not a separately captured pool snapshot. Unbound ring
+storage and the WRP owner remain with HIF until the group fence. Remaining
+device-local destination/TX/REO/monitor ownership, LMAC publication and
+NAPI admission follow this barrier; the startup callback does not prove
+that packets are operational.
 
 `dp_hw` requires the QMI-provided CMEM aperture and exact WMI hardware plan
 before programming cookie-conversion registers and four REO destination rings.
