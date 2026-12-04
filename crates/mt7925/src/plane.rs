@@ -14,6 +14,10 @@ use crate::{
 pub enum Error<E> {
     /// Control admission has closed for this epoch.
     Closed,
+    /// Operation requires ordinary admission, not a retained pause.
+    Paused,
+    /// Operation requires a paused interrupt/worker plane.
+    NotPaused,
     /// Stop requires closing a running epoch first.
     AdmissionOpen,
     /// WFDMA register or lifecycle failure.
@@ -57,6 +61,13 @@ pub struct Dispatch {
     pub schedule: [Option<Schedule>; 3],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Admission {
+    Open,
+    Paused,
+    Closed,
+}
+
 /// One owner of the remap registers, WFDMA lifecycle and poll handoff.
 ///
 /// All methods run under the adapter's single IRQ-safe lock. Submit any
@@ -68,7 +79,7 @@ pub struct Plane<B> {
     epoch: Epoch,
     registers: Registers<B>,
     dma: Controller,
-    closed: bool,
+    admission: Admission,
     queued: [Option<Ticket>; 3],
     active: [Option<Ticket>; 3],
 }
@@ -81,7 +92,7 @@ impl<B: mmio::Io> Plane<B> {
             epoch,
             registers,
             dma: Controller::new(),
-            closed: false,
+            admission: Admission::Open,
             queued: [None; 3],
             active: [None; 3],
         }
@@ -96,7 +107,13 @@ impl<B: mmio::Io> Plane<B> {
     /// Whether this epoch accepts new transactions.
     #[must_use = "do not submit work to a closed plane"]
     pub const fn is_closed(&self) -> bool {
-        self.closed
+        matches!(self.admission, Admission::Closed)
+    }
+
+    /// Whether ordinary interrupt and worker admission is temporarily paused.
+    #[must_use = "do not run descriptor callbacks while paused"]
+    pub const fn is_paused(&self) -> bool {
+        matches!(self.admission, Admission::Paused)
     }
 
     /// Current WFDMA state; not a platform DMA fence.
@@ -105,8 +122,8 @@ impl<B: mmio::Io> Plane<B> {
         self.dma.state()
     }
 
-    const fn require_open(&self) -> Result<(), Error<B::Error>> {
-        if self.closed {
+    const fn require_live(&self) -> Result<(), Error<B::Error>> {
+        if self.is_closed() {
             Err(Error::Closed)
         } else {
             Ok(())
@@ -118,7 +135,7 @@ impl<B: mmio::Io> Plane<B> {
     /// # Errors
     /// Interrupt or DMA register access failed.
     pub fn begin_stop(&mut self) -> Result<(), Error<B::Error>> {
-        if self.dma.state() == dma::State::Running && !self.closed {
+        if !self.is_closed() && (self.is_paused() || self.dma.state() == dma::State::Running) {
             return Err(Error::AdmissionOpen);
         }
         self.dma.begin_stop(&mut self.registers).map_err(Error::Dma)
@@ -143,7 +160,10 @@ impl<B: mmio::Io> Plane<B> {
         rings: [RingMemory; 5],
         force_reset: bool,
     ) -> Result<(), Error<B::Error>> {
-        self.require_open()?;
+        self.require_live()?;
+        if self.is_paused() {
+            return Err(Error::Paused);
+        }
         self.dma
             .configure(&mut self.registers, rings, force_reset)
             .map_err(Error::Dma)
@@ -154,7 +174,10 @@ impl<B: mmio::Io> Plane<B> {
     /// # Errors
     /// Closed epoch, invalid ring geometry, lifecycle or register failure.
     pub fn start(&mut self) -> Result<(), Error<B::Error>> {
-        self.require_open()?;
+        self.require_live()?;
+        if self.is_paused() {
+            return Err(Error::Paused);
+        }
         self.dma.start(&mut self.registers).map_err(Error::Dma)
     }
 
@@ -180,7 +203,7 @@ impl<B: mmio::Io> Plane<B> {
     /// # Errors
     /// Register failure or inconsistent DMA interrupt reservation.
     pub fn interrupt(&mut self) -> Result<Option<Dispatch>, Error<B::Error>> {
-        if self.closed || self.dma.state() != dma::State::Running {
+        if self.is_closed() || self.is_paused() || self.dma.state() != dma::State::Running {
             return Ok(None);
         }
         let interrupt = self
@@ -217,7 +240,10 @@ impl<B: mmio::Io> Plane<B> {
     /// # Errors
     /// The epoch is closed or the monotonic ticket space is exhausted.
     pub fn request_maintenance(&mut self) -> Result<Option<Schedule>, Error<B::Error>> {
-        self.require_open()?;
+        self.require_live()?;
+        if self.is_paused() {
+            return Ok(None);
+        }
         if self.dma.state() != dma::State::Running {
             return Err(Error::Dma(dma::Error::State(self.dma.state())));
         }
@@ -234,7 +260,7 @@ impl<B: mmio::Io> Plane<B> {
     /// # Errors
     /// Another callback is already active for the same group.
     pub const fn begin(&mut self, poll: Poll) -> Result<Option<Ticket>, Error<B::Error>> {
-        if self.closed {
+        if self.is_closed() || self.is_paused() {
             return Ok(None);
         }
         let index = poll.index();
@@ -264,7 +290,7 @@ impl<B: mmio::Io> Plane<B> {
             return Err(Error::WrongTicket);
         }
         self.active[index] = None;
-        if self.closed {
+        if self.is_closed() || self.is_paused() {
             return Ok(None);
         }
         if disposition != Disposition::Idle {
@@ -280,13 +306,79 @@ impl<B: mmio::Io> Plane<B> {
         Ok(next.and_then(|ticket| self.queue(ticket, false)))
     }
 
+    /// Temporarily mask IRQs and close worker admission. The adapter
+    /// synchronizes the IRQ and joins every in-flight callback before
+    /// disabling DMA. Unlike permanent close this retains all resources.
+    ///
+    /// # Errors
+    /// Wrong state or interrupt masking failed.
+    pub fn pause(&mut self) -> Result<(), Error<B::Error>> {
+        self.require_live()?;
+        if self.is_paused() || self.dma.state() != dma::State::Running {
+            return Err(Error::Dma(dma::Error::State(self.dma.state())));
+        }
+        self.admission = Admission::Paused;
+        self.queued = [None; 3];
+        self.dma
+            .close_interrupts(&mut self.registers)
+            .map_err(Error::Dma)
+    }
+
+    fn require_paused_joined(&self) -> Result<(), Error<B::Error>> {
+        self.require_live()?;
+        if !self.is_paused() {
+            return Err(Error::NotPaused);
+        }
+        if self.active.iter().any(Option::is_some) {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    /// Disable DMA without resetting pointers after joining paused workers.
+    ///
+    /// # Errors
+    /// Admission not paused, active worker or register failure.
+    pub fn begin_suspend(&mut self) -> Result<(), Error<B::Error>> {
+        self.require_paused_joined()?;
+        self.dma
+            .begin_suspend(&mut self.registers)
+            .map_err(Error::Dma)
+    }
+
+    /// Sample retentive DMA stop.
+    ///
+    /// # Errors
+    /// Admission not paused, active worker or register failure.
+    pub fn poll_suspended(&mut self) -> Result<bool, Error<B::Error>> {
+        self.require_paused_joined()?;
+        self.dma
+            .poll_suspended(&mut self.registers)
+            .map_err(Error::Dma)
+    }
+
+    /// Resume retained DMA after driver ownership returns. Submit all three
+    /// returned reservations under the plane lock before releasing it.
+    ///
+    /// # Errors
+    /// Admission not paused, active worker, lost retention or failed I/O.
+    pub fn resume_retained(&mut self) -> Result<[Option<Schedule>; 3], Error<B::Error>> {
+        self.require_paused_joined()?;
+        let tickets = self
+            .dma
+            .resume_retained(&mut self.registers)
+            .map_err(Error::Dma)?;
+        self.admission = Admission::Open;
+        Ok(tickets.map(|ticket| self.queue(ticket, false)))
+    }
+
     /// Close transaction and worker admission, discard pending reservations
     /// and mask device IRQ sources. In-flight callbacks remain joinable.
     ///
     /// # Errors
     /// Hardware interrupt masking failed; software admission remains closed.
     pub fn close(&mut self) -> Result<(), Error<B::Error>> {
-        self.closed = true;
+        self.admission = Admission::Closed;
         self.queued = [None; 3];
         if self.dma.state() == dma::State::Running {
             self.dma
@@ -309,7 +401,7 @@ impl<B: mmio::Io> boot::Control for Plane<B> {
         &mut self,
         operation: impl FnOnce(&mut Registers<B>, &mut Controller) -> Result<R, boot::Error<B::Error>>,
     ) -> Result<R, boot::Error<B::Error>> {
-        if self.closed {
+        if self.is_closed() {
             return Err(boot::Error::Closed);
         }
         operation(&mut self.registers, &mut self.dma)

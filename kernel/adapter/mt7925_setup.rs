@@ -16,7 +16,7 @@ use wireless_mt7925::{
     boot::{self, Boot, Time},
     device_config, dma, dma_link,
     firmware::PatchOutcome,
-    offchannel,
+    hif, offchannel,
     pci::{RingKind, RingMemory},
     plane, regulatory, ring, roc, rx, scan, scheduled,
     session::Epoch,
@@ -32,8 +32,8 @@ use super::{
     mt7925_inbox::{Events, Mailbox},
     mt7925_irq::{ControlPlane, Service},
     mt7925_offchannel::{self, Controller, EventRouter, Observer},
-    mt7925_pci::{ImageFailure, Images, Registered, Resources},
-    mt7925_service::Engine,
+    mt7925_pci::{CloseReport, ImageFailure, Images, Registered, Resources},
+    mt7925_service::{DataTx, Engine, HifFailure, Recovery},
 };
 
 pub(crate) type DataRing<T> = ring::Ring<HardwareRing, Slots<T>>;
@@ -124,12 +124,22 @@ pub(crate) enum Failure {
     Regulatory(regulatory::Failure<dma_link::Error<Error, Error>>),
     Offchannel(mt7925_offchannel::Failure),
     Start(super::mt7925_pci::StartFailure),
+    Hif(HifFailure),
+    Pause(CloseReport),
 }
 
 #[derive(Debug)]
 pub(crate) struct InitialRefill {
     pub(crate) mcu: rx::Refill<Error>,
     pub(crate) data: rx::Refill<Error>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PowerState {
+    Awake,
+    Sleeping,
+    HifResumePending,
+    Faulted,
 }
 
 /// PCI/firmware and control owner independent of the installed ring workers.
@@ -139,6 +149,8 @@ pub(crate) struct Context {
     pub(crate) mailbox: Arc<Mailbox>,
     receive_extent: NonZeroU16,
     boot: Boot,
+    hif: hif::Owner,
+    power: PowerState,
     images: Images,
     inventory: Option<device_config::Inventory>,
     radio: regulatory::Regulatory,
@@ -189,7 +201,132 @@ impl Context {
     }
 
     pub(crate) fn ready_for(&self, epoch: Epoch) -> bool {
-        self.boot.state() == boot::State::Ready && self.boot.epoch() == Some(epoch)
+        self.power == PowerState::Awake
+            && self.hif.state() == hif::State::Active
+            && self.boot.state() == boot::State::Ready
+            && self.boot.epoch() == Some(epoch)
+    }
+
+    /// Suspend a retained, firmware-ready device. Keep every DMA owner
+    /// allocated; the HIF event and idle WFDMA are not retirement fences.
+    ///
+    /// # Safety
+    /// The caller serializes the whole device against other lifecycle and
+    /// station operations, stops host queues and fences any old HIF result.
+    /// No new data owners may be constructed outside the gated TX service.
+    /// PCI configuration and bus power must remain accessible until return.
+    pub(crate) unsafe fn suspend<EV, S, T, F>(
+        &mut self,
+        engine: &Arc<Engine<EV, S, T, F>>,
+        registered: &Registered<Engine<EV, S, T, F>>,
+    ) -> core::result::Result<(), Failure>
+    where
+        EV: Events + Send + 'static,
+        S: ReceiveSink + Send + 'static,
+        T: DataTx,
+        F: Recovery,
+    {
+        if !self.ready_for(self.resources.epoch())
+            || !registered.matches(&self.control, engine)
+            || !engine.matches_mailbox(&self.mailbox)
+            || self.control.dma_state() != dma::State::Running
+            || self.offchannel.progress(&self.radio) != offchannel::Progress::Idle
+        {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        if let Err(error) = engine.suspend_hif(&mut self.hif) {
+            if !engine.ordinary_admitted() {
+                self.power = PowerState::Faulted;
+            }
+            return Err(Failure::Hif(error));
+        }
+        // Every subsequent failure retains closed submission and requires
+        // recovery; don't pretend a partial suspend is an awake device.
+        self.power = PowerState::Faulted;
+        let pause = registered.pause_and_join();
+        if !pause.succeeded() {
+            return Err(Failure::Pause(pause));
+        }
+        self.control.begin_suspend().map_err(Failure::Plane)?;
+        let mut time = LinuxTime;
+        let deadline = time.now_ms().saturating_add(100);
+        loop {
+            if self.control.poll_suspended().map_err(Failure::Plane)? {
+                break;
+            }
+            if time.now_ms() >= deadline {
+                return Err(Failure::StopTimeout);
+            }
+            time.sleep_ms(1);
+        }
+        self.boot
+            .release_to_firmware(&mut ControlPlane::port(&self.control), &mut time)
+            .map_err(Failure::Boot)?;
+        self.power = PowerState::Sleeping;
+        Ok(())
+    }
+
+    /// Resume the same firmware epoch only if all retained ring configuration
+    /// survives. Missing retention requires a real recovery/new epoch.
+    ///
+    /// # Safety
+    /// The caller retains the original device serialization and IRQ/ring
+    /// owners, restores PCI access and fences old HIF results. Keep host
+    /// network queues stopped until this operation succeeds.
+    pub(crate) unsafe fn resume<EV, S, T, F>(
+        &mut self,
+        engine: &Arc<Engine<EV, S, T, F>>,
+        registered: &Registered<Engine<EV, S, T, F>>,
+    ) -> core::result::Result<(), Failure>
+    where
+        EV: Events + Send + 'static,
+        S: ReceiveSink + Send + 'static,
+        T: DataTx,
+        F: Recovery,
+    {
+        if !registered.matches(&self.control, engine)
+            || !engine.matches_mailbox(&self.mailbox)
+            || !matches!(
+                self.power,
+                PowerState::Sleeping | PowerState::HifResumePending
+            )
+            || self.hif.state() != hif::State::Suspended
+        {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        if self.power == PowerState::Sleeping {
+            self.power = PowerState::Faulted;
+            let mut port = ControlPlane::port(&self.control);
+            self.boot
+                .regain_from_firmware(&mut port, &mut LinuxTime, self.resources.aspm())
+                .map_err(Failure::Boot)?;
+            registered.resume_retained().map_err(Failure::Plane)?;
+            self.boot
+                .resume_after_dma(&mut port)
+                .map_err(Failure::Boot)?;
+            self.power = PowerState::HifResumePending;
+        }
+        match engine.resume_hif(&mut self.hif) {
+            Ok(()) => {
+                self.power = PowerState::Awake;
+                Ok(())
+            }
+            Err(error) => {
+                if !matches!(
+                    &error,
+                    HifFailure::Protocol(hif::Failure::Transaction(
+                        wireless_mt7925::transport::EventFailure::Transport(
+                            wireless_mt7925::transport::Error::Publication(
+                                wireless_mt7925::transport::Publication::Unpublished(_)
+                            ) | wireless_mt7925::transport::Error::ClockOverflow
+                        )
+                    ))
+                ) {
+                    self.power = PowerState::Faulted;
+                }
+                Err(Failure::Hif(error))
+            }
+        }
     }
 
     pub(crate) fn clear_station_counters(
@@ -470,6 +607,8 @@ impl<T> PreparedDevice<T> {
                 mailbox,
                 receive_extent: limits.extent,
                 boot: Boot::new(epoch.device),
+                hif: hif::Owner::new(epoch, hif::Interface::Pcie),
+                power: PowerState::Awake,
                 images,
                 inventory: None,
                 radio: regulatory::Regulatory::new(epoch),

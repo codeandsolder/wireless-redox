@@ -379,10 +379,30 @@ impl<S: Service> Registered<S> {
         })
     }
 
+    pub(crate) fn matches(&self, control: &Arc<ControlPlane>, service: &Arc<S>) -> bool {
+        Arc::ptr_eq(&self.control, control) && self.registration.handler().matches_service(service)
+    }
+
+    /// Preserve the IRQ registration and mailbox, but stop all callbacks.
+    pub(crate) fn pause_and_join(&self) -> CloseReport {
+        let masking = self.control.pause().err();
+        let synchronization = self.registration.try_synchronize().err();
+        let joining = self.registration.handler().join_quiesced().err();
+        CloseReport {
+            masking,
+            synchronization,
+            joining,
+        }
+    }
+
+    pub(crate) fn resume_retained(&self) -> core::result::Result<(), plane::Error<Error>> {
+        self.registration.handler().resume_retained()
+    }
+
     pub(crate) fn close_and_join(&self) -> CloseReport {
         let masking = self.control.close().err();
         let synchronization = self.registration.try_synchronize().err();
-        let joining = self.registration.handler().join_closed().err();
+        let joining = self.registration.handler().join_quiesced().err();
         CloseReport {
             masking,
             synchronization,

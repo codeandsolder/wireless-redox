@@ -255,3 +255,257 @@ fn failed_firmware_fence_faults_even_idle_session() -> Result<(), Error<u8>> {
     );
     Ok(())
 }
+
+mod hif {
+    use super::*;
+    use wireless_mt7925::hif::{self, Basic, Failure, Interface, Owner, State};
+    use wireless_mt7925::transport::EventFailure;
+
+    fn body(suspended: bool, tx: u8, rx: u8) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[6] = 20;
+        bytes[8] = 7;
+        bytes[16] = 2;
+        bytes[17] = tx;
+        bytes[18] = rx;
+        bytes[19] = u8::from(suspended);
+        bytes
+    }
+
+    fn result(payload: &[u8]) -> Frame {
+        let mut frame = packet(0, 4);
+        frame.data.truncate(44);
+        frame.data[36] = hif::EVENT;
+        frame.data.extend_from_slice(payload);
+        frame
+    }
+
+    fn check<T, E: core::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
+        result.map_err(|error| format!("{error:?}"))
+    }
+
+    #[test]
+    fn exact_requests_and_complete_event_geometry() {
+        for interface in [Interface::Sdio, Interface::Usb, Interface::Pcie] {
+            for suspend in [false, true] {
+                assert_eq!(
+                    hif::request(interface, suspend),
+                    [
+                        interface as u8,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        12,
+                        0,
+                        u8::from(suspend),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0
+                    ]
+                );
+            }
+        }
+        let bytes = body(true, 2, 2);
+        let expected = Basic {
+            cid: 7,
+            status: 0,
+            interface: 2,
+            tx: 2,
+            rx: 2,
+            suspended: true,
+        };
+        assert_eq!(hif::decode(&bytes), Ok(expected));
+        for n in 0..bytes.len() {
+            assert!(hif::decode(&bytes[..n]).is_err());
+        }
+        let mut extended = bytes.to_vec();
+        extended.extend([1, 0, 6, 0, 17, 18]);
+        assert_eq!(hif::decode(&extended), Ok(expected));
+        extended.extend_from_slice(&bytes[4..]);
+        assert_eq!(hif::decode(&extended), Err(hif::Error::BasicCount));
+        let mut trailing = bytes.to_vec();
+        trailing.push(0);
+        assert!(hif::decode(&trailing).is_err());
+        let mut flag = bytes;
+        flag[19] = 2;
+        assert_eq!(hif::decode(&flag), Err(hif::Error::Flag));
+    }
+
+    #[test]
+    fn qualified_suspend_and_resume_preserve_other_events() -> Result<(), String> {
+        let mut link = Mock::default();
+        let mut old = result(&body(true, 2, 2));
+        old.epoch.generation = NonZeroU64::MIN.saturating_add(1);
+        let mut solicited = result(&body(true, 2, 2));
+        solicited.data[38] = 0;
+        link.queue
+            .extend([old, solicited, packet(0, 4), result(&body(true, 2, 2))]);
+        let mut session = Session::new(EPOCH);
+        let mut owner = Owner::new(EPOCH, Interface::Pcie);
+        let mut scratch = [0; 128];
+        {
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            check(owner.transition(&mut transport, true))?;
+            assert_eq!(owner.state(), State::Suspended);
+            assert!(transport.is_idle());
+            assert_eq!(
+                owner.transition(&mut transport, true),
+                Err(Failure::Admission(hif::Error::State))
+            );
+        }
+        link.queue.push_back(result(&body(false, 1, 0)));
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        check(owner.transition(&mut transport, false))?;
+        assert_eq!(owner.state(), State::Active);
+        assert_eq!(link.events, [9]);
+        assert_eq!(link.deadlines, [3000, 3000, 3000, 3000, 3004]);
+        assert_eq!(link.writes.len(), 2);
+        assert_eq!(link.writes[0].0, RingKind::TxMcu);
+        assert_eq!(link.writes[0].1[34], 7);
+        assert_eq!(link.writes[0].2, hif::request(Interface::Pcie, true));
+        assert_eq!(link.writes[1].2, hif::request(Interface::Pcie, false));
+        Ok(())
+    }
+
+    #[test]
+    fn every_traffic_status_must_report_idle_for_suspend() {
+        for tx in 0..=u8::MAX {
+            for rx in 0..=u8::MAX {
+                let basic = Basic {
+                    cid: 7,
+                    status: 0,
+                    interface: 2,
+                    tx,
+                    rx,
+                    suspended: true,
+                };
+                let expected = if tx == 2 && rx == 2 {
+                    Ok(())
+                } else {
+                    Err(hif::Error::Traffic { tx, rx })
+                };
+                assert_eq!(basic.confirm(Interface::Pcie, true), expected);
+                assert_eq!(
+                    Basic {
+                        suspended: false,
+                        ..basic
+                    }
+                    .confirm(Interface::Pcie, false),
+                    Ok(())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_hif_evidence_faults_owner_and_transport() {
+        let idle = body(true, 2, 2);
+        for (index, value, expected) in [
+            (8, 0, hif::Error::Identity),
+            (12, 1, hif::Error::Status(1)),
+            (16, 1, hif::Error::Identity),
+            (17, 1, hif::Error::Traffic { tx: 1, rx: 2 }),
+            (18, 1, hif::Error::Traffic { tx: 2, rx: 1 }),
+            (19, 0, hif::Error::Direction),
+            (19, 2, hif::Error::Flag),
+        ] {
+            let mut bytes = idle;
+            bytes[index] = value;
+            let mut link = Mock::default();
+            link.queue.push_back(result(&bytes));
+            let mut owner = Owner::new(EPOCH, Interface::Pcie);
+            let mut session = Session::new(EPOCH);
+            let mut scratch = [0; 128];
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            assert_eq!(
+                owner.transition(&mut transport, true),
+                Err(Failure::Transaction(EventFailure::Rejected(expected)))
+            );
+            assert_eq!(owner.state(), State::Faulted);
+            assert!(!transport.is_idle());
+            assert_eq!(
+                transport.send(CMD, &[]),
+                Err(Error::Session(session::Error::RecoveryRequired))
+            );
+        }
+    }
+
+    #[test]
+    fn unpublished_hif_retry_and_ambiguous_fault() -> Result<(), String> {
+        let mut owner = Owner::new(EPOCH, Interface::Pcie);
+        let mut session = Session::new(EPOCH);
+        let mut scratch = [0; 128];
+        let mut link = Mock {
+            publication: Some(Publication::Unpublished(7)),
+            ..Mock::default()
+        };
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert_eq!(
+            owner.transition(&mut transport, true),
+            Err(Failure::Transaction(EventFailure::Transport(
+                Error::Publication(Publication::Unpublished(7))
+            )))
+        );
+        assert_eq!(owner.state(), State::Active);
+        assert!(transport.is_idle());
+        link.queue.push_back(result(&body(true, 2, 2)));
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        check(owner.transition(&mut transport, true))?;
+        link.publication = Some(Publication::Unpublished(8));
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert!(owner.transition(&mut transport, false).is_err());
+        assert_eq!(owner.state(), State::Suspended);
+        assert!(transport.is_idle());
+        link.publication = Some(Publication::Ambiguous(9));
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert_eq!(
+            owner.transition(&mut transport, false),
+            Err(Failure::Transaction(EventFailure::Transport(
+                Error::Publication(Publication::Ambiguous(9))
+            )))
+        );
+        assert_eq!(owner.state(), State::Faulted);
+        assert!(!transport.is_idle());
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_and_wrong_epoch_do_not_admit_hif() {
+        let mut owner = Owner::new(EPOCH, Interface::Pcie);
+        let mut scratch = [0; 128];
+        let mut link = Mock::default();
+        let mut session = Session::new(Epoch {
+            generation: NonZeroU64::MIN.saturating_add(1),
+            ..EPOCH
+        });
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert_eq!(
+            owner.transition(&mut transport, true),
+            Err(Failure::Admission(hif::Error::Epoch))
+        );
+        assert_eq!(link.writes.len(), 0);
+        let mut session = Session::new(EPOCH);
+        let mut unrelated = packet(0, 4);
+        unrelated.delay = 1500;
+        let mut late = result(&body(true, 2, 2));
+        late.delay = 1500;
+        link.queue.extend([unrelated, late]);
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        assert_eq!(
+            owner.transition(&mut transport, true),
+            Err(Failure::Transaction(EventFailure::Transport(
+                Error::Timeout
+            )))
+        );
+        assert_eq!(owner.state(), State::Faulted);
+        assert!(!transport.is_idle());
+        assert_eq!(link.deadlines, [3000, 3000]);
+        assert_eq!(link.events, [9]);
+    }
+}

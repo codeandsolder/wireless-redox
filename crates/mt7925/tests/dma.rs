@@ -344,6 +344,101 @@ fn unexpected_dma_restart_faults_before_programming_rings() -> Result<(), String
     Ok(())
 }
 
+fn suspended() -> Result<(Controller, Registers<Mock>), String> {
+    let (mut ctrl, mut regs) = running()?;
+    // Exercise nonzero, wrapped cursors, not just the startup inventory.
+    regs = mutate(regs, |bus| {
+        for ring in wireless_mt7925::pci::RINGS {
+            let spec = ring.spec();
+            bus.set(spec.registers.cpu_index, 7);
+            bus.set(spec.registers.dma_index, 5);
+        }
+    });
+    check(ctrl.close_interrupts(&mut regs))?;
+    check(ctrl.begin_suspend(&mut regs))?;
+    assert!(check(ctrl.poll_suspended(&mut regs))?);
+    Ok((ctrl, regs))
+}
+
+#[test]
+fn retained_suspend_never_resets_live_indices() -> Result<(), String> {
+    let (mut ctrl, mut regs) = running()?;
+    check(ctrl.close_interrupts(&mut regs))?;
+    regs = mutate(regs, |bus| bus.set(GLOBAL, bus.get(GLOBAL) | 2 | 8));
+    check(ctrl.begin_suspend(&mut regs))?;
+    assert_eq!(ctrl.state(), State::Suspending);
+    assert!(!check(ctrl.poll_suspended(&mut regs))?);
+    regs = mutate(regs, |bus| bus.set(GLOBAL, bus.get(GLOBAL) & !(2 | 8)));
+    assert!(check(ctrl.poll_suspended(&mut regs))?);
+    assert_eq!(ctrl.state(), State::Suspended);
+    let mut regs = mutate(regs, |bus| bus.events.clear());
+    let tickets = check(ctrl.resume_retained(&mut regs))?;
+    assert_eq!(ctrl.state(), State::Running);
+    assert_eq!(tickets.map(|ticket| ticket.poll), Poll::ALL);
+    let bus = regs.into_backend();
+    assert_eq!(bus.get(GLOBAL) & 5, 5);
+    assert_eq!(bus.get(ENABLE), ALL & !(RX_DATA | RX_MCU));
+    assert_eq!(bus.get(OUTER), 0xff);
+    assert!(bus.events.iter().all(|event| !matches!(event, Event::Write(offset, _) if *offset == 0xd_420c || *offset == 0xd_4280 || wireless_mt7925::pci::RINGS.iter().any(|kind| {
+        let r = kind.spec().registers;
+        [r.descriptor_base, r.count, r.cpu_index, r.dma_index].contains(offset)
+    }))));
+    Ok(())
+}
+
+#[test]
+fn changed_retention_never_enables_dma() -> Result<(), String> {
+    let mut changes = vec![(0x2120, 0), (GLOBAL, 0), (GLOBAL, 5)];
+    for kind in wireless_mt7925::pci::RINGS {
+        let r = kind.spec().registers;
+        changes.extend([
+            (r.descriptor_base, 0),
+            (r.count, 1),
+            (r.cpu_index, 8),
+            (r.dma_index, 6),
+        ]);
+    }
+    for (offset, value) in changes {
+        let (mut ctrl, regs) = suspended()?;
+        let mut regs = mutate(regs, |bus| {
+            bus.set(offset, value);
+            bus.events.clear();
+        });
+        assert_eq!(ctrl.resume_retained(&mut regs), Err(Error::RetentionLost));
+        assert_eq!(ctrl.state(), State::Faulted);
+        let bus = regs.into_backend();
+        assert_eq!(bus.get(ENABLE), 0);
+        assert_eq!(bus.get(OUTER), 0);
+        assert!(
+            bus.events
+                .iter()
+                .all(|event| !matches!(event, Event::Write(GLOBAL, value) if value & 5 != 0))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn resume_io_failures_fault_and_mask() -> Result<(), String> {
+    let (mut ctrl, regs) = suspended()?;
+    let mut regs = mutate(regs, |bus| bus.events.clear());
+    check(ctrl.resume_retained(&mut regs))?;
+    let accesses = regs.into_backend().events.len();
+    for fail_at in 0..accesses {
+        let (mut ctrl, regs) = suspended()?;
+        let mut regs = mutate(regs, |bus| {
+            bus.events.clear();
+            bus.fail_at = Some(fail_at);
+        });
+        assert!(ctrl.resume_retained(&mut regs).is_err());
+        assert_eq!(ctrl.state(), State::Faulted);
+        let bus = regs.into_backend();
+        assert_eq!(bus.get(ENABLE), 0);
+        assert_eq!(bus.get(OUTER), 0);
+    }
+    Ok(())
+}
+
 mod plane {
     use super::*;
     use std::{cell::RefCell, num::NonZeroU64, rc::Rc};
@@ -532,6 +627,44 @@ mod plane {
         assert_eq!(check(plane.finish(second, Disposition::Idle))?, None);
         check(plane.close())?;
         assert_eq!(plane.request_maintenance(), Err(PlaneError::Closed));
+        Ok(())
+    }
+
+    #[test]
+    fn pause_joins_active_callbacks_and_resume_kicks_every_group() -> Result<(), String> {
+        let (mut plane, bus) = setup()?;
+        inject(&mut plane, &bus, RX_MCU | RX_DATA | (1 << 4), false)?;
+        let rx = check(plane.begin(Poll::RxMcu))?.ok_or("RX ticket")?;
+        check(plane.pause())?;
+        assert!(plane.is_paused());
+        assert!(!plane.is_closed());
+        assert_eq!(plane.begin_suspend(), Err(PlaneError::Busy));
+        assert_eq!(check(plane.interrupt())?, None);
+        assert_eq!(check(plane.request_maintenance())?, None);
+        assert_eq!(check(plane.begin(Poll::RxData))?, None);
+        assert_eq!(check(plane.finish(rx, Disposition::More))?, None);
+        assert_eq!(plane.begin_stop(), Err(PlaneError::AdmissionOpen));
+        check(plane.begin_suspend())?;
+        assert!(check(plane.poll_suspended())?);
+        assert_eq!(
+            check(plane.resume_retained())?,
+            Poll::ALL.map(|poll| Some(Schedule {
+                poll,
+                delayed: false
+            }))
+        );
+        assert!(!plane.is_paused());
+        assert_eq!(
+            plane.finish(rx, Disposition::Idle),
+            Err(PlaneError::WrongTicket)
+        );
+        for poll in Poll::ALL {
+            let ticket = check(plane.begin(poll))?.ok_or("resume ticket")?;
+            assert_ne!(ticket, rx);
+            assert_eq!(check(plane.finish(ticket, Disposition::Idle))?, None);
+        }
+        assert_eq!(bus.0.borrow().get(ENABLE), ALL);
+        assert_eq!(bus.0.borrow().get(OUTER), 0xff);
         Ok(())
     }
 }

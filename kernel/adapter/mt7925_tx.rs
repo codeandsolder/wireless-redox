@@ -166,6 +166,24 @@ impl<T, C: Completions<T>> TxService<T, C> {
 }
 
 impl<T: Send + 'static, C: Completions<T>> DataTx for Arc<TxService<T, C>> {
+    fn pause_empty(&self) -> Result {
+        self.queue
+            .lock()
+            .as_mut()
+            .ok_or(ENODEV)?
+            .pause_empty()
+            .map_err(|error| if error == tx::Error::Busy { EBUSY } else { EIO })
+    }
+
+    fn resume_empty(&self) -> Result {
+        self.queue
+            .lock()
+            .as_mut()
+            .ok_or(ENODEV)?
+            .resume_empty()
+            .map_err(|_| EIO)
+    }
+
     fn reap(&self, budget: usize) -> Result<Disposition> {
         for _ in 0..budget {
             let progress = {

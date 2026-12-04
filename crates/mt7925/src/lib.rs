@@ -17,6 +17,7 @@ pub mod dma;
 pub mod dma_link;
 pub mod eeprom;
 pub mod firmware;
+pub mod hif;
 pub mod inbox;
 pub mod key;
 pub mod mac_rx;

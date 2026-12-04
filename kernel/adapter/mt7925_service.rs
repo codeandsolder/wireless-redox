@@ -8,7 +8,8 @@ use kernel::{
 };
 use wireless_mt7925::{
     dma::Poll,
-    dma_link::{DmaLink, Owners},
+    dma_link::{self, DmaLink, Owners},
+    hif,
     inbox::Progress,
     pci::RingKind,
     plane::Disposition,
@@ -65,6 +66,7 @@ pub(crate) struct Commands<E> {
     resources: CommandResources<E>,
     mcu: CommandRing,
     firmware: CommandRing,
+    ordinary: bool,
 }
 
 impl<E: Events> Commands<E> {
@@ -86,12 +88,13 @@ impl<E: Events> Commands<E> {
             resources,
             mcu,
             firmware,
+            ordinary: true,
         })
     }
 
     /// The caller serializes the whole command, including sleepable waits.
     /// No response can escape the persistent scratch buffer's lifetime.
-    pub(crate) fn with_transport<R>(
+    fn with_transport<R>(
         &mut self,
         operation: impl FnOnce(&mut NativeTransport<'_, '_, '_, '_, E>) -> R,
     ) -> Result<R> {
@@ -175,12 +178,20 @@ pub(crate) struct Rings<E, S> {
 /// It must be bounded and must not wait for a synchronous MCU response.
 pub(crate) trait DataTx: Send + Sync + 'static {
     fn reap(&self, budget: usize) -> Result<Disposition>;
+    fn pause_empty(&self) -> Result;
+    fn resume_empty(&self) -> Result;
 }
 
 /// Recovery notification may run in hard IRQ context; schedule recovery
 /// without sleeping or synchronously joining the callback.
 pub(crate) trait Recovery: Send + Sync + 'static {
     fn fault(&self, fault: Fault);
+}
+
+#[derive(Debug)]
+pub(crate) enum HifFailure {
+    Kernel(Error),
+    Protocol(hif::Failure<dma_link::Error<Error, Error>>),
 }
 
 /// Independent command and RX locks. RX never waits for the command lock,
@@ -263,10 +274,76 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
     ) -> Result<R> {
         let mut commands = self.commands.lock();
         let commands = commands.as_mut().ok_or(ENODEV)?;
+        if !commands.ordinary {
+            return Err(EBUSY);
+        }
         if !matches(&commands.resources.events) {
             return Err(EINVAL);
         }
         commands.with_transport(operation)
+    }
+
+    /// Close ordinary MCU and data publication atomically under their
+    /// respective owners before asking firmware to suspend HIF. Completion
+    /// workers remain live to deliver the asynchronous event.
+    pub(crate) fn suspend_hif(&self, owner: &mut hif::Owner) -> core::result::Result<(), HifFailure>
+    where
+        T: DataTx,
+    {
+        let mut slot = self.commands.lock();
+        let commands = slot.as_mut().ok_or(HifFailure::Kernel(ENODEV))?;
+        if !commands.ordinary {
+            return Err(HifFailure::Kernel(EBUSY));
+        }
+        self.tx.pause_empty().map_err(HifFailure::Kernel)?;
+        commands.ordinary = false;
+        let result = commands
+            .with_transport(|transport| owner.transition(transport, true))
+            .map_err(HifFailure::Kernel)
+            .and_then(|result| result.map_err(HifFailure::Protocol));
+        // A definitely unpublished failure did not change firmware HIF.
+        // Restore the original admission only if both owners agree.
+        if result.is_err()
+            && owner.state() == hif::State::Active
+            && commands.resources.session.is_idle()
+            && !self.mailbox.is_closed()
+        {
+            self.tx.resume_empty().map_err(HifFailure::Kernel)?;
+            commands.ordinary = true;
+        }
+        result
+    }
+
+    /// Issue HIF resume over the restored command ring. Reopen ordinary
+    /// publication only after firmware confirms resumption.
+    pub(crate) fn resume_hif(&self, owner: &mut hif::Owner) -> core::result::Result<(), HifFailure>
+    where
+        T: DataTx,
+    {
+        let mut slot = self.commands.lock();
+        let commands = slot.as_mut().ok_or(HifFailure::Kernel(ENODEV))?;
+        if commands.ordinary {
+            return Err(HifFailure::Kernel(EINVAL));
+        }
+        commands
+            .with_transport(|transport| owner.transition(transport, false))
+            .map_err(HifFailure::Kernel)?
+            .map_err(HifFailure::Protocol)?;
+        self.tx.resume_empty().map_err(HifFailure::Kernel)?;
+        commands.ordinary = true;
+        Ok(())
+    }
+
+    pub(crate) fn matches_mailbox(&self, mailbox: &Arc<Mailbox>) -> bool {
+        Arc::ptr_eq(&self.mailbox, mailbox)
+    }
+
+    pub(crate) fn ordinary_admitted(&self) -> bool {
+        self.commands
+            .lock()
+            .as_ref()
+            .is_some_and(|commands| commands.ordinary && commands.resources.session.is_idle())
+            && !self.mailbox.is_closed()
     }
 
     fn receive(&self, state: &Mutex<Option<Receive<S>>>) -> Result<Pass> {
