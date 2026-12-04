@@ -330,7 +330,11 @@ impl<'a> Bss<'a> {
     /// Wrong broadcast owner, operation, BSS state or record order.
     pub fn basic(&mut self, registry: &Registry, basic: BasicBss) -> Result<(), Error> {
         if registry.target(self.target.ticket())? != self.target
-            || registry.interface(basic.broadcast)?.0 != self.target.interface()
+            || !(basic.broadcast == self.target.interface()
+                || registry.record(basic.broadcast)?.kind
+                    == Kind::Broadcast {
+                        interface: self.target.interface(),
+                    })
             || registry.interface(basic.station)?.0 != self.target.interface()
             || matches!(self.target.kind(), Kind::Peer { .. })
                 && basic.station != self.target.station()
@@ -342,7 +346,12 @@ impl<'a> Bss<'a> {
         }
         if basic.state == BssState::Connected && !unicast(basic.bssid)
             || self.target.ticket().operation() == Operation::Remove
+                && !matches!(self.target.kind(), Kind::Broadcast { .. })
                 && basic.state != BssState::Inactive
+            || matches!(self.target.kind(), Kind::Broadcast { .. })
+                && (basic.state == BssState::Inactive
+                    || (basic.broadcast == self.target.station())
+                        == (self.target.ticket().operation() == Operation::Remove))
             || basic.connection == Connection::Broadcast
             || self.target.ticket().operation() == Operation::Install
                 && basic.state == BssState::Inactive
@@ -350,7 +359,15 @@ impl<'a> Bss<'a> {
             return Err(Error::Geometry);
         }
         let mut body = [0; 28];
-        body[0] = u8::from(basic.state != BssState::Inactive);
+        // The client/IBSS firmware BSS remains active during disconnect;
+        // DEV_INFO deactivation completes interface deletion.
+        body[0] = u8::from(
+            basic.state != BssState::Inactive
+                || matches!(
+                    basic.connection,
+                    Connection::InfrastructureStation | Connection::P2pClient | Connection::AdHoc
+                ),
+        );
         body[1] = self.selectors.own_mac;
         body[2] = self.selectors.hardware_bss();
         body[3] = self.selectors.radio();
@@ -910,6 +927,9 @@ impl<'a> Sta<'a> {
     /// # Errors
     /// Invalid selectors or insufficient storage.
     pub fn new(target: Target, selectors: Selectors, output: &'a mut [u8]) -> Result<Self, Error> {
+        if matches!(target.kind(), Kind::Broadcast { .. }) {
+            return Err(Error::Target);
+        }
         selectors.validate()?;
         let wlan = target.station().wlan.to_le_bytes();
         let muar = if matches!(target.kind(), Kind::Interface { .. }) {
@@ -1337,6 +1357,13 @@ impl<'a> Plan<'a> {
                     && requests[..requests.len() - 2]
                         .iter()
                         .all(|request| request.form == Form::Station)
+            }
+            (Kind::Broadcast { .. }, Operation::Install | Operation::Remove) => {
+                requests.len() == 1
+                    && matches!(
+                        first,
+                        Form::Bss(Some(BssState::Connected | BssState::Disconnected))
+                    )
             }
             (Kind::Peer { .. }, Operation::Install) => {
                 requests.len() <= 2

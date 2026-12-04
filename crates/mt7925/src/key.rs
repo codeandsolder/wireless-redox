@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Connac3 `KEY_V3` data-key programming across exact station incarnations.
+//!
+//! The reference firmware interface removes a key by WCID and key type,
+//! not by a populated key index. Keep one offloaded data key per scope;
+//! management integrity keys remain host-owned. A reinstallation must
+//! not reset firmware TX packet numbers or host replay floors.
+
+use wireless_mac80211::rx_security::{
+    self, Algorithm, Identity, Keys, Operation, Outcome, Phase, Scope,
+};
+
+use crate::{
+    control::STATION,
+    mcu::Response,
+    session::{Epoch, Reply},
+    station::{self, Kind, Registry},
+    status::{STATION_COUNT, Station},
+    transport::{self, Link, Publication, SessionTransport},
+};
+
+/// Eight-byte station request header and packed 68-byte `KEY_V3` TLV.
+pub const PAYLOAD_LEN: usize = 76;
+
+/// Negotiated addresses and selector for an exact peer or local BSS link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Binding {
+    /// Original peer WCID, or interface WCID for a local group TX key.
+    pub station: Station,
+    /// Peer link address, or local BSSID for a group TX key.
+    pub address: [u8; 6],
+    /// BSS address used for group-key commands.
+    pub bssid: [u8; 6],
+    /// Own MAC index in the station request.
+    pub own_mac: u8,
+}
+
+impl Binding {
+    fn validate(self) -> Result<(), Error> {
+        if self.own_mac >= 64 || !unicast(self.address) || !unicast(self.bssid) {
+            return Err(Error::Geometry);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Target {
+    station: Station,
+    bss: u8,
+    muar: u8,
+    address: [u8; 6],
+    pairwise: bool,
+}
+
+impl Target {
+    fn encode(
+        self,
+        phase: Phase,
+        algorithm: Algorithm,
+        index: u8,
+        material: &[u8],
+        output: &mut [u8; PAYLOAD_LEN],
+    ) {
+        output.fill(0);
+        let [lo, hi] = self.station.wlan.to_le_bytes();
+        output[..8].copy_from_slice(&[self.bss, lo, 1, 0, 1, self.muar, hi, 0]);
+        output[8..12].copy_from_slice(&[0x27, 0, 68, 0]);
+        output[13] = u8::from(self.pairwise);
+        output[14] = u8::from(self.pairwise);
+        output[16..22].copy_from_slice(&self.address);
+        output[22] = self.bss;
+        output[26] = lo;
+        output[27] = 1;
+        if matches!(phase, Phase::Installing | Phase::Extending) {
+            output[12] = 1;
+            output[23] = match algorithm {
+                Algorithm::Tkip => 2,
+                Algorithm::Ccmp128 => 4,
+                Algorithm::Ccmp256 => 10,
+                Algorithm::Gcmp128 => 11,
+                Algorithm::Gcmp256 => 12,
+            };
+            output[24] = index;
+            output[25] = match algorithm {
+                Algorithm::Ccmp128 | Algorithm::Gcmp128 => 16,
+                _ => 32,
+            };
+            output[28..28 + material.len()].copy_from_slice(material);
+            if algorithm == Algorithm::Tkip {
+                output[44..52].copy_from_slice(&material[24..32]);
+                output[52..60].copy_from_slice(&material[16..24]);
+            }
+        }
+        // The reference leaves RSC zero. RX replay is host-owned, and a
+        // previously installed key is never reprogrammed by this backend.
+    }
+}
+
+/// Invalid key operation or topology.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Shared MAC key state rejected the operation.
+    Key(rx_security::Error),
+    /// Original station identity is no longer present.
+    Registry(station::Error),
+    /// Incomplete, duplicate, stale or non-quiesced link inventory.
+    Inventory,
+    /// Invalid address or own-MAC selector.
+    Geometry,
+    /// More than one data key would be live in the hardware scope.
+    MultipleKeys,
+    /// Firmware TX PN restoration has not been qualified.
+    Reinstall,
+    /// A target already holds a different hardware key or has lost coverage.
+    Coverage,
+}
+
+impl From<rx_security::Error> for Error {
+    fn from(error: rx_security::Error) -> Self {
+        Self::Key(error)
+    }
+}
+impl From<station::Error> for Error {
+    fn from(error: station::Error) -> Self {
+        Self::Registry(error)
+    }
+}
+
+fn unicast(address: [u8; 6]) -> bool {
+    address[0] & 1 == 0 && address != [0; 6]
+}
+
+/// One complete key transaction. It contains identities and addresses,
+/// never key material. The association owner serializes topology and
+/// ensures TX, RX, reorder and deferred completion quiescence.
+#[derive(Debug)]
+pub struct Batch {
+    epoch: Epoch,
+    operation: Operation,
+    phase: Phase,
+    targets: [Option<Target>; STATION_COUNT],
+    affected: [Option<Station>; STATION_COUNT],
+}
+
+impl Batch {
+    /// Resolve all pairwise links, or the interface and its optional BMC
+    /// alias for a group key. Receive-only group scopes are tied to the
+    /// associated remote peer; local transmit groups use the interface's
+    /// incarnation for both scope identifiers.
+    ///
+    /// # Errors
+    /// Any retained relevant record is not closed, the bindings do not
+    /// cover the exact inventory, or the operation cannot be offloaded.
+    pub fn new<K>(
+        registry: &Registry,
+        keys: &Keys<K>,
+        operation: Operation,
+        bindings: &[Binding],
+    ) -> Result<Self, Error> {
+        let (phase, _) = keys.programming(operation)?;
+        if keys.live_count_after(operation)? > 1 {
+            return Err(Error::MultipleKeys);
+        }
+        if phase == Phase::Installing && !keys.fresh_install(operation)? {
+            return Err(Error::Reinstall);
+        }
+        let mut batch = Self {
+            epoch: registry.epoch(),
+            operation,
+            phase,
+            targets: [None; STATION_COUNT],
+            affected: [None; STATION_COUNT],
+        };
+        match (operation.identity().scope, keys.receive_only()) {
+            (Scope::Pairwise { peer }, false) => batch.pairwise(registry, peer, bindings)?,
+            (Scope::Group { peer, link }, receive_only) => {
+                let [binding] = bindings else {
+                    return Err(Error::Inventory);
+                };
+                batch.group(registry, peer, link, receive_only, *binding)?;
+            }
+            _ => return Err(Error::Inventory),
+        }
+        batch.select_coverage(registry)?;
+        Ok(batch)
+    }
+
+    fn select_coverage(&mut self, registry: &Registry) -> Result<(), Error> {
+        let identity = self.operation.identity();
+        let mut existing = 0;
+        let mut pending = 0;
+        for slot in &mut self.targets {
+            let Some(target) = *slot else {
+                continue;
+            };
+            let record = registry.record(target.station)?;
+            match (self.phase, record.data_key()) {
+                (Phase::Installing | Phase::Extending, None) => pending += 1,
+                (Phase::Extending, Some(key))
+                    if key == identity && record.phase == station::Phase::Closing =>
+                {
+                    // Preserve existing firmware PN state; no command to this WCID.
+                    existing += 1;
+                    *slot = None;
+                }
+                (Phase::Removing, Some(key)) if key == identity => pending += 1,
+                // A new prepared peer which never had this key need not be
+                // programmed merely to remove the old station-wide key.
+                (Phase::Removing, None) if record.phase == station::Phase::Prepared => *slot = None,
+                _ => return Err(Error::Coverage),
+            }
+        }
+        if pending == 0 || self.phase == Phase::Extending && existing == 0 {
+            return Err(Error::Coverage);
+        }
+        Ok(())
+    }
+
+    fn pairwise(
+        &mut self,
+        registry: &Registry,
+        peer: core::num::NonZeroU64,
+        bindings: &[Binding],
+    ) -> Result<(), Error> {
+        let mut count = 0;
+        for record in registry
+            .records()
+            .filter(|r| matches!(r.kind, Kind::Peer { peer:p,.. } if p==peer))
+        {
+            let station = record.station;
+            if !matches!(
+                record.phase,
+                station::Phase::Closing | station::Phase::Prepared
+            ) {
+                return Err(Error::Inventory);
+            }
+            let mut candidates = bindings.iter().filter(|binding| binding.station == station);
+            let binding = *candidates.next().ok_or(Error::Inventory)?;
+            if candidates.next().is_some() {
+                return Err(Error::Inventory);
+            }
+            binding.validate()?;
+            let (interface, bss) = registry.interface(station)?;
+            if registry.record(interface)?.phase != station::Phase::Active {
+                return Err(Error::Inventory);
+            }
+            self.affect(station);
+            self.target(Target {
+                station,
+                bss,
+                muar: binding.own_mac,
+                address: binding.address,
+                pairwise: true,
+            });
+            count += 1;
+        }
+        if count == 0 || count != bindings.len() {
+            return Err(Error::Inventory);
+        }
+        Ok(())
+    }
+
+    fn group(
+        &mut self,
+        registry: &Registry,
+        peer: core::num::NonZeroU64,
+        link: core::num::NonZeroU64,
+        receive_only: bool,
+        binding: Binding,
+    ) -> Result<(), Error> {
+        binding.validate()?;
+        let owner = registry.record(binding.station)?;
+        if !matches!(
+            owner.phase,
+            station::Phase::Closing | station::Phase::Prepared
+        ) || binding.station.incarnation != link
+            || binding.address != binding.bssid
+        {
+            return Err(Error::Inventory);
+        }
+        let (interface, bss) = registry.interface(binding.station)?;
+        match (owner.kind, receive_only) {
+            (Kind::Peer { peer: p, .. }, true) if p == peer => {
+                // A hardware BSS cannot represent independent per-STA
+                // GTKs. Only the associated remote transmitter owns it.
+                if registry.records().any(|r| {
+                    r.kind.parent() == Some(interface)
+                        && matches!(r.kind, Kind::Peer { .. })
+                        && r.station != binding.station
+                }) {
+                    return Err(Error::Inventory);
+                }
+            }
+            (Kind::Interface { .. }, false) if peer == interface.incarnation => {}
+            _ => return Err(Error::Inventory),
+        }
+        if !matches!(
+            registry.record(interface)?.phase,
+            station::Phase::Closing | station::Phase::Prepared
+        ) {
+            return Err(Error::Inventory);
+        }
+        self.affect(interface);
+        self.target(Target {
+            station: interface,
+            bss,
+            muar: 0xe,
+            address: binding.bssid,
+            pairwise: false,
+        });
+        for dependent in registry
+            .records()
+            .filter(|r| r.kind.parent() == Some(interface))
+        {
+            if !matches!(
+                dependent.phase,
+                station::Phase::Closing | station::Phase::Prepared
+            ) {
+                return Err(Error::Inventory);
+            }
+            self.affect(dependent.station);
+            if matches!(dependent.kind, Kind::Broadcast { .. }) {
+                self.target(Target {
+                    station: dependent.station,
+                    bss,
+                    muar: 0xe,
+                    address: binding.bssid,
+                    pairwise: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn affect(&mut self, station: Station) {
+        self.affected[usize::from(station.wlan)] = Some(station);
+    }
+
+    fn target(&mut self, target: Target) {
+        self.targets[usize::from(target.station.wlan)] = Some(target);
+    }
+
+    /// All original stations whose admission must remain closed across
+    /// this operation, including the RX peer for group-key programming.
+    pub fn affected(&self) -> impl Iterator<Item = Station> + '_ {
+        self.affected.iter().flatten().copied()
+    }
+
+    /// Verify current topology and operation immediately before execution.
+    ///
+    /// # Errors
+    /// Any relevant target or binding changed since the batch was built.
+    pub fn validate<K>(
+        &self,
+        registry: &Registry,
+        keys: &Keys<K>,
+        bindings: &[Binding],
+    ) -> Result<(), Error> {
+        let current = Self::new(registry, keys, self.operation, bindings)?;
+        if current.epoch != self.epoch
+            || current.phase != self.phase
+            || current.targets != self.targets
+            || current.affected != self.affected
+        {
+            return Err(Error::Inventory);
+        }
+        Ok(())
+    }
+
+    /// Execute the exact command sequence and finalize the shared MAC
+    /// programming claim only after every target accepted. Commit the returned
+    /// hardware coverage before reopening stations. The owner
+    /// must keep topology stable and securely erase the scratch buffer.
+    ///
+    /// # Errors
+    /// Key state, wrong epoch, failed command or ambiguous publication.
+    pub fn execute<K: AsRef<[u8]>, L: Link>(
+        self,
+        keys: &mut Keys<K>,
+        transport: &mut SessionTransport<'_, L>,
+        scratch: &mut [u8; PAYLOAD_LEN],
+    ) -> Result<Receipt, Failure<L::Error>> {
+        scratch.fill(0);
+        if self.epoch != transport.epoch() || !transport.is_idle() {
+            return Err(Failure::State(Error::Inventory));
+        }
+        let (phase, algorithm) = keys
+            .programming(self.operation)
+            .map_err(Error::from)
+            .map_err(Failure::State)?;
+        if phase != self.phase {
+            return Err(Failure::State(Error::Inventory));
+        }
+        let claim = keys
+            .claim_programming(self.operation)
+            .map_err(Error::from)
+            .map_err(Failure::State)?;
+        let result = self.send(keys, phase, algorithm, transport, scratch);
+        scratch.fill(0);
+        let outcome = match &result {
+            Ok(()) => Outcome::Accepted,
+            Err(Failure::Command { outcome, .. }) => *outcome,
+            Err(Failure::State(_)) => Outcome::Rejected,
+        };
+        keys.finish_claim(&claim, outcome)
+            .map_err(Error::from)
+            .map_err(Failure::State)?;
+        result?;
+        Ok(Receipt {
+            epoch: self.epoch,
+            identity: self.operation.identity(),
+            phase: self.phase,
+            stations: self
+                .targets
+                .map(|target| target.map(|target| target.station)),
+        })
+    }
+
+    fn send<K: AsRef<[u8]>, L: Link>(
+        &self,
+        keys: &Keys<K>,
+        phase: Phase,
+        algorithm: Algorithm,
+        transport: &mut SessionTransport<'_, L>,
+        scratch: &mut [u8; PAYLOAD_LEN],
+    ) -> Result<(), Failure<L::Error>> {
+        let identity = self.operation.identity();
+        let material = keys
+            .material(identity)
+            .map_err(Error::from)
+            .map_err(Failure::State)?
+            .as_ref();
+        if material.len() != algorithm.key_bytes() {
+            return Err(Failure::State(Error::Geometry));
+        }
+        for (index, target) in self.targets.iter().flatten().enumerate() {
+            target.encode(phase, algorithm, identity.index, material, scratch);
+            let result = transport.transact(STATION, Reply::UnifiedResult, scratch);
+            let (outcome, reason) = match result {
+                Ok(Response::Status(0)) => continue,
+                Ok(Response::Status(status)) => (Outcome::Unknown, Reason::Status(status)),
+                Ok(_) => (Outcome::Unknown, Reason::Response),
+                Err(error) => {
+                    let outcome = if index == 0
+                        && matches!(
+                            error,
+                            transport::Error::Publication(Publication::Unpublished(_))
+                                | transport::Error::ClockOverflow
+                        ) {
+                        Outcome::Rejected
+                    } else {
+                        Outcome::Unknown
+                    };
+                    (outcome, Reason::Transport(error))
+                }
+            };
+            return Err(Failure::Command {
+                station: target.station,
+                outcome,
+                reason,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Confirmed hardware key assignments. The caller must commit before
+/// releasing the device control-operation lock or reopening packet admission.
+#[derive(Debug)]
+#[must_use = "commit exact hardware coverage before reopening stations"]
+pub struct Receipt {
+    epoch: Epoch,
+    identity: Identity,
+    phase: Phase,
+    stations: [Option<Station>; STATION_COUNT],
+}
+
+impl Receipt {
+    /// Commit all confirmed assignments atomically under the registry lock.
+    ///
+    /// # Errors
+    /// Device epoch or target identity/coverage changed despite serialization.
+    pub fn commit(self, registry: &mut Registry) -> Result<(), Error> {
+        if registry.epoch() != self.epoch {
+            return Err(Error::Inventory);
+        }
+        let (expected, next) = if self.phase == Phase::Removing {
+            (Some(self.identity), None)
+        } else {
+            (None, Some(self.identity))
+        };
+        for station in self.stations.iter().flatten().copied() {
+            let record = registry.record(station)?;
+            if record.data_key() != expected
+                || !matches!(
+                    record.phase,
+                    station::Phase::Closing | station::Phase::Prepared
+                )
+            {
+                return Err(Error::Coverage);
+            }
+        }
+        for station in self.stations.into_iter().flatten() {
+            registry.update_key(station, expected, next)?;
+        }
+        Ok(())
+    }
+}
+
+/// Failure of a key transaction, without any secret payload data.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Failure<E> {
+    /// Local validation or key claim failed before command publication.
+    State(Error),
+    /// A target command failed.
+    Command {
+        /// Exact station whose command failed.
+        station: Station,
+        /// Shared MAC key completion classification.
+        outcome: Outcome,
+        /// Firmware or transport error.
+        reason: Reason<E>,
+    },
+}
+
+/// Failed command reason.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Reason<E> {
+    /// Transport failure.
+    Transport(transport::Error<E>),
+    /// Nonzero unified response status.
+    Status(u32),
+    /// Unexpected response dialect.
+    Response,
+}

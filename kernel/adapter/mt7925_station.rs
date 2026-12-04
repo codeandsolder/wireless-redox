@@ -11,11 +11,13 @@ use kernel::{
     sync::{Arc, Mutex},
 };
 use wireless_mt7925::{
-    boot, control, dma_link,
+    boot, control, dma_link, key,
     session::Epoch,
     station::{self, Operation, Outcome, Phase, Record, Registry, Ticket},
     status::{self, Station},
 };
+
+use wireless_mac80211::rx_security::{self, Keys};
 
 use super::{
     mt7925::ReceiveSink,
@@ -23,6 +25,7 @@ use super::{
     mt7925_service::Engine,
     mt7925_setup::Context,
     mt7925_status::{Delivery, StationFence, StatusService},
+    streaming,
 };
 
 #[derive(Debug)]
@@ -33,6 +36,8 @@ pub(crate) enum Failure {
     Control(control::Error),
     Hardware(boot::Error<Error>),
     Firmware(control::Failure<dma_link::Error<Error, Error>>),
+    Key(key::Error),
+    KeyFirmware(key::Failure<dma_link::Error<Error, Error>>),
 }
 
 impl From<station::Error> for Failure {
@@ -78,6 +83,14 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
     pub(crate) fn reserve_interface(&self) -> core::result::Result<Station, Failure> {
         let _operation = self.operation.lock();
         Ok(self.registry.lock().reserve_interface()?)
+    }
+
+    pub(crate) fn reserve_broadcast(
+        &self,
+        interface: Station,
+    ) -> core::result::Result<Station, Failure> {
+        let _operation = self.operation.lock();
+        Ok(self.registry.lock().reserve_broadcast(interface)?)
     }
 
     pub(crate) fn reserve_peer(
@@ -148,8 +161,33 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         requests: &[control::Request<'_>],
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
-        let plan = control::Plan::new(&self.registry.lock(), ticket, requests)
-            .map_err(Failure::Control)?;
+        let plan = {
+            let registry = self.registry.lock();
+            let target = registry.target(ticket)?;
+            if let station::Kind::Broadcast { interface } = target.kind() {
+                self.status.quiesced(interface)?;
+                for dependent in registry.records().filter(|record| {
+                    record.kind.parent() == Some(interface)
+                        && record.station != ticket.station()
+                        && record.phase != Phase::Retired
+                }) {
+                    self.status.quiesced(dependent.station)?;
+                }
+            }
+            if ticket.operation() == Operation::Remove
+                && let station::Kind::Peer { peer, .. } = target.kind()
+                && let Some(key) = registry.record(ticket.station())?.data_key()
+            {
+                for sibling in registry.records().filter(|record| {
+                    matches!(record.kind, station::Kind::Peer { peer:p,.. } if p==peer)
+                        && record.station != ticket.station()
+                        && record.data_key() == Some(key)
+                }) {
+                    self.status.quiesced(sibling.station)?;
+                }
+            }
+            control::Plan::new(&registry, ticket, requests).map_err(Failure::Control)?
+        };
         if !context.ready_for(ticket.station().epoch) {
             return Err(Failure::Hardware(boot::Error::WrongEpoch));
         }
@@ -174,6 +212,77 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         }
         self.registry.lock().complete(ticket, outcome)?;
         result.map_err(Failure::Kernel)?.map_err(Failure::Firmware)
+    }
+
+    /// Program the complete key scope after closing every affected
+    /// station and draining its packet owners. The association owner
+    /// supplies exclusive key-table ownership without holding an RX
+    /// callback lock across MCU waits; it must also fence old RX frames.
+    /// On partial or uncertain programming all affected WCIDs stay closed
+    /// until device recovery, including unprotected data admission.
+    pub(crate) fn program_key<K: AsRef<[u8]>, EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        context: &Context,
+        engine: &Engine<EV, S, D, F>,
+        keys: &mut Keys<K>,
+        operation: rx_security::Operation,
+        bindings: &[key::Binding],
+    ) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        let batch = key::Batch::new(&self.registry.lock(), keys, operation, bindings)
+            .map_err(Failure::Key)?;
+        if !context.ready_for(self.status.epoch()) {
+            return Err(Failure::Hardware(boot::Error::WrongEpoch));
+        }
+        let mut affected = [None; status::STATION_COUNT];
+        for (slot, station) in affected.iter_mut().zip(batch.affected()) {
+            if self.registry.lock().record(station)?.phase != Phase::Prepared {
+                self.status.quiesced(station)?;
+            }
+            *slot = Some(station);
+        }
+        let mut scratch = [0; key::PAYLOAD_LEN];
+        let result = engine.command(|transport| batch.execute(keys, transport, &mut scratch));
+        streaming::erase(&mut scratch);
+        let result = result.map_err(Failure::Kernel)?;
+        let mut registry = self.registry.lock();
+        match result {
+            Ok(receipt) => {
+                if let Err(error) = receipt.commit(&mut registry) {
+                    for station in affected.into_iter().flatten() {
+                        Self::fault_key_station(&mut registry, station)?;
+                    }
+                    return Err(Failure::Key(error));
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(
+                    &error,
+                    key::Failure::Command {
+                        outcome: rx_security::Outcome::Unknown,
+                        ..
+                    }
+                ) {
+                    for station in affected.into_iter().flatten() {
+                        Self::fault_key_station(&mut registry, station)?;
+                    }
+                }
+                Err(Failure::KeyFirmware(error))
+            }
+        }
+    }
+
+    fn fault_key_station(
+        registry: &mut Registry,
+        station: Station,
+    ) -> core::result::Result<(), Failure> {
+        if registry.record(station)?.phase == Phase::Prepared {
+            registry.fail_prepared(station)?;
+        } else {
+            registry.fail_closed(station)?;
+        }
+        Ok(())
     }
 
     /// The global station is reserved by firmware startup, not STA_REC.
@@ -237,6 +346,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         &self,
         station: Station,
     ) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
         if self.registry.lock().record(station)?.phase != Phase::Retired {
             return Err(station::Error::Phase.into());
         }

@@ -133,3 +133,20 @@ fn close_parent_before_update_and_reopen_in_dependency_order() -> Result<(), Err
     );
     Ok(())
 }
+
+#[test]
+fn ambiguous_broadcast_alias_routes_fault_the_parent() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let interface = registry.reserve_interface()?;
+    activate(&mut registry, interface)?;
+    let alias = registry.reserve_broadcast(interface)?;
+    assert_eq!(registry.reserve_broadcast(interface), Err(Error::Duplicate));
+    registry.close(interface)?;
+    let ticket = registry.begin(alias, Operation::Install)?;
+    registry.complete(ticket, Outcome::Failed)?;
+    assert_eq!(registry.record(alias)?.phase, Phase::Faulted);
+    assert_eq!(registry.record(interface)?.phase, Phase::Faulted);
+    assert_eq!(registry.cancel_close(interface), Err(Error::Dependents));
+    assert_eq!(registry.release_after_fence(alias), Err(Error::Phase));
+    Ok(())
+}
