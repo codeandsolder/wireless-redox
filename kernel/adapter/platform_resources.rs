@@ -351,6 +351,12 @@ impl Armed {
         Ok(())
     }
 
+    /// Immutable fixed-window access; only dynamic CMEM publication
+    /// requires the exclusive mutable mapping lease.
+    pub(super) fn fixed_mapping(&self) -> Result<&ce::Mapping> {
+        self.0.mapping.as_ref().ok_or(ENODEV)
+    }
+
     pub(crate) fn mapping(&mut self) -> Result<&mut ce::Mapping> {
         self.0.mapping.as_mut().ok_or(ENODEV)
     }

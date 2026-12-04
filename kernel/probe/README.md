@@ -141,11 +141,13 @@ The instantiated WLFW worker now drives primary WMI capability discovery,
 coherent UMAC/LMAC/idle/REO allocations and initialization, group-wide
 SPT/PPT publication, WMI INIT/Unified Ready, HTT version and shared peer
 registry installation. A single physical inventory and publication gate
-coordinate both group barriers. Each member retains the same HIF and
+coordinate the group barriers. Each member retains the same HIF and
 platform-resource owners; all partial DMA states survive into the existing
-fenced recovery path. Only complete group readiness allows the runtime
-assembly callback. Real packet owner assembly, LMAC publication and NAPI
-admission are separate from this startup qualification.
+fenced recovery path. The same group also owns the WMI hardware-link routing index, actual
+RXDMA refill/idle/link-return owners and shared packet pool, including
+partial acquisition and bounded initial refill. Only complete group
+priming allows the runtime assembly callback. Remaining device-local
+packet workers, LMAC publication and NAPI admission follow this step.
 
 ## MT7925 Linux adapter
 

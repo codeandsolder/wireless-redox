@@ -70,14 +70,45 @@ fn four<T>() -> Result<[Slot<T>; 4]> {
     Ok([slot()?, slot()?, slot()?, slot()?])
 }
 
+/// Partial startup ownership lives in the group before any ring claim.
+#[derive(Default)]
 pub(crate) struct OriginOwners {
-    pub rx: packets::Rx,
-    pub idle: ce::IdleBanks,
-    pub returns: LinkReturnRing,
+    pub rx: Option<packets::Rx>,
+    pub idle: Option<KBox<ce::IdleBanks>>,
+    pub returns: Option<LinkReturnRing>,
+}
+
+impl OriginOwners {
+    pub(super) fn complete(&self) -> bool {
+        self.rx.is_some() && self.idle.is_some() && self.returns.is_some()
+    }
+
+    pub(super) fn drain(&mut self, proof: &Quiesced) -> Result {
+        if let Some(rx) = &mut self.rx {
+            rx.drain(proof)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn release(&mut self, proof: &GroupDrained<'_>) -> Result {
+        if let Some(rx) = &mut self.rx {
+            rx.release(proof)?;
+        }
+        if let Some(returns) = &mut self.returns {
+            returns.release(proof)?;
+        }
+        if let Some(idle) = &mut self.idle {
+            idle.release(proof)?;
+        }
+        self.rx = None;
+        self.returns = None;
+        self.idle = None;
+        Ok(())
+    }
 }
 
 struct LinkOwners {
-    idle: ce::IdleBanks,
+    idle: KBox<ce::IdleBanks>,
     returns: LinkReturnRing,
 }
 
@@ -104,33 +135,32 @@ impl Pools {
     /// Allocate every ownership lock before taking any armed resource.
     pub(crate) fn new(
         routing: Arc<Routing>,
-        input: &mut Option<[Option<OriginOwners>; MAX_DEVICES]>,
+        input: &mut [OriginOwners; MAX_DEVICES],
     ) -> Result<Arc<Self>> {
-        let owners = input.as_ref().ok_or(EINVAL)?;
         let mut devices = [const { None }; MAX_DEVICES];
         let mut debt = Debt::default();
-        for (index, (owner, device)) in owners.iter().zip(&mut devices).enumerate() {
+        for (index, (owner, device)) in input.iter().zip(&mut devices).enumerate() {
             let id = u8::try_from(index).map_err(|_| EINVAL)?;
-            match (routing.member(id), owner) {
-                (Some(member), Some(owner)) => {
+            match (routing.member(id), &owner.rx, &owner.idle, &owner.returns) {
+                (Some(member), Some(rx), Some(idle), Some(returns)) => {
                     let boot = member.directory.boot();
-                    if owner.rx.boot() != boot
-                        || owner.idle.initialized().boot() != boot
-                        || owner.returns.boot() != boot
-                        || !owner.rx.claims().matches(&member.directory)
-                        || owner.idle.initialized().manager() != id + 1
+                    if rx.boot() != boot
+                        || idle.initialized().boot() != boot
+                        || returns.boot() != boot
+                        || !rx.claims().matches(&member.directory)
+                        || idle.initialized().manager() != id + 1
                     {
                         return Err(EINVAL);
                     }
-                    debt.add(id, owner.rx.capacity()?).map_err(|_| EOVERFLOW)?;
+                    debt.add(id, rx.capacity()?).map_err(|_| EOVERFLOW)?;
                     *device = Some(Device {
                         boot,
-                        claims: owner.rx.claims().clone(),
+                        claims: rx.claims().clone(),
                         refill: slot()?,
                         links: slot()?,
                     });
                 }
-                (None, None) => {}
+                (None, None, None, None) => {}
                 _ => return Err(EINVAL),
             }
         }
@@ -141,18 +171,30 @@ impl Pools {
             }),
             GFP_KERNEL,
         )?;
-        let owners = input.take().ok_or(EINVAL)?;
-        for (device, owner) in pools.devices.iter().zip(owners) {
-            // Complete inventory was preflighted before transfer.
-            if let (Some(device), Some(owner)) = (device, owner) {
-                *device.refill.lock() = Some(owner.rx);
-                *device.links.lock() = Some(LinkOwners {
-                    idle: owner.idle,
-                    returns: owner.returns,
-                });
+        for (device, owner) in pools.devices.iter().zip(input) {
+            if let Some(device) = device {
+                *device.refill.lock() = owner.rx.take();
+                // Complete inventory was preflighted. No fallible work or
+                // allocation remains after the first transfer.
+                if let (Some(idle), Some(returns)) = (owner.idle.take(), owner.returns.take()) {
+                    *device.links.lock() = Some(LinkOwners { idle, returns });
+                }
             }
         }
         Ok(pools)
+    }
+
+    pub(super) fn routing(&self) -> &Arc<Routing> {
+        &self.routing
+    }
+
+    /// The initial refill uses the same debt authority as runtime NAPI.
+    pub(super) fn initial_ready(&self) -> bool {
+        self.debt
+            .lock()
+            .outstanding()
+            .iter()
+            .all(|count| *count == 0)
     }
 
     fn device(&self, origin: Origin) -> Result<&Device> {

@@ -282,7 +282,7 @@ pub(crate) enum DatapathFailure {
 pub(crate) struct DatapathHardware {
     pub umac: Option<dp_hw::Initialized>,
     pub lmac: Option<dp_lmac::Initialized>,
-    pub idle: Option<IdleBanks>,
+    pub idle: Option<KBox<IdleBanks>>,
     pub lookup: Option<KBox<LookupStorage>>,
 }
 
@@ -402,9 +402,14 @@ impl DatapathStorage {
             .ok_or(DatapathFailure::Resource(EINVAL))?
             .initialize(umac, mapping)
             .map_err(DatapathFailure::Lookup)?;
+        // Allocate the host owner before the idle ring is published.
+        let idle = KBox::<IdleBanks>::new_uninit(GFP_KERNEL)
+            .map_err(|error| DatapathFailure::Resource(error.into()))?;
         output.idle = Some(
-            initialize_idle(umac, device, mapping, read, &mut self.idle)
-                .map_err(DatapathFailure::Idle)?,
+            idle.write(
+                initialize_idle(umac, device, mapping, read, &mut self.idle)
+                    .map_err(DatapathFailure::Idle)?,
+            ),
         );
         output.lookup = self.lookup.take();
         self.phase = DatapathPhase::Initialized;
@@ -1622,17 +1627,16 @@ fn parts<const DESTINATION: bool>(
 /// Consume the one UMAC initialization witness and bind each actual DMA
 /// ring to its sole cursor. Doorbells and RDP storage survive the inventory
 /// through worker-owned mapping references.
-pub(crate) struct UmacBindings<'a> {
+pub(crate) struct UmacInventory {
     workers: dp_hw::Workers,
     read: Arc<ReadPointers>,
-    mapping: &'a Mapping,
 }
 
-impl<'a> UmacBindings<'a> {
+impl UmacInventory {
     pub(crate) fn new(
         initialized: &mut Option<dp_hw::Initialized>,
         read: &Arc<ReadPointers>,
-        mapping: &'a Mapping,
+        mapping: &Mapping,
     ) -> Result<Self> {
         let plan = initialized.as_ref().ok_or(EINVAL)?;
         let boot = plan.init().boot();
@@ -1650,7 +1654,6 @@ impl<'a> UmacBindings<'a> {
         Ok(Self {
             workers: dp_hw::Workers::new(initialized.take().ok_or(EINVAL)?),
             read: read.clone(),
-            mapping,
         })
     }
 
@@ -1660,6 +1663,31 @@ impl<'a> UmacBindings<'a> {
 
     pub(crate) fn complete(&self) -> bool {
         self.workers.complete()
+    }
+
+    /// Reborrow the original cursor inventory under the platform lease.
+    pub(crate) fn bind<'a>(&'a mut self, mapping: &'a Mapping) -> Result<UmacBindings<'a>> {
+        if mapping.boot != self.initialized().init().boot()
+            || self.read.table.retired.load(Ordering::Acquire)
+        {
+            return Err(EINVAL);
+        }
+        Ok(UmacBindings {
+            inventory: self,
+            mapping,
+        })
+    }
+}
+
+/// Short-lived register lease. Ring claims survive across startup passes.
+pub(crate) struct UmacBindings<'a> {
+    inventory: &'a mut UmacInventory,
+    mapping: &'a Mapping,
+}
+
+impl UmacBindings<'_> {
+    pub(crate) const fn initialized(&self) -> &dp_hw::Initialized {
+        self.inventory.initialized()
     }
 
     pub(crate) fn source(&mut self, role: dp_hw::Role, ring: &mut Option<Armed>) -> Result<Source> {
@@ -1703,11 +1731,13 @@ impl<'a> UmacBindings<'a> {
         let boot = allocation.boot;
         let region = allocation.region;
         let parameters = self
+            .inventory
             .workers
             .candidate(boot, role, region)
             .map_err(|_| EINVAL)?;
-        let (memory, pointer) = parts(boot, &parameters, input, &self.read, self.mapping)?;
-        if self.workers.claim(boot, role, region).is_err() {
+        let (memory, pointer) =
+            parts(boot, &parameters, input, &self.inventory.read, self.mapping)?;
+        if self.inventory.workers.claim(boot, role, region).is_err() {
             *input = Some(memory.into_storage());
             return Err(EINVAL);
         }
