@@ -18,7 +18,7 @@ use wireless_mt7925::{
     firmware::PatchOutcome,
     offchannel,
     pci::{RingKind, RingMemory},
-    plane, regulatory, ring, roc, rx, scan,
+    plane, regulatory, ring, roc, rx, scan, scheduled,
     session::Epoch,
 };
 
@@ -263,6 +263,82 @@ impl Context {
             },
         )
         .map_err(Failure::Offchannel)
+    }
+
+    /// Configure an autonomous scheduled scan without enabling it.
+    /// The caller retains the ticket for the independent enable/stop.
+    pub(crate) fn configure_scheduled<E: Observer, S: ReceiveSink, D, F, T, C>(
+        &mut self,
+        engine: &Engine<EventRouter<E>, S, D, F>,
+        stations: &super::mt7925_station::Stations<T, C>,
+        target: offchannel::ScheduledTarget,
+        request: &scheduled::Request<'_>,
+    ) -> core::result::Result<offchannel::Ticket, Failure>
+    where
+        T: Send + 'static,
+        C: super::mt7925_status::Delivery<T>,
+    {
+        if !self.ready_for(target.station.epoch) {
+            return Err(Failure::Kernel(ENODEV));
+        }
+        let radio = &self.radio;
+        Controller::start(
+            &self.offchannel,
+            engine,
+            self.policy_scratch.as_mut_slice(),
+            |owner, scratch| {
+                stations.encode(|registry| {
+                    owner
+                        .lock()
+                        .prepare_scheduled(registry, radio, target, request, scratch)
+                })
+            },
+        )
+        .map_err(Failure::Offchannel)
+    }
+
+    /// Enable the already configured scan. A failed unpublished enable
+    /// leaves the original ticket available for retry or explicit stop.
+    pub(crate) fn enable_scheduled<E: Observer, S: ReceiveSink, D, F, T, C>(
+        &mut self,
+        engine: &Engine<EventRouter<E>, S, D, F>,
+        stations: &super::mt7925_station::Stations<T, C>,
+        ticket: offchannel::Ticket,
+    ) -> core::result::Result<(), Failure>
+    where
+        T: Send + 'static,
+        C: super::mt7925_status::Delivery<T>,
+    {
+        if !self.ready_for(ticket.epoch()) {
+            return Err(Failure::Kernel(ENODEV));
+        }
+        Controller::enable(&self.offchannel, engine, |owner, scratch| {
+            stations.encode(|registry| {
+                owner
+                    .lock()
+                    .prepare_enable(ticket, registry, &self.radio, scratch)
+            })
+        })
+        .map_err(Failure::Offchannel)
+    }
+
+    /// Pull a coalesced result only after the enable ACK, under the
+    /// currently installed policy and registry. Also call after enable
+    /// to handle results that arrived in the synchronous command wait.
+    pub(crate) fn take_scheduled<T, C>(
+        &self,
+        stations: &super::mt7925_station::Stations<T, C>,
+        ticket: offchannel::Ticket,
+    ) -> bool
+    where
+        T: Send + 'static,
+        C: super::mt7925_status::Delivery<T>,
+    {
+        self.ready_for(ticket.epoch())
+            && stations.encode(|registry| {
+                self.offchannel
+                    .take_scheduled(registry, &self.radio, ticket)
+            })
     }
 
     /// Request channel privilege for the exact primary and optional

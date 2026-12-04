@@ -587,6 +587,7 @@ fn reference_offchannel() -> Result<(), String> {
             emit_wire(&prepared.abort())?;
         }
     }
+    scheduled_tests::reference_scheduled(&f)?;
     Ok(())
 }
 
@@ -683,4 +684,358 @@ fn three_link_hybrid_and_str_conflict() -> Result<(), String> {
             .is_none()
     );
     Ok(())
+}
+
+mod scheduled_tests {
+    use super::*;
+    use wireless_mt7925::{
+        offchannel::ScheduledTarget,
+        scheduled::{self, Address, Match},
+    };
+
+    const fn plan(channels: &[Permit]) -> scheduled::Request<'_> {
+        scheduled::Request {
+            channels,
+            ssids: &[b"", b"test"],
+            matches: &[
+                Match {
+                    ssid: b"test",
+                    rssi_dbm: -75,
+                },
+                Match {
+                    ssid: b"",
+                    rssi_dbm: i32::MIN,
+                },
+            ],
+            intervals: &[10, 30, 65535],
+            address: Address::FirmwareRandom,
+            ies: Ies {
+                common: &[],
+                ghz2: &[1, 1, 0x82],
+                ghz5: &[],
+                ghz6: &[],
+            },
+        }
+    }
+
+    const fn target(f: &Fixture) -> ScheduledTarget {
+        ScheduledTarget {
+            station: f.stations[0],
+            radio: 1,
+        }
+    }
+
+    pub(super) fn reference_scheduled(f: &Fixture) -> Result<(), String> {
+        let mut output = [0; 2048];
+        let ie = [1, 1, 0x82];
+        let intervals = core::array::from_fn::<_, 10, _>(|i| {
+            if i == 9 {
+                65535
+            } else {
+                10 + 30 * u16::try_from(i).unwrap_or_default()
+            }
+        });
+        let matches = core::array::from_fn::<_, 16, _>(|i| Match {
+            ssid: if i % 2 == 0 { b"test" } else { b"" },
+            rssi_dbm: if i == 15 {
+                i32::MIN
+            } else {
+                -75 - i32::try_from(i).unwrap_or_default()
+            },
+        });
+        for (band, number) in [(Band::Ghz2, 1), (Band::Ghz5, 36), (Band::Ghz6, 1)] {
+            let channels = [f.permit(band, number, number, Bandwidth::Mhz20, Usage::Initiate)?];
+            for (mode, ssids) in [&[] as &[&[u8]], &[b""], &[b"", b"test"]]
+                .into_iter()
+                .enumerate()
+            {
+                for address in [Address::Interface, Address::FirmwareRandom] {
+                    let mut ies = Ies::default();
+                    if mode != 0 {
+                        match band {
+                            Band::Ghz2 => ies.ghz2 = &ie,
+                            Band::Ghz5 => ies.ghz5 = &ie,
+                            Band::Ghz6 => ies.ghz6 = &ie,
+                            _ => return Err("unsupported oracle band".into()),
+                        }
+                    }
+                    let request = scheduled::Request {
+                        channels: &channels,
+                        ssids,
+                        matches: &matches[..if mode == 2 { 16 } else { mode }],
+                        intervals: &intervals[..if mode == 2 { 10 } else { 1 }],
+                        address,
+                        ies,
+                    };
+                    let len = check(request.encode(&f.radio, 2, 1, 127, &mut output))?;
+                    emit_wire(&output[..len])?;
+                    emit_wire(&scheduled::enable(true))?;
+                    emit_wire(&scheduled::enable(false))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    const RESULT: [u8; 8] = [0, 0, 0, 0, 3, 0, 4, 0];
+
+    #[test]
+    fn configuration_wire_and_limits() -> Result<(), String> {
+        let f = Fixture::new()?;
+        let permits = [
+            f.permit(Band::Ghz2, 1, 1, Bandwidth::Mhz20, Usage::Initiate)?,
+            f.permit(Band::Ghz5, 36, 36, Bandwidth::Mhz20, Usage::Initiate)?,
+        ];
+        let request = plan(&permits);
+        let mut bytes = [0xa5; 2048];
+        let len = check(request.encode(&f.radio, 2, 1, 127, &mut bytes))?;
+        assert_eq!(&bytes[..4], &[255, 2, 0, 0]);
+        assert!(bytes[len..].iter().all(|b| *b == 0xa5));
+        let (r, rest) = check(tlv::split(&bytes[4..len]))?;
+        assert_eq!(r.tag, 3);
+        assert_eq!(r.body.len(), 24);
+        assert_eq!(&r.body[..10], &[1, 0, 3, 1, 10, 0, 30, 0, 255, 255]);
+        let (r, rest) = check(tlv::split(rest))?;
+        assert_eq!(r.tag, 10);
+        assert_eq!(r.body.len(), 364);
+        assert_eq!(&r.body[..4], &[4, 2, 0, 0]);
+        assert_eq!(&r.body[40..48], &[4, 0, 0, 0, b't', b'e', b's', b't']);
+        let (r, rest) = check(tlv::split(rest))?;
+        assert_eq!((r.tag, r.body.len()), (15, 644));
+        assert_eq!(r.body[0], 2);
+        assert_eq!(&r.body[4..8], &(-75_i32).to_le_bytes());
+        assert_eq!(&r.body[8..12], b"test");
+        assert_eq!(r.body[40], 4);
+        assert_eq!(&r.body[44..48], &i32::MIN.to_le_bytes());
+        let (r, rest) = check(tlv::split(rest))?;
+        assert_eq!((r.tag, r.body.len()), (12, 132));
+        assert_eq!(&r.body[..8], &[4, 2, 0, 0, 1, 1, 2, 36]);
+        let (r, rest) = check(tlv::split(rest))?;
+        assert_eq!(r.tag, 13);
+        assert_eq!(r.body, &[3, 0, 1, 0, 1, 1, 0x82]);
+        assert_eq!(rest, []);
+        assert_eq!(
+            scheduled::enable(true),
+            [0, 0, 0, 0, 4, 0, 8, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            scheduled::enable(false),
+            [0, 0, 0, 0, 4, 0, 8, 0, 1, 0, 0, 0]
+        );
+
+        bytes.fill(0xa5);
+        for intervals in [&[] as &[u16], &[0], &[1; 11]] {
+            assert_eq!(
+                scheduled::Request {
+                    intervals,
+                    ..request
+                }
+                .encode(&f.radio, 0, 0, 0, &mut bytes),
+                Err(scan::Error::Geometry)
+            );
+        }
+        let passive = [f.permit(Band::Ghz5, 52, 52, Bandwidth::Mhz20, Usage::Listen)?];
+        assert_eq!(
+            scheduled::Request {
+                channels: &passive,
+                ssids: &[],
+                ..request
+            }
+            .encode(&f.radio, 0, 0, 0, &mut bytes),
+            Err(scan::Error::Denied)
+        );
+        assert_eq!(
+            request.encode(&f.radio, 0, 0, 0, &mut bytes[..100]),
+            Err(scan::Error::Output)
+        );
+        assert!(bytes.iter().all(|b| *b == 0xa5));
+        Ok(())
+    }
+
+    #[test]
+    fn large_probe_ie_streams_are_not_truncated() -> Result<(), String> {
+        let f = Fixture::new()?;
+        let permits = [f.permit(Band::Ghz2, 1, 1, Bandwidth::Mhz20, Usage::Initiate)?];
+        let mut ies = [0; 512];
+        for chunk in ies.as_chunks_mut::<256>().0 {
+            chunk[0] = 221;
+            chunk[1] = 254;
+        }
+        let mut bytes = [0; 8192];
+        let request = scan::Request {
+            ies: Ies {
+                ghz2: &ies,
+                ..Ies::default()
+            },
+            ..scan_request(&permits, &[b""])
+        };
+        let len = check(request.encode(&f.radio, 0, 0, 1, &mut bytes))?;
+        assert_eq!(&bytes[len - ies.len()..len], &ies);
+        let mut scheduled_ies = [0; 2304];
+        for chunk in scheduled_ies.as_chunks_mut::<256>().0 {
+            chunk[0] = 221;
+            chunk[1] = 254;
+        }
+        let request = scheduled::Request {
+            ies: Ies {
+                ghz2: &scheduled_ies,
+                ..Ies::default()
+            },
+            ..plan(&permits)
+        };
+        let len = check(request.encode(&f.radio, 0, 0, 1, &mut bytes))?;
+        assert_eq!(&bytes[len - scheduled_ies.len()..len], &scheduled_ies);
+        let invalid = scheduled::Request {
+            ies: Ies {
+                common: &ies,
+                ..request.ies
+            },
+            ..request
+        };
+        assert_eq!(
+            invalid.encode(&f.radio, 0, 0, 1, &mut bytes),
+            Err(scan::Error::Geometry)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn configuration_enable_retry_and_early_results() -> Result<(), String> {
+        let f = Fixture::new()?;
+        let permits = [f.permit(Band::Ghz2, 1, 1, Bandwidth::Mhz20, Usage::Initiate)?];
+        let request = plan(&permits);
+        let mut owner = Owner::new(EPOCH);
+        let mut bytes = [0; 2048];
+        let start = check(owner.prepare_scheduled(
+            &f.registry,
+            &f.radio,
+            target(&f),
+            &request,
+            &mut bytes,
+        ))?;
+        assert_eq!(
+            owner.progress(&f.radio, 0),
+            Progress::Starting(start.ticket)
+        );
+        assert_eq!(
+            owner.prepare_enable(start.ticket, &f.registry, &f.radio, &mut bytes),
+            Err(offchannel::Error::State)
+        );
+        check(owner.start_result(start.ticket, Outcome::Accepted))?;
+        assert_eq!(
+            owner.progress(&f.radio, 0),
+            Progress::Configured(start.ticket)
+        );
+        assert!(owner.references(f.stations[0]));
+        assert_eq!(owner.next_deadline_ms(), None);
+        assert_eq!(
+            owner.prepare_scan(
+                &f.registry,
+                &f.radio,
+                f.target(100),
+                &scan_request(&permits, &[]),
+                0,
+                &mut bytes
+            ),
+            Err(offchannel::Error::Busy)
+        );
+        let enable = check(owner.prepare_enable(start.ticket, &f.registry, &f.radio, &mut bytes))?;
+        assert_eq!(&bytes[..enable.len], &scheduled::enable(true));
+        check(owner.enable_result(start.ticket, Outcome::Unpublished))?;
+        assert_eq!(
+            owner.progress(&f.radio, 0),
+            Progress::Configured(start.ticket)
+        );
+        check(owner.prepare_enable(start.ticket, &f.registry, &f.radio, &mut bytes))?;
+        assert_eq!(
+            check(owner.event(EPOCH, event(scan::EVENT, &RESULT), 1))?.scheduled,
+            None
+        );
+        assert!(!owner.take_scheduled(&f.registry, &f.radio, start.ticket));
+        check(owner.enable_result(start.ticket, Outcome::Accepted))?;
+        assert_eq!(
+            owner.progress(&f.radio, 1),
+            Progress::Scheduled(start.ticket)
+        );
+        assert!(owner.take_scheduled(&f.registry, &f.radio, start.ticket));
+        assert!(!owner.take_scheduled(&f.registry, &f.radio, start.ticket));
+        assert_eq!(
+            check(owner.event(EPOCH, event(scan::EVENT, &RESULT), 2))?.scheduled,
+            Some(start.ticket)
+        );
+        let stop = check(owner.prepare_stop(start.ticket, &mut bytes))?;
+        assert_eq!(&bytes[..stop.len], &scheduled::enable(false));
+        assert!(!owner.take_scheduled(&f.registry, &f.radio, start.ticket));
+        check(owner.stop_result(start.ticket, Outcome::Unpublished))?;
+        assert_eq!(
+            owner.progress(&f.radio, 2),
+            Progress::StopRequired(start.ticket)
+        );
+        check(owner.prepare_stop(start.ticket, &mut bytes))?;
+        check(owner.stop_result(start.ticket, Outcome::Accepted))?;
+        assert_eq!(
+            check(owner.event(EPOCH, event(scan::EVENT, &RESULT), 3))?.scheduled,
+            None
+        );
+        assert_eq!(
+            check(owner.release_after_fence(start.ticket))?,
+            Termination::ScheduledStopped
+        );
+        assert_eq!(owner.progress(&f.radio, 3), Progress::Idle);
+        Ok(())
+    }
+
+    #[test]
+    fn revocation_and_impossible_ordering() -> Result<(), String> {
+        let mut f = Fixture::new()?;
+        let permits = [f.permit(Band::Ghz2, 1, 1, Bandwidth::Mhz20, Usage::Initiate)?];
+        let request = plan(&permits);
+        let mut bytes = [0; 2048];
+        for stage in 0..3 {
+            let mut owner = Owner::new(EPOCH);
+            let start = check(owner.prepare_scheduled(
+                &f.registry,
+                &f.radio,
+                target(&f),
+                &request,
+                &mut bytes,
+            ))?;
+            if stage == 0 {
+                check(owner.event(EPOCH, event(scan::EVENT, &RESULT), 1))?;
+                check(owner.start_result(start.ticket, Outcome::Accepted))?;
+                assert_eq!(owner.progress(&f.radio, 1), Progress::Faulted(start.ticket));
+            } else {
+                check(owner.start_result(start.ticket, Outcome::Accepted))?;
+                if stage == 1 {
+                    check(owner.prepare_enable(start.ticket, &f.registry, &f.radio, &mut bytes))?;
+                    check(owner.event(EPOCH, event(scan::EVENT, &RESULT), 1))?;
+                    check(owner.enable_result(start.ticket, Outcome::Unpublished))?;
+                    assert_eq!(owner.progress(&f.radio, 1), Progress::Faulted(start.ticket));
+                } else {
+                    f.radio.close();
+                    assert_eq!(
+                        owner.progress(&f.radio, 1),
+                        Progress::StopRequired(start.ticket)
+                    );
+                    assert_eq!(
+                        owner.prepare_enable(start.ticket, &f.registry, &f.radio, &mut bytes),
+                        Err(offchannel::Error::Scan(scan::Error::Denied))
+                    );
+                    check(owner.prepare_stop(start.ticket, &mut bytes))?;
+                    check(owner.stop_result(start.ticket, Outcome::Unpublished))?;
+                    assert_eq!(
+                        owner.progress(&f.radio, 1),
+                        Progress::StopRequired(start.ticket)
+                    );
+                    check(owner.prepare_stop(start.ticket, &mut bytes))?;
+                    check(owner.stop_result(start.ticket, Outcome::Accepted))?;
+                    assert_eq!(
+                        check(owner.release_after_fence(start.ticket))?,
+                        Termination::ScheduledStopped
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
