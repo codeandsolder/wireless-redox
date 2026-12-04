@@ -18,7 +18,7 @@ pub const DUMMY: u16 = 129;
 pub const STATUS_DONE: u16 = 293;
 /// Terminal capture-buffer cookie embedded in a status stream.
 pub const BUFFER_ADDRESS: u16 = 442;
-/// Bytes before the captured 802.11 frame in a monitor data buffer.
+/// Reference capture-length adjustment (not the raw packet offset).
 pub const DOT11_OFFSET: u16 = 5;
 
 /// Invalid status or embedded buffer extent.
@@ -99,13 +99,13 @@ impl PacketAddress {
         self.id
     }
 
-    /// Length of the captured data after the monitor prefix.
+    /// Original reported DMA length.
     #[must_use = "limit capture data to the declared DMA extent"]
     pub const fn dma_length(self) -> u16 {
         self.dma_length
     }
 
-    /// Total synchronized bytes including the monitor prefix.
+    /// Total synchronized bytes including the reference length adjustment.
     #[must_use = "bound the CPU-visible capture buffer"]
     pub const fn extent(self) -> u16 {
         self.dma_length + DOT11_OFFSET
@@ -236,6 +236,8 @@ pub enum Event<'a> {
 pub enum Delivery<'a> {
     /// Checked status record or PPDU boundary.
     Status(Event<'a>),
+    /// Completed typed telemetry, independent of capture-cookie retirement.
+    Telemetry(crate::monitor_telemetry::Completed<'a>),
     /// Original embedded capture reference and returned buffer.
     Capture {
         /// Full destination PPDU identity.
@@ -244,7 +246,7 @@ pub enum Delivery<'a> {
         tlv: Tlv<'a>,
         /// Validated independent monitor buffer reference.
         address: PacketAddress,
-        /// Synchronized capture bytes, including the five-byte monitor prefix.
+        /// Original synchronized capture extent, without stripping any prefix.
         bytes: &'a [u8],
     },
 }

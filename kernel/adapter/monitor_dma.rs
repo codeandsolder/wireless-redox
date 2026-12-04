@@ -13,6 +13,7 @@ use wireless_ath12k::{
     dp_service::{Pending, Progress, WorkError},
     monitor::{self, Buffer, Event, RefillStop},
     monitor_status::{self, Cursor, Delivery},
+    monitor_telemetry::{self, User},
     platform_lifecycle::{GroupDrained, Quiesced},
     srng::{self, Geometry},
     transport::BootIdentity,
@@ -43,6 +44,8 @@ pub(crate) struct Owner {
     destination: Option<srng::Destination<ce::LmacDestination>>,
     scratch: KVVec<Option<Event<page_pool::Page>>>,
     cursor: Cursor,
+    telemetry: monitor_telemetry::State,
+    users: KVVec<User>,
     drained: bool,
 }
 
@@ -67,6 +70,10 @@ impl Owner {
         }
         let ids = monitor::Pool::new(plan.boot(), source, Slots(slots)).map_err(|_| EINVAL)?;
         let scratch = completions::vacant(BATCH)?;
+        let mut users = KVVec::with_capacity(monitor_telemetry::USERS, GFP_KERNEL)?;
+        for _ in 0..monitor_telemetry::USERS {
+            users.push(User::default(), GFP_KERNEL)?;
+        }
         // SAFETY: the retained original platform binding outlives the pool.
         let device = unsafe { streaming::DeviceRef::from_bound(device) };
         let pages = page_pool::Prepared::new(device, plan.boot(), source.entries())?;
@@ -79,6 +86,8 @@ impl Owner {
             destination: None,
             scratch,
             cursor: Cursor::default(),
+            telemetry: monitor_telemetry::State::default(),
+            users,
             drained: false,
         })
     }
@@ -170,6 +179,9 @@ impl Owner {
             return Ok(Progress::default());
         }
         let cursor = &mut self.cursor;
+        let telemetry = &mut self.telemetry;
+        let users = <&mut [User; monitor_telemetry::USERS]>::try_from(self.users.as_mut_slice())
+            .map_err(|_| fail(EIO, 0))?;
         let report = self.ids.poll(
             self.destination.as_mut().ok_or_else(|| fail(EINVAL, 0))?,
             limit,
@@ -196,6 +208,9 @@ impl Owner {
                 };
                 cursor
                     .visit(record, bytes, |event| {
+                        if let Some(report) = telemetry.observe(users, event) {
+                            deliver(Delivery::Telemetry(report));
+                        }
                         if let monitor_status::Event::Tlv { ppdu, tlv } = event
                             && let Some(address) = tlv.packet().map_err(|_| EIO)?
                         {
