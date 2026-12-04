@@ -295,7 +295,7 @@ fn batch_failure_classification() -> Result<(), Error> {
     Ok(())
 }
 
-mod bss_power {
+mod bss_policy {
     use super::*;
     use wireless_mt7925::pm::{BssCommand, Mode, Timing};
 
@@ -654,6 +654,197 @@ mod bss_power {
                 registry.activate(peer)?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn edca_aci_order_defaults_and_window_geometry() -> Result<(), Error> {
+        use wireless_mt7925::edca::{self, Params, Queues};
+        let queues = Queues {
+            best_effort: Params {
+                aifs: 3,
+                cw_min: 0,
+                cw_max: 0,
+                txop: 0,
+            },
+            background: Params {
+                aifs: 7,
+                cw_min: 15,
+                cw_max: 1023,
+                txop: 1,
+            },
+            video: Params {
+                aifs: 2,
+                cw_min: 8,
+                cw_max: 15,
+                txop: 0x1234,
+            },
+            voice: Params {
+                aifs: 1,
+                cw_min: 3,
+                cw_max: 65535,
+                txop: 47,
+            },
+        };
+        let bytes = queues.encode(3).map_err(|_| Error::Geometry)?;
+        assert_eq!(&bytes[..4], &[3, 0, 0, 0]);
+        assert_eq!(&bytes[4..16], &[0, 0, 12, 0, 0, 15, 5, 10, 0, 0, 3, 0]);
+        assert_eq!(&bytes[16..28], &[0, 0, 12, 0, 1, 15, 4, 10, 1, 0, 7, 0]);
+        assert_eq!(
+            &bytes[28..40],
+            &[0, 0, 12, 0, 2, 15, 4, 4, 0x34, 0x12, 2, 0]
+        );
+        assert_eq!(&bytes[40..], &[0, 0, 12, 0, 3, 15, 2, 16, 47, 0, 1, 0]);
+        assert_eq!(queues.encode(4), Err(edca::Error::Target));
+        for (min, max) in [(0, 3), (16, 7), (65535, 0)] {
+            let reversed = Queues {
+                voice: Params {
+                    cw_min: min,
+                    cw_max: max,
+                    ..queues.voice
+                },
+                ..queues
+            };
+            assert_eq!(reversed.encode(0), Err(edca::Error::Window));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edca_install_order_and_exact_bss_reservation() -> Result<(), Error> {
+        use wireless_mt7925::edca::{self, Queues};
+        let mut registry = Registry::new(EPOCH);
+        let station = registry.reserve_interface()?;
+        let ticket = registry.begin(station, Operation::Install)?;
+        let target = registry.target(ticket)?;
+        let mut dev = [0; 16];
+        let mut bss = [0; 64];
+        let mut edca_bytes = [0xa5; 64];
+        let mut writer = Bss::new(target, SELECTORS, &mut bss)?;
+        writer.basic(&registry, basic(station, BssState::Disconnected))?;
+        let bss = writer.finish()?;
+        let device = control::device(target, SELECTORS, MAC, true, &mut dev)?;
+        assert!(matches!(
+            control::edca(target, SELECTORS, Queues::default(), &mut edca_bytes[..51]),
+            Err(Error::Storage)
+        ));
+        assert_eq!(edca_bytes, [0xa5; 64]);
+        let edca = control::edca(target, SELECTORS, Queues::default(), &mut edca_bytes)?;
+        assert_eq!(edca.command(), edca::COMMAND);
+        assert_eq!(edca.ticket(), ticket);
+        assert_eq!(edca.bytes().len(), edca::BYTES);
+        for requests in [
+            [edca, device, bss],
+            [device, edca, bss],
+            [device, edca, edca],
+        ] {
+            assert!(matches!(
+                Plan::new(&registry, ticket, &requests),
+                Err(Error::Records)
+            ));
+        }
+        let requests = [device, bss, edca];
+        let plan = Plan::new(&registry, ticket, &requests)?;
+        assert_eq!(execute(&plan, ResultMode::Success), Outcome::Accepted);
+        plan.complete(&mut registry, Outcome::Accepted)?;
+        registry.activate(station)?;
+        assert!(plan.validate(&registry).is_err());
+        assert_eq!(&edca_bytes[edca::BYTES..], &[0xa5; 12]);
+        Ok(())
+    }
+
+    #[test]
+    fn edca_update_requires_live_bss_and_preserves_or_faults_profile() -> Result<(), Error> {
+        use wireless_mt7925::edca::Queues;
+        for mode in [
+            ResultMode::Success,
+            ResultMode::Unpublished,
+            ResultMode::Partial,
+            ResultMode::Rejected,
+            ResultMode::Ambiguous,
+        ] {
+            let mut registry = Registry::new(EPOCH);
+            let station = install(
+                &mut registry,
+                Connection::InfrastructureAp,
+                BssState::Connected,
+            )?;
+            let previous = registry.record(station)?.bss_profile();
+            registry.close(station)?;
+            let ticket = registry.begin(station, Operation::Update)?;
+            let target = registry.target(ticket)?;
+            let mut bss = [0; 64];
+            let mut edca_bytes = [0; 52];
+            let mut writer = Bss::new(target, SELECTORS, &mut bss)?;
+            writer.qos(true)?;
+            let qos = writer.finish()?;
+            let edca = control::edca(target, SELECTORS, Queues::default(), &mut edca_bytes)?;
+            let standalone = [edca];
+            Plan::new(&registry, ticket, &standalone)?;
+            assert!(matches!(
+                Plan::new(&registry, ticket, &[edca, qos]),
+                Err(Error::Records)
+            ));
+            assert!(matches!(
+                Plan::new(&registry, ticket, &[qos, edca, edca]),
+                Err(Error::Records)
+            ));
+            let requests = [qos, edca];
+            let plan = Plan::new(&registry, ticket, &requests)?;
+            let outcome = execute(&plan, mode);
+            assert_eq!(
+                outcome,
+                match mode {
+                    ResultMode::Success => Outcome::Accepted,
+                    ResultMode::Unpublished => Outcome::Unpublished,
+                    _ => Outcome::Failed,
+                }
+            );
+            plan.complete(&mut registry, outcome)?;
+            assert_eq!(
+                registry.record(station)?.bss_profile(),
+                if outcome == Outcome::Failed {
+                    None
+                } else {
+                    previous
+                }
+            );
+            assert_eq!(
+                registry.record(station)?.phase,
+                match outcome {
+                    Outcome::Accepted => Phase::Reconfigured,
+                    Outcome::Unpublished => Phase::Closing,
+                    Outcome::Failed => Phase::Faulted,
+                }
+            );
+        }
+        let mut registry = Registry::new(EPOCH);
+        let station = registry.reserve_interface()?;
+        activate(&mut registry, station)?;
+        registry.close(station)?;
+        let ticket = registry.begin(station, Operation::Update)?;
+        let mut bytes = [0; 52];
+        let request = control::edca(
+            registry.target(ticket)?,
+            SELECTORS,
+            Queues::default(),
+            &mut bytes,
+        )?;
+        assert!(matches!(
+            Plan::new(&registry, ticket, &[request]),
+            Err(Error::Target)
+        ));
+        registry.complete(ticket, Outcome::Unpublished)?;
+        let removal = registry.begin(station, Operation::Remove)?;
+        assert!(matches!(
+            control::edca(
+                registry.target(removal)?,
+                SELECTORS,
+                Queues::default(),
+                &mut bytes
+            ),
+            Err(Error::Target)
+        ));
         Ok(())
     }
 }

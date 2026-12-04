@@ -124,6 +124,7 @@ enum Form {
     Device(bool),
     Bss(Option<BssState>),
     Offload,
+    Edca,
     Station,
 }
 
@@ -155,6 +156,7 @@ impl<'a> Request<'a> {
             Form::Bss(_) => BSS,
             Form::Station => STATION,
             Form::Offload => crate::pm::OFFLOAD,
+            Form::Edca => crate::edca::COMMAND,
         }
     }
 
@@ -344,6 +346,47 @@ pub fn bss_power<'a>(
         role: None,
         required_profile: Some(profile),
         bytes: &output[..len],
+    })
+}
+
+/// Encode the complete per-link EDCA configuration for interface installation
+/// or update.
+///
+/// The batch validates the active BSS profile at the position of
+/// this command, so initial or changed BSS configuration can precede it.
+///
+/// # Errors
+/// Wrong target, invalid selectors/window, or insufficient output.
+pub fn edca(
+    target: Target,
+    selectors: Selectors,
+    queues: crate::edca::Queues,
+    output: &mut [u8],
+) -> Result<Request<'_>, Error> {
+    selectors.validate()?;
+    if !matches!(target.kind(), Kind::Interface { .. })
+        || !matches!(
+            target.ticket().operation(),
+            Operation::Install | Operation::Update
+        )
+    {
+        return Err(Error::Target);
+    }
+    let encoded = queues.encode(target.bss()).map_err(|error| match error {
+        crate::edca::Error::Target => Error::Target,
+        crate::edca::Error::Window => Error::Geometry,
+    })?;
+    let bytes = output.get_mut(..encoded.len()).ok_or(Error::Storage)?;
+    bytes.copy_from_slice(&encoded);
+    Ok(Request {
+        target,
+        form: Form::Edca,
+        selectors,
+        references: [None; 3],
+        channel: None,
+        role: None,
+        required_profile: None,
+        bytes,
     })
 }
 
@@ -1461,9 +1504,25 @@ impl<'a> Plan<'a> {
         }
         let first = requests.first().ok_or(Error::Records)?.form;
         let last = requests.last().ok_or(Error::Records)?.form;
+        let edca = last == Form::Edca;
+        let core_end = requests.len() - usize::from(edca);
+        if requests[..core_end]
+            .iter()
+            .any(|request| request.form == Form::Edca)
+            || edca
+                && !matches!(
+                    (target.kind(), ticket.operation()),
+                    (
+                        Kind::Interface { .. },
+                        Operation::Install | Operation::Update
+                    )
+                )
+        {
+            return Err(Error::Records);
+        }
         let valid = match (target.kind(), ticket.operation()) {
             (Kind::Interface { .. }, Operation::Install) => {
-                matches!(requests.len(), 2 | 3)
+                matches!(core_end, 2 | 3)
                     && first == Form::Device(true)
                     && requests.get(1).is_some_and(|request| {
                         matches!(
@@ -1471,7 +1530,7 @@ impl<'a> Plan<'a> {
                             Form::Bss(Some(BssState::Disconnected | BssState::Connected))
                         )
                     })
-                    && requests[2..]
+                    && requests[2..core_end]
                         .iter()
                         .all(|request| request.form == Form::Station)
             }
@@ -1505,7 +1564,10 @@ impl<'a> Plan<'a> {
             }
             (Kind::Peer { .. }, Operation::Remove) => requests.len() == 1 && first == Form::Station,
             (_, Operation::Update) => requests.iter().all(|request| {
-                matches!(request.form, Form::Bss(_) | Form::Station | Form::Offload)
+                matches!(
+                    request.form,
+                    Form::Bss(_) | Form::Station | Form::Offload | Form::Edca
+                )
             }),
             _ => false,
         };
@@ -1533,6 +1595,11 @@ impl<'a> Plan<'a> {
         }
         let mut profile = registry.record(self.target.interface())?.bss_profile();
         for request in self.requests {
+            if request.form == Form::Edca
+                && profile.is_none_or(|profile| profile.state == BssState::Inactive)
+            {
+                return Err(Error::Target);
+            }
             if let Some(required) = request.required_profile
                 && profile != Some(required)
             {
@@ -1570,7 +1637,7 @@ impl<'a> Plan<'a> {
         let touched = self
             .requests
             .iter()
-            .any(|request| matches!(request.form, Form::Bss(_) | Form::Offload));
+            .any(|request| matches!(request.form, Form::Bss(_) | Form::Offload | Form::Edca));
         if outcome == Outcome::Accepted {
             for request in self.requests {
                 if let Some(basic) = request.basic_profile() {

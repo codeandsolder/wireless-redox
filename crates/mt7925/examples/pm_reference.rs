@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Emit complete HIF and PM command records for the extracted C oracle.
+//! Emit complete HIF, power and EDCA records for the extracted C oracle.
 
 use core::num::{NonZeroU8, NonZeroU16};
 use std::io::{self, Write};
 use wireless_mt7925::{
+    edca::{self, Params, Queues},
     hif::{self, Interface},
     mcu::Command,
     pm::{self, BssCommand, Mode, Policy, Timing},
@@ -66,6 +67,40 @@ fn main() -> io::Result<()> {
         bss(&mut out, index, BssCommand::Disable)?;
         for count in 0..=addresses.len() {
             bss(&mut out, index, BssCommand::Arp(&addresses[..count]))?;
+        }
+    }
+    for index in 0..4 {
+        for value in 0..=u16::MAX {
+            let queues = Queues {
+                best_effort: Params {
+                    aifs: value.to_le_bytes()[0],
+                    cw_min: value,
+                    cw_max: u16::MAX,
+                    txop: value,
+                },
+                background: Params {
+                    aifs: 7,
+                    cw_min: 1,
+                    cw_max: value,
+                    txop: u16::MAX - value,
+                },
+                video: Params {
+                    aifs: 3,
+                    cw_min: 7,
+                    cw_max: 15,
+                    txop: 94,
+                },
+                voice: Params {
+                    aifs: 2,
+                    cw_min: 3,
+                    cw_max: 7,
+                    txop: 47,
+                },
+            };
+            let bytes = queues
+                .encode(index)
+                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+            emit(&mut out, edca::COMMAND, true, &bytes)?;
         }
     }
     out.flush()

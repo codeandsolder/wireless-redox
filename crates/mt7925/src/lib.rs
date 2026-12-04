@@ -15,6 +15,7 @@ pub mod descriptor;
 pub mod device_config;
 pub mod dma;
 pub mod dma_link;
+pub mod edca;
 pub mod eeprom;
 pub mod firmware;
 pub mod hif;
