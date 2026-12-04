@@ -38,6 +38,13 @@ mod mt7925_irq;
 #[path = "../adapter/mt7925_service.rs"]
 mod mt7925_service;
 
+#[allow(
+    dead_code,
+    reason = "compile-only MT7925 off-channel ownership qualification"
+)]
+#[path = "../adapter/mt7925_offchannel.rs"]
+mod mt7925_offchannel;
+
 #[allow(dead_code, reason = "compile-only MT7925 PCI resource qualification")]
 #[path = "../adapter/mt7925_pci.rs"]
 mod mt7925_pci;

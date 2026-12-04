@@ -163,6 +163,11 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         permit: Option<regulatory::Permit>,
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
+        if ticket.operation() == Operation::Remove
+            && context.offchannel.references(ticket.station())
+        {
+            return Err(Failure::Kernel(EBUSY));
+        }
         let plan = {
             let registry = self.registry.lock();
             let target = registry.target(ticket)?;

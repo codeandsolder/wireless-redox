@@ -251,8 +251,22 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
         &self,
         operation: impl FnOnce(&mut NativeTransport<'_, '_, '_, '_, EV>) -> R,
     ) -> Result<R> {
+        self.command_checked(|_| true, operation)
+    }
+
+    /// Bind an operation to the exact event owner under the same command
+    /// lock, before any packet can be published.
+    pub(crate) fn command_checked<R>(
+        &self,
+        matches: impl FnOnce(&EV) -> bool,
+        operation: impl FnOnce(&mut NativeTransport<'_, '_, '_, '_, EV>) -> R,
+    ) -> Result<R> {
         let mut commands = self.commands.lock();
-        commands.as_mut().ok_or(ENODEV)?.with_transport(operation)
+        let commands = commands.as_mut().ok_or(ENODEV)?;
+        if !matches(&commands.resources.events) {
+            return Err(EINVAL);
+        }
+        commands.with_transport(operation)
     }
 
     fn receive(&self, state: &Mutex<Option<Receive<S>>>) -> Result<Pass> {

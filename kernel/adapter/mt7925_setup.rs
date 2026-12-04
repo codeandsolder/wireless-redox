@@ -16,8 +16,9 @@ use wireless_mt7925::{
     boot::{self, Boot, Time},
     device_config, dma, dma_link,
     firmware::PatchOutcome,
+    offchannel,
     pci::{RingKind, RingMemory},
-    plane, regulatory, ring, rx,
+    plane, regulatory, ring, roc, rx, scan,
     session::Epoch,
 };
 
@@ -29,6 +30,7 @@ use super::{
     },
     mt7925_inbox::{Events, Mailbox},
     mt7925_irq::{ControlPlane, Service},
+    mt7925_offchannel::{self, Controller, EventRouter, Observer},
     mt7925_pci::{ImageFailure, Images, Registered, Resources},
     mt7925_service::Engine,
 };
@@ -119,6 +121,7 @@ pub(crate) enum Failure {
     Download(boot::DownloadError<Error, dma_link::Error<Error, Error>>),
     Configuration(device_config::Error<dma_link::Error<Error, Error>>),
     Regulatory(regulatory::Failure<dma_link::Error<Error, Error>>),
+    Offchannel(mt7925_offchannel::Failure),
     Start(super::mt7925_pci::StartFailure),
 }
 
@@ -138,6 +141,7 @@ pub(crate) struct Context {
     images: Images,
     inventory: Option<device_config::Inventory>,
     radio: regulatory::Regulatory,
+    pub(crate) offchannel: Arc<Controller>,
     channels: KBox<regulatory::Table>,
     policy_scratch: KVVec<u8>,
 }
@@ -223,6 +227,81 @@ impl Context {
         self.radio.permit(&self.channels, channel, usage, phy)
     }
 
+    /// Reserve an immediate scan using the same radio and event owner
+    /// as the installed command rings. The registry callback runs only
+    /// during preparation, before the MCU command can sleep.
+    pub(crate) fn start_scan<E: Observer, S: ReceiveSink, D, F, T, C>(
+        &mut self,
+        engine: &Engine<EventRouter<E>, S, D, F>,
+        stations: &super::mt7925_station::Stations<T, C>,
+        target: offchannel::ScanTarget,
+        request: &scan::Request<'_>,
+    ) -> core::result::Result<offchannel::Ticket, Failure>
+    where
+        T: Send + 'static,
+        C: super::mt7925_status::Delivery<T>,
+    {
+        if !self.ready_for(target.station.epoch) {
+            return Err(Failure::Kernel(ENODEV));
+        }
+        let radio = &self.radio;
+        Controller::start(
+            &self.offchannel,
+            engine,
+            self.policy_scratch.as_mut_slice(),
+            |owner, scratch| {
+                stations.encode(|registry| {
+                    owner.lock().prepare_scan(
+                        registry,
+                        radio,
+                        target,
+                        request,
+                        super::mt7925::monotonic_ms(),
+                        scratch,
+                    )
+                })
+            },
+        )
+        .map_err(Failure::Offchannel)
+    }
+
+    /// Request channel privilege for the exact primary and optional
+    /// subordinate interface incarnations.
+    pub(crate) fn start_roc<E: Observer, S: ReceiveSink, D, F, T, C>(
+        &mut self,
+        engine: &Engine<EventRouter<E>, S, D, F>,
+        stations: &super::mt7925_station::Stations<T, C>,
+        request: &roc::Request<'_>,
+    ) -> core::result::Result<offchannel::Ticket, Failure>
+    where
+        T: Send + 'static,
+        C: super::mt7925_status::Delivery<T>,
+    {
+        if !self.ready_for(self.resources.epoch()) {
+            return Err(Failure::Kernel(ENODEV));
+        }
+        let caps = self.inventory.ok_or(Failure::Kernel(ENODEV))?.capabilities;
+        let radio = &self.radio;
+        Controller::start(
+            &self.offchannel,
+            engine,
+            self.policy_scratch.as_mut_slice(),
+            |owner, scratch| {
+                stations.encode(|registry| {
+                    owner.lock().prepare_roc(
+                        registry,
+                        radio,
+                        caps,
+                        request,
+                        super::mt7925::monotonic_ms(),
+                        scratch,
+                    )
+                })
+            },
+        )
+        .map_err(Failure::Offchannel)
+    }
+
     /// Program the complete country, channel and power configuration
     /// using the retained original firmware and preallocated workspace.
     pub(crate) fn apply_regulatory<EV: Events, S: ReceiveSink, T, F>(
@@ -232,6 +311,9 @@ impl Context {
     ) -> core::result::Result<regulatory::Generation, Failure> {
         if !self.ready_for(self.resources.epoch()) {
             return Err(Failure::Kernel(ENODEV));
+        }
+        if self.offchannel.progress(&self.radio) != offchannel::Progress::Idle {
+            return Err(Failure::Kernel(EBUSY));
         }
         let inventory = self.inventory.ok_or(Failure::Kernel(ENODEV))?;
         let (_, ram) = self.images.parsed().map_err(Failure::Image)?;
@@ -297,6 +379,7 @@ impl<T> PreparedDevice<T> {
                 images,
                 inventory: None,
                 radio: regulatory::Regulatory::new(epoch),
+                offchannel: Controller::allocate(epoch).map_err(Failure::Kernel)?,
                 channels,
                 policy_scratch,
             },

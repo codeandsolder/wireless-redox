@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Connac3 immediate scan request and completion records.
+//!
+//! The reference firmware completion has no documented request identity.
+//! The off-channel owner retains the lane until terminal evidence and an
+//! external event-drain fence; the command sequence alone is not that fence.
+
+use wireless_ieee80211::{channel::Band, element::Elements};
+
+use crate::{
+    control::Bandwidth,
+    mcu::{Command, Operation, UNIFIED_HEADER_LEN},
+    regulatory::{Access, Permit, Regulatory},
+    tlv,
+};
+
+/// Unified scan request/cancel command.
+pub const COMMAND: Command = Command::Unified {
+    id: 0x16,
+    operation: Operation::Set,
+};
+/// Unsolicited immediate/scheduled scan event.
+pub const EVENT: u8 = 0x0e;
+/// Maximum channels in one explicit firmware request.
+pub const MAX_CHANNELS: usize = 64;
+/// Maximum named SSIDs or RNR BSSID hints in one request.
+pub const MAX_FILTERS: usize = 10;
+const MAX_PAYLOAD: usize = u16::MAX as usize - UNIFIED_HEADER_LEN;
+const FIXED: usize = 4 + 20 + 368 + 136 + 12;
+
+/// A qualified 6 GHz reduced-neighbor-report BSSID hint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Hint {
+    /// Target BSSID.
+    pub bssid: [u8; 6],
+    /// Original channel number.
+    pub channel: u8,
+}
+
+/// Probe information elements for the common and each band-specific stream.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ies<'a> {
+    /// Appended to probes in every band.
+    pub common: &'a [u8],
+    /// Appended to 2.4 GHz probes.
+    pub ghz2: &'a [u8],
+    /// Appended to 5 GHz probes.
+    pub ghz5: &'a [u8],
+    /// Appended to 6 GHz probes.
+    pub ghz6: &'a [u8],
+}
+
+impl<'a> Ies<'a> {
+    const fn streams(self) -> [&'a [u8]; 4] {
+        [self.common, self.ghz2, self.ghz5, self.ghz6]
+    }
+}
+
+/// Scan BSSID filtering policy.
+#[derive(Clone, Copy, Debug)]
+pub enum Filter<'a> {
+    /// Exact BSSID or the broadcast wildcard.
+    Bssid([u8; 6]),
+    /// Explicit RNR targets on channels included in the scan.
+    Rnr(&'a [Hint]),
+}
+
+/// Borrowed, host-owned scan plan.
+///
+/// Active and passive channels may be
+/// partitioned into separate batches by the host. A single firmware
+/// request cannot silently probe on channels only authorized for listening.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    /// Explicit current 20 MHz permits, at most 64 per firmware request.
+    pub channels: &'a [Permit],
+    /// Empty list means passive; an empty SSID inside the list means wildcard.
+    pub ssids: &'a [&'a [u8]],
+    /// BSSID filtering or RNR targets.
+    pub filter: Filter<'a>,
+    /// Optional host-generated random unicast address.
+    pub random_mac: Option<[u8; 6]>,
+    /// Common/per-band probe information elements.
+    pub ies: Ies<'a>,
+}
+
+/// Scan encoding or event geometry failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Invalid request geometry, filters or information elements.
+    Geometry,
+    /// Stale or insufficient regulatory permission.
+    Denied,
+    /// Insufficient output storage.
+    Output,
+    /// Malformed event TLV.
+    Wire(tlv::Error),
+}
+
+impl From<tlv::Error> for Error {
+    fn from(error: tlv::Error) -> Self {
+        Self::Wire(error)
+    }
+}
+
+pub(crate) const fn band(band: Band) -> Option<u8> {
+    match band {
+        Band::Ghz2 => Some(1),
+        Band::Ghz5 => Some(2),
+        Band::Ghz6 => Some(3),
+        _ => None,
+    }
+}
+
+fn unicast(address: [u8; 6]) -> bool {
+    address[0] & 1 == 0 && address != [0; 6]
+}
+
+impl Request<'_> {
+    fn validate(&self, regulatory: &Regulatory) -> Result<usize, Error> {
+        if self.channels.is_empty()
+            || self.channels.len() > MAX_CHANNELS
+            || self.ssids.len() > MAX_FILTERS
+            || self.ssids.iter().any(|ssid| ssid.len() > 32)
+            || self.random_mac.is_some_and(|mac| !unicast(mac))
+        {
+            return Err(Error::Geometry);
+        }
+        let active = !self.ssids.is_empty();
+        for (index, permit) in self.channels.iter().copied().enumerate() {
+            let channel = permit.channel();
+            if channel.width != Bandwidth::Mhz20
+                || band(channel.control.band).is_none()
+                || self.channels[..index]
+                    .iter()
+                    .any(|old| old.channel().control == channel.control)
+            {
+                return Err(Error::Geometry);
+            }
+            if !regulatory.current(permit) || active && permit.access() != Access::Initiate {
+                return Err(Error::Denied);
+            }
+        }
+        let filters = match self.filter {
+            Filter::Bssid(address) => {
+                if address != [0xff; 6] && !unicast(address) {
+                    return Err(Error::Geometry);
+                }
+                1
+            }
+            Filter::Rnr(hints) => {
+                if hints.is_empty() || hints.len() > MAX_FILTERS || !active {
+                    return Err(Error::Geometry);
+                }
+                for (index, hint) in hints.iter().enumerate() {
+                    if !unicast(hint.bssid)
+                        || hints[..index].contains(hint)
+                        || !self.channels.iter().any(|permit| {
+                            let channel = permit.channel().control;
+                            channel.band == Band::Ghz6 && channel.number == u16::from(hint.channel)
+                        })
+                    {
+                        return Err(Error::Geometry);
+                    }
+                }
+                hints.len()
+            }
+        };
+        let mut len = FIXED + filters * 16;
+        for (index, ies) in self.ies.streams().into_iter().enumerate() {
+            if ies.is_empty() {
+                continue;
+            }
+            if index != 0 && ies.len() > usize::from(u8::MAX)
+                || !active
+                || Elements::new(ies).any(|record| record.is_err())
+            {
+                return Err(Error::Geometry);
+            }
+            len = len
+                .checked_add(8)
+                .and_then(|n| n.checked_add(ies.len()))
+                .ok_or(Error::Geometry)?;
+        }
+        if len > MAX_PAYLOAD {
+            return Err(Error::Geometry);
+        }
+        Ok(len)
+    }
+
+    /// Encode a complete scan request transactionally. The caller must
+    /// retain the exact BSS incarnation and reserve the off-channel lane.
+    ///
+    /// # Errors
+    /// Invalid request, stale/insufficient permits or short output.
+    pub fn encode(
+        &self,
+        regulatory: &Regulatory,
+        bss: u8,
+        radio: u8,
+        sequence: u8,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        if bss >= crate::station::BSS_COUNT || radio > 1 || sequence > 127 {
+            return Err(Error::Geometry);
+        }
+        let len = self.validate(regulatory)?;
+        let out = output.get_mut(..len).ok_or(Error::Output)?;
+        out.fill(0);
+        out[..4].copy_from_slice(&[sequence | radio << 7, bss, 0, 0]);
+        let active = !self.ssids.is_empty();
+        let mut req = [0; 16];
+        req[0] = u8::from(active);
+        req[1] = if active { 2 } else { 0 };
+        req[2] = 1 << 5;
+        if self.random_mac.is_some() {
+            req[2] |= 1;
+        }
+        if matches!(self.filter, Filter::Rnr(_)) {
+            req[2] |= 1 << 3;
+        }
+        let mut pos = 4;
+        append(out, &mut pos, 1, &req)?;
+        let mut ssids = [0; 364];
+        for (slot, ssid) in ssids[4..]
+            .as_chunks_mut::<36>()
+            .0
+            .iter_mut()
+            .zip(self.ssids.iter().copied().filter(|ssid| !ssid.is_empty()))
+        {
+            slot[..4].copy_from_slice(
+                &u32::try_from(ssid.len())
+                    .map_err(|_| Error::Geometry)?
+                    .to_le_bytes(),
+            );
+            slot[4..4 + ssid.len()].copy_from_slice(ssid);
+        }
+        ssids[1] = u8::try_from(self.ssids.iter().filter(|ssid| !ssid.is_empty()).count())
+            .map_err(|_| Error::Geometry)?;
+        ssids[0] = if ssids[1] == 0 { 1 } else { 4 };
+        append(out, &mut pos, 10, &ssids)?;
+        match self.filter {
+            Filter::Bssid(address) => append_bssid(out, &mut pos, address, None)?,
+            Filter::Rnr(hints) => {
+                for hint in hints {
+                    append_bssid(out, &mut pos, hint.bssid, Some(hint.channel))?;
+                }
+            }
+        }
+        let mut channels = [0; 132];
+        channels[0] = 4;
+        channels[1] = u8::try_from(self.channels.len()).map_err(|_| Error::Geometry)?;
+        for (slot, permit) in channels[4..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(self.channels)
+        {
+            let channel = permit.channel().control;
+            slot[0] = band(channel.band).ok_or(Error::Geometry)?;
+            slot[1] = u8::try_from(channel.number).map_err(|_| Error::Geometry)?;
+        }
+        append(out, &mut pos, 12, &channels)?;
+        let mut misc = [0; 8];
+        if let Some(address) = self.random_mac {
+            misc[..6].copy_from_slice(&address);
+        }
+        append(out, &mut pos, 14, &misc)?;
+        for (band, ies) in self.ies.streams().into_iter().enumerate() {
+            if !ies.is_empty() {
+                let wire_len = u16::try_from(8 + ies.len()).map_err(|_| Error::Geometry)?;
+                out[pos..pos + 2].copy_from_slice(&13u16.to_le_bytes());
+                out[pos + 2..pos + 4].copy_from_slice(&wire_len.to_le_bytes());
+                out[pos + 4..pos + 6].copy_from_slice(&(wire_len - 8).to_le_bytes());
+                out[pos + 6] = u8::try_from(band).map_err(|_| Error::Geometry)?;
+                out[pos + 8..pos + usize::from(wire_len)].copy_from_slice(ies);
+                pos += usize::from(wire_len);
+            }
+        }
+        Ok(pos)
+    }
+}
+
+fn append(out: &mut [u8], pos: &mut usize, tag: u16, body: &[u8]) -> Result<(), Error> {
+    *pos += tlv::encode(tag, body, &mut out[*pos..])?;
+    Ok(())
+}
+
+fn append_bssid(
+    out: &mut [u8],
+    pos: &mut usize,
+    address: [u8; 6],
+    channel: Option<u8>,
+) -> Result<(), Error> {
+    let mut body = [0; 12];
+    body[..6].copy_from_slice(&address);
+    if let Some(channel) = channel {
+        body[6] = channel;
+        body[7] = u8::try_from(MAX_FILTERS).map_err(|_| Error::Geometry)?;
+        body[9] = u8::try_from(MAX_FILTERS).map_err(|_| Error::Geometry)?;
+    }
+    append(out, pos, 11, &body)
+}
+
+/// Cancel the original scan, using the reference's bare seven-bit sequence.
+/// A successful command is not itself an event-drain fence.
+///
+/// # Errors
+/// Invalid BSS or scan sequence.
+pub const fn cancel(bss: u8, sequence: u8) -> Result<[u8; 12], Error> {
+    if bss >= crate::station::BSS_COUNT || sequence > 127 {
+        return Err(Error::Geometry);
+    }
+    Ok([sequence, bss, 0, 0, 2, 0, 8, 0, 0, 0, 0, 0])
+}
+
+/// Complete validated scan notification. The country hint is not an
+/// authorization to change policy; the platform regulatory owner decides.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Completion {
+    /// Immediate scan terminal record was present.
+    pub done: bool,
+    /// Channel-information country hint (including original third byte).
+    pub country: Option<[u8; 3]>,
+    /// Scheduled-scan result notification was present.
+    pub scheduled: bool,
+}
+
+/// Parse the complete event before publishing any terminal state.
+///
+/// # Errors
+/// Truncated prefix, malformed records or duplicate terminal/hint records.
+pub fn completion(payload: &[u8]) -> Result<Completion, Error> {
+    let mut input = payload.get(4..).ok_or(Error::Geometry)?;
+    let mut event = Completion::default();
+    while !input.is_empty() {
+        let (record, rest) = tlv::split(input)?;
+        input = rest;
+        match record.tag {
+            0 if !event.done => event.done = true,
+            2 if event.country.is_none() => {
+                let body = record.body.first_chunk::<4>().ok_or(Error::Geometry)?;
+                event.country = Some([body[1], body[2], body[3]]);
+            }
+            0 | 2 => return Err(Error::Geometry),
+            3 => event.scheduled = true,
+            _ => {}
+        }
+    }
+    Ok(event)
+}
