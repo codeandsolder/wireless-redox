@@ -271,6 +271,9 @@ pub enum Delivery<'a> {
         frame: crate::monitor_mpdu::Frame,
         /// Original synchronized payload slices (not a synthetic on-air frame).
         parts: &'a dyn crate::monitor_mpdu::Parts,
+        /// Radiotap prefix when the original raw capture and policy permit it.
+        /// Prepend this to the original scatter slices, without modifying them.
+        radiotap: Result<&'a [u8], crate::monitor_output::Error>,
     },
     /// Terminal capture accounting.
     Assembly(crate::monitor_mpdu::Summary),

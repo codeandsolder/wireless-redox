@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Convert original monitor telemetry to radiotap without inventing fields.
+//!
+//! Raw captures are not parsed as ordinary network RX: corrupt MAC headers
+//! and failed FCS frames are intentionally preserved. Non-raw captures
+//! remain in their original hardware format until reconstruction is possible.
+
+use wireless_ieee80211::{
+    channel::{Band, Channel},
+    radiotap::{self, Fields, Phy},
+};
+
+use crate::{
+    monitor_mpdu::Frame,
+    monitor_telemetry::{self, Common, Signals, UserPhy},
+    rx_decap::Format,
+};
+
+/// Calibrated capture signal interpretation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Signal {
+    /// No established firmware RSSI unit or calibration.
+    #[default]
+    Unknown,
+    /// Firmware advertised native signed dBm.
+    Dbm,
+    /// Firmware reports dB above a measured noise floor.
+    AboveNoise(i16),
+}
+
+impl Signal {
+    fn dbm(self, raw: u32) -> Option<i8> {
+        let raw = u8::try_from(raw).ok()?;
+        match self {
+            Self::Unknown => None,
+            Self::Dbm => Some(i8::from_ne_bytes([raw])),
+            Self::AboveNoise(floor) => i8::try_from(floor.checked_add(i16::from(raw))?).ok(),
+        }
+    }
+}
+
+/// Capture FCS provenance, not inferred from a failed CRC flag.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Fcs {
+    /// The original firmware capture extent has not been qualified.
+    #[default]
+    Unknown,
+    /// Original trailing FCS is retained.
+    Included,
+    /// Original FCS is removed by hardware.
+    Stripped,
+}
+
+/// Explicit radio-local capture interpretation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Policy {
+    /// Original FCS convention.
+    pub fcs: Fcs,
+    /// RSSI conversion, if known for this radio and epoch.
+    pub signal: Signal,
+}
+
+/// Header generation failure does not invalidate the original DMA capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Hardware-decapped bytes cannot be labeled an original 802.11 frame.
+    Decapped,
+    /// FCS provenance is required for an unambiguous output packet.
+    UnknownFcs,
+    /// An included FCS requires at least four captured bytes.
+    ShortFcs,
+    /// Caller-provided header storage is too short.
+    Extent,
+}
+
+/// Maximum header size for the current one-user ath12k output.
+pub const HEADER_BYTES: usize = 96;
+
+const fn frequency_band(mhz: u32) -> Option<Band> {
+    Some(match mhz {
+        2400..=2500 => Band::Ghz2,
+        4900..=5895 => Band::Ghz5,
+        5925..=7125 => Band::Ghz6,
+        _ => return None,
+    })
+}
+
+fn channel(common: Common, packet_type: Option<u32>) -> Option<radiotap::Channel> {
+    let start = common.start?;
+    let band = frequency_band(start.frequency)?;
+    // The reference uses the channel number and frequency-qualified band,
+    // not the raw center-frequency field as the primary-channel frequency.
+    let mhz = Channel {
+        band,
+        number: u16::try_from(start.channel).ok()?,
+    }
+    .frequency_khz()?
+        / 1000;
+    if frequency_band(mhz)? != band {
+        return None;
+    }
+    let flags = match band {
+        Band::Ghz2 => {
+            0x80 | match packet_type {
+                Some(0) => 0x40,
+                Some(1) => 0x20,
+                Some(2..=6) => 0x400,
+                _ => 0,
+            }
+        }
+        _ => 0x140,
+    };
+    Some(radiotap::Channel {
+        mhz: u16::try_from(mhz).ok()?,
+        flags,
+    })
+}
+
+fn legacy(kind: u32, signals: Signals) -> Option<(u8, bool)> {
+    match kind {
+        0 => {
+            let code = usize::try_from(signals.lsig_a? & 15).ok()?.checked_sub(8)?;
+            Some((*[96, 48, 24, 12, 108, 72, 36, 18].get(code)?, false))
+        }
+        1 => {
+            let code = usize::try_from(signals.lsig_b? & 15).ok()?.checked_sub(1)?;
+            Some((*[2, 4, 11, 22, 4, 11, 22].get(code)?, code >= 4))
+        }
+        _ => None,
+    }
+}
+
+fn ht(user: UserPhy) -> Option<Phy<'static>> {
+    if user.mcs > 7 || !(1..=4).contains(&user.nss) || user.bandwidth > 1 || user.gi > 1 {
+        return None;
+    }
+    let flags = user.bandwidth | (user.gi << 2) | (u32::from(user.coding.ldpc) << 4);
+    let mcs = user.mcs + 8 * (user.nss - 1);
+    Some(Phy::Ht([
+        0x17,
+        u8::try_from(flags).ok()?,
+        u8::try_from(mcs).ok()?,
+    ]))
+}
+
+fn vht(user: UserPhy) -> Option<Phy<'static>> {
+    // A one-user MCS/NSS record cannot stand in for all four VHT MU users.
+    if user.reception != 0 || user.mcs > 9 || !(1..=8).contains(&user.nss) || user.gi > 1 {
+        return None;
+    }
+    Some(Phy::Vht {
+        known: 0x45,
+        flags: u8::from(user.coding.stbc) | (u8::try_from(user.gi).ok()? << 2),
+        bandwidth: *[0, 1, 4, 11].get(usize::try_from(user.bandwidth).ok()?)?,
+        mcs_nss: [u8::try_from((user.mcs << 4) | user.nss).ok()?, 0, 0, 0],
+        coding: u8::from(user.coding.ldpc),
+        group: 0,
+        aid: 0,
+    })
+}
+
+fn he(user: UserPhy, signals: Signals) -> Option<Phy<'static>> {
+    if user.mcs > 11 || !(1..=8).contains(&user.nss) {
+        return None;
+    }
+    // HE format is mandatory in radiotap. The original SU/trigger signal
+    // distinguishes these formats; downlink MU has a separate signal tag.
+    let format = match user.reception {
+        0 if signals.he_su.is_some_and(|[a, _]| a & 1 != 0) => 0,
+        1..=3 if signals.he_mu.is_some() => 2,
+        4..=6 if signals.he_su.is_some_and(|[a, _]| a & 1 == 0) => 3,
+        _ => return None,
+    };
+    let mut known = format | 0x20 | 0x40 | 0x80 | 0x200;
+    let mut known2 = 0;
+    let coding = user.coding;
+    let data3 = (user.mcs << 8)
+        | (u32::from(coding.dcm) << 12)
+        | (u32::from(coding.ldpc) << 13)
+        | (u32::from(coding.stbc) << 15);
+    let mut data5 = 0;
+    let nsts = user.nss * if coding.stbc { 2 } else { 1 };
+    let data6 = if nsts <= 8 { nsts } else { 0 };
+    // RU size is not the common PPDU bandwidth in OFDMA.
+    if format == 0 && user.bandwidth <= 3 {
+        known |= 0x4000;
+        data5 |= user.bandwidth;
+    }
+    if let Some(gi) = match user.gi {
+        0 => Some(0),
+        2 => Some(1),
+        3 => Some(2),
+        _ => None,
+    } {
+        known2 |= 2;
+        data5 |= gi << 4;
+    }
+    Some(Phy::He {
+        data: [
+            known,
+            known2,
+            u16::try_from(data3).ok()?,
+            0,
+            u16::try_from(data5).ok()?,
+            u16::try_from(data6).ok()?,
+        ],
+        mu: None,
+    })
+}
+
+/// Translate the original two HAL U-SIG words to radiotap common/value/mask.
+///
+/// Preserve the observed validation/disregard bits instead of forcing them
+/// to their expected on-air constants. Integrity PASS has the inverse
+/// polarity of radiotap `BAD_USIG_CRC`.
+#[must_use = "retain both EHT 320 MHz placements and integrity status"]
+pub const fn usig([common, specific]: [u32; 2]) -> [u32; 3] {
+    let bad_crc = if specific & (1 << 31) == 0 { 0x20 } else { 0 };
+    let flags = 0x1f | bad_crc | ((common & 0x000f_ffff) << 12);
+    if common & 7 != 0 {
+        // Only PHY version zero has a documented HAL non-common layout.
+        return [flags, 0, 0];
+    }
+    let ul = common & (1 << 6) != 0;
+    let mode = specific & 3;
+    if ul && mode == 0 {
+        // TB B20–B25 is six bits per radiotap.org, not the five-bit
+        // mask in the pinned kernel header.
+        [
+            flags,
+            ((common >> 20) & 0x3f) | ((specific & 0x03ff_ffff) << 6),
+            u32::MAX,
+        ]
+    } else if (!ul && mode <= 2) || (ul && mode == 1) {
+        let first = ((common >> 20) & 0x1f) | (((common >> 26) & 1) << 5);
+        // MU HAL reserves one extra CRC bit; tail starts at bit 21.
+        let second = ((specific & 0x000f_ffff) << 6) | (((specific >> 21) & 0x3f) << 26);
+        [flags, first | second, u32::MAX]
+    } else {
+        [flags, 0, 0]
+    }
+}
+
+fn eht_user(user: UserPhy) -> Option<u32> {
+    if user.mcs > 15 || !(1..=8).contains(&user.nss) {
+        return None;
+    }
+    let mut value = 0x86 | (user.mcs << 20) | (u32::from(user.coding.ldpc) << 19);
+    if matches!(user.reception, 0 | 2 | 5) {
+        value |= 0x10 | ((user.nss - 1) << 24);
+    }
+    Some(value)
+}
+
+fn eht(common: Common, users: &[u32]) -> Phy<'_> {
+    let mut known = 0;
+    let mut data = [0; 9];
+    if let Some(phy) = common.phy {
+        if phy.cp <= 2 {
+            known |= 4;
+            data[0] |= phy.cp << 7;
+        }
+        if phy.ltf <= 2 {
+            known |= 0x10;
+            data[0] |= phy.ltf << 9;
+        }
+    }
+    Phy::Eht {
+        usig: common.signals.usig.map(usig),
+        eht: (known != 0 || !users.is_empty()).then_some(radiotap::Eht { known, data, users }),
+    }
+}
+
+/// Encode the radiotap prefix of a raw capture, leaving all original scatter
+/// payloads untouched. Missing or conflicting PHY evidence omits fields.
+///
+/// # Errors
+/// A decapped capture or unknown FCS convention cannot be represented as
+/// an unambiguous raw frame. The output must hold the full prefix.
+pub fn encode<'a>(
+    frame: Frame,
+    telemetry: Option<monitor_telemetry::Report<'_>>,
+    policy: Policy,
+    output: &'a mut [u8],
+) -> Result<&'a [u8], Error> {
+    if frame.format != Some(Format::Raw) {
+        return Err(Error::Decapped);
+    }
+    let mut flags = match policy.fcs {
+        Fcs::Included if frame.bytes >= 4 => radiotap::FCS,
+        Fcs::Included => return Err(Error::ShortFcs),
+        Fcs::Stripped => 0,
+        Fcs::Unknown => return Err(Error::UnknownFcs),
+    };
+    if frame.errors & (1 << 31) != 0 {
+        flags |= radiotap::BAD_FCS;
+    }
+    let report = telemetry.filter(|report| report.ppdu == frame.ppdu);
+    let common = report.map_or_else(Common::default, |report| report.common);
+    let user = report.and_then(|report| report.users.get(usize::from(frame.start.user)));
+    let phy = user
+        .and_then(|user| user.phy)
+        .filter(|phy| phy.phy_id == frame.start.phy_ppdu);
+    let stats = user
+        .and_then(|user| user.stats)
+        .filter(|stats| stats.peer == frame.start.peer && stats.device == frame.start.device);
+    let kind = match (phy, stats) {
+        (Some(phy), Some(stats)) if phy.packet_type != stats.packet_type => None,
+        (Some(phy), _) => Some(phy.packet_type),
+        (_, Some(stats)) => Some(stats.packet_type),
+        _ => None,
+    };
+    let eht_user = phy.and_then(eht_user);
+    let encoding = match kind {
+        Some(0 | 1) => kind
+            .and_then(|kind| legacy(kind, common.signals))
+            .map(|(rate, short)| {
+                if short {
+                    flags |= radiotap::SHORT_PREAMBLE;
+                }
+                Phy::Legacy(rate)
+            }),
+        Some(2) => phy.and_then(ht),
+        Some(3) => phy.and_then(vht),
+        Some(4) => phy.and_then(|phy| he(phy, common.signals)),
+        Some(6) => Some(eht(common, eht_user.as_slice())),
+        _ if common.signals.usig.is_some() => Some(eht(common, &[])),
+        _ => None,
+    }
+    .unwrap_or_default();
+    let signal = phy.and_then(|phy| policy.signal.dbm(phy.rssi)).or_else(|| {
+        // Combined RSSI is not reliable for MU receptions.
+        phy.filter(|phy| phy.reception == 0)?;
+        policy.signal.dbm(common.rssi?.combined)
+    });
+    let ampdu = stats
+        .filter(|stats| stats.fcs_ok.saturating_add(stats.fcs_error) > 1)
+        .map(|_| radiotap::Ampdu {
+            reference: frame.ppdu,
+            flags: 0,
+            crc: 0,
+        });
+    Fields {
+        tsft: common.timing.map(|timing| timing.tsft),
+        flags: Some(flags),
+        channel: channel(common, kind),
+        signal_dbm: signal,
+        ampdu,
+        phy: encoding,
+    }
+    .encode(output)
+    .map_err(|_| Error::Extent)
+}

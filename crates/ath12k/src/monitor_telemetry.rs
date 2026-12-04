@@ -21,6 +21,16 @@ pub const RSSI: u16 = 100;
 pub const COMMON_PHY: u16 = 126;
 /// Per-user PHY information.
 pub const USER_PHY: u16 = 310;
+/// Legacy OFDM signal.
+pub const LSIG_A: u16 = 107;
+/// Legacy CCK signal.
+pub const LSIG_B: u16 = 108;
+/// HE single-user or trigger signal.
+pub const HE_SIG_A_SU: u16 = 119;
+/// HE downlink multi-user signal.
+pub const HE_SIG_A_MU: u16 = 120;
+/// EHT universal signal.
+pub const USIG: u16 = 470;
 /// RXPCU PPDU end timing.
 pub const TIMING: u16 = 313;
 
@@ -264,6 +274,21 @@ fn decode_stats(tlv: Tlv<'_>) -> Result<UserStats, Error> {
     })
 }
 
+/// Original PHY signal words, kept separately from user statistics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Signals {
+    /// Legacy OFDM signal.
+    pub lsig_a: Option<u32>,
+    /// Legacy CCK signal.
+    pub lsig_b: Option<u32>,
+    /// HE SU/trigger signal.
+    pub he_su: Option<[u32; 2]>,
+    /// HE MU signal.
+    pub he_mu: Option<[u32; 2]>,
+    /// EHT U-SIG common and non-common words.
+    pub usig: Option<[u32; 2]>,
+}
+
 /// Decoded telemetry fields for one recognized original TLV.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Sample {
@@ -275,6 +300,16 @@ pub enum Sample {
     Timing(Timing),
     /// Common PHY.
     CommonPhy(CommonPhy),
+    /// Original legacy OFDM signal word.
+    LsigA(u32),
+    /// Original legacy CCK signal word.
+    LsigB(u32),
+    /// Original HE SU signal words.
+    HeSu([u32; 2]),
+    /// Original HE MU signal words.
+    HeMu([u32; 2]),
+    /// Original EHT U-SIG words.
+    Usig([u32; 2]),
     /// User-specific PHY.
     UserPhy(u8, UserPhy),
     /// User-specific terminal statistics.
@@ -320,6 +355,17 @@ pub fn decode(tlv: Tlv<'_>) -> Result<Option<Sample>, Error> {
                 ltf: (a >> 18) & 3,
             })
         }
+        LSIG_A => {
+            let [word] = words(tlv)?;
+            Sample::LsigA(word)
+        }
+        LSIG_B => {
+            let [word] = words(tlv)?;
+            Sample::LsigB(word)
+        }
+        HE_SIG_A_SU => Sample::HeSu(words(tlv)?),
+        HE_SIG_A_MU => Sample::HeMu(words(tlv)?),
+        USIG => Sample::Usig(words(tlv)?),
         USER_PHY => Sample::UserPhy(tlv.user, decode_phy(tlv)?),
         USER_STATS => Sample::UserStats(tlv.user, decode_stats(tlv)?),
         USER_STATS_EXT => {
@@ -345,6 +391,8 @@ pub struct Common {
     pub timing: Option<Timing>,
     /// Common PHY metadata.
     pub phy: Option<CommonPhy>,
+    /// Original common signal words.
+    pub signals: Signals,
 }
 
 /// Independent storage for one hardware user, in arbitrary TLV order.
@@ -406,6 +454,11 @@ impl State {
             Some(Sample::Rssi(v)) => install(&mut self.common.rssi, v, tlv.tag),
             Some(Sample::Timing(v)) => install(&mut self.common.timing, v, tlv.tag),
             Some(Sample::CommonPhy(v)) => install(&mut self.common.phy, v, tlv.tag),
+            Some(Sample::LsigA(v)) => install(&mut self.common.signals.lsig_a, v, tlv.tag),
+            Some(Sample::LsigB(v)) => install(&mut self.common.signals.lsig_b, v, tlv.tag),
+            Some(Sample::HeSu(v)) => install(&mut self.common.signals.he_su, v, tlv.tag),
+            Some(Sample::HeMu(v)) => install(&mut self.common.signals.he_mu, v, tlv.tag),
+            Some(Sample::Usig(v)) => install(&mut self.common.signals.usig, v, tlv.tag),
             Some(Sample::UserPhy(i, v)) => install(
                 &mut users.get_mut(usize::from(i)).ok_or(Error::User(i))?.phy,
                 v,

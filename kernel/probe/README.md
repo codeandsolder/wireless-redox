@@ -156,8 +156,11 @@ boundaries and embedded capture-cookie retirement into the same original
 pool. Capture payloads are synchronized and retained across polls until PPDU
 completion; the sink receives bounded scatter-backed MPDUs with independent
 MSDU status records, original decap formats and per-MPDU errors. Monitor
-filter activation, on-air reconstruction, radiotap construction and
-production upper-layer delivery remain separate work.
+filter activation, on-air reconstruction and production upper-layer
+delivery remain separate work. The native sink receives a bounded radiotap
+prefix for qualified raw captures; FCS convention and RSSI conversion
+are explicit radio-local policy. Unknown or decapped output retains the
+original scatter capture with a typed error rather than synthesizing bytes.
 
 ## MT7925 Linux adapter
 

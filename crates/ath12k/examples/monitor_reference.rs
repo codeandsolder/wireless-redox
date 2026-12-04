@@ -214,6 +214,8 @@ fn telemetry_vectors(out: &mut impl Write) -> io::Result<()> {
                 Sample::UserPhy(_, v) => phy_fields(out, v)?,
                 Sample::UserStats(_, v) => stats_fields(out, v)?,
                 Sample::Bitmap(_, v) => emit(out, v)?,
+                Sample::LsigA(v) | Sample::LsigB(v) => emit(out, [v])?,
+                Sample::HeSu(v) | Sample::HeMu(v) | Sample::Usig(v) => emit(out, v)?,
             }
         }
         writeln!(out)?;
@@ -267,6 +269,31 @@ fn mpdu_vectors(out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
+fn usig_vectors(out: &mut impl Write) -> io::Result<()> {
+    for seed in 0..16_384_u32 {
+        let first = (seed.wrapping_mul(0x9e37_79b9) & !(7 | (1 << 6)))
+            | (seed & 7)
+            | (((seed >> 3) & 1) << 6);
+        let second =
+            (seed.wrapping_mul(0x9e37_79b9).wrapping_add(0x85eb_ca6b) & !3) | ((seed >> 4) & 3);
+        let bytes = [first, second].map(u32::to_le_bytes).concat();
+        let sample = telemetry::decode(Tlv {
+            header: 0,
+            tag: telemetry::USIG,
+            declared: 8,
+            user: 0,
+            value: &bytes,
+        })
+        .map_err(error)?;
+        let Some(Sample::Usig(words)) = sample else {
+            return Err(error("missing U-SIG"));
+        };
+        emit(out, wireless_ath12k::monitor_output::usig(words))?;
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     sources(&mut out)?;
@@ -274,5 +301,6 @@ fn main() -> io::Result<()> {
     status(&mut out)?;
     telemetry_vectors(&mut out)?;
     mpdu_vectors(&mut out)?;
+    usig_vectors(&mut out)?;
     out.flush()
 }

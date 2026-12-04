@@ -409,3 +409,236 @@ fn independent_status_order_and_mixed_formats_are_preserved() -> Result<(), Stri
     assert_eq!(drops.get(), 2);
     Ok(())
 }
+
+fn output_frame(format: u32, errors: u32) -> Result<Frame, String> {
+    let drops = Rc::new(Cell::new(0));
+    let mut a = assembly::<2, 2>();
+    begin(&mut a);
+    status(&mut a, MPDU_START, &start());
+    a.capture(PPDU, capture(address(11, false, false)?, 1, &drops));
+    status(&mut a, MSDU_END, &end(format, errors));
+    status(&mut a, MPDU_END, &[]);
+    let mut frame = None;
+    complete(&mut a, |report| {
+        frame = report.frames().next().map(|(frame, _)| frame);
+    });
+    frame.ok_or_else(|| "missing frame".into())
+}
+
+#[test]
+fn monitor_output_never_changes_original_format_or_guesses_fcs() -> Result<(), String> {
+    use wireless_ath12k::monitor_output::{self, Error, Fcs, Policy, Signal};
+    let frame = output_frame(0, 1 << 31)?;
+    let mut output = [0xff; monitor_output::HEADER_BYTES];
+    assert_eq!(
+        monitor_output::encode(frame, None, Policy::default(), &mut output),
+        Err(Error::UnknownFcs)
+    );
+    let policy = Policy {
+        fcs: Fcs::Included,
+        signal: Signal::Unknown,
+    };
+    assert_eq!(
+        monitor_output::encode(frame, None, policy, &mut output),
+        Ok(&[0, 0, 9, 0, 2, 0, 0, 0, 0x50][..])
+    );
+    for format in 1..=3 {
+        assert_eq!(
+            monitor_output::encode(output_frame(format, 0)?, None, policy, &mut output),
+            Err(Error::Decapped)
+        );
+    }
+    assert_eq!(
+        monitor_output::encode(frame, None, policy, &mut output[..8]),
+        Err(Error::Extent)
+    );
+    Ok(())
+}
+
+#[test]
+fn usig_preserves_320_placements_tail_and_integrity() {
+    use wireless_ath12k::monitor_output::usig;
+    for bw in [4, 5] {
+        let common = (bw << 3) | (1 << 26) | (0x15 << 20);
+        let specific = 1 | (0x1f << 3) | (0xf << 16) | (0x2a << 21) | (1 << 31);
+        let [flags, value, mask] = usig([common, specific]);
+        assert_eq!((flags >> 15) & 7, bw);
+        assert_eq!(flags & 0x20, 0);
+        assert_eq!(value & 0x3f, 0x35);
+        assert_eq!(value >> 26, 0x2a);
+        assert_eq!((value >> 22) & 15, 15);
+        assert_eq!(mask, u32::MAX);
+        assert_eq!(usig([common, specific & !(1 << 31)])[0] & 0x20, 0x20);
+    }
+    let [_, value, mask] = usig([(0x3f << 20) | (1 << 6), (0x3f << 20) | (1 << 31)]);
+    assert_eq!(value & 0x3f, 0x3f);
+    assert_eq!(value >> 26, 0x3f);
+    assert_eq!(mask, u32::MAX);
+    assert_eq!(usig([1, 0])[2], 0);
+    assert_eq!(usig([0, 3])[2], 0);
+}
+
+#[test]
+fn per_user_eht_metadata_and_raw_scatter_output() -> Result<(), String> {
+    use wireless_ath12k::{
+        monitor_output::{self, Fcs, Policy, Signal},
+        monitor_telemetry::{self as telem, Completed},
+    };
+    let mut users = [telem::User::default(); telem::USERS];
+    let mut state = telem::State::default();
+    assert!(state.observe(&mut users, Event::Begin(PPDU)).is_none());
+    let start = words([PHY, (6115 << 16) | 0x21, 0, 0, 0, 0]);
+    let phy = words([
+        PHY | (0xd8 << 16) | (6 << 24),
+        0xd | (4 << 16),
+        (1 << 8) | (1 << 15),
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    let usig = words([5 << 3, 1 << 31]);
+    let common = words([0, 0, (1 << 16) | (2 << 18), 0]);
+    for (tag, user, bytes) in [
+        (telem::START, 0, start),
+        (telem::USER_PHY, 7, phy),
+        (telem::USIG, 0, usig),
+        (telem::COMMON_PHY, 0, common),
+    ] {
+        assert!(
+            state
+                .observe(
+                    &mut users,
+                    Event::Tlv {
+                        ppdu: PPDU,
+                        tlv: tlv(tag, user, &bytes)
+                    }
+                )
+                .is_none()
+        );
+    }
+    let Some(Completed::Report(report)) = state.observe(&mut users, Event::Complete(PPDU)) else {
+        return Err("missing report".into());
+    };
+    let frame = output_frame(0, 0)?;
+    let mut storage = [0xff; monitor_output::HEADER_BYTES];
+    let policy = Policy {
+        fcs: Fcs::Stripped,
+        signal: Signal::Dbm,
+    };
+    let prefix = monitor_output::encode(frame, Some(report), policy, &mut storage)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(prefix.len(), 80);
+    assert_eq!(prefix[..8], [0, 0, 80, 0, 0x2a, 0, 0, 0x10]);
+    // 6 GHz primary frequency 6115 MHz and signed -40 dBm.
+    assert_eq!(prefix[10..16], [0xe3, 0x17, 0x40, 0x01, 0xd8, 0]);
+    assert_eq!(prefix[16..20], [33, 0, 12, 0]);
+    assert_eq!(prefix[32..36], [34, 0, 44, 0]);
+    assert_eq!(prefix[36..40], [0x14, 0, 0, 0]);
+    assert_eq!(prefix[40..44], [0x80, 0x04, 0, 0]);
+    assert_eq!(prefix[76..80], [0x96, 0, 0xd8, 0x01]);
+    // A different PPDU cannot leak channel, signal or PHY metadata.
+    let mismatched = telem::Report {
+        ppdu: PPDU + 1,
+        ..report
+    };
+    assert_eq!(
+        monitor_output::encode(frame, Some(mismatched), policy, &mut storage),
+        Ok(&[0, 0, 9, 0, 2, 0, 0, 0, 0][..])
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_ht_vht_and_he_use_the_actual_user_and_qualified_rssi() -> Result<(), String> {
+    use wireless_ath12k::{
+        monitor_output::{self, Fcs, Policy, Signal},
+        monitor_telemetry::{self as telem, Completed},
+    };
+    let frame = output_frame(0, 0)?;
+    let policy = Policy {
+        fcs: Fcs::Stripped,
+        signal: Signal::AboveNoise(-95),
+    };
+    let mut storage = [0; monitor_output::HEADER_BYTES];
+    for (kind, tag, sig, phy_fields, expected) in [
+        (
+            0,
+            telem::LSIG_A,
+            vec![8],
+            0,
+            vec![0, 0, 11, 0, 0x26, 0, 0, 0, 0, 96, 0xc4],
+        ),
+        (
+            1,
+            telem::LSIG_B,
+            vec![6],
+            0,
+            vec![0, 0, 11, 0, 0x26, 0, 0, 0, 2, 11, 0xc4],
+        ),
+        (
+            2,
+            telem::LSIG_A,
+            vec![8],
+            7 | (1 << 4) | (1 << 16),
+            vec![0, 0, 13, 0, 0x22, 0, 8, 0, 0, 0xc4, 0x17, 0x15, 15],
+        ),
+        (
+            3,
+            telem::LSIG_A,
+            vec![8],
+            9 | (1 << 4) | (3 << 16),
+            vec![
+                0, 0, 22, 0, 0x22, 0, 0x20, 0, 0, 0xc4, 0x45, 0, 4, 11, 0x92, 0, 0, 0, 1, 0, 0, 0,
+            ],
+        ),
+        (
+            4,
+            telem::HE_SIG_A_SU,
+            vec![1, 0],
+            0xb | (2 << 4) | (2 << 16),
+            vec![
+                0, 0, 22, 0, 0x22, 0, 0x80, 0, 0, 0xc4, 0xe0, 0x42, 2, 0, 0, 0x2b, 0, 0, 0x12, 0,
+                2, 0,
+            ],
+        ),
+    ] {
+        let mut users = [telem::User::default(); telem::USERS];
+        let mut state = telem::State::default();
+        assert!(state.observe(&mut users, Event::Begin(PPDU)).is_none());
+        let sig: Vec<u8> = sig.into_iter().flat_map(u32::to_le_bytes).collect();
+        let phy = words([
+            PHY | (35 << 16) | (kind << 24),
+            phy_fields,
+            (1 << 8) | (1 << 15),
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        for (tag, user, bytes) in [(tag, 0, sig), (telem::USER_PHY, 7, phy)] {
+            assert!(
+                state
+                    .observe(
+                        &mut users,
+                        Event::Tlv {
+                            ppdu: PPDU,
+                            tlv: tlv(tag, user, &bytes)
+                        }
+                    )
+                    .is_none()
+            );
+        }
+        let Some(Completed::Report(report)) = state.observe(&mut users, Event::Complete(PPDU))
+        else {
+            return Err("missing report".into());
+        };
+        assert_eq!(
+            monitor_output::encode(frame, Some(report), policy, &mut storage),
+            Ok(expected.as_slice())
+        );
+    }
+    Ok(())
+}
