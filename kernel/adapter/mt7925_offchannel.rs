@@ -52,6 +52,12 @@ pub(crate) struct EventRouter<E> {
     other: E,
 }
 
+impl<E> EventRouter<E> {
+    pub(crate) const fn other(&self) -> &E {
+        &self.other
+    }
+}
+
 impl<E: Observer> Events for EventRouter<E> {
     fn event(&mut self, event: Event<'_>) -> Result {
         if matches!(

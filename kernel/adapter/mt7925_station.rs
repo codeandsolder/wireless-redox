@@ -164,7 +164,8 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
         if ticket.operation() == Operation::Remove
-            && context.offchannel.references(ticket.station())
+            && (context.offchannel.references(ticket.station())
+                || context.cqm.references(ticket.station()))
         {
             return Err(Failure::Kernel(EBUSY));
         }
