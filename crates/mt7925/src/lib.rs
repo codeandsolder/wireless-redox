@@ -28,6 +28,7 @@ pub mod mmio;
 pub mod offchannel;
 pub mod pci;
 pub mod plane;
+pub mod pm;
 pub mod power;
 pub mod regulatory;
 pub mod ring;

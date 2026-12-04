@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Compile original hash-checked HIF, chip and per-BSS power commands.
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint16_t __le16;
+typedef uint32_t __be32;
+#define __packed __attribute__((packed))
+#define cpu_to_le16(x) ((uint16_t)(x))
+#define MCU_UNI_CMD(x) MCU_UNI_CMD_##x
+#define min_t(t,a,b) ((t)(a)<(t)(b)?(t)(a):(t)(b))
+#define IEEE80211_BSS_ARP_ADDR_LIST_LEN 4
+#define NL80211_IFTYPE_STATION 2
+
+#include "definitions.inc"
+
+struct mt76_dev { u8 interface; };
+struct mt792x_dev { struct mt76_dev mt76; };
+struct mt792x_bss_conf { struct { u8 idx; } mt76; };
+struct ieee80211_vif {
+    int type;
+    struct {
+        bool ps;
+        int arp_addr_cnt;
+        __be32 arp_addr_list[IEEE80211_BSS_ARP_ADDR_LIST_LEN];
+    } cfg;
+};
+struct ieee80211_bss_conf {
+    struct mt792x_bss_conf mconf;
+    struct ieee80211_vif *vif;
+    u16 beacon_int;
+    u8 dtim_period;
+};
+static struct mt792x_bss_conf *mt792x_link_conf_to_mconf(struct ieee80211_bss_conf *conf)
+{
+    return &conf->mconf;
+}
+static bool mt76_is_mmio(struct mt76_dev *dev) { return dev->interface == 2; }
+static bool mt76_is_usb(struct mt76_dev *dev) { return dev->interface == 1; }
+static bool mt76_is_sdio(struct mt76_dev *dev) { return dev->interface == 0; }
+
+struct sk_buff { size_t capacity, length; u8 data[]; };
+static struct sk_buff *mt76_mcu_msg_alloc(struct mt76_dev *dev, const void *data, size_t len)
+{
+    struct sk_buff *skb=calloc(1,sizeof(*skb)+len);
+    if (skb) skb->capacity=len;
+    return skb;
+}
+static void *skb_put(struct sk_buff *skb,size_t len)
+{
+    if (len>skb->capacity-skb->length) abort();
+    void *result=skb->data+skb->length;
+    skb->length+=len;
+    return result;
+}
+static void skb_put_data(struct sk_buff *skb,const void *data,size_t len)
+{
+    memcpy(skb_put(skb,len),data,len);
+}
+static void skb_put_zero(struct sk_buff *skb,size_t len)
+{
+    memset(skb_put(skb,len),0,len);
+}
+static int mt76_mcu_send_msg(struct mt76_dev *dev, int cmd, const void *buf,
+                            size_t len, bool wait)
+{
+    if (cmd==MCU_UNI_CMD_HIF_CTRL && (wait || len!=16 || ((const u8*)buf)[0]!=dev->interface))
+        return -EINVAL;
+    if (cmd==MCU_UNI_CMD_CHIP_CONFIG && (wait || len!=336)) return -EINVAL;
+    if ((cmd==MCU_UNI_CMD_OFFLOAD || cmd==MCU_UNI_CMD_BSS_INFO_UPDATE) && !wait) return -EINVAL;
+    if (len>UINT16_MAX) return -EINVAL;
+    u8 header[4]={(u8)cmd,(u8)wait,(u8)len,(u8)(len>>8)};
+    return fwrite(header,sizeof(header),1,stdout)==1 && fwrite(buf,len,1,stdout)==1 ? 0 : -EIO;
+}
+static int mt76_mcu_skb_send_msg(struct mt76_dev *dev,struct sk_buff *skb,int cmd,bool wait)
+{
+    int ret=skb->length==skb->capacity ? mt76_mcu_send_msg(dev,cmd,skb->data,skb->length,wait) : -EINVAL;
+    free(skb);
+    return ret;
+}
+#include "helpers.inc"
+
+int main(void)
+{
+    struct mt792x_dev dev={.mt76={.interface=2}};
+    for (u8 interface=0; interface<3; ++interface) {
+        dev.mt76.interface=interface;
+        for (u8 suspend=0; suspend<2; ++suspend) {
+            if (mt76_connac_mcu_set_hif_suspend(&dev.mt76, suspend, false))
+                return EXIT_FAILURE;
+        }
+    }
+    for (u8 enabled=0;enabled<2;++enabled) {
+        if (mt7925_mcu_set_deep_sleep(&dev,enabled)) return EXIT_FAILURE;
+    }
+    const u16 intervals[]={1,100,65535};
+    const u8 dtim[]={1,2,255};
+    const u8 addresses[4][4]={{192,168,1,1},{10,0,0,42},{172,16,2,3},{192,0,2,1}};
+    for (u8 bss=0;bss<4;++bss) {
+        struct ieee80211_vif vif={.type=NL80211_IFTYPE_STATION};
+        struct ieee80211_bss_conf conf={.mconf={.mt76={.idx=bss}},.vif=&vif};
+        for (u8 enabled=0;enabled<2;++enabled) {
+            vif.cfg.ps=enabled;
+            if (mt7925_mcu_uni_bss_ps(&dev,&conf)) return EXIT_FAILURE;
+        }
+        for (size_t i=0;i<sizeof(intervals)/sizeof(intervals[0]);++i) {
+            conf.beacon_int=intervals[i];
+            conf.dtim_period=dtim[i];
+            if (mt7925_mcu_uni_bss_bcnft(&dev,&conf,true)) return EXIT_FAILURE;
+            if (mt7925_mcu_set_bss_pm(&dev,&conf,true)) return EXIT_FAILURE;
+        }
+        if (mt7925_mcu_set_bss_pm(&dev,&conf,false)) return EXIT_FAILURE;
+        memcpy(vif.cfg.arp_addr_list,addresses,sizeof(addresses));
+        for (int count=0;count<=IEEE80211_BSS_ARP_ADDR_LIST_LEN;++count) {
+            vif.cfg.arp_addr_cnt=count;
+            if (mt7925_mcu_update_arp_filter(&dev.mt76,&conf)) return EXIT_FAILURE;
+        }
+    }
+    return fflush(stdout) == EOF ? EXIT_FAILURE : EXIT_SUCCESS;
+}

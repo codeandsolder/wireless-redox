@@ -18,7 +18,7 @@ use wireless_mt7925::{
     firmware::PatchOutcome,
     hif, offchannel,
     pci::{RingKind, RingMemory},
-    plane, regulatory, ring, roc, rx, scan, scheduled,
+    plane, pm, regulatory, ring, roc, rx, scan, scheduled,
     session::Epoch,
 };
 
@@ -33,7 +33,7 @@ use super::{
     mt7925_irq::{ControlPlane, Service},
     mt7925_offchannel::{self, Controller, EventRouter, Observer},
     mt7925_pci::{CloseReport, ImageFailure, Images, Registered, Resources},
-    mt7925_service::{DataTx, Engine, HifFailure, Recovery},
+    mt7925_service::{DataTx, Engine, PowerFailure, Recovery},
 };
 
 pub(crate) type DataRing<T> = ring::Ring<HardwareRing, Slots<T>>;
@@ -124,7 +124,7 @@ pub(crate) enum Failure {
     Regulatory(regulatory::Failure<dma_link::Error<Error, Error>>),
     Offchannel(mt7925_offchannel::Failure),
     Start(super::mt7925_pci::StartFailure),
-    Hif(HifFailure),
+    Power(PowerFailure),
     Pause(CloseReport),
 }
 
@@ -150,6 +150,7 @@ pub(crate) struct Context {
     receive_extent: NonZeroU16,
     boot: Boot,
     hif: hif::Owner,
+    sleep_policy: pm::Owner,
     power: PowerState,
     images: Images,
     inventory: Option<device_config::Inventory>,
@@ -203,8 +204,25 @@ impl Context {
     pub(crate) fn ready_for(&self, epoch: Epoch) -> bool {
         self.power == PowerState::Awake
             && self.hif.state() == hif::State::Active
+            && self.sleep_policy.state() == pm::State::Runtime
             && self.boot.state() == boot::State::Ready
             && self.boot.epoch() == Some(epoch)
+    }
+
+    /// Submit the normal device-wide sleep preference through the same
+    /// exclusive command path. The command has no solicited result.
+    pub(crate) fn set_deep_sleep<EV: Events, S: ReceiveSink, T, F>(
+        &mut self,
+        engine: &Engine<EV, S, T, F>,
+        policy: pm::Policy,
+    ) -> core::result::Result<(), Failure> {
+        if !self.ready_for(self.resources.epoch()) || !engine.matches_mailbox(&self.mailbox) {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        engine
+            .command(|transport| self.sleep_policy.set(transport, policy))
+            .map_err(Failure::Kernel)?
+            .map_err(|error| Failure::Power(PowerFailure::Protocol(error)))
     }
 
     /// Suspend a retained, firmware-ready device. Keep every DMA owner
@@ -234,11 +252,11 @@ impl Context {
         {
             return Err(Failure::Kernel(EBUSY));
         }
-        if let Err(error) = engine.suspend_hif(&mut self.hif) {
+        if let Err(error) = engine.suspend_hif(&mut self.hif, &mut self.sleep_policy) {
             if !engine.ordinary_admitted() {
                 self.power = PowerState::Faulted;
             }
-            return Err(Failure::Hif(error));
+            return Err(Failure::Power(error));
         }
         // Every subsequent failure retains closed submission and requires
         // recovery; don't pretend a partial suspend is an awake device.
@@ -290,7 +308,7 @@ impl Context {
                 self.power,
                 PowerState::Sleeping | PowerState::HifResumePending
             )
-            || self.hif.state() != hif::State::Suspended
+            || !self.sleep_policy.resume_pending(&self.hif)
         {
             return Err(Failure::Kernel(EBUSY));
         }
@@ -306,25 +324,21 @@ impl Context {
                 .map_err(Failure::Boot)?;
             self.power = PowerState::HifResumePending;
         }
-        match engine.resume_hif(&mut self.hif) {
+        match engine.resume_hif(&mut self.hif, &mut self.sleep_policy) {
             Ok(()) => {
                 self.power = PowerState::Awake;
                 Ok(())
             }
             Err(error) => {
-                if !matches!(
-                    &error,
-                    HifFailure::Protocol(hif::Failure::Transaction(
-                        wireless_mt7925::transport::EventFailure::Transport(
-                            wireless_mt7925::transport::Error::Publication(
-                                wireless_mt7925::transport::Publication::Unpublished(_)
-                            ) | wireless_mt7925::transport::Error::ClockOverflow
-                        )
-                    ))
-                ) {
+                // A definite pre-publication failure can leave either
+                // HIF resume or policy restoration pending. Do not retry
+                // kernel identity/ownership failures or ambiguous results.
+                if !self.sleep_policy.resume_pending(&self.hif)
+                    || !matches!(&error,PowerFailure::Protocol(failure) if failure.resume_retryable())
+                {
                     self.power = PowerState::Faulted;
                 }
-                Err(Failure::Hif(error))
+                Err(Failure::Power(error))
             }
         }
     }
@@ -349,6 +363,9 @@ impl Context {
         if self.inventory.is_some() {
             return Err(Failure::Kernel(EBUSY));
         }
+        // Submit the selected runtime preference explicitly rather than
+        // inheriting an unknown firmware boot default.
+        self.set_deep_sleep(engine, self.sleep_policy.desired())?;
         let (_, ram) = self.images.parsed().map_err(Failure::Image)?;
         let config = engine
             .command(|transport| device_config::Config::configure(&self.boot, transport, ram))
@@ -608,6 +625,7 @@ impl<T> PreparedDevice<T> {
                 receive_extent: limits.extent,
                 boot: Boot::new(epoch.device),
                 hif: hif::Owner::new(epoch, hif::Interface::Pcie),
+                sleep_policy: pm::Owner::new(epoch, pm::Policy::FullPower),
                 power: PowerState::Awake,
                 images,
                 inventory: None,

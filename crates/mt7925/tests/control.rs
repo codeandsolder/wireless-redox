@@ -282,7 +282,7 @@ fn batch_failure_classification() -> Result<(), Error> {
             _ => Outcome::Failed,
         };
         assert_eq!(outcome, expected);
-        registry.complete(ticket, outcome)?;
+        plan.complete(&mut registry, outcome)?;
         assert_eq!(
             registry.record(station)?.phase,
             match expected {
@@ -293,4 +293,367 @@ fn batch_failure_classification() -> Result<(), Error> {
         );
     }
     Ok(())
+}
+
+mod bss_power {
+    use super::*;
+    use wireless_mt7925::pm::{BssCommand, Mode, Timing};
+
+    fn install(
+        registry: &mut Registry,
+        connection: Connection,
+        state: BssState,
+    ) -> Result<Station, Error> {
+        let station = registry.reserve_interface()?;
+        let ticket = registry.begin(station, Operation::Install)?;
+        let target = registry.target(ticket)?;
+        let mut dev = [0; 16];
+        let mut bss = [0; 64];
+        let mut writer = Bss::new(target, SELECTORS, &mut bss)?;
+        writer.basic(
+            registry,
+            BasicBss {
+                connection,
+                ..basic(station, state)
+            },
+        )?;
+        let requests = [
+            control::device(target, SELECTORS, MAC, true, &mut dev)?,
+            writer.finish()?,
+        ];
+        let plan = Plan::new(registry, ticket, &requests)?;
+        assert_eq!(execute(&plan, ResultMode::Success), Outcome::Accepted);
+        plan.complete(registry, Outcome::Accepted)?;
+        registry.activate(station)?;
+        Ok(station)
+    }
+
+    fn execute(plan: &Plan<'_>, mode: ResultMode) -> Outcome {
+        let mut mock = Mock {
+            mode,
+            count: 0,
+            response: [0; 52],
+        };
+        let mut session = Session::new(EPOCH);
+        let mut scratch = [0; 64];
+        let mut transport = SessionTransport::new(&mut session, &mut mock, &mut scratch);
+        plan.execute(&mut transport)
+            .map_or_else(|failure| failure.outcome, |()| Outcome::Accepted)
+    }
+
+    const fn timing() -> Timing {
+        Timing {
+            beacon_interval: NonZeroU16::MIN,
+            dtim_period: core::num::NonZeroU8::MIN,
+        }
+    }
+
+    #[test]
+    fn power_and_arp_wire_extents() -> Result<(), Error> {
+        let mut bytes = [0xa5; 64];
+        for bss in 0..4 {
+            for (mode, wire) in [(Mode::Awake, 0), (Mode::Dynamic, 2)] {
+                let len = BssCommand::PowerSave(mode)
+                    .encode(bss, &mut bytes)
+                    .map_err(|_| Error::Geometry)?;
+                assert_eq!(&bytes[..len], &[bss, 0, 0, 0, 21, 0, 8, 0, wire, 0, 0, 0]);
+            }
+            let time = Timing {
+                beacon_interval: NonZeroU16::MAX,
+                dtim_period: core::num::NonZeroU8::MAX,
+            };
+            let len = BssCommand::BeaconTiming(time)
+                .encode(bss, &mut bytes)
+                .map_err(|_| Error::Geometry)?;
+            assert_eq!(
+                &bytes[..len],
+                &[bss, 0, 0, 0, 22, 0, 12, 0, 255, 255, 255, 0, 0, 0, 0, 0]
+            );
+            let len = BssCommand::Disable
+                .encode(bss, &mut bytes)
+                .map_err(|_| Error::Geometry)?;
+            assert_eq!(&bytes[..len], &[bss, 0, 0, 0, 27, 0, 4, 0]);
+            let addresses = [
+                [192, 168, 1, 1],
+                [10, 0, 0, 42],
+                [172, 16, 2, 3],
+                [192, 0, 2, 1],
+            ];
+            for count in 0..=addresses.len() {
+                bytes.fill(0xa5);
+                let len = BssCommand::Arp(&addresses[..count])
+                    .encode(bss, &mut bytes)
+                    .map_err(|_| Error::Geometry)?;
+                assert_eq!(len, 12 + 8 * count);
+                assert_eq!(usize::from(bytes[6]), len - 4);
+                assert_eq!(usize::from(bytes[9]), count);
+                assert_eq!(bytes[8], 1);
+                for (slot, address) in bytes[12..len].as_chunks::<8>().0.iter().zip(addresses) {
+                    assert_eq!(&slot[..4], &address);
+                    assert_eq!(&slot[4..], &[0; 4]);
+                }
+                assert!(bytes[len..].iter().all(|&b| b == 0xa5));
+            }
+        }
+        bytes.fill(0xa5);
+        assert!(BssCommand::Arp(&[[0; 4]; 5]).encode(0, &mut bytes).is_err());
+        assert!(BssCommand::Disable.encode(4, &mut bytes).is_err());
+        assert!(
+            BssCommand::PowerSave(Mode::Dynamic)
+                .encode(0, &mut bytes[..11])
+                .is_err()
+        );
+        assert!(bytes.iter().all(|&b| b == 0xa5));
+        Ok(())
+    }
+
+    #[test]
+    fn only_confirmed_client_bss_can_enable_autonomous_power_save() -> Result<(), Error> {
+        for (role, state, allowed) in [
+            (Connection::InfrastructureStation, BssState::Connected, true),
+            (Connection::P2pClient, BssState::Connected, true),
+            (
+                Connection::InfrastructureStation,
+                BssState::Disconnected,
+                false,
+            ),
+            (Connection::InfrastructureAp, BssState::Connected, false),
+            (Connection::P2pGo, BssState::Connected, false),
+            (Connection::AdHoc, BssState::Connected, false),
+        ] {
+            let mut registry = Registry::new(EPOCH);
+            let station = install(&mut registry, role, state)?;
+            let profile = registry
+                .record(station)?
+                .bss_profile()
+                .ok_or(Error::Target)?;
+            assert_eq!((profile.connection, profile.state), (role, state));
+            assert_eq!(profile.revision().station(), station);
+            assert_eq!(profile.revision().operation(), Operation::Install);
+            registry.close(station)?;
+            let ticket = registry.begin(station, Operation::Update)?;
+            let target = registry.target(ticket)?;
+            let mut output = [0; 64];
+            assert_eq!(
+                control::bss_power(
+                    &registry,
+                    target,
+                    SELECTORS,
+                    BssCommand::PowerSave(Mode::Dynamic),
+                    &mut output
+                )
+                .is_ok(),
+                allowed
+            );
+            assert_eq!(
+                control::bss_power(
+                    &registry,
+                    target,
+                    SELECTORS,
+                    BssCommand::Arp(&[[10, 1, 2, 3]]),
+                    &mut output
+                )
+                .is_ok(),
+                allowed
+            );
+            if role == Connection::InfrastructureStation && state == BssState::Disconnected {
+                assert!(
+                    control::bss_power(
+                        &registry,
+                        target,
+                        SELECTORS,
+                        BssCommand::Arp(&[]),
+                        &mut output
+                    )
+                    .is_ok()
+                );
+            }
+        }
+        // A manually activated record without a BASIC acknowledgment is not
+        // a role authorization, even though its numeric BSS is live.
+        let mut registry = Registry::new(EPOCH);
+        let station = registry.reserve_interface()?;
+        activate(&mut registry, station)?;
+        registry.close(station)?;
+        let ticket = registry.begin(station, Operation::Update)?;
+        assert!(matches!(
+            control::bss_power(
+                &registry,
+                registry.target(ticket)?,
+                SELECTORS,
+                BssCommand::Disable,
+                &mut [0; 16]
+            ),
+            Err(Error::Target)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn profile_change_invalidates_prepared_autonomous_commands() -> Result<(), Error> {
+        let mut registry = Registry::new(EPOCH);
+        let station = install(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Connected,
+        )?;
+        registry.close(station)?;
+        let ticket = registry.begin(station, Operation::Update)?;
+        let target = registry.target(ticket)?;
+        let mut pm = [0; 16];
+        let mut bss = [0; 64];
+        let request = control::bss_power(
+            &registry,
+            target,
+            SELECTORS,
+            BssCommand::PowerSave(Mode::Dynamic),
+            &mut pm,
+        )?;
+        let mut writer = Bss::new(target, SELECTORS, &mut bss)?;
+        writer.basic(
+            &registry,
+            BasicBss {
+                bssid: [2, 8, 7, 6, 5, 4],
+                ..basic(station, BssState::Connected)
+            },
+        )?;
+        let same_state = writer.finish()?;
+        assert!(matches!(
+            Plan::new(&registry, ticket, &[same_state, request]),
+            Err(Error::Target)
+        ));
+        let mut writer = Bss::new(target, SELECTORS, &mut bss)?;
+        writer.basic(&registry, basic(station, BssState::Disconnected))?;
+        let requests = [writer.finish()?, request];
+        assert!(matches!(
+            Plan::new(&registry, ticket, &requests),
+            Err(Error::Target)
+        ));
+        let requests = [requests[0]];
+        let plan = Plan::new(&registry, ticket, &requests)?;
+        assert_eq!(execute(&plan, ResultMode::Success), Outcome::Accepted);
+        plan.complete(&mut registry, Outcome::Accepted)?;
+        registry.activate(station)?;
+        registry.close(station)?;
+        let ticket = registry.begin(station, Operation::Update)?;
+        assert!(matches!(
+            control::bss_power(
+                &registry,
+                registry.target(ticket)?,
+                SELECTORS,
+                BssCommand::PowerSave(Mode::Dynamic),
+                &mut pm
+            ),
+            Err(Error::Target)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn power_batch_partial_failure_invalidates_bss_authority() -> Result<(), Error> {
+        for mode in [
+            ResultMode::Success,
+            ResultMode::Unpublished,
+            ResultMode::Partial,
+            ResultMode::Rejected,
+            ResultMode::Ambiguous,
+        ] {
+            let mut registry = Registry::new(EPOCH);
+            let station = install(
+                &mut registry,
+                Connection::InfrastructureAp,
+                BssState::Connected,
+            )?;
+            let before = registry.record(station)?.bss_profile();
+            registry.close(station)?;
+            let ticket = registry.begin(station, Operation::Update)?;
+            let target = registry.target(ticket)?;
+            let mut disable = [0; 16];
+            let mut enable = [0; 16];
+            let requests = [
+                control::bss_power(
+                    &registry,
+                    target,
+                    SELECTORS,
+                    BssCommand::Disable,
+                    &mut disable,
+                )?,
+                control::bss_power(
+                    &registry,
+                    target,
+                    SELECTORS,
+                    BssCommand::BeaconTiming(timing()),
+                    &mut enable,
+                )?,
+            ];
+            let plan = Plan::new(&registry, ticket, &requests)?;
+            let outcome = execute(&plan, mode);
+            plan.complete(&mut registry, outcome)?;
+            assert_eq!(
+                registry.record(station)?.bss_profile(),
+                if outcome == Outcome::Failed {
+                    None
+                } else {
+                    before
+                }
+            );
+            assert_eq!(
+                registry.record(station)?.phase,
+                match outcome {
+                    Outcome::Accepted => Phase::Reconfigured,
+                    Outcome::Unpublished => Phase::Closing,
+                    Outcome::Failed => Phase::Faulted,
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peer_bss_updates_belong_to_original_interface() -> Result<(), Error> {
+        let mut registry = Registry::new(EPOCH);
+        let interface = install(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Disconnected,
+        )?;
+        let peer = registry.reserve_peer(interface, NonZeroU64::MIN, 0)?;
+        activate(&mut registry, peer)?;
+        for (state, outcome) in [
+            (BssState::Connected, Outcome::Accepted),
+            (BssState::Disconnected, Outcome::Failed),
+        ] {
+            registry.close(peer)?;
+            let ticket = registry.begin(peer, Operation::Update)?;
+            let target = registry.target(ticket)?;
+            let mut bytes = [0; 64];
+            let mut writer = Bss::new(target, SELECTORS, &mut bytes)?;
+            writer.basic(
+                &registry,
+                BasicBss {
+                    station: peer,
+                    ..basic(interface, state)
+                },
+            )?;
+            let requests = [writer.finish()?];
+            let plan = Plan::new(&registry, ticket, &requests)?;
+            plan.complete(&mut registry, outcome)?;
+            assert_eq!(registry.record(peer)?.bss_profile(), None);
+            let profile = registry.record(interface)?.bss_profile();
+            if outcome == Outcome::Accepted {
+                let profile = profile.ok_or(Error::Target)?;
+                assert_eq!(
+                    (profile.connection, profile.state),
+                    (Connection::InfrastructureStation, state)
+                );
+                assert_eq!(profile.revision(), ticket);
+            } else {
+                assert_eq!(profile, None);
+            }
+            if outcome == Outcome::Accepted {
+                registry.activate(peer)?;
+            }
+        }
+        Ok(())
+    }
 }

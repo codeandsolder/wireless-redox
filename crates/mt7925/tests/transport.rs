@@ -57,6 +57,7 @@ struct Mock {
     events: Vec<u8>,
     deadlines: Vec<u64>,
     publication: Option<Publication<u8>>,
+    script: VecDeque<Option<Publication<u8>>>,
     fault: Fault,
 }
 
@@ -69,7 +70,10 @@ impl Link for Mock {
         payload: &[u8],
     ) -> Result<(), Publication<u8>> {
         self.writes.push((ring, header.to_vec(), payload.to_vec()));
-        self.publication.take().map_or(Ok(()), Err)
+        self.script
+            .pop_front()
+            .unwrap_or_else(|| self.publication.take())
+            .map_or(Ok(()), Err)
     }
 
     fn now_ms(&self) -> u64 {
@@ -507,5 +511,227 @@ mod hif {
         assert!(!transport.is_idle());
         assert_eq!(link.deadlines, [3000, 3000]);
         assert_eq!(link.events, [9]);
+    }
+
+    #[test]
+    fn sleep_policy_override_restores_runtime_without_repeating_hif() -> Result<(), String> {
+        use wireless_mt7925::pm::{self, Policy, State as PowerState};
+        let mut policy = pm::Owner::new(EPOCH, Policy::FullPower);
+        let mut hif = Owner::new(EPOCH, Interface::Pcie);
+        let mut link = Mock::default();
+        let mut session = Session::new(EPOCH);
+        let mut scratch = [0; 128];
+        assert_eq!(policy.submitted(), None);
+        {
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            check(policy.set(&mut transport, Policy::FullPower))?;
+            check(policy.set(&mut transport, Policy::FullPower))?;
+        }
+        assert_eq!(link.writes.len(), 1);
+        assert_eq!(link.writes[0].1[34], 14);
+        assert_eq!(link.writes[0].2, pm::deep_sleep(Policy::FullPower));
+        assert_eq!(
+            &link.writes[0].2[..30],
+            &[
+                0, 0, 0, 0, 2, 0, 0x4c, 1, 0, 0, 0, 0, 14, 0, 0, 0, b'K', b'e', b'e', b'p', b'F',
+                b'u', b'l', b'l', b'P', b'w', b'r', b' ', b'1', 0
+            ]
+        );
+        assert!(link.writes[0].2[30..].iter().all(|&b| b == 0));
+        link.queue.push_back(result(&body(true, 2, 2)));
+        {
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            check(policy.suspend(&mut transport, &mut hif))?;
+            assert_eq!(policy.state(), PowerState::Override);
+            assert_eq!(policy.desired(), Policy::FullPower);
+            assert_eq!(policy.submitted(), Some(Policy::AllowDeepSleep));
+            assert_eq!(
+                policy.set(&mut transport, Policy::FullPower),
+                Err(pm::Failure::Admission)
+            );
+        }
+        link.publication = Some(Publication::Unpublished(5));
+        {
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            let failure = policy
+                .resume(&mut transport, &mut hif)
+                .err()
+                .ok_or("unpublished HIF")?;
+            assert!(failure.resume_retryable());
+            assert!(policy.resume_pending(&hif));
+            assert_eq!(hif.state(), State::Suspended);
+        }
+        link.queue.push_back(result(&body(false, 1, 0)));
+        link.script
+            .extend([None, Some(Publication::Unpublished(6))]);
+        {
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            let failure = policy
+                .resume(&mut transport, &mut hif)
+                .err()
+                .ok_or("unpublished restore")?;
+            assert!(failure.resume_retryable());
+            assert_eq!(policy.state(), PowerState::Restoring);
+            assert_eq!(hif.state(), State::Active);
+            assert!(policy.resume_pending(&hif));
+            check(policy.resume(&mut transport, &mut hif))?;
+            assert_eq!(policy.state(), PowerState::Runtime);
+            assert_eq!(policy.submitted(), Some(Policy::FullPower));
+            assert!(transport.is_idle());
+        }
+        assert_eq!(
+            link.writes
+                .iter()
+                .map(|(_, header, _)| header[34])
+                .collect::<Vec<_>>(),
+            [14, 14, 7, 7, 7, 14, 14]
+        );
+        assert_eq!(link.writes[1].2, pm::deep_sleep(Policy::AllowDeepSleep));
+        assert_eq!(link.writes[6].2, pm::deep_sleep(Policy::FullPower));
+        Ok(())
+    }
+
+    #[test]
+    fn suspend_rollback_preserves_original_preference_or_faults() {
+        use wireless_mt7925::pm::{self, Policy, State as PowerState};
+        for case in 0..3 {
+            let restore = || match case {
+                1 => Some(Publication::Unpublished(8)),
+                2 => Some(Publication::Ambiguous(9)),
+                _ => None,
+            };
+            let mut policy = pm::Owner::new(EPOCH, Policy::FullPower);
+            let mut hif = Owner::new(EPOCH, Interface::Pcie);
+            let mut link = Mock::default();
+            let mut session = Session::new(EPOCH);
+            let mut scratch = [0; 128];
+            link.script
+                .extend([None, Some(Publication::Unpublished(7)), restore()]);
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            let original = Failure::Transaction(EventFailure::Transport(Error::Publication(
+                Publication::Unpublished(7),
+            )));
+            let expected = match restore() {
+                None => pm::Failure::Hif(original),
+                Some(error) => pm::Failure::Rollback {
+                    hif: original,
+                    restore: Error::Publication(error),
+                },
+            };
+            assert_eq!(policy.suspend(&mut transport, &mut hif), Err(expected));
+            assert_eq!(policy.desired(), Policy::FullPower);
+            assert_eq!(hif.state(), State::Active);
+            assert_eq!(
+                policy.state(),
+                if restore().is_none() {
+                    PowerState::Runtime
+                } else {
+                    PowerState::Faulted
+                }
+            );
+            assert_eq!(
+                policy.submitted(),
+                match restore() {
+                    None => Some(Policy::FullPower),
+                    Some(Publication::Unpublished(_)) => Some(Policy::AllowDeepSleep),
+                    Some(Publication::Ambiguous(_)) => None,
+                }
+            );
+            assert_eq!(
+                transport.is_idle(),
+                !matches!(restore(), Some(Publication::Ambiguous(_)))
+            );
+            assert_eq!(
+                link.writes
+                    .iter()
+                    .map(|(_, header, _)| header[34])
+                    .collect::<Vec<_>>(),
+                [14, 7, 14]
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_deep_sleep_needs_no_override_or_redundant_restore() -> Result<(), String> {
+        use wireless_mt7925::pm::{self, Policy, State as PowerState};
+        let mut policy = pm::Owner::new(EPOCH, Policy::AllowDeepSleep);
+        let mut hif = Owner::new(EPOCH, Interface::Pcie);
+        let mut link = Mock::default();
+        let mut session = Session::new(EPOCH);
+        let mut scratch = [0; 128];
+        link.queue
+            .extend([result(&body(true, 2, 2)), result(&body(false, 1, 0))]);
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        check(policy.set(&mut transport, Policy::AllowDeepSleep))?;
+        check(policy.suspend(&mut transport, &mut hif))?;
+        check(policy.resume(&mut transport, &mut hif))?;
+        assert_eq!(policy.state(), PowerState::Runtime);
+        assert_eq!(policy.submitted(), Some(Policy::AllowDeepSleep));
+        assert_eq!(
+            link.writes
+                .iter()
+                .map(|(_, header, _)| header[34])
+                .collect::<Vec<_>>(),
+            [14, 7, 7]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn uncertain_policy_or_hif_publication_cannot_reopen() {
+        use wireless_mt7925::pm::{self, Policy, State as PowerState};
+        for first in [true, false] {
+            let mut policy = pm::Owner::new(EPOCH, Policy::FullPower);
+            let mut hif = Owner::new(EPOCH, Interface::Pcie);
+            let mut link = Mock::default();
+            if !first {
+                link.script.push_back(None);
+            }
+            link.script.push_back(Some(Publication::Ambiguous(1)));
+            let mut session = Session::new(EPOCH);
+            let mut scratch = [0; 128];
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+            assert!(policy.suspend(&mut transport, &mut hif).is_err());
+            assert_eq!(policy.state(), PowerState::Faulted);
+            assert!(!transport.is_idle());
+            assert_eq!(
+                policy.set(&mut transport, Policy::FullPower),
+                Err(pm::Failure::Admission)
+            );
+        }
+    }
+
+    #[test]
+    fn known_unpublished_runtime_policy_retains_previous_request() -> Result<(), String> {
+        use wireless_mt7925::pm::{self, Policy, State as PowerState};
+        let mut policy = pm::Owner::new(EPOCH, Policy::FullPower);
+        let mut hif = Owner::new(EPOCH, Interface::Pcie);
+        let mut link = Mock::default();
+        let mut session = Session::new(EPOCH);
+        let mut scratch = [0; 128];
+        link.script.extend([
+            None,
+            Some(Publication::Unpublished(1)),
+            Some(Publication::Unpublished(2)),
+        ]);
+        let mut transport = SessionTransport::new(&mut session, &mut link, &mut scratch);
+        check(policy.set(&mut transport, Policy::FullPower))?;
+        assert_eq!(
+            policy.set(&mut transport, Policy::AllowDeepSleep),
+            Err(pm::Failure::Transport(Error::Publication(
+                Publication::Unpublished(1)
+            )))
+        );
+        assert_eq!(
+            policy.suspend(&mut transport, &mut hif),
+            Err(pm::Failure::Transport(Error::Publication(
+                Publication::Unpublished(2)
+            )))
+        );
+        assert_eq!(policy.state(), PowerState::Runtime);
+        assert_eq!(policy.desired(), Policy::FullPower);
+        assert_eq!(policy.submitted(), Some(Policy::FullPower));
+        assert!(transport.is_idle());
+        Ok(())
     }
 }

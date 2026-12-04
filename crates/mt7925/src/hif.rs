@@ -196,6 +196,12 @@ impl Owner {
         }
     }
 
+    /// Firmware epoch owned by this handshake.
+    #[must_use = "bind power policy to the original HIF owner"]
+    pub const fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
     /// Last confirmed state.
     #[must_use = "gate ordinary commands on the confirmed HIF state"]
     pub const fn state(&self) -> State {
