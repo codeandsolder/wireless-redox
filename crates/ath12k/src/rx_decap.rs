@@ -100,7 +100,13 @@ pub enum Format {
 
 impl Format {
     const fn from_metadata(metadata: Metadata) -> Self {
-        match metadata.msdu.decap() {
+        Self::from_code(metadata.msdu.decap())
+    }
+
+    /// Decode the two-bit hardware receive format.
+    #[must_use = "retain the original hardware format"]
+    pub(crate) const fn from_code(code: u8) -> Self {
+        match code {
             0 => Self::Raw,
             1 => Self::NativeWifi,
             2 => Self::EthernetII,

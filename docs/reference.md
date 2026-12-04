@@ -750,17 +750,31 @@ ID inventory and uses the reported DMA length plus the five-byte monitor
 length adjustment (the reference raw packet pull offset is eight bytes).
 The native worker resolves each checked reference only after
 returning the copied destination slots, synchronizes its original page,
-and delivers its borrowed bytes together with the original user/TLV
-metadata. Duplicate references cannot claim either a returned status
+and retains the original owner in the preallocated MPDU assembler. Duplicate references cannot claim either a returned status
 page or a previously returned capture page. A consumer fault after batch
 release poisons the epoch and prohibits further publication; remaining
 unreturned pages stay with the original pool until the physical fence.
 Flushed/truncated status buffers are not interpreted as capture ownership
 evidence. The source ring live-page bound remains the usable ring capacity,
 rather than allowing speculative growth into the larger cookie namespace.
-No monitor capture filter is enabled by this startup path; PPDU/MPDU
-assembly, PHY/radiotap interpretation and production capture delivery
-remain upper-layer work. `scripts/monitor-parity.sh` extracts the original
+The assembler retains scatter-backed capture owners through PPDU completion.
+MPDU_START decodes the original peer/device, PHY PPDU ID and length from
+the declared info2 field (the C consumer reads its length mask from info1).
+MSDU_END uses the original decap format and seven hardware error bits from
+wifi7/hal_rx_desc.h; errors accumulate per MPDU, including failed FCS.
+Capture references and MSDU records are independent ordered streams within
+the MPDU; each MSDU record retains its position relative to capture references.
+Mixed decap formats are retained rather than coerced to one format.
+The eight-byte capture prefix is excluded from borrowed payload slices.
+Truncated or incomplete MPDUs are discarded without losing other valid
+MPDUs; PPDU flush, truncation and replacement release all retained owners.
+Segment, MPDU and MSDU-record storage each use one source-ring entry count;
+exhaustion is reported and drops the affected MPDU, never leaking its DMA
+owner. No packet copying or allocation is required in the NAPI assembly
+path. The sink receives complete original scatter captures, not fabricated
+802.11 frames for hardware-decapped payloads.
+Monitor filter activation, on-air reconstruction of decapped payloads,
+radiotap construction and production capture delivery remain separate work. `scripts/monitor-parity.sh` extracts the original
 descriptor structures, masks and capture extent definitions from pinned
 backports-7.2 and compares 102,400 vectors plus 64 embedded references.
 Firmware does not provide an ID generation, so rotation reduces immediate
@@ -777,7 +791,8 @@ host metadata. User storage is allocated before ring binding, not on the
 NAPI stack. Malformed or contradictory telemetry suppresses only that
 report without preventing retirement of embedded capture cookies.
 The monitor oracle additionally compares 256 patterns across seven original
-telemetry structures (1,792 records).
+telemetry structures (1,792 records), plus 256 MPDU/MSDU pattern pairs
+and the embedded capture flags and prefix offset.
 
 `dp_hw` requires the QMI-provided CMEM aperture and exact WMI hardware plan
 before programming cookie-conversion registers and four REO destination rings.

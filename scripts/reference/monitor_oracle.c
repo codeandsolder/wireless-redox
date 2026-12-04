@@ -13,6 +13,7 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef uint16_t __le16;
 typedef uint32_t __le32;
 typedef uint64_t __le64;
 #define __packed __attribute__((packed))
@@ -86,11 +87,15 @@ static void status_vectors(void)
                 const struct dp_mon_packet_info packet = {
                     .cookie = UINT64_C(0x12345678fffc0000) | (n * 97),
                     .dma_length = (u16)(n * 31),
+                    .msdu_continuation = (n & 1) != 0,
+                    .truncated = (n & 2) != 0,
                 };
-                printf("%" PRIu64 " %" PRIu64 " %u %u\n",
+                printf("%" PRIu64 " %" PRIu64 " %u %u %u %u %u\n",
                        packet.cookie, GET((u64)DP_RXDMA_BUF_COOKIE_BUF_ID, packet.cookie),
                        packet.dma_length,
-                       packet.dma_length + ATH12K_MON_RX_DOT11_OFFSET);
+                       packet.dma_length + ATH12K_MON_RX_DOT11_OFFSET,
+                       packet.msdu_continuation, packet.truncated,
+                       ATH12K_MON_RX_PKT_OFFSET);
             }
         }
     }
@@ -195,11 +200,32 @@ static void telemetry_vectors(void)
     }
 }
 
+static void mpdu_vectors(void)
+{
+    for (u32 n = 0; n < 256; n++) {
+        struct hal_rx_mpdu_start start;
+        struct hal_rx_msdu_end end;
+        fill_words(&start, sizeof(start), n);
+        fill_words(&end, sizeof(end), n);
+        FIELD(HAL_RX_MPDU_START_INFO0_PPDU_ID, start.info0);
+        FIELD(HAL_RX_MPDU_START_INFO1_PEERID, start.info1);
+        FIELD(HAL_RX_MPDU_START_INFO1_DEVICE_ID, start.info1);
+        FIELD(HAL_RX_MPDU_START_INFO2_MPDU_LEN, start.info2);
+        FIELD(RX_MSDU_END_INFO11_DECAP_FORMAT, end.info1);
+        EMIT(le32toh(end.info2) & (RX_MSDU_END_INFO13_FCS_ERR |
+            RX_MSDU_END_INFO13_DECRYPT_ERR | RX_MSDU_END_INFO13_TKIP_MIC_ERR |
+            RX_MSDU_END_INFO13_A_MSDU_ERROR | RX_MSDU_END_INFO13_OVERFLOW_ERR |
+            RX_MSDU_END_INFO13_MSDU_LEN_ERR | RX_MSDU_END_INFO13_MPDU_LEN_ERR));
+        puts("");
+    }
+}
+
 int main(void)
 {
     source_vectors();
     destination_vectors();
     status_vectors();
     telemetry_vectors();
+    mpdu_vectors();
     return ferror(stdout) ? 1 : 0;
 }

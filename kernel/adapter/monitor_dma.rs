@@ -12,6 +12,7 @@ use wireless_ath12k::{
     dp_lmac::Kind,
     dp_service::{Pending, Progress, WorkError},
     monitor::{self, Buffer, Event, RefillStop},
+    monitor_mpdu::{self, Frame, MsduRecord, Segment},
     monitor_status::{self, Cursor, Delivery},
     monitor_telemetry::{self, User},
     platform_lifecycle::{GroupDrained, Quiesced},
@@ -44,6 +45,12 @@ pub(crate) struct Owner {
     destination: Option<srng::Destination<ce::LmacDestination>>,
     scratch: KVVec<Option<Event<page_pool::Page>>>,
     cursor: Cursor,
+    assembly: monitor_mpdu::Assembly<
+        page_pool::Page,
+        completions::Slots<Segment<page_pool::Page>>,
+        completions::Slots<Frame>,
+        completions::Slots<MsduRecord>,
+    >,
     telemetry: monitor_telemetry::State,
     users: KVVec<User>,
     drained: bool,
@@ -70,6 +77,13 @@ impl Owner {
         }
         let ids = monitor::Pool::new(plan.boot(), source, Slots(slots)).map_err(|_| EINVAL)?;
         let scratch = completions::vacant(BATCH)?;
+        let capture_slots = usize::try_from(source.entries()).map_err(|_| EOVERFLOW)?;
+        let assembly = monitor_mpdu::Assembly::new(
+            completions::Slots(completions::vacant(capture_slots)?),
+            completions::Slots(completions::vacant(capture_slots)?),
+            completions::Slots(completions::vacant(capture_slots)?),
+            page_pool::Page::bytes,
+        );
         let mut users = KVVec::with_capacity(monitor_telemetry::USERS, GFP_KERNEL)?;
         for _ in 0..monitor_telemetry::USERS {
             users.push(User::default(), GFP_KERNEL)?;
@@ -86,6 +100,7 @@ impl Owner {
             destination: None,
             scratch,
             cursor: Cursor::default(),
+            assembly,
             telemetry: monitor_telemetry::State::default(),
             users,
             drained: false,
@@ -179,6 +194,7 @@ impl Owner {
             return Ok(Progress::default());
         }
         let cursor = &mut self.cursor;
+        let assembly = &mut self.assembly;
         let telemetry = &mut self.telemetry;
         let users = <&mut [User; monitor_telemetry::USERS]>::try_from(self.users.as_mut_slice())
             .map_err(|_| fail(EIO, 0))?;
@@ -211,22 +227,21 @@ impl Owner {
                         if let Some(report) = telemetry.observe(users, event) {
                             deliver(Delivery::Telemetry(report));
                         }
+                        assembly.observe(event, |report| {
+                            for (frame, parts) in report.frames() {
+                                deliver(Delivery::Mpdu {
+                                    frame,
+                                    parts: &parts,
+                                });
+                            }
+                            deliver(Delivery::Assembly(report.summary));
+                        });
                         if let monitor_status::Event::Tlv { ppdu, tlv } = event
                             && let Some(address) = tlv.packet().map_err(|_| EIO)?
                         {
                             let mut packet = claims.capture(address).map_err(|_| EIO)?;
                             packet.owner.sync(packet.window)?;
-                            let bytes = packet
-                                .owner
-                                .bytes()
-                                .get(..usize::from(address.extent()))
-                                .ok_or(EIO)?;
-                            deliver(Delivery::Capture {
-                                ppdu,
-                                tlv,
-                                address,
-                                bytes,
-                            });
+                            assembly.capture(ppdu, Segment::new(address, packet.owner));
                         } else {
                             deliver(Delivery::Status(event));
                         }
@@ -262,6 +277,7 @@ impl Owner {
     pub(crate) fn drain(&mut self, proof: &Quiesced) -> Result {
         self.ids.drain(proof, drop).map_err(|_| EINVAL)?;
         self.cursor = Cursor::default();
+        self.assembly.reset();
         self.drained = true;
         Ok(())
     }

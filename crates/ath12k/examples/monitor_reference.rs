@@ -76,6 +76,7 @@ fn status(out: &mut impl Write) -> io::Result<()> {
             if tag == BUFFER_ADDRESS {
                 bytes.extend((0x1234_5678_fffc_0000_u64 | (u64::from(n) * 97)).to_le_bytes());
                 bytes.extend((n * 31).to_le_bytes());
+                bytes.extend([u8::from(n & 1 != 0), u8::from(n & 2 != 0)]);
             }
             let physical = if tag == PPDU_END {
                 4
@@ -99,11 +100,14 @@ fn status(out: &mut impl Write) -> io::Result<()> {
             if let Some(address) = record.packet().map_err(error)? {
                 writeln!(
                     out,
-                    "{} {} {} {}",
+                    "{} {} {} {} {} {} {}",
                     address.cookie(),
                     address.id(),
                     address.dma_length(),
-                    address.extent()
+                    address.extent(),
+                    u8::from(address.continuation()),
+                    u8::from(address.truncated()),
+                    wireless_ath12k::monitor_status::PACKET_OFFSET
                 )?;
             }
         }
@@ -217,11 +221,58 @@ fn telemetry_vectors(out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
+fn mpdu_vectors(out: &mut impl Write) -> io::Result<()> {
+    use wireless_ath12k::{
+        monitor_mpdu::{self, MsduEnd, Start},
+        rx_decap::Format,
+    };
+    for seed in 0..256_u32 {
+        let bytes: Vec<u8> = (0..32_u32)
+            .flat_map(|i| {
+                seed.wrapping_mul(0x9e37_79b9)
+                    .wrapping_add(i.wrapping_mul(0x85eb_ca6b))
+                    .to_le_bytes()
+            })
+            .collect();
+        let tlv = |tag| Tlv {
+            header: 0,
+            tag,
+            declared: 0,
+            user: 0,
+            value: &bytes,
+        };
+        let start =
+            Start::decode(tlv(monitor_mpdu::MPDU_START)).ok_or_else(|| error("missing start"))?;
+        let end =
+            MsduEnd::decode(tlv(monitor_mpdu::MSDU_END)).ok_or_else(|| error("missing end"))?;
+        let format = match end.format {
+            Format::Raw => 0,
+            Format::NativeWifi => 1,
+            Format::EthernetII => 2,
+            Format::Ethernet8023 => 3,
+        };
+        emit(
+            out,
+            [
+                start.phy_ppdu,
+                start.peer,
+                start.device,
+                start.advertised,
+                format,
+                end.errors,
+            ],
+        )?;
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     sources(&mut out)?;
     destinations(&mut out)?;
     status(&mut out)?;
     telemetry_vectors(&mut out)?;
+    mpdu_vectors(&mut out)?;
     out.flush()
 }
