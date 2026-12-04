@@ -11,7 +11,7 @@ use kernel::{
     sync::{Arc, Mutex},
 };
 use wireless_mt7925::{
-    boot, control, dma_link, key,
+    boot, control, dma_link, key, regulatory,
     session::Epoch,
     station::{self, Operation, Outcome, Phase, Record, Registry, Ticket},
     status::{self, Station},
@@ -34,6 +34,7 @@ pub(crate) enum Failure {
     Status(status::Error),
     Kernel(Error),
     Control(control::Error),
+    Regulatory(regulatory::Error),
     Hardware(boot::Error<Error>),
     Firmware(control::Failure<dma_link::Error<Error, Error>>),
     Key(key::Error),
@@ -159,6 +160,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         engine: &Engine<EV, S, D, F>,
         ticket: Ticket,
         requests: &[control::Request<'_>],
+        permit: Option<regulatory::Permit>,
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
         let plan = {
@@ -188,6 +190,8 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             }
             control::Plan::new(&registry, ticket, requests).map_err(Failure::Control)?
         };
+        plan.qualify_channel(context.regulatory(), permit)
+            .map_err(Failure::Regulatory)?;
         if !context.ready_for(ticket.station().epoch) {
             return Err(Failure::Hardware(boot::Error::WrongEpoch));
         }

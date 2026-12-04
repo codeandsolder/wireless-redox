@@ -17,7 +17,7 @@ use wireless_mt7925::{
     device_config, dma, dma_link,
     firmware::PatchOutcome,
     pci::{RingKind, RingMemory},
-    plane, ring, rx,
+    plane, regulatory, ring, rx,
     session::Epoch,
 };
 
@@ -118,6 +118,7 @@ pub(crate) enum Failure {
     Refill { kind: RingKind, error: ReceiveError },
     Download(boot::DownloadError<Error, dma_link::Error<Error, Error>>),
     Configuration(device_config::Error<dma_link::Error<Error, Error>>),
+    Regulatory(regulatory::Failure<dma_link::Error<Error, Error>>),
     Start(super::mt7925_pci::StartFailure),
 }
 
@@ -135,6 +136,10 @@ pub(crate) struct Context {
     receive_extent: NonZeroU16,
     boot: Boot,
     images: Images,
+    inventory: Option<device_config::Inventory>,
+    radio: regulatory::Regulatory,
+    channels: KBox<regulatory::Table>,
+    policy_scratch: KVVec<u8>,
 }
 
 impl Context {
@@ -179,14 +184,72 @@ impl Context {
     /// Discover the boot-ready device under the serialized command owner.
     /// The selected vendor tables borrow the retained firmware image.
     pub(crate) fn configure<EV: Events, S: ReceiveSink, T, F>(
-        &self,
+        &mut self,
         engine: &Engine<EV, S, T, F>,
-    ) -> core::result::Result<device_config::Config<'_>, Failure> {
+    ) -> core::result::Result<device_config::Inventory, Failure> {
+        if self.inventory.is_some() {
+            return Err(Failure::Kernel(EBUSY));
+        }
         let (_, ram) = self.images.parsed().map_err(Failure::Image)?;
-        engine
+        let config = engine
             .command(|transport| device_config::Config::configure(&self.boot, transport, ram))
             .map_err(Failure::Kernel)?
-            .map_err(Failure::Configuration)
+            .map_err(Failure::Configuration)?;
+        let inventory = config.inventory();
+        self.inventory = Some(inventory);
+        Ok(inventory)
+    }
+
+    /// Revoke all policy permits before the platform closes/drains TX,
+    /// firmware scans and off-channel activity. Reapply only after that
+    /// fence and while holding the exclusive radio configuration owner.
+    pub(crate) fn close_radio(&mut self) {
+        self.radio.close();
+    }
+
+    pub(crate) const fn regulatory(&self) -> &regulatory::Regulatory {
+        &self.radio
+    }
+
+    pub(crate) fn permit(
+        &self,
+        channel: wireless_mt7925::control::ChannelContext,
+        usage: regulatory::Usage,
+        phy: regulatory::Phy,
+    ) -> core::result::Result<regulatory::Permit, regulatory::Error> {
+        if !self.ready_for(self.resources.epoch()) {
+            return Err(regulatory::Error::State);
+        }
+        self.radio.permit(&self.channels, channel, usage, phy)
+    }
+
+    /// Program the complete country, channel and power configuration
+    /// using the retained original firmware and preallocated workspace.
+    pub(crate) fn apply_regulatory<EV: Events, S: ReceiveSink, T, F>(
+        &mut self,
+        engine: &Engine<EV, S, T, F>,
+        policy: regulatory::Policy<'_>,
+    ) -> core::result::Result<regulatory::Generation, Failure> {
+        if !self.ready_for(self.resources.epoch()) {
+            return Err(Failure::Kernel(ENODEV));
+        }
+        let inventory = self.inventory.ok_or(Failure::Kernel(ENODEV))?;
+        let (_, ram) = self.images.parsed().map_err(Failure::Image)?;
+        let config = inventory.configuration(ram).map_err(|error| {
+            Failure::Regulatory(regulatory::Failure::Policy(regulatory::Error::Clc(error)))
+        })?;
+        engine
+            .command(|transport| {
+                self.radio.apply(
+                    config,
+                    policy,
+                    &mut self.channels,
+                    transport,
+                    self.policy_scratch.as_mut_slice(),
+                )
+            })
+            .map_err(Failure::Kernel)?
+            .map_err(Failure::Regulatory)
     }
 }
 
@@ -214,6 +277,16 @@ impl<T> PreparedDevice<T> {
         let device: &Device<Core> = pdev.as_ref();
         let rings = RingSet::allocate(device, &bar, limits).map_err(Failure::Kernel)?;
         let control = ControlPlane::new(bar, mailbox.clone()).map_err(Failure::Kernel)?;
+        let channels =
+            KBox::new(regulatory::Table::new(), GFP_KERNEL).map_err(|_| Failure::Kernel(ENOMEM))?;
+        let extent = u16::MAX as usize - wireless_mt7925::mcu::UNIFIED_HEADER_LEN;
+        let mut policy_scratch =
+            KVVec::with_capacity(extent, GFP_KERNEL).map_err(|_| Failure::Kernel(ENOMEM))?;
+        for _ in 0..extent {
+            policy_scratch
+                .push(0, GFP_KERNEL)
+                .map_err(|_| Failure::Kernel(ENOMEM))?;
+        }
         Ok(Self {
             context: Context {
                 resources,
@@ -222,6 +295,10 @@ impl<T> PreparedDevice<T> {
                 receive_extent: limits.extent,
                 boot: Boot::new(epoch.device),
                 images,
+                inventory: None,
+                radio: regulatory::Regulatory::new(epoch),
+                channels,
+                policy_scratch,
             },
             rings,
         })

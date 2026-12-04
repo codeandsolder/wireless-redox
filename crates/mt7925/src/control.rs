@@ -133,6 +133,8 @@ pub struct Request<'a> {
     form: Form,
     selectors: Selectors,
     references: [Option<Station>; 3],
+    channel: Option<ChannelContext>,
+    role: Option<Connection>,
     bytes: &'a [u8],
 }
 
@@ -196,6 +198,8 @@ pub fn device(
         form: Form::Device(enable),
         selectors,
         references: [None; 3],
+        channel: None,
+        role: None,
         bytes,
     })
 }
@@ -306,6 +310,8 @@ pub struct Bss<'a> {
     writer: Writer<'a>,
     state: Option<BssState>,
     references: [Option<Station>; 3],
+    channel: Option<ChannelContext>,
+    role: Option<Connection>,
 }
 
 impl<'a> Bss<'a> {
@@ -321,6 +327,8 @@ impl<'a> Bss<'a> {
             writer: Writer::new(output, &[target.bss(), 0, 0, 0])?,
             state: None,
             references: [None; 3],
+            channel: None,
+            role: None,
         })
     }
 
@@ -385,6 +393,7 @@ impl<'a> Bss<'a> {
         body[27] = self.target.bss();
         self.writer.append(0, &body)?;
         self.state = Some(basic.state);
+        self.role = Some(basic.connection);
         self.references[0] = Some(basic.broadcast);
         self.references[1] = Some(basic.station);
         Ok(())
@@ -443,7 +452,9 @@ impl<'a> Bss<'a> {
     /// # Errors
     /// Invalid channel geometry, duplicate record or insufficient storage.
     pub fn channel(&mut self, channel: ChannelContext) -> Result<(), Error> {
-        self.writer.append(2, &channel.body()?)
+        self.writer.append(2, &channel.body()?)?;
+        self.channel = Some(channel);
+        Ok(())
     }
 
     /// Encode single-link or MLD BSS membership.
@@ -539,6 +550,8 @@ impl<'a> Bss<'a> {
             form: Form::Bss(self.state),
             selectors: self.selectors,
             references: self.references,
+            channel: self.channel,
+            role: self.role,
             bytes: &self.writer.output[..self.writer.length],
         })
     }
@@ -677,7 +690,7 @@ pub struct ChannelContext {
 }
 
 impl ChannelContext {
-    fn body(self) -> Result<[u8; 12], Error> {
+    pub(crate) fn body(self) -> Result<[u8; 12], Error> {
         let band = match self.control.band {
             Band::Ghz2 => 1,
             Band::Ghz5 => 2,
@@ -1295,6 +1308,8 @@ impl<'a> Sta<'a> {
             form: Form::Station,
             selectors: self.selectors,
             references: self.references,
+            channel: None,
+            role: None,
             bytes: &self.writer.output[..self.writer.length],
         })
     }
@@ -1416,6 +1431,47 @@ impl<'a> Plan<'a> {
                 {
                     return Err(Error::Target);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Qualify any BSS channel tuning records against a current RF
+    /// permit. The live association owner must additionally retain
+    /// that permit for all subsequent TX and off-channel activity.
+    ///
+    /// # Errors
+    /// Missing, stale, wrong-channel or insufficient-access permit.
+    pub fn qualify_channel(
+        &self,
+        regulatory: &crate::regulatory::Regulatory,
+        permit: Option<crate::regulatory::Permit>,
+    ) -> Result<(), crate::regulatory::Error> {
+        use crate::regulatory::{Access, Error};
+        for request in self.requests {
+            let Some(channel) = request.channel else {
+                continue;
+            };
+            let permit = permit.ok_or(Error::Denied)?;
+            let access = match (request.role, request.form) {
+                (_, Form::Bss(Some(BssState::Inactive)))
+                | (
+                    Some(Connection::InfrastructureStation | Connection::P2pClient),
+                    Form::Bss(Some(BssState::Disconnected)),
+                ) => Access::Listen,
+                (Some(Connection::InfrastructureStation | Connection::P2pClient), _) => {
+                    Access::Client
+                }
+                // A context-only update has no role evidence. Require
+                // initiation authority rather than guessing client mode.
+                _ => Access::Initiate,
+            };
+            if !regulatory.current(permit)
+                || permit.generation().epoch() != self.target.station().epoch
+                || permit.channel() != channel
+                || permit.access() < access
+            {
+                return Err(Error::Denied);
             }
         }
         Ok(())
