@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use std::{cell::Cell, rc::Rc};
+
+use wireless_ath12k::{
+    monitor::{End, Record},
+    monitor_mpdu::{
+        Assembly, Frame, MPDU_END, MPDU_START, MSDU_END, MsduEnd, MsduRecord, Parts, Report,
+        Segment, Start, Summary,
+    },
+    monitor_status::{BUFFER_ADDRESS, Cursor, Discard, Event, PacketAddress, Tlv, VisitError},
+    rx_decap::Format,
+};
+
+const PPDU: u32 = 0x1234_5678;
+const PHY: u32 = 0xabcd;
+
+const fn tlv(tag: u16, user: u8, value: &[u8]) -> Tlv<'_> {
+    Tlv {
+        header: 0,
+        tag,
+        declared: 0,
+        user,
+        value,
+    }
+}
+
+fn words<const N: usize>(values: [u32; N]) -> Vec<u8> {
+    values.into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+fn start() -> Vec<u8> {
+    let mut values = [0; 30];
+    values[9] = PHY << 16;
+    values[10] = (2 << 30) | (0x1234 << 16) | 0x777;
+    values[13] = 0x456;
+    words(values)
+}
+
+fn end(format: u32, errors: u32) -> Vec<u8> {
+    let mut values = [0; 32];
+    values[19] = format << 8;
+    values[30] = errors;
+    words(values)
+}
+
+fn address(length: u16, continuation: bool, truncated: bool) -> Result<PacketAddress, String> {
+    let mut bytes = [0; 16];
+    bytes[8..10].copy_from_slice(&length.to_le_bytes());
+    bytes[10] = u8::from(continuation);
+    bytes[11] = u8::from(truncated);
+    tlv(BUFFER_ADDRESS, 0, &bytes)
+        .packet()
+        .map_err(|error| format!("{error:?}"))?
+        .ok_or_else(|| "missing capture".into())
+}
+
+#[derive(Debug)]
+struct Owner {
+    drops: Rc<Cell<usize>>,
+    data: Vec<u8>,
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+
+fn bytes(owner: &Owner) -> &[u8] {
+    &owner.data
+}
+
+type TestAssembly<const N: usize, const F: usize> =
+    Assembly<Owner, [Option<Segment<Owner>>; N], [Option<Frame>; F], [Option<MsduRecord>; N]>;
+
+fn assembly<const N: usize, const F: usize>() -> TestAssembly<N, F> {
+    Assembly::new(core::array::from_fn(|_| None), [None; F], [None; N], bytes)
+}
+
+fn capture(addr: PacketAddress, value: u8, drops: &Rc<Cell<usize>>) -> Segment<Owner> {
+    let mut data = vec![value; usize::from(addr.extent())];
+    let prefix = data.len().min(8);
+    data[..prefix].fill(0xff);
+    Segment::new(
+        addr,
+        Owner {
+            drops: Rc::clone(drops),
+            data,
+        },
+    )
+}
+
+fn no_report<const N: usize, const F: usize>(assembly: &mut TestAssembly<N, F>, event: Event<'_>) {
+    let mut called = false;
+    assembly.observe(event, |_| called = true);
+    assert!(!called);
+}
+
+fn status<const N: usize, const F: usize>(
+    assembly: &mut TestAssembly<N, F>,
+    tag: u16,
+    value: &[u8],
+) {
+    no_report(
+        assembly,
+        Event::Tlv {
+            ppdu: PPDU,
+            tlv: tlv(tag, 7, value),
+        },
+    );
+}
+
+fn begin<const N: usize, const F: usize>(assembly: &mut TestAssembly<N, F>) {
+    no_report(assembly, Event::Begin(PPDU));
+}
+
+fn complete<const N: usize, const F: usize>(
+    assembly: &mut TestAssembly<N, F>,
+    callback: impl FnOnce(Report<'_, Owner>),
+) {
+    let mut called = false;
+    assembly.observe(Event::Complete(PPDU), |report| {
+        called = true;
+        callback(report);
+    });
+    assert!(called);
+}
+
+#[test]
+fn original_mpdu_and_msdu_wire_offsets() -> Result<(), String> {
+    let data = start();
+    let result = Start::decode(tlv(MPDU_START, 7, &data)).ok_or("start")?;
+    assert_eq!(
+        result,
+        Start {
+            user: 7,
+            phy_ppdu: PHY,
+            peer: 0x1234,
+            device: 2,
+            advertised: 0x456
+        }
+    );
+    assert!(Start::decode(tlv(MPDU_START, 7, &data[..55])).is_none());
+    for (code, format) in [
+        Format::Raw,
+        Format::NativeWifi,
+        Format::EthernetII,
+        Format::Ethernet8023,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let data = end(u32::try_from(code).map_err(|e| e.to_string())?, u32::MAX);
+        assert_eq!(
+            MsduEnd::decode(tlv(MSDU_END, 0, &data)),
+            Some(MsduEnd {
+                format,
+                errors: MsduEnd::ERROR_MASK
+            })
+        );
+        assert!(MsduEnd::decode(tlv(MSDU_END, 0, &data[..123])).is_none());
+    }
+    let addr = address(11, true, true)?;
+    assert!(addr.continuation());
+    assert!(addr.truncated());
+    assert_eq!(addr.extent(), 16);
+    assert_eq!(addr.payload(&[1; 16]), Some(&[1; 8][..]));
+    assert_eq!(addr.payload(&[0; 15]), None);
+    assert_eq!(address(2, false, false)?.payload(&[0; 7]), None);
+    Ok(())
+}
+
+#[test]
+fn scatter_payloads_and_per_mpdu_errors_publish_only_on_ppdu_end() -> Result<(), String> {
+    let drops = Rc::new(Cell::new(0));
+    let mut a = assembly::<8, 8>();
+    begin(&mut a);
+    status(&mut a, MPDU_START, &start());
+    a.capture(PPDU, capture(address(11, true, false)?, 1, &drops));
+    a.capture(PPDU, capture(address(19, false, false)?, 2, &drops));
+    status(&mut a, MSDU_END, &end(0, 1 << 31));
+    a.capture(PPDU, capture(address(7, false, false)?, 3, &drops));
+    status(&mut a, MSDU_END, &end(0, 1 << 29));
+    status(&mut a, MPDU_END, &[]);
+    status(&mut a, MPDU_START, &start());
+    a.capture(PPDU, capture(address(11, false, false)?, 4, &drops));
+    status(&mut a, MSDU_END, &end(1, 0));
+    status(&mut a, MPDU_END, &[]);
+    assert_eq!(drops.get(), 0);
+    complete(&mut a, |report| {
+        assert_eq!(
+            report.summary,
+            Summary {
+                ppdu: PPDU,
+                frames: 2,
+                dropped: 0,
+                orphan_captures: 0,
+                exhausted: false
+            }
+        );
+        let frames: Vec<_> = report.frames().collect();
+        assert_eq!(frames.len(), 2);
+        let (first, parts) = &frames[0];
+        assert_eq!(first.format, Some(Format::Raw));
+        assert_eq!(first.errors, (1 << 31) | (1 << 29));
+        assert_eq!((first.msdus, first.bytes), (2, 28));
+        assert_eq!(parts.count(), 3);
+        assert_eq!(parts.part(0).map(|part| part.bytes), Some(&[1; 8][..]));
+        assert_eq!(parts.msdu(0).map(|record| record.after_segments), Some(2));
+        assert_eq!(parts.part(1).map(|part| part.bytes), Some(&[2; 16][..]));
+        assert_eq!(parts.msdu(0).map(|record| record.end.errors), Some(1 << 31));
+        assert_eq!(parts.part(2).map(|part| part.bytes), Some(&[3; 4][..]));
+        assert_eq!(parts.msdu(1).map(|record| record.end.errors), Some(1 << 29));
+        assert!(parts.part(3).is_none());
+        let (second, parts) = &frames[1];
+        assert_eq!(second.format, Some(Format::NativeWifi));
+        assert_eq!(second.errors, 0);
+        assert_eq!(parts.part(0).map(|part| part.bytes), Some(&[4; 8][..]));
+        assert_eq!(drops.get(), 0);
+    });
+    assert_eq!(drops.get(), 4);
+    Ok(())
+}
+
+#[test]
+fn malformed_chains_do_not_contaminate_other_mpdus_or_cookie_retirement() -> Result<(), String> {
+    let drops = Rc::new(Cell::new(0));
+    let mut a = assembly::<6, 6>();
+    begin(&mut a);
+    a.capture(PPDU, capture(address(11, false, false)?, 1, &drops));
+    for (n, continuation, truncated) in [(0, true, false), (1, false, true), (2, false, false)] {
+        status(&mut a, MPDU_START, &start());
+        a.capture(
+            PPDU,
+            capture(address(11, continuation, truncated)?, 2, &drops),
+        );
+        if n != 2 {
+            status(&mut a, MSDU_END, &end(0, 0));
+        }
+        status(&mut a, MPDU_END, &[]);
+    }
+    // A PHY-only MPDU is not a lost captured packet.
+    status(&mut a, MPDU_START, &start());
+    status(&mut a, MSDU_END, &end(0, 0));
+    status(&mut a, MPDU_END, &[]);
+    status(&mut a, MPDU_START, &start());
+    a.capture(PPDU, capture(address(11, false, false)?, 3, &drops));
+    status(&mut a, MSDU_END, &end(2, 0));
+    status(&mut a, MPDU_END, &[]);
+    assert_eq!(drops.get(), 4);
+    complete(&mut a, |report| {
+        assert_eq!(
+            report.summary,
+            Summary {
+                ppdu: PPDU,
+                frames: 1,
+                dropped: 3,
+                orphan_captures: 1,
+                exhausted: false
+            }
+        );
+        assert_eq!(
+            report.frames().next().map(|(frame, _)| frame.format),
+            Some(Some(Format::EthernetII))
+        );
+    });
+    assert_eq!(drops.get(), 5);
+    Ok(())
+}
+
+#[test]
+fn capacity_and_discard_release_all_returned_owners() -> Result<(), String> {
+    let drops = Rc::new(Cell::new(0));
+    let mut a = assembly::<2, 1>();
+    begin(&mut a);
+    status(&mut a, MPDU_START, &start());
+    a.capture(PPDU, capture(address(11, false, false)?, 1, &drops));
+    status(&mut a, MSDU_END, &end(0, 0));
+    status(&mut a, MPDU_END, &[]);
+    status(&mut a, MPDU_START, &start());
+    a.capture(PPDU, capture(address(11, true, false)?, 2, &drops));
+    a.capture(PPDU, capture(address(11, false, false)?, 3, &drops));
+    status(&mut a, MSDU_END, &end(0, 0));
+    status(&mut a, MPDU_END, &[]);
+    assert_eq!(drops.get(), 2);
+    complete(&mut a, |report| {
+        assert_eq!(report.summary.frames, 1);
+        assert_eq!(report.summary.dropped, 1);
+        assert!(report.summary.exhausted);
+    });
+    assert_eq!(drops.get(), 3);
+    for reason in [Discard::Flush, Discard::Truncated, Discard::Replaced] {
+        begin(&mut a);
+        status(&mut a, MPDU_START, &start());
+        a.capture(PPDU, capture(address(11, false, false)?, 4, &drops));
+        status(&mut a, MSDU_END, &end(0, 0));
+        status(&mut a, MPDU_END, &[]);
+        no_report(&mut a, Event::Discard { ppdu: PPDU, reason });
+        no_report(&mut a, Event::Complete(PPDU));
+    }
+    assert_eq!(drops.get(), 6);
+    Ok(())
+}
+
+fn append_tlv(bytes: &mut Vec<u8>, tag: u16, value: &[u8]) -> Result<(), String> {
+    let length = u64::try_from(value.len()).map_err(|e| e.to_string())?;
+    bytes.extend(((u64::from(tag) << 1) | (length << 10) | (7 << 26)).to_le_bytes());
+    bytes.extend(value);
+    bytes.resize(bytes.len().next_multiple_of(8), 0);
+    Ok(())
+}
+
+#[test]
+fn real_status_cursor_retains_owners_across_fragments() -> Result<(), String> {
+    let drops = Rc::new(Cell::new(0));
+    let mut a = assembly::<4, 4>();
+    let mut cursor = Cursor::default();
+    let mut first = Vec::new();
+    append_tlv(&mut first, MPDU_START, &start())?;
+    let mut address_bytes = [0; 16];
+    address_bytes[8..10].copy_from_slice(&11_u16.to_le_bytes());
+    append_tlv(&mut first, BUFFER_ADDRESS, &address_bytes)?;
+    let mut second = Vec::new();
+    append_tlv(&mut second, MSDU_END, &end(0, 0))?;
+    append_tlv(&mut second, MPDU_END, &[])?;
+    let mut delivered = 0;
+    for (end, bytes) in [(End::Full, first), (End::Ppdu, second)] {
+        let record = Record {
+            id: 0,
+            ppdu: PPDU,
+            bytes: u16::try_from(bytes.len()).map_err(|e| e.to_string())?,
+            end,
+            initiator: true,
+            ring: 184,
+            loops: 0,
+        };
+        cursor
+            .visit(record, &bytes, |event| {
+                a.observe(event, |report| {
+                    delivered += report.summary.frames;
+                    assert_eq!(
+                        report.frames().next().map(|(_, parts)| parts
+                            .part(0)
+                            .is_some_and(|part| part.bytes == [9; 8])),
+                        Some(true)
+                    );
+                    assert_eq!(drops.get(), 0);
+                });
+                if let Event::Tlv { ppdu, tlv } = event
+                    && let Some(addr) = tlv.packet()?
+                {
+                    a.capture(ppdu, capture(addr, 9, &drops));
+                }
+                Ok::<_, wireless_ath12k::monitor_status::Error>(())
+            })
+            .map_err(|e: VisitError<_>| format!("{e:?}"))?;
+        if end == End::Full {
+            assert_eq!(delivered, 0);
+            assert_eq!(drops.get(), 0);
+        }
+    }
+    assert_eq!(delivered, 1);
+    assert_eq!(drops.get(), 1);
+    Ok(())
+}
+
+#[test]
+fn independent_status_order_and_mixed_formats_are_preserved() -> Result<(), String> {
+    let drops = Rc::new(Cell::new(0));
+    let mut a = assembly::<4, 4>();
+    begin(&mut a);
+    status(&mut a, MPDU_START, &start());
+    status(&mut a, MSDU_END, &end(1, 0));
+    a.capture(PPDU, capture(address(11, true, false)?, 1, &drops));
+    status(&mut a, MSDU_END, &end(2, 1 << 31));
+    a.capture(PPDU, capture(address(19, false, false)?, 2, &drops));
+    status(&mut a, MPDU_END, &[]);
+    complete(&mut a, |report| {
+        assert_eq!(report.summary.frames, 1);
+        assert_eq!(report.summary.dropped, 0);
+        let frames: Vec<_> = report.frames().collect();
+        assert_eq!(frames.len(), 1);
+        let (frame, parts) = &frames[0];
+        assert_eq!(frame.format, None);
+        assert_eq!(frame.msdus, 2);
+        assert_eq!(frame.bytes, 24);
+        assert_eq!(
+            parts.msdu(0),
+            Some(MsduRecord {
+                after_segments: 0,
+                end: MsduEnd {
+                    format: Format::NativeWifi,
+                    errors: 0
+                }
+            })
+        );
+        assert_eq!(
+            parts.msdu(1),
+            Some(MsduRecord {
+                after_segments: 1,
+                end: MsduEnd {
+                    format: Format::EthernetII,
+                    errors: 1 << 31
+                }
+            })
+        );
+        assert!(parts.msdu(2).is_none());
+    });
+    assert_eq!(drops.get(), 2);
+    Ok(())
+}

@@ -153,10 +153,11 @@ polls are queued while shared vectors stay masked. The upper-layer runtime
 callback runs only after every member has enabled its NAPI set. Monitor
 DMA ownership includes checked status TLVs, PPDU continuation/discard
 boundaries and embedded capture-cookie retirement into the same original
-pool. Capture payloads are synchronized before passing the borrowed
-original extent to the sink. Monitor filter activation, PPDU/MPDU assembly,
-PHY/radiotap interpretation and production upper-layer delivery remain
-separate work.
+pool. Capture payloads are synchronized and retained across polls until PPDU
+completion; the sink receives bounded scatter-backed MPDUs with independent
+MSDU status records, original decap formats and per-MPDU errors. Monitor
+filter activation, on-air reconstruction, radiotap construction and
+production upper-layer delivery remain separate work.
 
 ## MT7925 Linux adapter
 

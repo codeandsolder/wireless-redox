@@ -20,6 +20,8 @@ pub const STATUS_DONE: u16 = 293;
 pub const BUFFER_ADDRESS: u16 = 442;
 /// Reference capture-length adjustment (not the raw packet offset).
 pub const DOT11_OFFSET: u16 = 5;
+/// Prefix removed from each RXDMA1 capture buffer by the reference.
+pub const PACKET_OFFSET: u16 = 8;
 
 /// Invalid status or embedded buffer extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,7 +30,7 @@ pub enum Error {
     Header,
     /// The physical TLV payload extends beyond the valid status bytes.
     Value(u16),
-    /// The capture reference lacks its cookie or DMA length.
+    /// The capture reference lacks its cookie, DMA length or flags.
     Address,
     /// The capture reference exceeds the original DMA window.
     CaptureExtent(u16),
@@ -63,7 +65,10 @@ impl Tlv<'_> {
             return Ok(None);
         }
         let (cookie, tail) = self.value.split_first_chunk::<8>().ok_or(Error::Address)?;
-        let (length, _) = tail.split_first_chunk::<2>().ok_or(Error::Address)?;
+        let (length, flags) = tail.split_first_chunk::<2>().ok_or(Error::Address)?;
+        let [continuation, truncated, ..] = flags else {
+            return Err(Error::Address);
+        };
         let dma_length = u16::from_le_bytes(*length);
         if dma_length > RX_DMA_BYTES - DOT11_OFFSET {
             return Err(Error::CaptureExtent(dma_length));
@@ -73,17 +78,21 @@ impl Tlv<'_> {
             cookie: u64::from_le_bytes(*cookie),
             id: u32::from_le_bytes([a, b, c, d]) & (ID_COUNT - 1),
             dma_length,
+            continuation: *continuation != 0,
+            truncated: *truncated != 0,
         }))
     }
 }
 
 /// Checked embedded capture reference, distinct from a status-ring descriptor.
-/// The remaining capture metadata stays accessible in the original TLV.
+/// Retains the original cookie, length and continuation/truncation flags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PacketAddress {
     cookie: u64,
     id: u32,
     dma_length: u16,
+    continuation: bool,
+    truncated: bool,
 }
 
 impl PacketAddress {
@@ -103,6 +112,24 @@ impl PacketAddress {
     #[must_use = "limit capture data to the declared DMA extent"]
     pub const fn dma_length(self) -> u16 {
         self.dma_length
+    }
+
+    /// Whether this capture is followed by another segment of the same MSDU.
+    #[must_use = "retain capture continuation metadata"]
+    pub const fn continuation(self) -> bool {
+        self.continuation
+    }
+
+    /// Whether the hardware marked this capture truncated.
+    #[must_use = "never present a truncated capture as complete"]
+    pub const fn truncated(self) -> bool {
+        self.truncated
+    }
+
+    /// Original capture payload, excluding the RXDMA1 prefix.
+    #[must_use = "use only the synchronized packet payload"]
+    pub fn payload(self, bytes: &[u8]) -> Option<&[u8]> {
+        bytes.get(usize::from(PACKET_OFFSET)..usize::from(self.extent()))
     }
 
     /// Total synchronized bytes including the reference length adjustment.
@@ -230,25 +257,23 @@ pub enum Event<'a> {
 
 /// Upper-layer monitor input after every original DMA owner is synchronized.
 ///
-/// An embedded address record is replaced by its actual capture bytes, not
-/// delivered a second time as an unresolved status TLV.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Embedded address records retire their owners internally; complete MPDUs
+/// are published only once the enclosing PPDU has completed.
+#[derive(Clone, Copy, Debug)]
 pub enum Delivery<'a> {
     /// Checked status record or PPDU boundary.
     Status(Event<'a>),
     /// Completed typed telemetry, independent of capture-cookie retirement.
     Telemetry(crate::monitor_telemetry::Completed<'a>),
-    /// Original embedded capture reference and returned buffer.
-    Capture {
-        /// Full destination PPDU identity.
-        ppdu: u32,
-        /// Original HAL TLV, including user and continuation metadata.
-        tlv: Tlv<'a>,
-        /// Validated independent monitor buffer reference.
-        address: PacketAddress,
-        /// Original synchronized capture extent, without stripping any prefix.
-        bytes: &'a [u8],
+    /// Complete original MPDU with scoped scattered payloads and format.
+    Mpdu {
+        /// Original MPDU metadata.
+        frame: crate::monitor_mpdu::Frame,
+        /// Original synchronized payload slices (not a synthetic on-air frame).
+        parts: &'a dyn crate::monitor_mpdu::Parts,
     },
+    /// Terminal capture accounting.
+    Assembly(crate::monitor_mpdu::Summary),
 }
 
 /// Status or delivery failure.
