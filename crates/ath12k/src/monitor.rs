@@ -34,13 +34,13 @@ pub enum End {
 
 impl End {
     /// Whether the original reference counts this record against PPDU budget.
-    #[must_use]
+    #[must_use = "account completed PPDUs against the poll budget"]
     pub const fn completes_ppdu(self) -> bool {
         matches!(self, Self::Ppdu)
     }
 
     /// Whether status data should be passed to the monitor consumer.
-    #[must_use]
+    #[must_use = "only deliver valid monitor payloads"]
     pub const fn has_data(self) -> bool {
         matches!(self, Self::Full | Self::Ppdu)
     }
@@ -153,7 +153,7 @@ pub struct Slot<T>(Option<ManuallyDrop<Buffer<T>>>);
 
 impl<T> Slot<T> {
     /// Empty backing storage.
-    #[must_use]
+    #[must_use = "initialize the independent buffer owner slot"]
     pub const fn vacant() -> Self {
         Self(None)
     }
@@ -267,13 +267,13 @@ impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Pool<T, S> {
     }
 
     /// Exact number of outstanding original buffer owners.
-    #[must_use]
+    #[must_use = "inspect the number of outstanding buffer owners"]
     pub const fn live(&self) -> u32 {
         self.live
     }
 
     /// Unsettled supply debt. A consumed source descriptor does not reduce live ownership.
-    #[must_use]
+    #[must_use = "settle the actual refill debt"]
     pub const fn debt(&self) -> u32 {
         self.geometry.capacity() - self.live
     }

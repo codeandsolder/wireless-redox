@@ -51,7 +51,7 @@ pub struct Barrier {
 
 impl Barrier {
     /// Bind one cursor to the original physical inventory.
-    #[must_use]
+    #[must_use = "retain the original group startup cursor"]
     pub const fn new(inventory: &Inventory) -> Self {
         Self {
             inventory: *inventory,
@@ -61,7 +61,7 @@ impl Barrier {
     }
 
     /// Last completed group-wide barrier.
-    #[must_use]
+    #[must_use = "gate progress on the completed group stage"]
     pub const fn stage(&self) -> Stage {
         self.complete
     }
