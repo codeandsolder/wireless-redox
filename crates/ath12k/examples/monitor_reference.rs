@@ -214,11 +214,10 @@ fn telemetry_vectors(out: &mut impl Write) -> io::Result<()> {
                 Sample::UserPhy(_, v) => phy_fields(out, v)?,
                 Sample::UserStats(_, v) => stats_fields(out, v)?,
                 Sample::Bitmap(_, v) => emit(out, v)?,
-                Sample::LsigA(v) | Sample::LsigB(v) => emit(out, [v])?,
+                Sample::LsigA(v) | Sample::LsigB(v) | Sample::HeB1(_, v) => emit(out, [v])?,
                 Sample::HeSu(v) | Sample::HeMu(v) | Sample::HeTb(v) | Sample::Usig(v) => {
-                    emit(out, v)?
+                    emit(out, v)?;
                 }
-                Sample::HeB1(_, v) => emit(out, [v])?,
                 Sample::HeB2Mu(_, v) | Sample::HeB2Ofdma(_, v) => emit(out, [v.raw])?,
             }
         }
