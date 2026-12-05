@@ -233,7 +233,7 @@ impl Authority {
         mld: Mld,
         support: Support,
         clock: Clock,
-        links: [Option<Link>; LINK_COUNT],
+        links: &[Option<Link>; LINK_COUNT],
     ) -> Result<Self> {
         if mld.local == mld.remote || links.iter().all(Option::is_none) {
             return Err(Error::Invalid);

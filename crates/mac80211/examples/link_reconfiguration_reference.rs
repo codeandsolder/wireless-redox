@@ -30,13 +30,12 @@ fn main() -> std::io::Result<()> {
     let mut out = BufWriter::new(stdout().lock());
     writeln!(
         out,
-        "U {} {} {} {} {} {}",
+        "U {} {} {} {} {} {LINK_COUNT}",
         wire::NL80211_ASSOC_MLO_RECONF,
         wire::CATEGORY,
         wire::REQUEST,
         wire::RESPONSE,
-        wire::EXTENSION,
-        LINK_COUNT
+        wire::EXTENSION
     )?;
     geometry(&mut out)?;
     for valid in 0..32 {

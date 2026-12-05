@@ -68,7 +68,7 @@ fn authority() -> TestResult<Authority> {
     links[0] = Some(link(0, 100)?);
     links[1] = Some(link(1, 101)?);
     links[2] = Some(link(2, 102)?);
-    checked(Authority::new(mld()?, SUPPORT, CLOCK, links))
+    checked(Authority::new(mld()?, SUPPORT, CLOCK, &links))
 }
 fn id(a: &Authority, n: u8) -> TestResult<Id> {
     a.id(n).ok_or_else(|| "id".into())
@@ -521,7 +521,7 @@ fn validation_and_timeout_do_not_reuse_or_restore_resources() -> TestResult {
             timed: false,
         },
         CLOCK,
-        links,
+        &links,
     ))?;
     let mut req = Change {
         add: [None; LINK_COUNT],
