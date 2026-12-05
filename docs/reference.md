@@ -1409,3 +1409,23 @@ transcripts. Focused tests additionally cover long continued profiles,
 original-source pointer identity, hidden SSID, malformed data and capacity
 failure. This is profile decoding, not BSS cache insertion, MLD partner
 discovery or hardware qualification.
+
+### Reduced Neighbor Reports
+
+`wireless_ieee80211::rnr::Records` checks the complete group extent before
+yielding a borrowed TBTT record, supports all four field types and preserves
+unknown layouts. The BSSID-bearing layouts follow the pinned
+`ieee80211_tbtt_info_7_8_9` and `ieee80211_tbtt_info_ge_11` definitions.
+The full TBTT MLD and MLD-only interpretations follow
+`cfg802121_mld_ap_rnr_iter`; operating classes follow
+`ieee80211_operating_class_to_band`. Missing BSSID information, nontransmitted
+membership, disabled links and unknown channels remain explicit evidence;
+the parser never grants regulatory permission or manufactures a BSS.
+
+`find_partner` checks the entire stream instead of accepting the reference's
+first match, merges compatible full/MLD-only evidence, and rejects conflicting
+channel, parameter or BSSID claims. The differential harness compares the
+original iterator transcript, original first-match MLD callback and all
+256 operating classes, including truncated group geometry. Focused native
+tests separately cover the stricter ambiguity/outer-IE checks and disabled
+link flags. Run `scripts/rnr-parity.sh ARCHIVE SCRATCH TARGET COMPILER...`.
