@@ -65,6 +65,9 @@ pub enum Traffic {
     Data(Tid),
     /// Non-QoS data.
     NonQos,
+    /// Negotiated control-port data, independent of ordinary data admission.
+    /// None is non-QoS; Some is the actual WMM-classified TID.
+    ControlPort(Option<Tid>),
     /// Management traffic (requires driver qualification).
     Management,
 }
@@ -73,7 +76,7 @@ impl Traffic {
     pub(super) const fn ac(self, kind: OwnerKind) -> Ac {
         match (self, kind) {
             (Self::Management, _) => Ac::Voice,
-            (Self::Data(tid), OwnerKind::Peer) => Ac::from_tid(tid),
+            (Self::Data(tid) | Self::ControlPort(Some(tid)), OwnerKind::Peer) => Ac::from_tid(tid),
             _ => Ac::BestEffort,
         }
     }
@@ -107,6 +110,8 @@ pub enum StopReason {
     Flush = 16,
     /// Device recovery.
     Recovery = 32,
+    /// MLME controlled-port or association admission.
+    Authorization = 64,
 }
 
 /// Per-owner AC accounting snapshot.
@@ -149,6 +154,7 @@ impl Airtime {
 pub struct OwnerSlot {
     pub(super) id: Option<OwnerId>,
     pub(super) kind: OwnerKind,
+    pub(super) peer_lifetime: Option<NonZeroU64>,
     pub(super) closing: bool,
     pub(super) weight: u16,
     pub(super) airtime: [Airtime; 4],

@@ -106,6 +106,13 @@ impl LinkId {
         self.interface
     }
 
+    /// Non-reusable allocated link lifetime used by the shared MLME,
+    /// security, BA and packet owners.
+    #[must_use = "qualify shared MAC state by the exact inventory link"]
+    pub const fn lifetime(self) -> NonZeroU64 {
+        self.serial
+    }
+
     /// IEEE link identifier, or the implicit legacy link.
     #[must_use = "use the qualified link number"]
     pub const fn number(self) -> LinkNumber {
