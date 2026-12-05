@@ -1,0 +1,740 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::NonZeroU64;
+use wireless_cfg80211::regulatory::{
+    Afc, CacOutcome, ChannelDef, Classes, DfsRegion, DfsRegions, DfsSlot, DfsState, Edca,
+    Environment, Error, GrantSlot, Limits, NetworkEvidence, NetworkSlot, Operation, Owner, Phy,
+    Policy, PowerClass, PowerEvidence, RadioChannel, RadioFeatures, Request, Restrictions, Rule,
+    Source, Width, Wmm,
+};
+use wireless_ieee80211::channel::{Band, Channel};
+
+const DAY: u64 = 86_400_000;
+const NOP: u64 = 1_800_000;
+const CAC: u32 = 60_000;
+const POWER: PowerEvidence = PowerEvidence {
+    eirp_gain: 600,
+    antenna_gain: 400,
+    spectral_spreading: 1000,
+};
+
+const fn ch(band: Band, number: u16) -> Channel {
+    Channel { band, number }
+}
+
+const fn entry(channel: Channel) -> RadioChannel {
+    RadioChannel {
+        channel,
+        max_bw_khz: 320_000,
+        ofdm_bw_khz: 160_000,
+        he_bw_khz: 160_000,
+        eht_bw_khz: 320_000,
+        restrictions: Restrictions::NONE,
+        features: RadioFeatures::RADAR
+            .union(RadioFeatures::PUNCTURING)
+            .union(RadioFeatures::NONCONTIGUOUS)
+            .union(RadioFeatures::CCK),
+        radar_regions: DfsRegions::one(DfsRegion::Etsi),
+    }
+}
+
+const fn rule(start_khz: u32, end_khz: u32, max_bw_khz: u32) -> Rule {
+    Rule {
+        start_khz,
+        end_khz,
+        max_bw_khz,
+        auto_bw: false,
+        classes: Classes::ALL,
+        restrictions: Restrictions::NONE,
+        limits: Limits {
+            eirp_mbm: Some(3000),
+            psd_mbm_mhz: None,
+            antenna_gain_mbi: Some(600),
+            conducted_mbm: Some(2300),
+        },
+        cac_ms: 0,
+        wmm: None,
+    }
+}
+
+const fn policy<'a>(channels: &'a [RadioChannel], rules: &'a [Rule]) -> Policy<'a> {
+    Policy {
+        channels,
+        kernel: Source::constraints(rules),
+        firmware: Source::constraints(rules),
+        board: Source::constraints(rules),
+        environment: Environment::Indoor,
+        expires_ms: DAY,
+        dfs_region: DfsRegion::Etsi,
+        nop_ms: NOP,
+        pre_cac_ms: 1000,
+        afc: None,
+    }
+}
+
+fn def(band: Band, number: u16) -> Result<ChannelDef, Error> {
+    let primary = ch(band, number);
+    ChannelDef::new(
+        primary,
+        Width::Mhz20,
+        primary.frequency_khz().ok_or(Error::Geometry)?,
+        None,
+        0,
+    )
+}
+
+const fn tx(channel: ChannelDef, operation: Operation, expires_ms: u64) -> Request {
+    Request {
+        channel,
+        operation,
+        phy: Phy::Eht,
+        power: Some(POWER),
+        expires_ms,
+    }
+}
+
+const fn dfs_rule(start: u32, end: u32, bw: u32) -> Rule {
+    Rule {
+        restrictions: Restrictions::DFS,
+        cac_ms: CAC,
+        ..rule(start, end, bw)
+    }
+}
+
+#[test]
+fn channel_geometry_and_subchannel_order() -> Result<(), Error> {
+    let primary = ch(Band::Ghz6, 1);
+    let wide = ChannelDef::new(primary, Width::Mhz320, 6_105_000, None, 0x3000)?;
+    assert_eq!(wide.subchannels().count(), 14);
+    assert_eq!(
+        wide.subchannels()
+            .next()
+            .map(|sub| (sub.center_khz, sub.primary)),
+        Some((5_955_000, true))
+    );
+    assert!(ChannelDef::new(primary, Width::Mhz320, 6_115_000, None, 0).is_err());
+    assert!(ChannelDef::new(primary, Width::Mhz320, 6_105_000, None, 3).is_err());
+    assert!(ChannelDef::new(primary, Width::Mhz80, 5_985_000, Some(6_145_000), 0).is_err());
+    assert!(ChannelDef::new(primary, Width::Mhz80P80, 5_985_000, Some(6_065_000), 0).is_err());
+    let split = ChannelDef::new(primary, Width::Mhz80P80, 5_985_000, Some(6_145_000), 0)?;
+    assert_eq!(
+        split
+            .subchannels()
+            .map(|sub| sub.center_khz)
+            .collect::<Vec<_>>(),
+        [
+            5_955_000, 5_975_000, 5_995_000, 6_015_000, 6_115_000, 6_135_000, 6_155_000, 6_175_000
+        ]
+    );
+    assert!(def(Band::Ghz6, 2).is_ok());
+    assert!(def(Band::Ghz6, 3).is_err());
+    assert!(def(Band::Ghz2, 14).is_err());
+    assert!(ChannelDef::new(ch(Band::Ghz2, 14), Width::Legacy20, 2_484_000, None, 0).is_ok());
+    assert!(ChannelDef::new(ch(Band::Ghz5, 36), Width::Mhz80, u32::MAX, None, 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn rule_intersection_keeps_independent_ceilings() -> Result<(), Error> {
+    let a_edca = Edca {
+        cw_min: 7,
+        cw_max: 63,
+        cot: 20,
+        aifsn: 2,
+    };
+    let b_edca = Edca {
+        cw_min: 15,
+        cw_max: 31,
+        cot: 10,
+        aifsn: 4,
+    };
+    let a = Rule {
+        restrictions: Restrictions::DFS,
+        cac_ms: 60_000,
+        wmm: Some(Wmm {
+            ap: [a_edca; 4],
+            client: [a_edca; 4],
+        }),
+        ..rule(5_150_000, 5_350_000, 160_000)
+    };
+    let b = Rule {
+        restrictions: Restrictions::NO_IR,
+        classes: Classes::one(PowerClass::Legacy),
+        cac_ms: 120_000,
+        limits: Limits {
+            eirp_mbm: Some(2000),
+            psd_mbm_mhz: Some(-100),
+            antenna_gain_mbi: None,
+            conducted_mbm: None,
+        },
+        wmm: Some(Wmm {
+            ap: [b_edca; 4],
+            client: [b_edca; 4],
+        }),
+        ..rule(5_250_000, 5_450_000, 80_000)
+    };
+    let c = a.intersection(b).ok_or(Error::Policy)?;
+    assert_eq!(
+        (c.start_khz, c.end_khz, c.max_bw_khz),
+        (5_250_000, 5_350_000, 80_000)
+    );
+    assert_eq!(c.limits.eirp_mbm, Some(2000));
+    assert_eq!(c.limits.psd_mbm_mhz, Some(-100));
+    assert_eq!(c.limits.antenna_gain_mbi, Some(600));
+    assert_eq!(c.limits.conducted_mbm, Some(2300));
+    assert_eq!(c.cac_ms, 120_000);
+    assert!(c.restrictions.intersects(Restrictions::DFS));
+    assert!(c.restrictions.intersects(Restrictions::NO_IR));
+    assert_eq!(
+        c.wmm.ok_or(Error::Policy)?.ap,
+        [Edca {
+            cw_min: 15,
+            cw_max: 63,
+            cot: 10,
+            aifsn: 4
+        }; 4]
+    );
+    assert_eq!(c, b.intersection(a).ok_or(Error::Policy)?);
+    assert_eq!(a.intersection(rule(5_350_000, 5_400_000, 20_000)), None);
+    Ok(())
+}
+
+#[test]
+fn automatic_bandwidth_connects_only_same_class_and_without_gaps() {
+    let auto = Rule {
+        auto_bw: true,
+        ..rule(5_150_000, 5_190_000, 40_000)
+    };
+    let adjacent = rule(5_190_000, 5_230_000, 40_000);
+    let separate = rule(5_231_000, 5_270_000, 20_000);
+    let class_other = Rule {
+        classes: Classes::one(PowerClass::Vlp),
+        ..rule(5_110_000, 5_150_000, 40_000)
+    };
+    let rules = [separate, auto, class_other, adjacent];
+    assert_eq!(
+        Source::constraints(&rules).effective_bandwidth(1, PowerClass::Legacy),
+        Some(80_000)
+    );
+    assert_eq!(
+        Source::constraints(&rules).effective_bandwidth(1, PowerClass::Vlp),
+        Some(120_000)
+    );
+    let limited = [
+        Rule {
+            restrictions: Restrictions::NO_80,
+            ..auto
+        },
+        adjacent,
+    ];
+    assert_eq!(
+        Source::constraints(&limited).effective_bandwidth(0, PowerClass::Legacy),
+        Some(40_000)
+    );
+}
+
+#[test]
+fn independent_sources_and_partial_spectral_constraints() -> Result<(), Error> {
+    let channels = [entry(ch(Band::Ghz5, 36))];
+    let broad = [rule(5_150_000, 5_250_000, 80_000)];
+    let narrower = [
+        rule(5_150_000, 5_180_000, 20_000),
+        Rule {
+            limits: Limits {
+                eirp_mbm: Some(1500),
+                ..Limits::default()
+            },
+            ..rule(5_180_000, 5_230_000, 20_000)
+        },
+    ];
+    let p = Policy {
+        kernel: Source::constraints(&narrower),
+        ..policy(&channels, &broad)
+    };
+    let mut dfs = [DfsSlot::empty(); 1];
+    let mut grants = [GrantSlot::empty(); 2];
+    let mut networks = [NetworkSlot::empty(); 1];
+    let mut owner = Owner::new(NonZeroU64::MIN, 0, p, &mut dfs, &mut grants, &mut networks)?;
+    let request = tx(
+        def(Band::Ghz5, 36)?,
+        Operation::Initiate(PowerClass::Legacy),
+        5000,
+    );
+    let grant = owner.request(request, 0)?;
+    assert_eq!(grant.admission.conducted_mbm, Some(900));
+    owner.release_after_drain(grant.ticket, None, 1)?;
+    let gap = [
+        narrower[0],
+        Rule {
+            start_khz: 5_180_001,
+            ..narrower[1]
+        },
+    ];
+    owner
+        .replace_policy(
+            Policy {
+                kernel: Source::constraints(&gap),
+                ..p
+            },
+            1,
+        )
+        .map_err(|(err, _)| err)?;
+    assert_eq!(owner.request(request, 2), Err(Error::Prohibited));
+    Ok(())
+}
+
+#[test]
+fn puncturing_does_not_authorize_unsupported_nominal_width() -> Result<(), Error> {
+    let channels = [
+        entry(ch(Band::Ghz6, 1)),
+        entry(ch(Band::Ghz6, 9)),
+        entry(ch(Band::Ghz6, 13)),
+    ];
+    let rules = [rule(5_945_000, 6_025_000, 80_000)];
+    let mut dfs = [DfsSlot::empty(); 3];
+    let mut grants = [GrantSlot::empty(); 1];
+    let mut networks = [];
+    let p = policy(&channels, &rules);
+    let mut owner = Owner::new(NonZeroU64::MIN, 0, p, &mut dfs, &mut grants, &mut networks)?;
+    let channel = ChannelDef::new(ch(Band::Ghz6, 1), Width::Mhz80, 5_985_000, None, 2)?;
+    let request = tx(channel, Operation::Initiate(PowerClass::Lpi), 1000);
+    let g = owner.request(request, 1)?;
+    owner.release_after_drain(g.ticket, None, 2)?;
+    let narrower = [Rule {
+        max_bw_khz: 40_000,
+        ..rules[0]
+    }];
+    owner
+        .replace_policy(
+            Policy {
+                firmware: Source::constraints(&narrower),
+                ..p
+            },
+            2,
+        )
+        .map_err(|(err, _)| err)?;
+    assert_eq!(owner.request(request, 3), Err(Error::Prohibited));
+    Ok(())
+}
+
+#[test]
+fn client_authority_is_bound_to_network_and_revoked_before_drain() -> Result<(), Error> {
+    let channels = [entry(ch(Band::Ghz5, 36)), entry(ch(Band::Ghz5, 40))];
+    let rules = [Rule {
+        restrictions: Restrictions::NO_IR,
+        ..rule(5_150_000, 5_250_000, 80_000)
+    }];
+    let mut dfs = [DfsSlot::empty(); 2];
+    let mut grants = [GrantSlot::empty(); 2];
+    let mut networks = [NetworkSlot::empty(); 1];
+    let p = policy(&channels, &rules);
+    let mut owner = Owner::new(NonZeroU64::MIN, 0, p, &mut dfs, &mut grants, &mut networks)?;
+    let channel = def(Band::Ghz5, 36)?;
+    assert_eq!(
+        owner.request(
+            tx(channel, Operation::Initiate(PowerClass::Legacy), 1000),
+            0
+        ),
+        Err(Error::Prohibited)
+    );
+    let evidence = NetworkEvidence {
+        bssid: [2, 0, 0, 0, 0, 1],
+        channel,
+        class: PowerClass::Legacy,
+        limits: Limits {
+            eirp_mbm: Some(1800),
+            ..Limits::default()
+        },
+        expires_ms: 100,
+    };
+    let network = owner.authorize_network(evidence, 1)?;
+    let request = tx(channel, Operation::Client(network), 1000);
+    let g = owner.request(request, 2)?;
+    assert_eq!(g.admission.expires_ms, 100);
+    assert_eq!(g.admission.conducted_mbm, Some(1200));
+    assert_eq!(
+        owner.request(
+            tx(def(Band::Ghz5, 40)?, Operation::Client(network), 1000),
+            3
+        ),
+        Err(Error::Evidence)
+    );
+    owner.withdraw_network(network, 4)?;
+    assert_eq!(owner.validate(g.ticket, true, 4), Err(Error::Stale));
+    assert_eq!(owner.retiring(4)?.collect::<Vec<_>>(), [g.ticket]);
+    assert_eq!(owner.request(request, 5), Err(Error::Stale));
+    let new = owner.authorize_network(evidence, 6)?;
+    assert_ne!(network, new);
+    assert_eq!(
+        owner.request(tx(channel, Operation::Client(new), 100), 7),
+        Err(Error::Busy)
+    );
+    owner.release_after_drain(g.ticket, None, 8)?;
+    let new_grant = owner.request(tx(channel, Operation::Client(new), 100), 9)?;
+    assert_ne!(g.ticket, new_grant.ticket);
+    assert_eq!(
+        owner.release_after_drain(g.ticket, None, 10),
+        Err(Error::Stale)
+    );
+    assert_eq!(owner.next_deadline(), Some(100));
+    assert_eq!(owner.retiring(100)?.collect::<Vec<_>>(), [new_grant.ticket]);
+    assert_eq!(owner.validate(new_grant.ticket, true, 99), Err(Error::Time));
+    let renewed = owner.authorize_network(
+        NetworkEvidence {
+            expires_ms: 200,
+            ..evidence
+        },
+        100,
+    )?;
+    assert_ne!(renewed, new);
+    owner.release_after_drain(new_grant.ticket, None, 101)?;
+    Ok(())
+}
+
+#[test]
+fn dfs_cac_requires_real_start_and_monitor_handoff() -> Result<(), Error> {
+    let channels = [entry(ch(Band::Ghz5, 52))];
+    let rules = [dfs_rule(5_250_000, 5_350_000, 80_000)];
+    let mut dfs = [DfsSlot::empty(); 1];
+    let mut grants = [GrantSlot::empty(); 3];
+    let mut networks = [];
+    let mut owner = Owner::new(
+        NonZeroU64::MIN,
+        0,
+        policy(&channels, &rules),
+        &mut dfs,
+        &mut grants,
+        &mut networks,
+    )?;
+    let channel = def(Band::Ghz5, 52)?;
+    let initiate = tx(channel, Operation::Initiate(PowerClass::Legacy), DAY);
+    let cac = tx(channel, Operation::Cac(PowerClass::Legacy), DAY);
+    assert_eq!(owner.request(initiate, 0), Err(Error::Dfs));
+    let first = owner.request(cac, 0)?;
+    assert_eq!(
+        owner.cac_completed(first.ticket, CacOutcome::Continuous, 100),
+        Err(Error::Stale)
+    );
+    owner.cac_started(first.ticket, 100)?;
+    assert_eq!(
+        owner.cac_completed(first.ticket, CacOutcome::Continuous, u64::from(CAC)),
+        Err(Error::Dfs)
+    );
+    assert_eq!(
+        owner.validate(first.ticket, false, u64::from(CAC)),
+        Err(Error::Stale)
+    );
+    owner.release_after_drain(first.ticket, None, 61_000)?;
+    let second = owner.request(cac, 61_000)?;
+    owner.cac_started(second.ticket, 62_000)?;
+    owner.cac_completed(second.ticket, CacOutcome::Continuous, 122_000)?;
+    assert_eq!(
+        owner.dfs_state(channels[0].channel, 122_000)?,
+        DfsState::Monitoring
+    );
+    let ap = owner.request(initiate, 125_000)?;
+    assert_eq!(owner.validate(ap.ticket, true, 125_000), Err(Error::Dfs));
+    owner.monitor_started(ap.ticket, 125_000)?;
+    owner.release_after_drain(second.ticket, Some(125_000), 125_001)?;
+    assert_eq!(owner.validate(ap.ticket, true, 126_000)?.ticket, ap.ticket);
+    owner.radar(ap.ticket, 126_100)?;
+    assert_eq!(owner.retiring(126_100)?.collect::<Vec<_>>(), [ap.ticket]);
+    assert_eq!(
+        owner.dfs_state(channels[0].channel, 126_100)?,
+        DfsState::NonOccupancy {
+            until_ms: 126_100 + NOP
+        }
+    );
+    owner.release_after_drain(ap.ticket, None, 126_101)?;
+    assert_eq!(owner.request(cac, 126_102), Err(Error::Dfs));
+    assert!(owner.request(cac, 126_100 + NOP).is_ok());
+    Ok(())
+}
+
+#[test]
+fn radar_history_survives_replacement_and_recovery() -> Result<(), Error> {
+    let channels = [entry(ch(Band::Ghz5, 52))];
+    let shifted = [entry(ch(Band::Ghz5, 53))];
+    let rules = [dfs_rule(5_250_000, 5_350_000, 80_000)];
+    let p = policy(&channels, &rules);
+    let mut dfs = [DfsSlot::empty(); 2];
+    let mut grants = [GrantSlot::empty(); 1];
+    let mut networks = [];
+    let mut owner = Owner::new(NonZeroU64::MIN, 0, p, &mut dfs, &mut grants, &mut networks)?;
+    let request = tx(
+        def(Band::Ghz5, 52)?,
+        Operation::Cac(PowerClass::Legacy),
+        DAY,
+    );
+    let cac = owner.request(request, 0)?;
+    owner.cac_started(cac.ticket, 1)?;
+    owner.close(2)?;
+    owner.radar(cac.ticket, 3)?;
+    owner.release_after_drain(cac.ticket, None, 4)?;
+    assert!(owner.drained());
+    let mut recovered = Owner::new(
+        NonZeroU64::MIN.saturating_add(1),
+        5,
+        policy(&shifted, &rules),
+        &mut dfs,
+        &mut grants,
+        &mut networks,
+    )?;
+    let shifted_request = tx(
+        def(Band::Ghz5, 53)?,
+        Operation::Cac(PowerClass::Legacy),
+        DAY,
+    );
+    assert_eq!(
+        recovered.dfs_state(shifted[0].channel, 5)?,
+        DfsState::NonOccupancy { until_ms: 3 + NOP }
+    );
+    assert_eq!(recovered.request(shifted_request, 5), Err(Error::Dfs));
+    assert_eq!(recovered.radar(cac.ticket, 5), Err(Error::Stale));
+    recovered
+        .replace_policy(
+            Policy {
+                dfs_region: DfsRegion::Fcc,
+                ..policy(&shifted, &rules)
+            },
+            6,
+        )
+        .map_err(|(err, _)| err)?;
+    assert_eq!(
+        recovered.request(shifted_request, 3 + NOP),
+        Err(Error::Evidence)
+    );
+    Ok(())
+}
+
+#[test]
+fn afc_class_and_lifetime_are_explicit() -> Result<(), Error> {
+    let channels = [entry(ch(Band::Ghz6, 1))];
+    let rules = [rule(5_945_000, 6_025_000, 80_000)];
+    let p = policy(&channels, &rules);
+    let mut dfs = [DfsSlot::empty(); 1];
+    let mut grants = [GrantSlot::empty(); 2];
+    let mut networks = [];
+    let mut owner = Owner::new(NonZeroU64::MIN, 0, p, &mut dfs, &mut grants, &mut networks)?;
+    let channel = def(Band::Ghz6, 1)?;
+    let request = tx(channel, Operation::Initiate(PowerClass::Standard), 1000);
+    assert_eq!(owner.request(request, 0), Err(Error::Evidence));
+    let afc_rules = [Rule {
+        classes: Classes::one(PowerClass::Standard),
+        limits: Limits {
+            psd_mbm_mhz: Some(-200),
+            ..Limits::default()
+        },
+        ..rules[0]
+    }];
+    let afc = Afc {
+        rules: &afc_rules,
+        expires_ms: 50,
+    };
+    owner
+        .replace_policy(
+            Policy {
+                afc: Some(afc),
+                environment: Environment::Outdoor,
+                ..p
+            },
+            1,
+        )
+        .map_err(|(err, _)| err)?;
+    assert_eq!(
+        owner.request(tx(channel, Operation::Initiate(PowerClass::Lpi), 1000), 2),
+        Err(Error::Prohibited)
+    );
+    let grant = owner.request(request, 2)?;
+    assert_eq!(grant.admission.expires_ms, 50);
+    assert_eq!(grant.admission.conducted_mbm, Some(200));
+    assert_eq!(owner.renew(grant.ticket, 5000, 3)?.admission.expires_ms, 50);
+    assert_eq!(owner.validate(grant.ticket, true, 50), Err(Error::Stale));
+    assert_eq!(owner.retiring(50)?.collect::<Vec<_>>(), [grant.ticket]);
+    owner.release_after_drain(grant.ticket, None, 51)?;
+    assert_eq!(owner.request(request, 52), Err(Error::Evidence));
+    Ok(())
+}
+
+#[test]
+fn malformed_policy_replacement_closes_all_grants() -> Result<(), Error> {
+    let channels = [entry(ch(Band::Ghz5, 36)), entry(ch(Band::Ghz5, 40))];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let p = policy(&channels, &rules);
+    let mut dfs = [DfsSlot::empty(); 2];
+    let mut grants = [GrantSlot::empty(); 2];
+    let mut networks = [];
+    let mut owner = Owner::new(NonZeroU64::MIN, 0, p, &mut dfs, &mut grants, &mut networks)?;
+    let request = tx(
+        def(Band::Ghz5, 36)?,
+        Operation::Initiate(PowerClass::Legacy),
+        1000,
+    );
+    let first = owner.request(request, 1)?;
+    let second = owner.request(request, 2)?;
+    assert_eq!(owner.request(request, 3), Err(Error::Capacity));
+    assert_eq!(
+        owner.request(tx(def(Band::Ghz5, 40)?, request.operation, 1000), 3),
+        Err(Error::Busy)
+    );
+    assert!(matches!(
+        owner.replace_policy(Policy { channels: &[], ..p }, 4),
+        Err((Error::Policy, _))
+    ));
+    assert_eq!(
+        owner.retiring(4)?.collect::<Vec<_>>(),
+        [first.ticket, second.ticket]
+    );
+    assert_eq!(owner.validate(first.ticket, true, 4), Err(Error::Stale));
+    assert_eq!(owner.request(request, 4), Err(Error::Policy));
+    owner.replace_policy(p, 5).map_err(|(err, _)| err)?;
+    assert_eq!(owner.request(request, 5), Err(Error::Busy));
+    owner.release_after_drain(first.ticket, None, 6)?;
+    owner.release_after_drain(second.ticket, None, 6)?;
+    assert!(owner.drained());
+    let third = owner.request(request, 7)?;
+    assert_ne!(first.ticket, third.ticket);
+    Ok(())
+}
+
+#[test]
+fn shared_context_is_stable_until_every_compatible_producer_drains() -> Result<(), Error> {
+    let channels = [
+        entry(ch(Band::Ghz5, 36)),
+        entry(ch(Band::Ghz5, 40)),
+        entry(ch(Band::Ghz5, 44)),
+        entry(ch(Band::Ghz5, 48)),
+    ];
+    let rules = [rule(5_150_000, 5_250_000, 80_000)];
+    let mut dfs = [DfsSlot::empty(); 4];
+    let mut grants = [GrantSlot::empty(); 3];
+    let mut networks = [];
+    let mut owner = Owner::new(
+        NonZeroU64::MIN,
+        0,
+        policy(&channels, &rules),
+        &mut dfs,
+        &mut grants,
+        &mut networks,
+    )?;
+    let primary = channels[0].channel;
+    let narrow = def(Band::Ghz5, 36)?;
+    let wide = ChannelDef::new(primary, Width::Mhz80, 5_210_000, None, 0)?;
+    let wide_request = tx(wide, Operation::Initiate(PowerClass::Legacy), 5000);
+    let narrow_request = tx(narrow, Operation::Initiate(PowerClass::Legacy), 5000);
+    let first = owner.request(wide_request, 1)?;
+    let second = owner.request(narrow_request, 2)?;
+    assert_eq!(first.context, second.context);
+    assert_eq!(second.context.channel, wide);
+    assert_eq!(second.request.channel, narrow);
+    owner.release_after_drain(first.ticket, None, 3)?;
+    let third = owner.request(wide_request, 4)?;
+    assert_eq!(second.context, third.context);
+    owner.release_after_drain(third.ticket, None, 5)?;
+    owner.release_after_drain(second.ticket, None, 6)?;
+    let fourth = owner.request(narrow_request, 7)?;
+    assert_ne!(fourth.context.id, first.context.id);
+    assert_eq!(owner.request(wide_request, 8), Err(Error::Busy));
+    Ok(())
+}
+
+#[test]
+fn kernel_order_preserves_overlapping_alternatives_and_adjacent_rules() -> Result<(), Error> {
+    let channels = [entry(ch(Band::Ghz2, 13)), entry(ch(Band::Ghz2, 14))];
+    let main = rule(2_400_000, 2_483_500, 40_000);
+    let channel14 = Rule {
+        restrictions: Restrictions::NO_OFDM,
+        limits: Limits {
+            eirp_mbm: Some(1000),
+            ..main.limits
+        },
+        ..rule(2_474_000, 2_494_000, 20_000)
+    };
+    let kernel = [main, channel14];
+    let broad = [rule(2_400_000, 2_494_000, 40_000)];
+    let p = Policy {
+        kernel: Source::ordered(&kernel),
+        ..policy(&channels, &broad)
+    };
+    let mut dfs = [DfsSlot::empty(); 2];
+    let mut grants = [GrantSlot::empty(); 2];
+    let mut networks = [];
+    let mut owner = Owner::new(NonZeroU64::MIN, 0, p, &mut dfs, &mut grants, &mut networks)?;
+    let request = tx(
+        def(Band::Ghz2, 13)?,
+        Operation::Initiate(PowerClass::Legacy),
+        1000,
+    );
+    let g = owner.request(request, 0)?;
+    assert_eq!(g.admission.conducted_mbm, Some(2300));
+    owner.release_after_drain(g.ticket, None, 1)?;
+    let adjacent = [
+        rule(2_400_000, 2_470_000, 20_000),
+        Rule {
+            limits: channel14.limits,
+            ..rule(2_470_000, 2_510_000, 20_000)
+        },
+    ];
+    owner
+        .replace_policy(
+            Policy {
+                kernel: Source::ordered(&adjacent),
+                ..p
+            },
+            2,
+        )
+        .map_err(|(err, _)| err)?;
+    let g = owner.request(request, 3)?;
+    assert_eq!(g.admission.conducted_mbm, Some(400));
+    owner.release_after_drain(g.ticket, None, 4)?;
+    owner
+        .replace_policy(
+            Policy {
+                kernel: Source::constraints(&kernel),
+                ..p
+            },
+            5,
+        )
+        .map_err(|(err, _)| err)?;
+    assert_eq!(owner.request(request, 6), Err(Error::Prohibited));
+    Ok(())
+}
+
+#[test]
+fn dfs_slots_can_be_reclaimed_only_after_nop_and_producer_drain() -> Result<(), Error> {
+    let old = [entry(ch(Band::Ghz5, 52))];
+    let next = [entry(ch(Band::Ghz5, 56))];
+    let rules = [Rule {
+        cac_ms: 0,
+        ..dfs_rule(5_250_000, 5_350_000, 80_000)
+    }];
+    let p = policy(&old, &rules);
+    let replacement = policy(&next, &rules);
+    let mut dfs = [DfsSlot::empty(); 1];
+    let mut grants = [GrantSlot::empty(); 1];
+    let mut networks = [];
+    let mut owner = Owner::new(NonZeroU64::MIN, 0, p, &mut dfs, &mut grants, &mut networks)?;
+    let request = tx(
+        def(Band::Ghz5, 52)?,
+        Operation::Cac(PowerClass::Legacy),
+        DAY,
+    );
+    let g = owner.request(request, 0)?;
+    assert_eq!(g.admission.cac_ms, CAC);
+    assert_eq!(g.admission.dfs_region, DfsRegion::Etsi);
+    owner.cac_started(g.ticket, 1)?;
+    assert!(matches!(
+        owner.replace_policy(replacement, 2),
+        Err((Error::Capacity, _))
+    ));
+    owner.radar(g.ticket, 3)?;
+    owner.release_after_drain(g.ticket, None, 4)?;
+    assert!(matches!(
+        owner.replace_policy(replacement, 5),
+        Err((Error::Capacity, _))
+    ));
+    owner
+        .replace_policy(replacement, 3 + NOP)
+        .map_err(|(err, _)| err)?;
+    assert_eq!(owner.dfs_state(next[0].channel, 3 + NOP)?, DfsState::Usable);
+    Ok(())
+}
