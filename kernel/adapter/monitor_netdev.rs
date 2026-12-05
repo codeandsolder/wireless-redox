@@ -43,6 +43,7 @@ unsafe extern "C" {
     fn wireless_redox_netdev_free(dev: *mut net_device);
     fn wireless_redox_netdev_unregister(dev: *mut net_device);
     fn wireless_redox_netdev_carrier(dev: *mut net_device, connected: bool);
+    fn wireless_redox_netdev_wdev(dev: *mut net_device) -> *const c_void;
     fn rtnl_lock();
     fn rtnl_unlock();
 }
@@ -73,14 +74,15 @@ unsafe impl Send for Device {}
 
 impl Device {
     fn carrier(self, active: bool) {
-        // SAFETY: caller holds state and RTNL; the original device remains
-        // registered until closed scheduling and callback drainage.
+        // SAFETY: the state lock retains the exact registered device.
+        // Linux carrier changes are atomic and do not require RTNL.
         unsafe { wireless_redox_netdev_carrier(self.0.as_ptr(), active) };
     }
 }
 
 struct State {
     config: Config,
+    tuning: Option<Tuning>,
     device: Option<Device>,
     phase: Interface,
     session: Option<Owner>,
@@ -148,6 +150,7 @@ impl<P: htc::Protocol> Registered<P> {
                     kernel::static_lock_class!()),
                 state <- kernel::new_mutex!(State {
                     config,
+                    tuning: None,
                     device: None,
                     phase: Interface::Down,
                     session: None,
@@ -227,24 +230,44 @@ impl<P: htc::Protocol> Registered<P> {
         }
     }
 
-    /// Update the authorized channel for the current interface. A live
-    /// session is retuned on its original VDEV, without identifier reuse.
-    /// Caller runs in process context outside RTNL, wiphy and HIF locks
-    /// and has already authorized the complete channel configuration.
-    pub(crate) fn retune(this: &Arc<Self>, tuning: Tuning) -> Result {
-        let _rtnl = Rtnl::lock();
+    /// Update or revoke channel authorization under the original state
+    /// lock. May run in cfg80211's wiphy callback; never acquire RTNL here.
+    /// The HIF callback contract prohibits synchronous reentry into wiphy
+    /// or the endpoint. No firmware response or work join is awaited.
+    pub(crate) fn set_tuning(
+        this: &Arc<Self>,
+        interface: Option<super::wiphy::Interface>,
+        tuning: Option<Tuning>,
+    ) -> Result {
         let mut state = this.state.lock();
         if *this.closed.lock() {
             return Err(ENODEV);
         }
         let device = state.device.ok_or(ENODEV)?;
+        if let Some(interface) = interface {
+            // SAFETY: original registered device is retained by state.
+            let raw = unsafe { wireless_redox_netdev_wdev(device.0.as_ptr()) };
+            if super::wiphy::Interface::from_raw(raw)? != interface {
+                return Err(ENODEV);
+            }
+        }
         if !matches!(
             state.phase,
             Interface::Down | Interface::Opening | Interface::Active
         ) {
+            // A new authorization may be retained for a future open,
+            // never applied to an irreversibly closing session.
+            if matches!(
+                state.phase,
+                Interface::Closing | Interface::AwaitDrain(_) | Interface::Release(_)
+            ) || tuning.is_none()
+            {
+                state.tuning = tuning;
+                return Ok(());
+            }
             return Err(EBUSY);
         }
-        if state.config.tuning == tuning {
+        if state.tuning == tuning {
             return Ok(());
         }
         if let Some(session) = &mut state.session {
@@ -254,11 +277,12 @@ impl<P: htc::Protocol> Registered<P> {
                 .map_err(Failure::Kernel)
                 .and_then(core::convert::identity);
             if let Err(reason) = result {
+                state.tuning = None;
                 this.fail(&mut state, device, reason);
                 return Err(EIO);
             }
         }
-        state.config.tuning = tuning;
+        state.tuning = tuning;
         if state.phase != Interface::Down {
             state.phase.binding(false).map_err(|_| EINVAL)?;
             device.carrier(false);
@@ -347,9 +371,12 @@ impl<P: htc::Protocol> Registered<P> {
                 return Ok(None);
             }
             Interface::Opening if state.session.is_none() => {
+                let Some(tuning) = state.tuning else {
+                    return Ok(None);
+                };
                 let reserved = self
                     .hif
-                    .with_runtime(|runtime| Ok(Owner::reserve(&runtime, state.config)))
+                    .with_runtime(|runtime| Ok(Owner::reserve(&runtime, state.config, tuning)))
                     .map_err(Failure::Kernel)?;
                 match reserved {
                     Ok(session) => state.session = Some(session),
@@ -405,7 +432,7 @@ impl<P: htc::Protocol> Registered<P> {
             Progress::Again => Some(0),
             Progress::Wait { retry_ms } => Some(delay_until(retry_ms)),
             Progress::Response { deadline_ms } => Some(delay_until(deadline_ms)),
-            Progress::Active => None,
+            Progress::Active | Progress::Paused => None,
             Progress::Retire => {
                 let target = session.target();
                 state

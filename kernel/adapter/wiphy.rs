@@ -110,7 +110,7 @@ pub(crate) struct BandProfile<'a> {
     pub(crate) channels: &'a [ChannelSpec],
     pub(crate) rates: &'a [Rate],
     pub(crate) legacy: &'a LegacyCaps,
-    pub(crate) roles: &'a [RoleCaps; 4],
+    pub(crate) roles: &'a [RoleCaps; 5],
 }
 
 pub(crate) struct Profile<'a> {
@@ -225,13 +225,63 @@ pub(crate) struct RegulatoryChange {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct MonitorChannel {
+    pub(crate) primary: u32,
+    pub(crate) center: u32,
+    pub(crate) power: i32,
+    pub(crate) reg_power: i32,
+    pub(crate) antenna_gain: i32,
+    pub(crate) width: u16,
+    pub(crate) number: u16,
+    pub(crate) band: u8,
+    passive: u8,
+    radar: u8,
+    noht: u8,
+}
+
+impl MonitorChannel {
+    pub(crate) fn channel(self) -> Result<Channel> {
+        let band = match self.band {
+            0 => Band::Ghz2,
+            1 => Band::Ghz5,
+            2 => Band::Ghz6,
+            _ => return Err(EINVAL),
+        };
+        let channel = Channel {
+            band,
+            number: self.number,
+        };
+        if channel.frequency_khz() != self.primary.checked_mul(1000) {
+            return Err(EINVAL);
+        }
+        Ok(channel)
+    }
+
+    pub(crate) fn passive(self) -> bool {
+        self.passive != 0
+    }
+
+    pub(crate) fn radar(self) -> bool {
+        self.radar != 0
+    }
+}
+
+#[repr(C)]
 struct Callbacks {
     scan: unsafe extern "C" fn(*const c_void, *mut c_void, *const View) -> c_int,
     abort: unsafe extern "C" fn(*const c_void, *const c_void),
+    monitor_channel:
+        unsafe extern "C" fn(*const c_void, *const c_void, *const MonitorChannel) -> c_int,
     regulatory: unsafe extern "C" fn(*const c_void, *mut c_void, *const u8, u8, u8, u8),
 }
 
 unsafe extern "C" {
+    fn wireless_redox_monitor_revalidate(
+        wiphy: *mut c_void,
+        old: *const MonitorChannel,
+        out: *mut MonitorChannel,
+    ) -> c_int;
     fn wireless_redox_wiphy_alloc(
         parent: *mut c_void,
         mac: *const u8,
@@ -356,14 +406,18 @@ impl ScanInput {
 
 /// # Safety
 /// Callbacks run under the Linux wiphy lock and this owner's state mutex.
-/// They may enqueue work but must not wait on MCU/Port, reenter the owner,
-/// take RTNL or synchronously complete. A failed start must not leave
+/// They may enqueue work but must not wait on firmware, reenter the owner,
+/// take RTNL or synchronously complete. Monitor callbacks may serialize
+/// the endpoint and HIF admission, whose callbacks never reenter wiphy. A failed start must not leave
 /// any queued producer. join() runs outside both locks, stops/joins all
 /// producers and invalidates their upper routes before returning.
 /// The frontend retains its module for every Controller clone.
 pub(crate) unsafe trait Operations: Send + Sync + 'static {
     fn start(&self, ticket: Ticket, interface: Interface, request: ScanInput) -> Result;
     fn abort(&self, ticket: Ticket);
+    /// Original cfg80211 chandef has been validated under the wiphy lock.
+    /// Queue the value-only request to the exact endpoint, never take RTNL.
+    fn monitor_channel(&self, interface: Option<Interface>, channel: MonitorChannel) -> Result;
     /// Immediately invalidate old host RF admission before allocating the
     /// snapshot. No synchronous MCU or Port operation is permitted here.
     fn revoke(&self);
@@ -376,12 +430,14 @@ pub(crate) unsafe trait Operations: Send + Sync + 'static {
 struct State {
     wiphy: Option<Raw>,
     scan: Owner<Interface, Raw>,
+    monitor: Option<(Option<Interface>, MonitorChannel)>,
     closed: bool,
 }
 
 #[pin_data]
 pub(crate) struct Controller<C: Operations> {
     ops: C,
+    monitor_only: bool,
     #[pin]
     state: Mutex<State>,
 }
@@ -396,11 +452,12 @@ fn error(e: scan::Error) -> Error {
 }
 
 impl<C: Operations> Controller<C> {
-    fn allocate(id: NonZeroU64, ops: C) -> Result<Arc<Self>> {
+    fn allocate(id: NonZeroU64, roles: u8, ops: C) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
                 ops,
-                state <- kernel::new_mutex!(State { wiphy: None, scan: Owner::new(id), closed: false }, "wireless-wiphy"),
+                monitor_only: roles == 1 << 4,
+                state <- kernel::new_mutex!(State { wiphy: None, scan: Owner::new(id), monitor: None, closed: false }, "wireless-wiphy"),
             }),
             GFP_KERNEL,
         )
@@ -467,6 +524,7 @@ impl<C: Operations> Controller<C> {
                 return;
             }
             state.closed = true;
+            state.monitor = None;
             if let Some(ticket) = state.scan.close() {
                 self.ops.abort(ticket);
             }
@@ -486,6 +544,7 @@ impl<C: Operations> Controller<C> {
     const CALLBACKS: Callbacks = Callbacks {
         scan: Self::scan,
         abort: Self::abort,
+        monitor_channel: Self::monitor_channel,
         regulatory: Self::regulatory,
     };
 
@@ -526,6 +585,34 @@ impl<C: Operations> Controller<C> {
         }
     }
 
+    unsafe extern "C" fn monitor_channel(
+        owner: *const c_void,
+        interface: *const c_void,
+        channel: *const MonitorChannel,
+    ) -> c_int {
+        // SAFETY: original registration and stack value survive this call.
+        let this = unsafe { ArcBorrow::<Self>::from_raw(owner.cast()) };
+        let result = (|| {
+            let channel = unsafe { channel.as_ref() }.copied().ok_or(EINVAL)?;
+            channel.channel()?;
+            let interface = if interface.is_null() {
+                None
+            } else {
+                Some(Interface::from_raw(interface)?)
+            };
+            let mut state = this.state.lock();
+            if state.closed {
+                return Err(ENODEV);
+            }
+            this.ops.monitor_channel(interface, channel)?;
+            if this.monitor_only {
+                state.monitor = Some((interface, channel));
+            }
+            Ok(())
+        })();
+        result.err().map_or(0, Error::to_errno)
+    }
+
     fn regulatory_channels(wiphy: *mut c_void) -> Result<KVVec<RegulatoryChannel>> {
         let mut channels = KVVec::new();
         for band in 0..3 {
@@ -556,9 +643,25 @@ impl<C: Operations> Controller<C> {
         // SAFETY: registration retains the Arc; optional country contains
         // the two original alpha2 bytes during this callback.
         let this = unsafe { ArcBorrow::<Self>::from_raw(owner.cast()) };
-        let state = this.state.lock();
+        let mut state = this.state.lock();
         if !state.closed {
             this.ops.revoke();
+            if this.monitor_only {
+                if let Some((interface, old)) = state.monitor {
+                    let mut fresh = old;
+                    // SAFETY: cfg80211 retains the original wiphy lock.
+                    // Rebuild and revalidate the cached geometry against
+                    // the current complete channel inventory, no pointers
+                    // from the original chandef survive the request.
+                    let validated = kernel::error::to_result(unsafe {
+                        wireless_redox_monitor_revalidate(wiphy, &old, &mut fresh)
+                    });
+                    if validated.is_ok() && this.ops.monitor_channel(interface, fresh).is_ok() {
+                        state.monitor = Some((interface, fresh));
+                    }
+                }
+                return;
+            }
             let country = unsafe { country.cast::<[u8; 2]>().as_ref() }.copied();
             this.ops.regulatory(RegulatoryChange {
                 country,
@@ -594,7 +697,7 @@ impl<C: Operations> Registered<C> {
         if profile.bands.is_empty() || profile.bands.len() > 3 {
             return Err(EINVAL);
         }
-        let controller = Controller::allocate(id, ops)?;
+        let controller = Controller::allocate(id, profile.roles, ops)?;
         let mut raw = core::ptr::null_mut();
         // SAFETY: original live device; C copies callback table and MAC.
         kernel::error::to_result(unsafe {

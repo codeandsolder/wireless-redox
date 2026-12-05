@@ -34,6 +34,7 @@ pub mod mgmt_tx;
 pub mod mmio;
 pub mod monitor;
 pub mod monitor_capture;
+pub mod monitor_channel;
 pub mod monitor_control;
 pub mod monitor_eht;
 pub mod monitor_he;

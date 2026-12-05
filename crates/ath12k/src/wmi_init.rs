@@ -103,6 +103,36 @@ pub enum Decap {
     NativeWifi,
 }
 
+/// Physical per-band firmware inventory; this is not regulatory permission.
+/// The upper capability record is shared by the 5 and 6 GHz bands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BandLimits {
+    /// Inclusive center-frequency bounds in MHz.
+    pub range: [u32; 2],
+    /// Original maximum bandwidth selector (firmware representation).
+    pub max_bw: u32,
+    /// Supported TX chain mask.
+    pub tx_chains: u32,
+    /// Supported RX chain mask.
+    pub rx_chains: u32,
+}
+
+impl BandLimits {
+    /// Count actual advertised chains, including sparse masks.
+    #[must_use = "use the selected band's actual chain counts"]
+    pub fn streams(self) -> Option<crate::wmi_vdev::Streams> {
+        let tx = u8::try_from(self.tx_chains.count_ones()).ok()?;
+        let rx = u8::try_from(self.rx_chains.count_ones()).ok()?;
+        (tx != 0 && rx != 0).then_some(crate::wmi_vdev::Streams { tx, rx })
+    }
+
+    /// Check a center frequency against this hardware range.
+    #[must_use = "reject frequencies outside the selected PHY"]
+    pub const fn contains(self, mhz: u32) -> bool {
+        mhz >= self.range[0] && mhz <= self.range[1]
+    }
+}
+
 /// The mode and band mapping selected from the firmware's advertised records.
 /// Each Wave 7 device instance owns one PHY; group MLO spans device instances.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,6 +142,8 @@ pub struct Radio {
     pdev: u16,
     hw_link: u16,
     frequency: [u32; 2],
+    bands: [Option<BandLimits>; 2],
+    domain: u32,
 }
 
 impl Radio {
@@ -143,6 +175,27 @@ impl Radio {
         let phy_id = mode.phy_map.trailing_zeros();
         let phy = matching_phy(extension, mode.id, phy_id)?;
         let regulatory = matching_regulatory(extension, phy_id)?;
+        let bands = [
+            (phy.supported_bands & 1 != 0).then_some(BandLimits {
+                range: regulatory.range_2g,
+                max_bw: phy.max_bw_2g,
+                tx_chains: phy.tx_chain_2g,
+                rx_chains: phy.rx_chain_2g,
+            }),
+            (phy.supported_bands & 2 != 0).then_some(BandLimits {
+                range: regulatory.range_5g,
+                max_bw: phy.max_bw_5g,
+                tx_chains: phy.tx_chain_5g,
+                rx_chains: phy.rx_chain_5g,
+            }),
+        ];
+        if bands
+            .iter()
+            .flatten()
+            .any(|band| band.range[0] == 0 || band.range[0] > band.range[1])
+        {
+            return Err(Error::InvalidFrequencyRange);
+        }
         let frequency = match phy.supported_bands & 3 {
             1 => regulatory.range_2g,
             2 => regulatory.range_5g,
@@ -158,6 +211,8 @@ impl Radio {
             pdev: phy.pdev,
             hw_link: phy.hw_link,
             frequency,
+            bands,
+            domain: regulatory.domain,
         })
     }
 
@@ -183,6 +238,27 @@ impl Radio {
     #[must_use = "correlate hardware link identity with datapath metadata"]
     pub const fn hw_link(self) -> u16 {
         self.hw_link
+    }
+
+    /// Original per-PHY EEPROM domain, not the current cfg80211 country.
+    #[must_use = "retain the original firmware regulatory inventory"]
+    pub const fn domain(self) -> u32 {
+        self.domain
+    }
+
+    /// Select the physical range for one Wi-Fi band, preserving gaps.
+    #[must_use = "do not authorize frequencies from the combined INIT range"]
+    pub fn band(self, band: wireless_ieee80211::channel::Band) -> Option<BandLimits> {
+        use wireless_ieee80211::channel::Band;
+        let (index, low, high) = match band {
+            Band::Ghz2 => (0, 2400, 2500),
+            Band::Ghz5 => (1, 4900, 5924),
+            Band::Ghz6 => (1, 5925, 7125),
+            _ => return None,
+        };
+        let mut limits = self.bands[index]?;
+        limits.range = [limits.range[0].max(low), limits.range[1].min(high)];
+        (limits.range[0] <= limits.range[1]).then_some(limits)
     }
 
     /// Selected firmware band-to-MAC frequency range, not a regulatory authorization.

@@ -200,13 +200,22 @@ retirement requests go to the platform's dependent-drain owner. Recovery
 closes and joins the monitor worker before HIF retirement, consumes the
 original HIF-drained witness to discard pending session ownership, and
 unregisters after group drain. Both shared netdev consumers are compiled
-by the probe targets. The platform still supplies the registered wiphy,
-regulatory configuration and ordered VDEV drain. In-place retuning accepts
+by the probe targets. The monitor-wiphy owner now registers the wiphy
+and child together
+from the original HIF, checks its MAC and channel inventory against
+the selected PHY, and retains both through group recovery. The platform
+supplies the exact boot/board capability profile and ordered VDEV drain.
+In-place retuning accepts
 an authorized START profile and NSS, keeps the original VDEV, revokes
 host delivery immediately, and converges after the outstanding command
 response. Channel changes stop/down/restart; NSS-only changes avoid a
 restart. No VDEV-ID reuse or deletion barrier is needed for retuning.
-Hardware channel and capture ingress qualification remain separate.
+The shared wiphy bridge validates the full chandef, including
+secondary-channel regulatory limits. No channel is presumed on open;
+regulatory changes revoke capture before revalidating the cached
+geometry. Invalid geometry pauses the VDEV without retiring its
+identity. Hardware channel and capture ingress qualification remain
+separate.
 
 
 ## MT7925 Linux adapter

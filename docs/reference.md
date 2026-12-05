@@ -942,8 +942,11 @@ binding; an NSS-only change repairs the parameter without restarting the
 channel. This follows the stop/start monitor retune sequence in the original
 ath12k mac.c. A repeated request for the original channel cannot revive a
 closed binding. The accepted profile is command evidence, not an RF
-measurement or a hardware ingress fence. The caller still owns wiphy
-registration and regulatory/channel authorization.
+measurement or a hardware ingress fence. The registered monitor radio
+consumes the selected firmware PHY's
+separate band ranges and chain masks, and derives its local MAC and
+creation stream counts from Unified Ready. Linux cfg80211 authorization
+remains independent of firmware frequency bounds.
 
 
 The shared Linux netdev bridge now registers the receive-only monitor role
@@ -962,8 +965,28 @@ ingress drain is explicitly requested and only the exact completion can
 authorize release. Recovery closes scheduling before HIF shutdown, joins
 outside RTNL, consumes an exact HIF-drained witness before retiring the
 unpublished session, then unregisters before platform release. The
-platform must retain the original registered wiphy/module, perform
-ordered dependent drainage, and supply authorized channel configuration.
+native monitor-wiphy owner retains the original registered wiphy and
+radiotap child together through recovery, and obtains their physical
+parent and MAC from the original HIF and Unified Ready. The shared
+cfg80211 bridge advertises monitor mode with the channel operation
+and no scan operation on a monitor-only radio. It validates contiguous
+20/40/80/160/320 MHz chandefs (320 MHz only in 6 GHz), copies channel
+geometry and the minimum power/gain limits plus passive/radar flags
+across all occupied 20 MHz subchannels, and converts the authorized
+request using the original ath12k monitor EHT mode table. Discontiguous
+and punctured requests are not silently reduced. The per-band firmware
+range and sparse chain masks are retained separately; the original
+maximum bandwidth selector is retained raw, not guessed as MHz.
+An administrative open without authorization allocates no VDEV.
+Regulatory updates revoke capture immediately, then revalidate cached
+value-only geometry under cfg80211's lock. Valid geometry is reauthorized
+using the current power and flags; an invalid channel remains paused,
+with STOP/DOWN/status restoration and no VDEV deletion. Recovery
+joins the endpoint and closes the wiphy callbacks, drains the original
+HIF, unregisters the child, then frees its wiphy. The platform supplies
+the exact boot/board-derived capability and regulatory band inventory,
+including advertised HT/VHT/HE/EHT widths; ordered VDEV drainage and
+physical RF/DMA qualification remain separate.
 
 LMAC worker bindings own the descriptor allocation and retain both
 coherent pointer tables. Each host pointer slot has a single writer.

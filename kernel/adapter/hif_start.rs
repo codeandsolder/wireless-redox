@@ -670,6 +670,12 @@ impl<P: htc::Protocol> Owner<P> {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    pub(super) fn parent(&self) -> Result<super::streaming::DeviceRef> {
+        self.0
+            .resources
+            .with(|resources| Ok(resources.device().clone()))
+    }
+
     pub(crate) fn boot(&self) -> BootIdentity {
         self.0.resources.boot()
     }

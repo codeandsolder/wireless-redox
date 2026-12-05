@@ -246,3 +246,9 @@ int wireless_redox_monitor_alloc(void *radio, const char *name, const u8 *mac,
 
 	return wireless_redox_netdev_alloc(radio, name, mac, 4, owner, &ops, output);
 }
+
+const void *wireless_redox_netdev_wdev(struct net_device *dev);
+const void *wireless_redox_netdev_wdev(struct net_device *dev)
+{
+	return dev->ieee80211_ptr;
+}

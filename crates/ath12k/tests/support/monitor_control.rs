@@ -13,27 +13,28 @@ const CONFIG: Config = Config {
     radio_address: [2, 6, 7, 8, 9, 10],
     streams_2g: Streams { tx: 2, rx: 2 },
     streams_5g: Streams { tx: 2, rx: 2 },
-    tuning: Tuning {
-        profile: StartProfile {
-            streams: Streams { tx: 2, rx: 2 },
-            channel: Channel {
-                primary_mhz: 5180,
-                center_mhz: 5210,
-                mode: 18,
-                flags: 1 << 17,
-                max_power: 24,
-                max_reg_power: 30,
-                max_antenna_gain: 6,
-            },
-            he_ops: 0,
-            cac_duration_ms: 0,
-            regdomain: 0,
-            punct_bitmap: u32::MAX,
-        },
-        nss: core::num::NonZeroU8::MIN,
-    },
     rts_threshold: u32::MAX,
     stats_id: None,
+};
+
+const INITIAL: Tuning = Tuning {
+    profile: StartProfile {
+        streams: Streams { tx: 2, rx: 2 },
+        channel: Channel {
+            primary_mhz: 5180,
+            center_mhz: 5210,
+            mode: 18,
+            flags: 1 << 17,
+            max_power: 24,
+            max_reg_power: 30,
+            max_antenna_gain: 6,
+        },
+        he_ops: 0,
+        cac_duration_ms: 0,
+        regdomain: 0,
+        punct_bitmap: u32::MAX,
+    },
+    nss: core::num::NonZeroU8::MIN,
 };
 
 struct Fixture {
@@ -50,7 +51,7 @@ impl Fixture {
         Ok(Self {
             transport,
             endpoint,
-            session: Session::new(target, CONFIG),
+            session: Session::new(target, CONFIG, INITIAL),
             bound: None,
         })
     }
@@ -229,7 +230,7 @@ fn monitor_session_closes_from_every_committed_opening_stage() -> Result<(), Str
                         let expected = [
                             Parameter::TxEncap(DataFormat::NativeWifi),
                             Parameter::RxDecap(DataFormat::NativeWifi),
-                            Parameter::SpatialStreams(CONFIG.tuning.nss),
+                            Parameter::SpatialStreams(INITIAL.nss),
                             Parameter::RtsThreshold(CONFIG.rts_threshold),
                         ];
                         assert_eq!(parameter.parameter, expected[stage - 1]);
@@ -240,7 +241,7 @@ fn monitor_session_closes_from_every_committed_opening_stage() -> Result<(), Str
                         );
                     }
                     (5, Action::Vdev(Command::Start(start))) => {
-                        assert_eq!(start.channel, CONFIG.tuning.profile.channel);
+                        assert_eq!(start.channel, INITIAL.profile.channel);
                         assert_eq!(start.punct_bitmap, u32::MAX);
                         assert_eq!(start.beacon_interval, 0);
                         assert_eq!(
@@ -482,11 +483,11 @@ const RETUNE: Tuning = Tuning {
             primary_mhz: 6115,
             center_mhz: 6105,
             mode: 28,
-            ..CONFIG.tuning.profile.channel
+            ..INITIAL.profile.channel
         },
         streams: Streams { tx: 1, rx: 2 },
         punct_bitmap: 0xfff7,
-        ..CONFIG.tuning.profile
+        ..INITIAL.profile
     },
     nss: core::num::NonZeroU8::MIN.saturating_add(1),
 };
@@ -541,8 +542,8 @@ fn monitor_retune_converges_from_every_opening_stage_without_vdev_reuse() -> Res
                 fixture.step(peers)?;
             }
             let old = fixture.bound;
-            assert!(check(fixture.session.retune(RETUNE))?);
-            assert!(!check(fixture.session.retune(RETUNE))?);
+            assert!(check(fixture.session.retune(Some(RETUNE)))?);
+            assert!(!check(fixture.session.retune(Some(RETUNE)))?);
             let (new, stops) = converge_tuning(&mut fixture, peers, RETUNE)?;
             assert_eq!(stops, usize::from(stages >= 6));
             if let Some(old) = old {
@@ -573,7 +574,7 @@ fn monitor_retune_supersedes_unpublished_and_published_start_differently() -> Re
                 let credits = reservation.credits();
                 check(fixture.transport.published(reservation, Some(peers)))?;
                 fixture.return_credits(credits)?;
-                assert!(check(fixture.session.retune(RETUNE))?);
+                assert!(check(fixture.session.retune(Some(RETUNE)))?);
                 assert_eq!(fixture.action()?, Action::Wait);
                 let response = fixture.response(command)?.ok_or("START response")?;
                 check(
@@ -583,11 +584,11 @@ fn monitor_retune_supersedes_unpublished_and_published_start_differently() -> Re
                 )?;
                 assert_eq!(
                     check(fixture.transport.monitor_snapshot(target))?.started,
-                    Some(CONFIG.tuning.profile)
+                    Some(INITIAL.profile)
                 );
                 assert_eq!(fixture.action()?, Action::Vdev(Command::Stop(target)));
             } else {
-                assert!(check(fixture.session.retune(RETUNE))?);
+                assert!(check(fixture.session.retune(Some(RETUNE)))?);
                 assert_eq!(fixture.action()?, Action::Wait);
                 check(fixture.transport.cancel(reservation, Some(peers)))?;
                 assert_eq!(
@@ -607,12 +608,12 @@ fn monitor_retune_supersedes_unpublished_and_published_start_differently() -> Re
 fn monitor_retune_nss_only_rebinds_without_restarting_channel() -> Result<(), String> {
     with_peer_registry(|peers| {
         let mut fixture = Fixture::new()?;
-        let (old, _) = converge_tuning(&mut fixture, peers, CONFIG.tuning)?;
+        let (old, _) = converge_tuning(&mut fixture, peers, INITIAL)?;
         let nss = Tuning {
             nss: RETUNE.nss,
-            ..CONFIG.tuning
+            ..INITIAL
         };
-        assert!(check(fixture.session.retune(nss))?);
+        assert!(check(fixture.session.retune(Some(nss)))?);
         assert_eq!(fixture.action()?, Action::Unbind);
         let (new, stops) = converge_tuning(&mut fixture, peers, nss)?;
         assert_eq!(stops, 0);
@@ -620,7 +621,7 @@ fn monitor_retune_nss_only_rebinds_without_restarting_channel() -> Result<(), St
         assert_ne!(old.publication, new.publication);
         fixture.session.close();
         assert_eq!(
-            fixture.session.retune(RETUNE),
+            fixture.session.retune(Some(RETUNE)),
             Err(wireless_ath12k::monitor_control::Error::Closing)
         );
         fixture.close_and_release(peers)
@@ -632,9 +633,9 @@ fn monitor_retune_during_published_stop_honors_latest_intent_or_close() -> Resul
     for close in [false, true] {
         with_peer_registry(|peers| {
             let mut fixture = Fixture::new()?;
-            let (old, _) = converge_tuning(&mut fixture, peers, CONFIG.tuning)?;
+            let (old, _) = converge_tuning(&mut fixture, peers, INITIAL)?;
             let target = fixture.session.target();
-            assert!(check(fixture.session.retune(RETUNE))?);
+            assert!(check(fixture.session.retune(Some(RETUNE)))?);
             assert_eq!(fixture.step(peers)?, Action::Unbind);
             let stop = Command::Stop(target);
             let frame = fixture.reserve_vdev(stop, peers)?;
@@ -642,7 +643,7 @@ fn monitor_retune_during_published_stop_honors_latest_intent_or_close() -> Resul
             let credits = reservation.credits();
             check(fixture.transport.published(reservation, Some(peers)))?;
             fixture.return_credits(credits)?;
-            assert!(check(fixture.session.retune(CONFIG.tuning))?);
+            assert!(check(fixture.session.retune(Some(INITIAL)))?);
             if close {
                 fixture.session.close();
             }
@@ -658,7 +659,7 @@ fn monitor_retune_during_published_stop_honors_latest_intent_or_close() -> Resul
                 None
             );
             if !close {
-                let (new, stops) = converge_tuning(&mut fixture, peers, CONFIG.tuning)?;
+                let (new, stops) = converge_tuning(&mut fixture, peers, INITIAL)?;
                 assert_eq!(stops, 0);
                 assert_eq!(old.target, new.target);
                 assert_ne!(old.publication, new.publication);
@@ -667,4 +668,82 @@ fn monitor_retune_during_published_stop_honors_latest_intent_or_close() -> Resul
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn regulatory_revoke_pauses_from_every_opening_stage_without_reuse() -> Result<(), String> {
+    for stages in 0..=9 {
+        with_peer_registry(|peers| {
+            let mut fixture = Fixture::new()?;
+            for _ in 0..stages {
+                fixture.step(peers)?;
+            }
+            let target = fixture.session.target();
+            let old = fixture.bound;
+            assert!(check(fixture.session.retune(None))?);
+            assert!(!check(fixture.session.retune(None))?);
+            for _ in 0..8 {
+                let action = fixture.step(peers)?;
+                assert!(!matches!(
+                    action,
+                    Action::Active
+                        | Action::Bind(_)
+                        | Action::Capture
+                        | Action::Retire
+                        | Action::Vdev(Command::Start(_) | Command::Up(_) | Command::Delete(_))
+                ));
+                if action == Action::Paused {
+                    break;
+                }
+            }
+            assert_eq!(fixture.action()?, Action::Paused);
+            assert!(fixture.bound.is_none());
+            let snapshot = check(fixture.transport.monitor_snapshot(target))?;
+            assert!(snapshot.started.is_none());
+            assert_ne!(snapshot.mode, MonitorMode::Capture(target));
+            assert_eq!(
+                fixture.transport.allocate_monitor(),
+                Err(transport::Error::Vdev(VdevError::Busy))
+            );
+            assert!(check(fixture.session.retune(Some(RETUNE)))?);
+            let (new, stops) = converge_tuning(&mut fixture, peers, RETUNE)?;
+            assert_eq!(stops, 0);
+            assert_eq!(new.target, target);
+            if let Some(old) = old {
+                assert_ne!(new.publication, old.publication);
+            }
+            fixture.close_and_release(peers)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn regulatory_revoke_waits_for_published_start_then_stops_without_up() -> Result<(), String> {
+    with_peer_registry(|peers| {
+        let mut fixture = Fixture::new()?;
+        for _ in 0..5 {
+            fixture.step(peers)?;
+        }
+        let target = fixture.session.target();
+        let Action::Vdev(command @ Command::Start(_)) = fixture.action()? else {
+            return Err("original START missing".into());
+        };
+        let frame = fixture.reserve_vdev(command, peers)?;
+        let reservation = frame.into_reservation();
+        let credits = reservation.credits();
+        check(fixture.transport.published(reservation, Some(peers)))?;
+        fixture.return_credits(credits)?;
+        assert!(check(fixture.session.retune(None))?);
+        assert_eq!(fixture.action()?, Action::Wait);
+        let response = fixture.response(command)?.ok_or("START response")?;
+        check(
+            fixture
+                .transport
+                .receive(PIPE.boot, 2, &response, Some(peers)),
+        )?;
+        assert_eq!(fixture.step(peers)?, Action::Vdev(Command::Stop(target)));
+        assert_eq!(fixture.action()?, Action::Paused);
+        fixture.close_and_release(peers)
+    })
 }

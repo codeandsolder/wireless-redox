@@ -82,10 +82,21 @@ struct redox_scan_hint {
 	s8 psd_20;
 };
 
+/* Value-only monitor chandef. No Linux channel or netdev pointer is
+ * retained by the asynchronous Rust control worker. */
+struct redox_monitor_channel {
+	u32 primary, center;
+	s32 power, reg_power, antenna_gain;
+	u16 width, number;
+	u8 band, passive, radar, noht;
+};
+
 struct redox_radio_ops {
 	int (*scan)(const void *owner, struct cfg80211_scan_request *request,
 		    const struct redox_scan_view *view);
 	void (*abort)(const void *owner, const void *interface);
+	int (*monitor_channel)(const void *owner, const void *interface,
+			       const struct redox_monitor_channel *channel);
 	void (*regulatory)(const void *owner, struct wiphy *wiphy,
 			   const u8 *country, u8 initiator,
 			   u8 dfs_region, u8 environment);
@@ -95,7 +106,7 @@ struct redox_band {
 	struct ieee80211_supported_band band;
 	struct ieee80211_channel channels[64];
 	struct ieee80211_rate rates[32];
-	struct ieee80211_sband_iftype_data iftype[4];
+	struct ieee80211_sband_iftype_data iftype[5];
 };
 
 struct redox_radio {
@@ -160,9 +171,119 @@ static void redox_regulatory(struct wiphy *wiphy, struct regulatory_request *req
 		radio->ops.regulatory(radio->owner, wiphy, NULL, 0, 0, 0);
 }
 
+static int redox_monitor_definition(struct wiphy *wiphy,
+				    struct cfg80211_chan_def *def,
+				    struct redox_monitor_channel *out)
+{
+	struct ieee80211_channel *primary = def->chan, *c;
+	struct redox_monitor_channel req = {};
+	u32 first, last, freq;
+
+	/* Original monitor firmware path accepts contiguous unpunctured
+	 * channels. Do not silently drop punctures or a second center. */
+	if (!primary || primary->freq_offset || def->freq1_offset ||
+	    def->center_freq2 || def->punctured || def->edmg.channels ||
+	    def->edmg.bw_config || def->s1g_primary_2mhz)
+		return -EINVAL;
+	switch (def->width) {
+	case NL80211_CHAN_WIDTH_20_NOHT: req.noht = true; fallthrough;
+	case NL80211_CHAN_WIDTH_20: req.width = 20; break;
+	case NL80211_CHAN_WIDTH_40: req.width = 40; break;
+	case NL80211_CHAN_WIDTH_80: req.width = 80; break;
+	case NL80211_CHAN_WIDTH_160: req.width = 160; break;
+	case NL80211_CHAN_WIDTH_320: req.width = 320; break;
+	default: return -EOPNOTSUPP;
+	}
+	if (!cfg80211_chandef_valid(def) ||
+	    !cfg80211_chandef_usable(wiphy, def, IEEE80211_CHAN_DISABLED))
+		return -EINVAL;
+	switch (primary->band) {
+	case NL80211_BAND_2GHZ: req.band = 0; break;
+	case NL80211_BAND_5GHZ: req.band = 1; break;
+	case NL80211_BAND_6GHZ: req.band = 2; break;
+	default: return -EOPNOTSUPP;
+	}
+	req.primary = primary->center_freq;
+	req.number = primary->hw_value;
+	req.center = def->center_freq1;
+	req.power = primary->max_power;
+	req.reg_power = primary->max_reg_power;
+	req.antenna_gain = primary->max_antenna_gain;
+	first = req.center - req.width / 2 + 10;
+	last = req.center + req.width / 2 - 10;
+	for (freq = first; freq <= last; freq += 20) {
+		c = ieee80211_get_channel(wiphy, freq);
+		if (!c || c->band != primary->band)
+			return -EINVAL;
+		req.power = min(req.power, c->max_power);
+		req.reg_power = min(req.reg_power, c->max_reg_power);
+		req.antenna_gain = min(req.antenna_gain, c->max_antenna_gain);
+		req.passive |= !!(c->flags & IEEE80211_CHAN_NO_IR);
+		req.radar |= !!(c->flags & IEEE80211_CHAN_RADAR);
+	}
+	*out = req;
+	return 0;
+}
+
+static int redox_monitor_channel(struct wiphy *wiphy, struct net_device *dev,
+				 struct cfg80211_chan_def *def)
+{
+	struct redox_radio *radio = wiphy_priv(wiphy);
+	struct redox_monitor_channel req;
+	int ret;
+
+	if (!(wiphy->interface_modes & BIT(NL80211_IFTYPE_MONITOR)) ||
+	    (dev && (!dev->ieee80211_ptr ||
+		     dev->ieee80211_ptr->wiphy != wiphy ||
+		     dev->ieee80211_ptr->iftype != NL80211_IFTYPE_MONITOR)))
+		return -EOPNOTSUPP;
+	ret = redox_monitor_definition(wiphy, def, &req);
+	if (ret)
+		return ret;
+	return radio->ops.monitor_channel(radio->owner,
+			dev ? dev->ieee80211_ptr : NULL, &req);
+}
+
+int wireless_redox_monitor_revalidate(struct wiphy *wiphy,
+				      const struct redox_monitor_channel *old,
+				      struct redox_monitor_channel *out);
+int wireless_redox_monitor_revalidate(struct wiphy *wiphy,
+				      const struct redox_monitor_channel *old,
+				      struct redox_monitor_channel *out)
+{
+	struct cfg80211_chan_def def = {};
+	int ret;
+
+	def.chan = ieee80211_get_channel(wiphy, old->primary);
+	if (!def.chan || def.chan->hw_value != old->number)
+		return -EINVAL;
+	def.center_freq1 = old->center;
+	switch (old->width) {
+	case 20: def.width = old->noht ? NL80211_CHAN_WIDTH_20_NOHT :
+					NL80211_CHAN_WIDTH_20; break;
+	case 40: def.width = NL80211_CHAN_WIDTH_40; break;
+	case 80: def.width = NL80211_CHAN_WIDTH_80; break;
+	case 160: def.width = NL80211_CHAN_WIDTH_160; break;
+	case 320: def.width = NL80211_CHAN_WIDTH_320; break;
+	default: return -EINVAL;
+	}
+	ret = redox_monitor_definition(wiphy, &def, out);
+	if (!ret && out->band != old->band)
+		return -EINVAL;
+	return ret;
+}
+
 static const struct cfg80211_ops redox_ops = {
 	.scan = redox_scan,
 	.abort_scan = redox_abort,
+};
+static const struct cfg80211_ops redox_monitor_ops = {
+	.set_monitor_channel = redox_monitor_channel,
+};
+static const struct cfg80211_ops redox_mixed_ops = {
+	.scan = redox_scan,
+	.abort_scan = redox_abort,
+	.set_monitor_channel = redox_monitor_channel,
 };
 
 int wireless_redox_wiphy_alloc(struct device *parent, const u8 *mac,
@@ -193,6 +314,7 @@ int wireless_redox_wiphy_bss(struct wiphy *wiphy, u32 frequency,
 static const enum nl80211_iftype redox_roles[] = {
 	NL80211_IFTYPE_STATION, NL80211_IFTYPE_AP,
 	NL80211_IFTYPE_P2P_CLIENT, NL80211_IFTYPE_P2P_GO,
+	NL80211_IFTYPE_MONITOR,
 };
 
 static const enum nl80211_band redox_bands[] = {
@@ -209,9 +331,11 @@ int wireless_redox_wiphy_alloc(struct device *parent, const u8 *mac,
 	int i;
 
 	*output = NULL;
-	if (!is_valid_ether_addr(mac) || !roles || roles & ~0xf)
+	if (!is_valid_ether_addr(mac) || !roles || roles & ~0x1f)
 		return -EINVAL;
-	wiphy = wiphy_new(&redox_ops, sizeof(*radio));
+	wiphy = wiphy_new(roles & BIT(4) ?
+			(roles & 0xf ? &redox_mixed_ops : &redox_monitor_ops) :
+			&redox_ops, sizeof(*radio));
 	if (!wiphy)
 		return -ENOMEM;
 	radio = wiphy_priv(wiphy);
@@ -287,7 +411,7 @@ int wireless_redox_wiphy_band(struct wiphy *wiphy, u8 band,
 	b = &radio->bands[band];
 	if (wiphy->bands[redox_bands[band]] || !count ||
 	    count > ARRAY_SIZE(b->channels) || !n_rates ||
-	    n_rates > ARRAY_SIZE(b->rates) || !roles || roles & ~0xf)
+	    n_rates > ARRAY_SIZE(b->rates) || !roles || roles & ~0x1f)
 		return -EINVAL;
 	if (band == 2 && (legacy->ht_present || legacy->vht_present))
 		return -EINVAL;
