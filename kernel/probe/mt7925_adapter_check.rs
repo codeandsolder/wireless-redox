@@ -94,3 +94,198 @@ mod mt7925_station;
 )]
 #[path = "../adapter/firmware_blob.rs"]
 mod firmware_blob;
+
+#[allow(
+    dead_code,
+    reason = "compile-only MT7925 complete binding lifecycle qualification"
+)]
+#[path = "../adapter/mt7925_device.rs"]
+mod mt7925_device;
+
+// Retain actual concrete function bodies in the target object. These
+// diagnostic callbacks are not a production MAC and are never invoked.
+mod lifecycle_check {
+    use super::{
+        mt7925::ReceiveSink, mt7925_cqm, mt7925_device, mt7925_inbox, mt7925_irq, mt7925_mac,
+        mt7925_offchannel, mt7925_service, mt7925_setup, mt7925_station, mt7925_status, streaming,
+    };
+    use kernel::{device::Core, pci, prelude::*};
+    use wireless_mt7925::{
+        control, cqm,
+        mac_rx::{self, Metadata},
+        mac_txs::Status,
+        offchannel,
+        pci::RingKind,
+        regulatory,
+        rx::{Frame, PacketKind},
+        rx_normalize,
+        session::{Epoch, Event},
+        station, status, token, tx,
+        txfree::Record,
+    };
+
+    struct Diagnostic;
+
+    impl mt7925_status::Delivery<()> for Diagnostic {
+        fn complete(&self, _: mt7925_status::Retired<()>, _: mt7925_status::Evidence) {}
+        fn canceled(&self, _: mt7925_mac::Packet<()>) {}
+        fn record(&self, _: Epoch, _: Record) {}
+        fn fault(&self, _: status::Error) {}
+    }
+    impl mt7925_service::Recovery for Diagnostic {
+        fn fault(&self, _: mt7925_irq::Fault) {}
+    }
+    impl mt7925_inbox::Events for Diagnostic {
+        fn event(&mut self, _: Event<'_>) -> Result {
+            Err(ENOTSUPP)
+        }
+    }
+    impl mt7925_offchannel::Observer for Diagnostic {
+        fn offchannel(&mut self, _: offchannel::Notice) -> Result {
+            Err(ENOTSUPP)
+        }
+    }
+    impl mt7925_cqm::Observer for Diagnostic {
+        fn cqm(&mut self, _: cqm::Notice) -> Result {
+            Err(ENOTSUPP)
+        }
+    }
+    impl ReceiveSink for Diagnostic {
+        fn discontinuity(&mut self, _: Epoch, _: RingKind) {}
+        fn frame(
+            &mut self,
+            _: Epoch,
+            _: RingKind,
+            _: PacketKind,
+            _: &mut Frame<'_, streaming::CpuPacket>,
+        ) -> Result {
+            Err(ENOTSUPP)
+        }
+    }
+    impl mt7925_mac::MacRx for Diagnostic {
+        fn discontinuity(&mut self, _: Epoch) {}
+        fn reverse_context(&mut self, _: Epoch, _: &Metadata) -> Option<rx_normalize::Context> {
+            None
+        }
+        fn data(
+            &mut self,
+            _: Epoch,
+            _: rx_normalize::Frame<'_, '_, streaming::CpuPacket>,
+        ) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn status(&mut self, _: Epoch, _: Status) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn malformed(&mut self, _: Epoch, _: PacketKind, _: mac_rx::Error) {}
+    }
+
+    type Binding =
+        mt7925_device::Binding<(), Diagnostic, Diagnostic, Diagnostic, Diagnostic, Diagnostic>;
+    type Live<'a> =
+        mt7925_device::Live<'a, (), Diagnostic, Diagnostic, Diagnostic, Diagnostic, Diagnostic>;
+
+    unsafe fn prepare(
+        pdev: &pci::Device<Core>,
+        epoch: Epoch,
+        limits: mt7925_device::Limits,
+    ) -> core::result::Result<Binding, mt7925_device::Failure> {
+        // SAFETY: this diagnostic only instantiates the function; a caller
+        // would need the same exclusive binding/fence as Binding::prepare.
+        unsafe {
+            Binding::prepare(pdev, epoch, limits, Diagnostic, Diagnostic, |_| {
+                Ok((
+                    Diagnostic,
+                    [(Diagnostic, Diagnostic), (Diagnostic, Diagnostic)],
+                ))
+            })
+        }
+    }
+
+    #[used]
+    static PREPARE: unsafe fn(
+        &pci::Device<Core>,
+        Epoch,
+        mt7925_device::Limits,
+    ) -> core::result::Result<Binding, mt7925_device::Failure> = prepare;
+    #[used]
+    static START: unsafe fn(
+        &mut Binding,
+        &pci::Device<Core>,
+    ) -> core::result::Result<(), mt7925_device::OperationFailure> = Binding::probe_locked;
+    #[used]
+    static LIVE: for<'a> fn(&'a mut Binding) -> Option<Live<'a>> = Binding::live;
+    #[used]
+    static RETIRE: unsafe fn(
+        &mut Binding,
+        &pci::Device<Core>,
+    ) -> core::result::Result<(), mt7925_device::OperationFailure> = Binding::retire_locked;
+    fn apply_regulatory(
+        live: &mut Live<'_>,
+        policy: regulatory::Policy<'_>,
+    ) -> core::result::Result<regulatory::Generation, mt7925_setup::Failure> {
+        live.context.apply_regulatory(live.engine, policy)
+    }
+
+    fn program_station(
+        live: &mut Live<'_>,
+        ticket: station::Ticket,
+        requests: &[control::Request<'_>],
+        permit: Option<regulatory::Permit>,
+    ) -> core::result::Result<(), mt7925_station::Failure> {
+        live.stations
+            .program(live.context, live.engine, ticket, requests, permit)
+    }
+
+    fn stage_mac(
+        live: &Live<'_>,
+        packet: mt7925_mac::Packet<()>,
+        policy: mt7925_status::ReportPolicy,
+    ) -> core::result::Result<token::Ticket, mt7925_mac::SubmitFailure<()>> {
+        live.tx
+            .stage_mac(live.context.resources.device(), packet, policy)
+    }
+
+    fn publish(live: &Live<'_>) -> core::result::Result<usize, tx::Error<Error>> {
+        live.tx.publish()
+    }
+
+    unsafe fn suspend(live: &mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> {
+        // SAFETY: the caller must satisfy Context::suspend's operation gate and fence.
+        unsafe { live.context.suspend(live.engine, live.registered) }
+    }
+
+    unsafe fn resume(live: &mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> {
+        // SAFETY: the caller must satisfy Context::resume's operation gate and fence.
+        unsafe { live.context.resume(live.engine, live.registered) }
+    }
+
+    #[used]
+    static REGULATORY: fn(
+        &mut Live<'_>,
+        regulatory::Policy<'_>,
+    )
+        -> core::result::Result<regulatory::Generation, mt7925_setup::Failure> = apply_regulatory;
+    #[used]
+    static STATION: fn(
+        &mut Live<'_>,
+        station::Ticket,
+        &[control::Request<'_>],
+        Option<regulatory::Permit>,
+    ) -> core::result::Result<(), mt7925_station::Failure> = program_station;
+    #[used]
+    static STAGE_MAC: fn(
+        &Live<'_>,
+        mt7925_mac::Packet<()>,
+        mt7925_status::ReportPolicy,
+    )
+        -> core::result::Result<token::Ticket, mt7925_mac::SubmitFailure<()>> = stage_mac;
+    #[used]
+    static PUBLISH: fn(&Live<'_>) -> core::result::Result<usize, tx::Error<Error>> = publish;
+    #[used]
+    static SUSPEND: unsafe fn(&mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> =
+        suspend;
+    #[used]
+    static RESUME: unsafe fn(&mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> =
+        resume;
+}

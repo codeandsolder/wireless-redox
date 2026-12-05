@@ -76,34 +76,53 @@ impl Rates {
         }
     }
 
+    // One layout for both direct encoding and intersecting the regulatory
+    // ceiling. Unused slots implicitly retain the caller's current value.
+    fn segments(&self, band: Band, mut visit: impl FnMut(usize, &[i8])) {
+        if band == Band::Ghz2 {
+            visit(0, &self.cck);
+        }
+        visit(4, &self.ofdm);
+        let mut offset = 44;
+        for row in &self.mcs[..2] {
+            visit(offset, &row[..8]);
+            offset += 8;
+        }
+        visit(offset, &self.mcs[0][..1]);
+        offset += 1;
+        for row in &self.mcs {
+            visit(offset, row);
+            offset += 12;
+        }
+        for row in &self.he {
+            visit(offset, row);
+            offset += 12;
+        }
+        for row in &self.eht {
+            visit(offset, row);
+            offset += 16;
+        }
+    }
+
     /// Exact reference rate layout including its 127-filled unused slots.
     #[must_use = "submit the packed firmware rate inventory"]
     pub fn encode(&self, band: Band) -> [i8; SKU_LEN] {
         let mut out = [127; SKU_LEN];
-        if band == Band::Ghz2 {
-            out[..4].copy_from_slice(&self.cck);
-        }
-        out[4..12].copy_from_slice(&self.ofdm);
-        let mut offset = 44;
-        for row in &self.mcs[..2] {
-            out[offset..offset + 8].copy_from_slice(&row[..8]);
-            offset += 8;
-        }
-        out[offset] = self.mcs[0][0];
-        offset += 1;
-        for row in &self.mcs {
-            out[offset..offset + 10].copy_from_slice(row);
-            offset += 12;
-        }
-        for row in &self.he {
-            out[offset..offset + 12].copy_from_slice(row);
-            offset += 12;
-        }
-        for row in &self.eht {
-            out[offset..offset + 16].copy_from_slice(row);
-            offset += 16;
-        }
+        self.segments(band, |offset, rates| {
+            out[offset..offset + rates.len()].copy_from_slice(rates);
+        });
         out
+    }
+
+    /// Intersect an existing SKU ceiling directly with these rate limits.
+    /// Clamp host rates to the firmware's usable signed range, preserving
+    /// tighter existing limits and leaving unused slots unchanged.
+    pub fn restrict(&self, band: Band, limits: &mut [i8; SKU_LEN]) {
+        self.segments(band, |offset, rates| {
+            for (limit, &rate) in limits[offset..offset + rates.len()].iter_mut().zip(rates) {
+                *limit = (*limit).min(rate.max(-127));
+            }
+        });
     }
 }
 

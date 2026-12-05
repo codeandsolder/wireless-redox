@@ -59,21 +59,23 @@ impl From<status::Error> for Failure {
 pub(crate) struct Stations<T: Send + 'static, C: Delivery<T>> {
     status: Arc<StatusService<T, C>>,
     #[pin]
-    registry: Mutex<Registry>,
+    registry: Mutex<KBox<Registry>>,
     #[pin]
     operation: Mutex<()>,
 }
 
 impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
+    #[inline(never)]
     pub(crate) fn allocate(epoch: Epoch, status: Arc<StatusService<T, C>>) -> Result<Arc<Self>> {
         if status.epoch() != epoch {
             return Err(EINVAL);
         }
+        let registry = KBox::new_uninit(GFP_KERNEL)?.write(Registry::new(epoch));
         Arc::pin_init(
             pin_init!(Self {
                 status,
                 operation <- kernel::new_mutex!((), "mt7925-station-operation"),
-                registry <- kernel::new_mutex!(Registry::new(epoch), "mt7925-stations"),
+                registry <- kernel::new_mutex!(registry, "mt7925-stations"),
             }),
             GFP_KERNEL,
         )

@@ -11,7 +11,7 @@ use wireless_mt7925::{
     dma_link::{self, DmaLink, Owners},
     filter, hif,
     inbox::Progress,
-    pci::RingKind,
+    pci::{RingKind, RingMemory},
     plane::Disposition,
     pm,
     session::{Ingress, Session},
@@ -22,6 +22,7 @@ use super::{
     mt7925::{CommandRing, HardwareRing, Platform, ReceiveQueue, ReceiveSink, Slots},
     mt7925_inbox::{Events, Mailbox, MailboxLink, Router},
     mt7925_irq::{Fault, Pass, Service},
+    mt7925_setup::Failure as SetupFailure,
     streaming::{self, DeviceRef},
 };
 
@@ -168,13 +169,6 @@ pub(crate) struct Receive<S> {
     pub(crate) sink: S,
 }
 
-/// Detached live resource owners, installable only before worker admission.
-pub(crate) struct Rings<E, S> {
-    pub(crate) commands: Commands<E>,
-    pub(crate) mcu: Receive<S>,
-    pub(crate) data: Receive<S>,
-}
-
 /// Native data TX reclamation is separate from the MCU command lock.
 /// It must be bounded and must not wait for a synchronous MCU response.
 pub(crate) trait DataTx: Send + Sync + 'static {
@@ -235,26 +229,94 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
         )
     }
 
-    /// Install matching epoch resources before enabling interrupt admission.
-    pub(crate) fn install(&self, rings: Rings<EV, S>) -> core::result::Result<(), Rings<EV, S>> {
-        let epoch = self.mailbox.epoch();
-        if !Arc::ptr_eq(&self.mailbox, &rings.commands.resources.mailbox)
-            || rings.mcu.queue.epoch() != epoch
-            || rings.data.queue.epoch() != epoch
-            || rings.mcu.queue.kind() != RingKind::RxMcu
-            || rings.data.queue.kind() != RingKind::RxData
-        {
-            return Err(rings);
+    /// Transfer the private command pair before any IRQ admission.
+    #[inline(never)]
+    pub(super) fn install_commands(&self, commands: Commands<EV>) -> Result {
+        if !Arc::ptr_eq(&self.mailbox, &commands.resources.mailbox) {
+            return Err(EINVAL);
         }
-        let mut commands = self.commands.lock();
+        let mut slot = self.commands.lock();
+        if slot.is_some() || self.mailbox.is_closed() {
+            return Err(EBUSY);
+        }
+        *slot = Some(commands);
+        Ok(())
+    }
+
+    /// Transfer one private RX owner; the final arm step requires both.
+    #[inline(never)]
+    pub(super) fn install_receive(&self, receive: Receive<S>) -> Result {
+        if receive.queue.epoch() != self.mailbox.epoch() {
+            return Err(EINVAL);
+        }
+        let slot = match receive.queue.kind() {
+            RingKind::RxMcu => &self.mcu,
+            RingKind::RxData => &self.data,
+            _ => return Err(EINVAL),
+        };
+        let mut slot = slot.lock();
+        if slot.is_some() || self.mailbox.is_closed() {
+            return Err(EBUSY);
+        }
+        *slot = Some(receive);
+        Ok(())
+    }
+
+    /// Arm the four installed command/RX ring owners, before exposing
+    /// any descriptor address. Only the exclusive startup owner calls this.
+    pub(super) fn arm(&self) -> Result<[RingMemory; 4]> {
+        let commands = self.commands.lock();
+        let mcu = self.mcu.lock();
+        let data = self.data.lock();
+        let commands = commands.as_ref().ok_or(ENODEV)?;
+        let mcu = mcu.as_ref().ok_or(ENODEV)?;
+        let data = data.as_ref().ok_or(ENODEV)?;
+        commands.mcu.backend().arm();
+        commands.firmware.backend().arm();
+        mcu.queue.arm();
+        data.queue.arm();
+        Ok([
+            commands.mcu.backend().memory(),
+            commands.firmware.backend().memory(),
+            mcu.queue.memory(),
+            data.queue.memory(),
+        ])
+    }
+
+    /// Fill the exact installed RX owners. Allocation pressure leaves
+    /// the published prefix intact; retry only the remaining deficit.
+    pub(super) fn initial_refill(
+        &self,
+    ) -> core::result::Result<Option<(RingKind, Error)>, SetupFailure> {
         let mut mcu = self.mcu.lock();
         let mut data = self.data.lock();
-        if commands.is_some() || mcu.is_some() || data.is_some() || self.mailbox.is_closed() {
-            return Err(rings);
+        let mcu = &mut mcu.as_mut().ok_or(SetupFailure::Kernel(ENODEV))?.queue;
+        let data = &mut data.as_mut().ok_or(SetupFailure::Kernel(ENODEV))?.queue;
+        let mut shortage = None;
+        for queue in [mcu, data] {
+            let kind = queue.kind();
+            let refill = queue
+                .refill(&self.device, self.extent, kind.capacity())
+                .map_err(|error| SetupFailure::Refill { kind, error })?;
+            if !queue.fully_posted() {
+                let error = refill.shortage.ok_or(SetupFailure::Kernel(EIO))?;
+                if shortage.is_none() {
+                    shortage = Some((kind, error));
+                }
+            }
         }
-        *commands = Some(rings.commands);
-        *mcu = Some(rings.mcu);
-        *data = Some(rings.data);
+        Ok(shortage)
+    }
+
+    /// Mailbox close wakes blocked MCU transactions. Take the command
+    /// lock to join the final transaction, before the physical DMA fence.
+    pub(super) fn join_closed(&self) -> Result {
+        if !self.mailbox.is_closed() {
+            return Err(EBUSY);
+        }
+        let mut commands = self.commands.lock();
+        let commands = commands.as_mut().ok_or(ENODEV)?;
+        commands.ordinary = false;
         Ok(())
     }
 
@@ -392,33 +454,29 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
         })
     }
 
-    /// Join the exclusive command owner and take every installed ring only
-    /// after closing admission and joining all IRQ/poll workers. This does
-    /// not itself authorize DMA mapping retirement.
-    pub(crate) fn take_closed(&self) -> Result<Rings<EV, S>> {
+    /// Take the original command pair after closing and joining every
+    /// producer. The caller retains the physical DMA fence independently.
+    #[inline(never)]
+    pub(super) fn take_closed_commands(&self) -> Result<Commands<EV>> {
         if !self.mailbox.is_closed() {
             return Err(EBUSY);
         }
-        let mut commands = self.commands.lock();
-        let mut mcu = self.mcu.lock();
-        let mut data = self.data.lock();
-        if commands.is_none() || mcu.is_none() || data.is_none() {
-            return Err(ENODEV);
+        self.commands.lock().take().ok_or(ENODEV)
+    }
+
+    /// Detach one RX ring without aggregating other ring or sink owners.
+    #[inline(never)]
+    pub(super) fn take_closed_receive(&self, kind: RingKind) -> Result<ReceiveQueue> {
+        if !self.mailbox.is_closed() {
+            return Err(EBUSY);
         }
-        // All three remain locked; the preceding occupancy check is stable.
-        match (commands.take(), mcu.take(), data.take()) {
-            (Some(commands), Some(mcu), Some(data)) => Ok(Rings {
-                commands,
-                mcu,
-                data,
-            }),
-            (command, m, d) => {
-                *commands = command;
-                *mcu = m;
-                *data = d;
-                Err(EIO)
-            }
-        }
+        let slot = match kind {
+            RingKind::RxMcu => &self.mcu,
+            RingKind::RxData => &self.data,
+            _ => return Err(EINVAL),
+        };
+        let receive = slot.lock().take().ok_or(ENODEV)?;
+        Ok(receive.queue)
     }
 }
 
