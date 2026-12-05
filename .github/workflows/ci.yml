@@ -47,6 +47,7 @@ jobs:
         scripts/bip-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/crypto-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/ap-tim-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
+        scripts/ap-buffer-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/tx-scheduler-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/management-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/mgmt-tx-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
@@ -55,6 +56,7 @@ jobs:
         scripts/inventory-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/dispatch-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/regulatory-reply-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
+        scripts/bss-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/qmi-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/firmware-files-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/ce-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc

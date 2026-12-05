@@ -13,6 +13,7 @@
 //! The radio adapter must correlate completion receipts to the exact published
 //! beacon or lifecycle operation; a timer alone is not transmission evidence.
 
+pub mod buffer;
 pub mod lifecycle;
 pub mod power_save;
 use core::num::{NonZeroU8, NonZeroU16};
