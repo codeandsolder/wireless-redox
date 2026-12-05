@@ -1345,3 +1345,34 @@ ciphertext for retries, discards rejected plaintext owners and drains users
 before key replacement. RX uses the existing replay authority and commits
 only after authenticated MPDU or complete TKIP Michael validation. Firmware
 offload evidence still follows the separate, qualified driver contracts.
+
+### Allocation-owning BSS cache and hidden beacon grouping
+
+The native BSS cache owns its caller-allocated storage container (array,
+kernel allocation or test vector). The slot index is only an acceleration
+hint inside an identity also qualified by the original wiphy and monotonic
+serial. Closing stops observations and new holds; release and drain return
+original frame owners. The non-copy Counters returned by into_empty retain
+the serial and dump generation if storage is reallocated for the same wiphy.
+
+Pinned backports 7.2 net/wireless/scan.c is the reference for BSS identity,
+hidden-beacon combination, eviction and expiry. A hidden beacon retains its
+own record and original frame; distinct probe responses share that beacon by
+exact parent identity without copying IEs. Zero-length hidden SSID takes
+precedence over matching-length zero-filled SSID for a new probe; existing
+parent relationships do not change. Parent removal is prohibited while any
+published child exists, including association-held children. Both arrival
+orders are supported. Named probe IEs stay preferred; the last accepted
+capability, beacon interval and observation metadata are separate fields.
+The 30-second expiry boundary is inclusive, with wrapping monotonic time.
+
+`scripts/bss-parity.sh` extracts cmp_bss, cfg80211_combine_bsses,
+__cfg80211_unlink_bss, cfg80211_bss_expire_oldest and __cfg80211_bss_expire
+from the verified backports archive. The reference adapter supplies
+userspace list/RCU/allocation bookkeeping and compares 40,032 actual Rust
+cache decisions across missing/hidden/named SSID lengths, address/channel
+matching, both arrival orders, pressure, holds, expiry and wraparound.
+Focused tests additionally check original buffer pointers and returned
+ownership, reallocation, stale identities and failed admissions. This is
+not derived MBSSID/MLD profile discovery; only actually observed frame
+owners are admitted by this cache.

@@ -507,7 +507,7 @@ fn bss_owner_expiry_and_exact_association() -> TestResult {
     let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
     let hidden = checked(cache.inform(advertisement(PEER, b"", false)?, meta(1, -5000)))?;
     let visible = checked(cache.inform(advertisement(PEER, b"test", true)?, meta(2, -4800)))?;
-    assert_eq!(hidden.id, visible.id);
+    assert_ne!(hidden.id, visible.id);
     let selection = station::BssSelection {
         ssid: b"test",
         bssid: Some(PEER),
@@ -522,6 +522,7 @@ fn bss_owner_expiry_and_exact_association() -> TestResult {
     assert_eq!(hold.id(), visible.id);
     let view = cache.view(hold.id(), 3).ok_or("record")?;
     assert!(view.has_probe && view.beacon.is_some() && view.held);
+    assert_eq!(view.hidden_beacon, Some(hidden.id));
     let mut output = [0; 512];
     let report = replies::ScanResult {
         interface: target.interface,
@@ -543,6 +544,7 @@ fn bss_owner_expiry_and_exact_association() -> TestResult {
         checked(cache.inform(advertisement(PEER, b"test", true)?, meta(100_001, -5000)))?;
     assert_ne!(replacement.id, visible.id);
     assert!(cache.hold(visible.id, 100_001).is_err());
+    assert!(cache.drain().is_some());
     assert!(cache.drain().is_some());
     assert!(cache.drained());
     Ok(())
