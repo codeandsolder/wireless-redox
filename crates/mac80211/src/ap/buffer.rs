@@ -39,7 +39,7 @@ pub const fn expiry_ticks(listen_interval: u16, beacon_interval_tu: u16, hz: Non
     seconds * (hz.get() as u64)
 }
 
-/// Strict wrap-safe expiry, equivalent to time_after for ordered timestamps.
+/// Strict wrap-safe expiry, equivalent to `time_after` for ordered timestamps.
 /// Durations and observations must be separated by less than half the clock
 /// domain; a future timestamp does not expire.
 #[must_use = "apply the expiry decision to the exact queued head"]
@@ -54,7 +54,7 @@ pub struct Limits {
     /// Normal and group packets, including privately reserved owners.
     pub normal: usize,
     /// Separate bounded pool of filtered retry credits. This is not included
-    /// in Linux's total_ps_buffered statistic or its pressure eviction.
+    /// in Linux's `total_ps_buffered` statistic or its pressure eviction.
     pub filtered: usize,
 }
 
@@ -186,6 +186,8 @@ pub struct OwnerSlot {
     id: Option<OwnerId>,
     kind: Option<Kind>,
     closing: bool,
+    group_previous: Option<usize>,
+    group_next: Option<usize>,
     queues: [Queue; 8],
 }
 
@@ -432,9 +434,22 @@ where
             serial: self.next_serial()?,
             index,
         };
-        self.owners.as_mut()[index] = OwnerSlot {
+        // Registration is cold-path; join only producers of the same AP.
+        let group_previous = match kind {
+            Kind::Group(beacon) => self.owners.as_ref().iter().position(|slot| {
+                matches!(slot.kind, Some(Kind::Group(other)) if other.link().interface() == beacon.link().interface())
+                    && slot.group_next.is_none()
+            }),
+            Kind::Station(_) => None,
+        };
+        let owners = self.owners.as_mut();
+        if let Some(previous) = group_previous {
+            owners[previous].group_next = Some(index);
+        }
+        owners[index] = OwnerSlot {
             id: Some(id),
             kind: Some(kind),
+            group_previous,
             ..OwnerSlot::default()
         };
         Ok(id)
@@ -498,7 +513,16 @@ where
         if !self.owners.as_ref()[index].closing || !self.drained(id)? {
             return Err(Error::Busy);
         }
-        self.owners.as_mut()[index] = OwnerSlot::default();
+        let owners = self.owners.as_mut();
+        let previous = owners[index].group_previous;
+        let next = owners[index].group_next;
+        if let Some(previous) = previous {
+            owners[previous].group_next = next;
+        }
+        if let Some(next) = next {
+            owners[next].group_previous = previous;
+        }
+        owners[index] = OwnerSlot::default();
         Ok(())
     }
 

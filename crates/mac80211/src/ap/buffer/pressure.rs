@@ -2,8 +2,8 @@
 //! Reference PS pressure and per-owner admission.
 
 use super::{
-    AP_MAX_BC_BUFFER, Error, Index, Kind, NonZeroU64, OwnerSlot, PacketSlot, Pool, QueueId,
-    Rejected, Removed, STA_MAX_TX_BUFFER,
+    AP_MAX_BC_BUFFER, Error, Index, Kind, OwnerSlot, PacketSlot, Pool, QueueId, Rejected, Removed,
+    STA_MAX_TX_BUFFER,
 };
 
 impl<P, O, S> Pool<P, O, S>
@@ -11,23 +11,21 @@ where
     O: AsRef<[OwnerSlot]> + AsMut<[OwnerSlot]>,
     S: AsRef<[PacketSlot<P>]> + AsMut<[PacketSlot<P>]>,
 {
-    fn group_interface(&self, owner: usize) -> Option<NonZeroU64> {
-        match self.owners.as_ref()[owner].kind {
-            Some(Kind::Group(beacon)) => Some(beacon.link().interface()),
-            _ => None,
-        }
-    }
-
     // MLO may have separate host group queues, but the original reference
     // budget and pressure eviction are per AP interface, not per link.
-    fn group_pressure(&self, interface: NonZeroU64) -> (usize, Option<Index>) {
+    // The intrusive group chain avoids walking unrelated stations on every
+    // multicast admission; its links change only on registration/retirement.
+    fn group_pressure(&self, mut owner: usize) -> (usize, Option<Index>) {
+        let owners = self.owners.as_ref();
+        while let Some(previous) = owners[owner].group_previous {
+            owner = previous;
+        }
+        let mut current = Some(owner);
         let mut total = 0;
         let mut oldest = None;
         let mut oldest_order = u64::MAX;
-        for (owner, slot) in self.owners.as_ref().iter().enumerate() {
-            if self.group_interface(owner) != Some(interface) {
-                continue;
-            }
+        while let Some(owner) = current {
+            let slot = &owners[owner];
             let queue = &slot.queues[0];
             total += queue.counts().pending();
             if let Some(head) = queue.queued.first {
@@ -37,16 +35,17 @@ where
                     oldest = Some(Index { owner, queue: 0 });
                 }
             }
+            current = slot.group_next;
         }
         (total, oldest)
     }
 
     fn group_victim(&self, owner: usize) -> Option<Index> {
-        let interface = self.group_interface(owner)?;
-        if (0..owner).any(|previous| self.group_interface(previous) == Some(interface)) {
+        let slot = &self.owners.as_ref()[owner];
+        if !matches!(slot.kind, Some(Kind::Group(_))) || slot.group_previous.is_some() {
             return None;
         }
-        self.group_pressure(interface).1
+        self.group_pressure(owner).1
     }
 
     fn station_victim(&self, owner: usize) -> Option<Index> {
@@ -60,8 +59,8 @@ where
     }
 
     fn local_pressure(&self, key: Index, id: QueueId) -> (usize, usize, Option<Index>) {
-        if let Some(interface) = self.group_interface(key.owner) {
-            let (total, victim) = self.group_pressure(interface);
+        if matches!(id.class(), super::Class::Group) {
+            let (total, victim) = self.group_pressure(key.owner);
             (total, AP_MAX_BC_BUFFER, victim)
         } else {
             let queue = self.queue(key);

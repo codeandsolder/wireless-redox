@@ -159,6 +159,33 @@ where
         self.remove_head(key)
     }
 
+    /// Preflight a complete serialized multi-queue service reservation.
+    /// No intervening registration, admission or reservation may consume
+    /// the preflighted serial space before the batch is reserved.
+    ///
+    /// # Errors
+    /// Stale or closed owner, insufficient queued packets, or identity
+    /// exhaustion. Leaves all owners and receipts unchanged.
+    pub fn preflight_reservations(&self, owner: OwnerId, count: usize) -> Result<(), Error> {
+        let index = self.owner_index(owner)?;
+        let slot = &self.owners.as_ref()[index];
+        if slot.closing {
+            return Err(Error::State);
+        }
+        let queued = slot
+            .queues
+            .iter()
+            .map(|queue| queue.queued.count)
+            .sum::<usize>();
+        if count > queued {
+            return Err(Error::Buffer);
+        }
+        self.serial
+            .checked_add(u64::try_from(count).map_err(|_| Error::Exhausted)?)
+            .ok_or(Error::Exhausted)?;
+        Ok(())
+    }
+
     /// Privately reserve the original head without releasing its slot or budget.
     ///
     /// # Errors

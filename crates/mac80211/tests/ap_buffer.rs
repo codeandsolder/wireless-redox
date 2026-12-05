@@ -285,3 +285,84 @@ fn whole_service_commit_keeps_queued_and_other_owner_credits() -> Result<(), Str
     assert_eq!(pool.normal(), 0);
     Ok(())
 }
+
+#[test]
+fn pressure_combines_global_and_local_victims_without_double_counting() -> Result<(), String> {
+    let mut pool = radio(68, 0)?;
+    let owner = station(&mut pool, 1)?;
+    let high = check(pool.qualify(owner, Class::Normal(Ac::Voice)))?;
+    let low = check(pool.qualify(owner, Class::Normal(Ac::Background)))?;
+    let first = check(pool.register(Kind::Group(group_id(NonZeroU64::MIN, 0)?)))?;
+    let second = check(pool.register(Kind::Group(group_id(NonZeroU64::MIN, 14)?)))?;
+    let first = check(pool.qualify(first, Class::Group))?;
+    let second = check(pool.qualify(second, Class::Group))?;
+    for packet in 1..=64 {
+        admit(&mut pool, high, packet)?;
+    }
+    for (q, packet) in [(low, 65), (second, 66), (first, 67), (low, 68)] {
+        admit(&mut pool, q, packet)?;
+    }
+    let mut output = [const { None }; 3];
+    assert_eq!(check(pool.admit(high, 69, 69, &mut output))?, 3);
+    assert_eq!(
+        output
+            .each_mut()
+            .map(Option::take)
+            .map(|p| p.map(|x| (x.queue, x.packet))),
+        [Some((second, 66)), Some((low, 65)), Some((high, 1))]
+    );
+    assert_eq!(pool.normal(), 66);
+    assert_eq!(check(pool.counts(high))?.queued, 64);
+    assert_eq!(check(pool.counts(first))?.queued, 1);
+    // Fill the now-free normal credits. At pressure, the low-AC victim
+    // remains distinct from the full high AC's extra local victim.
+    admit(&mut pool, low, 70)?;
+    admit(&mut pool, low, 71)?;
+    assert_eq!(check(pool.admit(low, 72, 72, &mut output))?, 2);
+    assert_eq!(
+        output
+            .each_mut()
+            .map(Option::take)
+            .map(|p| p.map(|x| x.packet)),
+        [Some(67), Some(68), None]
+    );
+    assert_eq!(pool.normal(), 67);
+    check(pool.preflight_reservations(owner, 67))?;
+    assert_eq!(pool.preflight_reservations(owner, 68), Err(Error::Buffer));
+    Ok(())
+}
+
+#[test]
+fn retiring_group_chain_head_or_middle_preserves_shared_ap_pressure() -> Result<(), String> {
+    let mut pool = radio(4, 0)?;
+    let head = check(pool.register(Kind::Group(group_id(NonZeroU64::MIN, 0)?)))?;
+    let middle = check(pool.register(Kind::Group(group_id(NonZeroU64::MIN, 1)?)))?;
+    let tail = check(pool.register(Kind::Group(group_id(NonZeroU64::MIN, 2)?)))?;
+    check(pool.close(middle))?;
+    check(pool.retire(middle))?;
+    let other_interface = NonZeroU64::new(2).ok_or("interface")?;
+    let other = check(pool.register(Kind::Group(group_id(other_interface, 0)?)))?;
+    check(pool.close(head))?;
+    check(pool.retire(head))?;
+    let new = check(pool.register(Kind::Group(group_id(NonZeroU64::MIN, 3)?)))?;
+    let tail = check(pool.qualify(tail, Class::Group))?;
+    let other = check(pool.qualify(other, Class::Group))?;
+    let new = check(pool.qualify(new, Class::Group))?;
+    for (queue, packet) in [(new, 1), (tail, 2), (other, 3), (other, 4)] {
+        admit(&mut pool, queue, packet)?;
+    }
+    let mut output = [const { None }; 2];
+    assert_eq!(check(pool.admit(tail, 5, 5, &mut output))?, 2);
+    // Each original AP interface loses exactly one oldest group packet.
+    let mut victims = output
+        .each_mut()
+        .map(Option::take)
+        .map(|p| p.map(|x| x.packet));
+    victims.sort_unstable();
+    assert_eq!(victims, [Some(1), Some(3)]);
+    assert_eq!(pool.normal(), 3);
+    assert_eq!(check(pool.pop(tail))?.ok_or("tail")?.packet, 2);
+    assert_eq!(check(pool.pop(tail))?.ok_or("tail")?.packet, 5);
+    assert_eq!(check(pool.pop(other))?.ok_or("other")?.packet, 4);
+    Ok(())
+}
