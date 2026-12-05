@@ -2,8 +2,10 @@
 //! Explicit fixed-word format, independent of Rust enum layout or padding.
 
 use super::{
-    Activity, Clock, Error, Event, Outcome, Owner, Queue, Record, Sample, Scope, Stamp, Unit, WORDS,
+    Activity, Clock, Error, Event, Outcome, Owner, Queue, Record, Sample, Scope, Stage, Stamp,
+    Unit, WORDS,
 };
+use crate::tx_scheduler::Ac;
 use core::num::NonZeroU64;
 
 const VERSION: u64 = 1 << 32;
@@ -119,6 +121,34 @@ const fn decode_activity(value: u64) -> Result<Activity, Error> {
     }
 }
 
+const fn stage(value: Stage) -> u64 {
+    match value {
+        Stage::Dma => 0,
+        Stage::Token => 1,
+        Stage::Terminal => 2,
+    }
+}
+
+const fn decode_stage(value: u64) -> Result<Stage, Error> {
+    match value {
+        0 => Ok(Stage::Dma),
+        1 => Ok(Stage::Token),
+        2 => Ok(Stage::Terminal),
+        _ => Err(Error::Encoding),
+    }
+}
+
+const fn owner_words(tag: u64, owner: Owner, [arg1, arg2, arg3]: [u64; 3]) -> [u64; 6] {
+    [
+        VERSION + tag,
+        owner.id.get(),
+        unit(owner.unit),
+        arg1,
+        arg2,
+        arg3,
+    ]
+}
+
 impl Event {
     const fn words(self) -> [u64; 6] {
         match self {
@@ -126,42 +156,31 @@ impl Event {
                 owner,
                 bytes,
                 descriptors,
-            } => [
-                VERSION + 1,
-                owner.id.get(),
-                unit(owner.unit),
-                bytes as u64,
-                opt32(descriptors),
-                0,
-            ],
-            Self::DmaComplete { owner, count } => [
-                VERSION + 2,
-                owner.id.get(),
-                unit(owner.unit),
-                count as u64,
-                0,
-                0,
-            ],
-            Self::TokenFree { owner, count } => [
-                VERSION + 3,
-                owner.id.get(),
-                unit(owner.unit),
-                count as u64,
-                0,
-                0,
-            ],
+            } => owner_words(1, owner, [bytes as u64, opt32(descriptors), 0]),
+            Self::DmaComplete { owner, count } => owner_words(2, owner, [count as u64, 0, 0]),
+            Self::TokenFree { owner, count } => owner_words(3, owner, [count as u64, 0, 0]),
             Self::Terminal {
                 owner,
                 outcome: result,
                 acked_bytes,
                 airtime_us,
+            } => owner_words(
+                4,
+                owner,
+                [outcome(result), opt32(acked_bytes), opt32(airtime_us)],
+            ),
+            Self::CompletionBatch {
+                stage: kind,
+                id,
+                count,
+                detail,
             } => [
-                VERSION + 4,
-                owner.id.get(),
-                unit(owner.unit),
-                outcome(result),
-                opt32(acked_bytes),
-                opt32(airtime_us),
+                VERSION + 12,
+                stage(kind),
+                id,
+                count as u64,
+                detail as u64,
+                0,
             ],
             Self::RxDelivered { bytes } => [VERSION + 5, bytes as u64, 0, 0, 0, 0],
             Self::Irq { vector, cause } => [VERSION + 6, vector as u64, cause, 0, 0, 0],
@@ -258,8 +277,10 @@ impl Event {
                 used: read32(arg3)?,
                 capacity: read_opt32(arg4)?,
             }),
-            9 if arg1 <= 3 => Ok(Self::Airtime {
-                ac: u8::try_from(arg1).map_err(|_| Error::Encoding)?,
+            9 => Ok(Self::Airtime {
+                ac: *Ac::ALL
+                    .get(usize::try_from(arg1).map_err(|_| Error::Encoding)?)
+                    .ok_or(Error::Encoding)?,
                 pending_us: arg2,
                 tx_us: arg3,
                 rx_us: arg4,
@@ -268,6 +289,12 @@ impl Event {
                 activity: decode_activity(arg1)?,
                 id: arg2,
                 state: read32(arg3)?,
+                detail: read32(arg4)?,
+            }),
+            12 => Ok(Self::CompletionBatch {
+                stage: decode_stage(arg1)?,
+                id: arg2,
+                count: read32(arg3)?,
                 detail: read32(arg4)?,
             }),
             11 => Ok(Self::Correlation {

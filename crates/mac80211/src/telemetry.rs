@@ -10,7 +10,8 @@
 
 mod wire;
 
-use core::num::NonZeroU64;
+use crate::tx_scheduler::Ac;
+use core::{num::NonZeroU64, ops::DerefMut};
 
 /// Number of 64-bit words in the explicit little-endian export format.
 pub const WORDS: usize = 16;
@@ -106,6 +107,18 @@ pub enum Outcome {
     Fenced,
 }
 
+/// Distinct completion evidence, including anonymous reports with no
+/// qualified original packet identity.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Stage {
+    /// Descriptor consumption.
+    Dma,
+    /// Firmware token release.
+    Token,
+    /// Terminal owner retirement (not a token or descriptor release).
+    Terminal,
+}
+
 /// Independent occupancy domain; counts in different domains are not additive.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Queue {
@@ -176,6 +189,19 @@ pub enum Event {
         /// Actual reported airtime including retries, if known.
         airtime_us: Option<u32>,
     },
+    /// A reported completion batch without exact original owner identities.
+    /// Useful for cadence and counts, never for per-packet correlation or
+    /// goodput. Keep separate from owner-qualified stage measurements.
+    CompletionBatch {
+        /// Observed completion stage.
+        stage: Stage,
+        /// Original producer identifier, possibly a raw hardware index.
+        id: u64,
+        /// Reported number of units.
+        count: u32,
+        /// Original status/detail word.
+        detail: u32,
+    },
     /// Unique delivered RX payload (after reorder/duplicate suppression).
     RxDelivered {
         /// Delivered payload bytes.
@@ -210,8 +236,8 @@ pub enum Event {
     },
     /// AQL and measured airtime snapshot for the original scope/AC.
     Airtime {
-        /// Access category 0..=3.
-        ac: u8,
+        /// Original scheduler access category.
+        ac: Ac,
         /// Estimated pending airtime in microseconds.
         pending_us: u64,
         /// Cumulative measured TX airtime.
@@ -301,13 +327,13 @@ pub struct Recorder<S> {
     drained: u64,
 }
 
-impl<S: AsRef<[Option<Record>]> + AsMut<[Option<Record>]>> Recorder<S> {
+impl<S: DerefMut<Target = [Option<Record>]>> Recorder<S> {
     /// Own empty storage. Returns the original arena on rejection.
     ///
     /// # Errors
     /// Empty arena or existing records.
     pub fn new(stream: NonZeroU64, slots: S) -> Result<Self, (Error, S)> {
-        if slots.as_ref().is_empty() || slots.as_ref().iter().any(Option::is_some) {
+        if slots.is_empty() || slots.iter().any(Option::is_some) {
             return Err((Error::Storage, slots));
         }
         Ok(Self {
@@ -332,7 +358,7 @@ impl<S: AsRef<[Option<Record>]> + AsMut<[Option<Record>]>> Recorder<S> {
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(Error::Exhausted)?;
-        let slots = self.slots.as_mut();
+        let slots = &mut *self.slots;
         let capacity = slots.len();
         let index = if self.len == capacity {
             let index = self.head;
@@ -364,7 +390,7 @@ impl<S: AsRef<[Option<Record>]> + AsMut<[Option<Record>]>> Recorder<S> {
         if self.len == 0 {
             return None;
         }
-        let slots = self.slots.as_mut();
+        let slots = &mut *self.slots;
         let index = self.head;
         self.head = if index + 1 == slots.len() {
             0
