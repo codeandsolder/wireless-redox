@@ -54,23 +54,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 use wireless_mac80211::ap::{
     AccessCategories,
+    buffer::{Limits, OwnerSlot, PacketSlot, Pool},
     lifecycle::{AccessPoint, ApLink, Role},
     power_save::{
-        Ac, MaxService, PowerSaveOwner, Queue, QueueKind, Response, Station, StationPolicy, Trigger,
+        Ac, MaxService, PowerSaveOwner, QueueKind, Response, Station, StationPolicy, Trigger,
     },
 };
-type TraceQueues<'a> = [Queue<u8, &'a mut [Option<u8>; 3]>; 4];
-
-fn queues(storage: &mut [[Option<u8>; 3]; 4]) -> Result<TraceQueues<'_>, String> {
-    let [voice, video, best_effort, background] = storage;
-    let queue = |slot| Queue::new(slot).map_err(|e| format!("{e:?}"));
-    Ok([
-        queue(voice)?,
-        queue(video)?,
-        queue(best_effort)?,
-        queue(background)?,
-    ])
-}
 const fn random(r: &mut u32) -> u32 {
     *r ^= *r << 13;
     *r ^= *r >> 17;
@@ -103,21 +92,29 @@ fn ps_reference(output: &mut impl Write) -> Result<(), Box<dyn std::error::Error
             MaxService::Four,
             MaxService::Six,
         ][usize::from((i >> 5) & 3)];
-        let mut normal = [[None; 3]; 4];
-        let mut filtered = [[None; 3]; 4];
+        let mut arena = Pool::new(
+            std::num::NonZeroU64::new(u64::from(i) + 1).ok_or("epoch")?,
+            Limits {
+                normal: 12,
+                filtered: 12,
+            },
+            [OwnerSlot::default()],
+            core::array::from_fn::<_, 24, _>(|_| PacketSlot::default()),
+        )
+        .map_err(|e| format!("{e:?}"))?;
         let policy = StationPolicy {
             sleep: PowerSaveOwner::Host,
             service: PowerSaveOwner::Host,
             tim: PowerSaveOwner::Host,
         };
         let mut sta = Station::new(
+            &mut arena,
             peer,
             policy,
             AccessCategories::new(delivery).map_err(|e| format!("{e:?}"))?,
             mode,
-            queues(&mut normal)?,
-            queues(&mut filtered)?,
-        );
+        )
+        .map_err(|e| format!("{e:?}"))?;
         sta.set_asleep(peer, PowerSaveOwner::Host, true)
             .map_err(|e| format!("{e:?}"))?;
         let driver = if i % 3 == 0 {
@@ -140,8 +137,8 @@ fn ps_reference(output: &mut impl Write) -> Result<(), Box<dyn std::error::Error
                 let count = random(&mut rng) % 4;
                 for j in 0..count {
                     let id = 1 + u8::try_from(index * 8 + kind_index * 4)? + u8::try_from(j)?;
-                    sta.buffer(ac, kind, id)
-                        .map_err(|e| format!("packet {e}"))?;
+                    sta.buffer(&mut arena, ac, kind, id, 0, &mut [])
+                        .map_err(|e| format!("packet {e:?}"))?;
                 }
             }
         }
@@ -152,7 +149,7 @@ fn ps_reference(output: &mut impl Write) -> Result<(), Box<dyn std::error::Error
         };
         let mut batch = [const { None }; 24];
         let service = sta
-            .trigger(trigger, &mut batch)
+            .trigger(&mut arena, trigger, &mut batch)
             .map_err(|e| format!("{e:?}"))?;
         match service.response {
             Response::External {
