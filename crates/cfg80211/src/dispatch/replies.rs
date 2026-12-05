@@ -714,10 +714,10 @@ impl ScanResult<'_> {
                         b.push(u::NL80211_BSS_BEACON_IES, beacon.ies)?;
                     }
                 }
-                if obs.interval_tu != 0 {
-                    b.u16(u::NL80211_BSS_BEACON_INTERVAL, obs.interval_tu)?;
+                if self.bss.interval_tu != 0 {
+                    b.u16(u::NL80211_BSS_BEACON_INTERVAL, self.bss.interval_tu)?;
                 }
-                b.u16(u::NL80211_BSS_CAPABILITY, obs.capability)?;
+                b.u16(u::NL80211_BSS_CAPABILITY, self.bss.capability)?;
                 b.u32(u::NL80211_BSS_FREQUENCY, meta.frequency_khz / 1000)?;
                 b.u32(u::NL80211_BSS_FREQUENCY_OFFSET, meta.frequency_khz % 1000)?;
                 b.u32(
