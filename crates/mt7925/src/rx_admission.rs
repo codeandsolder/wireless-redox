@@ -37,6 +37,8 @@ pub struct Link {
     pub peer: NonZeroU64,
     /// Negotiated link identifier within the station.
     pub id: u8,
+    /// Admission revision, renewed whenever a closed link is reopened.
+    pub revision: NonZeroU64,
     /// Current link addresses.
     pub addresses: Context,
 }
@@ -212,6 +214,12 @@ impl Binding {
     #[must_use = "retain the original station identity through deferral"]
     pub const fn link(self) -> Link {
         self.link
+    }
+
+    /// Replay/fragment traffic domain.
+    #[must_use = "keep independent fragment sequences separate"]
+    pub const fn traffic(self) -> Traffic {
+        self.traffic
     }
 
     /// Original MPDU sequence.

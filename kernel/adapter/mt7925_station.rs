@@ -269,12 +269,36 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         result.map_err(Failure::Kernel)?.map_err(Failure::Firmware)
     }
 
+    /// Execute the exact active peer inventory without changing unrelated
+    /// station admission. The association has already closed this BA lane.
+    #[inline(never)]
+    pub(crate) fn program_ba<EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        context: &Context,
+        engine: &Engine<EV, S, D, F>,
+        peer: NonZeroU64,
+        agreement: control::BlockAck,
+        links: &[control::BaLink],
+    ) -> core::result::Result<(), Failure> {
+        let _operation = self.operation.lock();
+        if !context.ready_for(self.status.epoch()) || !engine.matches_mailbox(&context.mailbox) {
+            return Err(Failure::Hardware(boot::Error::WrongEpoch));
+        }
+        let batch = control::BaBatch::new(&self.registry.lock(), peer, agreement, links)
+            .map_err(Failure::Control)?;
+        engine
+            .command(|transport| batch.execute(transport))
+            .map_err(Failure::Kernel)?
+            .map_err(Failure::Firmware)
+    }
+
     /// Program the complete key scope after closing every affected
     /// station and draining its packet owners. The association owner
     /// supplies exclusive key-table ownership without holding an RX
     /// callback lock across MCU waits; it must also fence old RX frames.
     /// On partial or uncertain programming all affected WCIDs stay closed
     /// until device recovery, including unprotected data admission.
+    #[inline(never)]
     pub(crate) fn program_key<K: AsRef<[u8]>, EV: Events, S: ReceiveSink, D, F>(
         &self,
         context: &Context,
@@ -284,17 +308,24 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         bindings: &[key::Binding],
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
-        let batch = key::Batch::new(&self.registry.lock(), keys, operation, bindings)
-            .map_err(Failure::Key)?;
+        let mut inventory = KBox::new_uninit(GFP_KERNEL)
+            .map_err(|_| Failure::Kernel(ENOMEM))?
+            .write(const { key::Inventory::new() });
+        let batch = key::Batch::new(
+            &self.registry.lock(),
+            keys,
+            operation,
+            bindings,
+            &mut inventory,
+        )
+        .map_err(Failure::Key)?;
         if !context.ready_for(self.status.epoch()) {
             return Err(Failure::Hardware(boot::Error::WrongEpoch));
         }
-        let mut affected = [None; status::STATION_COUNT];
-        for (slot, station) in affected.iter_mut().zip(batch.affected()) {
+        for station in batch.affected() {
             if self.registry.lock().record(station)?.phase != Phase::Prepared {
                 self.status.quiesced(station)?;
             }
-            *slot = Some(station);
         }
         let mut scratch = [0; key::PAYLOAD_LEN];
         let result = engine.command(|transport| batch.execute(keys, transport, &mut scratch));
@@ -304,7 +335,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         match result {
             Ok(receipt) => {
                 if let Err(error) = receipt.commit(&mut registry) {
-                    for station in affected.into_iter().flatten() {
+                    for station in batch.affected() {
                         Self::fault_key_station(&mut registry, station)?;
                     }
                     return Err(Failure::Key(error));
@@ -319,7 +350,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
                         ..
                     }
                 ) {
-                    for station in affected.into_iter().flatten() {
+                    for station in batch.affected() {
                         Self::fault_key_station(&mut registry, station)?;
                     }
                 }

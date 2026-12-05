@@ -19,10 +19,12 @@ use wireless_mt7925::{
 
 use super::{
     mt7925::{CommandRing, Fence, LinuxTime, ReceiveQueue, ReceiveSink},
+    mt7925_association::{self, Association},
     mt7925_cqm::{EventsFor, Observer},
     mt7925_irq::Workers,
-    mt7925_mac::{MacRx, MacSink, Mapped},
+    mt7925_mac::{MacSink, Mapped},
     mt7925_pci::{CloseReport, Registered},
+    mt7925_rx::Receiver,
     mt7925_service::{CommandResources, Commands, Engine, Receive, Recovery},
     mt7925_setup::{self, Context, ReceiveLimits, RetireFailure},
     mt7925_station::{self, Stations},
@@ -32,14 +34,17 @@ use super::{
 
 type Status<T, C> = Arc<StatusService<T, C>>;
 type Tx<T, C> = Arc<TxService<Mapped<T>, Status<T, C>>>;
-type Sink<T, C, M, S> = TxFreeSink<Mapped<T>, Status<T, C>, MacSink<RxStatus<T, C, M>, S>>;
-type Native<T, C, E, M, S, F> = Engine<EventsFor<E, T, C>, Sink<T, C, M, S>, Tx<T, C>, F>;
+type Rx<T, C, D> = Receiver<Arc<Association<T, C, D>>>;
+type Sink<T, C, D, S> =
+    TxFreeSink<Mapped<T>, Status<T, C>, MacSink<RxStatus<T, C, Rx<T, C, D>>, S>>;
+type Native<T, C, E, D, S, F> = Engine<EventsFor<E, T, C>, Sink<T, C, D, S>, Tx<T, C>, F>;
 
 #[derive(Debug)]
 pub(crate) enum Failure {
     Kernel(Error),
     Setup(mt7925_setup::Failure),
     Station(mt7925_station::Failure),
+    Association(mt7925_association::Failure),
     InitialRefill { kind: RingKind, error: Error },
     Close(CloseReport),
     Retire(RingKind),
@@ -69,8 +74,16 @@ impl From<mt7925_station::Failure> for Failure {
     }
 }
 
+impl From<mt7925_association::Failure> for Failure {
+    fn from(error: mt7925_association::Failure) -> Self {
+        Self::Association(error)
+    }
+}
+
 pub(crate) struct Limits {
     pub(crate) rx: ReceiveLimits,
+    pub(crate) assembly: wireless_mt7925::rx_admission::Limits,
+    pub(crate) association: mt7925_association::Limits,
     pub(crate) mailbox_records: NonZeroUsize,
     pub(crate) poll_budget: NonZeroUsize,
 }
@@ -141,22 +154,23 @@ impl<R> RetireSlot<R> {
     }
 }
 
-struct Parts<T, C, E, M, S, F>
+struct Parts<T, C, E, D, S, F>
 where
     T: Send + 'static,
     C: Delivery<T>,
     E: Observer + Send + 'static,
-    M: MacRx + Send + 'static,
+    D: mt7925_association::Delivery,
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
     // Drop registration before any context/worker resources, including
     // on an exceptional path where the explicit retirement was abandoned.
-    registered: Option<Registered<Native<T, C, E, M, S, F>>>,
-    workers: Option<Workers<Native<T, C, E, M, S, F>>>,
-    engine: Arc<Native<T, C, E, M, S, F>>,
+    registered: Option<Registered<Native<T, C, E, D, S, F>>>,
+    workers: Option<Workers<Native<T, C, E, D, S, F>>>,
+    engine: Arc<Native<T, C, E, D, S, F>>,
     status: Status<T, C>,
     stations: Arc<Stations<T, C>>,
+    association: Arc<Association<T, C, D>>,
     tx: Tx<T, C>,
     context: Context,
     global: Station,
@@ -164,12 +178,12 @@ where
     retirement: KBox<Retirement<T>>,
 }
 
-impl<T, C, E, M, S, F> Parts<T, C, E, M, S, F>
+impl<T, C, E, D, S, F> Parts<T, C, E, D, S, F>
 where
     T: Send + 'static,
     C: Delivery<T>,
     E: Observer + Send + 'static,
-    M: MacRx + Send + 'static,
+    D: mt7925_association::Delivery,
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
@@ -194,6 +208,7 @@ where
         }
         self.workers = None;
         self.engine.join_closed()?;
+        self.association.close_and_join()?;
         self.status.join()?;
         Ok(())
     }
@@ -253,52 +268,158 @@ where
 /// Borrow the one initialized graph under the upper device-operation gate.
 /// No callback may retain an engine, TX service or registration beyond
 /// that gate. Regulatory/association admission remains a MAC responsibility.
-pub(crate) struct Live<'a, T, C, E, M, S, F>
+pub(crate) struct Live<'a, T, C, E, D, S, F>
 where
     T: Send + 'static,
     C: Delivery<T>,
     E: Observer + Send + 'static,
-    M: MacRx + Send + 'static,
+    D: mt7925_association::Delivery,
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
     pub(crate) context: &'a mut Context,
     pub(crate) stations: &'a Arc<Stations<T, C>>,
+    pub(crate) association: &'a Arc<Association<T, C, D>>,
     pub(crate) tx: &'a Tx<T, C>,
-    pub(crate) engine: &'a Arc<Native<T, C, E, M, S, F>>,
-    pub(crate) registered: &'a Registered<Native<T, C, E, M, S, F>>,
+    pub(crate) engine: &'a Arc<Native<T, C, E, D, S, F>>,
+    pub(crate) registered: &'a Registered<Native<T, C, E, D, S, F>>,
     pub(crate) global: Station,
     pub(crate) inventory: Inventory,
+}
+
+impl<T, C, E, D, S, F> Live<'_, T, C, E, D, S, F>
+where
+    T: Send + 'static,
+    C: Delivery<T>,
+    E: Observer + Send + 'static,
+    D: mt7925_association::Delivery,
+    S: ReceiveSink + Send + 'static,
+    F: Recovery,
+{
+    /// Close native RX before closing the original TX/status registry.
+    pub(crate) fn close_link(&self, station: Station) -> core::result::Result<(), Failure> {
+        self.association.close_link(station)?;
+        self.stations.close(station)?;
+        Ok(())
+    }
+
+    /// # Safety
+    /// The platform has fenced old WCID/key RX events and holds the
+    /// exclusive upper MAC operation gate through both activations.
+    pub(crate) unsafe fn activate_link_after_fence(
+        &self,
+        station: Station,
+    ) -> core::result::Result<wireless_mt7925::rx_admission::Link, Failure> {
+        // SAFETY: the upper owner supplies the exact old-event fence.
+        let link = unsafe { self.association.open_link_after_fence(station)? };
+        if let Err(error) = self.stations.activate(station) {
+            self.association.close_link(station)?;
+            return Err(error.into());
+        }
+        Ok(link)
+    }
+
+    /// Program every active link and publish the exact pending host window
+    /// only after the complete firmware batch acknowledged. The upper MAC
+    /// serializes negotiations, and fences a previous ambiguous operation
+    /// before retrying its pending ticket.
+    #[inline(never)]
+    pub(crate) fn setup_rx_ba(
+        &self,
+        ticket: wireless_mt7925::rx_dispatch::peer::LaneTicket,
+        agreement: wireless_mac80211::rx_ba::Agreement,
+        links: &[wireless_mt7925::control::BaLink],
+    ) -> core::result::Result<(), Failure> {
+        self.association.qualify_ba(ticket, agreement, links)?;
+        let lane = Association::<T, C, D>::prepare_ba(ticket.peer(), agreement)?;
+        self.program_rx_ba(ticket, agreement, links, true)?;
+        Association::install_ba(self.association, ticket, lane).map_err(|_| EPIPE)?;
+        Ok(())
+    }
+
+    /// Retire the firmware agreement for the exact closed lane, including
+    /// a ticket emitted by the inactivity timer. A failure leaves it closed.
+    pub(crate) fn stop_rx_ba(
+        &self,
+        ticket: wireless_mt7925::rx_dispatch::peer::LaneTicket,
+        agreement: wireless_mac80211::rx_ba::Agreement,
+        links: &[wireless_mt7925::control::BaLink],
+    ) -> core::result::Result<(), Failure> {
+        self.association.qualify_ba(ticket, agreement, links)?;
+        self.program_rx_ba(ticket, agreement, links, false)?;
+        self.association.disable_ba(ticket)?;
+        Ok(())
+    }
+
+    fn program_rx_ba(
+        &self,
+        ticket: wireless_mt7925::rx_dispatch::peer::LaneTicket,
+        agreement: wireless_mac80211::rx_ba::Agreement,
+        links: &[wireless_mt7925::control::BaLink],
+        enabled: bool,
+    ) -> core::result::Result<(), Failure> {
+        self.stations.program_ba(
+            self.context,
+            self.engine,
+            ticket.peer(),
+            wireless_mt7925::control::BlockAck {
+                tid: agreement.tid(),
+                direction: wireless_mt7925::control::BaDirection::Recipient,
+                start: agreement.start(),
+                window: agreement.window(),
+                amsdu: agreement.amsdu(),
+                enabled,
+            },
+            links,
+        )?;
+        Ok(())
+    }
+
+    /// Program the exclusive original key lease while neither association
+    /// lock is held. The caller must restore it even after firmware error.
+    pub(crate) fn program_association_key(
+        &self,
+        lease: &mut mt7925_association::Lease,
+        operation: wireless_mac80211::rx_security::Operation,
+        bindings: &[wireless_mt7925::key::Binding],
+    ) -> core::result::Result<(), Failure> {
+        if lease.epoch() != self.context.mailbox.epoch() {
+            return Err(Failure::Kernel(EINVAL));
+        }
+        self.stations
+            .program_key(self.context, self.engine, lease.keys(), operation, bindings)?;
+        Ok(())
+    }
 }
 
 /// One original PCI binding graph. Failed startup and retirement leave
 /// this owner available for explicit retry under PCI serialization.
 #[must_use = "retain the original device until explicit fenced retirement"]
-pub(crate) struct Binding<T, C, E, M, S, F>
+pub(crate) struct Binding<T, C, E, D, S, F>
 where
     T: Send + 'static,
     C: Delivery<T>,
     E: Observer + Send + 'static,
-    M: MacRx + Send + 'static,
+    D: mt7925_association::Delivery,
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
     lifecycle: lifecycle::Owner,
-    parts: Option<KBox<Parts<T, C, E, M, S, F>>>,
+    parts: Option<KBox<Parts<T, C, E, D, S, F>>>,
 }
 
-impl<T, C, E, M, S, F> Binding<T, C, E, M, S, F>
+impl<T, C, E, D, S, F> Binding<T, C, E, D, S, F>
 where
     T: Send + 'static,
     C: Delivery<T>,
     E: Observer + Send + 'static,
-    M: MacRx + Send + 'static,
+    D: mt7925_association::Delivery,
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
     /// Allocate and bind the actual command, RX, TX, status, station and
     /// worker owners before any new DMA address is visible to the device.
-    /// The two MAC receive consumers may share the same association owner.
+    /// Both MAC receive streams use the exact same native association.
     ///
     /// # Safety
     /// The caller exclusively owns this PCI binding and DMA configuration;
@@ -310,14 +431,20 @@ where
         limits: Limits,
         delivery: C,
         recovery: F,
-        callbacks: impl FnOnce(&Arc<Stations<T, C>>) -> Result<(E, [(M, S); 2])>,
+        callbacks: impl FnOnce(&Arc<Stations<T, C>>) -> Result<(E, D, [S; 2])>,
     ) -> core::result::Result<Self, Failure> {
         let (context, mut rings) =
             Context::prepare(pdev, epoch, limits.rx, limits.mailbox_records)?;
         let status = StatusService::allocate(epoch, delivery)?;
         let stations = Stations::allocate(epoch, status.clone())?;
         let global = stations.reserve_global()?;
-        let (events, [(mcu_mac, mcu_other), (data_mac, data_other)]) = callbacks(&stations)?;
+        let (events, delivery, [mcu_other, data_other]) = callbacks(&stations)?;
+        let association = Association::allocate(
+            context.mailbox.clone(),
+            stations.clone(),
+            delivery,
+            limits.association,
+        )?;
         let resources = CommandResources::prepare(
             context.resources.device().clone(),
             context.mailbox.clone(),
@@ -325,20 +452,6 @@ where
             limits.rx.bytes,
         )?;
         let tx = Self::allocate_tx(epoch, &context, &status, &mut rings)?;
-        let sink = |mac, other| {
-            TxFreeSink::new(
-                tx.clone(),
-                MacSink {
-                    mac: RxStatus {
-                        status: status.clone(),
-                        mac,
-                    },
-                    other,
-                },
-            )
-        };
-        let mcu_sink = sink(mcu_mac, mcu_other)?;
-        let data_sink = sink(data_mac, data_other)?;
         let engine = Engine::allocate(
             context.resources.device().clone(),
             context.mailbox.clone(),
@@ -348,8 +461,24 @@ where
             recovery,
         )?;
         Self::install_commands(&engine, resources, &mut rings)?;
-        Self::install_receive(&engine, rings.rx_mcu.take().ok_or(EIO)?, mcu_sink)?;
-        Self::install_receive(&engine, rings.rx_data.take().ok_or(EIO)?, data_sink)?;
+        Self::install_receive(
+            &engine,
+            rings.rx_mcu.take().ok_or(EIO)?,
+            &tx,
+            &status,
+            &association,
+            limits.assembly,
+            mcu_other,
+        )?;
+        Self::install_receive(
+            &engine,
+            rings.rx_data.take().ok_or(EIO)?,
+            &tx,
+            &status,
+            &association,
+            limits.assembly,
+            data_other,
+        )?;
         let workers = Workers::new(context.control.clone(), engine.clone())?;
         Ok(Self {
             lifecycle: lifecycle::Owner::new(),
@@ -362,6 +491,7 @@ where
                         engine,
                         status,
                         stations,
+                        association,
                         tx,
                         context,
                         global,
@@ -392,7 +522,7 @@ where
 
     #[inline(never)]
     fn install_commands(
-        engine: &Native<T, C, E, M, S, F>,
+        engine: &Native<T, C, E, D, S, F>,
         resources: CommandResources<EventsFor<E, T, C>>,
         rings: &mut mt7925_setup::RingSet<token::Ticket>,
     ) -> core::result::Result<(), Failure> {
@@ -408,10 +538,24 @@ where
 
     #[inline(never)]
     fn install_receive(
-        engine: &Native<T, C, E, M, S, F>,
+        engine: &Native<T, C, E, D, S, F>,
         queue: ReceiveQueue,
-        sink: Sink<T, C, M, S>,
+        tx: &Tx<T, C>,
+        status: &Status<T, C>,
+        association: &Arc<Association<T, C, D>>,
+        limits: wireless_mt7925::rx_admission::Limits,
+        other: S,
     ) -> core::result::Result<(), Failure> {
+        let sink = TxFreeSink::new(
+            tx.clone(),
+            MacSink {
+                mac: RxStatus {
+                    status: status.clone(),
+                    mac: Receiver::new(association.clone(), limits)?,
+                },
+                other,
+            },
+        )?;
         engine.install_receive(Receive { queue, sink })?;
         Ok(())
     }
@@ -446,7 +590,7 @@ where
 
     /// Borrow the initialized owners, not a second registry or transport.
     /// The caller must serialize upper MAC producers with this borrow.
-    pub(crate) fn live(&mut self) -> Option<Live<'_, T, C, E, M, S, F>> {
+    pub(crate) fn live(&mut self) -> Option<Live<'_, T, C, E, D, S, F>> {
         if self.state() != State::Live {
             return None;
         }
@@ -458,6 +602,7 @@ where
         Some(Live {
             context: &mut parts.context,
             stations: &parts.stations,
+            association: &parts.association,
             tx: &parts.tx,
             engine: &parts.engine,
             registered: parts.registered.as_ref()?,
@@ -501,12 +646,12 @@ where
     }
 }
 
-impl<T, C, E, M, S, F> Drop for Binding<T, C, E, M, S, F>
+impl<T, C, E, D, S, F> Drop for Binding<T, C, E, D, S, F>
 where
     T: Send + 'static,
     C: Delivery<T>,
     E: Observer + Send + 'static,
-    M: MacRx + Send + 'static,
+    D: mt7925_association::Delivery,
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
@@ -531,39 +676,39 @@ where
     }
 }
 
-struct Operations<'a, T, C, E, M, S, F>
+struct Operations<'a, T, C, E, D, S, F>
 where
     T: Send + 'static,
     C: Delivery<T>,
     E: Observer + Send + 'static,
-    M: MacRx + Send + 'static,
+    D: mt7925_association::Delivery,
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
-    parts: &'a mut Option<KBox<Parts<T, C, E, M, S, F>>>,
+    parts: &'a mut Option<KBox<Parts<T, C, E, D, S, F>>>,
     pdev: &'a pci::Device<Core>,
 }
 
-impl<T, C, E, M, S, F> Operations<'_, T, C, E, M, S, F>
+impl<T, C, E, D, S, F> Operations<'_, T, C, E, D, S, F>
 where
     T: Send + 'static,
     C: Delivery<T>,
     E: Observer + Send + 'static,
-    M: MacRx + Send + 'static,
+    D: mt7925_association::Delivery,
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
-    fn parts(&mut self) -> core::result::Result<&mut Parts<T, C, E, M, S, F>, Failure> {
+    fn parts(&mut self) -> core::result::Result<&mut Parts<T, C, E, D, S, F>, Failure> {
         self.parts.as_deref_mut().ok_or(Failure::Kernel(ENODEV))
     }
 }
 
-impl<T, C, E, M, S, F> lifecycle::Platform for Operations<'_, T, C, E, M, S, F>
+impl<T, C, E, D, S, F> lifecycle::Platform for Operations<'_, T, C, E, D, S, F>
 where
     T: Send + 'static,
     C: Delivery<T>,
     E: Observer + Send + 'static,
-    M: MacRx + Send + 'static,
+    D: mt7925_association::Delivery,
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {

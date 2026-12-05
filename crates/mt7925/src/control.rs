@@ -6,13 +6,13 @@
 
 use crate::{
     mcu::{Command, Operation as McuOperation, Response, UNIFIED_HEADER_LEN},
-    session::Reply,
+    session::{Epoch, Reply},
     station::{self, Kind, Operation, Outcome, Phase, Registry, Target, Ticket},
     status::Station,
     tlv,
     transport::{self, Link, Publication, SessionTransport},
 };
-use core::num::NonZeroU16;
+use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ieee80211::{
     channel::{Band, Channel},
     qos::Tid,
@@ -1021,6 +1021,116 @@ pub struct BlockAck {
     pub enabled: bool,
 }
 
+impl BlockAck {
+    fn body(self) -> Result<[u8; 12], Error> {
+        let tid = self.tid.get();
+        if tid >= 8 {
+            return Err(Error::Geometry);
+        }
+        let mut body = [0; 12];
+        body[0] = tid;
+        body[1] = self.direction as u8;
+        body[2] = u8::from(self.amsdu);
+        body[3] = u8::from(self.enabled) << tid;
+        body[4..6].copy_from_slice(&self.start.get().to_le_bytes());
+        body[6..8].copy_from_slice(&self.window.get().to_le_bytes());
+        Ok(body)
+    }
+}
+
+/// Exact firmware binding for one currently active BA link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BaLink {
+    /// Original active peer WCID.
+    pub station: Station,
+    /// Firmware own-MAC selector of the parent BSS.
+    pub own_mac: u8,
+}
+
+const BA_PAYLOAD: usize = 24;
+
+/// Firmware BA programming for every active link of one peer. Unlike
+/// station reconfiguration, this updates one traffic agreement without
+/// tearing down unrelated RX/TX lanes.
+#[derive(Debug)]
+pub struct BaBatch {
+    epoch: Epoch,
+    payloads: [Option<[u8; BA_PAYLOAD]>; crate::rx_dispatch::peer::LINKS],
+}
+
+impl BaBatch {
+    /// Preflight the complete peer link inventory, in IEEE link-ID order.
+    /// The caller retains topology serialization until execution finishes.
+    /// # Errors
+    /// Missing, duplicate, stale or nonactive link, invalid selector or TID.
+    pub fn new(
+        registry: &Registry,
+        peer: NonZeroU64,
+        agreement: BlockAck,
+        links: &[BaLink],
+    ) -> Result<Self, Error> {
+        let body = agreement.body()?;
+        let mut payloads = [None; crate::rx_dispatch::peer::LINKS];
+        let mut count = 0;
+        for record in registry
+            .records()
+            .filter(|record| matches!(record.kind, Kind::Peer { peer: id, .. } if id == peer))
+        {
+            if record.phase == Phase::Retired {
+                continue;
+            }
+            if registry.active(record.station.epoch, record.station.wlan) != Some(record) {
+                return Err(Error::Target);
+            }
+            let Kind::Peer { link, .. } = record.kind else {
+                return Err(Error::Target);
+            };
+            let mut candidates = links.iter().filter(|link| link.station == record.station);
+            let binding = candidates.next().ok_or(Error::Target)?;
+            if candidates.next().is_some() || binding.own_mac >= 64 {
+                return Err(Error::Geometry);
+            }
+            let (_, bss) = registry.interface(record.station)?;
+            let [lo, hi] = record.station.wlan.to_le_bytes();
+            let mut bytes = [0; BA_PAYLOAD];
+            bytes[..8].copy_from_slice(&[bss, lo, 1, 0, 1, binding.own_mac, hi, 0]);
+            bytes[8..12].copy_from_slice(&[6, 0, 16, 0]);
+            bytes[12..].copy_from_slice(&body);
+            let slot = payloads.get_mut(usize::from(link)).ok_or(Error::Geometry)?;
+            if slot.replace(bytes).is_some() {
+                return Err(Error::Geometry);
+            }
+            count += 1;
+        }
+        if count == 0 || count != links.len() {
+            return Err(Error::Target);
+        }
+        Ok(Self {
+            epoch: registry.epoch(),
+            payloads,
+        })
+    }
+
+    /// Execute the exact complete link inventory under one MCU owner.
+    /// Keep the host BA lane closed on any failure, including partial
+    /// acknowledgement. No station lifecycle state is changed here.
+    /// # Errors
+    /// Wrong epoch, transport failure, or rejected firmware status.
+    pub fn execute<L: Link>(
+        &self,
+        transport: &mut SessionTransport<'_, L>,
+    ) -> Result<(), Failure<L::Error>> {
+        execute_requests(
+            self.epoch,
+            self.payloads
+                .iter()
+                .flatten()
+                .map(|bytes| (STATION, bytes.as_slice())),
+            transport,
+        )
+    }
+}
+
 /// Resolved PHY and A-MPDU inventory for one peer link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerPhy {
@@ -1344,18 +1454,7 @@ impl<'a> Sta<'a> {
     /// # Errors
     /// TID outside the eight-bit enable mask or duplicate record.
     pub fn block_ack(&mut self, agreement: BlockAck) -> Result<(), Error> {
-        let tid = agreement.tid.get();
-        if tid >= 8 {
-            return Err(Error::Geometry);
-        }
-        let mut body = [0; 12];
-        body[0] = tid;
-        body[1] = agreement.direction as u8;
-        body[2] = u8::from(agreement.amsdu);
-        body[3] = u8::from(agreement.enabled) << tid;
-        body[4..6].copy_from_slice(&agreement.start.get().to_le_bytes());
-        body[6..8].copy_from_slice(&agreement.window.get().to_le_bytes());
-        self.writer.append(6, &body)
+        self.writer.append(6, &agreement.body()?)
     }
 
     /// Encode the complete MLD membership using exact peer and interface
@@ -1751,44 +1850,54 @@ impl<'a> Plan<'a> {
         &self,
         transport: &mut SessionTransport<'_, L>,
     ) -> Result<(), Failure<L::Error>> {
-        if transport.epoch() != self.target.station().epoch || !transport.is_idle() {
-            return Err(Failure {
-                outcome: Outcome::Unpublished,
-                index: 0,
-                reason: FailureReason::Epoch,
-            });
-        }
-        for (index, request) in self.requests.iter().enumerate() {
-            let (outcome, reason) = match transport.transact(
-                request.command(),
-                Reply::UnifiedResult,
-                request.bytes(),
-            ) {
-                Ok(Response::Status(0)) => continue,
-                Ok(Response::Status(status)) => (Outcome::Failed, FailureReason::Status(status)),
-                Ok(_) => (Outcome::Failed, FailureReason::Response),
-                Err(error) => {
-                    let outcome = if index == 0
-                        && matches!(
-                            error,
-                            transport::Error::Publication(Publication::Unpublished(_))
-                                | transport::Error::ClockOverflow
-                        ) {
-                        Outcome::Unpublished
-                    } else {
-                        Outcome::Failed
-                    };
-                    (outcome, FailureReason::Transport(error))
-                }
-            };
-            return Err(Failure {
-                outcome,
-                index,
-                reason,
-            });
-        }
-        Ok(())
+        execute_requests(
+            self.target.station().epoch,
+            self.requests
+                .iter()
+                .map(|request| (request.command(), request.bytes())),
+            transport,
+        )
     }
+}
+
+fn execute_requests<'a, L: Link>(
+    epoch: Epoch,
+    requests: impl IntoIterator<Item = (Command, &'a [u8])>,
+    transport: &mut SessionTransport<'_, L>,
+) -> Result<(), Failure<L::Error>> {
+    if transport.epoch() != epoch || !transport.is_idle() {
+        return Err(Failure {
+            outcome: Outcome::Unpublished,
+            index: 0,
+            reason: FailureReason::Epoch,
+        });
+    }
+    for (index, (command, bytes)) in requests.into_iter().enumerate() {
+        let (outcome, reason) = match transport.transact(command, Reply::UnifiedResult, bytes) {
+            Ok(Response::Status(0)) => continue,
+            Ok(Response::Status(status)) => (Outcome::Failed, FailureReason::Status(status)),
+            Ok(_) => (Outcome::Failed, FailureReason::Response),
+            Err(error) => {
+                let outcome = if index == 0
+                    && matches!(
+                        error,
+                        transport::Error::Publication(Publication::Unpublished(_))
+                            | transport::Error::ClockOverflow
+                    ) {
+                    Outcome::Unpublished
+                } else {
+                    Outcome::Failed
+                };
+                (outcome, FailureReason::Transport(error))
+            }
+        };
+        return Err(Failure {
+            outcome,
+            index,
+            reason,
+        });
+    }
+    Ok(())
 }
 
 /// Detailed batch execution failure.

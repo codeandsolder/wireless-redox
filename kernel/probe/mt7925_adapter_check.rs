@@ -106,15 +106,13 @@ mod mt7925_device;
 // diagnostic callbacks are not a production MAC and are never invoked.
 mod lifecycle_check {
     use super::{
-        mt7925::ReceiveSink, mt7925_cqm, mt7925_device, mt7925_inbox, mt7925_irq, mt7925_mac,
-        mt7925_offchannel, mt7925_service, mt7925_setup, mt7925_station, mt7925_status, streaming,
+        mt7925::ReceiveSink, mt7925_association, mt7925_cqm, mt7925_device, mt7925_inbox,
+        mt7925_irq, mt7925_mac, mt7925_offchannel, mt7925_rx, mt7925_service, mt7925_setup,
+        mt7925_station, mt7925_status, streaming,
     };
     use kernel::{device::Core, pci, prelude::*};
     use wireless_mt7925::{
-        control, cqm,
-        mac_rx::{self, Metadata},
-        mac_txs::Status,
-        offchannel,
+        control, cqm, mac_rx, offchannel,
         pci::RingKind,
         regulatory,
         rx::{Frame, PacketKind},
@@ -162,22 +160,33 @@ mod lifecycle_check {
             Err(ENOTSUPP)
         }
     }
-    impl mt7925_mac::MacRx for Diagnostic {
-        fn discontinuity(&mut self, _: Epoch) {}
-        fn reverse_context(&mut self, _: Epoch, _: &Metadata) -> Option<rx_normalize::Context> {
-            None
-        }
-        fn data(
-            &mut self,
+    impl mt7925_association::Delivery for Diagnostic {
+        fn data(&self, _: wireless_mt7925::rx_admission::Link, _: mt7925_rx::EthernetBatch) {}
+        fn non_data(
+            &self,
             _: Epoch,
             _: rx_normalize::Frame<'_, '_, streaming::CpuPacket>,
         ) -> Result {
-            Err(ENOTSUPP)
+            Ok(())
         }
-        fn status(&mut self, _: Epoch, _: Status) -> Result {
-            Err(ENOTSUPP)
+        fn rejected(&self, _: Epoch, _: mt7925_rx::ReceiveError) {}
+        fn malformed(&self, _: Epoch, _: PacketKind, _: mac_rx::Error) {}
+        fn discarded(
+            &self,
+            _: wireless_mt7925::rx_admission::Link,
+            _: wireless_mac80211::reorder::Discard,
+        ) {
         }
-        fn malformed(&mut self, _: Epoch, _: PacketKind, _: mac_rx::Error) {}
+        fn inactive(
+            &self,
+            _: core::num::NonZeroU64,
+            _: wireless_mac80211::rx_ba::Agreement,
+            _: core::result::Result<
+                wireless_mt7925::rx_dispatch::peer::LaneTicket,
+                wireless_mt7925::rx_dispatch::peer::Error,
+            >,
+        ) {
+        }
     }
 
     type Binding =
@@ -194,10 +203,7 @@ mod lifecycle_check {
         // would need the same exclusive binding/fence as Binding::prepare.
         unsafe {
             Binding::prepare(pdev, epoch, limits, Diagnostic, Diagnostic, |_| {
-                Ok((
-                    Diagnostic,
-                    [(Diagnostic, Diagnostic), (Diagnostic, Diagnostic)],
-                ))
+                Ok((Diagnostic, Diagnostic, [Diagnostic, Diagnostic]))
             })
         }
     }
@@ -261,6 +267,102 @@ mod lifecycle_check {
     }
 
     #[used]
+    static RESERVE_PEER: fn(
+        &Live<'_>,
+    ) -> core::result::Result<
+        core::num::NonZeroU64,
+        mt7925_association::Failure,
+    > = |live| live.association.reserve_peer();
+    #[used]
+    static ATTACH: fn(
+        &Live<'_>,
+        wireless_mt7925::rx_admission::Link,
+        wireless_mt7925::rx_admission::Policy,
+    ) -> core::result::Result<(), mt7925_association::Failure> =
+        |live, link, policy| live.association.attach(link, policy);
+    #[used]
+    static CLOSE_LINK: fn(
+        &Live<'_>,
+        status::Station,
+    ) -> core::result::Result<(), mt7925_device::Failure> =
+        |live, station| live.close_link(station);
+    #[used]
+    static ACTIVATE_LINK: unsafe fn(
+        &Live<'_>,
+        status::Station,
+    ) -> core::result::Result<
+        wireless_mt7925::rx_admission::Link,
+        mt7925_device::Failure,
+    > = activate_link;
+    unsafe fn activate_link(
+        live: &Live<'_>,
+        station: status::Station,
+    ) -> core::result::Result<wireless_mt7925::rx_admission::Link, mt7925_device::Failure> {
+        // SAFETY: the diagnostic only instantiates the function; a caller
+        // must supply the original physical old-event fence.
+        unsafe { live.activate_link_after_fence(station) }
+    }
+    #[used]
+    static TAKE_KEY: fn(
+        &Live<'_>,
+        wireless_mac80211::rx_security::Scope,
+    ) -> core::result::Result<
+        mt7925_association::Lease,
+        mt7925_association::Failure,
+    > = |live, scope| live.association.take_key(scope);
+    #[used]
+    static RESTORE_KEY: fn(
+        &Live<'_>,
+        mt7925_association::Lease,
+    ) -> core::result::Result<(), mt7925_association::Lease> =
+        |live, lease| live.association.restore_key(lease);
+    #[used]
+    static PROGRAM_KEY: fn(
+        &Live<'_>,
+        &mut mt7925_association::Lease,
+        wireless_mac80211::rx_security::Operation,
+        &[wireless_mt7925::key::Binding],
+    ) -> core::result::Result<(), mt7925_device::Failure> =
+        |live, lease, operation, bindings| live.program_association_key(lease, operation, bindings);
+    #[used]
+    static CLOSE_BA: fn(
+        &Live<'_>,
+        core::num::NonZeroU64,
+        wireless_ieee80211::qos::Tid,
+    ) -> core::result::Result<
+        wireless_mt7925::rx_dispatch::peer::LaneTicket,
+        mt7925_association::Failure,
+    > = |live, peer, tid| live.association.close_ba(peer, tid);
+    #[used]
+    static SETUP_BA: fn(
+        &Live<'_>,
+        wireless_mt7925::rx_dispatch::peer::LaneTicket,
+        wireless_mac80211::rx_ba::Agreement,
+        &[control::BaLink],
+    ) -> core::result::Result<(), mt7925_device::Failure> =
+        |live, ticket, agreement, links| live.setup_rx_ba(ticket, agreement, links);
+    #[used]
+    static STOP_BA: fn(
+        &Live<'_>,
+        wireless_mt7925::rx_dispatch::peer::LaneTicket,
+        wireless_mac80211::rx_ba::Agreement,
+        &[control::BaLink],
+    ) -> core::result::Result<(), mt7925_device::Failure> =
+        |live, ticket, agreement, links| live.stop_rx_ba(ticket, agreement, links);
+    #[used]
+    static DETACH: fn(
+        &Live<'_>,
+        status::Station,
+    ) -> core::result::Result<(), mt7925_association::Failure> =
+        |live, station| live.association.detach(station);
+    #[used]
+    static RETIRE_PEER: fn(
+        &Live<'_>,
+        core::num::NonZeroU64,
+    ) -> core::result::Result<(), mt7925_association::Failure> =
+        |live, peer| live.association.retire_peer(peer);
+
+    #[used]
     static REGULATORY: fn(
         &mut Live<'_>,
         regulatory::Policy<'_>,
@@ -289,3 +391,7 @@ mod lifecycle_check {
     static RESUME: unsafe fn(&mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> =
         resume;
 }
+
+#[allow(dead_code, reason = "compile-only native association qualification")]
+#[path = "../adapter/mt7925_association.rs"]
+mod mt7925_association;

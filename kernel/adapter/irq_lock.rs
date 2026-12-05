@@ -67,3 +67,30 @@ pub(super) fn flush<T: WorkItem<ID>, const ID: u64>(work: &DelayedWork<T, ID>) {
         let _ = bindings::flush_delayed_work(delayed);
     }
 }
+
+/// Reschedule a delayed Arc work item to an earlier or later deadline.
+/// Linux returns true when modifying an existing pending item; in that
+/// case the original queued Arc still belongs to the trampoline. When
+/// false, this call queued a new invocation and transfers the new Arc.
+pub(super) fn reschedule<T, const ID: u64>(work: kernel::sync::Arc<T>, delay: kernel::time::Jiffies)
+where
+    T: WorkItem<ID, Pointer = kernel::sync::Arc<T>>
+        + kernel::workqueue::HasDelayedWork<T, ID>
+        + Send
+        + Sync
+        + 'static,
+{
+    // SAFETY: RawDelayedWorkItem supplies the embedded delayed_work. The
+    // inverted return value preserves exactly one owner per queued call.
+    use kernel::workqueue::RawWorkItem;
+    let _ = unsafe {
+        work.__enqueue(|ptr| {
+            !bindings::mod_delayed_work_on(
+                bindings::wq_misc_consts_WORK_CPU_UNBOUND as c_int,
+                bindings::system_wq,
+                kernel::container_of!(ptr, bindings::delayed_work, work),
+                delay,
+            )
+        })
+    };
+}

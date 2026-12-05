@@ -4,7 +4,7 @@ use core::num::NonZeroU64;
 use std::io::{self, Write};
 use wireless_mac80211::rx_security::{Algorithm, Install, Keys, Scope};
 use wireless_mt7925::{
-    key::{Batch, Binding, PAYLOAD_LEN},
+    key::{Batch, Binding, Inventory, PAYLOAD_LEN},
     pci::RingKind,
     session::{Epoch, Event, Session},
     station::{Operation, Outcome, Registry},
@@ -121,22 +121,25 @@ fn emit<W: Write>(
     let mut rx = [0; 64];
     let mut tx = [0; PAYLOAD_LEN];
     let mut transport = SessionTransport::new(&mut session, &mut oracle, &mut rx);
-    let receipt = check(
-        check(Batch::new(&registry, &keys, operation, &[binding]))?.execute(
-            &mut keys,
-            &mut transport,
-            &mut tx,
-        ),
-    )?;
+    let mut inventory = Inventory::new();
+    let batch = check(Batch::new(
+        &registry,
+        &keys,
+        operation,
+        &[binding],
+        &mut inventory,
+    ))?;
+    let receipt = check(batch.execute(&mut keys, &mut transport, &mut tx))?;
     check(receipt.commit(&mut registry))?;
     let remove = check(keys.begin_remove(operation.identity()))?;
-    let receipt = check(
-        check(Batch::new(&registry, &keys, remove, &[binding]))?.execute(
-            &mut keys,
-            &mut transport,
-            &mut tx,
-        ),
-    )?;
+    let batch = check(Batch::new(
+        &registry,
+        &keys,
+        remove,
+        &[binding],
+        &mut inventory,
+    ))?;
+    let receipt = check(batch.execute(&mut keys, &mut transport, &mut tx))?;
     check(receipt.commit(&mut registry))?;
     Ok(())
 }

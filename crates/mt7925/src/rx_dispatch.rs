@@ -16,6 +16,8 @@ use wireless_mac80211::{
     rx_security::KeyTables,
 };
 
+pub mod peer;
+
 /// Complete, already assembled original MPDU owner.
 pub trait Mpdu {
     /// Capture made before assembly and deferral.
@@ -27,6 +29,8 @@ pub trait Mpdu {
 pub enum Error {
     /// Packet or BAR belongs to another station/TID.
     Domain,
+    /// Association or BA admission is closed.
+    Closed,
     /// Negotiated agreement does not permit A-MSDUs.
     Aggregate,
     /// Current link/key incarnation disagrees with the captured packet.
@@ -76,6 +80,12 @@ impl<P: Mpdu, S: DerefMut<Target = [Slot<P>]>> Software<P, S> {
         self.domain
     }
 
+    /// Negotiated receive agreement.
+    #[must_use = "use the installed agreement for repeated negotiations"]
+    pub const fn agreement(&self) -> Agreement {
+        self.session.agreement()
+    }
+
     /// Next independent gap-release deadline.
     #[must_use = "schedule only a live buffered gap"]
     pub fn reorder_deadline(&self) -> Option<u64> {
@@ -108,22 +118,29 @@ impl<P: Mpdu, S: DerefMut<Target = [Slot<P>]>> Software<P, S> {
         emit: impl FnMut(Event<P>),
     ) -> Result<(), Rejected<P>> {
         let binding = owner.binding();
-        let problem = if binding.block_ack_domain() != Some(self.domain) {
-            Some(Error::Domain)
-        } else if binding.aggregate() && !self.session.agreement().amsdu() {
-            Some(Error::Aggregate)
-        } else {
-            binding
-                .check_current(link, tables)
-                .err()
-                .map(Error::Admission)
-        };
-        if let Some(reason) = problem {
+        if let Err(reason) = self.check(binding, link, tables) {
             return Err(Rejected { owner, reason });
         }
         self.session
             .receive_complete(binding.sequence(), owner, now, emit);
         Ok(())
+    }
+
+    fn check<K>(
+        &self,
+        binding: Binding,
+        link: Link,
+        tables: &KeyTables<'_, K>,
+    ) -> Result<(), Error> {
+        if binding.block_ack_domain() != Some(self.domain) {
+            return Err(Error::Domain);
+        }
+        if binding.aggregate() && !self.session.agreement().amsdu() {
+            return Err(Error::Aggregate);
+        }
+        binding
+            .check_current(link, tables)
+            .map_err(Error::Admission)
     }
 
     /// Release a timed-out sequence gap through the shared engine.
