@@ -682,7 +682,7 @@ pub fn external_auth<P: ProfileSource>(
         .map_err(mlme_error)
 }
 
-const fn ap_error(error: mac_ap::Error) -> Error {
+pub(crate) const fn ap_error(error: mac_ap::Error) -> Error {
     match error {
         mac_ap::Error::State | mac_ap::Error::Busy => Error::BUSY,
         mac_ap::Error::Stale => Error::STALE,
