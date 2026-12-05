@@ -237,10 +237,13 @@ quarantine paths. The diagnostic does not register a driver, and its
 callbacks are not a production MAC. The portable lifecycle failure matrix
 runs in host CI. The MT7925 probe additionally instantiates the actual
 Linux netdev registration/retirement, original skb queue, retry work,
-RX activation lease and native single-packet TX adapter. The supplied
-wiphy and TX policy remain diagnostic inputs. A real upper MLME/wiphy
-owner, RX link routing, off-channel RF arbitration, external cfg80211
-ABI and physical qualification remain.
+RX activation lease and native single-packet TX adapter. The native
+wiphy registration, exact Linux scan request owner, copied regulatory
+snapshot, MT7925 batched scan session and BSS observation route are also
+instantiated. Capability profile, deferred Operations and TX policy
+remain diagnostic inputs. Production MLME, RX link routing, actual
+event fences, off-channel RF arbitration, external cfg80211 ABI and
+physical qualification remain.
 
 Both MT7925 objects emit LLVM stack-size metadata. After building, inspect
 the actual generated functions against the target's CONFIG_FRAME_WARN

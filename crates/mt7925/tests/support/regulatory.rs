@@ -78,11 +78,16 @@ fn clc_record(out: &mut Vec<u8>, index: u8, body: &[u8]) -> Result<(), String> {
 }
 
 fn image() -> Result<Vec<u8>, String> {
+    image_with_channel_flags(2)
+}
+
+fn image_with_channel_flags(flags: u8) -> Result<Vec<u8>, String> {
     let mut data = vec![0; 32];
     data[0] = 1;
     data[4..8].copy_from_slice(&32u32.to_le_bytes());
     data[8..12].copy_from_slice(&3u32.to_le_bytes());
     data[16..24].copy_from_slice(b"PLAB\x01\x02\0\0");
+    data[21] = flags;
     data[24..32].copy_from_slice(b"00CD\x01\x00\0\0");
     data.extend([1, 2, 3]);
     let mut clc = Vec::new();

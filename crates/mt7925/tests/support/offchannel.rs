@@ -1039,3 +1039,129 @@ mod scheduled_tests {
         Ok(())
     }
 }
+
+#[test]
+fn full_inventory_scan_plan_is_not_truncated() -> Result<(), String> {
+    let image = image_with_channel_flags(0x1f)?;
+    let mut config = configure(&image, 1)?;
+    // Exercise the unsigned host-policy path to cover the entire hardware
+    // inventory, not the limited country fixture's signed CLC ranges.
+    config.capabilities.chip = None;
+    let mut channels = Vec::new();
+    for (band, numbers) in [
+        (Band::Ghz2, (1..=14).collect::<Vec<_>>()),
+        (
+            Band::Ghz5,
+            (36..=64)
+                .step_by(4)
+                .chain((100..=144).step_by(4))
+                .chain((149..=177).step_by(4))
+                .collect(),
+        ),
+        (Band::Ghz6, (1..=233).step_by(4).collect()),
+    ] {
+        channels.extend(numbers.into_iter().map(|number| host(band, number, 20)));
+    }
+    assert_eq!(channels.len(), regulatory::MAX_CHANNELS);
+    let policy = Policy {
+        country: check(Country::new(*b"PL"))?,
+        environment: Environment::Indoor,
+        world_fallback: false,
+        unii: 0x1f,
+        eht: true,
+        channels: &channels,
+    };
+    let mut radio = Regulatory::new(EPOCH);
+    let mut table = Table::new();
+    let mut link = RegulatoryLink::default();
+    let mut session = Session::new(EPOCH);
+    let mut rx = [0; 1024];
+    let mut tx = [0; 8192];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut rx);
+    check(radio.apply(config, policy, &mut table, &mut transport, &mut tx))?;
+    let permits = channels
+        .iter()
+        .map(|entry| {
+            let c = entry.channel;
+            check(radio.permit(
+                &table,
+                channel(c.band, c.number, c.number, Bandwidth::Mhz20),
+                Usage::Listen,
+                Phy::He,
+            ))
+            .map_err(|error| format!("{c:?}: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan = check(scan::Plan::new(
+        &radio,
+        &permits,
+        &[],
+        [255; 6],
+        None,
+        Ies::default(),
+    ))?;
+    let batches = plan.collect::<Vec<_>>();
+    assert_eq!(
+        batches
+            .iter()
+            .map(|batch| batch.channels.len())
+            .collect::<Vec<_>>(),
+        [64, 37]
+    );
+    assert_eq!(
+        batches
+            .iter()
+            .flat_map(|batch| batch.channels.iter().copied())
+            .collect::<Vec<_>>(),
+        permits
+    );
+    for batch in batches {
+        check(batch.encode(&radio, 0, 0, 1, &mut tx))?;
+    }
+    let mut duplicate = permits.clone();
+    duplicate[100] = duplicate[0];
+    assert!(matches!(
+        scan::Plan::new(&radio, &duplicate, &[], [255; 6], None, Ies::default()),
+        Err(scan::Error::Geometry)
+    ));
+    Ok(())
+}
+
+#[test]
+fn scan_plan_separates_passive_channels_and_rejects_stale_policy() -> Result<(), String> {
+    let f = Fixture::new()?;
+    let permits = [
+        f.permit(Band::Ghz2, 1, 1, Bandwidth::Mhz20, Usage::Initiate)?,
+        f.permit(Band::Ghz2, 5, 5, Bandwidth::Mhz20, Usage::Listen)?,
+        f.permit(Band::Ghz5, 36, 36, Bandwidth::Mhz20, Usage::Listen)?,
+        f.permit(Band::Ghz5, 40, 40, Bandwidth::Mhz20, Usage::Initiate)?,
+    ];
+    let ssids: &[&[u8]] = &[b"", b"test"];
+    let ies = Ies {
+        common: &[1, 1, 0x82],
+        ..Ies::default()
+    };
+    let mac = Some([2, 1, 2, 3, 4, 5]);
+    let mut plan = check(scan::Plan::new(
+        &f.radio, &permits, ssids, [255; 6], mac, ies,
+    ))?;
+    for (index, count) in [1, 2, 1].into_iter().enumerate() {
+        let batch = plan.next().ok_or("missing batch")?;
+        assert_eq!(batch.channels.len(), count);
+        assert_eq!(batch.ssids, if index == 1 { &[][..] } else { ssids });
+        assert_eq!(batch.random_mac, if index == 1 { None } else { mac });
+        assert_eq!(
+            batch.ies.common,
+            if index == 1 { &[][..] } else { ies.common }
+        );
+        check(batch.encode(&f.radio, 0, 0, 1, &mut [0; 1024]))?;
+    }
+    assert!(plan.next().is_none());
+    let mut radio = f.radio;
+    radio.close();
+    assert!(matches!(
+        scan::Plan::new(&radio, &permits, ssids, [255; 6], mac, ies),
+        Err(scan::Error::Denied)
+    ));
+    Ok(())
+}

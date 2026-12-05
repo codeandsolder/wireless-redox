@@ -7,3 +7,5 @@
 pub mod nl80211;
 
 pub mod endpoint;
+
+pub mod scan;
