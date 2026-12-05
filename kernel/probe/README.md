@@ -361,3 +361,11 @@ The publication gate closes and drains asynchronous sends before unregister,
 and notifier unregister joins socket-close callbacks. The family and its
 callback metadata are not reused within the module lifetime. Production
 driver composition and full userspace ABI qualification remain separate.
+
+Current qualification checkpoint: the patched Wave 7 ARM64 generic-netlink
+core and standalone composite object compile and link, and the 4096-byte
+Rust stack-frame check passes (2928-byte maximum). The userspace harness
+compiles with strict warnings and its host-execution guard is tested.
+Live guest ABI qualification and final target modpost remain outstanding;
+the isolated x86 guest build encountered managed compiler-cache/toolchain
+failures. These are not successful live netlink test results.
