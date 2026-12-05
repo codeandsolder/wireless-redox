@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Allocation-backed RF state and non-copy physical recovery history.
 
+use super::retune::Retuning;
 use super::{
     DfsSlot, Error, GrantSlot, NetworkSlot, Owner, PolicyProvider, clear_availability,
     ensure_dfs_slots, validate_policy,
@@ -20,6 +21,7 @@ pub(super) struct State<P> {
     pub(super) closed: bool,
     pub(super) policy_open: bool,
     pub(super) policy: P,
+    pub(super) retune: Option<Retuning>,
 }
 
 /// The original physical radio history, retained independently of its
@@ -159,6 +161,7 @@ where
                 closed: false,
                 policy_open: true,
                 policy,
+                retune: None,
             },
             dfs,
             grants,
