@@ -10,3 +10,5 @@ pub mod endpoint;
 pub mod inventory;
 
 pub mod scan;
+
+pub mod regulatory;

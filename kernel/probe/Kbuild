@@ -21,7 +21,7 @@ redox-extern-mt := --extern wireless_mt7925=$(obj)/libwireless_mt7925.rmeta
 RUSTFLAGS_wireless_mt7925.o := $(redox-extern-ieee) $(redox-extern-mac) -Zemit-stack-sizes
 RUSTFLAGS_wireless_mac80211.o := $(redox-extern-ieee)
 RUSTFLAGS_wireless_ath12k.o := $(redox-extern-ieee) $(redox-extern-mac)
-RUSTFLAGS_wireless_cfg80211.o := $(redox-extern-mac)
+RUSTFLAGS_wireless_cfg80211.o := $(redox-extern-ieee) $(redox-extern-mac)
 RUSTFLAGS_probe_main.o := $(redox-extern-ieee) $(redox-extern-mac) \
 	$(redox-extern-ath) $(redox-extern-cfg) -Ldependency=$(obj)
 RUSTFLAGS_ath12k_adapter_check.o := $(redox-extern-ieee) $(redox-extern-mac) \
@@ -42,7 +42,7 @@ $(obj)/wireless_mac80211.o: $(redox-root)/crates/mac80211/src/lib.rs $(obj)/wire
 	+$(call if_changed_dep,redox_lib)
 $(obj)/wireless_ath12k.o: $(redox-root)/crates/ath12k/src/lib.rs $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o FORCE
 	+$(call if_changed_dep,redox_lib)
-$(obj)/wireless_cfg80211.o: $(redox-root)/crates/cfg80211/src/lib.rs $(obj)/wireless_mac80211.o FORCE
+$(obj)/wireless_cfg80211.o: $(redox-root)/crates/cfg80211/src/lib.rs $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o FORCE
 	+$(call if_changed_dep,redox_lib)
 $(obj)/wireless_mt7925.o: $(redox-root)/crates/mt7925/src/lib.rs $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o FORCE
 	+$(call if_changed_dep,redox_lib)
