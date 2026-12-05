@@ -4,6 +4,12 @@
 //! The kernel adapter supplies family ID, namespace, multicast routing
 //! and the live interface binding. No Linux skb layout enters this crate.
 
+/// Checked borrowed request decoding.
+pub mod decoder;
+mod schema;
+/// Numeric identifiers from pinned nl80211 UAPI.
+pub mod uapi;
+
 use core::num::NonZeroU32;
 use wireless_mac80211::{
     pmf::{Notice, NoticeKind},
