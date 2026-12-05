@@ -1,12 +1,17 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Regenerate or verify checked-in Rust UAPI and family policy from original C.
-# Usage: generate-schema.sh --check|--write backports-7.2.tar.zst scratch compiler [args...]
+# Usage: generate-schema.sh --check|--write archive scratch compiler [args...]
+#        generate-schema.sh --parity archive scratch target compiler [args...]
 set -eu
 mode=${1:?mode required}
 archive=$(realpath "${2:?reference archive required}")
 scratch=$(realpath "${3:?scratch required}")
 shift 3
+if [ "$mode" = --parity ]; then
+    target=$(realpath -m "${1:?Cargo target directory required}")
+    shift
+fi
 : "${1:?managed compiler command required}"
 printf '%s  %s\n' 6ec76a4cb0988b5382b2fc5053610a56ada90b8ef6a5a4f2807cd433badb9454 "$archive" | sha256sum --check --status
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -20,8 +25,11 @@ cp "$header" "$work/nl80211.h"
 awk '
 /^enum nl80211_commands \{/ { mode="CMD"; next }
 /^enum nl80211_attrs \{/ { mode="ATTR"; next }
+/^enum nl80211_[a-z0-9_]+ (\{)/ {
+    if ($2 ~ /_(attr|attrs|attributes)$/ || $2 ~ /^nl80211_(sta_flags|rate_info|sta_bss_param|sta_info|tid_stats|txq_stats|mpath_info|wmm_rule|survey_info|mntr_flags|meshconf_params|mesh_setup_params|bss|key_default_types|band|wowlan_triggers|rekey_data|sched_scan_plan|peer_measurement_type|peer_measurement_req|peer_measurement_resp|peer_measurement_ftm_capa|peer_measurement_ftm_req|peer_measurement_ftm_resp|ftm_responder_stats|wiphy_radio_freq_range|nan_capabilities)$/) mode="NESTED"
+}
 /^};/ { mode="" }
-mode != "" && $1 ~ /^NL80211_(CMD|ATTR)_[A-Z0-9_]+,?$/ {
+mode != "" && $1 ~ /^NL80211_[A-Z0-9_]+,?$/ {
     name=$1; sub(/,$/, "", name); print "EMIT_" mode "(" name ");"
 }
 ' "$header" > "$work/ids.inc"
@@ -44,7 +52,30 @@ awk '
     print "TABLE(" line ")"
 }
 ' "$work/policy.inc" > "$work/tables.inc"
+if [ "$mode" = --parity ]; then
+    curl --fail --location --retry 3 --silent --show-error --output "$work/nlattr.c" https://raw.githubusercontent.com/gregkh/linux/v6.18.64/lib/nlattr.c
+    printf "%s  %s\n" f0f72da82496244583173cd27d46bc0a69113d89a3853adc5247dd24a06aa762 "$work/nlattr.c" | sha256sum --check --status
+    awk '/^static const u8 nla_attr_len/{active=1} active && /^\/\*\*$/ {exit} active {print}' "$work/nlattr.c" > "$work/nlattr.inc"
+    sed -n '/^static int validate_beacon_head(/,/^\/\* policy for the attributes/p' "$source" > "$work/callbacks.inc"
+    sed -n '/^struct nl80211_mlme_event {/,/^};/p; /^static void nl80211_send_mlme_event(/,/^}/p; /^void nl80211_michael_mic_failure(/,/^}/p' "$source" > "$work/notifications.inc"
+    tar --zstd -xOf "$archive" backports-7.2/include/linux/ieee80211-uhr.h > "$work/uhr.h"
+    tar --zstd -xOf "$archive" backports-7.2/net/wireless/util.c > "$work/util.c"
+    ieee="$ref/include/linux/ieee80211.h"
+    he="$ref/include/linux/ieee80211-he.h"
+    s1g="$ref/include/linux/ieee80211-s1g.h"
+    eht="$ref/include/linux/ieee80211-eht.h"
+    {
+        sed -n '/^#define IEEE80211_FCTL_/p; /^#define IEEE80211_FTYPE_/p; /^#define IEEE80211_STYPE_QOS_DATA[[:space:]]/p; /^#define IEEE80211_STYPE_S1G_BEACON[[:space:]]/p; /^struct ieee80211_ext {/,/^}/p; /^struct element {/,/^}/p; /^#define for_each_element(_elem,/,/^$/p; /^static inline bool for_each_element_completed(/,/^}/p; /^static inline bool ieee80211_\(has_a4\|has_order\|is_mgmt\|is_ctl\|is_data\|is_ext\|is_data_qos\)(/,/^}/p' "$ieee"
+        sed -n '/^#define IEEE80211_S1G_BCN_/p; /^static inline bool ieee80211_\(is_s1g_beacon\|s1g_has_next_tbtt\|s1g_has_ano\|s1g_has_cssid\)(/,/^}/p; /^static inline size_t$/,/^}/p' "$s1g"
+        sed -n '/^unsigned int __attribute_const__ ieee80211_hdrlen(/,/^}/p' "$work/util.c"
+        sed -n '/^struct ieee80211_he_cap_elem {/,/^}/p; /^#define IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_\(160MHZ\|80PLUS80_MHZ\)_IN_5G[[:space:]]/p; /^#define IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT[[:space:]]/p; /^#define IEEE80211_PPE_THRES_NSS_\(POS\|MASK\)[[:space:]]/p; /^#define IEEE80211_PPE_THRES_RU_INDEX_BITMASK_MASK[[:space:]]/p; /^#define IEEE80211_PPE_THRES_INFO_PPET_SIZE[[:space:]]/p; /^static inline u8$/ { N; /ieee80211_he_\(mcs_nss_size\|ppe_size\)(/ { :a; N; /\n}/!ba; p; }; }; /^static inline bool ieee80211_he_capa_size_ok(/,/^}/p' "$he"
+        sed -n '/^struct ieee80211_eht_mcs_nss_supp_bw {/,/^}/p' "$eht"
+        sed -n '/^#define IEEE80211_UHR_OPER_PARAMS_/p; /^#define IEEE80211_UHR_NPCA_PARAMS_DIS_SUBCH_BMAP_PRES[[:space:]]/p; /^#define IEEE80211_UHR_DBE_OPER_DIS_SUBCHANNEL_BITMAP_PRES[[:space:]]/p; /^#define IEEE80211_UHR_MAC_CAP1_DBE_SUPP[[:space:]]/p; /^#define IEEE80211_UHR_MAC_CAP_DBE_EHT_MCS_MAP_/p; /^struct ieee80211_uhr_\(operation\|npca_info\|dps_info\|dbe_info\|p_edca_info\|cap_dbe\|cap_mac\|cap_phy\|cap\) {/,/^}/p; /^static inline bool ieee80211_uhr_\(oper_size_ok\|capa_size_ok\)(/,/^}/p' "$work/uhr.h"
+    } > "$work/wireless-helpers.inc"
+    "$@" -DPARITY -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I"$work" -c "$here/schema-oracle.c" -o "$work/oracle.o"
+else
 "$@" -std=c17 -O2 -Wall -Wextra -Werror -I"$work" -c "$here/schema-oracle.c" -o "$work/oracle.o"
+fi
 "$@" "$work/oracle.o" -o "$work/oracle"
 "$work/oracle" uapi > "$work/uapi.rs"
 "$work/oracle" schema > "$work/schema.rs"
@@ -77,7 +108,7 @@ awk '
 # Keep the generated files in the same canonical format as handwritten Rust.
 rustfmt --edition 2024 "$work/uapi.rs" "$work/schema.rs"
 case "$mode" in
-    --check)
+    --check|--parity)
         cmp "$work/uapi.rs" "$here/uapi.rs"
         cmp "$work/schema.rs" "$here/schema.rs"
         ;;
@@ -88,3 +119,9 @@ case "$mode" in
     *) exit 2 ;;
 esac
 printf 'Verified pinned nl80211 UAPI identifiers, family policies and command registration.\n'
+if [ "$mode" = --parity ]; then
+    "$work/oracle" fixtures > "$work/fixtures"
+    repo=$(git -C "$here" rev-parse --show-toplevel)
+    cd "$repo"
+    cargo run --quiet --locked --offline --target-dir "$target" -p wireless-cfg80211 --example nl80211_reference < "$work/fixtures"
+fi
