@@ -423,3 +423,32 @@ fn beacon_notices_follow_actual_admission() -> TestResult {
     assert_eq!(crypto.calls, 0);
     Ok(())
 }
+
+#[test]
+fn per_interface_notice_gate_handles_zero_wrap_reconnect_and_disconnects() -> TestResult {
+    use wireless_mac80211::pmf::{Notice, NoticeGate};
+    let bytes = frame(8, true, false, &[0; 12]);
+    let beacon =
+        Notice::from_rejection(&bytes, Error::Unprotected(Unprotected::Beacon)).ok_or("beacon")?;
+    let bytes = frame(12, true, false, &[0; 2]);
+    let disconnect = Notice::from_rejection(&bytes, Error::Unprotected(Unprotected::Disconnect))
+        .ok_or("disconnect")?;
+    let mut gate = NoticeGate::new();
+    let mut other = NoticeGate::new();
+    assert!(gate.admit(beacon, 0));
+    assert!(!gate.admit(beacon, 0));
+    assert!(other.admit(beacon, 0));
+    assert!(gate.admit(disconnect, 9_999));
+    assert!(gate.admit(disconnect, 9_999));
+    assert!(!gate.admit(beacon, 9_999));
+    assert!(gate.admit(beacon, 10_000));
+    gate.reset();
+    let start = u64::MAX - 5_000;
+    assert!(gate.admit(beacon, start));
+    assert!(!gate.admit(beacon, start.wrapping_add(9_999)));
+    assert!(gate.admit(beacon, start.wrapping_add(10_000)));
+    assert!(!gate.admit(beacon, start));
+    gate.reset();
+    assert!(gate.admit(beacon, start));
+    Ok(())
+}
