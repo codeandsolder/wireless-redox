@@ -658,7 +658,7 @@ fn station_and_endpoint_reservations() -> TestResult {
         ctx.socket,
         &mut native,
         &request,
-        owners::Selected {
+        &owners::Selected {
             topology,
             peer: NS,
             authentication: mlme::AuthOwner::Open,

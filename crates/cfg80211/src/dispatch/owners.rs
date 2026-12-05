@@ -336,7 +336,7 @@ pub fn connect<P: ProfileSource>(
     socket: Socket,
     station: &mut mlme::Station,
     request: &station::Connect<'_>,
-    selection: Selected,
+    selection: &Selected,
     now: u64,
 ) -> Result<(ConnectionBinding, mlme::Effect)> {
     let activation = live(registry, socket, request.target)?;
@@ -493,7 +493,7 @@ const fn ap_error(error: mac_ap::Error) -> Error {
 /// Wrong regulatory context/DTIM or native AP rejection; returns config.
 pub fn start_ap<C: core::borrow::Borrow<regulatory::Grant>, T>(
     link: &mut mac_ap::lifecycle::ApLink<C, T>,
-    request: ap::Start<'_>,
+    request: &ap::Start<'_>,
     config: mac_ap::lifecycle::Configuration<C, T>,
 ) -> core::result::Result<mac_ap::lifecycle::Ticket, (Error, mac_ap::lifecycle::Configuration<C, T>)>
 {
@@ -526,7 +526,7 @@ pub fn update_ap<C, T>(
 /// Mismatched requested channel/count or native rejection; returns owners.
 pub fn switch_ap<C: core::borrow::Borrow<regulatory::Grant>, T>(
     link: &mut mac_ap::lifecycle::ApLink<C, T>,
-    request: ap::Switch<'_>,
+    request: &ap::Switch<'_>,
     config: mac_ap::lifecycle::Switch<C, T>,
 ) -> core::result::Result<mac_ap::lifecycle::AnnouncementId, (Error, mac_ap::lifecycle::Switch<C, T>)>
 {
@@ -604,7 +604,7 @@ pub fn reserve_channel<P: regulatory::PolicyProvider>(
 /// Foreign, stale, revoked or receive-only grant.
 pub fn validate_channel<P: regulatory::PolicyProvider>(
     owner: &mut regulatory::Owner<'_, P>,
-    grant: regulatory::Grant,
+    grant: &regulatory::Grant,
     transmit: bool,
     now: u64,
 ) -> Result<()> {
