@@ -33,43 +33,80 @@ pub enum ElementError {
     MissingExtensionId,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawTlv<'a> {
+    pub(crate) tag: u8,
+    pub(crate) bytes: &'a [u8],
+    pub(crate) payload: &'a [u8],
+}
+
+impl<'a> RawTlv<'a> {
+    pub(crate) fn key(self) -> Result<ElementId, ElementError> {
+        if self.tag == 255 {
+            self.payload
+                .first()
+                .copied()
+                .map(ElementId::Extension)
+                .ok_or(ElementError::MissingExtensionId)
+        } else {
+            Ok(ElementId::Standard(self.tag))
+        }
+    }
+    fn element(self) -> Result<Element<'a>, ElementError> {
+        let id = self.key()?;
+        let payload = if self.tag == 255 {
+            &self.payload[1..]
+        } else {
+            self.payload
+        };
+        Ok(Element { id, payload })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawTlvs<'a> {
+    pub(crate) rest: &'a [u8],
+}
+
+impl<'a> RawTlvs<'a> {
+    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
+        Self { rest: bytes }
+    }
+
+    pub(crate) fn take(&mut self) -> Result<Option<RawTlv<'a>>, ElementError> {
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        let (header, after) = self
+            .rest
+            .split_first_chunk::<2>()
+            .ok_or(ElementError::TruncatedHeader)?;
+        let (payload, tail) = after
+            .split_at_checked(usize::from(header[1]))
+            .ok_or(ElementError::TruncatedPayload)?;
+        let bytes = &self.rest[..payload.len() + 2];
+        self.rest = tail;
+        Ok(Some(RawTlv {
+            tag: header[0],
+            bytes,
+            payload,
+        }))
+    }
+}
+
 /// Fused, fallible information-element iterator.
 #[derive(Clone, Debug)]
 pub struct Elements<'a> {
-    remaining: &'a [u8],
+    raw: RawTlvs<'a>,
 }
 
 impl<'a> Elements<'a> {
     /// Start iterating over a borrowed information-element stream.
     #[must_use = "the returned protocol value is not otherwise applied"]
     pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { remaining: bytes }
-    }
-
-    fn parse_next(&mut self) -> Result<Element<'a>, ElementError> {
-        let (header, rest) = self
-            .remaining
-            .split_first_chunk::<2>()
-            .ok_or(ElementError::TruncatedHeader)?;
-        let (payload, tail) = rest
-            .split_at_checked(usize::from(header[1]))
-            .ok_or(ElementError::TruncatedPayload)?;
-        let element = if header[0] == 255 {
-            let (&id, payload) = payload
-                .split_first()
-                .ok_or(ElementError::MissingExtensionId)?;
-            Element {
-                id: ElementId::Extension(id),
-                payload,
-            }
-        } else {
-            Element {
-                id: ElementId::Standard(header[0]),
-                payload,
-            }
-        };
-        self.remaining = tail;
-        Ok(element)
+        Self {
+            raw: RawTlvs::new(bytes),
+        }
     }
 }
 
@@ -77,14 +114,17 @@ impl<'a> Iterator for Elements<'a> {
     type Item = Result<Element<'a>, ElementError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining.is_empty() {
-            return None;
+        let result = self
+            .raw
+            .take()
+            .and_then(|element| element.map(RawTlv::element).transpose());
+        match result {
+            Ok(element) => element.map(Ok),
+            Err(error) => {
+                self.raw.rest = &[];
+                Some(Err(error))
+            }
         }
-        let result = self.parse_next();
-        if result.is_err() {
-            self.remaining = &[];
-        }
-        Some(result)
     }
 }
 

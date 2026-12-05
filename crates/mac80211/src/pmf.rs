@@ -148,6 +148,47 @@ impl<'a> Notice<'a> {
     }
 }
 
+/// Per-interface rate gate for reportable PMF rejections.
+/// Retain through ordinary interface activity; reset on connection result
+/// or roam, not on every received beacon or link change.
+#[derive(Debug, Default)]
+pub struct NoticeGate {
+    last_beacon_ms: Option<u64>,
+}
+
+impl NoticeGate {
+    /// A fresh interface has never reported an unprotected beacon.
+    #[must_use = "retain the notification gate for the interface lifetime"]
+    pub const fn new() -> Self {
+        Self {
+            last_beacon_ms: None,
+        }
+    }
+
+    /// Reset at a real connection-result or roam transition.
+    pub const fn reset(&mut self) {
+        self.last_beacon_ms = None;
+    }
+
+    /// Admit an exact rejection. Beacon reports are limited to one per ten
+    /// seconds; disconnect reports are independent of the beacon gate.
+    /// Monotonic millisecond timestamps may wrap.
+    #[must_use = "only emit the report if the gate admits it"]
+    pub fn admit(&mut self, notice: Notice<'_>, now_ms: u64) -> bool {
+        if notice.kind() != NoticeKind::Beacon {
+            return true;
+        }
+        if self.last_beacon_ms.is_some_and(|last| {
+            let elapsed = now_ms.wrapping_sub(last);
+            !(10_000..(1_u64 << 63)).contains(&elapsed)
+        }) {
+            return false;
+        }
+        self.last_beacon_ms = Some(now_ms);
+        true
+    }
+}
+
 impl From<management::Error> for Error {
     fn from(error: management::Error) -> Self {
         Self::Header(error)

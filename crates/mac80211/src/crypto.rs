@@ -7,13 +7,15 @@
 //! plaintext extent, and RX replay commits only after complete authentication.
 
 pub mod aead;
+pub(crate) mod secret;
 pub mod tkip;
+pub use secret::{bip_tag, equal};
 
 use core::num::NonZeroU64;
 
 use crate::{
     bip, pmf,
-    rx_fragments::{Domain, Fragment, PacketNumber, Protection, raw::michael_mic},
+    rx_fragments::{Domain, Fragment, PacketNumber, Protection, raw::michael_mic_ref},
     rx_security::{
         self, Algorithm, BipAlgorithm, CapturedKey, KeyEpoch, Keys, MichaelFailure, Proof, Traffic,
     },
@@ -189,13 +191,10 @@ fn valid_length(algorithm: Algorithm, bytes: usize) -> bool {
     }
 }
 
-fn equal(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0, |diff, (a, b)| diff | (a ^ b))
-            == 0
+fn michael_key(material: &[u8], direction: Direction) -> Option<&[u8; 8]> {
+    let tkip: &[u8; 32] = material.try_into().ok()?;
+    let (parts, _) = tkip.as_chunks::<8>();
+    Some(&parts[if direction == Direction::Seal { 2 } else { 3 }])
 }
 
 #[derive(Clone, Copy)]
@@ -261,7 +260,8 @@ impl<P> Engine<P> {
                     .fold(!0, |state, chunk| self.provider.crc32(state, chunk));
                 *icv = (!crc).to_le_bytes();
             }
-            let mut seed = tkip::seed(temporal, transmitter, number);
+            let mut seed = [0; 16];
+            tkip::seed(temporal, transmitter, number, &mut seed);
             let result = self
                 .provider
                 .arc4(&seed, body, icv)
@@ -386,7 +386,6 @@ impl<P> Engine<P> {
     /// Incomplete or mixed fragment sequence, stale key, malformed extent,
     /// replay or Michael mismatch.
     pub fn finish<K: AsRef<[u8]>>(
-        &mut self,
         keys: &mut Keys<K>,
         opened: impl IntoIterator<Item = Opened>,
         first_frame: Frame<'_>,
@@ -440,15 +439,10 @@ impl<P> Engine<P> {
             let bytes = total.checked_sub(8).ok_or(Error::Invalid)?;
             let received = plaintext.read::<8>(bytes).map_err(|_| Error::Invalid)?;
             let payload = plaintext.range(0, bytes).map_err(|_| Error::Invalid)?;
-            let mut mic_key: [u8; 8] = keys
-                .material(epoch.identity())?
-                .as_ref()
-                .get(24..32)
-                .ok_or(Error::Invalid)?
-                .try_into()
-                .map_err(|_| Error::Invalid)?;
-            let expected = michael_mic(mic_key, first_frame, payload).map_err(|_| Error::Invalid);
-            self.provider.erase(&mut mic_key);
+            let mic_key = michael_key(keys.material(epoch.identity())?.as_ref(), Direction::Open)
+                .ok_or(Error::Invalid)?;
+            let expected =
+                michael_mic_ref(mic_key, first_frame, payload).map_err(|_| Error::Invalid);
             if !equal(&expected?, &received) {
                 return Err(Error::Michael(
                     keys.michael_failure(ticket, addresses.transmitter)?,
@@ -468,7 +462,6 @@ impl<P> Engine<P> {
     /// # Errors
     /// Invalid/stale key, non-host TX scope, or malformed header.
     pub fn tx_michael<K: AsRef<[u8]>>(
-        &mut self,
         keys: &Keys<K>,
         epoch: KeyEpoch,
         frame: Frame<'_>,
@@ -481,16 +474,9 @@ impl<P> Engine<P> {
             return Err(Error::Invalid);
         }
         keys.check_epoch(epoch)?;
-        let mut key: [u8; 8] = keys
-            .material(epoch.identity())?
-            .as_ref()
-            .get(16..24)
-            .ok_or(Error::Invalid)?
-            .try_into()
-            .map_err(|_| Error::Invalid)?;
-        let result = michael_mic(key, frame, payload).map_err(|_| Error::Invalid);
-        self.provider.erase(&mut key);
-        result
+        let key = michael_key(keys.material(epoch.identity())?.as_ref(), Direction::Seal)
+            .ok_or(Error::Invalid)?;
+        michael_mic_ref(key, frame, payload).map_err(|_| Error::Invalid)
     }
 
     /// Encrypt an MPDU using the key table's exclusively host-owned PN space.

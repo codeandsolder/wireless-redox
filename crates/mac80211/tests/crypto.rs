@@ -25,6 +25,7 @@ const DOMAIN: Domain = Domain {
 struct Primitive {
     fail: bool,
     calls: usize,
+    erased: Vec<usize>,
 }
 
 impl Provider<Vec<u8>> for Primitive {
@@ -74,6 +75,7 @@ impl Provider<Vec<u8>> for Primitive {
     }
 
     fn erase(&mut self, bytes: &mut [u8]) {
+        self.erased.push(bytes.len());
         bytes.fill(0);
     }
 }
@@ -178,7 +180,7 @@ fn failed_authentication_erases_spans_without_advancing_replay() -> Result<(), S
     let rx = receive(&keys, algorithm, pn(1)?)?;
     let mut engine = Engine::new(Primitive {
         fail: true,
-        calls: 0,
+        ..Primitive::default()
     });
     assert!(matches!(
         engine.open_mpdu(
@@ -214,7 +216,12 @@ fn failed_authentication_erases_spans_without_advancing_replay() -> Result<(), S
         Some(pn(0)?)
     );
     let spans: &[&[u8]] = &[&body1, &body2];
-    let admitted = check(engine.finish(&mut keys, [opened], frame, check(Span::new(spans))?))?;
+    let admitted = check(Engine::<Primitive>::finish(
+        &mut keys,
+        [opened],
+        frame,
+        check(Span::new(spans))?,
+    ))?;
     assert_eq!(admitted.proof.range(), (pn(1)?, pn(1)?));
     assert_eq!(admitted.payload_bytes, 5);
     assert!(matches!(
@@ -263,13 +270,15 @@ fn fragmented_ae_admission_is_all_or_nothing_and_epoch_bound() -> Result<(), Str
         &mut tag,
     ))?;
     assert!(matches!(
-        engine.finish(&mut keys, [incomplete], first, Span::linear(&body1)),
+        Engine::<Primitive>::finish(&mut keys, [incomplete], first, Span::linear(&body1)),
         Err(Error::Invalid)
     ));
     let opened = [opened1, opened2];
     let spans: &[&[u8]] = &[&body1, &body2];
     let plaintext = check(Span::new(spans))?;
-    let admitted = check(engine.finish(&mut keys, opened, first, plaintext))?;
+    let admitted = check(Engine::<Primitive>::finish(
+        &mut keys, opened, first, plaintext,
+    ))?;
     assert_eq!(admitted.proof.range(), (pn(10)?, pn(11)?));
     let late_header = header(0x4008, 0x120);
     let late_frame = check(Frame::parse(&late_header))?;
@@ -284,7 +293,7 @@ fn fragmented_ae_admission_is_all_or_nothing_and_epoch_bound() -> Result<(), Str
     let operation = check(keys.reprogram_quiesced(epoch.identity()))?;
     check(keys.finish_install(operation, Outcome::Accepted))?;
     assert!(matches!(
-        engine.finish(&mut keys, [late], late_frame, Span::linear(&body1)),
+        Engine::<Primitive>::finish(&mut keys, [late], late_frame, Span::linear(&body1)),
         Err(Error::Security(_))
     ));
     Ok(())
@@ -316,7 +325,7 @@ fn tkip_icv_is_not_michael_authentication() -> Result<(), String> {
     ))?;
     let spans: &[&[u8]] = &[&data, &mic];
     assert!(matches!(
-        engine.finish(&mut keys, [opened], frame, check(Span::new(spans))?),
+        Engine::<Primitive>::finish(&mut keys, [opened], frame, check(Span::new(spans))?),
         Err(Error::Michael(_))
     ));
     assert_eq!(check(keys.floor(epoch.identity(), Traffic::NonQos))?, None);
@@ -334,7 +343,12 @@ fn tkip_icv_is_not_michael_authentication() -> Result<(), String> {
         &mut crc.to_le_bytes(),
     ))?;
     let spans: &[&[u8]] = &[&data, &mic];
-    let admitted = check(engine.finish(&mut keys, [opened], frame, check(Span::new(spans))?))?;
+    let admitted = check(Engine::<Primitive>::finish(
+        &mut keys,
+        [opened],
+        frame,
+        check(Span::new(spans))?,
+    ))?;
     assert_eq!(admitted.payload_bytes, 4);
     assert_eq!(admitted.proof.range(), (pn(1)?, pn(1)?));
     let mut bad = [0; 4];
@@ -370,7 +384,7 @@ fn transmit_numbers_are_exclusive_burned_and_contiguous_across_fragments() -> Re
     let mut tag = [0; 8];
     let mut engine = Engine::new(Primitive {
         fail: true,
-        calls: 0,
+        ..Primitive::default()
     });
     assert!(
         engine
@@ -439,7 +453,7 @@ fn management_traits_dispatch_without_relaxing_authentication() -> Result<(), St
     );
     let mut engine = Engine::new(Primitive {
         fail: true,
-        calls: 0,
+        ..Primitive::default()
     });
     assert!(
         engine
@@ -494,12 +508,134 @@ fn group_scope_requires_exact_link_incarnation() -> Result<(), String> {
     ));
     rx.link_generation = link;
     let opened = check(engine.open_mpdu(&keys, rx, frame, iv, &mut [&mut body], &mut tag))?;
-    let admitted = check(engine.finish(&mut keys, [opened], frame, Span::linear(&body)))?;
+    let admitted = check(Engine::<Primitive>::finish(
+        &mut keys,
+        [opened],
+        frame,
+        Span::linear(&body),
+    ))?;
     assert_eq!(admitted.proof.range(), (pn(1)?, pn(1)?));
     assert_eq!(
         check(keys.floor(epoch.identity(), Traffic::NonQos))?,
         Some(pn(1)?)
     );
     assert_eq!(engine.into_provider().calls, 1);
+    Ok(())
+}
+
+#[test]
+fn secret_comparison_has_exact_public_length_contract() {
+    use wireless_mac80211::crypto::{bip_tag, equal};
+    for width in [0, 1, 4, 7, 8, 15, 16, 24, 31, 32, 33, 64] {
+        let expected = [0x6d; 64];
+        let mut received = expected;
+        assert!(equal(&expected[..width], &received[..width]));
+        if width != 0 {
+            for index in 0..width {
+                received[index] ^= 0x80;
+                assert!(!equal(&expected[..width], &received[..width]));
+                received[index] ^= 0x80;
+            }
+            assert!(!equal(&expected[..width], &received[..width - 1]));
+        }
+    }
+    let expected = [0x55; 16];
+    for width in 0..=17 {
+        for received in 0..=17 {
+            let bytes = [0x55; 17];
+            assert_eq!(
+                bip_tag(&expected, &bytes[..received], width),
+                matches!(width, 8 | 16) && received == width
+            );
+        }
+    }
+    for width in [8, 16] {
+        let mut actual = expected;
+        for i in [0, width - 1] {
+            actual[i] ^= 1;
+            assert!(!bip_tag(&expected, &actual[..width], width));
+            actual[i] ^= 1;
+        }
+    }
+}
+
+#[test]
+fn tkip_primitive_failure_clears_seed_and_writable_spans() -> Result<(), String> {
+    let mut keys = Keys::new(SCOPE, false);
+    let epoch = install(&mut keys, Algorithm::Tkip)?;
+    let bytes = header(0x4008, 0);
+    let frame = check(Frame::parse(&bytes))?;
+    let rx = receive(&keys, Algorithm::Tkip, pn(1)?)?;
+    let mut engine = Engine::new(Primitive {
+        fail: true,
+        ..Primitive::default()
+    });
+    let iv = [0, 0x20, 1, 0x20, 0, 0, 0, 0];
+    let mut body = [0x55; 6];
+    let mut tag = [0xaa; 4];
+    assert!(matches!(
+        engine.open_mpdu(&keys, rx, frame, iv, &mut [&mut body], &mut tag),
+        Err(Error::Primitive(()))
+    ));
+    assert_eq!(body, [0; 6]);
+    assert_eq!(tag, [0; 4]);
+    assert_eq!(check(keys.floor(epoch.identity(), Traffic::NonQos))?, None);
+    assert_eq!(engine.into_provider().erased, [16, 6, 4]);
+    Ok(())
+}
+
+#[test]
+fn tkip_michael_uses_distinct_transmit_and_receive_keys() -> Result<(), String> {
+    let algorithm = Algorithm::Tkip;
+    let mut keys = Keys::new_software(SCOPE, false);
+    let mut material = vec![0x31; algorithm.key_bytes()];
+    material[16..24].fill(0x42);
+    material[24..32].fill(0x73);
+    let mut key = Some(material);
+    let mut retired = None;
+    let Install::Program(operation) =
+        check(keys.stage(0, algorithm, None, &mut key, &mut retired))?
+    else {
+        return Err("unexpected reinstall".to_owned());
+    };
+    check(keys.finish_install(operation, Outcome::Accepted))?;
+    let epoch = keys.epoch(0).ok_or("missing epoch")?;
+    let bytes = header(0x4008, 0);
+    let frame = check(Frame::parse(&bytes))?;
+    let mut data = [1, 2, 3, 4];
+    let engine = Engine::new(Primitive::default());
+    let tx = check(Engine::<Primitive>::tx_michael(
+        &keys,
+        epoch,
+        frame,
+        Span::linear(&data),
+    ))?;
+    assert_eq!(
+        tx,
+        check(michael_mic([0x42; 8], frame, Span::linear(&data)))?
+    );
+    let mut mic = check(michael_mic([0x73; 8], frame, Span::linear(&data)))?;
+    assert_ne!(tx, mic);
+    let mut primitive = engine.into_provider();
+    let initial = primitive.crc32(!0, &data);
+    let crc = !primitive.crc32(initial, &mic);
+    let mut engine = Engine::new(primitive);
+    let rx = receive(&keys, algorithm, pn(1)?)?;
+    let opened = check(engine.open_mpdu(
+        &keys,
+        rx,
+        frame,
+        [0, 0x20, 1, 0x20, 0, 0, 0, 0],
+        &mut [&mut data, &mut mic],
+        &mut crc.to_le_bytes(),
+    ))?;
+    let spans: &[&[u8]] = &[&data, &mic];
+    let admitted = check(Engine::<Primitive>::finish(
+        &mut keys,
+        [opened],
+        frame,
+        check(Span::new(spans))?,
+    ))?;
+    assert_eq!(admitted.payload_bytes, 4);
     Ok(())
 }

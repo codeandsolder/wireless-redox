@@ -411,3 +411,48 @@ fn shared_hardware_replay_domain_tracks_overlapping_pairwise_keys() -> Result<()
     check(keys.finish_remove(remove, Outcome::Accepted))?;
     Ok(())
 }
+
+#[test]
+fn receive_only_tkip_reinstall_checks_exact_rx_half_and_preserves_owners() -> Result<(), String> {
+    let mut keys = Keys::new(
+        Scope::Group {
+            peer: NonZeroU64::MIN,
+            link: NonZeroU64::MIN,
+        },
+        true,
+    );
+    let identity = install(&mut keys, 3, Algorithm::Tkip, 1, None)?;
+    let _proof = check(keys.commit_authenticated(check(keys.preflight(
+        identity,
+        Traffic::NonQos,
+        &[pn(17)?],
+    ))?))?;
+    let mut retired = None;
+    for offset in 16..32 {
+        let mut bytes = vec![1; 32];
+        bytes[offset] ^= 0x80;
+        let mut proposed = Some(bytes.clone());
+        let expected = if offset < 24 {
+            Ok(Install::Existing(identity))
+        } else {
+            Err(Error::KeyReuse)
+        };
+        assert_eq!(
+            keys.stage(3, Algorithm::Tkip, None, &mut proposed, &mut retired),
+            expected
+        );
+        assert_eq!(proposed, Some(bytes));
+        assert!(retired.is_none());
+        assert_eq!(check(keys.floor(identity, Traffic::NonQos))?, Some(pn(17)?));
+    }
+    for length in [24, 31, 33] {
+        let mut proposed = Some(vec![1; length]);
+        assert_eq!(
+            keys.stage(3, Algorithm::Tkip, None, &mut proposed, &mut retired),
+            Err(Error::InvalidMaterial)
+        );
+        assert_eq!(proposed, Some(vec![1; length]));
+        assert!(retired.is_none());
+    }
+    Ok(())
+}
