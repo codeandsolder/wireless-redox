@@ -853,7 +853,7 @@ metadata, so only agreed 20 MHz allocations are emitted. Wider B1 words
 remain available in telemetry without fabricated channel placement.
 Current radiotap HE reserves TB data6 bits 5..7, despite older Linux
 definitions. The monitor oracle checks 4096 HE-MU vectors using the
-original masks and independently verified UL/DL correction. Physical monitor capture qualification, transformed-body reconstruction where evidence permits, native monitor netdev registration and scheduling of the process-context control owner, and hardware FCS/RSSI qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
+original masks and independently verified UL/DL correction. Physical monitor capture qualification, transformed-body reconstruction where evidence permits, platform wiphy registration, regulatory configuration, ordered VDEV ingress drainage, and hardware FCS/RSSI qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
 descriptor structures, masks and capture extent definitions from pinned
 backports-7.2 and compares 102,400 vectors plus 64 embedded references.
 Firmware does not provide an ID generation, so rotation reduces immediate
@@ -933,9 +933,27 @@ tokens, polls without waiting under RTNL or the HIF mutex, and uses the
 original five-second VDEV response timeout with exact-ticket revalidation.
 Credit exhaustion is retryable. A timeout requires fenced recovery, not
 speculative deletion. Channel changes use a fresh session after retirement;
-in-place retuning is not yet implemented. The caller still owns registration,
-worker scheduling and regulatory/channel authorization.
+in-place retuning is not yet implemented. The caller still owns wiphy registration and regulatory/channel authorization.
 
+
+The shared Linux netdev bridge now registers the receive-only monitor role
+on the original wiphy (radiotap type, no Ethernet header translation, no
+unqualified injection). The process-context owner retains the original
+registration Arc, HIF and control session. Administrative open queues
+configuration rather than asserting readiness; carrier follows the exact
+capture binding. Stop immediately closes the host binding and schedules
+firmware teardown without joining work under RTNL. Reopen is blocked until
+the old VDEV is retired. A unique HTC wake registration notifies the
+monitor worker on VDEV/filter transitions, responses and faults. Active
+capture has no polling timer; CE/credit backpressure retries are bounded,
+and the actual response deadline is used. Work scheduled by the worker
+cannot postpone an earlier raced interrupt wakeup. Ordered dependent
+ingress drain is explicitly requested and only the exact completion can
+authorize release. Recovery closes scheduling before HIF shutdown, joins
+outside RTNL, consumes an exact HIF-drained witness before retiring the
+unpublished session, then unregisters before platform release. The
+platform must retain the original registered wiphy/module, perform
+ordered dependent drainage, and supply authorized channel configuration.
 
 LMAC worker bindings own the descriptor allocation and retain both
 coherent pointer tables. Each host pointer slot has a single writer.

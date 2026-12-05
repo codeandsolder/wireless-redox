@@ -5,6 +5,8 @@
 //! This adapter owns the actual HTC, CE, NAPI, datapath and group resources,
 //! so a successful shutdown cannot skip those owners or release their IRQ
 //! domain while callbacks or coherent allocations remain.
+//! Advance recovery from process context outside RTNL, wiphy, HIF and
+//! upper callback locks: the monitor worker may be waiting for RTNL.
 
 use core::mem::ManuallyDrop;
 use kernel::{prelude::*, sync::Arc};
@@ -17,7 +19,8 @@ use wireless_ath12k::{
 };
 
 use super::{
-    firmware_memory, hif_start, htc, peer_group, platform_resources, remoteproc, wlfw, wlfw_group,
+    firmware_memory, hif_start, htc, monitor_netdev, peer_group, platform_resources, remoteproc,
+    wlfw, wlfw_group,
 };
 
 /// Bus-specific resources and callbacks not owned by CE/NAPI.
@@ -40,6 +43,7 @@ pub(crate) trait Platform {
 pub(crate) struct Parts<P: htc::Protocol> {
     pub qmi: Option<Arc<dyn wlfw::Callbacks<P>>>,
     pub hif: Option<hif_start::Owner<P>>,
+    pub monitor: Option<Arc<dyn monitor_netdev::Callbacks<P>>>,
 }
 
 impl<P: htc::Protocol> Parts<P> {
@@ -47,6 +51,10 @@ impl<P: htc::Protocol> Parts<P> {
         self.hif
             .as_ref()
             .is_none_or(|hif| hif.boot() == firmware.boot() && hif.uses_group(&shared.wlfw))
+            && self.monitor.as_ref().is_none_or(|monitor| {
+                monitor.boot() == firmware.boot()
+                    && self.hif.as_ref().is_some_and(|hif| monitor.uses(hif))
+            })
     }
 }
 
@@ -78,6 +86,9 @@ impl<B: Platform, P: htc::Protocol> Device<B, P> {
     }
 
     fn close(&mut self) -> Result {
+        if let Some(monitor) = &self.parts.monitor {
+            monitor.close();
+        }
         if let Some(qmi) = &self.parts.qmi {
             qmi.close();
         }
@@ -95,6 +106,9 @@ impl<B: Platform, P: htc::Protocol> Device<B, P> {
     }
 
     fn join(&mut self) -> Result {
+        if let Some(monitor) = &self.parts.monitor {
+            monitor.join()?;
+        }
         if let Some(qmi) = &self.parts.qmi {
             qmi.join()?;
         }
@@ -138,8 +152,16 @@ impl<B: Platform, P: htc::Protocol> DeviceOps for Device<B, P> {
         if !proof.contains(self.boot()) {
             return Err(EINVAL);
         }
-        if let Some(hif) = &self.parts.hif {
-            hif.drain(proof)?;
+        let drained = self
+            .parts
+            .hif
+            .as_ref()
+            .map(|hif| hif.drain(proof))
+            .transpose()?;
+        if let Some(monitor) = &self.parts.monitor {
+            // The original HIF has already joined NAPI and drained its
+            // binding; now discard unpublished session ownership.
+            monitor.drain(drained.as_ref().ok_or(EINVAL)?)?;
         }
         self.platform.drain(proof)
     }
@@ -151,6 +173,12 @@ impl<B: Platform, P: htc::Protocol> DeviceOps for Device<B, P> {
         if self.released {
             return Ok(());
         }
+        // The group proof includes HIF drain and monitor-router retirement.
+        // Unregister the original wiphy child before releasing platform resources.
+        if let Some(monitor) = &self.parts.monitor {
+            monitor.release(proof)?;
+        }
+        drop(self.parts.monitor.take());
         // The HIF releases its native NAPI and CE registrations before
         // releasing the actual interrupt domain.
         drop(self.parts.qmi.take());

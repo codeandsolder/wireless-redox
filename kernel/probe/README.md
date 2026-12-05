@@ -160,9 +160,9 @@ MSDU status records, original decap formats and per-MPDU errors. Monitor
 default-status filter is published during startup. The live HTC controller
 exposes transactional full-capture, status-only and disable selections;
 full capture requires an exact up monitor VDEV. Filter publication is not
-a firmware acknowledgment or DMA fence. Actual native interface
-registration, scheduling of the process-context control owner and physical
-capture qualification remain separate work. The native sink receives a bounded radiotap prefix
+a firmware acknowledgment or DMA fence. Actual platform wiphy registration, regulatory configuration, ordered
+VDEV ingress drainage and physical capture qualification remain separate
+work. The native sink receives a bounded radiotap prefix
 and a scatter-backed MAC view for qualified raw or native-Wi-Fi captures.
 Native reconstruction restores validated full MPDU-start header fields,
 without copying bodies or manufacturing FCS. Native layout, FCS convention
@@ -191,9 +191,18 @@ pending DMA reservation, and returns a retry or exact response deadline rather
 than waiting with RTNL or HIF locked. Close drains the binding and cancels
 unpublished opening commands before the STOP/DOWN/status/DELETE sequence.
 Acknowledged deletion still requires dependent drain before identifier reuse.
-The owner is instantiated by the probe typecheck; netdev registration and a
-platform worker to drive its progress remain outside this adapter. Retuning
-currently requires retirement and a new session.
+The shared Linux netdev ABI registers a receive-only radiotap endpoint
+on the original wiphy. The native worker drives the original HIF under
+RTNL; administrative stop closes delivery immediately and never waits on
+firmware or joins work. HTC wake registration drives relevant command
+and response transitions, and active capture does not poll. Exact
+retirement requests go to the platform's dependent-drain owner. Recovery
+closes and joins the monitor worker before HIF retirement, consumes the
+original HIF-drained witness to discard pending session ownership, and
+unregisters after group drain. Both shared netdev consumers are compiled
+by the probe targets. The platform still supplies the registered wiphy,
+regulatory configuration and ordered VDEV drain. Retuning currently
+requires retirement and a new session.
 
 
 ## MT7925 Linux adapter

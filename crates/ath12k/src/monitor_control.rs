@@ -256,3 +256,109 @@ const NO_MBSSID: Mbssid = Mbssid {
     flags: 0,
     transmitting_vdev: 0,
 };
+
+/// Host administrative state, independent of the authoritative firmware lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Interface {
+    /// Registered but no session is retained.
+    Down,
+    /// Administrative open accepted; firmware is being configured.
+    Opening,
+    /// The current session has a live capture binding.
+    Active,
+    /// Administrative stop accepted; finish or cancel original commands.
+    Closing,
+    /// Firmware deletion is complete; dependent ingress still needs drainage.
+    AwaitDrain(VifTarget),
+    /// The exact original dependent owners have drained; release the identity.
+    Release(VifTarget),
+    /// An uncertain session is retained for fenced recovery.
+    Failed,
+    /// Registration admission is permanently closed.
+    Removed,
+}
+
+/// Administrative transition error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InterfaceError {
+    /// Previous activation has not retired or registration is closed.
+    Busy,
+    /// The event does not match the current administrative state.
+    State,
+}
+
+impl Interface {
+    /// Accept open only after the previous session has completely retired.
+    /// # Errors
+    /// Closing, drainage, active, failed or removed interface.
+    pub fn open(&mut self) -> Result<(), InterfaceError> {
+        if *self != Self::Down {
+            return Err(InterfaceError::Busy);
+        }
+        *self = Self::Opening;
+        Ok(())
+    }
+
+    /// Stop is monotonic for the current session, including before reserve.
+    pub const fn stop(&mut self) {
+        if matches!(self, Self::Opening | Self::Active) {
+            *self = Self::Closing;
+        }
+    }
+
+    /// Reflect actual binding availability without reviving a closed session.
+    /// # Errors
+    /// Administrative stop or removal already won.
+    pub const fn binding(&mut self, active: bool) -> Result<(), InterfaceError> {
+        if !matches!(self, Self::Opening | Self::Active) {
+            return Err(InterfaceError::State);
+        }
+        *self = if active { Self::Active } else { Self::Opening };
+        Ok(())
+    }
+
+    /// Wait for explicit drainage of the deleted original incarnation.
+    /// # Errors
+    /// Retirement was not requested.
+    pub fn await_drain(&mut self, target: VifTarget) -> Result<(), InterfaceError> {
+        if *self != Self::Closing {
+            return Err(InterfaceError::State);
+        }
+        *self = Self::AwaitDrain(target);
+        Ok(())
+    }
+
+    /// Accept only the exact retirement identity, never a reusable VDEV ID.
+    /// # Errors
+    /// No matching dependent-drain request.
+    pub fn drained(&mut self, target: VifTarget) -> Result<(), InterfaceError> {
+        if *self != Self::AwaitDrain(target) {
+            return Err(InterfaceError::State);
+        }
+        *self = Self::Release(target);
+        Ok(())
+    }
+
+    /// Complete normal teardown only after no session remains.
+    /// # Errors
+    /// The administrative state is not retiring.
+    pub fn retired(&mut self, target: Option<VifTarget>) -> Result<(), InterfaceError> {
+        match (*self, target) {
+            (Self::Closing, None) => {}
+            (Self::Release(expected), Some(target)) if expected == target => {}
+            _ => return Err(InterfaceError::State),
+        }
+        *self = Self::Down;
+        Ok(())
+    }
+
+    /// Retain the uncertain session until fenced recovery.
+    pub const fn fail(&mut self) {
+        *self = Self::Failed;
+    }
+
+    /// Permanently close the original registered interface.
+    pub const fn remove(&mut self) {
+        *self = Self::Removed;
+    }
+}
