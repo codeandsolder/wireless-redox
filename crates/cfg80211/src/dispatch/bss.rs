@@ -3,11 +3,15 @@
 //!
 //! The caller serializes cache mutation. Each transmitted frame has exactly
 //! one owner; named probe entries borrow beacon IEs from their original hidden
-//! beacon record. See pinned backports 7.2 net/wireless/scan.c.
+//! beacon record. Reconstructed advertisements own only their IE allocation
+//! and pin the precise received source revision independently. See pinned backports 7.2 net/wireless/scan.c.
 
+mod profile;
 use super::{Error, Result, station::BssSelection};
 use crate::inventory::WiphyId;
 use core::num::{NonZeroU64, NonZeroUsize};
+pub use profile::{Advertisement, Origin, Provenance, Source};
+use profile::{Archive, FrameOrigin};
 use wireless_ieee80211::{
     discovery::{Kind, Observation, Ssid},
     element::{ElementId, Elements},
@@ -59,11 +63,11 @@ enum Name {
 }
 
 impl Name {
-    fn from_observation(obs: &Observation<'_>) -> Result<Self> {
-        match obs.ssid {
+    fn from_parts(ssid: Ssid<'_>, ies: &[u8]) -> Result<Self> {
+        match ssid {
             Ssid::Missing => Ok(Self::Missing),
             Ssid::Hidden => {
-                let length = Elements::new(obs.ies)
+                let length = Elements::new(ies)
                     .filter_map(core::result::Result::ok)
                     .find(|e| e.id == ElementId::Standard(0))
                     .map_or(0, |e| e.payload.len());
@@ -126,12 +130,28 @@ pub struct Metadata {
 struct Frame<T> {
     owner: T,
     metadata: Metadata,
+    origin: FrameOrigin,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Fixed {
     capability: u16,
     interval_tu: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Key {
+    bssid: [u8; 6],
+    name: Name,
+    kind: Kind,
+    fixed: Fixed,
+}
+
+fn compatible(a: Option<Id>, b: Option<Id>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
 }
 
 #[derive(Debug)]
@@ -145,8 +165,13 @@ struct Entry<T> {
     holds: u32,
     /// A probe-only entry may reference a separate hidden beacon.
     parent: Option<Id>,
-    /// Published child records prevent removal of their original beacon.
+    /// Original nontransmitted membership survives an exact direct update,
+    /// independently of the per-frame source revision references.
+    transmitted: Option<Id>,
+    /// Hidden children and nontransmitted member records pin this record.
     children: usize,
+    /// Intrusive temporary reachability stack, cleared before returning.
+    walk: Option<usize>,
     previous: Option<NonZeroUsize>,
     next: Option<NonZeroUsize>,
     beacon: Option<Frame<T>>,
@@ -166,6 +191,28 @@ impl<T> Entry<T> {
         !self.removable() || recent(now, self.last.seen_ms)
     }
 
+    const fn frame(&self, kind: Kind) -> Option<&Frame<T>> {
+        match kind {
+            Kind::Beacon => self.beacon.as_ref(),
+            Kind::ProbeResponse => self.probe.as_ref(),
+        }
+    }
+
+    const fn frame_mut(&mut self, kind: Kind) -> &mut Option<Frame<T>> {
+        match kind {
+            Kind::Beacon => &mut self.beacon,
+            Kind::ProbeResponse => &mut self.probe,
+        }
+    }
+
+    const fn profile_parent(&self) -> Option<Id> {
+        self.transmitted
+    }
+
+    const fn parents(&self) -> [Option<Id>; 2] {
+        [self.parent, self.transmitted]
+    }
+
     fn retire(self) -> Retired<T> {
         Retired {
             first: self.beacon.map(|f| f.owner),
@@ -176,13 +223,48 @@ impl<T> Entry<T> {
 
 /// Caller-allocated slot. The cache alone publishes and retires it.
 #[derive(Debug)]
-pub struct Slot<T>(Option<Entry<T>>);
+pub struct Slot<T>(Contents<T>);
+
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "caller-owned fixed slots share the same bounded capacity for live records and archived direct revisions; boxing would allocate under the cache lock"
+)]
+enum Contents<T> {
+    Empty,
+    Live(Entry<T>),
+    Archived(Archive<T>),
+}
+
+impl<T> Contents<T> {
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    const fn as_ref(&self) -> Option<&Entry<T>> {
+        match self {
+            Self::Live(entry) => Some(entry),
+            _ => None,
+        }
+    }
+
+    const fn as_mut(&mut self) -> Option<&mut Entry<T>> {
+        match self {
+            Self::Live(entry) => Some(entry),
+            _ => None,
+        }
+    }
+
+    const fn reclaimable(&self) -> bool {
+        matches!(self, Self::Archived(archive) if archive.frame.origin.unreferenced())
+    }
+}
 
 impl<T> Slot<T> {
     /// Empty slot, with no frame owner.
     #[must_use = "retain the original empty storage"]
     pub const fn empty() -> Self {
-        Self(None)
+        Self(Contents::Empty)
     }
 }
 
@@ -198,18 +280,21 @@ pub struct View<'a> {
     /// Most recently accepted beacon interval.
     pub interval_tu: u16,
     /// Preferred observation (probe response when present).
-    pub preferred: Observation<'a>,
+    pub preferred: Advertisement<'a>,
     /// Separate retained beacon, possibly borrowed from its hidden parent.
-    pub beacon: Option<Observation<'a>>,
+    pub beacon: Option<Advertisement<'a>>,
     /// Exact original hidden-beacon record, when this is a probe member.
     pub hidden_beacon: Option<Id>,
+    /// Exact transmitting record membership, also retained across direct
+    /// observations of this BSS. Distinct from a hidden-beacon relation.
+    pub transmitted_bss: Option<Id>,
     /// Whether a probe response is retained.
     pub has_probe: bool,
     /// Whether an association owner holds this record.
     pub held: bool,
 }
 
-/// Retired/replaced frame owners. The caller drops or recycles them after
+/// Retired/replaced direct frame or derived IE owners. The caller drops or recycles them after
 /// releasing the cache lock.
 #[derive(Debug)]
 pub struct Retired<T> {
@@ -243,10 +328,15 @@ pub struct Update<T> {
 pub struct Counters {
     wiphy: WiphyId,
     serial: u64,
+    revision: u64,
     generation: u32,
 }
 
 /// BSS database for one wiphy, owning its allocation container.
+///
+/// Slots hold either a live record or a retained historical source revision.
+/// Historical sources consume the same bounded capacity, but are never
+/// visible as separate BSS records.
 #[derive(Debug)]
 pub struct Cache<T, S> {
     counters: Counters,
@@ -280,6 +370,7 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             Counters {
                 wiphy,
                 serial: 0,
+                revision: 0,
                 generation: 0,
             },
             slots,
@@ -295,7 +386,7 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         counters: Counters,
         slots: S,
     ) -> core::result::Result<Self, (Error, Counters, S)> {
-        if slots.as_ref().is_empty() || slots.as_ref().iter().any(|s| s.0.is_some()) {
+        if slots.as_ref().is_empty() || slots.as_ref().iter().any(|s| !s.0.is_empty()) {
             return Err((Error::INVALID, counters, slots));
         }
         Ok(Self {
@@ -363,16 +454,45 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         self.counters.generation = self.counters.generation.wrapping_add(1);
     }
 
+    fn entry_mut(&mut self, id: Id) -> Option<&mut Entry<T>> {
+        self.slots
+            .as_mut()
+            .get_mut(id.slot)?
+            .0
+            .as_mut()
+            .filter(|e| e.id == id)
+    }
+
     fn retire_at(&mut self, index: usize) -> Option<Retired<T>> {
-        let entry = self.slots.as_ref().get(index)?.0.as_ref()?;
+        let contents = &self.slots.as_ref().get(index)?.0;
+        if contents.reclaimable() {
+            if let Contents::Archived(archive) =
+                core::mem::replace(&mut self.slots.as_mut()[index].0, Contents::Empty)
+            {
+                return Some(Retired {
+                    first: Some(archive.frame.owner),
+                    second: None,
+                });
+            }
+            return None;
+        }
+        let entry = contents.as_ref()?;
         if !entry.removable() {
             return None;
         }
-        let (previous, next) = (entry.previous, entry.next);
-        if let Some(parent) = entry.parent {
-            let parent_index = self.find(parent)?;
-            let root = self.slots.as_mut().get_mut(parent_index)?.0.as_mut()?;
-            root.children = root.children.checked_sub(1)?;
+        let (previous, next, parents) = (entry.previous, entry.next, entry.parents());
+        let Contents::Live(entry) =
+            core::mem::replace(&mut self.slots.as_mut()[index].0, Contents::Empty)
+        else {
+            return None;
+        };
+        for frame in entry.beacon.iter().chain(entry.probe.iter()) {
+            self.unpin(frame.origin);
+        }
+        for parent in parents.into_iter().flatten() {
+            if let Some(parent) = self.entry_mut(parent) {
+                parent.children -= 1;
+            }
         }
         if let Some(previous) = previous {
             self.linked_mut(previous)?.next = next;
@@ -384,7 +504,6 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         } else {
             self.tail = previous;
         }
-        let entry = self.slots.as_mut().get_mut(index)?.0.take()?;
         Some(entry.retire())
     }
 
@@ -408,30 +527,56 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         if super::attributes::primary(metadata.frequency_khz).is_err() {
             return Err((Error::INVALID, owner));
         }
-        let name = match Name::from_observation(&parsed) {
+        let name = match Name::from_parts(parsed.ssid, parsed.ies) {
             Ok(n) => n,
             Err(e) => return Err((e, owner)),
         };
-        let bssid = parsed.bssid;
-        let kind = parsed.kind;
-        let fixed = Fixed {
-            capability: parsed.capability,
-            interval_tu: parsed.interval_tu,
+        let Some(revision) = self
+            .counters
+            .revision
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+        else {
+            return Err((Error::NO_SPACE, owner));
         };
+        let key = Key {
+            bssid: parsed.bssid,
+            name,
+            kind: parsed.kind,
+            fixed: Fixed {
+                capability: parsed.capability,
+                interval_tu: parsed.interval_tu,
+            },
+        };
+        let result = self.admit(
+            key,
+            Frame {
+                owner,
+                metadata,
+                origin: FrameOrigin::Direct { revision, refs: 0 },
+            },
+        )?;
+        self.counters.revision = revision.get();
+        Ok(result)
+    }
+
+    fn admit(&mut self, key: Key, frame: Frame<T>) -> core::result::Result<Update<T>, (Error, T)> {
+        let metadata = frame.metadata;
         let frequency = metadata.frequency_khz;
         if let Some(index) = self.slots.as_ref().iter().position(|s| {
             s.0.as_ref()
-                .is_some_and(|e| e.same_radio(bssid, frequency) && e.name == name)
+                .is_some_and(|e| e.same_radio(key.bssid, frequency) && e.name == key.name)
         }) {
-            return self.replace_frame(index, kind, fixed, owner, metadata);
+            return self.replace_frame(index, key, frame);
         }
-        let parent = if kind == Kind::ProbeResponse {
-            self.hidden_parent(bssid, frequency, name)
+        let source = frame.origin.provenance().map(|p| p.source.id);
+        let parent = if key.kind == Kind::ProbeResponse {
+            self.hidden_parent(key.bssid, frequency, key.name, source)
         } else {
             None
         };
-        let Some(index) = self.insertion_slot(metadata.seen_ms, parent) else {
-            return Err((Error::NO_SPACE, owner));
+        let Some(index) = self.insertion_slot(metadata.seen_ms, [parent, source]) else {
+            return Err((Error::NO_SPACE, frame.owner));
         };
         let Some(serial) = self
             .counters
@@ -439,18 +584,18 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             .checked_add(1)
             .and_then(NonZeroU64::new)
         else {
-            return Err((Error::NO_SPACE, owner));
+            return Err((Error::NO_SPACE, frame.owner));
         };
         let Some(slot) = index.checked_add(1).and_then(NonZeroUsize::new) else {
-            return Err((Error::NO_SPACE, owner));
+            return Err((Error::NO_SPACE, frame.owner));
         };
-        let retired = if self.slots.as_ref()[index].0.is_some() {
+        let retired = if self.slots.as_ref()[index].0.is_empty() {
+            Retired::empty()
+        } else {
             let Some(retired) = self.retire_at(index) else {
-                return Err((Error::PROTOCOL, owner));
+                return Err((Error::PROTOCOL, frame.owner));
             };
             retired
-        } else {
-            Retired::empty()
         };
         let id = Id {
             wiphy: self.counters.wiphy,
@@ -458,21 +603,23 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             slot: index,
         };
         self.counters.serial = serial.get();
-        let frame = Frame { owner, metadata };
-        let (beacon, probe) = match kind {
+        self.pin(frame.origin);
+        let (beacon, probe) = match key.kind {
             Kind::Beacon => (Some(frame), None),
             Kind::ProbeResponse => (None, Some(frame)),
         };
-        self.slots.as_mut()[index].0 = Some(Entry {
+        self.slots.as_mut()[index].0 = Contents::Live(Entry {
             id,
-            bssid,
-            name,
+            bssid: key.bssid,
+            name: key.name,
             frequency,
-            fixed,
+            fixed: key.fixed,
             last: metadata,
             holds: 0,
             parent,
+            transmitted: source,
             children: 0,
+            walk: None,
             previous: self.tail,
             next: None,
             beacon,
@@ -486,24 +633,24 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             self.head = Some(slot);
         }
         self.tail = Some(slot);
-        if let Some(parent) = parent
-            && let Some(i) = self.find(parent)
-            && let Some(root) = self.slots.as_mut()[i].0.as_mut()
-        {
-            root.children += 1;
+        for parent in [parent, source].into_iter().flatten() {
+            if let Some(root) = self.entry_mut(parent) {
+                root.children += 1;
+            }
         }
-        if kind == Kind::Beacon {
+        if key.kind == Kind::Beacon {
             self.attach_children(index);
         }
         self.changed();
         Ok(Update { id, retired })
     }
 
-    fn insertion_slot(&self, now: u64, parent: Option<Id>) -> Option<usize> {
+    fn insertion_slot(&self, now: u64, exclude: [Option<Id>; 2]) -> Option<usize> {
         self.slots
             .as_ref()
             .iter()
-            .position(|s| s.0.is_none())
+            .position(|s| s.0.is_empty())
+            .or_else(|| self.slots.as_ref().iter().position(|s| s.0.reclaimable()))
             .or_else(|| {
                 self.slots
                     .as_ref()
@@ -512,7 +659,9 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
                     .filter_map(|(i, s)| {
                         s.0.as_ref()
                             .filter(|e| {
-                                e.removable() && Some(e.id) != parent && newer(now, e.last.seen_ms)
+                                e.removable()
+                                    && !exclude.contains(&Some(e.id))
+                                    && newer(now, e.last.seen_ms)
                             })
                             .map(|e| (i, age(now, e.last.seen_ms), e.id.serial))
                     })
@@ -521,42 +670,112 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             })
     }
 
-    fn hidden_parent(&self, bssid: [u8; 6], frequency: u32, name: Name) -> Option<Id> {
-        // The original reference tries the zero-length SSID first,
-        // followed by a same-length all-zero representation.
+    fn hidden_parent(
+        &self,
+        bssid: [u8; 6],
+        frequency: u32,
+        name: Name,
+        source: Option<Id>,
+    ) -> Option<Id> {
+        // Original reference tries zero-length first, then equal-length hidden SSID.
         self.entries()
             .filter(|e| {
                 e.same_radio(bssid, frequency)
                     && e.parent.is_none()
                     && e.beacon.is_some()
                     && e.name.hides(name)
+                    && compatible(e.profile_parent(), source)
             })
             .min_by_key(|e| e.name.length())
             .map(|e| e.id)
+    }
+
+    // Mark all exact ancestors using an intrusive stack rather than recursion
+    // or a caller-dependent allocation. Marks never survive an operation.
+    fn mark_ancestors(&mut self, root: Id) {
+        const END: usize = usize::MAX;
+        let Some(entry) = self.entry_mut(root) else {
+            return;
+        };
+        entry.walk = Some(END);
+        let mut head = root.slot;
+        while head != END {
+            let Some(entry) = self.slots.as_ref()[head].0.as_ref() else {
+                break;
+            };
+            let next = entry.walk.unwrap_or(END);
+            let parents = entry.parents();
+            head = next;
+            for parent in parents.into_iter().flatten() {
+                if let Some(entry) = self.entry_mut(parent)
+                    && entry.walk.is_none()
+                {
+                    entry.walk = Some(head);
+                    head = parent.slot;
+                }
+            }
+        }
+    }
+
+    fn clear_marks(&mut self) {
+        for entry in self.slots.as_mut().iter_mut().filter_map(|s| s.0.as_mut()) {
+            entry.walk = None;
+        }
+    }
+
+    fn would_cycle(&mut self, child: Id, parent: Id) -> bool {
+        if child == parent {
+            return true;
+        }
+        if self
+            .entry(parent)
+            .is_some_and(|e| e.parents() == [None, None])
+        {
+            return false;
+        }
+        self.mark_ancestors(parent);
+        let cycle = self.entry(child).is_some_and(|e| e.walk.is_some());
+        self.clear_marks();
+        cycle
     }
 
     fn attach_children(&mut self, index: usize) {
         let Some(root) = self.slots.as_ref()[index].0.as_ref() else {
             return;
         };
-        let (id, bssid, frequency, name) = (root.id, root.bssid, root.frequency, root.name);
+        let (id, bssid, frequency, name, source) = (
+            root.id,
+            root.bssid,
+            root.frequency,
+            root.name,
+            root.profile_parent(),
+        );
         if !matches!(name, Name::Hidden(_)) || root.parent.is_some() {
             return;
+        }
+        let mark = root.parents() != [None, None];
+        if mark {
+            self.mark_ancestors(id);
         }
         let mut attached = 0;
         for child in self.slots.as_mut().iter_mut().filter_map(|s| s.0.as_mut()) {
             if child.id != id
+                && child.walk.is_none()
                 && child.same_radio(bssid, frequency)
                 && child.parent.is_none()
                 && child.beacon.is_none()
                 && child.probe.is_some()
                 && name.hides(child.name)
+                && compatible(source, child.profile_parent())
             {
                 child.parent = Some(id);
                 attached += 1;
             }
         }
-        if let Some(root) = self.slots.as_mut()[index].0.as_mut() {
+        if mark {
+            self.clear_marks();
+        }
+        if let Some(root) = self.entry_mut(id) {
             root.children += attached;
         }
     }
@@ -564,39 +783,70 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
     fn replace_frame(
         &mut self,
         index: usize,
-        kind: Kind,
-        fixed: Fixed,
-        owner: T,
-        metadata: Metadata,
+        key: Key,
+        frame: Frame<T>,
     ) -> core::result::Result<Update<T>, (Error, T)> {
-        let Some(entry) = self.slots.as_mut()[index].0.as_mut() else {
-            return Err((Error::PROTOCOL, owner));
+        let Some(entry) = self.slots.as_ref()[index].0.as_ref() else {
+            return Err((Error::PROTOCOL, frame.owner));
         };
-        // Linux rejects a beacon for a probe-only member already linked
-        // to an original hidden beacon; do not silently change its parent.
-        if kind == Kind::Beacon && entry.parent.is_some() {
-            return Err((Error::INVALID, owner));
+        let id = entry.id;
+        let metadata = frame.metadata;
+        if key.kind == Kind::Beacon && entry.parent.is_some() {
+            return Err((Error::INVALID, frame.owner));
         }
-        let previous = match kind {
-            Kind::Beacon => &mut entry.beacon,
-            Kind::ProbeResponse => &mut entry.probe,
-        };
-        if previous
-            .as_ref()
-            .is_some_and(|p| !newer(metadata.seen_ms, p.metadata.seen_ms))
+        let previous = entry.frame(key.kind);
+        if previous.is_some_and(|p| !newer(metadata.seen_ms, p.metadata.seen_ms)) {
+            return Err((Error::STALE, frame.owner));
+        }
+        let preserve = previous.and_then(|p| p.origin.referenced_source(id, key.kind));
+        if let Some(provenance) = frame.origin.provenance()
+            && !self.compatible_profile(id, provenance)
         {
-            return Err((Error::STALE, owner));
+            return Err((Error::INVALID, frame.owner));
         }
-        let retired = Retired {
-            first: previous.replace(Frame { owner, metadata }).map(|f| f.owner),
-            second: None,
+        let source = frame.origin.provenance().map(|p| p.source.id);
+        let archive = if let Some(revision) = preserve {
+            let Some(slot) = self.insertion_slot(metadata.seen_ms, [Some(id), source]) else {
+                return Err((Error::NO_SPACE, frame.owner));
+            };
+            Some((slot, revision))
+        } else {
+            None
         };
+        let mut retired = Retired::empty();
+        if let Some((slot, _)) = archive
+            && !self.slots.as_ref()[slot].0.is_empty()
+        {
+            let Some(owners) = self.retire_at(slot) else {
+                return Err((Error::PROTOCOL, frame.owner));
+            };
+            retired = owners;
+        }
+        self.pin(frame.origin);
+        let Some(entry) = self.entry_mut(id) else {
+            return Err((Error::PROTOCOL, frame.owner));
+        };
+        let new_membership = entry.transmitted.is_none() && source.is_some();
+        if new_membership {
+            entry.transmitted = source;
+        }
+        let old = entry.frame_mut(key.kind).replace(frame);
         if newer(metadata.seen_ms, entry.last.seen_ms) {
             entry.last = metadata;
-            entry.fixed = fixed;
+            entry.fixed = key.fixed;
         }
-        let id = entry.id;
-        if kind == Kind::Beacon {
+        if new_membership && let Some(root) = source.and_then(|id| self.entry_mut(id)) {
+            root.children += 1;
+        }
+        if let Some(old) = old {
+            if let Some((slot, revision)) = archive {
+                self.archive(revision, slot, old);
+            } else {
+                self.unpin(old.origin);
+                retired.first = Some(old.owner);
+            }
+        }
+        if key.kind == Kind::Beacon {
             self.attach_children(index);
         }
         self.changed();
@@ -606,6 +856,9 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
     /// Retire one expired unheld, unreferenced record, returning original
     /// frame owners. A FLUSH scan may supply an additional scan-start cutoff.
     pub fn expire(&mut self, now: u64, flush_before: Option<u64>) -> Option<Retired<T>> {
+        if let Some(retired) = self.reclaim_source() {
+            return Some(retired);
+        }
         let index = self.slots.as_ref().iter().position(|s| {
             s.0.as_ref().is_some_and(|e| {
                 e.removable()
@@ -630,19 +883,27 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         if !entry.visible(now) {
             return None;
         }
-        let preferred = entry.probe.as_ref().or(entry.beacon.as_ref())?;
-        let beacon = entry
-            .beacon
+        let (preferred, kind) = entry
+            .probe
             .as_ref()
-            .or_else(|| self.entry(entry.parent?)?.beacon.as_ref());
+            .map(|f| (f, Kind::ProbeResponse))
+            .or_else(|| entry.beacon.as_ref().map(|f| (f, Kind::Beacon)))?;
+        let beacon_entry = if entry.beacon.is_some() {
+            Some(entry)
+        } else {
+            entry.parent.and_then(|id| self.entry(id))
+        };
+        let beacon =
+            beacon_entry.and_then(|e| self.advertisement(e.id, Kind::Beacon, e.beacon.as_ref()?));
         Some(View {
             id: entry.id,
             metadata: entry.last,
             capability: entry.fixed.capability,
             interval_tu: entry.fixed.interval_tu,
-            preferred: Observation::parse(preferred.owner.as_ref()).ok()?,
-            beacon: beacon.and_then(|b| Observation::parse(b.owner.as_ref()).ok()),
+            preferred: self.advertisement(entry.id, kind, preferred)?,
+            beacon,
             hidden_beacon: entry.parent,
+            transmitted_bss: entry.transmitted,
             has_probe: entry.probe.is_some(),
             held: entry.holds != 0,
         })
@@ -743,6 +1004,9 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
     /// teardown. Repeat until empty; held children protect their parent.
     pub fn drain(&mut self) -> Option<Retired<T>> {
         self.close();
+        if let Some(retired) = self.reclaim_source() {
+            return Some(retired);
+        }
         let index = self
             .slots
             .as_ref()
@@ -756,6 +1020,6 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
     /// Whether all frame owners and references have drained.
     #[must_use = "do not retire wiphy storage while BSS references survive"]
     pub fn drained(&self) -> bool {
-        self.entries().next().is_none()
+        self.slots.as_ref().iter().all(|slot| slot.0.is_empty())
     }
 }

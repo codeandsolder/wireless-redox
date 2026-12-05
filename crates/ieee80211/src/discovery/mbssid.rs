@@ -189,6 +189,13 @@ impl<'a> Iterator for Profiles<'a> {
 impl core::iter::FusedIterator for Profiles<'_> {}
 
 impl<'a> Profile<'a> {
+    /// Exact profile subelement offset in the original IE stream. Valid only
+    /// with the same direct advertisement revision.
+    #[must_use = "locate this exact profile in its retained source"]
+    pub const fn offset(self) -> usize {
+        self.offset
+    }
+
     fn chunks(self, mut consume: impl FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> {
         consume(self.first)?;
         let mut last = self.last;
