@@ -109,7 +109,7 @@ impl RegChange {
 /// Bandwidth field of one original regulatory rule.
 ///
 /// Linux reports the explicit source bandwidth when nonzero, even with
-/// AUTO_BW set. Only zero invokes the source domain's effective bandwidth.
+/// `AUTO_BW` set. Only zero invokes the source domain's effective bandwidth.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegBandwidth {
     /// Original nonzero bandwidth.
@@ -125,15 +125,18 @@ impl RegBandwidth {
     /// Missing, invalid or unqualified rule/bandwidth.
     pub fn from_source(source: Source<'_>, index: usize, class: PowerClass) -> Result<Self> {
         let rule = source.rules.get(index).ok_or(Error::INVALID)?;
-        if !rule.valid() || !rule.classes.contains(class) {
+        if !rule.valid()
+            || rule.max_bw_khz > rule.end_khz - rule.start_khz
+            || !rule.classes.contains(class)
+        {
             return Err(Error::INVALID);
         }
-        let effective = source
-            .effective_bandwidth(index, class)
-            .ok_or(Error::INVALID)?;
         if let Some(raw) = NonZeroU32::new(rule.max_bw_khz) {
             Ok(Self::Explicit(raw))
         } else {
+            let effective = source
+                .effective_bandwidth(index, class)
+                .ok_or(Error::INVALID)?;
             NonZeroU32::new(effective)
                 .map(Self::Resolved)
                 .ok_or(Error::INVALID)
@@ -210,9 +213,9 @@ pub enum RegScope {
 /// Original reply path, whose attribute order differs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegReply {
-    /// GET_REG doit.
+    /// `GET_REG` doit.
     Single,
-    /// GET_REG dumpit record.
+    /// `GET_REG` dumpit record.
     Dump,
 }
 
@@ -270,7 +273,7 @@ impl RegDomain<'_> {
         Ok(())
     }
 
-    /// Encode a single or multipart GET_REG reply in original attribute order.
+    /// Encode a single or multipart `GET_REG` reply in original attribute order.
     ///
     /// # Errors
     /// Invalid owner/rule combination, unsupported inherited dump, or
