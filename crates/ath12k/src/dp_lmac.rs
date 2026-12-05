@@ -439,6 +439,7 @@ pub(crate) struct Program {
     setups: [RingSetup; RING_COUNT],
     pub(crate) step: Step,
     pub(crate) monitor: Option<MonitorMode>,
+    pub(crate) monitor_publication: Option<crate::transport::ControlTicket>,
 }
 
 impl Program {
@@ -447,6 +448,7 @@ impl Program {
             setups: initialized.rings.each_ref().map(Ring::setup),
             step: Step::Refill,
             monitor: None,
+            monitor_publication: None,
         }
     }
 

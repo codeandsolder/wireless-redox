@@ -14,7 +14,7 @@ use super::{
     },
     exception::{self, LinkReturnRing},
     irq::IrqSave,
-    monitor_dma, napi,
+    monitor_dma, monitor_skb, napi,
     packets::{self, RxClaims, RxPacket},
     spt,
     tx_skb::{self, Tcl},
@@ -672,6 +672,7 @@ pub(crate) struct Radio<T, S> {
     common: Slot<Common>,
     command: Slot<Command>,
     monitor: Slot<monitor_dma::Owner>,
+    monitor_router: monitor_skb::Router,
     reinject: Slot<Reinject>,
     sink: S,
 }
@@ -682,6 +683,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         pools: Arc<Pools>,
         input: &mut RadioOwners<T>,
         sink: S,
+        monitor_authority: Arc<dyn monitor_skb::Authority>,
     ) -> Result<Arc<Self>> {
         let boot = initialized.init().boot();
         let chip = initialized.init().chip();
@@ -704,6 +706,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
                 common: slot()?,
                 command: slot()?,
                 monitor: slot()?,
+                monitor_router: monitor_skb::Router::new(boot, monitor_authority)?,
                 reinject: slot()?,
                 sink,
             },
@@ -787,6 +790,31 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
         .map_err(ReinjectFailure::Resource)?
     }
 
+    /// Bind the native capture activation to its registered radiotap
+    /// netdev. Registration and stopping are serialized by the caller.
+    ///
+    /// # Safety
+    /// Caller holds RTNL and the exact live original device, and closes
+    /// and drains the binding before stopping/unregistering that device.
+    pub(crate) unsafe fn bind_monitor(
+        &self,
+        route: wireless_ath12k::transport::CaptureRoute,
+        device: core::ptr::NonNull<kernel::bindings::net_device>,
+    ) -> Result<monitor_skb::Binding> {
+        let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
+        let _radio = self.admission.enter().map_err(|_| EBUSY)?;
+        // SAFETY: inherited registration and lifetime contract.
+        unsafe { self.monitor_router.bind(route, device) }
+    }
+
+    pub(crate) fn close_monitor(&self, binding: monitor_skb::Binding) -> Result {
+        self.monitor_router.close(binding)
+    }
+
+    pub(crate) fn unbind_monitor(&self, binding: monitor_skb::Binding) -> Result {
+        self.monitor_router.unbind(binding)
+    }
+
     pub(crate) fn close_admission(&self) {
         self.admission.close();
     }
@@ -831,6 +859,7 @@ impl<T: Send + 'static, S: Sink<T>> Radio<T, S> {
             tx.drain(proof, |owner| self.sink.tx_aborted(owner, proof))
         })?;
         with(&self.monitor, |monitor| monitor.drain(proof))?;
+        self.monitor_router.drain()?;
         self.sink.drain(proof)
     }
 
@@ -928,6 +957,7 @@ impl<P: super::htc::Protocol> Runtime<P> {
             pools.clone(),
             &mut self.pending,
             sink,
+            Arc::new(controller.clone(), GFP_KERNEL)?,
         )?);
         // SAFETY: all original rings and domain remain with the HIF.
         self.interrupts = Some(unsafe {
@@ -1299,9 +1329,12 @@ impl<T: Send + 'static, S: Sink<T>> dp_service::Io for Access<'_, T, S> {
                     .map_err(|error| failure(error, 0))?,
             }),
             Work::RxMonitor => self.lane(&radio.monitor, |_, monitor| {
-                monitor.poll(limit, radio.sink.monitor_policy(), |delivery| {
-                    radio.sink.monitor(delivery)
-                })
+                monitor.poll(
+                    limit,
+                    radio.sink.monitor_policy(),
+                    &radio.monitor_router,
+                    |delivery| radio.sink.monitor(delivery),
+                )
             }),
         }
     }

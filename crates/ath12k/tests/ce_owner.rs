@@ -4864,3 +4864,113 @@ fn monitor_activation_revalidates_vdev_and_preserves_pending_owner_on_fault() ->
     assert_eq!(transport.monitor_mode(), None);
     Ok(())
 }
+
+#[test]
+fn monitor_capture_route_is_a_publication_not_a_vdev_number() -> Result<(), String> {
+    use wireless_ath12k::{dp_lmac::MonitorMode, vdev::Command};
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let owner = check(transport.allocate_vdev())?;
+    let create = check(transport.prepare_vdev(monitor_create(owner)?, None))?;
+    check(transport.published(create.into_reservation(), None))?;
+    publish_vdev_start(&mut transport, owner, endpoint)?;
+    publish_vdev_up(&mut transport, owner)?;
+    let capture = MonitorMode::Capture(owner);
+    assert_eq!(transport.capture_route(), None);
+    let initial = check(transport.prepare_monitor(capture))?.ok_or("initial capture")?;
+    let publication = initial.ticket();
+    assert_eq!(transport.capture_route(), None);
+    check(transport.published(initial.into_reservation(), None))?;
+    let first = transport.capture_route().ok_or("first route")?;
+    assert_eq!(first.target, owner);
+    assert_eq!(first.publication, publication);
+    assert!(check(transport.prepare_monitor(capture))?.is_none());
+
+    let pending = check(transport.prepare_monitor(MonitorMode::Status))?.ok_or("status")?;
+    assert_eq!(transport.capture_route(), None);
+    check(transport.cancel(pending.into_reservation(), None))?;
+    assert_eq!(transport.capture_route(), Some(first));
+
+    let down = check(transport.prepare_vdev(Command::Down(owner), None))?;
+    assert_eq!(transport.capture_route(), None);
+    check(transport.cancel(down.into_reservation(), None))?;
+    assert_eq!(transport.capture_route(), Some(first));
+    let down = check(transport.prepare_vdev(Command::Down(owner), None))?;
+    check(transport.published(down.into_reservation(), None))?;
+    assert_eq!(transport.capture_route(), None);
+    assert_eq!(transport.monitor_mode(), Some(capture));
+    publish_vdev_up(&mut transport, owner)?;
+    assert_eq!(transport.capture_route(), None);
+    let again = check(transport.prepare_monitor(capture))?.ok_or("fresh activation")?;
+    let ticket = again.ticket();
+    check(transport.published(again.into_reservation(), None))?;
+    let second = transport.capture_route().ok_or("second route")?;
+    assert_eq!(second.target, first.target);
+    assert_ne!(second.publication, first.publication);
+    assert_eq!(second.publication, ticket);
+
+    let status = check(transport.prepare_monitor(MonitorMode::Status))?.ok_or("status")?;
+    check(transport.published(status.into_reservation(), None))?;
+    assert_eq!(transport.capture_route(), None);
+    let third = check(transport.prepare_monitor(capture))?.ok_or("third activation")?;
+    check(transport.published(third.into_reservation(), None))?;
+    let third = transport.capture_route().ok_or("third route")?;
+    assert_ne!(third, second);
+    assert_ne!(third, first);
+    Ok(())
+}
+
+#[test]
+fn monitor_route_is_invalidated_only_at_successful_vdev_ce_doorbell() -> Result<(), String> {
+    use wireless_ath12k::{dp_lmac::MonitorMode, vdev::Command};
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let owner = check(transport.allocate_vdev())?;
+    let create = check(transport.prepare_vdev(monitor_create(owner)?, None))?;
+    check(transport.published(create.into_reservation(), None))?;
+    publish_vdev_start(&mut transport, owner, endpoint)?;
+    publish_vdev_up(&mut transport, owner)?;
+    let capture = MonitorMode::Capture(owner);
+    let initial = check(transport.prepare_monitor(capture))?.ok_or("capture")?;
+    check(transport.published(initial.into_reservation(), None))?;
+    let first = transport.capture_route().ok_or("first route")?;
+
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut tx = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let down = check(transport.prepare_vdev(Command::Down(owner), None))?;
+    let mut pending = [vdev_packet(down, 7)?];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.capture_route(), None);
+    check(transport.cancel(pending[0].take().ok_or("pending")?.reservation, None))?;
+    assert_eq!(transport.capture_route(), Some(first));
+
+    let down = check(transport.prepare_vdev(Command::Down(owner), None))?;
+    pending[0] = vdev_packet(down, 7)?;
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert_eq!(transport.capture_route(), None);
+    publish_vdev_up(&mut transport, owner)?;
+    assert_eq!(transport.capture_route(), None);
+    let reactivation = check(transport.prepare_monitor(capture))?.ok_or("reactivation")?;
+    check(transport.published(reactivation.into_reservation(), None))?;
+    assert_ne!(transport.capture_route(), Some(first));
+    backend.remote(4);
+    assert_eq!(check(tx.refresh(HTC_PIPE))?, 1);
+    assert_eq!(
+        check(tx.complete(HTC_PIPE))?
+            .ok_or("complete")?
+            .into_owner(),
+        7
+    );
+    Ok(())
+}

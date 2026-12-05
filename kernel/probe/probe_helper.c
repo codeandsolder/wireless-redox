@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/skbuff.h>
 #include <linux/if_vlan.h>
+#include <linux/if_arp.h>
+#include <linux/rtnetlink.h>
 #include <linux/etherdevice.h>
 #include <linux/slab.h>
 #include <linux/netdevice.h>
@@ -187,6 +189,81 @@ int wireless_redox_rx_skb_deliver(struct sk_buff *skb, struct net_device *dev,
 {
 	skb->protocol = eth_type_trans(skb, dev);
 	skb->ip_summed = checksum_verified ? CHECKSUM_UNNECESSARY : CHECKSUM_NONE;
+	return netif_receive_skb(skb);
+}
+
+/* A native monitor netdev is not an Ethernet receive target. Registration
+ * and unregister are serialized by the caller's RTNL/host admission barrier.
+ * A separate reference keeps the object alive through admitted NAPI callbacks.
+ */
+int wireless_redox_monitor_dev_hold(struct net_device *dev);
+void wireless_redox_monitor_dev_put(struct net_device *dev);
+u32 wireless_redox_monitor_frag_limit(void);
+int wireless_redox_monitor_skb_chain(struct sk_buff *head, struct sk_buff *part);
+int wireless_redox_monitor_skb_deliver(struct sk_buff *skb, struct net_device *dev);
+
+int wireless_redox_monitor_dev_hold(struct net_device *dev)
+{
+	/* A retained reference is not permission to unregister concurrently. */
+	ASSERT_RTNL();
+	if (dev->reg_state != NETREG_REGISTERED ||
+	    dev->type != ARPHRD_IEEE80211_RADIOTAP || !netif_running(dev))
+		return -EINVAL;
+	dev_hold(dev);
+	return 0;
+}
+
+void wireless_redox_monitor_dev_put(struct net_device *dev)
+{
+	dev_put(dev);
+}
+
+u32 wireless_redox_monitor_frag_limit(void)
+{
+	return MAX_SKB_FRAGS;
+}
+
+/* Private page-backed skb children, with no nested frag_list. Head may
+ * already own direct page fragments. On failure neither owner changes.
+ */
+int wireless_redox_monitor_skb_chain(struct sk_buff *head, struct sk_buff *part)
+{
+	struct sk_buff **tail;
+	u32 length, data_len, truesize;
+
+	if (skb_shared(head) || skb_cloned(head) || skb_shared(part) ||
+	    skb_cloned(part) || !part->len || part->next ||
+	    skb_shinfo(part)->frag_list ||
+	    check_add_overflow(head->len, part->len, &length) ||
+	    check_add_overflow(head->data_len, part->len, &data_len) ||
+	    check_add_overflow(head->truesize, part->truesize, &truesize))
+		return -EINVAL;
+	tail = &skb_shinfo(head)->frag_list;
+	while (*tail)
+		tail = &(*tail)->next;
+	*tail = part;
+	head->len = length;
+	head->data_len = data_len;
+	head->truesize = truesize;
+	skb_shinfo(head)->flags |= SKBFL_SHARED_FRAG;
+	return 0;
+}
+
+int wireless_redox_monitor_skb_deliver(struct sk_buff *skb, struct net_device *dev)
+{
+	/* Match the native mac80211 monitor receive convention, not
+	 * eth_type_trans(): the data starts at the radiotap header. */
+	if (!netif_running(dev)) {
+		kfree_skb(skb);
+		return NET_RX_DROP;
+	}
+	skb->dev = dev;
+	skb_reset_mac_header(skb);
+	skb->ip_summed = CHECKSUM_UNNECESSARY;
+	skb->pkt_type = PACKET_OTHERHOST;
+	skb->protocol = htons(ETH_P_802_2);
+	if (dev->pcpu_stat_type == NETDEV_PCPU_STAT_TSTATS && dev->tstats)
+		dev_sw_netstats_rx_add(dev, skb->len);
 	return netif_receive_skb(skb);
 }
 

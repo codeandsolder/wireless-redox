@@ -307,13 +307,21 @@ impl<T> fmt::Debug for FrameParts<'_, T> {
     }
 }
 
+impl<T> FrameParts<'_, T> {
+    /// Resolve a checked original capture segment, including its owner.
+    #[must_use = "bind page attachments to the original segment index"]
+    pub fn segment(&self, index: usize) -> Option<&Segment<T>> {
+        self.segments.get(index)?.as_ref()
+    }
+}
+
 impl<T> Parts for FrameParts<'_, T> {
     fn count(&self) -> usize {
         self.segments.len()
     }
 
     fn part(&self, index: usize) -> Option<Part<'_>> {
-        let segment = self.segments.get(index)?.as_ref()?;
+        let segment = self.segment(index)?;
         Some(Part {
             address: segment.address,
             bytes: segment.address.payload((self.bytes)(&segment.owner))?,

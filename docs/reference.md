@@ -777,8 +777,9 @@ The raw-capture sink now receives a native radiotap prefix generated
 synchronously from the same completed PPDU and its matching hardware user.
 The shared IEEE 802.11 radiotap encoder handles relative alignment, zero
 padding, checked 16-bit lengths, legacy rate, HT MCS, VHT, HE/HE-MU,
-A-MPDU status and variable-sized EHT/U-SIG TLVs. No captured payload is
-copied or interpreted as ordinary data RX; corrupt frames remain observable.
+A-MPDU status and variable-sized EHT/U-SIG TLVs. Capture bodies remain
+borrowed instead of being interpreted as ordinary data RX; corrupt frames
+remain observable.
 ath12k translates the actual L-SIG rate code, per-user PHY, channel number
 with frequency-qualified band, timing and original error flags. RSSI
 calibration and FCS extent convention are explicit radio-local sink policy;
@@ -796,6 +797,30 @@ Ethernet-decapped captures remain in their original representation; no
 invented FCS, padding or crypto fields. Layout/FCS policy defaults to
 unqualified until measured on hardware. The differential oracle exercises
 all 512 header validity masks for 12 data header layouts (6144 cases).
+Linux monitor skb delivery binds the exact live VDEV incarnation and
+successful HTT capture publication, plus a separate monotonically unique
+host netdev binding. Pending filter or VDEV transitions temporarily
+suppress admission; cancellation restores the previous route, whereas a
+successful owner VDEV transition invalidates it even if the VDEV returns
+to Up. Individual and batched CE publication share this behavior. An
+incomplete PPDU stores only the binding identity, not a netdev reference.
+A registered/running radiotap netdev is retained under RTNL; close and
+drain the exact binding before stopping/unregistering. The radio recovery
+path drains the binding after host NAPI admission closes.
+
+The payload staging layout emits original indexed spans and exact offsets.
+Radiotap and at most 36 raw MAC prefix bytes (or the restored MAC header)
+are linear; remaining bytes attach independent page-pool references to the
+actual synchronized owner. If the fragment capacity is exceeded, private
+page-backed frag-list children preserve every span without linearization.
+Staged skbs reach Linux only after assembly releases the original page
+borrows, with the original capture activation revalidated. The C boundary
+sets native mac80211 monitor metadata rather than Ethernet type translation.
+Per-PPDU network results distinguish no route, unqualified capture,
+staging failure, route loss, stack rejection and successful delivery.
+The pure layout regression checks 40 capacities and 321 prefix lengths
+(12,840 combinations), plus all reconstructed header split cases.
+
 The U-SIG mapping preserves both 320 MHz placements, observed validate
 and disregard bits, and converts hardware integrity-pass to BAD_USIG_CRC
 with the correct polarity. It uses all six TB disregard bits, correcting the
@@ -828,7 +853,7 @@ metadata, so only agreed 20 MHz allocations are emitted. Wider B1 words
 remain available in telemetry without fabricated channel placement.
 Current radiotap HE reserves TB data6 bits 5..7, despite older Linux
 definitions. The monitor oracle checks 4096 HE-MU vectors using the
-original masks and independently verified UL/DL correction. Physical monitor capture qualification, transformed-body reconstruction where evidence permits, production monitor-VDEV delivery and hardware FCS/RSSI qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
+original masks and independently verified UL/DL correction. Physical monitor capture qualification, transformed-body reconstruction where evidence permits, native monitor netdev registration/control orchestration and hardware FCS/RSSI qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
 descriptor structures, masks and capture extent definitions from pinned
 backports-7.2 and compares 102,400 vectors plus 64 embedded references.
 Firmware does not provide an ID generation, so rotation reduces immediate

@@ -908,6 +908,11 @@ fn native_mac_reconstruction_every_header_split_and_fcs_layout() -> Result<(), S
                             assert!(capture.payload.reconstructed());
                             assert_eq!(capture.payload.len(), expected.len());
                             assert_eq!(
+                                capture.payload.restored_header(),
+                                Some(expected_mac(&data, control).as_slice())
+                            );
+                            check_layout(&capture.payload, parts, 36, 1)?;
+                            assert_eq!(
                                 capture
                                     .payload
                                     .chunks()
@@ -1011,4 +1016,110 @@ fn native_reconstruction_requires_original_evidence() -> Result<(), String> {
         Ok(())
     })?;
     Ok(())
+}
+
+fn check_layout(
+    payload: &wireless_ath12k::monitor_capture::Payload<'_>,
+    parts: &dyn Parts,
+    raw_linear: usize,
+    capacity: usize,
+) -> Result<(), String> {
+    use std::num::NonZeroUsize;
+    use wireless_ath12k::monitor_capture::Piece;
+    let limit = NonZeroUsize::new(capacity).ok_or("capacity")?;
+    let layout = payload.layout(raw_linear, limit);
+    let mut actual = Vec::new();
+    let mut linear = 0;
+    let mut fragments = 0;
+    for piece in layout.pieces() {
+        let span = match piece {
+            Piece::Restored(bytes) => {
+                assert_eq!(actual, [] as [u8; 0]);
+                assert_eq!(payload.restored_header(), Some(bytes));
+                linear += bytes.len();
+                actual.extend_from_slice(bytes);
+                continue;
+            }
+            Piece::Linear(span) => {
+                assert_eq!(fragments, 0);
+                assert_eq!(payload.restored_header(), None);
+                linear += span.bytes.len();
+                span
+            }
+            Piece::Page { span, group } => {
+                assert_eq!(group, fragments / capacity);
+                fragments += 1;
+                span
+            }
+        };
+        let original = parts.part(span.index).ok_or("span source")?;
+        assert!(core::ptr::eq(
+            &raw const original.bytes[span.offset..span.offset + span.bytes.len()],
+            span.bytes
+        ));
+        actual.extend_from_slice(span.bytes);
+    }
+    assert_eq!(linear, layout.linear_bytes());
+    assert_eq!(
+        linear,
+        payload
+            .restored_header()
+            .map_or_else(|| raw_linear.min(payload.len()), <[u8]>::len)
+    );
+    assert_eq!(actual.len(), payload.len());
+    assert_eq!(
+        actual,
+        payload.chunks().flatten().copied().collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn raw_capture_spans_keep_distinct_page_owners_even_for_equal_bytes() -> Result<(), String> {
+    use wireless_ath12k::monitor_capture::Payload;
+    let drops = Rc::new(Cell::new(0));
+    // More segments than the usual Linux MAX_SKB_FRAGS. Every page is
+    // equal byte-for-byte, so content equality cannot establish identity.
+    let mut a = assembly::<40, 1>();
+    begin(&mut a);
+    status(&mut a, MPDU_START, &start());
+    for i in 0..40 {
+        a.capture(PPDU, capture(address(11, i != 39, false)?, 0x55, &drops));
+    }
+    status(&mut a, MSDU_END, &end(0, 0));
+    status(&mut a, MPDU_END, &[]);
+    let mut result = Err("no raw frame".into());
+    complete(&mut a, |report| {
+        let Some((frame, parts)) = report.frames().next() else {
+            return;
+        };
+        result = (|| {
+            let payload = Payload::raw(frame, &parts).map_err(|e| format!("{e:?}"))?;
+            assert_eq!(payload.restored_header(), None);
+            assert_eq!(payload.len(), 320);
+            let mut count = 0;
+            for (index, span) in payload.spans().enumerate() {
+                let owner = parts.segment(index).ok_or("missing source")?;
+                let expected = owner.address.payload(&owner.owner.data).ok_or("payload")?;
+                assert_eq!(span.index, index);
+                assert_eq!(span.offset, 0);
+                assert!(core::ptr::eq(span.bytes, expected));
+                if index > 0 {
+                    let previous = parts.part(index - 1).ok_or("previous")?;
+                    assert!(!core::ptr::eq(span.bytes, previous.bytes));
+                }
+                count += 1;
+            }
+            assert_eq!(count, 40);
+            for capacity in 1..=40 {
+                for linear in 0..=320 {
+                    check_layout(&payload, &parts, linear, capacity)?;
+                }
+            }
+            assert_eq!(drops.get(), 0);
+            Ok(())
+        })();
+    });
+    assert_eq!(drops.get(), 40);
+    result
 }

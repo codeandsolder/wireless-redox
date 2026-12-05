@@ -203,6 +203,15 @@ pub struct ControlTicket {
     serial: NonZeroU64,
 }
 
+/// Exact published monitor activation, not just a reusable VDEV ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CaptureRoute {
+    /// Live monitor interface at publication.
+    pub target: VifTarget,
+    /// Unique CE publication identity, even after reactivating the same VDEV.
+    pub publication: ControlTicket,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Operation {
     Connect {
@@ -288,6 +297,7 @@ pub(crate) struct Publication {
     credits: [u32; htc::ENDPOINT_COUNT as usize],
     command: Option<ValidatedCommand>,
     vdevs: vdev::Publications,
+    capture_invalidated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -944,6 +954,25 @@ impl Transport {
         self.lmac.as_ref().and_then(|program| program.monitor)
     }
 
+    /// Snapshot a currently usable capture route. Pending changes and
+    /// VDEV transitions temporarily close delivery admission. No firmware
+    /// ACK or hardware flush is implied.
+    #[must_use = "bind delivery to the exact live capture activation"]
+    pub fn capture_route(&self) -> Option<CaptureRoute> {
+        self.runtime_radio().ok()?;
+        if self.monitor_pending.is_some() {
+            return None;
+        }
+        let dp_lmac::MonitorMode::Capture(target) = self.monitor_mode()? else {
+            return None;
+        };
+        self.vdevs.check_monitor(target).ok()?;
+        Some(CaptureRoute {
+            target,
+            publication: self.lmac.as_ref()?.monitor_publication?,
+        })
+    }
+
     /// Prepare a runtime monitor destination filter on the original ring.
     /// Full capture requires an up, idle monitor VDEV from this exact boot.
     /// Restore status or disable explicitly before transferring capture
@@ -963,7 +992,14 @@ impl Transport {
         }
         let current = self.monitor_mode().ok_or(Error::LmacNotReady)?;
         self.validate_monitor(mode, current)?;
-        if current == mode {
+        if current == mode
+            && (!matches!(mode, dp_lmac::MonitorMode::Capture(_))
+                || self
+                    .lmac
+                    .as_ref()
+                    .and_then(|program| program.monitor_publication)
+                    .is_some())
+        {
             return Ok(None);
         }
         let payload = self
@@ -995,6 +1031,16 @@ impl Transport {
             }
         }
         Ok(())
+    }
+
+    fn capture_owner(&self, target: VifTarget) -> bool {
+        self.monitor_mode() == Some(dp_lmac::MonitorMode::Capture(target))
+    }
+
+    fn invalidate_capture(&mut self) {
+        if let Some(program) = &mut self.lmac {
+            program.monitor_publication = None;
+        }
     }
 
     fn monitor_command(&self, ticket: ControlTicket) -> Result<Command, Error> {
@@ -1429,6 +1475,7 @@ impl Transport {
             Operation::MonitorFilter(mode) => {
                 if let Some(program) = &mut self.lmac {
                     program.monitor = Some(mode);
+                    program.monitor_publication = Some(command.ticket);
                 }
                 self.monitor_pending = None;
                 Lane::Running
@@ -1516,6 +1563,15 @@ impl Transport {
         }
         if let Some(vdev) = vdev {
             self.vdevs.commit(vdev);
+            // Any published transition of the current capture owner
+            // invalidates host delivery authority, even an acknowledged
+            // channel restart returning to Up. Cancellation leaves it intact.
+            if let (Retirement::Published, Purpose::Vdev { ticket, .. }) =
+                (retirement, reservation.purpose)
+                && self.capture_owner(ticket.target())
+            {
+                self.invalidate_capture();
+            }
         }
         if let Some(command) = command {
             match retirement {
@@ -1568,6 +1624,7 @@ impl Transport {
         if let Purpose::Vdev { ticket, .. } = reservation.purpose {
             self.vdevs
                 .validate_publication(ticket, &mut publication.vdevs)?;
+            publication.capture_invalidated |= self.capture_owner(ticket.target());
         }
         *total = next;
         if let Some(command) = command {
@@ -1584,6 +1641,9 @@ impl Transport {
             state.reserved -= credits;
         }
         self.vdevs.commit_publications(publication.vdevs);
+        if publication.capture_invalidated {
+            self.invalidate_capture();
+        }
         if let Some(command) = publication.command {
             self.publish_command(command.0);
         }
