@@ -409,7 +409,38 @@ pub struct Start<'a> {
     pub punct_bitmap: u32,
 }
 
+/// Channel-affecting parameters of an acknowledged VDEV START/RESTART.
+/// This records the accepted request, not a physical RF measurement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartProfile {
+    /// Physical channel configuration.
+    pub channel: Channel,
+    /// Preferred spatial stream counts.
+    pub streams: Streams,
+    /// HE operation field.
+    pub he_ops: u32,
+    /// Channel availability check duration.
+    pub cac_duration_ms: u32,
+    /// Firmware regulatory domain.
+    pub regdomain: u32,
+    /// Firmware channel puncturing representation.
+    pub punct_bitmap: u32,
+}
+
 impl Start<'_> {
+    /// Extract the channel-affecting portion of the request.
+    #[must_use = "retain the request until the matching firmware response"]
+    pub const fn profile(self) -> StartProfile {
+        StartProfile {
+            channel: self.channel,
+            streams: self.streams,
+            he_ops: self.he_ops,
+            cac_duration_ms: self.cac_duration_ms,
+            regdomain: self.regdomain,
+            punct_bitmap: self.punct_bitmap,
+        }
+    }
+
     /// Encode start/restart, channel and optional Wi-Fi 7 partner-link array.
     /// # Errors
     /// Rejects invalid channel fields, SSID, partner geometry or short output.

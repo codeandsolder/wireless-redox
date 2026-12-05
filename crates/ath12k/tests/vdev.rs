@@ -361,3 +361,66 @@ fn monitor_stop_before_down_and_refresh_up() -> Result<(), Error> {
     assert_eq!(lane.phase(), Phase::Created);
     Ok(())
 }
+
+#[test]
+fn acknowledged_start_profile_is_not_a_prepared_or_published_intent() -> Result<(), Error> {
+    let mut lane = Lane::new(TARGET);
+    let mut buffer = [0; 248];
+    let create = lane.prepare(Command::Create(CREATE), &mut buffer)?;
+    lane.publish(create.ticket)?;
+    let first = lane.prepare(Command::Start(START), &mut buffer)?;
+    assert_eq!(lane.started(), None);
+    lane.cancel(first.ticket)?;
+    assert_eq!(lane.started(), None);
+    let first = lane.prepare(Command::Start(START), &mut buffer)?;
+    lane.publish(first.ticket)?;
+    assert_eq!(lane.started(), None);
+    lane.receive(BOOT, Event::Started(STARTED))?;
+    assert_eq!(lane.started(), Some(START.profile()));
+    let up = lane.prepare(Command::Up(UP), &mut buffer)?;
+    lane.publish(up.ticket)?;
+    let changed = Start {
+        channel: Channel {
+            primary_mhz: 5180,
+            center_mhz: 5210,
+            mode: 18,
+            ..START.channel
+        },
+        streams: Streams { tx: 1, rx: 1 },
+        punct_bitmap: u32::MAX,
+        kind: StartKind::Restart,
+        ..START
+    };
+    let restart = lane.prepare(Command::Start(changed), &mut buffer)?;
+    assert_eq!(lane.started(), Some(START.profile()));
+    lane.cancel(restart.ticket)?;
+    assert_eq!(lane.started(), Some(START.profile()));
+    let restart = lane.prepare(Command::Start(changed), &mut buffer)?;
+    lane.publish(restart.ticket)?;
+    assert_eq!(lane.started(), Some(START.profile()));
+    assert_eq!(
+        lane.receive(BOOT, Event::Started(STARTED)),
+        Err(Error::WrongEvent)
+    );
+    lane.receive(
+        BOOT,
+        Event::Started(Started {
+            restart: true,
+            ..STARTED
+        }),
+    )?;
+    assert_eq!(lane.started(), Some(changed.profile()));
+    let stop = lane.prepare(Command::Stop(TARGET), &mut buffer)?;
+    lane.publish(stop.ticket)?;
+    assert_eq!(lane.started(), Some(changed.profile()));
+    lane.receive(BOOT, Event::Stopped(TARGET.vdev))?;
+    assert_eq!(lane.started(), None);
+    let down = lane.prepare(Command::Down(TARGET), &mut buffer)?;
+    lane.publish(down.ticket)?;
+    let start = lane.prepare(Command::Start(START), &mut buffer)?;
+    lane.publish(start.ticket)?;
+    lane.timeout(start.ticket)?;
+    assert_eq!(lane.started(), None);
+    assert_eq!(lane.phase(), Phase::Faulted);
+    Ok(())
+}

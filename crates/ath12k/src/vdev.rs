@@ -12,7 +12,8 @@
 use crate::{
     transport::{BootIdentity, Radio, VifTarget},
     wmi_vdev::{
-        self, Create, DataFormat, Event, Parameter, SetParam, Simple, Start, StartKind, Started, Up,
+        self, Create, DataFormat, Event, Parameter, SetParam, Simple, Start, StartKind,
+        StartProfile, Started, Up,
     },
 };
 use core::num::NonZeroU64;
@@ -187,6 +188,7 @@ struct Pending {
     next: Phase,
     kind: Option<wmi_vdev::Kind>,
     parameter: Option<Parameter>,
+    start: Option<StartProfile>,
     expected: Expected,
     published: bool,
 }
@@ -254,6 +256,7 @@ pub struct Lane {
     kind: Option<wmi_vdev::Kind>,
     serial: u64,
     parameters: Parameters,
+    started: Option<StartProfile>,
     pending: Option<Pending>,
 }
 
@@ -267,6 +270,7 @@ impl Lane {
             kind: None,
             serial: 0,
             parameters: Parameters::new(),
+            started: None,
             pending: None,
         }
     }
@@ -287,6 +291,12 @@ impl Lane {
     #[must_use = "distinguish published parameters from reserved commands"]
     pub const fn parameters(&self) -> Parameters {
         self.parameters
+    }
+
+    /// Last acknowledged START/RESTART request while the VDEV is started.
+    #[must_use = "do not infer the operating profile from an unpublished request"]
+    pub const fn started(&self) -> Option<StartProfile> {
+        self.started
     }
 
     /// Whether a command is reserved or awaiting its response.
@@ -330,6 +340,10 @@ impl Lane {
             },
             parameter: match command {
                 Command::SetParam(command) => Some(command.parameter),
+                _ => None,
+            },
+            start: match command {
+                Command::Start(command) => Some(command.profile()),
                 _ => None,
             },
             expected,
@@ -388,6 +402,7 @@ impl Lane {
             kind: self.kind,
             serial: self.serial,
             parameters: self.parameters,
+            started: self.started,
             pending: self.pending,
         };
         next.advance(pending, publish);
@@ -419,6 +434,7 @@ impl Lane {
             return Err(Error::NotPublished);
         }
         self.pending = None;
+        self.started = None;
         self.phase = Phase::Faulted;
         Ok(())
     }
@@ -459,6 +475,10 @@ impl Lane {
             Phase::Faulted
         } else {
             pending.next
+        };
+        self.started = match completion {
+            Completion::Started(_) => pending.start,
+            Completion::Stopped | Completion::Deleted | Completion::StartFailed(_) => None,
         };
         self.pending = None;
         Ok(completion)
@@ -589,7 +609,7 @@ impl Registry {
     pub(crate) fn monitor_state(
         &self,
         target: VifTarget,
-    ) -> Result<(State, Option<Ticket>, Parameters), Error> {
+    ) -> Result<(State, Option<Ticket>, Parameters, Option<StartProfile>), Error> {
         let lane = self.lane(target)?;
         if lane.kind != Some(wmi_vdev::Kind::Monitor) {
             return Err(Error::WrongPhase);
@@ -598,7 +618,12 @@ impl Registry {
             .pending
             .filter(|pending| pending.published)
             .and_then(|_| lane.pending_ticket());
-        Ok((self.state(target)?, awaiting, lane.parameters()))
+        Ok((
+            self.state(target)?,
+            awaiting,
+            lane.parameters(),
+            lane.started(),
+        ))
     }
 
     pub(crate) fn check_monitor(&self, target: VifTarget) -> Result<(), Error> {

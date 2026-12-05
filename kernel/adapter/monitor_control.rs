@@ -14,7 +14,7 @@ use kernel::{
 use wireless_ath12k::{
     dp_lmac::MonitorMode,
     htc_ingress,
-    monitor_control::{Action, Config, Session},
+    monitor_control::{Action, Config, Session, Tuning},
     transport::{CaptureRoute, RetirementError, VifTarget},
     vdev::{Command, Ticket},
 };
@@ -72,12 +72,19 @@ struct Mapped {
     pending: htc::Pending,
     opening: bool,
     response: bool,
+    superseded: bool,
+}
+
+struct Bound {
+    route: CaptureRoute,
+    token: monitor_skb::Binding,
+    revoked: bool,
 }
 
 #[must_use = "retain through VDEV retirement or fenced boot recovery"]
 pub(crate) struct Owner {
     session: Session,
-    binding: Option<(CaptureRoute, monitor_skb::Binding)>,
+    binding: Option<Bound>,
     mapped: Option<Mapped>,
     awaiting: Option<(Ticket, u64)>,
     unmapped: Option<RetirementError>,
@@ -113,9 +120,28 @@ impl Owner {
 
     /// Immediately revoke host capture admission without waiting for NAPI
     /// or firmware. Administrative stop must call this before reopening.
-    pub(super) fn close_delivery<P: htc::Protocol>(&self, runtime: &Runtime<'_, P>) -> Result {
-        if let Some((_, binding)) = self.binding {
-            runtime.radio.close_monitor(binding)?;
+    pub(super) fn close_delivery<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Result {
+        if let Some(binding) = &mut self.binding {
+            binding.revoked = true;
+            runtime.radio.close_monitor(binding.token)?;
+        }
+        Ok(())
+    }
+
+    /// Retain the same VDEV, but revoke the old host binding and cancel
+    /// any unpublished command prepared for a superseded channel. A
+    /// published response remains owned by its original ticket.
+    pub(super) fn retune<P: htc::Protocol>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        tuning: Tuning,
+    ) -> core::result::Result<(), Failure> {
+        self.check_boot(runtime)?;
+        if self.session.retune(tuning).map_err(Failure::State)? {
+            if let Some(mapped) = &mut self.mapped {
+                mapped.superseded = true;
+            }
+            self.close_delivery(runtime).map_err(Failure::Kernel)?;
         }
         Ok(())
     }
@@ -134,9 +160,10 @@ impl Owner {
         &mut self,
         runtime: &Runtime<'_, P>,
     ) -> core::result::Result<Progress, Failure> {
-        let Some((_, binding)) = self.binding else {
+        let Some(binding) = self.binding.as_ref() else {
             return Ok(Progress::Again);
         };
+        let binding = binding.token;
         runtime
             .radio
             .close_monitor(binding)
@@ -162,6 +189,7 @@ impl Owner {
                     pending,
                     opening: !self.session.closing(),
                     response,
+                    superseded: false,
                 });
                 Ok(Progress::Again)
             }
@@ -186,7 +214,7 @@ impl Owner {
         let Some(mapped) = &mut self.mapped else {
             return Err(Failure::Kernel(EINVAL));
         };
-        if self.session.closing() && mapped.opening {
+        if mapped.superseded || (self.session.closing() && mapped.opening) {
             runtime
                 .controller
                 .cancel(&mut mapped.pending)
@@ -220,8 +248,8 @@ impl Owner {
     ///
     /// # Safety
     /// RTNL is held; device is the same registered and running radiotap
-    /// netdev for the entire session. Stop/unregister only after the
-    /// binding has drained (or fenced group recovery drained it).
+    /// netdev for the entire session. Administrative stop revokes host
+    /// delivery; reopening/unregister require the old binding to drain.
     pub(crate) unsafe fn advance<P: htc::Protocol>(
         &mut self,
         runtime: &Runtime<'_, P>,
@@ -231,7 +259,11 @@ impl Owner {
         if self.retired {
             return Ok(Progress::Retired);
         }
-        if self.session.closing() && self.binding.is_some() {
+        if self
+            .binding
+            .as_ref()
+            .is_some_and(|binding| binding.revoked || self.session.closing())
+        {
             return self.unbind(runtime);
         }
         if let Some(failed) = self.unmapped.take() {
@@ -268,7 +300,7 @@ impl Owner {
         }
         let action = self
             .session
-            .next(snapshot, self.binding.map(|(route, _)| route))
+            .next(snapshot, self.binding.as_ref().map(|binding| binding.route))
             .map_err(Failure::State)?;
         match action {
             Action::Vdev(command) => {
@@ -292,7 +324,11 @@ impl Owner {
                 // SAFETY: the caller holds RTNL and the live original netdev.
                 let binding = unsafe { runtime.radio.bind_monitor(route, device) }
                     .map_err(Failure::Kernel)?;
-                self.binding = Some((route, binding));
+                self.binding = Some(Bound {
+                    route,
+                    token: binding,
+                    revoked: false,
+                });
                 Ok(Progress::Again)
             }
             Action::Unbind => self.unbind(runtime),
