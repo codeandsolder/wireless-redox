@@ -187,7 +187,21 @@ The metadata storage belongs to the ring, so it can move into a kernel
 worker without self-referential borrows. Device and epoch matching is
 required before a coherent allocation can be released.
 
-The diagnostic never invokes the hardware-facing paths. Actual PCI
-registration, IRQ/NAPI synchronization, wait queues, firmware request and
-live qualification are still required. The compile-only adapter needs a
-prepared target kernel; host Cargo CI qualifies the portable core.
+The MT7925 diagnostic also instantiates the complete binding, including
+the real command/RX/TX/status owners, firmware request, IRQ registration,
+probe lifecycle and fenced retirement. Retained function pointers force
+code generation; these diagnostic callbacks are not a production MAC and
+are never invoked. The portable lifecycle failure matrix runs in host CI.
+Production PCI driver registration, upper MAC association integration,
+non-fallible unbind failure handling and physical qualification remain.
+
+Both MT7925 objects emit LLVM stack-size metadata. After building, inspect
+the actual generated functions against the target's CONFIG_FRAME_WARN
+(in bytes), for example:
+
+```sh
+kernel/probe/check-stack.sh 2048 "$PROBE_OUTPUT/mt7925_adapter_check.o"     "$PROBE_OUTPUT/wireless_mt7925.o"
+```
+
+This checks individual static frame sizes, not the cumulative worst-case
+call chain, interrupts, or future concrete production MAC callbacks.

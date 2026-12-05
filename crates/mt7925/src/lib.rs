@@ -22,6 +22,7 @@ pub mod firmware;
 pub mod hif;
 pub mod inbox;
 pub mod key;
+pub mod lifecycle;
 pub mod mac_rx;
 pub mod mac_tx;
 pub mod mac_txs;

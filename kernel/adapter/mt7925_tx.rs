@@ -2,8 +2,9 @@
 //! Serialize data submission, WFDMA reap and firmware token-free processing.
 use super::{
     mt7925::{Fence, HardwareRing, ReceiveSink, Slots},
+    mt7925_inbox::Mailbox,
     mt7925_service::DataTx,
-    mt7925_setup::DataRing,
+    mt7925_setup::{DataRing, RetireFailure},
     streaming,
 };
 use kernel::{
@@ -12,7 +13,7 @@ use kernel::{
 };
 use wireless_mt7925::{
     descriptor::Buffer,
-    pci::{RingKind, TX_TOKEN_COUNT},
+    pci::{RingKind, RingMemory, TX_TOKEN_COUNT},
     plane::Disposition,
     rx::{self, PacketKind},
     session::Epoch,
@@ -58,25 +59,22 @@ pub(crate) trait Completions<T>: Send + Sync + 'static {
     fn canceled(&self, owner: T);
 }
 
-pub(crate) enum DrainError<T> {
-    Queue(Queue<T>),
-    Backend(HardwareRing),
-}
-
 /// The actual data ring and token inventory, shared by TX and both RX workers.
 #[pin_data]
 pub(crate) struct TxService<T, C> {
     epoch: Epoch,
+    mailbox: Arc<Mailbox>,
     completions: C,
     #[pin]
     queue: Mutex<Option<Queue<T>>>,
 }
 
 impl<T, C: Completions<T>> TxService<T, C> {
-    pub(crate) fn allocate(epoch: Epoch, completions: C) -> Result<Arc<Self>> {
+    pub(crate) fn allocate(mailbox: Arc<Mailbox>, completions: C) -> Result<Arc<Self>> {
+        let epoch = mailbox.epoch();
         Arc::pin_init(
             pin_init!(Self {
-                epoch, completions,
+                epoch, mailbox, completions,
                 queue <- kernel::new_mutex!(None, "mt7925-data-tx"),
             }),
             GFP_KERNEL,
@@ -100,20 +98,37 @@ impl<T, C: Completions<T>> TxService<T, C> {
         Ok(())
     }
 
+    /// Called only on the fully installed, still-private startup graph.
+    pub(super) fn arm(&self) -> Result<RingMemory> {
+        let slot = self.queue.lock();
+        let queue = slot.as_ref().ok_or(ENODEV)?;
+        let backend = queue.backend();
+        backend.arm();
+        Ok(backend.memory())
+    }
+
     /// Stage under exclusive ownership; the builder may map sleepable DMA.
     pub(crate) fn stage<E>(
         &self,
         build: impl FnOnce(u16) -> core::result::Result<(T, Buffer), E>,
     ) -> Stage<T, E> {
-        self.queue
-            .lock()
-            .as_mut()
+        let mut slot = self.queue.lock();
+        // IRQ faults close the shared mailbox immediately. An operation
+        // admitted before closure still belongs to this queue and must be
+        // joined by the upper producer gate before the physical fence.
+        if self.mailbox.is_closed() {
+            return Err(StageError::Queue(tx::Error::Inactive));
+        }
+        slot.as_mut()
             .ok_or(StageError::Queue(tx::Error::Inactive))?
             .stage(build)
     }
 
     pub(crate) fn publish(&self) -> core::result::Result<usize, tx::Error<Error>> {
         let mut slot = self.queue.lock();
+        if self.mailbox.is_closed() {
+            return Err(tx::Error::Inactive);
+        }
         self.completions
             .publish(slot.as_mut().ok_or(tx::Error::Inactive)?)
     }
@@ -149,19 +164,21 @@ impl<T, C: Completions<T>> TxService<T, C> {
         &self,
         mut queue: Queue<T>,
         fence: &Fence,
-    ) -> core::result::Result<(), DrainError<T>> {
+    ) -> core::result::Result<(), RetireFailure<Queue<T>>> {
         if fence.epoch() != self.epoch || queue.epoch() != self.epoch {
-            return Err(DrainError::Queue(queue));
+            return Err(RetireFailure::Ring(queue));
         }
         loop {
             match queue.drain_next() {
                 Ok(Some(owner)) => self.completions.canceled(owner),
                 Ok(None) => break,
-                Err(_) => return Err(DrainError::Queue(queue)),
+                Err(_) => return Err(RetireFailure::Ring(queue)),
             }
         }
-        let (backend, _, _) = queue.into_parts_after_drain().map_err(DrainError::Queue)?;
-        backend.release(fence).map_err(DrainError::Backend)
+        let (backend, _, _) = queue
+            .into_parts_after_drain()
+            .map_err(RetireFailure::Ring)?;
+        backend.release(fence).map_err(RetireFailure::Backend)
     }
 }
 
