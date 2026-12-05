@@ -4,7 +4,10 @@
 //! The descriptor PPDU identity is wider than the PHY identity. Neither a
 //! peer identifier nor raw RSSI, bandwidth or RU code implies a host mapping.
 
-use crate::monitor_status::{Event, Tlv};
+use crate::{
+    monitor_eht,
+    monitor_status::{self, Event, Tlv},
+};
 
 /// Number of representable six-bit HAL user indices.
 pub const USERS: usize = 64;
@@ -43,6 +46,8 @@ pub enum Error {
     User(u8),
     /// Conflicting records in one PPDU.
     Conflict(u16),
+    /// An EHT-SIG aggregate exceeded its bound or selected a truncated layout.
+    Eht(monitor_eht::Error),
     /// A status event did not belong to the active descriptor PPDU.
     Identity,
 }
@@ -287,6 +292,8 @@ pub struct Signals {
     pub he_mu: Option<[u32; 2]>,
     /// EHT U-SIG common and non-common words.
     pub usig: Option<[u32; 2]>,
+    /// EHT common fields shared by all observed aggregates.
+    pub eht: Option<monitor_eht::Common>,
 }
 
 /// Decoded telemetry fields for one recognized original TLV.
@@ -404,6 +411,9 @@ pub struct User {
     pub stats: Option<UserStats>,
     /// Extended bitmap words, even if they arrived before base statistics.
     pub bitmap_ext: Option<[u32; 6]>,
+    /// Original EHT-SIG run associated with this HAL TLV user index.
+    /// This does not by itself establish the captured station identity.
+    pub eht_sig: Option<monitor_eht::Record>,
 }
 
 /// Completed descriptor PPDU report; borrows preallocated user storage.
@@ -437,6 +447,8 @@ pub struct State {
     active: Option<u32>,
     common: Common,
     invalid: Option<Error>,
+    eht_pending: Option<u8>,
+    eht_aggregate: monitor_eht::Aggregate,
 }
 
 fn install<T: Eq>(slot: &mut Option<T>, value: T, tag: u16) -> Result<(), Error> {
@@ -448,7 +460,58 @@ fn install<T: Eq>(slot: &mut Option<T>, value: T, tag: u16) -> Result<(), Error>
 }
 
 impl State {
+    fn finish_eht(&mut self, users: &mut [User; USERS]) -> Result<(), Error> {
+        if let Some(user) = self.eht_pending.take() {
+            let raw = core::mem::take(&mut self.eht_aggregate);
+            install(
+                &mut users
+                    .get_mut(usize::from(user))
+                    .ok_or(Error::User(user))?
+                    .eht_sig,
+                monitor_eht::Record { raw, signal: None },
+                monitor_eht::TAG,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn decode_eht(&mut self, users: &mut [User; USERS]) -> Result<(), Error> {
+        self.finish_eht(users)?;
+        let Some(usig) = self.common.signals.usig else {
+            return Ok(());
+        };
+        let mut common = None;
+        for user in users {
+            if let Some(record) = &mut user.eht_sig {
+                record.signal = record.raw.decode(usig).map_err(Error::Eht)?;
+                if let Some(signal) = record.signal {
+                    common = Some(common.map_or(signal.common, |old: monitor_eht::Common| {
+                        old.intersection(signal.common)
+                    }));
+                }
+            }
+        }
+        self.common.signals.eht = common;
+        Ok(())
+    }
+
     fn sample(&mut self, users: &mut [User; USERS], tlv: Tlv<'_>) -> Result<(), Error> {
+        // The DUMMY marker ends a physical DMA buffer, not the logical
+        // aggregate. All other tags (and a new HAL user) delimit a run.
+        if tlv.tag == monitor_status::DUMMY {
+            return Ok(());
+        }
+        if tlv.tag == monitor_eht::TAG {
+            if usize::from(tlv.user) >= USERS {
+                return Err(Error::User(tlv.user));
+            }
+            if self.eht_pending != Some(tlv.user) {
+                self.finish_eht(users)?;
+                self.eht_pending = Some(tlv.user);
+            }
+            return self.eht_aggregate.append(tlv.value).map_err(Error::Eht);
+        }
+        self.finish_eht(users)?;
         match decode(tlv)? {
             Some(Sample::Start(v)) => install(&mut self.common.start, v, tlv.tag),
             Some(Sample::Rssi(v)) => install(&mut self.common.rssi, v, tlv.tag),
@@ -494,6 +557,8 @@ impl State {
                 self.active = Some(ppdu);
                 self.common = Common::default();
                 self.invalid = None;
+                self.eht_pending = None;
+                self.eht_aggregate = monitor_eht::Aggregate::default();
                 users.fill(User::default());
             }
             Event::Tlv { ppdu, tlv } => {
@@ -505,9 +570,16 @@ impl State {
                     };
                 }
             }
-            Event::Discard { .. } => self.active = None,
+            Event::Discard { .. } => {
+                self.active = None;
+                self.eht_pending = None;
+                self.eht_aggregate = monitor_eht::Aggregate::default();
+            }
             Event::Complete(ppdu) => {
                 let active = self.active.take();
+                if self.invalid.is_none() && active == Some(ppdu) {
+                    self.invalid = self.decode_eht(users).err();
+                }
                 let reason = self
                     .invalid
                     .take()

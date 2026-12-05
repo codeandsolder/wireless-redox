@@ -11,6 +11,7 @@ use wireless_ieee80211::{
 };
 
 use crate::{
+    monitor_eht::{self, Allocation},
     monitor_mpdu::Frame,
     monitor_telemetry::{self, Common, Signals, UserPhy},
     rx_decap::Format,
@@ -252,22 +253,44 @@ fn eht_user(user: UserPhy) -> Option<u32> {
     Some(value)
 }
 
-fn eht(common: Common, users: &[u32]) -> Phy<'_> {
-    let mut known = 0;
-    let mut data = [0; 9];
+fn eht(
+    common: Common,
+    signal: Option<monitor_eht::Signal>,
+    phy: Option<UserPhy>,
+    users: &[u32],
+) -> Phy<'_> {
+    // When the common records disagree, use only the selected user's
+    // original record; do not OR conflicting allocation bitfields.
+    let fields = signal.map(|signal| signal.common).or(common.signals.eht);
+    let mut known = fields.map_or(0, |fields| fields.known);
+    let mut data = fields.map_or([0; 9], |fields| fields.data);
     if let Some(phy) = common.phy {
-        if phy.cp <= 2 {
+        if fields.is_none() && phy.cp <= 2 {
             known |= 4;
             data[0] |= phy.cp << 7;
         }
-        if phy.ltf <= 2 {
-            known |= 0x10;
-            data[0] |= phy.ltf << 9;
+        // HAL LTF 0/1/2 = 1x/2x/4x; radiotap reserves zero for
+        // unknown. Its EHT_LTF known bit refers to *number* of symbols,
+        // not symbol size, and is set only by the actual SIG prefix.
+        if fields.is_none() && phy.ltf <= 2 {
+            data[0] |= (phy.ltf + 1) << 9;
+        }
+    }
+    if let Some(allocation) = phy.and_then(Allocation::from_phy) {
+        known |= 0x0040_0000;
+        data[1] |= allocation.size;
+        if let Some(index) = allocation.index {
+            known |= 0x0080_0000;
+            data[1] |= index << 5;
         }
     }
     Phy::Eht {
         usig: common.signals.usig.map(usig),
-        eht: (known != 0 || !users.is_empty()).then_some(radiotap::Eht { known, data, users }),
+        eht: (known != 0 || data != [0; 9] || !users.is_empty()).then_some(radiotap::Eht {
+            known,
+            data,
+            users,
+        }),
     }
 }
 
@@ -310,7 +333,19 @@ pub fn encode<'a>(
         (_, Some(stats)) => Some(stats.packet_type),
         _ => None,
     };
-    let eht_user = phy.and_then(eht_user);
+    let sig = user
+        .and_then(|user| user.eht_sig)
+        .and_then(|record| record.signal);
+    // Generic PHY TLV user index alone is not enough to label a SIG word
+    // as captured data. Corroborate the exact user with independent PHY
+    // fields. All unassociated original SIG words remain in telemetry.
+    let matched = sig
+        .zip(phy)
+        .and_then(|(signal, phy)| signal.user_for_phy(phy).map(|user| (signal, user)));
+    let sig = matched.map(|(signal, _)| signal);
+    let eht_user = matched
+        .map(|(_, user)| user.radiotap() | 0x80)
+        .or_else(|| phy.and_then(eht_user));
     let encoding = match kind {
         Some(0 | 1) => kind
             .and_then(|kind| legacy(kind, common.signals))
@@ -323,8 +358,8 @@ pub fn encode<'a>(
         Some(2) => phy.and_then(ht),
         Some(3) => phy.and_then(vht),
         Some(4) => phy.and_then(|phy| he(phy, common.signals)),
-        Some(6) => Some(eht(common, eht_user.as_slice())),
-        _ if common.signals.usig.is_some() => Some(eht(common, &[])),
+        Some(6) => Some(eht(common, sig, phy, eht_user.as_slice())),
+        _ if common.signals.usig.is_some() => Some(eht(common, None, None, &[])),
         _ => None,
     }
     .unwrap_or_default();

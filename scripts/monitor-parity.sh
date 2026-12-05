@@ -32,10 +32,13 @@ sed -n '/^#define ATH12K_MON_RX_PKT_OFFSET[[:space:]]/p' "$work/dp_mon.h" >> "$w
 tar --zstd -xOf "$archive" backports-7.2/include/net/ieee80211_radiotap.h > "$work/radiotap.h"
 sed -n '/^#define HAL_RX_USIG_/p; /^struct hal_mon_usig_cmn {/,/^}/p; /^struct hal_mon_usig_tb {/,/^}/p; /^struct hal_mon_usig_mu {/,/^}/p; /^union hal_mon_usig_non_cmn {/,/^}/p; /^struct hal_mon_usig_hdr {/,/^}/p' "$work/wifi7/hal_rx.h" >> "$work/monitor_definitions.inc"
 sed -n '/^enum ieee80211_radiotap_eht_usig_common {/,/^};/p; /^enum ieee80211_radiotap_eht_usig_mu {/,/^};/p; /^enum ieee80211_radiotap_eht_usig_tb {/,/^};/p' "$work/radiotap.h" >> "$work/monitor_definitions.inc"
+sed -n '/^#define HAL_RX_EHT_SIG_/p; /^struct hal_eht_sig_.* {/,/^}/p; /^union hal_eht_sig_user_field {/,/^}/p; /^enum hal_eht_bw {/,/^};/p' "$work/wifi7/hal_rx.h" >> "$work/monitor_definitions.inc"
+sed -n '/^#define HAL_EHT_RU_26[[:space:]]/,/^void ath12k_wifi7_hal_reo_status_queue_stats/{ /^void /!p; }' "$work/wifi7/hal_rx.h" >> "$work/monitor_definitions.inc"
+sed -n '/^enum ieee80211_radiotap_eht_known {/,/^};/p; /^enum ieee80211_radiotap_eht_data {/,/^};/p; /^enum ieee80211_radiotap_eht_user_info {/,/^};/p' "$work/radiotap.h" >> "$work/monitor_definitions.inc"
 "$@" -std=c17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/monitor_oracle.c" -o "$work/oracle.o"
 "$@" "$work/oracle.o" -o "$work/oracle"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example monitor_reference > "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
-printf 'Matched original monitor source/destination layouts, HAL TLV masks, embedded capture reference extents and flags, typed telemetry, MPDU/MSDU fields and qualified U-SIG fields.\n'
+printf 'Matched original monitor source/destination layouts, HAL TLV masks, embedded capture reference extents and flags, typed telemetry, MPDU/MSDU fields, U-SIG, EHT-SIG and MRU placement fields.\n'

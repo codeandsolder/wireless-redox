@@ -484,7 +484,10 @@ fn per_user_eht_metadata_and_raw_scatter_output() -> Result<(), String> {
         monitor_output::{self, Fcs, Policy, Signal},
         monitor_telemetry::{self as telem, Completed},
     };
-    let mut users = [telem::User::default(); telem::USERS];
+    let mut users = Box::<[telem::User; telem::USERS]>::try_from(
+        vec![telem::User::default(); telem::USERS].into_boxed_slice(),
+    )
+    .unwrap_or_else(|_| unreachable!());
     let mut state = telem::State::default();
     assert!(state.observe(&mut users, Event::Begin(PPDU)).is_none());
     let start = words([PHY, (6115 << 16) | 0x21, 0, 0, 0, 0]);
@@ -535,8 +538,8 @@ fn per_user_eht_metadata_and_raw_scatter_output() -> Result<(), String> {
     assert_eq!(prefix[10..16], [0xe3, 0x17, 0x40, 0x01, 0xd8, 0]);
     assert_eq!(prefix[16..20], [33, 0, 12, 0]);
     assert_eq!(prefix[32..36], [34, 0, 44, 0]);
-    assert_eq!(prefix[36..40], [0x14, 0, 0, 0]);
-    assert_eq!(prefix[40..44], [0x80, 0x04, 0, 0]);
+    assert_eq!(prefix[36..40], [4, 0, 0, 0]);
+    assert_eq!(prefix[40..44], [0x80, 0x06, 0, 0]);
     assert_eq!(prefix[76..80], [0x96, 0, 0xd8, 0x01]);
     // A different PPDU cannot leak channel, signal or PHY metadata.
     let mismatched = telem::Report {
@@ -604,7 +607,10 @@ fn legacy_ht_vht_and_he_use_the_actual_user_and_qualified_rssi() -> Result<(), S
             ],
         ),
     ] {
-        let mut users = [telem::User::default(); telem::USERS];
+        let mut users = Box::<[telem::User; telem::USERS]>::try_from(
+            vec![telem::User::default(); telem::USERS].into_boxed_slice(),
+        )
+        .unwrap_or_else(|_| unreachable!());
         let mut state = telem::State::default();
         assert!(state.observe(&mut users, Event::Begin(PPDU)).is_none());
         let sig: Vec<u8> = sig.into_iter().flat_map(u32::to_le_bytes).collect();
@@ -640,5 +646,99 @@ fn legacy_ht_vht_and_he_use_the_actual_user_and_qualified_rssi() -> Result<(), S
             Ok(expected.as_slice())
         );
     }
+    Ok(())
+}
+
+#[test]
+fn eht_radiotap_uses_selected_user_and_fourth_segment_ru() -> Result<(), String> {
+    use wireless_ath12k::{
+        monitor_eht,
+        monitor_output::{self, Fcs, Policy, Signal},
+        monitor_telemetry::{self as telem, Completed},
+    };
+    let mut users = Box::<[telem::User; telem::USERS]>::try_from(
+        vec![telem::User::default(); telem::USERS].into_boxed_slice(),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let mut state = telem::State::default();
+    assert!(state.observe(&mut users, Event::Begin(PPDU)).is_none());
+    // User 7 occupies the fourth 80 MHz segment, 242-tone RU index 13.
+    // User 8 has a different allocation and must not overwrite it.
+    for (tag, user, bytes) in [
+        (telem::USIG, 0, words([5 << 3, 1 << 31])),
+        (
+            telem::USER_PHY,
+            7,
+            words([
+                PHY | (6 << 24) | (2 << 29),
+                5 | (4 << 16),
+                0x5fff_8100,
+                1 << 24,
+                0,
+                0,
+                0,
+                0,
+            ]),
+        ),
+        (
+            telem::USER_PHY,
+            8,
+            words([
+                PHY | (6 << 24) | (2 << 29),
+                7 | (4 << 16),
+                0xfff5_8000,
+                2,
+                0,
+                0,
+                0,
+                0,
+            ]),
+        ),
+        (
+            monitor_eht::TAG,
+            7,
+            words([0x12, 0, 0, 0, 0x7b | (5 << 11) | (1 << 16) | (1 << 21)]),
+        ),
+        (
+            monitor_eht::TAG,
+            8,
+            words([0x12, 0, 0, 0, 0x1c8 | (7 << 11) | (1 << 21)]),
+        ),
+    ] {
+        assert!(
+            state
+                .observe(
+                    &mut users,
+                    Event::Tlv {
+                        ppdu: PPDU,
+                        tlv: tlv(tag, user, &bytes)
+                    }
+                )
+                .is_none()
+        );
+    }
+    let Some(Completed::Report(report)) = state.observe(&mut users, Event::Complete(PPDU)) else {
+        return Err("missing report".into());
+    };
+    let frame = output_frame(0, 0)?;
+    let mut storage = [0; monitor_output::HEADER_BYTES];
+    let prefix = monitor_output::encode(
+        frame,
+        Some(report),
+        Policy {
+            fcs: Fcs::Stripped,
+            signal: Signal::Unknown,
+        },
+        &mut storage,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(prefix.len(), 76);
+    assert_eq!(prefix[28..32], [34, 0, 44, 0]);
+    let known = u32::from_le_bytes(prefix[32..36].try_into().map_err(|_| "known")?);
+    let data1 = u32::from_le_bytes(prefix[40..44].try_into().map_err(|_| "data1")?);
+    let user = u32::from_le_bytes(prefix[72..76].try_into().map_err(|_| "user")?);
+    assert_eq!(known & 0x00c0_0000, 0x00c0_0000);
+    assert_eq!(data1 & 0x1fff, 3 | (13 << 5));
+    assert_eq!(user, 0xb7 | (123 << 8) | (1 << 19) | (5 << 20) | (1 << 24));
     Ok(())
 }

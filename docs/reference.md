@@ -791,9 +791,18 @@ with the correct polarity. It uses all six TB disregard bits, correcting the
 five-bit mask in the pinned kernel header (see
 https://radiotap.org/fields/U-SIG.html). Undefined PHY versions or UL/DL
 and compression-mode combinations retain common metadata only.
-HE reports qualified per-user fields, including NSTS and GI; full HE-SIG
-and EHT-SIG aggregation, extended-SU discrimination and RU/STA-ID radiotap
-metadata remain separate work. Physical monitor capture qualification, reconstruction
+EHT-SIG fragments are accumulated per hardware user up to the original
+128-byte bound, retaining the raw bytes and decoding after U-SIG is known.
+The decoder distinguishes sounding, compressed single-user, MU-MIMO and
+OFDMA layouts. Common fields survive cross-user reconciliation only when
+consistent. The selected MPDU user is independently corroborated against
+PHY metadata before reporting STA-ID and user encoding. RU/MRU size and
+index are separately qualified; all 28 documented composite allocations
+are decoded without summing enum codes. Unknown layouts remain raw.
+The pinned NDP NSS mask overlaps the LTF field; the non-overlapping on-air
+layout is used, pending hardware confirmation. EHT LTF count-known is not
+inferred from a known LTF size. HE reports qualified per-user fields;
+full HE-SIG and extended-SU discrimination remain separate work. Physical monitor capture qualification, reconstruction
 of decapped captures, production monitor-VDEV delivery and hardware FCS/RSSI
 qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
 descriptor structures, masks and capture extent definitions from pinned
