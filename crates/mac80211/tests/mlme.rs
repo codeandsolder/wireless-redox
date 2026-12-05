@@ -960,3 +960,399 @@ fn partial_initialization_and_rejected_auth_drain_exact_owners() -> Test {
     check(sta.drained(draining, 7))?;
     Ok(())
 }
+
+fn split_start(sta: &mut Station, req: Request) -> Result<(ConnectionId, Ticket), String> {
+    let AuthOwner::External(algorithm) = req.authentication else {
+        return Err("not external".into());
+    };
+    let (id, effect) = check(sta.start(req, 0))?;
+    let Work::SplitAuthentication(exchange, selected) =
+        check(sta.prepared(ticket(effect, Work::Prepare)?, true, 1))?.work
+    else {
+        return Err("missing split exchange".into());
+    };
+    assert_eq!(selected, algorithm);
+    assert_eq!(sta.split_exchange(id), Some(exchange));
+    Ok((id, exchange))
+}
+
+fn split_send(
+    sta: &mut Station,
+    exchange: Ticket,
+    algorithm: Algorithm,
+    transaction: u16,
+    data: &[u8],
+    now: u64,
+) -> Result<Ticket, String> {
+    let Work::SendExternalAuthentication(owner, tx) = check(sta.split_transmit(
+        exchange,
+        Auth {
+            algorithm,
+            transaction,
+            status: 0,
+            data,
+        },
+        &[],
+        now,
+    ))?
+    .work
+    else {
+        return Err("missing split TX".into());
+    };
+    assert_eq!(owner, exchange);
+    check(sta.split_tx_arm(exchange, tx))?;
+    Ok(tx)
+}
+
+fn sae_challenge(
+    sta: &mut Station,
+    target: &Target,
+    exchange: Ticket,
+    rx: RxLink,
+    link: Link,
+) -> Test {
+    let commit = split_send(sta, exchange, Algorithm::SAE, 1, &[1, 2], 2)?;
+    assert_eq!(
+        sta.associate_verified(exchange, target, Security::Controlled, None, 2),
+        Err(Error::Phase)
+    );
+    assert_eq!(sta.external_result(exchange, Ok(()), 2), Err(Error::Phase));
+    // Anti-clogging challenge is forwarded and requires a fresh commit.
+    assert_eq!(
+        receive(
+            sta,
+            rx,
+            link.local,
+            link.peer,
+            11,
+            &[3, 0, 1, 0, 76, 0, 9],
+            3
+        )?
+        .work,
+        Work::ExternalFrame(exchange)
+    );
+    assert_eq!(
+        sta.split_transmit(
+            exchange,
+            Auth {
+                algorithm: Algorithm::SAE,
+                transaction: 2,
+                status: 0,
+                data: &[4]
+            },
+            &[],
+            3
+        ),
+        Err(Error::Request)
+    );
+    let retry = split_send(sta, exchange, Algorithm::SAE, 1, &[9, 1, 2], 4)?;
+    assert_ne!(commit, retry);
+    assert_eq!(sta.split_tx_status(commit, true, 4), Err(Error::Stale));
+    // Hash-to-element/PK commit status is continuation, not a denial.
+    assert_eq!(
+        receive(sta, rx, link.local, link.peer, 11, &[3, 0, 1, 0, 126, 0], 5)?.work,
+        Work::ExternalFrame(exchange)
+    );
+    Ok(())
+}
+
+#[test]
+fn split_sae_both_confirm_orders_and_failed_ack() -> Test {
+    for peer_first in [false, true] {
+        let mut sta = station(true, false)?;
+        let req = request(
+            1,
+            2,
+            AuthOwner::External(Algorithm::SAE),
+            RequestKind::Authenticate,
+            Security::Controlled,
+        )?;
+        let target = req.target;
+        let link = some(target.link(0))?;
+        let (id, exchange) = split_start(&mut sta, req)?;
+        let rx = source(id, link, 0);
+        sae_challenge(&mut sta, &target, exchange, rx, link)?;
+        let confirm_frame = [3, 0, 2, 0, 0, 0, 5];
+        if peer_first {
+            assert_eq!(
+                receive(&mut sta, rx, link.local, link.peer, 11, &confirm_frame, 6)?.work,
+                Work::ExternalFrame(exchange)
+            );
+        }
+        let confirm = split_send(&mut sta, exchange, Algorithm::SAE, 2, &[4, 5], 7)?;
+        if !peer_first {
+            // Peer response before local TX status is not evidence that
+            // our confirm was actually transmitted.
+            assert_eq!(
+                receive(&mut sta, rx, link.local, link.peer, 11, &confirm_frame, 8)?.work,
+                Work::ExternalFrame(exchange)
+            );
+        }
+        assert_eq!(
+            sta.associate_verified(exchange, &target, Security::Controlled, None, 8),
+            Err(Error::Phase)
+        );
+        let Work::RetrySplitAuthentication(owner, previous, retried) =
+            check(sta.split_tx_status(confirm, false, 9))?.work
+        else {
+            return Err("missing exact retry".into());
+        };
+        assert_eq!(owner, exchange);
+        assert_eq!(previous, confirm);
+        assert_ne!(retried, confirm);
+        assert_eq!(sta.split_tx_arm(exchange, confirm), Err(Error::Stale));
+        assert_eq!(sta.split_tx_status(retried, true, 10), Err(Error::Phase));
+        check(sta.split_tx_arm(exchange, retried))?;
+        assert_eq!(sta.split_tx_status(confirm, true, 10), Err(Error::Stale));
+        assert_eq!(check(sta.split_tx_status(retried, true, 11))?, Effect::NONE);
+        assert_eq!(sta.admission(rx), Admission::Closed);
+        assert_eq!(
+            sta.associate_verified(exchange, &target, Security::Open, None, 12),
+            Err(Error::Request)
+        );
+        let wrong = check(Target::single(superfluous_link()?))?;
+        assert_eq!(
+            sta.associate_verified(exchange, &wrong, Security::Controlled, None, 12),
+            Err(Error::Request)
+        );
+        let mark = ticket(
+            check(sta.associate_verified(exchange, &target, Security::Controlled, None, 12))?,
+            Work::MarkAuthenticated,
+        )?;
+        assert_eq!(sta.split_exchange(id), None);
+        assert_eq!(sta.admission(rx), Admission::Closed);
+        assert!(sta.authenticated(retried, true, 12).is_err());
+        let prep = ticket(
+            check(sta.authenticated(mark, true, 13))?,
+            Work::PrepareAssociation,
+        )?;
+        assert_eq!(sta.admission(rx), Admission::Closed);
+        assoc_ticket(check(sta.association_prepared(prep, true, 14))?, None)?;
+    }
+    Ok(())
+}
+
+fn superfluous_link() -> Result<Link, String> {
+    link(4, 2)
+}
+
+#[test]
+fn split_qualified_protocol_variants() -> Test {
+    for algorithm in [
+        Algorithm::FT,
+        Algorithm::from_wire(4),
+        Algorithm::from_wire(5),
+        Algorithm::from_wire(6),
+        Algorithm::from_wire(128),
+        Algorithm::EPPKE,
+        Algorithm::IEEE8021X,
+    ] {
+        let mut sta = station(true, false)?;
+        let req = request(
+            1,
+            2,
+            AuthOwner::External(algorithm),
+            RequestKind::Authenticate,
+            Security::Controlled,
+        )?;
+        let target = req.target;
+        let link = some(target.link(0))?;
+        let (id, exchange) = split_start(&mut sta, req)?;
+        let rx = source(id, link, 0);
+        let data = if algorithm == Algorithm::IEEE8021X {
+            &[1, 0, 7][..]
+        } else {
+            &[7][..]
+        };
+        let tx = split_send(&mut sta, exchange, algorithm, 1, data, 2)?;
+        let mut body = [0; 32];
+        let first = Auth {
+            algorithm,
+            transaction: 2,
+            status: 0,
+            data,
+        };
+        let payload = check(first.write(&mut body))?;
+        assert_eq!(
+            receive(&mut sta, rx, link.local, link.peer, 11, payload, 3)?.work,
+            Work::ExternalFrame(exchange)
+        );
+        assert!(sta.split_tx_status(tx, false, 4).is_err());
+        if matches!(algorithm, Algorithm::EPPKE | Algorithm::IEEE8021X) {
+            assert_eq!(
+                sta.associate_verified(exchange, &target, Security::Controlled, None, 4),
+                Err(Error::Phase)
+            );
+            let final_tx = split_send(&mut sta, exchange, algorithm, 3, data, 5)?;
+            if algorithm == Algorithm::IEEE8021X {
+                let payload = check(
+                    Auth {
+                        transaction: 4,
+                        status: 153,
+                        data: &[0, 0],
+                        ..first
+                    }
+                    .write(&mut body),
+                )?;
+                assert_eq!(
+                    receive(&mut sta, rx, link.local, link.peer, 11, payload, 6)?.work,
+                    Work::ExternalFrame(exchange)
+                );
+            } else {
+                check(sta.split_tx_status(final_tx, true, 6))?;
+            }
+        }
+        let mark = ticket(
+            check(sta.associate_verified(exchange, &target, Security::Controlled, None, 7))?,
+            Work::MarkAuthenticated,
+        )?;
+        let (drained, _) = drain(check(sta.authenticated(mark, false, 8))?, Cause::Driver)?;
+        check(sta.drained(drained, 9))?;
+        assert_eq!(sta.current(), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn split_mlo_primary_preserved() -> Test {
+    let mut sta = station(false, false)?;
+    let target = multi()?;
+    let primary = some(target.link(target.primary()))?;
+    let mut links = [None; LINK_COUNT];
+    links[usize::from(target.primary())] = Some(primary);
+    let auth_target = check(Target::multi(
+        target.local(),
+        target.peer(),
+        target.primary(),
+        &links,
+    ))?;
+    let mut req = request(
+        1,
+        2,
+        AuthOwner::External(Algorithm::EPPKE),
+        RequestKind::Authenticate,
+        Security::Controlled,
+    )?;
+    req.target = auth_target;
+    let (id, exchange) = split_start(&mut sta, req)?;
+    let auth = Auth {
+        algorithm: Algorithm::EPPKE,
+        transaction: 1,
+        status: 0,
+        data: &[],
+    };
+    assert_eq!(
+        sta.split_transmit(exchange, auth, &[], 2),
+        Err(Error::Request)
+    );
+    let mle = [255, 10, 107, 0, 0, 7, 2, 0, 0, 0, 0, 10];
+    let Work::SendExternalAuthentication(_, first) =
+        check(sta.split_transmit(exchange, auth, &mle, 2))?.work
+    else {
+        return Err("missing initial TX".into());
+    };
+    check(sta.split_tx_arm(exchange, first))?;
+    let rx = source(id, primary, target.primary());
+    assert_eq!(
+        receive(
+            &mut sta,
+            rx,
+            target.local(),
+            target.peer(),
+            11,
+            &[9, 0, 2, 0, 0, 0],
+            3
+        )?
+        .work,
+        Work::ExternalFrame(exchange)
+    );
+    let Work::SendExternalAuthentication(_, tx) = check(sta.split_transmit(
+        exchange,
+        Auth {
+            transaction: 3,
+            ..auth
+        },
+        &mle,
+        4,
+    ))?
+    .work
+    else {
+        return Err("missing final TX".into());
+    };
+    check(sta.split_tx_arm(exchange, tx))?;
+    check(sta.split_tx_status(tx, true, 5))?;
+    let mark = ticket(
+        check(sta.associate_verified(exchange, &target, Security::Controlled, None, 6))?,
+        Work::MarkAuthenticated,
+    )?;
+    let prep = ticket(
+        check(sta.authenticated(mark, true, 7))?,
+        Work::PrepareAssociation,
+    )?;
+    assert_eq!(
+        sta.request(id).ok_or("request")?.target.mask(),
+        target.mask()
+    );
+    assert!(matches!(
+        check(sta.association_prepared(prep, false, 8))?.work,
+        Work::Drain(_, _)
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn split_exact_retry_expiry() -> Test {
+    let mut sta = station(true, false)?;
+    let req = request(
+        1,
+        2,
+        AuthOwner::External(Algorithm::SAE),
+        RequestKind::Authenticate,
+        Security::Controlled,
+    )?;
+    let (_, exchange) = split_start(&mut sta, req)?;
+    let first = split_send(&mut sta, exchange, Algorithm::SAE, 1, &[1], 2)?;
+    assert_eq!(sta.deadline(), Some((first, 502)));
+    let Work::RetrySplitAuthentication(_, previous, second) = check(sta.expire(first, 502))?.work
+    else {
+        return Err("missing retry".into());
+    };
+    assert_eq!(previous, first);
+    assert_eq!(sta.split_tx_arm(exchange, first), Err(Error::Stale));
+    check(sta.split_tx_arm(exchange, second))?;
+    assert_eq!(check(sta.expire(first, 1002))?, Effect::NONE);
+    let Work::RetrySplitAuthentication(_, previous, third) = check(sta.expire(second, 1002))?.work
+    else {
+        return Err("missing retry".into());
+    };
+    assert_eq!(previous, second);
+    check(sta.split_tx_arm(exchange, third))?;
+    drain(check(sta.expire(third, 1502))?, Cause::Timeout)?;
+    Ok(())
+}
+
+#[test]
+fn repeated_open_authentication_reuses_connection() -> Test {
+    let mut sta = station(true, false)?;
+    let req = request(
+        1,
+        2,
+        AuthOwner::Open,
+        RequestKind::Authenticate,
+        Security::Open,
+    )?;
+    let (id, effect) = check(sta.start(req, 0))?;
+    let first = ticket(
+        check(sta.prepared(ticket(effect, Work::Prepare)?, true, 1))?,
+        Work::SendAuthentication,
+    )?;
+    let repeated = ticket(
+        check(sta.repeat_open_authentication(id, 1))?,
+        Work::SendAuthentication,
+    )?;
+    assert_ne!(first, repeated);
+    assert_eq!(sta.current(), Some(id));
+    assert_eq!(sta.deadline(), Some((repeated, 501)));
+    Ok(())
+}

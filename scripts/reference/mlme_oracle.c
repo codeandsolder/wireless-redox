@@ -104,8 +104,14 @@ static void skb_put_data(struct sk_buff *skb,const void *p,size_t len){memcpy(sk
 static int ieee80211_wep_encrypt(struct ieee80211_local *local,struct sk_buff *skb,const u8 *key,u8 len,u8 idx){abort();}
 static void kfree_skb(struct sk_buff *skb){free(skb);}
 static bool output_wire;
+static u16 last_transaction, last_status;
 static void ieee80211_tx_skb(struct ieee80211_sub_if_data *sdata,struct sk_buff *skb){
-    if(output_wire && fwrite(skb->data+skb->offset,1,skb->len,stdout)!=skb->len)abort();
+    const u8 *frame=skb->data+skb->offset;
+    if(skb->len>=30 && (get_unaligned_le16(frame)&0xfc)==IEEE80211_STYPE_AUTH){
+        last_transaction=get_unaligned_le16(frame+26);
+        last_status=get_unaligned_le16(frame+28);
+    }
+    if(output_wire && fwrite(frame,1,skb->len,stdout)!=skb->len)abort();
     free(skb);
 }
 static unsigned outcome;
@@ -201,9 +207,27 @@ static void retries(struct ieee80211_sub_if_data *sdata){
         }
     }
 }
+static void transaction_fields(struct ieee80211_sub_if_data *sdata){
+    const u16 values[]={0,1,2,3,4,255,65534,65535};
+    const u16 statuses[]={0,1,76,126,127,153,255,65535};
+    const u8 eapol[]={0,0};
+    sdata->vif.mld=false;
+    sdata->local->hw.reports_ack=false;
+    for(size_t alg=0;alg<10;alg++)
+    for(size_t i=0;i<8;i++)
+    for(size_t j=0;j<8;j++){
+        struct ieee80211_mgd_auth_data auth={
+            .algorithm=algs[alg],.trans=values[i],.status=statuses[j],
+            .data=eapol,.data_len=sizeof(eapol)
+        };
+        sdata->u.mgd.auth_data=&auth;
+        if(ieee80211_auth(sdata))abort();
+        word(last_transaction); word(last_status); word(auth.expected_transaction);
+    }
+}
 int main(void){
     struct ieee80211_local local={0};
     struct ieee80211_sub_if_data sdata={.local=&local,.vif={.type=NL80211_IFTYPE_STATION,.addr={2,0,0,0,0,10}}};
-    wire_cases(&sdata); classifications(&sdata); retries(&sdata);
+    wire_cases(&sdata); classifications(&sdata); retries(&sdata); transaction_fields(&sdata);
     return fflush(stdout)==EOF;
 }

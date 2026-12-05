@@ -10,6 +10,7 @@
 //! timer, and firmware owners have drained. A timeout is not such evidence.
 
 pub mod policy;
+mod split;
 pub mod topology;
 pub mod wire;
 
@@ -214,11 +215,18 @@ pub enum Work {
     SendAuthentication(Ticket),
     /// Start userspace authentication, retaining its exact exchange ticket.
     ExternalAuthentication(Ticket, Algorithm),
+    /// Split userspace SME is prepared; submit the retained initial auth
+    /// request through `split_transmit` using this exact exchange ticket.
+    SplitAuthentication(Ticket, Algorithm),
     /// Deliver an admitted auth frame to userspace. The original frame owner
     /// stays with the dispatch that returned this effect.
     ExternalFrame(Ticket),
     /// Transmit a userspace-owned authentication frame under this exchange.
     SendExternalAuthentication(Ticket, Ticket),
+    /// Retry the retained original split authentication request. The
+    /// previous TX ticket identifies the exact request/frame owner; the
+    /// new ticket must be armed before physical publication.
+    RetrySplitAuthentication(Ticket, Ticket, Ticket),
     /// Set the prepared peer to authenticated; acknowledge actual success.
     MarkAuthenticated(Ticket),
     /// Prepare the requested partner links and association security policy.
@@ -380,6 +388,8 @@ enum Phase {
     Preparing(Ticket, u64),
     Authentication(Tx),
     External(Ticket, u64),
+    Split(split::State),
+    SplitMarking(Ticket, u64),
     Marking(Ticket, u64),
     Authenticated(Ticket, u64),
     AssociationPreparing(Ticket, u64),
@@ -396,6 +406,7 @@ impl Phase {
         match self {
             Self::Preparing(ticket, time)
             | Self::External(ticket, time)
+            | Self::SplitMarking(ticket, time)
             | Self::Marking(ticket, time)
             | Self::Authenticated(ticket, time)
             | Self::AssociationPreparing(ticket, time)
@@ -408,6 +419,7 @@ impl Phase {
                 | Port::Closing(ticket, time),
             )
             | Self::Draining(ticket, Some(time), _) => Some((ticket, time)),
+            Self::Split(state) => Some((state.timer(), state.deadline)),
             Self::Authentication(tx) | Self::Association(tx) | Self::Comeback(tx) => {
                 Some((tx.ticket, tx.deadline))
             }
@@ -611,7 +623,8 @@ impl Station {
             && (!self.timing.firmware_sme || request.kind != RequestKind::Connect))
             || matches!(request.authentication, AuthOwner::External(algorithm) if !algorithm.supported())
             || (request.kind == RequestKind::Authenticate
-                && request.target.mask() != 1 << request.target.primary())
+                && (request.target.mask() != 1 << request.target.primary()
+                    || matches!(request.authentication, AuthOwner::External(algorithm) if !algorithm.split_supported())))
         {
             return Err(Error::Request);
         }
@@ -739,16 +752,16 @@ impl Station {
             AuthOwner::Open => self.send_auth(id, 1, now),
             AuthOwner::External(algorithm) => {
                 let ticket = self.ticket(id)?;
-                self.set(
-                    id,
-                    Phase::External(
-                        ticket,
-                        now.wrapping_add(u64::from(self.timing.external_ms.get())),
-                    ),
-                )?;
-                Ok(Effect::work(Work::ExternalAuthentication(
-                    ticket, algorithm,
-                )))
+                let deadline = now.wrapping_add(u64::from(self.timing.external_ms.get()));
+                if self.live(id)?.request.kind == RequestKind::Authenticate {
+                    self.set(id, Phase::Split(split::State::new(ticket, deadline)))?;
+                    Ok(Effect::work(Work::SplitAuthentication(ticket, algorithm)))
+                } else {
+                    self.set(id, Phase::External(ticket, deadline))?;
+                    Ok(Effect::work(Work::ExternalAuthentication(
+                        ticket, algorithm,
+                    )))
+                }
             }
             AuthOwner::Firmware => {
                 let ticket = self.ticket(id)?;
@@ -819,8 +832,10 @@ impl Station {
         now: u64,
     ) -> Result<Effect, Error> {
         let id = ticket.connection();
-        let Phase::Marking(expected, _) = self.phase(id)? else {
-            return Err(Error::Phase);
+        let (expected, split) = match self.phase(id)? {
+            Phase::Marking(expected, _) => (expected, false),
+            Phase::SplitMarking(expected, _) => (expected, true),
+            _ => return Err(Error::Phase),
         };
         if expected != ticket {
             return Err(Error::Stale);
@@ -828,7 +843,14 @@ impl Station {
         if !success {
             return self.retire(id, Cause::Driver, false, now);
         }
-        if self.live(id)?.request.kind == RequestKind::Connect {
+        if split {
+            let ticket = self.ticket(id)?;
+            self.set(
+                id,
+                Phase::AssociationPreparing(ticket, self.driver_deadline(now)),
+            )?;
+            Ok(Effect::work(Work::PrepareAssociation(ticket)))
+        } else if self.live(id)?.request.kind == RequestKind::Connect {
             self.send_assoc(id, 1, now)
         } else {
             let ticket = self.ticket(id)?;
@@ -838,6 +860,164 @@ impl Station {
             )?;
             Ok(Effect::notice(Notice::Authenticated(id)))
         }
+    }
+
+    /// Repeat a standalone open authentication with the original peer owner.
+    ///
+    /// # Errors
+    /// Stale connection or an incompatible authentication phase.
+    pub fn repeat_open_authentication(
+        &mut self,
+        id: ConnectionId,
+        now: u64,
+    ) -> Result<Effect, Error> {
+        let request = &self.live(id)?.request;
+        if request.kind != RequestKind::Authenticate || request.authentication != AuthOwner::Open {
+            return Err(Error::Request);
+        }
+        if !matches!(
+            self.phase(id)?,
+            Phase::Authentication(_) | Phase::Authenticated(..)
+        ) {
+            return Err(Error::Phase);
+        }
+        self.send_auth(id, 1, now)
+    }
+
+    /// Current exact split exchange, independent of the current TX or timer.
+    #[must_use = "route the authorized continuation to the original exchange"]
+    pub fn split_exchange(&self, id: ConnectionId) -> Option<Ticket> {
+        if let Ok(Phase::Split(state)) = self.phase(id) {
+            Some(state.exchange)
+        } else {
+            None
+        }
+    }
+
+    /// Submit the original userspace split authentication transaction.
+    /// The caller retains its original `AUTH_DATA` and IEs through every retry.
+    /// A later userspace transaction replaces the prior TX identity.
+    /// # Errors
+    /// Wrong exchange/algorithm, malformed or invalid continuation.
+    pub fn split_transmit(
+        &mut self,
+        exchange: Ticket,
+        auth: wire::Auth<'_>,
+        ies: &[u8],
+        now: u64,
+    ) -> Result<Effect, Error> {
+        let id = exchange.connection();
+        let Phase::Split(mut state) = self.phase(id)? else {
+            return Err(Error::Phase);
+        };
+        if exchange != state.exchange {
+            return Err(Error::Stale);
+        }
+        let request = &self.live(id)?.request;
+        if request.authentication != AuthOwner::External(auth.algorithm)
+            || (auth.algorithm == Algorithm::EPPKE
+                && request.target.mld()
+                && !auth.has_multi_link()
+                && !wire::has_multi_link(ies))
+        {
+            return Err(Error::Request);
+        }
+        state.validate(auth)?;
+        let transmission = self.ticket(id)?;
+        state.send(transmission, auth, self.timing, now);
+        self.set(id, Phase::Split(state))?;
+        Ok(Effect::work(Work::SendExternalAuthentication(
+            exchange,
+            transmission,
+        )))
+    }
+
+    /// Arm one prepared split transmission under the producer gate.
+    ///
+    /// The caller serializes this with the physical producer update.
+    /// A superseded or duplicate TX cannot publish. If the producer
+    /// definitely rejects before visibility, report a failed TX; ambiguous
+    /// publication retains the original physical owner until fenced.
+    /// # Errors
+    /// Stale exchange/TX or wrong phase.
+    pub fn split_tx_arm(&mut self, exchange: Ticket, transmission: Ticket) -> Result<(), Error> {
+        let id = exchange.connection();
+        let Phase::Split(mut state) = self.phase(id)? else {
+            return Err(Error::Phase);
+        };
+        if state.exchange != exchange {
+            return Err(Error::Stale);
+        }
+        state.arm(transmission)?;
+        self.set(id, Phase::Split(state))
+    }
+
+    /// Qualified terminal TX evidence for an original split transmission.
+    /// With ACK reporting, success means actual ACK; without it, success
+    /// requires accepted transmission by the qualified producer. A token
+    /// release alone is not ACK evidence. A definite staging rejection or
+    /// terminal TX failure retries the retained original request, never
+    /// advances authentication. Positive evidence requires prior arming.
+    /// # Errors
+    /// Stale TX, wrong phase or identity exhaustion.
+    pub fn split_tx_status(
+        &mut self,
+        ticket: Ticket,
+        success: bool,
+        now: u64,
+    ) -> Result<Effect, Error> {
+        let id = ticket.connection();
+        let Phase::Split(mut state) = self.phase(id)? else {
+            return Err(Error::Phase);
+        };
+        let AuthOwner::External(algorithm) = self.live(id)?.request.authentication else {
+            return Err(Error::Request);
+        };
+        state.transmitted(ticket, algorithm, success, now)?;
+        self.set(id, Phase::Split(state))?;
+        if success {
+            Ok(Effect::NONE)
+        } else {
+            self.expire(ticket, now)
+        }
+    }
+
+    /// The exact authorized split SME has cryptographically verified the
+    /// exchange and now requests association. Structural progress is required
+    /// but is not itself proof of cryptographic success. Preserve the exact
+    /// authenticated primary and defer association preparation until the
+    /// driver's authenticated-state acknowledgment.
+    /// # Errors
+    /// Stale exchange, insufficient progress, invalid target or security mode.
+    pub fn associate_verified(
+        &mut self,
+        exchange: Ticket,
+        target: &Target,
+        security: Security,
+        previous: Option<Address>,
+        now: u64,
+    ) -> Result<Effect, Error> {
+        let id = exchange.connection();
+        let Phase::Split(state) = self.phase(id)? else {
+            return Err(Error::Phase);
+        };
+        if state.exchange != exchange {
+            return Err(Error::Stale);
+        }
+        if !state.ready() {
+            return Err(Error::Phase);
+        }
+        if !self.live(id)?.request.target.same_primary(target) || security != Security::Controlled {
+            return Err(Error::Request);
+        }
+        let ticket = self.ticket(id)?;
+        let deadline = self.driver_deadline(now);
+        let live = self.live.as_mut().ok_or(Error::Stale)?;
+        live.request.target = *target;
+        live.request.security = security;
+        live.previous = previous;
+        live.phase = Phase::SplitMarking(ticket, deadline);
+        Ok(Effect::work(Work::MarkAuthenticated(ticket)))
     }
 
     /// Separate userspace association after authenticated notification.
@@ -908,6 +1088,9 @@ impl Station {
     pub fn tx_status(&mut self, ticket: Ticket, acked: bool, now: u64) -> Result<Effect, Error> {
         let id = ticket.connection();
         let phase = self.phase(id)?;
+        if matches!(phase, Phase::Split(_)) {
+            return self.split_tx_status(ticket, acked, now);
+        }
         let (mut tx, exchange) = match phase {
             Phase::Authentication(tx) => (tx, Exchange::Authentication(Algorithm::OPEN)),
             Phase::Association(tx) => (tx, Exchange::Association),
@@ -998,6 +1181,17 @@ impl Station {
         }
         match (live.phase, subtype) {
             (Phase::Authentication(_), 11) => self.receive_auth(id, frame.body, now),
+            (Phase::Split(mut state), 11) => {
+                let AuthOwner::External(algorithm) = live.request.authentication else {
+                    return Err(Error::Request);
+                };
+                if state.receive(algorithm, wire::Auth::parse(frame.body)?, now)? {
+                    self.set(id, Phase::Split(state))?;
+                    Ok(Effect::work(Work::ExternalFrame(state.exchange)))
+                } else {
+                    Ok(Effect::NONE)
+                }
+            }
             (Phase::External(ticket, _), 11) => {
                 let auth = wire::Auth::parse(frame.body)?;
                 if live.request.authentication == AuthOwner::External(auth.algorithm) {
@@ -1232,6 +1426,25 @@ impl Station {
             }
             Phase::Association(tx) | Phase::Comeback(tx) if tx.tries < policy::MAX_TRIES => {
                 self.send_assoc(id, tx.tries + 1, now)
+            }
+            Phase::Split(mut state) => {
+                if let Some(status) = state.rejected {
+                    return self.retire(id, Cause::Rejected(status), false, now);
+                }
+                let AuthOwner::External(algorithm) = self.live(id)?.request.authentication else {
+                    return Err(Error::Request);
+                };
+                let transmission = self.ticket(id)?;
+                if let Some(previous) = state.retry(transmission, algorithm, self.timing, now) {
+                    self.set(id, Phase::Split(state))?;
+                    Ok(Effect::work(Work::RetrySplitAuthentication(
+                        state.exchange,
+                        previous,
+                        transmission,
+                    )))
+                } else {
+                    self.retire(id, Cause::Timeout, false, now)
+                }
             }
             Phase::Draining(_, _, retirement) => {
                 self.set(id, Phase::Draining(ticket, None, retirement))?;
