@@ -149,7 +149,9 @@ impl Case {
             request: None,
             stop: None,
         };
-        let Effect::FenceStart(id) = check(session.begin(true, self.timeout, NOW))? else {
+        let Effect::FenceStart(id) =
+            check(session.begin(true, self.timeout, NOW, &mut Default::default()))?
+        else {
             return Err(io::Error::other("start fence"));
         };
         let effect = check(session.start_fenced(id, Sequence::new(self.ssn), NOW))?;

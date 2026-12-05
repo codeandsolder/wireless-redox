@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Compose TX BA effects with the same original scheduler queues.
 //!
-//! The station's `QoS` data queue anchors the sequence domain, including any
-//! separate control-port FIFO for the same TID. Driver management work is
+//! One peer/TID owns the agreement and sequence domain across every link,
+//! including separate control-port FIFOs. Driver management work is
 //! executed outside the gate, then acknowledged using its exact identity.
 
 use super::{Error, Packet, Peer, Radio, Route};
+pub use crate::tx_scheduler::BaDomain;
 use crate::{
     mlme,
     tx_ba::{self, Capabilities, Delba, Effect, SessionId, StartResult, StopMode, TxDisposition},
@@ -17,7 +18,7 @@ use wireless_ieee80211::{
     sequence::Sequence,
 };
 
-/// An event for the existing per-link/TID native BA owner.
+/// An event for the existing peer/TID native BA owner.
 #[derive(Clone, Copy, Debug)]
 pub enum Event<'a> {
     /// Actual joined start fence and next unassigned sequence.
@@ -66,15 +67,33 @@ where
     S: DerefMut<Target = [PacketSlot<Packet<P>>]>,
 {
     /// Register the actual qualified driver/peer agreement owner once for
-    /// this exact data queue. The sibling control-port queue shares its gate.
+    /// this peer/TID. All link and control-port queues share its gate.
     ///
     /// # Errors
     /// Foreign route, duplicate owner, invalid TID or outstanding producers.
-    pub fn register_ba(&mut self, route: Route, caps: Capabilities) -> Result<(), Error> {
+    pub fn register_ba(&mut self, route: Route, caps: Capabilities) -> Result<BaDomain, Error> {
         self.check_route(route)?;
         self.scheduler
-            .register_ba(route.queue(), route.source().lifetime, caps)?;
-        Ok(())
+            .register_ba(route.queue(), caps)
+            .map_err(Into::into)
+    }
+
+    /// Find a registered agreement domain through any original live FIFO.
+    /// # Errors
+    /// Stale queue or unregistered domain.
+    pub fn ba_domain(&self, route: Route) -> Result<BaDomain, Error> {
+        self.check_route(route)?;
+        self.scheduler.ba_domain(route.queue()).map_err(Into::into)
+    }
+
+    /// Enumerate agreements even after every link FIFO has retired.
+    /// # Errors
+    /// Stale peer.
+    pub fn ba_domains<K>(
+        &self,
+        peer: &Peer<K>,
+    ) -> Result<impl Iterator<Item = BaDomain> + '_, Error> {
+        self.scheduler.ba_domains(peer.owner()).map_err(Into::into)
     }
 
     /// Start host BA under the actual peer authorization and key state.
@@ -95,15 +114,16 @@ where
             return Err(Error::Protocol);
         }
         peer.admit(station, route)?;
-        let state = self.scheduler.ba_mut(route.queue())?;
+        let domain = self.scheduler.ba_domain(route.queue())?;
+        let (state, tokens) = self.scheduler.ba_begin(domain)?;
         if state.delba.is_some() {
             return Err(Error::Queue(scheduler::Error::Busy));
         }
         let effect = state
             .session
-            .begin(true, timeout_tu, now_ms)
+            .begin(true, timeout_tu, now_ms, tokens)
             .map_err(Error::Ba)?;
-        self.apply_ba(route, effect, None, now_ms)
+        self.apply_ba(domain, effect, None, now_ms)
     }
 
     /// Current exact session or pending management handoff. No dialog token
@@ -111,9 +131,8 @@ where
     ///
     /// # Errors
     /// Foreign route or unregistered owner.
-    pub fn ba_current(&self, route: Route) -> Result<Option<SessionId>, Error> {
-        self.check_route(route)?;
-        let ba = self.scheduler.ba(route.queue())?;
+    pub fn ba_current(&self, domain: BaDomain) -> Result<Option<SessionId>, Error> {
+        let ba = self.scheduler.ba(domain)?;
         Ok(ba.delba.map(|(id, _)| id).or_else(|| ba.session.current()))
     }
 
@@ -121,20 +140,18 @@ where
     ///
     /// # Errors
     /// Foreign route or unregistered owner.
-    pub fn ba_deadline(&self, route: Route) -> Result<Option<(SessionId, u64)>, Error> {
-        self.check_route(route)?;
-        Ok(self.scheduler.ba(route.queue())?.session.deadline())
+    pub fn ba_deadline(&self, domain: BaDomain) -> Result<Option<(SessionId, u64)>, Error> {
+        Ok(self.scheduler.ba(domain)?.session.deadline())
     }
 
     /// Retry an unaccepted DELBA without advancing or reopening the TID.
     ///
     /// # Errors
     /// Foreign route or unregistered owner.
-    pub fn ba_pending_delba(&self, route: Route) -> Result<Option<Work>, Error> {
-        self.check_route(route)?;
+    pub fn ba_pending_delba(&self, domain: BaDomain) -> Result<Option<Work>, Error> {
         Ok(self
             .scheduler
-            .ba(route.queue())?
+            .ba(domain)?
             .delba
             .map(|(id, body)| Work::SendDelba(id, body)))
     }
@@ -157,22 +174,25 @@ where
     ///
     /// # Errors
     /// Foreign or stale event, unresolved fence or native BA rejection.
-    pub fn ba_event(&mut self, route: Route, event: Event<'_>, now_ms: u64) -> Result<Work, Error> {
-        self.check_route(route)?;
-        let queue = route.queue();
+    pub fn ba_event(
+        &mut self,
+        domain: BaDomain,
+        event: Event<'_>,
+        now_ms: u64,
+    ) -> Result<Work, Error> {
         if matches!(
             event,
             Event::StartFenced(..) | Event::StopFenced(_) | Event::DriverStopped(..)
         ) {
-            self.scheduler.ba_fenced(queue)?;
+            self.scheduler.ba_fenced(domain)?;
         }
-        let state = self.scheduler.ba_mut(queue)?;
+        let state = self.scheduler.ba_mut(domain)?;
         if let Some((id, _)) = state.delba {
             match event {
                 Event::DelbaAccepted(actual) if actual == id => {
                     state.delba = None;
                     self.scheduler
-                        .ba_gate(queue, false, false, now_ms.wrapping_mul(1000))?;
+                        .ba_gate(domain, false, false, now_ms.wrapping_mul(1000))?;
                     return Ok(Work::Native(Effect::Resume(None)));
                 }
                 Event::Stop(tx_ba::StopReason::Destroy) => state.delba = None,
@@ -200,30 +220,30 @@ where
             Event::DelbaAccepted(_) => return Err(Error::Stale),
         }
         .map_err(Error::Ba)?;
-        self.apply_ba(route, effect, prior, now_ms)
+        self.apply_ba(domain, effect, prior, now_ms)
     }
 
     fn apply_ba(
         &mut self,
-        route: Route,
+        domain: BaDomain,
         effect: Effect,
         prior: Option<SessionId>,
         now_ms: u64,
     ) -> Result<Work, Error> {
-        let queue = route.queue();
         let scheduler_time = now_ms.wrapping_mul(1000);
         match effect {
             Effect::FenceStart(_) | Effect::FenceStop(_) => {
-                self.scheduler.ba_gate(queue, true, false, scheduler_time)?;
+                self.scheduler
+                    .ba_gate(domain, true, false, scheduler_time)?;
             }
             Effect::Operational | Effect::Resume(None) => {
                 self.scheduler
-                    .ba_gate(queue, false, false, scheduler_time)?;
+                    .ba_gate(domain, false, false, scheduler_time)?;
             }
-            Effect::Closed => self.scheduler.ba_gate(queue, true, true, scheduler_time)?,
+            Effect::Closed => self.scheduler.ba_gate(domain, true, true, scheduler_time)?,
             Effect::Resume(Some(body)) => {
                 let id = prior.ok_or(Error::Stale)?;
-                self.scheduler.ba_mut(queue)?.delba = Some((id, body));
+                self.scheduler.ba_mut(domain)?.delba = Some((id, body));
                 return Ok(Work::SendDelba(id, body));
             }
             _ => (),
