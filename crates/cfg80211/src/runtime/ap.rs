@@ -5,6 +5,10 @@
 //! A copied grant never authorizes TX. Stop/retirement must remain possible
 //! after permission revocation; those paths do not authorize any emission.
 
+mod switch;
+
+pub use switch::{Change, ProposedSwitch, SwitchBinding};
+
 use core::{borrow::Borrow, num::NonZeroU64};
 use wireless_mac80211::ap::{
     BeaconTicket,

@@ -285,6 +285,35 @@ impl<C, T> ApLink<C, T> {
         self.next.as_ref().map(|csa| &csa.request)
     }
 
+    /// Identity of the retained CSA, including during switching and recovery.
+    #[must_use = "correlate CSA callbacks to the original announcement"]
+    pub fn announcement(&self) -> Option<AnnouncementId> {
+        self.next.as_ref().map(|csa| csa.identity)
+    }
+
+    /// Close admission after an irreversible channel-transition failure.
+    ///
+    /// Retain both configurations and any pending hardware-owned beacon.
+    /// Only actual producer fencing permits reclaiming the link.
+    ///
+    /// # Errors
+    /// The announcement is stale or no channel transition is active.
+    pub fn fault_announcement(&mut self, identity: AnnouncementId) -> Result<(), Error> {
+        if self.announcement() != Some(identity)
+            || !matches!(
+                self.phase,
+                Phase::Announcing | Phase::SwitchReady | Phase::Switching
+            )
+        {
+            return Err(Error::Stale);
+        }
+        self.pending = None;
+        self.published = false;
+        self.phase = Phase::Faulted;
+        self.pause_clock();
+        Ok(())
+    }
+
     /// Borrow the beacon clock to reserve, publish or retire actual beacons.
     /// The lifecycle closes admission during switch, stop and recovery;
     /// already-published receipts may still retire while admission is closed.

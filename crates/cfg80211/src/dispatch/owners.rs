@@ -778,7 +778,7 @@ pub fn link<P: ProfileSource>(
     Ok(activation)
 }
 
-const fn regulatory_error(error: regulatory::Error) -> Error {
+pub(crate) const fn regulatory_error(error: regulatory::Error) -> Error {
     match error {
         regulatory::Error::Geometry | regulatory::Error::Policy => Error::INVALID,
         regulatory::Error::Prohibited | regulatory::Error::Evidence => Error::PERMISSION,
