@@ -853,7 +853,7 @@ metadata, so only agreed 20 MHz allocations are emitted. Wider B1 words
 remain available in telemetry without fabricated channel placement.
 Current radiotap HE reserves TB data6 bits 5..7, despite older Linux
 definitions. The monitor oracle checks 4096 HE-MU vectors using the
-original masks and independently verified UL/DL correction. Physical monitor capture qualification, transformed-body reconstruction where evidence permits, native monitor netdev registration/control orchestration and hardware FCS/RSSI qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
+original masks and independently verified UL/DL correction. Physical monitor capture qualification, transformed-body reconstruction where evidence permits, native monitor netdev registration and scheduling of the process-context control owner, and hardware FCS/RSSI qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
 descriptor structures, masks and capture extent definitions from pinned
 backports-7.2 and compares 102,400 vectors plus 64 embedded references.
 Firmware does not provide an ID generation, so rotation reduces immediate
@@ -913,6 +913,29 @@ buffers, and disable does not authorize resetting monitor DMA ownership.
 The HTT oracle also invokes the original default-status and monitor-mode
 constructors for 48 mode publications across three MAC IDs and four swap
 combinations.
+
+The monitor control session reserves the sole monitor incarnation per radio
+before CREATE, retaining it until deletion and dependent ingress/peer drain.
+It drives the published VDEV state, rather than maintaining a second firmware
+phase. Opening orders CREATE, typed TX encapsulation, RX decapsulation, NSS
+and RTS parameters, START acknowledgment, UP, capture-filter publication and
+exact-activation netdev binding. Parameter publication uses the existing
+WMI reservation and CE transaction; cancellation and failed doorbells leave
+the committed values unchanged. Framing is derived from acknowledged radio
+initialization; channel and stream choices come from the regulatory owner.
+Changing a committed parameter invalidates the prior capture route and the
+session re-establishes the requested configuration before reactivation.
+Closing cancels an unpublished opening command, waits for an already
+published response, closes and drains host delivery, then orders STOP,
+DOWN, owner-conditional status restoration, DELETE and dependent drain.
+The kernel process-context owner retains mapped and unmapped retirement
+tokens, polls without waiting under RTNL or the HIF mutex, and uses the
+original five-second VDEV response timeout with exact-ticket revalidation.
+Credit exhaustion is retryable. A timeout requires fenced recovery, not
+speculative deletion. Channel changes use a fresh session after retirement;
+in-place retuning is not yet implemented. The caller still owns registration,
+worker scheduling and regulatory/channel authorization.
+
 
 LMAC worker bindings own the descriptor allocation and retain both
 coherent pointer tables. Each host pointer slot has a single writer.
@@ -1000,8 +1023,9 @@ remain target qualification items.
 
 `scripts/wmi-vdev-parity.sh` accepts the pinned backports archive, scratch
 and Cargo target directories, and the configured compiler command. It extracts
-original ath12k WMI command builders and compares 3,696 serialized commands
-(528 parameter sets across create, start, up, restart, down, stop and delete).
+original ath12k WMI command builders and compares 5,808 serialized commands
+(528 parameter sets across create, start, up, restart, down, stop, delete and
+four typed parameter commands).
 The inputs exercise radio IDs, interface types, SSIDs, stream counts, MBSSID,
 MLO partner arrays, puncturing and HE/EHT channel-center transformations.
 The Rust lifecycle tests separately cover ownership, completion correlation,

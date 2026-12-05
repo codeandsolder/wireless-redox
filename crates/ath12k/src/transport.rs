@@ -973,6 +973,47 @@ impl Transport {
         })
     }
 
+    /// Coherent monitor control snapshot for the exact allocated interface.
+    ///
+    /// # Errors
+    /// Inactive transport, stale target or an existing non-monitor VDEV.
+    pub fn monitor_snapshot(
+        &self,
+        target: VifTarget,
+    ) -> Result<crate::monitor_control::Snapshot, Error> {
+        let ready = self.runtime_radio()?;
+        if ready.radio() != target.radio {
+            return Err(Error::WrongRadioPlan);
+        }
+        let (vdev, awaiting, parameters) = self.vdevs.monitor_state(target)?;
+        Ok(crate::monitor_control::Snapshot {
+            target,
+            vdev,
+            mode: self.monitor_mode().ok_or(Error::LmacNotReady)?,
+            filter_pending: self.monitor_pending.is_some(),
+            data_format: ready.plan().resources().decap().into(),
+            parameters,
+            route: self.capture_route().filter(|route| route.target == target),
+            awaiting,
+        })
+    }
+
+    /// Restore PHY-only status only if the given VDEV still owns capture.
+    /// The comparison and reservation occur in the same transport borrow.
+    ///
+    /// # Errors
+    /// Another owner, inactive transport or an outstanding filter command.
+    pub fn prepare_monitor_restore(
+        &mut self,
+        target: VifTarget,
+    ) -> Result<Option<LmacFrame>, Error> {
+        self.runtime_radio()?;
+        if !self.capture_owner(target) {
+            return Err(Error::MonitorOwned);
+        }
+        self.prepare_monitor(dp_lmac::MonitorMode::Status)
+    }
+
     /// Prepare a runtime monitor destination filter on the original ring.
     /// Full capture requires an up, idle monitor VDEV from this exact boot.
     /// Restore status or disable explicitly before transferring capture
@@ -1067,6 +1108,19 @@ impl Transport {
         Ok(self
             .vdevs
             .allocate(ready.radio(), ready.plan().resources().vdevs())?)
+    }
+
+    /// Reserve the radio's sole native monitor interface and its VDEV identity.
+    /// The reservation survives a cancelled create and terminal deletion
+    /// until dependent ownership has drained.
+    ///
+    /// # Errors
+    /// Incomplete startup, existing monitor owner or exhausted VDEV inventory.
+    pub fn allocate_monitor(&mut self) -> Result<VifTarget, Error> {
+        let ready = self.runtime_radio()?;
+        Ok(self
+            .vdevs
+            .allocate_monitor(ready.radio(), ready.plan().resources().vdevs())?)
     }
 
     /// Observe the exact incarnation, not merely a numeric firmware ID.

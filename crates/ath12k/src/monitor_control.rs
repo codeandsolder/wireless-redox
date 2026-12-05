@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Monitor interface lifecycle over the original VDEV and HTT owners.
+//!
+//! The transport remains authoritative for committed firmware state. A
+//! session supplies configuration and intent, never a speculative phase.
+
+use crate::{
+    dp_lmac::MonitorMode,
+    transport::{CaptureRoute, VifTarget},
+    vdev::{Command, Parameters, Phase, State, Ticket},
+    wmi_vdev::{
+        Channel, Create, DataFormat, Kind, Mbssid, Parameter, SetParam, Start, StartKind, Streams,
+        Subtype, Up,
+    },
+};
+
+/// Monitor creation and channel parameters supplied by the regulatory owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Config {
+    /// Local interface MAC address.
+    pub address: [u8; 6],
+    /// Physical radio MAC address used as the monitor VDEV BSSID.
+    pub radio_address: [u8; 6],
+    /// Stream capability for the 2.4 GHz band.
+    pub streams_2g: Streams,
+    /// Stream capability for the upper bands.
+    pub streams_5g: Streams,
+    /// Preferred streams for the selected channel.
+    pub streams: Streams,
+    /// Channel already authorized by the platform.
+    pub channel: Channel,
+    /// Configured TX spatial stream count, from the radio chain mask.
+    pub nss: core::num::NonZeroU8,
+    /// Radio RTS threshold in firmware units.
+    pub rts_threshold: u32,
+    /// Firmware statistics identifier, when allocated.
+    pub stats_id: Option<u8>,
+}
+
+/// Coherent snapshot from the original transport lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    /// Exact monitor interface incarnation.
+    pub target: VifTarget,
+    /// Current VDEV state, including outstanding reservations.
+    pub vdev: State,
+    /// Published capture filter intent.
+    pub mode: MonitorMode,
+    /// A filter publication is reserved but has not committed.
+    pub filter_pending: bool,
+    /// Framing selected by the acknowledged radio initialization.
+    pub data_format: DataFormat,
+    /// Published common VDEV parameters.
+    pub parameters: Parameters,
+    /// Exact usable capture activation, if any.
+    pub route: Option<CaptureRoute>,
+    /// Exact published VDEV response still outstanding.
+    pub awaiting: Option<Ticket>,
+}
+
+/// One operation to perform before observing the transport again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    /// Prepare a typed VDEV command in its original lifecycle lane.
+    Vdev(Command<'static>),
+    /// Publish full capture for this exact up VDEV.
+    Capture,
+    /// Restore the status filter only if this VDEV still owns capture.
+    RestoreStatus,
+    /// Bind the exact capture publication to a registered monitor netdev.
+    Bind(CaptureRoute),
+    /// Close and drain the previous host binding before further work.
+    Unbind,
+    /// Wait for a reserved command or firmware response.
+    Wait,
+    /// The interface has a live host binding to its current capture route.
+    Active,
+    /// Vacant or deleted; the platform must prove dependent owners drained
+    /// before releasing the VDEV identity.
+    Retire,
+}
+
+/// A monitor session cannot proceed with the observed state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Snapshot or host binding belongs to a different VDEV incarnation.
+    WrongTarget,
+    /// A different VDEV owns the radio's capture filter.
+    CaptureOwned,
+    /// Firmware faulted or the VDEV is unexpectedly terminal.
+    Faulted,
+}
+
+/// Configuration and monotonic close intent for one reserved monitor VDEV.
+///
+/// The owner serializes its own commands and retains unpublished
+/// reservations. Retuning is performed by closing and opening a session
+/// with a new authorized channel; an old activation is never reused.
+#[derive(Debug)]
+#[must_use = "retain the VDEV until retirement or fenced boot recovery"]
+pub struct Session {
+    target: VifTarget,
+    config: Config,
+    closing: bool,
+}
+
+impl Session {
+    /// Adopt a freshly reserved VDEV identity.
+    pub const fn new(target: VifTarget, config: Config) -> Self {
+        Self {
+            target,
+            config,
+            closing: false,
+        }
+    }
+
+    /// Original interface incarnation.
+    #[must_use = "use the exact VDEV incarnation for all control operations"]
+    pub const fn target(&self) -> VifTarget {
+        self.target
+    }
+
+    /// Irreversibly request teardown, including a partially opened session.
+    pub const fn close(&mut self) {
+        self.closing = true;
+    }
+
+    /// Whether teardown has been requested.
+    #[must_use = "closing intent determines whether pending opening commands may publish"]
+    pub const fn closing(&self) -> bool {
+        self.closing
+    }
+
+    const fn create(&self) -> Command<'static> {
+        Command::Create(Create {
+            target: self.target,
+            kind: Kind::Monitor,
+            subtype: Subtype::None,
+            address: self.config.address,
+            streams_2g: self.config.streams_2g,
+            streams_5g: self.config.streams_5g,
+            mbssid: Mbssid {
+                flags: 1,
+                transmitting_vdev: 0,
+            },
+            stats_id: self.config.stats_id,
+            mld: None,
+        })
+    }
+
+    const fn start(&self) -> Command<'static> {
+        Command::Start(Start {
+            target: self.target,
+            kind: StartKind::Initial {
+                ssid: &[],
+                hidden: false,
+                pmf: false,
+                multi_link: None,
+            },
+            channel: self.config.channel,
+            beacon_interval: 0,
+            dtim_period: 0,
+            beacon_tx_rate: 0,
+            streams: self.config.streams,
+            he_ops: 0,
+            cac_duration_ms: 0,
+            regdomain: 0,
+            mbssid: NO_MBSSID,
+            punct_bitmap: u32::MAX,
+        })
+    }
+
+    const fn up(&self) -> Command<'static> {
+        Command::Up(Up {
+            target: self.target,
+            aid: 0,
+            bssid: self.config.radio_address,
+            non_transmitting: None,
+        })
+    }
+
+    fn missing_parameter(&self, snapshot: Snapshot) -> Option<Command<'static>> {
+        [
+            Parameter::TxEncap(snapshot.data_format),
+            Parameter::RxDecap(snapshot.data_format),
+            Parameter::SpatialStreams(self.config.nss),
+            Parameter::RtsThreshold(self.config.rts_threshold),
+        ]
+        .into_iter()
+        .find(|&parameter| !snapshot.parameters.contains(parameter))
+        .map(|parameter| {
+            Command::SetParam(SetParam {
+                target: self.target,
+                parameter,
+            })
+        })
+    }
+
+    /// Select the next operation without predicting command completion.
+    ///
+    /// # Errors
+    /// Wrong incarnation, conflicting capture owner, or faulted VDEV.
+    pub fn next(&self, snapshot: Snapshot, bound: Option<CaptureRoute>) -> Result<Action, Error> {
+        if snapshot.target != self.target || bound.is_some_and(|route| route.target != self.target)
+        {
+            return Err(Error::WrongTarget);
+        }
+        if bound.is_some() && (self.closing || bound != snapshot.route) {
+            return Ok(Action::Unbind);
+        }
+        if snapshot.vdev.phase == Phase::Faulted {
+            return Err(Error::Faulted);
+        }
+        if snapshot.vdev.busy || snapshot.filter_pending {
+            return Ok(Action::Wait);
+        }
+        let owns_capture = snapshot.mode == MonitorMode::Capture(self.target);
+        if self.closing {
+            return Ok(match snapshot.vdev.phase {
+                Phase::Up | Phase::Started => Action::Vdev(Command::Stop(self.target)),
+                Phase::StoppedUp => Action::Vdev(Command::Down(self.target)),
+                Phase::Created | Phase::Vacant | Phase::Deleted if owns_capture => {
+                    Action::RestoreStatus
+                }
+                Phase::Created => Action::Vdev(Command::Delete(self.target)),
+                Phase::Vacant | Phase::Deleted => Action::Retire,
+                Phase::Faulted => return Err(Error::Faulted),
+            });
+        }
+        if matches!(snapshot.mode, MonitorMode::Capture(owner) if owner != self.target) {
+            return Err(Error::CaptureOwned);
+        }
+        if matches!(
+            snapshot.vdev.phase,
+            Phase::Created | Phase::Started | Phase::Up
+        ) && let Some(command) = self.missing_parameter(snapshot)
+        {
+            return Ok(Action::Vdev(command));
+        }
+        Ok(match snapshot.vdev.phase {
+            Phase::Vacant => Action::Vdev(self.create()),
+            Phase::Created => Action::Vdev(self.start()),
+            Phase::Started => Action::Vdev(self.up()),
+            Phase::Up => match snapshot.route {
+                Some(route) if bound == Some(route) => Action::Active,
+                Some(route) => Action::Bind(route),
+                None => Action::Capture,
+            },
+            Phase::StoppedUp => Action::Vdev(Command::Down(self.target)),
+            Phase::Deleted | Phase::Faulted => return Err(Error::Faulted),
+        })
+    }
+}
+
+const NO_MBSSID: Mbssid = Mbssid {
+    flags: 0,
+    transmitting_vdev: 0,
+};

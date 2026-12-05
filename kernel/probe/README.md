@@ -160,8 +160,8 @@ default-status filter is published during startup. The live HTC controller
 exposes transactional full-capture, status-only and disable selections;
 full capture requires an exact up monitor VDEV. Filter publication is not
 a firmware acknowledgment or DMA fence. Actual native interface
-registration/control orchestration and physical capture qualification
-remain separate work. The native sink receives a bounded radiotap prefix
+registration, scheduling of the process-context control owner and physical
+capture qualification remain separate work. The native sink receives a bounded radiotap prefix
 and a scatter-backed MAC view for qualified raw or native-Wi-Fi captures.
 Native reconstruction restores validated full MPDU-start header fields,
 without copying bodies or manufacturing FCS. Native layout, FCS convention
@@ -182,6 +182,18 @@ and excess fragments use page-backed frag-list children. No synthetic
 Ethernet header or eth_type_trans is applied. Recovery joins NAPI before
 draining the binding. Network delivery accounting is independent of
 descriptor/cookie retirement and telemetry.
+
+The monitor control owner drives a unique per-radio VDEV through CREATE,
+common framing/NSS/RTS parameters, acknowledged START, UP, capture activation
+and netdev binding. It observes authoritative transport state, retains every
+pending DMA reservation, and returns a retry or exact response deadline rather
+than waiting with RTNL or HIF locked. Close drains the binding and cancels
+unpublished opening commands before the STOP/DOWN/status/DELETE sequence.
+Acknowledged deletion still requires dependent drain before identifier reuse.
+The owner is instantiated by the probe typecheck; netdev registration and a
+platform worker to drive its progress remain outside this adapter. Retuning
+currently requires retirement and a new session.
+
 
 ## MT7925 Linux adapter
 

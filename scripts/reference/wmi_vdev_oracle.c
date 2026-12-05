@@ -21,6 +21,7 @@ typedef u32 __le32;
 #define WMI_VDEV_UP_CMDID 0x5005
 #define WMI_VDEV_STOP_CMDID 0x5006
 #define WMI_VDEV_DOWN_CMDID 0x5007
+#define WMI_VDEV_SET_PARAM_CMDID 0x5008
 #define NL80211_BAND_2GHZ 0
 #define NL80211_BAND_5GHZ 1
 #define NUM_NL80211_BANDS 6
@@ -71,6 +72,11 @@ int main(void) {
         }
         struct ath12k_wmi_vdev_up_params up={.vdev_id=vdev,.aid=i%2008,.bssid=mac,.tx_bssid=i&4?mld:NULL,.nontx_profile_idx=i%4,.nontx_profile_cnt=4};
         if(ath12k_wmi_vdev_create(&ar,mac,&create)||ath12k_wmi_vdev_start(&ar,&start,false)||ath12k_wmi_vdev_up(&ar,&up)||ath12k_wmi_vdev_start(&ar,&start,true)||ath12k_wmi_vdev_down(&ar,vdev)||ath12k_wmi_vdev_stop(&ar,vdev)||ath12k_wmi_vdev_delete(&ar,vdev)) return 1;
+        const u32 formats[] = {ATH12K_HW_TXRX_RAW, ATH12K_HW_TXRX_NATIVE_WIFI, ATH12K_HW_TXRX_ETHERNET};
+        if (ath12k_wmi_vdev_set_param_cmd(&ar, vdev, WMI_VDEV_PARAM_TX_ENCAP_TYPE, formats[i%3]) ||
+            ath12k_wmi_vdev_set_param_cmd(&ar, vdev, WMI_VDEV_PARAM_RX_DECAP_TYPE, formats[(i/3)%3]) ||
+            ath12k_wmi_vdev_set_param_cmd(&ar, vdev, WMI_VDEV_PARAM_NSS, 1+i%8) ||
+            ath12k_wmi_vdev_set_param_cmd(&ar, vdev, WMI_VDEV_PARAM_RTS_THRESHOLD, i%2 ? UINT32_MAX : i*5)) return 1;
     }
     return fflush(stdout)==EOF;
 }

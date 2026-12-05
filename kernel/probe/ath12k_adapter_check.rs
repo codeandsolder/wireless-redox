@@ -161,6 +161,9 @@ mod monitor_dma;
 #[path = "../adapter/monitor_skb.rs"]
 mod monitor_skb;
 
+#[path = "../adapter/monitor_control.rs"]
+mod monitor_control;
+
 // Instantiate the generic worker graph, not just its interfaces. These
 // retained function pointers are never called by the diagnostic module.
 mod startup_codegen {
@@ -275,6 +278,36 @@ mod startup_codegen {
         }
         fn failed(&mut self, _: BootIdentity, _: Option<Identity>, _: wlfw::Failure) {}
     }
+
+    type Monitor = super::monitor_control::Owner;
+    type Live<'a> = hif_start::Runtime<'a, ProbeProtocol>;
+    type MonitorFailure = super::monitor_control::Failure;
+    #[used]
+    static MONITOR_RESERVE: fn(
+        &Live<'_>,
+        wireless_ath12k::monitor_control::Config,
+    ) -> core::result::Result<Monitor, MonitorFailure> = Monitor::reserve;
+    #[used]
+    static MONITOR_ADVANCE: unsafe fn(
+        &mut Monitor,
+        &Live<'_>,
+        core::ptr::NonNull<kernel::bindings::net_device>,
+    ) -> core::result::Result<
+        super::monitor_control::Progress,
+        MonitorFailure,
+    > = Monitor::advance;
+    #[used]
+    static MONITOR_RELEASE: unsafe fn(
+        &mut Monitor,
+        &Live<'_>,
+    ) -> core::result::Result<(), MonitorFailure> = Monitor::release_drained;
+    #[used]
+    static MONITOR_CLOSE: fn(&mut Monitor) = Monitor::close;
+    #[used]
+    static MONITOR_FENCED: fn(
+        &mut Monitor,
+        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
+    ) -> Result = Monitor::retire_fenced;
 
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Registration = wlfw::Registration<ProbeControl>;

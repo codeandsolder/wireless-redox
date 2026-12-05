@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use core::num::NonZeroU64;
+use core::num::{NonZeroU8, NonZeroU64};
 use std::io::{self, Write};
 use wireless_ath12k::{
     transport::{BootIdentity, Radio, VifTarget},
     wmi_vdev::{
-        Channel, Create, Kind, Mbssid, MultiLink, NonTransmitting, Partner, Simple, Start,
-        StartKind, Streams, Subtype, Up,
+        Channel, Create, DataFormat, Kind, Mbssid, MultiLink, NonTransmitting, Parameter, Partner,
+        SetParam, Simple, Start, StartKind, Streams, Subtype, Up,
     },
 };
 
@@ -116,6 +116,28 @@ fn sample(i: u32, stdout: &mut impl Write) -> Result<(), Box<dyn std::error::Err
     stdout.write_all(&buffer[..len])?;
     for simple in [Simple::Down, Simple::Stop, Simple::Delete] {
         stdout.write_all(&simple.encode(target))?;
+    }
+    write_parameters(i, target, stdout)
+}
+
+fn write_parameters(
+    i: u32,
+    target: VifTarget,
+    stdout: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let formats = [
+        DataFormat::Raw,
+        DataFormat::NativeWifi,
+        DataFormat::Ethernet,
+    ];
+    let parameters = [
+        Parameter::TxEncap(formats[usize::try_from(i % 3)?]),
+        Parameter::RxDecap(formats[usize::try_from((i / 3) % 3)?]),
+        Parameter::SpatialStreams(NonZeroU8::new(u8::try_from(1 + i % 8)?).ok_or("NSS")?),
+        Parameter::RtsThreshold(if i % 2 == 0 { i * 5 } else { u32::MAX }),
+    ];
+    for parameter in parameters {
+        stdout.write_all(&SetParam { target, parameter }.encode())?;
     }
     Ok(())
 }
