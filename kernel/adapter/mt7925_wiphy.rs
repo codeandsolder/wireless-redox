@@ -4,7 +4,7 @@
 //! outside the PCI Port mutex because Linux can invoke regulatory callbacks.
 
 use core::{
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     sync::atomic::{AtomicU64, Ordering},
 };
 use kernel::{prelude::*, sync::Arc};
@@ -17,8 +17,10 @@ use wireless_mt7925::{
 
 use super::{
     mt7925_driver::{Frontend, Port},
+    mt7925_interface::{Child, Interfaces},
+    mt7925_netdev::Selector,
     mt7925_regulatory::{Upper, Worker},
-    wiphy,
+    netdev, wiphy,
 };
 
 struct Storage {
@@ -142,6 +144,8 @@ fn error(e: profile::Error) -> Error {
 pub(crate) struct Radio<P: Frontend, C: Upper<P>> {
     pub(crate) registered: wiphy::Registered<Arc<Worker<P, C>>>,
     pub(crate) profile: Profile,
+    port: Arc<Port<P>>,
+    interfaces: Arc<Interfaces>,
 }
 
 impl<P: Frontend, C: Upper<P>> Radio<P, C> {
@@ -160,7 +164,7 @@ impl<P: Frontend, C: Upper<P>> Radio<P, C> {
         drain_ms: NonZeroU64,
         scan_ms: NonZeroU64,
     ) -> Result<Self> {
-        let (parent, profile, gate, routes) = port.with_live(|live| {
+        let (parent, profile, gate, routes, interfaces) = port.with_live(|live| {
             if live.context.resources.epoch() != port.epoch()
                 || live.inventory.epoch() != port.epoch()
             {
@@ -171,6 +175,7 @@ impl<P: Frontend, C: Upper<P>> Radio<P, C> {
                 Profile::new(live.inventory.capabilities, limits).map_err(error)?,
                 live.context.host_gate(),
                 live.context.scan_routes(),
+                live.context.interfaces(),
             ))
         })??;
         let mut storage = KVVec::new();
@@ -193,13 +198,64 @@ impl<P: Frontend, C: Upper<P>> Radio<P, C> {
         };
         // SAFETY: actual retained parent, copied boot profile, fresh radio
         // identity and serialized original frontend registration above.
-        let worker = Worker::allocate(port, gate, profile, ops, drain_ms, scan_ms, routes)?;
+        let worker = Worker::allocate(
+            port.clone(),
+            gate,
+            profile,
+            ops,
+            drain_ms,
+            scan_ms,
+            routes,
+            interfaces.clone(),
+        )?;
         let registered =
             unsafe { wiphy::Registered::register(&parent, next_id()?, &linux, worker.clone()) }?;
         Worker::attach_scan_reporter(&worker, registered.controller())?;
         Ok(Self {
             registered,
             profile,
+            port,
+            interfaces,
         })
+    }
+
+    /// Register a data child using the original native interface owner.
+    /// # Safety
+    /// The caller retains this Radio through child teardown, serializes
+    /// MLME, and invokes registration/retirement outside Linux/Port locks.
+    pub(crate) unsafe fn register_interface<S: Selector<P>>(
+        &self,
+        name: &CStr,
+        mac: [u8; 6],
+        role: netdev::Role,
+        id: NonZeroU64,
+        capacity: NonZeroUsize,
+        budget: NonZeroUsize,
+        selector: S,
+    ) -> Result<Child<P, S>> {
+        let advertised = match role {
+            netdev::Role::Station => Role::Station,
+            netdev::Role::Ap => Role::Ap,
+            netdev::Role::P2pClient => Role::P2pClient,
+            netdev::Role::P2pGo => Role::P2pGo,
+        };
+        if !self.profile.roles().contains(advertised) {
+            return Err(ENOTSUPP);
+        }
+        // SAFETY: original radio and Port retained by caller's contract.
+        unsafe {
+            Child::register(
+                self.port.clone(),
+                self.interfaces.clone(),
+                &self.registered,
+                name,
+                mac,
+                role,
+                id,
+                capacity,
+                budget,
+                selector,
+            )
+        }
     }
 }

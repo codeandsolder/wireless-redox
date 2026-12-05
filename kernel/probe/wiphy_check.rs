@@ -104,3 +104,8 @@ static REGULATORY_INPUT: fn(wiphy::RegulatoryChange) = |change| {
     } = change;
     drop((country, initiator, dfs_region, environment, channels));
 };
+#[used]
+static INTERFACE_DOWN: fn(&dyn wiphy::InterfaceStop, wiphy::Interface) =
+    |owner, interface| owner.interface_down(interface);
+#[used]
+static STOP_OWNER: fn(&Radio) -> Arc<dyn wiphy::InterfaceStop> = |radio| radio.controller();

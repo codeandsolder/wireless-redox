@@ -22,6 +22,7 @@ pub mod firmware;
 pub mod hif;
 pub mod host_regulatory;
 pub mod inbox;
+pub mod interface;
 pub mod key;
 pub mod legacy;
 pub mod lifecycle;

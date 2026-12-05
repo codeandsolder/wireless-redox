@@ -102,3 +102,40 @@ fn producer_close_cancels_both_queued_and_claimed_work() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn netdev_down_detaches_host_without_releasing_native_producer() -> Result<(), Error> {
+    use wireless_cfg80211::scan::Producer;
+    let mut lane = Owner::new(NonZeroU64::MIN);
+    let mut producer = Producer::new();
+    for claimed in [false, true] {
+        let first = lane.begin(1, 42).map_err(|(error, _)| error)?;
+        producer.submit(first, 7).map_err(|(error, _)| error)?;
+        if claimed {
+            assert_eq!(producer.take(first), Some(7));
+        }
+        assert!(lane.detach_interface(2).is_none());
+        assert_eq!(lane.abort(1), Some(first));
+        let (ticket, done) = lane.detach_interface(1).ok_or(Error::Stale)?;
+        assert_eq!(ticket, first);
+        assert!(done.aborted);
+        assert_eq!(done.request, 42);
+        assert!(producer.abort(ticket));
+        assert!(lane.detach_interface(1).is_none());
+        assert!(!lane.running(ticket));
+
+        let next = lane.begin(1, 42).map_err(|(error, _)| error)?;
+        assert_ne!(next, first);
+        assert_eq!(producer.submit(next, 8), Err((Error::Busy, 8)));
+        assert_eq!(lane.reject(next)?, 42);
+        assert!(matches!(lane.complete(first, false), Err(Error::Stale)));
+        assert!(producer.finish(first, false)?);
+        let next = lane.begin(1, 42).map_err(|(error, _)| error)?;
+        producer.submit(next, 9).map_err(|(error, _)| error)?;
+        assert!(matches!(lane.complete(first, false), Err(Error::Stale)));
+        assert!(lane.running(next));
+        assert!(!producer.finish(next, false)?);
+        assert!(!lane.complete(next, false)?.aborted);
+    }
+    Ok(())
+}

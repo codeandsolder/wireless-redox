@@ -11,13 +11,15 @@ use kernel::{
 use wireless_cfg80211::scan::{Producer, Ticket};
 use wireless_ieee80211::channel::Channel;
 use wireless_mt7925::{
-    offchannel::{ScanTarget, Ticket as NativeTicket},
+    interface::{Route, ScanBinding},
+    offchannel::Ticket as NativeTicket,
     regulatory_gate::{Gate, Ticket as Revision},
 };
 
 use super::{
     mt7925::monotonic_ms,
     mt7925_driver::{Frontend, Live},
+    mt7925_interface::Interfaces,
     mt7925_scan::{Routes, Session, State, Wake},
     mt7925_setup,
     wiphy::{self, Interface, ScanInput},
@@ -32,16 +34,9 @@ pub(super) trait Reporter: Send + Sync {
         channel: Channel,
         signal: i32,
         bytes: &[u8],
-        gate: &Gate,
-        revision: Revision,
+        admitted: &dyn Fn() -> bool,
     ) -> Result;
-    fn complete(
-        &self,
-        ticket: Ticket,
-        aborted: bool,
-        gate: &Gate,
-        revision: Option<Revision>,
-    ) -> Result;
+    fn complete(&self, ticket: Ticket, aborted: bool, admitted: &dyn Fn() -> bool) -> Result;
 }
 
 impl<C: wiphy::Operations> Reporter for wiphy::Controller<C> {
@@ -51,46 +46,28 @@ impl<C: wiphy::Operations> Reporter for wiphy::Controller<C> {
         channel: Channel,
         signal: i32,
         bytes: &[u8],
-        gate: &Gate,
-        revision: Revision,
+        admitted: &dyn Fn() -> bool,
     ) -> Result {
-        self.report_bss(ticket, channel, signal, bytes, || gate.current(revision))
+        self.report_bss(ticket, channel, signal, bytes, admitted)
     }
-    fn complete(
-        &self,
-        ticket: Ticket,
-        aborted: bool,
-        gate: &Gate,
-        revision: Option<Revision>,
-    ) -> Result {
-        self.complete(ticket, aborted, || {
-            revision.is_some_and(|revision| gate.current(revision))
-        })
+    fn complete(&self, ticket: Ticket, aborted: bool, admitted: &dyn Fn() -> bool) -> Result {
+        self.complete(ticket, aborted, admitted)
     }
 }
 
-/// Actual upper interface identity and native fence provider.
+/// Native firmware publication fence provider.
 /// # Safety
-/// target resolves the exact original wdev incarnation to its live native
-/// station, not an arbitrary active WCID. Both methods run under Port
-/// without acquiring wiphy/RTNL or reentering Port. firmware_fence may
-/// return true only after old autonomous RF has stopped and all firmware
-/// events/frames for the exact native ticket have been published to host
-/// DMA (with visibility ordering); no later old output is possible.
-/// The native worker joins the RX rings and drains the command mailbox
-/// itself. A result ACK or timer is not a firmware publication fence.
+/// Called under Port, without acquiring wiphy/RTNL or reentering Port.
+/// firmware_fence may return true only after old autonomous RF has
+/// stopped and all firmware events/frames for the exact native ticket
+/// have been published to host DMA with visibility ordering. The native
+/// worker drains the actual RX rings and mailbox itself.
 pub(crate) unsafe trait Policy<P: Frontend>: Send + Sync {
-    fn target(
-        &self,
-        live: &Live<'_, P>,
-        interface: Interface,
-        deadline_ms: u64,
-    ) -> Result<ScanTarget>;
     fn firmware_fence(&self, live: &mut Live<'_, P>, ticket: NativeTicket) -> Result<bool>;
 }
 
 struct Request {
-    interface: Interface,
+    route: Route,
     input: ScanInput,
     revision: Revision,
     deadline_ms: u64,
@@ -100,10 +77,12 @@ struct Queue {
     producer: Producer<Request>,
     reporter: Option<Arc<dyn Reporter>>,
     revision: Option<Revision>,
+    route: Option<Route>,
 }
 
 struct Active {
     ticket: Ticket,
+    binding: ScanBinding,
     session: Session,
     drain_deadline: Option<u64>,
     firmware_fenced: Option<NativeTicket>,
@@ -123,6 +102,7 @@ pub(super) enum Pass {
 pub(super) struct Service {
     gate: Arc<Gate>,
     routes: Arc<Routes>,
+    interfaces: Arc<Interfaces>,
     antennas: u8,
     scan_ms: NonZeroU64,
     drain_ms: NonZeroU64,
@@ -136,16 +116,21 @@ impl Service {
     pub(super) fn allocate(
         gate: Arc<Gate>,
         routes: Arc<Routes>,
+        interfaces: Arc<Interfaces>,
         antennas: u8,
         scan_ms: NonZeroU64,
         drain_ms: NonZeroU64,
     ) -> Result<Arc<Self>> {
-        if gate.epoch() != routes.epoch() || antennas == 0 || antennas & !0xf != 0 {
+        if gate.epoch() != routes.epoch()
+            || gate.epoch() != interfaces.epoch()
+            || antennas == 0
+            || antennas & !0xf != 0
+        {
             return Err(EINVAL);
         }
         Arc::pin_init(
-            pin_init!(Self { gate, routes, antennas, scan_ms, drain_ms,
-                queue <- kernel::new_mutex!(Queue { producer: Producer::new(), reporter: None, revision: None }, "mt7925-scan-callback"),
+            pin_init!(Self { gate, routes, interfaces, antennas, scan_ms, drain_ms,
+                queue <- kernel::new_mutex!(Queue { producer: Producer::new(), reporter: None, revision: None, route: None }, "mt7925-scan-callback"),
                 active <- kernel::new_mutex!(None, "mt7925-scan-session"),
             }),
             GFP_KERNEL,
@@ -173,6 +158,7 @@ impl Service {
     ) -> Result {
         let mut queue = self.queue.lock();
         let revision = self.gate.admitted().ok_or(EBUSY)?;
+        let route = self.interfaces.capture(interface)?;
         if queue.reporter.is_none() {
             return Err(ENODEV);
         }
@@ -184,7 +170,7 @@ impl Service {
             .submit(
                 ticket,
                 Request {
-                    interface,
+                    route,
                     input,
                     revision,
                     deadline_ms,
@@ -195,6 +181,7 @@ impl Service {
                 _ => EBUSY,
             })?;
         queue.revision = Some(revision);
+        queue.route = Some(route);
         wake();
         Ok(())
     }
@@ -217,13 +204,16 @@ impl Service {
     }
 
     fn running(&self, ticket: Ticket) -> bool {
-        self.queue.lock().producer.running(ticket)
+        let queue = self.queue.lock();
+        queue.producer.running(ticket)
+            && queue
+                .route
+                .is_some_and(|route| self.interfaces.current(route))
     }
 
     fn prepare<P: Frontend>(
         &self,
         live: &Live<'_, P>,
-        policy: &impl Policy<P>,
         ticket: Ticket,
         request: Request,
     ) -> Result<Active> {
@@ -233,13 +223,17 @@ impl Service {
         {
             return Err(EINTR);
         }
-        let target = policy.target(live, request.interface, request.deadline_ms)?;
-        if target.deadline_ms != request.deadline_ms {
-            return Err(EINVAL);
-        }
-        let session = Session::prepare::<P>(live, ticket, target, request.input, request.revision)?;
+        let binding = self.interfaces.binding::<P>(live, request.route)?;
+        let session = Session::prepare::<P>(
+            live,
+            ticket,
+            binding.target(request.deadline_ms),
+            request.input,
+            request.revision,
+        )?;
         Ok(Active {
             ticket,
+            binding,
             session,
             drain_deadline: None,
             firmware_fenced: None,
@@ -263,11 +257,13 @@ impl Service {
     ) -> Pass {
         let ticket = active.ticket;
         if !self.running(ticket)
+            || self.interfaces.binding::<P>(live, active.binding.route()) != Ok(active.binding)
             || active
                 .session
                 .native()
                 .is_some_and(|native| self.routes.lost(native))
         {
+            let _ = self.queue.lock().producer.abort(ticket);
             active.session.abort();
         }
         let state = active.session.state::<P>(live);
@@ -366,7 +362,7 @@ impl Service {
             let Some(request) = request else {
                 return Pass::Complete(ticket, true);
             };
-            match self.prepare(live, policy, ticket, request) {
+            match self.prepare::<P>(live, ticket, request) {
                 Ok(session) => *active = Some(session),
                 Err(_) => return Pass::Complete(ticket, true),
             }
@@ -409,8 +405,7 @@ impl Service {
                     observation.channel,
                     observation.signal,
                     &observation.bytes,
-                    &self.gate,
-                    observation.revision,
+                    &|| self.gate.current(observation.revision) && self.running(observation.host),
                 );
             }
         }
@@ -428,10 +423,13 @@ impl Service {
                     queue
                         .producer
                         .finish(ticket, aborted)
-                        .map(|aborted| (aborted, queue.revision.take()))
+                        .map(|aborted| (aborted, queue.revision.take(), queue.route.take()))
                 };
-                if let Ok((aborted, revision)) = completion {
-                    let _ = reporter.complete(ticket, aborted, &self.gate, revision);
+                if let Ok((aborted, revision, route)) = completion {
+                    let _ = reporter.complete(ticket, aborted, &|| {
+                        revision.is_some_and(|revision| self.gate.current(revision))
+                            && route.is_some_and(|route| self.interfaces.current(route))
+                    });
                 }
             }
         }
@@ -440,6 +438,7 @@ impl Service {
     pub(super) fn close(&self) {
         self.queue.lock().producer.close();
         self.routes.close();
+        self.interfaces.seal();
     }
 
     /// Called only after joining the worker. Break the registration cycle
@@ -455,6 +454,7 @@ impl Service {
             let _ = queue.producer.finish(ticket, true);
         }
         queue.revision = None;
+        queue.route = None;
         queue.reporter = None;
         retained
     }

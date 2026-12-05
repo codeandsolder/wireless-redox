@@ -22,6 +22,7 @@ use wireless_cfg80211::endpoint::{self, Activation, Queue, Rejected};
 use super::{
     host_skb::HostSkb,
     irq_lock::{IrqSave, flush, reschedule},
+    wiphy::{Interface, InterfaceStop},
 };
 
 #[repr(C)]
@@ -42,6 +43,7 @@ unsafe extern "C" {
         output: *mut *mut net_device,
     ) -> c_int;
     fn wireless_redox_netdev_register(dev: *mut net_device) -> c_int;
+    fn wireless_redox_netdev_wdev(dev: *mut net_device) -> *const c_void;
     fn wireless_redox_netdev_free(dev: *mut net_device);
     fn wireless_redox_netdev_unregister(dev: *mut net_device);
     fn wireless_redox_netdev_queue(dev: *mut net_device, writable: bool);
@@ -134,6 +136,7 @@ struct State<C: Transmit> {
 #[pin_data]
 pub(crate) struct Endpoint<C: Transmit> {
     tx: C,
+    stop: Arc<dyn InterfaceStop>,
     budget: NonZeroUsize,
     #[pin]
     transition: Mutex<()>,
@@ -175,6 +178,7 @@ impl<C: Transmit> Endpoint<C> {
         capacity: NonZeroUsize,
         budget: NonZeroUsize,
         tx: C,
+        stop: Arc<dyn InterfaceStop>,
     ) -> Result<Arc<Self>> {
         let mut slots = KVVec::with_capacity(capacity.get(), GFP_KERNEL)?;
         for _ in 0..capacity.get() {
@@ -184,6 +188,7 @@ impl<C: Transmit> Endpoint<C> {
         Arc::pin_init(
             pin_init!(Self {
                 tx,
+                stop,
                 budget,
                 transition <- kernel::new_mutex!((), "wireless-netdev-transition"),
                 receive <- kernel::new_mutex!((), "wireless-netdev-receive"),
@@ -342,9 +347,14 @@ impl<C: Transmit> Endpoint<C> {
         this.open(Device(dev)).err().map_or(0, Error::to_errno)
     }
 
-    unsafe extern "C" fn ndo_stop(owner: *const c_void, _: *mut net_device) {
+    unsafe extern "C" fn ndo_stop(owner: *const c_void, dev: *mut net_device) {
         // SAFETY: the callback borrows the original registration Arc.
         let this = unsafe { ArcBorrow::<Self>::from_raw(owner.cast()) };
+        // SAFETY: this is the original live netdev in ndo_stop, before
+        // cfg80211 NETDEV_DOWN may complete and free its scan request.
+        if let Ok(interface) = Interface::from_raw(unsafe { wireless_redox_netdev_wdev(dev) }) {
+            this.stop.interface_down(interface);
+        }
         this.close(Close::Down);
     }
 
@@ -461,6 +471,7 @@ impl Receive<'_> {
 pub(crate) struct Registered<C: Transmit> {
     endpoint: Arc<Endpoint<C>>,
     device: Device,
+    interface: Interface,
 }
 
 // SAFETY: the opaque registered device and Arc move together. All access
@@ -485,8 +496,9 @@ impl<C: Transmit> Registered<C> {
         capacity: NonZeroUsize,
         budget: NonZeroUsize,
         tx: C,
+        stop: Arc<dyn InterfaceStop>,
     ) -> Result<Self> {
-        let endpoint = Endpoint::allocate(id, capacity, budget, tx)?;
+        let endpoint = Endpoint::allocate(id, capacity, budget, tx, stop)?;
         let mut raw = core::ptr::null_mut();
         // SAFETY: the live wiphy, copied callback table and address are
         // valid. The Arc outlives every C callback.
@@ -502,6 +514,15 @@ impl<C: Transmit> Registered<C> {
             )
         })?;
         let device = Device(NonNull::new(raw).ok_or(EIO)?);
+        // SAFETY: private original allocation contains its wdev.
+        let interface = match Interface::from_raw(unsafe { wireless_redox_netdev_wdev(raw) }) {
+            Ok(interface) => interface,
+            Err(error) => {
+                // SAFETY: never registered, no callbacks can reach it.
+                unsafe { wireless_redox_netdev_free(raw) };
+                return Err(error);
+            }
+        };
         endpoint.state.lock().device = Some(device);
         // SAFETY: this is the private original allocation. Register may
         // publish callbacks before returning, with the Arc already live.
@@ -512,7 +533,16 @@ impl<C: Transmit> Registered<C> {
             unsafe { wireless_redox_netdev_free(raw) };
             return Err(error);
         }
-        Ok(Self { endpoint, device })
+        Ok(Self {
+            endpoint,
+            device,
+            interface,
+        })
+    }
+
+    /// Exact wdev identity of this original registered allocation.
+    pub(crate) const fn interface(&self) -> Interface {
+        self.interface
     }
 
     pub(crate) fn endpoint(&self) -> Arc<Endpoint<C>> {
@@ -522,6 +552,7 @@ impl<C: Transmit> Registered<C> {
 
 impl<C: Transmit> Drop for Registered<C> {
     fn drop(&mut self) {
+        self.endpoint.stop.interface_down(self.interface);
         self.endpoint.close(Close::Remove);
         // SAFETY: all queued workers and RX publication are joined. The
         // Arc remains live through Linux deregistration and ndo_stop.
