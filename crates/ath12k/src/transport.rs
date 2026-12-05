@@ -12,7 +12,7 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    vdev, wmi, wmi_assoc, wmi_init, wmi_peer, wmi_startup, wmi_vdev,
+    vdev, wmi, wmi_assoc, wmi_init, wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -64,6 +64,8 @@ pub enum Error {
     WmiReady(wmi_startup::Error),
     /// Primary WMI capability discovery or resource selection failed.
     WmiDiscovery(wmi_init::Error),
+    /// Extended firmware regulatory event failed validation.
+    Regulatory(wmi_regulatory::Error),
     /// WMI initialization has already established the radio.
     RadioAlreadyReady,
     /// The firmware has not acknowledged WMI initialization.
@@ -381,6 +383,15 @@ pub enum Inbound<'a> {
         /// Service owning the payload.
         service: Service,
         /// Payload borrowed from the synchronized receive buffer.
+        payload: &'a [u8],
+        /// Transmit pipe to poll for completion progress.
+        poll_tx_pipe: u8,
+    },
+    /// Validated regulatory event on the original primary WMI service.
+    Regulatory {
+        /// Value-only event identity and firmware status.
+        notice: wmi_regulatory::Notice,
+        /// Complete validated payload containing the rule arrays.
         payload: &'a [u8],
         /// Transmit pipe to poll for completion progress.
         poll_tx_pipe: u8,
@@ -1827,6 +1838,13 @@ impl Transport {
                     poll_tx_pipe: binding.tx_pipe,
                 });
             }
+            if WMI_SERVICES.contains(&binding.service)
+                && frame.payload.first_chunk::<4>().is_some_and(|header| {
+                    wmi::Header::from_wire(*header).id == wmi::MessageId::REG_CHAN_LIST_EXT
+                })
+            {
+                return self.accept_regulatory(binding, frame);
+            }
             if binding.service.credit_flow()
                 && frame
                     .payload
@@ -1869,6 +1887,26 @@ impl Transport {
         };
         self.apply_credits(frame.trailer)?;
         Ok(message)
+    }
+
+    fn accept_regulatory<'a>(
+        &mut self,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        if binding.service != Service::WMI {
+            return Err(Error::InvalidService);
+        }
+        let message = wmi::Message::parse(frame.payload)
+            .map_err(wmi_regulatory::Error::from)
+            .map_err(Error::Regulatory)?;
+        let event = wmi_regulatory::Event::parse(message).map_err(Error::Regulatory)?;
+        Ok(Inbound::Regulatory {
+            notice: event.notice(),
+            payload: frame.payload,
+            poll_tx_pipe: binding.tx_pipe,
+        })
     }
 
     fn receive_control<'a>(

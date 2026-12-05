@@ -207,8 +207,12 @@ the selected PHY, and retains both through group recovery. The platform
 supplies only independent board channel limits and EHT policy. The native
 owner derives the complete HT/VHT/HE/EHT capability records from the exact
 acknowledged firmware inventory, intersects the original channel tables,
-and qualifies width and DFS-region restrictions. Firmware regulatory
-programming and ordered VDEV drain remain integration work.
+and qualifies width and DFS-region restrictions. The native regulatory
+wire codecs cover country selection, extended rule lists and bounded
+scan-list batches; primary-WMI ingress delivers validated regulatory
+events before and after Unified Ready. Correlated country transactions,
+rule intersection, scan-list programming and ordered VDEV drain remain
+integration work.
 In-place retuning accepts
 an authorized START profile and NSS, keeps the original VDEV, revokes
 host delivery immediately, and converges after the outstanding command

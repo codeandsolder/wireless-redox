@@ -1017,6 +1017,36 @@ actual board channel power/flags and EHT enable policy; no RF power is
 inferred from the capability range. Country change firmware programming
 remains independent of this host profile.
 
+### ath12k regulatory WMI wire and ingress
+
+`wmi_regulatory` implements SET_CURRENT_COUNTRY (0x3a001),
+SET_INIT_COUNTRY (0x3a004), REG_CHAN_LIST_CC_EXT (0x3a003), and
+SCAN_CHAN_LIST (0x3003) from the pinned `wmi.h` and `wmi.c`. Country
+selectors retain the original physical radio identifier. The extended event
+validates the 78-word fixed record and all nested rules before exposing
+any rule set. It preserves eleven independent groups: 2/5 GHz, three
+6 GHz AP power classes, and two client classes for each AP class. Fixed
+header group order differs from wire rule order; reserved client slots
+are not accepted as supported groups. Duplicated 6 GHz rules in the 5 GHz
+list are removed by frequency, rather than assuming they form a suffix.
+PSD, flags, bandwidth and domain selectors retain their original meaning
+and representation. Failed country responses may carry no rules.
+
+The scan-list encoder validates the complete caller-qualified inventory
+before constructing replace/append batches, each bounded by negotiated
+message capacity and the firmware limit of 58 channels. It preserves the
+reference's unusual ARRAY_STRUCT length (four bytes shorter than the
+physical nested records). It does not interpret CE completion as an
+acknowledgment of RF programming. The extended event now has typed
+primary-WMI ingress, including before Unified Ready; validated event
+metadata and the original payload extent reach the protocol consumer
+without allocating a large rule array under the ingress lock. Other
+WMI services cannot impersonate the original radio's regulatory ingress.
+The original C differential covers country commands, scan-list batching
+and regulatory rule decoding. Boot inventory retention, correlated
+country-command ownership, board/kernel/firmware rule intersection and
+ordered scan-list programming with RF admission remain separate work.
+
 LMAC worker bindings own the descriptor allocation and retain both
 coherent pointer tables. Each host pointer slot has a single writer.
 `hal.c`'s `ath12k_hal_srng_access_end` defines the publication boundary:

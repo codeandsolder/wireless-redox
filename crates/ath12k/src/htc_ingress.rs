@@ -17,7 +17,7 @@ use crate::{
         self, BootIdentity, ControlFrame, ControlPhase, ControlTicket, Inbound, ReadyEvent,
         Reservation, RetirementError, Transport,
     },
-    vdev,
+    vdev, wmi_regulatory,
 };
 
 /// Rejection of a receive packet or boot transition.
@@ -102,6 +102,15 @@ pub enum Event {
         /// Transmit pipe to poll for completion progress.
         poll_tx_pipe: u8,
     },
+    /// Validated regulatory notification from the original primary WMI CE.
+    Regulatory {
+        /// Value-only original firmware identity and status.
+        notice: wmi_regulatory::Notice,
+        /// Validated original event, retained with its packet owner.
+        payload: Extent,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Virtual device lifecycle notification.
     Vdev {
         /// Exact virtual device operation receipt.
@@ -135,6 +144,18 @@ impl Event {
             } => Self::Service {
                 endpoint,
                 service,
+                payload: Extent {
+                    start: 8,
+                    len: payload.len(),
+                },
+                poll_tx_pipe,
+            },
+            Inbound::Regulatory {
+                notice,
+                payload,
+                poll_tx_pipe,
+            } => Self::Regulatory {
+                notice,
                 payload: Extent {
                     start: 8,
                     len: payload.len(),

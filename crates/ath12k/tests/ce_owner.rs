@@ -4515,6 +4515,23 @@ fn primary_wmi_discovery_survives_other_connections_but_rejects_secondary_events
         .ok_or("early discovery")?;
     assert_eq!(plan, wmi_fixture::plan(PIPE.boot, primary)?);
     let secondary = Endpoint::new(3).ok_or("secondary endpoint")?;
+    let mut regulatory = vec![0; 320];
+    regulatory[..4].copy_from_slice(
+        &wireless_ath12k::wmi::MessageId::REG_CHAN_LIST_EXT
+            .get()
+            .to_le_bytes(),
+    );
+    regulatory[4..8].copy_from_slice(&0x03aa_0138u32.to_le_bytes());
+    regulatory[8] = 3;
+    assert_eq!(
+        transport.receive(
+            PIPE.boot,
+            2,
+            &wmi_fixture::htc_event(secondary, &regulatory)?,
+            None
+        ),
+        Err(transport::Error::InvalidService)
+    );
     assert_eq!(
         transport.receive(
             PIPE.boot,
@@ -4983,3 +5000,48 @@ fn monitor_route_is_invalidated_only_at_successful_vdev_ce_doorbell() -> Result<
 
 #[path = "support/monitor_control.rs"]
 mod monitor_control_cases;
+
+#[test]
+fn regulatory_ingress_validates_primary_wmi_even_before_unified_ready() -> Result<(), String> {
+    use wireless_ath12k::{wmi::MessageId, wmi_regulatory};
+    let (mut transport, primary) = htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let mut payload = vec![0; 320];
+    payload[..4].copy_from_slice(&MessageId::REG_CHAN_LIST_EXT.get().to_le_bytes());
+    payload[4..8].copy_from_slice(&0x03aa_0138u32.to_le_bytes());
+    payload[8..12].copy_from_slice(&3u32.to_le_bytes());
+    payload[12..16].copy_from_slice(&2u32.to_le_bytes());
+    payload[16..18].copy_from_slice(b"PL");
+    let frame = wmi_fixture::htc_event(primary, &payload)?;
+    assert!(transport.radio_ready().is_none());
+    assert_eq!(
+        transport.receive(STALE.boot, 2, &frame, None),
+        Err(transport::Error::WrongBoot)
+    );
+    assert_eq!(
+        transport.receive(PIPE.boot, 1, &frame, None),
+        Err(transport::Error::WrongPipe)
+    );
+    assert_eq!(
+        check(transport.receive(PIPE.boot, 2, &frame, None))?,
+        transport::Inbound::Regulatory {
+            notice: wmi_regulatory::Notice {
+                phy: 2,
+                alpha2: *b"PL",
+                status: 3
+            },
+            payload: &payload,
+            poll_tx_pipe: HTC_PIPE.pipe,
+        }
+    );
+    // A successful event with no rule array is malformed rather than a
+    // permission change. The parser must never dispatch it to the frontend.
+    payload[8..12].fill(0);
+    let malformed = wmi_fixture::htc_event(primary, &payload)?;
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &malformed, None),
+        Err(transport::Error::Regulatory(
+            wmi_regulatory::Error::RuleCount
+        ))
+    );
+    Ok(())
+}
