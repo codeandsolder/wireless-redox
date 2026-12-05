@@ -28,7 +28,7 @@ pub enum Errno {
 
 impl Errno {
     /// Negative Linux errno.
-    #[must_use]
+    #[must_use = "return the Linux ABI error value"]
     pub const fn linux(self) -> i32 {
         match self {
             Self::Invalid => -22,
@@ -113,31 +113,31 @@ pub struct Attribute<'a> {
 
 impl<'a> Attribute<'a> {
     /// Attribute ID, with both wire flags removed.
-    #[must_use]
+    #[must_use = "identify the decoded attribute"]
     pub const fn kind(self) -> u16 {
         self.raw_type & TYPE_MASK
     }
 
     /// Attribute type including both wire flags.
-    #[must_use]
+    #[must_use = "preserve the original attribute flags"]
     pub const fn raw_type(self) -> u16 {
         self.raw_type
     }
 
     /// Offset relative to the outer netlink header.
-    #[must_use]
+    #[must_use = "locate the offending attribute for extack"]
     pub const fn offset(self) -> usize {
         self.offset
     }
 
     /// Original borrowed payload, excluding the header and padding.
-    #[must_use]
+    #[must_use = "consume the checked borrowed payload"]
     pub const fn bytes(self) -> &'a [u8] {
         self.payload
     }
 
     /// Native-endian unsigned byte. Liberal scalar policies permit extra bytes.
-    #[must_use]
+    #[must_use = "use or handle the decoded scalar"]
     pub const fn u8(self) -> Option<u8> {
         match self.payload.first() {
             Some(&value) => Some(value),
@@ -146,7 +146,7 @@ impl<'a> Attribute<'a> {
     }
 
     /// Native-endian unsigned 16-bit value.
-    #[must_use]
+    #[must_use = "use or handle the decoded scalar"]
     pub fn u16(self) -> Option<u16> {
         Some(u16::from_ne_bytes(
             self.payload.first_chunk::<2>().copied()?,
@@ -154,7 +154,7 @@ impl<'a> Attribute<'a> {
     }
 
     /// Native-endian unsigned 32-bit value.
-    #[must_use]
+    #[must_use = "use or handle the decoded scalar"]
     pub fn u32(self) -> Option<u32> {
         Some(u32::from_ne_bytes(
             self.payload.first_chunk::<4>().copied()?,
@@ -162,7 +162,7 @@ impl<'a> Attribute<'a> {
     }
 
     /// Native-endian unsigned 64-bit value.
-    #[must_use]
+    #[must_use = "use or handle the decoded scalar"]
     pub fn u64(self) -> Option<u64> {
         Some(u64::from_ne_bytes(
             self.payload.first_chunk::<8>().copied()?,
@@ -170,13 +170,13 @@ impl<'a> Attribute<'a> {
     }
 
     /// Native-endian signed byte.
-    #[must_use]
+    #[must_use = "use or handle the decoded scalar"]
     pub fn i8(self) -> Option<i8> {
         Some(i8::from_ne_bytes(self.payload.first_chunk::<1>().copied()?))
     }
 
     /// Native-endian signed 16-bit value.
-    #[must_use]
+    #[must_use = "use or handle the decoded scalar"]
     pub fn i16(self) -> Option<i16> {
         Some(i16::from_ne_bytes(
             self.payload.first_chunk::<2>().copied()?,
@@ -184,7 +184,7 @@ impl<'a> Attribute<'a> {
     }
 
     /// Native-endian signed 32-bit value.
-    #[must_use]
+    #[must_use = "use or handle the decoded scalar"]
     pub fn i32(self) -> Option<i32> {
         Some(i32::from_ne_bytes(
             self.payload.first_chunk::<4>().copied()?,
@@ -192,7 +192,7 @@ impl<'a> Attribute<'a> {
     }
 
     /// Native-endian signed 64-bit value.
-    #[must_use]
+    #[must_use = "use or handle the decoded scalar"]
     pub fn i64(self) -> Option<i64> {
         Some(i64::from_ne_bytes(
             self.payload.first_chunk::<8>().copied()?,
@@ -201,7 +201,7 @@ impl<'a> Attribute<'a> {
 
     /// String bytes through the first NUL, if present. Netlink strings
     /// are byte strings, not necessarily UTF-8.
-    #[must_use]
+    #[must_use = "use or handle the decoded byte string"]
     pub fn nul_string(self) -> Option<&'a [u8]> {
         self.payload
             .split(|&byte| byte == 0)
@@ -212,7 +212,7 @@ impl<'a> Attribute<'a> {
     /// Iterate the well-formed child prefix, preserving original offsets.
     /// For an untyped nested attribute, the handler must additionally check
     /// the appropriate child policy or list semantics.
-    #[must_use]
+    #[must_use = "consume or validate the child attribute stream"]
     pub const fn children(self) -> AttributeIter<'a> {
         AttributeIter::new(self.payload, self.offset + HEADER)
     }
@@ -237,7 +237,7 @@ impl<'a> AttributeIter<'a> {
 
     /// Positive unparsed remainder after exhaustion. Zero includes a final
     /// valid attribute whose alignment padding was not transmitted.
-    #[must_use]
+    #[must_use = "check the unparsed remainder"]
     pub const fn remaining(&self) -> &'a [u8] {
         self.remaining
     }
@@ -380,38 +380,38 @@ impl<'a> RequestHeader<'a> {
     }
 
     /// Exact UAPI command ID.
-    #[must_use]
+    #[must_use = "select the requested UAPI operation"]
     pub const fn command(self) -> u8 {
         self.command
     }
 
     /// Original generic-netlink version, not used as an ABI discriminator.
-    #[must_use]
+    #[must_use = "preserve the original generic-netlink version"]
     pub const fn version(self) -> u8 {
         self.version
     }
 
     /// Whether both `NLM_F_DUMP` bits were set.
-    #[must_use]
+    #[must_use = "select request or dump semantics"]
     pub const fn is_dump(self) -> bool {
         self.dump
     }
 
     /// Credentials to enforce before attribute validation.
-    #[must_use]
+    #[must_use = "enforce the operation credentials before validation"]
     pub const fn permission(self) -> Permission {
         self.permission
     }
 
     /// Legacy dump operations skip family-level policy validation. Their
     /// individual dump handler must apply its original parsing rules.
-    #[must_use]
+    #[must_use = "apply the operation-specific legacy dump parser"]
     pub const fn unchecked_dump(self) -> bool {
         matches!(self.validation, Validation::Unchecked)
     }
 
     /// Iterate the original attributes, including duplicates and unknown IDs.
-    #[must_use]
+    #[must_use = "consume or validate the original attribute stream"]
     pub const fn attributes(self) -> AttributeIter<'a> {
         AttributeIter::new(self.attributes, OUTER_HEADER + HEADER)
     }
@@ -483,14 +483,14 @@ pub struct Request<'a, 's> {
 
 impl<'a> Request<'a, '_> {
     /// Original checked header.
-    #[must_use]
+    #[must_use = "use the checked operation metadata"]
     pub const fn header(&self) -> RequestHeader<'a> {
         self.header
     }
 
     /// Last occurrence of a known attribute. Every duplicate was independently
     /// checked during parsing, matching Linux's attribute table behavior.
-    #[must_use]
+    #[must_use = "use or handle the requested checked attribute"]
     pub fn get(&self, kind: u16) -> Option<Attribute<'a>> {
         let offset = usize::try_from(*self.index.get(usize::from(kind))?).ok()?;
         let start = offset.checked_sub(OUTER_HEADER + HEADER)?;
@@ -498,7 +498,7 @@ impl<'a> Request<'a, '_> {
     }
 
     /// Nonfatal extended ACK diagnostic from liberal parsing, if present.
-    #[must_use]
+    #[must_use = "preserve any nonfatal extack diagnostic"]
     pub const fn warning(&self) -> Option<Diagnostic> {
         self.warning
     }
