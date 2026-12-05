@@ -60,8 +60,9 @@ impl Traffic {
 pub struct QueueKey {
     /// Stable owner incarnation.
     pub owner: OwnerId,
-    /// IEEE link identifier (0–15, zero for single-link operation).
-    pub link: u8,
+    /// None is the implicit legacy link; Some(0..=14) is an explicit MLD link.
+    /// ID 15 is reserved and rejected by the scheduler.
+    pub link: Option<u8>,
     /// Traffic domain.
     pub traffic: Traffic,
 }
@@ -161,7 +162,13 @@ pub(super) struct Flight {
     pub(super) ticket: Ticket,
     pub(super) queue: QueueId,
     pub(super) estimate: u16,
-    pub(super) published: bool,
+    pub(super) phase: FlightPhase,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FlightPhase {
+    Reserved,
+    Armed,
 }
 
 /// Storage for one queued packet or outstanding packet credit. Moving a
@@ -184,10 +191,12 @@ impl<P> Default for PacketSlot<P> {
 }
 
 /// A packet removed from a queue but not committed to a physical producer.
-/// The driver must cancel or publish this owner; dropping it leaks admission
-/// credits and prevents the queue from retiring.
+///
+/// The driver must keep the original packet with its exact ticket through
+/// staging, publication and terminal retirement. Dropping the owner without
+/// canceling or completing its receipt leaks admission credits.
 #[derive(Debug)]
-#[must_use = "publish or cancel the reservation to release its credits"]
+#[must_use = "retain the original packet and discharge its reservation"]
 pub struct Dispatch<P> {
     pub(super) packet: P,
     pub(super) ticket: Ticket,
@@ -205,41 +214,17 @@ impl<P> Dispatch<P> {
         &mut self.packet
     }
 
+    /// Move the original packet and its receipt into the physical owner.
+    /// A staging failure must return both; never reconstruct the ticket
+    /// from a recycled hardware descriptor or station index.
+    #[must_use = "retain the exact receipt with the original packet"]
+    pub fn into_parts(self) -> (P, Ticket) {
+        (self.packet, self.ticket)
+    }
+
     /// Identity to bind to the driver's exact completion owner.
     #[must_use = "associate the exact receipt with the physical owner"]
     pub const fn ticket(&self) -> Ticket {
         self.ticket
-    }
-}
-
-/// A packet committed to a physical producer. Complete only on an actual
-/// terminal release or after all physical producers are demonstrably fenced.
-#[derive(Debug)]
-#[must_use = "retain until terminal completion releases the credits"]
-pub struct Published<P> {
-    pub(super) packet: P,
-    pub(super) ticket: Ticket,
-}
-
-impl<P> Published<P> {
-    /// Borrow the original packet.
-    #[must_use = "use the borrowed packet owner"]
-    pub const fn packet(&self) -> &P {
-        &self.packet
-    }
-
-    /// Exact host receipt to associate with the producer's owner table.
-    #[must_use = "associate the exact receipt with the physical owner"]
-    pub const fn ticket(&self) -> Ticket {
-        self.ticket
-    }
-
-    /// Move the packet into a driver-owned mapping/descriptor owner while
-    /// retaining the exact scheduler receipt.
-    pub fn map<Q>(self, f: impl FnOnce(P) -> Q) -> Published<Q> {
-        Published {
-            packet: f(self.packet),
-            ticket: self.ticket,
-        }
     }
 }
