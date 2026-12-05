@@ -123,7 +123,10 @@ impl<'a> Observation<'a> {
     }
 }
 
-fn ssid(ies: &[u8]) -> Result<Ssid<'_>, Error> {
+/// Decode the SSID in a complete original or reconstructed IE stream.
+/// # Errors
+/// Malformed IE geometry, duplicate SSID, or oversized SSID.
+pub fn ssid(ies: &[u8]) -> Result<Ssid<'_>, Error> {
     let mut ssid = Ssid::Missing;
     for element in Elements::new(ies) {
         let element = element?;
