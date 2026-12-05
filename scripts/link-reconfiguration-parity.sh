@@ -25,12 +25,9 @@ sed -n '/^static inline bool ieee80211_mle_size_ok(/,/^}/p; /^static inline bool
 sed -n '/^enum nl80211_commands {/,/^};/p' "$work/nl80211.h" > "$work/reconf-commands.inc"
 sed -n '/^static int nl80211_assoc_ml_reconf(/,/^}/p' "$work/nl80211.c" | sed -n '/if ((add_links & req.rem_links)/,/^[[:space:]]*}/p' > "$work/reconf-masks.inc"
 test -s "$work/reconf-masks.inc"
-cp -- "$repo/scripts/reference/link_reconfiguration_oracle.c" "$work/link_reconfiguration_oracle.c"
-(
-    cd "$work"
-    "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I. -c link_reconfiguration_oracle.c -o oracle.o
-    "$@" oracle.o -o oracle
-)
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/link_reconfiguration_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I.
+link_oracle "$work" oracle "$@"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example link_reconfiguration_reference > "$work/rust-values"
 "$work/oracle" > "$work/c-values"
