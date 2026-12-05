@@ -10,11 +10,11 @@ use kernel::{
     device::{Bound, Core, Device},
     pci,
     prelude::*,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use wireless_mt7925::{
     boot::{self, Boot, Time},
-    device_config, dma, dma_link,
+    device_config, dma, dma_link, filter,
     firmware::PatchOutcome,
     hif, offchannel,
     pci::{RingKind, RingMemory},
@@ -123,6 +123,7 @@ pub(crate) enum Failure {
     Configuration(device_config::Error<dma_link::Error<Error, Error>>),
     Regulatory(regulatory::Failure<dma_link::Error<Error, Error>>),
     Offchannel(mt7925_offchannel::Failure),
+    ReceiveFilter(filter::Failure<dma_link::Error<Error, Error>>),
     Start(super::mt7925_pci::StartFailure),
     Power(PowerFailure),
     Pause(CloseReport),
@@ -157,6 +158,7 @@ pub(crate) struct Context {
     radio: regulatory::Regulatory,
     pub(crate) offchannel: Arc<Controller>,
     pub(crate) cqm: Arc<mt7925_cqm::Controller>,
+    receive_filter: Arc<Mutex<filter::Owner>>,
     channels: KBox<regulatory::Table>,
     policy_scratch: KVVec<u8>,
 }
@@ -207,6 +209,49 @@ impl Context {
             && self.sleep_policy.state() == pm::State::Runtime
             && self.boot.state() == boot::State::Ready
             && self.boot.epoch() == Some(epoch)
+    }
+
+    /// Clear the global other-beacon drop bit before admitting a station or radio
+    /// transition. No per-BSS power service is disabled by this operation.
+    /// Event callbacks must not reenter the receive-filter owner.
+    pub(crate) fn allow_other_beacons<EV: Events, S: ReceiveSink, D, F>(
+        &self,
+        engine: &Engine<EV, S, D, F>,
+    ) -> core::result::Result<(), Failure> {
+        if !self.ready_for(self.resources.epoch()) || !engine.matches_mailbox(&self.mailbox) {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        let mut filter = self.receive_filter.lock();
+        engine
+            .command(|transport| filter.allow_other_beacons(transport))
+            .map_err(Failure::Kernel)?
+            .map_err(Failure::ReceiveFilter)
+    }
+
+    /// The station owner holds its operation gate while the checked plan
+    /// executes. The mutable Context excludes off-channel admission.
+    pub(crate) fn apply_receive_filter<EV: Events, S: ReceiveSink, D, F>(
+        &mut self,
+        engine: &Engine<EV, S, D, F>,
+        matches: impl FnOnce(&EV) -> bool,
+        plan: filter::Plan,
+    ) -> core::result::Result<(), Failure> {
+        if !self.ready_for(self.resources.epoch()) || !engine.matches_mailbox(&self.mailbox) {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        let mut filter = self.receive_filter.lock();
+        engine
+            .command_checked(matches, |transport| filter.apply(transport, plan))
+            .map_err(Failure::Kernel)?
+            .map_err(Failure::ReceiveFilter)
+    }
+
+    pub(crate) fn offchannel_idle(&self) -> bool {
+        self.offchannel.progress(&self.radio) == offchannel::Progress::Idle
+    }
+
+    pub(crate) fn receive_filter(&self) -> Option<filter::Applied> {
+        self.receive_filter.lock().applied()
     }
 
     /// Submit the normal device-wide sleep preference through the same
@@ -324,7 +369,12 @@ impl Context {
                 .map_err(Failure::Boot)?;
             self.power = PowerState::HifResumePending;
         }
-        match engine.resume_hif(&mut self.hif, &mut self.sleep_policy) {
+        let result = engine.resume_hif(
+            &mut self.hif,
+            &mut self.sleep_policy,
+            &mut self.receive_filter.lock(),
+        );
+        match result {
             Ok(()) => {
                 self.power = PowerState::Awake;
                 Ok(())
@@ -372,6 +422,7 @@ impl Context {
             .map_err(Failure::Kernel)?
             .map_err(Failure::Configuration)?;
         let inventory = config.inventory();
+        self.allow_other_beacons(engine)?;
         self.inventory = Some(inventory);
         Ok(inventory)
     }
@@ -416,6 +467,7 @@ impl Context {
         if !self.ready_for(target.station.epoch) {
             return Err(Failure::Kernel(ENODEV));
         }
+        self.allow_other_beacons(engine)?;
         let radio = &self.radio;
         Controller::start(
             &self.offchannel,
@@ -453,6 +505,7 @@ impl Context {
         if !self.ready_for(target.station.epoch) {
             return Err(Failure::Kernel(ENODEV));
         }
+        self.allow_other_beacons(engine)?;
         let radio = &self.radio;
         Controller::start(
             &self.offchannel,
@@ -484,6 +537,7 @@ impl Context {
         if !self.ready_for(ticket.epoch()) {
             return Err(Failure::Kernel(ENODEV));
         }
+        self.allow_other_beacons(engine)?;
         Controller::enable(&self.offchannel, engine, |owner, scratch| {
             stations.encode(|registry| {
                 owner
@@ -529,6 +583,7 @@ impl Context {
             return Err(Failure::Kernel(ENODEV));
         }
         let caps = self.inventory.ok_or(Failure::Kernel(ENODEV))?.capabilities;
+        self.allow_other_beacons(engine)?;
         let radio = &self.radio;
         Controller::start(
             &self.offchannel,
@@ -563,6 +618,7 @@ impl Context {
         if self.offchannel.progress(&self.radio) != offchannel::Progress::Idle {
             return Err(Failure::Kernel(EBUSY));
         }
+        self.allow_other_beacons(engine)?;
         let inventory = self.inventory.ok_or(Failure::Kernel(ENODEV))?;
         let (_, ram) = self.images.parsed().map_err(Failure::Image)?;
         let config = inventory.configuration(ram).map_err(|error| {
@@ -632,6 +688,11 @@ impl<T> PreparedDevice<T> {
                 radio: regulatory::Regulatory::new(epoch),
                 offchannel: Controller::allocate(epoch).map_err(Failure::Kernel)?,
                 cqm: mt7925_cqm::Controller::allocate(epoch).map_err(Failure::Kernel)?,
+                receive_filter: Arc::pin_init(
+                    kernel::new_mutex!(filter::Owner::new(epoch), "mt7925-receive-filter"),
+                    GFP_KERNEL,
+                )
+                .map_err(Failure::Kernel)?,
                 channels,
                 policy_scratch,
             },

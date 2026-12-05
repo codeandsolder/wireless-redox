@@ -9,7 +9,7 @@ use kernel::{
 use wireless_mt7925::{
     dma::Poll,
     dma_link::{self, DmaLink, Owners},
-    hif,
+    filter, hif,
     inbox::Progress,
     pci::RingKind,
     plane::Disposition,
@@ -193,6 +193,7 @@ pub(crate) trait Recovery: Send + Sync + 'static {
 pub(crate) enum PowerFailure {
     Kernel(Error),
     Protocol(pm::Failure<dma_link::Error<Error, Error>>),
+    ReceiveFilter(filter::Failure<dma_link::Error<Error, Error>>),
 }
 
 /// Independent command and RX locks. RX never waits for the command lock,
@@ -321,11 +322,12 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
     }
 
     /// Issue HIF resume over the restored command ring. Reopen ordinary
-    /// publication only after firmware confirms resumption.
+    /// publication only after firmware confirms resumption and restores receive filtering.
     pub(crate) fn resume_hif(
         &self,
         owner: &mut hif::Owner,
         policy: &mut pm::Owner,
+        filter: &mut filter::Owner,
     ) -> core::result::Result<(), PowerFailure>
     where
         T: DataTx,
@@ -339,6 +341,13 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
             .with_transport(|transport| policy.resume(transport, owner))
             .map_err(PowerFailure::Kernel)?
             .map_err(PowerFailure::Protocol)?;
+        // HIF ring retention does not qualify RFCR retention. Rebuild the
+        // previous receive classes with the global drop bit cleared.
+        filter.invalidate();
+        commands
+            .with_transport(|transport| filter.allow_other_beacons(transport))
+            .map_err(PowerFailure::Kernel)?
+            .map_err(PowerFailure::ReceiveFilter)?;
         self.tx.resume_empty().map_err(PowerFailure::Kernel)?;
         commands.ordinary = true;
         Ok(())

@@ -201,16 +201,21 @@ enum ResultMode {
 
 struct Mock {
     mode: ResultMode,
-    count: usize,
+    attempts: Vec<(u8, Vec<u8>)>,
     response: [u8; 52],
 }
 impl Link for Mock {
     type Error = u8;
-    fn publish(&mut self, ring: RingKind, header: &[u8], _: &[u8]) -> Result<(), Publication<u8>> {
+    fn publish(
+        &mut self,
+        ring: RingKind,
+        header: &[u8],
+        payload: &[u8],
+    ) -> Result<(), Publication<u8>> {
         assert_eq!(ring, RingKind::TxMcu);
-        self.count += 1;
+        self.attempts.push((header[34], payload.to_vec()));
         if matches!(self.mode, ResultMode::Unpublished)
-            || matches!(self.mode, ResultMode::Partial) && self.count == 2
+            || matches!(self.mode, ResultMode::Partial) && self.attempts.len() == 2
         {
             return Err(Publication::Unpublished(1));
         }
@@ -267,7 +272,7 @@ fn batch_failure_classification() -> Result<(), Error> {
         let plan = Plan::new(&registry, ticket, &requests)?;
         let mut mock = Mock {
             mode,
-            count: 0,
+            attempts: Vec::new(),
             response: [0; 52],
         };
         let mut session = Session::new(EPOCH);
@@ -331,7 +336,7 @@ mod bss_policy {
     fn execute(plan: &Plan<'_>, mode: ResultMode) -> Outcome {
         let mut mock = Mock {
             mode,
-            count: 0,
+            attempts: Vec::new(),
             response: [0; 52],
         };
         let mut session = Session::new(EPOCH);
@@ -845,6 +850,484 @@ mod bss_policy {
             ),
             Err(Error::Target)
         ));
+        Ok(())
+    }
+
+    fn timing_update(
+        registry: &mut Registry,
+        station: Station,
+        commands: &[BssCommand<'_>],
+        mode: ResultMode,
+    ) -> Result<Outcome, Error> {
+        registry.close(station)?;
+        let ticket = registry.begin(station, Operation::Update)?;
+        let target = registry.target(ticket)?;
+        let mut storage = vec![[0; 44]; commands.len()];
+        let mut requests = Vec::new();
+        for (command, output) in commands.iter().zip(&mut storage) {
+            requests.push(control::bss_power(
+                registry, target, SELECTORS, *command, output,
+            )?);
+        }
+        let plan = Plan::new(registry, ticket, &requests)?;
+        let outcome = execute(&plan, mode);
+        plan.complete(registry, outcome)?;
+        if outcome == Outcome::Accepted {
+            registry.activate(station)?;
+        } else if outcome == Outcome::Unpublished {
+            registry.cancel_close(station)?;
+            registry.activate(station)?;
+        }
+        Ok(outcome)
+    }
+
+    #[test]
+    fn beacon_timing_evidence_is_transactional_and_revision_bound() -> Result<(), Error> {
+        use wireless_mt7925::filter::{self, Receive};
+        let mut registry = Registry::new(EPOCH);
+        let station = install(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Connected,
+        )?;
+        assert_eq!(registry.record(station)?.beacon_timing(), None);
+        assert!(filter::Plan::new(&registry, Receive::NORMAL, false, Some(station)).is_err());
+
+        let commands = [BssCommand::BeaconTiming(timing())];
+        assert_eq!(
+            timing_update(&mut registry, station, &commands, ResultMode::Success)?,
+            Outcome::Accepted
+        );
+        let first = registry
+            .record(station)?
+            .beacon_timing()
+            .ok_or(Error::Target)?;
+        assert_eq!(first.timing, timing());
+        let plan = filter::Plan::new(&registry, Receive::NORMAL, false, Some(station))
+            .map_err(|_| Error::Target)?;
+        assert_eq!(
+            timing_update(&mut registry, station, &commands, ResultMode::Unpublished)?,
+            Outcome::Unpublished
+        );
+        assert_eq!(registry.record(station)?.beacon_timing(), Some(first));
+        assert!(plan.validate(&registry).is_ok());
+
+        assert_eq!(
+            timing_update(&mut registry, station, &commands, ResultMode::Success)?,
+            Outcome::Accepted
+        );
+        let second = registry
+            .record(station)?
+            .beacon_timing()
+            .ok_or(Error::Target)?;
+        assert_eq!(second.timing, first.timing);
+        assert_ne!(second.revision, first.revision);
+        assert_eq!(plan.validate(&registry), Err(filter::Error::Identity));
+        let plan = filter::Plan::new(&registry, Receive::NORMAL, false, Some(station))
+            .map_err(|_| Error::Target)?;
+        assert_eq!(
+            timing_update(
+                &mut registry,
+                station,
+                &[BssCommand::Disable],
+                ResultMode::Success
+            )?,
+            Outcome::Accepted
+        );
+        assert_eq!(registry.record(station)?.beacon_timing(), None);
+        assert!(plan.validate(&registry).is_err());
+        assert_eq!(
+            timing_update(&mut registry, station, &commands, ResultMode::Success)?,
+            Outcome::Accepted
+        );
+        let plan = filter::Plan::new(&registry, Receive::NORMAL, false, Some(station))
+            .map_err(|_| Error::Target)?;
+        registry.close(station)?;
+        let ticket = registry.begin(station, Operation::Update)?;
+        let mut bytes = [0; 64];
+        let mut writer = Bss::new(registry.target(ticket)?, SELECTORS, &mut bytes)?;
+        writer.basic(&registry, basic(station, BssState::Connected))?;
+        let requests = [writer.finish()?];
+        Plan::new(&registry, ticket, &requests)?.complete(&mut registry, Outcome::Accepted)?;
+        registry.activate(station)?;
+        assert_eq!(registry.record(station)?.beacon_timing(), None);
+        assert!(plan.validate(&registry).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn beacon_timing_partial_updates_invalidate_authority() -> Result<(), Error> {
+        for mode in [
+            ResultMode::Partial,
+            ResultMode::Ambiguous,
+            ResultMode::Rejected,
+        ] {
+            let mut registry = Registry::new(EPOCH);
+            let station = install(
+                &mut registry,
+                Connection::InfrastructureStation,
+                BssState::Connected,
+            )?;
+            let commands = [BssCommand::Disable, BssCommand::BeaconTiming(timing())];
+            assert_eq!(
+                timing_update(&mut registry, station, &commands[1..], ResultMode::Success)?,
+                Outcome::Accepted
+            );
+            assert!(registry.record(station)?.beacon_timing().is_some());
+            assert_eq!(
+                timing_update(&mut registry, station, &commands, mode)?,
+                Outcome::Failed
+            );
+            let record = registry.record(station)?;
+            assert_eq!(record.phase, Phase::Faulted);
+            assert_eq!(record.bss_profile(), None);
+            assert_eq!(record.beacon_timing(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn global_filter_rejects_conflicting_or_unqualified_beacon_owners() -> Result<(), Error> {
+        use wireless_mt7925::filter::{self, Receive};
+        for (role, state, qualified) in [
+            (Connection::InfrastructureStation, BssState::Connected, true),
+            (
+                Connection::InfrastructureStation,
+                BssState::Disconnected,
+                false,
+            ),
+            (Connection::InfrastructureAp, BssState::Connected, false),
+            (Connection::P2pClient, BssState::Connected, false),
+        ] {
+            let mut registry = Registry::new(EPOCH);
+            let station = install(&mut registry, role, state)?;
+            assert_eq!(
+                timing_update(
+                    &mut registry,
+                    station,
+                    &[BssCommand::BeaconTiming(timing())],
+                    ResultMode::Success
+                )?,
+                Outcome::Accepted
+            );
+            assert_eq!(
+                filter::Plan::new(&registry, Receive::NORMAL, false, Some(station)).is_ok(),
+                qualified
+            );
+            assert_eq!(
+                filter::Plan::new(&registry, Receive::NORMAL, true, Some(station)),
+                Err(filter::Error::Conflict)
+            );
+            assert_eq!(
+                filter::Plan::new(
+                    &registry,
+                    Receive {
+                        other_bss: true,
+                        ..Receive::NORMAL
+                    },
+                    false,
+                    Some(station)
+                ),
+                Err(filter::Error::Conflict)
+            );
+            let other = registry.reserve_interface()?;
+            if qualified {
+                assert_eq!(
+                    filter::Plan::new(&registry, Receive::NORMAL, false, Some(station)),
+                    Err(filter::Error::Conflict)
+                );
+            }
+            registry.cancel(other)?;
+            registry.close(station)?;
+            assert_eq!(
+                filter::Plan::new(&registry, Receive::NORMAL, false, Some(station)),
+                Err(filter::Error::Identity)
+            );
+        }
+        Ok(())
+    }
+
+    const fn receive_flags(flags: u8) -> wireless_mt7925::filter::Receive {
+        wireless_mt7925::filter::Receive {
+            failed_fcs: flags & 1 != 0,
+            control: flags & 2 != 0,
+            other_bss: flags & 4 != 0,
+        }
+    }
+
+    #[test]
+    fn rx_filter_wire_modes_and_consumer_union() {
+        use wireless_mt7925::filter::{self, Request};
+        for a in 0..8 {
+            for b in 0..8 {
+                assert_eq!(
+                    receive_flags(a).union(receive_flags(b)),
+                    receive_flags(a | b)
+                );
+            }
+            let receive = receive_flags(a);
+            let mut expected = [0; filter::BYTES];
+            expected[4] = 12;
+            expected[6] = 68;
+            expected[15] = 0x80;
+            expected[12] = (u8::from(a & 1 != 0) << 2)
+                | (u8::from(a & 2 != 0) << 5)
+                | (u8::from(a & 4 != 0) << 6);
+            assert_eq!(Request::Classes(receive).encode(), expected);
+        }
+        for (drop, op) in [(false, 2), (true, 1)] {
+            let mut expected = [0; filter::BYTES];
+            expected[4] = 12;
+            expected[6] = 68;
+            expected[8] = 1;
+            expected[17] = 8;
+            expected[20] = op;
+            assert_eq!(Request::DropOtherBeacons(drop).encode(), expected);
+        }
+    }
+
+    fn assert_filter_commands(mock: &mut Mock, expected: &[wireless_mt7925::filter::Request]) {
+        assert_eq!(mock.attempts.len(), expected.len());
+        for ((cid, payload), request) in mock.attempts.drain(..).zip(expected) {
+            assert_eq!(cid, 8);
+            assert_eq!(payload, request.encode());
+        }
+    }
+
+    #[test]
+    fn rx_filter_acknowledged_transitions_and_offchannel_clear() -> Result<(), Error> {
+        use wireless_mt7925::filter::{self, Owner, Receive, Request};
+        let mut registry = Registry::new(EPOCH);
+        let station = install(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Connected,
+        )?;
+        timing_update(
+            &mut registry,
+            station,
+            &[BssCommand::BeaconTiming(timing())],
+            ResultMode::Success,
+        )?;
+        let mut owner = Owner::new(EPOCH);
+        let mut mock = Mock {
+            mode: ResultMode::Success,
+            attempts: Vec::new(),
+            response: [0; 52],
+        };
+        let mut session = Session::new(EPOCH);
+        let mut scratch = [0; 64];
+        let normal = Receive::NORMAL;
+        let clear = Request::DropOtherBeacons(false);
+        let set = Request::DropOtherBeacons(true);
+        assert!(owner.applied().is_none());
+        owner
+            .allow_other_beacons(&mut SessionTransport::new(
+                &mut session,
+                &mut mock,
+                &mut scratch,
+            ))
+            .map_err(|_| Error::Target)?;
+        assert_filter_commands(&mut mock, &[clear, Request::Classes(normal), clear]);
+        let plan = filter::Plan::new(&registry, normal, false, Some(station))
+            .map_err(|_| Error::Target)?;
+        owner
+            .apply(
+                &mut SessionTransport::new(&mut session, &mut mock, &mut scratch),
+                plan,
+            )
+            .map_err(|_| Error::Target)?;
+        assert_filter_commands(&mut mock, &[set]);
+        assert_eq!(
+            owner
+                .applied()
+                .and_then(|applied| applied.beacon)
+                .map(|beacon| beacon.station),
+            Some(station)
+        );
+        owner
+            .apply(
+                &mut SessionTransport::new(&mut session, &mut mock, &mut scratch),
+                plan,
+            )
+            .map_err(|_| Error::Target)?;
+        assert_filter_commands(&mut mock, &[]);
+
+        let receive = Receive {
+            control: true,
+            failed_fcs: true,
+            ..normal
+        };
+        let plan = filter::Plan::new(&registry, receive, false, Some(station))
+            .map_err(|_| Error::Target)?;
+        owner
+            .apply(
+                &mut SessionTransport::new(&mut session, &mut mock, &mut scratch),
+                plan,
+            )
+            .map_err(|_| Error::Target)?;
+        assert_filter_commands(&mut mock, &[clear, Request::Classes(receive), set]);
+        owner
+            .allow_other_beacons(&mut SessionTransport::new(
+                &mut session,
+                &mut mock,
+                &mut scratch,
+            ))
+            .map_err(|_| Error::Target)?;
+        assert_filter_commands(&mut mock, &[clear]);
+        assert_eq!(
+            owner.applied(),
+            Some(filter::Applied {
+                receive,
+                beacon: None
+            })
+        );
+        assert!(registry.record(station)?.beacon_timing().is_some());
+        owner
+            .allow_other_beacons(&mut SessionTransport::new(
+                &mut session,
+                &mut mock,
+                &mut scratch,
+            ))
+            .map_err(|_| Error::Target)?;
+        assert_filter_commands(&mut mock, &[]);
+        Ok(())
+    }
+
+    #[test]
+    fn rx_filter_resume_replays_committed_receive_classes() -> Result<(), Error> {
+        use wireless_mt7925::filter::{self, Owner, Request};
+        let registry = Registry::new(EPOCH);
+        let mut owner = Owner::new(EPOCH);
+        let mut mock = Mock {
+            mode: ResultMode::Success,
+            attempts: Vec::new(),
+            response: [0; 52],
+        };
+        let mut session = Session::new(EPOCH);
+        let mut scratch = [0; 64];
+        let receive = receive_flags(7);
+        let clear = Request::DropOtherBeacons(false);
+        let plan = filter::Plan::new(&registry, receive, true, None).map_err(|_| Error::Target)?;
+        owner
+            .apply(
+                &mut SessionTransport::new(&mut session, &mut mock, &mut scratch),
+                plan,
+            )
+            .map_err(|_| Error::Target)?;
+        assert_filter_commands(&mut mock, &[clear, Request::Classes(receive), clear]);
+        owner.invalidate();
+        assert_eq!(owner.applied(), None);
+        owner
+            .allow_other_beacons(&mut SessionTransport::new(
+                &mut session,
+                &mut mock,
+                &mut scratch,
+            ))
+            .map_err(|_| Error::Target)?;
+        assert_filter_commands(&mut mock, &[clear, Request::Classes(receive), clear]);
+        assert_eq!(
+            owner.applied(),
+            Some(filter::Applied {
+                receive,
+                beacon: None
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rx_filter_failure_preserves_only_definitely_unmodified_state() -> Result<(), Error> {
+        use wireless_mt7925::filter::{self, Owner, Receive, Request};
+        let registry = Registry::new(EPOCH);
+        let mut owner = Owner::new(EPOCH);
+        let mut mock = Mock {
+            mode: ResultMode::Success,
+            attempts: Vec::new(),
+            response: [0; 52],
+        };
+        let mut session = Session::new(EPOCH);
+        let mut scratch = [0; 64];
+        let normal = Receive::NORMAL;
+        let clear = Request::DropOtherBeacons(false);
+        owner
+            .allow_other_beacons(&mut SessionTransport::new(
+                &mut session,
+                &mut mock,
+                &mut scratch,
+            ))
+            .map_err(|_| Error::Target)?;
+        assert_filter_commands(&mut mock, &[clear, Request::Classes(normal), clear]);
+        let known = owner.applied();
+        let receive = receive_flags(7);
+        let plan = filter::Plan::new(&registry, receive, true, None).map_err(|_| Error::Target)?;
+        mock.mode = ResultMode::Unpublished;
+        assert!(
+            owner
+                .apply(
+                    &mut SessionTransport::new(&mut session, &mut mock, &mut scratch),
+                    plan
+                )
+                .is_err()
+        );
+        assert_filter_commands(&mut mock, &[Request::Classes(receive)]);
+        assert_eq!(owner.applied(), known);
+
+        mock.mode = ResultMode::Partial;
+        assert!(
+            owner
+                .apply(
+                    &mut SessionTransport::new(&mut session, &mut mock, &mut scratch),
+                    plan
+                )
+                .is_err()
+        );
+        assert_filter_commands(&mut mock, &[Request::Classes(receive), clear]);
+        assert_eq!(owner.applied(), None);
+        mock.mode = ResultMode::Success;
+        owner
+            .allow_other_beacons(&mut SessionTransport::new(
+                &mut session,
+                &mut mock,
+                &mut scratch,
+            ))
+            .map_err(|_| Error::Target)?;
+        assert_filter_commands(&mut mock, &[clear, Request::Classes(normal), clear]);
+        assert_eq!(owner.applied(), known);
+
+        mock.mode = ResultMode::Rejected;
+        assert!(
+            owner
+                .apply(
+                    &mut SessionTransport::new(&mut session, &mut mock, &mut scratch),
+                    plan
+                )
+                .is_err()
+        );
+        assert_filter_commands(&mut mock, &[Request::Classes(receive)]);
+        assert_eq!(owner.applied(), None);
+        mock.mode = ResultMode::Ambiguous;
+        assert!(
+            owner
+                .allow_other_beacons(&mut SessionTransport::new(
+                    &mut session,
+                    &mut mock,
+                    &mut scratch
+                ))
+                .is_err()
+        );
+        assert_filter_commands(&mut mock, &[clear]);
+        assert_eq!(owner.applied(), None);
+        mock.mode = ResultMode::Success;
+        assert_eq!(
+            owner.allow_other_beacons(&mut SessionTransport::new(
+                &mut session,
+                &mut mock,
+                &mut scratch
+            )),
+            Err(filter::Failure::Admission)
+        );
+        assert_filter_commands(&mut mock, &[]);
         Ok(())
     }
 }

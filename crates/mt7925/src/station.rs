@@ -178,6 +178,7 @@ pub struct Record {
     transaction: Option<Ticket>,
     data_key: Option<Identity>,
     bss_profile: Option<crate::control::BssProfile>,
+    beacon_timing: Option<crate::control::BeaconTiming>,
 }
 
 impl Record {
@@ -185,6 +186,12 @@ impl Record {
     #[must_use = "qualify per-BSS commands against the confirmed firmware role"]
     pub const fn bss_profile(self) -> Option<crate::control::BssProfile> {
         self.bss_profile
+    }
+
+    /// Last acknowledged beacon timing for the current BSS BASIC revision.
+    #[must_use = "qualify autonomous beacon filtering against acknowledged timing"]
+    pub const fn beacon_timing(self) -> Option<crate::control::BeaconTiming> {
+        self.beacon_timing
     }
 
     /// Last confirmed hardware data-key assignment to this WCID.
@@ -264,6 +271,7 @@ impl Registry {
             transaction: None,
             data_key: None,
             bss_profile: None,
+            beacon_timing: None,
         });
         Ok(station)
     }
@@ -373,16 +381,18 @@ impl Registry {
             .ok_or(Error::Stale)
     }
 
-    pub(crate) fn set_bss_profile(
+    pub(crate) fn set_bss_state(
         &mut self,
         interface: Station,
         profile: Option<crate::control::BssProfile>,
+        beacon: Option<crate::control::BeaconTiming>,
     ) -> Result<(), Error> {
         let record = self.exact_mut(interface)?;
         if !matches!(record.kind, Kind::Interface { .. }) {
             return Err(Error::Geometry);
         }
         record.bss_profile = profile;
+        record.beacon_timing = beacon;
         Ok(())
     }
 
@@ -587,6 +597,7 @@ impl Registry {
             || (outcome == Outcome::Accepted && ticket.operation == Operation::Remove)
         {
             record.bss_profile = None;
+            record.beacon_timing = None;
         }
         if ticket.operation == Operation::Remove && outcome == Outcome::Accepted {
             record.data_key = None;

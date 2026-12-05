@@ -120,6 +120,12 @@ fn unicast(address: [u8; 6]) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BeaconChange {
+    Enable(crate::pm::Timing),
+    Disable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Form {
     Device(bool),
     Bss(Option<BssState>),
@@ -138,6 +144,7 @@ pub struct Request<'a> {
     channel: Option<ChannelContext>,
     role: Option<Connection>,
     required_profile: Option<BssProfile>,
+    beacon_change: Option<BeaconChange>,
     bytes: &'a [u8],
 }
 
@@ -217,6 +224,7 @@ pub fn device(
         channel: None,
         role: None,
         required_profile: None,
+        beacon_change: None,
         bytes,
     })
 }
@@ -249,6 +257,16 @@ impl BssProfile {
     pub const fn revision(self) -> Ticket {
         self.revision
     }
+}
+
+/// Last acknowledged beacon-timing programming for a retained BSS.
+/// BASIC changes invalidate this evidence, even if the role is unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BeaconTiming {
+    /// Firmware-acknowledged beacon/DTIM timing.
+    pub timing: crate::pm::Timing,
+    /// Exact station transaction that installed this timing.
+    pub revision: Ticket,
 }
 
 /// Basic BSS configuration. Peer WCID is the command target; the
@@ -345,6 +363,11 @@ pub fn bss_power<'a>(
         channel: None,
         role: None,
         required_profile: Some(profile),
+        beacon_change: match command {
+            BssCommand::BeaconTiming(timing) => Some(BeaconChange::Enable(timing)),
+            BssCommand::Disable => Some(BeaconChange::Disable),
+            _ => None,
+        },
         bytes: &output[..len],
     })
 }
@@ -386,6 +409,7 @@ pub fn edca(
         channel: None,
         role: None,
         required_profile: None,
+        beacon_change: None,
         bytes,
     })
 }
@@ -704,6 +728,7 @@ impl<'a> Bss<'a> {
             channel: self.channel,
             role: self.role,
             required_profile: None,
+            beacon_change: None,
             bytes: &self.writer.output[..self.writer.length],
         })
     }
@@ -1463,6 +1488,7 @@ impl<'a> Sta<'a> {
             channel: None,
             role: None,
             required_profile: None,
+            beacon_change: None,
             bytes: &self.writer.output[..self.writer.length],
         })
     }
@@ -1633,7 +1659,9 @@ impl<'a> Plan<'a> {
             return Err(Error::Target);
         }
         let interface = self.target.interface();
-        let mut profile = registry.record(interface)?.bss_profile();
+        let record = registry.record(interface)?;
+        let mut profile = record.bss_profile();
+        let mut beacon = record.beacon_timing();
         let touched = self
             .requests
             .iter()
@@ -1642,20 +1670,33 @@ impl<'a> Plan<'a> {
             for request in self.requests {
                 if let Some(basic) = request.basic_profile() {
                     profile = Some(basic);
+                    beacon = None;
+                }
+                match request.beacon_change {
+                    Some(BeaconChange::Enable(timing)) => {
+                        beacon = Some(BeaconTiming {
+                            timing,
+                            revision: self.ticket(),
+                        });
+                    }
+                    Some(BeaconChange::Disable) => beacon = None,
+                    None => {}
                 }
             }
         } else if outcome == Outcome::Failed && touched {
             profile = None;
+            beacon = None;
         }
         if self.ticket().operation() == Operation::Remove
             && self.target.station() == interface
             && outcome == Outcome::Accepted
         {
             profile = None;
+            beacon = None;
         }
         registry.complete(self.ticket(), outcome)?;
         if outcome != Outcome::Unpublished && touched {
-            registry.set_bss_profile(interface, profile)?;
+            registry.set_bss_state(interface, profile, beacon)?;
         }
         Ok(())
     }
