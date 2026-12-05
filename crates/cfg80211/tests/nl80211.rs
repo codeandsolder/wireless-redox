@@ -201,12 +201,30 @@ mod request {
         request
     }
 
-    const fn error(errno: Errno, diagnostic: Diagnostic, offset: Option<usize>) -> DecodeError {
-        DecodeError {
-            errno,
-            diagnostic,
-            offset,
-        }
+    type ErrorDetails = (Errno, Option<Diagnostic>, Option<usize>, u32);
+
+    fn details(error: DecodeError) -> ErrorDetails {
+        (
+            error.errno,
+            error.diagnostic,
+            error.offset,
+            error
+                .policy
+                .map_or(0, wireless_cfg80211::nl80211::decoder::PolicyRef::wire),
+        )
+    }
+
+    const fn root_policy(attribute: u16) -> u32 {
+        (21 << 16) | attribute as u32
+    }
+
+    const fn error(
+        errno: Errno,
+        diagnostic: Option<Diagnostic>,
+        offset: Option<usize>,
+        policy: u32,
+    ) -> ErrorDetails {
+        (errno, diagnostic, offset, policy)
     }
 
     #[test]
@@ -214,8 +232,10 @@ mod request {
         let mut index = [0; INDEX_LEN];
         for length in 0..4 {
             assert_eq!(
-                RequestHeader::parse(&[0; 4][..length], 1, Features::default()).err(),
-                Some(error(Errno::Invalid, Diagnostic::ShortHeader, None))
+                RequestHeader::parse(&[0; 4][..length], 1, Features::default())
+                    .err()
+                    .map(details),
+                Some(error(Errno::Invalid, None, None, 0))
             );
         }
         let legacy = [uapi::NL80211_CMD_CONNECT, 99, 5, 6];
@@ -231,19 +251,24 @@ mod request {
                 1,
                 Features::default()
             )
-            .err(),
-            Some(error(Errno::Invalid, Diagnostic::Reserved, None))
+            .err()
+            .map(details),
+            Some(error(Errno::Invalid, Some(Diagnostic::Reserved), None, 0))
         );
         let modern = [uapi::NL80211_CMD_SET_HW_TIMESTAMP, 9, 0, 0];
         for flag in [0x100, 0x200, 0x400, 0x8000, 8] {
             assert_eq!(
-                RequestHeader::parse(&modern, flag | 1, Features::default()).err(),
-                Some(error(Errno::Invalid, Diagnostic::Flags, None))
+                RequestHeader::parse(&modern, flag | 1, Features::default())
+                    .err()
+                    .map(details),
+                Some(error(Errno::Invalid, Some(Diagnostic::Flags), None, 0))
             );
         }
         assert_eq!(
-            RequestHeader::parse(&modern, 0x301, Features::default()).err(),
-            Some(error(Errno::Unsupported, Diagnostic::Command, None))
+            RequestHeader::parse(&modern, 0x301, Features::default())
+                .err()
+                .map(details),
+            Some(error(Errno::Unsupported, None, None, 0))
         );
         assert_eq!(
             RequestHeader::parse(
@@ -251,8 +276,9 @@ mod request {
                 1,
                 Features::default()
             )
-            .err(),
-            Some(error(Errno::Unsupported, Diagnostic::Command, None))
+            .err()
+            .map(details),
+            Some(error(Errno::Unsupported, None, None, 0))
         );
         let wowlan = [uapi::NL80211_CMD_GET_WOWLAN, 1, 0, 0];
         assert!(RequestHeader::parse(&wowlan, 1, Features::default()).is_err());
@@ -313,8 +339,14 @@ mod request {
         assert_eq!(
             RequestHeader::parse(&request, 1, Features::default())
                 .and_then(|h| h.validate(&mut index))
-                .err(),
-            Some(error(Errno::Range, Diagnostic::Policy, Some(20)))
+                .err()
+                .map(details),
+            Some(error(
+                Errno::Range,
+                Some(Diagnostic::Policy),
+                Some(20),
+                root_policy(uapi::NL80211_ATTR_IFINDEX)
+            ))
         );
         Ok(())
     }
@@ -331,8 +363,14 @@ mod request {
             assert_eq!(
                 RequestHeader::parse(&request, 1, Features::default())
                     .and_then(|h| h.validate(&mut index))
-                    .err(),
-                Some(error(Errno::Range, Diagnostic::Range, Some(28)))
+                    .err()
+                    .map(details),
+                Some(error(
+                    Errno::Range,
+                    Some(Diagnostic::IntegerRange),
+                    Some(28),
+                    root_policy(uapi::NL80211_ATTR_MLO_LINK_ID)
+                ))
             );
         }
         let attrs = attr(uapi::NL80211_ATTR_MLO_LINKS, &entry)?;
@@ -340,8 +378,14 @@ mod request {
         assert_eq!(
             RequestHeader::parse(&request, 1, Features::default())
                 .and_then(|h| h.validate(&mut index))
-                .err(),
-            Some(error(Errno::Invalid, Diagnostic::NestedFlag, Some(20)))
+                .err()
+                .map(details),
+            Some(error(
+                Errno::Invalid,
+                Some(Diagnostic::NestedMissing),
+                Some(20),
+                root_policy(uapi::NL80211_ATTR_MLO_LINKS)
+            ))
         );
         let attrs = attr(uapi::NL80211_ATTR_MAC, &[0; 7])?;
         for command in [uapi::NL80211_CMD_CONNECT, uapi::NL80211_CMD_ADD_LINK] {
@@ -352,8 +396,13 @@ mod request {
                 assert!(result.is_ok());
             } else {
                 assert_eq!(
-                    result.err(),
-                    Some(error(Errno::Invalid, Diagnostic::Length, Some(20)))
+                    result.err().map(details),
+                    Some(error(
+                        Errno::Invalid,
+                        Some(Diagnostic::Length),
+                        Some(20),
+                        root_policy(uapi::NL80211_ATTR_MAC)
+                    ))
                 );
             }
         }
@@ -381,8 +430,9 @@ mod request {
         assert_eq!(
             RequestHeader::parse(&request, 1, Features::default())
                 .and_then(|h| h.validate(&mut index))
-                .err(),
-            Some(error(Errno::Invalid, Diagnostic::Trailing, None))
+                .err()
+                .map(details),
+            Some(error(Errno::Invalid, Some(Diagnostic::Trailing), None, 0))
         );
         request[0] = uapi::NL80211_CMD_CONNECT;
         let result = RequestHeader::parse(&request, 1, Features::default())
@@ -416,6 +466,7 @@ fn kernel_policy_callbacks_use_original_native_validators() -> Result<(), String
             .ok_or("invalid callback payload accepted")?;
         assert_eq!(error.errno, Errno::Invalid);
         assert_eq!(error.offset, identifies_attr.then_some(0));
+        assert_eq!(error.policy, None);
     }
     assert!(validate_custom_payload(9, &[]).is_err());
     Ok(())

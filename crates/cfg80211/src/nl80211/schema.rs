@@ -9,6 +9,7 @@ const fn rule(kind: Kind, len: u16, check: Check) -> Rule {
 }
 const UNSPEC: Rule = rule(Kind::Unspecified, 0, Check::None);
 pub(super) static NL80211_FTM_RESPONDER_POLICY: PolicySet = PolicySet {
+    id: 1,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -18,6 +19,7 @@ pub(super) static NL80211_FTM_RESPONDER_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_PMSR_FTM_REQ_ATTR_POLICY: PolicySet = PolicySet {
+    id: 2,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -47,6 +49,7 @@ pub(super) static NL80211_PMSR_FTM_REQ_ATTR_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_PMSR_REQ_DATA_POLICY: PolicySet = PolicySet {
+    id: 3,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -58,6 +61,7 @@ pub(super) static NL80211_PMSR_REQ_DATA_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_PMSR_REQ_ATTR_POLICY: PolicySet = PolicySet {
+    id: 4,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -70,6 +74,7 @@ pub(super) static NL80211_PMSR_REQ_ATTR_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_PMSR_PEER_ATTR_POLICY: PolicySet = PolicySet {
+    id: 5,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -85,6 +90,7 @@ pub(super) static NL80211_PMSR_PEER_ATTR_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_PMSR_ATTR_POLICY: PolicySet = PolicySet {
+    id: 6,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -102,6 +108,7 @@ pub(super) static NL80211_PMSR_ATTR_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static HE_OBSS_PD_POLICY: PolicySet = PolicySet {
+    id: 7,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -114,6 +121,7 @@ pub(super) static HE_OBSS_PD_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static HE_BSS_COLOR_POLICY: PolicySet = PolicySet {
+    id: 8,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -123,6 +131,7 @@ pub(super) static HE_BSS_COLOR_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_TXATTR_POLICY: PolicySet = PolicySet {
+    id: 9,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -139,6 +148,7 @@ pub(super) static NL80211_TXATTR_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_TID_CONFIG_ATTR_POLICY: PolicySet = PolicySet {
+    id: 10,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -158,6 +168,7 @@ pub(super) static NL80211_TID_CONFIG_ATTR_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_FILS_DISCOVERY_POLICY: PolicySet = PolicySet {
+    id: 11,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -167,6 +178,7 @@ pub(super) static NL80211_FILS_DISCOVERY_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_UNSOL_BCAST_PROBE_RESP_POLICY: PolicySet = PolicySet {
+    id: 12,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -175,6 +187,7 @@ pub(super) static NL80211_UNSOL_BCAST_PROBE_RESP_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static SAR_SPECS_POLICY: PolicySet = PolicySet {
+    id: 13,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -185,6 +198,7 @@ pub(super) static SAR_SPECS_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static SAR_POLICY: PolicySet = PolicySet {
+    id: 14,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -193,6 +207,7 @@ pub(super) static SAR_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_MBSSID_CONFIG_POLICY: PolicySet = PolicySet {
+    id: 15,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -205,6 +220,7 @@ pub(super) static NL80211_MBSSID_CONFIG_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_STA_WME_POLICY: PolicySet = PolicySet {
+    id: 16,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -213,6 +229,7 @@ pub(super) static NL80211_STA_WME_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_S1G_SHORT_BEACON: PolicySet = PolicySet {
+    id: 17,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -221,6 +238,7 @@ pub(super) static NL80211_S1G_SHORT_BEACON: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_NAN_BAND_CONF_POLICY: PolicySet = PolicySet {
+    id: 18,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -233,6 +251,7 @@ pub(super) static NL80211_NAN_BAND_CONF_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_NAN_PEER_MAP_POLICY: PolicySet = PolicySet {
+    id: 19,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -241,6 +260,7 @@ pub(super) static NL80211_NAN_PEER_MAP_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_NAN_CONF_POLICY: PolicySet = PolicySet {
+    id: 20,
     strict_start: 0,
     rules: &[
         UNSPEC,
@@ -259,6 +279,7 @@ pub(super) static NL80211_NAN_CONF_POLICY: PolicySet = PolicySet {
     ],
 };
 pub(super) static NL80211_POLICY: PolicySet = PolicySet {
+    id: 21,
     strict_start: 279,
     rules: &[
         UNSPEC,
