@@ -52,6 +52,7 @@ jobs:
         scripts/mlme-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/scan-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/inventory-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
+        scripts/dispatch-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/qmi-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/firmware-files-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/ce-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc

@@ -39,10 +39,10 @@ impl<'a> Beacon<'a> {
     pub fn template(self, previous: Option<BeaconTemplate<'a>>) -> Result<BeaconTemplate<'a>> {
         BeaconTemplate::new(
             self.head
-                .or(previous.map(BeaconTemplate::head))
+                .or_else(|| previous.map(BeaconTemplate::head))
                 .ok_or(Error::INVALID)?,
             self.tail
-                .or(previous.map(BeaconTemplate::tail))
+                .or_else(|| previous.map(BeaconTemplate::tail))
                 .unwrap_or_default(),
         )
         .map_err(|_| Error::INVALID)
@@ -107,7 +107,7 @@ pub struct Switch<'a> {
     pub probe_offsets: &'a [u8],
 }
 
-pub(super) fn check_role(target: Target) -> Result<()> {
+pub(super) const fn check_role(target: Target) -> Result<()> {
     if matches!(target.interface.spec.role, Role::Ap | Role::P2pGo) {
         Ok(())
     } else {
@@ -185,7 +185,7 @@ fn offsets<'a>(attr: Option<Attribute<'a>>, region: Option<&[u8]>, count: u8) ->
     if bytes.len() % 2 != 0 {
         return Err(Error::INVALID);
     }
-    for offset in bytes.chunks_exact(2) {
+    for offset in bytes.as_chunks::<2>().0 {
         let offset = usize::from(u16::from_ne_bytes([offset[0], offset[1]]));
         if region.and_then(|r| r.get(offset)).copied() != Some(count) {
             return Err(Error::INVALID);

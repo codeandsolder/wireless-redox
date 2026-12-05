@@ -51,6 +51,12 @@ pub struct Interface {
 /// Generic netlink multicast group selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Multicast {
+    /// Wiphy and interface configuration changes.
+    Config,
+    /// Scan lifecycle notifications.
+    Scan,
+    /// Regulatory domain changes.
+    Regulatory,
     /// Management-layer notification group.
     Mlme,
 }
@@ -68,42 +74,163 @@ const fn aligned(length: usize) -> usize {
     (length + 3) & !3
 }
 
-/// Write native-endian netlink attributes into a caller-owned buffer.
-/// The entire attribute, including padding, is checked before mutation.
+/// Write native-endian netlink attributes into caller-owned storage.
+/// Failed operations do not advance the committed cursor.
 #[derive(Debug)]
 pub struct Attributes<'a> {
-    remaining: &'a mut [u8],
+    output: &'a mut [u8],
+    position: usize,
+    base: usize,
 }
 
 impl<'a> Attributes<'a> {
     /// Create a cursor over caller-provided output storage.
     #[must_use = "retain the attribute cursor"]
     pub const fn new(output: &'a mut [u8]) -> Self {
-        Self { remaining: output }
+        Self::at(output, 20)
     }
 
-    /// # Errors
-    /// Invalid wire length or insufficient remaining storage.
-    pub fn push(&mut self, kind: u16, bytes: &[u8]) -> Result<(), Error> {
-        let length = bytes
-            .len()
+    /// Create a cursor at the given outer-netlink-relative byte offset.
+    #[must_use = "retain the attribute cursor and its alignment"]
+    pub const fn at(output: &'a mut [u8], base: usize) -> Self {
+        Self {
+            output,
+            position: 0,
+            base,
+        }
+    }
+
+    /// Number of successfully committed bytes.
+    #[must_use = "publish only committed message bytes"]
+    pub const fn len(&self) -> usize {
+        self.position
+    }
+
+    /// Whether no attributes are committed.
+    #[must_use = "check the committed attribute extent"]
+    pub const fn is_empty(&self) -> bool {
+        self.position == 0
+    }
+
+    fn reserve(&mut self, kind: u16, payload: usize) -> Result<&mut [u8], Error> {
+        let length = payload
             .checked_add(4)
             .and_then(|n| u16::try_from(n).ok())
             .ok_or(Error::AttributeLength)?;
         let size = aligned(usize::from(length));
-        if self.remaining.len() < size {
-            return Err(Error::ShortOutput);
-        }
-        let (attr, remaining) = core::mem::take(&mut self.remaining).split_at_mut(size);
+        let end = self.position.checked_add(size).ok_or(Error::ShortOutput)?;
+        let attr = self
+            .output
+            .get_mut(self.position..end)
+            .ok_or(Error::ShortOutput)?;
         attr[..2].copy_from_slice(&length.to_ne_bytes());
         attr[2..4].copy_from_slice(&kind.to_ne_bytes());
-        attr[4..usize::from(length)].copy_from_slice(bytes);
         attr[usize::from(length)..].fill(0);
-        self.remaining = remaining;
+        self.position = end;
+        Ok(&mut attr[4..usize::from(length)])
+    }
+
+    /// Append an attribute.
+    /// # Errors
+    /// Invalid wire length or insufficient remaining storage.
+    pub fn push(&mut self, kind: u16, bytes: &[u8]) -> Result<(), Error> {
+        self.reserve(kind, bytes.len())?.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Append a presence flag.
+    /// # Errors
+    /// Insufficient output.
+    pub fn flag(&mut self, kind: u16) -> Result<(), Error> {
+        self.push(kind, &[])
+    }
+
+    /// Append a native-endian byte.
+    /// # Errors
+    /// Insufficient output.
+    pub fn u8(&mut self, kind: u16, value: u8) -> Result<(), Error> {
+        self.push(kind, &[value])
+    }
+
+    /// Append a native-endian u16.
+    /// # Errors
+    /// Insufficient output.
+    pub fn u16(&mut self, kind: u16, value: u16) -> Result<(), Error> {
+        self.push(kind, &value.to_ne_bytes())
+    }
+
+    /// Append a native-endian u32.
+    /// # Errors
+    /// Insufficient output.
+    pub fn u32(&mut self, kind: u16, value: u32) -> Result<(), Error> {
+        self.push(kind, &value.to_ne_bytes())
+    }
+
+    /// Append a u64, including a Linux padding attribute when the target
+    /// requires 64-bit alignment. Roll back both on failure.
+    /// # Errors
+    /// Insufficient output.
+    pub fn u64(&mut self, kind: u16, value: u64, pad: u16, align64: bool) -> Result<(), Error> {
+        let original = self.position;
+        if align64 && (self.base.wrapping_add(original).wrapping_add(4)) % 8 != 0 {
+            self.flag(pad)?;
+        }
+        let result = self.push(kind, &value.to_ne_bytes());
+        if result.is_err() {
+            self.position = original;
+        }
+        result
+    }
+
+    /// Append a NUL-terminated string, without allocating a temporary copy.
+    /// # Errors
+    /// Invalid wire length or insufficient output.
+    pub fn string(&mut self, kind: u16, value: &[u8]) -> Result<(), Error> {
+        let length = value.len().checked_add(1).ok_or(Error::AttributeLength)?;
+        let target = self.reserve(kind, length)?;
+        target[..value.len()].copy_from_slice(value);
+        target[value.len()] = 0;
+        Ok(())
+    }
+
+    /// Append a native-endian u32 array as one attribute.
+    /// # Errors
+    /// Invalid wire length or insufficient output.
+    pub fn words(&mut self, kind: u16, values: &[u32]) -> Result<(), Error> {
+        let length = values.len().checked_mul(4).ok_or(Error::AttributeLength)?;
+        let target = self.reserve(kind, length)?;
+        for (out, value) in target.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+            out.copy_from_slice(&value.to_ne_bytes());
+        }
+        Ok(())
+    }
+
+    /// Append a nested attribute. Pass the original raw attribute ID,
+    /// including `NLA_F_NESTED` only where the Linux ABI sets it.
+    /// Child failure leaves the parent cursor unchanged.
+    /// # Errors
+    /// Child encoding failure or length overflow.
+    pub fn nest(
+        &mut self,
+        kind: u16,
+        fill: impl FnOnce(&mut Attributes<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let start = self.position;
+        let child_start = start.checked_add(4).ok_or(Error::ShortOutput)?;
+        let payload = self
+            .output
+            .get_mut(child_start..)
+            .ok_or(Error::ShortOutput)?;
+        let mut child = Attributes::at(payload, self.base.wrapping_add(child_start));
+        fill(&mut child)?;
+        let length = u16::try_from(child.len() + 4).map_err(|_| Error::AttributeLength)?;
+        let end = start + usize::from(length);
+        self.output[start..start + 2].copy_from_slice(&length.to_ne_bytes());
+        self.output[start + 2..child_start].copy_from_slice(&kind.to_ne_bytes());
+        self.position = end;
         Ok(())
     }
 }
-
 const MLME_HEADER_BYTES: usize = 20;
 const BEACON_REPORT_INTERVAL_MS: u64 = 10_000;
 

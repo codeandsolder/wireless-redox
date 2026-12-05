@@ -20,8 +20,11 @@ impl<'a> Suites<'a> {
     /// Iterate negotiated selector values without allocation.
     pub fn iter(self) -> impl Iterator<Item = u32> + 'a {
         self.0
-            .chunks_exact(4)
-            .filter_map(|s| s.try_into().ok().map(u32::from_ne_bytes))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_ne_bytes)
     }
 }
 
@@ -40,16 +43,8 @@ pub struct Crypto<'a> {
     pub akms: Suites<'a>,
     /// Management protection policy: no, required, optional.
     pub mfp: u32,
-    /// Controlled port is initially closed.
-    pub controlled_port: bool,
-    /// Control-port EtherType.
-    pub ethertype: u16,
-    /// Bypass encryption on control-port traffic.
-    pub no_encrypt: bool,
-    /// Use netlink control-port transport.
-    pub over_nl80211: bool,
-    /// Suppress pre-authentication control-port frames.
-    pub no_preauth: bool,
+    /// Negotiated control-port transport and admission policy.
+    pub port: ControlPort,
     /// Optional PMK for qualified offload.
     pub pmk: Option<Secret<'a>>,
 }
@@ -72,14 +67,16 @@ pub(super) fn crypto<'a>(attrs: &Request<'a, '_>, limits: Limits<'_>) -> Result<
         return Err(Error::INVALID);
     }
     let mfp = attrs.u32(u::NL80211_ATTR_USE_MFP)?.unwrap_or(0);
-    if mfp > 2 || (mfp == 2 && !limits.optional_mfp) {
+    if mfp > 2 || (mfp == 2 && !limits.features.contains(super::Qualified::OPTIONAL_MFP)) {
         return Err(Error::INVALID);
     }
     let over_nl80211 = attrs.flag(u::NL80211_ATTR_CONTROL_PORT_OVER_NL80211);
-    if over_nl80211 && !limits.control_port_nl {
+    if over_nl80211 && !limits.features.contains(super::Qualified::CONTROL_PORT_NL) {
         return Err(Error::UNSUPPORTED);
     }
-    if attrs.flag(u::NL80211_ATTR_WANT_1X_4WAY_HS) && !limits.handshake_1x {
+    if attrs.flag(u::NL80211_ATTR_WANT_1X_4WAY_HS)
+        && !limits.features.contains(super::Qualified::HANDSHAKE_1X)
+    {
         return Err(Error::INVALID);
     }
     let wpa_versions = attrs.u32(u::NL80211_ATTR_WPA_VERSIONS)?.unwrap_or(0);
@@ -97,13 +94,20 @@ pub(super) fn crypto<'a>(attrs: &Request<'a, '_>, limits: Limits<'_>) -> Result<
         group,
         akms: suites(attrs, u::NL80211_ATTR_AKM_SUITES, limits.akms)?,
         mfp,
-        controlled_port: attrs.flag(u::NL80211_ATTR_CONTROL_PORT),
-        ethertype: attrs
-            .u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE)?
-            .unwrap_or(0x888e),
-        no_encrypt: attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT),
-        over_nl80211,
-        no_preauth: attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_PREAUTH),
+        port: ControlPort {
+            controlled: attrs.flag(u::NL80211_ATTR_CONTROL_PORT),
+            ethertype: attrs
+                .u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE)?
+                .unwrap_or(0x888e),
+            transport: if over_nl80211 {
+                PortTransport::Netlink {
+                    no_preauth: attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_PREAUTH),
+                }
+            } else {
+                PortTransport::Ethernet
+            },
+            no_encrypt: attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT),
+        },
         pmk: attrs.secret(u::NL80211_ATTR_PMK),
     })
 }
@@ -242,18 +246,8 @@ fn check_links(list: Attribute<'_>, primary: Option<u8>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn connect<'a>(
-    attrs: &Request<'a, '_>,
-    target: Target,
-    limits: Limits<'_>,
-    mlo: bool,
-) -> Result<Connect<'a>> {
-    if !matches!(target.interface.spec.role, Role::Station | Role::P2pClient) {
-        return Err(Error::UNSUPPORTED);
-    }
+fn selection<'a>(attrs: &Request<'a, '_>, mlo: bool) -> Result<BssSelection<'a>> {
     let command = attrs.header().command();
-    let auth = attrs.u32(u::NL80211_ATTR_AUTH_TYPE)?;
-    let auth_data = attrs.secret(u::NL80211_ATTR_AUTH_DATA);
     let bssid = attrs.mac(u::NL80211_ATTR_MAC)?;
     let frequency_khz = frequency(
         attrs,
@@ -262,21 +256,6 @@ pub(super) fn connect<'a>(
     )?;
     let ssid = required(attrs.bytes(u::NL80211_ATTR_SSID))?;
     if ssid.len() > 32 || (command == u::NL80211_CMD_CONNECT && ssid.is_empty()) {
-        return Err(Error::INVALID);
-    }
-    if command == u::NL80211_CMD_AUTHENTICATE {
-        let auth = required(auth)?;
-        if bssid.is_none()
-            || frequency_khz.is_none()
-            || auth >= 10
-            || limits.auth_mask & (1 << auth) == 0
-            || matches!(auth, 4..=9) != auth_data.is_some()
-        {
-            return Err(Error::INVALID);
-        }
-    } else if command == u::NL80211_CMD_CONNECT
-        && auth.is_some_and(|a| a >= 10 || limits.connect_auth_mask & (1 << a) == 0)
-    {
         return Err(Error::INVALID);
     }
     let mld = attrs.mac(u::NL80211_ATTR_MLD_ADDR)?;
@@ -292,6 +271,49 @@ pub(super) fn connect<'a>(
     }
     if let Some(list) = links {
         check_links(list, link)?;
+    }
+    Ok(BssSelection {
+        ssid,
+        bssid,
+        frequency_khz,
+        mld,
+        link,
+        links,
+        bssid_hint: attrs.mac(u::NL80211_ATTR_MAC_HINT)?,
+        frequency_hint_khz: attrs
+            .u32(u::NL80211_ATTR_WIPHY_FREQ_HINT)?
+            .map(mhz)
+            .transpose()?,
+    })
+}
+
+pub(super) fn connect<'a>(
+    attrs: &Request<'a, '_>,
+    target: Target,
+    limits: Limits<'_>,
+    mlo: bool,
+) -> Result<Connect<'a>> {
+    if !matches!(target.interface.spec.role, Role::Station | Role::P2pClient) {
+        return Err(Error::UNSUPPORTED);
+    }
+    let command = attrs.header().command();
+    let auth = attrs.u32(u::NL80211_ATTR_AUTH_TYPE)?;
+    let auth_data = attrs.secret(u::NL80211_ATTR_AUTH_DATA);
+    let bss = selection(attrs, mlo)?;
+    if command == u::NL80211_CMD_AUTHENTICATE {
+        let auth = required(auth)?;
+        if bss.bssid.is_none()
+            || bss.frequency_khz.is_none()
+            || auth >= 10
+            || limits.auth_mask & (1 << auth) == 0
+            || matches!(auth, 4..=9) != auth_data.is_some()
+        {
+            return Err(Error::INVALID);
+        }
+    } else if command == u::NL80211_CMD_CONNECT
+        && auth.is_some_and(|a| a >= 10 || limits.connect_auth_mask & (1 << a) == 0)
+    {
+        return Err(Error::INVALID);
     }
     let socket_owner = attrs.flag(u::NL80211_ATTR_SOCKET_OWNER);
     let external_auth = attrs.flag(u::NL80211_ATTR_EXTERNAL_AUTH_SUPPORT);
@@ -310,25 +332,13 @@ pub(super) fn connect<'a>(
                 return Err(Error::INVALID);
             }
         }
-        if links.is_none() && (bssid.is_none() || frequency_khz.is_none()) {
+        if bss.links.is_none() && (bss.bssid.is_none() || bss.frequency_khz.is_none()) {
             return Err(Error::INVALID);
         }
     }
     Ok(Connect {
         target,
-        bss: BssSelection {
-            ssid,
-            bssid,
-            frequency_khz,
-            mld,
-            link,
-            links,
-            bssid_hint: attrs.mac(u::NL80211_ATTR_MAC_HINT)?,
-            frequency_hint_khz: attrs
-                .u32(u::NL80211_ATTR_WIPHY_FREQ_HINT)?
-                .map(mhz)
-                .transpose()?,
-        },
+        bss,
         auth,
         auth_data,
         ies,
@@ -400,4 +410,29 @@ pub(super) fn external_auth<'a>(
         status: required(attrs.u16(u::NL80211_ATTR_STATUS_CODE)?)?,
         pmkid: attrs.bytes(u::NL80211_ATTR_PMKID),
     })
+}
+
+/// Control-port transport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortTransport {
+    /// Original Ethernet netdev.
+    Ethernet,
+    /// Original socket-owned netlink transport.
+    Netlink {
+        /// Suppress pre-authentication traffic.
+        no_preauth: bool,
+    },
+}
+
+/// Negotiated controlled-port behavior.
+#[derive(Clone, Copy, Debug)]
+pub struct ControlPort {
+    /// Initially closed data port.
+    pub controlled: bool,
+    /// Negotiated control-port `EtherType`.
+    pub ethertype: u16,
+    /// Selected delivery path.
+    pub transport: PortTransport,
+    /// Do not encrypt control-port frames.
+    pub no_encrypt: bool,
 }

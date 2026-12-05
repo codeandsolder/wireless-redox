@@ -499,6 +499,12 @@ impl Station {
         }
     }
 
+    /// Original interface lifetime owning this state machine.
+    #[must_use = "match the exact interface before reservation"]
+    pub const fn interface(&self) -> NonZeroU64 {
+        self.interface
+    }
+
     /// Current exact connection ID, including an owner being retired.
     #[must_use = "route operations to the current connection"]
     pub fn current(&self) -> Option<ConnectionId> {

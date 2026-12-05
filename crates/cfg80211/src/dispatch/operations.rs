@@ -77,8 +77,12 @@ fn interface<'a>(
     let four_addr = attrs.u8(u::NL80211_ATTR_4ADDR)?.map(|v| v != 0);
     if four_addr == Some(true)
         && !match role {
-            Role::Station | Role::P2pClient => limits.station_4addr,
-            Role::Ap | Role::ApVlan | Role::P2pGo => limits.ap_4addr,
+            Role::Station | Role::P2pClient => {
+                limits.features.contains(super::Qualified::STATION_4ADDR)
+            }
+            Role::Ap | Role::ApVlan | Role::P2pGo => {
+                limits.features.contains(super::Qualified::AP_4ADDR)
+            }
             _ => false,
         }
     {
@@ -289,18 +293,18 @@ pub struct FrameTx<'a> {
 /// Typed request operations, resolved against the namespace-visible inventory.
 #[derive(Debug)]
 pub enum Operation<'a> {
-    /// GET_WIPHY single reply.
+    /// `GET_WIPHY` single reply.
     GetWiphy(WiphyId),
-    /// GET_WIPHY multipart dump, optionally restricted to one wiphy.
+    /// `GET_WIPHY` multipart dump, optionally restricted to one wiphy.
     DumpWiphy {
         /// Optional filter.
         filter: Option<WiphyId>,
         /// Userspace supports split wiphy records.
         split: bool,
     },
-    /// GET_INTERFACE.
+    /// `GET_INTERFACE`.
     GetInterface(Target),
-    /// GET_INTERFACE multipart dump.
+    /// `GET_INTERFACE` multipart dump.
     DumpInterfaces(Option<WiphyId>),
     /// Create an interface under this wiphy.
     NewInterface(WiphyId, InterfaceConfig<'a>),
@@ -473,7 +477,23 @@ pub(super) fn prepare<'a, P: ProfileSource>(
         return Ok(operation);
     }
     let cmd = attrs.header().command();
-    let (netdev, up) = match cmd {
+    let (netdev, up) = target_requirements(cmd)?;
+    let t = target(registry, context, attrs, netdev, up)?;
+    let id = t.id().wiphy();
+    support(policy, Some(id), cmd)?;
+    let limits = policy.limits(id);
+    let state = policy.interface_state(t.id());
+    if let Some(operation) = mlme_operation(context, registry, attrs, t, limits, state)? {
+        return Ok(operation);
+    }
+    if let Some(operation) = ap_operation(registry, policy, attrs, t, limits)? {
+        return Ok(operation);
+    }
+    interface_operation(context, registry, policy, attrs, t, limits)
+}
+
+const fn target_requirements(cmd: u8) -> Result<(bool, bool)> {
+    Ok(match cmd {
         u::NL80211_CMD_GET_INTERFACE
         | u::NL80211_CMD_DEL_INTERFACE
         | u::NL80211_CMD_GET_STATION
@@ -507,12 +527,19 @@ pub(super) fn prepare<'a, P: ProfileSource>(
         | u::NL80211_CMD_CHANNEL_SWITCH
         | u::NL80211_CMD_CONTROL_PORT_FRAME => (true, true),
         _ => return Err(Error::UNSUPPORTED),
-    };
-    let t = target(registry, context, attrs, netdev, up)?;
+    })
+}
+
+fn interface_operation<'a, P: ProfileSource>(
+    context: Context,
+    registry: &Registry<'_, P>,
+    policy: &impl Policy,
+    attrs: &Request<'a, '_>,
+    t: Target,
+    limits: Limits<'_>,
+) -> Result<Operation<'a>> {
+    let cmd = attrs.header().command();
     let id = t.id().wiphy();
-    support(policy, Some(id), cmd)?;
-    let limits = policy.limits(id);
-    let state = policy.interface_state(t.id());
     let operation = match cmd {
         u::NL80211_CMD_GET_INTERFACE => Operation::GetInterface(t),
         u::NL80211_CMD_DEL_INTERFACE => Operation::DeleteInterface(t),
@@ -530,61 +557,6 @@ pub(super) fn prepare<'a, P: ProfileSource>(
         }
         u::NL80211_CMD_ABORT_SCAN => Operation::AbortScan(t),
         u::NL80211_CMD_GET_SCAN => Operation::GetScan(t),
-        u::NL80211_CMD_AUTHENTICATE | u::NL80211_CMD_ASSOCIATE | u::NL80211_CMD_CONNECT => {
-            station::owner(context, state)?;
-            let mlo = common(registry, context, id)?.mlo_roles & t.interface.spec.role.bit() != 0;
-            let p = station::connect(attrs, t, limits, mlo)?;
-            match cmd {
-                u::NL80211_CMD_AUTHENTICATE => Operation::Authenticate(p),
-                u::NL80211_CMD_ASSOCIATE => Operation::Associate(p),
-                _ => Operation::Connect(p),
-            }
-        }
-        u::NL80211_CMD_DISCONNECT | u::NL80211_CMD_DEAUTHENTICATE | u::NL80211_CMD_DISASSOCIATE => {
-            station::owner(context, state)?;
-            let p = station::disconnect(attrs, t)?;
-            match cmd {
-                u::NL80211_CMD_DISCONNECT => Operation::Disconnect(p),
-                u::NL80211_CMD_DEAUTHENTICATE => Operation::Deauthenticate(p),
-                _ => Operation::Disassociate(p),
-            }
-        }
-        u::NL80211_CMD_EXTERNAL_AUTH => {
-            station::owner(context, state)?;
-            Operation::ExternalAuth(station::external_auth(attrs, t)?)
-        }
-        u::NL80211_CMD_GET_KEY
-        | u::NL80211_CMD_NEW_KEY
-        | u::NL80211_CMD_DEL_KEY
-        | u::NL80211_CMD_SET_KEY => Operation::Key(keys::parse(registry, attrs, t, limits, state)?),
-        u::NL80211_CMD_START_AP => Operation::StartAp(ap::start(
-            attrs,
-            t,
-            existing_link(registry, t, attrs)?,
-            limits,
-            policy,
-        )?),
-        u::NL80211_CMD_SET_BEACON => {
-            let l = existing_link(registry, t, attrs)?;
-            Operation::SetBeacon(t, l, ap::update(attrs, t, l, policy)?)
-        }
-        u::NL80211_CMD_STOP_AP => {
-            ap::check_role(t)?;
-            let l = existing_link(registry, t, attrs)?;
-            if policy.ap_state(t, l) != super::ApState::Running {
-                return Err(Error::NO_ENTRY);
-            }
-            Operation::StopAp(t, l)
-        }
-        u::NL80211_CMD_CHANNEL_SWITCH => Operation::ChannelSwitch(ap::switch(
-            attrs,
-            t,
-            existing_link(registry, t, attrs)?,
-            policy,
-        )?),
-        u::NL80211_CMD_SET_CHANNEL => {
-            Operation::SetChannel(t, existing_link(registry, t, attrs)?, chandef(attrs)?)
-        }
         u::NL80211_CMD_GET_STATION => {
             let mac = attrs.mac(u::NL80211_ATTR_MAC)?;
             if !attrs.header().is_dump() && mac.is_none() {
@@ -619,7 +591,7 @@ pub(super) fn prepare<'a, P: ProfileSource>(
             Operation::CancelFrame(t, required(attrs.u64(u::NL80211_ATTR_COOKIE)?)?)
         }
         u::NL80211_CMD_CONTROL_PORT_FRAME => {
-            if !limits.control_port_nl {
+            if !limits.features.contains(super::Qualified::CONTROL_PORT_NL) {
                 return Err(Error::UNSUPPORTED);
             }
             Operation::ControlPort(
@@ -642,4 +614,104 @@ pub(super) fn prepare<'a, P: ProfileSource>(
         _ => return Err(Error::UNSUPPORTED),
     };
     Ok(operation)
+}
+
+fn mlme_operation<'a, P: ProfileSource>(
+    context: Context,
+    registry: &Registry<'_, P>,
+    attrs: &Request<'a, '_>,
+    t: Target,
+    limits: Limits<'_>,
+    state: super::InterfaceState,
+) -> Result<Option<Operation<'a>>> {
+    let id = t.id().wiphy();
+    let cmd = attrs.header().command();
+    Ok(Some(match cmd {
+        u::NL80211_CMD_AUTHENTICATE | u::NL80211_CMD_ASSOCIATE | u::NL80211_CMD_CONNECT => {
+            station::owner(context, state)?;
+            let mlo = common(registry, context, id)?.mlo_roles & t.interface.spec.role.bit() != 0;
+            let p = station::connect(attrs, t, limits, mlo)?;
+            match cmd {
+                u::NL80211_CMD_AUTHENTICATE => Operation::Authenticate(p),
+                u::NL80211_CMD_ASSOCIATE => Operation::Associate(p),
+                _ => Operation::Connect(p),
+            }
+        }
+        u::NL80211_CMD_DISCONNECT | u::NL80211_CMD_DEAUTHENTICATE | u::NL80211_CMD_DISASSOCIATE => {
+            station::owner(context, state)?;
+            let p = station::disconnect(attrs, t)?;
+            match cmd {
+                u::NL80211_CMD_DISCONNECT => Operation::Disconnect(p),
+                u::NL80211_CMD_DEAUTHENTICATE => Operation::Deauthenticate(p),
+                _ => Operation::Disassociate(p),
+            }
+        }
+        u::NL80211_CMD_EXTERNAL_AUTH => {
+            station::owner(context, state)?;
+            Operation::ExternalAuth(station::external_auth(attrs, t)?)
+        }
+        u::NL80211_CMD_GET_KEY
+        | u::NL80211_CMD_NEW_KEY
+        | u::NL80211_CMD_DEL_KEY
+        | u::NL80211_CMD_SET_KEY => Operation::Key(keys::parse(registry, attrs, t, limits, state)?),
+        _ => return Ok(None),
+    }))
+}
+
+fn ap_operation<'a, P: ProfileSource>(
+    registry: &Registry<'_, P>,
+    policy: &impl Policy,
+    attrs: &Request<'a, '_>,
+    t: Target,
+    limits: Limits<'_>,
+) -> Result<Option<Operation<'a>>> {
+    Ok(Some(match attrs.header().command() {
+        u::NL80211_CMD_START_AP => Operation::StartAp(ap::start(
+            attrs,
+            t,
+            existing_link(registry, t, attrs)?,
+            limits,
+            policy,
+        )?),
+        u::NL80211_CMD_SET_BEACON => {
+            let l = existing_link(registry, t, attrs)?;
+            Operation::SetBeacon(t, l, ap::update(attrs, t, l, policy)?)
+        }
+        u::NL80211_CMD_STOP_AP => {
+            ap::check_role(t)?;
+            let l = existing_link(registry, t, attrs)?;
+            if policy.ap_state(t, l) != super::ApState::Running {
+                return Err(Error::NO_ENTRY);
+            }
+            Operation::StopAp(t, l)
+        }
+        u::NL80211_CMD_CHANNEL_SWITCH => Operation::ChannelSwitch(ap::switch(
+            attrs,
+            t,
+            existing_link(registry, t, attrs)?,
+            policy,
+        )?),
+        u::NL80211_CMD_SET_CHANNEL => {
+            Operation::SetChannel(t, existing_link(registry, t, attrs)?, chandef(attrs)?)
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// Whether the native typed command boundary recognizes this command.
+/// A driver must additionally qualify its own implementation.
+#[must_use = "advertise only operations with an implemented native handler"]
+pub const fn implemented(cmd: u8) -> bool {
+    target_requirements(cmd).is_ok()
+        || matches!(
+            cmd,
+            u::NL80211_CMD_GET_WIPHY
+                | u::NL80211_CMD_NEW_INTERFACE
+                | u::NL80211_CMD_SET_WIPHY
+                | u::NL80211_CMD_SET_WIPHY_NETNS
+                | u::NL80211_CMD_GET_REG
+                | u::NL80211_CMD_REQ_SET_REG
+                | u::NL80211_CMD_SET_REG
+                | u::NL80211_CMD_GET_PROTOCOL_FEATURES
+        )
 }

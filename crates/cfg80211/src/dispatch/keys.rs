@@ -17,7 +17,12 @@ pub enum Scope {
     /// Per-peer key; MLD keys do not select an individual link.
     Pairwise([u8; 6]),
     /// Group key, scoped to the selected link.
-    Group(LinkTarget),
+    Group {
+        /// Selected link.
+        link: LinkTarget,
+        /// Optional IBSS peer.
+        peer: Option<[u8; 6]>,
+    },
 }
 
 /// Default key use.
@@ -47,6 +52,8 @@ pub struct Install<'a> {
     pub sequence: Option<&'a [u8]>,
     /// Install receive-only extended key.
     pub receive_only: bool,
+    /// Optional group VLAN ID.
+    pub vlan: Option<u16>,
 }
 
 /// Key operation.
@@ -144,7 +151,7 @@ fn fields<'a>(attrs: &impl Get<'a>, f: Fields, mac: Option<[u8; 6]>) -> Result<P
                 )
             });
     let default = if data_default {
-        if index > 3 || (!uni && !multi) {
+        if index > 3 {
             return Err(Error::INVALID);
         }
         Some(DefaultKey::Data {
@@ -190,10 +197,15 @@ fn fields<'a>(attrs: &impl Get<'a>, f: Fields, mac: Option<[u8; 6]>) -> Result<P
     })
 }
 
-fn key_allowed(role: Role, state: InterfaceState, limits: Limits<'_>) -> Result<()> {
+const fn key_allowed(role: Role, state: InterfaceState, limits: Limits<'_>) -> Result<()> {
     match role {
         Role::Ap | Role::ApVlan | Role::P2pGo | Role::Mesh => Ok(()),
-        Role::Station | Role::P2pClient if state.connected || limits.assoc_frame_encryption => {
+        Role::Station | Role::P2pClient
+            if state.connected
+                || limits
+                    .features
+                    .contains(super::Qualified::ASSOC_FRAME_ENCRYPTION) =>
+        {
             Ok(())
         }
         Role::Adhoc if state.ibss_joined => Ok(()),
@@ -207,12 +219,149 @@ const fn cipher_length(cipher: u32) -> Option<(usize, usize, bool)> {
     match cipher {
         0x000f_ac01 => Some((5, 0, false)),
         0x000f_ac05 => Some((13, 0, false)),
-        0x000f_ac02 => Some((32, 6, false)),
+        0x000f_ac02 | 0x000f_ac09 | 0x000f_ac0a => Some((32, 6, false)),
         0x000f_ac04 | 0x000f_ac08 => Some((16, 6, false)),
-        0x000f_ac09 | 0x000f_ac0a => Some((32, 6, false)),
         0x000f_ac06 | 0x000f_ac0b => Some((16, 6, true)),
         0x000f_ac0c | 0x000f_ac0d => Some((32, 6, true)),
         _ => None,
+    }
+}
+
+fn valid_index(index: u8, pairwise: bool, limits: Limits<'_>) -> Result<()> {
+    let max = if pairwise {
+        3
+    } else if limits
+        .features
+        .contains(super::Qualified::BEACON_PROTECTION)
+    {
+        7
+    } else if limits
+        .ciphers
+        .iter()
+        .any(|c| cipher_length(*c).is_some_and(|(_, _, management)| management))
+    {
+        5
+    } else {
+        3
+    };
+    if index > max {
+        return Err(Error::INVALID);
+    }
+    Ok(())
+}
+
+fn pairwise_type<'a>(attrs: &impl Get<'a>, mac: Option<[u8; 6]>) -> Result<bool> {
+    match attrs.u32(u::NL80211_ATTR_KEY_TYPE)? {
+        None => Ok(mac.is_some()),
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(Error::INVALID),
+    }
+}
+
+/// Validate the cipher-dependent key geometry before reserving a key owner.
+///
+/// # Errors
+/// Invalid index, material length, sequence length, unsupported cipher or
+/// incompatible installation mode.
+pub fn validate_install(
+    cipher: u32,
+    index: u8,
+    pairwise: bool,
+    mode: u8,
+    material_len: usize,
+    sequence_len: Option<usize>,
+    limits: Limits<'_>,
+) -> Result<()> {
+    valid_index(index, pairwise, limits)?;
+    let (len, seq_len, management) = cipher_length(cipher).ok_or(Error::INVALID)?;
+    if !limits.ciphers.contains(&cipher)
+        || material_len != len
+        || sequence_len.is_some_and(|s| seq_len == 0 || s != seq_len)
+        || (management && (pairwise || index < 4))
+        || (seq_len == 0 && index > 3)
+        || (cipher == 0x000f_ac02 && ((pairwise && index != 0) || mode != 0))
+        || (matches!(
+            cipher,
+            0x000f_ac04 | 0x000f_ac08 | 0x000f_ac09 | 0x000f_ac0a
+        ) && ((mode == 1 && !pairwise)
+            || mode == 2
+            || (pairwise
+                && index > u8::from(limits.features.contains(super::Qualified::EXTENDED_KEY_ID)))))
+    {
+        return Err(Error::INVALID);
+    }
+    Ok(())
+}
+
+fn action<'a>(
+    attrs: &Request<'a, '_>,
+    parsed: &Parsed<'a>,
+    target: Target,
+    limits: Limits<'_>,
+    state: InterfaceState,
+    mac: Option<[u8; 6]>,
+) -> Result<Action<'a>> {
+    match attrs.header().command() {
+        u::NL80211_CMD_DEL_KEY => {
+            valid_index(parsed.index, parsed.pairwise, limits)?;
+            key_allowed(target.interface.spec.role, state, limits)?;
+            Ok(Action::Delete)
+        }
+        u::NL80211_CMD_SET_KEY => {
+            if let Some(default) = parsed.default {
+                if matches!(default, DefaultKey::Data { .. })
+                    && target.interface.spec.ifindex.is_none()
+                {
+                    return Err(Error::INVALID);
+                }
+                key_allowed(target.interface.spec.role, state, limits)?;
+                Ok(Action::Default(default))
+            } else if parsed.mode == 2
+                && mac.is_some()
+                && parsed.index <= 1
+                && limits.features.contains(super::Qualified::EXTENDED_KEY_ID)
+            {
+                Ok(Action::EnableTx)
+            } else {
+                Err(Error::INVALID)
+            }
+        }
+        u::NL80211_CMD_NEW_KEY => {
+            let cipher = required(parsed.cipher)?;
+            let material = required(parsed.material)?;
+            if parsed.pairwise && mac.is_none() {
+                return Err(Error::INVALID);
+            }
+            if !parsed.pairwise
+                && mac.is_some()
+                && !limits.features.contains(super::Qualified::IBSS_RSN)
+            {
+                return Err(Error::INVALID);
+            }
+            validate_install(
+                cipher,
+                parsed.index,
+                parsed.pairwise,
+                parsed.mode,
+                material.bytes().len(),
+                parsed.seq.map(<[u8]>::len),
+                limits,
+            )?;
+            key_allowed(target.interface.spec.role, state, limits)?;
+            Ok(Action::Install(Install {
+                cipher,
+                material,
+                sequence: parsed.seq,
+                receive_only: parsed.mode == 1,
+                vlan: if parsed.pairwise {
+                    None
+                } else {
+                    attrs.u16(u::NL80211_ATTR_VLAN_ID)?
+                },
+            }))
+        }
+        _ => Err(Error::UNSUPPORTED),
     }
 }
 
@@ -225,68 +374,55 @@ pub(super) fn parse<'a, P: ProfileSource>(
 ) -> Result<Key<'a>> {
     let command = attrs.header().command();
     let mac = attrs.mac(u::NL80211_ATTR_MAC)?;
-    let parsed = if command == u::NL80211_CMD_GET_KEY {
-        fields(attrs, LEGACY, mac)?
-    } else if let Some(key) = attrs.attr(u::NL80211_ATTR_KEY) {
-        fields(&Nested(key), NESTED, mac)?
+    let (index, pairwise, action) = if command == u::NL80211_CMD_GET_KEY {
+        let index = attrs.u8(u::NL80211_ATTR_KEY_IDX)?.unwrap_or(0);
+        if (6..=7).contains(&index)
+            && !limits
+                .features
+                .contains(super::Qualified::BEACON_PROTECTION)
+        {
+            return Err(Error::INVALID);
+        }
+        (index, pairwise_type(attrs, mac)?, Action::Get)
     } else {
-        fields(attrs, LEGACY, mac)?
+        let parsed = if let Some(key) = attrs.attr(u::NL80211_ATTR_KEY) {
+            let nested = Nested(key);
+            if nested.flag(u::NL80211_KEY_LTF_SEED) {
+                return Err(Error::UNSUPPORTED);
+            }
+            fields(&nested, NESTED, mac)?
+        } else {
+            fields(attrs, LEGACY, mac)?
+        };
+        if parsed.index > 7 {
+            return Err(Error::INVALID);
+        }
+        let action = action(attrs, &parsed, target, limits, state, mac)?;
+        let pairwise = match action {
+            Action::Default(_) => false,
+            Action::EnableTx => true,
+            _ => parsed.pairwise,
+        };
+        (parsed.index, pairwise, action)
     };
-    let is_default = command == u::NL80211_CMD_SET_KEY && parsed.default.is_some();
-    let pairwise = !is_default && parsed.pairwise;
     let scope = if pairwise {
         if attrs.flag(u::NL80211_ATTR_MLO_LINK_ID) {
             return Err(Error::INVALID);
         }
         Scope::Pairwise(mac.filter(|m| unicast(*m)).ok_or(Error::INVALID)?)
     } else {
-        if mac.is_some() && !is_default && target.interface.spec.role != Role::Adhoc {
-            return Err(Error::INVALID);
+        let peer = if matches!(action, Action::Default(_)) {
+            None
+        } else {
+            mac
+        };
+        if peer.is_some() && !limits.features.contains(super::Qualified::IBSS_RSN) {
+            return Err(Error::NO_ENTRY);
         }
-        Scope::Group(existing_link(registry, target, attrs)?)
-    };
-    let index = parsed.index;
-    if index > 7
-        || (pairwise && index > u8::from(limits.extended_key_id))
-        || (index >= 6 && !limits.beacon_protection)
-    {
-        return Err(Error::INVALID);
-    }
-    key_allowed(target.interface.spec.role, state, limits)?;
-    let action = match command {
-        u::NL80211_CMD_GET_KEY => Action::Get,
-        u::NL80211_CMD_DEL_KEY => Action::Delete,
-        u::NL80211_CMD_SET_KEY => {
-            if let Some(default) = parsed.default {
-                Action::Default(default)
-            } else if parsed.mode == 2 && pairwise && limits.extended_key_id {
-                Action::EnableTx
-            } else {
-                return Err(Error::INVALID);
-            }
+        Scope::Group {
+            link: existing_link(registry, target, attrs)?,
+            peer,
         }
-        u::NL80211_CMD_NEW_KEY => {
-            let cipher = required(parsed.cipher)?;
-            let material = required(parsed.material)?;
-            let (len, seq_len, management) = cipher_length(cipher).ok_or(Error::INVALID)?;
-            if !limits.ciphers.contains(&cipher)
-                || material.bytes().len() != len
-                || parsed.seq.is_some_and(|s| s.len() != seq_len)
-                || management != (index >= 4)
-                || (management && pairwise)
-                || parsed.mode == 2
-                || (parsed.mode == 1 && (!pairwise || !limits.extended_key_id))
-            {
-                return Err(Error::INVALID);
-            }
-            Action::Install(Install {
-                cipher,
-                material,
-                sequence: parsed.seq,
-                receive_only: parsed.mode == 1,
-            })
-        }
-        _ => return Err(Error::UNSUPPORTED),
     };
     Ok(Key {
         target,

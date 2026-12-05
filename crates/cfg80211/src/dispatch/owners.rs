@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Reservations against the existing native owners.
+//!
+//! The platform supplies
+//! actual allocated resources and executes returned work after unlocking.
+//! No handler may report success based solely on a decoded request.
+
+use super::{Error, LinkTarget, Result, Socket, Target, ap, operations::InterfaceConfig, station};
+use crate::{
+    inventory::{
+        Activation, InterfaceChangeTicket, InterfaceId, InterfaceSpec, ProfileSource, Registry,
+        Selector, WiphyId,
+    },
+    regulatory, scan,
+};
+use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
+use wireless_mac80211::{ap as mac_ap, mlme};
+
+fn live<P: ProfileSource>(
+    registry: &Registry<'_, P>,
+    socket: Socket,
+    target: Target,
+) -> Result<Activation> {
+    let view = registry.resolve(
+        socket.namespace,
+        Selector {
+            wiphy: Some(target.id().wiphy().index()),
+            wdev: Some(target.id().wire().get()),
+            ifindex: target.interface.spec.ifindex,
+        },
+    )?;
+    if view != target.interface {
+        return Err(Error::STALE);
+    }
+    let active = registry.running(target.id()).map_err(|_| Error::DOWN)?;
+    if Some(active) != target.activation {
+        return Err(Error::STALE);
+    }
+    Ok(active)
+}
+
+/// Reserve registration before external interface creation.
+/// # Errors
+/// Invalid resource assignment or inventory conflict.
+pub fn reserve_interface<P: ProfileSource>(
+    registry: &mut Registry<'_, P>,
+    socket: Socket,
+    wiphy: WiphyId,
+    config: InterfaceConfig<'_>,
+    radio: NonZeroU64,
+    ifindex: Option<NonZeroU32>,
+    address: [u8; 6],
+) -> Result<InterfaceId> {
+    registry.profile(socket.namespace, wiphy)?;
+    if config.address.is_some_and(|a| a != address) {
+        return Err(Error::INVALID);
+    }
+    registry
+        .reserve_interface(
+            wiphy,
+            InterfaceSpec {
+                role: config.role,
+                ifindex,
+                address,
+                radio,
+            },
+        )
+        .map_err(Into::into)
+}
+
+/// Reserve a replacement after the original activation has actually drained.
+/// # Errors
+/// Foreign registration, inconsistent request, busy or unsupported change.
+pub fn change_interface<P: ProfileSource>(
+    registry: &mut Registry<'_, P>,
+    socket: Socket,
+    target: Target,
+    config: InterfaceConfig<'_>,
+    radio: NonZeroU64,
+) -> Result<InterfaceChangeTicket> {
+    let view = registry.resolve(
+        socket.namespace,
+        Selector {
+            wiphy: Some(target.id().wiphy().index()),
+            wdev: Some(target.id().wire().get()),
+            ifindex: target.interface.spec.ifindex,
+        },
+    )?;
+    if view.spec != target.interface.spec {
+        return Err(Error::STALE);
+    }
+    registry
+        .begin_interface_change(
+            view.id,
+            InterfaceSpec {
+                role: config.role,
+                radio,
+                address: config.address.unwrap_or(view.spec.address),
+                ifindex: view.spec.ifindex,
+            },
+        )
+        .map_err(Into::into)
+}
+
+/// Close interface admission before external owner cancellation and drainage.
+/// # Errors
+/// Foreign or stale registration.
+pub fn close_interface<P: ProfileSource>(
+    registry: &mut Registry<'_, P>,
+    socket: Socket,
+    target: Target,
+) -> Result<()> {
+    let view = registry.resolve(
+        socket.namespace,
+        Selector {
+            wiphy: Some(target.id().wiphy().index()),
+            wdev: Some(target.id().wire().get()),
+            ifindex: target.interface.spec.ifindex,
+        },
+    )?;
+    if view != target.interface {
+        return Err(Error::STALE);
+    }
+    registry.close_interface(view.id).map_err(Into::into)
+}
+
+const fn scan_error(error: scan::Error) -> Error {
+    match error {
+        scan::Error::Busy => Error::BUSY,
+        scan::Error::Closed => Error::NO_DEVICE,
+        scan::Error::Exhausted => Error::NO_SPACE,
+        scan::Error::Stale => Error::STALE,
+    }
+}
+
+/// A terminal notification retains the original request until delivery
+/// succeeds or the original transport destination is definitively gone.
+#[derive(Debug)]
+pub struct ScanCompletion<T> {
+    /// Original ticket, independent of any reusable device pointer.
+    pub ticket: scan::Ticket,
+    /// Original activation and request owner.
+    pub completion: scan::Completion<T>,
+}
+
+/// Compose the native scan owner with Linux's pending terminal message lane.
+#[derive(Debug)]
+pub struct ScanLane<T> {
+    owner: scan::Owner<Activation, T>,
+    interface: Option<Activation>,
+    pending: Option<ScanCompletion<T>>,
+    wiphy: WiphyId,
+}
+
+impl<T> ScanLane<T> {
+    /// One lane per non-reusable wiphy registration.
+    #[must_use = "retain this scan lane until its producer and message drain"]
+    pub const fn new(wiphy: WiphyId) -> Self {
+        Self {
+            owner: scan::Owner::new(wiphy.scan_identity()),
+            interface: None,
+            pending: None,
+            wiphy,
+        }
+    }
+
+    /// The original scan or terminal message still owns the wiphy.
+    #[must_use = "reject a new trigger while a terminal notification is pending"]
+    pub fn busy(&self) -> bool {
+        self.owner.active().is_some() || self.pending.is_some()
+    }
+
+    /// Reserve the original allocated request under serialization.
+    /// # Errors
+    /// Stale activation, foreign wiphy or busy lane; returns request intact.
+    pub fn begin<P: ProfileSource>(
+        &mut self,
+        registry: &Registry<'_, P>,
+        socket: Socket,
+        request: super::scan::Scan<'_>,
+        owner: T,
+    ) -> core::result::Result<scan::Ticket, (Error, T)> {
+        if request.target.id().wiphy() != self.wiphy {
+            return Err((Error::STALE, owner));
+        }
+        let active = match live(registry, socket, request.target) {
+            Ok(a) => a,
+            Err(e) => return Err((e, owner)),
+        };
+        if self.pending.is_some() {
+            return Err((Error::BUSY, owner));
+        }
+        let ticket = self
+            .owner
+            .begin(active, owner)
+            .map_err(|(e, o)| (scan_error(e), o))?;
+        self.interface = Some(active);
+        Ok(ticket)
+    }
+
+    /// Roll back an actual synchronous submission rejection.
+    /// # Errors
+    /// Stale ticket.
+    pub fn reject(&mut self, ticket: scan::Ticket) -> Result<T> {
+        let request = self.owner.reject(ticket).map_err(scan_error)?;
+        self.interface = None;
+        Ok(request)
+    }
+
+    /// Request abort of the original activation. Duplicate aborts are
+    /// idempotent while its request/message remains owned.
+    /// # Errors
+    /// No matching request.
+    pub fn abort(&mut self, target: Target) -> Result<Option<scan::Ticket>> {
+        let activation = target.activation.ok_or(Error::DOWN)?;
+        if self.interface != Some(activation) {
+            return Err(Error::NO_ENTRY);
+        }
+        Ok(self.owner.abort(activation))
+    }
+
+    /// Producer cancellation state, checked before each subsequent RF batch.
+    #[must_use = "do not start RF work for a retired or canceled scan"]
+    pub fn running(&self, ticket: scan::Ticket) -> bool {
+        self.owner.running(ticket)
+    }
+
+    /// Record actual producer retirement. Publication remains pending.
+    /// # Errors
+    /// Stale or foreign completion.
+    pub fn complete(&mut self, ticket: scan::Ticket, aborted: bool) -> Result<()> {
+        if self.pending.is_some() {
+            return Err(Error::STALE);
+        }
+        let completion = self.owner.complete(ticket, aborted).map_err(scan_error)?;
+        self.pending = Some(ScanCompletion { ticket, completion });
+        Ok(())
+    }
+
+    /// Exact pending result; borrow until notification has been encoded.
+    #[must_use = "deliver the original terminal notification"]
+    pub const fn pending(&self) -> Option<&ScanCompletion<T>> {
+        self.pending.as_ref()
+    }
+
+    /// Release only the exact terminal notification after publication.
+    /// # Errors
+    /// Stale or foreign completion.
+    pub fn notified(&mut self, ticket: scan::Ticket) -> Result<scan::Completion<T>> {
+        if self.pending.as_ref().is_none_or(|p| p.ticket != ticket) {
+            return Err(Error::STALE);
+        }
+        let completion = self.pending.take().ok_or(Error::STALE)?.completion;
+        self.interface = None;
+        Ok(completion)
+    }
+
+    /// Permanently close before joining the real producer.
+    #[must_use = "cancel and drain the original scan before wiphy retirement"]
+    pub fn close(&mut self) -> Option<scan::Ticket> {
+        self.owner.close()
+    }
+}
+
+const fn mlme_error(error: mlme::Error) -> Error {
+    match error {
+        mlme::Error::Down => Error::DOWN,
+        mlme::Error::Busy => Error::BUSY,
+        mlme::Error::Request | mlme::Error::Wire(_) => Error::INVALID,
+        mlme::Error::Phase => Error::NOT_CONNECTED,
+        mlme::Error::Stale => Error::STALE,
+        mlme::Error::Exhausted => Error::NO_SPACE,
+    }
+}
+
+fn selected(request: &station::Connect<'_>, topology: &mlme::topology::Target) -> Result<()> {
+    let primary = topology.link(topology.primary()).ok_or(Error::INVALID)?;
+    if topology.local().bytes() != request.target.interface.spec.address
+        || request
+            .bss
+            .mld
+            .is_some_and(|a| a != topology.peer().bytes())
+        || request.bss.bssid.is_some_and(|a| a != primary.peer.bytes())
+        || request.bss.link.is_some_and(|id| id != topology.primary())
+        || request
+            .bss
+            .frequency_khz
+            .is_some_and(|f| Some(f) != primary.channel.frequency_khz())
+    {
+        return Err(Error::INVALID);
+    }
+    Ok(())
+}
+
+fn security(request: &station::Connect<'_>) -> mlme::Security {
+    if request.crypto.port.controlled
+        || request.crypto.privacy
+        || request.crypto.akms.iter().next().is_some()
+    {
+        mlme::Security::Controlled
+    } else {
+        mlme::Security::Open
+    }
+}
+
+/// Exact request owner metadata. The platform retains all original BSS
+/// holds, IEs and security resources in the same record as this binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConnectionBinding {
+    /// Original activation; never reused after down/up.
+    pub activation: Activation,
+    /// Exact native connection.
+    pub id: mlme::ConnectionId,
+    /// Socket owning the connection, if requested.
+    pub socket: Option<Socket>,
+}
+
+/// A selected topology, with already allocated peer and link lifetimes.
+#[derive(Clone, Copy, Debug)]
+pub struct Selected {
+    /// Qualified selected BSS/MLD.
+    pub topology: mlme::topology::Target,
+    /// Actual allocated peer identity.
+    pub peer: NonZeroU64,
+    /// Authentication owner selected by frontend capability negotiation.
+    pub authentication: mlme::AuthOwner,
+    /// Split authentication or combined connect.
+    pub kind: mlme::RequestKind,
+}
+
+/// Reserve a station attempt in the existing MLME state machine.
+/// # Errors
+/// Foreign activation, wrong BSS selection or native MLME rejection.
+pub fn connect<P: ProfileSource>(
+    registry: &Registry<'_, P>,
+    socket: Socket,
+    station: &mut mlme::Station,
+    request: &station::Connect<'_>,
+    selection: Selected,
+    now: u64,
+) -> Result<(ConnectionBinding, mlme::Effect)> {
+    let activation = live(registry, socket, request.target)?;
+    if station.interface() != request.target.id().wire() {
+        return Err(Error::STALE);
+    }
+    selected(request, &selection.topology)?;
+    let ssid = mlme::Ssid::new(request.bss.ssid).ok_or(Error::INVALID)?;
+    let native = mlme::Request {
+        target: selection.topology,
+        peer_lifetime: selection.peer,
+        ssid,
+        authentication: selection.authentication,
+        kind: selection.kind,
+        security: security(request),
+    };
+    let (id, effect) = station.start(native, now).map_err(mlme_error)?;
+    Ok((
+        ConnectionBinding {
+            activation,
+            id,
+            socket: request.socket_owner.then_some(socket),
+        },
+        effect,
+    ))
+}
+
+fn binding<P: ProfileSource>(
+    registry: &Registry<'_, P>,
+    socket: Socket,
+    target: Target,
+    connection: ConnectionBinding,
+) -> Result<()> {
+    if live(registry, socket, target)? != connection.activation
+        || connection.id.interface() != target.id().wire()
+    {
+        return Err(Error::STALE);
+    }
+    if connection.socket.is_some_and(|s| s != socket) {
+        return Err(Error::PERMISSION);
+    }
+    Ok(())
+}
+
+/// Continue the original split authentication with a qualified association.
+/// # Errors
+/// Stale owner, foreign socket, wrong topology or native phase.
+pub fn associate<P: ProfileSource>(
+    registry: &Registry<'_, P>,
+    socket: Socket,
+    station: &mut mlme::Station,
+    connection: ConnectionBinding,
+    request: &station::Connect<'_>,
+    topology: &mlme::topology::Target,
+    now: u64,
+) -> Result<mlme::Effect> {
+    binding(registry, socket, request.target, connection)?;
+    selected(request, topology)?;
+    let original = station.request(connection.id).ok_or(Error::STALE)?;
+    if original.ssid.bytes() != request.bss.ssid {
+        return Err(Error::INVALID);
+    }
+    let previous = request
+        .previous_bssid
+        .map(|a| mlme::topology::Address::new(a).ok_or(Error::INVALID))
+        .transpose()?;
+    station
+        .associate(connection.id, topology, security(request), previous, now)
+        .map_err(mlme_error)
+}
+
+/// Disconnect the exact connection without deriving identity from a MAC.
+/// # Errors
+/// Foreign socket, peer or activation, or native MLME rejection.
+pub fn disconnect<P: ProfileSource>(
+    registry: &Registry<'_, P>,
+    socket: Socket,
+    station: &mut mlme::Station,
+    connection: ConnectionBinding,
+    request: station::Disconnect<'_>,
+    kind: mlme::wire::DisconnectKind,
+    now: u64,
+) -> Result<mlme::Effect> {
+    binding(registry, socket, request.target, connection)?;
+    let original = station.request(connection.id).ok_or(Error::NOT_CONNECTED)?;
+    if request
+        .peer
+        .is_some_and(|a| a != original.target.peer().bytes())
+    {
+        return Err(Error::NO_LINK);
+    }
+    station
+        .disconnect(
+            connection.id,
+            kind,
+            request.reason,
+            !request.local_state_change,
+            now,
+        )
+        .map_err(mlme_error)
+}
+
+/// Accept a socket's external authentication response only for its original
+/// pending MLME ticket and selected BSS.
+/// # Errors
+/// Stale ticket, wrong peer, foreign owner or native phase.
+pub fn external_auth<P: ProfileSource>(
+    registry: &Registry<'_, P>,
+    socket: Socket,
+    station: &mut mlme::Station,
+    connection: ConnectionBinding,
+    request: station::ExternalAuth<'_>,
+    ticket: mlme::Ticket,
+    now: u64,
+) -> Result<mlme::Effect> {
+    binding(registry, socket, request.target, connection)?;
+    if connection.socket != Some(socket) || ticket.connection() != connection.id {
+        return Err(Error::PERMISSION);
+    }
+    let original = station.request(connection.id).ok_or(Error::STALE)?;
+    if request.bssid != original.target.peer().bytes()
+        || request.ssid.is_some_and(|s| s != original.ssid.bytes())
+    {
+        return Err(Error::INVALID);
+    }
+    station
+        .external_result(
+            ticket,
+            if request.status == 0 {
+                Ok(())
+            } else {
+                Err(request.status)
+            },
+            now,
+        )
+        .map_err(mlme_error)
+}
+
+const fn ap_error(error: mac_ap::Error) -> Error {
+    match error {
+        mac_ap::Error::State | mac_ap::Error::Busy => Error::BUSY,
+        mac_ap::Error::Stale => Error::STALE,
+        mac_ap::Error::Exhausted => Error::NO_SPACE,
+        mac_ap::Error::Offload => Error::UNSUPPORTED,
+        mac_ap::Error::Buffer => Error::MESSAGE_SIZE,
+        _ => Error::INVALID,
+    }
+}
+
+/// Reserve AP start in its actual link owner with a checked RF grant.
+/// The platform retains the grant through teardown and performs the
+/// hardware operation before publishing the ticket.
+/// # Errors
+/// Wrong regulatory context/DTIM or native AP rejection; returns config.
+pub fn start_ap<C: core::borrow::Borrow<regulatory::Grant>, T>(
+    link: &mut mac_ap::lifecycle::ApLink<C, T>,
+    request: ap::Start<'_>,
+    config: mac_ap::lifecycle::Configuration<C, T>,
+) -> core::result::Result<mac_ap::lifecycle::Ticket, (Error, mac_ap::lifecycle::Configuration<C, T>)>
+{
+    if request
+        .channel
+        .is_some_and(|c| c != config.channel.borrow().request.channel)
+        || NonZeroU8::new(request.dtim) != Some(config.dtim_period)
+        || !matches!(
+            config.channel.borrow().request.operation,
+            regulatory::Operation::Initiate(_)
+        )
+    {
+        return Err((Error::INVALID, config));
+    }
+    link.start(config).map_err(|(e, c)| (ap_error(e), c))
+}
+
+/// Reserve beacon replacement with the real AP link owner.
+/// # Errors
+/// Native phase or identity rejection; returns the template.
+pub fn update_ap<C, T>(
+    link: &mut mac_ap::lifecycle::ApLink<C, T>,
+    template: T,
+) -> core::result::Result<mac_ap::lifecycle::Ticket, (Error, T)> {
+    link.update(template).map_err(|(e, t)| (ap_error(e), t))
+}
+
+/// Reserve CSA with the real AP link owner after regulatory admission.
+/// # Errors
+/// Mismatched requested channel/count or native rejection; returns owners.
+pub fn switch_ap<C: core::borrow::Borrow<regulatory::Grant>, T>(
+    link: &mut mac_ap::lifecycle::ApLink<C, T>,
+    request: ap::Switch<'_>,
+    config: mac_ap::lifecycle::Switch<C, T>,
+) -> core::result::Result<mac_ap::lifecycle::AnnouncementId, (Error, mac_ap::lifecycle::Switch<C, T>)>
+{
+    if request.channel != config.target.channel.borrow().request.channel
+        || request.count != config.count
+        || request.block_tx != config.block_tx
+        || !matches!(
+            config.target.channel.borrow().request.operation,
+            regulatory::Operation::Initiate(_)
+        )
+    {
+        return Err((Error::INVALID, config));
+    }
+    link.announce(config).map_err(|(e, c)| (ap_error(e), c))
+}
+
+/// Reserve AP stop, retaining the original resources until real completion.
+/// # Errors
+/// Native AP rejection.
+pub fn stop_ap<C, T>(
+    link: &mut mac_ap::lifecycle::ApLink<C, T>,
+) -> Result<mac_ap::lifecycle::Ticket> {
+    link.stop().map_err(ap_error)
+}
+
+/// Validate that a retained MLD link is still the exact inventory incarnation.
+/// # Errors
+/// Stale link or activation.
+pub fn link<P: ProfileSource>(
+    registry: &Registry<'_, P>,
+    socket: Socket,
+    target: Target,
+    link: LinkTarget,
+) -> Result<Activation> {
+    let activation = live(registry, socket, target)?;
+    if let LinkTarget::Mld(id) = link {
+        if id.interface() != target.id() {
+            return Err(Error::STALE);
+        }
+        registry.live_link(id)?;
+    }
+    Ok(activation)
+}

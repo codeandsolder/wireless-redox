@@ -48,32 +48,37 @@ pub(super) trait Get<'a> {
     }
     fn u8(&self, kind: u16) -> Result<Option<u8>> {
         self.attr(kind)
-            .map(|a| a.u8().ok_or(Error::bad(a)))
+            .map(|a| a.u8().ok_or_else(|| Error::bad(a)))
             .transpose()
     }
     fn u16(&self, kind: u16) -> Result<Option<u16>> {
         self.attr(kind)
-            .map(|a| a.u16().ok_or(Error::bad(a)))
+            .map(|a| a.u16().ok_or_else(|| Error::bad(a)))
             .transpose()
     }
     fn u32(&self, kind: u16) -> Result<Option<u32>> {
         self.attr(kind)
-            .map(|a| a.u32().ok_or(Error::bad(a)))
+            .map(|a| a.u32().ok_or_else(|| Error::bad(a)))
             .transpose()
     }
     fn u64(&self, kind: u16) -> Result<Option<u64>> {
         self.attr(kind)
-            .map(|a| a.u64().ok_or(Error::bad(a)))
+            .map(|a| a.u64().ok_or_else(|| Error::bad(a)))
             .transpose()
     }
     fn mac(&self, kind: u16) -> Result<Option<[u8; 6]>> {
         self.attr(kind)
-            .map(|a| a.bytes().first_chunk::<6>().copied().ok_or(Error::bad(a)))
+            .map(|a| {
+                a.bytes()
+                    .first_chunk::<6>()
+                    .copied()
+                    .ok_or_else(|| Error::bad(a))
+            })
             .transpose()
     }
     fn string(&self, kind: u16) -> Result<Option<&'a [u8]>> {
         self.attr(kind)
-            .map(|a| a.nul_string().ok_or(Error::bad(a)))
+            .map(|a| a.nul_string().ok_or_else(|| Error::bad(a)))
             .transpose()
     }
 }

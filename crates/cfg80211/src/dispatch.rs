@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Native nl80211 handler boundary. The original decoded attributes are
+//! Native nl80211 handler boundary.
+//!
+//! The original decoded attributes are
 //! borrowed only while dispatching. Reserve with the existing owners under
 //! their locks; no external callback may execute while those locks are held.
 //! Handler semantics follow backports 7.2 net/wireless/nl80211.c.
 
 pub mod ap;
 mod attributes;
+pub mod bss;
 pub mod keys;
 pub mod operations;
+pub mod owners;
+pub mod replies;
 pub mod scan;
 pub mod station;
 
@@ -150,9 +155,9 @@ pub struct Socket {
 pub struct Context {
     /// Sender identity.
     pub socket: Socket,
-    /// CAP_NET_ADMIN in the namespace's user namespace.
+    /// `CAP_NET_ADMIN` in the namespace's user namespace.
     pub namespace_admin: bool,
-    /// CAP_NET_ADMIN in the initial user namespace.
+    /// `CAP_NET_ADMIN` in the initial user namespace.
     pub global_admin: bool,
 }
 
@@ -232,7 +237,7 @@ pub struct InterfaceState {
     pub connected: bool,
     /// Original socket owner, when the connection requested ownership.
     pub connection_owner: Option<Socket>,
-    /// AP/GO link beaconing state is returned by `Policy::ap_state`.
+    /// IBSS has joined its network.
     pub ibss_joined: bool,
 }
 
@@ -249,7 +254,7 @@ pub enum ApState {
 
 /// Driver/frontend-qualified non-inventory capabilities. Empty arrays
 /// advertise no support; values are obtained from the same profile sent in
-/// GET_WIPHY, not guessed independently by the decoder.
+/// `GET_WIPHY`, not guessed independently by the decoder.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Limits<'a> {
     /// Maximum number of scan SSID entries.
@@ -262,27 +267,13 @@ pub struct Limits<'a> {
     pub akms: &'a [u32],
     /// Scan flags qualified by hardware, regulatory and frontend owners.
     pub scan_flags: u32,
-    /// Four-address station support.
-    pub station_4addr: bool,
-    /// Four-address AP/VLAN support.
-    pub ap_4addr: bool,
-    /// Extended key ID support.
-    pub extended_key_id: bool,
-    /// Beacon protection support.
-    pub beacon_protection: bool,
-    /// Optional MFP supported.
-    pub optional_mfp: bool,
-    /// Station association-frame encryption support before connection.
-    pub assoc_frame_encryption: bool,
-    /// Qualified control-port netlink transport.
-    pub control_port_nl: bool,
-    /// Qualified 1X handshake offload.
-    pub handshake_1x: bool,
+    /// Independent frontend capability bits.
+    pub features: Qualified,
     /// Qualified authentication mask for split AUTHENTICATE.
     pub auth_mask: u16,
     /// Qualified authentication mask for combined CONNECT.
     pub connect_auth_mask: u16,
-    /// Qualified authentication mask for START_AP.
+    /// Qualified authentication mask for `START_AP`.
     pub ap_auth_mask: u16,
 }
 
@@ -297,6 +288,9 @@ pub trait Policy {
     fn interface_state(&self, interface: InterfaceId) -> InterfaceState;
     /// AP phase derived from its existing lifecycle owner.
     fn ap_state(&self, target: Target, link: LinkTarget) -> ApState;
+    /// Scan admission from the existing regulatory/radio owner.
+    /// Whether a scan or its terminal notification still owns the wiphy.
+    fn scan_busy(&self, wiphy: WiphyId) -> bool;
     /// Scan admission from the existing regulatory/radio owner.
     fn scan_channel(&self, interface: InterfaceId, frequency_khz: u32) -> ScanChannel;
     /// Frequencies in the actual qualified hardware profile, in stable order.
@@ -385,7 +379,9 @@ fn support(policy: &impl Policy, wiphy: Option<WiphyId>, command: u8) -> Result<
     }
 }
 
-/// Decode and resolve a request against the live inventory. Credentials are
+/// Decode and resolve a request against the live inventory.
+///
+/// Credentials are
 /// enforced before structural policy, just like generic netlink. On success
 /// the caller must reserve the real operation under the same lock before
 /// releasing it. The borrowed request must not be stored in an async owner.
@@ -460,4 +456,40 @@ pub fn dispatch<P: ProfileSource, C: Consumer<P>>(
 ) -> Result<C::Accepted> {
     let command = prepare(context, features, payload, flags, index, registry, consumer)?;
     consumer.accept(registry, command)
+}
+
+/// Independently qualified frontend feature mask.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Qualified(u16);
+impl Qualified {
+    /// Four-address station mode.
+    pub const STATION_4ADDR: Self = Self(1);
+    /// Four-address AP/VLAN mode.
+    pub const AP_4ADDR: Self = Self(2);
+    /// Extended key ID.
+    pub const EXTENDED_KEY_ID: Self = Self(4);
+    /// Beacon protection.
+    pub const BEACON_PROTECTION: Self = Self(8);
+    /// Optional MFP.
+    pub const OPTIONAL_MFP: Self = Self(16);
+    /// Association-frame encryption.
+    pub const ASSOC_FRAME_ENCRYPTION: Self = Self(32);
+    /// Control-port netlink transport.
+    pub const CONTROL_PORT_NL: Self = Self(64);
+    /// 802.1X handshake offload.
+    pub const HANDSHAKE_1X: Self = Self(128);
+    /// Per-peer IBSS group key support.
+    pub const IBSS_RSN: Self = Self(256);
+
+    /// Combine independently qualified features.
+    #[must_use = "retain only explicitly qualified features"]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether a capability is qualified.
+    #[must_use = "enforce the qualified feature mask"]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
 }

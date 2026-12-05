@@ -48,6 +48,10 @@ pub struct Scan<'a> {
     pub mandatory_duration: bool,
     /// Optional supported rate masks, indexed by band.
     pub rates: Option<Attribute<'a>>,
+    /// Suppress CCK probe transmissions.
+    pub no_cck: bool,
+    /// Requested TSF reporting link.
+    pub tsf_link: Option<u8>,
 }
 
 impl<'a> Scan<'a> {
@@ -98,17 +102,19 @@ pub(super) fn parse<'a>(
     if matches!(target.interface.spec.role, Role::Nan | Role::Pd) {
         return Err(Error::UNSUPPORTED);
     }
+    if policy.scan_busy(target.id().wiphy()) {
+        return Err(Error::BUSY);
+    }
     let flags = attrs.u32(u::NL80211_ATTR_SCAN_FLAGS)?.unwrap_or(0);
     if flags & !limits.scan_flags != 0 {
         return Err(Error::UNSUPPORTED);
     }
     let ssids = attrs.attr(u::NL80211_ATTR_SCAN_SSIDS);
-    if let Some(list) = ssids {
-        if list.children().count() > usize::from(limits.scan_ssids)
-            || list.children().any(|a| a.bytes().len() > 32)
-        {
-            return Err(Error::INVALID);
-        }
+    if let Some(list) = ssids
+        && (list.children().count() > usize::from(limits.scan_ssids)
+            || list.children().any(|a| a.bytes().len() > 32))
+    {
+        return Err(Error::INVALID);
     }
     let ies = attrs.bytes(u::NL80211_ATTR_IE).unwrap_or_default();
     if ies.len() > usize::from(limits.scan_ie_bytes) {
@@ -125,11 +131,16 @@ pub(super) fn parse<'a>(
         Channels::All
     };
     let mut count = 0usize;
+    let mut busy = false;
     let mut check = |frequency| -> Result<()> {
         match policy.scan_channel(target.id(), frequency) {
             ScanChannel::Unknown => Err(Error::INVALID),
             ScanChannel::Disabled => Ok(()),
-            ScanChannel::OffchannelBusy => Err(Error::BUSY),
+            ScanChannel::OffchannelBusy => {
+                busy = true;
+                count += 1;
+                Ok(())
+            }
             ScanChannel::Available => {
                 count += 1;
                 Ok(())
@@ -144,13 +155,16 @@ pub(super) fn parse<'a>(
         }
         Channels::Explicit { list, khz } => {
             for attr in list.children() {
-                let value = attr.u32().ok_or(Error::bad(attr))?;
+                let value = attr.u32().ok_or_else(|| Error::bad(attr))?;
                 check(if khz { value } else { mhz(value)? })?;
             }
         }
     }
     if count == 0 {
         return Err(Error::INVALID);
+    }
+    if busy {
+        return Err(Error::BUSY);
     }
     let mac = attrs.mac(u::NL80211_ATTR_MAC)?;
     let mask = attrs.mac(u::NL80211_ATTR_MAC_MASK)?;
@@ -166,13 +180,11 @@ pub(super) fn parse<'a>(
     };
     let bssid = attrs
         .mac(u::NL80211_ATTR_BSSID)?
-        .or(if random.is_none() { mac } else { None })
+        .or_else(|| if random.is_none() { mac } else { None })
         .unwrap_or([255; 6]);
     let duration_tu = attrs.u16(u::NL80211_ATTR_MEASUREMENT_DURATION)?;
-    let mandatory_duration = attrs.flag(u::NL80211_ATTR_MEASUREMENT_DURATION_MANDATORY);
-    if mandatory_duration && duration_tu.is_none() {
-        return Err(Error::INVALID);
-    }
+    let mandatory_duration =
+        duration_tu.is_some() && attrs.flag(u::NL80211_ATTR_MEASUREMENT_DURATION_MANDATORY);
     Ok(Scan {
         target,
         channels,
@@ -184,5 +196,7 @@ pub(super) fn parse<'a>(
         duration_tu,
         mandatory_duration,
         rates: attrs.attr(u::NL80211_ATTR_SCAN_SUPP_RATES),
+        no_cck: attrs.flag(u::NL80211_ATTR_TX_NO_CCK_RATE),
+        tsf_link: super::attributes::link_number(attrs)?,
     })
 }
