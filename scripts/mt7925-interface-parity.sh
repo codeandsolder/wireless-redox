@@ -29,7 +29,7 @@ sed -n '/^int mt76_connac_mcu_uni_add_dev(/,/^}/p' mt76_connac_mcu.c > helpers.i
 # adds a distinct BMC WCID to this helper. Keep the pristine helper for all
 # ordinary interfaces, and apply only its documented one-expression delta
 # to the independent P2P oracle. Verify the input expression occurs once.
-test "$(rg -c 'bmc_tx_wlan_idx = cpu_to_le16\(wcid->idx\),' helpers.inc)" = 1
+test "$(awk '/bmc_tx_wlan_idx = cpu_to_le16\(wcid->idx\),/ {count++} END {print count+0}' helpers.inc)" = 1
 sed 's/mt76_connac_mcu_uni_add_dev(/mt7925_witness_uni_add_dev(/; s/bmc_tx_wlan_idx = cpu_to_le16(wcid->idx),/bmc_tx_wlan_idx = cpu_to_le16(mvif->bmc_wcid ?: wcid->idx),/' helpers.inc > witness.inc
 "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/mt7925_interface_oracle.c" -o oracle.o
 "$@" oracle.o -o oracle
