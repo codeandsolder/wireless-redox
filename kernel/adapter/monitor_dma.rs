@@ -237,12 +237,12 @@ impl Owner {
                         assembly.observe(event, |report| {
                             let mut header = [0; monitor_output::HEADER_BYTES];
                             for (frame, parts) in report.frames() {
-                                let radiotap =
-                                    monitor_output::encode(frame, phy, policy, &mut header);
+                                let capture =
+                                    monitor_output::prepare(frame, &parts, phy, policy, &mut header);
                                 deliver(Delivery::Mpdu {
-                                    frame,
+                                    frame: &frame,
                                     parts: &parts,
-                                    radiotap,
+                                    capture,
                                 });
                             }
                             deliver(Delivery::Assembly(report.summary));

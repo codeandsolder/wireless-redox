@@ -268,12 +268,12 @@ pub enum Delivery<'a> {
     /// Complete original MPDU with scoped scattered payloads and format.
     Mpdu {
         /// Original MPDU metadata.
-        frame: crate::monitor_mpdu::Frame,
+        frame: &'a crate::monitor_mpdu::Frame,
         /// Original synchronized payload slices (not a synthetic on-air frame).
         parts: &'a dyn crate::monitor_mpdu::Parts,
-        /// Radiotap prefix when the original raw capture and policy permit it.
-        /// Prepend this to the original scatter slices, without modifying them.
-        radiotap: Result<&'a [u8], crate::monitor_output::Error>,
+        /// Qualified radiotap/MAC view, independent of the original storage.
+        /// The MAC view may restore original fields, never synthetic FCS.
+        capture: Result<crate::monitor_output::Capture<'a>, crate::monitor_output::Error>,
     },
     /// Terminal capture accounting.
     Assembly(crate::monitor_mpdu::Summary),

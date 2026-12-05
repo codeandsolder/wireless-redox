@@ -7,6 +7,7 @@
 //! as reconstructed on-air bytes.
 
 use core::fmt;
+use wireless_ieee80211::frame::{FrameControl, FrameType};
 
 use crate::{
     monitor_status::{Event, PacketAddress, Tlv},
@@ -35,6 +36,86 @@ pub struct Start {
     pub device: u32,
     /// Advertised MPDU length, independently of captured length.
     pub advertised: u32,
+    /// Original full MPDU-start MAC field evidence, when present.
+    pub header: Option<HeaderEvidence>,
+}
+
+/// Full-size QCN9274-family MPDU-start header fields. The monitor
+/// structure names these words reserved; the generated RX MPDU info
+/// and full normal RX descriptor establish their offsets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HeaderEvidence {
+    /// Original per-field validity and frame flags.
+    pub validity: u32,
+    /// Original key, decapsulation and VLAN transform flags.
+    pub routing: u32,
+    /// Original length and classification flags.
+    pub classification: u32,
+    /// Hardware-order FC, duration, addresses, sequence, QoS and HT control.
+    pub fields: [u8; 36],
+}
+
+/// A complete original data MAC header, in actual 802.11 field order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MacHeader {
+    bytes: [u8; 36],
+    len: usize,
+}
+
+impl MacHeader {
+    /// Exact valid MAC header octets in on-air order.
+    #[must_use = "preserve the captured MAC header"]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl HeaderEvidence {
+    fn decode(tlv: Tlv<'_>) -> Option<Self> {
+        Some(Self {
+            validity: word(tlv, 11)?,
+            routing: word(tlv, 12)?,
+            classification: word(tlv, 13)?,
+            fields: *tlv.value.get(56..92)?.first_chunk()?,
+        })
+    }
+
+    /// Build the complete original version-zero data MAC header, only
+    /// when every required field is valid. Invalid optional fields do not
+    /// poison frames whose layout does not contain those fields.
+    #[must_use = "only reconstruct a header with complete original evidence"]
+    pub fn data_header(self) -> Option<MacHeader> {
+        let control = FrameControl::from_wire([self.fields[0], self.fields[1]]);
+        if control.version() != 0 || control.frame_type() != FrameType::Data {
+            return None;
+        }
+        let mut required = 0x5f;
+        if control.four_address() {
+            required |= 1 << 5;
+        }
+        if control.qos_data() {
+            required |= 1 << 7;
+            if control.order() {
+                required |= 1 << 8;
+            }
+        }
+        if self.validity & required != required {
+            return None;
+        }
+        let mut bytes = [0; 36];
+        let base = if control.four_address() { 30 } else { 24 };
+        bytes[..base].copy_from_slice(&self.fields[..base]);
+        if control.qos_data() {
+            bytes[base..base + 2].copy_from_slice(&self.fields[30..32]);
+            if control.order() {
+                bytes[base + 2..base + 6].copy_from_slice(&self.fields[32..36]);
+            }
+        }
+        Some(MacHeader {
+            bytes,
+            len: control.fixed_header_len(),
+        })
+    }
 }
 
 fn word(tlv: Tlv<'_>, index: usize) -> Option<u32> {
@@ -58,6 +139,7 @@ impl Start {
             peer: (info1 >> 16) & 0x3fff,
             device: info1 >> 30,
             advertised: info2 & 0x3fff,
+            header: HeaderEvidence::decode(tlv),
         })
     }
 }

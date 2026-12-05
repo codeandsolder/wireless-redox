@@ -137,7 +137,13 @@ fn original_mpdu_and_msdu_wire_offsets() -> Result<(), String> {
             phy_ppdu: PHY,
             peer: 0x1234,
             device: 2,
-            advertised: 0x456
+            advertised: 0x456,
+            header: Some(wireless_ath12k::monitor_mpdu::HeaderEvidence {
+                validity: 0,
+                routing: 0,
+                classification: 0x456,
+                fields: [0; 36],
+            }),
         }
     );
     assert!(Start::decode(tlv(MPDU_START, 7, &data[..55])).is_none());
@@ -437,6 +443,7 @@ fn monitor_output_never_changes_original_format_or_guesses_fcs() -> Result<(), S
     let policy = Policy {
         fcs: Fcs::Included,
         signal: Signal::Unknown,
+        native: None,
     };
     assert_eq!(
         monitor_output::encode(frame, None, policy, &mut output),
@@ -529,6 +536,7 @@ fn per_user_eht_metadata_and_raw_scatter_output() -> Result<(), String> {
     let policy = Policy {
         fcs: Fcs::Stripped,
         signal: Signal::Dbm,
+        native: None,
     };
     let prefix = monitor_output::encode(frame, Some(report), policy, &mut storage)
         .map_err(|e| format!("{e:?}"))?;
@@ -563,6 +571,7 @@ fn legacy_ht_vht_and_he_use_the_actual_user_and_qualified_rssi() -> Result<(), S
     let policy = Policy {
         fcs: Fcs::Stripped,
         signal: Signal::AboveNoise(-95),
+        native: None,
     };
     let mut storage = [0; monitor_output::HEADER_BYTES];
     for (kind, tag, sig, phy_fields, expected) in [
@@ -731,6 +740,7 @@ fn eht_radiotap_uses_selected_user_and_fourth_segment_ru() -> Result<(), String>
         Policy {
             fcs: Fcs::Stripped,
             signal: Signal::Unknown,
+            native: None,
         },
         &mut storage,
     )
@@ -743,5 +753,262 @@ fn eht_radiotap_uses_selected_user_and_fourth_segment_ru() -> Result<(), String>
     assert_eq!(known & 0x00c0_0000, 0x00c0_0000);
     assert_eq!(data1 & 0x1fff, 3 | (13 << 5));
     assert_eq!(user, 0xb7 | (123 << 8) | (1 << 19) | (5 << 20) | (1 << 24));
+    Ok(())
+}
+
+fn native_start(control: u16, advertised: usize) -> Result<Vec<u8>, String> {
+    let mut data = start();
+    data[44..48].copy_from_slice(&0x1ff_u32.to_le_bytes());
+    data[48..52].copy_from_slice(&0x400_u32.to_le_bytes());
+    data[52..56].copy_from_slice(
+        &u32::try_from(advertised)
+            .map_err(|e| e.to_string())?
+            .to_le_bytes(),
+    );
+    data[56..58].copy_from_slice(&control.to_le_bytes());
+    data[58..60].copy_from_slice(&[0x12, 0x34]);
+    for (offset, octets) in [
+        (60, [2, 1, 2, 3, 4, 5]),
+        (66, [4, 6, 7, 8, 9, 10]),
+        (72, [6, 11, 12, 13, 14, 15]),
+        (80, [8, 16, 17, 18, 19, 20]),
+    ] {
+        data[offset..offset + 6].copy_from_slice(&octets);
+    }
+    data[78..80].copy_from_slice(&[0x30, 0x12]);
+    data[86..88].copy_from_slice(&[0x03, 0x10]);
+    data[88..92].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+    Ok(data)
+}
+
+fn expected_mac(data: &[u8], control: u16) -> Vec<u8> {
+    let mut header = control.to_le_bytes().to_vec();
+    header.extend_from_slice(&data[58..80]);
+    if control & 0x300 == 0x300 {
+        header.extend_from_slice(&data[80..86]);
+    }
+    if control & 0x80 != 0 {
+        header.extend_from_slice(&data[86..88]);
+        if control & 0x8000 != 0 {
+            header.extend_from_slice(&data[88..92]);
+        }
+    }
+    header
+}
+
+fn native_report(
+    start_data: &[u8],
+    data: &[u8],
+    split: usize,
+    callback: impl FnOnce(Frame, &dyn Parts) -> Result<(), String>,
+) -> Result<(), String> {
+    let drops = Rc::new(Cell::new(0));
+    let mut a = assembly::<2, 1>();
+    begin(&mut a);
+    status(&mut a, MPDU_START, start_data);
+    let slices = [&data[..split], &data[split..]];
+    let count = slices.iter().filter(|s| !s.is_empty()).count();
+    for (index, slice) in slices.into_iter().filter(|s| !s.is_empty()).enumerate() {
+        let addr = address(
+            u16::try_from(slice.len() + 3).map_err(|e| e.to_string())?,
+            index + 1 < count,
+            false,
+        )?;
+        let mut segment = capture(addr, 0, &drops);
+        segment.owner.data[8..].copy_from_slice(slice);
+        a.capture(PPDU, segment);
+    }
+    status(&mut a, MSDU_END, &end(1, 0));
+    status(&mut a, MPDU_END, &[]);
+    let mut result = Err("missing native MPDU".into());
+    complete(&mut a, |report| {
+        if let Some((frame, parts)) = report.frames().next() {
+            result = callback(frame, &parts);
+        }
+    });
+    assert_eq!(drops.get(), count);
+    result
+}
+
+#[test]
+fn original_header_validity_and_wire_order() -> Result<(), String> {
+    for control in [0x0008, 0x0308, 0x0088, 0x0388, 0x8088, 0x8388] {
+        let data = native_start(control, 100)?;
+        let start = Start::decode(tlv(MPDU_START, 7, &data)).ok_or("start")?;
+        let evidence = start.header.ok_or("header")?;
+        let expected = expected_mac(&data, control);
+        assert_eq!(evidence.data_header().ok_or("MAC")?.bytes(), expected);
+        for bit in 0..9 {
+            let mut invalid = evidence;
+            invalid.validity &= !(1 << bit);
+            let required = match bit {
+                5 => control & 0x300 == 0x300,
+                7 => control & 0x80 != 0,
+                8 => control & 0x8080 == 0x8080,
+                _ => true,
+            };
+            assert_eq!(
+                invalid.data_header().is_none(),
+                required,
+                "{control:04x} bit {bit}"
+            );
+        }
+        let short = Start::decode(tlv(MPDU_START, 7, &data[..91])).ok_or("short start")?;
+        assert_eq!(short.header, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn native_mac_reconstruction_every_header_split_and_fcs_layout() -> Result<(), String> {
+    use wireless_ath12k::{
+        monitor_capture::NativeLayout,
+        monitor_output::{self, Fcs, Policy, Signal},
+    };
+    let body = [0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 0x11, 0x22, 0x33];
+    for control in [0x0008, 0x0308, 0x0088, 0x0388, 0x8088, 0x8388] {
+        for removed in [0, 0x80, 0x8000, 0x8080] {
+            for fcs in [Fcs::Included, Fcs::Stripped] {
+                for advertised_includes_fcs in [false, true] {
+                    let layout = NativeLayout {
+                        fcs,
+                        advertised_includes_fcs,
+                    };
+                    let mut data = native_start(control, 0)?;
+                    let mut expected = expected_mac(&data, control);
+                    let advertised =
+                        expected.len() + body.len() + if advertised_includes_fcs { 4 } else { 0 };
+                    data[52..56].copy_from_slice(
+                        &u32::try_from(advertised)
+                            .map_err(|e| e.to_string())?
+                            .to_le_bytes(),
+                    );
+                    expected.extend_from_slice(&body);
+                    let mut native = expected_mac(&data, control & !removed);
+                    native.extend_from_slice(&body);
+                    if fcs == Fcs::Included {
+                        expected.extend_from_slice(&[1, 2, 3, 4]);
+                        native.extend_from_slice(&[1, 2, 3, 4]);
+                    }
+                    for split in 0..=native.len() {
+                        native_report(&data, &native, split, |frame, parts| {
+                            let mut output = [0; monitor_output::HEADER_BYTES];
+                            let capture = monitor_output::prepare(
+                                frame,
+                                parts,
+                                None,
+                                Policy {
+                                    fcs: Fcs::Unknown,
+                                    signal: Signal::Unknown,
+                                    native: Some(layout),
+                                },
+                                &mut output,
+                            )
+                            .map_err(|e| format!("{e:?}"))?;
+                            assert!(capture.payload.reconstructed());
+                            assert_eq!(capture.payload.len(), expected.len());
+                            assert_eq!(
+                                capture
+                                    .payload
+                                    .chunks()
+                                    .flatten()
+                                    .copied()
+                                    .collect::<Vec<_>>(),
+                                expected
+                            );
+                            assert_eq!(
+                                capture.radiotap[8],
+                                if fcs == Fcs::Included { 0x10 } else { 0 }
+                            );
+                            assert_eq!(
+                                (0..parts.count())
+                                    .filter_map(|i| parts.part(i))
+                                    .flat_map(|p| p.bytes)
+                                    .copied()
+                                    .collect::<Vec<_>>(),
+                                native
+                            );
+                            Ok(())
+                        })?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_reconstruction_requires_original_evidence() -> Result<(), String> {
+    use wireless_ath12k::{
+        monitor_capture::{Error, NativeLayout, Payload},
+        monitor_output::{self, Fcs, Policy},
+    };
+    let mut data = native_start(0x8388, 44)?;
+    let mut native = expected_mac(&data, 0x0308);
+    native.extend_from_slice(&[1, 2, 3, 4]);
+    let layout = NativeLayout {
+        fcs: Fcs::Stripped,
+        advertised_includes_fcs: true,
+    };
+    native_report(&data, &native, 3, |frame, parts| {
+        let mut output = [0; monitor_output::HEADER_BYTES];
+        assert_eq!(
+            monitor_output::prepare(frame, parts, None, Policy::default(), &mut output).err(),
+            Some(monitor_output::Error::Capture(Error::Unqualified))
+        );
+        assert_eq!(Payload::native(frame, parts, layout).err(), None);
+        let mut bad = frame;
+        bad.start.header = None;
+        assert_eq!(
+            Payload::native(bad, parts, layout).err(),
+            Some(Error::Header)
+        );
+        bad = frame;
+        bad.start.advertised += 1;
+        assert_eq!(
+            Payload::native(bad, parts, layout).err(),
+            Some(Error::Length)
+        );
+        bad = frame;
+        bad.errors = 1 << 12;
+        assert_eq!(
+            Payload::native(bad, parts, layout).err(),
+            Some(Error::TransformedBody)
+        );
+        bad = frame;
+        bad.msdus = 2;
+        assert_eq!(
+            Payload::native(bad, parts, layout).err(),
+            Some(Error::TransformedBody)
+        );
+        Ok(())
+    })?;
+    for (offset, mask) in [
+        (57, 0x40),
+        (57, 0x04),
+        (78, 0x01),
+        (86, 0x80),
+        (49, 0x10),
+        (55, 0x40),
+    ] {
+        data[offset] |= mask;
+        native_report(&data, &native, 3, |frame, parts| {
+            assert_eq!(
+                Payload::native(frame, parts, layout).err(),
+                Some(Error::TransformedBody)
+            );
+            Ok(())
+        })?;
+        data[offset] &= !mask;
+    }
+    native[9] ^= 1;
+    native_report(&data, &native, 3, |frame, parts| {
+        assert_eq!(
+            Payload::native(frame, parts, layout).err(),
+            Some(Error::Header)
+        );
+        Ok(())
+    })?;
     Ok(())
 }

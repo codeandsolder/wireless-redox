@@ -16,6 +16,7 @@ typedef uint64_t u64;
 typedef uint16_t __le16;
 typedef uint32_t __le32;
 typedef uint64_t __le64;
+#define ETH_ALEN 6
 #define __packed __attribute__((packed))
 #define BIT(x) (UINT32_C(1) << (x))
 #define GENMASK(high, low) ((UINT32_MAX >> (31 - (high))) & (UINT32_MAX << (low)))
@@ -218,6 +219,58 @@ static void mpdu_vectors(void)
             RX_MSDU_END_INFO13_A_MSDU_ERROR | RX_MSDU_END_INFO13_OVERFLOW_ERR |
             RX_MSDU_END_INFO13_MSDU_LEN_ERR | RX_MSDU_END_INFO13_MPDU_LEN_ERR));
         puts("");
+    }
+}
+
+/* Full original QCN9274-family MPDU-start structure. The monitor
+ * TLV and normal receive descriptor share these header field offsets.
+ * Independently check every validity mask for all data MAC layouts.
+ */
+static void header_vectors(void)
+{
+    const u16 controls[] = {0x0008, 0x0108, 0x0208, 0x0308,
+                            0x0088, 0x0188, 0x0288, 0x0388,
+                            0x8088, 0x8188, 0x8288, 0x8388};
+    for (u32 kind = 0; kind < sizeof(controls) / sizeof(controls[0]); kind++) {
+        for (u32 mask = 0; mask < 512; mask++) {
+            struct rx_mpdu_start_qcn9274 start;
+            fill_words(&start, sizeof(start), kind * 512 + mask);
+            start.info4 = htole32((le32toh(start.info4) & ~UINT32_C(511)) | mask);
+            start.frame_ctrl = htole16(controls[kind]);
+            RAW(start.info4); RAW(start.info5); RAW(start.info6);
+            const u8 *fields = (const u8 *)&start + offsetof(struct rx_mpdu_start_qcn9274, frame_ctrl);
+            for (size_t i = 0; i < 36; i++)
+                printf("%02x", fields[i]);
+            putchar(' ');
+            const bool four = (controls[kind] & 0x300) == 0x300;
+            const bool qos = (controls[kind] & 0x80) != 0;
+            const bool ht = qos && (controls[kind] & 0x8000);
+            u32 required = RX_MPDU_START_INFO4_MPDU_FCTRL_VALID |
+                           RX_MPDU_START_INFO4_MPDU_DUR_VALID |
+                           RX_MPDU_START_INFO4_MAC_ADDR1_VALID |
+                           RX_MPDU_START_INFO4_MAC_ADDR2_VALID |
+                           RX_MPDU_START_INFO4_MAC_ADDR3_VALID |
+                           RX_MPDU_START_INFO4_MPDU_SEQ_CTRL_VALID;
+            if (four) required |= RX_MPDU_START_INFO4_MAC_ADDR4_VALID;
+            if (qos) required |= RX_MPDU_START_INFO4_MPDU_QOS_CTRL_VALID;
+            if (ht) required |= RX_MPDU_START_INFO4_MPDU_HT_CTRL_VALID;
+            if ((mask & required) != required) {
+                puts("none");
+                continue;
+            }
+            const size_t base = four ? 30 : 24;
+            for (size_t i = 0; i < base; i++)
+                printf("%02x", fields[i]);
+            if (qos) {
+                const u8 *q = (const u8 *)&start + offsetof(struct rx_mpdu_start_qcn9274, qos_ctrl);
+                for (size_t i = 0; i < 2; i++) printf("%02x", q[i]);
+            }
+            if (ht) {
+                const u8 *h = (const u8 *)&start + offsetof(struct rx_mpdu_start_qcn9274, ht_ctrl);
+                for (size_t i = 0; i < 4; i++) printf("%02x", h[i]);
+            }
+            puts("");
+        }
     }
 }
 
@@ -503,6 +556,7 @@ int main(void)
     status_vectors();
     telemetry_vectors();
     mpdu_vectors();
+    header_vectors();
     usig_vectors();
     eht_vectors();
     mru_vectors();

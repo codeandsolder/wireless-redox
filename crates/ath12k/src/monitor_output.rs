@@ -3,7 +3,7 @@
 //!
 //! Raw captures are not parsed as ordinary network RX: corrupt MAC headers
 //! and failed FCS frames are intentionally preserved. Non-raw captures
-//! remain in their original hardware format until reconstruction is possible.
+//! require independently qualified layout and complete original MAC evidence.
 
 use wireless_ieee80211::{
     channel::{Band, Channel},
@@ -11,9 +11,10 @@ use wireless_ieee80211::{
 };
 
 use crate::{
+    monitor_capture::{self, NativeLayout, Payload},
     monitor_eht::{self, Allocation},
     monitor_he,
-    monitor_mpdu::Frame,
+    monitor_mpdu::{Frame, Parts},
     monitor_telemetry::{self, Common, Signals, UserPhy},
     rx_decap::Format,
 };
@@ -60,6 +61,8 @@ pub struct Policy {
     pub fcs: Fcs,
     /// RSSI conversion, if known for this radio and epoch.
     pub signal: Signal,
+    /// Independently qualified native-Wi-Fi layout; absent until measured.
+    pub native: Option<NativeLayout>,
 }
 
 /// Header generation failure does not invalidate the original DMA capture.
@@ -67,6 +70,8 @@ pub struct Policy {
 pub enum Error {
     /// Hardware-decapped bytes cannot be labeled an original 802.11 frame.
     Decapped,
+    /// Original scatter or reconstruction evidence is insufficient.
+    Capture(monitor_capture::Error),
     /// FCS provenance is required for an unambiguous output packet.
     UnknownFcs,
     /// An included FCS requires at least four captured bytes.
@@ -246,6 +251,48 @@ fn eht(
     }
 }
 
+/// Complete qualified output. The original captured scatter remains
+/// available independently, including when reconstruction is rejected.
+#[derive(Clone, Copy, Debug)]
+pub struct Capture<'a> {
+    /// Radiotap prefix, encoded into caller storage.
+    pub radiotap: &'a [u8],
+    /// Checked raw or header-restored MAC view.
+    pub payload: Payload<'a>,
+}
+
+/// Prepare a radiotap/MAC view without copying captured payload bodies.
+///
+/// # Errors
+/// Unqualified native layout, irreversible body transformation, inconsistent
+/// header/length evidence or insufficient prefix storage.
+pub fn prepare<'a>(
+    frame: Frame,
+    parts: &'a dyn Parts,
+    telemetry: Option<monitor_telemetry::Report<'_>>,
+    policy: Policy,
+    output: &'a mut [u8],
+) -> Result<Capture<'a>, Error> {
+    let (payload, fcs) = match frame.format {
+        Some(Format::Raw) => (
+            Payload::raw(frame, parts).map_err(Error::Capture)?,
+            policy.fcs,
+        ),
+        Some(Format::NativeWifi) => {
+            let layout = policy
+                .native
+                .ok_or(Error::Capture(monitor_capture::Error::Unqualified))?;
+            (
+                Payload::native(frame, parts, layout).map_err(Error::Capture)?,
+                layout.fcs,
+            )
+        }
+        _ => return Err(Error::Decapped),
+    };
+    let radiotap = encode_prefix(frame, telemetry, fcs, payload.len(), policy.signal, output)?;
+    Ok(Capture { radiotap, payload })
+}
+
 /// Encode the radiotap prefix of a raw capture, leaving all original scatter
 /// payloads untouched. Missing or conflicting PHY evidence omits fields.
 ///
@@ -261,8 +308,26 @@ pub fn encode<'a>(
     if frame.format != Some(Format::Raw) {
         return Err(Error::Decapped);
     }
-    let mut flags = match policy.fcs {
-        Fcs::Included if frame.bytes >= 4 => radiotap::FCS,
+    encode_prefix(
+        frame,
+        telemetry,
+        policy.fcs,
+        frame.bytes,
+        policy.signal,
+        output,
+    )
+}
+
+fn encode_prefix<'a>(
+    frame: Frame,
+    telemetry: Option<monitor_telemetry::Report<'_>>,
+    fcs: Fcs,
+    bytes: usize,
+    signal_policy: Signal,
+    output: &'a mut [u8],
+) -> Result<&'a [u8], Error> {
+    let mut flags = match fcs {
+        Fcs::Included if bytes >= 4 => radiotap::FCS,
         Fcs::Included => return Err(Error::ShortFcs),
         Fcs::Stripped => 0,
         Fcs::Unknown => return Err(Error::UnknownFcs),
@@ -317,10 +382,10 @@ pub fn encode<'a>(
         _ => None,
     }
     .unwrap_or_default();
-    let signal = phy.and_then(|phy| policy.signal.dbm(phy.rssi)).or_else(|| {
+    let signal = phy.and_then(|phy| signal_policy.dbm(phy.rssi)).or_else(|| {
         // Combined RSSI is not reliable for MU receptions.
         phy.filter(|phy| phy.reception == 0)?;
-        policy.signal.dbm(common.rssi?.combined)
+        signal_policy.dbm(common.rssi?.combined)
     });
     let ampdu = stats
         .filter(|stats| stats.fcs_ok.saturating_add(stats.fcs_error) > 1)
