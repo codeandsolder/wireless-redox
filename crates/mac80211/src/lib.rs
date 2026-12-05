@@ -5,6 +5,7 @@
 #![no_std]
 #![deny(missing_docs)]
 
+pub mod ap;
 pub mod bip;
 pub mod pmf;
 pub mod reorder;
