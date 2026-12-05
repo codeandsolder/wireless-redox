@@ -60,6 +60,12 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    /// Original firmware epoch which supplied the owned inventory.
+    #[must_use = "validate the live inventory against its original device"]
+    pub const fn epoch(self) -> Epoch {
+        self.epoch
+    }
+
     /// Recover the borrowed configuration from the original retained
     /// firmware image without reissuing capability or EEPROM commands.
     ///

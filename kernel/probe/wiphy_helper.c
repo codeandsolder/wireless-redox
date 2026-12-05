@@ -288,7 +288,8 @@ static const struct cfg80211_ops redox_mixed_ops = {
 
 int wireless_redox_wiphy_alloc(struct device *parent, const u8 *mac,
 			       const void *owner, const struct redox_radio_ops *ops,
-			       u8 roles, u8 scan_ssids, u16 scan_ie,
+			       u8 roles, u32 tx_antennas, u32 rx_antennas,
+			       u8 scan_ssids, u16 scan_ie,
 			       bool random_scan, struct wiphy **output);
 int wireless_redox_wiphy_band(struct wiphy *wiphy, u8 band,
 			      const struct redox_channel *channels, u32 count,
@@ -323,7 +324,8 @@ static const enum nl80211_band redox_bands[] = {
 
 int wireless_redox_wiphy_alloc(struct device *parent, const u8 *mac,
 			       const void *owner, const struct redox_radio_ops *ops,
-			       u8 roles, u8 scan_ssids, u16 scan_ie,
+			       u8 roles, u32 tx_antennas, u32 rx_antennas,
+			       u8 scan_ssids, u16 scan_ie,
 			       bool random_scan, struct wiphy **output)
 {
 	struct redox_radio *radio;
@@ -331,7 +333,7 @@ int wireless_redox_wiphy_alloc(struct device *parent, const u8 *mac,
 	int i;
 
 	*output = NULL;
-	if (!is_valid_ether_addr(mac) || !roles || roles & ~0x1f)
+	if (!is_valid_ether_addr(mac) || !roles || roles & ~0x1f || !tx_antennas || !rx_antennas)
 		return -EINVAL;
 	wiphy = wiphy_new(roles & BIT(4) ?
 			(roles & 0xf ? &redox_mixed_ops : &redox_monitor_ops) :
@@ -346,6 +348,8 @@ int wireless_redox_wiphy_alloc(struct device *parent, const u8 *mac,
 	for (i = 0; i < ARRAY_SIZE(redox_roles); i++)
 		if (roles & BIT(i))
 			wiphy->interface_modes |= BIT(redox_roles[i]);
+	wiphy->available_antennas_tx = tx_antennas;
+	wiphy->available_antennas_rx = rx_antennas;
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 	wiphy->max_scan_ssids = scan_ssids;
 	wiphy->max_scan_ie_len = scan_ie;

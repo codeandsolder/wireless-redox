@@ -14,6 +14,7 @@ use crate::{
     device_config::{Config, POWER_LIMIT},
     mcu::{Command, Operation, Response},
     power::{self, Rates},
+    profile::Width,
     session::{Epoch, Reply},
     transport::{self, Link, SessionTransport},
 };
@@ -191,6 +192,7 @@ pub struct Table {
     rules: [Rule; clc::MAX_REG_RULES],
     rule_count: usize,
     signed_required: bool,
+    hardware_width: Width,
     generation: Option<Generation>,
 }
 
@@ -210,6 +212,7 @@ impl Table {
             rules: [EMPTY; clc::MAX_REG_RULES],
             rule_count: 0,
             signed_required: false,
+            hardware_width: Width::Mhz20,
             generation: None,
         }
     }
@@ -275,6 +278,8 @@ impl Table {
     ) -> Result<(), Error> {
         self.entries.fill(None);
         self.sku_ceiling.fill(-127);
+        let width = Width::from_firmware(caps.phy.max_bw).ok_or(Error::Geometry)?;
+        self.hardware_width = width;
         for (index, host) in policy.channels.iter().enumerate() {
             let channel = host.channel;
             if host.flags & f::DISABLED != 0
@@ -297,7 +302,14 @@ impl Table {
             let mut flags = host.flags
                 | restriction.flags
                 | width_flags(restriction.bandwidth)
-                | f::NO_320
+                | width
+                    .min(if channel.band == Band::Ghz2 {
+                        Width::Mhz40
+                    } else {
+                        Width::Mhz160
+                    })
+                    .restrictions()
+                | if caps.phy.supports_he() { 0 } else { f::NO_HE }
                 | if eht { 0 } else { f::NO_EHT };
             if flags & f::INDOOR_ONLY != 0 && policy.environment != Environment::Indoor {
                 continue;
@@ -325,7 +337,7 @@ impl Table {
     }
 
     fn segment(&self, center: Channel, width: u32, environment: Environment) -> Option<Segment> {
-        if !valid_center(center, width) {
+        if width > self.hardware_width.mhz() || !valid_center(center, width) {
             return None;
         }
         let freq = center.frequency_khz()?;
@@ -565,6 +577,21 @@ const fn width_flags(bandwidth: u32) -> u32 {
     flags
 }
 
+/// Iterate the exact native primary-channel inventory in firmware order.
+/// This is physical geometry, not an RF permit.
+pub fn primary_channels(band: Band) -> impl Iterator<Item = Channel> {
+    // Invert the canonical primary_index mapping without allocating a table.
+    let (start, end) = match band {
+        Band::Ghz2 => (1, 14),
+        Band::Ghz5 => (36, 177),
+        Band::Ghz6 => (1, 233),
+        _ => (1, 0),
+    };
+    (start..=end)
+        .map(move |number| Channel { band, number })
+        .filter(|channel| primary(*channel))
+}
+
 fn primary_index(channel: Channel) -> Option<usize> {
     let n = usize::from(channel.number);
     match channel.band {
@@ -775,7 +802,7 @@ pub struct Regulatory {
     state: State,
     environment: Environment,
     streams: u8,
-    he: bool,
+    he: Option<Width>,
 }
 
 impl Regulatory {
@@ -788,7 +815,7 @@ impl Regulatory {
             state: State::Closed,
             environment: Environment::Any,
             streams: 0,
-            he: false,
+            he: None,
         }
     }
 
@@ -847,7 +874,16 @@ impl Regulatory {
         table.generation = Some(generation);
         self.environment = policy.environment;
         self.streams = config.capabilities.phy.nss();
-        self.he = config.capabilities.phy.he.is_some_and(|he| he != 0);
+        let phy = config.capabilities.phy;
+        self.he = if phy.supports_he() {
+            if phy.ldpc() {
+                Width::from_firmware(phy.max_bw)
+            } else {
+                Some(Width::Mhz20)
+            }
+        } else {
+            None
+        };
         self.state = State::Ready;
         Ok(generation)
     }
@@ -927,8 +963,12 @@ impl Regulatory {
         let forbidden = match phy {
             Phy::Cck => channel.control.band != Band::Ghz2 || segment.no_cck || width != 20,
             Phy::Ofdm => segment.flags & f::NO_OFDM != 0 || channel.control.band == Band::Ghz6,
-            Phy::He => !self.he || segment.flags & (f::NO_OFDM | f::NO_HE) != 0,
-            Phy::Eht => !self.he || segment.flags & (f::NO_OFDM | f::NO_HE | f::NO_EHT) != 0,
+            Phy::He | Phy::Eht => {
+                self.he
+                    .is_none_or(|max| width > max.for_he(channel.control.band).mhz())
+                    || segment.flags & (f::NO_OFDM | f::NO_HE) != 0
+                    || phy == Phy::Eht && segment.flags & f::NO_EHT != 0
+            }
         };
         if segment.access < access
             || access != Access::Listen
@@ -984,6 +1024,7 @@ impl<'a> Selection<'a> {
         if scratch < power::MAX_BATCH || scratch < 16 + MAX_CHANNELS * 8 {
             return Err(Error::Output);
         }
+        Width::from_firmware(config.capabilities.phy.max_bw).ok_or(Error::Geometry)?;
         let tables = config
             .clc
             .map_or([None; 2], |clc| [clc.power, clc.extended]);
@@ -1035,7 +1076,7 @@ impl<'a> Selection<'a> {
             return Err(Error::Output);
         }
         let eht = policy.eht
-            && config.capabilities.phy.eht.is_some_and(|eht| eht != 0)
+            && config.capabilities.phy.supports_eht()
             && !config
                 .clc
                 .and_then(|clc| clc.eht)

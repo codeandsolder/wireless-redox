@@ -1093,3 +1093,32 @@ The host lifecycle tests cover independent HTT unmap and WMI delete response
 ordering, publication rollback, cancellation, stale reservations and reset
 proof. Neither event embeds a host incarnation: ordered ingress and dependent
 owner drain are mandatory before firmware ID reuse.
+
+
+### MT7925 boot-derived wiphy profile
+
+`crates/mt7925/src/profile.rs` derives per-band PHY advertisement from the
+original NIC capability TLV plus explicit frontend qualifications. The
+vendor capability bandwidth encoding is documented in
+`include/nic_cmd_event.h` (`CAP_PHY_CAP`) and `include/wlan_lib.h` at
+[MediaTek vendor WLAN revision 2ba37a3](https://github.com/riverqh/moto-6878_mediatek_kernel_modules_connectivity_wlan_core_gen4m/tree/2ba37a3a43ffe0d086b3eb51796edee5437a64f1).
+It is not the channel-command bandwidth enumeration. Capability width
+0/1/2/3 maps to 20/40/80/160 MHz; 4/5/6 are wider modes projected onto the
+native contiguous 160 MHz ceiling. `mt7925/main.c`, `mt7925/init.c`,
+`mac80211.c`, `mt76.h`, and `mt76_connac_mac.c` at the pinned mt76 revision
+supply the reference feature and rate inventory. The native profile
+narrows that inventory by actual width, streams, mode, role and coding
+flags; reserved unused MCS/bandwidth fields and unsupported wide modes
+are not advertised. The 2.4 GHz HE PPE uses two RU groups at 40 MHz,
+5/6 GHz four at 160 MHz; narrower profiles generate the exact bit-packed
+subset rather than copying the full-width record.
+
+`scripts/mt7925-profile-parity.sh` hash-checks and extracts the original
+C inventory and fixed-rate/PPE helpers. It compares all 101 primary
+channels (frequency and power), 12 rates, 12 programmed fixed-rate
+slots and 12 stock-width PPE records. Rust tests additionally exercise
+896 width/stream combinations, all 16 directional coding bitmaps,
+qualified roles and mode absence, and the actual firmware-backed
+regulatory transition/permission matrix. The C harness suppresses the
+original signed/unsigned loop comparison warning only; it does not edit
+the extracted functions.

@@ -238,8 +238,10 @@ impl Boot {
             const DATA1: Address = Address::Physical(0x820d_43bc);
             // MT_TX_RATE_MODE=bits 9:6, MT_TX_RATE_IDX=bits 5:0.
             // CCK mode zero; OFDM mode one.
-            for (index, rate) in (14u32..).zip([0, 1, 2, 3, 75, 79, 74, 78, 73, 77, 72, 76]) {
-                regs.write(DATA0, rate).map_err(Error::Register)?;
+            for (index, rate) in (u32::from(crate::legacy::FIRST_SLOT)..).zip(crate::legacy::RATES)
+            {
+                regs.write(DATA0, rate.fixed_word())
+                    .map_err(Error::Register)?;
                 regs.write(DATA1, 1 << 6).map_err(Error::Register)?;
                 regs.write(CONTROL, (1 << 31) | (1 << 16) | index)
                     .map_err(Error::Register)?;

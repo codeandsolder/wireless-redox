@@ -589,10 +589,9 @@ fn qualify_rf(
     let required = if let Some(rate) = frame.fixed {
         // Native startup installs the reference legacy rate table 14..25.
         // Other indices have no proven programming/PHY authority here.
-        let index = match rate {
-            14..=17 => 0,
-            18..=25 => 1,
-            _ => return Err(Error::Radio),
+        let index = match crate::legacy::fixed(rate).ok_or(Error::Radio)?.modulation {
+            crate::legacy::Modulation::Cck => 0,
+            crate::legacy::Modulation::Ofdm => 1,
         };
         if !allowed[index] {
             return Err(Error::Radio);

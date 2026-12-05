@@ -135,15 +135,22 @@ impl<P: htc::Protocol> Registered<P> {
         }
         // Validate that every advertised channel actually belongs to the
         // selected PHY's physical band. This is not regulatory authority.
+        let mut tx_antennas = 0;
+        let mut rx_antennas = 0;
         for band in profile.bands {
             for channel in band.channels {
                 let channel = channel.channel()?;
                 let mhz = channel.frequency_khz().ok_or(EINVAL)? / 1000;
                 let limits = radio.band(channel.band).ok_or(EINVAL)?;
+                tx_antennas |= limits.tx_chains;
+                rx_antennas |= limits.rx_chains;
                 if !limits.contains(mhz) || limits.streams().is_none() {
                     return Err(EINVAL);
                 }
             }
+        }
+        if profile.tx_antennas != tx_antennas || profile.rx_antennas != rx_antennas {
+            return Err(EINVAL);
         }
         let streams = |band| radio.band(band).and_then(|limits| limits.streams());
         let absent = Streams { tx: 0, rx: 0 };

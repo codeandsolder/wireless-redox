@@ -66,6 +66,24 @@ impl Phy {
         self.nss
     }
 
+    /// The original optional capability byte must explicitly enable HE.
+    #[must_use = "do not infer HE from the chip name"]
+    pub const fn supports_he(self) -> bool {
+        matches!(self.he, Some(flags) if flags & 1 != 0)
+    }
+
+    /// Bidirectional LDPC, required for wide HE and EHT payloads.
+    #[must_use = "bound wide PHY operation to the actual FEC inventory"]
+    pub const fn ldpc(self) -> bool {
+        self.coding[0] & 1 != 0 && self.coding[1] & 1 != 0
+    }
+
+    /// EHT additionally requires explicit EHT support, HE and LDPC.
+    #[must_use = "do not infer EHT from the chip name"]
+    pub const fn supports_eht(self) -> bool {
+        self.supports_he() && self.ldpc() && matches!(self.eht, Some(flags) if flags & 1 != 0)
+    }
+
     /// Mask of the reported spatial streams.
     #[must_use = "use the validated protocol value"]
     pub const fn antenna_mask(self) -> u8 {
