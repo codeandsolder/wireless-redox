@@ -232,3 +232,186 @@ fn actual_dtim_group_owner_survives_rf_revoke_and_stop() -> Test {
     );
     Ok(())
 }
+
+type OwnedLink = ApLink<Box<rf::Grant>, Box<[u8; 38]>>;
+
+fn announce(
+    reg: &mut inv::Registry<'_, inv::Profile<'static>>,
+    rf: &mut rf::Owner<'_, rf::Policy<'_>>,
+    link: &mut OwnedLink,
+    binding: Binding,
+    activation: inv::Activation,
+    old: &rf::Grant,
+) -> Test<(
+    wireless_cfg80211::runtime::ap::SwitchBinding,
+    wireless_cfg80211::runtime::ap::Change,
+    rf::Grant,
+)> {
+    use wireless_cfg80211::runtime::ap::{Change, ProposedSwitch};
+    let channel = check(rf::ChannelDef::new(
+        wireless_ieee80211::channel::Channel {
+            band: CH.band,
+            number: 44,
+        },
+        rf::Width::Mhz20,
+        5_220_000,
+        None,
+        0,
+    ))?;
+    let (retune, new) = check(rf.begin_retune(
+        rf::Request {
+            channel,
+            ..old.request
+        },
+        5,
+    ))?;
+    let change = Change {
+        inventory: check(reg.begin_change(activation.interface().wiphy()))?,
+        rf: retune,
+    };
+    check(reg.stage_change(
+        change.inventory,
+        binding.inventory(),
+        inv::ChannelConfig {
+            channel: Some(wireless_cfg80211::runtime::station::channel_use(&new)),
+            beacon_interval: Some(100),
+        },
+    ))?;
+    check(reg.prepare_change(change.inventory))?;
+    let target = Target {
+        interface: check(reg.resolve(
+            NS,
+            inv::Selector {
+                wdev: Some(activation.interface().wire().get()),
+                ..inv::Selector::default()
+            },
+        ))?,
+        activation: Some(activation),
+    };
+    let mut head = [0; 38];
+    head[0] = 0x80;
+    head[32] = 100;
+    let beacon = start_request(target, &head, channel).beacon;
+    let request = ap::Switch {
+        target,
+        link: LinkTarget::Legacy,
+        channel,
+        count: 3,
+        block_tx: true,
+        during: beacon,
+        after: beacon,
+        offsets: &[],
+        probe_offsets: &[],
+    };
+    let proposed = ProposedSwitch {
+        change,
+        config: mac::lifecycle::Switch {
+            target: Configuration {
+                channel: Box::new(new),
+                template: Box::new(head),
+                dtim_period: NonZeroU8::MIN,
+                beacon_owner: BeaconOwner::Host,
+                group_owner: GroupOwner::Host,
+            },
+            announcement: Some(Box::new(head)),
+            count: 3,
+            block_tx: true,
+        },
+    };
+    let switch = check(binding.announce(reg, rf, link, &request, proposed, 5))?;
+    Ok((switch, change, new))
+}
+
+fn countdown(
+    reg: &inv::Registry<'_, inv::Profile<'static>>,
+    rf: &mut rf::Owner<'_, rf::Policy<'_>>,
+    link: &mut OwnedLink,
+    binding: Binding,
+    switch: wireless_cfg80211::runtime::ap::SwitchBinding,
+) -> Test {
+    for (count, now) in [(2, 6), (1, 7)] {
+        assert_eq!(link.announcement_count(), Some(count));
+        let beacon = check(link.clock_mut().ok_or("clock")?.reserve(false))?;
+        check(binding.publish_beacon(reg, rf, link, beacon, now))?;
+        check(link.clock_mut().ok_or("clock")?.complete(beacon, true))?;
+        check(link.announcement_transmitted(switch.announcement(), beacon, count))?;
+    }
+    assert_eq!(link.phase(), Phase::SwitchReady);
+    Ok(())
+}
+
+#[test]
+fn csa_waits_for_real_beacons_and_physical_context_retirement() -> Test {
+    let mut authority = rf_authority()?;
+    let mut rf = authority.owner();
+    let old = initiate(&mut rf)?;
+    let mut inventory = inventory()?;
+    let mut reg = inventory.registry();
+    let (activation, id) = publish_role(&mut reg, &old, Role::Ap)?;
+    let (mut ap, native, binding) = start(&reg, &mut rf, activation, &old)?;
+    let link = check(ap.link_mut(native))?;
+    let (switch, change, new) = announce(&mut reg, &mut rf, link, binding, activation, &old)?;
+    assert!(!link.data_allowed());
+    assert!(switch.reserve(&reg, &mut rf, link, 5).is_err());
+    assert!(rf.validate(new.ticket, true, 5).is_err());
+    countdown(&reg, &mut rf, link, binding, switch)?;
+    let ticket = check(switch.reserve(&reg, &mut rf, link, 8))?;
+    assert_eq!(
+        switch.publish(&reg, &mut rf, link, ticket, 8),
+        Err(Error::BUSY)
+    );
+    check(rf.arm_retune(change.rf, 9))?;
+    assert!(rf.prepare_retune(change.rf, 9).is_err());
+    check(rf.release_after_drain(old.ticket, None, 10))?;
+    check(rf.prepare_retune(change.rf, 11))?;
+    check(switch.publish(&reg, &mut rf, link, ticket, 12))?;
+    assert!(switch.complete(&reg, &mut rf, link, ticket, 12).is_err());
+    check(rf.commit_retune(change.rf, 13))?;
+    assert!(switch.complete(&reg, &mut rf, link, ticket, 13).is_err());
+    check(reg.commit_change(change.inventory))?;
+    let retired = check(switch.complete(&reg, &mut rf, link, ticket, 14))?;
+    assert_eq!(*retired.active.ok_or("original")?.channel, old);
+    assert!(retired.template.is_some());
+    assert!(link.data_allowed());
+    assert_eq!(check(binding.validate(&reg, &mut rf, link, 15))?, &new);
+    assert_eq!(
+        check(reg.live_link(id))?.channel,
+        Some(wireless_cfg80211::runtime::station::channel_use(&new))
+    );
+    assert!(switch.fault(link).is_err());
+    Ok(())
+}
+
+#[test]
+fn csa_cancel_and_irreversible_failure_preserve_original_owners() -> Test {
+    let mut authority = rf_authority()?;
+    let mut rf = authority.owner();
+    let old = initiate(&mut rf)?;
+    let mut inventory = inventory()?;
+    let mut reg = inventory.registry();
+    let (activation, _) = publish_role(&mut reg, &old, Role::Ap)?;
+    let (mut ap, native, binding) = start(&reg, &mut rf, activation, &old)?;
+    let link = check(ap.link_mut(native))?;
+    let (switch, change, _) = announce(&mut reg, &mut rf, link, binding, activation, &old)?;
+    let retained = check(switch.cancel(&reg, &mut rf, link, 5))?;
+    assert!(retained.announcement.is_some());
+    check(rf.cancel_retune(change.rf, 5))?;
+    check(reg.rollback_change_restored(change.inventory))?;
+    assert!(link.data_allowed());
+    let (switch, change, new) = announce(&mut reg, &mut rf, link, binding, activation, &old)?;
+    countdown(&reg, &mut rf, link, binding, switch)?;
+    let ticket = check(switch.reserve(&reg, &mut rf, link, 8))?;
+    check(rf.arm_retune(change.rf, 9))?;
+    check(rf.release_after_drain(old.ticket, None, 10))?;
+    check(rf.prepare_retune(change.rf, 11))?;
+    check(switch.publish(&reg, &mut rf, link, ticket, 12))?;
+    check(switch.fault(link))?;
+    assert_eq!(link.phase(), Phase::Faulted);
+    assert!(!link.data_allowed());
+    assert_eq!(*link.active().ok_or("old owner")?.channel, old);
+    assert_eq!(*link.csa().ok_or("replacement owner")?.target.channel, new);
+    assert!(switch.complete(&reg, &mut rf, link, ticket, 13).is_err());
+    check(rf.abandon_retune_fenced(change.rf, 14))?;
+    check(reg.fence_failed_change(change.inventory))?;
+    Ok(())
+}

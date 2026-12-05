@@ -39,7 +39,7 @@ type Inventory = inv::Authority<
     Vec<Option<inv::Link>>,
 >;
 type Rf =
-    rf::Authority<rf::Policy<'static>, [rf::DfsSlot; 1], [rf::GrantSlot; 4], [rf::NetworkSlot; 3]>;
+    rf::Authority<rf::Policy<'static>, [rf::DfsSlot; 2], [rf::GrantSlot; 4], [rf::NetworkSlot; 3]>;
 
 const NS: NonZeroU64 = NonZeroU64::MIN;
 const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
@@ -69,7 +69,7 @@ const PROFILE: inv::Profile<'static> = inv::Profile {
     software_roles: 0,
     combinations: &[],
 };
-const CHANNELS: [rf::RadioChannel; 1] = [rf::RadioChannel {
+const RADIO_CHANNEL: rf::RadioChannel = rf::RadioChannel {
     channel: CH,
     max_bw_khz: 20_000,
     ofdm_bw_khz: 20_000,
@@ -78,7 +78,17 @@ const CHANNELS: [rf::RadioChannel; 1] = [rf::RadioChannel {
     restrictions: rf::Restrictions::NONE,
     features: rf::RadioFeatures::RADAR,
     radar_regions: rf::DfsRegions::one(rf::DfsRegion::Etsi),
-}];
+};
+const CHANNELS: [rf::RadioChannel; 2] = [
+    RADIO_CHANNEL,
+    rf::RadioChannel {
+        channel: Channel {
+            band: Band::Ghz5,
+            number: 44,
+        },
+        ..RADIO_CHANNEL
+    },
+];
 const RULES: [rf::Rule; 1] = [rf::Rule {
     start_khz: 5_150_000,
     end_khz: 5_250_000,
@@ -104,7 +114,7 @@ fn nz(n: u64) -> Test<NonZeroU64> {
 }
 fn rf_authority() -> Test<Rf> {
     let history =
-        rf::History::fresh(NS, 0, [rf::DfsSlot::empty()]).map_err(|(e, _)| format!("{e:?}"))?;
+        rf::History::fresh(NS, 0, [rf::DfsSlot::empty(); 2]).map_err(|(e, _)| format!("{e:?}"))?;
     let policy = rf::Policy {
         channels: &CHANNELS,
         kernel: rf::Source::constraints(&RULES),
