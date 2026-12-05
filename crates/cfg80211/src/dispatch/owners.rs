@@ -851,7 +851,7 @@ fn stage_key<K: AsRef<[u8]>, A: wireless_mac80211::rx_security::Suite, const D: 
     if table.scope() != scope
         || !proposed
             .as_ref()
-            .is_some_and(|p| same_material(p.as_ref(), request.material.bytes()))
+            .is_some_and(|p| wireless_mac80211::crypto::equal(p.as_ref(), request.material.bytes()))
     {
         return Err(Error::INVALID);
     }
@@ -859,10 +859,6 @@ fn stage_key<K: AsRef<[u8]>, A: wireless_mac80211::rx_security::Suite, const D: 
     table
         .stage(index, suite, initial, proposed, retired)
         .map_err(key_error)
-}
-
-fn same_material(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
 /// Reserve removal by the exact key incarnation retained by the peer owner.

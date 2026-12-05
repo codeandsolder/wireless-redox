@@ -386,7 +386,6 @@ impl<P> Engine<P> {
     /// Incomplete or mixed fragment sequence, stale key, malformed extent,
     /// replay or Michael mismatch.
     pub fn finish<K: AsRef<[u8]>>(
-        &mut self,
         keys: &mut Keys<K>,
         opened: impl IntoIterator<Item = Opened>,
         first_frame: Frame<'_>,
@@ -463,7 +462,6 @@ impl<P> Engine<P> {
     /// # Errors
     /// Invalid/stale key, non-host TX scope, or malformed header.
     pub fn tx_michael<K: AsRef<[u8]>>(
-        &mut self,
         keys: &Keys<K>,
         epoch: KeyEpoch,
         frame: Frame<'_>,

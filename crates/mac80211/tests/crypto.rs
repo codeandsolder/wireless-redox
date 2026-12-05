@@ -216,7 +216,12 @@ fn failed_authentication_erases_spans_without_advancing_replay() -> Result<(), S
         Some(pn(0)?)
     );
     let spans: &[&[u8]] = &[&body1, &body2];
-    let admitted = check(engine.finish(&mut keys, [opened], frame, check(Span::new(spans))?))?;
+    let admitted = check(Engine::<Primitive>::finish(
+        &mut keys,
+        [opened],
+        frame,
+        check(Span::new(spans))?,
+    ))?;
     assert_eq!(admitted.proof.range(), (pn(1)?, pn(1)?));
     assert_eq!(admitted.payload_bytes, 5);
     assert!(matches!(
@@ -265,13 +270,15 @@ fn fragmented_ae_admission_is_all_or_nothing_and_epoch_bound() -> Result<(), Str
         &mut tag,
     ))?;
     assert!(matches!(
-        engine.finish(&mut keys, [incomplete], first, Span::linear(&body1)),
+        Engine::<Primitive>::finish(&mut keys, [incomplete], first, Span::linear(&body1)),
         Err(Error::Invalid)
     ));
     let opened = [opened1, opened2];
     let spans: &[&[u8]] = &[&body1, &body2];
     let plaintext = check(Span::new(spans))?;
-    let admitted = check(engine.finish(&mut keys, opened, first, plaintext))?;
+    let admitted = check(Engine::<Primitive>::finish(
+        &mut keys, opened, first, plaintext,
+    ))?;
     assert_eq!(admitted.proof.range(), (pn(10)?, pn(11)?));
     let late_header = header(0x4008, 0x120);
     let late_frame = check(Frame::parse(&late_header))?;
@@ -286,7 +293,7 @@ fn fragmented_ae_admission_is_all_or_nothing_and_epoch_bound() -> Result<(), Str
     let operation = check(keys.reprogram_quiesced(epoch.identity()))?;
     check(keys.finish_install(operation, Outcome::Accepted))?;
     assert!(matches!(
-        engine.finish(&mut keys, [late], late_frame, Span::linear(&body1)),
+        Engine::<Primitive>::finish(&mut keys, [late], late_frame, Span::linear(&body1)),
         Err(Error::Security(_))
     ));
     Ok(())
@@ -318,7 +325,7 @@ fn tkip_icv_is_not_michael_authentication() -> Result<(), String> {
     ))?;
     let spans: &[&[u8]] = &[&data, &mic];
     assert!(matches!(
-        engine.finish(&mut keys, [opened], frame, check(Span::new(spans))?),
+        Engine::<Primitive>::finish(&mut keys, [opened], frame, check(Span::new(spans))?),
         Err(Error::Michael(_))
     ));
     assert_eq!(check(keys.floor(epoch.identity(), Traffic::NonQos))?, None);
@@ -336,7 +343,12 @@ fn tkip_icv_is_not_michael_authentication() -> Result<(), String> {
         &mut crc.to_le_bytes(),
     ))?;
     let spans: &[&[u8]] = &[&data, &mic];
-    let admitted = check(engine.finish(&mut keys, [opened], frame, check(Span::new(spans))?))?;
+    let admitted = check(Engine::<Primitive>::finish(
+        &mut keys,
+        [opened],
+        frame,
+        check(Span::new(spans))?,
+    ))?;
     assert_eq!(admitted.payload_bytes, 4);
     assert_eq!(admitted.proof.range(), (pn(1)?, pn(1)?));
     let mut bad = [0; 4];
@@ -496,7 +508,12 @@ fn group_scope_requires_exact_link_incarnation() -> Result<(), String> {
     ));
     rx.link_generation = link;
     let opened = check(engine.open_mpdu(&keys, rx, frame, iv, &mut [&mut body], &mut tag))?;
-    let admitted = check(engine.finish(&mut keys, [opened], frame, Span::linear(&body)))?;
+    let admitted = check(Engine::<Primitive>::finish(
+        &mut keys,
+        [opened],
+        frame,
+        Span::linear(&body),
+    ))?;
     assert_eq!(admitted.proof.range(), (pn(1)?, pn(1)?));
     assert_eq!(
         check(keys.floor(epoch.identity(), Traffic::NonQos))?,
@@ -586,8 +603,13 @@ fn tkip_michael_uses_distinct_transmit_and_receive_keys() -> Result<(), String> 
     let bytes = header(0x4008, 0);
     let frame = check(Frame::parse(&bytes))?;
     let mut data = [1, 2, 3, 4];
-    let mut engine = Engine::new(Primitive::default());
-    let tx = check(engine.tx_michael(&keys, epoch, frame, Span::linear(&data)))?;
+    let engine = Engine::new(Primitive::default());
+    let tx = check(Engine::<Primitive>::tx_michael(
+        &keys,
+        epoch,
+        frame,
+        Span::linear(&data),
+    ))?;
     assert_eq!(
         tx,
         check(michael_mic([0x42; 8], frame, Span::linear(&data)))?
@@ -608,7 +630,12 @@ fn tkip_michael_uses_distinct_transmit_and_receive_keys() -> Result<(), String> 
         &mut crc.to_le_bytes(),
     ))?;
     let spans: &[&[u8]] = &[&data, &mic];
-    let admitted = check(engine.finish(&mut keys, [opened], frame, check(Span::new(spans))?))?;
+    let admitted = check(Engine::<Primitive>::finish(
+        &mut keys,
+        [opened],
+        frame,
+        check(Span::new(spans))?,
+    ))?;
     assert_eq!(admitted.payload_bytes, 4);
     Ok(())
 }
