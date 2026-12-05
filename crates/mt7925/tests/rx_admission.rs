@@ -57,7 +57,10 @@ const POLICY: Policy = Policy {
     role: Role::Station,
     four_address: false,
     direct_link_peer: false,
-    authorized: true,
+    port: wireless_mac80211::rx_data::Port {
+        authorized: true,
+        protocol: 0x888e,
+    },
     cleartext: Cleartext::Allowed,
     offload: Offload {
         translation: true,
@@ -572,7 +575,10 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
     };
     let ip = spec.packet(&ethernet(LOCAL, SOURCE, 0x0800, b"ip"))?;
     let blocked = Policy {
-        authorized: false,
+        port: wireless_mac80211::rx_data::Port {
+            authorized: false,
+            protocol: 0x888e,
+        },
         ..POLICY
     };
     let part = ip.part(LINK, blocked, &tables)?;
@@ -1196,5 +1202,42 @@ fn stale_ba_tickets_and_bar_cannot_release_new_association_state() -> Result<(),
     assert!(owner.disable_lane(next).is_err());
     check(owner.disable_lane(replacement))?;
     assert_eq!(releases.errors, []);
+    Ok(())
+}
+
+
+#[test]
+fn translated_delivery_uses_negotiated_control_port() -> Result<(), String> {
+    let mut pairwise = Keys::new(SCOPE, false);
+    let identity = install(&mut pairwise, Algorithm::Ccmp128, 0)?;
+    let mut tables = table(&mut pairwise);
+    let spec = Spec { translated: true, ..Spec::native(1, 1) };
+    let custom = Policy {
+        port: wireless_mac80211::rx_data::Port {
+            protocol: 0x88b5,
+            authorized: false
+        },
+        ..POLICY
+    };
+    for (number, protocol) in [(1, 0x888e), (2, 0x88b5)] {
+        let wire =
+            Spec { number, ..spec }.packet(&ethernet(LOCAL, SOURCE, protocol, b"control"))?;
+        let part = wire.part(LINK, custom, &tables)?;
+        let mut delivery = [None];
+        let _admitted = check(rx_admission::admit(
+            &[part],
+            LINK,
+            custom,
+            AggregateFormat::Plain,
+            &mut tables,
+            &mut delivery,
+        ))?;
+        if protocol == 0x88b5 {
+            assert_eq!(payload(&mut delivery[0], protocol)?, b"control");
+        } else {
+            assert!(delivery[0].is_none());
+        }
+    }
+    assert_eq!(floor(&tables, identity)?, Some(pn(2)?));
     Ok(())
 }

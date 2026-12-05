@@ -13,7 +13,7 @@ use wireless_ieee80211::{
     scatter::{self, Span},
 };
 use wireless_mac80211::{
-    rx_data::{self, Role},
+    rx_data::{self, Port, Role},
     rx_fragments::raw::Cipher,
 };
 
@@ -80,7 +80,7 @@ pub struct Admission {
     /// Whether this peer uses direct-link addressing.
     pub direct_link_peer: bool,
     /// Whether the controlled port permits normal data delivery.
-    pub authorized: bool,
+    pub port: Port,
     /// Cipher whose authentication and replay evidence has been established.
     pub verified_cipher: Cipher,
 }
@@ -153,7 +153,7 @@ pub struct Received<'a> {
     /// Whether the receive checksum evidence permits verified checksum delivery.
     pub checksum_verified: bool,
     admission: rx_data::Admission,
-    authorized: bool,
+    port: Port,
 }
 
 pub(crate) fn captured_header(metadata: Metadata) -> Result<([u8; 36], usize), Error> {
@@ -464,7 +464,7 @@ pub fn normalize_verified(
         payload,
         checksum_verified: checksum(metadata, format, payload),
         admission: policy,
-        authorized: admission.authorized,
+        port: admission.port,
     })
 }
 
@@ -500,9 +500,9 @@ impl<'a> Received<'a> {
                     header,
                     payload: body,
                 },
-                self.authorized,
+                self.port,
             )?,
-            Payload::Wireless(data) => data.delivery(self.admission, format, self.authorized)?,
+            Payload::Wireless(data) => data.delivery(self.admission, format, self.port)?,
         })
     }
 }

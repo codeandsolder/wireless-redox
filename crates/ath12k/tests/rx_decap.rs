@@ -22,7 +22,10 @@ const ADMISSION: Admission = Admission {
     local: BSSID,
     four_address: false,
     direct_link_peer: false,
-    authorized: true,
+    port: wireless_mac80211::rx_data::Port {
+        authorized: true,
+        protocol: 0x888e,
+    },
     verified_cipher: Cipher::Open,
 };
 
@@ -203,16 +206,21 @@ fn controlled_port_and_non_tunnel_llc_are_preserved() -> Result<(), String> {
         ))?)?;
         assert_eq!(header.protocol, expected);
         assert_eq!(body.len(), if expected == 11 { 11 } else { 3 });
-        let denied = Admission {
-            authorized: false,
-            ..ADMISSION
-        };
-        assert_eq!(
-            check(rx_decap::normalize_verified(metadata, span, denied))?
-                .deliveries(AggregateFormat::Plain)
-                .is_ok(),
-            expected == 0x888e
-        );
+        for control_protocol in [0x888e, 0x80f3] {
+            let denied = Admission {
+                port: wireless_mac80211::rx_data::Port {
+                    authorized: false,
+                    protocol: control_protocol,
+                },
+                ..ADMISSION
+            };
+            assert_eq!(
+                check(rx_decap::normalize_verified(metadata, span, denied))?
+                    .deliveries(AggregateFormat::Plain)
+                    .is_ok(),
+                expected == control_protocol
+            );
+        }
     }
     Ok(())
 }
@@ -272,7 +280,10 @@ fn raw_aggregate_delivery_filters_each_subframe_and_never_partially_validates() 
         let span = check(Span::new(&slices))?;
         for authorized in [false, true] {
             let admission = Admission {
-                authorized,
+                port: wireless_mac80211::rx_data::Port {
+                    authorized,
+                    protocol: 0x888e,
+                },
                 ..ADMISSION
             };
             let received = check(rx_decap::normalize_verified(metadata, span, admission))?;
@@ -357,7 +368,10 @@ fn mesh_delivery_retains_forwarding_metadata_and_never_delivers_on_closed_port()
         assert_eq!(eth.payload, Span::linear(b"mesh payload"));
         assert!(delivery.next().is_none());
         let denied = Admission {
-            authorized: false,
+            port: wireless_mac80211::rx_data::Port {
+                authorized: false,
+                protocol: 0x888e,
+            },
             ..admission
         };
         let received = check(rx_decap::normalize_verified(metadata, span, denied))?;
