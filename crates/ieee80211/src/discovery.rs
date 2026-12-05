@@ -2,6 +2,8 @@
 //! Borrowed beacon/probe-response observations, independent of association.
 //! Advertised capabilities and information elements are not authentication.
 
+pub mod mbssid;
+
 use crate::{
     element::{ElementError, ElementId, Elements},
     frame::Frame,
@@ -106,23 +108,7 @@ impl<'a> Observation<'a> {
             .split_first_chunk::<12>()
             .ok_or(Error::Truncated)?;
         let [t0, t1, t2, t3, t4, t5, t6, t7, i0, i1, c0, c1] = *fixed;
-        let mut ssid = Ssid::Missing;
-        for element in Elements::new(ies) {
-            let element = element?;
-            if element.id == ElementId::Standard(0) {
-                if ssid != Ssid::Missing {
-                    return Err(Error::DuplicateSsid);
-                }
-                if element.payload.len() > 32 {
-                    return Err(Error::InvalidSsid);
-                }
-                ssid = if element.payload.iter().all(|&b| b == 0) {
-                    Ssid::Hidden
-                } else {
-                    Ssid::Named(element.payload)
-                };
-            }
-        }
+        let ssid = ssid(ies)?;
         Ok(Self {
             kind,
             bssid,
@@ -135,4 +121,25 @@ impl<'a> Observation<'a> {
             ies,
         })
     }
+}
+
+fn ssid(ies: &[u8]) -> Result<Ssid<'_>, Error> {
+    let mut ssid = Ssid::Missing;
+    for element in Elements::new(ies) {
+        let element = element?;
+        if element.id == ElementId::Standard(0) {
+            if ssid != Ssid::Missing {
+                return Err(Error::DuplicateSsid);
+            }
+            if element.payload.len() > 32 {
+                return Err(Error::InvalidSsid);
+            }
+            ssid = if element.payload.iter().all(|&b| b == 0) {
+                Ssid::Hidden
+            } else {
+                Ssid::Named(element.payload)
+            };
+        }
+    }
+    Ok(ssid)
 }
