@@ -1,0 +1,792 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Station data/control-port TX admission and exact physical ownership.
+//!
+//! A radio shares one airtime scheduler across all admitted peers. A
+//! connection owns its pairwise key table; queued packets retain their
+//! original Ethernet owner, not a copied frame. A staged packet carries
+//! the exact route, key programming epoch and scheduler attempt until
+//! definite rollback or actual terminal retirement.
+
+use core::{num::NonZeroU64, ops::DerefMut};
+use wireless_ieee80211::msdu::EthernetHeader;
+
+use crate::{
+    mlme::{self, Admission, ConnectionId, RxLink},
+    rx_security::{KeyEpoch, Keys, Scope},
+    tx_scheduler::{
+        self as tx, Ac, Cancel, Completion, OwnerId, OwnerSlot, PacketSlot, Policy, QueueId,
+        QueueKey, QueueSlot, Receipt, Scheduler, Selection, StopReason, Ticket, Traffic,
+    },
+};
+
+/// Failed composition step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Foreign or retired connection, link, key, queue or physical attempt.
+    Stale,
+    /// The actual MLME association/port does not permit the traffic.
+    Admission,
+    /// The original Ethernet protocol or route is inconsistent.
+    Protocol,
+    /// No qualified live pairwise protection is available.
+    Protection,
+    /// Lower MAC scheduler error.
+    Queue(tx::Error),
+    /// Native MLME state transition error.
+    Mlme(mlme::Error),
+}
+
+impl From<tx::Error> for Error {
+    fn from(error: tx::Error) -> Self {
+        Self::Queue(error)
+    }
+}
+
+impl From<mlme::Error> for Error {
+    fn from(error: mlme::Error) -> Self {
+        Self::Mlme(error)
+    }
+}
+
+/// A rejected original packet, not a copied or partially mapped substitute.
+#[derive(Debug)]
+pub struct Rejected<P> {
+    /// Reason admission or cancellation failed.
+    pub reason: Error,
+    /// Original owner retained intact.
+    pub packet: P,
+}
+
+/// Negotiated security policy, determined from the accepted connection
+/// request and selected cipher, not from an arbitrary Ethernet packet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PortPolicy {
+    /// Negotiated control-port protocol.
+    pub ethertype: u16,
+    /// The original control-port-no-encrypt policy.
+    pub clear_control: bool,
+    /// Ordinary data requires pairwise protection.
+    pub protected_data: bool,
+}
+
+/// Exclusive owner of TX encryption and packet-number space.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyOwner {
+    /// Driver/firmware performs encryption and owns transmit PN.
+    Hardware,
+    /// Native MAC software crypto owns encryption and transmit PN.
+    Software,
+}
+
+/// Required packet protection as seen by physical staging.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Protection {
+    /// No encryption is permitted/required for this packet.
+    Clear,
+    /// Hardware must use the exact currently programmed key.
+    Hardware(KeyEpoch),
+    /// The host must use the exact software key and original ciphertext on retry.
+    Software(KeyEpoch),
+}
+
+/// One original peer and its pairwise security/airtime ownership.
+#[derive(Debug)]
+pub struct Peer<K> {
+    connection: ConnectionId,
+    lifetime: NonZeroU64,
+    owner: OwnerId,
+    policy: PortPolicy,
+    keys: Keys<K>,
+    selected_key: Option<KeyEpoch>,
+}
+
+impl<K> Peer<K> {
+    /// Exact MLME connection owning this peer.
+    #[must_use = "qualify operations by the original connection"]
+    pub const fn connection(&self) -> ConnectionId {
+        self.connection
+    }
+
+    /// Peer incarnation shared across its links and pairwise keys.
+    #[must_use = "retain the original peer lifetime"]
+    pub const fn lifetime(&self) -> NonZeroU64 {
+        self.lifetime
+    }
+
+    /// Shared scheduler owner (one AC deficit for all links).
+    #[must_use = "qualify scheduler accounting and drainage"]
+    pub const fn owner(&self) -> OwnerId {
+        self.owner
+    }
+
+    /// Actual pairwise key owner.
+    #[must_use = "validate the original programming epoch"]
+    pub const fn keys(&self) -> &Keys<K> {
+        &self.keys
+    }
+
+    /// Program or retire keys through their existing native transactions.
+    /// The caller serializes those operations with physical TX.
+    pub const fn keys_mut(&mut self) -> &mut Keys<K> {
+        &mut self.keys
+    }
+
+    /// Select a definitively installed transmit key, or clear selection.
+    /// Never select a staged, failed, or receive-only key.
+    ///
+    /// # Errors
+    /// The selected key is not live or not qualified for TX.
+    pub fn select_key(&mut self, index: Option<u8>) -> Result<(), Error> {
+        if self.keys.receive_only() {
+            return Err(Error::Protection);
+        }
+        self.selected_key = index
+            .map(|i| self.keys.epoch(i).ok_or(Error::Protection))
+            .transpose()?;
+        Ok(())
+    }
+
+    fn key(&self) -> Result<Option<KeyEpoch>, Error> {
+        if let Some(epoch) = self.selected_key {
+            self.keys
+                .check_epoch(epoch)
+                .map_err(|_| Error::Protection)?;
+        }
+        Ok(self.selected_key)
+    }
+
+    fn protection(&self, control: bool) -> Result<Protection, Error> {
+        if control && self.policy.clear_control {
+            return Ok(Protection::Clear);
+        }
+        let key = self.key()?;
+        match key {
+            Some(epoch) if self.keys.software_tx() => Ok(Protection::Software(epoch)),
+            Some(epoch) => Ok(Protection::Hardware(epoch)),
+            None if control || !self.policy.protected_data => Ok(Protection::Clear),
+            None => Err(Error::Protection),
+        }
+    }
+
+    /// Request authorization only through the live MLME and selected key
+    /// owner. An open request is not a driver acknowledgment.
+    ///
+    /// # Errors
+    /// Foreign connection, missing required protection or invalid MLME phase.
+    pub fn port(
+        &self,
+        station: &mut mlme::Station,
+        open: bool,
+        now: u64,
+    ) -> Result<mlme::Effect, Error> {
+        if station.current() != Some(self.connection) {
+            return Err(Error::Stale);
+        }
+        if open {
+            self.protection(false)?;
+        }
+        station.port(self.connection, open, now).map_err(Into::into)
+    }
+
+    fn check(&self, station: &mlme::Station, route: Route) -> Result<(), Error> {
+        if self.owner != route.owner
+            || self.connection != route.source.connection
+            || station.current() != Some(self.connection)
+        {
+            return Err(Error::Stale);
+        }
+        let request = station.request(self.connection).ok_or(Error::Stale)?;
+        if request.peer_lifetime != self.lifetime
+            || request
+                .target
+                .link(route.source.id)
+                .is_none_or(|link| link.lifetime != route.source.lifetime)
+            || request.target.mld() != route.link.is_some()
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    fn admit(&self, station: &mlme::Station, route: Route) -> Result<Protection, Error> {
+        self.check(station, route)?;
+        let control = route.control();
+        match station.admission(route.source) {
+            Admission::Data => (),
+            Admission::ControlPort if control => (),
+            _ => return Err(Error::Admission),
+        }
+        self.protection(control)
+    }
+}
+
+/// Exact native route, produced only by registering a queue for the actual
+/// MLME topology. Legacy and explicit MLD zero never alias.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Route {
+    owner: OwnerId,
+    queue: QueueId,
+    source: RxLink,
+    link: Option<u8>,
+    traffic: Traffic,
+}
+
+impl Route {
+    /// Shared scheduler owner of this station.
+    #[must_use = "route accounting to the exact original peer"]
+    pub const fn owner(self) -> OwnerId {
+        self.owner
+    }
+
+    /// Original scheduler queue.
+    #[must_use = "use the exact registered queue"]
+    pub const fn queue(self) -> QueueId {
+        self.queue
+    }
+
+    /// Original MLME connection and physical link incarnation.
+    #[must_use = "qualify against the original link before publication"]
+    pub const fn source(self) -> RxLink {
+        self.source
+    }
+
+    /// IEEE link identifier, or None for a legacy link.
+    #[must_use = "distinguish legacy from explicit link zero"]
+    pub const fn link(self) -> Option<u8> {
+        self.link
+    }
+
+    /// Original traffic class.
+    #[must_use = "use the original data or control-port classification"]
+    pub const fn traffic(self) -> Traffic {
+        self.traffic
+    }
+
+    /// Whether this route carries the negotiated control protocol.
+    #[must_use = "apply separate control-port admission"]
+    pub const fn control(self) -> bool {
+        matches!(self.traffic, Traffic::ControlPort(_))
+    }
+
+    const fn key(self) -> QueueKey {
+        QueueKey {
+            owner: self.owner,
+            link: self.link,
+            traffic: self.traffic,
+        }
+    }
+}
+
+/// Original queue owner and immutable classification metadata.
+#[derive(Debug)]
+pub struct Packet<P> {
+    route: Route,
+    packet: P,
+}
+
+impl<P> Packet<P> {
+    /// Exact registered queue and link.
+    #[must_use = "retain the original route across staging"]
+    pub const fn route(&self) -> Route {
+        self.route
+    }
+
+    /// Borrow the original packet owner.
+    #[must_use = "inspect the original owner without copying it"]
+    pub const fn packet(&self) -> &P {
+        &self.packet
+    }
+
+    /// Dispose of a drained original packet outside the serialization lock.
+    #[must_use = "retire the original packet owner"]
+    pub fn into_packet(self) -> P {
+        self.packet
+    }
+}
+
+/// Private scheduler reservation, retained even on definite staging failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Reservation {
+    route: Route,
+    ticket: Ticket,
+}
+
+impl Reservation {
+    /// Exact route retained by the private packet.
+    #[must_use = "revalidate the original route"]
+    pub const fn route(self) -> Route {
+        self.route
+    }
+}
+
+/// Selected packet removed from the software queue, but not published.
+#[derive(Debug)]
+#[must_use = "stage the original packet or cancel its exact reservation"]
+pub struct Reserved<P> {
+    reservation: Reservation,
+    packet: P,
+}
+
+impl<P> Reserved<P> {
+    /// Move the original packet and receipt into the hardware staging owner.
+    #[must_use = "retain both owners through DMA staging"]
+    pub fn into_parts(self) -> (P, Reservation) {
+        (self.packet, self.reservation)
+    }
+}
+
+/// Exact physical publication attempt and required security programming.
+///
+/// Copying this metadata into descriptors does not duplicate packet ownership.
+/// Only the original terminal owner discharges its receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "retain through definite rollback or terminal retirement"]
+pub struct Publication {
+    reservation: Reservation,
+    receipt: Receipt,
+    protection: Protection,
+}
+
+impl Publication {
+    /// Original qualified packet route.
+    #[must_use = "use the original station/link"]
+    pub const fn route(self) -> Route {
+        self.reservation.route
+    }
+
+    /// Exact encryption mode and key programming epoch for this attempt.
+    #[must_use = "apply the qualified encryption mode and key"]
+    pub const fn protection(self) -> Protection {
+        self.protection
+    }
+}
+
+/// Radio-wide owner of native TX queues. Storage is provided by the caller.
+#[derive(Debug)]
+pub struct Radio<P, O, Q, S> {
+    scheduler: Scheduler<Packet<P>, O, Q, S>,
+}
+
+impl<P, O, Q, S> Radio<P, O, Q, S>
+where
+    O: DerefMut<Target = [OwnerSlot]>,
+    Q: DerefMut<Target = [QueueSlot]>,
+    S: DerefMut<Target = [PacketSlot<Packet<P>>]>,
+{
+    /// Construct the common radio scheduler from empty caller-owned arenas.
+    ///
+    /// # Errors
+    /// Returns the original arenas if invalid or occupied.
+    pub fn new(
+        epoch: NonZeroU64,
+        policy: Policy,
+        owners: O,
+        queues: Q,
+        packets: S,
+    ) -> Result<Self, tx::InvalidStorage<O, Q, S>> {
+        Scheduler::new(epoch, policy, owners, queues, packets).map(|scheduler| Self { scheduler })
+    }
+
+    /// Register the actual current MLME peer. The caller retains precisely
+    /// one returned owner per connection in its connection record.
+    ///
+    /// # Errors
+    /// Foreign connection, invalid control protocol or exhausted scheduler.
+    pub fn register<K>(
+        &mut self,
+        station: &mlme::Station,
+        id: ConnectionId,
+        policy: PortPolicy,
+        key_owner: KeyOwner,
+    ) -> Result<Peer<K>, Error> {
+        if station.current() != Some(id) {
+            return Err(Error::Stale);
+        }
+        if policy.ethertype < 1536 {
+            return Err(Error::Protocol);
+        }
+        let request = station.request(id).ok_or(Error::Stale)?;
+        let lifetime = request.peer_lifetime;
+        let scope = Scope::Pairwise { peer: lifetime };
+        let keys = match key_owner {
+            KeyOwner::Hardware => Keys::new(scope, false),
+            KeyOwner::Software => Keys::new_software(scope, false),
+        };
+        Ok(Peer {
+            connection: id,
+            lifetime,
+            owner: self.scheduler.add_peer(lifetime)?,
+            policy,
+            keys,
+            selected_key: None,
+        })
+    }
+
+    /// Allocate an exact station queue. Management is not data and uses the
+    /// separate MLME TX owner; it cannot bypass this admission path.
+    ///
+    /// # Errors
+    /// Foreign link/peer, management class, duplicate queue or capacity.
+    pub fn add_queue<K>(
+        &mut self,
+        peer: &Peer<K>,
+        station: &mlme::Station,
+        link_id: u8,
+        traffic: Traffic,
+    ) -> Result<Route, Error> {
+        if station.current() != Some(peer.connection) || traffic == Traffic::Management {
+            return Err(Error::Stale);
+        }
+        let request = station.request(peer.connection).ok_or(Error::Stale)?;
+        let link = request.target.link(link_id).ok_or(Error::Stale)?;
+        if request.peer_lifetime != peer.lifetime {
+            return Err(Error::Stale);
+        }
+        let number = request.target.mld().then_some(link_id);
+        let source = RxLink {
+            connection: peer.connection,
+            id: link_id,
+            lifetime: link.lifetime,
+        };
+        let queue = self.scheduler.add_queue(QueueKey {
+            owner: peer.owner,
+            link: number,
+            traffic,
+        })?;
+        Ok(Route {
+            owner: peer.owner,
+            queue,
+            source,
+            link: number,
+            traffic,
+        })
+    }
+
+    fn check_route(&self, route: Route) -> Result<(), Error> {
+        if self.scheduler.key(route.queue)? != route.key() {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Admit an original Ethernet owner, classifying the actual header
+    /// supplied by the packet adapter. Control protocol never enters a data
+    /// FIFO; ordinary protocol never enters the control FIFO.
+    ///
+    /// # Errors
+    /// Retains the incoming owner on invalid header, stale route, closed
+    /// port, unavailable protection or capacity exhaustion.
+    pub fn enqueue<K>(
+        &mut self,
+        peer: &Peer<K>,
+        station: &mlme::Station,
+        route: Route,
+        packet: P,
+        header: impl FnOnce(&P) -> Option<EthernetHeader>,
+        now: u64,
+    ) -> Result<(), Rejected<P>> {
+        let valid = self.check_route(route).and_then(|()| {
+            let header = header(&packet).ok_or(Error::Protocol)?;
+            if (header.protocol == peer.policy.ethertype) != route.control() {
+                return Err(Error::Protocol);
+            }
+            peer.admit(station, route).map(|_| ())
+        });
+        if let Err(reason) = valid {
+            return Err(Rejected { reason, packet });
+        }
+        self.scheduler
+            .enqueue(route.queue, Packet { route, packet }, now)
+            .map_err(|rejected| Rejected {
+                reason: rejected.reason.into(),
+                packet: rejected.packet.packet,
+            })
+    }
+
+    /// Begin one bounded radio scheduler round.
+    #[must_use = "respect AC round admission"]
+    pub fn start_round(&mut self, ac: Ac) -> bool {
+        self.scheduler.start_round(ac)
+    }
+
+    /// Select an original queue through the common airtime scheduler.
+    ///
+    /// # Errors
+    /// Inconsistent scheduler storage.
+    pub fn next_queue(&mut self, ac: Ac) -> Result<Selection, Error> {
+        self.scheduler.next_queue(ac).map_err(Into::into)
+    }
+
+    /// Inspect the exact route of the selected queued owner. No external
+    /// station index or numeric link ID is sufficient to reconstruct it.
+    ///
+    /// # Errors
+    /// Stale or empty queue.
+    pub fn route(&self, queue: QueueId) -> Result<Route, Error> {
+        Ok(self.scheduler.head(queue)?.route)
+    }
+
+    /// Release the selected queue after a driver dequeue burst.
+    ///
+    /// # Errors
+    /// Stale queue or no current selection.
+    pub fn return_queue(&mut self, queue: QueueId, now: u64) -> Result<(), Error> {
+        self.scheduler.return_queue(queue, now).map_err(Into::into)
+    }
+
+    /// Reserve one original owner only while its actual MLME and key state
+    /// admit it. AQL estimates are obtained from the original packet.
+    ///
+    /// # Errors
+    /// Stale route, closed port, unavailable key or scheduler rejection.
+    pub fn reserve<K>(
+        &mut self,
+        peer: &Peer<K>,
+        station: &mlme::Station,
+        queue: QueueId,
+        estimate: impl FnOnce(&P) -> u32,
+    ) -> Result<Reserved<P>, Error> {
+        let route = self.route(queue)?;
+        peer.admit(station, route)?;
+        let (packet, ticket) = self
+            .scheduler
+            .reserve(queue, |packet| estimate(&packet.packet))?
+            .into_parts();
+        Ok(Reserved {
+            reservation: Reservation { route, ticket },
+            packet: packet.packet,
+        })
+    }
+
+    /// Bind an immutable physical attempt to the current protection epoch
+    /// before DMA descriptor staging. No visibility is permitted yet.
+    ///
+    /// # Errors
+    /// Stale or unauthorized reservation, unavailable key or stopped queue.
+    pub fn prepare<K>(
+        &self,
+        peer: &Peer<K>,
+        station: &mlme::Station,
+        reservation: Reservation,
+    ) -> Result<Publication, Error> {
+        if self.scheduler.reserved_queue(reservation.ticket)? != reservation.route.queue {
+            return Err(Error::Stale);
+        }
+        let protection = peer.admit(station, reservation.route)?;
+        let receipt = self.scheduler.prepare_publication(reservation.ticket)?;
+        Ok(Publication {
+            reservation,
+            receipt,
+            protection,
+        })
+    }
+
+    /// Revalidate the exact MLME and key epoch immediately before physical
+    /// publication. The RF/inventory owner also validates under the same gate.
+    ///
+    /// # Errors
+    /// Stale or blocked publication; no ownership changes.
+    pub fn validate<K>(
+        &self,
+        peer: &Peer<K>,
+        station: &mlme::Station,
+        publication: Publication,
+    ) -> Result<(), Error> {
+        if self.prepare(peer, station, publication.reservation)? != publication {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Arm an already validated complete physical batch. The closure
+    /// resolves each route to its actual live control and key owners,
+    /// validating RF/inventory under the same serialization as the doorbell.
+    /// Rejection is atomic, including duplicate original reservations.
+    ///
+    /// # Errors
+    /// First invalid admission, stale or duplicate physical attempt.
+    pub fn arm_batch<'a, K: 'a, R>(
+        &mut self,
+        items: &[R],
+        publication_of: impl Fn(&R) -> Publication,
+        mut resolve: impl FnMut(&R) -> Result<(&'a Peer<K>, &'a mlme::Station), Error>,
+    ) -> Result<(), Error> {
+        for item in items {
+            let (peer, station) = resolve(item)?;
+            self.validate(peer, station, publication_of(item))?;
+        }
+        self.scheduler
+            .arm_batch_by(items, |item| publication_of(item).receipt)
+            .map_err(Into::into)
+    }
+
+    /// Undo arming only on definite never-visible publication.
+    ///
+    /// # Errors
+    /// Stale or unarmed receipt. Ownership and credits remain unchanged.
+    pub fn rollback_unpublished(&mut self, publication: Publication) -> Result<Reservation, Error> {
+        self.scheduler.rollback_unpublished(publication.receipt)?;
+        Ok(publication.reservation)
+    }
+
+    /// Cancel with the exact returned original owner. Requeue only an
+    /// original Ethernet owner restored by staging, never mutated ciphertext.
+    ///
+    /// # Errors
+    /// Stale or still armed reservation; returns original packet intact.
+    pub fn cancel(
+        &mut self,
+        reservation: Reservation,
+        packet: P,
+        how: Cancel,
+        now: u64,
+    ) -> Result<Option<P>, Rejected<P>> {
+        let reason = match self.scheduler.reserved_queue(reservation.ticket) {
+            Ok(queue) if queue == reservation.route.queue => None,
+            Ok(_) => Some(Error::Stale),
+            Err(error) => Some(error.into()),
+        };
+        if let Some(reason) = reason {
+            return Err(Rejected { reason, packet });
+        }
+        self.scheduler
+            .cancel(
+                reservation.ticket,
+                Packet {
+                    route: reservation.route,
+                    packet,
+                },
+                how,
+                now,
+            )
+            .map(|p| p.map(Packet::into_packet))
+            .map_err(|r| Rejected {
+                reason: r.reason.into(),
+                packet: r.packet.packet,
+            })
+    }
+
+    /// Terminal physical ownership retirement, once per original packet.
+    /// The adapter retains the original packet until all DMA/firmware owners
+    /// retire or a proven device fence. No ACK is inferred from this method.
+    ///
+    /// # Errors
+    /// Stale, duplicate or unarmed receipt.
+    pub fn complete(
+        &mut self,
+        publication: Publication,
+        completion: Completion,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.scheduler
+            .complete(publication.receipt, completion, now)
+            .map_err(Into::into)
+    }
+
+    /// Synchronize a queue with actual current MLME/key admission without
+    /// clearing independent hardware, BA, channel or recovery stops.
+    ///
+    /// # Errors
+    /// Stale/foreign route or scheduler failure.
+    pub fn synchronize<K>(
+        &mut self,
+        peer: &Peer<K>,
+        station: &mlme::Station,
+        route: Route,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.check_route(route)?;
+        peer.check(station, route)?;
+        self.scheduler.stop_queue(
+            route.queue,
+            StopReason::Authorization,
+            peer.admit(station, route).is_err(),
+            now,
+        )?;
+        Ok(())
+    }
+
+    /// Apply an independent physical/aggregation/power-save stop.
+    ///
+    /// # Errors
+    /// Stale route, or unauthorized attempt to override the port stop.
+    pub fn stop(
+        &mut self,
+        route: Route,
+        reason: StopReason,
+        stopped: bool,
+        now: u64,
+    ) -> Result<(), Error> {
+        if reason == StopReason::Authorization {
+            return Err(Error::Admission);
+        }
+        self.check_route(route)?;
+        self.scheduler
+            .stop_queue(route.queue, reason, stopped, now)
+            .map_err(Into::into)
+    }
+
+    /// Close one link/TID queue before retiring the exact link incarnation.
+    ///
+    /// # Errors
+    /// Stale queue.
+    pub fn close_queue(&mut self, route: Route) -> Result<(), Error> {
+        self.check_route(route)?;
+        self.scheduler.close_queue(route.queue).map_err(Into::into)
+    }
+
+    /// Close all queues of one original peer before physical fencing.
+    ///
+    /// # Errors
+    /// Stale scheduler owner.
+    pub fn close<K>(&mut self, peer: &Peer<K>) -> Result<(), Error> {
+        self.scheduler.close_owner(peer.owner).map_err(Into::into)
+    }
+
+    /// Enumerate all remaining queues of the original peer during teardown.
+    ///
+    /// # Errors
+    /// Stale peer.
+    pub fn queues<K>(&self, peer: &Peer<K>) -> Result<impl Iterator<Item = QueueId> + '_, Error> {
+        self.scheduler.owner_queues(peer.owner).map_err(Into::into)
+    }
+
+    /// Drain one stopped/closed software FIFO without disposing under locks.
+    ///
+    /// # Errors
+    /// Foreign queue or still running admission.
+    pub fn drain<K>(&mut self, peer: &Peer<K>, queue: QueueId) -> Result<Option<P>, Error> {
+        if self.scheduler.key(queue)?.owner != peer.owner {
+            return Err(Error::Stale);
+        }
+        Ok(self.scheduler.drain(queue)?.map(Packet::into_packet))
+    }
+
+    /// Retire an exactly closed and drained queue, including its flight credits.
+    ///
+    /// # Errors
+    /// Foreign queue or unresolved packet/selection owners.
+    pub fn retire_queue<K>(&mut self, peer: &Peer<K>, queue: QueueId) -> Result<(), Error> {
+        if self.scheduler.key(queue)?.owner != peer.owner {
+            return Err(Error::Stale);
+        }
+        self.scheduler.retire_queue(queue).map_err(Into::into)
+    }
+
+    /// Retire a peer only after every queue and physical owner has drained.
+    /// Returns the original key table for explicit material retirement.
+    ///
+    /// # Errors
+    /// Stale or not fully drained; the original peer remains in its slot.
+    pub fn retire<K>(&mut self, peer: &mut Option<Peer<K>>) -> Result<Keys<K>, Error> {
+        let owner = peer.as_ref().ok_or(Error::Stale)?.owner;
+        self.scheduler.retire_owner(owner)?;
+        Ok(peer.take().ok_or(Error::Stale)?.keys)
+    }
+
+    /// Device-wide pending estimated airtime (microseconds).
+    #[must_use = "inspect pending physical ownership"]
+    pub const fn pending_us(&self) -> u64 {
+        self.scheduler.total_pending_us()
+    }
+}

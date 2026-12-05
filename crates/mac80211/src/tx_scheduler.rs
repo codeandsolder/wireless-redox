@@ -264,6 +264,26 @@ where
     /// # Errors
     /// Full or Exhausted when the arena or identity space is exhausted.
     pub fn add_owner(&mut self, kind: OwnerKind) -> Result<OwnerId, Error> {
+        self.register_owner(kind, None)
+    }
+
+    /// Register the actual native peer incarnation exactly once.
+    pub(crate) fn add_peer(&mut self, lifetime: NonZeroU64) -> Result<OwnerId, Error> {
+        if self
+            .owners
+            .iter()
+            .any(|slot| slot.peer_lifetime == Some(lifetime))
+        {
+            return Err(Error::Duplicate);
+        }
+        self.register_owner(OwnerKind::Peer, Some(lifetime))
+    }
+
+    fn register_owner(
+        &mut self,
+        kind: OwnerKind,
+        peer_lifetime: Option<NonZeroU64>,
+    ) -> Result<OwnerId, Error> {
         let index = self
             .owners
             .iter()
@@ -273,6 +293,7 @@ where
         self.owners[index] = OwnerSlot {
             id: Some(id),
             kind,
+            peer_lifetime,
             closing: false,
             weight: self.policy.weight.get(),
             airtime: [Airtime::new(self.policy.weight); 4],
@@ -338,6 +359,37 @@ where
     /// Stale if the queue no longer exists.
     pub fn key(&self, id: QueueId) -> Result<QueueKey, Error> {
         self.queues[self.queue_index(id)?].key.ok_or(Error::Stale)
+    }
+
+    /// Enumerate exact registered queues for one owner, including closed ones.
+    ///
+    /// # Errors
+    /// Stale owner.
+    pub fn owner_queues(&self, id: OwnerId) -> Result<impl Iterator<Item = QueueId> + '_, Error> {
+        self.owner_index(id)?;
+        Ok(self
+            .queues
+            .iter()
+            .filter_map(move |slot| slot.key.filter(|key| key.owner == id).and(slot.id)))
+    }
+
+    /// Borrow the original queued head for qualified route validation.
+    ///
+    /// # Errors
+    /// Stale or empty queue.
+    pub(crate) fn head(&self, id: QueueId) -> Result<&P, Error> {
+        let slot = self.queues[self.queue_index(id)?]
+            .first
+            .ok_or(Error::Empty)?;
+        match &self.packets[slot].state {
+            PacketState::Queued(packet) => Ok(packet),
+            _ => Err(Error::Stale),
+        }
+    }
+
+    /// Recover the queue bound to an exact unarmed reservation.
+    pub(crate) fn reserved_queue(&self, ticket: Ticket) -> Result<QueueId, Error> {
+        Ok(self.flight(ticket, FlightPhase::Reserved)?.queue)
     }
 
     /// Queue occupancy and stop state.
@@ -838,11 +890,22 @@ where
     /// # Errors
     /// First invalid, duplicate, stale or stopped publication in the batch.
     pub fn arm_batch(&mut self, receipts: &[Receipt]) -> Result<(), Error> {
-        for (index, &receipt) in receipts.iter().enumerate() {
+        self.arm_batch_by(receipts, |receipt| *receipt)
+    }
+
+    /// Arm immutable physical metadata without a second receipt array.
+    pub(crate) fn arm_batch_by<R>(
+        &mut self,
+        items: &[R],
+        receipt_of: impl Fn(&R) -> Receipt,
+    ) -> Result<(), Error> {
+        for (index, item) in items.iter().enumerate() {
+            let receipt = receipt_of(item);
             if let Err(error) = self.validate_publication(receipt) {
                 // All entries in this prefix are distinct and were marked
                 // by this call. No caller can observe its temporary phases.
-                for armed in &receipts[..index] {
+                for item in &items[..index] {
+                    let armed = receipt_of(item);
                     if let PacketState::Flight(flight) =
                         &mut self.packets[armed.ticket.0.index].state
                     {
@@ -857,7 +920,8 @@ where
         }
         // Every entry is validated, marked, and still uniquely owned by
         // this serialization domain. Commit the attempts only now.
-        for receipt in receipts {
+        for item in items {
+            let receipt = receipt_of(item);
             if let PacketState::Flight(flight) = &mut self.packets[receipt.ticket.0.index].state {
                 flight.attempt = receipt.attempt.get();
             }
