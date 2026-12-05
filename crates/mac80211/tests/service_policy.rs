@@ -83,7 +83,7 @@ fn capacity(owner: &mut Owner, at: u64, available: u32) -> Test {
         Capacity {
             resource: RESOURCE,
             at: stamp(at)?,
-            available_us_per_second: available,
+            available_us_per_second: Some(available),
         },
         stamp(at)?,
     ))
@@ -432,7 +432,7 @@ fn wrap_and_bad_evidence_are_distinct_from_unknown_or_overload() -> Test {
             Capacity {
                 resource: RESOURCE,
                 at: stamp(200_000)?,
-                available_us_per_second: 1_000_001,
+                available_us_per_second: Some(1_000_001),
             },
             stamp(200_000)?
         ),
@@ -450,6 +450,107 @@ fn wrap_and_bad_evidence_are_distinct_from_unknown_or_overload() -> Test {
             Delegation::Host,
             huge,
             stamp(200_000)?
+        ),
+        Err(Error::Overloaded)
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_loss_of_capacity_cannot_be_undone_by_delayed_measurement() -> Test {
+    let mut owner = owner(1, 2)?;
+    capacity(&mut owner, 100_000, 1_000_000)?;
+    let op = request(&mut owner, 1, 20_000_000, Delegation::Host, 100_000)?;
+    check(owner.finish_install(
+        op,
+        Install::Accepted(contract(20_000_000)?),
+        stamp(100_001)?,
+    ))?;
+    check(owner.capacity(
+        Capacity {
+            resource: RESOURCE,
+            at: stamp(100_002)?,
+            available_us_per_second: None,
+        },
+        stamp(100_002)?,
+    ))?;
+    let advice = hint(&mut owner, op.ticket(), 100_003)?;
+    assert_eq!(advice.pressure, Pressure::Unqualified);
+    assert_eq!(advice.extra_airtime_us, 0);
+    assert_eq!(
+        owner.capacity(
+            Capacity {
+                resource: RESOURCE,
+                at: stamp(100_001)?,
+                available_us_per_second: Some(1_000_000),
+            },
+            stamp(100_003)?,
+        ),
+        Err(Error::Stale)
+    );
+    capacity(&mut owner, 100_004, 0)?;
+    assert_eq!(
+        hint(&mut owner, op.ticket(), 100_004)?.pressure,
+        Pressure::Overloaded
+    );
+    capacity(&mut owner, 100_005, 1_000_000)?;
+    assert_eq!(
+        hint(&mut owner, op.ticket(), 100_005)?.extra_airtime_us,
+        120
+    );
+    Ok(())
+}
+
+#[test]
+fn admission_rounds_fractional_airtime_up_and_enforces_exact_boundary() -> Test {
+    for acked_bytes in [7_u64, 13, 61, 512, 16_384, 125_000] {
+        for airtime_us in [1_u64, 57, 1000, 100_000] {
+            for demand in [1_u64, 19, 1000, 10_000, 1_000_000] {
+                let mut owner = owner(1, 1)?;
+                capacity(&mut owner, 100_000, 1_000_000)?;
+                let expected = (u128::from(demand) * u128::from(airtime_us) * 1250)
+                    .div_ceil(u128::from(acked_bytes) * 8000);
+                let observation = Observation {
+                    acked_bytes: Some(acked_bytes),
+                    airtime_us: Some(airtime_us),
+                    ..sample(1, 100_000)?
+                };
+                let result = owner.request(
+                    flow(1)?,
+                    contract(demand)?,
+                    Delegation::Host,
+                    observation,
+                    stamp(100_000)?,
+                );
+                if expected > 800_000 {
+                    assert_eq!(result, Err(Error::Overloaded));
+                } else {
+                    check(result)?;
+                    assert_eq!(
+                        u128::from(
+                            check(owner.assessment(stamp(100_000)?))?.known_demand_us_per_second
+                        ),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+    let mut owner = owner(1, 3)?;
+    capacity(&mut owner, 100_000, 1_000_000)?;
+    request(&mut owner, 1, 32_000_000, Delegation::Host, 100_000)?;
+    request(&mut owner, 2, 32_000_000, Delegation::Host, 100_000)?;
+    assert_eq!(
+        check(owner.assessment(stamp(100_000)?))?.known_demand_us_per_second,
+        800_000
+    );
+    assert_eq!(
+        owner.request(
+            flow(3)?,
+            contract(1)?,
+            Delegation::Host,
+            sample(3, 100_000)?,
+            stamp(100_000)?
         ),
         Err(Error::Overloaded)
     );

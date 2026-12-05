@@ -243,7 +243,7 @@ impl<S: DerefMut<Target = [Slot]>> Authority<S> {
         self.last_now = Some(now);
     }
 
-    /// Publish measured resource capacity, including measured zero capacity.
+    /// Publish measured resource capacity or explicit loss of qualification.
     /// No replacement with an older or future observation.
     ///
     /// # Errors
@@ -251,7 +251,9 @@ impl<S: DerefMut<Target = [Slot]>> Authority<S> {
     pub fn capacity(&mut self, observation: Capacity, now: Stamp) -> Result<(), Error> {
         self.check_now(now)?;
         if observation.resource != self.resource
-            || observation.available_us_per_second > AIRTIME_PER_SECOND
+            || observation
+                .available_us_per_second
+                .is_some_and(|available| available > AIRTIME_PER_SECOND)
             || now.elapsed_ns(observation.at).is_none()
         {
             return Err(Error::Invalid);
@@ -271,7 +273,7 @@ impl<S: DerefMut<Target = [Slot]>> Authority<S> {
         let c = self.capacity?;
         now.elapsed_ns(c.at)
             .filter(|age| *age <= self.policy.max_age_ns())?;
-        Some(self.policy.limit(c.available_us_per_second))
+        Some(self.policy.limit(c.available_us_per_second?))
     }
 
     fn assess(&self, now: Stamp, additional: Option<u64>) -> Assessment {

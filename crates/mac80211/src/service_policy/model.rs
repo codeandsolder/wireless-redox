@@ -93,8 +93,8 @@ pub enum Delegation {
     },
 }
 
-/// Explicit resource headroom. Unknown capacity is represented by absence
-/// of this observation; zero means measured no available airtime.
+/// Explicit resource headroom. Unknown capacity invalidates prior evidence
+/// immediately; zero means measured no available airtime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capacity {
     /// Original measurement resource.
@@ -103,7 +103,8 @@ pub struct Capacity {
     pub at: Stamp,
     /// Available airtime in microseconds per second after unrelated traffic,
     /// channel/residency restrictions and radio overhead have been accounted.
-    pub available_us_per_second: u32,
+    /// None means no qualified current estimate (e.g. after a channel change).
+    pub available_us_per_second: Option<u32>,
 }
 
 /// Qualified observed interval for one exact peer/TID. The adapter must
@@ -362,7 +363,8 @@ pub struct Advice {
     pub urgency_permille: u16,
     /// Bounded additional airtime hint for the latest observation window.
     /// The existing MAC scheduler must still enforce all its own gates and
-    /// consume the issued hint at most once and only for this window; no
+    /// consume the issued hint at most once while the observation is current
+    /// and fresh. Discard on newer observations or admission changes; no
     /// AQL credit is created.
     pub extra_airtime_us: u32,
     /// Maximum desired additional payload bytes for this service, if set.
