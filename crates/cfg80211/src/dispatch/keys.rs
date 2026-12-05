@@ -310,6 +310,13 @@ fn action<'a>(
         }
         u::NL80211_CMD_SET_KEY => {
             if let Some(default) = parsed.default {
+                if matches!(default, DefaultKey::Beacon)
+                    && !limits
+                        .features
+                        .contains(super::Qualified::BEACON_PROTECTION)
+                {
+                    return Err(Error::INVALID);
+                }
                 if matches!(default, DefaultKey::Data { .. })
                     && target.interface.spec.ifindex.is_none()
                 {
@@ -430,4 +437,51 @@ pub(super) fn parse<'a, P: ProfileSource>(
         index,
         action,
     })
+}
+
+/// Native cryptographic owner selected by an IEEE suite selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cipher {
+    /// Data replay and temporal-key owner.
+    Data(wireless_mac80211::rx_security::Algorithm),
+    /// Management integrity-key owner.
+    Management(wireless_mac80211::rx_security::BipAlgorithm),
+}
+
+impl Cipher {
+    /// Map only implemented native suites, not every number in the UAPI.
+    #[must_use = "route to the exact shared key owner"]
+    pub const fn from_uapi(value: u32) -> Option<Self> {
+        use wireless_mac80211::rx_security::{Algorithm as A, BipAlgorithm as B};
+        Some(match value {
+            0x000f_ac02 => Self::Data(A::Tkip),
+            0x000f_ac04 => Self::Data(A::Ccmp128),
+            0x000f_ac08 => Self::Data(A::Gcmp128),
+            0x000f_ac09 => Self::Data(A::Gcmp256),
+            0x000f_ac0a => Self::Data(A::Ccmp256),
+            0x000f_ac06 => Self::Management(B::Cmac128),
+            0x000f_ac0b => Self::Management(B::Gmac128),
+            0x000f_ac0c => Self::Management(B::Gmac256),
+            0x000f_ac0d => Self::Management(B::Cmac256),
+            _ => return None,
+        })
+    }
+}
+
+/// Initial replay counter in suite-independent, native packet-number order.
+/// # Errors
+/// Malformed sequence or packet-number overflow.
+pub fn initial_sequence(
+    seq: Option<&[u8]>,
+) -> Result<Option<wireless_mac80211::rx_fragments::PacketNumber>> {
+    seq.map(|s| {
+        let &[pn0, pn1, pn2, pn3, pn4, pn5] = s else {
+            return Err(Error::INVALID);
+        };
+        wireless_mac80211::rx_fragments::PacketNumber::new(u64::from_le_bytes([
+            pn0, pn1, pn2, pn3, pn4, pn5, 0, 0,
+        ]))
+        .ok_or(Error::INVALID)
+    })
+    .transpose()
 }

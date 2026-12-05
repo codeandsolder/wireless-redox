@@ -1290,3 +1290,33 @@ callback for STOP_CONT; flush completion requires actual teardown evidence.
 The original ath12k MAC advertises TX_AMPDU_SETUP_IN_HW and rejects host TX
 BA operations. Its firmware-owned path must not issue host ADDBA/DELBA or
 duplicate firmware aggregate state. RX BA remains independent.
+
+## Native nl80211 request dispatch
+
+The typed dispatcher follows the command handlers in pinned backports 7.2
+`net/wireless/nl80211.c`; structural attribute validation remains in the
+original native schema decoder. Privilege checks precede payload validation.
+Interface selection and asynchronous reservations use namespace-qualified
+registration, activation, connection, socket, link and key incarnations,
+rather than recyclable ifindices, port IDs, link numbers or MAC addresses.
+
+The dispatcher reserves the existing inventory, regulatory, scan, MLME, AP,
+key and endpoint owners under the caller's serialization boundary. The
+platform supplies allocated resources and qualified hardware capabilities,
+executes the returned work outside that lock, and reports original operation
+identities at completion. Reply encoders expose only actual owner state.
+Multipart dump continuations retain the exact record and section cursor;
+scan completion retains its original request until terminal delivery or
+definitive destination loss. No key material is returned in GET_KEY.
+
+`scripts/dispatch-parity.sh` extracts the unmodified key index, cipher and
+key settings validators from pinned backports 7.2 `net/wireless/util.c`.
+The oracle covers 142,560 combinations of capabilities, cipher, key index,
+pairwise scope, installation mode, material length and sequence length and
+compares Linux errno values. Native integration transcripts independently
+exercise discovery, scan cancellation/delivery, namespace and privilege
+boundaries, stale registrations, BSS holds/expiry, key transactions, AP
+channel validation, endpoint ownership, and interrupted multipart encoding.
+This oracle is not a full kernel socket or radio simulation. The generic
+netlink transport and hardware-specific runtime composition remain separate
+integration steps; only actually supported operations may be advertised.

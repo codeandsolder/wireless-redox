@@ -147,6 +147,12 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
         })
     }
 
+    /// Original non-reusable interface identity.
+    #[must_use = "qualify the original endpoint before admission"]
+    pub const fn endpoint(&self) -> NonZeroU64 {
+        self.endpoint
+    }
+
     /// Current administrative state.
     #[must_use = "do not reopen a removed endpoint"]
     pub const fn state(&self) -> State {

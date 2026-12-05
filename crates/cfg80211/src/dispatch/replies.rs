@@ -82,6 +82,16 @@ fn channel(attrs: &mut Attributes<'_>, def: ChannelDef) -> core::result::Result<
         Width::Mhz160 => 5,
         Width::Mhz320 => 13,
     };
+    if width <= 2 {
+        let legacy = match def.width() {
+            Width::Legacy20 => 0,
+            Width::Mhz20 => 1,
+            Width::Mhz40 if def.center_khz() < frequency => 2,
+            Width::Mhz40 => 3,
+            _ => return Err(WireError::AttributeLength),
+        };
+        attrs.u32(u::NL80211_ATTR_WIPHY_CHANNEL_TYPE, legacy)?;
+    }
     attrs.u32(u::NL80211_ATTR_CHANNEL_WIDTH, width)?;
     attrs.u32(u::NL80211_ATTR_CENTER_FREQ1, def.center_khz() / 1000)?;
     attrs.u32(u::NL80211_ATTR_CENTER_FREQ1_OFFSET, def.center_khz() % 1000)?;
@@ -267,6 +277,12 @@ impl Dump {
     pub const fn after(self) -> Option<u64> {
         self.after
     }
+    /// Original split object and section count, if a continuation is pending.
+    #[must_use = "resume the exact split object"]
+    pub const fn pending(self) -> Option<(u64, usize)> {
+        self.pending
+    }
+
     /// Next section of the current object.
     #[must_use = "resume a split object at the next section"]
     pub const fn section(self) -> usize {
@@ -1270,7 +1286,7 @@ pub struct RegDomain<'a> {
     pub self_managed: bool,
 }
 impl RegDomain<'_> {
-    /// Encode current regulatory rules for GET_REG.
+    /// Encode current regulatory rules for `GET_REG`.
     /// # Errors
     /// Insufficient output or invalid rule count.
     pub fn encode(self, output: &mut [u8]) -> Result<usize> {
@@ -1304,4 +1320,210 @@ impl RegDomain<'_> {
             })
         })
     }
+}
+
+/// Firmware/host-qualified station measurements. Each field is omitted if
+/// the actual peer owner does not provide it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Counters {
+    /// Received data octets.
+    pub rx_bytes: Option<u64>,
+    /// Transmitted data octets.
+    pub tx_bytes: Option<u64>,
+    /// Received packets.
+    pub rx_packets: Option<u32>,
+    /// Transmitted packets.
+    pub tx_packets: Option<u32>,
+    /// Transmit retries.
+    pub tx_retries: Option<u32>,
+    /// Failed transmissions.
+    pub tx_failed: Option<u32>,
+    /// Other receive drops.
+    pub rx_dropped: Option<u64>,
+    /// Receive airtime in microseconds.
+    pub rx_duration: Option<u64>,
+    /// Transmit airtime in microseconds.
+    pub tx_duration: Option<u64>,
+}
+
+/// Actual current rate information from a qualified peer/link owner.
+#[derive(Clone, Copy, Debug)]
+pub struct LinkRate<'a> {
+    /// Measured rate in 100-kbit/s units.
+    pub bitrate: Option<u32>,
+    /// PHY-specific UAPI rate fields.
+    pub fields: &'a [Capability<'a>],
+}
+
+fn rate(
+    attrs: &mut Attributes<'_>,
+    kind: u16,
+    rate: LinkRate<'_>,
+) -> core::result::Result<(), WireError> {
+    attrs.nest(kind, |a| {
+        if let Some(bitrate) = rate.bitrate {
+            a.u32(u::NL80211_RATE_INFO_BITRATE32, bitrate)?;
+            if let Ok(short) = u16::try_from(bitrate) {
+                a.u16(u::NL80211_RATE_INFO_BITRATE, short)?;
+            }
+        }
+        for f in rate.fields {
+            a.push(f.kind, f.bytes)?;
+        }
+        Ok(())
+    })
+}
+
+fn counters(
+    attrs: &mut Attributes<'_>,
+    c: Counters,
+    align64: bool,
+) -> core::result::Result<(), WireError> {
+    for (small, large, value) in [
+        (
+            u::NL80211_STA_INFO_RX_BYTES,
+            u::NL80211_STA_INFO_RX_BYTES64,
+            c.rx_bytes,
+        ),
+        (
+            u::NL80211_STA_INFO_TX_BYTES,
+            u::NL80211_STA_INFO_TX_BYTES64,
+            c.tx_bytes,
+        ),
+    ] {
+        if let Some(value) = value {
+            let bytes = value.to_le_bytes();
+            let low = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            attrs.u32(small, low)?;
+            attrs.u64(large, value, u::NL80211_STA_INFO_PAD, align64)?;
+        }
+    }
+    for (kind, value) in [
+        (u::NL80211_STA_INFO_RX_PACKETS, c.rx_packets),
+        (u::NL80211_STA_INFO_TX_PACKETS, c.tx_packets),
+        (u::NL80211_STA_INFO_TX_RETRIES, c.tx_retries),
+        (u::NL80211_STA_INFO_TX_FAILED, c.tx_failed),
+    ] {
+        if let Some(value) = value {
+            attrs.u32(kind, value)?;
+        }
+    }
+    for (kind, value) in [
+        (u::NL80211_STA_INFO_RX_DROP_MISC, c.rx_dropped),
+        (u::NL80211_STA_INFO_RX_DURATION, c.rx_duration),
+        (u::NL80211_STA_INFO_TX_DURATION, c.tx_duration),
+    ] {
+        if let Some(value) = value {
+            attrs.u64(kind, value, u::NL80211_STA_INFO_PAD, align64)?;
+        }
+    }
+    Ok(())
+}
+
+/// Peer state sampled from the actual registered peer owner.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StationInfo<'a> {
+    /// Time since last activity in milliseconds.
+    pub inactive_ms: Option<u32>,
+    /// Connected time in seconds.
+    pub connected_seconds: Option<u32>,
+    /// Signal in dBm.
+    pub signal_dbm: Option<i8>,
+    /// Average signal in dBm.
+    pub signal_avg_dbm: Option<i8>,
+    /// Actual valid flag mask and set values.
+    pub flags: Option<(u32, u32)>,
+    /// Counters with explicit validity.
+    pub counters: Counters,
+    /// Last TX rate, when available.
+    pub tx_rate: Option<LinkRate<'a>>,
+    /// Last RX rate, when available.
+    pub rx_rate: Option<LinkRate<'a>>,
+}
+
+impl StationInfo<'_> {
+    fn write(self, a: &mut Attributes<'_>, align64: bool) -> core::result::Result<(), WireError> {
+        for (kind, value) in [
+            (u::NL80211_STA_INFO_INACTIVE_TIME, self.inactive_ms),
+            (u::NL80211_STA_INFO_CONNECTED_TIME, self.connected_seconds),
+        ] {
+            if let Some(value) = value {
+                a.u32(kind, value)?;
+            }
+        }
+        for (kind, value) in [
+            (u::NL80211_STA_INFO_SIGNAL, self.signal_dbm),
+            (u::NL80211_STA_INFO_SIGNAL_AVG, self.signal_avg_dbm),
+        ] {
+            if let Some(value) = value {
+                a.push(kind, &value.to_ne_bytes())?;
+            }
+        }
+        if let Some((mask, set)) = self.flags {
+            let mut bytes = [0; 8];
+            bytes[..4].copy_from_slice(&mask.to_ne_bytes());
+            bytes[4..].copy_from_slice(&(set & mask).to_ne_bytes());
+            a.push(u::NL80211_STA_INFO_STA_FLAGS, &bytes)?;
+        }
+        counters(a, self.counters, align64)?;
+        if let Some(tx) = self.tx_rate {
+            rate(a, u::NL80211_STA_INFO_TX_BITRATE, tx)?;
+        }
+        if let Some(rx) = self.rx_rate {
+            rate(a, u::NL80211_STA_INFO_RX_BITRATE, rx)?;
+        }
+        Ok(())
+    }
+}
+
+/// One station reply and optional station-added/removed event.
+#[derive(Clone, Copy, Debug)]
+pub struct Station<'a> {
+    /// Actual netdev interface.
+    pub interface: InterfaceView,
+    /// Original peer MAC address.
+    pub peer: [u8; 6],
+    /// Station-list generation.
+    pub generation: u32,
+    /// Peer measurements.
+    pub info: StationInfo<'a>,
+}
+impl Station<'_> {
+    /// Encode a station record or a station deletion.
+    /// # Errors
+    /// Insufficient output.
+    pub fn encode(self, deleted: bool, output: &mut [u8], align64: bool) -> Result<usize> {
+        message(
+            output,
+            if deleted {
+                u::NL80211_CMD_DEL_STATION
+            } else {
+                u::NL80211_CMD_NEW_STATION
+            },
+            |a| {
+                if let Some(ifindex) = self.interface.spec.ifindex {
+                    a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
+                }
+                a.u64(
+                    u::NL80211_ATTR_WDEV,
+                    self.interface.id.wire().get(),
+                    u::NL80211_ATTR_PAD,
+                    align64,
+                )?;
+                a.push(u::NL80211_ATTR_MAC, &self.peer)?;
+                a.u32(u::NL80211_ATTR_GENERATION, self.generation)?;
+                a.nest(u::NL80211_ATTR_STA_INFO, |a| self.info.write(a, align64))
+            },
+        )
+    }
+}
+
+/// Actual power-save setting, not a requested but unacknowledged state.
+/// # Errors
+/// Missing netdev or insufficient output.
+pub fn power_save(interface: InterfaceView, enabled: bool, output: &mut [u8]) -> Result<usize> {
+    interface.spec.ifindex.ok_or(Error::NO_DEVICE)?;
+    message(output, u::NL80211_CMD_GET_POWER_SAVE, |a| {
+        a.u32(u::NL80211_ATTR_PS_STATE, u32::from(enabled))
+    })
 }

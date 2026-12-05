@@ -288,7 +288,6 @@ pub trait Policy {
     fn interface_state(&self, interface: InterfaceId) -> InterfaceState;
     /// AP phase derived from its existing lifecycle owner.
     fn ap_state(&self, target: Target, link: LinkTarget) -> ApState;
-    /// Scan admission from the existing regulatory/radio owner.
     /// Whether a scan or its terminal notification still owns the wiphy.
     fn scan_busy(&self, wiphy: WiphyId) -> bool;
     /// Scan admission from the existing regulatory/radio owner.

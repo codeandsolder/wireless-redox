@@ -42,7 +42,13 @@ fn main() {
                                 let result = validate_install(
                                     cipher, index, pairwise, mode, len, seq, limits,
                                 );
-                                println!("{}", result.map_or_else(|e| e.linux(), |()| 0));
+                                println!(
+                                    "{}",
+                                    result.map_or_else(
+                                        wireless_cfg80211::dispatch::Error::linux,
+                                        |()| 0
+                                    )
+                                );
                             }
                         }
                     }

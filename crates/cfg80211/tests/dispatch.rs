@@ -1,0 +1,760 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::{
+    fmt::Debug,
+    num::{NonZeroU32, NonZeroU64},
+};
+use wireless_cfg80211::{
+    dispatch::{
+        self, ApState, Command, Consumer, Context, Error, InterfaceState, Limits, LinkTarget,
+        Operation, Policy, Qualified, ScanChannel, Socket, Target, bss, keys, owners, replies,
+        station,
+    },
+    inventory::{
+        Authority, FrequencyRange, Generations, Interface, InterfaceId, InterfaceSpec, Link,
+        Profile, Radio, Registry, Selector, Wiphy, WiphyId,
+        capability::{Common, Role},
+    },
+    nl80211::{
+        Attributes, Error as WireError, Multicast,
+        decoder::{Features, INDEX_LEN, NESTED},
+        uapi as u,
+    },
+};
+
+const NS: NonZeroU64 = NonZeroU64::MIN;
+const MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+const PEER: [u8; 6] = [2, 0, 0, 0, 0, 2];
+const FREQUENCIES: [FrequencyRange; 2] = [
+    FrequencyRange {
+        low: 2_400_000,
+        high: 2_500_000,
+    },
+    FrequencyRange {
+        low: 5_000_000,
+        high: 5_900_000,
+    },
+];
+const COMMON: Common = Common {
+    roles: Role::Station.bit() | Role::Ap.bit(),
+    features: 0,
+    extended: [0; 4],
+    mlo_roles: Role::Station.bit() | Role::Ap.bit(),
+    max_links: 2,
+    netns: true,
+};
+const RADIO: [Radio<'static>; 1] = [Radio {
+    id: NS,
+    common: COMMON,
+    frequencies: &FREQUENCIES,
+    combinations: &[],
+}];
+const PROFILE: Profile<'static> = Profile {
+    radios: &RADIO,
+    software_roles: 0,
+    combinations: &[],
+};
+const CIPHERS: [u32; 3] = [0x000f_ac04, 0x000f_ac08, 0x000f_ac06];
+const AKMS: [u32; 1] = [0x000f_ac02];
+type TestAuthority = Authority<
+    Profile<'static>,
+    Vec<Option<Wiphy<Profile<'static>>>>,
+    Vec<Option<Interface>>,
+    Vec<Option<Link>>,
+>;
+type TestResult<T = ()> = Result<T, String>;
+
+fn checked<T, E: Debug>(r: Result<T, E>) -> TestResult<T> {
+    r.map_err(|e| format!("{e:?}"))
+}
+fn authority() -> TestResult<TestAuthority> {
+    checked(Authority::new(
+        Generations::default(),
+        (0..4).map(|_| None).collect(),
+        (0..8).map(|_| None).collect(),
+        (0..16).map(|_| None).collect(),
+    ))
+}
+fn wiphy(registry: &mut Registry<'_, Profile<'static>>) -> TestResult<WiphyId> {
+    let id = checked(registry.reserve_wiphy(NS, PROFILE))?;
+    checked(registry.publish_wiphy(id))?;
+    Ok(id)
+}
+fn setup(registry: &mut Registry<'_, Profile<'static>>, role: Role) -> TestResult<Target> {
+    let wiphy = wiphy(registry)?;
+    let id = checked(registry.reserve_interface(
+        wiphy,
+        InterfaceSpec {
+            role,
+            ifindex: Some(NonZeroU32::MIN),
+            address: MAC,
+            radio: NS,
+        },
+    ))?;
+    checked(registry.publish_interface(id))?;
+    let active = checked(registry.start(id))?;
+    checked(registry.publish_start(active))?;
+    Ok(Target {
+        interface: checked(registry.resolve(
+            NS,
+            Selector {
+                wdev: Some(id.wire().get()),
+                ..Selector::default()
+            },
+        ))?,
+        activation: Some(active),
+    })
+}
+const fn context() -> Context {
+    Context {
+        socket: Socket {
+            namespace: NS,
+            incarnation: NS,
+            port: NonZeroU32::MIN,
+        },
+        namespace_admin: true,
+        global_admin: true,
+    }
+}
+fn message(
+    cmd: u8,
+    fill: impl FnOnce(&mut Attributes<'_>) -> Result<(), WireError>,
+) -> TestResult<Vec<u8>> {
+    let mut buffer = vec![0; 4096];
+    buffer[0] = cmd;
+    buffer[1] = 1;
+    let mut attrs = Attributes::new(&mut buffer[4..]);
+    checked(fill(&mut attrs))?;
+    let len = attrs.len() + 4;
+    buffer.truncate(len);
+    Ok(buffer)
+}
+
+#[derive(Debug)]
+struct Frontend {
+    scan: owners::ScanLane<Vec<Vec<u8>>>,
+    state: InterfaceState,
+    ap: ApState,
+}
+impl Frontend {
+    const fn new(wiphy: WiphyId) -> Self {
+        Self {
+            scan: owners::ScanLane::new(wiphy),
+            state: InterfaceState {
+                connected: false,
+                connection_owner: None,
+                ibss_joined: false,
+            },
+            ap: ApState::Idle,
+        }
+    }
+}
+impl Policy for Frontend {
+    fn supports(&self, _: Option<WiphyId>, command: u8) -> bool {
+        dispatch::operations::implemented(command)
+    }
+    fn limits(&self, _: WiphyId) -> Limits<'_> {
+        Limits {
+            scan_ssids: 4,
+            scan_ie_bytes: 256,
+            ciphers: &CIPHERS,
+            akms: &AKMS,
+            scan_flags: 1 << 13,
+            features: Qualified::EXTENDED_KEY_ID.union(Qualified::CONTROL_PORT_NL),
+            auth_mask: 1,
+            connect_auth_mask: 1,
+            ap_auth_mask: 1,
+        }
+    }
+    fn interface_state(&self, _: InterfaceId) -> InterfaceState {
+        self.state
+    }
+    fn ap_state(&self, _: Target, _: LinkTarget) -> ApState {
+        self.ap
+    }
+    fn scan_busy(&self, _: WiphyId) -> bool {
+        self.scan.busy()
+    }
+    fn scan_channel(&self, _: InterfaceId, frequency_khz: u32) -> ScanChannel {
+        match frequency_khz {
+            2_412_000 | 5_180_000 => ScanChannel::Available,
+            2_437_000 => ScanChannel::Disabled,
+            _ => ScanChannel::Unknown,
+        }
+    }
+    fn scan_frequencies(&self, _: WiphyId) -> impl Iterator<Item = u32> + '_ {
+        [2_412_000, 2_437_000, 5_180_000].into_iter()
+    }
+}
+impl Consumer<Profile<'static>> for Frontend {
+    type Accepted = wireless_cfg80211::scan::Ticket;
+    fn accept(
+        &mut self,
+        registry: &mut Registry<'_, Profile<'static>>,
+        command: Command<'_>,
+    ) -> dispatch::Result<Self::Accepted> {
+        let Operation::TriggerScan(request) = command.operation else {
+            return Err(Error::UNSUPPORTED);
+        };
+        let owned = request.ssids().map(<[u8]>::to_vec).collect();
+        self.scan
+            .begin(registry, command.context.socket, request, owned)
+            .map_err(|(e, _)| e)
+    }
+}
+fn prepare<'a>(
+    ctx: Context,
+    msg: &'a [u8],
+    flags: u16,
+    registry: &Registry<'_, Profile<'static>>,
+    frontend: &Frontend,
+) -> dispatch::Result<Command<'a>> {
+    dispatch::prepare(
+        ctx,
+        Features::default(),
+        msg,
+        flags,
+        &mut [0; INDEX_LEN],
+        registry,
+        frontend,
+    )
+}
+fn error(result: dispatch::Result<Command<'_>>) -> Option<i32> {
+    result.err().map(Error::linux)
+}
+fn index(attrs: &mut Attributes<'_>) -> Result<(), WireError> {
+    attrs.u32(u::NL80211_ATTR_IFINDEX, 1)
+}
+
+#[test]
+fn discovery_and_scan_transcript() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let mut frontend = Frontend::new(target.id().wiphy());
+    let ctx = context();
+    let dump = message(u::NL80211_CMD_GET_WIPHY, |a| {
+        a.flag(u::NL80211_ATTR_SPLIT_WIPHY_DUMP)
+    })?;
+    assert!(matches!(
+        checked(prepare(ctx, &dump, 0x300, &registry, &frontend))?.operation,
+        Operation::DumpWiphy {
+            split: true,
+            filter: None
+        }
+    ));
+    let trigger = message(u::NL80211_CMD_TRIGGER_SCAN, |a| {
+        index(a)?;
+        a.nest(u::NL80211_ATTR_SCAN_SSIDS, |ssids| {
+            ssids.push(1, b"")?;
+            ssids.push(2, b"test")
+        })?;
+        a.nest(u::NL80211_ATTR_SCAN_FREQUENCIES, |f| {
+            f.u32(1, 2412)?;
+            f.u32(2, 2437)?;
+            f.u32(3, 5180)
+        })
+    })?;
+    let Operation::TriggerScan(scan) =
+        checked(prepare(ctx, &trigger, 0, &registry, &frontend))?.operation
+    else {
+        return Err("scan".into());
+    };
+    assert_eq!(
+        scan.frequencies(&frontend).collect::<Vec<_>>(),
+        [2_412_000, 5_180_000]
+    );
+    assert_eq!(scan.ssids().collect::<Vec<_>>(), [&b""[..], &b"test"[..]]);
+    assert!(!scan.passive());
+    let ticket = checked(dispatch::dispatch(
+        ctx,
+        Features::default(),
+        &trigger,
+        0,
+        &mut [0; INDEX_LEN],
+        &mut registry,
+        &mut frontend,
+    ))?;
+    assert_eq!(
+        error(prepare(ctx, &trigger, 0, &registry, &frontend)),
+        Some(-16)
+    );
+    let abort = message(u::NL80211_CMD_ABORT_SCAN, index)?;
+    let Operation::AbortScan(abort_target) =
+        checked(prepare(ctx, &abort, 0, &registry, &frontend))?.operation
+    else {
+        return Err("abort".into());
+    };
+    assert_eq!(checked(frontend.scan.abort(abort_target))?, Some(ticket));
+    assert_eq!(checked(frontend.scan.abort(abort_target))?, None);
+    assert!(!frontend.scan.running(ticket));
+    checked(frontend.scan.complete(ticket, false))?;
+    assert_eq!(
+        error(prepare(ctx, &trigger, 0, &registry, &frontend)),
+        Some(-16)
+    );
+    let pending = frontend.scan.pending().ok_or("pending")?;
+    assert!(pending.completion.aborted);
+    let mut buffer = [0; 512];
+    let report = replies::ScanInfo {
+        interface: target.interface,
+        namespace: NS,
+        ssids: &[b"", b"test"],
+        frequencies: &[2_412_000, 5_180_000],
+        ies: &[],
+        flags: 0,
+    };
+    let event = checked(report.event(replies::ScanEvent::Aborted, &mut buffer, false))?;
+    assert_eq!(buffer[0], u::NL80211_CMD_SCAN_ABORTED);
+    assert_eq!(
+        event.destination,
+        replies::Destination::Multicast(NS, Multicast::Scan)
+    );
+    let completion = checked(frontend.scan.notified(ticket))?;
+    assert_eq!(completion.request, [Vec::new(), b"test".to_vec()]);
+    assert!(!frontend.scan.busy());
+    assert_eq!(frontend.scan.complete(ticket, false), Err(Error::STALE));
+    passive_scan(&registry, &frontend, ctx)?;
+    Ok(())
+}
+
+fn passive_scan(
+    registry: &Registry<'_, Profile<'static>>,
+    frontend: &Frontend,
+    ctx: Context,
+) -> TestResult {
+    let passive = message(u::NL80211_CMD_TRIGGER_SCAN, index)?;
+    let Operation::TriggerScan(scan) =
+        checked(prepare(ctx, &passive, 0, registry, frontend))?.operation
+    else {
+        return Err("passive".into());
+    };
+    assert!(scan.passive());
+    let invalid = message(u::NL80211_CMD_TRIGGER_SCAN, |a| {
+        index(a)?;
+        a.nest(u::NL80211_ATTR_SCAN_FREQUENCIES, |f| f.u32(1, 1234))
+    })?;
+    assert_eq!(
+        error(prepare(ctx, &invalid, 0, registry, frontend)),
+        Some(-22)
+    );
+    Ok(())
+}
+
+#[test]
+fn privilege_and_original_registration() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let ctx = context();
+    let unauth = Context {
+        namespace_admin: false,
+        global_admin: false,
+        ..ctx
+    };
+    let malformed = message(u::NL80211_CMD_TRIGGER_SCAN, |a| {
+        a.push(u::NL80211_ATTR_IFINDEX, &[0])
+    })?;
+    assert_eq!(
+        error(prepare(unauth, &malformed, 0, &registry, &frontend)),
+        Some(-1)
+    );
+    let get = message(u::NL80211_CMD_GET_INTERFACE, index)?;
+    assert!(
+        matches!(checked(prepare(unauth,&get,0,&registry,&frontend))?.operation,Operation::GetInterface(t) if t==target)
+    );
+    let foreign = Context {
+        socket: Socket {
+            namespace: NonZeroU64::new(2).ok_or("ns")?,
+            ..ctx.socket
+        },
+        ..ctx
+    };
+    assert_eq!(
+        error(prepare(foreign, &get, 0, &registry, &frontend)),
+        Some(-19)
+    );
+    let conflict = message(u::NL80211_CMD_GET_INTERFACE, |a| {
+        index(a)?;
+        a.u64(
+            u::NL80211_ATTR_WDEV,
+            target.id().wire().get() + 1,
+            u::NL80211_ATTR_PAD,
+            false,
+        )
+    })?;
+    assert_eq!(
+        error(prepare(ctx, &conflict, 0, &registry, &frontend)),
+        Some(-19)
+    );
+    let old = target.activation.ok_or("active")?;
+    checked(registry.stop(old))?;
+    checked(registry.stopped_drained(old))?;
+    let trigger = message(u::NL80211_CMD_TRIGGER_SCAN, index)?;
+    assert_eq!(
+        error(prepare(ctx, &trigger, 0, &registry, &frontend)),
+        Some(-100)
+    );
+    let new = checked(registry.start(target.id()))?;
+    checked(registry.publish_start(new))?;
+    assert_ne!(old, new);
+    assert!(owners::link(&registry, ctx.socket, target, LinkTarget::Legacy).is_err());
+    Ok(())
+}
+
+#[test]
+fn key_operations_and_owner_checks() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let mut frontend = Frontend::new(target.id().wiphy());
+    let ctx = context();
+    let get = message(u::NL80211_CMD_GET_KEY, index)?;
+    assert!(matches!(
+        checked(prepare(ctx, &get, 0, &registry, &frontend))?.operation,
+        Operation::Key(keys::Key {
+            index: 0,
+            action: keys::Action::Get,
+            ..
+        })
+    ));
+    let install = message(u::NL80211_CMD_NEW_KEY, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_MAC, &PEER)?;
+        a.nest(u::NL80211_ATTR_KEY, |k| {
+            k.u8(u::NL80211_KEY_IDX, 1)?;
+            k.u32(u::NL80211_KEY_CIPHER, 0x000f_ac04)?;
+            k.push(u::NL80211_KEY_DATA, &[0x42; 16])?;
+            k.u8(u::NL80211_KEY_MODE, 1)
+        })
+    })?;
+    assert_eq!(
+        error(prepare(ctx, &install, 0, &registry, &frontend)),
+        Some(-67)
+    );
+    frontend.state.connected = true;
+    let result = checked(prepare(ctx, &install, 0, &registry, &frontend))?;
+    let Operation::Key(key) = result.operation else {
+        return Err("key".into());
+    };
+    assert_eq!(key.scope, keys::Scope::Pairwise(PEER));
+    let keys::Action::Install(key) = key.action else {
+        return Err("install".into());
+    };
+    assert_eq!(key.material.bytes(), &[0x42; 16]);
+    assert!(key.receive_only);
+    assert!(!format!("{key:?}").contains("66, 66"));
+    let disconnect = message(u::NL80211_CMD_DISCONNECT, index)?;
+    frontend.state.connection_owner = Some(ctx.socket);
+    let recycled = Context {
+        socket: Socket {
+            incarnation: NonZeroU64::new(2).ok_or("incarnation")?,
+            ..ctx.socket
+        },
+        ..ctx
+    };
+    assert_eq!(
+        error(prepare(recycled, &disconnect, 0, &registry, &frontend)),
+        Some(-1)
+    );
+    assert!(matches!(
+        checked(prepare(ctx, &disconnect, 0, &registry, &frontend))?.operation,
+        Operation::Disconnect(_)
+    ));
+    let mut reply = [0; 256];
+    let state = replies::KeyState {
+        interface: target.interface,
+        index: 1,
+        peer: Some(PEER),
+        cipher: Some(0x000f_ac04),
+        sequence: Some(&[1, 2, 3, 4, 5, 6]),
+    };
+    let size = checked(state.encode(&mut reply, false))?;
+    assert_eq!(reply[0], u::NL80211_CMD_NEW_KEY);
+    assert!(size > 4);
+    Ok(())
+}
+
+fn advertisement(peer: [u8; 6], name: &[u8], probe: bool) -> TestResult<Vec<u8>> {
+    let mut frame = vec![0; 36];
+    frame[0] = if probe { 0x50 } else { 0x80 };
+    frame[4..10].fill(255);
+    frame[10..16].copy_from_slice(&peer);
+    frame[16..22].copy_from_slice(&peer);
+    frame[32..34].copy_from_slice(&100u16.to_le_bytes());
+    frame[34..36].copy_from_slice(&1u16.to_le_bytes());
+    frame.push(0);
+    frame.push(checked(u8::try_from(name.len()))?);
+    frame.extend(name);
+    Ok(frame)
+}
+const fn meta(now: u64, signal: i32) -> bss::Metadata {
+    bss::Metadata {
+        frequency_khz: 2_412_000,
+        seen_ms: now,
+        boottime_ns: Some(now * 1_000_000),
+        signal_mbm: Some(signal),
+        chain_dbm: [None; 8],
+    }
+}
+
+#[test]
+fn bss_owner_expiry_and_exact_association() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let mut slots = [bss::Slot::empty(), bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    let hidden = checked(cache.inform(advertisement(PEER, b"", false)?, meta(1, -5000)))?;
+    let visible = checked(cache.inform(advertisement(PEER, b"test", true)?, meta(2, -4800)))?;
+    assert_eq!(hidden.id, visible.id);
+    let selection = station::BssSelection {
+        ssid: b"test",
+        bssid: Some(PEER),
+        bssid_hint: None,
+        frequency_khz: Some(2_412_000),
+        frequency_hint_khz: None,
+        mld: None,
+        link: None,
+        links: None,
+    };
+    let hold = checked(cache.select(selection, 3, |_| true))?;
+    assert_eq!(hold.id(), visible.id);
+    let view = cache.view(hold.id(), 3).ok_or("record")?;
+    assert!(view.has_probe && view.beacon.is_some() && view.held);
+    let mut output = [0; 512];
+    let report = replies::ScanResult {
+        interface: target.interface,
+        generation: cache.generation(),
+        bss: view,
+        now_ms: 3,
+        status: None,
+        use_for: 1,
+        cannot_use: 0,
+    };
+    assert!(checked(report.encode(&mut output, false))? > 4);
+    assert_eq!(output[0], u::NL80211_CMD_NEW_SCAN_RESULTS);
+    assert!(cache.expire(100_000, None).is_none());
+    assert!(cache.view(hold.id(), 100_000).is_some());
+    checked(cache.release(hold))?;
+    assert!(cache.expire(100_000, None).is_some());
+    assert!(cache.view(visible.id, 100_000).is_none());
+    let replacement =
+        checked(cache.inform(advertisement(PEER, b"test", true)?, meta(100_001, -5000)))?;
+    assert_ne!(replacement.id, visible.id);
+    assert!(cache.hold(visible.id, 100_001).is_err());
+    assert!(cache.drain().is_some());
+    assert!(cache.drained());
+    Ok(())
+}
+
+#[test]
+fn multipart_cursor_and_nested_write_failures() -> TestResult {
+    let mut output = [0; 16];
+    let mut attrs = Attributes::new(&mut output);
+    checked(attrs.u8(1, 2))?;
+    assert_eq!(
+        attrs.nest(3 | NESTED, |n| n.u64(2, 3, 0, false)),
+        Err(WireError::ShortOutput)
+    );
+    assert_eq!(attrs.len(), 8);
+    checked(attrs.u32(4, 5))?;
+    assert_eq!(attrs.len(), 16);
+    let mut dump = replies::Dump::new(3);
+    assert_eq!(
+        dump.next(2, 2, |_| Err(Error::MESSAGE_SIZE)),
+        Err(Error::MESSAGE_SIZE)
+    );
+    assert_eq!(dump.section(), 0);
+    assert_eq!(checked(dump.next(2, 2, |section| Ok(section + 10)))?, 10);
+    assert_eq!(dump.section(), 1);
+    assert_eq!(dump.next(3, 2, |_| Ok(1)), Err(Error::INVALID));
+    assert_eq!(checked(dump.next(2, 2, |section| Ok(section + 10)))?, 11);
+    assert_eq!(dump.after(), Some(2));
+    assert!(dump.interrupted(4));
+    Ok(())
+}
+
+#[test]
+fn ap_start_and_channel_validation() -> TestResult {
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Ap)?;
+    let mut frontend = Frontend::new(target.id().wiphy());
+    let ctx = context();
+    let head = advertisement(MAC, b"test", false)?;
+    let start = message(u::NL80211_CMD_START_AP, |a| {
+        index(a)?;
+        a.u32(u::NL80211_ATTR_BEACON_INTERVAL, 100)?;
+        a.u32(u::NL80211_ATTR_DTIM_PERIOD, 2)?;
+        a.push(u::NL80211_ATTR_BEACON_HEAD, &head)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")?;
+        a.u32(u::NL80211_ATTR_WIPHY_FREQ, 5180)?;
+        a.u32(u::NL80211_ATTR_CHANNEL_WIDTH, 3)?;
+        a.u32(u::NL80211_ATTR_CENTER_FREQ1, 5210)
+    })?;
+    let Operation::StartAp(request) =
+        checked(prepare(ctx, &start, 0, &registry, &frontend))?.operation
+    else {
+        return Err("AP".into());
+    };
+    assert_eq!(request.dtim, 2);
+    assert_eq!(request.interval, 100);
+    assert_eq!(request.channel.ok_or("channel")?.center_khz(), 5_210_000);
+    frontend.ap = ApState::Running;
+    assert_eq!(
+        error(prepare(ctx, &start, 0, &registry, &frontend)),
+        Some(-114)
+    );
+    let stop = message(u::NL80211_CMD_STOP_AP, index)?;
+    assert!(matches!(
+        checked(prepare(ctx, &stop, 0, &registry, &frontend))?.operation,
+        Operation::StopAp(_, LinkTarget::Legacy)
+    ));
+    Ok(())
+}
+
+#[test]
+fn station_and_endpoint_reservations() -> TestResult {
+    use wireless_ieee80211::channel::{Band, Channel};
+    use wireless_mac80211::mlme::{self, topology};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let ctx = context();
+    let auth = message(u::NL80211_CMD_AUTHENTICATE, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_MAC, &PEER)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")?;
+        a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
+        a.u32(u::NL80211_ATTR_AUTH_TYPE, 0)?;
+        a.flag(u::NL80211_ATTR_SOCKET_OWNER)
+    })?;
+    let Operation::Authenticate(request) =
+        checked(prepare(ctx, &auth, 0, &registry, &frontend))?.operation
+    else {
+        return Err("auth".into());
+    };
+    let topology = checked(topology::Target::single(topology::Link {
+        lifetime: NS,
+        local: topology::Address::new(MAC).ok_or("local")?,
+        peer: topology::Address::new(PEER).ok_or("peer")?,
+        channel: Channel::from_frequency_khz(Band::Ghz2, 2_412_000).ok_or("channel")?,
+    }))?;
+    let mut native = mlme::Station::new(
+        target.id().wire(),
+        mlme::Timing {
+            reports_ack: true,
+            firmware_sme: false,
+            driver_ms: NonZeroU32::MIN,
+            external_ms: NonZeroU32::MIN,
+            firmware_ms: NonZeroU32::MIN,
+        },
+    );
+    checked(native.up())?;
+    let (binding, _effect) = checked(owners::connect(
+        &registry,
+        ctx.socket,
+        &mut native,
+        &request,
+        owners::Selected {
+            topology,
+            peer: NS,
+            authentication: mlme::AuthOwner::Open,
+            kind: mlme::RequestKind::Authenticate,
+        },
+        0,
+    ))?;
+    assert_eq!(native.current(), Some(binding.id));
+    assert_eq!(
+        native.request(binding.id).ok_or("request")?.ssid.bytes(),
+        b"test"
+    );
+    let mut queue = checked(wireless_cfg80211::endpoint::Queue::new(
+        target.id().wire(),
+        [None],
+    ))?;
+    checked(queue.up())?;
+    checked(queue.activate(binding.id))?;
+    let recycled = Socket {
+        incarnation: NonZeroU64::new(2).ok_or("socket")?,
+        ..ctx.socket
+    };
+    assert_eq!(
+        owners::enqueue_station(&registry, recycled, target, binding, &mut queue, 10),
+        Err((Error::PERMISSION, 10))
+    );
+    checked(owners::enqueue_station(
+        &registry, ctx.socket, target, binding, &mut queue, 20,
+    ))?;
+    assert_eq!(
+        owners::enqueue_station(&registry, ctx.socket, target, binding, &mut queue, 30),
+        Err((Error::BUSY, 30))
+    );
+    queue.deactivate();
+    let packet = queue.discard().ok_or("packet")?;
+    assert_eq!(packet.into_parts().1, 20);
+    assert!(queue.drained());
+    Ok(())
+}
+
+#[test]
+fn native_key_reservation_and_removal() -> TestResult {
+    use wireless_mac80211::rx_security::{self, Keys, Scope};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let mut frontend = Frontend::new(target.id().wiphy());
+    frontend.state.connected = true;
+    let ctx = context();
+    let msg = message(u::NL80211_CMD_NEW_KEY, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_MAC, &PEER)?;
+        a.u8(u::NL80211_ATTR_KEY_IDX, 0)?;
+        a.u32(u::NL80211_ATTR_KEY_CIPHER, 0x000f_ac04)?;
+        a.push(u::NL80211_ATTR_KEY_DATA, &[0x42; 16])
+    })?;
+    let Operation::Key(key) = checked(prepare(ctx, &msg, 0, &registry, &frontend))?.operation
+    else {
+        return Err("key".into());
+    };
+    let keys::Action::Install(request) = key.action else {
+        return Err("install".into());
+    };
+    let scope = Scope::Pairwise { peer: NS };
+    let mut table = Keys::new(scope, false);
+    let mut proposed = Some([0x41; 16]);
+    let mut retired = None;
+    assert_eq!(
+        owners::stage_data_key(
+            &mut table,
+            scope,
+            key.index,
+            request,
+            &mut proposed,
+            &mut retired
+        ),
+        Err(Error::INVALID)
+    );
+    assert_eq!(proposed, Some([0x41; 16]));
+    proposed = Some([0x42; 16]);
+    let rx_security::Install::Program(op) = checked(owners::stage_data_key(
+        &mut table,
+        scope,
+        key.index,
+        request,
+        &mut proposed,
+        &mut retired,
+    ))?
+    else {
+        return Err("program".into());
+    };
+    assert!(proposed.is_none());
+    checked(table.finish_install(op, rx_security::Outcome::Accepted))?;
+    assert_eq!(table.live(key.index), Some(op.identity()));
+    let removal = checked(owners::remove_key(&mut table, op.identity()))?;
+    checked(table.finish_remove(removal, rx_security::Outcome::Accepted))?;
+    assert!(table.live(key.index).is_none());
+    Ok(())
+}

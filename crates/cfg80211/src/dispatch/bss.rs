@@ -265,7 +265,7 @@ impl<'a, T: AsRef<[u8]>> Cache<'a, T> {
         let bssid = parsed.bssid;
         let kind = parsed.kind;
         let bss_type = parsed.capability & 3;
-        let matching = self.matching(bssid, metadata.frequency_khz, bss_type, name);
+        let matching = self.matching(bssid, metadata.frequency_khz, bss_type, name, kind);
         if let Some(index) = matching {
             return self.replace_frame(index, kind, name, owner, metadata);
         }
@@ -455,7 +455,14 @@ impl<'a, T: AsRef<[u8]>> Cache<'a, T> {
 }
 
 impl<T: AsRef<[u8]>> Cache<'_, T> {
-    fn matching(&self, bssid: [u8; 6], frequency: u32, bss_type: u16, name: Name) -> Option<usize> {
+    fn matching(
+        &self,
+        bssid: [u8; 6],
+        frequency: u32,
+        bss_type: u16,
+        name: Name,
+        kind: Kind,
+    ) -> Option<usize> {
         let matches =
             |e: &Entry<T>| e.bssid == bssid && e.frequency == frequency && e.bss_type == bss_type;
         let exact = self
@@ -463,6 +470,9 @@ impl<T: AsRef<[u8]>> Cache<'_, T> {
             .iter()
             .position(|s| s.0.as_ref().is_some_and(|e| matches(e) && e.name == name));
         exact.or_else(|| {
+            if kind == Kind::ProbeResponse && matches!(name, Name::Hidden(_)) {
+                return None;
+            }
             let mut candidates = self.slots.iter().enumerate().filter(|(_, s)| {
                 s.0.as_ref()
                     .is_some_and(|e| matches(e) && e.name.hidden_matches(name))

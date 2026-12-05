@@ -570,3 +570,179 @@ pub fn link<P: ProfileSource>(
     }
     Ok(activation)
 }
+
+const fn regulatory_error(error: regulatory::Error) -> Error {
+    match error {
+        regulatory::Error::Geometry | regulatory::Error::Policy => Error::INVALID,
+        regulatory::Error::Prohibited | regulatory::Error::Evidence => Error::PERMISSION,
+        regulatory::Error::Dfs | regulatory::Error::Busy => Error::BUSY,
+        regulatory::Error::Capacity => Error::NO_SPACE,
+        regulatory::Error::Stale => Error::STALE,
+        regulatory::Error::Time => Error::RANGE,
+    }
+}
+
+/// Reserve the original regulatory operation, with actual environmental,
+/// waveform, expiry and role evidence supplied by its platform owner.
+/// # Errors
+/// Inconsistent requested geometry or regulatory admission failure.
+pub fn reserve_channel<P: regulatory::PolicyProvider>(
+    owner: &mut regulatory::Owner<'_, P>,
+    requested: regulatory::ChannelDef,
+    request: regulatory::Request,
+    now: u64,
+) -> Result<regulatory::Grant> {
+    if requested != request.channel {
+        return Err(Error::INVALID);
+    }
+    owner.request(request, now).map_err(regulatory_error)
+}
+
+/// Revalidate the retained grant before hardware publication, including
+/// the actual owner's expiry and DFS monitoring evidence.
+/// # Errors
+/// Foreign, stale, revoked or receive-only grant.
+pub fn validate_channel<P: regulatory::PolicyProvider>(
+    owner: &mut regulatory::Owner<'_, P>,
+    grant: regulatory::Grant,
+    transmit: bool,
+    now: u64,
+) -> Result<()> {
+    let live = owner
+        .validate(grant.ticket, transmit, now)
+        .map_err(regulatory_error)?;
+    if live.context != grant.context
+        || live.request != grant.request
+        || live.admission != grant.admission
+    {
+        return Err(Error::STALE);
+    }
+    Ok(())
+}
+
+const fn key_error(error: wireless_mac80211::rx_security::Error) -> Error {
+    use wireless_mac80211::rx_security::Error as KeyError;
+    match error {
+        KeyError::Busy
+        | KeyError::RetireRequired
+        | KeyError::OccupiedOutput
+        | KeyError::WrongPhase => Error::BUSY,
+        KeyError::WrongIdentity => Error::STALE,
+        KeyError::GenerationExhausted => Error::NO_SPACE,
+        _ => Error::INVALID,
+    }
+}
+
+/// Reserve a key installation using the exact native scope and securely
+/// allocated material owner. The supplied scope is resolved by the original
+/// peer/link owner, not synthesized from the userspace key index.
+///
+/// RX-only extended-key mode is carried in the original programming request;
+/// it is not the same as the whole key table's receive-only group scope.
+/// # Errors
+/// Wrong scope, material, suite or native key lifecycle rejection.
+fn stage_key<K: AsRef<[u8]>, A: wireless_mac80211::rx_security::Suite, const D: usize>(
+    table: &mut wireless_mac80211::rx_security::KeyTable<K, A, D>,
+    scope: wireless_mac80211::rx_security::Scope,
+    index: u8,
+    suite: A,
+    request: super::keys::Install<'_>,
+    proposed: &mut Option<K>,
+    retired: &mut Option<K>,
+) -> Result<wireless_mac80211::rx_security::Install> {
+    if table.scope() != scope
+        || !proposed
+            .as_ref()
+            .is_some_and(|p| same_material(p.as_ref(), request.material.bytes()))
+    {
+        return Err(Error::INVALID);
+    }
+    let initial = super::keys::initial_sequence(request.sequence)?;
+    table
+        .stage(index, suite, initial, proposed, retired)
+        .map_err(key_error)
+}
+
+fn same_material(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+/// Reserve removal by the exact key incarnation retained by the peer owner.
+/// # Errors
+/// Foreign scope, stale identity or native key lifecycle rejection.
+pub fn remove_key<K, A: wireless_mac80211::rx_security::Suite, const D: usize>(
+    table: &mut wireless_mac80211::rx_security::KeyTable<K, A, D>,
+    identity: wireless_mac80211::rx_security::Identity,
+) -> Result<wireless_mac80211::rx_security::Operation> {
+    table.begin_remove(identity).map_err(key_error)
+}
+
+/// Stage a temporal data key using the exact suite from the checked request.
+/// # Errors
+/// Invalid cipher or native key lifecycle rejection.
+pub fn stage_data_key<K: AsRef<[u8]>>(
+    table: &mut wireless_mac80211::rx_security::Keys<K>,
+    scope: wireless_mac80211::rx_security::Scope,
+    index: u8,
+    request: super::keys::Install<'_>,
+    proposed: &mut Option<K>,
+    retired: &mut Option<K>,
+) -> Result<wireless_mac80211::rx_security::Install> {
+    let Some(super::keys::Cipher::Data(suite)) = super::keys::Cipher::from_uapi(request.cipher)
+    else {
+        return Err(Error::UNSUPPORTED);
+    };
+    stage_key(table, scope, index, suite, request, proposed, retired)
+}
+
+/// Stage a broadcast management integrity key in the actual BIP owner.
+/// # Errors
+/// Invalid management suite or native key lifecycle rejection.
+pub fn stage_bip_key<K: AsRef<[u8]>>(
+    table: &mut wireless_mac80211::rx_security::BipKeys<K>,
+    scope: wireless_mac80211::rx_security::Scope,
+    index: u8,
+    request: super::keys::Install<'_>,
+    proposed: &mut Option<K>,
+    retired: &mut Option<K>,
+) -> Result<wireless_mac80211::rx_security::Install> {
+    let Some(super::keys::Cipher::Management(suite)) =
+        super::keys::Cipher::from_uapi(request.cipher)
+    else {
+        return Err(Error::UNSUPPORTED);
+    };
+    stage_key(table, scope, index, suite, request, proposed, retired)
+}
+
+/// Qualify the current connection and endpoint activation before transferring
+/// an already constructed packet to its native queue. The original owner is
+/// returned on rejection, including a full queue.
+/// # Errors
+/// A stale connection/endpoint, closed admission or exhausted queue capacity.
+pub fn enqueue_station<P: ProfileSource, T, S>(
+    registry: &Registry<'_, P>,
+    socket: Socket,
+    target: Target,
+    connection: ConnectionBinding,
+    queue: &mut crate::endpoint::Queue<mlme::ConnectionId, T, S>,
+    packet: T,
+) -> core::result::Result<(), (Error, T)>
+where
+    S: AsMut<[Option<crate::endpoint::Packet<mlme::ConnectionId, T>>]>
+        + AsRef<[Option<crate::endpoint::Packet<mlme::ConnectionId, T>>]>,
+{
+    if let Err(error) = binding(registry, socket, target, connection) {
+        return Err((error, packet));
+    }
+    if queue.endpoint() != target.id().wire()
+        || queue
+            .active()
+            .is_none_or(|active| active.route() != connection.id)
+    {
+        return Err((Error::STALE, packet));
+    }
+    queue.push(packet).map_err(|error| match error {
+        crate::endpoint::Rejected::Closed(owner) => (Error::DOWN, owner),
+        crate::endpoint::Rejected::Full(owner) => (Error::BUSY, owner),
+    })
+}
