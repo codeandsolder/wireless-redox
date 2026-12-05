@@ -4,28 +4,34 @@
 //! The caller provides queue storage and serialization. Driver/TXQ frames
 //! remain with their original owners until the requested release is completed.
 
-use super::{AccessCategories, BeaconClock, BeaconTicket, Error, lifecycle::Association};
+use core::{marker::PhantomData, num::NonZeroU64};
+
+use super::{
+    AccessCategories, BeaconClock, BeaconIdentity, BeaconTicket, Error, lifecycle::Association,
+};
 
 /// A FIFO using caller-owned packet slots. No payload copies occur.
 #[derive(Debug)]
-pub struct Queue<'a, P> {
-    slots: &'a mut [Option<P>],
+pub struct Queue<P, S> {
+    slots: S,
+    packet_type: PhantomData<P>,
     head: usize,
     len: usize,
     held: usize,
 }
 
-impl<'a, P> Queue<'a, P> {
-    /// Bind empty caller-provided storage.
+impl<P, S: AsRef<[Option<P>]> + AsMut<[Option<P>]>> Queue<P, S> {
+    /// Take ownership of empty caller-provided storage.
     ///
     /// # Errors
-    /// Returns an error if any slot already owns a packet.
-    pub fn new(slots: &'a mut [Option<P>]) -> Result<Self, Error> {
-        if slots.iter().any(Option::is_some) {
-            return Err(Error::Busy);
+    /// Returns the original storage if any slot already owns a packet.
+    pub fn new(slots: S) -> Result<Self, (Error, S)> {
+        if slots.as_ref().iter().any(Option::is_some) {
+            return Err((Error::Busy, slots));
         }
         Ok(Self {
             slots,
+            packet_type: PhantomData,
             head: 0,
             len: 0,
             held: 0,
@@ -49,23 +55,23 @@ impl<'a, P> Queue<'a, P> {
     /// # Errors
     /// Returns the original packet when no slot is available.
     pub fn push(&mut self, packet: P) -> Result<(), P> {
-        if self.len + self.held == self.slots.len() {
+        if self.len + self.held == self.slots.as_ref().len() {
             return Err(packet);
         }
-        let tail = (self.head + self.len) % self.slots.len();
-        self.slots[tail] = Some(packet);
+        let tail = (self.head + self.len) % self.slots.as_ref().len();
+        self.slots.as_mut()[tail] = Some(packet);
         self.len += 1;
         Ok(())
     }
 
     /// Transfer the oldest buffered packet to the caller.
     #[must_use = "the returned packet owner requires retirement"]
-    pub const fn pop(&mut self) -> Option<P> {
+    pub fn pop(&mut self) -> Option<P> {
         if self.len == 0 {
             return None;
         }
-        let packet = self.slots[self.head].take();
-        self.head = (self.head + 1) % self.slots.len();
+        let packet = self.slots.as_mut()[self.head].take();
+        self.head = (self.head + 1) % self.slots.as_ref().len();
         self.len -= 1;
         packet
     }
@@ -76,8 +82,8 @@ impl<'a, P> Queue<'a, P> {
     }
 
     fn restore(&mut self, packet: P) {
-        self.head = (self.head + self.slots.len() - 1) % self.slots.len();
-        self.slots[self.head] = Some(packet);
+        self.head = (self.head + self.slots.as_ref().len() - 1) % self.slots.as_ref().len();
+        self.slots.as_mut()[self.head] = Some(packet);
         self.len += 1;
         self.held -= 1;
     }
@@ -96,7 +102,7 @@ impl<'a, P> Queue<'a, P> {
     /// # Errors
     /// Returns the incoming packet if there is no evictable capacity.
     pub fn push_evict(&mut self, packet: P) -> Result<Option<P>, P> {
-        if self.len + self.held < self.slots.len() {
+        if self.len + self.held < self.slots.as_ref().len() {
             self.push(packet)?;
             return Ok(None);
         }
@@ -108,13 +114,49 @@ impl<'a, P> Queue<'a, P> {
     }
 }
 
-/// A multicast owner and its `MoreData` header policy.
+/// Exact group packet reservation scoped to the queue and advertised beacon.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GroupTicket {
+    queue: NonZeroU64,
+    beacon: BeaconTicket,
+    serial: u64,
+}
+
+/// Original packet removed from the FIFO but retaining its reserved slot.
 #[derive(Debug)]
+#[must_use = "retain the original packet with its exact group ticket"]
 pub struct GroupPacket<P> {
-    /// Original packet owner.
-    pub packet: P,
-    /// Another buffered multicast packet remains.
-    pub more_data: bool,
+    packet: P,
+    ticket: GroupTicket,
+}
+
+impl<P> GroupPacket<P> {
+    /// Move the original packet and receipt into the staging owner.
+    #[must_use = "retain both the packet and its exact group ticket"]
+    pub fn into_parts(self) -> (P, GroupTicket) {
+        (self.packet, self.ticket)
+    }
+}
+
+/// Non-copyable terminal capability carried by one original physical owner.
+#[derive(Debug)]
+#[must_use = "commit and retire the original packet, or roll back before publication"]
+pub struct GroupReceipt {
+    ticket: GroupTicket,
+}
+
+impl GroupReceipt {
+    /// Identify the same reservation at the physical producer boundary.
+    #[must_use = "use the exact reservation identity"]
+    pub const fn ticket(&self) -> GroupTicket {
+        self.ticket
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveGroup {
+    ticket: GroupTicket,
+    armed: bool,
 }
 
 /// WMM category in descending transmission priority.
@@ -237,6 +279,16 @@ pub enum Response {
     },
 }
 
+/// Required terminal `QoS` Null after a definite partial U-APSD publication.
+/// The adapter must request actual terminal status, or fence the producer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TerminalNull {
+    /// `QoS` TID for the trigger access category.
+    pub tid: u8,
+    /// Set `MoreData` when eligible host frames remain buffered.
+    pub more_data: bool,
+}
+
 /// Service response with an exact terminal completion identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Service {
@@ -272,7 +324,14 @@ pub struct StationPolicy {
 #[derive(Clone, Copy, Debug)]
 struct ActiveService {
     service: Service,
-    published: bool,
+    phase: ServicePhase,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ServicePhase {
+    Reserved,
+    Armed,
+    Committed,
 }
 
 /// An original packet reserved for one exact service period. Queue position
@@ -295,6 +354,18 @@ impl<P> ServicePacket<P> {
     /// Access original packet metadata before publication.
     pub const fn packet_mut(&mut self) -> &mut P {
         &mut self.packet
+    }
+
+    /// Move the original owner through staging while retaining its private
+    /// service metadata. Map it back on a definite publication failure.
+    pub fn map<Q>(self, f: impl FnOnce(P) -> Q) -> ServicePacket<Q> {
+        ServicePacket {
+            ticket: self.ticket,
+            ordinal: self.ordinal,
+            ac: self.ac,
+            kind: self.kind,
+            packet: f(self.packet),
+        }
     }
 
     /// Transfer the packet to the accepted transport. The caller must commit
@@ -369,21 +440,21 @@ const fn highest_tid(tids: u16) -> u16 {
 /// Station power-save owner. Peer generations must not repeat within the
 /// interface; external queue-presence updates belong to this exact peer.
 #[derive(Debug)]
-pub struct Station<'a, P> {
+pub struct Station<P, S> {
     peer: Association,
     serial: u64,
     asleep: bool,
     delivery: AccessCategories,
     max_service: MaxService,
-    normal: [Queue<'a, P>; 4],
-    filtered: [Queue<'a, P>; 4],
+    normal: [Queue<P, S>; 4],
+    filtered: [Queue<P, S>; 4],
     driver_tids: u16,
     txq_tids: u16,
     service: Option<ActiveService>,
     policy: StationPolicy,
 }
 
-impl<'a, P> Station<'a, P> {
+impl<P, S: AsRef<[Option<P>]> + AsMut<[Option<P>]>> Station<P, S> {
     /// Construct a station with caller-owned queue storage.
     #[must_use = "the returned station is not otherwise used"]
     pub const fn new(
@@ -391,8 +462,8 @@ impl<'a, P> Station<'a, P> {
         policy: StationPolicy,
         delivery: AccessCategories,
         max_service: MaxService,
-        normal: [Queue<'a, P>; 4],
-        filtered: [Queue<'a, P>; 4],
+        normal: [Queue<P, S>; 4],
+        filtered: [Queue<P, S>; 4],
     ) -> Self {
         Self {
             peer,
@@ -512,10 +583,24 @@ impl<'a, P> Station<'a, P> {
         Ac::ORDER.into_iter().find_map(|ac| self.pop_ac(ac))
     }
 
+    /// Whether all host buffers and service-period owners have retired.
+    #[must_use = "verify all host and service ownership has retired"]
+    pub fn drained(&self) -> bool {
+        self.service.is_none()
+            && self
+                .normal
+                .iter()
+                .chain(self.filtered.iter())
+                .all(|q| !q.pending())
+    }
+
     /// Drain one host-buffered owner after station admission and service
     /// producers have been closed and synchronized by the caller.
     #[must_use = "the returned packet owner requires retirement"]
     pub fn retire_next(&mut self) -> Option<P> {
+        if self.service.is_some() {
+            return None;
+        }
         Ac::ORDER.into_iter().find_map(|ac| self.pop_ac(ac))
     }
 
@@ -568,7 +653,7 @@ impl<'a, P> Station<'a, P> {
         };
         self.service = Some(ActiveService {
             service,
-            published: false,
+            phase: ServicePhase::Reserved,
         });
         Ok(service)
     }
@@ -655,35 +740,120 @@ impl<'a, P> Station<'a, P> {
         })
     }
 
-    const fn queue_mut(&mut self, ac: Ac, kind: QueueKind) -> &mut Queue<'a, P> {
+    const fn queue_mut(&mut self, ac: Ac, kind: QueueKind) -> &mut Queue<P, S> {
         match kind {
             QueueKind::Buffered => &mut self.normal[ac.index()],
             QueueKind::Filtered => &mut self.filtered[ac.index()],
         }
     }
 
-    fn reserved(&self, ticket: ServiceTicket) -> Result<Service, Error> {
+    fn service_in_phase(
+        &self,
+        ticket: ServiceTicket,
+        phase: ServicePhase,
+    ) -> Result<Service, Error> {
         self.service
-            .filter(|active| active.service.ticket == ticket && !active.published)
+            .filter(|active| active.service.ticket == ticket && active.phase == phase)
             .map(|active| active.service)
             .ok_or(Error::Stale)
     }
 
-    /// Confirm accepted ownership of a complete service response.
-    /// This releases reserved queue capacity; cancellation can no longer
-    /// restore the original owners. The adapter retains the submitted batch.
+    /// Arm the complete response before the physical producer becomes visible.
+    /// Host batches require preflight of every packet and any appended EOSP
+    /// Null. Hold serialization through producer update and commit/rollback.
     ///
     /// # Errors
-    /// Returns an error for an unrelated or already published reservation.
-    pub fn publish_service(&mut self, ticket: ServiceTicket) -> Result<(), Error> {
-        self.reserved(ticket)?;
+    /// Stale ticket or service no longer reserved.
+    pub fn arm_service(&mut self, ticket: ServiceTicket) -> Result<(), Error> {
+        self.service_in_phase(ticket, ServicePhase::Reserved)?;
+        if !self.asleep {
+            return Err(Error::State);
+        }
+        if let Some(active) = self.service.as_mut() {
+            active.phase = ServicePhase::Armed;
+        }
+        Ok(())
+    }
+
+    /// Undo arming only after proof that no part of the batch became visible.
+    /// Held capacity and original packet metadata remain available for retry
+    /// or cancellation. A partial/uncertain publication must instead retain
+    /// the service and all uncertain owners until real terminal/fenced recovery.
+    ///
+    /// # Errors
+    /// Stale ticket or service not armed.
+    pub fn rollback_service(&mut self, ticket: ServiceTicket) -> Result<(), Error> {
+        self.service_in_phase(ticket, ServicePhase::Armed)?;
+        if let Some(active) = self.service.as_mut() {
+            active.phase = ServicePhase::Reserved;
+        }
+        Ok(())
+    }
+
+    /// Commit acceptance of the complete service response.
+    /// Release reserved queue capacity only after the actual producer update.
+    /// The adapter owns every original packet and the terminal EOSP/Null.
+    ///
+    /// # Errors
+    /// Stale ticket or service not armed.
+    pub fn commit_service(&mut self, ticket: ServiceTicket) -> Result<(), Error> {
+        self.service_in_phase(ticket, ServicePhase::Armed)?;
         for queue in self.normal.iter_mut().chain(self.filtered.iter_mut()) {
             queue.commit();
         }
         if let Some(active) = self.service.as_mut() {
-            active.published = true;
+            active.phase = ServicePhase::Committed;
         }
         Ok(())
+    }
+
+    /// Recover from a definitely incomplete host U-APSD publication.
+    /// The caller must prove that every suffix owner and the terminal
+    /// frame were never visible, and return the full batch with exactly the
+    /// accepted prefix slots empty. A full accepted data prefix is valid
+    /// only when the required appended `QoS` Null was not accepted.
+    /// Restore the suffix ahead of newer arrivals, retain the service
+    /// identity and require a real terminal `QoS` Null.
+    ///
+    /// # Errors
+    /// Stale, non-host/non-U-APSD service, invalid prefix or incomplete batch.
+    /// Neither the batch nor queue ownership changes on error.
+    pub fn commit_partial_service(
+        &mut self,
+        ticket: ServiceTicket,
+        accepted: usize,
+        batch: &mut [Option<ServicePacket<P>>],
+    ) -> Result<TerminalNull, Error> {
+        let service = self.service_in_phase(ticket, ServicePhase::Armed)?;
+        let (Response::Host { count, .. }, Trigger::Uapsd(ac)) =
+            (service.response, service.trigger)
+        else {
+            return Err(Error::State);
+        };
+        if accepted == 0 || accepted > count {
+            return Err(Error::State);
+        }
+        let slots = batch.get_mut(..count).ok_or(Error::Buffer)?;
+        if slots.iter().enumerate().any(|(ordinal, slot)| {
+            if ordinal < accepted {
+                slot.is_some()
+            } else {
+                slot.as_ref()
+                    .is_none_or(|frame| frame.ticket != ticket || frame.ordinal != ordinal)
+            }
+        }) {
+            return Err(Error::Stale);
+        }
+        for slot in slots[accepted..].iter_mut().rev() {
+            if let Some(frame) = slot.take() {
+                self.queue_mut(frame.ac, frame.kind).restore(frame.packet);
+            }
+        }
+        self.commit_service(ticket)?;
+        Ok(TerminalNull {
+            tid: ac.null_tid(),
+            more_data: self.host_mask().0 & self.delivery.0 != 0,
+        })
     }
 
     /// Cancel an unpublished service, restoring every original packet in FIFO
@@ -697,7 +867,7 @@ impl<'a, P> Station<'a, P> {
         ticket: ServiceTicket,
         batch: &mut [Option<ServicePacket<P>>],
     ) -> Result<(), Error> {
-        let service = self.reserved(ticket)?;
+        let service = self.service_in_phase(ticket, ServicePhase::Reserved)?;
         let count = match service.response {
             Response::Host { count, .. } => count,
             _ => 0,
@@ -718,54 +888,65 @@ impl<'a, P> Station<'a, P> {
         Ok(())
     }
 
-    /// Retire an exact published service period after terminal TX status.
+    /// Retire an exact committed service period after actual terminal TX
+    /// status (including the required Null after partial publication), or
+    /// external proof that all physical producers are fenced.
     ///
     /// # Errors
     /// Returns an error for unrelated or unpublished service evidence.
     pub fn finish_service(&mut self, ticket: ServiceTicket) -> Result<(), Error> {
-        if !self
-            .service
-            .is_some_and(|active| active.service.ticket == ticket && active.published)
-        {
-            return Err(Error::Stale);
-        }
+        self.service_in_phase(ticket, ServicePhase::Committed)?;
         self.service = None;
         Ok(())
     }
 }
 /// Group-addressed queue bound to exactly one active beacon producer.
 #[derive(Debug)]
-pub struct GroupQueue<'a, P> {
-    identity: super::BeaconIdentity,
-    queue: Queue<'a, P>,
+pub struct GroupQueue<P, S> {
+    identity: BeaconIdentity,
+    epoch: NonZeroU64,
+    serial: u64,
+    queue: Queue<P, S>,
+    active: Option<ActiveGroup>,
+    outstanding: usize,
 }
 
-impl<'a, P> GroupQueue<'a, P> {
+impl<P, S: AsRef<[Option<P>]> + AsMut<[Option<P>]>> GroupQueue<P, S> {
     /// Bind host-owned storage to a running link's group delivery contract.
+    /// The epoch must never be reused while any ticket or receipt can survive.
     ///
     /// # Errors
-    /// Returns an error if firmware owns group buffering or storage is nonempty.
-    pub fn new(clock: &BeaconClock, storage: &'a mut [Option<P>]) -> Result<Self, Error> {
+    /// Returns the original storage if the clock or storage is not eligible.
+    pub fn new(clock: &BeaconClock, epoch: NonZeroU64, storage: S) -> Result<Self, (Error, S)> {
         if clock.group_owner() != super::GroupOwner::Host {
-            return Err(Error::Offload);
+            return Err((Error::Offload, storage));
         }
         if !clock.accepting {
-            return Err(Error::State);
+            return Err((Error::State, storage));
         }
         Ok(Self {
             identity: clock.identity(),
+            epoch,
+            serial: 0,
             queue: Queue::new(storage)?,
+            active: None,
+            outstanding: 0,
         })
     }
 
     /// Whether a group-addressed packet is waiting for an advertised DTIM.
-    #[must_use = "the returned indication is not otherwise used"]
+    #[must_use = "use the actual pending group indication"]
     pub const fn pending(&self) -> bool {
-        !self.queue.is_empty()
+        self.queue.pending()
+    }
+
+    /// Whether every queued, reserved and physical packet owner has retired.
+    #[must_use = "verify complete group ownership retirement"]
+    pub const fn drained(&self) -> bool {
+        !self.queue.pending() && self.active.is_none() && self.outstanding == 0
     }
 
     /// Buffer one packet for this incarnation.
-    ///
     /// # Errors
     /// Returns the original packet if admission is closed or storage is full.
     pub fn push(&mut self, clock: &BeaconClock, packet: P) -> Result<(), P> {
@@ -776,7 +957,6 @@ impl<'a, P> GroupQueue<'a, P> {
     }
 
     /// Buffer with drop-oldest semantics, returning any displaced owner.
-    ///
     /// # Errors
     /// Returns the incoming packet if admission is closed or capacity is zero.
     pub fn push_evict(&mut self, clock: &BeaconClock, packet: P) -> Result<Option<P>, P> {
@@ -786,30 +966,166 @@ impl<'a, P> GroupQueue<'a, P> {
         self.queue.push_evict(packet)
     }
 
-    /// Release a group-addressed packet only in its exact advertised DTIM
-    /// window. Closing an empty window prevents stale receipts from opening
-    /// future queues.
-    #[must_use = "the returned packet owner requires retirement"]
-    pub fn release(
+    /// Reserve one packet in its exact advertised DTIM window.
+    /// A reservation retains capacity and does not close the delivery window.
+    ///
+    /// # Errors
+    /// Stale window, outstanding reservation, or identity exhaustion.
+    pub fn reserve(
         &mut self,
         clock: &mut BeaconClock,
-        ticket: BeaconTicket,
-    ) -> Option<GroupPacket<P>> {
-        if self.identity != clock.identity() || !clock.group_allowed(ticket) {
-            return None;
+        beacon: BeaconTicket,
+    ) -> Result<Option<GroupPacket<P>>, Error> {
+        if self.identity != clock.identity() || !clock.group_allowed(beacon) {
+            return Err(Error::Stale);
         }
-        let packet = self.queue.pop();
-        let more_data = !self.queue.is_empty();
-        if !more_data {
-            // Serialized ownership and group_allowed above guarantee this ticket.
-            let _ = clock.finish_group(ticket);
+        if self.active.is_some() {
+            return Err(Error::Busy);
         }
-        packet.map(|packet| GroupPacket { packet, more_data })
+        if self.queue.is_empty() {
+            clock.finish_group(beacon)?;
+            return Ok(None);
+        }
+        let serial = self.serial.checked_add(1).ok_or(Error::Exhausted)?;
+        let packet = self.queue.reserve_pop().ok_or(Error::State)?;
+        self.serial = serial;
+        let ticket = GroupTicket {
+            queue: self.epoch,
+            beacon,
+            serial,
+        };
+        self.active = Some(ActiveGroup {
+            ticket,
+            armed: false,
+        });
+        Ok(Some(GroupPacket { packet, ticket }))
     }
 
-    /// Transfer one retained owner after admission and delivery are closed.
+    fn check(&self, ticket: GroupTicket, armed: bool) -> Result<(), Error> {
+        if !self.active.is_some_and(|active| active.ticket == ticket) {
+            return Err(Error::Stale);
+        }
+        if self.active.is_some_and(|active| active.armed != armed) {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    /// Validate the still-live window and final `MoreData` bit.
+    ///
+    /// # Errors
+    /// Stale reservation/window or already armed.
+    pub fn validate_publication(
+        &self,
+        clock: &BeaconClock,
+        ticket: GroupTicket,
+    ) -> Result<bool, Error> {
+        self.check(ticket, false)?;
+        if self.identity != clock.identity() || !clock.group_allowed(ticket.beacon) {
+            return Err(Error::Stale);
+        }
+        Ok(!self.queue.is_empty())
+    }
+
+    /// Arm a group packet before producer visibility, returning its exact
+    /// terminal owner and current `MoreData` policy. Apply the header and
+    /// commit or rollback while serialized against new arrivals and beacons.
+    ///
+    /// # Errors
+    /// Stale window, active phase mismatch or counter exhaustion.
+    pub fn arm(
+        &mut self,
+        clock: &BeaconClock,
+        ticket: GroupTicket,
+    ) -> Result<(GroupReceipt, bool), Error> {
+        let more = self.validate_publication(clock, ticket)?;
+        self.outstanding = self.outstanding.checked_add(1).ok_or(Error::Exhausted)?;
+        if let Some(active) = self.active.as_mut() {
+            active.armed = true;
+        }
+        Ok((GroupReceipt { ticket }, more))
+    }
+
+    /// Confirm accepted (or possibly visible) publication, freeing the
+    /// reserved slot. A replaced DTIM is never reopened or closed here.
+    /// The original physical owner retains the non-copyable terminal receipt.
+    ///
+    /// # Errors
+    /// Stale or unarmed reservation.
+    pub fn commit(&mut self, clock: &mut BeaconClock, ticket: GroupTicket) -> Result<(), Error> {
+        self.check(ticket, true)?;
+        self.queue.commit();
+        self.active = None;
+        if self.queue.is_empty() && clock.group_allowed(ticket.beacon) {
+            clock.finish_group(ticket.beacon)?;
+        }
+        Ok(())
+    }
+
+    /// Cancel a private reservation, restoring FIFO even after the advertised
+    /// window is replaced. The restored owner awaits the next valid DTIM.
+    ///
+    /// # Errors
+    /// Returns the unchanged packet on foreign or armed reservation.
+    pub fn cancel(&mut self, ticket: GroupTicket, packet: P) -> Result<(), (Error, P)> {
+        if let Err(reason) = self.check(ticket, false) {
+            return Err((reason, packet));
+        }
+        self.queue.restore(packet);
+        self.active = None;
+        Ok(())
+    }
+
+    /// Restore a definitely never-visible physical owner after the adapter
+    /// joins all producer work. Ambiguous publication must instead commit and
+    /// retain the receipt until terminal evidence or a proven device fence.
+    ///
+    /// # Errors
+    /// Returns the unchanged receipt and packet on stale or unarmed input.
+    pub fn rollback_unpublished(
+        &mut self,
+        receipt: GroupReceipt,
+        packet: P,
+    ) -> Result<(), (Error, GroupReceipt, P)> {
+        if let Err(reason) = self.check(receipt.ticket, true) {
+            return Err((reason, receipt, packet));
+        }
+        self.outstanding -= 1;
+        self.queue.restore(packet);
+        self.active = None;
+        Ok(())
+    }
+
+    /// Retire the exact original physical owner once, after terminal evidence.
+    /// The non-copyable receipt travels with the original packet, not a segment.
+    ///
+    /// # Errors
+    /// Returns the receipt on wrong queue or uncommitted reservation.
+    pub fn complete(&mut self, receipt: GroupReceipt) -> Result<(), (Error, GroupReceipt)> {
+        if receipt.ticket.queue != self.epoch || receipt.ticket.beacon.incarnation != self.identity
+        {
+            return Err((Error::Stale, receipt));
+        }
+        if self
+            .active
+            .is_some_and(|active| active.ticket == receipt.ticket)
+        {
+            return Err((Error::Busy, receipt));
+        }
+        if self.outstanding == 0 {
+            return Err((Error::Stale, receipt));
+        }
+        self.outstanding -= 1;
+        Ok(())
+    }
+
+    /// Drain one retained software owner after external admission closure.
+    /// Join the outstanding reservation before draining its FIFO successors.
     #[must_use = "the returned packet owner requires retirement"]
-    pub const fn retire_next(&mut self) -> Option<P> {
+    pub fn retire_next(&mut self) -> Option<P> {
+        if self.active.is_some() {
+            return None;
+        }
         self.queue.pop()
     }
 }

@@ -20,8 +20,12 @@ const fn nz(n: u8) -> Result<NonZeroU8, &'static str> {
         None => Err("positive test period"),
     }
 }
-fn ap(storage: &mut [Option<NonZeroU64>]) -> Result<AccessPoint<'_, u32, u32>, String> {
-    check(AccessPoint::new(NonZeroU64::MIN, Role::Ap, storage))
+type TestAp<'a> =
+    AccessPoint<u32, u32, &'a mut [Option<NonZeroU64>], Vec<Option<ApLink<u32, u32>>>>;
+
+fn ap(storage: &mut [Option<NonZeroU64>]) -> Result<TestAp<'_>, String> {
+    let links = (0..15).map(|_| None).collect::<Vec<_>>();
+    check(AccessPoint::new(NonZeroU64::MIN, Role::Ap, storage, links))
 }
 fn config(channel: u32, template: u32, period: u8) -> Result<Configuration<u32, u32>, String> {
     Ok(Configuration {
@@ -197,23 +201,36 @@ fn group_delivery_and_incarnation_fence() -> Result<(), String> {
     start(link, config(1, 10, 2)?)?;
     let mut packets = [None; 2];
     let c = clock(link)?;
-    let mut q = check(GroupQueue::new(c, &mut packets))?;
+    let mut q = check(GroupQueue::new(c, NonZeroU64::MIN, &mut packets))?;
     check(q.push(c, 1))?;
     check(q.push(c, 2))?;
     assert_eq!(check(q.push_evict(c, 3))?, Some(1));
     let ordinary = transmit(c, true)?;
-    assert!(q.release(c, ordinary).is_none());
+    assert!(matches!(q.reserve(c, ordinary), Err(Error::Stale)));
     let dtim = check(c.reserve(true))?;
-    assert!(q.release(c, dtim).is_none());
+    assert!(matches!(q.reserve(c, dtim), Err(Error::Stale)));
     check(c.publish(dtim))?;
     check(c.complete(dtim, true))?;
-    let p = q.release(c, dtim).ok_or("missing first")?;
-    assert_eq!((p.packet, p.more_data), (2, true));
-    let p = q.release(c, dtim).ok_or("missing last")?;
-    assert_eq!((p.packet, p.more_data), (3, false));
+    let (packet, ticket) = check(q.reserve(c, dtim))?
+        .ok_or("missing first")?
+        .into_parts();
+    let (first, more) = check(q.arm(c, ticket))?;
+    assert_eq!((packet, more), (2, true));
+    check(q.commit(c, ticket))?;
+    let (packet, ticket) = check(q.reserve(c, dtim))?
+        .ok_or("missing last")?
+        .into_parts();
+    let (last, more) = check(q.arm(c, ticket))?;
+    assert_eq!((packet, more), (3, false));
+    assert!(c.group_allowed(dtim));
+    check(q.commit(c, ticket))?;
+    assert!(!q.drained());
+    check(q.complete(last))?;
+    check(q.complete(first))?;
+    assert!(q.drained());
     assert!(!c.group_allowed(dtim));
     check(q.push(c, 4))?;
-    assert!(q.release(c, dtim).is_none());
+    assert!(matches!(q.reserve(c, dtim), Err(Error::Stale)));
     let stop = check(link.stop())?;
     check(link.publish(stop))?;
     assert_eq!(
@@ -226,7 +243,7 @@ fn group_delivery_and_incarnation_fence() -> Result<(), String> {
     start(link, config(6, 20, 1)?)?;
     let c = clock(link)?;
     assert_eq!(q.push(c, 5), Err(5));
-    assert!(q.release(c, dtim).is_none());
+    assert!(matches!(q.reserve(c, dtim), Err(Error::Stale)));
     assert_eq!(q.retire_next(), Some(4));
     Ok(())
 }
@@ -255,8 +272,8 @@ fn firmware_offload_contract_and_ordered_receipts() -> Result<(), String> {
     );
     let mut slots = [None::<u32>; 1];
     assert!(matches!(
-        GroupQueue::new(c, &mut slots),
-        Err(Error::Offload)
+        GroupQueue::new(c, NonZeroU64::MIN, &mut slots),
+        Err((Error::Offload, _))
     ));
     Ok(())
 }
@@ -371,13 +388,16 @@ fn every_csa_count_and_stop_during_announcement() -> Result<(), String> {
     assert_eq!(link.phase(), Phase::Stopped);
     Ok(())
 }
-fn queues(storage: &mut [[Option<u32>; 4]; 4]) -> Result<[Queue<'_, u32>; 4], Error> {
+type BorrowedQueues<'a> = [Queue<u32, &'a mut [Option<u32>; 4]>; 4];
+type OwnedQueues = [Queue<u32, Vec<Option<u32>>>; 4];
+
+fn queues(storage: &mut [[Option<u32>; 4]; 4]) -> Result<BorrowedQueues<'_>, String> {
     let [voice, video, best_effort, background] = storage;
     Ok([
-        Queue::new(voice)?,
-        Queue::new(video)?,
-        Queue::new(best_effort)?,
-        Queue::new(background)?,
+        check(Queue::new(voice))?,
+        check(Queue::new(video))?,
+        check(Queue::new(best_effort))?,
+        check(Queue::new(background))?,
     ])
 }
 #[test]
@@ -450,7 +470,8 @@ fn station_service_rollback_priority_and_completion() -> Result<(), String> {
     let last = next.frame_policy(1, true).ok_or("policy")?;
     assert!(last.eosp);
     assert_eq!(last.completion, FrameCompletion::Terminal);
-    check(sta.publish_service(next.ticket))?;
+    check(sta.arm_service(next.ticket))?;
+    check(sta.commit_service(next.ticket))?;
     assert_eq!(
         sta.cancel_service(next.ticket, &mut batch),
         Err(Error::Stale)
@@ -500,7 +521,8 @@ fn poll_external_priority_and_autonomous_offload() -> Result<(), String> {
             more_data: true
         }
     );
-    check(sta.publish_service(s.ticket))?;
+    check(sta.arm_service(s.ticket))?;
+    check(sta.commit_service(s.ticket))?;
     check(sta.finish_service(s.ticket))?;
     check(sta.set_external(peer, 0, 0))?;
     let s = check(sta.trigger(Trigger::Poll, &mut []))?;
@@ -542,5 +564,188 @@ fn fifo_wrap_and_eviction() -> Result<(), String> {
         [q.pop(), q.pop(), q.pop(), q.pop()],
         [Some(2), Some(3), Some(4), None]
     );
+    Ok(())
+}
+
+#[test]
+fn owned_sparse_links_and_storage_rejection() -> Result<(), String> {
+    let associations = vec![None; 2];
+    let links: Vec<Option<ApLink<u32, u32>>> = vec![None];
+    let mut ap = Box::new(check(AccessPoint::new(
+        NonZeroU64::MIN,
+        Role::Ap,
+        associations,
+        links,
+    ))?);
+    let legacy = check(ap.add_link(LinkId::LEGACY))?;
+    assert_eq!(legacy.link().get(), None);
+    assert_eq!(ap.add_link(check(LinkId::new(0))?), Err(Error::Busy));
+    check(ap.remove_link(legacy))?;
+    let explicit = check(ap.add_link(check(LinkId::new(14))?))?;
+    assert_eq!(explicit.link().get(), Some(14));
+    assert_ne!(explicit, legacy);
+    assert_eq!(ap.add_link(LinkId::LEGACY), Err(Error::Busy));
+    assert_eq!(ap.add_link(check(LinkId::new(0))?), Err(Error::Buffer));
+    let mut ap = *ap;
+    start(check(ap.link_mut(explicit))?, config(1, 10, 1)?)?;
+    assert!(matches!(ap.link_mut(legacy), Err(Error::Stale)));
+    let packet = Box::new([7_u8; 16]);
+    let ptr = packet.as_ptr();
+    let rejected = Queue::new(vec![Some(packet)])
+        .err()
+        .ok_or("occupied storage accepted")?;
+    assert_eq!(rejected.0, Error::Busy);
+    assert_eq!(rejected.1[0].as_ref().ok_or("owner lost")?.as_ptr(), ptr);
+    Ok(())
+}
+
+#[test]
+fn group_rollback_preserves_capacity_and_revalidates_dtim() -> Result<(), String> {
+    let mut storage = [];
+    let mut ap = ap(&mut storage)?;
+    let id = check(ap.add_link(LinkId::LEGACY))?;
+    let link = check(ap.link_mut(id))?;
+    start(link, config(1, 10, 2)?)?;
+    let c = clock(link)?;
+    let mut q = check(GroupQueue::new(c, NonZeroU64::MIN, vec![None; 2]))?;
+    check(q.push(c, 1))?;
+    let _ordinary = transmit(c, true)?;
+    let dtim = transmit(c, true)?;
+    let (packet, ticket) = check(q.reserve(c, dtim))?
+        .ok_or("reservation")?
+        .into_parts();
+    assert!(q.pending());
+    assert!(c.group_allowed(dtim));
+    assert!(matches!(q.reserve(c, dtim), Err(Error::Busy)));
+    assert!(!check(q.validate_publication(c, ticket))?);
+    check(q.push(c, 2))?;
+    assert_eq!(q.push(c, 3), Err(3));
+    let (receipt, more) = check(q.arm(c, ticket))?;
+    assert!(more);
+    assert_eq!(q.retire_next(), None);
+    let rejected = q.complete(receipt).err().ok_or("retired uncommitted")?;
+    assert_eq!(rejected.0, Error::Busy);
+    check(q.rollback_unpublished(rejected.1, packet))?;
+    assert!(c.group_allowed(dtim));
+    let (packet, ticket) = check(q.reserve(c, dtim))?.ok_or("retry")?.into_parts();
+    assert_eq!(packet, 1);
+    let _ordinary = transmit(c, true)?;
+    assert_eq!(q.validate_publication(c, ticket), Err(Error::Stale));
+    check(q.cancel(ticket, packet))?;
+    assert!(matches!(q.reserve(c, dtim), Err(Error::Stale)));
+    let newer = transmit(c, true)?;
+    let (packet, ticket) = check(q.reserve(c, newer))?.ok_or("new DTIM")?.into_parts();
+    assert_eq!(packet, 1);
+    let (first, more) = check(q.arm(c, ticket))?;
+    assert!(more);
+    check(q.commit(c, ticket))?;
+    let (packet, ticket) = check(q.reserve(c, newer))?.ok_or("second")?.into_parts();
+    assert_eq!(packet, 2);
+    let (last, more) = check(q.arm(c, ticket))?;
+    assert!(!more);
+    check(q.rollback_unpublished(last, packet))?;
+    assert!(c.group_allowed(newer));
+    let (packet, ticket) = check(q.reserve(c, newer))?
+        .ok_or("last retry")?
+        .into_parts();
+    let (last, more) = check(q.arm(c, ticket))?;
+    assert_eq!((packet, more), (2, false));
+    check(q.commit(c, ticket))?;
+    assert!(!c.group_allowed(newer));
+    assert!(!q.drained());
+    let mut foreign = check(GroupQueue::new(
+        c,
+        NonZeroU64::new(2).ok_or("epoch")?,
+        vec![None::<u32>],
+    ))?;
+    let rejected = foreign
+        .complete(first)
+        .err()
+        .ok_or("foreign receipt retired")?;
+    assert_eq!(rejected.0, Error::Stale);
+    check(q.complete(last))?;
+    check(q.complete(rejected.1))?;
+    assert!(q.drained());
+    Ok(())
+}
+
+#[test]
+fn partial_service_restores_suffix_and_requires_terminal_status() -> Result<(), String> {
+    let mut storage = [None; 1];
+    let mut ap = ap(&mut storage)?;
+    let peer = check(ap.associate(check(Aid::new(1))?))?;
+    let owned = || -> Result<OwnedQueues, String> {
+        Ok([
+            check(Queue::new(vec![None; 4]))?,
+            check(Queue::new(vec![None; 4]))?,
+            check(Queue::new(vec![None; 4]))?,
+            check(Queue::new(vec![None; 4]))?,
+        ])
+    };
+    let mut sta = Box::new(Station::new(
+        peer,
+        StationPolicy {
+            sleep: PowerSaveOwner::Host,
+            service: PowerSaveOwner::Host,
+            tim: PowerSaveOwner::Host,
+        },
+        check(AccessCategories::new(15))?,
+        MaxService::Four,
+        owned()?,
+        owned()?,
+    ));
+    check(sta.set_asleep(peer, PowerSaveOwner::Host, true))?;
+    for packet in 1..=4 {
+        check(sta.buffer(Ac::Voice, QueueKind::Buffered, packet))?;
+    }
+    let mut batch = [const { None }; 4];
+    let s = check(sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch))?;
+    check(sta.arm_service(s.ticket))?;
+    assert_eq!(sta.buffer(Ac::Voice, QueueKind::Buffered, 5), Err(5));
+    assert_eq!(sta.cancel_service(s.ticket, &mut batch), Err(Error::Stale));
+    check(sta.rollback_service(s.ticket))?;
+    let frame = batch[0].take().ok_or("missing frame")?;
+    batch[0] = Some(frame.map(|p| (p, 42)).map(|(p, _mapping)| p));
+    check(sta.cancel_service(s.ticket, &mut batch))?;
+    let s = check(sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch))?;
+    check(sta.set_asleep(peer, PowerSaveOwner::Host, false))?;
+    assert_eq!(sta.arm_service(s.ticket), Err(Error::State));
+    check(sta.cancel_service(s.ticket, &mut batch))?;
+    check(sta.set_asleep(peer, PowerSaveOwner::Host, true))?;
+    let s = check(sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch))?;
+    check(sta.arm_service(s.ticket))?;
+    assert_eq!(
+        sta.commit_partial_service(s.ticket, 2, &mut batch),
+        Err(Error::Stale)
+    );
+    assert_eq!(batch[0].take().ok_or("first")?.into_packet(), 1);
+    assert_eq!(batch[1].take().ok_or("second")?.into_packet(), 2);
+    let terminal = check(sta.commit_partial_service(s.ticket, 2, &mut batch))?;
+    assert_eq!(terminal.tid, 7);
+    assert!(terminal.more_data);
+    assert!(batch.iter().all(Option::is_none));
+    check(sta.buffer(Ac::Voice, QueueKind::Buffered, 5))?;
+    assert!(!sta.drained());
+    assert_eq!(sta.retire_next(), None);
+    assert_eq!(
+        sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch),
+        Err(Error::State)
+    );
+    check(sta.finish_service(s.ticket))?;
+    let next = check(sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch))?;
+    assert_eq!(batch[0].as_ref().map(|p| *p.packet()), Some(3));
+    assert_eq!(batch[1].as_ref().map(|p| *p.packet()), Some(4));
+    assert_eq!(batch[2].as_ref().map(|p| *p.packet()), Some(5));
+    check(sta.arm_service(next.ticket))?;
+    // All data accepted, but the appended EOSP Null was definitely rejected.
+    for slot in &mut batch[..3] {
+        let _owner = slot.take().ok_or("missing accepted owner")?.into_packet();
+    }
+    let terminal = check(sta.commit_partial_service(next.ticket, 3, &mut batch))?;
+    assert!(!terminal.more_data);
+    assert!(!sta.drained());
+    assert_eq!(sta.finish_service(s.ticket), Err(Error::Stale));
+    check(sta.finish_service(next.ticket))?;
+    assert!(sta.drained());
     Ok(())
 }
