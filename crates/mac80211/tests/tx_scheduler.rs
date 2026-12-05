@@ -611,6 +611,7 @@ fn checked_publication_rollback_and_terminal_credit() -> Result<(), String> {
         assert_eq!(scheduler.total_pending_us(), 80);
         let receipt = check(scheduler.prepare_publication(ticket))?;
         assert_eq!(check(scheduler.prepare_publication(ticket))?, receipt);
+        assert_eq!(receipt.reservation(), ticket);
         check(scheduler.validate_publication(receipt))?;
         assert_eq!(
             scheduler.complete(receipt, Completion::Unmeasured, 100),
@@ -620,7 +621,7 @@ fn checked_publication_rollback_and_terminal_credit() -> Result<(), String> {
         assert_eq!(scheduler.arm(receipt), Err(Error::Busy));
         // A possibly visible descriptor must keep the original owner/credit.
         let rejected = scheduler
-            .cancel(ticket, packet, Cancel::Requeue, 101)
+            .cancel(receipt.reservation(), packet, Cancel::Requeue, 101)
             .err()
             .ok_or("canceled an armed receipt")?;
         assert_eq!(rejected.reason, Error::Busy);

@@ -37,6 +37,17 @@ pub struct Receipt {
     pub(super) attempt: NonZeroU64,
 }
 
+impl Receipt {
+    /// Original reservation retained by this physical owner.
+    ///
+    /// Use it to cancel with the exact returned packet only when publication
+    /// was never armed or the armed attempt has been definitely rolled back.
+    #[must_use = "retain the original reservation for cancellation"]
+    pub const fn reservation(self) -> Ticket {
+        self.ticket
+    }
+}
+
 /// An owner is either a peer or an interface-level (no-peer) queue domain.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OwnerKind {
