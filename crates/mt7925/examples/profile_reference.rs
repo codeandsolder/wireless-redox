@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
     for (slot, rate) in (legacy::FIRST_SLOT..).zip(legacy::RATES) {
-        writeln!(out, "fixed {} {}", slot, rate.fixed_word())?;
+        writeln!(out, "fixed {slot} {}", rate.fixed_word())?;
     }
     for nss in 1..=4 {
         for band in profile(nss)?.bands() {
