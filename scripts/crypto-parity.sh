@@ -7,6 +7,7 @@ scratch=$(realpath "${2:?scratch directory required}")
 target=$(realpath -m "${3:?Cargo target directory required}")
 shift 3
 : "${1:?C compiler required}"
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 printf '%s  %s\n' 6ec76a4cb0988b5382b2fc5053610a56ada90b8ef6a5a4f2807cd433badb9454 "$archive" | sha256sum --check --status
 work=$(mktemp -d "$scratch/crypto.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
@@ -97,8 +98,9 @@ int main(void) {
     return ferror(stdin) || ferror(stdout) || !feof(stdin);
 }
 C
-"$@" -std=gnu11 -O2 -Wall -Wextra -Werror -c "$work/oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$work/oracle.c" oracle "$@" -std=gnu11 -O2 -Wall -Wextra -Werror
+link_oracle "$work" oracle "$@"
 cargo run --locked --offline --quiet --target-dir "$target" -p wireless-mac80211 --example crypto_reference -- "$work/input" > "$work/rust-output"
 "$work/oracle" < "$work/input" > "$work/c-output"
 cmp "$work/c-output" "$work/rust-output"

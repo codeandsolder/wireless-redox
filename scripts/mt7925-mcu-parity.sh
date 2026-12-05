@@ -28,8 +28,9 @@ sed -n '/^#define MCU_PQ_ID/p; /^#define MCU_PKT_ID/p; /^struct mt76_connac2_mcu
 sed -n '172,197p; /^#define MT_TXD0_Q_IDX[[:space:]]/p; /^#define MT_TXD0_PKT_FMT[[:space:]]/p; /^#define MT_TXD0_TX_BYTES[[:space:]]/p; /^#define MT_TXD1_HDR_FORMAT[[:space:]]/p' mt76_connac3_mac.h >> definitions.inc
 sed -n '/^struct mt7925_mcu_rxd {/,/^}/p; /^struct mt7925_mcu_uni_event {/,/^}/p' mt7925/mcu.h >> definitions.inc
 sed -n '/^int mt7925_mcu_fill_message(/,/^}/p' mt7925/mcu.c > helpers.inc
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/mt7925_mcu_oracle.c" -o oracle.o
-"$@" oracle.o -o oracle
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mt7925_mcu_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example mcu_reference > "$work/rust-values"

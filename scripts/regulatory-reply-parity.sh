@@ -15,8 +15,9 @@ tar --zstd -xOf "$archive" backports-7.2/net/wireless/nl80211.c > "$work/nl80211
 tar --zstd -xOf "$archive" backports-7.2/net/wireless/reg.c > "$work/reg.c"
 sed -n '/^static unsigned int$/{N;/reg_get_max_bandwidth_from_range/{p;:loop;n;p;/^}/!b loop;}}; /^unsigned int reg_get_max_bandwidth(/,/^}/p' "$work/reg.c" > "$work/bandwidth.inc"
 sed -n '/^static int nl80211_put_regdom(/,/^}/p; /^static int nl80211_get_reg_do(/,/^}/p; /^static int nl80211_send_regdom(/,/^}/p; /^static bool nl80211_reg_change_event_fill(/,/^}/p; /^void nl80211_common_reg_change_event(/,/^}/p' "$work/nl80211.c" > "$work/functions.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/regulatory_reply_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/regulatory_reply_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-cfg80211 --example regulatory_reply_reference > "$work/rust-values"

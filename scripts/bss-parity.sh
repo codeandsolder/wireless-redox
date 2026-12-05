@@ -13,8 +13,9 @@ work=$(mktemp -d "$scratch/bss-parity.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
 tar --zstd -xOf "$archive" backports-7.2/net/wireless/scan.c > "$work/scan.c"
 sed -n '/^enum bss_compare_mode {/,/^};/p; /^static int cmp_bss(/,/^}/p; /^static bool __cfg80211_unlink_bss(/,/^}/p; /^static void __cfg80211_bss_expire(/,/^}/p; /^static bool cfg80211_bss_expire_oldest(/,/^}/p; /^static bool cfg80211_combine_bsses(/,/^}/p' "$work/scan.c" > "$work/functions.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/bss_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/bss_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-cfg80211 --example bss_reference > "$work/rust-values"

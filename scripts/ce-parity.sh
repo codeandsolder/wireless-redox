@@ -17,8 +17,9 @@ done
 sed -n '/^#define HAL_ADDR_LSB_REG_MASK[[:space:]]/p; /^#define HAL_ADDR_MSB_REG_SHIFT[[:space:]]/p' "$work/hal.h" > "$work/ce_definitions.inc"
 sed -n '/^#define HAL_CE_SRC_DESC_/p; /^#define HAL_CE_DEST_DESC_/p; /^#define HAL_CE_DST_STATUS_DESC_/p; /^struct hal_ce_srng_src_desc {/,/^}/p; /^struct hal_ce_srng_dest_desc {/,/^}/p; /^struct hal_ce_srng_dst_status_desc {/,/^}/p' "$work/hal_desc.h" >> "$work/ce_definitions.inc"
 sed -n '/^void ath12k_wifi7_hal_ce_src_set_desc(/,/^}/p; /^void ath12k_wifi7_hal_ce_dst_set_desc(/,/^}/p; /^u32 ath12k_wifi7_hal_ce_dst_status_get_length(/,/^}/p' "$work/hal.c" > "$work/ce_helpers.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/ce_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/ce_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example ce_reference > "$work/rust-values"

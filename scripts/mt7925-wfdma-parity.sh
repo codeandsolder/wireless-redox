@@ -25,8 +25,9 @@ sed -n '/^#define MT_DMA_CTL_/p; /^#define MT_DMA_INFO_DMA_FRAG/p; /^#define MT_
 sed -n '/^void mt76_connac_write_hw_txp(/,/^}/p' mt76_connac_mac.c > helpers.inc
 printf 'static inline void\n' >> helpers.inc
 sed -n '/^mt76_dma_should_drop_buf(/,/^}/p' dma.h >> helpers.inc
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/mt7925_wfdma_oracle.c" -o oracle.o
-"$@" oracle.o -o oracle
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mt7925_wfdma_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example wfdma_reference > "$work/rust-values"

@@ -40,8 +40,9 @@ sed -n '/^enum ieee80211_ac_numbers {/,/^};/p' "$work/mac80211.h" > "$work/tx_en
     sed -n '/^ieee80211_txq_schedule_airtime_check(/,/^}/p; /^void ieee80211_txq_schedule_start(/,/^}/p' "$work/tx.c"
     sed -n '/^void ieee80211_sta_register_airtime(/,/^}/p; /^void ieee80211_sta_update_pending_airtime(/,/^}/p' "$work/sta_info.c"
 } > "$work/tx_helpers.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/tx_scheduler_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/tx_scheduler_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I.
+link_oracle "$work" oracle "$@"
 cd "$repo"
 if [ -n "$trace" ]; then
     cp "$trace" "$work/input"
