@@ -229,6 +229,27 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// Whether this live grant is an expiry-only extension of the original
+    /// configuration. Hardware constraints, operation, identity and tuning
+    /// must remain identical. This comparison alone is not live admission.
+    #[must_use = "do not reuse hardware configuration across changed RF authority"]
+    pub fn extends(&self, original: &Self) -> bool {
+        self.ticket == original.ticket
+            && self.context == original.context
+            && self.request
+                == Request {
+                    expires_ms: self.request.expires_ms,
+                    ..original.request
+                }
+            && self.admission
+                == Admission {
+                    expires_ms: self.admission.expires_ms,
+                    ..original.admission
+                }
+            && self.request.expires_ms >= original.request.expires_ms
+            && self.admission.expires_ms >= original.admission.expires_ms
+    }
+
     /// Detector requirements for this producer, not for passive reception or
     /// associated client TX. The inventory adapter maps these typed values
     /// to its normalized interface-combination capability masks.
@@ -831,20 +852,24 @@ impl<P: PolicyProvider> Owner<'_, P> {
             expires_ms,
             ..record.grant.request
         };
-        let resolved = self.state.policy.policy().resolve(request, now)?;
-        let record = self.record_mut(ticket)?;
-        if resolved.admission.expires_ms < record.grant.admission.expires_ms {
+        let resolved = self.resolve_request(request, now)?;
+        let replacement = Grant {
+            request,
+            admission: resolved.admission,
+            ..record.grant
+        };
+        if !replacement.extends(&record.grant) || resolved.dfs_mask != record.dfs_mask {
             return Err(Error::Evidence);
         }
-        record.grant.request = request;
-        record.grant.admission = resolved.admission;
+        let record = self.record_mut(ticket)?;
+        record.grant = replacement;
         Ok(&record.grant)
     }
 
     /// Whether all RF producers have returned their exact owners.
     #[must_use = "do not release radio resources until all producers drain"]
     pub fn drained(&self) -> bool {
-        self.grants.iter().all(|slot| slot.0.is_none())
+        self.state.retune.is_none() && self.grants.iter().all(|slot| slot.0.is_none())
     }
 }
 

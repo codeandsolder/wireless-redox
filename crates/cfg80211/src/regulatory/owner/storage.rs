@@ -192,6 +192,7 @@ where
     /// Returns the original authority if any admission or producer remains.
     pub fn into_resources(self) -> Result<Resources<P, D, G, N>, Self> {
         if !self.state.closed
+            || self.state.retune.is_some()
             || self.grants.as_ref().iter().any(|slot| slot.0.is_some())
             || self.networks.as_ref().iter().any(|slot| slot.0.is_some())
         {

@@ -87,13 +87,13 @@ impl Binding {
         Ok(())
     }
 
-    fn check_grant<P: ProfileSource, R: PolicyProvider>(
+    fn check_grant<'a, P: ProfileSource, R: PolicyProvider>(
         self,
         registry: &Registry<'_, P>,
-        rf: &mut rf::Owner<'_, R>,
+        rf: &'a mut rf::Owner<'_, R>,
         grant: &Grant,
         now_ms: u64,
-    ) -> Result<()> {
+    ) -> Result<&'a Grant> {
         if registry.running(self.activation.interface())? != self.activation {
             return Err(Error::STALE);
         }
@@ -104,7 +104,13 @@ impl Binding {
         if !matches!(grant.request.operation, rf::Operation::Initiate(_)) {
             return Err(Error::PERMISSION);
         }
-        owners::validate_channel(rf, grant, true, now_ms)
+        let live = rf
+            .validate(grant.ticket, true, now_ms)
+            .map_err(owners::regulatory_error)?;
+        if !live.extends(grant) {
+            return Err(Error::STALE);
+        }
+        Ok(live)
     }
 
     /// Reserve start only against a live initiating RF grant.
@@ -135,6 +141,7 @@ impl Binding {
                 return Err(Error::STALE);
             }
             self.check_grant(registry, rf, config.channel.borrow(), now_ms)
+                .map(|_| ())
         })();
         if let Err(error) = checked {
             return Err((error, config));
@@ -150,14 +157,35 @@ impl Binding {
     pub fn validate<'a, P: ProfileSource, R: PolicyProvider, C: Borrow<Grant>, T>(
         self,
         registry: &Registry<'_, P>,
-        rf: &mut rf::Owner<'_, R>,
-        link: &'a ApLink<C, T>,
+        rf: &'a mut rf::Owner<'_, R>,
+        link: &ApLink<C, T>,
         now_ms: u64,
     ) -> Result<&'a Grant> {
         self.check_native(link)?;
         let grant = link.active().ok_or(Error::NO_LINK)?.channel.borrow();
-        self.check_grant(registry, rf, grant, now_ms)?;
-        Ok(grant)
+        self.check_grant(registry, rf, grant, now_ms)
+    }
+
+    /// Renew the original AP RF owner without replacing templates or changing
+    /// the beacon clock. Only expiry extensions of identical hardware
+    /// configuration are permitted; callers must reschedule actual producer
+    /// expiry fences under the same serialization.
+    ///
+    /// # Errors
+    /// Stale, revoked, expired or changed RF owner, invalid expiry or closed
+    /// link activation.
+    pub fn renew<P: ProfileSource, R: PolicyProvider, C: Borrow<Grant>, T>(
+        self,
+        registry: &Registry<'_, P>,
+        rf: &mut rf::Owner<'_, R>,
+        link: &ApLink<C, T>,
+        expires_ms: u64,
+        now_ms: u64,
+    ) -> Result<Grant> {
+        let ticket = self.validate(registry, rf, link, now_ms)?.ticket;
+        rf.renew(ticket, expires_ms, now_ms)
+            .copied()
+            .map_err(owners::regulatory_error)
     }
 
     /// Arm start/update/stop immediately before physical producer visibility.
