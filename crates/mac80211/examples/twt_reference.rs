@@ -53,19 +53,15 @@ fn transcript(raw: u16, control: u8, out: &mut impl Write) -> TestResult {
         && interval >= duration;
     write!(
         out,
-        "{} {} {} {} {} {} {} {} {} {} {} {} {}",
-        raw,
+        "{raw} {} {} {} {} {} {} {flow} {} {} {interval} {duration} {}",
         decoded.individual.control(),
         u8::from(request.request()),
         command(request.command()),
         u8::from(request.triggered()),
         u8::from(request.recurrence() == Recurrence::Implicit),
         u8::from(request.announcement() == Announcement::Unannounced),
-        flow,
         request.exponent(),
         u8::from(request.protected()),
-        interval,
-        duration,
         u8::from(supported)
     )?;
     for byte in body {
