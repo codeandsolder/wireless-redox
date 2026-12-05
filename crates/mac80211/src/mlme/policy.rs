@@ -22,25 +22,25 @@ impl Algorithm {
     pub const EPPKE: Self = Self(9);
 
     /// Preserve the original wire algorithm number.
-    #[must_use]
+    #[must_use = "retain the wire authentication algorithm"]
     pub const fn from_wire(value: u16) -> Self {
         Self(value)
     }
 
     /// Original wire algorithm number.
-    #[must_use]
+    #[must_use = "encode the original algorithm number"]
     pub const fn wire(self) -> u16 {
         self.0
     }
 
     /// Authentication algorithm known to the pinned Linux reference.
-    #[must_use]
+    #[must_use = "reject unknown algorithms before publication"]
     pub const fn supported(self) -> bool {
         matches!(self.0, 0..=6 | 8 | 9 | 128)
     }
 
     /// Open authentication needs no userspace cryptographic continuation.
-    #[must_use]
+    #[must_use = "select the appropriate authentication owner"]
     pub const fn native_open(self) -> bool {
         self.0 == Self::OPEN.0
     }
@@ -65,7 +65,7 @@ pub enum Exchange {
 impl Exchange {
     /// Initial response timeout. A TX-status capable device first has a
     /// longer budget for scheduling/completing the transmission.
-    #[must_use]
+    #[must_use = "arm the correct initial exchange timer"]
     pub const fn initial_timeout(self, reports_ack: bool) -> u64 {
         if reports_ack {
             500
@@ -77,7 +77,7 @@ impl Exchange {
     }
 
     /// Response budget after a confirmed TX acknowledgment.
-    #[must_use]
+    #[must_use = "arm the response timer after acknowledgment"]
     pub const fn acknowledged_timeout(self) -> u64 {
         if matches!(self, Self::Authentication(Algorithm::SAE)) {
             2_000
@@ -104,7 +104,7 @@ pub enum Authentication {
 
 /// Classify a received authentication response against the expected
 /// transaction. The 802.1X encapsulation length must be parsed by the caller.
-#[must_use]
+#[must_use = "apply the classified authentication result"]
 pub const fn authentication(
     algorithm: Algorithm,
     expected: u16,
@@ -144,7 +144,7 @@ pub const fn authentication(
 /// The Linux managed
 /// station policy. Invalid AIDs disable power-save rather than aborting
 /// association. S1G has a different wire layout and is not a target band.
-#[must_use]
+#[must_use = "enable power saving only for a valid association ID"]
 pub const fn aid(raw: u16) -> Option<core::num::NonZeroU16> {
     let value = raw & 0x07ff;
     if value > 2007 {
@@ -159,14 +159,14 @@ pub const fn aid(raw: u16) -> Option<core::num::NonZeroU16> {
 /// Convert from 1024-us TUs into
 /// milliseconds, rounding upward so the retry is never sent prematurely.
 /// The full 32-bit wire range is representable without intermediate overflow.
-#[must_use]
+#[must_use = "do not retry association before the comeback interval"]
 pub const fn comeback_ms(tu: u32) -> u64 {
     (tu as u64 * 1024).div_ceil(1000)
 }
 
 /// Whether a wrapping monotonic-millisecond deadline has been reached.
 /// All intervals owned by MLME are less than half the counter range.
-#[must_use]
+#[must_use = "recheck the deadline before processing timer work"]
 pub const fn reached(now: u64, deadline: u64) -> bool {
     now.wrapping_sub(deadline) < (1u64 << 63)
 }

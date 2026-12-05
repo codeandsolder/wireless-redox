@@ -28,13 +28,13 @@ pub struct ConnectionId {
 
 impl ConnectionId {
     /// Allocated interface lifetime.
-    #[must_use]
+    #[must_use = "qualify events by interface lifetime"]
     pub const fn interface(self) -> NonZeroU64 {
         self.interface
     }
 
     /// Monotonic connection generation within that interface.
-    #[must_use]
+    #[must_use = "qualify events by connection generation"]
     pub const fn generation(self) -> NonZeroU64 {
         self.generation
     }
@@ -50,7 +50,7 @@ pub struct Ticket {
 
 impl Ticket {
     /// Connection owning this exact operation.
-    #[must_use]
+    #[must_use = "route completion to the owning connection"]
     pub const fn connection(self) -> ConnectionId {
         self.connection
     }
@@ -98,7 +98,7 @@ pub struct Ssid {
 
 impl Ssid {
     /// Construct a nonempty SSID of at most 32 bytes.
-    #[must_use]
+    #[must_use = "retain the validated binary SSID"]
     pub fn new(bytes: &[u8]) -> Option<Self> {
         if bytes.is_empty() || bytes.len() > 32 {
             return None;
@@ -112,7 +112,7 @@ impl Ssid {
     }
 
     /// Original binary SSID.
-    #[must_use]
+    #[must_use = "encode or compare the original SSID"]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes[..usize::from(self.len)]
     }
@@ -471,7 +471,7 @@ enum Admin {
 
 impl Station {
     /// Construct an administratively down interface with a unique lifetime.
-    #[must_use]
+    #[must_use = "retain the station owner for its entire lifetime"]
     pub const fn new(interface: NonZeroU64, timing: Timing) -> Self {
         Self {
             interface,
@@ -500,14 +500,14 @@ impl Station {
     }
 
     /// Current exact connection ID, including an owner being retired.
-    #[must_use]
+    #[must_use = "route operations to the current connection"]
     pub fn current(&self) -> Option<ConnectionId> {
         self.live.as_ref().map(|live| live.id)
     }
 
     /// Original request for this exact connection. A queued roam target may
     /// be inspected but cannot publish until the old owners drain.
-    #[must_use]
+    #[must_use = "recover the exact original request"]
     pub fn request(&self, id: ConnectionId) -> Option<&Request> {
         if let Some(live) = &self.live
             && live.id == id
@@ -521,7 +521,7 @@ impl Station {
     }
 
     /// Current admitted data class for an exact live association/link.
-    #[must_use]
+    #[must_use = "enforce data and control-port admission"]
     pub fn admission(&self, source: RxLink) -> Admission {
         let Some(live) = self.live.as_ref() else {
             return Admission::Closed;
@@ -548,7 +548,7 @@ impl Station {
 
     /// Current operation's deadline. A timer must retain this ticket and
     /// recheck the deadline after serializing with RX and TX completion.
-    #[must_use]
+    #[must_use = "schedule or cancel the qualified timer"]
     pub fn deadline(&self) -> Option<(Ticket, u64)> {
         self.live.as_ref()?.phase.deadline()
     }

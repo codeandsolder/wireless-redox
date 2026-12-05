@@ -53,7 +53,7 @@ impl<'a> Auth<'a> {
     }
 
     /// Whether the original extra data already supplies a Multi-Link element.
-    #[must_use]
+    #[must_use = "preserve the existing negotiated Multi-Link element"]
     pub fn has_multi_link(self) -> bool {
         Elements::new(self.data)
             .map_while(Result::ok)
@@ -240,7 +240,7 @@ pub enum DisconnectKind {
 
 impl DisconnectKind {
     /// On-air management subtype.
-    #[must_use]
+    #[must_use = "encode the exact termination subtype"]
     pub const fn subtype(self) -> u8 {
         match self {
             Self::Disassociation => 10,

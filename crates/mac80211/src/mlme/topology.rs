@@ -18,13 +18,13 @@ pub struct Address([u8; 6]);
 
 impl Address {
     /// Reject multicast and zero addresses.
-    #[must_use]
+    #[must_use = "retain only a validated unicast address"]
     pub fn new(bytes: [u8; 6]) -> Option<Self> {
         (bytes[0] & 1 == 0 && bytes != [0; 6]).then_some(Self(bytes))
     }
 
     /// Original six MAC address octets.
-    #[must_use]
+    #[must_use = "encode the original address octets"]
     pub const fn bytes(self) -> [u8; 6] {
         self.0
     }
@@ -139,43 +139,43 @@ impl Target {
     }
 
     /// Logical local address.
-    #[must_use]
+    #[must_use = "identify the logical local station"]
     pub const fn local(&self) -> Address {
         self.local
     }
 
     /// Logical AP or AP MLD address.
-    #[must_use]
+    #[must_use = "identify the logical peer station"]
     pub const fn peer(&self) -> Address {
         self.peer
     }
 
     /// Association link ID.
-    #[must_use]
+    #[must_use = "route association through the selected link"]
     pub const fn primary(&self) -> u8 {
         self.primary
     }
 
     /// Requested link bitmap.
-    #[must_use]
+    #[must_use = "limit operation to requested link IDs"]
     pub const fn mask(&self) -> u16 {
         self.mask
     }
 
     /// Whether this attempt uses MLD addresses and multi-link negotiation.
-    #[must_use]
+    #[must_use = "choose the correct multi-link wire and identity policy"]
     pub const fn mld(&self) -> bool {
         self.mld
     }
 
     /// Allocated link with a matching IEEE link ID.
-    #[must_use]
+    #[must_use = "retain the exact link incarnation"]
     pub fn link(&self, id: u8) -> Option<Link> {
         self.links.get(usize::from(id)).copied().flatten()
     }
 
     /// Whether a later association preserves the authenticated primary.
-    #[must_use]
+    #[must_use = "preserve the authenticated primary during association"]
     pub fn same_primary(&self, other: &Self) -> bool {
         self.local == other.local
             && self.peer == other.peer
@@ -186,7 +186,7 @@ impl Target {
 
     /// Whether this target would reuse a link incarnation from another
     /// attempt. This is forbidden until a new unique inventory allocation.
-    #[must_use]
+    #[must_use = "reject reused link incarnations"]
     pub fn reuses(&self, other: &Self) -> bool {
         self.links.iter().flatten().any(|link| {
             other
@@ -199,7 +199,7 @@ impl Target {
 
     /// Match normalized logical or actual link addresses, using the exact
     /// link incarnation. Mixed logical/actual triples are not accepted.
-    #[must_use]
+    #[must_use = "reject frames from another link or peer"]
     pub fn matches(
         &self,
         id: u8,
@@ -240,7 +240,7 @@ pub struct Association {
 
 impl Association {
     /// Validate trusted firmware result against the request topology.
-    #[must_use]
+    #[must_use = "validate negotiated links against the request"]
     pub fn valid_for(&self, target: &Target) -> bool {
         if self.links & !target.mask() != 0
             || self.links & (1 << target.primary()) == 0
