@@ -36,9 +36,10 @@ static REGISTER: unsafe fn(&DeviceRef, NonZeroU64, &wiphy::Profile<'_>) -> Resul
 #[used]
 static HANDLE: fn(&Radio) -> Arc<wiphy::Controller<Policy>> = Radio::controller;
 #[used]
-static DONE: fn(&wiphy::Controller<Policy>, Ticket, bool) -> Result = wiphy::Controller::complete;
+static DONE: fn(&wiphy::Controller<Policy>, Ticket, bool, fn() -> bool) -> Result =
+    wiphy::Controller::complete;
 #[used]
-static BSS: fn(&wiphy::Controller<Policy>, Ticket, Channel, i32, &[u8]) -> Result =
+static BSS: fn(&wiphy::Controller<Policy>, Ticket, Channel, i32, &[u8], fn() -> bool) -> Result =
     wiphy::Controller::report_bss;
 #[used]
 static SHUTDOWN: fn(&mut Radio) = Radio::shutdown;
