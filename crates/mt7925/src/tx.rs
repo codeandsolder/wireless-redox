@@ -158,7 +158,7 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
 
     /// Number of staged descriptors not yet published to hardware.
     #[must_use = "do not publish another producer's staged batch"]
-    pub fn staged(&self) -> usize {
+    pub const fn staged(&self) -> usize {
         self.ring.queued() - self.ring.published()
     }
 
