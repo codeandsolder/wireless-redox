@@ -91,4 +91,99 @@ cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211
 "$work/oracle" > "$work/c-values"
 cmp "$work/c-values" "$work/rust-values"
 echo "Matched 8,192 original C TIM/DTIM elements byte-for-byte."
+tar --zstd -xOf "$archive" backports-7.2/net/mac80211/sta_info.c > "$work/sta_info.c"
+cat > "$work/ps.c" <<'C'
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef uint8_t u8;
+#define BIT(n) (1UL << (n))
+#define WARN_ON(x) ((void)(x))
+#define IEEE80211_NUM_ACS 4
+enum { IEEE80211_AC_VO, IEEE80211_AC_VI, IEEE80211_AC_BE, IEEE80211_AC_BK };
+static const u8 ieee80211_ac_to_qos_mask[] = {1,2,4,8};
+enum ieee80211_frame_release_type {IEEE80211_FRAME_RELEASE_PSPOLL, IEEE80211_FRAME_RELEASE_UAPSD};
+struct sk_buff { u8 id; };
+struct sk_buff_head { struct sk_buff *items[128]; unsigned first,len; };
+static bool skb_queue_empty(const struct sk_buff_head *q) { return !q->len; }
+static struct sk_buff *skb_dequeue(struct sk_buff_head *q) {
+    if (!q->len) return NULL;
+    q->len--;
+    return q->items[q->first++];
+}
+static void __skb_queue_tail(struct sk_buff_head *q,struct sk_buff *p) {
+    if (q->first+q->len >= 128) abort();
+    q->items[q->first+q->len++]=p;
+}
+struct ieee80211_local { unsigned total_ps_buffered; };
+struct ieee80211_sub_if_data { struct ieee80211_local *local; };
+struct sta_info {
+    struct ieee80211_sub_if_data *sdata;
+    struct sk_buff_head tx_filtered[4],ps_tx_buf[4];
+    unsigned long driver_buffered_tids,txq_buffered_tids;
+};
+static int fls(unsigned long x) { return x ? 64-__builtin_clzl(x) : 0; }
+static int hweight16(unsigned long x) { return __builtin_popcount(x&0xffff); }
+
+C
+sed -n '/^static unsigned long ieee80211_tids_for_ac(/,/^}/p; /^static int find_highest_prio_tid(/,/^}/p; /^ieee80211_sta_ps_more_data(/,/^}/p; /^ieee80211_sta_ps_get_frames(/,/^}/p' "$work/sta_info.c" |
+    sed -e 's/^ieee80211_sta_ps_more_data(/static bool ieee80211_sta_ps_more_data(/' -e 's/^ieee80211_sta_ps_get_frames(/static void ieee80211_sta_ps_get_frames(/' >> "$work/ps.c"
+cat >> "$work/ps.c" <<'C'
+static uint32_t random_value(uint32_t *r) {
+    *r^=*r<<13; *r^=*r>>17; *r^=*r<<5; return *r;
+}
+int main(void) {
+    uint32_t rng=0x9e3779b9;
+    for(unsigned i=0;i<16384;i++) {
+        struct ieee80211_local local={0};
+        struct ieee80211_sub_if_data sdata={.local=&local};
+        struct sta_info sta={.sdata=&sdata};
+        struct sk_buff packets[4][2][3];
+        struct sk_buff_head frames={0};
+        u8 delivery=(i>>1)&15;
+        bool poll=!(i&1)||!delivery;
+        u8 ignored=poll?(delivery==15?0:delivery):(15^delivery);
+        int limit=poll?1:(int[]){128,2,4,6}[(i>>5)&3];
+        enum ieee80211_frame_release_type reason=poll?IEEE80211_FRAME_RELEASE_PSPOLL:IEEE80211_FRAME_RELEASE_UAPSD;
+        sta.driver_buffered_tids=(i%3==0)?random_value(&rng)&255:0;
+        sta.txq_buffered_tids=(i%7==0)?random_value(&rng)&255:0;
+        for(unsigned ac=0;ac<4;ac++) {
+            for(unsigned k=0;k<2;k++) {
+                unsigned n=random_value(&rng)%4;
+                for(unsigned j=0;j<n;j++) {
+                    struct sk_buff *p=&packets[ac][k][j];
+                    p->id=1+ac*8+k*4+j;
+                    __skb_queue_tail(k?&sta.ps_tx_buf[ac]:&sta.tx_filtered[ac],p);
+                    if(k) local.total_ps_buffered++;
+                }
+            }
+        }
+        unsigned long tids=0;
+        ieee80211_sta_ps_get_frames(&sta,limit,ignored,reason,&frames,&tids);
+        bool more=ieee80211_sta_ps_more_data(&sta,ignored,reason,tids);
+        if(tids && poll) tids=BIT(find_highest_prio_tid(tids));
+        if(tids) {
+            printf("E %lu %d %d\n",tids,limit,more);
+        } else if(frames.len) {
+            printf("H %u %d",frames.len,more);
+            struct sk_buff *p;
+            while((p=skb_dequeue(&frames))) printf(" %u",p->id);
+            puts("");
+        } else {
+            unsigned ac=0;
+            while(ignored & ieee80211_ac_to_qos_mask[ac]) ac++;
+            printf("N %u\n",7-2*ac);
+        }
+    }
+    return fflush(stdout)==EOF;
+}
+
+C
+"$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -c "$work/ps.c" -o "$work/ps.o"
+"$@" "$work/ps.o" -o "$work/ps"
+cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example ap_tim_reference -- ps > "$work/rust-ps"
+"$work/ps" > "$work/c-ps"
+cmp "$work/c-ps" "$work/rust-ps"
+echo "Matched 16,384 original C PS-Poll/U-APSD service selections."
 
