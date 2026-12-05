@@ -35,13 +35,13 @@ pub struct WiphyId(u32);
 
 impl WiphyId {
     /// Exact `NL80211_ATTR_WIPHY` value.
-    #[must_use]
+    #[must_use = "use the exact Linux wiphy index"]
     pub const fn index(self) -> u32 {
         self.0
     }
 
     /// Unique scan lane identity for the existing scan owner.
-    #[must_use]
+    #[must_use = "use the stable scan-lane identity"]
     pub const fn scan_identity(self) -> NonZeroU64 {
         // A wiphy index is at most i32::MAX.
         match NonZeroU64::new(self.0 as u64 + 1) {
@@ -60,14 +60,14 @@ pub struct InterfaceId {
 
 impl InterfaceId {
     /// Owning logical wiphy.
-    #[must_use]
+    #[must_use = "retain the owning wiphy identity"]
     pub const fn wiphy(self) -> WiphyId {
         self.wiphy
     }
 
     /// Linux WDEV: wiphy index in high 32 bits, interface ID in low 32 bits.
     /// Also the non-reused identity for the existing endpoint queue.
-    #[must_use]
+    #[must_use = "use the exact non-reused WDEV identity"]
     pub const fn wire(self) -> NonZeroU64 {
         self.wire
     }
@@ -93,13 +93,13 @@ pub struct LinkId {
 
 impl LinkId {
     /// Owning interface incarnation.
-    #[must_use]
+    #[must_use = "retain the owning interface incarnation"]
     pub const fn interface(self) -> InterfaceId {
         self.interface
     }
 
     /// IEEE link identifier, or the implicit legacy link.
-    #[must_use]
+    #[must_use = "use the qualified link number"]
     pub const fn number(self) -> LinkNumber {
         self.number
     }
@@ -153,7 +153,7 @@ pub trait ProfileSource {
     fn software_roles(&self) -> u16;
 
     /// Common capability view of all members; per-radio data remains separate.
-    #[must_use]
+    #[must_use = "use the intersection of qualified radio capabilities"]
     fn common(&self) -> Option<Common> {
         self.radios().map(|r| r.common).reduce(Common::intersect)
     }
@@ -285,7 +285,7 @@ pub struct Activation {
 
 impl Activation {
     /// Owning registration.
-    #[must_use]
+    #[must_use = "retain the owning interface incarnation"]
     pub const fn interface(self) -> InterfaceId {
         self.interface
     }
@@ -480,7 +480,7 @@ where
     }
 
     /// Borrow the current authority under its caller-provided lock.
-    #[must_use]
+    #[must_use = "retain the registry borrow while performing inventory transitions"]
     pub fn registry(&mut self) -> Registry<'_, P> {
         Registry {
             generations: &mut self.generations,

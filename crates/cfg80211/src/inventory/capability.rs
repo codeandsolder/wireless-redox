@@ -46,7 +46,7 @@ pub enum Role {
 
 impl Role {
     /// Decode a supported interface type from its exact nl80211 value.
-    #[must_use]
+    #[must_use = "check the decoded interface role"]
     pub const fn from_uapi(value: u32) -> Option<Self> {
         match value {
             1 => Some(Self::Adhoc),
@@ -67,19 +67,19 @@ impl Role {
     }
 
     /// Exact nl80211 interface type bit.
-    #[must_use]
+    #[must_use = "use the role capability bit"]
     pub const fn bit(self) -> u16 {
         1 << (self as u8)
     }
 
     /// Whether this type owns a Linux network interface.
-    #[must_use]
+    #[must_use = "check whether the role owns a netdev"]
     pub const fn has_netdev(self) -> bool {
         !matches!(self, Self::P2pDevice | Self::Nan | Self::Pd)
     }
 
     /// Interface types for which the shared frontend supports MLD links.
-    #[must_use]
+    #[must_use = "check whether the role supports MLD semantics"]
     pub const fn mld(self) -> bool {
         matches!(
             self,
@@ -110,7 +110,7 @@ pub struct Common {
 
 impl Common {
     /// Intersection of capability bits and limits, never a union.
-    #[must_use]
+    #[must_use = "advertise only capabilities common to both members"]
     pub const fn intersect(self, other: Self) -> Self {
         Self {
             roles: self.roles & other.roles,
@@ -132,7 +132,7 @@ impl Common {
     }
 
     /// Validate basic shape independently of hardware qualification.
-    #[must_use]
+    #[must_use = "check validity before admitting capabilities"]
     pub const fn valid(self) -> bool {
         self.roles != 0
             && self.roles & !ROLE_MASK == 0
@@ -167,7 +167,7 @@ pub struct Limits {
 
 impl Limits {
     /// Copy the qualified limits into owned fixed-capacity storage.
-    #[must_use]
+    #[must_use = "check and retain the validated limits"]
     pub fn new(limits: &[Limit]) -> Option<Self> {
         let mut entries = [Limit::default(); ROLE_COUNT];
         entries.get_mut(..limits.len())?.copy_from_slice(limits);
@@ -178,7 +178,7 @@ impl Limits {
     }
 
     /// Borrow the original disjoint budgets.
-    #[must_use]
+    #[must_use = "use the validated limit entries"]
     pub fn as_slice(&self) -> &[Limit] {
         &self.entries[..self.len]
     }
@@ -225,7 +225,7 @@ pub struct Usage {
 
 impl Combination {
     /// Validate the advertised alternative's role masks and budgets.
-    #[must_use]
+    #[must_use = "check validity before admitting capabilities"]
     pub fn valid(self, roles: u16, software: u16, combined_radio: bool) -> bool {
         if self.max_interfaces == 0
             || (self.max_interfaces < 2 && self.radar_widths == 0)
@@ -255,7 +255,7 @@ impl Combination {
 
     /// Check a configuration against this alternative without copying or
     /// mutating the advertised budgets.
-    #[must_use]
+    #[must_use = "check interface combination admission"]
     pub fn allows(self, usage: &Usage, software: u16) -> bool {
         let total: u32 = usage.counts.iter().map(|&n| u32::from(n)).sum();
         if total > u32::from(self.max_interfaces)
@@ -297,7 +297,7 @@ impl Combination {
 /// Check an entire qualified interface-combination set. A lone hardware
 /// interface needs no advertised concurrency alternative; software-only
 /// types do not consume per-role hardware limits.
-#[must_use]
+#[must_use = "check interface combination admission"]
 pub fn allows(roles: u16, software: u16, combinations: &[Combination], usage: &Usage) -> bool {
     if usage
         .counts
