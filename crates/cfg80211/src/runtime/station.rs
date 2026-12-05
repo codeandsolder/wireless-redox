@@ -49,7 +49,7 @@ const fn mac_error(error: mac::Error) -> Error {
         mac::Error::Protocol => Error::PROTOCOL,
         mac::Error::Protection => Error::PERMISSION,
         mac::Error::Queue(wireless_mac80211::tx_scheduler::Error::Full) => Error::NO_SPACE,
-        mac::Error::Queue(_) => Error::BUSY,
+        mac::Error::Queue(_) | mac::Error::Ba(_) => Error::BUSY,
         mac::Error::Mlme(_) => Error::INVALID,
     }
 }
