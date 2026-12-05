@@ -642,9 +642,17 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
     assert_eq!(payload(&mut out[0], 0x0800)?, b"group");
     assert_eq!(floor(&tables, group_id)?, Some(pn(1)?));
     assert_eq!(floor(&tables, pairwise_id)?, Some(pn(2)?));
+    reject_translated_wrong_destination(spec, &mut tables, pairwise_id)
+}
+
+fn reject_translated_wrong_destination(
+    spec: Spec,
+    tables: &mut KeyTables<'_, Vec<u8>>,
+    pairwise_id: Identity,
+) -> Result<(), String> {
     let forged =
         Spec { number: 3, ..spec }.packet(&ethernet(SOURCE, PEER, 0x0800, b"wrong destination"))?;
-    let part = forged.part(LINK, POLICY, &tables)?;
+    let part = forged.part(LINK, POLICY, tables)?;
     let mut out = [None];
     assert!(matches!(
         rx_admission::admit(
@@ -652,12 +660,12 @@ fn translated_frame_roles_port_and_group_key_scope() -> Result<(), String> {
             LINK,
             POLICY,
             AggregateFormat::Plain,
-            &mut tables,
+            tables,
             &mut out
         ),
         Err(Error::Header)
     ));
-    assert_eq!(floor(&tables, pairwise_id)?, Some(pn(2)?));
+    assert_eq!(floor(tables, pairwise_id)?, Some(pn(2)?));
     Ok(())
 }
 
