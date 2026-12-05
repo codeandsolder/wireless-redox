@@ -81,7 +81,7 @@ pub fn seed(temporal: &[u8; 16], transmitter: [u8; 6], number: PacketNumber, see
     for (bytes, value) in seed[4..].as_chunks_mut::<2>().0.iter_mut().zip(&mixed) {
         bytes.copy_from_slice(&value.to_le_bytes());
     }
-    crate::crypto::secret::erase(&mut mixed);
+    crate::crypto::erase(&mut mixed);
 }
 
 /// TKIP's first three IV octets, including the weak-key avoidance mask.
