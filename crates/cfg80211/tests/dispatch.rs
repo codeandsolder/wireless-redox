@@ -160,7 +160,7 @@ impl Policy for Frontend {
             akms: &AKMS,
             scan_flags: 1 << 13,
             features: Qualified::EXTENDED_KEY_ID.union(Qualified::CONTROL_PORT_NL),
-            auth_mask: 1,
+            auth_mask: 0x3ff,
             connect_auth_mask: 1,
             ap_auth_mask: 1,
         }
@@ -667,13 +667,12 @@ fn station_and_endpoint_reservations() -> TestResult {
             topology,
             peer: NS,
             authentication: mlme::AuthOwner::Open,
-            kind: mlme::RequestKind::Authenticate,
         },
         0,
     ))?;
-    assert_eq!(native.current(), Some(binding.id));
+    assert_eq!(native.current(), Some(binding.id()));
     assert_eq!(
-        native.request(binding.id).ok_or("request")?.ssid.bytes(),
+        native.request(binding.id()).ok_or("request")?.ssid.bytes(),
         b"test"
     );
     let mut queue = checked(wireless_cfg80211::endpoint::Queue::new(
@@ -681,20 +680,20 @@ fn station_and_endpoint_reservations() -> TestResult {
         [None],
     ))?;
     checked(queue.up())?;
-    checked(queue.activate(binding.id))?;
+    checked(queue.activate(binding.id()))?;
     let recycled = Socket {
         incarnation: NonZeroU64::new(2).ok_or("socket")?,
         ..ctx.socket
     };
     assert_eq!(
-        owners::enqueue_station(&registry, recycled, target, binding, &mut queue, 10),
+        owners::enqueue_station(&registry, recycled, target, &binding, &mut queue, 10),
         Err((Error::PERMISSION, 10))
     );
     checked(owners::enqueue_station(
-        &registry, ctx.socket, target, binding, &mut queue, 20,
+        &registry, ctx.socket, target, &binding, &mut queue, 20,
     ))?;
     assert_eq!(
-        owners::enqueue_station(&registry, ctx.socket, target, binding, &mut queue, 30),
+        owners::enqueue_station(&registry, ctx.socket, target, &binding, &mut queue, 30),
         Err((Error::BUSY, 30))
     );
     queue.deactivate();
@@ -761,5 +760,420 @@ fn native_key_reservation_and_removal() -> TestResult {
     let removal = checked(owners::remove_key(&mut table, op.identity()))?;
     checked(table.finish_remove(removal, rx_security::Outcome::Accepted))?;
     assert!(table.live(key.index).is_none());
+    Ok(())
+}
+
+fn station_auth_message(auth: u32, data: Option<&[u8]>, local: bool) -> TestResult<Vec<u8>> {
+    message(u::NL80211_CMD_AUTHENTICATE, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_MAC, &PEER)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")?;
+        a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
+        a.u32(u::NL80211_ATTR_AUTH_TYPE, auth)?;
+        a.push(u::NL80211_ATTR_IE, &[221, 2, 1, 2])?;
+        if let Some(data) = data {
+            a.push(u::NL80211_ATTR_AUTH_DATA, data)?;
+        }
+        if local {
+            a.flag(u::NL80211_ATTR_LOCAL_STATE_CHANGE)?;
+        }
+        Ok(())
+    })
+}
+
+fn station_request<'a>(
+    ctx: Context,
+    msg: &'a [u8],
+    registry: &Registry<'_, Profile<'static>>,
+    frontend: &Frontend,
+) -> TestResult<station::Connect<'a>> {
+    match checked(prepare(ctx, msg, 0, registry, frontend))?.operation {
+        Operation::Authenticate(request)
+        | Operation::Associate(request)
+        | Operation::Connect(request) => Ok(request),
+        _ => Err("expected station operation".into()),
+    }
+}
+
+#[test]
+fn split_authentication_uapi_original_fields() -> TestResult {
+    use wireless_mac80211::mlme::policy::Algorithm;
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let mut frontend = Frontend::new(target.id().wiphy());
+    let ctx = context();
+    let payload = [3, 0, 126, 0, 0, 0, 0x42, 0x51];
+    for (uapi, wire) in [
+        (0, 0),
+        (1, 1),
+        (2, 2),
+        (3, 128),
+        (4, 3),
+        (5, 4),
+        (6, 5),
+        (7, 6),
+        (8, 9),
+        (9, 8),
+    ] {
+        let data = (uapi >= 4).then_some(payload.as_slice());
+        let msg = station_auth_message(uapi, data, false)?;
+        let request = station_request(ctx, &msg, &registry, &frontend)?;
+        let auth = checked(request.authentication())?;
+        assert_eq!(auth.algorithm, Algorithm::from_wire(wire));
+        assert_eq!(auth.data, data.map_or(&[][..], |bytes| &bytes[4..]));
+        assert_eq!(request.ies, &[221, 2, 1, 2]);
+        let fields = if matches!(uapi, 4 | 8 | 9) {
+            (3, 126)
+        } else {
+            (1, 0)
+        };
+        assert_eq!((auth.transaction, auth.status), fields);
+    }
+    let short = station_auth_message(4, Some(&[1, 0, 0]), false)?;
+    assert_eq!(
+        error(prepare(ctx, &short, 0, &registry, &frontend)),
+        Some(Error::RANGE.linux())
+    );
+    let missing = station_auth_message(4, None, false)?;
+    assert_eq!(
+        error(prepare(ctx, &missing, 0, &registry, &frontend)),
+        Some(Error::INVALID.linux())
+    );
+    let foreign = Socket {
+        incarnation: NonZeroU64::new(8).ok_or("socket")?,
+        ..ctx.socket
+    };
+    frontend.state.connection_owner = Some(foreign);
+    let local = station_auth_message(4, Some(&[1, 0, 0, 0]), true)?;
+    assert!(
+        matches!(checked(prepare(ctx, &local, 0, &registry, &frontend))?.operation, Operation::AuthenticateLocal(t) if t == target)
+    );
+    Ok(())
+}
+
+fn station_topology() -> TestResult<wireless_mac80211::mlme::topology::Target> {
+    use wireless_ieee80211::channel::{Band, Channel};
+    use wireless_mac80211::mlme::topology;
+    checked(topology::Target::single(topology::Link {
+        lifetime: NS,
+        local: topology::Address::new(MAC).ok_or("local")?,
+        peer: topology::Address::new(PEER).ok_or("peer")?,
+        channel: Channel::from_frequency_khz(Band::Ghz2, 2_412_000).ok_or("channel")?,
+    }))
+}
+
+fn native_station(target: Target) -> TestResult<wireless_mac80211::mlme::Station> {
+    use wireless_mac80211::mlme;
+    let ms = NonZeroU32::new(1000).ok_or("timeout")?;
+    let mut native = mlme::Station::new(
+        target.id().wire(),
+        mlme::Timing {
+            reports_ack: true,
+            firmware_sme: false,
+            driver_ms: ms,
+            external_ms: ms,
+            firmware_ms: ms,
+        },
+    );
+    checked(native.up())?;
+    Ok(native)
+}
+
+fn auth_response(
+    native: &mut wireless_mac80211::mlme::Station,
+    id: wireless_mac80211::mlme::ConnectionId,
+    transaction: u16,
+    now: u64,
+) -> TestResult<wireless_mac80211::mlme::Effect> {
+    use wireless_ieee80211::{frame::Frame, management::Header};
+    use wireless_mac80211::{
+        mlme::{self, topology::Scratch, wire},
+        pmf::Admitted,
+    };
+    let mut bytes = [0; 31];
+    checked(wire::write_header(&mut bytes, 11, PEER, MAC))?;
+    bytes[16..22].copy_from_slice(&PEER);
+    let auth = wire::Auth {
+        algorithm: mlme::policy::Algorithm::SAE,
+        transaction,
+        status: 0,
+        data: &[9],
+    };
+    checked(auth.write(&mut bytes[24..]))?;
+    let frame = checked(Frame::parse(&bytes))?;
+    checked(native.receive(
+        mlme::RxLink {
+            connection: id,
+            lifetime: NS,
+            id: 0,
+        },
+        &Admitted {
+            header: checked(Header::parse(frame))?,
+            wire_header: &bytes[..24],
+            body: &bytes[24..],
+            proof: None,
+        },
+        &mut Scratch {
+            multi_link: &mut [0; 128],
+            profile: &mut [0; 128],
+        },
+        now,
+    ))
+}
+
+fn station_assoc_message(socket_owner: bool) -> TestResult<Vec<u8>> {
+    message(u::NL80211_CMD_ASSOCIATE, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_MAC, &PEER)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")?;
+        a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
+        a.flag(u::NL80211_ATTR_CONTROL_PORT)?;
+        if socket_owner {
+            a.flag(u::NL80211_ATTR_SOCKET_OWNER)?;
+        }
+        Ok(())
+    })
+}
+
+fn start_split(
+    registry: &Registry<'_, Profile<'static>>,
+    native: &mut wireless_mac80211::mlme::Station,
+    request: &station::Connect<'_>,
+    selected: &owners::Selected<'_>,
+) -> TestResult<(owners::ConnectionBinding, wireless_mac80211::mlme::Ticket)> {
+    use wireless_mac80211::mlme::{self, Work};
+    let ctx = context();
+    let (binding, effect) = checked(owners::connect(
+        registry, ctx.socket, native, request, selected, 0,
+    ))?;
+    assert_eq!(binding.exchange_owner(), Some(ctx.socket));
+    assert_eq!(binding.socket_owner(), None);
+    assert_eq!(binding.bss(), selected.bss.id());
+    let Work::Prepare(prep) = effect.work else {
+        return Err("prepare".into());
+    };
+    let Work::SplitAuthentication(exchange, mlme::policy::Algorithm::SAE) =
+        checked(native.prepared(prep, true, 1))?.work
+    else {
+        return Err("split".into());
+    };
+    Ok((binding, exchange))
+}
+
+fn split_dispatch_tx(
+    registry: &Registry<'_, Profile<'static>>,
+    native: &mut wireless_mac80211::mlme::Station,
+    binding: &owners::ConnectionBinding,
+    request: &station::Connect<'_>,
+    selected: &owners::Selected<'_>,
+    now: u64,
+) -> TestResult<wireless_mac80211::mlme::Ticket> {
+    use wireless_mac80211::mlme::Work;
+    let Work::SendExternalAuthentication(exchange, tx) = checked(owners::continue_authentication(
+        registry,
+        context().socket,
+        native,
+        binding,
+        request,
+        selected,
+        now,
+    ))?
+    .work
+    else {
+        return Err("TX".into());
+    };
+    checked(native.split_tx_arm(exchange, tx))?;
+    Ok(tx)
+}
+
+fn reject_foreign_split(
+    registry: &Registry<'_, Profile<'static>>,
+    native: &mut wireless_mac80211::mlme::Station,
+    binding: &mut owners::ConnectionBinding,
+    req: &station::Connect<'_>,
+    selected: &owners::Selected<'_>,
+    wrong: &bss::Hold,
+) -> TestResult {
+    use wireless_mac80211::mlme;
+    let ctx = context();
+    let recycled = Socket {
+        incarnation: NonZeroU64::new(2).ok_or("socket")?,
+        ..ctx.socket
+    };
+    assert_eq!(
+        owners::continue_authentication(registry, recycled, native, binding, req, selected, 2),
+        Err(Error::PERMISSION)
+    );
+    assert_eq!(
+        owners::continue_authentication(
+            registry,
+            ctx.socket,
+            native,
+            binding,
+            req,
+            &owners::Selected {
+                bss: wrong,
+                ..*selected
+            },
+            2
+        ),
+        Err(Error::INVALID)
+    );
+    assert_eq!(
+        checked(owners::socket_closed(native, binding, recycled, 2))?,
+        mlme::Effect::NONE
+    );
+    Ok(())
+}
+
+fn accept_split_association(
+    registry: &Registry<'_, Profile<'static>>,
+    native: &mut wireless_mac80211::mlme::Station,
+    binding: &mut owners::ConnectionBinding,
+    request: &station::Connect<'_>,
+    selection: owners::AssociationTarget<'_>,
+    next: wireless_mac80211::mlme::Ticket,
+) -> TestResult<wireless_mac80211::mlme::Ticket> {
+    use wireless_mac80211::mlme::Work;
+    let ctx = context();
+    let recycled = Socket {
+        incarnation: NonZeroU64::new(2).ok_or("socket")?,
+        ..ctx.socket
+    };
+    assert_eq!(
+        owners::associate(registry, recycled, native, binding, request, selection, 5),
+        Err(Error::PERMISSION)
+    );
+    assert_eq!(
+        owners::associate(registry, ctx.socket, native, binding, request, selection, 5),
+        Err(Error::NOT_CONNECTED)
+    );
+    assert_eq!(binding.exchange_owner(), Some(ctx.socket));
+    checked(native.split_tx_status(next, true, 6))?;
+    let Work::MarkAuthenticated(mark) = checked(owners::associate(
+        registry, ctx.socket, native, binding, request, selection, 7,
+    ))?
+    .work
+    else {
+        return Err("mark".into());
+    };
+    assert_eq!(binding.exchange_owner(), None);
+    assert_eq!(
+        binding.socket_owner(),
+        request.socket_owner.then_some(ctx.socket)
+    );
+    Ok(mark)
+}
+
+#[test]
+fn split_sae_dispatch_socket_and_bss_binding() -> TestResult {
+    use wireless_mac80211::mlme::{self, Work, policy::Algorithm};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let ctx = context();
+    let auth = station_auth_message(4, Some(&[1, 0, 0, 0, 7]), false)?;
+    let req = station_request(ctx, &auth, &registry, &frontend)?;
+    let confirm = station_auth_message(4, Some(&[2, 0, 0, 0, 8]), false)?;
+    let cont = station_request(ctx, &confirm, &registry, &frontend)?;
+    let mut slots = [bss::Slot::empty(), bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?;
+    let other = checked(cache.inform(
+        advertisement([2, 0, 0, 0, 0, 3], b"test", false)?,
+        meta(0, -5000),
+    ))?;
+    let hold = checked(cache.select(req.bss, 0, |_| true))?;
+    let wrong = checked(cache.hold(other.id, 0))?;
+    let selected = owners::Selected {
+        bss: &hold,
+        topology: station_topology()?,
+        peer: NS,
+        authentication: mlme::AuthOwner::External(Algorithm::SAE),
+    };
+    for durable in [false, true] {
+        let mut native = native_station(target)?;
+        let (mut binding, exchange) = start_split(&registry, &mut native, &req, &selected)?;
+        reject_foreign_split(
+            &registry,
+            &mut native,
+            &mut binding,
+            &req,
+            &selected,
+            &wrong,
+        )?;
+        let first = split_dispatch_tx(&registry, &mut native, &binding, &req, &selected, 2)?;
+        assert_eq!(
+            auth_response(&mut native, binding.id(), 1, 3)?.work,
+            Work::ExternalFrame(exchange)
+        );
+        assert!(native.split_tx_status(first, true, 4).is_err());
+        let next = split_dispatch_tx(&registry, &mut native, &binding, &cont, &selected, 4)?;
+        assert_eq!(
+            auth_response(&mut native, binding.id(), 2, 5)?.work,
+            Work::ExternalFrame(exchange)
+        );
+        let assoc = station_assoc_message(durable)?;
+        let request = station_request(ctx, &assoc, &registry, &frontend)?;
+        let selection = owners::AssociationTarget {
+            bss: &hold,
+            topology: &selected.topology,
+        };
+        let mark = accept_split_association(
+            &registry,
+            &mut native,
+            &mut binding,
+            &request,
+            selection,
+            next,
+        )?;
+        if durable {
+            assert!(matches!(
+                checked(owners::socket_closed(
+                    &mut native,
+                    &mut binding,
+                    ctx.socket,
+                    8
+                ))?
+                .work,
+                Work::Drain(_, _)
+            ));
+            assert!(native.authenticated(mark, true, 9).is_err());
+        } else {
+            assert_eq!(
+                checked(owners::socket_closed(
+                    &mut native,
+                    &mut binding,
+                    ctx.socket,
+                    8
+                ))?,
+                mlme::Effect::NONE
+            );
+            assert!(matches!(
+                checked(native.authenticated(mark, true, 9))?.work,
+                Work::PrepareAssociation(_)
+            ));
+        }
+    }
+    let mut native = native_station(target)?;
+    let (mut binding, exchange) = start_split(&registry, &mut native, &req, &selected)?;
+    let tx = split_dispatch_tx(&registry, &mut native, &binding, &req, &selected, 2)?;
+    let Work::Drain(drain, _) = checked(owners::socket_closed(
+        &mut native,
+        &mut binding,
+        ctx.socket,
+        3,
+    ))?
+    .work
+    else {
+        return Err("socket drain".into());
+    };
+    assert!(native.split_tx_arm(exchange, tx).is_err());
+    checked(native.drained(drain, 4))?;
+    assert_eq!(native.current(), None);
+    checked(cache.release(hold))?;
+    checked(cache.release(wrong))?;
     Ok(())
 }

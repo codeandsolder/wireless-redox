@@ -9,12 +9,19 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Publication {
+    Prepared,
+    Armed,
+    Completed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Transmission {
     pub(super) ticket: Ticket,
     pub(super) transaction: u16,
     status: u16,
     tries: u8,
-    pending: bool,
+    publication: Publication,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,18 +124,20 @@ impl State {
             self.peer = PeerProgress::Initial;
             self.local_ready = false;
         }
-        self.expected = match auth.algorithm {
-            Algorithm::SAE => Some(auth.transaction),
-            Algorithm::EPPKE if auth.transaction == 3 => None,
-            Algorithm::IEEE8021X => auth.transaction.checked_add(1),
-            _ => Some(2),
+        self.expected = if auth.algorithm == Algorithm::EPPKE && auth.transaction == 3 {
+            None
+        } else {
+            Some(
+                policy::authentication_fields(auth.algorithm, auth.transaction, auth.status)
+                    .expected,
+            )
         };
         self.last = Some(Transmission {
             ticket,
             transaction: auth.transaction,
             status: auth.status,
             tries: 1,
-            pending: true,
+            publication: Publication::Prepared,
         });
         self.waiting = false;
         self.deadline = now.wrapping_add(
@@ -159,13 +168,22 @@ impl State {
         if disposition == Authentication::Ignore {
             return Ok(false);
         }
+        if self.last.is_none_or(|last| {
+            last.publication == Publication::Prepared
+                && !(algorithm == Algorithm::SAE
+                    && last.transaction == 2
+                    && self.peer != PeerProgress::Initial
+                    && auth.transaction == 2)
+        }) {
+            return Ok(false);
+        }
         if let Authentication::Rejected(status) = disposition {
             // Deliver the original denial before the timer retires owners.
             self.rejected = Some(status);
             self.deadline = now;
             self.waiting = true;
             if let Some(last) = self.last.as_mut() {
-                last.pending = false;
+                last.publication = Publication::Completed;
             }
             return Ok(true);
         }
@@ -173,7 +191,7 @@ impl State {
             // A peer may send SAE Confirm before receiving ours. Only
             // actual local terminal TX evidence can finish our confirm.
             if algorithm != Algorithm::SAE || last.transaction != 2 || auth.status == 76 {
-                last.pending = false;
+                last.publication = Publication::Completed;
             }
             match algorithm {
                 Algorithm::SAE if auth.status == 76 => {
@@ -201,9 +219,9 @@ impl State {
         // Do not replace the exact local-confirm TX timer while waiting
         // for its terminal evidence. A failed ACK must still retry.
         if algorithm == Algorithm::SAE
-            && self
-                .last
-                .is_some_and(|last| last.transaction == 2 && last.pending)
+            && self.last.is_some_and(|last| {
+                last.transaction == 2 && last.publication != Publication::Completed
+            })
         {
             return Ok(true);
         }
@@ -214,6 +232,18 @@ impl State {
             policy::AUTH_WAIT_SAE_MS
         });
         Ok(true)
+    }
+
+    pub(super) fn arm(&mut self, ticket: Ticket) -> Result<(), Error> {
+        let last = self.last.as_mut().ok_or(Error::Stale)?;
+        if last.ticket != ticket {
+            return Err(Error::Stale);
+        }
+        if last.publication != Publication::Prepared {
+            return Err(Error::Phase);
+        }
+        last.publication = Publication::Armed;
+        Ok(())
     }
 
     pub(super) fn transmitted(
@@ -227,10 +257,12 @@ impl State {
         if last.ticket != ticket {
             return Err(Error::Stale);
         }
-        if !last.pending {
+        if last.publication == Publication::Completed
+            || (success && last.publication != Publication::Armed)
+        {
             return Err(Error::Phase);
         }
-        last.pending = false;
+        last.publication = Publication::Completed;
         if !success {
             self.deadline = now;
             return Ok(());
@@ -255,18 +287,19 @@ impl State {
         algorithm: Algorithm,
         timing: Timing,
         now: u64,
-    ) -> bool {
+    ) -> Option<Ticket> {
         let Some(last) = self.last.as_mut() else {
-            return false;
+            return None;
         };
         if self.waiting || last.tries >= policy::MAX_TRIES || self.rejected.is_some() {
-            return false;
+            return None;
         }
+        let previous = last.ticket;
         last.ticket = ticket;
         last.tries += 1;
-        last.pending = true;
+        last.publication = Publication::Prepared;
         self.deadline = now
             .wrapping_add(Exchange::Authentication(algorithm).initial_timeout(timing.reports_ack));
-        true
+        Some(previous)
     }
 }

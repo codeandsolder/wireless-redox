@@ -223,6 +223,10 @@ pub enum Work {
     ExternalFrame(Ticket),
     /// Transmit a userspace-owned authentication frame under this exchange.
     SendExternalAuthentication(Ticket, Ticket),
+    /// Retry the retained original split authentication request. The
+    /// previous TX ticket identifies the exact request/frame owner; the
+    /// new ticket must be armed before physical publication.
+    RetrySplitAuthentication(Ticket, Ticket, Ticket),
     /// Set the prepared peer to authenticated; acknowledge actual success.
     MarkAuthenticated(Ticket),
     /// Prepare the requested partner links and association security policy.
@@ -906,11 +910,32 @@ impl Station {
         )))
     }
 
+    /// Arm one prepared split transmission under the producer gate.
+    ///
+    /// The caller serializes this with the physical producer update.
+    /// A superseded or duplicate TX cannot publish. If the producer
+    /// definitely rejects before visibility, report a failed TX; ambiguous
+    /// publication retains the original physical owner until fenced.
+    /// # Errors
+    /// Stale exchange/TX or wrong phase.
+    pub fn split_tx_arm(&mut self, exchange: Ticket, transmission: Ticket) -> Result<(), Error> {
+        let id = exchange.connection();
+        let Phase::Split(mut state) = self.phase(id)? else {
+            return Err(Error::Phase);
+        };
+        if state.exchange != exchange {
+            return Err(Error::Stale);
+        }
+        state.arm(transmission)?;
+        self.set(id, Phase::Split(state))
+    }
+
     /// Qualified terminal TX evidence for an original split transmission.
     /// With ACK reporting, success means actual ACK; without it, success
     /// requires accepted transmission by the qualified producer. A token
-    /// release alone is not ACK evidence. A failed TX retries the retained
-    /// original request, never advances authentication.
+    /// release alone is not ACK evidence. A definite staging rejection or
+    /// terminal TX failure retries the retained original request, never
+    /// advances authentication. Positive evidence requires prior arming.
     /// # Errors
     /// Stale TX, wrong phase or identity exhaustion.
     pub fn split_tx_status(
@@ -1388,10 +1413,11 @@ impl Station {
                     return Err(Error::Request);
                 };
                 let transmission = self.ticket(id)?;
-                if state.retry(transmission, algorithm, self.timing, now) {
+                if let Some(previous) = state.retry(transmission, algorithm, self.timing, now) {
                     self.set(id, Phase::Split(state))?;
-                    Ok(Effect::work(Work::SendExternalAuthentication(
+                    Ok(Effect::work(Work::RetrySplitAuthentication(
                         state.exchange,
+                        previous,
                         transmission,
                     )))
                 } else {

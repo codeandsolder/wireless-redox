@@ -53,6 +53,50 @@ impl Algorithm {
     }
 }
 
+/// Authentication TX fixed fields and expected response transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuthFields {
+    /// Transaction encoded on air.
+    pub transaction: u16,
+    /// Status encoded on air.
+    pub status: u16,
+    /// Expected response transaction before algorithm-specific continuation.
+    pub expected: u16,
+}
+
+/// Original managed-auth transaction selection from mac80211.
+/// Ordinary algorithms send transaction one/status zero; SAE, EPPKE and
+/// 802.1X use the original userspace fields.
+#[must_use = "use the original authentication transaction policy"]
+pub const fn authentication_fields(
+    algorithm: Algorithm,
+    transaction: u16,
+    status: u16,
+) -> AuthFields {
+    match algorithm {
+        Algorithm::SAE => AuthFields {
+            transaction,
+            status,
+            expected: transaction,
+        },
+        Algorithm::EPPKE => AuthFields {
+            transaction,
+            status,
+            expected: 2,
+        },
+        Algorithm::IEEE8021X => AuthFields {
+            transaction,
+            status,
+            expected: transaction.wrapping_add(1),
+        },
+        _ => AuthFields {
+            transaction: 1,
+            status: 0,
+            expected: 2,
+        },
+    }
+}
+
 /// Maximum number of transmissions for one authentication or association step.
 pub const MAX_TRIES: u8 = 3;
 /// Wait after successful standalone authentication for association.

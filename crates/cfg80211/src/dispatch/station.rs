@@ -133,9 +133,22 @@ pub struct BssSelection<'a> {
     pub links: Option<Attribute<'a>>,
 }
 
+/// Exact original station UAPI operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    /// Split authentication, including continuations.
+    Authenticate,
+    /// Split association after authentication.
+    Associate,
+    /// Combined connection.
+    Connect,
+}
+
 /// Checked station connection operation.
 #[derive(Clone, Copy, Debug)]
 pub struct Connect<'a> {
+    /// Original userspace operation.
+    pub mode: Mode,
     /// Interface incarnation.
     pub target: Target,
     /// BSS selection.
@@ -171,7 +184,13 @@ impl<'a> Connect<'a> {
     /// # Errors
     /// Unsupported algorithm, inconsistent or truncated authentication data.
     pub fn authentication(&self) -> Result<wireless_mac80211::mlme::wire::Auth<'a>> {
-        use wireless_mac80211::mlme::{policy::Algorithm, wire::Auth};
+        use wireless_mac80211::mlme::{
+            policy::{self, Algorithm},
+            wire::Auth,
+        };
+        if self.mode != Mode::Authenticate {
+            return Err(Error::INVALID);
+        }
         let algorithm = match self.auth.ok_or(Error::INVALID)? {
             0 => Algorithm::OPEN,
             1 => Algorithm::SHARED,
@@ -185,35 +204,27 @@ impl<'a> Connect<'a> {
             9 => Algorithm::IEEE8021X,
             _ => return Err(Error::INVALID),
         };
-        let (transaction, status, data) = if let Some(data) = self.auth_data {
-            let (prefix, payload) = data
-                .bytes()
-                .split_first_chunk::<4>()
-                .ok_or(Error::INVALID)?;
-            if matches!(
-                algorithm,
-                Algorithm::SAE | Algorithm::EPPKE | Algorithm::IEEE8021X
-            ) {
+        let needs_data = matches!(algorithm.wire(), 3..=6 | 8 | 9);
+        let (transaction, status, data) = match self.auth_data {
+            Some(data) if needs_data => {
+                let (prefix, payload) = data
+                    .bytes()
+                    .split_first_chunk::<4>()
+                    .ok_or(Error::INVALID)?;
                 (
                     u16::from_le_bytes([prefix[0], prefix[1]]),
                     u16::from_le_bytes([prefix[2], prefix[3]]),
                     payload,
                 )
-            } else if matches!(algorithm.wire(), 4..=6) {
-                (1, 0, payload)
-            } else {
-                return Err(Error::INVALID);
             }
-        } else {
-            if matches!(algorithm.wire(), 3..=6 | 8 | 9) {
-                return Err(Error::INVALID);
-            }
-            (1, 0, &[][..])
+            None if !needs_data => (0, 0, &[][..]),
+            _ => return Err(Error::INVALID),
         };
+        let fields = policy::authentication_fields(algorithm, transaction, status);
         let auth = Auth {
             algorithm,
-            transaction,
-            status,
+            transaction: fields.transaction,
+            status: fields.status,
             data,
         };
         auth.encapsulated().map_err(|_| Error::INVALID)?;
@@ -394,6 +405,12 @@ pub(super) fn connect<'a>(
         }
     }
     let request = Connect {
+        mode: match command {
+            u::NL80211_CMD_AUTHENTICATE => Mode::Authenticate,
+            u::NL80211_CMD_ASSOCIATE => Mode::Associate,
+            u::NL80211_CMD_CONNECT => Mode::Connect,
+            _ => return Err(Error::INVALID),
+        },
         target,
         bss,
         auth,
