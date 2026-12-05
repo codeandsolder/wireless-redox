@@ -271,7 +271,7 @@ pub fn encode<'a>(
         flags |= radiotap::BAD_FCS;
     }
     let report = telemetry.filter(|report| report.ppdu == frame.ppdu);
-    let common = report.map_or_else(Common::default, |report| report.common);
+    let common = report.map_or_else(Common::default, |report| *report.common);
     let user = report.and_then(|report| report.users.get(usize::from(frame.start.user)));
     let phy = user
         .and_then(|user| user.phy)

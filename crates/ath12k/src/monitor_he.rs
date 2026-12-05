@@ -67,13 +67,13 @@ impl SignalB1 {
     }
 
     /// Original observations in arrival order.
-    #[must_use]
+    #[must_use = "inspect original allocation observations"]
     pub fn records(&self) -> &[u32] {
         &self.records[..self.count]
     }
 
     /// True if the fixed record bound was exceeded.
-    #[must_use]
+    #[must_use = "reject ambiguous excess observations"]
     pub const fn overflowed(&self) -> bool {
         self.overflow
     }
@@ -81,7 +81,7 @@ impl SignalB1 {
 
 /// Only a 20 MHz PPDU has one allocation octet and one content channel.
 /// Repeated records may corroborate this octet; disagreement leaves it unknown.
-#[must_use]
+#[must_use = "publish only an agreed allocation"]
 pub fn allocation_20mhz(users: &[User]) -> Option<u8> {
     let mut allocation = None;
     for user in users {
@@ -133,7 +133,7 @@ fn base(user: UserPhy, format: u16) -> Option<[u16; 6]> {
 
 // Guard interval from the user PHY is independent of HE-SIG-A. If the
 // two observations disagree, omit the GI rather than OR their encodings.
-fn training(data: &mut [u16; 6], gi: u16, ltf: u16) {
+const fn training(data: &mut [u16; 6], gi: u16, ltf: u16) {
     if data[1] & 2 != 0 && data[4] & 0x30 != gi << 4 {
         data[1] &= !2;
         data[4] &= !0x30;
@@ -146,7 +146,7 @@ fn training(data: &mut [u16; 6], gi: u16, ltf: u16) {
 
 // A verified common signal and the user's receive descriptor can both
 // describe data coding. A contradiction must not become a known value.
-fn corroborate(data: &mut [u16; 6], known: u16, mask: u16, value: u16) {
+const fn corroborate(data: &mut [u16; 6], known: u16, mask: u16, value: u16) {
     if data[2] & mask != value {
         data[0] &= !known;
         data[2] &= !mask;
@@ -268,11 +268,12 @@ fn mu_flags(a: u32, allocation: Option<u8>) -> [u8; 12] {
         let (width, puncture) = if bw <= 5 { (2, bw - 3) } else { (3, bw - 5) };
         flags2 |= 0x0404 | width | puncture << 8;
     }
-    if bw == 0 && compressed == 0 {
-        if let Some(allocation) = allocation {
-            flags1 |= 0x0100;
-            output[4] = allocation;
-        }
+    if bw == 0
+        && compressed == 0
+        && let Some(allocation) = allocation
+    {
+        flags1 |= 0x0100;
+        output[4] = allocation;
     }
     output[..2].copy_from_slice(&flags1.to_le_bytes());
     output[2..4].copy_from_slice(&flags2.to_le_bytes());
@@ -286,8 +287,7 @@ fn mu(
     allocation: Option<u8>,
 ) -> Option<Phy<'static>> {
     let mut data = base(user, 2)?;
-    let mut extra = None;
-    if b & INTEGRITY != 0 {
+    let extra = if b & INTEGRITY != 0 {
         data[0] |= 0x8514;
         data[1] |= 0x68;
         data[2] |= field(a, 5, 63) | field(a, 0, 1) << 7 | field(b, 11, 1) << 14;
@@ -310,8 +310,10 @@ fn mu(
             data[1] |= 4;
             data[4] |= count << 8;
         }
-        extra = Some(mu_flags(a, allocation));
-    }
+        Some(mu_flags(a, allocation))
+    } else {
+        None
+    };
     if user.reception == 1 && user.bandwidth <= 3 {
         data[0] |= 0x4000;
         data[4] |= u16::try_from(user.bandwidth).ok()?;
@@ -359,7 +361,7 @@ fn tb(user: UserPhy, common: Common) -> Option<[u16; 6]> {
 
 /// Translate HE telemetry for a single independently identified capture.
 /// Unknown wide-band B1 positions are retained in telemetry, not guessed.
-#[must_use]
+#[must_use = "use only the qualified per-capture fields"]
 pub fn metadata(user: UserPhy, common: Common, record: &User) -> Option<Phy<'static>> {
     let data = match user.reception {
         0 => su(user, common.signals.he_su?)?,

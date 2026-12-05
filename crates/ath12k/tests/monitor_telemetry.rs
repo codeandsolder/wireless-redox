@@ -193,7 +193,7 @@ fn malformed_telemetry_is_local_and_discard_clears_pending_users() {
     .unwrap_or_else(|_| unreachable!());
     let expected = telemetry::Report {
         ppdu: 3,
-        common: telemetry::Common::default(),
+        common: &telemetry::Common::default(),
         users: &empty,
     };
     assert_eq!(

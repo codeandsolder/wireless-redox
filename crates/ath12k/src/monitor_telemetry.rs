@@ -463,13 +463,13 @@ pub struct User {
     pub he_b2_ofdma: Option<SignalB>,
 }
 
-/// Completed descriptor PPDU report; borrows preallocated user storage.
+/// Completed descriptor PPDU report; borrows common and preallocated user storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Report<'a> {
     /// Full descriptor identity.
     pub ppdu: u32,
     /// Common metadata.
-    pub common: Common,
+    pub common: &'a Common,
     /// Users indexed by their original six-bit index.
     pub users: &'a [User; USERS],
 }
@@ -620,7 +620,7 @@ impl State {
     /// does not stop capture-cookie retirement: it invalidates only this report.
     #[must_use = "deliver the terminal telemetry outcome"]
     pub fn observe<'a>(
-        &mut self,
+        &'a mut self,
         users: &'a mut [User; USERS],
         event: Event<'_>,
     ) -> Option<Completed<'a>> {
@@ -669,7 +669,7 @@ impl State {
                     Some(reason) => Completed::Invalid { ppdu, reason },
                     None => Completed::Report(Report {
                         ppdu,
-                        common: self.common,
+                        common: &self.common,
                         users,
                     }),
                 });
