@@ -183,6 +183,25 @@ impl<P: PolicyProvider> Owner<'_, P> {
         Ok(&record.grant)
     }
 
+    /// Revalidate a replacement immediately before physical retune publication.
+    /// This is not permission to transmit or start receive producers.
+    ///
+    /// # Errors
+    /// The original context has not drained, or the target is no longer valid.
+    pub fn prepared_retune_grant(
+        &mut self,
+        id: RetuneId,
+        ticket: Ticket,
+        now: u64,
+    ) -> Result<&Grant, Error> {
+        self.advance(now)?;
+        let change = self.require_phase(id, Phase::Armed)?;
+        self.recheck_targets(change, now)?;
+        let record = self.record(ticket)?;
+        self.recheck_target(change, record, now)?;
+        Ok(&record.grant)
+    }
+
     /// Close all original admission before joining the old physical producers.
     ///
     /// Old grant storage and actual detector ownership remain until individual
