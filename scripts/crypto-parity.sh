@@ -7,6 +7,7 @@ scratch=$(realpath "${2:?scratch directory required}")
 target=$(realpath -m "${3:?Cargo target directory required}")
 shift 3
 : "${1:?C compiler required}"
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 printf '%s  %s\n' 6ec76a4cb0988b5382b2fc5053610a56ada90b8ef6a5a4f2807cd433badb9454 "$archive" | sha256sum --check --status
 work=$(mktemp -d "$scratch/crypto.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
