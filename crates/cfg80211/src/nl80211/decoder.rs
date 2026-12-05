@@ -38,68 +38,39 @@ impl Errno {
     }
 }
 
-/// Extended ACK diagnostic category.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Diagnostic {
-    /// Generic netlink header is incomplete.
-    ShortHeader,
-    /// Reserved generic netlink header field is not zero.
-    Reserved,
-    /// Unsupported netlink flag combination.
-    Flags,
-    /// No operation registered for command and request mode.
-    Command,
-    /// Unknown attribute ID.
-    Unknown,
-    /// Attribute has no input policy.
-    Unspecified,
-    /// Attribute length does not match the policy.
-    Length,
-    /// Missing or unexpected `NLA_F_NESTED`.
-    NestedFlag,
-    /// Attribute fails general policy validation.
-    Policy,
-    /// Value is outside its permitted range.
-    Range,
-    /// Malformed information elements.
-    InformationElements,
-    /// Malformed beacon head.
-    BeaconHead,
-    /// Malformed capability or other custom attribute.
-    Custom,
-    /// Positive bytes remain after the last well-formed attribute.
-    Trailing,
-    /// Nested array entry cannot contain an attribute header.
-    ArrayEntry,
-    /// Maximum policy recursion depth exceeded.
-    Recursion,
-    /// Caller-provided index storage or message extent is invalid.
-    Storage,
-}
+mod diagnostic;
+pub use diagnostic::{ACK_TEXT_LEN, AckText, Diagnostic, PolicyRef};
 
-/// Exact failure and optional `NLA_BAD_ATTR` offset, relative to the original
-/// outer netlink message (not the generic-netlink payload).
+/// Exact family-parser failure and original extended ACK metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodeError {
     /// Linux errno.
     pub errno: Errno,
-    /// Extack diagnostic.
-    pub diagnostic: Diagnostic,
-    /// Byte offset of the offending attribute, if the reference sets one.
+    /// Original message, if the reference sets one.
+    pub diagnostic: Option<Diagnostic>,
+    /// Byte offset of the offending attribute relative to the outer header.
     pub offset: Option<usize>,
+    /// Original static policy descriptor, if the reference sets one.
+    pub policy: Option<PolicyRef>,
 }
 
 impl DecodeError {
-    const fn new(errno: Errno, diagnostic: Diagnostic, offset: Option<usize>) -> Self {
+    const fn new(errno: Errno, diagnostic: Option<Diagnostic>, offset: Option<usize>) -> Self {
         Self {
             errno,
             diagnostic,
             offset,
+            policy: None,
         }
     }
 
-    const fn invalid(diagnostic: Diagnostic) -> Self {
+    const fn invalid(diagnostic: Option<Diagnostic>) -> Self {
         Self::new(Errno::Invalid, diagnostic, None)
+    }
+
+    const fn with_policy(mut self, policy: Option<PolicyRef>) -> Self {
+        self.policy = policy;
+        self
     }
 }
 
@@ -218,7 +189,7 @@ impl<'a> Attribute<'a> {
     }
 
     const fn error(self, errno: Errno, diagnostic: Diagnostic) -> DecodeError {
-        DecodeError::new(errno, diagnostic, Some(self.offset))
+        DecodeError::new(errno, Some(diagnostic), Some(self.offset))
     }
 }
 
@@ -340,35 +311,27 @@ impl<'a> RequestHeader<'a> {
     pub fn parse(payload: &'a [u8], flags: u16, features: Features) -> Result<Self, DecodeError> {
         let (header, attributes) = payload
             .split_first_chunk::<HEADER>()
-            .ok_or(DecodeError::invalid(Diagnostic::ShortHeader))?;
+            .ok_or(DecodeError::invalid(None))?;
         let command = header[0];
         let dump = flags & DUMP == DUMP;
         if command > uapi::NL80211_CMD_REMOVE_LINK_STA {
             if header[2] != 0 || header[3] != 0 {
-                return Err(DecodeError::invalid(Diagnostic::Reserved));
+                return Err(DecodeError::invalid(Some(Diagnostic::Reserved)));
             }
             let remaining_flags = if dump { flags & !DUMP } else { flags };
             if remaining_flags & !7 != 0 {
-                return Err(DecodeError::invalid(Diagnostic::Flags));
+                return Err(DecodeError::invalid(Some(Diagnostic::Flags)));
             }
         }
         let operation = schema::operation(command)
             .filter(|op| op.feature.enabled(features))
-            .ok_or(DecodeError::new(
-                Errno::Unsupported,
-                Diagnostic::Command,
-                None,
-            ))?;
+            .ok_or(DecodeError::new(Errno::Unsupported, None, None))?;
         let validation = if dump {
             operation.dumpit
         } else {
             operation.doit
         }
-        .ok_or(DecodeError::new(
-            Errno::Unsupported,
-            Diagnostic::Command,
-            None,
-        ))?;
+        .ok_or(DecodeError::new(Errno::Unsupported, None, None))?;
         Ok(Self {
             command,
             version: header[1],
@@ -439,7 +402,7 @@ impl<'a> RequestHeader<'a> {
         index: &'s mut [u32; INDEX_LEN],
     ) -> Result<Request<'a, 's>, DecodeError> {
         if !self.unchecked_dump() {
-            return Err(DecodeError::invalid(Diagnostic::Command));
+            return Err(DecodeError::invalid(None));
         }
         self.validate_with(index, Validation::Liberal)
     }
@@ -453,14 +416,21 @@ impl<'a> RequestHeader<'a> {
         let mut warning = None;
         if !matches!(validation, Validation::Unchecked) {
             let strict = matches!(validation, Validation::Strict);
-            validate_policy(
+            if let Err(mut error) = validate_policy(
                 self.attributes(),
                 &schema::NL80211_POLICY,
                 strict,
                 0,
                 Some(index),
                 &mut warning,
-            )?;
+            ) {
+                // A silent callback does not erase an earlier liberal
+                // nested-parser warning in the same Linux extack object.
+                if error.diagnostic.is_none() {
+                    error.diagnostic = warning;
+                }
+                return Err(error);
+            }
         }
         Ok(Request {
             header: self,
@@ -549,6 +519,7 @@ pub(super) struct Rule {
 
 #[derive(Debug)]
 pub(super) struct PolicySet {
+    pub(super) id: u16,
     pub(super) strict_start: u16,
     pub(super) rules: &'static [Rule],
 }
@@ -562,7 +533,7 @@ fn validate_policy(
     warning: &mut Option<Diagnostic>,
 ) -> Result<(), DecodeError> {
     if depth >= MAX_DEPTH {
-        return Err(DecodeError::invalid(Diagnostic::Recursion));
+        return Err(DecodeError::invalid(Some(Diagnostic::Recursion)));
     }
     for attr in attributes.by_ref() {
         let kind = attr.kind();
@@ -574,15 +545,22 @@ fn validate_policy(
             continue;
         };
         let strict_attr = strict || (policy.strict_start != 0 && kind >= policy.strict_start);
-        validate_rule(attr, *rule, strict_attr, depth, warning)?;
+        validate_rule(
+            attr,
+            *rule,
+            PolicyRef::new(policy.id, kind),
+            strict_attr,
+            depth,
+            warning,
+        )?;
         if let Some(slots) = index.as_deref_mut() {
-            slots[usize::from(kind)] = u32::try_from(attr.offset)
-                .map_err(|_| DecodeError::invalid(Diagnostic::Storage))?;
+            slots[usize::from(kind)] =
+                u32::try_from(attr.offset).map_err(|_| DecodeError::invalid(None))?;
         }
     }
     if !attributes.remaining().is_empty() {
         if strict {
-            return Err(DecodeError::invalid(Diagnostic::Trailing));
+            return Err(DecodeError::invalid(Some(Diagnostic::Trailing)));
         }
         *warning = Some(Diagnostic::Trailing);
     }
@@ -592,6 +570,7 @@ fn validate_policy(
 fn validate_rule(
     attr: Attribute<'_>,
     rule: Rule,
+    policy: Option<PolicyRef>,
     strict: bool,
     depth: usize,
     warning: &mut Option<Diagnostic>,
@@ -602,11 +581,18 @@ fn validate_rule(
         && len != usize::from(width)
         && strict
     {
-        return Err(attr.error(Errno::Invalid, Diagnostic::Length));
+        return Err(attr
+            .error(Errno::Invalid, Diagnostic::Length)
+            .with_policy(policy));
     }
     if strict && !matches!(rule.kind, Kind::Unspecified) && nested != (attr.raw_type & NESTED != 0)
     {
-        return Err(attr.error(Errno::Invalid, Diagnostic::NestedFlag));
+        let diagnostic = if nested {
+            Diagnostic::NestedMissing
+        } else {
+            Diagnostic::NestedUnexpected
+        };
+        return Err(attr.error(Errno::Invalid, diagnostic).with_policy(policy));
     }
     let valid = match rule.kind {
         Kind::Unsigned(width) | Kind::Signed(width) => len >= usize::from(width),
@@ -618,13 +604,19 @@ fn validate_rule(
                 len.min(usize::from(rule.len) + 1)
             };
             if !attr.payload[..limit].contains(&0) {
-                return Err(attr.error(Errno::Invalid, Diagnostic::Policy));
+                return Err(attr
+                    .error(Errno::Invalid, Diagnostic::Policy)
+                    .with_policy(policy));
             }
             let actual = len - usize::from(attr.payload.last() == Some(&0));
             rule.len == 0 || actual <= usize::from(rule.len)
         }
         Kind::Binary => rule.len == 0 || len <= usize::from(rule.len),
-        Kind::Reject => return Err(attr.error(Errno::Invalid, Diagnostic::Policy)),
+        Kind::Reject => {
+            return Err(attr
+                .error(Errno::Invalid, Diagnostic::Policy)
+                .with_policy(policy));
+        }
         Kind::Unspecified => {
             if strict {
                 return Err(attr.error(Errno::Invalid, Diagnostic::Unspecified));
@@ -650,7 +642,9 @@ fn validate_rule(
                 for entry in attr.children() {
                     if !entry.payload.is_empty() {
                         if entry.payload.len() < HEADER {
-                            return Err(entry.error(Errno::Range, Diagnostic::ArrayEntry));
+                            return Err(entry
+                                .error(Errno::Range, Diagnostic::ArrayEntry)
+                                .with_policy(PolicyRef::new(child.id, 0)));
                         }
                         validate_policy(entry.children(), child, strict, depth + 1, None, warning)?;
                     }
@@ -660,9 +654,11 @@ fn validate_rule(
         }
     };
     if !valid {
-        return Err(attr.error(Errno::Range, Diagnostic::Policy));
+        return Err(attr
+            .error(Errno::Range, Diagnostic::Policy)
+            .with_policy(policy));
     }
-    validate_check(attr, rule, strict)
+    validate_check(attr, rule, policy, strict)
 }
 
 fn number(attr: Attribute<'_>, kind: Kind) -> Option<i128> {
@@ -680,7 +676,12 @@ fn number(attr: Attribute<'_>, kind: Kind) -> Option<i128> {
     }
 }
 
-fn validate_check(attr: Attribute<'_>, rule: Rule, strict: bool) -> Result<(), DecodeError> {
+fn validate_check(
+    attr: Attribute<'_>,
+    rule: Rule,
+    policy: Option<PolicyRef>,
+    strict: bool,
+) -> Result<(), DecodeError> {
     let (min, max) = match rule.check {
         Check::None => return Ok(()),
         Check::Custom(custom) => return custom.validate(attr),
@@ -688,18 +689,24 @@ fn validate_check(attr: Attribute<'_>, rule: Rule, strict: bool) -> Result<(), D
         Check::Max(max) => (i128::MIN, i128::from(max)),
         Check::Range(min, max) | Check::WarnLong(min, max) => (i128::from(min), i128::from(max)),
     };
-    let value =
-        number(attr, rule.kind).ok_or_else(|| attr.error(Errno::Invalid, Diagnostic::Policy))?;
+    let value = number(attr, rule.kind).ok_or_else(|| DecodeError::invalid(None))?;
     if matches!(rule.check, Check::WarnLong(..)) && value > max {
         if strict {
-            return Err(attr.error(Errno::Invalid, Diagnostic::Length));
+            return Err(attr
+                .error(Errno::Invalid, Diagnostic::Length)
+                .with_policy(policy));
         }
         return Ok(());
     }
     if (min..=max).contains(&value) {
         Ok(())
     } else {
-        Err(attr.error(Errno::Range, Diagnostic::Range))
+        let diagnostic = if matches!(rule.kind, Kind::Binary) {
+            Diagnostic::BinaryRange
+        } else {
+            Diagnostic::IntegerRange
+        };
+        Err(attr.error(Errno::Range, diagnostic).with_policy(policy))
     }
 }
 
@@ -779,26 +786,51 @@ fn valid_uhr_operation(bytes: &[u8]) -> bool {
     bytes.len() >= needed
 }
 
-fn valid_nan_ulw(mut bytes: &[u8]) -> bool {
-    while !bytes.is_empty() {
-        let Some(header) = bytes.first_chunk::<3>() else {
-            return false;
-        };
-        let len = usize::from(u16::from_le_bytes([header[1], header[2]]));
-        if header[0] != 0x17 || !matches!(len, 16 | 18 | 21 | 23) {
-            return false;
-        }
-        let Some(rest) = bytes.get(3 + len..) else {
-            return false;
-        };
-        bytes = rest;
+fn payload_len(bytes: &[u8]) -> u16 {
+    // All attributes have u16 wire lengths. The public custom entry point
+    // also checks the bound before constructing an Attribute.
+    u16::try_from(bytes.len()).unwrap_or(u16::MAX)
+}
+
+fn validate_nan_availability(bytes: &[u8]) -> Result<(), Diagnostic> {
+    let Some(header) = bytes.first_chunk::<3>() else {
+        return Err(Diagnostic::AvailabilityShort(payload_len(bytes)));
+    };
+    if header[0] != 0x12 {
+        return Err(Diagnostic::AvailabilityId(header[0]));
     }
-    true
+    let declared = u16::from_le_bytes([header[1], header[2]]);
+    let actual = payload_len(bytes) - 3;
+    if declared != actual {
+        return Err(Diagnostic::AvailabilityLength(declared, actual));
+    }
+    Ok(())
+}
+
+fn validate_nan_ulw(mut bytes: &[u8]) -> Result<(), Diagnostic> {
+    while !bytes.is_empty() {
+        let Some((header, rest)) = bytes.split_first_chunk::<3>() else {
+            return Err(Diagnostic::UlwHeader(payload_len(bytes)));
+        };
+        if header[0] != 0x17 {
+            return Err(Diagnostic::UlwId(header[0]));
+        }
+        let len = u16::from_le_bytes([header[1], header[2]]);
+        if !matches!(len, 16 | 18 | 21 | 23) {
+            return Err(Diagnostic::UlwLength(len));
+        }
+        let Some(remaining) = rest.get(usize::from(len)..) else {
+            return Err(Diagnostic::UlwTruncated(len, payload_len(rest)));
+        };
+        bytes = remaining;
+    }
+    Ok(())
 }
 
 impl Custom {
     fn validate(self, attr: Attribute<'_>) -> Result<(), DecodeError> {
         let bytes = attr.payload;
+        let silent = DecodeError::invalid(None);
         let (valid, error) = match self {
             Self::Ie => (
                 valid_ies(bytes),
@@ -808,31 +840,25 @@ impl Custom {
                 valid_beacon(bytes),
                 attr.error(Errno::Invalid, Diagnostic::BeaconHead),
             ),
-            Self::He => (valid_he(bytes), DecodeError::invalid(Diagnostic::Custom)),
-            Self::Selectors => (
-                bytes.iter().all(|b| b & 0x80 == 0),
-                DecodeError::invalid(Diagnostic::Custom),
-            ),
-            Self::NanCluster => (
-                bytes.len() == 6 && bytes.starts_with(&[0x50, 0x6f, 0x9a, 1]),
-                attr.error(Errno::Invalid, Diagnostic::Custom),
-            ),
-            Self::NanAvailability => (
-                bytes.first_chunk::<3>().is_some_and(|head| {
-                    head[0] == 0x12
-                        && usize::from(u16::from_le_bytes([head[1], head[2]])) == bytes.len() - 3
-                }),
-                DecodeError::invalid(Diagnostic::Custom),
-            ),
-            Self::NanUlw => (
-                valid_nan_ulw(bytes),
-                DecodeError::invalid(Diagnostic::Custom),
-            ),
-            Self::UhrCapability => (bytes.len() >= 11, DecodeError::invalid(Diagnostic::Custom)),
-            Self::UhrOperation => (
-                valid_uhr_operation(bytes),
-                DecodeError::invalid(Diagnostic::Custom),
-            ),
+            Self::He => (valid_he(bytes), silent),
+            Self::Selectors => (bytes.iter().all(|b| b & 0x80 == 0), silent),
+            Self::NanCluster => {
+                if bytes.len() != 6 {
+                    return Err(attr.error(Errno::Invalid, Diagnostic::ClusterLength));
+                }
+                (
+                    bytes.starts_with(&[0x50, 0x6f, 0x9a, 1]),
+                    attr.error(Errno::Invalid, Diagnostic::ClusterPrefix),
+                )
+            }
+            Self::NanAvailability => {
+                return validate_nan_availability(bytes).map_err(|d| DecodeError::invalid(Some(d)));
+            }
+            Self::NanUlw => {
+                return validate_nan_ulw(bytes).map_err(|d| DecodeError::invalid(Some(d)));
+            }
+            Self::UhrCapability => (bytes.len() >= 11, silent),
+            Self::UhrOperation => (valid_uhr_operation(bytes), silent),
         };
         if valid { Ok(()) } else { Err(error) }
     }
@@ -846,6 +872,9 @@ impl Custom {
 /// Invalid callback number or malformed callback payload. Offset zero means
 /// that the callback identifies its own attribute, not a root message offset.
 pub fn validate_custom_payload(callback: u8, bytes: &[u8]) -> Result<(), DecodeError> {
+    if bytes.len() > usize::from(u16::MAX) - HEADER {
+        return Err(DecodeError::invalid(None));
+    }
     let custom = match callback {
         0 => Custom::Ie,
         1 => Custom::Beacon,
@@ -856,7 +885,7 @@ pub fn validate_custom_payload(callback: u8, bytes: &[u8]) -> Result<(), DecodeE
         6 => Custom::NanUlw,
         7 => Custom::UhrCapability,
         8 => Custom::UhrOperation,
-        _ => return Err(DecodeError::invalid(Diagnostic::Custom)),
+        _ => return Err(DecodeError::invalid(None)),
     };
     custom.validate(Attribute {
         raw_type: 0,

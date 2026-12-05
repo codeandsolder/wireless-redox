@@ -17,6 +17,16 @@ static void attr(struct fixture *f, u16 type, const void *data, size_t len)
     memset(f->bytes + f->len + n, 0, NLA_ALIGN(n) - n);
     f->len += NLA_ALIGN(n);
 }
+static u32 policy_token(const struct nla_policy *policy)
+{
+    if (!policy)
+        return 0;
+    for (size_t i = 0; i < ARRAY_SIZE(tables); i++)
+        for (size_t j = 0; j < tables[i].size; j++)
+            if (policy == &tables[i].policy[j])
+                return ((i + 1) << 16) | j;
+    abort();
+}
 static void emit(const struct fixture *f, bool strict)
 {
     struct nlattr *tb[NUM_NL80211_ATTR];
@@ -25,8 +35,13 @@ static void emit(const struct fixture *f, bool strict)
         NL80211_ATTR_MAX, nl80211_policy, strict ? NL_VALIDATE_STRICT :
         NL_VALIDATE_LIBERAL, &ack, tb, 0);
     long off = ack.bad_attr ? (const u8 *)ack.bad_attr - f->bytes + 20 : -1;
-    printf("%u %d %ld %u ", strict, err, off,
-           !err && ack._msg && !strcmp(ack._msg, "bytes leftover after parsing attributes"));
+    printf("%u %d %ld %u ", strict, err, off, policy_token(ack.policy));
+    if (ack._msg)
+        for (const char *p = ack._msg; *p; p++)
+            printf("%02x", (unsigned char)*p);
+    else
+        printf("-");
+    printf(" ");
     if (!err) {
         u64 hash = 14695981039346656037ULL;
         for (size_t i = 0; i < ARRAY_SIZE(tb); i++) {
@@ -123,6 +138,40 @@ static int fixtures(void)
             both(&truncated);
         }
     }
+    // Dynamic NAN diagnostics: malformed IDs, declared lengths and partial
+    // concatenated ULW attributes, including each accepted ULW length.
+    const u16 ulw_lengths[] = {0, 1, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 65535};
+    for (size_t i = 0; i < ARRAY_SIZE(ulw_lengths); i++) {
+        memset(data, 0, sizeof(data));
+        data[0] = 0x17;
+        data[1] = ulw_lengths[i] & 255;
+        data[2] = ulw_lengths[i] >> 8;
+        for (size_t n = 0; n <= 30; n++)
+            one(NL80211_ATTR_NAN_ULW, data, n);
+        data[0] = 0x12;
+        for (size_t n = 0; n <= 30; n++)
+            one(NL80211_ATTR_NAN_AVAIL_BLOB, data, n);
+    }
+    memset(data, 0, sizeof(data));
+    data[0] = 0x17;
+    data[1] = 16;
+    data[19] = 0x17;
+    data[20] = 18;
+    for (size_t n = 19; n <= 40; n++)
+        one(NL80211_ATTR_NAN_ULW, data, n);
+
+    // Every nested-array policy must report its child table's entry zero
+    // for an incomplete array element, not the enclosing attribute policy.
+    for (u16 id = 1; id <= NL80211_ATTR_MAX; id++) {
+        if (nl80211_policy[id].type != NLA_NESTED_ARRAY)
+            continue;
+        for (size_t n = 1; n < NLA_HDRLEN; n++) {
+            struct fixture entry = {0};
+            attr(&entry, 1, data, n);
+            one(id | NLA_F_NESTED, entry.bytes, entry.len);
+        }
+    }
+
     // Explicit nonzero HE PPE and optional UHR fields, varied declared lengths.
     for (unsigned flags = 0; flags < 16; flags++) {
         memset(data, 0, sizeof(data));

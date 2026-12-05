@@ -167,7 +167,7 @@ static int emit_schema(void)
         const struct table *table = &tables[i];
         printf("pub(super) static ");
         table_name(table->name);
-        printf(": PolicySet = PolicySet { strict_start: %u, rules: &[\n", table->policy[0].strict_start_type);
+        printf(": PolicySet = PolicySet { id: %zu, strict_start: %u, rules: &[\n", i + 1, table->policy[0].strict_start_type);
         for (size_t j = 0; j < table->size; j++)
             if (emit_rule(&table->policy[j]))
                 return 1;
@@ -245,6 +245,10 @@ static int emit_kernel_schema(void)
         }
         puts("};");
     }
+    puts("static const struct { const struct nla_policy *entries; size_t len; } redox_policy_tables[] = {");
+    for (size_t i = 0; i < ARRAY_SIZE(tables); i++)
+        printf("\t[%zu] = { redox_%s, %zu },\n", i + 1, tables[i].name, tables[i].size);
+    puts("};");
     return 0;
 }
 

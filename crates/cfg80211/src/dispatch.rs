@@ -23,8 +23,8 @@ use crate::{
     },
     nl80211::{
         decoder::{
-            Attribute, DecodeError, Diagnostic, Features, INDEX_LEN, Permission, Request,
-            RequestHeader,
+            Attribute, DecodeError, Diagnostic, Features, INDEX_LEN, Permission, PolicyRef,
+            Request, RequestHeader,
         },
         uapi as u,
     },
@@ -42,6 +42,8 @@ pub struct Error {
     pub diagnostic: Option<Diagnostic>,
     /// Original outer-netlink-relative offending attribute offset.
     pub offset: Option<usize>,
+    /// Original parser policy descriptor, absent for typed handler errors.
+    pub policy: Option<PolicyRef>,
 }
 
 /// Result of a checked dispatch operation.
@@ -53,6 +55,7 @@ impl Error {
             errno,
             diagnostic: None,
             offset: None,
+            policy: None,
         }
     }
     /// Invalid request or handler attribute combination.
@@ -111,6 +114,7 @@ impl Error {
             errno: -22,
             diagnostic: Some(Diagnostic::Policy),
             offset: Some(attr.offset()),
+            policy: None,
         }
     }
 }
@@ -119,8 +123,9 @@ impl From<DecodeError> for Error {
     fn from(error: DecodeError) -> Self {
         Self {
             errno: error.errno.linux(),
-            diagnostic: Some(error.diagnostic),
+            diagnostic: error.diagnostic,
             offset: error.offset,
+            policy: error.policy,
         }
     }
 }
@@ -416,11 +421,22 @@ pub fn prepare<'a, P: ProfileSource>(
     } else {
         header.validate(index)?
     };
-    let operation = operations::prepare(context, registry, policy, &attrs)?;
+    let warning = if header.unchecked_dump() {
+        None
+    } else {
+        attrs.warning()
+    };
+    let operation =
+        operations::prepare(context, registry, policy, &attrs).map_err(|mut error| {
+            if error.diagnostic.is_none() {
+                error.diagnostic = warning;
+            }
+            error
+        })?;
     Ok(Command {
         context,
         operation,
-        warning: attrs.warning(),
+        warning,
     })
 }
 

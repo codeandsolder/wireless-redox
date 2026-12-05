@@ -22,7 +22,7 @@ use wireless_cfg80211::{
     inventory::{Namespace, ProfileSource, Registry},
     nl80211::{
         Multicast,
-        decoder::{self, Diagnostic, Features, INDEX_LEN},
+        decoder::{self, ACK_TEXT_LEN, AckText, Diagnostic, Features, INDEX_LEN, PolicyRef},
     },
 };
 
@@ -67,8 +67,18 @@ unsafe extern "C" {
         payload: *const u8,
         len: usize,
     ) -> i32;
-    fn wireless_redox_genl_extack(view: *const View, diagnostic: u32, offset: usize);
-    fn wireless_redox_genl_dump_extack(cb: *mut c_void, diagnostic: u32, offset: usize);
+    fn wireless_redox_genl_extack(
+        view: *const View,
+        message: *const u8,
+        offset: usize,
+        policy: u32,
+    );
+    fn wireless_redox_genl_dump_extack(
+        cb: *mut c_void,
+        message: *const u8,
+        offset: usize,
+        policy: u32,
+    );
     fn wireless_redox_genl_align64() -> bool;
     fn wireless_redox_genl_dump_position(skb: *const c_void) -> usize;
     fn wireless_redox_genl_dump_room(skb: *const c_void) -> usize;
@@ -81,27 +91,9 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-fn diagnostic_code(diagnostic: Option<Diagnostic>) -> u32 {
-    match diagnostic {
-        None => 0,
-        Some(Diagnostic::ShortHeader) => 1,
-        Some(Diagnostic::Reserved) => 2,
-        Some(Diagnostic::Flags) => 3,
-        Some(Diagnostic::Command) => 4,
-        Some(Diagnostic::Unknown) => 5,
-        Some(Diagnostic::Unspecified) => 6,
-        Some(Diagnostic::Length) => 7,
-        Some(Diagnostic::NestedFlag) => 8,
-        Some(Diagnostic::Policy) => 9,
-        Some(Diagnostic::Range) => 10,
-        Some(Diagnostic::InformationElements) => 11,
-        Some(Diagnostic::BeaconHead) => 12,
-        Some(Diagnostic::Custom) => 13,
-        Some(Diagnostic::Trailing) => 14,
-        Some(Diagnostic::ArrayEntry) => 15,
-        Some(Diagnostic::Recursion) => 16,
-        Some(Diagnostic::Storage) => 17,
-    }
+fn diagnostic_ptr(text: &Option<AckText>) -> *const u8 {
+    text.as_ref()
+        .map_or(ptr::null(), |message| message.nul_terminated().as_ptr())
 }
 
 // The generated nla_policy metadata retains real validation callbacks.
@@ -113,7 +105,7 @@ unsafe extern "C" fn wireless_redox_genl_custom(
     kind: u8,
     bytes: *const u8,
     len: usize,
-    diagnostic: *mut u32,
+    message: *mut u8,
     bad_attr: *mut bool,
 ) -> i32 {
     // SAFETY: guaranteed by the C bridge; the bytes are borrowed only here.
@@ -123,7 +115,11 @@ unsafe extern "C" fn wireless_redox_genl_custom(
         Err(error) => {
             // SAFETY: output objects are writable and disjoint for this call.
             unsafe {
-                diagnostic.write(diagnostic_code(Some(error.diagnostic)));
+                if let Some(diagnostic) = error.diagnostic {
+                    message
+                        .cast::<[u8; ACK_TEXT_LEN]>()
+                        .write(*diagnostic.text().nul_terminated());
+                }
                 bad_attr.write(error.offset.is_some());
             }
             error.errno.linux()
@@ -267,14 +263,21 @@ impl<'a> Request<'a> {
         }
     }
 
-    fn report(&self, diagnostic: Option<Diagnostic>, offset: Option<usize>) {
+    fn report(
+        &self,
+        diagnostic: Option<Diagnostic>,
+        offset: Option<usize>,
+        policy: Option<PolicyRef>,
+    ) {
+        let text = diagnostic.map(Diagnostic::text);
         // SAFETY: extack and the original outer header remain valid for
         // this request; the C bridge checks the supplied offset.
         unsafe {
             wireless_redox_genl_extack(
                 self.view,
-                diagnostic_code(diagnostic),
+                diagnostic_ptr(&text),
                 offset.unwrap_or(usize::MAX),
+                policy.map_or(0, PolicyRef::wire),
             );
         }
     }
@@ -297,7 +300,7 @@ impl<'a> Request<'a> {
             policy,
         )?;
         if let Some(warning) = command.warning {
-            self.report(Some(warning), None);
+            self.report(Some(warning), None, None);
         }
         Ok(command)
     }
@@ -400,12 +403,14 @@ impl Writer<'_> {
     }
 
     fn report(&mut self, error: dispatch::Error) {
+        let text = error.diagnostic.map(Diagnostic::text);
         // SAFETY: cb retains its original request header and current extack.
         unsafe {
             wireless_redox_genl_dump_extack(
                 self.cb.as_ptr(),
-                diagnostic_code(error.diagnostic),
+                diagnostic_ptr(&text),
                 error.offset.unwrap_or(usize::MAX),
+                error.policy.map_or(0, PolicyRef::wire),
             );
         }
     }
@@ -442,7 +447,7 @@ unsafe extern "C" fn request<T: Handler>(owner: *const c_void, view: *const View
     match owner.request(&request, &mut scratch) {
         Ok(()) => 0,
         Err(error) => {
-            request.report(error.diagnostic, error.offset);
+            request.report(error.diagnostic, error.offset, error.policy);
             error.linux()
         }
     }
@@ -471,7 +476,7 @@ unsafe extern "C" fn start<T: Handler>(
             0
         }
         Err(error) => {
-            request.report(error.diagnostic, error.offset);
+            request.report(error.diagnostic, error.offset, error.policy);
             error.linux()
         }
     }

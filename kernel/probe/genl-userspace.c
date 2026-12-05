@@ -38,7 +38,8 @@ static void finish(int code)
 		printf("GENL PROBE %s (%u checks)\n", code ? "FAIL" : "PASS", checks);
 		fflush(NULL);
 		sync();
-		reboot(RB_POWER_OFF);
+		/* QEMU uses -no-reboot, including guests without ACPI poweroff. */
+		reboot(RB_AUTOBOOT);
 		for (;;)
 			pause();
 	}
@@ -265,6 +266,87 @@ static void expect_error(int fd, struct message *m, int error, int offset)
 	}
 }
 
+/* All these requests reach the family validator before the unsupported
+ * operation handler. Assert actual ACK TLVs, including their absence.
+ */
+static void expect_exact_ack(int fd, struct message *m, int error, int offset,
+                             const char *message, uint32_t policy_type,
+                             uint64_t max_value)
+{
+	struct packet p;
+	send_message(fd, m);
+	const struct nlmsghdr *h = single(fd, &p, m->nlh.nlmsg_seq);
+	CHECK(h->nlmsg_type == NLMSG_ERROR &&
+	      h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr)));
+	const struct nlmsgerr *e = NLMSG_DATA(h);
+	CHECK(e->error == -error);
+	size_t start = NLMSG_ALIGN(sizeof(*e));
+	if (!(h->nlmsg_flags & NLM_F_CAPPED))
+		start += NLMSG_ALIGN(e->msg.nlmsg_len - NLMSG_HDRLEN);
+	CHECK(h->nlmsg_len >= NLMSG_HDRLEN + start);
+	const void *data = (const unsigned char *)e + start;
+	size_t len = h->nlmsg_len - NLMSG_HDRLEN - start;
+	const struct nlattr *msg = find(data, len, NLMSGERR_ATTR_MSG);
+	const struct nlattr *off = find(data, len, NLMSGERR_ATTR_OFFS);
+	const struct nlattr *pol = find(data, len, NLMSGERR_ATTR_POLICY);
+	if (message)
+		string_is(msg, message);
+	else
+		CHECK(!msg);
+	if (offset >= 0)
+		CHECK(read32(off) == (uint32_t)offset);
+	else
+		CHECK(!off);
+	if (policy_type) {
+		CHECK(read32(nested(pol, NL_POLICY_TYPE_ATTR_TYPE)) == policy_type);
+		if (policy_type == NL_ATTR_TYPE_U32 || policy_type == NL_ATTR_TYPE_U8) {
+			CHECK(read64(nested(pol, NL_POLICY_TYPE_ATTR_MIN_VALUE_U)) == 0);
+			CHECK(read64(nested(pol, NL_POLICY_TYPE_ATTR_MAX_VALUE_U)) == max_value);
+		}
+	} else {
+		CHECK(!pol);
+	}
+}
+
+static void exact_acks(int fd, struct family f)
+{
+	struct message m = make_message(f.id, REF_NEW_COMMAND, 0);
+	const unsigned char short_value = 1;
+	put(&m, NL80211_ATTR_WIPHY, &short_value, 1);
+	expect_exact_ack(fd, &m, EINVAL, 20, "invalid attribute length",
+			 NL_ATTR_TYPE_U32, UINT32_MAX);
+	m = make_message(f.id, REF_NEW_COMMAND, 0);
+	put32(&m, NL80211_ATTR_WIPHY | NLA_F_NESTED, 1);
+	expect_exact_ack(fd, &m, EINVAL, 20, "NLA_F_NESTED not expected",
+			 NL_ATTR_TYPE_U32, UINT32_MAX);
+	m = make_message(f.id, REF_NEW_COMMAND, 0);
+	put32(&m, REF_MAXATTR + 1, 1);
+	expect_exact_ack(fd, &m, EINVAL, 20, "Unknown attribute type", 0, 0);
+	m = make_message(f.id, REF_NEW_COMMAND, 0);
+	struct message child = make_message(f.id, REF_NEW_COMMAND, 0);
+	const unsigned char bad_link = 255;
+	put(&child, NL80211_ATTR_MLO_LINK_ID, &bad_link, 1);
+	struct message entry = make_message(f.id, REF_NEW_COMMAND, 0);
+	put(&entry, 1, child.attrs, child.nlh.nlmsg_len - NLMSG_HDRLEN - GENL_HDRLEN);
+	put(&m, NL80211_ATTR_MLO_LINKS | NLA_F_NESTED, entry.attrs,
+	    entry.nlh.nlmsg_len - NLMSG_HDRLEN - GENL_HDRLEN);
+	expect_exact_ack(fd, &m, ERANGE, 28, "integer out of range", NL_ATTR_TYPE_U8, 14);
+	m = make_message(f.id, REF_NEW_COMMAND, 0);
+	const unsigned char bad_ie[] = {1, 2, 3};
+	put(&m, NL80211_ATTR_IE, bad_ie, sizeof(bad_ie));
+	expect_exact_ack(fd, &m, EINVAL, 20, "malformed information elements", 0, 0);
+	m = make_message(f.id, REF_NEW_COMMAND, 0);
+	const unsigned char bad_ulw[] = {0x17, 16, 0};
+	put(&m, NL80211_ATTR_NAN_ULW, bad_ulw, sizeof(bad_ulw));
+	expect_exact_ack(fd, &m, EINVAL, -1,
+			 "ULW: Length field (16) exceeds remaining data (0)", 0, 0);
+	m = make_message(f.id, REF_NEW_COMMAND, 0);
+	const unsigned char bad_he[20] = {};
+	put(&m, NL80211_ATTR_HE_CAPABILITY, bad_he, sizeof(bad_he));
+	expect_exact_ack(fd, &m, EINVAL, -1, NULL, 0, 0);
+	printf("exact extended ACK messages, policy descriptors and offsets verified\n");
+}
+
 static uint32_t op_flags(const struct nlattr *ops, uint32_t id)
 {
 	const void *data = attr_data(ops);
@@ -299,7 +381,7 @@ static struct family lookup(int fd)
 	       (GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP | GENL_CMD_CAP_HASPOL)) ==
 	      (GENL_CMD_CAP_DO | GENL_CMD_CAP_HASPOL));
 	CHECK(op_flags(ops, REF_NEW_COMMAND) & GENL_UNS_ADMIN_PERM);
-	CHECK(op_flags(ops, NL80211_CMD_SET_REG) & GENL_ADMIN_PERM);
+	CHECK(op_flags(ops, NL80211_CMD_REQ_SET_REG) & GENL_ADMIN_PERM);
 	const struct nlattr *groups = attr(h, CTRL_ATTR_MCAST_GROUPS);
 	CHECK(groups);
 	static const char *const names[] = { "config", "scan", "regulatory", "mlme", "vendor", "nan" };
@@ -534,7 +616,7 @@ static void namespaces(struct family parent)
 		/* Namespace admin passes the initial privilege check. */
 		malformed(fd, f, EINVAL);
 		/* Global admin cannot be acquired through a new user namespace. */
-		struct message m = make_message(f.id, NL80211_CMD_SET_REG, 0);
+		struct message m = make_message(f.id, NL80211_CMD_REQ_SET_REG, 0);
 		expect_error(fd, &m, EPERM, -1);
 		CHECK(!close(fd));
 		_exit(0);
@@ -567,6 +649,7 @@ static void exercise(void)
 	reserved.genl.reserved = 1;
 	expect_error(fd, &reserved, EINVAL, -1);
 	malformed(fd, f, EINVAL);
+	exact_acks(fd, f);
 	struct message unsupported = make_message(f.id, REF_NEW_COMMAND, 0);
 	expect_error(fd, &unsupported, EOPNOTSUPP, -1);
 
