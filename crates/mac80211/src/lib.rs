@@ -6,6 +6,7 @@
 #![deny(missing_docs)]
 
 pub mod bip;
+pub mod mlme;
 pub mod pmf;
 pub mod reorder;
 
