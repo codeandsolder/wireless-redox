@@ -24,8 +24,9 @@ sed -n '/^#define HTT_TX_WBM_COMP_INFO1_/p; /^#define HTT_TX_WBM_COMP_INFO2_ACK_
 sed -n '/^static u32 ath12k_dp_cc_cookie_gen(/,/^}/p' "$work/dp.c" > "$work/wbm_helpers.inc"
 printf 'static bool\n' >> "$work/wbm_helpers.inc"
 sed -n '/^+ath12k_wifi7_tx_completion_is_release(/,/^+}/p' "$patch" | sed 's/^+//' >> "$work/wbm_helpers.inc"
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$work" -c "$repo/scripts/reference/wbm_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/wbm_oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example wbm_reference > "$work/rust-values"

@@ -16,8 +16,9 @@ done
 sed -n '/^enum ath12k_hw_rate_.* {/,/^};/p' "$work/hw.h" > "$work/definitions.inc"
 sed -n '/^#define CHAN[256]G(/,/^}/p; /^static const struct ieee80211_channel ath12k_[256]ghz_channels\[\] = {/,/^};/p; /^#define ATH12K_MAC_RATE_[AB]/,/[^\\]$/p; /^static struct ieee80211_rate ath12k_legacy_rates\[\] = {/,/^};/p' "$work/mac.c" >> "$work/definitions.inc"
 sed -n '/^static void ath12k_gen_ppe_thresh(/,/^}/p; /^static void ath12k_mac_copy_eht_ppe_thresh(/,/^}/p' "$work/mac.c" > "$work/helpers.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/ath12k_profile_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/ath12k_profile_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example radio_profile_reference > "$work/rust-values"

@@ -24,8 +24,9 @@ HASHES
 sed -n '/^#define MT_RXD[0-9]/p' mt76_connac3_mac.h > definitions.inc
 sed -n '/^static int mt7925_reverse_frag0_hdr_trans(/,/^}/p' mt7925/mac.c > helpers.inc
 sed -n '/^void mt76_insert_ccmp_hdr(/,/^}/p' mac80211.c >> helpers.inc
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/mt7925_rx_normalize_oracle.c" -o oracle.o
-"$@" oracle.o -o oracle
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mt7925_rx_normalize_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example rx_normalize_reference > "$work/rust-values"

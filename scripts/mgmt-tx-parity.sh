@@ -15,8 +15,9 @@ for file in wmi.h wmi.c; do
 done
 sed -n '/^enum wmi_tlv_tag {/,/^};/p; /^#define WMI_MGMT_SEND_DOWNLD_LEN/p; /^#define WMI_MGMT_LINK_AGNOSTIC_ID/p; /^struct wmi_mgmt_send_cmd {/,/^}/p; /^struct ath12k_wmi_mlo_mgmt_send_params {/,/^}/p; /^struct ath12k_wmi_mgmt_send_tx_params {/,/^}/p' "$work/wmi.h" > "$work/definitions.inc"
 sed -n '/^static u32 ath12k_wmi_mgmt_get_freq(/,/^}/p; /^int ath12k_wmi_mgmt_send(/,/^}/p' "$work/wmi.c" > "$work/helpers.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$work" -c "$repo/scripts/reference/mgmt_tx_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mgmt_tx_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example mgmt_tx_reference > "$work/rust-values"

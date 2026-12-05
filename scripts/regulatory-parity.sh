@@ -21,8 +21,9 @@ sed -n '/^int nl80211_chan_width_to_mhz(/,/^}/p; /^int cfg80211_chandef_primary(
 awk '/^check_chandef_primary_compat\(/{print previous; copying=1} /^EXPORT_SYMBOL\(cfg80211_chandef_compatible\)/{copying=0} copying{print} {previous=$0}' "$work/chan.c" >> "$work/compat.inc"
 # Exact original function text, including the split return-type declaration.
 sed -n '/^static unsigned int$/{N;/reg_get_max_bandwidth_from_range/{p;:loop;n;p;/^}/!b loop;}}; /^unsigned int reg_get_max_bandwidth(/,/^}/p; /^static bool is_valid_reg_rule(/,/^}/p; /^static void reg_wmm_rules_intersect(/,/^}/p; /^static int reg_rules_intersect(/,/^}/p' "$work/reg.c" > "$work/rules.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/regulatory_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/regulatory_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-cfg80211 --example regulatory_oracle > "$work/rust-values"

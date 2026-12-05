@@ -19,8 +19,9 @@ sed -n '/^enum hal_encrypt_type {/,/^};/p' "$work/hal.h" > "$work/encryption.inc
 sed -n '/^unsigned int __attribute_const__ ieee80211_hdrlen(/,/^}/p; /^bool ieee80211_get_8023_tunnel_proto(/,/^}/p; /^int ieee80211_data_to_8023_exthdr(/,/^}/p' "$work/util.c" > "$work/mac.inc"
 sed -n '/^static inline u8 \*ieee80211_get_SA(/,/^}/p; /^static inline u8 \*ieee80211_get_DA(/,/^}/p' "$work/ieee80211.h" > "$work/addresses.inc"
 sed -n '/^int ath12k_dp_rx_crypto_mic_len(/,/^}/p; /^static int ath12k_dp_rx_crypto_param_len(/,/^}/p; /^static int ath12k_dp_rx_crypto_icv_len(/,/^}/p; /^static void ath12k_dp_rx_h_undecap_nwifi(/,/^}/p; /^static void ath12k_dp_rx_h_undecap_raw(/,/^}/p' "$work/dp_rx.c" > "$work/decap.inc"
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -fno-strict-aliasing -I"$work" -c "$repo/scripts/reference/rx_decap_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/rx_decap_oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -fno-strict-aliasing -I.
+link_oracle "$work" oracle "$@"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example rx_decap_reference -- "$work/input" > "$work/rust-values"
 "$work/oracle" < "$work/input" > "$work/c-values"

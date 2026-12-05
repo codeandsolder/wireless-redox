@@ -25,8 +25,9 @@ printf 'static inline enum connac3_mcu_cipher_type\n' > helpers.inc
 sed -n '/^mt7925_mcu_get_cipher(/,/^}/p' mt7925/mcu.h >> helpers.inc
 printf 'static int\n' >> helpers.inc
 sed -n '/^mt7925_mcu_sta_key_tlv(/,/^}/p' mt7925/mcu.c >> helpers.inc
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/mt7925_key_oracle.c" -o oracle.o
-"$@" oracle.o -o oracle
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mt7925_key_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example key_reference > "$work/rust-values"
