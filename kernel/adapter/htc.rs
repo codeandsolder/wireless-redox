@@ -143,6 +143,12 @@ pub(crate) struct Controller<P: Protocol> {
     shared: Arc<Shared<P>>,
 }
 
+impl<P: Protocol> super::monitor_skb::Authority for Controller<P> {
+    fn route(&self) -> Option<transport::CaptureRoute> {
+        self.capture_route().ok().flatten()
+    }
+}
+
 impl<P: Protocol> Clone for Controller<P> {
     fn clone(&self) -> Self {
         Self {
@@ -494,6 +500,15 @@ impl<P: Protocol> Controller<P> {
         let mut ingress = self.shared.ingress.lock();
         self.admission()?;
         Ok(ingress.transport_mut()?.monitor_mode())
+    }
+
+    /// Current exact published capture activation for netdev binding.
+    pub(crate) fn capture_route(
+        &self,
+    ) -> core::result::Result<Option<transport::CaptureRoute>, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.capture_route())
     }
 
     /// Publication is not hardware readiness. Packet workers still need

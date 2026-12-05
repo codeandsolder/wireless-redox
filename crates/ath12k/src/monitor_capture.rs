@@ -6,6 +6,7 @@
 //! from the independent full MPDU-start status, without inventing FCS,
 //! crypto bytes, LLC encapsulation or A-MSDU padding.
 
+use core::num::NonZeroUsize;
 use wireless_ieee80211::frame::FrameControl;
 
 use crate::{
@@ -48,6 +49,90 @@ pub struct Payload<'a> {
     header: Option<MacHeader>,
     skip: usize,
     len: usize,
+}
+
+/// One surviving slice of an original capture segment, in payload order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Span<'a> {
+    /// Original scatter segment index.
+    pub index: usize,
+    /// Byte offset within the original capture payload (not its DMA prefix).
+    pub offset: usize,
+    /// Original unmodified bytes.
+    pub bytes: &'a [u8],
+}
+
+/// Placement of a logical payload piece in a private scatter-backed skb.
+///
+/// Every original span retains its owner index and offset, even when only
+/// the short raw MAC prefix is copied. A restored header has no page origin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Piece<'a> {
+    /// Original header reconstructed from status metadata.
+    Restored(&'a [u8]),
+    /// Original page bytes selected for the linear MAC prefix.
+    Linear(Span<'a>),
+    /// Original bytes attached as a page fragment. Group zero belongs to
+    /// the head skb; subsequent groups are independent frag-list children.
+    Page {
+        /// Original DMA page span.
+        span: Span<'a>,
+        /// Zero-based fragment group.
+        group: usize,
+    },
+}
+
+/// Allocation-free scatter staging plan for a caller's fragment capacity.
+/// No maximum fragment count is imposed on the logical capture.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout<'a, 'p> {
+    payload: &'a Payload<'p>,
+    linear: usize,
+    capacity: NonZeroUsize,
+}
+
+impl Layout<'_, '_> {
+    /// Linear MAC prefix extent, excluding the separate radiotap prefix.
+    #[must_use = "allocate the exact linear MAC extent"]
+    pub fn linear_bytes(self) -> usize {
+        self.payload
+            .restored_header()
+            .map_or(self.linear, <[u8]>::len)
+    }
+
+    /// Ordered pieces with exact original provenance and fragment grouping.
+    /// No allocations, pointer search, or packet-body copying are needed.
+    pub fn pieces(&self) -> impl Iterator<Item = Piece<'_>> + '_ {
+        let mut linear = self.linear;
+        let mut fragments = 0;
+        self.payload
+            .restored_header()
+            .map(Piece::Restored)
+            .into_iter()
+            .chain(self.payload.spans().flat_map(move |span| {
+                let copy = linear.min(span.bytes.len());
+                linear -= copy;
+                let prefix = (copy != 0).then(|| {
+                    Piece::Linear(Span {
+                        bytes: &span.bytes[..copy],
+                        ..span
+                    })
+                });
+                let page = (copy < span.bytes.len()).then(|| {
+                    let group = fragments / self.capacity;
+                    fragments += 1;
+                    Piece::Page {
+                        span: Span {
+                            offset: span.offset + copy,
+                            bytes: &span.bytes[copy..],
+                            ..span
+                        },
+                        group,
+                    }
+                });
+                [prefix, page].into_iter().flatten()
+            }))
+    }
 }
 
 impl<'a> Payload<'a> {
@@ -143,19 +228,50 @@ impl<'a> Payload<'a> {
         self.len == 0
     }
 
+    /// Original MAC header restored from status, if reconstruction was needed.
+    #[must_use = "keep restored bytes separate from original page spans"]
+    pub fn restored_header(&self) -> Option<&[u8]> {
+        self.header.as_ref().map(MacHeader::bytes)
+    }
+
+    /// Surviving original page spans after removal of the native header.
+    /// The index and offset identify the owner without pointer comparison.
+    pub fn spans(&self) -> impl Iterator<Item = Span<'_>> + '_ {
+        (0..self.parts.count())
+            .scan(self.skip, |skip, index| {
+                let part = self.parts.part(index)?;
+                let offset = (*skip).min(part.bytes.len());
+                *skip -= offset;
+                Some(Span {
+                    index,
+                    offset,
+                    bytes: &part.bytes[offset..],
+                })
+            })
+            .filter(|span| !span.bytes.is_empty())
+    }
+
+    /// Plan a short linear raw MAC prefix and all surviving page spans.
+    /// For reconstructed captures the restored header alone is linear.
+    #[must_use = "stage the complete qualified capture before publication"]
+    pub fn layout(&self, raw_linear: usize, capacity: NonZeroUsize) -> Layout<'_, 'a> {
+        Layout {
+            payload: self,
+            linear: if self.header.is_some() {
+                0
+            } else {
+                raw_linear.min(self.len)
+            },
+            capacity,
+        }
+    }
+
     /// Visit the restored header, if any, and original scatter body bytes.
     /// No copying of packet bodies or allocation of a slice table.
     pub fn chunks(&self) -> impl Iterator<Item = &[u8]> + '_ {
-        self.header.iter().map(MacHeader::bytes).chain(
-            (0..self.parts.count())
-                .scan(self.skip, |skip, index| {
-                    let part = self.parts.part(index)?;
-                    let start = (*skip).min(part.bytes.len());
-                    *skip -= start;
-                    Some(&part.bytes[start..])
-                })
-                .filter(|bytes| !bytes.is_empty()),
-        )
+        self.restored_header()
+            .into_iter()
+            .chain(self.spans().map(|span| span.bytes))
     }
 }
 

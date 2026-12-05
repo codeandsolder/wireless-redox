@@ -158,6 +158,9 @@ mod hif_start;
 #[path = "../adapter/monitor_dma.rs"]
 mod monitor_dma;
 
+#[path = "../adapter/monitor_skb.rs"]
+mod monitor_skb;
+
 // Instantiate the generic worker graph, not just its interfaces. These
 // retained function pointers are never called by the diagnostic module.
 mod startup_codegen {

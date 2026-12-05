@@ -159,7 +159,8 @@ MSDU status records, original decap formats and per-MPDU errors. Monitor
 default-status filter is published during startup. The live HTC controller
 exposes transactional full-capture, status-only and disable selections;
 full capture requires an exact up monitor VDEV. Filter publication is not
-a firmware acknowledgment or DMA fence. Production monitor-VDEV integration and physical capture qualification
+a firmware acknowledgment or DMA fence. Actual native interface
+registration/control orchestration and physical capture qualification
 remain separate work. The native sink receives a bounded radiotap prefix
 and a scatter-backed MAC view for qualified raw or native-Wi-Fi captures.
 Native reconstruction restores validated full MPDU-start header fields,
@@ -167,6 +168,20 @@ without copying bodies or manufacturing FCS. Native layout, FCS convention
 and RSSI conversion are explicit radio-local policy. Unqualified or
 irreversibly transformed output retains the original scatter capture with
 a typed error.
+
+The concrete radio runtime can bind an already registered/running radiotap
+netdev to the exact published capture activation. The original controller
+is the route authority; binding generations distinguish reactivation and
+host rebind. Under RTNL acquire the netdev reference, close the exact
+binding before stop/unregister, and unbind only once delivery leases drain.
+PPDU snapshots are copy-only, so unfinished captures cannot pin an old
+netdev. The worker stages private skbs while borrowing capture pages, then
+publishes only after assembly releases those borrows. Radiotap and the
+small MAC prefix are linear, payload spans retain page-pool references,
+and excess fragments use page-backed frag-list children. No synthetic
+Ethernet header or eth_type_trans is applied. Recovery joins NAPI before
+draining the binding. Network delivery accounting is independent of
+descriptor/cookie retirement and telemetry.
 
 ## MT7925 Linux adapter
 

@@ -3,7 +3,7 @@
 //! lifetime of the synchronized original page; capture interpretation is
 //! separate from descriptor and buffer ownership.
 
-use super::{ce, completions, page_pool, streaming};
+use super::{ce, completions, monitor_skb, page_pool, streaming, tx_skb::Skb};
 use kernel::{
     device::{Bound, Device},
     prelude::*,
@@ -54,6 +54,8 @@ pub(crate) struct Owner {
     >,
     telemetry: monitor_telemetry::State,
     users: KVVec<User>,
+    target: Option<monitor_skb::Binding>,
+    staged: KVVec<Skb>,
     drained: bool,
 }
 
@@ -104,6 +106,8 @@ impl Owner {
             assembly,
             telemetry: monitor_telemetry::State::default(),
             users,
+            target: None,
+            staged: KVVec::with_capacity(capture_slots, GFP_KERNEL)?,
             drained: false,
         })
     }
@@ -186,6 +190,7 @@ impl Owner {
         &mut self,
         limit: u32,
         policy: Policy,
+        router: &monitor_skb::Router,
         mut deliver: impl FnMut(Delivery<'_>),
     ) -> core::result::Result<Progress, WorkError<Error>> {
         let fail = |reason, packets| WorkError { reason, packets };
@@ -198,6 +203,8 @@ impl Owner {
         let cursor = &mut self.cursor;
         let assembly = &mut self.assembly;
         let telemetry = &mut self.telemetry;
+        let target = &mut self.target;
+        let staged = &mut self.staged;
         let users = <&mut [User; monitor_telemetry::USERS]>::try_from(self.users.as_mut_slice())
             .map_err(|_| fail(EIO, 0))?;
         let report = self.ids.poll(
@@ -226,6 +233,20 @@ impl Owner {
                 };
                 cursor
                     .visit(record, bytes, |event| {
+                        // Retain the exact endpoint seen at PPDU begin.
+                        // A new activation must not receive a partly collected
+                        // PPDU from the previous host binding.
+                        match event {
+                            monitor_status::Event::Begin(_) => *target = router.snapshot(),
+                            monitor_status::Event::Discard { .. } => *target = None,
+                            _ => {}
+                        }
+                        let endpoint = if matches!(event, monitor_status::Event::Complete(_)) {
+                            target.take().and_then(|binding| router.resolve(binding))
+                        } else {
+                            None
+                        };
+                        let activity = endpoint.as_ref().and_then(|target| target.enter().ok());
                         let completed = telemetry.observe(users, event);
                         if let Some(report) = completed {
                             deliver(Delivery::Telemetry(report));
@@ -234,11 +255,34 @@ impl Owner {
                             Some(monitor_telemetry::Completed::Report(report)) => Some(report),
                             _ => None,
                         };
+                        let mut network = None;
                         assembly.observe(event, |report| {
+                            let mut result = monitor_status::NetworkSummary {
+                                ppdu: report.summary.ppdu,
+                                ..Default::default()
+                            };
                             let mut header = [0; monitor_output::HEADER_BYTES];
                             for (frame, parts) in report.frames() {
-                                let capture =
-                                    monitor_output::prepare(frame, &parts, phy, policy, &mut header);
+                                let capture = monitor_output::prepare(
+                                    frame,
+                                    &parts,
+                                    phy,
+                                    policy,
+                                    &mut header,
+                                );
+                                match (activity.is_some(), capture) {
+                                    (false, _) => result.no_route += 1,
+                                    (true, Err(_)) => result.unqualified += 1,
+                                    (true, Ok(capture)) => {
+                                        let staged_frame = monitor_skb::stage(capture, &parts)
+                                            .and_then(|skb| {
+                                                staged.push(skb, GFP_ATOMIC).map_err(Into::into)
+                                            });
+                                        if staged_frame.is_err() {
+                                            result.stage_failed += 1;
+                                        }
+                                    }
+                                }
                                 deliver(Delivery::Mpdu {
                                     frame: &frame,
                                     parts: &parts,
@@ -246,7 +290,27 @@ impl Owner {
                                 });
                             }
                             deliver(Delivery::Assembly(report.summary));
+                            network = Some(result);
                         });
+                        // Assembly.observe has released every original page
+                        // borrow before the staged skbs can enter Linux.
+                        if let Some(mut result) = network {
+                            for skb in staged.drain_all() {
+                                match (&endpoint, &activity) {
+                                    (Some(endpoint), Some(activity))
+                                        if router.current_is(endpoint) =>
+                                    {
+                                        if activity.deliver(skb) == 0 {
+                                            result.delivered += 1;
+                                        } else {
+                                            result.stack_rejected += 1;
+                                        }
+                                    }
+                                    _ => result.route_lost += 1,
+                                }
+                            }
+                            deliver(Delivery::Network(result));
+                        }
                         if let monitor_status::Event::Tlv { ppdu, tlv } = event
                             && let Some(address) = tlv.packet().map_err(|_| EIO)?
                         {
@@ -289,6 +353,8 @@ impl Owner {
         self.ids.drain(proof, drop).map_err(|_| EINVAL)?;
         self.cursor = Cursor::default();
         self.assembly.reset();
+        self.target = None;
+        self.staged.clear();
         self.drained = true;
         Ok(())
     }

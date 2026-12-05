@@ -255,6 +255,26 @@ pub enum Event<'a> {
     },
 }
 
+/// Network delivery accounting for complete, assembled MPDUs. The sum
+/// of these outcomes equals the complete MPDU count in the same PPDU.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NetworkSummary {
+    /// Descriptor PPDU identity.
+    pub ppdu: u32,
+    /// Linux accepted the staged frame.
+    pub delivered: usize,
+    /// No matching live interface binding was admitted.
+    pub no_route: usize,
+    /// Capture format or FCS/layout policy was not qualified.
+    pub unqualified: usize,
+    /// Could not stage the complete skb or retain all page references.
+    pub stage_failed: usize,
+    /// Activation changed after staging; skb was retired locally.
+    pub route_lost: usize,
+    /// Linux consumed but rejected the submitted skb.
+    pub stack_rejected: usize,
+}
+
 /// Upper-layer monitor input after every original DMA owner is synchronized.
 ///
 /// Embedded address records retire their owners internally; complete MPDUs
@@ -277,6 +297,8 @@ pub enum Delivery<'a> {
     },
     /// Terminal capture accounting.
     Assembly(crate::monitor_mpdu::Summary),
+    /// Terminal Linux network delivery results for the same PPDU.
+    Network(NetworkSummary),
 }
 
 /// Status or delivery failure.
