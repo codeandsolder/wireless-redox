@@ -53,7 +53,11 @@ type Stage<T, E> = core::result::Result<Ticket, StageError<Error, E, T>>;
 /// original owners after releasing it. Firmware aggregate status is not a
 /// per-packet 802.11 ACK.
 pub(crate) trait Completions<T>: Send + Sync + 'static {
-    fn publish(&self, queue: &mut Queue<T>) -> core::result::Result<usize, tx::Error<Error>>;
+    fn publish(
+        &self,
+        queue: &mut Queue<T>,
+        validate: impl FnMut(&T) -> Result,
+    ) -> core::result::Result<usize, tx::Error<Error>>;
     fn complete(&self, completion: Completion<T>);
     fn record(&self, epoch: Epoch, record: Record);
     fn canceled(&self, owner: T);
@@ -108,7 +112,7 @@ impl<T, C: Completions<T>> TxService<T, C> {
     }
 
     /// Stage under exclusive ownership; the builder may map sleepable DMA.
-    pub(crate) fn stage<E>(
+    pub(super) fn stage<E>(
         &self,
         build: impl FnOnce(u16) -> core::result::Result<(T, Buffer), E>,
     ) -> Stage<T, E> {
@@ -124,13 +128,16 @@ impl<T, C: Completions<T>> TxService<T, C> {
             .stage(build)
     }
 
-    pub(crate) fn publish(&self) -> core::result::Result<usize, tx::Error<Error>> {
+    pub(super) fn publish_checked(
+        &self,
+        validate: impl FnMut(&T) -> Result,
+    ) -> core::result::Result<usize, tx::Error<Error>> {
         let mut slot = self.queue.lock();
         if self.mailbox.is_closed() {
             return Err(tx::Error::Inactive);
         }
         self.completions
-            .publish(slot.as_mut().ok_or(tx::Error::Inactive)?)
+            .publish(slot.as_mut().ok_or(tx::Error::Inactive)?, validate)
     }
 
     pub(super) fn cancel_prepared(&self) -> core::result::Result<Option<T>, tx::Error<Error>> {
@@ -183,6 +190,18 @@ impl<T, C: Completions<T>> TxService<T, C> {
 }
 
 impl<T: Send + 'static, C: Completions<T>> DataTx for Arc<TxService<T, C>> {
+    fn check_idle(&self) -> Result {
+        let queue = self.queue.lock();
+        let queue = queue.as_ref().ok_or(ENODEV)?;
+        if !queue.is_open() {
+            return Err(EIO);
+        }
+        if queue.occupied() != 0 {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
     fn pause_empty(&self) -> Result {
         self.queue
             .lock()

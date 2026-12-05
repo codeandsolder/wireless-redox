@@ -142,6 +142,13 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         Ok(self.registry.lock().begin(station, operation)?)
     }
 
+    /// Serialize TX against station and key programming. Acquire before
+    /// association state, never while an RX callback is holding that state.
+    pub(super) fn serialize_tx<R>(&self, operation: impl FnOnce() -> R) -> R {
+        let _operation = self.operation.lock();
+        operation()
+    }
+
     /// Construct immutable command payloads under the registry lock. The
     /// callback must not perform blocking firmware operations or reenter us.
     pub(crate) fn encode<R>(&self, encode: impl FnOnce(&Registry) -> R) -> R {
@@ -233,7 +240,12 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
                     self.status.quiesced(sibling.station)?;
                 }
             }
-            control::Plan::new(&registry, ticket, requests).map_err(Failure::Control)?
+            let plan = control::Plan::new(&registry, ticket, requests).map_err(Failure::Control)?;
+            // Firmware may steer packets from another WCID through this BSS.
+            if plan.changes_bss() && !self.status.all_idle() {
+                return Err(Failure::Kernel(EBUSY));
+            }
+            plan
         };
         plan.qualify_channel(context.regulatory(), permit)
             .map_err(Failure::Regulatory)?;

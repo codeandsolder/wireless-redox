@@ -20,6 +20,7 @@ use wireless_mt7925::{
     status,
     token::{self, ReserveError},
     tx::{self, StageError},
+    tx_admission::{self, Authority},
 };
 
 /// Original CPU-owned packets and MAC accounting state. Each skb is
@@ -51,18 +52,22 @@ impl Lease {
 pub(crate) enum PrepareError {
     Descriptor(mac_tx::Error),
     Mapping(Error),
+    Allocation(Error),
     Geometry,
 }
 
 /// All mappings for one token, plus its original MAC context. Both the
 /// TXD/TXP and payload mappings are retained through dual completion.
-pub(crate) struct Mapped<T> {
+pub(crate) struct Mapped<T>(KBox<MappedInner<T>>);
+
+struct MappedInner<T> {
     request: Request,
     fragments: [Option<Tx>; TX_POINTER_SEGMENTS],
     metadata: Tx,
     account: T,
     station: status::Station,
     lease: Option<Lease>,
+    authority: Authority,
 }
 
 type Preparation<T> = core::result::Result<(Mapped<T>, Buffer), (PrepareError, Packet<T>)>;
@@ -86,6 +91,19 @@ impl<T> Packet<T> {
             station,
             lease: None,
         }
+    }
+
+    /// Borrow logical packet bytes without linearizing the DMA fragments.
+    pub(super) fn with_bytes<R>(
+        &self,
+        read: impl FnOnce(Span<'_>) -> R,
+    ) -> core::result::Result<R, tx_admission::Error> {
+        let slices = self
+            .fragments
+            .each_ref()
+            .map(|packet| packet.as_ref().map_or(&[][..], CpuPacket::bytes));
+        let span = Span::new(&slices).map_err(|_| tx_admission::Error::Descriptor)?;
+        Ok(read(span))
     }
 
     fn descriptor(&self) -> core::result::Result<Descriptor, PrepareError> {
@@ -132,7 +150,12 @@ impl<T> Packet<T> {
         }
     }
 
-    fn prepare(mut self, device: &DeviceRef, token: u16) -> Preparation<T> {
+    #[inline(never)]
+    fn prepare(mut self, device: &DeviceRef, token: u16, authority: &Authority) -> Preparation<T> {
+        let owner = match KBox::new_uninit(GFP_KERNEL) {
+            Ok(owner) => owner,
+            Err(error) => return Err((PrepareError::Allocation(error.into()), self)),
+        };
         let descriptor = match self.descriptor() {
             Ok(descriptor) => descriptor,
             Err(error) => return Err((error, self)),
@@ -176,14 +199,15 @@ impl<T> Packet<T> {
         })();
         match result {
             Ok(metadata) => Ok((
-                Mapped {
+                Mapped(owner.write(MappedInner {
                     request: self.request,
                     fragments: mappings,
                     metadata: metadata.owner,
                     account: self.account,
                     station: self.station,
                     lease: self.lease,
-                },
+                    authority: *authority,
+                })),
                 metadata.buffer,
             )),
             Err(error) => {
@@ -195,24 +219,29 @@ impl<T> Packet<T> {
 }
 
 impl<T> Mapped<T> {
+    pub(super) fn authority(&self) -> &Authority {
+        &self.0.authority
+    }
+
     pub(super) fn lease(&self) -> Option<&Lease> {
-        self.lease.as_ref()
+        self.0.lease.as_ref()
     }
     pub(super) fn station(&self) -> status::Station {
-        self.station
+        self.0.station
     }
 
     /// Recover original CPU packet owners only after terminal completion,
     /// known-unpublished cancellation, or matching fenced retirement.
     pub(crate) fn into_packet(self) -> Packet<T> {
-        let Self {
+        let MappedInner {
             request,
             fragments,
             metadata,
             account,
             station,
             lease,
-        } = self;
+            authority: _,
+        } = KBox::into_inner(self.0);
         drop(metadata);
         Packet {
             request,
@@ -232,6 +261,8 @@ pub(crate) enum SubmitProblem {
     Descriptor(wireless_mt7925::ring::Error<Error>),
     Geometry,
     Status(status::Error),
+    Admission(tx_admission::Error),
+    StatusCleanup(status::Error),
 }
 
 /// A definite failure returns the original CPU packet. If the queue
@@ -246,10 +277,12 @@ impl<T, C: Completions<Mapped<T>>> TxService<Mapped<T>, C> {
     /// Stage one actual skb packet. Existing staged packets may share the
     /// next producer update. No payload mapping occurs until a token and
     /// a descriptor are available.
+    #[inline(never)]
     pub(super) fn stage_packet(
         &self,
         device: &DeviceRef,
         packet: Packet<T>,
+        authority: &Authority,
     ) -> core::result::Result<token::Ticket, SubmitFailure<T>> {
         let mut original = Some(packet);
         let result = self.stage(|id| {
@@ -260,7 +293,7 @@ impl<T, C: Completions<Mapped<T>>> TxService<Mapped<T>, C> {
                 });
             };
             packet
-                .prepare(device, id)
+                .prepare(device, id, authority)
                 .map_err(|(problem, packet)| SubmitFailure {
                     problem: SubmitProblem::Prepare(problem),
                     packet: Some(packet),

@@ -357,6 +357,10 @@ fn complete_boot_and_runtime_ownership() -> Result<(), String> {
     assert_eq!(chip.revision, 0x34);
     assert_eq!(clock.0, 52);
     assert_eq!(boot.state(), State::Reset);
+    assert_eq!(
+        boot.initialize_basic_rates(&mut port),
+        Err(Error::State(State::Reset))
+    );
     port.start_dma()?;
     let (patch, ram) = images();
     let pair = (check(Patch::parse(&patch))?, check(Ram::parse(&ram))?);
@@ -370,6 +374,7 @@ fn complete_boot_and_runtime_ownership() -> Result<(), String> {
             PatchOutcome::Downloaded
         );
     }
+    check(boot.initialize_basic_rates(&mut port))?;
     assert_eq!(boot.state(), State::Ready);
     assert_eq!(clock.0, 54);
     assert_eq!(link.commands, [4, 0x10, 5, 7, 0x10, 1, 2]);
@@ -388,6 +393,24 @@ fn complete_boot_and_runtime_ownership() -> Result<(), String> {
     let backend = port.into_backend()?;
     assert_eq!(backend.get(0x1801_1100), 2);
     assert_eq!(backend.get(0x1_0194), 1 << 8);
+    let rates: Vec<_> = backend
+        .writes
+        .iter()
+        .copied()
+        .filter(|(addr, _)| matches!(*addr, 0x3_43b0 | 0x3_43b8 | 0x3_43bc))
+        .collect();
+    let expected: Vec<_> = [0, 1, 2, 3, 75, 79, 74, 78, 73, 77, 72, 76]
+        .into_iter()
+        .zip(14..26)
+        .flat_map(|(rate, index)| {
+            [
+                (0x3_43b8, rate),
+                (0x3_43bc, 64),
+                (0x3_43b0, 0x8001_0000 | index),
+            ]
+        })
+        .collect();
+    assert_eq!(rates, expected);
     assert_eq!(backend.own_requests, 6);
     Ok(())
 }

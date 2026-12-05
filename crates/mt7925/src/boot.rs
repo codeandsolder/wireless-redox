@@ -216,6 +216,40 @@ impl Boot {
         Ok(())
     }
 
+    /// Program the twelve fixed legacy rate entries consumed by Connac3
+    /// descriptors. These are the reference `MT792x` indices 14 through 25.
+    /// No TX producer may run until the table has been initialized.
+    /// # Errors
+    /// Wrong epoch, firmware not ready, or checked register access failed.
+    pub fn initialize_basic_rates<C: Control>(
+        &self,
+        control: &mut C,
+    ) -> Result<(), Error<C::BusError>> {
+        if self.state != State::Ready {
+            return Err(Error::State(self.state));
+        }
+        if self.epoch != Some(control.epoch()) {
+            return Err(Error::WrongEpoch);
+        }
+        require_running(control)?;
+        control.transaction(|regs, _| {
+            const CONTROL: Address = Address::Physical(0x820d_43b0);
+            const DATA0: Address = Address::Physical(0x820d_43b8);
+            const DATA1: Address = Address::Physical(0x820d_43bc);
+            // MT_TX_RATE_MODE=bits 9:6, MT_TX_RATE_IDX=bits 5:0.
+            // CCK mode zero; OFDM mode one.
+            for (index, rate) in (14u32..).zip([0, 1, 2, 3, 75, 79, 74, 78, 73, 77, 72, 76]) {
+                regs.write(DATA0, rate).map_err(Error::Register)?;
+                regs.write(DATA1, 1 << 6).map_err(Error::Register)?;
+                regs.write(CONTROL, (1 << 31) | (1 << 16) | index)
+                    .map_err(Error::Register)?;
+            }
+            // Flush posted writes through the same mapped register window.
+            read_register(regs, CONTROL)?;
+            Ok(())
+        })
+    }
+
     /// Create the cold boot owner for a unique device instance.
     #[must_use = "retain a single boot owner per device"]
     pub const fn new(device: NonZeroU64) -> Self {

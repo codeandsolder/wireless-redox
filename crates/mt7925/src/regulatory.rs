@@ -852,6 +852,15 @@ impl Regulatory {
         Ok(generation)
     }
 
+    /// Current acknowledged regulatory generation, if admission is open.
+    #[must_use = "reject staged packets after regulatory closure or replacement"]
+    pub fn generation(&self) -> Option<Generation> {
+        (self.state == State::Ready).then_some(Generation {
+            epoch: self.epoch,
+            serial: self.serial,
+        })
+    }
+
     /// Check a current permission without re-authorizing a stale request.
     #[must_use = "reject old regulatory generations"]
     pub fn current(&self, permit: Permit) -> bool {

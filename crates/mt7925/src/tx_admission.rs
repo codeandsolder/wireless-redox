@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Retain exact acknowledged station, BSS and RF authority through TX
+//! staging and the WFDMA producer update. No DMA address is needed here.
+//!
+//! The caller serializes the live registry, association and radio owners
+//! across each admission/publication and fences already published traffic
+//! before changing firmware or regulatory state.
+
+use core::num::NonZeroU64;
+use wireless_ieee80211::{
+    channel::Band,
+    frame::{FrameControl, FrameType},
+    msdu,
+    qos::QosControl,
+    scatter::Span,
+};
+use wireless_mac80211::{
+    rx_data::Role,
+    rx_security::{Identity, Scope},
+};
+
+use crate::{
+    control::{
+        Bandwidth, BssMembership, BssMode, BssProfile, BssState, ChannelContext, Cipher,
+        Connection, EncryptionStatus, TxBss,
+    },
+    key::local,
+    mac_tx::{Descriptor, Flags, Format, Protection, Queue, Request, Timing},
+    regulatory::{self, Generation, Permit, Phy, Regulatory, Usage},
+    rx_admission::{Link, Policy},
+    station::{BSS_COUNT, Kind, Phase, Record, Registry},
+    status::Station,
+};
+
+/// Resolved host network authority for an original interface incarnation.
+/// The caller supplies the actual 6 GHz power class rather than guessing
+/// it from channel frequency or a PHY mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Grant {
+    /// The exact BSS interface being authorized.
+    pub interface: Station,
+    /// Host-resolved network access class.
+    pub usage: Usage,
+}
+
+/// Exact original association context, including its admission revision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerContext {
+    /// Live association link.
+    pub link: Link,
+    /// Negotiated framing, cleartext and controlled-port policy.
+    pub policy: Policy,
+    /// Exact fully programmed pairwise data key, if installed.
+    pub key: Option<Identity>,
+}
+
+/// Live host key/association ownership, independent of the firmware WCID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnerContext {
+    /// Station-wide pairwise owner and exact link context.
+    Peer(PeerContext),
+    /// Original interface's local transmit group-key owner.
+    Group {
+        /// Exact local interface incarnation.
+        interface: Station,
+        /// Current transmitting data key.
+        key: Option<Identity>,
+    },
+}
+
+/// Original packet request and exact key selected by the MAC.
+#[derive(Clone, Copy, Debug)]
+pub struct Intent<'a> {
+    /// Original firmware station.
+    pub station: Station,
+    /// Descriptor inputs, including exact link selectors.
+    pub request: Request,
+    /// Original data-key incarnation, if using hardware encryption.
+    pub key: Option<Identity>,
+    /// Complete RF authority inventory for possible firmware egress links.
+    pub grants: &'a [Grant],
+}
+
+/// Admission rejected before descriptor publication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Unknown, closed or replaced station/association.
+    Station,
+    /// Missing, stale or incompatible acknowledged BSS configuration.
+    Bss,
+    /// Incomplete or ambiguous multi-link inventory.
+    Topology,
+    /// Incorrect descriptor context or unsupported frame/queue.
+    Descriptor,
+    /// Key is missing, stale or not a transmitting key for this station.
+    Key,
+    /// Controlled port, receiver, framing or cleartext policy rejected TX.
+    Port,
+    /// Current regulatory policy does not cover the possible transmission.
+    Radio,
+    /// This packet requires a separate off-channel/global authority.
+    OffChannel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Revision {
+    station: NonZeroU64,
+    interface: NonZeroU64,
+    bss: NonZeroU64,
+    association: Option<NonZeroU64>,
+}
+
+type Revisions = [Option<Revision>; BSS_COUNT as usize];
+
+/// Immutable evidence retained with the original prepared TX owner.
+/// A station close/reopen, BSS update, key change, link revision, MLD
+/// topology change or regulatory revocation invalidates it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Authority {
+    station: Station,
+    key: Option<Identity>,
+    generation: Generation,
+    revisions: Revisions,
+}
+
+impl Authority {
+    /// Revalidate the exact original authority before any producer update.
+    /// No new permission is minted for a packet already mapped/staged.
+    /// # Errors
+    /// One or more original authorities are no longer current.
+    pub fn check(
+        &self,
+        registry: &Registry,
+        radio: &Regulatory,
+        mut peer: impl FnMut(Station) -> Option<OwnerContext>,
+    ) -> Result<(), Error> {
+        if radio.generation() != Some(self.generation) {
+            return Err(Error::Radio);
+        }
+        let current = inventory(registry, self.station, self.key, &mut peer, |_, _| Ok(()))?;
+        if current != self.revisions {
+            return Err(Error::Station);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    record: &'a Record,
+    interface: &'a Record,
+    revision: Revision,
+    bss: &'a TxBss,
+    membership: &'a BssMembership,
+    profile: &'a BssProfile,
+    peer: Option<PeerContext>,
+    index: u8,
+}
+
+fn active(registry: &Registry, station: Station) -> Result<&Record, Error> {
+    registry
+        .active_ref(station.epoch, station.wlan)
+        .filter(|record| record.station == station)
+        .ok_or(Error::Station)
+}
+
+#[inline(never)]
+fn candidate<'a>(
+    registry: &'a Registry,
+    station: Station,
+    key: Option<Identity>,
+    peer: &mut impl FnMut(Station) -> Option<OwnerContext>,
+) -> Result<Candidate<'a>, Error> {
+    let record = active(registry, station)?;
+    let (interface, index) = registry.interface(station).map_err(|_| Error::Bss)?;
+    let interface = active(registry, interface)?;
+    let bss = registry
+        .tx_bss_ref(interface.station)
+        .map_err(|_| Error::Bss)?
+        .ok_or(Error::Bss)?;
+    let profile = interface
+        .bss_profile_ref()
+        .filter(|profile| profile.state != BssState::Inactive)
+        .ok_or(Error::Bss)?;
+    if bss.channel.is_none() {
+        return Err(Error::Bss);
+    }
+    let membership = bss.membership.as_ref().ok_or(Error::Topology)?;
+    if let BssMode::Multi { primary, link, .. } = membership.mode {
+        active(registry, primary)?;
+        let primary_bss = registry
+            .tx_bss_ref(primary)
+            .map_err(|_| Error::Bss)?
+            .ok_or(Error::Topology)?;
+        let primary_membership = primary_bss.membership.as_ref().ok_or(Error::Topology)?;
+        if group(primary_membership.mode) != Some(primary)
+            || primary_membership.mac != membership.mac
+            || matches!(record.kind, Kind::Peer { link: id, .. } if id != link)
+        {
+            return Err(Error::Topology);
+        }
+    }
+    let link = match record.kind {
+        Kind::Peer { peer: id, link, .. } => {
+            let Some(OwnerContext::Peer(context)) = peer(station) else {
+                return Err(Error::Station);
+            };
+            if context.link.station != station || context.link.peer != id || context.link.id != link
+            {
+                return Err(Error::Station);
+            }
+            if key.is_some_and(|identity| {
+                identity.scope != (Scope::Pairwise { peer: id }) || context.key != Some(identity)
+            }) {
+                return Err(Error::Key);
+            }
+            Some(context)
+        }
+        Kind::Interface { .. } | Kind::Broadcast { .. } => {
+            // A receive-only GTK is scoped to the remote transmitter, not
+            // the local interface. It can never authorize a local group TX.
+            if let Some(identity) = key
+                && (identity.scope != local::scope(interface.station)
+                    || peer(interface.station)
+                        != Some(OwnerContext::Group {
+                            interface: interface.station,
+                            key: Some(identity),
+                        }))
+            {
+                return Err(Error::Key);
+            }
+            None
+        }
+        Kind::Global => return Err(Error::OffChannel),
+    };
+    if key.is_some()
+        && (record.data_key() != key || key.is_some_and(|identity| identity.index >= 4))
+    {
+        return Err(Error::Key);
+    }
+    Ok(Candidate {
+        record,
+        interface,
+        revision: Revision {
+            station: record.activation().ok_or(Error::Station)?,
+            interface: interface.activation().ok_or(Error::Station)?,
+            bss: bss.revision().serial(),
+            association: link.map(|peer| peer.link.revision),
+        },
+        bss,
+        membership,
+        profile,
+        peer: link,
+        index,
+    })
+}
+
+const fn group(mode: BssMode) -> Option<Station> {
+    match mode {
+        BssMode::Single => None,
+        BssMode::Multi { primary, .. } => Some(primary),
+    }
+}
+
+fn save(revisions: &mut Revisions, candidate: &Candidate<'_>) -> Result<(), Error> {
+    let slot = revisions
+        .get_mut(usize::from(candidate.index))
+        .ok_or(Error::Topology)?;
+    if slot.replace(candidate.revision).is_some() {
+        return Err(Error::Topology);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn inventory(
+    registry: &Registry,
+    station: Station,
+    key: Option<Identity>,
+    peer: &mut impl FnMut(Station) -> Option<OwnerContext>,
+    mut visit: impl FnMut(&Candidate<'_>, bool) -> Result<(), Error>,
+) -> Result<Revisions, Error> {
+    let selected = candidate(registry, station, key, peer)?;
+    let mut revisions = [None; BSS_COUNT as usize];
+    save(&mut revisions, &selected)?;
+    visit(&selected, true)?;
+    let mld = group(selected.membership.mode);
+    if let Kind::Peer { peer: id, .. } = selected.record.kind {
+        // Firmware may perform MLD link/address translation. The DIS_MAT
+        // bit alone is not proof of fixed egress. Qualify every retained
+        // firmware-programmed sibling rather than assuming a selected WCID
+        // constrains autonomous rate/link selection.
+        for record in registry.records_ref().filter(|record| {
+            record.station != station
+                && !matches!(record.phase, Phase::Reserved | Phase::Retired)
+                && matches!(record.kind, Kind::Peer { peer, .. } if peer == id)
+        }) {
+            let sibling = candidate(registry, record.station, key, peer)?;
+            if mld.is_none()
+                || group(sibling.membership.mode) != mld
+                || sibling.membership.mac != selected.membership.mac
+            {
+                return Err(Error::Topology);
+            }
+            save(&mut revisions, &sibling)?;
+            visit(&sibling, false)?;
+        }
+    } else if let Some(primary) = mld {
+        // Interface/group traffic may be routed via another MLD link.
+        // Validate that inventory too. A link-local GTK must not be used
+        // across another link with a different key identity.
+        for record in registry.records_ref().filter(|record| {
+            matches!(record.kind, Kind::Interface { .. })
+                && record.station != selected.interface.station
+                && !matches!(record.phase, Phase::Reserved | Phase::Retired)
+        }) {
+            let bss = registry
+                .tx_bss_ref(record.station)
+                .map_err(|_| Error::Bss)?
+                .ok_or(Error::Topology)?;
+            let membership = bss.membership.as_ref().ok_or(Error::Topology)?;
+            if group(membership.mode) == Some(primary) {
+                let target = if matches!(selected.record.kind, Kind::Broadcast { .. }) {
+                    bss.broadcast
+                } else {
+                    record.station
+                };
+                let sibling = candidate(registry, target, key, peer)?;
+                save(&mut revisions, &sibling)?;
+                visit(&sibling, false)?;
+            }
+        }
+    }
+    Ok(revisions)
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    data: bool,
+    native: bool,
+    receiver: [u8; 6],
+    control_port: bool,
+    fixed: Option<u8>,
+}
+
+fn frame(packet: Span<'_>, request: Request) -> Result<Frame, Error> {
+    let descriptor = Descriptor::encode(packet, request).map_err(|_| Error::Descriptor)?;
+    let fixed =
+        (descriptor.0[1] & (1 << 31) != 0).then_some(((descriptor.0[6] >> 16) & 0x3f) as u8);
+    match request.format {
+        Format::Ethernet { .. } => {
+            let ethernet = msdu::Ethernet::from_wire(packet).map_err(|_| Error::Descriptor)?;
+            Ok(Frame {
+                data: true,
+                native: false,
+                receiver: ethernet.header.destination,
+                control_port: ethernet.header.protocol == 0x888e,
+                fixed,
+            })
+        }
+        Format::Native => {
+            let fc = FrameControl::from_wire(packet.read(0).map_err(|_| Error::Descriptor)?);
+            if fc.protected() && request.protection == Protection::None {
+                return Err(Error::Key);
+            }
+            let data = fc.frame_type() == FrameType::Data;
+            let aggregate = fc.qos_data()
+                && QosControl::from_wire(
+                    packet
+                        .read(if fc.four_address() { 30 } else { 24 })
+                        .map_err(|_| Error::Descriptor)?,
+                )
+                .amsdu_present();
+            let control_port = data
+                && fc.subtype() & 4 == 0
+                && !fc.more_fragments()
+                && !aggregate
+                && packet
+                    .read::<1>(22)
+                    .is_ok_and(|seq| seq[0].trailing_zeros() >= 4)
+                && packet
+                    .suffix(fc.fixed_header_len())
+                    .ok()
+                    .and_then(msdu::tunnel)
+                    .is_some_and(|(protocol, _)| protocol == 0x888e);
+            Ok(Frame {
+                data,
+                native: true,
+                receiver: packet.read(4).map_err(|_| Error::Descriptor)?,
+                control_port,
+                fixed,
+            })
+        }
+    }
+}
+
+const fn client(profile: &BssProfile) -> bool {
+    matches!(
+        profile.connection,
+        Connection::InfrastructureStation | Connection::P2pClient
+    )
+}
+
+const fn role_matches(role: Role, connection: Connection) -> bool {
+    matches!(
+        (role, connection),
+        (Role::Station, Connection::InfrastructureStation)
+            | (Role::P2pClient, Connection::P2pClient)
+            | (
+                Role::AccessPoint | Role::ApVlan,
+                Connection::InfrastructureAp
+            )
+            | (Role::P2pGo, Connection::P2pGo)
+            | (Role::AdHoc, Connection::AdHoc)
+            | (Role::NanData, Connection::Nan)
+    )
+}
+
+#[inline(never)]
+fn qualify_packet(
+    candidate: &Candidate<'_>,
+    frame: Frame,
+    intent: Intent<'_>,
+    selected: bool,
+) -> Result<(), Error> {
+    let request = intent.request;
+    if selected {
+        let link = request.link.ok_or(Error::Descriptor)?;
+        let selectors = candidate.bss.selectors;
+        let radio = selectors.radio;
+        if link.own_mac != selectors.own_mac
+            || link.wmm != selectors.wmm
+            || link.band != radio
+            || link.mld != group(candidate.membership.mode).is_some()
+        {
+            return Err(Error::Descriptor);
+        }
+    }
+    if frame.data && candidate.profile.state != BssState::Connected {
+        return Err(Error::Port);
+    }
+    let multicast = frame.receiver[0] & 1 != 0;
+    if let Some(peer) = candidate.peer {
+        if !role_matches(peer.policy.role, candidate.profile.connection) {
+            return Err(Error::Port);
+        }
+        if selected
+            && (frame.native
+                || (!client(candidate.profile) || peer.policy.direct_link_peer)
+                    && !peer.policy.four_address)
+            && frame.receiver != peer.link.addresses.peer
+        {
+            return Err(Error::Port);
+        }
+        if frame.data {
+            let authorized = peer
+                .policy
+                .cleartext
+                .authorized(intent.key.is_some(), peer.policy.authorized)
+                .map_err(|_| Error::Port)?;
+            if !authorized && !frame.control_port {
+                return Err(Error::Port);
+            }
+            // Native fragmented or aggregate EAPOL cannot use the plain
+            // control-port exception to smuggle ordinary data.
+            if frame.control_port && request.flags.has(Flags::AMSDU) && !authorized {
+                return Err(Error::Port);
+            }
+            if !frame.native && !peer.policy.offload.translation {
+                return Err(Error::Port);
+            }
+        }
+    } else if frame.data {
+        if client(candidate.profile)
+            || !multicast
+            || candidate.record.station != candidate.bss.broadcast
+        {
+            return Err(Error::Port);
+        }
+        let security = candidate.bss.security.ok_or(Error::Port)?;
+        let open = security.status == EncryptionStatus::None && security.cipher == Cipher::None;
+        if open == intent.key.is_some() {
+            return Err(Error::Key);
+        }
+    } else if intent.key.is_some() && !multicast {
+        return Err(Error::Key);
+    }
+    Ok(())
+}
+
+/// PHY classes that the acknowledged BASIC mode bytes permit on this band.
+/// Other-band bits are irrelevant; legacy fallback for HT/VHT/HE/EHT is
+/// included on 2.4/5 GHz. 6 GHz is governed by HE/EHT authority.
+const fn modes(bss: &TxBss, channel: ChannelContext) -> [bool; 4] {
+    let [base, ext] = bss.phy_mode;
+    match channel.control.band {
+        Band::Ghz2 => [
+            base & 2 != 0,
+            base & (4 | 8 | 64) != 0 || ext & 2 != 0,
+            base & 64 != 0 || ext & 2 != 0,
+            ext & 2 != 0,
+        ],
+        Band::Ghz5 => [
+            false,
+            base & (1 | 16 | 32 | 128) != 0 || ext & 4 != 0,
+            base & 128 != 0 || ext & 4 != 0,
+            ext & 4 != 0,
+        ],
+        Band::Ghz6 => [false, false, ext & 9 != 0, ext & 8 != 0],
+        _ => [false; 4],
+    }
+}
+
+#[inline(never)]
+fn qualify_rf(
+    candidate: &Candidate<'_>,
+    frame: Frame,
+    grant: Grant,
+    radio: &Regulatory,
+    permit: &mut impl FnMut(ChannelContext, Usage, Phy) -> Result<Permit, regulatory::Error>,
+) -> Result<(), Error> {
+    if grant.interface != candidate.interface.station
+        || matches!(grant.usage, Usage::Listen)
+        || !client(candidate.profile) && grant.usage != Usage::Initiate
+        || client(candidate.profile) && frame.data && !matches!(grant.usage, Usage::Client(_))
+    {
+        return Err(Error::Radio);
+    }
+    let channel = candidate.bss.channel.ok_or(Error::Bss)?;
+    let allowed = modes(candidate.bss, channel);
+    let required = if let Some(rate) = frame.fixed {
+        // Native startup installs the reference legacy rate table 14..25.
+        // Other indices have no proven programming/PHY authority here.
+        let index = match rate {
+            14..=17 => 0,
+            18..=25 => 1,
+            _ => return Err(Error::Radio),
+        };
+        if !allowed[index] {
+            return Err(Error::Radio);
+        }
+        core::array::from_fn(|i| i == index)
+    } else {
+        allowed
+    };
+    if !required.iter().any(|mode| *mode) {
+        return Err(Error::Radio);
+    }
+    for (index, phy) in [Phy::Cck, Phy::Ofdm, Phy::He, Phy::Eht]
+        .into_iter()
+        .enumerate()
+    {
+        if !required[index] {
+            continue;
+        }
+        // CCK and reference fixed legacy rates occupy the primary 20 MHz.
+        let geometry = if phy == Phy::Cck || frame.fixed.is_some() {
+            ChannelContext {
+                center: channel.control,
+                second: None,
+                width: Bandwidth::Mhz20,
+                ..channel
+            }
+        } else {
+            channel
+        };
+        let permit = permit(geometry, grant.usage, phy).map_err(|_| Error::Radio)?;
+        if !radio.current(permit)
+            || permit.channel() != geometry
+            || permit.usage() != grant.usage
+            || permit.phy() != phy
+            || permit.limit().is_none()
+        {
+            return Err(Error::Radio);
+        }
+    }
+    Ok(())
+}
+
+/// Admit the original logical frame against the actual acknowledged BSS
+/// and exact key/peer state, then qualify every possible egress link and
+/// modulation.
+///
+/// The permit callback uses the original committed channel
+/// table; it cannot substitute a permit for another geometry or PHY.
+/// # Errors
+/// Invalid original packet, unavailable authority or incomplete link inventory.
+#[inline(never)]
+pub fn authorize(
+    registry: &Registry,
+    radio: &Regulatory,
+    intent: Intent<'_>,
+    packet: Span<'_>,
+    mut peer: impl FnMut(Station) -> Option<OwnerContext>,
+    mut permit: impl FnMut(ChannelContext, Usage, Phy) -> Result<Permit, regulatory::Error>,
+) -> Result<Authority, Error> {
+    let request = intent.request;
+    if request.timing != Timing::Normal
+        || request.flags.has(Flags::INJECTED)
+        || matches!(request.queue, Queue::Beacon | Queue::Discovery)
+    {
+        return Err(Error::OffChannel);
+    }
+    if request.wlan != intent.station.wlan
+        || request.protection == Protection::BipCmac
+        || (request.protection == Protection::Encrypt) != intent.key.is_some()
+    {
+        return Err(Error::Key);
+    }
+    let generation = radio.generation().ok_or(Error::Radio)?;
+    if generation.epoch() != intent.station.epoch {
+        return Err(Error::Radio);
+    }
+    let frame = frame(packet, request)?;
+    let revisions = inventory(
+        registry,
+        intent.station,
+        intent.key,
+        &mut peer,
+        |candidate, selected| {
+            qualify_packet(candidate, frame, intent, selected)?;
+            let mut grants = intent
+                .grants
+                .iter()
+                .filter(|grant| grant.interface == candidate.interface.station);
+            let grant = *grants.next().ok_or(Error::Radio)?;
+            if grants.next().is_some() {
+                return Err(Error::Radio);
+            }
+            qualify_rf(candidate, frame, grant, radio, &mut permit)
+        },
+    )?;
+    if revisions.iter().flatten().count() != intent.grants.len() {
+        return Err(Error::Topology);
+    }
+    Ok(Authority {
+        station: intent.station,
+        key: intent.key,
+        generation,
+        revisions,
+    })
+}

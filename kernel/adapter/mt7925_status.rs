@@ -29,6 +29,7 @@ use wireless_mt7925::{
     session::Epoch,
     status::{self, Observation, Outcome, Pool, Station, Ticket},
     token, tx,
+    tx_admission::Authority,
     txfree::{Record, Release},
 };
 
@@ -280,6 +281,13 @@ impl<T: Send + 'static, C: Delivery<T>> StatusService<T, C> {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) fn all_idle(&self) -> bool {
+        self.table.lock().stations.iter().flatten().all(|pool| {
+            let pressure = pool.pressure();
+            pressure.live == 0 && pressure.untracked == 0
+        })
     }
 
     pub(crate) fn pressure(
@@ -551,10 +559,30 @@ impl<T> tx::Publication<Mapped<T>, Error> for Table<T> {
     }
 }
 
+struct CheckedPublication<'a, T, V> {
+    table: &'a mut Table<T>,
+    validate: V,
+}
+impl<T, V: FnMut(&Mapped<T>) -> Result> tx::Publication<Mapped<T>, Error>
+    for CheckedPublication<'_, T, V>
+{
+    fn validate(&mut self, owner: &Mapped<T>) -> Result {
+        (self.validate)(owner)?;
+        self.table.validate(owner)
+    }
+    fn arm(&mut self, owner: &Mapped<T>) -> Result {
+        self.table.arm(owner)
+    }
+    fn rollback(&mut self, owner: &Mapped<T>) -> Result {
+        self.table.rollback(owner)
+    }
+}
+
 impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusService<T, C>> {
     fn publish(
         &self,
         queue: &mut Queue<Mapped<T>>,
+        validate: impl FnMut(&Mapped<T>) -> Result,
     ) -> core::result::Result<usize, tx::Error<Error>> {
         // The data queue mutex already excludes staging/reaping. Hold
         // status serialization across the actual producer update so RX
@@ -563,7 +591,10 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
         if table.closed {
             return Err(tx::Error::Publication(ENODEV));
         }
-        queue.publish(&mut *table)
+        queue.publish(&mut CheckedPublication {
+            table: &mut *table,
+            validate,
+        })
     }
 
     fn complete(&self, completion: token::Completion<Mapped<T>>) {
@@ -594,11 +625,13 @@ impl<T: Send + 'static, C: Delivery<T>> TxService<Mapped<T>, Arc<StatusService<T
     /// Assign a host PID before mapping. A failed stage restores the CPU
     /// packet and its never-published reservation; ambiguous ownership
     /// remains with the queue for fenced recovery.
-    pub(crate) fn stage_mac(
+    #[inline(never)]
+    pub(super) fn stage_mac(
         &self,
         device: &DeviceRef,
         mut packet: Packet<T>,
         policy: ReportPolicy,
+        authority: &Authority,
     ) -> core::result::Result<token::Ticket, SubmitFailure<T>> {
         if packet.lease.is_some()
             || packet.station.wlan != packet.request.wlan
@@ -623,18 +656,22 @@ impl<T: Send + 'static, C: Delivery<T>> TxService<Mapped<T>, Arc<StatusService<T
             Lease::Untracked(_) => u8::from(!packet.request.flags.has(Flags::NO_ACK)),
         };
         packet.lease = Some(lease);
-        match self.stage_packet(device, packet) {
+        match self.stage_packet(device, packet, authority) {
             Ok(token) => Ok(token),
             Err(mut failure) => {
                 if let Some(packet) = &mut failure.packet
                     && let Err(error) = self.completions().release_packet(packet, false)
                 {
-                    self.completions().delivery.fault(error);
-                    failure.problem = SubmitProblem::Status(error);
+                    failure.problem = SubmitProblem::StatusCleanup(error);
                 }
                 Err(failure)
             }
         }
+    }
+
+    /// Report a failed PID cleanup outside the higher-level TX locks.
+    pub(super) fn report_cleanup_fault(&self, error: status::Error) {
+        self.completions().delivery.fault(error);
     }
 
     /// Cancel the most recent staged packet before any producer update.

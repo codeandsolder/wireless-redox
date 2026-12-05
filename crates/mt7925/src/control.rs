@@ -143,6 +143,9 @@ pub struct Request<'a> {
     references: [Option<Station>; 3],
     channel: Option<ChannelContext>,
     role: Option<Connection>,
+    phy_mode: Option<[u8; 2]>,
+    membership: Option<BssMembership>,
+    security: Option<Security>,
     required_profile: Option<BssProfile>,
     beacon_change: Option<BeaconChange>,
     bytes: &'a [u8],
@@ -223,6 +226,9 @@ pub fn device(
         references: [None; 3],
         channel: None,
         role: None,
+        phy_mode: None,
+        membership: None,
+        security: None,
         required_profile: None,
         beacon_change: None,
         bytes,
@@ -256,6 +262,68 @@ impl BssProfile {
     #[must_use = "do not carry prepared autonomous policy across a BSS revision"]
     pub const fn revision(self) -> Ticket {
         self.revision
+    }
+}
+
+/// Last acknowledged TX-relevant BSS configuration.
+///
+/// A channel-only update preserves the BASIC selectors and PHY modes, while every
+/// accepted BSS update renews the revision. No channel is inferred from
+/// the band or WCID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxBss {
+    /// Actual BASIC MAC/radio selectors.
+    pub selectors: Selectors,
+    /// Firmware `PHY_MODE` and `PHY_MODE_EXT` bytes.
+    pub phy_mode: [u8; 2],
+    /// Firmware broadcast/multicast route from the BASIC record.
+    pub broadcast: Station,
+    /// Last acknowledged BSS RLM geometry.
+    pub channel: Option<ChannelContext>,
+    /// Last acknowledged MLD membership.
+    pub membership: Option<BssMembership>,
+    /// Acknowledged firmware BSS security configuration.
+    pub security: Option<Security>,
+    revision: Ticket,
+}
+
+impl TxBss {
+    /// Exact configuration transaction revision.
+    #[must_use = "invalidate queued TX on an acknowledged BSS change"]
+    pub const fn revision(self) -> Ticket {
+        self.revision
+    }
+
+    fn apply(previous: Option<Self>, request: &Request<'_>) -> Option<Self> {
+        let mut state = if let Some(phy_mode) = request.phy_mode {
+            Self {
+                selectors: request.selectors,
+                phy_mode,
+                broadcast: request.references[0]?,
+                channel: previous
+                    .filter(|state| {
+                        state.selectors.radio == request.selectors.radio
+                            && state.selectors.own_mac == request.selectors.own_mac
+                    })
+                    .and_then(|state| state.channel),
+                membership: previous.and_then(|state| state.membership),
+                security: previous.and_then(|state| state.security),
+                revision: request.ticket(),
+            }
+        } else {
+            previous?
+        };
+        if let Some(channel) = request.channel {
+            state.channel = Some(channel);
+        }
+        if let Some(membership) = request.membership {
+            state.membership = Some(membership);
+        }
+        if let Some(security) = request.security {
+            state.security = Some(security);
+        }
+        state.revision = request.ticket();
+        Some(state)
     }
 }
 
@@ -362,6 +430,9 @@ pub fn bss_power<'a>(
         references: [None; 3],
         channel: None,
         role: None,
+        phy_mode: None,
+        membership: None,
+        security: None,
         required_profile: Some(profile),
         beacon_change: match command {
             BssCommand::BeaconTiming(timing) => Some(BeaconChange::Enable(timing)),
@@ -408,6 +479,9 @@ pub fn edca(
         references: [None; 3],
         channel: None,
         role: None,
+        phy_mode: None,
+        membership: None,
+        security: None,
         required_profile: None,
         beacon_change: None,
         bytes,
@@ -487,6 +561,9 @@ pub struct Bss<'a> {
     references: [Option<Station>; 3],
     channel: Option<ChannelContext>,
     role: Option<Connection>,
+    phy_mode: Option<[u8; 2]>,
+    membership: Option<BssMembership>,
+    security: Option<Security>,
 }
 
 impl<'a> Bss<'a> {
@@ -504,6 +581,9 @@ impl<'a> Bss<'a> {
             references: [None; 3],
             channel: None,
             role: None,
+            phy_mode: None,
+            membership: None,
+            security: None,
         })
     }
 
@@ -569,6 +649,7 @@ impl<'a> Bss<'a> {
         self.writer.append(0, &body)?;
         self.state = Some(basic.state);
         self.role = Some(basic.connection);
+        self.phy_mode = Some(basic.phy_mode);
         self.references[0] = Some(basic.broadcast);
         self.references[1] = Some(basic.station);
         Ok(())
@@ -588,7 +669,9 @@ impl<'a> Bss<'a> {
     /// # Errors
     /// Unsupported cipher/mode or duplicate record.
     pub fn security(&mut self, security: Security) -> Result<(), Error> {
-        self.writer.append(16, &security.body())
+        self.writer.append(16, &security.body())?;
+        self.security = Some(security);
+        Ok(())
     }
 
     /// Encode the broadcast/multicast rate table and basic-rate bitmap.
@@ -657,6 +740,7 @@ impl<'a> Bss<'a> {
         body[9] = link;
         body[10] = u8::from(eml);
         self.writer.append(26, &body)?;
+        self.membership = Some(membership);
         self.references[2] = match membership.mode {
             BssMode::Single => None,
             BssMode::Multi { primary, .. } => Some(primary),
@@ -727,6 +811,9 @@ impl<'a> Bss<'a> {
             references: self.references,
             channel: self.channel,
             role: self.role,
+            phy_mode: self.phy_mode,
+            membership: self.membership,
+            security: self.security,
             required_profile: None,
             beacon_change: None,
             bytes: &self.writer.output[..self.writer.length],
@@ -1586,6 +1673,9 @@ impl<'a> Sta<'a> {
             references: self.references,
             channel: None,
             role: None,
+            phy_mode: None,
+            membership: None,
+            security: None,
             required_profile: None,
             beacon_change: None,
             bytes: &self.writer.output[..self.writer.length],
@@ -1747,6 +1837,14 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
+    /// Whether this batch can change shared BSS transmission authority.
+    #[must_use = "drain affected BSS transmit owners before programming"]
+    pub fn changes_bss(&self) -> bool {
+        self.requests
+            .iter()
+            .any(|request| matches!(request.form, Form::Bss(_) | Form::Offload | Form::Edca))
+    }
+
     /// Complete the exact reservation and update the acknowledged BSS
     /// profile. An uncertain BSS operation removes role authority even
     /// if the transaction was issued through a dependent peer WCID.
@@ -1761,12 +1859,13 @@ impl<'a> Plan<'a> {
         let record = registry.record(interface)?;
         let mut profile = record.bss_profile();
         let mut beacon = record.beacon_timing();
-        let touched = self
-            .requests
-            .iter()
-            .any(|request| matches!(request.form, Form::Bss(_) | Form::Offload | Form::Edca));
+        let mut tx = registry.tx_bss(interface)?;
+        let touched = self.changes_bss();
         if outcome == Outcome::Accepted {
             for request in self.requests {
+                if matches!(request.form, Form::Bss(_) | Form::Offload | Form::Edca) {
+                    tx = TxBss::apply(tx, request);
+                }
                 if let Some(basic) = request.basic_profile() {
                     profile = Some(basic);
                     beacon = None;
@@ -1785,6 +1884,7 @@ impl<'a> Plan<'a> {
         } else if outcome == Outcome::Failed && touched {
             profile = None;
             beacon = None;
+            tx = None;
         }
         if self.ticket().operation() == Operation::Remove
             && self.target.station() == interface
@@ -1792,10 +1892,11 @@ impl<'a> Plan<'a> {
         {
             profile = None;
             beacon = None;
+            tx = None;
         }
         registry.complete(self.ticket(), outcome)?;
         if outcome != Outcome::Unpublished && touched {
-            registry.set_bss_state(interface, profile, beacon)?;
+            registry.set_bss_state(interface, profile, beacon, tx)?;
         }
         Ok(())
     }

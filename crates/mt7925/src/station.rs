@@ -118,6 +118,12 @@ impl Ticket {
         self.station
     }
 
+    /// Nonreusable registry transaction serial.
+    #[must_use = "compare acknowledged configuration revisions exactly"]
+    pub const fn serial(self) -> NonZeroU64 {
+        self.serial
+    }
+
     /// The reserved operation.
     #[must_use = "execute only the reserved firmware operation"]
     pub const fn operation(self) -> Operation {
@@ -176,6 +182,7 @@ pub struct Record {
     /// Current admission phase.
     pub phase: Phase,
     transaction: Option<Ticket>,
+    activation: Option<NonZeroU64>,
     data_key: Option<Identity>,
     bss_profile: Option<crate::control::BssProfile>,
     beacon_timing: Option<crate::control::BeaconTiming>,
@@ -188,10 +195,20 @@ impl Record {
         self.bss_profile
     }
 
+    pub(crate) const fn bss_profile_ref(&self) -> Option<&crate::control::BssProfile> {
+        self.bss_profile.as_ref()
+    }
+
     /// Last acknowledged beacon timing for the current BSS BASIC revision.
     #[must_use = "qualify autonomous beacon filtering against acknowledged timing"]
     pub const fn beacon_timing(self) -> Option<crate::control::BeaconTiming> {
         self.beacon_timing
+    }
+
+    /// Nonreusable packet-admission revision of the last activation.
+    #[must_use = "do not carry prepared traffic across a close and reopen"]
+    pub const fn activation(self) -> Option<NonZeroU64> {
+        self.activation
     }
 
     /// Last confirmed hardware data-key assignment to this WCID.
@@ -226,6 +243,7 @@ pub struct Registry {
     epoch: Epoch,
     serial: u64,
     records: [Option<Record>; STATION_COUNT],
+    tx_bss: [Option<crate::control::TxBss>; BSS_COUNT as usize],
 }
 
 impl Registry {
@@ -236,6 +254,7 @@ impl Registry {
             epoch,
             serial: 0,
             records: [None; STATION_COUNT],
+            tx_bss: [None; BSS_COUNT as usize],
         }
     }
 
@@ -269,6 +288,7 @@ impl Registry {
             kind,
             phase: Phase::Reserved,
             transaction: None,
+            activation: None,
             data_key: None,
             bss_profile: None,
             beacon_timing: None,
@@ -333,7 +353,11 @@ impl Registry {
     /// Visit the complete retained station inventory, including closed,
     /// programming and faulted records. Do not ignore a pending link.
     pub fn records(&self) -> impl Iterator<Item = Record> + '_ {
-        self.records.iter().flatten().copied()
+        self.records_ref().copied()
+    }
+
+    pub(crate) fn records_ref(&self) -> impl Iterator<Item = &Record> {
+        self.records.iter().flatten()
     }
 
     /// Reserve one peer link against an active interface incarnation.
@@ -373,10 +397,13 @@ impl Registry {
     /// # Errors
     /// Unknown or stale identity.
     pub fn record(&self, station: Station) -> Result<Record, Error> {
+        self.record_ref(station).copied()
+    }
+
+    pub(crate) fn record_ref(&self, station: Station) -> Result<&Record, Error> {
         self.records
             .get(usize::from(station.wlan))
-            .copied()
-            .flatten()
+            .and_then(Option::as_ref)
             .filter(|r| r.station == station)
             .ok_or(Error::Stale)
     }
@@ -386,14 +413,33 @@ impl Registry {
         interface: Station,
         profile: Option<crate::control::BssProfile>,
         beacon: Option<crate::control::BeaconTiming>,
+        tx: Option<crate::control::TxBss>,
     ) -> Result<(), Error> {
         let record = self.exact_mut(interface)?;
-        if !matches!(record.kind, Kind::Interface { .. }) {
+        let Kind::Interface { bss } = record.kind else {
             return Err(Error::Geometry);
-        }
+        };
         record.bss_profile = profile;
         record.beacon_timing = beacon;
+        self.tx_bss[usize::from(bss)] = tx;
         Ok(())
+    }
+
+    /// Retained TX configuration for this exact owning interface.
+    /// # Errors
+    /// Stale station or non-interface identity.
+    pub fn tx_bss(&self, interface: Station) -> Result<Option<crate::control::TxBss>, Error> {
+        Ok(self.tx_bss_ref(interface)?.copied())
+    }
+
+    pub(crate) fn tx_bss_ref(
+        &self,
+        interface: Station,
+    ) -> Result<Option<&crate::control::TxBss>, Error> {
+        let Kind::Interface { bss } = self.record_ref(interface)?.kind else {
+            return Err(Error::Geometry);
+        };
+        Ok(self.tx_bss[usize::from(bss)].as_ref())
     }
 
     /// Resolve the owning BSS of an interface or peer record.
@@ -435,12 +481,19 @@ impl Registry {
     /// including the owning BSS of a peer link.
     #[must_use = "never admit RX from reserved, retired or faulted stations"]
     pub fn active(&self, epoch: Epoch, wlan: u16) -> Option<Record> {
-        let record = self.records.get(usize::from(wlan)).copied().flatten()?;
+        self.active_ref(epoch, wlan).copied()
+    }
+
+    pub(crate) fn active_ref(&self, epoch: Epoch, wlan: u16) -> Option<&Record> {
+        let record = self
+            .records
+            .get(usize::from(wlan))
+            .and_then(Option::as_ref)?;
         if record.station.epoch != epoch || record.phase != Phase::Active {
             return None;
         }
         if let Some(interface) = record.kind.parent()
-            && self.record(interface).ok()?.phase != Phase::Active
+            && self.record_ref(interface).ok()?.phase != Phase::Active
         {
             return None;
         }
@@ -604,6 +657,12 @@ impl Registry {
         }
         let kind = record.kind;
         let data_key = record.data_key;
+        if let Kind::Interface { bss } = kind
+            && (outcome == Outcome::Failed
+                || (outcome == Outcome::Accepted && ticket.operation == Operation::Remove))
+        {
+            self.tx_bss[usize::from(bss)] = None;
+        }
         if ticket.operation == Operation::Remove
             && outcome == Outcome::Failed
             && let Kind::Peer { peer, .. } = kind
@@ -633,6 +692,9 @@ impl Registry {
     /// # Errors
     /// Stale or not prepared.
     pub fn check_activation(&self, station: Station) -> Result<(), Error> {
+        if self.serial == u64::MAX {
+            return Err(Error::Exhausted);
+        }
         let current = self.record(station)?;
         if !matches!(current.phase, Phase::Prepared | Phase::Reconfigured) {
             return Err(Error::Phase);
@@ -661,7 +723,9 @@ impl Registry {
     /// Stale record, invalid phase, or inactive parent.
     pub fn activate(&mut self, station: Station) -> Result<(), Error> {
         self.check_activation(station)?;
+        let activation = self.serial()?;
         let record = self.exact_mut(station)?;
+        record.activation = Some(activation);
         record.phase = Phase::Active;
         Ok(())
     }

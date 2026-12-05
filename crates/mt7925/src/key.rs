@@ -19,6 +19,9 @@ use crate::{
     transport::{self, Link, Publication, SessionTransport},
 };
 
+/// Original interface transmit group-key owner.
+pub mod local;
+
 /// Eight-byte station request header and packed 68-byte `KEY_V3` TLV.
 pub const PAYLOAD_LEN: usize = 76;
 
