@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Emit complete HIF, power and EDCA records for the extracted C oracle.
+//! Emit complete HIF, power, EDCA and RX filter records for the extracted C oracle.
 
 use core::num::{NonZeroU8, NonZeroU16};
 use std::io::{self, Write};
 use wireless_mt7925::{
     edca::{self, Params, Queues},
+    filter::{self, Receive, Request},
     hif::{self, Interface},
     mcu::Command,
     pm::{self, BssCommand, Mode, Policy, Timing},
@@ -102,6 +103,27 @@ fn main() -> io::Result<()> {
                 .map_err(|error| io::Error::other(format!("{error:?}")))?;
             emit(&mut out, edca::COMMAND, true, &bytes)?;
         }
+    }
+    for flags in 0..8 {
+        let receive = Receive {
+            failed_fcs: flags & 1 != 0,
+            control: flags & 2 != 0,
+            other_bss: flags & 4 != 0,
+        };
+        emit(
+            &mut out,
+            filter::COMMAND,
+            true,
+            &Request::Classes(receive).encode(),
+        )?;
+    }
+    for drop in [false, true] {
+        emit(
+            &mut out,
+            filter::COMMAND,
+            true,
+            &Request::DropOtherBeacons(drop).encode(),
+        )?;
     }
     out.flush()
 }

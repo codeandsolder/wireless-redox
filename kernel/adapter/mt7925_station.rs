@@ -11,7 +11,7 @@ use kernel::{
     sync::{Arc, Mutex},
 };
 use wireless_mt7925::{
-    boot, control, dma_link, key, regulatory,
+    boot, control, dma_link, filter, key, regulatory,
     session::Epoch,
     station::{self, Operation, Outcome, Phase, Record, Registry, Ticket},
     status::{self, Station},
@@ -21,6 +21,7 @@ use wireless_mac80211::rx_security::{self, Keys};
 
 use super::{
     mt7925::ReceiveSink,
+    mt7925_cqm::{self, EventsFor},
     mt7925_inbox::Events,
     mt7925_service::Engine,
     mt7925_setup::Context,
@@ -34,6 +35,8 @@ pub(crate) enum Failure {
     Status(status::Error),
     Kernel(Error),
     Control(control::Error),
+    Filter(filter::Error),
+    ReceiveFilter(super::mt7925_setup::Failure),
     Regulatory(regulatory::Error),
     Hardware(boot::Error<Error>),
     Firmware(control::Failure<dma_link::Error<Error, Error>>),
@@ -152,6 +155,40 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             .complete(ticket, Outcome::Unpublished)?)
     }
 
+    /// Compose receive-filter demands under the same station operation
+    /// gate as BSS mutation. Monitor/discovery users request other beacons;
+    /// autonomous beacon dropping additionally requires the offchannel
+    /// lane to be fully idle, including terminal event fencing.
+    pub(crate) fn set_receive_filter<E: mt7925_cqm::Observer, S: ReceiveSink, D, F>(
+        stations: &Arc<Self>,
+        context: &mut Context,
+        engine: &Engine<EventsFor<E, T, C>, S, D, F>,
+        receive: filter::Receive,
+        other_beacons: bool,
+        beacon: Option<Station>,
+    ) -> core::result::Result<(), Failure> {
+        let _operation = stations.operation.lock();
+        let plan = filter::Plan::new(
+            &stations.registry.lock(),
+            receive,
+            other_beacons || !context.offchannel_idle(),
+            beacon,
+        )
+        .map_err(Failure::Filter)?;
+        let offchannel = context.offchannel.clone();
+        let cqm = context.cqm.clone();
+        context
+            .apply_receive_filter(
+                engine,
+                |router| {
+                    router.matches_controller(&offchannel)
+                        && router.other().matches_owners(&cqm, stations)
+                },
+                plan,
+            )
+            .map_err(Failure::ReceiveFilter)
+    }
+
     /// Execute a whole validated batch under the device's MCU command owner.
     /// RX/status callbacks can use the registry during firmware waits.
     pub(crate) fn program<EV: Events, S: ReceiveSink, D, F>(
@@ -201,6 +238,9 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         if !context.ready_for(ticket.station().epoch) || !engine.matches_mailbox(&context.mailbox) {
             return Err(Failure::Hardware(boot::Error::WrongEpoch));
         }
+        context
+            .allow_other_beacons(engine)
+            .map_err(Failure::ReceiveFilter)?;
         if ticket.operation() == Operation::Install
             && let Err(error) = context.clear_station_counters(ticket.station())
         {

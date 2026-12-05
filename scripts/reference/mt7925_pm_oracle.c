@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Compile original hash-checked HIF, power and EDCA commands.
+// Compile original hash-checked HIF, power, EDCA and RX filter commands.
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -10,26 +10,33 @@
 
 typedef uint8_t u8;
 typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint32_t __le32;
 typedef uint16_t __le16;
 typedef uint32_t __be32;
 #define __packed __attribute__((packed))
 #define cpu_to_le16(x) ((uint16_t)(x))
+#define cpu_to_le32(x) ((uint32_t)(x))
 #define MCU_UNI_CMD(x) MCU_UNI_CMD_##x
 #define min_t(t,a,b) ((t)(a)<(t)(b)?(t)(a):(t)(b))
 #define IEEE80211_BSS_ARP_ADDR_LIST_LEN 4
 #define NL80211_IFTYPE_STATION 2
 #define BIT(n) (1U << (n))
 #define IEEE80211_NUM_ACS 4
+enum { FIF_FCSFAIL=BIT(2), FIF_CONTROL=BIT(5), FIF_OTHER_BSS=BIT(6) };
 enum { IEEE80211_AC_VO, IEEE80211_AC_VI, IEEE80211_AC_BE, IEEE80211_AC_BK };
 
 #include "definitions.inc"
 
 struct mt76_dev { u8 interface; };
-struct mt792x_dev { struct mt76_dev mt76; };
+struct mt76_phy { u8 band_idx; };
+struct mt792x_phy { struct mt76_phy *mt76; struct mt792x_dev *dev; u32 rxfilter; };
+struct mt792x_dev { struct mt76_dev mt76; struct mt792x_phy phy; };
 struct ieee80211_tx_queue_params { u8 aifs; u16 cw_min, cw_max, txop; };
 struct mt792x_bss_conf { struct { u8 idx; } mt76; struct ieee80211_tx_queue_params queue_params[4]; };
 struct mt792x_vif { struct mt792x_bss_conf *link; };
-struct ieee80211_hw { int unused; };
+struct ieee80211_hw { struct mt792x_dev *dev; };
 struct ieee80211_vif {
     struct mt792x_vif drv_priv[1];
     int type;
@@ -54,6 +61,10 @@ static struct mt792x_bss_conf *mt792x_vif_to_link(struct mt792x_vif *vif, unsign
     if (link != 0) abort();
     return vif->link;
 }
+static struct mt792x_dev *mt792x_hw_dev(struct ieee80211_hw *hw) { return hw->dev; }
+static struct mt792x_phy *mt792x_hw_phy(struct ieee80211_hw *hw) { return &hw->dev->phy; }
+static void mt792x_mutex_acquire(struct mt792x_dev *dev) {}
+static void mt792x_mutex_release(struct mt792x_dev *dev) {}
 static int fls(unsigned int value) { return value ? 32 - __builtin_clz(value) : 0; }
 static bool mt76_is_mmio(struct mt76_dev *dev) { return dev->interface == 2; }
 static bool mt76_is_usb(struct mt76_dev *dev) { return dev->interface == 1; }
@@ -97,6 +108,7 @@ static int mt76_mcu_send_msg(struct mt76_dev *dev, int cmd, const void *buf,
     if (cmd==MCU_UNI_CMD_CHIP_CONFIG && (wait || len!=336)) return -EINVAL;
     if ((cmd==MCU_UNI_CMD_OFFLOAD || cmd==MCU_UNI_CMD_BSS_INFO_UPDATE) && !wait) return -EINVAL;
     if (cmd==MCU_UNI_CMD_EDCA_UPDATE && (!wait || len!=52)) return -EINVAL;
+    if (cmd==MCU_UNI_CMD_BAND_CONFIG && (!wait || len!=72)) return -EINVAL;
     if (len>UINT16_MAX) return -EINVAL;
     u8 header[4]={(u8)cmd,(u8)wait,(u8)len,(u8)(len>>8)};
     return fwrite(header,sizeof(header),1,stdout)==1 && fwrite(buf,len,1,stdout)==1 ? 0 : -EIO;
@@ -163,5 +175,17 @@ int main(void)
             if (mt7925_mcu_set_tx(&dev,&conf)) return EXIT_FAILURE;
         }
     }
+    struct mt76_phy phy={.band_idx=0};
+    dev.phy.mt76=&phy;
+    dev.phy.dev=&dev;
+    struct ieee80211_hw hw={.dev=&dev};
+    for (unsigned int flags=0;flags<8;++flags) {
+        unsigned int total=(flags&1 ? FIF_FCSFAIL : 0) | (flags&2 ? FIF_CONTROL : 0) | (flags&4 ? FIF_OTHER_BSS : 0);
+        unsigned int original=total;
+        mt7925_configure_filter(&hw,total,&total,0);
+        if (total!=original) return EXIT_FAILURE;
+    }
+    if (mt7925_mcu_set_rxfilter(&dev,0,MT7925_FIF_BIT_CLR,MT_WF_RFCR_DROP_OTHER_BEACON)) return EXIT_FAILURE;
+    if (mt7925_mcu_set_rxfilter(&dev,0,MT7925_FIF_BIT_SET,MT_WF_RFCR_DROP_OTHER_BEACON)) return EXIT_FAILURE;
     return fflush(stdout) == EOF ? EXIT_FAILURE : EXIT_SUCCESS;
 }

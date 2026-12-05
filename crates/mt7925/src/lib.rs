@@ -17,6 +17,7 @@ pub mod dma;
 pub mod dma_link;
 pub mod edca;
 pub mod eeprom;
+pub mod filter;
 pub mod firmware;
 pub mod hif;
 pub mod inbox;

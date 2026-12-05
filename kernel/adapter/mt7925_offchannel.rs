@@ -53,6 +53,10 @@ pub(crate) struct EventRouter<E> {
 }
 
 impl<E> EventRouter<E> {
+    pub(crate) fn matches_controller(&self, controller: &Arc<Controller>) -> bool {
+        Arc::ptr_eq(&self.controller, controller)
+    }
+
     pub(crate) const fn other(&self) -> &E {
         &self.other
     }
@@ -211,7 +215,7 @@ impl Controller {
             .ok_or(Failure::Lane(offchannel::Error::Output))?;
         engine
             .command_checked(
-                |router| Arc::ptr_eq(controller, &router.controller),
+                |router| router.matches_controller(controller),
                 |transport| {
                     if transport.epoch() != prepared.ticket.epoch() {
                         return Err(Failure::Lane(offchannel::Error::Target));

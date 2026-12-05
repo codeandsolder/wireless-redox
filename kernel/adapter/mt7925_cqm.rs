@@ -48,6 +48,16 @@ pub(crate) struct Router<E, T: Send + 'static, C: Delivery<T>> {
     other: E,
 }
 
+impl<E, T: Send + 'static, C: Delivery<T>> Router<E, T, C> {
+    pub(crate) fn matches_owners(
+        &self,
+        controller: &Arc<Controller>,
+        stations: &Arc<Stations<T, C>>,
+    ) -> bool {
+        Arc::ptr_eq(&self.controller, controller) && Arc::ptr_eq(&self.stations, stations)
+    }
+}
+
 impl<E: Observer, T: Send + 'static, C: Delivery<T>> Events for Router<E, T, C> {
     fn event(&mut self, event: Event<'_>) -> Result {
         if event.id != cqm::EVENT {
@@ -151,8 +161,7 @@ impl Controller {
         match engine.command_checked(
             |outer| {
                 let router = outer.other();
-                Arc::ptr_eq(controller, &router.controller)
-                    && Arc::ptr_eq(stations, &router.stations)
+                router.matches_owners(controller, stations)
             },
             |transport| {
                 if transport.epoch() != controller.epoch {
