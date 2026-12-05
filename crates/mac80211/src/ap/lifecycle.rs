@@ -340,6 +340,7 @@ impl<C, T> ApLink<C, T> {
         };
         self.replacement = Some(template);
         self.phase = Phase::Updating;
+        self.pause_clock();
         Ok(ticket)
     }
 
@@ -457,6 +458,10 @@ impl<C, T> ApLink<C, T> {
         if !matches!(self.phase, Phase::Announcing | Phase::SwitchReady) {
             return Err(Error::State);
         }
+        if self.clock.as_ref().is_some_and(|clock| clock.published) {
+            return Err(Error::Busy);
+        }
+        self.pause_clock();
         let csa = self.next.take().ok_or(Error::State)?;
         self.phase = Phase::Running;
         self.resume_clock();
@@ -539,6 +544,7 @@ impl<C, T> ApLink<C, T> {
             Operation::Update => {
                 self.phase = Phase::Running;
                 retired.template = self.replacement.take();
+                self.resume_clock();
             }
             Operation::Switch => self.phase = Phase::SwitchReady,
             Operation::Stop => self.restore_stop(),
@@ -556,6 +562,9 @@ impl<C, T> ApLink<C, T> {
     pub fn complete(&mut self, ticket: Ticket, outcome: Outcome) -> Result<Retained<C, T>, Error> {
         if self.pending != Some(ticket) || !self.published {
             return Err(Error::Stale);
+        }
+        if outcome == Outcome::Applied && self.clock.as_ref().is_some_and(|clock| clock.published) {
+            return Err(Error::Busy);
         }
         self.pending = None;
         self.published = false;
@@ -587,10 +596,12 @@ impl<C, T> ApLink<C, T> {
                 let active = self.active.as_mut().ok_or(Error::State)?;
                 retired.template = Some(core::mem::replace(&mut active.template, template));
                 self.phase = Phase::Running;
+                self.resume_clock();
             }
             (Operation::Update, Outcome::Rejected) => {
                 retired.template = self.replacement.take();
                 self.phase = Phase::Running;
+                self.resume_clock();
             }
             (Operation::Stop, Outcome::Rejected) => self.restore_stop(),
             (Operation::Stop, Outcome::Applied) => {

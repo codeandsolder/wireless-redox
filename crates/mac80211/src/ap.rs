@@ -570,6 +570,9 @@ impl BeaconClock {
     const fn pause(&mut self) {
         self.accepting = false;
         self.delivery = None;
+        if !self.published {
+            self.reserved = None;
+        }
     }
 
     const fn resume(&mut self) {
