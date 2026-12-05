@@ -79,7 +79,8 @@ fn arm<P: Debug>(
     dispatch: Dispatch<P>,
 ) -> Result<(P, Receipt), String> {
     let (packet, ticket) = dispatch.into_parts();
-    let receipt = check(scheduler.arm(ticket))?;
+    let receipt = check(scheduler.prepare_publication(ticket))?;
+    check(scheduler.arm(receipt))?;
     Ok((packet, receipt))
 }
 
@@ -242,9 +243,10 @@ fn cancellation_preserves_fifo_even_out_of_order_and_stop_reasons() -> Result<()
         let first = check(scheduler.reserve(q, |_| 12))?;
         let second = check(scheduler.reserve(q, |_| 16))?;
         let third = check(scheduler.reserve(q, |_| 20))?;
+        let first_receipt = check(scheduler.prepare_publication(first.ticket()))?;
         check(scheduler.stop_queue(q, StopReason::Aggregation, true, 110))?;
         check(scheduler.stop_queue(q, StopReason::Driver, true, 110))?;
-        assert_eq!(scheduler.arm(first.ticket()), Err(Error::Stopped));
+        assert_eq!(scheduler.arm(first_receipt), Err(Error::Stopped));
         assert_eq!(cancel(scheduler, second, Cancel::Requeue, 120)?, None);
         assert_eq!(cancel(scheduler, first, Cancel::Requeue, 120)?, None);
         assert_eq!(cancel(scheduler, third, Cancel::Requeue, 120)?, None);
@@ -290,11 +292,12 @@ fn close_retain_published_owners_and_reject_other_epochs() -> Result<(), String>
         let (packet, ticket) = arm(scheduler, p)?;
         let p = ((packet, 123_u32), ticket);
         let staged = check(scheduler.reserve(q, |_| 16))?;
+        let staged_receipt = check(scheduler.prepare_publication(staged.ticket()))?;
         check(scheduler.close_owner(owner))?;
         assert_eq!(scheduler.retire_queue(q), Err(Error::Busy));
         assert_eq!(scheduler.retire_owner(owner), Err(Error::Busy));
         assert_eq!(queue(scheduler, owner, 0, 0).err(), Some("Stopped".into()));
-        assert_eq!(scheduler.arm(staged.ticket()), Err(Error::Stopped));
+        assert_eq!(scheduler.arm(staged_receipt), Err(Error::Stopped));
         let staged = cancel(scheduler, staged, Cancel::Requeue, 200)?.ok_or("resurrected")?;
         assert_eq!(staged[0], 43);
         assert_eq!(check(scheduler.drain(q))?.ok_or("packet")?[0], 44);
@@ -418,9 +421,10 @@ fn capacity_ac_stop_and_interface_admission() -> Result<(), String> {
         assert!(scheduler.start_round(Ac::BestEffort));
         assert_eq!(next(scheduler, Ac::BestEffort)?, Some(data));
         let p = check(scheduler.reserve(data, |_| 100))?;
+        let receipt = check(scheduler.prepare_publication(p.ticket()))?;
         check(scheduler.stop_ac(Ac::BestEffort, StopReason::Channel, true))?;
         assert_eq!(scheduler.reserve(data, |_| 100).err(), Some(Error::Stopped));
-        assert_eq!(scheduler.arm(p.ticket()), Err(Error::Stopped));
+        assert_eq!(scheduler.arm(receipt), Err(Error::Stopped));
         cancel(scheduler, p, Cancel::Requeue, 2)?;
         check(scheduler.return_queue(data, 2))?;
         check(scheduler.stop_queue(data, StopReason::Flush, true, 2))?;
@@ -447,6 +451,7 @@ fn flush_waits_for_reserved_published_and_selected_owners() -> Result<(), String
         let p = check(scheduler.reserve(q, |_| 32))?;
         let p = arm(scheduler, p)?;
         let reserved = check(scheduler.reserve(q, |_| 16))?;
+        let reserved_receipt = check(scheduler.prepare_publication(reserved.ticket()))?;
         check(scheduler.enqueue(other, 4, 1))?;
         check(scheduler.stop_ac(Ac::BestEffort, StopReason::Flush, true))?;
         assert_eq!(
@@ -456,7 +461,7 @@ fn flush_waits_for_reserved_published_and_selected_owners() -> Result<(), String
         let rejected = scheduler.enqueue(q, 5, 2).err().ok_or("admitted")?;
         assert_eq!((rejected.reason, rejected.packet), (Error::Stopped, 5));
         assert!(check(scheduler.queue_state(other))?.stopped);
-        assert_eq!(scheduler.arm(reserved.ticket()), Err(Error::Stopped));
+        assert_eq!(scheduler.arm(reserved_receipt), Err(Error::Stopped));
         assert_eq!(cancel(scheduler, reserved, Cancel::Requeue, 2)?, Some(2));
         assert_eq!(check(scheduler.drain(q))?, Some(3));
         assert_eq!(check(scheduler.drain(other))?, Some(4));
@@ -557,7 +562,8 @@ fn owned_storage_moves_and_retires_without_reallocating() -> Result<(), String> 
     assert!(scheduler.start_round(Ac::BestEffort));
     assert_eq!(next(&mut scheduler, Ac::BestEffort)?, Some(explicit));
     let (packet, ticket) = check(scheduler.reserve(explicit, |_| 80))?.into_parts();
-    let receipt = check(scheduler.arm(ticket))?;
+    let receipt = check(scheduler.prepare_publication(ticket))?;
+    check(scheduler.arm(receipt))?;
     // The entire scheduler can be moved into a lock or enclosing runtime.
     let mut slot = Some(*scheduler);
     assert_eq!(Scheduler::take_empty(&mut slot).err(), Some(Error::Busy));
@@ -603,9 +609,15 @@ fn checked_publication_rollback_and_terminal_credit() -> Result<(), String> {
         assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q));
         let (packet, ticket) = check(scheduler.reserve(q, |_| 80))?.into_parts();
         assert_eq!(scheduler.total_pending_us(), 80);
-        check(scheduler.validate_publication(ticket))?;
-        let receipt = check(scheduler.arm(ticket))?;
-        assert_eq!(scheduler.arm(ticket), Err(Error::Busy));
+        let receipt = check(scheduler.prepare_publication(ticket))?;
+        assert_eq!(check(scheduler.prepare_publication(ticket))?, receipt);
+        check(scheduler.validate_publication(receipt))?;
+        assert_eq!(
+            scheduler.complete(receipt, Completion::Unmeasured, 100),
+            Err(Error::Busy)
+        );
+        check(scheduler.arm(receipt))?;
+        assert_eq!(scheduler.arm(receipt), Err(Error::Busy));
         // A possibly visible descriptor must keep the original owner/credit.
         let rejected = scheduler
             .cancel(ticket, packet, Cancel::Requeue, 101)
@@ -624,7 +636,9 @@ fn checked_publication_rollback_and_terminal_credit() -> Result<(), String> {
         );
         // Retry the same reservation without losing its pending charge.
         // Old physical publication attempts cannot retire or roll back the new one.
-        let second = check(scheduler.arm(ticket))?;
+        assert_eq!(scheduler.arm(receipt), Err(Error::Stale));
+        let second = check(scheduler.prepare_publication(ticket))?;
+        check(scheduler.arm(second))?;
         assert_ne!(receipt, second);
         assert_eq!(
             scheduler.complete(receipt, Completion::Measured(100), 102),
@@ -641,8 +655,9 @@ fn checked_publication_rollback_and_terminal_credit() -> Result<(), String> {
         let (packet, retry) = check(scheduler.reserve(q, |_| 64))?.into_parts();
         assert_ne!(ticket, retry);
         assert_eq!(packet.as_ptr(), address);
-        assert_eq!(scheduler.arm(ticket), Err(Error::Stale));
-        let retry = check(scheduler.arm(retry))?;
+        assert_eq!(scheduler.arm(receipt), Err(Error::Stale));
+        let retry = check(scheduler.prepare_publication(retry))?;
+        check(scheduler.arm(retry))?;
         check(scheduler.close_owner(owner))?;
         check(scheduler.return_queue(q, 104))?;
         assert_eq!(scheduler.retire_queue(q), Err(Error::Busy));
@@ -675,39 +690,25 @@ fn batch_arming_is_atomic_and_qualified_per_original_packet() -> Result<(), Stri
         let (p0, t0) = check(scheduler.reserve(q, |_| 32))?.into_parts();
         let (p1, t1) = check(scheduler.reserve(q, |_| 32))?.into_parts();
         let (p2, t2) = check(scheduler.reserve(q, |_| 32))?.into_parts();
-        let mut output = [None; 3];
-        assert_eq!(
-            scheduler.arm_batch(&[t0, t1, t2], &mut output[..2]),
-            Err(Error::Full)
-        );
-        assert_eq!(
-            scheduler.arm_batch(&[t0, t1, t0], &mut output),
-            Err(Error::Busy)
-        );
-        assert_eq!(output, [None; 3]);
+        let r0 = check(scheduler.prepare_publication(t0))?;
+        let r1 = check(scheduler.prepare_publication(t1))?;
+        let prior = check(scheduler.prepare_publication(t2))?;
+        assert_eq!(scheduler.arm_batch(&[r0, r1, r0]), Err(Error::Busy));
         assert_eq!(scheduler.total_pending_us(), 96);
         assert_eq!(check(scheduler.queue_state(q))?.outstanding, 3);
 
         // A foreign already-armed packet is never affected by a batch failure.
-        let prior = check(scheduler.arm(t2))?;
-        assert_eq!(
-            scheduler.arm_batch(&[t0, t1, t2], &mut output),
-            Err(Error::Busy)
-        );
-        assert_eq!(output, [None; 3]);
-        output[1] = Some(prior);
-        assert_eq!(
-            scheduler.arm_batch(&[t0, t1], &mut output),
-            Err(Error::Invalid)
-        );
-        assert_eq!(output, [None, Some(prior), None]);
+        check(scheduler.arm(prior))?;
+        assert_eq!(scheduler.arm_batch(&[r0, r1, prior]), Err(Error::Busy));
+        // Failed whole-batch arming did not consume the staged receipts.
+        check(scheduler.validate_publication(r0))?;
+        check(scheduler.validate_publication(r1))?;
         assert_eq!(check(scheduler.rollback_unpublished(prior))?, t2);
-        output[1] = None;
-        check(scheduler.arm_batch(&[t0, t1, t2], &mut output))?;
-        let [Some(r0), Some(r1), Some(r2)] = output else {
-            return Err("missing armed receipt".into());
-        };
+        let r2 = check(scheduler.prepare_publication(t2))?;
         assert_ne!(prior, r2);
+        // Old attempts cannot be armed even within a new batch.
+        assert_eq!(scheduler.arm_batch(&[r0, r1, prior]), Err(Error::Stale));
+        check(scheduler.arm_batch(&[r0, r1, r2]))?;
         assert_eq!(
             scheduler.complete(prior, Completion::Unmeasured, 101),
             Err(Error::Stale)

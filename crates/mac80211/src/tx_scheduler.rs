@@ -775,87 +775,91 @@ where
         Ok(flight)
     }
 
-    /// Validate a staged reservation without arming it. This is a snapshot,
-    /// not permission to publish: the caller must still arm the original
-    /// ticket under the same serialization domain as the producer update.
-    /// Use `arm_batch` for atomic batch arming.
+    /// Prepare the next publication attempt for the original reservation.
     ///
+    /// The receipt may be embedded in immutable DMA metadata before staging.
+    /// This does not arm it, authorize a later producer update, or change
+    /// queue ownership. Repeated preparation of the same unarmed attempt
+    /// returns the same receipt. After definite rollback, prepare a new one.
     /// # Errors
-    /// Stale, already armed, attempt exhaustion or admission stopped since reservation.
-    pub fn validate_publication(&self, ticket: Ticket) -> Result<(), Error> {
-        let flight = self.flight(ticket, FlightPhase::Reserved)?;
-        if flight.attempt == u64::MAX {
-            return Err(Error::Exhausted);
-        }
-        let index = self.queue_index(flight.queue)?;
-        let (_, ac) = self.domain(index)?;
-        let queue = &self.queues[index];
-        if queue.closing || queue.stops != 0 || self.active[ac.index()].stops != 0 {
-            return Err(Error::Stopped);
-        }
-        Ok(())
-    }
-
-    /// Arm the exact original packet's receipt before a hardware producer
-    /// can become visible. Keep the ticket with the physical owner. A
-    /// multi-descriptor skb has one receipt, not one per segment.
-    ///
-    /// # Errors
-    /// Stale, already armed, attempt exhaustion or admission stopped since reservation.
-    pub fn arm(&mut self, ticket: Ticket) -> Result<Receipt, Error> {
-        self.validate_publication(ticket)?;
+    /// Stale, already armed, attempt exhaustion or admission stopped.
+    pub fn prepare_publication(&self, ticket: Ticket) -> Result<Receipt, Error> {
         let flight = self.flight(ticket, FlightPhase::Reserved)?;
         let attempt = flight
             .attempt
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(Error::Exhausted)?;
-        self.packets[ticket.0.index].state = PacketState::Flight(Flight {
+        let index = self.queue_index(flight.queue)?;
+        let (_, ac) = self.domain(index)?;
+        let queue = &self.queues[index];
+        if queue.closing || queue.stops != 0 || self.active[ac.index()].stops != 0 {
+            return Err(Error::Stopped);
+        }
+        Ok(Receipt { ticket, attempt })
+    }
+
+    /// Check that the exact staged publication is still eligible. This is
+    /// a snapshot, not permission to publish: the caller must still arm
+    /// under the same serialization domain as the producer update.
+    /// # Errors
+    /// Stale, already armed, attempt exhaustion or admission stopped.
+    pub fn validate_publication(&self, receipt: Receipt) -> Result<(), Error> {
+        if self.prepare_publication(receipt.ticket)? != receipt {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Arm the exact original packet's prepared receipt before a hardware
+    /// producer can become visible. A multi-descriptor skb has one receipt,
+    /// not one per segment.
+    /// # Errors
+    /// Stale, already armed, attempt exhaustion or admission stopped.
+    pub fn arm(&mut self, receipt: Receipt) -> Result<(), Error> {
+        self.validate_publication(receipt)?;
+        let flight = self.flight(receipt.ticket, FlightPhase::Reserved)?;
+        self.packets[receipt.ticket.0.index].state = PacketState::Flight(Flight {
             phase: FlightPhase::Armed,
-            attempt: attempt.get(),
+            attempt: receipt.attempt.get(),
             ..flight
         });
-        Ok(Receipt { ticket, attempt })
+        Ok(())
     }
 
     /// Arm a complete physical publication batch under one scheduler lock.
     ///
-    /// The caller supplies one reservation per original packet (not per
-    /// descriptor) and empty receipt storage. Nothing may become visible
-    /// to the physical producer until the whole batch has been armed.
-    /// On any failure, including repeated reservations, all arms created
-    /// by this call are undone and the output remains empty. The original
-    /// packet owners, reserved capacity, FIFO order and AQL charges are
-    /// unchanged. Attempts used during rollback are never reused.
+    /// The caller supplies one prepared receipt per original packet (not per
+    /// descriptor). Nothing may become visible until the whole batch has
+    /// been armed. On any failure, including repeated reservations, all
+    /// temporary phase changes are undone. No attempts were committed, so
+    /// the original prepared receipts, owners, reserved capacity, FIFO order
+    /// and AQL charges remain unchanged. Runtime is linear and allocation-free.
     /// # Errors
-    /// Full for insufficient output; Invalid for occupied output slots;
-    /// otherwise the first failed reservation's publication error.
-    pub fn arm_batch(
-        &mut self,
-        tickets: &[Ticket],
-        output: &mut [Option<Receipt>],
-    ) -> Result<(), Error> {
-        let slots = output.get_mut(..tickets.len()).ok_or(Error::Full)?;
-        if slots.iter().any(Option::is_some) {
-            return Err(Error::Invalid);
-        }
-        for (index, &ticket) in tickets.iter().enumerate() {
-            match self.arm(ticket) {
-                Ok(receipt) => slots[index] = Some(receipt),
-                Err(error) => {
-                    // This call is serialized, has not published anything,
-                    // and created each receipt in this prefix itself. No
-                    // caller can have retired or replaced any of its flights.
-                    for slot in &mut slots[..index] {
-                        if let Some(receipt) = slot.take()
-                            && let PacketState::Flight(flight) =
-                                &mut self.packets[receipt.ticket.0.index].state
-                        {
-                            flight.phase = FlightPhase::Reserved;
-                        }
+    /// First invalid, duplicate, stale or stopped publication in the batch.
+    pub fn arm_batch(&mut self, receipts: &[Receipt]) -> Result<(), Error> {
+        for (index, &receipt) in receipts.iter().enumerate() {
+            if let Err(error) = self.validate_publication(receipt) {
+                // All entries in this prefix are distinct and were marked
+                // by this call. No caller can observe its temporary phases.
+                for armed in &receipts[..index] {
+                    if let PacketState::Flight(flight) =
+                        &mut self.packets[armed.ticket.0.index].state
+                    {
+                        flight.phase = FlightPhase::Reserved;
                     }
-                    return Err(error);
                 }
+                return Err(error);
+            }
+            if let PacketState::Flight(flight) = &mut self.packets[receipt.ticket.0.index].state {
+                flight.phase = FlightPhase::Armed;
+            }
+        }
+        // Every entry is validated, marked, and still uniquely owned by
+        // this serialization domain. Commit the attempts only now.
+        for receipt in receipts {
+            if let PacketState::Flight(flight) = &mut self.packets[receipt.ticket.0.index].state {
+                flight.attempt = receipt.attempt.get();
             }
         }
         Ok(())
@@ -863,8 +867,8 @@ where
 
     /// Undo arming only after the driver proves no descriptor for this
     /// packet was ever visible and joins all deferred publication work.
-    /// Retain the original packet and its pending credit; cancel or retry
-    /// separately. For ambiguous publication keep the receipt armed until
+    /// Retain the original packet and its pending credit; cancel or prepare
+    /// a new receipt separately. The old receipt can never be rearmed. For ambiguous publication keep the receipt armed until
     /// terminal evidence or a proven device fence.
     ///
     /// # Errors

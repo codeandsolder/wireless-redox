@@ -24,11 +24,14 @@ pub struct QueueId(pub(super) Identity);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket(pub(super) Identity);
 
-/// Exact armed publication attempt for one original packet. Retrying a
-/// definitely unpublished attempt creates a new receipt, even when the
-/// original reservation and AQL charge are retained.
+/// Exact publication attempt for one original packet.
+///
+/// It is created before
+/// staging so immutable DMA owners can carry it, then armed by the scheduler
+/// before visibility. Retrying a definitely unpublished armed attempt creates
+/// a new receipt even when the original reservation and AQL charge are retained.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[must_use = "retain through terminal retirement or definite rollback"]
+#[must_use = "retain with the physical owner through retirement or definite rollback"]
 pub struct Receipt {
     pub(super) ticket: Ticket,
     pub(super) attempt: NonZeroU64,

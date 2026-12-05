@@ -160,7 +160,8 @@ impl Trace {
                 };
                 write!(out, " d{}", packet.packet())?;
                 let (packet, ticket) = packet.into_parts();
-                let receipt = check(self.scheduler.arm(ticket))?;
+                let receipt = check(self.scheduler.prepare_publication(ticket))?;
+                check(self.scheduler.arm(receipt))?;
                 self.pending.push((packet, receipt));
             }
             check(self.scheduler.return_queue(queue, now))?;
