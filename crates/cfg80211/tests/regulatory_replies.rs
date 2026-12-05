@@ -224,22 +224,7 @@ fn domain_reply_scope_order_signed_psd_and_rule_indices() -> TestResult {
         expected.extend(body);
         expected.extend(after);
         assert_eq!(kinds(&fields), expected);
-        let alpha = fields
-            .iter()
-            .find(|f| f.kind == u::NL80211_ATTR_REG_ALPHA2)
-            .ok_or("alpha2")?;
-        assert_eq!(alpha.payload, b"PL\0");
-        let nest = fields
-            .iter()
-            .find(|f| f.kind == u::NL80211_ATTR_REG_RULES)
-            .ok_or("rules")?;
-        let records = attrs(nest.payload, nest.offset)?;
-        assert_eq!(kinds(&records), [0, 1]);
-        let first = attrs(records[0].payload, records[0].offset)?;
-        assert_eq!(first.len(), 8);
-        assert_eq!(first[7].kind, u::NL80211_ATTR_POWER_RULE_PSD);
-        assert_eq!(first[7].payload, (-17i8).to_ne_bytes());
-        assert_eq!(attrs(records[1].payload, records[1].offset)?.len(), 7);
+        verify_rule_body(&fields)?;
     }
     let invalid = [RegRule {
         psd_dbm_mhz: None,
@@ -255,6 +240,26 @@ fn domain_reply_scope_order_signed_psd_and_rule_indices() -> TestResult {
         .encode(RegReply::Single, Encoding::new(&mut bytes, 0, false)),
         Err(Error::INVALID)
     );
+    Ok(())
+}
+
+fn verify_rule_body(fields: &[Attr<'_>]) -> TestResult {
+    let alpha = fields
+        .iter()
+        .find(|f| f.kind == u::NL80211_ATTR_REG_ALPHA2)
+        .ok_or("alpha2")?;
+    assert_eq!(alpha.payload, b"PL\0");
+    let nest = fields
+        .iter()
+        .find(|f| f.kind == u::NL80211_ATTR_REG_RULES)
+        .ok_or("rules")?;
+    let records = attrs(nest.payload, nest.offset)?;
+    assert_eq!(kinds(&records), [0, 1]);
+    let first = attrs(records[0].payload, records[0].offset)?;
+    assert_eq!(first.len(), 8);
+    assert_eq!(first[7].kind, u::NL80211_ATTR_POWER_RULE_PSD);
+    assert_eq!(first[7].payload, (-17i8).to_ne_bytes());
+    assert_eq!(attrs(records[1].payload, records[1].offset)?.len(), 7);
     Ok(())
 }
 

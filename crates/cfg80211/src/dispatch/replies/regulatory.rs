@@ -174,7 +174,7 @@ pub struct RegRule {
 }
 
 impl RegRule {
-    fn valid(self) -> bool {
+    const fn valid(self) -> bool {
         self.start_khz > 0
             && self.end_khz > self.start_khz
             && (self.flags & PSD != 0) == self.psd_dbm_mhz.is_some()

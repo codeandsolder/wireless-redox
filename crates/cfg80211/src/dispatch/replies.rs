@@ -46,7 +46,7 @@ impl<'a> Encoding<'a> {
         }
     }
 
-    fn reborrow(&mut self) -> Encoding<'_> {
+    const fn reborrow(&mut self) -> Encoding<'_> {
         Encoding::new(self.output, self.message_start, self.align64)
     }
 }
@@ -56,15 +56,16 @@ fn message(
     command: u8,
     fill: impl FnOnce(&mut Attributes<'_>) -> core::result::Result<(), WireError>,
 ) -> Result<usize> {
-    if output.message_start % 4 != 0 {
+    let Encoding {
+        output,
+        message_start,
+        ..
+    } = output;
+    if message_start % 4 != 0 {
         return Err(Error::INVALID);
     }
-    let base = output
-        .message_start
-        .checked_add(20)
-        .ok_or(Error::MESSAGE_SIZE)?;
+    let base = message_start.checked_add(20).ok_or(Error::MESSAGE_SIZE)?;
     let (header, bytes) = output
-        .output
         .split_first_chunk_mut::<4>()
         .ok_or(Error::MESSAGE_SIZE)?;
     base.checked_add(bytes.len()).ok_or(Error::MESSAGE_SIZE)?;
