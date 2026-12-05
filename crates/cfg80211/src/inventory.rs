@@ -16,9 +16,11 @@ use core::num::{NonZeroU32, NonZeroU64};
 pub mod capability;
 mod channel;
 mod interface;
+mod slots;
 use capability::{Combination, Common, Role, Usage};
 pub use channel::{ChangeTicket, ChannelConfig};
 pub use interface::InterfaceChangeTicket;
+use slots::{Children, Slot, number_slot};
 
 /// Maximum IEEE MLD link ID plus one (the value 15 is reserved).
 pub const LINK_COUNT: u8 = 15;
@@ -31,7 +33,7 @@ pub type Physical = NonZeroU64;
 
 /// Linux wiphy index. Never recycled by this authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WiphyId(u32);
+pub struct WiphyId(u32, Slot);
 
 impl WiphyId {
     /// Exact `NL80211_ATTR_WIPHY` value.
@@ -55,7 +57,8 @@ impl WiphyId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InterfaceId {
     wiphy: WiphyId,
-    wire: NonZeroU64,
+    local: NonZeroU32,
+    slot: Slot,
 }
 
 impl InterfaceId {
@@ -69,7 +72,11 @@ impl InterfaceId {
     /// Also the non-reused identity for the existing endpoint queue.
     #[must_use = "use the exact non-reused WDEV identity"]
     pub const fn wire(self) -> NonZeroU64 {
-        self.wire
+        let wire = ((self.wiphy.0 as u64) << 32) | self.local.get() as u64;
+        match NonZeroU64::new(wire) {
+            Some(id) => id,
+            None => NonZeroU64::MIN,
+        }
     }
 }
 
@@ -89,6 +96,7 @@ pub struct LinkId {
     interface: InterfaceId,
     number: LinkNumber,
     serial: NonZeroU64,
+    slot: Slot,
 }
 
 impl LinkId {
@@ -321,11 +329,11 @@ pub struct Generations {
 }
 
 impl Generations {
-    const fn wiphy(&mut self) -> Result<WiphyId, Error> {
+    const fn wiphy(&mut self, slot: Slot) -> Result<WiphyId, Error> {
         if self.next_wiphy >= i32::MAX as u32 {
             return Err(Error::Exhausted);
         }
-        let id = WiphyId(self.next_wiphy);
+        let id = WiphyId(self.next_wiphy, slot);
         self.next_wiphy += 1;
         Ok(id)
     }
@@ -376,6 +384,7 @@ pub struct Interface {
     activation: Option<Activation>,
     staged_index: Option<NonZeroU32>,
     reconfiguring: Option<interface::Reconfiguring>,
+    children: Children,
 }
 
 /// Opaque storage for an individual link registration.
@@ -385,6 +394,7 @@ pub struct Link {
     spec: LinkSpec,
     phase: Phase,
     staged: Option<ChannelConfig>,
+    next_context: Option<Slot>,
 }
 
 impl Link {
@@ -509,8 +519,30 @@ fn unicast(address: [u8; 6]) -> bool {
     address[0] & 1 == 0 && address != [0; 6]
 }
 
-fn free<T>(slots: &[Option<T>]) -> Result<usize, Error> {
-    slots.iter().position(Option::is_none).ok_or(Error::Storage)
+fn free<T>(slots: &[Option<T>]) -> Result<Slot, Error> {
+    Slot::new(
+        slots
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Error::Storage)?,
+    )
+}
+
+fn checked_slot<T>(
+    slots: &[Option<T>],
+    hint: Slot,
+    matches: impl FnOnce(&T) -> bool,
+) -> Result<usize, Error> {
+    let index = hint.index();
+    if slots
+        .get(index)
+        .and_then(Option::as_ref)
+        .is_some_and(matches)
+    {
+        Ok(index)
+    } else {
+        Err(Error::Stale)
+    }
 }
 
 const fn gcd(mut a: u32, mut b: u32) -> u32 {
@@ -545,24 +577,15 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
     }
 
     fn wi(&self, id: WiphyId) -> Result<usize, Error> {
-        self.wiphys
-            .iter()
-            .position(|w| w.as_ref().is_some_and(|w| w.id == id))
-            .ok_or(Error::Stale)
+        checked_slot(self.wiphys, id.1, |w| w.id == id)
     }
 
     fn ii(&self, id: InterfaceId) -> Result<usize, Error> {
-        self.interfaces
-            .iter()
-            .position(|i| i.as_ref().is_some_and(|i| i.id == id))
-            .ok_or(Error::Stale)
+        checked_slot(self.interfaces, id.slot, |i| i.id == id)
     }
 
     fn li(&self, id: LinkId) -> Result<usize, Error> {
-        self.links
-            .iter()
-            .position(|l| l.as_ref().is_some_and(|l| l.id == id))
-            .ok_or(Error::Stale)
+        checked_slot(self.links, id.slot, |l| l.id == id)
     }
 
     fn wiphy(&self, id: WiphyId) -> Result<&Wiphy<P>, Error> {
@@ -609,15 +632,15 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         {
             return Err((Error::Busy, profile));
         }
-        let index = match free(self.wiphys) {
+        let slot = match free(self.wiphys) {
             Ok(index) => index,
             Err(error) => return Err((error, profile)),
         };
-        let id = match self.generations.wiphy() {
+        let id = match self.generations.wiphy(slot) {
             Ok(id) => id,
             Err(error) => return Err((error, profile)),
         };
-        self.wiphys[index] = Some(Wiphy {
+        self.wiphys[slot.index()] = Some(Wiphy {
             id,
             namespace,
             profile,
@@ -724,12 +747,14 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         let slot = free(self.interfaces)?;
         let wi = self.wi(wiphy)?;
         let w = self.wiphys[wi].as_mut().ok_or(Error::Stale)?;
-        let local = w.next_interface.checked_add(1).ok_or(Error::Exhausted)?;
-        let wire = NonZeroU64::new((u64::from(wiphy.0) << 32) | u64::from(local))
+        let local = w
+            .next_interface
+            .checked_add(1)
+            .and_then(NonZeroU32::new)
             .ok_or(Error::Exhausted)?;
-        let id = InterfaceId { wiphy, wire };
-        w.next_interface = local;
-        self.interfaces[slot] = Some(Interface {
+        let id = InterfaceId { wiphy, local, slot };
+        w.next_interface = local.get();
+        self.interfaces[slot.index()] = Some(Interface {
             id,
             spec,
             phase: Phase::Reserved,
@@ -737,6 +762,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             activation: None,
             staged_index: None,
             reconfiguring: None,
+            children: [None; LINK_COUNT as usize + 1],
         });
         Ok(id)
     }
@@ -769,10 +795,8 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
 
     fn view(&self, i: &Interface) -> InterfaceView {
         let valid_links = self
-            .links
-            .iter()
-            .flatten()
-            .filter(|l| l.id.interface == i.id && l.phase == Phase::Live)
+            .children(i)
+            .filter(|l| l.phase == Phase::Live)
             .fold(0, |mask, l| match l.id.number {
                 LinkNumber::Legacy => mask,
                 LinkNumber::Mld(n) => mask | (1 << n),
@@ -793,14 +817,21 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         if selector.wdev.is_none() && selector.ifindex.is_none() {
             return Err(Error::Invalid);
         }
-        self.visible_interfaces(ns)
+        self.interfaces
+            .iter()
+            .flatten()
+            .filter(|i| {
+                i.phase == Phase::Live
+                    && self.open_wiphy(i.id.wiphy).is_ok_and(|w| w.namespace == ns)
+            })
             .find(|i| {
                 selector.wiphy.is_none_or(|w| w == i.id.wiphy.0)
-                    && selector.wdev.is_none_or(|w| w == i.id.wire.get())
+                    && selector.wdev.is_none_or(|w| w == i.id.wire().get())
                     && selector
                         .ifindex
                         .is_none_or(|idx| i.spec.ifindex == Some(idx))
             })
+            .map(|i| self.view(i))
             .ok_or(Error::NotFound)
     }
 
@@ -826,10 +857,8 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
     ) -> Result<impl Iterator<Item = (LinkId, LinkSpec)> + '_, Error> {
         self.running(id)?;
         Ok(self
-            .links
-            .iter()
-            .flatten()
-            .filter(move |l| l.id.interface == id && l.phase == Phase::Live)
+            .children(self.interface(id)?)
+            .filter(|l| l.phase == Phase::Live)
             .map(|l| (l.id, l.spec)))
     }
 
@@ -837,9 +866,16 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
     /// # Errors
     /// Stale interface or link, or activation not running.
     pub fn resolve_link(&self, id: InterfaceId, number: LinkNumber) -> Result<LinkId, Error> {
-        self.live_links(id)?
-            .find(|(link, _)| link.number == number)
-            .map(|(link, _)| link)
+        self.running(id)?;
+        let i = self.interface(id)?;
+        let slot = number_slot(number)
+            .and_then(|n| i.children[n])
+            .ok_or(Error::NotFound)?;
+        self.links
+            .get(slot.index())
+            .and_then(Option::as_ref)
+            .filter(|l| l.id.interface == id && l.id.number == number && l.phase == Phase::Live)
+            .map(|l| l.id)
             .ok_or(Error::NotFound)
     }
 
@@ -858,15 +894,16 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         Ok(l.spec)
     }
 
+    fn children<'b>(&'b self, i: &'b Interface) -> impl Iterator<Item = &'b Link> + 'b {
+        i.children
+            .iter()
+            .flatten()
+            .filter_map(|slot| self.links.get(slot.index()).and_then(Option::as_ref))
+            .filter(|l| l.id.interface == i.id)
+    }
+
     fn on_radio(&self, i: &Interface, radio: Option<Physical>) -> bool {
-        radio.is_none_or(|r| {
-            i.spec.radio == r
-                || self
-                    .links
-                    .iter()
-                    .flatten()
-                    .any(|l| l.id.interface == i.id && l.spec.radio == r)
-        })
+        radio.is_none_or(|r| i.spec.radio == r || self.children(i).any(|l| l.spec.radio == r))
     }
 
     fn usage(
@@ -874,6 +911,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         wiphy: WiphyId,
         radio: Option<Physical>,
         projected: bool,
+        mut context_head: Option<Slot>,
     ) -> Result<Usage, Error> {
         let mut usage = Usage::default();
         for i in self.interfaces.iter().flatten().filter(|i| {
@@ -882,33 +920,21 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             let count = &mut usage.counts[i.spec.role as usize];
             *count = count.checked_add(1).ok_or(Error::Storage)?;
         }
-        let mut infra: Option<(u32, u32)> = None;
-        let mut ap: Option<(u32, u32)> = None;
-        for (index, l) in self
-            .links
-            .iter()
-            .enumerate()
-            .filter_map(|(n, l)| l.as_ref().map(|l| (n, l)))
-        {
+        let mut previous: Option<ChannelUse> = None;
+        while let Some(slot) = context_head {
+            let l = self.links[slot.index()].as_ref().ok_or(Error::Stale)?;
+            context_head = l.next_context;
             if l.id.interface.wiphy != wiphy || radio.is_some_and(|r| l.spec.radio != r) {
                 continue;
             }
-            let spec = l.effective(projected);
-            if let Some(channel) = spec.channel {
-                let prior = self.links[..index]
-                    .iter()
-                    .flatten()
-                    .filter(|p| {
-                        p.id.interface.wiphy == wiphy && radio.is_none_or(|r| p.spec.radio == r)
-                    })
-                    .filter_map(|p| p.effective(projected).channel)
-                    .find(|c| c.context == channel.context);
-                if let Some(prior) = prior {
+            if let Some(channel) = l.effective(projected).channel {
+                if let Some(prior) = previous.filter(|p| p.context == channel.context) {
                     if prior.first != channel.first || prior.second != channel.second {
                         return Err(Error::Invalid);
                     }
                 } else {
                     usage.channels = usage.channels.checked_add(1).ok_or(Error::Storage)?;
+                    previous = Some(channel);
                 }
                 if channel.radar_width != 0 {
                     if usage.radar_widths != 0 && usage.radar_region != channel.radar_region {
@@ -918,6 +944,15 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
                 }
                 usage.radar_widths |= channel.radar_width;
             }
+        }
+        let mut infra: Option<(u32, u32)> = None;
+        let mut ap: Option<(u32, u32)> = None;
+        for l in
+            self.links.iter().flatten().filter(|l| {
+                l.id.interface.wiphy == wiphy && radio.is_none_or(|r| r == l.spec.radio)
+            })
+        {
+            let spec = l.effective(projected);
             // Like cfg80211_calculate_bi_data, do not impose the legacy
             // beacon-interval GCD rule on explicit MLD links.
             if matches!(l.id.number, LinkNumber::Legacy)
@@ -945,14 +980,15 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         Ok(usage)
     }
 
-    fn check_usage(&self, id: WiphyId, projected: bool) -> Result<(), Error> {
+    fn check_usage(&mut self, id: WiphyId, projected: bool) -> Result<(), Error> {
+        let order = slots::sort_contexts(self.links, id, projected)?;
         let profile = &self.wiphy(id)?.profile;
         let common = profile.common().ok_or(Error::Invalid)?;
         if !capability::allows(
             common.roles,
             profile.software_roles(),
             profile.combinations(),
-            &self.usage(id, None, projected)?,
+            &self.usage(id, None, projected, order)?,
         ) {
             return Err(Error::Busy);
         }
@@ -961,7 +997,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
                 r.common.roles,
                 profile.software_roles(),
                 r.combinations,
-                &self.usage(id, Some(r.id), projected)?,
+                &self.usage(id, Some(r.id), projected, order)?,
             ) {
                 return Err(Error::Busy);
             }
@@ -1051,8 +1087,13 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
     /// Stale, non-stopping or still owns links.
     pub fn stopped_drained(&mut self, activation: Activation) -> Result<(), Error> {
         let n = self.activation_index(activation)?;
-        let id = activation.interface;
-        if self.links.iter().flatten().any(|l| l.id.interface == id) {
+        if self.interfaces[n]
+            .as_ref()
+            .ok_or(Error::Stale)?
+            .children
+            .iter()
+            .any(Option::is_some)
+        {
             return Err(Error::Busy);
         }
         let i = self.interfaces[n].as_mut().ok_or(Error::Stale)?;
@@ -1130,7 +1171,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         }
         self.check_link_spec(i, spec)?;
         let mut count = 0;
-        for l in self.links.iter().flatten().filter(|l| l.id.interface == id) {
+        for l in self.children(i) {
             if l.id.number == spec.number
                 || l.spec.address == spec.address
                 || matches!(l.id.number, LinkNumber::Legacy)
@@ -1151,20 +1192,29 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         {
             return Err(Error::Busy);
         }
-        let n = free(self.links)?;
+        let slot = free(self.links)?;
+        let n = slot.index();
+        let child = number_slot(spec.number).ok_or(Error::Invalid)?;
+        let parent = self.ii(id)?;
         let link = LinkId {
             interface: id,
             number: spec.number,
             serial: self.generations.serial()?,
+            slot,
         };
         self.links[n] = Some(Link {
             id: link,
             spec,
             phase: Phase::Reserved,
             staged: None,
+            next_context: None,
         });
+        self.interfaces[parent]
+            .as_mut()
+            .ok_or(Error::Stale)?
+            .children[child] = Some(slot);
         if let Err(error) = self.check_usage(id.wiphy, false) {
-            self.links[n] = None;
+            self.remove_link(link)?;
             return Err(error);
         }
         Ok(link)
@@ -1197,6 +1247,18 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         if self.links[n].as_ref().ok_or(Error::Stale)?.phase != Phase::Reserved {
             return Err(Error::State);
         }
+        self.remove_link(id)
+    }
+
+    fn remove_link(&mut self, id: LinkId) -> Result<(), Error> {
+        let n = self.li(id)?;
+        let parent = self.ii(id.interface)?;
+        let child = number_slot(id.number).ok_or(Error::Stale)?;
+        let i = self.interfaces[parent].as_mut().ok_or(Error::Stale)?;
+        if i.children[child] != Some(id.slot) {
+            return Err(Error::Stale);
+        }
+        i.children[child] = None;
         self.links[n] = None;
         Ok(())
     }
@@ -1222,8 +1284,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         if self.links[n].as_ref().ok_or(Error::Stale)?.phase != Phase::Closing {
             return Err(Error::State);
         }
-        self.links[n] = None;
-        Ok(())
+        self.remove_link(id)
     }
 
     /// Close interface lookup and operational admission. Existing link
@@ -1257,8 +1318,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         if i.phase != Phase::Closing {
             return Err(Error::State);
         }
-        if i.activity != Activity::Down || self.links.iter().flatten().any(|l| l.id.interface == id)
-        {
+        if i.activity != Activity::Down || i.children.iter().any(Option::is_some) {
             return Err(Error::Busy);
         }
         self.interfaces[n] = None;
@@ -1420,7 +1480,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, Generations, WiphyId};
+    use super::{Error, Generations, Slot, WiphyId};
 
     #[test]
     fn identity_sources_stop_instead_of_wrapping() -> Result<(), Error> {
@@ -1428,12 +1488,18 @@ mod tests {
             next_wiphy: i32::MAX as u32 - 1,
             serial: u64::MAX - 1,
         };
-        assert_eq!(generations.wiphy()?, WiphyId(i32::MAX as u32 - 1));
-        assert_eq!(generations.wiphy(), Err(Error::Exhausted));
-        assert_eq!(generations.wiphy(), Err(Error::Exhausted));
+        assert_eq!(
+            generations.wiphy(Slot::new(0)?)?,
+            WiphyId(i32::MAX as u32 - 1, Slot::new(0)?)
+        );
+        assert_eq!(generations.wiphy(Slot::new(0)?), Err(Error::Exhausted));
+        assert_eq!(generations.wiphy(Slot::new(0)?), Err(Error::Exhausted));
         assert_eq!(generations.serial()?.get(), u64::MAX);
         assert_eq!(generations.serial(), Err(Error::Exhausted));
         assert_eq!(generations.serial(), Err(Error::Exhausted));
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod usage_tests;
