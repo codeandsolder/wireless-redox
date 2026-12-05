@@ -246,7 +246,9 @@ impl<P> Engine<P> {
         }
         let result = if algorithm == Algorithm::Tkip {
             if frame.control().frame_type() != FrameType::Data
-                || frame.qos_control().is_some_and(|qos| qos.amsdu_present())
+                || frame
+                    .qos_control()
+                    .is_some_and(wireless_ieee80211::qos::QosControl::amsdu_present)
             {
                 return Err(Error::Invalid);
             }
