@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <errno.h>
 #include <linux/netlink.h>
 #include <endian.h>
@@ -49,12 +50,24 @@ typedef int64_t s64;
 struct netlink_ext_ack {
     const char *_msg;
     const struct nlattr *bad_attr;
+    const struct nla_policy *policy;
+    char _msg_buf[80];
 };
+static void set_err_msg_fmt(struct netlink_ext_ack *e, const char *fmt, ...)
+{
+    if (!e)
+        return;
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(e->_msg_buf, sizeof(e->_msg_buf), fmt, args);
+    va_end(args);
+    e->_msg = e->_msg_buf;
+}
 #define NL_SET_ERR_MSG(e, m) do { if (e) (e)->_msg = (m); } while (0)
-#define NL_SET_BAD_ATTR(e, a) do { if (e) (e)->bad_attr = (a); } while (0)
+#define NL_SET_BAD_ATTR(e, a) do { if (e) { (e)->bad_attr = (a); (e)->policy = NULL; } } while (0)
 #define NL_SET_ERR_MSG_ATTR(e, a, m) do { NL_SET_BAD_ATTR(e, a); NL_SET_ERR_MSG(e, m); } while (0)
-#define NL_SET_ERR_MSG_ATTR_POL(e, a, p, m) NL_SET_ERR_MSG_ATTR(e, a, m)
-#define NL_SET_ERR_MSG_FMT(e, m, ...) NL_SET_ERR_MSG(e, m)
+#define NL_SET_ERR_MSG_ATTR_POL(e, a, p, m) do { if (e) { (e)->bad_attr = (a); (e)->policy = (p); (e)->_msg = (m); } } while (0)
+#define NL_SET_ERR_MSG_FMT(e, m, ...) set_err_msg_fmt(e, m, __VA_ARGS__)
 
 enum {
     NL_VALIDATE_LIBERAL = 0,

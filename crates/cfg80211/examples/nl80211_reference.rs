@@ -8,7 +8,7 @@ use core::{
 use std::io::{self, BufRead};
 use wireless_cfg80211::nl80211::{
     Interface, MichaelEvent,
-    decoder::{Diagnostic, Features, INDEX_LEN, RequestHeader},
+    decoder::{AckText, Diagnostic, Features, INDEX_LEN, RequestHeader},
     uapi::{NL80211_ATTR_MAX, NL80211_CMD_ADD_LINK, NL80211_CMD_CONNECT},
 };
 use wireless_mac80211::{
@@ -42,7 +42,13 @@ fn check_request(line: &str) -> Result<(), String> {
     let strict = field::<u8>(&mut parts)? == 1;
     let errno = field::<i32>(&mut parts)?;
     let offset = field::<i64>(&mut parts)?;
-    let warning = field::<u8>(&mut parts)? == 1;
+    let policy = field::<u32>(&mut parts)?;
+    let message = parts.next().ok_or("missing extack text")?;
+    let message = if message == "-" {
+        None
+    } else {
+        Some(hex_bytes(message)?)
+    };
     let expected_hash = field::<u64>(&mut parts)?;
     let command = if strict {
         NL80211_CMD_ADD_LINK
@@ -59,8 +65,12 @@ fn check_request(line: &str) -> Result<(), String> {
             if errno != 0 {
                 return Err(format!("expected errno {errno}, accepted"));
             }
-            if (request.warning() == Some(Diagnostic::Trailing)) != warning {
-                return Err(format!("warning mismatch: {:?}", request.warning()));
+            let actual = request.warning().map(Diagnostic::text);
+            if actual.as_ref().map(AckText::bytes) != message.as_deref()
+                || policy != 0
+                || offset != -1
+            {
+                return Err(format!("success extack mismatch: {:?}", request.warning()));
             }
             let hash = (0..=NL80211_ATTR_MAX).fold(14_695_981_039_346_656_037u64, |hash, id| {
                 let position = request.get(id).map_or(0, |attr| attr.offset() as u64);
@@ -71,9 +81,17 @@ fn check_request(line: &str) -> Result<(), String> {
             }
         }
         Err(error) => {
-            if error.errno.linux() != errno || error.offset != usize::try_from(offset).ok() {
+            let actual = error.diagnostic.map(Diagnostic::text);
+            if error.errno.linux() != errno
+                || error.offset != usize::try_from(offset).ok()
+                || error
+                    .policy
+                    .map_or(0, wireless_cfg80211::nl80211::decoder::PolicyRef::wire)
+                    != policy
+                || actual.as_ref().map(AckText::bytes) != message.as_deref()
+            {
                 return Err(format!(
-                    "expected errno {errno}, offset {offset}, got {error:?}"
+                    "expected errno {errno}, offset {offset}, policy {policy:#x}, message {message:?}, got {error:?}"
                 ));
             }
         }

@@ -19,6 +19,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wireless-fw-diagnostics"
+version = "0.1.0"
+
+[[package]]
 name = "wireless-ieee80211"
 version = "0.1.0"
 

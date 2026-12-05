@@ -39,9 +39,9 @@ struct net *wireless_redox_genl_initial_net(u64 *cookie);
 void wireless_redox_genl_net_get(struct net *net);
 void wireless_redox_genl_net_put(struct net *net);
 void wireless_redox_genl_extack(const struct redox_request *request,
-			       u32 diagnostic, size_t offset);
+			       const char *message, size_t offset, u32 policy);
 void wireless_redox_genl_dump_extack(struct netlink_callback *cb,
-				    u32 diagnostic, size_t offset);
+				    const char *message, size_t offset, u32 policy);
 int wireless_redox_genl_send(struct net *net, u64 cookie, u32 port, u32 seq,
 			     int group, const u8 *payload, size_t len);
 bool wireless_redox_genl_align64(void);
@@ -58,68 +58,31 @@ static const void *owner;
 static bool active, registered_once;
 static struct genl_family redox_family;
 
-static void redox_diagnostic(struct netlink_ext_ack *extack, u32 diagnostic)
-{
-	switch (diagnostic) {
-	case 1: NL_SET_ERR_MSG(extack, "Invalid generic netlink header"); break;
-	case 2: NL_SET_ERR_MSG(extack, "genlmsghdr.reserved field is not 0"); break;
-	case 3: NL_SET_ERR_MSG(extack, "ambiguous or reserved bits set in nlmsg_flags"); break;
-	case 4: NL_SET_ERR_MSG(extack, "Unsupported command"); break;
-	case 5: NL_SET_ERR_MSG(extack, "Unknown attribute type"); break;
-	case 6: NL_SET_ERR_MSG(extack, "Unsupported attribute"); break;
-	case 7: NL_SET_ERR_MSG(extack, "invalid attribute length"); break;
-	case 8: NL_SET_ERR_MSG(extack, "Invalid nested attribute flag"); break;
-	case 9: NL_SET_ERR_MSG(extack, "Attribute failed policy validation"); break;
-	case 10: NL_SET_ERR_MSG(extack, "integer out of range"); break;
-	case 11: NL_SET_ERR_MSG(extack, "Malformed information elements"); break;
-	case 12: NL_SET_ERR_MSG(extack, "Malformed beacon head"); break;
-	case 13: NL_SET_ERR_MSG(extack, "Invalid attribute"); break;
-	case 14: NL_SET_ERR_MSG(extack, "bytes leftover after parsing attributes"); break;
-	case 15: NL_SET_ERR_MSG(extack, "Array element too short"); break;
-	case 16: NL_SET_ERR_MSG(extack, "allowed policy recursion depth exceeded"); break;
-	case 17: NL_SET_ERR_MSG(extack, "Invalid message extent"); break;
-	default: break;
-	}
-}
+/* Rust formats the original message once into a bounded NUL-terminated
+ * buffer. The kernel macro copies it into the extack's own storage, so
+ * neither the request nor a Rust stack pointer can outlive the callback.
+ */
+static_assert(NETLINK_MAX_FMTMSG_LEN == 80);
 
-static void redox_extack(const struct nlmsghdr *nlh,
-			 struct netlink_ext_ack *extack, u32 diagnostic, size_t offset)
+static void redox_message(struct netlink_ext_ack *extack, const char *message)
 {
-	if (!extack)
-		return;
-	redox_diagnostic(extack, diagnostic);
-	if (offset >= NLMSG_HDRLEN + GENL_HDRLEN &&
-	    offset <= nlh->nlmsg_len &&
-	    nlh->nlmsg_len - offset >= NLA_HDRLEN &&
-	    IS_ALIGNED(offset, NLA_ALIGNTO))
-		NL_SET_BAD_ATTR(extack, (const struct nlattr *)((const u8 *)nlh + offset));
-}
-
-void wireless_redox_genl_extack(const struct redox_request *request,
-			       u32 diagnostic, size_t offset)
-{
-	redox_extack(request->nlh, request->extack, diagnostic, offset);
-}
-
-void wireless_redox_genl_dump_extack(struct netlink_callback *cb,
-				    u32 diagnostic, size_t offset)
-{
-	redox_extack(cb->nlh, cb->extack, diagnostic, offset);
+	if (message && *message)
+		NL_SET_ERR_MSG_FMT(extack, "%s", message);
 }
 
 extern int wireless_redox_genl_custom(u8 kind, const u8 *bytes, size_t len,
-				      u32 *diagnostic, bool *bad_attr);
+				      char *message, bool *bad_attr);
 
 static int redox_custom(u8 kind, const struct nlattr *attr,
 			struct netlink_ext_ack *extack)
 {
-	u32 diagnostic = 0;
+	char message[NETLINK_MAX_FMTMSG_LEN] = {};
 	bool bad_attr = false;
 	int ret = wireless_redox_genl_custom(kind, nla_data(attr), nla_len(attr),
-					     &diagnostic, &bad_attr);
+					     message, &bad_attr);
 
 	if (ret) {
-		redox_diagnostic(extack, diagnostic);
+		redox_message(extack, message);
 		if (bad_attr)
 			NL_SET_BAD_ATTR(extack, attr);
 	}
@@ -145,6 +108,51 @@ static int redox_start(struct netlink_callback *cb);
 static int redox_dump(struct sk_buff *skb, struct netlink_callback *cb);
 static int redox_done(struct netlink_callback *cb);
 #include "genl_policy.inc"
+
+/* The table/entry identity comes from the same generated graph the Rust
+ * decoder traversed. Never infer the descriptor from an attribute ID
+ * alone: a nested policy can reuse that ID with unrelated semantics.
+ */
+static const struct nla_policy *redox_policy(u32 identity)
+{
+	u16 table = identity >> 16;
+	u16 entry = identity;
+
+	if (!identity)
+		return NULL;
+	if (WARN_ON_ONCE(!table || table >= ARRAY_SIZE(redox_policy_tables) ||
+			 entry >= redox_policy_tables[table].len))
+		return NULL;
+	return &redox_policy_tables[table].entries[entry];
+}
+
+static void redox_extack(const struct nlmsghdr *nlh,
+			 struct netlink_ext_ack *extack, const char *message,
+			 size_t offset, u32 policy)
+{
+	if (!extack)
+		return;
+	redox_message(extack, message);
+	if (offset >= NLMSG_HDRLEN + GENL_HDRLEN &&
+	    offset <= nlh->nlmsg_len &&
+	    nlh->nlmsg_len - offset >= NLA_HDRLEN &&
+	    IS_ALIGNED(offset, NLA_ALIGNTO))
+		NL_SET_BAD_ATTR_POLICY(extack,
+			(const struct nlattr *)((const u8 *)nlh + offset),
+			redox_policy(policy));
+}
+
+void wireless_redox_genl_extack(const struct redox_request *request,
+			       const char *message, size_t offset, u32 policy)
+{
+	redox_extack(request->nlh, request->extack, message, offset, policy);
+}
+
+void wireless_redox_genl_dump_extack(struct netlink_callback *cb,
+				    const char *message, size_t offset, u32 policy)
+{
+	redox_extack(cb->nlh, cb->extack, message, offset, policy);
+}
 
 static const struct genl_multicast_group redox_groups[] = {
 	{ .name = "config" },
