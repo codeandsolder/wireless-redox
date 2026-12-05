@@ -422,6 +422,34 @@ does not consume the interval. PMF rejection, not an arbitrary receive
 failure, supplies the notification. A notification never admits the
 rejected management frame. Userspace owns SA Query and recovery.
 
+### AP/GO beacon, CSA and station power-save policy
+
+`scripts/ap-tim-parity.sh` accepts the protocol differential arguments. It
+extracts the original normal-band TIM/DTIM functions from backports 7.2
+`net/mac80211/tx.c` and the TID selection, frame selection and More Data
+helpers from `net/mac80211/sta_info.c`. The two independent userspace C
+harnesses compare 8,192 TIM elements and 16,384 PS-Poll/U-APSD selections
+(including frame order, driver TID masks, service limit and More Data).
+The archive digest is checked and the C compilation uses managed sccache.
+
+Native AP ownership is organized by interface, link incarnation and
+association incarnation. Beacon retrieval does not consume a TBTT. Host
+beacon reservation, publication and completion are separate; hardware
+offload requires an ordered actual-transmission receipt. Group delivery
+is bound to the exact advertised DTIM and its producer. The shared TIM
+bitmap and per-link DTIM clocks deliberately separate shared station
+indications from link-specific TBTTs. CSA offsets and templates remain
+borrowed or held by typed owners, and channel-context and template owners
+are not retired until an applied completion or external quiescence.
+
+The station service-period owner preserves original FIFO packet objects,
+filtered-before-normal ordering, cancellation rollback capacity, explicit
+submission acceptance, terminal TX status and independent sleep/service/TIM
+offload authority. Runtime composition must supply bounded per-radio
+buffer storage, expiry scheduling, station and link serialization, and
+the driver's actual completion and regulatory evidence. This oracle
+does not establish kernel or physical-radio operation.
+
 ### Management transmission
 
 `scripts/mgmt-tx-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
