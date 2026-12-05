@@ -296,3 +296,68 @@ call chain, interrupts, or future concrete production MAC callbacks.
 ## Shared software crypto qualification
 
 Both device-free diagnostic modules now run the native provider known answers at initialization: CCMP-128/256, GCMP-128/256, BIP CMAC/GMAC-128/256, RFC 6229 ARC4, and CRC32. They exercise detached tags, multiple scatter spans, page crossings, workspace exhaustion and corrupted authentication tags. The answers are reproducible using scripts/crypto-kat-vectors.sh (OpenSSL development oracle only). These diagnostics require the corresponding kernel crypto algorithms; a missing transform is an explicit failure, not a software fallback. Do not load either diagnostic on a production router for host compile qualification.
+
+## Native generic-netlink registration
+
+The standalone `wireless_genl_probe` target deliberately does not link the
+legacy wireless C helpers. It registers one native `nl80211` family, not a
+second family beside the existing cfg80211 implementation. It publishes only
+a read-only diagnostic inventory of 96 synthetic wiphys in the initial netns;
+it never touches a physical radio. Do not load it on the production router.
+
+Apply `patches/0002-genl-native-dispatch.patch` to an isolated Linux 6.18.64
+source tree before preparing it. The generic-netlink core retains permission
+and header validation, and publishes the original policy graph through
+CTRL_CMD_GETPOLICY; the opt-in native family validates its original attribute
+stream in Rust rather than running the kernel attribute parser a second time.
+The same generic patch adds cookie-checked unicast and a socket-cookie field
+on the release notifier. It never calls wireless-specific C code.
+
+The C registration shim's operation and policy metadata are generated from
+the same pinned reference oracle as the Rust schema (21 reachable policy
+tables). `crates/cfg80211/src/nl80211/generate-schema.sh --check` also checks
+the kernel include; its custom validators call the real Rust validation
+functions. Extended ACKs propagate errno, a diagnostic category and the
+checked offending attribute offset when available; exact legacy diagnostic
+strings and policy-detail TLVs are not qualified here.
+
+With the exact target compiler arguments described above:
+
+```sh
+make -C "$KERNEL_SOURCE" O="$KERNEL_OUTPUT" ARCH=arm64 \
+    M="$REPO/kernel/probe" MO="$PROBE_OUTPUT" \
+    WIRELESS_REDOX_GENL_PROBE=1 wireless_genl_probe.o
+kernel/probe/check-stack.sh 4096 "$PROBE_OUTPUT/genl_probe_main.o"
+```
+
+For final modpost, use `modules` instead of `wireless_genl_probe.o`, with
+the complete patched kernel's Module.symvers. The optional Kbuild knobs
+WIRELESS_REDOX_GENL_CRDA and WIRELESS_REDOX_GENL_TESTMODE select the
+corresponding original reference operations (default off).
+
+For isolated live ABI qualification, build a patched Rust-enabled x86_64
+guest with CONFIG_MODULES, CONFIG_MODULE_UNLOAD, CONFIG_NET, CONFIG_NET_NS,
+CONFIG_USER_NS, CONFIG_MULTIUSER, CONFIG_PROC_FS and initramfs/serial console
+support, without cfg80211/mac80211. Build the standalone probe module for
+that exact guest. Run (passing the managed C compiler wrapper and compiler
+as separate arguments):
+
+```sh
+kernel/probe/genl-userspace.sh "$GUEST_BZIMAGE" "$PROBE_OUTPUT/wireless_genl_probe.ko" \
+    "$GUEST_OUTPUT/usr/gen_init_cpio" "$SCRATCH" "$CACHE_WRAPPER" cc
+```
+
+The test checks family registration, original policy introspection, request
+port/sequence identity, multicast, multipart and abandoned dumps, stale
+unicast after port rebinding, privilege scopes and namespace isolation.
+The executable is restricted to PID 1 of the disposable guest. It uses no
+host module load or physical devices.
+
+Production composition must own a single Registered handler, keep namespace
+references alive while their associated objects are published, and join its
+workers before dropping the registration. Requests borrow the original
+message only during the callback; the dump cursor owns independent state.
+The publication gate closes and drains asynchronous sends before unregister,
+and notifier unregister joins socket-close callbacks. The family and its
+callback metadata are not reused within the module lifetime. Production
+driver composition and full userspace ABI qualification remain separate.

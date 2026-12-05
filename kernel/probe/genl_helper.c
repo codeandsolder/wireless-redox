@@ -4,6 +4,7 @@
  */
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/netlink.h>
 #include <linux/sock_diag.h>
 #include <net/genetlink.h>
@@ -34,6 +35,7 @@ struct redox_callbacks {
 int wireless_redox_genl_register(const void *new_owner,
 				const struct redox_callbacks *new_callbacks);
 void wireless_redox_genl_unregister(void);
+struct net *wireless_redox_genl_initial_net(u64 *cookie);
 void wireless_redox_genl_net_get(struct net *net);
 void wireless_redox_genl_net_put(struct net *net);
 void wireless_redox_genl_extack(const struct redox_request *request,
@@ -48,6 +50,7 @@ int wireless_redox_genl_dump_append(struct sk_buff *skb, struct netlink_callback
 				    const u8 *payload, size_t len);
 
 static DEFINE_MUTEX(redox_registration_lock);
+static DECLARE_RWSEM(redox_send_gate);
 static struct redox_callbacks callbacks;
 static const void *owner;
 static bool active, registered_once;
@@ -315,7 +318,13 @@ out:
 void wireless_redox_genl_unregister(void)
 {
 	mutex_lock(&redox_registration_lock);
+	/* Close publication and join every asynchronous send before removing
+	 * the family. Do not hold this gate across genl_unregister_family:
+	 * a synchronous request may be waiting to acquire it for its reply.
+	 */
+	down_write(&redox_send_gate);
 	smp_store_release(&active, false);
+	up_write(&redox_send_gate);
 	WARN_ON(genl_unregister_family(&redox_family));
 	netlink_unregister_notifier(&redox_notifier);
 	/* Both synchronous entry paths are joined. Old dump states own
@@ -323,6 +332,12 @@ void wireless_redox_genl_unregister(void)
 	 */
 	owner = NULL;
 	mutex_unlock(&redox_registration_lock);
+}
+
+struct net *wireless_redox_genl_initial_net(u64 *cookie)
+{
+	*cookie = init_net.net_cookie;
+	return get_net(&init_net);
 }
 
 void wireless_redox_genl_net_get(struct net *net)
@@ -349,8 +364,8 @@ static int redox_append(struct sk_buff *skb, u32 port, u32 seq, u16 flags,
 	return 0;
 }
 
-int wireless_redox_genl_send(struct net *net, u64 cookie, u32 port, u32 seq,
-			     int group, const u8 *payload, size_t len)
+static int redox_send(struct net *net, u64 cookie, u32 port, u32 seq,
+		      int group, const u8 *payload, size_t len)
 {
 	struct sk_buff *skb;
 	int ret;
@@ -377,6 +392,17 @@ int wireless_redox_genl_send(struct net *net, u64 cookie, u32 port, u32 seq,
 		return genlmsg_multicast_netns(&redox_family, net, skb, 0, group, GFP_KERNEL);
 	ret = netlink_unicast_cookie(net->genl_sock, skb, port, cookie);
 	return ret < 0 ? ret : 0;
+}
+
+int wireless_redox_genl_send(struct net *net, u64 cookie, u32 port, u32 seq,
+			     int group, const u8 *payload, size_t len)
+{
+	int ret;
+
+	down_read(&redox_send_gate);
+	ret = redox_send(net, cookie, port, seq, group, payload, len);
+	up_read(&redox_send_gate);
+	return ret;
 }
 
 size_t wireless_redox_genl_dump_room(const struct sk_buff *skb)

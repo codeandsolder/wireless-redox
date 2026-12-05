@@ -12,7 +12,7 @@ use core::{
 };
 use kernel::{
     alloc::{KBox, flags::GFP_KERNEL},
-    error::{Error, Result, to_result},
+    error::{Result, to_result},
 };
 use wireless_cfg80211::{
     dispatch::{
@@ -55,6 +55,7 @@ struct Callbacks {
 unsafe extern "C" {
     fn wireless_redox_genl_register(owner: *const c_void, callbacks: *const Callbacks) -> i32;
     fn wireless_redox_genl_unregister();
+    fn wireless_redox_genl_initial_net(cookie: *mut u64) -> *mut c_void;
     fn wireless_redox_genl_net_get(net: *mut c_void);
     fn wireless_redox_genl_net_put(net: *mut c_void);
     fn wireless_redox_genl_send(
@@ -158,6 +159,20 @@ unsafe impl Send for Net {}
 unsafe impl Sync for Net {}
 
 impl Net {
+    /// Own the initial network namespace for initial physical publication.
+    pub(crate) fn initial() -> Result<Self> {
+        let mut cookie = 0;
+        // SAFETY: the C helper returns one owned get_net reference.
+        let ptr = NonNull::new(unsafe { wireless_redox_genl_initial_net(&mut cookie) })
+            .ok_or(kernel::error::code::EINVAL)?;
+        let Some(id) = NonZeroU64::new(cookie) else {
+            // SAFETY: balance the reference if the kernel identity is invalid.
+            unsafe { wireless_redox_genl_net_put(ptr.as_ptr()) };
+            return Err(kernel::error::code::EINVAL);
+        };
+        Ok(Self { ptr, id })
+    }
+
     fn acquire(ptr: NonNull<c_void>, id: Namespace) -> Self {
         // SAFETY: the request's namespace remains alive throughout the call.
         unsafe { wireless_redox_genl_net_get(ptr.as_ptr()) };
@@ -235,6 +250,11 @@ impl<'a> Request<'a> {
 
     pub(crate) fn namespace(&self) -> Net {
         Net::acquire(self.net, self.context.socket.namespace)
+    }
+
+    /// Publication token; unlike this borrowed request it can be retained.
+    pub(crate) const fn publisher(&self) -> Publisher {
+        Publisher { private: () }
     }
 
     fn features(&self) -> Features {
@@ -509,9 +529,25 @@ impl<T: Handler> Registered<T> {
         &self.owner
     }
 
+    pub(crate) const fn publisher(&self) -> Publisher {
+        Publisher { private: () }
+    }
+}
+
+/// Non-owning publication capability. It does not keep the registered
+/// handler alive or form a reference cycle. The C send gate joins active
+/// sends on close and all later calls fail with ESHUTDOWN. The runtime
+/// must still join its kernel workers before module unload.
+#[derive(Clone, Copy)]
+pub(crate) struct Publisher {
+    private: (),
+}
+
+impl Publisher {
     /// Send a typed notification to the owning namespace. A stale
     /// incarnation cannot receive another socket's unicast notification.
     pub(crate) fn notify(&self, net: &Net, event: Event, output: &[u8]) -> dispatch::Result<()> {
+        let Self { private: () } = *self;
         let payload = output
             .get(..event.length)
             .ok_or(dispatch::Error::MESSAGE_SIZE)?;
@@ -530,7 +566,7 @@ impl<T: Handler> Registered<T> {
             }
             _ => return Err(dispatch::Error::STALE),
         };
-        // SAFETY: this borrow retains registration; net owns a reference,
+        // SAFETY: C serializes publication with unregister; net owns a reference,
         // C copies payload before returning and consumes its skb.
         let result = unsafe {
             wireless_redox_genl_send(
