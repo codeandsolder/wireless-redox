@@ -214,8 +214,11 @@ fn telemetry_vectors(out: &mut impl Write) -> io::Result<()> {
                 Sample::UserPhy(_, v) => phy_fields(out, v)?,
                 Sample::UserStats(_, v) => stats_fields(out, v)?,
                 Sample::Bitmap(_, v) => emit(out, v)?,
-                Sample::LsigA(v) | Sample::LsigB(v) => emit(out, [v])?,
-                Sample::HeSu(v) | Sample::HeMu(v) | Sample::Usig(v) => emit(out, v)?,
+                Sample::LsigA(v) | Sample::LsigB(v) | Sample::HeB1(_, v) => emit(out, [v])?,
+                Sample::HeSu(v) | Sample::HeMu(v) | Sample::HeTb(v) | Sample::Usig(v) => {
+                    emit(out, v)?;
+                }
+                Sample::HeB2Mu(_, v) | Sample::HeB2Ofdma(_, v) => emit(out, [v.raw])?,
             }
         }
         writeln!(out)?;
@@ -400,6 +403,78 @@ fn mru_vectors(out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
+fn he_vectors(out: &mut impl Write) -> io::Result<()> {
+    use wireless_ath12k::{
+        monitor_he::{self, SignalB},
+        monitor_telemetry::{Coding, Common, Ru, Signals, User, UserPhy},
+    };
+    use wireless_ieee80211::radiotap::Phy;
+    for n in 0..4096_u32 {
+        let r = n.wrapping_mul(0x9e37_79b9);
+        let bw = n % 8;
+        let a = ((r & 0x03ff_ffff) & !((1 << 22) | (7 << 15))) | (bw << 15);
+        let b = ((r >> 8) & 0xefff) | (1 << 31);
+        let raw = (r & 0x7ff) | (1 << 31) | (1 << 20) | (1 << 14) | (1 << 11) | (5 << 15);
+        let width = match bw {
+            4 | 5 => 2,
+            6 | 7 => 3,
+            _ => bw,
+        };
+        let empty = Ru { kind: 15, start: 0 };
+        let phy = UserPhy {
+            phy_id: 0,
+            rssi: 0,
+            packet_type: 4,
+            reception: 2,
+            mcs: 5,
+            gi: [0, 0, 2, 3][usize::try_from((a >> 23) & 3).map_err(error)?],
+            ranging: false,
+            stream_bitmap: 3,
+            bandwidth: width,
+            dl_user: 0,
+            content_channel: false,
+            nss: 2,
+            stream_offset: 0,
+            coding: Coding {
+                stbc: false,
+                dcm: false,
+                ldpc: true,
+            },
+            ru: [Ru { kind: 5, start: 0 }, empty, empty, empty],
+            fd_rssi: [0; 4],
+        };
+        let common = Common {
+            signals: Signals {
+                he_mu: Some([a, b]),
+                he_b1_20mhz: Some(0x99),
+                ..Signals::default()
+            },
+            ..Common::default()
+        };
+        let user = User {
+            he_b2_ofdma: Some(SignalB {
+                raw,
+                extension: None,
+            }),
+            ..User::default()
+        };
+        let Some(Phy::He { data, mu: Some(mu) }) = monitor_he::metadata(phy, common, &user) else {
+            return Err(error("missing HE-MU"));
+        };
+        emit(out, data.map(u32::from))?;
+        emit(
+            out,
+            [
+                u32::from(u16::from_le_bytes([mu[0], mu[1]])),
+                u32::from(u16::from_le_bytes([mu[2], mu[3]])),
+                u32::from(mu[4]),
+            ],
+        )?;
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     sources(&mut out)?;
@@ -410,5 +485,6 @@ fn main() -> io::Result<()> {
     usig_vectors(&mut out)?;
     eht_vectors(&mut out)?;
     mru_vectors(&mut out)?;
+    he_vectors(&mut out)?;
     out.flush()
 }

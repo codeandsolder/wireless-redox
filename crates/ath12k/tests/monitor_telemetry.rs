@@ -193,7 +193,7 @@ fn malformed_telemetry_is_local_and_discard_clears_pending_users() {
     .unwrap_or_else(|_| unreachable!());
     let expected = telemetry::Report {
         ppdu: 3,
-        common: telemetry::Common::default(),
+        common: &telemetry::Common::default(),
         users: &empty,
     };
     assert_eq!(
@@ -219,6 +219,10 @@ fn checked_common_metadata_and_every_short_record() {
         (RSSI, 168),
         (TIMING, 112),
         (COMMON_PHY, 16),
+        (telemetry::HE_SIG_A_TB, 8),
+        (telemetry::HE_SIG_B1, 4),
+        (telemetry::HE_SIG_B2_MU, 4),
+        (telemetry::HE_SIG_B2_OFDMA, 4),
         (USER_PHY, 32),
         (USER_STATS, 96),
         (USER_STATS_EXT, 32),
@@ -389,5 +393,69 @@ fn malformed_and_unsupported_eht_metadata_are_ppdu_local() -> Result<(), String>
         report.users[0].eht_sig.map(|v| v.raw.bytes().len()),
         Some(3)
     );
+    Ok(())
+}
+
+#[test]
+fn he_b_records_and_common_allocation_remain_independent() -> Result<(), String> {
+    let mut state = State::default();
+    let mut users = Box::<[User; telemetry::USERS]>::try_from(
+        vec![User::default(); telemetry::USERS].into_boxed_slice(),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    assert!(state.observe(&mut users, Event::Begin(8)).is_none());
+    feed(
+        &mut state,
+        &mut users,
+        8,
+        telemetry::HE_SIG_B1,
+        63,
+        &bytes(&[0x8000_0042]),
+    );
+    feed(
+        &mut state,
+        &mut users,
+        8,
+        telemetry::HE_SIG_B2_MU,
+        63,
+        &bytes(&[0x9000_0001, 0x203]),
+    );
+    feed(
+        &mut state,
+        &mut users,
+        8,
+        telemetry::HE_SIG_B2_OFDMA,
+        2,
+        &bytes(&[0x8000_0002]),
+    );
+    feed(
+        &mut state,
+        &mut users,
+        8,
+        telemetry::HE_SIG_A_MU,
+        0,
+        &bytes(&[0, 0x8000_0000]),
+    );
+    let Some(Completed::Report(report)) = state.observe(&mut users, Event::Complete(8)) else {
+        return Err("missing HE report".into());
+    };
+    assert_eq!(report.common.signals.he_b1_20mhz, Some(0x42));
+    assert_eq!(
+        report.users[63].he_b2_mu.ok_or("MU record")?.extension,
+        Some(0x203)
+    );
+    assert!(report.users[63].he_b2_ofdma.is_none());
+    assert_eq!(
+        report.users[2].he_b2_ofdma.ok_or("OFDMA record")?.extension,
+        None
+    );
+    assert!(report.users[2].he_b2_mu.is_none());
+    assert!(state.observe(&mut users, Event::Begin(9)).is_none());
+    let Some(Completed::Report(report)) = state.observe(&mut users, Event::Complete(9)) else {
+        return Err("missing empty HE report".into());
+    };
+    assert_eq!(report.common.signals.he_b1_20mhz, None);
+    assert_eq!(report.users[63].he_b1.records(), []);
+    assert!(report.users[63].he_b2_mu.is_none());
     Ok(())
 }
