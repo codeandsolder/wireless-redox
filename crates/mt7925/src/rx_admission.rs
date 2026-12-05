@@ -15,7 +15,7 @@ use wireless_ieee80211::{
 };
 use wireless_mac80211::{
     rx_assembly::{self, Boundary},
-    rx_data::{self, Admission, AggregateFormat, CipherClass, Cleartext, Delivery, Role},
+    rx_data::{self, Admission, AggregateFormat, CipherClass, Cleartext, Delivery, Port, Role},
     rx_fragments::{self, PacketNumber, Protection},
     rx_security::{self, Algorithm, CapturedKey, KeyEpoch, KeyTables, Proof, Scope, Traffic},
 };
@@ -76,7 +76,7 @@ pub struct Policy {
     /// Direct-link peer uses the direct data path.
     pub direct_link_peer: bool,
     /// The peer's controlled port is authorized.
-    pub authorized: bool,
+    pub port: Port,
     /// Current association's cleartext policy.
     pub cleartext: Cleartext,
     /// Qualified firmware receive guarantees.
@@ -600,7 +600,7 @@ fn recheck<K>(
     Ok(())
 }
 
-fn translated(part: Part<'_>, policy: Policy, authorized: bool) -> Result<Delivery<'_>, Error> {
+fn translated(part: Part<'_>, policy: Policy, delivery_port: Port) -> Result<Delivery<'_>, Error> {
     let binding = part.binding;
     let ethernet = Ethernet::from_wire(part.input.bytes).map_err(rx_data::Error::from)?;
     let destination = ethernet.header.destination;
@@ -630,7 +630,7 @@ fn translated(part: Part<'_>, policy: Policy, authorized: bool) -> Result<Delive
     {
         return Err(Error::Header);
     }
-    Ok(Delivery::ethernet(ethernet, authorized)?)
+    Ok(Delivery::ethernet(ethernet, delivery_port)?)
 }
 
 fn native_body(part: Part<'_>) -> Result<([u8; MAX_DATA_HEADER_BYTES], usize, Span<'_>), Error> {
@@ -649,12 +649,12 @@ fn native_delivery<'a>(
     body: Span<'a>,
     policy: Policy,
     aggregate: AggregateFormat,
-    authorized: bool,
+    port: Port,
 ) -> Result<Delivery<'a>, Error> {
     let header = rx_data::Header::parse(frame, policy.role, binding.link.addresses.local)?;
     Ok(header
         .body(body)
-        .delivery(mac_policy(binding.key, policy), aggregate, authorized)?)
+        .delivery(mac_policy(binding.key, policy), aggregate, port)?)
 }
 
 fn checked_delivery(result: Result<Delivery<'_>, Error>) -> Result<Option<Delivery<'_>>, Error> {
@@ -730,9 +730,7 @@ fn delivery<'a, K: AsRef<[u8]>>(
     tables: &KeyTables<'_, K>,
 ) -> Result<Option<Delivery<'a>>, Error> {
     let binding = part.binding;
-    let authorized = policy
-        .cleartext
-        .authorized(binding.key.is_some(), policy.authorized)?;
+    let delivery_port = policy.cleartext.admit(binding.key.is_some(), policy.port)?;
     let result = match part.input.format {
         Format::Ethernet => {
             if binding
@@ -742,14 +740,14 @@ fn delivery<'a, K: AsRef<[u8]>>(
             {
                 return Err(Error::Michael);
             }
-            translated(part, policy, authorized)
+            translated(part, policy, delivery_port)
         }
         Format::Native { .. } => {
             let (storage, len, body) = native_body(part)?;
             let frame = Frame::parse(&storage[..len]).map_err(|_| Error::Header)?;
             let number = binding.key.map(CapturedKey::number);
             let body = michael(binding, frame, body, policy, tables, number.as_slice())?;
-            native_delivery(binding, frame, body, policy, aggregate, authorized)
+            native_delivery(binding, frame, body, policy, aggregate, delivery_port)
         }
     };
     checked_delivery(result)
@@ -937,16 +935,14 @@ pub fn admit_fragments<'data: 'a, 'a, K: AsRef<[u8]>>(
         return Err(Error::Storage);
     }
     let payload = michael(binding, frame, payload, policy, tables, numbers)?;
-    let authorized = policy
-        .cleartext
-        .authorized(binding.key.is_some(), policy.authorized)?;
+    let port = policy.cleartext.admit(binding.key.is_some(), policy.port)?;
     let delivery = checked_delivery(native_delivery(
         binding,
         frame,
         payload,
         policy,
         AggregateFormat::Plain,
-        authorized,
+        port,
     ))?;
     let admitted = commit(binding, tables, numbers)?;
     Ok(Reassembled { admitted, delivery })
