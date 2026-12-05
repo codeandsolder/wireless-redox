@@ -213,6 +213,7 @@ impl<T> Set<'_, T> {
         bytes: impl for<'b> Fn(&'b T) -> &'b [u8],
         output: &mut [u8],
     ) -> Result<Materialized, Error> {
+        let michael_key = michael_key.map(crate::crypto::secret::Bytes);
         if !self.complete() {
             return Err(Error::NotComplete);
         }
@@ -243,13 +244,17 @@ impl<T> Set<'_, T> {
         let output = output.get_mut(..frame_bytes).ok_or(Error::OutputTooSmall)?;
         let mut mic = if context.cipher == Cipher::TkipMichael {
             Some(Michael::new(
-                michael_key.ok_or(Error::MissingMichaelKey)?,
-                signature.addresses,
-                signature.tid.map_or(0, wireless_ieee80211::qos::Tid::get),
+                &michael_key.as_ref().ok_or(Error::MissingMichaelKey)?.0,
             ))
         } else {
             None
         };
+        if let Some(state) = mic.as_mut() {
+            state.start(
+                signature.addresses,
+                signature.tid.map_or(0, wireless_ieee80211::qos::Tid::get),
+            );
+        }
         let payload_bytes = if mic.is_some() {
             self.payload_bytes
                 .checked_sub(MIC)
@@ -275,13 +280,10 @@ impl<T> Set<'_, T> {
                 received_len = end;
             }
         }
-        if let Some(state) = mic {
+        if let Some(state) = mic.as_mut() {
             let expected = state.finish();
-            let difference = expected
-                .iter()
-                .zip(received)
-                .fold(0u8, |acc, (left, right)| acc | (left ^ right));
-            if remaining != 0 || received_len != MIC || difference != 0 {
+            if remaining != 0 || received_len != MIC || !crate::crypto::equal(&expected, &received)
+            {
                 return Err(Error::MichaelMismatch);
             }
         }
@@ -306,12 +308,26 @@ impl<T> Set<'_, T> {
 /// # Errors
 /// Requires a checked data header with valid address roles.
 pub fn michael_mic(key: [u8; 8], frame: Frame<'_>, payload: Span<'_>) -> Result<[u8; 8], Error> {
+    let key = crate::crypto::secret::Bytes(key);
+    michael_mic_ref(&key.0, frame, payload)
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "borrow key material rather than copying the secret"
+)]
+pub(crate) fn michael_mic_ref(
+    key: &[u8; 8],
+    frame: Frame<'_>,
+    payload: Span<'_>,
+) -> Result<[u8; 8], Error> {
     if frame.control().frame_type() != wireless_ieee80211::frame::FrameType::Data {
         return Err(Error::Header);
     }
-    let mut state = Michael::new(
-        key,
-        frame.addresses().ok_or(Error::Header)?,
+    let addresses = frame.addresses().ok_or(Error::Header)?;
+    let mut state = Michael::new(key);
+    state.start(
+        addresses,
         frame.tid().map_or(0, wireless_ieee80211::qos::Tid::get),
     );
     for chunk in payload.chunks() {

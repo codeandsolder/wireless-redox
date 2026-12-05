@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Native reply and multicast payload encoders. Transport owns outer headers,
 //! destination namespace, sequence number and multipart flags.
-use super::{Error, Limits, LinkTarget, Policy, Result, Socket};
+use super::{Error, Limits, Policy, Result, Socket};
 use crate::{
     inventory::{InterfaceView, Namespace, ProfileSource, WiphyId, capability::Combination},
     nl80211::{Attributes, Error as WireError, Multicast, uapi as u},
     regulatory::{ChannelDef, Width},
 };
 use core::num::NonZeroU32;
+
+mod mlme;
+pub use mlme::{
+    ConnectStatus, ConnectedLink, Connection, ConnectionOutcome, ExternalAuth, Fils, FrameEvent,
+    Mlme, MlmeFrame,
+};
 
 mod regulatory;
 pub use regulatory::{
@@ -28,11 +34,20 @@ impl From<WireError> for Error {
 /// The transport supplies the start of the outer netlink header in the
 /// actual skb (zero for a standalone reply), not the start of its scratch
 /// buffer. Align64 follows the target's netlink alignment requirement.
-#[derive(Debug)]
 pub struct Encoding<'a> {
     output: &'a mut [u8],
     message_start: usize,
     align64: bool,
+}
+
+impl core::fmt::Debug for Encoding<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Encoding")
+            .field("capacity", &self.output.len())
+            .field("message_start", &self.message_start)
+            .field("align64", &self.align64)
+            .finish()
+    }
 }
 
 impl<'a> Encoding<'a> {
@@ -908,298 +923,6 @@ impl ScanInfo<'_> {
         Ok(Event {
             length,
             destination: Destination::Multicast(self.namespace, Multicast::Scan),
-        })
-    }
-}
-
-/// Captured MLME interface and original namespace.
-#[derive(Clone, Copy, Debug)]
-pub struct Mlme {
-    /// Exact published wiphy.
-    pub wiphy: WiphyId,
-    /// Original nonzero interface index.
-    pub ifindex: NonZeroU32,
-    /// Original namespace.
-    pub namespace: Namespace,
-}
-
-/// Frame subtype reported to userspace.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MlmeFrame {
-    /// Authentication.
-    Authentication,
-    /// Association or reassociation.
-    Association,
-    /// Deauthentication.
-    Deauthentication,
-    /// Disassociation.
-    Disassociation,
-}
-impl MlmeFrame {
-    const fn command(self) -> u8 {
-        match self {
-            Self::Authentication => u::NL80211_CMD_AUTHENTICATE,
-            Self::Association => u::NL80211_CMD_ASSOCIATE,
-            Self::Deauthentication => u::NL80211_CMD_DEAUTHENTICATE,
-            Self::Disassociation => u::NL80211_CMD_DISASSOCIATE,
-        }
-    }
-}
-
-/// Combined connection outcome.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ConnectStatus {
-    /// Exact IEEE status (zero means success).
-    Status(u16),
-    /// Timeout with original nl80211 timeout reason.
-    Timeout(u32),
-}
-
-/// Actual per-link connection result.
-#[derive(Clone, Copy, Debug)]
-pub struct ConnectedLink {
-    /// IEEE link identifier.
-    pub id: u8,
-    /// Local link MAC.
-    pub address: Option<[u8; 6]>,
-    /// AP link BSSID.
-    pub bssid: Option<[u8; 6]>,
-    /// Exact per-link status.
-    pub status: u16,
-}
-
-/// Combined connection notification retaining original association IEs.
-#[derive(Clone, Copy, Debug)]
-pub struct Connection<'a> {
-    /// AP/MLD address, absent on failure without a selected peer.
-    pub peer: Option<[u8; 6]>,
-    /// Connection outcome.
-    pub status: ConnectStatus,
-    /// Request information elements.
-    pub request_ies: Option<&'a [u8]>,
-    /// Response information elements.
-    pub response_ies: Option<&'a [u8]>,
-    /// Actual per-link results for MLO.
-    pub links: &'a [ConnectedLink],
-    /// Firmware performed a roam rather than a new connection.
-    pub roam: bool,
-}
-
-/// External auth exchange request from the original MLME owner.
-#[derive(Clone, Copy, Debug)]
-pub struct ExternalAuth<'a> {
-    /// Original userspace socket owner.
-    pub socket: Socket,
-    /// Start (0) or abort (1).
-    pub action: u32,
-    /// Peer BSSID or AP MLD address.
-    pub bssid: [u8; 6],
-    /// Exact network name.
-    pub ssid: &'a [u8],
-    /// Qualified AKM suite.
-    pub akm: u32,
-}
-
-impl Mlme {
-    fn event(
-        self,
-        command: u8,
-        output: Encoding<'_>,
-        fill: impl FnOnce(&mut Attributes<'_>) -> core::result::Result<(), WireError>,
-    ) -> Result<Event> {
-        let length = message(output, command, |a| {
-            netdev(a, self.wiphy, self.ifindex)?;
-            fill(a)
-        })?;
-        Ok(Event {
-            length,
-            destination: Destination::Multicast(self.namespace, Multicast::Mlme),
-        })
-    }
-
-    /// Report a received management frame and optional request IEs.
-    /// # Errors
-    /// Insufficient output.
-    pub fn frame(
-        self,
-        kind: MlmeFrame,
-        frame: &[u8],
-        request_ies: Option<&[u8]>,
-        output: Encoding<'_>,
-    ) -> Result<Event> {
-        self.event(kind.command(), output, |a| {
-            a.push(u::NL80211_ATTR_FRAME, frame)?;
-            optional(a, u::NL80211_ATTR_REQ_IE, request_ies)
-        })
-    }
-
-    /// Report an exact split authentication/association timeout.
-    /// # Errors
-    /// Invalid timeout phase or insufficient output.
-    pub fn timeout(self, kind: MlmeFrame, peer: [u8; 6], output: Encoding<'_>) -> Result<Event> {
-        if !matches!(kind, MlmeFrame::Authentication | MlmeFrame::Association) {
-            return Err(Error::INVALID);
-        }
-        self.event(kind.command(), output, |a| {
-            a.push(u::NL80211_ATTR_MAC, &peer)?;
-            a.flag(u::NL80211_ATTR_TIMED_OUT)
-        })
-    }
-
-    /// Report a combined connection result or roam.
-    /// # Errors
-    /// Duplicate/reserved link ID or insufficient output.
-    pub fn connection(self, result: Connection<'_>, output: Encoding<'_>) -> Result<Event> {
-        let mut mask = 0u16;
-        for l in result.links {
-            if l.id >= 15 || mask & (1 << l.id) != 0 {
-                return Err(Error::INVALID);
-            }
-            mask |= 1 << l.id;
-        }
-        if result.roam && (result.status != ConnectStatus::Status(0) || result.peer.is_none()) {
-            return Err(Error::INVALID);
-        }
-        self.event(
-            if result.roam {
-                u::NL80211_CMD_ROAM
-            } else {
-                u::NL80211_CMD_CONNECT
-            },
-            output,
-            |a| {
-                if let Some(peer) = result.peer {
-                    a.push(u::NL80211_ATTR_MAC, &peer)?;
-                }
-                if !result.roam {
-                    let status = match result.status {
-                        ConnectStatus::Status(code) => code,
-                        ConnectStatus::Timeout(_) => 1,
-                    };
-                    a.u16(u::NL80211_ATTR_STATUS_CODE, status)?;
-                    if let ConnectStatus::Timeout(reason) = result.status {
-                        a.flag(u::NL80211_ATTR_TIMED_OUT)?;
-                        a.u32(u::NL80211_ATTR_TIMEOUT_REASON, reason)?;
-                    }
-                }
-                optional(a, u::NL80211_ATTR_REQ_IE, result.request_ies)?;
-                optional(a, u::NL80211_ATTR_RESP_IE, result.response_ies)?;
-                if !result.links.is_empty() {
-                    a.nest(u::NL80211_ATTR_MLO_LINKS | NEST, |list| {
-                        for (i, l) in result.links.iter().enumerate() {
-                            list.nest(
-                                u16::try_from(i + 1).map_err(|_| WireError::AttributeLength)?
-                                    | NEST,
-                                |a| {
-                                    a.u8(u::NL80211_ATTR_MLO_LINK_ID, l.id)?;
-                                    if let Some(address) = l.address {
-                                        a.push(u::NL80211_ATTR_MAC, &address)?;
-                                    }
-                                    if let Some(bssid) = l.bssid {
-                                        a.push(u::NL80211_ATTR_BSSID, &bssid)?;
-                                    }
-                                    a.u16(u::NL80211_ATTR_STATUS_CODE, l.status)
-                                },
-                            )?;
-                        }
-                        Ok(())
-                    })?;
-                }
-                Ok(())
-            },
-        )
-    }
-
-    /// Report terminal disconnect after exact owner retirement.
-    /// # Errors
-    /// Insufficient output.
-    pub fn disconnected(
-        self,
-        reason: u16,
-        from_ap: bool,
-        ies: Option<&[u8]>,
-        output: Encoding<'_>,
-    ) -> Result<Event> {
-        self.event(u::NL80211_CMD_DISCONNECT, output, |a| {
-            if reason != 0 {
-                a.u16(u::NL80211_ATTR_REASON_CODE, reason)?;
-            }
-            if from_ap {
-                a.flag(u::NL80211_ATTR_DISCONNECTED_BY_AP)?;
-            }
-            optional(a, u::NL80211_ATTR_IE, ies)
-        })
-    }
-
-    /// Report controlled port authorization after hardware acknowledgement.
-    /// # Errors
-    /// Insufficient output.
-    pub fn authorized(self, peer: [u8; 6], output: Encoding<'_>) -> Result<Event> {
-        self.event(u::NL80211_CMD_PORT_AUTHORIZED, output, |a| {
-            a.push(u::NL80211_ATTR_MAC, &peer)
-        })
-    }
-
-    /// Request external auth from the original live socket, never a new
-    /// socket reusing the numeric port ID.
-    /// # Errors
-    /// Foreign namespace or insufficient output.
-    pub fn external_auth(self, request: ExternalAuth<'_>, output: Encoding<'_>) -> Result<Event> {
-        if request.socket.namespace != self.namespace || request.action > 1 {
-            return Err(Error::INVALID);
-        }
-        let length = message(output, u::NL80211_CMD_EXTERNAL_AUTH, |a| {
-            netdev(a, self.wiphy, self.ifindex)?;
-            a.u32(u::NL80211_ATTR_EXTERNAL_AUTH_ACTION, request.action)?;
-            a.push(u::NL80211_ATTR_BSSID, &request.bssid)?;
-            a.push(u::NL80211_ATTR_SSID, request.ssid)?;
-            a.u32(u::NL80211_ATTR_AKM_SUITES, request.akm)
-        })?;
-        Ok(Event {
-            length,
-            destination: Destination::Unicast(request.socket),
-        })
-    }
-
-    /// Report actual AP station creation/deletion.
-    /// # Errors
-    /// Insufficient output.
-    pub fn peer(self, added: bool, peer: [u8; 6], output: Encoding<'_>) -> Result<Event> {
-        self.event(
-            if added {
-                u::NL80211_CMD_NEW_STATION
-            } else {
-                u::NL80211_CMD_DEL_STATION
-            },
-            output,
-            |a| a.push(u::NL80211_ATTR_MAC, &peer),
-        )
-    }
-
-    /// Report actual channel switch or its announcement.
-    /// # Errors
-    /// Invalid channel or insufficient output.
-    pub fn channel_switch(
-        self,
-        link: LinkTarget,
-        def: ChannelDef,
-        count: Option<u8>,
-        output: Encoding<'_>,
-    ) -> Result<Event> {
-        let command = if count.is_some() {
-            u::NL80211_CMD_CH_SWITCH_STARTED_NOTIFY
-        } else {
-            u::NL80211_CMD_CH_SWITCH_NOTIFY
-        };
-        self.event(command, output, |a| {
-            channel(a, def)?;
-            if let Some(id) = link.number() {
-                a.u8(u::NL80211_ATTR_MLO_LINK_ID, id)?;
-            }
-            if let Some(count) = count {
-                a.u32(u::NL80211_ATTR_CH_SWITCH_COUNT, u32::from(count))?;
-            }
-            Ok(())
         })
     }
 }

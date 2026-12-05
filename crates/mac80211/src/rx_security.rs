@@ -497,18 +497,6 @@ impl<K, A, const D: usize> core::fmt::Debug for KeyTable<K, A, D> {
     }
 }
 
-// Compare every byte, including when a key differs in its first octet.
-// Key owners may reside in kernel secure storage; never copy them into
-// a debug representation. Do not rely on a probabilistic fingerprint.
-fn equal(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-            == 0
-}
-
 /// Data-key table: one replay counter per traffic domain.
 pub type Keys<K> = KeyTable<K, Algorithm, DOMAINS>;
 /// BIP table: one receive IPN and one host transmit IPN per key.
@@ -587,13 +575,11 @@ impl Suite for Algorithm {
         if self == Self::Tkip { UNSEEN } else { 0 }
     }
     fn equivalent(self, scope: Scope, receive_only: bool, a: &[u8], b: &[u8]) -> bool {
-        equal(a, b)
-            || (receive_only
-                && matches!(scope, Scope::Group { .. })
-                && self == Self::Tkip
-                && a.get(24..)
-                    .zip(b.get(24..))
-                    .is_some_and(|(a, b)| equal(a, b)))
+        if receive_only && matches!(scope, Scope::Group { .. }) && self == Self::Tkip {
+            a.len() == 32 && b.len() == 32 && crate::crypto::equal(&a[24..], &b[24..])
+        } else {
+            crate::crypto::equal(a, b)
+        }
     }
     fn domain(self, traffic: Traffic) -> Result<usize, Error> {
         if matches!((self, traffic), (Self::Tkip, Traffic::Management)) {
@@ -630,7 +616,7 @@ impl Suite for BipAlgorithm {
         0
     }
     fn equivalent(self, _: Scope, _: bool, a: &[u8], b: &[u8]) -> bool {
-        equal(a, b)
+        crate::crypto::equal(a, b)
     }
     fn domain(self, traffic: Traffic) -> Result<usize, Error> {
         if traffic == Traffic::Management {
@@ -1254,7 +1240,7 @@ impl<K: AsRef<[u8]>, A: Suite, const D: usize> KeyTable<K, A, D> {
             .filter_map(|(i, slot)| slot.as_ref().map(|record| (i, record)))
         {
             let previous = record.material.as_ref();
-            if equal(temporal, &previous[..record.algorithm.temporal_bytes()]) {
+            if crate::crypto::equal(temporal, &previous[..record.algorithm.temporal_bytes()]) {
                 if other == slot
                     && record.algorithm == algorithm
                     && algorithm.equivalent(self.scope, self.receive_only, material, previous)

@@ -14,18 +14,24 @@ pub(super) struct Michael {
 }
 
 impl Michael {
-    pub(super) fn new(key: [u8; 8], addresses: Addresses, priority: u8) -> Self {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "borrow key material rather than copying the secret"
+    )]
+    pub(super) const fn new(key: &[u8; 8]) -> Self {
         let (words, _) = key.as_chunks::<4>();
-        let mut state = Self {
+        Self {
             left: u32::from_le_bytes(words[0]),
             right: u32::from_le_bytes(words[1]),
             partial: [0; 4],
             used: 0,
-        };
-        state.update(&addresses.destination);
-        state.update(&addresses.source);
-        state.update(&[priority, 0, 0, 0]);
-        state
+        }
+    }
+
+    pub(super) fn start(&mut self, addresses: Addresses, priority: u8) {
+        self.update(&addresses.destination);
+        self.update(&addresses.source);
+        self.update(&[priority, 0, 0, 0]);
     }
 
     const fn block(&mut self, word: u32) {
@@ -61,7 +67,7 @@ impl Michael {
         self.used = tail.len();
     }
 
-    pub(super) fn finish(mut self) -> [u8; 8] {
+    pub(super) fn finish(&mut self) -> [u8; 8] {
         self.partial[self.used] = 0x5a;
         self.block(u32::from_le_bytes(self.partial));
         self.block(0);
@@ -69,5 +75,14 @@ impl Michael {
         result[..4].copy_from_slice(&self.left.to_le_bytes());
         result[4..].copy_from_slice(&self.right.to_le_bytes());
         result
+    }
+}
+
+impl Drop for Michael {
+    fn drop(&mut self) {
+        use crate::crypto::secret::erase;
+        erase(core::slice::from_mut(&mut self.left));
+        erase(core::slice::from_mut(&mut self.right));
+        erase(&mut self.partial);
     }
 }
