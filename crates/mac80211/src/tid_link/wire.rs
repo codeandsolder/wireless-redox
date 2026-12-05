@@ -2,11 +2,14 @@
 //! Checked TTLM extension payload (excluding the extension identifier).
 
 use core::num::NonZeroU16;
+use wireless_ieee80211::element::{Element as Ie, ElementId};
 
-/// The eight QoS data traffic identifiers.
+/// The eight `QoS` data traffic identifiers.
 pub const TIDS: usize = 8;
 /// Valid MLD link ID bits; ID 15 is reserved.
 pub const LINK_MASK: u16 = 0x7fff;
+/// Extension element identifier for TID-to-link mapping.
+pub const EXTENSION_ID: u8 = 109;
 /// Longest TTLM payload.
 pub const MAX_LEN: usize = 23;
 
@@ -31,13 +34,13 @@ impl Direction {
     }
 
     /// Whether this includes downlink traffic.
-    #[must_use]
+    #[must_use = "use the decoded mapping field"]
     pub const fn downlink(self) -> bool {
         !matches!(self, Self::Uplink)
     }
 
     /// Whether this includes uplink traffic.
-    #[must_use]
+    #[must_use = "use the decoded mapping field"]
     pub const fn uplink(self) -> bool {
         !matches!(self, Self::Downlink)
     }
@@ -66,6 +69,8 @@ pub enum Mapping {
 pub enum WireError {
     /// Truncated field.
     Truncated,
+    /// Not a TTLM extension element.
+    Identifier,
     /// Reserved direction or control bits.
     Control,
     /// Zero, reserved, or too-wide link bitmap.
@@ -121,6 +126,35 @@ impl Element {
             switch,
             duration,
         })
+    }
+
+    /// Decode a borrowed extension element from the shared IE iterator.
+    ///
+    /// # Errors
+    /// Wrong identifier or malformed mapping payload.
+    pub fn from_ie(element: Ie<'_>) -> Result<Self, WireError> {
+        if element.id != ElementId::Extension(EXTENSION_ID) {
+            return Err(WireError::Identifier);
+        }
+        Self::decode(element.payload)
+    }
+
+    /// Encode the complete information element including identifier and length.
+    ///
+    /// # Errors
+    /// Insufficient output space; output remains unchanged.
+    pub fn encode_ie(self, output: &mut [u8]) -> Result<usize, WireError> {
+        let mut storage = [0; MAX_LEN + 3];
+        let payload = self.encode(&mut storage[3..])?;
+        storage[0] = 255;
+        storage[1] = u8::try_from(payload + 1).map_err(|_| WireError::Space)?;
+        storage[2] = EXTENSION_ID;
+        let length = payload + 3;
+        output
+            .get_mut(..length)
+            .ok_or(WireError::Space)?
+            .copy_from_slice(&storage[..length]);
+        Ok(length)
     }
 
     /// Decode exactly one payload.
@@ -187,31 +221,31 @@ impl Element {
     }
 
     /// Direction indicated on the wire.
-    #[must_use]
+    #[must_use = "use the decoded mapping field"]
     pub const fn direction(self) -> Direction {
         self.direction
     }
 
     /// Mapping with original presence information.
-    #[must_use]
+    #[must_use = "use the decoded mapping field"]
     pub const fn mapping(self) -> Mapping {
         self.mapping
     }
 
     /// Explicit bitmap width.
-    #[must_use]
+    #[must_use = "use the decoded mapping field"]
     pub const fn width(self) -> Width {
         self.width
     }
 
     /// Optional switch time, TSF bits 10 through 25.
-    #[must_use]
+    #[must_use = "use the decoded mapping field"]
     pub const fn switch(self) -> Option<u16> {
         self.switch
     }
 
     /// Optional expected duration in TU.
-    #[must_use]
+    #[must_use = "use the decoded mapping field"]
     pub const fn duration(self) -> Option<u32> {
         self.duration
     }

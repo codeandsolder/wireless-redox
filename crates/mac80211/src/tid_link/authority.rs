@@ -26,6 +26,46 @@ pub struct BssTime {
     pub stamp: Stamp,
 }
 
+/// A qualified correlation interval in one BSS TSF domain.
+///
+/// The earliest possible TSF must be used for activation, and the latest
+/// possible TSF for checking whether old permissions may still be used.
+/// Construct from a fresh clock correlation at the publication boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimeWindow {
+    earliest: BssTime,
+    latest: u64,
+}
+
+impl TimeWindow {
+    /// An exact observed time, without correlation uncertainty.
+    #[must_use = "use the qualified time interval"]
+    pub const fn exact(time: BssTime) -> Self {
+        Self {
+            earliest: time,
+            latest: time.stamp.ticks,
+        }
+    }
+
+    /// A closed forward interval with an unambiguous wrap-safe extent.
+    ///
+    /// # Errors
+    /// Different clocks/link incarnations, or an ambiguous interval.
+    pub fn new(earliest: BssTime, latest: BssTime) -> Result<Self, Error> {
+        if earliest.id != latest.id
+            || earliest.incarnation != latest.incarnation
+            || earliest.stamp.clock != latest.stamp.clock
+            || latest.stamp.ticks.wrapping_sub(earliest.stamp.ticks) >= 1 << 63
+        {
+            return Err(Error::Time);
+        }
+        Ok(Self {
+            earliest,
+            latest: latest.stamp.ticks,
+        })
+    }
+}
+
 /// A complete directional map.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Links {
@@ -42,7 +82,7 @@ impl Links {
     }
 
     /// The links for this TID and direction. Both means intersection.
-    #[must_use]
+    #[must_use = "use the qualified mapping result"]
     pub fn mask(self, direction: Direction, tid: u8) -> Option<u16> {
         let tid = usize::from(tid);
         let down = *self.down.get(tid)?;
@@ -227,18 +267,16 @@ pub fn switch_time(beacon: BssTime, partial: u16) -> Result<BssTime, Error> {
     Ok(offset(beacon, base.wrapping_add(u64::from(delta) * 1024)))
 }
 
-fn offset(mut source: BssTime, ticks: u64) -> BssTime {
+const fn offset(mut source: BssTime, ticks: u64) -> BssTime {
     source.stamp.ticks = ticks;
     source
 }
 
-fn expiry(source: BssTime, duration: Option<u32>) -> Option<BssTime> {
-    duration.map(|tu| {
-        offset(
-            source,
-            source.stamp.ticks.wrapping_add(u64::from(tu) * 1024),
-        )
-    })
+const fn expiry(source: BssTime, duration: u32) -> BssTime {
+    offset(
+        source,
+        source.stamp.ticks.wrapping_add(duration as u64 * 1024),
+    )
 }
 
 fn reached(now: BssTime, deadline: BssTime) -> Result<bool, Error> {
@@ -248,7 +286,11 @@ fn reached(now: BssTime, deadline: BssTime) -> Result<bool, Error> {
     {
         return Err(Error::Time);
     }
-    Ok(now.stamp.ticks.wrapping_sub(deadline.stamp.ticks) < (1 << 63))
+    let delta = now.stamp.ticks.wrapping_sub(deadline.stamp.ticks);
+    if delta == 1 << 63 {
+        return Err(Error::Time);
+    }
+    Ok(delta < 1 << 63)
 }
 
 /// Association-scoped mapping authority, serialized by the MAC owner.
@@ -256,7 +298,7 @@ fn reached(now: BssTime, deadline: BssTime) -> Result<bool, Error> {
 /// Setup identities are immutable. Replacing/reusing a link incarnation
 /// requires a fresh association authority after fencing old publications.
 /// This state does not establish hardware residency or retire packet owners.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Authority {
     association: NonZeroU64,
     serial: u64,
@@ -276,7 +318,7 @@ impl Authority {
     ///
     /// # Errors
     /// Empty setup, reused link identity or non-TSF clock.
-    pub fn new(association: NonZeroU64, links: [Option<Link>; 15]) -> Result<Self, Error> {
+    pub fn new(association: NonZeroU64, links: &[Option<Link>; 15]) -> Result<Self, Error> {
         let mut setup = 0;
         for (id, link) in links.iter().enumerate() {
             if let Some(link) = link {
@@ -284,7 +326,7 @@ impl Authority {
                     || links[..id]
                         .iter()
                         .flatten()
-                        .any(|old| old.incarnation == link.incarnation || old.clock == link.clock)
+                        .any(|old| old.incarnation == link.incarnation)
                 {
                     return Err(Error::Identity);
                 }
@@ -297,7 +339,7 @@ impl Authority {
         Ok(Self {
             association,
             serial: 0,
-            links,
+            links: *links,
             setup,
             disabled: 0,
             observed: [None; 15],
@@ -310,12 +352,46 @@ impl Authority {
     }
 
     /// Current exact revision.
-    #[must_use]
+    #[must_use = "use the qualified mapping result"]
     pub const fn revision(&self) -> Revision {
         Revision {
             association: self.association,
             serial: self.serial,
         }
+    }
+
+    const fn candidate(&self) -> Self {
+        Self {
+            association: self.association,
+            serial: self.serial,
+            links: self.links,
+            setup: self.setup,
+            disabled: self.disabled,
+            observed: self.observed,
+            advertised: self.advertised,
+            expires: self.expires,
+            future: self.future,
+            negotiated: self.negotiated,
+            pending: self.pending,
+        }
+    }
+
+    fn observe_times(&mut self, times: &[TimeWindow]) -> Result<(), Error> {
+        let mut seen = 0u16;
+        for window in times {
+            let time = window.earliest;
+            self.check_time(time)?;
+            let bit = 1 << time.id;
+            if seen & bit != 0 {
+                return Err(Error::Time);
+            }
+            seen |= bit;
+        }
+        for window in times {
+            let time = window.earliest;
+            self.observed[usize::from(time.id)] = Some(time.stamp.ticks);
+        }
+        Ok(())
     }
 
     fn bump(&mut self) -> Result<(), Error> {
@@ -347,13 +423,18 @@ impl Authority {
         Ok(())
     }
 
-    fn sample(&self, deadline: BssTime, times: &[BssTime]) -> Result<bool, Error> {
-        let time = times
+    fn sample(&self, deadline: BssTime, times: &[TimeWindow], latest: bool) -> Result<bool, Error> {
+        let window = times
             .iter()
-            .find(|time| time.id == deadline.id)
+            .find(|window| window.earliest.id == deadline.id)
             .ok_or(Error::Time)?;
-        self.check_time(*time)?;
-        reached(*time, deadline)
+        self.check_time(window.earliest)?;
+        let time = if latest {
+            offset(window.earliest, window.latest)
+        } else {
+            window.earliest
+        };
+        reached(time, deadline)
     }
 
     fn replace_advertised(&mut self, map: Links, expires: Option<BssTime>) {
@@ -378,7 +459,7 @@ impl Authority {
         if elements.len() > 2 {
             return Err(Error::Elements);
         }
-        let mut next = self.clone();
+        let mut next = self.candidate();
         let mut current = Group::default();
         for element in elements
             .iter()
@@ -388,7 +469,10 @@ impl Authority {
             current.push(element, self.setup, Links::default_map(self.setup), true)?;
         }
         if let Some(map) = current.complete()? {
-            next.replace_advertised(map, expiry(beacon, current.duration));
+            next.replace_advertised(
+                map,
+                current.duration.map(|duration| expiry(beacon, duration)),
+            );
         } else if elements.is_empty() {
             next.replace_advertised(Links::default_map(self.setup), None);
         }
@@ -406,7 +490,7 @@ impl Authority {
                 Some(Future {
                     map,
                     switch,
-                    expiry: expiry(switch, future.duration),
+                    expiry: future.duration.map(|duration| expiry(switch, duration)),
                 })
             }
             _ => None,
@@ -424,7 +508,8 @@ impl Authority {
     }
 
     /// Current future-switch and expiry deadlines, respectively.
-    #[must_use]
+    /// Refresh timer tickets after any revision change.
+    #[must_use = "use the qualified mapping result"]
     pub fn deadlines(&self) -> [Option<Deadline>; 2] {
         let deadline = |at| Deadline {
             at,
@@ -436,31 +521,42 @@ impl Authority {
         ]
     }
 
-    /// Advance due work using qualified samples in every relevant BSS clock.
-    /// Expiry restores default; a due future switch supersedes the old map.
+    /// Inspect the planned map for hardware preparation, not publication.
+    /// The map is usable only after its deadline and the independent driver,
+    /// residency and regulatory checks succeed.
+    ///
+    /// # Errors
+    /// The deadline no longer belongs to the current future mapping.
+    pub fn planned(&self, deadline: Deadline) -> Result<Links, Error> {
+        self.future
+            .filter(|future| deadline.revision == self.revision() && deadline.at == future.switch)
+            .map(|future| future.map)
+            .ok_or(Error::Stale)
+    }
+
+    /// Advance work only when the earliest possible TSF has reached its
+    /// deadline. Expiry restores default; a due future switch supersedes
+    /// the old map. An interval crossing a deadline cannot activate it.
     ///
     /// # Errors
     /// Stale callback, missing/invalid clock evidence or revision exhaustion.
-    pub fn advance(&mut self, revision: Revision, times: &[BssTime]) -> Result<Revision, Error> {
+    pub fn advance(&mut self, revision: Revision, times: &[TimeWindow]) -> Result<Revision, Error> {
         if revision != self.revision() {
             return Err(Error::Stale);
         }
-        let mut next = self.clone();
-        if let Some(future) = self.future {
-            if self.sample(future.switch, times)? {
-                next.future = None;
-                next.replace_advertised(future.map, future.expiry);
-            }
+        let mut next = self.candidate();
+        if let Some(future) = self.future
+            && self.sample(future.switch, times, false)?
+        {
+            next.future = None;
+            next.replace_advertised(future.map, future.expiry);
         }
-        if let Some(expires) = next.expires {
-            if self.sample(expires, times)? {
-                next.replace_advertised(Links::default_map(self.setup), None);
-            }
+        if let Some(expires) = next.expires
+            && self.sample(expires, times, false)?
+        {
+            next.replace_advertised(Links::default_map(self.setup), None);
         }
-        for time in times {
-            next.check_time(*time)?;
-            next.observed[usize::from(time.id)] = Some(time.stamp.ticks);
-        }
+        next.observe_times(times)?;
         if next.advertised != self.advertised
             || next.expires != self.expires
             || next.future != self.future
@@ -519,11 +615,8 @@ impl Authority {
             }
             group.push(element, self.setup, base, false)?;
         }
-        let map = group
-            .complete()?
-            .ok_or(Error::Elements)?
-            .intersect(self.advertised);
-        if !map.covers() {
+        let map = group.complete()?.ok_or(Error::Elements)?;
+        if !map.intersect(self.advertised).covers() {
             return Err(Error::Coverage);
         }
         self.bump()?;
@@ -533,6 +626,18 @@ impl Authority {
         };
         self.pending = Some(Pending { id, map });
         Ok(id)
+    }
+
+    /// Complete proposed mapping for the exact pending peer negotiation.
+    /// This is not a publication permit or firmware acknowledgment.
+    ///
+    /// # Errors
+    /// Superseded or completed negotiation.
+    pub fn proposed(&self, id: Negotiation) -> Result<Links, Error> {
+        self.pending
+            .filter(|pending| pending.id == id)
+            .map(|pending| pending.map)
+            .ok_or(Error::Stale)
     }
 
     /// Resolve the exact negotiation. An uncertain peer outcome cannot
@@ -571,23 +676,33 @@ impl Authority {
         Ok(())
     }
 
-    /// Current protocol/residency mask. A due deadline blocks use of stale
-    /// state, even if its timer has not run. Missing BSS clock evidence
-    /// cannot authorize timed traffic. Disabled links are never substituted.
+    /// Current protocol/residency mask. The latest possible TSF crossing a
+    /// deadline blocks use of stale state, even if its timer has not run.
+    /// Missing BSS clock evidence cannot authorize timed traffic. Disabled
+    /// links are never substituted. Supply fresh correlation at each call.
     ///
     /// # Errors
     /// Missing time evidence, due mapping transition or invalid TID.
-    pub fn allowed(&self, direction: Direction, tid: u8, times: &[BssTime]) -> Result<u16, Error> {
+    pub fn allowed(
+        &mut self,
+        direction: Direction,
+        tid: u8,
+        times: &[TimeWindow],
+    ) -> Result<u16, Error> {
+        self.observe_times(times)?;
         for deadline in self.deadlines().into_iter().flatten() {
-            if self.sample(deadline.at, times)? {
+            if self.sample(deadline.at, times, true)? {
                 return Err(Error::Due);
             }
         }
-        let mut map = self.negotiated.unwrap_or(self.advertised);
-        if let Some(pending) = self.pending {
-            map = map.intersect(pending.map);
+        let mut mask = self.advertised.mask(direction, tid).ok_or(Error::Denied)?;
+        if let Some(map) = self.negotiated {
+            mask &= map.mask(direction, tid).ok_or(Error::Denied)?;
         }
-        Ok(map.mask(direction, tid).ok_or(Error::Denied)? & !self.disabled & LINK_MASK)
+        if let Some(pending) = self.pending {
+            mask &= pending.map.mask(direction, tid).ok_or(Error::Denied)?;
+        }
+        Ok(mask & !self.disabled & LINK_MASK)
     }
 
     /// Check a particular link before staging a publication.
@@ -595,12 +710,12 @@ impl Authority {
     /// # Errors
     /// Invalid identity or unavailable permission.
     pub fn permit(
-        &self,
+        &mut self,
         id: u8,
         incarnation: NonZeroU64,
         direction: Direction,
         tid: u8,
-        times: &[BssTime],
+        times: &[TimeWindow],
     ) -> Result<Permit, Error> {
         self.link(id, incarnation)?;
         if self.allowed(direction, tid, times)? & (1 << id) == 0 {
@@ -620,7 +735,7 @@ impl Authority {
     ///
     /// # Errors
     /// Stale permit, missing time or unavailable link.
-    pub fn validate(&self, permit: Permit, times: &[BssTime]) -> Result<(), Error> {
+    pub fn validate(&mut self, permit: Permit, times: &[TimeWindow]) -> Result<(), Error> {
         if permit.revision != self.revision() {
             return Err(Error::Stale);
         }

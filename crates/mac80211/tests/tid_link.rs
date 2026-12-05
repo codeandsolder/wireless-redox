@@ -4,54 +4,73 @@ use wireless_mac80211::{
     telemetry::{Clock, Stamp},
     tid_link::{
         Authority, BssTime, Direction, Element, Error, Link, MAX_LEN, Mapping, Outcome, TIDS,
-        Width, WireError, switch_time,
+        TimeWindow, Width, WireError, switch_time,
     },
 };
 
-fn nz(value: u64) -> NonZeroU64 {
-    NonZeroU64::new(value).unwrap()
+fn check<T, E: core::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
+    result.map_err(|error| format!("{error:?}"))
 }
-fn link(id: u8) -> Link {
-    Link {
-        incarnation: nz(100 + u64::from(id)),
-        clock: Clock {
-            domain: nz(200 + u64::from(id)),
-            hz: nz(1_000_000),
-        },
+const fn nz(value: u64) -> Result<NonZeroU64, &'static str> {
+    match NonZeroU64::new(value) {
+        Some(value) => Ok(value),
+        None => Err("zero identity"),
     }
 }
-fn time(id: u8, ticks: u64) -> BssTime {
-    let link = link(id);
-    BssTime {
+fn link(id: u8) -> Result<Link, String> {
+    Ok(Link {
+        incarnation: nz(100 + u64::from(id))?,
+        clock: Clock {
+            domain: nz(200 + u64::from(id))?,
+            hz: nz(1_000_000)?,
+        },
+    })
+}
+fn time(id: u8, ticks: u64) -> Result<BssTime, String> {
+    let link = link(id)?;
+    Ok(BssTime {
         id,
         incarnation: link.incarnation,
         stamp: Stamp {
             clock: link.clock,
             ticks,
         },
-    }
+    })
 }
-fn authority() -> Authority {
+fn window(id: u8, ticks: u64) -> Result<TimeWindow, String> {
+    Ok(TimeWindow::exact(time(id, ticks)?))
+}
+fn authority() -> Result<Authority, String> {
     let mut links = [None; 15];
     for id in [0, 1, 8] {
-        links[usize::from(id)] = Some(link(id));
+        links[usize::from(id)] = Some(link(id)?);
     }
-    Authority::new(nz(1), links).unwrap()
+    check(Authority::new(nz(1)?, &links))
 }
-fn element(direction: Direction, mask: u16, switch: Option<u16>, duration: Option<u32>) -> Element {
-    Element::new(
+fn element(
+    direction: Direction,
+    mask: u16,
+    switch: Option<u16>,
+    duration: Option<u32>,
+) -> Result<Element, String> {
+    check(Element::new(
         direction,
         Mapping::Explicit([NonZeroU16::new(mask); TIDS]),
         Width::Two,
         switch,
         duration,
-    )
-    .unwrap()
+    ))
 }
-fn sparse(direction: Direction, tid: usize, mask: u16) -> Element {
+fn sparse(direction: Direction, tid: usize, mask: u16) -> Result<Element, String> {
     let mut maps = [None; TIDS];
     maps[tid] = NonZeroU16::new(mask);
-    Element::new(direction, Mapping::Explicit(maps), Width::Two, None, None).unwrap()
+    check(Element::new(
+        direction,
+        Mapping::Explicit(maps),
+        Width::Two,
+        None,
+        None,
+    ))
 }
 
 #[test]
@@ -138,84 +157,102 @@ fn default_has_no_presence_and_bad_fields_do_not_alias() {
 }
 
 #[test]
-fn timed_switch_wrap_expiry_and_stale_permits() {
-    let mut owner = authority();
-    let beacon = time(0, 65535 * 1024 + 500);
+fn timed_switch_wrap_expiry_and_stale_permits() -> Result<(), String> {
+    let mut owner = authority()?;
+    let beacon = time(0, 65535 * 1024 + 500)?;
     let at = 65536 * 1024;
     let old = owner
-        .permit(1, link(1).incarnation, Direction::Uplink, 0, &[])
+        .permit(1, link(1)?.incarnation, Direction::Uplink, 0, &[])
         .unwrap();
     let revision = owner
-        .advertise(beacon, &[element(Direction::Both, 1, Some(0), Some(3))])
+        .advertise(beacon, &[element(Direction::Both, 1, Some(0), Some(3))?])
         .unwrap();
-    assert_eq!(owner.deadlines()[0].unwrap().at, time(0, at));
-    assert_eq!(owner.validate(old, &[beacon]), Err(Error::Stale));
+    assert_eq!(owner.deadlines()[0].unwrap().at, time(0, at)?);
+    assert_eq!(
+        owner.validate(old, &[TimeWindow::exact(beacon)]),
+        Err(Error::Stale)
+    );
     assert_eq!(owner.allowed(Direction::Uplink, 0, &[]), Err(Error::Time));
     assert_eq!(
-        owner.allowed(Direction::Uplink, 0, &[time(1, at - 1)]),
+        owner.allowed(Direction::Uplink, 0, &[window(1, at - 1)?]),
         Err(Error::Time)
     );
     assert_eq!(
-        owner.allowed(Direction::Uplink, 0, &[time(0, at - 1)]),
+        owner.allowed(Direction::Uplink, 0, &[window(0, at - 1)?]),
         Ok(0x103)
     );
     assert_eq!(
-        owner.allowed(Direction::Uplink, 0, &[time(0, at)]),
+        owner.allowed(Direction::Uplink, 0, &[window(0, at)?]),
         Err(Error::Due)
     );
-    let next = owner.advance(revision, &[time(0, at)]).unwrap();
-    assert_eq!(owner.allowed(Direction::Uplink, 0, &[time(0, at)]), Ok(1));
-    assert_eq!(owner.advance(revision, &[time(0, at)]), Err(Error::Stale));
-    assert_eq!(owner.deadlines()[1].unwrap().at, time(0, at + 3 * 1024));
     assert_eq!(
-        owner.allowed(Direction::Uplink, 0, &[time(0, at + 3 * 1024)]),
+        owner.allowed(Direction::Uplink, 0, &[window(0, at - 1)?]),
+        Err(Error::Time)
+    );
+    let next = owner.advance(revision, &[window(0, at)?]).unwrap();
+    assert_eq!(
+        owner.allowed(Direction::Uplink, 0, &[window(0, at)?]),
+        Ok(1)
+    );
+    assert_eq!(
+        owner.advance(revision, &[window(0, at)?]),
+        Err(Error::Stale)
+    );
+    assert_eq!(owner.deadlines()[1].unwrap().at, time(0, at + 3 * 1024)?);
+    assert_eq!(
+        owner.allowed(Direction::Uplink, 0, &[window(0, at + 3 * 1024)?]),
         Err(Error::Due)
     );
-    owner.advance(next, &[time(0, at + 3 * 1024)]).unwrap();
+    owner.advance(next, &[window(0, at + 3 * 1024)?]).unwrap();
     assert_eq!(owner.allowed(Direction::Uplink, 0, &[]), Ok(0x103));
+    Ok(())
 }
 
 #[test]
-fn supersede_cancel_and_current_future_coexist() {
-    let mut owner = authority();
+fn supersede_cancel_and_current_future_coexist() -> Result<(), String> {
+    let mut owner = authority()?;
     let first = owner
         .advertise(
-            time(0, 1024),
+            time(0, 1024)?,
             &[
-                element(Direction::Both, 3, None, None),
-                element(Direction::Both, 0x100, Some(6), None),
+                element(Direction::Both, 3, None, None)?,
+                element(Direction::Both, 0x100, Some(6), None)?,
             ],
         )
         .unwrap();
     assert_eq!(
-        owner.allowed(Direction::Downlink, 7, &[time(0, 2048)]),
+        owner.allowed(Direction::Downlink, 7, &[window(0, 2048)?]),
         Ok(3)
     );
     let second = owner
-        .advertise(time(0, 2048), &[element(Direction::Both, 3, None, None)])
+        .advertise(time(0, 2048)?, &[element(Direction::Both, 3, None, None)?])
         .unwrap();
     assert_ne!(first, second);
-    assert_eq!(owner.advance(first, &[time(0, 6144)]), Err(Error::Stale));
+    assert_eq!(owner.advance(first, &[window(0, 6144)?]), Err(Error::Stale));
     assert_eq!(owner.allowed(Direction::Downlink, 7, &[]), Ok(3));
-    assert_eq!(owner.advertise(time(0, 1024), &[]), Err(Error::Time));
-    owner.advertise(time(0, 3072), &[]).unwrap();
+    assert_eq!(owner.advertise(time(0, 1024)?, &[]), Err(Error::Time));
+    owner.advertise(time(0, 3072)?, &[]).unwrap();
     assert_eq!(owner.allowed(Direction::Downlink, 7, &[]), Ok(0x103));
-    assert_eq!(switch_time(time(0, 10 * 1024), 9), Err(Error::Time));
+    assert_eq!(switch_time(time(0, 10 * 1024)?, 9), Err(Error::Time));
     assert_eq!(
-        switch_time(time(0, u64::MAX - 511), 0).unwrap().stamp.ticks,
+        switch_time(time(0, u64::MAX - 511)?, 0)
+            .unwrap()
+            .stamp
+            .ticks,
         0
     );
+    Ok(())
 }
 
 #[test]
-fn negotiated_sparse_directions_and_uncertain_outcomes() {
-    let mut owner = authority();
+fn negotiated_sparse_directions_and_uncertain_outcomes() -> Result<(), String> {
+    let mut owner = authority()?;
     let pending = owner
         .negotiate(
             1,
             &[
-                sparse(Direction::Downlink, 7, 1),
-                sparse(Direction::Uplink, 7, 2),
+                sparse(Direction::Downlink, 7, 1)?,
+                sparse(Direction::Uplink, 7, 2)?,
             ],
         )
         .unwrap();
@@ -225,12 +262,12 @@ fn negotiated_sparse_directions_and_uncertain_outcomes() {
     assert_eq!(owner.allowed(Direction::Both, 0, &[]), Ok(0x103));
     owner.finish(pending, Outcome::Unknown).unwrap();
     assert_eq!(
-        owner.negotiate(2, &[sparse(Direction::Both, 0, 1)]),
+        owner.negotiate(2, &[sparse(Direction::Both, 0, 1)?]),
         Err(Error::Busy)
     );
     owner.finish(pending, Outcome::Accepted).unwrap();
     let other = owner
-        .negotiate(1, &[sparse(Direction::Uplink, 7, 1)])
+        .negotiate(1, &[sparse(Direction::Uplink, 7, 1)?])
         .unwrap();
     assert_eq!(owner.allowed(Direction::Uplink, 7, &[]), Ok(0));
     assert_eq!(owner.finish(pending, Outcome::Accepted), Err(Error::Stale));
@@ -238,35 +275,135 @@ fn negotiated_sparse_directions_and_uncertain_outcomes() {
     assert_eq!(owner.allowed(Direction::Uplink, 7, &[]), Ok(2));
     owner.teardown(owner.revision()).unwrap();
     assert_eq!(owner.allowed(Direction::Uplink, 7, &[]), Ok(0x103));
+    Ok(())
 }
 
 #[test]
-fn coverage_identity_and_disabled_links_are_transactional() {
-    let mut owner = authority();
+fn coverage_identity_and_disabled_links_are_transactional() -> Result<(), String> {
+    let mut owner = authority()?;
     let revision = owner.revision();
     assert_eq!(
-        owner.advertise(time(0, 0), &[element(Direction::Both, 4, None, None)]),
+        owner.advertise(time(0, 0)?, &[element(Direction::Both, 4, None, None)?]),
         Err(Error::Coverage)
     );
     assert_eq!(
-        owner.negotiate(1, &[sparse(Direction::Both, 1, 4)]),
+        owner.negotiate(1, &[sparse(Direction::Both, 1, 4)?]),
         Err(Error::Coverage)
     );
     assert_eq!(owner.revision(), revision);
     owner
-        .advertise(time(0, 1), &[element(Direction::Both, 1, None, None)])
+        .advertise(time(0, 1)?, &[element(Direction::Both, 1, None, None)?])
         .unwrap();
     let permit = owner
-        .permit(0, link(0).incarnation, Direction::Downlink, 0, &[])
+        .permit(0, link(0)?.incarnation, Direction::Downlink, 0, &[])
         .unwrap();
-    assert_eq!(owner.set_disabled(0, nz(1), true), Err(Error::Identity));
-    owner.set_disabled(0, link(0).incarnation, true).unwrap();
+    assert_eq!(owner.set_disabled(0, nz(1)?, true), Err(Error::Identity));
+    owner.set_disabled(0, link(0)?.incarnation, true).unwrap();
     assert_eq!(owner.validate(permit, &[]), Err(Error::Stale));
     assert_eq!(owner.allowed(Direction::Downlink, 0, &[]), Ok(0));
     assert_eq!(
-        owner.permit(1, link(1).incarnation, Direction::Downlink, 0, &[]),
+        owner.permit(1, link(1)?.incarnation, Direction::Downlink, 0, &[]),
         Err(Error::Denied)
     );
-    owner.set_disabled(0, link(0).incarnation, false).unwrap();
+    owner.set_disabled(0, link(0)?.incarnation, false).unwrap();
     assert_eq!(owner.allowed(Direction::Downlink, 0, &[]), Ok(1));
+    Ok(())
+}
+
+#[test]
+fn uncertainty_holds_old_and_new_permissions_until_switch_confirmed() -> Result<(), String> {
+    let mut owner = authority()?;
+    let at = 10 * 1024;
+    let revision =
+        check(owner.advertise(time(0, 0)?, &[element(Direction::Both, 1, Some(10), None)?]))?;
+    let before = check(TimeWindow::new(time(0, at - 5)?, time(0, at - 1)?))?;
+    let permit = check(owner.permit(1, link(1)?.incarnation, Direction::Uplink, 2, &[before]))?;
+    let crossing = check(TimeWindow::new(time(0, at - 2)?, time(0, at + 2)?))?;
+    assert_eq!(owner.validate(permit, &[crossing]), Err(Error::Due));
+    assert_eq!(owner.advance(revision, &[crossing]), Ok(revision));
+    assert_eq!(
+        owner.allowed(Direction::Uplink, 2, &[crossing]),
+        Err(Error::Due)
+    );
+    let after = check(TimeWindow::new(time(0, at)?, time(0, at + 5)?))?;
+    let advanced = check(owner.advance(revision, &[after]))?;
+    assert_ne!(advanced, revision);
+    assert_eq!(owner.allowed(Direction::Uplink, 2, &[after]), Ok(1));
+    assert_eq!(
+        owner.allowed(Direction::Uplink, 2, &[before]),
+        Err(Error::Time)
+    );
+    assert_eq!(
+        TimeWindow::new(time(0, at)?, time(1, at + 5)?),
+        Err(Error::Time)
+    );
+    assert_eq!(
+        TimeWindow::new(time(0, at)?, time(0, at - 1)?),
+        Err(Error::Time)
+    );
+    Ok(())
+}
+
+#[test]
+fn complete_information_element_uses_shared_parser() -> Result<(), String> {
+    use wireless_ieee80211::element::Elements;
+    let mapping = sparse(Direction::Uplink, 7, 0x100)?;
+    let mut buffer = [0xa5; MAX_LEN + 3];
+    let length = check(mapping.encode_ie(&mut buffer))?;
+    let mut elements = Elements::new(&buffer[..length]);
+    assert_eq!(
+        Element::from_ie(check(elements.next().ok_or("missing IE")?)?),
+        Ok(mapping)
+    );
+    assert!(elements.next().is_none());
+    let mut short = [0xa5; MAX_LEN + 3];
+    assert_eq!(
+        mapping.encode_ie(&mut short[..length - 1]),
+        Err(WireError::Space)
+    );
+    assert_eq!(short, [0xa5; MAX_LEN + 3]);
+    buffer[2] = 110;
+    assert_eq!(
+        Element::from_ie(check(
+            Elements::new(&buffer[..length])
+                .next()
+                .ok_or("missing IE")?
+        )?),
+        Err(WireError::Identifier)
+    );
+    Ok(())
+}
+
+#[test]
+fn distinct_clock_domains_and_exact_preparation_snapshot() -> Result<(), String> {
+    let mut owner = authority()?;
+    check(owner.advertise(time(0, 0)?, &[element(Direction::Both, 1, None, Some(10))?]))?;
+    let revision = check(owner.advertise(
+        time(1, 200 * 1024)?,
+        &[element(Direction::Both, 2, Some(205), None)?],
+    ))?;
+    let [Some(future), Some(expiry)] = owner.deadlines() else {
+        return Err("missing deadlines".into());
+    };
+    assert_eq!(future.at, time(1, 205 * 1024)?);
+    assert_eq!(expiry.at, time(0, 10 * 1024)?);
+    assert_eq!(
+        check(owner.planned(future))?.mask(Direction::Both, 0),
+        Some(2)
+    );
+    assert_eq!(
+        owner.allowed(Direction::Both, 0, &[window(1, 201 * 1024)?]),
+        Err(Error::Time)
+    );
+    let samples = [window(0, 2 * 1024)?, window(1, 202 * 1024)?];
+    assert_eq!(owner.allowed(Direction::Both, 0, &samples), Ok(1));
+    assert_eq!(
+        owner.allowed(Direction::Both, 0, &[samples[0], samples[0]]),
+        Err(Error::Time)
+    );
+    let advanced = check(owner.advance(revision, &[window(1, 205 * 1024)?]))?;
+    assert_ne!(advanced, revision);
+    assert_eq!(owner.allowed(Direction::Both, 0, &[]), Ok(2));
+    assert_eq!(owner.planned(future), Err(Error::Stale));
+    Ok(())
 }
