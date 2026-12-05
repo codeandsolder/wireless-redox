@@ -9,6 +9,8 @@
 pub mod aead;
 pub mod tkip;
 
+use core::num::NonZeroU64;
+
 use crate::{
     bip, pmf,
     rx_fragments::{Domain, Fragment, PacketNumber, Protection, raw::michael_mic},
@@ -105,6 +107,8 @@ pub struct Receive {
     pub captured: CapturedKey,
     /// Original peer/link fragment domain.
     pub domain: Domain,
+    /// Non-reusable link incarnation, independent of the numeric link ID.
+    pub link_generation: NonZeroU64,
     /// Negotiated SPP A-MSDU authentication.
     pub spp_amsdu: bool,
     /// Actual unicast management link addresses, if translated.
@@ -137,6 +141,19 @@ impl Opened {
     pub const fn epoch(&self) -> KeyEpoch {
         self.epoch
     }
+}
+
+/// Non-cloneable reservation of consecutive transmit packet numbers.
+/// Publish fragments in sequence and drop the whole MSDU on any failure.
+#[derive(Debug)]
+#[must_use]
+pub struct TxBatch {
+    epoch: KeyEpoch,
+    first: PacketNumber,
+    fragment: Fragment,
+    domain: Domain,
+    count: u8,
+    next: u8,
 }
 
 /// A fully authenticated MSDU and its normalized plaintext length.
@@ -228,7 +245,9 @@ impl<P> Engine<P> {
             return Err(Error::Invalid);
         }
         let result = if algorithm == Algorithm::Tkip {
-            if frame.control().frame_type() != FrameType::Data {
+            if frame.control().frame_type() != FrameType::Data
+                || frame.qos_control().is_some_and(|qos| qos.amsdu_present())
+            {
                 return Err(Error::Invalid);
             }
             let transmitter = frame.addresses().ok_or(Error::Invalid)?.transmitter;
@@ -295,18 +314,18 @@ impl<P> Engine<P> {
         let algorithm = epoch.algorithm();
         let number = algorithm.packet_number(iv, epoch.identity().index)?;
         let addresses = frame.addresses().ok_or(Error::Invalid)?;
-        let peer = match keys.scope() {
-            rx_security::Scope::Pairwise { peer } | rx_security::Scope::Group { peer, .. } => peer,
-        };
-        if peer != receive.domain.peer {
+        let expected = rx_security::Scope::for_receiver(
+            receive.domain.peer,
+            receive.link_generation,
+            addresses.receiver,
+        );
+        if keys.scope() != expected {
             return Err(Error::Invalid);
         }
         let sequence = frame.sequence_control().ok_or(Error::Invalid)?;
         let traffic = Traffic::from_frame(frame).ok_or(Error::Invalid)?;
         if !frame.control().protected()
             || number != receive.captured.number()
-            || matches!(keys.scope(), rx_security::Scope::Pairwise { .. })
-                == (addresses.receiver[0] & 1 != 0)
             || (algorithm == Algorithm::Tkip && iv[..3] != tkip::iv_prefix(number))
         {
             return Err(Error::Invalid);
@@ -359,6 +378,7 @@ impl<P> Engine<P> {
     /// For TKIP the caller presents the reassembled plaintext including
     /// Michael; its final eight bytes are verified before replay commits.
     /// The caller retains precisely the packet owners used by `open_mpdu`.
+    /// Evidence is consumed on success or failure; rejected owners must be dropped.
     ///
     /// # Errors
     /// Incomplete or mixed fragment sequence, stale key, malformed extent,
@@ -366,16 +386,16 @@ impl<P> Engine<P> {
     pub fn finish<K: AsRef<[u8]>>(
         &mut self,
         keys: &mut Keys<K>,
-        opened: &[Opened],
+        opened: impl IntoIterator<Item = Opened>,
         first_frame: Frame<'_>,
         plaintext: Span<'_>,
     ) -> Result<Admitted, Error<P::Error>>
     where
         P: Provider<K>,
     {
-        let first = opened.first().ok_or(Error::Invalid)?;
-        if opened.len() > 16
-            || first_frame.addresses() != Some(first.addresses)
+        let mut items = opened.into_iter();
+        let first = items.next().ok_or(Error::Invalid)?;
+        if first_frame.addresses() != Some(first.addresses)
             || first_frame.sequence_control() != Some(first.sequence)
             || Traffic::from_frame(first_frame) != Some(first.traffic)
         {
@@ -383,15 +403,24 @@ impl<P> Engine<P> {
         }
         let mut numbers = [first.number; 16];
         let mut total = 0usize;
-        for (index, item) in opened.iter().enumerate() {
-            if item.epoch != first.epoch || item.traffic != first.traffic {
+        let mut count = 0;
+        let (epoch, traffic, addresses, first_fragment) =
+            (first.epoch, first.traffic, first.addresses, first.fragment);
+        let mut sequence = core::iter::once(first).chain(items).peekable();
+        while let Some(item) = sequence.next() {
+            let index = count;
+            if index >= numbers.len() {
                 return Err(Error::Invalid);
             }
-            match (first.fragment, item.fragment) {
-                (None, None) if opened.len() == 1 => {}
+            count += 1;
+            if item.epoch != epoch || item.traffic != traffic {
+                return Err(Error::Invalid);
+            }
+            match (first_fragment, item.fragment) {
+                (None, None) if index == 0 && sequence.peek().is_none() => {}
                 (Some(start), Some(fragment))
                     if usize::from(fragment.number()) == index
-                        && fragment.more() == (index + 1 != opened.len()) =>
+                        && fragment.more() == sequence.peek().is_some() =>
                 {
                     start.check_sequence(fragment).map_err(|_| Error::Invalid)?;
                 }
@@ -403,18 +432,14 @@ impl<P> Engine<P> {
         if plaintext.len() != total {
             return Err(Error::Invalid);
         }
-        keys.check_epoch(first.epoch)?;
-        let ticket = keys.preflight(
-            first.epoch.identity(),
-            first.traffic,
-            &numbers[..opened.len()],
-        )?;
-        let payload_bytes = if first.epoch.algorithm() == Algorithm::Tkip {
+        keys.check_epoch(epoch)?;
+        let ticket = keys.preflight(epoch.identity(), traffic, &numbers[..count])?;
+        let payload_bytes = if epoch.algorithm() == Algorithm::Tkip {
             let bytes = total.checked_sub(8).ok_or(Error::Invalid)?;
             let received = plaintext.read::<8>(bytes).map_err(|_| Error::Invalid)?;
             let payload = plaintext.range(0, bytes).map_err(|_| Error::Invalid)?;
             let mut mic_key: [u8; 8] = keys
-                .material(first.epoch.identity())?
+                .material(epoch.identity())?
                 .as_ref()
                 .get(24..32)
                 .ok_or(Error::Invalid)?
@@ -424,7 +449,7 @@ impl<P> Engine<P> {
             self.provider.erase(&mut mic_key);
             if !equal(&expected?, &received) {
                 return Err(Error::Michael(
-                    keys.michael_failure(ticket, first.addresses.transmitter)?,
+                    keys.michael_failure(ticket, addresses.transmitter)?,
                 ));
             }
             bytes
@@ -487,13 +512,17 @@ impl<P> Engine<P> {
     {
         let addresses = frame.addresses().ok_or(Error::Invalid)?;
         if !frame.control().protected()
+            || frame.control().more_fragments()
+            || frame
+                .sequence_control()
+                .is_none_or(|sequence| sequence.fragment() != 0)
             || Traffic::from_frame(frame).is_none()
             || matches!(keys.scope(), rx_security::Scope::Pairwise { .. })
                 == (addresses.receiver[0] & 1 != 0)
         {
             return Err(Error::Invalid);
         }
-        let number = keys.reserve_tx_number(epoch)?;
+        let number = keys.reserve_tx_numbers(epoch, 1)?;
         let algorithm = epoch.algorithm();
         self.crypt(
             keys.material(epoch.identity())?,
@@ -508,22 +537,7 @@ impl<P> Engine<P> {
             body,
             tag,
         )?;
-        let pn = number.get().to_le_bytes();
-        let prefix = if algorithm == Algorithm::Tkip {
-            tkip::iv_prefix(number)
-        } else {
-            [pn[0], pn[1], 0]
-        };
-        Ok([
-            prefix[0],
-            prefix[1],
-            prefix[2],
-            0x20 | (epoch.identity().index << 6),
-            pn[2],
-            pn[3],
-            pn[4],
-            pn[5],
-        ])
+        Ok(encode_iv(epoch, number))
     }
 }
 
@@ -579,5 +593,135 @@ impl<K: AsRef<[u8]>, P: Provider<K>> pmf::Decrypt<K> for Engine<P> {
             &mut tag[..tag_bytes],
         )?;
         Ok(body)
+    }
+}
+
+fn encode_iv(epoch: KeyEpoch, number: PacketNumber) -> [u8; 8] {
+    let pn = number.get().to_le_bytes();
+    let prefix = if epoch.algorithm() == Algorithm::Tkip {
+        tkip::iv_prefix(number)
+    } else {
+        [pn[0], pn[1], 0]
+    };
+    [
+        prefix[0],
+        prefix[1],
+        prefix[2],
+        0x20 | (epoch.identity().index << 6),
+        pn[2],
+        pn[3],
+        pn[4],
+        pn[5],
+    ]
+}
+
+fn tx_fragment(
+    epoch: KeyEpoch,
+    domain: Domain,
+    frame: Frame<'_>,
+    number: PacketNumber,
+    bytes: usize,
+) -> Result<Fragment, crate::rx_fragments::Error> {
+    let key = epoch.identity().generation;
+    let protection = if epoch.algorithm() == Algorithm::Tkip {
+        Protection::DeferredMic { key }
+    } else {
+        Protection::Consecutive { key, pn: number }
+    };
+    Fragment::parse_plaintext(domain, frame, protection, bytes)
+}
+
+impl<P> Engine<P> {
+    /// Reserve a contiguous PN range for a complete fragmented MSDU.
+    /// Caller supplies the first protected fragment's header and exact count.
+    /// All unused PNs are burned on cancellation; retry must retain the
+    /// already-encrypted owners rather than creating new ciphertext.
+    /// # Errors
+    /// Invalid fragment count/header, wrong key ownership or exhausted PN.
+    pub fn reserve_fragments<K>(
+        &mut self,
+        keys: &mut Keys<K>,
+        epoch: KeyEpoch,
+        domain: Domain,
+        first_frame: Frame<'_>,
+        count: u8,
+    ) -> Result<TxBatch, rx_security::Error> {
+        if !(2..=16).contains(&count)
+            || first_frame
+                .sequence_control()
+                .is_none_or(|seq| seq.fragment() != 0)
+            || !first_frame.control().more_fragments()
+            || !matches!(keys.scope(), rx_security::Scope::Pairwise { peer } if peer == domain.peer)
+        {
+            return Err(rx_security::Error::InvalidSequence);
+        }
+        let first = keys.reserve_tx_numbers(epoch, count)?;
+        let fragment = tx_fragment(epoch, domain, first_frame, first, 0)
+            .map_err(|_| rx_security::Error::InvalidSequence)?;
+        Ok(TxBatch {
+            epoch,
+            first,
+            fragment,
+            domain,
+            count,
+            next: 0,
+        })
+    }
+
+    /// Encrypt the next original fragment using its reserved consecutive PN.
+    /// This does not publish to a transmit ring. A failure invalidates the
+    /// remaining batch; the owning queue discards every unpublished fragment.
+    /// # Errors
+    /// Stale key, changed fragment identity/order, malformed extent or crypto failure.
+    pub fn seal_fragment<K: AsRef<[u8]>>(
+        &mut self,
+        keys: &Keys<K>,
+        batch: &mut TxBatch,
+        frame: Frame<'_>,
+        spp: bool,
+        body: &mut [&mut [u8]],
+        tag: &mut [u8],
+    ) -> Result<[u8; 8], Error<P::Error>>
+    where
+        P: Provider<K>,
+    {
+        let index = batch.next;
+        // A failed operation cannot resume the batch.
+        batch.next = batch.count;
+        if index >= batch.count || !keys.software_tx() {
+            return Err(Error::Invalid);
+        }
+        keys.check_epoch(batch.epoch)?;
+        let number =
+            PacketNumber::new(batch.first.get() + u64::from(index)).ok_or(Error::Invalid)?;
+        let fragment = tx_fragment(
+            batch.epoch,
+            batch.domain,
+            frame,
+            number,
+            length(body).ok_or(Error::Invalid)?,
+        )
+        .map_err(|_| Error::Invalid)?;
+        if fragment.number() != index
+            || fragment.more() != (index + 1 != batch.count)
+            || batch.fragment.check_sequence(fragment).is_err()
+        {
+            return Err(Error::Invalid);
+        }
+        self.crypt(
+            keys.material(batch.epoch.identity())?,
+            Crypt {
+                algorithm: batch.epoch.algorithm(),
+                frame,
+                number,
+                spp,
+                addresses: None,
+                direction: Direction::Seal,
+            },
+            body,
+            tag,
+        )?;
+        batch.next = index + 1;
+        Ok(encode_iv(batch.epoch, number))
     }
 }

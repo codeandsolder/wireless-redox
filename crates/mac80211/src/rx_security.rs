@@ -660,14 +660,23 @@ impl<K> Keys<K> {
         self.software_tx && !self.receive_only
     }
 
-    pub(crate) fn reserve_tx_number(&mut self, epoch: KeyEpoch) -> Result<PacketNumber, Error> {
+    pub(crate) fn reserve_tx_numbers(
+        &mut self,
+        epoch: KeyEpoch,
+        count: u8,
+    ) -> Result<PacketNumber, Error> {
+        if !(1..=16).contains(&count) {
+            return Err(Error::InvalidSequence);
+        }
         if !self.software_tx() {
             return Err(Error::WrongPhase);
         }
         self.check_epoch(epoch)?;
         let record = self.record_mut(epoch.identity())?;
         let number = PacketNumber::new(record.tx_pn + 1).ok_or(Error::GenerationExhausted)?;
-        record.tx_pn = number.get();
+        let last =
+            PacketNumber::new(record.tx_pn + u64::from(count)).ok_or(Error::GenerationExhausted)?;
+        record.tx_pn = last.get();
         Ok(number)
     }
 
@@ -1299,5 +1308,47 @@ impl<K: AsRef<[u8]>, A: Suite, const D: usize> KeyTable<K, A, D> {
             identity,
             serial: generation,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tx_number_tests {
+    use super::*;
+
+    #[test]
+    fn exhaustion_is_atomic_and_survives_reprogramming() -> Result<(), Error> {
+        let mut keys = Keys::new_software(
+            Scope::Pairwise {
+                peer: NonZeroU64::MIN,
+            },
+            false,
+        );
+        let mut key = Some([0x31; 16]);
+        let mut retired = None;
+        let Install::Program(operation) =
+            keys.stage(0, Algorithm::Ccmp128, None, &mut key, &mut retired)?
+        else {
+            return Err(Error::WrongPhase);
+        };
+        keys.finish_install(operation, Outcome::Accepted)?;
+        let epoch = keys.epoch(0).ok_or(Error::WrongPhase)?;
+        keys.record_mut(epoch.identity())?.tx_pn = (1 << 48) - 2;
+        assert_eq!(
+            keys.reserve_tx_numbers(epoch, 2),
+            Err(Error::GenerationExhausted)
+        );
+        assert_eq!(keys.reserve_tx_numbers(epoch, 1)?.get(), (1 << 48) - 1);
+        assert_eq!(
+            keys.reserve_tx_numbers(epoch, 1),
+            Err(Error::GenerationExhausted)
+        );
+        let operation = keys.reprogram_quiesced(epoch.identity())?;
+        keys.finish_install(operation, Outcome::Accepted)?;
+        let epoch = keys.epoch(0).ok_or(Error::WrongPhase)?;
+        assert_eq!(
+            keys.reserve_tx_numbers(epoch, 1),
+            Err(Error::GenerationExhausted)
+        );
+        Ok(())
     }
 }

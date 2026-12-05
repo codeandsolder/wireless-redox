@@ -13,6 +13,9 @@ module! {
 }
 
 struct Mt7925Probe;
+unsafe extern "C" {
+    fn wireless_redox_crypto_probe() -> i32;
+}
 
 impl kernel::Module for Mt7925Probe {
     fn init(_module: &'static ThisModule) -> Result<Self> {
@@ -28,6 +31,8 @@ impl kernel::Module for Mt7925Probe {
         if encoded != mcu_header.len() || mcu_header[36] != 4 {
             return Err(EINVAL);
         }
+        // SAFETY: this diagnostic allocates only its own crypto test owners.
+        kernel::error::to_result(unsafe { wireless_redox_crypto_probe() })?;
         pr_info!("wireless-redox MT7925 Kbuild probe passed\n");
         Ok(Self)
     }

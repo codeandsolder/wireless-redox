@@ -19,6 +19,7 @@ module! {
 struct WirelessRedoxProbe;
 
 unsafe extern "C" {
+    fn wireless_redox_crypto_probe() -> i32;
     fn wireless_redox_probe_layout() -> u64;
 }
 
@@ -52,6 +53,8 @@ impl kernel::Module for WirelessRedoxProbe {
         if tx_info > cb_bytes {
             return Err(EINVAL);
         }
+        // SAFETY: this diagnostic allocates only its own crypto test owners.
+        kernel::error::to_result(unsafe { wireless_redox_crypto_probe() })?;
         pr_info!(
             "wireless-redox Kbuild probe passed: skb cb {}, tx info {}\n",
             cb_bytes,
