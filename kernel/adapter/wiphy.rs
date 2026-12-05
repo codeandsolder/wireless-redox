@@ -115,6 +115,8 @@ pub(crate) struct BandProfile<'a> {
 
 pub(crate) struct Profile<'a> {
     pub(crate) mac: [u8; 6],
+    pub(crate) tx_antennas: u32,
+    pub(crate) rx_antennas: u32,
     pub(crate) roles: u8,
     pub(crate) scan_ssids: u8,
     pub(crate) scan_ie: u16,
@@ -288,6 +290,8 @@ unsafe extern "C" {
         owner: *const c_void,
         ops: *const Callbacks,
         roles: u8,
+        tx_antennas: u32,
+        rx_antennas: u32,
         scan_ssids: u8,
         scan_ie: u16,
         random_scan: bool,
@@ -707,6 +711,8 @@ impl<C: Operations> Registered<C> {
                 Arc::as_ptr(&controller).cast(),
                 &Controller::<C>::CALLBACKS,
                 profile.roles,
+                profile.tx_antennas,
+                profile.rx_antennas,
                 profile.scan_ssids,
                 profile.scan_ie,
                 profile.random_scan,

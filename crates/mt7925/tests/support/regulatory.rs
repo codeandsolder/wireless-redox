@@ -690,3 +690,83 @@ mod offchannel_tests;
 
 #[path = "regulatory/tx_admission.rs"]
 mod tx_admission;
+
+#[test]
+fn boot_phy_limits_gate_regulatory_permissions() -> Result<(), String> {
+    let image = image()?;
+    let original = configure(&image, 1)?;
+    let channels = [
+        host(Band::Ghz5, 36, 40),
+        host(Band::Ghz5, 40, 40),
+        host(Band::Ghz5, 44, 40),
+        host(Band::Ghz5, 48, 40),
+        host(Band::Ghz6, 1, 40),
+        host(Band::Ghz6, 5, 40),
+    ];
+    let policy = Policy {
+        country: check(Country::new(*b"PL"))?,
+        environment: Environment::Indoor,
+        world_fallback: false,
+        unii: 0x1f,
+        eht: true,
+        channels: &channels,
+    };
+    for raw in 0..=7 {
+        for coding in [[1, 1, 1, 1], [1, 0, 1, 1], [0, 1, 1, 1], [0, 0, 1, 1]] {
+            let mut config = original;
+            config.capabilities.phy.max_bw = raw;
+            config.capabilities.phy.coding = coding;
+            let mut radio = Regulatory::new(EPOCH);
+            let mut table = Table::new();
+            let mut link = RegulatoryLink::default();
+            let mut session = Session::new(EPOCH);
+            let mut rx = [0; 1024];
+            let mut tx = [0; 8192];
+            let mut transport = SessionTransport::new(&mut session, &mut link, &mut rx);
+            let result = radio.apply(config, policy, &mut table, &mut transport, &mut tx);
+            if raw == 7 {
+                assert_eq!(
+                    result,
+                    Err(regulatory::Failure::Policy(regulatory::Error::Geometry))
+                );
+                assert_eq!(radio.state(), regulatory::State::Closed);
+                assert_eq!(link.sent, []);
+                continue;
+            }
+            check(result)?;
+            let ldpc = coding[0] == 1 && coding[1] == 1;
+            assert_eq!(
+                radio
+                    .permit(
+                        &table,
+                        channel(Band::Ghz6, 1, 3, Bandwidth::Mhz40),
+                        Usage::Listen,
+                        Phy::He
+                    )
+                    .is_ok(),
+                raw >= 1
+            );
+            for (width, center, legacy, he) in [
+                (Bandwidth::Mhz20, 36, true, true),
+                (Bandwidth::Mhz40, 38, raw >= 1, raw >= 2 && ldpc),
+                (Bandwidth::Mhz80, 42, raw >= 2, raw >= 2 && ldpc),
+            ] {
+                for (phy, allowed) in [(Phy::Ofdm, legacy), (Phy::He, he), (Phy::Eht, he && ldpc)] {
+                    assert_eq!(
+                        radio
+                            .permit(
+                                &table,
+                                channel(Band::Ghz5, 36, center, width),
+                                Usage::Initiate,
+                                phy
+                            )
+                            .is_ok(),
+                        allowed,
+                        "raw={raw}, coding={coding:?}, width={width:?}, phy={phy:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

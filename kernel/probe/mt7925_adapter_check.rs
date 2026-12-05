@@ -690,3 +690,24 @@ mod scan_check {
         &Native<'_>,
     ) -> core::result::Result<(), mt7925_setup::Failure> = Session::release::<Diagnostic>;
 }
+
+#[allow(dead_code, reason = "compile-only native boot-derived wiphy profile")]
+#[path = "../adapter/mt7925_wiphy.rs"]
+mod mt7925_wiphy;
+
+mod profile_check {
+    use super::{
+        lifecycle_check::Diagnostic, mt7925_driver::Port, mt7925_wiphy, wiphy_check::Policy,
+    };
+    use kernel::{prelude::*, sync::Arc};
+    use wireless_mt7925::profile::Limits;
+    type Radio = mt7925_wiphy::Radio<Diagnostic, Policy>;
+    unsafe fn register(port: Arc<Port<Diagnostic>>, limits: Limits) -> Result<Radio> {
+        // SAFETY: compile-only diagnostic never invokes registration.
+        unsafe { Radio::register(port, limits, Policy) }
+    }
+    #[used]
+    static REGISTER: unsafe fn(Arc<Port<Diagnostic>>, Limits) -> Result<Radio> = register;
+    #[used]
+    static UNREGISTER: fn(Radio) = core::mem::drop;
+}

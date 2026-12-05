@@ -253,8 +253,10 @@ Linux netdev registration/retirement, original skb queue, retry work,
 RX activation lease and native single-packet TX adapter. The native
 wiphy registration, exact Linux scan request owner, copied regulatory
 snapshot, MT7925 batched scan session and BSS observation route are also
-instantiated. Capability profile, deferred Operations and TX policy
-remain diagnostic inputs. Production MLME, RX link routing, actual
+instantiated. The MT7925 wiphy owner obtains the original boot profile
+from the live PCI Port, retains the module in callback clones, and
+intersects it with explicit qualified frontend limits. Deferred
+Operations, frontend limits and TX policy remain diagnostic inputs. Production MLME, RX link routing, actual
 event fences, off-channel RF arbitration, external cfg80211 ABI and
 physical qualification remain.
 
