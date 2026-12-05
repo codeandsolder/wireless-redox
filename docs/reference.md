@@ -1228,3 +1228,39 @@ qualified roles and mode absence, and the actual firmware-backed
 regulatory transition/permission matrix. The C harness suppresses the
 original signed/unsigned loop comparison warning only; it does not edit
 the extracted functions.
+
+## Transmit Block Ack state and action oracle
+
+`scripts/tx-ba-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+extracts the original ADDBA/DELBA action constructors, extension handling,
+TX BA start/ready/operational/stop callbacks and both timer callbacks from
+backports 7.2 `net/mac80211/agg-tx.c`, `agg-rx.c` and `ht.c`. The C
+harness supplies packet storage, timers, serialization and driver results,
+then compares the complete action bytes, negotiated driver parameters,
+stop operations and queue admission at serialized boundaries across 16,384
+deterministic traces. The oracle uses canonical, in-range peer responses;
+malformed responses and deliberately strengthened lifetime invariants are
+covered by native tests. It does not emulate firmware or kernel scheduling.
+
+A per-link/TID native session retains a unique link lifetime and monotonic
+negotiation generation. The original on-air eight-bit token can wrap and
+is not sufficient to distinguish arbitrarily delayed wire frames. Peer
+identity, authenticated management dispatch and actual producer drainage
+remain adapter obligations. Host BA uses the existing TXQ owner; admission
+is closed before sampling the next sequence or withdrawing an active
+agreement, and the same FIFO is resumed only after the driver acknowledges
+enable/stop. The device owns aggregate construction, retry and actual
+sequence-window enforcement. Destroy escalates ordinary stop to flush and
+never reopens the queue. An old continue callback cannot complete a flush.
+There is no timer-based assumption of driver quiescence. Setup watchdogs
+bound driver readiness and enable waits separately from the one-second
+peer response timer. Inactivity starts when the driver becomes operational;
+unlike the C path, malformed or unrelated responses cannot change live
+A-MSDU eligibility. Effective windows are bounded by protocol and hardware.
+
+The original MT7925 `mt7925_ampdu_action` returns immediate start, programs
+TX BA with `mt7925_mcu_uni_tx_ba` at operational/stop and calls the stop
+callback for STOP_CONT; flush completion requires actual teardown evidence.
+The original ath12k MAC advertises TX_AMPDU_SETUP_IN_HW and rejects host TX
+BA operations. Its firmware-owned path must not issue host ADDBA/DELBA or
+duplicate firmware aggregate state. RX BA remains independent.
