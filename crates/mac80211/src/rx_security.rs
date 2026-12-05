@@ -465,6 +465,7 @@ struct Record<K, A, const D: usize> {
     claimed: bool,
     possibly_installed: bool,
     last: [u64; D],
+    tx_pn: u64,
 }
 
 /// The table owns key material through firmware programming, removal
@@ -476,6 +477,7 @@ struct Record<K, A, const D: usize> {
 pub struct KeyTable<K, A, const D: usize> {
     scope: Scope,
     receive_only: bool,
+    software_tx: bool,
     slots: [Option<Record<K, A, D>>; KEY_SLOTS],
     serial: u64,
     blocked: bool,
@@ -643,6 +645,41 @@ impl Suite for BipAlgorithm {
 }
 
 impl<K> Keys<K> {
+    /// Create a scope whose transmit packet numbers are exclusively host-owned.
+    /// Never install these temporal keys into a firmware TX generator.
+    #[must_use = "retain the exclusive host-owned packet-number space"]
+    pub const fn new_software(scope: Scope, receive_only: bool) -> Self {
+        let mut table = Self::new_inner(scope, receive_only);
+        table.software_tx = true;
+        table
+    }
+
+    /// Whether this scope owns the software TX packet number space.
+    #[must_use = "never share a temporal key with a firmware TX generator"]
+    pub const fn software_tx(&self) -> bool {
+        self.software_tx && !self.receive_only
+    }
+
+    pub(crate) fn reserve_tx_numbers(
+        &mut self,
+        epoch: KeyEpoch,
+        count: u8,
+    ) -> Result<PacketNumber, Error> {
+        if !(1..=16).contains(&count) {
+            return Err(Error::InvalidSequence);
+        }
+        if !self.software_tx() {
+            return Err(Error::WrongPhase);
+        }
+        self.check_epoch(epoch)?;
+        let record = self.record_mut(epoch.identity())?;
+        let number = PacketNumber::new(record.tx_pn + 1).ok_or(Error::GenerationExhausted)?;
+        let last =
+            PacketNumber::new(record.tx_pn + u64::from(count)).ok_or(Error::GenerationExhausted)?;
+        record.tx_pn = last.get();
+        Ok(number)
+    }
+
     /// Consume replay evidence after a confirmed whole-MSDU Michael mismatch.
     /// Missing crypto evidence is not a mismatch. Only the trusted RX
     /// verifier may call this, and the original owner must be discarded.
@@ -724,6 +761,7 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
         Self {
             scope,
             receive_only,
+            software_tx: false,
             slots: [const { None }; KEY_SLOTS],
             serial: 0,
             blocked: false,
@@ -1260,6 +1298,7 @@ impl<K: AsRef<[u8]>, A: Suite, const D: usize> KeyTable<K, A, D> {
             claimed: false,
             possibly_installed: false,
             last: [floor; D],
+            tx_pn: 0,
         };
         if let Some(previous) = self.slots[slot].replace(record) {
             *retired = Some(previous.material);
@@ -1269,5 +1308,47 @@ impl<K: AsRef<[u8]>, A: Suite, const D: usize> KeyTable<K, A, D> {
             identity,
             serial: generation,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tx_number_tests {
+    use super::*;
+
+    #[test]
+    fn exhaustion_is_atomic_and_survives_reprogramming() -> Result<(), Error> {
+        let mut keys = Keys::new_software(
+            Scope::Pairwise {
+                peer: NonZeroU64::MIN,
+            },
+            false,
+        );
+        let mut key = Some([0x31; 16]);
+        let mut retired = None;
+        let Install::Program(operation) =
+            keys.stage(0, Algorithm::Ccmp128, None, &mut key, &mut retired)?
+        else {
+            return Err(Error::WrongPhase);
+        };
+        keys.finish_install(operation, Outcome::Accepted)?;
+        let epoch = keys.epoch(0).ok_or(Error::WrongPhase)?;
+        keys.record_mut(epoch.identity())?.tx_pn = (1 << 48) - 2;
+        assert_eq!(
+            keys.reserve_tx_numbers(epoch, 2),
+            Err(Error::GenerationExhausted)
+        );
+        assert_eq!(keys.reserve_tx_numbers(epoch, 1)?.get(), (1 << 48) - 1);
+        assert_eq!(
+            keys.reserve_tx_numbers(epoch, 1),
+            Err(Error::GenerationExhausted)
+        );
+        let operation = keys.reprogram_quiesced(epoch.identity())?;
+        keys.finish_install(operation, Outcome::Accepted)?;
+        let epoch = keys.epoch(0).ok_or(Error::WrongPhase)?;
+        assert_eq!(
+            keys.reserve_tx_numbers(epoch, 1),
+            Err(Error::GenerationExhausted)
+        );
+        Ok(())
     }
 }

@@ -16,6 +16,9 @@ mod ce;
 )]
 #[path = "../adapter/streaming.rs"]
 mod streaming;
+#[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
+#[path = "../adapter/crypto.rs"]
+mod crypto;
 
 #[allow(dead_code, reason = "compile-only shared netdev skb qualification")]
 #[path = "../adapter/host_skb.rs"]

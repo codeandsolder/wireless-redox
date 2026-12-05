@@ -292,3 +292,7 @@ kernel/probe/check-stack.sh 2048 "$PROBE_OUTPUT/mt7925_adapter_check.o"     "$PR
 
 This checks individual static frame sizes, not the cumulative worst-case
 call chain, interrupts, or future concrete production MAC callbacks.
+
+## Shared software crypto qualification
+
+Both device-free diagnostic modules now run the native provider known answers at initialization: CCMP-128/256, GCMP-128/256, BIP CMAC/GMAC-128/256, RFC 6229 ARC4, and CRC32. They exercise detached tags, multiple scatter spans, page crossings, workspace exhaustion and corrupted authentication tags. The answers are reproducible using scripts/crypto-kat-vectors.sh (OpenSSL development oracle only). These diagnostics require the corresponding kernel crypto algorithms; a missing transform is an explicit failure, not a software fallback. Do not load either diagnostic on a production router for host compile qualification.

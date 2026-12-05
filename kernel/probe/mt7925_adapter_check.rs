@@ -10,6 +10,9 @@ const __LOG_PREFIX: &[u8] = b"wireless_mt7925_probe\0";
 )]
 #[path = "../adapter/streaming.rs"]
 mod streaming;
+#[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
+#[path = "../adapter/crypto.rs"]
+mod crypto;
 
 #[allow(dead_code, reason = "compile-only shared netdev skb qualification")]
 #[path = "../adapter/host_skb.rs"]
