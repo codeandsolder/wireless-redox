@@ -129,6 +129,7 @@ enum BeaconChange {
 enum Form {
     Device(bool),
     Bss(Option<BssState>),
+    InterfaceBasic(BssState),
     Offload,
     Edca,
     Station,
@@ -164,7 +165,7 @@ impl<'a> Request<'a> {
     pub const fn command(self) -> Command {
         match self.form {
             Form::Device(_) => DEVICE,
-            Form::Bss(_) => BSS,
+            Form::Bss(_) | Form::InterfaceBasic(_) => BSS,
             Form::Station => STATION,
             Form::Offload => crate::pm::OFFLOAD,
             Form::Edca => crate::edca::COMMAND,
@@ -173,11 +174,13 @@ impl<'a> Request<'a> {
 
     const fn basic_profile(self) -> Option<BssProfile> {
         match (self.form, self.role) {
-            (Form::Bss(Some(state)), Some(connection)) => Some(BssProfile {
-                connection,
-                state,
-                revision: self.target.ticket(),
-            }),
+            (Form::Bss(Some(state)) | Form::InterfaceBasic(state), Some(connection)) => {
+                Some(BssProfile {
+                    connection,
+                    state,
+                    revision: self.target.ticket(),
+                })
+            }
             _ => None,
         }
     }
@@ -228,6 +231,73 @@ pub fn device(
         channel: None,
         role: None,
         phy_mode: None,
+        membership: None,
+        security: None,
+        required_profile: None,
+        beacon_change: None,
+        enables_rf: enable,
+        bytes,
+    })
+}
+
+/// Encode the BSS BASIC companion of `DEV_INFO_ACTIVE`.
+///
+/// Unlike association BASIC, removal clears active even
+/// for an infrastructure client, and the final byte is the firmware
+/// link index rather than the device-wide BSS index.
+///
+/// # Errors
+/// Wrong interface operation, invalid role, selectors, alias or extent.
+pub fn interface_basic<'a>(
+    registry: &Registry,
+    target: Target,
+    selectors: Selectors,
+    connection: Connection,
+    broadcast: Station,
+    output: &'a mut [u8],
+) -> Result<Request<'a>, Error> {
+    let enable = match target.ticket().operation() {
+        Operation::Install => true,
+        Operation::Remove => false,
+        Operation::Update => return Err(Error::Target),
+    };
+    if registry.target(target.ticket())? != target
+        || !matches!(target.kind(), Kind::Interface { .. })
+        || matches!(connection, Connection::Broadcast | Connection::P2pClient)
+        || broadcast
+            != registry
+                .grouped_broadcast(target.ticket())?
+                .unwrap_or_else(|| target.station())
+    {
+        return Err(Error::Target);
+    }
+    selectors.validate()?;
+    let bytes = output.get_mut(..36).ok_or(Error::Storage)?;
+    bytes.fill(0);
+    bytes[0] = target.bss();
+    bytes[6] = 32;
+    bytes[8] = u8::from(enable);
+    bytes[9] = selectors.own_mac;
+    bytes[10] = selectors.hardware_bss();
+    bytes[11] = selectors.radio();
+    bytes[12..16].copy_from_slice(&(connection as u32).to_le_bytes());
+    bytes[16] = u8::from(connection != Connection::Nan || !enable);
+    bytes[17] = selectors.wmm;
+    bytes[24..26].copy_from_slice(&broadcast.wlan.to_le_bytes());
+    bytes[30..32].copy_from_slice(&target.station().wlan.to_le_bytes());
+    bytes[35] = selectors.firmware_link;
+    Ok(Request {
+        target,
+        form: Form::InterfaceBasic(if enable {
+            BssState::Disconnected
+        } else {
+            BssState::Inactive
+        }),
+        selectors,
+        references: [Some(broadcast), Some(target.station()), None],
+        channel: None,
+        role: Some(connection),
+        phy_mode: Some([0; 2]),
         membership: None,
         security: None,
         required_profile: None,
@@ -1768,6 +1838,7 @@ impl<'a> Plan<'a> {
                         matches!(
                             request.form,
                             Form::Bss(Some(BssState::Disconnected | BssState::Connected))
+                                | Form::InterfaceBasic(BssState::Disconnected)
                         )
                     })
                     && requests[2..core_end]
@@ -1777,7 +1848,11 @@ impl<'a> Plan<'a> {
             (Kind::Interface { .. }, Operation::Remove) => {
                 last == Form::Device(false)
                     && matches!(requests.len(), 2 | 3)
-                    && requests[requests.len() - 2].form == Form::Bss(Some(BssState::Inactive))
+                    && matches!(
+                        requests[requests.len() - 2].form,
+                        Form::Bss(Some(BssState::Inactive))
+                            | Form::InterfaceBasic(BssState::Inactive)
+                    )
                     && requests[..requests.len() - 2]
                         .iter()
                         .all(|request| request.form == Form::Station)
@@ -1833,6 +1908,15 @@ impl<'a> Plan<'a> {
         if registry.target(self.ticket())? != self.target {
             return Err(Error::Target);
         }
+        let alias = registry.grouped_broadcast(self.ticket())?;
+        if let Some(alias) = alias
+            && (self.requests.len() != 2
+                || !self.requests.iter().any(|r| {
+                    matches!(r.form, Form::InterfaceBasic(_)) && r.references[0] == Some(alias)
+                }))
+        {
+            return Err(Error::Target);
+        }
         let mut profile = registry.record(self.target.interface())?.bss_profile();
         for request in self.requests {
             if request.form == Form::Edca
@@ -1850,6 +1934,7 @@ impl<'a> Plan<'a> {
             }
             for reference in request.references.iter().flatten() {
                 if *reference != self.target.station()
+                    && Some(*reference) != alias
                     && !matches!(
                         registry.record(*reference)?.phase,
                         Phase::Prepared | Phase::Active | Phase::Closing | Phase::Reconfigured
@@ -1865,9 +1950,12 @@ impl<'a> Plan<'a> {
     /// Whether this batch can change shared BSS transmission authority.
     #[must_use = "drain affected BSS transmit owners before programming"]
     pub fn changes_bss(&self) -> bool {
-        self.requests
-            .iter()
-            .any(|request| matches!(request.form, Form::Bss(_) | Form::Offload | Form::Edca))
+        self.requests.iter().any(|request| {
+            matches!(
+                request.form,
+                Form::Bss(_) | Form::InterfaceBasic(_) | Form::Offload | Form::Edca
+            )
+        })
     }
 
     /// Whether this plan can enable a new RF operation or autonomous BSS
@@ -1896,7 +1984,10 @@ impl<'a> Plan<'a> {
         let touched = self.changes_bss();
         if outcome == Outcome::Accepted {
             for request in self.requests {
-                if matches!(request.form, Form::Bss(_) | Form::Offload | Form::Edca) {
+                if matches!(
+                    request.form,
+                    Form::Bss(_) | Form::InterfaceBasic(_) | Form::Offload | Form::Edca
+                ) {
                     tx = TxBss::apply(tx, request);
                 }
                 if let Some(basic) = request.basic_profile() {

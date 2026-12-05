@@ -818,6 +818,14 @@ impl Owner {
         })
     }
 
+    /// Whether the immediate scan retains the original device lane.
+    #[must_use = "prevent BSS mutation until the immediate scan is fenced"]
+    pub fn immediate_scan_retained(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| matches!(active.operation, Operation::Scan(_)))
+    }
+
     /// Whether an interface incarnation still belongs to the lane.
     /// The platform must stop and fence before removing any such BSS.
     #[must_use = "retain original BSS ownership through stop/fence"]

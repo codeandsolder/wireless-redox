@@ -122,6 +122,28 @@ impl<I: Copy + Eq, T> Owner<I, T> {
         Some(active.ticket)
     }
 
+    /// Detach the Linux request before `NETDEV_DOWN` can complete and
+    /// free it independently. The native producer retains its ticket
+    /// in a separate owner and must still cancel and fence its hardware.
+    ///
+    /// The caller serializes callback entry and all host publication.
+    #[must_use = "cancel the original producer and notify Linux exactly once"]
+    pub fn detach_interface(&mut self, interface: I) -> Option<(Ticket, Completion<T>)> {
+        let active = self
+            .active
+            .as_ref()
+            .filter(|active| active.interface == interface)?;
+        let ticket = active.ticket;
+        let active = self.active.take()?;
+        Some((
+            ticket,
+            Completion {
+                request: active.request,
+                aborted: true,
+            },
+        ))
+    }
+
     /// Reject new scans before joining the original producer. Returns the
     /// active ticket if one needs cancellation.
     pub fn close(&mut self) -> Option<Ticket> {

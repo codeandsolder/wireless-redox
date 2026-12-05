@@ -127,6 +127,10 @@ impl Controller {
         self.state.lock().next_deadline_ms()
     }
 
+    pub(super) fn immediate_scan_retained(&self) -> bool {
+        self.state.lock().immediate_scan_retained()
+    }
+
     pub(crate) fn references(&self, station: Station) -> bool {
         self.state.lock().references(station)
     }

@@ -142,6 +142,7 @@ pub(crate) struct Context {
     radio: regulatory::Regulatory,
     host_gate: Arc<regulatory_gate::Gate>,
     scan_routes: Arc<mt7925_scan::Routes>,
+    interfaces: Arc<super::mt7925_interface::Interfaces>,
     pub(crate) offchannel: Arc<Controller>,
     pub(crate) cqm: Arc<mt7925_cqm::Controller>,
     receive_filter: Arc<Mutex<filter::Owner>>,
@@ -436,6 +437,7 @@ impl Context {
     pub(crate) fn close_radio(&mut self) {
         self.host_gate.seal();
         self.scan_routes.close();
+        self.interfaces.seal();
         self.radio.close();
     }
 
@@ -449,6 +451,10 @@ impl Context {
     /// the original event router. This clone grants no hardware access.
     pub(super) fn scan_routes(&self) -> Arc<mt7925_scan::Routes> {
         self.scan_routes.clone()
+    }
+
+    pub(super) fn interfaces(&self) -> Arc<super::mt7925_interface::Interfaces> {
+        self.interfaces.clone()
     }
 
     pub(crate) fn rf_allowed(&self) -> bool {
@@ -741,6 +747,8 @@ impl Context {
             .map_err(|_| Failure::Kernel(ENOMEM))?;
         let scan_routes =
             mt7925_scan::Routes::allocate(epoch, scan_limits).map_err(Failure::Kernel)?;
+        let interfaces =
+            super::mt7925_interface::Interfaces::allocate(epoch).map_err(Failure::Kernel)?;
         let context = KBox::new_uninit(GFP_KERNEL)
             .map_err(|_| Failure::Kernel(ENOMEM))?
             .write_init(try_init!(Self {
@@ -757,6 +765,7 @@ impl Context {
                 radio: regulatory::Regulatory::new(epoch),
                 host_gate,
                 scan_routes,
+                interfaces,
                 offchannel,
                 cqm,
                 receive_filter,

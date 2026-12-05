@@ -326,17 +326,17 @@ impl Registry {
         self.reserve(wlan, kind)
     }
 
-    /// Reserve an additional BMC alias for a live BSS. Firmware creates
+    /// Reserve an additional BMC alias for a reserved or live BSS. Firmware creates
     /// the alias through BSS BASIC, not a peer station record.
     ///
     /// # Errors
-    /// Missing/inactive BSS, duplicate alias, or exhausted dynamic pool.
+    /// Missing or ineligible BSS, duplicate alias, or exhausted dynamic pool.
     pub fn reserve_broadcast(&mut self, interface: Station) -> Result<Station, Error> {
         let owner = self.record(interface)?;
         if !matches!(owner.kind, Kind::Interface { .. }) {
             return Err(Error::Geometry);
         }
-        if owner.phase != Phase::Active || owner.data_key.is_some() {
+        if !matches!(owner.phase, Phase::Reserved | Phase::Active) || owner.data_key.is_some() {
             return Err(Error::Phase);
         }
         if self
@@ -523,6 +523,9 @@ impl Registry {
         if self.record(station)?.phase != Phase::Reserved {
             return Err(Error::Phase);
         }
+        if self.dependents(station) {
+            return Err(Error::Dependents);
+        }
         self.records[usize::from(station.wlan)] = None;
         Ok(())
     }
@@ -553,6 +556,59 @@ impl Registry {
     /// # Errors
     /// Invalid phase, stale record, dependent peers or exhausted serial.
     pub fn begin(&mut self, station: Station, operation: Operation) -> Result<Ticket, Error> {
+        self.begin_group(station, operation, None)
+    }
+
+    /// Reserve a single interface lifecycle operation including its optional
+    /// independently allocated broadcast WCID. Both owners share its outcome.
+    ///
+    /// # Errors
+    /// Wrong phase, foreign alias, other dependent owners or exhausted serial.
+    pub fn begin_interface(
+        &mut self,
+        station: Station,
+        operation: Operation,
+        alias: Option<Station>,
+    ) -> Result<Ticket, Error> {
+        if !matches!(self.record(station)?.kind, Kind::Interface { .. })
+            || operation == Operation::Update
+        {
+            return Err(Error::Geometry);
+        }
+        if self
+            .records()
+            .any(|r| r.kind.parent() == Some(station) && Some(r.station) != alias)
+        {
+            return Err(Error::Dependents);
+        }
+        if let Some(alias) = alias {
+            let record = self.record(alias)?;
+            if record.kind != (Kind::Broadcast { interface: station })
+                || record.data_key.is_some()
+                || !matches!(
+                    (record.phase, operation),
+                    (Phase::Reserved, Operation::Install) | (Phase::Closing, Operation::Remove)
+                )
+            {
+                return Err(Error::Phase);
+            }
+        }
+        if operation == Operation::Remove
+            && self
+                .tx_bss(station)?
+                .is_none_or(|bss| bss.broadcast != alias.unwrap_or(station))
+        {
+            return Err(Error::Phase);
+        }
+        self.begin_group(station, operation, alias)
+    }
+
+    fn begin_group(
+        &mut self,
+        station: Station,
+        operation: Operation,
+        alias: Option<Station>,
+    ) -> Result<Ticket, Error> {
         let record = self.record(station)?;
         let phase = match (record.phase, operation) {
             (Phase::Reserved, Operation::Install) => Phase::Programming,
@@ -598,7 +654,11 @@ impl Registry {
             // The receive GTK belongs to this exact remote transmitter.
             return Err(Error::Phase);
         }
-        if operation == Operation::Remove && self.dependents(station) {
+        if matches!(operation, Operation::Install | Operation::Remove)
+            && self
+                .records()
+                .any(|r| r.kind.parent() == Some(station) && Some(r.station) != alias)
+        {
             return Err(Error::Dependents);
         }
         match record.kind {
@@ -624,7 +684,30 @@ impl Registry {
         let record = self.exact_mut(station)?;
         record.phase = phase;
         record.transaction = Some(ticket);
+        if let Some(alias) = alias {
+            let record = self.exact_mut(alias)?;
+            record.phase = phase;
+            record.transaction = Some(ticket);
+        }
         Ok(ticket)
+    }
+
+    /// Identify the broadcast WCID included in the original interface ticket.
+    ///
+    /// # Errors
+    /// Stale ticket.
+    pub fn grouped_broadcast(&self, ticket: Ticket) -> Result<Option<Station>, Error> {
+        self.target(ticket)?;
+        Ok(self
+            .records_ref()
+            .find(|r| {
+                r.kind
+                    == (Kind::Broadcast {
+                        interface: ticket.station,
+                    })
+                    && r.transaction == Some(ticket)
+            })
+            .map(|r| r.station))
     }
 
     /// Complete precisely the currently reserved operation. A failed
@@ -633,6 +716,11 @@ impl Registry {
     /// # Errors
     /// Stale or already consumed operation.
     pub fn complete(&mut self, ticket: Ticket, outcome: Outcome) -> Result<(), Error> {
+        let alias = if matches!(self.record(ticket.station)?.kind, Kind::Interface { .. }) {
+            self.grouped_broadcast(ticket)?
+        } else {
+            None
+        };
         let record = self.exact_mut(ticket.station)?;
         if record.transaction != Some(ticket) {
             return Err(Error::Stale);
@@ -646,6 +734,7 @@ impl Registry {
             (Operation::Update, Outcome::Accepted) => Phase::Reconfigured,
         };
         record.transaction = None;
+        let phase = record.phase;
         if outcome == Outcome::Failed
             || (outcome == Outcome::Accepted && ticket.operation == Operation::Remove)
         {
@@ -675,6 +764,11 @@ impl Registry {
             }) {
                 sibling.phase = Phase::Faulted;
             }
+        }
+        if let Some(alias) = alias {
+            let record = self.exact_mut(alias)?;
+            record.phase = phase;
+            record.transaction = None;
         }
         // A BMC command changes the parent's firmware BSS routing.
         // On uncertainty the entire closed BSS must stay unavailable.

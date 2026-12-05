@@ -317,6 +317,10 @@ where
         self.rf_fault(super::mt7925_irq::Cause::Scan(error));
     }
 
+    pub(super) fn interface_fault(&mut self, error: Error) {
+        self.rf_fault(super::mt7925_irq::Cause::Interface(error));
+    }
+
     fn rf_fault(&mut self, cause: super::mt7925_irq::Cause) {
         use super::mt7925_irq::Service;
         self.context.close_radio();

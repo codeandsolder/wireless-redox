@@ -34,6 +34,7 @@ pub(crate) enum Cause {
     Mailbox(Error),
     Regulatory(Error),
     Scan(Error),
+    Interface(Error),
     Service { poll: dma::Poll, error: Error },
 }
 

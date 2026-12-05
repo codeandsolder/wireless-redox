@@ -24,6 +24,7 @@ use super::{
     irq_lock,
     mt7925::monotonic_ms,
     mt7925_driver::{Frontend, Live, Port},
+    mt7925_interface::Interfaces,
     mt7925_offchannel,
     mt7925_scan::{Routes, Wake},
     mt7925_scan_worker::{self, Reporter, Service as ScanService},
@@ -118,6 +119,7 @@ impl<P: Frontend, U: Upper<P>> Worker<P, U> {
         drain_ms: NonZeroU64,
         scan_ms: NonZeroU64,
         routes: Arc<Routes>,
+        interfaces: Arc<Interfaces>,
     ) -> Result<Arc<Self>> {
         if port.epoch() != gate.epoch() {
             return Err(EINVAL);
@@ -125,6 +127,7 @@ impl<P: Frontend, U: Upper<P>> Worker<P, U> {
         let scan = ScanService::allocate(
             gate.clone(),
             routes,
+            interfaces,
             profile.antenna_mask(),
             scan_ms,
             drain_ms,

@@ -142,6 +142,25 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         Ok(self.registry.lock().begin(station, operation)?)
     }
 
+    pub(super) fn begin_interface(
+        &self,
+        station: Station,
+        operation: Operation,
+        alias: Option<Station>,
+    ) -> core::result::Result<Ticket, Failure> {
+        let _operation = self.operation.lock();
+        if operation != Operation::Install {
+            self.status.quiesced(station)?;
+            if let Some(alias) = alias {
+                self.status.quiesced(alias)?;
+            }
+        }
+        Ok(self
+            .registry
+            .lock()
+            .begin_interface(station, operation, alias)?)
+    }
+
     /// Serialize TX against station and key programming. Acquire before
     /// association state, never while an RX callback is holding that state.
     pub(super) fn serialize_tx<R>(&self, operation: impl FnOnce() -> R) -> R {
@@ -200,6 +219,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
 
     /// Execute a whole validated batch under the device's MCU command owner.
     /// RX/status callbacks can use the registry during firmware waits.
+    #[inline(never)]
     pub(crate) fn program<EV: Events, S: ReceiveSink, D, F>(
         &self,
         context: &Context,
@@ -215,7 +235,7 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         {
             return Err(Failure::Kernel(EBUSY));
         }
-        let plan = {
+        let (plan, alias) = {
             let registry = self.registry.lock();
             let target = registry.target(ticket)?;
             if let station::Kind::Broadcast { interface } = target.kind() {
@@ -242,10 +262,12 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             }
             let plan = control::Plan::new(&registry, ticket, requests).map_err(Failure::Control)?;
             // Firmware may steer packets from another WCID through this BSS.
-            if plan.changes_bss() && !self.status.all_idle() {
+            if plan.changes_bss()
+                && (!self.status.all_idle() || context.offchannel.immediate_scan_retained())
+            {
                 return Err(Failure::Kernel(EBUSY));
             }
-            plan
+            (plan, registry.grouped_broadcast(ticket)?)
         };
         if plan.requires_rf_admission() && !context.rf_allowed() {
             return Err(Failure::Regulatory(regulatory::Error::Denied));
@@ -259,7 +281,11 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             .allow_other_beacons(engine)
             .map_err(Failure::ReceiveFilter)?;
         if ticket.operation() == Operation::Install
-            && let Err(error) = context.clear_station_counters(ticket.station())
+            && let Err(error) = context
+                .clear_station_counters(ticket.station())
+                .and_then(|()| {
+                    alias.map_or(Ok(()), |station| context.clear_station_counters(station))
+                })
         {
             plan.complete(&mut self.registry.lock(), Outcome::Failed)
                 .map_err(Failure::Control)?;
@@ -273,7 +299,11 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         };
         if outcome == Outcome::Accepted
             && ticket.operation() == Operation::Remove
-            && let Err(error) = context.clear_station_counters(ticket.station())
+            && let Err(error) = context
+                .clear_station_counters(ticket.station())
+                .and_then(|()| {
+                    alias.map_or(Ok(()), |station| context.clear_station_counters(station))
+                })
         {
             plan.complete(&mut self.registry.lock(), Outcome::Failed)
                 .map_err(Failure::Control)?;

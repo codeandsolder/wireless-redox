@@ -536,6 +536,20 @@ impl<C: Operations> Controller<C> {
         })
     }
 
+    /// Stop host publication and detach the exact Linux request before
+    /// NETDEV_DOWN can complete/free it. Native cancellation is queued,
+    /// not joined under RTNL/wiphy. Its separate producer retains the
+    /// native ticket, so a subsequent scan cannot reuse the lane early.
+    pub(crate) fn interface_down(&self, interface: Interface) {
+        let mut state = self.state.lock();
+        if let Some((ticket, done)) = state.scan.detach_interface(interface) {
+            self.ops.abort(ticket);
+            // SAFETY: sole original request, removed under the same lock
+            // as report/completion. Linux has not been notified by us yet.
+            unsafe { wireless_redox_scan_done(done.request.0.as_ptr(), true) };
+        }
+    }
+
     fn close(&self) {
         {
             let mut state = self.state.lock();
@@ -687,6 +701,18 @@ impl<C: Operations> Controller<C> {
                 }
             }
         }
+    }
+}
+
+/// Host request detachment used by the original data netdev's stop
+/// callback. It must not synchronously wait for a native worker.
+pub(crate) trait InterfaceStop: Send + Sync {
+    fn interface_down(&self, interface: Interface);
+}
+
+impl<C: Operations> InterfaceStop for Controller<C> {
+    fn interface_down(&self, interface: Interface) {
+        self.interface_down(interface);
     }
 }
 
