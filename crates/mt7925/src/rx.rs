@@ -27,7 +27,7 @@ pub struct DrainPrefix {
 
 impl DrainPrefix {
     /// Capture the outstanding slot bound, not a hardware fence itself.
-    #[must_use]
+    #[must_use = "retain the finite original producer prefix"]
     pub const fn new(outstanding: usize, boundary: bool) -> Self {
         Self {
             remaining: outstanding,
@@ -50,7 +50,7 @@ impl DrainPrefix {
     }
 
     /// Completion is sticky despite subsequent unrelated traffic.
-    #[must_use]
+    #[must_use = "do not retire before the original prefix completes"]
     pub const fn done(&self) -> bool {
         self.done
     }
