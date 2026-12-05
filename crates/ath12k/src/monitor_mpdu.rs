@@ -51,7 +51,7 @@ pub struct HeaderEvidence {
     pub routing: u32,
     /// Original length and classification flags.
     pub classification: u32,
-    /// Hardware-order FC, duration, addresses, sequence, QoS and HT control.
+    /// Hardware-order FC, duration, addresses, sequence, `QoS` and HT control.
     pub fields: [u8; 36],
 }
 

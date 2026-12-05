@@ -159,12 +159,14 @@ MSDU status records, original decap formats and per-MPDU errors. Monitor
 default-status filter is published during startup. The live HTC controller
 exposes transactional full-capture, status-only and disable selections;
 full capture requires an exact up monitor VDEV. Filter publication is not
-a firmware acknowledgment or DMA fence. On-air reconstruction, production
-monitor-VDEV integration and physical capture qualification remain separate
-work. The native sink receives a bounded radiotap
-prefix for qualified raw captures; FCS convention and RSSI conversion
-are explicit radio-local policy. Unknown or decapped output retains the
-original scatter capture with a typed error rather than synthesizing bytes.
+a firmware acknowledgment or DMA fence. Production monitor-VDEV integration and physical capture qualification
+remain separate work. The native sink receives a bounded radiotap prefix
+and a scatter-backed MAC view for qualified raw or native-Wi-Fi captures.
+Native reconstruction restores validated full MPDU-start header fields,
+without copying bodies or manufacturing FCS. Native layout, FCS convention
+and RSSI conversion are explicit radio-local policy. Unqualified or
+irreversibly transformed output retains the original scatter capture with
+a typed error.
 
 ## MT7925 Linux adapter
 
