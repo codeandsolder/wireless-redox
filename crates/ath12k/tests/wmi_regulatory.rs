@@ -77,10 +77,10 @@ fn fixture() -> ([u32; 78], Vec<u32>) {
             rules.extend([
                 0x03a9_0010,
                 start | ((start + 40) << 16),
-                40 | ((10 + i) << 16) | (3 << 24),
+                0x28 | ((10 + i) << 16) | (3 << 24),
                 0x8000 | i,
                 4 | (0xfffa << 16),
-            ])
+            ]);
         };
         push(start);
         if i == 1 {
@@ -216,7 +216,7 @@ fn rejected_country_event_can_carry_no_rules() -> Result<(), Error> {
     Ok(())
 }
 
-fn channel(number: u16, band: Band) -> ScanChannel {
+const fn channel(number: u16, band: Band) -> ScanChannel {
     ScanChannel {
         channel: Channel { band, number },
         modulation: Modulation::He,
