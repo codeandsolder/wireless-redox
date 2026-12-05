@@ -635,3 +635,101 @@ mod netdev_check {
     #[used]
     static UNREGISTER: fn(Endpoint) = core::mem::drop;
 }
+
+#[allow(dead_code, reason = "compile-only native wiphy qualification")]
+#[path = "../adapter/wiphy.rs"]
+mod wiphy;
+
+mod wiphy_check {
+    use super::{streaming::DeviceRef, wiphy};
+    use core::num::NonZeroU64;
+    use kernel::{prelude::*, sync::Arc};
+    use wireless_cfg80211::scan::Ticket;
+    use wireless_ieee80211::channel::Channel;
+
+    pub(super) struct Policy;
+
+    // SAFETY: compile-only callbacks do not publish or retain a request.
+    unsafe impl wiphy::Operations for Policy {
+        fn start(&self, _: Ticket, _: wiphy::Interface, _: wiphy::ScanInput) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn abort(&self, _: Ticket) {}
+        fn revoke(&self) {}
+        fn regulatory(&self, _: wiphy::RegulatoryChange) {}
+        fn join(&self) {}
+    }
+    type Radio = wiphy::Registered<Policy>;
+    unsafe fn register(
+        parent: &DeviceRef,
+        id: NonZeroU64,
+        profile: &wiphy::Profile<'_>,
+    ) -> Result<Radio> {
+        // SAFETY: diagnostic instantiates but never registers a wiphy.
+        unsafe { wiphy::Registered::register(parent, id, profile, Policy) }
+    }
+    #[used]
+    static REGISTER: unsafe fn(&DeviceRef, NonZeroU64, &wiphy::Profile<'_>) -> Result<Radio> =
+        register;
+    #[used]
+    static HANDLE: fn(&Radio) -> Arc<wiphy::Controller<Policy>> = Radio::controller;
+    #[used]
+    static DONE: fn(&wiphy::Controller<Policy>, Ticket, bool) -> Result =
+        wiphy::Controller::complete;
+    #[used]
+    static BSS: fn(&wiphy::Controller<Policy>, Ticket, Channel, i32, &[u8]) -> Result =
+        wiphy::Controller::report_bss;
+    #[used]
+    static SHUTDOWN: fn(&mut Radio) = Radio::shutdown;
+    #[used]
+    static UNREGISTER: fn(Radio) = core::mem::drop;
+}
+
+#[allow(dead_code, reason = "compile-only native MT7925 scan execution")]
+#[path = "../adapter/mt7925_scan.rs"]
+mod mt7925_scan;
+
+mod scan_check {
+    use super::{
+        lifecycle_check::Diagnostic, mt7925_driver::Live, mt7925_scan, mt7925_setup, wiphy,
+    };
+    use kernel::prelude::*;
+    use wireless_mt7925::offchannel::ScanTarget;
+    type Session = mt7925_scan::Session;
+    type Native<'a> = Live<'a, Diagnostic>;
+
+    #[used]
+    static PREPARE: fn(
+        &Native<'_>,
+        wireless_cfg80211::scan::Ticket,
+        ScanTarget,
+        wiphy::ScanInput,
+    ) -> Result<Session> = Session::prepare::<Diagnostic>;
+    #[used]
+    static START: fn(
+        &mut Session,
+        &mut Native<'_>,
+    ) -> core::result::Result<(), mt7925_setup::Failure> = Session::start::<Diagnostic>;
+    #[used]
+    static STOP: fn(&mut Session, &Native<'_>) -> core::result::Result<(), mt7925_setup::Failure> =
+        Session::stop::<Diagnostic>;
+    #[used]
+    static OBSERVE: fn(&Session, u8) -> Result<kernel::sync::Arc<mt7925_scan::Observation>> =
+        Session::observation;
+    #[used]
+    static REPORT: fn(
+        &mt7925_scan::Observation,
+        &wiphy::Controller<super::wiphy_check::Policy>,
+        wireless_mt7925::session::Epoch,
+        &wireless_mt7925::rx_normalize::Frame<'_, '_, super::streaming::CpuPacket>,
+    ) -> Result = mt7925_scan::Observation::report;
+    #[used]
+    static STATE: fn(&Session, &Native<'_>) -> mt7925_scan::State = Session::state::<Diagnostic>;
+    #[used]
+    static ABORT: fn(&mut Session) = Session::abort;
+    #[used]
+    static RELEASE: unsafe fn(
+        &mut Session,
+        &Native<'_>,
+    ) -> core::result::Result<(), mt7925_setup::Failure> = Session::release::<Diagnostic>;
+}

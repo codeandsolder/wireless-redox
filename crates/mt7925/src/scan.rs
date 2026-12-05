@@ -411,3 +411,87 @@ pub fn completion(payload: &[u8]) -> Result<Completion, Error> {
     }
     Ok(event)
 }
+
+/// Original Linux scan, split into firmware-sized homogeneous batches.
+///
+/// A passive permit never inherits probe SSIDs, IEs or a random TX address.
+/// The caller must fence each native batch before advancing to the next.
+#[derive(Clone, Debug)]
+pub struct Plan<'a> {
+    remaining: &'a [Permit],
+    ssids: &'a [&'a [u8]],
+    bssid: [u8; 6],
+    random_mac: Option<[u8; 6]>,
+    ies: Ies<'a>,
+}
+
+impl<'a> Plan<'a> {
+    /// Validate the complete original request before issuing any command.
+    /// Permit order is retained. The host resolves active vs passive using
+    /// current RF policy, not the presence of a requested SSID alone.
+    /// # Errors
+    /// Duplicate, stale or invalid channels or probe filters.
+    pub fn new(
+        regulatory: &Regulatory,
+        channels: &'a [Permit],
+        ssids: &'a [&'a [u8]],
+        bssid: [u8; 6],
+        random_mac: Option<[u8; 6]>,
+        ies: Ies<'a>,
+    ) -> Result<Self, Error> {
+        if channels.is_empty() || channels.len() > crate::regulatory::MAX_CHANNELS {
+            return Err(Error::Geometry);
+        }
+        for (index, permit) in channels.iter().enumerate() {
+            if channels[..index]
+                .iter()
+                .any(|old| old.channel().control == permit.channel().control)
+            {
+                return Err(Error::Geometry);
+            }
+        }
+        validate_ssids(ssids)?;
+        if bssid != [0xff; 6] && !unicast(bssid) || random_mac.is_some_and(|mac| !unicast(mac)) {
+            return Err(Error::Geometry);
+        }
+        ies.extent(!ssids.is_empty(), MAX_IMMEDIATE_IE_LEN)?;
+        let plan = Self {
+            remaining: channels,
+            ssids,
+            bssid,
+            random_mac,
+            ies,
+        };
+        for batch in plan.clone() {
+            batch.validate(regulatory)?;
+        }
+        Ok(plan)
+    }
+
+    fn active(&self, permit: Permit) -> bool {
+        !self.ssids.is_empty() && permit.access() == Access::Initiate
+    }
+}
+
+impl<'a> Iterator for Plan<'a> {
+    type Item = Request<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let active = self.active(*self.remaining.first()?);
+        let count = self
+            .remaining
+            .iter()
+            .take(MAX_CHANNELS)
+            .take_while(|permit| self.active(**permit) == active)
+            .count();
+        let (channels, rest) = self.remaining.split_at(count);
+        self.remaining = rest;
+        Some(Request {
+            channels,
+            ssids: if active { self.ssids } else { &[] },
+            filter: Filter::Bssid(self.bssid),
+            random_mac: if active { self.random_mac } else { None },
+            ies: if active { self.ies } else { Ies::default() },
+        })
+    }
+}

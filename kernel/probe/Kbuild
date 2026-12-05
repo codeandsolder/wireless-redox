@@ -5,7 +5,7 @@ obj-m += wireless_redox_probe.o wireless_mt7925_probe.o
 wireless_redox_probe-y := probe_main.o ath12k_adapter_check.o probe_helper.o dma_helper.o irq_helper.o remoteproc_helper.o qrtr_helper.o platform_irq_helper.o platform_resource_helper.o firmware_helper.o netdev_helper.o wireless_ieee80211.o \
 	wireless_mac80211.o wireless_ath12k.o wireless_cfg80211.o
 
-wireless_mt7925_probe-y := mt7925_probe_main.o mt7925_adapter_check.o dma_helper.o irq_helper.o pci_helper.o firmware_helper.o netdev_helper.o wireless_ieee80211.o wireless_mac80211.o wireless_cfg80211.o wireless_mt7925.o
+wireless_mt7925_probe-y := mt7925_probe_main.o mt7925_adapter_check.o dma_helper.o irq_helper.o pci_helper.o firmware_helper.o netdev_helper.o wiphy_helper.o wireless_ieee80211.o wireless_mac80211.o wireless_cfg80211.o wireless_mt7925.o
 
 redox-root := $(abspath $(src)/../..)
 rustflags-remove-y += --edition=2021
