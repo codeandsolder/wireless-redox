@@ -18,7 +18,7 @@ use crate::{
 use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 use wireless_mac80211::{ap as mac_ap, mlme};
 
-fn live<P: ProfileSource>(
+pub(crate) fn live<P: ProfileSource>(
     registry: &Registry<'_, P>,
     socket: Socket,
     target: Target,
@@ -179,13 +179,13 @@ impl<T> ScanLane<T> {
         &mut self,
         registry: &Registry<'_, P>,
         socket: Socket,
-        request: super::scan::Scan<'_>,
+        target: Target,
         owner: T,
     ) -> core::result::Result<scan::Ticket, (Error, T)> {
-        if request.target.id().wiphy() != self.wiphy {
+        if target.id().wiphy() != self.wiphy {
             return Err((Error::STALE, owner));
         }
-        let active = match live(registry, socket, request.target) {
+        let active = match live(registry, socket, target) {
             Ok(a) => a,
             Err(e) => return Err((e, owner)),
         };
@@ -219,6 +219,12 @@ impl<T> ScanLane<T> {
             return Err(Error::NO_ENTRY);
         }
         Ok(self.owner.abort(activation))
+    }
+
+    /// Original retained request, including during cancellation.
+    #[must_use = "qualify the exact retained scan work"]
+    pub fn request(&self, ticket: scan::Ticket) -> Option<&T> {
+        self.owner.request(ticket)
     }
 
     /// Producer cancellation state, checked before each subsequent RF batch.

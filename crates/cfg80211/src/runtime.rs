@@ -2,6 +2,7 @@
 //! Composition of native control, RF and MAC ownership.
 
 pub mod connection;
+pub mod scan;
 pub mod station;
 
 pub mod ap;

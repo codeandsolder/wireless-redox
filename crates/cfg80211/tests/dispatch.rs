@@ -197,7 +197,7 @@ impl Consumer<Profile<'static>> for Frontend {
         };
         let owned = request.ssids().map(<[u8]>::to_vec).collect();
         self.scan
-            .begin(registry, command.context.socket, request, owned)
+            .begin(registry, command.context.socket, request.target, owned)
             .map_err(|(e, _)| e)
     }
 }
@@ -1656,3 +1656,6 @@ fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> Te
     assert!(cache.expire(100_000, None).is_some());
     Ok(())
 }
+
+#[path = "dispatch/runtime_scan.rs"]
+mod runtime_scan;
