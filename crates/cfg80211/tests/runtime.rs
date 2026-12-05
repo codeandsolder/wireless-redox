@@ -56,7 +56,7 @@ const PROFILE: inv::Profile<'static> = inv::Profile {
     radios: &[inv::Radio {
         id: NS,
         common: Common {
-            roles: Role::Station.bit(),
+            roles: Role::Station.bit() | Role::Ap.bit(),
             features: 0,
             extended: [0; 4],
             mlo_roles: 0,
@@ -173,12 +173,19 @@ fn publish_link(
     reg: &mut inv::Registry<'_, inv::Profile<'static>>,
     grant: &rf::Grant,
 ) -> Test<(inv::Activation, inv::LinkId)> {
+    publish_role(reg, grant, Role::Station)
+}
+fn publish_role(
+    reg: &mut inv::Registry<'_, inv::Profile<'static>>,
+    grant: &rf::Grant,
+    role: Role,
+) -> Test<(inv::Activation, inv::LinkId)> {
     let wiphy = check(reg.reserve_wiphy(NS, PROFILE))?;
     check(reg.publish_wiphy(wiphy))?;
     let id = check(reg.reserve_interface(
         wiphy,
         inv::InterfaceSpec {
-            role: Role::Station,
+            role,
             ifindex: Some(NonZeroU32::MIN),
             address: MAC,
             radio: NS,
@@ -432,3 +439,6 @@ fn wrong_network_and_closed_inventory_cannot_arm_qualified_mac_receipt() -> Test
     check(reg.retire_link_drained(link))?;
     Ok(())
 }
+
+#[path = "runtime/ap.rs"]
+mod ap;
