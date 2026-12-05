@@ -89,6 +89,7 @@ struct redox_monitor_channel {
 	s32 power, reg_power, antenna_gain;
 	u16 width, number;
 	u8 band, passive, radar, noht;
+	u8 dfs_region;
 };
 
 struct redox_radio_ops {
@@ -112,6 +113,7 @@ struct redox_band {
 struct redox_radio {
 	const void *owner;
 	struct redox_radio_ops ops;
+	u8 dfs_region;
 	struct redox_band bands[3];
 };
 
@@ -163,6 +165,7 @@ static void redox_regulatory(struct wiphy *wiphy, struct regulatory_request *req
 {
 	struct redox_radio *radio = wiphy_priv(wiphy);
 
+	radio->dfs_region = req ? req->dfs_region : NL80211_DFS_UNSET;
 	if (req)
 		radio->ops.regulatory(radio->owner, wiphy, (const u8 *)req->alpha2,
 				     req->initiator, req->dfs_region,
@@ -203,6 +206,7 @@ static int redox_monitor_definition(struct wiphy *wiphy,
 	case NL80211_BAND_6GHZ: req.band = 2; break;
 	default: return -EOPNOTSUPP;
 	}
+	req.dfs_region = ((struct redox_radio *)wiphy_priv(wiphy))->dfs_region;
 	req.primary = primary->center_freq;
 	req.number = primary->hw_value;
 	req.center = def->center_freq1;

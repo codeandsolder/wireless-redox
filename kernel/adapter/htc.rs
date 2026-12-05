@@ -460,6 +460,16 @@ impl<P: Protocol> Controller<P> {
         Ok(ingress.transport_mut()?.radio_ready())
     }
 
+    /// Original boot's full PHY inventory, available after Unified Ready.
+    pub(crate) fn phy_capabilities(
+        &self,
+    ) -> core::result::Result<Option<wireless_ath12k::wmi_init::Capabilities>, htc_ingress::Error>
+    {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.phy_capabilities())
+    }
+
     /// Negotiate the target HTT protocol after firmware accepted WMI INIT.
     /// Metadata is selected by the platform operating mode, not the WMI
     /// RX peer metadata version (these are independent wire formats).

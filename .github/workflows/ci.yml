@@ -58,6 +58,7 @@ jobs:
         scripts/wmi-peer-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/wmi-assoc-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/wmi-startup-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
+        scripts/ath12k-profile-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/wmi-init-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/srng-reo-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         curl --fail --location --retry 3 --output "$reference_dir/752.patch" https://raw.githubusercontent.com/codeandsolder/openwrt-acer-wave-7/cddc97c3999149e28f42fe0a2f5ede28868d7506/package/kernel/mac80211/patches/ath12k/752-wifi-ath12k-retire-only-terminal-tx-completions.patch

@@ -160,7 +160,7 @@ MSDU status records, original decap formats and per-MPDU errors. Monitor
 default-status filter is published during startup. The live HTC controller
 exposes transactional full-capture, status-only and disable selections;
 full capture requires an exact up monitor VDEV. Filter publication is not
-a firmware acknowledgment or DMA fence. Actual platform wiphy registration, regulatory configuration, ordered
+a firmware acknowledgment or DMA fence. Board regulatory integration, firmware regulatory programming, ordered
 VDEV ingress drainage and physical capture qualification remain separate
 work. The native sink receives a bounded radiotap prefix
 and a scatter-backed MAC view for qualified raw or native-Wi-Fi captures.
@@ -204,7 +204,11 @@ by the probe targets. The monitor-wiphy owner now registers the wiphy
 and child together
 from the original HIF, checks its MAC and channel inventory against
 the selected PHY, and retains both through group recovery. The platform
-supplies the exact boot/board capability profile and ordered VDEV drain.
+supplies only independent board channel limits and EHT policy. The native
+owner derives the complete HT/VHT/HE/EHT capability records from the exact
+acknowledged firmware inventory, intersects the original channel tables,
+and qualifies width and DFS-region restrictions. Firmware regulatory
+programming and ordered VDEV drain remain integration work.
 In-place retuning accepts
 an authorized START profile and NSS, keeps the original VDEV, revokes
 host delivery immediately, and converges after the outstanding command

@@ -827,6 +827,15 @@ impl Transport {
         }
     }
 
+    /// Full PHY inventory from the same discovery that produced the
+    /// acknowledged INIT plan. Never expose a pre-ready or faulted boot.
+    #[must_use = "derive the frontend from the acknowledged original boot"]
+    pub fn phy_capabilities(&self) -> Option<wmi_init::Capabilities> {
+        let ready = self.radio_ready()?;
+        let caps = self.discovery.as_ref()?.capabilities()?;
+        (caps.boot == self.boot && caps.radio == ready.plan().radio()).then_some(caps)
+    }
+
     /// Prepare the reference HTT version request after Unified Ready.
     /// Normal operation uses TCL metadata V2; factory test mode uses V1.
     ///

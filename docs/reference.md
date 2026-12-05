@@ -853,7 +853,7 @@ metadata, so only agreed 20 MHz allocations are emitted. Wider B1 words
 remain available in telemetry without fabricated channel placement.
 Current radiotap HE reserves TB data6 bits 5..7, despite older Linux
 definitions. The monitor oracle checks 4096 HE-MU vectors using the
-original masks and independently verified UL/DL correction. Physical monitor capture qualification, transformed-body reconstruction where evidence permits, platform wiphy registration, regulatory configuration, ordered VDEV ingress drainage, and hardware FCS/RSSI qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
+original masks and independently verified UL/DL correction. Physical monitor capture qualification, transformed-body reconstruction where evidence permits, board regulatory integration, firmware regulatory programming, ordered VDEV ingress drainage, and hardware FCS/RSSI qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
 descriptor structures, masks and capture extent definitions from pinned
 backports-7.2 and compares 102,400 vectors plus 64 embedded references.
 Firmware does not provide an ID generation, so rotation reduces immediate
@@ -984,9 +984,38 @@ using the current power and flags; an invalid channel remains paused,
 with STOP/DOWN/status restoration and no VDEV deletion. Recovery
 joins the endpoint and closes the wiphy callbacks, drains the original
 HIF, unregisters the child, then frees its wiphy. The platform supplies
-the exact boot/board-derived capability and regulatory band inventory,
-including advertised HT/VHT/HE/EHT widths; ordered VDEV drainage and
-physical RF/DMA qualification remain separate.
+independent board channel restrictions and EHT policy, rather than a
+fabricated PHY capability table. Ordered VDEV drainage, firmware
+regulatory programming and physical RF/DMA qualification remain separate.
+
+### ath12k boot-derived PHY profile
+
+The original selected full 59-word MAC/PHY record and matching EXT2 EHT
+record remain owned by WMI discovery, separate from the copied INIT plan.
+The native frontend obtains these capabilities only after Unified Ready
+and validates the exact boot/radio identity. IPQ5332 and QCN6432 both use
+per-radio capability records (`single_pdev_only = false`); no unrelated
+mode's 320 MHz bit is merged. EHT requires firmware service 289 and
+board policy, with an exact matching EXT2 record. VHT/HE require services
+8/98. The physical band profile maps firmware HT/VHT flags, HE/EHT MAC
+and PHY words, MCS/NSS and PPE threshold encodings; it retains asymmetric
+sparse TX/RX chains and derives compact logical NSS maps independently
+for TX and RX, including the supported half/one 160 MHz ratios. Unsupported
+ratio selectors cannot advertise HE160. The original C uses the TX mask
+for RX160 and clips shifted sparse masks; the Rust profile counts
+physical chains independently rather than copying those defects.
+Contiguous 160 capability survives removing 80+80, and 320 is limited to
+6 GHz. Channel numbers and legacy rates follow the original inventory.
+The profile intersects the independent board channel list, then the
+shared Linux wiphy/regulatory validation; current DFS region qualifies
+5.9 GHz admission (firmware service 247 or a known non-FCC region).
+The monitor policy advertises no station/AP/scan operation.
+`scripts/ath12k-profile-parity.sh` extracts and compiles the hash-pinned
+original C tables and HE/EHT PPE functions; 102 channels, 12 rates and
+368 NSS/RU combinations match byte-for-byte. The platform supplies the
+actual board channel power/flags and EHT enable policy; no RF power is
+inferred from the capability range. Country change firmware programming
+remains independent of this host profile.
 
 LMAC worker bindings own the descriptor allocation and retain both
 coherent pointer tables. Each host pointer slot has a single writer.

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Bind the shared cfg80211 monitor wiphy to the exact live ath12k HIF.
 //!
-//! The platform supplies its firmware/board-derived band capability
-//! profile. cfg80211 owns the current regulatory view. No initial channel
+//! Capabilities come from the original firmware discovery; the platform
+//! supplies independent board channel limits. cfg80211 owns the current
+//! regulatory view. No initial channel
 //! is assumed from firmware frequency bounds or an old boot.
 
 use core::mem::ManuallyDrop;
@@ -14,6 +15,7 @@ use wireless_ath12k::{
     monitor_channel::Request,
     monitor_control::Config,
     platform_lifecycle::GroupDrained,
+    radio_profile::{self, BandProfile},
     transport::{BootIdentity, VifTarget},
     wmi_init::Radio,
     wmi_vdev::Streams,
@@ -25,9 +27,146 @@ use super::{hif_start, htc, monitor_netdev, wiphy};
 
 const MONITOR_ROLE: u8 = 1 << 4;
 
+/// Independent board restriction inventory, not a Linux capability
+/// advertisement. Never derive RF power from the raw PHY frequency range.
+pub(crate) struct Limits<'a> {
+    pub(crate) channels: &'a [wiphy::ChannelSpec],
+    pub(crate) allow_eht: bool,
+}
+
+struct Storage {
+    band: u8,
+    channels: KVVec<wiphy::ChannelSpec>,
+    rates: KVVec<wiphy::Rate>,
+    legacy: wiphy::LegacyCaps,
+    roles: [wiphy::RoleCaps; 5],
+}
+
+fn legacy(profile: &BandProfile) -> wiphy::LegacyCaps {
+    let mut caps = wiphy::LegacyCaps::default();
+    if let Some(ht) = profile.ht {
+        caps.ht_present = 1;
+        caps.ht_cap = ht.cap;
+        caps.ht_factor = ht.factor;
+        caps.ht_density = ht.density;
+        caps.ht_mcs = ht.mcs;
+    }
+    if let Some(vht) = profile.vht {
+        caps.vht_present = 1;
+        caps.vht_cap = vht.cap;
+        caps.vht_mcs = vht.mcs;
+    }
+    caps
+}
+
+fn role(profile: &BandProfile) -> wiphy::RoleCaps {
+    let mut caps = wiphy::RoleCaps::default();
+    if let Some(he) = profile.he {
+        caps.he_present = 1;
+        caps.he_mac = he.mac;
+        caps.he_phy = he.phy;
+        caps.he_mcs = he.mcs;
+        caps.he_ppe = he.ppe;
+        caps.he_6ghz = he.six_ghz;
+    }
+    if let Some(eht) = profile.eht {
+        caps.eht_present = 1;
+        caps.eht_mac = eht.mac;
+        caps.eht_phy = eht.phy;
+        caps.eht_mcs = eht.mcs;
+        caps.eht_ppe = eht.ppe;
+    }
+    caps
+}
+
+impl Storage {
+    #[inline(never)]
+    fn prepare(profile: BandProfile, limits: &Limits<'_>) -> Result<Option<Self>> {
+        let band = match profile.band() {
+            Band::Ghz2 => 0,
+            Band::Ghz5 => 1,
+            Band::Ghz6 => 2,
+            _ => return Err(EINVAL),
+        };
+        let mut channels = KVVec::new();
+        for channel in profile.channels() {
+            let Some(board) = limits
+                .channels
+                .iter()
+                .find(|board| board.band == band && board.number == channel.number)
+            else {
+                continue;
+            };
+            let mut channel = *board;
+            // Publish the same width restrictions used by the control
+            // callback; do not make userspace discover them by rejection.
+            for (width, flags) in [
+                (40, (1 << 4) | (1 << 5)),
+                (80, 1 << 7),
+                (160, 1 << 8),
+                (320, 1 << 19),
+            ] {
+                if !profile.supports_width(width) {
+                    channel.flags |= flags;
+                }
+            }
+            if profile.he.is_none() {
+                channel.flags |= 1 << 13;
+            }
+            if profile.eht.is_none() {
+                channel.flags |= 1 << 20;
+            }
+            channels.push(channel, GFP_KERNEL)?;
+        }
+        if channels.is_empty() {
+            return Ok(None);
+        }
+        let mut rates = KVVec::with_capacity(profile.rates().len(), GFP_KERNEL)?;
+        for rate in profile.rates() {
+            rates.push(
+                wiphy::Rate {
+                    flags: rate.flags,
+                    bitrate: rate.bitrate,
+                    value: rate.value,
+                    short_value: rate.short,
+                },
+                GFP_KERNEL,
+            )?;
+        }
+        let legacy = legacy(&profile);
+        let mut roles = [wiphy::RoleCaps::default(); 5];
+        roles[4] = role(&profile);
+        Ok(Some(Self {
+            band,
+            channels,
+            rates,
+            legacy,
+            roles,
+        }))
+    }
+
+    fn view(&self) -> wiphy::BandProfile<'_> {
+        wiphy::BandProfile {
+            band: self.band,
+            channels: self.channels.as_slice(),
+            rates: self.rates.as_slice(),
+            legacy: &self.legacy,
+            roles: &self.roles,
+        }
+    }
+}
+
+fn profile_error(error: radio_profile::Error) -> Error {
+    match error {
+        radio_profile::Error::Geometry | radio_profile::Error::Ppe => EINVAL,
+        radio_profile::Error::MissingEht => ENODEV,
+    }
+}
+
 #[pin_data]
 struct Policy<P: htc::Protocol> {
     radio: Radio,
+    profiles: KVVec<BandProfile>,
     #[pin]
     endpoint: Mutex<Option<Arc<monitor_netdev::Registered<P>>>>,
 }
@@ -57,6 +196,16 @@ unsafe impl<P: htc::Protocol> wiphy::Operations for Arc<Policy<P>> {
             passive: channel.passive(),
             radar: channel.radar(),
         };
+        let profile = self
+            .profiles
+            .iter()
+            .find(|profile| profile.band() == request.primary.band)
+            .ok_or(EINVAL)?;
+        if !profile.supports_width(request.width_mhz)
+            || !profile.permits_region(request.center_mhz, request.width_mhz, channel.dfs_region)
+        {
+            return Err(ENOTSUPP);
+        }
         let tuning = request.tuning(self.radio).map_err(|_| EINVAL)?;
         let endpoint = self.endpoint.lock();
         monitor_netdev::Registered::set_tuning(
@@ -107,51 +256,73 @@ impl<P: htc::Protocol> Registered<P> {
     /// Ready and the selected PHY, not from platform guesses.
     ///
     /// # Safety
-    /// Caller supplies the exact firmware/board-derived capability profile
-    /// (including regulatory power/flags), retains the module, serializes
+    /// Caller supplies original board channel limits (power/flags),
+    /// retains the module, serializes
     /// with recovery, and transfers the returned owner into that graph.
     /// Called outside RTNL, wiphy, HIF and group locks.
     pub(crate) unsafe fn register(
         hif: &hif_start::Owner<P>,
-        profile: &wiphy::Profile<'_>,
+        limits: &Limits<'_>,
         name: &CStr,
         rts_threshold: u32,
     ) -> Result<Arc<Self>> {
-        let ready = hif.with_runtime(|runtime| {
-            runtime
+        let (ready, caps) = hif.with_runtime(|runtime| {
+            let ready = runtime
                 .controller
                 .radio_ready()
                 .map_err(|_| EIO)?
-                .ok_or(ENODEV)
+                .ok_or(ENODEV)?;
+            let caps = runtime
+                .controller
+                .phy_capabilities()
+                .map_err(|_| EIO)?
+                .ok_or(ENODEV)?;
+            Ok((ready, caps))
         })?;
         let radio = ready.plan().radio();
-        if profile.roles != MONITOR_ROLE
-            || profile.mac != ready.mac()
-            || profile.scan_ssids != 0
-            || profile.scan_ie != 0
-            || profile.random_scan
-        {
+        if caps.boot != hif.boot() || caps.radio != radio {
             return Err(EINVAL);
         }
-        // Validate that every advertised channel actually belongs to the
-        // selected PHY's physical band. This is not regulatory authority.
-        let mut tx_antennas = 0;
-        let mut rx_antennas = 0;
-        for band in profile.bands {
-            for channel in band.channels {
-                let channel = channel.channel()?;
-                let mhz = channel.frequency_khz().ok_or(EINVAL)? / 1000;
-                let limits = radio.band(channel.band).ok_or(EINVAL)?;
-                tx_antennas |= limits.tx_chains;
-                rx_antennas |= limits.rx_chains;
-                if !limits.contains(mhz) || limits.streams().is_none() {
-                    return Err(EINVAL);
-                }
+        for (index, board) in limits.channels.iter().enumerate() {
+            board.channel()?;
+            if limits.channels[..index]
+                .iter()
+                .any(|old| old.band == board.band && old.number == board.number)
+            {
+                return Err(EINVAL);
             }
         }
-        if profile.tx_antennas != tx_antennas || profile.rx_antennas != rx_antennas {
-            return Err(EINVAL);
+        let mut storage = KVVec::new();
+        let mut profiles = KVVec::new();
+        let mut tx_antennas = 0;
+        let mut rx_antennas = 0;
+        for band in [Band::Ghz2, Band::Ghz5, Band::Ghz6] {
+            let Some(profile) =
+                BandProfile::new(&caps, band, limits.allow_eht).map_err(profile_error)?
+            else {
+                continue;
+            };
+            if let Some(band) = Storage::prepare(profile, limits)? {
+                tx_antennas |= profile.antennas[0];
+                rx_antennas |= profile.antennas[1];
+                profiles.push(profile, GFP_KERNEL)?;
+                storage.push(band, GFP_KERNEL)?;
+            }
         }
+        let mut views = KVVec::with_capacity(storage.len(), GFP_KERNEL)?;
+        for band in &storage {
+            views.push(band.view(), GFP_KERNEL)?;
+        }
+        let profile = wiphy::Profile {
+            mac: ready.mac(),
+            tx_antennas,
+            rx_antennas,
+            roles: MONITOR_ROLE,
+            scan_ssids: 0,
+            scan_ie: 0,
+            random_scan: false,
+            bands: views.as_slice(),
+        };
         let streams = |band| radio.band(band).and_then(|limits| limits.streams());
         let absent = Streams { tx: 0, rx: 0 };
         let config = Config {
@@ -174,6 +345,7 @@ impl<P: htc::Protocol> Registered<P> {
         let policy = Arc::pin_init(
             pin_init!(Policy {
                 radio,
+                profiles,
                 endpoint <- kernel::new_mutex!(None, "ath12k-monitor-wiphy-endpoint"),
             }),
             GFP_KERNEL,
@@ -182,7 +354,7 @@ impl<P: htc::Protocol> Registered<P> {
         // SAFETY: profile, original parent and module lifetime are bound
         // to the current HIF; no child is yet published.
         let radio = unsafe {
-            wiphy::Registered::register(&parent, hif.boot().generation, profile, policy.clone())
+            wiphy::Registered::register(&parent, hif.boot().generation, &profile, policy.clone())
         }?;
         // SAFETY: the returned owner retains the original wiphy before
         // publishing the child. No authorized channel exists yet.
