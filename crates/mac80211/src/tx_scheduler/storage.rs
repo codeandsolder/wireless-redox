@@ -2,6 +2,7 @@
 //! Caller-allocated storage and opaque incarnation-qualified identities.
 
 use super::{Ac, BaState, Limits, effective_deficit};
+use crate::tx_ba::DialogTokens;
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ieee80211::qos::Tid;
 
@@ -15,6 +16,27 @@ pub(super) struct Identity {
 /// Station or interface incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OwnerId(pub(super) Identity);
+
+/// Peer-wide BA sequence domain, independent of any physical link or FIFO.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BaDomain {
+    pub(super) owner: OwnerId,
+    pub(super) tid: Tid,
+}
+
+impl BaDomain {
+    /// Original scheduler peer owner.
+    #[must_use = "retain the peer incarnation across link retirement"]
+    pub const fn owner(self) -> OwnerId {
+        self.owner
+    }
+
+    /// Shared traffic identifier.
+    #[must_use = "route callbacks to the same TID"]
+    pub const fn tid(self) -> Tid {
+        self.tid
+    }
+}
 
 /// TX queue incarnation, independent of station/link numeric reuse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -166,6 +188,8 @@ pub struct OwnerSlot {
     pub(super) weight: u16,
     pub(super) airtime: [Airtime; 4],
     pub(super) limits: Option<[Limits; 4]>,
+    pub(super) ba: [Option<BaState>; 8],
+    pub(super) tokens: DialogTokens,
 }
 
 /// Storage for one TXQ, allocated in process context.
@@ -185,8 +209,6 @@ pub struct QueueSlot {
     pub(super) last: Option<usize>,
     pub(super) queued: usize,
     pub(super) outstanding: usize,
-    pub(super) ba: Option<BaState>,
-    pub(super) ba_anchor: Option<QueueId>,
 }
 
 #[derive(Debug)]
