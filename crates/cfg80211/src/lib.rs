@@ -7,5 +7,6 @@
 pub mod nl80211;
 
 pub mod endpoint;
+pub mod inventory;
 
 pub mod scan;
