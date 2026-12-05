@@ -42,6 +42,7 @@ fn policy() -> Result<Policy<'static>, String> {
         world_fallback: false,
         unii: 0x1f,
         eht: true,
+        streams: 4,
         channels: &CHANNELS,
     })
 }

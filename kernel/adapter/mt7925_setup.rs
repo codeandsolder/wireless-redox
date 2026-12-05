@@ -18,7 +18,7 @@ use wireless_mt7925::{
     firmware::PatchOutcome,
     hif, offchannel,
     pci::RingKind,
-    plane, pm, regulatory, ring, roc, rx, scan, scheduled,
+    plane, pm, regulatory, regulatory_gate, ring, roc, rx, scan, scheduled,
     session::Epoch,
 };
 
@@ -139,6 +139,7 @@ pub(crate) struct Context {
     images: Images,
     inventory: Option<device_config::Inventory>,
     radio: regulatory::Regulatory,
+    host_gate: Arc<regulatory_gate::Gate>,
     pub(crate) offchannel: Arc<Controller>,
     pub(crate) cqm: Arc<mt7925_cqm::Controller>,
     receive_filter: Arc<Mutex<filter::Owner>>,
@@ -235,10 +236,11 @@ impl Context {
     }
 
     pub(crate) fn home_tx_allowed(&self) -> bool {
-        matches!(
-            self.offchannel.progress(&self.radio),
-            offchannel::Progress::Idle | offchannel::Progress::Configured(_)
-        )
+        self.host_gate.allowed()
+            && matches!(
+                self.offchannel.progress(&self.radio),
+                offchannel::Progress::Idle | offchannel::Progress::Configured(_)
+            )
     }
 
     pub(crate) fn receive_filter(&self) -> Option<filter::Applied> {
@@ -426,10 +428,31 @@ impl Context {
     }
 
     /// Revoke all policy permits before the platform closes/drains TX,
-    /// firmware scans and off-channel activity. Reapply only after that
-    /// fence and while holding the exclusive radio configuration owner.
+    /// firmware scans and off-channel activity. Terminal epoch retirement
+    /// seals the host gate permanently; policy changes use begin_regulatory.
     pub(crate) fn close_radio(&mut self) {
+        self.host_gate.seal();
         self.radio.close();
+    }
+
+    /// The immutable, epoch-owned notifier admission gate. Clones do not
+    /// grant access to native device resources or the Port mutex.
+    pub(crate) fn host_gate(&self) -> Arc<regulatory_gate::Gate> {
+        self.host_gate.clone()
+    }
+
+    pub(crate) fn rf_allowed(&self) -> bool {
+        self.host_gate.allowed()
+    }
+
+    /// Join the original operation through the Port, then close the old
+    /// firmware generation. The notifier already revoked new admission.
+    pub(crate) fn begin_regulatory(&mut self, ticket: regulatory_gate::Ticket) -> Result {
+        if !self.host_gate.pending(ticket) {
+            return Err(EAGAIN);
+        }
+        self.radio.close();
+        Ok(())
     }
 
     pub(crate) const fn regulatory(&self) -> &regulatory::Regulatory {
@@ -442,7 +465,7 @@ impl Context {
         usage: regulatory::Usage,
         phy: regulatory::Phy,
     ) -> core::result::Result<regulatory::Permit, regulatory::Error> {
-        if !self.ready_for(self.resources.epoch()) {
+        if !self.rf_allowed() || !self.ready_for(self.resources.epoch()) {
             return Err(regulatory::Error::State);
         }
         self.radio.permit(&self.channels, channel, usage, phy)
@@ -462,7 +485,7 @@ impl Context {
         T: Send + 'static,
         C: super::mt7925_status::Delivery<T>,
     {
-        if !self.ready_for(target.station.epoch) {
+        if !self.rf_allowed() || !self.ready_for(target.station.epoch) {
             return Err(Failure::Kernel(ENODEV));
         }
         engine.check_data_idle().map_err(Failure::Kernel)?;
@@ -501,7 +524,7 @@ impl Context {
         T: Send + 'static,
         C: super::mt7925_status::Delivery<T>,
     {
-        if !self.ready_for(target.station.epoch) {
+        if !self.rf_allowed() || !self.ready_for(target.station.epoch) {
             return Err(Failure::Kernel(ENODEV));
         }
         self.allow_other_beacons(engine)?;
@@ -533,7 +556,7 @@ impl Context {
         T: Send + 'static,
         C: super::mt7925_status::Delivery<T>,
     {
-        if !self.ready_for(ticket.epoch()) {
+        if !self.rf_allowed() || !self.ready_for(ticket.epoch()) {
             return Err(Failure::Kernel(ENODEV));
         }
         engine.check_data_idle().map_err(Failure::Kernel)?;
@@ -560,7 +583,8 @@ impl Context {
         T: Send + 'static,
         C: super::mt7925_status::Delivery<T>,
     {
-        self.ready_for(ticket.epoch())
+        self.rf_allowed()
+            && self.ready_for(ticket.epoch())
             && stations.encode(|registry| {
                 self.offchannel
                     .take_scheduled(registry, &self.radio, ticket)
@@ -579,7 +603,7 @@ impl Context {
         T: Send + 'static,
         C: super::mt7925_status::Delivery<T>,
     {
-        if !self.ready_for(self.resources.epoch()) {
+        if !self.rf_allowed() || !self.ready_for(self.resources.epoch()) {
             return Err(Failure::Kernel(ENODEV));
         }
         let caps = self.inventory.ok_or(Failure::Kernel(ENODEV))?.capabilities;
@@ -611,8 +635,10 @@ impl Context {
     pub(crate) fn apply_regulatory<EV: Events, S: ReceiveSink, T: DataTx, F>(
         &mut self,
         engine: &Engine<EV, S, T, F>,
+        ticket: regulatory_gate::Ticket,
         policy: regulatory::Policy<'_>,
     ) -> core::result::Result<regulatory::Generation, Failure> {
+        self.begin_regulatory(ticket).map_err(Failure::Kernel)?;
         if !self.ready_for(self.resources.epoch()) {
             return Err(Failure::Kernel(ENODEV));
         }
@@ -626,7 +652,7 @@ impl Context {
         let config = inventory.configuration(ram).map_err(|error| {
             Failure::Regulatory(regulatory::Failure::Policy(regulatory::Error::Clc(error)))
         })?;
-        engine
+        let generation = engine
             .command(|transport| {
                 self.radio.apply(
                     config,
@@ -637,7 +663,12 @@ impl Context {
                 )
             })
             .map_err(Failure::Kernel)?
-            .map_err(Failure::Regulatory)
+            .map_err(Failure::Regulatory)?;
+        if !self.host_gate.publish(ticket) {
+            self.radio.close();
+            return Err(Failure::Kernel(EAGAIN));
+        }
+        Ok(generation)
     }
 }
 
@@ -691,6 +722,8 @@ impl Context {
             GFP_KERNEL,
         )
         .map_err(Failure::Kernel)?;
+        let host_gate = Arc::new(regulatory_gate::Gate::new(epoch), GFP_KERNEL)
+            .map_err(|_| Failure::Kernel(ENOMEM))?;
         let context = KBox::new_uninit(GFP_KERNEL)
             .map_err(|_| Failure::Kernel(ENOMEM))?
             .write_init(try_init!(Self {
@@ -705,6 +738,7 @@ impl Context {
                 images,
                 inventory: None,
                 radio: regulatory::Regulatory::new(epoch),
+                host_gate,
                 offchannel,
                 cqm,
                 receive_filter,

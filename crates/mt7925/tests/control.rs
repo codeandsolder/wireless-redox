@@ -354,6 +354,58 @@ mod bss_policy {
     }
 
     #[test]
+    fn rf_revocation_allows_only_explicit_control_teardown() -> Result<(), Error> {
+        let mut registry = Registry::new(EPOCH);
+        let station = install(
+            &mut registry,
+            Connection::InfrastructureStation,
+            BssState::Connected,
+        )?;
+        registry.close(station)?;
+        let ticket = registry.begin(station, Operation::Update)?;
+        let target = registry.target(ticket)?;
+        for (command, requires_rf) in [
+            (BssCommand::Disable, false),
+            (BssCommand::Arp(&[]), false),
+            (BssCommand::Arp(&[[192, 0, 2, 1]]), true),
+            (BssCommand::PowerSave(Mode::Dynamic), true),
+            (BssCommand::BeaconTiming(timing()), true),
+        ] {
+            let mut output = [0; 64];
+            let request = control::bss_power(&registry, target, SELECTORS, command, &mut output)?;
+            assert_eq!(
+                Plan::new(&registry, ticket, &[request])?.requires_rf_admission(),
+                requires_rf
+            );
+        }
+        for (state, requires_rf) in [(BssState::Disconnected, false), (BssState::Connected, true)] {
+            let mut output = [0; 64];
+            let mut bss = Bss::new(target, SELECTORS, &mut output)?;
+            bss.basic(&registry, basic(station, state))?;
+            let requests = [bss.finish()?];
+            assert_eq!(
+                Plan::new(&registry, ticket, &requests)?.requires_rf_admission(),
+                requires_rf
+            );
+        }
+        for (state, requires_rf) in [
+            (StationState::None, false),
+            (StationState::Authenticated, true),
+            (StationState::Associated, true),
+        ] {
+            let mut output = [0; 64];
+            let mut sta = Sta::new(target, SELECTORS, &mut output)?;
+            sta.state(state, None)?;
+            let requests = [sta.finish()?];
+            assert_eq!(
+                Plan::new(&registry, ticket, &requests)?.requires_rf_admission(),
+                requires_rf
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn power_and_arp_wire_extents() -> Result<(), Error> {
         let mut bytes = [0xa5; 64];
         for bss in 0..4 {

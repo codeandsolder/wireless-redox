@@ -8,7 +8,6 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use kernel::{prelude::*, sync::Arc};
-use wireless_cfg80211::scan::Ticket;
 use wireless_ieee80211::channel::Band;
 use wireless_mt7925::{
     legacy::Modulation,
@@ -18,6 +17,7 @@ use wireless_mt7925::{
 
 use super::{
     mt7925_driver::{Frontend, Port},
+    mt7925_regulatory::{Upper, Worker},
     wiphy,
 };
 
@@ -119,45 +119,6 @@ impl Storage {
     }
 }
 
-/// Keep the original PCI reservation and module reference in the callback
-/// owner itself. Every cloned Controller retains it, not just Registered.
-pub(crate) struct Pinned<P: Frontend, C: wiphy::Operations> {
-    inner: C,
-    _port: Arc<Port<P>>,
-}
-
-// SAFETY: all original callback contracts are forwarded unmodified, and
-// the exact Port (including module pin) lives as long as every clone.
-unsafe impl<P: Frontend, C: wiphy::Operations> wiphy::Operations for Pinned<P, C> {
-    fn start(
-        &self,
-        ticket: Ticket,
-        interface: wiphy::Interface,
-        request: wiphy::ScanInput,
-    ) -> Result {
-        self.inner.start(ticket, interface, request)
-    }
-    fn abort(&self, ticket: Ticket) {
-        self.inner.abort(ticket);
-    }
-    fn monitor_channel(
-        &self,
-        interface: Option<wiphy::Interface>,
-        channel: wiphy::MonitorChannel,
-    ) -> Result {
-        self.inner.monitor_channel(interface, channel)
-    }
-    fn revoke(&self) {
-        self.inner.revoke();
-    }
-    fn regulatory(&self, change: wiphy::RegulatoryChange) {
-        self.inner.regulatory(change);
-    }
-    fn join(&self) {
-        self.inner.join();
-    }
-}
-
 static RADIO_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 fn next_id() -> Result<NonZeroU64> {
@@ -178,12 +139,12 @@ fn error(e: profile::Error) -> Error {
 
 /// Sole registered radio plus its exact immutable advertised inventory.
 /// The frontend owns this through child interface teardown.
-pub(crate) struct Radio<P: Frontend, C: wiphy::Operations> {
-    pub(crate) registered: wiphy::Registered<Pinned<P, C>>,
+pub(crate) struct Radio<P: Frontend, C: Upper<P>> {
+    pub(crate) registered: wiphy::Registered<Arc<Worker<P, C>>>,
     pub(crate) profile: Profile,
 }
 
-impl<P: Frontend, C: wiphy::Operations> Radio<P, C> {
+impl<P: Frontend, C: Upper<P>> Radio<P, C> {
     /// Register using the actual original boot inventory and qualified
     /// frontend limits. Linux takes its own copies of every band record.
     /// # Safety
@@ -192,8 +153,13 @@ impl<P: Frontend, C: wiphy::Operations> Radio<P, C> {
     /// advertised mode/role and joins/removes all child interfaces before
     /// dropping this radio. No producer may reenter the Port from wiphy
     /// callbacks; they only queue work under the original callback contract.
-    pub(crate) unsafe fn register(port: Arc<Port<P>>, limits: Limits, ops: C) -> Result<Self> {
-        let (parent, profile) = port.with_live(|live| {
+    pub(crate) unsafe fn register(
+        port: Arc<Port<P>>,
+        limits: Limits,
+        ops: C,
+        drain_ms: NonZeroU64,
+    ) -> Result<Self> {
+        let (parent, profile, gate) = port.with_live(|live| {
             if live.context.resources.epoch() != port.epoch()
                 || live.inventory.epoch() != port.epoch()
             {
@@ -202,6 +168,7 @@ impl<P: Frontend, C: wiphy::Operations> Radio<P, C> {
             Ok((
                 live.context.resources.device().clone(),
                 Profile::new(live.inventory.capabilities, limits).map_err(error)?,
+                live.context.host_gate(),
             ))
         })??;
         let mut storage = KVVec::new();
@@ -224,17 +191,9 @@ impl<P: Frontend, C: wiphy::Operations> Radio<P, C> {
         };
         // SAFETY: actual retained parent, copied boot profile, fresh radio
         // identity and serialized original frontend registration above.
-        let registered = unsafe {
-            wiphy::Registered::register(
-                &parent,
-                next_id()?,
-                &linux,
-                Pinned {
-                    inner: ops,
-                    _port: port,
-                },
-            )
-        }?;
+        let worker = Worker::allocate(port, gate, profile, ops, drain_ms)?;
+        let registered =
+            unsafe { wiphy::Registered::register(&parent, next_id()?, &linux, worker) }?;
         Ok(Self {
             registered,
             profile,

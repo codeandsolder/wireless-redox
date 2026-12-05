@@ -319,7 +319,12 @@ mod lifecycle_check {
         live: &mut Live<'_>,
         policy: regulatory::Policy<'_>,
     ) -> core::result::Result<regulatory::Generation, mt7925_setup::Failure> {
-        live.context.apply_regulatory(live.engine, policy)
+        let ticket = live
+            .context
+            .host_gate()
+            .revoke()
+            .ok_or(mt7925_setup::Failure::Kernel(EOVERFLOW))?;
+        live.context.apply_regulatory(live.engine, ticket, policy)
     }
 
     fn program_station(
@@ -695,19 +700,69 @@ mod scan_check {
 #[path = "../adapter/mt7925_wiphy.rs"]
 mod mt7925_wiphy;
 
+#[allow(
+    dead_code,
+    reason = "compile-only native regulatory worker qualification"
+)]
+#[path = "../adapter/mt7925_regulatory.rs"]
+mod mt7925_regulatory;
+
 mod profile_check {
     use super::{
-        lifecycle_check::Diagnostic, mt7925_driver::Port, mt7925_wiphy, wiphy_check::Policy,
+        lifecycle_check::Diagnostic,
+        mt7925_driver::{Live, Port},
+        mt7925_regulatory::{self, Upper},
+        mt7925_wiphy, wiphy,
     };
+    use core::num::NonZeroU64;
     use kernel::{prelude::*, sync::Arc};
-    use wireless_mt7925::profile::Limits;
+    use wireless_cfg80211::scan::Ticket as ScanTicket;
+    use wireless_ieee80211::channel::Channel;
+    use wireless_mt7925::{
+        host_regulatory::{BoardLimit, Domain},
+        profile::Limits,
+        regulatory_gate::{Gate, Ticket},
+    };
+
+    struct Policy {
+        drained: Result<bool>,
+        domain: Result<Domain>,
+        board: Option<BoardLimit<'static>>,
+    }
+
+    // SAFETY: compile-only policy receives runtime inputs to instantiate
+    // both branches. The diagnostic registration is never called.
+    unsafe impl Upper<Diagnostic> for Policy {
+        fn scan(&self, _: ScanTicket, _: wiphy::Interface, _: wiphy::ScanInput) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn abort(&self, _: ScanTicket) {}
+        fn revoked(&self) {}
+        fn drain(&self, _: &mut Live<'_, Diagnostic>) -> Result<bool> {
+            self.drained
+        }
+        fn domain(&self, _: &Live<'_, Diagnostic>, _: &wiphy::RegulatoryChange) -> Result<Domain> {
+            self.domain
+        }
+        fn board(&self, _: Channel) -> Option<BoardLimit<'_>> {
+            self.board
+        }
+        fn result(&self, _: &Gate, _: Ticket, _: mt7925_regulatory::Outcome) {}
+        fn join(&self) {}
+    }
     type Radio = mt7925_wiphy::Radio<Diagnostic, Policy>;
-    unsafe fn register(port: Arc<Port<Diagnostic>>, limits: Limits) -> Result<Radio> {
+    unsafe fn register(
+        port: Arc<Port<Diagnostic>>,
+        limits: Limits,
+        drain_ms: NonZeroU64,
+        policy: Policy,
+    ) -> Result<Radio> {
         // SAFETY: compile-only diagnostic never invokes registration.
-        unsafe { Radio::register(port, limits, Policy) }
+        unsafe { Radio::register(port, limits, policy, drain_ms) }
     }
     #[used]
-    static REGISTER: unsafe fn(Arc<Port<Diagnostic>>, Limits) -> Result<Radio> = register;
+    static REGISTER: unsafe fn(Arc<Port<Diagnostic>>, Limits, NonZeroU64, Policy) -> Result<Radio> =
+        register;
     #[used]
     static UNREGISTER: fn(Radio) = core::mem::drop;
 }

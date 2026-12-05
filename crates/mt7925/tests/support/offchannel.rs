@@ -40,6 +40,7 @@ impl Fixture {
             world_fallback: false,
             unii: 0x1f,
             eht: true,
+            streams: 4,
             channels: &channels,
         };
         let mut radio = Regulatory::new(EPOCH);
@@ -1069,6 +1070,7 @@ fn full_inventory_scan_plan_is_not_truncated() -> Result<(), String> {
         world_fallback: false,
         unii: 0x1f,
         eht: true,
+        streams: 4,
         channels: &channels,
     };
     let mut radio = Regulatory::new(EPOCH);

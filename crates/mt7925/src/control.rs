@@ -148,6 +148,7 @@ pub struct Request<'a> {
     security: Option<Security>,
     required_profile: Option<BssProfile>,
     beacon_change: Option<BeaconChange>,
+    enables_rf: bool,
     bytes: &'a [u8],
 }
 
@@ -231,6 +232,7 @@ pub fn device(
         security: None,
         required_profile: None,
         beacon_change: None,
+        enables_rf: enable,
         bytes,
     })
 }
@@ -439,6 +441,11 @@ pub fn bss_power<'a>(
             BssCommand::Disable => Some(BeaconChange::Disable),
             _ => None,
         },
+        enables_rf: match command {
+            BssCommand::Disable => false,
+            BssCommand::Arp(addresses) => !addresses.is_empty(),
+            _ => true,
+        },
         bytes: &output[..len],
     })
 }
@@ -484,6 +491,7 @@ pub fn edca(
         security: None,
         required_profile: None,
         beacon_change: None,
+        enables_rf: false,
         bytes,
     })
 }
@@ -816,6 +824,15 @@ impl<'a> Bss<'a> {
             security: self.security,
             required_profile: None,
             beacon_change: None,
+            enables_rf: self.channel.is_some()
+                || !matches!(
+                    (self.state, self.role),
+                    (Some(BssState::Inactive), _)
+                        | (
+                            Some(BssState::Disconnected),
+                            Some(Connection::InfrastructureStation | Connection::P2pClient)
+                        )
+                ),
             bytes: &self.writer.output[..self.writer.length],
         })
     }
@@ -1306,6 +1323,7 @@ pub struct Sta<'a> {
     selectors: Selectors,
     references: [Option<Station>; 3],
     writer: Writer<'a>,
+    quiescent_records: u16,
 }
 
 impl<'a> Sta<'a> {
@@ -1328,6 +1346,7 @@ impl<'a> Sta<'a> {
             target,
             selectors,
             references: [None; 3],
+            quiescent_records: 0,
             writer: Writer::new(output, &[target.bss(), wlan[0], 0, 0, 1, muar, wlan[1], 0])?,
         })
     }
@@ -1533,7 +1552,9 @@ impl<'a> Sta<'a> {
         let mut body = [0; 12];
         body[0] = state as u8;
         body[8] = vht_opmode.unwrap_or(0);
-        self.writer.append(7, &body)
+        self.writer.append(7, &body)?;
+        self.quiescent_records += u16::from(state == StationState::None && vht_opmode.is_none());
+        Ok(())
     }
 
     /// Encode one per-link Block Ack agreement.
@@ -1541,7 +1562,9 @@ impl<'a> Sta<'a> {
     /// # Errors
     /// TID outside the eight-bit enable mask or duplicate record.
     pub fn block_ack(&mut self, agreement: BlockAck) -> Result<(), Error> {
-        self.writer.append(6, &agreement.body()?)
+        self.writer.append(6, &agreement.body()?)?;
+        self.quiescent_records += u16::from(!agreement.enabled);
+        Ok(())
     }
 
     /// Encode the complete MLD membership using exact peer and interface
@@ -1678,6 +1701,8 @@ impl<'a> Sta<'a> {
             security: None,
             required_profile: None,
             beacon_change: None,
+            enables_rf: operation == Operation::Install
+                || (operation == Operation::Update && self.writer.count != self.quiescent_records),
             bytes: &self.writer.output[..self.writer.length],
         })
     }
@@ -1843,6 +1868,14 @@ impl<'a> Plan<'a> {
         self.requests
             .iter()
             .any(|request| matches!(request.form, Form::Bss(_) | Form::Offload | Form::Edca))
+    }
+
+    /// Whether this plan can enable a new RF operation or autonomous BSS
+    /// activity. The revoked gate still allows explicit disconnect, removal
+    /// and offload disable commands needed to drain the old policy.
+    #[must_use = "do not reenable transmitters during policy drain"]
+    pub fn requires_rf_admission(&self) -> bool {
+        self.requests.iter().any(|request| request.enables_rf)
     }
 
     /// Complete the exact reservation and update the acknowledged BSS

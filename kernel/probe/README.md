@@ -259,8 +259,11 @@ wiphy registration, exact Linux scan request owner, copied regulatory
 snapshot, MT7925 batched scan session and BSS observation route are also
 instantiated. The MT7925 wiphy owner obtains the original boot profile
 from the live PCI Port, retains the module in callback clones, and
-intersects it with explicit qualified frontend limits. Deferred
-Operations, frontend limits and TX policy remain diagnostic inputs. Production MLME, RX link routing, actual
+intersects it with explicit qualified frontend limits. The native deferred
+regulatory worker now instantiates the exact host-revision gate, latest
+notification queue, snapshot resolver, offchannel drain and firmware
+policy programming branches. Upper MLME/board policy and drain evidence,
+frontend limits and TX policy remain diagnostic inputs. Production MLME, RX link routing, actual
 event fences, off-channel RF arbitration, external cfg80211 ABI and
 physical qualification remain.
 
