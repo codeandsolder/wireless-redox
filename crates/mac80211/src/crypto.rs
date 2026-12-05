@@ -118,7 +118,7 @@ pub struct Receive {
 /// Proof of individual software MPDU authentication, not yet committed.
 /// TKIP retains a pending whole-MSDU Michael requirement.
 #[derive(Debug)]
-#[must_use]
+#[must_use = "retain authentication evidence with the original packet owner"]
 pub struct Opened {
     epoch: KeyEpoch,
     number: PacketNumber,
@@ -131,13 +131,13 @@ pub struct Opened {
 
 impl Opened {
     /// Fragment metadata for the existing shared reassembly collector.
-    #[must_use]
+    #[must_use = "preserve authenticated fragment identity during assembly"]
     pub const fn fragment(&self) -> Option<Fragment> {
         self.fragment
     }
 
     /// Exact captured receive key.
-    #[must_use]
+    #[must_use = "retain the exact key incarnation"]
     pub const fn epoch(&self) -> KeyEpoch {
         self.epoch
     }
@@ -146,7 +146,7 @@ impl Opened {
 /// Non-cloneable reservation of consecutive transmit packet numbers.
 /// Publish fragments in sequence and drop the whole MSDU on any failure.
 #[derive(Debug)]
-#[must_use]
+#[must_use = "consume the reserved packet-number range only once"]
 pub struct TxBatch {
     epoch: KeyEpoch,
     first: PacketNumber,
@@ -158,7 +158,7 @@ pub struct TxBatch {
 
 /// A fully authenticated MSDU and its normalized plaintext length.
 #[derive(Debug)]
-#[must_use]
+#[must_use = "retain replay proof with the admitted plaintext owner"]
 pub struct Admitted {
     /// Replay proof for the complete MPDU or fragment sequence.
     pub proof: Proof,
@@ -215,7 +215,7 @@ impl<P> Engine<P> {
     }
 
     /// Recover the provider, for workspace growth in process context.
-    #[must_use]
+    #[must_use = "retain the reusable primitive workspace"]
     pub fn into_provider(self) -> P {
         self.provider
     }
@@ -305,7 +305,7 @@ impl<P> Engine<P> {
         keys: &Keys<K>,
         receive: Receive,
         frame: Frame<'_>,
-        iv: &[u8; 8],
+        iv: [u8; 8],
         body: &mut [&mut [u8]],
         tag: &mut [u8],
     ) -> Result<Opened, Error<P::Error>>
@@ -314,7 +314,7 @@ impl<P> Engine<P> {
     {
         let epoch = receive.captured.epoch();
         let algorithm = epoch.algorithm();
-        let number = algorithm.packet_number(iv, epoch.identity().index)?;
+        let number = algorithm.packet_number(&iv, epoch.identity().index)?;
         let addresses = frame.addresses().ok_or(Error::Invalid)?;
         let expected = rx_security::Scope::for_receiver(
             receive.domain.peer,
@@ -633,21 +633,20 @@ fn tx_fragment(
     Fragment::parse_plaintext(domain, frame, protection, bytes)
 }
 
-impl<P> Engine<P> {
+impl TxBatch {
     /// Reserve a contiguous PN range for a complete fragmented MSDU.
     /// Caller supplies the first protected fragment's header and exact count.
     /// All unused PNs are burned on cancellation; retry must retain the
     /// already-encrypted owners rather than creating new ciphertext.
     /// # Errors
     /// Invalid fragment count/header, wrong key ownership or exhausted PN.
-    pub fn reserve_fragments<K>(
-        &mut self,
+    pub fn reserve<K>(
         keys: &mut Keys<K>,
         epoch: KeyEpoch,
         domain: Domain,
         first_frame: Frame<'_>,
         count: u8,
-    ) -> Result<TxBatch, rx_security::Error> {
+    ) -> Result<Self, rx_security::Error> {
         if !(2..=16).contains(&count)
             || first_frame
                 .sequence_control()
@@ -660,7 +659,7 @@ impl<P> Engine<P> {
         let first = keys.reserve_tx_numbers(epoch, count)?;
         let fragment = tx_fragment(epoch, domain, first_frame, first, 0)
             .map_err(|_| rx_security::Error::InvalidSequence)?;
-        Ok(TxBatch {
+        Ok(Self {
             epoch,
             first,
             fragment,
@@ -669,7 +668,9 @@ impl<P> Engine<P> {
             next: 0,
         })
     }
+}
 
+impl<P> Engine<P> {
     /// Encrypt the next original fragment using its reserved consecutive PN.
     /// This does not publish to a transmit ring. A failure invalidates the
     /// remaining batch; the owning queue discards every unpublished fragment.

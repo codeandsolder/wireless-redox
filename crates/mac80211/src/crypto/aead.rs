@@ -18,7 +18,7 @@ pub enum Nonce {
 
 impl Nonce {
     /// Borrow the exact IV expected by the crypto transform.
-    #[must_use]
+    #[must_use = "pass the exact nonce to the selected transform"]
     pub const fn bytes(&self) -> &[u8] {
         match self {
             Self::Ccm(bytes) => bytes,
@@ -38,7 +38,7 @@ pub struct Input {
 
 impl Input {
     /// Borrow the exact associated data passed to the crypto provider.
-    #[must_use]
+    #[must_use = "authenticate the complete associated header"]
     pub fn aad(&self) -> &[u8] {
         &self.aad[..self.len]
     }
@@ -49,7 +49,7 @@ impl Input {
 pub struct Invalid;
 
 /// Authentication tag length for each negotiated AEAD cipher.
-#[must_use]
+#[must_use = "reserve the negotiated authentication tag length"]
 pub const fn tag_bytes(algorithm: Algorithm) -> Option<usize> {
     match algorithm {
         Algorithm::Tkip => None,

@@ -5,7 +5,7 @@ use core::num::NonZeroU64;
 use wireless_ieee80211::{frame::Frame, scatter::Span};
 use wireless_mac80211::{
     bip::{self, Crypto as _},
-    crypto::{Direction, Engine, Error, Provider, Receive, aead},
+    crypto::{Direction, Engine, Error, Provider, Receive, TxBatch, aead},
     pmf::{Decrypt as _, EncryptedInput},
     rx_fragments::{Domain, PacketNumber, raw::michael_mic},
     rx_security::{
@@ -185,7 +185,7 @@ fn failed_authentication_erases_spans_without_advancing_replay() -> Result<(), S
             &keys,
             rx,
             frame,
-            &iv,
+            iv,
             &mut [&mut body1, &mut body2],
             &mut tag
         ),
@@ -205,7 +205,7 @@ fn failed_authentication_erases_spans_without_advancing_replay() -> Result<(), S
         &keys,
         rx,
         frame,
-        &iv,
+        iv,
         &mut [&mut body1, &mut body2],
         &mut tag,
     ))?;
@@ -218,7 +218,7 @@ fn failed_authentication_erases_spans_without_advancing_replay() -> Result<(), S
     assert_eq!(admitted.proof.range(), (pn(1)?, pn(1)?));
     assert_eq!(admitted.payload_bytes, 5);
     assert!(matches!(
-        engine.open_mpdu(&keys, rx, frame, &iv, &mut [&mut body1], &mut tag),
+        engine.open_mpdu(&keys, rx, frame, iv, &mut [&mut body1], &mut tag),
         Err(Error::Security(_))
     ));
     assert_eq!(engine.into_provider().calls, 1);
@@ -242,7 +242,7 @@ fn fragmented_ae_admission_is_all_or_nothing_and_epoch_bound() -> Result<(), Str
         &keys,
         receive(&keys, algorithm, pn(10)?)?,
         first,
-        &[10, 0, 0, 0x20, 0, 0, 0, 0],
+        [10, 0, 0, 0x20, 0, 0, 0, 0],
         &mut [&mut body1],
         &mut tag,
     ))?;
@@ -250,7 +250,7 @@ fn fragmented_ae_admission_is_all_or_nothing_and_epoch_bound() -> Result<(), Str
         &keys,
         receive(&keys, algorithm, pn(11)?)?,
         last,
-        &[11, 0, 0, 0x20, 0, 0, 0, 0],
+        [11, 0, 0, 0x20, 0, 0, 0, 0],
         &mut [&mut body2],
         &mut tag,
     ))?;
@@ -258,7 +258,7 @@ fn fragmented_ae_admission_is_all_or_nothing_and_epoch_bound() -> Result<(), Str
         &keys,
         receive(&keys, algorithm, pn(10)?)?,
         first,
-        &[10, 0, 0, 0x20, 0, 0, 0, 0],
+        [10, 0, 0, 0x20, 0, 0, 0, 0],
         &mut [&mut body1],
         &mut tag,
     ))?;
@@ -277,7 +277,7 @@ fn fragmented_ae_admission_is_all_or_nothing_and_epoch_bound() -> Result<(), Str
         &keys,
         receive(&keys, algorithm, pn(12)?)?,
         late_frame,
-        &[12, 0, 0, 0x20, 0, 0, 0, 0],
+        [12, 0, 0, 0x20, 0, 0, 0, 0],
         &mut [&mut body1],
         &mut tag,
     ))?;
@@ -310,7 +310,7 @@ fn tkip_icv_is_not_michael_authentication() -> Result<(), String> {
         &keys,
         rx,
         frame,
-        &iv,
+        iv,
         &mut [&mut data, &mut mic],
         &mut crc.to_le_bytes(),
     ))?;
@@ -329,7 +329,7 @@ fn tkip_icv_is_not_michael_authentication() -> Result<(), String> {
         &keys,
         rx,
         frame,
-        &iv,
+        iv,
         &mut [&mut data, &mut mic],
         &mut crc.to_le_bytes(),
     ))?;
@@ -342,7 +342,7 @@ fn tkip_icv_is_not_michael_authentication() -> Result<(), String> {
     let iv = [0, 0x20, 2, 0x20, 0, 0, 0, 0];
     let rx = receive(&keys, algorithm, pn(2)?)?;
     assert!(matches!(
-        engine.open_mpdu(&keys, rx, frame, &iv, &mut [&mut body], &mut bad),
+        engine.open_mpdu(&keys, rx, frame, iv, &mut [&mut body], &mut bad),
         Err(Error::Icv)
     ));
     assert_eq!(body, [0; 3]);
@@ -390,7 +390,7 @@ fn transmit_numbers_are_exclusive_burned_and_contiguous_across_fragments() -> Re
             .is_err()
     );
     let mut engine = Engine::new(Primitive::default());
-    let mut batch = check(engine.reserve_fragments(&mut keys, epoch, DOMAIN, first, 2))?;
+    let mut batch = check(TxBatch::reserve(&mut keys, epoch, DOMAIN, first, 2))?;
     let iv = check(engine.seal_mpdu(&mut keys, epoch, frame, false, &mut [&mut body], &mut tag))?;
     assert_eq!(check(algorithm.packet_number(&iv, 0))?, pn(4)?);
     let iv =
@@ -489,11 +489,11 @@ fn group_scope_requires_exact_link_incarnation() -> Result<(), String> {
     let iv = [1, 0, 0, 0x20, 0, 0, 0, 0];
     let mut engine = Engine::new(Primitive::default());
     assert!(matches!(
-        engine.open_mpdu(&keys, rx, frame, &iv, &mut [&mut body], &mut tag),
+        engine.open_mpdu(&keys, rx, frame, iv, &mut [&mut body], &mut tag),
         Err(Error::Invalid)
     ));
     rx.link_generation = link;
-    let opened = check(engine.open_mpdu(&keys, rx, frame, &iv, &mut [&mut body], &mut tag))?;
+    let opened = check(engine.open_mpdu(&keys, rx, frame, iv, &mut [&mut body], &mut tag))?;
     let admitted = check(engine.finish(&mut keys, [opened], frame, Span::linear(&body)))?;
     assert_eq!(admitted.proof.range(), (pn(1)?, pn(1)?));
     assert_eq!(

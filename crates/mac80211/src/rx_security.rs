@@ -647,7 +647,7 @@ impl Suite for BipAlgorithm {
 impl<K> Keys<K> {
     /// Create a scope whose transmit packet numbers are exclusively host-owned.
     /// Never install these temporal keys into a firmware TX generator.
-    #[must_use]
+    #[must_use = "retain the exclusive host-owned packet-number space"]
     pub const fn new_software(scope: Scope, receive_only: bool) -> Self {
         let mut table = Self::new_inner(scope, receive_only);
         table.software_tx = true;
@@ -655,7 +655,7 @@ impl<K> Keys<K> {
     }
 
     /// Whether this scope owns the software TX packet number space.
-    #[must_use]
+    #[must_use = "never share a temporal key with a firmware TX generator"]
     pub const fn software_tx(&self) -> bool {
         self.software_tx && !self.receive_only
     }

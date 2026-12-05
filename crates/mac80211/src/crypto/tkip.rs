@@ -42,7 +42,7 @@ const fn word(bytes: &[u8], offset: usize) -> u16 {
 
 /// Derive the exact 16-byte ARC4 seed for a temporal key, transmitter and TSC.
 /// The caller must erase this ephemeral key after the synchronous operation.
-#[must_use]
+#[must_use = "use and erase the per-packet ARC4 key"]
 pub fn seed(temporal: &[u8; 16], transmitter: [u8; 6], number: PacketNumber) -> [u8; 16] {
     let pn = number.get().to_le_bytes();
     let tsc = word(&pn, 0);
@@ -93,7 +93,7 @@ pub fn seed(temporal: &[u8; 16], transmitter: [u8; 6], number: PacketNumber) -> 
 }
 
 /// TKIP's first three IV octets, including the weak-key avoidance mask.
-#[must_use]
+#[must_use = "retain the exact TKIP weak-key avoidance bytes"]
 pub const fn iv_prefix(number: PacketNumber) -> [u8; 3] {
     let pn = number.get().to_le_bytes();
     [pn[1], (pn[1] | 0x20) & 0x7f, pn[0]]
