@@ -778,3 +778,185 @@ fn mlo_profiles_t2lm_and_nested_fragments() -> Test {
     assert_eq!(&frame[30..], &[255, 10, 107, 0, 0, 7, 2, 0, 0, 0, 0, 10]);
     Ok(())
 }
+
+#[test]
+fn firmware_roam_is_single_notification() -> Test {
+    let mut sta = station(false, true)?;
+    let req = request(
+        1,
+        2,
+        AuthOwner::Firmware,
+        RequestKind::Connect,
+        Security::Controlled,
+    )?;
+    let original = some(req.target.link(0))?;
+    let (old, effect) = check(sta.start(req, 0))?;
+    let fw = ticket(
+        check(sta.prepared(ticket(effect, Work::Prepare)?, true, 1))?,
+        Work::FirmwareConnect,
+    )?;
+    let (installation, _) = install(check(sta.firmware_result(
+        fw,
+        Ok(firmware_association()),
+        2,
+    ))?)?;
+    assert!(
+        matches!(check(sta.installed(installation,true,3))?.notice,Some(Notice::Associated(id,_)) if id==old)
+    );
+    let next = request(
+        3,
+        4,
+        AuthOwner::Firmware,
+        RequestKind::Connect,
+        Security::Controlled,
+    )?;
+    let link_owner = some(next.target.link(0))?;
+    let (new, effect) =
+        check(sta.firmware_roam(old, original.peer, next, firmware_association(), 4))?;
+    let (draining, _) = drain(effect, Cause::Roam)?;
+    let effect = check(sta.drained(draining, 5))?;
+    assert_eq!(effect.notice, None);
+    let (installation, association) = install(effect)?;
+    assert_eq!(
+        check(sta.installed(installation, true, 6))?.notice,
+        Some(Notice::Roamed(old, new, association))
+    );
+    assert_eq!(sta.admission(source(old, original, 0)), Admission::Closed);
+    assert_eq!(
+        sta.admission(source(new, link_owner, 0)),
+        Admission::ControlPort
+    );
+    assert!(
+        sta.firmware_disconnected(old, DisconnectKind::Deauthentication, 4, 7)
+            .is_err()
+    );
+    let (draining, retirement) = drain(
+        check(sta.firmware_disconnected(new, DisconnectKind::Deauthentication, 4, 8))?,
+        Cause::Peer(DisconnectKind::Deauthentication, 4),
+    )?;
+    assert!(retirement.connected);
+    assert_eq!(
+        check(sta.drained(draining, 9))?.notice,
+        Some(Notice::Disconnected(new, retirement))
+    );
+    Ok(())
+}
+
+#[test]
+fn standalone_mlo_extends_exact_primary_and_gates_dormant_links() -> Test {
+    let mut sta = station(false, false)?;
+    let target = multi()?;
+    let primary = some(target.link(0))?;
+    let secondary = some(target.link(3))?;
+    let mut primary_only = [None; LINK_COUNT];
+    primary_only[0] = Some(primary);
+    let auth_target = check(Target::multi(
+        target.local(),
+        target.peer(),
+        0,
+        &primary_only,
+    ))?;
+    let mut req = request(
+        1,
+        2,
+        AuthOwner::Open,
+        RequestKind::Authenticate,
+        Security::Controlled,
+    )?;
+    req.target = auth_target;
+    let (id, effect) = check(sta.start(req, 0))?;
+    ticket(
+        check(sta.prepared(ticket(effect, Work::Prepare)?, true, 1))?,
+        Work::SendAuthentication,
+    )?;
+    let mark = ticket(
+        receive(
+            &mut sta,
+            source(id, primary, 0),
+            target.local(),
+            target.peer(),
+            11,
+            AUTH_OK,
+            2,
+        )?,
+        Work::MarkAuthenticated,
+    )?;
+    check(sta.authenticated(mark, true, 3))?;
+    let prepare = ticket(
+        check(sta.associate(id, &target, Security::Controlled, None, 4))?,
+        Work::PrepareAssociation,
+    )?;
+    assoc_ticket(check(sta.association_prepared(prepare, true, 5))?, None)?;
+    let mle = [
+        255, 22, 107, 0x30, 0, 9, 2, 0, 0, 0, 0, 11, 0, 1, 0, 8, 0x13, 8, 2, 1, 0, 0, 0, 0,
+    ];
+    let map = [255, 11, 109, 0x22, 255, 1, 1, 1, 1, 1, 1, 1, 1];
+    let body = response(&mle, &map);
+    assert!(
+        receive(
+            &mut sta,
+            source(id, secondary, 3),
+            target.local(),
+            target.peer(),
+            1,
+            &body,
+            6
+        )
+        .is_err()
+    );
+    let (installation, association) = install(receive(
+        &mut sta,
+        source(id, primary, 0),
+        target.local(),
+        target.peer(),
+        1,
+        &body,
+        7,
+    )?)?;
+    assert_eq!(association.links, 9);
+    assert_eq!(association.dormant, 8);
+    check(sta.installed(installation, true, 8))?;
+    let opening = port(check(sta.port(id, true, 9))?, true)?;
+    check(sta.port_result(opening, true, 10))?;
+    assert_eq!(sta.admission(source(id, primary, 0)), Admission::Data);
+    assert_eq!(sta.admission(source(id, secondary, 3)), Admission::Closed);
+    Ok(())
+}
+
+#[test]
+fn partial_initialization_and_rejected_auth_drain_exact_owners() -> Test {
+    let mut sta = station(false, false)?;
+    let (id, effect) = check(sta.start(
+        request(1, 2, AuthOwner::Open, RequestKind::Connect, Security::Open)?,
+        0,
+    ))?;
+    let preparation = ticket(effect, Work::Prepare)?;
+    let (draining, retirement) = drain(check(sta.prepared(preparation, false, 1))?, Cause::Driver)?;
+    assert!(!retirement.transmit && !retirement.connected);
+    assert!(sta.prepared(preparation, true, 2).is_err());
+    assert_eq!(sta.current(), Some(id));
+    check(sta.drained(draining, 3))?;
+    let req = request(3, 4, AuthOwner::Open, RequestKind::Connect, Security::Open)?;
+    let link_owner = some(req.target.link(0))?;
+    let (id, effect) = check(sta.start(req, 4))?;
+    ticket(
+        check(sta.prepared(ticket(effect, Work::Prepare)?, true, 5))?,
+        Work::SendAuthentication,
+    )?;
+    let (draining, retirement) = drain(
+        receive(
+            &mut sta,
+            source(id, link_owner, 0),
+            link_owner.local,
+            link_owner.peer,
+            11,
+            &[0, 0, 2, 0, 13, 0],
+            6,
+        )?,
+        Cause::Rejected(13),
+    )?;
+    assert!(!retirement.connected);
+    assert_eq!(sta.admission(source(id, link_owner, 0)), Admission::Closed);
+    check(sta.drained(draining, 7))?;
+    Ok(())
+}

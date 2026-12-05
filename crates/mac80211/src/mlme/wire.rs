@@ -52,6 +52,14 @@ impl<'a> Auth<'a> {
         Ok(result)
     }
 
+    /// Whether the original extra data already supplies a Multi-Link element.
+    #[must_use]
+    pub fn has_multi_link(self) -> bool {
+        Elements::new(self.data)
+            .map_while(Result::ok)
+            .any(|ie| ie.id == ElementId::Extension(107))
+    }
+
     /// Encapsulated EAPOL length for 802.1X; zero for other algorithms.
     ///
     /// # Errors
@@ -255,10 +263,7 @@ pub fn auth_frame<'a>(
     dst: &'a mut [u8],
 ) -> Result<&'a mut [u8], Error> {
     auth.encapsulated()?;
-    let append = target.mld()
-        && !Elements::new(auth.data)
-            .map_while(Result::ok)
-            .any(|ie| ie.id == ElementId::Extension(107));
+    let append = target.mld() && !auth.has_multi_link();
     let length = 30usize
         .checked_add(auth.data.len())
         .and_then(|n| n.checked_add(if append { 12 } else { 0 }))

@@ -252,6 +252,8 @@ pub enum Notice {
     Comeback(ConnectionId, u32),
     /// Association installed. Port is initially closed to ordinary data.
     Associated(ConnectionId, Association),
+    /// Firmware completed a roam; replace the prior association in place.
+    Roamed(ConnectionId, ConnectionId, Association),
     /// Controlled-port authorization changed.
     Port(ConnectionId, bool),
     /// Connection attempt or existing association retired.
@@ -434,6 +436,7 @@ struct Live {
     id: ConnectionId,
     request: Request,
     previous: Option<Address>,
+    roamed_from: Option<ConnectionId>,
     phase: Phase,
 }
 
@@ -627,6 +630,7 @@ impl Station {
             id,
             request,
             previous: None,
+            roamed_from: None,
             phase: Phase::Preparing(ticket, self.driver_deadline(now)),
         });
         Ok((id, Effect::work(Work::Prepare(ticket))))
@@ -1102,6 +1106,7 @@ impl Station {
         if !success {
             return self.retire(id, Cause::Driver, true, now);
         }
+        let prior = self.live.as_mut().ok_or(Error::Stale)?.roamed_from.take();
         self.set(id, Phase::Connected(association, Port::Closed))?;
         let work = if self.live(id)?.request.security == Security::Open {
             self.port(id, true, now)?.work
@@ -1109,7 +1114,9 @@ impl Station {
             Work::None
         };
         Ok(Effect {
-            notice: Some(Notice::Associated(id, association)),
+            notice: Some(prior.map_or(Notice::Associated(id, association), |old| {
+                Notice::Roamed(old, id, association)
+            })),
             work,
         })
     }
@@ -1304,7 +1311,7 @@ impl Station {
         let ticket = self.ticket(id)?;
         let retirement = Retirement {
             cause,
-            connected: phase.connected(),
+            connected: phase.connected() || self.live(id)?.roamed_from.is_some(),
             transmit: transmit && !matches!(phase, Phase::Preparing(..)),
         };
         self.set(
@@ -1334,7 +1341,11 @@ impl Station {
             .map(|id| self.ticket(id))
             .transpose()?;
         self.live = None;
-        let notice = Some(Notice::Disconnected(id, retirement));
+        let autonomous = self
+            .next
+            .as_ref()
+            .is_some_and(|next| next.firmware.is_some() && next.cancel.is_none());
+        let notice = (!autonomous).then_some(Notice::Disconnected(id, retirement));
         let (Some(next), Some(ticket)) = (self.next.take(), next_ticket) else {
             return Ok(Effect {
                 notice,
@@ -1367,6 +1378,7 @@ impl Station {
             id: next.id,
             request: next.request,
             previous: Some(next.previous),
+            roamed_from: autonomous.then_some(id),
             phase,
         });
         Ok(Effect { notice, work })
@@ -1390,9 +1402,13 @@ impl Station {
         if expected != exchange {
             return Err(Error::Stale);
         }
-        if self.live(id)?.request.authentication != AuthOwner::External(auth.algorithm)
+        let request = &self.live(id)?.request;
+        if request.authentication != AuthOwner::External(auth.algorithm)
             || auth.transaction == 0
             || (auth.algorithm == Algorithm::SAE && auth.transaction > 2)
+            || (auth.algorithm == Algorithm::EPPKE
+                && request.target.mld()
+                && !auth.has_multi_link())
         {
             return Err(Error::Request);
         }
