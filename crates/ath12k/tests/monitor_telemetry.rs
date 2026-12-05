@@ -455,7 +455,7 @@ fn he_b_records_and_common_allocation_remain_independent() -> Result<(), String>
         return Err("missing empty HE report".into());
     };
     assert_eq!(report.common.signals.he_b1_20mhz, None);
-    assert!(report.users[63].he_b1.records().is_empty());
+    assert_eq!(report.users[63].he_b1.records(), []);
     assert!(report.users[63].he_b2_mu.is_none());
     Ok(())
 }
