@@ -33,8 +33,9 @@ use super::{
 
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
-/// callback. Callbacks must not acquire the HIF owner or WLFW group mutex;
-/// enqueue work to progress startup or recovery. Fault notification may occur
+/// callback. Callbacks must not acquire the HIF owner, WLFW group mutex,
+/// RTNL, wiphy or monitor endpoint locks; enqueue work to progress startup
+/// or recovery. Fault notification may occur
 /// in hard IRQ context and must be
 /// nonblocking, including if publication still holds the transport lock.
 pub(crate) trait Protocol: Send + Sync + 'static {
@@ -43,12 +44,16 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     /// Device-local packet, command and status consumer.
     type Sink: super::datapath::Sink<super::tx_skb::Owner<Self::Metadata>>;
     /// Construct the upper consumer for the same boot before NAPI starts.
-    /// It must not acquire the HIF or WLFW group mutex, including in
-    /// any callback or synchronous shutdown method.
+    /// It must not acquire HIF, WLFW group, RTNL, wiphy or monitor locks,
+    /// including in any callback or synchronous shutdown method.
     fn datapath_sink(&self, boot: BootIdentity) -> Result<Self::Sink>;
     fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
     fn rejected(&self, boot: BootIdentity, reason: htc_ingress::Error);
     fn fault(&self, boot: BootIdentity, reason: Fault);
+    /// Request platform-ordered dependent ingress drain for the exact
+    /// retired monitor incarnation. Only enqueue; never reenter HIF or
+    /// the monitor endpoint, which may hold their process locks.
+    fn monitor_drain(&self, target: VifTarget);
 }
 
 #[derive(Debug)]
@@ -61,6 +66,7 @@ pub(crate) enum Fault {
     Timeout(ControlTicket),
     VdevTimeout(vdev::Ticket),
     VdevFailed(vdev::Receipt),
+    MonitorControl,
     PeerTimeout(peer::Ticket),
     PeerLost(peer::Unmap),
 }
@@ -124,6 +130,11 @@ impl Pending {
     }
 }
 
+struct MonitorWake {
+    serial: u64,
+    worker: Option<(core::num::NonZeroU64, Arc<dyn super::wlfw_group::Kick>)>,
+}
+
 #[pin_data]
 struct Shared<P: Protocol> {
     boot: BootIdentity,
@@ -135,6 +146,8 @@ struct Shared<P: Protocol> {
     ingress: Lock<Ingress, IrqSave>,
     #[pin]
     wake: Lock<Option<Arc<dyn super::wlfw_group::Kick>>, IrqSave>,
+    #[pin]
+    monitor_wake: Lock<MonitorWake, IrqSave>,
 }
 
 /// One shared ingress controller per physical device boot. Clones refer
@@ -175,6 +188,8 @@ impl<P: Protocol> Controller<P> {
                 peers: peers.clone(),
                 closed: AtomicBool::new(false),
                 wake <- Lock::new(None, kernel::c_str!("ath12k-htc-start-wake"), kernel::static_lock_class!()),
+                monitor_wake <- Lock::new(MonitorWake { serial: 0, worker: None },
+                    kernel::c_str!("ath12k-htc-monitor-wake"), kernel::static_lock_class!()),
                 ingress <- Lock::new(
                     Ingress::new(*boot),
                     kernel::c_str!("wireless-redox-htc-ingress"),
@@ -198,6 +213,58 @@ impl<P: Protocol> Controller<P> {
     pub(super) fn detach_wake(&self) {
         let worker = self.shared.wake.lock().take();
         drop(worker);
+    }
+
+    /// Register the sole process wake owner, independently of startup.
+    pub(super) fn attach_monitor_wake(
+        &self,
+        worker: Arc<dyn super::wlfw_group::Kick>,
+    ) -> Result<core::num::NonZeroU64> {
+        let mut wake = self.shared.monitor_wake.lock();
+        if wake.worker.is_some() || self.shared.closed.load(Ordering::Acquire) {
+            return Err(EBUSY);
+        }
+        let ticket = wake
+            .serial
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new)
+            .ok_or(EOVERFLOW)?;
+        wake.serial = ticket.get();
+        wake.worker = Some((ticket, worker));
+        Ok(ticket)
+    }
+
+    pub(super) fn detach_monitor_wake(&self, ticket: core::num::NonZeroU64) {
+        let worker = {
+            let mut wake = self.shared.monitor_wake.lock();
+            if wake
+                .worker
+                .as_ref()
+                .is_some_and(|(current, _)| *current == ticket)
+            {
+                wake.worker.take()
+            } else {
+                None
+            }
+        };
+        drop(worker);
+    }
+
+    fn kick_monitor(&self) {
+        let worker = self
+            .shared
+            .monitor_wake
+            .lock()
+            .worker
+            .as_ref()
+            .map(|(_, worker)| worker.clone());
+        if let Some(worker) = worker {
+            worker.kick();
+        }
+    }
+
+    pub(super) fn monitor_retiring(&self, target: VifTarget) {
+        self.shared.protocol.monitor_drain(target);
     }
 
     fn startup_event(event: Event, packet: &CpuPacket) -> bool {
@@ -250,7 +317,14 @@ impl<P: Protocol> Controller<P> {
         if !self.shared.closed.swap(true, Ordering::AcqRel) {
             self.shared.protocol.fault(self.shared.boot, reason);
             self.kick();
+            self.kick_monitor();
         }
+    }
+
+    /// A process-context monitor owner encountered an uncertain transition.
+    /// The original protocol queues group recovery without reentering HIF.
+    pub(super) fn monitor_failed(&self) {
+        self.report_fault(Fault::MonitorControl);
     }
 
     /// The caller owns the firmware session and has confirmed HIF startup.
@@ -455,7 +529,19 @@ impl<P: Protocol> Controller<P> {
         &self,
         mode: dp_lmac::MonitorMode,
     ) -> core::result::Result<Option<Pending>, PrepareError> {
-        self.prepare_htt_publication(Ticket::Monitor, |transport| transport.prepare_monitor(mode))
+        let result = self
+            .prepare_htt_publication(Ticket::Monitor, |transport| transport.prepare_monitor(mode));
+        if matches!(
+            result,
+            Ok(Some(_))
+                | Err(PrepareError::Mapping {
+                    retirement: Some(_),
+                    ..
+                })
+        ) {
+            self.kick_monitor();
+        }
+        result
     }
 
     /// Do not restore status over another interface's capture ownership.
@@ -463,9 +549,20 @@ impl<P: Protocol> Controller<P> {
         &self,
         target: VifTarget,
     ) -> core::result::Result<Option<Pending>, PrepareError> {
-        self.prepare_htt_publication(Ticket::Monitor, |transport| {
+        let result = self.prepare_htt_publication(Ticket::Monitor, |transport| {
             transport.prepare_monitor_restore(target)
-        })
+        });
+        if matches!(
+            result,
+            Ok(Some(_))
+                | Err(PrepareError::Mapping {
+                    retirement: Some(_),
+                    ..
+                })
+        ) {
+            self.kick_monitor();
+        }
+        result
     }
 
     fn prepare_htt_publication(
@@ -621,12 +718,23 @@ impl<P: Protocol> Controller<P> {
         })?;
         let ticket = frame.ticket();
         let mapped = self.map(frame.bytes());
-        self.finish_mapping(
+        let result = self.finish_mapping(
             pipe,
             Some(Ticket::Vdev(ticket)),
             frame.into_reservation(),
             mapped,
-        )
+        );
+        if matches!(
+            result,
+            Ok(_)
+                | Err(PrepareError::Mapping {
+                    retirement: Some(_),
+                    ..
+                })
+        ) {
+            self.kick_monitor();
+        }
+        result
     }
 
     /// Reserve the exact group link transition and HTC credits, then map
@@ -751,7 +859,7 @@ impl<P: Protocol> Controller<P> {
         if pending.send.is_none() {
             return Err(PublishError::AlreadyPublished);
         }
-        self.shared.peers.with_peers(|peers| {
+        let result = self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
             self.admission().map_err(PublishError::Ingress)?;
             let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
@@ -763,7 +871,13 @@ impl<P: Protocol> Controller<P> {
             )
             .map(|count| count != 0)
             .map_err(PublishError::Ring)
-        })
+        });
+        if matches!(pending.ticket, Some(Ticket::Vdev(_) | Ticket::Monitor(_)))
+            && matches!(result, Ok(true))
+        {
+            self.kick_monitor();
+        }
+        result
     }
 
     /// Cancel only an unpublished packet, including after closure. Drop
@@ -784,6 +898,9 @@ impl<P: Protocol> Controller<P> {
         match cancelled {
             Ok(()) => {
                 drop(buffer);
+                if matches!(pending.ticket, Some(Ticket::Vdev(_) | Ticket::Monitor(_))) {
+                    self.kick_monitor();
+                }
                 Ok(())
             }
             Err(error) => {
@@ -804,9 +921,14 @@ impl<P: Protocol> Controller<P> {
         &self,
         reservation: Reservation,
     ) -> core::result::Result<(), RetirementError> {
-        self.shared
+        let result = self
+            .shared
             .peers
-            .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers))
+            .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers));
+        if result.is_ok() {
+            self.kick_monitor();
+        }
+        result
     }
 
     /// Check the published response identity and expire it under the same
@@ -901,6 +1023,8 @@ impl<P: Protocol> Controller<P> {
         self.shared.closed.store(true, Ordering::Release);
         self.shared.ingress.lock().close();
         self.detach_wake();
+        let monitor = self.shared.monitor_wake.lock().worker.take();
+        drop(monitor);
     }
 }
 
@@ -937,6 +1061,9 @@ impl<P: Protocol> service::Handler for Controller<P> {
                     .receive(self.shared.boot, event, received.owner);
                 if wake {
                     self.kick();
+                }
+                if matches!(event, Event::Vdev { .. } | Event::Credits) {
+                    self.kick_monitor();
                 }
                 if let Event::Vdev { receipt, .. } = event
                     && matches!(receipt.completion, vdev::Completion::StartFailed(_))

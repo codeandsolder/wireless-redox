@@ -2,6 +2,8 @@
 //! Compile-only qualification of the native ath12k Linux adapter.
 //! The diagnostic module entry point remains independent of this object.
 
+const __LOG_PREFIX: &[u8] = b"wireless_redox_probe\0";
+
 // Type-check the production-facing adapter against the target kernel API.
 // The diagnostic has no device, so it must never invoke its hardware paths.
 #[allow(dead_code, reason = "compile-only kernel adapter qualification")]
@@ -168,6 +170,9 @@ mod monitor_skb;
 #[path = "../adapter/monitor_control.rs"]
 mod monitor_control;
 
+#[path = "../adapter/monitor_netdev.rs"]
+mod monitor_netdev;
+
 // Instantiate the generic worker graph, not just its interfaces. These
 // retained function pointers are never called by the diagnostic module.
 mod startup_codegen {
@@ -179,6 +184,7 @@ mod startup_codegen {
     use kernel::{
         device::{Bound, Device},
         prelude::*,
+        sync::Arc,
     };
     use wireless_ath12k::{
         firmware_boot::HostSettings, htc_ingress, qmi_session::Identity,
@@ -254,6 +260,7 @@ mod startup_codegen {
         fn receive(&self, _: BootIdentity, _: htc_ingress::Event, _: streaming::CpuPacket) {}
         fn rejected(&self, _: BootIdentity, _: htc_ingress::Error) {}
         fn fault(&self, _: BootIdentity, _: htc::Fault) {}
+        fn monitor_drain(&self, _: wireless_ath12k::transport::VifTarget) {}
     }
 
     struct ProbeControl;
@@ -307,14 +314,34 @@ mod startup_codegen {
     ) -> core::result::Result<(), MonitorFailure> = Monitor::release_drained;
     #[used]
     static MONITOR_CLOSE: fn(&mut Monitor) = Monitor::close;
-    #[used]
-    static MONITOR_FENCED: fn(
-        &mut Monitor,
-        &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>,
-    ) -> Result = Monitor::retire_fenced;
 
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Registration = wlfw::Registration<ProbeControl>;
+    type MonitorRegistration = super::monitor_netdev::Registered<ProbeProtocol>;
+    #[used]
+    static MONITOR_REGISTER: unsafe fn(
+        &Owner,
+        core::ptr::NonNull<core::ffi::c_void>,
+        &CStr,
+        wireless_ath12k::monitor_control::Config,
+    ) -> Result<Arc<MonitorRegistration>> = MonitorRegistration::register;
+    #[used]
+    static MONITOR_DRAIN_REQUEST: fn(
+        &MonitorRegistration,
+    ) -> Option<wireless_ath12k::transport::VifTarget> = MonitorRegistration::pending_drain;
+    #[used]
+    static MONITOR_DRAIN_COMPLETE: unsafe fn(
+        &Arc<MonitorRegistration>,
+        wireless_ath12k::transport::VifTarget,
+    ) -> Result = MonitorRegistration::complete_drain;
+    #[used]
+    static MONITOR_UNREGISTER: fn(&MonitorRegistration) -> Result =
+        MonitorRegistration::unregister_idle;
+    #[used]
+    static MONITOR_RECOVERY: fn(
+        Arc<MonitorRegistration>,
+    ) -> Arc<dyn super::monitor_netdev::Callbacks<ProbeProtocol>> = |registration| registration;
+
     #[used]
     static PREPARE: fn(
         &Device<Bound>,
@@ -341,8 +368,10 @@ mod startup_codegen {
     #[used]
     static JOIN: fn(&Owner) -> Result = Owner::join;
     #[used]
-    static DRAIN: fn(&Owner, &wireless_ath12k::platform_lifecycle::Quiesced) -> Result =
-        Owner::drain;
+    static DRAIN: for<'a> fn(
+        &'a Owner,
+        &'a wireless_ath12k::platform_lifecycle::Quiesced,
+    ) -> Result<hif_start::Drained<'a, ProbeProtocol>> = Owner::drain;
     #[used]
     static RELEASE: unsafe fn(
         &Owner,

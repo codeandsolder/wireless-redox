@@ -15,7 +15,6 @@ use wireless_ath12k::{
     dp_lmac::MonitorMode,
     htc_ingress,
     monitor_control::{Action, Config, Session},
-    platform_lifecycle::DevicesDrained,
     transport::{CaptureRoute, RetirementError, VifTarget},
     vdev::{Command, Ticket},
 };
@@ -25,7 +24,7 @@ use super::{hif_start::Runtime, htc, monitor_skb};
 const RESPONSE_MS: u64 = 5_000;
 const RETRY_MS: u64 = 10;
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     u64::try_from(Monotonic::ktime_get() / kernel::time::NSEC_PER_MSEC).unwrap_or_default()
 }
 
@@ -110,6 +109,15 @@ impl Owner {
 
     pub(crate) const fn close(&mut self) {
         self.session.close();
+    }
+
+    /// Immediately revoke host capture admission without waiting for NAPI
+    /// or firmware. Administrative stop must call this before reopening.
+    pub(super) fn close_delivery<P: htc::Protocol>(&self, runtime: &Runtime<'_, P>) -> Result {
+        if let Some((_, binding)) = self.binding {
+            runtime.radio.close_monitor(binding)?;
+        }
+        Ok(())
     }
 
     fn check_boot<P: htc::Protocol>(
@@ -330,10 +338,13 @@ impl Owner {
         Ok(())
     }
 
-    /// Discard this session only after the original group has fenced DMA
-    /// and drained its radio and transport owners, including netdev binding.
-    pub(crate) fn retire_fenced(&mut self, proof: &DevicesDrained<'_>) -> Result {
-        if !proof.quiesced().contains(self.target().radio.boot) {
+    /// Discard this session after the original device has fenced DMA and
+    /// drained its radio and transport owners, including netdev binding.
+    pub(super) fn retire_fenced<P: htc::Protocol>(
+        &mut self,
+        proof: &super::hif_start::Drained<'_, P>,
+    ) -> Result {
+        if proof.boot() != self.target().radio.boot {
             return Err(EINVAL);
         }
         self.binding = None;

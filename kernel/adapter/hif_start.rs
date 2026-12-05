@@ -597,6 +597,23 @@ pub(crate) struct Runtime<'a, P: htc::Protocol> {
     pub lookup: &'a mut ce::LookupStorage,
 }
 
+/// Exact original HIF has joined its callbacks and drained its
+/// device-local packet/command owners under the producer fence.
+pub(super) struct Drained<'a, P: htc::Protocol> {
+    owner: &'a Owner<P>,
+    proof: &'a Quiesced,
+}
+
+impl<P: htc::Protocol> Drained<'_, P> {
+    pub(super) fn boot(&self) -> BootIdentity {
+        self.owner.boot()
+    }
+
+    pub(super) fn matches(&self, owner: &Owner<P>) -> bool {
+        self.owner.same(owner) && self.proof.contains(owner.boot())
+    }
+}
+
 impl<P: htc::Protocol> Clone for Owner<P> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
@@ -647,6 +664,10 @@ impl<P: htc::Protocol> Owner<P> {
         )?);
         resources.with(platform_resources::Armed::claim_hif)?;
         Ok(owner)
+    }
+
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     pub(crate) fn boot(&self) -> BootIdentity {
@@ -1272,7 +1293,7 @@ impl<P: htc::Protocol> Owner<P> {
         Ok(())
     }
 
-    pub(super) fn drain(&self, proof: &Quiesced) -> Result {
+    pub(super) fn drain<'a>(&'a self, proof: &'a Quiesced) -> Result<Drained<'a, P>> {
         let mut state = self.0.state.lock();
         if !state.joined || !proof.contains(self.boot()) {
             return Err(EBUSY);
@@ -1297,7 +1318,7 @@ impl<P: htc::Protocol> Owner<P> {
         }
         drop(pending.take());
         state.drained = true;
-        Ok(())
+        Ok(Drained { owner: self, proof })
     }
 
     /// # Safety

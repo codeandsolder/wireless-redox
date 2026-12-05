@@ -3,6 +3,7 @@
  * ownership, association and teardown policy remain in Rust.
  */
 #include <linux/etherdevice.h>
+#include <linux/if_arp.h>
 #include <linux/netdevice.h>
 #include <linux/rtnetlink.h>
 #include <net/cfg80211.h>
@@ -24,13 +25,19 @@ static int redox_ndo_open(struct net_device *dev)
 {
 	struct redox_netdev *priv = netdev_priv(dev);
 
-	return priv->ops.open(priv->owner, dev);
+	int ret = priv->ops.open(priv->owner, dev);
+
+	if (!ret && priv->wdev.iftype == NL80211_IFTYPE_MONITOR)
+		netif_start_queue(dev);
+	return ret;
 }
 
 static int redox_ndo_stop(struct net_device *dev)
 {
 	struct redox_netdev *priv = netdev_priv(dev);
 
+	if (priv->wdev.iftype == NL80211_IFTYPE_MONITOR)
+		netif_stop_queue(dev);
 	priv->ops.stop(priv->owner, dev);
 	return 0;
 }
@@ -91,6 +98,9 @@ int wireless_redox_netdev_alloc(void *radio, const char *name, const u8 *mac,
 	case 3:
 		iftype = NL80211_IFTYPE_P2P_GO;
 		break;
+	case 4:
+		iftype = NL80211_IFTYPE_MONITOR;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -114,6 +124,14 @@ int wireless_redox_netdev_alloc(void *radio, const char *name, const u8 *mac,
 	SET_NETDEV_DEV(dev, wiphy_dev(wiphy));
 	eth_hw_addr_set(dev, mac);
 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+	if (iftype == NL80211_IFTYPE_MONITOR) {
+		dev->type = ARPHRD_IEEE80211_RADIOTAP;
+		dev->header_ops = NULL;
+		dev->hard_header_len = 0;
+		dev->flags |= IFF_NOARP;
+		dev->priv_flags |= IFF_NO_QUEUE;
+		dev->tx_queue_len = 0;
+	}
 	/* No unqualified hardware checksum, segmentation or SG advertising.
 	 * The core retains software feature handling.
 	 */
@@ -196,4 +214,35 @@ void wireless_redox_netdev_rx_result(struct net_device *dev, u32 bytes,
 	local_bh_disable();
 	dev_sw_netstats_rx_add(dev, bytes);
 	local_bh_enable();
+}
+
+/* The native monitor endpoint is receive-only. Unlike an Ethernet
+ * endpoint it has no qualified injection path; consume attempted TX. */
+static bool redox_monitor_xmit(const void *owner, struct net_device *dev,
+			      struct sk_buff *skb)
+{
+	DEV_STATS_INC(dev, tx_dropped);
+	dev_kfree_skb_any(skb);
+	return true;
+}
+
+int wireless_redox_monitor_alloc(void *radio, const char *name, const u8 *mac,
+				 const void *owner,
+				 int (*open)(const void *, struct net_device *),
+				 void (*stop)(const void *, struct net_device *),
+				 struct net_device **output);
+
+int wireless_redox_monitor_alloc(void *radio, const char *name, const u8 *mac,
+				 const void *owner,
+				 int (*open)(const void *, struct net_device *),
+				 void (*stop)(const void *, struct net_device *),
+				 struct net_device **output)
+{
+	const struct redox_netdev_ops ops = {
+		.open = open,
+		.stop = stop,
+		.xmit = redox_monitor_xmit,
+	};
+
+	return wireless_redox_netdev_alloc(radio, name, mac, 4, owner, &ops, output);
 }
