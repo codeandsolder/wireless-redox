@@ -9,8 +9,8 @@ use std::{
 };
 use wireless_ieee80211::qos::Tid;
 use wireless_mac80211::tx_scheduler::{
-    Ac, Completion, Error, Limits, OwnerId, OwnerKind, OwnerSlot, PacketSlot, Policy, Published,
-    QueueId, QueueKey, QueueSlot, Scheduler, Selection, Traffic, Wmm, estimate_us,
+    Ac, Completion, Error, Limits, OwnerId, OwnerKind, OwnerSlot, PacketSlot, Policy, QueueId,
+    QueueKey, QueueSlot, Scheduler, Selection, Ticket, Traffic, Wmm, estimate_us,
 };
 
 const PEERS: usize = 3;
@@ -33,19 +33,20 @@ fn token<T: FromStr>(tokens: &mut SplitWhitespace<'_>) -> io::Result<T> {
         .map_err(|_| invalid("invalid trace field"))
 }
 
-struct Trace<'a> {
-    scheduler: Scheduler<'a, u32>,
+type TraceScheduler = Scheduler<u32, Vec<OwnerSlot>, Vec<QueueSlot>, Vec<PacketSlot<u32>>>;
+
+struct Trace {
+    scheduler: TraceScheduler,
     owners: Vec<OwnerId>,
     queues: Vec<QueueId>,
-    pending: Vec<Published<u32>>,
+    pending: Vec<(u32, Ticket)>,
 }
 
-impl<'a> Trace<'a> {
-    fn new(
-        owners: &'a mut [OwnerSlot],
-        queues: &'a mut [QueueSlot],
-        packets: &'a mut [PacketSlot<u32>],
-    ) -> io::Result<Self> {
+impl Trace {
+    fn new() -> io::Result<Self> {
+        let owners = (0..=PEERS).map(|_| OwnerSlot::default()).collect();
+        let queues = (0..QUEUES).map(|_| QueueSlot::default()).collect();
+        let packets = (0..PACKETS).map(|_| PacketSlot::default()).collect();
         let policy = Policy {
             aql: true,
             tx_airtime: true,
@@ -93,7 +94,7 @@ impl<'a> Trace<'a> {
             };
             queues.push(check(scheduler.add_queue(QueueKey {
                 owner,
-                link,
+                link: Some(link),
                 traffic,
             }))?);
         }
@@ -158,7 +159,9 @@ impl<'a> Trace<'a> {
                     Err(error) => return Err(io::Error::other(format!("{error:?}"))),
                 };
                 write!(out, " d{}", packet.packet())?;
-                self.pending.push(check(self.scheduler.publish(packet))?);
+                let (packet, ticket) = packet.into_parts();
+                check(self.scheduler.arm(ticket))?;
+                self.pending.push((packet, ticket));
             }
             check(self.scheduler.return_queue(queue, now))?;
         }
@@ -176,10 +179,10 @@ impl<'a> Trace<'a> {
             return Ok(());
         }
         let index = selector % self.pending.len();
-        let packet = self.pending.swap_remove(index);
-        let packet = check(
+        let (packet, ticket) = self.pending.swap_remove(index);
+        check(
             self.scheduler
-                .complete(packet, Completion::Transmitted(actual), now),
+                .complete(ticket, Completion::Transmitted(actual), now),
         )?;
         write!(out, " c{packet}")
     }
@@ -204,10 +207,7 @@ fn classify(tokens: &mut SplitWhitespace<'_>, out: &mut impl Write) -> io::Resul
 }
 
 fn replay(input: impl BufRead, mut out: impl Write) -> io::Result<()> {
-    let mut owners: Vec<_> = (0..=PEERS).map(|_| OwnerSlot::default()).collect();
-    let mut queues: Vec<_> = (0..QUEUES).map(|_| QueueSlot::default()).collect();
-    let mut packets: Vec<_> = (0..PACKETS).map(|_| PacketSlot::default()).collect();
-    let mut trace = Trace::new(&mut owners, &mut queues, &mut packets)?;
+    let mut trace = Trace::new()?;
     for line in input.lines() {
         let line = line?;
         let mut tokens = line.split_whitespace();

@@ -3,9 +3,12 @@
 //!
 //! The physical adapter supplies storage, airtime estimates, time and a
 //! serialization domain. Packet owners move, never their payload bytes.
-//! Reserve before DMA staging, publish before the hardware doorbell and
-//! complete only on terminal evidence. A failed stage must cancel the
-//! reservation. Queue and station retirement await all outstanding credits.
+//! Reserve before DMA staging, arm before the hardware doorbell and
+//! complete only on terminal evidence for the original packet. A definite
+//! pre-doorbell rollback permits cancellation or retry; ambiguous publication
+//! must retain the armed receipt through fenced recovery. The caller serializes
+//! these transitions with the physical publication and completion domains.
+//! Queue and station retirement await all outstanding credits.
 //! See Linux backports 7.2 net/mac80211/tx.c and `sta_info.c` for the
 //! scheduling and accounting policy; no Linux object layouts are required.
 
@@ -14,12 +17,16 @@ mod storage;
 
 pub use policy::{Ac, Limits, Policy, Priority, Wmm, effective_deficit, estimate_us};
 pub use storage::{
-    Airtime, Dispatch, OwnerId, OwnerKind, OwnerSlot, PacketSlot, Published, QueueId, QueueKey,
-    QueueSlot, StopReason, Ticket, Traffic,
+    Airtime, Dispatch, OwnerId, OwnerKind, OwnerSlot, PacketSlot, QueueId, QueueKey, QueueSlot,
+    StopReason, Ticket, Traffic,
 };
 
-use core::num::{NonZeroU16, NonZeroU64};
-use storage::{Flight, Identity, PacketState};
+use core::{
+    marker::PhantomData,
+    num::{NonZeroU16, NonZeroU64},
+    ops::DerefMut,
+};
+use storage::{Flight, FlightPhase, Identity, PacketState};
 
 /// State or resource failure without transferring packet ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,8 +98,9 @@ pub struct QueueState {
 pub enum Completion {
     /// Actual measured TX airtime (including retries if reported).
     Transmitted(u32),
-    /// Terminal drop or device-quiesced reclaim, without measured airtime.
-    Dropped,
+    /// Terminal release (including drop or fenced reclaim) without measured
+    /// airtime. This is neither ACK nor transmission evidence.
+    Unmeasured,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -106,40 +114,63 @@ struct Active {
     pending: u64,
 }
 
-/// Serialized native MAC scheduler with preallocated owner, TXQ and packet arenas.
+/// Original storage returned when constructing from nonempty arenas fails.
+#[derive(Debug)]
+pub struct InvalidStorage<O, Q, S> {
+    /// Original owner slots.
+    pub owners: O,
+    /// Original queue slots.
+    pub queues: Q,
+    /// Original packet slots, possibly still containing owners.
+    pub packets: S,
+}
+
+/// Serialized native MAC scheduler owning preallocated owner, TXQ and packet arenas.
 /// An epoch must be unique for the lifetime of every outstanding driver receipt.
 #[derive(Debug)]
-pub struct Scheduler<'a, P> {
+pub struct Scheduler<P, O, Q, S> {
     epoch: NonZeroU64,
     serial: u64,
     policy: Policy,
-    owners: &'a mut [OwnerSlot],
-    queues: &'a mut [QueueSlot],
-    packets: &'a mut [PacketSlot<P>],
+    owners: O,
+    queues: Q,
+    packets: S,
+    packet_type: PhantomData<P>,
     free: Option<usize>,
     active: [Active; 4],
     total: u64,
 }
 
-impl<'a, P> Scheduler<'a, P> {
-    /// Attach empty caller-owned arenas. No allocation happens in this core.
+impl<P, O, Q, S> Scheduler<P, O, Q, S>
+where
+    O: DerefMut<Target = [OwnerSlot]>,
+    Q: DerefMut<Target = [QueueSlot]>,
+    S: DerefMut<Target = [PacketSlot<P>]>,
+{
+    /// Take ownership of empty, caller-allocated arenas (heap or borrowed).
+    /// No allocation happens in this core. Use a fresh epoch for every new
+    /// scheduler, including after recovering the empty storage.
     ///
     /// # Errors
-    /// Returns Invalid if any arena still contains live owners or packets.
+    /// Returns all original arenas if any slot still contains live state.
     pub fn new(
         epoch: NonZeroU64,
         policy: Policy,
-        owners: &'a mut [OwnerSlot],
-        queues: &'a mut [QueueSlot],
-        packets: &'a mut [PacketSlot<P>],
-    ) -> Result<Self, Error> {
+        owners: O,
+        queues: Q,
+        mut packets: S,
+    ) -> Result<Self, InvalidStorage<O, Q, S>> {
         if owners.iter().any(|slot| slot.id.is_some())
             || queues.iter().any(|slot| slot.id.is_some())
             || packets
                 .iter()
                 .any(|slot| !matches!(slot.state, PacketState::Free))
         {
-            return Err(Error::Invalid);
+            return Err(InvalidStorage {
+                owners,
+                queues,
+                packets,
+            });
         }
         let mut free = None;
         for (index, slot) in packets.iter_mut().enumerate().rev() {
@@ -153,10 +184,32 @@ impl<'a, P> Scheduler<'a, P> {
             owners,
             queues,
             packets,
+            packet_type: PhantomData,
             free,
             active: [Active::default(); 4],
             total: 0,
         })
+    }
+
+    /// Detach the allocated arenas from an owning slot after all retirement.
+    /// Use a fresh epoch when reusing the arenas.
+    ///
+    /// # Errors
+    /// Stale for an empty slot; Busy if any live ownership remains.
+    /// Both leave the original slot unchanged.
+    pub fn take_empty(slot: &mut Option<Self>) -> Result<(O, Q, S), Error> {
+        let scheduler = slot.as_ref().ok_or(Error::Stale)?;
+        if scheduler.owners.iter().any(|slot| slot.id.is_some())
+            || scheduler.queues.iter().any(|slot| slot.id.is_some())
+            || scheduler
+                .packets
+                .iter()
+                .any(|slot| !matches!(slot.state, PacketState::Free))
+        {
+            return Err(Error::Busy);
+        }
+        let scheduler = slot.take().ok_or(Error::Stale)?;
+        Ok((scheduler.owners, scheduler.queues, scheduler.packets))
     }
 
     fn identity(&mut self, index: usize) -> Result<Identity, Error> {
@@ -253,7 +306,7 @@ impl<'a, P> Scheduler<'a, P> {
     /// # Errors
     /// Invalid link, stale or closing owner, duplicate key or exhausted storage.
     pub fn add_queue(&mut self, key: QueueKey) -> Result<QueueId, Error> {
-        if key.link >= 16 {
+        if key.link.is_some_and(|link| link >= 15) {
             return Err(Error::Invalid);
         }
         let owner = self.owner_index(key.owner)?;
@@ -321,7 +374,7 @@ impl<'a, P> Scheduler<'a, P> {
         self.active[ac.index()].pending
     }
 
-    const fn detach(&mut self, index: usize, ac: Ac) {
+    fn detach(&mut self, index: usize, ac: Ac) {
         let queue = &mut self.queues[index];
         if !queue.active {
             return;
@@ -343,7 +396,7 @@ impl<'a, P> Scheduler<'a, P> {
         list.count -= 1;
     }
 
-    const fn attach(&mut self, index: usize, ac: Ac, front: bool) {
+    fn attach(&mut self, index: usize, ac: Ac, front: bool) {
         let queue = &mut self.queues[index];
         if queue.active {
             return;
@@ -684,7 +737,7 @@ impl<'a, P> Scheduler<'a, P> {
             ticket,
             queue: id,
             estimate,
-            published: false,
+            phase: FlightPhase::Reserved,
         };
         let PacketState::Queued(packet) =
             core::mem::replace(&mut self.packets[slot].state, PacketState::Flight(flight))
@@ -696,48 +749,70 @@ impl<'a, P> Scheduler<'a, P> {
         Ok(Dispatch { packet, ticket })
     }
 
-    fn flight(&self, ticket: Ticket, published: bool) -> Result<Flight, Error> {
+    fn flight(&self, ticket: Ticket, phase: FlightPhase) -> Result<Flight, Error> {
         let Some(slot) = self.packets.get(ticket.0.index) else {
             return Err(Error::Stale);
         };
         match slot.state {
-            PacketState::Flight(flight)
-                if flight.ticket == ticket && flight.published == published =>
-            {
-                Ok(flight)
+            PacketState::Flight(flight) if flight.ticket == ticket => {
+                if flight.phase == phase {
+                    Ok(flight)
+                } else {
+                    Err(Error::Busy)
+                }
             }
             _ => Err(Error::Stale),
         }
     }
 
-    /// Commit a reserved owner immediately before publishing its descriptor.
-    /// On failure the original reservation remains cancellable.
+    /// Validate a staged receipt without arming it. A physical batch must
+    /// validate every receipt under the same serialization domain before
+    /// arming, and must not let stop/close race the producer update.
     ///
     /// # Errors
-    /// Returns the original reservation if the receipt is not live or the
-    /// producer has stopped since reservation.
-    pub fn publish(&mut self, dispatch: Dispatch<P>) -> Result<Published<P>, Dispatch<P>> {
-        let Ok(flight) = self.flight(dispatch.ticket, false) else {
-            return Err(dispatch);
-        };
-        let Ok(index) = self.queue_index(flight.queue) else {
-            return Err(dispatch);
-        };
-        let Ok((_, ac)) = self.domain(index) else {
-            return Err(dispatch);
-        };
+    /// Stale, already armed, or admission stopped since reservation.
+    pub fn validate_publication(&self, ticket: Ticket) -> Result<(), Error> {
+        let flight = self.flight(ticket, FlightPhase::Reserved)?;
+        let index = self.queue_index(flight.queue)?;
+        let (_, ac) = self.domain(index)?;
         let queue = &self.queues[index];
         if queue.closing || queue.stops != 0 || self.active[ac.index()].stops != 0 {
-            return Err(dispatch);
+            return Err(Error::Stopped);
         }
-        self.packets[dispatch.ticket.0.index].state = PacketState::Flight(Flight {
-            published: true,
+        Ok(())
+    }
+
+    /// Arm the exact original packet's receipt before a hardware producer
+    /// can become visible. Keep the ticket with the physical owner. A
+    /// multi-descriptor skb has one receipt, not one per segment.
+    ///
+    /// # Errors
+    /// Stale, already armed, or admission stopped since reservation.
+    pub fn arm(&mut self, ticket: Ticket) -> Result<(), Error> {
+        self.validate_publication(ticket)?;
+        let flight = self.flight(ticket, FlightPhase::Reserved)?;
+        self.packets[ticket.0.index].state = PacketState::Flight(Flight {
+            phase: FlightPhase::Armed,
             ..flight
         });
-        Ok(Published {
-            packet: dispatch.packet,
-            ticket: dispatch.ticket,
-        })
+        Ok(())
+    }
+
+    /// Undo arming only after the driver proves no descriptor for this
+    /// packet was ever visible and joins all deferred publication work.
+    /// Retain the original packet and its pending credit; cancel or retry
+    /// separately. For ambiguous publication keep the receipt armed until
+    /// terminal evidence or a proven device fence.
+    ///
+    /// # Errors
+    /// Stale or not armed; state and airtime remain unchanged.
+    pub fn rollback_unpublished(&mut self, ticket: Ticket) -> Result<(), Error> {
+        let flight = self.flight(ticket, FlightPhase::Armed)?;
+        self.packets[ticket.0.index].state = PacketState::Flight(Flight {
+            phase: FlightPhase::Reserved,
+            ..flight
+        });
+        Ok(())
     }
 
     fn retire_flight(&mut self, flight: Flight) -> Result<usize, Error> {
@@ -748,7 +823,7 @@ impl<'a, P> Scheduler<'a, P> {
         Ok(index)
     }
 
-    const fn restore_order(&mut self, index: usize, slot: usize) {
+    fn restore_order(&mut self, index: usize, slot: usize) {
         let queue = &mut self.queues[index];
         let order = self.packets[slot].order;
         let mut previous = None;
@@ -772,32 +847,36 @@ impl<'a, P> Scheduler<'a, P> {
         queue.queued += 1;
     }
 
-    /// Cancel an unpublished packet, optionally restoring its FIFO position.
+    /// Cancel an unarmed reservation, optionally restoring its FIFO position.
+    /// Pass the exact original packet returned by the physical staging owner.
     /// A closing or flushing queue returns the packet instead of resurrecting it.
     ///
     /// # Errors
-    /// Returns the reservation intact if it belongs to another scheduler.
+    /// Returns the packet intact if the receipt is stale or remains armed.
     pub fn cancel(
         &mut self,
-        dispatch: Dispatch<P>,
+        ticket: Ticket,
+        packet: P,
         how: Cancel,
         now: u64,
-    ) -> Result<Option<P>, Dispatch<P>> {
-        let Ok(flight) = self.flight(dispatch.ticket, false) else {
-            return Err(dispatch);
+    ) -> Result<Option<P>, Rejected<P>> {
+        let flight = match self.flight(ticket, FlightPhase::Reserved) {
+            Ok(flight) => flight,
+            Err(reason) => return Err(Rejected { reason, packet }),
         };
-        let Ok(index) = self.retire_flight(flight) else {
-            return Err(dispatch);
+        let index = match self.retire_flight(flight) {
+            Ok(index) => index,
+            Err(reason) => return Err(Rejected { reason, packet }),
         };
-        let slot = dispatch.ticket.0.index;
+        let slot = ticket.0.index;
         if how == Cancel::Requeue && !self.admission_closed(index) {
-            self.packets[slot].state = PacketState::Queued(dispatch.packet);
+            self.packets[slot].state = PacketState::Queued(packet);
             self.restore_order(index, slot);
             let _scheduled = self.schedule(index, now);
             Ok(None)
         } else {
             self.release_slot(slot);
-            Ok(Some(dispatch.packet))
+            Ok(Some(packet))
         }
     }
 
@@ -825,31 +904,25 @@ impl<'a, P> Scheduler<'a, P> {
         Ok(())
     }
 
-    /// Retire the exact published owner and return its packet/mapping.
-    /// No descriptor-consumed or nonterminal status may invoke this operation.
+    /// Discharge one armed receipt only after final terminal retirement of
+    /// the original packet (or a proven physical fence). The caller already
+    /// owns its unmapped packet and releases it outside scheduler locks.
+    /// Descriptor consumption, individual TSO segment retirement and
+    /// nonterminal status must not invoke this operation.
     ///
     /// # Errors
-    /// Returns the original published owner if the receipt is not live here.
-    pub fn complete<Q>(
-        &mut self,
-        published: Published<Q>,
-        outcome: Completion,
-        now: u64,
-    ) -> Result<Q, Published<Q>> {
-        let Ok(flight) = self.flight(published.ticket, true) else {
-            return Err(published);
-        };
-        let Ok(index) = self.retire_flight(flight) else {
-            return Err(published);
-        };
-        self.release_slot(published.ticket.0.index);
+    /// Stale or not armed; no packet ownership or credit is changed.
+    pub fn complete(&mut self, ticket: Ticket, outcome: Completion, now: u64) -> Result<(), Error> {
+        let flight = self.flight(ticket, FlightPhase::Armed)?;
+        let index = self.retire_flight(flight)?;
+        self.release_slot(ticket.0.index);
         if let Completion::Transmitted(tx_us) = outcome
             && let Some(key) = self.queues[index].key
             && let Some(ac) = self.queues[index].ac
         {
             let _recorded = self.record_airtime(key.owner, ac, tx_us, 0, now);
         }
-        Ok(published.packet)
+        Ok(())
     }
 
     /// Permanently close queue admission; retained packets can be drained.
