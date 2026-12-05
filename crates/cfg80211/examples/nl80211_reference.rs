@@ -7,7 +7,7 @@ use core::{
 };
 use std::io::{self, BufRead};
 use wireless_cfg80211::nl80211::{
-    Interface, MichaelEvent, UnprotectedReporter,
+    Interface, MichaelEvent,
     decoder::{Diagnostic, Features, INDEX_LEN, RequestHeader},
     uapi::{NL80211_ATTR_MAX, NL80211_CMD_ADD_LINK, NL80211_CMD_CONNECT},
 };
@@ -137,6 +137,66 @@ fn check_michael(parts: &mut core::str::SplitWhitespace<'_>) -> Result<(), Strin
     Ok(())
 }
 
+// Allocate through the real inventory to reproduce the original oracle's
+// sparse, nonzero wiphy indices without manufacturing an identity.
+fn notification_interface(
+    interface: Interface,
+) -> Result<wireless_cfg80211::dispatch::replies::Mlme, String> {
+    use wireless_cfg80211::inventory::{
+        Authority, FrequencyRange, Generations, Interface as Registration, Link, Profile, Radio,
+        Wiphy,
+        capability::{Common, Role},
+    };
+    let ns = NonZeroU64::MIN;
+    let profile = Profile {
+        radios: &[Radio {
+            id: ns,
+            common: Common {
+                roles: Role::Station.bit(),
+                features: 0,
+                extended: [0; 4],
+                mlo_roles: 0,
+                max_links: 1,
+                netns: true,
+            },
+            frequencies: &[FrequencyRange {
+                low: 2_400_000,
+                high: 2_500_000,
+            }],
+            combinations: &[],
+        }],
+        software_roles: 0,
+        combinations: &[],
+    };
+    let mut authority = Authority::new(
+        Generations::default(),
+        [None::<Wiphy<Profile<'_>>>; 1],
+        [None::<Registration>; 1],
+        [None::<Link>; 1],
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let mut registry = authority.registry();
+    for _ in 0..interface.wiphy {
+        let retired = registry
+            .reserve_wiphy(ns, profile)
+            .map_err(|e| format!("{e:?}"))?;
+        let _profile = registry
+            .cancel_wiphy(retired)
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    let wiphy = registry
+        .reserve_wiphy(ns, profile)
+        .map_err(|e| format!("{e:?}"))?;
+    registry
+        .publish_wiphy(wiphy)
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(wireless_cfg80211::dispatch::replies::Mlme {
+        wiphy,
+        ifindex: interface.ifindex,
+        namespace: ns,
+    })
+}
+
 fn check_mlme(parts: &mut core::str::SplitWhitespace<'_>) -> Result<(), String> {
     let interface = interface(parts)?;
     let subtype = field::<u8>(parts)?;
@@ -156,10 +216,16 @@ fn check_mlme(parts: &mut core::str::SplitWhitespace<'_>) -> Result<(), String> 
     };
     let notice = Notice::from_rejection(&frame, PmfError::Unprotected(reason)).ok_or("notice")?;
     let mut actual = vec![0; expected.len()];
-    let len = UnprotectedReporter::new(interface)
-        .encode(0, notice, &mut actual)
+    let event = notification_interface(interface)?
+        .unprotected(
+            &mut wireless_mac80211::pmf::NoticeGate::new(),
+            notice,
+            0,
+            wireless_cfg80211::dispatch::replies::Encoding::new(&mut actual, 0, false),
+        )
         .map_err(|e| format!("{e:?}"))?
         .ok_or("throttled")?;
+    let len = event.length;
     if actual[..len] != expected {
         return Err(format!("reply mismatch: {actual:02x?} != {expected:02x?}"));
     }
