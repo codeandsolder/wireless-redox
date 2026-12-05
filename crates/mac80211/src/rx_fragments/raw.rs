@@ -213,7 +213,7 @@ impl<T> Set<'_, T> {
         bytes: impl for<'b> Fn(&'b T) -> &'b [u8],
         output: &mut [u8],
     ) -> Result<Materialized, Error> {
-        let michael_key = michael_key.map(crate::crypto::secret::Bytes);
+        let michael_key = michael_key.map(crate::crypto::Bytes);
         if !self.complete() {
             return Err(Error::NotComplete);
         }
@@ -308,7 +308,7 @@ impl<T> Set<'_, T> {
 /// # Errors
 /// Requires a checked data header with valid address roles.
 pub fn michael_mic(key: [u8; 8], frame: Frame<'_>, payload: Span<'_>) -> Result<[u8; 8], Error> {
-    let key = crate::crypto::secret::Bytes(key);
+    let key = crate::crypto::Bytes(key);
     michael_mic_ref(&key.0, frame, payload)
 }
 
