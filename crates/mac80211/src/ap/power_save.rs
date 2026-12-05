@@ -78,26 +78,6 @@ pub struct GroupPacket<P> {
     pub more_data: bool,
 }
 
-/// Release a group-addressed packet only in its advertised DTIM window.
-/// Closing an empty window prevents stale receipts from opening future queues.
-#[must_use = "the returned packet owner requires retirement"]
-pub fn release_group<P>(
-    clock: &mut BeaconClock,
-    ticket: BeaconTicket,
-    queue: &mut Queue<'_, P>,
-) -> Option<GroupPacket<P>> {
-    if !clock.group_allowed(ticket) {
-        return None;
-    }
-    let packet = queue.pop();
-    let more_data = !queue.is_empty();
-    if !more_data {
-        // group_allowed above and serialized ownership guarantee this ticket.
-        let _ = clock.finish_group(ticket);
-    }
-    packet.map(|packet| GroupPacket { packet, more_data })
-}
-
 /// WMM category in descending transmission priority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ac {
@@ -489,5 +469,71 @@ impl<'a, P> Station<'a, P> {
         }
         self.service = None;
         Ok(())
+    }
+}
+/// Group-addressed queue bound to exactly one active beacon producer.
+#[derive(Debug)]
+pub struct GroupQueue<'a, P> {
+    identity: super::BeaconIdentity,
+    queue: Queue<'a, P>,
+}
+
+impl<'a, P> GroupQueue<'a, P> {
+    /// Bind host-owned storage to a running link's group delivery contract.
+    ///
+    /// # Errors
+    /// Returns an error if firmware owns group buffering or storage is nonempty.
+    pub fn new(clock: &BeaconClock, storage: &'a mut [Option<P>]) -> Result<Self, Error> {
+        if clock.group_owner() != super::GroupOwner::Host {
+            return Err(Error::Offload);
+        }
+        Ok(Self {
+            identity: clock.identity(),
+            queue: Queue::new(storage)?,
+        })
+    }
+
+    /// Whether a group-addressed packet is waiting for an advertised DTIM.
+    #[must_use = "the returned indication is not otherwise used"]
+    pub const fn pending(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    /// Buffer one packet for this incarnation.
+    ///
+    /// # Errors
+    /// Returns the original packet if admission is closed or storage is full.
+    pub fn push(&mut self, clock: &BeaconClock, packet: P) -> Result<(), P> {
+        if self.identity != clock.identity() || !clock.accepting {
+            return Err(packet);
+        }
+        self.queue.push(packet)
+    }
+
+    /// Release a group-addressed packet only in its exact advertised DTIM
+    /// window. Closing an empty window prevents stale receipts from opening
+    /// future queues.
+    #[must_use = "the returned packet owner requires retirement"]
+    pub fn release(
+        &mut self,
+        clock: &mut BeaconClock,
+        ticket: BeaconTicket,
+    ) -> Option<GroupPacket<P>> {
+        if self.identity != clock.identity() || !clock.group_allowed(ticket) {
+            return None;
+        }
+        let packet = self.queue.pop();
+        let more_data = !self.queue.is_empty();
+        if !more_data {
+            // Serialized ownership and group_allowed above guarantee this ticket.
+            let _ = clock.finish_group(ticket);
+        }
+        packet.map(|packet| GroupPacket { packet, more_data })
+    }
+
+    /// Transfer one retained owner after admission and delivery are closed.
+    #[must_use = "the returned packet owner requires retirement"]
+    pub const fn retire_next(&mut self) -> Option<P> {
+        self.queue.pop()
     }
 }

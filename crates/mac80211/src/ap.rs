@@ -201,7 +201,7 @@ impl<'a> BeaconTemplate<'a> {
     pub fn new(head: &'a [u8], tail: &'a [u8]) -> Result<Self, Error> {
         // Management header (24), timestamp (8), interval (2), capability (2).
         let ies = head.get(36..).ok_or(Error::Template)?;
-        if head[0] != 0x80 || head[1] & 0x43 != 0 || head[32..34] == [0, 0] {
+        if head[0] != 0x80 || head[1] & 0xc7 != 0 || head[22] & 15 != 0 || head[32..34] == [0, 0] {
             return Err(Error::Template);
         }
         for element in Elements::new(ies).chain(Elements::new(tail)) {
@@ -237,7 +237,7 @@ pub enum BeaconOwner {
 /// Unique identity of one beacon reservation within one link incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BeaconTicket {
-    incarnation: u64,
+    incarnation: BeaconIdentity,
     serial: u64,
     count: u8,
     multicast: bool,
@@ -261,11 +261,14 @@ impl BeaconTicket {
 /// The initial count follows mac80211's zero-initialized DTIM state.
 #[derive(Debug)]
 pub struct BeaconClock {
-    incarnation: u64,
+    incarnation: BeaconIdentity,
     serial: u64,
     period: NonZeroU8,
     count: u8,
     owner: BeaconOwner,
+    group_owner: GroupOwner,
+    accepting: bool,
+    last_transmitted: Option<BeaconTicket>,
     reserved: Option<BeaconTicket>,
     published: bool,
     delivery: Option<BeaconTicket>,
@@ -274,13 +277,21 @@ pub struct BeaconClock {
 impl BeaconClock {
     /// Create a clock for a fresh, externally unique link incarnation.
     #[must_use = "the returned beacon clock is not otherwise used"]
-    pub const fn new(incarnation: u64, period: NonZeroU8, owner: BeaconOwner) -> Self {
+    pub(crate) const fn new(
+        incarnation: BeaconIdentity,
+        period: NonZeroU8,
+        owner: BeaconOwner,
+        group_owner: GroupOwner,
+    ) -> Self {
         Self {
             incarnation,
             serial: 0,
             period,
             count: 0,
             owner,
+            group_owner,
+            accepting: true,
+            last_transmitted: None,
             reserved: None,
             published: false,
             delivery: None,
@@ -312,6 +323,9 @@ impl BeaconClock {
     pub fn reserve(&mut self, pending_group: bool) -> Result<BeaconTicket, Error> {
         if self.owner != BeaconOwner::Host {
             return Err(Error::Offload);
+        }
+        if !self.accepting {
+            return Err(Error::State);
         }
         if self.reserved.is_some() {
             return Err(Error::Busy);
@@ -350,6 +364,9 @@ impl BeaconClock {
         if self.reserved != Some(ticket) || self.published {
             return Err(Error::Stale);
         }
+        if !self.accepting {
+            return Err(Error::State);
+        }
         self.published = true;
         Ok(())
     }
@@ -379,7 +396,10 @@ impl BeaconClock {
         self.published = false;
         if transmitted {
             self.count = ticket.count;
-            self.delivery = ticket.multicast.then_some(ticket);
+            self.last_transmitted = Some(ticket);
+            self.delivery =
+                (self.accepting && self.group_owner == GroupOwner::Host && ticket.multicast)
+                    .then_some(ticket);
         }
         Ok(())
     }
@@ -391,7 +411,7 @@ impl BeaconClock {
     /// Returns an error for host ownership or invalid DTIM fields.
     pub fn firmware_transmitted(
         &mut self,
-        incarnation: u64,
+        incarnation: BeaconIdentity,
         sequence: u64,
         count: u8,
         multicast: bool,
@@ -413,14 +433,16 @@ impl BeaconClock {
         };
         self.serial = sequence;
         self.count = count;
-        self.delivery = multicast.then_some(ticket);
+        self.last_transmitted = Some(ticket);
+        self.delivery =
+            (self.accepting && self.group_owner == GroupOwner::Host && multicast).then_some(ticket);
         Ok(ticket)
     }
 
     /// Test whether the exact transmitted DTIM permits host group delivery.
     #[must_use = "the returned permission is not otherwise used"]
     pub fn group_allowed(&self, ticket: BeaconTicket) -> bool {
-        self.delivery == Some(ticket)
+        self.accepting && self.group_owner == GroupOwner::Host && self.delivery == Some(ticket)
     }
 
     /// Close group admission when the advertised queue has been drained.
@@ -433,5 +455,124 @@ impl BeaconClock {
         }
         self.delivery = None;
         Ok(())
+    }
+}
+
+/// Identity of a beacon-producing AP incarnation. Both the registered link
+/// and the successful start operation must match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BeaconIdentity {
+    link: lifecycle::LinkIdentity,
+    start_serial: u64,
+}
+
+impl BeaconIdentity {
+    /// Registered AP link.
+    #[must_use = "the returned identity is not otherwise used"]
+    pub const fn link(self) -> lifecycle::LinkIdentity {
+        self.link
+    }
+}
+
+/// Independent ownership of group-addressed power-save buffering.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GroupOwner {
+    /// The host owns the queued packet until an advertised DTIM.
+    Host,
+    /// Firmware/hardware owns group buffering and delivery.
+    Firmware,
+}
+
+/// Validated nl80211 CSA countdown offsets into a beacon tail or probe
+/// response. Linux supports at most two counters per region.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CsaOffsets<'a> {
+    region: &'a [u8],
+    offsets: &'a [u16],
+}
+
+impl<'a> CsaOffsets<'a> {
+    /// Validate the original byte values and offsets before publication.
+    ///
+    /// # Errors
+    /// Returns an error for too many counters, a duplicate, a zero offset
+    /// (the reference's absent-counter sentinel), or an inconsistent byte.
+    pub fn new(region: &'a [u8], offsets: &'a [u16], count: u8) -> Result<Self, Error> {
+        if offsets.len() > 2 || (offsets.len() == 2 && offsets[0] == offsets[1]) {
+            return Err(Error::Template);
+        }
+        for &offset in offsets {
+            if offset == 0 || region.get(usize::from(offset)) != Some(&count) {
+                return Err(Error::Template);
+            }
+        }
+        Ok(Self { region, offsets })
+    }
+
+    /// Borrow the unmodified region. An adapter may map it directly if the
+    /// firmware handles counter changes itself.
+    #[must_use = "the returned region is not otherwise used"]
+    pub const fn region(self) -> &'a [u8] {
+        self.region
+    }
+
+    /// Borrow checked offsets relative to the original region, not to the
+    /// assembled beacon whose TIM length can vary.
+    #[must_use = "the returned offsets are not otherwise used"]
+    pub const fn offsets(self) -> &'a [u16] {
+        self.offsets
+    }
+
+    /// Write a mutable copy of just this region into caller-owned storage.
+    /// The immutable original remains valid for concurrent template users.
+    ///
+    /// # Errors
+    /// Returns an error for an insufficient destination or zero countdown.
+    pub fn write(self, count: u8, output: &mut [u8]) -> Result<&mut [u8], Error> {
+        if count == 0 {
+            return Err(Error::State);
+        }
+        let dest = output.get_mut(..self.region.len()).ok_or(Error::Buffer)?;
+        dest.copy_from_slice(self.region);
+        for &offset in self.offsets {
+            dest[usize::from(offset)] = count;
+        }
+        Ok(dest)
+    }
+}
+
+impl BeaconClock {
+    /// Identity of the active beacon producer.
+    #[must_use = "the returned identity is not otherwise used"]
+    pub const fn identity(&self) -> BeaconIdentity {
+        self.incarnation
+    }
+
+    /// Ownership of group-addressed buffered packets.
+    #[must_use = "the returned ownership policy is not otherwise used"]
+    pub const fn group_owner(&self) -> GroupOwner {
+        self.group_owner
+    }
+
+    /// Retrieve a TIM snapshot without consuming a TBTT.
+    ///
+    /// # Errors
+    /// Returns an error if the output is too short.
+    pub fn preview_tim<'a>(
+        &self,
+        tim: &Tim,
+        pending_group: bool,
+        output: &'a mut [u8],
+    ) -> Result<&'a mut [u8], Error> {
+        tim.write(self.period, self.count, pending_group, output)
+    }
+
+    const fn pause(&mut self) {
+        self.accepting = false;
+        self.delivery = None;
+    }
+
+    const fn resume(&mut self) {
+        self.accepting = true;
     }
 }

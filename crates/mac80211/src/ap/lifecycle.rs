@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! AP link lifecycle and CSA transactions.
 //!
-//! The channel authority supplies
-//! already-admitted channel-context owners; firmware adapters own submission
-//! and completion, not the policy. The control plane retains template owners
-//! until the matching hardware consumer has been fenced.
+//! The channel authority supplies already-admitted channel-context owners.
+//! Firmware adapters own submission and completion, not the policy. Template
+//! owners are retained until their matching hardware consumers are fenced.
 
-use core::num::NonZeroU8;
+use core::num::{NonZeroU8, NonZeroU64};
 
-use super::{BeaconOwner, Error};
+use super::{Aid, BeaconClock, BeaconIdentity, BeaconOwner, BeaconTicket, Error, GroupOwner, Tim};
 
 /// IEEE MLD link identity (0 through 14; 15 is reserved).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,34 +33,26 @@ impl LinkId {
     }
 }
 
-/// Monotonic identity for AP-link incarnations, shared by every link of an MLD.
-#[derive(Debug, Default)]
-pub struct LinkGenerations(u64);
-
-impl LinkGenerations {
-    /// Allocate a new independent link incarnation.
-    ///
-    /// # Errors
-    /// Returns an error rather than wrapping at exhaustion.
-    pub const fn allocate(&mut self, link: LinkId) -> Result<LinkIdentity, Error> {
-        let Some(next) = self.0.checked_add(1) else {
-            return Err(Error::Exhausted);
-        };
-        self.0 = next;
-        Ok(LinkIdentity {
-            link,
-            generation: next,
-        })
-    }
-}
-
-/// Identity of one AP link, not reusable just because its numeric ID is free.
+/// Identity of one AP link, scoped to a non-reused control-plane interface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinkIdentity {
-    /// IEEE link identifier.
-    pub link: LinkId,
-    /// Unique generation in the interface lifetime.
-    pub generation: u64,
+    interface: NonZeroU64,
+    link: LinkId,
+    generation: u64,
+}
+
+impl LinkIdentity {
+    /// Owning interface identity.
+    #[must_use = "the returned identity is not otherwise used"]
+    pub const fn interface(self) -> NonZeroU64 {
+        self.interface
+    }
+
+    /// Numeric IEEE link identifier.
+    #[must_use = "the returned identifier is not otherwise used"]
+    pub const fn link(self) -> LinkId {
+        self.link
+    }
 }
 
 /// Configured AP or P2P GO role.
@@ -84,6 +75,8 @@ pub struct Configuration<C, T> {
     pub dtim_period: NonZeroU8,
     /// Beacon generation contract.
     pub beacon_owner: BeaconOwner,
+    /// Group-addressed buffering responsibility.
+    pub group_owner: GroupOwner,
 }
 
 /// Lifecycle phases visible to control dispatch.
@@ -95,6 +88,8 @@ pub enum Phase {
     Starting,
     /// Beaconing and admitting traffic.
     Running,
+    /// Replacing the beacon/probe template.
+    Updating,
     /// CSA announcement is in progress.
     Announcing,
     /// Channel switch is ready to submit.
@@ -112,6 +107,8 @@ pub enum Phase {
 pub enum Operation {
     /// Start AP.
     Start,
+    /// Update the beacon/probe template without replacing the channel owner.
+    Update,
     /// Switch channel and install post-CSA configuration.
     Switch,
     /// Stop and drain AP.
@@ -152,12 +149,14 @@ pub enum Outcome {
     Uncertain,
 }
 
-/// CSA request retains the target channel and after-switch beacon until
-/// completion. Announcement templates are separately retained by the adapter.
+/// CSA request retains the target channel, announcement and after-switch
+/// template until the appropriate producer has been fenced.
 #[derive(Debug)]
 pub struct Switch<C, T> {
     /// Target configuration after the switch.
     pub target: Configuration<C, T>,
+    /// Temporary announcement template, required for counts greater than one.
+    pub announcement: Option<T>,
     /// Userspace CSA countdown. Zero and one switch without a beacon change.
     pub count: u8,
     /// Block ordinary data while announcing/switching.
@@ -179,6 +178,27 @@ struct Countdown<C, T> {
     last_beacon: u64,
 }
 
+/// Owners returned by a cancellation, completion or quiesced recovery.
+#[derive(Debug)]
+pub struct Retained<C, T> {
+    /// Retired active or starting configuration.
+    pub active: Option<Configuration<C, T>>,
+    /// Abandoned CSA target and announcement.
+    pub target: Option<Switch<C, T>>,
+    /// Retired replacement or announcement template.
+    pub template: Option<T>,
+}
+
+impl<C, T> Retained<C, T> {
+    const fn empty() -> Self {
+        Self {
+            active: None,
+            target: None,
+            template: None,
+        }
+    }
+}
+
 /// AP lifecycle owner for one MLD link. Caller supplies serialization and
 /// ensures exact correlation of firmware completion to published tickets.
 #[derive(Debug)]
@@ -188,21 +208,23 @@ pub struct ApLink<C, T> {
     serial: u64,
     phase: Phase,
     active: Option<Configuration<C, T>>,
+    clock: Option<BeaconClock>,
+    replacement: Option<T>,
     next: Option<Countdown<C, T>>,
     pending: Option<Ticket>,
     published: bool,
 }
 
 impl<C, T> ApLink<C, T> {
-    /// Construct a stopped link.
-    #[must_use = "the returned owner is not otherwise used"]
-    pub const fn new(identity: LinkIdentity, role: Role) -> Self {
+    const fn new(identity: LinkIdentity, role: Role) -> Self {
         Self {
             identity,
             role,
             serial: 0,
             phase: Phase::Stopped,
             active: None,
+            clock: None,
+            replacement: None,
             next: None,
             pending: None,
             published: false,
@@ -225,8 +247,8 @@ impl<C, T> ApLink<C, T> {
     #[must_use = "the returned admission decision is not otherwise used"]
     pub fn data_allowed(&self) -> bool {
         match self.phase {
-            Phase::Running => true,
-            Phase::Announcing | Phase::SwitchReady | Phase::Switching => {
+            Phase::Running | Phase::Updating => true,
+            Phase::Announcing | Phase::SwitchReady => {
                 self.next.as_ref().is_some_and(|csa| !csa.request.block_tx)
             }
             _ => false,
@@ -237,6 +259,37 @@ impl<C, T> ApLink<C, T> {
     #[must_use = "the returned configuration is not otherwise used"]
     pub const fn active(&self) -> Option<&Configuration<C, T>> {
         self.active.as_ref()
+    }
+
+    /// Borrow the outstanding beacon update.
+    #[must_use = "the returned template is not otherwise used"]
+    pub const fn replacement(&self) -> Option<&T> {
+        self.replacement.as_ref()
+    }
+
+    /// Borrow the outstanding CSA request and retained template owners.
+    #[must_use = "the returned request is not otherwise used"]
+    pub fn csa(&self) -> Option<&Switch<C, T>> {
+        self.next.as_ref().map(|csa| &csa.request)
+    }
+
+    /// Borrow the beacon clock to reserve, publish or retire actual beacons.
+    /// The lifecycle closes admission during switch, stop and recovery;
+    /// already-published receipts may still retire while admission is closed.
+    pub const fn clock_mut(&mut self) -> Option<&mut BeaconClock> {
+        self.clock.as_mut()
+    }
+
+    const fn pause_clock(&mut self) {
+        if let Some(clock) = self.clock.as_mut() {
+            clock.pause();
+        }
+    }
+
+    const fn resume_clock(&mut self) {
+        if let Some(clock) = self.clock.as_mut() {
+            clock.resume();
+        }
     }
 
     fn reserve(&mut self, operation: Operation) -> Result<Ticket, Error> {
@@ -273,11 +326,29 @@ impl<C, T> ApLink<C, T> {
         Ok(ticket)
     }
 
+    /// Reserve a beacon/probe template replacement while running.
+    ///
+    /// # Errors
+    /// Returns the unchanged template on an invalid phase or exhaustion.
+    pub fn update(&mut self, template: T) -> Result<Ticket, (Error, T)> {
+        if self.phase != Phase::Running {
+            return Err((Error::State, template));
+        }
+        let ticket = match self.reserve(Operation::Update) {
+            Ok(ticket) => ticket,
+            Err(error) => return Err((error, template)),
+        };
+        self.replacement = Some(template);
+        self.phase = Phase::Updating;
+        Ok(ticket)
+    }
+
     /// Begin CSA after channel-context reservation and announcement-template
     /// preparation succeeded. Counts zero/one do not need a CSA beacon.
     ///
     /// # Errors
-    /// Returns the target owner if another transition is active.
+    /// Returns the target owner if another transition is active, the
+    /// announcement template is missing, or buffering contracts would change.
     pub fn announce(
         &mut self,
         request: Switch<C, T>,
@@ -285,9 +356,23 @@ impl<C, T> ApLink<C, T> {
         if self.phase != Phase::Running {
             return Err((Error::State, request));
         }
+        let Some(active) = self.active.as_ref() else {
+            return Err((Error::State, request));
+        };
+        let Some(clock) = self.clock.as_ref() else {
+            return Err((Error::State, request));
+        };
+        if (request.count > 1 && request.announcement.is_none())
+            || active.dtim_period != request.target.dtim_period
+            || active.beacon_owner != request.target.beacon_owner
+            || active.group_owner != request.target.group_owner
+        {
+            return Err((Error::Template, request));
+        }
         let Some(serial) = self.serial.checked_add(1) else {
             return Err((Error::Exhausted, request));
         };
+        let last_beacon = clock.serial;
         self.serial = serial;
         let identity = AnnouncementId {
             link: self.identity,
@@ -303,13 +388,16 @@ impl<C, T> ApLink<C, T> {
             request,
             identity,
             remaining,
-            last_beacon: 0,
+            last_beacon,
         });
+        if self.phase == Phase::SwitchReady {
+            self.pause_clock();
+        }
         Ok(identity)
     }
 
-    /// Countdown to put into the next transmitted announcement. Like the
-    /// original mac80211 non-template path, decrement before transmission.
+    /// Countdown to put into the next host-transmitted announcement.
+    /// Like the reference non-template path, decrement before transmission.
     #[must_use = "the returned count is not otherwise used"]
     pub fn announcement_count(&self) -> Option<u8> {
         if self.phase != Phase::Announcing {
@@ -320,29 +408,42 @@ impl<C, T> ApLink<C, T> {
             .map(|csa| csa.remaining.saturating_sub(1))
     }
 
-    /// Retire an actual transmitted CSA announcement. The serial is scoped
-    /// to this exact announcement, by the adapter, not merely a link ID.
+    /// Retire an actual transmitted CSA announcement, correlated both to
+    /// the temporary template and to an exact transmitted beacon receipt.
+    ///
+    /// Firmware-owned countdown may report the initial template count or
+    /// skip intermediate notifications, but never increase the count.
     ///
     /// # Errors
     /// Returns an error for repeated, out-of-order or inconsistent evidence.
     pub fn announcement_transmitted(
         &mut self,
         identity: AnnouncementId,
-        serial: u64,
+        beacon: BeaconTicket,
         count: u8,
     ) -> Result<(), Error> {
         let expected = self.announcement_count().ok_or(Error::State)?;
+        let clock = self.clock.as_ref().ok_or(Error::State)?;
         let csa = self.next.as_mut().ok_or(Error::State)?;
-        if identity != csa.identity || serial <= csa.last_beacon {
+        if clock.last_transmitted != Some(beacon)
+            || identity != csa.identity
+            || beacon.serial <= csa.last_beacon
+        {
             return Err(Error::Stale);
         }
-        if count != expected {
+        if count == 0
+            || match clock.owner {
+                BeaconOwner::Host => count != expected,
+                BeaconOwner::Firmware => count > csa.remaining,
+            }
+        {
             return Err(Error::State);
         }
-        csa.last_beacon = serial;
+        csa.last_beacon = beacon.serial;
         csa.remaining = count;
         if count == 1 {
             self.phase = Phase::SwitchReady;
+            self.pause_clock();
         }
         Ok(())
     }
@@ -358,6 +459,7 @@ impl<C, T> ApLink<C, T> {
         }
         let csa = self.next.take().ok_or(Error::State)?;
         self.phase = Phase::Running;
+        self.resume_clock();
         Ok(csa.request)
     }
 
@@ -371,20 +473,25 @@ impl<C, T> ApLink<C, T> {
         }
         let ticket = self.reserve(Operation::Switch)?;
         self.phase = Phase::Switching;
+        self.pause_clock();
         Ok(ticket)
     }
 
-    /// Reserve stop, closing admission before submission. Cancel any
-    /// announcement first; uncertain operations require device recovery.
+    /// Reserve stop, closing admission before submission. An ongoing CSA
+    /// is retained until stop confirms that its producers have drained.
     ///
     /// # Errors
-    /// Returns an error if another lifecycle transition is active.
+    /// Returns an error if another hardware operation is active.
     pub fn stop(&mut self) -> Result<Ticket, Error> {
-        if self.phase != Phase::Running {
+        if !matches!(
+            self.phase,
+            Phase::Running | Phase::Announcing | Phase::SwitchReady
+        ) {
             return Err(Error::State);
         }
         let ticket = self.reserve(Operation::Stop)?;
         self.phase = Phase::Stopping;
+        self.pause_clock();
         Ok(ticket)
     }
 
@@ -400,68 +507,108 @@ impl<C, T> ApLink<C, T> {
         Ok(())
     }
 
-    /// Cancel an operation before publication. Returns an abandoned start
-    /// configuration; a cancelled switch is still ready to retry.
+    fn restore_stop(&mut self) {
+        self.phase = self.next.as_ref().map_or(Phase::Running, |csa| {
+            if csa.remaining > 1 {
+                Phase::Announcing
+            } else {
+                Phase::SwitchReady
+            }
+        });
+        if self.phase != Phase::SwitchReady {
+            self.resume_clock();
+        }
+    }
+
+    /// Cancel an operation before publication. Returns abandoned owners;
+    /// a cancelled switch is still ready to retry.
     ///
     /// # Errors
     /// Returns an error for a stale or published ticket.
-    pub fn cancel(&mut self, ticket: Ticket) -> Result<Option<Configuration<C, T>>, Error> {
+    pub fn cancel(&mut self, ticket: Ticket) -> Result<Retained<C, T>, Error> {
         if self.pending != Some(ticket) || self.published {
             return Err(Error::Stale);
         }
         self.pending = None;
-        self.phase = match ticket.operation {
-            Operation::Start => Phase::Stopped,
-            Operation::Switch => Phase::SwitchReady,
-            Operation::Stop => Phase::Running,
-        };
-        Ok(if ticket.operation == Operation::Start {
-            self.active.take()
-        } else {
-            None
-        })
+        let mut retired = Retained::empty();
+        match ticket.operation {
+            Operation::Start => {
+                self.phase = Phase::Stopped;
+                retired.active = self.active.take();
+            }
+            Operation::Update => {
+                self.phase = Phase::Running;
+                retired.template = self.replacement.take();
+            }
+            Operation::Switch => self.phase = Phase::SwitchReady,
+            Operation::Stop => self.restore_stop(),
+        }
+        Ok(retired)
     }
 
     /// Retire the exact published lifecycle operation. On successful switch,
     /// the adapter must have confirmed the actual target channel context and
     /// retired the old template. On stop it must have drained all producers.
-    /// Returns only configurations now safe for the caller to reclaim.
+    /// Returns only owners now safe for the caller to reclaim.
     ///
     /// # Errors
     /// Returns an error for stale or unpublished evidence.
-    pub fn complete(
-        &mut self,
-        ticket: Ticket,
-        outcome: Outcome,
-    ) -> Result<Option<Configuration<C, T>>, Error> {
+    pub fn complete(&mut self, ticket: Ticket, outcome: Outcome) -> Result<Retained<C, T>, Error> {
         if self.pending != Some(ticket) || !self.published {
             return Err(Error::Stale);
         }
         self.pending = None;
         self.published = false;
+        let mut retired = Retained::empty();
         match (ticket.operation, outcome) {
             (_, Outcome::Uncertain) => {
                 self.phase = Phase::Faulted;
-                Ok(None)
+                self.pause_clock();
             }
-            (Operation::Start, Outcome::Applied) | (Operation::Stop, Outcome::Rejected) => {
+            (Operation::Start, Outcome::Applied) => {
+                let active = self.active.as_ref().ok_or(Error::State)?;
+                self.clock = Some(BeaconClock::new(
+                    BeaconIdentity {
+                        link: self.identity,
+                        start_serial: ticket.serial,
+                    },
+                    active.dtim_period,
+                    active.beacon_owner,
+                    active.group_owner,
+                ));
                 self.phase = Phase::Running;
-                Ok(None)
             }
-            (Operation::Start, Outcome::Rejected) | (Operation::Stop, Outcome::Applied) => {
+            (Operation::Start, Outcome::Rejected) => {
                 self.phase = Phase::Stopped;
-                Ok(self.active.take())
+                retired.active = self.active.take();
+            }
+            (Operation::Update, Outcome::Applied) => {
+                let template = self.replacement.take().ok_or(Error::State)?;
+                let active = self.active.as_mut().ok_or(Error::State)?;
+                retired.template = Some(core::mem::replace(&mut active.template, template));
+                self.phase = Phase::Running;
+            }
+            (Operation::Update, Outcome::Rejected) => {
+                retired.template = self.replacement.take();
+                self.phase = Phase::Running;
+            }
+            (Operation::Stop, Outcome::Rejected) => self.restore_stop(),
+            (Operation::Stop, Outcome::Applied) => {
+                self.phase = Phase::Stopped;
+                self.clock = None;
+                retired.active = self.active.take();
+                retired.target = self.next.take().map(|csa| csa.request);
             }
             (Operation::Switch, Outcome::Applied) => {
                 let csa = self.next.take().ok_or(Error::State)?;
                 self.phase = Phase::Running;
-                Ok(self.active.replace(csa.request.target))
+                retired.active = self.active.replace(csa.request.target);
+                retired.template = csa.request.announcement;
+                self.resume_clock();
             }
-            (Operation::Switch, Outcome::Rejected) => {
-                self.phase = Phase::SwitchReady;
-                Ok(None)
-            }
+            (Operation::Switch, Outcome::Rejected) => self.phase = Phase::SwitchReady,
         }
+        Ok(retired)
     }
 
     /// Consume this incarnation after external proof that all hardware and
@@ -473,15 +620,215 @@ impl<C, T> ApLink<C, T> {
         Retained {
             active: self.active,
             target: self.next.map(|csa| csa.request),
+            template: self.replacement,
         }
     }
 }
 
-/// Owners retained by a stopped or faulted link until external quiescence.
+/// Association incarnation for shared TIM ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Association {
+    interface: NonZeroU64,
+    aid: Aid,
+    generation: NonZeroU64,
+}
+
+impl Association {
+    /// AID advertised in this AP's shared TIM.
+    #[must_use = "the returned identifier is not otherwise used"]
+    pub const fn aid(self) -> Aid {
+        self.aid
+    }
+}
+
+/// AP/GO multi-link owner.
+///
+/// Each link has independent beacon/CSA progress,
+/// with a shared association/TIM authority. Group queues are bound to
+/// individual beacon identities rather than duplicated across links.
 #[derive(Debug)]
-pub struct Retained<C, T> {
-    /// Previously active or starting configuration.
-    pub active: Option<Configuration<C, T>>,
-    /// Reserved CSA target, if not yet committed.
-    pub target: Option<Switch<C, T>>,
+pub struct AccessPoint<'a, C, T> {
+    interface: NonZeroU64,
+    role: Role,
+    serial: u64,
+    links: [Option<ApLink<C, T>>; 15],
+    associations: &'a mut [Option<NonZeroU64>],
+    tim: Tim,
+}
+
+impl<'a, C, T> AccessPoint<'a, C, T> {
+    /// Bind one AP/GO to its non-reused interface identity and empty
+    /// association storage, indexed by AID minus one.
+    ///
+    /// # Errors
+    /// Returns an error for nonempty or oversized association storage.
+    pub fn new(
+        interface: NonZeroU64,
+        role: Role,
+        associations: &'a mut [Option<NonZeroU64>],
+    ) -> Result<Self, Error> {
+        if associations.len() > usize::from(super::MAX_AID)
+            || associations.iter().any(Option::is_some)
+        {
+            return Err(Error::Aid);
+        }
+        Ok(Self {
+            interface,
+            role,
+            serial: 0,
+            links: [const { None }; 15],
+            associations,
+            tim: Tim::new(),
+        })
+    }
+
+    fn next_serial(&mut self) -> Result<NonZeroU64, Error> {
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        self.serial = serial.get();
+        Ok(serial)
+    }
+
+    /// Register a fresh numeric link; a reused number gets a new identity.
+    ///
+    /// # Errors
+    /// Returns an error for an occupied link or identity exhaustion.
+    pub fn add_link(&mut self, link: LinkId) -> Result<LinkIdentity, Error> {
+        let index = usize::from(link.get());
+        if self.links[index].is_some() {
+            return Err(Error::Busy);
+        }
+        let identity = LinkIdentity {
+            interface: self.interface,
+            link,
+            generation: self.next_serial()?.get(),
+        };
+        self.links[index] = Some(ApLink::new(identity, self.role));
+        Ok(identity)
+    }
+
+    fn lookup(&self, identity: LinkIdentity) -> Result<&ApLink<C, T>, Error> {
+        self.links[usize::from(identity.link.get())]
+            .as_ref()
+            .filter(|link| link.identity == identity)
+            .ok_or(Error::Stale)
+    }
+
+    /// Access the exact registered link; never route by numeric ID alone.
+    ///
+    /// # Errors
+    /// Returns an error for a stale or absent incarnation.
+    pub fn link_mut(&mut self, identity: LinkIdentity) -> Result<&mut ApLink<C, T>, Error> {
+        self.links[usize::from(identity.link.get())]
+            .as_mut()
+            .filter(|link| link.identity == identity)
+            .ok_or(Error::Stale)
+    }
+
+    /// Remove a fully stopped link.
+    ///
+    /// # Errors
+    /// Returns an error for a stale or non-stopped link.
+    pub fn remove_link(&mut self, identity: LinkIdentity) -> Result<(), Error> {
+        if self.lookup(identity)?.phase != Phase::Stopped {
+            return Err(Error::State);
+        }
+        self.links[usize::from(identity.link.get())] = None;
+        Ok(())
+    }
+
+    /// Remove a link after external proof that all its producers are drained.
+    ///
+    /// # Errors
+    /// Returns an error for a stale or absent link.
+    pub fn reclaim_link_quiesced(
+        &mut self,
+        identity: LinkIdentity,
+    ) -> Result<Retained<C, T>, Error> {
+        self.lookup(identity)?;
+        self.links[usize::from(identity.link.get())]
+            .take()
+            .map(ApLink::reclaim_quiesced)
+            .ok_or(Error::State)
+    }
+
+    /// Register a new AID incarnation. The station registry retains the
+    /// returned identity for all later pending-data indications.
+    ///
+    /// # Errors
+    /// Returns an error for an occupied or unsupported AID or exhaustion.
+    pub fn associate(&mut self, aid: Aid) -> Result<Association, Error> {
+        let index = usize::from(aid.get() - 1);
+        if self.associations.get(index).ok_or(Error::Aid)?.is_some() {
+            return Err(Error::Busy);
+        }
+        let generation = self.next_serial()?;
+        self.associations[index] = Some(generation);
+        Ok(Association {
+            interface: self.interface,
+            aid,
+            generation,
+        })
+    }
+
+    fn check_association(&self, association: Association) -> Result<usize, Error> {
+        let index = usize::from(association.aid.get() - 1);
+        if association.interface != self.interface
+            || self.associations.get(index) != Some(&Some(association.generation))
+        {
+            return Err(Error::Stale);
+        }
+        Ok(index)
+    }
+
+    /// Update the shared TIM only for the exact association incarnation.
+    ///
+    /// # Errors
+    /// Returns an error for an absent or stale association.
+    pub fn indicate(&mut self, association: Association, pending: bool) -> Result<bool, Error> {
+        self.check_association(association)?;
+        Ok(self.tim.set(association.aid, pending))
+    }
+
+    /// Retire an association after packet/service producers are fenced.
+    ///
+    /// # Errors
+    /// Returns an error for a stale association.
+    pub fn disassociate(&mut self, association: Association) -> Result<(), Error> {
+        let index = self.check_association(association)?;
+        self.tim.set(association.aid, false);
+        self.associations[index] = None;
+        Ok(())
+    }
+
+    /// Encode the TIM for one reserved link beacon from the shared bitmap.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid link/receipt or short destination.
+    pub fn write_tim<'b>(
+        &self,
+        identity: LinkIdentity,
+        ticket: BeaconTicket,
+        output: &'b mut [u8],
+    ) -> Result<&'b mut [u8], Error> {
+        let clock = self.lookup(identity)?.clock.as_ref().ok_or(Error::State)?;
+        clock.write_tim(ticket, &self.tim, output)
+    }
+
+    /// Generate a non-consuming TIM snapshot for firmware template setup.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid link or short destination.
+    pub fn preview_tim<'b>(
+        &self,
+        identity: LinkIdentity,
+        pending_group: bool,
+        output: &'b mut [u8],
+    ) -> Result<&'b mut [u8], Error> {
+        let clock = self.lookup(identity)?.clock.as_ref().ok_or(Error::State)?;
+        clock.preview_tim(&self.tim, pending_group, output)
+    }
 }
