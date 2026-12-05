@@ -448,12 +448,13 @@ impl Limits {
         {
             return Err(Error::Evidence);
         }
-        let eirp = self
-            .eirp_mbm
-            .ok_or(Error::Evidence)?
-            .checked_sub(power.eirp_gain_mbi)
-            .ok_or(Error::Policy)?;
-        let conducted = self.conducted_mbm.ok_or(Error::Evidence)?.min(eirp);
+        if self.eirp_mbm.is_none() && self.psd_mbm_mhz.is_none() {
+            return Err(Error::Evidence);
+        }
+        let mut conducted = self.conducted_mbm.ok_or(Error::Evidence)?;
+        if let Some(eirp) = self.eirp_mbm {
+            conducted = conducted.min(eirp.checked_sub(power.eirp_gain_mbi).ok_or(Error::Policy)?);
+        }
         if let Some(psd) = self.psd_mbm_mhz {
             let density = psd
                 .checked_sub(power.eirp_gain_mbi)
@@ -467,6 +468,7 @@ impl Limits {
 }
 
 /// Board-qualified power conversion for the exact waveform/geometry.
+///
 /// Values include actual programmed-power convention, antenna/array gain,
 /// and minimum spectral spreading relative to the strongest 1 MHz bin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -523,9 +525,9 @@ fn wmm_intersection(a: Option<Wmm>, b: Option<Wmm>) -> Option<Wmm> {
     }
 }
 
-/// One normalized regulatory rule. The source must resolve AUTO_BW before
-/// supplying rules: a bandwidth exceeding this range is accepted only
-/// when explicitly marked as automatically resolved.
+/// One normalized regulatory rule, including the original `AUTO_BW` bit.
+/// Resolve automatic bandwidth against the complete class-specific source
+/// before intersection or admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rule {
     /// Inclusive lower spectral edge in kHz.
@@ -534,7 +536,7 @@ pub struct Rule {
     pub end_khz: u32,
     /// Maximum contiguous channel bandwidth, kHz.
     pub max_bw_khz: u32,
-    /// Whether AUTO_BW was resolved using the source's complete rule set.
+    /// Whether automatic bandwidth uses adjacent/overlapping source rules.
     pub auto_bw: bool,
     /// Applicable power categories.
     pub classes: Classes,
@@ -551,7 +553,7 @@ pub struct Rule {
 impl Rule {
     /// Validate source geometry and DFS evidence.
     #[must_use]
-    pub fn valid(self) -> bool {
+    pub const fn valid(self) -> bool {
         self.start_khz > 0
             && self.end_khz > self.start_khz
             && self.max_bw_khz > 0
@@ -560,8 +562,10 @@ impl Rule {
             && (!self.restrictions.intersects(Restrictions::DFS) || self.cac_ms != 0)
     }
 
-    /// Pairwise rule intersection, including Linux WMM intersection and
-    /// normalized AUTO_BW semantics. No overlapping class/range returns None.
+    /// Pairwise rule intersection, including Linux WMM intersection.
+    /// Automatic input bandwidths must have been resolved against their
+    /// complete sources. Use [`Source::intersect`] for raw rules.
+    /// No overlapping class/range returns None.
     #[must_use]
     pub fn intersection(self, other: Self) -> Option<Self> {
         if !self.valid() || !other.valid() {
@@ -571,10 +575,7 @@ impl Rule {
         let end = self.end_khz.min(other.end_khz);
         let span = end.checked_sub(start)?;
         let auto_bw = self.auto_bw && other.auto_bw;
-        let mut bw = self.max_bw_khz.min(other.max_bw_khz);
-        if !auto_bw {
-            bw = bw.min(span);
-        }
+        let bw = self.max_bw_khz.min(other.max_bw_khz).min(span);
         let result = Self {
             start_khz: start,
             end_khz: end,
@@ -588,11 +589,87 @@ impl Rule {
         };
         result.valid().then_some(result)
     }
+}
 
-    fn covers(self, sub: Subchannel, class: PowerClass) -> bool {
-        self.classes.contains(class)
-            && self.start_khz <= sub.center_khz - 10_000
-            && self.end_khz >= sub.center_khz + 10_000
+/// Qualified physical channel capabilities.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RadioFeatures(u8);
+
+impl RadioFeatures {
+    /// No optional capabilities.
+    pub const NONE: Self = Self(0);
+    /// CCK/DSSS support.
+    pub const CCK: Self = Self(1);
+    /// EHT puncturing support.
+    pub const PUNCTURING: Self = Self(2);
+    /// Noncontiguous 80+80 support.
+    pub const NONCONTIGUOUS: Self = Self(4);
+    /// Qualified radar detector support.
+    pub const RADAR: Self = Self(8);
+
+    /// Union of qualified capabilities.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether the requested capability is present.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+/// DFS regulatory region; unknown or conflicting authority cannot grant CAC
+/// or initiating radiation on radar channels.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DfsRegion {
+    /// No qualified common region.
+    #[default]
+    Unset,
+    /// FCC domain.
+    Fcc,
+    /// ETSI domain.
+    Etsi,
+    /// Japanese domain.
+    Jp,
+}
+
+impl DfsRegion {
+    /// Intersect firmware and kernel regional authority without guessing.
+    #[must_use]
+    pub fn intersection(self, other: Self) -> Self {
+        if self == other { self } else { Self::Unset }
+    }
+}
+
+/// Region-specific detector capabilities.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DfsRegions(u8);
+
+impl DfsRegions {
+    /// No qualified detector region.
+    pub const NONE: Self = Self(0);
+
+    /// One explicitly qualified region.
+    #[must_use]
+    pub const fn one(region: DfsRegion) -> Self {
+        match region {
+            DfsRegion::Unset => Self::NONE,
+            _ => Self(1 << region as u8),
+        }
+    }
+
+    /// Combine independently qualified regions.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether this detector is qualified for a concrete region.
+    #[must_use]
+    pub const fn contains(self, region: DfsRegion) -> bool {
+        self.0 & Self::one(region).0 != 0
     }
 }
 
@@ -610,26 +687,98 @@ pub struct RadioChannel {
     pub he_bw_khz: u32,
     /// Maximum EHT bandwidth, zero if unsupported.
     pub eht_bw_khz: u32,
-    /// Qualified radar detection for initiating operation on this channel.
-    pub radar_detection: bool,
-    /// Qualified CCK/DSSS capability.
-    pub cck: bool,
     /// Hardware restrictions, including disabled via omission.
     pub restrictions: Restrictions,
-    /// Whether the hardware supports a punctured waveform on this channel.
-    pub puncturing: bool,
-    /// Whether the hardware supports noncontiguous 80+80.
-    pub noncontiguous: bool,
+    /// Independently qualified physical waveform/detector capabilities.
+    pub features: RadioFeatures,
+    /// Qualified regional detector modes for this physical channel.
+    pub radar_regions: DfsRegions,
 }
 
-/// Independent policy source. All sources must authorize every occupied
-/// subchannel; a missing rule is never filled in from another source.
+/// Independent policy source.
+///
+/// All sources must authorize every occupied subchannel; a missing rule
+/// is never filled in from another source.
 /// Kernel, firmware and board each provide their own source, even when
 /// a source merely supplies a class-independent explicit ceiling.
 #[derive(Clone, Copy, Debug)]
 pub struct Source<'a> {
     /// Validated normalized rules.
     pub rules: &'a [Rule],
+}
+
+impl Source<'_> {
+    /// Resolve a rule's class-specific contiguous bandwidth. Connected
+    /// ranges are joined only within this source and power class; gaps and
+    /// restrictions on the selected rule cap the result.
+    #[must_use]
+    pub fn effective_bandwidth(self, index: usize, class: PowerClass) -> Option<u32> {
+        let rule = *self.rules.get(index)?;
+        if !rule.valid() || !rule.classes.contains(class) {
+            return None;
+        }
+        if !rule.auto_bw {
+            return Some(rule.max_bw_khz);
+        }
+        let mut start = rule.start_khz;
+        let mut end = rule.end_khz;
+        loop {
+            let before = (start, end);
+            for other in self
+                .rules
+                .iter()
+                .filter(|other| other.classes.contains(class))
+            {
+                if other.start_khz <= end && other.end_khz >= start {
+                    start = start.min(other.start_khz);
+                    end = end.max(other.end_khz);
+                }
+            }
+            if before == (start, end) {
+                break;
+            }
+        }
+        let flags = rule.restrictions;
+        let mut bw = end - start;
+        for (restriction, limit) in [
+            (Restrictions::NO_320, 160_000),
+            (Restrictions::NO_160, 80_000),
+            (Restrictions::NO_80, 40_000),
+        ] {
+            if flags.intersects(restriction) {
+                bw = bw.min(limit);
+            }
+        }
+        if flags.intersects(Restrictions::NO_HT40_PLUS)
+            && flags.intersects(Restrictions::NO_HT40_MINUS)
+        {
+            bw = bw.min(20_000);
+        }
+        Some(bw)
+    }
+
+    /// Intersect two raw rules using their original domain-specific automatic
+    /// bandwidth calculations. Results are restricted to the requested class.
+    #[must_use]
+    pub fn intersect(
+        self,
+        index: usize,
+        other: Self,
+        other_index: usize,
+        class: PowerClass,
+    ) -> Option<Rule> {
+        let a = Rule {
+            max_bw_khz: self.effective_bandwidth(index, class)?,
+            classes: Classes::one(class),
+            ..*self.rules.get(index)?
+        };
+        let b = Rule {
+            max_bw_khz: other.effective_bandwidth(other_index, class)?,
+            classes: Classes::one(class),
+            ..*other.rules.get(other_index)?
+        };
+        a.intersection(b)
+    }
 }
 
 /// Immutable policy snapshot. The upper owner supplies policy replacement
@@ -648,6 +797,8 @@ pub struct Policy<'a> {
     pub environment: Environment,
     /// Absolute monotonic expiry of this snapshot, milliseconds.
     pub expires_ms: u64,
+    /// Common qualified kernel/firmware DFS regulatory region.
+    pub dfs_region: DfsRegion,
     /// Qualified DFS nonoccupancy interval; never below Linux's 30 min.
     pub nop_ms: u64,
     /// Qualified pre-CAC availability duration without continuous monitoring.
@@ -694,6 +845,8 @@ pub struct NetworkEvidence {
     pub class: PowerClass,
     /// Exact channel definition.
     pub channel: ChannelDef,
+    /// Additional qualified AP-advertised client power limits.
+    pub limits: Limits,
     /// Absolute monotonic expiry, milliseconds.
     pub expires_ms: u64,
 }
@@ -709,7 +862,7 @@ pub struct Afc<'a> {
 
 /// Specific RF operation. An existing client network cannot authorize
 /// initiating radiation on an unrelated channel.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
     /// Passive reception only.
     Listen(PowerClass),
@@ -735,7 +888,7 @@ impl Operation {
 }
 
 /// Exact RF request and requested duration bound.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Request {
     /// Channel context.
     pub channel: ChannelDef,
@@ -782,34 +935,45 @@ fn rule_constraints(
     result: &mut Admission,
 ) -> Result<(), Error> {
     let bw = request.channel.width.segment_khz();
-    let mut found = false;
-    for rule in source
+    let class = request.operation.class();
+    let lower = sub.center_khz - 10_000;
+    let upper = sub.center_khz + 10_000;
+    // Normalized rule sources describe conjunctive restrictions, including
+    // those that cover only part of an occupied 20 MHz subchannel. Require
+    // continuous coverage and apply every overlapping limit. This also
+    // supports adjacent regulatory rules with a boundary inside a channel.
+    let applicable = |rule: &Rule| {
+        rule.classes.contains(class) && rule.start_khz < upper && rule.end_khz > lower
+    };
+    for (index, rule) in source
         .rules
         .iter()
-        .copied()
-        .filter(|rule| rule.covers(sub, request.operation.class()))
+        .enumerate()
+        .filter(|(_, rule)| applicable(rule))
     {
-        if !rule.valid() || rule.max_bw_khz < bw {
+        if source
+            .effective_bandwidth(index, class)
+            .is_none_or(|limit| limit < bw)
+        {
             return Err(Error::Prohibited);
         }
-        // A non-AUTO_BW rule must contain the entire nominal contiguous
-        // segment. Puncturing does not manufacture a wider RF permission.
-        let center = request
-            .channel
-            .second
-            .filter(|other| sub.center_khz.abs_diff(*other) < bw / 2)
-            .unwrap_or(request.channel.center);
-        if !rule.auto_bw && (rule.start_khz > center - bw / 2 || rule.end_khz < center + bw / 2) {
+        result.include(*rule);
+    }
+    let mut edge = lower;
+    while edge < upper {
+        let next = source
+            .rules
+            .iter()
+            .filter(|rule| applicable(rule) && rule.start_khz <= edge)
+            .map(|rule| rule.end_khz)
+            .max()
+            .unwrap_or(edge);
+        if next <= edge {
             return Err(Error::Prohibited);
         }
-        found = true;
-        result.include(rule);
+        edge = next;
     }
-    if found {
-        Ok(())
-    } else {
-        Err(Error::Prohibited)
-    }
+    Ok(())
 }
 
 fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> {
@@ -872,7 +1036,7 @@ impl RadioChannel {
     const fn phy_width(self, phy: Phy) -> u32 {
         match phy {
             Phy::Cck => {
-                if self.cck {
+                if self.features.contains(RadioFeatures::CCK) {
                     20_000
                 } else {
                     0
@@ -884,12 +1048,13 @@ impl RadioChannel {
         }
     }
 
-    fn allows(self, request: Request) -> bool {
+    const fn allows(self, request: Request) -> bool {
         let bw = request.channel.width.segment_khz();
         self.max_bw_khz >= bw
             && self.phy_width(request.phy) >= bw
-            && (request.channel.punctured == 0 || self.puncturing)
-            && (request.channel.second.is_none() || self.noncontiguous)
+            && (request.channel.punctured == 0 || self.features.contains(RadioFeatures::PUNCTURING))
+            && (request.channel.second.is_none()
+                || self.features.contains(RadioFeatures::NONCONTIGUOUS))
     }
 }
 
@@ -950,7 +1115,8 @@ impl Policy<'_> {
             check_restrictions(local.restrictions, request, sub, self.environment)?;
             if local.restrictions.intersects(Restrictions::DFS) {
                 if local.cac_ms == 0
-                    || (!entry.radar_detection
+                    || ((!entry.features.contains(RadioFeatures::RADAR)
+                        || !entry.radar_regions.contains(self.dfs_region))
                         && matches!(
                             request.operation,
                             Operation::Initiate(_) | Operation::Cac(_)
@@ -961,6 +1127,12 @@ impl Policy<'_> {
                 resolved.dfs_mask |= 1 << index;
             }
             merge_admission(&mut resolved.admission, local);
+        }
+        if let Operation::Client(network) = request.operation {
+            resolved.admission.limits = resolved
+                .admission
+                .limits
+                .intersection(network.evidence.limits);
         }
         if request.operation.transmitting() {
             resolved.admission.conducted_mbm = Some(
@@ -981,8 +1153,9 @@ fn merge_admission(target: &mut Admission, source: Admission) {
     target.wmm = wmm_intersection(target.wmm, source.wmm);
 }
 
-/// A provider owns an immutable complete snapshot while installed in the
-/// RF authority. A kernel implementation can own allocation-backed tables
+/// Provider of an immutable complete regulatory snapshot.
+///
+/// A kernel implementation can own allocation-backed tables
 /// directly; borrowed slices are also supported for static tables and tests.
 /// Do not change the returned policy through interior mutability.
 pub trait PolicyProvider {
@@ -1002,6 +1175,8 @@ impl PolicyProvider for Policy<'_> {
 pub enum DfsState {
     /// Requires successful CAC before initiating radiation.
     Usable,
+    /// Available while a confirmed continuous monitor is owned.
+    Monitoring,
     /// Available until this time without a continuous monitor owner.
     Available {
         /// Absolute pre-CAC expiry.
@@ -1015,6 +1190,7 @@ pub enum DfsState {
 }
 
 /// Caller-owned DFS storage, retained across firmware/driver resets.
+///
 /// A slot is allocated to each ever-advertised physical primary; it is
 /// never silently reused for a different channel with pending radar history.
 #[derive(Clone, Copy, Debug)]
@@ -1077,6 +1253,18 @@ impl NetworkSlot {
 pub struct Ticket {
     radio: NonZeroU64,
     serial: NonZeroU64,
+    index: usize,
+}
+
+/// Outcome of an acknowledged continuous radar observation interval.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacOutcome {
+    /// Radar observation failed or was interrupted.
+    Failed,
+    /// CAC succeeded and observation has stopped at completion.
+    Complete,
+    /// CAC succeeded and monitoring remains continuously active.
+    Continuous,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1088,37 +1276,49 @@ enum CacState {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct Coverage {
+    channel: ChannelDef,
+    mask: u16,
+}
+
+impl Coverage {
+    fn channels(self) -> impl Iterator<Item = Channel> {
+        self.channel
+            .subchannels()
+            .enumerate()
+            .filter_map(move |(i, sub)| {
+                if self.mask & (1 << i) == 0 {
+                    return None;
+                }
+                Channel::from_frequency_khz(self.channel.primary.band, sub.center_khz)
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Record {
-    ticket: Ticket,
-    request: Request,
-    resolved: Resolved,
+    grant: Grant,
+    dfs_mask: u16,
     cac: CacState,
+    monitor_started_ms: Option<u64>,
     revoked: bool,
     nop_ms: u64,
 }
 
 impl Record {
-    const fn live(self, now: u64) -> bool {
-        !self.revoked && now < self.resolved.admission.expires_ms
+    const fn live(&self, now: u64) -> bool {
+        !self.revoked && now < self.grant.admission.expires_ms
     }
 
-    fn dfs_channels(self) -> impl Iterator<Item = Channel> {
-        self.request
-            .channel
-            .subchannels()
-            .enumerate()
-            .filter_map(move |(i, sub)| {
-                if self.resolved.dfs_mask & (1 << i) == 0 {
-                    return None;
-                }
-                Channel::from_frequency_khz(self.request.channel.primary.band, sub.center_khz)
-            })
+    const fn coverage(&self) -> Coverage {
+        Coverage {
+            channel: self.grant.request.channel,
+            mask: self.dfs_mask,
+        }
     }
 
-    const fn monitoring(self) -> bool {
-        matches!(self.cac, CacState::Complete)
-            || (matches!(self.request.operation, Operation::Initiate(_))
-                && self.resolved.dfs_mask != 0)
+    const fn monitoring(&self) -> bool {
+        self.monitor_started_ms.is_some()
     }
 }
 
@@ -1136,18 +1336,22 @@ impl GrantSlot {
 }
 
 /// Reserved RF grant and its original power/EDCA/expiry constraints.
+///
 /// Revalidate the ticket under the authority's serialization at every
 /// admission boundary; these copied constraints alone are not authorization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Grant {
     /// Exact reserved producer identity.
     pub ticket: Ticket,
+    /// Original exact channel, operation and waveform evidence.
+    pub request: Request,
     /// Original limits to program before RF operation.
     pub admission: Admission,
 }
 
-/// Shared host authority for one physical RF tuning context. The caller
-/// serializes state, hardware publication and drain. Multiple logical
+/// Shared host authority for one physical RF tuning context.
+///
+/// The caller serializes state, hardware publication and drain. Multiple logical
 /// users may share an identical actual tuned context; independent hardware
 /// tuning contexts require separate owners and board-qualified concurrency.
 /// Radar history must outlive the firmware epoch.
@@ -1201,7 +1405,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         })
     }
 
-    fn advance(&mut self, now: u64) -> Result<(), Error> {
+    const fn advance(&mut self, now: u64) -> Result<(), Error> {
         if now < self.now {
             return Err(Error::Time);
         }
@@ -1209,7 +1413,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         Ok(())
     }
 
-    fn next_ticket(&mut self) -> Result<Ticket, Error> {
+    fn next_ticket(&mut self, index: usize) -> Result<Ticket, Error> {
         let serial = self
             .serial
             .checked_add(1)
@@ -1219,22 +1423,23 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         Ok(Ticket {
             radio: self.radio,
             serial,
+            index,
         })
     }
 
-    fn record(&self, ticket: Ticket) -> Result<Record, Error> {
+    fn record(&self, ticket: Ticket) -> Result<&Record, Error> {
         self.grants
-            .iter()
-            .filter_map(|slot| slot.0)
-            .find(|record| record.ticket == ticket)
+            .get(ticket.index)
+            .and_then(|slot| slot.0.as_ref())
+            .filter(|record| record.grant.ticket == ticket)
             .ok_or(Error::Stale)
     }
 
     fn record_mut(&mut self, ticket: Ticket) -> Result<&mut Record, Error> {
         self.grants
-            .iter_mut()
-            .filter_map(|slot| slot.0.as_mut())
-            .find(|record| record.ticket == ticket)
+            .get_mut(ticket.index)
+            .and_then(|slot| slot.0.as_mut())
+            .filter(|record| record.grant.ticket == ticket)
             .ok_or(Error::Stale)
     }
 
@@ -1253,12 +1458,31 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
             .ok_or(Error::Policy)
     }
 
+    fn nop_until(&self, channel: Channel) -> Option<u64> {
+        self.dfs
+            .iter()
+            .filter_map(|slot| {
+                let observed = slot.channel?;
+                if !spectral_overlap(observed, channel) {
+                    return None;
+                }
+                match slot.state {
+                    DfsState::NonOccupancy { until_ms } if until_ms > self.now => Some(until_ms),
+                    _ => None,
+                }
+            })
+            .max()
+    }
+
     fn is_monitored(&self, channel: Channel) -> bool {
-        self.grants.iter().filter_map(|slot| slot.0).any(|record| {
-            record.live(self.now)
-                && record.monitoring()
-                && record.dfs_channels().any(|c| c == channel)
-        })
+        self.grants
+            .iter()
+            .filter_map(|slot| slot.0.as_ref())
+            .any(|record| {
+                record.live(self.now)
+                    && record.monitoring()
+                    && record.coverage().channels().any(|c| c == channel)
+            })
     }
 
     /// Effective DFS state at a monotonic time. The owner retains original
@@ -1268,10 +1492,12 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
     pub fn dfs_state(&mut self, channel: Channel, now: u64) -> Result<DfsState, Error> {
         self.advance(now)?;
         let state = self.dfs_slot(channel)?.state;
+        if let Some(until_ms) = self.nop_until(channel) {
+            return Ok(DfsState::NonOccupancy { until_ms });
+        }
         Ok(match state {
-            DfsState::NonOccupancy { until_ms } if until_ms > now => state,
+            _ if self.is_monitored(channel) => DfsState::Monitoring,
             DfsState::Available { until_ms } if until_ms > now => state,
-            _ if self.is_monitored(channel) => DfsState::Available { until_ms: now },
             _ => DfsState::Usable,
         })
     }
@@ -1286,7 +1512,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         now: u64,
     ) -> Result<NetworkGrant, Error> {
         self.advance(now)?;
-        if self.closed || !self.policy_open {
+        if self.closed || !self.policy_open || now >= self.policy.policy().expires_ms {
             return Err(Error::Policy);
         }
         if evidence.bssid == [0; 6]
@@ -1300,10 +1526,10 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         let index = self
             .networks
             .iter()
-            .position(|slot| slot.0.is_none())
+            .position(|slot| slot.0.is_none_or(|old| old.evidence.expires_ms <= now))
             .ok_or(Error::Capacity)?;
         let grant = NetworkGrant {
-            identity: self.next_ticket()?,
+            identity: self.next_ticket(index)?,
             evidence,
         };
         self.networks.get_mut(index).ok_or(Error::Capacity)?.0 = Some(grant);
@@ -1318,22 +1544,23 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         self.advance(now)?;
         let slot = self
             .networks
-            .iter_mut()
-            .find(|slot| slot.0 == Some(grant))
+            .get_mut(grant.identity.index)
+            .filter(|slot| slot.0 == Some(grant))
             .ok_or(Error::Stale)?;
         slot.0 = None;
         for record in self.grants.iter_mut().filter_map(|slot| slot.0.as_mut()) {
-            if matches!(record.request.operation, Operation::Client(network) if network == grant) {
+            if matches!(record.grant.request.operation, Operation::Client(network) if network == grant)
+            {
                 record.revoked = true;
             }
         }
         Ok(())
     }
 
-    fn check_dfs(&self, request: Request, resolved: Resolved) -> Result<(), Error> {
+    fn check_dfs(&self, request: Request, dfs_mask: u16) -> Result<(), Error> {
         let initiating = matches!(request.operation, Operation::Initiate(_));
         let cac = matches!(request.operation, Operation::Cac(_));
-        if cac && resolved.dfs_mask == 0 {
+        if cac && dfs_mask == 0 {
             return Err(Error::Dfs);
         }
         if matches!(request.operation, Operation::Listen(_)) {
@@ -1343,11 +1570,11 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
             let channel = Channel::from_frequency_khz(request.channel.primary.band, sub.center_khz)
                 .ok_or(Error::Geometry)?;
             let slot = self.dfs_slot(channel)?;
-            if matches!(slot.state, DfsState::NonOccupancy { until_ms } if until_ms > self.now) {
+            if self.nop_until(channel).is_some() {
                 return Err(Error::Dfs);
             }
             if initiating
-                && resolved.dfs_mask & (1 << i) != 0
+                && dfs_mask & (1 << i) != 0
                 && !matches!(slot.state, DfsState::Available { until_ms } if until_ms > self.now)
                 && !self.is_monitored(channel)
             {
@@ -1369,17 +1596,20 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
             return Err(Error::Policy);
         }
         if let Operation::Client(network) = request.operation
-            && !self.networks.iter().any(|slot| slot.0 == Some(network))
+            && !self
+                .networks
+                .get(network.identity.index)
+                .is_some_and(|slot| slot.0 == Some(network))
         {
             return Err(Error::Stale);
         }
         let policy = self.policy.policy();
         let resolved = policy.resolve(request, now)?;
         let nop_ms = policy.nop_ms;
-        self.check_dfs(request, resolved)?;
-        for active in self.grants.iter().filter_map(|slot| slot.0) {
+        self.check_dfs(request, resolved.dfs_mask)?;
+        for active in self.grants.iter().filter_map(|slot| slot.0.as_ref()) {
             if !active.live(now)
-                || active.request.channel != request.channel
+                || active.grant.request.channel != request.channel
                 || matches!(request.operation, Operation::Cac(_))
                 || matches!(active.cac, CacState::Reserved | CacState::Started(_))
             {
@@ -1391,45 +1621,71 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
             .iter()
             .position(|slot| slot.0.is_none())
             .ok_or(Error::Capacity)?;
-        let ticket = self.next_ticket()?;
+        let ticket = self.next_ticket(index)?;
         let cac = if matches!(request.operation, Operation::Cac(_)) {
             CacState::Reserved
         } else {
             CacState::None
         };
-        self.grants.get_mut(index).ok_or(Error::Capacity)?.0 = Some(Record {
+        let grant = Grant {
             ticket,
             request,
-            resolved,
+            admission: resolved.admission,
+        };
+        self.grants.get_mut(index).ok_or(Error::Capacity)?.0 = Some(Record {
+            grant,
+            dfs_mask: resolved.dfs_mask,
             cac,
+            monitor_started_ms: None,
             revoked: false,
             nop_ms,
         });
-        Ok(Grant {
-            ticket,
-            admission: resolved.admission,
-        })
+        Ok(grant)
     }
 
     /// Revalidate the exact reservation before hardware publication or
     /// packet admission. A listen or CAC reservation never authorizes TX.
     /// # Errors
     /// Stale, revoked or expired operation; TX requested from a receive-only owner.
-    pub fn validate(
-        &mut self,
-        ticket: Ticket,
-        transmit: bool,
-        now: u64,
-    ) -> Result<Admission, Error> {
+    pub fn validate(&mut self, ticket: Ticket, transmit: bool, now: u64) -> Result<&Grant, Error> {
         self.advance(now)?;
         let record = self.record(ticket)?;
         if !record.live(now) || !self.policy_open || self.closed {
             return Err(Error::Stale);
         }
-        if transmit && !record.request.operation.transmitting() {
-            return Err(Error::Prohibited);
+        if transmit {
+            if !record.grant.request.operation.transmitting() {
+                return Err(Error::Prohibited);
+            }
+            if matches!(record.grant.request.operation, Operation::Initiate(_))
+                && record.dfs_mask != 0
+                && !record.monitoring()
+            {
+                return Err(Error::Dfs);
+            }
         }
-        Ok(record.resolved.admission)
+        Ok(&record.grant)
+    }
+
+    /// Acknowledge actual continuous radar monitoring for an initiating
+    /// grant. A reserved grant is not itself proof of monitoring. Verify
+    /// that pre-CAC or another confirmed monitor still covers the context
+    /// before recording the hardware acknowledgement.
+    /// # Errors
+    /// Expired/stale reservation, wrong operation, missing DFS authority.
+    pub fn monitor_started(&mut self, ticket: Ticket, now: u64) -> Result<(), Error> {
+        self.advance(now)?;
+        let record = self.record(ticket)?;
+        if !record.live(now) || record.monitoring() {
+            return Err(Error::Stale);
+        }
+        if !matches!(record.grant.request.operation, Operation::Initiate(_)) || record.dfs_mask == 0
+        {
+            return Err(Error::Dfs);
+        }
+        self.check_dfs(record.grant.request, record.dfs_mask)?;
+        self.record_mut(ticket)?.monitor_started_ms = Some(now);
+        Ok(())
     }
 
     /// Start the CAC timer only after acknowledgement of continuous radar
@@ -1444,8 +1700,8 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
             return Err(Error::Stale);
         }
         if now
-            .checked_add(u64::from(record.resolved.admission.cac_ms))
-            .is_none_or(|end| end >= record.resolved.admission.expires_ms)
+            .checked_add(u64::from(record.grant.admission.cac_ms))
+            .is_none_or(|end| end >= record.grant.admission.expires_ms)
         {
             record.revoked = true;
             return Err(Error::Evidence);
@@ -1454,12 +1710,16 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         Ok(())
     }
 
-    /// Complete CAC only after positive hardware evidence and the full
-    /// continuous observation duration. A successful owner may remain
-    /// active to hand off continuous monitoring to an initiating grant.
+    /// Outcome of actual CAC observation, including whether the detector
+    /// remains continuously active after successful completion.
     /// # Errors
     /// Wrong ticket/state, early completion or time rollback.
-    pub fn cac_completed(&mut self, ticket: Ticket, success: bool, now: u64) -> Result<(), Error> {
+    pub fn cac_completed(
+        &mut self,
+        ticket: Ticket,
+        outcome: CacOutcome,
+        now: u64,
+    ) -> Result<(), Error> {
         self.advance(now)?;
         let record = self.record(ticket)?;
         if !record.live(now) {
@@ -1468,15 +1728,19 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         let CacState::Started(started) = record.cac else {
             return Err(Error::Stale);
         };
-        if !success || now - started < u64::from(record.resolved.admission.cac_ms) {
+        let success = outcome != CacOutcome::Failed;
+        if !success || now - started < u64::from(record.grant.admission.cac_ms) {
             self.record_mut(ticket)?.revoked = true;
             return if success { Err(Error::Dfs) } else { Ok(()) };
         }
+        let coverage = record.coverage();
         let until_ms = now.saturating_add(self.policy.policy().pre_cac_ms);
-        for channel in record.dfs_channels() {
+        for channel in coverage.channels() {
             self.dfs_slot_mut(channel)?.state = DfsState::Available { until_ms };
         }
-        self.record_mut(ticket)?.cac = CacState::Complete;
+        let record = self.record_mut(ticket)?;
+        record.cac = CacState::Complete;
+        record.monitor_started_ms = (outcome == CacOutcome::Continuous).then_some(started);
         Ok(())
     }
 
@@ -1488,11 +1752,12 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
     pub fn radar(&mut self, ticket: Ticket, now: u64) -> Result<(), Error> {
         self.advance(now)?;
         let record = self.record(ticket)?;
-        if record.resolved.dfs_mask == 0 {
+        let coverage = record.coverage();
+        if coverage.mask == 0 {
             return Err(Error::Dfs);
         }
         let until_ms = now.saturating_add(record.nop_ms.max(self.policy.policy().nop_ms));
-        for channel in record.dfs_channels() {
+        for channel in coverage.channels() {
             let slot = self.dfs_slot_mut(channel)?;
             let old = match slot.state {
                 DfsState::NonOccupancy { until_ms } => until_ms,
@@ -1503,7 +1768,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
             };
         }
         for active in self.grants.iter_mut().filter_map(|slot| slot.0.as_mut()) {
-            if overlaps_dfs(*active, record) {
+            if overlaps_dfs(active, coverage) {
                 active.revoked = true;
             }
         }
@@ -1515,17 +1780,18 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
     /// Unknown ticket or time rollback.
     pub fn revoke(&mut self, ticket: Ticket, now: u64) -> Result<(), Error> {
         self.advance(now)?;
-        let record = self.record(ticket)?;
-        self.record_mut(ticket)?.revoked = true;
+        let record = self.record_mut(ticket)?;
+        record.revoked = true;
+        let coverage = record.coverage();
         if record.monitoring() {
-            self.finish_monitor(record, None)?;
+            self.finish_monitor(coverage, None)?;
         }
         Ok(())
     }
 
-    fn finish_monitor(&mut self, record: Record, stopped_ms: Option<u64>) -> Result<(), Error> {
+    fn finish_monitor(&mut self, coverage: Coverage, stopped_ms: Option<u64>) -> Result<(), Error> {
         let pre_cac_ms = self.policy.policy().pre_cac_ms;
-        for channel in record.dfs_channels() {
+        for channel in coverage.channels() {
             if self.is_monitored(channel) {
                 continue;
             }
@@ -1553,18 +1819,21 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         now: u64,
     ) -> Result<(), Error> {
         self.advance(now)?;
-        if stopped_ms.is_some_and(|stopped| stopped > now) {
+        let record = self.record(ticket)?;
+        if stopped_ms.is_some_and(|stopped| {
+            stopped > now
+                || record
+                    .monitor_started_ms
+                    .is_none_or(|started| stopped < started)
+        }) {
             return Err(Error::Time);
         }
-        let slot = self
-            .grants
-            .iter_mut()
-            .find(|slot| slot.0.is_some_and(|record| record.ticket == ticket))
-            .ok_or(Error::Stale)?;
-        let record = slot.0.take().ok_or(Error::Stale)?;
-        if record.monitoring() {
-            let stopped = if record.live(now) { stopped_ms } else { None };
-            self.finish_monitor(record, stopped)?;
+        let coverage = record.coverage();
+        let monitoring = record.monitoring();
+        let stopped = if record.live(now) { stopped_ms } else { None };
+        self.grants.get_mut(ticket.index).ok_or(Error::Stale)?.0 = None;
+        if monitoring {
+            self.finish_monitor(coverage, stopped)?;
         }
         Ok(())
     }
@@ -1617,6 +1886,58 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         Ok(())
     }
 
+    /// Earliest retained live grant expiration. The kernel schedules an
+    /// expiry event at this absolute time, independently of packet traffic.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.grants
+            .iter()
+            .filter_map(|slot| slot.0.as_ref())
+            .filter(|record| record.live(self.now))
+            .map(|record| record.grant.admission.expires_ms)
+            .min()
+    }
+
+    /// Enumerate producers that must stop and return their owners, including
+    /// expired, revoked and policy-replaced grants. Repeated calls return the
+    /// same retained tickets until physical drain is acknowledged.
+    /// # Errors
+    /// Time rollback.
+    pub fn retiring(&mut self, now: u64) -> Result<impl Iterator<Item = Ticket> + '_, Error> {
+        self.advance(now)?;
+        Ok(self
+            .grants
+            .iter()
+            .filter_map(|slot| slot.0.as_ref())
+            .filter(move |record| !record.live(now))
+            .map(|record| record.grant.ticket))
+    }
+
+    /// Extend a live reservation under the same immutable policy, waveform,
+    /// class and network grant. Does not authorize a policy change or a
+    /// resurrection of an expired/revoked producer.
+    /// # Errors
+    /// Stale ticket, invalid deadline, changed authority or clock rollback.
+    pub fn renew(&mut self, ticket: Ticket, expires_ms: u64, now: u64) -> Result<&Grant, Error> {
+        self.advance(now)?;
+        let record = self.record(ticket)?;
+        if !record.live(now) || !self.policy_open || self.closed {
+            return Err(Error::Stale);
+        }
+        let request = Request {
+            expires_ms,
+            ..record.grant.request
+        };
+        let resolved = self.policy.policy().resolve(request, now)?;
+        let record = self.record_mut(ticket)?;
+        if resolved.admission.expires_ms < record.grant.admission.expires_ms {
+            return Err(Error::Evidence);
+        }
+        record.grant.request = request;
+        record.grant.admission = resolved.admission;
+        Ok(&record.grant)
+    }
+
     /// Whether all RF producers have returned their exact owners.
     #[must_use]
     pub fn drained(&self) -> bool {
@@ -1624,14 +1945,21 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
     }
 }
 
-fn overlaps_dfs(active: Record, radar: Record) -> bool {
-    radar.dfs_channels().any(|channel| {
-        channel.band == active.request.channel.primary.band
-            && active
-                .request
-                .channel
-                .subchannels()
-                .any(|sub| channel.frequency_khz() == Some(sub.center_khz))
+fn spectral_overlap(a: Channel, b: Channel) -> bool {
+    a.band == b.band
+        && a.frequency_khz()
+            .zip(b.frequency_khz())
+            .is_some_and(|(a, b)| a.abs_diff(b) < 20_000)
+}
+
+fn overlaps_dfs(active: &Record, radar: Coverage) -> bool {
+    let band = active.grant.request.channel.primary.band;
+    radar.channels().any(|channel| {
+        channel.band == band
+            && active.grant.request.channel.subchannels().any(|sub| {
+                Channel::from_frequency_khz(band, sub.center_khz)
+                    .is_some_and(|occupied| spectral_overlap(channel, occupied))
+            })
     })
 }
 
@@ -1656,6 +1984,11 @@ fn validate_policy(policy: Policy<'_>, now: u64) -> Result<(), Error> {
 }
 
 fn ensure_dfs_slots(slots: &mut [DfsSlot], channels: &[RadioChannel]) -> Result<(), Error> {
+    if slots.iter().enumerate().any(|(i, slot)| {
+        slot.channel.is_some() && slots[..i].iter().any(|old| old.channel == slot.channel)
+    }) {
+        return Err(Error::Policy);
+    }
     let missing = channels
         .iter()
         .filter(|entry| !slots.iter().any(|slot| slot.channel == Some(entry.channel)))
