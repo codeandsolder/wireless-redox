@@ -15,6 +15,7 @@ pub mod management;
 pub mod msdu;
 pub mod qos;
 pub mod radiotap;
+pub mod rnr;
 pub mod scatter;
 pub mod security;
 pub mod sequence;
