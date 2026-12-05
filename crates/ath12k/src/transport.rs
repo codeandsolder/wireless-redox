@@ -1037,7 +1037,7 @@ impl Transport {
         self.monitor_mode() == Some(dp_lmac::MonitorMode::Capture(target))
     }
 
-    fn invalidate_capture(&mut self) {
+    const fn invalidate_capture(&mut self) {
         if let Some(program) = &mut self.lmac {
             program.monitor_publication = None;
         }
