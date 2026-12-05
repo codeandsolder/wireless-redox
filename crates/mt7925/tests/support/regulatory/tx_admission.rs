@@ -731,6 +731,7 @@ fn netdev_route_matches_only_original_primary_and_mld_members() -> Result<(), St
         InterfaceRoute::new(&registry, secondary),
         Err(Error::Topology)
     );
+    check(registry.close(left.link.station))?;
     check(registry.close(primary))?;
     assert_eq!(
         route.check(&registry, right.link.station),
@@ -738,6 +739,8 @@ fn netdev_route_matches_only_original_primary_and_mld_members() -> Result<(), St
     );
     check(registry.cancel_close(primary))?;
     check(registry.activate(primary))?;
+    check(registry.cancel_close(left.link.station))?;
+    check(registry.activate(left.link.station))?;
     assert_eq!(
         route.check(&registry, left.link.station),
         Err(Error::Station)
