@@ -1191,6 +1191,31 @@ mod bss_policy {
             ))
             .map_err(|_| Error::Target)?;
         assert_filter_commands(&mut mock, &[]);
+        Ok(())
+    }
+
+    #[test]
+    fn rx_filter_resume_replays_committed_receive_classes() -> Result<(), Error> {
+        use wireless_mt7925::filter::{self, Owner, Request};
+        let registry = Registry::new(EPOCH);
+        let mut owner = Owner::new(EPOCH);
+        let mut mock = Mock {
+            mode: ResultMode::Success,
+            attempts: Vec::new(),
+            response: [0; 52],
+        };
+        let mut session = Session::new(EPOCH);
+        let mut scratch = [0; 64];
+        let receive = receive_flags(7);
+        let clear = Request::DropOtherBeacons(false);
+        let plan = filter::Plan::new(&registry, receive, true, None).map_err(|_| Error::Target)?;
+        owner
+            .apply(
+                &mut SessionTransport::new(&mut session, &mut mock, &mut scratch),
+                plan,
+            )
+            .map_err(|_| Error::Target)?;
+        assert_filter_commands(&mut mock, &[clear, Request::Classes(receive), clear]);
         owner.invalidate();
         assert_eq!(owner.applied(), None);
         owner
