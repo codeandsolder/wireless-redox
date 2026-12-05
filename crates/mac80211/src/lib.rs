@@ -22,3 +22,5 @@ pub mod tx_ba;
 pub mod tx_scheduler;
 
 pub mod telemetry;
+
+pub mod tid_link;
