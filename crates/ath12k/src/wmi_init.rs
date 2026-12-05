@@ -669,6 +669,10 @@ impl Startup {
         Ok(())
     }
 
+    pub(crate) fn selected_phy(&self) -> Option<u32> {
+        self.radio.map(Radio::phy)
+    }
+
     /// Return the original complete discovery inventory. This is hardware
     /// capability evidence, not a current regulatory authorization.
     #[must_use = "use only the original complete discovery inventory"]

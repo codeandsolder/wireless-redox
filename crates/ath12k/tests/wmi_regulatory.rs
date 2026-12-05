@@ -302,3 +302,263 @@ fn scan_inventory_validates_entire_list_before_first_batch() -> Result<(), Error
     assert_eq!(&output[48..52], &[6, 40, 0, 0]);
     Ok(())
 }
+
+fn rule(
+    start: u32,
+    end: u32,
+    bandwidth: u32,
+    power: u32,
+    gain: u32,
+    flags: u32,
+    psd: Option<i8>,
+) -> [u32; 5] {
+    [
+        0x03a9_0010,
+        start | (end << 16),
+        bandwidth | (power << 16) | (gain << 24),
+        flags,
+        psd.map_or(0, |p| 4 | (u32::from(p.to_le_bytes()[0]) << 16)),
+    ]
+}
+
+#[test]
+fn regulatory_policy_covers_every_subchannel_and_intersects_overlapping_limits() -> Result<(), Error>
+{
+    use wireless_ath12k::regulatory_policy::Policy;
+    let mut fixed = [0; 78];
+    fixed[10] = 20;
+    fixed[11] = 160;
+    fixed[13] = 3;
+    let mut rules = Vec::new();
+    rules.extend(rule(5170, 5210, 40, 30, 6, 0, None));
+    rules.extend(rule(5210, 5250, 40, 24, 4, 1 << 3, None));
+    rules.extend(rule(5190, 5230, 40, 20, 2, 1 << 1, None));
+    let bytes = event(&fixed, &rules);
+    let parsed = Event::parse(Message::parse(&bytes)?)?;
+    let limits = Policy::MONITOR
+        .limits(parsed, Band::Ghz5, 5210, 80)
+        .ok_or(Error::Rule)?;
+    assert_eq!(limits.power_half_dbm, 40);
+    assert_eq!(limits.antenna_half_dbi, 4);
+    assert!(limits.radar && limits.passive && limits.eht);
+    assert!(
+        Policy::MONITOR
+            .limits(parsed, Band::Ghz5, 5250, 160)
+            .is_none()
+    );
+    assert!(
+        Policy::MONITOR
+            .limits(parsed, Band::Ghz5, 5210, 320)
+            .is_none()
+    );
+    // Shift one edge by one MHz: a single uncovered subchannel is fatal.
+    fixed[13] = 2;
+    rules.clear();
+    rules.extend(rule(5170, 5210, 40, 30, 6, 0, None));
+    rules.extend(rule(5211, 5250, 40, 24, 4, 0, None));
+    let bytes = event(&fixed, &rules);
+    let parsed = Event::parse(Message::parse(&bytes)?)?;
+    assert!(
+        Policy::MONITOR
+            .limits(parsed, Band::Ghz5, 5210, 80)
+            .is_none()
+    );
+    assert!(
+        Policy::MONITOR
+            .limits(parsed, Band::Ghz5, 5190, 40)
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn regulatory_policy_keeps_all_nine_6ghz_power_classes_independent() -> Result<(), Error> {
+    use wireless_ath12k::regulatory_policy::{Environment, Policy, SixGhz};
+    let mut fixed = [0; 78];
+    let mut rules = Vec::new();
+    for (index, word) in COUNTS.into_iter().enumerate().skip(2) {
+        fixed[word] = 1;
+        let i = u32::try_from(index).map_err(|_| Error::Rule)?;
+        rules.extend(rule(
+            5925,
+            7125,
+            320,
+            30 + i,
+            6,
+            0,
+            Some(-10 + i8::try_from(index).map_err(|_| Error::Rule)?),
+        ));
+    }
+    for (min, max) in [
+        (35, 36),
+        (33, 34),
+        (37, 38),
+        (47, 51),
+        (48, 52),
+        (39, 43),
+        (40, 44),
+        (55, 59),
+        (56, 60),
+    ] {
+        fixed[min] = 20;
+        fixed[max] = 320;
+    }
+    let bytes = event(&fixed, &rules);
+    let parsed = Event::parse(Message::parse(&bytes)?)?;
+    for (index, set) in SETS.into_iter().enumerate().skip(2) {
+        let six_ghz = match set {
+            RuleSet::Ap(power) => SixGhz::Ap(power),
+            RuleSet::Client(power, client) => SixGhz::Client(power, client),
+            _ => return Err(Error::Rule),
+        };
+        let policy = Policy {
+            six_ghz,
+            environment: Environment::Indoor,
+        };
+        let limits = policy
+            .limits(parsed, Band::Ghz6, 6105, 320)
+            .ok_or(Error::Rule)?;
+        assert_eq!(
+            limits.power_half_dbm,
+            30 + 2 * i16::try_from(index).map_err(|_| Error::Rule)?
+        );
+        assert!(limits.eht && !limits.passive);
+        let narrow = policy
+            .limits(parsed, Band::Ghz6, 5955, 20)
+            .ok_or(Error::Rule)?;
+        assert_eq!(
+            narrow.power_half_dbm,
+            6 + 2 * i16::try_from(index).map_err(|_| Error::Rule)?
+        );
+    }
+    let disabled = Policy {
+        six_ghz: SixGhz::Disabled,
+        environment: Environment::Unknown,
+    };
+    assert!(disabled.limits(parsed, Band::Ghz6, 5955, 20).is_none());
+    Ok(())
+}
+
+#[test]
+fn regulatory_policy_clamps_signed_psd_and_environment_and_modulation() -> Result<(), Error> {
+    use wireless_ath12k::regulatory_policy::{Environment, Policy};
+    let mut fixed = [0; 78];
+    fixed[8] = 20;
+    fixed[9] = 40;
+    fixed[12] = 1;
+    fixed[35] = 20;
+    fixed[36] = 320;
+    fixed[64] = 1;
+    let low = rule(2402, 2494, 40, 20, 3, 1 << 6, None);
+    let high = rule(5925, 7125, 320, 30, 6, 1 << 9, Some(-20));
+    let mut rules = Vec::from(low);
+    rules.extend(high);
+    let bytes = event(&fixed, &rules);
+    let parsed = Event::parse(Message::parse(&bytes)?)?;
+    assert_eq!(
+        Policy::MONITOR
+            .limits(parsed, Band::Ghz2, 2412, 20)
+            .ok_or(Error::Rule)?
+            .modulation,
+        Modulation::Cck
+    );
+    assert!(
+        Policy::MONITOR
+            .limits(parsed, Band::Ghz2, 2422, 40)
+            .is_none()
+    );
+    let channel = ScanChannel {
+        channel: Channel {
+            band: Band::Ghz6,
+            number: 1,
+        },
+        modulation: Modulation::He,
+        passive: false,
+        radar: false,
+        max_power: 40,
+        reg_power: 50,
+        antenna_gain: 20,
+    };
+    let restricted = Policy::MONITOR
+        .restrict_scan(parsed, channel)
+        .ok_or(Error::Rule)?;
+    assert_eq!(
+        (
+            restricted.max_power,
+            restricted.reg_power,
+            restricted.antenna_gain
+        ),
+        (-14, -14, 12)
+    );
+    assert!(restricted.passive);
+    let indoor = Policy {
+        environment: Environment::Indoor,
+        ..Policy::MONITOR
+    };
+    assert!(
+        !indoor
+            .restrict_scan(parsed, channel)
+            .ok_or(Error::Rule)?
+            .passive
+    );
+    let outdoor = Policy {
+        environment: Environment::Outdoor,
+        ..Policy::MONITOR
+    };
+    assert!(outdoor.restrict_scan(parsed, channel).is_none());
+    assert!(
+        indoor
+            .restrict_scan(
+                parsed,
+                ScanChannel {
+                    modulation: Modulation::Legacy,
+                    ..channel
+                }
+            )
+            .is_none()
+    );
+    fixed[7] = 1 << 6; // no EHT
+    let bytes = event(&fixed, &rules);
+    let parsed = Event::parse(Message::parse(&bytes)?)?;
+    assert!(indoor.limits(parsed, Band::Ghz6, 6105, 320).is_none());
+    assert!(
+        !indoor
+            .limits(parsed, Band::Ghz6, 6105, 160)
+            .ok_or(Error::Rule)?
+            .eht
+    );
+    fixed[7] = 1 << 5; // no HE
+    let bytes = event(&fixed, &rules);
+    let parsed = Event::parse(Message::parse(&bytes)?)?;
+    assert!(indoor.restrict_scan(parsed, channel).is_none());
+    Ok(())
+}
+
+#[test]
+fn regulatory_policy_respects_explicit_width_flags() -> Result<(), Error> {
+    use wireless_ath12k::regulatory_policy::Policy;
+    let mut fixed = [0; 78];
+    fixed[10] = 20;
+    fixed[11] = 160;
+    fixed[13] = 1;
+    for (flags, max) in [
+        (1, 0),
+        (1 << 11, 0),
+        (1 << 4, 20),
+        (1 << 7, 40),
+        (1 << 8, 80),
+        (0, 160),
+    ] {
+        let bytes = event(&fixed, &rule(5170, 5330, 160, 30, 6, flags, None));
+        let parsed = Event::parse(Message::parse(&bytes)?)?;
+        for width in [20, 40, 80, 160] {
+            assert_eq!(
+                Policy::MONITOR
+                    .limits(parsed, Band::Ghz5, 5250, width)
+                    .is_some(),
+                width <= max
+            );
+        }
+    }
+    Ok(())
+}

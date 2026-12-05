@@ -1,0 +1,526 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use super::{
+    Backend, HTC_PIPE, PIPE, check, initialize, vdev_create, vdev_packet, vdev_runtime,
+    vdev_runtime_unprogrammed, vdev_start,
+};
+use wireless_ath12k::{
+    ce_owner::{self, IoError, OwnerSlot, Tx},
+    htc::{Endpoint, Header},
+    regulatory,
+    transport::{self, ControlPhase, Transport},
+    wmi::MessageId,
+    wmi_regulatory::{self, ChannelList, Country, Modulation, RuleSet, ScanChannel},
+};
+use wireless_ieee80211::channel::{Band, Channel};
+
+pub fn event(
+    endpoint: Endpoint,
+    phy: u32,
+    alpha2: [u8; 2],
+    status: u32,
+) -> Result<Vec<u8>, String> {
+    let mut fixed = [0u32; 78];
+    fixed[0] = status;
+    fixed[1] = phy;
+    fixed[2] = u32::from_le_bytes([alpha2[0], alpha2[1], 0, 0]);
+    fixed[3] = 1;
+    fixed[6] = 2; // ETSI
+    fixed[10] = 20;
+    fixed[11] = 160;
+    let mut payload = MessageId::REG_CHAN_LIST_EXT.get().to_le_bytes().to_vec();
+    payload.extend_from_slice(&0x03aa_0138u32.to_le_bytes());
+    if status == 0 {
+        fixed[13] = 1;
+    }
+    for value in fixed {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    if status == 0 {
+        payload.extend_from_slice(&0x0012_0014u32.to_le_bytes());
+        for value in [
+            0x03a9_0010,
+            0x1388 | (0x170c << 16),
+            0xa0 | (30 << 16) | (6 << 24),
+            0,
+            0,
+        ] {
+            payload.extend_from_slice(&u32::to_le_bytes(value));
+        }
+    }
+    super::wmi_fixture::htc_event(endpoint, &payload)
+}
+
+pub const fn channel(number: u16) -> ScanChannel {
+    ScanChannel {
+        channel: Channel {
+            band: Band::Ghz5,
+            number,
+        },
+        modulation: Modulation::He,
+        passive: false,
+        radar: false,
+        max_power: 24,
+        reg_power: 30,
+        antenna_gain: 6,
+    }
+}
+
+pub fn credits(transport: &mut Transport, endpoint: Endpoint, count: u32) -> Result<(), String> {
+    let mut header = check(Header::tx(endpoint, 8, 0, false))?;
+    header.flags = 2;
+    header.control[0] = 8;
+    let mut bytes = header.to_wire().to_vec();
+    bytes.extend_from_slice(&[
+        1,
+        4,
+        0,
+        0,
+        endpoint.get(),
+        check(u8::try_from(count))?,
+        0,
+        0,
+    ]);
+    check(transport.receive(PIPE.boot, 2, &bytes, None))?;
+    Ok(())
+}
+
+fn country(alpha2: [u8; 2]) -> Result<Country, String> {
+    check(Country::new(alpha2))
+}
+
+fn observe(
+    transport: &mut Transport,
+    endpoint: Endpoint,
+    alpha2: [u8; 2],
+) -> Result<regulatory::Revision, String> {
+    let event = event(endpoint, 0, alpha2, 0)?;
+    check(transport.receive(PIPE.boot, 2, &event, None))?;
+    let rules = transport.regulatory_rules().ok_or("rules")?;
+    assert_eq!(rules.event.alpha2(), alpha2);
+    assert_eq!(rules.event.rules(RuleSet::Ghz5).count(), 1);
+    Ok(rules.revision)
+}
+
+#[test]
+fn boot_rules_are_retained_before_unified_ready_and_do_not_authorize_rf() -> Result<(), String> {
+    let (mut transport, endpoint) = super::htc_transport(PIPE.boot, HTC_PIPE.pipe)?;
+    let bytes = event(endpoint, 0, *b"PL", 0)?;
+    check(transport.receive(PIPE.boot, 2, &bytes, None))?;
+    drop(bytes);
+    assert!(transport.regulatory_rules().is_none());
+    assert!(!transport.regulatory_programmed());
+    // Complete actual startup on the same transport, preserving original CE event.
+    let plan = super::wmi_fixture::live_plan(
+        &mut transport,
+        PIPE.boot,
+        endpoint,
+        wireless_ath12k::wmi_init::MemoryProfile::Low256,
+    )?;
+    let hardware = super::wmi_fixture::hardware(plan)?;
+    let mut slots = [wireless_ath12k::rx_link::State::Vacant; 2];
+    let idle = super::wmi_fixture::idle(&hardware, &mut slots)?;
+    let lookup = super::wmi_fixture::lookup(&hardware)?;
+    let cookies = super::programmed_cookies(&hardware)?;
+    let init = check(transport.prepare_init(&hardware, &idle, &lookup, &cookies))?;
+    check(transport.published(init.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 2, &super::wmi_fixture::ready(endpoint, 0)?, None))?;
+    let rules = transport.regulatory_rules().ok_or("retained boot rules")?;
+    assert_eq!(rules.event.alpha2(), *b"PL");
+    assert_eq!(
+        rules
+            .event
+            .rules(RuleSet::Ghz5)
+            .next()
+            .ok_or("rule")?
+            .end_mhz,
+        5900
+    );
+    assert!(!transport.regulatory_programmed());
+    Ok(())
+}
+
+#[test]
+fn country_response_requires_publication_exact_phy_country_and_boot() -> Result<(), String> {
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let host = check(transport.revoke_regulatory(Some(country(*b"DE")?)))?;
+    let cancelled = check(transport.prepare_country(host))?.ok_or("country")?;
+    let old = cancelled.ticket();
+    assert_eq!(transport.timeout(old), Err(transport::Error::ControlState));
+    check(transport.cancel(cancelled.into_reservation(), None))?;
+    assert_eq!(
+        transport
+            .regulatory_rules()
+            .ok_or("old rules")?
+            .event
+            .alpha2(),
+        *b"PL"
+    );
+    let frame = check(transport.prepare_country(host))?.ok_or("retry")?;
+    let ticket = frame.ticket();
+    assert_ne!(ticket, old);
+    assert_eq!(
+        &frame.bytes()[8..],
+        &wmi_regulatory::initial_country(
+            transport::Radio {
+                boot: PIPE.boot,
+                firmware_pdev: 42
+            },
+            wmi_regulatory::Selection::Alpha2(country(*b"DE")?)
+        )
+    );
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+    let mut tx = check(Tx::new(&mut Some((
+        initialized,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    let mut pending = [vdev_packet(frame, 1)?];
+    backend.fail(true);
+    assert_eq!(
+        tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(transport.control_phase(), ControlPhase::Prepared);
+    assert_eq!(
+        transport.country_state(ticket),
+        regulatory::CountryState::Prepared
+    );
+    assert!(pending[0].is_some());
+    backend.fail(false);
+    assert_eq!(
+        check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
+        1
+    );
+    assert!(pending[0].is_none());
+    assert_eq!(
+        transport.country_state(ticket),
+        regulatory::CountryState::Awaiting
+    );
+    backend.remote(4);
+    check(tx.refresh(HTC_PIPE))?;
+    assert_eq!(
+        check(tx.complete(HTC_PIPE))?
+            .ok_or("completed country packet")?
+            .into_owner(),
+        1
+    );
+    assert_eq!(transport.awaiting_control(), Some(ticket));
+    assert_eq!(transport.timeout(old), Err(transport::Error::ControlState));
+    let reply = event(endpoint, 0, *b"DE", 0)?;
+    assert_eq!(
+        transport.receive(super::STALE.boot, 2, &reply, None),
+        Err(transport::Error::WrongBoot)
+    );
+    assert_eq!(
+        transport.receive(PIPE.boot, 1, &reply, None),
+        Err(transport::Error::WrongPipe)
+    );
+    check(transport.receive(PIPE.boot, 2, &reply, None))?;
+    assert_eq!(transport.awaiting_control(), None);
+    assert_eq!(
+        transport.country_state(ticket),
+        regulatory::CountryState::Accepted
+    );
+    assert_eq!(
+        transport
+            .regulatory_rules()
+            .ok_or("new rules")?
+            .event
+            .alpha2(),
+        *b"DE"
+    );
+    assert!(!transport.regulatory_programmed());
+    assert!(check(transport.prepare_country(host))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn ambiguous_country_event_or_timeout_faults_only_original_epoch() -> Result<(), String> {
+    use regulatory::Error as RegError;
+    for (published, phy, alpha2, status, expected) in [
+        (false, 0, *b"DE", 0, RegError::Response),
+        (true, 1, *b"DE", 0, RegError::Response),
+        (true, 0, *b"FR", 0, RegError::Response),
+        (
+            true,
+            0,
+            *b"DE",
+            3,
+            RegError::Rejected(wmi_regulatory::Notice {
+                phy: 0,
+                alpha2: *b"DE",
+                status: 3,
+            }),
+        ),
+    ] {
+        let (mut transport, endpoint) = vdev_runtime()?;
+        let host = check(transport.revoke_regulatory(Some(country(*b"DE")?)))?;
+        let frame = check(transport.prepare_country(host))?.ok_or("country")?;
+        let mut pending = Some(frame.into_reservation());
+        if published {
+            check(transport.published(pending.take().ok_or("reservation")?, None))?;
+        }
+        let reply = event(endpoint, phy, alpha2, status)?;
+        assert_eq!(
+            transport.receive(PIPE.boot, 2, &reply, None),
+            Err(transport::Error::RegulatoryState(expected))
+        );
+        assert_eq!(transport.control_phase(), ControlPhase::Faulted);
+        assert!(transport.regulatory_rules().is_none());
+        if let Some(reservation) = pending {
+            check(transport.cancel(reservation, None))?;
+        }
+    }
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let host = check(transport.revoke_regulatory(Some(country(*b"DE")?)))?;
+    let frame = check(transport.prepare_country(host))?.ok_or("country")?;
+    let ticket = frame.ticket();
+    check(transport.published(frame.into_reservation(), None))?;
+    check(transport.timeout(ticket))?;
+    assert_eq!(
+        transport.receive(PIPE.boot, 2, &event(endpoint, 0, *b"DE", 0)?, None),
+        Err(transport::Error::ControlState)
+    );
+    Ok(())
+}
+
+#[test]
+fn scan_program_only_advances_at_publication_and_revocation_rejects_stale_batches()
+-> Result<(), String> {
+    use regulatory::Error as RegError;
+    let (mut transport, endpoint) = vdev_runtime_unprogrammed()?;
+    let revision = observe(&mut transport, endpoint, *b"PL")?;
+    let radio = transport.radio_ready().ok_or("radio")?.radio();
+    let old_host = check(transport.revoke_regulatory(None))?;
+    let channels: Vec<_> = (36..=64)
+        .step_by(4)
+        .chain((100..=144).step_by(4))
+        .chain((149..=177).step_by(4))
+        .map(channel)
+        .collect();
+    let list = check(ChannelList::new(radio, &channels))?;
+    let host = check(transport.revoke_regulatory(None))?;
+    assert!(matches!(
+        transport.begin_scan_program(
+            old_host,
+            revision,
+            wireless_ath12k::regulatory_policy::Policy::MONITOR,
+            list
+        ),
+        Err(transport::Error::RegulatoryState(RegError::Stale))
+    ));
+    let program = check(transport.begin_scan_program(
+        host,
+        revision,
+        wireless_ath12k::regulatory_policy::Policy::MONITOR,
+        list,
+    ))?;
+    let mut output = [0; wmi_regulatory::MAX_SCAN_BYTES];
+    let frame = check(transport.prepare_scan_batch(&program, &mut output))?.ok_or("batch")?;
+    assert_eq!(check(transport.scan_progress(&program))?.next, 0);
+    assert_eq!(output[12], 0);
+    let reservation = frame.into_reservation();
+    let host = check(transport.revoke_regulatory(None))?;
+    let error = transport
+        .published(reservation, None)
+        .err()
+        .ok_or("stale publication")?;
+    assert_eq!(
+        error.reason,
+        transport::Error::RegulatoryState(RegError::Stale)
+    );
+    check(transport.cancel(error.reservation, None))?;
+    assert!(transport.scan_progress(&program).is_err());
+    let program = check(transport.begin_scan_program(
+        host,
+        revision,
+        wireless_ath12k::regulatory_policy::Policy::MONITOR,
+        list,
+    ))?;
+    // Hold all but one credit to force multiple batches.
+    let mut held = Vec::new();
+    while transport.available(endpoint) > 1 {
+        held.push(check(transport.prepare(endpoint, &[0]))?);
+    }
+    while check(transport.scan_progress(&program))?.next < list.len() {
+        let before = check(transport.scan_progress(&program))?.next;
+        let frame = check(transport.prepare_scan_batch(&program, &mut output))?.ok_or("batch")?;
+        assert_eq!(output[12], u8::from(before != 0));
+        assert_eq!(check(transport.scan_progress(&program))?.next, before);
+        let bytes = check(u16::try_from(frame.bytes() + 8))?;
+        let reservation = frame.into_reservation();
+        assert_eq!(reservation.credits(), 1);
+        let backend = Backend::default();
+        let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+        let initialized = initialize(HTC_PIPE)?.tx.ok_or("source")?;
+        let mut tx = check(Tx::new(&mut Some((
+            initialized,
+            backend.clone(),
+            &mut slots,
+        ))))?;
+        let mut pending = [Some(ce_owner::HtcSend {
+            buffer: super::buffer(2, bytes)?.ok_or("buffer")?,
+            reservation,
+        })];
+        backend.fail(true);
+        assert_eq!(
+            tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None),
+            Err(IoError::Io("write"))
+        );
+        assert_eq!(check(transport.scan_progress(&program))?.next, before);
+        assert!(!transport.regulatory_programmed());
+        backend.fail(false);
+        assert_eq!(
+            check(tx.submit_htc(HTC_PIPE, &mut transport, &mut pending, None))?,
+            1
+        );
+        backend.remote(4);
+        check(tx.refresh(HTC_PIPE))?;
+        assert!(check(tx.complete(HTC_PIPE))?.is_some());
+        credits(&mut transport, endpoint, 1)?;
+        assert_eq!(
+            transport.regulatory_programmed(),
+            check(transport.scan_progress(&program))?.next == list.len()
+        );
+    }
+    assert!(check(transport.prepare_scan_batch(&program, &mut output))?.is_none());
+    for reservation in held {
+        check(transport.cancel(reservation, None))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn host_revocation_closes_prepared_vdev_and_raw_regulatory_bypass() -> Result<(), String> {
+    use regulatory::Error as RegError;
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let target = check(transport.allocate_vdev())?;
+    let create = check(transport.prepare_vdev(vdev_create(target), None))?;
+    check(transport.published(create.into_reservation(), None))?;
+    for id in [
+        MessageId::SET_INIT_COUNTRY,
+        MessageId::SET_CURRENT_COUNTRY,
+        MessageId::SCAN_CHANNEL_LIST,
+    ] {
+        assert_eq!(
+            transport.prepare(endpoint, &id.get().to_le_bytes()).err(),
+            Some(transport::Error::ControlState)
+        );
+    }
+    let start = check(transport.prepare_vdev(vdev_start(target), None))?;
+    let host = check(transport.revoke_regulatory(Some(country(*b"DE")?)))?;
+    assert!(!transport.regulatory_programmed());
+    assert!(matches!(
+        transport.prepare_country(host),
+        Err(transport::Error::RegulatoryState(RegError::Busy))
+    ));
+    let error = transport
+        .published(start.into_reservation(), None)
+        .err()
+        .ok_or("revoked start")?;
+    assert_eq!(
+        error.reason,
+        transport::Error::RegulatoryState(RegError::NotProgrammed)
+    );
+    check(transport.cancel(error.reservation, None))?;
+    assert!(matches!(
+        transport.prepare_vdev(vdev_start(target), None),
+        Err(transport::Error::RegulatoryState(RegError::NotProgrammed))
+    ));
+    let country = check(transport.prepare_country(host))?.ok_or("drained country")?;
+    check(transport.cancel(country.into_reservation(), None))?;
+    Ok(())
+}
+
+#[test]
+fn superseded_published_country_is_retired_before_new_country() -> Result<(), String> {
+    use wireless_ath12k::regulatory_policy::Policy;
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let first = check(transport.revoke_regulatory(Some(country(*b"DE")?)))?;
+    let frame = check(transport.prepare_country(first))?.ok_or("country")?;
+    let ticket = frame.ticket();
+    check(transport.published(frame.into_reservation(), None))?;
+    let second = check(transport.revoke_regulatory(Some(country(*b"FR")?)))?;
+    assert_eq!(
+        transport.country_state(ticket),
+        regulatory::CountryState::Awaiting
+    );
+    assert!(transport.prepare_country(second).is_err());
+    check(transport.receive(PIPE.boot, 2, &event(endpoint, 0, *b"DE", 0)?, None))?;
+    assert_eq!(
+        transport.country_state(ticket),
+        regulatory::CountryState::Accepted
+    );
+    let revision = transport.regulatory_rules().ok_or("rules")?.revision;
+    let radio = transport.radio_ready().ok_or("ready")?.radio();
+    let channels = [channel(36)];
+    let list = check(ChannelList::new(radio, &channels))?;
+    assert!(
+        transport
+            .begin_scan_program(first, revision, Policy::MONITOR, list)
+            .is_err()
+    );
+    assert!(
+        transport
+            .begin_scan_program(second, revision, Policy::MONITOR, list)
+            .is_err()
+    );
+    let frame = check(transport.prepare_country(second))?.ok_or("second country")?;
+    check(transport.published(frame.into_reservation(), None))?;
+    check(transport.receive(PIPE.boot, 2, &event(endpoint, 0, *b"FR", 0)?, None))?;
+    let revision = transport.regulatory_rules().ok_or("FR rules")?.revision;
+    let program = check(transport.begin_scan_program(second, revision, Policy::MONITOR, list))?;
+    let mut scratch = [0; 52];
+    let frame = check(transport.prepare_scan_batch(&program, &mut scratch))?.ok_or("scan")?;
+    check(transport.published(frame.into_reservation(), None))?;
+    assert!(transport.regulatory_programmed());
+    Ok(())
+}
+
+#[test]
+fn changed_rules_invalidate_unpublished_list_and_excess_power_is_rejected() -> Result<(), String> {
+    use wireless_ath12k::regulatory_policy::Policy;
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let host = check(transport.revoke_regulatory(None))?;
+    let revision = transport.regulatory_rules().ok_or("rules")?.revision;
+    let radio = transport.radio_ready().ok_or("ready")?.radio();
+    let excess = [ScanChannel {
+        reg_power: 80,
+        ..channel(36)
+    }];
+    assert!(matches!(
+        transport.begin_scan_program(
+            host,
+            revision,
+            Policy::MONITOR,
+            check(ChannelList::new(radio, &excess))?
+        ),
+        Err(transport::Error::RegulatoryState(
+            regulatory::Error::ChannelPolicy
+        ))
+    ));
+    let channels = [channel(36)];
+    let program = check(transport.begin_scan_program(
+        host,
+        revision,
+        Policy::MONITOR,
+        check(ChannelList::new(radio, &channels))?,
+    ))?;
+    let mut scratch = [0; 52];
+    let frame = check(transport.prepare_scan_batch(&program, &mut scratch))?.ok_or("scan")?;
+    check(transport.receive(PIPE.boot, 2, &event(endpoint, 0, *b"DE", 0)?, None))?;
+    let failed = transport
+        .published(frame.into_reservation(), None)
+        .err()
+        .ok_or("stale")?;
+    assert_eq!(
+        failed.reason,
+        transport::Error::RegulatoryState(regulatory::Error::Stale)
+    );
+    check(transport.cancel(failed.reservation, None))?;
+    assert!(!transport.regulatory_programmed());
+    assert!(transport.scan_progress(&program).is_err());
+    Ok(())
+}

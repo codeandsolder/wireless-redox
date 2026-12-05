@@ -294,6 +294,10 @@ impl<'a> Tlvs<'a> {
         Ok(Self(bytes))
     }
 
+    pub(crate) const fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+
     /// Iterate the complete validated sequence of records.
     #[must_use = "iterate the validated TLV records"]
     pub const fn iter(self) -> Iter<'a> {

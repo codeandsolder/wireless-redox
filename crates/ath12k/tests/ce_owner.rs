@@ -3049,7 +3049,7 @@ fn reo_lookup_rejects_bad_extents_and_unexpected_hardware_disable() -> Result<()
     Ok(())
 }
 
-fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
+fn vdev_runtime_unprogrammed() -> Result<(Transport, Endpoint), String> {
     use wireless_ath12k::dp_lmac::Plan;
     let (mut transport, _) = radio_initialized()?;
     assert_eq!(
@@ -3070,6 +3070,34 @@ fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
     }
     Ok((transport, init.endpoint()))
 }
+
+fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
+    use wireless_ath12k::wmi_regulatory::ChannelList;
+    let (mut transport, endpoint) = vdev_runtime_unprogrammed()?;
+    let event = regulatory_fixture::event(endpoint, 0, *b"PL", 0)?;
+    check(transport.receive(PIPE.boot, 2, &event, None))?;
+    let revision = transport.regulatory_rules().ok_or("rules")?.revision;
+    let host = check(transport.revoke_regulatory(None))?;
+    let radio = transport.radio_ready().ok_or("radio")?.radio();
+    let channels = [regulatory_fixture::channel(36)];
+    let program = check(transport.begin_scan_program(
+        host,
+        revision,
+        wireless_ath12k::regulatory_policy::Policy::MONITOR,
+        check(ChannelList::new(radio, &channels))?,
+    ))?;
+    let mut buffer = [0; 52];
+    let frame = check(transport.prepare_scan_batch(&program, &mut buffer))?.ok_or("scan list")?;
+    let reservation = frame.into_reservation();
+    let credits = reservation.credits();
+    check(transport.published(reservation, None))?;
+    regulatory_fixture::credits(&mut transport, endpoint, credits)?;
+    assert!(transport.regulatory_programmed());
+    Ok((transport, endpoint))
+}
+
+#[path = "support/regulatory_owner.rs"]
+mod regulatory_fixture;
 
 const fn vdev_create(target: transport::VifTarget) -> wireless_ath12k::vdev::Command<'static> {
     use wireless_ath12k::{

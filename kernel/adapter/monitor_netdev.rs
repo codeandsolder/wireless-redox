@@ -25,6 +25,7 @@ use super::{
     hif_start, htc,
     irq_lock::{IrqSave, flush, reschedule},
     monitor_control::{self, Failure, Owner, Progress},
+    regulatory_control::{self, Candidate, Input},
 };
 
 const RETRY_MS: u32 = 10;
@@ -83,6 +84,9 @@ impl Device {
 struct State {
     config: Config,
     tuning: Option<Tuning>,
+    desired: Option<Candidate>,
+    paused: bool,
+    regulatory: regulatory_control::Owner,
     device: Option<Device>,
     phase: Interface,
     session: Option<Owner>,
@@ -143,6 +147,7 @@ impl<P: htc::Protocol> Registered<P> {
         name: &CStr,
         config: Config,
     ) -> Result<Arc<Self>> {
+        let regulatory = regulatory_control::Owner::new()?;
         let this = Arc::pin_init(
             pin_init!(Self {
                 hif: hif.clone(),
@@ -151,6 +156,9 @@ impl<P: htc::Protocol> Registered<P> {
                 state <- kernel::new_mutex!(State {
                     config,
                     tuning: None,
+                    desired: None,
+                    paused: false,
+                    regulatory,
                     device: None,
                     phase: Interface::Down,
                     session: None,
@@ -230,14 +238,12 @@ impl<P: htc::Protocol> Registered<P> {
         }
     }
 
-    /// Update or revoke channel authorization under the original state
-    /// lock. May run in cfg80211's wiphy callback; never acquire RTNL here.
-    /// The HIF callback contract prohibits synchronous reentry into wiphy
-    /// or the endpoint. No firmware response or work join is awaited.
+    /// Store the value-only requested channel. Apply only a tuning which
+    /// satisfies the currently published regulatory inventory.
     pub(crate) fn set_tuning(
         this: &Arc<Self>,
         interface: Option<super::wiphy::Interface>,
-        tuning: Option<Tuning>,
+        candidate: Candidate,
     ) -> Result {
         let mut state = this.state.lock();
         if *this.closed.lock() {
@@ -251,44 +257,162 @@ impl<P: htc::Protocol> Registered<P> {
                 return Err(ENODEV);
             }
         }
-        if !matches!(
+        if matches!(state.phase, Interface::Failed | Interface::Removed) {
+            return Err(ENODEV);
+        }
+        let (programmed, tuning) = this.hif.with_runtime(|runtime| {
+            let programmed = runtime
+                .controller
+                .regulatory_programmed()
+                .map_err(|_| EIO)?;
+            Ok((programmed, state.regulatory.tuning(&runtime, candidate)?))
+        })?;
+        if programmed && tuning.is_none() {
+            return Err(EINVAL);
+        }
+        state.desired = Some(candidate);
+        if matches!(
             state.phase,
             Interface::Down | Interface::Opening | Interface::Active
         ) {
-            // A new authorization may be retained for a future open,
-            // never applied to an irreversibly closing session.
-            if matches!(
-                state.phase,
-                Interface::Closing | Interface::AwaitDrain(_) | Interface::Release(_)
-            ) || tuning.is_none()
-            {
-                state.tuning = tuning;
-                return Ok(());
-            }
-            return Err(EBUSY);
-        }
-        if state.tuning == tuning {
-            return Ok(());
-        }
-        if let Some(session) = &mut state.session {
-            let result = this
-                .hif
-                .with_runtime(|runtime| Ok(session.retune(&runtime, tuning)))
-                .map_err(Failure::Kernel)
-                .and_then(core::convert::identity);
-            if let Err(reason) = result {
-                state.tuning = None;
+            if let Err(reason) = this.apply_tuning(&mut state, device, tuning) {
                 this.fail(&mut state, device, reason);
                 return Err(EIO);
             }
         }
+        Self::schedule(this.as_arc_borrow(), 0);
+        Ok(())
+    }
+
+    /// The first notifier action closes both the CE RF gate and capture
+    /// binding, before allocation or copying of a new Linux snapshot.
+    pub(super) fn revoke_regulatory(this: &Arc<Self>) {
+        let mut state = this.state.lock();
+        if *this.closed.lock() {
+            return;
+        }
+        let Some(device) = state.device else { return };
+        state.desired = None;
+        let result = this
+            .hif
+            .with_runtime(|runtime| state.regulatory.revoke(&runtime));
+        if let Err(error) = result {
+            this.fail(&mut state, device, Failure::Kernel(error));
+            return;
+        }
+        if matches!(
+            state.phase,
+            Interface::Down | Interface::Opening | Interface::Active
+        ) && let Err(reason) = this.apply_tuning(&mut state, device, None)
+        {
+            this.fail(&mut state, device, reason);
+            return;
+        }
+        Self::schedule(this.as_arc_borrow(), 0);
+    }
+
+    /// A failed snapshot leaves the already revoked epoch without input.
+    pub(super) fn regulatory(this: &Arc<Self>, input: Result<Input>) {
+        let mut state = this.state.lock();
+        if *this.closed.lock() {
+            return;
+        }
+        let Some(device) = state.device else { return };
+        if let Ok(input) = input
+            && let Err(error) = this
+                .hif
+                .with_runtime(|runtime| state.regulatory.replace(&runtime, input))
+        {
+            this.fail(&mut state, device, Failure::Kernel(error));
+            return;
+        }
+        Self::schedule(this.as_arc_borrow(), 0);
+    }
+
+    fn apply_tuning(
+        &self,
+        state: &mut State,
+        device: Device,
+        tuning: Option<Tuning>,
+    ) -> core::result::Result<(), Failure> {
+        if state.tuning == tuning {
+            return Ok(());
+        }
+        if let Some(session) = &mut state.session {
+            self.hif
+                .with_runtime(|runtime| Ok(session.retune(&runtime, tuning)))
+                .map_err(Failure::Kernel)??;
+        }
         state.tuning = tuning;
+        state.paused = false;
         if state.phase != Interface::Down {
-            state.phase.binding(false).map_err(|_| EINVAL)?;
+            state
+                .phase
+                .binding(false)
+                .map_err(|_| Failure::Kernel(EINVAL))?;
             device.carrier(false);
-            Self::schedule(this.as_arc_borrow(), 0);
         }
         Ok(())
+    }
+
+    fn regulatory_pass(
+        &self,
+        state: &mut State,
+        device: Device,
+    ) -> core::result::Result<Option<u32>, Failure> {
+        if matches!(state.phase, Interface::Failed | Interface::Removed) {
+            return Ok(None);
+        }
+        // Unsolicited replacement of an idle firmware inventory also
+        // revokes the gate. Do not prepare a new START under stale rules.
+        if state.tuning.is_some()
+            && !self
+                .hif
+                .with_runtime(|runtime| runtime.controller.regulatory_programmed().map_err(|_| EIO))
+                .map_err(Failure::Kernel)?
+            && matches!(
+                state.phase,
+                Interface::Down | Interface::Opening | Interface::Active
+            )
+        {
+            self.apply_tuning(state, device, None)?;
+        }
+        // A live session must complete STOP/DOWN, drain its capture
+        // binding and restore status before country/list commands.
+        if state.session.is_some()
+            && !state.paused
+            && !matches!(
+                state.phase,
+                Interface::AwaitDrain(_) | Interface::Release(_)
+            )
+        {
+            return self.pass(state, device);
+        }
+        let progress = self
+            .hif
+            .with_runtime(|runtime| state.regulatory.advance(&runtime))
+            .map_err(Failure::Kernel)?;
+        if let regulatory_control::Progress::Retry(delay) = progress {
+            return Ok(Some(delay));
+        }
+        if matches!(
+            state.phase,
+            Interface::Down | Interface::Opening | Interface::Active
+        ) {
+            let tuning = if progress == regulatory_control::Progress::Ready {
+                self.hif
+                    .with_runtime(|runtime| {
+                        state.desired.map_or(Ok(None), |candidate| {
+                            state.regulatory.tuning(&runtime, candidate)
+                        })
+                    })
+                    .map_err(Failure::Kernel)?
+            } else {
+                None
+            };
+            self.apply_tuning(state, device, tuning)?;
+        }
+        self.pass(state, device)
     }
 
     /// The exact deleted VDEV whose dependent ingress must be drained.
@@ -393,6 +517,12 @@ impl<P: htc::Protocol> Registered<P> {
             }
             _ => {}
         }
+        if state.paused
+            && state.tuning.is_none()
+            && matches!(state.phase, Interface::Opening | Interface::Active)
+        {
+            return Ok(None);
+        }
         let session = state.session.as_mut().ok_or(Failure::Kernel(EINVAL))?;
         if let Interface::Release(target) = state.phase {
             if target != session.target() {
@@ -404,6 +534,7 @@ impl<P: htc::Protocol> Registered<P> {
                 .with_runtime(|runtime| Ok(unsafe { session.release_drained(&runtime) }))
                 .map_err(Failure::Kernel)??;
             state.session = None;
+            state.paused = false;
             state
                 .phase
                 .retired(Some(target))
@@ -432,7 +563,11 @@ impl<P: htc::Protocol> Registered<P> {
             Progress::Again => Some(0),
             Progress::Wait { retry_ms } => Some(delay_until(retry_ms)),
             Progress::Response { deadline_ms } => Some(delay_until(deadline_ms)),
-            Progress::Active | Progress::Paused => None,
+            Progress::Active => None,
+            Progress::Paused => {
+                state.paused = true;
+                Some(0)
+            }
             Progress::Retire => {
                 let target = session.target();
                 state
@@ -455,14 +590,14 @@ impl<P: htc::Protocol> Registered<P> {
         pr_err!("wireless-redox monitor control: {:?}\n", reason);
         device.carrier(false);
         state.phase.fail();
-        if let Some(session) = &mut state.session {
-            session.close();
-            let _ = self.hif.with_runtime(|runtime| {
+        let _ = self.hif.with_runtime(|runtime| {
+            if let Some(session) = &mut state.session {
+                session.close();
                 let _ = session.close_delivery(&runtime);
-                runtime.controller.monitor_failed();
-                Ok(())
-            });
-        }
+            }
+            runtime.controller.monitor_failed();
+            Ok(())
+        });
     }
 
     /// Unregister a normally retired interface. A live or uncertain session
@@ -476,7 +611,10 @@ impl<P: htc::Protocol> Registered<P> {
             if state.device.is_none() {
                 return Ok(());
             }
-            if state.phase != Interface::Down || state.session.is_some() {
+            if state.phase != Interface::Down
+                || state.session.is_some()
+                || state.regulatory.outstanding()
+            {
                 return Err(EBUSY);
             }
             self.close();
@@ -526,7 +664,7 @@ impl<P: htc::Protocol> WorkItem for Registered<P> {
             return;
         }
         let Some(device) = state.device else { return };
-        match this.pass(&mut state, device) {
+        match this.regulatory_pass(&mut state, device) {
             Ok(Some(delay)) => Self::schedule_next(&this, delay),
             Ok(None) => {}
             Err(reason) => this.fail(&mut state, device, reason),
@@ -581,6 +719,7 @@ impl<P: htc::Protocol> Callbacks<P> for Registered<P> {
             session.retire_fenced(proof)?;
         }
         state.session = None;
+        state.regulatory.retire_fenced();
         Ok(())
     }
 

@@ -12,7 +12,8 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    vdev, wmi, wmi_assoc, wmi_init, wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
+    regulatory, regulatory_policy, vdev, wmi, wmi_assoc, wmi_init, wmi_peer, wmi_regulatory,
+    wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -66,6 +67,8 @@ pub enum Error {
     WmiDiscovery(wmi_init::Error),
     /// Extended firmware regulatory event failed validation.
     Regulatory(wmi_regulatory::Error),
+    /// Country transaction or scan-list ownership failed.
+    RegulatoryState(regulatory::Error),
     /// WMI initialization has already established the radio.
     RadioAlreadyReady,
     /// The firmware has not acknowledged WMI initialization.
@@ -139,6 +142,17 @@ pub enum Error {
     FrameLength,
     /// HTC frame or control message decoding failed.
     Wire(htc::Error),
+}
+
+impl From<regulatory::Error> for Error {
+    fn from(error: regulatory::Error) -> Self {
+        Self::RegulatoryState(error)
+    }
+}
+impl From<wmi_regulatory::Error> for Error {
+    fn from(error: wmi_regulatory::Error) -> Self {
+        Self::Regulatory(error)
+    }
 }
 
 impl From<vdev::Error> for Error {
@@ -228,6 +242,17 @@ enum Operation {
     },
     LmacSetup(dp_lmac::Step),
     MonitorFilter(dp_lmac::MonitorMode),
+    Country {
+        host: regulatory::HostRevision,
+        phy: u32,
+        country: wmi_regulatory::Country,
+    },
+    ScanBatch {
+        host: regulatory::HostRevision,
+        program: ControlTicket,
+        revision: regulatory::Revision,
+        next: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -264,6 +289,33 @@ pub type InitFrame = CommandFrame<{ wmi_init::INIT_BYTES + 8 }>;
 pub type HttVersionFrame = CommandFrame<16>;
 /// Encoded firmware ring setup command.
 pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
+/// Country selection and its exact response reservation.
+pub type CountryFrame = CommandFrame<28>;
+
+/// One encoded scan batch in caller-owned scratch storage.
+#[derive(Debug)]
+pub struct ScanFrame {
+    reservation: Reservation,
+    ticket: ControlTicket,
+    bytes: usize,
+}
+impl ScanFrame {
+    /// Original command ticket.
+    #[must_use = "retain the original publication ticket"]
+    pub const fn ticket(&self) -> ControlTicket {
+        self.ticket
+    }
+    /// Encoded WMI payload length in the original scratch storage.
+    #[must_use = "map only the encoded extent"]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+    /// Transfer the exact HTC reservation to CE.
+    #[must_use = "publish or cancel the scan-list reservation"]
+    pub const fn into_reservation(self) -> Reservation {
+        self.reservation
+    }
+}
 
 /// Encoded virtual device lifecycle command.
 pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Ticket>;
@@ -307,7 +359,11 @@ enum Purpose {
     Service,
     Startup(ControlTicket),
     Monitor(ControlTicket),
-    Vdev { ticket: vdev::Ticket, delete: bool },
+    Vdev {
+        ticket: vdev::Ticket,
+        delete: bool,
+        rf: bool,
+    },
     Peer(peer::Ticket),
 }
 
@@ -592,6 +648,7 @@ pub struct Transport {
     lmac: Option<dp_lmac::Program>,
     monitor_pending: Option<Command>,
     vdevs: vdev::Registry,
+    regulatory: regulatory::Owner,
 }
 
 impl Transport {
@@ -654,6 +711,7 @@ impl Transport {
             lmac: None,
             monitor_pending: None,
             vdevs: vdev::Registry::new(),
+            regulatory: regulatory::Owner::new(boot),
         })
     }
 
@@ -980,7 +1038,7 @@ impl Transport {
     #[must_use = "bind delivery to the exact live capture activation"]
     pub fn capture_route(&self) -> Option<CaptureRoute> {
         self.runtime_radio().ok()?;
-        if self.monitor_pending.is_some() {
+        if self.monitor_pending.is_some() || !self.regulatory_programmed() {
             return None;
         }
         let dp_lmac::MonitorMode::Capture(target) = self.monitor_mode()? else {
@@ -1082,6 +1140,9 @@ impl Transport {
         mode: dp_lmac::MonitorMode,
         current: dp_lmac::MonitorMode,
     ) -> Result<(), Error> {
+        if matches!(mode, dp_lmac::MonitorMode::Capture(_)) && !self.regulatory_programmed() {
+            return Err(regulatory::Error::NotProgrammed.into());
+        }
         if let dp_lmac::MonitorMode::Capture(target) = mode {
             let ready = self.runtime_radio()?;
             if target.radio != ready.radio() {
@@ -1118,6 +1179,257 @@ impl Transport {
             return Err(Error::LmacNotReady);
         }
         Ok(ready)
+    }
+
+    /// Original firmware rules for the selected PHY, not RF authorization.
+    #[must_use = "intersect the original rule revision with host and board policy"]
+    pub fn regulatory_rules(&self) -> Option<regulatory::Rules<'_>> {
+        let ready = self.radio_ready()?;
+        self.regulatory.rules(ready.plan().radio().phy())
+    }
+
+    /// Borrow the exact rule revision of a completely published program.
+    #[must_use = "qualify a tuning only against its original published inventory"]
+    pub fn programmed_rules<S>(
+        &self,
+        program: &regulatory::Program<S>,
+    ) -> Option<regulatory::Rules<'_>> {
+        let progress = self.regulatory.progress(program).ok()?;
+        if progress.next != progress.total || !self.regulatory_programmed() {
+            return None;
+        }
+        self.regulatory_rules()
+    }
+
+    /// Whether the current rule revision's complete list reached CE.
+    #[must_use = "do not start RF owners before ordered list publication"]
+    pub fn regulatory_programmed(&self) -> bool {
+        self.radio_ready()
+            .is_some_and(|ready| self.regulatory.programmed(ready.plan().radio().phy()))
+    }
+
+    fn regulatory_idle(&self) -> Result<RadioReady, Error> {
+        let ready = self.runtime_radio()?;
+        if !self.vdevs.regulatory_idle()
+            || self.monitor_pending.is_some()
+            || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
+        {
+            return Err(regulatory::Error::Busy.into());
+        }
+        Ok(ready)
+    }
+
+    /// Revoke host admission immediately and issue a new policy revision.
+    /// Previously published country requests still require their response;
+    /// previously reserved scan/country commands cannot publish after this.
+    /// The caller must stop and drain existing external RF users before
+    /// preparing the new country or list transaction.
+    /// # Errors
+    /// Closed epoch or exhausted sequence.
+    pub fn revoke_regulatory(
+        &mut self,
+        country: Option<wmi_regulatory::Country>,
+    ) -> Result<regulatory::HostRevision, Error> {
+        if self.lane == Lane::Faulted {
+            return Err(Error::ControlState);
+        }
+        let host = regulatory::HostRevision {
+            ticket: self.next_ticket()?,
+            country,
+        };
+        self.regulatory.revoke_host(host);
+        self.invalidate_capture();
+        Ok(host)
+    }
+
+    /// Reserve a country update after every VDEV and monitor filter has
+    /// stopped. IPQ5332 and QCN6432 use `INIT_COUNTRY`. An identical current
+    /// country uses the retained rules instead of requesting an ambiguous
+    /// repeated response.
+    /// # Errors
+    /// Incomplete startup, undrained owners, or failed credit reservation.
+    pub fn prepare_country(
+        &mut self,
+        host: regulatory::HostRevision,
+    ) -> Result<Option<CountryFrame>, Error> {
+        let ready = self.regulatory_idle()?;
+        if !self.regulatory.host_current(host) {
+            return Err(regulatory::Error::Stale.into());
+        }
+        let Some(country) = host.country else {
+            return Ok(None);
+        };
+        let phy = ready.plan().radio().phy();
+        if self
+            .regulatory
+            .rules(phy)
+            .is_some_and(|rules| rules.event.alpha2() == country.alpha2())
+        {
+            return Ok(None);
+        }
+        let payload = wmi_regulatory::initial_country(
+            ready.radio(),
+            wmi_regulatory::Selection::Alpha2(country),
+        );
+        let frame = self.prepare_command(
+            Operation::Country { host, phy, country },
+            ready.plan().endpoint(),
+            &payload,
+        )?;
+        self.regulatory.revoke();
+        Ok(Some(frame))
+    }
+
+    /// Query the exact country operation, including after its reply.
+    #[must_use = "correlate a worker timeout or completion to the original country ticket"]
+    pub fn country_state(&self, ticket: ControlTicket) -> regulatory::CountryState {
+        use regulatory::CountryState;
+        match self.lane {
+            Lane::Faulted => CountryState::Unknown,
+            Lane::Prepared(Command {
+                ticket: expected,
+                operation: Operation::Country { .. },
+            }) if expected == ticket => CountryState::Prepared,
+            Lane::Awaiting(Command {
+                ticket: expected,
+                operation: Operation::Country { .. },
+            }) if expected == ticket => CountryState::Awaiting,
+            _ if self.regulatory.country_accepted(ticket) => CountryState::Accepted,
+            _ => CountryState::Unknown,
+        }
+    }
+
+    /// Begin a fresh immutable list program for the exact rule revision.
+    /// The caller must intersect all firmware, board and host restrictions
+    /// and drain external RF owners before beginning. Superseding a partial
+    /// sequence always restarts with a replacement, not an append.
+    /// # Errors
+    /// Stale rules, wrong radio, active owners or exhausted sequence.
+    pub fn begin_scan_program<S: AsRef<[wmi_regulatory::ScanChannel]>>(
+        &mut self,
+        host: regulatory::HostRevision,
+        revision: regulatory::Revision,
+        policy: regulatory_policy::Policy,
+        list: wmi_regulatory::ChannelList<S>,
+    ) -> Result<regulatory::Program<S>, Error> {
+        let ready = self.regulatory_idle()?;
+        if !self.regulatory.host_current(host)
+            || list.radio() != ready.radio()
+            || self
+                .regulatory
+                .rules(ready.plan().radio().phy())
+                .is_none_or(|rules| {
+                    rules.revision != revision
+                        || host
+                            .country
+                            .is_some_and(|country| rules.event.alpha2() != country.alpha2())
+                })
+        {
+            return Err(regulatory::Error::Stale.into());
+        }
+        let rules = self
+            .regulatory
+            .rules(ready.plan().radio().phy())
+            .ok_or(regulatory::Error::MissingRules)?;
+        let upper_5g = self.phy_capabilities().is_some_and(|caps| {
+            caps.services
+                .contains(crate::radio_profile::UPPER_5G_SERVICE)
+        });
+        for &channel in list.channels() {
+            let frequency = channel
+                .channel
+                .frequency_khz()
+                .ok_or(regulatory::Error::ChannelPolicy)?
+                / 1000;
+            if ready
+                .plan()
+                .radio()
+                .band(channel.channel.band)
+                .is_none_or(|band| !band.contains(frequency))
+                || !crate::radio_profile::channel_inventory(channel.channel.band)
+                    .any(|physical| physical == channel.channel)
+                || !crate::radio_profile::permits_region(
+                    channel.channel.band,
+                    upper_5g,
+                    frequency,
+                    20,
+                    rules.event.linux_dfs_region(),
+                )
+                || policy.restrict_scan(rules.event, channel) != Some(channel)
+            {
+                return Err(regulatory::Error::ChannelPolicy.into());
+            }
+        }
+        let ticket = self.next_ticket()?;
+        Ok(self.regulatory.begin(revision, host, ticket, list))
+    }
+
+    /// Observe the exact immutable program's committed offset.
+    /// # Errors
+    /// Another program or rule revision superseded this token.
+    pub fn scan_progress<S>(
+        &self,
+        program: &regulatory::Program<S>,
+    ) -> Result<regulatory::Progress, Error> {
+        if self.lane == Lane::Faulted {
+            return Err(Error::ControlState);
+        }
+        Ok(self.regulatory.progress(program)?)
+    }
+
+    /// Encode a batch into caller-provided storage; CE owns offset advancement.
+    /// # Errors
+    /// Stale program, active owners, insufficient storage/credits or busy lane.
+    pub fn prepare_scan_batch<S: AsRef<[wmi_regulatory::ScanChannel]>>(
+        &mut self,
+        program: &regulatory::Program<S>,
+        output: &mut [u8],
+    ) -> Result<Option<ScanFrame>, Error> {
+        let ready = self.regulatory_idle()?;
+        let progress = self.regulatory.progress(program)?;
+        if progress.next == progress.total {
+            return Ok(None);
+        }
+        let endpoint = ready.plan().endpoint();
+        let binding = self.binding(endpoint).ok_or(Error::UnboundEndpoint)?;
+        let available = self.available(endpoint);
+        let budget = available
+            .saturating_mul(u32::from(self.credit_size.get()))
+            .saturating_sub(8);
+        let pipe = crate::ce_profile::HOST
+            .get(usize::from(binding.tx_pipe))
+            .ok_or(Error::WrongPipe)?;
+        let wire_limit = usize::from(binding.max_message).min(
+            usize::try_from(pipe.max_bytes)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(8),
+        );
+        if wire_limit < 52 {
+            return Err(Error::MessageTooLong);
+        }
+        let limit = wire_limit.min(usize::try_from(budget).unwrap_or(usize::MAX));
+        if limit < 52 {
+            return Err(Error::NoCredits {
+                required: 60_u32.div_ceil(u32::from(self.credit_size.get())),
+                available,
+            });
+        }
+        let batch = program.list.encode(progress.next, limit, output)?;
+        let (ticket, reservation) = self.reserve_command(
+            Operation::ScanBatch {
+                host: program.host,
+                program: program.ticket,
+                revision: program.revision,
+                next: batch.next,
+            },
+            endpoint,
+            batch.bytes,
+        )?;
+        Ok(Some(ScanFrame {
+            reservation,
+            ticket,
+            bytes: batch.bytes,
+        }))
     }
 
     /// Allocate a firmware-local VDEV ID under the acknowledged resource
@@ -1174,6 +1486,7 @@ impl Transport {
         command: vdev::Command<'_>,
         peers: Option<&peer::Registry<'_>>,
     ) -> Result<VdevFrame, Error> {
+        let rf = matches!(command, vdev::Command::Start(_) | vdev::Command::Up(_));
         let delete = matches!(command, vdev::Command::Delete(_));
         if delete {
             if self.monitor_mode() == Some(dp_lmac::MonitorMode::Capture(command.target())) {
@@ -1182,6 +1495,9 @@ impl Transport {
             Self::check_peer_drain(peers, command.target())?;
         }
         let ready = self.runtime_radio()?;
+        if rf && !self.regulatory_programmed() {
+            return Err(regulatory::Error::NotProgrammed.into());
+        }
         let endpoint = ready.plan().endpoint();
         let mut frame = [0; wmi_vdev::MAX_COMMAND_BYTES + 8];
         let prepared = self.vdevs.prepare(command, &mut frame[8..])?;
@@ -1196,6 +1512,7 @@ impl Transport {
         reservation.purpose = Purpose::Vdev {
             ticket: prepared.ticket,
             delete,
+            rf,
         };
         Ok(CommandFrame {
             frame,
@@ -1274,9 +1591,13 @@ impl Transport {
         publish: bool,
     ) -> Result<(), Error> {
         match reservation.purpose {
+            Purpose::Vdev { rf: true, .. } if publish && !self.regulatory_programmed() => {
+                Err(regulatory::Error::NotProgrammed.into())
+            }
             Purpose::Vdev {
                 ticket,
                 delete: true,
+                ..
             } if publish => Self::check_peer_drain(peers, ticket.target()),
             Purpose::Peer(ticket) => {
                 let peers = peers.ok_or(Error::PeerRegistryRequired)?;
@@ -1319,34 +1640,54 @@ impl Transport {
         endpoint: Endpoint,
         payload: &[u8],
     ) -> Result<CommandFrame<N>, Error> {
-        let expected = match operation {
-            Operation::WmiInit(_)
-            | Operation::HttVersion { .. }
-            | Operation::LmacSetup(_)
-            | Operation::MonitorFilter(_) => Lane::Running,
-            _ => Lane::Connecting,
-        };
-        if self.lane != expected {
-            return Err(Error::ControlState);
-        }
-        let serial = self
-            .serial
-            .checked_add(1)
-            .and_then(NonZeroU64::new)
-            .ok_or(Error::SerialExhausted)?;
-        let ticket = ControlTicket {
-            boot: self.boot,
-            serial,
-        };
-        let command = Command { ticket, operation };
         let mut frame = [0; N];
         frame[8..]
             .get_mut(..payload.len())
             .ok_or(Error::MessageTooLong)?
             .copy_from_slice(payload);
-        let mut reservation = self.reserve(endpoint, payload.len())?;
+        let (ticket, reservation) = self.reserve_command(operation, endpoint, payload.len())?;
         frame[..8].copy_from_slice(&reservation.header.to_wire());
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
+        })
+    }
+
+    fn next_ticket(&mut self) -> Result<ControlTicket, Error> {
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::SerialExhausted)?;
         self.serial = serial.get();
+        Ok(ControlTicket {
+            boot: self.boot,
+            serial,
+        })
+    }
+
+    fn reserve_command(
+        &mut self,
+        operation: Operation,
+        endpoint: Endpoint,
+        length: usize,
+    ) -> Result<(ControlTicket, Reservation), Error> {
+        let expected = match operation {
+            Operation::WmiInit(_)
+            | Operation::HttVersion { .. }
+            | Operation::LmacSetup(_)
+            | Operation::MonitorFilter(_)
+            | Operation::Country { .. }
+            | Operation::ScanBatch { .. } => Lane::Running,
+            _ => Lane::Connecting,
+        };
+        if self.lane != expected {
+            return Err(Error::ControlState);
+        }
+        let ticket = self.next_ticket()?;
+        let command = Command { ticket, operation };
+        let mut reservation = self.reserve(endpoint, length)?;
         if matches!(operation, Operation::MonitorFilter(_)) {
             reservation.purpose = Purpose::Monitor(ticket);
             self.monitor_pending = Some(command);
@@ -1354,11 +1695,7 @@ impl Transport {
             reservation.purpose = Purpose::Startup(ticket);
             self.lane = Lane::Prepared(command);
         }
-        Ok(CommandFrame {
-            frame,
-            reservation,
-            ticket,
-        })
+        Ok((ticket, reservation))
     }
 
     /// A response timeout faults only the exact published command. Since
@@ -1470,7 +1807,9 @@ impl Transport {
         if binding.service.credit_flow()
             && payload.first_chunk::<4>().is_some_and(|header| {
                 let id = wmi::Header::from_wire(*header).id;
-                wmi_vdev::is_command(id) || wmi_peer::is_command(id)
+                wmi_vdev::is_command(id)
+                    || wmi_peer::is_command(id)
+                    || wmi_regulatory::is_command(id)
             })
         {
             return Err(Error::ControlState);
@@ -1517,6 +1856,20 @@ impl Transport {
     fn check_publication(&self, reservation: &Reservation) -> Result<Option<Command>, Error> {
         match (self.lane, reservation.purpose) {
             (Lane::Prepared(expected), Purpose::Startup(ticket)) if expected.ticket == ticket => {
+                match expected.operation {
+                    Operation::Country { host, .. } if !self.regulatory.host_current(host) => {
+                        return Err(regulatory::Error::Stale.into());
+                    }
+                    Operation::ScanBatch {
+                        host,
+                        program,
+                        revision,
+                        next,
+                    } if !self.regulatory.valid_batch(program, host, revision, next) => {
+                        return Err(regulatory::Error::Stale.into());
+                    }
+                    _ => {}
+                }
                 Ok(Some(expected))
             }
             (Lane::Running, Purpose::Monitor(ticket)) => {
@@ -1532,10 +1885,23 @@ impl Transport {
         }
     }
 
-    const fn publish_command(&mut self, command: Command) {
+    fn publish_command(&mut self, command: Command) {
         self.lane = match command.operation {
             Operation::Connect { .. } | Operation::WmiInit(_) | Operation::HttVersion { .. } => {
                 Lane::Awaiting(command)
+            }
+            Operation::Country { .. } => {
+                self.regulatory.invalidate();
+                Lane::Awaiting(command)
+            }
+            Operation::ScanBatch {
+                host,
+                program,
+                revision,
+                next,
+            } => {
+                self.regulatory.publish(program, host, revision, next);
+                Lane::Running
             }
             Operation::Setup => Lane::Running,
             Operation::LmacSetup(step) => {
@@ -1655,7 +2021,9 @@ impl Transport {
                     Operation::MonitorFilter(_) => self.monitor_pending = None,
                     Operation::WmiInit(_)
                     | Operation::HttVersion { .. }
-                    | Operation::LmacSetup(_) => self.lane = Lane::Running,
+                    | Operation::LmacSetup(_)
+                    | Operation::Country { .. }
+                    | Operation::ScanBatch { .. } => self.lane = Lane::Running,
                     Operation::Connect { .. } | Operation::Setup => self.lane = Lane::Connecting,
                 },
             }
@@ -1898,15 +2266,90 @@ impl Transport {
         if binding.service != Service::WMI {
             return Err(Error::InvalidService);
         }
-        let message = wmi::Message::parse(frame.payload)
+        let event = match wmi::Message::parse(frame.payload)
             .map_err(wmi_regulatory::Error::from)
-            .map_err(Error::Regulatory)?;
-        let event = wmi_regulatory::Event::parse(message).map_err(Error::Regulatory)?;
+            .and_then(wmi_regulatory::Event::parse)
+        {
+            Ok(event) => event,
+            Err(error) => {
+                if self.radio_ready.is_some() {
+                    self.regulatory.invalidate();
+                    self.lane = Lane::Faulted;
+                }
+                return Err(error.into());
+            }
+        };
+        self.observe_regulatory(event)?;
         Ok(Inbound::Regulatory {
             notice: event.notice(),
             payload: frame.payload,
             poll_tx_pipe: binding.tx_pipe,
         })
+    }
+
+    fn observe_regulatory(&mut self, event: wmi_regulatory::Event<'_>) -> Result<(), Error> {
+        let notice = event.notice();
+        let selected = self
+            .discovered_plan
+            .map(|plan| plan.radio().phy())
+            .or_else(|| {
+                self.discovery
+                    .as_ref()
+                    .and_then(wmi_init::Startup::selected_phy)
+            });
+        match self.lane {
+            Lane::Awaiting(Command {
+                ticket,
+                operation: Operation::Country { phy, country, .. },
+            }) => {
+                if notice.phy != phy || notice.alpha2 != country.alpha2() {
+                    return self.regulatory_fault(regulatory::Error::Response);
+                }
+                if notice.status != 0 {
+                    return self.regulatory_fault(regulatory::Error::Rejected(notice));
+                }
+                self.regulatory.accept_country(ticket);
+                self.lane = Lane::Running;
+            }
+            Lane::Prepared(Command {
+                operation: Operation::Country { .. },
+                ..
+            }) => {
+                if self.regulatory.matches_event(event) {
+                    return Ok(());
+                }
+                // A country response cannot complete a reserved command.
+                return self.regulatory_fault(regulatory::Error::Response);
+            }
+            _ => {
+                if selected.is_some_and(|phy| phy != notice.phy)
+                    || notice.status != 0
+                    || self.regulatory.matches_event(event)
+                {
+                    return Ok(());
+                }
+                if !self.vdevs.regulatory_idle()
+                    || self.monitor_pending.is_some()
+                    || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
+                {
+                    // An unsolicited live replacement cannot safely preserve
+                    // the old RF users. Request epoch recovery.
+                    return self.regulatory_fault(regulatory::Error::Busy);
+                }
+            }
+        }
+        self.invalidate_capture();
+        if let Err(error) = self.regulatory.observe(event) {
+            return self.regulatory_fault(error);
+        }
+        Ok(())
+    }
+
+    fn regulatory_fault(&mut self, reason: regulatory::Error) -> Result<(), Error> {
+        self.regulatory.invalidate();
+        self.invalidate_capture();
+        self.lane = Lane::Faulted;
+        Err(reason.into())
     }
 
     fn receive_control<'a>(

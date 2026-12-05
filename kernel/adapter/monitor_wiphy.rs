@@ -17,13 +17,16 @@ use wireless_ath12k::{
     platform_lifecycle::GroupDrained,
     radio_profile::{self, BandProfile},
     transport::{BootIdentity, VifTarget},
-    wmi_init::Radio,
     wmi_vdev::Streams,
 };
 use wireless_cfg80211::scan::Ticket;
 use wireless_ieee80211::channel::Band;
 
-use super::{hif_start, htc, monitor_netdev, wiphy};
+use super::{
+    hif_start, htc, monitor_netdev,
+    regulatory_control::{Candidate, Input},
+    wiphy,
+};
 
 const MONITOR_ROLE: u8 = 1 << 4;
 
@@ -165,7 +168,6 @@ fn profile_error(error: radio_profile::Error) -> Error {
 
 #[pin_data]
 struct Policy<P: htc::Protocol> {
-    radio: Radio,
     profiles: KVVec<BandProfile>,
     #[pin]
     endpoint: Mutex<Option<Arc<monitor_netdev::Registered<P>>>>,
@@ -186,12 +188,25 @@ unsafe impl<P: htc::Protocol> wiphy::Operations for Arc<Policy<P>> {
         interface: Option<wiphy::Interface>,
         channel: wiphy::MonitorChannel,
     ) -> Result {
+        let psd = if channel.flags & (1 << 2) != 0 {
+            i32::from(channel.psd)
+                + match channel.width {
+                    20 => 13,
+                    40 => 16,
+                    80 => 19,
+                    160 => 22,
+                    320 => 25,
+                    _ => return Err(EINVAL),
+                }
+        } else {
+            i32::MAX
+        };
         let request = Request {
             primary: channel.channel()?,
             center_mhz: channel.center,
             width_mhz: channel.width,
-            max_power: channel.power,
-            max_reg_power: channel.reg_power,
+            max_power: channel.power.min(psd),
+            max_reg_power: channel.reg_power.min(psd),
             max_antenna_gain: channel.antenna_gain,
             passive: channel.passive(),
             radar: channel.radar(),
@@ -206,12 +221,13 @@ unsafe impl<P: htc::Protocol> wiphy::Operations for Arc<Policy<P>> {
         {
             return Err(ENOTSUPP);
         }
-        let tuning = request.tuning(self.radio).map_err(|_| EINVAL)?;
+        let candidate =
+            Candidate::from_channel(request, *profile, channel.flags, channel.noht != 0);
         let endpoint = self.endpoint.lock();
         monitor_netdev::Registered::set_tuning(
             endpoint.as_ref().ok_or(ENODEV)?,
             interface,
-            Some(tuning),
+            candidate,
         )
     }
 
@@ -219,13 +235,17 @@ unsafe impl<P: htc::Protocol> wiphy::Operations for Arc<Policy<P>> {
         if let Some(endpoint) = self.endpoint.lock().as_ref() {
             // If HIF closed, recovery already revoked radio admission.
             // Other failures transition the endpoint to fenced recovery.
-            let _ = monitor_netdev::Registered::set_tuning(endpoint, None, None);
+            monitor_netdev::Registered::revoke_regulatory(endpoint);
         }
     }
 
-    fn regulatory(&self, _: wiphy::RegulatoryChange) {
-        // Monitor-only wiphy revalidates the original value geometry
-        // directly under cfg80211's lock, without a scan inventory copy.
+    fn regulatory(&self, change: wiphy::RegulatoryChange) {
+        if let Some(endpoint) = self.endpoint.lock().as_ref() {
+            monitor_netdev::Registered::regulatory(
+                endpoint,
+                Input::new(change, self.profiles.as_slice()),
+            );
+        }
     }
 
     fn join(&self) {
@@ -344,7 +364,6 @@ impl<P: htc::Protocol> Registered<P> {
         )?;
         let policy = Arc::pin_init(
             pin_init!(Policy {
-                radio,
                 profiles,
                 endpoint <- kernel::new_mutex!(None, "ath12k-monitor-wiphy-endpoint"),
             }),
@@ -361,6 +380,7 @@ impl<P: htc::Protocol> Registered<P> {
         let endpoint =
             unsafe { monitor_netdev::Registered::register(hif, radio.raw(), name, config) }?;
         *policy.endpoint.lock() = Some(endpoint.clone());
+        radio.refresh_regulatory();
         *owner.children.lock() = Some(ManuallyDrop::new(Children { radio, endpoint }));
         Ok(owner)
     }

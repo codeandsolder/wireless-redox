@@ -7,7 +7,10 @@ use wireless_ieee80211::channel::{Band, Channel};
 
 use crate::{
     monitor_control::Tuning,
+    radio_profile::BandProfile,
+    regulatory_policy::Limits,
     wmi_init::Radio,
+    wmi_regulatory::Modulation,
     wmi_vdev::{Channel as WmiChannel, StartProfile},
 };
 
@@ -42,11 +45,52 @@ pub enum Error {
     HardwareRange,
     /// Firmware chain mask cannot supply a valid stream count.
     Chains,
+    /// No PHY mode satisfies both host and firmware restrictions.
+    Modulation,
     /// Power cannot be represented in the WMI wire field.
     Power,
 }
 
 impl Request {
+    /// Intersect the actual firmware limits and negotiated PHY capabilities
+    /// with the already validated Linux chandef. Do not select EHT on a
+    /// PHY, channel or domain that only permits a preceding generation.
+    /// # Errors
+    /// A width, mode, geometry or power field cannot be represented.
+    pub fn qualified_tuning(
+        mut self,
+        radio: Radio,
+        profile: &BandProfile,
+        limits: Limits,
+        modulation: Modulation,
+        eht: bool,
+    ) -> Result<Tuning, Error> {
+        if profile.band() != self.primary.band || !profile.supports_width(self.width_mhz) {
+            return Err(Error::Geometry);
+        }
+        self.max_power = self
+            .max_power
+            .min(i32::from(limits.power_half_dbm).div_euclid(2));
+        self.max_reg_power = self
+            .max_reg_power
+            .min(i32::from(limits.power_half_dbm).div_euclid(2));
+        self.max_antenna_gain = self
+            .max_antenna_gain
+            .min(i32::from(limits.antenna_half_dbi / 2));
+        self.passive |= limits.passive;
+        self.radar |= limits.radar;
+        let mode = phy_mode(
+            profile,
+            self.width_mhz,
+            modulation.min(limits.modulation),
+            eht && limits.eht,
+        )
+        .ok_or(Error::Modulation)?;
+        let mut tuning = self.tuning(radio)?;
+        tuning.profile.channel.mode = mode;
+        Ok(tuning)
+    }
+
     /// Build the original monitor START profile. cfg80211 must already have
     /// validated the complete chandef against current regulatory rules and
     /// advertised width capabilities; never treat this as authorization.
@@ -105,5 +149,70 @@ impl Request {
             },
             nss,
         })
+    }
+}
+
+/// Select the greatest permitted PHY generation with the requested width.
+fn phy_mode(profile: &BandProfile, width: u16, modulation: Modulation, eht: bool) -> Option<u8> {
+    let band = profile.band();
+    let low = band == Band::Ghz2;
+    if modulation == Modulation::He {
+        if eht && profile.eht.is_some() {
+            match (low, width) {
+                (true, 20) => return Some(31),
+                (true, 40) if profile.he.is_some_and(|he| he.phy[0] & 2 != 0) => return Some(32),
+                (false, 20) => return Some(24),
+                (false, 40) if profile.he.is_some_and(|he| he.phy[0] & 4 != 0) => return Some(25),
+                (false, 80) if profile.he.is_some_and(|he| he.phy[0] & 4 != 0) => return Some(26),
+                (false, 160) if profile.he.is_some_and(|he| he.phy[0] & 8 != 0) => return Some(28),
+                (false, 320) if profile.eht.is_some_and(|eht| eht.phy[0] & 2 != 0) => {
+                    return Some(30);
+                }
+                _ => {}
+            }
+        }
+        if let Some(he) = profile.he {
+            match (low, width) {
+                (true, 20) => return Some(21),
+                (true, 40) if he.phy[0] & 2 != 0 => return Some(22),
+                (false, 20) => return Some(16),
+                (false, 40) if he.phy[0] & 4 != 0 => return Some(17),
+                (false, 80) if he.phy[0] & 4 != 0 => return Some(18),
+                (false, 160) if he.phy[0] & 8 != 0 => return Some(20),
+                _ => {}
+            }
+        }
+    }
+    if band == Band::Ghz6 {
+        return None;
+    }
+    if modulation >= Modulation::Vht
+        && let Some(vht) = profile.vht
+    {
+        match width {
+            20 => return Some(8),
+            40 => return Some(9),
+            80 => return Some(10),
+            160 if vht.cap & 0xc == 4 => return Some(15),
+            _ => {}
+        }
+    }
+    if modulation >= Modulation::Ht
+        && let Some(ht) = profile.ht
+    {
+        match (low, width) {
+            (false, 20) => return Some(4),
+            (true, 20) => return Some(5),
+            (false, 40) if ht.cap & 2 != 0 => return Some(6),
+            (true, 40) if ht.cap & 2 != 0 => return Some(7),
+            _ => {}
+        }
+    }
+    match (low, width, modulation) {
+        (true, 20, Modulation::Cck) => Some(2),
+        (true, 20, _) => Some(1),
+        (false, 20, Modulation::Cck) => None,
+        (false, 20, _) => Some(0),
+        _ => None,
     }
 }

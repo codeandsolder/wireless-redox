@@ -231,6 +231,7 @@ pub(crate) struct RegulatoryChange {
 pub(crate) struct MonitorChannel {
     pub(crate) primary: u32,
     pub(crate) center: u32,
+    pub(crate) flags: u32,
     pub(crate) power: i32,
     pub(crate) reg_power: i32,
     pub(crate) antenna_gain: i32,
@@ -239,8 +240,9 @@ pub(crate) struct MonitorChannel {
     pub(crate) band: u8,
     passive: u8,
     radar: u8,
-    noht: u8,
+    pub(crate) noht: u8,
     pub(crate) dfs_region: u8,
+    pub(crate) psd: i8,
 }
 
 impl MonitorChannel {
@@ -310,6 +312,7 @@ unsafe extern "C" {
         roles: u8,
     ) -> c_int;
     fn wireless_redox_wiphy_register(wiphy: *mut c_void) -> c_int;
+    fn wireless_redox_wiphy_refresh_regulatory(wiphy: *mut c_void);
     fn wireless_redox_wiphy_channel_count(wiphy: *const c_void, band: u8) -> u32;
     fn wireless_redox_wiphy_channel(
         wiphy: *const c_void,
@@ -662,22 +665,7 @@ impl<C: Operations> Controller<C> {
         let mut state = this.state.lock();
         if !state.closed {
             this.ops.revoke();
-            if this.monitor_only {
-                if let Some((interface, old)) = state.monitor {
-                    let mut fresh = old;
-                    // SAFETY: cfg80211 retains the original wiphy lock.
-                    // Rebuild and revalidate the cached geometry against
-                    // the current complete channel inventory, no pointers
-                    // from the original chandef survive the request.
-                    let validated = kernel::error::to_result(unsafe {
-                        wireless_redox_monitor_revalidate(wiphy, &old, &mut fresh)
-                    });
-                    if validated.is_ok() && this.ops.monitor_channel(interface, fresh).is_ok() {
-                        state.monitor = Some((interface, fresh));
-                    }
-                }
-                return;
-            }
+            // SAFETY: the C notifier supplies two bytes for this callback.
             let country = unsafe { country.cast::<[u8; 2]>().as_ref() }.copied();
             this.ops.regulatory(RegulatoryChange {
                 country,
@@ -686,6 +674,18 @@ impl<C: Operations> Controller<C> {
                 environment,
                 channels: Self::regulatory_channels(wiphy),
             });
+            if this.monitor_only
+                && let Some((interface, old)) = state.monitor
+            {
+                let mut fresh = old;
+                // SAFETY: cfg80211 retains the original wiphy lock.
+                let validated = kernel::error::to_result(unsafe {
+                    wireless_redox_monitor_revalidate(wiphy, &old, &mut fresh)
+                });
+                if validated.is_ok() && this.ops.monitor_channel(interface, fresh).is_ok() {
+                    state.monitor = Some((interface, fresh));
+                }
+            }
         }
     }
 }
@@ -773,6 +773,14 @@ impl<C: Operations> Registered<C> {
                 roles,
             )
         })
+    }
+
+    /// Copy the current Linux regulatory view after the child is attached.
+    /// Call outside wiphy, RTNL and native controller locks.
+    pub(crate) fn refresh_regulatory(&self) {
+        // SAFETY: this registration retains the original wiphy. The C
+        // helper takes its Linux lock and replays the last notifier metadata.
+        unsafe { wireless_redox_wiphy_refresh_regulatory(self.wiphy.0.as_ptr()) };
     }
 
     /// Stop and join scan and regulatory producers before child retirement.
