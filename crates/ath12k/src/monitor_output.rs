@@ -12,6 +12,7 @@ use wireless_ieee80211::{
 
 use crate::{
     monitor_eht::{self, Allocation},
+    monitor_he,
     monitor_mpdu::Frame,
     monitor_telemetry::{self, Common, Signals, UserPhy},
     rx_decap::Format,
@@ -157,55 +158,6 @@ fn vht(user: UserPhy) -> Option<Phy<'static>> {
         coding: u8::from(user.coding.ldpc),
         group: 0,
         aid: 0,
-    })
-}
-
-fn he(user: UserPhy, signals: Signals) -> Option<Phy<'static>> {
-    if user.mcs > 11 || !(1..=8).contains(&user.nss) {
-        return None;
-    }
-    // HE format is mandatory in radiotap. The original SU/trigger signal
-    // distinguishes these formats; downlink MU has a separate signal tag.
-    let format = match user.reception {
-        0 if signals.he_su.is_some_and(|[a, _]| a & 1 != 0) => 0,
-        1..=3 if signals.he_mu.is_some() => 2,
-        4..=6 if signals.he_su.is_some_and(|[a, _]| a & 1 == 0) => 3,
-        _ => return None,
-    };
-    let mut known = format | 0x20 | 0x40 | 0x80 | 0x200;
-    let mut known2 = 0;
-    let coding = user.coding;
-    let data3 = (user.mcs << 8)
-        | (u32::from(coding.dcm) << 12)
-        | (u32::from(coding.ldpc) << 13)
-        | (u32::from(coding.stbc) << 15);
-    let mut data5 = 0;
-    let nsts = user.nss * if coding.stbc { 2 } else { 1 };
-    let data6 = if nsts <= 8 { nsts } else { 0 };
-    // RU size is not the common PPDU bandwidth in OFDMA.
-    if format == 0 && user.bandwidth <= 3 {
-        known |= 0x4000;
-        data5 |= user.bandwidth;
-    }
-    if let Some(gi) = match user.gi {
-        0 => Some(0),
-        2 => Some(1),
-        3 => Some(2),
-        _ => None,
-    } {
-        known2 |= 2;
-        data5 |= gi << 4;
-    }
-    Some(Phy::He {
-        data: [
-            known,
-            known2,
-            u16::try_from(data3).ok()?,
-            0,
-            u16::try_from(data5).ok()?,
-            u16::try_from(data6).ok()?,
-        ],
-        mu: None,
     })
 }
 
@@ -357,7 +309,9 @@ pub fn encode<'a>(
             }),
         Some(2) => phy.and_then(ht),
         Some(3) => phy.and_then(vht),
-        Some(4) => phy.and_then(|phy| he(phy, common.signals)),
+        Some(4) => phy
+            .zip(user)
+            .and_then(|(phy, user)| monitor_he::metadata(phy, common, user)),
         Some(6) => Some(eht(common, sig, phy, eht_user.as_slice())),
         _ if common.signals.usig.is_some() => Some(eht(common, None, None, &[])),
         _ => None,

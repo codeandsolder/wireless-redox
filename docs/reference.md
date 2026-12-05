@@ -801,8 +801,23 @@ index are separately qualified; all 28 documented composite allocations
 are decoded without summing enum codes. Unknown layouts remain raw.
 The pinned NDP NSS mask overlaps the LTF field; the non-overlapping on-air
 layout is used, pending hardware confirmation. EHT LTF count-known is not
-inferred from a known LTF size. HE reports qualified per-user fields;
-full HE-SIG and extended-SU discrimination remain separate work. Physical monitor capture qualification, reconstruction
+inferred from a known LTF size. HE-SIG-A distinguishes normal SU, extended-range SU, downlink MU and
+uplink trigger-based formats. Independent SIG-B2 words retain per-user
+identity, coding and optional generated user-order/channel metadata;
+STA-ID is emitted only after integrity and per-user PHY corroboration.
+HE-MU SIG-B symbol/user counts retain their original zero-based encoding.
+The QCN9224 generated v1/v2 headers independently correct the original C
+MU UL/DL bit (0, not 1) and B2 MU NSTS (bits 28..30, not 29..31).
+See Qualcomm's [generated header reference](https://android.googlesource.com/kernel/google-modules/wlan/qcom/wcn6740/wlan/+/05544565496f121bc1ecbf35b55b3b3e1b055022/fw-api/hw/qcn9224/).
+The HE-SIG-A SU extended flag is integrity-qualified; the older detailed
+QCA6490 header describes ER bandwidth and GI/LTF semantics. Common
+HE-MU bandwidth, puncturing and SIG-B fields are independent of the
+captured user's RU size/offset. HE-SIG-B1 records have no positional
+metadata, so only agreed 20 MHz allocations are emitted. Wider B1 words
+remain available in telemetry without fabricated channel placement.
+Current radiotap HE reserves TB data6 bits 5..7, despite older Linux
+definitions. The monitor oracle checks 4096 HE-MU vectors using the
+original masks and independently verified UL/DL correction. Physical monitor capture qualification, reconstruction
 of decapped captures, production monitor-VDEV delivery and hardware FCS/RSSI
 qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
 descriptor structures, masks and capture extent definitions from pinned

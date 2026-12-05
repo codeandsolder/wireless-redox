@@ -6,6 +6,7 @@
 
 use crate::{
     monitor_eht,
+    monitor_he::{SignalB, SignalB1},
     monitor_status::{self, Event, Tlv},
 };
 
@@ -32,6 +33,14 @@ pub const LSIG_B: u16 = 108;
 pub const HE_SIG_A_SU: u16 = 119;
 /// HE downlink multi-user signal.
 pub const HE_SIG_A_MU: u16 = 120;
+/// HE uplink trigger-based signal.
+pub const HE_SIG_A_TB: u16 = 121;
+/// HE common SIG-B allocation.
+pub const HE_SIG_B1: u16 = 122;
+/// HE MU-MIMO per-user SIG-B.
+pub const HE_SIG_B2_MU: u16 = 123;
+/// HE OFDMA per-user SIG-B.
+pub const HE_SIG_B2_OFDMA: u16 = 124;
 /// EHT universal signal.
 pub const USIG: u16 = 470;
 /// RXPCU PPDU end timing.
@@ -290,6 +299,10 @@ pub struct Signals {
     pub he_su: Option<[u32; 2]>,
     /// HE MU signal.
     pub he_mu: Option<[u32; 2]>,
+    /// Original HE uplink SIG-A.
+    pub he_tb: Option<[u32; 2]>,
+    /// Agreed 20 MHz SIG-B allocation, resolved once at PPDU completion.
+    pub he_b1_20mhz: Option<u8>,
     /// EHT U-SIG common and non-common words.
     pub usig: Option<[u32; 2]>,
     /// EHT common fields shared by all observed aggregates.
@@ -315,6 +328,14 @@ pub enum Sample {
     HeSu([u32; 2]),
     /// Original HE MU signal words.
     HeMu([u32; 2]),
+    /// Original HE trigger-based signal words.
+    HeTb([u32; 2]),
+    /// Original common allocation observation.
+    HeB1(u8, u32),
+    /// Original MU-MIMO user signal.
+    HeB2Mu(u8, SignalB),
+    /// Original OFDMA user signal.
+    HeB2Ofdma(u8, SignalB),
     /// Original EHT U-SIG words.
     Usig([u32; 2]),
     /// User-specific PHY.
@@ -372,6 +393,26 @@ pub fn decode(tlv: Tlv<'_>) -> Result<Option<Sample>, Error> {
         }
         HE_SIG_A_SU => Sample::HeSu(words(tlv)?),
         HE_SIG_A_MU => Sample::HeMu(words(tlv)?),
+        HE_SIG_A_TB => Sample::HeTb(words(tlv)?),
+        HE_SIG_B1 => {
+            let [raw] = words(tlv)?;
+            Sample::HeB1(tlv.user, raw)
+        }
+        HE_SIG_B2_MU | HE_SIG_B2_OFDMA => {
+            let [raw] = words(tlv)?;
+            let extension = if tlv.value.len() == 4 {
+                None
+            } else {
+                let [_, v] = words::<2>(tlv)?;
+                Some(v)
+            };
+            let record = SignalB { raw, extension };
+            if tlv.tag == HE_SIG_B2_MU {
+                Sample::HeB2Mu(tlv.user, record)
+            } else {
+                Sample::HeB2Ofdma(tlv.user, record)
+            }
+        }
         USIG => Sample::Usig(words(tlv)?),
         USER_PHY => Sample::UserPhy(tlv.user, decode_phy(tlv)?),
         USER_STATS => Sample::UserStats(tlv.user, decode_stats(tlv)?),
@@ -414,6 +455,12 @@ pub struct User {
     /// Original EHT-SIG run associated with this HAL TLV user index.
     /// This does not by itself establish the captured station identity.
     pub eht_sig: Option<monitor_eht::Record>,
+    /// Original HE allocation observations.
+    pub he_b1: SignalB1,
+    /// Original HE MU-MIMO user record.
+    pub he_b2_mu: Option<SignalB>,
+    /// Original HE OFDMA user record.
+    pub he_b2_ofdma: Option<SignalB>,
 }
 
 /// Completed descriptor PPDU report; borrows preallocated user storage.
@@ -521,6 +568,31 @@ impl State {
             Some(Sample::LsigB(v)) => install(&mut self.common.signals.lsig_b, v, tlv.tag),
             Some(Sample::HeSu(v)) => install(&mut self.common.signals.he_su, v, tlv.tag),
             Some(Sample::HeMu(v)) => install(&mut self.common.signals.he_mu, v, tlv.tag),
+            Some(Sample::HeTb(v)) => install(&mut self.common.signals.he_tb, v, tlv.tag),
+            Some(Sample::HeB1(i, v)) => {
+                users
+                    .get_mut(usize::from(i))
+                    .ok_or(Error::User(i))?
+                    .he_b1
+                    .push(v);
+                Ok(())
+            }
+            Some(Sample::HeB2Mu(i, v)) => install(
+                &mut users
+                    .get_mut(usize::from(i))
+                    .ok_or(Error::User(i))?
+                    .he_b2_mu,
+                v,
+                tlv.tag,
+            ),
+            Some(Sample::HeB2Ofdma(i, v)) => install(
+                &mut users
+                    .get_mut(usize::from(i))
+                    .ok_or(Error::User(i))?
+                    .he_b2_ofdma,
+                v,
+                tlv.tag,
+            ),
             Some(Sample::Usig(v)) => install(&mut self.common.signals.usig, v, tlv.tag),
             Some(Sample::UserPhy(i, v)) => install(
                 &mut users.get_mut(usize::from(i)).ok_or(Error::User(i))?.phy,
@@ -579,6 +651,15 @@ impl State {
                 let active = self.active.take();
                 if self.invalid.is_none() && active == Some(ppdu) {
                     self.invalid = self.decode_eht(users).err();
+                    if self
+                        .common
+                        .signals
+                        .he_mu
+                        .is_some_and(|[a, b]| a & (7 << 15 | 1 << 22) == 0 && b >> 31 != 0)
+                    {
+                        self.common.signals.he_b1_20mhz =
+                            crate::monitor_he::allocation_20mhz(users);
+                    }
                 }
                 let reason = self
                     .invalid

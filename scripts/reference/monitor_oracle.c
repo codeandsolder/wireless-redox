@@ -430,6 +430,69 @@ static void mru_vectors(void)
 #undef M
 #undef A
 #undef B
+/* HE-MU common data and one OFDMA user's SIG-B, using the original
+ * masks and the independently generated QCN9224 corrections. See reference.md. */
+#define A0(name) HAL_RX_HE_SIG_A_MU_DL_INFO0_##name
+#define A1(name) HAL_RX_HE_SIG_A_MU_DL_INFO1_##name
+#define B0(name) HAL_RX_HE_SIG_B2_OFDMA_INFO_INFO0_##name
+#define HE(n,name) IEEE80211_RADIOTAP_HE_DATA##n##_##name
+#define HM(n,name) IEEE80211_RADIOTAP_HE_MU_FLAGS##n##_##name
+static void he_vectors(void)
+{
+    for (u32 n=0; n<4096; n++) {
+        const u32 r = n * UINT32_C(0x9e3779b9);
+        const u32 a = ((r & UINT32_C(0x03ffffff)) & ~(BIT(22) | GENMASK(17,15))) |
+                      (n % 8) << 15;
+        const u32 b = (r >> 8 & UINT32_C(0x0000efff)) | BIT(31);
+        const u32 u = (r & UINT32_C(0x000007ff)) | BIT(31) | BIT(20) |
+                      BIT(14) | (1 << 11) | (5 << 15);
+        const u32 bw = GET(A0(TRANSMIT_BW), a);
+        const u32 width = bw <= 3 ? bw : bw <= 5 ? 2 : 3;
+        const u32 puncture = bw <= 3 ? 0 : bw <= 5 ? bw-3 : bw-5;
+        const u32 cp = GET(A0(CP_LTF_SIZE), a);
+        const u32 gi[] = {0, 0, 1, 2};
+        const u32 ltf[] = {3, 2, 2, 3};
+        const u32 count = GET(A1(NUM_LTF_SYMB), b);
+        u32 d1 = HE(1,FORMAT_MU) | HE(1,BSS_COLOR_KNOWN) | HE(1,UL_DL_KNOWN) |
+                 HE(1,DATA_MCS_KNOWN) | HE(1,DATA_DCM_KNOWN) | HE(1,CODING_KNOWN) |
+                 HE(1,LDPC_XSYMSEG_KNOWN) | HE(1,STBC_KNOWN) |
+                 HE(1,SPTL_REUSE_KNOWN) | HE(1,SPTL_REUSE2_KNOWN) |
+                 HE(1,BW_RU_ALLOC_KNOWN) | HE(1,DOPPLER_KNOWN);
+        u32 d2 = HE(2,GI_KNOWN) | HE(2,PRE_FEC_PAD_KNOWN) | HE(2,TXBF_KNOWN) |
+                 HE(2,PE_DISAMBIG_KNOWN) | HE(2,TXOP_KNOWN) | HE(2,RU_OFFSET_KNOWN);
+        if (count <= 4) d2 |= HE(2,NUM_LTF_SYMS_KNOWN);
+        const u32 d3 = MAP(A0(BSS_COLOR), HE(3,BSS_COLOR), a) |
+                       MAP(BIT(0), HE(3,UL_DL), a) | SET(HE(3,DATA_MCS), 5) |
+                       HE(3,CODING) | MAP(A1(LDPC_EXTRA), HE(3,LDPC_XSYMSEG), b);
+        const u32 d4 = MAP(A0(SPATIAL_REUSE), HE(4,SU_MU_SPTL_REUSE), a) |
+                       MAP(B0(STA_ID), HE(4,MU_STA_ID), u);
+        const u32 d5 = HE(5,DATA_BW_RU_ALLOC_242T) | SET(HE(5,GI), gi[cp]) |
+                       SET(HE(5,LTF_SIZE), ltf[cp]) |
+                       (count <= 4 ? SET(HE(5,NUM_LTF_SYMS), count) : 0) |
+                       MAP(A1(PKT_EXT_FACTOR), HE(5,PRE_FEC_PAD), b) |
+                       MAP(B0(STA_TXBF), HE(5,TXBF), u) |
+                       MAP(A1(PKT_EXT_PE_DISAM), HE(5,PE_DISAMBIG), b);
+        const u32 d6 = 2 | MAP(A0(DOPPLER_INDICATION), HE(6,DOPPLER), a) |
+                       MAP(A1(TXOP_DURATION), HE(6,TXOP), b);
+        const u32 mcs = GET(A0(MCS_OF_SIGB), a);
+        u32 f1 = HM(1,SIG_B_DCM_KNOWN) | HM(1,SIG_B_COMP_KNOWN) |
+                 HM(1,SIG_B_SYMS_USERS_KNOWN) | MAP(A0(DCM_OF_SIGB), HM(1,SIG_B_DCM), a);
+        if (mcs <= 5) f1 |= HM(1,SIG_B_MCS_KNOWN) | SET(HM(1,SIG_B_MCS), mcs);
+        if (bw == 0) f1 |= HM(1,CH1_RU_KNOWN);
+        const u32 f2 = HM(2,BW_FROM_SIG_A_BW_KNOWN) | HM(2,PUNC_FROM_SIG_A_BW_KNOWN) |
+                       SET(HM(2,BW_FROM_SIG_A_BW), width) |
+                       SET(HM(2,PUNC_FROM_SIG_A_BW), puncture) |
+                       MAP(A0(NUM_SIGB_SYMB), HM(2,SIG_B_SYMS_USERS), a);
+        EMIT(d1); EMIT(d2); EMIT(d3); EMIT(d4); EMIT(d5); EMIT(d6);
+        EMIT(f1); EMIT(f2); EMIT(bw == 0 ? 0x99 : 0); puts("");
+    }
+}
+#undef A0
+#undef A1
+#undef B0
+#undef HE
+#undef HM
+
 #undef MAP
 #undef SET
 
@@ -443,5 +506,6 @@ int main(void)
     usig_vectors();
     eht_vectors();
     mru_vectors();
+    he_vectors();
     return ferror(stdout) ? 1 : 0;
 }
