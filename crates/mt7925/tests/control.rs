@@ -1331,3 +1331,108 @@ mod bss_policy {
         Ok(())
     }
 }
+
+fn expected_ba_payload(station: Station, bss: u8, own_mac: u8, enabled: bool) -> (u8, Vec<u8>) {
+    let [lo, hi] = station.wlan.to_le_bytes();
+    (
+        3,
+        vec![
+            bss,
+            lo,
+            1,
+            0,
+            1,
+            own_mac,
+            hi,
+            0,
+            6,
+            0,
+            16,
+            0,
+            5,
+            2,
+            1,
+            u8::from(enabled) << 5,
+            123,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+        ],
+    )
+}
+
+#[test]
+fn active_peer_ba_batch_requires_all_links_and_reports_partial_programming() -> Result<(), Error> {
+    let mut registry = Registry::new(EPOCH);
+    let first = registry.reserve_interface()?;
+    let second = registry.reserve_interface()?;
+    activate(&mut registry, first)?;
+    activate(&mut registry, second)?;
+    let left = registry.reserve_peer(first, NonZeroU64::MIN, 0)?;
+    let right = registry.reserve_peer(second, NonZeroU64::MIN, 1)?;
+    activate(&mut registry, left)?;
+    activate(&mut registry, right)?;
+    let links = [
+        control::BaLink {
+            station: right,
+            own_mac: 4,
+        },
+        control::BaLink {
+            station: left,
+            own_mac: 3,
+        },
+    ];
+    let mut ba = control::BlockAck {
+        tid: Tid::new(5).ok_or(Error::Geometry)?,
+        direction: control::BaDirection::Recipient,
+        start: Sequence::new(123),
+        window: NonZeroU16::new(256).ok_or(Error::Geometry)?,
+        amsdu: true,
+        enabled: true,
+    };
+    assert!(control::BaBatch::new(&registry, NonZeroU64::MIN, ba, &links[..1]).is_err());
+    assert!(control::BaBatch::new(&registry, NonZeroU64::MIN, ba, &[links[0]; 2]).is_err());
+    for enabled in [true, false] {
+        ba.enabled = enabled;
+        for mode in [
+            ResultMode::Success,
+            ResultMode::Unpublished,
+            ResultMode::Partial,
+            ResultMode::Ambiguous,
+            ResultMode::Rejected,
+        ] {
+            let batch = control::BaBatch::new(&registry, NonZeroU64::MIN, ba, &links)?;
+            let mut mock = Mock {
+                mode,
+                attempts: Vec::new(),
+                response: [0; 52],
+            };
+            let mut session = Session::new(EPOCH);
+            let mut scratch = [0; 64];
+            let mut transport = SessionTransport::new(&mut session, &mut mock, &mut scratch);
+            let result = batch.execute(&mut transport);
+            let expected = match mode {
+                ResultMode::Success => Outcome::Accepted,
+                ResultMode::Unpublished => Outcome::Unpublished,
+                _ => Outcome::Failed,
+            };
+            assert_eq!(
+                result.map_or_else(|failure| failure.outcome, |()| Outcome::Accepted),
+                expected
+            );
+            assert_eq!(mock.attempts[0], expected_ba_payload(left, 0, 3, enabled));
+            if matches!(mode, ResultMode::Success | ResultMode::Partial) {
+                assert_eq!(mock.attempts[1], expected_ba_payload(right, 1, 4, enabled));
+            }
+            assert_eq!(registry.record(left)?.phase, Phase::Active);
+            assert_eq!(registry.record(right)?.phase, Phase::Active);
+        }
+    }
+    registry.close(right)?;
+    assert!(control::BaBatch::new(&registry, NonZeroU64::MIN, ba, &links).is_err());
+    Ok(())
+}

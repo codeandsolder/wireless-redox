@@ -353,6 +353,12 @@ impl<P, S: DerefMut<Target = [Slot<P>]>> SoftwareSession<P, S> {
         })
     }
 
+    /// Start the inactivity interval when the prepared agreement is published,
+    /// not while firmware setup is still in flight.
+    pub const fn restart_inactivity(&mut self, now: u64) {
+        self.last_rx = now;
+    }
+
     /// Immutable agreement backing this installed session.
     #[must_use = "the installed agreement is the source of retransmitted responses"]
     pub const fn agreement(&self) -> Agreement {

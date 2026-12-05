@@ -46,6 +46,7 @@ const LINK: Link = Link {
     },
     peer: NonZeroU64::MIN,
     id: 0,
+    revision: NonZeroU64::MIN,
     addresses: Context {
         local: LOCAL,
         peer: PEER,
@@ -880,5 +881,320 @@ fn detached_normalized_owners_survive_ring_reuse() -> Result<(), String> {
         pos += chunk.len();
     }
     assert_eq!(pos, expected.len());
+    Ok(())
+}
+
+type PeerKey = Box<Keys<Vec<u8>>>;
+type PeerLane<'a> = rx_dispatch::peer::Lane<Ordered<'a>, Vec<Slot<Ordered<'a>>>>;
+type NativePeer<'a> = rx_dispatch::peer::Peer<
+    PeerKey,
+    Vec<Option<rx_dispatch::peer::LinkState<PeerKey>>>,
+    Vec<PeerLane<'a>>,
+>;
+
+fn peer_owner<'a>(peer: NonZeroU64, pairwise: PeerKey) -> Result<NativePeer<'a>, String> {
+    use rx_dispatch::peer::{LANES, LINKS, Lane, Peer};
+    check(Peer::new(
+        EPOCH,
+        peer,
+        pairwise,
+        (0..LINKS).map(|_| None).collect(),
+        (0..LANES).map(|_| Lane::Vacant).collect(),
+    ))
+}
+
+fn attach(peer: &mut NativePeer<'_>, link: Link) -> Result<Link, String> {
+    check(peer.attach(
+        link,
+        POLICY,
+        Box::new(Keys::new(
+            Scope::Group {
+                peer: link.peer,
+                link: link.station.incarnation,
+            },
+            true,
+        )),
+    ))?;
+    check(peer.open(link.station))
+}
+
+fn second_link() -> Result<Link, String> {
+    let mut second = LINK;
+    second.station.wlan += 1;
+    second.station.incarnation = NonZeroU64::new(2).ok_or("link incarnation")?;
+    second.id = 1;
+    Ok(second)
+}
+
+fn capture_for<'a>(
+    owner: &mut NativePeer<'a>,
+    packet: &'a Packet,
+    station: Station,
+) -> Result<Ordered<'a>, String> {
+    owner
+        .with_link(station, |link, policy, keys| {
+            packet.part(link, policy, keys).map(Ordered)
+        })
+        .ok_or("link not admitted")?
+}
+
+fn lane<'a>(
+    peer: NonZeroU64,
+    agreement: rx_ba::Agreement,
+    now: u64,
+) -> Result<Software<Ordered<'a>, Vec<Slot<Ordered<'a>>>>, String> {
+    check(Software::new(
+        peer,
+        agreement,
+        (0..agreement.window().get())
+            .map(|_| Slot::empty())
+            .collect(),
+        NonZeroU32::new(1000).ok_or("clock")?,
+        now,
+    ))
+}
+
+#[derive(Default)]
+struct Releases {
+    delivered: Vec<u16>,
+    rejected: Vec<(u16, rx_dispatch::Error)>,
+    discarded: Vec<u16>,
+    inactive: Vec<rx_dispatch::peer::LaneTicket>,
+    errors: Vec<Error>,
+}
+
+impl Releases {
+    fn emit(&mut self, event: rx_dispatch::peer::Released<'_, Vec<u8>, Ordered<'_>>) {
+        use rx_dispatch::peer::Released;
+        match event {
+            Released::Ready {
+                packet: Ordered(part),
+                link,
+                policy,
+                mut tables,
+            } => {
+                let mut output = [None];
+                match rx_admission::admit(
+                    &[part],
+                    link,
+                    policy,
+                    AggregateFormat::Plain,
+                    &mut tables,
+                    &mut output,
+                ) {
+                    Ok(_) => self.delivered.push(part.binding.sequence().get()),
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Released::Rejected(rejected) => self
+                .rejected
+                .push((rejected.owner.0.binding.sequence().get(), rejected.reason)),
+            Released::Discarded { packet, .. } => {
+                self.discarded.push(packet.0.binding.sequence().get());
+            }
+            Released::Inactive { ticket, .. } => {
+                if let Ok(ticket) = ticket {
+                    self.inactive.push(ticket);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn live_peer_orders_two_links_and_revalidates_each_released_revision() -> Result<(), String> {
+    let mut packets = (1..=7)
+        .map(|n| Spec::native(n, u64::from(n)).packet(&llc(0x0800, b"data")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let second = second_link()?;
+    for index in [2, 3, 5] {
+        packets[index].metadata.wlan = second.station.wlan;
+    }
+    let mut keys = Box::new(Keys::new(SCOPE, false));
+    let identity = install(&mut keys, Algorithm::Ccmp128, 0)?;
+    let mut owner = peer_owner(LINK.peer, keys)?;
+    let first = attach(&mut owner, LINK)?;
+    let old_second = attach(&mut owner, second)?;
+    let ba = agreement()?;
+    let ticket = check(owner.close_lane(ba.tid(), drop))?;
+    check(owner.install_lane(ticket, lane(first.peer, ba, 0)?, 0))?;
+    let mut releases = Releases::default();
+
+    let first_frame = capture_for(&mut owner, &packets[0], first.station)?;
+    owner.receive(first_frame, 1, |_| true, |event| releases.emit(event));
+    let stale_frame = capture_for(&mut owner, &packets[2], second.station)?;
+    owner.receive(stale_frame, 2, |_| true, |event| releases.emit(event));
+    assert_eq!(releases.delivered, [1]);
+    assert!(owner.reorder_deadline().is_some());
+    check(owner.close(second.station))?;
+    assert!(owner.with_link(second.station, |_, _, _| ()).is_none());
+    let reopened = check(owner.open(second.station))?;
+    assert_ne!(old_second.revision, reopened.revision);
+    let second_frame = capture_for(&mut owner, &packets[1], first.station)?;
+    owner.receive(second_frame, 3, |_| true, |event| releases.emit(event));
+    assert_eq!(releases.delivered, [1, 2]);
+    assert_eq!(
+        releases.rejected,
+        [(3, rx_dispatch::Error::Admission(Error::Link))]
+    );
+
+    let fourth_frame = capture_for(&mut owner, &packets[3], second.station)?;
+    owner.receive(fourth_frame, 4, |_| true, |event| releases.emit(event));
+    assert_eq!(releases.delivered, [1, 2, 4]);
+    let sixth_frame = capture_for(&mut owner, &packets[5], second.station)?;
+    owner.receive(sixth_frame, 5, |_| true, |event| releases.emit(event));
+    let deadline = owner.reorder_deadline().ok_or("missing gap deadline")?;
+    owner.expire(deadline, |_| true, |event| releases.emit(event));
+    assert_eq!(releases.delivered, [1, 2, 4, 6]);
+    assert_eq!(
+        owner
+            .with_link(first.station, |_, _, tables| floor(tables, identity))
+            .ok_or("first link")??,
+        Some(pn(6)?)
+    );
+    assert_eq!(
+        owner
+            .with_link(second.station, |_, _, tables| floor(tables, identity))
+            .ok_or("second link")??,
+        Some(pn(6)?)
+    );
+
+    let inactive = owner
+        .inactivity_deadline()
+        .ok_or("missing inactivity deadline")?;
+    owner.expire(inactive, |_| true, |event| releases.emit(event));
+    assert_eq!(releases.inactive.len(), 1);
+    let expired = releases.inactive[0];
+    assert_eq!(owner.pending_lane(ba.tid()), Some(expired));
+    let seventh_frame = capture_for(&mut owner, &packets[6], first.station)?;
+    owner.receive(
+        seventh_frame,
+        inactive + 1,
+        |_| true,
+        |event| releases.emit(event),
+    );
+    assert_eq!(
+        releases.rejected.last(),
+        Some(&(7, rx_dispatch::Error::Closed))
+    );
+    assert!(owner.disable_lane(ticket).is_err());
+    check(owner.disable_lane(expired))?;
+    let seventh_frame = capture_for(&mut owner, &packets[6], first.station)?;
+    owner.receive(
+        seventh_frame,
+        inactive + 2,
+        |_| true,
+        |event| releases.emit(event),
+    );
+    assert_eq!(releases.delivered, [1, 2, 4, 6, 7]);
+    assert_eq!(releases.errors, []);
+    assert_eq!(releases.discarded, []);
+    Ok(())
+}
+
+#[test]
+fn key_checkout_preserves_scope_and_blocks_only_the_affected_links() -> Result<(), String> {
+    let mut keys = Box::new(Keys::new(SCOPE, false));
+    let identity = install(&mut keys, Algorithm::Ccmp128, 0)?;
+    let mut owner = peer_owner(LINK.peer, keys)?;
+    let first = attach(&mut owner, LINK)?;
+    let second = attach(&mut owner, second_link()?)?;
+    assert!(owner.take_key(SCOPE).is_err());
+    check(owner.close(second.station))?;
+    let group = Scope::Group {
+        peer: second.peer,
+        link: second.station.incarnation,
+    };
+    let mut lease = check(owner.take_key(group))?;
+    assert_eq!(lease.scope(), group);
+    assert!(owner.open(second.station).is_err());
+    assert!(owner.detach(second.station).is_err());
+    assert!(!owner.keys_returned());
+    assert!(owner.with_link(first.station, |_, _, _| ()).is_some());
+    assert!(owner.take_key(SCOPE).is_err());
+    let group_identity = install(lease.keys(), Algorithm::Ccmp128, 1)?;
+    check(owner.restore_key(lease))?;
+    let live_second = check(owner.open(second.station))?;
+    assert_ne!(live_second.revision, second.revision);
+    assert_eq!(
+        owner.with_link(second.station, |_, _, tables| tables
+            .get(group)
+            .ok()
+            .and_then(|keys| keys.live(1))),
+        Some(Some(group_identity))
+    );
+    assert_eq!(
+        owner.with_link(first.station, |_, _, tables| tables.get(group).is_err()),
+        Some(true)
+    );
+    check(owner.close(first.station))?;
+    check(owner.close(second.station))?;
+    let mut pairwise = check(owner.take_key(SCOPE))?;
+    assert_eq!(pairwise.keys::<Vec<u8>>().live(0), Some(identity));
+    assert!(owner.open(first.station).is_err());
+    assert!(owner.open(second.station).is_err());
+    assert!(owner.take_key(group).is_err());
+    let other = NonZeroU64::new(99).ok_or("other peer")?;
+    let mut unrelated = peer_owner(
+        other,
+        Box::new(Keys::new(Scope::Pairwise { peer: other }, false)),
+    )?;
+    let lease = unrelated
+        .restore_key(pairwise)
+        .err()
+        .ok_or("wrong association accepted lease")?;
+    check(owner.restore_key(lease))?;
+    assert!(owner.keys_returned());
+    check(owner.open(first.station))?;
+    check(owner.open(second.station))?;
+    assert_eq!(
+        owner
+            .with_link(first.station, |_, _, tables| floor(tables, identity))
+            .ok_or("first")??,
+        Some(pn(0)?)
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_ba_tickets_and_bar_cannot_release_new_association_state() -> Result<(), String> {
+    use wireless_ieee80211::block_ack::TidRequest;
+    let a = Spec::native(1, 1).packet(&llc(0x0800, b"a"))?;
+    let c = Spec::native(3, 3).packet(&llc(0x0800, b"c"))?;
+    let mut keys = Box::new(Keys::new(SCOPE, false));
+    install(&mut keys, Algorithm::Ccmp128, 0)?;
+    let mut owner = peer_owner(LINK.peer, keys)?;
+    let link = attach(&mut owner, LINK)?;
+    let ba = agreement()?;
+    let old = check(owner.close_lane(ba.tid(), drop))?;
+    let next = check(owner.close_lane(ba.tid(), drop))?;
+    let proposed = lane(link.peer, ba, 0)?;
+    let proposed = owner
+        .install_lane(old, proposed, 0)
+        .err()
+        .ok_or("stale ticket accepted")?;
+    check(owner.install_lane(next, proposed, 0))?;
+    let mut releases = Releases::default();
+    let first = capture_for(&mut owner, &a, link.station)?;
+    owner.receive(first, 1, |_| true, |event| releases.emit(event));
+    let third = capture_for(&mut owner, &c, link.station)?;
+    owner.receive(third, 2, |_| true, |event| releases.emit(event));
+    let request = TidRequest {
+        tid: ba.tid(),
+        start: SequenceControl::from_wire([0x40, 0]),
+    };
+    let mut stale = link;
+    stale.revision = NonZeroU64::new(link.revision.get() + 1).ok_or("revision")?;
+    assert_eq!(
+        owner.bar(stale, request, 3, |_| true, |event| releases.emit(event)),
+        Err(rx_dispatch::Error::Admission(Error::Link))
+    );
+    assert_eq!(releases.delivered, [1]);
+    check(owner.bar(link, request, 4, |_| true, |event| releases.emit(event)))?;
+    assert_eq!(releases.delivered, [1, 3]);
+    let replacement = check(owner.close_lane(ba.tid(), drop))?;
+    assert!(owner.disable_lane(next).is_err());
+    check(owner.disable_lane(replacement))?;
+    assert_eq!(releases.errors, []);
     Ok(())
 }

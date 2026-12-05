@@ -131,19 +131,43 @@ fn unicast(address: [u8; 6]) -> bool {
     address[0] & 1 == 0 && address != [0; 6]
 }
 
-/// One complete key transaction. It contains identities and addresses,
-/// never key material. The association owner serializes topology and
-/// ensures TX, RX, reorder and deferred completion quiescence.
-#[derive(Debug)]
-pub struct Batch {
-    epoch: Epoch,
-    operation: Operation,
-    phase: Phase,
+/// Caller-owned key programming workspace. Allocate once outside the
+/// kernel stack; preparation clears all previous target and affected slots.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Inventory {
     targets: [Option<Target>; STATION_COUNT],
     affected: [Option<Station>; STATION_COUNT],
 }
 
-impl Batch {
+impl Inventory {
+    /// Empty workspace for a key transaction.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            targets: [None; STATION_COUNT],
+            affected: [None; STATION_COUNT],
+        }
+    }
+}
+
+impl Default for Inventory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One complete key transaction. It contains identities and addresses,
+/// never key material. The association owner serializes topology and
+/// ensures TX, RX, reorder and deferred completion quiescence.
+#[derive(Debug)]
+pub struct Batch<'a> {
+    epoch: Epoch,
+    operation: Operation,
+    phase: Phase,
+    inventory: &'a mut Inventory,
+}
+
+impl<'a> Batch<'a> {
     /// Resolve all pairwise links, or the interface and its optional BMC
     /// alias for a group key. Receive-only group scopes are tied to the
     /// associated remote peer; local transmit groups use the interface's
@@ -157,6 +181,7 @@ impl Batch {
         keys: &Keys<K>,
         operation: Operation,
         bindings: &[Binding],
+        inventory: &'a mut Inventory,
     ) -> Result<Self, Error> {
         let (phase, _) = keys.programming(operation)?;
         if keys.live_count_after(operation)? > 1 {
@@ -165,12 +190,13 @@ impl Batch {
         if phase == Phase::Installing && !keys.fresh_install(operation)? {
             return Err(Error::Reinstall);
         }
+        inventory.targets.fill(None);
+        inventory.affected.fill(None);
         let mut batch = Self {
             epoch: registry.epoch(),
             operation,
             phase,
-            targets: [None; STATION_COUNT],
-            affected: [None; STATION_COUNT],
+            inventory,
         };
         match (operation.identity().scope, keys.receive_only()) {
             (Scope::Pairwise { peer }, false) => batch.pairwise(registry, peer, bindings)?,
@@ -190,7 +216,7 @@ impl Batch {
         let identity = self.operation.identity();
         let mut existing = 0;
         let mut pending = 0;
-        for slot in &mut self.targets {
+        for slot in &mut self.inventory.targets {
             let Some(target) = *slot else {
                 continue;
             };
@@ -334,17 +360,17 @@ impl Batch {
     }
 
     fn affect(&mut self, station: Station) {
-        self.affected[usize::from(station.wlan)] = Some(station);
+        self.inventory.affected[usize::from(station.wlan)] = Some(station);
     }
 
     fn target(&mut self, target: Target) {
-        self.targets[usize::from(target.station.wlan)] = Some(target);
+        self.inventory.targets[usize::from(target.station.wlan)] = Some(target);
     }
 
     /// All original stations whose admission must remain closed across
     /// this operation, including the RX peer for group-key programming.
     pub fn affected(&self) -> impl Iterator<Item = Station> + '_ {
-        self.affected.iter().flatten().copied()
+        self.inventory.affected.iter().flatten().copied()
     }
 
     /// Verify current topology and operation immediately before execution.
@@ -356,12 +382,12 @@ impl Batch {
         registry: &Registry,
         keys: &Keys<K>,
         bindings: &[Binding],
+        scratch: &mut Inventory,
     ) -> Result<(), Error> {
-        let current = Self::new(registry, keys, self.operation, bindings)?;
+        let current = Batch::new(registry, keys, self.operation, bindings, scratch)?;
         if current.epoch != self.epoch
             || current.phase != self.phase
-            || current.targets != self.targets
-            || current.affected != self.affected
+            || current.inventory != self.inventory
         {
             return Err(Error::Inventory);
         }
@@ -376,11 +402,11 @@ impl Batch {
     /// # Errors
     /// Key state, wrong epoch, failed command or ambiguous publication.
     pub fn execute<K: AsRef<[u8]>, L: Link>(
-        self,
+        &self,
         keys: &mut Keys<K>,
         transport: &mut SessionTransport<'_, L>,
         scratch: &mut [u8; PAYLOAD_LEN],
-    ) -> Result<Receipt, Failure<L::Error>> {
+    ) -> Result<Receipt<'_>, Failure<L::Error>> {
         scratch.fill(0);
         if self.epoch != transport.epoch() || !transport.is_idle() {
             return Err(Failure::State(Error::Inventory));
@@ -411,9 +437,7 @@ impl Batch {
             epoch: self.epoch,
             identity: self.operation.identity(),
             phase: self.phase,
-            stations: self
-                .targets
-                .map(|target| target.map(|target| target.station)),
+            targets: &self.inventory.targets,
         })
     }
 
@@ -434,7 +458,7 @@ impl Batch {
         if material.len() != algorithm.key_bytes() {
             return Err(Failure::State(Error::Geometry));
         }
-        for (index, target) in self.targets.iter().flatten().enumerate() {
+        for (index, target) in self.inventory.targets.iter().flatten().enumerate() {
             target.encode(phase, algorithm, identity.index, material, scratch);
             let result = transport.transact(STATION, Reply::UnifiedResult, scratch);
             let (outcome, reason) = match result {
@@ -469,14 +493,14 @@ impl Batch {
 /// releasing the device control-operation lock or reopening packet admission.
 #[derive(Debug)]
 #[must_use = "commit exact hardware coverage before reopening stations"]
-pub struct Receipt {
+pub struct Receipt<'a> {
     epoch: Epoch,
     identity: Identity,
     phase: Phase,
-    stations: [Option<Station>; STATION_COUNT],
+    targets: &'a [Option<Target>; STATION_COUNT],
 }
 
-impl Receipt {
+impl Receipt<'_> {
     /// Commit all confirmed assignments atomically under the registry lock.
     ///
     /// # Errors
@@ -490,7 +514,7 @@ impl Receipt {
         } else {
             (None, Some(self.identity))
         };
-        for station in self.stations.iter().flatten().copied() {
+        for station in self.targets.iter().flatten().map(|target| target.station) {
             let record = registry.record(station)?;
             if record.data_key() != expected
                 || !matches!(
@@ -501,7 +525,7 @@ impl Receipt {
                 return Err(Error::Coverage);
             }
         }
-        for station in self.stations.into_iter().flatten() {
+        for station in self.targets.iter().flatten().map(|target| target.station) {
             registry.update_key(station, expected, next)?;
         }
         Ok(())

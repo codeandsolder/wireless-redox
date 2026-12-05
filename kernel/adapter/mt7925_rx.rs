@@ -101,6 +101,7 @@ pub(crate) enum ReceiveError {
     Normalize(mac_rx::Error),
     Admission(rx_admission::Error),
     Assembly(rx_admission::AssemblyError),
+    Dispatch(rx_dispatch::Error),
 }
 
 impl From<Error> for ReceiveError {
@@ -128,13 +129,16 @@ type Original = rx_normalize::Owned<CpuPacket, Ranges<FragmentRange<CpuPacket>>>
 
 /// The original unmapped packet plus capture-time security and ordering
 /// evidence. It owns its metadata independently of the RX ring.
-pub(crate) struct Queued {
+pub(crate) struct Queued(KBox<QueuedData>);
+
+struct QueuedData {
     original: Original,
     binding: Binding,
     fragment: Option<rx_fragments::Fragment>,
 }
 
 impl Queued {
+    #[inline(never)]
     fn capture<K>(
         frame: rx_normalize::Frame<'_, '_, CpuPacket>,
         epoch: Epoch,
@@ -167,16 +171,19 @@ impl Queued {
             (binding, fragment)
         };
         let slots = Ranges::allocate(count)?;
+        // Allocate only metadata; the DMA payload stays in its original skb.
+        // Reserve storage before detaching the original packet from the ring.
+        let storage = KBox::new_uninit(GFP_KERNEL)?;
         let original = frame.detach(slots)?;
-        Ok(Self {
+        Ok(Self(storage.write(QueuedData {
             original,
             binding,
             fragment,
-        })
+        })))
     }
 
     pub(crate) fn binding(&self) -> Binding {
-        self.binding
+        self.0.binding
     }
 
     fn part<'data: 'view, 'view>(
@@ -184,20 +191,22 @@ impl Queued {
         slices: &'view mut [&'data [u8]],
     ) -> core::result::Result<Part<'view>, ReceiveError> {
         Ok(Part {
-            binding: self.binding,
+            binding: self.0.binding,
             input: Input {
-                metadata: self.original.metadata(),
-                format: self.original.plan().format(),
-                first_info: self.original.first_info(),
-                bytes: self.original.span(slices)?,
+                metadata: self.0.original.metadata(),
+                format: self.0.original.plan().format(),
+                first_info: self.0.original.first_info(),
+                bytes: self.0.original.span(slices)?,
             },
         })
     }
 }
 
 impl Queued {
+    #[inline(never)]
     fn consume(self, take: &mut impl FnMut(CpuPacket) -> Result) -> Result {
-        let (_, mut ranges) = self.original.into_parts();
+        let data = KBox::into_inner(self.0);
+        let (_, mut ranges) = data.original.into_parts();
         for range in ranges.as_mut().iter_mut().filter_map(Option::take) {
             take(range.fragment.owner)?;
         }
@@ -264,18 +273,18 @@ impl Collector {
     }
 
     fn push(&mut self, packet: Queued) -> core::result::Result<Option<Complete>, ReceiveError> {
-        if packet.binding.boundary().first() {
+        if packet.binding().boundary().first() {
             self.clear();
         }
-        let progress = match self.assembly.push(packet.binding) {
+        let progress = match self.assembly.push(packet.binding()) {
             Ok(progress) => progress,
             Err(error) => {
                 self.clear();
                 return Err(ReceiveError::Assembly(error));
             }
         };
-        if packet.binding.boundary().first() && progress == Progress::Ready {
-            let binding = packet.binding;
+        if packet.binding().boundary().first() && progress == Progress::Ready {
+            let binding = packet.binding();
             self.assembly.clear();
             return Ok(Some(Complete {
                 packets: Packets::Single(packet),
@@ -291,7 +300,7 @@ impl Collector {
         }
         let packets = core::mem::replace(&mut self.packets, KVVec::new());
         self.assembly.clear();
-        let binding = packets.first().ok_or(EINVAL)?.binding;
+        let binding = packets.first().ok_or(EINVAL)?.binding();
         Ok(Some(Complete {
             packets: Packets::Split(packets),
             binding,
@@ -339,13 +348,13 @@ impl Fragments {
                 error: rx_admission::Error::Link,
             });
         }
-        if let Err(error) = packet.binding.check_current(link, tables) {
+        if let Err(error) = packet.binding().check_current(link, tables) {
             return Err(FragmentReject {
                 owner: packet,
                 error,
             });
         }
-        let Some(fragment) = packet.fragment else {
+        let Some(fragment) = packet.0.fragment else {
             return Err(FragmentReject {
                 owner: packet,
                 error: rx_admission::Error::Boundary,
@@ -398,6 +407,7 @@ pub(crate) trait Stage {
     fn finish(self, admitted: Admitted) -> Result<Self::Output>;
 }
 
+#[inline(never)]
 fn with_parts<'a, R>(
     packets: impl Iterator<Item = &'a Queued> + Clone,
     use_parts: impl FnOnce(&[Part<'_>]) -> core::result::Result<R, ReceiveError>,
@@ -405,14 +415,14 @@ fn with_parts<'a, R>(
     let count = packets.clone().count();
     if count == 1
         && let Some(packet) = packets.clone().next()
-        && packet.original.chunk_count() <= 2
+        && packet.0.original.chunk_count() <= 2
     {
         let mut slices = [&[][..]; 2];
         return use_parts(&[packet.part(&mut slices)?]);
     }
     let mut rows = KVVec::with_capacity(count, GFP_KERNEL)?;
     for packet in packets.clone() {
-        rows.push(scratch(packet.original.chunk_count())?, GFP_KERNEL)?;
+        rows.push(scratch(packet.0.original.chunk_count())?, GFP_KERNEL)?;
     }
     let mut parts = KVVec::with_capacity(count, GFP_KERNEL)?;
     for (packet, row) in packets.zip(rows.iter_mut()) {
@@ -421,6 +431,7 @@ fn with_parts<'a, R>(
     use_parts(&parts)
 }
 
+#[inline(never)]
 fn stage_delivery<'a>(
     stage: &mut impl Stage,
     delivery: Delivery<'_>,
@@ -444,6 +455,7 @@ fn stage_delivery<'a>(
 impl Complete {
     /// Called only after any required station-wide reorder. Output staging
     /// stays private until all parts have passed one replay commit.
+    #[inline(never)]
     pub(crate) fn admit<K: AsRef<[u8]>, S: Stage>(
         self,
         link: Link,
@@ -470,6 +482,7 @@ impl Complete {
             {
                 if let Some(delivery) = delivery {
                     let sources = packet
+                        .0
                         .original
                         .fragments()
                         .map(|range| &range.fragment.owner);
@@ -487,6 +500,7 @@ impl Complete {
 }
 
 impl CompleteFragments {
+    #[inline(never)]
     pub(crate) fn admit<K: AsRef<[u8]>, S: Stage>(
         self,
         link: Link,
@@ -519,6 +533,7 @@ impl CompleteFragments {
             if let Some(delivery) = result.delivery {
                 let sources = packets.clone().flat_map(|packet| {
                     packet
+                        .0
                         .original
                         .fragments()
                         .map(|range| &range.fragment.owner)
@@ -560,17 +575,17 @@ pub(crate) trait Owner {
 /// Install one receiver per physical RX stream behind MacSink.
 pub(crate) struct Receiver<O> {
     owner: O,
-    collector: Collector,
+    collector: KBox<Collector>,
     reverse: Option<Link>,
 }
 
 impl<O: Owner> Receiver<O> {
-    pub(crate) fn new(owner: O, limits: Limits) -> Self {
-        Self {
+    pub(crate) fn new(owner: O, limits: Limits) -> Result<Self> {
+        Ok(Self {
             owner,
-            collector: Collector::new(limits),
+            collector: KBox::new(Collector::new(limits), GFP_KERNEL)?,
             reverse: None,
-        }
+        })
     }
 
     /// Call on reset, association teardown, or lost receive continuity.
@@ -579,6 +594,7 @@ impl<O: Owner> Receiver<O> {
         self.reverse = None;
     }
 
+    #[inline(never)]
     fn accept(
         &mut self,
         epoch: Epoch,
@@ -597,7 +613,7 @@ impl<O: Owner> Receiver<O> {
                 Queued::capture(frame, epoch, link, policy, tables)
             })
             .ok_or(rx_admission::Error::Link)??;
-        if queued.fragment.is_some() {
+        if queued.0.fragment.is_some() {
             self.collector.clear();
             self.owner.fragment(queued)?;
             return Ok(None);
@@ -637,6 +653,7 @@ impl<O: Owner> MacRx for Receiver<O> {
         Some(link.addresses)
     }
 
+    #[inline(never)]
     fn data(&mut self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result {
         let result = match ordinary_data(&frame) {
             Ok(true) => self.accept(epoch, frame),

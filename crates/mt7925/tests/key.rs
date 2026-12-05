@@ -5,7 +5,7 @@ use wireless_mac80211::{
     rx_security::{Algorithm, Install, Keys, Phase, Scope, Traffic},
 };
 use wireless_mt7925::{
-    key::{Batch, Binding, Error, Failure, PAYLOAD_LEN},
+    key::{Batch, Binding, Error, Failure, Inventory, PAYLOAD_LEN},
     pci::RingKind,
     session::{Epoch, Event, Session},
     station::{self, Registry},
@@ -137,7 +137,7 @@ impl Link for Mock {
     }
 }
 fn execute(
-    batch: Batch,
+    batch: &Batch<'_>,
     keys: &mut Keys<Vec<u8>>,
     mock: &mut Mock,
     registry: &mut Registry,
@@ -168,7 +168,13 @@ fn all_data_ciphers_match_reference_fields_and_remove_shape() -> Result<(), Erro
         let mut mock = Mock::new(Mode::Accepted);
         assert_eq!(
             execute(
-                Batch::new(&registry, &keys, operation, &[binding])?,
+                &Batch::new(
+                    &registry,
+                    &keys,
+                    operation,
+                    &[binding],
+                    &mut Inventory::new()
+                )?,
                 &mut keys,
                 &mut mock,
                 &mut registry
@@ -221,7 +227,7 @@ fn all_data_ciphers_match_reference_fields_and_remove_shape() -> Result<(), Erro
         let remove = keys.begin_remove(operation.identity())?;
         assert_eq!(
             execute(
-                Batch::new(&registry, &keys, remove, &[binding])?,
+                &Batch::new(&registry, &keys, remove, &[binding], &mut Inventory::new())?,
                 &mut keys,
                 &mut mock,
                 &mut registry
@@ -255,16 +261,28 @@ fn complete_mlo_inventory_and_partial_failure() -> Result<(), Error> {
         let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
         let operation = stage(&mut keys, Algorithm::Ccmp128, 0)?;
         assert!(matches!(
-            Batch::new(&registry, &keys, operation, &[left]),
+            Batch::new(&registry, &keys, operation, &[left], &mut Inventory::new()),
             Err(Error::Inventory)
         ));
         assert!(matches!(
-            Batch::new(&registry, &keys, operation, &[left, left]),
+            Batch::new(
+                &registry,
+                &keys,
+                operation,
+                &[left, left],
+                &mut Inventory::new()
+            ),
             Err(Error::Inventory)
         ));
         let mut mock = Mock::new(mode);
         let result = execute(
-            Batch::new(&registry, &keys, operation, &[right, left])?,
+            &Batch::new(
+                &registry,
+                &keys,
+                operation,
+                &[right, left],
+                &mut Inventory::new(),
+            )?,
             &mut keys,
             &mut mock,
             &mut registry,
@@ -283,10 +301,25 @@ fn complete_mlo_inventory_and_partial_failure() -> Result<(), Error> {
         let retry = keys.reprogram_quiesced(operation.identity())?;
         assert_eq!(keys.fresh_install(retry)?, expected == Phase::Retryable);
         if expected == Phase::Retryable {
-            assert!(Batch::new(&registry, &keys, retry, &[left, right]).is_ok());
+            assert!(
+                Batch::new(
+                    &registry,
+                    &keys,
+                    retry,
+                    &[left, right],
+                    &mut Inventory::new()
+                )
+                .is_ok()
+            );
         } else {
             assert!(matches!(
-                Batch::new(&registry, &keys, retry, &[left, right]),
+                Batch::new(
+                    &registry,
+                    &keys,
+                    retry,
+                    &[left, right],
+                    &mut Inventory::new()
+                ),
                 Err(Error::Reinstall)
             ));
         }
@@ -327,10 +360,11 @@ fn group_key_covers_interface_and_broadcast_alias() -> Result<(), Error> {
         true,
     );
     let operation = stage(&mut keys, Algorithm::Gcmp128, 2)?;
-    let batch = Batch::new(&registry, &keys, operation, &[binding])?;
+    let mut inventory = Inventory::new();
+    let batch = Batch::new(&registry, &keys, operation, &[binding], &mut inventory)?;
     assert_eq!(batch.affected().count(), 3);
     let mut mock = Mock::new(Mode::Accepted);
-    assert_eq!(execute(batch, &mut keys, &mut mock, &mut registry), Ok(()));
+    assert_eq!(execute(&batch, &mut keys, &mut mock, &mut registry), Ok(()));
     assert_eq!(mock.payloads.len(), 2);
     for (payload, station) in mock.payloads.iter().zip([alias, interface]) {
         assert_eq!(u16::from(payload[1]), station.wlan);
@@ -351,7 +385,13 @@ fn one_hardware_key_per_scope_and_no_reinstall() -> Result<(), Error> {
     let mut mock = Mock::new(Mode::Accepted);
     assert_eq!(
         execute(
-            Batch::new(&registry, &keys, operation, &[binding])?,
+            &Batch::new(
+                &registry,
+                &keys,
+                operation,
+                &[binding],
+                &mut Inventory::new()
+            )?,
             &mut keys,
             &mut mock,
             &mut registry
@@ -365,7 +405,7 @@ fn one_hardware_key_per_scope_and_no_reinstall() -> Result<(), Error> {
         return Err(Error::Inventory);
     };
     assert!(matches!(
-        Batch::new(&registry, &keys, second, &[binding]),
+        Batch::new(&registry, &keys, second, &[binding], &mut Inventory::new()),
         Err(Error::MultipleKeys)
     ));
     Ok(())
@@ -394,10 +434,11 @@ fn local_transmit_group_quiesces_all_bss_peers() -> Result<(), Error> {
         bssid: ADDRESS,
         own_mac: 0,
     };
-    let batch = Batch::new(&registry, &keys, operation, &[binding])?;
+    let mut inventory = Inventory::new();
+    let batch = Batch::new(&registry, &keys, operation, &[binding], &mut inventory)?;
     assert_eq!(batch.affected().count(), 3);
     let mut mock = Mock::new(Mode::Accepted);
-    assert_eq!(execute(batch, &mut keys, &mut mock, &mut registry), Ok(()));
+    assert_eq!(execute(&batch, &mut keys, &mut mock, &mut registry), Ok(()));
     assert_eq!(mock.payloads.len(), 1);
     assert_eq!(u16::from(mock.payloads[0][1]), interface.wlan);
     assert_eq!(&mock.payloads[0][12..16], &[1, 0, 0, 0]);
@@ -414,7 +455,7 @@ fn live_mlo_extension_programs_only_new_wcid_and_preserves_replay() -> Result<()
     let mut mock = Mock::new(Mode::Accepted);
     assert_eq!(
         execute(
-            Batch::new(&registry, &keys, operation, &[left])?,
+            &Batch::new(&registry, &keys, operation, &[left], &mut Inventory::new())?,
             &mut keys,
             &mut mock,
             &mut registry
@@ -443,7 +484,13 @@ fn live_mlo_extension_programs_only_new_wcid_and_preserves_replay() -> Result<()
     let mut unpublished = Mock::new(Mode::Unpublished(1));
     assert!(
         execute(
-            Batch::new(&registry, &keys, extension, &[left, right])?,
+            &Batch::new(
+                &registry,
+                &keys,
+                extension,
+                &[left, right],
+                &mut Inventory::new()
+            )?,
             &mut keys,
             &mut unpublished,
             &mut registry
@@ -457,7 +504,13 @@ fn live_mlo_extension_programs_only_new_wcid_and_preserves_replay() -> Result<()
     let extension = keys.begin_extension(identity)?;
     assert_eq!(
         execute(
-            Batch::new(&registry, &keys, extension, &[left, right])?,
+            &Batch::new(
+                &registry,
+                &keys,
+                extension,
+                &[left, right],
+                &mut Inventory::new()
+            )?,
             &mut keys,
             &mut mock,
             &mut registry
