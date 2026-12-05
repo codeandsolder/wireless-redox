@@ -303,7 +303,10 @@ fn discovery_and_scan_transcript() -> TestResult {
         ies: &[],
         flags: 0,
     };
-    let event = checked(report.event(replies::ScanEvent::Aborted, &mut buffer, false))?;
+    let event = checked(report.event(
+        replies::ScanEvent::Aborted,
+        replies::Encoding::new(&mut buffer, 0, false),
+    ))?;
     assert_eq!(buffer[0], u::NL80211_CMD_SCAN_ABORTED);
     assert_eq!(
         event.destination,
@@ -469,7 +472,7 @@ fn key_operations_and_owner_checks() -> TestResult {
         cipher: Some(0x000f_ac04),
         sequence: Some(&[1, 2, 3, 4, 5, 6]),
     };
-    let size = checked(state.encode(&mut reply, false))?;
+    let size = checked(state.encode(replies::Encoding::new(&mut reply, 0, false)))?;
     assert_eq!(reply[0], u::NL80211_CMD_NEW_KEY);
     assert!(size > 4);
     Ok(())
@@ -533,7 +536,7 @@ fn bss_owner_expiry_and_exact_association() -> TestResult {
         use_for: 1,
         cannot_use: 0,
     };
-    assert!(checked(report.encode(&mut output, false))? > 4);
+    assert!(checked(report.encode(replies::Encoding::new(&mut output, 0, false)))? > 4);
     assert_eq!(output[0], u::NL80211_CMD_NEW_SCAN_RESULTS);
     assert!(cache.expire(100_000, None).is_none());
     assert!(cache.view(hold.id(), 100_000).is_some());
@@ -563,15 +566,66 @@ fn multipart_cursor_and_nested_write_failures() -> TestResult {
     checked(attrs.u32(4, 5))?;
     assert_eq!(attrs.len(), 16);
     let mut dump = replies::Dump::new(3);
+    let mut scratch = [0; 32];
     assert_eq!(
-        dump.next(2, 2, |_| Err(Error::MESSAGE_SIZE)),
+        dump.next(
+            2,
+            2,
+            replies::Encoding::new(&mut scratch, 0, false),
+            |_, _| Err(Error::MESSAGE_SIZE),
+            |_| Ok(())
+        ),
         Err(Error::MESSAGE_SIZE)
     );
     assert_eq!(dump.section(), 0);
-    assert_eq!(checked(dump.next(2, 2, |section| Ok(section + 10)))?, 10);
+    assert_eq!(
+        dump.next(
+            2,
+            2,
+            replies::Encoding::new(&mut scratch, 0, false),
+            |_, encoding| replies::protocol_features(encoding),
+            |_| Err(Error::MESSAGE_SIZE)
+        ),
+        Err(Error::MESSAGE_SIZE)
+    );
+    assert_eq!(dump.section(), 0);
+    assert_eq!(
+        checked(dump.next(
+            2,
+            2,
+            replies::Encoding::new(&mut scratch, 0, false),
+            |section, encoding| {
+                assert_eq!(section, 0);
+                replies::protocol_features(encoding)
+            },
+            |_| Ok(())
+        ))?,
+        12
+    );
     assert_eq!(dump.section(), 1);
-    assert_eq!(dump.next(3, 2, |_| Ok(1)), Err(Error::INVALID));
-    assert_eq!(checked(dump.next(2, 2, |section| Ok(section + 10)))?, 11);
+    assert_eq!(
+        dump.next(
+            3,
+            2,
+            replies::Encoding::new(&mut scratch, 0, false),
+            |_, encoding| replies::protocol_features(encoding),
+            |_| Ok(())
+        ),
+        Err(Error::INVALID)
+    );
+    assert_eq!(
+        checked(dump.next(
+            2,
+            2,
+            replies::Encoding::new(&mut scratch, 12, false),
+            |section, encoding| {
+                assert_eq!(section, 1);
+                replies::protocol_features(encoding)
+            },
+            |_| Ok(())
+        ))?,
+        12
+    );
     assert_eq!(dump.after(), Some(2));
     assert!(dump.interrupted(4));
     Ok(())

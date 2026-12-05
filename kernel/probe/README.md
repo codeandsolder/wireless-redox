@@ -349,7 +349,9 @@ kernel/probe/genl-userspace.sh "$GUEST_BZIMAGE" "$PROBE_OUTPUT/wireless_genl_pro
 
 The test checks family registration, original policy introspection, request
 port/sequence identity, multicast, multipart and abandoned dumps, stale
-unicast after port rebinding, privilege scopes and namespace isolation.
+unicast after port rebinding, privilege scopes and namespace isolation. It
+also checks all-network-namespace regulatory multicast from a child namespace
+while ordinary configuration multicast remains namespace-local.
 The executable is restricted to PID 1 of the disposable guest. It uses no
 host module load or physical devices.
 
@@ -369,3 +371,12 @@ compiles with strict warnings and its host-execution guard is tested.
 Live guest ABI qualification and final target modpost remain outstanding;
 the isolated x86 guest build encountered managed compiler-cache/toolchain
 failures. These are not successful live netlink test results.
+
+The regulatory reply ABI migration uses the actual skb tail position for each
+multipart record and the target alignment policy. Cursor advancement follows
+successful outer append. The updated standalone composite was rebuilt on
+patched Wave 7 Linux 6.18.64 ARM64 using the managed compiler wrappers
+(commit bae9c7f7267674c8f597384777b17d0a5b4167dc); its maximum measured
+probe frame remained 2928 bytes. The updated guest harness compiles with
+strict warnings and rejects execution outside guest PID 1; the cross-namespace
+assertions still require a live isolated guest.
