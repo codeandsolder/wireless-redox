@@ -38,6 +38,7 @@ pub(crate) const fn is_command(id: MessageId) -> bool {
             | MessageId::VDEV_UP
             | MessageId::VDEV_STOP
             | MessageId::VDEV_DOWN
+            | MessageId::VDEV_SET_PARAM
     )
 }
 
@@ -486,6 +487,80 @@ pub struct NonTransmitting {
     pub profile_index: u32,
     /// Firmware profile count field.
     pub profile_count: u32,
+}
+
+/// Firmware VDEV TX/RX framing selector (not a TCL descriptor selector).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum DataFormat {
+    /// Original wireless frame.
+    Raw = 0,
+    /// Native Wi-Fi hardware framing.
+    NativeWifi = 1,
+    /// Ethernet offload framing.
+    Ethernet = 2,
+}
+
+impl From<crate::wmi_init::Decap> for DataFormat {
+    fn from(decap: crate::wmi_init::Decap) -> Self {
+        match decap {
+            crate::wmi_init::Decap::Raw => Self::Raw,
+            crate::wmi_init::Decap::NativeWifi => Self::NativeWifi,
+        }
+    }
+}
+
+/// Typed VDEV parameter values used by common interface configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Parameter {
+    /// RTS threshold in bytes, or the firmware's disabled sentinel.
+    RtsThreshold(u32),
+    /// Configured number of spatial streams.
+    SpatialStreams(core::num::NonZeroU8),
+    /// TX encapsulation format.
+    TxEncap(DataFormat),
+    /// RX decapsulation format.
+    RxDecap(DataFormat),
+}
+
+impl Parameter {
+    const fn record(self) -> (u32, u32) {
+        match self {
+            Self::RtsThreshold(value) => (1, value),
+            Self::SpatialStreams(value) => (34, value.get() as u32),
+            Self::TxEncap(format) => (48, format as u32),
+            Self::RxDecap(format) => (91, format as u32),
+        }
+    }
+}
+
+/// Publish one parameter for an exact interface incarnation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SetParam {
+    /// Host interface incarnation and firmware destination.
+    pub target: VifTarget,
+    /// Typed firmware parameter and value.
+    pub parameter: Parameter,
+}
+
+impl SetParam {
+    /// Encode the fixed WMI parameter command including its message header.
+    #[must_use = "publish the complete parameter command"]
+    pub fn encode(self) -> [u8; 20] {
+        let (id, value) = self.parameter.record();
+        let mut out = [0; 20];
+        words(
+            &mut out,
+            &[
+                MessageId::VDEV_SET_PARAM.get(),
+                tlv(Tag(95), 12),
+                self.target.vdev,
+                id,
+                value,
+            ],
+        );
+        out
+    }
 }
 
 /// Parameters for bringing a virtual device up.

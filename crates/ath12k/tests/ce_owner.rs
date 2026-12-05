@@ -4741,7 +4741,7 @@ fn monitor_filter_is_owned_by_ce_publication_and_exact_up_monitor_vdev() -> Resu
     );
     publish_vdev_up(&mut transport, owner)?;
     let other = check(transport.allocate_vdev())?;
-    let create = check(transport.prepare_vdev(monitor_create(other)?, None))?;
+    let create = check(transport.prepare_vdev(vdev_create(other), None))?;
     check(transport.published(create.into_reservation(), None))?;
     let start = check(transport.prepare_vdev(vdev_start(other), None))?;
     check(transport.published(start.into_reservation(), None))?;
@@ -4774,7 +4774,7 @@ fn monitor_filter_is_owned_by_ce_publication_and_exact_up_monitor_vdev() -> Resu
     assert!(check(transport.prepare_monitor(capture))?.is_none());
     assert_eq!(
         transport.prepare_monitor(MonitorMode::Capture(other)).err(),
-        Some(Error::MonitorOwned)
+        Some(Error::Vdev(VdevError::WrongPhase))
     );
     assert_eq!(
         transport.prepare_vdev(Command::Delete(owner), None).err(),
@@ -4794,9 +4794,9 @@ fn monitor_filter_is_owned_by_ce_publication_and_exact_up_monitor_vdev() -> Resu
     );
     check(transport.published(disabled.into_reservation(), None))?;
     assert_eq!(transport.monitor_mode(), Some(MonitorMode::Disabled));
-    let second = check(transport.prepare_monitor(MonitorMode::Capture(other)))?.ok_or("second")?;
+    let second = check(transport.prepare_monitor(capture))?.ok_or("second")?;
     check(transport.published(second.into_reservation(), None))?;
-    assert_eq!(transport.monitor_mode(), Some(MonitorMode::Capture(other)));
+    assert_eq!(transport.monitor_mode(), Some(capture));
     Ok(())
 }
 
@@ -4974,3 +4974,6 @@ fn monitor_route_is_invalidated_only_at_successful_vdev_ce_doorbell() -> Result<
     );
     Ok(())
 }
+
+#[path = "support/monitor_control.rs"]
+mod monitor_control_cases;

@@ -11,7 +11,9 @@
 
 use crate::{
     transport::{BootIdentity, Radio, VifTarget},
-    wmi_vdev::{self, Create, Event, Simple, Start, StartKind, Started, Up},
+    wmi_vdev::{
+        self, Create, DataFormat, Event, Parameter, SetParam, Simple, Start, StartKind, Started, Up,
+    },
 };
 use core::num::NonZeroU64;
 
@@ -76,6 +78,8 @@ pub enum Command<'a> {
     Start(Start<'a>),
     /// Bring a started virtual device up.
     Up(Up),
+    /// Set a typed parameter without changing the VDEV phase.
+    SetParam(SetParam),
     /// Bring the virtual device down without deleting it.
     Down(VifTarget),
     /// Stop the virtual device.
@@ -98,6 +102,7 @@ impl Command<'_> {
             Self::Create(command) => command.target,
             Self::Start(command) => command.target,
             Self::Up(command) => command.target,
+            Self::SetParam(command) => command.target,
             Self::Down(target) | Self::Stop(target) | Self::Delete(target) => target,
         }
     }
@@ -119,6 +124,9 @@ impl Command<'_> {
                 }),
                 Phase::Up,
             ) => Ok((phase, Expected::Start { restart: true })),
+            (Self::SetParam(_), Phase::Created | Phase::Started | Phase::Up) => {
+                Ok((phase, Expected::None))
+            }
             (Self::Up(_), Phase::Started | Phase::Up) => Ok((Phase::Up, Expected::None)),
             (Self::Down(_), Phase::Up | Phase::Started) => Ok((Phase::Started, Expected::None)),
             (Self::Down(_), Phase::StoppedUp | Phase::Created) => {
@@ -142,6 +150,7 @@ impl Command<'_> {
             Self::Create(command) => Ok(command.write(dst)?),
             Self::Start(command) => Ok(command.write(dst)?),
             Self::Up(command) => copy(dst, &command.encode()?),
+            Self::SetParam(command) => copy(dst, &command.encode()),
             Self::Down(target) => copy(dst, &Simple::Down.encode(target)),
             Self::Stop(target) => copy(dst, &Simple::Stop.encode(target)),
             Self::Delete(target) => copy(dst, &Simple::Delete.encode(target)),
@@ -177,6 +186,7 @@ pub struct Prepared {
 struct Pending {
     next: Phase,
     kind: Option<wmi_vdev::Kind>,
+    parameter: Option<Parameter>,
     expected: Expected,
     published: bool,
 }
@@ -194,6 +204,47 @@ pub enum Completion {
     Deleted,
 }
 
+/// Last successfully published common VDEV parameter values.
+/// Unknown values are not inferred from firmware defaults.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Parameters {
+    tx: Option<DataFormat>,
+    rx: Option<DataFormat>,
+    nss: Option<core::num::NonZeroU8>,
+    rts: Option<u32>,
+}
+
+impl Parameters {
+    const fn new() -> Self {
+        Self {
+            tx: None,
+            rx: None,
+            nss: None,
+            rts: None,
+        }
+    }
+
+    /// Whether this exact value has been published for this VDEV.
+    #[must_use = "use the committed parameter values, not pending intent"]
+    pub fn contains(self, parameter: Parameter) -> bool {
+        match parameter {
+            Parameter::TxEncap(value) => self.tx == Some(value),
+            Parameter::RxDecap(value) => self.rx == Some(value),
+            Parameter::SpatialStreams(value) => self.nss == Some(value),
+            Parameter::RtsThreshold(value) => self.rts == Some(value),
+        }
+    }
+
+    const fn publish(&mut self, parameter: Parameter) {
+        match parameter {
+            Parameter::TxEncap(value) => self.tx = Some(value),
+            Parameter::RxDecap(value) => self.rx = Some(value),
+            Parameter::SpatialStreams(value) => self.nss = Some(value),
+            Parameter::RtsThreshold(value) => self.rts = Some(value),
+        }
+    }
+}
+
 /// One VIF incarnation. Construct a new lane only for a newly allocated
 /// incarnation, not to reset a faulted or in-flight firmware VDEV.
 #[derive(Debug)]
@@ -202,6 +253,7 @@ pub struct Lane {
     phase: Phase,
     kind: Option<wmi_vdev::Kind>,
     serial: u64,
+    parameters: Parameters,
     pending: Option<Pending>,
 }
 
@@ -214,6 +266,7 @@ impl Lane {
             phase: Phase::Vacant,
             kind: None,
             serial: 0,
+            parameters: Parameters::new(),
             pending: None,
         }
     }
@@ -228,6 +281,12 @@ impl Lane {
     #[must_use = "inspect the committed phase"]
     pub const fn phase(&self) -> Phase {
         self.phase
+    }
+
+    /// Published common parameter values for this VDEV.
+    #[must_use = "distinguish published parameters from reserved commands"]
+    pub const fn parameters(&self) -> Parameters {
+        self.parameters
     }
 
     /// Whether a command is reserved or awaiting its response.
@@ -246,6 +305,11 @@ impl Lane {
         if self.busy() {
             return Err(Error::Busy);
         }
+        if let Command::Create(create) = command
+            && self.kind.is_some_and(|kind| kind != create.kind)
+        {
+            return Err(Error::WrongPhase);
+        }
         let (next, expected) = command.transition(self.phase)?;
         let serial = self
             .serial
@@ -262,6 +326,10 @@ impl Lane {
             next,
             kind: match command {
                 Command::Create(create) => Some(create.kind),
+                _ => None,
+            },
+            parameter: match command {
+                Command::SetParam(command) => Some(command.parameter),
                 _ => None,
             },
             expected,
@@ -301,6 +369,9 @@ impl Lane {
             if let Some(kind) = pending.kind {
                 self.kind = Some(kind);
             }
+            if let Some(parameter) = pending.parameter {
+                self.parameters.publish(parameter);
+            }
             None
         } else {
             pending.published = true;
@@ -316,6 +387,7 @@ impl Lane {
             phase: self.phase,
             kind: self.kind,
             serial: self.serial,
+            parameters: self.parameters,
             pending: self.pending,
         };
         next.advance(pending, publish);
@@ -461,6 +533,29 @@ impl Registry {
         Ok(target)
     }
 
+    fn monitor_reserved(&self, except: Option<VifTarget>) -> bool {
+        self.slots.iter().flatten().any(|lane| {
+            Some(lane.target) != except
+                && (lane.kind == Some(wmi_vdev::Kind::Monitor)
+                    || lane
+                        .pending
+                        .is_some_and(|pending| pending.kind == Some(wmi_vdev::Kind::Monitor)))
+        })
+    }
+
+    pub(crate) fn allocate_monitor(
+        &mut self,
+        radio: Radio,
+        limit: u32,
+    ) -> Result<VifTarget, Error> {
+        if self.monitor_reserved(None) {
+            return Err(Error::Busy);
+        }
+        let target = self.allocate(radio, limit)?;
+        self.lane_mut(target)?.kind = Some(wmi_vdev::Kind::Monitor);
+        Ok(target)
+    }
+
     fn index(vdev: u32) -> Result<usize, Error> {
         let index = usize::try_from(vdev).map_err(|_| Error::WrongTarget)?;
         if index >= CAPACITY {
@@ -491,6 +586,21 @@ impl Registry {
         })
     }
 
+    pub(crate) fn monitor_state(
+        &self,
+        target: VifTarget,
+    ) -> Result<(State, Option<Ticket>, Parameters), Error> {
+        let lane = self.lane(target)?;
+        if lane.kind != Some(wmi_vdev::Kind::Monitor) {
+            return Err(Error::WrongPhase);
+        }
+        let awaiting = lane
+            .pending
+            .filter(|pending| pending.published)
+            .and_then(|_| lane.pending_ticket());
+        Ok((self.state(target)?, awaiting, lane.parameters()))
+    }
+
     pub(crate) fn check_monitor(&self, target: VifTarget) -> Result<(), Error> {
         let lane = self.lane(target)?;
         if lane.busy() {
@@ -519,6 +629,13 @@ impl Registry {
         command: Command<'_>,
         dst: &mut [u8],
     ) -> Result<Prepared, Error> {
+        self.lane(command.target())?;
+        if let Command::Create(create) = command
+            && create.kind == wmi_vdev::Kind::Monitor
+            && self.monitor_reserved(Some(create.target))
+        {
+            return Err(Error::Busy);
+        }
         self.lane_mut(command.target())?.prepare(command, dst)
     }
 

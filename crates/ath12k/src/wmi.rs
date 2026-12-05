@@ -49,6 +49,8 @@ impl MessageId {
     pub const VDEV_STOP: Self = Self(0x5006);
     /// Bring a firmware virtual device down.
     pub const VDEV_DOWN: Self = Self(0x5007);
+    /// Set a VDEV parameter.
+    pub const VDEV_SET_PARAM: Self = Self(0x5008);
     /// Virtual-device start or restart response event.
     pub const VDEV_STARTED: Self = Self(0x5001);
     /// Virtual-device stop response event.

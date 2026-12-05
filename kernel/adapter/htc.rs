@@ -458,6 +458,16 @@ impl<P: Protocol> Controller<P> {
         self.prepare_htt_publication(Ticket::Monitor, |transport| transport.prepare_monitor(mode))
     }
 
+    /// Do not restore status over another interface's capture ownership.
+    pub(crate) fn prepare_monitor_restore(
+        &self,
+        target: VifTarget,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        self.prepare_htt_publication(Ticket::Monitor, |transport| {
+            transport.prepare_monitor_restore(target)
+        })
+    }
+
     fn prepare_htt_publication(
         &self,
         identify: fn(ControlTicket) -> Ticket,
@@ -542,6 +552,27 @@ impl<P: Protocol> Controller<P> {
             self.admission()?;
             Ok(ingress.transport_mut()?.allocate_vdev()?)
         })
+    }
+
+    pub(crate) fn allocate_monitor(&self) -> core::result::Result<VifTarget, PrepareError> {
+        self.shared.peers.with_peers(|peers| {
+            peers
+                .ok_or(transport::Error::PeerRegistryRequired)?
+                .device_for_boot(self.shared.boot)
+                .map_err(transport::Error::Peer)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            Ok(ingress.transport_mut()?.allocate_monitor()?)
+        })
+    }
+
+    pub(crate) fn monitor_snapshot(
+        &self,
+        target: VifTarget,
+    ) -> core::result::Result<wireless_ath12k::monitor_control::Snapshot, PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.monitor_snapshot(target)?)
     }
 
     pub(crate) fn vdev_state(
@@ -765,6 +796,41 @@ impl<P: Protocol> Controller<P> {
                 )))
             }
         }
+    }
+
+    /// Retry retirement of an unmapped reservation returned by a failed
+    /// preparation. This remains available after admission closes.
+    pub(crate) fn cancel_unmapped(
+        &self,
+        reservation: Reservation,
+    ) -> core::result::Result<(), RetirementError> {
+        self.shared
+            .peers
+            .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers))
+    }
+
+    /// Check the published response identity and expire it under the same
+    /// ingress lock. A completion winning the timeout race is not a fault.
+    pub(crate) fn monitor_timeout(
+        &self,
+        ticket: vdev::Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> {
+        {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            if ingress
+                .transport_mut()?
+                .monitor_snapshot(ticket.target())
+                .map_err(htc_ingress::Error::Transport)?
+                .awaiting
+                != Some(ticket)
+            {
+                return Ok(false);
+            }
+            ingress.vdev_timeout(ticket)?;
+        }
+        self.report_fault(Fault::VdevTimeout(ticket));
+        Ok(true)
     }
 
     /// Fault only the exact published control operation that timed out.
