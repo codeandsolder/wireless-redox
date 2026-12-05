@@ -7,7 +7,7 @@ use core::{
 use wireless_ieee80211::qos::Tid;
 use wireless_mac80211::tx_scheduler::{
     Ac, Cancel, Completion, Dispatch, Error, Limits, OwnerId, OwnerKind, OwnerSlot, PacketSlot,
-    Policy, QueueId, QueueKey, QueueSlot, Scheduler, Selection, StopReason, Ticket, Traffic, Wmm,
+    Policy, QueueId, QueueKey, QueueSlot, Receipt, Scheduler, Selection, StopReason, Traffic, Wmm,
     estimate_us,
 };
 
@@ -77,15 +77,15 @@ fn next<P>(scheduler: &mut TestScheduler<P>, ac: Ac) -> Result<Option<QueueId>, 
 fn arm<P: Debug>(
     scheduler: &mut TestScheduler<P>,
     dispatch: Dispatch<P>,
-) -> Result<(P, Ticket), String> {
+) -> Result<(P, Receipt), String> {
     let (packet, ticket) = dispatch.into_parts();
-    check(scheduler.arm(ticket))?;
-    Ok((packet, ticket))
+    let receipt = check(scheduler.arm(ticket))?;
+    Ok((packet, receipt))
 }
 
 fn terminal<P, Q>(
     scheduler: &mut TestScheduler<P>,
-    (packet, ticket): (Q, Ticket),
+    (packet, ticket): (Q, Receipt),
     outcome: Completion,
     now: u64,
 ) -> Result<Q, String> {
@@ -200,7 +200,7 @@ fn shared_peer_ac_credits_and_exact_terminal_retirement() -> Result<(), String> 
         check(scheduler.return_queue(q0, 1_000_000))?;
         assert!(!scheduler.start_round(Ac::BestEffort));
         assert_eq!(
-            terminal(scheduler, p1, Completion::Transmitted(125), 1_000_010)?,
+            terminal(scheduler, p1, Completion::Measured(125), 1_000_010)?,
             10
         );
         assert_eq!(
@@ -214,7 +214,7 @@ fn shared_peer_ac_credits_and_exact_terminal_retirement() -> Result<(), String> 
             20
         );
         assert_eq!(
-            terminal(scheduler, p0, Completion::Transmitted(200), 1_000_010)?,
+            terminal(scheduler, p0, Completion::Measured(200), 1_000_010)?,
             0
         );
         assert_eq!(scheduler.total_pending_us(), 0);
@@ -557,7 +557,7 @@ fn owned_storage_moves_and_retires_without_reallocating() -> Result<(), String> 
     assert!(scheduler.start_round(Ac::BestEffort));
     assert_eq!(next(&mut scheduler, Ac::BestEffort)?, Some(explicit));
     let (packet, ticket) = check(scheduler.reserve(explicit, |_| 80))?.into_parts();
-    check(scheduler.arm(ticket))?;
+    let receipt = check(scheduler.arm(ticket))?;
     // The entire scheduler can be moved into a lock or enclosing runtime.
     let mut slot = Some(*scheduler);
     assert_eq!(Scheduler::take_empty(&mut slot).err(), Some(Error::Busy));
@@ -565,7 +565,7 @@ fn owned_storage_moves_and_retires_without_reallocating() -> Result<(), String> 
     check(scheduler.close_owner(owner))?;
     check(scheduler.return_queue(explicit, 101))?;
     assert_eq!(scheduler.retire_queue(explicit), Err(Error::Busy));
-    check(scheduler.complete(ticket, Completion::Unmeasured, 102))?;
+    check(scheduler.complete(receipt, Completion::Unmeasured, 102))?;
     assert_eq!(packet.as_ptr(), address);
     check(scheduler.retire_queue(explicit))?;
     check(scheduler.retire_queue(legacy))?;
@@ -585,7 +585,7 @@ fn owned_storage_moves_and_retires_without_reallocating() -> Result<(), String> 
         packets,
     ))?;
     assert_eq!(
-        replacement.complete(ticket, Completion::Unmeasured, 103),
+        replacement.complete(receipt, Completion::Unmeasured, 103),
         Err(Error::Stale)
     );
     Ok(())
@@ -604,11 +604,7 @@ fn checked_publication_rollback_and_terminal_credit() -> Result<(), String> {
         let (packet, ticket) = check(scheduler.reserve(q, |_| 80))?.into_parts();
         assert_eq!(scheduler.total_pending_us(), 80);
         check(scheduler.validate_publication(ticket))?;
-        assert_eq!(
-            scheduler.complete(ticket, Completion::Unmeasured, 100),
-            Err(Error::Busy)
-        );
-        check(scheduler.arm(ticket))?;
+        let receipt = check(scheduler.arm(ticket))?;
         assert_eq!(scheduler.arm(ticket), Err(Error::Busy));
         // A possibly visible descriptor must keep the original owner/credit.
         let rejected = scheduler
@@ -619,13 +615,24 @@ fn checked_publication_rollback_and_terminal_credit() -> Result<(), String> {
         assert_eq!(rejected.packet.as_ptr(), address);
         assert_eq!(scheduler.total_pending_us(), 80);
         // Definite pre-doorbell rollback retains the pending reservation.
-        check(scheduler.rollback_unpublished(ticket))?;
-        assert_eq!(scheduler.rollback_unpublished(ticket), Err(Error::Busy));
+        assert_eq!(check(scheduler.rollback_unpublished(receipt))?, ticket);
+        assert_eq!(scheduler.rollback_unpublished(receipt), Err(Error::Busy));
         assert_eq!(scheduler.total_pending_us(), 80);
         assert_eq!(
-            scheduler.complete(ticket, Completion::Unmeasured, 102),
+            scheduler.complete(receipt, Completion::Unmeasured, 102),
             Err(Error::Busy)
         );
+        // Retry the same reservation without losing its pending charge.
+        // Old physical publication attempts cannot retire or roll back the new one.
+        let second = check(scheduler.arm(ticket))?;
+        assert_ne!(receipt, second);
+        assert_eq!(
+            scheduler.complete(receipt, Completion::Measured(100), 102),
+            Err(Error::Stale)
+        );
+        assert_eq!(scheduler.rollback_unpublished(receipt), Err(Error::Stale));
+        assert_eq!(scheduler.total_pending_us(), 80);
+        assert_eq!(check(scheduler.rollback_unpublished(second))?, ticket);
         assert_eq!(
             check(scheduler.cancel(ticket, rejected.packet, Cancel::Requeue, 103))?,
             None
@@ -635,7 +642,7 @@ fn checked_publication_rollback_and_terminal_credit() -> Result<(), String> {
         assert_ne!(ticket, retry);
         assert_eq!(packet.as_ptr(), address);
         assert_eq!(scheduler.arm(ticket), Err(Error::Stale));
-        check(scheduler.arm(retry))?;
+        let retry = check(scheduler.arm(retry))?;
         check(scheduler.close_owner(owner))?;
         check(scheduler.return_queue(q, 104))?;
         assert_eq!(scheduler.retire_queue(q), Err(Error::Busy));
@@ -644,11 +651,103 @@ fn checked_publication_rollback_and_terminal_credit() -> Result<(), String> {
         assert_eq!(scheduler.total_pending_us(), 0);
         assert_eq!(check(scheduler.airtime(owner, Ac::BestEffort))?.tx_us, 0);
         assert_eq!(
-            scheduler.complete(retry, Completion::Transmitted(80), 105),
+            scheduler.complete(retry, Completion::Measured(80), 105),
             Err(Error::Stale)
         );
         assert_eq!(check(scheduler.airtime(owner, Ac::BestEffort))?.tx_us, 0);
         assert_eq!(packet.as_ptr(), address);
+        check(scheduler.retire_queue(q))?;
+        check(scheduler.retire_owner(owner))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn batch_arming_is_atomic_and_qualified_per_original_packet() -> Result<(), String> {
+    with_scheduler(11, |scheduler| {
+        let owner = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let q = queue(scheduler, owner, 0, 0)?;
+        for packet in 0..3 {
+            check(scheduler.enqueue(q, packet, 100))?;
+        }
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q));
+        let (p0, t0) = check(scheduler.reserve(q, |_| 32))?.into_parts();
+        let (p1, t1) = check(scheduler.reserve(q, |_| 32))?.into_parts();
+        let (p2, t2) = check(scheduler.reserve(q, |_| 32))?.into_parts();
+        let mut output = [None; 3];
+        assert_eq!(
+            scheduler.arm_batch(&[t0, t1, t2], &mut output[..2]),
+            Err(Error::Full)
+        );
+        assert_eq!(
+            scheduler.arm_batch(&[t0, t1, t0], &mut output),
+            Err(Error::Busy)
+        );
+        assert_eq!(output, [None; 3]);
+        assert_eq!(scheduler.total_pending_us(), 96);
+        assert_eq!(check(scheduler.queue_state(q))?.outstanding, 3);
+
+        // A foreign already-armed packet is never affected by a batch failure.
+        let prior = check(scheduler.arm(t2))?;
+        assert_eq!(
+            scheduler.arm_batch(&[t0, t1, t2], &mut output),
+            Err(Error::Busy)
+        );
+        assert_eq!(output, [None; 3]);
+        output[1] = Some(prior);
+        assert_eq!(
+            scheduler.arm_batch(&[t0, t1], &mut output),
+            Err(Error::Invalid)
+        );
+        assert_eq!(output, [None, Some(prior), None]);
+        assert_eq!(check(scheduler.rollback_unpublished(prior))?, t2);
+        output[1] = None;
+        check(scheduler.arm_batch(&[t0, t1, t2], &mut output))?;
+        let [Some(r0), Some(r1), Some(r2)] = output else {
+            return Err("missing armed receipt".into());
+        };
+        assert_ne!(prior, r2);
+        assert_eq!(
+            scheduler.complete(prior, Completion::Unmeasured, 101),
+            Err(Error::Stale)
+        );
+        assert_eq!(scheduler.total_pending_us(), 96);
+        assert_eq!(scheduler.rollback_unpublished(prior), Err(Error::Stale));
+
+        // One original skb may have several descriptors, but its AQL
+        // charge is retained until its single terminal retirement.
+        check(scheduler.complete(r1, Completion::Measured(45), 102))?;
+        assert_eq!(scheduler.total_pending_us(), 64);
+        assert_eq!(
+            scheduler.complete(r1, Completion::Measured(45), 103),
+            Err(Error::Stale)
+        );
+        assert_eq!(check(scheduler.airtime(owner, Ac::BestEffort))?.tx_us, 45);
+
+        // If a checked producer rejects before visibility, its exact
+        // owners can be rolled back even after a concurrent stop.
+        check(scheduler.stop_queue(q, StopReason::Driver, true, 104))?;
+        assert_eq!(check(scheduler.rollback_unpublished(r2))?, t2);
+        assert_eq!(check(scheduler.rollback_unpublished(r0))?, t0);
+        assert_eq!(check(scheduler.cancel(t2, p2, Cancel::Requeue, 104))?, None);
+        assert_eq!(check(scheduler.cancel(t0, p0, Cancel::Requeue, 104))?, None);
+        assert_eq!(scheduler.total_pending_us(), 0);
+        assert_eq!(p1, 1);
+        check(scheduler.return_queue(q, 104))?;
+        assert!(!scheduler.start_round(Ac::BestEffort));
+        check(scheduler.stop_queue(q, StopReason::Driver, false, 105))?;
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q));
+        for expected in [0, 2] {
+            let dispatch = check(scheduler.reserve(q, |_| 0))?;
+            assert_eq!(
+                cancel(scheduler, dispatch, Cancel::Return, 106)?,
+                Some(expected)
+            );
+        }
+        check(scheduler.return_queue(q, 106))?;
+        check(scheduler.close_owner(owner))?;
         check(scheduler.retire_queue(q))?;
         check(scheduler.retire_owner(owner))?;
         Ok(())

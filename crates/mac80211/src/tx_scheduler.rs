@@ -18,7 +18,7 @@ mod storage;
 pub use policy::{Ac, Limits, Policy, Priority, Wmm, effective_deficit, estimate_us};
 pub use storage::{
     Airtime, Dispatch, OwnerId, OwnerKind, OwnerSlot, PacketSlot, QueueId, QueueKey, QueueSlot,
-    StopReason, Ticket, Traffic,
+    Receipt, StopReason, Ticket, Traffic,
 };
 
 use core::{
@@ -96,8 +96,9 @@ pub struct QueueState {
 /// Terminal outcome; only terminal driver receipts may produce this.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Completion {
-    /// Actual measured TX airtime (including retries if reported).
-    Transmitted(u32),
+    /// Actual measured TX airtime (including retries if reported),
+    /// independent of ACK status.
+    Measured(u32),
     /// Terminal release (including drop or fenced reclaim) without measured
     /// airtime. This is neither ACK nor transmission evidence.
     Unmeasured,
@@ -738,6 +739,7 @@ where
             queue: id,
             estimate,
             phase: FlightPhase::Reserved,
+            attempt: 0,
         };
         let PacketState::Queued(packet) =
             core::mem::replace(&mut self.packets[slot].state, PacketState::Flight(flight))
@@ -765,14 +767,26 @@ where
         }
     }
 
-    /// Validate a staged receipt without arming it. A physical batch must
-    /// validate every receipt under the same serialization domain before
-    /// arming, and must not let stop/close race the producer update.
+    fn armed_flight(&self, receipt: Receipt) -> Result<Flight, Error> {
+        let flight = self.flight(receipt.ticket, FlightPhase::Armed)?;
+        if flight.attempt != receipt.attempt.get() {
+            return Err(Error::Stale);
+        }
+        Ok(flight)
+    }
+
+    /// Validate a staged reservation without arming it. This is a snapshot,
+    /// not permission to publish: the caller must still arm the original
+    /// ticket under the same serialization domain as the producer update.
+    /// Use `arm_batch` for atomic batch arming.
     ///
     /// # Errors
-    /// Stale, already armed, or admission stopped since reservation.
+    /// Stale, already armed, attempt exhaustion or admission stopped since reservation.
     pub fn validate_publication(&self, ticket: Ticket) -> Result<(), Error> {
         let flight = self.flight(ticket, FlightPhase::Reserved)?;
+        if flight.attempt == u64::MAX {
+            return Err(Error::Exhausted);
+        }
         let index = self.queue_index(flight.queue)?;
         let (_, ac) = self.domain(index)?;
         let queue = &self.queues[index];
@@ -787,14 +801,63 @@ where
     /// multi-descriptor skb has one receipt, not one per segment.
     ///
     /// # Errors
-    /// Stale, already armed, or admission stopped since reservation.
-    pub fn arm(&mut self, ticket: Ticket) -> Result<(), Error> {
+    /// Stale, already armed, attempt exhaustion or admission stopped since reservation.
+    pub fn arm(&mut self, ticket: Ticket) -> Result<Receipt, Error> {
         self.validate_publication(ticket)?;
         let flight = self.flight(ticket, FlightPhase::Reserved)?;
+        let attempt = flight
+            .attempt
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
         self.packets[ticket.0.index].state = PacketState::Flight(Flight {
             phase: FlightPhase::Armed,
+            attempt: attempt.get(),
             ..flight
         });
+        Ok(Receipt { ticket, attempt })
+    }
+
+    /// Arm a complete physical publication batch under one scheduler lock.
+    ///
+    /// The caller supplies one reservation per original packet (not per
+    /// descriptor) and empty receipt storage. Nothing may become visible
+    /// to the physical producer until the whole batch has been armed.
+    /// On any failure, including repeated reservations, all arms created
+    /// by this call are undone and the output remains empty. The original
+    /// packet owners, reserved capacity, FIFO order and AQL charges are
+    /// unchanged. Attempts used during rollback are never reused.
+    /// # Errors
+    /// Full for insufficient output; Invalid for occupied output slots;
+    /// otherwise the first failed reservation's publication error.
+    pub fn arm_batch(
+        &mut self,
+        tickets: &[Ticket],
+        output: &mut [Option<Receipt>],
+    ) -> Result<(), Error> {
+        let slots = output.get_mut(..tickets.len()).ok_or(Error::Full)?;
+        if slots.iter().any(Option::is_some) {
+            return Err(Error::Invalid);
+        }
+        for (index, &ticket) in tickets.iter().enumerate() {
+            match self.arm(ticket) {
+                Ok(receipt) => slots[index] = Some(receipt),
+                Err(error) => {
+                    // This call is serialized, has not published anything,
+                    // and created each receipt in this prefix itself. No
+                    // caller can have retired or replaced any of its flights.
+                    for slot in &mut slots[..index] {
+                        if let Some(receipt) = slot.take()
+                            && let PacketState::Flight(flight) =
+                                &mut self.packets[receipt.ticket.0.index].state
+                        {
+                            flight.phase = FlightPhase::Reserved;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -806,13 +869,13 @@ where
     ///
     /// # Errors
     /// Stale or not armed; state and airtime remain unchanged.
-    pub fn rollback_unpublished(&mut self, ticket: Ticket) -> Result<(), Error> {
-        let flight = self.flight(ticket, FlightPhase::Armed)?;
-        self.packets[ticket.0.index].state = PacketState::Flight(Flight {
+    pub fn rollback_unpublished(&mut self, receipt: Receipt) -> Result<Ticket, Error> {
+        let flight = self.armed_flight(receipt)?;
+        self.packets[receipt.ticket.0.index].state = PacketState::Flight(Flight {
             phase: FlightPhase::Reserved,
             ..flight
         });
-        Ok(())
+        Ok(receipt.ticket)
     }
 
     fn retire_flight(&mut self, flight: Flight) -> Result<usize, Error> {
@@ -912,11 +975,16 @@ where
     ///
     /// # Errors
     /// Stale or not armed; no packet ownership or credit is changed.
-    pub fn complete(&mut self, ticket: Ticket, outcome: Completion, now: u64) -> Result<(), Error> {
-        let flight = self.flight(ticket, FlightPhase::Armed)?;
+    pub fn complete(
+        &mut self,
+        receipt: Receipt,
+        outcome: Completion,
+        now: u64,
+    ) -> Result<(), Error> {
+        let flight = self.armed_flight(receipt)?;
         let index = self.retire_flight(flight)?;
-        self.release_slot(ticket.0.index);
-        if let Completion::Transmitted(tx_us) = outcome
+        self.release_slot(receipt.ticket.0.index);
+        if let Completion::Measured(tx_us) = outcome
             && let Some(key) = self.queues[index].key
             && let Some(ac) = self.queues[index].ac
         {

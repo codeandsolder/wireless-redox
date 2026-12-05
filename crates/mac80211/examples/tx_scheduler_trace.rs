@@ -10,7 +10,7 @@ use std::{
 use wireless_ieee80211::qos::Tid;
 use wireless_mac80211::tx_scheduler::{
     Ac, Completion, Error, Limits, OwnerId, OwnerKind, OwnerSlot, PacketSlot, Policy, QueueId,
-    QueueKey, QueueSlot, Scheduler, Selection, Ticket, Traffic, Wmm, estimate_us,
+    QueueKey, QueueSlot, Receipt, Scheduler, Selection, Traffic, Wmm, estimate_us,
 };
 
 const PEERS: usize = 3;
@@ -39,7 +39,7 @@ struct Trace {
     scheduler: TraceScheduler,
     owners: Vec<OwnerId>,
     queues: Vec<QueueId>,
-    pending: Vec<(u32, Ticket)>,
+    pending: Vec<(u32, Receipt)>,
 }
 
 impl Trace {
@@ -160,8 +160,8 @@ impl Trace {
                 };
                 write!(out, " d{}", packet.packet())?;
                 let (packet, ticket) = packet.into_parts();
-                check(self.scheduler.arm(ticket))?;
-                self.pending.push((packet, ticket));
+                let receipt = check(self.scheduler.arm(ticket))?;
+                self.pending.push((packet, receipt));
             }
             check(self.scheduler.return_queue(queue, now))?;
         }
@@ -182,7 +182,7 @@ impl Trace {
         let (packet, ticket) = self.pending.swap_remove(index);
         check(
             self.scheduler
-                .complete(ticket, Completion::Transmitted(actual), now),
+                .complete(ticket, Completion::Measured(actual), now),
         )?;
         write!(out, " c{packet}")
     }

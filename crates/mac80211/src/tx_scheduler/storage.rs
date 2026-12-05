@@ -20,9 +20,19 @@ pub struct OwnerId(pub(super) Identity);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QueueId(pub(super) Identity);
 
-/// Unique outstanding packet receipt, never a hardware descriptor index alone.
+/// Unique packet reservation, never a hardware descriptor index alone.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket(pub(super) Identity);
+
+/// Exact armed publication attempt for one original packet. Retrying a
+/// definitely unpublished attempt creates a new receipt, even when the
+/// original reservation and AQL charge are retained.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "retain through terminal retirement or definite rollback"]
+pub struct Receipt {
+    pub(super) ticket: Ticket,
+    pub(super) attempt: NonZeroU64,
+}
 
 /// An owner is either a peer or an interface-level (no-peer) queue domain.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -163,6 +173,7 @@ pub(super) struct Flight {
     pub(super) queue: QueueId,
     pub(super) estimate: u16,
     pub(super) phase: FlightPhase,
+    pub(super) attempt: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
