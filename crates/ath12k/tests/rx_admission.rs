@@ -44,7 +44,10 @@ const POLICY: Policy = Policy {
     local: LOCAL,
     four_address: false,
     direct_link_peer: false,
-    authorized: true,
+    port: wireless_mac80211::rx_data::Port {
+        authorized: true,
+        protocol: 0x888e,
+    },
     cleartext: Cleartext::ControlPortOnly,
 };
 type TestResult = Result<(), String>;

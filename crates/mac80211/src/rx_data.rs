@@ -388,6 +388,36 @@ pub enum CipherClass {
     Legacy,
 }
 
+/// Live controlled-port admission and negotiated protocol for one peer.
+/// The original association owner supplies this value at delivery time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Port {
+    /// Actual authorization state, not just association success.
+    pub authorized: bool,
+    /// Negotiated control-port `EtherType` (normally EAPOL).
+    pub protocol: u16,
+}
+
+impl Port {
+    /// Is this the exact negotiated control protocol?
+    #[must_use = "route only the actual negotiated control protocol"]
+    pub const fn control(self, protocol: u16) -> bool {
+        self.protocol == protocol
+    }
+
+    /// Check the final Ethernet protocol against the live controlled port.
+    ///
+    /// # Errors
+    /// Closed port and non-control traffic.
+    pub const fn check(self, protocol: u16) -> Result<(), Error> {
+        if self.authorized || self.control(protocol) {
+            Ok(())
+        } else {
+            Err(Error::ClosedPort)
+        }
+    }
+}
+
 /// Cleartext policy of the current association, independent of packet format.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cleartext {
@@ -404,13 +434,16 @@ impl Cleartext {
     ///
     /// # Errors
     /// Cleartext is forbidden by the negotiated association.
-    pub const fn authorized(self, protected: bool, authorized: bool) -> Result<bool, Error> {
+    pub const fn admit(self, protected: bool, port: Port) -> Result<Port, Error> {
         if protected {
-            return Ok(authorized);
+            return Ok(port);
         }
         match self {
-            Self::Allowed => Ok(authorized),
-            Self::ControlPortOnly => Ok(false),
+            Self::Allowed => Ok(port),
+            Self::ControlPortOnly => Ok(Port {
+                authorized: false,
+                ..port
+            }),
             Self::Rejected => Err(Error::Unencrypted),
         }
     }
@@ -518,32 +551,20 @@ enum DeliverySource<'a> {
 #[derive(Clone, Debug)]
 pub struct Delivery<'a> {
     source: DeliverySource<'a>,
-    authorized: bool,
+    port: Port,
     layout: Option<Layout>,
 }
 
-fn delivery_frame(frame: Subframe<'_>, authorized: bool) -> Result<DeliveryFrame<'_>, Error> {
+fn delivery_frame(frame: Subframe<'_>, port: Port) -> Result<DeliveryFrame<'_>, Error> {
     if frame.mesh.is_some() {
-        if !authorized {
+        if !port.authorized {
             return Err(Error::ClosedPort);
         }
         return Ok(DeliveryFrame::Mesh(frame));
     }
     let ethernet = frame.ethernet()?;
-    check_port(authorized, ethernet.header.protocol)?;
+    port.check(ethernet.header.protocol)?;
     Ok(DeliveryFrame::Ethernet(ethernet))
-}
-
-/// The controlled port permits only EAPOL before authorization.
-///
-/// # Errors
-/// Returns `ClosedPort` for ordinary data on an unauthorized peer.
-pub const fn check_port(authorized: bool, protocol: u16) -> Result<(), Error> {
-    if authorized || protocol == 0x888e {
-        Ok(())
-    } else {
-        Err(Error::ClosedPort)
-    }
 }
 
 impl<'a> Delivery<'a> {
@@ -551,11 +572,11 @@ impl<'a> Delivery<'a> {
     ///
     /// # Errors
     /// Applies the same controlled port as software decapsulation.
-    pub const fn ethernet(frame: Ethernet<'a>, authorized: bool) -> Result<Self, Error> {
-        match check_port(authorized, frame.header.protocol) {
+    pub const fn ethernet(frame: Ethernet<'a>, port: Port) -> Result<Self, Error> {
+        match port.check(frame.header.protocol) {
             Ok(()) => Ok(Self {
                 source: DeliverySource::Single(Some(DeliveryFrame::Ethernet(frame))),
-                authorized,
+                port,
                 layout: None,
             }),
             Err(error) => Err(error),
@@ -579,21 +600,21 @@ impl<'a> Data<'a> {
         self,
         admission: Admission,
         format: AggregateFormat,
-        authorized: bool,
+        port: Port,
     ) -> Result<Delivery<'a>, Error> {
         if self.header.aggregate {
             let aggregate = self.aggregate(admission, format)?;
             let layout = aggregate.layout();
             Ok(Delivery {
                 source: DeliverySource::Aggregate(aggregate.subframes()),
-                authorized,
+                port,
                 layout: Some(layout),
             })
         } else {
-            let frame = delivery_frame(self.single()?, authorized)?;
+            let frame = delivery_frame(self.single()?, port)?;
             Ok(Delivery {
                 source: DeliverySource::Single(Some(frame)),
-                authorized,
+                port,
                 layout: None,
             })
         }
@@ -607,7 +628,7 @@ impl<'a> Iterator for Delivery<'a> {
             DeliverySource::Single(frame) => frame.take().map(Ok),
             DeliverySource::Aggregate(frames) => {
                 for frame in frames {
-                    match delivery_frame(frame, self.authorized) {
+                    match delivery_frame(frame, self.port) {
                         Err(Error::ClosedPort) => (),
                         result => return Some(result),
                     }

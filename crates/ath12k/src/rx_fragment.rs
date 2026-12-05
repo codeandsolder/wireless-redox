@@ -19,7 +19,7 @@ use wireless_mac80211::rx_fragments::{
 use crate::{
     peer::{self, Registry, Resolved},
     reo::{Allocation, Peer, Queue, State},
-    rx_admission::{Admitted as ReplayAdmitted, Cleartext, Policy},
+    rx_admission::{Admitted as ReplayAdmitted, Policy},
     rx_compact::{self, DESCRIPTOR_BYTES, Metadata},
     rx_decap::{self, Admission, Received},
     rx_link::{FragmentLink, ReturnRequest},
@@ -799,15 +799,10 @@ impl Reassembly {
                 return Err(Error::InvalidMetadata);
             }
         }
-        let authorized = if cipher == Cipher::Open {
-            match policy.cleartext {
-                Cleartext::Allowed => policy.authorized,
-                Cleartext::ControlPortOnly => false,
-                Cleartext::Rejected => return Err(Error::Unauthenticated),
-            }
-        } else {
-            policy.authorized
-        };
+        let port = policy
+            .cleartext
+            .admit(cipher != Cipher::Open, policy.port)
+            .map_err(|_| Error::Unauthenticated)?;
         let received = rx_decap::normalize_verified(
             metadata,
             Span::linear(raw),
@@ -818,7 +813,7 @@ impl Reassembly {
                 local: policy.local,
                 four_address: policy.four_address,
                 direct_link_peer: policy.direct_link_peer,
-                authorized,
+                port,
                 verified_cipher: cipher,
             },
         )

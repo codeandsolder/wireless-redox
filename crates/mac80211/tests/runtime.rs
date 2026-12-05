@@ -630,3 +630,52 @@ mod aggregation {
         Ok(())
     }
 }
+
+#[test]
+fn rx_policy_revalidates_exact_mlme_port_and_negotiated_protocol() -> Test {
+    use wireless_mac80211::rx_data::{Cleartext, Error as RxError};
+    let mut radio = radio()?;
+    let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
+    let mut peer = check(radio.register(
+        &sta,
+        id,
+        PortPolicy {
+            ethertype: 0x88b5,
+            ..POLICY
+        },
+        KeyOwner::Hardware,
+    ))?;
+    let source = RxLink {
+        connection: id,
+        id: 0,
+        lifetime: link.lifetime,
+    };
+    assert_eq!(peer.receive_policy(&sta, source), Err(Error::Admission));
+    associate(&mut sta, id, link, prep)?;
+    let (port, cleartext) = check(peer.receive_policy(&sta, source))?;
+    assert_eq!(port.check(0x88b5), Ok(()));
+    assert_eq!(port.check(0x888e), Err(RxError::ClosedPort));
+    assert_eq!(cleartext, Cleartext::ControlPortOnly);
+    stage_key(&mut peer, 0x31)?;
+    authorize(&peer, &mut sta, true, 6)?;
+    let (port, cleartext) = check(peer.receive_policy(&sta, source))?;
+    assert_eq!(check(cleartext.admit(true, port))?.check(0x800), Ok(()));
+    assert_eq!(
+        check(cleartext.admit(false, port))?.check(0x800),
+        Err(RxError::ClosedPort)
+    );
+    assert_eq!(check(cleartext.admit(false, port))?.check(0x88b5), Ok(()));
+    authorize(&peer, &mut sta, false, 8)?;
+    assert!(!check(peer.receive_policy(&sta, source))?.0.authorized);
+    assert_eq!(
+        peer.receive_policy(
+            &sta,
+            RxLink {
+                lifetime: nz(999)?,
+                ..source
+            }
+        ),
+        Err(Error::Stale)
+    );
+    Ok(())
+}

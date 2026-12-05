@@ -397,7 +397,7 @@ struct Frame {
     data: bool,
     native: bool,
     receiver: [u8; 6],
-    control_port: bool,
+    protocol: Option<u16>,
     fixed: Option<u8>,
 }
 
@@ -412,7 +412,7 @@ fn frame(packet: Span<'_>, request: Request) -> Result<Frame, Error> {
                 data: true,
                 native: false,
                 receiver: ethernet.header.destination,
-                control_port: ethernet.header.protocol == 0x888e,
+                protocol: Some(ethernet.header.protocol),
                 fixed,
             })
         }
@@ -429,23 +429,27 @@ fn frame(packet: Span<'_>, request: Request) -> Result<Frame, Error> {
                         .map_err(|_| Error::Descriptor)?,
                 )
                 .amsdu_present();
-            let control_port = data
+            let protocol = if data
                 && fc.subtype() & 4 == 0
                 && !fc.more_fragments()
                 && !aggregate
                 && packet
                     .read::<1>(22)
                     .is_ok_and(|seq| seq[0].trailing_zeros() >= 4)
-                && packet
+            {
+                packet
                     .suffix(fc.fixed_header_len())
                     .ok()
                     .and_then(msdu::tunnel)
-                    .is_some_and(|(protocol, _)| protocol == 0x888e);
+                    .map(|(protocol, _)| protocol)
+            } else {
+                None
+            };
             Ok(Frame {
                 data,
                 native: true,
                 receiver: packet.read(4).map_err(|_| Error::Descriptor)?,
-                control_port,
+                protocol,
                 fixed,
             })
         }
@@ -511,17 +515,20 @@ fn qualify_packet(
             return Err(Error::Port);
         }
         if frame.data {
-            let authorized = peer
+            let port = peer
                 .policy
                 .cleartext
-                .authorized(intent.key.is_some(), peer.policy.authorized)
+                .admit(intent.key.is_some(), peer.policy.port)
                 .map_err(|_| Error::Port)?;
-            if !authorized && !frame.control_port {
+            let control_port = frame
+                .protocol
+                .is_some_and(|protocol| port.control(protocol));
+            if !port.authorized && !control_port {
                 return Err(Error::Port);
             }
             // Native fragmented or aggregate EAPOL cannot use the plain
             // control-port exception to smuggle ordinary data.
-            if frame.control_port && request.flags.has(Flags::AMSDU) && !authorized {
+            if control_port && request.flags.has(Flags::AMSDU) && !port.authorized {
                 return Err(Error::Port);
             }
             if !frame.native && !peer.policy.offload.translation {
