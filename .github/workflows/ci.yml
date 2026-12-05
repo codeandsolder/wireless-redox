@@ -40,6 +40,7 @@ jobs:
         scripts/mt7925-pm-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/mt7925-interface-parity.sh "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/reorder-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
+        scripts/tx-ba-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/fragment-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/michael-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
         scripts/bip-parity.sh "$reference_dir/backports-7.2.tar.zst" "$reference_dir" "$CARGO_TARGET_DIR" "$SCCACHE_BIN" cc
