@@ -7,6 +7,7 @@
 
 pub mod bip;
 pub mod crypto;
+pub mod mlme;
 pub mod pmf;
 pub mod reorder;
 
@@ -17,3 +18,4 @@ pub mod rx_fragments;
 pub mod rx_security;
 
 pub mod tx_ba;
+pub mod tx_scheduler;

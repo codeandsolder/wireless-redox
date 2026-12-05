@@ -8,6 +8,7 @@ description = "Native wireless configuration and nl80211 message semantics"
 publish = false
 
 [dependencies]
+wireless-ieee80211 = { path = "../ieee80211" }
 wireless-mac80211 = { path = "../mac80211" }
 
 [lints]

@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Allocation-free native-endian nl80211 generic-netlink payload encoding.
+//! Allocation-free native-endian nl80211 generic-netlink payloads.
 //!
 //! The kernel adapter supplies family ID, namespace, multicast routing
 //! and the live interface binding. No Linux skb layout enters this crate.
+
+/// Checked borrowed request decoding.
+pub mod decoder;
+mod schema;
+/// Numeric identifiers from pinned nl80211 UAPI.
+pub mod uapi;
 
 use core::num::NonZeroU32;
 use wireless_mac80211::{
@@ -11,27 +17,27 @@ use wireless_mac80211::{
 };
 
 /// Command reporting a verified Michael MIC failure.
-pub const CMD_MICHAEL_MIC_FAILURE: u8 = 41;
+pub const CMD_MICHAEL_MIC_FAILURE: u8 = uapi::NL80211_CMD_MICHAEL_MIC_FAILURE;
 /// Command reporting an unprotected deauthentication frame.
-pub const CMD_UNPROT_DEAUTHENTICATE: u8 = 70;
+pub const CMD_UNPROT_DEAUTHENTICATE: u8 = uapi::NL80211_CMD_UNPROT_DEAUTHENTICATE;
 /// Command reporting an unprotected disassociation frame.
-pub const CMD_UNPROT_DISASSOCIATE: u8 = 71;
+pub const CMD_UNPROT_DISASSOCIATE: u8 = uapi::NL80211_CMD_UNPROT_DISASSOCIATE;
 /// Command reporting an unprotected beacon.
-pub const CMD_UNPROT_BEACON: u8 = 138;
+pub const CMD_UNPROT_BEACON: u8 = uapi::NL80211_CMD_UNPROT_BEACON;
 /// Attribute identifying the wireless physical device.
-pub const ATTR_WIPHY: u16 = 1;
+pub const ATTR_WIPHY: u16 = uapi::NL80211_ATTR_WIPHY;
 /// Attribute identifying the network interface.
-pub const ATTR_IFINDEX: u16 = 3;
+pub const ATTR_IFINDEX: u16 = uapi::NL80211_ATTR_IFINDEX;
 /// Attribute containing the transmitter MAC address.
-pub const ATTR_MAC: u16 = 6;
+pub const ATTR_MAC: u16 = uapi::NL80211_ATTR_MAC;
 /// Attribute containing the key index.
-pub const ATTR_KEY_IDX: u16 = 8;
+pub const ATTR_KEY_IDX: u16 = uapi::NL80211_ATTR_KEY_IDX;
 /// Attribute containing the key sequence bytes.
-pub const ATTR_KEY_SEQ: u16 = 10;
+pub const ATTR_KEY_SEQ: u16 = uapi::NL80211_ATTR_KEY_SEQ;
 /// Attribute containing the original management frame.
-pub const ATTR_FRAME: u16 = 51;
+pub const ATTR_FRAME: u16 = uapi::NL80211_ATTR_FRAME;
 /// Attribute identifying the pairwise or group key type.
-pub const ATTR_KEY_TYPE: u16 = 55;
+pub const ATTR_KEY_TYPE: u16 = uapi::NL80211_ATTR_KEY_TYPE;
 
 /// Live interface identity supplied by the kernel adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

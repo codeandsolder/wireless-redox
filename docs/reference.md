@@ -434,6 +434,32 @@ mapping and cancellation, terminal completion, wrong boot/radio, and
 quiesced drain. The firmware management ID range is 0–511; a timeout
 alone cannot authorize release or ID reuse.
 
+### Station MLME and MLO association
+
+`scripts/mlme-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+extracts original Linux `ieee80211_send_auth`,
+`ieee80211_send_deauth_disassoc`, `ieee80211_rx_mgmt_auth`,
+`ieee80211_auth`, `ieee80211_do_assoc` and the management TX status
+branch from the pinned backports. Compares 4,096 authentication and
+termination frame pairs, 8,320 authentication result classifications,
+and 18 retry/ACK timing traces. WEP encryption, BSS allocation,
+driver callbacks and scheduling are fixture boundaries; timeout
+comparison measures nominal budgets before C jiffy rounding.
+
+Rust state owns connection and operation identities separately. Driver
+preparation, authentication, association installation, and port changes
+require exact acknowledgments. Timeout cannot release a peer; only
+drained ownership can. MLO partner status and uniform TID-to-link maps
+gate admitted links; fragments use caller-owned scratch. Native tests
+cover wraparound, stale events, controlled-port revocation, canceled
+roam, malformed frames, nested fragments, and all 65,536 AID values.
+Comeback durations round upward using 64-bit arithmetic instead of the
+C 32-bit multiplication. External crypto verification is never inferred
+from on-air success; full firmware SME requires advertised capability.
+Association IE composition, driver execution and nl80211 notifications
+remain integration-owner responsibilities; no kernel or radio parity
+is inferred from these host-side checks.
+
 ### Scan commands and lifecycle
 
 `scan-parity.sh` extracts the pinned original start/stop scan helpers and

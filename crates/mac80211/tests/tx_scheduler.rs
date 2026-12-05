@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use core::{
+    fmt::Debug,
+    num::{NonZeroU16, NonZeroU64},
+};
+use wireless_ieee80211::qos::Tid;
+use wireless_mac80211::tx_scheduler::{
+    Ac, Cancel, Completion, Error, Limits, OwnerId, OwnerKind, OwnerSlot, PacketSlot, Policy,
+    QueueId, QueueKey, QueueSlot, Scheduler, Selection, StopReason, Traffic, Wmm, estimate_us,
+};
+
+fn check<T, E: Debug>(result: Result<T, E>) -> Result<T, String> {
+    result.map_err(|error| format!("{error:?}"))
+}
+
+fn policy() -> Result<Policy, String> {
+    Ok(Policy {
+        aql: true,
+        tx_airtime: true,
+        rx_airtime: true,
+        threshold: 300,
+        limits: [Limits::new(100, 200).ok_or("limits")?; 4],
+        weight: NonZeroU16::new(100).ok_or("weight")?,
+        active_us: 100_000,
+    })
+}
+
+fn with_scheduler<P: Debug, R>(
+    epoch: u64,
+    f: impl FnOnce(&mut Scheduler<'_, P>) -> Result<R, String>,
+) -> Result<R, String> {
+    let mut owners: [OwnerSlot; 4] = core::array::from_fn(|_| OwnerSlot::default());
+    let mut queues: [QueueSlot; 16] = core::array::from_fn(|_| QueueSlot::default());
+    let mut packets: [PacketSlot<P>; 64] = core::array::from_fn(|_| PacketSlot::default());
+    let mut scheduler = check(Scheduler::new(
+        NonZeroU64::new(epoch).ok_or("epoch")?,
+        policy()?,
+        &mut owners,
+        &mut queues,
+        &mut packets,
+    ))?;
+    f(&mut scheduler)
+}
+
+fn queue<P>(
+    scheduler: &mut Scheduler<'_, P>,
+    owner: OwnerId,
+    link: u8,
+    tid: u8,
+) -> Result<QueueId, String> {
+    check(scheduler.add_queue(QueueKey {
+        owner,
+        link,
+        traffic: Traffic::Data(Tid::new(tid).ok_or("TID")?),
+    }))
+}
+
+fn next<P>(scheduler: &mut Scheduler<'_, P>, ac: Ac) -> Result<Option<QueueId>, String> {
+    for _ in 0..100 {
+        match check(scheduler.next_queue(ac))? {
+            Selection::Ready(id) => return Ok(Some(id)),
+            Selection::Blocked => return Ok(None),
+            Selection::Retry => {}
+        }
+    }
+    Err("scheduler did not settle".into())
+}
+
+#[test]
+fn classification_and_aql_boundaries() -> Result<(), String> {
+    let map = [
+        Ac::BestEffort,
+        Ac::Background,
+        Ac::Background,
+        Ac::BestEffort,
+        Ac::Video,
+        Ac::Video,
+        Ac::Voice,
+        Ac::Voice,
+    ];
+    for tid in 0..16 {
+        let tid = Tid::new(tid).ok_or("TID")?;
+        assert_eq!(Ac::from_tid(tid), map[usize::from(tid.get() & 7)]);
+        let result = Wmm::default().classify(tid, false, true);
+        assert_eq!(result.tid.get(), 0);
+        assert_eq!(result.ac, Ac::BestEffort);
+        assert_eq!(Wmm::default().classify(tid, true, true).tid.get(), 7);
+    }
+    let voice = Tid::new(6).ok_or("TID")?;
+    let policy = Wmm {
+        admission_required: 0b1111_1001,
+        ..Wmm::default()
+    };
+    assert_eq!(policy.classify(voice, true, false).tid.get(), 2);
+    let admitted = Wmm {
+        admitted: [None, Tid::new(5), None, None],
+        ..policy
+    };
+    assert_eq!(admitted.classify(voice, true, false).tid.get(), 5);
+    for up in 0..8 {
+        let tid = Tid::new(up).ok_or("TID")?;
+        let policy = Wmm {
+            reserved: Some(tid),
+            ..Wmm::default()
+        };
+        let other = policy.classify(tid, true, false);
+        assert_eq!(other.ac, Ac::from_tid(tid));
+        assert_ne!(other.tid, tid);
+    }
+    let limits = Limits::new(100, 200).ok_or("limits")?;
+    assert_eq!(Limits::new(200, 100), None);
+    assert!(limits.allows(99, 900, 300));
+    assert!(limits.allows(100, 299, 300));
+    assert!(!limits.allows(100, 300, 300));
+    assert!(!limits.allows(200, 0, 300));
+    assert_eq!(limits.ac_limit(0), 200);
+    assert_eq!(limits.ac_limit(3), 300);
+    for raw in 0..=u32::from(u16::MAX) {
+        assert_eq!(u32::from(estimate_us(raw)), raw.min(4095) & !3);
+    }
+    assert_eq!(estimate_us(u32::MAX), 4092);
+    Ok(())
+}
+
+#[test]
+fn shared_peer_ac_credits_and_exact_terminal_retirement() -> Result<(), String> {
+    with_scheduler(1, |scheduler| {
+        let peer = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let other = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let q0 = queue(scheduler, peer, 0, 0)?;
+        let q1 = queue(scheduler, peer, 1, 3)?;
+        let q2 = queue(scheduler, other, 0, 0)?;
+        assert_eq!(
+            scheduler.add_queue(check(scheduler.key(q0))?),
+            Err(Error::Duplicate)
+        );
+        for value in 0..3 {
+            check(scheduler.enqueue(q0, value, 1_000_000))?;
+        }
+        check(scheduler.enqueue(q1, 10, 1_000_000))?;
+        check(scheduler.enqueue(q2, 20, 1_000_000))?;
+        // Schedule head order matches Linux: last newly active peer first.
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q2));
+        let p2 = check(scheduler.reserve(q2, |_| 100))?;
+        let p2 = check(scheduler.publish(p2))?;
+        check(scheduler.return_queue(q2, 1_000_000))?;
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q1));
+        let p1 = check(scheduler.reserve(q1, |_| 100))?;
+        let p1 = check(scheduler.publish(p1))?;
+        check(scheduler.return_queue(q1, 1_000_000))?;
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q0));
+        let p0 = check(scheduler.reserve(q0, |_| 100))?;
+        let ticket = p0.ticket();
+        let p0 = check(scheduler.publish(p0))?;
+        assert_eq!(scheduler.reserve(q0, |_| 100).err(), Some(Error::Airtime));
+        assert_eq!(
+            check(scheduler.airtime(peer, Ac::BestEffort))?.pending_us,
+            200
+        );
+        assert_eq!(scheduler.total_pending_us(), 300);
+        assert_eq!(scheduler.ac_pending_us(Ac::BestEffort), 300);
+        check(scheduler.return_queue(q0, 1_000_000))?;
+        assert!(!scheduler.start_round(Ac::BestEffort));
+        assert_eq!(
+            check(scheduler.complete(p1, Completion::Transmitted(125), 1_000_010))?,
+            10
+        );
+        assert_eq!(
+            check(scheduler.airtime(peer, Ac::BestEffort))?.pending_us,
+            100
+        );
+        assert_eq!(scheduler.total_pending_us(), 200);
+        assert_eq!(check(scheduler.airtime(peer, Ac::BestEffort))?.tx_us, 125);
+        assert_eq!(
+            check(scheduler.complete(p2, Completion::Dropped, 1_000_010))?,
+            20
+        );
+        assert_eq!(
+            check(scheduler.complete(p0, Completion::Transmitted(200), 1_000_010))?,
+            0
+        );
+        assert_eq!(scheduler.total_pending_us(), 0);
+        assert_eq!(check(scheduler.airtime(peer, Ac::BestEffort))?.tx_us, 325);
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q0));
+        let p = check(scheduler.reserve(q0, |_| 0))?;
+        assert_ne!(p.ticket(), ticket);
+        assert_eq!(
+            check(scheduler.cancel(p, Cancel::Return, 1_000_020))?,
+            Some(1)
+        );
+        check(scheduler.return_queue(q0, 1_000_020))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn cancellation_preserves_fifo_even_out_of_order_and_stop_reasons() -> Result<(), String> {
+    with_scheduler(2, |scheduler| {
+        let owner = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let q = queue(scheduler, owner, 0, 0)?;
+        for packet in 0..5 {
+            check(scheduler.enqueue(q, packet, 100))?;
+        }
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q));
+        let first = check(scheduler.reserve(q, |_| 12))?;
+        let second = check(scheduler.reserve(q, |_| 16))?;
+        let third = check(scheduler.reserve(q, |_| 20))?;
+        check(scheduler.stop_queue(q, StopReason::Aggregation, true, 110))?;
+        check(scheduler.stop_queue(q, StopReason::Driver, true, 110))?;
+        let first = scheduler
+            .publish(first)
+            .err()
+            .ok_or("published a stopped queue")?;
+        assert_eq!(check(scheduler.cancel(second, Cancel::Requeue, 120))?, None);
+        assert_eq!(check(scheduler.cancel(first, Cancel::Requeue, 120))?, None);
+        assert_eq!(check(scheduler.cancel(third, Cancel::Requeue, 120))?, None);
+        assert_eq!(scheduler.total_pending_us(), 0);
+        check(scheduler.return_queue(q, 120))?;
+        check(scheduler.stop_queue(q, StopReason::Driver, false, 130))?;
+        assert!(!scheduler.start_round(Ac::BestEffort));
+        assert!(check(scheduler.queue_state(q))?.stopped);
+        check(scheduler.stop_queue(q, StopReason::Aggregation, false, 140))?;
+        assert!(!check(scheduler.queue_state(q))?.stopped);
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q));
+        for expected in 0..5 {
+            let packet = check(scheduler.reserve(q, |_| 0))?;
+            assert_eq!(*packet.packet(), expected);
+            let packet = check(scheduler.publish(packet))?;
+            assert_eq!(
+                check(scheduler.complete(packet, Completion::Dropped, 150))?,
+                expected
+            );
+        }
+        assert_eq!(scheduler.reserve(q, |_| 0).err(), Some(Error::Empty));
+        check(scheduler.return_queue(q, 150))?;
+        assert_eq!(scheduler.total_pending_us(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn close_retain_published_owners_and_reject_other_epochs() -> Result<(), String> {
+    with_scheduler(3, |scheduler| {
+        let owner = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let q = queue(scheduler, owner, 15, 6)?;
+        let packet = Box::new([42_u8; 64]);
+        let address = packet.as_ptr();
+        check(scheduler.enqueue(q, packet, 100))?;
+        check(scheduler.enqueue(q, Box::new([43_u8; 64]), 100))?;
+        check(scheduler.enqueue(q, Box::new([44_u8; 64]), 100))?;
+        assert!(scheduler.start_round(Ac::Voice));
+        assert_eq!(next(scheduler, Ac::Voice)?, Some(q));
+        let p = check(scheduler.reserve(q, |_| 80))?;
+        assert_eq!(p.packet().as_ptr(), address);
+        let p = check(scheduler.publish(p))?.map(|packet| (packet, 123_u32));
+        let staged = check(scheduler.reserve(q, |_| 16))?;
+        check(scheduler.close_owner(owner))?;
+        assert_eq!(scheduler.retire_queue(q), Err(Error::Busy));
+        assert_eq!(scheduler.retire_owner(owner), Err(Error::Busy));
+        assert_eq!(queue(scheduler, owner, 0, 0).err(), Some("Stopped".into()));
+        let staged = scheduler
+            .publish(staged)
+            .err()
+            .ok_or("closing reservation was published")?;
+        let staged = check(scheduler.cancel(staged, Cancel::Requeue, 200))?.ok_or("resurrected")?;
+        assert_eq!(staged[0], 43);
+        assert_eq!(check(scheduler.drain(q))?.ok_or("packet")?[0], 44);
+        assert!(check(scheduler.drain(q))?.is_none());
+        check(scheduler.return_queue(q, 200))?;
+        assert_eq!(scheduler.retire_queue(q), Err(Error::Busy));
+        assert_eq!(scheduler.total_pending_us(), 80);
+        let p = with_scheduler::<Box<[u8; 64]>, _>(4, |replacement| {
+            let foreign = check(replacement.add_owner(OwnerKind::Peer))?;
+            let foreign_queue = queue(replacement, foreign, 15, 6)?;
+            check(replacement.enqueue(foreign_queue, Box::new([45_u8; 64]), 100))?;
+            assert!(replacement.start_round(Ac::Voice));
+            assert_eq!(next(replacement, Ac::Voice)?, Some(foreign_queue));
+            let dispatch = check(replacement.reserve(foreign_queue, |_| 80))?;
+            let foreign_packet = check(replacement.publish(dispatch))?;
+            let p = replacement
+                .complete(p, Completion::Dropped, 200)
+                .err()
+                .ok_or("foreign receipt retired")?;
+            assert_eq!(replacement.total_pending_us(), 80);
+            assert_eq!(
+                check(replacement.complete(foreign_packet, Completion::Dropped, 200))?[0],
+                45
+            );
+            Ok(p)
+        })?;
+        let (packet, mapping) = check(scheduler.complete(p, Completion::Dropped, 200))?;
+        assert_eq!(packet.as_ptr(), address);
+        assert_eq!(mapping, 123);
+        assert_eq!(scheduler.total_pending_us(), 0);
+        check(scheduler.retire_queue(q))?;
+        check(scheduler.retire_owner(owner))?;
+        let replacement = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let replacement_queue = queue(scheduler, replacement, 15, 6)?;
+        assert_ne!(replacement, owner);
+        assert_ne!(replacement_queue, q);
+        assert_eq!(scheduler.queue_state(q), Err(Error::Stale));
+        assert_eq!(scheduler.airtime(owner, Ac::Voice), Err(Error::Stale));
+        Ok(())
+    })
+}
+
+#[test]
+fn fairness_activity_and_wraparound() -> Result<(), String> {
+    with_scheduler(5, |scheduler| {
+        let a = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let b = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let aq = queue(scheduler, a, 0, 0)?;
+        let bq = queue(scheduler, b, 0, 3)?;
+        let now = u64::MAX - 10;
+        check(scheduler.enqueue(aq, 0, now))?;
+        check(scheduler.enqueue(bq, 1, now))?;
+        check(scheduler.set_weight(b, NonZeroU16::new(50).ok_or("weight")?))?;
+        check(scheduler.record_airtime(b, Ac::BestEffort, 400, 50, 5))?;
+        assert_eq!(
+            check(scheduler.airtime(b, Ac::BestEffort))?.deficit_us,
+            -350
+        );
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(aq));
+        assert_eq!(
+            check(scheduler.airtime(b, Ac::BestEffort))?.deficit_us,
+            -300
+        );
+        let a = check(scheduler.reserve(aq, |_| 0))?;
+        check(scheduler.cancel(a, Cancel::Return, 5))?;
+        check(scheduler.return_queue(aq, 5))?;
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(bq));
+        let b_packet = check(scheduler.reserve(bq, |_| 0))?;
+        check(scheduler.cancel(b_packet, Cancel::Return, 5))?;
+        check(scheduler.return_queue(bq, 5))?;
+        let before = check(scheduler.airtime(b, Ac::BestEffort))?;
+        check(scheduler.record_airtime(b, Ac::BestEffort, 1, 1, 200_000))?;
+        let after = check(scheduler.airtime(b, Ac::BestEffort))?;
+        assert_eq!(after.deficit_us, before.deficit_us);
+        assert_eq!(after.tx_us, before.tx_us + 1);
+        assert_eq!(after.rx_us, before.rx_us + 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn capacity_ac_stop_and_interface_admission() -> Result<(), String> {
+    with_scheduler(6, |scheduler| {
+        let peer = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let interface = check(scheduler.add_owner(OwnerKind::Interface))?;
+        let data = queue(scheduler, peer, 0, 0)?;
+        let management = check(scheduler.add_queue(QueueKey {
+            owner: interface,
+            link: 0,
+            traffic: Traffic::Management,
+        }))?;
+        assert_eq!(
+            scheduler.add_queue(QueueKey {
+                owner: peer,
+                link: 16,
+                traffic: Traffic::NonQos
+            }),
+            Err(Error::Invalid)
+        );
+        for packet in 0..63 {
+            check(scheduler.enqueue(data, packet, 1))?;
+        }
+        check(scheduler.enqueue(management, 63, 1))?;
+        let rejected = scheduler.enqueue(data, 64, 1).err().ok_or("overfull")?;
+        assert_eq!((rejected.reason, rejected.packet), (Error::Full, 64));
+        check(scheduler.stop_ac(Ac::BestEffort, StopReason::Channel, true))?;
+        check(scheduler.stop_ac(Ac::BestEffort, StopReason::Recovery, true))?;
+        assert!(!scheduler.start_round(Ac::BestEffort));
+        assert!(scheduler.start_round(Ac::Voice));
+        assert_eq!(next(scheduler, Ac::Voice)?, Some(management));
+        let p = check(scheduler.reserve(management, |_| 4092))?;
+        assert_eq!(scheduler.total_pending_us(), 0);
+        let p = check(scheduler.publish(p))?;
+        assert_eq!(check(scheduler.complete(p, Completion::Dropped, 1))?, 63);
+        check(scheduler.return_queue(management, 1))?;
+        check(scheduler.enqueue(data, 64, 1))?;
+        check(scheduler.stop_ac(Ac::BestEffort, StopReason::Channel, false))?;
+        assert!(!scheduler.start_round(Ac::BestEffort));
+        check(scheduler.stop_ac(Ac::BestEffort, StopReason::Recovery, false))?;
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(data));
+        let p = check(scheduler.reserve(data, |_| 100))?;
+        check(scheduler.stop_ac(Ac::BestEffort, StopReason::Channel, true))?;
+        assert_eq!(scheduler.reserve(data, |_| 100).err(), Some(Error::Stopped));
+        let p = scheduler.publish(p).err().ok_or("AC stopped")?;
+        check(scheduler.cancel(p, Cancel::Requeue, 2))?;
+        check(scheduler.return_queue(data, 2))?;
+        check(scheduler.stop_queue(data, StopReason::Flush, true, 2))?;
+        for packet in (0..63).chain(core::iter::once(64)) {
+            assert_eq!(check(scheduler.drain(data))?, Some(packet));
+        }
+        assert_eq!(check(scheduler.drain(data))?, None);
+        assert_eq!(scheduler.total_pending_us(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn flush_waits_for_reserved_published_and_selected_owners() -> Result<(), String> {
+    with_scheduler(7, |scheduler| {
+        let peer = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let q = queue(scheduler, peer, 0, 0)?;
+        let other = queue(scheduler, peer, 1, 3)?;
+        check(scheduler.enqueue(q, 1, 1))?;
+        check(scheduler.enqueue(q, 2, 1))?;
+        check(scheduler.enqueue(q, 3, 1))?;
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q));
+        let p = check(scheduler.reserve(q, |_| 32))?;
+        let p = check(scheduler.publish(p))?;
+        let reserved = check(scheduler.reserve(q, |_| 16))?;
+        check(scheduler.enqueue(other, 4, 1))?;
+        check(scheduler.stop_ac(Ac::BestEffort, StopReason::Flush, true))?;
+        assert_eq!(
+            scheduler.stop_ac(Ac::BestEffort, StopReason::Flush, false),
+            Err(Error::Busy)
+        );
+        let rejected = scheduler.enqueue(q, 5, 2).err().ok_or("admitted")?;
+        assert_eq!((rejected.reason, rejected.packet), (Error::Stopped, 5));
+        assert!(check(scheduler.queue_state(other))?.stopped);
+        let reserved = scheduler.publish(reserved).err().ok_or("published")?;
+        assert_eq!(
+            check(scheduler.cancel(reserved, Cancel::Requeue, 2))?,
+            Some(2)
+        );
+        assert_eq!(check(scheduler.drain(q))?, Some(3));
+        assert_eq!(check(scheduler.drain(other))?, Some(4));
+        check(scheduler.return_queue(q, 2))?;
+        assert_eq!(
+            scheduler.stop_ac(Ac::BestEffort, StopReason::Flush, false),
+            Err(Error::Busy)
+        );
+        assert_eq!(scheduler.total_pending_us(), 32);
+        assert_eq!(check(scheduler.complete(p, Completion::Dropped, 3))?, 1);
+        check(scheduler.stop_ac(Ac::BestEffort, StopReason::Flush, false))?;
+        assert!(!scheduler.start_round(Ac::BestEffort));
+        check(scheduler.enqueue(q, 6, 4))?;
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q));
+        let reserved = check(scheduler.reserve(q, |_| 20))?;
+        check(scheduler.stop_queue(q, StopReason::Flush, true, 4))?;
+        assert_eq!(
+            scheduler.stop_queue(q, StopReason::Flush, false, 4),
+            Err(Error::Busy)
+        );
+        assert_eq!(
+            check(scheduler.cancel(reserved, Cancel::Requeue, 4))?,
+            Some(6)
+        );
+        assert_eq!(
+            scheduler.stop_queue(q, StopReason::Flush, false, 4),
+            Err(Error::Busy)
+        );
+        check(scheduler.return_queue(q, 4))?;
+        check(scheduler.stop_queue(q, StopReason::Flush, false, 4))?;
+        assert_eq!(scheduler.total_pending_us(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn aql_blocked_round_does_not_alias_previous_selection() -> Result<(), String> {
+    with_scheduler(8, |scheduler| {
+        let peer = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let q = queue(scheduler, peer, 0, 4)?;
+        check(scheduler.enqueue(q, 1, 1))?;
+        check(scheduler.enqueue(q, 2, 1))?;
+        assert!(scheduler.start_round(Ac::Video));
+        assert_eq!(next(scheduler, Ac::Video)?, Some(q));
+        let p = check(scheduler.reserve(q, |_| 200))?;
+        let p = check(scheduler.publish(p))?;
+        check(scheduler.return_queue(q, 1))?;
+        assert!(!scheduler.start_round(Ac::Video));
+        assert_eq!(next(scheduler, Ac::Video)?, None);
+        assert_eq!(check(scheduler.complete(p, Completion::Dropped, 2))?, 1);
+        assert!(scheduler.start_round(Ac::Video));
+        assert_eq!(next(scheduler, Ac::Video)?, Some(q));
+        let p = check(scheduler.reserve(q, |_| 0))?;
+        assert_eq!(check(scheduler.cancel(p, Cancel::Return, 2))?, Some(2));
+        check(scheduler.return_queue(q, 2))?;
+        Ok(())
+    })
+}
