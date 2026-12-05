@@ -326,6 +326,11 @@ mod startup_codegen {
         wireless_ath12k::monitor_control::Config,
     ) -> Result<Arc<MonitorRegistration>> = MonitorRegistration::register;
     #[used]
+    static MONITOR_RETUNE: fn(
+        &Arc<MonitorRegistration>,
+        wireless_ath12k::monitor_control::Tuning,
+    ) -> Result = MonitorRegistration::retune;
+    #[used]
     static MONITOR_DRAIN_REQUEST: fn(
         &MonitorRegistration,
     ) -> Option<wireless_ath12k::transport::VifTarget> = MonitorRegistration::pending_drain;

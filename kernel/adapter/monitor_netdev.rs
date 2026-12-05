@@ -16,7 +16,7 @@ use kernel::{
     workqueue::{self, DelayedWork, WorkItem},
 };
 use wireless_ath12k::{
-    monitor_control::{Config, Interface},
+    monitor_control::{Config, Interface, Tuning},
     platform_lifecycle::GroupDrained,
     transport::{BootIdentity, VifTarget},
 };
@@ -80,6 +80,7 @@ impl Device {
 }
 
 struct State {
+    config: Config,
     device: Option<Device>,
     phase: Interface,
     session: Option<Owner>,
@@ -104,7 +105,6 @@ pub(crate) trait Callbacks<P: htc::Protocol>: Send + Sync {
 #[pin_data]
 pub(crate) struct Registered<P: htc::Protocol> {
     hif: hif_start::Owner<P>,
-    config: Config,
     #[pin]
     closed: Lock<bool, IrqSave>,
     #[pin]
@@ -144,10 +144,10 @@ impl<P: htc::Protocol> Registered<P> {
         let this = Arc::pin_init(
             pin_init!(Self {
                 hif: hif.clone(),
-                config,
                 closed <- Lock::new(false, kernel::c_str!("monitor-registration-gate"),
                     kernel::static_lock_class!()),
                 state <- kernel::new_mutex!(State {
+                    config,
                     device: None,
                     phase: Interface::Down,
                     session: None,
@@ -225,6 +225,46 @@ impl<P: htc::Protocol> Registered<P> {
             // Unlike mod_delayed_work, enqueue preserves that wakeup.
             let _ = workqueue::system().enqueue_delayed(this.clone(), msecs_to_jiffies(delay));
         }
+    }
+
+    /// Update the authorized channel for the current interface. A live
+    /// session is retuned on its original VDEV, without identifier reuse.
+    /// Caller runs in process context outside RTNL, wiphy and HIF locks
+    /// and has already authorized the complete channel configuration.
+    pub(crate) fn retune(this: &Arc<Self>, tuning: Tuning) -> Result {
+        let _rtnl = Rtnl::lock();
+        let mut state = this.state.lock();
+        if *this.closed.lock() {
+            return Err(ENODEV);
+        }
+        let device = state.device.ok_or(ENODEV)?;
+        if !matches!(
+            state.phase,
+            Interface::Down | Interface::Opening | Interface::Active
+        ) {
+            return Err(EBUSY);
+        }
+        if state.config.tuning == tuning {
+            return Ok(());
+        }
+        if let Some(session) = &mut state.session {
+            let result = this
+                .hif
+                .with_runtime(|runtime| Ok(session.retune(&runtime, tuning)))
+                .map_err(Failure::Kernel)
+                .and_then(core::convert::identity);
+            if let Err(reason) = result {
+                this.fail(&mut state, device, reason);
+                return Err(EIO);
+            }
+        }
+        state.config.tuning = tuning;
+        if state.phase != Interface::Down {
+            state.phase.binding(false).map_err(|_| EINVAL)?;
+            device.carrier(false);
+            Self::schedule(this.as_arc_borrow(), 0);
+        }
+        Ok(())
     }
 
     /// The exact deleted VDEV whose dependent ingress must be drained.
@@ -309,7 +349,7 @@ impl<P: htc::Protocol> Registered<P> {
             Interface::Opening if state.session.is_none() => {
                 let reserved = self
                     .hif
-                    .with_runtime(|runtime| Ok(Owner::reserve(&runtime, self.config)))
+                    .with_runtime(|runtime| Ok(Owner::reserve(&runtime, state.config)))
                     .map_err(Failure::Kernel)?;
                 match reserved {
                     Ok(session) => state.session = Some(session),

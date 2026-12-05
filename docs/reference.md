@@ -932,8 +932,18 @@ The kernel process-context owner retains mapped and unmapped retirement
 tokens, polls without waiting under RTNL or the HIF mutex, and uses the
 original five-second VDEV response timeout with exact-ticket revalidation.
 Credit exhaustion is retryable. A timeout requires fenced recovery, not
-speculative deletion. Channel changes use a fresh session after retirement;
-in-place retuning is not yet implemented. The caller still owns wiphy registration and regulatory/channel authorization.
+speculative deletion. Channel changes retain the exact VDEV incarnation:
+the last accepted START/RESTART profile is committed only on its matching
+successful response, and cleared by STOP, deletion, start failure or timeout.
+Retuning immediately revokes the host binding, cancels superseded unpublished
+commands, and waits for published responses. A changed channel profile orders
+STOP/response, DOWN, status restoration, START/response, UP, capture and new
+binding; an NSS-only change repairs the parameter without restarting the
+channel. This follows the stop/start monitor retune sequence in the original
+ath12k mac.c. A repeated request for the original channel cannot revive a
+closed binding. The accepted profile is command evidence, not an RF
+measurement or a hardware ingress fence. The caller still owns wiphy
+registration and regulatory/channel authorization.
 
 
 The shared Linux netdev bridge now registers the receive-only monitor role

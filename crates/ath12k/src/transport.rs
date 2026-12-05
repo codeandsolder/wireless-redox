@@ -985,7 +985,7 @@ impl Transport {
         if ready.radio() != target.radio {
             return Err(Error::WrongRadioPlan);
         }
-        let (vdev, awaiting, parameters) = self.vdevs.monitor_state(target)?;
+        let (vdev, awaiting, parameters, started) = self.vdevs.monitor_state(target)?;
         Ok(crate::monitor_control::Snapshot {
             target,
             vdev,
@@ -993,6 +993,7 @@ impl Transport {
             filter_pending: self.monitor_pending.is_some(),
             data_format: ready.plan().resources().decap().into(),
             parameters,
+            started,
             route: self.capture_route().filter(|route| route.target == target),
             awaiting,
         })

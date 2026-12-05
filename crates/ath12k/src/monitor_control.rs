@@ -9,8 +9,8 @@ use crate::{
     transport::{CaptureRoute, VifTarget},
     vdev::{Command, Parameters, Phase, State, Ticket},
     wmi_vdev::{
-        Channel, Create, DataFormat, Kind, Mbssid, Parameter, SetParam, Start, StartKind, Streams,
-        Subtype, Up,
+        Create, DataFormat, Kind, Mbssid, Parameter, SetParam, Start, StartKind, StartProfile,
+        Streams, Subtype, Up,
     },
 };
 
@@ -25,16 +25,22 @@ pub struct Config {
     pub streams_2g: Streams,
     /// Stream capability for the upper bands.
     pub streams_5g: Streams,
-    /// Preferred streams for the selected channel.
-    pub streams: Streams,
-    /// Channel already authorized by the platform.
-    pub channel: Channel,
-    /// Configured TX spatial stream count, from the radio chain mask.
-    pub nss: core::num::NonZeroU8,
+    /// Initial authorized channel and stream configuration.
+    pub tuning: Tuning,
     /// Radio RTS threshold in firmware units.
     pub rts_threshold: u32,
     /// Firmware statistics identifier, when allocated.
     pub stats_id: Option<u8>,
+}
+
+/// Channel selection supplied by the regulatory owner. A changed profile
+/// uses STOP/DOWN/START on the same VDEV, not identifier reuse.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Tuning {
+    /// Authorized channel and associated START parameters.
+    pub profile: StartProfile,
+    /// Configured TX spatial stream count, from the radio chain mask.
+    pub nss: core::num::NonZeroU8,
 }
 
 /// Coherent snapshot from the original transport lock.
@@ -52,6 +58,8 @@ pub struct Snapshot {
     pub data_format: DataFormat,
     /// Published common VDEV parameters.
     pub parameters: Parameters,
+    /// Acknowledged channel request, only while the VDEV is started.
+    pub started: Option<StartProfile>,
     /// Exact usable capture activation, if any.
     pub route: Option<CaptureRoute>,
     /// Exact published VDEV response still outstanding.
@@ -89,13 +97,16 @@ pub enum Error {
     CaptureOwned,
     /// Firmware faulted or the VDEV is unexpectedly terminal.
     Faulted,
+    /// Administrative teardown is irreversible.
+    Closing,
 }
 
 /// Configuration and monotonic close intent for one reserved monitor VDEV.
 ///
 /// The owner serializes its own commands and retains unpublished
-/// reservations. Retuning is performed by closing and opening a session
-/// with a new authorized channel; an old activation is never reused.
+/// reservations. Retuning keeps the original VDEV, but revokes the host
+/// binding and establishes a new capture activation after the acknowledged
+/// channel transition. An old activation is never reused across a restart.
 #[derive(Debug)]
 #[must_use = "retain the VDEV until retirement or fenced boot recovery"]
 pub struct Session {
@@ -131,6 +142,21 @@ impl Session {
         self.closing
     }
 
+    /// Replace the desired channel without predicting firmware state.
+    /// The caller cancels an unpublished superseded command and revokes
+    /// any existing host binding before advancing the new intent.
+    ///
+    /// # Errors
+    /// Administrative teardown has already started.
+    pub fn retune(&mut self, tuning: Tuning) -> Result<bool, Error> {
+        if self.closing {
+            return Err(Error::Closing);
+        }
+        let changed = self.config.tuning != tuning;
+        self.config.tuning = tuning;
+        Ok(changed)
+    }
+
     const fn create(&self) -> Command<'static> {
         Command::Create(Create {
             target: self.target,
@@ -157,16 +183,16 @@ impl Session {
                 pmf: false,
                 multi_link: None,
             },
-            channel: self.config.channel,
+            channel: self.config.tuning.profile.channel,
             beacon_interval: 0,
             dtim_period: 0,
             beacon_tx_rate: 0,
-            streams: self.config.streams,
-            he_ops: 0,
-            cac_duration_ms: 0,
-            regdomain: 0,
+            streams: self.config.tuning.profile.streams,
+            he_ops: self.config.tuning.profile.he_ops,
+            cac_duration_ms: self.config.tuning.profile.cac_duration_ms,
+            regdomain: self.config.tuning.profile.regdomain,
             mbssid: NO_MBSSID,
-            punct_bitmap: u32::MAX,
+            punct_bitmap: self.config.tuning.profile.punct_bitmap,
         })
     }
 
@@ -183,7 +209,7 @@ impl Session {
         [
             Parameter::TxEncap(snapshot.data_format),
             Parameter::RxDecap(snapshot.data_format),
-            Parameter::SpatialStreams(self.config.nss),
+            Parameter::SpatialStreams(self.config.tuning.nss),
             Parameter::RtsThreshold(self.config.rts_threshold),
         ]
         .into_iter()
@@ -205,7 +231,11 @@ impl Session {
         {
             return Err(Error::WrongTarget);
         }
-        if bound.is_some() && (self.closing || bound != snapshot.route) {
+        let tuned = snapshot.started == Some(self.config.tuning.profile);
+        let parameter = self.missing_parameter(snapshot);
+        if bound.is_some()
+            && (self.closing || bound != snapshot.route || !tuned || parameter.is_some())
+        {
             return Ok(Action::Unbind);
         }
         if snapshot.vdev.phase == Phase::Faulted {
@@ -230,10 +260,19 @@ impl Session {
         if matches!(snapshot.mode, MonitorMode::Capture(owner) if owner != self.target) {
             return Err(Error::CaptureOwned);
         }
+        // A superseded START may have completed while a new channel was
+        // requested. Stop the acknowledged old profile before changing
+        // parameters or issuing another START. Keep the same incarnation.
+        if matches!(snapshot.vdev.phase, Phase::Up | Phase::Started) && !tuned {
+            return Ok(Action::Vdev(Command::Stop(self.target)));
+        }
+        if snapshot.vdev.phase == Phase::Created && owns_capture {
+            return Ok(Action::RestoreStatus);
+        }
         if matches!(
             snapshot.vdev.phase,
             Phase::Created | Phase::Started | Phase::Up
-        ) && let Some(command) = self.missing_parameter(snapshot)
+        ) && let Some(command) = parameter
         {
             return Ok(Action::Vdev(command));
         }
