@@ -7,7 +7,7 @@
 
 use super::{Error, Result, station::BssSelection};
 use crate::inventory::WiphyId;
-use core::num::NonZeroU64;
+use core::num::{NonZeroU64, NonZeroUsize};
 use wireless_ieee80211::{
     discovery::{Kind, Observation, Ssid},
     element::{ElementId, Elements},
@@ -147,6 +147,8 @@ struct Entry<T> {
     parent: Option<Id>,
     /// Published child records prevent removal of their original beacon.
     children: usize,
+    previous: Option<NonZeroUsize>,
+    next: Option<NonZeroUsize>,
     beacon: Option<Frame<T>>,
     probe: Option<Frame<T>>,
 }
@@ -250,6 +252,8 @@ pub struct Cache<T, S> {
     counters: Counters,
     closed: bool,
     slots: S,
+    head: Option<NonZeroUsize>,
+    tail: Option<NonZeroUsize>,
     marker: core::marker::PhantomData<T>,
 }
 
@@ -298,6 +302,8 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             counters,
             closed: false,
             slots,
+            head: None,
+            tail: None,
             marker: core::marker::PhantomData,
         })
     }
@@ -324,17 +330,33 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         Ok((self.counters, self.slots))
     }
 
+    fn linked(&self, slot: Option<NonZeroUsize>) -> Option<&Entry<T>> {
+        self.slots.as_ref().get(slot?.get() - 1)?.0.as_ref()
+    }
+
+    fn linked_mut(&mut self, slot: NonZeroUsize) -> Option<&mut Entry<T>> {
+        self.slots.as_mut().get_mut(slot.get() - 1)?.0.as_mut()
+    }
+
+    fn entries_from(&self, slot: Option<NonZeroUsize>) -> impl Iterator<Item = &Entry<T>> {
+        core::iter::successors(self.linked(slot), |e| self.linked(e.next))
+    }
+
     fn entries(&self) -> impl Iterator<Item = &Entry<T>> {
-        self.slots.as_ref().iter().filter_map(|s| s.0.as_ref())
+        self.entries_from(self.head)
     }
 
     fn find(&self, id: Id) -> Option<usize> {
-        let entry = self.slots.as_ref().get(id.slot)?.0.as_ref()?;
-        (entry.id == id).then_some(id.slot)
+        self.entry(id).map(|_| id.slot)
     }
 
     fn entry(&self, id: Id) -> Option<&Entry<T>> {
-        self.slots.as_ref().get(self.find(id)?)?.0.as_ref()
+        self.slots
+            .as_ref()
+            .get(id.slot)?
+            .0
+            .as_ref()
+            .filter(|e| e.id == id)
     }
 
     const fn changed(&mut self) {
@@ -346,10 +368,21 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         if !entry.removable() {
             return None;
         }
+        let (previous, next) = (entry.previous, entry.next);
         if let Some(parent) = entry.parent {
             let parent_index = self.find(parent)?;
             let root = self.slots.as_mut().get_mut(parent_index)?.0.as_mut()?;
             root.children = root.children.checked_sub(1)?;
+        }
+        if let Some(previous) = previous {
+            self.linked_mut(previous)?.next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(next) = next {
+            self.linked_mut(next)?.previous = previous;
+        } else {
+            self.tail = previous;
         }
         let entry = self.slots.as_mut().get_mut(index)?.0.take()?;
         Some(entry.retire())
@@ -408,6 +441,9 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         else {
             return Err((Error::NO_SPACE, owner));
         };
+        let Some(slot) = index.checked_add(1).and_then(NonZeroUsize::new) else {
+            return Err((Error::NO_SPACE, owner));
+        };
         let retired = if self.slots.as_ref()[index].0.is_some() {
             let Some(retired) = self.retire_at(index) else {
                 return Err((Error::PROTOCOL, owner));
@@ -437,9 +473,19 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             holds: 0,
             parent,
             children: 0,
+            previous: self.tail,
+            next: None,
             beacon,
             probe,
         });
+        if let Some(tail) = self.tail {
+            if let Some(last) = self.linked_mut(tail) {
+                last.next = Some(slot);
+            }
+        } else {
+            self.head = Some(slot);
+        }
+        self.tail = Some(slot);
         if let Some(parent) = parent
             && let Some(i) = self.find(parent)
             && let Some(root) = self.slots.as_mut()[i].0.as_mut()
@@ -577,7 +623,10 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
     /// Resolve a live or retained record and its original shared beacon.
     #[must_use = "use the original retained advertisement"]
     pub fn view(&self, id: Id, now: u64) -> Option<View<'_>> {
-        let entry = self.entry(id)?;
+        self.view_entry(self.entry(id)?, now)
+    }
+
+    fn view_entry<'a>(&'a self, entry: &'a Entry<T>, now: u64) -> Option<View<'a>> {
         if !entry.visible(now) {
             return None;
         }
@@ -587,7 +636,7 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             .as_ref()
             .or_else(|| self.entry(entry.parent?)?.beacon.as_ref());
         Some(View {
-            id,
+            id: entry.id,
             metadata: entry.last,
             capability: entry.fixed.capability,
             interval_tu: entry.fixed.interval_tu,
@@ -613,14 +662,17 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
             return Err(Error::NO_DEVICE);
         }
         let id = self
-            .entries()
+            .slots
+            .as_ref()
+            .iter()
+            .filter_map(|s| s.0.as_ref())
             .filter(|e| {
                 e.fixed.capability & 3 == 1
                     && e.name.matches(selection.ssid)
                     && (e.holds != 0 || recent(now, e.last.seen_ms))
                     && selection.bssid.is_none_or(|b| b == e.bssid)
                     && selection.frequency_khz.is_none_or(|f| f == e.frequency)
-                    && self.view(e.id, now).is_some_and(|view| eligible(&view))
+                    && self.view_entry(e, now).is_some_and(|view| eligible(&view))
             })
             .max_by_key(|e| {
                 (
@@ -673,11 +725,17 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
 
     /// Next live BSS identity after a committed dump cursor, even when
     /// occupied slot indices are recycled by eviction.
+    /// An exact retained cursor advances directly; an evicted cursor resumes
+    /// at the next greater serial. Foreign wiphy cursors never select a record.
     #[must_use = "continue using the monotonic BSS identity"]
-    pub fn next(&self, after: Option<u64>, now: u64) -> Option<Id> {
-        self.entries()
-            .filter(|e| e.visible(now) && after.is_none_or(|n| e.id.serial.get() > n))
-            .min_by_key(|e| e.id.serial)
+    pub fn next(&self, after: Option<Id>, now: u64) -> Option<Id> {
+        let start = match after {
+            Some(id) if id.wiphy != self.counters.wiphy => return None,
+            Some(id) => self.entry(id).map_or(self.head, |e| e.next),
+            None => self.head,
+        };
+        self.entries_from(start)
+            .find(|e| e.visible(now) && after.is_none_or(|id| e.id.serial > id.serial))
             .map(|e| e.id)
     }
 
