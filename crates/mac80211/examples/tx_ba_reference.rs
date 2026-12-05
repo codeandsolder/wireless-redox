@@ -17,8 +17,8 @@ use wireless_ieee80211::{
 use wireless_mac80211::{
     rx_ba::AggregationMode,
     tx_ba::{
-        Capabilities, Effect, Owner, Request, Session, SessionId, StartResult, StopMode,
-        StopReason, TxDisposition,
+        Capabilities, DialogTokens, Effect, Owner, Request, Session, SessionId, StartResult,
+        StopMode, StopReason, TxDisposition,
     },
 };
 
@@ -150,7 +150,7 @@ impl Case {
             stop: None,
         };
         let Effect::FenceStart(id) =
-            check(session.begin(true, self.timeout, NOW, &mut Default::default()))?
+            check(session.begin(true, self.timeout, NOW, &mut DialogTokens::default()))?
         else {
             return Err(io::Error::other("start fence"));
         };

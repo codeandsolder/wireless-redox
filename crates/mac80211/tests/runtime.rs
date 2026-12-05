@@ -686,3 +686,6 @@ fn rx_policy_revalidates_exact_mlme_port_and_negotiated_protocol() -> Test {
     );
     Ok(())
 }
+
+#[path = "runtime/mlo_ba.rs"]
+mod mlo_ba;
