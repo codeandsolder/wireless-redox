@@ -1,0 +1,124 @@
+diff --git a/include/linux/netlink.h b/include/linux/netlink.h
+index 882e9c1..aa7a9d2 100644
+--- a/include/linux/netlink.h
++++ b/include/linux/netlink.h
+@@ -227,6 +227,9 @@ int netlink_has_listeners(struct sock *sk, unsigned int group);
+ bool netlink_strict_get_check(struct sk_buff *skb);
+ 
+ int netlink_unicast(struct sock *ssk, struct sk_buff *skb, __u32 portid, int nonblock);
++/* Consume skb; never deliver to a different incarnation of the port. */
++int netlink_unicast_cookie(struct sock *ssk, struct sk_buff *skb,
++			   __u32 portid, u64 cookie);
+ int netlink_broadcast(struct sock *ssk, struct sk_buff *skb, __u32 portid,
+ 		      __u32 group, gfp_t allocation);
+ 
+@@ -312,6 +315,8 @@ struct netlink_notify {
+ 	struct net *net;
+ 	u32 portid;
+ 	int protocol;
++	/* Zero if this socket never acquired a kernel socket cookie. */
++	u64 socket_cookie;
+ };
+ 
+ struct nlmsghdr *
+diff --git a/include/net/genetlink.h b/include/net/genetlink.h
+index 7b84f2c..22ab7d4 100644
+--- a/include/net/genetlink.h
++++ b/include/net/genetlink.h
+@@ -43,6 +43,9 @@ struct genl_info;
+  * @policy: netlink policy
+  * @netnsok: set to true if the family can handle network
+  *	namespaces and should be presented in all of them
++ * @native_attrs: family validates raw attributes itself; policy remains exported
++ *	to the controller for introspection. Header and credential checks remain
++ *	in generic netlink. Callback must not use info->attrs.
+  * @parallel_ops: operations can be called in parallel and aren't
+  *	synchronized by the core genetlink code
+  * @pre_doit: called before an operation's doit callback, it may
+@@ -82,6 +85,7 @@ struct genl_family {
+ 	unsigned int		maxattr;
+ 	u8			netnsok:1;
+ 	u8			parallel_ops:1;
++	u8			native_attrs:1;
+ 	u8			n_ops;
+ 	u8			n_small_ops;
+ 	u8			n_split_ops;
+diff --git a/net/netlink/af_netlink.c b/net/netlink/af_netlink.c
+index fec8b52..d5b40c1 100644
+--- a/net/netlink/af_netlink.c
++++ b/net/netlink/af_netlink.c
+@@ -759,6 +759,7 @@ static int netlink_release(struct socket *sock)
+ 						.net = sock_net(sk),
+ 						.protocol = sk->sk_protocol,
+ 						.portid = nlk->portid,
++						.socket_cookie = atomic64_read(&sk->sk_cookie),
+ 					  };
+ 		blocking_notifier_call_chain(&netlink_chain,
+ 				NETLINK_URELEASE, &n);
+@@ -1326,8 +1327,8 @@ static int netlink_unicast_kernel(struct sock *sk, struct sk_buff *skb,
+ 	return ret;
+ }
+ 
+-int netlink_unicast(struct sock *ssk, struct sk_buff *skb,
+-		    u32 portid, int nonblock)
++static int netlink_unicast_impl(struct sock *ssk, struct sk_buff *skb,
++				u32 portid, int nonblock, u64 cookie)
+ {
+ 	struct sock *sk;
+ 	int err;
+@@ -1342,6 +1343,14 @@ retry:
+ 		kfree_skb(skb);
+ 		return PTR_ERR(sk);
+ 	}
++	/* Check the referenced destination, not a separate port lookup.
++	 * Recheck on every retry before filtering or delivering the skb.
++	 */
++	if (cookie && (u64)atomic64_read(&sk->sk_cookie) != cookie) {
++		sock_put(sk);
++		kfree_skb(skb);
++		return -ESTALE;
++	}
+ 	if (netlink_is_kernel(sk))
+ 		return netlink_unicast_kernel(sk, skb, ssk);
+ 
+@@ -1362,8 +1371,24 @@ retry:
+ 
+ 	return netlink_sendskb(sk, skb);
+ }
++int netlink_unicast(struct sock *ssk, struct sk_buff *skb,
++		    u32 portid, int nonblock)
++{
++	return netlink_unicast_impl(ssk, skb, portid, nonblock, 0);
++}
+ EXPORT_SYMBOL(netlink_unicast);
+ 
++int netlink_unicast_cookie(struct sock *ssk, struct sk_buff *skb,
++			   u32 portid, u64 cookie)
++{
++	if (!cookie) {
++		kfree_skb(skb);
++		return -EINVAL;
++	}
++	return netlink_unicast_impl(ssk, skb, portid, MSG_DONTWAIT, cookie);
++}
++EXPORT_SYMBOL_GPL(netlink_unicast_cookie);
++
+ int netlink_has_listeners(struct sock *sk, unsigned int group)
+ {
+ 	int res = 0;
+diff --git a/net/netlink/genetlink.c b/net/netlink/genetlink.c
+index 7925a79..41f59ef 100644
+--- a/net/netlink/genetlink.c
++++ b/net/netlink/genetlink.c
+@@ -934,7 +934,10 @@ genl_family_rcv_msg_attrs_parse(const struct genl_family *family,
+ 	struct nlattr **attrbuf;
+ 	int err;
+ 
+-	if (!ops->maxattr)
++	/* A native family parses the same bounded message itself. Keep its
++	 * policy available to the controller, but do not parse twice.
++	 */
++	if (family->native_attrs || !ops->maxattr)
+ 		return NULL;
+ 
+ 	attrbuf = kmalloc_array(ops->maxattr + 1,

@@ -1,7 +1,20 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # The protocol crates are real kernel objects, not Cargo-built userspace
 # archives. All use the exact target flags and core metadata from Kbuild.
+# The isolated native family probe requires the explicit generic core patch.
+# It never links a legacy wireless C helper or registers a physical radio.
+ifeq ($(WIRELESS_REDOX_GENL_PROBE),1)
+obj-m += wireless_genl_probe.o
+wireless_genl_probe-y := genl_probe_main.o genl_helper.o wireless_ieee80211.o wireless_mac80211.o wireless_cfg80211.o
+else
 obj-m += wireless_redox_probe.o wireless_mt7925_probe.o
+endif
+ifeq ($(WIRELESS_REDOX_GENL_CRDA),1)
+CFLAGS_genl_helper.o += -DREDOX_GENL_CRDA
+endif
+ifeq ($(WIRELESS_REDOX_GENL_TESTMODE),1)
+CFLAGS_genl_helper.o += -DREDOX_GENL_TESTMODE
+endif
 wireless_redox_probe-y := probe_main.o ath12k_adapter_check.o probe_helper.o dma_helper.o irq_helper.o remoteproc_helper.o qrtr_helper.o platform_irq_helper.o platform_resource_helper.o firmware_helper.o netdev_helper.o wiphy_helper.o crypto_helper.o wireless_ieee80211.o \
 	wireless_mac80211.o wireless_ath12k.o wireless_cfg80211.o
 
@@ -22,6 +35,7 @@ RUSTFLAGS_wireless_mt7925.o := $(redox-extern-ieee) $(redox-extern-mac) -Zemit-s
 RUSTFLAGS_wireless_mac80211.o := $(redox-extern-ieee)
 RUSTFLAGS_wireless_ath12k.o := $(redox-extern-ieee) $(redox-extern-mac)
 RUSTFLAGS_wireless_cfg80211.o := $(redox-extern-ieee) $(redox-extern-mac)
+RUSTFLAGS_genl_probe_main.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) -Ldependency=$(obj) -Zemit-stack-sizes
 RUSTFLAGS_probe_main.o := $(redox-extern-ieee) $(redox-extern-mac) \
 	$(redox-extern-ath) $(redox-extern-cfg) -Ldependency=$(obj)
 RUSTFLAGS_ath12k_adapter_check.o := $(redox-extern-ieee) $(redox-extern-mac) \
@@ -47,6 +61,7 @@ $(obj)/wireless_cfg80211.o: $(redox-root)/crates/cfg80211/src/lib.rs $(obj)/wire
 $(obj)/wireless_mt7925.o: $(redox-root)/crates/mt7925/src/lib.rs $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o FORCE
 	+$(call if_changed_dep,redox_lib)
 $(obj)/probe_main.o $(obj)/ath12k_adapter_check.o: $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o $(obj)/wireless_ath12k.o $(obj)/wireless_cfg80211.o
+$(obj)/genl_probe_main.o: $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o $(obj)/wireless_cfg80211.o
 $(obj)/mt7925_probe_main.o: $(obj)/wireless_mt7925.o
 $(obj)/mt7925_adapter_check.o: $(obj)/wireless_mt7925.o $(obj)/wireless_cfg80211.o
 
