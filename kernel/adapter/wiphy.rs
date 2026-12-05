@@ -240,6 +240,7 @@ pub(crate) struct MonitorChannel {
     passive: u8,
     radar: u8,
     noht: u8,
+    pub(crate) dfs_region: u8,
 }
 
 impl MonitorChannel {

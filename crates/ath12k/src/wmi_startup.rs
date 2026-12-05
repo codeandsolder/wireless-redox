@@ -334,6 +334,50 @@ impl<'a> Phy<'a> {
     }
 }
 
+/// Complete selected EXT PHY record, retained independently of the DMA
+/// initialization plan. These words use the original firmware layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhyDetails {
+    /// Original HT capability words (2.4 GHz, upper bands).
+    pub ht: [u32; 2],
+    /// Original VHT capability words.
+    pub vht: [u32; 2],
+    /// Original HE MAC capability words, including the extension.
+    pub he_mac: [[u32; 2]; 2],
+    /// Original HE PHY capability words.
+    pub he_phy: [[u32; 3]; 2],
+    /// Original HE PPE records (NSS minus one, RU mask, eight NSS words).
+    pub he_ppe: [[u32; 10]; 2],
+    /// Advertised VHT MCS words.
+    pub vht_mcs: [u32; 2],
+    /// Advertised HE MCS words.
+    pub he_mcs: [u32; 2],
+    /// Original bandwidth-dependent NSS ratio word.
+    pub nss_ratio: u32,
+}
+
+impl Phy<'_> {
+    /// Retain the complete PHY capabilities while the event is borrowed.
+    /// # Errors
+    /// The firmware supplied only a truncated capability record.
+    pub fn details(self) -> Result<PhyDetails, Error> {
+        let w = words::<59>(self.record)?;
+        Ok(PhyDetails {
+            ht: [w[7], w[15]],
+            vht: [w[8], w[16]],
+            vht_mcs: [w[9], w[17]],
+            he_mcs: [w[11], w[19]],
+            he_mac: [[w[10], w[50]], [w[18], w[51]]],
+            he_phy: [[w[22], w[23], w[24]], [w[25], w[26], w[27]]],
+            he_ppe: [
+                core::array::from_fn(|i| w[28 + i]),
+                core::array::from_fn(|i| w[38 + i]),
+            ],
+            nss_ratio: w[58],
+        })
+    }
+}
+
 /// Per-PHY extended regulatory capability record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Regulatory {

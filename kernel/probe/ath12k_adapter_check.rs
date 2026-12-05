@@ -328,7 +328,7 @@ mod startup_codegen {
     #[used]
     static MONITOR_RADIO: unsafe fn(
         &Owner,
-        &super::wiphy::Profile<'_>,
+        &super::monitor_wiphy::Limits<'_>,
         &CStr,
         u32,
     ) -> Result<Arc<MonitorRadio>> = MonitorRadio::register;

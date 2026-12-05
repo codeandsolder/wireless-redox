@@ -1204,6 +1204,7 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
     );
     assert_eq!(transport.control_phase(), ControlPhase::Prepared);
     assert_eq!(transport.radio_ready(), None);
+    assert_eq!(transport.phy_capabilities(), None);
     assert_eq!(transport.available(endpoint), 6);
     assert_eq!(transport.reserved(endpoint), 2);
     assert_eq!(
@@ -1227,6 +1228,7 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
         Err(transport::Error::WrongPipe)
     );
     assert_eq!(transport.radio_ready(), None);
+    assert_eq!(transport.phy_capabilities(), None);
     assert!(matches!(
         check(transport.receive(PIPE.boot, 2, &reply, None))?,
         Inbound::Service {
@@ -1236,6 +1238,9 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
     ));
     let ready = transport.radio_ready().ok_or("unified ready")?;
     assert_eq!(ready.plan(), &plan);
+    let caps = transport.phy_capabilities().ok_or("acknowledged PHY")?;
+    assert_eq!(caps.boot, PIPE.boot);
+    assert_eq!(caps.radio, plan.radio());
     assert_eq!(ready.radio().firmware_pdev, 42);
     assert_eq!(ready.mac(), [2, 0x22, 0x33, 0x44, 0x55, 0x66]);
     assert_eq!(ready.total_peers(), 137);
@@ -1252,6 +1257,7 @@ fn wmi_init_ownership_advances_only_at_doorbell_and_successful_ready() -> Result
     );
     assert_eq!(transport.available(endpoint), 8);
     assert_eq!(transport.radio_ready(), None);
+    assert_eq!(transport.phy_capabilities(), None);
     Ok(())
 }
 

@@ -11,7 +11,7 @@ use crate::{
     rx_wire::MetadataVersion,
     transport::BootIdentity,
     wmi::{Message, MessageId, Services, Tag},
-    wmi_startup::{self, Base, Extension, Mode, Phy, Regulatory},
+    wmi_startup::{self, Base, EhtPhy, Extension, Extension2, Mode, Phy, PhyDetails, Regulatory},
 };
 
 /// Encoded Wave 7 initialization command size in bytes.
@@ -512,9 +512,42 @@ const fn tlv_header(tag: Tag, bytes: u16) -> u32 {
     ((tag.0 as u32) << 16) | bytes as u32
 }
 
-/// Device-bound discovery snapshot. It retains only the information needed
-/// for resource initialization; full capability events remain available to
-/// the caller for regulatory and PHY registration.
+/// Owned, boot-bound PHY inventory used by the native radio frontend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Capabilities {
+    /// Exact firmware boot.
+    pub boot: BootIdentity,
+    /// Selected physical radio.
+    pub radio: Radio,
+    /// Complete original first-extension PHY capabilities.
+    pub phy: PhyDetails,
+    /// Matching second-extension PHY capabilities, if supplied.
+    pub eht: Option<EhtPhy>,
+    /// Full original firmware service inventory for feature qualification.
+    pub services: Services,
+}
+
+fn select_eht(radio: Radio, extension: &Extension2<'_>) -> Result<Option<EhtPhy>, Error> {
+    let Some(records) = extension.phys else {
+        return Ok(None);
+    };
+    let mut matched = None;
+    for record in records.iter() {
+        let phy = EhtPhy::parse(record)?;
+        if phy.mode == radio.mode() && phy.phy == radio.phy() {
+            if phy.pdev != radio.pdev() || phy.hw_link != radio.hw_link() {
+                return Err(Error::MissingPhy);
+            }
+            if matched.replace(phy).is_some() {
+                return Err(Error::DuplicatePhy);
+            }
+        }
+    }
+    Ok(matched)
+}
+
+/// Device-bound discovery snapshot. Keep the selected full capability
+/// records here, not in every copied INIT plan or datapath ring owner.
 #[derive(Debug)]
 pub struct Startup {
     boot: BootIdentity,
@@ -522,6 +555,8 @@ pub struct Startup {
     discovery: wmi_startup::Discovery,
     base: Option<Base>,
     radio: Option<Radio>,
+    details: Option<PhyDetails>,
+    eht: Option<EhtPhy>,
 }
 
 /// Validated WMI initialization for exactly one boot and endpoint.
@@ -582,6 +617,8 @@ impl Startup {
             discovery: wmi_startup::Discovery::new(boot, endpoint),
             base: None,
             radio: None,
+            details: None,
+            eht: None,
         }
     }
 
@@ -604,18 +641,49 @@ impl Startup {
         message: Message<'a>,
     ) -> Result<wmi_startup::DiscoveryEvent<'a>, Error> {
         let event = self.discovery.receive(boot, endpoint, message)?;
-        match &event {
-            wmi_startup::DiscoveryEvent::Base(base) => self.base = Some(*base),
-            wmi_startup::DiscoveryEvent::Extension(extension) => match Radio::select(extension) {
-                Ok(radio) => self.radio = Some(radio),
-                Err(error) => {
-                    self.discovery.close();
-                    return Err(error);
-                }
-            },
-            _ => {}
+        let result = match &event {
+            wmi_startup::DiscoveryEvent::Base(base) => {
+                self.base = Some(*base);
+                Ok(())
+            }
+            wmi_startup::DiscoveryEvent::Extension(extension) => self.select(extension),
+            wmi_startup::DiscoveryEvent::Extension2(extension) => self
+                .radio
+                .ok_or(Error::MissingPhy)
+                .and_then(|radio| select_eht(radio, extension))
+                .map(|eht| self.eht = eht),
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            self.discovery.close();
+            return Err(error);
         }
         Ok(event)
+    }
+
+    fn select(&mut self, extension: &Extension<'_>) -> Result<(), Error> {
+        let radio = Radio::select(extension)?;
+        let phy = matching_phy(extension, radio.mode(), radio.phy())?;
+        self.details = Some(phy.details()?);
+        self.radio = Some(radio);
+        Ok(())
+    }
+
+    /// Return the original complete discovery inventory. This is hardware
+    /// capability evidence, not a current regulatory authorization.
+    #[must_use = "use only the original complete discovery inventory"]
+    pub fn capabilities(&self) -> Option<Capabilities> {
+        if self.phase() != wmi_startup::Phase::Complete {
+            return None;
+        }
+        let services = self.discovery.services();
+        Some(Capabilities {
+            boot: self.boot,
+            radio: self.radio?,
+            phy: self.details?,
+            eht: self.eht,
+            services: *services,
+        })
     }
 
     /// The plan is available only after every required capability event.

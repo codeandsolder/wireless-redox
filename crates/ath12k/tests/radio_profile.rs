@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use wireless_ath12k::radio_profile::{BandProfile, Error};
+use wireless_ieee80211::channel::Band;
+
+#[path = "support/radio_profile.rs"]
+mod fixture;
+use fixture::{check, inventory};
+
+#[test]
+fn discovery_owns_matching_phy_and_eht_not_another_mode() -> Result<(), String> {
+    let caps = inventory(0, true)?;
+    assert_eq!(
+        (
+            caps.radio.mode(),
+            caps.radio.phy(),
+            caps.radio.pdev(),
+            caps.radio.hw_link()
+        ),
+        (4, 2, 42, 128)
+    );
+    assert_eq!(
+        caps.phy.he_mac,
+        [[0x1234_abcd, 0xcafe], [0x1122_3344, 0xbeef]]
+    );
+    assert_eq!(caps.phy.he_phy[1][0], 0x1234_56fe);
+    assert_eq!(caps.phy.nss_ratio, 5);
+    for service in [8, 98, 289, 247] {
+        assert!(caps.services.contains(service));
+    }
+    assert_eq!(caps.eht.ok_or("EHT")?.mac_5g[0], 0xabcd_ef01);
+    assert!(inventory(1, true).is_err());
+    assert!(inventory(2, true).is_err());
+    let missing = inventory(3, true)?;
+    assert!(missing.eht.is_none());
+    assert_eq!(
+        BandProfile::new(&missing, Band::Ghz5, true),
+        Err(Error::MissingEht)
+    );
+    assert!(check(BandProfile::new(&missing, Band::Ghz5, false))?.is_some());
+    Ok(())
+}
+
+#[test]
+fn profiles_derive_asymmetric_streams_and_band_specific_widths() -> Result<(), String> {
+    let caps = inventory(0, true)?;
+    let low = check(BandProfile::new(&caps, Band::Ghz2, true))?.ok_or("low band")?;
+    let mid = check(BandProfile::new(&caps, Band::Ghz5, true))?.ok_or("mid band")?;
+    let high = check(BandProfile::new(&caps, Band::Ghz6, true))?.ok_or("high band")?;
+    assert_eq!(low.antennas, [0x50, 0x80]);
+    assert_eq!(mid.antennas, [0x55, 0xa2]);
+    assert_eq!(low.channels().count(), 14);
+    assert_eq!(mid.channels().count(), 28);
+    assert_eq!(high.channels().count(), 60);
+    assert_eq!(low.rates().len(), 12);
+    assert_eq!(high.rates().len(), 8);
+    assert_eq!(low.ht.ok_or("HT")?.mcs[..4], [255, 0, 0, 0]);
+    assert!(low.vht.is_none());
+    assert!(high.ht.is_none() && high.vht.is_none());
+    let he = high.he.ok_or("HE")?;
+    assert_eq!(he.mac, [0x44, 0, 0x22, 0x11, 0xef, 0xbe]);
+    assert_eq!(he.phy[0], 0x0c);
+    assert_eq!(
+        he.mcs,
+        [
+            0xea, 0xff, 0xaa, 0xff, 0xea, 0xff, 0xaa, 0xff, 0xff, 0xff, 0xff, 0xff
+        ]
+    );
+    assert_eq!(
+        high.eht.ok_or("EHT")?.mcs,
+        [0x55, 0x44, 0x33, 0x66, 0x55, 0x44, 0x77, 0x66, 0x55]
+    );
+    assert!(!low.supports_width(80));
+    assert!(mid.supports_width(160));
+    assert!(!mid.supports_width(320));
+    assert!(high.supports_width(320));
+    let no_eht = check(BandProfile::new(&caps, Band::Ghz6, false))?.ok_or("no EHT")?;
+    assert!(!no_eht.supports_width(320));
+    assert!(no_eht.eht.is_none());
+    Ok(())
+}
+
+#[test]
+fn half_ratio_and_board_regulatory_gate_are_independent() -> Result<(), String> {
+    let mut caps = inventory(0, false)?;
+    caps.phy.nss_ratio = 1;
+    let mid = check(BandProfile::new(&caps, Band::Ghz5, true))?.ok_or("mid band")?;
+    let he = mid.he.ok_or("HE")?;
+    assert_eq!(he.mcs[4..8], [0xfe, 0xff, 0xfa, 0xff]);
+    assert!(!mid.permits_region(5855, 40, 1));
+    assert!(!mid.permits_region(5855, 40, 0));
+    assert!(mid.permits_region(5855, 40, 2));
+    assert!(mid.permits_region(5815, 40, 1));
+    let caps = inventory(0, true)?;
+    let mid = check(BandProfile::new(&caps, Band::Ghz5, true))?.ok_or("mid band")?;
+    assert!(mid.permits_region(5855, 40, 1));
+    Ok(())
+}
+
+#[test]
+fn invalid_ppe_does_not_overrun_or_publish_a_partial_element() -> Result<(), String> {
+    let mut caps = inventory(0, true)?;
+    caps.phy.he_phy[0][1] |= 0x80 << 16;
+    caps.phy.he_ppe[0][0] = 8;
+    caps.phy.he_ppe[0][1] = 1;
+    assert_eq!(BandProfile::new(&caps, Band::Ghz2, true), Err(Error::Ppe));
+    caps.phy.he_ppe[0][0] = 0;
+    caps.phy.he_ppe[0][1] = 16;
+    assert_eq!(BandProfile::new(&caps, Band::Ghz2, true), Err(Error::Ppe));
+    caps.phy.he_ppe[0][1] = 1;
+    let mut eht = caps.eht.ok_or("EHT")?;
+    eht.phy_2g[1] |= 8 << 8;
+    eht.ppe_2g[0] = 0;
+    eht.ppe_2g[1] = 32;
+    caps.eht = Some(eht);
+    assert_eq!(BandProfile::new(&caps, Band::Ghz2, true), Err(Error::Ppe));
+    Ok(())
+}
