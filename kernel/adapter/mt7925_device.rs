@@ -287,6 +287,9 @@ where
     F: Recovery,
 {
     pub(super) fn netdev_credit(&self) -> Result<bool> {
+        if !self.context.rf_allowed() {
+            return Err(EBUSY);
+        }
         self.tx.netdev_credit()
     }
 
@@ -298,6 +301,16 @@ where
             poll: wireless_mt7925::dma::Poll::Tx,
             error: EIO,
         }) {
+            self.engine.fault(fault);
+        }
+    }
+
+    /// A failed policy drain or partially applied country requires native
+    /// recovery, not another host revision on a possibly transmitting device.
+    pub(super) fn regulatory_fault(&mut self, error: Error) {
+        use super::mt7925_irq::{Cause, Service};
+        self.context.close_radio();
+        if let Some(fault) = self.context.control.signal_fault(Cause::Regulatory(error)) {
             self.engine.fault(fault);
         }
     }

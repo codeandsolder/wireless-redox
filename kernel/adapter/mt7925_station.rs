@@ -247,6 +247,9 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
             }
             plan
         };
+        if plan.requires_rf_admission() && !context.rf_allowed() {
+            return Err(Failure::Regulatory(regulatory::Error::Denied));
+        }
         plan.qualify_channel(context.regulatory(), permit)
             .map_err(Failure::Regulatory)?;
         if !context.ready_for(ticket.station().epoch) || !engine.matches_mailbox(&context.mailbox) {
@@ -293,6 +296,9 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         links: &[control::BaLink],
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
+        if agreement.enabled && !context.rf_allowed() {
+            return Err(Failure::Regulatory(regulatory::Error::Denied));
+        }
         if !context.ready_for(self.status.epoch()) || !engine.matches_mailbox(&context.mailbox) {
             return Err(Failure::Hardware(boot::Error::WrongEpoch));
         }
@@ -320,6 +326,12 @@ impl<T: Send + 'static, C: Delivery<T>> Stations<T, C> {
         bindings: &[key::Binding],
     ) -> core::result::Result<(), Failure> {
         let _operation = self.operation.lock();
+        let (phase, _) = keys
+            .programming(operation)
+            .map_err(|error| Failure::Key(key::Error::Key(error)))?;
+        if phase != rx_security::Phase::Removing && !context.rf_allowed() {
+            return Err(Failure::Regulatory(regulatory::Error::Denied));
+        }
         let mut inventory = KBox::new_uninit(GFP_KERNEL)
             .map_err(|_| Failure::Kernel(ENOMEM))?
             .write(const { key::Inventory::new() });

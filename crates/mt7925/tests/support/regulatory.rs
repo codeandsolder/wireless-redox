@@ -8,6 +8,7 @@ use wireless_mt7925::{
     device_config::Config,
     eeprom,
     power::{self, Rates},
+    profile::Width,
     regulatory::{self, Access, Client, HostChannel, Phy, Policy, Regulatory, Table, Usage, flags},
 };
 
@@ -268,9 +269,13 @@ const fn host(band: Band, number: u16, limit: i8) -> HostChannel<'static> {
     HostChannel {
         channel: Channel { band, number },
         flags: 0,
+        width: Width::Mhz160,
+        ofdm_width: Width::Mhz160,
+        he_width: Width::Mhz160,
         access: Access::Initiate,
         limit,
         rates: None,
+        density: None,
     }
 }
 
@@ -503,6 +508,7 @@ fn complete_country_sku_and_channel_generation() -> Result<(), String> {
         world_fallback: false,
         unii: 0x1f,
         eht: true,
+        streams: 4,
         channels: &channels,
     };
     let mut radio = Regulatory::new(EPOCH);
@@ -539,6 +545,7 @@ fn partial_policy_failure_and_invalid_preflight() -> Result<(), String> {
         world_fallback: false,
         unii: 0x1f,
         eht: true,
+        streams: 4,
         channels: &channels,
     };
     let mut table = Table::new();
@@ -600,6 +607,7 @@ fn fallback_requires_explicit_indoor_policy() -> Result<(), String> {
         world_fallback: true,
         unii: 0x1f,
         eht: true,
+        streams: 4,
         channels: &channels,
     };
     let mut table = Table::new();
@@ -661,6 +669,7 @@ fn installed_firmware_country_transaction() -> Result<(), String> {
             world_fallback: false,
             unii: 0x1f,
             eht: true,
+            streams: 4,
             channels: &channels,
         };
         let mut table = Table::new();
@@ -709,6 +718,7 @@ fn boot_phy_limits_gate_regulatory_permissions() -> Result<(), String> {
         world_fallback: false,
         unii: 0x1f,
         eht: true,
+        streams: 4,
         channels: &channels,
     };
     for raw in 0..=7 {
@@ -768,5 +778,116 @@ fn boot_phy_limits_gate_regulatory_permissions() -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn bonded_sku_intersects_density_and_rate_envelopes() -> Result<(), String> {
+    let image = image()?;
+    let config = configure(&image, 1)?;
+    let mut spread = Rates::uniform(0);
+    spread.he[0] = [6; 12];
+    spread.eht[15] = [24; 16];
+    let mut channels = [36, 40, 44, 48].map(|n| host(Band::Ghz5, n, 40));
+    channels[1].flags = flags::PSD;
+    channels[1].density = Some(power::Density::new(-20, Some(&spread)).ok_or("density")?);
+    channels[2].flags = flags::PSD;
+    channels[2].density = Some(power::Density::new(-5, None).ok_or("density")?);
+    let policy = Policy {
+        country: check(Country::new(*b"PL"))?,
+        environment: Environment::Indoor,
+        world_fallback: false,
+        unii: 0x1f,
+        eht: true,
+        streams: 2,
+        channels: &channels,
+    };
+    let mut radio = Regulatory::new(EPOCH);
+    let mut table = Table::new();
+    let mut link = RegulatoryLink::default();
+    let mut session = Session::new(EPOCH);
+    let mut rx = [0; 1024];
+    let mut tx = [0; 8192];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut rx);
+    check(radio.apply(config, policy, &mut table, &mut transport, &mut tx))?;
+    let wide = channel(Band::Ghz5, 36, 42, Bandwidth::Mhz80);
+    assert_eq!(
+        check(radio.permit(&table, wide, Usage::Initiate, Phy::He))?.limit(),
+        Some(-5)
+    );
+    let record = link.sent[4..]
+        .iter()
+        .filter(|(_, body)| body[13] == 2)
+        .flat_map(|(_, body)| body[52..].as_chunks::<{ power::RECORD_LEN }>().0.iter())
+        .find(|row| row[0] == 42)
+        .ok_or("missing bonded SKU")?;
+    assert_eq!(&record[1..110], &[(-20_i8).to_le_bytes()[0]; 109]);
+    assert_eq!(&record[110..122], &[(-14_i8).to_le_bytes()[0]; 12]);
+    assert_eq!(&record[434..], &[(-5_i8).to_le_bytes()[0]; 16]);
+    Ok(())
+}
+
+#[test]
+fn frontend_width_nss_and_missing_psd_are_enforced() -> Result<(), String> {
+    let image = image()?;
+    let config = configure(&image, 1)?;
+    let mut channels = [36, 40, 44, 48].map(|n| host(Band::Ghz5, n, 40)).to_vec();
+    channels[0].flags = flags::PSD;
+    for row in &mut channels {
+        row.ofdm_width = Width::Mhz20;
+    }
+    channels.extend([1, 5].map(|n| HostChannel {
+        width: Width::Mhz20,
+        ofdm_width: Width::Mhz20,
+        he_width: Width::Mhz20,
+        ..host(Band::Ghz6, n, 20)
+    }));
+    let policy = Policy {
+        country: check(Country::new(*b"PL"))?,
+        environment: Environment::Indoor,
+        world_fallback: false,
+        unii: 0x1f,
+        eht: true,
+        streams: 1,
+        channels: &channels,
+    };
+    let mut radio = Regulatory::new(EPOCH);
+    let mut table = Table::new();
+    let mut link = RegulatoryLink::default();
+    let mut session = Session::new(EPOCH);
+    let mut rx = [0; 1024];
+    let mut tx = [0; 8192];
+    let mut transport = SessionTransport::new(&mut session, &mut link, &mut rx);
+    check(radio.apply(config, policy, &mut table, &mut transport, &mut tx))?;
+    let single = |band, primary, center, width| ChannelContext {
+        streams: [1, 1],
+        ..channel(band, primary, center, width)
+    };
+    let missing = single(Band::Ghz5, 36, 36, Bandwidth::Mhz20);
+    assert!(
+        radio
+            .permit(&table, missing, Usage::Initiate, Phy::He)
+            .is_err()
+    );
+    check(radio.permit(&table, missing, Usage::Listen, Phy::He))?;
+    let forty = single(Band::Ghz5, 44, 46, Bandwidth::Mhz40);
+    assert!(
+        radio
+            .permit(&table, forty, Usage::Initiate, Phy::Ofdm)
+            .is_err()
+    );
+    check(radio.permit(&table, forty, Usage::Initiate, Phy::He))?;
+    let six = single(Band::Ghz6, 1, 3, Bandwidth::Mhz40);
+    assert!(radio.permit(&table, six, Usage::Listen, Phy::He).is_err());
+    assert!(
+        radio
+            .permit(
+                &table,
+                channel(Band::Ghz5, 44, 44, Bandwidth::Mhz20),
+                Usage::Listen,
+                Phy::He
+            )
+            .is_err()
+    );
     Ok(())
 }

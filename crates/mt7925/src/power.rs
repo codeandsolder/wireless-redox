@@ -126,6 +126,62 @@ impl Rates {
     }
 }
 
+/// A qualified PSD ceiling in conducted half-dBm/MHz. Per-rate
+/// spreading is credited only from the actual board/PHY envelope;
+/// an unqualified rate or unknown SKU slot receives no spreading credit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Density<'a> {
+    limit: i16,
+    spreading: Option<&'a Rates>,
+}
+
+impl<'a> Density<'a> {
+    /// Construct a representable density bound. Spreading values are
+    /// nonnegative half-dB, bounded by the maximum 320 MHz nominal gain
+    /// (50 half-dB). This is validation, not a spectral measurement.
+    #[must_use = "do not invent power below the firmware's usable range"]
+    pub fn new(limit: i16, spreading: Option<&'a Rates>) -> Option<Self> {
+        if limit < -127 {
+            return None;
+        }
+        if let Some(spreading) = spreading {
+            let mut valid = true;
+            spreading.segments(Band::Ghz2, |_, rates| {
+                valid &= rates.iter().all(|gain| (0..=50).contains(gain));
+            });
+            if !valid {
+                return None;
+            }
+        }
+        Some(Self { limit, spreading })
+    }
+
+    /// Intersect every SKU slot with this density and the rate-specific
+    /// qualified envelope. Unused/unknown slots use the scalar bound.
+    pub fn restrict(self, band: Band, limits: &mut [i8; SKU_LEN]) {
+        let bound = |gain: i8| {
+            let limit = self.limit.saturating_add(i16::from(gain)).min(126);
+            // new() validates the lower bound and nonnegative gains.
+            i8::try_from(limit).unwrap_or(-127)
+        };
+        let mut cursor = 0;
+        if let Some(spreading) = self.spreading {
+            spreading.segments(band, |offset, gains| {
+                for limit in &mut limits[cursor..offset] {
+                    *limit = (*limit).min(bound(0));
+                }
+                for (limit, gain) in limits[offset..offset + gains.len()].iter_mut().zip(gains) {
+                    *limit = (*limit).min(bound(*gain));
+                }
+                cursor = offset + gains.len();
+            });
+        }
+        for limit in &mut limits[cursor..] {
+            *limit = (*limit).min(bound(0));
+        }
+    }
+}
+
 /// One firmware power-table record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Record {

@@ -311,6 +311,18 @@ impl BandProfile {
         self.he_width
     }
 
+    /// Maximum legacy/HT/VHT width, independent of HE/EHT.
+    #[must_use = "do not infer legacy wide operation from HE"]
+    pub fn ofdm_width(self) -> Width {
+        if self.modes.contains(Mode::Vht) {
+            self.width
+        } else if self.modes.contains(Mode::Ht) {
+            self.width.min(Width::Mhz40)
+        } else {
+            Width::Mhz20
+        }
+    }
+
     /// Jointly supported modes.
     #[must_use = "use the actual advertised modes"]
     pub const fn modes(self) -> Modes {
@@ -619,6 +631,12 @@ impl Profile {
     #[must_use = "publish only qualified roles"]
     pub const fn roles(self) -> Roles {
         self.roles
+    }
+
+    /// Qualified stream count.
+    #[must_use = "retain the frontend stream ceiling"]
+    pub const fn streams(self) -> u8 {
+        self.streams
     }
 
     /// Published antenna mask, bounded by the frontend RX metadata.

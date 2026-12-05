@@ -32,6 +32,7 @@ type Problem = plane::Error<Error>;
 pub(crate) enum Cause {
     Plane(Problem),
     Mailbox(Error),
+    Regulatory(Error),
     Service { poll: dma::Poll, error: Error },
 }
 

@@ -12,6 +12,7 @@ use wireless_mt7925::{
     control::{Bandwidth, ChannelContext},
     offchannel::{self, Progress, ScanTarget, Termination, Ticket},
     regulatory::{self, Permit, Phy, Usage},
+    regulatory_gate::{Gate, Ticket as Revision},
     scan::{self, Ies, Plan},
 };
 
@@ -38,6 +39,8 @@ pub(crate) enum State {
 /// Host scan ownership is separate and completed only after this retires.
 pub(crate) struct Session {
     host: HostTicket,
+    gate: Arc<Gate>,
+    revision: Revision,
     target: ScanTarget,
     input: ScanInput,
     permits: KVVec<Permit>,
@@ -78,6 +81,8 @@ impl Session {
         {
             return Err(EINVAL);
         }
+        let gate = live.context.host_gate();
+        let revision = gate.admitted().ok_or(EACCES)?;
         let mut permits = KVVec::with_capacity(input.channels.len(), GFP_KERNEL)?;
         for spec in input.channels.iter().copied() {
             if spec.flags & regulatory::flags::DISABLED != 0 {
@@ -90,6 +95,8 @@ impl Session {
         }
         let session = Self {
             host,
+            gate,
+            revision,
             target,
             input,
             permits,
@@ -170,7 +177,7 @@ impl Session {
 
     pub(crate) fn state<P: Frontend>(&self, live: &Live<'_, P>) -> State {
         let Some(ticket) = self.native else {
-            if self.aborted {
+            if self.aborted || !self.gate.current(self.revision) {
                 return State::Done { aborted: true };
             }
             return if self.cursor == self.permits.len() {
@@ -187,7 +194,7 @@ impl Session {
         };
         match live.context.offchannel.progress(live.context.regulatory()) {
             Progress::Scanning(id) if id == ticket => {
-                if self.aborted {
+                if self.aborted || !self.gate.current(self.revision) {
                     State::Stop(ticket)
                 } else {
                     State::Running(ticket)
@@ -275,6 +282,8 @@ impl Session {
         Arc::new(
             Observation {
                 host: self.host,
+                gate: self.gate.clone(),
+                revision: self.revision,
                 native,
                 channels,
                 antennas,
@@ -312,7 +321,7 @@ impl Session {
         let result = unsafe { live.context.offchannel.release_after_fence(ticket) }
             .map_err(Failure::Offchannel)?;
         self.native = None;
-        self.aborted |= result != Termination::ScanComplete;
+        self.aborted |= result != Termination::ScanComplete || !self.gate.current(self.revision);
         self.cursor += self.batch_count;
         self.batch_count = 0;
         Ok(())
@@ -324,6 +333,8 @@ impl Session {
 /// ticket from a late firmware notification.
 pub(crate) struct Observation {
     host: HostTicket,
+    gate: Arc<Gate>,
+    revision: Revision,
     native: offchannel::Ticket,
     channels: KVVec<Channel>,
     antennas: u8,
@@ -343,7 +354,8 @@ impl Observation {
         frame: &wireless_mt7925::rx_normalize::Frame<'_, '_, super::streaming::CpuPacket>,
     ) -> Result {
         let metadata = frame.metadata();
-        if self.native.epoch() != epoch
+        if !self.gate.current(self.revision)
+            || self.native.epoch() != epoch
             || !self.channels.contains(&metadata.channel)
             || metadata.fcs_error()
             || metadata.security.icv_error

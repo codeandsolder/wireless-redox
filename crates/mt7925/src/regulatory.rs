@@ -13,7 +13,7 @@ use crate::{
     control::{Bandwidth, ChannelContext},
     device_config::{Config, POWER_LIMIT},
     mcu::{Command, Operation, Response},
-    power::{self, Rates},
+    power::{self, Density, Rates},
     profile::Width,
     session::{Epoch, Reply},
     transport::{self, Link, SessionTransport},
@@ -136,6 +136,12 @@ pub struct HostChannel<'a> {
     pub channel: Channel,
     /// Original Linux channel restrictions.
     pub flags: u32,
+    /// Maximum contiguous geometry qualified by the frontend.
+    pub width: Width,
+    /// Maximum legacy/HT/VHT geometry.
+    pub ofdm_width: Width,
+    /// Maximum HE/EHT geometry.
+    pub he_width: Width,
     /// Host-authorized access, including DFS and client requirements.
     pub access: Access,
     /// Total conducted-power ceiling, in signed half-dBm. Includes host
@@ -143,6 +149,8 @@ pub struct HostChannel<'a> {
     pub limit: i8,
     /// Optional additional board per-rate ceilings in the same units.
     pub rates: Option<&'a Rates>,
+    /// Qualified PSD bound, including any rate-specific spreading envelope.
+    pub density: Option<Density<'a>>,
 }
 
 /// Complete host-owned regulatory input for one transition.
@@ -160,6 +168,8 @@ pub struct Policy<'a> {
     pub unii: u8,
     /// Platform permits EHT.
     pub eht: bool,
+    /// Maximum frontend spatial streams (both TX and RX).
+    pub streams: u8,
     /// Resolved primary-channel inventory.
     pub channels: &'a [HostChannel<'a>],
 }
@@ -172,6 +182,10 @@ struct Entry {
     limit: i8,
     no_cck: bool,
     host_index: u8,
+    width: Width,
+    ofdm_width: Width,
+    he_width: Width,
+    density_known: bool,
 }
 
 const EMPTY: Rule = Rule {
@@ -301,6 +315,7 @@ impl Table {
             };
             let mut flags = host.flags
                 | restriction.flags
+                | host.width.restrictions()
                 | width_flags(restriction.bandwidth)
                 | width
                     .min(if channel.band == Band::Ghz2 {
@@ -318,7 +333,10 @@ impl Table {
             if flags & f::NO_IR != 0 {
                 access = access.min(Access::Client);
             }
-            if flags & f::NO_20 != 0 || !sku_contains(channel) {
+            if flags & f::NO_20 != 0
+                || !sku_contains(channel)
+                || flags & f::PSD != 0 && host.density.is_none()
+            {
                 access = Access::Listen;
             }
             if access != Access::Initiate {
@@ -331,6 +349,10 @@ impl Table {
                 limit: host.limit,
                 no_cck: restriction.no_cck,
                 host_index: u8::try_from(index).map_err(|_| Error::Geometry)?,
+                width: host.width,
+                ofdm_width: host.ofdm_width,
+                he_width: host.he_width,
+                density_known: host.density.is_some(),
             });
         }
         Ok(())
@@ -357,10 +379,19 @@ impl Table {
             flags: restriction.flags,
             limit: 126,
             no_cck: restriction.no_cck,
+            ofdm_width: Width::Mhz160,
+            he_width: Width::Mhz160,
         };
+        let mut density_known = true;
         for offset in 0..width / 20 {
             let sub = Channel::from_frequency_khz(center.band, start + 10_000 + offset * 20_000)?;
             let entry = self.lookup(sub)?;
+            if width > entry.width.mhz() {
+                return None;
+            }
+            segment.ofdm_width = segment.ofdm_width.min(entry.ofdm_width);
+            segment.he_width = segment.he_width.min(entry.he_width);
+            density_known &= entry.density_known;
             segment.access = segment.access.min(entry.access);
             segment.flags |= entry.flags;
             segment.limit = segment.limit.min(entry.limit);
@@ -386,6 +417,9 @@ impl Table {
             {
                 return None;
             }
+        }
+        if restriction.flags & f::PSD != 0 && !density_known {
+            segment.access = Access::Listen;
         }
         if segment.flags & f::NO_IR != 0 {
             segment.access = segment.access.min(Access::Client);
@@ -417,11 +451,14 @@ impl Table {
                 else {
                     continue;
                 };
-                if let Some(rates) = self
-                    .lookup(sub)
-                    .and_then(|entry| policy.channels[usize::from(entry.host_index)].rates)
-                {
-                    rates.restrict(channel.band, limits);
+                if let Some(entry) = self.lookup(sub) {
+                    let host = policy.channels[usize::from(entry.host_index)];
+                    if let Some(rates) = host.rates {
+                        rates.restrict(channel.band, limits);
+                    }
+                    if let Some(density) = host.density {
+                        density.restrict(channel.band, limits);
+                    }
                 }
             }
             for limit in &mut *limits {
@@ -439,6 +476,8 @@ impl Table {
 
 #[derive(Clone, Copy, Debug)]
 struct Segment {
+    ofdm_width: Width,
+    he_width: Width,
     access: Access,
     flags: u32,
     limit: i8,
@@ -592,7 +631,7 @@ pub fn primary_channels(band: Band) -> impl Iterator<Item = Channel> {
         .filter(|channel| primary(*channel))
 }
 
-fn primary_index(channel: Channel) -> Option<usize> {
+pub(crate) fn primary_index(channel: Channel) -> Option<usize> {
     let n = usize::from(channel.number);
     match channel.band {
         Band::Ghz2 if (1..=14).contains(&n) => Some(n - 1),
@@ -873,7 +912,7 @@ impl Regulatory {
         };
         table.generation = Some(generation);
         self.environment = policy.environment;
-        self.streams = config.capabilities.phy.nss();
+        self.streams = config.capabilities.phy.nss().min(policy.streams);
         let phy = config.capabilities.phy;
         self.he = if phy.supports_he() {
             if phy.ldpc() {
@@ -962,10 +1001,15 @@ impl Regulatory {
         };
         let forbidden = match phy {
             Phy::Cck => channel.control.band != Band::Ghz2 || segment.no_cck || width != 20,
-            Phy::Ofdm => segment.flags & f::NO_OFDM != 0 || channel.control.band == Band::Ghz6,
+            Phy::Ofdm => {
+                width > segment.ofdm_width.mhz()
+                    || segment.flags & f::NO_OFDM != 0
+                    || channel.control.band == Band::Ghz6
+            }
             Phy::He | Phy::Eht => {
                 self.he
                     .is_none_or(|max| width > max.for_he(channel.control.band).mhz())
+                    || width > segment.he_width.mhz()
                     || segment.flags & (f::NO_OFDM | f::NO_HE) != 0
                     || phy == Phy::Eht && segment.flags & f::NO_EHT != 0
             }
@@ -995,14 +1039,22 @@ impl Regulatory {
 }
 
 fn validate(policy: Policy<'_>) -> Result<(), Error> {
-    if policy.channels.len() > MAX_CHANNELS || policy.unii & !0x1f != 0 {
+    if policy.channels.len() > MAX_CHANNELS
+        || policy.unii & !0x1f != 0
+        || !(1..=4).contains(&policy.streams)
+    {
         return Err(Error::Geometry);
     }
     let mut seen = 0_u128;
     for channel in policy.channels {
         let index = primary_index(channel.channel).ok_or(Error::Geometry)?;
         let bit = 1_u128 << index;
-        if channel.limit == 127 || channel.limit == i8::MIN || seen & bit != 0 {
+        if channel.limit == 127
+            || channel.limit == i8::MIN
+            || seen & bit != 0
+            || channel.ofdm_width > channel.width
+            || channel.he_width > channel.width
+        {
             return Err(Error::Geometry);
         }
         seen |= bit;
