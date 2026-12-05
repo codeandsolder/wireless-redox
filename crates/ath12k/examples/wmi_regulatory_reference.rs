@@ -110,7 +110,7 @@ fn rule(i: u32, output: &mut impl Write) -> Result<(), Box<dyn std::error::Error
     let value: Vec<u8> = [
         (2400 + i) | ((2440 + i) << 16),
         (20 + i % 16 * 20) | (i << 16) | ((255 - i) << 24),
-        0xface0000 | i * 37,
+        0xface_0000 | (i * 37),
         (if i & 1 != 0 { 4 } else { 0 }) | ((65535 - i) << 16),
     ]
     .into_iter()
