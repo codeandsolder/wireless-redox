@@ -253,12 +253,7 @@ pub fn verify<'a, K>(
             input(bytes, class, epoch.algorithm(), mmie)?,
         )
         .map_err(|_| Error::Authentication)?;
-    let difference = mmie
-        .mic
-        .iter()
-        .zip(expected)
-        .fold(0u8, |diff, (a, b)| diff | (a ^ b));
-    if difference != 0 {
+    if !crate::crypto::bip_tag(&expected, mmie.mic, epoch.algorithm().mic_bytes()) {
         return Err(Error::Authentication);
     }
     let proof = keys.commit_authenticated(ticket)?;

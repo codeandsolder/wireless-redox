@@ -169,16 +169,18 @@ fn all_four_suites_and_both_key_classes_authenticate_exact_transcripts() -> Test
             if beacon {
                 bytes[24..32].fill(0x99);
             }
-            let mut tampered = bytes;
-            tampered[total - 1] ^= 1;
-            assert_eq!(
-                bip::verify(&mut rx, BINDING, &tampered[..total], &mut crypto).err(),
-                Some(Error::Authentication)
-            );
-            assert_eq!(
-                check(rx.floor(receive, Traffic::Management))?,
-                Some(pn(IPN - 1)?)
-            );
+            for i in [total - algorithm.mic_bytes(), total - 1] {
+                let mut tampered = bytes;
+                tampered[i] ^= 1;
+                assert_eq!(
+                    bip::verify(&mut rx, BINDING, &tampered[..total], &mut crypto).err(),
+                    Some(Error::Authentication)
+                );
+                assert_eq!(
+                    check(rx.floor(receive, Traffic::Management))?,
+                    Some(pn(IPN - 1)?)
+                );
+            }
             let (stripped, proof) =
                 check(bip::verify(&mut rx, BINDING, &bytes[..total], &mut crypto))?;
             assert_eq!(stripped, &bytes[..length]);
@@ -191,7 +193,7 @@ fn all_four_suites_and_both_key_classes_authenticate_exact_transcripts() -> Test
                 bip::verify(&mut rx, BINDING, &bytes[..total], &mut crypto).err(),
                 Some(Error::Key(wireless_mac80211::rx_security::Error::Replay))
             );
-            assert_eq!(crypto.calls, 3);
+            assert_eq!(crypto.calls, 4);
         }
     }
     Ok(())

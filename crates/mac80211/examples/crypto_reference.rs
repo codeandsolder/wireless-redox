@@ -68,7 +68,9 @@ fn main() -> io::Result<()> {
             output.write_all(result.nonce.bytes())?;
         }
         let transmitter: [u8; 6] = header[10..16].try_into().map_err(io::Error::other)?;
-        output.write_all(&tkip::seed(&key, transmitter, number))?;
+        let mut seed = [0; 16];
+        tkip::seed(&key, transmitter, number, &mut seed);
+        output.write_all(&seed)?;
     }
     input.flush()?;
     output.flush()

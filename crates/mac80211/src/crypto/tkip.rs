@@ -41,35 +41,28 @@ const fn word(bytes: &[u8], offset: usize) -> u16 {
 }
 
 /// Derive the exact 16-byte ARC4 seed for a temporal key, transmitter and TSC.
-/// The caller must erase this ephemeral key after the synchronous operation.
-#[must_use = "use and erase the per-packet ARC4 key"]
-pub fn seed(temporal: &[u8; 16], transmitter: [u8; 6], number: PacketNumber) -> [u8; 16] {
+/// Write directly into the caller-owned temporary key; erase it after use.
+pub fn seed(temporal: &[u8; 16], transmitter: [u8; 6], number: PacketNumber, seed: &mut [u8; 16]) {
     let pn = number.get().to_le_bytes();
     let tsc = word(&pn, 0);
-    let mut phase = [
+    let mut mixed = [
         word(&pn, 2),
         word(&pn, 4),
         word(&transmitter, 0),
         word(&transmitter, 2),
         word(&transmitter, 4),
+        0,
     ];
     for round in 0u16..8 {
         let offset = usize::from(round & 1) * 2;
         for (index, key_offset) in [0, 4, 8, 12, 0].into_iter().enumerate() {
-            let previous = phase[(index + 4) % 5];
-            phase[index] = phase[index]
+            let previous = mixed[(index + 4) % 5];
+            mixed[index] = mixed[index]
                 .wrapping_add(substitute(previous ^ word(temporal, key_offset + offset)));
         }
-        phase[4] = phase[4].wrapping_add(round);
+        mixed[4] = mixed[4].wrapping_add(round);
     }
-    let mut mixed = [
-        phase[0],
-        phase[1],
-        phase[2],
-        phase[3],
-        phase[4],
-        phase[4].wrapping_add(tsc),
-    ];
+    mixed[5] = mixed[4].wrapping_add(tsc);
     for index in 0..6 {
         let previous = mixed[(index + 5) % 6];
         mixed[index] = mixed[index].wrapping_add(substitute(previous ^ word(temporal, index * 2)));
@@ -83,13 +76,12 @@ pub fn seed(temporal: &[u8; 16], transmitter: [u8; 6], number: PacketNumber) -> 
         };
         mixed[index] = mixed[index].wrapping_add((previous ^ key).rotate_right(1));
     }
-    let mut seed = [0; 16];
     seed[..3].copy_from_slice(&iv_prefix(number));
     seed[3] = ((mixed[5] ^ word(temporal, 0)) >> 1).to_le_bytes()[0];
-    for (bytes, value) in seed[4..].as_chunks_mut::<2>().0.iter_mut().zip(mixed) {
+    for (bytes, value) in seed[4..].as_chunks_mut::<2>().0.iter_mut().zip(&mixed) {
         bytes.copy_from_slice(&value.to_le_bytes());
     }
-    seed
+    crate::crypto::secret::erase(&mut mixed);
 }
 
 /// TKIP's first three IV octets, including the weak-key avoidance mask.
