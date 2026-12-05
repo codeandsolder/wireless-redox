@@ -981,3 +981,6 @@ fn failed_policy_install_returns_allocations_and_preserves_history() -> Result<(
     assert_eq!(old.rules.as_ptr(), old_ptr);
     Ok(())
 }
+
+#[path = "regulatory/retune.rs"]
+mod retune;
