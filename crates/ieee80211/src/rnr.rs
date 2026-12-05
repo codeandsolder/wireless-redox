@@ -26,38 +26,38 @@ pub struct Group {
 
 impl Group {
     /// TBTT Information Field Type (unknown types remain borrowed records).
-    #[must_use]
+    #[must_use = "use the advertised record layout type"]
     pub const fn kind(self) -> u8 {
         self.header & 3
     }
 
     /// Number of records following the header (1 through 16).
-    #[must_use]
+    #[must_use = "use the exact number of advertised TBTT records"]
     pub const fn count(self) -> u8 {
         (self.header >> 4) + 1
     }
 
     /// Filtered Neighbor AP flag.
-    #[must_use]
+    #[must_use = "preserve the filtered-neighbor flag"]
     pub const fn filtered(self) -> bool {
         self.header & 4 != 0
     }
 
     /// Co-located AP flag in the group header.
-    #[must_use]
+    #[must_use = "preserve the group co-location flag"]
     pub const fn colocated(self) -> bool {
         self.header & 8 != 0
     }
 
     /// Original packed group header octet.
-    #[must_use]
+    #[must_use = "retain the original packed header"]
     pub const fn raw_header(self) -> u8 {
         self.header
     }
 
     /// Convert a reference-supported operating class into a band and
     /// channel grid point. A real device must separately qualify the channel.
-    #[must_use]
+    #[must_use = "qualify the advertised channel before using it"]
     pub const fn channel(self) -> Option<Channel> {
         // Original ieee80211_operating_class_to_band, including deliberate
         // omissions of operating classes the reference does not recognize.
@@ -105,7 +105,7 @@ pub struct Record<'a> {
 impl Record<'_> {
     /// Decode the BSSID-bearing TBTT layouts defined in the pinned Linux
     /// headers (7–9 and 11+ bytes). Other layouts remain available as bytes.
-    #[must_use]
+    #[must_use = "retain the decoded TBTT fields or handle unsupported layouts"]
     pub fn tbtt(self) -> Option<Tbtt> {
         if self.group.kind() != 0 {
             return None;
@@ -135,7 +135,7 @@ impl Record<'_> {
     }
 
     /// Decode full TBTT MLD evidence or a type-one MLD-only record.
-    #[must_use]
+    #[must_use = "retain MLD evidence only when the record provides it"]
     pub fn partner(self) -> Option<Partner> {
         let (mld, tbtt) = match self.group.kind() {
             0 => {
@@ -180,7 +180,7 @@ pub struct Tbtt {
 
 impl Tbtt {
     /// A Multiple-BSSID member which is not the transmitted BSSID.
-    #[must_use]
+    #[must_use = "distinguish nontransmitted evidence from missing evidence"]
     pub fn nontransmitted(self) -> Option<bool> {
         self.bss_parameters.map(|p| p & 0x0c == 4)
     }
@@ -205,25 +205,25 @@ impl Mld {
     }
 
     /// Link identifier (four bits).
-    #[must_use]
+    #[must_use = "match the exact advertised MLD link"]
     pub const fn link_id(self) -> u8 {
         self.parameters.to_le_bytes()[0] & 15
     }
 
     /// BSS Parameters Change Count (eight bits).
-    #[must_use]
+    #[must_use = "compare the advertised BSS parameter revision"]
     pub const fn change_count(self) -> u8 {
         (self.parameters >> 4).to_le_bytes()[0]
     }
 
     /// Updates Included bit.
-    #[must_use]
+    #[must_use = "preserve the advertised update status"]
     pub const fn updates_included(self) -> bool {
         self.parameters & 0x1000 != 0
     }
 
     /// Disabled Link bit. Preserve it even for MLD-only advertisements.
-    #[must_use]
+    #[must_use = "exclude disabled links from actionable selection"]
     pub const fn disabled(self) -> bool {
         self.parameters & 0x2000 != 0
     }
@@ -253,7 +253,7 @@ pub struct Partner {
 
 impl Partner {
     /// Reference operating-class mapping, not a permission check.
-    #[must_use]
+    #[must_use = "qualify the partner channel separately from its advertisement"]
     pub const fn channel(self) -> Option<Channel> {
         Group {
             header: 0,
@@ -293,7 +293,7 @@ pub struct Records<'a> {
 
 impl<'a> Records<'a> {
     /// Start with the original complete information-element stream.
-    #[must_use]
+    #[must_use = "consume the iterator to validate the entire advertisement"]
     pub const fn new(ies: &'a [u8]) -> Self {
         Self {
             ies: Elements::new(ies),
