@@ -236,33 +236,31 @@ impl<T: AsRef<[u8]>, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Cache<T, S> {
         }
     }
 
-    pub(super) fn pin(&mut self, origin: FrameOrigin) {
-        if let FrameOrigin::Derived {
+    fn source_refs_mut(&mut self, origin: FrameOrigin) -> Option<&mut usize> {
+        let FrameOrigin::Derived {
             provenance,
             location,
             ..
         } = origin
-        {
-            if let Some(frame) = self.source_frame_mut(provenance.source, location)
-                && let FrameOrigin::Direct { refs, .. } = &mut frame.origin
-            {
-                *refs += 1;
-            }
+        else {
+            return None;
+        };
+        let frame = self.source_frame_mut(provenance.source, location)?;
+        match &mut frame.origin {
+            FrameOrigin::Direct { refs, .. } => Some(refs),
+            FrameOrigin::Derived { .. } => None,
+        }
+    }
+
+    pub(super) fn pin(&mut self, origin: FrameOrigin) {
+        if let Some(refs) = self.source_refs_mut(origin) {
+            *refs += 1;
         }
     }
 
     pub(super) fn unpin(&mut self, origin: FrameOrigin) {
-        if let FrameOrigin::Derived {
-            provenance,
-            location,
-            ..
-        } = origin
-        {
-            if let Some(frame) = self.source_frame_mut(provenance.source, location)
-                && let FrameOrigin::Direct { refs, .. } = &mut frame.origin
-            {
-                *refs -= 1;
-            }
+        if let Some(refs) = self.source_refs_mut(origin) {
+            *refs -= 1;
         }
     }
 
