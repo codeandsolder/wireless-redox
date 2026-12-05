@@ -640,50 +640,7 @@ mod netdev_check {
 #[path = "../adapter/wiphy.rs"]
 mod wiphy;
 
-mod wiphy_check {
-    use super::{streaming::DeviceRef, wiphy};
-    use core::num::NonZeroU64;
-    use kernel::{prelude::*, sync::Arc};
-    use wireless_cfg80211::scan::Ticket;
-    use wireless_ieee80211::channel::Channel;
-
-    pub(super) struct Policy;
-
-    // SAFETY: compile-only callbacks do not publish or retain a request.
-    unsafe impl wiphy::Operations for Policy {
-        fn start(&self, _: Ticket, _: wiphy::Interface, _: wiphy::ScanInput) -> Result {
-            Err(ENOTSUPP)
-        }
-        fn abort(&self, _: Ticket) {}
-        fn revoke(&self) {}
-        fn regulatory(&self, _: wiphy::RegulatoryChange) {}
-        fn join(&self) {}
-    }
-    type Radio = wiphy::Registered<Policy>;
-    unsafe fn register(
-        parent: &DeviceRef,
-        id: NonZeroU64,
-        profile: &wiphy::Profile<'_>,
-    ) -> Result<Radio> {
-        // SAFETY: diagnostic instantiates but never registers a wiphy.
-        unsafe { wiphy::Registered::register(parent, id, profile, Policy) }
-    }
-    #[used]
-    static REGISTER: unsafe fn(&DeviceRef, NonZeroU64, &wiphy::Profile<'_>) -> Result<Radio> =
-        register;
-    #[used]
-    static HANDLE: fn(&Radio) -> Arc<wiphy::Controller<Policy>> = Radio::controller;
-    #[used]
-    static DONE: fn(&wiphy::Controller<Policy>, Ticket, bool) -> Result =
-        wiphy::Controller::complete;
-    #[used]
-    static BSS: fn(&wiphy::Controller<Policy>, Ticket, Channel, i32, &[u8]) -> Result =
-        wiphy::Controller::report_bss;
-    #[used]
-    static SHUTDOWN: fn(&mut Radio) = Radio::shutdown;
-    #[used]
-    static UNREGISTER: fn(Radio) = core::mem::drop;
-}
+mod wiphy_check;
 
 #[allow(dead_code, reason = "compile-only native MT7925 scan execution")]
 #[path = "../adapter/mt7925_scan.rs"]

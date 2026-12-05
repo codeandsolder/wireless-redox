@@ -34,6 +34,7 @@ pub(crate) enum Progress {
     Wait { retry_ms: u64 },
     Response { deadline_ms: u64 },
     Active,
+    Paused,
     Retire,
     Retired,
 }
@@ -95,13 +96,14 @@ impl Owner {
     pub(crate) fn reserve<P: htc::Protocol>(
         runtime: &Runtime<'_, P>,
         config: Config,
+        tuning: Tuning,
     ) -> core::result::Result<Self, Failure> {
         let target = runtime
             .controller
             .allocate_monitor()
             .map_err(Failure::Prepare)?;
         Ok(Self {
-            session: Session::new(target, config),
+            session: Session::new(target, config, tuning),
             binding: None,
             mapped: None,
             awaiting: None,
@@ -134,7 +136,7 @@ impl Owner {
     pub(super) fn retune<P: htc::Protocol>(
         &mut self,
         runtime: &Runtime<'_, P>,
-        tuning: Tuning,
+        tuning: Option<Tuning>,
     ) -> core::result::Result<(), Failure> {
         self.check_boot(runtime)?;
         if self.session.retune(tuning).map_err(Failure::State)? {
@@ -334,6 +336,7 @@ impl Owner {
             Action::Unbind => self.unbind(runtime),
             Action::Wait => Ok(retry()),
             Action::Active => Ok(Progress::Active),
+            Action::Paused => Ok(Progress::Paused),
             Action::Retire => Ok(Progress::Retire),
         }
     }

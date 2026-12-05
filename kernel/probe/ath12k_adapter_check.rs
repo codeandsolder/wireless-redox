@@ -172,6 +172,11 @@ mod monitor_control;
 
 #[path = "../adapter/monitor_netdev.rs"]
 mod monitor_netdev;
+#[path = "../adapter/monitor_wiphy.rs"]
+mod monitor_wiphy;
+#[path = "../adapter/wiphy.rs"]
+mod wiphy;
+mod wiphy_check;
 
 // Instantiate the generic worker graph, not just its interfaces. These
 // retained function pointers are never called by the diagnostic module.
@@ -297,6 +302,7 @@ mod startup_codegen {
     static MONITOR_RESERVE: fn(
         &Live<'_>,
         wireless_ath12k::monitor_control::Config,
+        wireless_ath12k::monitor_control::Tuning,
     ) -> core::result::Result<Monitor, MonitorFailure> = Monitor::reserve;
     #[used]
     static MONITOR_ADVANCE: unsafe fn(
@@ -318,6 +324,27 @@ mod startup_codegen {
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Registration = wlfw::Registration<ProbeControl>;
     type MonitorRegistration = super::monitor_netdev::Registered<ProbeProtocol>;
+    type MonitorRadio = super::monitor_wiphy::Registered<ProbeProtocol>;
+    #[used]
+    static MONITOR_RADIO: unsafe fn(
+        &Owner,
+        &super::wiphy::Profile<'_>,
+        &CStr,
+        u32,
+    ) -> Result<Arc<MonitorRadio>> = MonitorRadio::register;
+    #[used]
+    static MONITOR_RADIO_RECOVERY: fn(
+        Arc<MonitorRadio>,
+    )
+        -> Arc<dyn super::monitor_netdev::Callbacks<ProbeProtocol>> = |radio| radio;
+    #[used]
+    static MONITOR_RADIO_DRAIN: fn(&MonitorRadio) -> Option<wireless_ath12k::transport::VifTarget> =
+        MonitorRadio::pending_drain;
+    #[used]
+    static MONITOR_RADIO_COMPLETE: unsafe fn(
+        &MonitorRadio,
+        wireless_ath12k::transport::VifTarget,
+    ) -> Result = MonitorRadio::complete_drain;
     #[used]
     static MONITOR_REGISTER: unsafe fn(
         &Owner,
@@ -328,8 +355,9 @@ mod startup_codegen {
     #[used]
     static MONITOR_RETUNE: fn(
         &Arc<MonitorRegistration>,
-        wireless_ath12k::monitor_control::Tuning,
-    ) -> Result = MonitorRegistration::retune;
+        Option<super::wiphy::Interface>,
+        Option<wireless_ath12k::monitor_control::Tuning>,
+    ) -> Result = MonitorRegistration::set_tuning;
     #[used]
     static MONITOR_DRAIN_REQUEST: fn(
         &MonitorRegistration,

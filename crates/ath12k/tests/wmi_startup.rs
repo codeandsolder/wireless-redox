@@ -436,3 +436,164 @@ fn initialization_plan_requires_every_advertised_discovery_event() -> Result<(),
     assert_eq!(plan.endpoint(), endpoint);
     Ok(())
 }
+
+fn monitor_radio() -> Result<wireless_ath12k::wmi_init::Radio, String> {
+    let ext = extension(1, Tag::MAC_PHY_CAPABILITIES)?;
+    let ext = check(Extension::parse(check(Message::parse(&ext))?))?;
+    check(wireless_ath12k::wmi_init::Radio::select(&ext))
+}
+
+#[test]
+fn selected_radio_preserves_band_limits() -> Result<(), String> {
+    use wireless_ath12k::wmi_vdev::Streams;
+    use wireless_ieee80211::channel::Band;
+    let radio = monitor_radio()?;
+    let low = radio.band(Band::Ghz2).ok_or("2.4 GHz")?;
+    let mid = radio.band(Band::Ghz5).ok_or("5 GHz")?;
+    let high = radio.band(Band::Ghz6).ok_or("6 GHz")?;
+    assert_eq!(low.range, [2400, 2500]);
+    assert_eq!(mid.range, [5000, 5924]);
+    assert_eq!(high.range, [5925, 7100]);
+    assert_eq!(radio.domain(), 100);
+    assert_eq!(low.max_bw, 80);
+    assert_eq!(mid.max_bw, 320);
+    assert_eq!(low.streams(), Some(Streams { tx: 2, rx: 1 }));
+    assert_eq!(high.streams(), Some(Streams { tx: 4, rx: 3 }));
+    assert!(!mid.contains(3000));
+    assert_eq!(radio.band(Band::Ghz60), None);
+    Ok(())
+}
+
+const fn monitor_request() -> wireless_ath12k::monitor_channel::Request {
+    use wireless_ath12k::monitor_channel::Request;
+    use wireless_ieee80211::channel::{Band, Channel};
+    Request {
+        primary: Channel {
+            band: Band::Ghz2,
+            number: 1,
+        },
+        center_mhz: 2412,
+        width_mhz: 20,
+        max_power: 24,
+        max_reg_power: 18,
+        max_antenna_gain: 6,
+        passive: true,
+        radar: true,
+    }
+}
+
+#[test]
+fn monitor_channel_modes_and_stream_counts() -> Result<(), String> {
+    use wireless_ath12k::{monitor_channel::Request, wmi_vdev::Streams};
+    use wireless_ieee80211::channel::{Band, Channel};
+    let radio = monitor_radio()?;
+    let request = monitor_request();
+    for (band, number, width, center, mode, streams) in [
+        (Band::Ghz2, 1, 20, 2412, 31, Streams { tx: 2, rx: 1 }),
+        (Band::Ghz2, 1, 40, 2422, 32, Streams { tx: 2, rx: 1 }),
+        (Band::Ghz5, 36, 20, 5180, 24, Streams { tx: 4, rx: 3 }),
+        (Band::Ghz5, 36, 40, 5190, 25, Streams { tx: 4, rx: 3 }),
+        (Band::Ghz5, 36, 80, 5210, 26, Streams { tx: 4, rx: 3 }),
+        (Band::Ghz5, 36, 160, 5250, 28, Streams { tx: 4, rx: 3 }),
+        (Band::Ghz6, 1, 20, 5955, 24, Streams { tx: 4, rx: 3 }),
+        (Band::Ghz6, 1, 40, 5965, 25, Streams { tx: 4, rx: 3 }),
+        (Band::Ghz6, 1, 80, 5985, 26, Streams { tx: 4, rx: 3 }),
+        (Band::Ghz6, 1, 160, 6025, 28, Streams { tx: 4, rx: 3 }),
+        (Band::Ghz6, 1, 320, 6105, 30, Streams { tx: 4, rx: 3 }),
+    ] {
+        let request = Request {
+            primary: Channel { band, number },
+            center_mhz: center,
+            width_mhz: width,
+            ..request
+        };
+        let tuning = check(request.tuning(radio))?;
+        let channel = tuning.profile.channel;
+        assert_eq!(channel.mode, mode);
+        assert_eq!(channel.center_mhz, center);
+        assert_eq!(
+            channel.primary_mhz,
+            request.primary.frequency_khz().ok_or("frequency")? / 1000
+        );
+        assert_eq!(channel.flags, (1 << 7) | (1 << 10));
+        assert_eq!(channel.max_power, 18);
+        assert_eq!(channel.max_reg_power, 18);
+        assert_eq!(channel.max_antenna_gain, 6);
+        assert_eq!(tuning.profile.streams, streams);
+        assert_eq!(tuning.nss.get(), streams.tx);
+        assert_eq!(tuning.profile.punct_bitmap, u32::MAX);
+    }
+    Ok(())
+}
+
+#[test]
+fn monitor_channel_rejects_invalid_geometry_and_power() -> Result<(), String> {
+    use wireless_ath12k::monitor_channel::{Error as ChannelError, Request};
+    use wireless_ieee80211::channel::{Band, Channel};
+    let radio = monitor_radio()?;
+    let request = monitor_request();
+    for bad in [
+        Request {
+            width_mhz: 80,
+            ..request
+        },
+        Request {
+            center_mhz: 2417,
+            ..request
+        },
+        Request {
+            primary: Channel {
+                band: Band::Ghz5,
+                number: 36,
+            },
+            center_mhz: 5330,
+            width_mhz: 320,
+            ..request
+        },
+        Request {
+            primary: Channel {
+                band: Band::Ghz60,
+                number: 1,
+            },
+            ..request
+        },
+    ] {
+        assert!(bad.tuning(radio).is_err());
+    }
+    let too_wide = Request {
+        primary: Channel {
+            band: Band::Ghz6,
+            number: 209,
+        },
+        center_mhz: 7065,
+        width_mhz: 160,
+        ..request
+    };
+    assert_eq!(too_wide.tuning(radio), Err(ChannelError::HardwareRange));
+    assert_eq!(
+        Request {
+            max_power: -5,
+            ..request
+        }
+        .tuning(radio)
+        .map(|tuning| tuning.profile.channel.max_power),
+        Ok(251)
+    );
+    assert_eq!(
+        Request {
+            max_reg_power: 128,
+            ..request
+        }
+        .tuning(radio),
+        Err(ChannelError::Power)
+    );
+    assert_eq!(
+        Request {
+            max_antenna_gain: -1,
+            ..request
+        }
+        .tuning(radio),
+        Err(ChannelError::Power)
+    );
+    Ok(())
+}

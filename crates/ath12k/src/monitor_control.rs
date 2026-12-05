@@ -25,8 +25,6 @@ pub struct Config {
     pub streams_2g: Streams,
     /// Stream capability for the upper bands.
     pub streams_5g: Streams,
-    /// Initial authorized channel and stream configuration.
-    pub tuning: Tuning,
     /// Radio RTS threshold in firmware units.
     pub rts_threshold: u32,
     /// Firmware statistics identifier, when allocated.
@@ -83,6 +81,8 @@ pub enum Action {
     Wait,
     /// The interface has a live host binding to its current capture route.
     Active,
+    /// No authorized channel: retain the VDEV but stop RF and capture.
+    Paused,
     /// Vacant or deleted; the platform must prove dependent owners drained
     /// before releasing the VDEV identity.
     Retire,
@@ -112,15 +112,17 @@ pub enum Error {
 pub struct Session {
     target: VifTarget,
     config: Config,
+    tuning: Option<Tuning>,
     closing: bool,
 }
 
 impl Session {
     /// Adopt a freshly reserved VDEV identity.
-    pub const fn new(target: VifTarget, config: Config) -> Self {
+    pub const fn new(target: VifTarget, config: Config, tuning: Tuning) -> Self {
         Self {
             target,
             config,
+            tuning: Some(tuning),
             closing: false,
         }
     }
@@ -142,18 +144,19 @@ impl Session {
         self.closing
     }
 
-    /// Replace the desired channel without predicting firmware state.
+    /// Replace or revoke the desired channel without predicting firmware state.
+    /// No authorized channel means stop and retain the original VDEV.
     /// The caller cancels an unpublished superseded command and revokes
     /// any existing host binding before advancing the new intent.
     ///
     /// # Errors
     /// Administrative teardown has already started.
-    pub fn retune(&mut self, tuning: Tuning) -> Result<bool, Error> {
+    pub fn retune(&mut self, tuning: Option<Tuning>) -> Result<bool, Error> {
         if self.closing {
             return Err(Error::Closing);
         }
-        let changed = self.config.tuning != tuning;
-        self.config.tuning = tuning;
+        let changed = self.tuning != tuning;
+        self.tuning = tuning;
         Ok(changed)
     }
 
@@ -174,7 +177,7 @@ impl Session {
         })
     }
 
-    const fn start(&self) -> Command<'static> {
+    const fn start(&self, tuning: Tuning) -> Command<'static> {
         Command::Start(Start {
             target: self.target,
             kind: StartKind::Initial {
@@ -183,16 +186,16 @@ impl Session {
                 pmf: false,
                 multi_link: None,
             },
-            channel: self.config.tuning.profile.channel,
+            channel: tuning.profile.channel,
             beacon_interval: 0,
             dtim_period: 0,
             beacon_tx_rate: 0,
-            streams: self.config.tuning.profile.streams,
-            he_ops: self.config.tuning.profile.he_ops,
-            cac_duration_ms: self.config.tuning.profile.cac_duration_ms,
-            regdomain: self.config.tuning.profile.regdomain,
+            streams: tuning.profile.streams,
+            he_ops: tuning.profile.he_ops,
+            cac_duration_ms: tuning.profile.cac_duration_ms,
+            regdomain: tuning.profile.regdomain,
             mbssid: NO_MBSSID,
-            punct_bitmap: self.config.tuning.profile.punct_bitmap,
+            punct_bitmap: tuning.profile.punct_bitmap,
         })
     }
 
@@ -205,11 +208,11 @@ impl Session {
         })
     }
 
-    fn missing_parameter(&self, snapshot: Snapshot) -> Option<Command<'static>> {
+    fn missing_parameter(&self, snapshot: Snapshot, tuning: Tuning) -> Option<Command<'static>> {
         [
             Parameter::TxEncap(snapshot.data_format),
             Parameter::RxDecap(snapshot.data_format),
-            Parameter::SpatialStreams(self.config.tuning.nss),
+            Parameter::SpatialStreams(tuning.nss),
             Parameter::RtsThreshold(self.config.rts_threshold),
         ]
         .into_iter()
@@ -231,8 +234,12 @@ impl Session {
         {
             return Err(Error::WrongTarget);
         }
-        let tuned = snapshot.started == Some(self.config.tuning.profile);
-        let parameter = self.missing_parameter(snapshot);
+        let tuned = self
+            .tuning
+            .is_some_and(|tuning| snapshot.started == Some(tuning.profile));
+        let parameter = self
+            .tuning
+            .and_then(|tuning| self.missing_parameter(snapshot, tuning));
         if bound.is_some()
             && (self.closing || bound != snapshot.route || !tuned || parameter.is_some())
         {
@@ -245,16 +252,17 @@ impl Session {
             return Ok(Action::Wait);
         }
         let owns_capture = snapshot.mode == MonitorMode::Capture(self.target);
-        if self.closing {
+        if self.closing || self.tuning.is_none() {
             return Ok(match snapshot.vdev.phase {
                 Phase::Up | Phase::Started => Action::Vdev(Command::Stop(self.target)),
                 Phase::StoppedUp => Action::Vdev(Command::Down(self.target)),
                 Phase::Created | Phase::Vacant | Phase::Deleted if owns_capture => {
                     Action::RestoreStatus
                 }
-                Phase::Created => Action::Vdev(Command::Delete(self.target)),
-                Phase::Vacant | Phase::Deleted => Action::Retire,
-                Phase::Faulted => return Err(Error::Faulted),
+                Phase::Created if self.closing => Action::Vdev(Command::Delete(self.target)),
+                Phase::Vacant | Phase::Deleted if self.closing => Action::Retire,
+                Phase::Vacant | Phase::Created => Action::Paused,
+                Phase::Deleted | Phase::Faulted => return Err(Error::Faulted),
             });
         }
         if matches!(snapshot.mode, MonitorMode::Capture(owner) if owner != self.target) {
@@ -276,9 +284,10 @@ impl Session {
         {
             return Ok(Action::Vdev(command));
         }
+        let tuning = self.tuning.ok_or(Error::Faulted)?;
         Ok(match snapshot.vdev.phase {
             Phase::Vacant => Action::Vdev(self.create()),
-            Phase::Created => Action::Vdev(self.start()),
+            Phase::Created => Action::Vdev(self.start(tuning)),
             Phase::Started => Action::Vdev(self.up()),
             Phase::Up => match snapshot.route {
                 Some(route) if bound == Some(route) => Action::Active,
