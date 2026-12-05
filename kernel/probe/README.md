@@ -160,9 +160,8 @@ MSDU status records, original decap formats and per-MPDU errors. Monitor
 default-status filter is published during startup. The live HTC controller
 exposes transactional full-capture, status-only and disable selections;
 full capture requires an exact up monitor VDEV. Filter publication is not
-a firmware acknowledgment or DMA fence. Board regulatory integration, firmware regulatory programming, ordered
-VDEV ingress drainage and physical capture qualification remain separate
-work. The native sink receives a bounded radiotap prefix
+a firmware acknowledgment or DMA fence. Ordered VDEV ingress drainage
+and physical capture qualification remain separate work. The native sink receives a bounded radiotap prefix
 and a scatter-backed MAC view for qualified raw or native-Wi-Fi captures.
 Native reconstruction restores validated full MPDU-start header fields,
 without copying bodies or manufacturing FCS. Native layout, FCS convention
@@ -210,9 +209,15 @@ acknowledged firmware inventory, intersects the original channel tables,
 and qualifies width and DFS-region restrictions. The native regulatory
 wire codecs cover country selection, extended rule lists and bounded
 scan-list batches; primary-WMI ingress delivers validated regulatory
-events before and after Unified Ready. Correlated country transactions,
-rule intersection, scan-list programming and ordered VDEV drain remain
-integration work.
+events before and after Unified Ready. The boot retains the original rule
+inventory, correlates published country transactions, and owns ordered
+scan-list replacement/append publication with exact host and firmware
+revisions. Linux snapshots intersect board and firmware limits; only
+explicit user country requests issue INIT_COUNTRY. The deferred monitor
+worker pauses the VDEV, completes the replacement list and qualifies the
+requested contiguous channel before resuming. Other RF producers still
+require their own admission/drain integration. CE publication is not a
+firmware acknowledgment or physical RF fence.
 In-place retuning accepts
 an authorized START profile and NSS, keeps the original VDEV, revokes
 host delivery immediately, and converges after the outstanding command

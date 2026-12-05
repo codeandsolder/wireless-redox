@@ -985,8 +985,7 @@ with STOP/DOWN/status restoration and no VDEV deletion. Recovery
 joins the endpoint and closes the wiphy callbacks, drains the original
 HIF, unregisters the child, then frees its wiphy. The platform supplies
 independent board channel restrictions and EHT policy, rather than a
-fabricated PHY capability table. Ordered VDEV drainage, firmware
-regulatory programming and physical RF/DMA qualification remain separate.
+fabricated PHY capability table. Ordered VDEV ingress drainage and physical RF/DMA qualification remain separate.
 
 ### ath12k boot-derived PHY profile
 
@@ -1043,9 +1042,29 @@ metadata and the original payload extent reach the protocol consumer
 without allocating a large rule array under the ingress lock. Other
 WMI services cannot impersonate the original radio's regulatory ingress.
 The original C differential covers country commands, scan-list batching
-and regulatory rule decoding. Boot inventory retention, correlated
-country-command ownership, board/kernel/firmware rule intersection and
-ordered scan-list programming with RF admission remain separate work.
+and regulatory rule decoding. The boot owner retains the validated rule
+inventory with an exact radio and revision identity. Host policy revisions
+revoke capture admission immediately; an unpublished country reservation
+can be cancelled, while a published request must receive its correlated
+response before a replacement proceeds. An ambiguous response or timeout
+faults the original epoch. Scan-list reservations retain the exact host,
+firmware and program identities; publication advances the immutable list
+only after the CE doorbell, with bounded message and credit capacity.
+All batches must publish before START, UP or capture activation is admitted.
+Publication does not imply a firmware acknowledgment or hardware fence.
+
+The native monitor worker intersects Linux regulatory and board limits
+with firmware rule coverage, bandwidth, power, PSD, antenna gain, DFS
+and passive restrictions, using the explicit 6 GHz power class rather
+than unioning classes. Only explicit user country notifications send
+INIT_COUNTRY; other Linux regulatory hints qualify the existing firmware
+inventory. The shared wiphy bridge is not a self-managed regulatory
+presentation. A policy change pauses the monitor through STOP/DOWN and
+status restoration before publishing the replacement list, then rechecks
+every occupied subchannel and chooses the actual allowed PHY generation
+before resuming the retained VDEV. Missing or empty qualified inventories
+leave capture blocked. Other transmit, CAC and scan-offload producers
+still need their own regulatory admission and drainage integration.
 
 LMAC worker bindings own the descriptor allocation and retain both
 coherent pointer tables. Each host pointer slot has a single writer.

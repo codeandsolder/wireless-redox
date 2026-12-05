@@ -13,7 +13,7 @@ use wireless_ath12k::{
 };
 use wireless_ieee80211::channel::{Band, Channel};
 
-pub(super) fn event(
+pub fn event(
     endpoint: Endpoint,
     phy: u32,
     alpha2: [u8; 2],
@@ -39,7 +39,7 @@ pub(super) fn event(
         payload.extend_from_slice(&0x0012_0014u32.to_le_bytes());
         for value in [
             0x03a9_0010,
-            5000 | (5900 << 16),
+            0x1388 | (0x170c << 16),
             0xa0 | (30 << 16) | (6 << 24),
             0,
             0,
@@ -50,7 +50,7 @@ pub(super) fn event(
     super::wmi_fixture::htc_event(endpoint, &payload)
 }
 
-pub(super) const fn channel(number: u16) -> ScanChannel {
+pub const fn channel(number: u16) -> ScanChannel {
     ScanChannel {
         channel: Channel {
             band: Band::Ghz5,
@@ -65,11 +65,7 @@ pub(super) const fn channel(number: u16) -> ScanChannel {
     }
 }
 
-pub(super) fn credits(
-    transport: &mut Transport,
-    endpoint: Endpoint,
-    count: u32,
-) -> Result<(), String> {
+pub fn credits(transport: &mut Transport, endpoint: Endpoint, count: u32) -> Result<(), String> {
     let mut header = check(Header::tx(endpoint, 8, 0, false))?;
     header.flags = 2;
     header.control[0] = 8;
