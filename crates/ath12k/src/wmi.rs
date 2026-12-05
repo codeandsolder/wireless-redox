@@ -35,6 +35,14 @@ impl MessageId {
     pub const SCAN: Self = Self(0x3001);
     /// Stop a firmware scan.
     pub const STOP_SCAN: Self = Self(0x3002);
+    /// Replace or append the firmware scan-channel inventory.
+    pub const SCAN_CHANNEL_LIST: Self = Self(0x3003);
+    /// Update the firmware country.
+    pub const SET_CURRENT_COUNTRY: Self = Self(0x3a001);
+    /// Select the firmware initial regulatory country/domain.
+    pub const SET_INIT_COUNTRY: Self = Self(0x3a004);
+    /// Extended country regulatory rule event.
+    pub const REG_CHAN_LIST_EXT: Self = Self(0x3a003);
     /// Create a firmware virtual device.
     pub const VDEV_CREATE: Self = Self(0x5001);
     /// Delete a firmware virtual device.
