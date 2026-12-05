@@ -120,16 +120,12 @@ pub(super) fn parse<'a>(
     if ies.len() > usize::from(limits.scan_ie_bytes) {
         return Err(Error::INVALID);
     }
-    let channels = if let Some(list) = attrs.attr(u::NL80211_ATTR_SCAN_FREQ_KHZ) {
-        if limits.scan_flags & (1 << 13) == 0 {
-            return Err(Error::UNSUPPORTED);
-        }
-        Channels::Explicit { list, khz: true }
-    } else if let Some(list) = attrs.attr(u::NL80211_ATTR_SCAN_FREQUENCIES) {
-        Channels::Explicit { list, khz: false }
-    } else {
-        Channels::All
-    };
+    let channels = channels(attrs);
+    if matches!(channels, Channels::Explicit { khz: true, .. })
+        && limits.scan_flags & (1 << 13) == 0
+    {
+        return Err(Error::UNSUPPORTED);
+    }
     let mut count = 0usize;
     let mut busy = false;
     let mut check = |frequency| -> Result<()> {
@@ -166,6 +162,33 @@ pub(super) fn parse<'a>(
     if busy {
         return Err(Error::BUSY);
     }
+    fields(attrs, target, channels)
+}
+
+/// Reconstruct the accepted immutable scan description without repeating
+/// dynamic admission. Only a previously accepted request may use this.
+pub(crate) fn view<'a>(attrs: &Request<'a, '_>, target: Target) -> Result<Scan<'a>> {
+    fields(attrs, target, channels(attrs))
+}
+
+fn channels<'a>(attrs: &Request<'a, '_>) -> Channels<'a> {
+    attrs.attr(u::NL80211_ATTR_SCAN_FREQ_KHZ).map_or_else(
+        || {
+            attrs
+                .attr(u::NL80211_ATTR_SCAN_FREQUENCIES)
+                .map_or(Channels::All, |list| Channels::Explicit {
+                    list,
+                    khz: false,
+                })
+        },
+        |list| Channels::Explicit { list, khz: true },
+    )
+}
+
+fn fields<'a>(attrs: &Request<'a, '_>, target: Target, channels: Channels<'a>) -> Result<Scan<'a>> {
+    let flags = attrs.u32(u::NL80211_ATTR_SCAN_FLAGS)?.unwrap_or(0);
+    let ssids = attrs.attr(u::NL80211_ATTR_SCAN_SSIDS);
+    let ies = attrs.bytes(u::NL80211_ATTR_IE).unwrap_or_default();
     let mac = attrs.mac(u::NL80211_ATTR_MAC)?;
     let mask = attrs.mac(u::NL80211_ATTR_MAC_MASK)?;
     let random = if flags & (1 << 3) != 0 {

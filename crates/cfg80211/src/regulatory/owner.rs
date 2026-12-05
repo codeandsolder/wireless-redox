@@ -283,6 +283,12 @@ pub struct Owner<'storage, P> {
 }
 
 impl<P: PolicyProvider> Owner<'_, P> {
+    /// Exact physical radio incarnation for prospective resource selection.
+    #[must_use = "match the qualified physical member before reservation"]
+    pub const fn radio(&self) -> NonZeroU64 {
+        self.state.identity.radio
+    }
+
     const fn advance(&mut self, now: u64) -> Result<(), Error> {
         if now < self.state.identity.now {
             return Err(Error::Time);
