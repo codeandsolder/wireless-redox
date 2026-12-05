@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Actual AP lifecycle with RF/inventory and original packet ownership.
+
+use super::{CH, NS, Test, check, inventory, publish_role, rf_authority};
+use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
+use wireless_cfg80211::{
+    dispatch::{self, Error, LinkTarget, Socket, Target, ap, station},
+    inventory::{self as inv, capability::Role},
+    regulatory as rf,
+    runtime::ap::Binding,
+};
+use wireless_mac80211::ap::{
+    self as mac, BeaconOwner, BeaconTicket, GroupOwner,
+    buffer::{Limits, OwnerSlot, PacketSlot, Pool},
+    lifecycle::{AccessPoint, ApLink, Configuration, LinkId, LinkIdentity, Outcome, Phase},
+    power_save::{GroupQueue, GroupReceipt, GroupTicket},
+};
+
+type Ap = AccessPoint<
+    Box<rf::Grant>,
+    Box<[u8; 38]>,
+    [Option<NonZeroU64>; 1],
+    Vec<Option<ApLink<Box<rf::Grant>, Box<[u8; 38]>>>>,
+>;
+type Packets = Pool<Box<u32>, [OwnerSlot; 2], [PacketSlot<Box<u32>>; 4]>;
+
+const SOCKET: Socket = Socket {
+    namespace: NS,
+    incarnation: NS,
+    port: NonZeroU32::MIN,
+};
+
+fn initiate(rf: &mut rf::Owner<'_, rf::Policy<'_>>) -> Test<rf::Grant> {
+    let channel = check(rf::ChannelDef::new(
+        CH,
+        rf::Width::Mhz20,
+        5_180_000,
+        None,
+        0,
+    ))?;
+    check(rf.request(
+        rf::Request {
+            channel,
+            operation: rf::Operation::Initiate(rf::PowerClass::Legacy),
+            phy: rf::Phy::Eht,
+            power: Some(rf::PowerEvidence {
+                eirp_gain: 600,
+                antenna_gain: 400,
+                spectral_spreading: 1000,
+            }),
+            expires_ms: 1000,
+        },
+        1,
+    ))
+}
+
+fn start_request(target: Target, head: &[u8], channel: rf::ChannelDef) -> ap::Start<'_> {
+    ap::Start {
+        target,
+        link: LinkTarget::Legacy,
+        channel: Some(channel),
+        interval: 100,
+        dtim: 1,
+        ssid: Some(b"ap"),
+        hidden: 0,
+        beacon: ap::Beacon {
+            head: Some(head),
+            tail: None,
+            ies: None,
+            probe_ies: None,
+            assoc_ies: None,
+            probe_response: None,
+        },
+        crypto: station::Crypto {
+            privacy: false,
+            wpa_versions: 0,
+            pairwise: station::Suites::default(),
+            group: None,
+            akms: station::Suites::default(),
+            mfp: 0,
+            handshake_1x: false,
+            pmk: None,
+            port: station::ControlPort {
+                controlled: false,
+                ethertype: 0x888e,
+                transport: station::PortTransport::Ethernet,
+                no_encrypt: false,
+            },
+        },
+        auth: None,
+    }
+}
+
+fn start(
+    reg: &inv::Registry<'_, inv::Profile<'static>>,
+    rf: &mut rf::Owner<'_, rf::Policy<'_>>,
+    activation: inv::Activation,
+    grant: &rf::Grant,
+) -> Test<(Ap, LinkIdentity, Binding)> {
+    let id = activation.interface();
+    let target = Target {
+        interface: check(reg.resolve(
+            NS,
+            inv::Selector {
+                wdev: Some(id.wire().get()),
+                ..inv::Selector::default()
+            },
+        ))?,
+        activation: Some(activation),
+    };
+    let mut ap = check(AccessPoint::new(
+        id.wire(),
+        mac::lifecycle::Role::Ap,
+        [None; 1],
+        vec![None],
+    ))?;
+    let native = check(ap.add_link(LinkId::LEGACY))?;
+    let link = check(ap.link_mut(native))?;
+    let binding = check(Binding::new(reg, SOCKET, target, LinkTarget::Legacy, link))?;
+    let mut head = [0; 38];
+    head[0] = 0x80;
+    head[32] = 100;
+    let request = start_request(target, &head, grant.request.channel);
+    let config = Configuration {
+        channel: Box::new(*grant),
+        template: Box::new(head),
+        dtim_period: NonZeroU8::MIN,
+        beacon_owner: BeaconOwner::Host,
+        group_owner: GroupOwner::Host,
+    };
+    let ticket = check(binding.start(reg, rf, link, &request, config, 2))?;
+    assert!(!link.data_allowed());
+    check(binding.publish(reg, rf, link, ticket, 3))?;
+    check(link.complete(ticket, Outcome::Applied))?;
+    assert!(link.data_allowed());
+    Ok((ap, native, binding))
+}
+
+fn pool() -> Test<Packets> {
+    check(Pool::new(
+        NS,
+        Limits {
+            normal: 4,
+            filtered: 0,
+        },
+        core::array::from_fn(|_| OwnerSlot::default()),
+        core::array::from_fn(|_| PacketSlot::default()),
+    ))
+}
+
+fn group(
+    reg: &inv::Registry<'_, inv::Profile<'static>>,
+    rf: &mut rf::Owner<'_, rf::Policy<'_>>,
+    ap: &mut Ap,
+    binding: Binding,
+    pool: &mut Packets,
+) -> Test<(GroupQueue, GroupTicket, Box<u32>, BeaconTicket)> {
+    let link = check(ap.link_mut(binding.native()))?;
+    let clock = link.clock_mut().ok_or("clock")?;
+    let mut group = check(GroupQueue::new(pool, clock))?;
+    check(group.push(pool, clock, Box::new(42), 4, &mut []))?;
+    let beacon = check(clock.reserve(true))?;
+    check(binding.publish_beacon(reg, rf, link, beacon, 4))?;
+    let clock = link.clock_mut().ok_or("clock")?;
+    check(clock.complete(beacon, true))?;
+    let (packet, ticket) = check(group.reserve(pool, clock, beacon))?
+        .ok_or("group")?
+        .into_parts();
+    Ok((group, ticket, packet, beacon))
+}
+
+fn publish_group(
+    reg: &inv::Registry<'_, inv::Profile<'static>>,
+    rf: &mut rf::Owner<'_, rf::Policy<'_>>,
+    ap: &mut Ap,
+    binding: Binding,
+    group: &mut GroupQueue,
+    pool: &mut Packets,
+    ticket: GroupTicket,
+) -> Test<GroupReceipt> {
+    let link = check(ap.link_mut(binding.native()))?;
+    let (receipt, more) = check(binding.arm_group(reg, rf, link, (group, pool), ticket, 5))?;
+    assert!(!more);
+    check(group.commit(pool, link.clock_mut().ok_or("clock")?, ticket))?;
+    assert!(!check(group.drained(pool))?);
+    Ok(receipt)
+}
+
+#[test]
+fn actual_dtim_group_owner_survives_rf_revoke_and_stop() -> Test {
+    let mut authority = rf_authority()?;
+    let mut rf = authority.owner();
+    let grant = initiate(&mut rf)?;
+    let mut inventory = inventory()?;
+    let mut reg = inventory.registry();
+    let (activation, id) = publish_role(&mut reg, &grant, Role::Ap)?;
+    let (mut ap, native, binding) = start(&reg, &mut rf, activation, &grant)?;
+    let mut pool = pool()?;
+    let (mut group, ticket, packet, beacon) = group(&reg, &mut rf, &mut ap, binding, &mut pool)?;
+    let receipt = publish_group(
+        &reg, &mut rf, &mut ap, binding, &mut group, &mut pool, ticket,
+    )?;
+    check(rf.revoke(grant.ticket, 6))?;
+    let link = check(ap.link_mut(native))?;
+    assert_eq!(
+        binding.publish_beacon(&reg, &mut rf, link, beacon, 7),
+        Err(Error::STALE)
+    );
+    assert_eq!(binding.validate(&reg, &mut rf, link, 7), Err(Error::STALE));
+    check(reg.close_link(id))?;
+    check(group.close(&mut pool))?;
+    assert_eq!(group.retire(&mut pool), Err(mac::Error::Busy));
+    let stop = check(dispatch::owners::stop_ap(link))?;
+    check(binding.publish(&reg, &mut rf, link, stop, 8))?;
+    // Only the original terminal owner, not DMA consumption or RF closure,
+    // makes group retirement legal.
+    assert_eq!(*packet, 42);
+    check(group.complete(receipt))?;
+    check(group.retire(&mut pool))?;
+    let retired = check(link.complete(stop, Outcome::Applied))?;
+    assert_eq!(link.phase(), Phase::Stopped);
+    let retained = retired.active.ok_or("original config")?;
+    assert_eq!(*retained.channel, grant);
+    check(rf.release_after_drain(retained.channel.ticket, None, 9))?;
+    check(reg.retire_link_drained(id))?;
+    check(ap.remove_link(native))?;
+    let replacement = check(ap.add_link(LinkId::LEGACY))?;
+    assert_ne!(replacement, native);
+    assert_eq!(
+        binding.validate(&reg, &mut rf, check(ap.link(replacement))?, 10),
+        Err(Error::STALE)
+    );
+    Ok(())
+}
