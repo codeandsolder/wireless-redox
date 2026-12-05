@@ -67,6 +67,27 @@ pub enum TargetError {
     Channel,
 }
 
+// One shared definition of a usable allocated link, independent of whether
+// it is part of an initial association or an in-place reconfiguration.
+pub(crate) fn validate_link(
+    link: Link,
+    mut others: impl Iterator<Item = Link>,
+) -> Result<(), TargetError> {
+    if !matches!(link.channel.band, Band::Ghz2 | Band::Ghz5 | Band::Ghz6)
+        || link.channel.frequency_khz().is_none()
+    {
+        return Err(TargetError::Channel);
+    }
+    if link.local == link.peer
+        || others.any(|other| {
+            other.lifetime == link.lifetime || other.local == link.local || other.peer == link.peer
+        })
+    {
+        return Err(TargetError::Duplicate);
+    }
+    Ok(())
+}
+
 impl Target {
     /// Construct a single-link infrastructure BSS.
     ///
@@ -109,20 +130,7 @@ impl Target {
         let mut mask = 0;
         for (index, link) in links.iter().enumerate() {
             let Some(link) = link else { continue };
-            if !matches!(link.channel.band, Band::Ghz2 | Band::Ghz5 | Band::Ghz6)
-                || link.channel.frequency_khz().is_none()
-            {
-                return Err(TargetError::Channel);
-            }
-            if link.local == link.peer
-                || links[..index].iter().flatten().any(|other| {
-                    other.lifetime == link.lifetime
-                        || other.local == link.local
-                        || other.peer == link.peer
-                })
-            {
-                return Err(TargetError::Duplicate);
-            }
+            validate_link(*link, links[..index].iter().flatten().copied())?;
             mask |= 1 << index;
         }
         if !mld && mask != 1 << primary {
@@ -271,7 +279,7 @@ pub struct Scratch<'a> {
     pub profile: &'a mut [u8],
 }
 
-fn tlv<'a>(rest: &mut &'a [u8]) -> Result<Option<(u8, &'a [u8])>, Error> {
+pub(crate) fn tlv<'a>(rest: &mut &'a [u8]) -> Result<Option<(u8, &'a [u8])>, Error> {
     if rest.is_empty() {
         return Ok(None);
     }
@@ -283,7 +291,7 @@ fn tlv<'a>(rest: &mut &'a [u8]) -> Result<Option<(u8, &'a [u8])>, Error> {
     Ok(Some((header[0], payload)))
 }
 
-fn defragment<'a: 'b, 'b>(
+pub(crate) fn defragment<'a: 'b, 'b>(
     first: &'a [u8],
     first_full: bool,
     rest: &mut &'a [u8],
