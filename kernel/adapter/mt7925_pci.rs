@@ -37,8 +37,8 @@ unsafe extern "C" {
     fn wireless_redox_pci_irq_vector(device: *mut c_void) -> c_int;
     fn wireless_redox_pci_free_irq(device: *mut c_void);
     fn wireless_redox_pci_aspm(device: *mut c_void) -> c_int;
-    fn wireless_redox_pci_reset_locked(device: *mut c_void) -> c_int;
-    fn wireless_redox_pci_transactions_idle(device: *mut c_void) -> bool;
+    fn wireless_redox_pci_fence_locked(device: *mut c_void) -> c_int;
+    fn wireless_redox_pci_contain_locked(device: *mut c_void) -> c_int;
 
 }
 
@@ -119,7 +119,9 @@ pub(crate) struct Resources {
 }
 
 impl Resources {
-    pub(crate) fn acquire(pdev: &pci::Device<Core>, epoch: Epoch) -> Result<Self> {
+    /// # Safety
+    /// The caller holds the PCI device lock and exclusively owns this function.
+    pub(super) unsafe fn acquire(pdev: &pci::Device<Core>, epoch: Epoch) -> Result<Self> {
         if !wireless_mt7925::pci::matches(pdev.vendor_id().as_raw(), pdev.device_id()) {
             return Err(ENODEV);
         }
@@ -128,6 +130,10 @@ impl Resources {
             return Err(EINVAL);
         }
         let claim = Claim::acquire(pdev)?;
+        // SAFETY: the PCI probe holds the device mutex and owns this
+        // function exclusively. Require a working physical reset route
+        // before allocating or exposing any new DMA addresses.
+        kernel::error::to_result(unsafe { wireless_redox_pci_fence_locked(claim.raw()) })?;
         let bar = Claim::map(&claim, bytes)?;
         let bound: &Device<Core> = pdev.as_ref();
         // SAFETY: probe owns the exclusive binding and will keep its PCI
@@ -203,6 +209,18 @@ impl Resources {
         kernel::error::to_result(unsafe { wireless_redox_pci_master(self.claim.raw(), true) })
     }
 
+    /// Best-effort containment, never a proof authorizing DMA retirement.
+    ///
+    /// # Safety
+    /// The caller holds the original PCI device lock.
+    pub(super) unsafe fn contain(&self, pdev: &pci::Device<Core>) -> Result {
+        if !self.claim.matches(pdev) {
+            return Err(EINVAL);
+        }
+        // SAFETY: original PCI binding and device mutex remain valid.
+        kernel::error::to_result(unsafe { wireless_redox_pci_contain_locked(self.claim.raw()) })
+    }
+
     /// Establish an actual PCI function reset fence, not just a WFDMA busy
     /// observation or the PCI_COMMAND master bit.
     ///
@@ -216,16 +234,10 @@ impl Resources {
             return Err(EINVAL);
         }
         // SAFETY: all software producers are joined and the caller holds
-        // the PCI device lock required by pci_reset_function_locked.
+        // the original PCI device mutex. The helper serializes userspace
+        // configuration access across the complete reset and drain.
         unsafe {
-            kernel::error::to_result(wireless_redox_pci_master(self.claim.raw(), false))?;
-            kernel::error::to_result(wireless_redox_pci_reset_locked(self.claim.raw()))?;
-            kernel::error::to_result(wireless_redox_pci_master(self.claim.raw(), false))?;
-            if !wireless_redox_pci_transactions_idle(self.claim.raw()) {
-                return Err(ETIMEDOUT);
-            }
-            // Successful kernel PCI function reset quiesces the device,
-            // master is verified clear, and pending transactions drained.
+            kernel::error::to_result(wireless_redox_pci_fence_locked(self.claim.raw()))?;
             Ok(Fence::after_platform_fence(self.epoch))
         }
     }
@@ -291,11 +303,12 @@ impl Vector {
             0,
             flags,
             kernel::c_str!("wireless-mt7925"),
-            Ok::<_, Error>(workers),
+            Ok::<_, Error>(workers.retain()),
         )?;
         let registration = KBox::pin_init(init, GFP_KERNEL)?;
         Ok(Registered {
-            registration,
+            registration: Some(registration),
+            workers,
             _vector: self,
             control,
         })
@@ -341,7 +354,8 @@ impl CloseReport {
 /// Actual Rust kernel IRQ registration. Fields retire in order: IRQ first,
 /// vector second, control owner last. Drop is sleepable and closes admission.
 pub(crate) struct Registered<S: Service> {
-    registration: Pin<KBox<Registration<Workers<S>>>>,
+    registration: Option<Pin<KBox<Registration<Workers<S>>>>>,
+    workers: Workers<S>,
     _vector: Vector,
     control: Arc<ControlPlane>,
 }
@@ -384,14 +398,25 @@ impl<S: Service> Registered<S> {
     }
 
     pub(crate) fn matches(&self, control: &Arc<ControlPlane>, service: &Arc<S>) -> bool {
-        Arc::ptr_eq(&self.control, control) && self.registration.handler().matches_service(service)
+        Arc::ptr_eq(&self.control, control)
+            && self
+                .registration
+                .as_ref()
+                .is_some_and(|registration| registration.handler().matches_service(service))
     }
 
     /// Preserve the IRQ registration and mailbox, but stop all callbacks.
     pub(crate) fn pause_and_join(&self) -> CloseReport {
         let masking = self.control.pause().err();
-        let synchronization = self.registration.try_synchronize().err();
-        let joining = self.registration.handler().join_quiesced().err();
+        let (synchronization, joining) =
+            self.registration
+                .as_ref()
+                .map_or((Some(ENODEV), Some(ENODEV)), |registration| {
+                    (
+                        registration.try_synchronize().err(),
+                        registration.handler().join_quiesced().err(),
+                    )
+                });
         CloseReport {
             masking,
             synchronization,
@@ -400,13 +425,20 @@ impl<S: Service> Registered<S> {
     }
 
     pub(crate) fn resume_retained(&self) -> core::result::Result<(), plane::Error<Error>> {
-        self.registration.handler().resume_retained()
+        self.workers.resume_retained()
     }
 
     pub(crate) fn close_and_join(&self) -> CloseReport {
         let masking = self.control.close().err();
-        let synchronization = self.registration.try_synchronize().err();
-        let joining = self.registration.handler().join_quiesced().err();
+        let (synchronization, joining) =
+            self.registration
+                .as_ref()
+                .map_or((Some(ENODEV), Some(ENODEV)), |registration| {
+                    (
+                        registration.try_synchronize().err(),
+                        registration.handler().join_quiesced().err(),
+                    )
+                });
         CloseReport {
             masking,
             synchronization,
@@ -415,11 +447,30 @@ impl<S: Service> Registered<S> {
     }
 }
 
+impl<S: Service> Registered<S> {
+    /// Close all IRQ admission, unregister the actual handler, then join
+    /// the original workers. An inaccessible MMIO mask is not an excuse
+    /// to leave a registration or a queued callback behind.
+    pub(super) fn close_registration(mut self) {
+        self.unregister();
+    }
+
+    fn unregister(&mut self) {
+        if let Some(registration) = self.registration.take() {
+            if let Err(error) = self.control.close() {
+                pr_err!("MT7925 IRQ masking during retirement: {:?}\n", error);
+            }
+            // Registration's Devres destructor runs free_irq, which
+            // synchronizes every callback. The separate worker references
+            // remain valid through the final flush.
+            drop(registration);
+            self.workers.join_closed();
+        }
+    }
+}
+
 impl<S: Service> Drop for Registered<S> {
     fn drop(&mut self) {
-        let report = self.close_and_join();
-        if !report.succeeded() {
-            pr_err!("MT7925 IRQ close/join: {:?}\n", report);
-        }
+        self.unregister();
     }
 }

@@ -5,6 +5,9 @@
 //! machine records only the order of completed operations; it cannot
 //! manufacture DMA quiescence evidence.
 
+/// Outer PCI entry and frontend publication/retirement ordering.
+pub mod entry;
+
 /// Externally observable device admission and retirement progress.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {

@@ -208,11 +208,13 @@ The MT7925 diagnostic also instantiates the complete binding, including
 the real command/RX/TX/status owners, shared association and deadline
 worker, acknowledged key and multi-link BA control, local GTK leases,
 checked TX staging and producer publication, firmware request,
-IRQ registration, probe lifecycle and fenced retirement. Retained function pointers force
-code generation; these diagnostic callbacks are not a production MAC and
-are never invoked. The portable lifecycle failure matrix runs in host CI.
-Production PCI driver registration, upper MLME and off-channel RF arbitration,
-non-fallible unbind failure handling and physical qualification remain.
+IRQ registration, physical-fence retirement and the actual generic PCI
+driver entry. Retained function pointers force code generation for
+registration, probe and unbind, including the closed-probe and terminal
+quarantine paths. The diagnostic does not register a driver, and its
+callbacks are not a production MAC. The portable lifecycle failure matrix
+runs in host CI. A real upper MLME/netdev frontend, off-channel RF
+arbitration and physical qualification remain.
 
 Both MT7925 objects emit LLVM stack-size metadata. After building, inspect
 the actual generated functions against the target's CONFIG_FRAME_WARN

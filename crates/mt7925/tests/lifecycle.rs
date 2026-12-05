@@ -284,3 +284,6 @@ fn probe_reports_both_failures_and_retains_the_original_graph() -> Result<(), Fa
     }
     Ok(())
 }
+
+#[path = "support/lifecycle_entry.rs"]
+mod pci_entry;

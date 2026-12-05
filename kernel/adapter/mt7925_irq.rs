@@ -338,6 +338,23 @@ impl<S: Service> Workers<S> {
         Arc::ptr_eq(&self.service, service)
     }
 
+    /// Keep the exact workers alive while the IRQ registration is removed.
+    pub(super) fn retain(&self) -> Self {
+        Self {
+            control: self.control.clone(),
+            service: self.service.clone(),
+            workers: self.workers.each_ref().map(Arc::clone),
+        }
+    }
+
+    /// The caller has permanently closed admission and removed the IRQ.
+    /// No later callback can enqueue a worker. Flush every original item.
+    pub(super) fn join_closed(&self) {
+        for worker in &self.workers {
+            flush(&worker.work);
+        }
+    }
+
     /// After closing or pausing admission and synchronizing the IRQ
     /// registration, join every callback. No new enqueue can race.
     pub(crate) fn join_quiesced(&self) -> Result {
@@ -347,9 +364,7 @@ impl<S: Service> Workers<S> {
                 return Err(EBUSY);
             }
         }
-        for worker in &self.workers {
-            flush(&worker.work);
-        }
+        self.join_closed();
         Ok(())
     }
 
