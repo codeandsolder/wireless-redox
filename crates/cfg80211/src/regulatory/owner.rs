@@ -2,6 +2,10 @@
 //! Physical tuning, DFS history, RF grant and producer retirement ownership.
 
 use core::num::NonZeroU64;
+
+mod storage;
+use storage::State;
+pub use storage::{Authority, History, Resources, StartError};
 use wireless_ieee80211::channel::{Band, Channel};
 
 use super::geometry::{ChannelDef, Error, Width};
@@ -241,7 +245,7 @@ impl Grant {
     }
 }
 
-/// Shared host authority for one physical RF tuning context.
+/// Scoped serialized view of the shared physical RF authority.
 ///
 /// The caller serializes state, hardware publication and drain. Multiple logical
 /// users may share an identical actual tuned context; independent hardware
@@ -249,71 +253,32 @@ impl Grant {
 /// Radar history must outlive the firmware epoch.
 #[derive(Debug)]
 pub struct Owner<'storage, P> {
-    radio: NonZeroU64,
-    serial: u64,
-    now: u64,
-    closed: bool,
-    policy_open: bool,
-    policy: P,
+    state: &'storage mut State<P>,
     dfs: &'storage mut [DfsSlot],
     grants: &'storage mut [GrantSlot],
     networks: &'storage mut [NetworkSlot],
 }
 
-impl<'storage, P: PolicyProvider> Owner<'storage, P> {
-    /// Create an RF authority with a fresh, never-reused radio incarnation.
-    /// Existing DFS storage preserves NOP; prior CAC availability is cleared.
-    /// Grant and network storage must already be drained and empty.
-    /// # Errors
-    /// Malformed/expired policy or inadequate/undrained storage.
-    pub fn new(
-        radio: NonZeroU64,
-        now: u64,
-        policy: P,
-        dfs: &'storage mut [DfsSlot],
-        grants: &'storage mut [GrantSlot],
-        networks: &'storage mut [NetworkSlot],
-    ) -> Result<Self, Error> {
-        if grants.is_empty()
-            || grants.iter().any(|slot| slot.0.is_some())
-            || networks.iter().any(|slot| slot.0.is_some())
-        {
-            return Err(Error::Busy);
-        }
-        let view = policy.policy();
-        validate_policy(view, now)?;
-        ensure_dfs_slots(dfs, view.channels, grants, now)?;
-        clear_availability(dfs);
-        Ok(Self {
-            radio,
-            serial: 0,
-            now,
-            closed: false,
-            policy_open: true,
-            policy,
-            dfs,
-            grants,
-            networks,
-        })
-    }
-
+impl<P: PolicyProvider> Owner<'_, P> {
     const fn advance(&mut self, now: u64) -> Result<(), Error> {
-        if now < self.now {
+        if now < self.state.identity.now {
             return Err(Error::Time);
         }
-        self.now = now;
+        self.state.identity.now = now;
         Ok(())
     }
 
     fn next_ticket(&mut self, index: usize) -> Result<Ticket, Error> {
         let serial = self
+            .state
+            .identity
             .serial
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(Error::Time)?;
-        self.serial = serial.get();
+        self.state.identity.serial = serial.get();
         Ok(Ticket {
-            radio: self.radio,
+            radio: self.state.identity.radio,
             serial,
             index,
         })
@@ -359,7 +324,9 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
                     return None;
                 }
                 match slot.state {
-                    DfsState::NonOccupancy { until_ms } if until_ms > self.now => Some(until_ms),
+                    DfsState::NonOccupancy { until_ms } if until_ms > self.state.identity.now => {
+                        Some(until_ms)
+                    }
                     _ => None,
                 }
             })
@@ -371,7 +338,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
             .iter()
             .filter_map(|slot| slot.0.as_ref())
             .any(|record| {
-                record.live(self.now)
+                record.live(self.state.identity.now)
                     && record.monitoring()
                     && record.coverage().channels().any(|c| c == channel)
             })
@@ -404,7 +371,10 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         now: u64,
     ) -> Result<NetworkGrant, Error> {
         self.advance(now)?;
-        if self.closed || !self.policy_open || now >= self.policy.policy().expires_ms {
+        if self.state.closed
+            || !self.state.policy_open
+            || now >= self.state.policy.policy().expires_ms
+        {
             return Err(Error::Policy);
         }
         if evidence.bssid == [0; 6]
@@ -468,7 +438,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
             }
             if initiating
                 && dfs_mask & (1 << i) != 0
-                && !matches!(slot.state, DfsState::Available { until_ms } if until_ms > self.now)
+                && !matches!(slot.state, DfsState::Available { until_ms } if until_ms > self.state.identity.now)
                 && !self.is_monitored(channel)
             {
                 return Err(Error::Dfs);
@@ -485,7 +455,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
     /// Incompatible context, policy, evidence, DFS, expiry or capacity.
     pub fn request(&mut self, request: Request, now: u64) -> Result<Grant, Error> {
         self.advance(now)?;
-        if self.closed || !self.policy_open {
+        if self.state.closed || !self.state.policy_open {
             return Err(Error::Policy);
         }
         if let Operation::Client(network) = request.operation
@@ -496,7 +466,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         {
             return Err(Error::Stale);
         }
-        let policy = self.policy.policy();
+        let policy = self.state.policy.policy();
         let resolved = policy.resolve(request, now)?;
         let nop_ms = policy.nop_ms;
         self.check_dfs(request, resolved.dfs_mask)?;
@@ -553,7 +523,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
     pub fn validate(&mut self, ticket: Ticket, transmit: bool, now: u64) -> Result<&Grant, Error> {
         self.advance(now)?;
         let record = self.record(ticket)?;
-        if !record.live(now) || !self.policy_open || self.closed {
+        if !record.live(now) || !self.state.policy_open || self.state.closed {
             return Err(Error::Stale);
         }
         if transmit {
@@ -637,7 +607,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
             return if success { Err(Error::Dfs) } else { Ok(()) };
         }
         let coverage = record.coverage();
-        let until_ms = now.saturating_add(self.policy.policy().pre_cac_ms);
+        let until_ms = now.saturating_add(self.state.policy.policy().pre_cac_ms);
         for channel in coverage.channels() {
             self.dfs_slot_mut(channel)?.state = DfsState::Available { until_ms };
         }
@@ -659,7 +629,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         if coverage.mask == 0 {
             return Err(Error::Dfs);
         }
-        let until_ms = now.saturating_add(record.nop_ms.max(self.policy.policy().nop_ms));
+        let until_ms = now.saturating_add(record.nop_ms.max(self.state.policy.policy().nop_ms));
         for channel in coverage.channels() {
             let slot = self.dfs_slot_mut(channel)?;
             let old = match slot.state {
@@ -693,7 +663,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
     }
 
     fn finish_monitor(&mut self, coverage: Coverage, stopped_ms: Option<u64>) -> Result<(), Error> {
-        let pre_cac_ms = self.policy.policy().pre_cac_ms;
+        let pre_cac_ms = self.state.policy.policy().pre_cac_ms;
         for channel in coverage.channels() {
             if self.is_monitored(channel) {
                 continue;
@@ -752,7 +722,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         if let Err(error) = self.advance(now) {
             return Err((error, policy));
         }
-        if self.closed {
+        if self.state.closed {
             return Err((Error::Policy, policy));
         }
         self.close_admission();
@@ -762,12 +732,12 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         {
             return Err((error, policy));
         }
-        self.policy_open = true;
-        Ok(core::mem::replace(&mut self.policy, policy))
+        self.state.policy_open = true;
+        Ok(core::mem::replace(&mut self.state.policy, policy))
     }
 
     fn close_admission(&mut self) {
-        self.policy_open = false;
+        self.state.policy_open = false;
         for record in self.grants.iter_mut().filter_map(|slot| slot.0.as_mut()) {
             record.revoked = true;
         }
@@ -777,14 +747,14 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         clear_availability(self.dfs);
     }
 
-    /// Permanently close this radio incarnation. Retain radar history and
-    /// producer identities until drained; allocate a fresh owner identity
-    /// for recovery only after all producers have stopped.
+    /// Close admission for this running authority. Retain radar history and
+    /// producer identities until drained; recover the original physical
+    /// identity and serial sequence only after all producers have stopped.
     /// # Errors
     /// Time rollback.
     pub fn close(&mut self, now: u64) -> Result<(), Error> {
         self.advance(now)?;
-        self.closed = true;
+        self.state.closed = true;
         self.close_admission();
         Ok(())
     }
@@ -796,7 +766,7 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
         self.grants
             .iter()
             .filter_map(|slot| slot.0.as_ref())
-            .filter(|record| record.live(self.now))
+            .filter(|record| record.live(self.state.identity.now))
             .map(|record| record.grant.admission.expires_ms)
             .min()
     }
@@ -824,14 +794,14 @@ impl<'storage, P: PolicyProvider> Owner<'storage, P> {
     pub fn renew(&mut self, ticket: Ticket, expires_ms: u64, now: u64) -> Result<&Grant, Error> {
         self.advance(now)?;
         let record = self.record(ticket)?;
-        if !record.live(now) || !self.policy_open || self.closed {
+        if !record.live(now) || !self.state.policy_open || self.state.closed {
             return Err(Error::Stale);
         }
         let request = Request {
             expires_ms,
             ..record.grant.request
         };
-        let resolved = self.policy.policy().resolve(request, now)?;
+        let resolved = self.state.policy.policy().resolve(request, now)?;
         let record = self.record_mut(ticket)?;
         if resolved.admission.expires_ms < record.grant.admission.expires_ms {
             return Err(Error::Evidence);
