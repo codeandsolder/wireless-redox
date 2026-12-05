@@ -115,7 +115,7 @@ impl Session {
     }
 
     /// Original interface incarnation.
-    #[must_use]
+    #[must_use = "use the exact VDEV incarnation for all control operations"]
     pub const fn target(&self) -> VifTarget {
         self.target
     }
@@ -126,7 +126,7 @@ impl Session {
     }
 
     /// Whether teardown has been requested.
-    #[must_use]
+    #[must_use = "closing intent determines whether pending opening commands may publish"]
     pub const fn closing(&self) -> bool {
         self.closing
     }
