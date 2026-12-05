@@ -27,8 +27,9 @@ sed -n '/^static void ieee80211_rx_mgmt_auth(/,/^}/p; /^static int ieee80211_aut
 awk '/^void ieee80211_sta_work\(/ { station=1 } station && /^\tif \(ifmgd->status_received\)/ { capture=1 } capture { print; if ($0 == "\t}") exit }' "$work/mlme.c" > "$work/status.inc"
 test -s "$work/status.inc"
 # GCC cannot infer encap_len initialization across the original auth callback path.
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-error=maybe-uninitialized -I"$work" -c "$repo/scripts/reference/mlme_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mlme_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-error=maybe-uninitialized -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example mlme_reference > "$work/rust-values"

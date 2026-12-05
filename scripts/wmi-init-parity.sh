@@ -20,8 +20,9 @@ sed -n '/^#define TARGET_NUM_VDEVS(/p; /^#define TARGET_NUM_STATIONS_SINGLE(/,/^
 # hand-written implementation of its field layout.
 sed -n '/^void ath12k_wifi7_wmi_init_qcn9274(/,/^}/p' "$work/wifi7-wmi.c" > "$work/wmi_init_helpers.inc"
 sed -n '/^__le32 ath12k_wmi_tlv_hdr(/,/^}/p; /^static __le32 ath12k_wmi_tlv_cmd_hdr(/,/^}/p; /^ath12k_fill_band_to_mac_param(/,/^}/p; /^ath12k_wmi_copy_resource_config(/,/^}/p; /^static int ath12k_init_cmd_send(/,/^}/p' "$work/wmi.c" | sed '/^ath12k_\(fill_band_to_mac_param\|wmi_copy_resource_config\)(/s/^/static void /' >> "$work/wmi_init_helpers.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$work" -c "$repo/scripts/reference/wmi_init_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/wmi_init_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example wmi_init_reference > "$work/rust-values"

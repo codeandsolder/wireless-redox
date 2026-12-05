@@ -36,8 +36,9 @@ for profile in qcn9274 ipq5332; do
 done
 sed -n '/^void ath12k_wifi7_hal_rx_buf_addr_info_set(/,/^}/p; /^void ath12k_wifi7_hal_rx_buf_addr_info_get(/,/^}/p; /^int ath12k_wifi7_hal_wbm_desc_parse_err(/,/^}/p' "$src/wifi7/hal_rx.c" > "$work/rx_helpers.inc"
 sed -n '/^static u16 ath12k_wifi7_dp_rx_get_peer_id(/,/^}/p' "$src/wifi7/dp_rx.c" >> "$work/rx_helpers.inc"
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$work" -c "$repo/scripts/reference/rx_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/rx_oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example rx_reference > "$work/rust-values"

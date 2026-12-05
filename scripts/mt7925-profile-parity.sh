@@ -30,8 +30,9 @@ sed -n '/^#define MT_TX_RATE_MODE[[:space:]]/p; /^#define MT_TX_RATE_IDX[[:space
 sed -n '/^#define MT792x_BASIC_RATES_TBL[[:space:]]/p' mt792x.h >> definitions.inc
 sed -n '/^void mt76_connac_gen_ppe_thresh(/,/^}/p' mt76_connac_mac.c > helpers.inc
 sed -n '/^static void mt7925_mac_init_basic_rates(/,/^}/p' mt7925/init.c >> helpers.inc
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/mt7925_profile_oracle.c" -o oracle.o
-"$@" oracle.o -o oracle
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mt7925_profile_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I.
+link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example profile_reference > "$work/rust-values"

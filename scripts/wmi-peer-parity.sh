@@ -15,8 +15,9 @@ for file in wmi.h wmi.c; do
 done
 sed -n '/^enum wmi_cmd_group {/,/^}/p; /^enum wmi_tlv_cmd_id {/,/^}/p; /^enum wmi_tlv_event_id {/,/^}/p; /^enum wmi_tlv_tag {/,/^}/p; /^struct ath12k_wmi_mac_addr_params {/,/^}/p; /^struct ath12k_wmi_peer_create_arg {/,/^}/p; /^struct wmi_peer_create_mlo_params {/,/^}/p; /^enum wmi_peer_type {/,/^}/p; /^struct wmi_peer_create_cmd {/,/^}/p; /^struct wmi_peer_delete_cmd {/,/^}/p; /^struct wmi_peer_delete_resp_event {/,/^}/p; /^struct wmi_peer_assoc_conf_event {/,/^}/p; /^#define ATH12K_WMI_FLAG_MLO_ENABLED/p' "$work/wmi.h" > "$work/definitions.inc"
 sed -n '/^int ath12k_wmi_send_peer_create_cmd(/,/^}/p; /^int ath12k_wmi_send_peer_delete_cmd(/,/^}/p' "$work/wmi.c" > "$work/helpers.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/wmi_peer_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/wmi_peer_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example wmi_peer_reference < "$work/c-values"

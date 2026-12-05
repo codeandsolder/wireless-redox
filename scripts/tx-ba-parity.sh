@@ -31,8 +31,9 @@ done
     sed -n '/^void ieee80211_send_delba(/,/^}/p' "$work/ht.c"
     sed -n '/^static void ieee80211_send_addba_request(/,/^}/p; /^int __ieee80211_stop_tx_ba_session(/,/^}/p; /^static void sta_addba_resp_timer_expired(/,/^}/p; /^static void ieee80211_send_addba_with_timeout(/,/^}/p; /^void ieee80211_tx_ba_session_handle_start(/,/^}/p; /^static void sta_tx_agg_session_timer_expired(/,/^}/p; /^static void ieee80211_agg_tx_operational(/,/^}/p; /^void ieee80211_start_tx_ba_cb(/,/^}/p; /^void ieee80211_stop_tx_ba_cb(/,/^}/p; /^void ieee80211_process_addba_resp(/,/^}/p' "$work/agg-tx.c"
 } > "$work/functions.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -I"$work" -c "$repo/scripts/reference/tx_ba_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/tx_ba_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -I.
+link_oracle "$work" oracle "$@"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example tx_ba_reference -- "$work/cases" > "$work/rust-values"
 "$work/oracle" < "$work/cases" > "$work/c-values"

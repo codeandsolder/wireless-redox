@@ -46,8 +46,9 @@ sed -n '/^const struct ce_pipe_config ath12k_wifi7_target_ce_config_wlan_ipq5332
 printf 'const struct service_to_pipe\n' >> "$work/ce-profile.inc"
 sed -n '/^ath12k_wifi7_target_service_to_ce_map_wlan_ipq5332\[\] = {/,/^};/p' "$work/ce.c" >> "$work/ce-profile.inc"
 sed -n '14,63p;67,432p;745,786p' "$work/qmi-encdec.c" > "$work/qmi-encoder.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/qmi_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/qmi_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" "$work/c-requests" > "$work/c-grants"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example qmi_reference < "$work/c-requests" > "$work/rust-grants"

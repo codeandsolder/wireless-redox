@@ -23,14 +23,9 @@ sed -n '/^enum ieee80211_s1g_actioncode {/,/^};/p' "$work/s1g.h" >> "$work/twt-w
     printf '};\n'
 } >> "$work/twt-wire.inc"
 sed -n '/^static int mt7915_mac_check_twt_req(/,/^}/p' "$work/mac.c" > "$work/twt-mt7915.inc"
-# Compile in private scratch using relative compiler coordinates, not random
-# absolute paths that would defeat the shared compiler cache.
-cp -- "$repo/scripts/reference/twt_oracle.c" "$work/twt_oracle.c"
-(
-    cd "$work"
-    "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I. -c twt_oracle.c -o oracle.o
-    "$@" oracle.o -o oracle
-)
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/twt_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example twt_reference > "$work/rust-values"
 "$work/oracle" > "$work/c-values"

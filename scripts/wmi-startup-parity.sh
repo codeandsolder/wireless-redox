@@ -15,8 +15,9 @@ sed -n '/^#define MAX_HE_NSS[[:space:]]/p; /^#define WMI_MAX_NUM_SS[[:space:]]/p
 # Event IDs are extracted with the original group expression up to EXT2.
 sed -n '/^#define WMI_TLV_CMD(/p; /^#define WMI_EVT_GRP_START_ID(/p; /^enum wmi_cmd_group {/,/^};/p; /^enum wmi_tlv_event_id {/,/^[[:space:]]*WMI_SERVICE_READY_EXT2_EVENTID,/p' "$work/wmi.h" >> "$work/wmi_startup_definitions.inc"
 printf '};\n' >> "$work/wmi_startup_definitions.inc"
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/wmi_startup_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/wmi_startup_oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/events"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example wmi_startup_reference < "$work/events"
