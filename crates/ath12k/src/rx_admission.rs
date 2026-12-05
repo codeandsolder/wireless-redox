@@ -20,7 +20,7 @@ use wireless_ieee80211::{
     sequence::Sequence,
 };
 use wireless_mac80211::{
-    rx_data::Role,
+    rx_data::{Port, Role},
     rx_fragments::{PacketNumber, raw::Cipher},
     rx_security::{self, Algorithm, KeyEpoch, Keys, MichaelFailure, Proof, Scope, Traffic},
 };
@@ -92,7 +92,7 @@ pub struct Policy {
     /// Whether this peer uses direct-link addressing.
     pub direct_link_peer: bool,
     /// Whether the receiving controlled port is authorized.
-    pub authorized: bool,
+    pub port: Port,
     /// Policy for admitting unencrypted data.
     pub cleartext: Cleartext,
 }
@@ -664,9 +664,9 @@ fn verify_raw(part: &Part<'_>) -> Result<(), Error> {
 fn normalize_part<'a>(part: &Part<'a>, policy: Policy) -> Result<Received<'a>, Error> {
     let binding = &part.binding;
     verify_raw(part)?;
-    let authorized = policy
+    let delivery_port = policy
         .cleartext
-        .authorized(binding.cipher != Cipher::Open, policy.authorized)
+        .admit(binding.cipher != Cipher::Open, policy.port)
         .map_err(|_| Error::Unencrypted)?;
     let received = rx_decap::normalize_verified(
         part.metadata,
@@ -678,7 +678,7 @@ fn normalize_part<'a>(part: &Part<'a>, policy: Policy) -> Result<Received<'a>, E
             local: policy.local,
             four_address: policy.four_address,
             direct_link_peer: policy.direct_link_peer,
-            authorized,
+            port: delivery_port,
             verified_cipher: binding.cipher,
         },
     )?;

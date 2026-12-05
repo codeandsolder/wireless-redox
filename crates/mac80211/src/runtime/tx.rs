@@ -192,24 +192,61 @@ impl<K> Peer<K> {
         station.port(self.connection, open, now).map_err(Into::into)
     }
 
-    fn check(&self, station: &mlme::Station, route: Route) -> Result<(), Error> {
-        if self.owner != route.owner
-            || self.connection != route.source.connection
-            || station.current() != Some(self.connection)
-        {
+    fn check_source(&self, station: &mlme::Station, source: RxLink) -> Result<(), Error> {
+        if self.connection != source.connection || station.current() != Some(self.connection) {
             return Err(Error::Stale);
         }
         let request = station.request(self.connection).ok_or(Error::Stale)?;
         if request.peer_lifetime != self.lifetime
             || request
                 .target
-                .link(route.source.id)
-                .is_none_or(|link| link.lifetime != route.source.lifetime)
-            || request.target.mld() != route.link.is_some()
+                .link(source.id)
+                .is_none_or(|link| link.lifetime != source.lifetime)
         {
             return Err(Error::Stale);
         }
         Ok(())
+    }
+
+    fn check(&self, station: &mlme::Station, route: Route) -> Result<(), Error> {
+        self.check_source(station, route.source)?;
+        let request = station.request(self.connection).ok_or(Error::Stale)?;
+        if self.owner != route.owner || request.target.mld() != route.link.is_some() {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// The actual live receive policy for an exact associated link. Use it
+    /// after resolving the original DMA owner, and again before deferred
+    /// delivery; capture-time authorization is not delivery permission.
+    ///
+    /// RX authentication and replay remain owned by the qualified key table;
+    /// the selected TX key does not prove that a received MPDU is authenticated.
+    ///
+    /// # Errors
+    /// Foreign or retired link/peer, or no current association.
+    pub fn receive_policy(
+        &self,
+        station: &mlme::Station,
+        source: RxLink,
+    ) -> Result<(crate::rx_data::Port, crate::rx_data::Cleartext), Error> {
+        self.check_source(station, source)?;
+        let authorized = match station.admission(source) {
+            Admission::Closed => return Err(Error::Admission),
+            Admission::ControlPort => false,
+            Admission::Data => true,
+        };
+        let port = crate::rx_data::Port {
+            authorized,
+            protocol: self.policy.ethertype,
+        };
+        let cleartext = if self.policy.protected_data {
+            crate::rx_data::Cleartext::ControlPortOnly
+        } else {
+            crate::rx_data::Cleartext::Allowed
+        };
+        Ok((port, cleartext))
     }
 
     fn admit(&self, station: &mlme::Station, route: Route) -> Result<Protection, Error> {

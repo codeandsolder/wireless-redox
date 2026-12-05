@@ -119,7 +119,10 @@ fn trace(
         local: [2, 0, 0, 0, 0, 0],
         four_address: ds == 3,
         direct_link_peer: false,
-        authorized: true,
+        port: wireless_mac80211::rx_data::Port {
+            authorized: true,
+            protocol: 0x888e,
+        },
         verified_cipher: cipher,
     };
     let split = usize::from(case) % (raw.len() + 1);
