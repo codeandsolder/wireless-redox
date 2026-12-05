@@ -11,6 +11,14 @@ const __LOG_PREFIX: &[u8] = b"wireless_mt7925_probe\0";
 #[path = "../adapter/streaming.rs"]
 mod streaming;
 
+#[allow(dead_code, reason = "compile-only shared netdev skb qualification")]
+#[path = "../adapter/host_skb.rs"]
+mod host_skb;
+
+#[allow(dead_code, reason = "compile-only native netdev qualification")]
+#[path = "../adapter/netdev.rs"]
+mod netdev;
+
 #[allow(dead_code, reason = "compile-only shared IRQ-lock qualification")]
 #[path = "../adapter/irq_lock.rs"]
 mod irq_lock;
@@ -126,7 +134,7 @@ mod lifecycle_check {
         txfree::Record,
     };
 
-    struct Diagnostic;
+    pub(super) struct Diagnostic;
 
     impl mt7925_status::Delivery<()> for Diagnostic {
         fn complete(&self, _: mt7925_status::Retired<()>, _: mt7925_status::Evidence) {}
@@ -520,3 +528,110 @@ mod lifecycle_check {
 #[allow(dead_code, reason = "compile-only native association qualification")]
 #[path = "../adapter/mt7925_association.rs"]
 mod mt7925_association;
+
+#[allow(dead_code, reason = "compile-only native netdev TX qualification")]
+#[path = "../adapter/mt7925_netdev.rs"]
+mod mt7925_netdev;
+
+mod netdev_check {
+    use super::{
+        lifecycle_check::Diagnostic,
+        mt7925_driver::{Live, Port},
+        mt7925_netdev::{NativeTx, Selection, Selector},
+        mt7925_rx::EthernetBatch,
+        netdev,
+        streaming::CpuPacket,
+    };
+    use core::{
+        num::{NonZeroU64, NonZeroUsize},
+        ptr::NonNull,
+    };
+    use kernel::{prelude::*, sync::Arc};
+    use wireless_cfg80211::endpoint::Activation;
+    use wireless_mt7925::tx_admission::InterfaceRoute;
+
+    // Compile-only selector uses a supplied real descriptor policy. No
+    // diagnostic callback is registered or invoked.
+    struct Policy {
+        station: wireless_mt7925::status::Station,
+        request: wireless_mt7925::mac_tx::Request,
+        grants: Arc<KVVec<wireless_mt7925::tx_admission::Grant>>,
+    }
+
+    // SAFETY: this diagnostic selector does not perform native operations.
+    unsafe impl Selector<Diagnostic> for Policy {
+        fn select(
+            &self,
+            _: &Live<'_, Diagnostic>,
+            _: InterfaceRoute,
+            _: &CpuPacket,
+        ) -> Result<Selection<()>> {
+            Ok(Selection {
+                station: self.station,
+                request: self.request,
+                key: None,
+                grants: self.grants.clone(),
+                account: (),
+            })
+        }
+    }
+
+    type Consumer = NativeTx<Diagnostic, Policy>;
+    type Endpoint = netdev::Registered<Consumer>;
+
+    unsafe fn register(
+        radio: NonNull<c_void>,
+        mac: [u8; 6],
+        id: NonZeroU64,
+        capacity: NonZeroUsize,
+        port: Arc<Port<Diagnostic>>,
+        policy: Policy,
+    ) -> Result<Endpoint> {
+        // SAFETY: this diagnostic instantiates but never invokes the
+        // registration path; a real caller supplies the live wiphy.
+        unsafe {
+            netdev::Registered::register(
+                radio,
+                kernel::c_str!("wlan%d"),
+                mac,
+                netdev::Role::Station,
+                id,
+                capacity,
+                capacity,
+                NativeTx::new(port, policy),
+            )
+        }
+    }
+
+    #[used]
+    static REGISTER: unsafe fn(
+        NonNull<c_void>,
+        [u8; 6],
+        NonZeroU64,
+        NonZeroUsize,
+        Arc<Port<Diagnostic>>,
+        Policy,
+    ) -> Result<Endpoint> = register;
+
+    #[used]
+    static HANDLE: fn(&Endpoint) -> Arc<netdev::Endpoint<Consumer>> = Endpoint::endpoint;
+
+    #[used]
+    static ACTIVATE: fn(
+        &netdev::Endpoint<Consumer>,
+        InterfaceRoute,
+    ) -> Result<Activation<InterfaceRoute>> = netdev::Endpoint::activate;
+
+    #[used]
+    static RECEIVE: fn(
+        EthernetBatch,
+        &netdev::Endpoint<Consumer>,
+        Activation<InterfaceRoute>,
+    ) -> Result<usize> = EthernetBatch::deliver_to::<Consumer>;
+
+    #[used]
+    static DEACTIVATE: fn(&netdev::Endpoint<Consumer>) = netdev::Endpoint::deactivate;
+
+    #[used]
+    static UNREGISTER: fn(Endpoint) = core::mem::drop;
+}

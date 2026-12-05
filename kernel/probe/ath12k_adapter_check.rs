@@ -15,6 +15,10 @@ mod ce;
 #[path = "../adapter/streaming.rs"]
 mod streaming;
 
+#[allow(dead_code, reason = "compile-only shared netdev skb qualification")]
+#[path = "../adapter/host_skb.rs"]
+mod host_skb;
+
 #[allow(dead_code, reason = "compile-only shared IRQ-lock qualification")]
 #[path = "../adapter/irq_lock.rs"]
 mod irq_lock;

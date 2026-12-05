@@ -787,6 +787,29 @@ impl Stage for EthernetStage {
     }
 }
 
+impl EthernetBatch {
+    /// Deliver only to the original qualified netdev activation. The
+    /// frontend retains the link-to-activation mapping from association
+    /// admission; a closed or replaced endpoint consumes no Linux skb.
+    pub(crate) fn deliver_to<C: super::netdev::Transmit>(
+        self,
+        endpoint: &super::netdev::Endpoint<C>,
+        activation: wireless_cfg80211::endpoint::Activation<C::Route>,
+    ) -> Result<usize> {
+        endpoint.with_receive(activation, |receive| {
+            let count = self.frames.len();
+            for frame in self.frames {
+                let bytes = frame.skb.len();
+                // SAFETY: the receive lease retains the exact live netdev
+                // until the original private Ethernet batch is consumed.
+                let result = unsafe { frame.enqueue(receive.device()) };
+                receive.account(bytes, result == 0);
+            }
+            count
+        })
+    }
+}
+
 impl EthernetFrame {
     /// # Safety
     /// The caller retains the live registered target netdev, and has

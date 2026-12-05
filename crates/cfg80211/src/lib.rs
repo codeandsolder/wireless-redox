@@ -5,3 +5,5 @@
 #![deny(missing_docs)]
 
 pub mod nl80211;
+
+pub mod endpoint;

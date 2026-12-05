@@ -286,6 +286,22 @@ where
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
+    pub(super) fn netdev_credit(&self) -> Result<bool> {
+        self.tx.netdev_credit()
+    }
+
+    /// A possibly published packet cannot be canceled. Close the original
+    /// controller and notify recovery without releasing its DMA owner.
+    pub(super) fn netdev_fault(&self) {
+        use super::mt7925_irq::{Cause, Service};
+        if let Some(fault) = self.context.control.signal_fault(Cause::Service {
+            poll: wireless_mt7925::dma::Poll::Tx,
+            error: EIO,
+        }) {
+            self.engine.fault(fault);
+        }
+    }
+
     /// Stage an original frame only after validating the exact association,
     /// firmware link selectors, key identity and full RF egress inventory.
     /// No DMA mapping or status reservation happens before admission.
