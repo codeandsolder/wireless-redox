@@ -782,9 +782,20 @@ copied or interpreted as ordinary data RX; corrupt frames remain observable.
 ath12k translates the actual L-SIG rate code, per-user PHY, channel number
 with frequency-qualified band, timing and original error flags. RSSI
 calibration and FCS extent convention are explicit radio-local sink policy;
-unknown FCS provenance or non-raw decapsulation returns a typed output error
-alongside the original scatter capture. Native-Wi-Fi reconstruction cannot
-be inferred from the eight-byte hardware prefix alone.
+unknown FCS provenance returns a typed output error alongside the original
+scatter capture. The native-Wi-Fi path uses the original full MPDU-start
+status (validity word at 44, routing at 48, classification at 52 and MAC
+fields at 56..92), cross-checked against the generated QCN9224 RX MPDU
+info and full QCN9274-family C descriptor. The eight-byte DMA prefix is
+not a normal RX descriptor. A qualified native layout can restore the
+original three-/four-address, QoS and HT-control header, including headers
+split across capture pages. Body and retained FCS remain borrowed. Length,
+per-field validity, original captured header, MSDU boundaries and transform
+flags must agree. Protected, fragmented, aggregated, VLAN-transformed and
+Ethernet-decapped captures remain in their original representation; no
+invented FCS, padding or crypto fields. Layout/FCS policy defaults to
+unqualified until measured on hardware. The differential oracle exercises
+all 512 header validity masks for 12 data header layouts (6144 cases).
 The U-SIG mapping preserves both 320 MHz placements, observed validate
 and disregard bits, and converts hardware integrity-pass to BAD_USIG_CRC
 with the correct polarity. It uses all six TB disregard bits, correcting the
@@ -817,9 +828,7 @@ metadata, so only agreed 20 MHz allocations are emitted. Wider B1 words
 remain available in telemetry without fabricated channel placement.
 Current radiotap HE reserves TB data6 bits 5..7, despite older Linux
 definitions. The monitor oracle checks 4096 HE-MU vectors using the
-original masks and independently verified UL/DL correction. Physical monitor capture qualification, reconstruction
-of decapped captures, production monitor-VDEV delivery and hardware FCS/RSSI
-qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
+original masks and independently verified UL/DL correction. Physical monitor capture qualification, transformed-body reconstruction where evidence permits, production monitor-VDEV delivery and hardware FCS/RSSI qualification remain integration gates. `scripts/monitor-parity.sh` extracts the original
 descriptor structures, masks and capture extent definitions from pinned
 backports-7.2 and compares 102,400 vectors plus 64 embedded references.
 Firmware does not provide an ID generation, so rotation reduces immediate

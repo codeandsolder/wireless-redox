@@ -272,6 +272,59 @@ fn mpdu_vectors(out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
+fn header_vectors(out: &mut impl Write) -> io::Result<()> {
+    use wireless_ath12k::monitor_mpdu::{MPDU_START, Start};
+    for (kind, control) in [
+        0x0008_u16, 0x0108, 0x0208, 0x0308, 0x0088, 0x0188, 0x0288, 0x0388, 0x8088, 0x8188, 0x8288,
+        0x8388,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for mask in 0..512_u32 {
+            let seed = u32::try_from(kind).map_err(error)? * 512 + mask;
+            let mut words = core::array::from_fn::<_, 30, _>(|i| {
+                seed.wrapping_mul(0x9e37_79b9).wrapping_add(
+                    u32::try_from(i)
+                        .unwrap_or_default()
+                        .wrapping_mul(0x85eb_ca6b),
+                )
+            });
+            words[11] = (words[11] & !511) | mask;
+            words[14] = (words[14] & 0xffff_0000) | u32::from(control);
+            let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let start = Start::decode(Tlv {
+                header: 0,
+                tag: MPDU_START,
+                declared: 120,
+                user: 0,
+                value: &bytes,
+            })
+            .ok_or_else(|| error("missing start"))?;
+            let evidence = start
+                .header
+                .ok_or_else(|| error("missing header evidence"))?;
+            emit(
+                out,
+                [evidence.validity, evidence.routing, evidence.classification],
+            )?;
+            for byte in evidence.fields {
+                write!(out, "{byte:02x}")?;
+            }
+            write!(out, " ")?;
+            if let Some(header) = evidence.data_header() {
+                for byte in header.bytes() {
+                    write!(out, "{byte:02x}")?;
+                }
+                writeln!(out)?;
+            } else {
+                writeln!(out, "none")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn usig_vectors(out: &mut impl Write) -> io::Result<()> {
     for seed in 0..16_384_u32 {
         let first = (seed.wrapping_mul(0x9e37_79b9) & !(7 | (1 << 6)))
@@ -482,6 +535,7 @@ fn main() -> io::Result<()> {
     status(&mut out)?;
     telemetry_vectors(&mut out)?;
     mpdu_vectors(&mut out)?;
+    header_vectors(&mut out)?;
     usig_vectors(&mut out)?;
     eht_vectors(&mut out)?;
     mru_vectors(&mut out)?;

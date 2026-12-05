@@ -33,6 +33,7 @@ pub mod key_program;
 pub mod mgmt_tx;
 pub mod mmio;
 pub mod monitor;
+pub mod monitor_capture;
 pub mod monitor_eht;
 pub mod monitor_he;
 pub mod monitor_mpdu;

@@ -26,6 +26,7 @@ sed -n '/^#define HAL_RX_PPDU_START_INFO/p; /^#define HAL_RX_PPDU_END_USER_STATS
 sed -n '/^#define DP_RXDMA_BUF_COOKIE_BUF_ID[[:space:]]/p; /^#define DP_RX_BUFFER_SIZE[[:space:]]/p' "$work/dp.h" >> "$work/monitor_definitions.inc"
 sed -n '/^#define ATH12K_MON_RX_DOT11_OFFSET[[:space:]]/p; /^struct dp_mon_packet_info {/,/^};/p' "$work/dp_mon.h" >> "$work/monitor_definitions.inc"
 sed -n '/^#define HAL_RX_MPDU_START_INFO/p; /^struct hal_rx_mpdu_start {/,/^}/p; /^struct hal_rx_msdu_end {/,/^}/p' "$work/wifi7/hal_rx.h" >> "$work/monitor_definitions.inc"
+sed -n '/^#define RX_MPDU_START_INFO4_/p; /^struct rx_mpdu_start_qcn9274 {/,/^}/p' "$work/wifi7/hal_rx_desc.h" >> "$work/monitor_definitions.inc"
 sed -n '/^#define RX_MSDU_END_INFO11_DECAP_FORMAT/p; /^#define RX_MSDU_END_INFO13_.*ERR/p' "$work/wifi7/hal_rx_desc.h" >> "$work/monitor_definitions.inc"
 sed -n '/^#define ATH12K_MON_RX_PKT_OFFSET[[:space:]]/p' "$work/dp_mon.h" >> "$work/monitor_definitions.inc"
 # Extract the original signal structures and both HAL/radiotap field masks.
@@ -43,4 +44,4 @@ sed -n '/^enum ieee80211_radiotap_he_bits {/,/^};/p; /^enum ieee80211_radiotap_h
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example monitor_reference > "$work/rust-values"
 cmp "$work/c-values" "$work/rust-values"
-printf 'Matched original monitor source/destination layouts, HAL TLV masks, embedded capture reference extents and flags, typed telemetry, MPDU/MSDU fields, U-SIG, EHT-SIG MRU placement fields, HE-SIG-A/B monitor fields.\n'
+printf 'Matched original monitor source/destination layouts, HAL TLV masks, embedded capture reference extents and flags, typed telemetry, MPDU/MSDU fields, U-SIG, EHT-SIG MRU placement fields, HE-SIG-A/B monitor fields, full MAC header validity and layout.\n'
