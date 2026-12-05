@@ -29,14 +29,9 @@ done
     sed -n '/^ieee80211_parse_neg_ttlm(/,/^}/p' "$work/mlme.c"
     sed -n '/^static void ieee80211_process_adv_ttlm(/,/^}/p' "$work/mlme.c"
 } > "$work/functions.inc"
-# Compile in a stable relative coordinate; generated includes are in the
-# isolated scratch directory and are removed after the comparison.
-(
-    cd "$work"
-    cp "$repo/scripts/reference/tid_link_oracle.c" oracle.c
-    "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-maybe-uninitialized -c oracle.c -o oracle.o
-    "$@" oracle.o -o oracle
-)
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/tid_link_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-maybe-uninitialized
+link_oracle "$work" oracle "$@"
 cd "$repo"
 cargo +nightly-2026-11-26 run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example tid_link_reference -- "$work/cases" > "$work/rust-values"
 "$work/oracle" < "$work/cases" > "$work/c-values"
