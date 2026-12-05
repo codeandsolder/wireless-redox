@@ -5,7 +5,11 @@
 //! the cursor. Timeout, cancel acknowledgement and a command result alone
 //! never authorize reuse of the untagged firmware completion lane.
 
-use kernel::{prelude::*, sync::Arc};
+use core::num::NonZeroUsize;
+use kernel::{
+    prelude::*,
+    sync::{Arc, Mutex},
+};
 use wireless_cfg80211::scan::Ticket as HostTicket;
 use wireless_ieee80211::channel::{Band, Channel};
 use wireless_mt7925::{
@@ -21,7 +25,7 @@ use super::{
     mt7925_driver::{Frontend, Live},
     mt7925_offchannel::Controller,
     mt7925_setup::{Context, Failure},
-    wiphy::{self, ScanInput},
+    wiphy::ScanInput,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +63,7 @@ impl Session {
         host: HostTicket,
         target: ScanTarget,
         input: ScanInput,
+        revision: Revision,
     ) -> Result<Self> {
         // Linux consumes FLUSH and FREQ_KHZ itself. Random MAC was generated
         // once from the original mask by the cfg80211 bridge. Firmware has
@@ -82,7 +87,9 @@ impl Session {
             return Err(EINVAL);
         }
         let gate = live.context.host_gate();
-        let revision = gate.admitted().ok_or(EACCES)?;
+        if !gate.current(revision) {
+            return Err(EACCES);
+        }
         let mut permits = KVVec::with_capacity(input.channels.len(), GFP_KERNEL)?;
         for spec in input.channels.iter().copied() {
             if spec.flags & regulatory::flags::DISABLED != 0 {
@@ -170,6 +177,14 @@ impl Session {
         Ok(operation(plan))
     }
 
+    pub(super) const fn native(&self) -> Option<Ticket> {
+        self.native
+    }
+
+    pub(super) fn observes(&self) -> bool {
+        !self.aborted && self.gate.current(self.revision)
+    }
+
     /// Abort is sticky across batches. Do not release any native ticket.
     pub(crate) fn abort(&mut self) {
         self.aborted = true;
@@ -212,6 +227,9 @@ impl Session {
     pub(crate) fn start<P: Frontend>(
         &mut self,
         live: &mut Live<'_, P>,
+        routes: &Routes,
+        antennas: u8,
+        can_start: impl FnOnce() -> bool,
     ) -> core::result::Result<(), Failure> {
         if self.state::<P>(live) != State::Ready || !live.context.offchannel_idle() {
             return Err(Failure::Kernel(EBUSY));
@@ -236,15 +254,34 @@ impl Session {
         .map_err(|_| Failure::Kernel(EACCES))?;
         let batch = plan.next().ok_or(Failure::Kernel(EINVAL))?;
         self.batch_count = batch.channels.len();
-        match live
-            .context
-            .start_scan(live.engine, live.stations, self.target, &batch)
-        {
+        let mut installed = None;
+        let result =
+            live.context
+                .start_scan(live.engine, live.stations, self.target, &batch, |ticket| {
+                    if !can_start() {
+                        return Err(EINTR);
+                    }
+                    let observation = Observation::new(
+                        self.host,
+                        self.gate.clone(),
+                        self.revision,
+                        ticket,
+                        batch.channels,
+                        antennas,
+                    )?;
+                    routes.install(observation)?;
+                    installed = Some(ticket);
+                    Ok(())
+                });
+        match result {
             Ok(ticket) => {
                 self.native = Some(ticket);
                 Ok(())
             }
             Err(error) => {
+                if let Some(ticket) = installed {
+                    routes.discard(ticket);
+                }
                 // The lane was idle at entry under the original Port.
                 // Any retained native ticket therefore belongs to us.
                 match live.context.offchannel.progress(live.context.regulatory()) {
@@ -265,32 +302,6 @@ impl Session {
                 Err(error)
             }
         }
-    }
-
-    /// Capture the exact native batch and receive-channel inventory.
-    /// Install this route before accepting observations; retire it before
-    /// releasing the native event fence.
-    pub(crate) fn observation(&self, antennas: u8) -> Result<Arc<Observation>> {
-        let native = self.native.ok_or(ENODEV)?;
-        if antennas == 0 || antennas & !0xf != 0 || self.batch_count == 0 {
-            return Err(EINVAL);
-        }
-        let mut channels = KVVec::with_capacity(self.batch_count, GFP_KERNEL)?;
-        for permit in &self.permits[self.cursor..self.cursor + self.batch_count] {
-            channels.push(permit.channel().control, GFP_KERNEL)?;
-        }
-        Arc::new(
-            Observation {
-                host: self.host,
-                gate: self.gate.clone(),
-                revision: self.revision,
-                native,
-                channels,
-                antennas,
-            },
-            GFP_KERNEL,
-        )
-        .map_err(Into::into)
     }
 
     /// Stop the original native batch; failed/unpublished stop can retry.
@@ -341,18 +352,41 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
-    pub(crate) const fn native(&self) -> Ticket {
-        self.native
+    fn new(
+        host: HostTicket,
+        gate: Arc<Gate>,
+        revision: Revision,
+        native: Ticket,
+        permits: &[Permit],
+        antennas: u8,
+    ) -> Result<Arc<Self>> {
+        if antennas == 0 || antennas & !0xf != 0 || permits.is_empty() {
+            return Err(EINVAL);
+        }
+        let mut channels = KVVec::with_capacity(permits.len(), GFP_KERNEL)?;
+        for permit in permits {
+            channels.push(permit.channel().control, GFP_KERNEL)?;
+        }
+        Arc::new(
+            Self {
+                host,
+                gate,
+                revision,
+                native,
+                channels,
+                antennas,
+            },
+            GFP_KERNEL,
+        )
+        .map_err(Into::into)
     }
 
-    /// Only management observations are copied when fragmented. Ordinary
-    /// receive data remains on the existing zero-copy path.
-    pub(crate) fn report<C: wiphy::Operations>(
+    fn capture(
         &self,
-        radio: &wiphy::Controller<C>,
         epoch: wireless_mt7925::session::Epoch,
         frame: &wireless_mt7925::rx_normalize::Frame<'_, '_, super::streaming::CpuPacket>,
-    ) -> Result {
+        max_bytes: usize,
+    ) -> Result<Bss> {
         let metadata = frame.metadata();
         if !self.gate.current(self.revision)
             || self.native.epoch() != epoch
@@ -364,6 +398,18 @@ impl Observation {
                 frame.plan().format(),
                 wireless_mt7925::rx_normalize::Format::Native { restored_iv: false }
             )
+            || frame.plan().len() < 36
+        {
+            return Err(EINVAL);
+        }
+        use wireless_ieee80211::frame::{FrameControl, FrameType};
+        let mut prefix = frame.chunks().map_err(|_| EINVAL)?.flatten().copied();
+        let control =
+            FrameControl::from_wire([prefix.next().ok_or(EINVAL)?, prefix.next().ok_or(EINVAL)?]);
+        if control.version() != 0
+            || control.frame_type() != FrameType::Management
+            || !matches!(control.subtype(), 5 | 8)
+            || control.protected()
         {
             return Err(EINVAL);
         }
@@ -377,17 +423,242 @@ impl Observation {
             .map(|(_, value)| value)
             .max()
             .ok_or(EINVAL)?;
-        let signal = (i32::from(rcpi) - 220) * 50;
-        let mut chunks = frame.chunks().map_err(|_| EINVAL)?;
-        let first = chunks.next().ok_or(EINVAL)?;
-        if first.len() == frame.plan().len() {
-            return radio.report_bss(self.host, metadata.channel, signal, first);
+        if frame.plan().len() > max_bytes {
+            return Err(ENOSPC);
         }
         let mut bytes = KVVec::with_capacity(frame.plan().len(), GFP_KERNEL)?;
-        bytes.extend_from_slice(first, GFP_KERNEL)?;
-        for chunk in chunks {
+        for chunk in frame.chunks().map_err(|_| EINVAL)? {
             bytes.extend_from_slice(chunk, GFP_KERNEL)?;
         }
-        radio.report_bss(self.host, metadata.channel, signal, bytes.as_slice())
+        Ok(Bss {
+            host: self.host,
+            revision: self.revision,
+            native: self.native,
+            channel: metadata.channel,
+            signal: (i32::from(rcpi) - 220) * 50,
+            bytes,
+        })
+    }
+}
+
+/// A copied management observation, not an ordinary RX data owner.
+/// Publication occurs outside the native Port and RX locks.
+pub(super) struct Bss {
+    pub(super) host: HostTicket,
+    pub(super) revision: Revision,
+    native: Ticket,
+    pub(super) channel: Channel,
+    pub(super) signal: i32,
+    pub(super) bytes: KVVec<u8>,
+}
+
+/// Explicit memory budget for deferred discovery observations.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) records: NonZeroUsize,
+    pub(crate) bytes: NonZeroUsize,
+}
+
+/// Wake the exact deferred worker without retaining its native Port lock.
+pub(super) trait Wake: Send + Sync {
+    fn wake(&self);
+}
+
+struct RouteState {
+    closed: bool,
+    wake: Option<Arc<dyn Wake>>,
+    route: Option<Arc<Observation>>,
+    lost: Option<Ticket>,
+    queued: KVVec<Bss>,
+    bytes: usize,
+}
+
+/// Shared by the original MAC RX callback and deferred scan producer.
+/// No cfg80211 or firmware callback is invoked under this lock.
+#[pin_data]
+pub(crate) struct Routes {
+    epoch: wireless_mt7925::session::Epoch,
+    limits: Limits,
+    #[pin]
+    state: Mutex<RouteState>,
+}
+
+impl Routes {
+    pub(crate) fn allocate(
+        epoch: wireless_mt7925::session::Epoch,
+        limits: Limits,
+    ) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self { epoch, limits,
+                state <- kernel::new_mutex!(RouteState {
+                    closed: false, wake: None, route: None, lost: None, queued: KVVec::new(), bytes: 0
+                }, "mt7925-scan-observations"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    pub(super) const fn epoch(&self) -> wireless_mt7925::session::Epoch {
+        self.epoch
+    }
+
+    fn install(&self, route: Arc<Observation>) -> Result {
+        let mut state = self.state.lock();
+        if state.closed
+            || route.native.epoch() != self.epoch
+            || state.route.is_some()
+            || !route.gate.current(route.revision)
+        {
+            return Err(EBUSY);
+        }
+        state.lost = None;
+        state.route = Some(route);
+        Ok(())
+    }
+
+    pub(super) fn attach_wake(&self, wake: Arc<dyn Wake>) -> Result {
+        let mut state = self.state.lock();
+        if state.closed || state.wake.is_some() {
+            return Err(EBUSY);
+        }
+        state.wake = Some(wake);
+        Ok(())
+    }
+
+    /// The native event dispatcher observed the exact current terminal
+    /// record. Early completion can wake the worker before command ACK.
+    pub(super) fn terminal(&self, ticket: Ticket) {
+        let wake = {
+            let state = self.state.lock();
+            if state
+                .route
+                .as_ref()
+                .is_some_and(|route| route.native == ticket)
+            {
+                state.wake.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+
+    pub(super) fn lost(&self, ticket: Ticket) -> bool {
+        self.state.lock().lost == Some(ticket)
+    }
+
+    /// Capture only the exact active batch. Recheck the Arc after the
+    /// private copy so a concurrent retirement cannot enqueue late RX.
+    /// Invalid or excess discovery observations do not fault the RX ring.
+    pub(crate) fn receive(
+        &self,
+        epoch: wireless_mt7925::session::Epoch,
+        frame: &wireless_mt7925::rx_normalize::Frame<'_, '_, super::streaming::CpuPacket>,
+    ) {
+        let route = self.state.lock().route.clone();
+        let Some(route) = route else {
+            return;
+        };
+        let captured = route.capture(epoch, frame, self.limits.bytes.get());
+        let wake = {
+            let mut state = self.state.lock();
+            if state.closed
+                || !route.gate.current(route.revision)
+                || !state
+                    .route
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &route))
+            {
+                return;
+            }
+            let lost = match captured {
+                Ok(bss) => {
+                    let bytes = state.bytes.checked_add(bss.bytes.len());
+                    match bytes {
+                        Some(bytes)
+                            if bytes <= self.limits.bytes.get()
+                                && state.queued.len() < self.limits.records.get() =>
+                        {
+                            if state.queued.push(bss, GFP_KERNEL).is_ok() {
+                                state.bytes = bytes;
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                        _ => true,
+                    }
+                }
+                Err(error) if error == ENOMEM || error == ENOSPC => true,
+                Err(_) => false,
+            };
+            if lost && state.lost != Some(route.native) {
+                // Memory pressure makes this host scan incomplete. Do not
+                // fault the receive ring, but wake its producer to cancel.
+                state.lost = Some(route.native);
+                state.wake.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+
+    /// Stop capture for this exact route. Natural completion retains the
+    /// route through host drainage; cancellation can revoke it earlier.
+    pub(super) fn retire(&self, ticket: Ticket) -> bool {
+        let mut state = self.state.lock();
+        if state
+            .route
+            .as_ref()
+            .is_some_and(|route| route.native == ticket)
+        {
+            state.route = None;
+        }
+        // Capture and report loss under the same lock as route removal;
+        // no callback can enqueue a new observation after this point.
+        state.lost == Some(ticket)
+    }
+
+    pub(super) fn discard(&self, ticket: Ticket) {
+        let mut state = self.state.lock();
+        if state
+            .route
+            .as_ref()
+            .is_some_and(|route| route.native == ticket)
+        {
+            state.route = None;
+        }
+        // A definitely unpublished batch cannot authorize observations.
+        let mut index = 0;
+        while index < state.queued.len() {
+            if state.queued[index].native == ticket {
+                if let Ok(bss) = state.queued.remove(index) {
+                    state.bytes -= bss.bytes.len();
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    pub(super) fn take(&self) -> KVVec<Bss> {
+        let mut state = self.state.lock();
+        state.bytes = 0;
+        core::mem::take(&mut state.queued)
+    }
+
+    pub(super) fn close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        state.wake = None;
+        state.route = None;
+        state.lost = None;
+        state.queued = KVVec::new();
+        state.bytes = 0;
     }
 }

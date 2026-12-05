@@ -236,6 +236,10 @@ mod lifecycle_check {
                     fragment_bytes: const { NonZeroUsize::new(65536).unwrap() },
                     fragment_timeout_ms: const { NonZeroU64::new(2000).unwrap() },
                 },
+                scan: super::mt7925_scan::Limits {
+                    records: const { NonZeroUsize::new(256).unwrap() },
+                    bytes: const { NonZeroUsize::new(512 * 1024).unwrap() },
+                },
                 mailbox_records: const { NonZeroUsize::new(64).unwrap() },
                 poll_budget: const { NonZeroUsize::new(64).unwrap() },
             }
@@ -652,49 +656,15 @@ mod wiphy_check;
 mod mt7925_scan;
 
 mod scan_check {
-    use super::{
-        lifecycle_check::Diagnostic, mt7925_driver::Live, mt7925_scan, mt7925_setup, wiphy,
-    };
-    use kernel::prelude::*;
-    use wireless_mt7925::offchannel::ScanTarget;
-    type Session = mt7925_scan::Session;
-    type Native<'a> = Live<'a, Diagnostic>;
-
+    use super::{mt7925_scan::Routes, streaming::CpuPacket};
+    use wireless_mt7925::{rx_normalize::Frame, session::Epoch};
     #[used]
-    static PREPARE: fn(
-        &Native<'_>,
-        wireless_cfg80211::scan::Ticket,
-        ScanTarget,
-        wiphy::ScanInput,
-    ) -> Result<Session> = Session::prepare::<Diagnostic>;
-    #[used]
-    static START: fn(
-        &mut Session,
-        &mut Native<'_>,
-    ) -> core::result::Result<(), mt7925_setup::Failure> = Session::start::<Diagnostic>;
-    #[used]
-    static STOP: fn(&mut Session, &Native<'_>) -> core::result::Result<(), mt7925_setup::Failure> =
-        Session::stop::<Diagnostic>;
-    #[used]
-    static OBSERVE: fn(&Session, u8) -> Result<kernel::sync::Arc<mt7925_scan::Observation>> =
-        Session::observation;
-    #[used]
-    static REPORT: fn(
-        &mt7925_scan::Observation,
-        &wiphy::Controller<super::wiphy_check::Policy>,
-        wireless_mt7925::session::Epoch,
-        &wireless_mt7925::rx_normalize::Frame<'_, '_, super::streaming::CpuPacket>,
-    ) -> Result = mt7925_scan::Observation::report;
-    #[used]
-    static STATE: fn(&Session, &Native<'_>) -> mt7925_scan::State = Session::state::<Diagnostic>;
-    #[used]
-    static ABORT: fn(&mut Session) = Session::abort;
-    #[used]
-    static RELEASE: unsafe fn(
-        &mut Session,
-        &Native<'_>,
-    ) -> core::result::Result<(), mt7925_setup::Failure> = Session::release::<Diagnostic>;
+    static OBSERVE: fn(&Routes, Epoch, &Frame<'_, '_, CpuPacket>) = Routes::receive;
 }
+
+#[allow(dead_code, reason = "compile-only native scan worker")]
+#[path = "../adapter/mt7925_scan_worker.rs"]
+mod mt7925_scan_worker;
 
 #[allow(dead_code, reason = "compile-only native boot-derived wiphy profile")]
 #[path = "../adapter/mt7925_wiphy.rs"]
@@ -712,11 +682,10 @@ mod profile_check {
         lifecycle_check::Diagnostic,
         mt7925_driver::{Live, Port},
         mt7925_regulatory::{self, Upper},
-        mt7925_wiphy, wiphy,
+        mt7925_scan_worker, mt7925_wiphy, wiphy,
     };
     use core::num::NonZeroU64;
     use kernel::{prelude::*, sync::Arc};
-    use wireless_cfg80211::scan::Ticket as ScanTicket;
     use wireless_ieee80211::channel::Channel;
     use wireless_mt7925::{
         host_regulatory::{BoardLimit, Domain},
@@ -728,15 +697,13 @@ mod profile_check {
         drained: Result<bool>,
         domain: Result<Domain>,
         board: Option<BoardLimit<'static>>,
+        target: Result<wireless_mt7925::offchannel::ScanTarget>,
+        fence: Result<bool>,
     }
 
     // SAFETY: compile-only policy receives runtime inputs to instantiate
     // both branches. The diagnostic registration is never called.
     unsafe impl Upper<Diagnostic> for Policy {
-        fn scan(&self, _: ScanTicket, _: wiphy::Interface, _: wiphy::ScanInput) -> Result {
-            Err(ENOTSUPP)
-        }
-        fn abort(&self, _: ScanTicket) {}
         fn revoked(&self) {}
         fn drain(&self, _: &mut Live<'_, Diagnostic>) -> Result<bool> {
             self.drained
@@ -750,19 +717,47 @@ mod profile_check {
         fn result(&self, _: &Gate, _: Ticket, _: mt7925_regulatory::Outcome) {}
         fn join(&self) {}
     }
+    // SAFETY: compile-only callback parameters instantiate the native path.
+    unsafe impl mt7925_scan_worker::Policy<Diagnostic> for Policy {
+        fn target(
+            &self,
+            _: &Live<'_, Diagnostic>,
+            _: wiphy::Interface,
+            deadline_ms: u64,
+        ) -> Result<wireless_mt7925::offchannel::ScanTarget> {
+            self.target
+                .map(|target| wireless_mt7925::offchannel::ScanTarget {
+                    deadline_ms,
+                    ..target
+                })
+        }
+        fn firmware_fence(
+            &self,
+            _: &mut Live<'_, Diagnostic>,
+            _: wireless_mt7925::offchannel::Ticket,
+        ) -> Result<bool> {
+            self.fence
+        }
+    }
     type Radio = mt7925_wiphy::Radio<Diagnostic, Policy>;
     unsafe fn register(
         port: Arc<Port<Diagnostic>>,
         limits: Limits,
         drain_ms: NonZeroU64,
         policy: Policy,
+        scan_ms: NonZeroU64,
     ) -> Result<Radio> {
         // SAFETY: compile-only diagnostic never invokes registration.
-        unsafe { Radio::register(port, limits, policy, drain_ms) }
+        unsafe { Radio::register(port, limits, policy, drain_ms, scan_ms) }
     }
     #[used]
-    static REGISTER: unsafe fn(Arc<Port<Diagnostic>>, Limits, NonZeroU64, Policy) -> Result<Radio> =
-        register;
+    static REGISTER: unsafe fn(
+        Arc<Port<Diagnostic>>,
+        Limits,
+        NonZeroU64,
+        Policy,
+        NonZeroU64,
+    ) -> Result<Radio> = register;
     #[used]
     static UNREGISTER: fn(Radio) = core::mem::drop;
 }

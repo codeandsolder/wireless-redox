@@ -575,14 +575,20 @@ pub(crate) trait Owner {
 /// Install one receiver per physical RX stream behind MacSink.
 pub(crate) struct Receiver<O> {
     owner: O,
+    scan_routes: kernel::sync::Arc<super::mt7925_scan::Routes>,
     collector: KBox<Collector>,
     reverse: Option<Link>,
 }
 
 impl<O: Owner> Receiver<O> {
-    pub(crate) fn new(owner: O, limits: Limits) -> Result<Self> {
+    pub(crate) fn new(
+        owner: O,
+        scan_routes: kernel::sync::Arc<super::mt7925_scan::Routes>,
+        limits: Limits,
+    ) -> Result<Self> {
         Ok(Self {
             owner,
+            scan_routes,
             collector: KBox::new(Collector::new(limits), GFP_KERNEL)?,
             reverse: None,
         })
@@ -659,6 +665,7 @@ impl<O: Owner> MacRx for Receiver<O> {
             Ok(true) => self.accept(epoch, frame),
             Ok(false) => {
                 self.discard_incomplete();
+                self.scan_routes.receive(epoch, &frame);
                 return self.owner.non_data(epoch, frame);
             }
             Err(error) => Err(error),

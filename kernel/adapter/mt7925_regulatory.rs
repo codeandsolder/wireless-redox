@@ -24,7 +24,10 @@ use super::{
     irq_lock,
     mt7925::monotonic_ms,
     mt7925_driver::{Frontend, Live, Port},
-    mt7925_offchannel, mt7925_setup,
+    mt7925_offchannel,
+    mt7925_scan::{Routes, Wake},
+    mt7925_scan_worker::{self, Reporter, Service as ScanService},
+    mt7925_setup,
     wiphy::{self, RegulatoryChange},
 };
 
@@ -53,21 +56,17 @@ pub(crate) enum Outcome {
 /// drain() runs inside the original Port with new RF admission revoked;
 /// it must stop all autonomous BSS/offload transmissions, return any
 /// staged packet ownership, and provide actual RF/event-drain evidence
-/// for the original offchannel ticket before releasing that ticket.
+/// for upper-owned ROC and scheduled operations before releasing them.
+/// Immediate scan retirement belongs exclusively to the native scan worker.
 /// Returning true means no old autonomous producer or upper RF route
 /// can transmit; the worker independently checks native lane/data idle.
 /// No upper callback may acquire RTNL/wiphy under the Port. Domain and
 /// board limits are real qualified constraints, not guessed defaults.
 /// result() is a notification, never an RF permit. join() stops/joins
 /// remaining upper producers outside the Port and wiphy locks.
-pub(crate) unsafe trait Upper<P: Frontend>: Send + Sync + 'static {
-    fn scan(
-        &self,
-        ticket: ScanTicket,
-        interface: wiphy::Interface,
-        request: wiphy::ScanInput,
-    ) -> Result;
-    fn abort(&self, ticket: ScanTicket);
+pub(crate) unsafe trait Upper<P: Frontend>:
+    mt7925_scan_worker::Policy<P> + Send + Sync + 'static
+{
     fn revoked(&self);
     fn drain(&self, live: &mut Live<'_, P>) -> Result<bool>;
     fn domain(&self, live: &Live<'_, P>, change: &RegulatoryChange) -> Result<Domain>;
@@ -96,6 +95,9 @@ pub(crate) struct Worker<P: Frontend, U: Upper<P>> {
     profile: Profile,
     upper: U,
     drain_ms: NonZeroU64,
+    scan: Arc<ScanService>,
+    #[pin]
+    scan_work: DelayedWork<Self, 1>,
     #[pin]
     pending: Mutex<Latest<Pending>>,
     #[pin]
@@ -104,6 +106,7 @@ pub(crate) struct Worker<P: Frontend, U: Upper<P>> {
 
 kernel::impl_has_delayed_work! {
     impl{P: Frontend, U: Upper<P>} HasDelayedWork<Worker<P,U>> for Worker<P,U> { self.work }
+    impl{P: Frontend, U: Upper<P>} HasDelayedWork<Worker<P,U>, 1> for Worker<P,U> { self.scan_work }
 }
 
 impl<P: Frontend, U: Upper<P>> Worker<P, U> {
@@ -113,13 +116,25 @@ impl<P: Frontend, U: Upper<P>> Worker<P, U> {
         profile: Profile,
         upper: U,
         drain_ms: NonZeroU64,
+        scan_ms: NonZeroU64,
+        routes: Arc<Routes>,
     ) -> Result<Arc<Self>> {
         if port.epoch() != gate.epoch() {
             return Err(EINVAL);
         }
+        let scan = ScanService::allocate(
+            gate.clone(),
+            routes,
+            profile.antenna_mask(),
+            scan_ms,
+            drain_ms,
+        )?;
         Arc::pin_init(
             pin_init!(Self {
-                port, gate, profile, upper, drain_ms,
+                port, gate, profile, upper, drain_ms, scan,
+                scan_work <- DelayedWork::new(kernel::c_str!("mt7925-scan-worker"),
+                    kernel::static_lock_class!(), kernel::c_str!("mt7925-scan-retry"),
+                    kernel::static_lock_class!()),
                 pending <- kernel::new_mutex!(Latest::new(), "mt7925-regulatory-snapshot"),
                 work <- DelayedWork::new(kernel::c_str!("mt7925-regulatory-worker"),
                     kernel::static_lock_class!(), kernel::c_str!("mt7925-regulatory-retry"),
@@ -127,6 +142,11 @@ impl<P: Frontend, U: Upper<P>> Worker<P, U> {
             }),
             GFP_KERNEL,
         )
+    }
+
+    pub(super) fn attach_scan_reporter(this: &Arc<Self>, reporter: Arc<dyn Reporter>) -> Result {
+        let wake: Arc<dyn Wake> = Arc::new(ScanWake(this.clone()), GFP_KERNEL)?;
+        this.scan.attach(reporter, wake)
     }
 
     fn fail(live: &mut Live<'_, P>, failure: Failure, error: Error) -> Pass {
@@ -224,7 +244,7 @@ impl<P: Frontend, U: Upper<P>> Worker<P, U> {
         }
         // Revocation closes the old native generation. Drive the real
         // stop command, but leave terminal event fencing and retirement to
-        // the original upper scan/ROC owner. A stop ACK is not a fence.
+        // the native immediate-scan worker or original upper ROC owner. A stop ACK is not a fence.
         let progress = live.context.offchannel.progress(live.context.regulatory());
         if let Progress::Faulted(_) = progress {
             return Self::fail(live, Failure::Drain(EIO), EIO);
@@ -270,13 +290,14 @@ unsafe impl<P: Frontend, U: Upper<P>> wiphy::Operations for Arc<Worker<P, U>> {
         interface: wiphy::Interface,
         request: wiphy::ScanInput,
     ) -> Result {
-        if !self.gate.allowed() {
-            return Err(EBUSY);
-        }
-        self.upper.scan(ticket, interface, request)
+        self.scan.submit(ticket, interface, request, || {
+            irq_lock::reschedule::<_, 1>(self.clone(), 0)
+        })
     }
     fn abort(&self, ticket: ScanTicket) {
-        self.upper.abort(ticket);
+        self.scan.abort(Some(ticket), || {
+            irq_lock::reschedule::<_, 1>(self.clone(), 0)
+        });
     }
     fn monitor_channel(&self, _: Option<wiphy::Interface>, _: wiphy::MonitorChannel) -> Result {
         Err(ENOTSUPP)
@@ -284,6 +305,8 @@ unsafe impl<P: Frontend, U: Upper<P>> wiphy::Operations for Arc<Worker<P, U>> {
     fn revoke(&self) {
         let ticket = self.gate.revoke();
         self.pending.lock().invalidate(&self.gate, ticket);
+        self.scan
+            .abort(None, || irq_lock::reschedule::<_, 1>(self.clone(), 0));
         self.upper.revoked();
     }
     fn regulatory(&self, change: RegulatoryChange) {
@@ -295,14 +318,21 @@ unsafe impl<P: Frontend, U: Upper<P>> wiphy::Operations for Arc<Worker<P, U>> {
                 deadline_ms: monotonic_ms().saturating_add(self.drain_ms.get()),
             },
         ) {
-            irq_lock::reschedule(self.clone(), 0);
+            irq_lock::reschedule::<_, 0>(self.clone(), 0);
         }
     }
     fn join(&self) {
         self.pending.lock().close(&self.gate);
+        self.scan.close();
         // No callback can enqueue after close, and a raced retry cannot
         // retain a stale revision. Join outside both wiphy and Port locks.
         irq_lock::flush(&self.work);
+        irq_lock::flush(&self.scan_work);
+        if self.scan.joined() {
+            // If shutdown is invoked before Port close, require recovery
+            // rather than leaving autonomous RF orphaned in a live graph.
+            let _ = self.port.with_live(|mut live| live.scan_fault(EINTR));
+        }
         self.upper.join();
     }
 }
@@ -323,11 +353,39 @@ impl<P: Frontend, U: Upper<P>> WorkItem for Worker<P, U> {
                 if pending.retry(&this.gate, update) {
                     // A concurrent notifier already queued immediate work.
                     // Do not move an earlier pending wake to the retry delay.
-                    let _ = workqueue::system().enqueue_delayed(this.clone(), msecs_to_jiffies(20));
+                    let _ = workqueue::system()
+                        .enqueue_delayed::<_, 0>(this.clone(), msecs_to_jiffies(20));
                 }
             }
             Ok(Pass::Done(outcome)) => this.upper.result(&this.gate, update.ticket, outcome),
             Ok(Pass::Superseded) | Err(_) => {}
         }
+    }
+}
+
+impl<P: Frontend, U: Upper<P>> WorkItem<1> for Worker<P, U> {
+    type Pointer = Arc<Self>;
+
+    fn run(this: Arc<Self>) {
+        let pass = this
+            .port
+            .with_live(|mut live| this.scan.pass(&mut live, &this.upper))
+            .unwrap_or_else(|_| this.scan.unavailable());
+        this.scan.deliver(pass, || {
+            // An already queued abort wake must retain its earlier time.
+            let _ = workqueue::system().enqueue_delayed::<_, 1>(this.clone(), msecs_to_jiffies(20));
+        });
+    }
+}
+
+/// Route-held wakeup owns the original Port/module pin. Shutdown removes
+/// this reference before flushing work; a raced wake observes queue close.
+struct ScanWake<P: Frontend, U: Upper<P>>(Arc<Worker<P, U>>);
+
+impl<P: Frontend, U: Upper<P>> Wake for ScanWake<P, U> {
+    fn wake(&self) {
+        self.0
+            .scan
+            .wake(|| irq_lock::reschedule::<_, 1>(self.0.clone(), 0));
     }
 }

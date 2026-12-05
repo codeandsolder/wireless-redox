@@ -22,6 +22,7 @@ use wireless_mt7925::{
     descriptor::{DMA_DONE, RawDescriptor},
     dma_link::{self, Owners},
     mmio,
+    offchannel::Ticket as NativeTicket,
     pci::{RingKind, RingMemory},
     ring, rx,
     session::{Epoch, Event},
@@ -523,6 +524,7 @@ pub(crate) struct ReceiveQueue {
     ring: ReceiveRing,
     assembly: rx::Assembler<FragmentSlots>,
     quarantine: Option<ManuallyDrop<streaming::Rx>>,
+    scan_drain: Option<(NativeTicket, rx::DrainPrefix)>,
     faulted: bool,
 }
 
@@ -538,6 +540,7 @@ impl ReceiveQueue {
             ring,
             assembly,
             quarantine: None,
+            scan_drain: None,
             faulted: false,
         })
     }
@@ -562,6 +565,39 @@ impl ReceiveQueue {
         !self.faulted
             && self.ring.published() == self.kind().capacity()
             && self.ring.queued() == self.ring.published()
+    }
+
+    /// Capture the finite ordered RX prefix after the firmware fence.
+    pub(super) fn begin_scan_drain(&mut self, ticket: NativeTicket) -> Result {
+        if self.faulted {
+            return Err(EIO);
+        }
+        match self.scan_drain {
+            Some((current, _)) if current != ticket => Err(EINVAL),
+            Some(_) => Ok(()),
+            None => {
+                self.scan_drain = Some((
+                    ticket,
+                    rx::DrainPrefix::new(self.ring.published(), self.assembly.at_frame_boundary()),
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn scan_drained(&self, ticket: NativeTicket) -> Result<bool> {
+        match self.scan_drain {
+            Some((current, prefix)) if current == ticket && !self.faulted => Ok(prefix.done()),
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub(super) fn finish_scan_drain(&mut self, ticket: NativeTicket) -> Result {
+        if !self.scan_drained(ticket)? {
+            return Err(EBUSY);
+        }
+        self.scan_drain = None;
+        Ok(())
     }
 
     pub(crate) fn refill(
@@ -609,6 +645,9 @@ impl ReceiveQueue {
         for _ in 0..budget {
             let Some(received) = self.ring.poll_rx().map_err(ReceiveError::Ring)? else {
                 report.idle = true;
+                if let Some((_, prefix)) = &mut self.scan_drain {
+                    prefix.idle(self.assembly.at_frame_boundary());
+                }
                 break;
             };
             report.descriptors += 1;
@@ -647,6 +686,9 @@ impl ReceiveQueue {
                     }
                 }
                 Err(_) => return Err(ReceiveError::Faulted),
+            }
+            if let Some((_, prefix)) = &mut self.scan_drain {
+                prefix.retired(self.assembly.at_frame_boundary());
             }
         }
         Ok(report)

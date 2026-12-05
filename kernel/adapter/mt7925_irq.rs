@@ -33,6 +33,7 @@ pub(crate) enum Cause {
     Plane(Problem),
     Mailbox(Error),
     Regulatory(Error),
+    Scan(Error),
     Service { poll: dma::Poll, error: Error },
 }
 

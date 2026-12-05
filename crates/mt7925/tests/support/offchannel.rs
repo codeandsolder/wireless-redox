@@ -243,6 +243,9 @@ fn scan_early_completion_and_fence() -> Result<(), String> {
     let done = [0, 0, 0, 0, 0, 0, 4, 0, 2, 0, 8, 0, 0, b'P', b'L', 0];
     let notice = check(owner.event(EPOCH, event(scan::EVENT, &done), 1))?;
     assert_eq!(notice.country, Some(*b"PL\0"));
+    assert_eq!(notice.immediate, Some(prepared.ticket));
+    let duplicate = check(owner.event(EPOCH, event(scan::EVENT, &done), 1))?;
+    assert_eq!(duplicate.immediate, None);
     assert_eq!(
         owner.progress(&f.radio, 1),
         Progress::Starting(prepared.ticket)

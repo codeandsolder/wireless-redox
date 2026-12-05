@@ -260,8 +260,14 @@ runs in host CI. The MT7925 probe additionally instantiates the actual
 Linux netdev registration/retirement, original skb queue, retry work,
 RX activation lease and native single-packet TX adapter. The native
 wiphy registration, exact Linux scan request owner, copied regulatory
-snapshot, MT7925 batched scan session and BSS observation route are also
-instantiated. The MT7925 wiphy owner obtains the original boot profile
+snapshot and deferred MT7925 scan worker are also instantiated. The
+worker retains the exact request and revision, installs the native BSS
+observation route before command publication, wakes on the first terminal
+event, and reports outside native locks. Both original RX rings feed the
+bounded route; after firmware-side publication evidence the worker joins
+finite RX and mailbox prefixes rather than waiting for unrelated traffic
+to stop. Upper callbacks must still supply exact interface mapping and a
+real firmware publication fence (not merely scan-done or cancel ACK). The MT7925 wiphy owner obtains the original boot profile
 from the live PCI Port, retains the module in callback clones, and
 intersects it with explicit qualified frontend limits. The native deferred
 regulatory worker now instantiates the exact host-revision gate, latest
