@@ -176,6 +176,7 @@ pub struct Prepared {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Pending {
     next: Phase,
+    kind: Option<wmi_vdev::Kind>,
     expected: Expected,
     published: bool,
 }
@@ -199,6 +200,7 @@ pub enum Completion {
 pub struct Lane {
     target: VifTarget,
     phase: Phase,
+    kind: Option<wmi_vdev::Kind>,
     serial: u64,
     pending: Option<Pending>,
 }
@@ -210,6 +212,7 @@ impl Lane {
         Self {
             target,
             phase: Phase::Vacant,
+            kind: None,
             serial: 0,
             pending: None,
         }
@@ -257,6 +260,10 @@ impl Lane {
         };
         self.pending = Some(Pending {
             next,
+            kind: match command {
+                Command::Create(create) => Some(create.kind),
+                _ => None,
+            },
             expected,
             published: false,
         });
@@ -291,6 +298,9 @@ impl Lane {
             None
         } else if pending.expected == Expected::None {
             self.phase = pending.next;
+            if let Some(kind) = pending.kind {
+                self.kind = Some(kind);
+            }
             None
         } else {
             pending.published = true;
@@ -304,6 +314,7 @@ impl Lane {
         let mut next = Self {
             target: self.target,
             phase: self.phase,
+            kind: self.kind,
             serial: self.serial,
             pending: self.pending,
         };
@@ -478,6 +489,17 @@ impl Registry {
             phase: lane.phase(),
             busy: lane.busy(),
         })
+    }
+
+    pub(crate) fn check_monitor(&self, target: VifTarget) -> Result<(), Error> {
+        let lane = self.lane(target)?;
+        if lane.busy() {
+            return Err(Error::Busy);
+        }
+        if lane.phase() != Phase::Up || lane.kind != Some(wmi_vdev::Kind::Monitor) {
+            return Err(Error::WrongPhase);
+        }
+        Ok(())
     }
 
     pub(crate) fn release_drained(&mut self, target: VifTarget) -> Result<(), Error> {

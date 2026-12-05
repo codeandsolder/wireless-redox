@@ -72,6 +72,10 @@ pub enum Error {
     HttNotReady,
     /// Required firmware ring commands have not been published.
     LmacNotReady,
+    /// A different monitor VDEV owns the published capture filter.
+    MonitorOwned,
+    /// A monitor filter request is already reserved for publication.
+    MonitorBusy,
     /// Cookie table validation or initialization failed.
     CookieTables(crate::cookie_hw::Error),
     /// Firmware ring setup has already started.
@@ -212,6 +216,7 @@ enum Operation {
         metadata: htt::MetadataVersion,
     },
     LmacSetup(dp_lmac::Step),
+    MonitorFilter(dp_lmac::MonitorMode),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -289,6 +294,7 @@ pub(crate) struct Publication {
 enum Purpose {
     Service,
     Startup(ControlTicket),
+    Monitor(ControlTicket),
     Vdev { ticket: vdev::Ticket, delete: bool },
     Peer(peer::Ticket),
 }
@@ -563,6 +569,7 @@ pub struct Transport {
     radio_ready: Option<RadioReady>,
     htt_version: Option<HttVersion>,
     lmac: Option<dp_lmac::Program>,
+    monitor_pending: Option<Command>,
     vdevs: vdev::Registry,
 }
 
@@ -624,6 +631,7 @@ impl Transport {
             radio_ready: None,
             htt_version: None,
             lmac: None,
+            monitor_pending: None,
             vdevs: vdev::Registry::new(),
         })
     }
@@ -924,6 +932,77 @@ impl Transport {
         self.lane == Lane::Running && self.lmac_step() == Some(dp_lmac::Step::Complete)
     }
 
+    /// Last successfully published monitor intent in this boot.
+    ///
+    /// A pending request does not replace the committed state, and faulted
+    /// transport never reports a usable mode. Publication is not a firmware ACK.
+    #[must_use = "distinguish published from requested monitor configuration"]
+    pub fn monitor_mode(&self) -> Option<dp_lmac::MonitorMode> {
+        if self.lane == Lane::Faulted {
+            return None;
+        }
+        self.lmac.as_ref().and_then(|program| program.monitor)
+    }
+
+    /// Prepare a runtime monitor destination filter on the original ring.
+    /// Full capture requires an up, idle monitor VDEV from this exact boot.
+    /// Restore status or disable explicitly before transferring capture
+    /// ownership to another VDEV or deleting the current owner. No-op requests
+    /// do not consume CE slots or credits.
+    ///
+    /// # Errors
+    /// Incomplete startup, stale or non-monitor VDEV, occupied transport,
+    /// another capture owner, or a filter encoding/reservation failure.
+    pub fn prepare_monitor(
+        &mut self,
+        mode: dp_lmac::MonitorMode,
+    ) -> Result<Option<LmacFrame>, Error> {
+        self.runtime_radio()?;
+        if self.monitor_pending.is_some() {
+            return Err(Error::MonitorBusy);
+        }
+        let current = self.monitor_mode().ok_or(Error::LmacNotReady)?;
+        self.validate_monitor(mode, current)?;
+        if current == mode {
+            return Ok(None);
+        }
+        let payload = self
+            .lmac
+            .as_ref()
+            .ok_or(Error::LmacNotReady)?
+            .monitor_payload(mode)
+            .map_err(Error::HttSetup)?;
+        let endpoint = self
+            .service_endpoint(Service::HTT)
+            .ok_or(Error::MissingService)?;
+        self.prepare_command(Operation::MonitorFilter(mode), endpoint, &payload)
+            .map(Some)
+    }
+
+    fn validate_monitor(
+        &self,
+        mode: dp_lmac::MonitorMode,
+        current: dp_lmac::MonitorMode,
+    ) -> Result<(), Error> {
+        if let dp_lmac::MonitorMode::Capture(target) = mode {
+            let ready = self.runtime_radio()?;
+            if target.radio != ready.radio() {
+                return Err(Error::WrongRadioPlan);
+            }
+            self.vdevs.check_monitor(target)?;
+            if matches!(current, dp_lmac::MonitorMode::Capture(owner) if owner != target) {
+                return Err(Error::MonitorOwned);
+            }
+        }
+        Ok(())
+    }
+
+    fn monitor_command(&self, ticket: ControlTicket) -> Result<Command, Error> {
+        self.monitor_pending
+            .filter(|pending| pending.ticket == ticket)
+            .ok_or(Error::InvalidReservation)
+    }
+
     fn runtime_radio(&self) -> Result<RadioReady, Error> {
         let ready = self.radio_ready().ok_or(Error::RadioNotReady)?;
         self.htt_version().ok_or(Error::HttNotReady)?;
@@ -976,6 +1055,9 @@ impl Transport {
     ) -> Result<VdevFrame, Error> {
         let delete = matches!(command, vdev::Command::Delete(_));
         if delete {
+            if self.monitor_mode() == Some(dp_lmac::MonitorMode::Capture(command.target())) {
+                return Err(Error::MonitorOwned);
+            }
             Self::check_peer_drain(peers, command.target())?;
         }
         let ready = self.runtime_radio()?;
@@ -1117,9 +1199,10 @@ impl Transport {
         payload: &[u8],
     ) -> Result<CommandFrame<N>, Error> {
         let expected = match operation {
-            Operation::WmiInit(_) | Operation::HttVersion { .. } | Operation::LmacSetup(_) => {
-                Lane::Running
-            }
+            Operation::WmiInit(_)
+            | Operation::HttVersion { .. }
+            | Operation::LmacSetup(_)
+            | Operation::MonitorFilter(_) => Lane::Running,
             _ => Lane::Connecting,
         };
         if self.lane != expected {
@@ -1142,9 +1225,14 @@ impl Transport {
             .copy_from_slice(payload);
         let mut reservation = self.reserve(endpoint, payload.len())?;
         frame[..8].copy_from_slice(&reservation.header.to_wire());
-        reservation.purpose = Purpose::Startup(ticket);
         self.serial = serial.get();
-        self.lane = Lane::Prepared(command);
+        if matches!(operation, Operation::MonitorFilter(_)) {
+            reservation.purpose = Purpose::Monitor(ticket);
+            self.monitor_pending = Some(command);
+        } else {
+            reservation.purpose = Purpose::Startup(ticket);
+            self.lane = Lane::Prepared(command);
+        }
         Ok(CommandFrame {
             frame,
             reservation,
@@ -1252,7 +1340,7 @@ impl Transport {
     ///
     /// # Errors
     /// Rejects unbound endpoints, oversized messages, insufficient credits,
-    /// and attempts to bypass typed VDEV or peer ownership.
+    /// and attempts to bypass typed VDEV, peer or HTT ring ownership.
     pub fn prepare(&mut self, endpoint: Endpoint, payload: &[u8]) -> Result<Reservation, Error> {
         if self.lane != Lane::Running || endpoint == Endpoint::CONTROL {
             return Err(Error::ControlState);
@@ -1264,6 +1352,9 @@ impl Transport {
                 wmi_vdev::is_command(id) || wmi_peer::is_command(id)
             })
         {
+            return Err(Error::ControlState);
+        }
+        if binding.service == Service::HTT && htt::owned_command(payload) {
             return Err(Error::ControlState);
         }
         self.reserve(endpoint, payload.len())
@@ -1307,6 +1398,14 @@ impl Transport {
             (Lane::Prepared(expected), Purpose::Startup(ticket)) if expected.ticket == ticket => {
                 Ok(Some(expected))
             }
+            (Lane::Running, Purpose::Monitor(ticket)) => {
+                let command = self.monitor_command(ticket)?;
+                let Operation::MonitorFilter(mode) = command.operation else {
+                    return Err(Error::InvalidReservation);
+                };
+                self.validate_monitor(mode, self.monitor_mode().ok_or(Error::LmacNotReady)?)?;
+                Ok(Some(command))
+            }
             (Lane::Running, Purpose::Service | Purpose::Vdev { .. } | Purpose::Peer(_)) => Ok(None),
             _ => Err(Error::ControlState),
         }
@@ -1321,7 +1420,17 @@ impl Transport {
             Operation::LmacSetup(step) => {
                 if let Some(program) = &mut self.lmac {
                     program.step = step.next();
+                    if matches!(step, dp_lmac::Step::MonitorStatusFilter) {
+                        program.monitor = Some(dp_lmac::MonitorMode::Status);
+                    }
                 }
+                Lane::Running
+            }
+            Operation::MonitorFilter(mode) => {
+                if let Some(program) = &mut self.lmac {
+                    program.monitor = Some(mode);
+                }
+                self.monitor_pending = None;
                 Lane::Running
             }
         };
@@ -1345,6 +1454,9 @@ impl Transport {
                 if command.ticket == ticket =>
             {
                 Ok(Some(command))
+            }
+            (Retirement::Cancelled, _, Purpose::Monitor(ticket)) => {
+                self.monitor_command(ticket).map(Some)
             }
             (Retirement::Cancelled, Lane::Faulted, _)
             | (
@@ -1386,7 +1498,7 @@ impl Transport {
                     });
                 }
             },
-            Purpose::Service | Purpose::Startup(_) | Purpose::Peer(_) => None,
+            Purpose::Service | Purpose::Startup(_) | Purpose::Monitor(_) | Purpose::Peer(_) => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
         if state.binding.is_none() || reservation.credits > state.reserved {
@@ -1408,14 +1520,13 @@ impl Transport {
         if let Some(command) = command {
             match retirement {
                 Retirement::Published => self.publish_command(command),
-                Retirement::Cancelled => {
-                    self.lane = match command.operation {
-                        Operation::WmiInit(_)
-                        | Operation::HttVersion { .. }
-                        | Operation::LmacSetup(_) => Lane::Running,
-                        _ => Lane::Connecting,
-                    };
-                }
+                Retirement::Cancelled => match command.operation {
+                    Operation::MonitorFilter(_) => self.monitor_pending = None,
+                    Operation::WmiInit(_)
+                    | Operation::HttVersion { .. }
+                    | Operation::LmacSetup(_) => self.lane = Lane::Running,
+                    Operation::Connect { .. } | Operation::Setup => self.lane = Lane::Connecting,
+                },
             }
         }
         Ok(())

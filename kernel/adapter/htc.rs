@@ -99,6 +99,7 @@ pub(crate) enum PublishError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Ticket {
     Startup(ControlTicket),
+    Monitor(ControlTicket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
 }
@@ -438,6 +439,27 @@ impl<P: Protocol> Controller<P> {
     /// Map the next ring or RX filter command outside the transport lock.
     /// These commands complete on publication, not a firmware ACK.
     pub(crate) fn prepare_lmac(&self) -> core::result::Result<Option<Pending>, PrepareError> {
+        self.prepare_htt_publication(Ticket::Startup, transport::Transport::prepare_lmac)
+    }
+
+    /// Map an explicit monitor filter transition outside the transport lock.
+    /// Its unique publication token follows the same cancellation and CE
+    /// ownership path as startup ring programming.
+    pub(crate) fn prepare_monitor(
+        &self,
+        mode: dp_lmac::MonitorMode,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        self.prepare_htt_publication(Ticket::Monitor, |transport| transport.prepare_monitor(mode))
+    }
+
+    fn prepare_htt_publication(
+        &self,
+        identify: fn(ControlTicket) -> Ticket,
+        prepare: impl FnOnce(
+            &mut transport::Transport,
+        )
+            -> core::result::Result<Option<transport::LmacFrame>, transport::Error>,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
         let (pipe, frame) = {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
@@ -449,21 +471,29 @@ impl<P: Protocol> Controller<P> {
                 .binding(endpoint)
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
-            let Some(frame) = transport.prepare_lmac()? else {
+            let Some(frame) = prepare(transport)? else {
                 return Ok(None);
             };
             (pipe, frame)
         };
         let mapped = self.map(frame.bytes());
-        // Publication-only commands still retain their exact startup ticket.
         let ticket = frame.ticket();
         self.finish_mapping(
             pipe,
-            Some(Ticket::Startup(ticket)),
+            Some(identify(ticket)),
             frame.into_reservation(),
             mapped,
         )
         .map(Some)
+    }
+
+    /// Read the published monitor mode, without claiming firmware ACK.
+    pub(crate) fn monitor_mode(
+        &self,
+    ) -> core::result::Result<Option<dp_lmac::MonitorMode>, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.monitor_mode())
     }
 
     /// Publication is not hardware readiness. Packet workers still need
