@@ -54,12 +54,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 use wireless_mac80211::ap::{
     AccessCategories,
-    lifecycle::{AccessPoint, Role},
+    lifecycle::{AccessPoint, ApLink, Role},
     power_save::{
         Ac, MaxService, PowerSaveOwner, Queue, QueueKind, Response, Station, StationPolicy, Trigger,
     },
 };
-fn queues(storage: &mut [[Option<u8>; 3]; 4]) -> Result<[Queue<'_, u8>; 4], String> {
+type TraceQueues<'a> = [Queue<u8, &'a mut [Option<u8>; 3]>; 4];
+
+fn queues(storage: &mut [[Option<u8>; 3]; 4]) -> Result<TraceQueues<'_>, String> {
     let [voice, video, best_effort, background] = storage;
     let queue = |slot| Queue::new(slot).map_err(|e| format!("{e:?}"));
     Ok([
@@ -80,8 +82,14 @@ const fn random(r: &mut u32) -> u32 {
 fn ps_reference(output: &mut impl Write) -> Result<(), Box<dyn std::error::Error>> {
     let mut rng = 0x9e37_79b9;
     let mut associations = [None; 1];
-    let mut ap = AccessPoint::<(), ()>::new(std::num::NonZeroU64::MIN, Role::Ap, &mut associations)
-        .map_err(|e| format!("{e:?}"))?;
+    let links: [Option<ApLink<(), ()>>; 0] = [];
+    let mut ap = AccessPoint::new(
+        std::num::NonZeroU64::MIN,
+        Role::Ap,
+        &mut associations,
+        links,
+    )
+    .map_err(|e| format!("{e:?}"))?;
     let peer = ap
         .associate(Aid::new(1).map_err(|e| format!("{e:?}"))?)
         .map_err(|e| format!("{e:?}"))?;
