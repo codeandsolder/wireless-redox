@@ -159,7 +159,7 @@ type Native<P> = mt7925_device::Binding<
     <P as Frontend>::Recovery,
 >;
 
-type Live<'a, P> = mt7925_device::Live<
+pub(super) type Live<'a, P> = mt7925_device::Live<
     'a,
     <P as Frontend>::Account,
     <P as Frontend>::Status,

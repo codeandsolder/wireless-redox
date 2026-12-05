@@ -124,6 +124,10 @@ impl ControlPlane {
         result
     }
 
+    pub(super) fn signal_fault(&self, cause: Cause) -> Option<Fault> {
+        self.fault(&mut self.state.lock(), cause)
+    }
+
     fn fault(&self, state: &mut Plane<Bar>, cause: Cause) -> Option<Fault> {
         if state.is_closed() {
             return None;

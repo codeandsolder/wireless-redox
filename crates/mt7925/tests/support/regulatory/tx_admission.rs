@@ -684,3 +684,69 @@ fn fixed_rates_require_primary_channel_and_known_table_entry() -> Result<(), Str
     }
     Ok(())
 }
+
+#[test]
+fn netdev_route_matches_only_original_primary_and_mld_members() -> Result<(), String> {
+    use tx_admission::InterfaceRoute;
+
+    let mut registry = Registry::new(EPOCH);
+    let primary = check(registry.reserve_interface())?;
+    let secondary = check(registry.reserve_interface())?;
+    let unrelated = check(registry.reserve_interface())?;
+    install_interface(
+        &mut registry,
+        primary,
+        0,
+        Some(primary),
+        HOME,
+        Connection::InfrastructureStation,
+    )?;
+    install_interface(
+        &mut registry,
+        secondary,
+        1,
+        Some(primary),
+        OTHER,
+        Connection::InfrastructureStation,
+    )?;
+    install_interface(
+        &mut registry,
+        unrelated,
+        2,
+        None,
+        HOME,
+        Connection::InfrastructureStation,
+    )?;
+    let left = install_peer(&mut registry, primary, 0)?;
+    let right = install_peer(&mut registry, secondary, 1)?;
+    let foreign = check(registry.reserve_peer(unrelated, NonZeroU64::MIN.saturating_add(1), 0))?;
+    let ticket = check(registry.begin(foreign, Operation::Install))?;
+    check(registry.complete(ticket, Outcome::Accepted))?;
+    check(registry.activate(foreign))?;
+    let route = check(InterfaceRoute::new(&registry, primary))?;
+    check(route.check(&registry, left.link.station))?;
+    check(route.check(&registry, right.link.station))?;
+    assert_eq!(route.check(&registry, foreign), Err(Error::Topology));
+    assert_eq!(
+        InterfaceRoute::new(&registry, secondary),
+        Err(Error::Topology)
+    );
+    check(registry.close(left.link.station))?;
+    check(registry.close(primary))?;
+    assert_eq!(
+        route.check(&registry, right.link.station),
+        Err(Error::Station)
+    );
+    check(registry.cancel_close(primary))?;
+    check(registry.activate(primary))?;
+    check(registry.cancel_close(left.link.station))?;
+    check(registry.activate(left.link.station))?;
+    assert_eq!(
+        route.check(&registry, left.link.station),
+        Err(Error::Station)
+    );
+    let current = check(InterfaceRoute::new(&registry, primary))?;
+    assert_ne!(current, route);
+    check(current.check(&registry, right.link.station))?;
+    Ok(())
+}

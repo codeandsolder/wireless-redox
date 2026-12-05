@@ -156,6 +156,12 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
             .min(self.tokens.available()))
     }
 
+    /// Number of staged descriptors not yet published to hardware.
+    #[must_use = "do not publish another producer's staged batch"]
+    pub const fn staged(&self) -> usize {
+        self.ring.queued() - self.ring.published()
+    }
+
     /// Device generation shared by all token and ring owners.
     #[must_use = "match the queue with its device generation"]
     pub const fn epoch(&self) -> Epoch {

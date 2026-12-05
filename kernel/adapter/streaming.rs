@@ -19,6 +19,7 @@ unsafe extern "C" {
     fn wireless_redox_memzero(data: *mut u8, bytes: usize);
     fn wireless_redox_skb_alloc(bytes: u32) -> *mut sk_buff;
     fn wireless_redox_skb_free(packet: *mut sk_buff);
+    fn wireless_redox_skb_length(packet: *const sk_buff) -> u32;
     fn wireless_redox_skb_data(packet: *mut sk_buff) -> *mut u8;
     fn wireless_redox_skb_tailroom(packet: *const sk_buff) -> u32;
     fn wireless_redox_skb_put(packet: *mut sk_buff, bytes: u32);
@@ -401,6 +402,35 @@ impl CpuPacket {
         })
     }
 
+    /// Adopt a netdev TX skb in process context, preserving the original
+    /// allocation whenever the kernel already supplied unique linear data.
+    /// The original skb length is checked before forming any Rust slice.
+    pub(crate) fn from_host(packet: super::host_skb::HostSkb) -> Result<Self> {
+        let packet = packet.prepare()?;
+        let bytes = u16::try_from(packet.len()).map_err(|_| EOVERFLOW)?;
+        if bytes == 0 {
+            return Err(EINVAL);
+        }
+        let raw = NonNull::new(packet.into_raw()).ok_or(EIO)?;
+        // SAFETY: prepare established a unique linear skb with initialized
+        // data of exactly bytes length; no other producer retains it.
+        let data = NonNull::new(unsafe { wireless_redox_skb_data(raw.as_ptr()) });
+        let Some(data) = data else {
+            // SAFETY: this is the unique original reference.
+            unsafe { wireless_redox_skb_free(raw.as_ptr()) };
+            return Err(EINVAL);
+        };
+        Ok(Self {
+            packet: Packet {
+                raw,
+                data,
+                capacity: u32::from(bytes),
+                sensitive: 0,
+            },
+            bytes,
+        })
+    }
+
     /// Reuse an exclusive original skb after all receive borrows end.
     /// The plan was derived from this exact allocation before deferral.
     pub(super) fn into_ethernet(
@@ -467,6 +497,11 @@ impl AsRef<[u8]> for CpuPacket {
 pub(crate) struct ReceiveSkb(NonNull<sk_buff>);
 
 impl ReceiveSkb {
+    pub(super) fn len(&self) -> u32 {
+        // SAFETY: this private skb reference is live and initialized.
+        unsafe { wireless_redox_skb_length(self.0.as_ptr()) }
+    }
+
     fn allocate(bytes: usize) -> Result<Self> {
         let bytes = u32::try_from(bytes).map_err(|_| EOVERFLOW)?;
         // SAFETY: helper returns a fresh, aligned skb or NULL.

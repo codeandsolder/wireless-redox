@@ -30,7 +30,6 @@ use wireless_ath12k::{
 };
 
 unsafe extern "C" {
-    fn wireless_redox_skb_free(packet: *mut sk_buff);
     fn wireless_redox_skb_data(packet: *mut sk_buff) -> *mut u8;
     fn wireless_redox_gso_metadata(packet: *const sk_buff, metadata: *mut GsoMetadata);
     fn wireless_redox_tx_shape(
@@ -58,37 +57,8 @@ fn unsupported() -> Error {
     Error::from_errno(-(kernel::bindings::EOPNOTSUPP as c_int))
 }
 
-/// One owned kernel skb reference. No operation exposes mutable packet
-/// storage while a prepared or published transmission owns its DMA maps.
-pub(crate) struct Skb(NonNull<sk_buff>);
-
-// SAFETY: the unique skb reference is transferred, not shared mutably;
-// the kernel permits freeing and consuming an skb on any CPU.
-unsafe impl Send for Skb {}
-
-impl Skb {
-    /// # Safety
-    /// The caller transfers one live skb reference, exclusive metadata
-    /// access, and immutable payload for the full lifetime of its DMA.
-    /// No other producer may modify the packet or its fragment list.
-    pub(crate) unsafe fn from_raw(raw: *mut sk_buff) -> Result<Self> {
-        Ok(Self(NonNull::new(raw).ok_or(EINVAL)?))
-    }
-
-    /// Transfer the unmapped skb back to its upper-layer owner.
-    pub(crate) fn into_raw(self) -> *mut sk_buff {
-        let raw = self.0.as_ptr();
-        core::mem::forget(self);
-        raw
-    }
-}
-
-impl Drop for Skb {
-    fn drop(&mut self) {
-        // SAFETY: this is the original owned, never-mapped or unmapped skb.
-        unsafe { wireless_redox_skb_free(self.0.as_ptr()) };
-    }
-}
+// The shared original skb reference also feeds the native netdev queue.
+pub(crate) use super::host_skb::HostSkb as Skb;
 
 struct Shape {
     head: u32,
@@ -111,7 +81,7 @@ impl Shape {
         // SAFETY: immutable live skb and correctly typed out parameters.
         kernel::error::to_result(unsafe {
             wireless_redox_tx_shape(
-                packet.0.as_ptr(),
+                packet.raw(),
                 &mut shape.head,
                 &mut shape.total,
                 &mut count,
@@ -130,7 +100,7 @@ impl Shape {
         for (index, length) in (0u32..).zip(lengths.iter_mut()) {
             // SAFETY: immutable fragment table and checked index.
             kernel::error::to_result(unsafe {
-                wireless_redox_tx_fragment(packet.0.as_ptr(), index, length)
+                wireless_redox_tx_fragment(packet.raw(), index, length)
             })?;
         }
         let total = lengths
@@ -165,7 +135,7 @@ impl GsoMetadata {
         }
         let mut metadata = Self::default();
         // SAFETY: sole live skb and matching repr(C) output.
-        unsafe { wireless_redox_gso_metadata(packet.0.as_ptr(), &mut metadata) };
+        unsafe { wireless_redox_gso_metadata(packet.raw(), &mut metadata) };
         let shape_kind = if metadata.encapsulated != 0 {
             tso_admission::Shape::Encapsulated
         } else if metadata.vlan != 0 {
@@ -198,7 +168,7 @@ unsafe fn head(packet: &Skb, bytes: u32) -> Result<&[u8]> {
     }
     // SAFETY: the live exclusive skb's checked head length is the actual
     // linear initialized byte extent, and its streaming mapping is absent.
-    let data = NonNull::new(unsafe { wireless_redox_skb_data(packet.0.as_ptr()) }).ok_or(EINVAL)?;
+    let data = NonNull::new(unsafe { wireless_redox_skb_data(packet.raw()) }).ok_or(EINVAL)?;
     Ok(unsafe { core::slice::from_raw_parts(data.as_ptr(), count) })
 }
 
@@ -222,7 +192,7 @@ impl RawMap {
         kernel::error::to_result(unsafe {
             wireless_redox_tx_map(
                 device.raw().cast(),
-                packet.0.as_ptr(),
+                packet.raw(),
                 piece,
                 bytes.get(),
                 &mut address,

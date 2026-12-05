@@ -43,6 +43,64 @@ pub struct Grant {
     pub usage: Usage,
 }
 
+/// Exact active primary BSS owning a Linux data interface. Secondary
+/// links and peer WCIDs must resolve to this same acknowledged MLD.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InterfaceRoute {
+    primary: Station,
+    activation: NonZeroU64,
+    membership: BssMembership,
+}
+
+impl InterfaceRoute {
+    /// Capture the current primary interface activation.
+    /// # Errors
+    /// The interface is inactive, not a primary, or lacks acknowledged membership.
+    pub fn new(registry: &Registry, primary: Station) -> Result<Self, Error> {
+        let record = active(registry, primary)?;
+        let membership = registry
+            .tx_bss_ref(primary)
+            .map_err(|_| Error::Bss)?
+            .and_then(|bss| bss.membership)
+            .ok_or(Error::Topology)?;
+        if group(membership.mode).is_some_and(|owner| owner != primary) {
+            return Err(Error::Topology);
+        }
+        Ok(Self {
+            primary,
+            activation: record.activation().ok_or(Error::Station)?,
+            membership,
+        })
+    }
+
+    /// Check that a live station belongs to the original data interface.
+    /// # Errors
+    /// The primary activation or acknowledged membership changed, or
+    /// the selected station belongs to another interface.
+    pub fn check(self, registry: &Registry, station: Station) -> Result<(), Error> {
+        if Self::new(registry, self.primary)? != self {
+            return Err(Error::Station);
+        }
+        active(registry, station)?;
+        let (interface, _) = registry.interface(station).map_err(|_| Error::Bss)?;
+        if interface == self.primary {
+            return Ok(());
+        }
+        let membership = registry
+            .tx_bss_ref(interface)
+            .map_err(|_| Error::Bss)?
+            .and_then(|bss| bss.membership)
+            .ok_or(Error::Topology)?;
+        if group(self.membership.mode) != Some(self.primary)
+            || group(membership.mode) != Some(self.primary)
+            || membership.mac != self.membership.mac
+        {
+            return Err(Error::Topology);
+        }
+        Ok(())
+    }
+}
+
 /// Exact original association context, including its admission revision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerContext {

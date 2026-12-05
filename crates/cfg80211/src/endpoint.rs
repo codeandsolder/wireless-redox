@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Bounded netdev admission and original-packet queue ownership.
+//!
+//! The platform serializes state transitions with netdev queue stop/wake.
+//! Closing admission invalidates the association immediately; an already
+//! dispatched packet may finish before the platform joins its producer.
+//! A new activation is forbidden until the old queue and dispatch drain.
+
+use core::num::NonZeroU64;
+
+/// Administrative lifecycle of the original netdev.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum State {
+    /// Registered but administratively down.
+    #[default]
+    Down,
+    /// Administratively up; association admission is independent.
+    Up,
+    /// Terminal removal. Cannot reopen.
+    Removed,
+}
+
+/// Exact association and endpoint activation retained with a packet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Activation<R> {
+    endpoint: NonZeroU64,
+    serial: NonZeroU64,
+    route: R,
+}
+
+impl<R: Copy> Activation<R> {
+    /// Original association identity.
+    #[must_use = "qualify the original association before packet submission"]
+    pub const fn route(self) -> R {
+        self.route
+    }
+
+    /// Exact host interface lifetime, unique among all live endpoints.
+    #[must_use = "match the original endpoint"]
+    pub const fn endpoint(self) -> NonZeroU64 {
+        self.endpoint
+    }
+
+    /// Endpoint-local non-reusable activation number.
+    #[must_use = "match the original activation"]
+    pub const fn serial(self) -> NonZeroU64 {
+        self.serial
+    }
+}
+
+/// A queued packet or the sole outstanding worker dispatch.
+#[derive(Debug)]
+pub struct Packet<R, T> {
+    activation: Activation<R>,
+    owner: T,
+}
+
+impl<R: Copy, T> Packet<R, T> {
+    /// Original association and packet, transferring ownership.
+    #[must_use = "retain or consume the original packet owner"]
+    pub fn into_parts(self) -> (Activation<R>, T) {
+        (self.activation, self.owner)
+    }
+}
+
+/// Rejected producer admission retains the exact caller-owned packet.
+#[derive(Debug)]
+pub enum Rejected<T> {
+    /// No current association or terminal removal.
+    Closed(T),
+    /// Queue is full: stop the netdev queue and leave the skb with Linux.
+    Full(T),
+}
+
+/// Failed retry retains the original packet. Closing admission consumes
+/// the outstanding dispatch identity but never silently loses its owner.
+#[derive(Debug)]
+pub struct RetryError<T> {
+    /// Reason retry was rejected.
+    pub reason: Error,
+    /// Original never-published packet.
+    pub owner: T,
+}
+
+/// Invalid administrative, activation or retirement transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Empty or nonempty initial storage.
+    Storage,
+    /// Administrative state does not allow this transition.
+    State,
+    /// An activation, original queued owner or dispatch remains.
+    Busy,
+    /// Activation or dispatch identity exhausted.
+    Exhausted,
+    /// The completion does not belong to the outstanding dispatch.
+    Dispatch,
+}
+
+/// Unique process-context dispatch completion identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Dispatch {
+    endpoint: NonZeroU64,
+    serial: NonZeroU64,
+}
+
+/// Original packet and its process-context dispatch completion identity.
+pub type Work<R, T> = (Dispatch, Packet<R, T>);
+
+/// Preallocated, bounded FIFO. The caller supplies and retains all storage.
+#[derive(Debug)]
+pub struct Queue<R, T, S> {
+    endpoint: NonZeroU64,
+    state: State,
+    active: Option<Activation<R>>,
+    serial: u64,
+    dispatch_serial: u64,
+    dispatch: Option<(Dispatch, Activation<R>)>,
+    head: usize,
+    count: usize,
+    slots: S,
+    _owner: core::marker::PhantomData<T>,
+}
+
+impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R, T>>]>>
+    Queue<R, T, S>
+{
+    /// Construct a private administratively down endpoint.
+    /// # Errors
+    /// Storage must be nonempty and contain no packet owners. The platform
+    /// supplies a unique, non-reused endpoint lifetime identity.
+    pub fn new(endpoint: NonZeroU64, slots: S) -> Result<Self, Error> {
+        if slots.as_ref().is_empty() || slots.as_ref().iter().any(Option::is_some) {
+            return Err(Error::Storage);
+        }
+        Ok(Self {
+            endpoint,
+            state: State::Down,
+            active: None,
+            serial: 0,
+            dispatch_serial: 0,
+            dispatch: None,
+            head: 0,
+            count: 0,
+            slots,
+            _owner: core::marker::PhantomData,
+        })
+    }
+
+    /// Current administrative state.
+    #[must_use = "do not reopen a removed endpoint"]
+    pub const fn state(&self) -> State {
+        self.state
+    }
+
+    /// Current association activation, if data admission is open.
+    #[must_use = "use the exact current activation"]
+    pub const fn active(&self) -> Option<Activation<R>> {
+        self.active
+    }
+
+    /// Number of queued packet owners, excluding the outstanding dispatch.
+    #[must_use = "account the original queued packets"]
+    pub const fn pending(&self) -> usize {
+        self.count
+    }
+
+    /// Whether a new packet fits the original active queue.
+    #[must_use = "serialize queue stop/wake with this state"]
+    pub fn writable(&self) -> bool {
+        self.active.is_some()
+            && self.count + usize::from(self.dispatch.is_some()) < self.slots.as_ref().len()
+    }
+
+    /// Set administrative up. Does not authorize an association.
+    /// # Errors
+    /// Terminally removed or still retiring.
+    pub fn up(&mut self) -> Result<(), Error> {
+        if self.state == State::Removed {
+            return Err(Error::State);
+        }
+        if self.state == State::Down && !self.drained() {
+            return Err(Error::Busy);
+        }
+        self.state = State::Up;
+        Ok(())
+    }
+
+    /// Open a new association only after the previous original owners drain.
+    /// # Errors
+    /// Administratively down, still active/retiring or serial exhausted.
+    pub fn activate(&mut self, route: R) -> Result<Activation<R>, Error> {
+        if self.state != State::Up {
+            return Err(Error::State);
+        }
+        if self.active.is_some() || !self.drained() {
+            return Err(Error::Busy);
+        }
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        let active = Activation {
+            endpoint: self.endpoint,
+            serial,
+            route,
+        };
+        self.serial = serial.get();
+        self.active = Some(active);
+        Ok(active)
+    }
+
+    /// Close this association; queued and dispatched owners remain.
+    pub const fn deactivate(&mut self) {
+        self.active = None;
+    }
+
+    /// Administrative stop also invalidates the association.
+    pub const fn down(&mut self) {
+        self.deactivate();
+        if !matches!(self.state, State::Removed) {
+            self.state = State::Down;
+        }
+    }
+
+    /// Terminal removal. Never reuse this queue for a later netdev.
+    pub const fn remove(&mut self) {
+        self.deactivate();
+        self.state = State::Removed;
+    }
+
+    /// All original host packet owners have been returned or consumed.
+    #[must_use = "join the original dispatch before reactivation"]
+    pub const fn drained(&self) -> bool {
+        self.count == 0 && self.dispatch.is_none()
+    }
+
+    /// Enqueue without allocating or modifying the original packet.
+    /// # Errors
+    /// Closed or full; returns the caller's original packet.
+    pub fn push(&mut self, owner: T) -> Result<(), Rejected<T>> {
+        let Some(activation) = self.active else {
+            return Err(Rejected::Closed(owner));
+        };
+        let slots = self.slots.as_mut();
+        if self.count + usize::from(self.dispatch.is_some()) == slots.len() {
+            return Err(Rejected::Full(owner));
+        }
+        // Avoid overflow even when storage is theoretically near usize::MAX.
+        let tail = if self.count < slots.len() - self.head {
+            self.head + self.count
+        } else {
+            self.count - (slots.len() - self.head)
+        };
+        slots[tail] = Some(Packet { activation, owner });
+        self.count += 1;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<Packet<R, T>> {
+        if self.count == 0 {
+            return None;
+        }
+        let slots = self.slots.as_mut();
+        let packet = slots[self.head].take()?;
+        self.head = if self.head + 1 == slots.len() {
+            0
+        } else {
+            self.head + 1
+        };
+        self.count -= 1;
+        Some(packet)
+    }
+
+    /// Transfer one queued packet to the single process-context worker.
+    /// # Errors
+    /// Another dispatch is outstanding or its identity is exhausted.
+    pub fn dispatch(&mut self) -> Result<Option<Work<R, T>>, Error> {
+        if self.active.is_none() || self.count == 0 {
+            return Ok(None);
+        }
+        if self.dispatch.is_some() {
+            return Err(Error::Busy);
+        }
+        let serial = self
+            .dispatch_serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Exhausted)?;
+        let packet = self.pop().ok_or(Error::Storage)?;
+        let dispatch = Dispatch {
+            endpoint: self.endpoint,
+            serial,
+        };
+        self.dispatch_serial = serial.get();
+        self.dispatch = Some((dispatch, packet.activation));
+        Ok(Some((dispatch, packet)))
+    }
+
+    /// Mark the original synchronous submission finished, not DMA complete.
+    /// # Errors
+    /// Stale or foreign dispatch.
+    pub fn complete(&mut self, dispatch: Dispatch) -> Result<(), Error> {
+        if self.dispatch.is_none_or(|(ticket, _)| ticket != dispatch) {
+            return Err(Error::Dispatch);
+        }
+        self.dispatch = None;
+        Ok(())
+    }
+
+    /// Requeue the original never-published dispatch at the FIFO head.
+    /// Its capacity remains reserved while the worker is outside the lock,
+    /// so racing producers cannot steal the retry slot or overtake it.
+    /// # Errors
+    /// Stale dispatch, or admission closed while the worker was running.
+    /// On closure the exact dispatch is completed and its owner returned.
+    pub fn retry(&mut self, dispatch: Dispatch, owner: T) -> Result<(), RetryError<T>> {
+        let Some((ticket, activation)) = self.dispatch else {
+            return Err(RetryError {
+                reason: Error::Dispatch,
+                owner,
+            });
+        };
+        if ticket != dispatch {
+            return Err(RetryError {
+                reason: Error::Dispatch,
+                owner,
+            });
+        }
+        self.dispatch = None;
+        if self.active != Some(activation) {
+            return Err(RetryError {
+                reason: Error::State,
+                owner,
+            });
+        }
+        let slots = self.slots.as_mut();
+        let head = if self.head == 0 {
+            slots.len() - 1
+        } else {
+            self.head - 1
+        };
+        if slots[head].is_some() {
+            return Err(RetryError {
+                reason: Error::Storage,
+                owner,
+            });
+        }
+        slots[head] = Some(Packet { activation, owner });
+        self.head = head;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Return a queued original owner only after admission closes.
+    /// An outstanding dispatch still has to be joined independently.
+    #[must_use = "consume the original discarded packet"]
+    pub fn discard(&mut self) -> Option<Packet<R, T>> {
+        if self.active.is_some() {
+            return None;
+        }
+        self.pop()
+    }
+}

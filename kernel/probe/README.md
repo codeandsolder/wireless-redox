@@ -3,7 +3,8 @@
 These diagnostic modules compile the five existing no_std crates as kernel
 objects using the selected kernel's Rust flags and generated core metadata.
 The shared wireless probe links the IEEE 802.11, MAC, cfg80211 and ath12k
-crates; the independent MT7925 probe links the MT7925 core. Both use common
+crates; the independent MT7925 probe links the MT7925 core and shared
+cfg80211 endpoint. Both use common
 Linux DMA helpers. No Cargo
 userspace target, separate Rust runtime, raw packet pointer, or driver
 registration is involved.
@@ -20,7 +21,7 @@ make -C "$KERNEL_SOURCE" O="$KERNEL_OUTPUT" ARCH=arm64 \
 Pass the original CROSS_COMPILE, CC, HOSTCC, RUSTC, RUST_LIB_SRC and BINDGEN
 arguments used to prepare the target. On the managed fleet these must
 retain its compiler-cache wrappers. The output directory must be outside
-the repository. The C helper uses the effective <net/mac80211.h> header;
+the repository. The C helpers use the effective <net/mac80211.h> and <net/cfg80211.h> headers;
 when built inside the OpenWrt wireless package the backports include
 paths must be retained. This probe does not provide production driver or
 firmware initialization, and must not be loaded on the production router
@@ -225,8 +226,12 @@ driver entry. Retained function pointers force code generation for
 registration, probe and unbind, including the closed-probe and terminal
 quarantine paths. The diagnostic does not register a driver, and its
 callbacks are not a production MAC. The portable lifecycle failure matrix
-runs in host CI. A real upper MLME/netdev frontend, off-channel RF
-arbitration and physical qualification remain.
+runs in host CI. The MT7925 probe additionally instantiates the actual
+Linux netdev registration/retirement, original skb queue, retry work,
+RX activation lease and native single-packet TX adapter. The supplied
+wiphy and TX policy remain diagnostic inputs. A real upper MLME/wiphy
+owner, RX link routing, off-channel RF arbitration, external cfg80211
+ABI and physical qualification remain.
 
 Both MT7925 objects emit LLVM stack-size metadata. After building, inspect
 the actual generated functions against the target's CONFIG_FRAME_WARN

@@ -5,7 +5,7 @@ obj-m += wireless_redox_probe.o wireless_mt7925_probe.o
 wireless_redox_probe-y := probe_main.o ath12k_adapter_check.o probe_helper.o dma_helper.o irq_helper.o remoteproc_helper.o qrtr_helper.o platform_irq_helper.o platform_resource_helper.o firmware_helper.o wireless_ieee80211.o \
 	wireless_mac80211.o wireless_ath12k.o wireless_cfg80211.o
 
-wireless_mt7925_probe-y := mt7925_probe_main.o mt7925_adapter_check.o dma_helper.o irq_helper.o pci_helper.o firmware_helper.o wireless_ieee80211.o wireless_mac80211.o wireless_mt7925.o
+wireless_mt7925_probe-y := mt7925_probe_main.o mt7925_adapter_check.o dma_helper.o irq_helper.o pci_helper.o firmware_helper.o netdev_helper.o wireless_ieee80211.o wireless_mac80211.o wireless_cfg80211.o wireless_mt7925.o
 
 redox-root := $(abspath $(src)/../..)
 rustflags-remove-y += --edition=2021
@@ -27,7 +27,7 @@ RUSTFLAGS_probe_main.o := $(redox-extern-ieee) $(redox-extern-mac) \
 RUSTFLAGS_ath12k_adapter_check.o := $(redox-extern-ieee) $(redox-extern-mac) \
 	$(redox-extern-ath) $(redox-extern-cfg) -Ldependency=$(obj)
 RUSTFLAGS_mt7925_probe_main.o := $(redox-extern-mt) -Ldependency=$(obj)
-RUSTFLAGS_mt7925_adapter_check.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-mt) -Ldependency=$(obj) -Zemit-stack-sizes
+RUSTFLAGS_mt7925_adapter_check.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-cfg) $(redox-extern-mt) -Ldependency=$(obj) -Zemit-stack-sizes
 
 quiet_cmd_redox_lib = RUSTC [M] $@
       cmd_redox_lib = OBJTREE=$(abspath $(objtree)) $(RUSTC_OR_CLIPPY) $(rust_flags) \
@@ -47,7 +47,8 @@ $(obj)/wireless_cfg80211.o: $(redox-root)/crates/cfg80211/src/lib.rs $(obj)/wire
 $(obj)/wireless_mt7925.o: $(redox-root)/crates/mt7925/src/lib.rs $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o FORCE
 	+$(call if_changed_dep,redox_lib)
 $(obj)/probe_main.o $(obj)/ath12k_adapter_check.o: $(obj)/wireless_ieee80211.o $(obj)/wireless_mac80211.o $(obj)/wireless_ath12k.o $(obj)/wireless_cfg80211.o
-$(obj)/mt7925_probe_main.o $(obj)/mt7925_adapter_check.o: $(obj)/wireless_mt7925.o
+$(obj)/mt7925_probe_main.o: $(obj)/wireless_mt7925.o
+$(obj)/mt7925_adapter_check.o: $(obj)/wireless_mt7925.o $(obj)/wireless_cfg80211.o
 
 # The normal Kbuild module clean operation should remove sidecar metadata.
 clean-files += libwireless_ieee80211.rmeta libwireless_mac80211.rmeta \

@@ -3,6 +3,7 @@
 #include <linux/string.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
+#include <linux/if_vlan.h>
 #include <linux/overflow.h>
 #include <linux/dma-mapping.h>
 #include <linux/delay.h>
@@ -228,4 +229,54 @@ int wireless_redox_rx_skb_enqueue(struct sk_buff *skb, struct net_device *dev,
 	skb->protocol = eth_type_trans(skb, dev);
 	skb->ip_summed = checksum_verified ? CHECKSUM_UNNECESSARY : CHECKSUM_NONE;
 	return netif_rx(skb);
+}
+
+u32 wireless_redox_skb_length(const struct sk_buff *packet);
+int wireless_redox_host_skb_prepare(struct sk_buff *packet, struct sk_buff **output);
+
+u32 wireless_redox_skb_length(const struct sk_buff *packet)
+{
+	return packet->len;
+}
+
+/* Consume exactly one original ndo_start_xmit reference on every path.
+ * Normal feature-negotiated linear Ethernet skbs are not copied.
+ */
+int wireless_redox_host_skb_prepare(struct sk_buff *packet, struct sk_buff **output)
+{
+	int ret = -EINVAL;
+
+	*output = NULL;
+	if (skb_is_gso(packet)) {
+		ret = -EOPNOTSUPP;
+		goto drop;
+	}
+
+	packet = skb_share_check(packet, GFP_KERNEL);
+	if (!packet)
+		return -ENOMEM;
+	packet = skb_unshare(packet, GFP_KERNEL);
+	if (!packet)
+		return -ENOMEM;
+	if (skb_vlan_tag_present(packet)) {
+		packet = __vlan_hwaccel_push_inside(packet);
+		if (!packet)
+			return -ENOMEM;
+	}
+	if (packet->len < ETH_HLEN || packet->len > U16_MAX)
+		goto drop;
+	ret = skb_linearize(packet);
+	if (ret)
+		goto drop;
+	if (packet->ip_summed == CHECKSUM_PARTIAL) {
+		ret = skb_checksum_help(packet);
+		if (ret)
+			goto drop;
+	}
+	*output = packet;
+	return 0;
+
+drop:
+	dev_kfree_skb_any(packet);
+	return ret;
 }
