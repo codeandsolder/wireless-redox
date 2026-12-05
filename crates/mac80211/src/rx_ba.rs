@@ -47,7 +47,7 @@ pub enum AggregationMode {
 }
 
 impl AggregationMode {
-    const fn max_window(self) -> u16 {
+    pub(crate) const fn max_window(self) -> u16 {
         match self {
             Self::HtOrS1g => 64,
             Self::He => 256,
@@ -55,11 +55,11 @@ impl AggregationMode {
         }
     }
 
-    const fn has_extension(self) -> bool {
+    pub(crate) const fn has_extension(self) -> bool {
         !matches!(self, Self::HtOrS1g)
     }
 
-    const fn extended_window(self) -> bool {
+    pub(crate) const fn extended_window(self) -> bool {
         matches!(self, Self::Eht | Self::MultiLink)
     }
 }
