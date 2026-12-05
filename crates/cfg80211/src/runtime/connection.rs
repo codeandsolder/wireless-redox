@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Retain accepted netlink request storage and its actual selected BSS.
+//!
+//! The transport transfers the original owned buffer after decoding. The
+//! owner never stores a reference into itself or copies variable-size
+//! credentials/IEs. All borrowed views are reconstructed on demand from
+//! the retained immutable bytes, using caller-provided decoder scratch.
+
+use core::{fmt, num::NonZeroU64};
+use wireless_ieee80211::discovery::Ssid;
+use wireless_mac80211::{
+    mlme::{self, AuthOwner, Effect, Ticket, Work, topology::Target as Topology},
+    runtime::tx::PortPolicy,
+};
+
+use crate::{
+    dispatch::{
+        self, Context, Error, Limits, Operation, Policy, Result, Target, bss,
+        owners::{self, ConnectionBinding},
+        station::{self, Connect, ControlPort, Mode},
+    },
+    inventory::{ProfileSource, Registry},
+    nl80211::decoder::{Features, INDEX_LEN, RequestHeader},
+};
+
+/// Original trusted transport facts, retained separately from untrusted bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Transport {
+    /// Exact socket and credentials.
+    pub context: Context,
+    /// Qualified kernel feature configuration.
+    pub features: Features,
+    /// Original outer netlink flags.
+    pub flags: u16,
+}
+
+/// Borrowed decoder resources; no large scratch allocation in the connection.
+#[derive(Debug)]
+pub struct Decode<'a> {
+    /// Actual qualified frontend capabilities.
+    pub limits: Limits<'a>,
+    /// Reusable caller-owned attribute index.
+    pub index: &'a mut [u32; INDEX_LEN],
+}
+
+/// Original accepted command owner. Buffer storage must keep its byte view
+/// immutable and securely retire any credentials it contains.
+pub struct Request<B> {
+    buffer: B,
+    transport: Transport,
+    target: Target,
+    mode: Mode,
+    port: ControlPort,
+    policy: PortPolicy,
+    handshake_1x: bool,
+}
+
+impl<B> fmt::Debug for Request<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("target", &self.target)
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: AsRef<[u8]>> Request<B> {
+    /// Decode from the same buffer that will own the request.
+    ///
+    /// On any error the original buffer remains in its caller's slot.
+    /// No driver or MLME state is changed by this step.
+    ///
+    /// # Errors
+    /// Malformed, unauthorized, stale or non-connection operation.
+    pub fn accept<P: ProfileSource>(
+        buffer: &mut Option<B>,
+        transport: Transport,
+        registry: &Registry<'_, P>,
+        policy: &impl Policy,
+        index: &mut [u32; INDEX_LEN],
+    ) -> Result<Self> {
+        let command = dispatch::prepare(
+            transport.context,
+            transport.features,
+            buffer.as_ref().ok_or(Error::INVALID)?.as_ref(),
+            transport.flags,
+            index,
+            registry,
+            policy,
+        )?;
+        let (Operation::Authenticate(request)
+        | Operation::Associate(request)
+        | Operation::Connect(request)) = command.operation
+        else {
+            return Err(Error::UNSUPPORTED);
+        };
+        let crypto = request.crypto;
+        let port = crypto.port;
+        let protected_data = crypto.requires_protection();
+        let policy = PortPolicy {
+            ethertype: port.ethertype,
+            clear_control: port.no_encrypt,
+            protected_data,
+        };
+        let (target, mode, handshake_1x) = (request.target, request.mode, crypto.handshake_1x);
+        Ok(Self {
+            buffer: buffer.take().ok_or(Error::INVALID)?,
+            transport,
+            target,
+            mode,
+            port,
+            policy,
+            handshake_1x,
+        })
+    }
+
+    /// Borrow the exact original checked command fields. Unlike dispatch,
+    /// this does not repeat interface/connection phase admission.
+    ///
+    /// # Errors
+    /// The original bytes no longer satisfy the qualified decoder limits.
+    pub fn view(&self, decode: &mut Decode<'_>) -> Result<Connect<'_>> {
+        let header = RequestHeader::parse(
+            self.buffer.as_ref(),
+            self.transport.flags,
+            self.transport.features,
+        )?;
+        let request = header.validate(decode.index)?;
+        // MLO attributes were checked against the actual profile at acceptance.
+        station::connect(&request, self.target, decode.limits, true)
+    }
+
+    /// Original transport-owned buffer, never a reconstructed IE stream.
+    #[must_use = "retire the original secure request owner outside serialization"]
+    pub fn into_buffer(self) -> B {
+        self.buffer
+    }
+
+    /// Accepted request's original station target.
+    #[must_use = "qualify the exact interface incarnation"]
+    pub const fn target(&self) -> Target {
+        self.target
+    }
+
+    /// Exact negotiated control-port transport.
+    #[must_use = "deliver control-port frames through the selected transport"]
+    pub const fn control_port(&self) -> ControlPort {
+        self.port
+    }
+
+    /// Native data-plane admission policy from the actual accepted request.
+    #[must_use = "program the actual connection security requirements"]
+    pub const fn port_policy(&self) -> PortPolicy {
+        self.policy
+    }
+
+    /// Requested firmware handshake offload, never inferred from key presence.
+    #[must_use = "honor the qualified handshake owner"]
+    pub const fn handshake_1x(&self) -> bool {
+        self.handshake_1x
+    }
+}
+
+/// Actual algorithm selected from the qualified capabilities and BSS security.
+#[derive(Clone, Copy, Debug)]
+pub struct Authentication {
+    /// Selected nl80211 authentication selector, including for automatic mode.
+    pub algorithm: u32,
+    /// Qualified native, userspace or firmware execution owner.
+    pub owner: AuthOwner,
+}
+
+impl Authentication {
+    fn validate(self, request: &Connect<'_>, limits: Limits<'_>) -> Result<()> {
+        let algorithm = station::algorithm_from_uapi(self.algorithm)?;
+        let mask = match request.mode {
+            Mode::Authenticate => limits.auth_mask,
+            Mode::Connect => limits.connect_auth_mask,
+            Mode::Associate => return Err(Error::INVALID),
+        };
+        if mask & (1 << self.algorithm) == 0
+            || request.auth.is_some_and(|auth| auth != self.algorithm)
+        {
+            return Err(Error::INVALID);
+        }
+        match self.owner {
+            AuthOwner::Open if algorithm.native_open() => Ok(()),
+            AuthOwner::External(actual) if actual == algorithm && !algorithm.native_open() => {
+                Ok(())
+            }
+            AuthOwner::Firmware if request.mode == Mode::Connect => Ok(()),
+            _ => Err(Error::INVALID),
+        }
+    }
+}
+
+/// Preallocated selected topology, with the original BSS reference.
+#[derive(Debug)]
+pub struct Selection {
+    /// Exact primary BSS hold, moved into the connection on acceptance.
+    pub bss: Option<bss::Hold>,
+    /// Actual qualified local/peer link allocation.
+    pub topology: Topology,
+    /// Non-reusable peer identity.
+    pub peer: NonZeroU64,
+    /// Selected qualified authentication owner and algorithm.
+    pub authentication: Authentication,
+}
+
+fn validate_bss(view: &bss::View<'_>, topology: &Topology, request: &Connect<'_>) -> Result<()> {
+    let primary = topology.link(topology.primary()).ok_or(Error::INVALID)?;
+    if !view.held
+        || view.capability & 3 != 1
+        || view.preferred.bssid != primary.peer.bytes()
+        || view.preferred.ssid != Ssid::Named(request.bss.ssid)
+        || Some(view.metadata.frequency_khz) != primary.channel.frequency_khz()
+        || view.id.wiphy() != request.target.id().wiphy()
+    {
+        return Err(Error::INVALID);
+    }
+    Ok(())
+}
+
+/// Superseded request owner; retire outside the serialization lock.
+#[derive(Debug)]
+#[must_use = "retire the original request after any dependent work has joined"]
+pub struct Superseded<B> {
+    /// Last exact TX identity using the retained request, if any.
+    pub transmission: Option<Ticket>,
+    /// Original request owner, not a copied credential or IE stream.
+    pub request: Request<B>,
+}
+
+/// Original connection resources kept through all native MLME transitions.
+/// The driver keeps any other peer/link/key/physical owners for this ID.
+#[derive(Debug)]
+pub struct Connection<B> {
+    binding: ConnectionBinding,
+    bss: bss::Hold,
+    primary: Request<B>,
+    authentication: Authentication,
+    transmission: Option<Ticket>,
+    association: Option<Request<B>>,
+}
+
+/// Returned only after the actual native drain acknowledgment.
+#[derive(Debug)]
+#[must_use = "release BSS reference and retire secure request buffers outside the owner lock"]
+pub struct Retired<B> {
+    /// Transition and any next connection preparation work.
+    pub effect: Effect,
+    /// Release this exact cache reference.
+    pub bss: bss::Hold,
+    /// Original combined request or latest split auth request.
+    pub primary: Request<B>,
+    /// Separate accepted association request, if any.
+    pub association: Option<Request<B>>,
+}
+
+impl<B: AsRef<[u8]>> Connection<B> {
+    /// Reserve against actual BSS contents and the native station owner.
+    ///
+    /// On rejection, neither original request nor selected BSS hold moves.
+    /// On success both belong to the same exact connection until drain.
+    ///
+    /// # Errors
+    /// Foreign or stale BSS, mismatched algorithm/topology or MLME rejection.
+    pub fn begin<
+        P: ProfileSource,
+        T: AsRef<[u8]>,
+        S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>,
+    >(
+        registry: &Registry<'_, P>,
+        cache: &bss::Cache<T, S>,
+        native: &mut mlme::Station,
+        request: &mut Option<Request<B>>,
+        selected: &mut Selection,
+        decode: &mut Decode<'_>,
+        now: u64,
+    ) -> Result<(Self, Effect)> {
+        let owner = request.as_ref().ok_or(Error::INVALID)?;
+        let view = owner.view(decode)?;
+        selected.authentication.validate(&view, decode.limits)?;
+        let hold = selected.bss.as_ref().ok_or(Error::INVALID)?;
+        let bss = cache.view(hold.id(), now).ok_or(Error::STALE)?;
+        validate_bss(&bss, &selected.topology, &view)?;
+        let selection = owners::Selected {
+            bss: hold,
+            topology: selected.topology,
+            peer: selected.peer,
+            authentication: selected.authentication.owner,
+        };
+        let (binding, effect) = owners::connect(
+            registry,
+            owner.transport.context.socket,
+            native,
+            &view,
+            &selection,
+            now,
+        )?;
+        Ok((
+            Self {
+                binding,
+                bss: selected.bss.take().ok_or(Error::STALE)?,
+                primary: request.take().ok_or(Error::STALE)?,
+                authentication: selected.authentication,
+                transmission: None,
+                association: None,
+            },
+            effect,
+        ))
+    }
+
+    /// Exact original native connection and socket identity.
+    #[must_use = "route operations to this original connection"]
+    pub const fn binding(&self) -> &ConnectionBinding {
+        &self.binding
+    }
+
+    /// Actual selected algorithm and execution owner.
+    #[must_use = "configure the original authentication execution owner"]
+    pub const fn authentication(&self) -> Authentication {
+        self.authentication
+    }
+
+    /// Original combined-connect or current split-authentication request.
+    #[must_use = "use the retained original authentication fields"]
+    pub const fn primary(&self) -> &Request<B> {
+        &self.primary
+    }
+
+    /// Actual accepted association request, not the initial split auth request.
+    #[must_use = "derive data-plane policy from the original association"]
+    pub const fn association(&self) -> Option<&Request<B>> {
+        match self.primary.mode {
+            Mode::Connect => Some(&self.primary),
+            _ => self.association.as_ref(),
+        }
+    }
+
+    fn selected(&self, native: &mlme::Station) -> Result<owners::Selected<'_>> {
+        let original = native.request(self.binding.id()).ok_or(Error::STALE)?;
+        Ok(owners::Selected {
+            bss: &self.bss,
+            topology: original.target,
+            peer: original.peer_lifetime,
+            authentication: original.authentication,
+        })
+    }
+
+    /// Record the actual authentication work returned by native MLME.
+    ///
+    /// A retry changes the transmission identity, never the request bytes.
+    ///
+    /// # Errors
+    /// Foreign connection or superseded retry.
+    pub fn track_authentication(&mut self, native: &mlme::Station, work: Work) -> Result<()> {
+        let ticket = match work {
+            Work::SendAuthentication(t) | Work::SendExternalAuthentication(_, t) => t,
+            Work::RetrySplitAuthentication(_, previous, next)
+                if self.transmission == Some(previous) =>
+            {
+                next
+            }
+            _ => return Err(Error::STALE),
+        };
+        if ticket.connection() != self.binding.id()
+            || native
+                .deadline()
+                .is_none_or(|(current, _)| current != ticket)
+        {
+            return Err(Error::STALE);
+        }
+        self.transmission = Some(ticket);
+        Ok(())
+    }
+
+    /// Original request bytes for the exact current transmission.
+    ///
+    /// # Errors
+    /// Stale or superseded transmission identity.
+    pub fn authentication_request(&self, ticket: Ticket) -> Result<&Request<B>> {
+        if self.transmission != Some(ticket) {
+            return Err(Error::STALE);
+        }
+        Ok(&self.primary)
+    }
+
+    /// Submit the retained initial split authentication after native prepare.
+    ///
+    /// # Errors
+    /// Wrong phase/socket, foreign BSS or malformed retained auth payload.
+    pub fn initial_authentication<P: ProfileSource>(
+        &mut self,
+        registry: &Registry<'_, P>,
+        native: &mut mlme::Station,
+        decode: &mut Decode<'_>,
+        now: u64,
+    ) -> Result<Effect> {
+        if self.transmission.is_some() {
+            return Err(Error::BUSY);
+        }
+        let selected = self.selected(native)?;
+        let request = self.primary.view(decode)?;
+        let effect = owners::continue_authentication(
+            registry,
+            self.primary.transport.context.socket,
+            native,
+            &self.binding,
+            &request,
+            &selected,
+            now,
+        )?;
+        self.track_authentication(native, effect.work)?;
+        Ok(effect)
+    }
+
+    /// Submit a new owned request for the original split exchange.
+    ///
+    /// # Errors
+    /// Foreign socket, invalid auth continuation or stale connection.
+    /// The incoming owner remains in its slot on rejection.
+    pub fn continue_authentication<P: ProfileSource>(
+        &mut self,
+        registry: &Registry<'_, P>,
+        native: &mut mlme::Station,
+        incoming: &mut Option<Request<B>>,
+        decode: &mut Decode<'_>,
+        now: u64,
+    ) -> Result<(Effect, Superseded<B>)> {
+        let owner = incoming.as_ref().ok_or(Error::INVALID)?;
+        let request = owner.view(decode)?;
+        self.authentication.validate(&request, decode.limits)?;
+        let selected = self.selected(native)?;
+        let effect = owners::continue_authentication(
+            registry,
+            owner.transport.context.socket,
+            native,
+            &self.binding,
+            &request,
+            &selected,
+            now,
+        )?;
+        let transmission = self.transmission;
+        self.track_authentication(native, effect.work)?;
+        let request = core::mem::replace(&mut self.primary, incoming.take().ok_or(Error::STALE)?);
+        Ok((
+            effect,
+            Superseded {
+                transmission,
+                request,
+            },
+        ))
+    }
+
+    /// Accept the actual association command from the original split SME.
+    ///
+    /// # Errors
+    /// Foreign socket, stale connection, incompatible topology or MLME phase.
+    /// The original association request remains in its slot on rejection.
+    pub fn associate<P: ProfileSource>(
+        &mut self,
+        registry: &Registry<'_, P>,
+        native: &mut mlme::Station,
+        incoming: &mut Option<Request<B>>,
+        topology: &Topology,
+        decode: &mut Decode<'_>,
+        now: u64,
+    ) -> Result<Effect> {
+        if self.association.is_some() {
+            return Err(Error::BUSY);
+        }
+        let owner = incoming.as_ref().ok_or(Error::INVALID)?;
+        let request = owner.view(decode)?;
+        let effect = owners::associate(
+            registry,
+            owner.transport.context.socket,
+            native,
+            &mut self.binding,
+            &request,
+            owners::AssociationTarget {
+                bss: &self.bss,
+                topology,
+            },
+            now,
+        )?;
+        self.association = incoming.take();
+        Ok(effect)
+    }
+
+    /// Retire the exact socket owner via native MLME, not a recycled port ID.
+    ///
+    /// # Errors
+    /// Native teardown failure.
+    pub fn socket_closed(
+        &mut self,
+        native: &mut mlme::Station,
+        socket: dispatch::Socket,
+        now: u64,
+    ) -> Result<Effect> {
+        owners::socket_closed(native, &mut self.binding, socket, now)
+    }
+
+    /// Acknowledge actual complete owner retirement.
+    ///
+    /// Caller must already have joined all original physical, scheduler,
+    /// key, link, RF and pending request work. The original owner remains
+    /// in its slot on any error; successful retirement returns all resources.
+    ///
+    /// # Errors
+    /// Foreign or non-draining native ticket.
+    pub fn drained(
+        slot: &mut Option<Self>,
+        native: &mut mlme::Station,
+        ticket: Ticket,
+        now: u64,
+    ) -> Result<Retired<B>> {
+        let owner = slot.as_ref().ok_or(Error::STALE)?;
+        if owner.binding.id() != ticket.connection() {
+            return Err(Error::STALE);
+        }
+        let effect = native.drained(ticket, now).map_err(owners::mlme_error)?;
+        let owner = slot.take().ok_or(Error::STALE)?;
+        Ok(Retired {
+            effect,
+            bss: owner.bss,
+            primary: owner.primary,
+            association: owner.association,
+        })
+    }
+}
