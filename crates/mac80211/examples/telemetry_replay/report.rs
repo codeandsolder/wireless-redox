@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Report observed samples, explicit uncertainty and capture completeness.
 
-use super::analysis::{AirSample, Distribution, Log, Radio, Report, StateKey, StatePoint};
+use super::analysis::{
+    AirSample, Distribution, Link, Log, Payload, Radio, Report, StateKey, StatePoint,
+};
 use std::{
     collections::BTreeMap,
     io::{self, Write},
 };
-use wireless_mac80211::telemetry::{Activity, Clock, Stamp};
+use wireless_mac80211::telemetry::{Activity, Clock, Scope, Stamp};
 
 fn elapsed(clock: Clock, start: u64, end: u64) -> Option<u64> {
     Stamp { clock, ticks: end }.elapsed_ns(Stamp {
@@ -154,9 +156,107 @@ pub fn dwell(key: StateKey, points: &mut [StatePoint], scans: &[u64]) -> Dwell {
     result
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    start: u64,
+    width: u64,
+    pub ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WindowBytes {
+    pub tx: u128,
+    pub rx: u128,
+    pub unknown_tx: u64,
+}
+
+impl Window {
+    pub fn from_points(key: StateKey, points: &[StatePoint]) -> Option<Self> {
+        if key.id == 0 || key.scope.peer.is_some() || key.activity != Activity::Measurement {
+            return None;
+        }
+        let [first, second] = points else {
+            return None;
+        };
+        let (start, end) = match (first.state, second.state) {
+            (1, 0) => (first.ticks, second.ticks),
+            (0, 1) => (second.ticks, first.ticks),
+            _ => return None,
+        };
+        let ns = elapsed(key.clock, start, end)?;
+        if ns == 0 {
+            return None;
+        }
+        Some(Self {
+            start,
+            width: end.wrapping_sub(start),
+            ns,
+        })
+    }
+
+    pub fn bytes(self, link: &Link) -> WindowBytes {
+        let mut result = WindowBytes::default();
+        for item in &link.payloads {
+            if item.ticks.wrapping_sub(self.start) >= self.width {
+                continue;
+            }
+            match item.payload {
+                Payload::Tx(Some(bytes)) => result.tx += u128::from(bytes),
+                Payload::Tx(None) => result.unknown_tx += 1,
+                Payload::Rx(bytes) => result.rx += u128::from(bytes),
+            }
+        }
+        result
+    }
+}
+
+fn includes(window: Scope, link: Scope) -> bool {
+    window.device == link.device
+        && window.radio == link.radio
+        && window.interface.is_none_or(|id| link.interface == Some(id))
+        && window.link.is_none_or(|id| link.link == Some(id))
+}
+
+fn windows(out: &mut impl Write, report: &Report, coverage: &str) -> io::Result<()> {
+    for (&key, points) in &report.states {
+        if key.activity != Activity::Measurement {
+            continue;
+        }
+        let Some(window) = Window::from_points(key, points) else {
+            writeln!(out, "WINDOW {key:?} invalid_or_incomplete")?;
+            continue;
+        };
+        writeln!(
+            out,
+            "WINDOW {key:?} span_ns={} coverage={coverage}",
+            window.ns
+        )?;
+        for (&(scope, clock), link) in &report.links {
+            if clock != key.clock || !includes(key.scope, scope) {
+                continue;
+            }
+            let bytes = window.bytes(link);
+            writeln!(
+                out,
+                "WINDOW_LINK id={} {scope:?} confirmed_tx_bytes={} delivered_rx_bytes={} unknown_tx_owners={} recorded_tx_bps={:?} recorded_rx_bps={:?}",
+                key.id,
+                bytes.tx,
+                bytes.rx,
+                bytes.unknown_tx,
+                rate(bytes.tx, Some(window.ns)),
+                rate(bytes.rx, Some(window.ns))
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn states(out: &mut impl Write, report: &mut Report) -> io::Result<()> {
     let scans = scan_completions(&report.states);
     for (&key, points) in &mut report.states {
+        if key.activity == Activity::Measurement {
+            continue;
+        }
         let preceding = scans
             .get(&(key.scope.into(), key.clock))
             .map_or(&[][..], Vec::as_slice);
@@ -203,21 +303,56 @@ pub fn write(out: &mut impl Write, log: &Log, report: &mut Report) -> io::Result
         report.invalid_bytes,
         report.alignment_rejected
     )?;
-    for (stream, loss) in log.loss().map_err(io::Error::other)? {
+    let losses = log.loss();
+    let coverage = if losses
+        .values()
+        .any(|loss| loss.missing != 0 || loss.overwritten.is_some_and(|n| n != 0))
+    {
+        "partial"
+    } else if losses.is_empty() || losses.values().any(|loss| !loss.tail_accounted) {
+        "unknown"
+    } else {
+        "export_accounted"
+    };
+    for (stream, loss) in losses {
         writeln!(
             out,
-            "STREAM {stream} observed={} missing_exports={} last={} recorder_overwritten={:?} retained_at_snapshot={:?} (None means suffix loss unknown)",
-            loss.observed, loss.missing, loss.last, loss.overwritten, loss.retained
+            "STREAM {stream} observed={} missing_exports={} last={} recorder_overwritten={:?} retained_at_snapshot={:?} snapshot_through={:?} tail_accounted={}",
+            loss.observed,
+            loss.missing,
+            loss.last,
+            loss.overwritten,
+            loss.retained,
+            loss.snapshot_through,
+            loss.tail_accounted
         )?;
     }
     write_latency(out, report)?;
     write_resources(out, report)?;
+    windows(out, report, coverage)?;
     states(out, report)
 }
 
 fn write_latency(out: &mut impl Write, report: &mut Report) -> io::Result<()> {
     for (key, values) in &mut report.latency {
         latency(out, &format!("SUBMIT_TO {key:?}"), values)?;
+    }
+    for (key, gap) in &mut report.stage_gaps {
+        latency(
+            out,
+            &format!("LAST_STAGE_TO_LAST_STAGE {key:?} forward"),
+            &mut gap.forward,
+        )?;
+        latency(
+            out,
+            &format!("LAST_STAGE_TO_LAST_STAGE {key:?} reversed"),
+            &mut gap.reversed,
+        )?;
+        writeln!(
+            out,
+            "LAST_STAGE_TO_LAST_STAGE {key:?} missing={} ambiguous={}",
+            gap.missing, gap.ambiguous
+        )?;
     }
     for (key, item) in &mut report.cadence {
         item.ticks.sort_unstable();
@@ -262,7 +397,13 @@ fn write_latency(out: &mut impl Write, report: &mut Report) -> io::Result<()> {
 
 fn write_resources(out: &mut impl Write, report: &mut Report) -> io::Result<()> {
     for (key, occupancy) in &report.occupancy {
-        writeln!(out, "OCCUPANCY {key:?} {occupancy:?}")?;
+        writeln!(
+            out,
+            "OCCUPANCY {key:?} {occupancy:?} mean_sampled_used={:?}",
+            occupancy
+                .sum_used
+                .checked_div(u128::from(occupancy.samples))
+        )?;
     }
     for (key, samples) in &mut report.aql {
         aql(out, &format!("{key:?}"), samples)?;

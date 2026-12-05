@@ -263,7 +263,7 @@ fn lost_records_and_inconsistent_owner_evidence_are_not_inferred() -> Result<(),
             retained: 2,
         },
     )?;
-    let loss = log.loss()?;
+    let loss = log.loss();
     let stream = loss.get(&nz(1)).ok_or("stream")?;
     assert_eq!(
         (
@@ -437,12 +437,217 @@ fn replay_word_and_snapshot_input_roundtrip() -> Result<(), Box<dyn std::error::
     let log = parse(Cursor::new(twice))?;
     assert_eq!(log.records.values().next(), Some(&original));
     assert_eq!(log.duplicate, 1);
-    assert_eq!(log.loss()?.get(&nz(1)).ok_or("stream")?.missing, 3);
-    assert!(
-        parse(Cursor::new(format!("{input}stats 1 2 0 2 0\n")))?
-            .loss()
-            .is_err()
-    );
+    assert_eq!(log.loss().get(&nz(1)).ok_or("stream")?.missing, 3);
+    let intermediate = parse(Cursor::new(format!("{input}stats 1 2 0 2 0\n")))?;
+    let loss = intermediate.loss();
+    let stream = loss.get(&nz(1)).ok_or("stream")?;
+    assert_eq!(stream.snapshot_through, Some(2));
+    assert!(!stream.tail_accounted);
     assert!(parse(Cursor::new(format!("{}99\n", input.trim_end()))).is_err());
+    Ok(())
+}
+
+#[test]
+fn binary_replay_keeps_loss_and_rejects_truncated_frames() -> Result<(), Box<dyn std::error::Error>>
+{
+    use super::parse_binary;
+    use wireless_mac80211::telemetry::Export;
+    let original = record(
+        1,
+        3,
+        stamp(42),
+        scope(5),
+        Event::RxDelivered { bytes: 1000 },
+    );
+    let observed = Export::Record(original)
+        .encode_le()
+        .map_err(|e| format!("{e:?}"))?;
+    let snapshot = Export::Snapshot {
+        stream: nz(1),
+        stats: Stats {
+            recorded: 4,
+            overwritten: 2,
+            drained: 1,
+            retained: 1,
+        },
+    }
+    .encode_le()
+    .map_err(|e| format!("{e:?}"))?;
+    let mut bytes = observed.to_vec();
+    bytes.extend_from_slice(&snapshot);
+    let log = parse_binary(Cursor::new(&bytes))?;
+    assert_eq!(log.records.values().next(), Some(&original));
+    assert_eq!(log.loss().get(&nz(1)).ok_or("stream")?.missing, 3);
+    bytes.pop();
+    assert!(parse_binary(Cursor::new(bytes)).is_err());
+    Ok(())
+}
+
+#[test]
+fn stage_gap_without_submit_handles_reverse_and_ambiguous_clocks() -> Result<(), &'static str> {
+    let mut log = Log::default();
+    add(
+        &mut log,
+        1,
+        1,
+        30,
+        5,
+        Event::DmaComplete {
+            owner: PACKET,
+            count: 1,
+        },
+    )?;
+    add(
+        &mut log,
+        1,
+        2,
+        20,
+        5,
+        Event::TokenFree {
+            owner: PACKET,
+            count: 1,
+        },
+    )?;
+    add(
+        &mut log,
+        1,
+        3,
+        40,
+        5,
+        Event::Terminal {
+            owner: PACKET,
+            outcome: Outcome::Unknown,
+            acked_bytes: None,
+            airtime_us: None,
+        },
+    )?;
+    let result = analysis::analyze(&log);
+    let gap = result
+        .stage_gaps
+        .get(&(Unit::Packet, Stage::Dma, Stage::Token))
+        .ok_or("gap")?;
+    assert_eq!(gap.reversed.exact, vec![10]);
+    assert!(gap.forward.exact.is_empty());
+    assert_eq!(
+        result
+            .stage_gaps
+            .get(&(Unit::Packet, Stage::Token, Stage::Terminal))
+            .ok_or("gap")?
+            .forward
+            .exact,
+        vec![20]
+    );
+    assert_eq!(result.missing_submit, 1);
+    log.insert(record(
+        2,
+        1,
+        Stamp {
+            clock: clock(2, 1_000_000),
+            ticks: 20,
+        },
+        scope(5),
+        Event::DmaComplete {
+            owner: PACKET,
+            count: 1,
+        },
+    ))?;
+    let result = analysis::analyze(&log);
+    assert_eq!(
+        result
+            .stage_gaps
+            .get(&(Unit::Packet, Stage::Dma, Stage::Token))
+            .ok_or("gap")?
+            .ambiguous,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_window_counts_only_qualified_payloads_at_observed_edges() -> Result<(), &'static str> {
+    let mut log = Log::default();
+    let radio = Scope {
+        interface: None,
+        link: None,
+        peer: None,
+        ..scope(5)
+    };
+    for (sequence, ticks, state) in [(1, 200, 1), (2, 400, 0)] {
+        log.insert(record(
+            1,
+            sequence,
+            stamp(ticks),
+            radio,
+            Event::State {
+                activity: Activity::Measurement,
+                id: 8,
+                state,
+                detail: 0,
+            },
+        ))?;
+    }
+    for (sequence, ticks, bytes) in [(1, 199, 100), (2, 200, 200), (3, 399, 300), (4, 400, 400)] {
+        add(
+            &mut log,
+            2,
+            sequence,
+            ticks,
+            5,
+            Event::RxDelivered { bytes },
+        )?;
+    }
+    add(
+        &mut log,
+        3,
+        1,
+        300,
+        5,
+        Event::Terminal {
+            owner: PACKET,
+            outcome: Outcome::Acked,
+            acked_bytes: Some(1000),
+            airtime_us: None,
+        },
+    )?;
+    add(
+        &mut log,
+        3,
+        2,
+        300,
+        5,
+        Event::Terminal {
+            owner: AGGREGATE,
+            outcome: Outcome::Acked,
+            acked_bytes: Some(1000),
+            airtime_us: None,
+        },
+    )?;
+    let result = analysis::analyze(&log);
+    let (&key, points) = result.states.iter().next().ok_or("measurement")?;
+    let window = report::Window::from_points(key, points).ok_or("window")?;
+    let link = result
+        .links
+        .get(&(scope(5).per_link(), stamp(0).clock))
+        .ok_or("link")?;
+    assert_eq!(window.ns, 200);
+    assert_eq!(
+        window.bytes(link),
+        report::WindowBytes {
+            tx: 1000,
+            rx: 500,
+            unknown_tx: 0
+        }
+    );
+    assert!(report::Window::from_points(key, &points[..1]).is_none());
+    assert!(
+        report::Window::from_points(
+            StateKey {
+                scope: scope(5),
+                ..key
+            },
+            points
+        )
+        .is_none()
+    );
     Ok(())
 }

@@ -208,6 +208,7 @@ fn every_event_preserves_optional_zero_and_maxima() {
         Activity::Residency,
         Activity::Pcie,
         Activity::PeerPs,
+        Activity::Measurement,
     ] {
         check_roundtrip(Event::State {
             activity,
@@ -275,4 +276,40 @@ fn canonical_decode_rejects_noncanonical_words() {
         words[index] = bad;
         assert_eq!(Record::from_words(words), Err(Error::Encoding));
     }
+}
+
+#[test]
+fn binary_export_snapshot_is_canonical_and_includes_tail_loss() -> Result<(), String> {
+    let mut recorder =
+        Recorder::new(NonZeroU64::MIN, vec![None; 1]).map_err(|e| format!("{e:?}"))?;
+    for tick in 1..=4 {
+        recorder
+            .record(record(tick))
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    let snapshot = recorder.snapshot();
+    let binary = snapshot.encode_le().map_err(|e| format!("{e:?}"))?;
+    assert_eq!(binary.len(), ENCODED_LEN);
+    assert_eq!(Export::from_le_bytes(&binary), Ok(snapshot));
+    let observation = Export::Record(recorder.pop().ok_or("missing retained observation")?);
+    let bytes = observation.encode_le().map_err(|e| format!("{e:?}"))?;
+    assert_eq!(Export::from_le_bytes(&bytes), Ok(observation));
+    let mut invalid = binary;
+    invalid[16] = 1; // reserved word on loss snapshots
+    assert_eq!(Export::from_le_bytes(&invalid), Err(Error::Encoding));
+    let impossible = Export::Snapshot {
+        stream: NonZeroU64::MIN,
+        stats: Stats {
+            recorded: 2,
+            overwritten: 3,
+            drained: 0,
+            retained: 0,
+        },
+    };
+    assert_eq!(impossible.encode_le(), Err(Error::Encoding));
+    assert_eq!(
+        Export::from_le_bytes(&[0; ENCODED_LEN]),
+        Err(Error::Encoding)
+    );
+    Ok(())
 }

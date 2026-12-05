@@ -4,6 +4,7 @@
 //! Input: one line of 16 decimal u64 words per record, optionally followed by
 //! "stats STREAM RECORDED OVERWRITTEN DRAINED RETAINED". Stream and sequence
 //! identify duplicate exports; conflicting duplicates are rejected.
+//! Binary input: --binary, fixed 128-byte little-endian frames.
 //! Legacy import: `--legacy-mt7925 NONZERO_CAPTURE_EPOCH`, one original
 //! monotonic ftrace file on stdin. Raw BSS/WCID are deliberately unqualified.
 //! --benchmark measures preallocated overwrite-oldest recording on this host.
@@ -23,13 +24,13 @@ mod tests;
 use analysis::Log;
 use std::{
     hint::black_box,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     num::NonZeroU64,
     str::{FromStr, SplitWhitespace},
     time::Instant,
 };
 use wireless_mac80211::telemetry::{
-    Clock, Event, Record, Recorder, Sample, Scope, Stamp, Stats, WORDS,
+    Clock, ENCODED_LEN, Event, Export, Record, Recorder, Sample, Scope, Stamp, Stats, WORDS,
 };
 
 fn invalid(message: &str) -> io::Error {
@@ -70,13 +71,31 @@ fn parse(input: impl BufRead) -> io::Result<Log> {
             for word in &mut words[1..] {
                 *word = token(&mut tokens)?;
             }
-            let record =
-                Record::from_words(words).map_err(|e| io::Error::other(format!("{e:?}")))?;
-            log.insert(record).map_err(invalid)?;
+            let frame =
+                Export::from_words(words).map_err(|e| io::Error::other(format!("{e:?}")))?;
+            log.accept(frame).map_err(invalid)?;
         }
         if tokens.next().is_some() {
             return Err(invalid("extra field"));
         }
+    }
+    Ok(log)
+}
+
+fn parse_binary(mut input: impl Read) -> io::Result<Log> {
+    let mut log = Log::default();
+    let mut bytes = [0; ENCODED_LEN];
+    loop {
+        match input.read(&mut bytes[..1]) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+        input.read_exact(&mut bytes[1..])?;
+        let frame =
+            Export::from_le_bytes(&bytes).map_err(|e| io::Error::other(format!("{e:?}")))?;
+        log.accept(frame).map_err(invalid)?;
     }
     Ok(log)
 }
@@ -127,6 +146,7 @@ fn main() -> io::Result<()> {
     let mut output = stdout.lock();
     let log = match args.next().as_deref() {
         None => parse(io::stdin().lock())?,
+        Some("--binary") => parse_binary(io::stdin().lock())?,
         Some("--legacy-mt7925") => {
             let epoch = args
                 .next()
@@ -143,7 +163,7 @@ fn main() -> io::Result<()> {
         Some("--benchmark") if args.next().is_none() => return benchmark(&mut output),
         _ => {
             return Err(invalid(
-                "usage: telemetry_replay [--legacy-mt7925 EPOCH | --benchmark]",
+                "usage: telemetry_replay [--binary | --legacy-mt7925 EPOCH | --benchmark]",
             ));
         }
     };

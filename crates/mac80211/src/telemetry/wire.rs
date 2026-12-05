@@ -2,8 +2,8 @@
 //! Explicit fixed-word format, independent of Rust enum layout or padding.
 
 use super::{
-    Activity, Clock, Error, Event, Outcome, Owner, Queue, Record, Sample, Scope, Stage, Stamp,
-    Unit, WORDS,
+    Activity, Clock, ENCODED_LEN, Error, Event, Export, Outcome, Owner, Queue, Record, Sample,
+    Scope, Stage, Stamp, Stats, Unit, WORDS,
 };
 use crate::tx_scheduler::Ac;
 use core::num::NonZeroU64;
@@ -74,6 +74,7 @@ const fn activity(value: Activity) -> u64 {
         Activity::Residency => 3,
         Activity::Pcie => 4,
         Activity::PeerPs => 5,
+        Activity::Measurement => 6,
     }
 }
 
@@ -117,6 +118,7 @@ const fn decode_activity(value: u64) -> Result<Activity, Error> {
         3 => Ok(Activity::Residency),
         4 => Ok(Activity::Pcie),
         5 => Ok(Activity::PeerPs),
+        6 => Ok(Activity::Measurement),
         _ => Err(Error::Encoding),
     }
 }
@@ -331,7 +333,7 @@ impl Event {
 impl Record {
     /// Canonical numeric export words, suitable for text or LE binary replay.
     /// No Rust ABI or host byte order is part of the interchange format.
-    #[must_use]
+    #[must_use = "export canonical words, not the Rust memory layout"]
     pub const fn words(&self) -> [u64; WORDS] {
         let Sample { at, scope, event } = self.sample;
         let [tag, arg1, arg2, arg3, arg4, arg5] = event.words();
@@ -404,5 +406,76 @@ impl Record {
             return Err(Error::Encoding);
         }
         Ok(record)
+    }
+}
+
+impl Export {
+    /// Canonical export words including a reserved zero-sequence snapshot.
+    ///
+    /// # Errors
+    /// Impossible loss accounting or an unrepresentable retained count.
+    pub fn words(&self) -> Result<[u64; WORDS], Error> {
+        match self {
+            Self::Record(record) => Ok(record.words()),
+            Self::Snapshot { stream, stats } => {
+                if !stats.consistent() {
+                    return Err(Error::Encoding);
+                }
+                let mut words = [0; WORDS];
+                words[0] = stream.get();
+                words[10] = VERSION;
+                words[11] = stats.recorded;
+                words[12] = stats.overwritten;
+                words[13] = stats.drained;
+                words[14] = u64::try_from(stats.retained).map_err(|_| Error::Encoding)?;
+                Ok(words)
+            }
+        }
+    }
+
+    /// Parse either an observation or a loss snapshot.
+    ///
+    /// # Errors
+    /// Unknown version, noncanonical words or impossible loss accounting.
+    pub fn from_words(words: [u64; WORDS]) -> Result<Self, Error> {
+        if words[1] != 0 {
+            return Record::from_words(words).map(Self::Record);
+        }
+        let snapshot = Self::Snapshot {
+            stream: nz(words[0])?,
+            stats: Stats {
+                recorded: words[11],
+                overwritten: words[12],
+                drained: words[13],
+                retained: usize::try_from(words[14]).map_err(|_| Error::Encoding)?,
+            },
+        };
+        if snapshot.words()? != words {
+            return Err(Error::Encoding);
+        }
+        Ok(snapshot)
+    }
+
+    /// Encode without exposing Rust padding, pointer values or enum layout.
+    ///
+    /// # Errors
+    /// Impossible loss accounting or unrepresentable retained count.
+    pub fn encode_le(&self) -> Result<[u8; ENCODED_LEN], Error> {
+        let mut bytes = [0; ENCODED_LEN];
+        for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.words()?) {
+            *chunk = word.to_le_bytes();
+        }
+        Ok(bytes)
+    }
+
+    /// Decode exactly one little-endian export frame.
+    ///
+    /// # Errors
+    /// Invalid or noncanonical export frame.
+    pub fn from_le_bytes(bytes: &[u8; ENCODED_LEN]) -> Result<Self, Error> {
+        let (chunks, _) = bytes.as_chunks::<8>();
+        Self::from_words(core::array::from_fn(|index| {
+            u64::from_le_bytes(chunks[index])
+        }))
     }
 }

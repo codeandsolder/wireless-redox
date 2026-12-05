@@ -11,10 +11,13 @@
 mod wire;
 
 use crate::tx_scheduler::Ac;
-use core::{num::NonZeroU64, ops::DerefMut};
+use core::{mem::size_of, num::NonZeroU64, ops::DerefMut};
 
 /// Number of 64-bit words in the explicit little-endian export format.
 pub const WORDS: usize = 16;
+
+/// Fixed size of one canonical little-endian export frame.
+pub const ENCODED_LEN: usize = WORDS * size_of::<u64>();
 
 /// Original device and radio lifetimes, plus optional interface/link/peer.
 /// All supplied identifiers denote incarnations, not recycled numeric slots.
@@ -34,7 +37,7 @@ pub struct Scope {
 
 impl Scope {
     /// Remove peer identity for aggregate per-link statistics.
-    #[must_use]
+    #[must_use = "use the peer-independent link identity"]
     pub const fn per_link(self) -> Self {
         Self { peer: None, ..self }
     }
@@ -62,7 +65,7 @@ pub struct Stamp {
 impl Stamp {
     /// Nanoseconds elapsed since an earlier sample in the exact same clock.
     /// Ambiguous half-range intervals and overflowing results are rejected.
-    #[must_use]
+    #[must_use = "use the qualified elapsed time, not raw ticks"]
     pub fn elapsed_ns(self, earlier: Self) -> Option<u64> {
         if self.clock != earlier.clock {
             return None;
@@ -150,6 +153,11 @@ pub enum Activity {
     Pcie,
     /// IEEE peer power save.
     PeerPs,
+    /// Explicit goodput measurement window: state 1 opens, state 0 closes.
+    /// Use a fresh nonzero window ID and the same scope/clock at both edges.
+    /// A radio-wide window omits interface/link/peer; narrower windows may
+    /// qualify interface and link but must omit peer.
+    Measurement,
 }
 
 /// One typed original observation. The producer supplies actual evidence;
@@ -317,6 +325,34 @@ pub struct Stats {
     pub retained: usize,
 }
 
+impl Stats {
+    /// Whether the original recorder accounting balances.
+    #[must_use = "reject impossible recorder accounting"]
+    pub fn consistent(self) -> bool {
+        u64::try_from(self.retained).is_ok_and(|retained| {
+            self.overwritten
+                .checked_add(self.drained)
+                .and_then(|n| n.checked_add(retained))
+                == Some(self.recorded)
+        })
+    }
+}
+
+/// One explicit export frame, including a loss snapshot even when no
+/// observations survive. A zero sequence word is reserved for snapshots.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Export {
+    /// Original retained observation.
+    Record(Record),
+    /// Original per-stream recorder accounting.
+    Snapshot {
+        /// Unique stream incarnation.
+        stream: NonZeroU64,
+        /// Recorder loss and retention counts.
+        stats: Stats,
+    },
+}
+
 /// O(1) bounded overwrite-oldest recorder owning the caller's arena.
 /// Each producer owns a separate instance; export uses existing serialization.
 #[derive(Debug)]
@@ -388,7 +424,7 @@ impl<S: DerefMut<Target = [Option<Record>]>> Recorder<S> {
     }
 
     /// Remove the oldest surviving record for export.
-    #[must_use]
+    #[must_use = "export the removed observation or account for its loss"]
     pub fn pop(&mut self) -> Option<Record> {
         if self.len == 0 {
             return None;
@@ -406,13 +442,22 @@ impl<S: DerefMut<Target = [Option<Record>]>> Recorder<S> {
     }
 
     /// Original per-producer loss and retention accounting.
-    #[must_use]
+    #[must_use = "export recorder loss and retention accounting"]
     pub const fn stats(&self) -> Stats {
         Stats {
             recorded: self.recorded,
             overwritten: self.overwritten,
             drained: self.drained,
             retained: self.len,
+        }
+    }
+
+    /// Prepare a loss snapshot for the same export stream.
+    #[must_use = "export the snapshot alongside drained observations"]
+    pub const fn snapshot(&self) -> Export {
+        Export::Snapshot {
+            stream: self.stream,
+            stats: self.stats(),
         }
     }
 

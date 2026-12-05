@@ -7,7 +7,7 @@ use std::{
     num::NonZeroU64,
 };
 use wireless_mac80211::telemetry::{
-    Activity, Clock, Event, Outcome, Owner, Queue, Record, Scope, Stage, Stamp, Stats, Unit,
+    Activity, Clock, Event, Export, Outcome, Owner, Queue, Record, Scope, Stage, Stamp, Stats, Unit,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -34,6 +34,13 @@ pub struct Log {
 }
 
 impl Log {
+    pub fn accept(&mut self, frame: Export) -> Result<(), &'static str> {
+        match frame {
+            Export::Record(record) => self.insert(record),
+            Export::Snapshot { stream, stats } => self.snapshot(stream, stats),
+        }
+    }
+
     pub fn insert(&mut self, record: Record) -> Result<(), &'static str> {
         self.register_clock(record.sample.at.clock)?;
         if let Event::Correlation { other, .. } = record.sample.event {
@@ -65,13 +72,7 @@ impl Log {
     }
 
     pub fn snapshot(&mut self, stream: NonZeroU64, stats: Stats) -> Result<(), &'static str> {
-        let retained = u64::try_from(stats.retained).map_err(|_| "invalid retained count")?;
-        if stats
-            .overwritten
-            .checked_add(stats.drained)
-            .and_then(|n| n.checked_add(retained))
-            != Some(stats.recorded)
-        {
+        if !stats.consistent() {
             return Err("inconsistent recorder snapshot");
         }
         if self.snapshots.get(&stream).is_some_and(|prior| {
@@ -85,7 +86,7 @@ impl Log {
         Ok(())
     }
 
-    pub fn loss(&self) -> Result<BTreeMap<NonZeroU64, Loss>, &'static str> {
+    pub fn loss(&self) -> BTreeMap<NonZeroU64, Loss> {
         let mut streams = BTreeMap::<NonZeroU64, Loss>::new();
         for &(stream, sequence) in self.records.keys() {
             let loss = streams.entry(stream).or_default();
@@ -95,15 +96,16 @@ impl Log {
         }
         for (&stream, snapshot) in &self.snapshots {
             let loss = streams.entry(stream).or_default();
-            if snapshot.recorded < loss.last {
-                return Err("snapshot predates exported records");
+            loss.snapshot_through = Some(snapshot.recorded);
+            if snapshot.recorded >= loss.last {
+                loss.missing += snapshot.recorded - loss.last;
+                loss.last = snapshot.recorded;
+                loss.tail_accounted = true;
             }
-            loss.missing += snapshot.recorded - loss.last;
-            loss.last = snapshot.recorded;
             loss.overwritten = Some(snapshot.overwritten);
             loss.retained = Some(snapshot.retained);
         }
-        Ok(streams)
+        streams
     }
 }
 
@@ -114,6 +116,8 @@ pub struct Loss {
     pub missing: u64,
     pub overwritten: Option<u64>,
     pub retained: Option<usize>,
+    pub snapshot_through: Option<u64>,
+    pub tail_accounted: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,6 +153,80 @@ struct Trace {
     ambiguous: bool,
 }
 
+impl Trace {
+    fn consistent(&self) -> bool {
+        let scopes = self
+            .submit
+            .iter()
+            .map(|s| s.scope)
+            .chain(self.terminal.iter().map(|t| t.scope))
+            .chain(self.completions.iter().map(|c| c.scope));
+        let mut interface = None;
+        let mut peer = None;
+        for scope in scopes {
+            if let Some(id) = scope.interface
+                && interface.replace(id).is_some_and(|prior| prior != id)
+            {
+                return false;
+            }
+            if let Some(id) = scope.peer
+                && peer.replace(id).is_some_and(|prior| prior != id)
+            {
+                return false;
+            }
+        }
+        let dma_count: u128 = self
+            .completions
+            .iter()
+            .filter(|c| c.stage == Stage::Dma)
+            .map(|c| u128::from(c.count))
+            .sum();
+        self.submit
+            .and_then(|s| s.descriptors)
+            .is_none_or(|count| dma_count <= u128::from(count))
+    }
+
+    // Only choose a last observation if all samples share a single clock.
+    // Multiple clocks cannot establish the latest observation merely by
+    // numerical tick order. Even paired clock estimates have uncertainty.
+    fn latest(&self, stage: Stage) -> Result<Option<Stamp>, ()> {
+        if stage == Stage::Terminal {
+            return Ok(self.terminal.map(|t| t.at));
+        }
+        let mut last: Option<Stamp> = None;
+        for current in self
+            .completions
+            .iter()
+            .filter(|c| c.stage == stage)
+            .map(|c| c.at)
+        {
+            if let Some(prior) = last {
+                if current.clock != prior.clock
+                    || current.ticks.wrapping_sub(prior.ticks) == 1_u64 << 63
+                {
+                    return Err(());
+                }
+                if current.ticks.wrapping_sub(prior.ticks) >= 1_u64 << 63 {
+                    continue;
+                }
+            }
+            last = Some(current);
+        }
+        // Verify all observations are within the unambiguous half range of
+        // the selected latest tick; this also rejects cyclic wrap ordering.
+        if let Some(last) = last
+            && self
+                .completions
+                .iter()
+                .filter(|c| c.stage == stage)
+                .any(|c| last.ticks.wrapping_sub(c.at.ticks) >= 1_u64 << 63)
+        {
+            return Err(());
+        }
+        Ok(last)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Distribution {
     pub exact: Vec<u64>,
@@ -175,6 +253,37 @@ impl Distribution {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct Gap {
+    pub forward: Distribution,
+    pub reversed: Distribution,
+    pub missing: u64,
+    pub ambiguous: u64,
+}
+
+impl Gap {
+    fn add(
+        &mut self,
+        from: Result<Option<Stamp>, ()>,
+        to: Result<Option<Stamp>, ()>,
+        alignment: &Alignment,
+    ) {
+        match (from, to) {
+            (Ok(Some(first)), Ok(Some(second))) => {
+                if let Some(duration) = alignment.elapsed(first, second) {
+                    self.forward.add(Some(duration));
+                } else if let Some(duration) = alignment.elapsed(second, first) {
+                    self.reversed.add(Some(duration));
+                } else {
+                    self.forward.add(None);
+                }
+            }
+            (Err(()), _) | (_, Err(())) => self.ambiguous += 1,
+            _ => self.missing += 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct StageKey {
     pub radio: Radio,
@@ -189,6 +298,18 @@ pub struct Cadence {
     pub units: u128,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Payload {
+    Tx(Option<u32>),
+    Rx(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TimedPayload {
+    pub ticks: u64,
+    pub payload: Payload,
+}
+
 #[derive(Debug, Default)]
 pub struct Link {
     pub first: Option<u64>,
@@ -200,9 +321,30 @@ pub struct Link {
     pub failed: u64,
     pub fenced: u64,
     pub airtime_us: u128,
+    pub payloads: Vec<TimedPayload>,
 }
 
 impl Link {
+    fn received(&mut self, ticks: u64, bytes: u32) {
+        self.rx_bytes += u128::from(bytes);
+        self.payloads.push(TimedPayload {
+            ticks,
+            payload: Payload::Rx(bytes),
+        });
+    }
+
+    fn transmitted(&mut self, ticks: u64, bytes: Option<u32>) {
+        if let Some(bytes) = bytes {
+            self.tx_bytes += u128::from(bytes);
+        } else {
+            self.unknown_tx += 1;
+        }
+        self.payloads.push(TimedPayload {
+            ticks,
+            payload: Payload::Tx(bytes),
+        });
+    }
+
     fn observe(&mut self, ticks: u64) {
         self.first = Some(self.first.map_or(ticks, |first| first.min(ticks)));
         self.last = self.last.max(ticks);
@@ -213,6 +355,7 @@ impl Link {
 pub struct Occupancy {
     pub samples: u64,
     pub peak: u32,
+    pub sum_used: u128,
     pub capacity: Option<u32>,
     pub full: u64,
     pub inconsistent: u64,
@@ -260,6 +403,7 @@ pub struct Report {
     pub invalid_bytes: u64,
     pub alignment_rejected: usize,
     pub latency: BTreeMap<(Unit, Stage), Distribution>,
+    pub stage_gaps: BTreeMap<(Unit, Stage, Stage), Gap>,
     pub cadence: BTreeMap<StageKey, Cadence>,
     pub links: BTreeMap<(Scope, Clock), Link>,
     pub occupancy: BTreeMap<(Scope, Queue, u32), Occupancy>,
@@ -294,6 +438,7 @@ impl Report {
         let entry = self.occupancy.entry((scope, queue, id)).or_default();
         entry.samples += 1;
         entry.peak = entry.peak.max(used);
+        entry.sum_used += u128::from(used);
         if let Some(cap) = capacity {
             entry.capacity = Some(entry.capacity.map_or(cap, |prior| prior.max(cap)));
             entry.full += u64::from(used == cap);
@@ -304,7 +449,7 @@ impl Report {
     fn observe_other(&mut self, record: &Record) {
         let wireless_mac80211::telemetry::Sample { at, scope, event } = record.sample;
         match event {
-            Event::RxDelivered { bytes } => self.link(scope, at).rx_bytes += u128::from(bytes),
+            Event::RxDelivered { bytes } => self.link(scope, at).received(at.ticks, bytes),
             Event::CompletionBatch { stage, count, .. } => {
                 self.cadence(scope, at, stage, count, None);
             }
@@ -450,11 +595,7 @@ impl Report {
             Outcome::Fenced => link.fenced += 1,
             Outcome::Unknown => {}
         }
-        if let Some(bytes) = terminal.acked_bytes.filter(|_| !invalid) {
-            link.tx_bytes += u128::from(bytes);
-        } else {
-            link.unknown_tx += 1;
-        }
+        link.transmitted(terminal.at.ticks, terminal.acked_bytes.filter(|_| !invalid));
         if let Some(airtime) = terminal.airtime_us {
             link.airtime_us += u128::from(airtime);
         }
@@ -467,46 +608,39 @@ impl Report {
             self.ambiguous_owners += 1;
             return;
         }
-        let Some(submit) = trace.submit else {
-            if let Some(terminal) = trace.terminal {
-                self.terminal(owner.unit, None, terminal);
-            }
-            return;
-        };
-        let matching = |scope: Scope| {
-            let a = submit.scope;
-            !(a.interface
-                .zip(scope.interface)
-                .is_some_and(|(x, y)| x != y)
-                || a.peer.zip(scope.peer).is_some_and(|(x, y)| x != y))
-        };
-        let dma_count: u64 = trace
-            .completions
-            .iter()
-            .filter(|c| c.stage == Stage::Dma)
-            .map(|c| u64::from(c.count))
-            .sum();
-        if trace.terminal.is_some_and(|t| !matching(t.scope))
-            || trace.completions.iter().any(|c| !matching(c.scope))
-            || submit
-                .descriptors
-                .is_some_and(|count| dma_count > u64::from(count))
-        {
+        if !trace.consistent() {
             self.inconsistent_owners += 1;
             return;
         }
-        for completion in trace.completions {
-            self.latency
-                .entry((owner.unit, completion.stage))
+        let dma = trace.latest(Stage::Dma);
+        let token = trace.latest(Stage::Token);
+        let terminal = trace.latest(Stage::Terminal);
+        for (from, to, start, end) in [
+            (Stage::Dma, Stage::Token, dma, token),
+            (Stage::Dma, Stage::Terminal, dma, terminal),
+            (Stage::Token, Stage::Terminal, token, terminal),
+        ] {
+            self.stage_gaps
+                .entry((owner.unit, from, to))
                 .or_default()
-                .add(alignment.elapsed(submit.at, completion.at));
+                .add(start, end, alignment);
+        }
+        if let Some(submit) = trace.submit {
+            for completion in trace.completions {
+                self.latency
+                    .entry((owner.unit, completion.stage))
+                    .or_default()
+                    .add(alignment.elapsed(submit.at, completion.at));
+            }
+            if let Some(terminal) = trace.terminal {
+                self.latency
+                    .entry((owner.unit, Stage::Terminal))
+                    .or_default()
+                    .add(alignment.elapsed(submit.at, terminal.at));
+            }
         }
         if let Some(terminal) = trace.terminal {
-            self.latency
-                .entry((owner.unit, Stage::Terminal))
-                .or_default()
-                .add(alignment.elapsed(submit.at, terminal.at));
-            self.terminal(owner.unit, Some(submit), terminal);
+            self.terminal(owner.unit, trace.submit, terminal);
         }
     }
 }
