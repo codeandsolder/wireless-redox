@@ -301,6 +301,32 @@ impl Authority {
         Some((record.link, record.state, record.deadline))
     }
 
+    /// Definitive peer setup membership, distinct from local admission.
+    ///
+    /// Closing a deletion target before the exchange does not yet remove
+    /// its negotiated membership. Reserved additions are not setup;
+    /// accepted additions are setup even before their installation.
+    /// On association closure no setup remains admissible.
+    #[must_use = "preserve mapping provenance until definitive topology change"]
+    pub fn setup_mask(&self) -> u16 {
+        if self.closed {
+            return 0;
+        }
+        let pending_remove = self.pending.map_or(0, |pending| pending.remove);
+        self.links
+            .iter()
+            .enumerate()
+            .fold(pending_remove, |mask, (n, record)| {
+                if record.is_some_and(|record| {
+                    matches!(record.state, LinkState::Live | LinkState::Installing)
+                }) {
+                    mask | (1 << n)
+                } else {
+                    mask
+                }
+            })
+    }
+
     /// Links not locally closed to new submissions. Actual TTLM, RF,
     /// key and residency eligibility still belongs to the existing owners.
     #[must_use = "intersect with existing admission and TTLM policy"]

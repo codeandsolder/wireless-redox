@@ -2,9 +2,16 @@
 //! Association-scoped logical permission. Drivers still own residency,
 //! programming acknowledgments, DMA fences, BA and packet numbers.
 
-use super::{Direction, Element, LINK_MASK, Mapping, TIDS};
-use crate::telemetry::{Clock, Stamp};
+mod rules;
+
+use super::{Direction, Element, LINK_MASK, TIDS};
+use crate::{
+    clock_correlation::CrossTime,
+    link_reconfiguration,
+    telemetry::{Clock, Stamp},
+};
 use core::num::NonZeroU64;
+use rules::Rules;
 
 /// One setup link incarnation with its own BSS TSF clock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,6 +54,31 @@ impl TimeWindow {
         }
     }
 
+    /// Convert a fresh interval from the shared clock-correlation owner.
+    /// The caller qualifies the correlation's original BSS TSF source
+    /// (including radio/link lifetime). Both rounded bounds are retained.
+    ///
+    /// # Errors
+    /// Foreign clock or ambiguous interval.
+    pub fn correlated(id: u8, link: Link, time: CrossTime) -> Result<Self, Error> {
+        if time.anchor().clock != link.clock || link.clock.hz.get() != 1_000_000 {
+            return Err(Error::Time);
+        }
+        let [earliest, latest] = time.tick_bounds().map_err(|_| Error::Time)?;
+        Self::new(
+            BssTime {
+                id,
+                incarnation: link.incarnation,
+                stamp: earliest,
+            },
+            BssTime {
+                id,
+                incarnation: link.incarnation,
+                stamp: latest,
+            },
+        )
+    }
+
     /// A closed forward interval with an unambiguous wrap-safe extent.
     ///
     /// # Errors
@@ -74,13 +106,6 @@ pub struct Links {
 }
 
 impl Links {
-    const fn default_map(setup: u16) -> Self {
-        Self {
-            down: [setup; TIDS],
-            up: [setup; TIDS],
-        }
-    }
-
     /// The links for this TID and direction. Both means intersection.
     #[must_use = "use the qualified mapping result"]
     pub fn mask(self, direction: Direction, tid: u8) -> Option<u16> {
@@ -103,27 +128,6 @@ impl Links {
 
     fn covers(self) -> bool {
         self.down.into_iter().chain(self.up).all(|map| map != 0)
-    }
-
-    fn apply(&mut self, element: Element, setup: u16, advertised: bool) -> Result<(), Error> {
-        let direction = element.direction();
-        let maps = match element.mapping() {
-            Mapping::Default => [Some(setup); TIDS],
-            Mapping::Explicit(maps) => maps.map(|map| map.map(core::num::NonZeroU16::get)),
-        };
-        for (tid, map) in maps.into_iter().enumerate() {
-            let Some(map) = map else { continue };
-            if !advertised && map & !setup != 0 {
-                return Err(Error::Coverage);
-            }
-            if direction.downlink() {
-                self.down[tid] = map & setup;
-            }
-            if direction.uplink() {
-                self.up[tid] = map & setup;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -196,7 +200,7 @@ pub struct Deadline {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Future {
-    map: Links,
+    map: Rules,
     switch: BssTime,
     expiry: Option<BssTime>,
 }
@@ -204,13 +208,13 @@ struct Future {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Pending {
     id: Negotiation,
-    map: Links,
+    map: Rules,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Group {
     directions: u8,
-    map: Option<Links>,
+    map: Option<Rules>,
     duration: Option<u32>,
     switch: Option<u16>,
 }
@@ -220,7 +224,7 @@ impl Group {
         &mut self,
         element: Element,
         setup: u16,
-        base: Links,
+        base: Rules,
         advertised: bool,
     ) -> Result<(), Error> {
         let directions = u8::from(element.direction().downlink())
@@ -238,8 +242,8 @@ impl Group {
         map.apply(element, setup, advertised)
     }
 
-    fn complete(self) -> Result<Option<Links>, Error> {
-        if self.map.is_some_and(|map| !map.covers()) {
+    fn complete(self, setup: u16) -> Result<Option<Rules>, Error> {
+        if self.map.is_some_and(|map| !map.resolve(setup).covers()) {
             return Err(Error::Coverage);
         }
         Ok(self.map)
@@ -293,10 +297,33 @@ fn reached(now: BssTime, deadline: BssTime) -> Result<bool, Error> {
     Ok(delta < 1 << 63)
 }
 
+// A retired clock is retained only while an original timed mapping
+// references it. No hardware/link resources are kept alive by this value.
+const RETIRED_CLOCKS: usize = 2;
+
+#[derive(Clone, Copy)]
+enum TimeSlot {
+    Live(usize),
+    Retired(usize),
+}
+
+impl TimeSlot {
+    const fn bit(self) -> u32 {
+        match self {
+            Self::Live(id) => 1 << id,
+            Self::Retired(id) => 1 << (15 + id),
+        }
+    }
+}
+
+fn same_clock(a: BssTime, b: BssTime) -> bool {
+    a.id == b.id && a.incarnation == b.incarnation && a.stamp.clock == b.stamp.clock
+}
+
 /// Association-scoped mapping authority, serialized by the MAC owner.
 ///
-/// Setup identities are immutable. Replacing/reusing a link incarnation
-/// requires a fresh association authority after fencing old publications.
+/// Setup membership changes only through an exact serialized transition.
+/// Explicit maps retain permission only for surviving link incarnations.
 /// This state does not establish hardware residency or retire packet owners.
 #[derive(Debug)]
 pub struct Authority {
@@ -305,11 +332,13 @@ pub struct Authority {
     links: [Option<Link>; 15],
     setup: u16,
     disabled: u16,
+    closed: u16,
     observed: [Option<u64>; 15],
-    advertised: Links,
+    retired: [Option<BssTime>; RETIRED_CLOCKS],
+    advertised: Rules,
     expires: Option<BssTime>,
     future: Option<Future>,
-    negotiated: Option<Links>,
+    negotiated: Option<Rules>,
     pending: Option<Pending>,
 }
 
@@ -319,6 +348,28 @@ impl Authority {
     /// # Errors
     /// Empty setup, reused link identity or non-TSF clock.
     pub fn new(association: NonZeroU64, links: &[Option<Link>; 15]) -> Result<Self, Error> {
+        let setup = Self::setup_mask(links)?;
+        if setup == 0 {
+            return Err(Error::Identity);
+        }
+        Ok(Self {
+            association,
+            serial: 0,
+            links: *links,
+            setup,
+            disabled: 0,
+            closed: 0,
+            observed: [None; 15],
+            retired: [None; RETIRED_CLOCKS],
+            advertised: Rules::DEFAULT,
+            expires: None,
+            future: None,
+            negotiated: None,
+            pending: None,
+        })
+    }
+
+    fn setup_mask(links: &[Option<Link>; 15]) -> Result<u16, Error> {
         let mut setup = 0;
         for (id, link) in links.iter().enumerate() {
             if let Some(link) = link {
@@ -333,22 +384,116 @@ impl Authority {
                 setup |= 1 << id;
             }
         }
-        if setup == 0 {
+        Ok(setup)
+    }
+
+    /// Reconcile the actual link-reconfiguration authority, using its peer
+    /// setup membership rather than inferring membership from residency.
+    ///
+    /// The TTLM association identity must be the same non-reused peer
+    /// incarnation as the reconfiguration authority. Supply the original
+    /// BSS TSF clock identities for exactly the negotiated setup links;
+    /// a clock identity does not assert that a current sample is available.
+    /// Call under the same serialization after each lifecycle transition,
+    /// before admitting any new packet. Newly accepted links remain
+    /// disabled until independent residency and RF/key gates qualify them.
+    ///
+    /// # Errors
+    /// Foreign association, incorrect setup clocks, stale revision, or
+    /// inconsistent topology. No state change on rejection.
+    pub fn reconfigure(
+        &mut self,
+        revision: Revision,
+        reconfiguration: &link_reconfiguration::Authority,
+        clocks: &[Option<Clock>; 15],
+    ) -> Result<Revision, Error> {
+        if reconfiguration.mld().peer != self.association {
             return Err(Error::Identity);
         }
-        Ok(Self {
-            association,
-            serial: 0,
-            links: *links,
-            setup,
-            disabled: 0,
-            observed: [None; 15],
-            advertised: Links::default_map(setup),
-            expires: None,
-            future: None,
-            negotiated: None,
-            pending: None,
-        })
+        let setup = reconfiguration.setup_mask();
+        let mut links = [None; 15];
+        for (index, clock) in clocks.iter().enumerate() {
+            if (setup & (1 << index) != 0) != clock.is_some() {
+                return Err(Error::Identity);
+            }
+            if let Some(clock) = clock {
+                let number = u8::try_from(index).map_err(|_| Error::Identity)?;
+                let id = reconfiguration.id(number).ok_or(Error::Identity)?;
+                links[index] = Some(Link {
+                    incarnation: id.lifetime,
+                    clock: *clock,
+                });
+            }
+        }
+        self.topology(revision, &links, reconfiguration.live_mask())
+    }
+
+    /// Reconcile definitive peer/setup membership and the independent live
+    /// gate from the reconfiguration owner under the original MAC lock.
+    ///
+    /// Closing a link before peer confirmation changes only `live`, not
+    /// setup membership. Reserved additions are not setup; accepted links
+    /// are setup but remain locally disabled until independently qualified.
+    /// Removed or replaced incarnations lose all explicit mapping permissions;
+    /// defaults follow the actual new setup. No BA, key or packet ownership
+    /// is changed. Old publication and timer revisions become stale.
+    ///
+    /// # Errors
+    /// Stale revision, invalid identities, live mask outside setup, or
+    /// exhausted revision. Leaves all state unchanged on rejection.
+    pub fn topology(
+        &mut self,
+        revision: Revision,
+        links: &[Option<Link>; 15],
+        live: u16,
+    ) -> Result<Revision, Error> {
+        if revision != self.revision() {
+            return Err(Error::Stale);
+        }
+        let setup = Self::setup_mask(links)?;
+        if live & !setup != 0 || (self.setup == 0 && setup != 0) {
+            return Err(Error::Identity);
+        }
+        let mut retained = 0u16;
+        for (id, (old, new)) in self.links.iter().zip(links).enumerate() {
+            if let Some(new) = new {
+                if self.links.iter().enumerate().any(|(other, link)| {
+                    other != id && link.is_some_and(|link| link.incarnation == new.incarnation)
+                }) {
+                    return Err(Error::Identity);
+                }
+                if old.as_ref() == Some(new) {
+                    retained |= 1 << id;
+                }
+            }
+        }
+        let closed = setup & !live;
+        if self.links == *links && self.closed == closed {
+            return Ok(self.revision());
+        }
+        let retired = self.retired_clocks(retained)?;
+        self.bump()?;
+        self.retired = retired;
+        self.advertised.retain(retained);
+        if let Some(future) = &mut self.future {
+            future.map.retain(retained);
+        }
+        if let Some(negotiated) = &mut self.negotiated {
+            negotiated.retain(retained);
+        }
+        if let Some(pending) = &mut self.pending {
+            pending.map.retain(retained);
+        }
+        self.disabled = (self.disabled & retained) | (setup & !retained);
+        self.closed = closed;
+        for (id, observed) in self.observed.iter_mut().enumerate() {
+            if retained & (1 << id) == 0 {
+                *observed = None;
+            }
+        }
+        self.links = *links;
+        self.setup = setup;
+        Ok(self.revision())
     }
 
     /// Current exact revision.
@@ -367,7 +512,9 @@ impl Authority {
             links: self.links,
             setup: self.setup,
             disabled: self.disabled,
+            closed: self.closed,
             observed: self.observed,
+            retired: self.retired,
             advertised: self.advertised,
             expires: self.expires,
             future: self.future,
@@ -376,21 +523,83 @@ impl Authority {
         }
     }
 
+    fn time_slot(&self, time: BssTime) -> Result<TimeSlot, Error> {
+        if self
+            .link(time.id, time.incarnation)
+            .is_ok_and(|link| link.clock == time.stamp.clock)
+        {
+            return Ok(TimeSlot::Live(usize::from(time.id)));
+        }
+        self.retired
+            .iter()
+            .position(|old| old.is_some_and(|old| same_clock(old, time)))
+            .map(TimeSlot::Retired)
+            .ok_or(Error::Time)
+    }
+
+    fn watermark(&self, slot: TimeSlot) -> Option<u64> {
+        match slot {
+            TimeSlot::Live(id) => self.observed[id],
+            TimeSlot::Retired(id) => self.retired[id].map(|old| old.stamp.ticks),
+        }
+    }
+
+    fn check_sample(&self, time: BssTime) -> Result<TimeSlot, Error> {
+        let slot = self.time_slot(time)?;
+        if self
+            .watermark(slot)
+            .is_some_and(|last| time.stamp.ticks.wrapping_sub(last) >= 1 << 63)
+        {
+            return Err(Error::Time);
+        }
+        Ok(slot)
+    }
+
     fn observe_times(&mut self, times: &[TimeWindow]) -> Result<(), Error> {
-        let mut seen = 0u16;
+        let mut seen = 0u32;
         for window in times {
-            let time = window.earliest;
-            self.check_time(time)?;
-            let bit = 1 << time.id;
-            if seen & bit != 0 {
+            let slot = self.check_sample(window.earliest)?;
+            if seen & slot.bit() != 0 {
                 return Err(Error::Time);
             }
-            seen |= bit;
+            seen |= slot.bit();
         }
         for window in times {
             let time = window.earliest;
-            self.observed[usize::from(time.id)] = Some(time.stamp.ticks);
+            match self.time_slot(time)? {
+                TimeSlot::Live(id) => self.observed[id] = Some(time.stamp.ticks),
+                TimeSlot::Retired(id) => self.retired[id] = Some(time),
+            }
         }
+        Ok(())
+    }
+
+    // Only the current expiry and planned switch (with its optional expiry
+    // in the same clock) can retain a retired domain, so at most two.
+    fn retired_clocks(&self, retained: u16) -> Result<[Option<BssTime>; RETIRED_CLOCKS], Error> {
+        let mut retired = [None; RETIRED_CLOCKS];
+        for deadline in self.deadlines().into_iter().flatten() {
+            let at = deadline.at;
+            let slot = self.time_slot(at)?;
+            if matches!(slot, TimeSlot::Live(id) if retained & (1 << id) != 0) {
+                continue;
+            }
+            if retired.iter().flatten().any(|old| same_clock(*old, at)) {
+                continue;
+            }
+            // Every deadline was created from an authenticated observation.
+            let last = self.watermark(slot).ok_or(Error::Time)?;
+            let empty = retired
+                .iter_mut()
+                .find(|old| old.is_none())
+                .ok_or(Error::Time)?;
+            *empty = Some(offset(at, last));
+        }
+        Ok(retired)
+    }
+
+    fn prune_retired(&mut self) -> Result<(), Error> {
+        self.retired = self.retired_clocks(self.setup)?;
         Ok(())
     }
 
@@ -423,21 +632,34 @@ impl Authority {
         Ok(())
     }
 
-    fn sample(&self, deadline: BssTime, times: &[TimeWindow], latest: bool) -> Result<bool, Error> {
-        let window = times
+    fn sample(
+        &self,
+        deadline: BssTime,
+        times: &[TimeWindow],
+        latest: bool,
+    ) -> Result<Option<bool>, Error> {
+        let slot = self.time_slot(deadline)?;
+        let Some(window) = times
             .iter()
-            .find(|window| window.earliest.id == deadline.id)
-            .ok_or(Error::Time)?;
-        self.check_time(window.earliest)?;
+            .find(|window| same_clock(window.earliest, deadline))
+        else {
+            return match slot {
+                TimeSlot::Live(id) if (self.closed | self.disabled) & (1 << id) == 0 => {
+                    Err(Error::Time)
+                }
+                TimeSlot::Live(_) | TimeSlot::Retired(_) => Ok(None),
+            };
+        };
+        self.check_sample(window.earliest)?;
         let time = if latest {
             offset(window.earliest, window.latest)
         } else {
             window.earliest
         };
-        reached(time, deadline)
+        reached(time, deadline).map(Some)
     }
 
-    fn replace_advertised(&mut self, map: Links, expires: Option<BssTime>) {
+    fn replace_advertised(&mut self, map: Rules, expires: Option<BssTime>) {
         if self.advertised != map {
             self.negotiated = None;
             self.pending = None;
@@ -466,15 +688,15 @@ impl Authority {
             .copied()
             .filter(|element| element.switch().is_none())
         {
-            current.push(element, self.setup, Links::default_map(self.setup), true)?;
+            current.push(element, self.setup, Rules::DEFAULT, true)?;
         }
-        if let Some(map) = current.complete()? {
+        if let Some(map) = current.complete(self.setup)? {
             next.replace_advertised(
                 map,
                 current.duration.map(|duration| expiry(beacon, duration)),
             );
         } else if elements.is_empty() {
-            next.replace_advertised(Links::default_map(self.setup), None);
+            next.replace_advertised(Rules::DEFAULT, None);
         }
         let mut future = Group::default();
         for element in elements
@@ -484,7 +706,7 @@ impl Authority {
         {
             future.push(element, self.setup, next.advertised, true)?;
         }
-        next.future = match (future.complete()?, future.switch) {
+        next.future = match (future.complete(self.setup)?, future.switch) {
             (Some(map), Some(partial)) => {
                 let switch = switch_time(beacon, partial)?;
                 Some(Future {
@@ -496,6 +718,7 @@ impl Authority {
             _ => None,
         };
         next.observed[usize::from(beacon.id)] = Some(beacon.stamp.ticks);
+        next.prune_retired()?;
         if next.advertised != self.advertised
             || next.expires != self.expires
             || next.future != self.future
@@ -530,13 +753,14 @@ impl Authority {
     pub fn planned(&self, deadline: Deadline) -> Result<Links, Error> {
         self.future
             .filter(|future| deadline.revision == self.revision() && deadline.at == future.switch)
-            .map(|future| future.map)
+            .map(|future| future.map.resolve(self.setup))
             .ok_or(Error::Stale)
     }
 
     /// Advance work only when the earliest possible TSF has reached its
     /// deadline. Expiry restores default; a due future switch supersedes
     /// the old map. An interval crossing a deadline cannot activate it.
+    /// Missing closed, dormant or retired-clock evidence leaves its original deadline pending.
     ///
     /// # Errors
     /// Stale callback, missing/invalid clock evidence or revision exhaustion.
@@ -545,18 +769,30 @@ impl Authority {
             return Err(Error::Stale);
         }
         let mut next = self.candidate();
-        if let Some(future) = self.future
-            && self.sample(future.switch, times, false)?
-        {
-            next.future = None;
-            next.replace_advertised(future.map, future.expiry);
-        }
-        if let Some(expires) = next.expires
-            && self.sample(expires, times, false)?
-        {
-            next.replace_advertised(Links::default_map(self.setup), None);
-        }
         next.observe_times(times)?;
+        // An unresolved future switch may already have superseded the old
+        // expiry. Never expire that old map (and clear negotiations) until
+        // the ordering is established by actual clock evidence.
+        let expire_current = if let Some(future) = self.future {
+            match next.sample(future.switch, times, false)? {
+                Some(true) => {
+                    next.future = None;
+                    next.replace_advertised(future.map, future.expiry);
+                    true
+                }
+                Some(false) => next.sample(future.switch, times, true)? == Some(false),
+                None => false,
+            }
+        } else {
+            true
+        };
+        if expire_current
+            && let Some(expires) = next.expires
+            && next.sample(expires, times, false)? == Some(true)
+        {
+            next.replace_advertised(Rules::DEFAULT, None);
+        }
+        next.prune_retired()?;
         if next.advertised != self.advertised
             || next.expires != self.expires
             || next.future != self.future
@@ -615,8 +851,12 @@ impl Authority {
             }
             group.push(element, self.setup, base, false)?;
         }
-        let map = group.complete()?.ok_or(Error::Elements)?;
-        if !map.intersect(self.advertised).covers() {
+        let map = group.complete(self.setup)?.ok_or(Error::Elements)?;
+        if !map
+            .resolve(self.setup)
+            .intersect(self.advertised.resolve(self.setup))
+            .covers()
+        {
             return Err(Error::Coverage);
         }
         self.bump()?;
@@ -636,7 +876,7 @@ impl Authority {
     pub fn proposed(&self, id: Negotiation) -> Result<Links, Error> {
         self.pending
             .filter(|pending| pending.id == id)
-            .map(|pending| pending.map)
+            .map(|pending| pending.map.resolve(self.setup))
             .ok_or(Error::Stale)
     }
 
@@ -678,8 +918,10 @@ impl Authority {
 
     /// Current protocol/residency mask. The latest possible TSF crossing a
     /// deadline blocks use of stale state, even if its timer has not run.
-    /// Missing BSS clock evidence cannot authorize timed traffic. Disabled
-    /// links are never substituted. Supply fresh correlation at each call.
+    /// Missing available BSS clock evidence cannot authorize timed traffic. If
+    /// a closed, dormant or retired clock is unqualified, retain the intersection of
+    /// current and possible future permission; never invent expiry. Supply
+    /// fresh correlation at each call. Disabled links are never substituted.
     ///
     /// # Errors
     /// Missing time evidence, due mapping transition or invalid TID.
@@ -690,19 +932,45 @@ impl Authority {
         times: &[TimeWindow],
     ) -> Result<u16, Error> {
         self.observe_times(times)?;
-        for deadline in self.deadlines().into_iter().flatten() {
-            if self.sample(deadline.at, times, true)? {
-                return Err(Error::Due);
-            }
-        }
-        let mut mask = self.advertised.mask(direction, tid).ok_or(Error::Denied)?;
+        let mut mask = self
+            .advertised
+            .mask(direction, tid, self.setup)
+            .ok_or(Error::Denied)?;
         if let Some(map) = self.negotiated {
-            mask &= map.mask(direction, tid).ok_or(Error::Denied)?;
+            mask &= map.mask(direction, tid, self.setup).ok_or(Error::Denied)?;
         }
         if let Some(pending) = self.pending {
-            mask &= pending.map.mask(direction, tid).ok_or(Error::Denied)?;
+            mask &= pending
+                .map
+                .mask(direction, tid, self.setup)
+                .ok_or(Error::Denied)?;
         }
-        Ok(mask & !self.disabled & LINK_MASK)
+        let future_unknown = if let Some(future) = self.future {
+            match self.sample(future.switch, times, true)? {
+                Some(true) => return Err(Error::Due),
+                Some(false) => false,
+                // Without its original clock the switch may already have
+                // occurred. Use only permissions common to both states.
+                None => {
+                    mask &= future
+                        .map
+                        .mask(direction, tid, self.setup)
+                        .ok_or(Error::Denied)?;
+                    true
+                }
+            }
+        } else {
+            false
+        };
+        if !future_unknown
+            && let Some(expires) = self.expires
+            && self.sample(expires, times, true)? == Some(true)
+        {
+            return Err(Error::Due);
+        }
+        // Uncertain expiry can only restore default, a superset of every
+        // current restriction, so the current mask remains sufficient.
+        Ok(mask & !self.disabled & !self.closed & LINK_MASK)
     }
 
     /// Check a particular link before staging a publication.
