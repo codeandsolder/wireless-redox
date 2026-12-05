@@ -15,8 +15,8 @@ use wireless_ieee80211::{
 use wireless_mac80211::{
     rx_ba::AggregationMode,
     tx_ba::{
-        Agreement, Capabilities, Effect, Error, Owner, Request, Session, SessionId, StartResult,
-        StopMode, StopReason, TxDisposition,
+        Agreement, Capabilities, DialogTokens, Effect, Error, Owner, Request, Session, SessionId,
+        StartResult, StopMode, StopReason, TxDisposition,
     },
 };
 
@@ -43,8 +43,8 @@ fn make(caps: Capabilities) -> Result<Session, String> {
     ))
 }
 
-fn begin(session: &mut Session, now: u64) -> Result<SessionId, String> {
-    let Effect::FenceStart(id) = check(session.begin(true, 19, now))? else {
+fn begin(session: &mut Session, tokens: &mut DialogTokens, now: u64) -> Result<SessionId, String> {
+    let Effect::FenceStart(id) = check(session.begin(true, 19, now, tokens))? else {
         return Err("missing start fence".into());
     };
     assert_eq!(session.disposition(true), TxDisposition::Held);
@@ -115,8 +115,12 @@ fn enable(
     Ok(agreement)
 }
 
-fn active(session: &mut Session, now: u64) -> Result<(SessionId, Agreement), String> {
-    let id = begin(session, now)?;
+fn active(
+    session: &mut Session,
+    tokens: &mut DialogTokens,
+    now: u64,
+) -> Result<(SessionId, Agreement), String> {
+    let id = begin(session, tokens, now)?;
     let request = send(session, id, StartResult::Ready, now)?;
     let effect = check(session.response(id, response(request, 32, true, &[])?, now))?;
     let agreement = enable(session, id, effect, now)?;
@@ -153,7 +157,8 @@ fn request_wire_and_driver_sequence_override() -> Result<(), String> {
         let mut caps = caps(mode, maximum)?;
         caps.strict = strict;
         let mut session = make(caps)?;
-        let id = begin(&mut session, 1)?;
+        let mut tokens = DialogTokens::default();
+        let id = begin(&mut session, &mut tokens, 1)?;
         let request = send(&mut session, id, StartResult::Ready, 2)?;
         let mut too_short = [0x55; 8];
         assert!(request.write_body(&mut too_short).is_err());
@@ -188,7 +193,8 @@ fn request_wire_and_driver_sequence_override() -> Result<(), String> {
 fn both_async_orders_and_delayed_request() -> Result<(), String> {
     for response_first in [false, true] {
         let mut session = make(caps(AggregationMode::He, 64)?)?;
-        let id = begin(&mut session, 10)?;
+        let mut tokens = DialogTokens::default();
+        let id = begin(&mut session, &mut tokens, 10)?;
         let request = send(&mut session, id, StartResult::Pending, 11)?;
         let effect = if response_first {
             assert_eq!(
@@ -214,7 +220,8 @@ fn both_async_orders_and_delayed_request() -> Result<(), String> {
         assert_eq!(session.disposition(false), TxDisposition::Legacy);
     }
     let mut session = make(caps(AggregationMode::He, 64)?)?;
-    let id = begin(&mut session, 20)?;
+    let mut tokens = DialogTokens::default();
+    let id = begin(&mut session, &mut tokens, 20)?;
     assert_eq!(
         check(session.driver_started(id, StartResult::DelayRequest, Sequence::new(1), 21))?,
         Effect::None
@@ -243,7 +250,8 @@ fn exhaustive_response_window_and_amsdu_intersection() -> Result<(), String> {
                 let mut caps = caps(mode, hardware)?;
                 caps.amsdu = width & 1 == 0;
                 let mut session = make(caps)?;
-                let id = begin(&mut session, 0)?;
+                let mut tokens = DialogTokens::default();
+                let id = begin(&mut session, &mut tokens, 0)?;
                 let request = send(&mut session, id, StartResult::Ready, 0)?;
                 let peer_amsdu = width & 2 == 0;
                 let elements = [159, 1, (width >> 10).to_le_bytes()[0] << 5 | 1];
@@ -279,7 +287,8 @@ fn exhaustive_response_window_and_amsdu_intersection() -> Result<(), String> {
 #[test]
 fn malformed_wrong_and_stale_responses_cannot_mutate_live_session() -> Result<(), String> {
     let mut session = make(caps(AggregationMode::Eht, 1024)?)?;
-    let id = begin(&mut session, 100)?;
+    let mut tokens = DialogTokens::default();
+    let id = begin(&mut session, &mut tokens, 100)?;
     let request = send(&mut session, id, StartResult::Ready, 110)?;
     let valid = response(request, 64, true, &[])?;
     let wrong = [
@@ -324,7 +333,7 @@ fn malformed_wrong_and_stale_responses_cannot_mutate_live_session() -> Result<()
     };
     let mut body = [0; 6];
     assert_eq!(check(delba.write_body(&mut body))?, &[3, 2, 0, 0x38, 37, 0]);
-    let new_id = begin(&mut session, 200)?;
+    let new_id = begin(&mut session, &mut tokens, 200)?;
     assert_ne!(id, new_id);
     assert_eq!(session.response(id, valid, 201), Err(Error::Stale));
     assert_eq!(session.driver_ready(id, 201), Err(Error::Stale));
@@ -339,8 +348,9 @@ fn malformed_wrong_and_stale_responses_cannot_mutate_live_session() -> Result<()
 #[test]
 fn timeouts_wrap_and_refresh_without_regression() -> Result<(), String> {
     let mut session = make(caps(AggregationMode::He, 64)?)?;
+    let mut tokens = DialogTokens::default();
     let start = u64::MAX - 3;
-    let (id, _) = active(&mut session, start)?;
+    let (id, _) = active(&mut session, &mut tokens, start)?;
     assert_eq!(session.deadline(), Some((id, 4)));
     assert_eq!(session.expire(id, 3), Effect::None);
     check(session.activity(id, 1))?;
@@ -358,7 +368,7 @@ fn timeouts_wrap_and_refresh_without_regression() -> Result<(), String> {
         check(session.driver_stopped(id, StopMode::Continue))?,
         Effect::Resume(Some(_))
     ));
-    let id = begin(&mut session, 20)?;
+    let id = begin(&mut session, &mut tokens, 20)?;
     let request = send(&mut session, id, StartResult::Ready, 20)?;
     let response = AddResponse {
         timeout_tu: 0,
@@ -389,9 +399,10 @@ fn timeouts_wrap_and_refresh_without_regression() -> Result<(), String> {
 #[test]
 fn retry_burst_and_total_limit_with_wrapping_clock() -> Result<(), String> {
     let mut session = make(caps(AggregationMode::HtOrS1g, 64)?)?;
+    let mut tokens = DialogTokens::default();
     let mut now = u64::MAX - 50;
     for attempt in 1..=16 {
-        let id = begin(&mut session, now)?;
+        let id = begin(&mut session, &mut tokens, now)?;
         let request = send(&mut session, id, StartResult::Ready, now)?;
         assert_eq!(request.dialog_token(), attempt);
         assert_eq!(session.expire(id, now.wrapping_add(999)), Effect::None);
@@ -409,7 +420,7 @@ fn retry_burst_and_total_limit_with_wrapping_clock() -> Result<(), String> {
         ));
         if attempt >= 4 {
             assert_eq!(
-                session.begin(true, 0, now.wrapping_add(14_999)),
+                session.begin(true, 0, now.wrapping_add(14_999), &mut tokens),
                 Err(Error::RetryLimited)
             );
             now = now.wrapping_add(15_000);
@@ -418,7 +429,7 @@ fn retry_burst_and_total_limit_with_wrapping_clock() -> Result<(), String> {
         }
     }
     assert_eq!(
-        session.begin(true, 0, now.wrapping_add(1_000_000)),
+        session.begin(true, 0, now.wrapping_add(1_000_000), &mut tokens),
         Err(Error::RetryLimited)
     );
     Ok(())
@@ -427,9 +438,10 @@ fn retry_burst_and_total_limit_with_wrapping_clock() -> Result<(), String> {
 #[test]
 fn success_resets_retry_budget_and_wire_token_wraps() -> Result<(), String> {
     let mut session = make(caps(AggregationMode::He, 64)?)?;
+    let mut tokens = DialogTokens::default();
     let mut previous = None;
     for attempt in 1u16..=260 {
-        let id = begin(&mut session, u64::from(attempt))?;
+        let id = begin(&mut session, &mut tokens, u64::from(attempt))?;
         assert_ne!(Some(id), previous);
         if let Some(old) = previous {
             assert_eq!(
@@ -454,7 +466,8 @@ fn success_resets_retry_budget_and_wire_token_wraps() -> Result<(), String> {
 #[test]
 fn stop_fence_flush_escalation_and_peer_direction() -> Result<(), String> {
     let mut session = make(caps(AggregationMode::He, 64)?)?;
-    let (id, _) = active(&mut session, 0)?;
+    let mut tokens = DialogTokens::default();
+    let (id, _) = active(&mut session, &mut tokens, 0)?;
     let delete = Delete {
         encoding: Encoding::Normal,
         parameters: DeleteParameters::new(id.tid(), true),
@@ -493,14 +506,15 @@ fn stop_fence_flush_escalation_and_peer_direction() -> Result<(), String> {
         Effect::Closed
     );
     assert_eq!(session.disposition(true), TxDisposition::Closed);
-    assert_eq!(session.begin(true, 0, 0), Err(Error::Busy));
+    assert_eq!(session.begin(true, 0, 0, &mut tokens), Err(Error::Busy));
     Ok(())
 }
 
 #[test]
 fn partial_start_and_enable_failure() -> Result<(), String> {
     let mut session = make(caps(AggregationMode::He, 64)?)?;
-    let Effect::FenceStart(id) = check(session.begin(true, 0, 0))? else {
+    let mut tokens = DialogTokens::default();
+    let Effect::FenceStart(id) = check(session.begin(true, 0, 0, &mut tokens))? else {
         return Err("start".into());
     };
     assert_eq!(session.stop(StopReason::Local), Effect::FenceStop(id));
@@ -509,12 +523,12 @@ fn partial_start_and_enable_failure() -> Result<(), String> {
         Err(Error::Stale)
     );
     assert_eq!(check(session.stop_fenced(id))?, Effect::Resume(None));
-    let id = begin(&mut session, 1)?;
+    let id = begin(&mut session, &mut tokens, 1)?;
     assert_eq!(
         check(session.driver_started(id, StartResult::Rejected, Sequence::new(0), 2))?,
         Effect::Resume(None)
     );
-    let id = begin(&mut session, 3)?;
+    let id = begin(&mut session, &mut tokens, 3)?;
     assert_eq!(session.expire(id, 1003), Effect::FenceStop(id));
     assert_eq!(
         session.driver_started(id, StartResult::Ready, Sequence::new(0), 1004),
@@ -528,7 +542,7 @@ fn partial_start_and_enable_failure() -> Result<(), String> {
         check(session.driver_stopped(id, StopMode::Continue))?,
         Effect::Resume(None)
     );
-    let id = begin(&mut session, 1005)?;
+    let id = begin(&mut session, &mut tokens, 1005)?;
     let request = send(&mut session, id, StartResult::Ready, 1006)?;
     assert!(matches!(
         check(session.response(id, response(request, 32, true, &[])?, 1007))?,
@@ -555,7 +569,10 @@ fn firmware_owner_and_link_identity() -> Result<(), String> {
     let mut caps = caps(AggregationMode::Eht, 1024)?;
     caps.owner = Owner::Firmware;
     let mut firmware = make(caps)?;
-    assert_eq!(firmware.begin(true, 0, 0), Err(Error::Unsupported));
+    assert_eq!(
+        firmware.begin(true, 0, 0, &mut DialogTokens::default()),
+        Err(Error::Unsupported)
+    );
     assert_eq!(firmware.disposition(true), TxDisposition::Firmware);
     assert_eq!(firmware.disposition(false), TxDisposition::Legacy);
     let Effect::FenceStop(id) = firmware.stop(StopReason::Destroy) else {
@@ -571,23 +588,30 @@ fn firmware_owner_and_link_identity() -> Result<(), String> {
         Tid::new(3).ok_or("TID")?,
         caps,
     );
-    assert_eq!(one.begin(false, 0, 0), Err(Error::Blocked));
-    let one_id = begin(&mut one, 1)?;
-    let two_id = begin(&mut two, 1)?;
+    assert_eq!(
+        one.begin(false, 0, 0, &mut DialogTokens::default()),
+        Err(Error::Blocked)
+    );
+    let one_id = begin(&mut one, &mut DialogTokens::default(), 1)?;
+    let two_id = begin(&mut two, &mut DialogTokens::default(), 1)?;
     assert_ne!(one_id, two_id);
     assert_eq!(
         two.driver_started(one_id, StartResult::Ready, Sequence::new(0), 2),
         Err(Error::Stale)
     );
     let mut reserved = Session::new(NonZeroU64::MIN, Tid::new(15).ok_or("TID")?, caps);
-    assert_eq!(reserved.begin(true, 0, 0), Err(Error::Unsupported));
+    assert_eq!(
+        reserved.begin(true, 0, 0, &mut DialogTokens::default()),
+        Err(Error::Unsupported)
+    );
     Ok(())
 }
 
 #[test]
 fn frame_eligibility_checks_qos_unicast_and_fragmentation() -> Result<(), String> {
     let mut session = make(caps(AggregationMode::He, 64)?)?;
-    let (id, agreement) = active(&mut session, 0)?;
+    let mut tokens = DialogTokens::default();
+    let (id, agreement) = active(&mut session, &mut tokens, 0)?;
     let mut data = [0u8; 26];
     data[0] = 0x88;
     data[24] = 3;

@@ -425,7 +425,7 @@ mod aggregation {
         sequence::Sequence,
     };
     use wireless_mac80211::{
-        runtime::tx::ba::{Event, Work as BaWork},
+        runtime::tx::ba::{BaDomain, Event, Work as BaWork},
         rx_ba::AggregationMode,
         tx_ba::{
             Capabilities, Effect as BaEffect, Owner, StartResult, StopMode, StopReason as BaStop,
@@ -460,7 +460,7 @@ mod aggregation {
     #[test]
     fn ba_gate_joins_selected_and_staged_owners_and_holds_late_control_queue() -> Test {
         let (mut radio, peer, sta, data) = opened()?;
-        check(radio.register_ba(data, caps(Owner::Host)?))?;
+        let domain = check(radio.register_ba(data, caps(Owner::Host)?))?;
         assert!(radio.register_ba(data, caps(Owner::Host)?).is_err());
         check(enqueue(&mut radio, &peer, &sta, data, packet(0x800)))?;
         let queue = next(&mut radio, Ac::BestEffort)?;
@@ -481,13 +481,13 @@ mod aggregation {
         );
         assert!(
             radio
-                .ba_event(data, Event::StartFenced(id, Sequence::new(0)), 10)
+                .ba_event(domain, Event::StartFenced(id, Sequence::new(0)), 10)
                 .is_err()
         );
         check(radio.cancel(reservation, skb, Cancel::Requeue, 10001))?;
         assert!(
             radio
-                .ba_event(data, Event::StartFenced(id, Sequence::new(0)), 10)
+                .ba_event(domain, Event::StartFenced(id, Sequence::new(0)), 10)
                 .is_err()
         );
         check(radio.return_queue(queue, 10002))?;
@@ -501,11 +501,11 @@ mod aggregation {
         assert_eq!(radio.aggregation(control), Ok(TxDisposition::Held));
         assert!(next(&mut radio, Ac::BestEffort).is_err());
         assert_eq!(
-            check(radio.ba_event(data, Event::StartFenced(id, Sequence::new(0)), 11))?,
+            check(radio.ba_event(domain, Event::StartFenced(id, Sequence::new(0)), 11))?,
             BaWork::Native(BaEffect::StartDriver(id, Sequence::new(0)))
         );
         let BaWork::Native(BaEffect::SendRequest(_, request)) = check(radio.ba_event(
-            data,
+            domain,
             Event::DriverStarted(id, StartResult::Ready, Sequence::new(0)),
             12,
         ))?
@@ -522,29 +522,30 @@ mod aggregation {
             elements: &[],
         };
         assert!(matches!(
-            check(radio.ba_event(data, Event::Response(id, response), 13))?,
+            check(radio.ba_event(domain, Event::Response(id, response), 13))?,
             BaWork::Native(BaEffect::EnableDriver(_, _))
         ));
         check(radio.stop(control, StopReason::Driver, true, 13000))?;
         assert_eq!(
-            check(radio.ba_event(data, Event::DriverEnabled(id, true), 14))?,
+            check(radio.ba_event(domain, Event::DriverEnabled(id, true), 14))?,
             BaWork::Native(BaEffect::Operational)
         );
         assert!(
             matches!(radio.aggregation(data), Ok(TxDisposition::Aggregate(current, _)) if current == id)
         );
         assert_eq!(radio.aggregation(control), radio.aggregation(data));
-        stop_operational(&mut radio, &peer, &sta, data, control, id)
+        stop_operational(&mut radio, &peer, &sta, (data, control), domain, id)
     }
 
     fn stop_operational(
         radio: &mut TestRadio,
         peer: &TestPeer,
         sta: &mlme::Station,
-        data: Route,
-        control: Route,
+        routes: (Route, Route),
+        domain: BaDomain,
         id: wireless_mac80211::tx_ba::SessionId,
     ) -> Test {
+        let (data, control) = routes;
         let queue = next(radio, Ac::BestEffort)?;
         assert_eq!(queue, data.queue());
         let (skb, reservation) = check(radio.reserve(peer, sta, queue, |_| 100))?.into_parts();
@@ -555,19 +556,19 @@ mod aggregation {
         check(radio.arm_batch(&[publication], |p| *p, |_| Ok((peer, sta))))?;
         check(radio.return_queue(queue, 14001))?;
         assert_eq!(
-            check(radio.ba_event(data, Event::Stop(BaStop::Local), 15))?,
+            check(radio.ba_event(domain, Event::Stop(BaStop::Local), 15))?,
             BaWork::Native(BaEffect::FenceStop(id))
         );
-        assert!(radio.ba_event(data, Event::StopFenced(id), 15).is_err());
+        assert!(radio.ba_event(domain, Event::StopFenced(id), 15).is_err());
         check(radio.complete(publication, Completion::Measured(100), 15001))?;
         drop(skb);
         assert_eq!(
-            check(radio.ba_event(data, Event::StopFenced(id), 16))?,
+            check(radio.ba_event(domain, Event::StopFenced(id), 16))?,
             BaWork::Native(BaEffect::StopDriver(id, StopMode::Continue))
         );
-        let work = check(radio.ba_event(data, Event::DriverStopped(id, StopMode::Continue), 17))?;
+        let work = check(radio.ba_event(domain, Event::DriverStopped(id, StopMode::Continue), 17))?;
         assert!(matches!(work, BaWork::SendDelba(current, _) if current == id));
-        assert_eq!(check(radio.ba_pending_delba(data))?, Some(work));
+        assert_eq!(check(radio.ba_pending_delba(domain))?, Some(work));
         assert_eq!(radio.aggregation(data), Ok(TxDisposition::Held));
         assert!(radio.begin_ba(peer, sta, data, 19, 18).is_err());
         assert!(
@@ -576,11 +577,15 @@ mod aggregation {
                 .is_err()
         );
         assert_eq!(
-            check(radio.ba_event(data, Event::DelbaAccepted(id), 18))?,
+            check(radio.ba_event(domain, Event::DelbaAccepted(id), 18))?,
             BaWork::Native(BaEffect::Resume(None))
         );
         assert_eq!(radio.aggregation(data), Ok(TxDisposition::Legacy));
-        assert!(radio.ba_event(data, Event::DelbaAccepted(id), 18).is_err());
+        assert!(
+            radio
+                .ba_event(domain, Event::DelbaAccepted(id), 18)
+                .is_err()
+        );
         assert!(next(radio, Ac::BestEffort).is_err()); // independent driver stop
         check(radio.stop(control, StopReason::Driver, false, 18001))?;
         assert_eq!(next(radio, Ac::BestEffort)?, control.queue());
@@ -589,7 +594,7 @@ mod aggregation {
     }
 
     #[test]
-    fn firmware_ba_and_destruction_cannot_retire_the_anchor_early() -> Test {
+    fn firmware_ba_survives_queue_retirement_and_fences_peer_destruction() -> Test {
         let (mut radio, peer, sta, data) = opened()?;
         let control = check(radio.add_queue(
             &peer,
@@ -597,7 +602,7 @@ mod aggregation {
             0,
             Traffic::ControlPort(Some(Tid::new(3).ok_or("tid")?)),
         ))?;
-        check(radio.register_ba(data, caps(Owner::Firmware)?))?;
+        let domain = check(radio.register_ba(data, caps(Owner::Firmware)?))?;
         assert_eq!(radio.aggregation(control), Ok(TxDisposition::Firmware));
         assert!(radio.begin_ba(&peer, &sta, data, 19, 10).is_err());
         check(enqueue(&mut radio, &peer, &sta, control, packet(0x888e)))?;
@@ -608,22 +613,24 @@ mod aggregation {
         check(radio.arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta))))?;
         check(radio.return_queue(queue, 10001))?;
         check(radio.close(&peer))?;
-        assert!(radio.retire_queue(&peer, data.queue()).is_err());
+        check(radio.retire_queue(&peer, data.queue()))?;
+        assert_eq!(
+            check(radio.ba_domains(&peer))?.collect::<Vec<_>>(),
+            [domain]
+        );
         let BaWork::Native(BaEffect::FenceStop(id)) =
-            check(radio.ba_event(data, Event::Stop(BaStop::Destroy), 11))?
+            check(radio.ba_event(domain, Event::Stop(BaStop::Destroy), 11))?
         else {
             return Err("destroy fence".into());
         };
-        assert!(radio.ba_event(data, Event::StopFenced(id), 11).is_err());
+        assert!(radio.ba_event(domain, Event::StopFenced(id), 11).is_err());
         check(radio.complete(publication, Completion::Unmeasured, 11001))?;
         drop(skb);
         assert_eq!(
-            check(radio.ba_event(data, Event::StopFenced(id), 12))?,
+            check(radio.ba_event(domain, Event::StopFenced(id), 12))?,
             BaWork::Native(BaEffect::Closed)
         );
-        assert!(radio.retire_queue(&peer, data.queue()).is_err());
         check(radio.retire_queue(&peer, control.queue()))?;
-        check(radio.retire_queue(&peer, data.queue()))?;
         let mut owner = Some(peer);
         let _keys = check(radio.retire(&mut owner))?;
         assert!(owner.is_none());
