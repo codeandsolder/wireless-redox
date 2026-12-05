@@ -73,6 +73,58 @@ pub struct PortPolicy {
     pub protected_data: bool,
 }
 
+/// Origin-specific packet treatment. Only the dedicated control-port
+/// enqueue path may set an explicit per-packet unencrypted request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Intent {
+    #[default]
+    Ethernet,
+    Control {
+        no_encrypt: bool,
+        cookie: Option<NonZeroU64>,
+    },
+}
+
+/// Original netlink control-port transmission parameters.
+#[derive(Clone, Copy, Debug)]
+pub struct ControlOptions {
+    /// Explicit unencrypted transmission for this frame.
+    pub no_encrypt: bool,
+    /// Original accepted userspace status cookie, if requested.
+    pub cookie: Option<NonZeroU64>,
+    /// Scheduler clock in microseconds.
+    pub now_us: u64,
+}
+
+impl Intent {
+    const fn cookie(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Ethernet => None,
+            Self::Control { cookie, .. } => cookie,
+        }
+    }
+}
+
+/// Exact retired packet accounting and optional control-port status owner.
+/// Not cloneable: one successful terminal transition yields one status.
+#[derive(Debug)]
+pub struct Terminal {
+    route: Route,
+    cookie: Option<NonZeroU64>,
+    published: bool,
+}
+
+impl Terminal {
+    /// Consume the terminal status identity, if originally requested.
+    /// The last flag says whether physical publication occurred; only an
+    /// actually qualified hardware ACK may set ACK in a status report.
+    #[must_use = "publish the actual original control-port status"]
+    pub fn status(self) -> Option<(Route, NonZeroU64, bool)> {
+        self.cookie
+            .map(|cookie| (self.route, cookie, self.published))
+    }
+}
+
 /// Exclusive owner of TX encryption and packet-number space.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeyOwner {
@@ -121,6 +173,12 @@ impl<K> Peer<K> {
     #[must_use = "qualify scheduler accounting and drainage"]
     pub const fn owner(&self) -> OwnerId {
         self.owner
+    }
+
+    /// Original negotiated security policy, checked by the transport owner.
+    #[must_use = "match the accepted association policy"]
+    pub const fn policy(&self) -> PortPolicy {
+        self.policy
     }
 
     /// Actual pairwise key owner.
@@ -250,12 +308,30 @@ impl<K> Peer<K> {
     }
 
     fn admit(&self, station: &mlme::Station, route: Route) -> Result<Protection, Error> {
+        self.admit_intent(station, route, Intent::Ethernet)
+    }
+
+    fn admit_intent(
+        &self,
+        station: &mlme::Station,
+        route: Route,
+        intent: Intent,
+    ) -> Result<Protection, Error> {
         self.check(station, route)?;
         let control = route.control();
         match station.admission(route.source) {
             Admission::Data => (),
             Admission::ControlPort if control => (),
             _ => return Err(Error::Admission),
+        }
+        if matches!(
+            intent,
+            Intent::Control {
+                no_encrypt: true,
+                ..
+            }
+        ) {
+            return Ok(Protection::Clear);
         }
         self.protection(control)
     }
@@ -322,7 +398,8 @@ impl Route {
 #[derive(Debug)]
 pub struct Packet<P> {
     route: Route,
-    packet: P,
+    intent: Intent,
+    owner: P,
 }
 
 impl<P> Packet<P> {
@@ -335,13 +412,20 @@ impl<P> Packet<P> {
     /// Borrow the original packet owner.
     #[must_use = "inspect the original owner without copying it"]
     pub const fn packet(&self) -> &P {
-        &self.packet
+        &self.owner
     }
 
     /// Dispose of a drained original packet outside the serialization lock.
     #[must_use = "retire the original packet owner"]
-    pub fn into_packet(self) -> P {
-        self.packet
+    pub fn retire(self) -> (P, Terminal) {
+        (
+            self.owner,
+            Terminal {
+                route: self.route,
+                cookie: self.intent.cookie(),
+                published: false,
+            },
+        )
     }
 }
 
@@ -349,6 +433,7 @@ impl<P> Packet<P> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reservation {
     route: Route,
+    intent: Intent,
     ticket: Ticket,
 }
 
@@ -394,6 +479,13 @@ impl Publication {
     #[must_use = "use the original station/link"]
     pub const fn route(self) -> Route {
         self.reservation.route
+    }
+
+    /// Whether the physical status owner must retain the original frame and
+    /// obtain an actual terminal ACK result independently of DMA retirement.
+    #[must_use = "request qualified physical TX status when required"]
+    pub const fn status_requested(self) -> bool {
+        self.reservation.intent.cookie().is_some()
     }
 
     /// Current agreement/aggregation owner for the exact sequence domain.
@@ -535,21 +627,87 @@ where
         header: impl FnOnce(&P) -> Option<EthernetHeader>,
         now: u64,
     ) -> Result<(), Rejected<P>> {
+        self.enqueue_intent(
+            peer,
+            station,
+            route,
+            packet,
+            header,
+            (now, Intent::Ethernet),
+        )
+    }
+
+    /// Enqueue an original netlink control-port packet, with the explicit
+    /// per-frame no-encrypt flag retained across reservations and retries.
+    /// Preauthentication is ordinary data admission, not a closed-port bypass.
+    ///
+    /// # Errors
+    /// The original packet is returned on wrong `EtherType`, route, security
+    /// or capacity. The flag is not an over-the-air no-ACK instruction.
+    pub fn enqueue_control<K>(
+        &mut self,
+        peer: &Peer<K>,
+        station: &mlme::Station,
+        route: Route,
+        packet: P,
+        header: impl FnOnce(&P) -> Option<EthernetHeader>,
+        options: ControlOptions,
+    ) -> Result<(), Rejected<P>> {
+        self.enqueue_intent(
+            peer,
+            station,
+            route,
+            packet,
+            header,
+            (
+                options.now_us,
+                Intent::Control {
+                    no_encrypt: options.no_encrypt,
+                    cookie: options.cookie,
+                },
+            ),
+        )
+    }
+
+    fn enqueue_intent<K>(
+        &mut self,
+        peer: &Peer<K>,
+        station: &mlme::Station,
+        route: Route,
+        packet: P,
+        header: impl FnOnce(&P) -> Option<EthernetHeader>,
+        options: (u64, Intent),
+    ) -> Result<(), Rejected<P>> {
+        let (now, intent) = options;
         let valid = self.check_route(route).and_then(|()| {
             let header = header(&packet).ok_or(Error::Protocol)?;
             if (header.protocol == peer.policy.ethertype) != route.control() {
                 return Err(Error::Protocol);
             }
-            peer.admit(station, route).map(|_| ())
+            if matches!(intent, Intent::Control { .. })
+                && header.protocol != peer.policy.ethertype
+                && header.protocol != 0x88c7
+            {
+                return Err(Error::Protocol);
+            }
+            peer.admit_intent(station, route, intent).map(|_| ())
         });
         if let Err(reason) = valid {
             return Err(Rejected { reason, packet });
         }
         self.scheduler
-            .enqueue(route.queue, Packet { route, packet }, now)
+            .enqueue(
+                route.queue,
+                Packet {
+                    route,
+                    intent,
+                    owner: packet,
+                },
+                now,
+            )
             .map_err(|rejected| Rejected {
                 reason: rejected.reason.into(),
-                packet: rejected.packet.packet,
+                packet: rejected.packet.owner,
             })
     }
 
@@ -596,15 +754,20 @@ where
         queue: QueueId,
         estimate: impl FnOnce(&P) -> u32,
     ) -> Result<Reserved<P>, Error> {
-        let route = self.route(queue)?;
-        peer.admit(station, route)?;
+        let head = self.scheduler.head(queue)?;
+        let (route, intent) = (head.route, head.intent);
+        peer.admit_intent(station, route, intent)?;
         let (packet, ticket) = self
             .scheduler
-            .reserve(queue, |packet| estimate(&packet.packet))?
+            .reserve(queue, |packet| estimate(&packet.owner))?
             .into_parts();
         Ok(Reserved {
-            reservation: Reservation { route, ticket },
-            packet: packet.packet,
+            reservation: Reservation {
+                route,
+                intent,
+                ticket,
+            },
+            packet: packet.owner,
         })
     }
 
@@ -622,7 +785,7 @@ where
         if self.scheduler.reserved_queue(reservation.ticket)? != reservation.route.queue {
             return Err(Error::Stale);
         }
-        let protection = peer.admit(station, reservation.route)?;
+        let protection = peer.admit_intent(station, reservation.route, reservation.intent)?;
         let receipt = self.scheduler.prepare_publication(reservation.ticket)?;
         let aggregation = self.scheduler.ba_disposition(reservation.route.queue)?;
         if matches!(
@@ -698,7 +861,7 @@ where
         packet: P,
         how: Cancel,
         now: u64,
-    ) -> Result<Option<P>, Rejected<P>> {
+    ) -> Result<Option<Packet<P>>, Rejected<P>> {
         let reason = match self.scheduler.reserved_queue(reservation.ticket) {
             Ok(queue) if queue == reservation.route.queue => None,
             Ok(_) => Some(Error::Stale),
@@ -712,15 +875,15 @@ where
                 reservation.ticket,
                 Packet {
                     route: reservation.route,
-                    packet,
+                    intent: reservation.intent,
+                    owner: packet,
                 },
                 how,
                 now,
             )
-            .map(|p| p.map(Packet::into_packet))
             .map_err(|r| Rejected {
                 reason: r.reason.into(),
-                packet: r.packet.packet,
+                packet: r.packet.owner,
             })
     }
 
@@ -735,10 +898,14 @@ where
         publication: Publication,
         completion: Completion,
         now: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<Terminal, Error> {
         self.scheduler
-            .complete(publication.receipt, completion, now)
-            .map_err(Into::into)
+            .complete(publication.receipt, completion, now)?;
+        Ok(Terminal {
+            route: publication.route(),
+            cookie: publication.reservation.intent.cookie(),
+            published: true,
+        })
     }
 
     /// Synchronize a queue with actual current MLME/key admission without
@@ -813,11 +980,11 @@ where
     ///
     /// # Errors
     /// Foreign queue or still running admission.
-    pub fn drain<K>(&mut self, peer: &Peer<K>, queue: QueueId) -> Result<Option<P>, Error> {
+    pub fn drain<K>(&mut self, peer: &Peer<K>, queue: QueueId) -> Result<Option<Packet<P>>, Error> {
         if self.scheduler.key(queue)?.owner != peer.owner {
             return Err(Error::Stale);
         }
-        Ok(self.scheduler.drain(queue)?.map(Packet::into_packet))
+        self.scheduler.drain(queue).map_err(Into::into)
     }
 
     /// Retire an exactly closed and drained queue, including its flight credits.

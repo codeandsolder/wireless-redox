@@ -367,7 +367,7 @@ fn rekey_and_port_revocation_between_mapping_and_doorbell_are_fenced() -> Test {
     assert_eq!(radio.pending_us(), 100);
     let owner =
         check(radio.cancel(reservation, skb, Cancel::Return, 21001))?.ok_or("cancelled owner")?;
-    assert_eq!(owner.as_ptr(), ptr);
+    assert_eq!(owner.packet().as_ptr(), ptr);
     assert_eq!(radio.pending_us(), 0);
     Ok(())
 }

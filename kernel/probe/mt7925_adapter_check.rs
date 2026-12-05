@@ -25,6 +25,15 @@ mod host_skb;
 mod wireless_core;
 
 #[used]
+static NATIVE_CONTROL_SKB: fn(
+    &wireless_cfg80211::runtime::control_port::Transmit<'_>,
+) -> kernel::error::Result<host_skb::HostSkb> = host_skb::HostSkb::control;
+
+#[used]
+static NATIVE_SKB_HEADER: fn(&host_skb::HostSkb) -> Option<wireless_ieee80211::msdu::EthernetHeader> =
+    host_skb::HostSkb::header;
+
+#[used]
 static NATIVE_RADIO_ALLOCATE: fn(
     core::num::NonZeroU64,
     wireless_mac80211::tx_scheduler::Policy,

@@ -40,6 +40,7 @@ struct net *wireless_redox_genl_initial_net(u64 *cookie);
 void wireless_redox_genl_net_get(struct net *net);
 void wireless_redox_genl_net_put(struct net *net);
 void wireless_redox_genl_clear(u8 *bytes, size_t len);
+void wireless_redox_genl_cookie(const struct redox_request *request, u64 cookie);
 void wireless_redox_genl_extack(const struct redox_request *request,
 			       const char *message, size_t offset, u32 policy);
 void wireless_redox_genl_dump_extack(struct netlink_callback *cb,
@@ -365,6 +366,11 @@ void wireless_redox_genl_net_put(struct net *net)
 void wireless_redox_genl_clear(u8 *bytes, size_t len)
 {
 	memzero_explicit(bytes, len);
+}
+
+void wireless_redox_genl_cookie(const struct redox_request *request, u64 cookie)
+{
+	nl_set_extack_cookie_u64(request->extack, cookie);
 }
 
 static int redox_append(struct sk_buff *skb, u32 port, u32 seq, u16 flags,

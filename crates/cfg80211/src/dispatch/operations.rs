@@ -28,6 +28,24 @@ pub struct Command<'a> {
     pub warning: Option<Diagnostic>,
 }
 
+/// Original netlink control-port transmit request.
+#[derive(Clone, Copy, Debug)]
+pub struct ControlFrame<'a> {
+    /// Original destination Ethernet address.
+    pub destination: [u8; 6],
+    /// Requested `EtherType`.
+    pub protocol: u16,
+    /// Original Ethernet payload (without the Ethernet header).
+    pub payload: &'a [u8],
+    /// Request unencrypted transmission for this packet.
+    pub no_encrypt: bool,
+    /// Explicit MLD link, otherwise driver/native link selection.
+    pub link: Option<u8>,
+    /// Request a terminal TX status cookie. Suppression is not a no-ACK
+    /// on-air transmission instruction.
+    pub status: bool,
+}
+
 /// Interface creation/change parameters.
 #[derive(Clone, Copy, Debug)]
 pub struct InterfaceConfig<'a> {
@@ -371,7 +389,7 @@ pub enum Operation<'a> {
     /// Cancel TX wait using the original cookie.
     CancelFrame(Target, u64),
     /// Transmit control-port payload.
-    ControlPort(Target, [u8; 6], u16, &'a [u8], bool),
+    ControlPort(Target, ControlFrame<'a>),
     /// Read power save.
     GetPowerSave(Target),
     /// Set power save.
@@ -596,13 +614,23 @@ fn interface_operation<'a, P: ProfileSource>(
             if !limits.features.contains(super::Qualified::CONTROL_PORT_NL) {
                 return Err(Error::UNSUPPORTED);
             }
-            Operation::ControlPort(
-                t,
-                required(attrs.mac(u::NL80211_ATTR_MAC)?)?,
-                required(attrs.u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE)?)?,
-                required(attrs.bytes(u::NL80211_ATTR_FRAME))?,
-                attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT),
-            )
+            let frame = ControlFrame {
+                destination: required(attrs.mac(u::NL80211_ATTR_MAC)?)?,
+                protocol: required(attrs.u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE)?)?,
+                payload: required(attrs.bytes(u::NL80211_ATTR_FRAME))?,
+                no_encrypt: attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT),
+                link: link_number(attrs)?,
+                status: !attrs.flag(u::NL80211_ATTR_DONT_WAIT_FOR_ACK),
+            };
+            let state = policy.interface_state(t.id());
+            match t.interface.spec.role {
+                Role::Ap | Role::P2pGo | Role::Mesh => (),
+                Role::Adhoc if state.ibss_joined => (),
+                Role::Station | Role::P2pClient if state.connected => (),
+                Role::Station | Role::P2pClient | Role::Adhoc => return Err(Error::NOT_CONNECTED),
+                _ => return Err(Error::UNSUPPORTED),
+            }
+            Operation::ControlPort(t, frame)
         }
         u::NL80211_CMD_GET_POWER_SAVE => Operation::GetPowerSave(t),
         u::NL80211_CMD_SET_POWER_SAVE => Operation::SetPowerSave(

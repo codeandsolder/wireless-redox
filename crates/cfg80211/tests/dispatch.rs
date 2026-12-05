@@ -1546,6 +1546,7 @@ fn protected_association_message() -> TestResult<Vec<u8>> {
         a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
         a.flag(u::NL80211_ATTR_CONTROL_PORT)?;
         a.flag(u::NL80211_ATTR_PRIVACY)?;
+        a.u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE, 0x888e)?;
         a.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT)?;
         a.flag(u::NL80211_ATTR_SOCKET_OWNER)?;
         a.push(
@@ -1659,3 +1660,6 @@ fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> Te
 
 #[path = "dispatch/runtime_scan.rs"]
 mod runtime_scan;
+
+#[path = "dispatch/control_port.rs"]
+mod control_port;

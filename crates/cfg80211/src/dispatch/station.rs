@@ -91,8 +91,13 @@ pub(super) fn crypto<'a>(attrs: &Request<'a, '_>, limits: Limits<'_>) -> Result<
         return Err(Error::INVALID);
     }
     let over_nl80211 = attrs.flag(u::NL80211_ATTR_CONTROL_PORT_OVER_NL80211);
-    if over_nl80211 && !limits.features.contains(super::Qualified::CONTROL_PORT_NL) {
-        return Err(Error::UNSUPPORTED);
+    if over_nl80211 {
+        if !attrs.flag(u::NL80211_ATTR_SOCKET_OWNER) {
+            return Err(Error::INVALID);
+        }
+        if !limits.features.contains(super::Qualified::CONTROL_PORT_NL) {
+            return Err(Error::UNSUPPORTED);
+        }
     }
     if attrs.flag(u::NL80211_ATTR_WANT_1X_4WAY_HS)
         && !limits.features.contains(super::Qualified::HANDSHAKE_1X)
@@ -126,7 +131,8 @@ pub(super) fn crypto<'a>(attrs: &Request<'a, '_>, limits: Limits<'_>) -> Result<
             } else {
                 PortTransport::Ethernet
             },
-            no_encrypt: attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT),
+            no_encrypt: attrs.attr(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE).is_some()
+                && attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT),
         },
         handshake_1x: attrs.flag(u::NL80211_ATTR_WANT_1X_4WAY_HS),
         pmk: attrs.secret(u::NL80211_ATTR_PMK),
@@ -526,7 +532,7 @@ pub enum PortTransport {
     Ethernet,
     /// Original socket-owned netlink transport.
     Netlink {
-        /// Suppress pre-authentication traffic.
+        /// Keep pre-authentication traffic on the Ethernet transport.
         no_preauth: bool,
     },
 }

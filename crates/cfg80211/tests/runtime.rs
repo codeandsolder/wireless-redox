@@ -443,7 +443,7 @@ fn wrong_network_and_closed_inventory_cannot_arm_qualified_mac_receipt() -> Test
     check(radio.close_queue(route))?;
     let packet = check(radio.cancel(reservation, packet, Cancel::Requeue, 8001))?
         .ok_or("closed queue resurrected")?;
-    assert_eq!(packet.as_ptr(), pointer);
+    assert_eq!(packet.packet().as_ptr(), pointer);
     assert_eq!(radio.pending_us(), 0);
     check(radio.retire_queue(&peer, q))?;
     check(reg.retire_link_drained(link))?;

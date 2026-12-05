@@ -142,6 +142,13 @@ impl<B: AsRef<[u8]>> Request<B> {
         self.target
     }
 
+    /// Original sender namespace, retained independently of the connection
+    /// lifetime ownership flag.
+    #[must_use = "route notifications in the original namespace"]
+    pub const fn namespace(&self) -> crate::inventory::Namespace {
+        self.transport.context.socket.namespace
+    }
+
     /// Exact negotiated control-port transport.
     #[must_use = "deliver control-port frames through the selected transport"]
     pub const fn control_port(&self) -> ControlPort {

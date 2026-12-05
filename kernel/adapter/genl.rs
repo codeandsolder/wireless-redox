@@ -60,6 +60,7 @@ unsafe extern "C" {
     fn wireless_redox_genl_net_get(net: *mut c_void);
     fn wireless_redox_genl_net_put(net: *mut c_void);
     fn wireless_redox_genl_clear(bytes: *mut u8, len: usize);
+    fn wireless_redox_genl_cookie(view: *const View, cookie: u64);
     fn wireless_redox_genl_send(
         net: *mut c_void,
         cookie: u64,
@@ -481,7 +482,12 @@ impl Writer<'_> {
 /// parallel. All borrowed inputs expire on return.
 pub(crate) trait Handler: Send + Sync + 'static {
     type Cursor: Dump;
-    fn request(&self, request: &Request<'_>, scratch: &mut Scratch) -> dispatch::Result<()>;
+    /// Return a status cookie only after actual accepted TX ownership.
+    fn request(
+        &self,
+        request: &Request<'_>,
+        scratch: &mut Scratch,
+    ) -> dispatch::Result<Option<NonZeroU64>>;
     fn start(
         &self,
         request: &Request<'_>,
@@ -505,7 +511,13 @@ unsafe extern "C" fn request<T: Handler>(owner: *const c_void, view: *const View
         Err(error) => return error.to_errno(),
     };
     match owner.request(&request, &mut scratch) {
-        Ok(()) => 0,
+        Ok(cookie) => {
+            if let Some(cookie) = cookie {
+                // SAFETY: the original request view/extack remains live.
+                unsafe { wireless_redox_genl_cookie(view, cookie.get()) };
+            }
+            0
+        }
         Err(error) => {
             request.report(error.diagnostic, error.offset, error.policy);
             error.linux()

@@ -241,7 +241,7 @@ impl genl::Handler for Fixture {
         &self,
         request: &genl::Request<'_>,
         scratch: &mut genl::Scratch,
-    ) -> dispatch::Result<()> {
+    ) -> dispatch::Result<Option<NonZeroU64>> {
         let (transport, retained) = request.retain()?;
         let socket = transport.context.socket;
         let header = wireless_cfg80211::nl80211::decoder::RequestHeader::parse(
@@ -317,11 +317,12 @@ impl genl::Handler for Fixture {
                 }
                 .event(genl::standalone_encoding(&mut output))?;
                 publisher.notify(None, event, &output)?;
-                Ok(())
+                Ok(None)
             }
             Accepted::Wiphy(id) => {
                 let length = encode_wiphy(id, None, genl::standalone_encoding(&mut output))?;
-                request.reply(&output[..length])
+                request.reply(&output[..length])?;
+                Ok(None)
             }
         }
     }
