@@ -100,7 +100,7 @@ pub struct KeyLease<K> {
 
 impl<K> KeyLease<K> {
     /// Original device epoch.
-    #[must_use]
+    #[must_use = "validate the lease against its original device generation"]
     pub const fn epoch(&self) -> Epoch {
         self.epoch
     }

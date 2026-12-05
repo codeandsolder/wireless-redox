@@ -141,7 +141,7 @@ pub struct Inventory {
 
 impl Inventory {
     /// Empty workspace for a key transaction.
-    #[must_use]
+    #[must_use = "retain the workspace for key transaction preparation"]
     pub const fn new() -> Self {
         Self {
             targets: [None; STATION_COUNT],
