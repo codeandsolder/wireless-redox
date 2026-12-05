@@ -17,7 +17,7 @@ use kernel::{
 use wireless_cfg80211::{
     dispatch::{
         self, Command, Consumer, Context, Policy, Socket,
-        replies::{Destination, Event},
+        replies::{Destination, Encoding, Event},
     },
     inventory::{Namespace, ProfileSource, Registry},
     nl80211::{
@@ -69,6 +69,8 @@ unsafe extern "C" {
     ) -> i32;
     fn wireless_redox_genl_extack(view: *const View, diagnostic: u32, offset: usize);
     fn wireless_redox_genl_dump_extack(cb: *mut c_void, diagnostic: u32, offset: usize);
+    fn wireless_redox_genl_align64() -> bool;
+    fn wireless_redox_genl_dump_position(skb: *const c_void) -> usize;
     fn wireless_redox_genl_dump_room(skb: *const c_void) -> usize;
     fn wireless_redox_genl_dump_interrupt(cb: *mut c_void);
     fn wireless_redox_genl_dump_append(
@@ -343,6 +345,13 @@ pub(crate) trait Dump: Send + 'static {
     fn emit(&mut self, writer: &mut Writer<'_>) -> dispatch::Result<Progress>;
 }
 
+/// Encode a standalone reply or notification using the target kernel's
+/// actual alignment requirement.
+pub(crate) fn standalone_encoding(output: &mut [u8]) -> Encoding<'_> {
+    // SAFETY: this helper returns an immutable compile-time kernel property.
+    Encoding::new(output, 0, unsafe { wireless_redox_genl_align64() })
+}
+
 /// Borrowed output skb and callback. No pointer escapes the call.
 pub(crate) struct Writer<'a> {
     skb: NonNull<c_void>,
@@ -351,6 +360,19 @@ pub(crate) struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    /// Bind private scratch to the current outer record start. The next
+    /// append must be the one for this encoding; no intervening record.
+    pub(crate) fn encoding<'a>(&self, output: &'a mut [u8]) -> Encoding<'a> {
+        // SAFETY: live borrowed skb and immutable target property.
+        let (position, align64) = unsafe {
+            (
+                wireless_redox_genl_dump_position(self.skb.as_ptr()),
+                wireless_redox_genl_align64(),
+            )
+        };
+        Encoding::new(output, position, align64)
+    }
+
     pub(crate) fn room(&self) -> usize {
         // SAFETY: this is the current dump skb.
         unsafe { wireless_redox_genl_dump_room(self.skb.as_ptr()) }
@@ -544,40 +566,46 @@ pub(crate) struct Publisher {
 }
 
 impl Publisher {
-    /// Send a typed notification to the owning namespace. A stale
-    /// incarnation cannot receive another socket's unicast notification.
-    pub(crate) fn notify(&self, net: &Net, event: Event, output: &[u8]) -> dispatch::Result<()> {
+    /// Deliver only to the explicitly selected destination. A namespace
+    /// reference is mandatory for local multicast and unicast, and absent
+    /// for all-namespace multicast. A stale socket cannot receive another
+    /// incarnation's notification.
+    pub(crate) fn notify(
+        &self,
+        net: Option<&Net>,
+        event: Event,
+        output: &[u8],
+    ) -> dispatch::Result<()> {
         let Self { private: () } = *self;
         let payload = output
             .get(..event.length)
             .ok_or(dispatch::Error::MESSAGE_SIZE)?;
-        let (cookie, port, group) = match event.destination {
-            Destination::Multicast(namespace, group) if namespace == net.id() => {
-                let group = match group {
-                    Multicast::Config => 0,
-                    Multicast::Scan => 1,
-                    Multicast::Regulatory => 2,
-                    Multicast::Mlme => 3,
-                };
-                (0, 0, group)
+        let group_index = |group| match group {
+            Multicast::Config => 0,
+            Multicast::Scan => 1,
+            Multicast::Regulatory => 2,
+            Multicast::Mlme => 3,
+        };
+        let (net, cookie, port, group) = match (event.destination, net) {
+            (Destination::Multicast(namespace, group), Some(net)) if namespace == net.id() => {
+                (net.ptr.as_ptr(), 0, 0, group_index(group))
             }
-            Destination::Unicast(socket) if socket.namespace == net.id() => {
-                (socket.incarnation.get(), socket.port.get(), -1)
+            (Destination::AllNamespaces(group), None) => {
+                (ptr::null_mut(), 0, 0, group_index(group))
             }
+            (Destination::Unicast(socket), Some(net)) if socket.namespace == net.id() => (
+                net.ptr.as_ptr(),
+                socket.incarnation.get(),
+                socket.port.get(),
+                -1,
+            ),
             _ => return Err(dispatch::Error::STALE),
         };
-        // SAFETY: C serializes publication with unregister; net owns a reference,
+        // SAFETY: C serializes publication with unregister. Non-null net
+        // owns a reference; null selects explicit all-namespace multicast.
         // C copies payload before returning and consumes its skb.
         let result = unsafe {
-            wireless_redox_genl_send(
-                net.ptr.as_ptr(),
-                cookie,
-                port,
-                0,
-                group,
-                payload.as_ptr(),
-                payload.len(),
-            )
+            wireless_redox_genl_send(net, cookie, port, 0, group, payload.as_ptr(), payload.len())
         };
         // Linux multicast without subscribers is not an owner failure.
         if group >= 0 && result == -3 {

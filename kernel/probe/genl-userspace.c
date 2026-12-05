@@ -66,7 +66,7 @@ struct packet {
 
 struct family {
 	uint16_t id;
-	uint32_t config;
+	uint32_t config, regulatory;
 };
 
 static struct message make_message(uint16_t family, uint8_t command, uint16_t flags)
@@ -313,6 +313,7 @@ static struct family lookup(int fd)
 			CHECK(ids[i] != ids[j]);
 	}
 	f.config = ids[0];
+	f.regulatory = ids[2];
 	return f;
 }
 
@@ -415,6 +416,21 @@ static void event(int fd, struct family f)
 	CHECK(read32(attr(h, NL80211_ATTR_WIPHY)) == 0);
 }
 
+static void regulatory_event(int fd, struct family f)
+{
+	struct packet p;
+	const struct nlmsghdr *h = single(fd, &p, 0);
+	CHECK(h->nlmsg_type == f.id && h->nlmsg_pid == 0 &&
+	      command(h) == NL80211_CMD_REG_CHANGE);
+	const unsigned char core = NL80211_REGDOM_SET_BY_CORE;
+	const unsigned char world = NL80211_REGDOM_TYPE_WORLD;
+	const struct nlattr *initiator = attr(h, NL80211_ATTR_REG_INITIATOR);
+	CHECK(initiator && attr_len(initiator) == 1 && !memcmp(attr_data(initiator), &core, 1));
+	const struct nlattr *type = attr(h, NL80211_ATTR_REG_TYPE);
+	CHECK(type && attr_len(type) == 1 && !memcmp(attr_data(type), &world, 1));
+	CHECK(!attr(h, NL80211_ATTR_REG_ALPHA2) && !attr(h, NL80211_ATTR_DFS_REGION));
+}
+
 static void dump_wiphy(int fd, struct family f, unsigned expected, bool split)
 {
 	struct message m = make_message(f.id, NL80211_CMD_GET_WIPHY, NLM_F_DUMP);
@@ -484,8 +500,12 @@ static void namespaces(struct family parent)
 		struct family f = lookup(fd);
 		CHECK(f.id == parent.id);
 		dump_wiphy(fd, f, 0, false);
+		int regulatory = open_netlink(0);
+		CHECK(!setsockopt(regulatory, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+				  &f.regulatory, sizeof(f.regulatory)));
 		protocol(fd, f, 0);
-		CHECK(!close(fd));
+		regulatory_event(regulatory, f);
+		CHECK(!close(regulatory) && !close(fd));
 		_exit(0);
 	}
 	wait_child(child);
@@ -560,7 +580,15 @@ static void exercise(void)
 	CHECK(((struct nlmsghdr *)p.data)->nlmsg_type == f.id);
 	CHECK(!close(abandoned));
 
+	int regulatory = open_netlink(0);
+	CHECK(!setsockopt(regulatory, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+			  &f.regulatory, sizeof(f.regulatory)));
 	namespaces(f);
+	/* The child protocol request emits to both network namespaces,
+	 * whereas the config subscriber must see no foreign wiphy. */
+	regulatory_event(regulatory, f);
+	no_message(regulatory);
+	CHECK(!close(regulatory));
 	no_message(subscriber);
 	CHECK(!close(subscriber) && !close(fd));
 }
