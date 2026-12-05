@@ -1205,17 +1205,19 @@ fn stale_ba_tickets_and_bar_cannot_release_new_association_state() -> Result<(),
     Ok(())
 }
 
-
 #[test]
 fn translated_delivery_uses_negotiated_control_port() -> Result<(), String> {
     let mut pairwise = Keys::new(SCOPE, false);
     let identity = install(&mut pairwise, Algorithm::Ccmp128, 0)?;
     let mut tables = table(&mut pairwise);
-    let spec = Spec { translated: true, ..Spec::native(1, 1) };
+    let spec = Spec {
+        translated: true,
+        ..Spec::native(1, 1)
+    };
     let custom = Policy {
         port: wireless_mac80211::rx_data::Port {
             protocol: 0x88b5,
-            authorized: false
+            authorized: false,
         },
         ..POLICY
     };
