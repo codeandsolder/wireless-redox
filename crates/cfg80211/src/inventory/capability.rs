@@ -45,6 +45,27 @@ pub enum Role {
 }
 
 impl Role {
+    /// Decode a supported interface type from its exact nl80211 value.
+    #[must_use]
+    pub const fn from_uapi(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Adhoc),
+            2 => Some(Self::Station),
+            3 => Some(Self::Ap),
+            4 => Some(Self::ApVlan),
+            6 => Some(Self::Monitor),
+            7 => Some(Self::Mesh),
+            8 => Some(Self::P2pClient),
+            9 => Some(Self::P2pGo),
+            10 => Some(Self::P2pDevice),
+            11 => Some(Self::Ocb),
+            12 => Some(Self::Nan),
+            13 => Some(Self::NanData),
+            14 => Some(Self::Pd),
+            _ => None,
+        }
+    }
+
     /// Exact nl80211 interface type bit.
     #[must_use]
     pub const fn bit(self) -> u16 {
@@ -60,7 +81,10 @@ impl Role {
     /// Interface types for which the shared frontend supports MLD links.
     #[must_use]
     pub const fn mld(self) -> bool {
-        matches!(self, Self::Station | Self::Ap)
+        matches!(
+            self,
+            Self::Station | Self::Ap | Self::P2pClient | Self::P2pGo
+        )
     }
 }
 
@@ -76,6 +100,8 @@ pub struct Common {
     pub features: u32,
     /// Native nl80211 extended feature bitmap.
     pub extended: [u64; 4],
+    /// Interface modes with independently qualified MLO support.
+    pub mlo_roles: u16,
     /// Maximum simultaneous MLD links, one for non-MLO hardware.
     pub max_links: u8,
     /// Whole-wiphy network namespace migration supported.
@@ -95,6 +121,7 @@ impl Common {
                 self.extended[2] & other.extended[2],
                 self.extended[3] & other.extended[3],
             ],
+            mlo_roles: self.mlo_roles & other.mlo_roles,
             max_links: if self.max_links < other.max_links {
                 self.max_links
             } else {
@@ -109,6 +136,13 @@ impl Common {
     pub const fn valid(self) -> bool {
         self.roles != 0
             && self.roles & !ROLE_MASK == 0
+            && self.mlo_roles & !self.roles == 0
+            && self.mlo_roles
+                & !(Role::Station.bit()
+                    | Role::Ap.bit()
+                    | Role::P2pClient.bit()
+                    | Role::P2pGo.bit())
+                == 0
             && self.max_links > 0
             && self.max_links <= 15
     }

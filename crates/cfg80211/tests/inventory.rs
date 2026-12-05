@@ -31,6 +31,7 @@ const fn common() -> Common {
         roles: ROLES,
         features: 0xff,
         extended: [u64::MAX; 4],
+        mlo_roles: Role::Station.bit() | Role::Ap.bit(),
         max_links: 15,
         netns: true,
     }
@@ -463,5 +464,82 @@ fn combination_budgets_are_shared_not_per_role() -> Result<(), Error> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn interface_change_keeps_old_registration_until_external_commit() -> Result<(), Error> {
+    let radios = [radio(RADIO, &[])];
+    let mut owner = authority()?;
+    let mut registry = owner.registry();
+    let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
+    let original = spec(1, Role::Station);
+    let id = iface(&mut registry, wiphy, original)?;
+    let replacement = InterfaceSpec {
+        role: Role::Ap,
+        address: [2, 3, 4, 5, 6, 7],
+        ..original
+    };
+    let activation = registry.start(id)?;
+    assert_eq!(
+        registry.begin_interface_change(id, replacement),
+        Err(Error::Busy)
+    );
+    registry.stop(activation)?;
+    registry.stopped_drained(activation)?;
+    assert_eq!(
+        registry.begin_interface_change(
+            id,
+            InterfaceSpec {
+                ifindex: None,
+                ..replacement
+            }
+        ),
+        Err(Error::Invalid)
+    );
+    let ticket = registry.begin_interface_change(id, replacement)?;
+    assert_eq!(registry.proposed_interface(ticket)?, replacement);
+    assert_eq!(registry.resolve(NS, selector(id))?.spec, original);
+    assert_eq!(registry.start(id), Err(Error::Busy));
+    assert_eq!(registry.begin_move(wiphy, nz(2)?), Err(Error::Busy));
+    registry.rollback_interface_restored(ticket)?;
+    let next = registry.begin_interface_change(id, replacement)?;
+    assert_ne!(ticket, next);
+    assert_eq!(registry.commit_interface_change(ticket), Err(Error::Stale));
+    registry.commit_interface_change(next)?;
+    assert_eq!(registry.resolve(NS, selector(id))?.spec, replacement);
+    let failure = registry.begin_interface_change(id, original)?;
+    registry.fence_failed_interface_change(failure)?;
+    assert_eq!(registry.resolve(NS, selector(id)), Err(Error::NotFound));
+    registry.retire_interface_drained(id)?;
+    Ok(())
+}
+
+#[test]
+fn role_values_and_mlo_qualification_are_explicit() -> Result<(), Error> {
+    for number in 0..=u8::MAX {
+        let decoded = Role::from_uapi(u32::from(number));
+        if let Some(role) = decoded {
+            assert_eq!(role as u8, number);
+            assert!(role.bit() & wireless_cfg80211::inventory::capability::ROLE_MASK != 0);
+        } else if number < 15 {
+            assert!(matches!(number, 0 | 5));
+        }
+    }
+    let mut member = radio(RADIO, &[]);
+    member.common.mlo_roles = Role::Ap.bit();
+    let radios = [member];
+    let mut owner = authority()?;
+    let mut registry = owner.registry();
+    let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
+    let station = iface(&mut registry, wiphy, spec(1, Role::Station))?;
+    let activation = registry.start(station)?;
+    registry.publish_start(activation)?;
+    assert_eq!(
+        registry.reserve_link(activation, link(LinkNumber::Mld(0), 1, None)),
+        Err(Error::Unsupported)
+    );
+    let legacy = registry.reserve_link(activation, link(LinkNumber::Legacy, 1, None))?;
+    registry.publish_link(legacy)?;
     Ok(())
 }

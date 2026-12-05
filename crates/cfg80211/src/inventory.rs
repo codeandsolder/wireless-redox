@@ -15,8 +15,10 @@ use core::num::{NonZeroU32, NonZeroU64};
 
 pub mod capability;
 mod channel;
+mod interface;
 use capability::{Combination, Common, Role, Usage};
 pub use channel::{ChangeTicket, ChannelConfig};
+pub use interface::InterfaceChangeTicket;
 
 /// Maximum IEEE MLD link ID plus one (the value 15 is reserved).
 pub const LINK_COUNT: u8 = 15;
@@ -373,6 +375,7 @@ pub struct Interface {
     activity: Activity,
     activation: Option<Activation>,
     staged_index: Option<NonZeroU32>,
+    reconfiguring: Option<interface::Reconfiguring>,
 }
 
 /// Opaque storage for an individual link registration.
@@ -733,6 +736,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             activity: Activity::Down,
             activation: None,
             staged_index: None,
+            reconfiguring: None,
         });
         Ok(id)
     }
@@ -972,7 +976,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         if self.open_interface(id)?.activity != Activity::Down {
             return Err(Error::State);
         }
-        if self.wiphy(id.wiphy)?.changing.is_some() {
+        if self.wiphy(id.wiphy)?.changing.is_some() || self.interface(id)?.reconfiguring.is_some() {
             return Err(Error::Busy);
         }
         let n = self.ii(id)?;
@@ -1095,7 +1099,10 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             LinkNumber::Legacy if spec.radio != i.spec.radio => Err(Error::Invalid),
             LinkNumber::Mld(n) if n >= LINK_COUNT => Err(Error::Invalid),
             LinkNumber::Mld(_)
-                if !i.spec.role.mld() || profile.common().is_none_or(|c| c.max_links <= 1) =>
+                if !i.spec.role.mld()
+                    || profile
+                        .common()
+                        .is_none_or(|c| c.mlo_roles & i.spec.role.bit() == 0) =>
             {
                 Err(Error::Unsupported)
             }
@@ -1298,12 +1305,12 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         if w.changing.is_some() {
             return Err(Error::Busy);
         }
-        if self
-            .interfaces
-            .iter()
-            .flatten()
-            .any(|i| i.id.wiphy == id && (i.phase != Phase::Live || i.activity != Activity::Down))
-        {
+        if self.interfaces.iter().flatten().any(|i| {
+            i.id.wiphy == id
+                && (i.phase != Phase::Live
+                    || i.activity != Activity::Down
+                    || i.reconfiguring.is_some())
+        }) {
             return Err(Error::Busy);
         }
         let n = self.wi(id)?;
@@ -1407,6 +1414,26 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             i.staged_index = None;
         }
         self.wiphys[n].as_mut().ok_or(Error::Stale)?.moving = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Generations, WiphyId};
+
+    #[test]
+    fn identity_sources_stop_instead_of_wrapping() -> Result<(), Error> {
+        let mut generations = Generations {
+            next_wiphy: i32::MAX as u32 - 1,
+            serial: u64::MAX - 1,
+        };
+        assert_eq!(generations.wiphy()?, WiphyId(i32::MAX as u32 - 1));
+        assert_eq!(generations.wiphy(), Err(Error::Exhausted));
+        assert_eq!(generations.wiphy(), Err(Error::Exhausted));
+        assert_eq!(generations.serial()?.get(), u64::MAX);
+        assert_eq!(generations.serial(), Err(Error::Exhausted));
+        assert_eq!(generations.serial(), Err(Error::Exhausted));
         Ok(())
     }
 }
