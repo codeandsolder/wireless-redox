@@ -11,7 +11,7 @@ use core::{
     ptr::{self, NonNull},
 };
 use kernel::{
-    alloc::{KBox, flags::GFP_KERNEL},
+    alloc::{KBox, KVVec, flags::GFP_KERNEL},
     error::{Result, to_result},
 };
 use wireless_cfg80211::{
@@ -24,6 +24,7 @@ use wireless_cfg80211::{
         Multicast,
         decoder::{self, ACK_TEXT_LEN, AckText, Diagnostic, Features, INDEX_LEN, PolicyRef},
     },
+    runtime::connection::Transport,
 };
 
 #[repr(C)]
@@ -58,6 +59,7 @@ unsafe extern "C" {
     fn wireless_redox_genl_initial_net(cookie: *mut u64) -> *mut c_void;
     fn wireless_redox_genl_net_get(net: *mut c_void);
     fn wireless_redox_genl_net_put(net: *mut c_void);
+    fn wireless_redox_genl_clear(bytes: *mut u8, len: usize);
     fn wireless_redox_genl_send(
         net: *mut c_void,
         cookie: u64,
@@ -195,10 +197,44 @@ impl Drop for Net {
     }
 }
 
+/// Retained exact request bytes with their original namespace reference.
+/// Credentials/IEs never outlive their allocation and no skb/extack pointer
+/// crosses the callback boundary.
+pub(crate) struct RequestBuffer {
+    bytes: KVVec<u8>,
+    net: Net,
+}
+
+impl AsRef<[u8]> for RequestBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl RequestBuffer {
+    pub(crate) const fn namespace(&self) -> &Net {
+        &self.net
+    }
+}
+
+impl Drop for RequestBuffer {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique initialized allocation, never exposed
+        // to DMA. The kernel's explicit erase cannot be optimized away.
+        unsafe {
+            wireless_redox_genl_clear(self.bytes.as_mut_ptr(), self.bytes.len());
+        }
+    }
+}
+
 /// Caller-owned heap scratch, allocated before taking runtime owner locks.
 pub(crate) struct Scratch(KBox<[u32; INDEX_LEN]>);
 
 impl Scratch {
+    pub(crate) fn index_mut(&mut self) -> &mut [u32; INDEX_LEN] {
+        &mut self.0
+    }
+
     fn new() -> Result<Self> {
         let mut storage = KBox::<[u32; INDEX_LEN]>::new_uninit(GFP_KERNEL)?;
         // SAFETY: zero is a valid u32; initialize the entire allocation
@@ -261,6 +297,30 @@ impl<'a> Request<'a> {
             crda: self.view.features & 2 != 0,
             testmode: self.view.features & 4 != 0,
         }
+    }
+
+    /// Transfer the exact checked transport context and a single owned
+    /// immutable copy of the asynchronous request payload. The kernel
+    /// callback only lends its skb; data-plane packet ownership is separate.
+    /// Allocate before taking the runtime owner lock. On drop erase the
+    /// retained credential bytes and release the namespace reference.
+    pub(crate) fn retain(&self) -> dispatch::Result<(Transport, RequestBuffer)> {
+        let mut bytes = KVVec::with_capacity(self.payload.len(), GFP_KERNEL)
+            .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        bytes
+            .extend_from_slice(self.payload, GFP_KERNEL)
+            .map_err(|_| dispatch::Error::NO_MEMORY)?;
+        Ok((
+            Transport {
+                context: self.context(),
+                features: self.features(),
+                flags: self.view.flags,
+            },
+            RequestBuffer {
+                bytes,
+                net: self.namespace(),
+            },
+        ))
     }
 
     fn report(
