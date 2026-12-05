@@ -4,10 +4,10 @@ use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 use wireless_mac80211::ap::{
     Aid, BeaconIdentity, BeaconOwner, Error, GroupOwner,
     buffer::{
-        Class, Counts, Kind, Limits, OwnerId, OwnerSlot, PacketSlot, Pool, QueueId, Removed,
-        expired, expiry_ticks,
+        Class, Counts, Kind, Limits, OwnerId, OwnerSlot, PacketSlot, Pool, QueueId, expired,
+        expiry_ticks,
     },
-    lifecycle::{AccessPoint, Configuration, LinkId, Outcome, Role},
+    lifecycle::{AccessPoint, ApLink, Configuration, LinkId, Outcome, Role},
     power_save::Ac,
 };
 
@@ -31,22 +31,20 @@ fn radio<P: core::fmt::Debug>(normal: usize, filtered: usize) -> Result<Radio<P>
 }
 
 fn station<P: core::fmt::Debug>(pool: &mut Radio<P>, n: u16) -> Result<OwnerId, String> {
-    let mut storage = vec![None; usize::from(n)];
-    let mut ap = check(AccessPoint::<(), ()>::new(
-        NonZeroU64::MIN,
+    let storage = vec![None; usize::from(n)];
+    let links: [Option<ApLink<(), ()>>; 0] = [];
+    let mut ap = check(AccessPoint::new(
+        NonZeroU64::new(u64::from(n) + 32).ok_or("interface")?,
         Role::Ap,
-        &mut storage,
+        storage,
+        links,
     ))?;
     check(pool.register(Kind::Station(check(ap.associate(check(Aid::new(n))?))?)))
 }
 
 fn group_id(interface: NonZeroU64, link_number: u8) -> Result<BeaconIdentity, String> {
-    let mut associations = [];
-    let mut ap = check(AccessPoint::<(), ()>::new(
-        interface,
-        Role::Ap,
-        &mut associations,
-    ))?;
+    let links: [Option<ApLink<(), ()>>; 1] = [None];
+    let mut ap = check(AccessPoint::new(interface, Role::Ap, [], links))?;
     let link = check(ap.add_link(check(LinkId::new(link_number))?))?;
     let link = check(ap.link_mut(link))?;
     let ticket = check(link.start(Configuration {
@@ -133,7 +131,7 @@ fn held_slots_survive_pressure_rollback_and_reused_owner() -> Result<(), String>
         reserved.push(check(pool.reserve(q))?.ok_or("reservation")?.into_parts());
     }
     let (a, ar) = reserved[0];
-    let (b, br) = reserved[1];
+    let (_b, br) = reserved[1];
     let (c, cr) = reserved[2];
     let (d, dr) = reserved[3];
     assert_eq!(check(pool.counts(q))?, Counts { queued: 0, held: 4 });
