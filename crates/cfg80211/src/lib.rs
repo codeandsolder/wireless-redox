@@ -9,6 +9,7 @@ pub mod nl80211;
 pub mod dispatch;
 pub mod endpoint;
 pub mod inventory;
+pub mod runtime;
 
 pub mod scan;
 

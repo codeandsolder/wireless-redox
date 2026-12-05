@@ -45,8 +45,28 @@ pub struct Crypto<'a> {
     pub mfp: u32,
     /// Negotiated control-port transport and admission policy.
     pub port: ControlPort,
+    /// Request for qualified 802.1X four-way handshake offload.
+    pub handshake_1x: bool,
     /// Optional PMK for qualified offload.
     pub pmk: Option<Secret<'a>>,
+}
+
+impl Crypto<'_> {
+    /// Whether this request requires protected ordinary data.
+    #[must_use = "do not admit clear data for a protected connection"]
+    pub fn requires_protection(self) -> bool {
+        self.privacy
+            || self.wpa_versions != 0
+            || self.group.is_some()
+            || self.pairwise.iter().next().is_some()
+            || self.akms.iter().next().is_some()
+    }
+
+    /// Whether association must wait for actual controlled-port authorization.
+    #[must_use = "derive MLME admission from the same requested security"]
+    pub fn requires_authorization(self) -> bool {
+        self.port.controlled || self.handshake_1x || self.requires_protection()
+    }
 }
 
 fn suites<'a>(attrs: &Request<'a, '_>, id: u16, supported: &[u32]) -> Result<Suites<'a>> {
@@ -108,6 +128,7 @@ pub(super) fn crypto<'a>(attrs: &Request<'a, '_>, limits: Limits<'_>) -> Result<
             },
             no_encrypt: attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT),
         },
+        handshake_1x: attrs.flag(u::NL80211_ATTR_WANT_1X_4WAY_HS),
         pmk: attrs.secret(u::NL80211_ATTR_PMK),
     })
 }
@@ -177,6 +198,29 @@ pub struct Connect<'a> {
     pub local_state_change: bool,
 }
 
+/// Translate an accepted nl80211 authentication selector to the IEEE wire algorithm.
+///
+/// # Errors
+/// Invalid or unsupported numeric selector.
+pub(crate) const fn algorithm_from_uapi(
+    value: u32,
+) -> Result<wireless_mac80211::mlme::policy::Algorithm> {
+    use wireless_mac80211::mlme::policy::Algorithm;
+    Ok(match value {
+        0 => Algorithm::OPEN,
+        1 => Algorithm::SHARED,
+        2 => Algorithm::FT,
+        3 => Algorithm::from_wire(128),
+        4 => Algorithm::SAE,
+        5 => Algorithm::from_wire(4),
+        6 => Algorithm::from_wire(5),
+        7 => Algorithm::from_wire(6),
+        8 => Algorithm::EPPKE,
+        9 => Algorithm::IEEE8021X,
+        _ => return Err(Error::INVALID),
+    })
+}
+
 impl<'a> Connect<'a> {
     /// Translate the original `AUTHENTICATE` UAPI algorithm and `AUTH_DATA`
     /// into wire fields. Separate request IEs stay borrowed and are appended
@@ -184,26 +228,11 @@ impl<'a> Connect<'a> {
     /// # Errors
     /// Unsupported algorithm, inconsistent or truncated authentication data.
     pub fn authentication(&self) -> Result<wireless_mac80211::mlme::wire::Auth<'a>> {
-        use wireless_mac80211::mlme::{
-            policy::{self, Algorithm},
-            wire::Auth,
-        };
+        use wireless_mac80211::mlme::{policy, wire::Auth};
         if self.mode != Mode::Authenticate {
             return Err(Error::INVALID);
         }
-        let algorithm = match self.auth.ok_or(Error::INVALID)? {
-            0 => Algorithm::OPEN,
-            1 => Algorithm::SHARED,
-            2 => Algorithm::FT,
-            3 => Algorithm::from_wire(128),
-            4 => Algorithm::SAE,
-            5 => Algorithm::from_wire(4),
-            6 => Algorithm::from_wire(5),
-            7 => Algorithm::from_wire(6),
-            8 => Algorithm::EPPKE,
-            9 => Algorithm::IEEE8021X,
-            _ => return Err(Error::INVALID),
-        };
+        let algorithm = algorithm_from_uapi(self.auth.ok_or(Error::INVALID)?)?;
         let needs_data = matches!(algorithm.wire(), 3..=6 | 8 | 9);
         let (transaction, status, data) = match self.auth_data {
             Some(data) if needs_data => {
@@ -355,7 +384,7 @@ fn selection<'a>(attrs: &Request<'a, '_>, mlo: bool) -> Result<BssSelection<'a>>
     })
 }
 
-pub(super) fn connect<'a>(
+pub(crate) fn connect<'a>(
     attrs: &Request<'a, '_>,
     target: Target,
     limits: Limits<'_>,

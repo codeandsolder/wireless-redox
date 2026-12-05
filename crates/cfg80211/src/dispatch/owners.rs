@@ -264,7 +264,7 @@ impl<T> ScanLane<T> {
     }
 }
 
-const fn mlme_error(error: mlme::Error) -> Error {
+pub(crate) const fn mlme_error(error: mlme::Error) -> Error {
     match error {
         mlme::Error::Down => Error::DOWN,
         mlme::Error::Busy => Error::BUSY,
@@ -295,10 +295,7 @@ fn selected(request: &station::Connect<'_>, topology: &mlme::topology::Target) -
 }
 
 fn security(request: &station::Connect<'_>) -> mlme::Security {
-    if request.crypto.port.controlled
-        || request.crypto.privacy
-        || request.crypto.akms.iter().next().is_some()
-    {
+    if request.crypto.requires_authorization() {
         mlme::Security::Controlled
     } else {
         mlme::Security::Open
@@ -414,10 +411,22 @@ pub fn connect<P: ProfileSource>(
         {
             return Err(Error::INVALID);
         }
-    } else if matches!(selection.authentication, mlme::AuthOwner::External(_))
-        && !(request.socket_owner && request.external_auth)
-    {
-        return Err(Error::INVALID);
+    } else {
+        if let Some(auth) = request.auth {
+            let algorithm = station::algorithm_from_uapi(auth)?;
+            match selection.authentication {
+                mlme::AuthOwner::Open if !algorithm.native_open() => return Err(Error::INVALID),
+                mlme::AuthOwner::External(actual) if actual != algorithm => {
+                    return Err(Error::INVALID);
+                }
+                _ => (),
+            }
+        }
+        if matches!(selection.authentication, mlme::AuthOwner::External(_))
+            && !(request.socket_owner && request.external_auth)
+        {
+            return Err(Error::INVALID);
+        }
     }
     let ssid = mlme::Ssid::new(request.bss.ssid).ok_or(Error::INVALID)?;
     let native = mlme::Request {
@@ -673,7 +682,7 @@ pub fn external_auth<P: ProfileSource>(
         .map_err(mlme_error)
 }
 
-const fn ap_error(error: mac_ap::Error) -> Error {
+pub(crate) const fn ap_error(error: mac_ap::Error) -> Error {
     match error {
         mac_ap::Error::State | mac_ap::Error::Busy => Error::BUSY,
         mac_ap::Error::Stale => Error::STALE,

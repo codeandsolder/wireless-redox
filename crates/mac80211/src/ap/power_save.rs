@@ -226,6 +226,7 @@ pub struct StationPolicy {
 struct ActiveService {
     service: Service,
     phase: ServicePhase,
+    external: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -391,6 +392,18 @@ impl Station {
     #[must_use = "qualify the original station registration"]
     pub const fn owner(&self) -> OwnerId {
         self.owner
+    }
+
+    /// Exact AP association served by this original arena registration.
+    #[must_use = "route TIM and station events by exact association"]
+    pub const fn association(&self) -> Association {
+        self.peer
+    }
+
+    /// Actual last admitted sleep state, not inferred from queue occupancy.
+    #[must_use = "use actual peer sleep evidence"]
+    pub const fn asleep(&self) -> bool {
+        self.asleep
     }
 
     /// Change the station sleep state. Existing packets remain owned; wake
@@ -630,22 +643,7 @@ impl Station {
         }
         pool.preflight_reservations(self.owner, 0)?;
         pool.validate_held(self.owner, 0)?;
-        let (eligible, limit) = match trigger {
-            Trigger::Poll => (
-                if self.delivery.0 == 15 {
-                    15
-                } else {
-                    !self.delivery.0 & 15
-                },
-                1,
-            ),
-            Trigger::Uapsd(ac) => {
-                if self.delivery.0 & (1 << ac.index()) == 0 {
-                    return Err(Error::AccessCategories);
-                }
-                (self.delivery.0, self.max_service.limit())
-            }
-        };
+        let (eligible, limit) = self.eligibility(trigger)?;
         let serial = self.serial.checked_add(1).ok_or(Error::Exhausted)?;
         let ticket = ServiceTicket {
             peer: self.peer,
@@ -662,18 +660,44 @@ impl Station {
         self.service = Some(ActiveService {
             service,
             phase: ServicePhase::Reserved,
+            external: self.external_eligible(eligible),
         });
         Ok(service)
     }
 
-    fn select<P>(
+    const fn eligibility(&self, trigger: Trigger) -> Result<(u8, usize), Error> {
+        Ok(match trigger {
+            Trigger::Poll => (
+                if self.delivery.0 == 15 {
+                    15
+                } else {
+                    !self.delivery.0 & 15
+                },
+                1,
+            ),
+            Trigger::Uapsd(ac) => {
+                if self.delivery.0 & (1 << ac.index()) == 0 {
+                    return Err(Error::AccessCategories);
+                }
+                (self.delivery.0, self.max_service.limit())
+            }
+        })
+    }
+
+    fn external_eligible(&self, eligible: u8) -> u16 {
+        let tids = Ac::ORDER
+            .iter()
+            .filter(|ac| eligible & (1 << ac.index()) != 0)
+            .fold(0, |mask, ac| mask | ac.tids());
+        (self.driver_tids | self.txq_tids) & tids
+    }
+
+    fn choose<P>(
         &self,
-        pool: &mut Pool<P, impl Storage<OwnerSlot>, impl Storage<PacketSlot<P>>>,
+        pool: &Pool<P, impl Storage<OwnerSlot>, impl Storage<PacketSlot<P>>>,
         eligible: u8,
         limit: usize,
         trigger: Trigger,
-        ticket: ServiceTicket,
-        output: &mut [Option<ServicePacket<P>>],
     ) -> Result<Response, Error> {
         let external = self.driver_tids | self.txq_tids;
         let mut external_selected = 0;
@@ -713,6 +737,28 @@ impl Station {
                 tid: null_tid.ok_or(Error::State)?,
             });
         }
+        Ok(Response::Host {
+            count: host_count,
+            more_data: false,
+        })
+    }
+
+    fn select<P>(
+        &self,
+        pool: &mut Pool<P, impl Storage<OwnerSlot>, impl Storage<PacketSlot<P>>>,
+        eligible: u8,
+        limit: usize,
+        trigger: Trigger,
+        ticket: ServiceTicket,
+        output: &mut [Option<ServicePacket<P>>],
+    ) -> Result<Response, Error> {
+        let response = self.choose(pool, eligible, limit, trigger)?;
+        let Response::Host {
+            count: host_count, ..
+        } = response
+        else {
+            return Ok(response);
+        };
         let slots = output.get_mut(..host_count).ok_or(Error::Buffer)?;
         if slots.iter().any(Option::is_some) {
             return Err(Error::Buffer);
@@ -763,7 +809,8 @@ impl Station {
     /// Null. Hold serialization through producer update and commit/rollback.
     ///
     /// # Errors
-    /// Stale ticket or service no longer reserved.
+    /// Stale ticket, closed service or changed queue/header policy. A Busy
+    /// result leaves the batch reserved for cancellation and reselection.
     pub fn arm_service<P>(
         &mut self,
         pool: &Pool<P, impl Storage<OwnerSlot>, impl Storage<PacketSlot<P>>>,
@@ -775,6 +822,27 @@ impl Station {
         }
         pool.preflight_reservations(self.owner, 0)?;
         pool.validate_held(self.owner, service.host_count())?;
+        let (eligible, limit) = self.eligibility(service.trigger)?;
+        let current = match service.response {
+            Response::Host { count, .. } => {
+                if self
+                    .service
+                    .is_none_or(|active| active.external != self.external_eligible(eligible))
+                {
+                    return Err(Error::Busy);
+                }
+                Response::Host {
+                    count,
+                    more_data: self.host_mask(pool, false)?.0 & eligible != 0,
+                }
+            }
+            _ => self.choose(pool, eligible, limit, service.trigger)?,
+        };
+        // Headers may already be staged. Never silently change the original
+        // service policy; return every original owner on cancel and reselect.
+        if current != service.response {
+            return Err(Error::Busy);
+        }
         if let Some(active) = self.service.as_mut() {
             active.phase = ServicePhase::Armed;
         }
