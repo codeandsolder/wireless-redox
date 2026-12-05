@@ -28,6 +28,7 @@ use wireless_mac80211::{
     rx_security::{KeyTables, Keys, Scope},
 };
 use wireless_mt7925::{
+    key::local,
     mac_rx::{self, Metadata},
     mac_txs::Status,
     rx::PacketKind,
@@ -38,8 +39,9 @@ use wireless_mt7925::{
     },
     rx_normalize::{self, Format},
     session::Epoch,
-    station::{Kind, Phase, Record},
+    station::{BSS_COUNT, Kind, Phase, Record},
     status::{STATION_COUNT, Station},
+    tx_admission::{OwnerContext, PeerContext},
 };
 
 use super::{
@@ -108,6 +110,7 @@ impl<T> AsMut<[T]> for Storage<T> {
 
 type Table = KBox<Keys<Material>>;
 pub(crate) type Lease = KeyLease<Table>;
+pub(crate) type LocalLease = local::Lease<Table>;
 pub(crate) type Ba = Software<Complete, KVVec<Slot<Complete>>>;
 type NativePeer =
     Peer<Table, Storage<Option<LinkState<Table>>>, Storage<Lane<Complete, KVVec<Slot<Complete>>>>>;
@@ -126,6 +129,7 @@ pub(crate) enum Failure {
     Station(super::mt7925_station::Failure),
     Dispatch(rx_dispatch::Error),
     Session(wireless_mac80211::rx_ba::SessionError),
+    LocalKey(wireless_mt7925::key::Error),
 }
 
 impl From<Error> for Failure {
@@ -285,6 +289,7 @@ struct State {
     serial: u64,
     armed: Option<u64>,
     peers: KVVec<PeerEntry>,
+    groups: [Option<local::Group<Table>>; BSS_COUNT as usize],
     inactivity: KVVec<Inactivity>,
 }
 
@@ -434,7 +439,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             pin_init!(Self {
                 epoch, mailbox, stations, delivery, limits,
                 gate <- kernel::new_mutex!((), "mt7925-association-publication"),
-                state <- kernel::new_mutex!(State { closed: false, serial: 0, armed: None, peers, inactivity }, "mt7925-association-state"),
+                state <- kernel::new_mutex!(State { closed: false, serial: 0, armed: None, peers, groups: core::array::from_fn(|_| None), inactivity }, "mt7925-association-state"),
                 work <- kernel::new_delayed_work!("mt7925-association-timer"),
             }),
             GFP_KERNEL,
@@ -470,6 +475,143 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             // the already-pending gap or fragment timer.
             reschedule(this.clone(), msecs_to_jiffies(delay));
         }
+    }
+
+    /// Keep the association revision and peer policy stable across the
+    /// checked TX stage or doorbell. The station operation gate must be
+    /// acquired first, before this gate and the station registry.
+    pub(super) fn with_tx<R>(
+        &self,
+        operation: impl FnOnce(&mut dyn FnMut(Station) -> Option<OwnerContext>) -> R,
+    ) -> R {
+        let _gate = self.gate.lock();
+        let mut state = self.state.lock();
+        let admitted = self.admitted(&state);
+        operation(&mut |station| {
+            if !admitted {
+                return None;
+            }
+            if let Some(group) = state
+                .groups
+                .iter()
+                .flatten()
+                .find(|group| group.interface() == station)
+            {
+                return Some(OwnerContext::Group {
+                    interface: station,
+                    key: group.current(),
+                });
+            }
+            let entry = state
+                .peers
+                .iter_mut()
+                .find(|entry| entry.owner.stations().any(|id| id == station))?;
+            entry.owner.with_link(station, |link, policy, keys| {
+                OwnerContext::Peer(PeerContext {
+                    link,
+                    policy,
+                    key: keys.pairwise.as_deref().and_then(local::live),
+                })
+            })
+        })
+    }
+
+    /// Reserve the original local transmit GTK owner before opening the BSS.
+    #[inline(never)]
+    pub(crate) fn attach_local_group(
+        &self,
+        interface: Station,
+    ) -> core::result::Result<(), Failure> {
+        let _gate = self.gate.lock();
+        let mut state = self.state.lock();
+        if !self.admitted(&state) {
+            return Err(EPIPE.into());
+        }
+        let group = self
+            .stations
+            .encode(|registry| {
+                let record = registry
+                    .record(interface)
+                    .map_err(wireless_mt7925::key::Error::from)?;
+                let Kind::Interface { bss } = record.kind else {
+                    return Err(wireless_mt7925::key::Error::Inventory);
+                };
+                Ok(bss)
+            })
+            .map_err(Failure::LocalKey)?;
+        let slot = &mut state.groups[usize::from(group)];
+        if slot.is_some() {
+            return Err(EBUSY.into());
+        }
+        let keys = table(local::scope(interface), false)?;
+        *slot = Some(
+            self.stations
+                .encode(|registry| local::Group::new(registry, interface, keys))
+                .map_err(Failure::LocalKey)?,
+        );
+        Ok(())
+    }
+
+    /// Transfer the exact local key table only while its BSS is quiesced.
+    pub(crate) fn take_local_group(
+        &self,
+        interface: Station,
+    ) -> core::result::Result<LocalLease, Failure> {
+        let _gate = self.gate.lock();
+        let mut state = self.state.lock();
+        if !self.admitted(&state) {
+            return Err(EPIPE.into());
+        }
+        let group = state
+            .groups
+            .iter_mut()
+            .flatten()
+            .find(|group| group.interface() == interface)
+            .ok_or(ENOENT)?;
+        self.stations
+            .encode(|registry| group.take(registry))
+            .map_err(Failure::LocalKey)
+    }
+
+    /// Return the original table even after device closure.
+    pub(crate) fn restore_local_group(
+        &self,
+        lease: LocalLease,
+    ) -> core::result::Result<(), LocalLease> {
+        let _gate = self.gate.lock();
+        let mut state = self.state.lock();
+        let Some(group) = state
+            .groups
+            .iter_mut()
+            .flatten()
+            .find(|group| group.interface() == lease.interface())
+        else {
+            return Err(lease);
+        };
+        group.restore(lease)
+    }
+
+    /// Drop key storage only after retirement and before releasing the WCID.
+    pub(crate) fn retire_local_group(
+        &self,
+        interface: Station,
+    ) -> core::result::Result<(), Failure> {
+        let _gate = self.gate.lock();
+        let mut state = self.state.lock();
+        let slot = state
+            .groups
+            .iter_mut()
+            .find(|slot| {
+                slot.as_ref()
+                    .is_some_and(|group| group.interface() == interface)
+            })
+            .ok_or(ENOENT)?;
+        let group = slot.as_ref().ok_or(ENOENT)?;
+        self.stations
+            .encode(|registry| group.can_retire(registry))
+            .map_err(Failure::LocalKey)?;
+        *slot = None;
+        Ok(())
     }
 
     /// Mint a nonreusable peer identity before reserving any WCIDs.
@@ -757,9 +899,11 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             let _gate = self.gate.lock();
             let mut state = self.state.lock();
             state.closed = true;
-            let returned = state.peers.iter().all(|entry| entry.owner.keys_returned());
+            let returned = state.peers.iter().all(|entry| entry.owner.keys_returned())
+                && state.groups.iter().flatten().all(local::Group::returned);
             if returned {
                 state.peers.clear();
+                state.groups.fill_with(|| None);
             }
             returned
         };

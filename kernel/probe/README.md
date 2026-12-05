@@ -191,11 +191,12 @@ required before a coherent allocation can be released.
 
 The MT7925 diagnostic also instantiates the complete binding, including
 the real command/RX/TX/status owners, shared association and deadline
-worker, acknowledged key and multi-link BA control, firmware request,
+worker, acknowledged key and multi-link BA control, local GTK leases,
+checked TX staging and producer publication, firmware request,
 IRQ registration, probe lifecycle and fenced retirement. Retained function pointers force
 code generation; these diagnostic callbacks are not a production MAC and
 are never invoked. The portable lifecycle failure matrix runs in host CI.
-Production PCI driver registration, upper MLME and TX RF admission,
+Production PCI driver registration, upper MLME and off-channel RF arbitration,
 non-fallible unbind failure handling and physical qualification remain.
 
 Both MT7925 objects emit LLVM stack-size metadata. After building, inspect

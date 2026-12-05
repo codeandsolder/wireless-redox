@@ -682,3 +682,6 @@ fn installed_firmware_country_transaction() -> Result<(), String> {
 
 #[path = "offchannel.rs"]
 mod offchannel_tests;
+
+#[path = "regulatory/tx_admission.rs"]
+mod tx_admission;

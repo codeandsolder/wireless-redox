@@ -234,6 +234,13 @@ impl Context {
         self.offchannel.progress(&self.radio) == offchannel::Progress::Idle
     }
 
+    pub(crate) fn home_tx_allowed(&self) -> bool {
+        matches!(
+            self.offchannel.progress(&self.radio),
+            offchannel::Progress::Idle | offchannel::Progress::Configured(_)
+        )
+    }
+
     pub(crate) fn receive_filter(&self) -> Option<filter::Applied> {
         self.receive_filter.lock().applied()
     }
@@ -399,6 +406,9 @@ impl Context {
         }
         // Submit the selected runtime preference explicitly rather than
         // inheriting an unknown firmware boot default.
+        self.boot
+            .initialize_basic_rates(&mut ControlPlane::port(&self.control))
+            .map_err(Failure::Boot)?;
         self.set_deep_sleep(engine, self.sleep_policy.desired())?;
         let (_, ram) = self.images.parsed().map_err(Failure::Image)?;
         let config = engine
@@ -441,7 +451,7 @@ impl Context {
     /// Reserve an immediate scan using the same radio and event owner
     /// as the installed command rings. The registry callback runs only
     /// during preparation, before the MCU command can sleep.
-    pub(crate) fn start_scan<E: Observer, S: ReceiveSink, D, F, T, C>(
+    pub(crate) fn start_scan<E: Observer, S: ReceiveSink, D: DataTx, F, T, C>(
         &mut self,
         engine: &Engine<EventRouter<E>, S, D, F>,
         stations: &super::mt7925_station::Stations<T, C>,
@@ -455,6 +465,7 @@ impl Context {
         if !self.ready_for(target.station.epoch) {
             return Err(Failure::Kernel(ENODEV));
         }
+        engine.check_data_idle().map_err(Failure::Kernel)?;
         self.allow_other_beacons(engine)?;
         let radio = &self.radio;
         Controller::start(
@@ -512,7 +523,7 @@ impl Context {
 
     /// Enable the already configured scan. A failed unpublished enable
     /// leaves the original ticket available for retry or explicit stop.
-    pub(crate) fn enable_scheduled<E: Observer, S: ReceiveSink, D, F, T, C>(
+    pub(crate) fn enable_scheduled<E: Observer, S: ReceiveSink, D: DataTx, F, T, C>(
         &mut self,
         engine: &Engine<EventRouter<E>, S, D, F>,
         stations: &super::mt7925_station::Stations<T, C>,
@@ -525,6 +536,7 @@ impl Context {
         if !self.ready_for(ticket.epoch()) {
             return Err(Failure::Kernel(ENODEV));
         }
+        engine.check_data_idle().map_err(Failure::Kernel)?;
         self.allow_other_beacons(engine)?;
         Controller::enable(&self.offchannel, engine, |owner, scratch| {
             stations.encode(|registry| {
@@ -557,7 +569,7 @@ impl Context {
 
     /// Request channel privilege for the exact primary and optional
     /// subordinate interface incarnations.
-    pub(crate) fn start_roc<E: Observer, S: ReceiveSink, D, F, T, C>(
+    pub(crate) fn start_roc<E: Observer, S: ReceiveSink, D: DataTx, F, T, C>(
         &mut self,
         engine: &Engine<EventRouter<E>, S, D, F>,
         stations: &super::mt7925_station::Stations<T, C>,
@@ -571,6 +583,7 @@ impl Context {
             return Err(Failure::Kernel(ENODEV));
         }
         let caps = self.inventory.ok_or(Failure::Kernel(ENODEV))?.capabilities;
+        engine.check_data_idle().map_err(Failure::Kernel)?;
         self.allow_other_beacons(engine)?;
         let radio = &self.radio;
         Controller::start(
@@ -595,7 +608,7 @@ impl Context {
 
     /// Program the complete country, channel and power configuration
     /// using the retained original firmware and preallocated workspace.
-    pub(crate) fn apply_regulatory<EV: Events, S: ReceiveSink, T, F>(
+    pub(crate) fn apply_regulatory<EV: Events, S: ReceiveSink, T: DataTx, F>(
         &mut self,
         engine: &Engine<EV, S, T, F>,
         policy: regulatory::Policy<'_>,
@@ -606,6 +619,7 @@ impl Context {
         if self.offchannel.progress(&self.radio) != offchannel::Progress::Idle {
             return Err(Failure::Kernel(EBUSY));
         }
+        engine.check_data_idle().map_err(Failure::Kernel)?;
         self.allow_other_beacons(engine)?;
         let inventory = self.inventory.ok_or(Failure::Kernel(ENODEV))?;
         let (_, ram) = self.images.parsed().map_err(Failure::Image)?;

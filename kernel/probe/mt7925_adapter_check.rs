@@ -247,13 +247,14 @@ mod lifecycle_check {
         live: &Live<'_>,
         packet: mt7925_mac::Packet<()>,
         policy: mt7925_status::ReportPolicy,
+        key: Option<wireless_mac80211::rx_security::Identity>,
+        grants: &[wireless_mt7925::tx_admission::Grant],
     ) -> core::result::Result<token::Ticket, mt7925_mac::SubmitFailure<()>> {
-        live.tx
-            .stage_mac(live.context.resources.device(), packet, policy)
+        live.stage_mac(packet, policy, key, grants)
     }
 
     fn publish(live: &Live<'_>) -> core::result::Result<usize, tx::Error<Error>> {
-        live.tx.publish()
+        live.publish_tx()
     }
 
     unsafe fn suspend(live: &mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> {
@@ -302,6 +303,40 @@ mod lifecycle_check {
         // must supply the original physical old-event fence.
         unsafe { live.activate_link_after_fence(station) }
     }
+    #[used]
+    static ATTACH_GROUP: fn(
+        &Live<'_>,
+        status::Station,
+    ) -> core::result::Result<(), mt7925_association::Failure> =
+        |live, interface| live.association.attach_local_group(interface);
+    #[used]
+    static TAKE_GROUP: fn(
+        &Live<'_>,
+        status::Station,
+    ) -> core::result::Result<
+        mt7925_association::LocalLease,
+        mt7925_association::Failure,
+    > = |live, interface| live.association.take_local_group(interface);
+    #[used]
+    static RESTORE_GROUP: fn(
+        &Live<'_>,
+        mt7925_association::LocalLease,
+    ) -> core::result::Result<(), mt7925_association::LocalLease> =
+        |live, lease| live.association.restore_local_group(lease);
+    #[used]
+    static PROGRAM_GROUP: fn(
+        &Live<'_>,
+        &mut mt7925_association::LocalLease,
+        wireless_mac80211::rx_security::Operation,
+        wireless_mt7925::key::Binding,
+    ) -> core::result::Result<(), mt7925_device::Failure> =
+        |live, lease, operation, binding| live.program_local_group_key(lease, operation, binding);
+    #[used]
+    static RETIRE_GROUP: fn(
+        &Live<'_>,
+        status::Station,
+    ) -> core::result::Result<(), mt7925_association::Failure> =
+        |live, interface| live.association.retire_local_group(interface);
     #[used]
     static TAKE_KEY: fn(
         &Live<'_>,
@@ -380,8 +415,17 @@ mod lifecycle_check {
         &Live<'_>,
         mt7925_mac::Packet<()>,
         mt7925_status::ReportPolicy,
+        Option<wireless_mac80211::rx_security::Identity>,
+        &[wireless_mt7925::tx_admission::Grant],
     )
         -> core::result::Result<token::Ticket, mt7925_mac::SubmitFailure<()>> = stage_mac;
+    #[used]
+    static CANCEL_TX: fn(
+        &Live<'_>,
+    ) -> core::result::Result<
+        Option<mt7925_mac::Packet<()>>,
+        mt7925_mac::SubmitFailure<()>,
+    > = |live| live.cancel_tx();
     #[used]
     static PUBLISH: fn(&Live<'_>) -> core::result::Result<usize, tx::Error<Error>> = publish;
     #[used]

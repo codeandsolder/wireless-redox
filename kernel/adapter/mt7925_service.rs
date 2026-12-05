@@ -173,6 +173,7 @@ pub(crate) struct Receive<S> {
 /// It must be bounded and must not wait for a synchronous MCU response.
 pub(crate) trait DataTx: Send + Sync + 'static {
     fn reap(&self, budget: usize) -> Result<Disposition>;
+    fn check_idle(&self) -> Result;
     fn pause_empty(&self) -> Result;
     fn resume_empty(&self) -> Result;
 }
@@ -209,6 +210,13 @@ pub(crate) struct Engine<EV, S, T, F> {
 }
 
 impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
+    pub(crate) fn check_data_idle(&self) -> Result
+    where
+        T: DataTx,
+    {
+        self.tx.check_idle()
+    }
+
     /// Allocate the pinned locks before transferring any armed DMA owners.
     pub(crate) fn allocate(
         device: DeviceRef,

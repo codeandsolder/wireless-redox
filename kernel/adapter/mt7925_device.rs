@@ -14,7 +14,7 @@ use wireless_mt7925::{
     pci::RingKind,
     session::Epoch,
     status::{self, Station},
-    token,
+    token, tx, tx_admission,
 };
 
 use super::{
@@ -22,13 +22,13 @@ use super::{
     mt7925_association::{self, Association},
     mt7925_cqm::{EventsFor, Observer},
     mt7925_irq::Workers,
-    mt7925_mac::{MacSink, Mapped},
+    mt7925_mac::{MacSink, Mapped, Packet, SubmitFailure, SubmitProblem},
     mt7925_pci::{CloseReport, Registered},
     mt7925_rx::Receiver,
     mt7925_service::{CommandResources, Commands, Engine, Receive, Recovery},
     mt7925_setup::{self, Context, ReceiveLimits, RetireFailure},
     mt7925_station::{self, Stations},
-    mt7925_status::{Delivery, RxStatus, StatusService},
+    mt7925_status::{Delivery, ReportPolicy, RxStatus, StatusService},
     mt7925_tx::{Queue, TokenSlots, TxFreeSink, TxService},
 };
 
@@ -280,7 +280,7 @@ where
     pub(crate) context: &'a mut Context,
     pub(crate) stations: &'a Arc<Stations<T, C>>,
     pub(crate) association: &'a Arc<Association<T, C, D>>,
-    pub(crate) tx: &'a Tx<T, C>,
+    tx: &'a Tx<T, C>,
     pub(crate) engine: &'a Arc<Native<T, C, E, D, S, F>>,
     pub(crate) registered: &'a Registered<Native<T, C, E, D, S, F>>,
     pub(crate) global: Station,
@@ -296,6 +296,105 @@ where
     S: ReceiveSink + Send + 'static,
     F: Recovery,
 {
+    /// Stage an original frame only after validating the exact association,
+    /// firmware link selectors, key identity and full RF egress inventory.
+    /// No DMA mapping or status reservation happens before admission.
+    #[inline(never)]
+    pub(crate) fn stage_mac(
+        &self,
+        packet: Packet<T>,
+        policy: ReportPolicy,
+        key: Option<wireless_mac80211::rx_security::Identity>,
+        grants: &[tx_admission::Grant],
+    ) -> core::result::Result<token::Ticket, SubmitFailure<T>> {
+        let result = self.stations.serialize_tx(|| {
+            self.association.with_tx(|peer| {
+                self.stations.encode(|registry| {
+                    let authority = self.authorize_tx(registry, &packet, key, grants, peer);
+                    match authority {
+                        Ok(authority) => self.tx.stage_mac(
+                            self.context.resources.device(),
+                            packet,
+                            policy,
+                            &authority,
+                        ),
+                        Err(error) => Err(SubmitFailure {
+                            problem: SubmitProblem::Admission(error),
+                            packet: Some(packet),
+                        }),
+                    }
+                })
+            })
+        });
+        if let Err(SubmitFailure {
+            problem: SubmitProblem::StatusCleanup(error),
+            ..
+        }) = &result
+        {
+            self.tx.report_cleanup_fault(*error);
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn authorize_tx(
+        &self,
+        registry: &wireless_mt7925::station::Registry,
+        packet: &Packet<T>,
+        key: Option<wireless_mac80211::rx_security::Identity>,
+        grants: &[tx_admission::Grant],
+        peer: &mut dyn FnMut(Station) -> Option<tx_admission::OwnerContext>,
+    ) -> core::result::Result<tx_admission::Authority, tx_admission::Error> {
+        if !self.context.ready_for(packet.station.epoch) || !self.context.home_tx_allowed() {
+            return Err(tx_admission::Error::OffChannel);
+        }
+        packet
+            .with_bytes(|bytes| {
+                tx_admission::authorize(
+                    registry,
+                    self.context.regulatory(),
+                    tx_admission::Intent {
+                        station: packet.station,
+                        request: packet.request,
+                        key,
+                        grants,
+                    },
+                    bytes,
+                    peer,
+                    |channel, usage, phy| self.context.permit(channel, usage, phy),
+                )
+            })
+            .and_then(core::convert::identity)
+    }
+
+    /// Revalidate the original prepared batch while the association and
+    /// station registry remain serialized through the producer write.
+    /// A stale owner leaves the entire batch unpublished for cancellation.
+    #[inline(never)]
+    pub(crate) fn publish_tx(&self) -> core::result::Result<usize, tx::Error<Error>> {
+        self.stations.serialize_tx(|| {
+            self.association.with_tx(|peer| {
+                self.stations.encode(|registry| {
+                    if !self.context.ready_for(registry.epoch()) || !self.context.home_tx_allowed()
+                    {
+                        return Err(tx::Error::Publication(EBUSY));
+                    }
+                    self.tx.publish_checked(|owner| {
+                        owner
+                            .authority()
+                            .check(registry, self.context.regulatory(), &mut *peer)
+                            .map_err(|_| EACCES)
+                    })
+                })
+            })
+        })
+    }
+
+    /// Recover a never-published packet and its original status reservation.
+    pub(crate) fn cancel_tx(&self) -> core::result::Result<Option<Packet<T>>, SubmitFailure<T>> {
+        self.tx.cancel_staged()
+    }
+
     /// Close native RX before closing the original TX/status registry.
     pub(crate) fn close_link(&self, station: Station) -> core::result::Result<(), Failure> {
         self.association.close_link(station)?;
@@ -371,6 +470,28 @@ where
                 enabled,
             },
             links,
+        )?;
+        Ok(())
+    }
+
+    /// Program the original local group table without retaining association locks.
+    pub(crate) fn program_local_group_key(
+        &self,
+        lease: &mut mt7925_association::LocalLease,
+        operation: wireless_mac80211::rx_security::Operation,
+        binding: wireless_mt7925::key::Binding,
+    ) -> core::result::Result<(), Failure> {
+        if lease.interface() != binding.station
+            || lease.interface().epoch != self.context.mailbox.epoch()
+        {
+            return Err(Failure::Kernel(EINVAL));
+        }
+        self.stations.program_key(
+            self.context,
+            self.engine,
+            lease.keys(),
+            operation,
+            &[binding],
         )?;
         Ok(())
     }
