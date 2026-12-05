@@ -11,6 +11,7 @@ pub mod crypto;
 pub mod mlme;
 pub mod pmf;
 pub mod reorder;
+pub mod service_policy;
 
 pub mod rx_assembly;
 pub mod rx_ba;
