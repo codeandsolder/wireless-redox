@@ -21,12 +21,13 @@ pub use storage::{
     Receipt, StopReason, Ticket, Traffic,
 };
 
+use crate::tx_ba::{self, TxDisposition};
 use core::{
     marker::PhantomData,
     num::{NonZeroU16, NonZeroU64},
     ops::DerefMut,
 };
-use storage::{Flight, FlightPhase, Identity, PacketState};
+use storage::{BaState, Flight, FlightPhase, Identity, PacketState};
 
 /// State or resource failure without transferring packet ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -343,14 +344,125 @@ where
             .iter()
             .position(|slot| slot.id.is_none())
             .ok_or(Error::Full)?;
+        let anchor = self.queues.iter().find(|slot| {
+            slot.ba.is_some() && slot.key.is_some_and(|other| Self::same_tid(key, other))
+        });
+        if anchor.is_some_and(|slot| slot.closing) {
+            return Err(Error::Stopped);
+        }
+        let ba_anchor = anchor.and_then(|slot| slot.id);
+        let stops = anchor.map_or(0, |slot| slot.stops & StopReason::Aggregation as u8);
         let id = QueueId(self.identity(index)?);
         self.queues[index] = QueueSlot {
             id: Some(id),
             key: Some(key),
             ac: Some(key.traffic.ac(self.owners[owner].kind)),
+            ba_anchor,
+            stops,
             ..QueueSlot::default()
         };
         Ok(id)
+    }
+
+    fn same_tid(a: QueueKey, b: QueueKey) -> bool {
+        a.owner == b.owner
+            && a.link == b.link
+            && a.traffic.tid().is_some()
+            && a.traffic.tid() == b.traffic.tid()
+    }
+
+    pub(crate) fn register_ba(
+        &mut self,
+        id: QueueId,
+        domain: NonZeroU64,
+        caps: tx_ba::Capabilities,
+    ) -> Result<(), Error> {
+        let index = self.queue_index(id)?;
+        let key = self.key(id)?;
+        let Traffic::Data(tid) = key.traffic else {
+            return Err(Error::Invalid);
+        };
+        if tid.get() >= 8 {
+            return Err(Error::Invalid);
+        }
+        if self.queues[index].closing {
+            return Err(Error::Stopped);
+        }
+        if self.queues[index].ba.is_some() {
+            return Err(Error::Duplicate);
+        }
+        self.ba_fenced(id)?;
+        self.queues[index].ba = Some(BaState {
+            session: tx_ba::Session::new(domain, tid, caps),
+            delba: None,
+        });
+        for queue in self.queues.iter_mut() {
+            if queue.key.is_some_and(|other| Self::same_tid(key, other)) {
+                queue.ba_anchor = Some(id);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ba(&self, id: QueueId) -> Result<&BaState, Error> {
+        self.queues[self.queue_index(id)?]
+            .ba
+            .as_ref()
+            .ok_or(Error::Stale)
+    }
+
+    pub(crate) fn ba_mut(&mut self, id: QueueId) -> Result<&mut BaState, Error> {
+        let index = self.queue_index(id)?;
+        self.queues[index].ba.as_mut().ok_or(Error::Stale)
+    }
+
+    pub(crate) fn ba_fenced(&self, id: QueueId) -> Result<(), Error> {
+        let key = self.key(id)?;
+        if self.queues.iter().any(|slot| {
+            slot.key.is_some_and(|other| Self::same_tid(key, other))
+                && (slot.selected || slot.outstanding != 0)
+        }) {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ba_gate(
+        &mut self,
+        id: QueueId,
+        stop: bool,
+        close: bool,
+        now: u64,
+    ) -> Result<(), Error> {
+        let key = self.key(id)?;
+        for index in 0..self.queues.len() {
+            if self.queues[index]
+                .key
+                .is_some_and(|other| Self::same_tid(key, other))
+                && let Some(queue) = self.queues[index].id
+            {
+                if close {
+                    self.close_queue(queue)?;
+                } else {
+                    self.stop_queue(queue, StopReason::Aggregation, stop, now)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The negotiated aggregation owner for this exact queue/sequence domain.
+    /// No scan of peers or queues on the physical publication path.
+    pub(crate) fn ba_disposition(&self, id: QueueId) -> Result<TxDisposition, Error> {
+        let slot = &self.queues[self.queue_index(id)?];
+        let Some(anchor) = slot.ba_anchor else {
+            return Ok(TxDisposition::Legacy);
+        };
+        let ba = self.ba(anchor)?;
+        if ba.delba.is_some() {
+            return Ok(TxDisposition::Held);
+        }
+        Ok(ba.session.disposition(true))
     }
 
     /// Retrieve the queue's owner, link and TID.
@@ -1121,7 +1233,22 @@ where
     pub fn retire_queue(&mut self, id: QueueId) -> Result<(), Error> {
         let index = self.queue_index(id)?;
         let queue = &self.queues[index];
-        if !queue.closing || queue.selected || queue.queued != 0 || queue.outstanding != 0 {
+        if !queue.closing
+            || queue.selected
+            || queue.queued != 0
+            || queue.outstanding != 0
+            || queue.ba.as_ref().is_some_and(|ba| {
+                ba.session.disposition(false) != TxDisposition::Closed || ba.delba.is_some()
+            })
+        {
+            return Err(Error::Busy);
+        }
+        if queue.ba.is_some()
+            && self
+                .queues
+                .iter()
+                .any(|slot| slot.id != Some(id) && slot.ba_anchor == Some(id))
+        {
             return Err(Error::Busy);
         }
         self.queues[index] = QueueSlot::default();
