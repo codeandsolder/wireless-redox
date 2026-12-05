@@ -212,7 +212,7 @@ fn exact_slot_incarnation_and_owned_storage_recovery() -> TestResult {
     assert!(cache.view(first, 2).is_none());
     assert!(cache.hold(first, 2).is_err());
     assert!(cache.view(second, 2).is_none());
-    assert_eq!(cache.next(Some(first.serial().get()), 2), Some(new));
+    assert_eq!(cache.next(Some(first), 2), Some(new));
     Ok(())
 }
 
