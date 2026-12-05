@@ -7,6 +7,7 @@
 #include <linux/rwsem.h>
 #include <linux/netlink.h>
 #include <linux/sock_diag.h>
+#include <linux/string.h>
 #include <net/genetlink.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
@@ -38,6 +39,7 @@ void wireless_redox_genl_unregister(void);
 struct net *wireless_redox_genl_initial_net(u64 *cookie);
 void wireless_redox_genl_net_get(struct net *net);
 void wireless_redox_genl_net_put(struct net *net);
+void wireless_redox_genl_clear(u8 *bytes, size_t len);
 void wireless_redox_genl_extack(const struct redox_request *request,
 			       const char *message, size_t offset, u32 policy);
 void wireless_redox_genl_dump_extack(struct netlink_callback *cb,
@@ -358,6 +360,11 @@ void wireless_redox_genl_net_get(struct net *net)
 void wireless_redox_genl_net_put(struct net *net)
 {
 	put_net(net);
+}
+
+void wireless_redox_genl_clear(u8 *bytes, size_t len)
+{
+	memzero_explicit(bytes, len);
 }
 
 static int redox_append(struct sk_buff *skb, u32 port, u32 seq, u16 flags,

@@ -17,6 +17,20 @@ mod crypto;
 #[allow(dead_code, reason = "compile-only shared netdev skb qualification")]
 #[path = "../adapter/host_skb.rs"]
 mod host_skb;
+#[allow(
+    dead_code,
+    reason = "compile-only native shared runtime allocation qualification"
+)]
+#[path = "../adapter/wireless_core.rs"]
+mod wireless_core;
+
+#[used]
+static NATIVE_RADIO_ALLOCATE: fn(
+    core::num::NonZeroU64,
+    wireless_mac80211::tx_scheduler::Policy,
+    (usize, usize, usize),
+) -> kernel::error::Result<wireless_core::Radio<host_skb::HostSkb>> =
+    wireless_core::radio::<host_skb::HostSkb>;
 
 #[allow(dead_code, reason = "compile-only native netdev qualification")]
 #[path = "../adapter/netdev.rs"]

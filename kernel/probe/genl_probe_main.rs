@@ -10,6 +10,12 @@ use kernel::{
 mod fixture;
 #[path = "../adapter/genl.rs"]
 mod genl;
+#[allow(
+    dead_code,
+    reason = "compile-only native runtime allocation qualification"
+)]
+#[path = "../adapter/wireless_core.rs"]
+mod wireless_core;
 
 module! {
     type: GenlProbe,
