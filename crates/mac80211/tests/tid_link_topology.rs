@@ -258,3 +258,197 @@ fn invalid_topology_is_transactional_and_empty_setup_holds_every_tid() -> Test {
     }
     Ok(())
 }
+
+mod actual_reconfiguration {
+    use super::*;
+    use wireless_ieee80211::channel::{Band, Channel};
+    use wireless_mac80211::{
+        clock_correlation::{CrossTime, Interval},
+        link_reconfiguration::{self as reconf, Change, Mld, Support, wire},
+        mlme::topology::{Address, Link as NativeLink},
+    };
+
+    fn address(id: u8) -> Test<Address> {
+        Address::new([2, 0, 0, 0, 0, id]).ok_or_else(|| "address".into())
+    }
+
+    fn native(id: u8, lifetime: u64) -> Test<NativeLink> {
+        Ok(NativeLink {
+            lifetime: nz(lifetime)?,
+            local: address(id + 10)?,
+            peer: address(id + 30)?,
+            channel: Channel {
+                band: Band::Ghz5,
+                number: 36,
+            },
+        })
+    }
+
+    fn membership() -> Test<reconf::Authority> {
+        let mut links = [None; 15];
+        for id in 0..3 {
+            links[usize::from(id)] = Some(native(id, u64::from(id) + 1)?);
+        }
+        let mld = Mld {
+            device: nz(10)?,
+            interface: nz(11)?,
+            peer: nz(1)?,
+            local: address(1)?,
+            remote: address(2)?,
+        };
+        let clock = Clock {
+            domain: nz(300)?,
+            hz: nz(1_000_000_000)?,
+        };
+        check(reconf::Authority::new(
+            mld,
+            Support {
+                add: true,
+                delete: true,
+                timed: true,
+            },
+            clock,
+            &links,
+        ))
+    }
+
+    #[test]
+    fn actual_partial_response_and_installation_derive_distinct_setup_and_live_masks() -> Test {
+        let mut membership = membership()?;
+        let links = setup()?;
+        let mut owner = check(Authority::new(nz(1)?, &links))?;
+        let mut clocks = links.map(|link| link.map(|link| link.clock));
+        check(owner.advertise(time(0, link(1)?, 0), &[sparse(Direction::Downlink, 0, 7)?]))?;
+        let old = membership.id(1).ok_or("old link")?;
+        let transport = membership.id(0).ok_or("transport")?;
+        let mut change = Change {
+            add: [None; 15],
+            remove: [None; 15],
+            transport,
+            dialog: 17,
+        };
+        change.remove[1] = Some(old);
+        change.add[3] = Some(native(3, 4)?);
+        change.add[4] = Some(native(4, 5)?);
+        let pending = check(membership.begin(&change, 7))?;
+        assert_eq!(membership.setup_mask(), 7);
+        assert_eq!(membership.live_mask(), 5);
+        check(owner.reconfigure(owner.revision(), &membership, &clocks))?;
+        assert_eq!(owner.allowed(Direction::Downlink, 0, &[]), Ok(5));
+        check(membership.fenced(old))?;
+        check(membership.submit(pending.ticket))?;
+        let response = check(wire::Response::parse(
+            &[37, 12, 17, 3, 1, 0, 0, 3, 0, 0, 4, 19, 0, 2, 0xab, 0xcd],
+            24,
+            2,
+        ))?;
+        check(membership.response(pending.ticket, transport, &response))?;
+        assert_eq!(membership.setup_mask(), 13);
+        assert_eq!(membership.live_mask(), 5);
+        let revision = owner.revision();
+        assert_eq!(
+            owner.reconfigure(revision, &membership, &clocks),
+            Err(Error::Identity)
+        );
+        clocks[1] = None;
+        clocks[3] = Some(link(4)?.clock);
+        check(owner.reconfigure(revision, &membership, &clocks))?;
+        check(owner.set_disabled(3, link(4)?.incarnation, false))?;
+        assert_eq!(owner.allowed(Direction::Downlink, 1, &[]), Ok(5));
+        check(membership.installed(membership.id(3).ok_or("accepted link")?, true))?;
+        check(owner.reconfigure(owner.revision(), &membership, &clocks))?;
+        assert_eq!(owner.allowed(Direction::Downlink, 1, &[]), Ok(13));
+        assert_eq!(owner.allowed(Direction::Downlink, 0, &[]), Ok(5));
+        membership.disconnect();
+        assert_eq!(membership.setup_mask(), 0);
+        check(owner.reconfigure(owner.revision(), &membership, &[None; 15]))?;
+        assert_eq!(owner.allowed(Direction::Both, 1, &[]), Ok(0));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_clock_correlation_bounds_are_not_rounded_to_nominal_instant() -> Test {
+        let mut owner = check(Authority::new(nz(1)?, &setup()?))?;
+        let original = link(1)?;
+        let revision = check(owner.advertise(time(0, original, 0), &[timed(1, Some(10), None)?]))?;
+        let boundary = time(0, original, 10 * 1024);
+        let bounds = check(Interval::new(-100, 100))?;
+        let crossing = CrossTime::new(boundary.stamp, bounds);
+        let correlated = check(TimeWindow::correlated(0, original, crossing))?;
+        assert_eq!(
+            owner.allowed(Direction::Both, 0, &[correlated]),
+            Err(Error::Due)
+        );
+        assert_eq!(owner.advance(revision, &[correlated]), Ok(revision));
+        assert_eq!(
+            TimeWindow::correlated(0, link(2)?, crossing),
+            Err(Error::Time)
+        );
+        let confirmed = check(TimeWindow::correlated(
+            0,
+            original,
+            CrossTime::point(boundary.stamp),
+        ))?;
+        check(owner.advance(revision, &[confirmed]))?;
+        assert_eq!(owner.allowed(Direction::Both, 0, &[]), Ok(1));
+        Ok(())
+    }
+}
+
+#[test]
+fn closed_clock_retains_timed_restrictions_until_authenticated_cancellation() -> Test {
+    let links = setup()?;
+    let mut owner = check(Authority::new(nz(1)?, &links))?;
+    let original = link(1)?;
+    check(owner.advertise(
+        time(0, original, 0),
+        &[timed(7, None, None)?, timed(2, Some(10), None)?],
+    ))?;
+    check(owner.topology(owner.revision(), &links, 6))?;
+    assert_eq!(owner.allowed(Direction::Both, 0, &[]), Ok(2));
+    // Clock may still be qualified through correlation even after its
+    // producer closes. This does not reopen transmission on the old link.
+    assert_eq!(
+        owner.allowed(Direction::Both, 0, &[window(0, original, 1024)]),
+        Ok(6)
+    );
+    let old = owner.revision();
+    assert_eq!(owner.advance(old, &[]), Ok(old));
+    check(owner.advertise(time(2, link(3)?, 10), &[]))?;
+    assert_eq!(owner.advance(old, &[]), Err(Error::Stale));
+    assert_eq!(owner.allowed(Direction::Both, 0, &[]), Ok(6));
+    Ok(())
+}
+
+#[test]
+fn two_retired_clock_domains_keep_independent_deadlines_and_watermarks() -> Test {
+    let mut links = setup()?;
+    let mut owner = check(Authority::new(nz(1)?, &links))?;
+    let first = link(1)?;
+    let second = link(2)?;
+    check(owner.advertise(time(0, first, 0), &[timed(7, None, Some(5))?]))?;
+    check(owner.advertise(time(1, second, 0), &[timed(4, Some(10), Some(5))?]))?;
+    links[0] = Some(link(4)?);
+    links[1] = Some(link(5)?);
+    let revision = check(owner.topology(owner.revision(), &links, 7))?;
+    assert_eq!(owner.allowed(Direction::Both, 0, &[]), Ok(4));
+    let samples = [window(0, first, 5 * 1024), window(1, second, 6 * 1024)];
+    let expired = check(owner.advance(revision, &samples))?;
+    assert_ne!(expired, revision);
+    assert_eq!(owner.deadlines()[1], None);
+    assert_eq!(
+        owner.allowed(Direction::Both, 0, &[window(0, first, 6 * 1024)]),
+        Err(Error::Time)
+    );
+    assert_eq!(
+        owner.allowed(Direction::Both, 0, &[window(1, second, 5 * 1024)]),
+        Err(Error::Time)
+    );
+    assert_eq!(owner.allowed(Direction::Both, 0, &[]), Ok(4));
+    check(owner.set_disabled(0, link(4)?.incarnation, false))?;
+    assert_eq!(owner.allowed(Direction::Both, 0, &[]), Ok(4));
+    let switched = check(owner.advance(owner.revision(), &[window(1, second, 10 * 1024)]))?;
+    check(owner.advance(switched, &[window(1, second, 15 * 1024)]))?;
+    assert_eq!(owner.allowed(Direction::Both, 0, &[]), Ok(5));
+    Ok(())
+}

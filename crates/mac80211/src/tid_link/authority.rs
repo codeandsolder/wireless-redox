@@ -5,7 +5,11 @@
 mod rules;
 
 use super::{Direction, Element, LINK_MASK, TIDS};
-use crate::telemetry::{Clock, Stamp};
+use crate::{
+    clock_correlation::CrossTime,
+    link_reconfiguration,
+    telemetry::{Clock, Stamp},
+};
 use core::num::NonZeroU64;
 use rules::Rules;
 
@@ -48,6 +52,31 @@ impl TimeWindow {
             earliest: time,
             latest: time.stamp.ticks,
         }
+    }
+
+    /// Convert a fresh interval from the shared clock-correlation owner.
+    /// The caller qualifies the correlation's original BSS TSF source
+    /// (including radio/link lifetime). Both rounded bounds are retained.
+    ///
+    /// # Errors
+    /// Foreign clock or ambiguous interval.
+    pub fn correlated(id: u8, link: Link, time: CrossTime) -> Result<Self, Error> {
+        if time.anchor().clock != link.clock || link.clock.hz.get() != 1_000_000 {
+            return Err(Error::Time);
+        }
+        let [earliest, latest] = time.tick_bounds().map_err(|_| Error::Time)?;
+        Self::new(
+            BssTime {
+                id,
+                incarnation: link.incarnation,
+                stamp: earliest,
+            },
+            BssTime {
+                id,
+                incarnation: link.incarnation,
+                stamp: latest,
+            },
+        )
     }
 
     /// A closed forward interval with an unambiguous wrap-safe extent.
@@ -358,6 +387,47 @@ impl Authority {
         Ok(setup)
     }
 
+    /// Reconcile the actual link-reconfiguration authority, using its peer
+    /// setup membership rather than inferring membership from residency.
+    ///
+    /// The TTLM association identity must be the same non-reused peer
+    /// incarnation as the reconfiguration authority. Supply the original
+    /// BSS TSF clock identities for exactly the negotiated setup links;
+    /// a clock identity does not assert that a current sample is available.
+    /// Call under the same serialization after each lifecycle transition,
+    /// before admitting any new packet. Newly accepted links remain
+    /// disabled until independent residency and RF/key gates qualify them.
+    ///
+    /// # Errors
+    /// Foreign association, incorrect setup clocks, stale revision, or
+    /// inconsistent topology. No state change on rejection.
+    pub fn reconfigure(
+        &mut self,
+        revision: Revision,
+        reconfiguration: &link_reconfiguration::Authority,
+        clocks: &[Option<Clock>; 15],
+    ) -> Result<Revision, Error> {
+        if reconfiguration.mld().peer != self.association {
+            return Err(Error::Identity);
+        }
+        let setup = reconfiguration.setup_mask();
+        let mut links = [None; 15];
+        for (index, clock) in clocks.iter().enumerate() {
+            if (setup & (1 << index) != 0) != clock.is_some() {
+                return Err(Error::Identity);
+            }
+            if let Some(clock) = clock {
+                let number = u8::try_from(index).map_err(|_| Error::Identity)?;
+                let id = reconfiguration.id(number).ok_or(Error::Identity)?;
+                links[index] = Some(Link {
+                    incarnation: id.lifetime,
+                    clock: *clock,
+                });
+            }
+        }
+        self.topology(revision, &links, reconfiguration.live_mask())
+    }
+
     /// Reconcile definitive peer/setup membership and the independent live
     /// gate from the reconfiguration owner under the original MAC lock.
     ///
@@ -381,7 +451,7 @@ impl Authority {
             return Err(Error::Stale);
         }
         let setup = Self::setup_mask(links)?;
-        if live & !setup != 0 {
+        if live & !setup != 0 || (self.setup == 0 && setup != 0) {
             return Err(Error::Identity);
         }
         let mut retained = 0u16;
@@ -574,8 +644,10 @@ impl Authority {
             .find(|window| same_clock(window.earliest, deadline))
         else {
             return match slot {
-                TimeSlot::Live(_) => Err(Error::Time),
-                TimeSlot::Retired(_) => Ok(None),
+                TimeSlot::Live(id) if (self.closed | self.disabled) & (1 << id) == 0 => {
+                    Err(Error::Time)
+                }
+                TimeSlot::Live(_) | TimeSlot::Retired(_) => Ok(None),
             };
         };
         self.check_sample(window.earliest)?;
@@ -688,7 +760,7 @@ impl Authority {
     /// Advance work only when the earliest possible TSF has reached its
     /// deadline. Expiry restores default; a due future switch supersedes
     /// the old map. An interval crossing a deadline cannot activate it.
-    /// Missing retired-clock evidence leaves its original deadline pending.
+    /// Missing closed, dormant or retired-clock evidence leaves its original deadline pending.
     ///
     /// # Errors
     /// Stale callback, missing/invalid clock evidence or revision exhaustion.
@@ -846,8 +918,8 @@ impl Authority {
 
     /// Current protocol/residency mask. The latest possible TSF crossing a
     /// deadline blocks use of stale state, even if its timer has not run.
-    /// Missing live BSS clock evidence cannot authorize timed traffic. If
-    /// a retired clock is no longer qualified, retain the intersection of
+    /// Missing available BSS clock evidence cannot authorize timed traffic. If
+    /// a closed, dormant or retired clock is unqualified, retain the intersection of
     /// current and possible future permission; never invent expiry. Supply
     /// fresh correlation at each call. Disabled links are never substituted.
     ///
