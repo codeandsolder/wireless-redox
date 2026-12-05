@@ -651,17 +651,23 @@ fn allocate_channels() -> Result<KBox<regulatory::Table>> {
 
 impl Context {
     /// Allocate the unarmed ring inventory and the device-wide control owners.
+    ///
+    /// # Safety
+    /// The caller holds the PCI device lock and has exclusive ownership of
+    /// the device, with no unfenced DMA from a previous generation.
     #[inline(never)]
-    pub(super) fn prepare(
+    pub(super) unsafe fn prepare(
         pdev: &pci::Device<Core>,
         epoch: Epoch,
         limits: ReceiveLimits,
         records: NonZeroUsize,
-    ) -> core::result::Result<(Self, KBox<RingSet<wireless_mt7925::token::Ticket>>), Failure> {
+    ) -> core::result::Result<(KBox<Self>, KBox<RingSet<wireless_mt7925::token::Ticket>>), Failure>
+    {
         if limits.extent.get() > wireless_mt7925::descriptor::DMA_LEN_MAX {
             return Err(Failure::Kernel(EINVAL));
         }
-        let mut resources = Resources::acquire(pdev, epoch).map_err(Failure::Kernel)?;
+        // SAFETY: the caller holds the device lock and exclusive ownership.
+        let mut resources = unsafe { Resources::acquire(pdev, epoch) }.map_err(Failure::Kernel)?;
         let images = Images::request(pdev).map_err(Failure::Image)?;
         let mailbox =
             Mailbox::allocate(epoch, records, limits.fragments).map_err(Failure::Kernel)?;
@@ -678,8 +684,16 @@ impl Context {
                 .push(0, GFP_KERNEL)
                 .map_err(|_| Failure::Kernel(ENOMEM))?;
         }
-        Ok((
-            Self {
+        let offchannel = Controller::allocate(epoch).map_err(Failure::Kernel)?;
+        let cqm = mt7925_cqm::Controller::allocate(epoch).map_err(Failure::Kernel)?;
+        let receive_filter = Arc::pin_init(
+            kernel::new_mutex!(filter::Owner::new(epoch), "mt7925-receive-filter"),
+            GFP_KERNEL,
+        )
+        .map_err(Failure::Kernel)?;
+        let context = KBox::new_uninit(GFP_KERNEL)
+            .map_err(|_| Failure::Kernel(ENOMEM))?
+            .write_init(try_init!(Self {
                 resources,
                 control,
                 mailbox,
@@ -691,18 +705,13 @@ impl Context {
                 images,
                 inventory: None,
                 radio: regulatory::Regulatory::new(epoch),
-                offchannel: Controller::allocate(epoch).map_err(Failure::Kernel)?,
-                cqm: mt7925_cqm::Controller::allocate(epoch).map_err(Failure::Kernel)?,
-                receive_filter: Arc::pin_init(
-                    kernel::new_mutex!(filter::Owner::new(epoch), "mt7925-receive-filter"),
-                    GFP_KERNEL,
-                )
-                .map_err(Failure::Kernel)?,
+                offchannel,
+                cqm,
+                receive_filter,
                 channels,
                 policy_scratch,
-            },
-            rings,
-        ))
+            } ? Failure))?;
+        Ok((context, rings))
     }
 
     /// # Safety

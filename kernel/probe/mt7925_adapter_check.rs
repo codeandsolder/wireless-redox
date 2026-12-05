@@ -102,13 +102,17 @@ mod firmware_blob;
 #[path = "../adapter/mt7925_device.rs"]
 mod mt7925_device;
 
+#[allow(dead_code, reason = "compile-only PCI driver entry qualification")]
+#[path = "../adapter/mt7925_driver.rs"]
+mod mt7925_driver;
+
 // Retain actual concrete function bodies in the target object. These
 // diagnostic callbacks are not a production MAC and are never invoked.
 mod lifecycle_check {
     use super::{
-        mt7925::ReceiveSink, mt7925_association, mt7925_cqm, mt7925_device, mt7925_inbox,
-        mt7925_irq, mt7925_mac, mt7925_offchannel, mt7925_rx, mt7925_service, mt7925_setup,
-        mt7925_station, mt7925_status, streaming,
+        mt7925::ReceiveSink, mt7925_association, mt7925_cqm, mt7925_device, mt7925_driver,
+        mt7925_inbox, mt7925_irq, mt7925_mac, mt7925_offchannel, mt7925_rx, mt7925_service,
+        mt7925_setup, mt7925_station, mt7925_status, streaming,
     };
     use kernel::{device::Core, pci, prelude::*};
     use wireless_mt7925::{
@@ -189,6 +193,83 @@ mod lifecycle_check {
         }
     }
 
+    // SAFETY: these callbacks are compile-only and cannot publish an
+    // upper frontend. The registration pointer below is never invoked.
+    unsafe impl mt7925_driver::Frontend for Diagnostic {
+        type Account = ();
+        type Status = Self;
+        type Events = Self;
+        type Receive = Self;
+        type Other = Self;
+        type Recovery = Self;
+
+        fn prepare(pdev: &pci::Device<Core>, _: Epoch) -> Result<Self> {
+            if wireless_mt7925::pci::matches(pdev.vendor_id().as_raw(), pdev.device_id()) {
+                Ok(Self)
+            } else {
+                Err(ENODEV)
+            }
+        }
+        fn limits(&self) -> mt7925_device::Limits {
+            use core::num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
+            // Diagnostic policy is not a production default.
+            mt7925_device::Limits {
+                rx: mt7925_setup::ReceiveLimits {
+                    fragments: const { NonZeroUsize::new(32).unwrap() },
+                    bytes: const { NonZeroUsize::new(65536).unwrap() },
+                    extent: const { NonZeroU16::new(2048).unwrap() },
+                },
+                assembly: wireless_mt7925::rx_admission::Limits {
+                    parts: const { NonZeroU16::new(64).unwrap() },
+                    bytes: const { NonZeroU32::new(65536).unwrap() },
+                },
+                association: mt7925_association::Limits {
+                    fragments_per_link: const { NonZeroUsize::new(16).unwrap() },
+                    fragment_bytes: const { NonZeroUsize::new(65536).unwrap() },
+                    fragment_timeout_ms: const { NonZeroU64::new(2000).unwrap() },
+                },
+                mailbox_records: const { NonZeroUsize::new(64).unwrap() },
+                poll_budget: const { NonZeroUsize::new(64).unwrap() },
+            }
+        }
+        fn status(&self) -> Self {
+            Self
+        }
+        fn recovery(&self) -> Self {
+            Self
+        }
+        fn callbacks(
+            &mut self,
+            _: &kernel::sync::Arc<mt7925_station::Stations<(), Self>>,
+        ) -> Result<(Self, Self, [Self; 2])> {
+            Ok((Self, Self, [Self, Self]))
+        }
+        fn publish(&mut self, port: kernel::sync::Arc<mt7925_driver::Port<Self>>) -> Result {
+            // Exercise the real gated live borrow without registering any
+            // actual upper interface. This module never invokes REGISTER_PCI.
+            port.with_live(|live| live.context.ready_for(port.epoch()))?
+                .then_some(())
+                .ok_or(EPIPE)
+        }
+        fn unpublish(&mut self) {}
+    }
+
+    type PciDriver = mt7925_driver::Driver<Diagnostic>;
+    type PciRegistration =
+        core::pin::Pin<KBox<kernel::driver::Registration<pci::Adapter<PciDriver>>>>;
+
+    #[used]
+    static REGISTER_PCI: unsafe fn(&'static CStr, &'static ThisModule) -> Result<PciRegistration> =
+        mt7925_driver::register::<Diagnostic>;
+
+    #[used]
+    static PCI_PROBE: fn(&pci::Device<Core>, &()) -> Result<core::pin::Pin<KBox<PciDriver>>> =
+        <PciDriver as pci::Driver>::probe;
+
+    #[used]
+    static PCI_UNBIND: fn(&pci::Device<Core>, core::pin::Pin<&PciDriver>) =
+        <PciDriver as pci::Driver>::unbind;
+
     type Binding =
         mt7925_device::Binding<(), Diagnostic, Diagnostic, Diagnostic, Diagnostic, Diagnostic>;
     type Live<'a> =
@@ -218,7 +299,7 @@ mod lifecycle_check {
     static START: unsafe fn(
         &mut Binding,
         &pci::Device<Core>,
-    ) -> core::result::Result<(), mt7925_device::OperationFailure> = Binding::probe_locked;
+    ) -> core::result::Result<(), mt7925_device::OperationFailure> = Binding::start_locked;
     #[used]
     static LIVE: for<'a> fn(&'a mut Binding) -> Option<Live<'a>> = Binding::live;
     #[used]

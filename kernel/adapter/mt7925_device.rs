@@ -23,7 +23,7 @@ use super::{
     mt7925_cqm::{EventsFor, Observer},
     mt7925_irq::Workers,
     mt7925_mac::{MacSink, Mapped, Packet, SubmitFailure, SubmitProblem},
-    mt7925_pci::{CloseReport, Registered},
+    mt7925_pci::Registered,
     mt7925_rx::Receiver,
     mt7925_service::{CommandResources, Commands, Engine, Receive, Recovery},
     mt7925_setup::{self, Context, ReceiveLimits, RetireFailure},
@@ -46,7 +46,6 @@ pub(crate) enum Failure {
     Station(mt7925_station::Failure),
     Association(mt7925_association::Failure),
     InitialRefill { kind: RingKind, error: Error },
-    Close(CloseReport),
     Retire(RingKind),
     Status(status::Error),
 }
@@ -55,7 +54,6 @@ pub(crate) enum Failure {
 pub(crate) enum OperationFailure {
     Identity,
     Lifecycle(lifecycle::Failure<Failure>),
-    Startup(lifecycle::StartupFailure<Failure>),
 }
 
 impl From<Error> for Failure {
@@ -172,7 +170,7 @@ where
     stations: Arc<Stations<T, C>>,
     association: Arc<Association<T, C, D>>,
     tx: Tx<T, C>,
-    context: Context,
+    context: KBox<Context>,
     global: Station,
     fence: Option<Fence>,
     retirement: KBox<Retirement<T>>,
@@ -192,24 +190,16 @@ where
         self.status.close();
         // Both normal and failed registration paths close the mailbox.
         // This wakes any sleeping command before waiting for its lock.
-        if let Some(registered) = self.registered.as_ref() {
-            let report = registered.close_and_join();
-            if report.synchronization.is_some() || report.joining.is_some() {
-                return Err(Failure::Close(report));
-            }
-            // A masking error does not reopen software admission. Remove
-            // the IRQ registration before the physical reset attempt.
-            if let Some(error) = report.masking {
-                pr_err!("MT7925 IRQ masking during retirement: {:?}\n", error);
-            }
-            drop(self.registered.take());
+        if let Some(registered) = self.registered.take() {
+            registered.close_registration();
         } else if let Err(error) = self.context.control.close() {
             pr_err!("MT7925 control close during retirement: {:?}\n", error);
         }
         self.workers = None;
-        self.engine.join_closed()?;
-        self.association.close_and_join()?;
-        self.status.join()?;
+        let commands = self.engine.join_closed().map_err(Failure::Kernel);
+        let association = self.association.close_and_join().map_err(Failure::Kernel);
+        let status = self.status.join().map_err(Failure::Kernel);
+        commands.and(association).and(status)?;
         Ok(())
     }
 
@@ -543,7 +533,8 @@ where
     /// Both MAC receive streams use the exact same native association.
     ///
     /// # Safety
-    /// The caller exclusively owns this PCI binding and DMA configuration;
+    /// The caller holds the PCI device lock and exclusively owns this binding
+    /// and DMA configuration;
     /// all previous generations are fenced. The callback factory must not
     /// publish commands or data and must not retain raw hardware owners.
     pub(crate) unsafe fn prepare(
@@ -555,7 +546,8 @@ where
         callbacks: impl FnOnce(&Arc<Stations<T, C>>) -> Result<(E, D, [S; 2])>,
     ) -> core::result::Result<Self, Failure> {
         let (context, mut rings) =
-            Context::prepare(pdev, epoch, limits.rx, limits.mailbox_records)?;
+            // SAFETY: the caller holds the device lock and exclusive ownership.
+            unsafe { Context::prepare(pdev, epoch, limits.rx, limits.mailbox_records) }?;
         let status = StatusService::allocate(epoch, delivery)?;
         let stations = Stations::allocate(epoch, status.clone())?;
         let global = stations.reserve_global()?;
@@ -601,27 +593,27 @@ where
             data_other,
         )?;
         let workers = Workers::new(context.control.clone(), engine.clone())?;
+        let retirement = KBox::new_uninit(GFP_KERNEL)
+            .map_err(|_| Failure::Kernel(ENOMEM))?
+            .write(const { Retirement::new() });
+        let parts = KBox::new_uninit(GFP_KERNEL)
+            .map_err(|_| Failure::Kernel(ENOMEM))?
+            .write_init(try_init!(Parts {
+                registered: None,
+                workers: Some(workers),
+                engine,
+                status,
+                stations,
+                association,
+                tx,
+                context,
+                global,
+                fence: None,
+                retirement,
+            } ? Failure))?;
         Ok(Self {
             lifecycle: lifecycle::Owner::new(),
-            parts: Some(
-                KBox::new_uninit(GFP_KERNEL)
-                    .map_err(|_| Failure::Kernel(ENOMEM))?
-                    .write(Parts {
-                        registered: None,
-                        workers: Some(workers),
-                        engine,
-                        status,
-                        stations,
-                        association,
-                        tx,
-                        context,
-                        global,
-                        fence: None,
-                        retirement: KBox::new_uninit(GFP_KERNEL)
-                            .map_err(|_| Failure::Kernel(ENOMEM))?
-                            .write(const { Retirement::new() }),
-                    }),
-            ),
+            parts: Some(parts),
         })
     }
 
@@ -685,28 +677,34 @@ where
         self.lifecycle.state()
     }
 
-    /// Start the prepared binding, retiring it on startup failure. Both
-    /// failures remain observable if retirement cannot finish.
+    /// Start the original prepared graph. The outer PCI entry owns
+    /// retirement on failure, including a failed frontend publication.
     /// # Safety
     /// Same original PCI binding, device lock and exclusive lifecycle gate
     /// held. No earlier DMA owners may remain unfenced. Callbacks must
     /// accept boot-time events with no associated links or data admission.
-    pub(crate) unsafe fn probe_locked(
+    pub(crate) unsafe fn start_locked(
         &mut self,
         pdev: &pci::Device<Core>,
     ) -> core::result::Result<(), OperationFailure> {
-        if self.state() != State::Prepared {
-            return Err(OperationFailure::Startup(lifecycle::StartupFailure::State(
-                self.state(),
-            )));
-        }
         self.check_device(pdev)?;
         self.lifecycle
-            .probe(&mut Operations {
+            .start(&mut Operations {
                 parts: &mut self.parts,
                 pdev,
             })
-            .map_err(OperationFailure::Startup)
+            .map_err(OperationFailure::Lifecycle)
+    }
+
+    /// Contain an unsuccessful retirement while the original PCI binding
+    /// is still valid. No fence or retirement authority is issued here.
+    ///
+    /// # Safety
+    /// The caller holds the original PCI device lock.
+    pub(super) unsafe fn contain(&self, pdev: &pci::Device<Core>) -> Result {
+        let parts = self.parts.as_ref().ok_or(ENODEV)?;
+        // SAFETY: the caller holds the device lock.
+        unsafe { parts.context.resources.contain(pdev) }
     }
 
     /// Borrow the initialized owners, not a second registry or transport.
@@ -836,7 +834,7 @@ where
     type Error = Failure;
 
     fn reset(&mut self) -> core::result::Result<(), Failure> {
-        // SAFETY: probe_locked establishes the original exclusive binding,
+        // SAFETY: start_locked establishes the original exclusive binding,
         // preceding generation fence and private new ring inventory.
         unsafe {
             self.parts()?.context.reset()?;
