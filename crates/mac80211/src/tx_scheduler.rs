@@ -69,7 +69,7 @@ pub enum Selection {
 pub enum Cancel {
     /// Return the original packet to the caller.
     Return,
-    /// Restore the packet to its queue head, unless that queue is closing.
+    /// Restore the original FIFO position unless closing or flushing.
     Requeue,
 }
 
@@ -82,7 +82,7 @@ pub struct QueueState {
     pub outstanding: usize,
     /// Queue admission is permanently closed.
     pub closing: bool,
-    /// Independent queue stop reasons are present.
+    /// Independent queue or hardware AC stop reasons are present.
     pub stopped: bool,
 }
 
@@ -291,12 +291,13 @@ impl<'a, P> Scheduler<'a, P> {
     /// # Errors
     /// Stale if the queue no longer exists.
     pub fn queue_state(&self, id: QueueId) -> Result<QueueState, Error> {
-        let slot = &self.queues[self.queue_index(id)?];
+        let index = self.queue_index(id)?;
+        let slot = &self.queues[index];
         Ok(QueueState {
             queued: slot.queued,
             outstanding: slot.outstanding,
             closing: slot.closing,
-            stopped: slot.stops != 0,
+            stopped: self.stop_mask(index) != 0,
         })
     }
 
@@ -372,7 +373,12 @@ impl<'a, P> Scheduler<'a, P> {
     fn schedule(&mut self, index: usize, now: u64) -> Result<(), Error> {
         let (owner, ac) = self.domain(index)?;
         let queue = &self.queues[index];
-        if queue.active || queue.selected || queue.closing || queue.stops != 0 {
+        if queue.active
+            || queue.selected
+            || queue.closing
+            || queue.stops != 0
+            || self.active[ac.index()].stops & StopReason::Flush as u8 != 0
+        {
             return Ok(());
         }
         let peer = &mut self.owners[owner];
@@ -395,8 +401,17 @@ impl<'a, P> Scheduler<'a, P> {
         Ok(())
     }
 
+    fn stop_mask(&self, index: usize) -> u8 {
+        let queue = &self.queues[index];
+        queue.stops | queue.ac.map_or(0, |ac| self.active[ac.index()].stops)
+    }
+
+    fn admission_closed(&self, index: usize) -> bool {
+        self.queues[index].closing || self.stop_mask(index) & StopReason::Flush as u8 != 0
+    }
+
     /// Enqueue an original packet. No allocation on the hot path.
-    /// A stopped queue may retain packets but a closing queue cannot.
+    /// A stopped queue may retain packets, but flush and close block admission.
     ///
     /// # Errors
     /// Returns packet ownership on stale/closed queue or exhausted storage.
@@ -407,7 +422,7 @@ impl<'a, P> Scheduler<'a, P> {
                 packet,
             });
         };
-        if self.queues[index].closing {
+        if self.admission_closed(index) {
             return Err(Rejected {
                 reason: Error::Stopped,
                 packet,
@@ -445,7 +460,7 @@ impl<'a, P> Scheduler<'a, P> {
     /// their exact credits. A selected queue must still be returned.
     ///
     /// # Errors
-    /// Stale if the queue no longer exists.
+    /// Stale if the queue no longer exists; Busy if a flush is not drained.
     pub fn stop_queue(
         &mut self,
         id: QueueId,
@@ -459,21 +474,47 @@ impl<'a, P> Scheduler<'a, P> {
             self.queues[index].stops |= reason as u8;
             self.detach(index, ac);
         } else {
+            let queue = &self.queues[index];
+            if reason == StopReason::Flush
+                && queue.stops & reason as u8 != 0
+                && (queue.queued != 0 || queue.outstanding != 0 || queue.selected)
+            {
+                return Err(Error::Busy);
+            }
             self.queues[index].stops &= !(reason as u8);
             self.schedule(index, now)?;
         }
         Ok(())
     }
 
-    /// Stop/wake an entire hardware AC without losing its active queue order.
-    pub const fn stop_ac(&mut self, ac: Ac, reason: StopReason, stop: bool) {
-        let list = &mut self.active[ac.index()];
+    /// Stop/wake an entire hardware AC. Ordinary stops preserve active order;
+    /// flush closes admission and detaches queues until all owners drain.
+    ///
+    /// # Errors
+    /// Busy if clearing a flush before the entire AC is drained.
+    pub fn stop_ac(&mut self, ac: Ac, reason: StopReason, stop: bool) -> Result<(), Error> {
+        let index = ac.index();
         if stop {
-            list.stops |= reason as u8;
-            list.enabled = false;
+            self.active[index].stops |= reason as u8;
+            self.active[index].enabled = false;
+            if reason == StopReason::Flush {
+                while let Some(queue) = self.active[index].first {
+                    self.detach(queue, ac);
+                }
+            }
         } else {
-            list.stops &= !(reason as u8);
+            if reason == StopReason::Flush
+                && self.active[index].stops & reason as u8 != 0
+                && self.queues.iter().any(|queue| {
+                    queue.ac == Some(ac)
+                        && (queue.queued != 0 || queue.outstanding != 0 || queue.selected)
+                })
+            {
+                return Err(Error::Busy);
+            }
+            self.active[index].stops &= !(reason as u8);
         }
+        Ok(())
     }
 
     /// Begin a driver scheduling round; false means device AQL or stop
@@ -707,7 +748,7 @@ impl<'a, P> Scheduler<'a, P> {
         Ok(index)
     }
 
-    fn restore_order(&mut self, index: usize, slot: usize) {
+    const fn restore_order(&mut self, index: usize, slot: usize) {
         let queue = &mut self.queues[index];
         let order = self.packets[slot].order;
         let mut previous = None;
@@ -732,7 +773,7 @@ impl<'a, P> Scheduler<'a, P> {
     }
 
     /// Cancel an unpublished packet, optionally restoring its FIFO position.
-    /// A closing queue always returns the packet instead of resurrecting it.
+    /// A closing or flushing queue returns the packet instead of resurrecting it.
     ///
     /// # Errors
     /// Returns the reservation intact if it belongs to another scheduler.
@@ -749,8 +790,7 @@ impl<'a, P> Scheduler<'a, P> {
             return Err(dispatch);
         };
         let slot = dispatch.ticket.0.index;
-        let queue = &mut self.queues[index];
-        if how == Cancel::Requeue && !queue.closing {
+        if how == Cancel::Requeue && !self.admission_closed(index) {
             self.packets[slot].state = PacketState::Queued(dispatch.packet);
             self.restore_order(index, slot);
             let _scheduled = self.schedule(index, now);
@@ -849,7 +889,7 @@ impl<'a, P> Scheduler<'a, P> {
     pub fn drain(&mut self, id: QueueId) -> Result<Option<P>, Error> {
         let index = self.queue_index(id)?;
         let queue = &self.queues[index];
-        if !queue.closing && queue.stops == 0 {
+        if !queue.closing && self.stop_mask(index) == 0 {
             return Err(Error::Busy);
         }
         if queue.first.is_none() {

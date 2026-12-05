@@ -62,8 +62,8 @@ pub struct Priority {
 pub struct Wmm {
     /// Bit mask of priorities requiring admission.
     pub admission_required: u8,
-    /// Bit mask of priorities with an admitted TSPEC.
-    pub admitted: u8,
+    /// Admitted TSPEC priority for each access category.
+    pub admitted: [Option<Tid>; 4],
     /// Reserved priority (if any), which normal traffic must avoid.
     pub reserved: Option<Tid>,
 }
@@ -82,8 +82,9 @@ impl Wmm {
         };
         if qos {
             while self.admission_required & (1 << up) != 0 {
-                if self.admitted & (1 << up) != 0 {
-                    return priority_value(up, priority);
+                let classified = priority_value(up, priority);
+                if self.admitted[classified.ac.index()] == Some(classified.tid) {
+                    return classified;
                 }
                 up = match up {
                     6 | 7 => 5,
@@ -140,7 +141,10 @@ impl Limits {
     #[must_use]
     pub const fn ac_limit(self, active: usize) -> u64 {
         // An empty active list must not underflow as in unsigned C arithmetic.
-        ((active.saturating_sub(1) as u64).saturating_mul(self.low as u64) / 2)
+        let count = active.saturating_sub(1) as u64;
+        (count / 2)
+            .saturating_mul(self.low as u64)
+            .saturating_add((count % 2) * self.low as u64 / 2)
             .saturating_add(self.high as u64)
     }
 }
