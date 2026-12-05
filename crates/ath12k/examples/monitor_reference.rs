@@ -294,6 +294,112 @@ fn usig_vectors(out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
+fn eht_vectors(out: &mut impl Write) -> io::Result<()> {
+    use wireless_ath12k::monitor_eht::{Aggregate, SignalUser};
+    for seed in 0..4096_u32 {
+        let bytes: Vec<u8> = (0..5_u32)
+            .flat_map(|i| {
+                seed.wrapping_mul(0x9e37_79b9)
+                    .wrapping_add(i.wrapping_mul(0x85eb_ca6b))
+                    .to_le_bytes()
+            })
+            .collect();
+        let usig = match seed % 9 {
+            0 => [0, 1],
+            1 => [0, 1 | (1 << 9)],
+            2 => [0, 2],
+            n => [(n - 3) << 3, 0],
+        };
+        let mut a = Aggregate::default();
+        a.append(&bytes).map_err(error)?;
+        let s = a
+            .decode(usig)
+            .map_err(error)?
+            .ok_or_else(|| error("EHT layout"))?;
+        emit(out, [s.common.known])?;
+        emit(out, s.common.data)?;
+        let raw = s.user_word.unwrap_or(0);
+        emit(
+            out,
+            [
+                raw,
+                SignalUser {
+                    raw,
+                    mu_mimo: false,
+                }
+                .radiotap(),
+                SignalUser { raw, mu_mimo: true }.radiotap(),
+            ],
+        )?;
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+fn mru_vectors(out: &mut impl Write) -> io::Result<()> {
+    use wireless_ath12k::{
+        monitor_eht::Allocation,
+        monitor_telemetry::{Ru, UserPhy},
+    };
+    fn packed_ru(phy: UserPhy) -> u64 {
+        phy.ru
+            .into_iter()
+            .enumerate()
+            .filter(|(_, r)| r.kind != 15)
+            .fold(0, |v, (i, r)| {
+                v | (u64::from(r.kind)
+                    << (16 * i + 4 * usize::try_from(r.start).unwrap_or_default()))
+            })
+    }
+    for (width, kind, starts) in [(2, 8, &[0, 2][..]), (3, 9, &[0, 1][..]), (4, 10, &[0][..])] {
+        for &first in starts {
+            for half in 0..width {
+                for start in [1, 0] {
+                    let mut ru = [Ru { kind: 15, start: 0 }; 4];
+                    ru[first..first + width].fill(Ru { kind, start: 0 });
+                    ru[first + half] = Ru { kind: 6, start };
+                    let mut words = [0; 8];
+                    words[0] = (6 << 24) | (2 << 29);
+                    words[1] = 4 << 16;
+                    for (i, r) in ru.into_iter().enumerate() {
+                        words[2] |= r.kind << (16 + 4 * i);
+                        words[3] |= r.start << (8 * i);
+                    }
+                    let bytes = words
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect::<Vec<_>>();
+                    let Some(Sample::UserPhy(_, phy)) = telemetry::decode(Tlv {
+                        header: 0,
+                        tag: telemetry::USER_PHY,
+                        declared: 32,
+                        user: 0,
+                        value: &bytes,
+                    })
+                    .map_err(error)?
+                    else {
+                        return Err(error("missing RU PHY"));
+                    };
+                    let allocation =
+                        Allocation::from_phy(phy).ok_or_else(|| error("missing MRU"))?;
+                    let packed = packed_ru(phy);
+                    write!(out, "{packed} ")?;
+                    emit(
+                        out,
+                        [
+                            allocation.size,
+                            allocation.index.ok_or_else(|| error("missing index"))?,
+                        ],
+                    )?;
+                    writeln!(out)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     sources(&mut out)?;
@@ -302,5 +408,7 @@ fn main() -> io::Result<()> {
     telemetry_vectors(&mut out)?;
     mpdu_vectors(&mut out)?;
     usig_vectors(&mut out)?;
+    eht_vectors(&mut out)?;
+    mru_vectors(&mut out)?;
     out.flush()
 }

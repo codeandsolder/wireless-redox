@@ -19,6 +19,7 @@ typedef uint64_t __le64;
 #define __packed __attribute__((packed))
 #define BIT(x) (UINT32_C(1) << (x))
 #define GENMASK(high, low) ((UINT32_MAX >> (31 - (high))) & (UINT32_MAX << (low)))
+#define GENMASK_ULL(high, low) ((UINT64_MAX >> (63 - (high))) & (UINT64_MAX << (low)))
 #define GET(mask, value) (((value) & (mask)) >> __builtin_ctzll(mask))
 
 #include "monitor_definitions.inc"
@@ -282,6 +283,153 @@ static void usig_vectors(void)
         puts("");
     }
 }
+
+/* Decode the reference masks independently from the Rust bit placement.
+ * The on-air NDP fields after LTF are corrected for overlapping masks in
+ * the pinned HAL; no CRC tail bits are synthesized. */
+#define K(field) IEEE80211_RADIOTAP_EHT_KNOWN_##field
+#define D(field) IEEE80211_RADIOTAP_EHT_DATA##field
+#define U(field) IEEE80211_RADIOTAP_EHT_USER_INFO_##field
+#define O(field) HAL_RX_EHT_SIG_OVERFLOW_INFO0_##field
+#define N(field) HAL_RX_EHT_SIG_NON_MUMIMO_USER_INFO0_##field
+#define M(field) HAL_RX_EHT_SIG_MUMIMO_USER_INFO0_##field
+#define A(field) HAL_RX_EHT_SIG_OFDMA_EB1_##field
+#define B(field) HAL_RX_EHT_SIG_OFDMA_EB2_##field
+
+static u32 eht_user(u32 raw, bool mu)
+{
+    u32 value = U(STA_ID_KNOWN) | U(MCS_KNOWN) | U(CODING_KNOWN);
+    if (mu) {
+        value |= MAP(M(STA_ID), U(STA_ID), raw) |
+                 MAP(M(MCS), U(MCS), raw) | MAP(M(CODING), U(CODING), raw);
+        const u32 spatial = GET(M(SPATIAL_CODING), raw);
+        if (spatial <= 63)
+            value |= U(SPATIAL_CONFIG_KNOWN_M) | SET(U(SPATIAL_CONFIG_M), spatial);
+    } else {
+        value |= U(NSS_KNOWN_O) | U(BEAMFORMING_KNOWN_O) |
+                 MAP(N(STA_ID), U(STA_ID), raw) |
+                 MAP(N(MCS), U(MCS), raw) | MAP(N(CODING), U(CODING), raw) |
+                 MAP(N(NSS), U(NSS_O), raw) | MAP(N(BEAMFORMED), U(BEAMFORMING_O), raw);
+    }
+    return value;
+}
+
+static void eht_vectors(void)
+{
+    for (u32 seed = 0; seed < 4096; seed++) {
+        struct hal_eht_sig_ofdma_cmn_eb input;
+        fill_words(&input, sizeof(input), seed);
+        const u64 first = le64toh(input.eb1.info0);
+        const u64 second = le64toh(input.eb2.info0);
+        const u32 raw = (u32)first;
+        const u32 mode = seed % 9; /* NDP, SU, MU-MIMO, six OFDMA widths */
+        const u32 gi[] = {0, 1, 0, 2};
+        const u32 ltf_size[] = {2, 2, 3, 3};
+        const u32 cp = GET(O(GI_LTF), raw);
+        const u32 ltf_count = GET(O(NUM_LTF_SYM), raw);
+        u32 known = K(SPATIAL_REUSE) | K(GI);
+        u32 data[9] = { MAP(O(SPATIAL_REUSE), D(0_SPATIAL_REUSE), raw) |
+                         SET(D(0_GI), gi[cp]) | SET(D(0_LTF), ltf_size[cp]) };
+        if (ltf_count <= 4) {
+            known |= K(EHT_LTF);
+            data[0] |= SET(D(0_EHT_LTF), ltf_count);
+        }
+        u32 user = 0;
+        if (mode == 0) {
+            known |= K(DISREGARD_S) | K(CRC1) | K(NSS_S) | K(BEAMFORMED_S);
+            data[0] |= MAP(GENMASK(15,14), D(0_DISREGARD_S), raw) |
+                       MAP(GENMASK(19,16), D(0_CRC1_O), raw);
+            data[7] = MAP(GENMASK(12,9), D(7_NSS_S), raw) |
+                      MAP(BIT(13), D(7_BEAMFORMED_S), raw);
+        } else {
+            known |= K(LDPC_EXTRA_SYM_OM) | K(PRE_PADD_FACOR_OM) |
+                     K(PE_DISAMBIGUITY_OM) | K(DISREGARD_O);
+            data[0] |= MAP(O(LDPC_EXTA_SYM), D(0_LDPC_EXTRA_SYM_OM), raw) |
+                       MAP(O(PRE_FEC_PAD_FACTOR), D(0_PRE_PADD_FACOR_OM), raw) |
+                       MAP(O(DISAMBIGUITY), D(0_PE_DISAMBIGUITY_OM), raw) |
+                       MAP(O(DISREGARD), D(0_DISREGARD_O), raw);
+            if (mode < 3) {
+                known |= K(NR_NON_OFDMA_USERS_M);
+                data[7] = MAP(HAL_RX_EHT_SIG_NON_OFDMA_INFO0_NUM_USERS,
+                              D(7_NUM_OF_NON_OFDMA_USERS), raw);
+                user = (u32)(first >> 32);
+            } else {
+                const u32 count[] = {1,1,2,4,8,8};
+                const u32 values[] = {
+                    GET(A(RU_ALLOC_1_1), first), GET(A(RU_ALLOC_1_2), first),
+                    GET(B(RU_ALLOC_2_1), second), GET(B(RU_ALLOC_2_2), second),
+                    GET(B(RU_ALLOC_2_3), second), GET(B(RU_ALLOC_2_4), second),
+                    GET(B(RU_ALLOC_2_5), second), GET(B(RU_ALLOC_2_6), second),
+                };
+                const u32 words[] = {1,2,3,3,4,5,5,6};
+                const u32 masks[] = {D(1_RU_ALLOC_CC_1_1_1), D(2_RU_ALLOC_CC_1_1_2),
+                    D(3_RU_ALLOC_CC_1_2_1), D(3_RU_ALLOC_CC_1_2_2),
+                    D(4_RU_ALLOC_CC_1_2_3), D(5_RU_ALLOC_CC_1_2_4),
+                    D(5_RU_ALLOC_CC_1_2_5), D(6_RU_ALLOC_CC_1_2_6)};
+                const u32 valid[] = {D(1_RU_ALLOC_CC_1_1_1_KNOWN), D(2_RU_ALLOC_CC_1_1_2_KNOWN),
+                    D(3_RU_ALLOC_CC_1_2_1_KNOWN), D(3_RU_ALLOC_CC_1_2_2_KNOWN),
+                    D(4_RU_ALLOC_CC_1_2_3_KNOWN), D(5_RU_ALLOC_CC_1_2_4_KNOWN),
+                    D(5_RU_ALLOC_CC_1_2_5_KNOWN), D(6_RU_ALLOC_CC_1_2_6_KNOWN)};
+                for (u32 i = 0; i < count[mode-3]; i++)
+                    data[words[i]] |= SET(masks[i], values[i]) | valid[i];
+                user = le32toh(input.user_field.mu_mimo.info0);
+            }
+        }
+        EMIT(known);
+        for (u32 i = 0; i < 9; i++) EMIT(data[i]);
+        EMIT(user); EMIT(eht_user(user, false)); EMIT(eht_user(user, true));
+        puts("");
+    }
+}
+
+static void mru_vectors(void)
+{
+    const u64 ru_11[] = {
+        HAL_EHT_RU_996_484_0,
+        HAL_EHT_RU_996_484_1,
+        HAL_EHT_RU_996_484_2,
+        HAL_EHT_RU_996_484_3,
+        HAL_EHT_RU_996_484_4,
+        HAL_EHT_RU_996_484_5,
+        HAL_EHT_RU_996_484_6,
+        HAL_EHT_RU_996_484_7
+    };
+    for (u32 i=0; i<8; i++) { EMIT(ru_11[i]); EMIT(11); EMIT(i); puts(""); }
+    const u64 ru_13[] = {
+        HAL_EHT_RU_996x2_484_0,
+        HAL_EHT_RU_996x2_484_1,
+        HAL_EHT_RU_996x2_484_2,
+        HAL_EHT_RU_996x2_484_3,
+        HAL_EHT_RU_996x2_484_4,
+        HAL_EHT_RU_996x2_484_5,
+        HAL_EHT_RU_996x2_484_6,
+        HAL_EHT_RU_996x2_484_7,
+        HAL_EHT_RU_996x2_484_8,
+        HAL_EHT_RU_996x2_484_9,
+        HAL_EHT_RU_996x2_484_10,
+        HAL_EHT_RU_996x2_484_11
+    };
+    for (u32 i=0; i<12; i++) { EMIT(ru_13[i]); EMIT(13); EMIT(i); puts(""); }
+    const u64 ru_15[] = {
+        HAL_EHT_RU_996x3_484_0,
+        HAL_EHT_RU_996x3_484_1,
+        HAL_EHT_RU_996x3_484_2,
+        HAL_EHT_RU_996x3_484_3,
+        HAL_EHT_RU_996x3_484_4,
+        HAL_EHT_RU_996x3_484_5,
+        HAL_EHT_RU_996x3_484_6,
+        HAL_EHT_RU_996x3_484_7
+    };
+    for (u32 i=0; i<8; i++) { EMIT(ru_15[i]); EMIT(15); EMIT(i); puts(""); }
+}
+#undef K
+#undef D
+#undef U
+#undef O
+#undef N
+#undef M
+#undef A
+#undef B
 #undef MAP
 #undef SET
 
@@ -293,5 +441,7 @@ int main(void)
     telemetry_vectors();
     mpdu_vectors();
     usig_vectors();
+    eht_vectors();
+    mru_vectors();
     return ferror(stdout) ? 1 : 0;
 }

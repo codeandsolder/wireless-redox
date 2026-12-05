@@ -74,7 +74,10 @@ fn stats_fixture() -> Vec<u8> {
 #[test]
 fn independent_users_and_out_of_order_bitmap_extensions() -> Result<(), String> {
     let mut cursor = State::default();
-    let mut users = [User::default(); telemetry::USERS];
+    let mut users = Box::<[User; telemetry::USERS]>::try_from(
+        vec![User::default(); telemetry::USERS].into_boxed_slice(),
+    )
+    .unwrap_or_else(|_| unreachable!());
     let ppdu = 0x8765_4321;
     assert!(cursor.observe(&mut users, Event::Begin(ppdu)).is_none());
     feed(
@@ -156,7 +159,10 @@ fn independent_users_and_out_of_order_bitmap_extensions() -> Result<(), String> 
 #[test]
 fn malformed_telemetry_is_local_and_discard_clears_pending_users() {
     let mut cursor = State::default();
-    let mut users = [User::default(); telemetry::USERS];
+    let mut users = Box::<[User; telemetry::USERS]>::try_from(
+        vec![User::default(); telemetry::USERS].into_boxed_slice(),
+    )
+    .unwrap_or_else(|_| unreachable!());
     assert!(cursor.observe(&mut users, Event::Begin(1)).is_none());
     feed(&mut cursor, &mut users, 1, USER_STATS, 2, &[0; 95]);
     feed(&mut cursor, &mut users, 1, START, 0, &[0; 24]);
@@ -181,10 +187,14 @@ fn malformed_telemetry_is_local_and_discard_clears_pending_users() {
             .is_none()
     );
     assert!(cursor.observe(&mut users, Event::Begin(3)).is_none());
+    let empty = Box::<[User; telemetry::USERS]>::try_from(
+        vec![User::default(); telemetry::USERS].into_boxed_slice(),
+    )
+    .unwrap_or_else(|_| unreachable!());
     let expected = telemetry::Report {
         ppdu: 3,
         common: telemetry::Common::default(),
-        users: &[User::default(); telemetry::USERS],
+        users: &empty,
     };
     assert_eq!(
         cursor.observe(&mut users, Event::Complete(3)),
@@ -255,4 +265,129 @@ fn checked_common_metadata_and_every_short_record() {
         })))
     );
     assert_eq!(telemetry::decode(tlv(511, 0, &[])), Ok(None));
+}
+
+#[test]
+fn eht_aggregates_cross_buffers_and_defer_usig_until_complete() -> Result<(), String> {
+    use wireless_ath12k::{
+        monitor_eht::{self, Format},
+        monitor_status::DUMMY,
+    };
+    let mut state = State::default();
+    let mut users = Box::<[User; telemetry::USERS]>::try_from(
+        vec![User::default(); telemetry::USERS].into_boxed_slice(),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let ppdu = 0x1234_5678;
+    assert!(state.observe(&mut users, Event::Begin(ppdu)).is_none());
+    let first = bytes(&[0x1a5d, 0x1234_5678, 0xdead_beef]);
+    let second = bytes(&[0x1a5c, 0x5678_9abc]);
+    feed(
+        &mut state,
+        &mut users,
+        ppdu,
+        monitor_eht::TAG,
+        63,
+        &first[..5],
+    );
+    feed(&mut state, &mut users, ppdu, DUMMY, 0, &[]);
+    feed(
+        &mut state,
+        &mut users,
+        ppdu,
+        monitor_eht::TAG,
+        63,
+        &first[5..],
+    );
+    feed(&mut state, &mut users, ppdu, monitor_eht::TAG, 7, &second);
+    feed(
+        &mut state,
+        &mut users,
+        ppdu,
+        telemetry::USIG,
+        0,
+        &bytes(&[0, 2]),
+    );
+    let Some(Completed::Report(report)) = state.observe(&mut users, Event::Complete(ppdu)) else {
+        return Err("missing report".into());
+    };
+    let a = report.users[63].eht_sig.ok_or("first EHT user")?;
+    let b = report.users[7].eht_sig.ok_or("second EHT user")?;
+    assert_eq!(a.raw.bytes(), first);
+    assert_eq!(b.raw.bytes(), second);
+    let a = a.signal.ok_or("first signal")?;
+    let b = b.signal.ok_or("second signal")?;
+    assert_eq!(a.common.format, Format::MuMimo);
+    assert_eq!(a.user_word, Some(0x1234_5678));
+    assert_eq!(b.user_word, Some(0x5678_9abc));
+    let common = report.common.signals.eht.ok_or("common signal")?;
+    assert_eq!(common, a.common.intersection(b.common));
+    assert_eq!(common.known & 2, 0);
+    assert!(report.users[0].eht_sig.is_none());
+    Ok(())
+}
+
+#[test]
+fn malformed_and_unsupported_eht_metadata_are_ppdu_local() -> Result<(), String> {
+    use wireless_ath12k::monitor_eht::{self, Error as EhtError};
+    let mut state = State::default();
+    let mut users = Box::<[User; telemetry::USERS]>::try_from(
+        vec![User::default(); telemetry::USERS].into_boxed_slice(),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    for (ppdu, data, usig, expected) in [
+        (1, &[0; 129][..], [0, 2], Error::Eht(EhtError::Overflow)),
+        (2, &[0; 7][..], [0, 2], Error::Eht(EhtError::Length)),
+    ] {
+        assert!(state.observe(&mut users, Event::Begin(ppdu)).is_none());
+        feed(&mut state, &mut users, ppdu, monitor_eht::TAG, 0, data);
+        feed(
+            &mut state,
+            &mut users,
+            ppdu,
+            telemetry::USIG,
+            0,
+            &bytes(&usig),
+        );
+        assert_eq!(
+            state.observe(&mut users, Event::Complete(ppdu)),
+            Some(Completed::Invalid {
+                ppdu,
+                reason: expected
+            })
+        );
+    }
+    assert!(state.observe(&mut users, Event::Begin(3)).is_none());
+    feed(&mut state, &mut users, 3, monitor_eht::TAG, 0, &[0; 128]);
+    assert!(
+        state
+            .observe(
+                &mut users,
+                Event::Discard {
+                    ppdu: 3,
+                    reason: Discard::Truncated
+                }
+            )
+            .is_none()
+    );
+    assert!(state.observe(&mut users, Event::Begin(4)).is_none());
+    feed(&mut state, &mut users, 4, monitor_eht::TAG, 0, &[0xff; 3]);
+    feed(
+        &mut state,
+        &mut users,
+        4,
+        telemetry::USIG,
+        0,
+        &bytes(&[1, 0]),
+    );
+    let Some(Completed::Report(report)) = state.observe(&mut users, Event::Complete(4)) else {
+        return Err("unsupported PHY version must retain the original aggregate".into());
+    };
+    assert!(report.common.signals.eht.is_none());
+    assert_eq!(report.users[0].eht_sig.map(|v| v.signal), Some(None));
+    assert_eq!(
+        report.users[0].eht_sig.map(|v| v.raw.bytes().len()),
+        Some(3)
+    );
+    Ok(())
 }
