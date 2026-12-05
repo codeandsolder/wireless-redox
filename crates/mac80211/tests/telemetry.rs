@@ -14,7 +14,7 @@ fn stamp(ticks: u64) -> Stamp {
     }
 }
 
-fn scope() -> Scope {
+const fn scope() -> Scope {
     Scope {
         device: NonZeroU64::MIN,
         radio: NonZeroU64::MIN,
@@ -242,6 +242,7 @@ fn every_event_preserves_optional_zero_and_maxima() {
             queue: 0,
             work: u32::MAX,
             budget: 0,
+            duration_ns: Some(u64::MAX),
         },
         Event::Correlation {
             other: stamp(0),

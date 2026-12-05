@@ -188,7 +188,18 @@ impl Event {
                 queue,
                 work,
                 budget,
-            } => [VERSION + 7, queue as u64, work as u64, budget as u64, 0, 0],
+                duration_ns,
+            } => [
+                VERSION + 7,
+                queue as u64,
+                work as u64,
+                budget as u64,
+                duration_ns.is_some() as u64,
+                match duration_ns {
+                    Some(ns) => ns,
+                    None => 0,
+                },
+            ],
             Self::Occupancy {
                 queue: q,
                 id,
@@ -270,6 +281,11 @@ impl Event {
                 queue: read32(arg1)?,
                 work: read32(arg2)?,
                 budget: read32(arg3)?,
+                duration_ns: match arg4 {
+                    0 => None,
+                    1 => Some(arg5),
+                    _ => return Err(Error::Encoding),
+                },
             }),
             8 => Ok(Self::Occupancy {
                 queue: decode_queue(arg1)?,

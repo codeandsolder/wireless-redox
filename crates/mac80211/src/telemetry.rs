@@ -137,7 +137,8 @@ pub enum Queue {
 /// Source of an activity or power-state observation.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Activity {
-    /// Scan request or actual scan completion.
+    /// Scan request (state 1) or actual completion (state 0).
+    /// Completion detail 0 means success, nonzero means abort/failure.
     Scan,
     /// Runtime PM awake/asleep.
     RuntimePm,
@@ -222,6 +223,8 @@ pub enum Event {
         work: u32,
         /// Poll budget.
         budget: u32,
+        /// Actual elapsed poll duration, when sampled by its producer.
+        duration_ns: Option<u64>,
     },
     /// Actual occupancy snapshot, not an inferred packet count.
     Occupancy {
