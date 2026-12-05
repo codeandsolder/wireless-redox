@@ -90,6 +90,17 @@ pub(super) fn crypto<'a>(attrs: &Request<'a, '_>, limits: Limits<'_>) -> Result<
     if mfp > 2 || (mfp == 2 && !limits.features.contains(super::Qualified::OPTIONAL_MFP)) {
         return Err(Error::INVALID);
     }
+    let protocol = attrs
+        .u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE)?
+        .unwrap_or(0x888e);
+    if protocol < 1536
+        || (protocol != 0x888e
+            && !limits
+                .features
+                .contains(super::Qualified::CONTROL_PORT_PROTOCOL))
+    {
+        return Err(Error::INVALID);
+    }
     let over_nl80211 = attrs.flag(u::NL80211_ATTR_CONTROL_PORT_OVER_NL80211);
     if over_nl80211 {
         if !attrs.flag(u::NL80211_ATTR_SOCKET_OWNER) {
@@ -121,9 +132,7 @@ pub(super) fn crypto<'a>(attrs: &Request<'a, '_>, limits: Limits<'_>) -> Result<
         mfp,
         port: ControlPort {
             controlled: attrs.flag(u::NL80211_ATTR_CONTROL_PORT),
-            ethertype: attrs
-                .u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE)?
-                .unwrap_or(0x888e),
+            ethertype: protocol,
             transport: if over_nl80211 {
                 PortTransport::Netlink {
                     no_preauth: attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_PREAUTH),

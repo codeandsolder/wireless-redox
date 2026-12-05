@@ -10,15 +10,15 @@ const __LOG_PREFIX: &[u8] = b"wireless_redox_probe\0";
 #[path = "../adapter/ce.rs"]
 mod ce;
 
+#[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
+#[path = "../adapter/crypto.rs"]
+mod crypto;
 #[allow(
     dead_code,
     reason = "compile-only kernel streaming adapter qualification"
 )]
 #[path = "../adapter/streaming.rs"]
 mod streaming;
-#[allow(dead_code, reason = "compile-only shared kernel crypto qualification")]
-#[path = "../adapter/crypto.rs"]
-mod crypto;
 
 #[allow(dead_code, reason = "compile-only shared netdev skb qualification")]
 #[path = "../adapter/host_skb.rs"]
@@ -30,21 +30,73 @@ mod host_skb;
 #[path = "../adapter/wireless_core.rs"]
 mod wireless_core;
 
+#[allow(
+    dead_code,
+    reason = "compile-only shared native station skb gate qualification"
+)]
+#[path = "../adapter/native_station_tx.rs"]
+mod native_station_tx;
+
+type NativeGate<'a, 'i, 'r> = native_station_tx::Gate<
+    'a,
+    'i,
+    'r,
+    wireless_cfg80211::inventory::Profile<'static>,
+    wireless_cfg80211::regulatory::Policy<'static>,
+>;
+type NativeLink<'a> = wireless_cfg80211::runtime::station::TxLink<'a, [u8; 16]>;
+
+#[used]
+static NATIVE_ENQUEUE: fn(
+    &mut NativeGate<'_, '_, '_>,
+    &NativeLink<'_>,
+    wireless_mac80211::runtime::tx::Route,
+    host_skb::HostSkb,
+) -> core::result::Result<
+    (),
+    wireless_cfg80211::runtime::station::Rejected<host_skb::HostSkb>,
+> = native_station_tx::enqueue;
+
+#[used]
+static NATIVE_ENQUEUE_CONTROL: fn(
+    &mut NativeGate<'_, '_, '_>,
+    &NativeLink<'_>,
+    &wireless_cfg80211::runtime::control_port::Transmit<'_>,
+    host_skb::HostSkb,
+    &mut wireless_cfg80211::runtime::control_port::Cookies,
+) -> core::result::Result<
+    Option<core::num::NonZeroU64>,
+    wireless_cfg80211::runtime::station::Rejected<host_skb::HostSkb>,
+> = native_station_tx::enqueue_control;
+
+#[used]
+static NATIVE_RESERVE: fn(
+    &mut NativeGate<'_, '_, '_>,
+    &NativeLink<'_>,
+    wireless_mac80211::tx_scheduler::QueueId,
+    fn(&host_skb::HostSkb) -> u32,
+    &mut Option<wireless_mac80211::runtime::tx::Reserved<host_skb::HostSkb>>,
+) -> wireless_cfg80211::dispatch::Result<
+    wireless_cfg80211::runtime::station::Publication,
+> = native_station_tx::reserve;
+
 #[used]
 static NATIVE_CONTROL_SKB: fn(
     &wireless_cfg80211::runtime::control_port::Transmit<'_>,
 ) -> kernel::error::Result<host_skb::HostSkb> = host_skb::HostSkb::control;
 
 #[used]
-static NATIVE_SKB_HEADER: fn(&host_skb::HostSkb) -> Option<wireless_ieee80211::msdu::EthernetHeader> =
-    host_skb::HostSkb::header;
+static NATIVE_SKB_HEADER: fn(
+    &host_skb::HostSkb,
+) -> Option<wireless_ieee80211::msdu::EthernetHeader> = host_skb::HostSkb::header;
 
 #[used]
 static NATIVE_RADIO_ALLOCATE: fn(
     core::num::NonZeroU64,
     wireless_mac80211::tx_scheduler::Policy,
     (usize, usize, usize),
-) -> kernel::error::Result<wireless_core::Radio<host_skb::HostSkb>> =
+)
+    -> kernel::error::Result<wireless_core::Radio<host_skb::HostSkb>> =
     wireless_core::radio::<host_skb::HostSkb>;
 
 #[allow(dead_code, reason = "compile-only shared IRQ-lock qualification")]

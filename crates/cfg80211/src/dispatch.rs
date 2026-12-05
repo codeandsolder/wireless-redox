@@ -495,6 +495,8 @@ impl Qualified {
     pub const HANDSHAKE_1X: Self = Self(128);
     /// Per-peer IBSS group key support.
     pub const IBSS_RSN: Self = Self(256);
+    /// Arbitrary negotiated control-port `EtherType`.
+    pub const CONTROL_PORT_PROTOCOL: Self = Self(512);
 
     /// Combine independently qualified features.
     #[must_use = "retain only explicitly qualified features"]

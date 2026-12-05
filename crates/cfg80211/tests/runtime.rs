@@ -364,9 +364,15 @@ fn rf_renewal_and_revocation_between_mapping_and_publication_are_fenced() -> Tes
     assert_eq!(first.grant(), grant);
     check(rf.renew(grant.ticket, 2000, 7))?;
     assert_eq!(
-        station::arm_batch(&reg, &mut rf, &mut radio, &[first], 8, |_| Ok((
-            &peer, &sta
-        ))),
+        station::arm_batch(
+            &reg,
+            &mut rf,
+            &mut radio,
+            &[(first, 7u8)],
+            |p| &p.0,
+            8,
+            |_| Ok((&peer, &sta))
+        ),
         Err(Error::STALE)
     );
     let renewed = check(binding.prepare(&reg, &mut rf, &radio, (&peer, &sta), reservation, 9))?;
@@ -376,6 +382,7 @@ fn rf_renewal_and_revocation_between_mapping_and_publication_are_fenced() -> Tes
         &mut rf,
         &mut radio,
         &[renewed],
+        |p| p,
         10,
         |_| Ok((&peer, &sta)),
     ))?;
@@ -433,9 +440,15 @@ fn wrong_network_and_closed_inventory_cannot_arm_qualified_mac_receipt() -> Test
     let staged = check(binding.prepare(&reg, &mut rf, &radio, (&peer, &sta), reservation, 7))?;
     check(reg.close_link(link))?;
     assert!(
-        station::arm_batch(&reg, &mut rf, &mut radio, &[staged], 8, |_| Ok((
-            &peer, &sta
-        )))
+        station::arm_batch(
+            &reg,
+            &mut rf,
+            &mut radio,
+            &[staged],
+            |p| p,
+            8,
+            |_| Ok((&peer, &sta))
+        )
         .is_err()
     );
     assert_eq!(radio.pending_us(), 100);
@@ -447,6 +460,79 @@ fn wrong_network_and_closed_inventory_cannot_arm_qualified_mac_receipt() -> Test
     assert_eq!(radio.pending_us(), 0);
     check(radio.retire_queue(&peer, q))?;
     check(reg.retire_link_drained(link))?;
+    Ok(())
+}
+
+#[test]
+fn scoped_gate_preserves_packet_and_fences_revoked_authority() -> Test {
+    let mut rf = rf_authority()?;
+    let mut rf = rf.owner();
+    let grant = grant(&mut rf, BSSID, 1)?;
+    let mut inv = inventory()?;
+    let mut reg = inv.registry();
+    let (activation, link) = publish_link(&mut reg, &grant)?;
+    let (sta, id) = connected(activation, link)?;
+    let (mut radio, peer, route) = tx(&sta, id)?;
+    let binding = check(LinkBinding::new(
+        &reg,
+        &mut rf,
+        &sta,
+        route,
+        (activation, link),
+        grant.ticket,
+        5,
+    ))?;
+    let live = station::TxLink {
+        binding,
+        peer: &peer,
+        station: &sta,
+    };
+    let mut packet = Box::new([0; 32]);
+    packet[..6].copy_from_slice(&BSSID);
+    packet[6..12].copy_from_slice(&MAC);
+    packet[12..14].copy_from_slice(&[8, 0]);
+    let pointer = packet.as_ptr();
+    let header = |p: &Packet| {
+        Ethernet::from_wire(Span::linear(p.as_slice()))
+            .ok()
+            .map(|f| f.header)
+    };
+    check(
+        station::Gate::new(&reg, &mut rf, &mut radio, (6, 6000))
+            .enqueue(&live, route, packet, header),
+    )?;
+    assert!(radio.start_round(Ac::BestEffort));
+    let Selection::Ready(q) = check(radio.next_queue(Ac::BestEffort))? else {
+        return Err("selection".into());
+    };
+    let mut slot = None;
+    let staged = check(
+        station::Gate::new(&reg, &mut rf, &mut radio, (7, 7000)).reserve(
+            &live,
+            q,
+            |_| 100,
+            &mut slot,
+        ),
+    )?;
+    let (packet, reservation) = slot.take().ok_or("lost packet")?.into_parts();
+    assert_eq!(packet.as_ptr(), pointer);
+    check(rf.revoke(grant.ticket, 8))?;
+    let mut gate = station::Gate::new(&reg, &mut rf, &mut radio, (9, 9000));
+    assert_eq!(
+        gate.arm_batch(&[(staged, 42u32)], |item| &item.0, |_| Ok((&peer, &sta))),
+        Err(Error::STALE)
+    );
+    let Err(rejected) = gate.enqueue(&live, route, packet, header) else {
+        return Err("revoked authority admitted".into());
+    };
+    assert_eq!(rejected.reason, Error::STALE);
+    assert_eq!(rejected.packet.as_ptr(), pointer);
+    let returned = check(radio.cancel(reservation, rejected.packet, Cancel::Return, 9001))?
+        .ok_or("lost cancelled packet")?;
+    assert_eq!(returned.packet().as_ptr(), pointer);
+    check(radio.return_queue(q, 9002))?;
+    assert_eq!(radio.pending_us(), 0);
+    check(rf.release_after_drain(grant.ticket, None, 10))?;
     Ok(())
 }
 

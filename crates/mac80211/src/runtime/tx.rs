@@ -115,11 +115,12 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    /// Consume the terminal status identity, if originally requested.
+    /// Inspect the retained terminal status identity, if originally requested.
+    /// Keep the owner until actual publication or definitive destination loss.
     /// The last flag says whether physical publication occurred; only an
     /// actually qualified hardware ACK may set ACK in a status report.
     #[must_use = "publish the actual original control-port status"]
-    pub fn status(self) -> Option<(Route, NonZeroU64, bool)> {
+    pub fn status(&self) -> Option<(Route, NonZeroU64, bool)> {
         self.cookie
             .map(|cookie| (self.route, cookie, self.published))
     }
@@ -454,6 +455,12 @@ pub struct Reserved<P> {
 }
 
 impl<P> Reserved<P> {
+    /// Inspect the exact private reservation while retaining the packet.
+    #[must_use = "prepare or cancel this exact original reservation"]
+    pub const fn reservation(&self) -> Reservation {
+        self.reservation
+    }
+
     /// Move the original packet and receipt into the hardware staging owner.
     #[must_use = "retain both owners through DMA staging"]
     pub fn into_parts(self) -> (P, Reservation) {

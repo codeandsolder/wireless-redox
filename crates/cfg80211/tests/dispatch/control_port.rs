@@ -315,7 +315,6 @@ fn select(radio: &mut Tx) -> TestResult<wireless_mac80211::tx_scheduler::QueueId
 
 fn send_control(
     reg: &Registry<'_, Profile<'static>>,
-    target: Target,
     frontend: &Frontend,
     binding: &Binding,
     link: &port::Link<'_, [u8; 16]>,
@@ -376,21 +375,38 @@ fn send_control(
             .is_err()
     );
     let mut wire = [0; 256];
-    let event = checked(
-        replies::ControlStatus {
-            interface: target.interface,
-            namespace: NS,
-            cookie,
-            frame: Span::linear(&packet),
-            acked: false,
-        }
-        .event(replies::Encoding::new(&mut wire, 0, false)),
-    )?;
+    let status =
+        checked(binding.status(reg, &terminal, Span::linear(&packet), false))?.ok_or("status")?;
+    let event = checked(status.event(replies::Encoding::new(&mut wire, 0, false)))?;
     assert_eq!(
         event.destination,
         replies::Destination::Multicast(NS, Multicast::Mlme)
     );
     assert_eq!(wire[0], u::NL80211_CMD_CONTROL_PORT_FRAME_TX_STATUS);
+    let pointer = packet.as_ptr();
+    let next = checked(port::enqueue(
+        radio,
+        link,
+        &qualified,
+        packet,
+        |bytes| header(bytes),
+        &mut cookies,
+        10_005,
+    ))?
+    .ok_or("cancelled cookie")?;
+    assert_ne!(next, cookie);
+    checked(radio.close_queue(route))?;
+    let (packet, terminal) = checked(radio.drain(link.peer, q))?
+        .ok_or("drained skb")?
+        .retire();
+    assert_eq!(packet.as_ptr(), pointer);
+    assert_eq!(terminal.status(), Some((route, next, false)));
+    let frame = Span::linear(&packet);
+    assert!(matches!(
+        binding.status(reg, &terminal, frame, true),
+        Err(Error::PROTOCOL)
+    ));
+    assert!(checked(binding.status(reg, &terminal, frame, false))?.is_some());
     Ok(())
 }
 
@@ -420,7 +436,7 @@ fn real_association_control_port_transport_and_status() -> TestResult {
         };
         rx_check(&registry, &binding, &link, netlink)?;
         frontend.state.connected = true;
-        send_control(&registry, target, &frontend, &binding, &link, &mut radio)?;
+        send_control(&registry, &frontend, &binding, &link, &mut radio)?;
         let _ = checked(connection.socket_closed(&mut sta, context().socket, 20))?;
         let retired = port::Link {
             station: &sta,

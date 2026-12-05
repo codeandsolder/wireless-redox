@@ -5,6 +5,9 @@
 //! MLME, keys, scheduler and physical producer update. A copied channel
 //! grant or a numeric radio/link index is never sufficient authorization.
 
+mod gate;
+pub use gate::{Gate, Rejected, TxLink};
+
 use core::ops::DerefMut;
 use wireless_mac80211::{
     mlme,
@@ -261,11 +264,12 @@ impl Publication {
 /// # Errors
 /// Any stale or invalid RF, inventory, MLME, security or scheduler owner.
 /// The entire batch remains unarmed on failure.
-pub fn arm_batch<'a, P, O, Q, S, K: 'a, I: ProfileSource, R: PolicyProvider>(
+pub fn arm_batch<'a, P, O, Q, S, K: 'a, I: ProfileSource, R: PolicyProvider, T>(
     registry: &Registry<'_, I>,
     rf: &mut rf::Owner<'_, R>,
     radio: &mut Radio<P, O, Q, S>,
-    items: &[Publication],
+    items: &[T],
+    publication_of: impl Fn(&T) -> &Publication,
     now_ms: u64,
     mut resolve: impl FnMut(Route) -> Result<(&'a Peer<K>, &'a mlme::Station)>,
 ) -> Result<()>
@@ -280,8 +284,9 @@ where
     radio
         .arm_batch(
             items,
-            |p| p.mac,
-            |p| {
+            |item| publication_of(item).mac,
+            |item| {
+                let p = publication_of(item);
                 let checked = (|| {
                     let (peer, station) = resolve(p.route())?;
                     let grant = p

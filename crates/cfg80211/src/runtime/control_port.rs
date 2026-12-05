@@ -6,7 +6,10 @@
 //! publication; RX crypto evidence is not inferred from the selected TX key.
 
 use core::{num::NonZeroU64, ops::DerefMut};
-use wireless_ieee80211::msdu::{Ethernet, EthernetHeader};
+use wireless_ieee80211::{
+    msdu::{Ethernet, EthernetHeader},
+    scatter::Span,
+};
 use wireless_mac80211::{
     mlme::{self, ConnectionId, RxLink},
     runtime::tx::{self as mac, Peer, PortPolicy, Radio, Route},
@@ -17,7 +20,7 @@ use crate::{
     dispatch::{
         Error, Result, Socket, Target,
         operations::ControlFrame,
-        replies::ControlRx,
+        replies::{ControlRx, ControlStatus},
         station::{ControlPort, PortTransport},
     },
     inventory::{
@@ -241,6 +244,49 @@ impl Binding {
             header.destination = original.target.local().bytes();
         }
         Ok(Delivery::Ethernet(header))
+    }
+
+    /// Construct a status report only from an exact terminal owner. A
+    /// canceled never-visible packet cannot report a positive hardware ACK.
+    ///
+    /// The caller retains the original status frame and terminal owner
+    /// until actual delivery or definitive loss, including encoding retry.
+    ///
+    /// # Errors
+    /// Foreign association/interface or impossible ACK evidence.
+    pub fn status<'a, P: ProfileSource>(
+        &self,
+        registry: &Registry<'_, P>,
+        terminal: &mac::Terminal,
+        frame: Span<'a>,
+        acked: bool,
+    ) -> Result<Option<ControlStatus<'a>>> {
+        let Some((route, cookie, published)) = terminal.status() else {
+            return Ok(None);
+        };
+        if route.source().connection != self.connection {
+            return Err(Error::STALE);
+        }
+        if acked && !published {
+            return Err(Error::PROTOCOL);
+        }
+        let interface = registry.resolve(
+            self.namespace,
+            Selector {
+                wdev: Some(self.activation.interface().wire().get()),
+                ..Selector::default()
+            },
+        )?;
+        if interface.id != self.activation.interface() {
+            return Err(Error::STALE);
+        }
+        Ok(Some(ControlStatus {
+            interface,
+            namespace: self.namespace,
+            cookie,
+            frame,
+            acked,
+        }))
     }
 
     /// Qualify the exact selected TX route for an accepted netlink request.
