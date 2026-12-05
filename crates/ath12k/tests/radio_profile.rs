@@ -115,3 +115,76 @@ fn invalid_ppe_does_not_overrun_or_publish_a_partial_element() -> Result<(), Str
     assert_eq!(BandProfile::new(&caps, Band::Ghz2, true), Err(Error::Ppe));
     Ok(())
 }
+
+#[test]
+fn monitor_tuning_selects_actual_generation_and_clamps_firmware_power() -> Result<(), String> {
+    use wireless_ath12k::{
+        monitor_channel::Request, regulatory_policy::Limits, wmi_regulatory::Modulation,
+    };
+    use wireless_ieee80211::channel::Channel;
+    let caps = inventory(0, true)?;
+    let profile = check(BandProfile::new(&caps, Band::Ghz5, true))?.ok_or("5 GHz")?;
+    let request = Request {
+        primary: Channel {
+            band: Band::Ghz5,
+            number: 36,
+        },
+        center_mhz: 5210,
+        width_mhz: 80,
+        max_power: 30,
+        max_reg_power: 33,
+        max_antenna_gain: 8,
+        passive: false,
+        radar: false,
+    };
+    let limits = Limits {
+        power_half_dbm: 39,
+        antenna_half_dbi: 9,
+        passive: true,
+        radar: true,
+        modulation: Modulation::He,
+        eht: true,
+    };
+    for (modulation, eht, mode) in [
+        (Modulation::He, true, 26),
+        (Modulation::He, false, 18),
+        (Modulation::Vht, false, 10),
+    ] {
+        let tuning =
+            check(request.qualified_tuning(caps.radio, &profile, limits, modulation, eht))?;
+        let channel = tuning.profile.channel;
+        assert_eq!(channel.mode, mode);
+        assert_eq!(
+            (
+                channel.max_power,
+                channel.max_reg_power,
+                channel.max_antenna_gain
+            ),
+            (19, 19, 4)
+        );
+        assert_eq!(channel.flags, (1 << 7) | (1 << 10));
+    }
+    assert!(
+        request
+            .qualified_tuning(caps.radio, &profile, limits, Modulation::Ht, false)
+            .is_err()
+    );
+    let high = check(BandProfile::new(&caps, Band::Ghz6, true))?.ok_or("6 GHz")?;
+    let request = Request {
+        primary: Channel {
+            band: Band::Ghz6,
+            number: 1,
+        },
+        center_mhz: 6105,
+        width_mhz: 320,
+        ..request
+    };
+    assert!(
+        request
+            .qualified_tuning(caps.radio, &high, limits, Modulation::He, false)
+            .is_err()
+    );
+    let tuning = check(request.qualified_tuning(caps.radio, &high, limits, Modulation::He, true))?;
+    assert_eq!(tuning.profile.channel.mode, 30);
+    Ok(())
+}

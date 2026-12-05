@@ -626,6 +626,17 @@ impl Registry {
         ))
     }
 
+    // No pending or started VDEV may cross a country/list replacement.
+    pub(crate) fn regulatory_idle(&self) -> bool {
+        self.slots.iter().flatten().all(|lane| {
+            !lane.busy()
+                && matches!(
+                    lane.phase(),
+                    Phase::Vacant | Phase::Created | Phase::Deleted
+                )
+        })
+    }
+
     pub(crate) fn check_monitor(&self, target: VifTarget) -> Result<(), Error> {
         let lane = self.lane(target)?;
         if lane.busy() {

@@ -325,6 +325,39 @@ fn eht(raw: EhtPhy, band: Band, he: &He) -> Result<Eht, Error> {
     Ok(Eht { mac, phy, mcs, ppe })
 }
 
+/// Original physical channel table before chip/board/rule qualification.
+pub fn channel_inventory(band: Band) -> impl Iterator<Item = Channel> {
+    let low = (1..=14).filter(move |_| band == Band::Ghz2);
+    let mid = (36..=64)
+        .step_by(4)
+        .chain((100..=144).step_by(4))
+        .chain((149..=177).step_by(4))
+        .filter(move |_| band == Band::Ghz5);
+    let high = core::iter::once(2)
+        .chain((1..=233).step_by(4))
+        .filter(move |_| band == Band::Ghz6);
+    low.chain(mid)
+        .chain(high)
+        .map(move |number| Channel { band, number })
+}
+
+/// Original upper-5 GHz service/DFS-region restriction. Both the Linux
+/// regulatory view and the firmware regulatory event must permit it.
+#[must_use = "restrict channels 169 through 177 without the upper-5 GHz service"]
+pub fn permits_region(
+    band: Band,
+    upper_5g: bool,
+    center_mhz: u32,
+    width_mhz: u16,
+    dfs_region: u8,
+) -> bool {
+    if band != Band::Ghz5 || upper_5g || matches!(dfs_region, 2 | 3) {
+        return true;
+    }
+    let edge = (u32::from(width_mhz) / 2).saturating_sub(10);
+    center_mhz.saturating_add(edge) < 5845 || center_mhz.saturating_sub(edge) > 5885
+}
+
 impl BandProfile {
     /// Derive the selected band's physical capability inventory. Board
     /// policy may suppress EHT, never invent a missing capability.
@@ -381,26 +414,11 @@ impl BandProfile {
     /// Original physical channel table, restricted to the selected PHY's
     /// range. The 5.9 GHz FCC restriction is checked on channel admission.
     pub fn channels(&self) -> impl Iterator<Item = Channel> + '_ {
-        let low = (1..=14).filter(|_| self.band == Band::Ghz2);
-        let mid = (36..=64)
-            .step_by(4)
-            .chain((100..=144).step_by(4))
-            .chain((149..=177).step_by(4))
-            .filter(|_| self.band == Band::Ghz5);
-        let high = core::iter::once(2)
-            .chain((1..=233).step_by(4))
-            .filter(|_| self.band == Band::Ghz6);
-        low.chain(mid)
-            .chain(high)
-            .map(|number| Channel {
-                band: self.band,
-                number,
-            })
-            .filter(|channel| {
-                channel
-                    .frequency_khz()
-                    .is_some_and(|khz| (self.range[0]..=self.range[1]).contains(&(khz / 1000)))
-            })
+        channel_inventory(self.band).filter(|channel| {
+            channel
+                .frequency_khz()
+                .is_some_and(|khz| (self.range[0]..=self.range[1]).contains(&(khz / 1000)))
+        })
     }
 
     /// The exact band-specific legacy-rate inventory.
@@ -417,11 +435,7 @@ impl BandProfile {
     /// An unknown DFS region does not establish the non-FCC exception.
     #[must_use = "qualify the complete occupied channel against firmware service limits"]
     pub fn permits_region(&self, center_mhz: u32, width_mhz: u16, dfs_region: u8) -> bool {
-        if self.band != Band::Ghz5 || self.upper_5g || matches!(dfs_region, 2 | 3) {
-            return true;
-        }
-        let edge = (u32::from(width_mhz) / 2).saturating_sub(10);
-        center_mhz.saturating_add(edge) < 5845 || center_mhz.saturating_sub(edge) > 5885
+        permits_region(self.band, self.upper_5g, center_mhz, width_mhz, dfs_region)
     }
 
     /// Whether the physical PHY profile permits the contiguous width.

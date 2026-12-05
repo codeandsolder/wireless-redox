@@ -174,6 +174,8 @@ mod monitor_control;
 mod monitor_netdev;
 #[path = "../adapter/monitor_wiphy.rs"]
 mod monitor_wiphy;
+#[path = "../adapter/regulatory_control.rs"]
+mod regulatory_control;
 #[path = "../adapter/wiphy.rs"]
 mod wiphy;
 mod wiphy_check;
@@ -356,7 +358,7 @@ mod startup_codegen {
     static MONITOR_RETUNE: fn(
         &Arc<MonitorRegistration>,
         Option<super::wiphy::Interface>,
-        Option<wireless_ath12k::monitor_control::Tuning>,
+        super::regulatory_control::Candidate,
     ) -> Result = MonitorRegistration::set_tuning;
     #[used]
     static MONITOR_DRAIN_REQUEST: fn(

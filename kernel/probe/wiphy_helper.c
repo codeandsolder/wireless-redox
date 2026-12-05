@@ -85,11 +85,12 @@ struct redox_scan_hint {
 /* Value-only monitor chandef. No Linux channel or netdev pointer is
  * retained by the asynchronous Rust control worker. */
 struct redox_monitor_channel {
-	u32 primary, center;
+	u32 primary, center, flags;
 	s32 power, reg_power, antenna_gain;
 	u16 width, number;
 	u8 band, passive, radar, noht;
 	u8 dfs_region;
+	s8 psd;
 };
 
 struct redox_radio_ops {
@@ -113,7 +114,9 @@ struct redox_band {
 struct redox_radio {
 	const void *owner;
 	struct redox_radio_ops ops;
-	u8 dfs_region;
+	u8 dfs_region, initiator, environment;
+	u8 country[2];
+	bool has_country;
 	struct redox_band bands[3];
 };
 
@@ -166,6 +169,15 @@ static void redox_regulatory(struct wiphy *wiphy, struct regulatory_request *req
 	struct redox_radio *radio = wiphy_priv(wiphy);
 
 	radio->dfs_region = req ? req->dfs_region : NL80211_DFS_UNSET;
+	radio->has_country = !!req;
+	if (req) {
+		memcpy(radio->country, req->alpha2, sizeof(radio->country));
+		radio->initiator = req->initiator;
+		radio->environment = req->country_ie_env;
+	} else {
+		radio->initiator = 0;
+		radio->environment = 0;
+	}
 	if (req)
 		radio->ops.regulatory(radio->owner, wiphy, (const u8 *)req->alpha2,
 				     req->initiator, req->dfs_region,
@@ -213,6 +225,7 @@ static int redox_monitor_definition(struct wiphy *wiphy,
 	req.power = primary->max_power;
 	req.reg_power = primary->max_reg_power;
 	req.antenna_gain = primary->max_antenna_gain;
+	req.psd = S8_MAX;
 	first = req.center - req.width / 2 + 10;
 	last = req.center + req.width / 2 - 10;
 	for (freq = first; freq <= last; freq += 20) {
@@ -222,6 +235,9 @@ static int redox_monitor_definition(struct wiphy *wiphy,
 		req.power = min(req.power, c->max_power);
 		req.reg_power = min(req.reg_power, c->max_reg_power);
 		req.antenna_gain = min(req.antenna_gain, c->max_antenna_gain);
+		req.flags |= c->flags;
+		if (c->flags & IEEE80211_CHAN_PSD)
+			req.psd = min(req.psd, c->psd);
 		req.passive |= !!(c->flags & IEEE80211_CHAN_NO_IR);
 		req.radar |= !!(c->flags & IEEE80211_CHAN_RADAR);
 	}
@@ -301,6 +317,7 @@ int wireless_redox_wiphy_band(struct wiphy *wiphy, u8 band,
 			      const struct redox_legacy_caps *legacy,
 			      const struct redox_role_caps *caps, u8 roles);
 int wireless_redox_wiphy_register(struct wiphy *wiphy);
+void wireless_redox_wiphy_refresh_regulatory(struct wiphy *wiphy);
 u32 wireless_redox_wiphy_channel_count(const struct wiphy *wiphy, u8 band);
 int wireless_redox_wiphy_channel(const struct wiphy *wiphy, u8 band,
 				 u32 index, struct redox_reg_channel *out);
@@ -495,6 +512,17 @@ int wireless_redox_wiphy_channel(const struct wiphy *wiphy, u8 band,
 int wireless_redox_wiphy_register(struct wiphy *wiphy)
 {
 	return wiphy_register(wiphy);
+}
+
+void wireless_redox_wiphy_refresh_regulatory(struct wiphy *wiphy)
+{
+	struct redox_radio *radio = wiphy_priv(wiphy);
+
+	wiphy_lock(wiphy);
+	radio->ops.regulatory(radio->owner, wiphy,
+			radio->has_country ? radio->country : NULL,
+			radio->initiator, radio->dfs_region, radio->environment);
+	wiphy_unlock(wiphy);
 }
 
 void wireless_redox_wiphy_free(struct wiphy *wiphy, bool registered)

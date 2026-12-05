@@ -25,6 +25,19 @@ const CHANNEL_BYTES: usize = 28;
 /// Original firmware limit per scan-channel-list command.
 pub const MAX_BATCH: usize = 58;
 
+/// Maximum encoded WMI scan-list command, including the message header.
+pub const MAX_SCAN_BYTES: usize = LIST_HEADER + MAX_BATCH * CHANNEL_BYTES;
+const MAX_RULE_BYTES: usize = (2 * 10 + 9 * 5) * (RULE_BYTES + 4);
+
+/// Commands which must pass through the typed regulatory publication owner.
+#[must_use = "prevent raw service sends from bypassing regulatory ownership"]
+pub const fn is_command(id: MessageId) -> bool {
+    matches!(
+        id,
+        MessageId::SET_INIT_COUNTRY | MessageId::SET_CURRENT_COUNTRY | MessageId::SCAN_CHANNEL_LIST
+    )
+}
+
 /// Regulatory wire geometry or semantic validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -370,6 +383,18 @@ impl<'a> Event<'a> {
     pub const fn dfs_region(&self) -> u32 {
         self.field(6)
     }
+
+    /// Firmware DFS region projected to the Linux FCC/ETSI/JP enumeration.
+    #[must_use = "apply the upper-5 GHz service restriction to firmware policy"]
+    pub const fn linux_dfs_region(&self) -> u8 {
+        match self.dfs_region() {
+            1 | 4 => 1,
+            2 | 5 => 2,
+            3 | 6 => 3,
+            _ => 0,
+        }
+    }
+
     /// Raw firmware PHY restriction bitmap.
     #[must_use = "retain the original PHY restrictions"]
     pub const fn phy_bitmap(&self) -> u32 {
@@ -411,10 +436,62 @@ impl<'a> Event<'a> {
     }
 }
 
+/// Boot-local copy of the validated original rule inventory.
+#[derive(Debug)]
+pub(crate) struct Inventory {
+    fixed: [[u8; 4]; FIXED_WORDS],
+    rules: [u8; MAX_RULE_BYTES],
+    len: usize,
+    counts: [u8; 11],
+}
+
+impl Inventory {
+    pub(crate) const fn new() -> Self {
+        Self {
+            fixed: [[0; 4]; FIXED_WORDS],
+            rules: [0; MAX_RULE_BYTES],
+            len: 0,
+            counts: [0; 11],
+        }
+    }
+
+    pub(crate) fn retain(&mut self, event: Event<'_>) {
+        // Event validation bounds the count and exact size of every record.
+        let bytes = event.rules.bytes();
+        self.fixed.copy_from_slice(event.fixed);
+        self.rules[..bytes.len()].copy_from_slice(bytes);
+        self.len = bytes.len();
+        self.counts = event.counts;
+    }
+
+    pub(crate) fn event(&self) -> Option<Event<'_>> {
+        (self.len != 0).then_some(())?;
+        Some(Event {
+            fixed: &self.fixed,
+            rules: Tlvs::parse(&self.rules[..self.len]).ok()?,
+            counts: self.counts,
+        })
+    }
+
+    pub(crate) const fn phy(&self) -> Option<u32> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(u32::from_le_bytes(self.fixed[1]))
+        }
+    }
+
+    pub(crate) const fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
 /// Highest allowed modulation in the scan-channel command.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Modulation {
-    /// Legacy only.
+    /// CCK-only operation (2.4 GHz).
+    Cck,
+    /// Legacy OFDM (and CCK where available).
     Legacy,
     /// HT.
     Ht,
@@ -452,13 +529,20 @@ impl ScanChannel {
             Band::Ghz6 => (5935..=7115).contains(&mhz),
             _ => false,
         };
-        (valid && self.max_power <= self.reg_power).then_some(mhz)
+        (valid
+            && self.max_power <= self.reg_power
+            && (self.modulation != Modulation::Cck || self.channel.band == Band::Ghz2))
+            .then_some(mhz)
     }
     fn encode(self) -> Result<[u8; CHANNEL_BYTES], Error> {
         let frequency = self.frequency().ok_or(Error::Channel)?;
-        let mode = u32::from(self.channel.band == Band::Ghz2);
+        let mode = if self.modulation == Modulation::Cck {
+            2
+        } else {
+            u32::from(self.channel.band == Band::Ghz2)
+        };
         let modulation = match self.modulation {
-            Modulation::Legacy => 0,
+            Modulation::Cck | Modulation::Legacy => 0,
             Modulation::Ht => 1 << 11,
             Modulation::Vht => 1 << 12,
             Modulation::He => 1 << 17,
@@ -483,10 +567,13 @@ impl ScanChannel {
 }
 
 /// Complete validated scan-channel inventory for the original radio.
+///
+/// Own the storage (or a shared slice borrow). Its `AsRef` view must remain
+/// the same immutable inventory while owned by this list.
 #[derive(Clone, Copy, Debug)]
-pub struct ChannelList<'a> {
+pub struct ChannelList<S> {
     radio: Radio,
-    channels: &'a [ScanChannel],
+    channels: S,
 }
 
 /// A single replace/append command's encoded extent.
@@ -498,17 +585,18 @@ pub struct Batch {
     pub next: usize,
 }
 
-impl<'a> ChannelList<'a> {
+impl<S: AsRef<[ScanChannel]>> ChannelList<S> {
     /// Validate all channels before any batch can be published.
     /// # Errors
     /// Rejects empty, duplicate or invalid channel inventories.
-    pub fn new(radio: Radio, channels: &'a [ScanChannel]) -> Result<Self, Error> {
-        if channels.is_empty() {
+    pub fn new(radio: Radio, channels: S) -> Result<Self, Error> {
+        let slice = channels.as_ref();
+        if slice.is_empty() {
             return Err(Error::EmptyList);
         }
-        for (i, channel) in channels.iter().enumerate() {
+        for (i, channel) in slice.iter().enumerate() {
             let frequency = channel.frequency().ok_or(Error::Channel)?;
-            if channels[..i]
+            if slice[..i]
                 .iter()
                 .any(|other| other.frequency() == Some(frequency))
             {
@@ -517,24 +605,32 @@ impl<'a> ChannelList<'a> {
         }
         Ok(Self { radio, channels })
     }
+    pub(crate) fn channels(&self) -> &[ScanChannel] {
+        self.channels.as_ref()
+    }
+
+    pub(crate) const fn radio(&self) -> Radio {
+        self.radio
+    }
+
     /// Number of qualified channels in this inventory.
     #[must_use = "track the complete replace/append sequence"]
-    pub const fn len(self) -> usize {
-        self.channels.len()
+    pub fn len(&self) -> usize {
+        self.channels.as_ref().len()
     }
     /// A successfully validated inventory is never empty.
     #[must_use = "an empty regulatory inventory cannot be programmed"]
-    pub const fn is_empty(self) -> bool {
-        self.channels.is_empty()
+    pub fn is_empty(&self) -> bool {
+        self.channels.as_ref().is_empty()
     }
     /// Encode the next bounded replace/append batch. Offset advances only
     /// when the caller's CE reservation is published. Transport capacity
     /// includes the WMI header; never assume the full firmware batch fits.
     /// # Errors
     /// Rejects invalid offsets, insufficient transport capacity or output.
-    pub fn encode(self, offset: usize, limit: usize, output: &mut [u8]) -> Result<Batch, Error> {
-        let count = self
-            .channels
+    pub fn encode(&self, offset: usize, limit: usize, output: &mut [u8]) -> Result<Batch, Error> {
+        let channels = self.channels.as_ref();
+        let count = channels
             .len()
             .checked_sub(offset)
             .ok_or(Error::Batch)?
@@ -562,7 +658,7 @@ impl<'a> ChannelList<'a> {
             .as_chunks_mut::<CHANNEL_BYTES>()
             .0
             .iter_mut()
-            .zip(&self.channels[offset..offset + count])
+            .zip(&channels[offset..offset + count])
         {
             dst.copy_from_slice(&channel.encode()?);
         }

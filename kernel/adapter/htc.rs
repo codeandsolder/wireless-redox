@@ -20,9 +20,9 @@ use wireless_ath12k::{
     firmware_boot::Boot,
     htc::{Endpoint, Service},
     htc_ingress::{self, Event, Ingress},
-    htt, peer, qmi_session, ring_io,
+    htt, peer, qmi_session, regulatory, regulatory_policy, ring_io,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
-    vdev,
+    vdev, wmi_regulatory,
 };
 
 use super::{
@@ -106,6 +106,7 @@ pub(crate) enum PublishError {
 pub(crate) enum Ticket {
     Startup(ControlTicket),
     Monitor(ControlTicket),
+    Regulatory(ControlTicket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
 }
@@ -707,6 +708,158 @@ impl<P: Protocol> Controller<P> {
         })
     }
 
+    /// Immediately close admission for the previous host policy.
+    pub(crate) fn revoke_regulatory(
+        &self,
+        country: Option<wmi_regulatory::Country>,
+    ) -> core::result::Result<regulatory::HostRevision, PrepareError> {
+        let revision = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            ingress.transport_mut()?.revoke_regulatory(country)?
+        };
+        self.kick_monitor();
+        Ok(revision)
+    }
+
+    /// The callback must not allocate, sleep, or reenter the controller.
+    /// The original firmware rules are borrowed under ingress serialization.
+    pub(crate) fn regulatory_rules<R>(
+        &self,
+        project: impl FnOnce(Option<regulatory::Rules<'_>>) -> R,
+    ) -> core::result::Result<R, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(project(ingress.transport_mut()?.regulatory_rules()))
+    }
+
+    pub(crate) fn programmed_rules<S, R>(
+        &self,
+        program: &regulatory::Program<S>,
+        project: impl FnOnce(Option<regulatory::Rules<'_>>) -> R,
+    ) -> core::result::Result<R, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(project(ingress.transport_mut()?.programmed_rules(program)))
+    }
+
+    pub(crate) fn regulatory_programmed(&self) -> core::result::Result<bool, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.regulatory_programmed())
+    }
+
+    pub(crate) fn prepare_country(
+        &self,
+        host: regulatory::HostRevision,
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            let Some(frame) = transport.prepare_country(host)? else {
+                return Ok(None);
+            };
+            (pipe, frame)
+        };
+        let ticket = frame.ticket();
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::Regulatory(ticket)),
+            frame.into_reservation(),
+            mapped,
+        )
+        .map(Some)
+    }
+
+    pub(crate) fn country_state(
+        &self,
+        ticket: ControlTicket,
+    ) -> core::result::Result<regulatory::CountryState, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.country_state(ticket))
+    }
+
+    pub(crate) fn country_timeout(
+        &self,
+        ticket: ControlTicket,
+    ) -> core::result::Result<bool, htc_ingress::Error> {
+        {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            if ingress.transport_mut()?.country_state(ticket) != regulatory::CountryState::Awaiting
+            {
+                return Ok(false);
+            }
+            ingress.timeout(ticket)?;
+        }
+        self.report_fault(Fault::Timeout(ticket));
+        Ok(true)
+    }
+
+    pub(crate) fn begin_scan_program<S: AsRef<[wmi_regulatory::ScanChannel]>>(
+        &self,
+        host: regulatory::HostRevision,
+        revision: regulatory::Revision,
+        policy: regulatory_policy::Policy,
+        list: wmi_regulatory::ChannelList<S>,
+    ) -> core::result::Result<regulatory::Program<S>, PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress
+            .transport_mut()?
+            .begin_scan_program(host, revision, policy, list)?)
+    }
+
+    pub(crate) fn scan_progress<S>(
+        &self,
+        program: &regulatory::Program<S>,
+    ) -> core::result::Result<regulatory::Progress, PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.scan_progress(program)?)
+    }
+
+    /// The caller provides heap-backed encoding scratch; DMA mapping
+    /// occurs after releasing the original ingress lock.
+    pub(crate) fn prepare_scan_batch<S: AsRef<[wmi_regulatory::ScanChannel]>>(
+        &self,
+        program: &regulatory::Program<S>,
+        scratch: &mut [u8],
+    ) -> core::result::Result<Option<Pending>, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            let Some(frame) = transport.prepare_scan_batch(program, scratch)? else {
+                return Ok(None);
+            };
+            (pipe, frame)
+        };
+        let ticket = frame.ticket();
+        let bytes = frame.bytes();
+        let reservation = frame.into_reservation();
+        let mapped = self.map_parts(&reservation.header().to_wire(), &scratch[..bytes]);
+        self.finish_mapping(pipe, Some(Ticket::Regulatory(ticket)), reservation, mapped)
+            .map(Some)
+    }
+
     /// Map the typed VDEV frame outside the transport lock. Its lifecycle
     /// ticket and HTC credits retire in the same CE doorbell transaction.
     pub(crate) fn prepare_vdev(
@@ -882,8 +1035,10 @@ impl<P: Protocol> Controller<P> {
             .map(|count| count != 0)
             .map_err(PublishError::Ring)
         });
-        if matches!(pending.ticket, Some(Ticket::Vdev(_) | Ticket::Monitor(_)))
-            && matches!(result, Ok(true))
+        if matches!(
+            pending.ticket,
+            Some(Ticket::Vdev(_) | Ticket::Monitor(_) | Ticket::Regulatory(_))
+        ) && matches!(result, Ok(true))
         {
             self.kick_monitor();
         }
@@ -908,7 +1063,10 @@ impl<P: Protocol> Controller<P> {
         match cancelled {
             Ok(()) => {
                 drop(buffer);
-                if matches!(pending.ticket, Some(Ticket::Vdev(_) | Ticket::Monitor(_))) {
+                if matches!(
+                    pending.ticket,
+                    Some(Ticket::Vdev(_) | Ticket::Monitor(_) | Ticket::Regulatory(_))
+                ) {
                     self.kick_monitor();
                 }
                 Ok(())
@@ -1072,7 +1230,10 @@ impl<P: Protocol> service::Handler for Controller<P> {
                 if wake {
                     self.kick();
                 }
-                if matches!(event, Event::Vdev { .. } | Event::Credits) {
+                if matches!(
+                    event,
+                    Event::Vdev { .. } | Event::Regulatory { .. } | Event::Credits
+                ) {
                     self.kick_monitor();
                 }
                 if let Event::Vdev { receipt, .. } = event
