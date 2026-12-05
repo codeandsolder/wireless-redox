@@ -1020,6 +1020,44 @@ fn reject_foreign_split(
         ),
         Err(Error::INVALID)
     );
+    let wrong_algorithm = station::Connect {
+        auth: Some(2),
+        auth_data: None,
+        ..*req
+    };
+    assert_eq!(
+        owners::continue_authentication(
+            registry,
+            ctx.socket,
+            native,
+            binding,
+            &wrong_algorithm,
+            selected,
+            2
+        ),
+        Err(Error::INVALID)
+    );
+    let link = selected.topology.link(0).ok_or("link")?;
+    let wrong_topology = checked(mlme::topology::Target::single(mlme::topology::Link {
+        lifetime: recycled.incarnation,
+        ..link
+    }))?;
+    let wrong_link = owners::Selected {
+        topology: wrong_topology,
+        ..*selected
+    };
+    assert_eq!(
+        owners::continue_authentication(registry, ctx.socket, native, binding, req, &wrong_link, 2),
+        Err(Error::INVALID)
+    );
+    let wrong_peer = owners::Selected {
+        peer: recycled.incarnation,
+        ..*selected
+    };
+    assert_eq!(
+        owners::continue_authentication(registry, ctx.socket, native, binding, req, &wrong_peer, 2),
+        Err(Error::INVALID)
+    );
     assert_eq!(
         checked(owners::socket_closed(native, binding, recycled, 2))?,
         mlme::Effect::NONE
@@ -1157,9 +1195,23 @@ fn split_sae_dispatch_socket_and_bss_binding() -> TestResult {
             ));
         }
     }
+    close_and_rebind_split(&registry, target, &req, &selected)?;
+    checked(cache.release(hold))?;
+    checked(cache.release(wrong))?;
+    Ok(())
+}
+
+fn close_and_rebind_split(
+    registry: &Registry<'_, Profile<'static>>,
+    target: Target,
+    req: &station::Connect<'_>,
+    selected: &owners::Selected<'_>,
+) -> TestResult {
+    use wireless_mac80211::mlme::{self, Work};
+    let ctx = context();
     let mut native = native_station(target)?;
-    let (mut binding, exchange) = start_split(&registry, &mut native, &req, &selected)?;
-    let tx = split_dispatch_tx(&registry, &mut native, &binding, &req, &selected, 2)?;
+    let (mut binding, exchange) = start_split(registry, &mut native, req, selected)?;
+    let tx = split_dispatch_tx(registry, &mut native, &binding, req, selected, 2)?;
     let Work::Drain(drain, _) = checked(owners::socket_closed(
         &mut native,
         &mut binding,
@@ -1173,7 +1225,40 @@ fn split_sae_dispatch_socket_and_bss_binding() -> TestResult {
     assert!(native.split_tx_arm(exchange, tx).is_err());
     checked(native.drained(drain, 4))?;
     assert_eq!(native.current(), None);
-    checked(cache.release(hold))?;
-    checked(cache.release(wrong))?;
+    let recycled = Socket {
+        incarnation: NonZeroU64::new(2).ok_or("socket")?,
+        ..ctx.socket
+    };
+    let link = selected.topology.link(0).ok_or("link")?;
+    let topology = checked(mlme::topology::Target::single(mlme::topology::Link {
+        lifetime: recycled.incarnation,
+        ..link
+    }))?;
+    let selection = owners::Selected {
+        topology,
+        peer: recycled.incarnation,
+        ..*selected
+    };
+    let (mut rebound, effect) = checked(owners::connect(
+        registry,
+        recycled,
+        &mut native,
+        req,
+        &selection,
+        5,
+    ))?;
+    assert_ne!(rebound.id(), binding.id());
+    assert_eq!(rebound.exchange_owner(), Some(recycled));
+    assert_eq!(
+        checked(owners::socket_closed(
+            &mut native,
+            &mut rebound,
+            ctx.socket,
+            6
+        ))?,
+        mlme::Effect::NONE
+    );
+    assert!(matches!(effect.work, Work::Prepare(_)));
+    assert!(native.split_tx_status(tx, true, 6).is_err());
     Ok(())
 }

@@ -1331,3 +1331,28 @@ fn split_exact_retry_expiry() -> Test {
     drain(check(sta.expire(third, 1502))?, Cause::Timeout)?;
     Ok(())
 }
+
+#[test]
+fn repeated_open_authentication_reuses_connection() -> Test {
+    let mut sta = station(true, false)?;
+    let req = request(
+        1,
+        2,
+        AuthOwner::Open,
+        RequestKind::Authenticate,
+        Security::Open,
+    )?;
+    let (id, effect) = check(sta.start(req, 0))?;
+    let first = ticket(
+        check(sta.prepared(ticket(effect, Work::Prepare)?, true, 1))?,
+        Work::SendAuthentication,
+    )?;
+    let repeated = ticket(
+        check(sta.repeat_open_authentication(id, 1))?,
+        Work::SendAuthentication,
+    )?;
+    assert_ne!(first, repeated);
+    assert_eq!(sta.current(), Some(id));
+    assert_eq!(sta.deadline(), Some((repeated, 501)));
+    Ok(())
+}

@@ -493,6 +493,14 @@ pub fn continue_authentication<P: ProfileSource>(
         return Err(Error::INVALID);
     }
     let auth = request.authentication()?;
+    if original.authentication == mlme::AuthOwner::Open {
+        if !auth.algorithm.native_open() {
+            return Err(Error::INVALID);
+        }
+        return station
+            .repeat_open_authentication(connection.id, now)
+            .map_err(mlme_error);
+    }
     let exchange = station.split_exchange(connection.id).ok_or(Error::BUSY)?;
     station
         .split_transmit(exchange, auth, request.ies, now)

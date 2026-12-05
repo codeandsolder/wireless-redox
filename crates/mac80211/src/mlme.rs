@@ -862,6 +862,28 @@ impl Station {
         }
     }
 
+    /// Repeat a standalone open authentication with the original peer owner.
+    ///
+    /// # Errors
+    /// Stale connection or an incompatible authentication phase.
+    pub fn repeat_open_authentication(
+        &mut self,
+        id: ConnectionId,
+        now: u64,
+    ) -> Result<Effect, Error> {
+        let request = &self.live(id)?.request;
+        if request.kind != RequestKind::Authenticate || request.authentication != AuthOwner::Open {
+            return Err(Error::Request);
+        }
+        if !matches!(
+            self.phase(id)?,
+            Phase::Authentication(_) | Phase::Authenticated(..)
+        ) {
+            return Err(Error::Phase);
+        }
+        self.send_auth(id, 1, now)
+    }
+
     /// Current exact split exchange, independent of the current TX or timer.
     #[must_use = "route the authorized continuation to the original exchange"]
     pub fn split_exchange(&self, id: ConnectionId) -> Option<Ticket> {

@@ -630,12 +630,15 @@ fn mlme_operation<'a, P: ProfileSource>(
     let cmd = attrs.header().command();
     Ok(Some(match cmd {
         u::NL80211_CMD_AUTHENTICATE | u::NL80211_CMD_ASSOCIATE | u::NL80211_CMD_CONNECT => {
+            if cmd != u::NL80211_CMD_AUTHENTICATE || !attrs.flag(u::NL80211_ATTR_LOCAL_STATE_CHANGE)
+            {
+                station::owner(context, state)?;
+            }
             let mlo = common(registry, context, id)?.mlo_roles & t.interface.spec.role.bit() != 0;
             let p = station::connect(attrs, t, limits, mlo)?;
             if cmd == u::NL80211_CMD_AUTHENTICATE && p.local_state_change {
                 return Ok(Some(Operation::AuthenticateLocal(t)));
             }
-            station::owner(context, state)?;
             match cmd {
                 u::NL80211_CMD_AUTHENTICATE => Operation::Authenticate(p),
                 u::NL80211_CMD_ASSOCIATE => Operation::Associate(p),
