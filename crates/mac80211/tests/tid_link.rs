@@ -74,7 +74,7 @@ fn sparse(direction: Direction, tid: usize, mask: u16) -> Result<Element, String
 }
 
 #[test]
-fn roundtrip_all_presence_width_direction_and_optional_fields() {
+fn roundtrip_all_presence_width_direction_and_optional_fields() -> Result<(), String> {
     for direction in [Direction::Downlink, Direction::Uplink, Direction::Both] {
         for width in [Width::One, Width::Two] {
             for presence in 0..=u8::MAX {
@@ -91,16 +91,15 @@ fn roundtrip_all_presence_width_direction_and_optional_fields() {
                 });
                 for switch in [None, Some(0), Some(65535)] {
                     for duration in [None, Some(0), Some(0xff_ffff)] {
-                        let element = Element::new(
+                        let element = check(Element::new(
                             direction,
                             Mapping::Explicit(maps),
                             width,
                             switch,
                             duration,
-                        )
-                        .unwrap();
+                        ))?;
                         let mut bytes = [0xa5; MAX_LEN];
-                        let len = element.encode(&mut bytes).unwrap();
+                        let len = check(element.encode(&mut bytes))?;
                         assert_eq!(Element::decode(&bytes[..len]), Ok(element));
                         for end in 0..len {
                             assert!(Element::decode(&bytes[..end]).is_err());
@@ -114,18 +113,24 @@ fn roundtrip_all_presence_width_direction_and_optional_fields() {
             }
         }
     }
+    Ok(())
 }
 
 #[test]
-fn default_has_no_presence_and_bad_fields_do_not_alias() {
+fn default_has_no_presence_and_bad_fields_do_not_alias() -> Result<(), String> {
     for direction in [Direction::Downlink, Direction::Uplink, Direction::Both] {
         for width in [Width::One, Width::Two] {
             for switch in [None, Some(0), Some(65535)] {
                 for duration in [None, Some(0x12_3456)] {
-                    let element =
-                        Element::new(direction, Mapping::Default, width, switch, duration).unwrap();
+                    let element = check(Element::new(
+                        direction,
+                        Mapping::Default,
+                        width,
+                        switch,
+                        duration,
+                    ))?;
                     let mut bytes = [0; MAX_LEN];
-                    let len = element.encode(&mut bytes).unwrap();
+                    let len = check(element.encode(&mut bytes))?;
                     assert_eq!(
                         len,
                         1 + 2 * usize::from(switch.is_some()) + 3 * usize::from(duration.is_some())
@@ -154,6 +159,7 @@ fn default_has_no_presence_and_bad_fields_do_not_alias() {
         ),
         Err(WireError::Duration)
     );
+    Ok(())
 }
 
 #[test]
@@ -161,13 +167,13 @@ fn timed_switch_wrap_expiry_and_stale_permits() -> Result<(), String> {
     let mut owner = authority()?;
     let beacon = time(0, 65535 * 1024 + 500)?;
     let at = 65536 * 1024;
-    let old = owner
-        .permit(1, link(1)?.incarnation, Direction::Uplink, 0, &[])
-        .unwrap();
-    let revision = owner
-        .advertise(beacon, &[element(Direction::Both, 1, Some(0), Some(3))?])
-        .unwrap();
-    assert_eq!(owner.deadlines()[0].unwrap().at, time(0, at)?);
+    let old = check(owner.permit(1, link(1)?.incarnation, Direction::Uplink, 0, &[]))?;
+    let revision =
+        check(owner.advertise(beacon, &[element(Direction::Both, 1, Some(0), Some(3))?]))?;
+    assert_eq!(
+        owner.deadlines()[0].ok_or("switch deadline")?.at,
+        time(0, at)?
+    );
     assert_eq!(
         owner.validate(old, &[TimeWindow::exact(beacon)]),
         Err(Error::Stale)
@@ -189,7 +195,7 @@ fn timed_switch_wrap_expiry_and_stale_permits() -> Result<(), String> {
         owner.allowed(Direction::Uplink, 0, &[window(0, at - 1)?]),
         Err(Error::Time)
     );
-    let next = owner.advance(revision, &[window(0, at)?]).unwrap();
+    let next = check(owner.advance(revision, &[window(0, at)?]))?;
     assert_eq!(
         owner.allowed(Direction::Uplink, 0, &[window(0, at)?]),
         Ok(1)
@@ -198,12 +204,15 @@ fn timed_switch_wrap_expiry_and_stale_permits() -> Result<(), String> {
         owner.advance(revision, &[window(0, at)?]),
         Err(Error::Stale)
     );
-    assert_eq!(owner.deadlines()[1].unwrap().at, time(0, at + 3 * 1024)?);
+    assert_eq!(
+        owner.deadlines()[1].ok_or("expiry deadline")?.at,
+        time(0, at + 3 * 1024)?
+    );
     assert_eq!(
         owner.allowed(Direction::Uplink, 0, &[window(0, at + 3 * 1024)?]),
         Err(Error::Due)
     );
-    owner.advance(next, &[window(0, at + 3 * 1024)?]).unwrap();
+    check(owner.advance(next, &[window(0, at + 3 * 1024)?]))?;
     assert_eq!(owner.allowed(Direction::Uplink, 0, &[]), Ok(0x103));
     Ok(())
 }
@@ -211,34 +220,28 @@ fn timed_switch_wrap_expiry_and_stale_permits() -> Result<(), String> {
 #[test]
 fn supersede_cancel_and_current_future_coexist() -> Result<(), String> {
     let mut owner = authority()?;
-    let first = owner
-        .advertise(
-            time(0, 1024)?,
-            &[
-                element(Direction::Both, 3, None, None)?,
-                element(Direction::Both, 0x100, Some(6), None)?,
-            ],
-        )
-        .unwrap();
+    let first = check(owner.advertise(
+        time(0, 1024)?,
+        &[
+            element(Direction::Both, 3, None, None)?,
+            element(Direction::Both, 0x100, Some(6), None)?,
+        ],
+    ))?;
     assert_eq!(
         owner.allowed(Direction::Downlink, 7, &[window(0, 2048)?]),
         Ok(3)
     );
-    let second = owner
-        .advertise(time(0, 2048)?, &[element(Direction::Both, 3, None, None)?])
-        .unwrap();
+    let second =
+        check(owner.advertise(time(0, 2048)?, &[element(Direction::Both, 3, None, None)?]))?;
     assert_ne!(first, second);
     assert_eq!(owner.advance(first, &[window(0, 6144)?]), Err(Error::Stale));
     assert_eq!(owner.allowed(Direction::Downlink, 7, &[]), Ok(3));
     assert_eq!(owner.advertise(time(0, 1024)?, &[]), Err(Error::Time));
-    owner.advertise(time(0, 3072)?, &[]).unwrap();
+    check(owner.advertise(time(0, 3072)?, &[]))?;
     assert_eq!(owner.allowed(Direction::Downlink, 7, &[]), Ok(0x103));
     assert_eq!(switch_time(time(0, 10 * 1024)?, 9), Err(Error::Time));
     assert_eq!(
-        switch_time(time(0, u64::MAX - 511)?, 0)
-            .unwrap()
-            .stamp
-            .ticks,
+        check(switch_time(time(0, u64::MAX - 511)?, 0))?.stamp.ticks,
         0
     );
     Ok(())
@@ -247,33 +250,29 @@ fn supersede_cancel_and_current_future_coexist() -> Result<(), String> {
 #[test]
 fn negotiated_sparse_directions_and_uncertain_outcomes() -> Result<(), String> {
     let mut owner = authority()?;
-    let pending = owner
-        .negotiate(
-            1,
-            &[
-                sparse(Direction::Downlink, 7, 1)?,
-                sparse(Direction::Uplink, 7, 2)?,
-            ],
-        )
-        .unwrap();
+    let pending = check(owner.negotiate(
+        1,
+        &[
+            sparse(Direction::Downlink, 7, 1)?,
+            sparse(Direction::Uplink, 7, 2)?,
+        ],
+    ))?;
     assert_eq!(owner.allowed(Direction::Downlink, 7, &[]), Ok(1));
     assert_eq!(owner.allowed(Direction::Uplink, 7, &[]), Ok(2));
     assert_eq!(owner.allowed(Direction::Both, 7, &[]), Ok(0));
     assert_eq!(owner.allowed(Direction::Both, 0, &[]), Ok(0x103));
-    owner.finish(pending, Outcome::Unknown).unwrap();
+    check(owner.finish(pending, Outcome::Unknown))?;
     assert_eq!(
         owner.negotiate(2, &[sparse(Direction::Both, 0, 1)?]),
         Err(Error::Busy)
     );
-    owner.finish(pending, Outcome::Accepted).unwrap();
-    let other = owner
-        .negotiate(1, &[sparse(Direction::Uplink, 7, 1)?])
-        .unwrap();
+    check(owner.finish(pending, Outcome::Accepted))?;
+    let other = check(owner.negotiate(1, &[sparse(Direction::Uplink, 7, 1)?]))?;
     assert_eq!(owner.allowed(Direction::Uplink, 7, &[]), Ok(0));
     assert_eq!(owner.finish(pending, Outcome::Accepted), Err(Error::Stale));
-    owner.finish(other, Outcome::Rejected).unwrap();
+    check(owner.finish(other, Outcome::Rejected))?;
     assert_eq!(owner.allowed(Direction::Uplink, 7, &[]), Ok(2));
-    owner.teardown(owner.revision()).unwrap();
+    check(owner.teardown(owner.revision()))?;
     assert_eq!(owner.allowed(Direction::Uplink, 7, &[]), Ok(0x103));
     Ok(())
 }
@@ -291,21 +290,17 @@ fn coverage_identity_and_disabled_links_are_transactional() -> Result<(), String
         Err(Error::Coverage)
     );
     assert_eq!(owner.revision(), revision);
-    owner
-        .advertise(time(0, 1)?, &[element(Direction::Both, 1, None, None)?])
-        .unwrap();
-    let permit = owner
-        .permit(0, link(0)?.incarnation, Direction::Downlink, 0, &[])
-        .unwrap();
+    check(owner.advertise(time(0, 1)?, &[element(Direction::Both, 1, None, None)?]))?;
+    let permit = check(owner.permit(0, link(0)?.incarnation, Direction::Downlink, 0, &[]))?;
     assert_eq!(owner.set_disabled(0, nz(1)?, true), Err(Error::Identity));
-    owner.set_disabled(0, link(0)?.incarnation, true).unwrap();
+    check(owner.set_disabled(0, link(0)?.incarnation, true))?;
     assert_eq!(owner.validate(permit, &[]), Err(Error::Stale));
     assert_eq!(owner.allowed(Direction::Downlink, 0, &[]), Ok(0));
     assert_eq!(
         owner.permit(1, link(1)?.incarnation, Direction::Downlink, 0, &[]),
         Err(Error::Denied)
     );
-    owner.set_disabled(0, link(0)?.incarnation, false).unwrap();
+    check(owner.set_disabled(0, link(0)?.incarnation, false))?;
     assert_eq!(owner.allowed(Direction::Downlink, 0, &[]), Ok(1));
     Ok(())
 }
