@@ -415,3 +415,49 @@ fn csa_cancel_and_irreversible_failure_preserve_original_owners() -> Test {
     check(reg.fence_failed_change(change.inventory))?;
     Ok(())
 }
+
+#[test]
+fn ap_expiry_extension_reuses_exact_template_and_clock_without_stale_snapshot() -> Test {
+    let mut authority = rf_authority()?;
+    let mut rf = authority.owner();
+    let original = initiate(&mut rf)?;
+    let mut inventory = inventory()?;
+    let mut reg = inventory.registry();
+    let (activation, _) = publish_role(&mut reg, &original, Role::Ap)?;
+    let (mut ap, native, binding) = start(&reg, &mut rf, activation, &original)?;
+    let link = check(ap.link_mut(native))?;
+    let pointer = link.active().ok_or("template")?.template.as_ptr();
+    let beacon = check(link.clock_mut().ok_or("clock")?.reserve(false))?;
+    check(binding.publish_beacon(&reg, &mut rf, link, beacon, 4))?;
+    let renewed = check(binding.renew(&reg, &mut rf, link, 2000, 5))?;
+    assert!(renewed.extends(&original));
+    assert_eq!(renewed.admission.expires_ms, 2000);
+    assert_eq!(rf.next_deadline(), Some(2000));
+    assert_eq!(
+        binding.renew(&reg, &mut rf, link, 1500, 6),
+        Err(Error::PERMISSION)
+    );
+    assert_eq!(
+        check(binding.validate(&reg, &mut rf, link, 1001))?,
+        &renewed
+    );
+    assert_eq!(link.active().ok_or("template")?.template.as_ptr(), pointer);
+    check(link.clock_mut().ok_or("clock")?.complete(beacon, true))?;
+    let next = check(link.clock_mut().ok_or("clock")?.reserve(false))?;
+    check(binding.publish_beacon(&reg, &mut rf, link, next, 1999))?;
+    assert_eq!(
+        binding.renew(&reg, &mut rf, link, 3000, 2000),
+        Err(Error::STALE)
+    );
+    assert_eq!(
+        binding.validate(&reg, &mut rf, link, 2000),
+        Err(Error::STALE)
+    );
+    check(link.clock_mut().ok_or("clock")?.complete(next, true))?;
+    let stop = check(link.stop())?;
+    check(binding.publish(&reg, &mut rf, link, stop, 2001))?;
+    let retired = check(link.complete(stop, Outcome::Applied))?;
+    assert_eq!(*retired.active.ok_or("original")?.channel, original);
+    check(rf.release_after_drain(original.ticket, None, 2002))?;
+    Ok(())
+}
