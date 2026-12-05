@@ -55,9 +55,7 @@ impl<'a> Auth<'a> {
     /// Whether the original extra data already supplies a Multi-Link element.
     #[must_use = "preserve the existing negotiated Multi-Link element"]
     pub fn has_multi_link(self) -> bool {
-        Elements::new(self.data)
-            .map_while(Result::ok)
-            .any(|ie| ie.id == ElementId::Extension(107))
+        has_multi_link(self.data)
     }
 
     /// Encapsulated EAPOL length for 802.1X; zero for other algorithms.
@@ -93,6 +91,14 @@ impl<'a> Auth<'a> {
         data.copy_from_slice(self.data);
         dst.get_mut(..6 + self.data.len()).ok_or(Error::Capacity)
     }
+}
+
+/// Whether a checked IE stream supplies a Multi-Link element.
+#[must_use = "preserve the original negotiated Multi-Link element"]
+pub fn has_multi_link(ies: &[u8]) -> bool {
+    Elements::new(ies)
+        .map_while(Result::ok)
+        .any(|ie| ie.id == ElementId::Extension(107))
 }
 
 /// Association request's fixed fields, plus the already negotiated/configured
@@ -262,17 +268,34 @@ pub fn auth_frame<'a>(
     auth: Auth<'_>,
     dst: &'a mut [u8],
 ) -> Result<&'a mut [u8], Error> {
+    auth_frame_parts(target, auth, &[], dst)
+}
+
+/// Construct authentication directly from separate original data and IEs.
+///
+/// The input portions are copied once, into the final frame owner. A
+/// supplied Multi-Link element is preserved; otherwise append a Basic MLE.
+/// # Errors
+/// Invalid authentication extent or insufficient frame storage.
+pub fn auth_frame_parts<'a>(
+    target: &super::topology::Target,
+    auth: Auth<'_>,
+    ies: &[u8],
+    dst: &'a mut [u8],
+) -> Result<&'a mut [u8], Error> {
     auth.encapsulated()?;
-    let append = target.mld() && !auth.has_multi_link();
+    let append = target.mld() && !auth.has_multi_link() && !has_multi_link(ies);
     let length = 30usize
         .checked_add(auth.data.len())
+        .and_then(|n| n.checked_add(ies.len()))
         .and_then(|n| n.checked_add(if append { 12 } else { 0 }))
         .ok_or(Error::Capacity)?;
     let frame = dst.get_mut(..length).ok_or(Error::Capacity)?;
     let (header, body) = frame.split_at_mut(24);
     let used = auth.write(body)?.len();
+    body[used..used + ies.len()].copy_from_slice(ies);
     if append {
-        let mle = &mut body[used..];
+        let mle = &mut body[used + ies.len()..];
         mle[..6].copy_from_slice(&[255, 10, 107, 0, 0, 7]);
         mle[6..].copy_from_slice(&target.local().bytes());
     }

@@ -9,6 +9,12 @@ use crate::{
 };
 use core::num::NonZeroU32;
 
+mod regulatory;
+pub use regulatory::{
+    RegBandwidth, RegChange, RegChangeCommand, RegDevice, RegDomain, RegInitiator, RegReply,
+    RegRule, RegScope,
+};
+
 const NEST: u16 = 1 << 15;
 
 impl From<WireError> for Error {
@@ -17,15 +23,53 @@ impl From<WireError> for Error {
     }
 }
 
+/// Typed output buffer and absolute outer netlink record position.
+///
+/// The transport supplies the start of the outer netlink header in the
+/// actual skb (zero for a standalone reply), not the start of its scratch
+/// buffer. Align64 follows the target's netlink alignment requirement.
+#[derive(Debug)]
+pub struct Encoding<'a> {
+    output: &'a mut [u8],
+    message_start: usize,
+    align64: bool,
+}
+
+impl<'a> Encoding<'a> {
+    /// Bind one private reply buffer to its actual destination position.
+    #[must_use = "use the actual transport-relative encoding location"]
+    pub const fn new(output: &'a mut [u8], message_start: usize, align64: bool) -> Self {
+        Self {
+            output,
+            message_start,
+            align64,
+        }
+    }
+
+    const fn reborrow(&mut self) -> Encoding<'_> {
+        Encoding::new(self.output, self.message_start, self.align64)
+    }
+}
+
 fn message(
-    output: &mut [u8],
+    output: Encoding<'_>,
     command: u8,
     fill: impl FnOnce(&mut Attributes<'_>) -> core::result::Result<(), WireError>,
 ) -> Result<usize> {
+    let Encoding {
+        output,
+        message_start,
+        ..
+    } = output;
+    if message_start % 4 != 0 {
+        return Err(Error::INVALID);
+    }
+    let base = message_start.checked_add(20).ok_or(Error::MESSAGE_SIZE)?;
     let (header, bytes) = output
         .split_first_chunk_mut::<4>()
         .ok_or(Error::MESSAGE_SIZE)?;
-    let mut attrs = Attributes::new(bytes);
+    base.checked_add(bytes.len()).ok_or(Error::MESSAGE_SIZE)?;
+    let mut attrs = Attributes::at(bytes, base);
     fill(&mut attrs)?;
     let length = attrs.len() + 4;
     *header = [command, 1, 0, 0];
@@ -109,6 +153,9 @@ fn channel(attrs: &mut Attributes<'_>, def: ChannelDef) -> core::result::Result<
 pub enum Destination {
     /// Multicast in the original namespace.
     Multicast(Namespace, Multicast),
+    /// Regulatory multicast to every network namespace, as the original
+    /// nl80211 all-netns change notification.
+    AllNamespaces(Multicast),
     /// Deliver only if the exact socket incarnation is still alive.
     Unicast(Socket),
 }
@@ -162,20 +209,14 @@ impl Interface<'_> {
     /// Encode a `NEW_INTERFACE` reply or configuration change.
     /// # Errors
     /// Unavailable name, inconsistent MLD link set, or insufficient output.
-    pub fn encode(self, output: &mut [u8], align64: bool) -> Result<usize> {
-        self.encode_as(u::NL80211_CMD_NEW_INTERFACE, output, align64)
+    pub fn encode(self, output: Encoding<'_>) -> Result<usize> {
+        self.encode_as(u::NL80211_CMD_NEW_INTERFACE, output)
     }
 
     /// Encode a native interface add/change/delete notification.
     /// # Errors
     /// Inconsistent interface identity or insufficient output.
-    pub fn event(
-        self,
-        command: u8,
-        namespace: Namespace,
-        output: &mut [u8],
-        align64: bool,
-    ) -> Result<Event> {
+    pub fn event(self, command: u8, namespace: Namespace, output: Encoding<'_>) -> Result<Event> {
         if !matches!(
             command,
             u::NL80211_CMD_NEW_INTERFACE
@@ -185,12 +226,13 @@ impl Interface<'_> {
             return Err(Error::INVALID);
         }
         Ok(Event {
-            length: self.encode_as(command, output, align64)?,
+            length: self.encode_as(command, output)?,
             destination: Destination::Multicast(namespace, Multicast::Config),
         })
     }
 
-    fn encode_as(self, command: u8, output: &mut [u8], align64: bool) -> Result<usize> {
+    fn encode_as(self, command: u8, output: Encoding<'_>) -> Result<usize> {
+        let align64 = output.align64;
         let mut mask = 0u16;
         for link in self.links {
             if link.id >= 15 || mask & (1 << link.id) != 0 {
@@ -293,14 +335,20 @@ impl Dump {
     pub const fn interrupted(self, generation: u32) -> bool {
         self.generation != generation
     }
-    /// Encode and commit exactly one item or section.
+    /// Encode and append exactly one record, then advance the cursor.
+    /// The transport append must commit all bytes or none. A failed
+    /// encoder or outer skb append leaves the original cursor unchanged.
+    ///
     /// # Errors
-    /// Encoding failure or invalid cursor order.
+    /// Invalid continuation, encoding failure, invalid extent, or append
+    /// failure. The private scratch bytes may be overwritten.
     pub fn next(
         &mut self,
         id: u64,
         sections: usize,
-        encode: impl FnOnce(usize) -> Result<usize>,
+        mut output: Encoding<'_>,
+        encode: impl FnOnce(usize, Encoding<'_>) -> Result<usize>,
+        append: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<usize> {
         if self.pending.is_some_and(|p| p != (id, sections))
             || self.after.is_some_and(|after| id <= after)
@@ -309,7 +357,11 @@ impl Dump {
         {
             return Err(Error::INVALID);
         }
-        let length = encode(self.section)?;
+        let length = encode(self.section, output.reborrow())?;
+        if length < 4 || length % 4 != 0 {
+            return Err(Error::MESSAGE_SIZE);
+        }
+        append(output.output.get(..length).ok_or(Error::MESSAGE_SIZE)?)?;
         self.pending = Some((id, sections));
         self.section += 1;
         if self.section == sections {
@@ -595,7 +647,7 @@ impl<P: ProfileSource> Wiphy<'_, P> {
         &self,
         section: Option<usize>,
         policy: &impl Policy,
-        output: &mut [u8],
+        output: Encoding<'_>,
     ) -> Result<usize> {
         if section.is_some_and(|i| i >= self.sections()) {
             return Err(Error::INVALID);
@@ -672,7 +724,8 @@ impl ScanResult<'_> {
     /// Encode one `GET_SCAN` multipart record.
     /// # Errors
     /// Foreign wiphy record or insufficient output.
-    pub fn encode(&self, output: &mut [u8], align64: bool) -> Result<usize> {
+    pub fn encode(&self, output: Encoding<'_>) -> Result<usize> {
+        let align64 = output.align64;
         if self.bss.id.wiphy() != self.interface.id.wiphy() {
             return Err(Error::INVALID);
         }
@@ -807,7 +860,8 @@ impl ScanInfo<'_> {
     /// Encode a scan lifecycle notification.
     /// # Errors
     /// Insufficient output.
-    pub fn event(self, kind: ScanEvent, output: &mut [u8], align64: bool) -> Result<Event> {
+    pub fn event(self, kind: ScanEvent, output: Encoding<'_>) -> Result<Event> {
+        let align64 = output.align64;
         let command = match kind {
             ScanEvent::Started => u::NL80211_CMD_TRIGGER_SCAN,
             ScanEvent::Completed => u::NL80211_CMD_NEW_SCAN_RESULTS,
@@ -950,7 +1004,7 @@ impl Mlme {
     fn event(
         self,
         command: u8,
-        output: &mut [u8],
+        output: Encoding<'_>,
         fill: impl FnOnce(&mut Attributes<'_>) -> core::result::Result<(), WireError>,
     ) -> Result<Event> {
         let length = message(output, command, |a| {
@@ -971,7 +1025,7 @@ impl Mlme {
         kind: MlmeFrame,
         frame: &[u8],
         request_ies: Option<&[u8]>,
-        output: &mut [u8],
+        output: Encoding<'_>,
     ) -> Result<Event> {
         self.event(kind.command(), output, |a| {
             a.push(u::NL80211_ATTR_FRAME, frame)?;
@@ -982,7 +1036,7 @@ impl Mlme {
     /// Report an exact split authentication/association timeout.
     /// # Errors
     /// Invalid timeout phase or insufficient output.
-    pub fn timeout(self, kind: MlmeFrame, peer: [u8; 6], output: &mut [u8]) -> Result<Event> {
+    pub fn timeout(self, kind: MlmeFrame, peer: [u8; 6], output: Encoding<'_>) -> Result<Event> {
         if !matches!(kind, MlmeFrame::Authentication | MlmeFrame::Association) {
             return Err(Error::INVALID);
         }
@@ -995,7 +1049,7 @@ impl Mlme {
     /// Report a combined connection result or roam.
     /// # Errors
     /// Duplicate/reserved link ID or insufficient output.
-    pub fn connection(self, result: Connection<'_>, output: &mut [u8]) -> Result<Event> {
+    pub fn connection(self, result: Connection<'_>, output: Encoding<'_>) -> Result<Event> {
         let mut mask = 0u16;
         for l in result.links {
             if l.id >= 15 || mask & (1 << l.id) != 0 {
@@ -1064,7 +1118,7 @@ impl Mlme {
         reason: u16,
         from_ap: bool,
         ies: Option<&[u8]>,
-        output: &mut [u8],
+        output: Encoding<'_>,
     ) -> Result<Event> {
         self.event(u::NL80211_CMD_DISCONNECT, output, |a| {
             if reason != 0 {
@@ -1080,7 +1134,7 @@ impl Mlme {
     /// Report controlled port authorization after hardware acknowledgement.
     /// # Errors
     /// Insufficient output.
-    pub fn authorized(self, peer: [u8; 6], output: &mut [u8]) -> Result<Event> {
+    pub fn authorized(self, peer: [u8; 6], output: Encoding<'_>) -> Result<Event> {
         self.event(u::NL80211_CMD_PORT_AUTHORIZED, output, |a| {
             a.push(u::NL80211_ATTR_MAC, &peer)
         })
@@ -1090,7 +1144,7 @@ impl Mlme {
     /// socket reusing the numeric port ID.
     /// # Errors
     /// Foreign namespace or insufficient output.
-    pub fn external_auth(self, request: ExternalAuth<'_>, output: &mut [u8]) -> Result<Event> {
+    pub fn external_auth(self, request: ExternalAuth<'_>, output: Encoding<'_>) -> Result<Event> {
         if request.socket.namespace != self.namespace || request.action > 1 {
             return Err(Error::INVALID);
         }
@@ -1110,7 +1164,7 @@ impl Mlme {
     /// Report actual AP station creation/deletion.
     /// # Errors
     /// Insufficient output.
-    pub fn peer(self, added: bool, peer: [u8; 6], output: &mut [u8]) -> Result<Event> {
+    pub fn peer(self, added: bool, peer: [u8; 6], output: Encoding<'_>) -> Result<Event> {
         self.event(
             if added {
                 u::NL80211_CMD_NEW_STATION
@@ -1130,7 +1184,7 @@ impl Mlme {
         link: LinkTarget,
         def: ChannelDef,
         count: Option<u8>,
-        output: &mut [u8],
+        output: Encoding<'_>,
     ) -> Result<Event> {
         let command = if count.is_some() {
             u::NL80211_CMD_CH_SWITCH_STARTED_NOTIFY
@@ -1146,50 +1200,6 @@ impl Mlme {
                 a.u32(u::NL80211_ATTR_CH_SWITCH_COUNT, u32::from(count))?;
             }
             Ok(())
-        })
-    }
-}
-
-/// Regulatory notification from the regulatory owner after policy replacement.
-#[derive(Clone, Copy, Debug)]
-pub struct RegChange {
-    /// Initiator enum value.
-    pub initiator: u8,
-    /// Regulatory domain type.
-    pub kind: u8,
-    /// Effective country.
-    pub alpha2: Option<[u8; 2]>,
-    /// Actual DFS region.
-    pub dfs_region: u8,
-    /// Wiphy index for a per-wiphy change.
-    pub wiphy: Option<WiphyId>,
-}
-
-impl RegChange {
-    /// Encode regulatory change notification.
-    /// # Errors
-    /// Insufficient output.
-    pub fn event(self, namespace: Namespace, output: &mut [u8]) -> Result<Event> {
-        let command = if self.wiphy.is_some() {
-            u::NL80211_CMD_WIPHY_REG_CHANGE
-        } else {
-            u::NL80211_CMD_REG_CHANGE
-        };
-        let length = message(output, command, |a| {
-            a.u8(u::NL80211_ATTR_REG_INITIATOR, self.initiator)?;
-            a.u8(u::NL80211_ATTR_REG_TYPE, self.kind)?;
-            if let Some(alpha2) = self.alpha2 {
-                a.push(u::NL80211_ATTR_REG_ALPHA2, &alpha2)?;
-            }
-            a.u8(u::NL80211_ATTR_DFS_REGION, self.dfs_region)?;
-            if let Some(wiphy) = self.wiphy {
-                a.u32(u::NL80211_ATTR_WIPHY, wiphy.index())?;
-            }
-            Ok(())
-        })?;
-        Ok(Event {
-            length,
-            destination: Destination::Multicast(namespace, Multicast::Regulatory),
         })
     }
 }
@@ -1213,7 +1223,8 @@ impl KeyState<'_> {
     /// Encode the legacy and nested sequence/cipher reply attributes.
     /// # Errors
     /// Insufficient output.
-    pub fn encode(self, output: &mut [u8], align64: bool) -> Result<usize> {
+    pub fn encode(self, output: Encoding<'_>) -> Result<usize> {
+        let align64 = output.align64;
         message(output, u::NL80211_CMD_NEW_KEY, |a| {
             if let Some(ifindex) = self.interface.spec.ifindex {
                 a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
@@ -1246,80 +1257,10 @@ impl KeyState<'_> {
 /// Encode the native protocol capability reply (split wiphy dumps).
 /// # Errors
 /// Insufficient output.
-pub fn protocol_features(output: &mut [u8]) -> Result<usize> {
+pub fn protocol_features(output: Encoding<'_>) -> Result<usize> {
     message(output, u::NL80211_CMD_GET_PROTOCOL_FEATURES, |a| {
         a.u32(u::NL80211_ATTR_PROTOCOL_FEATURES, 1)
     })
-}
-
-/// Effective regulatory rule, expressed in original nl80211 units and flags.
-#[derive(Clone, Copy, Debug)]
-pub struct RegRule {
-    /// Exact qualified regulatory restrictions in Linux flag format.
-    pub flags: u32,
-    /// Lower occupied frequency in kHz.
-    pub start_khz: u32,
-    /// Upper occupied frequency in kHz.
-    pub end_khz: u32,
-    /// Maximum bandwidth in kHz.
-    pub bandwidth_khz: u32,
-    /// Maximum antenna gain in mBi.
-    pub gain_mbi: u32,
-    /// Maximum EIRP in mBm.
-    pub eirp_mbm: u32,
-    /// DFS CAC duration, in milliseconds.
-    pub cac_ms: u32,
-}
-
-/// Current domain snapshot from the real regulatory authority.
-#[derive(Clone, Copy, Debug)]
-pub struct RegDomain<'a> {
-    /// Original two-character country code.
-    pub alpha2: [u8; 2],
-    /// DFS region.
-    pub dfs_region: u8,
-    /// Qualified rules in authoritative order.
-    pub rules: &'a [RegRule],
-    /// Per-wiphy domain, if present.
-    pub wiphy: Option<WiphyId>,
-    /// Whether this radio is self-managed.
-    pub self_managed: bool,
-}
-impl RegDomain<'_> {
-    /// Encode current regulatory rules for `GET_REG`.
-    /// # Errors
-    /// Insufficient output or invalid rule count.
-    pub fn encode(self, output: &mut [u8]) -> Result<usize> {
-        message(output, u::NL80211_CMD_GET_REG, |a| {
-            a.push(u::NL80211_ATTR_REG_ALPHA2, &self.alpha2)?;
-            if self.dfs_region != 0 {
-                a.u8(u::NL80211_ATTR_DFS_REGION, self.dfs_region)?;
-            }
-            if let Some(wiphy) = self.wiphy {
-                a.u32(u::NL80211_ATTR_WIPHY, wiphy.index())?;
-            }
-            if self.self_managed {
-                a.flag(u::NL80211_ATTR_WIPHY_SELF_MANAGED_REG)?;
-            }
-            a.nest(u::NL80211_ATTR_REG_RULES, |list| {
-                for (i, rule) in self.rules.iter().enumerate() {
-                    list.nest(
-                        u16::try_from(i + 1).map_err(|_| WireError::AttributeLength)?,
-                        |entry| {
-                            entry.u32(u::NL80211_ATTR_REG_RULE_FLAGS, rule.flags)?;
-                            entry.u32(u::NL80211_ATTR_FREQ_RANGE_START, rule.start_khz)?;
-                            entry.u32(u::NL80211_ATTR_FREQ_RANGE_END, rule.end_khz)?;
-                            entry.u32(u::NL80211_ATTR_FREQ_RANGE_MAX_BW, rule.bandwidth_khz)?;
-                            entry.u32(u::NL80211_ATTR_POWER_RULE_MAX_ANT_GAIN, rule.gain_mbi)?;
-                            entry.u32(u::NL80211_ATTR_POWER_RULE_MAX_EIRP, rule.eirp_mbm)?;
-                            entry.u32(u::NL80211_ATTR_DFS_CAC_TIME, rule.cac_ms)
-                        },
-                    )?;
-                }
-                Ok(())
-            })
-        })
-    }
 }
 
 /// Firmware/host-qualified station measurements. Each field is omitted if
@@ -1492,7 +1433,8 @@ impl Station<'_> {
     /// Encode a station record or a station deletion.
     /// # Errors
     /// Insufficient output.
-    pub fn encode(self, deleted: bool, output: &mut [u8], align64: bool) -> Result<usize> {
+    pub fn encode(self, deleted: bool, output: Encoding<'_>) -> Result<usize> {
+        let align64 = output.align64;
         message(
             output,
             if deleted {
@@ -1521,7 +1463,7 @@ impl Station<'_> {
 /// Actual power-save setting, not a requested but unacknowledged state.
 /// # Errors
 /// Missing netdev or insufficient output.
-pub fn power_save(interface: InterfaceView, enabled: bool, output: &mut [u8]) -> Result<usize> {
+pub fn power_save(interface: InterfaceView, enabled: bool, output: Encoding<'_>) -> Result<usize> {
     interface.spec.ifindex.ok_or(Error::NO_DEVICE)?;
     message(output, u::NL80211_CMD_GET_POWER_SAVE, |a| {
         a.u32(u::NL80211_ATTR_PS_STATE, u32::from(enabled))

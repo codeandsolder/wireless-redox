@@ -15,6 +15,11 @@ use core::{
 
 use super::{BeaconIdentity, Error, lifecycle::Association, power_save::Ac};
 
+/// Caller-owned, consistently indexed storage for an arena.
+pub trait Storage<T>: AsRef<[T]> + AsMut<[T]> {}
+
+impl<T, S: AsRef<[T]> + AsMut<[T]>> Storage<T> for S {}
+
 /// Original mac80211 normal plus group power-save buffering threshold.
 pub const TOTAL_MAX_TX_BUFFER: usize = 512;
 /// Original per-station per-AC normal and filtered limit.

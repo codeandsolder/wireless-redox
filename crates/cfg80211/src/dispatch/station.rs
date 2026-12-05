@@ -133,9 +133,22 @@ pub struct BssSelection<'a> {
     pub links: Option<Attribute<'a>>,
 }
 
+/// Exact original station UAPI operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    /// Split authentication, including continuations.
+    Authenticate,
+    /// Split association after authentication.
+    Associate,
+    /// Combined connection.
+    Connect,
+}
+
 /// Checked station connection operation.
 #[derive(Clone, Copy, Debug)]
 pub struct Connect<'a> {
+    /// Original userspace operation.
+    pub mode: Mode,
     /// Interface incarnation.
     pub target: Target,
     /// BSS selection.
@@ -162,6 +175,61 @@ pub struct Connect<'a> {
     pub disabled_generations: u8,
     /// Local-only auth state change.
     pub local_state_change: bool,
+}
+
+impl<'a> Connect<'a> {
+    /// Translate the original `AUTHENTICATE` UAPI algorithm and `AUTH_DATA`
+    /// into wire fields. Separate request IEs stay borrowed and are appended
+    /// by the frame owner after the original algorithm-specific payload.
+    /// # Errors
+    /// Unsupported algorithm, inconsistent or truncated authentication data.
+    pub fn authentication(&self) -> Result<wireless_mac80211::mlme::wire::Auth<'a>> {
+        use wireless_mac80211::mlme::{
+            policy::{self, Algorithm},
+            wire::Auth,
+        };
+        if self.mode != Mode::Authenticate {
+            return Err(Error::INVALID);
+        }
+        let algorithm = match self.auth.ok_or(Error::INVALID)? {
+            0 => Algorithm::OPEN,
+            1 => Algorithm::SHARED,
+            2 => Algorithm::FT,
+            3 => Algorithm::from_wire(128),
+            4 => Algorithm::SAE,
+            5 => Algorithm::from_wire(4),
+            6 => Algorithm::from_wire(5),
+            7 => Algorithm::from_wire(6),
+            8 => Algorithm::EPPKE,
+            9 => Algorithm::IEEE8021X,
+            _ => return Err(Error::INVALID),
+        };
+        let needs_data = matches!(algorithm.wire(), 3..=6 | 8 | 9);
+        let (transaction, status, data) = match self.auth_data {
+            Some(data) if needs_data => {
+                let (prefix, payload) = data
+                    .bytes()
+                    .split_first_chunk::<4>()
+                    .ok_or(Error::INVALID)?;
+                (
+                    u16::from_le_bytes([prefix[0], prefix[1]]),
+                    u16::from_le_bytes([prefix[2], prefix[3]]),
+                    payload,
+                )
+            }
+            None if !needs_data => (0, 0, &[][..]),
+            _ => return Err(Error::INVALID),
+        };
+        let fields = policy::authentication_fields(algorithm, transaction, status);
+        let auth = Auth {
+            algorithm,
+            transaction: fields.transaction,
+            status: fields.status,
+            data,
+        };
+        auth.encapsulated().map_err(|_| Error::INVALID)?;
+        Ok(auth)
+    }
 }
 
 /// Station disconnect/deauthentication/disassociation operation.
@@ -336,7 +404,13 @@ pub(super) fn connect<'a>(
             return Err(Error::INVALID);
         }
     }
-    Ok(Connect {
+    let request = Connect {
+        mode: match command {
+            u::NL80211_CMD_AUTHENTICATE => Mode::Authenticate,
+            u::NL80211_CMD_ASSOCIATE => Mode::Associate,
+            u::NL80211_CMD_CONNECT => Mode::Connect,
+            _ => return Err(Error::INVALID),
+        },
         target,
         bss,
         auth,
@@ -367,7 +441,11 @@ pub(super) fn connect<'a>(
         .enumerate()
         .fold(0, |mask, (i, a)| mask | (u8::from(attrs.flag(a)) << i)),
         local_state_change: attrs.flag(u::NL80211_ATTR_LOCAL_STATE_CHANGE),
-    })
+    };
+    if command == u::NL80211_CMD_AUTHENTICATE && !request.local_state_change {
+        request.authentication()?;
+    }
+    Ok(request)
 }
 
 pub(super) fn disconnect<'a>(attrs: &Request<'a, '_>, target: Target) -> Result<Disconnect<'a>> {

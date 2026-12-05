@@ -133,10 +133,24 @@ fn retries(out: &mut impl Write) -> io::Result<()> {
     }
     Ok(())
 }
+fn transaction_fields(out: &mut impl Write) -> io::Result<()> {
+    for algorithm in ALGS.map(Algorithm::from_wire) {
+        for transaction in [0, 1, 2, 3, 4, 255, 65534, 65535] {
+            for status in [0, 1, 76, 126, 127, 153, 255, 65535] {
+                let fields = policy::authentication_fields(algorithm, transaction, status);
+                out.write_all(&fields.transaction.to_le_bytes())?;
+                out.write_all(&fields.status.to_le_bytes())?;
+                out.write_all(&fields.expected.to_le_bytes())?;
+            }
+        }
+    }
+    Ok(())
+}
 fn main() -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     wire_cases(&mut out)?;
     classifications(&mut out)?;
     retries(&mut out)?;
+    transaction_fields(&mut out)?;
     out.flush()
 }

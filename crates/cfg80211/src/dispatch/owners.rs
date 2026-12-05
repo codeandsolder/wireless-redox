@@ -5,7 +5,9 @@
 //! actual allocated resources and executes returned work after unlocking.
 //! No handler may report success based solely on a decoded request.
 
-use super::{Error, LinkTarget, Result, Socket, Target, ap, operations::InterfaceConfig, station};
+use super::{
+    Error, LinkTarget, Result, Socket, Target, ap, bss, operations::InterfaceConfig, station,
+};
 use crate::{
     inventory::{
         Activation, InterfaceChangeTicket, InterfaceId, InterfaceSpec, ProfileSource, Registry,
@@ -305,27 +307,63 @@ fn security(request: &station::Connect<'_>) -> mlme::Security {
 
 /// Exact request owner metadata. The platform retains all original BSS
 /// holds, IEs and security resources in the same record as this binding.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct ConnectionBinding {
     /// Original activation; never reused after down/up.
-    pub activation: Activation,
+    activation: Activation,
     /// Exact native connection.
-    pub id: mlme::ConnectionId,
+    id: mlme::ConnectionId,
     /// Socket owning the connection, if requested.
-    pub socket: Option<Socket>,
+    socket: Option<Socket>,
+    // Split authentication always has an exact socket, even without
+    // a request for durable connection ownership.
+    exchange_owner: Option<Socket>,
+    bss: bss::Id,
+}
+
+impl ConnectionBinding {
+    /// Original interface activation.
+    #[must_use = "qualify events by the original activation"]
+    pub const fn activation(&self) -> Activation {
+        self.activation
+    }
+
+    /// Exact native connection identity.
+    #[must_use = "route operations to the original connection"]
+    pub const fn id(&self) -> mlme::ConnectionId {
+        self.id
+    }
+
+    /// Optional durable connection socket owner.
+    #[must_use = "route events to the original owning socket"]
+    pub const fn socket_owner(&self) -> Option<Socket> {
+        self.socket
+    }
+
+    /// Exact socket owning a split authentication before association.
+    #[must_use = "route authentication frames to the original socket"]
+    pub const fn exchange_owner(&self) -> Option<Socket> {
+        self.exchange_owner
+    }
+
+    /// Original retained primary BSS cache identity.
+    #[must_use = "retain the original BSS hold through retirement"]
+    pub const fn bss(&self) -> bss::Id {
+        self.bss
+    }
 }
 
 /// A selected topology, with already allocated peer and link lifetimes.
 #[derive(Clone, Copy, Debug)]
-pub struct Selected {
+pub struct Selected<'a> {
+    /// Original held primary BSS from the qualified cache selection.
+    pub bss: &'a bss::Hold,
     /// Qualified selected BSS/MLD.
     pub topology: mlme::topology::Target,
     /// Actual allocated peer identity.
     pub peer: NonZeroU64,
     /// Authentication owner selected by frontend capability negotiation.
     pub authentication: mlme::AuthOwner,
-    /// Split authentication or combined connect.
-    pub kind: mlme::RequestKind,
 }
 
 /// Reserve a station attempt in the existing MLME state machine.
@@ -336,7 +374,7 @@ pub fn connect<P: ProfileSource>(
     socket: Socket,
     station: &mut mlme::Station,
     request: &station::Connect<'_>,
-    selection: &Selected,
+    selection: &Selected<'_>,
     now: u64,
 ) -> Result<(ConnectionBinding, mlme::Effect)> {
     let activation = live(registry, socket, request.target)?;
@@ -344,13 +382,50 @@ pub fn connect<P: ProfileSource>(
         return Err(Error::STALE);
     }
     selected(request, &selection.topology)?;
+    if selection.bss.id().wiphy() != request.target.id().wiphy() || request.local_state_change {
+        return Err(Error::INVALID);
+    }
+    let kind = match request.mode {
+        station::Mode::Authenticate => mlme::RequestKind::Authenticate,
+        station::Mode::Connect => mlme::RequestKind::Connect,
+        station::Mode::Associate => return Err(Error::INVALID),
+    };
+    if kind == mlme::RequestKind::Authenticate {
+        let auth = request.authentication()?;
+        let owner = if auth.algorithm.native_open() {
+            mlme::AuthOwner::Open
+        } else if auth.algorithm.split_supported() {
+            mlme::AuthOwner::External(auth.algorithm)
+        } else {
+            return Err(Error::UNSUPPORTED);
+        };
+        if owner != selection.authentication
+            || auth.transaction != 1
+            || (auth.status != 0
+                && !(auth.algorithm == mlme::policy::Algorithm::SAE
+                    && matches!(auth.status, 126 | 127)))
+        {
+            return Err(Error::INVALID);
+        }
+        if auth.algorithm == mlme::policy::Algorithm::EPPKE
+            && selection.topology.mld()
+            && !auth.has_multi_link()
+            && !mlme::wire::has_multi_link(request.ies)
+        {
+            return Err(Error::INVALID);
+        }
+    } else if matches!(selection.authentication, mlme::AuthOwner::External(_))
+        && !(request.socket_owner && request.external_auth)
+    {
+        return Err(Error::INVALID);
+    }
     let ssid = mlme::Ssid::new(request.bss.ssid).ok_or(Error::INVALID)?;
     let native = mlme::Request {
         target: selection.topology,
         peer_lifetime: selection.peer,
         ssid,
         authentication: selection.authentication,
-        kind: selection.kind,
+        kind,
         security: security(request),
     };
     let (id, effect) = station.start(native, now).map_err(mlme_error)?;
@@ -358,7 +433,9 @@ pub fn connect<P: ProfileSource>(
         ConnectionBinding {
             activation,
             id,
-            socket: request.socket_owner.then_some(socket),
+            socket: (kind == mlme::RequestKind::Connect && request.socket_owner).then_some(socket),
+            exchange_owner: (kind == mlme::RequestKind::Authenticate).then_some(socket),
+            bss: selection.bss.id(),
         },
         effect,
     ))
@@ -368,44 +445,162 @@ fn binding<P: ProfileSource>(
     registry: &Registry<'_, P>,
     socket: Socket,
     target: Target,
-    connection: ConnectionBinding,
+    connection: &ConnectionBinding,
 ) -> Result<()> {
     if live(registry, socket, target)? != connection.activation
         || connection.id.interface() != target.id().wire()
     {
         return Err(Error::STALE);
     }
-    if connection.socket.is_some_and(|s| s != socket) {
+    if connection.socket.is_some_and(|s| s != socket)
+        || connection.exchange_owner.is_some_and(|s| s != socket)
+    {
         return Err(Error::PERMISSION);
     }
     Ok(())
 }
 
+/// Continue the exact retained split authentication exchange.
+///
+/// The caller uses the same primary BSS hold and peer/link allocation
+/// as the initial request. It retains the original `AUTH_DATA` and IEs
+/// until the returned transmission and any retries have retired.
+/// # Errors
+/// Stale activation, foreign socket, wrong held BSS/target/algorithm or phase.
+pub fn continue_authentication<P: ProfileSource>(
+    registry: &Registry<'_, P>,
+    socket: Socket,
+    station: &mut mlme::Station,
+    connection: &ConnectionBinding,
+    request: &station::Connect<'_>,
+    selection: &Selected<'_>,
+    now: u64,
+) -> Result<mlme::Effect> {
+    binding(registry, socket, request.target, connection)?;
+    if connection.exchange_owner != Some(socket) || request.local_state_change {
+        return Err(Error::PERMISSION);
+    }
+    let original = station.request(connection.id).ok_or(Error::STALE)?;
+    selected(request, &selection.topology)?;
+    if selection.bss.id() != connection.bss
+        || original.kind != mlme::RequestKind::Authenticate
+        || request.mode != station::Mode::Authenticate
+        || original.target != selection.topology
+        || original.peer_lifetime != selection.peer
+        || original.authentication != selection.authentication
+        || original.ssid.bytes() != request.bss.ssid
+    {
+        return Err(Error::INVALID);
+    }
+    let auth = request.authentication()?;
+    if original.authentication == mlme::AuthOwner::Open {
+        if !auth.algorithm.native_open() {
+            return Err(Error::INVALID);
+        }
+        return station
+            .repeat_open_authentication(connection.id, now)
+            .map_err(mlme_error);
+    }
+    let exchange = station.split_exchange(connection.id).ok_or(Error::BUSY)?;
+    station
+        .split_transmit(exchange, auth, request.ies, now)
+        .map_err(mlme_error)
+}
+
+/// Exact selected primary and optional extension to partner links.
+#[derive(Clone, Copy, Debug)]
+pub struct AssociationTarget<'a> {
+    /// Original primary BSS hold, retained through association and drain.
+    pub bss: &'a bss::Hold,
+    /// Qualified primary and partner link allocations.
+    pub topology: &'a mlme::topology::Target,
+}
+
 /// Continue the original split authentication with a qualified association.
+///
+/// For external algorithms this request from the exact SME is the explicit
+/// verification boundary. Association-specific data must be retained for
+/// the subsequent authenticated-state and association preparation effects.
 /// # Errors
 /// Stale owner, foreign socket, wrong topology or native phase.
 pub fn associate<P: ProfileSource>(
     registry: &Registry<'_, P>,
     socket: Socket,
     station: &mut mlme::Station,
-    connection: ConnectionBinding,
+    connection: &mut ConnectionBinding,
     request: &station::Connect<'_>,
-    topology: &mlme::topology::Target,
+    selection: AssociationTarget<'_>,
     now: u64,
 ) -> Result<mlme::Effect> {
     binding(registry, socket, request.target, connection)?;
-    selected(request, topology)?;
+    if connection.exchange_owner != Some(socket) {
+        return Err(Error::PERMISSION);
+    }
+    selected(request, selection.topology)?;
     let original = station.request(connection.id).ok_or(Error::STALE)?;
-    if original.ssid.bytes() != request.bss.ssid {
+    if request.mode != station::Mode::Associate
+        || original.kind != mlme::RequestKind::Authenticate
+        || original.ssid.bytes() != request.bss.ssid
+        || selection.bss.id() != connection.bss
+        || !original.target.same_primary(selection.topology)
+    {
         return Err(Error::INVALID);
     }
     let previous = request
         .previous_bssid
         .map(|a| mlme::topology::Address::new(a).ok_or(Error::INVALID))
         .transpose()?;
-    station
-        .associate(connection.id, topology, security(request), previous, now)
-        .map_err(mlme_error)
+    let effect = if let Some(exchange) = station.split_exchange(connection.id) {
+        station.associate_verified(
+            exchange,
+            selection.topology,
+            security(request),
+            previous,
+            now,
+        )
+    } else {
+        station.associate(
+            connection.id,
+            selection.topology,
+            security(request),
+            previous,
+            now,
+        )
+    }
+    .map_err(mlme_error)?;
+    connection.exchange_owner = None;
+    connection.socket = request.socket_owner.then_some(socket);
+    Ok(effect)
+}
+
+/// Handle closure of an exact original socket, never a recycled port ID.
+///
+/// An unowned completed association is not disconnected when its former
+/// authentication socket closes. The caller retains the BSS/request owner
+/// through the returned exact drain effect.
+/// # Errors
+/// Stale connection or native teardown failure.
+pub fn socket_closed(
+    station: &mut mlme::Station,
+    connection: &mut ConnectionBinding,
+    socket: Socket,
+    now: u64,
+) -> Result<mlme::Effect> {
+    if connection.exchange_owner != Some(socket) && connection.socket != Some(socket) {
+        return Ok(mlme::Effect::NONE);
+    }
+    let effect = station
+        .disconnect(
+            connection.id,
+            mlme::wire::DisconnectKind::Deauthentication,
+            3,
+            connection.exchange_owner.is_none(),
+            now,
+        )
+        .map_err(mlme_error)?;
+    connection.exchange_owner = None;
+    connection.socket = None;
+    Ok(effect)
 }
 
 /// Disconnect the exact connection without deriving identity from a MAC.
@@ -415,7 +610,7 @@ pub fn disconnect<P: ProfileSource>(
     registry: &Registry<'_, P>,
     socket: Socket,
     station: &mut mlme::Station,
-    connection: ConnectionBinding,
+    connection: &ConnectionBinding,
     request: station::Disconnect<'_>,
     kind: mlme::wire::DisconnectKind,
     now: u64,
@@ -447,13 +642,16 @@ pub fn external_auth<P: ProfileSource>(
     registry: &Registry<'_, P>,
     socket: Socket,
     station: &mut mlme::Station,
-    connection: ConnectionBinding,
+    connection: &ConnectionBinding,
     request: station::ExternalAuth<'_>,
     ticket: mlme::Ticket,
     now: u64,
 ) -> Result<mlme::Effect> {
     binding(registry, socket, request.target, connection)?;
-    if connection.socket != Some(socket) || ticket.connection() != connection.id {
+    if connection.exchange_owner.is_some()
+        || connection.socket != Some(socket)
+        || ticket.connection() != connection.id
+    {
         return Err(Error::PERMISSION);
     }
     let original = station.request(connection.id).ok_or(Error::STALE)?;
@@ -723,7 +921,7 @@ pub fn enqueue_station<P: ProfileSource, T, S>(
     registry: &Registry<'_, P>,
     socket: Socket,
     target: Target,
-    connection: ConnectionBinding,
+    connection: &ConnectionBinding,
     queue: &mut crate::endpoint::Queue<mlme::ConnectionId, T, S>,
     packet: T,
 ) -> core::result::Result<(), (Error, T)>

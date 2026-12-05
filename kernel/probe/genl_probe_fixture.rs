@@ -194,7 +194,11 @@ impl Consumer<Profile> for ReadOnly {
     }
 }
 
-fn encode_wiphy(id: WiphyId, section: Option<usize>, output: &mut [u8]) -> dispatch::Result<usize> {
+fn encode_wiphy(
+    id: WiphyId,
+    section: Option<usize>,
+    output: replies::Encoding<'_>,
+) -> dispatch::Result<usize> {
     let physical = NonZeroU64::new(u64::from(id.index()) + 1).ok_or(dispatch::Error::INVALID)?;
     let mut name = *b"redox-fixture-000";
     let index = id.index();
@@ -230,12 +234,14 @@ impl genl::Dump for Cursor {
             if self.position.interrupted(1) {
                 writer.interrupt();
             }
-            self.position
-                .next(u64::from(id.index()), sections, |section| {
-                    let length = encode_wiphy(id, self.split.then_some(section), &mut output)?;
-                    writer.append(&output[..length])?;
-                    Ok(length)
-                })?;
+            let encoding = writer.encoding(&mut output);
+            self.position.next(
+                u64::from(id.index()),
+                sections,
+                encoding,
+                |section, encoding| encode_wiphy(id, self.split.then_some(section), encoding),
+                |payload| writer.append(payload),
+            )?;
             if self.position.pending().is_none() {
                 self.next += 1;
             }
@@ -275,12 +281,12 @@ impl genl::Handler for Fixture {
         let mut output = [0; 512];
         match accepted {
             Accepted::Protocol => {
-                let length = replies::protocol_features(&mut output)?;
+                let length = replies::protocol_features(genl::standalone_encoding(&mut output))?;
                 let net = request.namespace();
                 let publisher = request.publisher();
                 if let Some(old) = stale {
                     let result = publisher.notify(
-                        &net,
+                        Some(&net),
                         replies::Event {
                             length,
                             destination: replies::Destination::Unicast(old),
@@ -293,9 +299,9 @@ impl genl::Handler for Fixture {
                 }
                 request.reply(&output[..length])?;
                 if let Some(id) = event {
-                    let length = encode_wiphy(id, None, &mut output)?;
+                    let length = encode_wiphy(id, None, genl::standalone_encoding(&mut output))?;
                     publisher.notify(
-                        &net,
+                        Some(&net),
                         replies::Event {
                             length,
                             destination: replies::Destination::Multicast(
@@ -306,10 +312,21 @@ impl genl::Handler for Fixture {
                         &output,
                     )?;
                 }
+                // A synthetic country event only in the isolated fixture:
+                // real runtime emits this from the qualified regulatory owner.
+                let event = replies::RegChange {
+                    command: replies::RegChangeCommand::Global,
+                    initiator: replies::RegInitiator::Core,
+                    alpha2: *b"00",
+                    intersect: false,
+                    device: None,
+                }
+                .event(genl::standalone_encoding(&mut output))?;
+                publisher.notify(None, event, &output)?;
                 Ok(())
             }
             Accepted::Wiphy(id) => {
-                let length = encode_wiphy(id, None, &mut output)?;
+                let length = encode_wiphy(id, None, genl::standalone_encoding(&mut output))?;
                 request.reply(&output[..length])
             }
         }

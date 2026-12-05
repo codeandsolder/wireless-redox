@@ -368,6 +368,21 @@ fn timeouts_wrap_and_refresh_without_regression() -> Result<(), String> {
     enable(&mut session, id, effect, 22)?;
     assert_eq!(session.deadline(), None);
     assert_eq!(session.expire(id, 100_000), Effect::None);
+    let current = session.current().ok_or("active zero-timeout agreement")?;
+    assert_eq!(current, id);
+    let recipient = Delete {
+        encoding: Encoding::Normal,
+        parameters: DeleteParameters::new(current.tid(), false),
+        reason: 37,
+        remainder: &[],
+    };
+    assert_eq!(
+        check(session.peer_delete(current, recipient))?,
+        Effect::FenceStop(current)
+    );
+    check(session.stop_fenced(current))?;
+    check(session.driver_stopped(current, StopMode::Continue))?;
+    assert_eq!(session.current(), None);
     Ok(())
 }
 

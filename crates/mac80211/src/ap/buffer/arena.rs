@@ -159,6 +159,20 @@ where
         self.remove_head(key)
     }
 
+    /// Confirm the exact number of private reservations for one owner.
+    pub(crate) fn validate_held(&self, owner: OwnerId, expected: usize) -> Result<(), Error> {
+        let index = self.owner_index(owner)?;
+        let held = self.owners.as_ref()[index]
+            .queues
+            .iter()
+            .map(|queue| queue.held.count)
+            .sum::<usize>();
+        if held != expected {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
     /// Preflight a complete serialized multi-queue service reservation.
     /// No intervening registration, admission or reservation may consume
     /// the preflighted serial space before the batch is reserved.
@@ -223,6 +237,11 @@ where
             return Err(Error::Stale);
         }
         Ok(key)
+    }
+
+    /// Validate an exact held reservation before a multi-owner restoration.
+    pub(crate) fn validate_reservation(&self, reservation: Reservation) -> Result<(), Error> {
+        self.reservation_index(reservation).map(|_| ())
     }
 
     /// Restore a definitely never-accepted reservation and original packet.

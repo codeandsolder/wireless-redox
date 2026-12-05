@@ -44,6 +44,8 @@ void wireless_redox_genl_dump_extack(struct netlink_callback *cb,
 				    u32 diagnostic, size_t offset);
 int wireless_redox_genl_send(struct net *net, u64 cookie, u32 port, u32 seq,
 			     int group, const u8 *payload, size_t len);
+bool wireless_redox_genl_align64(void);
+size_t wireless_redox_genl_dump_position(const struct sk_buff *skb);
 size_t wireless_redox_genl_dump_room(const struct sk_buff *skb);
 void wireless_redox_genl_dump_interrupt(struct netlink_callback *cb);
 int wireless_redox_genl_dump_append(struct sk_buff *skb, struct netlink_callback *cb,
@@ -377,7 +379,7 @@ static int redox_send(struct net *net, u64 cookie, u32 port, u32 seq,
 	if (group >= 0) {
 		if (group >= ARRAY_SIZE(redox_groups) || cookie || port || seq)
 			return -EINVAL;
-	} else if (!port || !cookie) {
+	} else if (!net || !port || !cookie) {
 		return -EINVAL;
 	}
 	skb = nlmsg_new(len, GFP_KERNEL);
@@ -386,6 +388,14 @@ static int redox_send(struct net *net, u64 cookie, u32 port, u32 seq,
 	ret = redox_append(skb, port, seq, 0, payload, len);
 	if (ret) {
 		kfree_skb(skb);
+		return ret;
+	}
+	/* The explicit all-namespace route does not borrow an arbitrary net.
+	 * Allocate before RCU; the multicast primitive uses GFP_ATOMIC. */
+	if (!net) {
+		rcu_read_lock();
+		ret = genlmsg_multicast_allns(&redox_family, skb, 0, group);
+		rcu_read_unlock();
 		return ret;
 	}
 	if (group >= 0)
@@ -403,6 +413,16 @@ int wireless_redox_genl_send(struct net *net, u64 cookie, u32 port, u32 seq,
 	ret = redox_send(net, cookie, port, seq, group, payload, len);
 	up_read(&redox_send_gate);
 	return ret;
+}
+
+bool wireless_redox_genl_align64(void)
+{
+	return !IS_ENABLED(CONFIG_HAVE_EFFICIENT_UNALIGNED_ACCESS);
+}
+
+size_t wireless_redox_genl_dump_position(const struct sk_buff *skb)
+{
+	return skb->len;
 }
 
 size_t wireless_redox_genl_dump_room(const struct sk_buff *skb)
