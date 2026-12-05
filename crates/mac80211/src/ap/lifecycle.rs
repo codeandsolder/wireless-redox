@@ -237,6 +237,12 @@ impl<C, T> ApLink<C, T> {
         }
     }
 
+    /// Exact AP link incarnation; independent of numeric link ID reuse.
+    #[must_use = "bind the original AP link to the inventory owner"]
+    pub const fn identity(&self) -> LinkIdentity {
+        self.identity
+    }
+
     /// Current link phase.
     #[must_use = "the returned phase is not otherwise used"]
     pub const fn phase(&self) -> Phase {
@@ -651,6 +657,12 @@ pub struct Association {
 }
 
 impl Association {
+    /// Original interface incarnation sharing this association's TIM.
+    #[must_use = "route the association to its original AP owner"]
+    pub const fn interface(self) -> NonZeroU64 {
+        self.interface
+    }
+
     /// AID advertised in this AP's shared TIM.
     #[must_use = "the returned identifier is not otherwise used"]
     pub const fn aid(self) -> Aid {
@@ -737,6 +749,26 @@ where
             .ok_or(Error::Exhausted)?;
         self.serial = serial.get();
         Ok(serial)
+    }
+
+    /// Original interface incarnation.
+    #[must_use = "route TIM changes to this exact interface"]
+    pub const fn interface(&self) -> NonZeroU64 {
+        self.interface
+    }
+
+    /// Check that the supplied association still belongs to this AP.
+    /// # Errors
+    /// Foreign or retired association.
+    pub fn validate_association(&self, association: Association) -> Result<(), Error> {
+        self.check_association(association).map(|_| ())
+    }
+
+    /// Borrow an exact registered link without exposing mutable lifecycle state.
+    /// # Errors
+    /// Foreign or retired link.
+    pub fn link(&self, identity: LinkIdentity) -> Result<&ApLink<C, T>, Error> {
+        self.lookup(identity)
     }
 
     /// Register a fresh link; a reused number gets a new identity.
