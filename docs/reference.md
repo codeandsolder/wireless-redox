@@ -417,10 +417,43 @@ The native notification path follows
 `nl80211_send_mlme_event`: commands 70 (deauthentication), 71
 (disassociation) and 138 (beacon), attributes 1/3/51 (WIPHY, IFINDEX,
 original frame), MLME multicast. The per-interface beacon throttle is
-10 seconds; disconnect notifications are not throttled. Failed encoding
-does not consume the interval. PMF rejection, not an arbitrary receive
-failure, supplies the notification. A notification never admits the
+10 seconds; disconnect notifications are not throttled. Like the original
+cfg80211, an eligible beacon notification attempt consumes the interval
+even if allocation/encoding fails. Reset on a real connection-result or
+roam transition. The native gate uses an explicit never-reported state
+so a first report at time zero is also rate-limited. PMF rejection, not
+an arbitrary receive failure, supplies the notification. A notification never admits the
 rejected management frame. Userspace owns SA Query and recovery.
+
+### MLME notification ABI
+
+`scripts/mlme-replies-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+extracts the original notification functions from pinned backports 7.2
+`net/wireless/nl80211.c` and compares 1,629 complete generic-netlink
+payloads and multicast/unicast routes. Cases cover split SME raw
+authentication/association, request IEs including present-empty,
+U-APSD zero versus absent, reconnect flag, auth/assoc timeouts,
+unprotected frame subtype/rate gate, disconnect and port authorization,
+CONNECT and ROAM with sparse MLO links and every combination of optional
+FILS/ERP and encrypted-association fields, and external authentication
+with SAE/non-SAE AKMs and optional MLD address. The original C makes
+all encoding decisions; the shim models the transport and input values.
+
+The runtime must bind split SME raw frame delivery to the real interface
+and namespace multicast group, and retain actual admitted frame bytes and
+association IEs until the owner-qualified transition. A split association
+response precedes the CONNECT outcome; disconnect raw frame precedes the
+terminal DISCONNECT where required. No fabricated success or keys. MLO
+CONNECT emits per-link status; ROAM accepts only valid links and omits
+that attribute. External auth is exact-socket unicast; SAE's particular
+big-endian AKM encoding follows the actual Linux ABI. FILS key material
+is borrowed from the qualified security owner and is only emitted on
+success or roam; ERP sequence may also appear on failure. Encoding and
+attribute-writer Debug output exclude payloads; the caller must erase
+secret-bearing scratch on every terminal publication path. The earlier
+standalone PMF reporter was removed so there is one rate gate and
+one native event encoder. Live socket delivery and physical integration
+remain separate qualification steps.
 
 ### AP/GO beacon, CSA and station power-save policy
 
