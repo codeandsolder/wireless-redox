@@ -20,3 +20,5 @@ pub mod rx_security;
 
 pub mod tx_ba;
 pub mod tx_scheduler;
+
+pub mod telemetry;
