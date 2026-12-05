@@ -465,6 +465,7 @@ struct Record<K, A, const D: usize> {
     claimed: bool,
     possibly_installed: bool,
     last: [u64; D],
+    tx_pn: u64,
 }
 
 /// The table owns key material through firmware programming, removal
@@ -476,6 +477,7 @@ struct Record<K, A, const D: usize> {
 pub struct KeyTable<K, A, const D: usize> {
     scope: Scope,
     receive_only: bool,
+    software_tx: bool,
     slots: [Option<Record<K, A, D>>; KEY_SLOTS],
     serial: u64,
     blocked: bool,
@@ -643,6 +645,32 @@ impl Suite for BipAlgorithm {
 }
 
 impl<K> Keys<K> {
+    /// Create a scope whose transmit packet numbers are exclusively host-owned.
+    /// Never install these temporal keys into a firmware TX generator.
+    #[must_use]
+    pub const fn new_software(scope: Scope, receive_only: bool) -> Self {
+        let mut table = Self::new_inner(scope, receive_only);
+        table.software_tx = true;
+        table
+    }
+
+    /// Whether this scope owns the software TX packet number space.
+    #[must_use]
+    pub const fn software_tx(&self) -> bool {
+        self.software_tx && !self.receive_only
+    }
+
+    pub(crate) fn reserve_tx_number(&mut self, epoch: KeyEpoch) -> Result<PacketNumber, Error> {
+        if !self.software_tx() {
+            return Err(Error::WrongPhase);
+        }
+        self.check_epoch(epoch)?;
+        let record = self.record_mut(epoch.identity())?;
+        let number = PacketNumber::new(record.tx_pn + 1).ok_or(Error::GenerationExhausted)?;
+        record.tx_pn = number.get();
+        Ok(number)
+    }
+
     /// Consume replay evidence after a confirmed whole-MSDU Michael mismatch.
     /// Missing crypto evidence is not a mismatch. Only the trusted RX
     /// verifier may call this, and the original owner must be discarded.
@@ -724,6 +752,7 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
         Self {
             scope,
             receive_only,
+            software_tx: false,
             slots: [const { None }; KEY_SLOTS],
             serial: 0,
             blocked: false,
@@ -1260,6 +1289,7 @@ impl<K: AsRef<[u8]>, A: Suite, const D: usize> KeyTable<K, A, D> {
             claimed: false,
             possibly_installed: false,
             last: [floor; D],
+            tx_pn: 0,
         };
         if let Some(previous) = self.slots[slot].replace(record) {
             *retired = Some(previous.material);
