@@ -1,0 +1,645 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Typed nl80211 request routing. No transport-owned data is retained.
+use super::{
+    Context, Error, Limits, LinkTarget, Policy, Result, Target, ap,
+    attributes::{Get, chandef, frequency, link_number, required, selector, unicast},
+    common, existing_link, keys, scan, station, support, target, wiphy,
+};
+use crate::{
+    inventory::{
+        ProfileSource, Registry, Selector, WiphyId,
+        capability::{Common, Role},
+    },
+    nl80211::{
+        decoder::{Attribute, Diagnostic, Request},
+        uapi as u,
+    },
+    regulatory::ChannelDef,
+};
+
+/// Request with its trusted transport identity and original decoder warning.
+#[derive(Debug)]
+pub struct Command<'a> {
+    /// Original submitting socket and credentials.
+    pub context: Context,
+    /// Resolved operation and validated parameters.
+    pub operation: Operation<'a>,
+    /// Nonfatal legacy decoder diagnostic.
+    pub warning: Option<Diagnostic>,
+}
+
+/// Interface creation/change parameters.
+#[derive(Clone, Copy, Debug)]
+pub struct InterfaceConfig<'a> {
+    /// Requested name, excluding terminating NUL.
+    pub name: Option<&'a [u8]>,
+    /// Requested role.
+    pub role: Role,
+    /// Requested hardware address, otherwise platform-assigned.
+    pub address: Option<[u8; 6]>,
+    /// Four-address mode, absent means unchanged on update.
+    pub four_addr: Option<bool>,
+    /// Bind lifetime to original socket.
+    pub socket_owner: bool,
+    /// Requested radio mask.
+    pub radio_mask: Option<u32>,
+    /// Monitor flags, including nested active-monitor request.
+    pub monitor_flags: Option<Attribute<'a>>,
+    /// Mesh ID for a qualified mesh owner.
+    pub mesh_id: Option<&'a [u8]>,
+}
+
+fn interface<'a>(
+    attrs: &Request<'a, '_>,
+    caps: Common,
+    limits: Limits<'_>,
+    old: Option<Role>,
+) -> Result<InterfaceConfig<'a>> {
+    let name = attrs.string(u::NL80211_ATTR_IFNAME)?;
+    if name.is_some_and(|s| s.is_empty() || s.len() > 15 || s.contains(&b'/') || s.contains(&b' '))
+        || (old.is_none() && name.is_none())
+    {
+        return Err(Error::INVALID);
+    }
+    let role = attrs
+        .u32(u::NL80211_ATTR_IFTYPE)?
+        .map(|r| Role::from_uapi(r).ok_or(Error::UNSUPPORTED))
+        .transpose()?
+        .or(old)
+        .ok_or(Error::INVALID)?;
+    if caps.roles & role.bit() == 0 {
+        return Err(Error::UNSUPPORTED);
+    }
+    let address = attrs.mac(u::NL80211_ATTR_MAC)?;
+    if address.is_some_and(|a| !unicast(a)) {
+        return Err(Error::ADDRESS);
+    }
+    let four_addr = attrs.u8(u::NL80211_ATTR_4ADDR)?.map(|v| v != 0);
+    if four_addr == Some(true)
+        && !match role {
+            Role::Station | Role::P2pClient => limits.station_4addr,
+            Role::Ap | Role::ApVlan | Role::P2pGo => limits.ap_4addr,
+            _ => false,
+        }
+    {
+        return Err(Error::UNSUPPORTED);
+    }
+    let monitor_flags = attrs.attr(u::NL80211_ATTR_MNTR_FLAGS);
+    let mesh_id = attrs.bytes(u::NL80211_ATTR_MESH_ID);
+    if monitor_flags.is_some() && role != Role::Monitor || mesh_id.is_some() && role != Role::Mesh {
+        return Err(Error::INVALID);
+    }
+    Ok(InterfaceConfig {
+        name,
+        role,
+        address,
+        four_addr,
+        socket_owner: attrs.flag(u::NL80211_ATTR_SOCKET_OWNER),
+        radio_mask: attrs.u32(u::NL80211_ATTR_VIF_RADIO_MASK)?,
+        monitor_flags,
+        mesh_id,
+    })
+}
+
+/// Station mutation arguments.
+#[derive(Clone, Copy, Debug)]
+pub struct Peer<'a> {
+    /// Peer MAC; absent on delete means all peers.
+    pub address: Option<[u8; 6]>,
+    /// Optional MLO link.
+    pub link: Option<u8>,
+    /// Association ID.
+    pub aid: Option<u16>,
+    /// Listen interval.
+    pub listen_interval: Option<u16>,
+    /// Flag update mask and value.
+    pub flags: Option<(u32, u32)>,
+    /// Supported legacy rates.
+    pub rates: Option<&'a [u8]>,
+    /// Capability information.
+    pub capability: Option<u16>,
+    /// Extended capability bytes.
+    pub extended: Option<&'a [u8]>,
+    /// HT capability.
+    pub ht: Option<&'a [u8]>,
+    /// VHT capability.
+    pub vht: Option<&'a [u8]>,
+    /// HE capability.
+    pub he: Option<&'a [u8]>,
+    /// EHT capability.
+    pub eht: Option<&'a [u8]>,
+    /// VLAN netdev index.
+    pub vlan: Option<u32>,
+    /// Disconnect reason.
+    pub reason: Option<u16>,
+}
+
+fn peer<'a>(attrs: &Request<'a, '_>, command: u8) -> Result<Peer<'a>> {
+    let address = attrs.mac(u::NL80211_ATTR_MAC)?;
+    if address.is_none() && command != u::NL80211_CMD_DEL_STATION
+        || address.is_some_and(|a| !unicast(a))
+    {
+        return Err(Error::INVALID);
+    }
+    let flags = attrs
+        .bytes(u::NL80211_ATTR_STA_FLAGS2)
+        .map(|s| {
+            let v = s.first_chunk::<8>().ok_or(Error::INVALID)?;
+            let mask = u32::from_ne_bytes([v[0], v[1], v[2], v[3]]);
+            let set = u32::from_ne_bytes([v[4], v[5], v[6], v[7]]);
+            Ok::<_, Error>((mask, set & mask))
+        })
+        .transpose()?;
+    Ok(Peer {
+        address,
+        link: link_number(attrs)?,
+        aid: attrs.u16(u::NL80211_ATTR_STA_AID)?,
+        listen_interval: attrs.u16(u::NL80211_ATTR_STA_LISTEN_INTERVAL)?,
+        flags,
+        rates: attrs.bytes(u::NL80211_ATTR_STA_SUPPORTED_RATES),
+        capability: attrs.u16(u::NL80211_ATTR_STA_CAPABILITY)?,
+        extended: attrs.bytes(u::NL80211_ATTR_STA_EXT_CAPABILITY),
+        ht: attrs.bytes(u::NL80211_ATTR_HT_CAPABILITY),
+        vht: attrs.bytes(u::NL80211_ATTR_VHT_CAPABILITY),
+        he: attrs.bytes(u::NL80211_ATTR_HE_CAPABILITY),
+        eht: attrs.bytes(u::NL80211_ATTR_EHT_CAPABILITY),
+        vlan: attrs.u32(u::NL80211_ATTR_STA_VLAN)?,
+        reason: attrs.u16(u::NL80211_ATTR_REASON_CODE)?,
+    })
+}
+
+/// Transmit power control, units mBm.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Power {
+    /// Automatic.
+    Automatic,
+    /// Upper bound.
+    Limited(i32),
+    /// Fixed output.
+    Fixed(i32),
+}
+
+/// Wiphy update. The regulatory owner must authorize the actual channel.
+#[derive(Clone, Copy, Debug)]
+pub struct WiphyConfig<'a> {
+    /// Optional new name.
+    pub name: Option<&'a [u8]>,
+    /// Channel request.
+    pub channel: Option<ChannelDef>,
+    /// TX power setting.
+    pub power: Option<Power>,
+    /// Optional antenna selection.
+    pub antennas: Option<(u32, u32)>,
+    /// Short retry limit.
+    pub short_retry: Option<u8>,
+    /// Long retry limit.
+    pub long_retry: Option<u8>,
+    /// Fragmentation threshold.
+    pub fragmentation: Option<u32>,
+    /// RTS threshold.
+    pub rts: Option<u32>,
+}
+fn wiphy_config<'a>(attrs: &Request<'a, '_>) -> Result<WiphyConfig<'a>> {
+    let power = match attrs.u32(u::NL80211_ATTR_WIPHY_TX_POWER_SETTING)? {
+        None => None,
+        Some(0) => Some(Power::Automatic),
+        Some(mode @ (1 | 2)) => {
+            let level = required(attrs.u32(u::NL80211_ATTR_WIPHY_TX_POWER_LEVEL)?)?;
+            let level = i32::from_ne_bytes(level.to_ne_bytes());
+            Some(if mode == 1 {
+                Power::Limited(level)
+            } else {
+                Power::Fixed(level)
+            })
+        }
+        _ => return Err(Error::INVALID),
+    };
+    let antennas = match (
+        attrs.u32(u::NL80211_ATTR_WIPHY_ANTENNA_TX)?,
+        attrs.u32(u::NL80211_ATTR_WIPHY_ANTENNA_RX)?,
+    ) {
+        (None, None) => None,
+        (Some(tx), Some(rx)) => Some((tx, rx)),
+        _ => return Err(Error::INVALID),
+    };
+    Ok(WiphyConfig {
+        name: attrs.string(u::NL80211_ATTR_WIPHY_NAME)?,
+        channel: attrs
+            .flag(u::NL80211_ATTR_WIPHY_FREQ)
+            .then(|| chandef(attrs))
+            .transpose()?,
+        power,
+        antennas,
+        short_retry: attrs.u8(u::NL80211_ATTR_WIPHY_RETRY_SHORT)?,
+        long_retry: attrs.u8(u::NL80211_ATTR_WIPHY_RETRY_LONG)?,
+        fragmentation: attrs.u32(u::NL80211_ATTR_WIPHY_FRAG_THRESHOLD)?,
+        rts: attrs.u32(u::NL80211_ATTR_WIPHY_RTS_THRESHOLD)?,
+    })
+}
+
+/// Namespace destination handle; the platform resolves it and checks target credentials.
+#[derive(Clone, Copy, Debug)]
+pub enum NamespaceHandle {
+    /// Target process ID.
+    Pid(u32),
+    /// Namespace file descriptor in the requesting process.
+    Fd(u32),
+}
+
+/// Regulatory request; country hints do not authorize any RF operation.
+#[derive(Clone, Copy, Debug)]
+pub struct Regulatory<'a> {
+    /// Country alpha2.
+    pub alpha2: [u8; 2],
+    /// DFS region.
+    pub dfs_region: Option<u8>,
+    /// Optional original regulatory rule list.
+    pub rules: Option<Attribute<'a>>,
+}
+fn regulatory<'a>(attrs: &Request<'a, '_>) -> Result<Regulatory<'a>> {
+    let alpha2 = required(attrs.bytes(u::NL80211_ATTR_REG_ALPHA2))?;
+    let alpha2 = *alpha2.first_chunk::<2>().ok_or(Error::INVALID)?;
+    if alpha2 != *b"00" && !alpha2.iter().all(u8::is_ascii_uppercase) {
+        return Err(Error::INVALID);
+    }
+    Ok(Regulatory {
+        alpha2,
+        dfs_region: attrs.u8(u::NL80211_ATTR_DFS_REGION)?,
+        rules: attrs.attr(u::NL80211_ATTR_REG_RULES),
+    })
+}
+
+/// Management TX parameters.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameTx<'a> {
+    /// Original frame bytes.
+    pub frame: &'a [u8],
+    /// Optional target frequency.
+    pub frequency_khz: Option<u32>,
+    /// Off-channel operation permitted by userspace.
+    pub offchannel: bool,
+    /// Optional dwell duration.
+    pub duration_ms: Option<u32>,
+    /// Do not wait for acknowledgement.
+    pub no_ack: bool,
+    /// Explicit MLO link, if supplied.
+    pub link: Option<u8>,
+}
+
+/// Typed request operations, resolved against the namespace-visible inventory.
+#[derive(Debug)]
+pub enum Operation<'a> {
+    /// GET_WIPHY single reply.
+    GetWiphy(WiphyId),
+    /// GET_WIPHY multipart dump, optionally restricted to one wiphy.
+    DumpWiphy {
+        /// Optional filter.
+        filter: Option<WiphyId>,
+        /// Userspace supports split wiphy records.
+        split: bool,
+    },
+    /// GET_INTERFACE.
+    GetInterface(Target),
+    /// GET_INTERFACE multipart dump.
+    DumpInterfaces(Option<WiphyId>),
+    /// Create an interface under this wiphy.
+    NewInterface(WiphyId, InterfaceConfig<'a>),
+    /// Update existing interface.
+    SetInterface(Target, InterfaceConfig<'a>),
+    /// Delete existing interface.
+    DeleteInterface(Target),
+    /// Set wiphy parameters.
+    SetWiphy(WiphyId, Option<Target>, WiphyConfig<'a>),
+    /// Move entire wiphy.
+    MoveWiphy(WiphyId, NamespaceHandle),
+    /// Trigger scan.
+    TriggerScan(scan::Scan<'a>),
+    /// Abort the original scan owner.
+    AbortScan(Target),
+    /// Dump observed BSS records.
+    GetScan(Target),
+    /// Split authentication.
+    Authenticate(station::Connect<'a>),
+    /// Split association.
+    Associate(station::Connect<'a>),
+    /// Combined connection.
+    Connect(station::Connect<'a>),
+    /// Combined disconnect.
+    Disconnect(station::Disconnect<'a>),
+    /// Explicit deauthentication.
+    Deauthenticate(station::Disconnect<'a>),
+    /// Explicit disassociation.
+    Disassociate(station::Disconnect<'a>),
+    /// External authentication response.
+    ExternalAuth(station::ExternalAuth<'a>),
+    /// Key operation.
+    Key(keys::Key<'a>),
+    /// Start AP.
+    StartAp(ap::Start<'a>),
+    /// Replace beacon parameters.
+    SetBeacon(Target, LinkTarget, ap::Beacon<'a>),
+    /// Stop AP.
+    StopAp(Target, LinkTarget),
+    /// AP channel switch.
+    ChannelSwitch(ap::Switch<'a>),
+    /// Set channel.
+    SetChannel(Target, LinkTarget, ChannelDef),
+    /// Get station information.
+    GetStation(Target, Option<[u8; 6]>),
+    /// Create peer.
+    NewStation(Target, Peer<'a>),
+    /// Update peer, including controlled-port flags.
+    SetStation(Target, Peer<'a>),
+    /// Delete peer(s).
+    DeleteStation(Target, Peer<'a>),
+    /// Read regulatory domain.
+    GetReg(Option<WiphyId>),
+    /// Submit country hint.
+    RequestReg(Regulatory<'a>),
+    /// Install regulatory rule set.
+    SetReg(Regulatory<'a>),
+    /// Register management frame receiver.
+    RegisterFrame(Target, u16, &'a [u8]),
+    /// Transmit original management frame.
+    Frame(Target, FrameTx<'a>),
+    /// Cancel TX wait using the original cookie.
+    CancelFrame(Target, u64),
+    /// Transmit control-port payload.
+    ControlPort(Target, [u8; 6], u16, &'a [u8], bool),
+    /// Read power save.
+    GetPowerSave(Target),
+    /// Set power save.
+    SetPowerSave(Target, bool),
+    /// Protocol features.
+    ProtocolFeatures,
+}
+
+fn filter<P: ProfileSource>(
+    registry: &Registry<'_, P>,
+    context: Context,
+    attrs: &Request<'_, '_>,
+) -> Result<Option<WiphyId>> {
+    let Selector {
+        wiphy: phy,
+        wdev,
+        ifindex,
+    } = selector(attrs)?;
+    if phy.is_none() && wdev.is_none() && ifindex.is_none() {
+        return Ok(None);
+    }
+    wiphy(registry, context, attrs).map(Some)
+}
+
+fn phy_operation<'a, P: ProfileSource>(
+    context: Context,
+    registry: &Registry<'_, P>,
+    policy: &impl Policy,
+    attrs: &Request<'a, '_>,
+) -> Result<Option<Operation<'a>>> {
+    let cmd = attrs.header().command();
+    let dump = attrs.header().is_dump();
+    let operation = match cmd {
+        u::NL80211_CMD_GET_WIPHY if dump => Operation::DumpWiphy {
+            filter: filter(registry, context, attrs)?,
+            split: attrs.flag(u::NL80211_ATTR_SPLIT_WIPHY_DUMP),
+        },
+        u::NL80211_CMD_GET_INTERFACE if dump => {
+            Operation::DumpInterfaces(filter(registry, context, attrs)?)
+        }
+        u::NL80211_CMD_GET_WIPHY
+        | u::NL80211_CMD_NEW_INTERFACE
+        | u::NL80211_CMD_SET_WIPHY
+        | u::NL80211_CMD_SET_WIPHY_NETNS => {
+            let id = wiphy(registry, context, attrs)?;
+            support(policy, Some(id), cmd)?;
+            match cmd {
+                u::NL80211_CMD_GET_WIPHY => Operation::GetWiphy(id),
+                u::NL80211_CMD_NEW_INTERFACE => Operation::NewInterface(
+                    id,
+                    interface(
+                        attrs,
+                        common(registry, context, id)?,
+                        policy.limits(id),
+                        None,
+                    )?,
+                ),
+                u::NL80211_CMD_SET_WIPHY => {
+                    let iface = selector(attrs)?;
+                    let t = if iface.wdev.is_some() || iface.ifindex.is_some() {
+                        Some(target(registry, context, attrs, false, false)?)
+                    } else {
+                        None
+                    };
+                    Operation::SetWiphy(id, t, wiphy_config(attrs)?)
+                }
+                _ => {
+                    if !common(registry, context, id)?.netns {
+                        return Err(Error::UNSUPPORTED);
+                    }
+                    let handle = match (
+                        attrs.u32(u::NL80211_ATTR_PID)?,
+                        attrs.u32(u::NL80211_ATTR_NETNS_FD)?,
+                    ) {
+                        (Some(pid), None) => NamespaceHandle::Pid(pid),
+                        (None, Some(fd)) => NamespaceHandle::Fd(fd),
+                        _ => return Err(Error::INVALID),
+                    };
+                    Operation::MoveWiphy(id, handle)
+                }
+            }
+        }
+        u::NL80211_CMD_GET_REG => Operation::GetReg(filter(registry, context, attrs)?),
+        u::NL80211_CMD_REQ_SET_REG => {
+            support(policy, None, cmd)?;
+            Operation::RequestReg(regulatory(attrs)?)
+        }
+        u::NL80211_CMD_SET_REG => {
+            support(policy, None, cmd)?;
+            Operation::SetReg(regulatory(attrs)?)
+        }
+        u::NL80211_CMD_GET_PROTOCOL_FEATURES => Operation::ProtocolFeatures,
+        _ => return Ok(None),
+    };
+    Ok(Some(operation))
+}
+
+pub(super) fn prepare<'a, P: ProfileSource>(
+    context: Context,
+    registry: &Registry<'_, P>,
+    policy: &impl Policy,
+    attrs: &Request<'a, '_>,
+) -> Result<Operation<'a>> {
+    if let Some(operation) = phy_operation(context, registry, policy, attrs)? {
+        return Ok(operation);
+    }
+    let cmd = attrs.header().command();
+    let (netdev, up) = match cmd {
+        u::NL80211_CMD_GET_INTERFACE
+        | u::NL80211_CMD_DEL_INTERFACE
+        | u::NL80211_CMD_GET_STATION
+        | u::NL80211_CMD_GET_SCAN
+        | u::NL80211_CMD_REGISTER_FRAME => (false, false),
+        u::NL80211_CMD_SET_INTERFACE
+        | u::NL80211_CMD_SET_CHANNEL
+        | u::NL80211_CMD_GET_POWER_SAVE
+        | u::NL80211_CMD_SET_POWER_SAVE => (true, false),
+        u::NL80211_CMD_GET_KEY
+        | u::NL80211_CMD_NEW_KEY
+        | u::NL80211_CMD_DEL_KEY
+        | u::NL80211_CMD_SET_KEY
+        | u::NL80211_CMD_TRIGGER_SCAN
+        | u::NL80211_CMD_ABORT_SCAN
+        | u::NL80211_CMD_NEW_STATION
+        | u::NL80211_CMD_SET_STATION
+        | u::NL80211_CMD_DEL_STATION
+        | u::NL80211_CMD_FRAME
+        | u::NL80211_CMD_FRAME_WAIT_CANCEL => (false, true),
+        u::NL80211_CMD_AUTHENTICATE
+        | u::NL80211_CMD_ASSOCIATE
+        | u::NL80211_CMD_CONNECT
+        | u::NL80211_CMD_DISCONNECT
+        | u::NL80211_CMD_DEAUTHENTICATE
+        | u::NL80211_CMD_DISASSOCIATE
+        | u::NL80211_CMD_EXTERNAL_AUTH
+        | u::NL80211_CMD_START_AP
+        | u::NL80211_CMD_SET_BEACON
+        | u::NL80211_CMD_STOP_AP
+        | u::NL80211_CMD_CHANNEL_SWITCH
+        | u::NL80211_CMD_CONTROL_PORT_FRAME => (true, true),
+        _ => return Err(Error::UNSUPPORTED),
+    };
+    let t = target(registry, context, attrs, netdev, up)?;
+    let id = t.id().wiphy();
+    support(policy, Some(id), cmd)?;
+    let limits = policy.limits(id);
+    let state = policy.interface_state(t.id());
+    let operation = match cmd {
+        u::NL80211_CMD_GET_INTERFACE => Operation::GetInterface(t),
+        u::NL80211_CMD_DEL_INTERFACE => Operation::DeleteInterface(t),
+        u::NL80211_CMD_SET_INTERFACE => Operation::SetInterface(
+            t,
+            interface(
+                attrs,
+                common(registry, context, id)?,
+                limits,
+                Some(t.interface.spec.role),
+            )?,
+        ),
+        u::NL80211_CMD_TRIGGER_SCAN => {
+            Operation::TriggerScan(scan::parse(attrs, t, limits, policy)?)
+        }
+        u::NL80211_CMD_ABORT_SCAN => Operation::AbortScan(t),
+        u::NL80211_CMD_GET_SCAN => Operation::GetScan(t),
+        u::NL80211_CMD_AUTHENTICATE | u::NL80211_CMD_ASSOCIATE | u::NL80211_CMD_CONNECT => {
+            station::owner(context, state)?;
+            let mlo = common(registry, context, id)?.mlo_roles & t.interface.spec.role.bit() != 0;
+            let p = station::connect(attrs, t, limits, mlo)?;
+            match cmd {
+                u::NL80211_CMD_AUTHENTICATE => Operation::Authenticate(p),
+                u::NL80211_CMD_ASSOCIATE => Operation::Associate(p),
+                _ => Operation::Connect(p),
+            }
+        }
+        u::NL80211_CMD_DISCONNECT | u::NL80211_CMD_DEAUTHENTICATE | u::NL80211_CMD_DISASSOCIATE => {
+            station::owner(context, state)?;
+            let p = station::disconnect(attrs, t)?;
+            match cmd {
+                u::NL80211_CMD_DISCONNECT => Operation::Disconnect(p),
+                u::NL80211_CMD_DEAUTHENTICATE => Operation::Deauthenticate(p),
+                _ => Operation::Disassociate(p),
+            }
+        }
+        u::NL80211_CMD_EXTERNAL_AUTH => {
+            station::owner(context, state)?;
+            Operation::ExternalAuth(station::external_auth(attrs, t)?)
+        }
+        u::NL80211_CMD_GET_KEY
+        | u::NL80211_CMD_NEW_KEY
+        | u::NL80211_CMD_DEL_KEY
+        | u::NL80211_CMD_SET_KEY => Operation::Key(keys::parse(registry, attrs, t, limits, state)?),
+        u::NL80211_CMD_START_AP => Operation::StartAp(ap::start(
+            attrs,
+            t,
+            existing_link(registry, t, attrs)?,
+            limits,
+            policy,
+        )?),
+        u::NL80211_CMD_SET_BEACON => {
+            let l = existing_link(registry, t, attrs)?;
+            Operation::SetBeacon(t, l, ap::update(attrs, t, l, policy)?)
+        }
+        u::NL80211_CMD_STOP_AP => {
+            ap::check_role(t)?;
+            let l = existing_link(registry, t, attrs)?;
+            if policy.ap_state(t, l) != super::ApState::Running {
+                return Err(Error::NO_ENTRY);
+            }
+            Operation::StopAp(t, l)
+        }
+        u::NL80211_CMD_CHANNEL_SWITCH => Operation::ChannelSwitch(ap::switch(
+            attrs,
+            t,
+            existing_link(registry, t, attrs)?,
+            policy,
+        )?),
+        u::NL80211_CMD_SET_CHANNEL => {
+            Operation::SetChannel(t, existing_link(registry, t, attrs)?, chandef(attrs)?)
+        }
+        u::NL80211_CMD_GET_STATION => {
+            let mac = attrs.mac(u::NL80211_ATTR_MAC)?;
+            if !attrs.header().is_dump() && mac.is_none() {
+                return Err(Error::INVALID);
+            }
+            Operation::GetStation(t, mac)
+        }
+        u::NL80211_CMD_NEW_STATION => Operation::NewStation(t, peer(attrs, cmd)?),
+        u::NL80211_CMD_SET_STATION => Operation::SetStation(t, peer(attrs, cmd)?),
+        u::NL80211_CMD_DEL_STATION => Operation::DeleteStation(t, peer(attrs, cmd)?),
+        u::NL80211_CMD_REGISTER_FRAME => Operation::RegisterFrame(
+            t,
+            attrs.u16(u::NL80211_ATTR_FRAME_TYPE)?.unwrap_or(0x00d0),
+            required(attrs.bytes(u::NL80211_ATTR_FRAME_MATCH))?,
+        ),
+        u::NL80211_CMD_FRAME => Operation::Frame(
+            t,
+            FrameTx {
+                frame: required(attrs.bytes(u::NL80211_ATTR_FRAME))?,
+                frequency_khz: frequency(
+                    attrs,
+                    u::NL80211_ATTR_WIPHY_FREQ,
+                    u::NL80211_ATTR_WIPHY_FREQ_OFFSET,
+                )?,
+                offchannel: attrs.flag(u::NL80211_ATTR_OFFCHANNEL_TX_OK),
+                duration_ms: attrs.u32(u::NL80211_ATTR_DURATION)?,
+                no_ack: attrs.flag(u::NL80211_ATTR_DONT_WAIT_FOR_ACK),
+                link: link_number(attrs)?,
+            },
+        ),
+        u::NL80211_CMD_FRAME_WAIT_CANCEL => {
+            Operation::CancelFrame(t, required(attrs.u64(u::NL80211_ATTR_COOKIE)?)?)
+        }
+        u::NL80211_CMD_CONTROL_PORT_FRAME => {
+            if !limits.control_port_nl {
+                return Err(Error::UNSUPPORTED);
+            }
+            Operation::ControlPort(
+                t,
+                required(attrs.mac(u::NL80211_ATTR_MAC)?)?,
+                required(attrs.u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE)?)?,
+                required(attrs.bytes(u::NL80211_ATTR_FRAME))?,
+                attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT),
+            )
+        }
+        u::NL80211_CMD_GET_POWER_SAVE => Operation::GetPowerSave(t),
+        u::NL80211_CMD_SET_POWER_SAVE => Operation::SetPowerSave(
+            t,
+            match required(attrs.u32(u::NL80211_ATTR_PS_STATE)?)? {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::INVALID),
+            },
+        ),
+        _ => return Err(Error::UNSUPPORTED),
+    };
+    Ok(operation)
+}

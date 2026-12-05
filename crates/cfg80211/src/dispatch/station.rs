@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Station requests and connection-owner checks at the UAPI boundary.
+use super::{
+    Context, Error, InterfaceState, Limits, Result, Secret, Target,
+    attributes::{Get, Nested, frequency, link_number, mhz, required, unicast},
+};
+use crate::{
+    inventory::capability::Role,
+    nl80211::{
+        decoder::{Attribute, Request},
+        uapi as u,
+    },
+};
+
+/// Exact advertised cipher/AKM list, encoded in native-endian UAPI order.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Suites<'a>(&'a [u8]);
+
+impl<'a> Suites<'a> {
+    /// Iterate negotiated selector values without allocation.
+    pub fn iter(self) -> impl Iterator<Item = u32> + 'a {
+        self.0
+            .chunks_exact(4)
+            .filter_map(|s| s.try_into().ok().map(u32::from_ne_bytes))
+    }
+}
+
+/// Requested cryptographic policy; no key bytes enter debug output.
+#[derive(Clone, Copy, Debug)]
+pub struct Crypto<'a> {
+    /// Privacy requested.
+    pub privacy: bool,
+    /// WPA version mask.
+    pub wpa_versions: u32,
+    /// Allowed pairwise suites.
+    pub pairwise: Suites<'a>,
+    /// Group suite, if selected.
+    pub group: Option<u32>,
+    /// AKM suites.
+    pub akms: Suites<'a>,
+    /// Management protection policy: no, required, optional.
+    pub mfp: u32,
+    /// Controlled port is initially closed.
+    pub controlled_port: bool,
+    /// Control-port EtherType.
+    pub ethertype: u16,
+    /// Bypass encryption on control-port traffic.
+    pub no_encrypt: bool,
+    /// Use netlink control-port transport.
+    pub over_nl80211: bool,
+    /// Suppress pre-authentication control-port frames.
+    pub no_preauth: bool,
+    /// Optional PMK for qualified offload.
+    pub pmk: Option<Secret<'a>>,
+}
+
+fn suites<'a>(attrs: &Request<'a, '_>, id: u16, supported: &[u32]) -> Result<Suites<'a>> {
+    let bytes = attrs.bytes(id).unwrap_or_default();
+    if bytes.len() % 4 != 0 {
+        return Err(Error::INVALID);
+    }
+    let result = Suites(bytes);
+    if result.iter().any(|s| !supported.contains(&s)) {
+        return Err(Error::INVALID);
+    }
+    Ok(result)
+}
+
+pub(super) fn crypto<'a>(attrs: &Request<'a, '_>, limits: Limits<'_>) -> Result<Crypto<'a>> {
+    let group = attrs.u32(u::NL80211_ATTR_CIPHER_SUITE_GROUP)?;
+    if group.is_some_and(|s| !limits.ciphers.contains(&s)) {
+        return Err(Error::INVALID);
+    }
+    let mfp = attrs.u32(u::NL80211_ATTR_USE_MFP)?.unwrap_or(0);
+    if mfp > 2 || (mfp == 2 && !limits.optional_mfp) {
+        return Err(Error::INVALID);
+    }
+    let over_nl80211 = attrs.flag(u::NL80211_ATTR_CONTROL_PORT_OVER_NL80211);
+    if over_nl80211 && !limits.control_port_nl {
+        return Err(Error::UNSUPPORTED);
+    }
+    if attrs.flag(u::NL80211_ATTR_WANT_1X_4WAY_HS) && !limits.handshake_1x {
+        return Err(Error::INVALID);
+    }
+    let wpa_versions = attrs.u32(u::NL80211_ATTR_WPA_VERSIONS)?.unwrap_or(0);
+    if wpa_versions & !7 != 0 {
+        return Err(Error::INVALID);
+    }
+    Ok(Crypto {
+        privacy: attrs.flag(u::NL80211_ATTR_PRIVACY),
+        wpa_versions,
+        pairwise: suites(
+            attrs,
+            u::NL80211_ATTR_CIPHER_SUITES_PAIRWISE,
+            limits.ciphers,
+        )?,
+        group,
+        akms: suites(attrs, u::NL80211_ATTR_AKM_SUITES, limits.akms)?,
+        mfp,
+        controlled_port: attrs.flag(u::NL80211_ATTR_CONTROL_PORT),
+        ethertype: attrs
+            .u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE)?
+            .unwrap_or(0x888e),
+        no_encrypt: attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT),
+        over_nl80211,
+        no_preauth: attrs.flag(u::NL80211_ATTR_CONTROL_PORT_NO_PREAUTH),
+        pmk: attrs.secret(u::NL80211_ATTR_PMK),
+    })
+}
+
+/// A requested peer and optional operating frequency.
+#[derive(Clone, Copy, Debug)]
+pub struct BssSelection<'a> {
+    /// SSID octets, not necessarily UTF-8.
+    pub ssid: &'a [u8],
+    /// Required BSSID if specified.
+    pub bssid: Option<[u8; 6]>,
+    /// Preferred BSSID when no exact peer is requested.
+    pub bssid_hint: Option<[u8; 6]>,
+    /// Required frequency in kHz.
+    pub frequency_khz: Option<u32>,
+    /// Preferred frequency in kHz.
+    pub frequency_hint_khz: Option<u32>,
+    /// AP MLD address.
+    pub mld: Option<[u8; 6]>,
+    /// Selected association link ID.
+    pub link: Option<u8>,
+    /// Additional per-link association parameters.
+    pub links: Option<Attribute<'a>>,
+}
+
+/// Checked station connection operation.
+#[derive(Clone, Copy, Debug)]
+pub struct Connect<'a> {
+    /// Interface incarnation.
+    pub target: Target,
+    /// BSS selection.
+    pub bss: BssSelection<'a>,
+    /// Original authentication algorithm (None means automatic).
+    pub auth: Option<u32>,
+    /// Original request IE bytes.
+    pub ies: &'a [u8],
+    /// Authentication data for SAE/FILS/other external auth.
+    pub auth_data: Option<Secret<'a>>,
+    /// Previous AP for reassociation.
+    pub previous_bssid: Option<[u8; 6]>,
+    /// Connection-owned security policy.
+    pub crypto: Crypto<'a>,
+    /// Ownership of this connection by the exact submitting socket.
+    pub socket_owner: bool,
+    /// Userspace external authentication support.
+    pub external_auth: bool,
+    /// HT capability and mask.
+    pub ht: Option<(&'a [u8], &'a [u8])>,
+    /// VHT capability and mask.
+    pub vht: Option<(&'a [u8], &'a [u8])>,
+    /// Disable HT, VHT, HE, EHT, UHR in bit order.
+    pub disabled_generations: u8,
+    /// Local-only auth state change.
+    pub local_state_change: bool,
+}
+
+/// Station disconnect/deauthentication/disassociation operation.
+#[derive(Clone, Copy, Debug)]
+pub struct Disconnect<'a> {
+    /// Exact interface.
+    pub target: Target,
+    /// Requested peer (required for split MLME operations).
+    pub peer: Option<[u8; 6]>,
+    /// Nonzero IEEE reason.
+    pub reason: u16,
+    /// Suppress over-the-air transmission.
+    pub local_state_change: bool,
+    /// Optional original disconnect IEs.
+    pub ies: &'a [u8],
+}
+
+/// External authentication result delivered by the exact socket.
+#[derive(Clone, Copy, Debug)]
+pub struct ExternalAuth<'a> {
+    /// Original target.
+    pub target: Target,
+    /// Peer.
+    pub bssid: [u8; 6],
+    /// SSID where supplied.
+    pub ssid: Option<&'a [u8]>,
+    /// IEEE status code.
+    pub status: u16,
+    /// Optional PMK identifier.
+    pub pmkid: Option<&'a [u8]>,
+}
+
+pub(super) fn owner(context: Context, state: InterfaceState) -> Result<()> {
+    if state
+        .connection_owner
+        .is_some_and(|owner| owner != context.socket)
+    {
+        Err(Error::PERMISSION)
+    } else {
+        Ok(())
+    }
+}
+
+fn caps<'a>(attrs: &Request<'a, '_>, cap: u16, mask: u16) -> Result<Option<(&'a [u8], &'a [u8])>> {
+    attrs
+        .bytes(cap)
+        .map(|c| {
+            let m = required(attrs.bytes(mask))?;
+            if c.len() != m.len() {
+                return Err(Error::INVALID);
+            }
+            Ok((c, m))
+        })
+        .transpose()
+}
+
+fn check_links(list: Attribute<'_>, primary: Option<u8>) -> Result<()> {
+    let mut seen = 0u16;
+    for attr in list.children() {
+        let nested = Nested(attr);
+        let id = required(link_number(&nested)?)?;
+        let bit = 1u16 << id;
+        if seen & bit != 0
+            || !required(nested.mac(u::NL80211_ATTR_MAC)?)?
+                .iter()
+                .any(|b| *b != 0)
+            || frequency(
+                &nested,
+                u::NL80211_ATTR_WIPHY_FREQ,
+                u::NL80211_ATTR_WIPHY_FREQ_OFFSET,
+            )?
+            .is_none()
+            || (primary == Some(id) && nested.flag(u::NL80211_ATTR_IE))
+        {
+            return Err(Error::INVALID);
+        }
+        seen |= bit;
+    }
+    if seen == 0 || primary.is_some_and(|p| seen & (1 << p) == 0) {
+        return Err(Error::INVALID);
+    }
+    Ok(())
+}
+
+pub(super) fn connect<'a>(
+    attrs: &Request<'a, '_>,
+    target: Target,
+    limits: Limits<'_>,
+    mlo: bool,
+) -> Result<Connect<'a>> {
+    if !matches!(target.interface.spec.role, Role::Station | Role::P2pClient) {
+        return Err(Error::UNSUPPORTED);
+    }
+    let command = attrs.header().command();
+    let auth = attrs.u32(u::NL80211_ATTR_AUTH_TYPE)?;
+    let auth_data = attrs.secret(u::NL80211_ATTR_AUTH_DATA);
+    let bssid = attrs.mac(u::NL80211_ATTR_MAC)?;
+    let frequency_khz = frequency(
+        attrs,
+        u::NL80211_ATTR_WIPHY_FREQ,
+        u::NL80211_ATTR_WIPHY_FREQ_OFFSET,
+    )?;
+    let ssid = required(attrs.bytes(u::NL80211_ATTR_SSID))?;
+    if ssid.len() > 32 || (command == u::NL80211_CMD_CONNECT && ssid.is_empty()) {
+        return Err(Error::INVALID);
+    }
+    if command == u::NL80211_CMD_AUTHENTICATE {
+        let auth = required(auth)?;
+        if bssid.is_none()
+            || frequency_khz.is_none()
+            || auth >= 10
+            || limits.auth_mask & (1 << auth) == 0
+            || matches!(auth, 4..=9) != auth_data.is_some()
+        {
+            return Err(Error::INVALID);
+        }
+    } else if command == u::NL80211_CMD_CONNECT
+        && auth.is_some_and(|a| a >= 10 || limits.connect_auth_mask & (1 << a) == 0)
+    {
+        return Err(Error::INVALID);
+    }
+    let mld = attrs.mac(u::NL80211_ATTR_MLD_ADDR)?;
+    let link = link_number(attrs)?;
+    let links = attrs.attr(u::NL80211_ATTR_MLO_LINKS);
+    if (mld.is_some() || link.is_some() || links.is_some()) && !mlo {
+        return Err(Error::INVALID);
+    }
+    if mld.is_some_and(|m| !unicast(m))
+        || (link.is_some() && mld.is_none() && command == u::NL80211_CMD_AUTHENTICATE)
+    {
+        return Err(Error::INVALID);
+    }
+    if let Some(list) = links {
+        check_links(list, link)?;
+    }
+    let socket_owner = attrs.flag(u::NL80211_ATTR_SOCKET_OWNER);
+    let external_auth = attrs.flag(u::NL80211_ATTR_EXTERNAL_AUTH_SUPPORT);
+    if external_auth && !socket_owner {
+        return Err(Error::INVALID);
+    }
+    let crypto = crypto(attrs, limits)?;
+    if command == u::NL80211_CMD_ASSOCIATE && crypto.mfp > 1 {
+        return Err(Error::INVALID);
+    }
+    let ies = attrs.bytes(u::NL80211_ATTR_IE).unwrap_or_default();
+    if command == u::NL80211_CMD_ASSOCIATE {
+        use wireless_ieee80211::element::{ElementId, Elements};
+        for element in Elements::new(ies) {
+            if element.map_err(|_| Error::INVALID)?.id == ElementId::Extension(56) {
+                return Err(Error::INVALID);
+            }
+        }
+        if links.is_none() && (bssid.is_none() || frequency_khz.is_none()) {
+            return Err(Error::INVALID);
+        }
+    }
+    Ok(Connect {
+        target,
+        bss: BssSelection {
+            ssid,
+            bssid,
+            frequency_khz,
+            mld,
+            link,
+            links,
+            bssid_hint: attrs.mac(u::NL80211_ATTR_MAC_HINT)?,
+            frequency_hint_khz: attrs
+                .u32(u::NL80211_ATTR_WIPHY_FREQ_HINT)?
+                .map(mhz)
+                .transpose()?,
+        },
+        auth,
+        auth_data,
+        ies,
+        previous_bssid: attrs.mac(u::NL80211_ATTR_PREV_BSSID)?,
+        crypto,
+        socket_owner,
+        external_auth,
+        ht: caps(
+            attrs,
+            u::NL80211_ATTR_HT_CAPABILITY,
+            u::NL80211_ATTR_HT_CAPABILITY_MASK,
+        )?,
+        vht: caps(
+            attrs,
+            u::NL80211_ATTR_VHT_CAPABILITY,
+            u::NL80211_ATTR_VHT_CAPABILITY_MASK,
+        )?,
+        disabled_generations: [
+            u::NL80211_ATTR_DISABLE_HT,
+            u::NL80211_ATTR_DISABLE_VHT,
+            u::NL80211_ATTR_DISABLE_HE,
+            u::NL80211_ATTR_DISABLE_EHT,
+            u::NL80211_ATTR_DISABLE_UHR,
+        ]
+        .into_iter()
+        .enumerate()
+        .fold(0, |mask, (i, a)| mask | (u8::from(attrs.flag(a)) << i)),
+        local_state_change: attrs.flag(u::NL80211_ATTR_LOCAL_STATE_CHANGE),
+    })
+}
+
+pub(super) fn disconnect<'a>(attrs: &Request<'a, '_>, target: Target) -> Result<Disconnect<'a>> {
+    if !matches!(target.interface.spec.role, Role::Station | Role::P2pClient) {
+        return Err(Error::UNSUPPORTED);
+    }
+    let combined = attrs.header().command() == u::NL80211_CMD_DISCONNECT;
+    let peer = attrs.mac(u::NL80211_ATTR_MAC)?;
+    let reason = attrs.u16(u::NL80211_ATTR_REASON_CODE)?;
+    if !combined && (peer.is_none() || reason.is_none()) {
+        return Err(Error::INVALID);
+    }
+    let reason = reason.unwrap_or(3);
+    if reason == 0 {
+        return Err(Error::INVALID);
+    }
+    Ok(Disconnect {
+        target,
+        peer,
+        reason,
+        local_state_change: attrs.flag(u::NL80211_ATTR_LOCAL_STATE_CHANGE),
+        ies: attrs.bytes(u::NL80211_ATTR_IE).unwrap_or_default(),
+    })
+}
+
+pub(super) fn external_auth<'a>(
+    attrs: &Request<'a, '_>,
+    target: Target,
+) -> Result<ExternalAuth<'a>> {
+    let ssid = attrs.bytes(u::NL80211_ATTR_SSID);
+    if !matches!(target.interface.spec.role, Role::Ap | Role::P2pGo)
+        && ssid.is_none_or(|s| s.is_empty() || s.len() > 32)
+    {
+        return Err(Error::INVALID);
+    }
+    Ok(ExternalAuth {
+        target,
+        bssid: required(attrs.mac(u::NL80211_ATTR_BSSID)?)?,
+        ssid,
+        status: required(attrs.u16(u::NL80211_ATTR_STATUS_CODE)?)?,
+        pmkid: attrs.bytes(u::NL80211_ATTR_PMKID),
+    })
+}

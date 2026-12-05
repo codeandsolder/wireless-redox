@@ -6,6 +6,7 @@
 
 pub mod nl80211;
 
+pub mod dispatch;
 pub mod endpoint;
 pub mod inventory;
 
