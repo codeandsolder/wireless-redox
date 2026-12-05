@@ -178,3 +178,217 @@ fn only_beacon_notices_are_throttled_per_interface_with_wraparound() -> Result<(
     assert_eq!(reporter.encode(start, beacon, &mut output), Ok(None));
     Ok(())
 }
+
+mod request {
+    use wireless_cfg80211::nl80211::{
+        decoder::{
+            DecodeError, Diagnostic, Errno, Features, INDEX_LEN, NESTED, Permission, RequestHeader,
+        },
+        uapi,
+    };
+
+    fn attr(kind: u16, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let mut wire = vec![0; (bytes.len() + 4).next_multiple_of(4)];
+        wireless_cfg80211::nl80211::Attributes::new(&mut wire)
+            .push(kind, bytes)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(wire)
+    }
+
+    fn header(command: u8, attrs: &[u8]) -> Vec<u8> {
+        let mut request = vec![command, 1, 0, 0];
+        request.extend_from_slice(attrs);
+        request
+    }
+
+    const fn error(errno: Errno, diagnostic: Diagnostic, offset: Option<usize>) -> DecodeError {
+        DecodeError {
+            errno,
+            diagnostic,
+            offset,
+        }
+    }
+
+    #[test]
+    fn header_operation_permissions_and_legacy_dump() -> Result<(), String> {
+        let mut index = [0; INDEX_LEN];
+        for length in 0..4 {
+            assert_eq!(
+                RequestHeader::parse(&[0; 4][..length], 1, Features::default()).err(),
+                Some(error(Errno::Invalid, Diagnostic::ShortHeader, None))
+            );
+        }
+        let legacy = [uapi::NL80211_CMD_CONNECT, 99, 5, 6];
+        let h = RequestHeader::parse(&legacy, 0x8001, Features::default())
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(h.version(), 99);
+        assert_eq!(h.command(), uapi::NL80211_CMD_CONNECT);
+        assert_eq!(h.permission(), Permission::NamespaceAdmin);
+        assert!(!h.is_dump());
+        assert_eq!(
+            RequestHeader::parse(
+                &[uapi::NL80211_CMD_SET_HW_TIMESTAMP, 1, 1, 0],
+                1,
+                Features::default()
+            )
+            .err(),
+            Some(error(Errno::Invalid, Diagnostic::Reserved, None))
+        );
+        let modern = [uapi::NL80211_CMD_SET_HW_TIMESTAMP, 9, 0, 0];
+        for flag in [0x100, 0x200, 0x400, 0x8000, 8] {
+            assert_eq!(
+                RequestHeader::parse(&modern, flag | 1, Features::default()).err(),
+                Some(error(Errno::Invalid, Diagnostic::Flags, None))
+            );
+        }
+        assert_eq!(
+            RequestHeader::parse(&modern, 0x301, Features::default()).err(),
+            Some(error(Errno::Unsupported, Diagnostic::Command, None))
+        );
+        assert_eq!(
+            RequestHeader::parse(
+                &[uapi::NL80211_CMD_NEW_SCAN_RESULTS, 1, 0, 0],
+                1,
+                Features::default()
+            )
+            .err(),
+            Some(error(Errno::Unsupported, Diagnostic::Command, None))
+        );
+        let wowlan = [uapi::NL80211_CMD_GET_WOWLAN, 1, 0, 0];
+        assert!(RequestHeader::parse(&wowlan, 1, Features::default()).is_err());
+        assert!(
+            RequestHeader::parse(
+                &wowlan,
+                1,
+                Features {
+                    power_management: true,
+                    ..Features::default()
+                }
+            )
+            .is_ok()
+        );
+        let request = header(
+            uapi::NL80211_CMD_GET_WIPHY,
+            &attr(uapi::NL80211_ATTR_WIPHY, &42u32.to_ne_bytes())?,
+        );
+        let h = RequestHeader::parse(&request, 0x301, Features::default())
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(h.is_dump());
+        assert!(h.unchecked_dump());
+        assert_eq!(h.permission(), Permission::None);
+        assert!(
+            h.validate(&mut index)
+                .map_err(|e| format!("{e:?}"))?
+                .get(uapi::NL80211_ATTR_WIPHY)
+                .is_none()
+        );
+        assert_eq!(
+            h.validate_legacy_dump(&mut index)
+                .map_err(|e| format!("{e:?}"))?
+                .get(uapi::NL80211_ATTR_WIPHY)
+                .and_then(wireless_cfg80211::nl80211::decoder::Attribute::u32),
+            Some(42)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn last_duplicate_is_borrowed_and_bad_earlier_duplicate_is_rejected() -> Result<(), String> {
+        let mut attrs = attr(uapi::NL80211_ATTR_IFINDEX, &1u32.to_ne_bytes())?;
+        attrs.extend(attr(uapi::NL80211_ATTR_IFINDEX, &2u32.to_ne_bytes())?);
+        let request = header(uapi::NL80211_CMD_CONNECT, &attrs);
+        let mut index = [0; INDEX_LEN];
+        let parsed = RequestHeader::parse(&request, 1, Features::default())
+            .and_then(|h| h.validate(&mut index))
+            .map_err(|e| format!("{e:?}"))?;
+        let last = parsed.get(uapi::NL80211_ATTR_IFINDEX).ok_or("ifindex")?;
+        assert_eq!(last.u32(), Some(2));
+        assert_eq!(last.offset(), 28);
+        assert!(core::ptr::eq(last.bytes(), &raw const request[16..20]));
+        assert_eq!(parsed.header().attributes().count(), 2);
+
+        let mut attrs = attr(uapi::NL80211_ATTR_IFINDEX, &[1, 2])?;
+        attrs.extend(attr(uapi::NL80211_ATTR_IFINDEX, &2u32.to_ne_bytes())?);
+        let request = header(uapi::NL80211_CMD_CONNECT, &attrs);
+        assert_eq!(
+            RequestHeader::parse(&request, 1, Features::default())
+                .and_then(|h| h.validate(&mut index))
+                .err(),
+            Some(error(Errno::Range, Diagnostic::Policy, Some(20)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn strict_policy_and_nested_extended_ack_offsets() -> Result<(), String> {
+        let mut index = [0; INDEX_LEN];
+        // Strict policy is applied to newer attribute IDs even on old commands.
+        let child = attr(uapi::NL80211_ATTR_MLO_LINK_ID, &[255])?;
+        let entry = attr(1, &child)?;
+        let attrs = attr(uapi::NL80211_ATTR_MLO_LINKS | NESTED, &entry)?;
+        for command in [uapi::NL80211_CMD_CONNECT, uapi::NL80211_CMD_ADD_LINK] {
+            let request = header(command, &attrs);
+            assert_eq!(
+                RequestHeader::parse(&request, 1, Features::default())
+                    .and_then(|h| h.validate(&mut index))
+                    .err(),
+                Some(error(Errno::Range, Diagnostic::Range, Some(28)))
+            );
+        }
+        let attrs = attr(uapi::NL80211_ATTR_MLO_LINKS, &entry)?;
+        let request = header(uapi::NL80211_CMD_CONNECT, &attrs);
+        assert_eq!(
+            RequestHeader::parse(&request, 1, Features::default())
+                .and_then(|h| h.validate(&mut index))
+                .err(),
+            Some(error(Errno::Invalid, Diagnostic::NestedFlag, Some(20)))
+        );
+        let attrs = attr(uapi::NL80211_ATTR_MAC, &[0; 7])?;
+        for command in [uapi::NL80211_CMD_CONNECT, uapi::NL80211_CMD_ADD_LINK] {
+            let request = header(command, &attrs);
+            let result = RequestHeader::parse(&request, 1, Features::default())
+                .and_then(|h| h.validate(&mut index));
+            if command == uapi::NL80211_CMD_CONNECT {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    result.err(),
+                    Some(error(Errno::Invalid, Diagnostic::Length, Some(20)))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_padding_is_accepted_but_positive_trailing_bytes_are_not_strict()
+    -> Result<(), String> {
+        let mut index = [0; INDEX_LEN];
+        let mut attrs = attr(uapi::NL80211_ATTR_SSID, b"abc")?;
+        attrs.truncate(7);
+        let mut request = header(uapi::NL80211_CMD_ADD_LINK, &attrs);
+        let result = RequestHeader::parse(&request, 1, Features::default())
+            .and_then(|h| h.validate(&mut index))
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(result.warning(), None);
+        assert_eq!(
+            result
+                .get(uapi::NL80211_ATTR_SSID)
+                .map(wireless_cfg80211::nl80211::decoder::Attribute::bytes),
+            Some(&b"abc"[..])
+        );
+        request.extend_from_slice(&[0, 1]);
+        assert_eq!(
+            RequestHeader::parse(&request, 1, Features::default())
+                .and_then(|h| h.validate(&mut index))
+                .err(),
+            Some(error(Errno::Invalid, Diagnostic::Trailing, None))
+        );
+        request[0] = uapi::NL80211_CMD_CONNECT;
+        let result = RequestHeader::parse(&request, 1, Features::default())
+            .and_then(|h| h.validate(&mut index))
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(result.warning(), Some(Diagnostic::Trailing));
+        Ok(())
+    }
+}
