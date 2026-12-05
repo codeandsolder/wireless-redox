@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Exclusive native nl80211 registration and kernel generic-netlink transport.
+//! The C ABI bridge owns only Linux transport structures. The native dispatch
+//! crate owns validation and command semantics, and the runtime owns inventory
+//! and reservations. All callbacks run in process context.
+
+use core::{
+    ffi::c_void,
+    marker::PhantomData,
+    num::{NonZeroU32, NonZeroU64},
+    ptr::{self, NonNull},
+};
+use kernel::{
+    alloc::{KBox, flags::GFP_KERNEL},
+    error::{Error, Result, to_result},
+};
+use wireless_cfg80211::{
+    dispatch::{
+        self, Command, Consumer, Context, Policy, Socket,
+        replies::{Destination, Event},
+    },
+    inventory::{Namespace, ProfileSource, Registry},
+    nl80211::{
+        Multicast,
+        decoder::{self, Diagnostic, Features, INDEX_LEN},
+    },
+};
+
+#[repr(C)]
+struct View {
+    bytes: *const u8,
+    len: usize,
+    net: *mut c_void,
+    nlh: *const c_void,
+    extack: *mut c_void,
+    namespace_cookie: u64,
+    socket_cookie: u64,
+    port: u32,
+    seq: u32,
+    flags: u16,
+    features: u8,
+    namespace_admin: bool,
+    global_admin: bool,
+}
+
+#[repr(C)]
+struct Callbacks {
+    request: unsafe extern "C" fn(*const c_void, *const View) -> i32,
+    start: unsafe extern "C" fn(*const c_void, *const View, *mut *mut c_void) -> i32,
+    dump: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+    done: unsafe extern "C" fn(*mut c_void),
+    closed: unsafe extern "C" fn(*const c_void, u64, u64, u32),
+}
+
+unsafe extern "C" {
+    fn wireless_redox_genl_register(owner: *const c_void, callbacks: *const Callbacks) -> i32;
+    fn wireless_redox_genl_unregister();
+    fn wireless_redox_genl_net_get(net: *mut c_void);
+    fn wireless_redox_genl_net_put(net: *mut c_void);
+    fn wireless_redox_genl_send(
+        net: *mut c_void,
+        cookie: u64,
+        port: u32,
+        seq: u32,
+        group: i32,
+        payload: *const u8,
+        len: usize,
+    ) -> i32;
+    fn wireless_redox_genl_extack(view: *const View, diagnostic: u32, offset: usize);
+    fn wireless_redox_genl_dump_extack(cb: *mut c_void, diagnostic: u32, offset: usize);
+    fn wireless_redox_genl_dump_room(skb: *const c_void) -> usize;
+    fn wireless_redox_genl_dump_interrupt(cb: *mut c_void);
+    fn wireless_redox_genl_dump_append(
+        skb: *mut c_void,
+        cb: *mut c_void,
+        payload: *const u8,
+        len: usize,
+    ) -> i32;
+}
+
+fn diagnostic_code(diagnostic: Option<Diagnostic>) -> u32 {
+    match diagnostic {
+        None => 0,
+        Some(Diagnostic::ShortHeader) => 1,
+        Some(Diagnostic::Reserved) => 2,
+        Some(Diagnostic::Flags) => 3,
+        Some(Diagnostic::Command) => 4,
+        Some(Diagnostic::Unknown) => 5,
+        Some(Diagnostic::Unspecified) => 6,
+        Some(Diagnostic::Length) => 7,
+        Some(Diagnostic::NestedFlag) => 8,
+        Some(Diagnostic::Policy) => 9,
+        Some(Diagnostic::Range) => 10,
+        Some(Diagnostic::InformationElements) => 11,
+        Some(Diagnostic::BeaconHead) => 12,
+        Some(Diagnostic::Custom) => 13,
+        Some(Diagnostic::Trailing) => 14,
+        Some(Diagnostic::ArrayEntry) => 15,
+        Some(Diagnostic::Recursion) => 16,
+        Some(Diagnostic::Storage) => 17,
+    }
+}
+
+// The generated nla_policy metadata retains real validation callbacks.
+// These invoke the identical Rust implementation if called by the kernel.
+// SAFETY: the C bridge passes a checked nla payload and two writable,
+// nonaliasing output objects for the entire call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wireless_redox_genl_custom(
+    kind: u8,
+    bytes: *const u8,
+    len: usize,
+    diagnostic: *mut u32,
+    bad_attr: *mut bool,
+) -> i32 {
+    // SAFETY: guaranteed by the C bridge; the bytes are borrowed only here.
+    let bytes = unsafe { core::slice::from_raw_parts(bytes, len) };
+    match decoder::validate_custom_payload(kind, bytes) {
+        Ok(()) => 0,
+        Err(error) => {
+            // SAFETY: output objects are writable and disjoint for this call.
+            unsafe {
+                diagnostic.write(diagnostic_code(Some(error.diagnostic)));
+                bad_attr.write(error.offset.is_some());
+            }
+            error.errno.linux()
+        }
+    }
+}
+
+fn socket(namespace: u64, incarnation: u64, port: u32) -> Option<Socket> {
+    Some(Socket {
+        namespace: NonZeroU64::new(namespace)?,
+        incarnation: NonZeroU64::new(incarnation)?,
+        port: NonZeroU32::new(port)?,
+    })
+}
+
+fn status(result: i32) -> dispatch::Result<()> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(dispatch::Error::platform(result))
+    }
+}
+
+/// Refcounted network namespace for an asynchronous owner. The runtime
+/// must release this along with the owning registration on teardown.
+pub(crate) struct Net {
+    ptr: NonNull<c_void>,
+    id: Namespace,
+}
+
+// SAFETY: this owns a kernel net reference; the namespace is thread-safe
+// and its fields are accessed only by the checked generic-netlink helpers.
+unsafe impl Send for Net {}
+// SAFETY: shared access can only take another reference or send a message.
+unsafe impl Sync for Net {}
+
+impl Net {
+    fn acquire(ptr: NonNull<c_void>, id: Namespace) -> Self {
+        // SAFETY: the request's namespace remains alive throughout the call.
+        unsafe { wireless_redox_genl_net_get(ptr.as_ptr()) };
+        Self { ptr, id }
+    }
+
+    pub(crate) const fn id(&self) -> Namespace {
+        self.id
+    }
+}
+
+impl Clone for Net {
+    fn clone(&self) -> Self {
+        Self::acquire(self.ptr, self.id)
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        // SAFETY: balances precisely one get_net for this owner.
+        unsafe { wireless_redox_genl_net_put(self.ptr.as_ptr()) };
+    }
+}
+
+/// Caller-owned heap scratch, allocated before taking runtime owner locks.
+pub(crate) struct Scratch(KBox<[u32; INDEX_LEN]>);
+
+impl Scratch {
+    fn new() -> Result<Self> {
+        let mut storage = KBox::<[u32; INDEX_LEN]>::new_uninit(GFP_KERNEL)?;
+        // SAFETY: zero is a valid u32; initialize the entire allocation
+        // in place, avoiding a 1468-byte temporary on the kernel stack.
+        unsafe {
+            ptr::write_bytes(storage.as_mut_ptr(), 0, 1);
+            Ok(Self(storage.assume_init()))
+        }
+    }
+}
+
+/// Borrowed, bounded original generic-netlink request. No skb or extack
+/// pointer can be retained by safe runtime code.
+pub(crate) struct Request<'a> {
+    view: &'a View,
+    payload: &'a [u8],
+    net: NonNull<c_void>,
+    context: Context,
+}
+
+impl<'a> Request<'a> {
+    fn new(view: &'a View) -> dispatch::Result<Self> {
+        let net = NonNull::new(view.net).ok_or(dispatch::Error::INVALID)?;
+        let socket = socket(view.namespace_cookie, view.socket_cookie, view.port)
+            .ok_or(dispatch::Error::INVALID)?;
+        if view.bytes.is_null() || view.len < 4 || view.len > isize::MAX as usize {
+            return Err(dispatch::Error::INVALID);
+        }
+        // SAFETY: View is private and constructed exclusively from a
+        // kernel-checked nlmsg_len, borrowing the original skb for this call.
+        let payload = unsafe { core::slice::from_raw_parts(view.bytes, view.len) };
+        Ok(Self {
+            view,
+            payload,
+            net,
+            context: Context {
+                socket,
+                namespace_admin: view.namespace_admin,
+                global_admin: view.global_admin,
+            },
+        })
+    }
+
+    pub(crate) const fn context(&self) -> Context {
+        self.context
+    }
+
+    pub(crate) fn namespace(&self) -> Net {
+        Net::acquire(self.net, self.context.socket.namespace)
+    }
+
+    fn features(&self) -> Features {
+        Features {
+            power_management: self.view.features & 1 != 0,
+            crda: self.view.features & 2 != 0,
+            testmode: self.view.features & 4 != 0,
+        }
+    }
+
+    fn report(&self, diagnostic: Option<Diagnostic>, offset: Option<usize>) {
+        // SAFETY: extack and the original outer header remain valid for
+        // this request; the C bridge checks the supplied offset.
+        unsafe {
+            wireless_redox_genl_extack(
+                self.view,
+                diagnostic_code(diagnostic),
+                offset.unwrap_or(usize::MAX),
+            );
+        }
+    }
+
+    /// Parse and resolve under the runtime's inventory serialization.
+    /// The caller reserves the resulting command before releasing its lock.
+    pub(crate) fn prepare<P: ProfileSource>(
+        &self,
+        scratch: &mut Scratch,
+        registry: &Registry<'_, P>,
+        policy: &impl Policy,
+    ) -> dispatch::Result<Command<'a>> {
+        let command = dispatch::prepare(
+            self.context,
+            self.features(),
+            self.payload,
+            self.view.flags,
+            &mut scratch.0,
+            registry,
+            policy,
+        )?;
+        if let Some(warning) = command.warning {
+            self.report(Some(warning), None);
+        }
+        Ok(command)
+    }
+
+    /// Single-pass native typed dispatch and reservation under one lock.
+    /// Returned work must be executed after unlocking.
+    pub(crate) fn dispatch<P: ProfileSource, C: Consumer<P>>(
+        &self,
+        scratch: &mut Scratch,
+        registry: &mut Registry<'_, P>,
+        consumer: &mut C,
+    ) -> dispatch::Result<C::Accepted> {
+        let command = self.prepare(scratch, registry, consumer)?;
+        consumer.accept(registry, command)
+    }
+
+    /// Reply using the exact original sender incarnation and sequence.
+    pub(crate) fn reply(&self, payload: &[u8]) -> dispatch::Result<()> {
+        // SAFETY: net is live for this callback, payload is borrowed only
+        // until copied into the skb. The kernel checks the exact cookie.
+        status(unsafe {
+            wireless_redox_genl_send(
+                self.net.as_ptr(),
+                self.context.socket.incarnation.get(),
+                self.context.socket.port.get(),
+                self.view.seq,
+                -1,
+                payload.as_ptr(),
+                payload.len(),
+            )
+        })
+    }
+}
+
+/// Outcome of a single multipart producer invocation.
+pub(crate) enum Progress {
+    More,
+    Complete,
+}
+
+/// Owned cursor independent of the registration owner. Kernel serializes
+/// dump callbacks per socket. Destruction can occur on socket close; it
+/// must not access the old registered owner through a borrowed pointer.
+pub(crate) trait Dump: Send + 'static {
+    fn emit(&mut self, writer: &mut Writer<'_>) -> dispatch::Result<Progress>;
+}
+
+/// Borrowed output skb and callback. No pointer escapes the call.
+pub(crate) struct Writer<'a> {
+    skb: NonNull<c_void>,
+    cb: NonNull<c_void>,
+    borrow: PhantomData<&'a mut ()>,
+}
+
+impl Writer<'_> {
+    pub(crate) fn room(&self) -> usize {
+        // SAFETY: this is the current dump skb.
+        unsafe { wireless_redox_genl_dump_room(self.skb.as_ptr()) }
+    }
+
+    /// Mark every later record and NLMSG_DONE interrupted, including an
+    /// empty final batch, when the inventory generation has changed.
+    pub(crate) fn interrupt(&mut self) {
+        // SAFETY: this callback owns the callback context exclusively.
+        unsafe { wireless_redox_genl_dump_interrupt(self.cb.as_ptr()) };
+    }
+
+    /// Commit one complete record. EMSGSIZE leaves skb and cursor unchanged;
+    /// the producer should commit its own cursor only after success.
+    pub(crate) fn append(&mut self, payload: &[u8]) -> dispatch::Result<()> {
+        // SAFETY: exclusive skb, live callback and borrowed payload.
+        status(unsafe {
+            wireless_redox_genl_dump_append(
+                self.skb.as_ptr(),
+                self.cb.as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+            )
+        })
+    }
+
+    fn report(&mut self, error: dispatch::Error) {
+        // SAFETY: cb retains its original request header and current extack.
+        unsafe {
+            wireless_redox_genl_dump_extack(
+                self.cb.as_ptr(),
+                diagnostic_code(error.diagnostic),
+                error.offset.unwrap_or(usize::MAX),
+            );
+        }
+    }
+}
+
+/// Native runtime boundary. Implementations serialize real inventory/MAC
+/// owners; no C cfg80211 operation is involved. Callbacks may run in
+/// parallel. All borrowed inputs expire on return.
+pub(crate) trait Handler: Send + Sync + 'static {
+    type Cursor: Dump;
+    fn request(&self, request: &Request<'_>, scratch: &mut Scratch) -> dispatch::Result<()>;
+    fn start(
+        &self,
+        request: &Request<'_>,
+        scratch: &mut Scratch,
+    ) -> dispatch::Result<KBox<Self::Cursor>>;
+    /// Close only resources belonging to this exact socket incarnation.
+    /// Must be idempotent and ignore sockets which own no wireless state.
+    fn closed(&self, socket: Socket);
+}
+
+unsafe extern "C" fn request<T: Handler>(owner: *const c_void, view: *const View) -> i32 {
+    // SAFETY: C joins all synchronous callbacks before releasing owner;
+    // view is valid for this call.
+    let (owner, view) = unsafe { (&*owner.cast::<T>(), &*view) };
+    let request = match Request::new(view) {
+        Ok(request) => request,
+        Err(error) => return error.linux(),
+    };
+    let mut scratch = match Scratch::new() {
+        Ok(scratch) => scratch,
+        Err(error) => return error.to_errno(),
+    };
+    match owner.request(&request, &mut scratch) {
+        Ok(()) => 0,
+        Err(error) => {
+            request.report(error.diagnostic, error.offset);
+            error.linux()
+        }
+    }
+}
+
+unsafe extern "C" fn start<T: Handler>(
+    owner: *const c_void,
+    view: *const View,
+    state: *mut *mut c_void,
+) -> i32 {
+    // SAFETY: same callback lifetime as request; C retains only a
+    // successfully published owned cursor.
+    let (owner, view) = unsafe { (&*owner.cast::<T>(), &*view) };
+    let request = match Request::new(view) {
+        Ok(request) => request,
+        Err(error) => return error.linux(),
+    };
+    let mut scratch = match Scratch::new() {
+        Ok(scratch) => scratch,
+        Err(error) => return error.to_errno(),
+    };
+    match owner.start(&request, &mut scratch) {
+        Ok(cursor) => {
+            // SAFETY: state is a writable slot in the kernel callback.
+            unsafe { state.write(KBox::into_raw(cursor).cast()) };
+            0
+        }
+        Err(error) => {
+            request.report(error.diagnostic, error.offset);
+            error.linux()
+        }
+    }
+}
+
+unsafe extern "C" fn dump<T: Handler>(
+    state: *mut c_void,
+    skb: *mut c_void,
+    cb: *mut c_void,
+) -> i32 {
+    let (Some(skb), Some(cb)) = (NonNull::new(skb), NonNull::new(cb)) else {
+        return dispatch::Error::INVALID.linux();
+    };
+    // SAFETY: state is the KBox published by start and the kernel
+    // serializes each dump and done. It remains alive until done.
+    let cursor = unsafe { &mut *state.cast::<T::Cursor>() };
+    let mut writer = Writer {
+        skb,
+        cb,
+        borrow: PhantomData,
+    };
+    match cursor.emit(&mut writer) {
+        Ok(Progress::More) => 1,
+        Ok(Progress::Complete) => 0,
+        Err(error) => {
+            writer.report(error);
+            error.linux()
+        }
+    }
+}
+
+unsafe extern "C" fn done<T: Handler>(state: *mut c_void) {
+    // SAFETY: done is invoked exactly once after a successful start,
+    // including socket close. The cursor owns all its retained resources.
+    drop(unsafe { KBox::<T::Cursor>::from_raw(state.cast()) });
+}
+
+unsafe extern "C" fn closed<T: Handler>(
+    owner: *const c_void,
+    namespace: u64,
+    incarnation: u64,
+    port: u32,
+) {
+    if let Some(socket) = socket(namespace, incarnation, port) {
+        // SAFETY: blocking notifier unregistration joins this callback.
+        unsafe { &*owner.cast::<T>() }.closed(socket);
+    }
+}
+
+/// Sole family owner. Registration is exclusive; no other nl80211 family
+/// can coexist. Closing joins request and socket-close callbacks. Kernel
+/// module references protect independent dump states through completion.
+pub(crate) struct Registered<T: Handler> {
+    owner: KBox<T>,
+}
+
+impl<T: Handler> Registered<T> {
+    /// Register the actual native handler. It must not depend on the
+    /// registration handle having been returned before callbacks begin.
+    pub(crate) fn register(owner: KBox<T>) -> Result<Self> {
+        let callbacks = Callbacks {
+            request: request::<T>,
+            start: start::<T>,
+            dump: dump::<T>,
+            done: done::<T>,
+            closed: closed::<T>,
+        };
+        // SAFETY: the box has a stable address, callbacks are copied by C;
+        // a failed registration removes all callbacks before returning.
+        to_result(unsafe {
+            wireless_redox_genl_register(ptr::from_ref(&*owner).cast(), &callbacks)
+        })?;
+        Ok(Self { owner })
+    }
+
+    pub(crate) fn handler(&self) -> &T {
+        &self.owner
+    }
+
+    /// Send a typed notification to the owning namespace. A stale
+    /// incarnation cannot receive another socket's unicast notification.
+    pub(crate) fn notify(&self, net: &Net, event: Event, output: &[u8]) -> dispatch::Result<()> {
+        let payload = output
+            .get(..event.length)
+            .ok_or(dispatch::Error::MESSAGE_SIZE)?;
+        let (cookie, port, group) = match event.destination {
+            Destination::Multicast(namespace, group) if namespace == net.id() => {
+                let group = match group {
+                    Multicast::Config => 0,
+                    Multicast::Scan => 1,
+                    Multicast::Regulatory => 2,
+                    Multicast::Mlme => 3,
+                };
+                (0, 0, group)
+            }
+            Destination::Unicast(socket) if socket.namespace == net.id() => {
+                (socket.incarnation.get(), socket.port.get(), -1)
+            }
+            _ => return Err(dispatch::Error::STALE),
+        };
+        // SAFETY: this borrow retains registration; net owns a reference,
+        // C copies payload before returning and consumes its skb.
+        let result = unsafe {
+            wireless_redox_genl_send(
+                net.ptr.as_ptr(),
+                cookie,
+                port,
+                0,
+                group,
+                payload.as_ptr(),
+                payload.len(),
+            )
+        };
+        // Linux multicast without subscribers is not an owner failure.
+        if group >= 0 && result == -3 {
+            Ok(())
+        } else {
+            status(result)
+        }
+    }
+}
+
+impl<T: Handler> Drop for Registered<T> {
+    fn drop(&mut self) {
+        // SAFETY: this handle uniquely owns the registration. The C
+        // bridge joins all owner callbacks before the box is released.
+        unsafe { wireless_redox_genl_unregister() };
+    }
+}

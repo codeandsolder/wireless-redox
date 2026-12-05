@@ -837,3 +837,30 @@ impl Custom {
         if valid { Ok(()) } else { Err(error) }
     }
 }
+
+/// Validate one original custom policy callback through the native decoder.
+///
+/// The generated kernel introspection descriptors retain the original
+/// callback identity even when the native family handles raw attributes.
+/// # Errors
+/// Invalid callback number or malformed callback payload. Offset zero means
+/// that the callback identifies its own attribute, not a root message offset.
+pub fn validate_custom_payload(callback: u8, bytes: &[u8]) -> Result<(), DecodeError> {
+    let custom = match callback {
+        0 => Custom::Ie,
+        1 => Custom::Beacon,
+        2 => Custom::He,
+        3 => Custom::Selectors,
+        4 => Custom::NanCluster,
+        5 => Custom::NanAvailability,
+        6 => Custom::NanUlw,
+        7 => Custom::UhrCapability,
+        8 => Custom::UhrOperation,
+        _ => return Err(DecodeError::invalid(Diagnostic::Custom)),
+    };
+    custom.validate(Attribute {
+        raw_type: 0,
+        offset: 0,
+        payload: bytes,
+    })
+}
