@@ -5,30 +5,36 @@
 //! Firmware adapters own submission and completion, not the policy. Template
 //! owners are retained until their matching hardware consumers are fenced.
 
-use core::num::{NonZeroU8, NonZeroU64};
+use core::{
+    marker::PhantomData,
+    num::{NonZeroU8, NonZeroU64},
+};
 
 use super::{Aid, BeaconClock, BeaconIdentity, BeaconOwner, BeaconTicket, Error, GroupOwner, Tim};
 
-/// IEEE MLD link identity (0 through 14; 15 is reserved).
+/// Implicit legacy link or explicit IEEE MLD link (0 through 14).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LinkId(u8);
+pub struct LinkId(Option<u8>);
 
 impl LinkId {
+    /// Implicit non-MLO link; distinct from explicit MLD link zero.
+    pub const LEGACY: Self = Self(None);
+
     /// Check the link identity.
     ///
     /// # Errors
     /// Returns an error for reserved link IDs.
     pub const fn new(id: u8) -> Result<Self, Error> {
         if id < 15 {
-            Ok(Self(id))
+            Ok(Self(Some(id)))
         } else {
             Err(Error::Link)
         }
     }
 
-    /// Numeric link ID.
+    /// Explicit MLD link ID, or None for the legacy link.
     #[must_use = "the returned identifier is not otherwise used"]
-    pub const fn get(self) -> u8 {
+    pub const fn get(self) -> Option<u8> {
         self.0
     }
 }
@@ -658,38 +664,68 @@ impl Association {
 /// with a shared association/TIM authority. Group queues are bound to
 /// individual beacon identities rather than duplicated across links.
 #[derive(Debug)]
-pub struct AccessPoint<'a, C, T> {
+pub struct AccessPoint<C, T, A, L> {
     interface: NonZeroU64,
     role: Role,
     serial: u64,
-    links: [Option<ApLink<C, T>>; 15],
-    associations: &'a mut [Option<NonZeroU64>],
+    links: L,
+    associations: A,
     tim: Tim,
+    types: PhantomData<(C, T)>,
 }
 
-impl<'a, C, T> AccessPoint<'a, C, T> {
-    /// Bind one AP/GO to its non-reused interface identity and empty
-    /// association storage, indexed by AID minus one.
+/// Rejected construction preserves all supplied backing owners.
+#[derive(Debug)]
+pub struct InvalidStorage<A, L> {
+    /// Invalid association or link storage.
+    pub reason: Error,
+    /// Original association storage.
+    pub associations: A,
+    /// Original link storage.
+    pub links: L,
+}
+
+impl<C, T, A, L> AccessPoint<C, T, A, L>
+where
+    A: AsRef<[Option<NonZeroU64>]> + AsMut<[Option<NonZeroU64>]>,
+    L: AsRef<[Option<ApLink<C, T>>]> + AsMut<[Option<ApLink<C, T>>]>,
+{
+    /// Take ownership of empty association and sparse link storage.
+    /// Association slots are indexed by AID minus one; link capacity is
+    /// chosen by the qualified runtime and independent of numeric MLD IDs.
     ///
     /// # Errors
-    /// Returns an error for nonempty or oversized association storage.
+    /// Invalid association or link storage returns both original containers.
     pub fn new(
         interface: NonZeroU64,
         role: Role,
-        associations: &'a mut [Option<NonZeroU64>],
-    ) -> Result<Self, Error> {
-        if associations.len() > usize::from(super::MAX_AID)
-            || associations.iter().any(Option::is_some)
+        associations: A,
+        links: L,
+    ) -> Result<Self, InvalidStorage<A, L>> {
+        let reason = if associations.as_ref().len() > usize::from(super::MAX_AID)
+            || associations.as_ref().iter().any(Option::is_some)
         {
-            return Err(Error::Aid);
+            Some(Error::Aid)
+        } else if links.as_ref().len() > 15 || links.as_ref().iter().any(Option::is_some) {
+            Some(Error::Link)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(InvalidStorage {
+                reason,
+                associations,
+                links,
+            });
         }
         Ok(Self {
             interface,
             role,
             serial: 0,
-            links: [const { None }; 15],
+            links,
             associations,
             tim: Tim::new(),
+            types: PhantomData,
         })
     }
 
@@ -703,28 +739,45 @@ impl<'a, C, T> AccessPoint<'a, C, T> {
         Ok(serial)
     }
 
-    /// Register a fresh numeric link; a reused number gets a new identity.
+    /// Register a fresh link; a reused number gets a new identity.
+    /// Legacy and explicit MLD links cannot coexist on one interface.
     ///
     /// # Errors
-    /// Returns an error for an occupied link or identity exhaustion.
+    /// Busy for duplicate or incompatible mode, Buffer for exhausted
+    /// caller capacity, or Exhausted for identity exhaustion.
     pub fn add_link(&mut self, link: LinkId) -> Result<LinkIdentity, Error> {
-        let index = usize::from(link.get());
-        if self.links[index].is_some() {
+        if self.links.as_ref().iter().flatten().any(|entry| {
+            let other = entry.identity.link;
+            other == link || other.get().is_none() || link.get().is_none()
+        }) {
             return Err(Error::Busy);
         }
+        let index = self
+            .links
+            .as_ref()
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Error::Buffer)?;
         let identity = LinkIdentity {
             interface: self.interface,
             link,
             generation: self.next_serial()?.get(),
         };
-        self.links[index] = Some(ApLink::new(identity, self.role));
+        self.links.as_mut()[index] = Some(ApLink::new(identity, self.role));
         Ok(identity)
     }
 
-    fn lookup(&self, identity: LinkIdentity) -> Result<&ApLink<C, T>, Error> {
-        self.links[usize::from(identity.link.get())]
+    fn link_index(&self, identity: LinkIdentity) -> Result<usize, Error> {
+        self.links
             .as_ref()
-            .filter(|link| link.identity == identity)
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|link| link.identity == identity))
+            .ok_or(Error::Stale)
+    }
+
+    fn lookup(&self, identity: LinkIdentity) -> Result<&ApLink<C, T>, Error> {
+        self.links.as_ref()[self.link_index(identity)?]
+            .as_ref()
             .ok_or(Error::Stale)
     }
 
@@ -733,10 +786,8 @@ impl<'a, C, T> AccessPoint<'a, C, T> {
     /// # Errors
     /// Returns an error for a stale or absent incarnation.
     pub fn link_mut(&mut self, identity: LinkIdentity) -> Result<&mut ApLink<C, T>, Error> {
-        self.links[usize::from(identity.link.get())]
-            .as_mut()
-            .filter(|link| link.identity == identity)
-            .ok_or(Error::Stale)
+        let index = self.link_index(identity)?;
+        self.links.as_mut()[index].as_mut().ok_or(Error::Stale)
     }
 
     /// Remove a fully stopped link.
@@ -744,10 +795,11 @@ impl<'a, C, T> AccessPoint<'a, C, T> {
     /// # Errors
     /// Returns an error for a stale or non-stopped link.
     pub fn remove_link(&mut self, identity: LinkIdentity) -> Result<(), Error> {
+        let index = self.link_index(identity)?;
         if self.lookup(identity)?.phase != Phase::Stopped {
             return Err(Error::State);
         }
-        self.links[usize::from(identity.link.get())] = None;
+        self.links.as_mut()[index] = None;
         Ok(())
     }
 
@@ -759,8 +811,8 @@ impl<'a, C, T> AccessPoint<'a, C, T> {
         &mut self,
         identity: LinkIdentity,
     ) -> Result<Retained<C, T>, Error> {
-        self.lookup(identity)?;
-        self.links[usize::from(identity.link.get())]
+        let index = self.link_index(identity)?;
+        self.links.as_mut()[index]
             .take()
             .map(ApLink::reclaim_quiesced)
             .ok_or(Error::State)
@@ -773,11 +825,17 @@ impl<'a, C, T> AccessPoint<'a, C, T> {
     /// Returns an error for an occupied or unsupported AID or exhaustion.
     pub fn associate(&mut self, aid: Aid) -> Result<Association, Error> {
         let index = usize::from(aid.get() - 1);
-        if self.associations.get(index).ok_or(Error::Aid)?.is_some() {
+        if self
+            .associations
+            .as_ref()
+            .get(index)
+            .ok_or(Error::Aid)?
+            .is_some()
+        {
             return Err(Error::Busy);
         }
         let generation = self.next_serial()?;
-        self.associations[index] = Some(generation);
+        self.associations.as_mut()[index] = Some(generation);
         Ok(Association {
             interface: self.interface,
             aid,
@@ -788,7 +846,7 @@ impl<'a, C, T> AccessPoint<'a, C, T> {
     fn check_association(&self, association: Association) -> Result<usize, Error> {
         let index = usize::from(association.aid.get() - 1);
         if association.interface != self.interface
-            || self.associations.get(index) != Some(&Some(association.generation))
+            || self.associations.as_ref().get(index) != Some(&Some(association.generation))
         {
             return Err(Error::Stale);
         }
@@ -811,7 +869,7 @@ impl<'a, C, T> AccessPoint<'a, C, T> {
     pub fn disassociate(&mut self, association: Association) -> Result<(), Error> {
         let index = self.check_association(association)?;
         self.tim.set(association.aid, false);
-        self.associations[index] = None;
+        self.associations.as_mut()[index] = None;
         Ok(())
     }
 
