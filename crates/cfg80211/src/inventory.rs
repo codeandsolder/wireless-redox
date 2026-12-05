@@ -14,7 +14,9 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
 pub mod capability;
+mod channel;
 use capability::{Combination, Common, Role, Usage};
+pub use channel::{ChangeTicket, ChannelConfig};
 
 /// Maximum IEEE MLD link ID plus one (the value 15 is reserved).
 pub const LINK_COUNT: u8 = 15;
@@ -202,16 +204,17 @@ fn valid_profile(profile: &impl ProfileSource) -> bool {
 
 /// A channel context already resolved by the regulatory authority.
 ///
-/// Equal values represent the same simultaneous channel configuration;
-/// the primary and occupied frequency extent are checked against the radio.
+/// The authority supplies a unique context ID for the complete channel
+/// geometry, including the primary, width and puncturing. The occupied
+/// frequency segments are checked against the physical radio.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChannelUse {
     /// Regulatory channel-context incarnation.
     pub context: NonZeroU64,
-    /// Lowest occupied frequency in kHz.
-    pub low: u32,
-    /// Highest occupied frequency in kHz.
-    pub high: u32,
+    /// First contiguous occupied frequency segment.
+    pub first: FrequencyRange,
+    /// Optional second segment (80+80 MHz).
+    pub second: Option<FrequencyRange>,
     /// Radar detection width bit, zero when not required.
     pub radar_width: u8,
     /// DFS region bit, zero when unknown.
@@ -317,7 +320,7 @@ pub struct Generations {
 
 impl Generations {
     const fn wiphy(&mut self) -> Result<WiphyId, Error> {
-        if self.next_wiphy > i32::MAX as u32 {
+        if self.next_wiphy >= i32::MAX as u32 {
             return Err(Error::Exhausted);
         }
         let id = WiphyId(self.next_wiphy);
@@ -358,6 +361,7 @@ pub struct Wiphy<P> {
     phase: Phase,
     next_interface: u32,
     moving: Option<Moving>,
+    changing: Option<channel::Changing>,
 }
 
 /// Opaque storage for a wireless interface registration.
@@ -377,6 +381,20 @@ pub struct Link {
     id: LinkId,
     spec: LinkSpec,
     phase: Phase,
+    staged: Option<ChannelConfig>,
+}
+
+impl Link {
+    const fn effective(&self, projected: bool) -> LinkSpec {
+        if projected && let Some(config) = self.staged {
+            return LinkSpec {
+                channel: config.channel,
+                beacon_interval: config.beacon_interval,
+                ..self.spec
+            };
+        }
+        self.spec
+    }
 }
 
 /// Immutable interface view; only live, non-moving registrations are visible.
@@ -603,6 +621,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             phase: Phase::Reserved,
             next_interface: 0,
             moving: None,
+            changing: None,
         });
         Ok(id)
     }
@@ -643,6 +662,15 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             return Err(Error::NotFound);
         }
         Ok(&w.profile)
+    }
+
+    /// Resolve a live wiphy by its namespace-qualified UAPI index.
+    /// # Errors
+    /// Unknown, reserved, moving, closing or foreign wiphy.
+    pub fn resolve_wiphy(&self, namespace: Namespace, index: u32) -> Result<WiphyId, Error> {
+        self.visible_wiphys(namespace)
+            .find(|id| id.0 == index)
+            .ok_or(Error::NotFound)
     }
 
     /// Enumerate live wiphy indices visible in the supplied namespace.
@@ -784,6 +812,33 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             .map(|i| self.view(i))
     }
 
+    /// Enumerate published links of a running interface. This is a control
+    /// view, not a regulatory transmit grant.
+    /// # Errors
+    /// Unknown or closed interface, or activation not running.
+    pub fn live_links(
+        &self,
+        id: InterfaceId,
+    ) -> Result<impl Iterator<Item = (LinkId, LinkSpec)> + '_, Error> {
+        self.running(id)?;
+        Ok(self
+            .links
+            .iter()
+            .flatten()
+            .filter(move |l| l.id.interface == id && l.phase == Phase::Live)
+            .map(|l| (l.id, l.spec)))
+    }
+
+    /// Resolve a published legacy or explicit MLD link number.
+    /// # Errors
+    /// Stale interface or link, or activation not running.
+    pub fn resolve_link(&self, id: InterfaceId, number: LinkNumber) -> Result<LinkId, Error> {
+        self.live_links(id)?
+            .find(|(link, _)| link.number == number)
+            .map(|(link, _)| link)
+            .ok_or(Error::NotFound)
+    }
+
     /// Resolve an exact published link (never a reserved/closing link).
     /// # Errors
     /// Stale identity or closed parent.
@@ -810,7 +865,12 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         })
     }
 
-    fn usage(&self, wiphy: WiphyId, radio: Option<Physical>) -> Result<Usage, Error> {
+    fn usage(
+        &self,
+        wiphy: WiphyId,
+        radio: Option<Physical>,
+        projected: bool,
+    ) -> Result<Usage, Error> {
         let mut usage = Usage::default();
         for i in self.interfaces.iter().flatten().filter(|i| {
             i.id.wiphy == wiphy && i.activity != Activity::Down && self.on_radio(i, radio)
@@ -818,8 +878,8 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             let count = &mut usage.counts[i.spec.role as usize];
             *count = count.checked_add(1).ok_or(Error::Storage)?;
         }
-        let mut infra = None;
-        let mut ap = None;
+        let mut infra: Option<(u32, u32)> = None;
+        let mut ap: Option<(u32, u32)> = None;
         for (index, l) in self
             .links
             .iter()
@@ -829,59 +889,66 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             if l.id.interface.wiphy != wiphy || radio.is_some_and(|r| l.spec.radio != r) {
                 continue;
             }
-            if let Some(channel) = l.spec.channel {
+            let spec = l.effective(projected);
+            if let Some(channel) = spec.channel {
                 let prior = self.links[..index]
                     .iter()
                     .flatten()
                     .filter(|p| {
                         p.id.interface.wiphy == wiphy && radio.is_none_or(|r| p.spec.radio == r)
                     })
-                    .filter_map(|p| p.spec.channel)
+                    .filter_map(|p| p.effective(projected).channel)
                     .find(|c| c.context == channel.context);
                 if let Some(prior) = prior {
-                    if prior != channel {
+                    if prior.first != channel.first || prior.second != channel.second {
                         return Err(Error::Invalid);
                     }
                 } else {
                     usage.channels = usage.channels.checked_add(1).ok_or(Error::Storage)?;
                 }
-                usage.radar_widths |= channel.radar_width;
                 if channel.radar_width != 0 {
-                    if usage.radar_region != 0 && usage.radar_region != channel.radar_region {
+                    if usage.radar_widths != 0 && usage.radar_region != channel.radar_region {
                         return Err(Error::Invalid);
                     }
                     usage.radar_region = channel.radar_region;
                 }
+                usage.radar_widths |= channel.radar_width;
             }
-            if let Some(bi) = l.spec.beacon_interval {
+            // Like cfg80211_calculate_bi_data, do not impose the legacy
+            // beacon-interval GCD rule on explicit MLD links.
+            if matches!(l.id.number, LinkNumber::Legacy)
+                && let Some(bi) = spec.beacon_interval
+            {
                 let bi = u32::from(bi);
                 let role = self.interface(l.id.interface)?.spec.role;
                 usage.beacon_different |= usage.beacon_gcd != 0 && usage.beacon_gcd != bi;
                 usage.beacon_gcd = gcd(usage.beacon_gcd, bi);
                 match role {
                     Role::Station | Role::P2pClient => {
-                        usage.infra_different |= ap.is_some_and(|v| v != bi);
-                        infra = Some(bi);
+                        infra =
+                            Some(infra.map_or((bi, bi), |(low, high)| (low.min(bi), high.max(bi))));
                     }
                     Role::Ap | Role::P2pGo => {
-                        usage.infra_different |= infra.is_some_and(|v| v != bi);
-                        ap = Some(bi);
+                        ap = Some(ap.map_or((bi, bi), |(low, high)| (low.min(bi), high.max(bi))));
                     }
                     _ => {}
                 }
             }
         }
+        if let (Some((il, ih)), Some((al, ah))) = (infra, ap) {
+            usage.infra_different = il != ih || al != ah || il != al;
+        }
         Ok(usage)
     }
 
-    fn check_usage(&self, id: WiphyId) -> Result<(), Error> {
+    fn check_usage(&self, id: WiphyId, projected: bool) -> Result<(), Error> {
         let profile = &self.wiphy(id)?.profile;
         let common = profile.common().ok_or(Error::Invalid)?;
         if !capability::allows(
             common.roles,
             profile.software_roles(),
             profile.combinations(),
-            &self.usage(id, None)?,
+            &self.usage(id, None, projected)?,
         ) {
             return Err(Error::Busy);
         }
@@ -890,7 +957,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
                 r.common.roles,
                 profile.software_roles(),
                 r.combinations,
-                &self.usage(id, Some(r.id))?,
+                &self.usage(id, Some(r.id), projected)?,
             ) {
                 return Err(Error::Busy);
             }
@@ -905,6 +972,9 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         if self.open_interface(id)?.activity != Activity::Down {
             return Err(Error::State);
         }
+        if self.wiphy(id.wiphy)?.changing.is_some() {
+            return Err(Error::Busy);
+        }
         let n = self.ii(id)?;
         let activation = Activation {
             interface: id,
@@ -913,7 +983,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         let i = self.interfaces[n].as_mut().ok_or(Error::Stale)?;
         i.activity = Activity::Starting;
         i.activation = Some(activation);
-        if let Err(error) = self.check_usage(id.wiphy) {
+        if let Err(error) = self.check_usage(id.wiphy, false) {
             let i = self.interfaces[n].as_mut().ok_or(Error::Stale)?;
             i.activity = Activity::Down;
             i.activation = None;
@@ -1001,19 +1071,24 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             return Err(Error::Invalid);
         }
         if let Some(c) = spec.channel {
-            if c.low == 0
-                || c.low > c.high
-                || c.radar_width.count_ones() > 1
+            if c.radar_width.count_ones() > 1
                 || c.radar_region.count_ones() > 1
+                || c.second
+                    .is_some_and(|s| s.low <= c.first.high && c.first.low <= s.high)
             {
                 return Err(Error::Invalid);
             }
-            if !radio
-                .frequencies
-                .iter()
-                .any(|r| r.low <= c.low && c.high <= r.high)
-            {
-                return Err(Error::Unsupported);
+            for segment in [Some(c.first), c.second].into_iter().flatten() {
+                if segment.low == 0 || segment.low > segment.high {
+                    return Err(Error::Invalid);
+                }
+                if !radio
+                    .frequencies
+                    .iter()
+                    .any(|r| r.low <= segment.low && segment.high <= r.high)
+                {
+                    return Err(Error::Unsupported);
+                }
             }
         }
         match spec.number {
@@ -1042,6 +1117,9 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         let i = self.open_interface(id)?;
         if !matches!(i.activity, Activity::Starting | Activity::Running) {
             return Err(Error::State);
+        }
+        if self.wiphy(id.wiphy)?.changing.is_some() {
+            return Err(Error::Busy);
         }
         self.check_link_spec(i, spec)?;
         let mut count = 0;
@@ -1076,8 +1154,9 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             id: link,
             spec,
             phase: Phase::Reserved,
+            staged: None,
         });
-        if let Err(error) = self.check_usage(id.wiphy) {
+        if let Err(error) = self.check_usage(id.wiphy, false) {
             self.links[n] = None;
             return Err(error);
         }
@@ -1215,6 +1294,9 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         }
         if w.namespace == target {
             return Err(Error::Invalid);
+        }
+        if w.changing.is_some() {
+            return Err(Error::Busy);
         }
         if self
             .interfaces

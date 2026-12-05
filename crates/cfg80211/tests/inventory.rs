@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::{NonZeroU32, NonZeroU64};
+use wireless_cfg80211::inventory::{
+    Activity, Authority, ChannelConfig, ChannelUse, Error, FrequencyRange, Generations, Interface,
+    InterfaceId, InterfaceSpec, Link, LinkNumber, LinkSpec, Profile, ProfileSource, Radio,
+    Registry, Selector, Wiphy, WiphyId,
+    capability::{Combination, Common, Limit, Limits, ROLE_COUNT, Role, Usage},
+};
+
+const NS: NonZeroU64 = NonZeroU64::MIN;
+const RADIO: NonZeroU64 = NonZeroU64::MIN;
+const FREQUENCIES: [FrequencyRange; 2] = [
+    FrequencyRange {
+        low: 2_400_000,
+        high: 2_500_000,
+    },
+    FrequencyRange {
+        low: 5_000_000,
+        high: 5_900_000,
+    },
+];
+const ROLES: u16 =
+    Role::Station.bit() | Role::Ap.bit() | Role::Monitor.bit() | Role::P2pDevice.bit();
+
+fn nz(n: u64) -> Result<NonZeroU64, Error> {
+    NonZeroU64::new(n).ok_or(Error::Invalid)
+}
+
+const fn common() -> Common {
+    Common {
+        roles: ROLES,
+        features: 0xff,
+        extended: [u64::MAX; 4],
+        max_links: 15,
+        netns: true,
+    }
+}
+
+fn combo(max: u16, channels: u32) -> Result<Combination, Error> {
+    Ok(Combination {
+        limits: Limits::new(&[Limit {
+            roles: Role::Station.bit() | Role::Ap.bit(),
+            max,
+        }])
+        .ok_or(Error::Invalid)?,
+        max_interfaces: max,
+        max_channels: channels,
+        radar_widths: 0,
+        radar_regions: 0,
+        beacon_min_gcd: 0,
+        beacon_infra_match: false,
+    })
+}
+
+const fn radio(id: NonZeroU64, combinations: &[Combination]) -> Radio<'_> {
+    Radio {
+        id,
+        common: common(),
+        frequencies: &FREQUENCIES,
+        combinations,
+    }
+}
+
+const fn profile<'a>(radios: &'a [Radio<'a>], combinations: &'a [Combination]) -> Profile<'a> {
+    Profile {
+        radios,
+        software_roles: Role::Monitor.bit(),
+        combinations,
+    }
+}
+
+type TestAuthority<'a> = Authority<
+    Profile<'a>,
+    Vec<Option<Wiphy<Profile<'a>>>>,
+    Vec<Option<Interface>>,
+    Vec<Option<Link>>,
+>;
+
+fn authority<'a>() -> Result<TestAuthority<'a>, Error> {
+    Authority::new(
+        Generations::default(),
+        (0..4).map(|_| None).collect(),
+        (0..16).map(|_| None).collect(),
+        (0..40).map(|_| None).collect(),
+    )
+}
+
+fn register<'p>(
+    r: &mut Registry<'_, Profile<'p>>,
+    ns: NonZeroU64,
+    p: Profile<'p>,
+) -> Result<WiphyId, Error> {
+    let w = r.reserve_wiphy(ns, p).map_err(|(e, _)| e)?;
+    r.publish_wiphy(w)?;
+    Ok(w)
+}
+
+fn spec(n: u8, role: Role) -> InterfaceSpec {
+    InterfaceSpec {
+        role,
+        ifindex: NonZeroU32::new(u32::from(n)),
+        address: [2, 0, 0, 0, 0, n],
+        radio: RADIO,
+    }
+}
+
+fn iface(
+    r: &mut Registry<'_, Profile<'_>>,
+    w: WiphyId,
+    s: InterfaceSpec,
+) -> Result<InterfaceId, Error> {
+    let i = r.reserve_interface(w, s)?;
+    r.publish_interface(i)?;
+    Ok(i)
+}
+
+const fn selector(i: InterfaceId) -> Selector {
+    Selector {
+        wiphy: Some(i.wiphy().index()),
+        wdev: Some(i.wire().get()),
+        ifindex: None,
+    }
+}
+
+fn channel(id: u64, low: u32) -> Result<ChannelUse, Error> {
+    Ok(ChannelUse {
+        context: nz(id)?,
+        first: FrequencyRange {
+            low,
+            high: low + 20_000,
+        },
+        second: None,
+        radar_width: 0,
+        radar_region: 0,
+    })
+}
+
+const fn link(n: LinkNumber, mac: u8, c: Option<ChannelUse>) -> LinkSpec {
+    LinkSpec {
+        number: n,
+        radio: RADIO,
+        address: [2, 1, 0, 0, 0, mac],
+        channel: c,
+        beacon_interval: None,
+    }
+}
+
+#[test]
+fn registration_and_physical_reservations_survive_teardown() -> Result<(), Error> {
+    let radios = [radio(RADIO, &[])];
+    let snapshot = profile(&radios, &[]);
+    let mut owner = authority()?;
+    let old;
+    {
+        let mut registry = owner.registry();
+        let hidden = registry.reserve_wiphy(NS, snapshot).map_err(|(e, _)| e)?;
+        assert_eq!(registry.visible_wiphys(NS).count(), 0);
+        assert!(matches!(
+            registry.reserve_wiphy(nz(2)?, snapshot),
+            Err((Error::Busy, _))
+        ));
+        let returned = registry.cancel_wiphy(hidden)?;
+        assert_eq!(returned.common(), snapshot.common());
+        old = register(&mut registry, NS, returned)?;
+        assert_ne!(hidden, old);
+        let pending = registry.reserve_interface(old, spec(1, Role::Station))?;
+        assert_eq!(
+            registry.resolve(NS, selector(pending)),
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            registry.reserve_interface(old, spec(1, Role::Ap)),
+            Err(Error::Busy)
+        );
+        registry.cancel_interface(pending)?;
+        let live = iface(&mut registry, old, spec(1, Role::Ap))?;
+        assert_ne!(pending, live);
+        assert_eq!(live.wire().get() >> 32, u64::from(old.index()));
+        assert_eq!(registry.resolve(NS, selector(live))?.spec.role, Role::Ap);
+        assert_eq!(
+            registry.resolve(nz(2)?, selector(live)),
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            registry.resolve(
+                NS,
+                Selector {
+                    ifindex: NonZeroU32::new(2),
+                    ..selector(live)
+                }
+            ),
+            Err(Error::NotFound)
+        );
+        registry.close_wiphy(old)?;
+        assert_eq!(registry.visible_interfaces(NS).count(), 0);
+        assert!(matches!(
+            registry.retire_wiphy_drained(old),
+            Err(Error::Busy)
+        ));
+        assert!(matches!(
+            registry.reserve_wiphy(NS, snapshot),
+            Err((Error::Busy, _))
+        ));
+        registry.close_interface(live)?;
+        registry.retire_interface_drained(live)?;
+        registry.retire_wiphy_drained(old)?;
+    }
+    let (generations, wiphy, first, first_link) = owner.into_empty().map_err(|_| Error::Busy)?;
+    let mut owner = Authority::new(generations, wiphy, first, first_link)?;
+    let mut registry = owner.registry();
+    let replacement = register(&mut registry, NS, snapshot)?;
+    assert!(replacement.index() > old.index());
+    assert_eq!(registry.publish_wiphy(old), Err(Error::Stale));
+    Ok(())
+}
+
+#[test]
+fn activation_link_and_completion_incarnations() -> Result<(), Error> {
+    let radios = [radio(RADIO, &[])];
+    let mut owner = authority()?;
+    let mut registry = owner.registry();
+    let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
+    let first = iface(&mut registry, wiphy, spec(1, Role::Station))?;
+    let second_iface = iface(&mut registry, wiphy, spec(2, Role::Station))?;
+    let act = registry.start(first)?;
+    assert_eq!(registry.start(second_iface), Err(Error::Busy));
+    assert_eq!(registry.running(first), Err(Error::State));
+    let pending = registry.reserve_link(act, link(LinkNumber::Legacy, 1, None))?;
+    registry.stop(act)?;
+    assert_eq!(registry.publish_start(act), Err(Error::State));
+    assert_eq!(registry.publish_link(pending), Err(Error::State));
+    assert_eq!(registry.stopped_drained(act), Err(Error::Busy));
+    registry.cancel_link(pending)?;
+    registry.stopped_drained(act)?;
+    let next = registry.start(first)?;
+    assert_ne!(act, next);
+    assert_eq!(registry.stop(act), Err(Error::Stale));
+    registry.publish_start(next)?;
+    let first_link = registry.reserve_link(next, link(LinkNumber::Legacy, 1, None))?;
+    registry.publish_link(first_link)?;
+    assert_eq!(
+        registry.resolve_link(first, LinkNumber::Legacy)?,
+        first_link
+    );
+    registry.close_link(first_link)?;
+    assert_eq!(registry.live_link(first_link), Err(Error::State));
+    assert_eq!(
+        registry.reserve_link(next, link(LinkNumber::Legacy, 1, None)),
+        Err(Error::Busy)
+    );
+    registry.retire_link_drained(first_link)?;
+    let replacement = registry.reserve_link(next, link(LinkNumber::Legacy, 1, None))?;
+    assert_ne!(first_link, replacement);
+    assert_eq!(registry.retire_link_drained(first_link), Err(Error::Stale));
+    registry.close_interface(first)?;
+    assert_eq!(registry.retire_interface_drained(first), Err(Error::Busy));
+    assert_eq!(registry.start(second_iface), Err(Error::Busy));
+    registry.cancel_link(replacement)?;
+    registry.stopped_drained(next)?;
+    registry.retire_interface_drained(first)?;
+    registry.start(second_iface)?;
+    Ok(())
+}
+
+#[test]
+fn mld_link_domain_and_capability_intersection() -> Result<(), Error> {
+    let mut second = radio(nz(2)?, &[]);
+    second.common.features = 0x55;
+    second.common.extended[2] = 0x102;
+    second.common.max_links = 15;
+    second.common.netns = false;
+    let radios = [radio(RADIO, &[]), second];
+    let snapshot = profile(&radios, &[]);
+    let combination = snapshot.common().ok_or(Error::Invalid)?;
+    assert_eq!(combination.features, 0x55);
+    assert_eq!(combination.extended[2], 0x102);
+    assert!(!combination.netns);
+    let mut owner = authority()?;
+    let mut registry = owner.registry();
+    let wiphy = register(&mut registry, NS, snapshot)?;
+    assert_eq!(registry.begin_move(wiphy, nz(3)?), Err(Error::Unsupported));
+    let first = iface(&mut registry, wiphy, spec(1, Role::Station))?;
+    let act = registry.start(first)?;
+    registry.publish_start(act)?;
+    for n in 0..15 {
+        let first_link = registry.reserve_link(act, link(LinkNumber::Mld(n), n, None))?;
+        registry.publish_link(first_link)?;
+    }
+    assert_eq!(registry.resolve(NS, selector(first))?.valid_links, 0x7fff);
+    assert_eq!(registry.live_links(first)?.count(), 15);
+    assert_eq!(
+        registry.reserve_link(act, link(LinkNumber::Mld(15), 16, None)),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        registry.reserve_link(act, link(LinkNumber::Legacy, 17, None)),
+        Err(Error::Busy)
+    );
+    let old = registry.resolve_link(first, LinkNumber::Mld(0))?;
+    registry.close_link(old)?;
+    assert_eq!(registry.resolve(NS, selector(first))?.valid_links, 0x7ffe);
+    assert_eq!(
+        registry.reserve_link(act, link(LinkNumber::Mld(0), 0, None)),
+        Err(Error::Busy)
+    );
+    registry.retire_link_drained(old)?;
+    let replacement = registry.reserve_link(act, link(LinkNumber::Mld(0), 0, None))?;
+    assert_ne!(replacement, old);
+    assert_eq!(registry.publish_link(old), Err(Error::Stale));
+    Ok(())
+}
+
+#[test]
+fn namespace_move_reserves_both_namespaces_until_commit_or_rollback() -> Result<(), Error> {
+    let radios = [radio(RADIO, &[])];
+    let other_id = nz(2)?;
+    let other_radios = [radio(other_id, &[])];
+    let mut owner = authority()?;
+    let mut registry = owner.registry();
+    let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
+    let ns2 = nz(2)?;
+    let other = register(&mut registry, ns2, profile(&other_radios, &[]))?;
+    let first = iface(&mut registry, wiphy, spec(1, Role::Station))?;
+    let management = iface(
+        &mut registry,
+        wiphy,
+        InterfaceSpec {
+            ifindex: None,
+            ..spec(9, Role::P2pDevice)
+        },
+    )?;
+    iface(
+        &mut registry,
+        other,
+        InterfaceSpec {
+            radio: other_id,
+            ..spec(2, Role::Ap)
+        },
+    )?;
+    let mv = registry.begin_move(wiphy, ns2)?;
+    assert_eq!(registry.visible_wiphys(NS).count(), 0);
+    assert_eq!(registry.commit_move(mv), Err(Error::Busy));
+    assert_eq!(
+        registry.stage_index(mv, first, NonZeroU32::new(2).ok_or(Error::Invalid)?),
+        Err(Error::Busy)
+    );
+    assert_eq!(
+        registry.stage_index(mv, management, NonZeroU32::MIN),
+        Err(Error::Invalid)
+    );
+    let idx = NonZeroU32::new(3).ok_or(Error::Invalid)?;
+    registry.stage_index(mv, first, idx)?;
+    assert_eq!(
+        registry.reserve_interface(
+            other,
+            InterfaceSpec {
+                radio: other_id,
+                ..spec(3, Role::Ap)
+            }
+        ),
+        Err(Error::Busy)
+    );
+    registry.rollback_move_restored(mv)?;
+    assert_eq!(
+        registry.resolve(NS, selector(first))?.spec.ifindex,
+        Some(NonZeroU32::MIN)
+    );
+    let next = registry.begin_move(wiphy, ns2)?;
+    assert_eq!(registry.commit_move(mv), Err(Error::Stale));
+    registry.stage_index(next, first, idx)?;
+    registry.commit_move(next)?;
+    assert_eq!(registry.resolve(NS, selector(first)), Err(Error::NotFound));
+    assert_eq!(
+        registry.resolve(ns2, selector(first))?.spec.ifindex,
+        Some(idx)
+    );
+    assert_eq!(
+        registry.resolve(ns2, selector(management))?.spec.ifindex,
+        None
+    );
+    let failed = registry.begin_move(wiphy, NS)?;
+    registry.fence_failed_move(failed)?;
+    assert_eq!(registry.resolve(ns2, selector(first)), Err(Error::NotFound));
+    registry.close_interface(first)?;
+    registry.retire_interface_drained(first)?;
+    registry.close_interface(management)?;
+    registry.retire_interface_drained(management)?;
+    registry.retire_wiphy_drained(wiphy)?;
+    Ok(())
+}
+
+#[test]
+fn channel_change_is_atomic_and_rechecks_lifetimes() -> Result<(), Error> {
+    let combos = [combo(2, 1)?];
+    let radios = [radio(RADIO, &combos)];
+    let mut owner = authority()?;
+    let mut registry = owner.registry();
+    let wiphy = register(&mut registry, NS, profile(&radios, &combos))?;
+    let first = iface(&mut registry, wiphy, spec(1, Role::Station))?;
+    let second_iface = iface(&mut registry, wiphy, spec(2, Role::Ap))?;
+    let third = iface(&mut registry, wiphy, spec(3, Role::Station))?;
+    let old = channel(1, 5_180_000)?;
+    let new = channel(2, 5_220_000)?;
+    let ai = registry.start(first)?;
+    let aj = registry.start(second_iface)?;
+    registry.publish_start(ai)?;
+    registry.publish_start(aj)?;
+    let first_link = registry.reserve_link(ai, link(LinkNumber::Legacy, 1, Some(old)))?;
+    let second_link = registry.reserve_link(aj, link(LinkNumber::Legacy, 2, Some(old)))?;
+    registry.publish_link(first_link)?;
+    registry.publish_link(second_link)?;
+    let cfg = ChannelConfig {
+        channel: Some(new),
+        beacon_interval: Some(100),
+    };
+    let transaction = registry.begin_change(wiphy)?;
+    registry.stage_change(transaction, first_link, cfg)?;
+    assert_eq!(registry.prepare_change(transaction), Err(Error::Busy));
+    registry.stage_change(transaction, second_link, cfg)?;
+    registry.prepare_change(transaction)?;
+    assert_eq!(registry.prepared_change(transaction, second_link)?, cfg);
+    assert_eq!(registry.live_link(first_link)?.channel, Some(old));
+    assert_eq!(registry.start(third), Err(Error::Busy));
+    registry.commit_change(transaction)?;
+    assert_eq!(registry.live_link(first_link)?.channel, Some(new));
+    assert_eq!(registry.live_link(second_link)?.channel, Some(new));
+    assert_eq!(registry.commit_change(transaction), Err(Error::Stale));
+    let transaction = registry.begin_change(wiphy)?;
+    registry.stage_change(transaction, first_link, cfg)?;
+    registry.prepare_change(transaction)?;
+    registry.close_interface(first)?;
+    assert_eq!(registry.commit_change(transaction), Err(Error::State));
+    registry.rollback_change_restored(transaction)?;
+    assert_eq!(
+        registry.resolve(NS, selector(second_iface))?.activity,
+        Activity::Running
+    );
+    Ok(())
+}
+
+#[test]
+fn combination_budgets_are_shared_not_per_role() -> Result<(), Error> {
+    let combination = combo(3, 2)?;
+    assert!(combination.valid(ROLES, Role::Monitor.bit(), false));
+    for sta in 0..=4 {
+        for ap in 0..=4 {
+            for monitor in 0..=4 {
+                for channels in 0..=3 {
+                    let mut counts = [0; ROLE_COUNT];
+                    counts[Role::Station as usize] = sta;
+                    counts[Role::Ap as usize] = ap;
+                    counts[Role::Monitor as usize] = monitor;
+                    let usage = Usage {
+                        counts,
+                        channels,
+                        ..Usage::default()
+                    };
+                    assert_eq!(
+                        combination.allows(&usage, Role::Monitor.bit()),
+                        sta + ap + monitor <= 3 && channels <= 2
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
