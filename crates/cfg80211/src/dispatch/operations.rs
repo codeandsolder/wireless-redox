@@ -324,6 +324,8 @@ pub enum Operation<'a> {
     GetScan(Target),
     /// Split authentication.
     Authenticate(station::Connect<'a>),
+    /// Reference local-state-only authentication is a synchronous no-op.
+    AuthenticateLocal(Target),
     /// Split association.
     Associate(station::Connect<'a>),
     /// Combined connection.
@@ -628,9 +630,12 @@ fn mlme_operation<'a, P: ProfileSource>(
     let cmd = attrs.header().command();
     Ok(Some(match cmd {
         u::NL80211_CMD_AUTHENTICATE | u::NL80211_CMD_ASSOCIATE | u::NL80211_CMD_CONNECT => {
-            station::owner(context, state)?;
             let mlo = common(registry, context, id)?.mlo_roles & t.interface.spec.role.bit() != 0;
             let p = station::connect(attrs, t, limits, mlo)?;
+            if cmd == u::NL80211_CMD_AUTHENTICATE && p.local_state_change {
+                return Ok(Some(Operation::AuthenticateLocal(t)));
+            }
+            station::owner(context, state)?;
             match cmd {
                 u::NL80211_CMD_AUTHENTICATE => Operation::Authenticate(p),
                 u::NL80211_CMD_ASSOCIATE => Operation::Associate(p),

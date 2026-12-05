@@ -653,12 +653,17 @@ fn station_and_endpoint_reservations() -> TestResult {
         },
     );
     checked(native.up())?;
+    let mut slots = [bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?;
+    let hold = checked(cache.select(request.bss, 0, |_| true))?;
     let (binding, _effect) = checked(owners::connect(
         &registry,
         ctx.socket,
         &mut native,
         &request,
         &owners::Selected {
+            bss: &hold,
             topology,
             peer: NS,
             authentication: mlme::AuthOwner::Open,

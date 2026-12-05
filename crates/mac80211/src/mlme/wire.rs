@@ -55,9 +55,7 @@ impl<'a> Auth<'a> {
     /// Whether the original extra data already supplies a Multi-Link element.
     #[must_use = "preserve the existing negotiated Multi-Link element"]
     pub fn has_multi_link(self) -> bool {
-        Elements::new(self.data)
-            .map_while(Result::ok)
-            .any(|ie| ie.id == ElementId::Extension(107))
+        has_multi_link(self.data)
     }
 
     /// Encapsulated EAPOL length for 802.1X; zero for other algorithms.
@@ -93,6 +91,14 @@ impl<'a> Auth<'a> {
         data.copy_from_slice(self.data);
         dst.get_mut(..6 + self.data.len()).ok_or(Error::Capacity)
     }
+}
+
+/// Whether a checked IE stream supplies a Multi-Link element.
+#[must_use = "preserve the original negotiated Multi-Link element"]
+pub fn has_multi_link(ies: &[u8]) -> bool {
+    Elements::new(ies)
+        .map_while(Result::ok)
+        .any(|ie| ie.id == ElementId::Extension(107))
 }
 
 /// Association request's fixed fields, plus the already negotiated/configured

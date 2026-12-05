@@ -39,6 +39,13 @@ impl Algorithm {
         matches!(self.0, 0..=6 | 8 | 9 | 128)
     }
 
+    /// Algorithms with an implemented split userspace transport.
+    /// Legacy WEP challenge encryption is not a qualified split transport.
+    #[must_use = "do not advertise unsupported authentication exchanges"]
+    pub const fn split_supported(self) -> bool {
+        matches!(self.0, 2..=6 | 8 | 9 | 128)
+    }
+
     /// Open authentication needs no userspace cryptographic continuation.
     #[must_use = "select the appropriate authentication owner"]
     pub const fn native_open(self) -> bool {

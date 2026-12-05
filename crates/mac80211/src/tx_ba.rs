@@ -660,6 +660,16 @@ impl Session {
         Ok(())
     }
 
+    /// Current host BA negotiation/agreement identity, even with no timer
+    /// or queued traffic. Route recipient DELBA using the original peer/link.
+    #[must_use = "route RX actions to the exact agreement"]
+    pub const fn current(&self) -> Option<SessionId> {
+        match self.phase {
+            Phase::Idle | Phase::Closed => None,
+            _ => Some(self.id),
+        }
+    }
+
     /// Next timer deadline and generation; schedule none during stop/idle.
     #[must_use = "schedule or cancel the timer"]
     pub fn deadline(&self) -> Option<(SessionId, u64)> {
