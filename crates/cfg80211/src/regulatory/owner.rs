@@ -3,7 +3,9 @@
 
 use core::num::NonZeroU64;
 
+mod retune;
 mod storage;
+pub use retune::RetuneId;
 use storage::State;
 pub use storage::{Authority, History, Resources, StartError};
 use wireless_ieee80211::channel::{Band, Channel};
@@ -11,7 +13,7 @@ use wireless_ieee80211::channel::{Band, Channel};
 use super::geometry::{ChannelDef, Error, Width};
 use super::policy::{
     Admission, DfsRegion, NetworkEvidence, Operation, Policy, PolicyProvider, PowerClass,
-    RadioChannel, Request, Restrictions,
+    RadioChannel, Request, Resolved, Restrictions,
 };
 
 /// DFS availability of a physical subchannel. Time is monotonic milliseconds
@@ -227,6 +229,27 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// Whether this live grant is an expiry-only extension of the original
+    /// configuration. Hardware constraints, operation, identity and tuning
+    /// must remain identical. This comparison alone is not live admission.
+    #[must_use = "do not reuse hardware configuration across changed RF authority"]
+    pub fn extends(&self, original: &Self) -> bool {
+        self.ticket == original.ticket
+            && self.context == original.context
+            && self.request
+                == Request {
+                    expires_ms: self.request.expires_ms,
+                    ..original.request
+                }
+            && self.admission
+                == Admission {
+                    expires_ms: self.admission.expires_ms,
+                    ..original.admission
+                }
+            && self.request.expires_ms >= original.request.expires_ms
+            && self.admission.expires_ms >= original.admission.expires_ms
+    }
+
     /// Detector requirements for this producer, not for passive reception or
     /// associated client TX. The inventory adapter maps these typed values
     /// to its normalized interface-combination capability masks.
@@ -260,6 +283,12 @@ pub struct Owner<'storage, P> {
 }
 
 impl<P: PolicyProvider> Owner<'_, P> {
+    /// Exact physical radio incarnation for prospective resource selection.
+    #[must_use = "match the qualified physical member before reservation"]
+    pub const fn radio(&self) -> NonZeroU64 {
+        self.state.identity.radio
+    }
+
     const fn advance(&mut self, now: u64) -> Result<(), Error> {
         if now < self.state.identity.now {
             return Err(Error::Time);
@@ -447,14 +476,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
         Ok(())
     }
 
-    /// Reserve an RF operation after intersecting all independent policy
-    /// sources and the current DFS/network/AFC state. No hardware is
-    /// published by this method. The caller must program the returned
-    /// limits and serialize publication with revocation.
-    /// # Errors
-    /// Incompatible context, policy, evidence, DFS, expiry or capacity.
-    pub fn request(&mut self, request: Request, now: u64) -> Result<Grant, Error> {
-        self.advance(now)?;
+    fn resolve_request(&self, request: Request, now: u64) -> Result<Resolved, Error> {
         if self.state.closed || !self.state.policy_open {
             return Err(Error::Policy);
         }
@@ -468,8 +490,22 @@ impl<P: PolicyProvider> Owner<'_, P> {
         }
         let policy = self.state.policy.policy();
         let resolved = policy.resolve(request, now)?;
-        let nop_ms = policy.nop_ms;
         self.check_dfs(request, resolved.dfs_mask)?;
+        Ok(resolved)
+    }
+
+    /// Reserve an RF operation after intersecting all independent policy
+    /// sources and the current DFS/network/AFC state. No hardware is
+    /// published by this method. The caller must program the returned
+    /// limits and serialize publication with revocation.
+    /// # Errors
+    /// Incompatible context, policy, evidence, DFS, expiry or capacity.
+    pub fn request(&mut self, request: Request, now: u64) -> Result<Grant, Error> {
+        self.advance(now)?;
+        if self.state.retune.is_some() {
+            return Err(Error::Busy);
+        }
+        let resolved = self.resolve_request(request, now)?;
         let mut context = None;
         for active in self.grants.iter().filter_map(|slot| slot.0.as_ref()) {
             if !active.live(now)
@@ -482,6 +518,16 @@ impl<P: PolicyProvider> Owner<'_, P> {
             }
             context = Some(active.grant.context);
         }
+        self.allocate_grant(request, resolved, context)
+    }
+
+    fn allocate_grant(
+        &mut self,
+        request: Request,
+        resolved: Resolved,
+        context: Option<Context>,
+    ) -> Result<Grant, Error> {
+        let nop_ms = self.state.policy.policy().nop_ms;
         let index = self
             .grants
             .iter()
@@ -523,7 +569,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
     pub fn validate(&mut self, ticket: Ticket, transmit: bool, now: u64) -> Result<&Grant, Error> {
         self.advance(now)?;
         let record = self.record(ticket)?;
-        if !record.live(now) || !self.state.policy_open || self.state.closed {
+        if !self.admissible(record, now) {
             return Err(Error::Stale);
         }
         if transmit {
@@ -549,7 +595,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
     pub fn monitor_started(&mut self, ticket: Ticket, now: u64) -> Result<(), Error> {
         self.advance(now)?;
         let record = self.record(ticket)?;
-        if !record.live(now) || record.monitoring() {
+        if !self.admissible(record, now) || record.monitoring() {
             return Err(Error::Stale);
         }
         if !matches!(record.grant.request.operation, Operation::Initiate(_)) || record.dfs_mask == 0
@@ -568,10 +614,11 @@ impl<P: PolicyProvider> Owner<'_, P> {
     /// Wrong ticket/state or insufficient remaining policy lifetime.
     pub fn cac_started(&mut self, ticket: Ticket, now: u64) -> Result<(), Error> {
         self.advance(now)?;
-        let record = self.record_mut(ticket)?;
-        if !record.live(now) || record.cac != CacState::Reserved {
+        let record = self.record(ticket)?;
+        if !self.admissible(record, now) || record.cac != CacState::Reserved {
             return Err(Error::Stale);
         }
+        let record = self.record_mut(ticket)?;
         if now
             .checked_add(u64::from(record.grant.admission.cac_ms))
             .is_none_or(|end| end >= record.grant.admission.expires_ms)
@@ -595,7 +642,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
     ) -> Result<(), Error> {
         self.advance(now)?;
         let record = self.record(ticket)?;
-        if !record.live(now) {
+        if !self.admissible(record, now) {
             return Err(Error::Stale);
         }
         let CacState::Started(started) = record.cac else {
@@ -625,6 +672,13 @@ impl<P: PolicyProvider> Owner<'_, P> {
     pub fn radar(&mut self, ticket: Ticket, now: u64) -> Result<(), Error> {
         self.advance(now)?;
         let record = self.record(ticket)?;
+        if self
+            .state
+            .retune
+            .is_some_and(|change| change.prospective(record) && !change.armed())
+        {
+            return Err(Error::Stale);
+        }
         let coverage = record.coverage();
         if coverage.mask == 0 {
             return Err(Error::Dfs);
@@ -778,11 +832,14 @@ impl<P: PolicyProvider> Owner<'_, P> {
     /// Time rollback.
     pub fn retiring(&mut self, now: u64) -> Result<impl Iterator<Item = Ticket> + '_, Error> {
         self.advance(now)?;
+        let retune = self.state.retune;
         Ok(self
             .grants
             .iter()
             .filter_map(|slot| slot.0.as_ref())
-            .filter(move |record| !record.live(now))
+            .filter(move |record| {
+                !record.live(now) || retune.is_some_and(|change| change.retiring(record))
+            })
             .map(|record| record.grant.ticket))
     }
 
@@ -794,27 +851,31 @@ impl<P: PolicyProvider> Owner<'_, P> {
     pub fn renew(&mut self, ticket: Ticket, expires_ms: u64, now: u64) -> Result<&Grant, Error> {
         self.advance(now)?;
         let record = self.record(ticket)?;
-        if !record.live(now) || !self.state.policy_open || self.state.closed {
+        if !self.admissible(record, now) {
             return Err(Error::Stale);
         }
         let request = Request {
             expires_ms,
             ..record.grant.request
         };
-        let resolved = self.state.policy.policy().resolve(request, now)?;
-        let record = self.record_mut(ticket)?;
-        if resolved.admission.expires_ms < record.grant.admission.expires_ms {
+        let resolved = self.resolve_request(request, now)?;
+        let replacement = Grant {
+            request,
+            admission: resolved.admission,
+            ..record.grant
+        };
+        if !replacement.extends(&record.grant) || resolved.dfs_mask != record.dfs_mask {
             return Err(Error::Evidence);
         }
-        record.grant.request = request;
-        record.grant.admission = resolved.admission;
+        let record = self.record_mut(ticket)?;
+        record.grant = replacement;
         Ok(&record.grant)
     }
 
     /// Whether all RF producers have returned their exact owners.
     #[must_use = "do not release radio resources until all producers drain"]
     pub fn drained(&self) -> bool {
-        self.grants.iter().all(|slot| slot.0.is_none())
+        self.state.retune.is_none() && self.grants.iter().all(|slot| slot.0.is_none())
     }
 }
 

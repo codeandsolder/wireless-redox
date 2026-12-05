@@ -12,6 +12,7 @@ pub mod link_reconfiguration;
 pub mod mlme;
 pub mod pmf;
 pub mod reorder;
+pub mod runtime;
 pub mod service_policy;
 
 pub mod rx_assembly;

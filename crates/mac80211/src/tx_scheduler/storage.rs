@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Caller-allocated storage and opaque incarnation-qualified identities.
 
-use super::{Ac, Limits, effective_deficit};
+use super::{Ac, BaState, Limits, effective_deficit};
+use crate::tx_ba::DialogTokens;
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ieee80211::qos::Tid;
 
@@ -15,6 +16,27 @@ pub(super) struct Identity {
 /// Station or interface incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OwnerId(pub(super) Identity);
+
+/// Peer-wide BA sequence domain, independent of any physical link or FIFO.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BaDomain {
+    pub(super) owner: OwnerId,
+    pub(super) tid: Tid,
+}
+
+impl BaDomain {
+    /// Original scheduler peer owner.
+    #[must_use = "retain the peer incarnation across link retirement"]
+    pub const fn owner(self) -> OwnerId {
+        self.owner
+    }
+
+    /// Shared traffic identifier.
+    #[must_use = "route callbacks to the same TID"]
+    pub const fn tid(self) -> Tid {
+        self.tid
+    }
+}
 
 /// TX queue incarnation, independent of station/link numeric reuse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,15 +87,25 @@ pub enum Traffic {
     Data(Tid),
     /// Non-QoS data.
     NonQos,
+    /// Negotiated control-port data, independent of ordinary data admission.
+    /// None is non-QoS; Some is the actual WMM-classified TID.
+    ControlPort(Option<Tid>),
     /// Management traffic (requires driver qualification).
     Management,
 }
 
 impl Traffic {
+    pub(super) const fn tid(self) -> Option<Tid> {
+        match self {
+            Self::Data(tid) | Self::ControlPort(Some(tid)) => Some(tid),
+            _ => None,
+        }
+    }
+
     pub(super) const fn ac(self, kind: OwnerKind) -> Ac {
         match (self, kind) {
             (Self::Management, _) => Ac::Voice,
-            (Self::Data(tid), OwnerKind::Peer) => Ac::from_tid(tid),
+            (Self::Data(tid) | Self::ControlPort(Some(tid)), OwnerKind::Peer) => Ac::from_tid(tid),
             _ => Ac::BestEffort,
         }
     }
@@ -107,6 +139,8 @@ pub enum StopReason {
     Flush = 16,
     /// Device recovery.
     Recovery = 32,
+    /// MLME controlled-port or association admission.
+    Authorization = 64,
 }
 
 /// Per-owner AC accounting snapshot.
@@ -149,10 +183,13 @@ impl Airtime {
 pub struct OwnerSlot {
     pub(super) id: Option<OwnerId>,
     pub(super) kind: OwnerKind,
+    pub(super) peer_lifetime: Option<NonZeroU64>,
     pub(super) closing: bool,
     pub(super) weight: u16,
     pub(super) airtime: [Airtime; 4],
     pub(super) limits: Option<[Limits; 4]>,
+    pub(super) ba: [Option<BaState>; 8],
+    pub(super) tokens: DialogTokens,
 }
 
 /// Storage for one TXQ, allocated in process context.

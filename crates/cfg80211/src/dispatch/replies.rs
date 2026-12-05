@@ -9,6 +9,9 @@ use crate::{
 };
 use core::num::NonZeroU32;
 
+mod control_port;
+pub use control_port::{ControlRx, ControlStatus};
+
 mod mlme;
 pub use mlme::{
     ConnectStatus, ConnectedLink, Connection, ConnectionOutcome, ExternalAuth, Fils, FrameEvent,

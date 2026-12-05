@@ -8,7 +8,7 @@
 // Copyright 2007-2010 Intel Corporation
 // Copyright 2015-2017 Intel Deutschland GmbH
 // Copyright 2018-2026 Intel Corporation
-//! Per-link/TID transmit Block Ack ownership.
+//! Peer/TID transmit Block Ack ownership.
 //!
 //! The peer owner serializes events
 //! and executes returned effects in order, outside hot-path locks. The TXQ
@@ -84,8 +84,8 @@ pub struct SessionId {
 }
 
 impl SessionId {
-    /// Unique link lifetime supplied by the owning peer registry.
-    #[must_use = "route callbacks to their exact link lifetime"]
+    /// Unique peer lifetime shared by its admitted links.
+    #[must_use = "route callbacks to their exact peer lifetime"]
     pub const fn domain(self) -> NonZeroU64 {
         self.domain
     }
@@ -303,7 +303,7 @@ struct Stop {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
     Idle,
-    StartFence(u16),
+    StartFence(u16, u8),
     DriverStart(Request, u64),
     Negotiating {
         request: Request,
@@ -319,11 +319,22 @@ enum Phase {
     Closed,
 }
 
-/// One caller-owned link/TID state.
+/// Dialog token allocator for the entire peer, shared by every TID.
+#[derive(Debug, Default)]
+pub struct DialogTokens(u8);
+
+impl DialogTokens {
+    const fn next(&mut self) -> u8 {
+        self.0 = self.0.wrapping_add(1);
+        self.0
+    }
+}
+
+/// One caller-owned peer/TID state.
 ///
 /// Time is monotonic milliseconds modulo
 /// 2^64; all time intervals are shorter than half the clock range. Every
-/// instance must have a unique (link lifetime, TID) until all old producers
+/// instance must have a unique (peer lifetime, TID) until all old producers
 /// are joined. Dialog tokens wrap on air; wire responses cannot carry a host
 /// generation, so dispatch must also validate the current peer and link.
 #[derive(Debug)]
@@ -331,7 +342,6 @@ pub struct Session {
     id: SessionId,
     caps: Capabilities,
     phase: Phase,
-    token: u8,
     attempts: u8,
     last_request: u64,
 }
@@ -341,8 +351,8 @@ const fn due(now: u64, deadline: u64) -> bool {
 }
 
 impl Session {
-    /// Construct a fresh domain. The caller supplies a non-reused link lifetime.
-    #[must_use = "retain the session for the entire link lifetime"]
+    /// Construct a fresh domain. The caller supplies a non-reused peer lifetime.
+    #[must_use = "retain the session for the entire peer lifetime"]
     pub const fn new(domain: NonZeroU64, tid: Tid, caps: Capabilities) -> Self {
         Self {
             id: SessionId {
@@ -352,7 +362,6 @@ impl Session {
             },
             caps,
             phase: Phase::Idle,
-            token: 0,
             attempts: 0,
             last_request: 0,
         }
@@ -364,7 +373,13 @@ impl Session {
     ///
     /// # Errors
     /// Unsupported, blocked, busy, retry-limited or generation exhausted.
-    pub fn begin(&mut self, admitted: bool, timeout_tu: u16, now: u64) -> Result<Effect, Error> {
+    pub fn begin(
+        &mut self,
+        admitted: bool,
+        timeout_tu: u16,
+        now: u64,
+        tokens: &mut DialogTokens,
+    ) -> Result<Effect, Error> {
         if self.caps.owner != Owner::Host || self.id.tid.get() >= 8 {
             return Err(Error::Unsupported);
         }
@@ -381,8 +396,7 @@ impl Session {
             return Err(Error::Busy);
         }
         self.id.generation = self.id.generation.checked_add(1).ok_or(Error::Exhausted)?;
-        self.token = self.token.wrapping_add(1);
-        self.phase = Phase::StartFence(timeout_tu);
+        self.phase = Phase::StartFence(timeout_tu, tokens.next());
         Ok(Effect::FenceStart(self.id))
     }
 
@@ -405,14 +419,14 @@ impl Session {
         now: u64,
     ) -> Result<Effect, Error> {
         self.check(id)?;
-        let Phase::StartFence(timeout_tu) = self.phase else {
+        let Phase::StartFence(timeout_tu, token) = self.phase else {
             return Err(Error::Stale);
         };
         self.phase = Phase::DriverStart(
             Request {
                 id,
                 caps: self.caps,
-                token: self.token,
+                token,
                 start: sequence,
                 timeout_tu,
             },
@@ -721,7 +735,7 @@ impl Session {
         let destroy = reason == StopReason::Destroy;
         let (driver_owned, sent) = match self.phase {
             Phase::Idle if destroy => (false, false),
-            Phase::StartFence(_) => (false, false),
+            Phase::StartFence(..) => (false, false),
             Phase::DriverStart(..) => (true, false),
             Phase::Negotiating { sent, .. } => (true, sent),
             Phase::Enable(..) | Phase::Active(..) => (true, true),

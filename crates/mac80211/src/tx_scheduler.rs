@@ -17,16 +17,24 @@ mod storage;
 
 pub use policy::{Ac, Limits, Policy, Priority, Wmm, effective_deficit, estimate_us};
 pub use storage::{
-    Airtime, Dispatch, OwnerId, OwnerKind, OwnerSlot, PacketSlot, QueueId, QueueKey, QueueSlot,
-    Receipt, StopReason, Ticket, Traffic,
+    Airtime, BaDomain, Dispatch, OwnerId, OwnerKind, OwnerSlot, PacketSlot, QueueId, QueueKey,
+    QueueSlot, Receipt, StopReason, Ticket, Traffic,
 };
 
+use crate::tx_ba::{self, TxDisposition};
 use core::{
     marker::PhantomData,
     num::{NonZeroU16, NonZeroU64},
     ops::DerefMut,
 };
 use storage::{Flight, FlightPhase, Identity, PacketState};
+
+/// One BA owner resides in its peer/TID, independent of link queues.
+#[derive(Debug)]
+pub(crate) struct BaState {
+    pub(crate) session: tx_ba::Session,
+    pub(crate) delba: Option<(tx_ba::SessionId, tx_ba::Delba)>,
+}
 
 /// State or resource failure without transferring packet ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -264,6 +272,26 @@ where
     /// # Errors
     /// Full or Exhausted when the arena or identity space is exhausted.
     pub fn add_owner(&mut self, kind: OwnerKind) -> Result<OwnerId, Error> {
+        self.register_owner(kind, None)
+    }
+
+    /// Register the actual native peer incarnation exactly once.
+    pub(crate) fn add_peer(&mut self, lifetime: NonZeroU64) -> Result<OwnerId, Error> {
+        if self
+            .owners
+            .iter()
+            .any(|slot| slot.peer_lifetime == Some(lifetime))
+        {
+            return Err(Error::Duplicate);
+        }
+        self.register_owner(OwnerKind::Peer, Some(lifetime))
+    }
+
+    fn register_owner(
+        &mut self,
+        kind: OwnerKind,
+        peer_lifetime: Option<NonZeroU64>,
+    ) -> Result<OwnerId, Error> {
         let index = self
             .owners
             .iter()
@@ -273,10 +301,11 @@ where
         self.owners[index] = OwnerSlot {
             id: Some(id),
             kind,
+            peer_lifetime,
             closing: false,
             weight: self.policy.weight.get(),
             airtime: [Airtime::new(self.policy.weight); 4],
-            limits: None,
+            ..OwnerSlot::default()
         };
         Ok(id)
     }
@@ -322,14 +351,177 @@ where
             .iter()
             .position(|slot| slot.id.is_none())
             .ok_or(Error::Full)?;
+        let stops = match Self::disposition(&self.owners[owner], key) {
+            TxDisposition::Closed => return Err(Error::Stopped),
+            TxDisposition::Held => StopReason::Aggregation as u8,
+            _ => 0,
+        };
         let id = QueueId(self.identity(index)?);
         self.queues[index] = QueueSlot {
             id: Some(id),
             key: Some(key),
             ac: Some(key.traffic.ac(self.owners[owner].kind)),
+            stops,
             ..QueueSlot::default()
         };
         Ok(id)
+    }
+
+    fn same_tid(domain: BaDomain, key: QueueKey) -> bool {
+        domain.owner == key.owner && key.traffic.tid() == Some(domain.tid)
+    }
+
+    fn domain_for(key: QueueKey) -> Result<BaDomain, Error> {
+        let tid = key
+            .traffic
+            .tid()
+            .filter(|tid| tid.get() < 8)
+            .ok_or(Error::Invalid)?;
+        Ok(BaDomain {
+            owner: key.owner,
+            tid,
+        })
+    }
+
+    pub(crate) fn register_ba(
+        &mut self,
+        id: QueueId,
+        caps: tx_ba::Capabilities,
+    ) -> Result<BaDomain, Error> {
+        let index = self.queue_index(id)?;
+        let key = self.key(id)?;
+        if !matches!(key.traffic, Traffic::Data(_)) {
+            return Err(Error::Invalid);
+        }
+        let domain = Self::domain_for(key)?;
+        let owner = self.owner_index(domain.owner)?;
+        let slot = &self.owners[owner];
+        let peer = slot.peer_lifetime.ok_or(Error::Invalid)?;
+        if slot.closing || self.queues[index].closing {
+            return Err(Error::Stopped);
+        }
+        if slot.ba[usize::from(domain.tid.get())].is_some() {
+            return Err(Error::Duplicate);
+        }
+        self.ba_fenced(domain)?;
+        self.owners[owner].ba[usize::from(domain.tid.get())] = Some(BaState {
+            session: tx_ba::Session::new(peer, domain.tid, caps),
+            delba: None,
+        });
+        Ok(domain)
+    }
+
+    pub(crate) fn ba_domain(&self, id: QueueId) -> Result<BaDomain, Error> {
+        let domain = Self::domain_for(self.key(id)?)?;
+        self.ba(domain)?;
+        Ok(domain)
+    }
+
+    pub(crate) fn ba_domains(
+        &self,
+        owner: OwnerId,
+    ) -> Result<impl Iterator<Item = BaDomain> + '_, Error> {
+        let slot = &self.owners[self.owner_index(owner)?];
+        Ok(slot.ba.iter().enumerate().filter_map(move |(i, state)| {
+            state.as_ref()?;
+            Some(BaDomain {
+                owner,
+                tid: wireless_ieee80211::qos::Tid::new(u8::try_from(i).ok()?)?,
+            })
+        }))
+    }
+
+    pub(crate) fn ba(&self, domain: BaDomain) -> Result<&BaState, Error> {
+        self.owners[self.owner_index(domain.owner)?]
+            .ba
+            .get(usize::from(domain.tid.get()))
+            .and_then(Option::as_ref)
+            .ok_or(Error::Stale)
+    }
+
+    pub(crate) fn ba_mut(&mut self, domain: BaDomain) -> Result<&mut BaState, Error> {
+        let owner = self.owner_index(domain.owner)?;
+        self.owners[owner]
+            .ba
+            .get_mut(usize::from(domain.tid.get()))
+            .and_then(Option::as_mut)
+            .ok_or(Error::Stale)
+    }
+
+    pub(crate) fn ba_begin(
+        &mut self,
+        domain: BaDomain,
+    ) -> Result<(&mut BaState, &mut tx_ba::DialogTokens), Error> {
+        let owner = self.owner_index(domain.owner)?;
+        let slot = &mut self.owners[owner];
+        if slot.closing {
+            return Err(Error::Stopped);
+        }
+        let ba = slot
+            .ba
+            .get_mut(usize::from(domain.tid.get()))
+            .and_then(Option::as_mut)
+            .ok_or(Error::Stale)?;
+        Ok((ba, &mut slot.tokens))
+    }
+
+    pub(crate) fn ba_fenced(&self, domain: BaDomain) -> Result<(), Error> {
+        self.owner_index(domain.owner)?;
+        if self.queues.iter().any(|slot| {
+            slot.key.is_some_and(|key| Self::same_tid(domain, key))
+                && (slot.selected || slot.outstanding != 0)
+        }) {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ba_gate(
+        &mut self,
+        domain: BaDomain,
+        stop: bool,
+        close: bool,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.ba(domain)?;
+        for index in 0..self.queues.len() {
+            if self.queues[index]
+                .key
+                .is_some_and(|key| Self::same_tid(domain, key))
+                && let Some(queue) = self.queues[index].id
+            {
+                if close {
+                    self.close_queue(queue)?;
+                } else {
+                    self.stop_queue(queue, StopReason::Aggregation, stop, now)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn disposition(owner: &OwnerSlot, key: QueueKey) -> TxDisposition {
+        let Some(ba) = key
+            .traffic
+            .tid()
+            .and_then(|tid| owner.ba.get(usize::from(tid.get())))
+            .and_then(Option::as_ref)
+        else {
+            return TxDisposition::Legacy;
+        };
+        if ba.delba.is_some() {
+            return TxDisposition::Held;
+        }
+        ba.session.disposition(true)
+    }
+
+    /// Negotiated peer/TID aggregation owner; constant-time publication check.
+    pub(crate) fn ba_disposition(&self, id: QueueId) -> Result<TxDisposition, Error> {
+        let key = self.key(id)?;
+        Ok(Self::disposition(
+            &self.owners[self.owner_index(key.owner)?],
+            key,
+        ))
     }
 
     /// Retrieve the queue's owner, link and TID.
@@ -338,6 +530,37 @@ where
     /// Stale if the queue no longer exists.
     pub fn key(&self, id: QueueId) -> Result<QueueKey, Error> {
         self.queues[self.queue_index(id)?].key.ok_or(Error::Stale)
+    }
+
+    /// Enumerate exact registered queues for one owner, including closed ones.
+    ///
+    /// # Errors
+    /// Stale owner.
+    pub fn owner_queues(&self, id: OwnerId) -> Result<impl Iterator<Item = QueueId> + '_, Error> {
+        self.owner_index(id)?;
+        Ok(self
+            .queues
+            .iter()
+            .filter_map(move |slot| slot.key.filter(|key| key.owner == id).and(slot.id)))
+    }
+
+    /// Borrow the original queued head for qualified route validation.
+    ///
+    /// # Errors
+    /// Stale or empty queue.
+    pub(crate) fn head(&self, id: QueueId) -> Result<&P, Error> {
+        let slot = self.queues[self.queue_index(id)?]
+            .first
+            .ok_or(Error::Empty)?;
+        match &self.packets[slot].state {
+            PacketState::Queued(packet) => Ok(packet),
+            _ => Err(Error::Stale),
+        }
+    }
+
+    /// Recover the queue bound to an exact unarmed reservation.
+    pub(crate) fn reserved_queue(&self, ticket: Ticket) -> Result<QueueId, Error> {
+        Ok(self.flight(ticket, FlightPhase::Reserved)?.queue)
     }
 
     /// Queue occupancy and stop state.
@@ -838,11 +1061,22 @@ where
     /// # Errors
     /// First invalid, duplicate, stale or stopped publication in the batch.
     pub fn arm_batch(&mut self, receipts: &[Receipt]) -> Result<(), Error> {
-        for (index, &receipt) in receipts.iter().enumerate() {
+        self.arm_batch_by(receipts, |receipt| *receipt)
+    }
+
+    /// Arm immutable physical metadata without a second receipt array.
+    pub(crate) fn arm_batch_by<R>(
+        &mut self,
+        items: &[R],
+        receipt_of: impl Fn(&R) -> Receipt,
+    ) -> Result<(), Error> {
+        for (index, item) in items.iter().enumerate() {
+            let receipt = receipt_of(item);
             if let Err(error) = self.validate_publication(receipt) {
                 // All entries in this prefix are distinct and were marked
                 // by this call. No caller can observe its temporary phases.
-                for armed in &receipts[..index] {
+                for item in &items[..index] {
+                    let armed = receipt_of(item);
                     if let PacketState::Flight(flight) =
                         &mut self.packets[armed.ticket.0.index].state
                     {
@@ -857,7 +1091,8 @@ where
         }
         // Every entry is validated, marked, and still uniquely owned by
         // this serialization domain. Commit the attempts only now.
-        for receipt in receipts {
+        for item in items {
+            let receipt = receipt_of(item);
             if let PacketState::Flight(flight) = &mut self.packets[receipt.ticket.0.index].state {
                 flight.attempt = receipt.attempt.get();
             }
@@ -1071,6 +1306,9 @@ where
     pub fn retire_owner(&mut self, id: OwnerId) -> Result<(), Error> {
         let index = self.owner_index(id)?;
         if !self.owners[index].closing
+            || self.owners[index].ba.iter().flatten().any(|ba| {
+                ba.session.disposition(false) != TxDisposition::Closed || ba.delba.is_some()
+            })
             || self
                 .queues
                 .iter()

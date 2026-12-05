@@ -361,6 +361,6 @@ mod kat;
 // Both diagnostic composites link their own copy. Production owners never
 // run this routine during packet processing or hardware initialization.
 #[unsafe(no_mangle)]
-pub extern "C" fn wireless_redox_crypto_probe() -> i32 {
+pub(crate) extern "C" fn wireless_redox_crypto_probe() -> i32 {
     kat::known_answers().map_or_else(|error| error.to_errno(), |()| 0)
 }

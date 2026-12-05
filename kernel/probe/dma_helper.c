@@ -231,6 +231,35 @@ int wireless_redox_rx_skb_enqueue(struct sk_buff *skb, struct net_device *dev,
 	return netif_rx(skb);
 }
 
+struct sk_buff *wireless_redox_host_control_skb(const u8 *header,
+                                               const u8 *payload, u32 len);
+int wireless_redox_host_skb_header(const struct sk_buff *packet, u8 *header);
+
+/* Copy the borrowed control request directly into its one original skb. */
+struct sk_buff *wireless_redox_host_control_skb(const u8 *header,
+                                               const u8 *payload, u32 len)
+{
+	struct sk_buff *skb;
+
+	if (len > U16_MAX - ETH_HLEN)
+		return NULL;
+	skb = alloc_skb(NET_IP_ALIGN + ETH_HLEN + len, GFP_KERNEL);
+	if (!skb)
+		return NULL;
+	skb_reserve(skb, NET_IP_ALIGN);
+	skb_put_data(skb, header, ETH_HLEN);
+	skb_put_data(skb, payload, len);
+	skb_reset_mac_header(skb);
+	skb_set_network_header(skb, ETH_HLEN);
+	skb->protocol = ((struct ethhdr *)skb->data)->h_proto;
+	return skb;
+}
+
+int wireless_redox_host_skb_header(const struct sk_buff *packet, u8 *header)
+{
+	return skb_copy_bits(packet, 0, header, ETH_HLEN);
+}
+
 u32 wireless_redox_skb_length(const struct sk_buff *packet);
 int wireless_redox_host_skb_prepare(struct sk_buff *packet, struct sk_buff **output);
 

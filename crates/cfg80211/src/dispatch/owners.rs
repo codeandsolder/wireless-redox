@@ -18,7 +18,7 @@ use crate::{
 use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 use wireless_mac80211::{ap as mac_ap, mlme};
 
-fn live<P: ProfileSource>(
+pub(crate) fn live<P: ProfileSource>(
     registry: &Registry<'_, P>,
     socket: Socket,
     target: Target,
@@ -179,13 +179,13 @@ impl<T> ScanLane<T> {
         &mut self,
         registry: &Registry<'_, P>,
         socket: Socket,
-        request: super::scan::Scan<'_>,
+        target: Target,
         owner: T,
     ) -> core::result::Result<scan::Ticket, (Error, T)> {
-        if request.target.id().wiphy() != self.wiphy {
+        if target.id().wiphy() != self.wiphy {
             return Err((Error::STALE, owner));
         }
-        let active = match live(registry, socket, request.target) {
+        let active = match live(registry, socket, target) {
             Ok(a) => a,
             Err(e) => return Err((e, owner)),
         };
@@ -219,6 +219,12 @@ impl<T> ScanLane<T> {
             return Err(Error::NO_ENTRY);
         }
         Ok(self.owner.abort(activation))
+    }
+
+    /// Original retained request, including during cancellation.
+    #[must_use = "qualify the exact retained scan work"]
+    pub fn request(&self, ticket: scan::Ticket) -> Option<&T> {
+        self.owner.request(ticket)
     }
 
     /// Producer cancellation state, checked before each subsequent RF batch.
@@ -264,7 +270,7 @@ impl<T> ScanLane<T> {
     }
 }
 
-const fn mlme_error(error: mlme::Error) -> Error {
+pub(crate) const fn mlme_error(error: mlme::Error) -> Error {
     match error {
         mlme::Error::Down => Error::DOWN,
         mlme::Error::Busy => Error::BUSY,
@@ -295,10 +301,7 @@ fn selected(request: &station::Connect<'_>, topology: &mlme::topology::Target) -
 }
 
 fn security(request: &station::Connect<'_>) -> mlme::Security {
-    if request.crypto.port.controlled
-        || request.crypto.privacy
-        || request.crypto.akms.iter().next().is_some()
-    {
+    if request.crypto.requires_authorization() {
         mlme::Security::Controlled
     } else {
         mlme::Security::Open
@@ -414,10 +417,22 @@ pub fn connect<P: ProfileSource>(
         {
             return Err(Error::INVALID);
         }
-    } else if matches!(selection.authentication, mlme::AuthOwner::External(_))
-        && !(request.socket_owner && request.external_auth)
-    {
-        return Err(Error::INVALID);
+    } else {
+        if let Some(auth) = request.auth {
+            let algorithm = station::algorithm_from_uapi(auth)?;
+            match selection.authentication {
+                mlme::AuthOwner::Open if !algorithm.native_open() => return Err(Error::INVALID),
+                mlme::AuthOwner::External(actual) if actual != algorithm => {
+                    return Err(Error::INVALID);
+                }
+                _ => (),
+            }
+        }
+        if matches!(selection.authentication, mlme::AuthOwner::External(_))
+            && !(request.socket_owner && request.external_auth)
+        {
+            return Err(Error::INVALID);
+        }
     }
     let ssid = mlme::Ssid::new(request.bss.ssid).ok_or(Error::INVALID)?;
     let native = mlme::Request {
@@ -673,7 +688,7 @@ pub fn external_auth<P: ProfileSource>(
         .map_err(mlme_error)
 }
 
-const fn ap_error(error: mac_ap::Error) -> Error {
+pub(crate) const fn ap_error(error: mac_ap::Error) -> Error {
     match error {
         mac_ap::Error::State | mac_ap::Error::Busy => Error::BUSY,
         mac_ap::Error::Stale => Error::STALE,
@@ -769,7 +784,7 @@ pub fn link<P: ProfileSource>(
     Ok(activation)
 }
 
-const fn regulatory_error(error: regulatory::Error) -> Error {
+pub(crate) const fn regulatory_error(error: regulatory::Error) -> Error {
     match error {
         regulatory::Error::Geometry | regulatory::Error::Policy => Error::INVALID,
         regulatory::Error::Prohibited | regulatory::Error::Evidence => Error::PERMISSION,

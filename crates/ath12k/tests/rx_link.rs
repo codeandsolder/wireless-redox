@@ -1615,7 +1615,10 @@ fn verify_admission(
         local: [2, 1, 2, 3, 4, 5],
         four_address: false,
         direct_link_peer: false,
-        authorized: true,
+        port: wireless_mac80211::rx_data::Port {
+            authorized: true,
+            protocol: 0x888e,
+        },
         cleartext: Cleartext::Allowed,
     };
     let route = wireless_ath12k::rx_fragment::ReplayOwner::replay_slot(part.buffer.owner_mut())

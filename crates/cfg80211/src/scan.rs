@@ -174,6 +174,16 @@ impl<I: Copy + Eq, T> Owner<I, T> {
         self.active.as_ref().map(|active| active.ticket)
     }
 
+    /// Borrow the retained original request, including while cancellation
+    /// is pending. This does not authorize new physical work.
+    #[must_use = "correlate work to its retained request"]
+    pub fn request(&self, ticket: Ticket) -> Option<&T> {
+        self.active
+            .as_ref()
+            .filter(|active| active.ticket == ticket)
+            .map(|active| &active.request)
+    }
+
     /// Whether this operation remains live and was not canceled.
     #[must_use = "do not start new firmware batches for a canceled scan"]
     pub fn running(&self, ticket: Ticket) -> bool {

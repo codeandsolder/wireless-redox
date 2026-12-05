@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Read-only diagnostic inventory for a disposable kernel. Not a production
 //! frontend: no physical radios, interface mutations or firmware callbacks.
-use super::genl;
+use super::{genl, wireless_core};
 use core::{num::NonZeroU64, pin::Pin};
 use kernel::{
     alloc::{KBox, KVec, flags::GFP_KERNEL},
@@ -14,8 +14,7 @@ use wireless_cfg80211::{
         Qualified, ScanChannel, Socket, Target, replies,
     },
     inventory::{
-        Authority, FrequencyRange, Generations, Interface, InterfaceId, Link, ProfileSource, Radio,
-        Registry, Wiphy, WiphyId,
+        FrequencyRange, Generations, InterfaceId, ProfileSource, Radio, Registry, WiphyId,
         capability::{Combination, Common, Role},
     },
     nl80211::{Multicast, uapi as u},
@@ -68,17 +67,7 @@ impl ProfileSource for Profile {
     }
 }
 
-// KVec exposes its storage via DerefMut, not AsMut.
-struct Slots<T>(KVec<T>);
-
-impl<T> AsMut<[T]> for Slots<T> {
-    fn as_mut(&mut self) -> &mut [T] {
-        &mut self.0
-    }
-}
-
-type Inventory =
-    Authority<Profile, Slots<Option<Wiphy<Profile>>>, [Option<Interface>; 0], [Option<Link>; 0]>;
+type Inventory = wireless_core::Inventory<Profile>;
 
 struct State {
     inventory: Inventory,
@@ -97,12 +86,7 @@ fn driver_error(error: dispatch::Error) -> Error {
 impl Fixture {
     pub(super) fn new() -> Result<Self> {
         let namespace = genl::Net::initial()?.id();
-        let mut slots = KVec::with_capacity(COUNT, GFP_KERNEL)?;
-        for _ in 0..COUNT {
-            slots.push(None, GFP_KERNEL)?;
-        }
-        let mut inventory = Inventory::new(Generations::default(), Slots(slots), [], [])
-            .map_err(|error| driver_error(error.into()))?;
+        let mut inventory = wireless_core::inventory(Generations::default(), (COUNT, 0, 0))?;
         {
             let mut registry = inventory.registry();
             for index in 0..COUNT {
@@ -257,8 +241,18 @@ impl genl::Handler for Fixture {
         &self,
         request: &genl::Request<'_>,
         scratch: &mut genl::Scratch,
-    ) -> dispatch::Result<()> {
-        let socket = request.context().socket;
+    ) -> dispatch::Result<Option<NonZeroU64>> {
+        let (transport, retained) = request.retain()?;
+        let socket = transport.context.socket;
+        let header = wireless_cfg80211::nl80211::decoder::RequestHeader::parse(
+            retained.as_ref(),
+            transport.flags,
+            transport.features,
+        )?;
+        let _checked = header.validate(scratch.index_mut())?;
+        if retained.namespace().id() != socket.namespace {
+            return Err(dispatch::Error::STALE);
+        }
         let (accepted, event, stale) = {
             let mut state = self.state.lock();
             let mut registry = state.inventory.registry();
@@ -282,11 +276,11 @@ impl genl::Handler for Fixture {
         match accepted {
             Accepted::Protocol => {
                 let length = replies::protocol_features(genl::standalone_encoding(&mut output))?;
-                let net = request.namespace();
+                let net = retained.namespace();
                 let publisher = request.publisher();
                 if let Some(old) = stale {
                     let result = publisher.notify(
-                        Some(&net),
+                        Some(net),
                         replies::Event {
                             length,
                             destination: replies::Destination::Unicast(old),
@@ -301,7 +295,7 @@ impl genl::Handler for Fixture {
                 if let Some(id) = event {
                     let length = encode_wiphy(id, None, genl::standalone_encoding(&mut output))?;
                     publisher.notify(
-                        Some(&net),
+                        Some(net),
                         replies::Event {
                             length,
                             destination: replies::Destination::Multicast(
@@ -323,11 +317,12 @@ impl genl::Handler for Fixture {
                 }
                 .event(genl::standalone_encoding(&mut output))?;
                 publisher.notify(None, event, &output)?;
-                Ok(())
+                Ok(None)
             }
             Accepted::Wiphy(id) => {
                 let length = encode_wiphy(id, None, genl::standalone_encoding(&mut output))?;
-                request.reply(&output[..length])
+                request.reply(&output[..length])?;
+                Ok(None)
             }
         }
     }

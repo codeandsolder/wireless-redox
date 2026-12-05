@@ -136,6 +136,25 @@ impl<'a> Attributes<'a> {
         Ok(())
     }
 
+    /// Append one scatter-backed attribute directly into the output buffer.
+    /// No intermediate contiguous packet allocation is required.
+    ///
+    /// # Errors
+    /// Invalid wire length or insufficient remaining storage.
+    pub fn push_span(
+        &mut self,
+        kind: u16,
+        bytes: wireless_ieee80211::scatter::Span<'_>,
+    ) -> Result<(), Error> {
+        let mut output = self.reserve(kind, bytes.len())?;
+        for chunk in bytes.chunks() {
+            let (head, tail) = output.split_at_mut(chunk.len());
+            head.copy_from_slice(chunk);
+            output = tail;
+        }
+        Ok(())
+    }
+
     /// Append a presence flag.
     /// # Errors
     /// Insufficient output.

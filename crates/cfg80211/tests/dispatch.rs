@@ -197,7 +197,7 @@ impl Consumer<Profile<'static>> for Frontend {
         };
         let owned = request.ssids().map(<[u8]>::to_vec).collect();
         self.scan
-            .begin(registry, command.context.socket, request, owned)
+            .begin(registry, command.context.socket, request.target, owned)
             .map_err(|(e, _)| e)
     }
 }
@@ -1318,3 +1318,348 @@ fn close_and_rebind_split(
     assert!(native.split_tx_status(tx, true, 6).is_err());
     Ok(())
 }
+
+fn connection_decode<'a>(
+    frontend: &'a Frontend,
+    target: Target,
+    scratch: &'a mut [u32; INDEX_LEN],
+) -> wireless_cfg80211::runtime::connection::Decode<'a> {
+    wireless_cfg80211::runtime::connection::Decode {
+        limits: frontend.limits(target.id().wiphy()),
+        index: scratch,
+    }
+}
+
+fn retained_request(
+    ctx: Context,
+    buffer: &mut Option<Vec<u8>>,
+    registry: &Registry<'_, Profile<'static>>,
+    frontend: &Frontend,
+) -> TestResult<wireless_cfg80211::runtime::connection::Request<Vec<u8>>> {
+    use wireless_cfg80211::runtime::connection::{Request, Transport};
+    checked(Request::accept(
+        buffer,
+        Transport {
+            context: ctx,
+            features: Features::default(),
+            flags: 0,
+        },
+        registry,
+        frontend,
+        &mut [0; INDEX_LEN],
+    ))
+}
+
+#[test]
+fn runtime_rejects_foreign_bss_and_algorithm_without_consuming_request() -> TestResult {
+    use wireless_cfg80211::runtime::connection::{Authentication, Connection, Selection};
+    use wireless_mac80211::mlme::{AuthOwner, Work, policy::Algorithm};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mut slots = [bss::Slot::empty(), bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    let good = checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?;
+    let wrong = checked(cache.inform(
+        advertisement([2, 0, 0, 0, 0, 3], b"test", false)?,
+        meta(0, -5000),
+    ))?;
+    let mut buffer = Some(station_auth_message(4, Some(&[1, 0, 0, 0, 7]), false)?);
+    let ptr = buffer.as_ref().ok_or("buffer")?.as_ptr();
+    let mut request = Some(retained_request(
+        context(),
+        &mut buffer,
+        &registry,
+        &frontend,
+    )?);
+    assert!(buffer.is_none());
+    let mut index = [0; INDEX_LEN];
+    let mut decode = connection_decode(&frontend, target, &mut index);
+    let mut selected = Selection {
+        bss: Some(checked(cache.hold(wrong.id, 0))?),
+        topology: station_topology()?,
+        peer: NS,
+        authentication: Authentication {
+            algorithm: 4,
+            owner: AuthOwner::External(Algorithm::SAE),
+        },
+    };
+    let mut native = native_station(target)?;
+    assert_eq!(
+        Connection::begin(
+            &registry,
+            &cache,
+            &mut native,
+            &mut request,
+            &mut selected,
+            &mut decode,
+            0
+        )
+        .err(),
+        Some(Error::INVALID)
+    );
+    assert!(native.current().is_none());
+    checked(cache.release(selected.bss.take().ok_or("lost BSS")?))?;
+    selected.bss = Some(checked(cache.hold(good.id, 0))?);
+    selected.authentication = Authentication {
+        algorithm: 0,
+        owner: AuthOwner::Open,
+    };
+    assert_eq!(
+        Connection::begin(
+            &registry,
+            &cache,
+            &mut native,
+            &mut request,
+            &mut selected,
+            &mut decode,
+            0
+        )
+        .err(),
+        Some(Error::INVALID)
+    );
+    assert!(native.current().is_none());
+    assert!(request.is_some());
+    selected.authentication = Authentication {
+        algorithm: 4,
+        owner: AuthOwner::External(Algorithm::SAE),
+    };
+    let (connection, effect) = checked(Connection::begin(
+        &registry,
+        &cache,
+        &mut native,
+        &mut request,
+        &mut selected,
+        &mut decode,
+        0,
+    ))?;
+    assert!(request.is_none() && selected.bss.is_none());
+    assert!(matches!(effect.work, Work::Prepare(_)));
+    let mut slot = Some(connection);
+    let connection = slot.as_mut().ok_or("connection")?;
+    let Work::Drain(drain, _) =
+        checked(connection.socket_closed(&mut native, context().socket, 1))?.work
+    else {
+        return Err("drain".into());
+    };
+    let retired = checked(Connection::drained(&mut slot, &mut native, drain, 2))?;
+    assert!(slot.is_none());
+    let original = retired.primary.into_buffer();
+    assert_eq!(original.as_ptr(), ptr);
+    checked(cache.release(retired.bss))?;
+    Ok(())
+}
+
+fn owned_split_confirm(
+    registry: &Registry<'_, Profile<'static>>,
+    native: &mut wireless_mac80211::mlme::Station,
+    connection: &mut wireless_cfg80211::runtime::connection::Connection<Vec<u8>>,
+    frontend: &Frontend,
+    decode: &mut wireless_cfg80211::runtime::connection::Decode<'_>,
+    exchange: wireless_mac80211::mlme::Ticket,
+) -> TestResult {
+    use wireless_mac80211::mlme::Work;
+    let effect = checked(connection.initial_authentication(registry, native, decode, 2))?;
+    let Work::SendExternalAuthentication(owner, first) = effect.work else {
+        return Err("first".into());
+    };
+    assert_eq!(owner, exchange);
+    let initial = checked(connection.authentication_request(first))?;
+    let auth = checked(checked(initial.view(decode))?.authentication())?;
+    assert_eq!(auth.data, [7]);
+    checked(native.split_tx_arm(exchange, first))?;
+    let retry = checked(native.split_tx_status(first, false, 3))?;
+    let Work::RetrySplitAuthentication(_, previous, next) = retry.work else {
+        return Err("retry".into());
+    };
+    assert_eq!(previous, first);
+    checked(connection.track_authentication(native, retry.work))?;
+    assert_eq!(
+        connection.authentication_request(first).err(),
+        Some(Error::STALE)
+    );
+    let auth = checked(
+        checked(checked(connection.authentication_request(next))?.view(decode))?.authentication(),
+    )?;
+    assert_eq!(auth.data, [7]);
+    checked(native.split_tx_arm(exchange, next))?;
+    assert_eq!(
+        auth_response(native, connection.binding().id(), 1, 4)?.work,
+        Work::ExternalFrame(exchange)
+    );
+    let mut confirm = Some(station_auth_message(4, Some(&[2, 0, 0, 0, 8]), false)?);
+    let foreign = Context {
+        socket: Socket {
+            incarnation: NonZeroU64::new(2).ok_or("socket")?,
+            ..context().socket
+        },
+        ..context()
+    };
+    let mut incoming = Some(retained_request(foreign, &mut confirm, registry, frontend)?);
+    assert_eq!(
+        connection
+            .continue_authentication(registry, native, &mut incoming, decode, 5)
+            .err(),
+        Some(Error::PERMISSION)
+    );
+    let mut confirm = Some(incoming.take().ok_or("lost foreign request")?.into_buffer());
+    let mut incoming = Some(retained_request(
+        context(),
+        &mut confirm,
+        registry,
+        frontend,
+    )?);
+    let (effect, superseded) =
+        checked(connection.continue_authentication(registry, native, &mut incoming, decode, 5))?;
+    assert!(incoming.is_none());
+    assert_eq!(superseded.transmission, Some(next));
+    assert_eq!(
+        checked(checked(superseded.request.view(decode))?.authentication())?.data,
+        [7]
+    );
+    let Work::SendExternalAuthentication(_, confirm) = effect.work else {
+        return Err("confirm".into());
+    };
+    assert_eq!(
+        checked(
+            checked(checked(connection.authentication_request(confirm))?.view(decode))?
+                .authentication()
+        )?
+        .data,
+        [8]
+    );
+    checked(native.split_tx_arm(exchange, confirm))?;
+    assert_eq!(
+        auth_response(native, connection.binding().id(), 2, 6)?.work,
+        Work::ExternalFrame(exchange)
+    );
+    checked(native.split_tx_status(confirm, true, 7))?;
+    Ok(())
+}
+
+fn protected_association_message() -> TestResult<Vec<u8>> {
+    message(u::NL80211_CMD_ASSOCIATE, |a| {
+        index(a)?;
+        a.push(u::NL80211_ATTR_MAC, &PEER)?;
+        a.push(u::NL80211_ATTR_SSID, b"test")?;
+        a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
+        a.flag(u::NL80211_ATTR_CONTROL_PORT)?;
+        a.flag(u::NL80211_ATTR_PRIVACY)?;
+        a.u16(u::NL80211_ATTR_CONTROL_PORT_ETHERTYPE, 0x888e)?;
+        a.flag(u::NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT)?;
+        a.flag(u::NL80211_ATTR_SOCKET_OWNER)?;
+        a.push(
+            u::NL80211_ATTR_CIPHER_SUITES_PAIRWISE,
+            &CIPHERS[0].to_ne_bytes(),
+        )
+    })
+}
+
+#[test]
+fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> TestResult {
+    use wireless_cfg80211::runtime::connection::{Authentication, Connection, Selection};
+    use wireless_mac80211::mlme::{AuthOwner, Work, policy::Algorithm};
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mut slots = [bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots))?;
+    let entry = checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?;
+    let mut selected = Selection {
+        bss: Some(checked(cache.hold(entry.id, 0))?),
+        topology: station_topology()?,
+        peer: NS,
+        authentication: Authentication {
+            algorithm: 4,
+            owner: AuthOwner::External(Algorithm::SAE),
+        },
+    };
+    let mut buffer = Some(station_auth_message(4, Some(&[1, 0, 0, 0, 7]), false)?);
+    let mut request = Some(retained_request(
+        context(),
+        &mut buffer,
+        &registry,
+        &frontend,
+    )?);
+    let mut scratch = [0; INDEX_LEN];
+    let mut decode = connection_decode(&frontend, target, &mut scratch);
+    let mut native = native_station(target)?;
+    let (mut connection, effect) = checked(Connection::begin(
+        &registry,
+        &cache,
+        &mut native,
+        &mut request,
+        &mut selected,
+        &mut decode,
+        0,
+    ))?;
+    assert!(connection.association().is_none());
+    let Work::Prepare(prep) = effect.work else {
+        return Err("prepare".into());
+    };
+    let Work::SplitAuthentication(exchange, _) = checked(native.prepared(prep, true, 1))?.work
+    else {
+        return Err("exchange".into());
+    };
+    owned_split_confirm(
+        &registry,
+        &mut native,
+        &mut connection,
+        &frontend,
+        &mut decode,
+        exchange,
+    )?;
+    let mut assoc = Some(protected_association_message()?);
+    let pointer = assoc.as_ref().ok_or("association")?.as_ptr();
+    let mut incoming = Some(retained_request(
+        context(),
+        &mut assoc,
+        &registry,
+        &frontend,
+    )?);
+    let effect = checked(connection.associate(
+        &registry,
+        &mut native,
+        &mut incoming,
+        &selected.topology,
+        &mut decode,
+        8,
+    ))?;
+    assert!(matches!(effect.work, Work::MarkAuthenticated(_)));
+    assert!(incoming.is_none());
+    let policy = connection
+        .association()
+        .ok_or("missing association request")?
+        .port_policy();
+    assert!(policy.protected_data && policy.clear_control);
+    let mut slot = Some(connection);
+    assert_eq!(
+        Connection::drained(&mut slot, &mut native, prep, 9).err(),
+        Some(Error::NOT_CONNECTED)
+    );
+    assert!(cache.expire(100_000, None).is_none());
+    let Work::Drain(drain, _) = checked(slot.as_mut().ok_or("connection")?.socket_closed(
+        &mut native,
+        context().socket,
+        10,
+    ))?
+    .work
+    else {
+        return Err("drain".into());
+    };
+    let retired = checked(Connection::drained(&mut slot, &mut native, drain, 11))?;
+    assert!(slot.is_none());
+    let original = retired.association.ok_or("lost association")?.into_buffer();
+    assert_eq!(original.as_ptr(), pointer);
+    checked(cache.release(retired.bss))?;
+    assert!(cache.expire(100_000, None).is_some());
+    Ok(())
+}
+
+#[path = "dispatch/runtime_scan.rs"]
+mod runtime_scan;
+
+#[path = "dispatch/control_port.rs"]
+mod control_port;

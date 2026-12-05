@@ -1,0 +1,691 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Native MLME/security/scheduler composition, retaining real packet owners.
+
+use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+use wireless_ieee80211::{
+    channel::{Band, Channel},
+    frame::Frame,
+    management::Header,
+    msdu::Ethernet,
+    qos::Tid,
+    scatter::Span,
+};
+use wireless_mac80211::{
+    mlme::{
+        self, AuthOwner, ConnectionId, Effect, Request, RequestKind, RxLink, Security, Ssid,
+        Timing, Work,
+        topology::{Address, Link, Scratch, Target},
+    },
+    pmf::Admitted,
+    runtime::tx::{self as runtime, Error, KeyOwner, Peer, PortPolicy, Protection, Radio, Route},
+    rx_security::{Algorithm, Identity, Install, Outcome},
+    tx_scheduler::{
+        Ac, Cancel, Completion, Limits, OwnerSlot, PacketSlot, Policy, QueueId, QueueSlot,
+        Selection, Traffic,
+    },
+};
+
+type Test<T = ()> = Result<T, String>;
+type Skb = Box<[u8]>;
+type TestRadio = Radio<Skb, Vec<OwnerSlot>, Vec<QueueSlot>, Vec<PacketSlot<runtime::Packet<Skb>>>>;
+type TestPeer = Peer<[u8; 16]>;
+
+fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Test<T> {
+    r.map_err(|e| format!("{e:?}"))
+}
+fn nz(n: u64) -> Test<NonZeroU64> {
+    NonZeroU64::new(n).ok_or_else(|| "identity".into())
+}
+fn address(last: u8) -> Test<Address> {
+    Address::new([2, 0, 0, 0, 0, last]).ok_or_else(|| "address".into())
+}
+fn radio() -> Test<TestRadio> {
+    check(Radio::new(
+        nz(71)?,
+        Policy {
+            aql: true,
+            tx_airtime: true,
+            rx_airtime: true,
+            threshold: 1024,
+            limits: [Limits::new(512, 1024).ok_or("limits")?; 4],
+            weight: NonZeroU16::new(256).ok_or("weight")?,
+            active_us: 100_000,
+        },
+        (0..8).map(|_| OwnerSlot::default()).collect::<Vec<_>>(),
+        (0..32).map(|_| QueueSlot::default()).collect::<Vec<_>>(),
+        (0..64).map(|_| PacketSlot::default()).collect::<Vec<_>>(),
+    ))
+}
+
+fn station(
+    serial: u8,
+    security: Security,
+) -> Test<(mlme::Station, ConnectionId, Link, mlme::Ticket)> {
+    let ms = NonZeroU32::new(1000).ok_or("timing")?;
+    let mut station = mlme::Station::new(
+        nz(u64::from(serial))?,
+        Timing {
+            reports_ack: true,
+            firmware_sme: false,
+            driver_ms: ms,
+            external_ms: ms,
+            firmware_ms: ms,
+        },
+    );
+    check(station.up())?;
+    let link = Link {
+        lifetime: nz(u64::from(serial) + 100)?,
+        local: address(serial)?,
+        peer: address(serial + 1)?,
+        channel: Channel {
+            band: Band::Ghz5,
+            number: 36,
+        },
+    };
+    let (id, effect) = check(station.start(
+        Request {
+            target: check(Target::single(link))?,
+            peer_lifetime: nz(u64::from(serial) + 200)?,
+            ssid: Ssid::new(b"network").ok_or("ssid")?,
+            authentication: AuthOwner::Open,
+            kind: RequestKind::Connect,
+            security,
+        },
+        0,
+    ))?;
+    let Work::Prepare(prep) = effect.work else {
+        return Err("prepare".into());
+    };
+    Ok((station, id, link, prep))
+}
+
+fn receive(
+    station: &mut mlme::Station,
+    id: ConnectionId,
+    link: Link,
+    subtype: u8,
+    body: &[u8],
+    now: u64,
+) -> Test<Effect> {
+    let mut bytes = vec![0; 24 + body.len()];
+    check(mlme::wire::write_header(
+        &mut bytes,
+        subtype,
+        link.peer.bytes(),
+        link.local.bytes(),
+    ))?;
+    bytes[16..22].copy_from_slice(&link.peer.bytes());
+    bytes[24..].copy_from_slice(body);
+    let frame = check(Frame::parse(&bytes))?;
+    let frame = Admitted {
+        header: check(Header::parse(frame))?,
+        wire_header: &bytes[..24],
+        body: &bytes[24..],
+        proof: None,
+    };
+    check(station.receive(
+        RxLink {
+            connection: id,
+            id: 0,
+            lifetime: link.lifetime,
+        },
+        &frame,
+        &mut Scratch {
+            multi_link: &mut [0; 2048],
+            profile: &mut [0; 1024],
+        },
+        now,
+    ))
+}
+
+fn associate(
+    station: &mut mlme::Station,
+    id: ConnectionId,
+    link: Link,
+    prep: mlme::Ticket,
+) -> Test<Effect> {
+    assert!(matches!(
+        check(station.prepared(prep, true, 1))?.work,
+        Work::SendAuthentication(_)
+    ));
+    let Work::MarkAuthenticated(mark) =
+        receive(station, id, link, 11, &[0, 0, 2, 0, 0, 0], 2)?.work
+    else {
+        return Err("auth".into());
+    };
+    assert!(matches!(
+        check(station.authenticated(mark, true, 3))?.work,
+        Work::SendAssociation(..)
+    ));
+    let Work::InstallAssociation(install, _) =
+        receive(station, id, link, 1, &[1, 0, 0, 0, 7, 0xc0], 4)?.work
+    else {
+        return Err("assoc".into());
+    };
+    check(station.installed(install, true, 5))
+}
+
+fn packet(protocol: u16) -> Skb {
+    let mut bytes = Box::new([0; 32]);
+    bytes[..6].copy_from_slice(&[2, 0, 0, 0, 0, 2]);
+    bytes[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+    bytes[12..14].copy_from_slice(&protocol.to_be_bytes());
+    bytes
+}
+fn enqueue(
+    radio: &mut TestRadio,
+    peer: &TestPeer,
+    station: &mlme::Station,
+    route: Route,
+    skb: Skb,
+) -> Result<(), runtime::Rejected<Skb>> {
+    radio.enqueue(
+        peer,
+        station,
+        route,
+        skb,
+        |skb| {
+            Ethernet::from_wire(Span::linear(skb.as_ref()))
+                .ok()
+                .map(|f| f.header)
+        },
+        6000,
+    )
+}
+fn next(radio: &mut TestRadio, ac: Ac) -> Test<QueueId> {
+    if !radio.start_round(ac) {
+        return Err("blocked round".into());
+    }
+    for _ in 0..64 {
+        match check(radio.next_queue(ac))? {
+            Selection::Ready(q) => return Ok(q),
+            Selection::Blocked => return Err("blocked".into()),
+            Selection::Retry => (),
+        }
+    }
+    Err("round did not settle".into())
+}
+fn stage_key(peer: &mut TestPeer, byte: u8) -> Test<Identity> {
+    let mut proposed = Some([byte; 16]);
+    let mut retired = None;
+    let Install::Program(op) =
+        check(
+            peer.keys_mut()
+                .stage(0, Algorithm::Ccmp128, None, &mut proposed, &mut retired),
+        )?
+    else {
+        return Err("key program".into());
+    };
+    check(peer.keys_mut().finish_install(op, Outcome::Accepted))?;
+    check(peer.select_key(Some(0)))?;
+    Ok(op.identity())
+}
+fn authorize(peer: &TestPeer, station: &mut mlme::Station, open: bool, now: u64) -> Test {
+    let Work::SetPort(ticket, requested) = check(peer.port(station, open, now))?.work else {
+        return Err("port request".into());
+    };
+    assert_eq!(requested, open);
+    check(station.port_result(ticket, true, now + 1))?;
+    Ok(())
+}
+const POLICY: PortPolicy = PortPolicy {
+    ethertype: 0x888e,
+    clear_control: true,
+    protected_data: true,
+};
+
+#[test]
+fn actual_mlme_gates_control_then_data_and_exact_terminal_retirement() -> Test {
+    let mut radio = radio()?;
+    let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
+    let mut peer = check(radio.register(&sta, id, POLICY, KeyOwner::Hardware))?;
+    assert!(matches!(
+        radio.register::<[u8; 16]>(&sta, id, POLICY, KeyOwner::Hardware),
+        Err(Error::Queue(_))
+    ));
+    let data = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
+    let control = check(radio.add_queue(
+        &peer,
+        &sta,
+        0,
+        Traffic::ControlPort(Some(Tid::new(7).ok_or("tid")?)),
+    ))?;
+    let skb = packet(0x888e);
+    let pointer = skb.as_ptr();
+    let rejected = enqueue(&mut radio, &peer, &sta, control, skb)
+        .err()
+        .ok_or("preassociation accepted")?;
+    assert_eq!(rejected.reason, Error::Admission);
+    assert_eq!(rejected.packet.as_ptr(), pointer);
+    associate(&mut sta, id, link, prep)?;
+    assert_eq!(
+        enqueue(&mut radio, &peer, &sta, data, packet(0x888e))
+            .err()
+            .ok_or("misroute")?
+            .reason,
+        Error::Protocol
+    );
+    assert_eq!(
+        enqueue(&mut radio, &peer, &sta, data, packet(0x800))
+            .err()
+            .ok_or("unauthorized")?
+            .reason,
+        Error::Admission
+    );
+    assert_eq!(peer.port(&mut sta, true, 6), Err(Error::Protection));
+    check(enqueue(&mut radio, &peer, &sta, control, rejected.packet))?;
+    let q = next(&mut radio, Ac::Voice)?;
+    let (skb, reservation) = check(radio.reserve(&peer, &sta, q, |_| 31))?.into_parts();
+    assert_eq!(skb.as_ptr(), pointer);
+    assert_eq!(radio.pending_us(), 28);
+    let pub_control = check(radio.prepare(&peer, &sta, reservation))?;
+    assert_eq!(pub_control.protection(), Protection::Clear);
+    check(radio.arm_batch(
+        &[pub_control],
+        |publication| *publication,
+        |_| Ok((&peer, &sta)),
+    ))?;
+    check(radio.return_queue(q, 6001))?;
+    assert_eq!(radio.pending_us(), 28);
+    check(radio.complete(pub_control, Completion::Unmeasured, 6002))?;
+    assert!(
+        radio
+            .complete(pub_control, Completion::Measured(100), 6003)
+            .is_err()
+    );
+    assert_eq!(radio.pending_us(), 0);
+    stage_key(&mut peer, 1)?;
+    authorize(&peer, &mut sta, true, 7)?;
+    check(enqueue(&mut radio, &peer, &sta, data, packet(0x800)))?;
+    let q = next(&mut radio, Ac::BestEffort)?;
+    let (_skb, reservation) = check(radio.reserve(&peer, &sta, q, |_| 63))?.into_parts();
+    let publication = check(radio.prepare(&peer, &sta, reservation))?;
+    assert!(matches!(publication.protection(), Protection::Hardware(_)));
+    check(radio.arm_batch(
+        &[publication],
+        |publication| *publication,
+        |_| Ok((&peer, &sta)),
+    ))?;
+    check(radio.return_queue(q, 10000))?;
+    check(radio.close(&peer))?;
+    assert!(radio.retire_queue(&peer, q).is_err());
+    check(radio.complete(publication, Completion::Measured(120), 10001))?;
+    check(radio.retire_queue(&peer, q))?;
+    check(radio.retire_queue(&peer, control.queue()))?;
+    let keys = check(radio.retire(&mut Some(peer)))?;
+    assert!(keys.epoch(0).is_some());
+    Ok(())
+}
+
+#[test]
+fn rekey_and_port_revocation_between_mapping_and_doorbell_are_fenced() -> Test {
+    let mut radio = radio()?;
+    let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
+    let mut peer = check(radio.register(&sta, id, POLICY, KeyOwner::Software))?;
+    associate(&mut sta, id, link, prep)?;
+    let old_key = stage_key(&mut peer, 1)?;
+    authorize(&peer, &mut sta, true, 7)?;
+    let data = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
+    let skb = packet(0x800);
+    let ptr = skb.as_ptr();
+    check(enqueue(&mut radio, &peer, &sta, data, skb))?;
+    let q = next(&mut radio, Ac::BestEffort)?;
+    let (skb, reservation) = check(radio.reserve(&peer, &sta, q, |_| 100))?.into_parts();
+    let old = check(radio.prepare(&peer, &sta, reservation))?;
+    assert!(matches!(old.protection(), Protection::Software(_)));
+    let op = check(peer.keys_mut().reprogram_quiesced(old_key))?;
+    check(peer.keys_mut().finish_install(op, Outcome::Accepted))?;
+    assert_eq!(
+        radio.prepare(&peer, &sta, reservation),
+        Err(Error::Protection)
+    );
+    check(peer.select_key(Some(0)))?;
+    assert_eq!(radio.validate(&peer, &sta, old), Err(Error::Stale));
+    let current = check(radio.prepare(&peer, &sta, reservation))?;
+    assert_ne!(current.protection(), old.protection());
+    assert!(
+        radio
+            .arm_batch(
+                &[current, current],
+                |publication| *publication,
+                |_| Ok((&peer, &sta))
+            )
+            .is_err()
+    );
+    check(radio.validate(&peer, &sta, current))?;
+    authorize(&peer, &mut sta, false, 20)?;
+    assert_eq!(
+        radio.arm_batch(
+            &[current],
+            |publication| *publication,
+            |_| Ok((&peer, &sta))
+        ),
+        Err(Error::Admission)
+    );
+    check(radio.synchronize(&peer, &sta, data, 21000))?;
+    check(radio.return_queue(q, 21000))?;
+    assert_eq!(radio.pending_us(), 100);
+    let owner =
+        check(radio.cancel(reservation, skb, Cancel::Return, 21001))?.ok_or("cancelled owner")?;
+    assert_eq!(owner.packet().as_ptr(), ptr);
+    assert_eq!(radio.pending_us(), 0);
+    Ok(())
+}
+
+#[test]
+fn definitely_unpublished_attempt_gets_new_receipt_and_keeps_aql() -> Test {
+    let mut radio = radio()?;
+    let (mut sta, id, link, prep) = station(1, Security::Open)?;
+    let peer: TestPeer = check(radio.register(
+        &sta,
+        id,
+        PortPolicy {
+            protected_data: false,
+            ..POLICY
+        },
+        KeyOwner::Hardware,
+    ))?;
+    let Work::SetPort(ticket, true) = associate(&mut sta, id, link, prep)?.work else {
+        return Err("port".into());
+    };
+    check(sta.port_result(ticket, true, 6))?;
+    let data = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
+    check(enqueue(&mut radio, &peer, &sta, data, packet(0x800)))?;
+    let q = next(&mut radio, Ac::BestEffort)?;
+    let (skb, reservation) = check(radio.reserve(&peer, &sta, q, |_| 91))?.into_parts();
+    let publication = check(radio.prepare(&peer, &sta, reservation))?;
+    check(radio.arm_batch(
+        &[publication],
+        |publication| *publication,
+        |_| Ok((&peer, &sta)),
+    ))?;
+    assert_eq!(check(radio.rollback_unpublished(publication))?, reservation);
+    assert_eq!(radio.pending_us(), 88);
+    let retry = check(radio.prepare(&peer, &sta, reservation))?;
+    assert_ne!(publication, retry);
+    assert_eq!(radio.validate(&peer, &sta, publication), Err(Error::Stale));
+    check(radio.arm_batch(&[retry], |publication| *publication, |_| Ok((&peer, &sta))))?;
+    assert!(
+        radio
+            .complete(publication, Completion::Unmeasured, 7000)
+            .is_err()
+    );
+    assert_eq!(radio.pending_us(), 88);
+    check(radio.complete(retry, Completion::Unmeasured, 7001))?;
+    check(radio.return_queue(q, 7002))?;
+    assert_eq!(radio.pending_us(), 0);
+    assert_eq!(skb[12..14], [8, 0]);
+    Ok(())
+}
+
+mod aggregation {
+    use super::*;
+    use wireless_ieee80211::{
+        block_ack::{AddResponse, Encoding, Parameters, Policy as BaPolicy},
+        sequence::Sequence,
+    };
+    use wireless_mac80211::{
+        runtime::tx::ba::{BaDomain, Event, Work as BaWork},
+        rx_ba::AggregationMode,
+        tx_ba::{
+            Capabilities, Effect as BaEffect, Owner, StartResult, StopMode, StopReason as BaStop,
+            TxDisposition,
+        },
+        tx_scheduler::StopReason,
+    };
+
+    fn caps(owner: Owner) -> Test<Capabilities> {
+        Ok(Capabilities {
+            owner,
+            mode: AggregationMode::He,
+            max_subframes: NonZeroU16::new(64).ok_or("window")?,
+            strict: true,
+            amsdu: true,
+            encoding: Encoding::Normal,
+        })
+    }
+
+    fn opened() -> Test<(TestRadio, TestPeer, mlme::Station, Route)> {
+        let mut radio = radio()?;
+        let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
+        let mut peer = check(radio.register(&sta, id, POLICY, KeyOwner::Hardware))?;
+        associate(&mut sta, id, link, prep)?;
+        stage_key(&mut peer, 0x31)?;
+        authorize(&peer, &mut sta, true, 6)?;
+        let data =
+            check(radio.add_queue(&peer, &sta, 0, Traffic::Data(Tid::new(3).ok_or("tid")?)))?;
+        Ok((radio, peer, sta, data))
+    }
+
+    #[test]
+    fn ba_gate_joins_selected_and_staged_owners_and_holds_late_control_queue() -> Test {
+        let (mut radio, peer, sta, data) = opened()?;
+        let domain = check(radio.register_ba(data, caps(Owner::Host)?))?;
+        assert!(radio.register_ba(data, caps(Owner::Host)?).is_err());
+        check(enqueue(&mut radio, &peer, &sta, data, packet(0x800)))?;
+        let queue = next(&mut radio, Ac::BestEffort)?;
+        let (skb, reservation) = check(radio.reserve(&peer, &sta, queue, |_| 100))?.into_parts();
+        let publication = check(radio.prepare(&peer, &sta, reservation))?;
+        assert_eq!(publication.aggregation(), TxDisposition::Legacy);
+        let BaWork::Native(BaEffect::FenceStart(id)) =
+            check(radio.begin_ba(&peer, &sta, data, 19, 10))?
+        else {
+            return Err("start fence".into());
+        };
+        assert!(radio.prepare(&peer, &sta, reservation).is_err());
+        assert_eq!(radio.aggregation(data), Ok(TxDisposition::Held));
+        assert!(
+            radio
+                .arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta)))
+                .is_err()
+        );
+        assert!(
+            radio
+                .ba_event(domain, Event::StartFenced(id, Sequence::new(0)), 10)
+                .is_err()
+        );
+        check(radio.cancel(reservation, skb, Cancel::Requeue, 10001))?;
+        assert!(
+            radio
+                .ba_event(domain, Event::StartFenced(id, Sequence::new(0)), 10)
+                .is_err()
+        );
+        check(radio.return_queue(queue, 10002))?;
+        let control = check(radio.add_queue(
+            &peer,
+            &sta,
+            0,
+            Traffic::ControlPort(Some(Tid::new(3).ok_or("tid")?)),
+        ))?;
+        check(enqueue(&mut radio, &peer, &sta, control, packet(0x888e)))?;
+        assert_eq!(radio.aggregation(control), Ok(TxDisposition::Held));
+        assert!(next(&mut radio, Ac::BestEffort).is_err());
+        assert_eq!(
+            check(radio.ba_event(domain, Event::StartFenced(id, Sequence::new(0)), 11))?,
+            BaWork::Native(BaEffect::StartDriver(id, Sequence::new(0)))
+        );
+        let BaWork::Native(BaEffect::SendRequest(_, request)) = check(radio.ba_event(
+            domain,
+            Event::DriverStarted(id, StartResult::Ready, Sequence::new(0)),
+            12,
+        ))?
+        else {
+            return Err("addba".into());
+        };
+        let response = AddResponse {
+            encoding: Encoding::Normal,
+            dialog_token: request.dialog_token(),
+            status: 0,
+            parameters: Parameters::new(Tid::new(3).ok_or("tid")?, BaPolicy::Immediate, true, 32)
+                .ok_or("parameters")?,
+            timeout_tu: 7,
+            elements: &[],
+        };
+        assert!(matches!(
+            check(radio.ba_event(domain, Event::Response(id, response), 13))?,
+            BaWork::Native(BaEffect::EnableDriver(_, _))
+        ));
+        check(radio.stop(control, StopReason::Driver, true, 13000))?;
+        assert_eq!(
+            check(radio.ba_event(domain, Event::DriverEnabled(id, true), 14))?,
+            BaWork::Native(BaEffect::Operational)
+        );
+        assert!(
+            matches!(radio.aggregation(data), Ok(TxDisposition::Aggregate(current, _)) if current == id)
+        );
+        assert_eq!(radio.aggregation(control), radio.aggregation(data));
+        stop_operational(&mut radio, &peer, &sta, (data, control), domain, id)
+    }
+
+    fn stop_operational(
+        radio: &mut TestRadio,
+        peer: &TestPeer,
+        sta: &mlme::Station,
+        routes: (Route, Route),
+        domain: BaDomain,
+        id: wireless_mac80211::tx_ba::SessionId,
+    ) -> Test {
+        let (data, control) = routes;
+        let queue = next(radio, Ac::BestEffort)?;
+        assert_eq!(queue, data.queue());
+        let (skb, reservation) = check(radio.reserve(peer, sta, queue, |_| 100))?.into_parts();
+        let publication = check(radio.prepare(peer, sta, reservation))?;
+        assert!(
+            matches!(publication.aggregation(), TxDisposition::Aggregate(current, _) if current == id)
+        );
+        check(radio.arm_batch(&[publication], |p| *p, |_| Ok((peer, sta))))?;
+        check(radio.return_queue(queue, 14001))?;
+        assert_eq!(
+            check(radio.ba_event(domain, Event::Stop(BaStop::Local), 15))?,
+            BaWork::Native(BaEffect::FenceStop(id))
+        );
+        assert!(radio.ba_event(domain, Event::StopFenced(id), 15).is_err());
+        check(radio.complete(publication, Completion::Measured(100), 15001))?;
+        drop(skb);
+        assert_eq!(
+            check(radio.ba_event(domain, Event::StopFenced(id), 16))?,
+            BaWork::Native(BaEffect::StopDriver(id, StopMode::Continue))
+        );
+        let work = check(radio.ba_event(domain, Event::DriverStopped(id, StopMode::Continue), 17))?;
+        assert!(matches!(work, BaWork::SendDelba(current, _) if current == id));
+        assert_eq!(check(radio.ba_pending_delba(domain))?, Some(work));
+        assert_eq!(radio.aggregation(data), Ok(TxDisposition::Held));
+        assert!(radio.begin_ba(peer, sta, data, 19, 18).is_err());
+        assert!(
+            radio
+                .stop(data, StopReason::Aggregation, false, 18000)
+                .is_err()
+        );
+        assert_eq!(
+            check(radio.ba_event(domain, Event::DelbaAccepted(id), 18))?,
+            BaWork::Native(BaEffect::Resume(None))
+        );
+        assert_eq!(radio.aggregation(data), Ok(TxDisposition::Legacy));
+        assert!(
+            radio
+                .ba_event(domain, Event::DelbaAccepted(id), 18)
+                .is_err()
+        );
+        assert!(next(radio, Ac::BestEffort).is_err()); // independent driver stop
+        check(radio.stop(control, StopReason::Driver, false, 18001))?;
+        assert_eq!(next(radio, Ac::BestEffort)?, control.queue());
+        check(radio.return_queue(control.queue(), 18002))?;
+        Ok(())
+    }
+
+    #[test]
+    fn firmware_ba_survives_queue_retirement_and_fences_peer_destruction() -> Test {
+        let (mut radio, peer, sta, data) = opened()?;
+        let control = check(radio.add_queue(
+            &peer,
+            &sta,
+            0,
+            Traffic::ControlPort(Some(Tid::new(3).ok_or("tid")?)),
+        ))?;
+        let domain = check(radio.register_ba(data, caps(Owner::Firmware)?))?;
+        assert_eq!(radio.aggregation(control), Ok(TxDisposition::Firmware));
+        assert!(radio.begin_ba(&peer, &sta, data, 19, 10).is_err());
+        check(enqueue(&mut radio, &peer, &sta, control, packet(0x888e)))?;
+        let queue = next(&mut radio, Ac::BestEffort)?;
+        let (skb, reservation) = check(radio.reserve(&peer, &sta, queue, |_| 100))?.into_parts();
+        let publication = check(radio.prepare(&peer, &sta, reservation))?;
+        assert_eq!(publication.aggregation(), TxDisposition::Firmware);
+        check(radio.arm_batch(&[publication], |p| *p, |_| Ok((&peer, &sta))))?;
+        check(radio.return_queue(queue, 10001))?;
+        check(radio.close(&peer))?;
+        check(radio.retire_queue(&peer, data.queue()))?;
+        assert_eq!(
+            check(radio.ba_domains(&peer))?.collect::<Vec<_>>(),
+            [domain]
+        );
+        let BaWork::Native(BaEffect::FenceStop(id)) =
+            check(radio.ba_event(domain, Event::Stop(BaStop::Destroy), 11))?
+        else {
+            return Err("destroy fence".into());
+        };
+        assert!(radio.ba_event(domain, Event::StopFenced(id), 11).is_err());
+        check(radio.complete(publication, Completion::Unmeasured, 11001))?;
+        drop(skb);
+        assert_eq!(
+            check(radio.ba_event(domain, Event::StopFenced(id), 12))?,
+            BaWork::Native(BaEffect::Closed)
+        );
+        check(radio.retire_queue(&peer, control.queue()))?;
+        let mut owner = Some(peer);
+        let _keys = check(radio.retire(&mut owner))?;
+        assert!(owner.is_none());
+        Ok(())
+    }
+}
+
+#[test]
+fn rx_policy_revalidates_exact_mlme_port_and_negotiated_protocol() -> Test {
+    use wireless_mac80211::rx_data::{Cleartext, Error as RxError};
+    let mut radio = radio()?;
+    let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
+    let mut peer = check(radio.register(
+        &sta,
+        id,
+        PortPolicy {
+            ethertype: 0x88b5,
+            ..POLICY
+        },
+        KeyOwner::Hardware,
+    ))?;
+    let source = RxLink {
+        connection: id,
+        id: 0,
+        lifetime: link.lifetime,
+    };
+    assert_eq!(peer.receive_policy(&sta, source), Err(Error::Admission));
+    associate(&mut sta, id, link, prep)?;
+    let (port, cleartext) = check(peer.receive_policy(&sta, source))?;
+    assert_eq!(port.check(0x88b5), Ok(()));
+    assert_eq!(port.check(0x888e), Err(RxError::ClosedPort));
+    assert_eq!(cleartext, Cleartext::ControlPortOnly);
+    stage_key(&mut peer, 0x31)?;
+    authorize(&peer, &mut sta, true, 6)?;
+    let (port, cleartext) = check(peer.receive_policy(&sta, source))?;
+    assert_eq!(check(cleartext.admit(true, port))?.check(0x800), Ok(()));
+    assert_eq!(
+        check(cleartext.admit(false, port))?.check(0x800),
+        Err(RxError::ClosedPort)
+    );
+    assert_eq!(check(cleartext.admit(false, port))?.check(0x88b5), Ok(()));
+    authorize(&peer, &mut sta, false, 8)?;
+    assert!(!check(peer.receive_policy(&sta, source))?.0.authorized);
+    assert_eq!(
+        peer.receive_policy(
+            &sta,
+            RxLink {
+                lifetime: nz(999)?,
+                ..source
+            }
+        ),
+        Err(Error::Stale)
+    );
+    Ok(())
+}
+
+#[path = "runtime/mlo_ba.rs"]
+mod mlo_ba;

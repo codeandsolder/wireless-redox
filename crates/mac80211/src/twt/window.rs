@@ -8,7 +8,7 @@ use core::num::NonZeroU64;
 const HALF: u64 = 1 << 63;
 
 /// TWT wire times and intervals are expressed in TSF microseconds.
-pub const TSF_HZ: u64 = 1_000_000;
+const TSF_HZ: u64 = 1_000_000;
 
 pub(super) fn delta(a: Stamp, b: Stamp) -> Result<i64> {
     if a.clock != b.clock {
