@@ -137,6 +137,12 @@ impl<B: ring::Io, S: ring::Storage<Owner = Ticket>, P: token::Storage> Queue<B, 
         })
     }
 
+    /// Borrow the physical ring backend for platform initialization.
+    #[must_use = "retain the original hardware ring identity"]
+    pub const fn backend(&self) -> &B {
+        self.ring.backend()
+    }
+
     /// Maximum number of additional packets that can currently be staged.
     ///
     /// # Errors

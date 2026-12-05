@@ -18,7 +18,7 @@ redox-extern-mac := --extern wireless_mac80211=$(obj)/libwireless_mac80211.rmeta
 redox-extern-ath := --extern wireless_ath12k=$(obj)/libwireless_ath12k.rmeta
 redox-extern-cfg := --extern wireless_cfg80211=$(obj)/libwireless_cfg80211.rmeta
 redox-extern-mt := --extern wireless_mt7925=$(obj)/libwireless_mt7925.rmeta
-RUSTFLAGS_wireless_mt7925.o := $(redox-extern-ieee) $(redox-extern-mac)
+RUSTFLAGS_wireless_mt7925.o := $(redox-extern-ieee) $(redox-extern-mac) -Zemit-stack-sizes
 RUSTFLAGS_wireless_mac80211.o := $(redox-extern-ieee)
 RUSTFLAGS_wireless_ath12k.o := $(redox-extern-ieee) $(redox-extern-mac)
 RUSTFLAGS_wireless_cfg80211.o := $(redox-extern-mac)
@@ -27,7 +27,7 @@ RUSTFLAGS_probe_main.o := $(redox-extern-ieee) $(redox-extern-mac) \
 RUSTFLAGS_ath12k_adapter_check.o := $(redox-extern-ieee) $(redox-extern-mac) \
 	$(redox-extern-ath) $(redox-extern-cfg) -Ldependency=$(obj)
 RUSTFLAGS_mt7925_probe_main.o := $(redox-extern-mt) -Ldependency=$(obj)
-RUSTFLAGS_mt7925_adapter_check.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-mt) -Ldependency=$(obj)
+RUSTFLAGS_mt7925_adapter_check.o := $(redox-extern-ieee) $(redox-extern-mac) $(redox-extern-mt) -Ldependency=$(obj) -Zemit-stack-sizes
 
 quiet_cmd_redox_lib = RUSTC [M] $@
       cmd_redox_lib = OBJTREE=$(abspath $(objtree)) $(RUSTC_OR_CLIPPY) $(rust_flags) \

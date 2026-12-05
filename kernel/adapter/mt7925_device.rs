@@ -1,0 +1,677 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Bind the complete native MT7925 Linux owner graph before DMA exposure.
+//!
+//! The upper PCI/MAC owner must serialize entry and removal, and retain
+//! this object if retirement fails. A physical fence is never inferred
+//! from software admission, firmware responses or WFDMA idle alone.
+
+use core::num::NonZeroUsize;
+use kernel::{device::Core, pci, prelude::*, sync::Arc};
+use wireless_mt7925::{
+    boot::Time,
+    device_config::Inventory,
+    lifecycle::{self, State},
+    pci::RingKind,
+    session::Epoch,
+    status::{self, Station},
+    token,
+};
+
+use super::{
+    mt7925::{CommandRing, Fence, LinuxTime, ReceiveQueue, ReceiveSink},
+    mt7925_cqm::{EventsFor, Observer},
+    mt7925_irq::Workers,
+    mt7925_mac::{MacRx, MacSink, Mapped},
+    mt7925_pci::{CloseReport, Registered},
+    mt7925_service::{CommandResources, Commands, Engine, Receive, Recovery},
+    mt7925_setup::{self, Context, ReceiveLimits, RetireFailure},
+    mt7925_station::{self, Stations},
+    mt7925_status::{Delivery, RxStatus, StatusService},
+    mt7925_tx::{Queue, TokenSlots, TxFreeSink, TxService},
+};
+
+type Status<T, C> = Arc<StatusService<T, C>>;
+type Tx<T, C> = Arc<TxService<Mapped<T>, Status<T, C>>>;
+type Sink<T, C, M, S> = TxFreeSink<Mapped<T>, Status<T, C>, MacSink<RxStatus<T, C, M>, S>>;
+type Native<T, C, E, M, S, F> = Engine<EventsFor<E, T, C>, Sink<T, C, M, S>, Tx<T, C>, F>;
+
+#[derive(Debug)]
+pub(crate) enum Failure {
+    Kernel(Error),
+    Setup(mt7925_setup::Failure),
+    Station(mt7925_station::Failure),
+    InitialRefill { kind: RingKind, error: Error },
+    Close(CloseReport),
+    Retire(RingKind),
+    Status(status::Error),
+}
+
+#[derive(Debug)]
+pub(crate) enum OperationFailure {
+    Identity,
+    Lifecycle(lifecycle::Failure<Failure>),
+    Startup(lifecycle::StartupFailure<Failure>),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Kernel(error)
+    }
+}
+impl From<mt7925_setup::Failure> for Failure {
+    fn from(error: mt7925_setup::Failure) -> Self {
+        Self::Setup(error)
+    }
+}
+impl From<mt7925_station::Failure> for Failure {
+    fn from(error: mt7925_station::Failure) -> Self {
+        Self::Station(error)
+    }
+}
+
+pub(crate) struct Limits {
+    pub(crate) rx: ReceiveLimits,
+    pub(crate) mailbox_records: NonZeroUsize,
+    pub(crate) poll_budget: NonZeroUsize,
+}
+
+/// Each slot retains its original owner across a failed drain or release.
+enum RetireSlot<R> {
+    Installed,
+    Detached(RetireFailure<R>),
+    Retired,
+}
+
+struct Retirement<T> {
+    tx: RetireSlot<Queue<Mapped<T>>>,
+    mcu: RetireSlot<CommandRing>,
+    firmware: RetireSlot<CommandRing>,
+    rx_mcu: RetireSlot<ReceiveQueue>,
+    rx_data: RetireSlot<ReceiveQueue>,
+}
+
+impl<T> Retirement<T> {
+    const fn new() -> Self {
+        Self {
+            tx: RetireSlot::Installed,
+            mcu: RetireSlot::Installed,
+            firmware: RetireSlot::Installed,
+            rx_mcu: RetireSlot::Installed,
+            rx_data: RetireSlot::Installed,
+        }
+    }
+}
+
+impl<R> RetireSlot<R> {
+    fn detach(&mut self, take: impl FnOnce() -> Result<R>) -> Result {
+        if matches!(self, Self::Installed) {
+            *self = Self::Detached(RetireFailure::Ring(take()?));
+        }
+        Ok(())
+    }
+
+    /// Retry the retained owner, never a replacement ring or allocation.
+    #[inline(never)]
+    fn retire(
+        &mut self,
+        fence: &Fence,
+        kind: RingKind,
+        drain: impl FnOnce(R, &Fence) -> core::result::Result<(), RetireFailure<R>>,
+    ) -> core::result::Result<(), Failure> {
+        match core::mem::replace(self, Self::Retired) {
+            Self::Installed => {
+                *self = Self::Installed;
+                Err(Failure::Retire(kind))
+            }
+            Self::Retired => Ok(()),
+            Self::Detached(owner) => {
+                let result = match owner {
+                    RetireFailure::Ring(ring) => drain(ring, fence),
+                    RetireFailure::Backend(backend) => {
+                        backend.release(fence).map_err(RetireFailure::Backend)
+                    }
+                };
+                if let Err(owner) = result {
+                    *self = Self::Detached(owner);
+                    return Err(Failure::Retire(kind));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+struct Parts<T, C, E, M, S, F>
+where
+    T: Send + 'static,
+    C: Delivery<T>,
+    E: Observer + Send + 'static,
+    M: MacRx + Send + 'static,
+    S: ReceiveSink + Send + 'static,
+    F: Recovery,
+{
+    // Drop registration before any context/worker resources, including
+    // on an exceptional path where the explicit retirement was abandoned.
+    registered: Option<Registered<Native<T, C, E, M, S, F>>>,
+    workers: Option<Workers<Native<T, C, E, M, S, F>>>,
+    engine: Arc<Native<T, C, E, M, S, F>>,
+    status: Status<T, C>,
+    stations: Arc<Stations<T, C>>,
+    tx: Tx<T, C>,
+    context: Context,
+    global: Station,
+    fence: Option<Fence>,
+    retirement: KBox<Retirement<T>>,
+}
+
+impl<T, C, E, M, S, F> Parts<T, C, E, M, S, F>
+where
+    T: Send + 'static,
+    C: Delivery<T>,
+    E: Observer + Send + 'static,
+    M: MacRx + Send + 'static,
+    S: ReceiveSink + Send + 'static,
+    F: Recovery,
+{
+    fn close(&mut self) -> core::result::Result<(), Failure> {
+        self.context.close_radio();
+        self.status.close();
+        // Both normal and failed registration paths close the mailbox.
+        // This wakes any sleeping command before waiting for its lock.
+        if let Some(registered) = self.registered.as_ref() {
+            let report = registered.close_and_join();
+            if report.synchronization.is_some() || report.joining.is_some() {
+                return Err(Failure::Close(report));
+            }
+            // A masking error does not reopen software admission. Remove
+            // the IRQ registration before the physical reset attempt.
+            if let Some(error) = report.masking {
+                pr_err!("MT7925 IRQ masking during retirement: {:?}\n", error);
+            }
+            drop(self.registered.take());
+        } else if let Err(error) = self.context.control.close() {
+            pr_err!("MT7925 control close during retirement: {:?}\n", error);
+        }
+        self.workers = None;
+        self.engine.join_closed()?;
+        self.status.join()?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn detach_commands(&mut self) -> Result {
+        let retirement = &mut self.retirement;
+        if matches!(retirement.mcu, RetireSlot::Installed) {
+            if !matches!(retirement.firmware, RetireSlot::Installed) {
+                return Err(EIO);
+            }
+            let (mcu, firmware) = self.engine.take_closed_commands()?.into_rings();
+            retirement.mcu = RetireSlot::Detached(RetireFailure::Ring(mcu));
+            retirement.firmware = RetireSlot::Detached(RetireFailure::Ring(firmware));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn drain(&mut self) -> core::result::Result<(), Failure> {
+        self.detach_commands()?;
+        let fence = self.fence.as_ref().ok_or(EINVAL)?;
+        let retirement = &mut *self.retirement;
+        // Data tokens retain payload and metadata mappings. Their final
+        // cancellations must precede the status-pool drain.
+        retirement.tx.detach(|| self.tx.detach(fence))?;
+        retirement
+            .tx
+            .retire(fence, RingKind::TxData, |queue, fence| {
+                self.tx.drain(queue, fence)
+            })?;
+        self.status
+            .drain_after_fence(fence)
+            .map_err(Failure::Status)?;
+        retirement
+            .mcu
+            .retire(fence, RingKind::TxMcu, mt7925_setup::retire)?;
+        retirement
+            .firmware
+            .retire(fence, RingKind::TxFirmware, mt7925_setup::retire)?;
+        retirement
+            .rx_mcu
+            .detach(|| self.engine.take_closed_receive(RingKind::RxMcu))?;
+        retirement
+            .rx_mcu
+            .retire(fence, RingKind::RxMcu, mt7925_setup::retire_receive)?;
+        retirement
+            .rx_data
+            .detach(|| self.engine.take_closed_receive(RingKind::RxData))?;
+        retirement
+            .rx_data
+            .retire(fence, RingKind::RxData, mt7925_setup::retire_receive)?;
+        Ok(())
+    }
+}
+
+/// Borrow the one initialized graph under the upper device-operation gate.
+/// No callback may retain an engine, TX service or registration beyond
+/// that gate. Regulatory/association admission remains a MAC responsibility.
+pub(crate) struct Live<'a, T, C, E, M, S, F>
+where
+    T: Send + 'static,
+    C: Delivery<T>,
+    E: Observer + Send + 'static,
+    M: MacRx + Send + 'static,
+    S: ReceiveSink + Send + 'static,
+    F: Recovery,
+{
+    pub(crate) context: &'a mut Context,
+    pub(crate) stations: &'a Arc<Stations<T, C>>,
+    pub(crate) tx: &'a Tx<T, C>,
+    pub(crate) engine: &'a Arc<Native<T, C, E, M, S, F>>,
+    pub(crate) registered: &'a Registered<Native<T, C, E, M, S, F>>,
+    pub(crate) global: Station,
+    pub(crate) inventory: Inventory,
+}
+
+/// One original PCI binding graph. Failed startup and retirement leave
+/// this owner available for explicit retry under PCI serialization.
+#[must_use = "retain the original device until explicit fenced retirement"]
+pub(crate) struct Binding<T, C, E, M, S, F>
+where
+    T: Send + 'static,
+    C: Delivery<T>,
+    E: Observer + Send + 'static,
+    M: MacRx + Send + 'static,
+    S: ReceiveSink + Send + 'static,
+    F: Recovery,
+{
+    lifecycle: lifecycle::Owner,
+    parts: Option<KBox<Parts<T, C, E, M, S, F>>>,
+}
+
+impl<T, C, E, M, S, F> Binding<T, C, E, M, S, F>
+where
+    T: Send + 'static,
+    C: Delivery<T>,
+    E: Observer + Send + 'static,
+    M: MacRx + Send + 'static,
+    S: ReceiveSink + Send + 'static,
+    F: Recovery,
+{
+    /// Allocate and bind the actual command, RX, TX, status, station and
+    /// worker owners before any new DMA address is visible to the device.
+    /// The two MAC receive consumers may share the same association owner.
+    ///
+    /// # Safety
+    /// The caller exclusively owns this PCI binding and DMA configuration;
+    /// all previous generations are fenced. The callback factory must not
+    /// publish commands or data and must not retain raw hardware owners.
+    pub(crate) unsafe fn prepare(
+        pdev: &pci::Device<Core>,
+        epoch: Epoch,
+        limits: Limits,
+        delivery: C,
+        recovery: F,
+        callbacks: impl FnOnce(&Arc<Stations<T, C>>) -> Result<(E, [(M, S); 2])>,
+    ) -> core::result::Result<Self, Failure> {
+        let (context, mut rings) =
+            Context::prepare(pdev, epoch, limits.rx, limits.mailbox_records)?;
+        let status = StatusService::allocate(epoch, delivery)?;
+        let stations = Stations::allocate(epoch, status.clone())?;
+        let global = stations.reserve_global()?;
+        let (events, [(mcu_mac, mcu_other), (data_mac, data_other)]) = callbacks(&stations)?;
+        let resources = CommandResources::prepare(
+            context.resources.device().clone(),
+            context.mailbox.clone(),
+            context.event_router(&stations, events),
+            limits.rx.bytes,
+        )?;
+        let tx = Self::allocate_tx(epoch, &context, &status, &mut rings)?;
+        let sink = |mac, other| {
+            TxFreeSink::new(
+                tx.clone(),
+                MacSink {
+                    mac: RxStatus {
+                        status: status.clone(),
+                        mac,
+                    },
+                    other,
+                },
+            )
+        };
+        let mcu_sink = sink(mcu_mac, mcu_other)?;
+        let data_sink = sink(data_mac, data_other)?;
+        let engine = Engine::allocate(
+            context.resources.device().clone(),
+            context.mailbox.clone(),
+            limits.poll_budget,
+            context.receive_extent(),
+            tx.clone(),
+            recovery,
+        )?;
+        Self::install_commands(&engine, resources, &mut rings)?;
+        Self::install_receive(&engine, rings.rx_mcu.take().ok_or(EIO)?, mcu_sink)?;
+        Self::install_receive(&engine, rings.rx_data.take().ok_or(EIO)?, data_sink)?;
+        let workers = Workers::new(context.control.clone(), engine.clone())?;
+        Ok(Self {
+            lifecycle: lifecycle::Owner::new(),
+            parts: Some(
+                KBox::new_uninit(GFP_KERNEL)
+                    .map_err(|_| Failure::Kernel(ENOMEM))?
+                    .write(Parts {
+                        registered: None,
+                        workers: Some(workers),
+                        engine,
+                        status,
+                        stations,
+                        tx,
+                        context,
+                        global,
+                        fence: None,
+                        retirement: KBox::new_uninit(GFP_KERNEL)
+                            .map_err(|_| Failure::Kernel(ENOMEM))?
+                            .write(const { Retirement::new() }),
+                    }),
+            ),
+        })
+    }
+
+    #[inline(never)]
+    fn allocate_tx(
+        epoch: Epoch,
+        context: &Context,
+        status: &Status<T, C>,
+        rings: &mut mt7925_setup::RingSet<token::Ticket>,
+    ) -> core::result::Result<Tx<T, C>, Failure> {
+        let tokens = token::Pool::new(epoch, TokenSlots::allocate()?).map_err(|_| EINVAL)?;
+        let tx = TxService::allocate(context.mailbox.clone(), status.clone())?;
+        let queue =
+            TxService::<Mapped<T>, Status<T, C>>::bind(rings.data.take().ok_or(EIO)?, tokens)
+                .map_err(|_| EINVAL)?;
+        tx.install(queue).map_err(|_| EINVAL)?;
+        Ok(tx)
+    }
+
+    #[inline(never)]
+    fn install_commands(
+        engine: &Native<T, C, E, M, S, F>,
+        resources: CommandResources<EventsFor<E, T, C>>,
+        rings: &mut mt7925_setup::RingSet<token::Ticket>,
+    ) -> core::result::Result<(), Failure> {
+        let commands = Commands::bind(
+            resources,
+            rings.mcu.take().ok_or(EIO)?,
+            rings.firmware.take().ok_or(EIO)?,
+        )
+        .map_err(|_| EINVAL)?;
+        engine.install_commands(commands)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn install_receive(
+        engine: &Native<T, C, E, M, S, F>,
+        queue: ReceiveQueue,
+        sink: Sink<T, C, M, S>,
+    ) -> core::result::Result<(), Failure> {
+        engine.install_receive(Receive { queue, sink })?;
+        Ok(())
+    }
+
+    pub(crate) const fn state(&self) -> State {
+        self.lifecycle.state()
+    }
+
+    /// Start the prepared binding, retiring it on startup failure. Both
+    /// failures remain observable if retirement cannot finish.
+    /// # Safety
+    /// Same original PCI binding, device lock and exclusive lifecycle gate
+    /// held. No earlier DMA owners may remain unfenced. Callbacks must
+    /// accept boot-time events with no associated links or data admission.
+    pub(crate) unsafe fn probe_locked(
+        &mut self,
+        pdev: &pci::Device<Core>,
+    ) -> core::result::Result<(), OperationFailure> {
+        if self.state() != State::Prepared {
+            return Err(OperationFailure::Startup(lifecycle::StartupFailure::State(
+                self.state(),
+            )));
+        }
+        self.check_device(pdev)?;
+        self.lifecycle
+            .probe(&mut Operations {
+                parts: &mut self.parts,
+                pdev,
+            })
+            .map_err(OperationFailure::Startup)
+    }
+
+    /// Borrow the initialized owners, not a second registry or transport.
+    /// The caller must serialize upper MAC producers with this borrow.
+    pub(crate) fn live(&mut self) -> Option<Live<'_, T, C, E, M, S, F>> {
+        if self.state() != State::Live {
+            return None;
+        }
+        let parts = self.parts.as_deref_mut()?;
+        if parts.context.mailbox.is_closed() {
+            return None;
+        }
+        let inventory = parts.context.inventory()?;
+        Some(Live {
+            context: &mut parts.context,
+            stations: &parts.stations,
+            tx: &parts.tx,
+            engine: &parts.engine,
+            registered: parts.registered.as_ref()?,
+            global: parts.global,
+            inventory,
+        })
+    }
+
+    /// # Safety
+    /// The caller holds the exact PCI device lock and lifecycle gate,
+    /// has stopped/joined all upper MAC producers and retains valid PCI
+    /// access and DMA configuration until this operation succeeds.
+    /// On any failure retain this binding; never return it as a
+    /// successfully removed device or start a replacement generation.
+    pub(crate) unsafe fn retire_locked(
+        &mut self,
+        pdev: &pci::Device<Core>,
+    ) -> core::result::Result<(), OperationFailure> {
+        if self.state() == State::Retired {
+            return Ok(());
+        }
+        self.check_device(pdev)?;
+        self.lifecycle
+            .retire(&mut Operations {
+                parts: &mut self.parts,
+                pdev,
+            })
+            .map_err(OperationFailure::Lifecycle)
+    }
+
+    fn check_device(&self, pdev: &pci::Device<Core>) -> core::result::Result<(), OperationFailure> {
+        if self
+            .parts
+            .as_ref()
+            .is_some_and(|parts| parts.context.resources.matches(pdev))
+        {
+            Ok(())
+        } else {
+            Err(OperationFailure::Identity)
+        }
+    }
+}
+
+impl<T, C, E, M, S, F> Drop for Binding<T, C, E, M, S, F>
+where
+    T: Send + 'static,
+    C: Delivery<T>,
+    E: Observer + Send + 'static,
+    M: MacRx + Send + 'static,
+    S: ReceiveSink + Send + 'static,
+    F: Recovery,
+{
+    fn drop(&mut self) {
+        let Some(parts) = self.parts.as_mut() else {
+            return;
+        };
+        // Explicit retirement is mandatory for exposed resources. The
+        // existing guarded ring/token mappings fail retained on accidental
+        // destruction; never fabricate a fence in Drop.
+        if self.lifecycle.state() != State::Prepared {
+            pr_err!(
+                "MT7925 binding dropped without complete retirement: {:?}\n",
+                self.lifecycle.state()
+            );
+        }
+        if matches!(self.lifecycle.state(), State::Live | State::Closing { .. })
+            && let Err(error) = parts.close()
+        {
+            pr_err!("MT7925 binding close during drop: {:?}\n", error);
+        }
+    }
+}
+
+struct Operations<'a, T, C, E, M, S, F>
+where
+    T: Send + 'static,
+    C: Delivery<T>,
+    E: Observer + Send + 'static,
+    M: MacRx + Send + 'static,
+    S: ReceiveSink + Send + 'static,
+    F: Recovery,
+{
+    parts: &'a mut Option<KBox<Parts<T, C, E, M, S, F>>>,
+    pdev: &'a pci::Device<Core>,
+}
+
+impl<T, C, E, M, S, F> Operations<'_, T, C, E, M, S, F>
+where
+    T: Send + 'static,
+    C: Delivery<T>,
+    E: Observer + Send + 'static,
+    M: MacRx + Send + 'static,
+    S: ReceiveSink + Send + 'static,
+    F: Recovery,
+{
+    fn parts(&mut self) -> core::result::Result<&mut Parts<T, C, E, M, S, F>, Failure> {
+        self.parts.as_deref_mut().ok_or(Failure::Kernel(ENODEV))
+    }
+}
+
+impl<T, C, E, M, S, F> lifecycle::Platform for Operations<'_, T, C, E, M, S, F>
+where
+    T: Send + 'static,
+    C: Delivery<T>,
+    E: Observer + Send + 'static,
+    M: MacRx + Send + 'static,
+    S: ReceiveSink + Send + 'static,
+    F: Recovery,
+{
+    type Error = Failure;
+
+    fn reset(&mut self) -> core::result::Result<(), Failure> {
+        // SAFETY: probe_locked establishes the original exclusive binding,
+        // preceding generation fence and private new ring inventory.
+        unsafe {
+            self.parts()?.context.reset()?;
+        }
+        Ok(())
+    }
+
+    fn expose(&mut self) -> core::result::Result<(), Failure> {
+        let parts = self.parts()?;
+        let data = parts.tx.arm()?;
+        let [mcu, firmware, rx_mcu, rx_data] = parts.engine.arm()?;
+        parts
+            .context
+            .control
+            .configure([data, mcu, firmware, rx_mcu, rx_data], true)
+            .map_err(mt7925_setup::Failure::Plane)?;
+        Ok(())
+    }
+
+    fn refill(&mut self) -> core::result::Result<(), Failure> {
+        let parts = self.parts()?;
+        let mut time = LinuxTime;
+        let deadline = time.now_ms().saturating_add(100);
+        loop {
+            let Some((kind, error)) = parts.engine.initial_refill()? else {
+                return Ok(());
+            };
+            if time.now_ms() >= deadline {
+                return Err(Failure::InitialRefill { kind, error });
+            }
+            time.sleep_ms(1);
+        }
+    }
+
+    fn register(&mut self) -> core::result::Result<(), Failure> {
+        let pdev = self.pdev;
+        let parts = self.parts()?;
+        let workers = parts.workers.take().ok_or(EINVAL)?;
+        let vector = parts.context.resources.irq_vector()?;
+        parts.registered = Some(vector.register(pdev, workers)?);
+        Ok(())
+    }
+
+    fn start_dma(&mut self) -> core::result::Result<(), Failure> {
+        let parts = self.parts()?;
+        let registration = parts.registered.as_ref().ok_or(EINVAL)?;
+        if !registration.matches(&parts.context.control, &parts.engine) {
+            return Err(EINVAL.into());
+        }
+        // SAFETY: exact five owners installed, armed, fully posted and
+        // registered by preceding successful lifecycle steps.
+        unsafe { registration.start(&parts.context.resources, &parts.context.control) }
+            .map_err(mt7925_setup::Failure::Start)?;
+        Ok(())
+    }
+
+    fn boot(&mut self) -> core::result::Result<(), Failure> {
+        let parts = self.parts()?;
+        parts.context.download(&parts.engine)?;
+        Ok(())
+    }
+
+    fn discover(&mut self) -> core::result::Result<(), Failure> {
+        let parts = self.parts()?;
+        parts.context.configure(&parts.engine)?;
+        Ok(())
+    }
+
+    fn global_station(&mut self) -> core::result::Result<(), Failure> {
+        let parts = self.parts()?;
+        parts
+            .stations
+            .prepare_global(&parts.context, parts.global)?;
+        parts.stations.activate(parts.global)?;
+        if !parts.engine.ordinary_admitted() {
+            return Err(EPIPE.into());
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> core::result::Result<(), Failure> {
+        self.parts()?.close()
+    }
+
+    fn fence(&mut self) -> core::result::Result<(), Failure> {
+        let pdev = self.pdev;
+        let parts = self.parts()?;
+        // SAFETY: retire_locked supplies the held PCI device lock; close
+        // joined IRQ, command and status workers and the caller joined
+        // all upper producers. No resource can be rearmed after closing.
+        parts.fence = Some(unsafe { parts.context.resources.reset_fence_locked(pdev)? });
+        Ok(())
+    }
+
+    fn release(&mut self, exposed: bool) -> core::result::Result<(), Failure> {
+        if exposed {
+            self.parts()?.drain()?;
+        }
+        // All mapping owners retired, or never armed. Drop CPU resources
+        // and release the original exclusive PCI claim only now.
+        *self.parts = None;
+        Ok(())
+    }
+}

@@ -17,7 +17,7 @@ use wireless_mt7925::{
     device_config, dma, dma_link, filter,
     firmware::PatchOutcome,
     hif, offchannel,
-    pci::{RingKind, RingMemory},
+    pci::RingKind,
     plane, pm, regulatory, ring, roc, rx, scan, scheduled,
     session::Epoch,
 };
@@ -30,7 +30,7 @@ use super::{
     },
     mt7925_cqm,
     mt7925_inbox::{Events, Mailbox},
-    mt7925_irq::{ControlPlane, Service},
+    mt7925_irq::ControlPlane,
     mt7925_offchannel::{self, Controller, EventRouter, Observer},
     mt7925_pci::{CloseReport, ImageFailure, Images, Registered, Resources},
     mt7925_service::{DataTx, Engine, PowerFailure, Recovery},
@@ -67,47 +67,36 @@ fn allocate_receive(
     ReceiveQueue::new(ring, assembly).map_err(|_| EINVAL)
 }
 
-/// All five owners together until ring programming and receive prefill
-/// succeed. Data TX metadata is supplied by the MAC/token layer.
-pub(crate) struct RingSet<T> {
-    pub(crate) data: DataRing<T>,
-    pub(crate) mcu: CommandRing,
-    pub(crate) firmware: CommandRing,
-    pub(crate) rx_mcu: ReceiveQueue,
-    pub(crate) rx_data: ReceiveQueue,
+/// Heap-resident inventory of private, unarmed rings. Individual transfers
+/// avoid putting the full ring aggregate on a kernel call stack.
+pub(super) struct RingSet<T> {
+    pub(super) data: Option<DataRing<T>>,
+    pub(super) mcu: Option<CommandRing>,
+    pub(super) firmware: Option<CommandRing>,
+    pub(super) rx_mcu: Option<ReceiveQueue>,
+    pub(super) rx_data: Option<ReceiveQueue>,
 }
 
 impl<T> RingSet<T> {
-    fn allocate(device: &Device<Bound>, bar: &Bar, limits: ReceiveLimits) -> Result<Self> {
-        Ok(Self {
-            data: allocate_ring(device, bar, RingKind::TxData)?,
-            mcu: allocate_ring(device, bar, RingKind::TxMcu)?,
-            firmware: allocate_ring(device, bar, RingKind::TxFirmware)?,
-            rx_mcu: allocate_receive(device, bar, RingKind::RxMcu, limits)?,
-            rx_data: allocate_receive(device, bar, RingKind::RxData, limits)?,
-        })
-    }
-
-    fn memories(&self) -> [RingMemory; 5] {
-        [
-            self.data.backend().memory(),
-            self.mcu.backend().memory(),
-            self.firmware.backend().memory(),
-            self.rx_mcu.memory(),
-            self.rx_data.memory(),
-        ]
-    }
-
-    fn arm(&self) {
-        self.data.backend().arm();
-        self.mcu.backend().arm();
-        self.firmware.backend().arm();
-        self.rx_mcu.arm();
-        self.rx_data.arm();
-    }
-
-    fn fully_posted(&self) -> bool {
-        self.rx_mcu.fully_posted() && self.rx_data.fully_posted()
+    #[inline(never)]
+    fn allocate(device: &Device<Bound>, bar: &Bar, limits: ReceiveLimits) -> Result<KBox<Self>> {
+        let mut rings = KBox::new_uninit(GFP_KERNEL)?.write(
+            const {
+                Self {
+                    data: None,
+                    mcu: None,
+                    firmware: None,
+                    rx_mcu: None,
+                    rx_data: None,
+                }
+            },
+        );
+        rings.data = Some(allocate_ring(device, bar, RingKind::TxData)?);
+        rings.mcu = Some(allocate_ring(device, bar, RingKind::TxMcu)?);
+        rings.firmware = Some(allocate_ring(device, bar, RingKind::TxFirmware)?);
+        rings.rx_mcu = Some(allocate_receive(device, bar, RingKind::RxMcu, limits)?);
+        rings.rx_data = Some(allocate_receive(device, bar, RingKind::RxData, limits)?);
+        Ok(rings)
     }
 }
 
@@ -127,12 +116,6 @@ pub(crate) enum Failure {
     Start(super::mt7925_pci::StartFailure),
     Power(PowerFailure),
     Pause(CloseReport),
-}
-
-#[derive(Debug)]
-pub(crate) struct InitialRefill {
-    pub(crate) mcu: rx::Refill<Error>,
-    pub(crate) data: rx::Refill<Error>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -204,7 +187,8 @@ impl Context {
     }
 
     pub(crate) fn ready_for(&self, epoch: Epoch) -> bool {
-        self.power == PowerState::Awake
+        !self.mailbox.is_closed()
+            && self.power == PowerState::Awake
             && self.hif.state() == hif::State::Active
             && self.sleep_policy.state() == pm::State::Runtime
             && self.boot.state() == boot::State::Ready
@@ -427,6 +411,10 @@ impl Context {
         Ok(inventory)
     }
 
+    pub(super) const fn inventory(&self) -> Option<device_config::Inventory> {
+        self.inventory
+    }
+
     /// Revoke all policy permits before the platform closes/drains TX,
     /// firmware scans and off-channel activity. Reapply only after that
     /// fence and while holding the exclusive radio configuration owner.
@@ -639,19 +627,23 @@ impl Context {
     }
 }
 
-/// All fallible CPU allocation and image validation precedes ring arming.
-pub(crate) struct PreparedDevice<T> {
-    context: Context,
-    rings: RingSet<T>,
+// Separate heap construction from the wider preparation graph; the table
+// has a large inline channel and rule inventory.
+#[inline(never)]
+fn allocate_channels() -> Result<KBox<regulatory::Table>> {
+    let output = KBox::new_uninit(GFP_KERNEL)?;
+    Ok(output.write(const { regulatory::Table::new() }))
 }
 
-impl<T> PreparedDevice<T> {
-    pub(crate) fn prepare(
+impl Context {
+    /// Allocate the unarmed ring inventory and the device-wide control owners.
+    #[inline(never)]
+    pub(super) fn prepare(
         pdev: &pci::Device<Core>,
         epoch: Epoch,
         limits: ReceiveLimits,
         records: NonZeroUsize,
-    ) -> core::result::Result<Self, Failure> {
+    ) -> core::result::Result<(Self, KBox<RingSet<wireless_mt7925::token::Ticket>>), Failure> {
         if limits.extent.get() > wireless_mt7925::descriptor::DMA_LEN_MAX {
             return Err(Failure::Kernel(EINVAL));
         }
@@ -663,8 +655,7 @@ impl<T> PreparedDevice<T> {
         let device: &Device<Core> = pdev.as_ref();
         let rings = RingSet::allocate(device, &bar, limits).map_err(Failure::Kernel)?;
         let control = ControlPlane::new(bar, mailbox.clone()).map_err(Failure::Kernel)?;
-        let channels =
-            KBox::new(regulatory::Table::new(), GFP_KERNEL).map_err(|_| Failure::Kernel(ENOMEM))?;
+        let channels = allocate_channels().map_err(Failure::Kernel)?;
         let extent = u16::MAX as usize - wireless_mt7925::mcu::UNIFIED_HEADER_LEN;
         let mut policy_scratch =
             KVVec::with_capacity(extent, GFP_KERNEL).map_err(|_| Failure::Kernel(ENOMEM))?;
@@ -673,8 +664,8 @@ impl<T> PreparedDevice<T> {
                 .push(0, GFP_KERNEL)
                 .map_err(|_| Failure::Kernel(ENOMEM))?;
         }
-        Ok(Self {
-            context: Context {
+        Ok((
+            Self {
                 resources,
                 control,
                 mailbox,
@@ -697,21 +688,15 @@ impl<T> PreparedDevice<T> {
                 policy_scratch,
             },
             rings,
-        })
-    }
-
-    pub(crate) fn context(&mut self) -> &mut Context {
-        &mut self.context
+        ))
     }
 
     /// # Safety
     /// Probe/remove serialization is held, any previous generation has
     /// been fenced, and no workers or command producers access these
-    /// rings. Keep this object on any error after arming.
-    pub(crate) unsafe fn reset_and_configure(
-        &mut self,
-    ) -> core::result::Result<boot::Chip, Failure> {
-        let context = &mut self.context;
+    /// rings. New DMA addresses must remain private throughout reset.
+    pub(crate) unsafe fn reset(&mut self) -> core::result::Result<boot::Chip, Failure> {
+        let context = self;
         if context.boot.state() != boot::State::Cold {
             return Err(Failure::Kernel(EBUSY));
         }
@@ -737,66 +722,8 @@ impl<T> PreparedDevice<T> {
             }
             time.sleep_ms(1);
         }
-        self.rings.arm();
-        context
-            .control
-            .configure(self.rings.memories(), true)
-            .map_err(Failure::Plane)?;
         Ok(chip)
     }
-
-    /// Retry an allocation shortage without resetting producer indices.
-    /// On any ring fault the caller retains both queues for fenced drain.
-    pub(crate) fn prefill(&mut self) -> core::result::Result<InitialRefill, Failure> {
-        let extent = self.context.receive_extent;
-        if self.context.control.dma_state() != dma::State::Configured {
-            return Err(Failure::Kernel(EBUSY));
-        }
-        let device = self.context.resources.device();
-        let mcu = self
-            .rings
-            .rx_mcu
-            .refill(device, extent, RingKind::RxMcu.capacity())
-            .map_err(|error| Failure::Refill {
-                kind: RingKind::RxMcu,
-                error,
-            })?;
-        let data = self
-            .rings
-            .rx_data
-            .refill(device, extent, RingKind::RxData.capacity())
-            .map_err(|error| Failure::Refill {
-                kind: RingKind::RxData,
-                error,
-            })?;
-        Ok(InitialRefill { mcu, data })
-    }
-
-    /// Transfer the fully posted rings for installation in the independent
-    /// command/RX/TX worker owners. No worker has been admitted yet.
-    pub(crate) fn into_ready(self) -> core::result::Result<(Context, RingSet<T>), Self> {
-        if self.context.control.dma_state() != dma::State::Configured || !self.rings.fully_posted()
-        {
-            return Err(self);
-        }
-        Ok((self.context, self.rings))
-    }
-
-    /// Failure recovery keeps the resource and ring owners available.
-    pub(crate) fn into_recovery(self) -> (Context, RingSet<T>) {
-        (self.context, self.rings)
-    }
-}
-
-/// Start the already registered worker engine, after all five owners have
-/// been installed and prefill has succeeded.
-pub(crate) unsafe fn start<S: Service>(
-    context: &Context,
-    registered: &Registered<S>,
-) -> core::result::Result<(), Failure> {
-    // SAFETY: the caller holds setup serialization and has installed
-    // the exact fully posted native ring owners in the registered engine.
-    unsafe { registered.start(&context.resources, &context.control) }.map_err(Failure::Start)
 }
 
 /// A failed retirement retains the ring or its coherent backend.

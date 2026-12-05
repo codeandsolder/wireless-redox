@@ -381,9 +381,11 @@ impl Table {
         Some(segment)
     }
 
-    fn sku(&self, policy: Policy<'_>, channel: Channel) -> power::Record {
+    fn sku(&self, policy: Policy<'_>, channel: Channel, record: &mut power::Record) {
         let mut found = false;
-        let mut limits = [126; power::SKU_LEN];
+        record.channel = channel.number.to_le_bytes()[0];
+        let limits = &mut record.limits;
+        limits.fill(126);
         for width in [20, 40, 80, 160] {
             if channel.band == Band::Ghz2 && width > 40 {
                 continue;
@@ -407,12 +409,10 @@ impl Table {
                     .lookup(sub)
                     .and_then(|entry| policy.channels[usize::from(entry.host_index)].rates)
                 {
-                    for (limit, rate) in limits.iter_mut().zip(rates.encode(channel.band)) {
-                        *limit = (*limit).min(rate.max(-127));
-                    }
+                    rates.restrict(channel.band, limits);
                 }
             }
-            for limit in &mut limits {
+            for limit in &mut *limits {
                 *limit = (*limit).min(segment.limit);
             }
             if segment.no_cck {
@@ -421,10 +421,6 @@ impl Table {
         }
         if !found {
             limits.fill(-127);
-        }
-        power::Record {
-            channel: channel.number.to_le_bytes()[0],
-            limits,
         }
     }
 }
@@ -1098,7 +1094,7 @@ impl<'a> Selection<'a> {
                         band,
                         number: u16::from(number),
                     };
-                    *record = table.sku(policy, channel);
+                    table.sku(policy, channel, record);
                     let ceiling = record.limits.iter().copied().max().ok_or(Error::Geometry)?;
                     table.sku_ceiling[sku_index(channel).ok_or(Error::Geometry)?] = ceiling;
                 }

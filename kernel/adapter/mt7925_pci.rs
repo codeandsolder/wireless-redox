@@ -151,6 +151,10 @@ impl Resources {
         })
     }
 
+    pub(super) fn matches(&self, pdev: &pci::Device<Core>) -> bool {
+        self.claim.matches(pdev)
+    }
+
     pub(crate) const fn epoch(&self) -> Epoch {
         self.epoch
     }
