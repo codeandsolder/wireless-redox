@@ -317,9 +317,12 @@ The C registration shim's operation and policy metadata are generated from
 the same pinned reference oracle as the Rust schema (21 reachable policy
 tables). `crates/cfg80211/src/nl80211/generate-schema.sh --check` also checks
 the kernel include; its custom validators call the real Rust validation
-functions. Extended ACKs propagate errno, a diagnostic category and the
-checked offending attribute offset when available; exact legacy diagnostic
-strings and policy-detail TLVs are not qualified here.
+functions. Extended ACKs preserve the original family-parser errno, exact
+diagnostic text (including absent messages and bounded dynamic formatting),
+offending attribute offset and generated policy descriptor identity. The
+adapter copies the text into kernel-owned extack storage and resolves the
+descriptor without parsing the attribute stream again. The original C oracle
+compares these fields for every request fixture.
 
 With the exact target compiler arguments described above:
 
@@ -364,19 +367,18 @@ and notifier unregister joins socket-close callbacks. The family and its
 callback metadata are not reused within the module lifetime. Production
 driver composition and full userspace ABI qualification remain separate.
 
-Current qualification checkpoint: the patched Wave 7 ARM64 generic-netlink
-core and standalone composite object compile and link, and the 4096-byte
-Rust stack-frame check passes (2928-byte maximum). The userspace harness
-compiles with strict warnings and its host-execution guard is tested.
-Live guest ABI qualification and final target modpost remain outstanding;
-the isolated x86 guest build encountered managed compiler-cache/toolchain
-failures. These are not successful live netlink test results.
+Current qualification checkpoint (#212): the patched Wave 7 Linux 6.18.64
+ARM64 native generic-netlink composite links using the managed compiler
+wrappers. The 4096-byte Rust stack-frame check passes with a maximum frame of
+3264 bytes (35 measured functions). Full production ARM64 module modpost
+still requires the exact complete patched kernel's Module.symvers.
 
-The regulatory reply ABI migration uses the actual skb tail position for each
-multipart record and the target alignment policy. Cursor advancement follows
-successful outer append. The updated standalone composite was rebuilt on
-patched Wave 7 Linux 6.18.64 ARM64 using the managed compiler wrappers
-(commit bae9c7f7267674c8f597384777b17d0a5b4167dc); its maximum measured
-probe frame remained 2928 bytes. The updated guest harness compiles with
-strict warnings and rejects execution outside guest PID 1; the cross-namespace
-assertions still require a live isolated guest.
+An isolated patched Linux 6.18.64 x86-64 kernel and native probe module
+successfully build, pass modpost, boot and load. The live userspace harness
+passes 19,456 checks, including 370 policy rules, 99 nested policy records,
+actual extended ACK TLVs, 96/192/0-record dumps, socket-cookie rebinding,
+namespace isolation, global and namespace capability scopes, and
+all-network-namespace regulatory multicast. Original C differential testing
+matches 367,298 request fixtures and 80 notification payloads. These are
+standalone family qualification results, not physical-radio or final
+production integration results.
