@@ -80,7 +80,7 @@ impl Michael {
 
 impl Drop for Michael {
     fn drop(&mut self) {
-        use crate::crypto::secret::erase;
+        use crate::crypto::erase;
         erase(core::slice::from_mut(&mut self.left));
         erase(core::slice::from_mut(&mut self.right));
         erase(&mut self.partial);
