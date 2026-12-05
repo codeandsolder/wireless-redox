@@ -79,11 +79,18 @@ fi
 "$@" "$work/oracle.o" -o "$work/oracle"
 "$work/oracle" uapi > "$work/uapi.rs"
 "$work/oracle" schema > "$work/schema.rs"
+"$work/oracle" kernel > "$work/genl_policy.inc"
 # Command registration is taken from the actual genl_ops/genl_small_ops,
 # not the UAPI enum (which also includes notification-only command IDs).
-awk '
-/^static const struct genl_ops nl80211_ops\[\]/ { active=1; feature="Always"; print "static OPERATIONS: [Option<Operation>; uapi::NL80211_CMD_MAX as usize + 1] = {"; print "    let mut ops = [None; uapi::NL80211_CMD_MAX as usize + 1];"; next }
-/^static struct genl_family nl80211_fam/ && active { active=0; print "    ops"; print "};"; print "pub(super) fn operation(command: u8) -> Option<Operation> { OPERATIONS.get(usize::from(command)).copied().flatten() }"; next }
+awk -v kernel="$work/genl_policy.inc" '
+FNR == NR {
+    if ($1 == "pub" && $2 == "const" && $3 ~ /^NL80211_CMD_/ && $4 == "u8") {
+        name=$3; sub(/:$/, "", name); value=$6; sub(/;$/, "", value); ids[name]=value
+    }
+    next
+}
+/^static const struct genl_ops nl80211_ops\[\]/ { active=1; feature="Always"; print "static const struct genl_ops redox_genl_ops[] = {" >> kernel; print "static OPERATIONS: [Option<Operation>; uapi::NL80211_CMD_MAX as usize + 1] = {"; print "    let mut ops = [None; uapi::NL80211_CMD_MAX as usize + 1];"; next }
+/^static struct genl_family nl80211_fam/ && active { active=0; print "};" >> kernel; print "    ops"; print "};"; print "pub(super) fn operation(command: u8) -> Option<Operation> { OPERATIONS.get(usize::from(command)).copied().flatten() }"; next }
 !active { next }
 /^#ifdef CONFIG_PM/ { feature="PowerManagement"; next }
 /^#ifdef CPTCFG_CFG80211_CRDA_SUPPORT/ { feature="Crda"; next }
@@ -102,19 +109,36 @@ awk '
     do_policy = doit == "true" ? (liberal == "true" ? "Some(Validation::Liberal)" : "Some(Validation::Strict)") : "None"
     dump_policy = dumpit == "true" ? (unchecked == "true" ? "Some(Validation::Unchecked)" : "Some(Validation::Strict)") : "None"
     printf "    ops[uapi::%s as usize] = Some(Operation { doit: %s, dumpit: %s, permission: Permission::%s, feature: Feature::%s });\n", cmd, do_policy, dump_policy, permission, feature
+    if (!(cmd in ids)) exit 2
+    if (feature == "PowerManagement") print "#ifdef CONFIG_PM" >> kernel
+    if (feature == "Crda") print "#ifdef REDOX_GENL_CRDA" >> kernel
+    if (feature == "Testmode") print "#ifdef REDOX_GENL_TESTMODE" >> kernel
+    printf "\t{ .cmd = %s", ids[cmd] >> kernel
+    if (doit == "true") printf ", .doit = redox_doit" >> kernel
+    if (dumpit == "true") printf ", .start = redox_start, .dumpit = redox_dump, .done = redox_done" >> kernel
+    if (liberal == "true" && unchecked == "true") printf ", .validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP" >> kernel
+    else if (liberal == "true") printf ", .validate = GENL_DONT_VALIDATE_STRICT" >> kernel
+    else if (unchecked == "true") printf ", .validate = GENL_DONT_VALIDATE_DUMP" >> kernel
+    if (permission == "NamespaceAdmin") printf ", .flags = GENL_UNS_ADMIN_PERM" >> kernel
+    if (permission == "GlobalAdmin") printf ", .flags = GENL_ADMIN_PERM" >> kernel
+    print " }," >> kernel
+    if (feature != "Always") print "#endif" >> kernel
     cmd=""
 }
-' "$source" >> "$work/schema.rs"
+' "$work/uapi.rs" "$source" >> "$work/schema.rs"
 # Keep the generated files in the same canonical format as handwritten Rust.
 rustfmt --edition 2024 "$work/uapi.rs" "$work/schema.rs"
+kernel_dir=$(git -C "$here" rev-parse --show-toplevel)/kernel/probe
 case "$mode" in
     --check|--parity)
         cmp "$work/uapi.rs" "$here/uapi.rs"
         cmp "$work/schema.rs" "$here/schema.rs"
+        cmp "$work/genl_policy.inc" "$kernel_dir/genl_policy.inc"
         ;;
     --write)
         cp "$work/uapi.rs" "$here/uapi.rs"
         cp "$work/schema.rs" "$here/schema.rs"
+        cp "$work/genl_policy.inc" "$kernel_dir/genl_policy.inc"
         ;;
     *) exit 2 ;;
 esac

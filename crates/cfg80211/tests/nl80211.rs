@@ -392,3 +392,31 @@ mod request {
         Ok(())
     }
 }
+
+#[test]
+fn kernel_policy_callbacks_use_original_native_validators() -> Result<(), String> {
+    use wireless_cfg80211::nl80211::decoder::{Errno, validate_custom_payload};
+    let mut beacon = [0; 36];
+    beacon[0] = 0x80;
+    let cases: [(&[u8], &[u8], bool); 9] = [
+        (&[], &[1, 2, 3], true),
+        (&beacon, &[0], true),
+        (&[0; 21], &[0; 20], false),
+        (&[1, 0x7f], &[0x80], false),
+        (&[0x50, 0x6f, 0x9a, 1, 0, 0], &[0; 6], true),
+        (&[0x12, 0, 0], &[0x12, 1, 0], false),
+        (&[], &[0x17, 16, 0], false),
+        (&[0; 11], &[0; 10], false),
+        (&[0; 6], &[0; 5], false),
+    ];
+    for (callback, (valid, invalid, identifies_attr)) in (0u8..).zip(cases) {
+        assert_eq!(validate_custom_payload(callback, valid), Ok(()));
+        let error = validate_custom_payload(callback, invalid)
+            .err()
+            .ok_or("invalid callback payload accepted")?;
+        assert_eq!(error.errno, Errno::Invalid);
+        assert_eq!(error.offset, identifies_attr.then_some(0));
+    }
+    assert!(validate_custom_payload(9, &[]).is_err());
+    Ok(())
+}
