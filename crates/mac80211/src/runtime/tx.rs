@@ -10,6 +10,8 @@
 use core::{num::NonZeroU64, ops::DerefMut};
 use wireless_ieee80211::msdu::EthernetHeader;
 
+pub mod ba;
+
 use crate::{
     mlme::{self, Admission, ConnectionId, RxLink},
     rx_security::{KeyEpoch, Keys, Scope},
@@ -34,6 +36,8 @@ pub enum Error {
     Queue(tx::Error),
     /// Native MLME state transition error.
     Mlme(mlme::Error),
+    /// Native TX Block Ack transition failure.
+    Ba(crate::tx_ba::Error),
 }
 
 impl From<tx::Error> for Error {
@@ -345,6 +349,7 @@ pub struct Publication {
     reservation: Reservation,
     receipt: Receipt,
     protection: Protection,
+    aggregation: crate::tx_ba::TxDisposition,
 }
 
 impl Publication {
@@ -352,6 +357,14 @@ impl Publication {
     #[must_use = "use the original station/link"]
     pub const fn route(self) -> Route {
         self.reservation.route
+    }
+
+    /// Current agreement/aggregation owner for the exact sequence domain.
+    /// Physical staging must additionally qualify the actual MPDU (e.g.
+    /// `QoS`, fragments, receiver and acknowledgement policy) before aggregating.
+    #[must_use = "use the actual negotiated aggregation owner"]
+    pub const fn aggregation(self) -> crate::tx_ba::TxDisposition {
+        self.aggregation
     }
 
     /// Exact encryption mode and key programming epoch for this attempt.
@@ -574,10 +587,18 @@ where
         }
         let protection = peer.admit(station, reservation.route)?;
         let receipt = self.scheduler.prepare_publication(reservation.ticket)?;
+        let aggregation = self.scheduler.ba_disposition(reservation.route.queue)?;
+        if matches!(
+            aggregation,
+            crate::tx_ba::TxDisposition::Held | crate::tx_ba::TxDisposition::Closed
+        ) {
+            return Err(Error::Queue(tx::Error::Stopped));
+        }
         Ok(Publication {
             reservation,
             receipt,
             protection,
+            aggregation,
         })
     }
 
@@ -717,7 +738,7 @@ where
         stopped: bool,
         now: u64,
     ) -> Result<(), Error> {
-        if reason == StopReason::Authorization {
+        if matches!(reason, StopReason::Authorization | StopReason::Aggregation) {
             return Err(Error::Admission);
         }
         self.check_route(route)?;
