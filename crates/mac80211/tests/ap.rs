@@ -4,10 +4,11 @@ use core::num::{NonZeroU8, NonZeroU64};
 use wireless_mac80211::ap::{
     AccessCategories, Aid, BeaconClock, BeaconOwner, BeaconTemplate, CsaOffsets, Error, GroupOwner,
     Tim,
+    buffer::{Limits, OwnerSlot, PacketSlot, Pool},
     lifecycle::{AccessPoint, ApLink, Configuration, LinkId, Outcome, Phase, Role, Switch},
     power_save::{
-        Ac, FrameCompletion, GroupQueue, MaxService, PowerSaveOwner, Queue, QueueKind, Response,
-        Station, StationPolicy, Trigger,
+        Ac, FrameCompletion, GroupQueue, MaxService, PowerSaveOwner, QueueKind, Response, Station,
+        StationPolicy, Trigger,
     },
 };
 
@@ -199,38 +200,44 @@ fn group_delivery_and_incarnation_fence() -> Result<(), String> {
     let id = check(ap.add_link(check(LinkId::new(1))?))?;
     let link = check(ap.link_mut(id))?;
     start(link, config(1, 10, 2)?)?;
-    let mut packets = [None; 2];
+    let mut arena = pool(2, 0)?;
     let c = clock(link)?;
-    let mut q = check(GroupQueue::new(c, NonZeroU64::MIN, &mut packets))?;
-    check(q.push(c, 1))?;
-    check(q.push(c, 2))?;
-    assert_eq!(check(q.push_evict(c, 3))?, Some(1));
+    let mut q = check(GroupQueue::new(&mut arena, c))?;
+    check(q.push(&mut arena, c, 1, 0, &mut []))?;
+    check(q.push(&mut arena, c, 2, 0, &mut []))?;
+    let mut removed = [None];
+    assert_eq!(check(q.push(&mut arena, c, 3, 0, &mut removed))?, 1);
+    assert_eq!(removed[0].take().map(|r| r.packet), Some(1));
     let ordinary = transmit(c, true)?;
-    assert!(matches!(q.reserve(c, ordinary), Err(Error::Stale)));
+    assert!(matches!(
+        q.reserve(&mut arena, c, ordinary),
+        Err(Error::Stale)
+    ));
     let dtim = check(c.reserve(true))?;
-    assert!(matches!(q.reserve(c, dtim), Err(Error::Stale)));
+    assert!(matches!(q.reserve(&mut arena, c, dtim), Err(Error::Stale)));
     check(c.publish(dtim))?;
     check(c.complete(dtim, true))?;
-    let (packet, ticket) = check(q.reserve(c, dtim))?
+    let (packet, ticket) = check(q.reserve(&mut arena, c, dtim))?
         .ok_or("missing first")?
         .into_parts();
-    let (first, more) = check(q.arm(c, ticket))?;
+    let (first, more) = check(q.arm(&arena, c, ticket))?;
     assert_eq!((packet, more), (2, true));
-    check(q.commit(c, ticket))?;
-    let (packet, ticket) = check(q.reserve(c, dtim))?
+    check(q.commit(&mut arena, c, ticket))?;
+    let (packet, ticket) = check(q.reserve(&mut arena, c, dtim))?
         .ok_or("missing last")?
         .into_parts();
-    let (last, more) = check(q.arm(c, ticket))?;
+    let (last, more) = check(q.arm(&arena, c, ticket))?;
     assert_eq!((packet, more), (3, false));
     assert!(c.group_allowed(dtim));
-    check(q.commit(c, ticket))?;
-    assert!(!q.drained());
+    check(q.commit(&mut arena, c, ticket))?;
+    assert!(!check(q.drained(&arena))?);
     check(q.complete(last))?;
     check(q.complete(first))?;
-    assert!(q.drained());
+    assert!(check(q.drained(&arena))?);
     assert!(!c.group_allowed(dtim));
-    check(q.push(c, 4))?;
-    assert!(matches!(q.reserve(c, dtim), Err(Error::Stale)));
+    check(q.push(&mut arena, c, 4, 0, &mut []))?;
+    assert!(matches!(q.reserve(&mut arena, c, dtim), Err(Error::Stale)));
+    check(q.close(&mut arena))?;
     let stop = check(link.stop())?;
     check(link.publish(stop))?;
     assert_eq!(
@@ -242,9 +249,13 @@ fn group_delivery_and_incarnation_fence() -> Result<(), String> {
     );
     start(link, config(6, 20, 1)?)?;
     let c = clock(link)?;
-    assert_eq!(q.push(c, 5), Err(5));
-    assert!(matches!(q.reserve(c, dtim), Err(Error::Stale)));
-    assert_eq!(q.retire_next(), Some(4));
+    assert_eq!(
+        q.push(&mut arena, c, 5, 0, &mut []).err().map(|r| r.packet),
+        Some(5)
+    );
+    assert!(matches!(q.reserve(&mut arena, c, dtim), Err(Error::Stale)));
+    assert_eq!(check(q.retire_next(&mut arena))?.map(|r| r.packet), Some(4));
+    check(q.retire(&mut arena))?;
     Ok(())
 }
 #[test]
@@ -270,10 +281,10 @@ fn firmware_offload_contract_and_ordered_receipts() -> Result<(), String> {
         c.firmware_transmitted(identity, 1, 0, true),
         Err(Error::Stale)
     );
-    let mut slots = [None::<u32>; 1];
+    let mut arena = pool::<u32>(1, 0)?;
     assert!(matches!(
-        GroupQueue::new(c, NonZeroU64::MIN, &mut slots),
-        Err((Error::Offload, _))
+        GroupQueue::new(&mut arena, c),
+        Err(Error::Offload)
     ));
     Ok(())
 }
@@ -388,39 +399,46 @@ fn every_csa_count_and_stop_during_announcement() -> Result<(), String> {
     assert_eq!(link.phase(), Phase::Stopped);
     Ok(())
 }
-type BorrowedQueues<'a> = [Queue<u32, &'a mut [Option<u32>; 4]>; 4];
-type OwnedQueues = [Queue<u32, Vec<Option<u32>>>; 4];
+type TestPool<P> = Pool<P, Vec<OwnerSlot>, Vec<PacketSlot<P>>>;
 
-fn queues(storage: &mut [[Option<u32>; 4]; 4]) -> Result<BorrowedQueues<'_>, String> {
-    let [voice, video, best_effort, background] = storage;
-    Ok([
-        check(Queue::new(voice))?,
-        check(Queue::new(video))?,
-        check(Queue::new(best_effort))?,
-        check(Queue::new(background))?,
-    ])
+fn pool<P: core::fmt::Debug>(normal: usize, filtered: usize) -> Result<TestPool<P>, String> {
+    pool_at(NonZeroU64::MIN, normal, filtered)
 }
+
+fn pool_at<P: core::fmt::Debug>(
+    epoch: NonZeroU64,
+    normal: usize,
+    filtered: usize,
+) -> Result<TestPool<P>, String> {
+    check(Pool::new(
+        epoch,
+        Limits { normal, filtered },
+        (0..8).map(|_| OwnerSlot::default()).collect::<Vec<_>>(),
+        (0..normal + filtered)
+            .map(|_| PacketSlot::default())
+            .collect::<Vec<_>>(),
+    ))
+}
+
 #[test]
 fn station_service_rollback_priority_and_completion() -> Result<(), String> {
     let mut storage = [None; 2];
     let mut ap = ap(&mut storage)?;
     let peer = check(ap.associate(check(Aid::new(1))?))?;
     let foreign = check(ap.associate(check(Aid::new(2))?))?;
-    let mut normal = [[None; 4]; 4];
-    let mut filtered = [[None; 4]; 4];
+    let mut arena = pool(16, 16)?;
     let policy = StationPolicy {
         sleep: PowerSaveOwner::Firmware,
         service: PowerSaveOwner::Host,
         tim: PowerSaveOwner::Host,
     };
-    let mut sta = Station::new(
+    let mut sta = check(Station::new(
+        &mut arena,
         peer,
         policy,
         check(AccessCategories::new(15))?,
         MaxService::Two,
-        check(queues(&mut normal))?,
-        check(queues(&mut filtered))?,
-    );
+    ))?;
     assert_eq!(
         sta.set_asleep(peer, PowerSaveOwner::Host, true),
         Err(Error::Offload)
@@ -430,16 +448,23 @@ fn station_service_rollback_priority_and_completion() -> Result<(), String> {
         Err(Error::Stale)
     );
     check(sta.set_asleep(peer, PowerSaveOwner::Firmware, true))?;
-    check(sta.buffer(Ac::Voice, QueueKind::Buffered, 1))?;
-    check(sta.buffer(Ac::Voice, QueueKind::Filtered, 2))?;
-    check(sta.buffer(Ac::BestEffort, QueueKind::Buffered, 3))?;
+    check(sta.buffer(&mut arena, Ac::Voice, QueueKind::Buffered, 1, 0, &mut []))?;
+    check(sta.buffer(&mut arena, Ac::Voice, QueueKind::Filtered, 2, 0, &mut []))?;
+    check(sta.buffer(
+        &mut arena,
+        Ac::BestEffort,
+        QueueKind::Buffered,
+        3,
+        0,
+        &mut [],
+    ))?;
     let mut batch = [const { None }; 2];
-    assert_eq!(sta.tim_pending(), Some(true));
+    assert_eq!(check(sta.tim_pending(&arena))?, Some(true));
     assert_eq!(
-        sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch[..1]),
+        sta.trigger(&mut arena, Trigger::Uapsd(Ac::Voice), &mut batch[..1]),
         Err(Error::Buffer)
     );
-    let s = check(sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch))?;
+    let s = check(sta.trigger(&mut arena, Trigger::Uapsd(Ac::Voice), &mut batch))?;
     assert_eq!(
         s.response,
         Response::Host {
@@ -450,13 +475,16 @@ fn station_service_rollback_priority_and_completion() -> Result<(), String> {
     assert_eq!(batch[0].as_ref().map(|p| *p.packet()), Some(2));
     assert_eq!(batch[1].as_ref().map(|p| *p.packet()), Some(1));
     assert_eq!(sta.finish_service(s.ticket), Err(Error::Stale));
-    check(sta.buffer(Ac::Voice, QueueKind::Buffered, 4))?;
+    check(sta.buffer(&mut arena, Ac::Voice, QueueKind::Buffered, 4, 0, &mut []))?;
     batch.swap(0, 1);
-    assert_eq!(sta.cancel_service(s.ticket, &mut batch), Err(Error::Stale));
+    assert_eq!(
+        sta.cancel_service(&mut arena, s.ticket, &mut batch),
+        Err(Error::Stale)
+    );
     batch.swap(0, 1);
-    check(sta.cancel_service(s.ticket, &mut batch))?;
+    check(sta.cancel_service(&mut arena, s.ticket, &mut batch))?;
     assert!(batch.iter().all(Option::is_none));
-    let next = check(sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch))?;
+    let next = check(sta.trigger(&mut arena, Trigger::Uapsd(Ac::Voice), &mut batch))?;
     assert_ne!(next.ticket, s.ticket);
     assert_eq!(batch[0].as_ref().map(|p| *p.packet()), Some(2));
     assert_eq!(batch[1].as_ref().map(|p| *p.packet()), Some(1));
@@ -470,21 +498,21 @@ fn station_service_rollback_priority_and_completion() -> Result<(), String> {
     let last = next.frame_policy(1, true).ok_or("policy")?;
     assert!(last.eosp);
     assert_eq!(last.completion, FrameCompletion::Terminal);
-    check(sta.arm_service(next.ticket))?;
-    check(sta.commit_service(next.ticket))?;
+    check(sta.arm_service(&arena, next.ticket))?;
+    check(sta.commit_service(&mut arena, next.ticket))?;
     assert_eq!(
-        sta.cancel_service(next.ticket, &mut batch),
+        sta.cancel_service(&mut arena, next.ticket, &mut batch),
         Err(Error::Stale)
     );
     assert_eq!(batch[0].take().ok_or("frame")?.into_packet(), 2);
     assert_eq!(batch[1].take().ok_or("frame")?.into_packet(), 1);
     check(sta.set_asleep(peer, PowerSaveOwner::Firmware, false))?;
-    assert_eq!(sta.wake_next(), None);
+    assert_eq!(check(sta.wake_next(&mut arena))?.map(|r| r.packet), None);
     assert_eq!(sta.finish_service(s.ticket), Err(Error::Stale));
     check(sta.finish_service(next.ticket))?;
-    assert_eq!(sta.wake_next(), Some(4));
-    assert_eq!(sta.wake_next(), Some(3));
-    assert_eq!(sta.wake_next(), None);
+    assert_eq!(check(sta.wake_next(&mut arena))?.map(|r| r.packet), Some(4));
+    assert_eq!(check(sta.wake_next(&mut arena))?.map(|r| r.packet), Some(3));
+    assert_eq!(check(sta.wake_next(&mut arena))?.map(|r| r.packet), None);
     Ok(())
 }
 #[test]
@@ -492,27 +520,25 @@ fn poll_external_priority_and_autonomous_offload() -> Result<(), String> {
     let mut storage = [None; 1];
     let mut ap = ap(&mut storage)?;
     let peer = check(ap.associate(check(Aid::new(1))?))?;
-    let mut n = [[None; 4]; 4];
-    let mut f = [[None; 4]; 4];
+    let mut arena = pool(16, 16)?;
     let policy = StationPolicy {
         sleep: PowerSaveOwner::Host,
         service: PowerSaveOwner::Host,
         tim: PowerSaveOwner::Host,
     };
-    let mut sta = Station::new(
+    let mut sta = check(Station::new(
+        &mut arena,
         peer,
         policy,
         check(AccessCategories::new(1))?,
         MaxService::Unlimited,
-        check(queues(&mut n))?,
-        check(queues(&mut f))?,
-    );
+    ))?;
     check(sta.set_asleep(peer, PowerSaveOwner::Host, true))?;
-    check(sta.buffer(Ac::Voice, QueueKind::Buffered, 1))?;
-    assert_eq!(sta.tim_pending(), Some(false));
+    check(sta.buffer(&mut arena, Ac::Voice, QueueKind::Buffered, 1, 0, &mut []))?;
+    assert_eq!(check(sta.tim_pending(&arena))?, Some(false));
     check(sta.set_external(peer, 1 | 2, 4))?;
-    assert_eq!(sta.tim_pending(), Some(true));
-    let s = check(sta.trigger(Trigger::Poll, &mut []))?;
+    assert_eq!(check(sta.tim_pending(&arena))?, Some(true));
+    let s = check(sta.trigger(&mut arena, Trigger::Poll, &mut []))?;
     assert_eq!(
         s.response,
         Response::External {
@@ -521,54 +547,42 @@ fn poll_external_priority_and_autonomous_offload() -> Result<(), String> {
             more_data: true
         }
     );
-    check(sta.arm_service(s.ticket))?;
-    check(sta.commit_service(s.ticket))?;
+    check(sta.arm_service(&arena, s.ticket))?;
+    check(sta.commit_service(&mut arena, s.ticket))?;
     check(sta.finish_service(s.ticket))?;
     check(sta.set_external(peer, 0, 0))?;
-    let s = check(sta.trigger(Trigger::Poll, &mut []))?;
+    let s = check(sta.trigger(&mut arena, Trigger::Poll, &mut []))?;
     assert_eq!(s.response, Response::Null { tid: 5 });
-    check(sta.cancel_service(s.ticket, &mut []))?;
-    let mut n = [[None; 4]; 4];
-    let mut f = [[None; 4]; 4];
+    check(sta.cancel_service(&mut arena, s.ticket, &mut []))?;
+    let mut arena = pool(16, 16)?;
     let policy = StationPolicy {
         sleep: PowerSaveOwner::Firmware,
         service: PowerSaveOwner::Firmware,
         tim: PowerSaveOwner::Firmware,
     };
-    let mut sta = Station::new(
+    let mut sta = check(Station::new(
+        &mut arena,
         peer,
         policy,
         check(AccessCategories::new(15))?,
         MaxService::Unlimited,
-        check(queues(&mut n))?,
-        check(queues(&mut f))?,
-    );
+    ))?;
     check(sta.set_asleep(peer, PowerSaveOwner::Firmware, true))?;
-    assert_eq!(sta.tim_pending(), None);
-    assert_eq!(sta.buffer(Ac::Voice, QueueKind::Buffered, 1), Err(1));
-    assert_eq!(sta.trigger(Trigger::Poll, &mut []), Err(Error::Offload));
-    Ok(())
-}
-#[test]
-fn fifo_wrap_and_eviction() -> Result<(), String> {
-    let mut s = [None; 3];
-    let mut q = check(Queue::new(&mut s))?;
-    for i in 0..3 {
-        check(q.push(i))?;
-    }
-    assert_eq!(q.push(3), Err(3));
-    assert_eq!(check(q.push_evict(3))?, Some(0));
-    assert_eq!(q.pop(), Some(1));
-    check(q.push(4))?;
+    assert_eq!(check(sta.tim_pending(&arena))?, None);
     assert_eq!(
-        [q.pop(), q.pop(), q.pop(), q.pop()],
-        [Some(2), Some(3), Some(4), None]
+        sta.buffer(&mut arena, Ac::Voice, QueueKind::Buffered, 1, 0, &mut [])
+            .err()
+            .map(|r| r.packet),
+        Some(1)
+    );
+    assert_eq!(
+        sta.trigger(&mut arena, Trigger::Poll, &mut []),
+        Err(Error::Offload)
     );
     Ok(())
 }
-
 #[test]
-fn owned_sparse_links_and_storage_rejection() -> Result<(), String> {
+fn owned_sparse_links() -> Result<(), String> {
     let associations = vec![None; 2];
     let links: Vec<Option<ApLink<u32, u32>>> = vec![None];
     let mut ap = Box::new(check(AccessPoint::new(
@@ -589,13 +603,6 @@ fn owned_sparse_links_and_storage_rejection() -> Result<(), String> {
     let mut ap = *ap;
     start(check(ap.link_mut(explicit))?, config(1, 10, 1)?)?;
     assert!(matches!(ap.link_mut(legacy), Err(Error::Stale)));
-    let packet = Box::new([7_u8; 16]);
-    let ptr = packet.as_ptr();
-    let rejected = Queue::new(vec![Some(packet)])
-        .err()
-        .ok_or("occupied storage accepted")?;
-    assert_eq!(rejected.0, Error::Busy);
-    assert_eq!(rejected.1[0].as_ref().ok_or("owner lost")?.as_ptr(), ptr);
     Ok(())
 }
 
@@ -607,57 +614,64 @@ fn group_rollback_preserves_capacity_and_revalidates_dtim() -> Result<(), String
     let link = check(ap.link_mut(id))?;
     start(link, config(1, 10, 2)?)?;
     let c = clock(link)?;
-    let mut q = check(GroupQueue::new(c, NonZeroU64::MIN, vec![None; 2]))?;
-    check(q.push(c, 1))?;
+    let mut arena = pool(2, 0)?;
+    let mut q = check(GroupQueue::new(&mut arena, c))?;
+    check(q.push(&mut arena, c, 1, 0, &mut []))?;
     let _ordinary = transmit(c, true)?;
     let dtim = transmit(c, true)?;
-    let (packet, ticket) = check(q.reserve(c, dtim))?
+    let (packet, ticket) = check(q.reserve(&mut arena, c, dtim))?
         .ok_or("reservation")?
         .into_parts();
-    assert!(q.pending());
+    assert!(check(q.pending(&arena))?);
     assert!(c.group_allowed(dtim));
-    assert!(matches!(q.reserve(c, dtim), Err(Error::Busy)));
-    assert!(!check(q.validate_publication(c, ticket))?);
-    check(q.push(c, 2))?;
-    assert_eq!(q.push(c, 3), Err(3));
-    let (receipt, more) = check(q.arm(c, ticket))?;
+    assert!(matches!(q.reserve(&mut arena, c, dtim), Err(Error::Busy)));
+    assert!(!check(q.validate_publication(&arena, c, ticket))?);
+    check(q.push(&mut arena, c, 2, 0, &mut []))?;
+    assert_eq!(
+        q.push(&mut arena, c, 3, 0, &mut []).err().map(|r| r.packet),
+        Some(3)
+    );
+    let (receipt, more) = check(q.arm(&arena, c, ticket))?;
     assert!(more);
-    assert_eq!(q.retire_next(), None);
+    assert_eq!(check(q.retire_next(&mut arena))?.map(|r| r.packet), None);
     let rejected = q.complete(receipt).err().ok_or("retired uncommitted")?;
     assert_eq!(rejected.0, Error::Busy);
-    check(q.rollback_unpublished(rejected.1, packet))?;
+    check(q.rollback_unpublished(&mut arena, rejected.1, packet))?;
     assert!(c.group_allowed(dtim));
-    let (packet, ticket) = check(q.reserve(c, dtim))?.ok_or("retry")?.into_parts();
+    let (packet, ticket) = check(q.reserve(&mut arena, c, dtim))?
+        .ok_or("retry")?
+        .into_parts();
     assert_eq!(packet, 1);
     let _ordinary = transmit(c, true)?;
-    assert_eq!(q.validate_publication(c, ticket), Err(Error::Stale));
-    check(q.cancel(ticket, packet))?;
-    assert!(matches!(q.reserve(c, dtim), Err(Error::Stale)));
+    assert_eq!(q.validate_publication(&arena, c, ticket), Err(Error::Stale));
+    check(q.cancel(&mut arena, ticket, packet))?;
+    assert!(matches!(q.reserve(&mut arena, c, dtim), Err(Error::Stale)));
     let newer = transmit(c, true)?;
-    let (packet, ticket) = check(q.reserve(c, newer))?.ok_or("new DTIM")?.into_parts();
+    let (packet, ticket) = check(q.reserve(&mut arena, c, newer))?
+        .ok_or("new DTIM")?
+        .into_parts();
     assert_eq!(packet, 1);
-    let (first, more) = check(q.arm(c, ticket))?;
+    let (first, more) = check(q.arm(&arena, c, ticket))?;
     assert!(more);
-    check(q.commit(c, ticket))?;
-    let (packet, ticket) = check(q.reserve(c, newer))?.ok_or("second")?.into_parts();
+    check(q.commit(&mut arena, c, ticket))?;
+    let (packet, ticket) = check(q.reserve(&mut arena, c, newer))?
+        .ok_or("second")?
+        .into_parts();
     assert_eq!(packet, 2);
-    let (last, more) = check(q.arm(c, ticket))?;
+    let (last, more) = check(q.arm(&arena, c, ticket))?;
     assert!(!more);
-    check(q.rollback_unpublished(last, packet))?;
+    check(q.rollback_unpublished(&mut arena, last, packet))?;
     assert!(c.group_allowed(newer));
-    let (packet, ticket) = check(q.reserve(c, newer))?
+    let (packet, ticket) = check(q.reserve(&mut arena, c, newer))?
         .ok_or("last retry")?
         .into_parts();
-    let (last, more) = check(q.arm(c, ticket))?;
+    let (last, more) = check(q.arm(&arena, c, ticket))?;
     assert_eq!((packet, more), (2, false));
-    check(q.commit(c, ticket))?;
+    check(q.commit(&mut arena, c, ticket))?;
     assert!(!c.group_allowed(newer));
-    assert!(!q.drained());
-    let mut foreign = check(GroupQueue::new(
-        c,
-        NonZeroU64::new(2).ok_or("epoch")?,
-        vec![None::<u32>],
-    ))?;
+    assert!(!check(q.drained(&arena))?);
+    let mut foreign_arena = pool_at::<u32>(NonZeroU64::new(2).ok_or("epoch")?, 1, 0)?;
+    let mut foreign = check(GroupQueue::new(&mut foreign_arena, c))?;
     let rejected = foreign
         .complete(first)
         .err()
@@ -665,7 +679,7 @@ fn group_rollback_preserves_capacity_and_revalidates_dtim() -> Result<(), String
     assert_eq!(rejected.0, Error::Stale);
     check(q.complete(last))?;
     check(q.complete(rejected.1))?;
-    assert!(q.drained());
+    assert!(check(q.drained(&arena))?);
     Ok(())
 }
 
@@ -674,15 +688,9 @@ fn partial_service_restores_suffix_and_requires_terminal_status() -> Result<(), 
     let mut storage = [None; 1];
     let mut ap = ap(&mut storage)?;
     let peer = check(ap.associate(check(Aid::new(1))?))?;
-    let owned = || -> Result<OwnedQueues, String> {
-        Ok([
-            check(Queue::new(vec![None; 4]))?,
-            check(Queue::new(vec![None; 4]))?,
-            check(Queue::new(vec![None; 4]))?,
-            check(Queue::new(vec![None; 4]))?,
-        ])
-    };
-    let mut sta = Box::new(Station::new(
+    let mut arena = pool(4, 4)?;
+    let mut sta = Box::new(check(Station::new(
+        &mut arena,
         peer,
         StationPolicy {
             sleep: PowerSaveOwner::Host,
@@ -691,61 +699,272 @@ fn partial_service_restores_suffix_and_requires_terminal_status() -> Result<(), 
         },
         check(AccessCategories::new(15))?,
         MaxService::Four,
-        owned()?,
-        owned()?,
-    ));
+    ))?);
     check(sta.set_asleep(peer, PowerSaveOwner::Host, true))?;
     for packet in 1..=4 {
-        check(sta.buffer(Ac::Voice, QueueKind::Buffered, packet))?;
+        check(sta.buffer(
+            &mut arena,
+            Ac::Voice,
+            QueueKind::Buffered,
+            packet,
+            0,
+            &mut [],
+        ))?;
     }
     let mut batch = [const { None }; 4];
-    let s = check(sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch))?;
-    check(sta.arm_service(s.ticket))?;
-    assert_eq!(sta.buffer(Ac::Voice, QueueKind::Buffered, 5), Err(5));
-    assert_eq!(sta.cancel_service(s.ticket, &mut batch), Err(Error::Stale));
+    let s = check(sta.trigger(&mut arena, Trigger::Uapsd(Ac::Voice), &mut batch))?;
+    check(sta.arm_service(&arena, s.ticket))?;
+    assert_eq!(
+        sta.buffer(&mut arena, Ac::Voice, QueueKind::Buffered, 5, 0, &mut [])
+            .err()
+            .map(|r| r.packet),
+        Some(5)
+    );
+    assert_eq!(
+        sta.cancel_service(&mut arena, s.ticket, &mut batch),
+        Err(Error::Stale)
+    );
     check(sta.rollback_service(s.ticket))?;
     let frame = batch[0].take().ok_or("missing frame")?;
     batch[0] = Some(frame.map(|p| (p, 42)).map(|(p, _mapping)| p));
-    check(sta.cancel_service(s.ticket, &mut batch))?;
-    let s = check(sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch))?;
+    check(sta.cancel_service(&mut arena, s.ticket, &mut batch))?;
+    let s = check(sta.trigger(&mut arena, Trigger::Uapsd(Ac::Voice), &mut batch))?;
     check(sta.set_asleep(peer, PowerSaveOwner::Host, false))?;
-    assert_eq!(sta.arm_service(s.ticket), Err(Error::State));
-    check(sta.cancel_service(s.ticket, &mut batch))?;
+    assert_eq!(sta.arm_service(&arena, s.ticket), Err(Error::State));
+    check(sta.cancel_service(&mut arena, s.ticket, &mut batch))?;
     check(sta.set_asleep(peer, PowerSaveOwner::Host, true))?;
-    let s = check(sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch))?;
-    check(sta.arm_service(s.ticket))?;
+    let s = check(sta.trigger(&mut arena, Trigger::Uapsd(Ac::Voice), &mut batch))?;
+    check(sta.arm_service(&arena, s.ticket))?;
     assert_eq!(
-        sta.commit_partial_service(s.ticket, 2, &mut batch),
+        sta.commit_partial_service(&mut arena, s.ticket, 2, &mut batch),
         Err(Error::Stale)
     );
     assert_eq!(batch[0].take().ok_or("first")?.into_packet(), 1);
     assert_eq!(batch[1].take().ok_or("second")?.into_packet(), 2);
-    let terminal = check(sta.commit_partial_service(s.ticket, 2, &mut batch))?;
+    let terminal = check(sta.commit_partial_service(&mut arena, s.ticket, 2, &mut batch))?;
     assert_eq!(terminal.tid, 7);
     assert!(terminal.more_data);
     assert!(batch.iter().all(Option::is_none));
-    check(sta.buffer(Ac::Voice, QueueKind::Buffered, 5))?;
-    assert!(!sta.drained());
-    assert_eq!(sta.retire_next(), None);
+    check(sta.buffer(&mut arena, Ac::Voice, QueueKind::Buffered, 5, 0, &mut []))?;
+    assert!(!check(sta.drained(&arena))?);
+    assert_eq!(check(sta.retire_next(&mut arena))?.map(|r| r.packet), None);
     assert_eq!(
-        sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch),
+        sta.trigger(&mut arena, Trigger::Uapsd(Ac::Voice), &mut batch),
         Err(Error::State)
     );
     check(sta.finish_service(s.ticket))?;
-    let next = check(sta.trigger(Trigger::Uapsd(Ac::Voice), &mut batch))?;
+    let next = check(sta.trigger(&mut arena, Trigger::Uapsd(Ac::Voice), &mut batch))?;
     assert_eq!(batch[0].as_ref().map(|p| *p.packet()), Some(3));
     assert_eq!(batch[1].as_ref().map(|p| *p.packet()), Some(4));
     assert_eq!(batch[2].as_ref().map(|p| *p.packet()), Some(5));
-    check(sta.arm_service(next.ticket))?;
+    check(sta.arm_service(&arena, next.ticket))?;
     // All data accepted, but the appended EOSP Null was definitely rejected.
     for slot in &mut batch[..3] {
         let _owner = slot.take().ok_or("missing accepted owner")?.into_packet();
     }
-    let terminal = check(sta.commit_partial_service(next.ticket, 3, &mut batch))?;
+    let terminal = check(sta.commit_partial_service(&mut arena, next.ticket, 3, &mut batch))?;
     assert!(!terminal.more_data);
-    assert!(!sta.drained());
+    assert!(!check(sta.drained(&arena))?);
     assert_eq!(sta.finish_service(s.ticket), Err(Error::Stale));
     check(sta.finish_service(next.ticket))?;
-    assert!(sta.drained());
+    assert!(check(sta.drained(&arena))?);
+    Ok(())
+}
+
+fn sleeping_station<P: core::fmt::Debug>(
+    pool: &mut TestPool<P>,
+    peer: wireless_mac80211::ap::lifecycle::Association,
+) -> Result<Station, String> {
+    let policy = StationPolicy {
+        sleep: PowerSaveOwner::Host,
+        service: PowerSaveOwner::Host,
+        tim: PowerSaveOwner::Host,
+    };
+    let mut station = check(Station::new(
+        pool,
+        peer,
+        policy,
+        check(AccessCategories::new(0))?,
+        MaxService::Two,
+    ))?;
+    check(station.set_asleep(peer, PowerSaveOwner::Host, true))?;
+    Ok(station)
+}
+
+#[test]
+fn shared_radio_pressure_preserves_held_station_and_group_owners() -> Result<(), String> {
+    let mut storage = [None; 2];
+    let mut ap = ap(&mut storage)?;
+    let first = check(ap.associate(check(Aid::new(1))?))?;
+    let second = check(ap.associate(check(Aid::new(2))?))?;
+    let link_id = check(ap.add_link(LinkId::LEGACY))?;
+    let link = check(ap.link_mut(link_id))?;
+    start(link, config(1, 10, 1)?)?;
+    let clock = clock(link)?;
+    let mut arena = pool(4, 1)?;
+    let mut a = sleeping_station(&mut arena, first)?;
+    let b = sleeping_station(&mut arena, second)?;
+    let mut group = check(GroupQueue::new(&mut arena, clock))?;
+    check(a.buffer(&mut arena, Ac::Voice, QueueKind::Buffered, 1, 10, &mut []))?;
+    check(a.buffer(
+        &mut arena,
+        Ac::Background,
+        QueueKind::Buffered,
+        2,
+        11,
+        &mut [],
+    ))?;
+    check(b.buffer(
+        &mut arena,
+        Ac::BestEffort,
+        QueueKind::Buffered,
+        3,
+        12,
+        &mut [],
+    ))?;
+    check(group.push(&mut arena, clock, 4, 13, &mut []))?;
+    let mut batch = [None];
+    let service = check(a.trigger(&mut arena, Trigger::Poll, &mut batch))?;
+    let dtim = transmit(clock, true)?;
+    let (packet, ticket) = check(group.reserve(&mut arena, clock, dtim))?
+        .ok_or("group reservation")?
+        .into_parts();
+    assert_eq!(packet, 4);
+    assert_eq!(arena.normal(), 4);
+    assert_eq!(check(a.tim_pending(&arena))?, Some(true));
+    assert!(check(group.pending(&arena))?);
+    let mut victims = [None, None];
+    assert_eq!(
+        check(b.buffer(
+            &mut arena,
+            Ac::Voice,
+            QueueKind::Buffered,
+            5,
+            20,
+            &mut victims
+        ))?,
+        2
+    );
+    let removed = victims.map(|entry| entry.map(|r| (r.queue.owner(), r.packet, r.queued_at)));
+    assert_eq!(
+        removed,
+        [Some((a.owner(), 2, 11)), Some((b.owner(), 3, 12))]
+    );
+    assert_eq!(arena.normal(), 3);
+    assert!(check(group.pending(&arena))?);
+    assert_eq!(check(a.tim_pending(&arena))?, Some(true));
+    assert!(check(a.expire_next(&mut arena, 1000, 100))?.is_none());
+    let expired = check(b.expire_next(&mut arena, 1000, 100))?.ok_or("expired owner")?;
+    assert_eq!((expired.packet, expired.queued_at), (5, 20));
+    assert_eq!(check(b.tim_pending(&arena))?, Some(false));
+    check(a.cancel_service(&mut arena, service.ticket, &mut batch))?;
+    let restored = check(a.expire_next(&mut arena, 1000, 100))?.ok_or("restored expiry")?;
+    assert_eq!((restored.packet, restored.queued_at), (1, 10));
+    assert_eq!(check(a.tim_pending(&arena))?, Some(false));
+    check(group.cancel(&mut arena, ticket, packet))?;
+    let (packet, ticket) = check(group.reserve(&mut arena, clock, dtim))?
+        .ok_or("restored group")?
+        .into_parts();
+    let (receipt, more) = check(group.arm(&arena, clock, ticket))?;
+    assert!(!more);
+    assert_eq!(packet, 4);
+    check(group.commit(&mut arena, clock, ticket))?;
+    assert_eq!(arena.normal(), 0);
+    check(group.close(&mut arena))?;
+    assert_eq!(group.retire(&mut arena), Err(Error::Busy));
+    check(group.complete(receipt))?;
+    check(group.retire(&mut arena))?;
+    check(a.close(&mut arena))?;
+    check(a.retire(&mut arena))?;
+    check(b.close(&mut arena))?;
+    check(b.retire(&mut arena))?;
+    Ok(())
+}
+
+#[test]
+fn station_registration_and_service_tickets_fence_foreign_and_retired_arenas() -> Result<(), String>
+{
+    let mut storage = [None; 1];
+    let mut ap = ap(&mut storage)?;
+    let peer = check(ap.associate(check(Aid::new(1))?))?;
+    let policy = StationPolicy {
+        sleep: PowerSaveOwner::Host,
+        service: PowerSaveOwner::Host,
+        tim: PowerSaveOwner::Host,
+    };
+    let delivery = check(AccessCategories::new(0))?;
+    let mut arena = pool::<Box<[u8; 8]>>(4, 1)?;
+    let mut foreign = pool_at::<Box<[u8; 8]>>(NonZeroU64::new(2).ok_or("epoch")?, 4, 1)?;
+    let mut station = check(Station::new(
+        &mut arena,
+        peer,
+        policy,
+        delivery,
+        MaxService::Two,
+    ))?;
+    assert!(matches!(
+        Station::new(&mut arena, peer, policy, delivery, MaxService::Two),
+        Err(Error::Busy)
+    ));
+    check(station.set_asleep(peer, PowerSaveOwner::Host, true))?;
+    let packet = Box::new([42; 8]);
+    let ptr = packet.as_ptr();
+    let rejected = station
+        .buffer(
+            &mut foreign,
+            Ac::Voice,
+            QueueKind::Buffered,
+            packet,
+            7,
+            &mut [],
+        )
+        .err()
+        .ok_or("foreign admission accepted")?;
+    assert_eq!(rejected.reason, Error::Stale);
+    assert_eq!(rejected.packet.as_ptr(), ptr);
+    check(station.buffer(
+        &mut arena,
+        Ac::Voice,
+        QueueKind::Buffered,
+        rejected.packet,
+        7,
+        &mut [],
+    ))?;
+    let mut batch = [None];
+    let service = check(station.trigger(&mut arena, Trigger::Poll, &mut batch))?;
+    assert_eq!(
+        station.cancel_service(&mut foreign, service.ticket, &mut batch),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        batch[0].as_ref().ok_or("owner lost")?.packet().as_ptr(),
+        ptr
+    );
+    check(station.close(&mut arena))?;
+    assert_eq!(
+        station.arm_service(&arena, service.ticket),
+        Err(Error::State)
+    );
+    assert_eq!(station.retire(&mut arena), Err(Error::Busy));
+    check(station.cancel_service(&mut arena, service.ticket, &mut batch))?;
+    let drained = check(station.retire_next(&mut arena))?.ok_or("owner missing")?;
+    assert_eq!((drained.packet.as_ptr(), drained.queued_at), (ptr, 7));
+    check(station.retire(&mut arena))?;
+    let mut replacement = check(Station::new(
+        &mut arena,
+        peer,
+        policy,
+        delivery,
+        MaxService::Two,
+    ))?;
+    assert_ne!(replacement.owner(), station.owner());
+    check(replacement.set_asleep(peer, PowerSaveOwner::Host, true))?;
+    let new = check(replacement.trigger(&mut arena, Trigger::Poll, &mut []))?;
+    assert_ne!(service.ticket, new.ticket);
+    assert_eq!(
+        replacement.arm_service(&arena, service.ticket),
+        Err(Error::Stale)
+    );
+    check(replacement.cancel_service(&mut arena, new.ticket, &mut []))?;
     Ok(())
 }
