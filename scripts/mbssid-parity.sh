@@ -18,8 +18,9 @@ sed -n '/^#define IEEE80211_ML_CONTROL_/p; /^#define IEEE80211_MLC_BASIC_PRES_/p
 sed -n '/^static inline void cfg80211_gen_new_bssid(/,/^}/p' "$work/cfg80211.h" > "$work/bssid.inc"
 sed -n '/^cfg80211_find_elem_match(/,/^}/p' "$work/scan.c" | sed '1i const struct element *' > "$work/find.inc"
 sed -n '/^bool cfg80211_is_element_inherited(/,/^}/p; /^static size_t cfg80211_copy_elem_with_frags(/,/^}/p; /^cfg80211_gen_new_ie(/,/^}/p; /^\*cfg80211_get_profile_continuation(/,/^}/p; /^size_t cfg80211_merge_profile(/,/^}/p; /^cfg80211_parse_mbssid_data(/,/^}/p' "$work/scan.c" | sed -e '/^cfg80211_gen_new_ie(/i size_t' -e '/^\*cfg80211_get_profile_continuation(/i static const struct element' -e '/^cfg80211_parse_mbssid_data(/i static void' > "$work/scan.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/mbssid_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mbssid_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ieee80211 --example mbssid_reference -- "$work/input" > "$work/rust-values"
 "$work/oracle" < "$work/input" > "$work/c-values"

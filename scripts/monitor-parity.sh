@@ -38,8 +38,9 @@ sed -n '/^#define HAL_EHT_RU_26[[:space:]]/,/^void ath12k_wifi7_hal_reo_status_q
 sed -n '/^enum ieee80211_radiotap_eht_known {/,/^};/p; /^enum ieee80211_radiotap_eht_data {/,/^};/p; /^enum ieee80211_radiotap_eht_user_info {/,/^};/p' "$work/radiotap.h" >> "$work/monitor_definitions.inc"
 sed -n '/^#define HAL_RX_HE_SIG_/p; /^struct hal_rx_he_sig_.* {/,/^}/p' "$work/wifi7/hal_rx.h" >> "$work/monitor_definitions.inc"
 sed -n '/^enum ieee80211_radiotap_he_bits {/,/^};/p; /^enum ieee80211_radiotap_he_mu_bits {/,/^};/p' "$work/radiotap.h" >> "$work/monitor_definitions.inc"
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/monitor_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/monitor_oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example monitor_reference > "$work/rust-values"

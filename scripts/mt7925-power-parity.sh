@@ -27,8 +27,9 @@ printf 'static void\n' > helpers.inc
 sed -n '/^mt7925_mcu_build_sku(/,/^}/p' mt7925/mcu.c >> helpers.inc
 printf 'static int\n' >> helpers.inc
 sed -n '/^mt7925_mcu_rate_txpower_band(/,/^}/p' mt7925/mcu.c >> helpers.inc
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/mt7925_power_oracle.c" -o oracle.o
-"$@" oracle.o -o oracle
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mt7925_power_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I.
+link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example power_reference > "$work/rust-values"

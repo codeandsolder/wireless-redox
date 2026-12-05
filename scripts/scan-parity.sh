@@ -15,8 +15,9 @@ for file in wmi.h wmi.c; do
 done
 sed -n '/^enum wmi_tlv_tag {/,/^};/p; /^enum scan_dwelltime_adaptive_mode {/,/^};/p; /^enum wmi_scan_priority {/,/^};/p; /^enum wmi_scan_event_type {/,/^};/p; /^enum scan_cancel_req_type {/,/^};/p; /^#define WMI_SCAN_/p; /^#define WLAN_SCAN_MAX_/p; /^#define WMI_IE_BITMAP_SIZE/p; /^#define ATH12K_WMI_SSID_LEN/p; /^struct ath12k_wmi_mac_addr_params {/,/^}/p; /^struct ath12k_wmi_ssid_params {/,/^}/p; /^struct  *wmi_start_scan_cmd {/,/^}/p; /^struct wmi_stop_scan_cmd {/,/^}/p; /^struct ath12k_wmi_element_info_arg {/,/^}/p; /^struct ath12k_wmi_hint_short_ssid_arg {/,/^}/p; /^struct ath12k_wmi_hint_bssid_arg {/,/^}/p; /^struct ath12k_wmi_scan_req_arg {/,/^}/p; /^struct ath12k_wmi_scan_cancel_arg {/,/^}/p' "$work/wmi.h" > "$work/definitions.inc"
 sed -n '/^static void ath12k_wmi_copy_scan_event_cntrl_flags(/,/^}/p; /^int ath12k_wmi_send_scan_start_cmd(/,/^}/p; /^int ath12k_wmi_send_scan_stop_cmd(/,/^}/p' "$work/wmi.c" > "$work/helpers.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/scan_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/scan_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example scan_reference > "$work/rust-values"

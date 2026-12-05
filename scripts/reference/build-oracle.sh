@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Preserve the source basename and generated includes, but compile and link
+# in the private work directory. Random scratch and checkout paths must not
+# enter the compiler's observable source names or the cache fingerprint.
+compile_oracle() (
+    oracle_work=$1 oracle_source=$2 oracle_output=$3
+    shift 3
+    oracle_name=${oracle_source##*/}
+    if [ "$oracle_source" != "$oracle_work/$oracle_name" ]; then
+        cp -- "$oracle_source" "$oracle_work/$oracle_name" || exit
+    fi
+    cd "$oracle_work" || exit
+    "$@" -c "$oracle_name" -o "$oracle_output.o"
+)
+
+link_oracle() (
+    oracle_work=$1 oracle_output=$2
+    shift 2
+    cd "$oracle_work" || exit
+    "$@" "$oracle_output.o" -o "$oracle_output"
+)

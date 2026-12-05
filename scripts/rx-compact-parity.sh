@@ -34,8 +34,9 @@ awk '
 emit {print}
 /^}/ {emit=0}
 ' "$src/wifi7/hal_qcn9274.c" > "$work/compact_helpers.inc"
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/rx_compact_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/rx_compact_oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example rx_compact_reference > "$work/rust-values"

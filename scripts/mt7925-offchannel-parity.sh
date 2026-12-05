@@ -33,8 +33,9 @@ sed -n '/^int mt7925_mcu_hw_scan(/,/^}/p; /^int mt7925_mcu_cancel_hw_scan(/,/^}/
 sed -n '/^int mt7925_mcu_sched_scan_req(/,/^}/p' mt7925/mcu.c >> helpers.inc
 printf 'int\n' >> helpers.inc
 sed -n '/^mt7925_mcu_sched_scan_enable(/,/^}/p' mt7925/mcu.c >> helpers.inc
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/mt7925_offchannel_oracle.c" -o oracle.o
-"$@" oracle.o -o oracle
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mt7925_offchannel_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I.
+link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo test --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --test boot reference_offchannel -- --ignored --nocapture > "$work/rust-output"

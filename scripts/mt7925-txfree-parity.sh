@@ -23,8 +23,9 @@ HASHES
 sed -n '/^#define MT_TXFREE/p' mt76_connac3_mac.h > definitions.inc
 printf 'static void\n' > helpers.inc
 sed -n '/^mt7925_mac_tx_free(/,/^}/p' mt7925/mac.c >> helpers.inc
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/mt7925_txfree_oracle.c" -o oracle.o
-"$@" oracle.o -o oracle
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mt7925_txfree_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example txfree_reference > "$work/rust-values"

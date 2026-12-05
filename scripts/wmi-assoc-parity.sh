@@ -17,8 +17,9 @@ tar --zstd -xOf "$archive" backports-7.2/include/linux/ieee80211-eht.h > "$work/
 sed -n '/^enum wmi_cmd_group {/,/^}/p; /^enum wmi_tlv_cmd_id {/,/^}/p; /^enum wmi_tlv_tag {/,/^}/p; /^enum wmi_tlv_peer_flags {/,/^}/p; /^enum wmi_tlv_peer_flags_ext {/,/^}/p; /^#define MAX_HE_NSS /p; /^#define WMI_MAX_NUM_SS /p; /^#define WMI_MAX_HECAP_PHY_SIZE /p; /^#define WMI_MAX_EHTCAP_\(MAC_SIZE\|PHY_SIZE\|RATE_SET\)/p; /^#define ATH12K_WMI_MLO_MAX_LINKS /p; /^#define WMI_MAX_SUPPORTED_RATES/p; /^#define WMI_HOST_MAX_HECAP_PHY_SIZE/p; /^#define WMI_HOST_MAX_HE_RATE_SET/p; /^#define ATH12K_WMI_FLAG_MLO_/p; /^struct ath12k_wmi_mac_addr_params {/,/^}/p; /^struct ath12k_wmi_ppe_threshold_arg {/,/^}/p; /^struct ath12k_wmi_ppe_threshold_params {/,/^}/p; /^struct wmi_ml_partner_info {/,/^}/p; /^struct peer_assoc_mlo_params {/,/^}/p; /^struct wmi_rate_set_arg {/,/^}/p; /^struct ath12k_wmi_peer_assoc_arg {/,/^}/p; /^struct wmi_peer_assoc_mlo_partner_info_params {/,/^}/p; /^struct wmi_peer_assoc_mlo_params {/,/^}/p; /^struct wmi_peer_assoc_complete_cmd {/,/^}/p; /^struct ath12k_wmi_vht_rate_set_params {/,/^}/p; /^struct ath12k_wmi_he_rate_set_params {/,/^}/p; /^struct ath12k_wmi_eht_rate_set_params {/,/^}/p' "$work/wmi.h" > "$work/definitions.inc"
 sed -n '/^#define[[:space:]]*IEEE80211_EML_CAP_/p; /^#define[[:space:]]*IEEE80211_EHT_OPER_MCS15_DISABLE/p; /^static inline u32 ieee80211_emlsr_pad_delay_in_us(/,/^}/p; /^static inline u32 ieee80211_emlsr_trans_delay_in_us(/,/^}/p; /^static inline u32 ieee80211_eml_trans_timeout_in_us(/,/^}/p' "$work/ieee80211-eht.h" > "$work/eml.inc"
 sed -n '/^static void ath12k_wmi_copy_peer_flags(/,/^}/p; /^int ath12k_wmi_send_peer_assoc_cmd(/,/^}/p' "$work/wmi.c" > "$work/helpers.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/wmi_assoc_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/wmi_assoc_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example wmi_assoc_reference < "$work/c-values"

@@ -24,8 +24,9 @@ sed -n '/^static int ath12k_wifi7_hal_reo_cmd_queue_stats(/,/^}/p; /^static int 
 printf 'static int\n' >> "$work/srng_reo_helpers.inc"
 sed -n '/^ath12k_wifi7_hal_reo_cmd_update_rx_queue(/,/^}/p' "$work/wifi7/hal_rx.c" >> "$work/srng_reo_helpers.inc"
 sed -n '/^void ath12k_wifi7_dp_setup_pn_check_reo_cmd(/,/^}/p' "$work/wifi7/dp_rx.c" >> "$work/srng_reo_helpers.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$work" -c "$repo/scripts/reference/srng_reo_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/srng_reo_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I.
+link_oracle "$work" oracle "$@"
 cd "$repo"
 for domain in rings commands; do
     "$work/oracle" "$domain" > "$work/c-values"

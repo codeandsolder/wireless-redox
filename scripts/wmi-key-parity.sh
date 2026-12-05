@@ -15,8 +15,9 @@ for file in wmi.h wmi.c; do
 done
 sed -n '/^enum wmi_tlv_tag {/,/^};/p; /^enum wmi_key_type {/,/^};/p; /^enum wmi_cipher_type {/,/^};/p; /^struct ath12k_wmi_mac_addr_params {/,/^}/p; /^struct wmi_vdev_install_key_cmd {/,/^}/p; /^struct wmi_vdev_install_key_arg {/,/^}/p' "$work/wmi.h" > "$work/wmi_key_definitions.inc"
 sed -n '/^int ath12k_wmi_vdev_install_key(/,/^}/p' "$work/wmi.c" > "$work/wmi_key_helpers.inc"
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$work" -c "$repo/scripts/reference/wmi_key_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/wmi_key_oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example wmi_key_reference > "$work/rust-values"

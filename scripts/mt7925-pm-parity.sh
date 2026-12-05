@@ -48,8 +48,9 @@ printf 'static int\n' >> helpers.inc
 sed -n '/^mt7925_conf_tx(/,/^}/p' mt7925/main.c >> helpers.inc
 sed -n '/^int mt7925_mcu_set_rxfilter(/,/^}/p' mt7925/mcu.c >> helpers.inc
 sed -n '/^static void mt7925_configure_filter(/,/^}/p' mt7925/main.c >> helpers.inc
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$work" -c "$repo/scripts/reference/mt7925_pm_oracle.c" -o oracle.o
-"$@" oracle.o -o oracle
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mt7925_pm_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I.
+link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example pm_reference > "$work/rust-values"
