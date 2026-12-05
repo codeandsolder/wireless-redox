@@ -27,7 +27,15 @@ use core::{
     num::{NonZeroU16, NonZeroU64},
     ops::DerefMut,
 };
-use storage::{BaState, Flight, FlightPhase, Identity, PacketState};
+use storage::{Flight, FlightPhase, Identity, PacketState};
+
+/// One BA owner resides in the original data queue; other queues in its
+/// sequence domain refer to that exact queue incarnation.
+#[derive(Debug)]
+pub(crate) struct BaState {
+    pub(crate) session: tx_ba::Session,
+    pub(crate) delba: Option<(tx_ba::SessionId, tx_ba::Delba)>,
+}
 
 /// State or resource failure without transferring packet ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

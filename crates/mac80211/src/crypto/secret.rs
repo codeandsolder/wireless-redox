@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Shared comparison and explicit cleanup for native key material.
 
-use core::{
-    hint::black_box,
-    sync::atomic::{Ordering, compiler_fence},
-};
+use super::erase;
+use core::hint::black_box;
 
 /// Compare complete, equal-length byte strings. Length is public; no
 /// data-dependent short circuit is intended within a matching extent.
@@ -38,22 +36,4 @@ pub fn equal(left: &[u8], right: &[u8]) -> bool {
 #[must_use = "authenticate exactly the negotiated transmitted tag"]
 pub fn bip_tag(expected: &[u8; 16], received: &[u8], width: usize) -> bool {
     matches!(width, 8 | 16) && received.len() == width && equal(&expected[..width], received)
-}
-
-/// Clear initialized integer state and keep the stores observable through
-/// a compiler barrier. This is safe Rust; qualify the generated stores
-/// for each compiler. It cannot guarantee erasure of register spills.
-pub fn erase<T: Copy + Default>(words: &mut [T]) {
-    words.fill(T::default());
-    let _ = black_box(words);
-    compiler_fence(Ordering::SeqCst);
-}
-
-/// An explicitly consumed temporary byte array, erased on every exit.
-pub struct Bytes<const N: usize>(pub [u8; N]);
-
-impl<const N: usize> Drop for Bytes<N> {
-    fn drop(&mut self) {
-        erase(&mut self.0);
-    }
 }

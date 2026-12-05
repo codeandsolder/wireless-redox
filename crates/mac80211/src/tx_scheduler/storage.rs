@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Caller-allocated storage and opaque incarnation-qualified identities.
 
-use super::{Ac, Limits, effective_deficit};
-use crate::tx_ba;
+use super::{Ac, BaState, Limits, effective_deficit};
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ieee80211::qos::Tid;
 
@@ -167,14 +166,6 @@ pub struct OwnerSlot {
     pub(super) weight: u16,
     pub(super) airtime: [Airtime; 4],
     pub(super) limits: Option<[Limits; 4]>,
-}
-
-/// One BA owner resides in the original data queue; other queues in its
-/// sequence domain refer to that exact queue incarnation.
-#[derive(Debug)]
-pub struct BaState {
-    pub(crate) session: tx_ba::Session,
-    pub(crate) delba: Option<(tx_ba::SessionId, tx_ba::Delba)>,
 }
 
 /// Storage for one TXQ, allocated in process context.
