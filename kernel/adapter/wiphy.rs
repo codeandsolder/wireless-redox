@@ -474,9 +474,19 @@ impl<C: Operations> Controller<C> {
 
     /// The caller has stopped the original scan producer, including all
     /// firmware batches and BSS publication, before completion.
-    pub(crate) fn complete(&self, ticket: Ticket, aborted: bool) -> Result {
+    pub(crate) fn complete(
+        &self,
+        ticket: Ticket,
+        aborted: bool,
+        admitted: impl FnOnce() -> bool,
+    ) -> Result {
         let mut state = self.state.lock();
-        let done = state.scan.complete(ticket, aborted).map_err(error)?;
+        // Regulatory revocation holds the same state lock. Recheck the
+        // original revision at publication, not before waiting for it.
+        let done = state
+            .scan
+            .complete(ticket, aborted || !admitted())
+            .map_err(error)?;
         // SAFETY: exact accepted request, exclusively taken from the lane.
         unsafe { wireless_redox_scan_done(done.request.0.as_ptr(), done.aborted) };
         Ok(())
@@ -490,6 +500,7 @@ impl<C: Operations> Controller<C> {
         channel: Channel,
         signal_mbm: i32,
         bytes: &[u8],
+        admitted: impl FnOnce() -> bool,
     ) -> Result {
         let frame = Frame::parse(bytes).map_err(|_| EINVAL)?;
         let header = Header::parse(frame).map_err(|_| EINVAL)?;
@@ -505,7 +516,7 @@ impl<C: Operations> Controller<C> {
             return Err(EINVAL);
         }
         let state = self.state.lock();
-        if !state.scan.running(ticket) {
+        if !state.scan.running(ticket) || !admitted() {
             return Err(ENODEV);
         }
         let radio = state.wiphy.ok_or(ENODEV)?;

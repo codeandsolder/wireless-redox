@@ -158,8 +158,9 @@ impl<P: Frontend, C: Upper<P>> Radio<P, C> {
         limits: Limits,
         ops: C,
         drain_ms: NonZeroU64,
+        scan_ms: NonZeroU64,
     ) -> Result<Self> {
-        let (parent, profile, gate) = port.with_live(|live| {
+        let (parent, profile, gate, routes) = port.with_live(|live| {
             if live.context.resources.epoch() != port.epoch()
                 || live.inventory.epoch() != port.epoch()
             {
@@ -169,6 +170,7 @@ impl<P: Frontend, C: Upper<P>> Radio<P, C> {
                 live.context.resources.device().clone(),
                 Profile::new(live.inventory.capabilities, limits).map_err(error)?,
                 live.context.host_gate(),
+                live.context.scan_routes(),
             ))
         })??;
         let mut storage = KVVec::new();
@@ -191,9 +193,10 @@ impl<P: Frontend, C: Upper<P>> Radio<P, C> {
         };
         // SAFETY: actual retained parent, copied boot profile, fresh radio
         // identity and serialized original frontend registration above.
-        let worker = Worker::allocate(port, gate, profile, ops, drain_ms)?;
+        let worker = Worker::allocate(port, gate, profile, ops, drain_ms, scan_ms, routes)?;
         let registered =
-            unsafe { wiphy::Registered::register(&parent, next_id()?, &linux, worker) }?;
+            unsafe { wiphy::Registered::register(&parent, next_id()?, &linux, worker.clone()) }?;
+        Worker::attach_scan_reporter(&worker, registered.controller())?;
         Ok(Self {
             registered,
             profile,

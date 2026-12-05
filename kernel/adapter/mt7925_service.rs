@@ -11,6 +11,7 @@ use wireless_mt7925::{
     dma_link::{self, DmaLink, Owners},
     filter, hif,
     inbox::Progress,
+    offchannel::Ticket as NativeTicket,
     pci::{RingKind, RingMemory},
     plane::Disposition,
     pm,
@@ -437,7 +438,11 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
 
     fn receive(&self, state: &Mutex<Option<Receive<S>>>) -> Result<Pass> {
         let mut state = state.lock();
-        let Receive { queue, sink } = state.as_mut().ok_or(ENODEV)?;
+        self.receive_locked(state.as_mut().ok_or(ENODEV)?)
+    }
+
+    fn receive_locked(&self, receive: &mut Receive<S>) -> Result<Pass> {
+        let Receive { queue, sink } = receive;
         let mut router = Router {
             mailbox: &self.mailbox,
             other: sink,
@@ -460,6 +465,57 @@ impl<EV: Events, S: ReceiveSink, T, F> Engine<EV, S, T, F> {
             disposition,
             maintenance: router.submitted,
         })
+    }
+
+    /// Capture and retire the original ordered RX and mailbox prefixes
+    /// after the firmware-side publication barrier. Normal IRQ workers
+    /// also advance these prefixes; later home traffic cannot extend them.
+    /// No RX lock nests with the command lock.
+    pub(super) fn drain_scan_events(&self, ticket: NativeTicket) -> Result<bool> {
+        let mcu = self.drain_rx_prefix(&self.mcu, ticket)?;
+        let data = self.drain_rx_prefix(&self.data, ticket)?;
+        let mut slot = self.commands.lock();
+        let commands = slot.as_mut().ok_or(ENODEV)?;
+        if !commands.ordinary {
+            return Err(EBUSY);
+        }
+        if !mcu || !data {
+            commands.idle_events(self.budget.get())?;
+            return Ok(false);
+        }
+        self.mailbox.begin_scan_drain(ticket)?;
+        commands.idle_events(self.budget.get())?;
+        if !self.mailbox.scan_drained(ticket)? {
+            return Ok(false);
+        }
+        self.mailbox.finish_scan_drain(ticket)?;
+        drop(slot);
+        self.finish_rx_prefix(&self.mcu, ticket)?;
+        self.finish_rx_prefix(&self.data, ticket)?;
+        Ok(true)
+    }
+
+    fn drain_rx_prefix(
+        &self,
+        state: &Mutex<Option<Receive<S>>>,
+        ticket: NativeTicket,
+    ) -> Result<bool> {
+        let mut state = state.lock();
+        let receive = state.as_mut().ok_or(ENODEV)?;
+        receive.queue.begin_scan_drain(ticket)?;
+        if !receive.queue.scan_drained(ticket)? {
+            self.receive_locked(receive)?;
+        }
+        receive.queue.scan_drained(ticket)
+    }
+
+    fn finish_rx_prefix(&self, state: &Mutex<Option<Receive<S>>>, ticket: NativeTicket) -> Result {
+        state
+            .lock()
+            .as_mut()
+            .ok_or(ENODEV)?
+            .queue
+            .finish_scan_drain(ticket)
     }
 
     /// Take the original command pair after closing and joining every

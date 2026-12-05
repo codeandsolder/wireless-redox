@@ -23,6 +23,7 @@ use wireless_mt7925::{
 use super::{
     mt7925::{ReceiveSink, monotonic_ms},
     mt7925_inbox::Events,
+    mt7925_scan::Routes,
     mt7925_service::Engine,
 };
 
@@ -49,6 +50,7 @@ pub(crate) trait Observer: Events {
 
 pub(crate) struct EventRouter<E> {
     controller: Arc<Controller>,
+    routes: Arc<Routes>,
     other: E,
 }
 
@@ -74,6 +76,9 @@ impl<E: Observer> Events for EventRouter<E> {
                 .lock()
                 .event(self.controller.epoch, event, monotonic_ms())
                 .map_err(|_| EIO)?;
+            if let Some(ticket) = notice.immediate {
+                self.routes.terminal(ticket);
+            }
             self.other.offchannel(notice)
         } else {
             self.other.event(event)
@@ -102,9 +107,14 @@ impl Controller {
         )
     }
 
-    pub(crate) fn router<E>(controller: &Arc<Self>, other: E) -> EventRouter<E> {
+    pub(crate) fn router<E>(
+        controller: &Arc<Self>,
+        routes: Arc<Routes>,
+        other: E,
+    ) -> EventRouter<E> {
         EventRouter {
             controller: controller.clone(),
+            routes,
             other,
         }
     }
@@ -141,6 +151,7 @@ impl Controller {
         controller: &Arc<Self>,
         engine: &Engine<EventRouter<E>, S, T, F>,
         scratch: &mut [u8],
+        before_publish: impl FnOnce(Ticket) -> Result,
         prepare: impl FnOnce(
             &Mutex<Owner>,
             &mut [u8],
@@ -148,7 +159,11 @@ impl Controller {
     ) -> core::result::Result<Ticket, Failure> {
         let _operation = controller.operation.lock();
         let prepared = prepare(&controller.state, scratch)?;
-        let result = Self::send(controller, engine, prepared, scratch);
+        // The exact route must exist before even an early RX frame or
+        // completion can arrive. An allocation failure is unpublished.
+        let result = before_publish(prepared.ticket)
+            .map_err(Failure::Kernel)
+            .and_then(|()| Self::send(controller, engine, prepared, scratch));
         controller
             .state
             .lock()

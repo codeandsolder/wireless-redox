@@ -160,3 +160,119 @@ impl<I: Copy + Eq, T> Owner<I, T> {
             .is_some_and(|active| active.ticket == ticket && !active.aborted)
     }
 }
+
+/// Callback-to-worker handoff for an already reserved host request.
+/// Taking the payload does not release the ticket. Cancellation remains
+/// sticky while the worker is outside the queue lock.
+#[derive(Debug)]
+pub struct Producer<T> {
+    active: Option<Work<T>>,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct Work<T> {
+    ticket: Ticket,
+    input: Option<T>,
+    aborted: bool,
+}
+
+impl<T> Default for Producer<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Producer<T> {
+    /// Empty open producer lane.
+    #[must_use = "retain the original asynchronous producer"]
+    pub const fn new() -> Self {
+        Self {
+            active: None,
+            closed: false,
+        }
+    }
+
+    /// Queue the exact accepted ticket without replacing a running owner.
+    /// # Errors
+    /// Closed or busy lane; returns the unaccepted input.
+    pub fn submit(&mut self, ticket: Ticket, input: T) -> Result<(), (Error, T)> {
+        if self.closed {
+            return Err((Error::Closed, input));
+        }
+        if self.active.is_some() {
+            return Err((Error::Busy, input));
+        }
+        self.active = Some(Work {
+            ticket,
+            input: Some(input),
+            aborted: false,
+        });
+        Ok(())
+    }
+
+    /// The original outstanding ticket, including while its payload is
+    /// being processed outside the queue lock.
+    #[must_use = "retain the original ticket until the producer is joined"]
+    pub fn active(&self) -> Option<Ticket> {
+        self.active.as_ref().map(|work| work.ticket)
+    }
+
+    /// Take the input exactly once, retaining the ticket and abort state.
+    #[must_use = "process the original input at most once"]
+    pub fn take(&mut self, ticket: Ticket) -> Option<T> {
+        self.active
+            .as_mut()
+            .filter(|work| work.ticket == ticket)?
+            .input
+            .take()
+    }
+
+    /// Whether this ticket can still begin or advance an RF operation.
+    #[must_use = "observe cancellation before issuing more work"]
+    pub fn running(&self, ticket: Ticket) -> bool {
+        !self.closed
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|work| work.ticket == ticket && !work.aborted)
+    }
+
+    /// Cancel only the exact retained request.
+    #[must_use = "wake the original producer after cancellation"]
+    pub fn abort(&mut self, ticket: Ticket) -> bool {
+        let Some(work) = self.active.as_mut().filter(|work| work.ticket == ticket) else {
+            return false;
+        };
+        let changed = !work.aborted;
+        work.aborted = true;
+        changed
+    }
+
+    /// Retire the ticket after native work and observation publication
+    /// have stopped. Return the final sticky aborted state.
+    /// # Errors
+    /// Stale or foreign ticket.
+    pub fn finish(&mut self, ticket: Ticket, aborted: bool) -> Result<bool, Error> {
+        if self.active() != Some(ticket) {
+            return Err(Error::Stale);
+        }
+        let work = self.active.take().ok_or(Error::Stale)?;
+        Ok(aborted || work.aborted || self.closed)
+    }
+
+    /// Permanently reject new work and cancel the retained ticket.
+    /// The caller still joins its worker before retiring that ticket.
+    pub const fn close(&mut self) {
+        self.closed = true;
+        if let Some(work) = &mut self.active {
+            work.aborted = true;
+        }
+    }
+
+    /// Whether work can be scheduled, including cancellation processing.
+    #[must_use = "do not enqueue after joining the worker"]
+    pub const fn open(&self) -> bool {
+        !self.closed
+    }
+}

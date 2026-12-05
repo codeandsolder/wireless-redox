@@ -25,6 +25,7 @@ use super::{
     mt7925_mac::{MacSink, Mapped, Packet, SubmitFailure, SubmitProblem},
     mt7925_pci::Registered,
     mt7925_rx::Receiver,
+    mt7925_scan,
     mt7925_service::{CommandResources, Commands, Engine, Receive, Recovery},
     mt7925_setup::{self, Context, ReceiveLimits, RetireFailure},
     mt7925_station::{self, Stations},
@@ -82,6 +83,7 @@ pub(crate) struct Limits {
     pub(crate) rx: ReceiveLimits,
     pub(crate) assembly: wireless_mt7925::rx_admission::Limits,
     pub(crate) association: mt7925_association::Limits,
+    pub(crate) scan: mt7925_scan::Limits,
     pub(crate) mailbox_records: NonZeroUsize,
     pub(crate) poll_budget: NonZeroUsize,
 }
@@ -308,9 +310,17 @@ where
     /// A failed policy drain or partially applied country requires native
     /// recovery, not another host revision on a possibly transmitting device.
     pub(super) fn regulatory_fault(&mut self, error: Error) {
-        use super::mt7925_irq::{Cause, Service};
+        self.rf_fault(super::mt7925_irq::Cause::Regulatory(error));
+    }
+
+    pub(super) fn scan_fault(&mut self, error: Error) {
+        self.rf_fault(super::mt7925_irq::Cause::Scan(error));
+    }
+
+    fn rf_fault(&mut self, cause: super::mt7925_irq::Cause) {
+        use super::mt7925_irq::Service;
         self.context.close_radio();
-        if let Some(fault) = self.context.control.signal_fault(Cause::Regulatory(error)) {
+        if let Some(fault) = self.context.control.signal_fault(cause) {
             self.engine.fault(fault);
         }
     }
@@ -576,7 +586,7 @@ where
     ) -> core::result::Result<Self, Failure> {
         let (context, mut rings) =
             // SAFETY: the caller holds the device lock and exclusive ownership.
-            unsafe { Context::prepare(pdev, epoch, limits.rx, limits.mailbox_records) }?;
+            unsafe { Context::prepare(pdev, epoch, limits.rx, limits.mailbox_records, limits.scan) }?;
         let status = StatusService::allocate(epoch, delivery)?;
         let stations = Stations::allocate(epoch, status.clone())?;
         let global = stations.reserve_global()?;
@@ -609,6 +619,7 @@ where
             &tx,
             &status,
             &association,
+            &context.scan_routes(),
             limits.assembly,
             mcu_other,
         )?;
@@ -618,6 +629,7 @@ where
             &tx,
             &status,
             &association,
+            &context.scan_routes(),
             limits.assembly,
             data_other,
         )?;
@@ -685,6 +697,7 @@ where
         tx: &Tx<T, C>,
         status: &Status<T, C>,
         association: &Arc<Association<T, C, D>>,
+        routes: &Arc<mt7925_scan::Routes>,
         limits: wireless_mt7925::rx_admission::Limits,
         other: S,
     ) -> core::result::Result<(), Failure> {
@@ -693,7 +706,7 @@ where
             MacSink {
                 mac: RxStatus {
                     status: status.clone(),
-                    mac: Receiver::new(association.clone(), limits)?,
+                    mac: Receiver::new(association.clone(), routes.clone(), limits)?,
                 },
                 other,
             },

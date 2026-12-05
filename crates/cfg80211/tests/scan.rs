@@ -49,3 +49,56 @@ fn different_radio_tickets_are_not_interchangeable() -> Result<(), Error> {
     assert!(!left.complete(a, false)?.aborted);
     Ok(())
 }
+
+#[test]
+fn producer_handoff_retains_exact_ticket_through_cancel() -> Result<(), Error> {
+    use wireless_cfg80211::scan::Producer;
+    let mut lane = Owner::new(NonZeroU64::MIN);
+    let mut producer = Producer::new();
+    let first = lane.begin(1, 42).map_err(|(error, _)| error)?;
+    producer.submit(first, 7).map_err(|(error, _)| error)?;
+    assert_eq!(producer.active(), Some(first));
+    assert_eq!(producer.take(first), Some(7));
+    assert_eq!(producer.take(first), None);
+    assert_eq!(producer.submit(first, 9), Err((Error::Busy, 9)));
+    assert!(producer.running(first));
+    assert!(producer.abort(first));
+    assert!(!producer.abort(first));
+    assert!(!producer.running(first));
+    assert!(producer.finish(first, false)?);
+    assert!(lane.complete(first, true)?.aborted);
+
+    let second = lane.begin(1, 42).map_err(|(error, _)| error)?;
+    producer.submit(second, 8).map_err(|(error, _)| error)?;
+    assert!(!producer.abort(first));
+    assert_eq!(producer.take(first), None);
+    assert_eq!(producer.finish(first, false), Err(Error::Stale));
+    assert!(producer.running(second));
+    assert_eq!(producer.take(second), Some(8));
+    assert!(!producer.finish(second, false)?);
+    assert!(!lane.complete(second, false)?.aborted);
+    Ok(())
+}
+
+#[test]
+fn producer_close_cancels_both_queued_and_claimed_work() -> Result<(), Error> {
+    use wireless_cfg80211::scan::Producer;
+    for claimed in [false, true] {
+        let mut lane = Owner::new(NonZeroU64::MIN);
+        let mut producer = Producer::new();
+        let ticket = lane.begin(1, 42).map_err(|(error, _)| error)?;
+        producer.submit(ticket, 7).map_err(|(error, _)| error)?;
+        if claimed {
+            assert_eq!(producer.take(ticket), Some(7));
+        }
+        producer.close();
+        assert!(!producer.open());
+        assert!(!producer.running(ticket));
+        assert_eq!(producer.active(), Some(ticket));
+        assert_eq!(producer.submit(ticket, 8), Err((Error::Closed, 8)));
+        assert!(producer.finish(ticket, false)?);
+        assert!(lane.complete(ticket, true)?.aborted);
+        assert_eq!(producer.active(), None);
+    }
+    Ok(())
+}

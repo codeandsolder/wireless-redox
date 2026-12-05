@@ -278,6 +278,9 @@ pub struct Lease {
 /// not an instruction to bypass the host regulatory source.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Notice {
+    /// First observed terminal record for the retained immediate scan.
+    /// This is a worker wakeup, not publication or a release fence.
+    pub immediate: Option<Ticket>,
     /// Unsolicited country hint, including original third byte.
     pub country: Option<[u8; 3]>,
     /// An admitted scheduled-result notification is pending for this ticket.
@@ -633,6 +636,7 @@ impl Owner {
         match event.id {
             scan::EVENT => {
                 let completion = scan::completion(event.payload)?;
+                let mut immediate = None;
                 if completion.done
                     && let Some(active) = &mut self.active
                     && let Operation::Scan(scan) = &mut active.operation
@@ -641,6 +645,9 @@ impl Owner {
                         Stage::Starting | Stage::Running | Stage::Stopping
                     )
                 {
+                    if !scan.done {
+                        immediate = Some(active.ticket);
+                    }
                     scan.done = true;
                     active.abort_required |= now_ms >= active.deadline_ms;
                     if active.stage == Stage::Running {
@@ -669,6 +676,7 @@ impl Owner {
                     }
                 }
                 Ok(Notice {
+                    immediate,
                     country: completion.country,
                     scheduled,
                 })

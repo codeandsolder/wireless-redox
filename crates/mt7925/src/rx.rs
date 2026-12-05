@@ -13,6 +13,49 @@ use crate::{
     ring::{self, Ring},
 };
 
+/// Drain a finite prefix of an ordered producer after its publication fence.
+///
+/// Capture the number of outstanding slots after the producer has guaranteed
+/// that all old output is visible and no more can arrive. New traffic cannot
+/// extend this bound. A genuine empty observation at a frame boundary may
+/// finish early; an incomplete chain must reach its terminal boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DrainPrefix {
+    remaining: usize,
+    done: bool,
+}
+
+impl DrainPrefix {
+    /// Capture the outstanding slot bound, not a hardware fence itself.
+    #[must_use]
+    pub const fn new(outstanding: usize, boundary: bool) -> Self {
+        Self {
+            remaining: outstanding,
+            done: outstanding == 0 && boundary,
+        }
+    }
+
+    /// Retire one original or subsequent ordered descriptor.
+    pub const fn retired(&mut self, boundary: bool) {
+        self.remaining = self.remaining.saturating_sub(1);
+        self.done |= self.remaining == 0 && boundary;
+    }
+
+    /// Observe an empty producer queue after the publication fence.
+    pub const fn idle(&mut self, boundary: bool) {
+        if boundary {
+            self.remaining = 0;
+            self.done = true;
+        }
+    }
+
+    /// Completion is sticky despite subsequent unrelated traffic.
+    #[must_use]
+    pub const fn done(&self) -> bool {
+        self.done
+    }
+}
+
 /// One CPU-owned receive fragment and its validated descriptor metadata.
 #[derive(Debug)]
 pub struct Fragment<T> {
@@ -311,6 +354,13 @@ impl<S: Storage> Assembler<S> {
             first_info: self.first_info,
             last_info: self.last_info,
         })
+    }
+
+    /// Whether no partial, discarded-tail, ready or leased frame remains.
+    /// An empty descriptor queue alone is not a complete receive boundary.
+    #[must_use = "do not reuse an event route across a partial frame"]
+    pub const fn at_frame_boundary(&self) -> bool {
+        matches!(self.state, State::Collecting) && self.count == 0
     }
 
     /// Discard CPU-owned partial or ready frames after an external epoch fence.

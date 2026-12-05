@@ -2,7 +2,7 @@
 use core::{cell::Cell, num::NonZeroUsize};
 use wireless_mt7925::{
     descriptor::RxCompletion,
-    rx::{Assembler, Fragment, PacketKind, Progress, classify, classify_fragments},
+    rx::{Assembler, DrainPrefix, Fragment, PacketKind, Progress, classify, classify_fragments},
 };
 
 #[derive(Debug)]
@@ -195,5 +195,60 @@ fn forgotten_frame_lease_blocks_reuse_until_explicit_reset() -> Result<(), Strin
     check(assembler.push(fragment(&drops, 3, 5, true, false)))?;
     drop(assembler.take_ready());
     assert_eq!(drops.get(), 3);
+    Ok(())
+}
+
+#[test]
+fn fenced_prefix_finishes_under_continuous_receive() {
+    for outstanding in 1..=1536 {
+        let mut drain = DrainPrefix::new(outstanding, true);
+        for _ in 1..outstanding {
+            drain.retired(true);
+            assert!(!drain.done());
+        }
+        drain.retired(true);
+        assert!(drain.done());
+        drain.retired(false);
+        assert!(drain.done());
+    }
+}
+
+#[test]
+fn fenced_prefix_waits_for_terminal_chain_and_accepts_real_idle() {
+    let mut drain = DrainPrefix::new(2, false);
+    drain.retired(false);
+    drain.idle(false);
+    drain.retired(false);
+    assert!(!drain.done());
+    drain.retired(true);
+    assert!(drain.done());
+
+    let mut drain = DrainPrefix::new(1536, true);
+    drain.retired(true);
+    assert!(!drain.done());
+    drain.idle(true);
+    assert!(drain.done());
+    assert!(DrainPrefix::new(0, true).done());
+    assert!(!DrainPrefix::new(0, false).done());
+}
+
+#[test]
+fn assembly_boundary_requires_retirement_of_partial_and_discarded_chains() -> Result<(), String> {
+    let drops = Cell::new(0);
+    let mut assembler = check(Assembler::new(
+        [None, None],
+        NonZeroUsize::new(100).ok_or("limit")?,
+    ))?;
+    assert!(assembler.at_frame_boundary());
+    check(assembler.push(fragment(&drops, 1, 10, false, false)))?;
+    assert!(!assembler.at_frame_boundary());
+    check(assembler.push(fragment(&drops, 2, 10, true, false)))?;
+    assert!(!assembler.at_frame_boundary());
+    drop(assembler.take_ready().ok_or("frame")?);
+    assert!(assembler.at_frame_boundary());
+    check(assembler.push(fragment(&drops, 3, 10, false, true)))?;
+    assert!(!assembler.at_frame_boundary());
+    check(assembler.push(fragment(&drops, 4, 10, true, false)))?;
+    assert!(assembler.at_frame_boundary());
     Ok(())
 }

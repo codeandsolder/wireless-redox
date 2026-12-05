@@ -33,6 +33,7 @@ use super::{
     mt7925_irq::ControlPlane,
     mt7925_offchannel::{self, Controller, EventRouter, Observer},
     mt7925_pci::{CloseReport, ImageFailure, Images, Registered, Resources},
+    mt7925_scan,
     mt7925_service::{DataTx, Engine, PowerFailure, Recovery},
 };
 
@@ -140,6 +141,7 @@ pub(crate) struct Context {
     inventory: Option<device_config::Inventory>,
     radio: regulatory::Regulatory,
     host_gate: Arc<regulatory_gate::Gate>,
+    scan_routes: Arc<mt7925_scan::Routes>,
     pub(crate) offchannel: Arc<Controller>,
     pub(crate) cqm: Arc<mt7925_cqm::Controller>,
     receive_filter: Arc<Mutex<filter::Owner>>,
@@ -160,6 +162,7 @@ impl Context {
     ) -> mt7925_cqm::EventsFor<E, T, C> {
         Controller::router(
             &self.offchannel,
+            self.scan_routes.clone(),
             mt7925_cqm::Controller::router(&self.cqm, stations, other),
         )
     }
@@ -432,6 +435,7 @@ impl Context {
     /// seals the host gate permanently; policy changes use begin_regulatory.
     pub(crate) fn close_radio(&mut self) {
         self.host_gate.seal();
+        self.scan_routes.close();
         self.radio.close();
     }
 
@@ -439,6 +443,12 @@ impl Context {
     /// grant access to native device resources or the Port mutex.
     pub(crate) fn host_gate(&self) -> Arc<regulatory_gate::Gate> {
         self.host_gate.clone()
+    }
+
+    /// CPU-only observation route shared by both original RX rings and
+    /// the original event router. This clone grants no hardware access.
+    pub(super) fn scan_routes(&self) -> Arc<mt7925_scan::Routes> {
+        self.scan_routes.clone()
     }
 
     pub(crate) fn rf_allowed(&self) -> bool {
@@ -480,6 +490,7 @@ impl Context {
         stations: &super::mt7925_station::Stations<T, C>,
         target: offchannel::ScanTarget,
         request: &scan::Request<'_>,
+        before_publish: impl FnOnce(offchannel::Ticket) -> Result,
     ) -> core::result::Result<offchannel::Ticket, Failure>
     where
         T: Send + 'static,
@@ -495,6 +506,7 @@ impl Context {
             &self.offchannel,
             engine,
             self.policy_scratch.as_mut_slice(),
+            before_publish,
             |owner, scratch| {
                 stations.encode(|registry| {
                     owner.lock().prepare_scan(
@@ -533,6 +545,7 @@ impl Context {
             &self.offchannel,
             engine,
             self.policy_scratch.as_mut_slice(),
+            |_| Ok(()),
             |owner, scratch| {
                 stations.encode(|registry| {
                     owner
@@ -614,6 +627,7 @@ impl Context {
             &self.offchannel,
             engine,
             self.policy_scratch.as_mut_slice(),
+            |_| Ok(()),
             |owner, scratch| {
                 stations.encode(|registry| {
                     owner.lock().prepare_roc(
@@ -692,6 +706,7 @@ impl Context {
         epoch: Epoch,
         limits: ReceiveLimits,
         records: NonZeroUsize,
+        scan_limits: mt7925_scan::Limits,
     ) -> core::result::Result<(KBox<Self>, KBox<RingSet<wireless_mt7925::token::Ticket>>), Failure>
     {
         if limits.extent.get() > wireless_mt7925::descriptor::DMA_LEN_MAX {
@@ -724,6 +739,8 @@ impl Context {
         .map_err(Failure::Kernel)?;
         let host_gate = Arc::new(regulatory_gate::Gate::new(epoch), GFP_KERNEL)
             .map_err(|_| Failure::Kernel(ENOMEM))?;
+        let scan_routes =
+            mt7925_scan::Routes::allocate(epoch, scan_limits).map_err(Failure::Kernel)?;
         let context = KBox::new_uninit(GFP_KERNEL)
             .map_err(|_| Failure::Kernel(ENOMEM))?
             .write_init(try_init!(Self {
@@ -739,6 +756,7 @@ impl Context {
                 inventory: None,
                 radio: regulatory::Regulatory::new(epoch),
                 host_gate,
+                scan_routes,
                 offchannel,
                 cqm,
                 receive_filter,
