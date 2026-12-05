@@ -32,8 +32,9 @@ sed -n '/^int ath12k_dp_tx_htt_rx_monitor_mode_ring_config(/,/^}/p' "$work/dp_ht
 printf '#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored "-Wsign-compare"\n' >> "$work/htt_helpers.inc"
 sed -n '/^static int ath12k_mac_config_mon_status_default(/,/^}/p' "$work/mac.c" >> "$work/htt_helpers.inc"
 printf '#pragma GCC diagnostic pop\n' >> "$work/htt_helpers.inc"
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I"$work" -c "$repo/scripts/reference/htt_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/htt_oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example htt_reference > "$work/rust-values"

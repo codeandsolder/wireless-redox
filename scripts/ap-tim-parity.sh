@@ -84,8 +84,9 @@ int main(void) {
     return fflush(stdout)==EOF;
 }
 C
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -fno-strict-aliasing -c "$work/oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$work/oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -fno-strict-aliasing
+link_oracle "$work" oracle "$@"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example ap_tim_reference > "$work/rust-values"
 "$work/oracle" > "$work/c-values"
@@ -180,8 +181,8 @@ int main(void) {
 }
 
 C
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -c "$work/ps.c" -o "$work/ps.o"
-"$@" "$work/ps.o" -o "$work/ps"
+compile_oracle "$work" "$work/ps.c" ps "$@" -std=c17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter
+link_oracle "$work" ps "$@"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mac80211 --example ap_tim_reference -- ps > "$work/rust-ps"
 "$work/ps" > "$work/c-ps"
 cmp "$work/c-ps" "$work/rust-ps"

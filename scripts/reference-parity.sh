@@ -61,8 +61,9 @@ int main(void) {
     return fflush(stdout) == EOF;
 }
 C
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -c "$work/oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$work/oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ieee80211 --example reference_values > "$work/rust-values"

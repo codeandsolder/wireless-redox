@@ -23,8 +23,9 @@ sed -n '/^#define FW_FEATURE_/p; /^#define DL_MODE_/p; /^#define DL_CONFIG_ENCRY
 printf 'static inline u32\n' > helpers.inc
 sed -n '/^mt76_connac_mcu_gen_dl_mode(/,/^}/p' mt76_connac_mcu.h >> helpers.inc
 sed -n '/^static u32 mt76_connac2_get_data_mode(/,/^}/p' mt76_connac_mcu.c >> helpers.inc
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/mt7925_firmware_oracle.c" -o oracle.o
-"$@" oracle.o -o oracle
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mt7925_firmware_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example firmware_reference > "$work/rust-values"

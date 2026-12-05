@@ -97,8 +97,9 @@ int main(void) {
     return ferror(stdin) || ferror(stdout) || !feof(stdin);
 }
 C
-"$@" -std=gnu11 -O2 -Wall -Wextra -Werror -c "$work/oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$work/oracle.c" oracle "$@" -std=gnu11 -O2 -Wall -Wextra -Werror
+link_oracle "$work" oracle "$@"
 cargo run --locked --offline --quiet --target-dir "$target" -p wireless-mac80211 --example crypto_reference -- "$work/input" > "$work/rust-output"
 "$work/oracle" < "$work/input" > "$work/c-output"
 cmp "$work/c-output" "$work/rust-output"

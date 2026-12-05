@@ -27,8 +27,9 @@ printf 'static void\n' >> helpers.inc
 sed -n '/^mt7925_mac_write_txwi_80211(/,/^}/p' mt7925/mac.c >> helpers.inc
 printf 'void\n' >> helpers.inc
 sed -n '/^mt7925_mac_write_txwi(/,/^}/p' mt7925/mac.c >> helpers.inc
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/mt7925_mac_oracle.c" -o oracle.o
-"$@" oracle.o -o oracle
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/mt7925_mac_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 ./oracle > c-values
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-mt7925 --example mac_reference > "$work/rust-values"

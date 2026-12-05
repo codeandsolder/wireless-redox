@@ -15,8 +15,9 @@ tar --zstd -xOf "$archive" backports-7.2/include/uapi/linux/nl80211.h > "$work/u
 tar --zstd -xOf "$archive" backports-7.2/net/wireless/util.c > "$work/util.c"
 sed -n '/^enum nl80211_iftype {/,/^};/p; /^enum nl80211_key_mode {/,/^};/p; /^enum nl80211_ext_feature_index {/,/^};/p' "$work/uapi.h" > "$work/types.inc"
 sed -n '/^bool cfg80211_supported_cipher_suite(/,/^}/p; /^static bool$/{N;/\ncfg80211_igtk_cipher_supported(/ {p; :a; n; p; /^}/!ba;}}; /^bool cfg80211_valid_key_idx(/,/^}/p; /^int cfg80211_validate_key_settings(/,/^}/p' "$work/util.c" > "$work/functions.inc"
-"$@" -std=c17 -O2 -Wall -Wextra -Werror -I"$work" -c "$repo/scripts/reference/dispatch_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/dispatch_oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-cfg80211 --example dispatch_reference > "$work/rust-values"

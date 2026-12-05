@@ -17,8 +17,9 @@ sed -n '/^#define ATH12K_BOARD_MAGIC/p; /^#define ATH12K_BOARD_API2_FILE/p; /^st
 sed -n '/^#define ATH12K_FIRMWARE_MAGIC/p; /^enum ath12k_fw_ie_type {/,/^};/p; /^enum ath12k_fw_features {/,/^};/p' "$work/fw.h" >> "$work/firmware_types.inc"
 sed -n '/^static int __ath12k_core_create_board_name(/,/^}/p; /^static int ath12k_core_parse_bd_ie_board(/,/^}/p; /^static int ath12k_core_fetch_board_data_api_n(/,/^}/p' "$work/core.c" > "$work/board_helpers.inc"
 sed -n '/^static int ath12k_fw_request_firmware_api_n(/,/^}/p' "$work/fw.c" > "$work/manifest_helpers.inc"
-"$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I"$work" -c "$repo/scripts/reference/firmware_files_oracle.c" -o "$work/oracle.o"
-"$@" "$work/oracle.o" -o "$work/oracle"
+. "$repo/scripts/reference/build-oracle.sh"
+compile_oracle "$work" "$repo/scripts/reference/firmware_files_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-sign-compare -I.
+link_oracle "$work" oracle "$@"
 "$work/oracle" "$work/cases" > "$work/c-values"
 cd "$repo"
 cargo run --quiet --locked --offline --target-dir "$target" -p wireless-ath12k --example firmware_files_reference < "$work/cases" > "$work/rust-values"
