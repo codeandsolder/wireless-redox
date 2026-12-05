@@ -31,13 +31,13 @@ impl Ac {
     pub const ALL: [Self; 4] = [Self::Voice, Self::Video, Self::BestEffort, Self::Background];
 
     /// Queue/array index used by Linux.
-    #[must_use]
+    #[must_use = "use the access-category array index"]
     pub const fn index(self) -> usize {
         self as usize
     }
 
     /// Map a TID via its low three priority bits.
-    #[must_use]
+    #[must_use = "use the classified access category"]
     pub const fn from_tid(tid: Tid) -> Self {
         match tid.get() & 7 {
             1 | 2 => Self::Background,
@@ -71,7 +71,7 @@ pub struct Wmm {
 impl Wmm {
     /// Classify data using the kernel's already-resolved 802.1D priority.
     /// The non-QoS and control-port paths match mac80211's queue selection.
-    #[must_use]
+    #[must_use = "apply the classified priority and access category"]
     pub fn classify(self, priority: Tid, qos: bool, control_port: bool) -> Priority {
         let mut up = if !qos {
             0
@@ -122,7 +122,7 @@ pub struct Limits {
 
 impl Limits {
     /// Construct ordered limits.
-    #[must_use]
+    #[must_use = "check and retain the validated limits"]
     pub const fn new(low: u32, high: u32) -> Option<Self> {
         if low <= high {
             Some(Self { low, high })
@@ -132,13 +132,13 @@ impl Limits {
     }
 
     /// Whether a peer may dequeue another packet.
-    #[must_use]
+    #[must_use = "check admission before dequeue"]
     pub const fn allows(self, pending: u64, total: u64, threshold: u32) -> bool {
         pending < self.low as u64 || (total < threshold as u64 && pending < self.high as u64)
     }
 
     /// AC-wide limit as a function of active TXQ count.
-    #[must_use]
+    #[must_use = "use the calculated aggregate airtime limit"]
     pub const fn ac_limit(self, active: usize) -> u64 {
         // An empty active list must not underflow as in unsigned C arithmetic.
         let count = active.saturating_sub(1) as u64;
@@ -170,7 +170,7 @@ pub struct Policy {
 
 /// Quantize the expected duration exactly like Linux's 10-bit TX estimate.
 /// The recorded estimate, not the measured airtime, is returned to AQL.
-#[must_use]
+#[must_use = "charge the quantized estimate, not the raw duration"]
 pub const fn estimate_us(raw: u32) -> u16 {
     let clamped = if raw > 4095 { 4095 } else { raw };
     let bytes = clamped.to_le_bytes();
@@ -178,7 +178,7 @@ pub const fn estimate_us(raw: u32) -> u16 {
 }
 
 /// Effective deficit after subtracting outstanding estimated airtime.
-#[must_use]
+#[must_use = "use the deficit after pending airtime"]
 pub fn effective_deficit(deficit: i64, pending: u64) -> i64 {
     deficit.saturating_sub(i64::try_from(pending).unwrap_or(i64::MAX))
 }

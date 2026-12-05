@@ -204,7 +204,7 @@ fn classify(tokens: &mut SplitWhitespace<'_>, out: &mut impl Write) -> io::Resul
 }
 
 fn replay(input: impl BufRead, mut out: impl Write) -> io::Result<()> {
-    let mut owners: Vec<_> = (0..PEERS + 1).map(|_| OwnerSlot::default()).collect();
+    let mut owners: Vec<_> = (0..=PEERS).map(|_| OwnerSlot::default()).collect();
     let mut queues: Vec<_> = (0..QUEUES).map(|_| QueueSlot::default()).collect();
     let mut packets: Vec<_> = (0..PACKETS).map(|_| PacketSlot::default()).collect();
     let mut trace = Trace::new(&mut owners, &mut queues, &mut packets)?;

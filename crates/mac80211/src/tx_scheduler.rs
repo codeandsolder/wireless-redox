@@ -310,13 +310,13 @@ impl<'a, P> Scheduler<'a, P> {
     }
 
     /// Device-wide outstanding AQL estimate.
-    #[must_use]
+    #[must_use = "read the device airtime debt"]
     pub const fn total_pending_us(&self) -> u64 {
         self.total
     }
 
     /// Outstanding estimate for an access category.
-    #[must_use]
+    #[must_use = "read the access-category airtime debt"]
     pub const fn ac_pending_us(&self, ac: Ac) -> u64 {
         self.active[ac.index()].pending
     }
@@ -389,7 +389,7 @@ impl<'a, P> Scheduler<'a, P> {
             && airtime.effective_deficit() < 0
             && airtime.active(now, self.policy.active_us);
         if queued && is_peer {
-            airtime.last_active_us = Some(now);
+            airtime.last_active = Some(now);
         }
         if queued || keep {
             self.attach(

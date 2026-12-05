@@ -95,8 +95,8 @@ pub struct Airtime {
     pub rx_us: u64,
     /// Deficit before accounting for estimates.
     pub deficit_us: i64,
-    /// Last time a queue for this AC became active.
-    pub last_active_us: Option<u64>,
+    /// Last time a queue for this AC became active, in microseconds.
+    pub last_active: Option<u64>,
 }
 
 impl Airtime {
@@ -108,12 +108,12 @@ impl Airtime {
     }
 
     pub(super) fn active(self, now: u64, interval: u64) -> bool {
-        self.last_active_us
+        self.last_active
             .is_some_and(|last| now.wrapping_sub(last) <= interval)
     }
 
     /// Deficit used by the scheduler, including outstanding AQL estimates.
-    #[must_use]
+    #[must_use = "use the deficit after pending airtime"]
     pub fn effective_deficit(self) -> i64 {
         effective_deficit(self.deficit_us, self.pending_us)
     }
@@ -187,7 +187,7 @@ impl<P> Default for PacketSlot<P> {
 /// The driver must cancel or publish this owner; dropping it leaks admission
 /// credits and prevents the queue from retiring.
 #[derive(Debug)]
-#[must_use]
+#[must_use = "publish or cancel the reservation to release its credits"]
 pub struct Dispatch<P> {
     pub(super) packet: P,
     pub(super) ticket: Ticket,
@@ -195,7 +195,7 @@ pub struct Dispatch<P> {
 
 impl<P> Dispatch<P> {
     /// Borrow the original packet for descriptor construction.
-    #[must_use]
+    #[must_use = "use the borrowed packet owner"]
     pub const fn packet(&self) -> &P {
         &self.packet
     }
@@ -206,7 +206,7 @@ impl<P> Dispatch<P> {
     }
 
     /// Identity to bind to the driver's exact completion owner.
-    #[must_use]
+    #[must_use = "associate the exact receipt with the physical owner"]
     pub const fn ticket(&self) -> Ticket {
         self.ticket
     }
@@ -215,7 +215,7 @@ impl<P> Dispatch<P> {
 /// A packet committed to a physical producer. Complete only on an actual
 /// terminal release or after all physical producers are demonstrably fenced.
 #[derive(Debug)]
-#[must_use]
+#[must_use = "retain until terminal completion releases the credits"]
 pub struct Published<P> {
     pub(super) packet: P,
     pub(super) ticket: Ticket,
@@ -223,13 +223,13 @@ pub struct Published<P> {
 
 impl<P> Published<P> {
     /// Borrow the original packet.
-    #[must_use]
+    #[must_use = "use the borrowed packet owner"]
     pub const fn packet(&self) -> &P {
         &self.packet
     }
 
     /// Exact host receipt to associate with the producer's owner table.
-    #[must_use]
+    #[must_use = "associate the exact receipt with the physical owner"]
     pub const fn ticket(&self) -> Ticket {
         self.ticket
     }
