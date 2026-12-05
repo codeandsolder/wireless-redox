@@ -39,7 +39,7 @@ impl Firmware {
         kernel::error::to_result(unsafe {
             wireless_redox_request_firmware(
                 core::ptr::from_ref(device).cast_mut().cast(),
-                name.as_ptr(),
+                name.as_ptr().cast(),
                 &mut handle,
                 &mut data,
                 &mut size,
