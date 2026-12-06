@@ -10,12 +10,11 @@ pub use crate::tx_scheduler::{BaDomain, SequenceEvidence};
 use crate::{
     mlme::{self, Admission, RxLink},
     pmf::Admitted,
-    rx_security,
     tx_ba::{self, Capabilities, Delba, Effect, SessionId, StartResult, StopMode, TxDisposition},
     tx_scheduler::{self as scheduler, OwnerSlot, PacketSlot, QueueSlot, Traffic},
 };
 use core::ops::DerefMut;
-use wireless_ieee80211::{block_ack::Action, frame::FrameType};
+use wireless_ieee80211::block_ack::Action;
 
 /// An event for the existing peer/TID native BA owner.
 #[derive(Clone, Copy, Debug)]
@@ -242,47 +241,10 @@ where
         frame: &Admitted<'_>,
         now_ms: u64,
     ) -> Result<Work, Error> {
-        peer.check_source(station, source)?;
         if id.domain() != peer.lifetime() {
             return Err(Error::Stale);
         }
-        let request = station.request(source.connection).ok_or(Error::Stale)?;
-        let addresses = frame.header.addresses;
-        if frame.header.control.frame_type() != FrameType::Management
-            || frame.header.control.subtype() != 13
-        {
-            return Err(Error::Protocol);
-        }
-        if !request.target.matches(
-            source.id,
-            source.lifetime,
-            addresses.receiver,
-            addresses.transmitter,
-            addresses.bssid.ok_or(Error::Stale)?,
-            false,
-        ) {
-            return Err(Error::Stale);
-        }
-        if frame.header.control.protected() && frame.proof.is_none() {
-            return Err(Error::Protection);
-        }
-        if let Some(proof) = &frame.proof {
-            if proof.identity().scope
-                != (rx_security::Scope::Pairwise {
-                    peer: peer.lifetime(),
-                })
-                || proof.traffic() != rx_security::Traffic::Management
-            {
-                return Err(Error::Stale);
-            }
-            peer.keys()
-                .check_proof(proof)
-                .map_err(|_| Error::Protection)?;
-        }
-        let admission = station.admission(source);
-        if admission == Admission::Closed {
-            return Err(Error::Admission);
-        }
+        let admission = peer.admit_action(station, source, frame)?;
         let action = Action::parse_body(frame.body).map_err(|_| Error::Protocol)?;
         let domain = self
             .scheduler

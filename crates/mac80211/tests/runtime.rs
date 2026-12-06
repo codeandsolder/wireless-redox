@@ -770,3 +770,6 @@ fn rx_policy_revalidates_exact_mlme_port_and_negotiated_protocol() -> Test {
 
 #[path = "runtime/mlo_ba.rs"]
 mod mlo_ba;
+
+#[path = "runtime/smps.rs"]
+mod operating_mode;

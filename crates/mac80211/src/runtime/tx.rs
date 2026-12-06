@@ -8,14 +8,16 @@
 //! definite rollback or actual terminal retirement.
 
 use core::{num::NonZeroU64, ops::DerefMut};
-use wireless_ieee80211::msdu::EthernetHeader;
+use wireless_ieee80211::{frame::FrameType, msdu::EthernetHeader};
 
 pub mod ba;
 pub use crate::tx_scheduler::{SequenceAssignment, SequenceRange, SequenceSource};
 
 use crate::{
     mlme::{self, Admission, ConnectionId, RxLink},
-    rx_security::{KeyEpoch, Keys, Scope},
+    pmf::Admitted,
+    rx_security::{self, KeyEpoch, Keys, Scope},
+    smps,
     tx_scheduler::{
         self as tx, Ac, Cancel, Completion, OwnerId, OwnerSlot, PacketSlot, Policy, QueueId,
         QueueKey, QueueSlot, Receipt, Scheduler, Selection, StopReason, Ticket, Traffic,
@@ -39,6 +41,8 @@ pub enum Error {
     Mlme(mlme::Error),
     /// Native TX Block Ack transition failure.
     Ba(crate::tx_ba::Error),
+    /// Native operating-mode transition or notification failure.
+    OperatingMode(smps::Error),
 }
 
 impl From<tx::Error> for Error {
@@ -266,6 +270,111 @@ impl<K> Peer<K> {
             return Err(Error::Stale);
         }
         Ok(())
+    }
+
+    fn admit_action(
+        &self,
+        station: &mlme::Station,
+        source: RxLink,
+        frame: &Admitted<'_>,
+    ) -> Result<Admission, Error> {
+        self.check_source(station, source)?;
+        let request = station.request(source.connection).ok_or(Error::Stale)?;
+        let addresses = frame.header.addresses;
+        if frame.header.control.frame_type() != FrameType::Management
+            || frame.header.control.subtype() != 13
+        {
+            return Err(Error::Protocol);
+        }
+        if !request.target.matches(
+            source.id,
+            source.lifetime,
+            addresses.receiver,
+            addresses.transmitter,
+            addresses.bssid.ok_or(Error::Stale)?,
+            false,
+        ) {
+            return Err(Error::Stale);
+        }
+        if frame.header.control.protected() && frame.proof.is_none() {
+            return Err(Error::Protection);
+        }
+        if let Some(proof) = &frame.proof {
+            if proof.identity().scope
+                != (rx_security::Scope::Pairwise {
+                    peer: self.lifetime(),
+                })
+                || proof.traffic() != rx_security::Traffic::Management
+            {
+                return Err(Error::Stale);
+            }
+            self.keys()
+                .check_proof(proof)
+                .map_err(|_| Error::Protection)?;
+        }
+        let admission = station.admission(source);
+        if admission == Admission::Closed {
+            return Err(Error::Admission);
+        }
+        Ok(admission)
+    }
+
+    fn check_operating_mode(&self, state: &smps::Peer, source: RxLink) -> Result<(), Error> {
+        let scope = state.identity().scope;
+        if scope.interface != Some(source.connection.interface())
+            || scope.link != Some(source.lifetime)
+            || scope.peer != Some(self.lifetime)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Apply an original HT/VHT notification after the common live MLME and
+    /// PMF admission checks. The report retains the original owner epoch;
+    /// deferred RX may not reconstruct that identity from a replacement.
+    ///
+    /// # Errors
+    /// Stale association/link/key, closed admission or invalid operating mode.
+    pub fn operating_mode_receive(
+        &self,
+        station: &mlme::Station,
+        source: RxLink,
+        state: &mut smps::Peer,
+        frame: &Admitted<'_>,
+        report: smps::PeerReport,
+    ) -> Result<bool, Error> {
+        self.admit_action(station, source, frame)?;
+        self.check_operating_mode(state, source)?;
+        if smps::Signal::action_body(frame.body) != Some(report.signal) {
+            return Err(Error::Protocol);
+        }
+        state.report(report).map_err(Error::OperatingMode)
+    }
+
+    /// Derive the operating-mode ceiling for an actual admitted data PPDU.
+    /// The physical driver also qualifies RF, local chains, dynamic wake and
+    /// per-MCS limits; no rate or packet grant is created by this method.
+    ///
+    /// # Errors
+    /// Stale owner, blocked association or unsupported PPDU.
+    pub fn operating_mode_limit(
+        &self,
+        station: &mlme::Station,
+        source: RxLink,
+        state: &smps::Peer,
+        width: smps::Width,
+        local_tx: smps::Streams,
+        dynamic_wake: bool,
+    ) -> Result<smps::TxLimit, Error> {
+        self.check_source(station, source)?;
+        self.check_operating_mode(state, source)?;
+        if station.admission(source) != Admission::Data {
+            return Err(Error::Admission);
+        }
+        state
+            .limit(width, local_tx, dynamic_wake)
+            .ok_or(Error::OperatingMode(smps::Error::Unsupported))
     }
 
     fn check(&self, station: &mlme::Station, route: Route) -> Result<(), Error> {
