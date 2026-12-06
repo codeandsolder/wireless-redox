@@ -139,6 +139,15 @@ set -eu
 profile=$1 client=$2 bssid=$3
 sudo -n nmcli connection clone --temporary uuid a9542556-7900-4532-8830-96f9599a6a7e "$profile"
 sudo -n nmcli connection modify --temporary id "$profile" connection.autoconnect no     802-11-wireless.bssid "$bssid" 802-11-wireless.cloned-mac-address permanent     ipv4.method manual ipv4.addresses "$client/24" ipv4.gateway "" ipv4.dns ""     ipv4.never-default yes ipv4.ignore-auto-routes yes ipv4.ignore-auto-dns yes     ipv6.method disabled
+# Refresh the scan cache after changing the AP's BSSID and link mode.
+sudo -n nmcli device wifi rescan ifname wlp2s0 ssid Wave7-MLO-Lab
+for attempt in {1..15}; do
+    scan=$(sudo -n nmcli -t -e no -f BSSID,FREQ,SSID,SECURITY device wifi list ifname wlp2s0 --rescan no)
+    printf '%s\n' "$scan"
+    if grep -Fqi "$bssid:5975 MHz:" <<<"$scan"; then break; fi
+    sleep 2
+done
+grep -Fqi "$bssid:5975 MHz:" <<<"$scan"
 sudo -n nmcli --wait 45 connection up id "$profile" ifname wlp2s0 ap "$bssid"
 iw dev wlp2s0 link
 ip -j -4 route show
