@@ -32,14 +32,13 @@ pub(super) const fn destination(op: &Operation<'_>) -> Destination {
         | GetInterface(_)
         | DumpWiphy { .. }
         | DumpInterfaces(_)
+        | GetReg(_)
         | DumpReg
         | DumpStations(_)
         | GetScan(_)
         | ProtocolFeatures => Core,
-        NewInterface(id, _) | SetWiphy(id, _, _) | MoveWiphy(id, _) | GetReg(Some(id)) => {
-            Frontend(*id)
-        }
-        GetReg(None) | RequestReg(_) | SetReg(_) => Global,
+        NewInterface(id, _) | SetWiphy(id, _, _) | MoveWiphy(id, _) => Frontend(*id),
+        RequestReg(_) | SetReg(_) => Global,
         SetInterface(t, _)
         | DeleteInterface(t)
         | AbortScan(t)

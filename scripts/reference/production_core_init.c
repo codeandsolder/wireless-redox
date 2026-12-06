@@ -65,11 +65,14 @@ int main(void)
         finish(false);
     }
     bool ok = iw((char *const[]){"iw","phy",NULL}, "Wiphy redox-prod0", NULL);
-    ok &= iw((char *const[]){"iw","dev",NULL}, NULL, "wdev");
+    ok &= iw((char *const[]){"iw","dev",NULL}, "Interface lo", "P2P-device");
+    ok &= iw((char *const[]){"iw","reg","get",NULL}, "country PL:", NULL);
+    ok &= iw((char *const[]){"iw","dev","lo","station","dump",NULL}, "Station 02:00:00:00:00:22", NULL);
+    ok &= iw((char *const[]){"iw","dev","lo","station","get","02:00:00:00:00:21",NULL}, "4294967297", NULL);
     ok &= iw((char *const[]){"iw","phy#0","interface","add","p2p-test","type","__p2pdev",NULL}, NULL, NULL);
-    ok &= iw((char *const[]){"iw","dev",NULL}, "wdev 0x1", NULL);
-    ok &= iw((char *const[]){"iw","wdev","0x1","del",NULL}, NULL, NULL);
-    ok &= iw((char *const[]){"iw","dev",NULL}, NULL, "wdev");
+    ok &= iw((char *const[]){"iw","dev",NULL}, "wdev 0x2", NULL);
+    ok &= iw((char *const[]){"iw","wdev","0x2","del",NULL}, NULL, NULL);
+    ok &= iw((char *const[]){"iw","dev",NULL}, "Interface lo", "P2P-device");
     if (syscall(SYS_delete_module,"wireless_production_test",O_NONBLOCK)) {
         perror("unload production module");
         ok = false;

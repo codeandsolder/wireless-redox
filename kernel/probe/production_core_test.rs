@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Isolated test of the actual production registration (no physical radio).
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64};
 use kernel::prelude::*;
 use wireless_cfg80211::{
     dispatch::{Policy, replies},
@@ -51,8 +51,10 @@ struct ProductionTest {
 }
 impl kernel::Module for ProductionTest {
     fn init(_: &'static ThisModule) -> Result<Self> {
+        let mut global = frontend::Device::new(NonZeroU64::MIN, b"global");
+        global.set_domain(*b"00", replies::RegScope::Global { cell_hint: false });
         let registration = Registration::register(
-            frontend::Device::new(NonZeroU64::MIN, b"global"),
+            global,
             production_core::Capacities {
                 inventory: (4, 16, 0),
                 devices: 4,
@@ -75,6 +77,21 @@ impl kernel::Module for ProductionTest {
             return Err(Error::from_errno(e.linux()));
         }
         let test = Self { registration, id };
+        // Guest loopback is an explicitly simulated interface view, not a
+        // physical wireless device or native netdev registration.
+        core.live(id, |frontend, reg| {
+            frontend.set_domain(
+                *b"PL",
+                replies::RegScope::Private(replies::RegDevice {
+                    wiphy: id,
+                    self_managed: true,
+                }),
+            );
+            reg.discovery_changed();
+            frontend.install_station(reg, id, net.id(), Some(NonZeroU32::MIN))
+        })
+        .map_err(|e| Error::from_errno(e.linux()))?
+        .map_err(|e| Error::from_errno(e.linux()))?;
         // Exercise the actual production notification path. With no multicast
         // subscribers, Linux still reports successful owner retirement.
         let delivered = core

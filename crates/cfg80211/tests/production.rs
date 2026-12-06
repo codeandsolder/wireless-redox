@@ -361,7 +361,7 @@ mod diagnostic_dumps {
         Ok(header
             .attributes()
             .find(|a| a.kind() == kind)
-            .map(|a| a.bytes()))
+            .map(wireless_cfg80211::nl80211::decoder::Attribute::bytes))
     }
     fn failed_append(reg: &Registry<'_, Profile>, router: &Routing, cursor: &mut Cursor) {
         let old = *cursor;
@@ -385,7 +385,7 @@ mod diagnostic_dumps {
         let id = add(&mut reg, &mut router, NS, nz(2)?)?;
         let ifindex = NonZeroU32::MIN;
         let station = check(router.with_live(&mut reg, id, |f, reg| {
-            f.install_station(reg, id, NS, ifindex)
+            f.install_station(reg, id, NS, Some(ifindex))
         }))?
         .map_err(|e| format!("{e:?}"))?;
         let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
@@ -403,7 +403,10 @@ mod diagnostic_dumps {
             field(&first, u::NL80211_ATTR_MAC)?,
             Some(&[2, 0, 0, 0, 0, 0x21][..])
         );
-        assert!(field(&first, u::NL80211_ATTR_WDEV)?.is_none());
+        assert_eq!(
+            field(&first, u::NL80211_ATTR_WDEV)?,
+            Some(station.wire().get().to_ne_bytes().as_slice())
+        );
         check(router.with_live(&mut reg, id, |f, _| f.update_counter()))?;
         let (progress, second) = next(&reg, &router, &mut cursor)?;
         assert_eq!(progress, DumpProgress::Record);
@@ -464,7 +467,7 @@ mod diagnostic_dumps {
         })?;
         assert_eq!(begin(&reg, &router, NS, &bytes), Err(Error::INVALID));
         let station = check(router.with_live(&mut reg, id, |f, reg| {
-            f.install_station(reg, id, NS, NonZeroU32::MIN)
+            f.install_station(reg, id, NS, Some(NonZeroU32::MIN))
         }))?
         .map_err(|e| format!("{e:?}"))?;
         let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
@@ -494,6 +497,130 @@ mod diagnostic_dumps {
         })?;
         let mut cursor = check(begin(&reg, &router, NS, &bytes))?;
         assert_eq!(next(&reg, &router, &mut cursor)?.0, DumpProgress::Record);
+        Ok(())
+    }
+
+    #[test]
+    fn nan_station_dump_and_unsupported_peer_owner() -> Test {
+        let (mut inv, mut router) = init()?;
+        let mut reg = inv.registry();
+        let radio = nz(2)?;
+        let id = add(&mut reg, &mut router, NS, radio)?;
+        let nan =
+            check(router.with_live(&mut reg, id, |f, reg| f.install_station(reg, id, NS, None)))?
+                .map_err(|e| format!("{e:?}"))?;
+        let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
+            a.u64(
+                u::NL80211_ATTR_WDEV,
+                nan.wire().get(),
+                u::NL80211_ATTR_PAD,
+                false,
+            )
+        })?;
+        let mut cursor = check(begin(&reg, &router, NS, &bytes))?;
+        let (progress, payload) = next(&reg, &router, &mut cursor)?;
+        assert_eq!(progress, DumpProgress::Record);
+        assert!(field(&payload, u::NL80211_ATTR_IFINDEX)?.is_none());
+        assert_eq!(
+            field(&payload, u::NL80211_ATTR_WDEV)?,
+            Some(nan.wire().get().to_ne_bytes().as_slice())
+        );
+
+        let unowned = check(reg.reserve_interface(
+            id,
+            wireless_cfg80211::inventory::InterfaceSpec {
+                role: Role::Station,
+                ifindex: Some(NonZeroU32::MIN),
+                address: [2, 0, 0, 0, 0, 10],
+                radio,
+            },
+        ))?;
+        check(reg.publish_interface(unowned))?;
+        let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
+            a.u32(u::NL80211_ATTR_IFINDEX, 1)
+        })?;
+        assert_eq!(begin(&reg, &router, NS, &bytes), Err(Error::UNSUPPORTED));
+        Ok(())
+    }
+
+    fn single_domain(
+        reg: &mut Registry<'_, Profile>,
+        router: &mut Routing,
+        wiphy: Option<WiphyId>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut payload = [0; 32];
+        payload[0] = u::NL80211_CMD_GET_REG;
+        payload[1] = 1;
+        let mut attrs = Attributes::new(&mut payload[4..]);
+        if let Some(id) = wiphy {
+            attrs
+                .u32(u::NL80211_ATTR_WIPHY, id.index())
+                .map_err(|_| Error::MESSAGE_SIZE)?;
+        }
+        let length = attrs.len() + 4;
+        let mut output = [0; 4096];
+        let response = router.dispatch::<Profile, Vec<u8>>(
+            reg,
+            Input {
+                transport: transport(NS, NS, 0),
+                payload: &payload[..length],
+                retained: &mut None,
+                index: &mut [0; INDEX_LEN],
+            },
+            &fallback,
+            Encoding::new(&mut output, 0, false),
+        )?;
+        let Accepted::Respond(Response::Reply(size)) = response.result else {
+            return Err(Error::INVALID);
+        };
+        Ok(output.get(..size).ok_or(Error::MESSAGE_SIZE)?.to_vec())
+    }
+
+    #[test]
+    fn single_regulatory_reply_resolves_inheritance_and_missing_private_domain() -> Test {
+        let (mut inv, mut router) = init()?;
+        let mut reg = inv.registry();
+        let inherited = add(&mut reg, &mut router, NS, nz(2)?)?;
+        let private = add(&mut reg, &mut router, NS, nz(3)?)?;
+        let missing = add(&mut reg, &mut router, NS, nz(4)?)?;
+        check(router.with_live(&mut reg, private, |f, reg| {
+            f.set_domain(
+                *b"PL",
+                RegScope::Private(RegDevice {
+                    wiphy: private,
+                    self_managed: true,
+                }),
+            );
+            reg.discovery_changed();
+        }))?;
+        check(router.with_live(&mut reg, missing, |f, reg| {
+            f.set_self_managed_unavailable();
+            reg.discovery_changed();
+        }))?;
+        for (requested, returned, alpha2) in [
+            (None, None, *b"00"),
+            (Some(inherited), None, *b"00"),
+            (Some(private), Some(private), *b"PL"),
+        ] {
+            let payload = check(single_domain(&mut reg, &mut router, requested))?;
+            assert_eq!(
+                field(&payload, u::NL80211_ATTR_REG_ALPHA2)?,
+                Some(&[alpha2[0], alpha2[1], 0][..])
+            );
+            let expected = returned.map(|id| id.index().to_ne_bytes());
+            assert_eq!(
+                field(&payload, u::NL80211_ATTR_WIPHY)?,
+                expected.as_ref().map(<[u8; 4]>::as_slice)
+            );
+            assert_eq!(
+                field(&payload, u::NL80211_ATTR_WIPHY_SELF_MANAGED_REG)?,
+                None
+            );
+        }
+        assert_eq!(
+            single_domain(&mut reg, &mut router, Some(missing)),
+            Err(Error::INVALID)
+        );
         Ok(())
     }
 

@@ -316,10 +316,20 @@ fn multipart_offsets_align_nested_and_outer_u64_fields() -> TestResult {
     for start in [0, 4, 8, 124] {
         let n = checked(report.encode(false, Encoding::new(&mut bytes, start, true)))?;
         let fields = attrs(&bytes[4..n], start + 20)?;
+        let wdev = fields
+            .iter()
+            .find(|a| a.kind == u::NL80211_ATTR_WDEV)
+            .ok_or("wdev")?;
+        assert_eq!(wdev.offset % 8, 0);
         assert_eq!(
-            kinds(&fields),
+            fields
+                .iter()
+                .filter(|a| a.kind != u::NL80211_ATTR_PAD)
+                .map(|a| a.kind)
+                .collect::<Vec<_>>(),
             [
                 u::NL80211_ATTR_IFINDEX,
+                u::NL80211_ATTR_WDEV,
                 u::NL80211_ATTR_MAC,
                 u::NL80211_ATTR_GENERATION,
                 u::NL80211_ATTR_STA_INFO

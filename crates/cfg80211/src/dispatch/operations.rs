@@ -632,7 +632,7 @@ pub(super) fn prepare<'a, P: ProfileSource>(
                     Error::NO_DEVICE
                 }
             })?;
-        if interface.spec.ifindex.is_none() {
+        if interface.spec.ifindex.is_none() && interface.spec.role != Role::Nan {
             return Err(Error::INVALID);
         }
         Target {

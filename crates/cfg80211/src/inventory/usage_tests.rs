@@ -120,6 +120,41 @@ fn make_channel(key: u64, low: u32, radar: u8, region: u8) -> ChannelUse {
     }
 }
 
+fn test_interface(n: usize, radio: Physical, random: &mut Rng) -> Result<Interface, Error> {
+    let index = u32::from(n % 7 == 0);
+    // Same wiphy index always has the same slot hint.
+    let wiphy = WiphyId(index, Slot::new(index as usize)?);
+    let id = InterfaceId {
+        wiphy,
+        local: NonZeroU32::new(u32::try_from(n + 1).map_err(|_| Error::Storage)?)
+            .ok_or(Error::Storage)?,
+        slot: Slot::new(n * 2)?,
+    };
+    let activity = match random.next(4) {
+        0 => Activity::Starting,
+        1 => Activity::Running,
+        2 => Activity::Stopping,
+        _ => Activity::Down,
+    };
+    let role = if n % 2 == 0 { Role::Ap } else { Role::Station };
+    Ok(Interface {
+        published: 1,
+        id,
+        spec: InterfaceSpec {
+            role,
+            ifindex: None,
+            address: [2, 0, 0, 0, 0, 0],
+            radio,
+        },
+        phase: Phase::Live,
+        activity,
+        activation: None,
+        staged_index: None,
+        reconfiguring: None,
+        children: [None; LINK_COUNT as usize + 1],
+    })
+}
+
 fn population(
     r: &mut Registry<'_, Profile<'_>>,
     count: usize,
@@ -128,39 +163,10 @@ fn population(
 ) -> Result<(), Error> {
     let radios = [nz(1), nz(2)];
     for n in 0..count {
-        let index = u32::from(n % 7 == 0);
-        // Same wiphy index always has the same slot hint.
-        let wiphy = WiphyId(index, Slot::new(index as usize)?);
-        let id = InterfaceId {
-            wiphy,
-            local: NonZeroU32::new(u32::try_from(n + 1).map_err(|_| Error::Storage)?)
-                .ok_or(Error::Storage)?,
-            slot: Slot::new(n * 2)?,
-        };
-        let activity = match random.next(4) {
-            0 => Activity::Starting,
-            1 => Activity::Running,
-            2 => Activity::Stopping,
-            _ => Activity::Down,
-        };
-        let role = if n % 2 == 0 { Role::Ap } else { Role::Station };
         let radio = radios[n % 2];
-        let mut iface = Interface {
-            published: 1,
-            id,
-            spec: InterfaceSpec {
-                role,
-                ifindex: None,
-                address: [2, 0, 0, 0, 0, 0],
-                radio,
-            },
-            phase: Phase::Live,
-            activity,
-            activation: None,
-            staged_index: None,
-            reconfiguring: None,
-            children: [None; LINK_COUNT as usize + 1],
-        };
+        let mut iface = test_interface(n, radio, random)?;
+        let id = iface.id;
+        let activity = iface.activity;
         if activity != Activity::Down {
             for j in 0..if n % 3 == 0 { 1 } else { 4 } {
                 let number = if n % 3 == 0 {

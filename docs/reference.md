@@ -1524,3 +1524,36 @@ and malformed or incomplete hex dumps. The test does not infer a radio
 association, throughput or AP success from empty-namespace client exits.
 See the reproduction procedure and target-kernel gate in
 `kernel/probe/README.md`.
+
+### Production station statistics and regulatory queries
+
+The production router handles station and regulatory multipart discovery
+using original frontend peer incarnations and regulatory owner revisions.
+The station membership revision is independent of traffic counters, and the
+reply generation is its low 32 bits. Short appends leave the continuation
+unchanged. Linux's station dump selector uses its original newest-first
+wdev registration order, with an explicit WDEV constraining the PHY and
+WDEV/ifindex matching alternatively; a MAC attribute does not filter the
+dump. The pinned OpenWrt backports 7.2 source includes WDEV in station
+replies and permits NAN dumps without a netdev, unlike the older base-kernel
+reference. Single station queries require an exact MAC and a netdev.
+
+Regulatory dumps ignore request attributes and enumerate the global domain
+followed by actual private domains in newest-first registration order,
+across namespaces as the original UAPI does. Inherited domains are not
+duplicated. Single queries select the private owner or inherit the global
+domain without fabricating a private owner; a self-managed frontend without
+its required domain returns EINVAL. Private domain changes invalidate the
+inventory discovery revision; global changes advance the global owner
+revision.
+
+`scripts/station-reply-parity.sh` extracts the original pinned C station and
+rate encoder paths and compares 18,432 records across scalar validity masks,
+32/64-bit counter validity, PHY rate fields, station and NAN identities,
+alignment, and NEW/DEL commands. The oracle uses qualified bitrate inputs
+rather than testing PHY rate arithmetic and does not exercise the optional
+per-TID, association IE, or MLO detail blocks. Existing regulatory reply
+parity compares 4,864 original records. The production-core guest exercises
+unmodified iw station dump/get and regulatory queries using explicitly
+simulated owner records bound to the guest loopback selector; it does not
+measure radio traffic.

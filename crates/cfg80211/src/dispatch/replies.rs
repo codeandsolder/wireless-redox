@@ -1188,7 +1188,7 @@ impl StationInfo<'_> {
 /// One station reply and optional station-added/removed event.
 #[derive(Clone, Copy, Debug)]
 pub struct Station<'a> {
-    /// Actual netdev interface.
+    /// Actual station or NAN wdev interface.
     pub interface: InterfaceView,
     /// Original peer MAC address.
     pub peer: [u8; 6],
@@ -1203,7 +1203,11 @@ impl Station<'_> {
     /// Insufficient output.
     pub fn encode(self, deleted: bool, output: Encoding<'_>) -> Result<usize> {
         let align64 = output.align64;
-        let ifindex = self.interface.spec.ifindex.ok_or(Error::INVALID)?;
+        if self.interface.spec.ifindex.is_none()
+            && self.interface.spec.role != crate::inventory::capability::Role::Nan
+        {
+            return Err(Error::INVALID);
+        }
         message(
             output,
             if deleted {
@@ -1212,7 +1216,15 @@ impl Station<'_> {
                 u::NL80211_CMD_NEW_STATION
             },
             |a| {
-                a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
+                if let Some(ifindex) = self.interface.spec.ifindex {
+                    a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
+                }
+                a.u64(
+                    u::NL80211_ATTR_WDEV,
+                    self.interface.id.wire().get(),
+                    u::NL80211_ATTR_PAD,
+                    align64,
+                )?;
                 a.push(u::NL80211_ATTR_MAC, &self.peer)?;
                 a.u32(u::NL80211_ATTR_GENERATION, self.generation)?;
                 a.nest(u::NL80211_ATTR_STA_INFO, |a| self.info.write(a, align64))

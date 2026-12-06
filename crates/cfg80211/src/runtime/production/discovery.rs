@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Native discovery over the original inventory and BSS cache.
 
-use super::{Control, DeviceSlot, Frontend, Router, WorkSlot};
+use super::{Control, DeviceSlot, Frontend, PrivateRegulatory, Router, WorkSlot};
 use crate::{
     dispatch::{self, DiscoveryNetdev, DumpFilter, Error, Operation, Policy, Result, bss, replies},
     inventory::{InterfaceView, Namespace, ProfileSource, Registry, Selector, WiphyId},
@@ -122,6 +122,39 @@ where
             return Err(Error::STALE);
         }
         report.encode(output)
+    }
+
+    pub(super) fn encode_regulatory<P: ProfileSource, B>(
+        &self,
+        id: Option<WiphyId>,
+        output: replies::Encoding<'_>,
+    ) -> Result<usize>
+    where
+        F: Frontend<P, B>,
+        G: Control<P, B>,
+    {
+        use replies::{RegReply, RegScope};
+        if let Some(wiphy) = id {
+            let frontend = self.live(wiphy).ok_or(Error::NO_DEVICE)?;
+            match frontend.private_regulatory_domain()? {
+                PrivateRegulatory::Private(domain) => {
+                    if !matches!(domain.scope, RegScope::Private(info) if info.wiphy == wiphy) {
+                        return Err(Error::STALE);
+                    }
+                    return domain.encode(RegReply::Single, output);
+                }
+                PrivateRegulatory::SelfManagedUnavailable => return Err(Error::INVALID),
+                PrivateRegulatory::Inherited => {}
+            }
+        }
+        let mut domain = self.global.regulatory_domain()?.ok_or(Error::NO_DEVICE)?;
+        if !matches!(domain.scope, RegScope::Global { .. }) {
+            return Err(Error::STALE);
+        }
+        if let Some(wiphy) = id {
+            domain.scope = RegScope::Inherited(wiphy);
+        }
+        domain.encode(RegReply::Single, output)
     }
 
     /// Validate and start a multipart query under the original inventory
@@ -374,7 +407,7 @@ where
                 continue;
             }
             let frontend = self.live(wiphy).ok_or(Error::STALE)?;
-            if let Some(domain) = frontend.regulatory_domain()? {
+            if let PrivateRegulatory::Private(domain) = frontend.private_regulatory_domain()? {
                 if !matches!(domain.scope, RegScope::Private(info) if info.wiphy == wiphy) {
                     return Err(Error::STALE);
                 }

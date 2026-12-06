@@ -190,10 +190,8 @@ pub trait Control<P: ProfileSource, B>: Policy {
         None
     }
 
-    /// The actual domain owned here. The global control owner reports only
-    /// Global; a device reports only its Private domain, or None if it
-    /// inherits the global domain. Domain changes must advance the global
-    /// revision or, for a private frontend, `registry.discovery_changed()`.
+    /// Actual global domain, borrowed from the global regulatory owner.
+    /// Domain changes must advance the global regulatory revision.
     /// # Errors
     /// Stale or unavailable regulatory state.
     fn regulatory_domain(&self) -> Result<Option<replies::RegDomain<'_>>> {
@@ -243,6 +241,15 @@ pub trait Frontend<P: ProfileSource, B>: Control<P, B> {
         now_ms: u64,
     ) -> Result<Option<replies::ScanResult<'_>>>;
 
+    /// Actual private regulatory state of this frontend. A device without
+    /// a private domain inherits the global owner, unless self-managed.
+    /// Changes must advance `registry.discovery_changed()`.
+    /// # Errors
+    /// Stale or unavailable regulatory state.
+    fn private_regulatory_domain(&self) -> Result<PrivateRegulatory<'_>> {
+        Ok(PrivateRegulatory::Inherited)
+    }
+
     /// Full non-reused membership revision of the original peer owner.
     /// None means no station dump support. Statistics updates do not change
     /// membership; peer creation, removal and replacement must advance it.
@@ -268,6 +275,17 @@ pub trait Frontend<P: ProfileSource, B>: Control<P, B> {
     /// All original frontend work, callbacks, interfaces, BSS holds and
     /// hardware operations have actually drained; never infer from timeout.
     fn drained(&self) -> bool;
+}
+
+/// Regulatory ownership of one live frontend.
+#[derive(Clone, Copy, Debug)]
+pub enum PrivateRegulatory<'a> {
+    /// This device uses the original global domain.
+    Inherited,
+    /// This device owns a private domain.
+    Private(replies::RegDomain<'a>),
+    /// Self-managed device has not yet supplied its required private domain.
+    SelfManagedUnavailable,
 }
 
 /// Original peer-incarnation and its current measurements.
@@ -966,6 +984,7 @@ where
     ) -> Result<Response>
     where
         F: Frontend<P, B>,
+        G: Control<P, B>,
     {
         let namespace = command.context.socket.namespace;
         let length = match command.operation {
@@ -976,6 +995,7 @@ where
             Operation::GetInterface(t) => {
                 self.encode_interface::<P, B>(registry, t.interface, output)?
             }
+            Operation::GetReg(id) => self.encode_regulatory::<P, B>(id, output)?,
             _ => return Err(Error::INVALID),
         };
         Ok(Response::Reply(length))

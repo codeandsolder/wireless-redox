@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Isolated endpoint and diagnostics owner used by production-core tests.
+//!
 //! No RF, firmware, data-plane or physical wireless capability is exercised.
 //! The guest may bind a simulated station view to its existing loopback
 //! ifindex solely to exercise unmodified iw's netdev selector.
@@ -47,7 +48,7 @@ impl ProfileSource for Profile {
         core::iter::once(Radio {
             id: self.0,
             common: Common {
-                roles: Role::P2pDevice.bit() | Role::Station.bit(),
+                roles: Role::P2pDevice.bit() | Role::Station.bit() | Role::Nan.bit(),
                 features: 0,
                 extended: [0; 4],
                 mlo_roles: 0,
@@ -116,6 +117,7 @@ pub(super) struct Device {
     fail_next: bool,
     regulatory: Option<Domain>,
     regulatory_revision: u64,
+    self_managed_unavailable: bool,
     station: Option<InterfaceId>,
     station_revision: u64,
     peers: [Option<Peer>; 2],
@@ -159,6 +161,7 @@ impl Device {
             fail_next: false,
             regulatory: None,
             regulatory_revision: 0,
+            self_managed_unavailable: false,
             station: None,
             station_revision: 0,
             peers: [None; 2],
@@ -166,7 +169,23 @@ impl Device {
     }
     pub(super) const fn set_domain(&mut self, alpha2: [u8; 2], scope: replies::RegScope) {
         self.regulatory = Some(Domain { alpha2, scope });
+        self.self_managed_unavailable = false;
         self.regulatory_revision = self.regulatory_revision.saturating_add(1);
+    }
+
+    fn domain(&self) -> Option<replies::RegDomain<'_>> {
+        self.regulatory.map(|domain| replies::RegDomain {
+            alpha2: domain.alpha2,
+            scope: domain.scope,
+            rules: &RULES,
+            dfs_region: wireless_cfg80211::regulatory::DfsRegion::Unset,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) const fn set_self_managed_unavailable(&mut self) {
+        self.regulatory = None;
+        self.self_managed_unavailable = true;
     }
 
     pub(super) fn install_station(
@@ -174,7 +193,7 @@ impl Device {
         reg: &mut Registry<'_, Profile>,
         wiphy: WiphyId,
         ns: Namespace,
-        ifindex: NonZeroU32,
+        ifindex: Option<NonZeroU32>,
     ) -> dispatch::Result<InterfaceId> {
         let slot = self
             .records
@@ -184,8 +203,12 @@ impl Device {
         let id = reg.reserve_interface(
             wiphy,
             InterfaceSpec {
-                role: Role::Station,
-                ifindex: Some(ifindex),
+                role: if ifindex.is_some() {
+                    Role::Station
+                } else {
+                    Role::Nan
+                },
+                ifindex,
                 address: [2, 0, 0, 0, 0, 9],
                 radio: self.radio,
             },
@@ -216,14 +239,14 @@ impl Device {
     }
 
     #[cfg(test)]
-    pub(super) fn update_counter(&mut self) {
+    pub(super) const fn update_counter(&mut self) {
         if let Some(peer) = self.peers[0].as_mut() {
             peer.rx_bytes = peer.rx_bytes.saturating_add(1);
         }
     }
 
     #[cfg(test)]
-    pub(super) fn remove_peers(&mut self) {
+    pub(super) const fn remove_peers(&mut self) {
         self.peers = [None; 2];
         self.station_revision = self.station_revision.saturating_add(1);
     }
@@ -367,13 +390,6 @@ impl<B> Control<Profile, B> for Device {
                         .encode(false, request.output)?,
                 )))
             }
-            Operation::GetReg(_) => {
-                let domain = <Self as Control<Profile, B>>::regulatory_domain(self)?
-                    .ok_or(Error::NO_DEVICE)?;
-                Ok(Accepted::Respond(Response::Reply(
-                    domain.encode(replies::RegReply::Single, request.output)?,
-                )))
-            }
             Operation::NewInterface(wiphy, cfg) if cfg.role == Role::P2pDevice => {
                 let slot = self
                     .records
@@ -482,12 +498,9 @@ impl<B> Control<Profile, B> for Device {
             .map(|_| self.regulatory_revision)
     }
     fn regulatory_domain(&self) -> dispatch::Result<Option<replies::RegDomain<'_>>> {
-        Ok(self.regulatory.map(|domain| replies::RegDomain {
-            alpha2: domain.alpha2,
-            scope: domain.scope,
-            rules: &RULES,
-            dfs_region: wireless_cfg80211::regulatory::DfsRegion::Unset,
-        }))
+        Ok(self
+            .domain()
+            .filter(|d| matches!(d.scope, replies::RegScope::Global { .. })))
     }
     fn socket_closed(&mut self, registry: &mut Registry<'_, Profile>, socket: Socket) {
         self.close_matching(registry, |r| r.socket == Some(socket));
@@ -524,6 +537,18 @@ impl<B> Frontend<Profile, B> for Device {
         _: u64,
     ) -> dispatch::Result<Option<replies::ScanResult<'_>>> {
         Err(Error::UNSUPPORTED)
+    }
+    fn private_regulatory_domain(
+        &self,
+    ) -> dispatch::Result<wireless_cfg80211::runtime::production::PrivateRegulatory<'_>> {
+        use wireless_cfg80211::runtime::production::PrivateRegulatory;
+        if self.self_managed_unavailable {
+            return Ok(PrivateRegulatory::SelfManagedUnavailable);
+        }
+        Ok(self
+            .domain()
+            .filter(|d| matches!(d.scope, replies::RegScope::Private(_)))
+            .map_or(PrivateRegulatory::Inherited, PrivateRegulatory::Private))
     }
     fn station_revision(&self, view: InterfaceView) -> Option<u64> {
         (self.station == Some(view.id)).then_some(self.station_revision)
