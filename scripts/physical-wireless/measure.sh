@@ -162,7 +162,11 @@ ip -s -j link show dev "$1"
 REMOTE
     wave "$ap" >"$dir/ap-system" <<'REMOTE'
 cat /proc/stat /proc/interrupts
-ip -s link show dev "$1"
+ip link show dev "$1"
+for stat in /sys/class/net/"$1"/statistics/*; do
+    printf '%s ' "${stat##*/}"
+    cat "$stat"
+done
 REMOTE
     { cat /proc/stat /proc/interrupts; ip -s -j link show dev "$server_if"; } >"$dir/server-system"
 }
