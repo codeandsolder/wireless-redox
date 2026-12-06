@@ -319,7 +319,7 @@ fn count(n: u16) -> Test<NonZeroU16> {
     NonZeroU16::new(n).ok_or_else(|| "sequence count".into())
 }
 
-fn host_sources() -> [runtime::SequenceSource; 16] {
+const fn host_sources() -> [runtime::SequenceSource; 16] {
     let mut sources = [runtime::SequenceSource::Device; 16];
     sources[3] = runtime::SequenceSource::Host(Sequence::new(4095));
     sources[4] = runtime::SequenceSource::Host(Sequence::new(200));
@@ -462,5 +462,107 @@ fn independent_tid_and_device_owner_cannot_consume_wrong_sequence_source() -> Te
         check(radio.cancel(reservation, skb, Cancel::Return, 7000))?;
         check(radio.return_queue(q, 7000))?;
     }
+    Ok(())
+}
+
+fn response(request: BaRequest, tid: Tid) -> Test<wireless_ieee80211::block_ack::Action<'static>> {
+    Ok(wireless_ieee80211::block_ack::Action::AddResponse(
+        AddResponse {
+            encoding: Encoding::Normal,
+            dialog_token: request.dialog_token(),
+            status: 0,
+            parameters: Parameters::new(tid, BaPolicy::Immediate, true, 32).ok_or("parameters")?,
+            timeout_tu: 7,
+            elements: &[],
+        },
+    ))
+}
+
+fn proof(
+    peer: &mut TestPeer,
+    traffic: wireless_mac80211::rx_security::Traffic,
+    number: u64,
+) -> Test<wireless_mac80211::rx_security::Proof> {
+    let identity = peer.keys().epoch(0).ok_or("key")?.identity();
+    let number = wireless_mac80211::rx_fragments::PacketNumber::new(number).ok_or("PN")?;
+    let ticket = check(peer.keys().preflight(identity, traffic, &[number]))?;
+    check(peer.keys_mut().commit_authenticated(ticket))
+}
+
+#[test]
+fn peer_ba_ingress_qualifies_cross_link_addresses_and_live_management_key() -> Test {
+    use wireless_mac80211::rx_security::Traffic as RxTraffic;
+    let (mut radio, mut peer, mut sta) = opened()?;
+    let a = check(radio.add_queue(&peer, &sta, 0, Traffic::Data(tid(3)?)))?;
+    let b = check(radio.add_queue(&peer, &sta, 3, Traffic::Data(tid(3)?)))?;
+    let domain = check(radio.register_ba(a, caps()?))?;
+    let id = start(&mut radio, &peer, &sta, a, 10)?;
+    let request = request(&mut radio, domain, id, 11)?;
+    let mut bytes = ba_frame(&sta, b.source(), response(request, id.tid())?)?;
+    assert_eq!(
+        radio.ba_receive(&peer, &sta, a.source(), id, &ba_admitted(&bytes)?, 13),
+        Err(Error::Stale)
+    );
+    let stale = RxLink {
+        lifetime: nz(999)?,
+        ..b.source()
+    };
+    assert_eq!(
+        radio.ba_receive(&peer, &sta, stale, id, &ba_admitted(&bytes)?, 13),
+        Err(Error::Stale)
+    );
+    bytes[1] |= 0x40;
+    let mut frame = ba_admitted(&bytes)?;
+    assert_eq!(
+        radio.ba_receive(&peer, &sta, b.source(), id, &frame, 13),
+        Err(Error::Protection)
+    );
+    frame.proof = Some(proof(&mut peer, RxTraffic::NonQos, 1)?);
+    assert_eq!(
+        radio.ba_receive(&peer, &sta, b.source(), id, &frame, 13),
+        Err(Error::Stale)
+    );
+    frame.proof = Some(proof(&mut peer, RxTraffic::Management, 1)?);
+    let identity = peer.keys().epoch(0).ok_or("key")?.identity();
+    let op = check(peer.keys_mut().reprogram_quiesced(identity))?;
+    check(peer.keys_mut().finish_install(op, Outcome::Accepted))?;
+    check(peer.select_key(Some(0)))?;
+    assert_eq!(
+        radio.ba_receive(&peer, &sta, b.source(), id, &frame, 13),
+        Err(Error::Protection)
+    );
+    frame.proof = Some(proof(&mut peer, RxTraffic::Management, 2)?);
+    assert!(matches!(
+        check(radio.ba_receive(&peer, &sta, b.source(), id, &frame, 13))?,
+        BaWork::Native(BaEffect::EnableDriver(_, _))
+    ));
+    assert_eq!(
+        check(radio.ba_event(domain, Event::DriverEnabled(id, true), 14))?,
+        BaWork::Native(BaEffect::Operational)
+    );
+    authorize(&peer, &mut sta, false, 15)?;
+    let mut bytes = ba_frame(
+        &sta,
+        b.source(),
+        wireless_ieee80211::block_ack::Action::Delete(wireless_ieee80211::block_ack::Delete {
+            encoding: Encoding::Normal,
+            parameters: wireless_ieee80211::block_ack::DeleteParameters::new(id.tid(), false),
+            reason: 37,
+            remainder: &[],
+        }),
+    )?;
+    bytes[1] |= 0x40;
+    let mut frame = ba_admitted(&bytes)?;
+    frame.proof = Some(proof(&mut peer, RxTraffic::Management, 3)?);
+    assert_eq!(
+        check(radio.ba_receive(&peer, &sta, b.source(), id, &frame, 16))?,
+        BaWork::Native(BaEffect::FenceStop(id))
+    );
+    check(sta.down(17))?;
+    assert!(
+        radio
+            .ba_receive(&peer, &sta, b.source(), id, &frame, 18)
+            .is_err()
+    );
     Ok(())
 }

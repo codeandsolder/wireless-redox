@@ -29,7 +29,9 @@ pub enum SequenceEvidence {
 }
 
 /// Contiguous allocation for the actual independent sequence numbers in
-/// one original physical emission owner. Fragments of the same MSDU and
+/// one original physical emission owner.
+///
+/// Fragments of the same MSDU and
 /// constituent MSDUs of one A-MSDU consume one shared sequence, not one each.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SequenceRange {
