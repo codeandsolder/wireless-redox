@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Advisory refresh decisions. These never authorize sounding, DMA, rate
+//! selection or a transmit permit; the existing owners do that.
+
+use super::{Completion, End, Error, Feedback, Identity, Profile, Result};
+use crate::telemetry::Stamp;
+use core::num::NonZeroU64;
+
+/// Who controls the sounding interval on this qualified peer/link.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Authority {
+    /// Host may request a new sounding transaction.
+    Host,
+    /// Firmware owns sounding; host may consume observations, not compete.
+    Firmware,
+}
+
+/// Bounded policy configuration, expressed in nanoseconds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limits {
+    /// Minimum interval between attempts, including failed attempts.
+    pub minimum_interval: NonZeroU64,
+    /// Absolute upper bound on the usable measurement age.
+    pub maximum_age: NonZeroU64,
+    /// Initial retry delay after failure.
+    pub initial_backoff: NonZeroU64,
+    /// Maximum exponential retry delay.
+    pub maximum_backoff: NonZeroU64,
+}
+
+/// Independently qualified measurements for an upcoming queue/service horizon.
+///
+/// All airtime values refer to that same horizon and link. No estimate means
+/// no speculative refresh recommendation. The caller supplies existing
+/// scheduler/service evidence, not a second rate controller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Demand {
+    /// Estimated airtime saved by fresh feedback versus not sounding.
+    pub saved_airtime_ns: u64,
+    /// Estimated full sounding exchange cost including feedback.
+    pub sounding_airtime_ns: NonZeroU64,
+    /// Time before the earliest queued transmission must be served, if any.
+    pub deadline_slack_ns: Option<u64>,
+    /// Independently measured channel coherence horizon, if available.
+    pub coherence_ns: Option<NonZeroU64>,
+}
+
+/// Advisory next action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Decision {
+    /// Firmware owns the sounding interval.
+    FirmwareOwned,
+    /// A valid measurement remains fresh.
+    Fresh,
+    /// Minimum interval or failure backoff has not elapsed.
+    Deferred,
+    /// Expected benefit does not cover the sounding cost.
+    NotWorthwhile,
+    /// Sounding would consume the available queue deadline slack.
+    TooUrgent,
+    /// The caller may attempt a new qualified sounding transaction.
+    Refresh,
+}
+
+/// Matrix evidence from the most recent successful transaction.
+///
+/// This is a ceiling on represented columns, not a claim that those streams
+/// are usable at a particular MCS, nor that the hardware supports MU steering.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Measurement {
+    profile: Profile,
+    started: Stamp,
+}
+
+impl Measurement {
+    /// Feedback profile associated with this measurement.
+    #[must_use]
+    pub const fn profile(self) -> Profile {
+        self.profile
+    }
+
+    /// Conservative age bound begins at sounding submission, not completion.
+    #[must_use]
+    pub const fn started(self) -> Stamp {
+        self.started
+    }
+
+    /// Number of columns for which matrix evidence exists, if not CQI-only.
+    #[must_use]
+    pub const fn represented_streams(self) -> Option<u8> {
+        match self.profile.feedback() {
+            Feedback::Su | Feedback::Mu => Some(self.profile.columns()),
+            Feedback::Cqi => None,
+        }
+    }
+}
+
+/// One refresh policy instance per exact peer/link, frequency coverage and
+/// feedback profile (dialog tokens may change). Never retains packet owners.
+#[derive(Debug)]
+pub struct Refresh {
+    identity: Identity,
+    profile: Profile,
+    authority: Authority,
+    limits: Limits,
+    last_serial: u64,
+    last_finished: Option<Stamp>,
+    last_measurement: Option<Measurement>,
+    retry_ns: u64,
+}
+
+impl Refresh {
+    /// Construct a new policy for one incarnation.
+    ///
+    /// # Errors
+    /// Invalid interval ordering.
+    pub fn new(
+        identity: Identity,
+        profile: Profile,
+        authority: Authority,
+        limits: Limits,
+    ) -> Result<Self> {
+        if limits.minimum_interval > limits.maximum_age
+            || limits.initial_backoff > limits.maximum_backoff
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            identity,
+            profile,
+            authority,
+            limits,
+            last_serial: 0,
+            last_finished: None,
+            last_measurement: None,
+            retry_ns: 0,
+        })
+    }
+
+    /// Consume retired transaction evidence. Reject duplicates, another
+    /// peer/profile and backwards or cross-domain timestamps without mutation.
+    ///
+    /// # Errors
+    /// Wrong transaction identity/profile/serial or invalid observation clock.
+    pub fn observe<T: AsRef<[u8]>>(
+        &mut self,
+        completion: &Completion<T>,
+        finished: Stamp,
+    ) -> Result<()> {
+        let request = completion.request();
+        let serial = completion.ticket().serial().get();
+        let profile = request.geometry.profile();
+        if request.identity != self.identity
+            || !self.profile.same_measurement(profile)
+            || serial <= self.last_serial
+        {
+            return Err(Error::Stale);
+        }
+        finished.elapsed_ns(request.started).ok_or(Error::Clock)?;
+        if let Some(last) = self.last_finished {
+            request.started.elapsed_ns(last).ok_or(Error::Clock)?;
+        }
+        let measured = completion.end() == End::Measured;
+        if measured {
+            // Validate the actual data owners, not just status.
+            completion.report()?;
+            self.last_measurement = Some(Measurement {
+                profile,
+                started: request.started,
+            });
+            self.retry_ns = 0;
+        } else if completion.end() != End::Cancelled {
+            self.retry_ns = if self.retry_ns == 0 {
+                self.limits.initial_backoff.get()
+            } else {
+                self.retry_ns
+                    .saturating_mul(2)
+                    .min(self.limits.maximum_backoff.get())
+            };
+        }
+        self.last_serial = serial;
+        self.last_finished = Some(finished);
+        Ok(())
+    }
+
+    /// Fresh measurement, based on the smaller of the configured maximum
+    /// age and independently measured coherence horizon.
+    ///
+    /// # Errors
+    /// Unrelated or ambiguous clock.
+    pub fn measurement(
+        &self,
+        now: Stamp,
+        coherence: Option<NonZeroU64>,
+    ) -> Result<Option<Measurement>> {
+        let Some(measurement) = self.last_measurement else {
+            return Ok(None);
+        };
+        let age = now.elapsed_ns(measurement.started).ok_or(Error::Clock)?;
+        let limit = coherence.map_or(self.limits.maximum_age, |value| {
+            value.min(self.limits.maximum_age)
+        });
+        Ok((age < limit.get()).then_some(measurement))
+    }
+
+    /// Evaluate a refresh opportunity. The caller still checks transaction
+    /// availability, residency, regulatory and scheduler ownership.
+    ///
+    /// # Errors
+    /// Unrelated or ambiguous clock.
+    pub fn decide(&self, now: Stamp, demand: Demand) -> Result<Decision> {
+        if self.authority == Authority::Firmware {
+            return Ok(Decision::FirmwareOwned);
+        }
+        if self.measurement(now, demand.coherence_ns)?.is_some() {
+            return Ok(Decision::Fresh);
+        }
+        if let Some(last) = self.last_finished {
+            let since = now.elapsed_ns(last).ok_or(Error::Clock)?;
+            if since < self.limits.minimum_interval.get().max(self.retry_ns) {
+                return Ok(Decision::Deferred);
+            }
+        }
+        let cost = demand.sounding_airtime_ns.get();
+        if demand.deadline_slack_ns.is_some_and(|slack| slack <= cost) {
+            return Ok(Decision::TooUrgent);
+        }
+        if demand.saved_airtime_ns <= cost {
+            return Ok(Decision::NotWorthwhile);
+        }
+        Ok(Decision::Refresh)
+    }
+}

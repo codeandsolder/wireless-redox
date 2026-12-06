@@ -100,6 +100,15 @@ impl Profile {
         self.dialog
     }
 
+    /// Whether two reports describe the same measurement except for dialog token.
+    #[must_use]
+    pub fn same_measurement(self, other: Self) -> bool {
+        Self {
+            dialog: other.dialog,
+            ..self
+        } == other
+    }
+
     /// Quantization bit widths for phi and psi, absent for CQI.
     #[must_use]
     pub const fn angle_widths(self) -> Option<(u8, u8)> {
@@ -329,10 +338,6 @@ impl Control {
 }
 
 /// Validated report dimensions.
-///
-/// For HE/EHT matrices the exact standard tone plan must be supplied by
-/// the qualified frequency-coverage owner; a byte count inferred from a
-/// firmware buffer is not valid tone-plan evidence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Geometry {
     profile: Profile,
@@ -343,44 +348,12 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    /// Derive the entire VHT report length, or HE CQI report length, directly
-    /// from the control. Other tone plans require explicit qualified geometry.
+    /// Derive exact logical report geometry from the original MIMO control.
     ///
     /// # Errors
-    /// HE/EHT matrix tone plan has not been supplied.
+    /// Empty coverage or report exceeds the protocol segment bound.
     pub fn from_control(profile: Profile) -> Result<Self> {
-        match profile.coverage {
-            Coverage::Vht => {
-                let width = usize::from(profile.width);
-                let group = usize::try_from(profile.grouping.trailing_zeros())
-                    .map_err(|_| Error::Invalid)?;
-                let matrices =
-                    [[52, 30, 16], [108, 58, 30], [234, 122, 62], [468, 244, 124]][width][group];
-                let delta = if profile.feedback == Feedback::Mu {
-                    [[30, 16, 10], [58, 30, 16], [122, 62, 32], [244, 124, 64]][width][group]
-                } else {
-                    0
-                };
-                Self::qualified(profile, matrices, delta)
-            }
-            Coverage::He {
-                start,
-                end,
-                disallowed: None,
-            } if profile.feedback == Feedback::Cqi => {
-                Self::qualified(profile, 0, usize::from(end - start + 1))
-            }
-            _ => Err(Error::Unsupported),
-        }
-    }
-
-    /// Construct a checked layout using independently qualified standard tone
-    /// counts, not counts inferred from received bytes. The exact frequency
-    /// mapping remains with the coverage owner.
-    ///
-    /// # Errors
-    /// Inconsistent counts, impossible report length or overflow.
-    pub fn qualified(profile: Profile, matrices: usize, snr_tones: usize) -> Result<Self> {
+        let (matrices, snr_tones) = super::geometry::counts(profile);
         let max_tones = usize::from(profile.width_mhz()) * 13;
         if matrices > max_tones || snr_tones > max_tones {
             return Err(Error::Invalid);
