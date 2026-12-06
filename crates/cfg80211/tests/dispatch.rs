@@ -149,6 +149,17 @@ impl Frontend {
     }
 }
 impl Policy for Frontend {
+    fn discovery_netdev(
+        &self,
+        namespace: NonZeroU64,
+        ifindex: NonZeroU32,
+    ) -> dispatch::DiscoveryNetdev {
+        if namespace == NS && ifindex == NonZeroU32::MIN {
+            dispatch::DiscoveryNetdev::Wireless(0)
+        } else {
+            dispatch::DiscoveryNetdev::Missing
+        }
+    }
     fn supports(&self, _: Option<WiphyId>, command: u8) -> bool {
         dispatch::operations::implemented(command)
     }
@@ -239,7 +250,7 @@ fn discovery_and_scan_transcript() -> TestResult {
         checked(prepare(ctx, &dump, 0x300, &registry, &frontend))?.operation,
         Operation::DumpWiphy {
             split: true,
-            filter: None
+            filter: dispatch::DumpFilter::All
         }
     ));
     let trigger = message(u::NL80211_CMD_TRIGGER_SCAN, |a| {
