@@ -103,6 +103,12 @@ function finish_trace(  i) {
     delete replies;delete terminal
     count=family=0
 }
+$0=="KERNEL LOG BEGIN" {
+    if(testcase!="") fail("kernel log interrupts trace")
+    kernel_log=1; next
+}
+$0=="KERNEL LOG END" { kernel_log=0; next }
+kernel_log {next}
 $1=="TRACE" && $2=="BEGIN" {
     if(testcase!="") fail("nested trace")
     testcase=$3;next

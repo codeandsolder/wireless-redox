@@ -1509,3 +1509,18 @@ adapter must supply qualified HE A-Control extraction/transmission, actual
 chain programming and acknowledgement/TXOP evidence, and apply the
 resulting rate/RTS/UL restrictions through the original owners. Do not
 advertise unsupported capabilities based on the shared policy alone.
+
+
+### Same-kernel native nl80211 client qualification (#247)
+
+The isolated native and original-C guest modes of
+`scripts/client-abi-parity.sh` now pass on the same rebuilt Linux 6.18.64
+kernel image, configuration and client binaries. The exact normalized
+comparison is 18/18 solicited request/reply/ACK/DONE exchanges, with 97
+additional exact native PHY records. The guest kernel ring is emitted
+separately after all client traces to prevent asynchronous printk from
+corrupting strace byte rows. The normalizer rejects missing log framing
+and malformed or incomplete hex dumps. The test does not infer a radio
+association, throughput or AP success from empty-namespace client exits.
+See the reproduction procedure and target-kernel gate in
+`kernel/probe/README.md`.
