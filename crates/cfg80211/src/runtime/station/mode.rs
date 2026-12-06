@@ -123,8 +123,13 @@ const fn width(value: rf::Width) -> Width {
     }
 }
 
-fn residency(binding: Binding, route: Route, multi: Option<MultiLink<'_>>) -> Result<bool> {
-    let Some(number) = route.link() else {
+fn residency(
+    binding: Binding,
+    number: Option<u8>,
+    original: mlme::topology::Link,
+    multi: Option<MultiLink<'_>>,
+) -> Result<bool> {
+    let Some(number) = number else {
         return if multi.is_none() {
             Ok(true)
         } else {
@@ -133,8 +138,9 @@ fn residency(binding: Binding, route: Route, multi: Option<MultiLink<'_>>) -> Re
     };
     let multi = multi.ok_or(Error::STALE)?;
     let id = multi.topology.id(number).ok_or(Error::STALE)?;
-    let (_, state, _) = multi.topology.view(id).ok_or(Error::STALE)?;
-    if multi.link.id != id
+    let (link, state, _) = multi.topology.view(id).ok_or(Error::STALE)?;
+    if link != original
+        || multi.link.id != id
         || Some(id.lifetime) != binding.scope.link
         || id.mld.device != binding.scope.device
         || Some(id.mld.interface) != binding.scope.interface
@@ -145,7 +151,12 @@ fn residency(binding: Binding, route: Route, multi: Option<MultiLink<'_>>) -> Re
     }
     let bit = 1u16 << number;
     let activity = multi.activity;
-    if (activity.tx | activity.rx) & !0x7fff != 0 {
+    if (activity.tx | activity.rx) & !topology::LINK_MASK != 0
+        || multi
+            .link
+            .tx_conflicts
+            .is_some_and(|c| (c.tx | c.rx) & !topology::LINK_MASK != 0)
+    {
         return Err(Error::INVALID);
     }
     let compatible = multi
@@ -194,7 +205,7 @@ impl LinkBinding {
             },
             channel: grant.context.id.serial(),
         };
-        let resident = residency(binding, route, evidence.multi_link)?;
+        let resident = residency(binding, route.link(), link, evidence.multi_link)?;
         let awake = evidence
             .wake
             .is_some_and(|wake| wake.scope.is_none_or(|scope| scope == binding.scope));

@@ -8,28 +8,42 @@ use wireless_mac80211::smps::{
     wire::{Notification, Vht, VhtNss},
 };
 
-#[test]
-fn operating_mode_gate_uses_actual_mlme_grant_and_wake_at_every_publication() -> Test {
-    let mut rf = rf_authority()?;
-    let mut rf = rf.owner();
-    let grant = grant(&mut rf, BSSID, 1)?;
-    let mut inv = inventory()?;
-    let mut reg = inv.registry();
-    let (activation, link) = publish_link(&mut reg, &grant)?;
-    let (sta, id) = connected(activation, link)?;
-    let (_radio, _peer, route) = tx(&sta, id)?;
-    let binding = check(LinkBinding::new(
-        &reg,
-        &mut rf,
-        &sta,
-        route,
-        (activation, link),
-        grant.ticket,
-        5,
-    ))?;
+fn initial(gate: wireless_cfg80211::runtime::station::ModeGate) -> Test<Initial> {
+    let streams = Streams::new(4).ok_or("streams")?;
+    let caps = Capabilities {
+        rx: streams,
+        tx: streams,
+        width: Width::Mhz160,
+        features: Features::HT_SMPS.union(Features::VHT).union(Features::HE),
+    };
+    let mode = Mode {
+        rx: streams,
+        tx: streams,
+        width: Width::Mhz20,
+        smps: Smps::Off,
+        uplink: Uplink::Enabled,
+        er_su_disabled: false,
+    };
+    Ok(Initial {
+        incarnation: nz(62)?,
+        binding: gate.context().binding,
+        addresses: gate.addresses(),
+        role: smps::Role::Station,
+        local_caps: caps,
+        peer_caps: caps,
+        chains: ChainProfiles {
+            widths: [ChainProfile::DIRECT; 5],
+        },
+        local: mode,
+        peer: mode,
+        timeout_ms: NonZeroU32::new(100).ok_or("timeout")?,
+    })
+}
+
+fn evidence() -> Test<ModeEvidence<'static>> {
     let four = NonZeroU8::new(4).ok_or("chains")?;
     let one = NonZeroU8::MIN;
-    let evidence = ModeEvidence {
+    Ok(ModeEvidence {
         device: nz(61)?,
         multi_link: None,
         wake: Some(Wake::awake()),
@@ -51,45 +65,14 @@ fn operating_mode_gate_uses_actual_mlme_grant_and_wake_at_every_publication() ->
             eml_active: false,
         },
         service_preserved: true,
-    };
-    let gate = check(binding.mode_gate(&reg, &mut rf, &sta, route, evidence, 5))?;
-    assert_eq!(gate.context().link_width, Width::Mhz20);
-    assert_eq!(gate.context().capacity.width, Width::Mhz20);
-    assert_eq!(gate.context().binding.scope.link, Some(link.lifetime()));
-    assert_eq!(gate.context().binding.scope.peer, Some(nz(99)?));
-    assert_eq!(gate.addresses().peer, BSSID);
-    let streams = Streams::new(4).ok_or("streams")?;
-    let caps = Capabilities {
-        rx: streams,
-        tx: streams,
-        width: Width::Mhz160,
-        features: Features::HT_SMPS.union(Features::VHT).union(Features::HE),
-    };
-    let mode = Mode {
-        rx: streams,
-        tx: streams,
-        width: Width::Mhz20,
-        smps: Smps::Off,
-        uplink: Uplink::Enabled,
-        er_su_disabled: false,
-    };
-    let initial = Initial {
-        incarnation: nz(62)?,
-        binding: gate.context().binding,
-        addresses: gate.addresses(),
-        role: smps::Role::Station,
-        local_caps: caps,
-        peer_caps: caps,
-        chains: ChainProfiles {
-            widths: [ChainProfile::DIRECT; 5],
-        },
-        local: mode,
-        peer: mode,
-        timeout_ms: NonZeroU32::new(100).ok_or("timeout")?,
-    };
-    let mut authority = check(gate.initialize(initial))?;
-    let selected = check(gate.selection(&authority, streams, None))?;
-    assert_eq!(selected.mode.limit.width, Width::Mhz20);
+    })
+}
+
+fn reject_widening(
+    authority: &mut smps::Authority,
+    gate: wireless_cfg80211::runtime::station::ModeGate,
+    streams: Streams,
+) -> Test {
     let now = wireless_mac80211::telemetry::Stamp {
         clock: wireless_mac80211::telemetry::Clock {
             domain: nz(77)?,
@@ -108,6 +91,41 @@ fn operating_mode_gate_uses_actual_mlme_grant_and_wake_at_every_publication() ->
         ),
         Err(smps::Error::Blocked)
     );
+    Ok(())
+}
+
+#[test]
+fn operating_mode_gate_uses_actual_mlme_grant_and_wake_at_every_publication() -> Test {
+    let mut rf = rf_authority()?;
+    let mut rf = rf.owner();
+    let grant = grant(&mut rf, BSSID, 1)?;
+    let mut inv = inventory()?;
+    let mut reg = inv.registry();
+    let (activation, link) = publish_link(&mut reg, &grant)?;
+    let (sta, id) = connected(activation, link)?;
+    let (_radio, _peer, route) = tx(&sta, id)?;
+    let binding = check(LinkBinding::new(
+        &reg,
+        &mut rf,
+        &sta,
+        route,
+        (activation, link),
+        grant.ticket,
+        5,
+    ))?;
+    let evidence = evidence()?;
+    let gate = check(binding.mode_gate(&reg, &mut rf, &sta, route, evidence, 5))?;
+    assert_eq!(gate.context().link_width, Width::Mhz20);
+    assert_eq!(gate.context().capacity.width, Width::Mhz20);
+    assert_eq!(gate.context().binding.scope.link, Some(link.lifetime()));
+    assert_eq!(gate.context().binding.scope.peer, Some(nz(99)?));
+    assert_eq!(gate.addresses().peer, BSSID);
+    let initial = initial(gate)?;
+    let streams = initial.local.tx;
+    let mut authority = check(gate.initialize(initial))?;
+    let selected = check(gate.selection(&authority, streams, None))?;
+    assert_eq!(selected.mode.limit.width, Width::Mhz20);
+    reject_widening(&mut authority, gate, streams)?;
     let asleep = check(binding.mode_gate(
         &reg,
         &mut rf,
