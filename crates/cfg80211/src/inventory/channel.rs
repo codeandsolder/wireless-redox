@@ -176,6 +176,7 @@ impl<P: ProfileSource> Registry<'_, P> {
             }
         }
         self.wiphys[n].as_mut().ok_or(Error::Stale)?.changing = None;
+        self.discovery_changed();
         Ok(())
     }
 

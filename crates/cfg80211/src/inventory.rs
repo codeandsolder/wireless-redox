@@ -333,6 +333,7 @@ pub enum Error {
 pub struct Generations {
     next_wiphy: u32,
     serial: u64,
+    revision: u64,
 }
 
 impl Generations {
@@ -620,6 +621,26 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         Ok(i)
     }
 
+    /// Current native discovery generation, including actual visible
+    /// inventory transitions. This is independent of packet activity.
+    #[must_use = "retain the original inventory generation in a multipart cursor"]
+    pub const fn discovery_revision(&self) -> u64 {
+        self.generations.revision
+    }
+
+    /// Invalidate a discovery snapshot after actual published metadata
+    /// changes (e.g. regulatory channel flags, netdev name or channel
+    /// configuration). Ordinary packet activity is not a discovery change.
+    pub const fn discovery_changed(&mut self) {
+        self.generations.revision = self.generations.revision.saturating_add(1);
+    }
+
+    /// Is this exact original wiphy still retained in closing state?
+    #[must_use = "retain fenced registrations until all producers drain"]
+    pub fn wiphy_closing(&self, id: WiphyId) -> bool {
+        self.wiphy(id).is_ok_and(|w| w.phase == Phase::Closing)
+    }
+
     /// Reserve a new logical wiphy with exclusive physical member ownership.
     /// # Errors
     /// Invalid capability snapshot, conflicting physical member or exhausted storage/IDs.
@@ -669,6 +690,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             return Err(Error::State);
         }
         w.phase = Phase::Live;
+        self.discovery_changed();
         Ok(())
     }
 
@@ -785,6 +807,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             return Err(Error::State);
         }
         i.phase = Phase::Live;
+        self.discovery_changed();
         Ok(())
     }
 
@@ -1036,6 +1059,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             i.activation = None;
             return Err(error);
         }
+        self.discovery_changed();
         Ok(activation)
     }
 
@@ -1061,6 +1085,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             return Err(Error::State);
         }
         i.activity = Activity::Running;
+        self.discovery_changed();
         Ok(())
     }
 
@@ -1085,6 +1110,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             return Err(Error::State);
         }
         i.activity = Activity::Stopping;
+        self.discovery_changed();
         Ok(())
     }
 
@@ -1109,6 +1135,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         }
         i.activity = Activity::Down;
         i.activation = None;
+        self.discovery_changed();
         Ok(())
     }
 
@@ -1243,6 +1270,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             return Err(Error::State);
         }
         l.phase = Phase::Live;
+        self.discovery_changed();
         Ok(())
     }
 
@@ -1280,6 +1308,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             return Err(Error::State);
         }
         l.phase = Phase::Closing;
+        self.discovery_changed();
         Ok(())
     }
 
@@ -1312,6 +1341,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         if matches!(i.activity, Activity::Starting | Activity::Running) {
             i.activity = Activity::Stopping;
         }
+        self.discovery_changed();
         Ok(())
     }
 
@@ -1340,6 +1370,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         self.open_wiphy(id)?;
         let n = self.wi(id)?;
         self.wiphys[n].as_mut().ok_or(Error::Stale)?.phase = Phase::Closing;
+        self.discovery_changed();
         Ok(())
     }
 
@@ -1386,6 +1417,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             serial: self.generations.serial()?,
         };
         self.wiphys[n].as_mut().ok_or(Error::Stale)?.moving = Some(Moving { ticket, target });
+        self.discovery_changed();
         Ok(ticket)
     }
 
@@ -1405,6 +1437,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         self.moving(ticket)?;
         let n = self.wi(ticket.wiphy)?;
         self.wiphys[n].as_mut().ok_or(Error::Stale)?.phase = Phase::Closing;
+        self.discovery_changed();
         Ok(())
     }
 
@@ -1462,6 +1495,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         let w = self.wiphys[n].as_mut().ok_or(Error::Stale)?;
         w.namespace = moving.target;
         w.moving = None;
+        self.discovery_changed();
         Ok(())
     }
 
@@ -1481,6 +1515,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             i.staged_index = None;
         }
         self.wiphys[n].as_mut().ok_or(Error::Stale)?.moving = None;
+        self.discovery_changed();
         Ok(())
     }
 }
@@ -1494,6 +1529,7 @@ mod tests {
         let mut generations = Generations {
             next_wiphy: i32::MAX as u32 - 1,
             serial: u64::MAX - 1,
+            revision: 0,
         };
         assert_eq!(
             generations.wiphy(Slot::new(0)?)?,

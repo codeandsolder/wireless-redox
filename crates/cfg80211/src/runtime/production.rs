@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Shared native production registration, routing and work ownership.
+//!
+//! The platform serializes this authority with the one native inventory.
+//! Hardware operations execute only after unlocking. Frontends own their
+//! actual MLME, scan, key, AP, RF and packet state; the router owns neither
+//! shadow connection state nor a second inventory.
+
+mod discovery;
+mod route;
+
+use crate::{
+    dispatch::{
+        self, ApState, Command, DiscoveryNetdev, Error, InterfaceState, Limits, LinkTarget,
+        Operation, Policy, Result, ScanChannel, Socket, Target, replies,
+    },
+    inventory::{InterfaceId, InterfaceView, Namespace, ProfileSource, Registry, WiphyId},
+    nl80211::decoder::{Diagnostic, INDEX_LEN},
+    runtime::connection::Transport,
+};
+use core::{
+    num::{NonZeroU32, NonZeroU64},
+    ops::DerefMut,
+};
+use route::{Destination, destination};
+
+pub use discovery::{Cursor, DumpProgress};
+
+/// A synchronous netlink result. Reply bytes already reside in the caller's
+/// private output allocation; cookie means actual accepted ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Response {
+    /// Successful command with no payload.
+    Ack,
+    /// Length of one complete encoded native netlink payload.
+    Reply(usize),
+    /// Accepted original management/control-port TX cookie.
+    Cookie(NonZeroU64),
+}
+
+/// Exact original borrowed request and its optional retained allocation.
+/// The retained bytes, when supplied, must equal the original input.
+pub struct Input<'a, B> {
+    /// Trusted sender and original flags/features.
+    pub transport: Transport,
+    /// Original borrowed payload.
+    pub payload: &'a [u8],
+    /// Original retained allocation; a frontend transfers it only on
+    /// accepted ownership. No variable-sized request fields escape by borrow.
+    pub retained: &'a mut Option<B>,
+    /// Original decoder scratch.
+    pub index: &'a mut [u32; INDEX_LEN],
+}
+impl<B> core::fmt::Debug for Input<'_, B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Input")
+            .field("transport", &self.transport)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Reserve result from an actual native owner.
+#[derive(Debug)]
+pub enum Accepted<W> {
+    /// Completed synchronously by the native owner.
+    Respond(Response),
+    /// Reserved work to execute outside the common serialization lock.
+    Execute(W),
+}
+
+/// A checked command passed to its single original native owner.
+pub struct Reservation<'a, 'b, B> {
+    /// Exact checked command; all borrowed fields expire on return.
+    pub command: Command<'a>,
+    /// Original transport facts for retaining an asynchronous request.
+    pub transport: Transport,
+    /// Original immutable owned buffer, if needed by the actual owner.
+    pub retained: &'b mut Option<B>,
+    /// Decoder scratch for the existing runtime connection/scan owners.
+    pub index: &'b mut [u32; INDEX_LEN],
+    /// Private response buffer, encoded with the actual transport alignment.
+    pub output: replies::Encoding<'b>,
+}
+impl<B> core::fmt::Debug for Reservation<'_, '_, B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Reservation")
+            .field("transport", &self.transport)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Global or per-device native control owner.
+///
+/// Reservation runs under shared serialization and may reserve only real
+/// native owners. Execute outside that lock; complete consumes the actual
+/// execution result, not a synthetic firmware acknowledgement. Asynchronous
+/// physical operations retain their existing typed tickets in the frontend.
+pub trait Control<P: ProfileSource, B>: Policy {
+    /// Owned hardware submission or other work to perform outside the lock.
+    type Work;
+    /// Original result/resources from that work.
+    type Completion;
+
+    /// Reserve against original native state, transferring any retained
+    /// request only on success.
+    /// # Errors
+    /// Existing inventory, resource or native operation rejection.
+    fn reserve(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        request: Reservation<'_, '_, B>,
+    ) -> Result<Accepted<Self::Work>>;
+
+    /// Complete the exact original submission. Hardware ACK/terminal events
+    /// still advance the actual MLME/scan/key/AP and packet owner separately.
+    /// # Errors
+    /// Actual execution failure or owner rejection.
+    fn complete(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        completion: Self::Completion,
+        output: replies::Encoding<'_>,
+    ) -> Result<Response>;
+
+    /// Close only resources of this exact socket incarnation using the actual
+    /// native owners. Any resulting physical work must remain owned by the
+    /// original frontend's work queue. No blocking driver call under the lock.
+    fn socket_closed(&mut self, registry: &mut Registry<'_, P>, socket: Socket);
+}
+
+/// Actual device-owned discovery metadata.
+#[derive(Clone, Copy, Debug)]
+pub struct WiphyReport<'a> {
+    /// Published PHY name.
+    pub name: &'a [u8],
+    /// Qualified band/channel/rate/capability data.
+    pub bands: &'a [replies::Band<'a>],
+}
+
+/// Device-specific frontend for the shared native runtime.
+///
+/// Both hardware families implement this contract over their original
+/// owners; no C cfg80211 object or duplicate logical association is needed.
+/// The common router owns selection and discovery encoding.
+pub trait Frontend<P: ProfileSource, B>: Control<P, B> {
+    /// Actual published metadata for the exact registered wiphy.
+    fn wiphy_report(&self) -> WiphyReport<'_>;
+    /// Actual interface report, using the provided canonical inventory view.
+    /// # Errors
+    /// Missing original interface or inconsistent frontend state.
+    fn interface_report(
+        &self,
+        view: InterfaceView,
+        generation: u32,
+    ) -> Result<replies::Interface<'_>>;
+    /// Generation of the original BSS cache, if supported.
+    fn scan_generation(&self) -> Option<u32>;
+    /// Select the next real BSS cache record for this exact interface.
+    /// # Errors
+    /// Unavailable cache or foreign interface.
+    fn next_bss(
+        &self,
+        view: InterfaceView,
+        after: Option<dispatch::bss::Id>,
+        now_ms: u64,
+    ) -> Result<Option<replies::ScanResult<'_>>>;
+
+    /// Close all frontend producers to new work. Native ownership and
+    /// pending completions remain retained until actual drainage.
+    fn close(&mut self, registry: &mut Registry<'_, P>, id: WiphyId);
+    /// All original frontend work, callbacks, interfaces, BSS holds and
+    /// hardware operations have actually drained; never infer from timeout.
+    fn drained(&self) -> bool;
+}
+
+/// Distinct physical frontend admission state (not interface activity).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Reserved,
+    Live,
+    Closing,
+}
+
+#[derive(Debug)]
+struct Device<F> {
+    id: WiphyId,
+    frontend: F,
+    phase: Phase,
+}
+
+/// Caller-allocated slot retaining the original frontend until drainage.
+#[derive(Debug)]
+pub struct DeviceSlot<F>(Option<Device<F>>);
+
+impl<F> DeviceSlot<F> {
+    /// Empty frontend slot.
+    pub const EMPTY: Self = Self(None);
+}
+
+/// Exact command execution identity. The actual firmware/packet receipts
+/// belong to the frontend; this ticket fences dispatch work and teardown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    epoch: NonZeroU64,
+    serial: NonZeroU64,
+    slot: usize,
+    destination: Destination,
+}
+
+impl Ticket {
+    /// Original frontend or global owner.
+    #[must_use = "route completion to the original owner"]
+    pub const fn wiphy(self) -> Option<WiphyId> {
+        match self.destination {
+            Destination::Frontend(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// Caller-allocated in-flight dispatch work slot.
+#[derive(Debug)]
+pub struct WorkSlot(Option<Ticket>);
+
+impl WorkSlot {
+    /// Empty execution slot.
+    pub const EMPTY: Self = Self(None);
+}
+
+/// Owned execution work and exact receipt.
+#[derive(Debug)]
+#[must_use = "execute or definitively cancel the original reserved work and complete its ticket"]
+pub struct Work<W> {
+    /// Exact dispatch work identity.
+    pub ticket: Ticket,
+    /// Original reserved physical work.
+    pub owner: W,
+}
+
+/// Common dispatch result with original decoder diagnostic.
+#[derive(Debug)]
+pub struct Dispatched<W> {
+    /// Warning to preserve on the original extack.
+    pub warning: Option<Diagnostic>,
+    /// Accepted synchronous result or owned execution.
+    pub result: Accepted<Work<W>>,
+}
+
+/// One global router, with no allocation or hardware-specific state copy.
+#[derive(Debug)]
+pub struct Router<F, G, S, Q> {
+    devices: S,
+    flights: Q,
+    global: G,
+    epoch: NonZeroU64,
+    serial: u64,
+    closed: bool,
+    kind: core::marker::PhantomData<F>,
+}
+
+impl<F, G, S, Q> Router<F, G, S, Q>
+where
+    S: DerefMut<Target = [DeviceSlot<F>]>,
+    Q: DerefMut<Target = [WorkSlot]>,
+{
+    /// Initialize from empty caller-owned bounded storage and a non-reused
+    /// family owner incarnation.
+    /// # Errors
+    /// Empty or occupied allocation.
+    pub fn new(
+        epoch: NonZeroU64,
+        global: G,
+        devices: S,
+        flights: Q,
+    ) -> core::result::Result<Self, (Error, G, S, Q)> {
+        if devices.is_empty()
+            || flights.is_empty()
+            || devices.iter().any(|d| d.0.is_some())
+            || flights.iter().any(|w| w.0.is_some())
+        {
+            return Err((Error::INVALID, global, devices, flights));
+        }
+        Ok(Self {
+            devices,
+            flights,
+            global,
+            epoch,
+            serial: 0,
+            closed: false,
+            kind: core::marker::PhantomData,
+        })
+    }
+
+    const fn open(&self) -> Result<()> {
+        if self.closed {
+            Err(Error::NO_DEVICE)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn find(&self, id: WiphyId) -> Result<usize> {
+        self.devices
+            .iter()
+            .position(|s| s.0.as_ref().is_some_and(|d| d.id == id))
+            .ok_or(Error::STALE)
+    }
+
+    fn device_mut(&mut self, id: WiphyId) -> Result<&mut Device<F>> {
+        let index = self.find(id)?;
+        self.devices[index].0.as_mut().ok_or(Error::STALE)
+    }
+
+    fn live(&self, id: WiphyId) -> Option<&F> {
+        self.devices
+            .iter()
+            .filter_map(|s| s.0.as_ref())
+            .find(|d| d.id == id && d.phase == Phase::Live)
+            .map(|d| &d.frontend)
+    }
+
+    /// Reserve the original frontend and actual profile before external
+    /// publication. The driver may then register its physical endpoints.
+    /// # Errors
+    /// Returns both original owners unchanged on rejection.
+    pub fn reserve<P: ProfileSource>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        namespace: Namespace,
+        profile: P,
+        frontend: F,
+    ) -> core::result::Result<WiphyId, (Error, P, F)> {
+        if let Err(e) = self.open() {
+            return Err((e, profile, frontend));
+        }
+        let Some(slot) = self.devices.iter_mut().find(|d| d.0.is_none()) else {
+            return Err((Error::NO_SPACE, profile, frontend));
+        };
+        let id = registry
+            .reserve_wiphy(namespace, profile)
+            .map_err(|(e, p)| (Error::from(e), p));
+        let id = match id {
+            Ok(id) => id,
+            Err((e, p)) => return Err((e, p, frontend)),
+        };
+        slot.0 = Some(Device {
+            id,
+            frontend,
+            phase: Phase::Reserved,
+        });
+        Ok(id)
+    }
+
+    /// Access the reserved frontend for preparation, not request dispatch.
+    /// # Errors
+    /// Foreign or already published device.
+    pub fn preparing(&mut self, id: WiphyId) -> Result<&mut F> {
+        let device = self.device_mut(id)?;
+        if device.phase != Phase::Reserved {
+            return Err(Error::BUSY);
+        }
+        Ok(&mut device.frontend)
+    }
+
+    /// Commit only after the external device publication succeeds.
+    /// # Errors
+    /// Stale or non-reserved frontend.
+    pub fn publish<P: ProfileSource>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+    ) -> Result<()> {
+        self.open()?;
+        let device = self.device_mut(id)?;
+        if device.phase != Phase::Reserved {
+            return Err(Error::BUSY);
+        }
+        registry.publish_wiphy(id)?;
+        device.phase = Phase::Live;
+        Ok(())
+    }
+
+    /// Cancel private preparation only after external rollback.
+    /// # Errors
+    /// Foreign or already published frontend.
+    pub fn cancel<P: ProfileSource>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+    ) -> Result<(P, F)> {
+        let index = self.find(id)?;
+        if self.devices[index]
+            .0
+            .as_ref()
+            .is_none_or(|d| d.phase != Phase::Reserved)
+        {
+            return Err(Error::BUSY);
+        }
+        let profile = registry.cancel_wiphy(id)?;
+        let device = self.devices[index].0.take().ok_or(Error::STALE)?;
+        Ok((profile, device.frontend))
+    }
+
+    /// Close new family requests; driver retirement and old completions
+    /// remain legal. Do this before unregistering the actual family.
+    pub const fn close_registration(&mut self) {
+        self.closed = true;
+    }
+
+    /// Is the registration still accepting new requests?
+    #[must_use = "do not admit new work after family closure"]
+    pub const fn accepting(&self) -> bool {
+        !self.closed
+    }
+
+    /// Close a published frontend and native inventory simultaneously.
+    /// # Errors
+    /// Foreign or not live, or a conflicting inventory transition.
+    pub fn close<P: ProfileSource, B>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+    ) -> Result<()>
+    where
+        F: Frontend<P, B>,
+    {
+        let device = self.device_mut(id)?;
+        if device.phase == Phase::Closing {
+            return Ok(());
+        }
+        if device.phase != Phase::Live {
+            return Err(Error::BUSY);
+        }
+        if !registry.wiphy_closing(id) {
+            registry.close_wiphy(id)?;
+        }
+        device.phase = Phase::Closing;
+        device.frontend.close(registry, id);
+        Ok(())
+    }
+
+    /// Join the original frontend only after dispatch executions and all
+    /// native/physical owners have drained. A retained request prevents reuse.
+    /// # Errors
+    /// Foreign or not fully drained frontend.
+    pub fn retire<P: ProfileSource, B>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+    ) -> Result<(P, F)>
+    where
+        F: Frontend<P, B>,
+    {
+        let index = self.find(id)?;
+        if self
+            .flights
+            .iter()
+            .any(|w| w.0.is_some_and(|t| t.wiphy() == Some(id)))
+            || self.devices[index]
+                .0
+                .as_ref()
+                .is_none_or(|d| d.phase != Phase::Closing || !d.frontend.drained())
+        {
+            return Err(Error::BUSY);
+        }
+        let profile = registry.retire_wiphy_drained(id)?;
+        let device = self.devices[index].0.take().ok_or(Error::STALE)?;
+        Ok((profile, device.frontend))
+    }
+
+    /// Borrow the exact original frontend for a live hardware event or
+    /// packet admission. The callback may mutate native state, not publish
+    /// hardware work under this lock. Return owned work to execute outside.
+    /// # Errors
+    /// Foreign/closing frontend or closed family.
+    pub fn with_live<P: ProfileSource, T>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
+    ) -> Result<T> {
+        self.open()?;
+        let device = self.device_mut(id)?;
+        if device.phase != Phase::Live || registry.wiphy_closing(id) {
+            return Err(Error::NO_DEVICE);
+        }
+        let result = operation(&mut device.frontend, registry);
+        Ok(result)
+    }
+
+    /// Borrow a retained frontend exclusively for original terminal/drain
+    /// callbacks. The original owner must still validate its actual tickets.
+    /// # Errors
+    /// Foreign or unprepared frontend.
+    pub fn with_terminal<P: ProfileSource, T>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
+    ) -> Result<T> {
+        let device = self.device_mut(id)?;
+        if device.phase == Phase::Reserved {
+            return Err(Error::NO_DEVICE);
+        }
+        let result = operation(&mut device.frontend, registry);
+        Ok(result)
+    }
+
+    /// Whether all per-device and dispatch owners have drained; the global
+    /// owner must additionally join its own producers before module teardown.
+    #[must_use = "do not destroy the registration while original owners remain"]
+    pub fn empty(&self) -> bool {
+        self.devices.iter().all(|d| d.0.is_none()) && self.flights.iter().all(|w| w.0.is_none())
+    }
+}
+
+struct Routes<'a, F, G> {
+    devices: &'a [DeviceSlot<F>],
+    global: &'a G,
+    fallback: &'a dyn Fn(Namespace, NonZeroU32) -> DiscoveryNetdev,
+}
+
+impl<F, G> Routes<'_, F, G> {
+    fn frontend(&self, id: WiphyId) -> Option<&F> {
+        self.devices
+            .iter()
+            .filter_map(|s| s.0.as_ref())
+            .find(|d| d.id == id && d.phase == Phase::Live)
+            .map(|d| &d.frontend)
+    }
+}
+
+impl<F: Policy, G: Policy> Policy for Routes<'_, F, G> {
+    fn discovery_netdev(&self, namespace: Namespace, ifindex: NonZeroU32) -> DiscoveryNetdev {
+        // A closing physical netdev may still be discoverable even though
+        // its wireless registration is already hidden from userspace.
+        self.devices
+            .iter()
+            .filter_map(|s| s.0.as_ref())
+            .find_map(|d| match d.frontend.discovery_netdev(namespace, ifindex) {
+                DiscoveryNetdev::Wireless(index) if index == d.id.index() => {
+                    Some(DiscoveryNetdev::Wireless(index))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| (self.fallback)(namespace, ifindex))
+    }
+    fn supports(&self, wiphy: Option<WiphyId>, command: u8) -> bool {
+        wiphy.map_or_else(
+            || self.global.supports(None, command),
+            |id| {
+                self.frontend(id)
+                    .is_some_and(|f| f.supports(Some(id), command))
+            },
+        )
+    }
+    fn limits(&self, id: WiphyId) -> Limits<'_> {
+        self.frontend(id)
+            .map_or_else(Limits::default, |f| f.limits(id))
+    }
+    fn interface_state(&self, id: InterfaceId) -> InterfaceState {
+        self.frontend(id.wiphy())
+            .map_or_else(InterfaceState::default, |f| f.interface_state(id))
+    }
+    fn ap_state(&self, t: Target, l: LinkTarget) -> ApState {
+        self.frontend(t.id().wiphy())
+            .map_or(ApState::Idle, |f| f.ap_state(t, l))
+    }
+    fn scan_busy(&self, id: WiphyId) -> bool {
+        self.frontend(id).is_none_or(|f| f.scan_busy(id))
+    }
+    fn scan_channel(&self, id: InterfaceId, frequency: u32) -> ScanChannel {
+        self.frontend(id.wiphy())
+            .map_or(ScanChannel::Disabled, |f| f.scan_channel(id, frequency))
+    }
+    fn scan_frequencies(&self, id: WiphyId) -> impl Iterator<Item = u32> + '_ {
+        self.frontend(id)
+            .into_iter()
+            .flat_map(move |f| f.scan_frequencies(id))
+    }
+}
+
+impl<F: Policy, G: Policy, S, Q> Router<F, G, S, Q>
+where
+    S: DerefMut<Target = [DeviceSlot<F>]>,
+    Q: DerefMut<Target = [WorkSlot]>,
+{
+    fn routes<'a>(
+        &'a self,
+        fallback: &'a dyn Fn(Namespace, NonZeroU32) -> DiscoveryNetdev,
+    ) -> Routes<'a, F, G> {
+        Routes {
+            devices: &self.devices,
+            global: &self.global,
+            fallback,
+        }
+    }
+
+    /// Decode and reserve one exact native operation under common
+    /// serialization. The retained allocation is optional for synchronous
+    /// operations and mandatory wherever the original frontend retains it.
+    /// # Errors
+    /// Original decoder/owner errors, closed family or bounded work capacity.
+    pub fn dispatch<P: ProfileSource, B: AsRef<[u8]>>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        input: Input<'_, B>,
+        fallback: &dyn Fn(Namespace, NonZeroU32) -> DiscoveryNetdev,
+        output: replies::Encoding<'_>,
+    ) -> Result<Dispatched<F::Work>>
+    where
+        F: Frontend<P, B>,
+        G: Control<P, B, Work = F::Work, Completion = F::Completion>,
+    {
+        self.open()?;
+        let Input {
+            transport,
+            payload,
+            retained,
+            index,
+        } = input;
+        if retained.as_ref().is_some_and(|b| b.as_ref() != payload) {
+            return Err(Error::INVALID);
+        }
+        let command = dispatch::prepare(
+            transport.context,
+            transport.features,
+            payload,
+            transport.flags,
+            index,
+            registry,
+            &self.routes(fallback),
+        )?;
+        let warning = command.warning;
+        let destination = destination(&command.operation);
+        if destination == Destination::Core {
+            let response = self.discovery::<P, B>(registry, &command, output)?;
+            return Ok(Dispatched {
+                warning,
+                result: Accepted::Respond(response),
+            });
+        }
+        let slot = self
+            .flights
+            .iter()
+            .position(|w| w.0.is_none())
+            .ok_or(Error::BUSY)?;
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::NO_SPACE)?;
+        self.serial = serial.get();
+        let ticket = Ticket {
+            epoch: self.epoch,
+            serial,
+            slot,
+            destination,
+        };
+        let request = Reservation {
+            command,
+            transport,
+            retained,
+            index,
+            output,
+        };
+        let result = match destination {
+            Destination::Frontend(id) => {
+                let device = self.device_mut(id)?;
+                if device.phase != Phase::Live {
+                    return Err(Error::NO_DEVICE);
+                }
+                device.frontend.reserve(registry, request)
+            }
+            Destination::Global => self.global.reserve(registry, request),
+            Destination::Core => Err(Error::INVALID),
+        };
+        // Preserve the original decoder warning on native reservation failure.
+        let result = result.map_err(|mut error| {
+            if error.diagnostic.is_none() {
+                error.diagnostic = warning;
+            }
+            error
+        })?;
+        let result = match result {
+            Accepted::Respond(response) => Accepted::Respond(response),
+            Accepted::Execute(owner) => {
+                self.flights[slot].0 = Some(ticket);
+                Accepted::Execute(Work { ticket, owner })
+            }
+        };
+        Ok(Dispatched { warning, result })
+    }
+
+    /// Consume an exact original execution result, including after device
+    /// close. Foreign or duplicate receipts leave the incoming owner intact.
+    /// # Errors
+    /// Stale execution identity or actual frontend completion failure.
+    pub fn complete<P: ProfileSource, B>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        ticket: Ticket,
+        completion: &mut Option<F::Completion>,
+        output: replies::Encoding<'_>,
+    ) -> Result<Response>
+    where
+        F: Frontend<P, B>,
+        G: Control<P, B, Work = F::Work, Completion = F::Completion>,
+    {
+        if self.flights.get(ticket.slot).and_then(|w| w.0) != Some(ticket) {
+            return Err(Error::STALE);
+        }
+        let result = match ticket.destination {
+            Destination::Frontend(id) => {
+                let device = self.device_mut(id)?;
+                device
+                    .frontend
+                    .complete(registry, completion.take().ok_or(Error::INVALID)?, output)
+            }
+            Destination::Global => {
+                self.global
+                    .complete(registry, completion.take().ok_or(Error::INVALID)?, output)
+            }
+            Destination::Core => return Err(Error::STALE),
+        };
+        self.flights[ticket.slot].0 = None;
+        result
+    }
+
+    /// Deliver actual socket release to every retained original owner,
+    /// including devices already closing. No reused port-only identity.
+    pub fn socket_closed<P: ProfileSource, B>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        socket: Socket,
+    ) where
+        F: Frontend<P, B>,
+        G: Control<P, B, Work = F::Work, Completion = F::Completion>,
+    {
+        for device in self
+            .devices
+            .iter_mut()
+            .filter_map(|s| s.0.as_mut())
+            .filter(|d| d.phase != Phase::Reserved)
+        {
+            device.frontend.socket_closed(registry, socket);
+        }
+        self.global.socket_closed(registry, socket);
+    }
+
+    fn discovery<P: ProfileSource, B>(
+        &self,
+        registry: &Registry<'_, P>,
+        command: &Command<'_>,
+        output: replies::Encoding<'_>,
+    ) -> Result<Response>
+    where
+        F: Frontend<P, B>,
+    {
+        let namespace = command.context.socket.namespace;
+        let length = match command.operation {
+            Operation::ProtocolFeatures => replies::protocol_features(output)?,
+            Operation::GetWiphy(id) => {
+                self.encode_wiphy::<P, B>(registry, namespace, id, None, output)?
+            }
+            Operation::GetInterface(t) => {
+                self.encode_interface::<P, B>(registry, t.interface, output)?
+            }
+            _ => return Err(Error::INVALID),
+        };
+        Ok(Response::Reply(length))
+    }
+}

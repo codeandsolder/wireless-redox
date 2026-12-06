@@ -88,6 +88,7 @@ impl<P: ProfileSource> Registry<'_, P> {
         let i = self.interfaces[n].as_mut().ok_or(Error::Stale)?;
         i.spec = change.spec;
         i.reconfiguring = None;
+        self.discovery_changed();
         Ok(())
     }
 

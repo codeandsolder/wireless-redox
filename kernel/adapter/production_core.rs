@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Single shared production nl80211 registration and native runtime.
+//!
+//! The module owns this registration, not each PCI/platform device. Each
+//! frontend transfers its qualified profile and its original logical owners
+//! into the common runtime. Physical submissions and transport delivery are
+//! outside the common mutex. Drivers join their original producers before
+//! retiring a frontend or releasing the module.
+
+use super::{
+    genl,
+    wireless_core::{self, Arena},
+};
+use core::num::{NonZeroU32, NonZeroU64};
+use kernel::{
+    alloc::{KBox, flags::GFP_KERNEL},
+    prelude::*,
+    sync::{Arc, Mutex},
+    time::{ClockSource, Monotonic, NSEC_PER_MSEC},
+};
+use wireless_cfg80211::{
+    dispatch::{self, DiscoveryNetdev, Socket, replies},
+    inventory::{Generations, Namespace, ProfileSource, Registry, WiphyId},
+    runtime::production::{
+        self as native, Accepted, Control, DeviceSlot, DumpProgress, Frontend, Response, WorkSlot,
+    },
+};
+
+type Router<F, G> = native::Router<F, G, Arena<DeviceSlot<F>>, Arena<WorkSlot>>;
+
+/// Hardware execution receives an owned original reservation after the
+/// shared mutex has been released. Its result retains original resources
+/// and the actual firmware/driver submission evidence.
+pub(crate) trait Execute {
+    type Completion;
+    fn execute(self, publisher: genl::Publisher) -> Self::Completion;
+}
+
+pub(crate) struct Capacities {
+    pub inventory: (usize, usize, usize),
+    pub devices: usize,
+    pub work: usize,
+    pub reply_bytes: usize,
+}
+
+struct State<P, F, G> {
+    inventory: wireless_core::Inventory<P>,
+    router: Router<F, G>,
+}
+
+type Shared<P, F, G> = Arc<Mutex<State<P, F, G>>>;
+
+/// Borrowable handle to the one real registered family and shared state.
+/// A driver keeps this handle together with its original module/device
+/// lifetime guard. No independent per-device registration is permitted.
+pub(crate) struct Core<P, F, G> {
+    state: Shared<P, F, G>,
+    reply_bytes: usize,
+}
+
+impl<P, F, G> Clone for Core<P, F, G> {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            reply_bytes: self.reply_bytes,
+        }
+    }
+}
+
+fn errno(error: dispatch::Error) -> Error {
+    Error::from_errno(error.linux())
+}
+
+fn now_ms() -> u64 {
+    // ClockSource guarantees a nonnegative ktime. Process-context callers
+    // use the same monotonic time base as the shared scan/cache owners.
+    u64::try_from(Monotonic::ktime_get() / NSEC_PER_MSEC).unwrap_or_default()
+}
+
+fn fallback(net: &genl::Net, namespace: Namespace, ifindex: NonZeroU32) -> DiscoveryNetdev {
+    if net.id() == namespace && net.netdev_exists(ifindex) {
+        DiscoveryNetdev::Other
+    } else {
+        DiscoveryNetdev::Missing
+    }
+}
+
+impl<P: ProfileSource, F, G> Core<P, F, G> {
+    fn new(global: G, capacity: Capacities) -> Result<Self> {
+        if capacity.reply_bytes < 512 {
+            return Err(EINVAL);
+        }
+        let inventory = wireless_core::inventory(Generations::default(), capacity.inventory)?;
+        // The C family bridge permits exactly one successful registration
+        // per module lifetime, so this epoch cannot be reused in this module.
+        let router = Router::new(
+            NonZeroU64::MIN,
+            global,
+            Arena::allocate(capacity.devices, || DeviceSlot::EMPTY)?,
+            Arena::allocate(capacity.work, || WorkSlot::EMPTY)?,
+        )
+        .map_err(|(e, _, _, _)| errno(e))?;
+        let state = State { inventory, router };
+        Ok(Self {
+            state: Arc::pin_init(
+                kernel::new_mutex!(state, "wireless-production-core"),
+                GFP_KERNEL,
+            )?,
+            reply_bytes: capacity.reply_bytes,
+        })
+    }
+
+    fn output(&self) -> Result<Arena<u8>> {
+        Arena::allocate(self.reply_bytes, || 0)
+    }
+
+    /// The actual frontend retains its own original Net reference for
+    /// notifications and namespace moves. This binds its published profile
+    /// to the matching namespace identity in the single inventory.
+    pub(crate) fn reserve(
+        &self,
+        net: &genl::Net,
+        profile: P,
+        frontend: F,
+    ) -> core::result::Result<WiphyId, (dispatch::Error, P, F)> {
+        let mut state = self.state.lock();
+        let State { inventory, router } = &mut *state;
+        router.reserve(&mut inventory.registry(), net.id(), profile, frontend)
+    }
+
+    pub(crate) fn preparing<T>(
+        &self,
+        id: WiphyId,
+        operation: impl FnOnce(&mut F) -> T,
+    ) -> dispatch::Result<T> {
+        let mut state = self.state.lock();
+        Ok(operation(state.router.preparing(id)?))
+    }
+
+    pub(crate) fn publish(&self, id: WiphyId) -> dispatch::Result<()> {
+        let mut state = self.state.lock();
+        let State { inventory, router } = &mut *state;
+        router.publish(&mut inventory.registry(), id)
+    }
+
+    pub(crate) fn cancel(&self, id: WiphyId) -> dispatch::Result<(P, F)> {
+        let mut state = self.state.lock();
+        let State { inventory, router } = &mut *state;
+        router.cancel(&mut inventory.registry(), id)
+    }
+
+    /// Existing hardware ingress, netdev and control owners use this
+    /// original frontend. The closure must not make a hardware callback or
+    /// deliver netlink while holding the common serialization lock.
+    pub(crate) fn live<T>(
+        &self,
+        id: WiphyId,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
+    ) -> dispatch::Result<T> {
+        let mut state = self.state.lock();
+        let State { inventory, router } = &mut *state;
+        router.with_live(&mut inventory.registry(), id, operation)
+    }
+
+    /// Completion ingress may join original closed owners; validate their
+    /// actual native tickets before applying any completion.
+    pub(crate) fn terminal<T>(
+        &self,
+        id: WiphyId,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
+    ) -> dispatch::Result<T> {
+        let mut state = self.state.lock();
+        let State { inventory, router } = &mut *state;
+        router.with_terminal(&mut inventory.registry(), id, operation)
+    }
+
+    pub(crate) fn close_registration(&self) {
+        self.state.lock().router.close_registration();
+    }
+
+    pub(crate) fn empty(&self) -> bool {
+        self.state.lock().router.empty()
+    }
+}
+
+impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> Core<P, F, G> {
+    pub(crate) fn close(&self, id: WiphyId) -> dispatch::Result<()> {
+        let mut state = self.state.lock();
+        let State { inventory, router } = &mut *state;
+        router.close::<P, genl::RequestBuffer>(&mut inventory.registry(), id)
+    }
+
+    pub(crate) fn retire(&self, id: WiphyId) -> dispatch::Result<(P, F)> {
+        let mut state = self.state.lock();
+        let State { inventory, router } = &mut *state;
+        router.retire::<P, genl::RequestBuffer>(&mut inventory.registry(), id)
+    }
+}
+
+/// An owned native multipart cursor retaining only a shared state reference
+/// and exact IDs. No borrowed frontend, request or namespace pointer
+/// survives the original callback. The kernel retains the request namespace.
+struct Cursor<P, F, G> {
+    core: Core<P, F, G>,
+    position: native::Cursor,
+    output: Arena<u8>,
+}
+
+impl<P, F, G> genl::Dump for Cursor<P, F, G>
+where
+    P: ProfileSource + Send + 'static,
+    F: Frontend<P, genl::RequestBuffer> + Send + 'static,
+    G: dispatch::Policy + Send + 'static,
+{
+    fn emit(&mut self, writer: &mut genl::Writer<'_>) -> dispatch::Result<genl::Progress> {
+        let mut committed = false;
+        loop {
+            let result = {
+                let mut state = self.core.state.lock();
+                let State { inventory, router } = &mut *state;
+                let registry = inventory.registry();
+                let encoding = writer.encoding(&mut self.output);
+                // Append copies into the already allocated original skb.
+                // No netlink send or external frontend call occurs here.
+                router.next_dump::<P, genl::RequestBuffer>(
+                    &registry,
+                    &mut self.position,
+                    now_ms(),
+                    encoding,
+                    |payload| writer.append(payload),
+                )
+            };
+            match result {
+                Ok(DumpProgress::Record) => committed = true,
+                Ok(DumpProgress::Complete) => return Ok(genl::Progress::Complete),
+                Ok(DumpProgress::Interrupted) => {
+                    writer.interrupt();
+                    return Ok(genl::Progress::Complete);
+                }
+                Err(error) if error == dispatch::Error::MESSAGE_SIZE && committed => {
+                    return Ok(genl::Progress::More);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+struct Handler<P, F, G> {
+    core: Core<P, F, G>,
+}
+
+impl<P, F, G> genl::Handler for Handler<P, F, G>
+where
+    P: ProfileSource + Send + 'static,
+    F: Frontend<P, genl::RequestBuffer> + Send + 'static,
+    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    F::Work: Execute<Completion = F::Completion>,
+{
+    type Cursor = Cursor<P, F, G>;
+
+    fn request(
+        &self,
+        request: &genl::Request<'_>,
+        scratch: &mut genl::Scratch,
+    ) -> dispatch::Result<Option<NonZeroU64>> {
+        // Retain original bytes and namespace once, before entering the
+        // common state lock. No payload or credential copies in native
+        // owner reservation. Retained storage is erased when retired.
+        let (transport, buffer) = request.retain()?;
+        let net = request.namespace();
+        let mut retained = Some(buffer);
+        let mut output = self.core.output().map_err(|_| dispatch::Error::NO_MEMORY)?;
+        let accepted = {
+            let mut state = self.core.state.lock();
+            let State { inventory, router } = &mut *state;
+            router.dispatch(
+                &mut inventory.registry(),
+                native::Input {
+                    transport,
+                    payload: request.payload(),
+                    retained: &mut retained,
+                    index: scratch.index_mut(),
+                },
+                &|namespace, ifindex| fallback(&net, namespace, ifindex),
+                genl::standalone_encoding(&mut output),
+            )?
+        };
+        request.warning(accepted.warning);
+        // Any still-unclaimed request storage retires outside the lock.
+        drop(retained);
+        let response = match accepted.result {
+            Accepted::Respond(response) => response,
+            Accepted::Execute(work) => {
+                let mut result = Some(work.owner.execute(request.publisher()));
+                let response = {
+                    let mut state = self.core.state.lock();
+                    let State { inventory, router } = &mut *state;
+                    router.complete::<P, genl::RequestBuffer>(
+                        &mut inventory.registry(),
+                        work.ticket,
+                        &mut result,
+                        genl::standalone_encoding(&mut output),
+                    )
+                };
+                drop(result);
+                response?
+            }
+        };
+        match response {
+            Response::Ack => Ok(None),
+            Response::Cookie(cookie) => Ok(Some(cookie)),
+            Response::Reply(length) => {
+                request.reply(output.get(..length).ok_or(dispatch::Error::MESSAGE_SIZE)?)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn start(
+        &self,
+        request: &genl::Request<'_>,
+        scratch: &mut genl::Scratch,
+    ) -> dispatch::Result<KBox<Self::Cursor>> {
+        let net = request.namespace();
+        let output = self.core.output().map_err(|_| dispatch::Error::NO_MEMORY)?;
+        let (position, warning) = {
+            let mut state = self.core.state.lock();
+            let State { inventory, router } = &mut *state;
+            router.start_dump::<P, genl::RequestBuffer>(
+                &inventory.registry(),
+                request.transport(),
+                request.payload(),
+                scratch.index_mut(),
+                &|namespace, ifindex| fallback(&net, namespace, ifindex),
+            )?
+        };
+        request.warning(warning);
+        KBox::new(
+            Cursor {
+                core: self.core.clone(),
+                position,
+                output,
+            },
+            GFP_KERNEL,
+        )
+        .map_err(|_| dispatch::Error::NO_MEMORY)
+    }
+
+    fn closed(&self, socket: Socket) {
+        let mut state = self.core.state.lock();
+        let State { inventory, router } = &mut *state;
+        router.socket_closed::<P, genl::RequestBuffer>(&mut inventory.registry(), socket);
+    }
+}
+
+/// Sole family registration. Module initialization constructs this before
+/// registering either bus driver. Module teardown closes both driver
+/// registrations and joins all original frontends before dropping this.
+/// Drivers must retain their module pins through every outstanding owner.
+pub(crate) struct Registration<P, F, G>
+where
+    P: ProfileSource + Send + 'static,
+    F: Frontend<P, genl::RequestBuffer> + Send + 'static,
+    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    F::Work: Execute<Completion = F::Completion>,
+{
+    family: genl::Registered<Handler<P, F, G>>,
+}
+
+impl<P, F, G> Registration<P, F, G>
+where
+    P: ProfileSource + Send + 'static,
+    F: Frontend<P, genl::RequestBuffer> + Send + 'static,
+    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    F::Work: Execute<Completion = F::Completion>,
+{
+    pub(crate) fn register(global: G, capacity: Capacities) -> Result<Self> {
+        let core = Core::new(global, capacity)?;
+        let family = genl::Registered::register(KBox::new(Handler { core }, GFP_KERNEL)?)?;
+        Ok(Self { family })
+    }
+
+    pub(crate) fn core(&self) -> Core<P, F, G> {
+        self.family.handler().core.clone()
+    }
+    pub(crate) fn publisher(&self) -> genl::Publisher {
+        self.family.publisher()
+    }
+}
+
+impl<P, F, G> Drop for Registration<P, F, G>
+where
+    P: ProfileSource + Send + 'static,
+    F: Frontend<P, genl::RequestBuffer> + Send + 'static,
+    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+    F::Work: Execute<Completion = F::Completion>,
+{
+    fn drop(&mut self) {
+        let core = &self.family.handler().core;
+        core.close_registration();
+        if !core.empty() {
+            // The driver module pins and the required bus teardown order
+            // must prevent this condition on production paths.
+            pr_err!("wireless-redox: family teardown with retained device owners\n");
+        }
+        // Registered's destructor closes publication and joins the
+        // generic-netlink and socket-release callbacks before releasing
+        // its owner. Any cursor owns an independent Arc to closed state.
+    }
+}

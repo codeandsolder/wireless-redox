@@ -289,6 +289,24 @@ impl<'a> Request<'a> {
         })
     }
 
+    pub(crate) fn transport(&self) -> Transport {
+        Transport {
+            context: self.context,
+            features: self.features(),
+            flags: self.view.flags,
+        }
+    }
+
+    pub(crate) const fn payload(&self) -> &'a [u8] {
+        self.payload
+    }
+
+    pub(crate) fn warning(&self, warning: Option<Diagnostic>) {
+        if let Some(warning) = warning {
+            self.report(Some(warning), None, None);
+        }
+    }
+
     pub(crate) const fn context(&self) -> Context {
         self.context
     }
@@ -322,11 +340,7 @@ impl<'a> Request<'a> {
             .extend_from_slice(self.payload, GFP_KERNEL)
             .map_err(|_| dispatch::Error::NO_MEMORY)?;
         Ok((
-            Transport {
-                context: self.context(),
-                features: self.features(),
-                flags: self.view.flags,
-            },
+            self.transport(),
             RequestBuffer {
                 bytes,
                 net: self.namespace(),
