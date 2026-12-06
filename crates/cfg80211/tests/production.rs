@@ -41,9 +41,14 @@ fn init() -> Test<(Inventory, Routing)> {
         [const { None }; 8],
         [],
     ))?;
+    let mut global = Device::new(NS, b"global");
+    global.set_domain(
+        *b"00",
+        wireless_cfg80211::dispatch::replies::RegScope::Global { cell_hint: false },
+    );
     let router = check(Router::new(
         NS,
-        Device::new(NS, b"global"),
+        global,
         Vec::from([const { DeviceSlot::EMPTY }; 4]),
         vec![WorkSlot::EMPTY],
     ))?;
@@ -307,4 +312,244 @@ fn event_receipt_survives_frontend_closure() -> Test {
     let _ = check(router.retire::<Profile, Vec<u8>>(&mut reg, id))?;
     assert!(router.empty());
     Ok(())
+}
+
+mod diagnostic_dumps {
+    use super::*;
+    use wireless_cfg80211::{
+        dispatch::replies::{RegDevice, RegScope},
+        nl80211::decoder::RequestHeader,
+        runtime::production::Cursor,
+    };
+
+    fn begin(
+        reg: &Registry<'_, Profile>,
+        router: &Routing,
+        ns: Namespace,
+        bytes: &[u8],
+    ) -> Result<Cursor, Error> {
+        router
+            .start_dump::<Profile, Vec<u8>>(
+                reg,
+                transport(ns, NS, 0x300),
+                bytes,
+                &mut [0; INDEX_LEN],
+                &fallback,
+            )
+            .map(|(cursor, _)| cursor)
+    }
+    fn next(
+        reg: &Registry<'_, Profile>,
+        router: &Routing,
+        cursor: &mut Cursor,
+    ) -> Test<(DumpProgress, Vec<u8>)> {
+        let mut bytes = Vec::new();
+        let progress = check(router.next_dump::<Profile, Vec<u8>>(
+            reg,
+            cursor,
+            0,
+            Encoding::new(&mut [0; 4096], 0, false),
+            |payload| {
+                bytes.extend_from_slice(payload);
+                Ok(())
+            },
+        ))?;
+        Ok((progress, bytes))
+    }
+    fn field(payload: &[u8], kind: u16) -> Test<Option<&[u8]>> {
+        let header = check(RequestHeader::parse(payload, 0, Features::default()))?;
+        Ok(header
+            .attributes()
+            .find(|a| a.kind() == kind)
+            .map(|a| a.bytes()))
+    }
+    fn failed_append(reg: &Registry<'_, Profile>, router: &Routing, cursor: &mut Cursor) {
+        let old = *cursor;
+        assert_eq!(
+            router.next_dump::<Profile, Vec<u8>>(
+                reg,
+                cursor,
+                0,
+                Encoding::new(&mut [0; 4096], 0, false),
+                |_| Err(Error::MESSAGE_SIZE)
+            ),
+            Err(Error::MESSAGE_SIZE)
+        );
+        assert_eq!(*cursor, old);
+    }
+
+    #[test]
+    fn stations_retry_then_interrupt_only_on_membership_or_inventory_change() -> Test {
+        let (mut inv, mut router) = init()?;
+        let mut reg = inv.registry();
+        let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+        let ifindex = NonZeroU32::MIN;
+        let station = check(router.with_live(&mut reg, id, |f, reg| {
+            f.install_station(reg, id, NS, ifindex)
+        }))?
+        .map_err(|e| format!("{e:?}"))?;
+        let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
+            a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
+            a.u32(u::NL80211_ATTR_WIPHY, 42)?;
+            a.push(u::NL80211_ATTR_MAC, &[2, 0, 0, 0, 0, 0xff])
+        })?;
+        let foreign = nz(7)?;
+        assert_eq!(begin(&reg, &router, foreign, &bytes), Err(Error::NO_DEVICE));
+        let mut cursor = check(begin(&reg, &router, NS, &bytes))?;
+        failed_append(&reg, &router, &mut cursor);
+        let (progress, first) = next(&reg, &router, &mut cursor)?;
+        assert_eq!(progress, DumpProgress::Record);
+        assert_eq!(
+            field(&first, u::NL80211_ATTR_MAC)?,
+            Some(&[2, 0, 0, 0, 0, 0x21][..])
+        );
+        assert!(field(&first, u::NL80211_ATTR_WDEV)?.is_none());
+        check(router.with_live(&mut reg, id, |f, _| f.update_counter()))?;
+        let (progress, second) = next(&reg, &router, &mut cursor)?;
+        assert_eq!(progress, DumpProgress::Record);
+        assert_eq!(
+            field(&second, u::NL80211_ATTR_MAC)?,
+            Some(&[2, 0, 0, 0, 0, 0x22][..])
+        );
+        assert_eq!(next(&reg, &router, &mut cursor)?.0, DumpProgress::Complete);
+        let mut cursor = check(begin(&reg, &router, NS, &bytes))?;
+        assert_eq!(next(&reg, &router, &mut cursor)?.0, DumpProgress::Record);
+        check(router.with_live(&mut reg, id, |f, _| f.remove_peers()))?;
+        assert_eq!(
+            next(&reg, &router, &mut cursor)?.0,
+            DumpProgress::Interrupted
+        );
+        let mut cursor = check(begin(&reg, &router, NS, &bytes))?;
+        assert_eq!(next(&reg, &router, &mut cursor)?.0, DumpProgress::Complete);
+        check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+        assert_eq!(
+            next(&reg, &router, &mut cursor)?.0,
+            DumpProgress::Interrupted
+        );
+        assert!(
+            reg.resolve(
+                NS,
+                wireless_cfg80211::inventory::Selector {
+                    wdev: Some(station.wire().get()),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        let _ = check(router.retire::<Profile, Vec<u8>>(&mut reg, id))?;
+        Ok(())
+    }
+
+    #[test]
+    fn station_dump_requires_netdev_and_single_query_requires_mac() -> Test {
+        let (mut inv, mut router) = init()?;
+        let mut reg = inv.registry();
+        let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+        let t = transport(NS, NS, 0);
+        let w = work(check(dispatch(
+            &mut reg,
+            &mut router,
+            t,
+            &create(id, false)?,
+        ))?)?;
+        check(complete(&mut reg, &mut router, w))?;
+        let p2p = reg.visible_interfaces(NS).next().ok_or("p2p")?.id;
+        let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
+            a.u64(
+                u::NL80211_ATTR_WDEV,
+                p2p.wire().get(),
+                u::NL80211_ATTR_PAD,
+                false,
+            )
+        })?;
+        assert_eq!(begin(&reg, &router, NS, &bytes), Err(Error::INVALID));
+        let station = check(router.with_live(&mut reg, id, |f, reg| {
+            f.install_station(reg, id, NS, NonZeroU32::MIN)
+        }))?
+        .map_err(|e| format!("{e:?}"))?;
+        let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
+            a.u64(
+                u::NL80211_ATTR_WDEV,
+                station.wire().get(),
+                u::NL80211_ATTR_PAD,
+                false,
+            )
+        })?;
+        assert_eq!(
+            dispatch(&mut reg, &mut router, t, &bytes).err(),
+            Some(Error::INVALID)
+        );
+        let mut cursor = check(begin(&reg, &router, NS, &bytes))?;
+        assert_eq!(next(&reg, &router, &mut cursor)?.0, DumpProgress::Record);
+        // Original wdev list is newest-first. Conflicting selectors for
+        // the same PHY select the first matching entry, not strict AND.
+        let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
+            a.u64(
+                u::NL80211_ATTR_WDEV,
+                p2p.wire().get(),
+                u::NL80211_ATTR_PAD,
+                false,
+            )?;
+            a.u32(u::NL80211_ATTR_IFINDEX, 1)
+        })?;
+        let mut cursor = check(begin(&reg, &router, NS, &bytes))?;
+        assert_eq!(next(&reg, &router, &mut cursor)?.0, DumpProgress::Record);
+        Ok(())
+    }
+
+    #[test]
+    fn regulatory_global_then_actual_private_newest_first_and_no_inherited_duplicates() -> Test {
+        let (mut inv, mut router) = init()?;
+        let mut reg = inv.registry();
+        let ns2 = nz(9)?;
+        let a = check(router.reserve(&mut reg, NS, Profile(nz(2)?), Device::new(nz(2)?, b"a")))?;
+        let b = check(router.reserve(&mut reg, ns2, Profile(nz(3)?), Device::new(nz(3)?, b"b")))?;
+        for (id, alpha2) in [(b, *b"US"), (a, *b"PL")] {
+            check(router.preparing(id))?.set_domain(
+                alpha2,
+                RegScope::Private(RegDevice {
+                    wiphy: id,
+                    self_managed: true,
+                }),
+            );
+            check(router.publish(&mut reg, id))?;
+        }
+        let _ = add(&mut reg, &mut router, NS, nz(4)?)?;
+        // GET_REG dump deliberately ignores even malformed attributes.
+        let mut bytes = request(u::NL80211_CMD_GET_REG, |a| a.u32(u::NL80211_ATTR_WIPHY, 99))?;
+        bytes[4] = 2;
+        let mut cursor = check(begin(&reg, &router, NS, &bytes))?;
+        failed_append(&reg, &router, &mut cursor);
+        for (alpha2, id) in [(*b"00", None), (*b"PL", Some(a)), (*b"US", Some(b))] {
+            let (progress, payload) = next(&reg, &router, &mut cursor)?;
+            assert_eq!(progress, DumpProgress::Record);
+            assert_eq!(
+                field(&payload, u::NL80211_ATTR_REG_ALPHA2)?,
+                Some(&[alpha2[0], alpha2[1], 0][..])
+            );
+            let expected = id.map(|w| w.index().to_ne_bytes());
+            assert_eq!(
+                field(&payload, u::NL80211_ATTR_WIPHY)?,
+                expected.as_ref().map(<[u8; 4]>::as_slice)
+            );
+        }
+        assert_eq!(next(&reg, &router, &mut cursor)?.0, DumpProgress::Complete);
+        let mut cursor = check(begin(&reg, &router, ns2, &bytes))?;
+        assert_eq!(next(&reg, &router, &mut cursor)?.0, DumpProgress::Record);
+        check(router.with_live(&mut reg, b, |f, reg| {
+            f.set_domain(
+                *b"JP",
+                RegScope::Private(RegDevice {
+                    wiphy: b,
+                    self_managed: true,
+                }),
+            );
+            reg.discovery_changed();
+        }))?;
+        assert_eq!(
+            next(&reg, &router, &mut cursor)?.0,
+            DumpProgress::Interrupted
+        );
+        Ok(())
+    }
 }

@@ -146,6 +146,7 @@ fn population(
         let role = if n % 2 == 0 { Role::Ap } else { Role::Station };
         let radio = radios[n % 2];
         let mut iface = Interface {
+            published: 1,
             id,
             spec: InterfaceSpec {
                 role,

@@ -424,7 +424,7 @@ pub fn prepare<'a, P: ProfileSource>(
     context.authorize(header.permission())?;
     // The historical wiphy and interface dump handlers ignore liberal
     // parse failures; all other operations preserve the parser error.
-    let attrs = if header.unchecked_dump() {
+    let attrs = if header.unchecked_dump() && header.command() != u::NL80211_CMD_GET_REG {
         match header.validate_legacy_dump(index) {
             Ok(attrs) => attrs,
             Err(_)

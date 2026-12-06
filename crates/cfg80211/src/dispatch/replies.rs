@@ -989,14 +989,36 @@ pub fn protocol_features(output: Encoding<'_>) -> Result<usize> {
     })
 }
 
+/// Actual counter width supplied by the station owner. Linux emits the
+/// low 32 bits for either validity bit, and the 64-bit field only when
+/// the original owner qualifies the full-width counter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ByteCount {
+    /// Original 32-bit measurement.
+    Narrow(u32),
+    /// Original 64-bit measurement.
+    Wide(u64),
+}
+impl ByteCount {
+    const fn low(self) -> u32 {
+        match self {
+            Self::Narrow(value) => value,
+            Self::Wide(value) => {
+                let [a, b, c, d, _, _, _, _] = value.to_le_bytes();
+                u32::from_le_bytes([a, b, c, d])
+            }
+        }
+    }
+}
+
 /// Firmware/host-qualified station measurements. Each field is omitted if
 /// the actual peer owner does not provide it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counters {
     /// Received data octets.
-    pub rx_bytes: Option<u64>,
+    pub rx_bytes: Option<ByteCount>,
     /// Transmitted data octets.
-    pub tx_bytes: Option<u64>,
+    pub tx_bytes: Option<ByteCount>,
     /// Received packets.
     pub rx_packets: Option<u32>,
     /// Transmitted packets.
@@ -1028,7 +1050,7 @@ fn rate(
     rate: LinkRate<'_>,
 ) -> core::result::Result<(), WireError> {
     attrs.nest(kind, |a| {
-        if let Some(bitrate) = rate.bitrate {
+        if let Some(bitrate) = rate.bitrate.filter(|&value| value != 0) {
             a.u32(u::NL80211_RATE_INFO_BITRATE32, bitrate)?;
             if let Ok(short) = u16::try_from(bitrate) {
                 a.u16(u::NL80211_RATE_INFO_BITRATE, short)?;
@@ -1041,47 +1063,25 @@ fn rate(
     })
 }
 
-fn counters(
-    attrs: &mut Attributes<'_>,
+fn byte_counts(
+    a: &mut Attributes<'_>,
     c: Counters,
     align64: bool,
 ) -> core::result::Result<(), WireError> {
-    for (small, large, value) in [
-        (
-            u::NL80211_STA_INFO_RX_BYTES,
-            u::NL80211_STA_INFO_RX_BYTES64,
-            c.rx_bytes,
-        ),
-        (
-            u::NL80211_STA_INFO_TX_BYTES,
-            u::NL80211_STA_INFO_TX_BYTES64,
-            c.tx_bytes,
-        ),
+    for (kind, value) in [
+        (u::NL80211_STA_INFO_RX_BYTES, c.rx_bytes),
+        (u::NL80211_STA_INFO_TX_BYTES, c.tx_bytes),
     ] {
         if let Some(value) = value {
-            let bytes = value.to_le_bytes();
-            let low = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            attrs.u32(small, low)?;
-            attrs.u64(large, value, u::NL80211_STA_INFO_PAD, align64)?;
+            a.u32(kind, value.low())?;
         }
     }
     for (kind, value) in [
-        (u::NL80211_STA_INFO_RX_PACKETS, c.rx_packets),
-        (u::NL80211_STA_INFO_TX_PACKETS, c.tx_packets),
-        (u::NL80211_STA_INFO_TX_RETRIES, c.tx_retries),
-        (u::NL80211_STA_INFO_TX_FAILED, c.tx_failed),
+        (u::NL80211_STA_INFO_RX_BYTES64, c.rx_bytes),
+        (u::NL80211_STA_INFO_TX_BYTES64, c.tx_bytes),
     ] {
-        if let Some(value) = value {
-            attrs.u32(kind, value)?;
-        }
-    }
-    for (kind, value) in [
-        (u::NL80211_STA_INFO_RX_DROP_MISC, c.rx_dropped),
-        (u::NL80211_STA_INFO_RX_DURATION, c.rx_duration),
-        (u::NL80211_STA_INFO_TX_DURATION, c.tx_duration),
-    ] {
-        if let Some(value) = value {
-            attrs.u64(kind, value, u::NL80211_STA_INFO_PAD, align64)?;
+        if let Some(ByteCount::Wide(value)) = value {
+            a.u64(kind, value, u::NL80211_STA_INFO_PAD, align64)?;
         }
     }
     Ok(())
@@ -1094,10 +1094,14 @@ pub struct StationInfo<'a> {
     pub inactive_ms: Option<u32>,
     /// Connected time in seconds.
     pub connected_seconds: Option<u32>,
+    /// Association timestamp in boot-time nanoseconds, if qualified.
+    pub assoc_at: Option<u64>,
     /// Signal in dBm.
     pub signal_dbm: Option<i8>,
     /// Average signal in dBm.
     pub signal_avg_dbm: Option<i8>,
+    /// Expected throughput in kbit/s, if measured/estimated by the original owner.
+    pub expected_throughput: Option<u32>,
     /// Actual valid flag mask and set values.
     pub flags: Option<(u32, u32)>,
     /// Counters with explicit validity.
@@ -1111,11 +1115,28 @@ pub struct StationInfo<'a> {
 impl StationInfo<'_> {
     fn write(self, a: &mut Attributes<'_>, align64: bool) -> core::result::Result<(), WireError> {
         for (kind, value) in [
-            (u::NL80211_STA_INFO_INACTIVE_TIME, self.inactive_ms),
             (u::NL80211_STA_INFO_CONNECTED_TIME, self.connected_seconds),
+            (u::NL80211_STA_INFO_INACTIVE_TIME, self.inactive_ms),
         ] {
             if let Some(value) = value {
                 a.u32(kind, value)?;
+            }
+        }
+        if let Some(value) = self.assoc_at {
+            a.u64(
+                u::NL80211_STA_INFO_ASSOC_AT_BOOTTIME,
+                value,
+                u::NL80211_STA_INFO_PAD,
+                align64,
+            )?;
+        }
+        byte_counts(a, self.counters, align64)?;
+        for (kind, value) in [
+            (u::NL80211_STA_INFO_RX_DURATION, self.counters.rx_duration),
+            (u::NL80211_STA_INFO_TX_DURATION, self.counters.tx_duration),
+        ] {
+            if let Some(value) = value {
+                a.u64(kind, value, u::NL80211_STA_INFO_PAD, align64)?;
             }
         }
         for (kind, value) in [
@@ -1126,18 +1147,39 @@ impl StationInfo<'_> {
                 a.push(kind, &value.to_ne_bytes())?;
             }
         }
-        if let Some((mask, set)) = self.flags {
-            let mut bytes = [0; 8];
-            bytes[..4].copy_from_slice(&mask.to_ne_bytes());
-            bytes[4..].copy_from_slice(&(set & mask).to_ne_bytes());
-            a.push(u::NL80211_STA_INFO_STA_FLAGS, &bytes)?;
-        }
-        counters(a, self.counters, align64)?;
         if let Some(tx) = self.tx_rate {
             rate(a, u::NL80211_STA_INFO_TX_BITRATE, tx)?;
         }
         if let Some(rx) = self.rx_rate {
             rate(a, u::NL80211_STA_INFO_RX_BITRATE, rx)?;
+        }
+        for (kind, value) in [
+            (u::NL80211_STA_INFO_RX_PACKETS, self.counters.rx_packets),
+            (u::NL80211_STA_INFO_TX_PACKETS, self.counters.tx_packets),
+            (u::NL80211_STA_INFO_TX_RETRIES, self.counters.tx_retries),
+            (u::NL80211_STA_INFO_TX_FAILED, self.counters.tx_failed),
+            (
+                u::NL80211_STA_INFO_EXPECTED_THROUGHPUT,
+                self.expected_throughput,
+            ),
+        ] {
+            if let Some(value) = value {
+                a.u32(kind, value)?;
+            }
+        }
+        if let Some((mask, set)) = self.flags {
+            let mut bytes = [0; 8];
+            bytes[..4].copy_from_slice(&mask.to_ne_bytes());
+            bytes[4..].copy_from_slice(&set.to_ne_bytes());
+            a.push(u::NL80211_STA_INFO_STA_FLAGS, &bytes)?;
+        }
+        if let Some(value) = self.counters.rx_dropped {
+            a.u64(
+                u::NL80211_STA_INFO_RX_DROP_MISC,
+                value,
+                u::NL80211_STA_INFO_PAD,
+                align64,
+            )?;
         }
         Ok(())
     }
@@ -1161,6 +1203,7 @@ impl Station<'_> {
     /// Insufficient output.
     pub fn encode(self, deleted: bool, output: Encoding<'_>) -> Result<usize> {
         let align64 = output.align64;
+        let ifindex = self.interface.spec.ifindex.ok_or(Error::INVALID)?;
         message(
             output,
             if deleted {
@@ -1169,15 +1212,7 @@ impl Station<'_> {
                 u::NL80211_CMD_NEW_STATION
             },
             |a| {
-                if let Some(ifindex) = self.interface.spec.ifindex {
-                    a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
-                }
-                a.u64(
-                    u::NL80211_ATTR_WDEV,
-                    self.interface.id.wire().get(),
-                    u::NL80211_ATTR_PAD,
-                    align64,
-                )?;
+                a.u32(u::NL80211_ATTR_IFINDEX, ifindex.get())?;
                 a.push(u::NL80211_ATTR_MAC, &self.peer)?;
                 a.u32(u::NL80211_ATTR_GENERATION, self.generation)?;
                 a.nest(u::NL80211_ATTR_STA_INFO, |a| self.info.write(a, align64))

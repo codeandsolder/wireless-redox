@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     inventory::{
-        ProfileSource, Registry, Selector, WiphyId,
+        ProfileSource, Registry, WiphyId,
         capability::{Common, Role},
     },
     nl80211::{
@@ -389,7 +389,9 @@ pub enum Operation<'a> {
     /// Set channel.
     SetChannel(Target, LinkTarget, ChannelDef),
     /// Get station information.
-    GetStation(Target, Option<[u8; 6]>),
+    GetStation(Target, [u8; 6]),
+    /// Enumerate actual stations on a netdev, ignoring the MAC filter.
+    DumpStations(Target),
     /// Create peer.
     NewStation(Target, Peer<'a>),
     /// Update peer, including controlled-port flags.
@@ -398,6 +400,8 @@ pub enum Operation<'a> {
     DeleteStation(Target, Peer<'a>),
     /// Read regulatory domain.
     GetReg(Option<WiphyId>),
+    /// Global and private regulatory domains (request attributes ignored).
+    DumpReg,
     /// Submit country hint.
     RequestReg(Regulatory<'a>),
     /// Install regulatory rule set.
@@ -416,22 +420,6 @@ pub enum Operation<'a> {
     SetPowerSave(Target, bool),
     /// Protocol features.
     ProtocolFeatures,
-}
-
-fn filter<P: ProfileSource>(
-    registry: &Registry<'_, P>,
-    context: Context,
-    attrs: &Request<'_, '_>,
-) -> Result<Option<WiphyId>> {
-    let Selector {
-        wiphy: phy,
-        wdev,
-        ifindex,
-    } = selector(attrs)?;
-    if phy.is_none() && wdev.is_none() && ifindex.is_none() {
-        return Ok(None);
-    }
-    wiphy(registry, context, attrs).map(Some)
 }
 
 // Legacy dump handlers intentionally differ from strict single-object
@@ -524,7 +512,14 @@ fn phy_operation<'a, P: ProfileSource>(
                 }
             }
         }
-        u::NL80211_CMD_GET_REG => Operation::GetReg(filter(registry, context, attrs)?),
+        u::NL80211_CMD_GET_REG if dump => Operation::DumpReg,
+        u::NL80211_CMD_GET_REG => {
+            Operation::GetReg(if attrs.u32(u::NL80211_ATTR_WIPHY)?.is_some() {
+                Some(wiphy(registry, context, attrs)?)
+            } else {
+                None
+            })
+        }
         u::NL80211_CMD_REQ_SET_REG => {
             support(policy, None, cmd)?;
             Operation::RequestReg(regulatory(attrs)?)
@@ -577,10 +572,10 @@ const fn route(cmd: u8, dump: bool) -> Result<Route> {
         | u::NL80211_CMD_GET_PROTOCOL_FEATURES => Route::new(Phy, false, false),
         u::NL80211_CMD_GET_INTERFACE
         | u::NL80211_CMD_DEL_INTERFACE
-        | u::NL80211_CMD_GET_STATION
         | u::NL80211_CMD_GET_SCAN
         | u::NL80211_CMD_REGISTER_FRAME => Route::new(Interface, false, false),
-        u::NL80211_CMD_SET_INTERFACE
+        u::NL80211_CMD_GET_STATION
+        | u::NL80211_CMD_SET_INTERFACE
         | u::NL80211_CMD_GET_POWER_SAVE
         | u::NL80211_CMD_SET_POWER_SAVE => Route::new(Interface, true, false),
         u::NL80211_CMD_SET_CHANNEL => Route::new(Ap, true, false),
@@ -623,7 +618,30 @@ pub(super) fn prepare<'a, P: ProfileSource>(
     if matches!(route.family, Family::Phy) {
         return phy_operation(context, registry, policy, attrs);
     }
-    let t = target(registry, context, attrs, route.netdev, route.up)?;
+    let t = if cmd == u::NL80211_CMD_GET_STATION && header.is_dump() {
+        let interface = registry
+            .legacy_station_view(
+                context.socket.namespace,
+                attrs.u32(u::NL80211_ATTR_IFINDEX)?,
+                attrs.u64(u::NL80211_ATTR_WDEV)?,
+            )
+            .map_err(|error| {
+                if error == crate::inventory::Error::Invalid {
+                    Error::INVALID
+                } else {
+                    Error::NO_DEVICE
+                }
+            })?;
+        if interface.spec.ifindex.is_none() {
+            return Err(Error::INVALID);
+        }
+        Target {
+            interface,
+            activation: registry.running(interface.id).ok(),
+        }
+    } else {
+        target(registry, context, attrs, route.netdev, route.up)?
+    };
     let id = t.id().wiphy();
     support(policy, Some(id), cmd)?;
     let limits = policy.limits(id);
@@ -669,12 +687,9 @@ fn interface_operation<'a, P: ProfileSource>(
         }
         u::NL80211_CMD_ABORT_SCAN => Operation::AbortScan(t),
         u::NL80211_CMD_GET_SCAN => Operation::GetScan(t),
+        u::NL80211_CMD_GET_STATION if attrs.header().is_dump() => Operation::DumpStations(t),
         u::NL80211_CMD_GET_STATION => {
-            let mac = attrs.mac(u::NL80211_ATTR_MAC)?;
-            if !attrs.header().is_dump() && mac.is_none() {
-                return Err(Error::INVALID);
-            }
-            Operation::GetStation(t, mac)
+            Operation::GetStation(t, required(attrs.mac(u::NL80211_ATTR_MAC)?)?)
         }
         u::NL80211_CMD_NEW_STATION => Operation::NewStation(t, peer(attrs, cmd)?),
         u::NL80211_CMD_SET_STATION => Operation::SetStation(t, peer(attrs, cmd)?),

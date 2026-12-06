@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Native discovery over the original inventory and BSS cache.
 
-use super::{DeviceSlot, Frontend, Router, WorkSlot};
+use super::{Control, DeviceSlot, Frontend, Router, WorkSlot};
 use crate::{
     dispatch::{self, DiscoveryNetdev, DumpFilter, Error, Operation, Policy, Result, bss, replies},
     inventory::{InterfaceView, Namespace, ProfileSource, Registry, Selector, WiphyId},
     nl80211::decoder::{Diagnostic, INDEX_LEN},
     runtime::connection::Transport,
 };
-use core::{num::NonZeroU32, ops::DerefMut};
+use core::{
+    num::{NonZeroU32, NonZeroU64},
+    ops::DerefMut,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
@@ -17,6 +20,13 @@ enum Kind {
         split: bool,
     },
     Interfaces(DumpFilter),
+    Stations {
+        interface: InterfaceView,
+        revision: u64,
+    },
+    Regulatory {
+        revision: u64,
+    },
     Scan {
         interface: InterfaceView,
         generation: u32,
@@ -128,6 +138,7 @@ where
     ) -> Result<(Cursor, Option<Diagnostic>)>
     where
         F: Frontend<P, B>,
+        G: Control<P, B>,
     {
         self.open()?;
         let command = dispatch::prepare(
@@ -142,6 +153,21 @@ where
         let kind = match command.operation {
             Operation::DumpWiphy { filter, split } => Kind::Wiphys { filter, split },
             Operation::DumpInterfaces(filter) => Kind::Interfaces(filter),
+            Operation::DumpStations(target) => {
+                let frontend = self.live(target.id().wiphy()).ok_or(Error::NO_DEVICE)?;
+                Kind::Stations {
+                    interface: target.interface,
+                    revision: frontend
+                        .station_revision(target.interface)
+                        .ok_or(Error::UNSUPPORTED)?,
+                }
+            }
+            Operation::DumpReg => Kind::Regulatory {
+                revision: self
+                    .global
+                    .regulatory_revision()
+                    .ok_or(Error::UNSUPPORTED)?,
+            },
             Operation::GetScan(target) => {
                 let frontend = self.live(target.id().wiphy()).ok_or(Error::NO_DEVICE)?;
                 Kind::Scan {
@@ -178,6 +204,7 @@ where
     ) -> Result<DumpProgress>
     where
         F: Frontend<P, B>,
+        G: Control<P, B>,
     {
         if self.closed
             || cursor.epoch != self.epoch
@@ -236,12 +263,137 @@ where
                     append,
                 )?;
             }
+            Kind::Stations { .. } => {
+                return self.next_station::<P, B>(registry, cursor, output, append);
+            }
+            Kind::Regulatory { revision } => {
+                return self.next_regulatory::<P, B>(registry, cursor, revision, output, append);
+            }
             Kind::Scan { .. } => {
                 return self.next_scan::<P, B>(registry, cursor, now_ms, output, append);
             }
         }
         Ok(DumpProgress::Record)
     }
+    fn next_station<P: ProfileSource, B>(
+        &self,
+        registry: &Registry<'_, P>,
+        cursor: &mut Cursor,
+        output: replies::Encoding<'_>,
+        append: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<DumpProgress>
+    where
+        F: Frontend<P, B>,
+    {
+        let Kind::Stations {
+            interface,
+            revision,
+        } = cursor.kind
+        else {
+            return Err(Error::INVALID);
+        };
+        let Ok(view) = registry.resolve(
+            cursor.namespace,
+            Selector {
+                wdev: Some(interface.id.wire().get()),
+                ..Selector::default()
+            },
+        ) else {
+            return Ok(DumpProgress::Interrupted);
+        };
+        let Some(frontend) = self.live(interface.id.wiphy()) else {
+            return Ok(DumpProgress::Interrupted);
+        };
+        if view != interface
+            || frontend.station_revision(view) != Some(revision)
+            || revision == u64::MAX
+        {
+            return Ok(DumpProgress::Interrupted);
+        }
+        let after = cursor.position.after().and_then(NonZeroU64::new);
+        let Some(record) = frontend.next_station(view, after)? else {
+            return Ok(DumpProgress::Complete);
+        };
+        if record.report.interface != view
+            || record.report.generation != generation(revision)
+            || after.is_some_and(|id| record.incarnation <= id)
+        {
+            return Err(Error::STALE);
+        }
+        cursor.position.next(
+            record.incarnation.get(),
+            1,
+            output,
+            |_, out| record.report.encode(false, out),
+            append,
+        )?;
+        Ok(DumpProgress::Record)
+    }
+
+    fn next_regulatory<P: ProfileSource, B>(
+        &self,
+        registry: &Registry<'_, P>,
+        cursor: &mut Cursor,
+        revision: u64,
+        output: replies::Encoding<'_>,
+        append: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<DumpProgress>
+    where
+        F: Frontend<P, B>,
+        G: Control<P, B>,
+    {
+        use replies::{RegReply, RegScope};
+        if self.global.regulatory_revision() != Some(revision) || revision == u64::MAX {
+            return Ok(DumpProgress::Interrupted);
+        }
+        let after = cursor.position.after();
+        if after.is_none()
+            && let Some(domain) = self.global.regulatory_domain()?
+        {
+            if !matches!(domain.scope, RegScope::Global { .. }) {
+                return Err(Error::STALE);
+            }
+            cursor.position.next(
+                0,
+                1,
+                output,
+                |_, out| domain.encode(RegReply::Dump, out),
+                append,
+            )?;
+            return Ok(DumpProgress::Record);
+        }
+        // Linux's regulatory list is global, unlike interface discovery.
+        // Examine only regulatory domains, never other namespace data.
+        let mut candidate = None;
+        for (id, wiphy) in registry.regulatory_wiphys() {
+            if after.is_some_and(|a| id <= a)
+                || candidate
+                    .as_ref()
+                    .is_some_and(|(current, _)| id >= *current)
+            {
+                continue;
+            }
+            let frontend = self.live(wiphy).ok_or(Error::STALE)?;
+            if let Some(domain) = frontend.regulatory_domain()? {
+                if !matches!(domain.scope, RegScope::Private(info) if info.wiphy == wiphy) {
+                    return Err(Error::STALE);
+                }
+                candidate = Some((id, domain));
+            }
+        }
+        let Some((id, domain)) = candidate else {
+            return Ok(DumpProgress::Complete);
+        };
+        cursor.position.next(
+            id,
+            1,
+            output,
+            |_, out| domain.encode(RegReply::Dump, out),
+            append,
+        )?;
+        Ok(DumpProgress::Record)
+    }
+
     fn next_scan<P: ProfileSource, B>(
         &self,
         registry: &Registry<'_, P>,

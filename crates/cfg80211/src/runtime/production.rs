@@ -184,6 +184,22 @@ pub trait Control<P: ProfileSource, B>: Policy {
         output: replies::Encoding<'_>,
     ) -> Result<Response>;
 
+    /// Full non-reused revision of the actual global regulatory owner.
+    /// None means this owner does not implement regulatory queries.
+    fn regulatory_revision(&self) -> Option<u64> {
+        None
+    }
+
+    /// The actual domain owned here. The global control owner reports only
+    /// Global; a device reports only its Private domain, or None if it
+    /// inherits the global domain. Domain changes must advance the global
+    /// revision or, for a private frontend, `registry.discovery_changed()`.
+    /// # Errors
+    /// Stale or unavailable regulatory state.
+    fn regulatory_domain(&self) -> Result<Option<replies::RegDomain<'_>>> {
+        Ok(None)
+    }
+
     /// Close only resources of this exact socket incarnation using the actual
     /// native owners. Any resulting physical work must remain owned by the
     /// original frontend's work queue. No blocking driver call under the lock.
@@ -227,12 +243,40 @@ pub trait Frontend<P: ProfileSource, B>: Control<P, B> {
         now_ms: u64,
     ) -> Result<Option<replies::ScanResult<'_>>>;
 
+    /// Full non-reused membership revision of the original peer owner.
+    /// None means no station dump support. Statistics updates do not change
+    /// membership; peer creation, removal and replacement must advance it.
+    fn station_revision(&self, _view: InterfaceView) -> Option<u64> {
+        None
+    }
+
+    /// Next original peer by stable, monotonically allocated incarnation,
+    /// not a MAC address or array position. No shadow station inventory.
+    /// # Errors
+    /// Unsupported query or stale original interface/peer owner.
+    fn next_station(
+        &self,
+        _view: InterfaceView,
+        _after: Option<NonZeroU64>,
+    ) -> Result<Option<StationRecord<'_>>> {
+        Err(Error::UNSUPPORTED)
+    }
+
     /// Close all frontend producers to new work. Native ownership and
     /// pending completions remain retained until actual drainage.
     fn close(&mut self, registry: &mut Registry<'_, P>, id: WiphyId);
     /// All original frontend work, callbacks, interfaces, BSS holds and
     /// hardware operations have actually drained; never infer from timeout.
     fn drained(&self) -> bool;
+}
+
+/// Original peer-incarnation and its current measurements.
+#[derive(Clone, Copy, Debug)]
+pub struct StationRecord<'a> {
+    /// Non-reused identity from the actual peer owner.
+    pub incarnation: NonZeroU64,
+    /// Current qualified station report.
+    pub report: replies::Station<'a>,
 }
 
 /// Distinct physical frontend admission state (not interface activity).

@@ -286,7 +286,7 @@ impl<P, F, G> genl::Dump for Cursor<P, F, G>
 where
     P: ProfileSource + Send + 'static,
     F: Frontend<P, genl::RequestBuffer> + Send + 'static,
-    G: dispatch::Policy + Send + 'static,
+    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
 {
     fn emit(&mut self, writer: &mut genl::Writer<'_>) -> dispatch::Result<genl::Progress> {
         let mut committed = false;

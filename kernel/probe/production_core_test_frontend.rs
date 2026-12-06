@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Management-only endpoint owner used by the production-core tests.
-//! No RF, firmware, data-plane or physical netdev capability is advertised.
+//! Isolated endpoint and diagnostics owner used by production-core tests.
+//! No RF, firmware, data-plane or physical wireless capability is exercised.
+//! The guest may bind a simulated station view to its existing loopback
+//! ifindex solely to exercise unmodified iw's netdev selector.
 
 use core::num::{NonZeroU32, NonZeroU64};
 use wireless_cfg80211::{
@@ -14,7 +16,9 @@ use wireless_cfg80211::{
         capability::{Combination, Common, Role},
     },
     nl80211::uapi as u,
-    runtime::production::{Accepted, Control, Frontend, Reservation, Response, WiphyReport},
+    runtime::production::{
+        Accepted, Control, Frontend, Reservation, Response, StationRecord, WiphyReport,
+    },
 };
 
 const FREQ: [FrequencyRange; 1] = [FrequencyRange {
@@ -43,7 +47,7 @@ impl ProfileSource for Profile {
         core::iter::once(Radio {
             id: self.0,
             common: Common {
-                roles: Role::P2pDevice.bit(),
+                roles: Role::P2pDevice.bit() | Role::Station.bit(),
                 features: 0,
                 extended: [0; 4],
                 mlo_roles: 0,
@@ -80,6 +84,29 @@ struct Record {
     closing: bool,
 }
 
+const RULES: [replies::RegRule; 1] = [replies::RegRule {
+    flags: 0,
+    start_khz: 2_400_000,
+    end_khz: 2_500_000,
+    bandwidth: replies::RegBandwidth::Explicit(NonZeroU32::MIN.saturating_add(19_999)),
+    gain_mbi: 0,
+    eirp_mbm: 0,
+    cac_ms: 0,
+    psd_dbm_mhz: None,
+}];
+
+#[derive(Clone, Copy, Debug)]
+struct Domain {
+    alpha2: [u8; 2],
+    scope: replies::RegScope,
+}
+#[derive(Clone, Copy, Debug)]
+struct Peer {
+    id: NonZeroU64,
+    address: [u8; 6],
+    rx_bytes: u64,
+}
+
 #[derive(Debug)]
 pub(super) struct Device {
     radio: NonZeroU64,
@@ -87,6 +114,11 @@ pub(super) struct Device {
     records: [Option<Record>; 4],
     closing: bool,
     fail_next: bool,
+    regulatory: Option<Domain>,
+    regulatory_revision: u64,
+    station: Option<InterfaceId>,
+    station_revision: u64,
+    peers: [Option<Peer>; 2],
 }
 
 #[derive(Debug)]
@@ -125,8 +157,108 @@ impl Device {
             records: [const { None }; 4],
             closing: false,
             fail_next: false,
+            regulatory: None,
+            regulatory_revision: 0,
+            station: None,
+            station_revision: 0,
+            peers: [None; 2],
         }
     }
+    pub(super) const fn set_domain(&mut self, alpha2: [u8; 2], scope: replies::RegScope) {
+        self.regulatory = Some(Domain { alpha2, scope });
+        self.regulatory_revision = self.regulatory_revision.saturating_add(1);
+    }
+
+    pub(super) fn install_station(
+        &mut self,
+        reg: &mut Registry<'_, Profile>,
+        wiphy: WiphyId,
+        ns: Namespace,
+        ifindex: NonZeroU32,
+    ) -> dispatch::Result<InterfaceId> {
+        let slot = self
+            .records
+            .iter_mut()
+            .find(|r| r.is_none())
+            .ok_or(Error::NO_SPACE)?;
+        let id = reg.reserve_interface(
+            wiphy,
+            InterfaceSpec {
+                role: Role::Station,
+                ifindex: Some(ifindex),
+                address: [2, 0, 0, 0, 0, 9],
+                radio: self.radio,
+            },
+        )?;
+        reg.publish_interface(id)?;
+        *slot = Some(Record {
+            namespace: ns,
+            id,
+            socket: None,
+            state: State::Live(Endpoint(id)),
+            closing: false,
+        });
+        self.station = Some(id);
+        self.station_revision = 1;
+        self.peers = [
+            Some(Peer {
+                id: NonZeroU64::MIN,
+                address: [2, 0, 0, 0, 0, 0x21],
+                rx_bytes: 0x1_0000_0001,
+            }),
+            Some(Peer {
+                id: NonZeroU64::MIN.saturating_add(1),
+                address: [2, 0, 0, 0, 0, 0x22],
+                rx_bytes: 23,
+            }),
+        ];
+        Ok(id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn update_counter(&mut self) {
+        if let Some(peer) = self.peers[0].as_mut() {
+            peer.rx_bytes = peer.rx_bytes.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn remove_peers(&mut self) {
+        self.peers = [None; 2];
+        self.station_revision = self.station_revision.saturating_add(1);
+    }
+
+    const fn station_info(&self, view: InterfaceView, peer: Peer) -> replies::Station<'static> {
+        let [a, b, c, d, _, _, _, _] = self.station_revision.to_le_bytes();
+        replies::Station {
+            interface: view,
+            peer: peer.address,
+            generation: u32::from_le_bytes([a, b, c, d]),
+            info: replies::StationInfo {
+                inactive_ms: Some(10),
+                connected_seconds: Some(5),
+                assoc_at: None,
+                signal_dbm: Some(-42),
+                signal_avg_dbm: None,
+                expected_throughput: None,
+                flags: None,
+                tx_rate: None,
+                rx_rate: None,
+                counters: replies::Counters {
+                    rx_bytes: Some(replies::ByteCount::Wide(peer.rx_bytes)),
+                    tx_bytes: None,
+                    rx_packets: None,
+                    tx_packets: None,
+                    tx_retries: None,
+                    tx_failed: None,
+                    rx_dropped: None,
+                    rx_duration: None,
+                    tx_duration: None,
+                },
+            },
+        }
+    }
+
     #[cfg(test)]
     pub(super) const fn fail_next(&mut self) {
         self.fail_next = true;
@@ -140,7 +272,11 @@ impl Device {
     const fn report(view: InterfaceView, generation: u32) -> replies::Interface<'static> {
         replies::Interface {
             view,
-            name: None,
+            name: if view.spec.ifindex.is_some() {
+                Some(b"lo")
+            } else {
+                None
+            },
             generation,
             four_addr: false,
             radio_mask: 1,
@@ -183,6 +319,8 @@ impl Policy for Device {
                 | u::NL80211_CMD_GET_INTERFACE
                 | u::NL80211_CMD_NEW_INTERFACE
                 | u::NL80211_CMD_DEL_INTERFACE
+                | u::NL80211_CMD_GET_REG
+                | u::NL80211_CMD_GET_STATION
         )
     }
     fn limits(&self, _: WiphyId) -> Limits<'_> {
@@ -217,6 +355,25 @@ impl<B> Control<Profile, B> for Device {
             return Err(Error::NO_DEVICE);
         }
         match request.command().operation {
+            Operation::GetStation(target, mac) if self.station == Some(target.id()) => {
+                let peer = self
+                    .peers
+                    .iter()
+                    .flatten()
+                    .find(|p| p.address == mac)
+                    .ok_or(Error::NO_ENTRY)?;
+                Ok(Accepted::Respond(Response::Reply(
+                    self.station_info(target.interface, *peer)
+                        .encode(false, request.output)?,
+                )))
+            }
+            Operation::GetReg(_) => {
+                let domain = <Self as Control<Profile, B>>::regulatory_domain(self)?
+                    .ok_or(Error::NO_DEVICE)?;
+                Ok(Accepted::Respond(Response::Reply(
+                    domain.encode(replies::RegReply::Single, request.output)?,
+                )))
+            }
             Operation::NewInterface(wiphy, cfg) if cfg.role == Role::P2pDevice => {
                 let slot = self
                     .records
@@ -319,6 +476,19 @@ impl<B> Control<Profile, B> for Device {
             }
         }
     }
+    fn regulatory_revision(&self) -> Option<u64> {
+        self.regulatory
+            .filter(|d| matches!(d.scope, replies::RegScope::Global { .. }))
+            .map(|_| self.regulatory_revision)
+    }
+    fn regulatory_domain(&self) -> dispatch::Result<Option<replies::RegDomain<'_>>> {
+        Ok(self.regulatory.map(|domain| replies::RegDomain {
+            alpha2: domain.alpha2,
+            scope: domain.scope,
+            rules: &RULES,
+            dfs_region: wireless_cfg80211::regulatory::DfsRegion::Unset,
+        }))
+    }
     fn socket_closed(&mut self, registry: &mut Registry<'_, Profile>, socket: Socket) {
         self.close_matching(registry, |r| r.socket == Some(socket));
     }
@@ -354,6 +524,28 @@ impl<B> Frontend<Profile, B> for Device {
         _: u64,
     ) -> dispatch::Result<Option<replies::ScanResult<'_>>> {
         Err(Error::UNSUPPORTED)
+    }
+    fn station_revision(&self, view: InterfaceView) -> Option<u64> {
+        (self.station == Some(view.id)).then_some(self.station_revision)
+    }
+    fn next_station(
+        &self,
+        view: InterfaceView,
+        after: Option<NonZeroU64>,
+    ) -> dispatch::Result<Option<StationRecord<'_>>> {
+        if self.station != Some(view.id) {
+            return Err(Error::UNSUPPORTED);
+        }
+        Ok(self
+            .peers
+            .iter()
+            .flatten()
+            .filter(|p| after.is_none_or(|id| p.id > id))
+            .min_by_key(|p| p.id)
+            .map(|p| StationRecord {
+                incarnation: p.id,
+                report: self.station_info(view, *p),
+            }))
     }
     fn close(&mut self, registry: &mut Registry<'_, Profile>, _: WiphyId) {
         self.closing = true;

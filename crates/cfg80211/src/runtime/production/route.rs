@@ -19,10 +19,10 @@ pub(super) const fn destination(op: &Operation<'_>) -> Destination {
     use Operation::{
         AbortScan, Associate, Authenticate, AuthenticateLocal, CancelFrame, ChannelSwitch, Connect,
         ControlPort, Deauthenticate, DeleteInterface, DeleteStation, Disassociate, Disconnect,
-        DumpInterfaces, DumpWiphy, ExternalAuth, Frame, GetInterface, GetPowerSave, GetReg,
-        GetScan, GetStation, GetWiphy, Key, MoveWiphy, NewInterface, NewStation, ProtocolFeatures,
-        RegisterFrame, RequestReg, SetBeacon, SetChannel, SetInterface, SetPowerSave, SetReg,
-        SetStation, SetWiphy, StartAp, StopAp, TriggerScan,
+        DumpInterfaces, DumpReg, DumpStations, DumpWiphy, ExternalAuth, Frame, GetInterface,
+        GetPowerSave, GetReg, GetScan, GetStation, GetWiphy, Key, MoveWiphy, NewInterface,
+        NewStation, ProtocolFeatures, RegisterFrame, RequestReg, SetBeacon, SetChannel,
+        SetInterface, SetPowerSave, SetReg, SetStation, SetWiphy, StartAp, StopAp, TriggerScan,
     };
     const fn target(t: Target) -> Destination {
         Frontend(t.id().wiphy())
@@ -32,6 +32,8 @@ pub(super) const fn destination(op: &Operation<'_>) -> Destination {
         | GetInterface(_)
         | DumpWiphy { .. }
         | DumpInterfaces(_)
+        | DumpReg
+        | DumpStations(_)
         | GetScan(_)
         | ProtocolFeatures => Core,
         NewInterface(id, _) | SetWiphy(id, _, _) | MoveWiphy(id, _) | GetReg(Some(id)) => {

@@ -374,6 +374,7 @@ struct Moving {
 #[derive(Debug)]
 pub struct Wiphy<P> {
     id: WiphyId,
+    published: u64,
     namespace: Namespace,
     profile: P,
     phase: Phase,
@@ -386,6 +387,7 @@ pub struct Wiphy<P> {
 #[derive(Debug)]
 pub struct Interface {
     id: InterfaceId,
+    published: u64,
     spec: InterfaceSpec,
     phase: Phase,
     activity: Activity,
@@ -677,6 +679,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         };
         self.wiphys[slot.index()] = Some(Wiphy {
             id,
+            published: 0,
             namespace,
             profile,
             phase: Phase::Reserved,
@@ -697,6 +700,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             return Err(Error::State);
         }
         w.phase = Phase::Live;
+        w.published = self.generations.revision.saturating_add(1);
         self.discovery_changed();
         Ok(())
     }
@@ -746,6 +750,18 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             .map(|w| w.id)
     }
 
+    /// Global regulatory-only list, with the original newest-first
+    /// registration order (Linux inserts at the head of the rdev list).
+    /// The nonzero increasing traversal key is valid only for this exact
+    /// discovery revision. Never use this for namespace-local discovery.
+    pub fn regulatory_wiphys(&self) -> impl Iterator<Item = (u64, WiphyId)> + '_ {
+        self.wiphys
+            .iter()
+            .flatten()
+            .filter(|w| w.phase == Phase::Live && w.moving.is_none())
+            .map(|w| (u64::MAX - w.published + 1, w.id))
+    }
+
     fn index_taken(&self, ns: Namespace, index: NonZeroU32, except: Option<InterfaceId>) -> bool {
         self.interfaces.iter().flatten().any(|i| {
             if Some(i.id) == except {
@@ -792,6 +808,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         w.next_interface = local.get();
         self.interfaces[slot.index()] = Some(Interface {
             id,
+            published: 0,
             spec,
             phase: Phase::Reserved,
             activity: Activity::Down,
@@ -814,6 +831,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
             return Err(Error::State);
         }
         i.phase = Phase::Live;
+        i.published = self.generations.revision.saturating_add(1);
         self.discovery_changed();
         Ok(())
     }
@@ -869,6 +887,42 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
                         .is_none_or(|idx| i.spec.ifindex == Some(idx))
             })
             .map(|i| self.view(i))
+            .ok_or(Error::NotFound)
+    }
+
+    /// Legacy station dump uses the original wdev-list selector: an
+    /// explicit WDEV restricts the PHY, and either matching ifindex or
+    /// WDEV identifies the first entry in newest-first registration order.
+    /// WIPHY alone is not an interface selector.
+    /// # Errors
+    /// Missing selector or no namespace-visible matching wdev.
+    pub fn legacy_station_view(
+        &self,
+        ns: Namespace,
+        ifindex: Option<u32>,
+        wdev: Option<u64>,
+    ) -> Result<InterfaceView, Error> {
+        if ifindex.is_none() && wdev.is_none() {
+            return Err(Error::Invalid);
+        }
+        self.interfaces
+            .iter()
+            .flatten()
+            .filter_map(|i| {
+                let w = self.open_wiphy(i.id.wiphy).ok()?;
+                if i.phase != Phase::Live
+                    || w.namespace != ns
+                    || wdev.is_some_and(|id| id >> 32 != u64::from(w.id.index()))
+                {
+                    return None;
+                }
+                let matches_index = ifindex
+                    .is_some_and(|idx| i.spec.ifindex.is_some_and(|actual| actual.get() == idx));
+                let matches_wdev = wdev == Some(i.id.wire().get());
+                (matches_index || matches_wdev).then_some((w.published, i.published, i))
+            })
+            .max_by_key(|(phy, interface, _)| (*phy, *interface))
+            .map(|(_, _, i)| self.view(i))
             .ok_or(Error::NotFound)
     }
 
