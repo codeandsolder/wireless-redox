@@ -27,6 +27,7 @@ pub mod rx_fragments;
 pub mod rx_security;
 
 pub mod tx_ba;
+pub mod tx_mode;
 pub mod tx_scheduler;
 
 pub mod clock_correlation;

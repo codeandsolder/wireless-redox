@@ -50,7 +50,7 @@ const RATE: Rate = Rate {
     nss: Some(nz32(2)),
     gi_ns: Some(nz32(800)),
     width_mhz: Some(nz32(80)),
-    allocation: Some(Allocation::Channel(nz32(80))),
+    allocation: Some(Allocation::Full(wireless_ieee80211::phy::Bandwidth::M80)),
     mode: Some(Mode::Su),
     ldpc: Some(true),
     stbc: Some(false),
@@ -495,10 +495,7 @@ fn malformed_rate_geometry() {
             ..RATE
         },
         Rate {
-            allocation: Some(Allocation::Ru {
-                primary: nz32(26),
-                secondary: Some(nz32(52)),
-            }),
+            allocation: Some(Allocation::Ru(wireless_ieee80211::phy::Ru::R52Plus26)),
             ..RATE
         },
     ] {

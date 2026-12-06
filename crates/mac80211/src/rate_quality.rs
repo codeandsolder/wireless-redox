@@ -58,19 +58,9 @@ pub enum Mode {
     Trigger,
 }
 
-/// Observed allocation, not permission to transmit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Allocation {
-    /// Full channel width in MHz.
-    Channel(NonZeroU32),
-    /// RU shape in tones. Distinct multi-RU shapes must not alias.
-    Ru {
-        /// First RU size in tones (largest component first).
-        primary: NonZeroU32,
-        /// Additional RU component in tones, if present.
-        secondary: Option<NonZeroU32>,
-    },
-}
+/// Shared exact PHY allocation shape, including multi-RU and punctured channels.
+/// Observation is not permission to transmit or proof of the actual RU position.
+pub use wireless_ieee80211::phy::Allocation;
 
 /// Preamble format when reported.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,7 +123,7 @@ impl Rate {
     /// Reject mismatched index namespaces and impossible per-stream MCS.
     /// Full PHY legality remains with capability and PHY geometry owners.
     #[must_use = "retain the qualified rate-quality result"]
-    pub const fn valid(self) -> bool {
+    pub fn valid(self) -> bool {
         if !matches!(
             (self.phy, self.format),
             (_, None)
@@ -148,8 +138,13 @@ impl Rate {
                     Some(Format::HeSu | Format::HeExtended | Format::HeMu | Format::HeTrigger)
                 )
                 | (Phy::Eht, Some(Format::EhtMu | Format::EhtTrigger))
-        ) || matches!(self.allocation, Some(Allocation::Ru { primary, secondary: Some(secondary) }) if primary.get() < secondary.get())
-        {
+        ) || self.allocation.is_some_and(|allocation| match allocation {
+            Allocation::Full(_) => false,
+            _ => {
+                !matches!(self.phy, Phy::He | Phy::Eht)
+                    || allocation.tones(self.phy == Phy::Eht).is_err()
+            }
+        }) {
             return false;
         }
         match (self.phy, self.index) {
@@ -224,7 +219,7 @@ pub struct Key {
 impl Key {
     /// Structural measurement-domain validation, not RF admission.
     #[must_use = "retain the qualified rate-quality result"]
-    pub const fn valid(self) -> bool {
+    pub fn valid(self) -> bool {
         self.rate.valid()
             && self.scope.peer.is_some()
             && self.scope.interface.is_some()
