@@ -460,8 +460,11 @@ managed preprocessing failure above. A second minimal reproducer is
 managed Clang with -Wpacked -x c -E - on stdin: the wrapper rejects
 the query, causing objtool to select deprecated libelf symbols and fail
 -Werror. The plain preprocessing query exposes the modern symbols.
-Both reproductions are recorded under sccache-deduplicated #802. The cross-version host comparison is
-supplementary evidence, not a substitute for the identical-kernel gate.
-No physical radio is involved in these results; association, AP operation,
-throughput, latency, memory, recovery and same-firmware same-config A/B
-qualification remain separate device-dependent acceptance criteria.
+Both reproductions are recorded under sccache-deduplicated #802. The
+cross-version host comparison is supplementary evidence, not a substitute
+for identical-kernel acceptance (#247). Complete target kernel/module
+modpost remains tracked by #1. No physical radio is involved in these
+results; association, AP operation, throughput, latency, memory, recovery
+and same-firmware same-config A/B remain separate device-dependent
+acceptance criteria (#246). Publication of the harness closes only the
+implementation scope of #197, not these three acceptance gates.
