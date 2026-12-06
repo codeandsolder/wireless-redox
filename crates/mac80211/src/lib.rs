@@ -6,6 +6,7 @@
 #![deny(missing_docs)]
 
 pub mod ap;
+pub mod beamforming;
 pub mod bip;
 pub mod crypto;
 pub mod link_policy;
