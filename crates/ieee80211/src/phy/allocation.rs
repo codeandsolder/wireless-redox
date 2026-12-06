@@ -33,8 +33,9 @@ impl Bandwidth {
     }
 }
 
-/// Exact Linux EHT operating-channel puncturing table. The bitmap's least
-/// significant bit is the lowest 20 MHz; the primary must remain active.
+/// Exact Linux EHT operating-channel puncturing table.
+///
+/// The bitmap's least significant bit is the lowest 20 MHz; the primary must remain active.
 /// A valid operating mask alone is not proof of actual PPDU allocation.
 #[must_use = "reject invalid puncturing masks"]
 pub fn valid_puncturing(width: Bandwidth, primary: u32, mask: u16) -> bool {
@@ -156,8 +157,9 @@ impl Ru {
     }
 }
 
-/// Nominal full bandwidth or actual reported user allocation. A punctured
-/// full-band PPDU uses its exact constituent 80/40/20 MHz resource tones;
+/// Nominal full bandwidth or actual reported user allocation.
+///
+/// A punctured full-band PPDU uses its exact constituent 80/40/20 MHz resource tones;
 /// it does not scale the rate by a percentage of the nominal bandwidth.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Allocation {

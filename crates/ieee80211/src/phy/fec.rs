@@ -15,6 +15,7 @@ pub struct LdpcPlan {
     codewords: u32,
     codeword_bits: u16,
     information: u32,
+    shortened: u32,
     available: u32,
     rate: Ratio,
 }
@@ -56,6 +57,7 @@ impl LdpcPlan {
             codewords: u32::try_from(words).map_err(|_| Error::Length)?,
             codeword_bits: length,
             information,
+            shortened: u32::try_from(total * n / d - info).map_err(|_| Error::Length)?,
             available,
             rate,
         })
@@ -92,9 +94,7 @@ impl LdpcPlan {
     /// Shortened systematic bits, not transmitted.
     #[must_use = "use the shortening count"]
     pub const fn shortened(self) -> u32 {
-        ((self.total() as u64 * self.rate.numerator() as u64) / self.rate.denominator() as u64)
-            as u32
-            - self.information
+        self.shortened
     }
 
     /// Punctured parity bits, not transmitted.
@@ -165,6 +165,77 @@ impl Boundary {
     #[must_use = "use the actual padding factor"]
     pub const fn factor(self) -> u8 {
         self.factor
+    }
+
+    /// Smallest whole-symbol/pre-FEC boundary with the requested coded
+    /// capacity. The PHY-qualified full and short coded budgets must
+    /// already exclude any fixed reserved bits.
+    ///
+    /// # Errors
+    /// Invalid geometry or overflow.
+    pub fn minimum(required: u32, full: u32, short: u32, stbc: bool) -> Result<Self, Error> {
+        if required == 0 || full == 0 || short == 0 || short > full / 3 {
+            return Err(Error::Invalid);
+        }
+        let group = if stbc { 2_u64 } else { 1 };
+        let full_group = u64::from(full) * group;
+        let groups = u64::from(required).div_ceil(full_group);
+        let excess = u64::from(required) - (groups - 1) * full_group;
+        let factor = excess.div_ceil(u64::from(short) * group).min(4);
+        Self::new(
+            u32::try_from(groups * group).map_err(|_| Error::Length)?,
+            u8::try_from(factor).map_err(|_| Error::Length)?,
+        )
+    }
+
+    /// Smallest boundary for an information-bit budget and exact code rate.
+    /// Used for initial pre-FEC sizing before common MU/TB padding or the
+    /// additional LDPC segment. Any format-specific fixed pad bits must be
+    /// accounted for in the qualified inputs, not inferred from the rate.
+    ///
+    /// # Errors
+    /// Invalid rate, geometry or overflow.
+    pub fn for_information(
+        information: u32,
+        rate: Ratio,
+        full: u32,
+        short: u32,
+        stbc: bool,
+    ) -> Result<Self, Error> {
+        if rate.numerator() == 0 || rate.numerator() > rate.denominator() {
+            return Err(Error::Invalid);
+        }
+        let coded = (u64::from(information) * u64::from(rate.denominator()))
+            .div_ceil(u64::from(rate.numerator()));
+        Self::minimum(
+            u32::try_from(coded).map_err(|_| Error::Length)?,
+            full,
+            short,
+            stbc,
+        )
+    }
+
+    /// Information bits that fit at this boundary, before any separately
+    /// qualified fixed padding or alignment. Fractional capacity is rounded
+    /// down only at the complete boundary.
+    ///
+    /// # Errors
+    /// Invalid rate, geometry or overflow.
+    pub fn information_bits(
+        self,
+        rate: Ratio,
+        full: u32,
+        short: u32,
+        stbc: bool,
+    ) -> Result<u32, Error> {
+        if rate.numerator() == 0 || rate.numerator() > rate.denominator() {
+            return Err(Error::Invalid);
+        }
+        let coded = self.coded_bits(full, short, stbc)?;
+        u32::try_from(
+            u64::from(coded) * u64::from(rate.numerator()) / u64::from(rate.denominator()),
+        )
+        .map_err(|_| Error::Length)
     }
 
     /// Advance by one LDPC segment, adding a whole STBC group only when
