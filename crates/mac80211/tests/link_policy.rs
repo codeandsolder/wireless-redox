@@ -75,7 +75,7 @@ fn params() -> Policy {
         },
     }
 }
-fn metrics(rate: u64) -> Metrics {
+const fn metrics(rate: u64) -> Metrics {
     Metrics {
         goodput_bps: Some(rate),
         p99_delay_us: Some(0),
@@ -289,7 +289,7 @@ fn directional_conflicts_and_ordering_gates_exhaustive() -> Test {
                     Some(1)
                 } else if ordering & 1 != 0 && tx & 2 == 0 {
                     Some(0)
-                } else if ordering & 4 != 0 && (tx | rx) & 3 == 0 {
+                } else if ordering & 4 != 0 && (tx | rx).trailing_zeros() >= 2 {
                     Some(2)
                 } else {
                     None
@@ -487,7 +487,7 @@ fn clock_wrap_foreign_deadline_and_retired_current_are_handled() -> Test {
     Ok(())
 }
 
-fn scan_request() -> scan::Request {
+const fn scan_request() -> scan::Request {
     scan::Request {
         id: nz(1),
         requested: stamp(0),
@@ -541,6 +541,22 @@ fn scans_defer_load_only_until_slack_and_never_override_armed_or_service() -> Te
     assert_eq!(
         scan::advise(request, stamp(5000), G::Forbidden, &[]),
         Ok(D::Blocked(R::Radio))
+    );
+    let reserved = scan::Demand {
+        queued_bytes: 0,
+        ..demand(C::Interrupted, P::BoundedUs(999))?
+    };
+    assert_eq!(
+        scan::advise(request, stamp(9000), G::Ready, &[reserved]),
+        Ok(D::Blocked(R::Service))
+    );
+    let idle = scan::Demand {
+        queued_bytes: 0,
+        ..load
+    };
+    assert_eq!(
+        scan::advise(request, stamp(1000), G::Ready, &[idle]),
+        Ok(D::Start { forced: false })
     );
     let constrained = demand(C::Interrupted, P::BoundedUs(999))?;
     assert_eq!(

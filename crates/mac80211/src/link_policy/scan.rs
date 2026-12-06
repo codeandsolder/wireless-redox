@@ -43,7 +43,8 @@ pub struct Demand {
     pub queued_bytes: u64,
     /// Qualified path continuity during the proposed scan.
     pub continuity: Continuity,
-    /// Qualified service slack, not a nominal PHY-rate estimate.
+    /// Qualified service slack, including known upcoming service obligations.
+    /// A bounded/unknown obligation can constrain absence even with no backlog.
     pub pause: Pause,
 }
 
@@ -140,14 +141,14 @@ pub fn advise(request: Request, now: Stamp, gate: Gate, demands: &[Demand]) -> R
     }
     let mut soft_load = false;
     for demand in demands {
-        if demand.queued_bytes == 0 || demand.continuity != Continuity::Interrupted {
+        if demand.continuity != Continuity::Interrupted {
             continue;
         }
         match demand.pause {
             Pause::Unknown => return Ok(defer(Reason::Service)),
             Pause::BoundedUs(limit) if duration > limit => return Ok(defer(Reason::Service)),
             Pause::BoundedUs(_) => {}
-            Pause::BestEffort => soft_load = true,
+            Pause::BestEffort => soft_load |= demand.queued_bytes != 0,
         }
     }
     if soft_load && age_us < request.max_deferral_us && slack != 0 {

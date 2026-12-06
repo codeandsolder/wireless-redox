@@ -4,7 +4,7 @@
 //! No permission, packet, sequence, BA, key or RF resource is allocated here.
 //! The caller serializes the snapshot with the existing owners, consumes
 //! qualified directional TTLM and exact inventory/residency evidence, and
-//! obtains fresh actual permits before publication. A prepare suggestion
+//! obtains fresh actual permits before publication or activation. A prepare suggestion
 //! is not a TX permit. Never migrate already published traffic.
 
 mod cost;
@@ -141,6 +141,7 @@ pub struct Snapshot<'a> {
     /// Actual activity and armed reservations.
     pub activity: Activity,
     /// Exact current links (including any retained retiring resources).
+    /// Use caller-owned scratch/arena storage, not a large kernel stack array.
     pub links: &'a [Option<Link>; LINK_COUNT],
     /// Current committed selection if still retained.
     pub current: Option<Current>,
