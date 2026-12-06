@@ -637,3 +637,92 @@ fn actual_ifindex_binding_is_hidden_exact_and_retained_until_drain() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn wiphy_rename_reserves_both_names_and_fences_retirement() -> Result<(), Error> {
+    let c = combo(2, 1)?;
+    let combos = [c];
+    let radios_a = [radio(RADIO, &combos)];
+    let radios_b = [radio(nz(2)?, &combos)];
+    let mut authority = authority()?;
+    let mut r = authority.registry();
+    let a = register(&mut r, NS, profile(&radios_a, &combos))?;
+    let b = register(&mut r, nz(2)?, profile(&radios_b, &combos))?;
+    assert_eq!(r.wiphy_name(a)?.bytes(), b"phy0");
+    assert_eq!(r.wiphy_name(b)?.bytes(), b"phy1");
+    assert_eq!(r.begin_rename(a, b"phy0"), Ok(None));
+    let before = r.discovery_revision();
+    for invalid in [
+        b"phy1".as_slice(),
+        b"phy99",
+        b"",
+        b".",
+        b"..",
+        b"a/b",
+        b"a\0b",
+        b"a\nb",
+        &[b'x'; 65],
+    ] {
+        assert_eq!(r.begin_rename(a, invalid), Err(Error::Invalid));
+    }
+    assert_eq!(r.discovery_revision(), before);
+    let first = r.begin_rename(a, b"radio-main")?.ok_or(Error::State)?;
+    assert_eq!(first.original().c_bytes(), b"phy0\0");
+    assert_eq!(first.target().c_bytes(), b"radio-main\0");
+    assert_eq!(r.wiphy_name(a), Err(Error::Busy));
+    assert_eq!(r.begin_rename(a, b"other"), Err(Error::Busy));
+    assert_eq!(r.begin_rename(b, b"radio-main"), Err(Error::Invalid));
+    assert_eq!(r.begin_rename(b, b"phy0"), Err(Error::Invalid));
+    assert_eq!(r.close_wiphy(a), Err(Error::Busy));
+    assert_eq!(r.begin_move(a, nz(3)?), Err(Error::Busy));
+    r.finish_rename(first, false)?;
+    assert_eq!(r.wiphy_name(a)?.bytes(), b"phy0");
+    let second = r.begin_rename(a, b"radio-main")?.ok_or(Error::State)?;
+    assert_ne!(first, second);
+    assert_eq!(r.finish_rename(first, true), Err(Error::Stale));
+    r.finish_rename(second, true)?;
+    assert_eq!(r.begin_rename(a, b"other"), Err(Error::Busy));
+    assert_eq!(r.close_wiphy(a), Err(Error::Busy));
+    assert_eq!(r.finish_rename(second, true), Err(Error::Stale));
+    r.complete_rename_notification(second)?;
+    assert_eq!(r.wiphy_name(a)?.bytes(), b"radio-main");
+    assert_eq!(r.begin_rename(b, b"radio-main"), Err(Error::Invalid));
+    let third = r.begin_rename(a, b"phy00")?.ok_or(Error::State)?;
+    r.finish_rename(third, true)?;
+    assert_eq!(r.begin_rename(b, b"radio-main"), Err(Error::Invalid));
+    r.complete_rename_notification(third)?;
+    let fourth = r.begin_rename(b, b"radio-main")?.ok_or(Error::State)?;
+    r.finish_rename(fourth, true)?;
+    r.complete_rename_notification(fourth)?;
+    assert_eq!(r.wiphy_name(b)?.bytes(), b"radio-main");
+    r.close_wiphy(a)?;
+    assert_eq!(r.begin_rename(a, b"retired"), Err(Error::State));
+    let _ = r.retire_wiphy_drained(a)?;
+    assert_eq!(r.wiphy_name(a), Err(Error::Stale));
+    Ok(())
+}
+
+#[test]
+fn reserved_wiphy_name_is_global_and_survives_cancel() -> Result<(), Error> {
+    let c = combo(2, 1)?;
+    let combos = [c];
+    let radios_a = [radio(RADIO, &combos)];
+    let radios_b = [radio(nz(2)?, &combos)];
+    let mut authority = authority()?;
+    let mut r = authority.registry();
+    let a = r
+        .reserve_wiphy(NS, profile(&radios_a, &combos))
+        .map_err(|(e, _)| e)?;
+    let b = r
+        .reserve_wiphy(nz(2)?, profile(&radios_b, &combos))
+        .map_err(|(e, _)| e)?;
+    let name = [b'x'; 64];
+    r.name_reserved_wiphy(a, &name)?;
+    assert_eq!(r.wiphy_name(a)?.bytes(), name);
+    assert_eq!(r.name_reserved_wiphy(b, &name), Err(Error::Invalid));
+    let _ = r.cancel_wiphy(a)?;
+    r.name_reserved_wiphy(b, &name)?;
+    r.publish_wiphy(b)?;
+    assert_eq!(r.name_reserved_wiphy(b, b"new"), Err(Error::State));
+    Ok(())
+}

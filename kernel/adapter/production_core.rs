@@ -11,7 +11,10 @@ use super::{
     genl,
     wireless_core::{self, Arena},
 };
-use core::num::{NonZeroU32, NonZeroU64};
+use core::{
+    num::{NonZeroU32, NonZeroU64},
+    ptr::NonNull,
+};
 use kernel::{
     alloc::{KBox, flags::GFP_KERNEL},
     prelude::*,
@@ -20,11 +23,32 @@ use kernel::{
 };
 use wireless_cfg80211::{
     dispatch::{self, DiscoveryNetdev, Socket, replies},
-    inventory::{Generations, Namespace, ProfileSource, Registry, WiphyId},
+    inventory::{Generations, Namespace, Phase, ProfileSource, Registry, Rename, WiphyId},
     runtime::production::{
-        self as native, Accepted, Control, DeviceSlot, DumpProgress, Frontend, Response, WorkSlot,
+        self as native, Control, DeviceSlot, DispatchResult, DumpProgress, Frontend, Response,
+        WorkSlot,
     },
 };
+
+#[path = "native_wiphy.rs"]
+pub(crate) mod native_wiphy;
+
+// Physical projection only: all names, identities and logical phases are
+// owned by the original inventory. Transient slots fence external calls.
+enum Projection {
+    Adding(WiphyId),
+    Registered(Arc<native_wiphy::Registered>),
+    Removing(WiphyId),
+    Detached(WiphyId),
+}
+impl Projection {
+    fn id(&self) -> WiphyId {
+        match self {
+            Self::Adding(id) | Self::Removing(id) | Self::Detached(id) => *id,
+            Self::Registered(phy) => phy.id(),
+        }
+    }
+}
 
 type Router<F, G> = native::Router<F, G, Arena<DeviceSlot<F>>, Arena<WorkSlot>>;
 
@@ -46,6 +70,7 @@ pub(crate) struct Capacities {
 struct State<P, F, G> {
     inventory: wireless_core::Inventory<P>,
     router: Router<F, G>,
+    projections: Arena<Option<Projection>>,
 }
 
 type Shared<P, F, G> = Arc<Mutex<State<P, F, G>>>;
@@ -55,6 +80,7 @@ type Shared<P, F, G> = Arc<Mutex<State<P, F, G>>>;
 /// lifetime guard. No independent per-device registration is permitted.
 pub(crate) struct Core<P, F, G> {
     state: Shared<P, F, G>,
+    class: Arc<native_wiphy::Class>,
     reply_bytes: usize,
 }
 
@@ -62,6 +88,7 @@ impl<P, F, G> Clone for Core<P, F, G> {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
+            class: self.class.clone(),
             reply_bytes: self.reply_bytes,
         }
     }
@@ -108,12 +135,17 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
             Arena::allocate(capacity.work, || WorkSlot::EMPTY)?,
         )
         .map_err(|(e, _, _, _)| errno(e))?;
-        let state = State { inventory, router };
+        let state = State {
+            inventory,
+            router,
+            projections: Arena::allocate(capacity.inventory.0, || None)?,
+        };
         Ok(Self {
             state: Arc::pin_init(
                 kernel::new_mutex!(state, "wireless-production-core"),
                 GFP_KERNEL,
             )?,
+            class: native_wiphy::Class::register()?,
             reply_bytes: capacity.reply_bytes,
         })
     }
@@ -132,7 +164,9 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         frontend: F,
     ) -> core::result::Result<WiphyId, (dispatch::Error, P, F)> {
         let mut state = self.state.lock();
-        let State { inventory, router } = &mut *state;
+        let State {
+            inventory, router, ..
+        } = &mut *state;
         router.reserve(&mut inventory.registry(), net.id(), profile, frontend)
     }
 
@@ -147,14 +181,28 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
 
     pub(crate) fn publish(&self, id: WiphyId) -> dispatch::Result<()> {
         let mut state = self.state.lock();
-        let State { inventory, router } = &mut *state;
+        if !state
+            .projections
+            .iter()
+            .any(|slot| matches!(slot, Some(Projection::Registered(phy)) if phy.id() == id))
+        {
+            return Err(dispatch::Error::NO_DEVICE);
+        }
+        let State {
+            inventory, router, ..
+        } = &mut *state;
         router.publish(&mut inventory.registry(), id)
     }
 
     pub(crate) fn cancel(&self, id: WiphyId) -> dispatch::Result<(P, F)> {
+        self.detach_wiphy(id, Phase::Reserved)?;
         let mut state = self.state.lock();
-        let State { inventory, router } = &mut *state;
-        router.cancel(&mut inventory.registry(), id)
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        let result = router.cancel(&mut inventory.registry(), id)?;
+        Self::clear_detached(&mut state.projections, id);
+        Ok(result)
     }
 
     /// Existing hardware ingress, netdev and control owners use this
@@ -166,7 +214,9 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
     ) -> dispatch::Result<T> {
         let mut state = self.state.lock();
-        let State { inventory, router } = &mut *state;
+        let State {
+            inventory, router, ..
+        } = &mut *state;
         router.with_live(&mut inventory.registry(), id, operation)
     }
 
@@ -178,7 +228,9 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
     ) -> dispatch::Result<T> {
         let mut state = self.state.lock();
-        let State { inventory, router } = &mut *state;
+        let State {
+            inventory, router, ..
+        } = &mut *state;
         router.with_terminal(&mut inventory.registry(), id, operation)
     }
 
@@ -209,7 +261,9 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         })?;
         let work = {
             let mut state = self.state.lock();
-            let State { inventory, router } = &mut *state;
+            let State {
+                inventory, router, ..
+            } = &mut *state;
             router.reserve_event(
                 &mut inventory.registry(),
                 id,
@@ -242,7 +296,9 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         finish: impl FnOnce(&mut F, &mut Registry<'_, P>, R, dispatch::Result<()>) -> T,
     ) -> dispatch::Result<T> {
         let mut state = self.state.lock();
-        let State { inventory, router } = &mut *state;
+        let State {
+            inventory, router, ..
+        } = &mut *state;
         router.finish_event(
             &mut inventory.registry(),
             pending,
@@ -255,21 +311,36 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
     }
 
     pub(crate) fn empty(&self) -> bool {
-        self.state.lock().router.empty()
+        let state = self.state.lock();
+        state.router.empty() && state.projections.iter().all(Option::is_none)
     }
 }
 
 impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> Core<P, F, G> {
     pub(crate) fn close(&self, id: WiphyId) -> dispatch::Result<()> {
         let mut state = self.state.lock();
-        let State { inventory, router } = &mut *state;
+        let State {
+            inventory, router, ..
+        } = &mut *state;
         router.close::<P, genl::RequestBuffer>(&mut inventory.registry(), id)
     }
 
     pub(crate) fn retire(&self, id: WiphyId) -> dispatch::Result<(P, F)> {
+        {
+            let mut state = self.state.lock();
+            let State {
+                inventory, router, ..
+            } = &mut *state;
+            router.retirement_ready::<P, genl::RequestBuffer>(&inventory.registry(), id)?;
+        }
+        self.detach_wiphy(id, Phase::Closing)?;
         let mut state = self.state.lock();
-        let State { inventory, router } = &mut *state;
-        router.retire::<P, genl::RequestBuffer>(&mut inventory.registry(), id)
+        let State {
+            inventory, router, ..
+        } = &mut *state;
+        let result = router.retire::<P, genl::RequestBuffer>(&mut inventory.registry(), id)?;
+        Self::clear_detached(&mut state.projections, id);
+        Ok(result)
     }
 }
 
@@ -293,7 +364,9 @@ where
         loop {
             let result = {
                 let mut state = self.core.state.lock();
-                let State { inventory, router } = &mut *state;
+                let State {
+                    inventory, router, ..
+                } = &mut *state;
                 let registry = inventory.registry();
                 let encoding = writer.encoding(&mut self.output);
                 // Append copies into the already allocated original skb.
@@ -343,13 +416,79 @@ where
         output: replies::Encoding<'_>,
     ) -> dispatch::Result<native::Dispatched<F::Work>> {
         let mut state = self.core.state.lock();
-        let State { inventory, router } = &mut *state;
+        let State {
+            inventory, router, ..
+        } = &mut *state;
         router.dispatch(
             &mut inventory.registry(),
             input,
             &|namespace, ifindex| fallback(net, namespace, ifindex),
             output,
         )
+    }
+}
+
+impl<P, F, G> Handler<P, F, G>
+where
+    P: ProfileSource + Send + 'static,
+    F: Frontend<P, genl::RequestBuffer> + Send + 'static,
+    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+{
+    #[inline(never)]
+    fn execute_rename(
+        &self,
+        ticket: Rename,
+        request: &genl::Request<'_>,
+        net: &genl::Net,
+        input: native::Input<'_, genl::RequestBuffer>,
+        output: replies::Encoding<'_>,
+    ) -> dispatch::Result<native::Dispatched<F::Work>> {
+        // Like Linux, notification allocation is best effort. The physical
+        // name is committed only on successful device_rename.
+        let mut event_buffer = self.core.output().ok();
+        let result = self.core.wiphy(ticket.id()).and_then(|phy| {
+            phy.rename(ticket)
+                .map_err(|e| dispatch::Error::platform(e.to_errno()))
+        });
+        let (event, continuation) = {
+            let mut state = self.core.state.lock();
+            let State {
+                inventory, router, ..
+            } = &mut *state;
+            let mut registry = inventory.registry();
+            registry.finish_rename(ticket, result.is_ok())?;
+            result?;
+            let event = event_buffer.as_mut().and_then(|buffer| {
+                router
+                    .rename_event::<P, genl::RequestBuffer>(
+                        &registry,
+                        net.id(),
+                        ticket.id(),
+                        genl::standalone_encoding(buffer),
+                    )
+                    .ok()
+            });
+            let continuation = router.dispatch_after_rename(
+                &mut registry,
+                input,
+                &|ns, ifindex| fallback(net, ns, ifindex),
+                output,
+                ticket,
+            );
+            (event, continuation)
+        };
+        // Name notification is delivered even if remaining driver parameters
+        // fail, as in the pinned Linux SET_WIPHY handler.
+        if let (Some(event), Some(buffer)) = (event, event_buffer) {
+            let _ = request.publisher().notify(Some(net), event, &buffer);
+        }
+        self.core
+            .state
+            .lock()
+            .inventory
+            .registry()
+            .complete_rename_notification(ticket)?;
+        continuation
     }
 }
 
@@ -374,7 +513,7 @@ where
         let net = request.namespace();
         let mut retained = Some(buffer);
         let mut output = self.core.output().map_err(|_| dispatch::Error::NO_MEMORY)?;
-        let accepted = self.reserve_request(
+        let mut accepted = self.reserve_request(
             &net,
             native::Input {
                 transport,
@@ -385,15 +524,32 @@ where
             genl::standalone_encoding(&mut output),
         )?;
         request.warning(accepted.warning);
+        if let DispatchResult::Rename(ticket) = &accepted.result {
+            accepted = self.execute_rename(
+                *ticket,
+                request,
+                &net,
+                native::Input {
+                    transport,
+                    payload: request.payload(),
+                    retained: &mut retained,
+                    index: scratch.index_mut(),
+                },
+                genl::standalone_encoding(&mut output),
+            )?;
+        }
         // Any still-unclaimed request storage retires outside the lock.
         drop(retained);
         let response = match accepted.result {
-            Accepted::Respond(response) => response,
-            Accepted::Execute(work) => {
+            DispatchResult::Rename(_) => return Err(dispatch::Error::PROTOCOL),
+            DispatchResult::Respond(response) => response,
+            DispatchResult::Execute(work) => {
                 let mut result = Some(work.owner.execute(request.publisher()));
                 let response = {
                     let mut state = self.core.state.lock();
-                    let State { inventory, router } = &mut *state;
+                    let State {
+                        inventory, router, ..
+                    } = &mut *state;
                     router.complete::<P, genl::RequestBuffer>(
                         &mut inventory.registry(),
                         work.ticket,
@@ -424,7 +580,9 @@ where
         let output = self.core.output().map_err(|_| dispatch::Error::NO_MEMORY)?;
         let (position, warning) = {
             let mut state = self.core.state.lock();
-            let State { inventory, router } = &mut *state;
+            let State {
+                inventory, router, ..
+            } = &mut *state;
             router.start_dump::<P, genl::RequestBuffer>(
                 &inventory.registry(),
                 request.transport(),
@@ -447,7 +605,9 @@ where
 
     fn closed(&self, socket: Socket) {
         let mut state = self.core.state.lock();
-        let State { inventory, router } = &mut *state;
+        let State {
+            inventory, router, ..
+        } = &mut *state;
         router.socket_closed::<P, genl::RequestBuffer>(&mut inventory.registry(), socket);
     }
 }
@@ -505,5 +665,133 @@ where
         // Registered's destructor closes publication and joins the
         // generic-netlink and socket-release callbacks before releasing
         // its owner. Any cursor owns an independent Arc to closed state.
+    }
+}
+
+impl<P: ProfileSource, F, G> Core<P, F, G> {
+    /// Project the exact original private wiphy into the Linux device class.
+    /// No kernel device operation executes with the inventory lock held.
+    ///
+    /// SAFETY: parent is the actual live Linux physical device, retained
+    /// through registration. All calls execute outside RTNL and HIF locks.
+    pub(crate) unsafe fn attach_wiphy(
+        &self,
+        id: WiphyId,
+        net: &genl::Net,
+        parent: NonNull<c_void>,
+        name: Option<&[u8]>,
+        addresses: native_wiphy::Addresses<'_>,
+    ) -> dispatch::Result<()> {
+        let (slot, name) = {
+            let mut state = self.state.lock();
+            let State {
+                inventory,
+                projections,
+                ..
+            } = &mut *state;
+            let mut registry = inventory.registry();
+            registry.reserved_wiphy_name(net.id(), id)?;
+            if projections.iter().flatten().any(|p| p.id() == id) {
+                return Err(dispatch::Error::BUSY);
+            }
+            let slot = projections
+                .iter()
+                .position(Option::is_none)
+                .ok_or(dispatch::Error::NO_SPACE)?;
+            if let Some(name) = name {
+                registry.name_reserved_wiphy(id, name)?;
+            }
+            let name = registry.reserved_wiphy_name(net.id(), id)?;
+            projections[slot] = Some(Projection::Adding(id));
+            (slot, name)
+        };
+        // SAFETY: parent is the original live device and the pending
+        // slot holds the exact name/identity until this call returns.
+        let result = unsafe {
+            native_wiphy::Registered::register(self.class.clone(), net, parent, id, name, addresses)
+        };
+        let mut state = self.state.lock();
+        // Only this operation can replace the Adding slot. Cancel/retire
+        // refuse to remove a transition that has not joined.
+        match result {
+            Ok(phy) => {
+                state.projections[slot] = Some(Projection::Registered(phy));
+                Ok(())
+            }
+            Err(error) => {
+                state.projections[slot] = None;
+                Err(dispatch::Error::platform(error.to_errno()))
+            }
+        }
+    }
+
+    /// Retain the actual registered wiphy for a native netdev child.
+    /// A closed or retired inventory cannot admit a new child.
+    pub(crate) fn wiphy(&self, id: WiphyId) -> dispatch::Result<Arc<native_wiphy::Registered>> {
+        let mut state = self.state.lock();
+        if !state.inventory.registry().wiphy_live(id) {
+            return Err(dispatch::Error::NO_DEVICE);
+        }
+        state
+            .projections
+            .iter()
+            .find_map(|p| match p {
+                Some(Projection::Registered(phy)) if phy.id() == id => Some(phy.clone()),
+                _ => None,
+            })
+            .ok_or(dispatch::Error::NO_DEVICE)
+    }
+
+    fn detach_wiphy(&self, id: WiphyId, phase: Phase) -> dispatch::Result<()> {
+        let (slot, phy) = {
+            let mut state = self.state.lock();
+            let State {
+                inventory,
+                projections,
+                ..
+            } = &mut *state;
+            inventory.registry().wiphy_detachable(id, phase)?;
+            let Some(slot) = projections
+                .iter()
+                .position(|p| p.as_ref().is_some_and(|p| p.id() == id))
+            else {
+                let slot = projections
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(dispatch::Error::NO_SPACE)?;
+                projections[slot] = Some(Projection::Detached(id));
+                return Ok(());
+            };
+            let phy = match &projections[slot] {
+                Some(Projection::Registered(phy)) => phy.clone(),
+                Some(Projection::Detached(_)) => return Ok(()),
+                _ => return Err(dispatch::Error::BUSY),
+            };
+            projections[slot] = Some(Projection::Removing(id));
+            (slot, phy)
+        };
+        let result = phy.unregister();
+        let mut state = self.state.lock();
+        match result {
+            Ok(()) => {
+                // Keep both the canonical name and tombstone reserved until
+                // the original logical registration has joined retirement.
+                state.projections[slot] = Some(Projection::Detached(id));
+                Ok(())
+            }
+            Err(error) => {
+                state.projections[slot] = Some(Projection::Registered(phy));
+                Err(dispatch::Error::platform(error.to_errno()))
+            }
+        }
+    }
+
+    fn clear_detached(projections: &mut [Option<Projection>], id: WiphyId) {
+        if let Some(slot) = projections
+            .iter_mut()
+            .find(|p| matches!(p, Some(Projection::Detached(owner)) if *owner == id))
+        {
+            *slot = None;
+        }
     }
 }

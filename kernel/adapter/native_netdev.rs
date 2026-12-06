@@ -19,6 +19,7 @@ use wireless_cfg80211::{
 use super::{
     genl::Net,
     netdev::{Callbacks, Device, Endpoint, Lifecycle, Transmit},
+    production_core::native_wiphy,
 };
 
 unsafe extern "C" {
@@ -118,6 +119,7 @@ pub(crate) struct Registered<C: Transmit> {
     ifindex: NonZeroU32,
     registration: InterfaceRegistration,
     _notifier: Arc<Notifier>,
+    child: native_wiphy::Child,
 }
 
 // SAFETY: the endpoint Arc retains callback context, and all device access
@@ -136,7 +138,7 @@ impl<C: Transmit> Registered<C> {
     pub(crate) unsafe fn register(
         notifier: Arc<Notifier>,
         net: &Net,
-        parent: Option<NonNull<c_void>>,
+        phy: Arc<native_wiphy::Registered>,
         config: Config<'_>,
         tx: C,
         control: Arc<dyn Control>,
@@ -144,6 +146,10 @@ impl<C: Transmit> Registered<C> {
         if !config.registration.role.has_netdev() || config.registration.role == Role::Monitor {
             return Err(Error::from_errno(dispatch::Error::UNSUPPORTED.linux()));
         }
+        if phy.id() != config.id.wiphy() {
+            return Err(Error::from_errno(-116));
+        }
+        let mut child = native_wiphy::Registered::child(phy)?;
         let lifecycle: Arc<dyn Lifecycle> = Arc::new(
             Owner {
                 id: config.id,
@@ -164,7 +170,7 @@ impl<C: Transmit> Registered<C> {
         kernel::error::to_result(unsafe {
             wireless_redox_native_netdev_alloc(
                 net.raw().as_ptr(),
-                parent.map_or(core::ptr::null_mut(), NonNull::as_ptr),
+                child.parent().as_ptr(),
                 config.name.as_char_ptr(),
                 config.registration.address.as_ptr(),
                 matches!(
@@ -197,6 +203,13 @@ impl<C: Transmit> Registered<C> {
             unsafe { wireless_redox_native_netdev_unregister(raw) };
             return Err(EIO);
         };
+        // SAFETY: this exact netdev remains registered until the child guard is unlinked.
+        if let Err(error) = unsafe { child.link(device.0) } {
+            endpoint.remove();
+            // SAFETY: successful actual registration, still hidden from the inventory.
+            unsafe { wireless_redox_native_netdev_unregister(raw) };
+            return Err(error);
+        }
         Ok(Self {
             endpoint,
             device,
@@ -205,6 +218,7 @@ impl<C: Transmit> Registered<C> {
             ifindex,
             registration: config.registration,
             _notifier: notifier,
+            child,
         })
     }
 
@@ -246,6 +260,7 @@ impl<C: Transmit> Registered<C> {
 impl<C: Transmit> Drop for Registered<C> {
     fn drop(&mut self) {
         self.endpoint.remove();
+        self.child.unlink();
         // SAFETY: no host RX/TX admission or worker remains. The callback
         // Arc is retained through actual Linux unregister, including ndo_stop.
         unsafe { wireless_redox_native_netdev_unregister(self.device.0.as_ptr()) };
