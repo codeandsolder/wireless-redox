@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Normalize actual strace 7.3 send/receive byte dumps. Do not depend on
+# symbolic genl decoding, kernel-assigned family IDs, seq or port IDs.
+# The empty-namespace clients send small, synchronous requests. Record
+# complete payload bytes, request flags, solicited payloads and terminal
+# responses; omit only asynchronous notifications (seq=0) and MSG_PEEK.
+function fail(msg) {
+    print "client ABI " testcase ": " msg > "/dev/stderr"
+    failed=1
+    exit 1
+}
+function hex(s,  n,i,d) {
+    n=0
+    for(i=1;i<=length(s);i++) {
+        d=index("0123456789abcdef",tolower(substr(s,i,1)))-1
+        if(d<0) fail("invalid hex")
+        n=16*n+d
+    }
+    return n
+}
+function u16(p) { return byte[p]+256*byte[p+1] }
+function u32(p) { return u16(p)+65536*u16(p+2) }
+function signed32(p,  n) { n=u32(p); return n>=2147483648?n-4294967296:n }
+function payload(p,n,  s,i) {
+    s=""
+    for(i=p;i<p+n;i++) s=s sprintf("%02x",byte[i])
+    return s
+}
+function discover(p,n,  a,end,len,kind,name,id) {
+    if(n<20 || byte[p+16]!=1) return
+    a=p+20;end=p+n;name="";id=0
+    while(a+4<=end) {
+        len=u16(a);kind=u16(a+2)%16384
+        if(len<4 || a+len>end) fail("invalid controller attr")
+        if(kind==1 && len==6) id=u16(a+4)
+        if(kind==2) name=payload(a+4,len-4)
+        a+=4*int((len+3)/4)
+    }
+    if(a!=end) fail("controller attr alignment")
+    if(name=="6e6c383032313100") {
+        if(id<=16 || (family && family!=id)) fail("inconsistent nl80211 family ID")
+        family=id
+    }
+}
+function message(p,n,  kind,flags,seq,key,ordinal,error,body) {
+    kind=u16(p+4);flags=u16(p+6);seq=u32(p+8)
+    if(direction=="recv" && kind==16) { discover(p,n);return }
+    if(!family) return
+    key=socket_key SUBSEP seq
+    if(direction=="send" && kind==family) {
+        if(n<20 || !seq || key in request) fail("invalid/duplicate request")
+        ordinal=++count;request[key]=ordinal
+        request_flags[ordinal]=flags
+        request_payload[ordinal]=payload(p+16,n-16)
+        return
+    }
+    if(direction!="recv") return
+    if(kind==family && seq==0) return
+    if(!(key in request)) return
+    ordinal=request[key]
+    if(kind==family) {
+        if(n<20 || terminal[ordinal]!="") fail("invalid solicited payload")
+        body=payload(p+16,n-16)
+        replies[ordinal]=replies[ordinal] (replies[ordinal]!=""?",":"") body
+    } else if(kind==2) {
+        if(n<36 || u16(p+24)!=family || u32(p+28)!=seq) fail("invalid ACK echo")
+        if(terminal[ordinal]!="") fail("duplicate terminal")
+        error=signed32(p+16)
+        terminal[ordinal]="ack:" error
+    } else if(kind==3) {
+        if(n<20 || terminal[ordinal]!="") fail("invalid/duplicate dump done")
+        terminal[ordinal]="done:" signed32(p+16)
+    } else {
+        fail("unexpected correlated netlink message type " kind)
+    }
+}
+function flush(  p,n) {
+    if(direction=="") return
+    if(remaining || used!=extent) fail("incomplete syscall byte dump " used "/" extent)
+    p=0
+    while(p<used) {
+        if(used-p<16) fail("short netlink header")
+        n=u32(p)
+        if(n<16 || p+n>used) fail("invalid netlink extent")
+        message(p,n)
+        p+=4*int((n+3)/4)
+    }
+    if(p!=used) fail("netlink alignment")
+    delete byte
+    direction="";remaining=used=extent=0
+}
+function finish_trace(  i) {
+    flush()
+    if(!family || !count) fail("no actual nl80211 traffic")
+    for(i=1;i<=count;i++) {
+        # Some clients stop at a successful reply without consuming an ACK.
+        # Expose that distinction rather than inventing a terminal result.
+        if(terminal[i]=="" && replies[i]=="") fail("request without response")
+        printf "%s %d flags=%04x request=%s reply=%s terminal=%s\n", testcase,i,
+            request_flags[i],request_payload[i],replies[i],terminal[i]
+    }
+    delete sockets;delete request;delete request_flags;delete request_payload
+    delete replies;delete terminal
+    count=family=0
+}
+$1=="TRACE" && $2=="BEGIN" {
+    if(testcase!="") fail("nested trace")
+    testcase=$3;next
+}
+$1=="TRACE" && $2=="END" {
+    if(testcase!=$3) fail("trace identity")
+    finish_trace();testcase="";traces++;next
+}
+testcase=="" {next}
+# Hex rows follow the syscall and its '* N bytes in buffer' record.
+$1=="*" && direction!="" {
+    if(remaining || $2!~/^[0-9]+$/ || $3!="bytes") fail("invalid byte dump header")
+    remaining=$2+0;buffer_offset=0;next
+}
+$1=="|" && direction!="" {
+    if(!remaining || hex($2)!=buffer_offset) fail("invalid byte dump offset")
+    n=remaining<16?remaining:16
+    for(i=0;i<n;i++) {
+        if(length($(i+3))!=2) fail("short hex row")
+        byte[used++]=hex($(i+3))
+    }
+    remaining-=n;buffer_offset+=n;next
+}
+$1~/^[0-9]+$/ {
+    flush()
+    if($0~/socket\(AF_NETLINK,/ && $0~/NETLINK_GENERIC\) = [0-9]+$/) {
+        sockets[$1 SUBSEP $NF]=1;next
+    }
+    if(match($0,/ (close)\([0-9]+\)/)) {
+        fd=substr($0,RSTART,RLENGTH)
+        sub(/^.*\(/,"",fd);sub(/\)$/,"",fd)
+        if($0~/ = 0$/) delete sockets[$1 SUBSEP fd]
+        next
+    }
+    if(!match($0,/ (sendmsg|sendto|recvmsg|recvfrom)\([0-9]+,/)) next
+    call=substr($0,RSTART,RLENGTH)
+    fd=call;sub(/^.*\(/,"",fd);sub(/,$/,"",fd)
+    socket_key=$1 SUBSEP fd
+    if(!(socket_key in sockets) || $0~/MSG_PEEK/ || $NF!~/^[0-9]+$/ || $NF==0) next
+    extent=$NF+0
+    direction=call~/ send/?"send":"recv"
+    next
+}
+END {
+    if(failed || testcase!="" || direction!="" || traces!=6) exit 1
+}
