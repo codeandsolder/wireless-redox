@@ -310,8 +310,12 @@ source tree before preparing it. The generic-netlink core retains permission
 and header validation, and publishes the original policy graph through
 CTRL_CMD_GETPOLICY; the opt-in native family validates its original attribute
 stream in Rust rather than running the kernel attribute parser a second time.
-The same generic patch adds cookie-checked unicast and a socket-cookie field
-on the release notifier. It never calls wireless-specific C code.
+The same generic patch adds cookie-checked unicast, a socket-cookie field
+on the release notifier, and `genl_sender_cookie()` for the actual referenced
+request sender. The core calls its original atomic socket-cookie generator,
+including its preemption protection, even when CONFIG_SOCK_DIAG is absent.
+The shim never looks up an untrusted port to obtain a sender identity and
+never calls wireless-specific C code.
 
 The C registration shim's operation and policy metadata are generated from
 the same pinned reference oracle as the Rust schema (21 reachable policy
@@ -394,8 +398,23 @@ The second command requires the complete patched target Module.symvers,
 including the generic-netlink cookie export. It does not construct a
 replacement symbol table or substitute a different kernel. Object-mode
 success is not modpost success. Both modes use disposable output paths.
-The exact full target kernel build remains blocked at checksyscalls.sh
-by managed preprocessing (sccache-deduplicated #802).
+The managed preprocessing failure (sccache-deduplicated #802) is resolved.
+The full pinned Wave7 target kernel now builds. Use the independent
+standalone gate to qualify native genl without the legacy C wireless
+diagnostic module dependencies:
+
+```sh
+scripts/target-kbuild-qualification.sh genl-modules "$KERNEL_OUTPUT" "$SCRATCH" \
+    "$TARGET_MAKE" -j4
+```
+
+#267 passes standalone ARM64 modpost on the full kernel's genuine symbol
+table, with CONFIG_SOCK_DIAG absent and CONFIG_FRAME_WARN=2048. The module
+vermagic is `6.18.64 SMP mod_unload aarch64`; 37 measured frames have a
+maximum of 1552 bytes. The original combined diagnostic gate still requires
+legacy C cfg80211 exports for the hardware diagnostic probes. Production
+composition is tracked separately (#264/#265/#266); the standalone result
+does not claim full #1 acceptance.
 
 The isolated patched Linux 6.18.64 x86-64 kernel and native probe module
 build, pass modpost, boot and load. The live userspace harness passes
