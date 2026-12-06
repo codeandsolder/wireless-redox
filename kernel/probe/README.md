@@ -334,7 +334,7 @@ With the exact target compiler arguments described above:
 make -C "$KERNEL_SOURCE" O="$KERNEL_OUTPUT" ARCH=arm64 \
     M="$REPO/kernel/probe" MO="$PROBE_OUTPUT" \
     WIRELESS_REDOX_GENL_PROBE=1 wireless_genl_probe.o
-kernel/probe/check-stack.sh "$(sed -n 's/^CONFIG_FRAME_WARN=//p' "$KERNEL_OUTPUT/.config")" "$PROBE_OUTPUT/genl_probe_main.o"
+kernel/probe/check-stack.sh "$(sed -n 's/^CONFIG_FRAME_WARN=//p' "$KERNEL_OUTPUT/.config")" "$PROBE_OUTPUT/genl_probe_main.o" "$PROBE_OUTPUT/wireless_mac80211.o"
 ```
 
 For final modpost, use `modules` instead of `wireless_genl_probe.o`, with

@@ -186,7 +186,7 @@ impl Net {
     pub(crate) fn netdev_exists(&self, ifindex: NonZeroU32) -> bool {
         i32::try_from(ifindex.get()).is_ok_and(|index| {
             // SAFETY: this Net holds a reference throughout the RCU lookup.
-            unsafe { wireless_redox_genl_netdev_exists(self.ptr.as_ptr(), index) }
+            unsafe { wireless_redox_genl_netdev_exists(self.raw().as_ptr(), index) }
         })
     }
 

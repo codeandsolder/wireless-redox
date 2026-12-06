@@ -809,7 +809,7 @@ mod peer_feedback {
     const LOCAL: [u8; 6] = [2, 1, 2, 3, 4, 5];
     const PEER: [u8; 6] = [2, 6, 7, 8, 9, 10];
 
-    fn wire(tod: u64, toa: u64, errors: [u16; 2]) -> [u8; 44] {
+    pub fn wire(tod: u64, toa: u64, errors: [u16; 2]) -> [u8; 44] {
         let mut bytes = [0; 44];
         bytes[0] = 0xd0;
         bytes[4..10].copy_from_slice(&LOCAL);
@@ -827,7 +827,7 @@ mod peer_feedback {
         Ftm::parse(Frame::parse(bytes).map_err(|_| Error::Invalid)?).map_err(|_| Error::Invalid)
     }
 
-    fn fixture() -> Result<Fixture> {
+    pub fn fixture() -> Result<Fixture> {
         let mut f = Fixture::new([0, 1000, 1150, 0])?;
         for i in [1, 2] {
             f.set_key(
@@ -863,7 +863,7 @@ mod peer_feedback {
         })
     }
 
-    const fn capture(id: ExchangeId) -> Capture {
+    pub const fn capture(id: ExchangeId) -> Capture {
         Capture {
             id,
             received: time(200),
@@ -876,13 +876,13 @@ mod peer_feedback {
         Pending::new(expected(id)?).map_err(|_| Error::Invalid)
     }
 
-    fn report(bytes: &[u8], cap: Capture) -> Result<Report<'_>> {
+    pub fn report(bytes: &[u8], cap: Capture) -> Result<Report<'_>> {
         pending(cap.id)?
             .accept(cap.id, cap, time(300), decode(bytes)?)
             .map_err(|_| Error::Identity)
     }
 
-    fn measure<'a>(
+    pub fn measure<'a>(
         f: &'a Fixture,
         report: &Report<'a>,
         rate: PeerRate,
@@ -1053,3 +1053,6 @@ mod peer_feedback {
         Ok(())
     }
 }
+
+#[path = "ranging/burst.rs"]
+mod burst_tests;

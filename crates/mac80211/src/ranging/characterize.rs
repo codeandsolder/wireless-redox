@@ -6,7 +6,10 @@
 
 use core::num::{NonZeroU64, NonZeroUsize};
 
-use super::{Bounds, Error, Measurement, Result, Timestamp};
+use super::{
+    Bounds, Error, Measurement, Result, Timestamp,
+    robust::{median_mad, sort_by_key},
+};
 
 /// One qualified exchange on an independently characterized reference path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,28 +65,6 @@ pub struct Characterization {
     pub systematic_ps: Bounds,
     /// Full empirical bias envelope plus the shared systematic interval.
     pub bias_ps: Bounds,
-}
-
-fn central<T: Copy>(
-    values: &[ReferenceScratch],
-    field: impl Fn(&ReferenceScratch) -> T,
-    midpoint: impl Fn(T, T) -> T,
-) -> Result<T> {
-    let high = field(
-        values
-            .get(values.len() / 2)
-            .ok_or(Error::InsufficientEvidence)?,
-    );
-    if values.len().is_multiple_of(2) {
-        let low = field(
-            values
-                .get(values.len() / 2 - 1)
-                .ok_or(Error::InsufficientEvidence)?,
-        );
-        Ok(midpoint(low, high))
-    } else {
-        Ok(high)
-    }
 }
 
 /// Characterize repeated exchanges with the same exact path calibration.
@@ -142,20 +123,19 @@ pub fn characterize(
             deviation: 0,
         };
     }
-    work.sort_unstable_by_key(|sample| sample.identity);
+    sort_by_key(work, |sample| sample.identity);
     if work
         .windows(2)
         .any(|pair| matches!(pair, [a, b] if a.identity == b.identity))
     {
         return Err(Error::Identity);
     }
-    work.sort_unstable_by_key(|sample| sample.residual.midpoint());
-    let center = central(work, |sample| sample.residual.midpoint(), i64::midpoint)?;
-    for item in work.iter_mut() {
-        item.deviation = item.residual.midpoint().abs_diff(center);
-    }
-    work.sort_unstable_by_key(|sample| sample.deviation);
-    let mad = central(work, |sample| sample.deviation, u64::midpoint)?;
+    let (center, mad) = median_mad(
+        work,
+        |sample| sample.residual.midpoint(),
+        |sample| sample.deviation,
+        |sample, deviation| sample.deviation = deviation,
+    )?;
     let mut lo = i64::MAX;
     let mut hi = i64::MIN;
     let mut count = 0;
