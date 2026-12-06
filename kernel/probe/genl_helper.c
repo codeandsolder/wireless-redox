@@ -7,7 +7,6 @@
 #include <linux/rwsem.h>
 #include <linux/netlink.h>
 #include <linux/netdevice.h>
-#include <linux/sock_diag.h>
 #include <linux/string.h>
 #include <net/genetlink.h>
 #include <net/net_namespace.h>
@@ -190,14 +189,15 @@ static struct genl_family redox_family = {
 static int redox_view(struct redox_request *view, struct sk_buff *skb,
 		      const struct genl_info *info)
 {
-	u32 cookie[2];
-	struct sock *source = NETLINK_CB(skb).sk;
+	u64 cookie;
 	struct net *net = genl_info_net(info);
 
-	if (!source || !info->snd_portid ||
+	if (!info->snd_portid ||
 	    info->nlhdr->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN)
 		return -EINVAL;
-	sock_diag_save_cookie(source, cookie);
+	cookie = genl_sender_cookie(skb);
+	if (!cookie)
+		return -EINVAL;
 	*view = (struct redox_request) {
 		.bytes = nlmsg_data(info->nlhdr),
 		.len = nlmsg_len(info->nlhdr),
@@ -205,7 +205,7 @@ static int redox_view(struct redox_request *view, struct sk_buff *skb,
 		.nlh = info->nlhdr,
 		.extack = info->extack,
 		.namespace_cookie = net->net_cookie,
-		.socket_cookie = (u64)cookie[1] << 32 | cookie[0],
+		.socket_cookie = cookie,
 		.port = info->snd_portid,
 		.seq = info->snd_seq,
 		.flags = info->nlhdr->nlmsg_flags,

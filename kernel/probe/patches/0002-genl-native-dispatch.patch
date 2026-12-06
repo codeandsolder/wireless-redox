@@ -22,7 +22,7 @@ index 882e9c1..aa7a9d2 100644
  
  struct nlmsghdr *
 diff --git a/include/net/genetlink.h b/include/net/genetlink.h
-index 7b84f2c..22ab7d4 100644
+index 7b84f2c..d8702e1 100644
 --- a/include/net/genetlink.h
 +++ b/include/net/genetlink.h
 @@ -43,6 +43,9 @@ struct genl_info;
@@ -43,6 +43,16 @@ index 7b84f2c..22ab7d4 100644
  	u8			n_ops;
  	u8			n_small_ops;
  	u8			n_split_ops;
+@@ -328,6 +332,9 @@ static inline bool genl_info_is_ntf(const struct genl_info *info)
+ 
+ void *__genl_sk_priv_get(struct genl_family *family, struct sock *sk);
+ void *genl_sk_priv_get(struct genl_family *family, struct sock *sk);
++/* Cookie of the referenced request sender, or zero without a sender. */
++u64 genl_sender_cookie(const struct sk_buff *skb);
++
+ int genl_register_family(struct genl_family *family);
+ int genl_unregister_family(const struct genl_family *family);
+ void genl_notify(const struct genl_family *family, struct sk_buff *skb,
 diff --git a/net/netlink/af_netlink.c b/net/netlink/af_netlink.c
 index fec8b52..d5b40c1 100644
 --- a/net/netlink/af_netlink.c
@@ -107,10 +117,36 @@ index fec8b52..d5b40c1 100644
  {
  	int res = 0;
 diff --git a/net/netlink/genetlink.c b/net/netlink/genetlink.c
-index 7925a79..41f59ef 100644
+index 7925a79..460d6a0 100644
 --- a/net/netlink/genetlink.c
 +++ b/net/netlink/genetlink.c
-@@ -934,7 +934,10 @@ genl_family_rcv_msg_attrs_parse(const struct genl_family *family,
+@@ -15,6 +15,7 @@
+ #include <linux/socket.h>
+ #include <linux/string_helpers.h>
+ #include <linux/skbuff.h>
++#include <linux/sock_diag.h>
+ #include <linux/mutex.h>
+ #include <linux/bitmap.h>
+ #include <linux/rwsem.h>
+@@ -30,6 +31,17 @@ static DECLARE_RWSEM(cb_lock);
+ atomic_t genl_sk_destructing_cnt = ATOMIC_INIT(0);
+ DECLARE_WAIT_QUEUE_HEAD(genl_sk_destructing_waitq);
+ 
++/* Use the core socket incarnation generator even without SOCK_DIAG.
++ * The callback's request skb holds the actual sender, not a port lookup.
++ */
++u64 genl_sender_cookie(const struct sk_buff *skb)
++{
++	struct sock *sk = NETLINK_CB(skb).sk;
++
++	return sk ? sock_gen_cookie(sk) : 0;
++}
++EXPORT_SYMBOL_GPL(genl_sender_cookie);
++
+ void genl_lock(void)
+ {
+ 	mutex_lock(&genl_mutex);
+@@ -934,7 +946,10 @@ genl_family_rcv_msg_attrs_parse(const struct genl_family *family,
  	struct nlattr **attrbuf;
  	int err;
  
