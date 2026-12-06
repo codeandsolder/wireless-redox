@@ -807,19 +807,57 @@ fn mixed_rename_and_unsupported_parameter_preserves_committed_name() -> Test {
     Ok(())
 }
 
-#[test]
-fn dynamic_wiphy_report_borrows_local_capabilities_and_owned_channel_rows() -> Test {
-    use wireless_cfg80211::{
-        dispatch::replies::{Frequency, FrequencyFlags},
-        nl80211::decoder::{Attribute, AttributeIter},
-    };
+fn verify_dynamic_wiphy_report(
+    payload: &[u8],
+    flags: wireless_cfg80211::dispatch::replies::FrequencyFlags,
+) -> Test {
+    use wireless_cfg80211::nl80211::decoder::{Attribute, AttributeIter};
     fn child(parent: Attribute<'_>, kind: u16) -> Test<Attribute<'_>> {
         parent
             .children()
             .find(|a| a.kind() == kind)
             .ok_or_else(|| format!("missing attribute {kind}"))
     }
+    assert_eq!(payload.first(), Some(&u::NL80211_CMD_NEW_WIPHY));
+    let bands = AttributeIter::new(payload.get(4..).ok_or("short reply")?, 20)
+        .find(|a| a.kind() == u::NL80211_ATTR_WIPHY_BANDS)
+        .ok_or("bands")?;
+    let band = child(bands, u::NL80211_BAND_2GHZ)?;
+    assert_eq!(
+        child(band, u::NL80211_BAND_ATTR_HT_CAPA)?.bytes(),
+        [0x34, 0x12]
+    );
+    let frequency = child(child(band, u::NL80211_BAND_ATTR_FREQS)?, 1)?;
+    assert_eq!(
+        child(frequency, u::NL80211_FREQUENCY_ATTR_FREQ)?.u32(),
+        Some(2412)
+    );
+    assert_eq!(
+        child(frequency, u::NL80211_FREQUENCY_ATTR_MAX_TX_POWER)?.i32(),
+        Some(1250)
+    );
+    assert_eq!(
+        child(frequency, u::NL80211_FREQUENCY_ATTR_PSD)?.i8(),
+        Some(-1)
+    );
+    assert_eq!(
+        child(frequency, u::NL80211_FREQUENCY_ATTR_DFS_CAC_TIME)?.u32(),
+        Some(60_000)
+    );
+    for flag in flags.attributes() {
+        assert_eq!(child(frequency, flag)?.bytes(), []);
+    }
+    assert!(
+        frequency
+            .children()
+            .all(|a| a.kind() != u::NL80211_FREQUENCY_ATTR_DISABLED)
+    );
+    Ok(())
+}
 
+#[test]
+fn dynamic_wiphy_report_borrows_local_capabilities_and_owned_channel_rows() -> Test {
+    use wireless_cfg80211::dispatch::replies::{Frequency, FrequencyFlags};
     let (mut inv, mut router) = init()?;
     let mut reg = inv.registry();
     let id = add(&mut reg, &mut router, NS, nz(2)?)?;
@@ -871,40 +909,7 @@ fn dynamic_wiphy_report_borrows_local_capabilities_and_owned_channel_rows() -> T
         ))?,
         DumpProgress::Record
     );
-    assert_eq!(payload.first(), Some(&u::NL80211_CMD_NEW_WIPHY));
-    let bands = AttributeIter::new(payload.get(4..).ok_or("short reply")?, 20)
-        .find(|a| a.kind() == u::NL80211_ATTR_WIPHY_BANDS)
-        .ok_or("bands")?;
-    let band = child(bands, u::NL80211_BAND_2GHZ)?;
-    assert_eq!(
-        child(band, u::NL80211_BAND_ATTR_HT_CAPA)?.bytes(),
-        [0x34, 0x12]
-    );
-    let frequency = child(child(band, u::NL80211_BAND_ATTR_FREQS)?, 1)?;
-    assert_eq!(
-        child(frequency, u::NL80211_FREQUENCY_ATTR_FREQ)?.u32(),
-        Some(2412)
-    );
-    assert_eq!(
-        child(frequency, u::NL80211_FREQUENCY_ATTR_MAX_TX_POWER)?.i32(),
-        Some(1250)
-    );
-    assert_eq!(
-        child(frequency, u::NL80211_FREQUENCY_ATTR_PSD)?.i8(),
-        Some(-1)
-    );
-    assert_eq!(
-        child(frequency, u::NL80211_FREQUENCY_ATTR_DFS_CAC_TIME)?.u32(),
-        Some(60_000)
-    );
-    for flag in row.flags.attributes() {
-        assert_eq!(child(frequency, flag)?.bytes(), []);
-    }
-    assert!(
-        frequency
-            .children()
-            .all(|a| a.kind() != u::NL80211_FREQUENCY_ATTR_DISABLED)
-    );
+    verify_dynamic_wiphy_report(&payload, row.flags)?;
     assert_eq!(
         check(router.next_dump::<Profile, Vec<u8>>(
             &reg,

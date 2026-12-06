@@ -391,7 +391,9 @@ impl Dump {
     }
 }
 
-/// Inline set of flag-valued frequency attributes. Value-bearing
+/// Inline set of flag-valued frequency attributes.
+///
+/// Value-bearing
 /// attributes cannot enter this set; they have typed fields in Frequency.
 /// This permits a real per-channel regulatory view without leaking a
 /// static allocation or storing a reference into its own owner.
