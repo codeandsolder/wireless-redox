@@ -299,26 +299,17 @@ fn valid_center(band: Band, center: u32, width: Width) -> bool {
 /// Non-EHT geometries accept only the zero bitmap.
 #[must_use = "reject invalid puncturing bitmaps"]
 pub fn valid_puncturing(width: Width, primary_index: u32, mask: u16) -> bool {
+    use wireless_ieee80211::phy::{Bandwidth, valid_puncturing};
     if primary_index >= width.segment_khz() / 20_000 {
         return false;
     }
-    if mask == 0 {
-        return true;
-    }
-    if mask & (1 << primary_index) != 0 {
-        return false;
-    }
-    match width {
-        Width::Mhz80 => [0x8, 0x4, 0x2, 0x1].contains(&mask),
-        Width::Mhz160 => [
-            0x80, 0x40, 0x20, 0x10, 0x8, 0x4, 0x2, 0x1, 0xc0, 0x30, 0xc, 0x3,
-        ]
-        .contains(&mask),
-        Width::Mhz320 => [
-            0xc000, 0x3000, 0xc00, 0x300, 0xc0, 0x30, 0xc, 0x3, 0xf000, 0xf00, 0xf0, 0xf, 0xfc00,
-            0xf300, 0xf0c0, 0xf030, 0xf00c, 0xf003, 0xc00f, 0x300f, 0xc0f, 0x30f, 0xcf, 0x3f,
-        ]
-        .contains(&mask),
-        _ => false,
-    }
+    let bandwidth = match width {
+        Width::Mhz20 => Bandwidth::M20,
+        Width::Mhz40 => Bandwidth::M40,
+        Width::Mhz80 => Bandwidth::M80,
+        Width::Mhz160 => Bandwidth::M160,
+        Width::Mhz320 => Bandwidth::M320,
+        _ => return mask == 0,
+    };
+    valid_puncturing(bandwidth, primary_index, mask)
 }

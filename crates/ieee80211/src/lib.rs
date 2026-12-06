@@ -13,6 +13,7 @@ pub mod frame;
 /// Management header parsing and plaintext action classification.
 pub mod management;
 pub mod msdu;
+pub mod phy;
 pub mod qos;
 pub mod radiotap;
 pub mod rnr;
