@@ -577,3 +577,44 @@ fn short_segment_capacity_and_minimal_boundary() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[test]
+fn malformed_stream_counts_rejected_before_stbc_arithmetic() {
+    for nss in 0..=u8::MAX {
+        if (1..=8).contains(&nss) {
+            continue;
+        }
+        let rates = [
+            Rate::Vht {
+                mcs: 0,
+                nss,
+                bandwidth: Bandwidth::M80,
+                gi: ShortGi::Normal,
+            },
+            Rate::He {
+                mcs: 0,
+                nss,
+                allocation: Allocation::Full(Bandwidth::M80),
+                gi: Guard::Ns800,
+                dcm: false,
+            },
+            Rate::Eht {
+                mcs: 0,
+                nss,
+                allocation: Allocation::Full(Bandwidth::M80),
+                gi: Guard::Ns800,
+            },
+        ];
+        for rate in rates {
+            assert_eq!(rate.spatial_streams(), Err(Error::Invalid));
+            assert_eq!(
+                rate.duration(
+                    100,
+                    preamble(Format::Vht, Ltf::Legacy(2)),
+                    DataField { stbc: true, ..LDPC }
+                ),
+                Err(Error::Invalid)
+            );
+        }
+    }
+}

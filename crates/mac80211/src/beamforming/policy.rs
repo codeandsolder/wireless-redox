@@ -2,7 +2,7 @@
 //! Advisory refresh decisions. These never authorize sounding, DMA, rate
 //! selection or a transmit permit; the existing owners do that.
 
-use super::{Completion, End, Error, Feedback, Identity, Profile, Result};
+use super::{Completion, End, Error, Feedback, Identity, Profile, Result, Ticket};
 use crate::telemetry::Stamp;
 use core::num::NonZeroU64;
 
@@ -68,12 +68,19 @@ pub enum Decision {
 /// are usable at a particular MCS, nor that the hardware supports MU steering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Measurement {
+    ticket: Ticket,
     profile: Profile,
     started: Stamp,
     average_snr_qdb: [Option<i16>; 8],
 }
 
 impl Measurement {
+    /// Original sounding transaction and peer/link/capability identity.
+    #[must_use = "match the exact sounding transaction before using feedback"]
+    pub const fn ticket(self) -> Ticket {
+        self.ticket
+    }
+
     /// Feedback profile associated with this measurement.
     #[must_use = "use the qualified feedback profile"]
     pub const fn profile(self) -> Profile {
@@ -189,6 +196,7 @@ impl Refresh {
             let report = completion.report()?;
             let average_snr_qdb = core::array::from_fn(|stream| report.average_snr_qdb(stream));
             self.last_measurement = Some(Measurement {
+                ticket: completion.ticket(),
                 profile,
                 started: request.started,
                 average_snr_qdb,
