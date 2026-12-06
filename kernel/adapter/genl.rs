@@ -369,11 +369,13 @@ impl<'a> Request<'a> {
             &mut scratch.0,
             registry,
             policy,
-        )?;
-        if let Some(warning) = command.warning {
+        );
+        if let Ok(ref command) = command
+            && let Some(warning) = command.warning
+        {
             self.report(Some(warning), None, None);
         }
-        Ok(command)
+        command
     }
 
     /// Single-pass native typed dispatch and reservation under one lock.
