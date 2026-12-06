@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! HE OBSS packet detection: wire evidence, applied-power constraints and
-//! bounded advisory adaptation. The existing RF, beacon and packet owners
-//! retain every physical publication, TXOP, expiry and retirement decision.
+//! bounded advisory adaptation.
+//!
+//! The existing RF, beacon and packet owners retain every physical publication, TXOP, expiry and retirement decision.
 
 mod wire;
 pub use wire::{Control, ControlConfig, Parameters, Srg};

@@ -32,8 +32,8 @@ pub enum AppliedPower {
 }
 
 impl AppliedPower {
-    fn fits(self, plan: Plan) -> bool {
-        fn class(actual: Option<i32>, limit: Option<i32>) -> bool {
+    const fn fits(self, plan: Plan) -> bool {
+        const fn class(actual: Option<i32>, limit: Option<i32>) -> bool {
             match (actual, limit) {
                 (Some(actual), Some(limit)) => actual <= limit,
                 (None, None) => true,
@@ -73,6 +73,7 @@ pub struct Applied {
 }
 
 /// Actual telemetry window, with independently measured own and foreign airtime.
+///
 /// Spatially overlapping transmissions may make the sum exceed the window.
 /// All counts must use the same interval and original measurement units.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,7 +112,7 @@ pub struct Measurement {
 }
 
 impl Measurement {
-    fn valid(self) -> bool {
+    fn valid(&self) -> bool {
         self.own <= self.total.get()
             && self.non_srg <= self.total.get()
             && self.srg <= self.total.get()
@@ -121,24 +122,25 @@ impl Measurement {
             && self.start.elapsed_ns(self.applied.since).is_some()
     }
 
-    fn fraction(self, count: u32) -> u64 {
+    fn fraction(&self, count: u32) -> u64 {
         u64::from(count) * 1000 / u64::from(self.total.get())
     }
 
-    fn foreign(self, group: Group) -> u64 {
+    fn foreign(&self, group: Group) -> u64 {
         self.fraction(match group {
             Group::NonSrg => self.non_srg,
             Group::Srg => self.srg,
         })
     }
 
-    fn retry(self) -> Option<u64> {
+    fn retry(&self) -> Option<u64> {
         (self.attempts != 0)
             .then(|| (u64::from(self.retries) * 1000).div_ceil(u64::from(self.attempts)))
     }
 }
 
 /// Comparison point captured before an actual one-step experimental change.
+///
 /// The existing owner persists it with the corresponding confirmed trial.
 /// It must not be reconstructed from unrelated historical telemetry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -187,15 +189,15 @@ pub struct Feedback {
 
 /// Current read-only snapshot of the actual applied owner and its telemetry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Snapshot {
+pub struct Snapshot<'a> {
     /// Current qualified clock.
     pub now: Stamp,
     /// Exact actual applied setting.
     pub applied: Applied,
     /// Latest complete measurement, if available.
-    pub measurement: Option<Measurement>,
+    pub measurement: Option<&'a Measurement>,
     /// Original in-progress trial comparison, if any.
-    pub trial: Option<Trial>,
+    pub trial: Option<&'a Trial>,
     /// Timestamp of last *actually applied* rollback, if any.
     pub last_rollback: Option<Stamp>,
 }
@@ -216,13 +218,13 @@ pub enum Keep {
 
 /// Reason to request a threshold/power change.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Change {
+pub enum Change<'a> {
     /// One bounded exploratory change with original baseline evidence.
     Explore {
         /// Group changed by this experiment.
         group: Group,
         /// Original matched baseline to retain if the experiment is applied.
-        baseline: Measurement,
+        baseline: &'a Measurement,
     },
     /// Restore the previous qualified actual configuration.
     Rollback,
@@ -234,7 +236,7 @@ pub enum Change {
 
 /// Advisory choice. Neither variant is a driver acknowledgement or grant.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Advice {
+pub enum Advice<'a> {
     /// Leave actual ownership and configuration unchanged.
     Keep(Keep),
     /// Host can request an actual paired threshold/power transaction.
@@ -242,14 +244,14 @@ pub enum Advice {
         /// Exact live constraint preview.
         plan: Plan,
         /// Reason for this change.
-        change: Change,
+        change: Change<'a>,
     },
     /// Diagnostic suggestion for the exclusive device owner.
     Observe {
         /// Exact live constraint preview.
         plan: Plan,
         /// Reason for this change.
-        change: Change,
+        change: Change<'a>,
     },
 }
 
@@ -267,19 +269,19 @@ impl Feedback {
             .all(|n| n <= 1000)
     }
 
-    fn advice(owner: TransitionOwner, plan: Plan, change: Change) -> Advice {
+    const fn advice(owner: TransitionOwner, plan: Plan, change: Change<'_>) -> Advice<'_> {
         match owner {
             TransitionOwner::Host => Advice::Recommend { plan, change },
             TransitionOwner::Device => Advice::Observe { plan, change },
         }
     }
 
-    fn change(
+    fn change<'a>(
         budget: Budget,
-        snapshot: Snapshot,
+        snapshot: Snapshot<'a>,
         setting: Setting,
-        change: Change,
-    ) -> Result<Advice, Error> {
+        change: Change<'a>,
+    ) -> Result<Advice<'a>, Error> {
         Ok(Self::advice(
             snapshot.applied.owner,
             budget.plan(setting)?,
@@ -287,7 +289,7 @@ impl Feedback {
         ))
     }
 
-    fn disable(budget: Budget, snapshot: Snapshot) -> Result<Advice, Error> {
+    fn disable(budget: Budget, snapshot: Snapshot<'_>) -> Result<Advice<'_>, Error> {
         if snapshot.applied.setting.active() {
             Self::change(budget, snapshot, Setting::OFF, Change::Disable)
         } else {
@@ -295,7 +297,7 @@ impl Feedback {
         }
     }
 
-    fn healthy(self, measurement: Measurement) -> bool {
+    fn healthy(self, measurement: &Measurement) -> bool {
         measurement.service_met
             && measurement.classified
             && measurement.comparable
@@ -305,7 +307,7 @@ impl Feedback {
                 .is_some_and(|rate| rate <= u64::from(self.retry_limit_permille))
     }
 
-    fn sufficient(self, measurement: Measurement) -> bool {
+    fn sufficient(self, measurement: &Measurement) -> bool {
         measurement.attempts >= self.min_attempts.get()
             && measurement
                 .end
@@ -313,7 +315,7 @@ impl Feedback {
                 .is_some_and(|duration| duration >= self.min_window_ns.get())
     }
 
-    fn matched(self, previous: Measurement, current: Measurement) -> bool {
+    fn matched(self, previous: &Measurement, current: &Measurement) -> bool {
         let drift = u64::from(self.occupancy_drift_permille);
         // Own airtime can change as a result of a successful trial. Compare
         // the foreign opportunity, rather than disqualifying the desired gain.
@@ -322,19 +324,19 @@ impl Feedback {
             .all(|group| previous.foreign(group).abs_diff(current.foreign(group)) <= drift)
     }
 
-    fn improves(self, previous: Measurement, current: Measurement) -> bool {
+    fn improves(self, previous: &Measurement, current: &Measurement) -> bool {
         u64::from(current.goodput_kbps) * 1000
             > u64::from(previous.goodput_kbps) * (1000 + u64::from(self.improvement_permille))
     }
 
-    fn evaluate_trial(
+    fn evaluate_trial<'a>(
         self,
         budget: Budget,
-        snapshot: Snapshot,
-        current: Measurement,
-        trial: Trial,
-    ) -> Result<Advice, Error> {
-        let previous = trial.baseline;
+        snapshot: Snapshot<'a>,
+        current: &Measurement,
+        trial: &Trial,
+    ) -> Result<Advice<'a>, Error> {
+        let previous = &trial.baseline;
         let old = previous.applied;
         let old_offset = old.setting.get(trial.group).map_or(0, Offset::db);
         let new_offset = snapshot
@@ -411,7 +413,7 @@ impl Feedback {
     /// the SR producer, not continue applying an old plan.
     /// # Errors
     /// Invalid policy/measurement, stale identity or clock, invalid power cap.
-    pub fn advise(self, budget: Budget, snapshot: Snapshot) -> Result<Advice, Error> {
+    pub fn advise(self, budget: Budget, snapshot: Snapshot<'_>) -> Result<Advice<'_>, Error> {
         if !self.valid() {
             return Err(Error::Invalid);
         }

@@ -987,3 +987,6 @@ mod retune;
 
 #[path = "regulatory/interference_policy.rs"]
 mod interference_policy;
+
+#[path = "spatial_reuse/authority.rs"]
+mod spatial_reuse;

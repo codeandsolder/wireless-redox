@@ -246,9 +246,10 @@ impl ReferencePower {
     }
 }
 
-/// Actual capability and power-convention qualification for the exact
-/// link/waveform, including detector normalization to 20 MHz and enforceable
-/// TXOP power restrictions. Missing qualification supplies no hardware range.
+/// Actual capability and power-convention qualification.
+///
+/// Covers the exact link/waveform, detector normalization to 20 MHz and
+/// enforceable TXOP power restrictions. Missing qualification supplies no hardware range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Hardware {
     /// Exact capability revision, matching the link identity.
@@ -309,6 +310,7 @@ impl Setting {
 }
 
 /// Threshold and power constraints produced by a live authority check.
+///
 /// These are advice only: before publishing, reconstruct against the
 /// current grant, policy and capability generations. Retain the applicable
 /// bound for the full resulting TXOP, including all its PPDUs.
@@ -333,7 +335,9 @@ pub struct Plan {
 }
 
 /// Candidate to ignore a qualified inter-BSS PPDU below the selected
-/// threshold. This does not override NAV, energy detection, CCA, service
+/// threshold.
+///
+/// This does not override NAV, energy detection, CCA, service
 /// scheduling, coexistence or any other existing TX admission constraint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Opportunity {
@@ -387,7 +391,7 @@ impl Budget {
             || identity.scope.link.is_none()
             || identity.scope.peer.is_some()
             || identity.context != grant.context
-            || grant.request.channel != identity.context.channel
+            || grant.request.channel != grant.context.channel
             || hardware.revision != identity.capability
             || now
                 .elapsed_ns(advertisement.seen)

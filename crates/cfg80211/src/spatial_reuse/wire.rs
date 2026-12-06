@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! IEEE 802.11 HE Spatial Reuse Parameter Set and Linux HE_OBSS_PD UAPI.
+//! IEEE 802.11 HE Spatial Reuse Parameter Set and Linux `HE_OBSS_PD` UAPI.
 //! Decoding an advertisement does not qualify its contents for transmission.
 use super::Error;
 use crate::nl80211::{decoder::Request, uapi as u};
@@ -161,31 +161,14 @@ impl Parameters {
             (None, rest)
         };
         let srg = if raw & SRG_PRESENT != 0 {
-            let [
-                min_offset,
-                max_offset,
-                a,
-                b,
-                c,
-                d,
-                e,
-                f,
-                g,
-                h,
-                i,
-                j,
-                k,
-                l,
-                m,
-                n,
-                o,
-                p,
-            ] = *rest.first_chunk::<18>().ok_or(Error::Invalid)?;
+            let ([min_offset, max_offset], maps) =
+                rest.split_first_chunk::<2>().ok_or(Error::Invalid)?;
+            let (colors, partial) = maps.split_first_chunk::<8>().ok_or(Error::Invalid)?;
             Some(Srg {
-                min_offset,
-                max_offset,
-                colors: u64::from_le_bytes([a, b, c, d, e, f, g, h]),
-                partial_bssids: u64::from_le_bytes([i, j, k, l, m, n, o, p]),
+                min_offset: *min_offset,
+                max_offset: *max_offset,
+                colors: u64::from_le_bytes(*colors),
+                partial_bssids: u64::from_le_bytes(partial.try_into().map_err(|_| Error::Invalid)?),
             })
         } else {
             None
@@ -236,6 +219,7 @@ impl Parameters {
 }
 
 /// Original Linux AP control semantics after structural nl80211 policy checking.
+///
 /// Distinct from a peer advertisement and from any applied hardware setting.
 /// Omitted fields use the zero-initialized C handler values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -246,13 +230,16 @@ pub struct ControlConfig {
 }
 
 impl ControlConfig {
-    /// Decode the already policy-checked HE_OBSS_PD nested attribute.
-    /// Last duplicate wins, matching nla_parse_nested. The generated decoder
+    /// Decode the already policy-checked `HE_OBSS_PD` nested attribute.
+    /// Last duplicate wins, matching `nla_parse_nested`. The generated decoder
     /// validates all individual duplicates, their lengths and 1..=20 ranges.
-    /// The original handler additionally requires SR_CTRL and min <= max.
+    /// The original handler additionally requires `SR_CTRL` and min <= max.
     /// # Errors
     /// Missing mandatory control octet or inverted offset limits.
     pub fn from_request(request: &Request<'_, '_>) -> Result<Option<Self>, Error> {
+        if request.header().command() != u::NL80211_CMD_START_AP || request.header().is_dump() {
+            return Err(Error::Invalid);
+        }
         let Some(attr) = request.get(u::NL80211_ATTR_HE_OBSS_PD) else {
             return Ok(None);
         };
