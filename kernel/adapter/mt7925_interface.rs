@@ -3,7 +3,6 @@
 //! Callback capture is CPU-only; the PCI Port serializes firmware changes.
 //! A removed host pointer never authorizes reuse of a retained WCID.
 
-use core::num::{NonZeroU64, NonZeroUsize};
 use kernel::{
     prelude::*,
     sync::{Arc, Mutex},
@@ -21,11 +20,8 @@ use wireless_mt7925::{
 };
 
 use super::{
-    legacy_netdev,
     mt7925_driver::{Frontend, Live, Port},
-    mt7925_netdev::{NativeTx, Selector},
-    mt7925_station, netdev,
-    wiphy::{self, Interface},
+    mt7925_station,
 };
 
 fn route_error(error: interface::Error) -> Error {
@@ -50,21 +46,13 @@ fn station_error(error: mt7925_station::Failure) -> Error {
     }
 }
 
-/// The native frontend never constructs a legacy Linux wdev pointer.
-/// Both paths share the one physical routing inventory and WCID owner.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum HostIdentity {
-    Legacy(Interface),
-    Native(InterfaceId),
-}
-
 /// One callback-side map per original PCI epoch. No Port/firmware wait
 /// occurs while this lock is held, and it never calls Linux.
 #[pin_data]
 pub(crate) struct Interfaces {
     epoch: Epoch,
     #[pin]
-    routes: Mutex<interface::Routes<HostIdentity>>,
+    routes: Mutex<interface::Routes<InterfaceId>>,
 }
 
 impl Interfaces {
@@ -81,11 +69,8 @@ impl Interfaces {
         self.epoch
     }
 
-    pub(super) fn capture(&self, interface: Interface) -> Result<Route> {
-        self.routes
-            .lock()
-            .capture(HostIdentity::Legacy(interface))
-            .ok_or(ENODEV)
+    pub(super) fn capture(&self, interface: InterfaceId) -> Result<Route> {
+        self.routes.lock().capture(interface).ok_or(ENODEV)
     }
 
     pub(super) fn current(&self, route: Route) -> bool {
@@ -105,7 +90,7 @@ impl Interfaces {
     fn attach<P: Frontend>(
         &self,
         live: &Live<'_, P>,
-        key: HostIdentity,
+        key: InterfaceId,
         station: Station,
     ) -> Result<Route> {
         live.stations
@@ -271,18 +256,6 @@ fn remove<P: Frontend>(live: &mut Live<'_, P>, config: Config) -> Result {
     result
 }
 
-/// Linux data-interface role and native initial BSS connection type.
-/// The P2P roles additionally need a separately reserved BMC alias before
-/// the first device activation; their lifecycle must install that owner.
-fn connection(role: legacy_netdev::Role) -> (Connection, bool) {
-    match role {
-        legacy_netdev::Role::Station => (Connection::InfrastructureStation, false),
-        legacy_netdev::Role::Ap => (Connection::InfrastructureAp, false),
-        legacy_netdev::Role::P2pClient => (Connection::InfrastructureStation, true),
-        legacy_netdev::Role::P2pGo => (Connection::InfrastructureAp, true),
-    }
-}
-
 /// One original firmware interface independent of Linux registration.
 /// The original Port owns its WCID even if host publication fails. No
 /// second firmware station, route registry or MLME is introduced.
@@ -318,7 +291,7 @@ impl<P: Frontend> FirmwareInterface<P> {
         })
     }
 
-    fn attach(&mut self, key: HostIdentity) -> Result {
+    fn attach(&mut self, key: InterfaceId) -> Result {
         if self.route.is_some() {
             return Err(EBUSY);
         }
@@ -473,7 +446,7 @@ impl<P: Frontend> NativeInterface<P> {
             Connection::InfrastructureStation,
             false,
         )?;
-        firmware.attach(HostIdentity::Native(request.id))?;
+        firmware.attach(request.id)?;
         Ok(Self {
             id: request.id,
             namespace: request.namespace,
@@ -543,103 +516,5 @@ impl<P: Frontend> NativeInterface<P> {
     pub(crate) unsafe fn release_after_fence(&mut self) -> Result {
         // SAFETY: exact physical fence supplied by the frontend owner.
         unsafe { self.firmware.release_after_fence() }
-    }
-}
-
-/// Legacy diagnostic registration over the same original firmware owner.
-/// No native production path constructs this Linux wiphy adapter.
-pub(crate) struct Child<P: Frontend, S: Selector<P>> {
-    firmware: FirmwareInterface<P>,
-    registered: Option<legacy_netdev::Registered<NativeTx<P, S>>>,
-}
-
-impl<P: Frontend, S: Selector<P>> Child<P, S> {
-    /// # Safety
-    /// Caller retains the original diagnostic wiphy through child teardown,
-    /// serializes frontend MLME and removal, and joins all dependent owners.
-    /// No call or Drop under Port, RTNL or wiphy locks.
-    pub(super) unsafe fn register<C: wiphy::Operations>(
-        port: Arc<Port<P>>,
-        interfaces: Arc<Interfaces>,
-        radio: &wiphy::Registered<C>,
-        name: &CStr,
-        mac: [u8; 6],
-        role: legacy_netdev::Role,
-        id: NonZeroU64,
-        capacity: NonZeroUsize,
-        budget: NonZeroUsize,
-        selector: S,
-    ) -> Result<Self> {
-        if port.epoch() != interfaces.epoch() {
-            return Err(EINVAL);
-        }
-        let (connection, distinct_bmc) = connection(role);
-        let firmware = FirmwareInterface::install(port.clone(), mac, connection, distinct_bmc)?;
-        if !Arc::ptr_eq(&firmware.interfaces, &interfaces) {
-            return Err(EINVAL);
-        }
-        let mut child = Self {
-            firmware,
-            registered: None,
-        };
-        // SAFETY: original diagnostic wiphy and serialized frontend.
-        let registered = unsafe {
-            legacy_netdev::Registered::register(
-                radio.raw(),
-                name,
-                mac,
-                role,
-                id,
-                capacity,
-                budget,
-                NativeTx::new(port, selector),
-                radio.controller(),
-            )
-        }?;
-        let key = registered.interface();
-        child.registered = Some(registered);
-        child.firmware.attach(HostIdentity::Legacy(key))?;
-        Ok(child)
-    }
-
-    pub(crate) fn station(&self) -> Option<Station> {
-        self.firmware.station()
-    }
-
-    pub(crate) fn endpoint(&self) -> Option<Arc<netdev::Endpoint<NativeTx<P, S>>>> {
-        self.registered
-            .as_ref()
-            .map(legacy_netdev::Registered::endpoint)
-    }
-
-    pub(crate) fn data_route(&self) -> Result<InterfaceRoute> {
-        self.firmware.data_route()
-    }
-
-    fn close_host(&mut self) {
-        self.firmware.close_capture();
-        drop(self.registered.take());
-        self.firmware.detach_joined();
-    }
-
-    pub(crate) fn retire(&mut self) -> Result {
-        self.close_host();
-        self.firmware.retire()
-    }
-
-    /// # Safety
-    /// Firmware deletion and exact old-event fence are complete.
-    pub(crate) unsafe fn release_after_fence(&mut self) -> Result {
-        if self.registered.is_some() {
-            return Err(EBUSY);
-        }
-        // SAFETY: caller supplies the original station/group fence.
-        unsafe { self.firmware.release_after_fence() }
-    }
-}
-
-impl<P: Frontend, S: Selector<P>> Drop for Child<P, S> {
-    fn drop(&mut self) {
-        self.close_host();
     }
 }

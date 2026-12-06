@@ -93,9 +93,6 @@ static NATIVE_RADIO_ALLOCATE: fn(
     -> kernel::error::Result<wireless_core::Radio<host_skb::HostSkb>> =
     wireless_core::radio::<host_skb::HostSkb>;
 
-#[allow(dead_code, reason = "compile-only legacy diagnostic registration")]
-#[path = "../adapter/netdev/legacy.rs"]
-mod legacy_netdev;
 #[allow(dead_code, reason = "compile-only native netdev qualification")]
 #[path = "../adapter/netdev.rs"]
 mod netdev;
@@ -625,12 +622,11 @@ mod mt7925_netdev;
 
 mod netdev_check {
     use super::{
-        legacy_netdev,
         lifecycle_check::Diagnostic,
         mt7925_driver::Live,
         mt7925_netdev::{NativeTx, Selection, Selector},
         mt7925_rx::EthernetBatch,
-        netdev,
+        native_netdev, netdev,
         streaming::CpuPacket,
     };
     use kernel::{prelude::*, sync::Arc};
@@ -664,7 +660,7 @@ mod netdev_check {
     }
 
     type Consumer = NativeTx<Diagnostic, Policy>;
-    type Endpoint = legacy_netdev::Registered<Consumer>;
+    type Endpoint = native_netdev::Registered<Consumer>;
 
     #[used]
     static HANDLE: fn(&Endpoint) -> Arc<netdev::Endpoint<Consumer>> = Endpoint::endpoint;
@@ -689,12 +685,6 @@ mod netdev_check {
     static UNREGISTER: fn(Endpoint) = core::mem::drop;
 }
 
-#[allow(dead_code, reason = "compile-only native wiphy qualification")]
-#[path = "../adapter/wiphy.rs"]
-mod wiphy;
-
-mod wiphy_check;
-
 #[allow(dead_code, reason = "compile-only native MT7925 scan execution")]
 #[path = "../adapter/mt7925_scan.rs"]
 mod mt7925_scan;
@@ -707,139 +697,59 @@ mod mt7925_scan;
 mod mt7925_interface;
 
 mod scan_check {
-    use super::{mt7925_scan::Routes, streaming::CpuPacket};
-    use wireless_mt7925::{rx_normalize::Frame, session::Epoch};
+    use super::{
+        genl::RequestBuffer,
+        lifecycle_check::Diagnostic,
+        mt7925_driver::Live,
+        mt7925_interface::NativeInterface,
+        mt7925_scan::{Input, Routes, Session, State},
+        mt7925_setup::Failure,
+        streaming::CpuPacket,
+        wireless_core::Arena,
+    };
+    use kernel::prelude::*;
+    use wireless_cfg80211::{
+        dispatch::Target, nl80211::decoder::INDEX_LEN, regulatory::Grant, runtime::scan::Plan,
+        scan::Ticket,
+    };
+    use wireless_mt7925::{
+        regulatory_gate::Ticket as Revision, rx_normalize::Frame, session::Epoch,
+    };
     #[used]
     static OBSERVE: fn(&Routes, Epoch, &Frame<'_, '_, CpuPacket>) = Routes::receive;
-}
-
-#[allow(dead_code, reason = "compile-only native scan worker")]
-#[path = "../adapter/mt7925_scan_worker.rs"]
-mod mt7925_scan_worker;
-
-#[allow(dead_code, reason = "compile-only native boot-derived wiphy profile")]
-#[path = "../adapter/mt7925_wiphy.rs"]
-mod mt7925_wiphy;
-
-#[allow(
-    dead_code,
-    reason = "compile-only native regulatory worker qualification"
-)]
-#[path = "../adapter/mt7925_regulatory.rs"]
-mod mt7925_regulatory;
-
-mod profile_check {
-    use super::{
-        legacy_netdev,
-        lifecycle_check::Diagnostic,
-        mt7925_driver::{Live, Port},
-        mt7925_interface,
-        mt7925_regulatory::{self, Upper},
-        mt7925_scan_worker, mt7925_wiphy, netdev_check, wiphy,
-    };
-    use core::num::{NonZeroU64, NonZeroUsize};
-    use kernel::{prelude::*, sync::Arc};
-    use wireless_ieee80211::channel::Channel;
-    use wireless_mt7925::{
-        host_regulatory::{BoardLimit, Domain},
-        profile::Limits,
-        regulatory_gate::{Gate, Ticket},
-    };
-
-    struct Policy {
-        drained: Result<bool>,
-        domain: Result<Domain>,
-        board: Option<BoardLimit<'static>>,
-        fence: Result<bool>,
-    }
-
-    // SAFETY: compile-only policy receives runtime inputs to instantiate
-    // both branches. The diagnostic registration is never called.
-    unsafe impl Upper<Diagnostic> for Policy {
-        fn revoked(&self) {}
-        fn drain(&self, _: &mut Live<'_, Diagnostic>) -> Result<bool> {
-            self.drained
-        }
-        fn domain(&self, _: &Live<'_, Diagnostic>, _: &wiphy::RegulatoryChange) -> Result<Domain> {
-            self.domain
-        }
-        fn board(&self, _: Channel) -> Option<BoardLimit<'_>> {
-            self.board
-        }
-        fn result(&self, _: &Gate, _: Ticket, _: mt7925_regulatory::Outcome) {}
-        fn join(&self) {}
-    }
-    // SAFETY: compile-only callback parameters instantiate the native path.
-    unsafe impl mt7925_scan_worker::Policy<Diagnostic> for Policy {
-        fn firmware_fence(
-            &self,
-            _: &mut Live<'_, Diagnostic>,
-            _: wireless_mt7925::offchannel::Ticket,
-        ) -> Result<bool> {
-            self.fence
-        }
-    }
-    type Radio = mt7925_wiphy::Radio<Diagnostic, Policy>;
-    unsafe fn register(
-        port: Arc<Port<Diagnostic>>,
-        limits: Limits,
-        drain_ms: NonZeroU64,
-        policy: Policy,
-        scan_ms: NonZeroU64,
-    ) -> Result<Radio> {
-        // SAFETY: compile-only diagnostic never invokes registration.
-        unsafe { Radio::register(port, limits, policy, drain_ms, scan_ms) }
-    }
     #[used]
-    static REGISTER: unsafe fn(
-        Arc<Port<Diagnostic>>,
-        Limits,
-        NonZeroU64,
-        Policy,
-        NonZeroU64,
-    ) -> Result<Radio> = register;
+    static CAPTURE: fn(
+        &Plan<RequestBuffer, Arena<u32>>,
+        &mut [u32; INDEX_LEN],
+        &[Grant],
+        Option<[u8; 6]>,
+    ) -> Result<Input> = Input::capture::<RequestBuffer, Arena<u32>>;
     #[used]
-    static UNREGISTER: fn(Radio) = core::mem::drop;
-    type Child = mt7925_interface::Child<Diagnostic, netdev_check::Policy>;
-    unsafe fn register_child(
-        radio: &Radio,
-        mac: [u8; 6],
-        id: NonZeroU64,
-        capacity: NonZeroUsize,
-        role: legacy_netdev::Role,
-        selector: netdev_check::Policy,
-    ) -> Result<Child> {
-        // SAFETY: compile-only diagnostic never invokes registration.
-        unsafe {
-            radio.register_interface(
-                kernel::c_str!("wlan%d"),
-                mac,
-                role,
-                id,
-                capacity,
-                capacity,
-                selector,
-            )
-        }
-    }
+    static PREPARE: fn(
+        &Live<'_, Diagnostic>,
+        Ticket,
+        &NativeInterface<Diagnostic>,
+        Input,
+        Revision,
+    ) -> Result<Session> = Session::prepare::<Diagnostic>;
     #[used]
-    static CHILD: unsafe fn(
-        &Radio,
-        [u8; 6],
-        NonZeroU64,
-        NonZeroUsize,
-        legacy_netdev::Role,
-        netdev_check::Policy,
-    ) -> Result<Child> = register_child;
+    static STATE: fn(&Session, &Live<'_, Diagnostic>) -> State = Session::state::<Diagnostic>;
     #[used]
-    static RETIRE_CHILD: fn(&mut Child) -> Result = Child::retire;
+    static START: fn(
+        &mut Session,
+        &mut Live<'_, Diagnostic>,
+        &Routes,
+        u8,
+        fn(Target, &[Grant]) -> bool,
+    ) -> core::result::Result<(), Failure> = Session::start::<Diagnostic>;
     #[used]
-    static RELEASE_CHILD: unsafe fn(&mut Child) -> Result = Child::release_after_fence;
+    static STOP: fn(&mut Session, &Live<'_, Diagnostic>) -> core::result::Result<(), Failure> =
+        Session::stop::<Diagnostic>;
     #[used]
-    static CHILD_ROUTE: fn(&Child) -> Result<wireless_mt7925::tx_admission::InterfaceRoute> =
-        Child::data_route;
-    #[used]
-    static DROP_CHILD: fn(Child) = core::mem::drop;
+    static FENCE: unsafe fn(
+        &mut Session,
+        &Live<'_, Diagnostic>,
+    ) -> core::result::Result<(), Failure> = Session::release::<Diagnostic>;
 }
 
 mod native_interface_check {
