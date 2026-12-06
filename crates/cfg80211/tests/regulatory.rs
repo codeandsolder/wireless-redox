@@ -984,3 +984,6 @@ fn failed_policy_install_returns_allocations_and_preserves_history() -> Result<(
 
 #[path = "regulatory/retune.rs"]
 mod retune;
+
+#[path = "regulatory/interference_policy.rs"]
+mod interference_policy;

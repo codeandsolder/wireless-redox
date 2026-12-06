@@ -135,12 +135,9 @@ impl ChannelDef {
             _ => {}
         }
         if !valid_puncturing(width, delta / 20_000, punctured)
-            || (Self {
-                punctured: 0,
-                ..geometry
-            })
-            .subchannels()
-            .any(|sub| !valid_primary(primary.band, sub.center_khz))
+            || geometry
+                .nominal_subchannels()
+                .any(|sub| !valid_primary(primary.band, sub.center_khz))
         {
             return Err(Error::Geometry);
         }
@@ -229,27 +226,32 @@ impl ChannelDef {
         (small.center == center && small.punctured == punctured).then_some(large)
     }
 
-    /// Iterate only unpunctured subchannels, without allocating.
-    pub fn subchannels(self) -> impl Iterator<Item = Subchannel> {
+    /// Iterate all nominal subchannels in bitmap order, including punctures.
+    ///
+    /// The second 80 MHz segment, if present, follows the primary segment.
+    pub fn nominal_subchannels(self) -> impl Iterator<Item = Subchannel> {
         let bw = self.width.segment_khz();
         let n = bw / 20_000;
         let primary = self.primary.frequency_khz();
         [Some(self.center), self.second]
             .into_iter()
             .flatten()
-            .enumerate()
-            .flat_map(move |(segment, center)| {
-                (0..n).filter_map(move |index| {
-                    if segment == 0 && self.punctured & (1 << index) != 0 {
-                        return None;
-                    }
+            .flat_map(move |center| {
+                (0..n).map(move |index| {
                     let freq = center - bw / 2 + 10_000 + 20_000 * index;
-                    Some(Subchannel {
+                    Subchannel {
                         center_khz: freq,
                         primary: Some(freq) == primary,
-                    })
+                    }
                 })
             })
+    }
+
+    /// Iterate only unpunctured subchannels, without allocating.
+    pub fn subchannels(self) -> impl Iterator<Item = Subchannel> {
+        self.nominal_subchannels()
+            .enumerate()
+            .filter_map(move |(index, sub)| (self.punctured & (1 << index) == 0).then_some(sub))
     }
 }
 
