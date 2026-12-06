@@ -565,3 +565,75 @@ fn role_values_and_mlo_qualification_are_explicit() -> Result<(), Error> {
     registry.publish_link(legacy)?;
     Ok(())
 }
+
+#[test]
+fn actual_ifindex_binding_is_hidden_exact_and_retained_until_drain() -> Result<(), Error> {
+    let radios = [radio(RADIO, &[])];
+    let other_radio = nz(2)?;
+    let other_radios = [radio(other_radio, &[])];
+    let mut owner = authority()?;
+    let mut registry = owner.registry();
+    let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
+    let ns2 = nz(2)?;
+    let foreign = register(&mut registry, ns2, profile(&other_radios, &[]))?;
+    let registration = spec(5, Role::Station).registration();
+    let first = registry.reserve_interface(wiphy, registration)?;
+    let index = NonZeroU32::new(5).ok_or(Error::Invalid)?;
+    let before = registry.discovery_revision();
+    assert_eq!(registry.reserved_interface(NS, first)?, registration);
+    assert_eq!(
+        registry.reserved_interface(ns2, first),
+        Err(Error::NotFound)
+    );
+    assert_eq!(registry.start(first), Err(Error::State));
+    assert_eq!(registry.publish_interface(first), Err(Error::Invalid));
+    assert_eq!(
+        registry.bind_ifindex(NS, first, NonZeroU32::MAX),
+        Err(Error::Invalid)
+    );
+    registry.bind_ifindex(NS, first, index)?;
+    assert_eq!(registry.discovery_revision(), before);
+    assert_eq!(registry.resolve(NS, selector(first)), Err(Error::NotFound));
+    registry.publish_interface(first)?;
+    assert_eq!(registry.reserved_interface(NS, first), Err(Error::State));
+    assert_eq!(
+        registry.resolve(NS, selector(first))?.spec.ifindex,
+        Some(index)
+    );
+    let active = registry.start(first)?;
+    registry.publish_start(active)?;
+    registry.close_interface(first)?;
+    let replacement = registry.reserve_interface(wiphy, registration)?;
+    assert_eq!(
+        registry.bind_ifindex(NS, replacement, index),
+        Err(Error::Busy)
+    );
+    // Linux index is namespace-local, even with an old closing owner.
+    let other = registry.reserve_interface(
+        foreign,
+        wireless_cfg80211::inventory::InterfaceRegistration {
+            radio: other_radio,
+            ..registration
+        },
+    )?;
+    registry.bind_ifindex(ns2, other, index)?;
+    registry.publish_interface(other)?;
+    assert_eq!(registry.retire_interface_drained(first), Err(Error::Busy));
+    registry.stopped_drained(active)?;
+    registry.retire_interface_drained(first)?;
+    registry.bind_ifindex(NS, replacement, index)?;
+    registry.publish_interface(replacement)?;
+    assert_ne!(first, replacement);
+    assert_eq!(registry.bind_ifindex(NS, first, index), Err(Error::Stale));
+    let management = registry.reserve_interface(wiphy, spec(6, Role::P2pDevice).registration())?;
+    assert_eq!(
+        registry.bind_ifindex(NS, management, index),
+        Err(Error::Invalid)
+    );
+    registry.publish_interface(management)?;
+    assert_eq!(
+        registry.resolve(NS, selector(management))?.spec.ifindex,
+        None
+    );
+    Ok(())
+}

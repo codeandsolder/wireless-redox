@@ -326,6 +326,33 @@ struct Handler<P, F, G> {
     core: Core<P, F, G>,
 }
 
+impl<P, F, G> Handler<P, F, G>
+where
+    P: ProfileSource + Send + 'static,
+    F: Frontend<P, genl::RequestBuffer> + Send + 'static,
+    G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
+{
+    // Keep decode/reservation and unlocked hardware execution in separate
+    // kernel stack frames. The native operation may contain a large
+    // decoded command even if the driver retains only compact work.
+    #[inline(never)]
+    fn reserve_request(
+        &self,
+        net: &genl::Net,
+        input: native::Input<'_, genl::RequestBuffer>,
+        output: replies::Encoding<'_>,
+    ) -> dispatch::Result<native::Dispatched<F::Work>> {
+        let mut state = self.core.state.lock();
+        let State { inventory, router } = &mut *state;
+        router.dispatch(
+            &mut inventory.registry(),
+            input,
+            &|namespace, ifindex| fallback(net, namespace, ifindex),
+            output,
+        )
+    }
+}
+
 impl<P, F, G> genl::Handler for Handler<P, F, G>
 where
     P: ProfileSource + Send + 'static,
@@ -347,21 +374,16 @@ where
         let net = request.namespace();
         let mut retained = Some(buffer);
         let mut output = self.core.output().map_err(|_| dispatch::Error::NO_MEMORY)?;
-        let accepted = {
-            let mut state = self.core.state.lock();
-            let State { inventory, router } = &mut *state;
-            router.dispatch(
-                &mut inventory.registry(),
-                native::Input {
-                    transport,
-                    payload: request.payload(),
-                    retained: &mut retained,
-                    index: scratch.index_mut(),
-                },
-                &|namespace, ifindex| fallback(&net, namespace, ifindex),
-                genl::standalone_encoding(&mut output),
-            )?
-        };
+        let accepted = self.reserve_request(
+            &net,
+            native::Input {
+                transport,
+                payload: request.payload(),
+                retained: &mut retained,
+                index: scratch.index_mut(),
+            },
+            genl::standalone_encoding(&mut output),
+        )?;
         request.warning(accepted.warning);
         // Any still-unclaimed request storage retires outside the lock.
         drop(retained);

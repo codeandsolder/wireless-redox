@@ -29,6 +29,7 @@ unsafe extern "C" {
         parent: *mut c_void,
         name: *const c_char,
         mac: *const u8,
+        dont_bridge: bool,
         owner: *const c_void,
         ops: *const Callbacks,
         output: *mut *mut net_device,
@@ -166,6 +167,10 @@ impl<C: Transmit> Registered<C> {
                 parent.map_or(core::ptr::null_mut(), NonNull::as_ptr),
                 config.name.as_char_ptr(),
                 config.registration.address.as_ptr(),
+                matches!(
+                    config.registration.role,
+                    Role::Station | Role::P2pClient | Role::Adhoc
+                ),
                 Arc::as_ptr(&endpoint).cast(),
                 &Endpoint::<C>::CALLBACKS,
                 &mut raw,

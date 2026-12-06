@@ -112,7 +112,11 @@ impl<C: Transmit> Registered<C> {
                 return Err(error);
             }
         };
-        endpoint.attach(device)?;
+        if let Err(error) = endpoint.attach(device) {
+            // SAFETY: private unregistered allocation.
+            unsafe { wireless_redox_netdev_free(raw) };
+            return Err(error);
+        }
         // SAFETY: this is the private original allocation. Register may
         // publish callbacks before returning, with the Arc already live.
         if let Err(error) = kernel::error::to_result(unsafe { wireless_redox_netdev_register(raw) })

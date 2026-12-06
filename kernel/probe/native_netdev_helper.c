@@ -6,12 +6,7 @@
 #include <linux/rtnetlink.h>
 #include <net/net_namespace.h>
 
-struct redox_netdev_ops {
-    int (*open)(const void *owner, struct net_device *dev);
-    void (*stop)(const void *owner, struct net_device *dev);
-    void (*renamed)(const void *owner, struct net_device *dev, const u8 *name);
-    bool (*xmit)(const void *owner, struct net_device *dev, struct sk_buff *skb);
-};
+#include "netdev_abi.h"
 
 struct redox_native_netdev {
     const void *owner;
@@ -68,16 +63,12 @@ static bool native_notifier_active;
 int wireless_redox_native_notifier_register(void);
 void wireless_redox_native_notifier_unregister(void);
 int wireless_redox_native_netdev_alloc(void *net, void *parent, const char *name,
-                                     const u8 *mac, const void *owner,
+                                     const u8 *mac, bool dont_bridge, const void *owner,
                                      const struct redox_netdev_ops *ops,
                                      struct net_device **output);
 int wireless_redox_native_netdev_register(struct net_device *dev);
 void wireless_redox_native_netdev_free(struct net_device *dev);
 void wireless_redox_native_netdev_unregister(struct net_device *dev);
-void wireless_redox_netdev_queue(struct net_device *dev, bool writable);
-void wireless_redox_netdev_carrier(struct net_device *dev, bool connected);
-void wireless_redox_netdev_tx_result(struct net_device *dev, u32 bytes, bool accepted);
-void wireless_redox_netdev_rx_result(struct net_device *dev, u32 bytes, bool accepted);
 
 int wireless_redox_native_notifier_register(void)
 {
@@ -104,7 +95,7 @@ void wireless_redox_native_notifier_unregister(void)
 }
 
 int wireless_redox_native_netdev_alloc(void *net, void *parent, const char *name,
-                                     const u8 *mac, const void *owner,
+                                     const u8 *mac, bool dont_bridge, const void *owner,
                                      const struct redox_netdev_ops *ops,
                                      struct net_device **output)
 {
@@ -129,6 +120,8 @@ int wireless_redox_native_netdev_alloc(void *net, void *parent, const char *name
     if (parent)
         SET_NETDEV_DEV(dev, (struct device *)parent);
     dev->netns_immutable = true;
+    if (dont_bridge)
+        dev->priv_flags |= IFF_DONT_BRIDGE;
     eth_hw_addr_set(dev, mac);
     dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
     dev->hw_features = 0;

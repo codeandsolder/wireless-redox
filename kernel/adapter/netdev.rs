@@ -406,7 +406,10 @@ impl<C: Transmit> Endpoint<C> {
             return;
         };
         // SAFETY: the fixed-size Linux name is stable under RTNL.
-        let name = unsafe { *name.as_ptr() };
+        let mut name = unsafe { *name.as_ptr() };
+        if let Some(end) = name.iter().position(|byte| *byte == 0) {
+            name[end..].fill(0);
+        }
         {
             let mut state = this.state.lock();
             if state.device != Some(Device(dev)) {

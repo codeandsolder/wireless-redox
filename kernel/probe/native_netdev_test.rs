@@ -52,8 +52,8 @@ type Registration =
 impl production_core::Execute for frontend::Work {
     type Completion = frontend::Completion;
 
-    fn execute(self, _: genl::Publisher) -> Self::Completion {
-        self.run()
+    fn execute(self, publisher: genl::Publisher) -> Self::Completion {
+        self.run(publisher)
     }
 }
 
@@ -106,7 +106,7 @@ impl kernel::Module for NativeNetdevTest {
 impl Drop for NativeNetdevTest {
     fn drop(&mut self) {
         let core = self.registration.core();
-        if frontend::drain(&core, self.id).is_err() {
+        if frontend::drain(&core, self.id, self.registration.publisher()).is_err() {
             pr_err!("wireless-redox native netdev test failed to drain endpoints\n");
         }
         core.close_registration();

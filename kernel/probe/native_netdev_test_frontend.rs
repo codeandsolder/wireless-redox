@@ -16,7 +16,9 @@ use wireless_cfg80211::{
         capability::{Combination, Common, Role},
     },
     nl80211::uapi as u,
-    runtime::production::{Accepted, Control, Frontend, Reservation, Response, WiphyReport},
+    runtime::production::{
+        Accepted, Control, EventPhase, Frontend, Reservation, Response, WiphyReport,
+    },
 };
 
 const FREQ: [FrequencyRange; 1] = [FrequencyRange {
@@ -106,7 +108,7 @@ impl native_netdev::Control for Admin {
             .terminal(id.wiphy(), |frontend, registry| {
                 let record = frontend.record_mut(id)?;
                 if let Some(active) = record.active
-                    && !matches!(record.state, State::Deleting)
+                    && !matches!(record.state, State::Deleting { .. })
                 {
                     registry.stop(active)?;
                 }
@@ -156,7 +158,10 @@ enum State {
     Creating,
     ReplyPending(Registered),
     Live(Registered),
-    Deleting,
+    Deleting {
+        view: InterfaceView,
+        generation: u32,
+    },
 }
 struct Record {
     namespace: Namespace,
@@ -183,7 +188,10 @@ pub(super) enum Work {
         registration: InterfaceRegistration,
         name: [u8; 16],
     },
-    Delete(Registered),
+    Delete {
+        core: Core,
+        registered: Registered,
+    },
 }
 pub(super) enum Completion {
     Created(InterfaceId, dispatch::Result<()>),
@@ -194,8 +202,13 @@ fn platform(error: kernel::error::Error) -> Error {
     Error::platform(error.to_errno())
 }
 
+unsafe extern "C" {
+    fn wireless_redox_test_early_open(ifindex: c_int) -> c_int;
+}
+
 fn create(
     core: &Core,
+    publisher: genl::Publisher,
     notifier: Arc<native_netdev::Notifier>,
     id: InterfaceId,
     registration: InterfaceRegistration,
@@ -225,6 +238,11 @@ fn create(
         )
     }
     .map_err(platform)?;
+    let ifindex = i32::try_from(registered.ifindex().get()).map_err(|_| Error::INVALID)?;
+    // SAFETY: this test-only helper looks up the actual retained device in
+    // init_net under RTNL. The native registration is still hidden.
+    kernel::error::to_result(unsafe { wireless_redox_test_early_open(ifindex) })
+        .map_err(platform)?;
     let mut pending = Some(registered);
     let joined = core
         .live(id.wiphy(), |frontend, registry| {
@@ -242,11 +260,85 @@ fn create(
     // On failure unregister outside the Core lock, before complete
     // cancels the exact hidden native reservation.
     drop(pending);
-    joined
+    joined?;
+    announce(core, publisher, id, u::NL80211_CMD_NEW_INTERFACE, &net);
+    Ok(())
+}
+
+fn generation(registry: &Registry<'_, Profile>) -> u32 {
+    let [a, b, c, d, _, _, _, _] = registry.discovery_revision().to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
+// The exact create/delete work is still retained across this event. Like
+// cfg80211, multicast is best effort; a transport error is not rollback.
+fn announce(
+    core: &Core,
+    publisher: genl::Publisher,
+    id: InterfaceId,
+    command: u8,
+    net: &genl::Net,
+) {
+    let result = core.notify(
+        id.wiphy(),
+        EventPhase::Live,
+        publisher,
+        Some(net),
+        |frontend, registry, output| {
+            let r = frontend.records[frontend.index(id)?]
+                .as_ref()
+                .ok_or(Error::STALE)?;
+            let (view, generation) = if let State::Deleting { view, generation } = r.state {
+                (view, generation)
+            } else {
+                (
+                    registry.resolve(
+                        r.namespace,
+                        Selector {
+                            wdev: Some(id.wire().get()),
+                            ..Selector::default()
+                        },
+                    )?,
+                    generation(registry),
+                )
+            };
+            Ok((
+                frontend
+                    .report(view, generation)?
+                    .event(command, r.namespace, output)?,
+                (),
+            ))
+        },
+        |_, _, (), delivered| delivered,
+    );
+    match result {
+        Ok(Ok(())) => (),
+        Ok(Err(_)) => pr_err!("wireless-redox interface multicast failed\n"),
+        Err(mut error) => {
+            if let Some(delivered) = error.delivery {
+                if core
+                    .finish_notification(&mut error.retained, delivered, |_, _, (), result| result)
+                    .is_err()
+                {
+                    pr_err!("wireless-redox interface event receipt did not rejoin\n");
+                }
+            }
+            pr_err!("wireless-redox interface event reservation or join failed\n");
+        }
+    }
+}
+
+fn remove(core: &Core, publisher: genl::Publisher, registered: Registered) -> InterfaceId {
+    let id = registered.id();
+    if let Ok(net) = genl::Net::initial() {
+        announce(core, publisher, id, u::NL80211_CMD_DEL_INTERFACE, &net);
+    }
+    drop(registered);
+    id
 }
 
 impl Work {
-    pub(super) fn run(self) -> Completion {
+    pub(super) fn run(self, publisher: genl::Publisher) -> Completion {
         match self {
             Self::Create {
                 core,
@@ -254,11 +346,12 @@ impl Work {
                 id,
                 registration,
                 name,
-            } => Completion::Created(id, create(&core, notifier, id, registration, &name)),
-            Self::Delete(registered) => {
-                let id = registered.id();
-                drop(registered);
-                Completion::Deleted(id)
+            } => Completion::Created(
+                id,
+                create(&core, publisher, notifier, id, registration, &name),
+            ),
+            Self::Delete { core, registered } => {
+                Completion::Deleted(remove(&core, publisher, registered))
             }
         }
     }
@@ -309,8 +402,16 @@ impl Device {
         if !matches!(r.state, State::Live(_)) {
             return Err(Error::BUSY);
         }
+        let view = registry.resolve(
+            r.namespace,
+            Selector {
+                wdev: Some(id.wire().get()),
+                ..Selector::default()
+            },
+        )?;
+        let generation = generation(registry);
         registry.close_interface(id)?;
-        match core::mem::replace(&mut r.state, State::Deleting) {
+        match core::mem::replace(&mut r.state, State::Deleting { view, generation }) {
             State::Live(registered) => Ok(registered),
             _ => Err(Error::STALE),
         }
@@ -324,7 +425,7 @@ impl Device {
         let i = self.index(id)?;
         if !self.records[i]
             .as_ref()
-            .is_some_and(|r| matches!(r.state, State::Deleting) && r.active.is_none())
+            .is_some_and(|r| matches!(r.state, State::Deleting { .. }) && r.active.is_none())
         {
             return Err(Error::BUSY);
         }
@@ -334,7 +435,11 @@ impl Device {
     }
 }
 
-pub(super) fn drain(core: &Core, wiphy: WiphyId) -> dispatch::Result<()> {
+pub(super) fn drain(
+    core: &Core,
+    wiphy: WiphyId,
+    publisher: genl::Publisher,
+) -> dispatch::Result<()> {
     loop {
         let next = core.live(wiphy, |frontend, registry| {
             let Some(id) = frontend.records.iter().flatten().next().map(|r| r.id) else {
@@ -345,8 +450,7 @@ pub(super) fn drain(core: &Core, wiphy: WiphyId) -> dispatch::Result<()> {
         let Some(registered) = next else {
             return Ok(());
         };
-        let id = registered.id();
-        drop(registered);
+        let id = remove(core, publisher, registered);
         core.terminal(wiphy, |frontend, registry| frontend.deleted(registry, id))??;
     }
 }
@@ -446,9 +550,11 @@ impl<B> Control<Profile, B> for Device {
                     name,
                 }))
             }
-            Operation::DeleteInterface(target) => self
-                .delete(registry, target.id())
-                .map(|registered| Accepted::Execute(Work::Delete(registered))),
+            Operation::DeleteInterface(target) => {
+                let core = self.core.clone().ok_or(Error::NO_DEVICE)?;
+                let registered = self.delete(registry, target.id())?;
+                Ok(Accepted::Execute(Work::Delete { core, registered }))
+            }
             _ => Err(Error::UNSUPPORTED),
         }
     }
@@ -509,7 +615,7 @@ impl Device {
         let r = self.records[self.index(view.id)?]
             .as_ref()
             .ok_or(Error::STALE)?;
-        let (State::Live(_) | State::ReplyPending(_)) = r.state else {
+        let (State::Live(_) | State::ReplyPending(_) | State::Deleting { .. }) = r.state else {
             return Err(Error::STALE);
         };
         let name = r.name.split(|b| *b == 0).next().ok_or(Error::INVALID)?;

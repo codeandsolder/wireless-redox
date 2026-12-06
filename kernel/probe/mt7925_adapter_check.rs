@@ -735,7 +735,7 @@ mod profile_check {
         mt7925_driver::{Live, Port},
         mt7925_interface,
         mt7925_regulatory::{self, Upper},
-        mt7925_scan_worker, mt7925_wiphy, netdev, netdev_check, wiphy,
+        mt7925_scan_worker, mt7925_wiphy, netdev_check, wiphy,
     };
     use core::num::{NonZeroU64, NonZeroUsize};
     use kernel::{prelude::*, sync::Arc};
