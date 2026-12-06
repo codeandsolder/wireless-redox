@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -77,6 +78,28 @@ static bool command(char *const args[], bool success, const char *expected, cons
     return r == pid && WIFEXITED(status) && WEXITSTATUS(status) != 125 && WEXITSTATUS(status) != 127 &&
            ((WEXITSTATUS(status) == 0) == success) &&
            (!expected || strstr(output, expected)) && (!absent || !strstr(output, absent));
+}
+
+static void contents(const char *path, const char *expected)
+{
+    char buf[1024];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    require(fd >= 0, path);
+    ssize_t n = read(fd, buf, sizeof(buf));
+    require(n >= 0 && (size_t)n == strlen(expected) && !memcmp(buf, expected, (size_t)n), path);
+    require(!close(fd), "close sysfs");
+}
+
+static void absent(const char *path)
+{
+    struct stat st;
+    require(lstat(path, &st) < 0 && errno == ENOENT, path);
+}
+
+static void same(const char *a, const char *b)
+{
+    struct stat left, right;
+    require(!stat(a, &left) && !stat(b, &right) && left.st_dev == right.st_dev && left.st_ino == right.st_ino, a);
 }
 
 static struct ifreq named(const char *name)
@@ -245,6 +268,17 @@ static uint64_t config_event(int fd, uint16_t family, uint8_t cmd, unsigned int 
     return id;
 }
 
+static void wiphy_event(int fd, uint16_t family, uint32_t index, const char *name)
+{
+    struct packet p;
+    receive(fd, &p);
+    struct nlmsghdr *h = (void *)p.data;
+    require(NLMSG_OK(h, p.length) && h->nlmsg_type == family && h->nlmsg_len >= NLMSG_HDRLEN + GENL_HDRLEN, "wiphy event header");
+    require(((struct genlmsghdr *)NLMSG_DATA(h))->cmd == NL80211_CMD_NEW_WIPHY, "wiphy event command");
+    require(number(genl_attr(h, NL80211_ATTR_WIPHY), sizeof(uint32_t)) == index && text_is(genl_attr(h, NL80211_ATTR_WIPHY_NAME), name), "wiphy event identity");
+    printf("NL80211 wiphy rename index=%u name=%s\n", index, name);
+}
+
 static void link_event(int fd, unsigned int type, unsigned int index, const char *name)
 {
     /* Admin and rename events can precede deletion; match exact identity. */
@@ -282,9 +316,12 @@ static void immutable_namespace(unsigned int index)
     require(pid >= 0, "namespace fork");
     if (!pid) {
         close(p[0]);
-        if (unshare(CLONE_NEWNET)) _exit(1);
+        if (unshare(CLONE_NEWNET | CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) || umount2("/sys", MNT_DETACH) || mount("sysfs", "/sys", "sysfs", 0, NULL)) _exit(1);
         bool ok = !if_nametoindex("redox-renamed") &&
-            command((char *const[]){"iw","dev",NULL}, true, NULL, "redox-renamed");
+            command((char *const[]){"iw","dev",NULL}, true, NULL, "redox-renamed") &&
+            command((char *const[]){"iw","phy",NULL}, true, NULL, "Wiphy") &&
+            access("/sys/class/ieee80211/radio-test", F_OK) < 0 &&
+            access("/sys/class/ieee80211/phy1", F_OK) < 0;
         unsigned char ready = (unsigned char)ok;
         if (write(p[1], &ready, 1) != 1) _exit(2);
         for (;;) pause();
@@ -313,9 +350,23 @@ int main(void)
     require(command((char *const[]){"iw","phy",NULL}, true, "Wiphy redox-native0", NULL), "phy");
     require(command((char *const[]){"iw","dev",NULL}, true, NULL, "wdev"), "empty inventory");
 
+    contents("/sys/class/ieee80211/redox-native0/index", "0\n");
+    contents("/sys/class/ieee80211/redox-native0/name", "redox-native0\n");
+    contents("/sys/class/ieee80211/redox-native0/macaddress", "02:00:00:00:00:01\n");
+    contents("/sys/class/ieee80211/redox-native0/address_mask", "00:00:00:00:00:0f\n");
+    contents("/sys/class/ieee80211/redox-native0/addresses", "02:00:00:00:00:01\n02:00:00:00:00:02\n");
+    contents("/sys/class/ieee80211/phy1/index", "1\n");
+    contents("/sys/class/ieee80211/phy1/addresses", "02:00:00:00:01:01\n");
+    same("/sys/class/ieee80211/redox-native0/device", "/sys/class/ieee80211/phy1/device");
+    same("/sys/class/ieee80211/redox-native0/device/ieee80211/phy1", "/sys/class/ieee80211/phy1");
     int events = listen_netlink(NETLINK_GENERIC, 0);
     uint16_t family = subscribe_config(events);
     int links = listen_netlink(NETLINK_ROUTE, RTMGRP_LINK);
+
+    require(command((char *const[]){"iw","phy#0","set","name","phy1",NULL}, false, "Invalid argument", NULL), "reserved phy name");
+    require(command((char *const[]){"iw","phy#1","set","name","redox-native0",NULL}, false, "Invalid argument", NULL), "existing phy name");
+    require(command((char *const[]){"iw","phy#0","set","name","redox-native0",NULL}, true, NULL, NULL), "no-op rename");
+    no_config_event(events);
 
     /* Collision with an existing non-wireless netdev must cancel the
      * exact hidden reservation without publishing an ifindex. */
@@ -335,6 +386,16 @@ int main(void)
     require(command((char *const[]){"iw","dev","redox0","info",NULL}, true, index_line, NULL), "actual ifindex reply");
     require(command((char *const[]){"iw","dev",NULL}, true, "Interface redox0", NULL), "actual allocated name");
     require(command((char *const[]){"ip","link","show","dev","redox0",NULL}, true, "link/ether 02:00:00:00:00:01", NULL), "actual MAC");
+    same("/sys/class/net/redox0/phy80211", "/sys/class/ieee80211/redox-native0");
+    same("/sys/class/ieee80211/redox-native0/device/net/redox0", "/sys/class/net/redox0");
+    require(command((char *const[]){"iw","phy#0","set","name","radio-test",NULL}, true, NULL, NULL), "physical rename");
+    wiphy_event(events, family, 0, "radio-test");
+    absent("/sys/class/ieee80211/redox-native0");
+    contents("/sys/class/ieee80211/radio-test/name", "radio-test\n");
+    contents("/sys/class/ieee80211/radio-test/index", "0\n");
+    same("/sys/class/net/redox0/phy80211", "/sys/class/ieee80211/radio-test");
+    require(command((char *const[]){"iw","phy",NULL}, true, "Wiphy radio-test", "redox-native0"), "renamed dump");
+    no_config_event(events);
     check_flags("redox0", false);
     require(command((char *const[]){"ip","link","set","dev","redox0","up",NULL}, true, NULL, NULL), "first admin up");
     check_flags("redox0", true);
@@ -374,6 +435,9 @@ int main(void)
     require(config_event(events, family, NL80211_CMD_DEL_INTERFACE, index, "redox0") == replacement,
             "unload deletes replacement wdev");
     link_event(links, RTM_DELLINK, index, "redox0");
+    absent("/sys/class/ieee80211");
+    absent("/sys/devices/redox-test-parent");
+    absent("/sys/class/net/redox0");
     require(!close(events) && !close(links), "close subscribers");
     finish(true);
 }

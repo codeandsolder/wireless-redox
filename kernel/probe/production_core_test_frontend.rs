@@ -111,7 +111,6 @@ struct Peer {
 #[derive(Debug)]
 pub(super) struct Device {
     radio: NonZeroU64,
-    name: &'static [u8],
     records: [Option<Record>; 4],
     closing: bool,
     fail_next: bool,
@@ -152,10 +151,9 @@ impl Work {
 }
 
 impl Device {
-    pub(super) const fn new(radio: NonZeroU64, name: &'static [u8]) -> Self {
+    pub(super) const fn new(radio: NonZeroU64) -> Self {
         Self {
             radio,
-            name,
             records: [const { None }; 4],
             closing: false,
             fail_next: false,
@@ -510,10 +508,7 @@ impl<B> Control<Profile, B> for Device {
 
 impl<B> Frontend<Profile, B> for Device {
     fn wiphy_report(&self) -> WiphyReport<'_> {
-        WiphyReport {
-            name: self.name,
-            bands: &BANDS,
-        }
+        WiphyReport { bands: &BANDS }
     }
     fn interface_report(
         &self,

@@ -16,6 +16,8 @@ use core::num::{NonZeroU32, NonZeroU64};
 pub mod capability;
 mod channel;
 mod interface;
+mod name;
+pub use name::{Name, Rename};
 mod slots;
 use capability::{Combination, Common, Role, Usage};
 pub use channel::{ChangeTicket, ChannelConfig};
@@ -398,6 +400,8 @@ struct Moving {
 pub struct Wiphy<P> {
     id: WiphyId,
     published: u64,
+    name: Name,
+    rename: Option<Rename>,
     namespace: Namespace,
     profile: P,
     phase: Phase,
@@ -703,6 +707,8 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         self.wiphys[slot.index()] = Some(Wiphy {
             id,
             published: 0,
+            name: Name::default_for(id),
+            rename: None,
             namespace,
             profile,
             phase: Phase::Reserved,
@@ -1509,7 +1515,9 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
     /// # Errors
     /// Stale, not live, or namespace move in progress.
     pub fn close_wiphy(&mut self, id: WiphyId) -> Result<(), Error> {
-        self.open_wiphy(id)?;
+        if self.open_wiphy(id)?.rename.is_some() {
+            return Err(Error::Busy);
+        }
         let n = self.wi(id)?;
         self.wiphys[n].as_mut().ok_or(Error::Stale)?.phase = Phase::Closing;
         self.discovery_changed();
@@ -1542,7 +1550,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         if w.namespace == target {
             return Err(Error::Invalid);
         }
-        if w.changing.is_some() {
+        if w.changing.is_some() || w.rename.is_some() {
             return Err(Error::Busy);
         }
         if self.interfaces.iter().flatten().any(|i| {

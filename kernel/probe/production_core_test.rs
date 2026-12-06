@@ -17,6 +17,8 @@ mod frontend;
 )]
 #[path = "../adapter/genl.rs"]
 mod genl;
+#[path = "native_wiphy_test_frontend.rs"]
+mod physical_parent;
 #[allow(
     dead_code,
     reason = "production core includes driver-facing entry points"
@@ -47,11 +49,12 @@ module! {
 }
 struct ProductionTest {
     registration: Registration,
+    _parent: physical_parent::Parent,
     id: WiphyId,
 }
 impl kernel::Module for ProductionTest {
     fn init(_: &'static ThisModule) -> Result<Self> {
-        let mut global = frontend::Device::new(NonZeroU64::MIN, b"global");
+        let mut global = frontend::Device::new(NonZeroU64::MIN);
         global.set_domain(*b"00", replies::RegScope::Global { cell_hint: false });
         let registration = Registration::register(
             global,
@@ -62,21 +65,39 @@ impl kernel::Module for ProductionTest {
                 reply_bytes: 4096,
             },
         )?;
+        let parent = physical_parent::Parent::register()?;
         let core = registration.core();
         let radio = NonZeroU64::new(2).ok_or(EINVAL)?;
         let net = genl::Net::initial()?;
         let id = core
-            .reserve(
-                &net,
-                frontend::Profile(radio),
-                frontend::Device::new(radio, b"redox-prod0"),
-            )
+            .reserve(&net, frontend::Profile(radio), frontend::Device::new(radio))
             .map_err(|(e, _, _)| Error::from_errno(e.linux()))?;
+        // SAFETY: test parent is retained by the module through child retirement.
+        if let Err(e) = unsafe {
+            core.attach_wiphy(
+                id,
+                &net,
+                parent.raw(),
+                Some(b"redox-prod0"),
+                production_core::native_wiphy::Addresses {
+                    permanent: [2, 0, 0, 0, 0, 1],
+                    mask: [0; 6],
+                    list: &[],
+                },
+            )
+        } {
+            let _ = core.cancel(id);
+            return Err(Error::from_errno(e.linux()));
+        }
         if let Err(e) = core.publish(id) {
             let _ = core.cancel(id);
             return Err(Error::from_errno(e.linux()));
         }
-        let test = Self { registration, id };
+        let test = Self {
+            registration,
+            id,
+            _parent: parent,
+        };
         // Guest loopback is an explicitly simulated interface view, not a
         // physical wireless device or native netdev registration.
         core.live(id, |frontend, reg| {
@@ -108,7 +129,7 @@ impl kernel::Module for ProductionTest {
                     let [a, b, c, d, _, _, _, _] = reg.discovery_revision().to_le_bytes();
                     let length = replies::Wiphy {
                         id,
-                        name: report.name,
+                        name: reg.wiphy_name(id)?.bytes(),
                         generation: u32::from_le_bytes([a, b, c, d]),
                         profile: reg.profile(net.id(), id)?,
                         limits: frontend.limits(id),

@@ -173,7 +173,6 @@ struct Record {
 
 pub(super) struct Device {
     radio: NonZeroU64,
-    name: &'static [u8],
     notifier: Arc<native_netdev::Notifier>,
     core: Option<Core>,
     records: KVec<Option<Record>>,
@@ -219,13 +218,13 @@ fn create(
         Arc::new(Admin(core.clone()), GFP_KERNEL).map_err(|_| Error::NO_MEMORY)?;
     let end = name.iter().position(|b| *b == 0).ok_or(Error::INVALID)?;
     let name = CStr::from_bytes_with_nul(&name[..=end]).map_err(|_| Error::INVALID)?;
-    // SAFETY: no physical parent, module callback ownership is joined by
+    // SAFETY: the retained original PHY owns the physical parent; callbacks join by
     // explicit deletion and module drainage. Execution is outside Core.
     let registered = unsafe {
         Registered::register(
             notifier,
             &net,
-            None,
+            core.wiphy(id.wiphy())?,
             native_netdev::Config {
                 id,
                 name,
@@ -360,7 +359,6 @@ impl Work {
 impl Device {
     pub(super) fn new(
         radio: NonZeroU64,
-        name: &'static [u8],
         notifier: Arc<native_netdev::Notifier>,
     ) -> kernel::error::Result<Self> {
         let mut records = KVec::with_capacity(4, GFP_KERNEL)?;
@@ -369,7 +367,6 @@ impl Device {
         }
         Ok(Self {
             radio,
-            name,
             notifier,
             core: None,
             records,
@@ -634,10 +631,7 @@ impl Device {
 }
 impl<B> Frontend<Profile, B> for Device {
     fn wiphy_report(&self) -> WiphyReport<'_> {
-        WiphyReport {
-            name: self.name,
-            bands: &BANDS,
-        }
+        WiphyReport { bands: &BANDS }
     }
     fn interface_report(
         &self,
