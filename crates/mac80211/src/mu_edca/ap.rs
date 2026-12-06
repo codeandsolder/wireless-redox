@@ -12,15 +12,15 @@ use crate::telemetry::Stamp;
 pub struct Config {
     /// Actual AP contention; never copied implicitly from the STA MU table.
     pub local: [Legacy; 4],
-    /// Advertised QoS Info upper nibble, excluding the update count.
+    /// Advertised `QoS` Info upper nibble, excluding the update count.
     pub qos_flags: u8,
     /// MU parameters in native AC order. None withdraws the element.
     pub mu: Option<[Record; 4]>,
 }
 
 impl Config {
-    fn valid(self) -> bool {
-        self.qos_flags & 15 == 0
+    const fn valid(self) -> bool {
+        self.qos_flags.trailing_zeros() >= 4
     }
 }
 
@@ -75,8 +75,13 @@ impl Authority {
     /// Initial hardware/beacon state is unconfirmed until a complete publish.
     ///
     /// # Errors
-    /// Missing AP link identity or invalid QoS flags.
-    pub fn new(identity: Identity, control: Control, config: Config, at: Stamp) -> Result<Self> {
+    /// Missing AP link identity or invalid `QoS` flags.
+    pub const fn new(
+        identity: Identity,
+        control: Control,
+        config: Config,
+        at: Stamp,
+    ) -> Result<Self> {
         if !identity.valid() || identity.scope.peer.is_some() || !config.valid() {
             return Err(Error::Invalid);
         }
@@ -156,11 +161,16 @@ impl Authority {
         self.begin(Control::Host, config, at)
     }
 
-    /// Accept an original qualified firmware suggestion for this generation.
+    /// Accept a fresh original qualified firmware suggestion for this generation.
     ///
     /// # Errors
     /// Stale source, wrong owner, clock or conflicting transaction.
-    pub fn begin_device(&mut self, suggestion: Suggestion, now: Stamp) -> Result<Publication> {
+    pub fn begin_device(
+        &mut self,
+        suggestion: Suggestion,
+        now: Stamp,
+        max_age_ns: core::num::NonZeroU64,
+    ) -> Result<Publication> {
         if suggestion.identity != self.identity
             || suggestion.base != self.applied.map(|p| p.generation)
             || suggestion.serial <= self.suggestion_serial
@@ -168,17 +178,34 @@ impl Authority {
             return Err(Error::Stale);
         }
         elapsed(suggestion.at, self.changed)?;
-        elapsed(now, suggestion.at)?;
+        if elapsed(now, suggestion.at)? > max_age_ns.get() {
+            return Err(Error::Stale);
+        }
         let publication = self.begin(Control::Device, suggestion.config, now)?;
         self.suggestion_serial = suggestion.serial;
         Ok(publication)
     }
 
+    /// Recheck the staged publication before physical visibility.
+    ///
+    /// # Errors
+    /// Wrong or closed owner or nonmonotonic clock.
+    pub fn validate(&mut self, publication: Publication, at: Stamp) -> Result<()> {
+        if self.closed || self.uncertain || self.pending.is_none_or(|(p, _)| p != publication) {
+            return Err(Error::Stale);
+        }
+        elapsed(at, self.time)?;
+        self.time = at;
+        Ok(())
+    }
+
     /// Complete actual joined beacon and physical parameter application.
     ///
     /// Applied means both are confirmed for exactly this generation.
-    /// Rejected means neither became visible, or both were definitely
-    /// restored. A partially visible/unknown transaction closes further
+    /// Rejected means no new beacon became visible and local programming
+    /// was either unapplied or definitely restored. Once any new beacon
+    /// was transmitted, rollback cannot erase its wire count. A partially
+    /// visible/unknown transaction closes further
     /// updates until all original producers have been fenced.
     ///
     /// # Errors
@@ -213,13 +240,13 @@ impl Authority {
 
     /// Close the link to new updates. Pending work still belongs to the
     /// original beacon/programming producers until they are joined.
-    pub fn close(&mut self) {
+    pub const fn close(&mut self) {
         self.closed = true;
     }
 
     /// Retire physical knowledge after an actual joined fence; a new
     /// owner incarnation is required to resume after uncertainty or closure.
-    pub fn fenced(&mut self) {
+    pub const fn fenced(&mut self) {
         self.pending = None;
         self.applied = None;
         self.closed = true;

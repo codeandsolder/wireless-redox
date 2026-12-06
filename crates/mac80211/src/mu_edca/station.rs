@@ -16,7 +16,7 @@ pub struct Legacy {
 }
 
 impl Legacy {
-    /// Construct qualified ordinary station EDCA parameters.
+    /// Construct qualified ordinary EDCA parameters (AP may use AIFSN 1).
     ///
     /// # Errors
     /// Invalid AIFSN or contention window exponents.
@@ -37,12 +37,12 @@ impl Legacy {
     pub const fn aifsn(self) -> u8 {
         self.aifsn
     }
-    /// Ordinary CWmin exponent.
+    /// Ordinary `CWmin` exponent.
     #[must_use = "restore the current ordinary contention parameters"]
     pub const fn ecw_min(self) -> u8 {
         self.ecw_min
     }
-    /// Ordinary CWmax exponent.
+    /// Ordinary `CWmax` exponent.
     #[must_use = "restore the current ordinary contention parameters"]
     pub const fn ecw_max(self) -> u8 {
         self.ecw_max
@@ -104,7 +104,7 @@ pub struct Application {
 /// A qualified, original successful HE TB transmission report.
 ///
 /// The caller joins the Basic Trigger addressed to this STA with original
-/// QoS data ACs that succeeded (immediate ACK/BA if required, otherwise
+/// `QoS` data ACs that succeeded (immediate ACK/BA if required, otherwise
 /// successful no-ACK transmission). A null, BSR, ordinary EDCA success or
 /// mere trigger reception is not this report. The mask uses native AC order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,7 +115,7 @@ pub struct TriggerSuccess {
     pub serial: u64,
     /// Original success time in the owner clock.
     pub at: Stamp,
-    /// ACs with at least one successful qualifying QoS data frame.
+    /// ACs with at least one successful qualifying `QoS` data frame.
     pub acs: u8,
 }
 
@@ -303,13 +303,14 @@ impl Authority {
             identity: self.identity,
             generation: self.generation,
             modes: Ac::ALL.map(|ac| {
-                self.active[ac.index()].map_or(Mode::Legacy(self.legacy[ac.index()]), |active| {
-                    Mode::Mu {
+                self.active[ac.index()].map_or_else(
+                    || Mode::Legacy(self.legacy[ac.index()]),
+                    |active| Mode::Mu {
                         record: active.record,
                         started: active.started,
                         legacy: self.legacy[ac.index()],
-                    }
-                })
+                    },
+                )
             }),
         }
     }
@@ -349,6 +350,25 @@ impl Authority {
         self.application_serial = serial;
         self.pending = Some(application);
         Ok(application)
+    }
+
+    /// Recheck the exact application immediately before physical
+    /// programming under the existing producer serialization.
+    ///
+    /// An expired timer or changed table invalidates a deferred attempt;
+    /// complete the rejected attempt only after joining its original work.
+    ///
+    /// # Errors
+    /// Stale receipt, owner or clock.
+    pub fn validate_apply(&mut self, application: Application, at: Stamp) -> Result<()> {
+        if self.pending != Some(application) {
+            return Err(Error::Stale);
+        }
+        self.advance(application.snapshot.identity, at)?;
+        if self.desired() != application.snapshot {
+            return Err(Error::Stale);
+        }
+        Ok(())
     }
 
     /// Complete the exact outstanding application. A stale desired
@@ -408,7 +428,7 @@ impl Authority {
 
     /// Close this link to further work; join the original application
     /// producer and restore/retire physical resources separately.
-    pub fn close(&mut self) {
+    pub const fn close(&mut self) {
         self.closed = true;
     }
 

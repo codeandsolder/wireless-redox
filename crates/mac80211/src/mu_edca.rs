@@ -65,7 +65,7 @@ pub struct Identity {
 }
 
 impl Identity {
-    fn valid(self) -> bool {
+    const fn valid(self) -> bool {
         self.scope.interface.is_some() && self.scope.link.is_some()
     }
 }

@@ -138,7 +138,7 @@ fn exhaustive_record_wire_validation() -> Test {
             for max in 0_u8..16 {
                 for acm in [false, true] {
                     let mut raw = table.payload();
-                    raw[1] = aifsn | u8::from(acm) * 16;
+                    raw[1] = aifsn | (u8::from(acm) * 16);
                     raw[2] = min | max << 4;
                     let actual = Parameters::decode(&raw);
                     let expected = Record::new(aifsn, min, max, acm, timer(1));
@@ -286,9 +286,9 @@ fn device_suggestions_bound_to_original_generation() -> Test {
         at: at(1),
         config: config(1)?,
     };
-    let first = owner.begin_device(suggestion, at(2))?;
+    let first = owner.begin_device(suggestion, at(2), nz(10_000))?;
     owner.finish(first, Outcome::Applied, at(3))?;
-    assert_eq!(owner.begin_device(suggestion, at(4)), Err(Error::Stale));
+    assert_eq!(owner.begin_device(suggestion, at(4), nz(10_000)), Err(Error::Stale));
     let suggestion = ap::Suggestion {
         base: Some(first.generation),
         serial: 2,
@@ -296,9 +296,13 @@ fn device_suggestions_bound_to_original_generation() -> Test {
         config: config(2)?,
         ..suggestion
     };
-    let next = owner.begin_device(suggestion, at(5))?;
+    assert_eq!(
+        owner.begin_device(suggestion, at(5), nz(999)),
+        Err(Error::Stale)
+    );
+    let next = owner.begin_device(suggestion, at(5), nz(10_000))?;
     owner.finish(next, Outcome::Rejected, at(6))?;
-    assert_eq!(owner.begin_device(suggestion, at(7)), Err(Error::Stale));
+    assert_eq!(owner.begin_device(suggestion, at(7), nz(10_000)), Err(Error::Stale));
     Ok(())
 }
 
@@ -393,5 +397,62 @@ fn adaptation_bounded_by_real_service_and_publication_dwell() -> Test {
             .map(|r| r.timer().get()),
         [6, 3, 5, 5]
     );
+    Ok(())
+}
+
+#[test]
+fn deferred_application_must_recheck_timer_and_link_at_publication() -> Test {
+    let mut owner = station::Authority::new(STA, Control::Host, at(0), legacy()?)?;
+    owner.advertise(advertise(1, 1, Some(Parameters::new(0, records(1)?)))?)?;
+    owner.triggered(success(1, 2, 1))?;
+    let pending = owner.begin_apply(STA, at(3))?;
+    owner.validate_apply(pending, at(8193))?;
+    assert_eq!(owner.validate_apply(pending, at(8194)), Err(Error::Stale));
+    owner.finish_apply(pending, Outcome::Rejected)?;
+    let legacy = owner.begin_apply(STA, at(8194))?;
+    owner.validate_apply(legacy, at(8194))?;
+    owner.close();
+    assert_eq!(owner.validate_apply(legacy, at(8195)), Err(Error::Stale));
+    owner.finish_apply(legacy, Outcome::Rejected)?;
+    let mut ap = ap::Authority::new(AP, Control::Host, config(1)?, at(0))?;
+    let publication = ap.begin_host(config(1)?, at(1))?;
+    ap.validate(publication, at(2))?;
+    ap.close();
+    assert_eq!(ap.validate(publication, at(3)), Err(Error::Stale));
+    ap.finish(publication, Outcome::Rejected, at(3))?;
+    Ok(())
+}
+
+#[test]
+fn same_count_snapshot_and_independent_ac_expiry_do_not_restart_other_timers() -> Test {
+    let mut owner = station::Authority::new(STA, Control::Host, at(0), legacy()?)?;
+    // No MU advertisement: a qualified trigger cannot start a timer.
+    owner.triggered(success(1,1,1))?;
+    assert_eq!(owner.remaining(at(1))?,None);
+    let mut table = records(1)?;
+    table[Ac::Video.index()] = records(2)?[Ac::Video.index()];
+    let first = Parameters::new(0,table);
+    owner.advertise(advertise(1,2,Some(first))?)?;
+    owner.triggered(success(2,3,1))?;
+    owner.triggered(success(3,5,2))?;
+    let old = owner.desired();
+    owner.advertise(advertise(2,6,Some(first))?)?;
+    assert_eq!(owner.desired(),old);
+    assert_eq!(owner.advertise(advertise(2,7,Some(first))?),Err(Error::Stale));
+    // Fresh complete wire snapshots remain authoritative even across 16
+    // missed updates that leave the same four-bit count.
+    let replacement = Parameters::new(0,records(3)?);
+    owner.advertise(advertise(3,8,Some(replacement))?)?;
+    assert_ne!(owner.desired().generation,old.generation);
+    owner.advance(STA,at(8195))?;
+    assert!(matches!(owner.desired().modes[0],station::Mode::Legacy(_)));
+    assert!(matches!(owner.desired().modes[1],station::Mode::Mu{record,..} if record.timer()==timer(2)));
+    owner.triggered(success(4,8196,1))?;
+    assert!(matches!(owner.desired().modes[0],station::Mode::Mu{record,..} if record.timer()==timer(3)));
+    let foreign = Identity { epoch:nz(99),..STA };
+    assert_eq!(owner.triggered(station::TriggerSuccess { identity:foreign,..success(5,8197,1) }),Err(Error::Stale));
+    owner.advance(STA,at(16389))?;
+    assert!(matches!(owner.desired().modes[1],station::Mode::Legacy(_)));
+    assert!(matches!(owner.desired().modes[0],station::Mode::Mu{..}));
     Ok(())
 }

@@ -14,7 +14,7 @@ use core::num::{NonZeroU8, NonZeroU64};
 pub struct Load {
     /// Observed UL demand pressure.
     pub uplink_permille: u16,
-    /// Successful UL QoS payload served by qualifying triggers.
+    /// Successful UL `QoS` payload served by qualifying triggers.
     pub triggered_permille: u16,
     /// Actual DL MU/OFDMA airtime fraction.
     pub downlink_mu_permille: u16,
@@ -155,10 +155,10 @@ impl Authority {
             return Err(Error::Busy);
         }
         let (current, changed) = self.confirmed().ok_or(Error::Busy)?;
-        if report.identity != self.identity
-            || report.generation != current.generation
-            || report.serial <= self.suggestion_serial
-        {
+        if report.identity != self.identity || report.generation != current.generation {
+            return Err(Error::Stale);
+        }
+        if report.serial <= self.suggestion_serial {
             return Err(Error::Stale);
         }
         elapsed(now, self.time)?;

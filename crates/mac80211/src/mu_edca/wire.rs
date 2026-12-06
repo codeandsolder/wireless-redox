@@ -79,12 +79,12 @@ impl Record {
     pub fn duration_ns(self) -> u64 {
         u64::from(self.timer.get()) * 8_192_000
     }
-    /// CWmin, inclusive number of backoff slots.
+    /// `CWmin`, inclusive number of backoff slots.
     #[must_use = "program the actual contention window"]
     pub const fn cw_min(self) -> u16 {
         (1 << self.ecw_min) - 1
     }
-    /// CWmax, inclusive number of backoff slots.
+    /// `CWmax`, inclusive number of backoff slots.
     #[must_use = "program the actual contention window"]
     pub const fn cw_max(self) -> u16 {
         (1 << self.ecw_max) - 1
@@ -92,7 +92,7 @@ impl Record {
 }
 
 /// Atomic four-AC advertised table in shared scheduler AC order.
-/// QoS Info's upper nibble is carried verbatim, not interpreted as
+/// `QoS` Info's upper nibble is carried verbatim, not interpreted as
 /// independent capabilities or admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Parameters {
@@ -106,7 +106,7 @@ impl Parameters {
     pub const fn new(qos_info: u8, records: [Record; 4]) -> Self {
         Self { qos_info, records }
     }
-    /// Original complete QoS Info octet.
+    /// Original complete `QoS` Info octet.
     #[must_use = "preserve the full QoS Info field"]
     pub const fn qos_info(self) -> u8 {
         self.qos_info
@@ -139,7 +139,13 @@ impl Parameters {
             return Err(Error::Wire);
         }
         let mut table = [None; 4];
-        for (index, (bytes, ac)) in records.chunks_exact(3).zip(WIRE_ORDER).enumerate() {
+        for (index, (bytes, ac)) in records
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(WIRE_ORDER)
+            .enumerate()
+        {
             if bytes[0] & 0x80 != 0 || usize::from((bytes[0] >> 5) & 3) != index {
                 return Err(Error::Invalid);
             }
