@@ -122,6 +122,7 @@ pub struct Authority {
     serial: u64,
     active: Option<Active>,
     context: Option<Key>,
+    last_issue: Option<Stamp>,
     last_same: Option<Stamp>,
     last_alternate: Option<Stamp>,
 }
@@ -135,6 +136,7 @@ impl Authority {
             serial: 0,
             active: None,
             context: None,
+            last_issue: None,
             last_same: None,
             last_alternate: None,
         }
@@ -176,6 +178,9 @@ impl Authority {
         }
         let alternate =
             base.rate.nss.ok_or(Error::Invalid)? != candidate.rate.nss.ok_or(Error::Invalid)?;
+        if self.last_issue.is_some_and(|s| now.elapsed_ns(s).is_none()) {
+            return Err(Error::Stale);
+        }
         self.expire(now);
         let (last, interval) = if alternate {
             (&mut self.last_alternate, policy.alternate_nss_ns)
@@ -196,6 +201,7 @@ impl Authority {
         };
         self.serial = serial.get();
         self.context = Some(base);
+        self.last_issue = Some(now);
         self.active = Some(Active {
             ticket,
             start: now,
@@ -310,9 +316,10 @@ impl Authority {
     }
 
     /// Fence outstanding work and clear interval history when context changes.
-    pub fn fence(&mut self) {
+    pub const fn fence(&mut self) {
         self.context = None;
         self.active = None;
+        self.last_issue = None;
         self.last_same = None;
         self.last_alternate = None;
     }

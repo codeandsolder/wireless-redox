@@ -1462,3 +1462,18 @@ original iterator transcript, original first-match MLD callback and all
 256 operating classes, including truncated group geometry. Focused native
 tests separately cover the stricter ambiguity/outer-IE checks and disabled
 link flags. Run `scripts/rnr-parity.sh ARCHIVE SCRATCH TARGET COMPILER...`.
+
+### Rate-quality evidence
+
+The shared MAC rate-quality estimator keeps the measured attempt denominator
+separate from the inferred retry-chain denominator. The latter follows the
+pinned Linux `net/mac80211/rc80211_minstrel_ht.c` status-accounting branch:
+try count multiplied by original aggregate length, with reported successful
+MPDUs credited to the final rate. It does not infer member ACKs or individual
+retry counts. `scripts/rate-quality-parity.sh` extracts and runs that original
+C branch for both status layouts, including repeated rates and no-ACK and
+missing-aggregate status; fixtures avoid the original 16-bit counter overflow.
+The Rust estimator uses checked widened counts and independently verifies
+freshness, source, measurement granularity, scope and paired byte/airtime
+coverage. Host probe receipts are advisory and require explicit host rate-control
+delegation; no target firmware probing support is presumed.

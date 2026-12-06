@@ -176,9 +176,9 @@ pub enum Direction {
 /// Original traffic classification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Traffic {
-    /// Known QoS TID.
+    /// Known `QoS` TID.
     Qos(Tid),
-    /// Known non-QoS traffic.
+    /// Known non-`QoS` traffic.
     NonQos,
     /// Classification unavailable.
     Unknown,
@@ -263,6 +263,8 @@ pub enum Error {
     Stale,
     /// Count arithmetic overflow.
     Overflow,
+    /// Caller provided empty observation history storage.
+    Capacity,
 }
 
 /// Immutable, independently aged evidence for one rate and context.
@@ -276,74 +278,194 @@ pub struct Snapshot {
     pub unit: Unit,
     /// Clock used by every metric's first and last tick.
     pub last_end: Stamp,
+    /// Number of retained, fresh original observation intervals.
+    pub intervals: usize,
+    /// At least one otherwise fresh interval was evicted for capacity.
+    pub history_truncated: bool,
     /// Only fresh, independently qualified metrics.
     pub metrics: Metrics,
 }
 
-/// Bounded, allocation-free owner of one rate/size/context series.
-/// Pool each metric independently and retain its actual sampled intervals.
-/// The caller allocates one instance per candidate or retires it with its
-/// authoritative peer/channel/source generation.
-#[derive(Debug)]
-pub struct Series {
-    evidence: Snapshot,
-    horizon_ns: NonZeroU64,
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    start_tick: u64,
+    end_tick: u64,
+    duration_ns: NonZeroU64,
+    counts: Counts,
+    uncertainty_ns: Option<u64>,
 }
 
-impl Series {
-    /// Start a series from one qualified interval.
+impl Sample {
+    const fn new(window: &Window, duration_ns: NonZeroU64) -> Self {
+        Self {
+            start_tick: window.start.ticks,
+            end_tick: window.end.ticks,
+            duration_ns,
+            counts: window.counts,
+            uncertainty_ns: window.uncertainty_ns,
+        }
+    }
+
+    fn fresh(&self, now: Stamp, horizon: NonZeroU64) -> bool {
+        fresh(self.start_tick, now, horizon)
+    }
+}
+
+fn fresh(tick: u64, now: Stamp, horizon: NonZeroU64) -> bool {
+    now.elapsed_ns(Stamp { ticks: tick, ..now })
+        .is_some_and(|age| age <= horizon.get())
+}
+
+/// Caller-allocated slot in a rate's bounded observation history.
+///
+/// The series owns access to the storage. The slot is not a packet owner.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Slot(Option<Sample>);
+
+/// Bounded, allocation-free owner of one rate/size/context series.
+///
+/// Ingestion is constant-time except for amortized expiry of old intervals.
+/// Only policy readers replay the bounded history to independently pool
+/// fresh metrics. Capacity pressure is explicit; expired counts never
+/// acquire a new timestamp. No allocator or per-station registry is used.
+#[derive(Debug)]
+pub struct Series<S> {
+    storage: S,
+    key: Key,
+    source: NonZeroU64,
+    unit: Unit,
+    last_end: Stamp,
+    horizon_ns: NonZeroU64,
+    head: usize,
+    len: usize,
+    capacity_loss: Option<u64>,
+}
+
+const fn advance(index: usize, offset: usize, capacity: usize) -> usize {
+    let tail = capacity - index;
+    if offset >= tail {
+        offset - tail
+    } else {
+        index + offset
+    }
+}
+
+impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Series<S> {
+    /// Start a series with caller-owned, nonempty history storage.
     ///
     /// # Errors
-    /// Invalid evidence, future timestamps or an interval exceeding the horizon.
-    pub fn new(window: &Window, now: Stamp, horizon_ns: NonZeroU64) -> Result<Self, Error> {
+    /// Invalid evidence, future timestamps, insufficient history capacity,
+    /// or an interval exceeding the horizon.
+    pub fn new(
+        mut storage: S,
+        window: &Window,
+        now: Stamp,
+        horizon_ns: NonZeroU64,
+    ) -> Result<Self, Error> {
         let duration = validate(window, now, horizon_ns)?;
-        let mut metrics = Metrics::default();
-        metrics.observe(window, duration, now, horizon_ns)?;
+        let slot = storage.as_mut().first_mut().ok_or(Error::Capacity)?;
+        slot.0 = Some(Sample::new(window, duration));
         Ok(Self {
-            evidence: Snapshot {
-                key: window.key,
-                source: window.source,
-                unit: window.unit,
-                last_end: window.end,
-                metrics,
-            },
+            storage,
+            key: window.key,
+            source: window.source,
+            unit: window.unit,
+            last_end: window.end,
             horizon_ns,
+            head: 0,
+            len: 1,
+            capacity_loss: None,
         })
     }
 
-    /// Pool a nonoverlapping interval. Absent metrics leave their own previous
-    /// qualified evidence untouched; they do not get a fabricated zero or
-    /// freshness update. All updates are transactional on overflow.
+    fn sample(&self, offset: usize) -> Result<&Sample, Error> {
+        let slots = self.storage.as_ref();
+        slots
+            .get(advance(self.head, offset, slots.len()))
+            .and_then(|slot| slot.0.as_ref())
+            .ok_or(Error::Invalid)
+    }
+
+    fn expired(&self, now: Stamp) -> Result<usize, Error> {
+        let mut count = 0;
+        while count < self.len && !self.sample(count)?.fresh(now, self.horizon_ns) {
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Retain a nonoverlapping interval without mixing source granularity.
+    /// Drop expired whole intervals; if the caller's capacity is exhausted,
+    /// evict the oldest interval and report the loss in subsequent snapshots.
     ///
     /// # Errors
-    /// Invalid, incompatible or stale evidence, or overflowing counters.
+    /// Invalid, incompatible or stale evidence.
     pub fn observe(&mut self, next: &Window, now: Stamp) -> Result<(), Error> {
         let duration = validate(next, now, self.horizon_ns)?;
-        if self.evidence.key != next.key
-            || self.evidence.source != next.source
-            || self.evidence.unit != next.unit
-        {
+        if self.key != next.key || self.source != next.source || self.unit != next.unit {
             return Err(Error::Domain);
         }
-        if next.start.elapsed_ns(self.evidence.last_end).is_none() {
+        if next.start.elapsed_ns(self.last_end).is_none() {
             return Err(Error::Stale);
         }
-        self.evidence
-            .metrics
-            .observe(next, duration, now, self.horizon_ns)?;
-        self.evidence.last_end = next.end;
+        let capacity = self.storage.as_ref().len();
+        let expired = self.expired(now)?;
+        let mut head = advance(self.head, expired, capacity);
+        let mut len = self.len - expired;
+        let mut capacity_loss = self
+            .capacity_loss
+            .filter(|tick| fresh(*tick, now, self.horizon_ns));
+        if len == capacity {
+            capacity_loss = Some(self.sample(expired)?.start_tick);
+            head = advance(head, 1, capacity);
+            len -= 1;
+        }
+        let slot = self
+            .storage
+            .as_mut()
+            .get_mut(advance(head, len, capacity))
+            .ok_or(Error::Invalid)?;
+        slot.0 = Some(Sample::new(next, duration));
+        self.head = head;
+        self.len = len + 1;
+        self.capacity_loss = capacity_loss;
+        self.last_end = next.end;
         Ok(())
     }
 
-    /// Fresh pooled evidence only. Expired individual metrics are absent.
-    #[must_use = "retain the qualified rate-quality result"]
-    pub fn snapshot(&self, now: Stamp) -> Option<Snapshot> {
-        if now.elapsed_ns(self.evidence.last_end)? > self.horizon_ns.get() {
-            return None;
+    /// Replay fresh whole intervals. Missing measurements do not erase or
+    /// refresh independently available evidence. A ratio is pooled only
+    /// from intervals containing both numerator and denominator.
+    ///
+    /// # Errors
+    /// The sum of individually valid counts exceeds its representation.
+    pub fn snapshot(&self, now: Stamp) -> Result<Option<Snapshot>, Error> {
+        if now
+            .elapsed_ns(self.last_end)
+            .is_none_or(|age| age > self.horizon_ns.get())
+        {
+            return Ok(None);
         }
-        let mut snapshot = self.evidence.clone();
-        snapshot.metrics.expire(now, self.horizon_ns);
-        Some(snapshot)
+        let expired = self.expired(now)?;
+        let intervals = self.len - expired;
+        if intervals == 0 {
+            return Ok(None);
+        }
+        let mut metrics = Metrics::default();
+        for offset in expired..self.len {
+            metrics.observe(self.sample(offset)?)?;
+        }
+        Ok(Some(Snapshot {
+            key: self.key,
+            source: self.source,
+            unit: self.unit,
+            last_end: self.last_end,
+            intervals,
+            history_truncated: self
+                .capacity_loss
+                .is_some_and(|tick| fresh(tick, now, self.horizon_ns)),
+            metrics,
+        }))
     }
 }
 

@@ -1,0 +1,979 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::{NonZeroU32, NonZeroU64};
+use wireless_ieee80211::qos::Tid;
+use wireless_mac80211::{
+    rate_quality::{
+        self as rq,
+        chain::{self, Ack, Chain, Stage},
+        probe, signal, *,
+    },
+    telemetry::{Clock, Scope, Stamp, Unit},
+};
+
+type Test<T = ()> = Result<T, String>;
+fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Test<T> {
+    r.map_err(|e| format!("{e:?}"))
+}
+const fn nz(n: u64) -> NonZeroU64 {
+    match NonZeroU64::new(n) {
+        Some(n) => n,
+        None => NonZeroU64::MIN,
+    }
+}
+const fn nz32(n: u32) -> NonZeroU32 {
+    match NonZeroU32::new(n) {
+        Some(n) => n,
+        None => NonZeroU32::MIN,
+    }
+}
+const CLOCK: Clock = Clock {
+    domain: nz(10),
+    hz: nz(1_000_000_000),
+};
+const fn stamp(ticks: u64) -> Stamp {
+    Stamp {
+        clock: CLOCK,
+        ticks,
+    }
+}
+const SCOPE: Scope = Scope {
+    device: nz(1),
+    radio: nz(2),
+    interface: Some(nz(3)),
+    link: Some(nz(4)),
+    peer: Some(nz(5)),
+};
+const RATE: Rate = Rate {
+    phy: Phy::He,
+    format: Some(Format::HeSu),
+    index: Index::Mcs(5),
+    nss: Some(nz32(2)),
+    gi_ns: Some(nz32(800)),
+    width_mhz: Some(nz32(80)),
+    allocation: Some(Allocation::Channel(nz32(80))),
+    mode: Some(Mode::Su),
+    ldpc: Some(true),
+    stbc: Some(false),
+    dcm: Some(false),
+    beamformed: Some(false),
+};
+const KEY: Key = Key {
+    scope: SCOPE,
+    traffic: Traffic::NonQos,
+    direction: Direction::Tx,
+    channel: nz(6),
+    chains: nz(7),
+    sounding: Some(nz(8)),
+    rate: RATE,
+    size_class: SizeClass::Range {
+        min: 128,
+        max: 1500,
+    },
+};
+const fn fraction(count: u64, total: u64) -> Fraction {
+    Fraction {
+        count,
+        total: nz(total),
+    }
+}
+const fn window(start: u64, end: u64, counts: Counts) -> Window {
+    Window {
+        key: KEY,
+        source: nz(9),
+        unit: Unit::Aggregate,
+        start: stamp(start),
+        end: stamp(end),
+        counts,
+        uncertainty_ns: Some(2),
+    }
+}
+fn series<const N: usize>(w: &Window, horizon: u64) -> Test<Series<[Slot; N]>> {
+    check(Series::new([Slot::default(); N], w, w.end, nz(horizon)))
+}
+fn snapshot<S: AsRef<[Slot]> + AsMut<[Slot]>>(s: &Series<S>, now: Stamp) -> Test<Snapshot> {
+    check(s.snapshot(now))?.ok_or_else(|| "no fresh snapshot".into())
+}
+
+#[test]
+fn independent_missing_metrics_and_exact_paired_denominators() -> Test {
+    let first = window(
+        0,
+        10,
+        Counts {
+            success: Some(fraction(3, 5)),
+            retry: Some(fraction(1, 4)),
+            delivered_bytes: Some(100),
+            attempted_bytes: Some(180),
+            retry_bytes: Some(80),
+            retry_attempts: Some(2),
+            airtime_ns: Some(100),
+            ..Counts::default()
+        },
+    );
+    let second = Window {
+        uncertainty_ns: None,
+        ..window(
+            20,
+            30,
+            Counts {
+                delivered_bytes: Some(200),
+                estimated_airtime_ns: Some(400),
+                inferred_success: Some(fraction(5, 6)),
+                filtered: Some(2),
+                ..Counts::default()
+            },
+        )
+    };
+    let third = window(
+        35,
+        40,
+        Counts {
+            airtime_ns: Some(1000),
+            aborted: Some(1),
+            ..Counts::default()
+        },
+    );
+    let fourth = window(
+        40,
+        50,
+        Counts {
+            success: Some(fraction(8, 10)),
+            delivered_bytes: Some(300),
+            attempted_bytes: Some(400),
+            airtime_ns: Some(300),
+            ..Counts::default()
+        },
+    );
+    let mut series_state = series::<8>(&first, 100)?;
+    for w in [&second, &third, &fourth] {
+        check(series_state.observe(w, w.end))?;
+    }
+    let snap = snapshot(&series_state, fourth.end)?;
+    let metrics = &snap.metrics;
+    let success = metrics.success.ok_or("success")?;
+    assert_eq!(success.value, fraction(11, 15));
+    assert_eq!(success.value.permille(), Some(733));
+    assert_eq!(
+        (success.first_tick, success.last_tick, success.coverage_ns),
+        (0, 50, 20)
+    );
+    assert_eq!(metrics.retry.ok_or("retry")?.value, fraction(1, 4));
+    assert_eq!(
+        metrics.inferred_success.ok_or("inferred")?.value,
+        fraction(5, 6)
+    );
+    assert_eq!(metrics.delivered_bytes.ok_or("bytes")?.value, 600);
+    assert_eq!(metrics.delivered_bytes.ok_or("bytes")?.uncertainty_ns, None);
+    assert_eq!(metrics.airtime_ns.ok_or("airtime")?.value, 1400);
+    let measured = metrics.measured_efficiency.ok_or("paired measured")?;
+    assert_eq!(
+        measured.value,
+        ByteAirtime {
+            delivered_bytes: 400,
+            airtime_ns: 400
+        }
+    );
+    assert_eq!(measured.value.bps(), Some(8_000_000_000));
+    assert_eq!(measured.coverage_ns, 20);
+    assert_eq!(measured.uncertainty_ns, Some(2));
+    assert_eq!(
+        metrics
+            .estimated_efficiency
+            .ok_or("paired estimated")?
+            .value
+            .bps(),
+        Some(4_000_000_000)
+    );
+    assert_eq!(metrics.filtered.ok_or("filtered")?.value, 2);
+    assert_eq!(metrics.aborted.ok_or("aborted")?.value, 1);
+    assert!(metrics.rts_failure.is_none());
+    assert_eq!(snap.intervals, 4);
+    assert!(!snap.history_truncated);
+    Ok(())
+}
+
+#[test]
+fn retained_fresh_intervals_expire_independently_and_capacity_is_visible() -> Test {
+    let count = |n| Counts {
+        success: Some(fraction(n, 10)),
+        ..Counts::default()
+    };
+    let first = window(0, 5, count(1));
+    let mut s = series::<3>(&first, 30)?;
+    for (a, b, n) in [(10, 15, 2), (20, 25, 3), (25, 30, 4)] {
+        check(s.observe(&window(a, b, count(n)), stamp(b)))?;
+    }
+    let snap = snapshot(&s, stamp(30))?;
+    assert!(snap.history_truncated);
+    assert_eq!(
+        snap.metrics.success.ok_or("success")?.value,
+        fraction(9, 30)
+    );
+    assert_eq!(snap.intervals, 3);
+    let snap = snapshot(&s, stamp(31))?;
+    assert!(!snap.history_truncated);
+    assert_eq!(
+        snap.metrics.success.ok_or("success")?.value,
+        fraction(9, 30)
+    );
+    let snap = snapshot(&s, stamp(41))?;
+    assert_eq!(
+        snap.metrics.success.ok_or("success")?.value,
+        fraction(7, 20)
+    );
+    // Expiring the first retained interval must not discard the still-fresh ones.
+    check(s.observe(&window(45, 50, count(5)), stamp(50)))?;
+    assert_eq!(
+        snapshot(&s, stamp(50))?
+            .metrics
+            .success
+            .ok_or("success")?
+            .value,
+        fraction(12, 30)
+    );
+    assert!(check(s.snapshot(stamp(81)))?.is_none());
+    Ok(())
+}
+
+fn distinct_keys() -> Test<[Key; 17]> {
+    Ok([
+        Key {
+            rate: Rate {
+                gi_ns: None,
+                ..RATE
+            },
+            ..KEY
+        },
+        Key {
+            rate: Rate {
+                index: Index::Mcs(4),
+                ..RATE
+            },
+            ..KEY
+        },
+        Key {
+            rate: Rate {
+                nss: Some(nz32(1)),
+                ..RATE
+            },
+            ..KEY
+        },
+        Key {
+            rate: Rate {
+                width_mhz: Some(nz32(40)),
+                ..RATE
+            },
+            ..KEY
+        },
+        Key {
+            rate: Rate {
+                mode: Some(Mode::Ofdma),
+                ..RATE
+            },
+            ..KEY
+        },
+        Key {
+            rate: Rate {
+                beamformed: Some(true),
+                ..RATE
+            },
+            ..KEY
+        },
+        Key {
+            rate: Rate { ldpc: None, ..RATE },
+            ..KEY
+        },
+        Key {
+            size_class: SizeClass::Mixed,
+            ..KEY
+        },
+        Key {
+            size_class: SizeClass::Unknown,
+            ..KEY
+        },
+        Key {
+            traffic: Traffic::Qos(Tid::new(0).ok_or("TID")?),
+            ..KEY
+        },
+        Key {
+            traffic: Traffic::Unknown,
+            ..KEY
+        },
+        Key {
+            chains: nz(70),
+            ..KEY
+        },
+        Key {
+            channel: nz(60),
+            ..KEY
+        },
+        Key {
+            sounding: None,
+            ..KEY
+        },
+        Key {
+            scope: Scope {
+                peer: Some(nz(50)),
+                ..SCOPE
+            },
+            ..KEY
+        },
+        Key {
+            scope: Scope {
+                link: Some(nz(40)),
+                ..SCOPE
+            },
+            ..KEY
+        },
+        Key {
+            scope: Scope {
+                device: nz(10),
+                ..SCOPE
+            },
+            ..KEY
+        },
+    ])
+}
+
+#[test]
+fn no_rate_context_or_accounting_source_aliases() -> Test {
+    let a = window(0, 10, Counts::default());
+    let mut s = series::<3>(&a, 100)?;
+    let next = window(10, 20, Counts::default());
+    for key in distinct_keys()?.into_iter().chain([Key {
+        direction: Direction::Rx,
+        ..KEY
+    }]) {
+        assert_eq!(
+            s.observe(&Window { key, ..next }, next.end),
+            Err(rq::Error::Domain)
+        );
+    }
+    assert_eq!(
+        s.observe(
+            &Window {
+                source: nz(99),
+                ..next
+            },
+            next.end
+        ),
+        Err(rq::Error::Domain)
+    );
+    assert_eq!(
+        s.observe(
+            &Window {
+                unit: Unit::Packet,
+                ..next
+            },
+            next.end
+        ),
+        Err(rq::Error::Domain)
+    );
+    assert_eq!(snapshot(&s, next.end)?.intervals, 1);
+    check(s.observe(&next, next.end))?;
+    assert_eq!(snapshot(&s, next.end)?.intervals, 2);
+    Ok(())
+}
+
+#[test]
+fn stale_future_overlapping_and_wrong_clock_do_not_mutate() -> Test {
+    let a = window(100, 110, Counts::default());
+    let mut s = series::<2>(&a, 100)?;
+    for w in [
+        window(105, 115, Counts::default()),
+        window(0, 100, Counts::default()),
+        a,
+    ] {
+        assert_eq!(s.observe(&w, stamp(115)), Err(rq::Error::Stale));
+    }
+    let b = window(110, 120, Counts::default());
+    assert_eq!(s.observe(&b, stamp(119)), Err(rq::Error::Stale));
+    let other = Stamp {
+        clock: Clock {
+            domain: nz(11),
+            ..CLOCK
+        },
+        ..b.end
+    };
+    assert_eq!(s.observe(&b, other), Err(rq::Error::Stale));
+    assert!(check(s.snapshot(other))?.is_none());
+    let wrong = Window {
+        start: Stamp {
+            clock: other.clock,
+            ..b.start
+        },
+        end: other,
+        ..b
+    };
+    assert_eq!(s.observe(&wrong, other), Err(rq::Error::Stale));
+    assert_eq!(snapshot(&s, a.end)?.intervals, 1);
+    check(s.observe(&b, b.end))?;
+    assert_eq!(snapshot(&s, b.end)?.intervals, 2);
+    Ok(())
+}
+
+#[test]
+fn wrapping_ticks_and_single_slot_history() -> Test {
+    let first = window(u64::MAX - 15, u64::MAX - 5, Counts::default());
+    let mut s = series::<1>(&first, 30)?;
+    let second = window(
+        u64::MAX - 5,
+        4,
+        Counts {
+            success: Some(fraction(1, 1)),
+            ..Counts::default()
+        },
+    );
+    check(s.observe(&second, second.end))?;
+    let snap = snapshot(&s, stamp(10))?;
+    assert!(snap.history_truncated);
+    assert_eq!(snap.metrics.success.ok_or("success")?.coverage_ns, 10);
+    assert!(!snapshot(&s, stamp(20))?.history_truncated);
+    assert!(check(s.snapshot(stamp(30)))?.is_none());
+    let ambiguous = window(4, 5, Counts::default());
+    assert_eq!(
+        s.observe(&ambiguous, stamp(4 + (1_u64 << 63))),
+        Err(rq::Error::Stale)
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_metrics() {
+    let good = window(0, 10, Counts::default());
+    assert!(matches!(
+        Series::new([], &good, good.end, nz(100)),
+        Err(rq::Error::Capacity)
+    ));
+    for counts in [
+        Counts {
+            success: Some(fraction(11, 10)),
+            ..Counts::default()
+        },
+        Counts {
+            inferred_success: Some(fraction(4, 3)),
+            ..Counts::default()
+        },
+        Counts {
+            retry: Some(fraction(2, 1)),
+            ..Counts::default()
+        },
+        Counts {
+            attempted_bytes: Some(1),
+            delivered_bytes: Some(2),
+            ..Counts::default()
+        },
+        Counts {
+            attempted_bytes: Some(1),
+            retry_bytes: Some(2),
+            ..Counts::default()
+        },
+        Counts {
+            success: Some(fraction(0, 1)),
+            retry_attempts: Some(2),
+            ..Counts::default()
+        },
+    ] {
+        let w = Window { counts, ..good };
+        assert!(series::<1>(&w, 100).is_err());
+    }
+}
+
+#[test]
+fn malformed_rate_geometry() {
+    for rate in [
+        Rate {
+            index: Index::Mcs(12),
+            ..RATE
+        },
+        Rate {
+            index: Index::Legacy(nz32(60)),
+            ..RATE
+        },
+        Rate {
+            format: Some(Format::Vht),
+            ..RATE
+        },
+        Rate {
+            allocation: Some(Allocation::Ru {
+                primary: nz32(26),
+                secondary: Some(nz32(52)),
+            }),
+            ..RATE
+        },
+    ] {
+        assert!(!rate.valid());
+    }
+    assert!(
+        Rate {
+            gi_ns: None,
+            ..RATE
+        }
+        .valid()
+    );
+    assert!(
+        Rate {
+            phy: Phy::Ht,
+            format: None,
+            index: Index::HtSpecial(32),
+            ..RATE
+        }
+        .valid()
+    );
+    assert!(
+        Rate {
+            phy: Phy::Eht,
+            format: None,
+            index: Index::Mcs(15),
+            ..RATE
+        }
+        .valid()
+    );
+    assert!(
+        !Key {
+            size_class: SizeClass::Range { min: 2, max: 1 },
+            ..KEY
+        }
+        .valid()
+    );
+    assert!(
+        !Key {
+            scope: Scope {
+                peer: None,
+                ..SCOPE
+            },
+            ..KEY
+        }
+        .valid()
+    );
+}
+
+#[test]
+fn widened_arithmetic() {
+    assert_eq!(fraction(u64::MAX, u64::MAX).permille(), Some(1000));
+    assert_eq!(fraction(2, 1).permille(), None);
+    assert_eq!(
+        ByteAirtime {
+            delivered_bytes: u64::MAX,
+            airtime_ns: 1
+        }
+        .bps(),
+        None
+    );
+    assert_eq!(
+        ByteAirtime {
+            delivered_bytes: 0,
+            airtime_ns: 0
+        }
+        .bps(),
+        None
+    );
+}
+
+#[test]
+fn checked_replay_overflow_recovers_when_old_evidence_expires() -> Test {
+    let a = window(
+        0,
+        5,
+        Counts {
+            attempted_bytes: Some(u64::MAX),
+            ..Counts::default()
+        },
+    );
+    let mut s = series::<2>(&a, 20)?;
+    let b = window(
+        10,
+        15,
+        Counts {
+            attempted_bytes: Some(1),
+            ..Counts::default()
+        },
+    );
+    check(s.observe(&b, b.end))?;
+    assert_eq!(s.snapshot(b.end), Err(rq::Error::Overflow));
+    assert_eq!(
+        snapshot(&s, stamp(21))?
+            .metrics
+            .attempted_bytes
+            .ok_or("bytes")?
+            .value,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn retry_chain_preserves_aggregate_estimate_not_per_packet_ack() -> Test {
+    let stages = [
+        Stage {
+            rate: RATE,
+            tries: nz32(2),
+        },
+        Stage {
+            rate: Rate {
+                index: Index::Mcs(3),
+                ..RATE
+            },
+            tries: nz32(1),
+        },
+        Stage {
+            rate: RATE,
+            tries: nz32(3),
+        },
+    ];
+    let ack = Ack::Aggregate {
+        mpdus: nz32(16),
+        acked: 11,
+    };
+    let values: Vec<chain::Estimate> = check(Chain::new(&stages, ack))?.ok_or("chain")?.collect();
+    assert_eq!(
+        values.iter().map(|e| e.success).collect::<Vec<_>>(),
+        [fraction(0, 32), fraction(0, 16), fraction(11, 48)]
+    );
+    for ack in [Ack::NotRequested, Ack::MissingAggregate] {
+        assert!(check(Chain::new(&stages, ack))?.is_none());
+    }
+    assert!(
+        Chain::new(
+            &stages,
+            Ack::Aggregate {
+                mpdus: nz32(1),
+                acked: 2
+            }
+        )
+        .is_err()
+    );
+    let huge = [Stage {
+        rate: RATE,
+        tries: nz32(u32::MAX),
+    }];
+    let estimate = check(Chain::new(
+        &huge,
+        Ack::Aggregate {
+            mpdus: nz32(u32::MAX),
+            acked: u32::MAX,
+        },
+    ))?
+    .ok_or("chain")?
+    .next()
+    .ok_or("estimate")?;
+    assert_eq!(estimate.success.total.get(), u64::from(u32::MAX).pow(2));
+    Ok(())
+}
+
+const SIGNAL_CONTEXT: signal::Context = signal::Context {
+    scope: SCOPE.per_link(),
+    channel: KEY.channel,
+    chains: KEY.chains,
+    geometry: signal::Geometry::Combined {
+        chains: nz32(3),
+        subbands: nz32(15),
+    },
+    calibration: Some(nz(90)),
+    temperature_receipt: Some(nz(91)),
+};
+const SIGNAL: signal::Sample = signal::Sample {
+    context: SIGNAL_CONTEXT,
+    peer: SCOPE.peer,
+    at: stamp(100),
+    value: signal::Value::AboveNoiseQdb(80),
+    uncertainty_qdb: Some(3),
+};
+const NOISE: signal::Noise = signal::Noise {
+    context: SIGNAL_CONTEXT,
+    at: stamp(95),
+    qdbm: -392,
+    uncertainty_qdb: Some(5),
+};
+
+#[test]
+fn signal_units_geometry_calibration_and_freshness() -> Test {
+    let absolute = SIGNAL
+        .absolute(SIGNAL_CONTEXT, SCOPE.peer, Some(NOISE), stamp(110), nz(20))
+        .ok_or("absolute")?;
+    assert_eq!(
+        (absolute.qdbm, absolute.uncertainty_qdb, absolute.noise_at),
+        (-312, 8, Some(NOISE.at))
+    );
+    let native = signal::Sample {
+        value: signal::Value::DbmQdb(-312),
+        ..SIGNAL
+    };
+    assert_eq!(
+        native
+            .absolute(SIGNAL_CONTEXT, SCOPE.peer, None, stamp(110), nz(20))
+            .ok_or("native")?
+            .qdbm,
+        -312
+    );
+    for value in [signal::Value::Raw(80), signal::Value::RelativeQdb(80)] {
+        assert!(
+            signal::Sample { value, ..SIGNAL }
+                .absolute(SIGNAL_CONTEXT, SCOPE.peer, Some(NOISE), stamp(110), nz(20))
+                .is_none()
+        );
+    }
+    let invalid_contexts = [
+        signal::Context {
+            calibration: Some(nz(92)),
+            ..SIGNAL_CONTEXT
+        },
+        signal::Context {
+            temperature_receipt: None,
+            ..SIGNAL_CONTEXT
+        },
+        signal::Context {
+            geometry: signal::Geometry::Chain {
+                chain: 0,
+                subbands: nz32(15),
+            },
+            ..SIGNAL_CONTEXT
+        },
+        signal::Context {
+            chains: nz(10),
+            ..SIGNAL_CONTEXT
+        },
+    ];
+    for context in invalid_contexts {
+        assert!(
+            SIGNAL
+                .absolute(context, SCOPE.peer, Some(NOISE), stamp(110), nz(20))
+                .is_none()
+        );
+        let noise = signal::Noise { context, ..NOISE };
+        assert!(
+            SIGNAL
+                .absolute(SIGNAL_CONTEXT, SCOPE.peer, Some(noise), stamp(110), nz(20))
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_or_unqualified_noise_is_rejected() {
+    for noise in [
+        signal::Noise {
+            at: stamp(89),
+            ..NOISE
+        },
+        signal::Noise {
+            at: stamp(111),
+            ..NOISE
+        },
+        signal::Noise {
+            uncertainty_qdb: None,
+            ..NOISE
+        },
+        signal::Noise {
+            uncertainty_qdb: Some(u16::MAX),
+            ..NOISE
+        },
+        signal::Noise {
+            qdbm: i16::MAX,
+            ..NOISE
+        },
+    ] {
+        assert!(
+            SIGNAL
+                .absolute(SIGNAL_CONTEXT, SCOPE.peer, Some(noise), stamp(110), nz(20))
+                .is_none()
+        );
+    }
+    assert!(
+        SIGNAL
+            .absolute(
+                SIGNAL_CONTEXT,
+                Some(nz(55)),
+                Some(NOISE),
+                stamp(110),
+                nz(20)
+            )
+            .is_none()
+    );
+    assert!(
+        SIGNAL
+            .absolute(SIGNAL_CONTEXT, SCOPE.peer, None, stamp(110), nz(20))
+            .is_none()
+    );
+    assert!(
+        SIGNAL
+            .absolute(SIGNAL_CONTEXT, SCOPE.peer, Some(NOISE), stamp(121), nz(20))
+            .is_none()
+    );
+}
+
+const PROBE: probe::Policy = probe::Policy {
+    same_nss_ns: nz(50),
+    alternate_nss_ns: nz(100),
+    timeout_ns: nz(20),
+    budget: nz32(4),
+    min_attempts: nz32(4),
+    min_originals: nz32(2),
+    min_success_permille: 750,
+};
+const CANDIDATE: Key = Key {
+    rate: Rate {
+        index: Index::Mcs(6),
+        ..RATE
+    },
+    ..KEY
+};
+const ALTERNATE: Key = Key {
+    rate: Rate {
+        nss: Some(nz32(1)),
+        ..RATE
+    },
+    ..KEY
+};
+
+fn completion(
+    ticket: probe::Ticket,
+    start: u64,
+    count: u32,
+    successes: Option<Fraction>,
+) -> probe::Completion {
+    probe::Completion {
+        ticket,
+        originals: nz32(count),
+        attempted_originals: Some(nz32(count)),
+        evidence: Window {
+            key: ticket.key(),
+            ..window(
+                start,
+                start.wrapping_add(5),
+                Counts {
+                    success: successes,
+                    ..Counts::default()
+                },
+            )
+        },
+    }
+}
+
+#[test]
+fn probe_budget_complete_receipt_and_distinct_nss_intervals() -> Test {
+    let mut auth = probe::Authority::new(nz(60));
+    let host = probe::Delegation::Host;
+    assert_eq!(
+        auth.begin(
+            probe::Delegation::Firmware,
+            KEY,
+            CANDIDATE,
+            stamp(100),
+            PROBE
+        ),
+        Err(probe::Error::Delegated)
+    );
+    let first = check(auth.begin(host, KEY, CANDIDATE, stamp(100), PROBE))?;
+    assert_eq!(
+        auth.begin(host, KEY, ALTERNATE, stamp(101), PROBE),
+        Err(probe::Error::Busy)
+    );
+    check(auth.reserve(host, first, CANDIDATE, nz32(2), stamp(101)))?;
+    assert_eq!(
+        auth.reserve(host, first, CANDIDATE, nz32(3), stamp(101)),
+        Err(probe::Error::Budget)
+    );
+    assert_eq!(
+        auth.reserve(host, first, ALTERNATE, nz32(2), stamp(101)),
+        Err(probe::Error::Stale)
+    );
+    check(auth.reserve(host, first, CANDIDATE, nz32(2), stamp(102)))?;
+    let early = completion(first, 102, 2, Some(fraction(2, 2)));
+    assert_eq!(auth.finish(&early, stamp(108)), Err(probe::Error::Stale));
+    let wrong = completion(first, 102, 4, Some(fraction(5, 5)));
+    assert_eq!(auth.finish(&wrong, stamp(108)), Err(probe::Error::Invalid));
+    let report = completion(first, 102, 4, Some(fraction(4, 5)));
+    assert_eq!(
+        check(auth.finish(&report, stamp(108)))?,
+        probe::Assessment::Passed
+    );
+    assert_eq!(auth.finish(&report, stamp(108)), Err(probe::Error::Stale));
+    assert_eq!(
+        auth.begin(host, KEY, CANDIDATE, stamp(149), PROBE),
+        Err(probe::Error::Busy)
+    );
+    let alternate = check(auth.begin(host, KEY, ALTERNATE, stamp(149), PROBE))?;
+    assert!(auth.cancel(alternate));
+    assert_eq!(
+        auth.begin(host, KEY, ALTERNATE, stamp(248), PROBE),
+        Err(probe::Error::Busy)
+    );
+    let later = check(auth.begin(host, KEY, ALTERNATE, stamp(249), PROBE))?;
+    assert_ne!(alternate.identity(), later.identity());
+    assert!(!auth.cancel(alternate));
+    assert!(auth.cancel(later));
+    Ok(())
+}
+
+#[test]
+fn probe_timeout_context_fence_and_insufficient_independent_samples() -> Test {
+    let mut auth = probe::Authority::new(nz(60));
+    let host = probe::Delegation::Host;
+    let start = u64::MAX - 10;
+    let ticket = check(auth.begin(host, KEY, CANDIDATE, stamp(start), PROBE))?;
+    check(auth.reserve(host, ticket, CANDIDATE, nz32(1), stamp(start)))?;
+    let report = completion(ticket, start, 1, Some(fraction(1, 100)));
+    assert_eq!(
+        check(auth.finish(&report, stamp(u64::MAX - 5)))?,
+        probe::Assessment::Unknown
+    );
+    auth.fence();
+    let t = check(auth.begin(host, KEY, CANDIDATE, stamp(start), PROBE))?;
+    assert_ne!(t, ticket);
+    let wrong_clock = Stamp {
+        clock: Clock {
+            domain: nz(99),
+            ..CLOCK
+        },
+        ticks: 10,
+    };
+    auth.expire(wrong_clock);
+    check(auth.reserve(host, t, CANDIDATE, nz32(2), stamp(start)))?;
+    let report = completion(t, start, 2, Some(fraction(2, 4)));
+    assert_eq!(auth.finish(&report, stamp(9)), Err(probe::Error::Stale));
+    auth.expire(stamp(9));
+    assert!(!auth.cancel(t));
+    let changed = Key {
+        chains: nz(70),
+        ..KEY
+    };
+    let candidate = Key {
+        chains: nz(70),
+        ..CANDIDATE
+    };
+    assert_eq!(
+        auth.begin(host, changed, candidate, stamp(100), PROBE),
+        Err(probe::Error::Invalid)
+    );
+    auth.fence();
+    let newer = check(auth.begin(host, changed, candidate, stamp(100), PROBE))?;
+    assert!(!auth.cancel(t));
+    check(auth.reserve(host, newer, candidate, nz32(2), stamp(101)))?;
+    let report = completion(newer, 101, 2, Some(fraction(2, 4)));
+    assert_eq!(
+        check(auth.finish(&report, stamp(106)))?,
+        probe::Assessment::Failed
+    );
+    Ok(())
+}
+
+#[test]
+fn inferred_only_probe_never_promotes_and_epochs_are_distinct() -> Test {
+    let host = probe::Delegation::Host;
+    let mut auth = probe::Authority::new(nz(60));
+    let t = check(auth.begin(host, KEY, CANDIDATE, stamp(1), PROBE))?;
+    check(auth.reserve(host, t, CANDIDATE, nz32(4), stamp(1)))?;
+    let mut report = completion(t, 1, 4, None);
+    report.evidence.counts.inferred_success = Some(fraction(4, 4));
+    assert_eq!(
+        check(auth.finish(&report, stamp(6)))?,
+        probe::Assessment::Unknown
+    );
+    let mut other = probe::Authority::new(nz(61));
+    let new = check(other.begin(host, KEY, CANDIDATE, stamp(1), PROBE))?;
+    assert_ne!(new, t);
+    assert!(!other.cancel(t));
+    Ok(())
+}

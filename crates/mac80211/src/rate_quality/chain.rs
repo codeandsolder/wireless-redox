@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Estimated retry-chain accounting, separate from actual attempt evidence.
 //!
-//! Reference: pinned Linux net/mac80211/rc80211_minstrel_ht.c,
-//! minstrel_ht_tx_status. Try-count times aggregate length is an estimator,
+//! Reference: pinned Linux `net/mac80211/rc80211_minstrel_ht.c`,
+//! `minstrel_ht_tx_status`. Try-count times aggregate length is an estimator,
 //! not proof of each attempted MPDU or individual acknowledgement.
 
 use super::{Error, Fraction, Rate};
@@ -12,7 +12,7 @@ use core::num::{NonZeroU32, NonZeroU64};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ack {
     /// No acknowledgement requested; no success ratio.
-    NoAck,
+    NotRequested,
     /// Aggregated but without aggregate status; no success ratio.
     MissingAggregate,
     /// Actual single packet status.
@@ -60,7 +60,7 @@ impl<'a> Chain<'a> {
     /// Invalid rate or aggregate lengths.
     pub fn new(stages: &'a [Stage], ack: Ack) -> Result<Option<Self>, Error> {
         let (mpdus, acked) = match ack {
-            Ack::NoAck | Ack::MissingAggregate => return Ok(None),
+            Ack::NotRequested | Ack::MissingAggregate => return Ok(None),
             Ack::Single(acked) => (NonZeroU32::MIN, u32::from(acked)),
             Ack::Aggregate { mpdus, acked } => (mpdus, acked),
         };
@@ -72,6 +72,21 @@ impl<'a> Chain<'a> {
             mpdus,
             acked,
         }))
+    }
+
+    /// Pool remaining stages of the same rate into a single inferred sample.
+    ///
+    /// # Errors
+    /// Count overflow.
+    pub fn estimate_for(&self, rate: Rate) -> Result<Option<Fraction>, Error> {
+        let mut sum: Option<Fraction> = None;
+        for stage in self.clone().filter(|s| s.rate == rate) {
+            sum = Some(match sum {
+                None => stage.success,
+                Some(previous) => previous.add(stage.success).ok_or(Error::Overflow)?,
+            });
+        }
+        Ok(sum)
     }
 }
 

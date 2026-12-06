@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Independent measured and inferred rate statistics with exact denominators.
 
-use super::{Error, Window};
-use crate::{telemetry::Stamp, wide_math};
+use super::{Error, Sample};
+use crate::wide_math;
 use core::num::{NonZeroU64, NonZeroU128};
 
 /// Exact count with its own denominator; unknown is not a zero count.
@@ -32,7 +32,7 @@ impl Fraction {
         self.count <= self.total.get()
     }
 
-    fn add(self, other: Self) -> Option<Self> {
+    pub(super) fn add(self, other: Self) -> Option<Self> {
         Some(Self {
             count: self.count.checked_add(other.count)?,
             total: NonZeroU64::new(self.total.get().checked_add(other.total.get())?)?,
@@ -146,39 +146,21 @@ pub struct Metric<T> {
 }
 
 impl<T: Copy> Metric<T> {
-    fn fresh(&self, now: Stamp, horizon: NonZeroU64) -> bool {
-        now.elapsed_ns(Stamp {
-            ticks: self.first_tick,
-            ..now
-        })
-        .is_some_and(|age| age <= horizon.get())
-            && now
-                .elapsed_ns(Stamp {
-                    ticks: self.last_tick,
-                    ..now
-                })
-                .is_some()
-    }
-
     fn update(
         previous: Option<Self>,
         value: Option<T>,
-        window: &Window,
-        duration: NonZeroU64,
-        now: Stamp,
-        horizon: NonZeroU64,
+        sample: &Sample,
         add: impl FnOnce(T, T) -> Option<T>,
     ) -> Result<Option<Self>, Error> {
-        let previous = previous.filter(|m| m.fresh(now, horizon));
         let Some(value) = value else {
             return Ok(previous);
         };
         let latest = Self {
             value,
-            first_tick: window.start.ticks,
-            last_tick: window.end.ticks,
-            coverage_ns: duration.get(),
-            uncertainty_ns: window.uncertainty_ns,
+            first_tick: sample.start_tick,
+            last_tick: sample.end_tick,
+            coverage_ns: sample.duration_ns.get(),
+            uncertainty_ns: sample.uncertainty_ns,
         };
         let Some(previous) = previous else {
             return Ok(Some(latest));
@@ -188,7 +170,7 @@ impl<T: Copy> Metric<T> {
             first_tick: previous.first_tick,
             coverage_ns: previous
                 .coverage_ns
-                .checked_add(duration.get())
+                .checked_add(latest.coverage_ns)
                 .ok_or(Error::Overflow)?,
             uncertainty_ns: previous
                 .uncertainty_ns
@@ -238,27 +220,11 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub(super) fn observe(
-        &mut self,
-        window: &Window,
-        duration: NonZeroU64,
-        now: Stamp,
-        horizon: NonZeroU64,
-    ) -> Result<(), Error> {
-        // Compute all fields before mutation so overflow cannot leave a
-        // partially observed interval.
-        let counts = window.counts;
+    pub(super) fn observe(&mut self, sample: &Sample) -> Result<(), Error> {
+        let counts = sample.counts;
         macro_rules! field {
             ($name:ident, $add:path) => {
-                Metric::update(
-                    self.$name,
-                    counts.$name,
-                    window,
-                    duration,
-                    now,
-                    horizon,
-                    $add,
-                )?
+                Metric::update(self.$name, counts.$name, sample, $add)?
             };
         }
         *self = Self {
@@ -279,48 +245,16 @@ impl Metrics {
             measured_efficiency: Metric::update(
                 self.measured_efficiency,
                 counts.paired(counts.airtime_ns),
-                window,
-                duration,
-                now,
-                horizon,
+                sample,
                 ByteAirtime::add,
             )?,
             estimated_efficiency: Metric::update(
                 self.estimated_efficiency,
                 counts.paired(counts.estimated_airtime_ns),
-                window,
-                duration,
-                now,
-                horizon,
+                sample,
                 ByteAirtime::add,
             )?,
         };
         Ok(())
-    }
-
-    pub(super) fn expire(&mut self, now: Stamp, horizon: NonZeroU64) {
-        macro_rules! expire {
-            ($($name:ident),+ $(,)?) => {
-                $(self.$name = self.$name.filter(|m| m.fresh(now, horizon));)+
-            };
-        }
-        expire!(
-            success,
-            inferred_success,
-            retry,
-            rts_failure,
-            ack_failure,
-            ba_failure,
-            filtered,
-            aborted,
-            retry_attempts,
-            attempted_bytes,
-            retry_bytes,
-            delivered_bytes,
-            airtime_ns,
-            estimated_airtime_ns,
-            measured_efficiency,
-            estimated_efficiency
-        );
     }
 }
