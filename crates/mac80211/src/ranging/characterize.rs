@@ -6,7 +6,10 @@
 
 use core::num::{NonZeroU64, NonZeroUsize};
 
-use super::{Bounds, Error, Measurement, Result, Timestamp};
+use super::{
+    Bounds, Error, Measurement, Result, Timestamp,
+    robust::{median_mad, sort_by_key},
+};
 
 /// One qualified exchange on an independently characterized reference path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,46 +65,6 @@ pub struct Characterization {
     pub systematic_ps: Bounds,
     /// Full empirical bias envelope plus the shared systematic interval.
     pub bias_ps: Bounds,
-}
-
-pub(super) fn central<T: Copy, S>(
-    values: &[S],
-    field: impl Fn(&S) -> T,
-    midpoint: impl Fn(T, T) -> T,
-) -> Result<T> {
-    let high = field(
-        values
-            .get(values.len() / 2)
-            .ok_or(Error::InsufficientEvidence)?,
-    );
-    if values.len().is_multiple_of(2) {
-        let low = field(
-            values
-                .get(values.len() / 2 - 1)
-                .ok_or(Error::InsufficientEvidence)?,
-        );
-        Ok(midpoint(low, high))
-    } else {
-        Ok(high)
-    }
-}
-
-// Shared exact median/MAD primitive. The input is left sorted by absolute
-// deviation, so both characterization and runtime gates consume a prefix.
-pub(super) fn median_mad<S>(
-    work: &mut [S],
-    value: impl Fn(&S) -> i64 + Copy,
-    deviation: impl Fn(&S) -> u64 + Copy,
-    set_deviation: impl Fn(&mut S, u64),
-) -> Result<(i64, u64)> {
-    work.sort_unstable_by_key(value);
-    let center = central(work, value, i64::midpoint)?;
-    for item in work.iter_mut() {
-        let distance = value(item).abs_diff(center);
-        set_deviation(item, distance);
-    }
-    work.sort_unstable_by_key(deviation);
-    Ok((center, central(work, deviation, u64::midpoint)?))
 }
 
 /// Characterize repeated exchanges with the same exact path calibration.
@@ -160,7 +123,7 @@ pub fn characterize(
             deviation: 0,
         };
     }
-    work.sort_unstable_by_key(|sample| sample.identity);
+    sort_by_key(work, |sample| sample.identity);
     if work
         .windows(2)
         .any(|pair| matches!(pair, [a, b] if a.identity == b.identity))

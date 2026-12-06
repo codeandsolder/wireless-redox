@@ -69,10 +69,9 @@ for object in "$work/genl/wireless_genl_probe.o" "$work/drivers/wireless_redox_p
 done
 # Only objects with deliberately emitted compiler metadata are measured.
 # Individual frame maxima are not a full call-chain/interrupt bound.
-if [ "$mode" = genl-modules ]; then
-    "$probe/check-stack.sh" "$limit" "$work/genl/genl_probe_main.o"
-else
-    "$probe/check-stack.sh" "$limit" "$work/genl/genl_probe_main.o" \
-        "$work/drivers/mt7925_adapter_check.o" "$work/drivers/wireless_mt7925.o"
+"$probe/check-stack.sh" "$limit" "$work/genl/genl_probe_main.o" "$work/genl/wireless_mac80211.o"
+if [ "$mode" != genl-modules ]; then
+    "$probe/check-stack.sh" "$limit" "$work/drivers/mt7925_adapter_check.o" \
+        "$work/drivers/wireless_mt7925.o" "$work/drivers/wireless_mac80211.o"
 fi
 printf 'TARGET QUALIFICATION PASS (%s; target frame limit %s)\n' "$mode" "$limit"

@@ -1557,3 +1557,37 @@ parity compares 4,864 original records. The production-core guest exercises
 unmodified iw station dump/get and regulatory queries using explicitly
 simulated owner records bound to the guest loopback selector; it does not
 measure radio traffic.
+
+### Runtime ranging burst aggregation (#270)
+
+The stock four-image RTT estimator uses a 31-sample cap, median
+deviation gates of 105000/46330/35000/28000 ps (indexed by the smaller
+width code), and in mode 2 can select the minimum of two chain means.
+The native policy deliberately does not inherit these empirical constants
+or select a minimum without qualification: selecting the earliest of
+equally accurate noisy paths introduces negative selection bias.
+
+The session owner supplies the exact scope, channel and session
+incarnations, admitted measurement/path receipts and representative
+qualified path contexts. Both fully calibrated exchanges and qualified
+peer feedback use the original timestamp and uncertainty evidence.
+Distinct paths of one exchange share one weight; duplicate receipts,
+foreign incarnations and incompatible calibration/clock provenance cannot
+inflate coverage. Per-path median/MAD, explicit deviation and coverage
+gates, and cross-path agreement precede the pooled median or mean of
+per-exchange medians. An independently qualified earliest-path model
+instead includes its explicit selection adjustment. Empirical inlier
+envelopes retain all contributing intervals and add common systematic
+error only once. They are not confidence intervals; nominal-only peer
+feedback cannot yield a bounded distance.
+
+Caller-provided scratch holds all samples and reports; no runtime
+allocation or vendor sample cap is necessary. A shared bounded-stack
+median/MAD implementation uses insertion sort for small arrays and
+iterative heapsort otherwise. The ARM64 qualification gate includes
+the complete mac80211 object: the original generic unstable sort
+instantiation reached 3728 bytes per frame, above the 2048-byte target
+limit. Independent allocating oracle tests compare 1024 randomized
+bursts, including correlated paths and shuffled input, to the native
+implementation. Physical path qualification, antenna calibration and
+hardware ranging performance remain the responsibility of the owner.

@@ -9,10 +9,9 @@
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use super::{
-    Bounds, DistanceMm, Error, ExchangeId, FineCorrection, FineEvidence, Measurement, Result,
-    Timestamp,
-    characterize::{central, median_mad},
-    distance_mm, peer,
+    Applied, Bounds, DistanceMm, Error, ExchangeId, FineCorrection, FineEvidence, Measurement,
+    Result, Timestamp, distance_mm, peer,
+    robust::{central, median_mad, sort_by_key},
 };
 use crate::telemetry::Scope;
 
@@ -138,11 +137,28 @@ fn same_generation(a: &Timestamp<'_>, b: &Timestamp<'_>) -> bool {
         && same_clock(a, b)
 }
 
+// Host calibration contributions are a set of uniquely validated stages,
+// not an ordered wire sequence. Different storage order is not a new path.
+fn same_applied(a: Applied<'_>, b: Applied<'_>) -> bool {
+    match (a, b) {
+        (Applied::Firmware, Applied::Firmware) => true,
+        (Applied::Host(a), Applied::Host(b)) => {
+            if core::ptr::eq(a, b) {
+                return true;
+            }
+            let a = a.contributions();
+            let b = b.contributions();
+            a == b || (a.len() == b.len() && a.iter().all(|stage| b.contains(stage)))
+        }
+        _ => false,
+    }
+}
+
 fn same_timestamps<const N: usize>(a: &[Timestamp<'_>; N], b: &[Timestamp<'_>; N]) -> bool {
     a.iter().zip(b).all(|(a, b)| {
         a.key() == b.key()
             && same_clock(a, b)
-            && a.applied() == b.applied()
+            && same_applied(a.applied(), b.applied())
             && same_fine(a.observation().fine, b.observation().fine)
     })
 }
@@ -235,14 +251,26 @@ impl<'a> Path<'a> {
     }
 }
 
+/// Point statistic after robust per-path gating and exchange grouping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PoolCenter {
+    /// Median of the per-exchange medians; resistant to heavy-tailed error.
+    Median,
+    /// Arithmetic mean of the per-exchange medians, rounded toward zero.
+    /// The caller qualifies this model for the remaining inlier distribution.
+    Mean,
+}
+
 /// Explicit cross-path qualification, never a stock vendor heuristic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Selection {
-    /// Pooled exchange median, provided independently qualified paths agree.
+    /// Robust pooled exchange statistic, provided independently qualified paths agree.
     /// Multiple antenna observations of one exchange share one weight.
     Pooled {
         /// Incarnation of the external path compatibility evidence.
         qualification: NonZeroU64,
+        /// Explicit pooled center statistic after the per-path gates.
+        center: PoolCenter,
         /// Largest permitted separation between usable path medians.
         max_center_separation_ps: u64,
     },
@@ -261,7 +289,8 @@ pub enum Selection {
 pub struct Policy {
     /// Minimum unique inliers in each usable path, in addition to a strict majority.
     pub minimum_inliers: NonZeroUsize,
-    /// Minimum usable paths; set to expected path count to require all.
+    /// Minimum usable path contexts; set to expected count to require all.
+    /// This does not imply disjoint antennas or statistical independence.
     pub minimum_paths: NonZeroUsize,
     /// Minimum distinct exchange identities contributing to the aggregate.
     pub minimum_exchanges: NonZeroUsize,
@@ -537,7 +566,7 @@ fn classify(plan: &Plan<'_>, evidence: Evidence<'_>, index: usize) -> Sample {
 fn reject_duplicates(work: &mut [Sample]) {
     // All qualified samples sort first. Do not let foreign/unknown-path
     // packets invalidate an otherwise valid receipt.
-    work.sort_unstable_by_key(|item| (item.disposition, item.measurement, item.path));
+    sort_by_key(work, |item| (item.disposition, item.measurement, item.path));
     let qualified = work.partition_point(|item| item.disposition == Disposition::Inlier);
     let mut rest = &mut work[..qualified];
     while let Some(first) = rest.first() {
@@ -601,7 +630,7 @@ fn summarize(work: &mut [Sample], policy: &Policy) -> Result<PathReport> {
     }
     report.inliers = count;
     if count != 0 {
-        inliers.sort_unstable_by_key(center);
+        sort_by_key(inliers, center);
         report.center_ps = Some(central(inliers, center, i64::midpoint)?);
         report.observed_ps = Some(envelope(inliers)?);
     }
@@ -610,7 +639,7 @@ fn summarize(work: &mut [Sample], policy: &Policy) -> Result<PathReport> {
 }
 
 fn paths_report(work: &mut [Sample], reports: &mut [PathReport], policy: &Policy) -> Result<()> {
-    work.sort_unstable_by_key(|item| (item.path, item.disposition));
+    sort_by_key(work, |item| (item.path, item.disposition));
     let mut rest = work;
     for (index, report) in reports.iter_mut().enumerate() {
         let count = rest.partition_point(|item| item.path == index);
@@ -634,32 +663,54 @@ struct Aggregate {
 // One robust midpoint per original exchange: multiple inlier antenna
 // observations are correlated. No extra storage or independent-noise
 // assumption; the envelope still includes every contributing interval.
-fn pooled(work: &mut [Sample], reports: &[PathReport]) -> Result<Aggregate> {
+fn pooled(work: &mut [Sample], reports: &[PathReport], method: PoolCenter) -> Result<Aggregate> {
     let eligible = |item: &Sample| {
         item.disposition == Disposition::Inlier && reports.get(item.path).is_some_and(|p| p.usable)
     };
-    work.sort_unstable_by_key(|item| (!eligible(item), item.measurement, center(item)));
+    sort_by_key(work, |item| {
+        (!eligible(item), item.measurement, center(item))
+    });
     let count = work.partition_point(eligible);
     let accepted = &mut work[..count];
     let observed = envelope(accepted)?;
     let mut rest = &mut *accepted;
     let mut exchanges = 0;
+    let mut sum = 0_i128;
     while let Some(first) = rest.first() {
         let id = first.measurement;
         let group_size = rest.partition_point(|item| item.measurement == id);
         let (group, tail) = rest.split_at_mut(group_size);
         let group_center = central(group, center, i64::midpoint)?;
-        group[0].pooled_center = Some(group_center);
+        match method {
+            PoolCenter::Median => group[0].pooled_center = Some(group_center),
+            PoolCenter::Mean => {
+                sum = sum
+                    .checked_add(i128::from(group_center))
+                    .ok_or(Error::Overflow)?;
+            }
+        }
         exchanges += 1;
         rest = tail;
     }
-    accepted.sort_unstable_by_key(|item| (item.pooled_center.is_none(), item.pooled_center));
-    let center = central(
-        &accepted[..exchanges],
-        |item| item.pooled_center,
-        |lo, hi| lo.zip(hi).map(|(lo, hi)| i64::midpoint(lo, hi)),
-    )?
-    .ok_or(Error::InsufficientEvidence)?;
+    let center = match method {
+        PoolCenter::Median => {
+            sort_by_key(accepted, |item| {
+                (item.pooled_center.is_none(), item.pooled_center)
+            });
+            central(
+                &accepted[..exchanges],
+                |item| item.pooled_center,
+                |lo, hi| lo.zip(hi).map(|(lo, hi)| i64::midpoint(lo, hi)),
+            )?
+            .ok_or(Error::InsufficientEvidence)?
+        }
+        PoolCenter::Mean => {
+            let count = i128::try_from(exchanges).map_err(|_| Error::Overflow)?;
+            let mean = crate::wide_math::signed_div(sum, count, sum < 0)
+                .ok_or(Error::InsufficientEvidence)?;
+            i64::try_from(mean).map_err(|_| Error::Overflow)?
+        }
+    };
     Ok(Aggregate {
         center,
         observed,
@@ -691,7 +742,7 @@ fn select(
                 adjustment: selection_adjustment_ps,
             })
         }
-        Selection::Pooled { .. } => pooled(work, reports),
+        Selection::Pooled { center, .. } => pooled(work, reports, center),
     }
 }
 
@@ -764,10 +815,11 @@ fn aggregate(
 ///
 /// Each admitted exchange/path receipt may contribute only once. Distinct
 /// qualified antenna observations of one exchange may contribute to their
-/// respective path reports, but share one weight in the pooled median.
+/// respective path reports, but share one weight in the pooled statistic.
 /// Missing paths remain explicit. Path declarations are compared by exact
 /// qualified context, not a chain number or a vendor default. Pooling
 /// rejects disagreement rather than silently choosing the smallest RTT.
+/// The caller chooses a robust median or a mean of gated exchange medians.
 ///
 /// The earliest policy requires an externally qualified additive selection
 /// error model. Neither policy reduces correlated uncertainty with count.
@@ -823,6 +875,6 @@ pub fn estimate(
     for item in work.iter_mut() {
         item.pooled_center = None;
     }
-    work.sort_unstable_by_key(|item| item.index);
+    sort_by_key(work, |item| item.index);
     result
 }
