@@ -313,6 +313,14 @@ impl Session {
         Ok(operation(plan))
     }
 
+    pub(super) const fn host(&self) -> HostTicket {
+        self.host
+    }
+
+    pub(super) fn admission(&self) -> (Target, &[rf::Grant]) {
+        (self.input.target, self.input.grants.as_slice())
+    }
+
     pub(super) const fn native(&self) -> Option<Ticket> {
         self.native
     }
@@ -587,7 +595,7 @@ impl Observation {
 pub(super) struct Bss {
     pub(super) host: HostTicket,
     pub(super) revision: Revision,
-    native: Ticket,
+    pub(super) native: Ticket,
     pub(super) channel: Channel,
     pub(super) signal: i32,
     pub(super) bytes: KVVec<u8>,

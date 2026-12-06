@@ -860,3 +860,79 @@ mod inventory_check {
     #[used]
     static COMMON: fn(&Published) -> Option<Common> = radio;
 }
+
+#[allow(dead_code, reason = "compile-only native shared regulatory worker")]
+#[path = "../adapter/mt7925_regulatory.rs"]
+mod mt7925_regulatory;
+#[allow(dead_code, reason = "compile-only native physical scan worker")]
+#[path = "../adapter/mt7925_scan_worker.rs"]
+mod mt7925_scan_worker;
+
+mod worker_check {
+    use super::{
+        lifecycle_check::Diagnostic,
+        mt7925_driver::{Live, Port},
+        mt7925_regulatory::{Change, Outcome, Upper, Worker},
+        mt7925_scan::{Routes, Session},
+        mt7925_scan_worker::{Batch, Pass},
+    };
+    use core::num::NonZeroU64;
+    use kernel::{prelude::*, sync::Arc};
+    use wireless_cfg80211::{dispatch::Target, regulatory::Grant};
+    use wireless_ieee80211::channel::Channel;
+    use wireless_mt7925::{
+        host_regulatory::{BoardLimit, Domain, Snapshot},
+        offchannel::Ticket,
+        profile::Profile,
+        regulatory_gate::{Gate, Ticket as Revision},
+    };
+
+    #[used]
+    static NEW: fn(Session, NonZeroU64) -> Batch = Batch::new;
+    #[used]
+    static ADVANCE: unsafe fn(
+        &mut Batch,
+        &mut Live<'_, Diagnostic>,
+        &Routes,
+        u8,
+        fn(Target, &[Grant]) -> bool,
+        fn(&mut Live<'_, Diagnostic>, Ticket) -> Result<bool>,
+    ) -> Pass = Batch::advance::<Diagnostic>;
+
+    struct Policy {
+        drained: Result<bool>,
+        board: Option<BoardLimit<'static>>,
+    }
+
+    // SAFETY: compile-only diagnostic never registers or executes these
+    // callbacks; the inputs instantiate both native worker branches.
+    unsafe impl Upper<Diagnostic> for Policy {
+        fn revoked(&self) {}
+        fn drain(&self, _: &mut Live<'_, Diagnostic>) -> Result<bool> {
+            self.drained
+        }
+        fn board(&self, _: Channel) -> Option<BoardLimit<'_>> {
+            self.board
+        }
+        fn result(&self, _: &Gate, _: Revision, _: Outcome) {}
+        fn join(&self) {}
+    }
+
+    type Regulatory = Worker<Diagnostic, Policy>;
+    #[used]
+    static CAPTURE: fn(Domain, Snapshot<'_>) -> Result<Change> = Change::capture;
+    #[used]
+    static ALLOCATE: fn(
+        Arc<Port<Diagnostic>>,
+        Arc<Gate>,
+        Profile,
+        Policy,
+        NonZeroU64,
+    ) -> Result<Arc<Regulatory>> = Regulatory::allocate;
+    #[used]
+    static REVOKE: fn(&Regulatory) -> Option<Revision> = Regulatory::revoke;
+    #[used]
+    static SUBMIT: fn(&Arc<Regulatory>, Revision, Result<Change>) -> Result = Regulatory::submit;
+    #[used]
+    static JOIN: fn(&Regulatory) = Regulatory::close_join;
+}
