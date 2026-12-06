@@ -5,6 +5,8 @@
 //! Picoseconds are a reporting unit, not an accuracy claim. Never subtract
 //! clocks belonging to two peers.
 
+/// Bounded, caller-owned runtime burst aggregation.
+pub mod burst;
 mod calibration;
 mod characterize;
 /// Classic FTM peer-reported feedback, distinct from lab-calibrated ranging.

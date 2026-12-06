@@ -64,9 +64,9 @@ pub struct Characterization {
     pub bias_ps: Bounds,
 }
 
-fn central<T: Copy>(
-    values: &[ReferenceScratch],
-    field: impl Fn(&ReferenceScratch) -> T,
+pub(super) fn central<T: Copy, S>(
+    values: &[S],
+    field: impl Fn(&S) -> T,
     midpoint: impl Fn(T, T) -> T,
 ) -> Result<T> {
     let high = field(
@@ -84,6 +84,24 @@ fn central<T: Copy>(
     } else {
         Ok(high)
     }
+}
+
+// Shared exact median/MAD primitive. The input is left sorted by absolute
+// deviation, so both characterization and runtime gates consume a prefix.
+pub(super) fn median_mad<S>(
+    work: &mut [S],
+    value: impl Fn(&S) -> i64 + Copy,
+    deviation: impl Fn(&S) -> u64 + Copy,
+    set_deviation: impl Fn(&mut S, u64),
+) -> Result<(i64, u64)> {
+    work.sort_unstable_by_key(value);
+    let center = central(work, value, i64::midpoint)?;
+    for item in work.iter_mut() {
+        let distance = value(item).abs_diff(center);
+        set_deviation(item, distance);
+    }
+    work.sort_unstable_by_key(deviation);
+    Ok((center, central(work, deviation, u64::midpoint)?))
 }
 
 /// Characterize repeated exchanges with the same exact path calibration.
@@ -149,13 +167,12 @@ pub fn characterize(
     {
         return Err(Error::Identity);
     }
-    work.sort_unstable_by_key(|sample| sample.residual.midpoint());
-    let center = central(work, |sample| sample.residual.midpoint(), i64::midpoint)?;
-    for item in work.iter_mut() {
-        item.deviation = item.residual.midpoint().abs_diff(center);
-    }
-    work.sort_unstable_by_key(|sample| sample.deviation);
-    let mad = central(work, |sample| sample.deviation, u64::midpoint)?;
+    let (center, mad) = median_mad(
+        work,
+        |sample| sample.residual.midpoint(),
+        |sample| sample.deviation,
+        |sample, deviation| sample.deviation = deviation,
+    )?;
     let mut lo = i64::MAX;
     let mut hi = i64::MIN;
     let mut count = 0;

@@ -301,6 +301,12 @@ pub struct Measurement<'a> {
 }
 
 impl<'a> Measurement<'a> {
+    // Borrow the exact original path evidence rather than copying the
+    // large wire report and timestamps into a runtime aggregation record.
+    pub(super) const fn burst_context(&self) -> (&Expectation, &[Timestamp<'a>; 2], PeerRate) {
+        (&self.report.expected, &self.local, self.rate)
+    }
+
     /// Original feedback, calibrated local observations and rate evidence.
     #[must_use = "retain the evidence and its provenance"]
     pub const fn evidence(self) -> (Report<'a>, [Timestamp<'a>; 2], PeerRate) {
