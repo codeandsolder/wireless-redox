@@ -182,8 +182,8 @@ REMOTE
         wyse "$sta" "$client" "$server" "$seconds" "$streams" "$port" "$direction" >"$dir/client.json" 2>"$dir/client.stderr" <<'REMOTE'
 set -eu
 sta=$1 client=$2 server=$3 seconds=$4 streams=$5 port=$6 direction=$7
-set -- -4 -c "$server" -B "$client" --bind-dev "$sta" -t "$seconds" -P "$streams" -p "$port" -J --connect-timeout 5000 --rcv-timeout 10000
-if [[ $direction == download ]]; then set -- "$@" -R; fi
+set -- -4 -c "$server" -B "$client" --bind-dev "$sta" -t "$seconds" -P "$streams" -p "$port" -J --connect-timeout 5000
+if [[ $direction == download ]]; then set -- "$@" -R --rcv-timeout 10000; fi
 timeout --signal=TERM --kill-after=3s "$((seconds+25))" iperf3 "$@"
 REMOTE
         wait "$server_pid" || die "iperf server failed"
