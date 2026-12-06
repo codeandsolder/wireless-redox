@@ -2,7 +2,8 @@
 //! Wide integer division without kernel-unavailable compiler runtime helpers.
 //!
 //! Use native 64-bit division for the common path. For a wide numerator,
-//! divide its upper limb first when possible, then subtract aligned divisor
+//! use base-2^32 long division for one small divisor limb; otherwise divide
+//! its upper limb first when possible, then subtract aligned divisor
 //! multiples. The remaining loop has at most 64 iterations on 64-bit
 //! machines. No narrowing of the mathematical result or rounding shortcuts.
 
@@ -23,6 +24,21 @@ pub fn div_rem(numerator: u128, divisor: NonZeroU128) -> (u128, u128) {
     }
     if let (Ok(n), Ok(d)) = (u64::try_from(numerator), u64::try_from(denominator)) {
         return (u128::from(n / d), u128::from(n % d));
+    }
+
+    // Clock frequencies and ppb scale denominators commonly fit u32.
+    // Each remainder is less than d, so appending a 32-bit limb fits
+    // native u64 and each quotient limb fits 32 bits.
+    if let Ok(d) = u32::try_from(denominator) {
+        let d = u64::from(d);
+        let mut quotient = 0_u128;
+        let mut remainder = 0_u64;
+        for limb in numerator.to_be_bytes().as_chunks::<4>().0 {
+            let word = (remainder << 32) | u64::from(u32::from_be_bytes(*limb));
+            quotient = (quotient << 32) | u128::from(word / d);
+            remainder = word % d;
+        }
+        return (quotient, u128::from(remainder));
     }
 
     let mut quotient = 0;
