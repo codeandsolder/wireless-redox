@@ -13,9 +13,11 @@
 //! scheduling and accounting policy; no Linux object layouts are required.
 
 mod policy;
+mod sequence;
 mod storage;
 
 pub use policy::{Ac, Limits, Policy, Priority, Wmm, effective_deficit, estimate_us};
+pub use sequence::{SequenceAssignment, SequenceEvidence, SequenceRange, SequenceSource};
 pub use storage::{
     Airtime, BaDomain, Dispatch, OwnerId, OwnerKind, OwnerSlot, PacketSlot, QueueId, QueueKey,
     QueueSlot, Receipt, StopReason, Ticket, Traffic,
@@ -276,7 +278,11 @@ where
     }
 
     /// Register the actual native peer incarnation exactly once.
-    pub(crate) fn add_peer(&mut self, lifetime: NonZeroU64) -> Result<OwnerId, Error> {
+    pub(crate) fn add_peer(
+        &mut self,
+        lifetime: NonZeroU64,
+        sequences: [SequenceSource; 16],
+    ) -> Result<OwnerId, Error> {
         if self
             .owners
             .iter()
@@ -284,7 +290,9 @@ where
         {
             return Err(Error::Duplicate);
         }
-        self.register_owner(OwnerKind::Peer, Some(lifetime))
+        let id = self.register_owner(OwnerKind::Peer, Some(lifetime))?;
+        self.owners[id.0.index].sequences = sequences.map(sequence::State::from);
+        Ok(id)
     }
 
     fn register_owner(
@@ -963,6 +971,7 @@ where
             estimate,
             phase: FlightPhase::Reserved,
             attempt: 0,
+            sequence: None,
         };
         let PacketState::Queued(packet) =
             core::mem::replace(&mut self.packets[slot].state, PacketState::Flight(flight))
@@ -998,6 +1007,43 @@ where
         Ok(flight)
     }
 
+    pub(crate) fn fenced_sequence(
+        &self,
+        domain: BaDomain,
+        evidence: SequenceEvidence,
+    ) -> Result<wireless_ieee80211::sequence::Sequence, Error> {
+        let owner = self.owner_index(domain.owner)?;
+        self.owners[owner].sequences[usize::from(domain.tid.get())]
+            .resolve(evidence)
+            .ok_or(Error::Invalid)
+    }
+
+    fn check_flight_gate(&self, flight: Flight) -> Result<QueueKey, Error> {
+        let index = self.queue_index(flight.queue)?;
+        let (_, ac) = self.domain(index)?;
+        let queue = &self.queues[index];
+        if queue.closing || queue.stops != 0 || self.active[ac.index()].stops != 0 {
+            return Err(Error::Stopped);
+        }
+        queue.key.ok_or(Error::Stale)
+    }
+
+    pub(crate) fn sequence_assignment(&self, ticket: Ticket) -> Result<SequenceAssignment, Error> {
+        let flight = self.flight(ticket, FlightPhase::Reserved)?;
+        let key = self.key(flight.queue)?;
+        let Some(tid) = key.traffic.tid() else {
+            return Ok(SequenceAssignment::Other);
+        };
+        let owner = self.owner_index(key.owner)?;
+        match self.owners[owner].sequences[usize::from(tid.get())] {
+            sequence::State::Device => Ok(SequenceAssignment::Device),
+            sequence::State::Host(_) => flight
+                .sequence
+                .map(|lease| SequenceAssignment::Host(lease.range))
+                .ok_or(Error::Busy),
+        }
+    }
+
     /// Prepare the next publication attempt for the original reservation.
     ///
     /// The receipt may be embedded in immutable DMA metadata before staging.
@@ -1013,12 +1059,8 @@ where
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(Error::Exhausted)?;
-        let index = self.queue_index(flight.queue)?;
-        let (_, ac) = self.domain(index)?;
-        let queue = &self.queues[index];
-        if queue.closing || queue.stops != 0 || self.active[ac.index()].stops != 0 {
-            return Err(Error::Stopped);
-        }
+        self.check_flight_gate(flight)?;
+        self.sequence_assignment(ticket)?;
         Ok(Receipt { ticket, attempt })
     }
 
@@ -1120,6 +1162,7 @@ where
     fn retire_flight(&mut self, flight: Flight) -> Result<usize, Error> {
         let index = self.queue_index(flight.queue)?;
         let (owner, ac) = self.domain(index)?;
+        self.retire_sequence(owner, index, flight)?;
         self.uncharge(owner, ac, flight.estimate);
         self.queues[index].outstanding -= 1;
         Ok(index)
@@ -1306,6 +1349,10 @@ where
     pub fn retire_owner(&mut self, id: OwnerId) -> Result<(), Error> {
         let index = self.owner_index(id)?;
         if !self.owners[index].closing
+            || self.owners[index]
+                .sequences
+                .iter()
+                .any(|state| !state.drained())
             || self.owners[index].ba.iter().flatten().any(|ba| {
                 ba.session.disposition(false) != TxDisposition::Closed || ba.delba.is_some()
             })

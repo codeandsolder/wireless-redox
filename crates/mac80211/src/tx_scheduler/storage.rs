@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Caller-allocated storage and opaque incarnation-qualified identities.
 
+use super::sequence::{Lease, State};
 use super::{Ac, BaState, Limits, effective_deficit};
 use crate::tx_ba::DialogTokens;
 use core::num::{NonZeroU16, NonZeroU64};
@@ -190,6 +191,7 @@ pub struct OwnerSlot {
     pub(super) limits: Option<[Limits; 4]>,
     pub(super) ba: [Option<BaState>; 8],
     pub(super) tokens: DialogTokens,
+    pub(super) sequences: [State; 16],
 }
 
 /// Storage for one TXQ, allocated in process context.
@@ -225,6 +227,7 @@ pub(super) struct Flight {
     pub(super) estimate: u16,
     pub(super) phase: FlightPhase,
     pub(super) attempt: u64,
+    pub(super) sequence: Option<Lease>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

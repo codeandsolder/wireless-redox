@@ -241,6 +241,12 @@ impl Publication {
         self.mac.protection()
     }
 
+    /// Exclusive sequence assignment for the original physical emission set.
+    #[must_use = "program the qualified sequence source"]
+    pub const fn sequence(self) -> mac::SequenceAssignment {
+        self.mac.sequence()
+    }
+
     /// Original station/queue route.
     #[must_use = "route physical ownership to the original connection"]
     pub const fn route(self) -> Route {

@@ -8,7 +8,10 @@ use crate::{
     regulatory::{self as rf, PolicyProvider},
     runtime::control_port,
 };
-use core::{num::NonZeroU64, ops::DerefMut};
+use core::{
+    num::{NonZeroU16, NonZeroU64},
+    ops::DerefMut,
+};
 use wireless_ieee80211::msdu::EthernetHeader;
 use wireless_mac80211::{
     mlme,
@@ -139,19 +142,19 @@ where
         .map_err(Into::into)
     }
 
-    /// Reserve and prepare a selected queue's exact packet. Once reserved,
-    /// the original packet and receipt remain in the caller's slot even if
-    /// preparation fails; the caller must cancel or retry that reservation.
+    /// Reserve a selected queue's exact original packet before encapsulation.
+    /// The caller retains the original packet and receipt until preparation,
+    /// cancellation or physical publication.
     ///
     /// # Errors
-    /// Occupied output slot, stale RF or MAC owner, or rejected preparation.
+    /// Occupied output slot, stale RF or MAC owner, or rejected reservation.
     pub fn reserve<K>(
         &mut self,
         link: &TxLink<'_, K>,
         queue: QueueId,
         estimate: impl FnOnce(&P) -> u32,
         slot: &mut Option<mac::Reserved<P>>,
-    ) -> Result<Publication> {
+    ) -> Result<mac::Reservation> {
         if slot.is_some() {
             return Err(Error::BUSY);
         }
@@ -163,6 +166,34 @@ where
             .map_err(mac_error)?;
         let reservation = reserved.reservation();
         *slot = Some(reserved);
+        Ok(reservation)
+    }
+
+    /// Assign actual host MPDU geometry after encapsulation planning.
+    ///
+    /// # Errors
+    /// Stale RF/MAC permission, wrong sequence owner or invalid geometry.
+    pub fn assign_sequences<K>(
+        &mut self,
+        link: &TxLink<'_, K>,
+        reservation: mac::Reservation,
+        count: NonZeroU16,
+    ) -> Result<mac::SequenceRange> {
+        self.validate(link, reservation.route())?;
+        self.radio
+            .assign_sequences(link.peer, link.station, reservation, count)
+            .map_err(mac_error)
+    }
+
+    /// Prepare physical metadata after the actual sequence owner is known.
+    ///
+    /// # Errors
+    /// Stale RF/MAC permission or unassigned host sequence geometry.
+    pub fn prepare<K>(
+        &mut self,
+        link: &TxLink<'_, K>,
+        reservation: mac::Reservation,
+    ) -> Result<Publication> {
         link.binding.prepare(
             self.registry,
             self.rf,

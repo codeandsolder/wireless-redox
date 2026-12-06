@@ -138,6 +138,39 @@ fn receive(
     ))
 }
 
+fn ba_frame(
+    station: &mlme::Station,
+    source: RxLink,
+    action: wireless_ieee80211::block_ack::Action<'_>,
+) -> Test<Vec<u8>> {
+    let link = station
+        .request(source.connection)
+        .ok_or("connection")?
+        .target
+        .link(source.id)
+        .ok_or("link")?;
+    let mut bytes = vec![0; 128];
+    check(mlme::wire::write_header(
+        &mut bytes,
+        13,
+        link.peer.bytes(),
+        link.local.bytes(),
+    ))?;
+    bytes[16..22].copy_from_slice(&link.peer.bytes());
+    let length = check(action.write_body(&mut bytes[24..]))?.len();
+    bytes.truncate(24 + length);
+    Ok(bytes)
+}
+
+fn ba_admitted(bytes: &[u8]) -> Test<Admitted<'_>> {
+    Ok(Admitted {
+        header: check(Header::parse(check(Frame::parse(bytes))?))?,
+        wire_header: bytes.get(..24).ok_or("header")?,
+        body: bytes.get(24..).ok_or("body")?,
+        proof: None,
+    })
+}
+
 fn associate(
     station: &mut mlme::Station,
     id: ConnectionId,
@@ -238,9 +271,21 @@ const POLICY: PortPolicy = PortPolicy {
 fn actual_mlme_gates_control_then_data_and_exact_terminal_retirement() -> Test {
     let mut radio = radio()?;
     let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
-    let mut peer = check(radio.register(&sta, id, POLICY, KeyOwner::Hardware))?;
+    let mut peer = check(radio.register(
+        &sta,
+        id,
+        POLICY,
+        KeyOwner::Hardware,
+        [wireless_mac80211::runtime::tx::SequenceSource::Device; 16],
+    ))?;
     assert!(matches!(
-        radio.register::<[u8; 16]>(&sta, id, POLICY, KeyOwner::Hardware),
+        radio.register::<[u8; 16]>(
+            &sta,
+            id,
+            POLICY,
+            KeyOwner::Hardware,
+            [wireless_mac80211::runtime::tx::SequenceSource::Device; 16]
+        ),
         Err(Error::Queue(_))
     ));
     let data = check(radio.add_queue(&peer, &sta, 0, Traffic::NonQos))?;
@@ -321,7 +366,13 @@ fn actual_mlme_gates_control_then_data_and_exact_terminal_retirement() -> Test {
 fn rekey_and_port_revocation_between_mapping_and_doorbell_are_fenced() -> Test {
     let mut radio = radio()?;
     let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
-    let mut peer = check(radio.register(&sta, id, POLICY, KeyOwner::Software))?;
+    let mut peer = check(radio.register(
+        &sta,
+        id,
+        POLICY,
+        KeyOwner::Software,
+        [wireless_mac80211::runtime::tx::SequenceSource::Device; 16],
+    ))?;
     associate(&mut sta, id, link, prep)?;
     let old_key = stage_key(&mut peer, 1)?;
     authorize(&peer, &mut sta, true, 7)?;
@@ -384,6 +435,7 @@ fn definitely_unpublished_attempt_gets_new_receipt_and_keeps_aql() -> Test {
             ..POLICY
         },
         KeyOwner::Hardware,
+        [wireless_mac80211::runtime::tx::SequenceSource::Device; 16],
     ))?;
     let Work::SetPort(ticket, true) = associate(&mut sta, id, link, prep)?.work else {
         return Err("port".into());
@@ -448,7 +500,13 @@ mod aggregation {
     fn opened() -> Test<(TestRadio, TestPeer, mlme::Station, Route)> {
         let mut radio = radio()?;
         let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
-        let mut peer = check(radio.register(&sta, id, POLICY, KeyOwner::Hardware))?;
+        let mut peer = check(radio.register(
+            &sta,
+            id,
+            POLICY,
+            KeyOwner::Hardware,
+            [wireless_mac80211::runtime::tx::SequenceSource::Device; 16],
+        ))?;
         associate(&mut sta, id, link, prep)?;
         stage_key(&mut peer, 0x31)?;
         authorize(&peer, &mut sta, true, 6)?;
@@ -481,13 +539,21 @@ mod aggregation {
         );
         assert!(
             radio
-                .ba_event(domain, Event::StartFenced(id, Sequence::new(0)), 10)
+                .ba_event(
+                    domain,
+                    Event::StartFenced(id, runtime::ba::SequenceEvidence::Device(Sequence::new(0))),
+                    10
+                )
                 .is_err()
         );
         check(radio.cancel(reservation, skb, Cancel::Requeue, 10001))?;
         assert!(
             radio
-                .ba_event(domain, Event::StartFenced(id, Sequence::new(0)), 10)
+                .ba_event(
+                    domain,
+                    Event::StartFenced(id, runtime::ba::SequenceEvidence::Device(Sequence::new(0))),
+                    10
+                )
                 .is_err()
         );
         check(radio.return_queue(queue, 10002))?;
@@ -501,12 +567,20 @@ mod aggregation {
         assert_eq!(radio.aggregation(control), Ok(TxDisposition::Held));
         assert!(next(&mut radio, Ac::BestEffort).is_err());
         assert_eq!(
-            check(radio.ba_event(domain, Event::StartFenced(id, Sequence::new(0)), 11))?,
+            check(radio.ba_event(
+                domain,
+                Event::StartFenced(id, runtime::ba::SequenceEvidence::Device(Sequence::new(0))),
+                11
+            ))?,
             BaWork::Native(BaEffect::StartDriver(id, Sequence::new(0)))
         );
         let BaWork::Native(BaEffect::SendRequest(_, request)) = check(radio.ba_event(
             domain,
-            Event::DriverStarted(id, StartResult::Ready, Sequence::new(0)),
+            Event::DriverStarted(
+                id,
+                StartResult::Ready,
+                runtime::ba::SequenceEvidence::Device(Sequence::new(0)),
+            ),
             12,
         ))?
         else {
@@ -521,8 +595,14 @@ mod aggregation {
             timeout_tu: 7,
             elements: &[],
         };
+        let bytes = ba_frame(
+            &sta,
+            data.source(),
+            wireless_ieee80211::block_ack::Action::AddResponse(response),
+        )?;
+        let frame = ba_admitted(&bytes)?;
         assert!(matches!(
-            check(radio.ba_event(domain, Event::Response(id, response), 13))?,
+            check(radio.ba_receive(&peer, &sta, data.source(), id, &frame, 13))?,
             BaWork::Native(BaEffect::EnableDriver(_, _))
         ));
         check(radio.stop(control, StopReason::Driver, true, 13000))?;
@@ -651,6 +731,7 @@ fn rx_policy_revalidates_exact_mlme_port_and_negotiated_protocol() -> Test {
             ..POLICY
         },
         KeyOwner::Hardware,
+        [wireless_mac80211::runtime::tx::SequenceSource::Device; 16],
     ))?;
     let source = RxLink {
         connection: id,

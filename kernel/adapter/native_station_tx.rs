@@ -59,5 +59,6 @@ pub(crate) fn reserve<I: ProfileSource, R: PolicyProvider, K>(
     estimate: fn(&HostSkb) -> u32,
     slot: &mut Option<mac::Reserved<HostSkb>>,
 ) -> Result<station::Publication> {
-    gate.reserve(link, queue, estimate, slot)
+    let reservation = gate.reserve(link, queue, estimate, slot)?;
+    gate.prepare(link, reservation)
 }
