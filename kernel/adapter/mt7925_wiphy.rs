@@ -16,11 +16,12 @@ use wireless_mt7925::{
 };
 
 use super::{
+    legacy_netdev,
     mt7925_driver::{Frontend, Port},
     mt7925_interface::{Child, Interfaces},
     mt7925_netdev::Selector,
     mt7925_regulatory::{Upper, Worker},
-    netdev, wiphy,
+    wiphy,
 };
 
 struct Storage {
@@ -227,17 +228,17 @@ impl<P: Frontend, C: Upper<P>> Radio<P, C> {
         &self,
         name: &CStr,
         mac: [u8; 6],
-        role: netdev::Role,
+        role: legacy_netdev::Role,
         id: NonZeroU64,
         capacity: NonZeroUsize,
         budget: NonZeroUsize,
         selector: S,
     ) -> Result<Child<P, S>> {
         let advertised = match role {
-            netdev::Role::Station => Role::Station,
-            netdev::Role::Ap => Role::Ap,
-            netdev::Role::P2pClient => Role::P2pClient,
-            netdev::Role::P2pGo => Role::P2pGo,
+            legacy_netdev::Role::Station => Role::Station,
+            legacy_netdev::Role::Ap => Role::Ap,
+            legacy_netdev::Role::P2pClient => Role::P2pClient,
+            legacy_netdev::Role::P2pGo => Role::P2pGo,
         };
         if !self.profile.roles().contains(advertised) {
             return Err(ENOTSUPP);

@@ -16,20 +16,39 @@ pub struct Counter {
     half: u64,
 }
 
+const fn geometry(bits: u8) -> Result<(u64, u64)> {
+    if bits == 0 || bits > 64 {
+        return Err(Error::Invalid);
+    }
+    let half = 1_u64 << (bits - 1);
+    Ok((half | (half - 1), half))
+}
+
+const fn modular_delta(start: u64, end: u64, mask: u64) -> Result<u64> {
+    if start > mask || end > mask {
+        return Err(Error::Invalid);
+    }
+    Ok(end.wrapping_sub(start) & mask)
+}
+
+const fn forward(delta: u64, half: u64) -> Result<u64> {
+    if delta >= half {
+        Err(Error::Ambiguous)
+    } else {
+        Ok(delta)
+    }
+}
+
 impl Counter {
     /// Start or resume from the caller's exact extended timestamp.
     /// # Errors
     /// Counter width outside 1–64 bits.
     pub const fn new(stamp: Stamp, bits: u8) -> Result<Self> {
-        if bits == 0 || bits > 64 {
-            return Err(Error::Invalid);
-        }
-        let half = 1_u64 << (bits - 1);
-        Ok(Self {
-            stamp,
-            mask: half | (half - 1),
-            half,
-        })
+        let (mask, half) = match geometry(bits) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
+        Ok(Self { stamp, mask, half })
     }
 
     /// Last accepted extended timestamp.
@@ -39,10 +58,7 @@ impl Counter {
     }
 
     const fn delta(&self, raw: u64) -> Result<u64> {
-        if raw > self.mask {
-            return Err(Error::Invalid);
-        }
-        Ok(raw.wrapping_sub(self.stamp.ticks & self.mask) & self.mask)
+        modular_delta(self.stamp.ticks & self.mask, raw, self.mask)
     }
 
     /// Extend a monotonic producer sample, rejecting ambiguous or backward
@@ -50,12 +66,16 @@ impl Counter {
     /// # Errors
     /// Raw value outside the counter width or motion of at least half a period.
     pub fn observe(&mut self, raw: u64) -> Result<Stamp> {
-        let delta = self.delta(raw)?;
-        if delta >= self.half {
-            return Err(Error::Ambiguous);
-        }
+        let delta = forward(self.delta(raw)?, self.half)?;
         self.stamp.ticks = self.stamp.ticks.wrapping_add(delta);
         Ok(self.stamp)
+    }
+
+    // Shared stateless operation for a pair of raw timestamps which are
+    // already known to belong to one clock. It assigns no clock identity.
+    pub(crate) fn raw_forward_delta(start: u64, end: u64, bits: u8) -> Result<u64> {
+        let (mask, half) = geometry(bits)?;
+        forward(modular_delta(start, end, mask)?, half)
     }
 
     /// Resolve an out-of-order hardware event around the most recent anchor.

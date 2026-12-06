@@ -7,8 +7,8 @@ use wireless_cfg80211::{
         Socket, Target,
     },
     inventory::{
-        Authority, FrequencyRange, Generations, Interface, InterfaceId, InterfaceSpec, Link,
-        Namespace, Profile, Radio, Registry, Wiphy, WiphyId,
+        Authority, FrequencyRange, Generations, Interface, InterfaceId, InterfaceRegistration,
+        Link, Namespace, Profile, Radio, Registry, Wiphy, WiphyId,
         capability::{Common, Role},
     },
     nl80211::{
@@ -90,12 +90,16 @@ pub fn inventory() -> Test<Inventory> {
             };
             let id = check(registry.reserve_interface(
                 wiphy,
-                InterfaceSpec {
+                InterfaceRegistration {
                     role: Role::Station,
-                    ifindex: NonZeroU32::new(ifindex),
                     address: [2, 0, 0, 0, 0, check(u8::try_from(i * 3 + j + 1))?],
                     radio: physical,
                 },
+            ))?;
+            check(registry.bind_ifindex(
+                if i == 1 { NS2 } else { NS },
+                id,
+                NonZeroU32::new(ifindex).ok_or("invalid fixture index")?,
             ))?;
             check(registry.publish_interface(id))?;
         }

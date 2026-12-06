@@ -183,3 +183,62 @@ and split-MLME authorities through the production router and check their
 terminal ownership. Concrete physical frontend implementations, including
 key/AP/packet execution, are the driver integration tasks #265 and #266;
 the guest does not establish physical throughput or hardware recovery.
+
+## Native Linux Ethernet registration
+
+Both production bus frontends use the common
+`kernel/adapter/native_netdev.rs` registration, not a Linux C wiphy.
+Register one module-owned `Notifier` and retain it across all endpoints.
+Reserve the original `InterfaceId` with `InterfaceRegistration` in the
+inventory before any Linux registration. The reservation has no ifindex;
+only the actual Linux allocator can assign it. Execute
+`native_netdev::Registered::register` outside Core, RTNL, endpoint and
+hardware locks, retaining the original namespace and parent device.
+It creates a real Ethernet netdev with the shared endpoint FIFO and callback
+owner. Linux's assigned index and actual name (including a resolved name
+pattern) return with that original registration.
+
+Under Core serialization call `Registered::publish` to check the exact
+reserved role/radio/address, bind the actual namespace-qualified ifindex and
+publish the inventory. This then opens only administrative admission;
+the endpoint remains carrier-off until qualified association/port admission.
+The actual ndo_open rejects a reserved device even between RTNL registration
+and native publication. On failure unregister outside Core before canceling
+the hidden inventory owner. A closing interface retains its ifindex until
+final drainage; management interfaces never bind one.
+
+The common endpoint's callback/lock contract is RTNL, endpoint transition,
+then native control; no driver may acquire RTNL or the transition mutex
+under Core/hardware locks. The `native_netdev::Control` callbacks receive
+the exact native InterfaceId. Administrative up reserves/commits the original
+activation. Down fences data and control admission before joining the host
+worker and receive publication; `host_drained` is a host receipt only, not a
+firmware/DMA completion. Keep original physical owners until their own
+drain receipts arrive. No worker or callback being joined may wait on the
+joining caller's lock. Association activation and deactivation also run
+outside the native command gate. Close the native interface, retain the
+registration through actual Linux unregister, then retire only after both
+host and physical work are joined. Drop the registration outside Core and
+RTNL; do not drop a live child from a locked frontend destructor.
+
+Linux rename callbacks copy the actual current name under RTNL; the frontend
+updates the discovery revision when a published report changes. Native
+netdevs currently qualify initial namespace only and set netns_immutable.
+Direct MAC changes, monitor registration and unqualified hardware offloads
+are not exposed by this Ethernet path. Station, P2P client and IBSS cannot
+join a bridge without a separately qualified four-address operation.
+The old C wireless registration bridge is isolated in the diagnostic
+adapter; production composites use generic netdev glue without legacy
+cfg80211 or ieee80211 imports.
+
+The `WIRELESS_REDOX_NATIVE_NETDEV_TEST=1` composition runs actual
+`iw` and `ip` in a disposable kernel guest with
+`scripts/native-netdev-client.sh`. It exercises actual auto-assigned names
+and ifindices, early ndo_open rejection, rollback on name collision, native
+discovery, administrative cycles without data activation, rename, namespace
+isolation, removal while up, recreation and module teardown. Independent
+subscribers check the native config multicast and RTNL link events for
+both incarnations. Interface events use the existing production event
+receipt/transport path; deletion retains the original view and generation
+through notification. The fixture exposes no RF or association capability.
+Physical bring-up and throughput remain the concrete bus frontend tasks.

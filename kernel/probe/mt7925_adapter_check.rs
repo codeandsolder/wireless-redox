@@ -93,6 +93,9 @@ static NATIVE_RADIO_ALLOCATE: fn(
     -> kernel::error::Result<wireless_core::Radio<host_skb::HostSkb>> =
     wireless_core::radio::<host_skb::HostSkb>;
 
+#[allow(dead_code, reason = "compile-only legacy diagnostic registration")]
+#[path = "../adapter/netdev/legacy.rs"]
+mod legacy_netdev;
 #[allow(dead_code, reason = "compile-only native netdev qualification")]
 #[path = "../adapter/netdev.rs"]
 mod netdev;
@@ -622,6 +625,7 @@ mod mt7925_netdev;
 
 mod netdev_check {
     use super::{
+        legacy_netdev,
         lifecycle_check::Diagnostic,
         mt7925_driver::Live,
         mt7925_netdev::{NativeTx, Selection, Selector},
@@ -660,7 +664,7 @@ mod netdev_check {
     }
 
     type Consumer = NativeTx<Diagnostic, Policy>;
-    type Endpoint = netdev::Registered<Consumer>;
+    type Endpoint = legacy_netdev::Registered<Consumer>;
 
     #[used]
     static HANDLE: fn(&Endpoint) -> Arc<netdev::Endpoint<Consumer>> = Endpoint::endpoint;
@@ -726,11 +730,12 @@ mod mt7925_regulatory;
 
 mod profile_check {
     use super::{
+        legacy_netdev,
         lifecycle_check::Diagnostic,
         mt7925_driver::{Live, Port},
         mt7925_interface,
         mt7925_regulatory::{self, Upper},
-        mt7925_scan_worker, mt7925_wiphy, netdev, netdev_check, wiphy,
+        mt7925_scan_worker, mt7925_wiphy, netdev_check, wiphy,
     };
     use core::num::{NonZeroU64, NonZeroUsize};
     use kernel::{prelude::*, sync::Arc};
@@ -801,7 +806,7 @@ mod profile_check {
         mac: [u8; 6],
         id: NonZeroU64,
         capacity: NonZeroUsize,
-        role: netdev::Role,
+        role: legacy_netdev::Role,
         selector: netdev_check::Policy,
     ) -> Result<Child> {
         // SAFETY: compile-only diagnostic never invokes registration.
@@ -823,7 +828,7 @@ mod profile_check {
         [u8; 6],
         NonZeroU64,
         NonZeroUsize,
-        netdev::Role,
+        legacy_netdev::Role,
         netdev_check::Policy,
     ) -> Result<Child> = register_child;
     #[used]

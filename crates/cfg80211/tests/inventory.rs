@@ -107,10 +107,14 @@ fn spec(n: u8, role: Role) -> InterfaceSpec {
 
 fn iface(
     r: &mut Registry<'_, Profile<'_>>,
+    ns: NonZeroU64,
     w: WiphyId,
     s: InterfaceSpec,
 ) -> Result<InterfaceId, Error> {
-    let i = r.reserve_interface(w, s)?;
+    let i = r.reserve_interface(w, s.registration())?;
+    if let Some(index) = s.ifindex {
+        r.bind_ifindex(ns, i, index)?;
+    }
     r.publish_interface(i)?;
     Ok(i)
 }
@@ -164,17 +168,33 @@ fn registration_and_physical_reservations_survive_teardown() -> Result<(), Error
         assert_eq!(returned.common(), snapshot.common());
         old = register(&mut registry, NS, returned)?;
         assert_ne!(hidden, old);
-        let pending = registry.reserve_interface(old, spec(1, Role::Station))?;
+        let pending = registry.reserve_interface(old, spec(1, Role::Station).registration())?;
+        assert_eq!(registry.publish_interface(pending), Err(Error::Invalid));
+        assert_eq!(
+            registry.bind_ifindex(nz(2)?, pending, NonZeroU32::MIN),
+            Err(Error::NotFound)
+        );
+        registry.bind_ifindex(NS, pending, NonZeroU32::MIN)?;
+        assert_eq!(
+            registry.bind_ifindex(NS, pending, NonZeroU32::MIN),
+            Err(Error::State)
+        );
         assert_eq!(
             registry.resolve(NS, selector(pending)),
             Err(Error::NotFound)
         );
+        let competing = registry.reserve_interface(old, spec(1, Role::Ap).registration())?;
         assert_eq!(
-            registry.reserve_interface(old, spec(1, Role::Ap)),
+            registry.bind_ifindex(NS, competing, NonZeroU32::MIN),
             Err(Error::Busy)
         );
+        registry.cancel_interface(competing)?;
         registry.cancel_interface(pending)?;
-        let live = iface(&mut registry, old, spec(1, Role::Ap))?;
+        assert_eq!(
+            registry.bind_ifindex(NS, pending, NonZeroU32::MIN),
+            Err(Error::Stale)
+        );
+        let live = iface(&mut registry, NS, old, spec(1, Role::Ap))?;
         assert_ne!(pending, live);
         assert_eq!(live.wire().get() >> 32, u64::from(old.index()));
         assert_eq!(registry.resolve(NS, selector(live))?.spec.role, Role::Ap);
@@ -221,8 +241,8 @@ fn activation_link_and_completion_incarnations() -> Result<(), Error> {
     let mut owner = authority()?;
     let mut registry = owner.registry();
     let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
-    let first = iface(&mut registry, wiphy, spec(1, Role::Station))?;
-    let second_iface = iface(&mut registry, wiphy, spec(2, Role::Station))?;
+    let first = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
+    let second_iface = iface(&mut registry, NS, wiphy, spec(2, Role::Station))?;
     let act = registry.start(first)?;
     assert_eq!(registry.start(second_iface), Err(Error::Busy));
     assert_eq!(registry.running(first), Err(Error::State));
@@ -280,7 +300,7 @@ fn mld_link_domain_and_capability_intersection() -> Result<(), Error> {
     let mut registry = owner.registry();
     let wiphy = register(&mut registry, NS, snapshot)?;
     assert_eq!(registry.begin_move(wiphy, nz(3)?), Err(Error::Unsupported));
-    let first = iface(&mut registry, wiphy, spec(1, Role::Station))?;
+    let first = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
     let act = registry.start(first)?;
     registry.publish_start(act)?;
     for n in 0..15 {
@@ -321,9 +341,10 @@ fn namespace_move_reserves_both_namespaces_until_commit_or_rollback() -> Result<
     let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
     let ns2 = nz(2)?;
     let other = register(&mut registry, ns2, profile(&other_radios, &[]))?;
-    let first = iface(&mut registry, wiphy, spec(1, Role::Station))?;
+    let first = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
     let management = iface(
         &mut registry,
+        NS,
         wiphy,
         InterfaceSpec {
             ifindex: None,
@@ -332,6 +353,7 @@ fn namespace_move_reserves_both_namespaces_until_commit_or_rollback() -> Result<
     )?;
     iface(
         &mut registry,
+        ns2,
         other,
         InterfaceSpec {
             radio: other_id,
@@ -351,16 +373,16 @@ fn namespace_move_reserves_both_namespaces_until_commit_or_rollback() -> Result<
     );
     let idx = NonZeroU32::new(3).ok_or(Error::Invalid)?;
     registry.stage_index(mv, first, idx)?;
-    assert_eq!(
-        registry.reserve_interface(
-            other,
-            InterfaceSpec {
-                radio: other_id,
-                ..spec(3, Role::Ap)
-            }
-        ),
-        Err(Error::Busy)
-    );
+    let competing = registry.reserve_interface(
+        other,
+        InterfaceSpec {
+            radio: other_id,
+            ..spec(3, Role::Ap)
+        }
+        .registration(),
+    )?;
+    assert_eq!(registry.bind_ifindex(ns2, competing, idx), Err(Error::Busy));
+    registry.cancel_interface(competing)?;
     registry.rollback_move_restored(mv)?;
     assert_eq!(
         registry.resolve(NS, selector(first))?.spec.ifindex,
@@ -397,9 +419,9 @@ fn channel_change_is_atomic_and_rechecks_lifetimes() -> Result<(), Error> {
     let mut owner = authority()?;
     let mut registry = owner.registry();
     let wiphy = register(&mut registry, NS, profile(&radios, &combos))?;
-    let first = iface(&mut registry, wiphy, spec(1, Role::Station))?;
-    let second_iface = iface(&mut registry, wiphy, spec(2, Role::Ap))?;
-    let third = iface(&mut registry, wiphy, spec(3, Role::Station))?;
+    let first = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
+    let second_iface = iface(&mut registry, NS, wiphy, spec(2, Role::Ap))?;
+    let third = iface(&mut registry, NS, wiphy, spec(3, Role::Station))?;
     let old = channel(1, 5_180_000)?;
     let new = channel(2, 5_220_000)?;
     let ai = registry.start(first)?;
@@ -474,7 +496,7 @@ fn interface_change_keeps_old_registration_until_external_commit() -> Result<(),
     let mut registry = owner.registry();
     let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
     let original = spec(1, Role::Station);
-    let id = iface(&mut registry, wiphy, original)?;
+    let id = iface(&mut registry, NS, wiphy, original)?;
     let replacement = InterfaceSpec {
         role: Role::Ap,
         address: [2, 3, 4, 5, 6, 7],
@@ -532,7 +554,7 @@ fn role_values_and_mlo_qualification_are_explicit() -> Result<(), Error> {
     let mut owner = authority()?;
     let mut registry = owner.registry();
     let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
-    let station = iface(&mut registry, wiphy, spec(1, Role::Station))?;
+    let station = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
     let activation = registry.start(station)?;
     registry.publish_start(activation)?;
     assert_eq!(
@@ -541,5 +563,77 @@ fn role_values_and_mlo_qualification_are_explicit() -> Result<(), Error> {
     );
     let legacy = registry.reserve_link(activation, link(LinkNumber::Legacy, 1, None))?;
     registry.publish_link(legacy)?;
+    Ok(())
+}
+
+#[test]
+fn actual_ifindex_binding_is_hidden_exact_and_retained_until_drain() -> Result<(), Error> {
+    let radios = [radio(RADIO, &[])];
+    let other_radio = nz(2)?;
+    let other_radios = [radio(other_radio, &[])];
+    let mut owner = authority()?;
+    let mut registry = owner.registry();
+    let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
+    let ns2 = nz(2)?;
+    let foreign = register(&mut registry, ns2, profile(&other_radios, &[]))?;
+    let registration = spec(5, Role::Station).registration();
+    let first = registry.reserve_interface(wiphy, registration)?;
+    let index = NonZeroU32::new(5).ok_or(Error::Invalid)?;
+    let before = registry.discovery_revision();
+    assert_eq!(registry.reserved_interface(NS, first)?, registration);
+    assert_eq!(
+        registry.reserved_interface(ns2, first),
+        Err(Error::NotFound)
+    );
+    assert_eq!(registry.start(first), Err(Error::State));
+    assert_eq!(registry.publish_interface(first), Err(Error::Invalid));
+    assert_eq!(
+        registry.bind_ifindex(NS, first, NonZeroU32::MAX),
+        Err(Error::Invalid)
+    );
+    registry.bind_ifindex(NS, first, index)?;
+    assert_eq!(registry.discovery_revision(), before);
+    assert_eq!(registry.resolve(NS, selector(first)), Err(Error::NotFound));
+    registry.publish_interface(first)?;
+    assert_eq!(registry.reserved_interface(NS, first), Err(Error::State));
+    assert_eq!(
+        registry.resolve(NS, selector(first))?.spec.ifindex,
+        Some(index)
+    );
+    let active = registry.start(first)?;
+    registry.publish_start(active)?;
+    registry.close_interface(first)?;
+    let replacement = registry.reserve_interface(wiphy, registration)?;
+    assert_eq!(
+        registry.bind_ifindex(NS, replacement, index),
+        Err(Error::Busy)
+    );
+    // Linux index is namespace-local, even with an old closing owner.
+    let other = registry.reserve_interface(
+        foreign,
+        wireless_cfg80211::inventory::InterfaceRegistration {
+            radio: other_radio,
+            ..registration
+        },
+    )?;
+    registry.bind_ifindex(ns2, other, index)?;
+    registry.publish_interface(other)?;
+    assert_eq!(registry.retire_interface_drained(first), Err(Error::Busy));
+    registry.stopped_drained(active)?;
+    registry.retire_interface_drained(first)?;
+    registry.bind_ifindex(NS, replacement, index)?;
+    registry.publish_interface(replacement)?;
+    assert_ne!(first, replacement);
+    assert_eq!(registry.bind_ifindex(NS, first, index), Err(Error::Stale));
+    let management = registry.reserve_interface(wiphy, spec(6, Role::P2pDevice).registration())?;
+    assert_eq!(
+        registry.bind_ifindex(NS, management, index),
+        Err(Error::Invalid)
+    );
+    registry.publish_interface(management)?;
+    assert_eq!(
+        registry.resolve(NS, selector(management))?.spec.ifindex,
+        None
+    );
     Ok(())
 }

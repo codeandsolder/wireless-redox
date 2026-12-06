@@ -74,6 +74,7 @@ fn key(owner: Radio, direction: Direction) -> Result<CalibrationKey> {
 
 struct Fixture {
     id: ExchangeId,
+    peer_radio: Radio,
     keys: [CalibrationKey; 4],
     observations: [Observation; 4],
 }
@@ -98,7 +99,6 @@ impl Fixture {
                 link: Some(nz(32)),
                 peer: Some(nz(33)),
             },
-            peer_radio: remote,
             channel_generation: nz(34),
             session: nz(35),
             measurement: nz(36),
@@ -129,6 +129,7 @@ impl Fixture {
         });
         Ok(Self {
             id,
+            peer_radio: remote,
             keys,
             observations,
         })
@@ -139,6 +140,7 @@ impl Fixture {
         let [ka, kb, kc, kd] = &self.keys;
         Exchange::new(
             self.id,
+            self.peer_radio,
             Timestamp::qualify(a, ka, None)?,
             Timestamp::qualify(b, kb, None)?,
             Timestamp::qualify(c, kc, None)?,
@@ -310,10 +312,7 @@ fn same_frequency_is_not_same_clock_and_stale_peer_is_rejected() -> Result<()> {
     assert_eq!(fixture.exchange(), Err(Error::Identity));
 
     let mut fixture = Fixture::new([0, 0, 20, 30])?;
-    fixture.id.peer_radio = radio(3);
-    for obs in &mut fixture.observations {
-        obs.exchange = fixture.id;
-    }
+    fixture.peer_radio = radio(3);
     assert_eq!(fixture.exchange(), Err(Error::Identity));
     Ok(())
 }
@@ -484,6 +483,7 @@ fn host_correction_is_borrowed_and_firmware_cannot_be_corrected_twice() -> Resul
     let [_, kb, kc, kd] = &fixture.keys;
     let exchange = Exchange::new(
         fixture.id,
+        fixture.peer_radio,
         qualified,
         Timestamp::qualify(b, kb, None)?,
         Timestamp::qualify(c, kc, None)?,
@@ -799,4 +799,257 @@ fn modular_duration_matches_independent_rational_oracle() -> Result<()> {
         assert_eq!(measured.rtt_ps(), expected);
     }
     Ok(())
+}
+
+mod peer_feedback {
+    use super::*;
+    use wireless_ieee80211::{frame::Frame, ranging::Ftm};
+    use wireless_mac80211::{mlme::topology::Address, ranging::peer::*};
+
+    const LOCAL: [u8; 6] = [2, 1, 2, 3, 4, 5];
+    const PEER: [u8; 6] = [2, 6, 7, 8, 9, 10];
+
+    fn wire(tod: u64, toa: u64, errors: [u16; 2]) -> [u8; 44] {
+        let mut bytes = [0; 44];
+        bytes[0] = 0xd0;
+        bytes[4..10].copy_from_slice(&LOCAL);
+        bytes[10..16].copy_from_slice(&PEER);
+        bytes[16..22].copy_from_slice(&PEER);
+        bytes[24..28].copy_from_slice(&[4, 33, 8, 1]);
+        bytes[28..34].copy_from_slice(&tod.to_le_bytes()[..6]);
+        bytes[34..40].copy_from_slice(&toa.to_le_bytes()[..6]);
+        bytes[40..42].copy_from_slice(&errors[0].to_le_bytes());
+        bytes[42..44].copy_from_slice(&errors[1].to_le_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Ftm<'_>> {
+        Ftm::parse(Frame::parse(bytes).map_err(|_| Error::Invalid)?).map_err(|_| Error::Invalid)
+    }
+
+    fn fixture() -> Result<Fixture> {
+        let mut f = Fixture::new([0, 1000, 1150, 0])?;
+        for i in [1, 2] {
+            f.set_key(
+                i,
+                CalibrationKey {
+                    mode: Mode::Ftm,
+                    ..f.keys[i]
+                },
+            );
+        }
+        Ok(f)
+    }
+
+    const fn time(ticks: u64) -> Stamp {
+        Stamp {
+            clock: Clock {
+                domain: nz(1000),
+                hz: nz(1_000_000_000),
+            },
+            ticks,
+        }
+    }
+
+    fn expected(id: ExchangeId) -> Result<Expectation> {
+        Ok(Expectation {
+            id,
+            dialog: core::num::NonZeroU8::MIN,
+            local: Address::new(LOCAL).ok_or(Error::Invalid)?,
+            peer: Address::new(PEER).ok_or(Error::Invalid)?,
+            bssid: Some(PEER),
+            started: time(100),
+            timeout_ns: nz(500),
+        })
+    }
+
+    const fn capture(id: ExchangeId) -> Capture {
+        Capture {
+            id,
+            received: time(200),
+            validity: [Validity::Valid; 2],
+            clock: PairClock::Common,
+        }
+    }
+
+    fn pending(id: ExchangeId) -> Result<Pending> {
+        Pending::new(expected(id)?).map_err(|_| Error::Invalid)
+    }
+
+    fn report(bytes: &[u8], cap: Capture) -> Result<Report<'_>> {
+        pending(cap.id)?
+            .accept(cap.id, cap, time(300), decode(bytes)?)
+            .map_err(|_| Error::Identity)
+    }
+
+    fn measure<'a>(
+        f: &'a Fixture,
+        report: &Report<'a>,
+        rate: PeerRate,
+    ) -> Result<wireless_mac80211::ranging::peer::Measurement<'a>> {
+        report.measure(
+            Timestamp::qualify(&f.observations[1], &f.keys[1], None)?,
+            Timestamp::qualify(&f.observations[2], &f.keys[2], None)?,
+            rate,
+            nz(100_000),
+        )
+    }
+
+    #[test]
+    fn nominal_wrap_and_conditional_bound_keep_distinct_provenance() -> Result<()> {
+        let f = fixture()?;
+        let bytes = wire((1 << 48) - 100, 100, [0x8002, 3]);
+        let r = report(&bytes, capture(f.id))?;
+        let m = measure(&f, &r, PeerRate::Unknown)?;
+        assert_eq!(m.nominal_rtt_ps(), Bounds::point(5000));
+        assert_eq!(m.bounded_rtt_ps(), None);
+        let rate = PeerRate::Bounded {
+            id: f.id,
+            source: nz(100),
+            error_ppb: 0,
+        };
+        let m = measure(&f, &r, rate)?;
+        assert_eq!(m.bounded_rtt_ps(), Some(Bounds::new(4500, 5500)?));
+        assert_eq!(m.evidence().2, rate);
+        assert_eq!(m.evidence().0.frame().fixed(), &bytes[24..]);
+        let rate = PeerRate::Bounded {
+            id: f.id,
+            source: nz(100),
+            error_ppb: 100_000,
+        };
+        let m = measure(&f, &r, rate)?;
+        assert_eq!(m.bounded_rtt_ps(), Some(Bounds::new(4498, 5503)?));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_and_saturated_errors_never_bound_or_clamp_signed_rtt() -> Result<()> {
+        let f = fixture()?;
+        let rate = PeerRate::Bounded {
+            id: f.id,
+            source: nz(100),
+            error_ppb: 0,
+        };
+        for errors in [[0, 1], [1, 0x7fff], [0xffff, 0x8000]] {
+            let bytes = wire(10, 110, errors);
+            let m = measure(&f, &report(&bytes, capture(f.id))?, rate)?;
+            assert_eq!(m.nominal_rtt_ps(), Bounds::point(-5000));
+            assert_eq!(m.bounded_distance_mm()?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_source_and_foreign_rate_or_local_exchange_rejected() -> Result<()> {
+        let mut f = fixture()?;
+        let bytes = wire(10, 210, [1, 2]);
+        for validity in [Validity::Unknown, Validity::Invalid, Validity::Missing] {
+            let cap = Capture {
+                validity: [Validity::Valid, validity],
+                ..capture(f.id)
+            };
+            assert_eq!(
+                measure(&f, &report(&bytes, cap)?, PeerRate::Unknown),
+                Err(Error::Invalid)
+            );
+        }
+        for clock in [PairClock::Unknown, PairClock::Discontinuous] {
+            let cap = Capture {
+                clock,
+                ..capture(f.id)
+            };
+            assert_eq!(
+                measure(&f, &report(&bytes, cap)?, PeerRate::Unknown),
+                Err(Error::Invalid)
+            );
+        }
+        let r = report(&bytes, capture(f.id))?;
+        let rate = PeerRate::Bounded {
+            id: ExchangeId {
+                session: nz(999),
+                ..f.id
+            },
+            source: nz(100),
+            error_ppb: 0,
+        };
+        assert_eq!(measure(&f, &r, rate), Err(Error::Identity));
+        f.set_measurement(900);
+        assert_eq!(measure(&f, &r, PeerRate::Unknown), Err(Error::Identity));
+        Ok(())
+    }
+
+    #[test]
+    fn pending_rejects_stale_wrong_token_address_time_and_duplicates() -> Result<()> {
+        let f = fixture()?;
+        let bytes = wire(10, 210, [1, 2]);
+        let frame = decode(&bytes)?;
+        let mut p = pending(f.id)?;
+        let cap = capture(f.id);
+        for id in [
+            ExchangeId {
+                session: nz(999),
+                ..f.id
+            },
+            ExchangeId {
+                channel_generation: nz(999),
+                ..f.id
+            },
+            ExchangeId {
+                scope: Scope {
+                    link: Some(nz(999)),
+                    ..f.id.scope
+                },
+                ..f.id
+            },
+        ] {
+            assert_eq!(
+                p.accept(id, cap, time(300), frame),
+                Err(CorrelationError::Identity)
+            );
+            assert_eq!(
+                p.accept(f.id, Capture { id, ..cap }, time(300), frame),
+                Err(CorrelationError::Identity)
+            );
+        }
+        for (offset, value, error) in [
+            (27, 8, CorrelationError::Identity),
+            (27, 0, CorrelationError::Absent),
+            (5, 99, CorrelationError::Identity),
+            (11, 99, CorrelationError::Identity),
+            (17, 99, CorrelationError::Identity),
+        ] {
+            let mut foreign = bytes;
+            foreign[offset] = value;
+            assert_eq!(
+                p.accept(f.id, cap, time(300), decode(&foreign)?),
+                Err(error)
+            );
+        }
+        assert_eq!(
+            p.accept(f.id, cap, time(199), frame),
+            Err(CorrelationError::Time)
+        );
+        assert_eq!(
+            p.accept(
+                f.id,
+                Capture {
+                    received: time(99),
+                    ..cap
+                },
+                time(300),
+                frame
+            ),
+            Err(CorrelationError::Time)
+        );
+        assert_eq!(
+            p.accept(f.id, cap, time(600), frame),
+            Err(CorrelationError::Expired)
+        );
+        assert!(p.accept(f.id, cap, time(300), frame).is_ok());
+        assert_eq!(
+            p.accept(f.id, cap, time(300), frame),
+            Err(CorrelationError::Duplicate)
+        );
+        Ok(())
+    }
 }

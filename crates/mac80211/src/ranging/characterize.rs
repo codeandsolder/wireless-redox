@@ -126,7 +126,7 @@ pub fn characterize(
         let exchange = obs.measured.exchange();
         let id = exchange.id();
         if id.scope != first_id.scope
-            || id.peer_radio != first_id.peer_radio
+            || exchange.peer_radio() != first.measured.exchange().peer_radio()
             || id.channel_generation != first_id.channel_generation
             || (*exchange.timestamps()).map(Timestamp::key) != keys
             || exchange

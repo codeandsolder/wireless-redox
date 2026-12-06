@@ -22,48 +22,25 @@ use wireless_cfg80211::endpoint::{self, Activation, Queue, Rejected};
 use super::{
     host_skb::HostSkb,
     irq_lock::{IrqSave, flush, reschedule},
-    wiphy::{Interface, InterfaceStop},
 };
 
 #[repr(C)]
-struct Callbacks {
+pub(super) struct Callbacks {
     open: unsafe extern "C" fn(*const c_void, *mut net_device) -> c_int,
     stop: unsafe extern "C" fn(*const c_void, *mut net_device),
+    renamed: unsafe extern "C" fn(*const c_void, *mut net_device, *const [u8; 16]),
     xmit: unsafe extern "C" fn(*const c_void, *mut net_device, *mut sk_buff) -> bool,
 }
 
 unsafe extern "C" {
-    fn wireless_redox_netdev_alloc(
-        wiphy: *mut c_void,
-        name: *const c_char,
-        mac: *const u8,
-        role: u8,
-        owner: *const c_void,
-        ops: *const Callbacks,
-        output: *mut *mut net_device,
-    ) -> c_int;
-    fn wireless_redox_netdev_register(dev: *mut net_device) -> c_int;
-    fn wireless_redox_netdev_wdev(dev: *mut net_device) -> *const c_void;
-    fn wireless_redox_netdev_free(dev: *mut net_device);
-    fn wireless_redox_netdev_unregister(dev: *mut net_device);
     fn wireless_redox_netdev_queue(dev: *mut net_device, writable: bool);
     fn wireless_redox_netdev_carrier(dev: *mut net_device, connected: bool);
     fn wireless_redox_netdev_tx_result(dev: *mut net_device, bytes: u32, accepted: bool);
     fn wireless_redox_netdev_rx_result(dev: *mut net_device, bytes: u32, accepted: bool);
 }
 
-/// Data-interface role; actual supported roles are selected by wiphy.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-pub(crate) enum Role {
-    Station,
-    Ap,
-    P2pClient,
-    P2pGo,
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct Device(NonNull<net_device>);
+pub(super) struct Device(pub(super) NonNull<net_device>);
 
 // SAFETY: this opaque identity is not a mutable reference. Registered
 // retains the original device through callback, worker and receive joins.
@@ -111,6 +88,19 @@ pub(crate) unsafe trait Transmit: Send + Sync + 'static {
     fn submit(&self, activation: Activation<Self::Route>, packet: HostSkb) -> Submission;
 }
 
+/// Process-context interface administrative lifecycle. The implementation
+/// retains the exact native registration. Called under RTNL, outside the
+/// endpoint spinlock. Must not reenter this endpoint or acquire RTNL.
+/// Down closes the physical/control admission and retains original owners
+/// until actual drain; it must not wait on a worker that needs RTNL.
+pub(crate) trait Lifecycle: Send + Sync {
+    fn up(&self, device: NonNull<net_device>) -> Result;
+    fn down(&self, device: NonNull<net_device>);
+    fn host_drained(&self, _: NonNull<net_device>) {}
+
+    fn renamed(&self, _: NonNull<net_device>, _: [u8; 16]) {}
+}
+
 type Queued<C> = endpoint::Packet<<C as Transmit>::Route, HostSkb>;
 struct Slots<T>(KVVec<Option<T>>);
 
@@ -130,13 +120,15 @@ type Fifo<C> = Queue<<C as Transmit>::Route, HostSkb, Slots<Queued<C>>>;
 
 struct State<C: Transmit> {
     device: Option<Device>,
+    published: bool,
+    name: [u8; 16],
     queue: Fifo<C>,
 }
 
 #[pin_data]
 pub(crate) struct Endpoint<C: Transmit> {
     tx: C,
-    stop: Arc<dyn InterfaceStop>,
+    lifecycle: Arc<dyn Lifecycle>,
     budget: NonZeroUsize,
     #[pin]
     transition: Mutex<()>,
@@ -173,12 +165,12 @@ enum Close {
 }
 
 impl<C: Transmit> Endpoint<C> {
-    fn allocate(
+    pub(super) fn allocate(
         id: NonZeroU64,
         capacity: NonZeroUsize,
         budget: NonZeroUsize,
         tx: C,
-        stop: Arc<dyn InterfaceStop>,
+        lifecycle: Arc<dyn Lifecycle>,
     ) -> Result<Arc<Self>> {
         let mut slots = KVVec::with_capacity(capacity.get(), GFP_KERNEL)?;
         for _ in 0..capacity.get() {
@@ -188,11 +180,11 @@ impl<C: Transmit> Endpoint<C> {
         Arc::pin_init(
             pin_init!(Self {
                 tx,
-                stop,
+                lifecycle,
                 budget,
                 transition <- kernel::new_mutex!((), "wireless-netdev-transition"),
                 receive <- kernel::new_mutex!((), "wireless-netdev-receive"),
-                state <- Lock::new(State { device: None, queue },
+                state <- Lock::new(State { device: None, published: false, name: [0; 16], queue },
                     kernel::c_str!("wireless-netdev-queue"), kernel::static_lock_class!()),
                 work <- DelayedWork::new(kernel::c_str!("wireless-netdev-tx"),
                     kernel::static_lock_class!(), kernel::c_str!("wireless-netdev-tx-delay"),
@@ -200,6 +192,33 @@ impl<C: Transmit> Endpoint<C> {
             }),
             GFP_KERNEL,
         )
+    }
+
+    /// Attach the private allocated device before any Linux registration.
+    pub(super) fn attach(&self, device: Device) -> Result {
+        let mut state = self.state.lock();
+        if state.device.is_some() || state.queue.state() == endpoint::State::Removed {
+            return Err(EBUSY);
+        }
+        state.device = Some(device);
+        Ok(())
+    }
+
+    /// Commit the one registered device after its native identity is bound.
+    /// This does not start administrative or association admission. Called
+    /// under the native registry lock, with no sleepable endpoint lock.
+    pub(super) fn publish(&self) {
+        self.state.lock().published = true;
+    }
+
+    /// Actual current Linux-assigned name, copied by the RTNL callback.
+    pub(super) fn name(&self) -> [u8; 16] {
+        self.state.lock().name
+    }
+
+    /// Close all endpoint admission and join work before unregister/free.
+    pub(super) fn remove(&self) {
+        self.close(Close::Remove, None);
     }
 
     /// Return the exact current endpoint/association activation for
@@ -225,16 +244,19 @@ impl<C: Transmit> Endpoint<C> {
     /// Must be called outside the native command/Port gate and never
     /// from this endpoint's worker or receive-delivery callback.
     pub(crate) fn deactivate(&self) {
-        self.close(Close::Association);
+        self.close(Close::Association, None);
     }
 
-    fn close(&self, close: Close) {
+    fn close(&self, close: Close, notify: Option<Device>) {
         let _transition = self.transition.lock();
         let dev = {
             // Close waits for in-flight RX publication, but does not hold
             // this mutex while joining TX: MCU progress may use RX workers.
             let _receive = self.receive.lock();
             let mut state = self.state.lock();
+            if matches!(close, Close::Remove) {
+                state.published = false;
+            }
             match close {
                 Close::Association => state.queue.deactivate(),
                 Close::Down => state.queue.down(),
@@ -246,6 +268,9 @@ impl<C: Transmit> Endpoint<C> {
             }
             state.device
         };
+        if let Some(device) = notify {
+            self.lifecycle.down(device.0);
+        }
         // No enqueue after closing under the same queue lock. The worker
         // never takes transition/receive, and joins its original dispatch.
         flush(&self.work);
@@ -263,16 +288,26 @@ impl<C: Transmit> Endpoint<C> {
         if matches!(close, Close::Remove) {
             self.state.lock().device = None;
         }
+        if let Some(device) = notify {
+            self.lifecycle.host_drained(device.0);
+        }
     }
 
     fn open(&self, dev: Device) -> Result {
         let _transition = self.transition.lock();
-        let mut state = self.state.lock();
-        if state.device != Some(dev) {
-            return Err(ENODEV);
+        {
+            let state = self.state.lock();
+            if state.device != Some(dev) || !state.published {
+                return Err(ENODEV);
+            }
+            if state.queue.state() != endpoint::State::Down || !state.queue.drained() {
+                return Err(EBUSY);
+            }
         }
+        self.lifecycle.up(dev.0)?;
+        let mut state = self.state.lock();
+        // Transition lock serializes remove/down with this operation.
         state.queue.up().map_err(queue_error)?;
-        // Administrative up is NOT association authority.
         dev.queue(state.queue.writable());
         Ok(())
     }
@@ -331,9 +366,10 @@ impl<C: Transmit> Endpoint<C> {
         Ok(deliver(Receive { device: &dev }))
     }
 
-    const CALLBACKS: Callbacks = Callbacks {
+    pub(super) const CALLBACKS: Callbacks = Callbacks {
         open: Self::ndo_open,
         stop: Self::ndo_stop,
+        renamed: Self::renamed,
         xmit: Self::ndo_xmit,
     };
 
@@ -350,12 +386,38 @@ impl<C: Transmit> Endpoint<C> {
     unsafe extern "C" fn ndo_stop(owner: *const c_void, dev: *mut net_device) {
         // SAFETY: the callback borrows the original registration Arc.
         let this = unsafe { ArcBorrow::<Self>::from_raw(owner.cast()) };
-        // SAFETY: this is the original live netdev in ndo_stop, before
-        // cfg80211 NETDEV_DOWN may complete and free its scan request.
-        if let Ok(interface) = Interface::from_raw(unsafe { wireless_redox_netdev_wdev(dev) }) {
-            this.stop.interface_down(interface);
+        let Some(dev) = NonNull::new(dev) else {
+            return;
+        };
+        // Fence host and native control admission before joining the
+        // original TX worker. Only then report host producer drainage.
+        this.close(Close::Down, Some(Device(dev)));
+    }
+
+    unsafe extern "C" fn renamed(
+        owner: *const c_void,
+        dev: *mut net_device,
+        name: *const [u8; 16],
+    ) {
+        // SAFETY: the generic notifier retains the original device and
+        // callback owner under RTNL, and supplies its complete IFNAMSIZ.
+        let this = unsafe { ArcBorrow::<Self>::from_raw(owner.cast()) };
+        let (Some(dev), Some(name)) = (NonNull::new(dev), NonNull::new(name.cast_mut())) else {
+            return;
+        };
+        // SAFETY: the fixed-size Linux name is stable under RTNL.
+        let mut name = unsafe { *name.as_ptr() };
+        if let Some(end) = name.iter().position(|byte| *byte == 0) {
+            name[end..].fill(0);
         }
-        this.close(Close::Down);
+        {
+            let mut state = this.state.lock();
+            if state.device != Some(Device(dev)) {
+                return;
+            }
+            state.name = name;
+        }
+        this.lifecycle.renamed(dev, name);
     }
 
     unsafe extern "C" fn ndo_xmit(
@@ -463,99 +525,5 @@ impl Receive<'_> {
     pub(super) fn account(&self, bytes: u32, accepted: bool) {
         // SAFETY: the receive gate holds the original registration live.
         unsafe { wireless_redox_netdev_rx_result(self.device.0.as_ptr(), bytes, accepted) };
-    }
-}
-
-/// Sole registered cfg80211 netdev owner. Destruction is sleepable and
-/// must take place outside RTNL, wiphy and native entry locks.
-pub(crate) struct Registered<C: Transmit> {
-    endpoint: Arc<Endpoint<C>>,
-    device: Device,
-    interface: Interface,
-}
-
-// SAFETY: the opaque registered device and Arc move together. All access
-// and destruction follow the original registration/transition protocol.
-unsafe impl<C: Transmit> Send for Registered<C> {}
-
-impl<C: Transmit> Registered<C> {
-    /// Allocate the original endpoint and register its actual wireless
-    /// netdev. The frontend supplies a unique nonreused interface identity.
-    ///
-    /// # Safety
-    /// wiphy is the original registered Linux wiphy and remains live
-    /// through destruction. The caller must not hold RTNL/wiphy locks.
-    /// Destruction also runs in process context outside these locks.
-    /// The caller serializes MLME and fulfills Transmit's contract.
-    pub(crate) unsafe fn register(
-        wiphy: NonNull<c_void>,
-        name: &CStr,
-        mac: [u8; 6],
-        role: Role,
-        id: NonZeroU64,
-        capacity: NonZeroUsize,
-        budget: NonZeroUsize,
-        tx: C,
-        stop: Arc<dyn InterfaceStop>,
-    ) -> Result<Self> {
-        let endpoint = Endpoint::allocate(id, capacity, budget, tx, stop)?;
-        let mut raw = core::ptr::null_mut();
-        // SAFETY: the live wiphy, copied callback table and address are
-        // valid. The Arc outlives every C callback.
-        kernel::error::to_result(unsafe {
-            wireless_redox_netdev_alloc(
-                wiphy.as_ptr(),
-                name.as_char_ptr(),
-                mac.as_ptr(),
-                role as u8,
-                Arc::as_ptr(&endpoint).cast(),
-                &Endpoint::<C>::CALLBACKS,
-                &mut raw,
-            )
-        })?;
-        let device = Device(NonNull::new(raw).ok_or(EIO)?);
-        // SAFETY: private original allocation contains its wdev.
-        let interface = match Interface::from_raw(unsafe { wireless_redox_netdev_wdev(raw) }) {
-            Ok(interface) => interface,
-            Err(error) => {
-                // SAFETY: never registered, no callbacks can reach it.
-                unsafe { wireless_redox_netdev_free(raw) };
-                return Err(error);
-            }
-        };
-        endpoint.state.lock().device = Some(device);
-        // SAFETY: this is the private original allocation. Register may
-        // publish callbacks before returning, with the Arc already live.
-        if let Err(error) = kernel::error::to_result(unsafe { wireless_redox_netdev_register(raw) })
-        {
-            endpoint.close(Close::Remove);
-            // SAFETY: failed registration retains the original allocation.
-            unsafe { wireless_redox_netdev_free(raw) };
-            return Err(error);
-        }
-        Ok(Self {
-            endpoint,
-            device,
-            interface,
-        })
-    }
-
-    /// Exact wdev identity of this original registered allocation.
-    pub(crate) const fn interface(&self) -> Interface {
-        self.interface
-    }
-
-    pub(crate) fn endpoint(&self) -> Arc<Endpoint<C>> {
-        self.endpoint.clone()
-    }
-}
-
-impl<C: Transmit> Drop for Registered<C> {
-    fn drop(&mut self) {
-        self.endpoint.stop.interface_down(self.interface);
-        self.endpoint.close(Close::Remove);
-        // SAFETY: all queued workers and RX publication are joined. The
-        // Arc remains live through Linux deregistration and ndo_stop.
-        unsafe { wireless_redox_netdev_unregister(self.device.0.as_ptr()) };
     }
 }
