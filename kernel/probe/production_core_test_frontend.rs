@@ -9,8 +9,8 @@ use wireless_cfg80211::{
         Policy, ScanChannel, Socket, Target, replies,
     },
     inventory::{
-        FrequencyRange, InterfaceId, InterfaceSpec, InterfaceView, Namespace, ProfileSource, Radio,
-        Registry, Selector, WiphyId,
+        FrequencyRange, InterfaceId, InterfaceRegistration, InterfaceView, Namespace,
+        ProfileSource, Radio, Registry, Selector, WiphyId,
         capability::{Combination, Common, Role},
     },
     nl80211::uapi as u,
@@ -225,9 +225,8 @@ impl<B> Control<Profile, B> for Device {
                     .ok_or(Error::NO_SPACE)?;
                 let id = registry.reserve_interface(
                     wiphy,
-                    InterfaceSpec {
+                    InterfaceRegistration {
                         role: cfg.role,
-                        ifindex: None,
                         address: cfg.address.unwrap_or([2, 0, 0, 0, 0, 1]),
                         radio: self.radio,
                     },

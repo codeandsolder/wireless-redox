@@ -222,13 +222,13 @@ fn register(reg: &mut Registry<'_, Profile<'static>>, router: &mut Routing) -> T
     checked(router.publish(reg, id))?;
     let iface = checked(reg.reserve_interface(
         id,
-        InterfaceSpec {
+        InterfaceRegistration {
             role: Role::Station,
-            ifindex: Some(NonZeroU32::MIN),
             address: MAC,
             radio: NS,
         },
     ))?;
+    checked(reg.bind_ifindex(NS, iface, NonZeroU32::MIN))?;
     checked(reg.publish_interface(iface))?;
     let active = checked(reg.start(iface))?;
     checked(reg.publish_start(active))?;

@@ -474,7 +474,7 @@ fn disabled_support_short_scratch_and_invalid_locator_return_owner() -> TestResu
 fn station_interface() -> TestResult<wireless_cfg80211::inventory::InterfaceView> {
     use core::num::{NonZeroU32, NonZeroU64};
     use wireless_cfg80211::inventory::{
-        Authority, FrequencyRange, Generations, InterfaceSpec, Profile, Radio, Selector,
+        Authority, FrequencyRange, Generations, InterfaceRegistration, Profile, Radio, Selector,
         capability::{Common, Role},
     };
     const NS: NonZeroU64 = NonZeroU64::MIN;
@@ -510,13 +510,13 @@ fn station_interface() -> TestResult<wireless_cfg80211::inventory::InterfaceView
     checked(registry.publish_wiphy(wiphy))?;
     let interface = checked(registry.reserve_interface(
         wiphy,
-        InterfaceSpec {
+        InterfaceRegistration {
             role: Role::Station,
-            ifindex: Some(NonZeroU32::MIN),
             address: [2, 1, 0, 0, 0, 1],
             radio: NS,
         },
     ))?;
+    checked(registry.bind_ifindex(NS, interface, NonZeroU32::MIN))?;
     checked(registry.publish_interface(interface))?;
     checked(registry.resolve(
         NS,

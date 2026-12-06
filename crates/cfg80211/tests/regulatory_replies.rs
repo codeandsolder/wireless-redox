@@ -3,8 +3,8 @@ use core::num::{NonZeroU32, NonZeroU64};
 use wireless_cfg80211::{
     dispatch::{Error, replies::*},
     inventory::{
-        Authority, FrequencyRange, Generations, Interface, InterfaceSpec, InterfaceView, Link,
-        Profile, Radio, Selector, Wiphy,
+        Authority, FrequencyRange, Generations, Interface, InterfaceRegistration, InterfaceView,
+        Link, Profile, Radio, Selector, Wiphy,
         capability::{Common, Role},
     },
     nl80211::{Multicast, uapi as u},
@@ -48,13 +48,13 @@ fn interface() -> TestResult<InterfaceView> {
     checked(registry.publish_wiphy(wiphy))?;
     let id = checked(registry.reserve_interface(
         wiphy,
-        InterfaceSpec {
+        InterfaceRegistration {
             role: Role::Station,
-            ifindex: Some(NonZeroU32::MIN),
             address: [2, 0, 0, 0, 0, 1],
             radio: ns,
         },
     ))?;
+    checked(registry.bind_ifindex(ns, id, NonZeroU32::MIN))?;
     checked(registry.publish_interface(id))?;
     checked(registry.resolve(
         ns,

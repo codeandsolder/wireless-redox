@@ -110,7 +110,11 @@ fn iface(
     w: WiphyId,
     s: InterfaceSpec,
 ) -> Result<InterfaceId, Error> {
-    let i = r.reserve_interface(w, s)?;
+    let i = r.reserve_interface(w, s.registration())?;
+    if let Some(index) = s.ifindex {
+        let ns = if r.profile(NS, w).is_ok() { NS } else { nz(2)? };
+        r.bind_ifindex(ns, i, index)?;
+    }
     r.publish_interface(i)?;
     Ok(i)
 }
@@ -164,16 +168,32 @@ fn registration_and_physical_reservations_survive_teardown() -> Result<(), Error
         assert_eq!(returned.common(), snapshot.common());
         old = register(&mut registry, NS, returned)?;
         assert_ne!(hidden, old);
-        let pending = registry.reserve_interface(old, spec(1, Role::Station))?;
+        let pending = registry.reserve_interface(old, spec(1, Role::Station).registration())?;
+        assert_eq!(registry.publish_interface(pending), Err(Error::Invalid));
+        assert_eq!(
+            registry.bind_ifindex(nz(2)?, pending, NonZeroU32::MIN),
+            Err(Error::NotFound)
+        );
+        registry.bind_ifindex(NS, pending, NonZeroU32::MIN)?;
+        assert_eq!(
+            registry.bind_ifindex(NS, pending, NonZeroU32::MIN),
+            Err(Error::State)
+        );
         assert_eq!(
             registry.resolve(NS, selector(pending)),
             Err(Error::NotFound)
         );
+        let competing = registry.reserve_interface(old, spec(1, Role::Ap).registration())?;
         assert_eq!(
-            registry.reserve_interface(old, spec(1, Role::Ap)),
+            registry.bind_ifindex(NS, competing, NonZeroU32::MIN),
             Err(Error::Busy)
         );
+        registry.cancel_interface(competing)?;
         registry.cancel_interface(pending)?;
+        assert_eq!(
+            registry.bind_ifindex(NS, pending, NonZeroU32::MIN),
+            Err(Error::Stale)
+        );
         let live = iface(&mut registry, old, spec(1, Role::Ap))?;
         assert_ne!(pending, live);
         assert_eq!(live.wire().get() >> 32, u64::from(old.index()));
@@ -351,16 +371,16 @@ fn namespace_move_reserves_both_namespaces_until_commit_or_rollback() -> Result<
     );
     let idx = NonZeroU32::new(3).ok_or(Error::Invalid)?;
     registry.stage_index(mv, first, idx)?;
-    assert_eq!(
-        registry.reserve_interface(
-            other,
-            InterfaceSpec {
-                radio: other_id,
-                ..spec(3, Role::Ap)
-            }
-        ),
-        Err(Error::Busy)
-    );
+    let competing = registry.reserve_interface(
+        other,
+        InterfaceSpec {
+            radio: other_id,
+            ..spec(3, Role::Ap)
+        }
+        .registration(),
+    )?;
+    assert_eq!(registry.bind_ifindex(ns2, competing, idx), Err(Error::Busy));
+    registry.cancel_interface(competing)?;
     registry.rollback_move_restored(mv)?;
     assert_eq!(
         registry.resolve(NS, selector(first))?.spec.ifindex,

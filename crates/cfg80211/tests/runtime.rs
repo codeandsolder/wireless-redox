@@ -194,13 +194,13 @@ fn publish_role(
     check(reg.publish_wiphy(wiphy))?;
     let id = check(reg.reserve_interface(
         wiphy,
-        inv::InterfaceSpec {
+        inv::InterfaceRegistration {
             role,
-            ifindex: Some(NonZeroU32::MIN),
             address: MAC,
             radio: NS,
         },
     ))?;
+    check(reg.bind_ifindex(NS, id, NonZeroU32::MIN))?;
     check(reg.publish_interface(id))?;
     let activation = check(reg.start(id))?;
     let link = check(reg.reserve_link(

@@ -10,8 +10,8 @@ use wireless_cfg80211::{
         station,
     },
     inventory::{
-        Authority, FrequencyRange, Generations, Interface, InterfaceId, InterfaceSpec, Link,
-        Profile, Radio, Registry, Selector, Wiphy, WiphyId,
+        Authority, FrequencyRange, Generations, Interface, InterfaceId, InterfaceRegistration,
+        Link, Profile, Radio, Registry, Selector, Wiphy, WiphyId,
         capability::{Common, Role},
     },
     nl80211::{
@@ -83,13 +83,13 @@ fn setup(registry: &mut Registry<'_, Profile<'static>>, role: Role) -> TestResul
     let wiphy = wiphy(registry)?;
     let id = checked(registry.reserve_interface(
         wiphy,
-        InterfaceSpec {
+        InterfaceRegistration {
             role,
-            ifindex: Some(NonZeroU32::MIN),
             address: MAC,
             radio: NS,
         },
     ))?;
+    checked(registry.bind_ifindex(NS, id, NonZeroU32::MIN))?;
     checked(registry.publish_interface(id))?;
     let active = checked(registry.start(id))?;
     checked(registry.publish_start(active))?;
