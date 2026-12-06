@@ -323,7 +323,7 @@ fn physical_spectrum_is_exact_union_of_enabled_primary_intervals() -> Result<(),
             .flat_map(BandProfile::channels)
             .filter_map(wireless_ieee80211::channel::Channel::frequency_khz)
             .collect::<Vec<_>>();
-        assert!(!ranges.is_empty());
+        assert_ne!(ranges, []);
         assert!(ranges.windows(2).all(|pair| pair[0].1 < pair[1].0));
         for &frequency in &centers {
             assert!(
