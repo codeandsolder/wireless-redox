@@ -23,7 +23,7 @@ pub const FTM_ACTION: management::Action = management::Action {
 pub const TIMESTAMP_BITS: u8 = 48;
 
 /// FTM nominal reporting unit, in picoseconds.
-pub const TICK_PS: u64 = 100;
+pub const TICK_PS: u32 = 100;
 
 /// Fixed body bytes including category and action code.
 pub const FIXED_LEN: usize = 20;
@@ -89,7 +89,7 @@ impl ErrorField {
         match self.code() {
             0 => MaximumError::Unknown,
             0x7fff => MaximumError::Saturated,
-            code => match NonZeroU32::new(code as u32 * TICK_PS as u32) {
+            code => match NonZeroU32::new(code as u32 * TICK_PS) {
                 Some(ps) => MaximumError::Bounded(ps),
                 None => MaximumError::Unknown,
             },
@@ -115,8 +115,8 @@ impl ReportedTimestamp {
     /// Nominal counter ticks, without unwrapping or timebase conversion.
     #[must_use = "do not compare directly with a local clock"]
     pub const fn ticks(self) -> u64 {
-        let [a, b, c, d, e, f] = self.bytes;
-        u64::from_le_bytes([a, b, c, d, e, f, 0, 0])
+        let [byte0, byte1, byte2, byte3, byte4, byte5] = self.bytes;
+        u64::from_le_bytes([byte0, byte1, byte2, byte3, byte4, byte5, 0, 0])
     }
 
     /// Original error and continuity report.
@@ -195,40 +195,21 @@ impl<'a> Ftm<'a> {
     /// Reserved timestamp/error bytes remain available through `fixed`.
     #[must_use = "correlate feedback with the previous exchange"]
     pub const fn feedback(self) -> Option<FollowUp> {
-        let &[
-            _,
-            _,
-            _,
-            token,
-            a,
-            b,
-            c,
-            d,
-            e,
-            f,
-            g,
-            h,
-            i,
-            j,
-            k,
-            l,
-            m,
-            n,
-            o,
-            p,
-        ] = self.fixed;
-        let Some(token) = NonZeroU8::new(token) else {
+        let Some(token) = NonZeroU8::new(self.fixed[3]) else {
             return None;
         };
+        let fixed = self.fixed;
         Some(FollowUp {
             token,
             tod: ReportedTimestamp {
-                bytes: [a, b, c, d, e, f],
-                error: ErrorField::from_wire([m, n]),
+                bytes: [fixed[4], fixed[5], fixed[6], fixed[7], fixed[8], fixed[9]],
+                error: ErrorField::from_wire([fixed[16], fixed[17]]),
             },
             toa: ReportedTimestamp {
-                bytes: [g, h, i, j, k, l],
-                error: ErrorField::from_wire([o, p]),
+                bytes: [
+                    fixed[10], fixed[11], fixed[12], fixed[13], fixed[14], fixed[15],
+                ],
+                error: ErrorField::from_wire([fixed[18], fixed[19]]),
             },
         })
     }
@@ -240,6 +221,7 @@ impl<'a> Ftm<'a> {
     }
 
     /// Checked borrowed iteration over optional information elements.
+    #[must_use = "inspect the original optional information elements"]
     pub const fn elements(self) -> Elements<'a> {
         Elements::new(self.elements)
     }

@@ -236,7 +236,7 @@ impl<'a> Report<'a> {
         {
             return Err(Error::Identity);
         }
-        let hz = NonZeroU64::new(1_000_000_000_000 / TICK_PS).ok_or(Error::Invalid)?;
+        let hz = NonZeroU64::new(1_000_000_000_000 / u64::from(TICK_PS)).ok_or(Error::Invalid)?;
         let elapsed = |rate_error_ppb| {
             counter_duration(
                 self.feedback.tod.ticks(),

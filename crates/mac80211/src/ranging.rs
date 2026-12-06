@@ -242,7 +242,9 @@ fn scaled_duration(numerator: u128, divisor: NonZeroU128, ceil: bool) -> Option<
 }
 
 /// Original logical observation identity from the existing ranging session
-/// owner. A peer association does not identify a remote physical radio or
+/// owner.
+///
+/// A peer association does not identify a remote physical radio or
 /// board. Only a separately qualified calibrated exchange binds that radio.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExchangeId {
@@ -551,7 +553,7 @@ fn same_endpoint(start: Timestamp<'_>, end: Timestamp<'_>) -> bool {
         && start.key.board == end.key.board
 }
 
-fn local_radio(id: ExchangeId) -> Radio {
+const fn local_radio(id: ExchangeId) -> Radio {
     Radio {
         device: id.scope.device,
         radio: id.scope.radio,
