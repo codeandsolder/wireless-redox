@@ -381,6 +381,16 @@ fn shared_duration_and_authority() -> Test {
             + proposal.overhead.trigger.ns()
             + proposal.overhead.response.ns()
     );
+    verify_incompatible_users(&ctx, &flows, proposal, &users);
+    verify_authority(&ctx, &flows, proposal)
+}
+
+fn verify_incompatible_users(
+    ctx: &Context,
+    flows: &[Flow<'_>],
+    proposal: Candidate<'_>,
+    users: &[User<'_>; 2],
+) {
     let broken = [
         users[0],
         User {
@@ -393,8 +403,8 @@ fn shared_duration_and_authority() -> Test {
     ];
     assert_eq!(
         eval(
-            &ctx,
-            &flows,
+            ctx,
+            flows,
             &Candidate {
                 users: &broken,
                 ..proposal
@@ -411,8 +421,8 @@ fn shared_duration_and_authority() -> Test {
     ];
     assert_eq!(
         eval(
-            &ctx,
-            &flows,
+            ctx,
+            flows,
             &Candidate {
                 users: &overlap,
                 ..proposal
@@ -420,7 +430,6 @@ fn shared_duration_and_authority() -> Test {
         ),
         Err(Reject::Power)
     );
-    verify_authority(&ctx, &flows, proposal)
 }
 
 fn verify_authority(ctx: &Context, flows: &[Flow<'_>], proposal: Candidate<'_>) -> Test {
@@ -1072,7 +1081,7 @@ fn combined_downlink_and_exact_sounding_coverage() -> Test {
         ..base[i]
     });
     let proposal = candidate(&ctx, &users, Mode::Combined, 1)?;
-    verify_combined(&ctx, &flows, proposal, users)
+    verify_combined(&ctx, &flows, proposal, &users)
 }
 
 fn steered<'a>(
@@ -1102,7 +1111,7 @@ fn verify_combined(
     ctx: &Context,
     flows: &[Flow<'_>],
     proposal: Candidate<'_>,
-    users: [User<'_>; 3],
+    users: &[User<'_>; 3],
 ) -> Test {
     use wireless_mac80211::beamforming::Coverage;
     let cost = check(eval(ctx, flows, &proposal))?;

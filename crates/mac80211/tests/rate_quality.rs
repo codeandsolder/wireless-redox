@@ -236,6 +236,21 @@ fn retained_fresh_intervals_expire_independently_and_capacity_is_visible() -> Te
     Ok(())
 }
 
+const fn layout_key() -> Key {
+    Key {
+        layout: Some(LayoutContext {
+            geometry: nz(1),
+            layout: nz(2),
+            resource: [1, 0, 0, 0],
+            association: nz(3),
+            capability: nz(4),
+            mode_owner: nz(5),
+            mode_revision: 0,
+        }),
+        ..KEY
+    }
+}
+
 fn distinct_keys() -> Test<[Key; 18]> {
     Ok([
         Key {
@@ -308,18 +323,7 @@ fn distinct_keys() -> Test<[Key; 18]> {
             channel: nz(60),
             ..KEY
         },
-        Key {
-            layout: Some(LayoutContext {
-                geometry: nz(1),
-                layout: nz(2),
-                resource: [1, 0, 0, 0],
-                association: nz(3),
-                capability: nz(4),
-                mode_owner: nz(5),
-                mode_revision: 0,
-            }),
-            ..KEY
-        },
+        layout_key(),
         Key {
             sounding: None,
             ..KEY
