@@ -122,20 +122,21 @@ impl kernel::Module for ProductionTest {
                 test.registration.publisher(),
                 Some(&net),
                 |frontend, reg, out| {
-                    let report = <frontend::Device as Frontend<
+                    let length = <frontend::Device as Frontend<
                         frontend::Profile,
                         genl::RequestBuffer,
-                    >>::wiphy_report(frontend);
-                    let [a, b, c, d, _, _, _, _] = reg.discovery_revision().to_le_bytes();
-                    let length = replies::Wiphy {
-                        id,
-                        name: reg.wiphy_name(id)?.bytes(),
-                        generation: u32::from_le_bytes([a, b, c, d]),
-                        profile: reg.profile(net.id(), id)?,
-                        limits: frontend.limits(id),
-                        bands: report.bands,
-                    }
-                    .encode(None, frontend, out)?;
+                    >>::with_wiphy_report(frontend, |report| {
+                        let [a, b, c, d, _, _, _, _] = reg.discovery_revision().to_le_bytes();
+                        replies::Wiphy {
+                            id,
+                            name: reg.wiphy_name(id)?.bytes(),
+                            generation: u32::from_le_bytes([a, b, c, d]),
+                            profile: reg.profile(net.id(), id)?,
+                            limits: frontend.limits(id),
+                            bands: report.bands,
+                        }
+                        .encode(None, frontend, out)
+                    })?;
                     Ok((
                         replies::Event {
                             length,

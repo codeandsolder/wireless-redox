@@ -182,8 +182,11 @@ impl Control<Profile<'static>, Vec<u8>> for Device {
     }
 }
 impl NativeFrontend<Profile<'static>, Vec<u8>> for Device {
-    fn wiphy_report(&self) -> WiphyReport<'_> {
-        WiphyReport { bands: &[] }
+    fn with_wiphy_report<R>(
+        &self,
+        consume: impl FnOnce(WiphyReport<'_>) -> dispatch::Result<R>,
+    ) -> dispatch::Result<R> {
+        consume(WiphyReport { bands: &[] })
     }
     fn interface_report(
         &self,

@@ -29,7 +29,7 @@ const FREQ: [FrequencyRange; 1] = [FrequencyRange {
 const CHANNELS: [replies::Frequency; 1] = [replies::Frequency {
     khz: 2_412_000,
     power: 0,
-    flags: &[u::NL80211_FREQUENCY_ATTR_DISABLED],
+    flags: replies::FrequencyFlags::DISABLED,
     dfs_state: None,
     cac_ms: None,
 }];
@@ -507,8 +507,11 @@ impl<B> Control<Profile, B> for Device {
 }
 
 impl<B> Frontend<Profile, B> for Device {
-    fn wiphy_report(&self) -> WiphyReport<'_> {
-        WiphyReport { bands: &BANDS }
+    fn with_wiphy_report<R>(
+        &self,
+        consume: impl FnOnce(WiphyReport<'_>) -> dispatch::Result<R>,
+    ) -> dispatch::Result<R> {
+        consume(WiphyReport { bands: &BANDS })
     }
     fn interface_report(
         &self,

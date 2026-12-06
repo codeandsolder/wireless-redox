@@ -217,8 +217,14 @@ pub struct WiphyReport<'a> {
 /// owners; no C cfg80211 object or duplicate logical association is needed.
 /// The common router owns selection and discovery encoding.
 pub trait Frontend<P: ProfileSource, B>: Control<P, B> {
-    /// Actual published metadata for the exact registered wiphy.
-    fn wiphy_report(&self) -> WiphyReport<'_>;
+    /// Borrow actual published metadata for the exact registered wiphy.
+    /// The callback cannot retain views: frontends may assemble nested
+    /// borrowed band/PHY slices from their original owned storage locally.
+    /// No hardware access or sleepable registration under shared Core.
+    /// # Errors
+    /// Invalid or unavailable report, or the consumer's original error.
+    fn with_wiphy_report<R>(&self, consume: impl FnOnce(WiphyReport<'_>) -> Result<R>)
+    -> Result<R>;
     /// Actual interface report, using the provided canonical inventory view.
     /// # Errors
     /// Missing original interface or inconsistent frontend state.
