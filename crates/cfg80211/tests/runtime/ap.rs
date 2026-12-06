@@ -110,7 +110,7 @@ fn spatial_reuse_control() -> Test<wireless_cfg80211::spatial_reuse::ControlConf
     let mut index = [0; INDEX_LEN];
     let request = check(RequestHeader::parse(&wire, 1, Features::default()))?;
     let request = check(request.validate(&mut index))?;
-    check(ControlConfig::from_request(&request))?.ok_or("missing SR control".into())
+    check(ControlConfig::from_request(&request))?.ok_or_else(|| "missing SR control".into())
 }
 
 fn start(
