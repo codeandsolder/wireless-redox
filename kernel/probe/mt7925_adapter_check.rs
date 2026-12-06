@@ -214,9 +214,9 @@ mod lifecycle_check {
 
     pub(super) struct Diagnostic;
 
-    impl mt7925_status::Delivery<()> for Diagnostic {
-        fn complete(&self, _: mt7925_status::Retired<()>, _: mt7925_status::Evidence) {}
-        fn canceled(&self, _: mt7925_mac::Packet<()>) {}
+    impl<T: Send + 'static> mt7925_status::Delivery<T> for Diagnostic {
+        fn complete(&self, _: mt7925_status::Retired<T>, _: mt7925_status::Evidence) {}
+        fn canceled(&self, _: mt7925_mac::Packet<T>) {}
         fn record(&self, _: Epoch, _: Record) {}
         fn fault(&self, _: status::Error) {}
     }
@@ -430,7 +430,7 @@ mod lifecycle_check {
     }
 
     fn publish(live: &Live<'_>) -> core::result::Result<usize, tx::Error<Error>> {
-        live.publish_tx()
+        live.publish_tx(&mut ())
     }
 
     unsafe fn suspend(live: &mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> {
@@ -604,6 +604,57 @@ mod lifecycle_check {
     > = |live| live.cancel_tx();
     #[used]
     static PUBLISH: fn(&Live<'_>) -> core::result::Result<usize, tx::Error<Error>> = publish;
+
+    // Compile the actual shared scheduler -> native queue/PID/doorbell
+    // transaction, including all retained publication account types.
+    use wireless_cfg80211::{
+        dispatch,
+        inventory::{Profile, Registry},
+        regulatory as rf,
+        runtime::station::Publication,
+    };
+    use wireless_mac80211::{
+        mlme,
+        runtime::tx::{Peer, Route},
+    };
+
+    type ScheduledLive<'a> = mt7925_device::Live<
+        'a,
+        Publication,
+        Diagnostic,
+        Diagnostic,
+        Diagnostic,
+        Diagnostic,
+        Diagnostic,
+    >;
+    type ScheduledRadio = super::wireless_core::Radio<streaming::CpuPacket>;
+    type Resolve<'a> = fn(Route) -> dispatch::Result<(&'a Peer<[u8; 16]>, &'a mlme::Station)>;
+
+    fn publish_shared<'a>(
+        live: &ScheduledLive<'_>,
+        registry: &Registry<'_, Profile<'static>>,
+        rf: &mut rf::Owner<'_, rf::Policy<'static>>,
+        radio: &mut ScheduledRadio,
+        scratch: &mut KVVec<Publication>,
+        now_ms: u64,
+        resolve: Resolve<'a>,
+    ) -> core::result::Result<usize, tx::Error<Error>> {
+        live.publish_tx(&mut super::mt7925_netdev::SharedBatch::new(
+            registry, rf, radio, scratch, now_ms, resolve,
+        ))
+    }
+
+    #[used]
+    static PUBLISH_SHARED: fn(
+        &ScheduledLive<'_>,
+        &Registry<'_, Profile<'static>>,
+        &mut rf::Owner<'_, rf::Policy<'static>>,
+        &mut ScheduledRadio,
+        &mut KVVec<Publication>,
+        u64,
+        Resolve<'_>,
+    ) -> core::result::Result<usize, tx::Error<Error>> = publish_shared;
+
     #[used]
     static SUSPEND: unsafe fn(&mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> =
         suspend;

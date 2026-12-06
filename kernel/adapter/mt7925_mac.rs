@@ -219,6 +219,10 @@ impl<T> Packet<T> {
 }
 
 impl<T> Mapped<T> {
+    pub(super) fn account(&self) -> &T {
+        &self.0.account
+    }
+
     pub(super) fn authority(&self) -> &Authority {
         &self.0.authority
     }

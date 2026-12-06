@@ -637,6 +637,10 @@ mod data_tx {
                 .map_err(|_| Event::PublishBarrier)
         }
 
+        fn arm_batch(&mut self) -> Result<(), Event> {
+            Ok(())
+        }
+
         fn arm(&mut self, ticket: &wireless_mt7925::status::Ticket) -> Result<(), Event> {
             self.0.publish(*ticket).map_err(|_| Event::PublishBarrier)
         }
@@ -720,6 +724,7 @@ mod data_tx {
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum HookFailure {
         Validate,
+        Batch,
         Arm,
         Rollback,
     }
@@ -727,6 +732,14 @@ mod data_tx {
     impl tx::Publication<u32, Event> for HookFailure {
         fn validate(&mut self, owner: &u32) -> Result<(), Event> {
             if *self == Self::Validate && *owner == 2 {
+                Err(Event::PublishBarrier)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn arm_batch(&mut self) -> Result<(), Event> {
+            if *self == Self::Batch {
                 Err(Event::PublishBarrier)
             } else {
                 Ok(())
@@ -750,10 +763,92 @@ mod data_tx {
         }
     }
 
+    #[derive(Debug, Eq, PartialEq)]
+    enum BatchStep {
+        Validate(u32),
+        Batch,
+        Arm(u32),
+        Rollback(u32),
+    }
+
+    struct BatchTrace(Vec<BatchStep>);
+
+    impl tx::Publication<u32, Event> for BatchTrace {
+        fn validate(&mut self, owner: &u32) -> Result<(), Event> {
+            self.0.push(BatchStep::Validate(*owner));
+            Ok(())
+        }
+        fn arm_batch(&mut self) -> Result<(), Event> {
+            self.0.push(BatchStep::Batch);
+            Ok(())
+        }
+        fn arm(&mut self, owner: &u32) -> Result<(), Event> {
+            self.0.push(BatchStep::Arm(*owner));
+            Ok(())
+        }
+        fn rollback(&mut self, owner: &u32) -> Result<(), Event> {
+            self.0.push(BatchStep::Rollback(*owner));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shared_batch_precedes_every_native_arm_and_rolls_back_only_before_doorbell()
+    -> Result<(), String> {
+        use BatchStep::{Arm, Batch, Rollback, Validate};
+
+        let mut descriptors = descriptor_slots();
+        let mut tokens = core::array::from_fn::<_, 2, _>(|_| token::Slot::vacant());
+        let (mut queue, backend) = queue(&mut descriptors, &mut tokens, 0)?;
+        let metadata = check(Buffer::new(0x4000, tx::METADATA_BYTES))?;
+        let mut trace = BatchTrace(Vec::new());
+        assert_eq!(check(queue.publish(&mut trace))?, 0);
+        assert_eq!(trace.0, []);
+        for owner in [1, 2] {
+            check(queue.stage(|_| Ok::<_, ()>((owner, metadata))))?;
+        }
+        backend.0.borrow_mut().failure = Some(Event::PublishBarrier);
+        assert_eq!(
+            queue.publish(&mut trace),
+            Err(tx::Error::Ring(Error::Io(Event::PublishBarrier)))
+        );
+        assert_eq!(
+            trace.0,
+            [
+                Validate(1),
+                Validate(2),
+                Batch,
+                Arm(1),
+                Arm(2),
+                Rollback(1),
+                Rollback(2)
+            ]
+        );
+        assert!(queue.is_open());
+        trace.0.clear();
+        backend.0.borrow_mut().failure = Some(Event::Producer(2));
+        assert_eq!(
+            queue.publish(&mut trace),
+            Err(tx::Error::Ring(Error::Io(Event::Producer(2))))
+        );
+        assert_eq!(trace.0, [Validate(1), Validate(2), Batch, Arm(1), Arm(2)]);
+        assert!(!queue.is_open());
+        assert_eq!(queue.occupied(), 2);
+        check(queue.begin_drain_after_fence(EPOCH))?;
+        let mut owners = Vec::new();
+        while let Some(owner) = check(queue.drain_next())? {
+            owners.push(owner);
+        }
+        owners.sort_unstable();
+        assert_eq!(owners, [1, 2]);
+        Ok(())
+    }
+
     #[test]
     fn failed_publication_hooks_never_release_packet_owners() -> Result<(), String> {
         for mut hook in [
             HookFailure::Validate,
+            HookFailure::Batch,
             HookFailure::Arm,
             HookFailure::Rollback,
         ] {
@@ -780,7 +875,7 @@ mod data_tx {
                     .any(|event| matches!(event, Event::Producer(_)))
             );
             assert_eq!(queue.occupied(), 2);
-            if hook == HookFailure::Validate {
+            if matches!(hook, HookFailure::Validate | HookFailure::Batch) {
                 assert!(queue.is_open());
                 assert_eq!(check(queue.cancel_last())?, Some(2));
                 assert_eq!(check(queue.cancel_last())?, Some(1));

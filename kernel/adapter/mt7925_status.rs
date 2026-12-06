@@ -540,6 +540,10 @@ impl<T> tx::Publication<Mapped<T>, Error> for Table<T> {
         .map_err(|_| EINVAL)
     }
 
+    fn arm_batch(&mut self) -> Result {
+        Ok(())
+    }
+
     fn arm(&mut self, owner: &Mapped<T>) -> Result {
         if let Some(Lease::Tracked(ticket)) = owner.lease() {
             self.station(ticket.station())
@@ -559,22 +563,27 @@ impl<T> tx::Publication<Mapped<T>, Error> for Table<T> {
     }
 }
 
-struct CheckedPublication<'a, T, V> {
+struct CheckedPublication<'a, T, U> {
     table: &'a mut Table<T>,
-    validate: V,
+    upper: &'a mut U,
 }
-impl<T, V: FnMut(&Mapped<T>) -> Result> tx::Publication<Mapped<T>, Error>
-    for CheckedPublication<'_, T, V>
+impl<T, U: tx::Publication<Mapped<T>, Error>> tx::Publication<Mapped<T>, Error>
+    for CheckedPublication<'_, T, U>
 {
     fn validate(&mut self, owner: &Mapped<T>) -> Result {
-        (self.validate)(owner)?;
-        self.table.validate(owner)
+        self.table.validate(owner)?;
+        self.upper.validate(owner)
+    }
+    fn arm_batch(&mut self) -> Result {
+        self.upper.arm_batch()
     }
     fn arm(&mut self, owner: &Mapped<T>) -> Result {
-        self.table.arm(owner)
+        self.table.arm(owner)?;
+        self.upper.arm(owner)
     }
     fn rollback(&mut self, owner: &Mapped<T>) -> Result {
-        self.table.rollback(owner)
+        self.table.rollback(owner)?;
+        self.upper.rollback(owner)
     }
 }
 
@@ -582,7 +591,7 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
     fn publish(
         &self,
         queue: &mut Queue<Mapped<T>>,
-        validate: impl FnMut(&Mapped<T>) -> Result,
+        publication: &mut impl tx::Publication<Mapped<T>, Error>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
         // The data queue mutex already excludes staging/reaping. Hold
         // status serialization across the actual producer update so RX
@@ -593,7 +602,7 @@ impl<T: Send + 'static, C: Delivery<T>> Completions<Mapped<T>> for Arc<StatusSer
         }
         queue.publish(&mut CheckedPublication {
             table: &mut *table,
-            validate,
+            upper: publication,
         })
     }
 

@@ -4,12 +4,23 @@
 //! admission still independently validate the selection before mapping.
 
 use kernel::{prelude::*, sync::Arc};
-use wireless_cfg80211::endpoint::Activation;
-use wireless_mac80211::rx_security::Identity;
+use wireless_cfg80211::{
+    dispatch,
+    endpoint::Activation,
+    inventory::{ProfileSource, Registry},
+    regulatory as rf,
+    runtime::station,
+};
+use wireless_mac80211::{
+    mlme,
+    runtime::tx::{Peer, Route},
+    rx_security::Identity,
+};
 use wireless_mt7925::{
     descriptor::TX_POINTER_SEGMENTS,
     mac_tx::{Format, Request},
     status::Station,
+    tx,
     tx_admission::{Grant, InterfaceRoute},
 };
 
@@ -20,6 +31,7 @@ use super::{
     mt7925_status::ReportPolicy,
     netdev::{Submission, Transmit},
     streaming::CpuPacket,
+    wireless_core::Radio,
 };
 
 /// Selection supplied by the owning MLME, never inferred from an arbitrary
@@ -96,7 +108,7 @@ impl<P: Frontend, S: Selector<P>> NativeTx<P, S> {
             }
             return Submission::Dropped;
         }
-        match live.publish_tx() {
+        match live.publish_tx(&mut ()) {
             Ok(1) => Submission::Accepted,
             Err(_) => {
                 // cancel_tx only works on a definite pre-doorbell failure.
@@ -124,5 +136,89 @@ unsafe impl<P: Frontend, S: Selector<P>> Transmit for NativeTx<P, S> {
         self.port
             .with_live(|live| self.submit_live(live, activation.route(), packet))
             .unwrap_or(Submission::Dropped)
+    }
+}
+
+/// Physical WFDMA publication of original shared scheduler receipts. The
+/// caller holds the shared inventory, RF and MAC serialization through the
+/// actual producer write. Native admission, DMA and PID checks still run.
+///
+/// The caller provides a preallocated receipt arena large enough for the
+/// physical staging budget. There are no allocations under the TX lock.
+/// Construct a fresh guard for each producer attempt, including retries.
+/// The packet account in the hardware queue is the exact Publication that
+/// was prepared for that packet; no route-based reconstruction is allowed.
+pub(crate) struct SharedBatch<'a, 'i, 'r, I, R, P, F> {
+    inventory: &'a Registry<'i, I>,
+    rf: &'a mut rf::Owner<'r, R>,
+    radio: &'a mut Radio<P>,
+    receipts: &'a mut KVVec<station::Publication>,
+    now_ms: u64,
+    resolve: F,
+}
+
+impl<'a, 'i, 'r, I, R, P, F> SharedBatch<'a, 'i, 'r, I, R, P, F> {
+    pub(crate) fn new(
+        inventory: &'a Registry<'i, I>,
+        rf: &'a mut rf::Owner<'r, R>,
+        radio: &'a mut Radio<P>,
+        receipts: &'a mut KVVec<station::Publication>,
+        now_ms: u64,
+        resolve: F,
+    ) -> Self {
+        receipts.clear();
+        Self {
+            inventory,
+            rf,
+            radio,
+            receipts,
+            now_ms,
+            resolve,
+        }
+    }
+}
+
+impl<'p, I, R, P, K: 'p, F> tx::Publication<station::Publication, Error>
+    for SharedBatch<'_, '_, '_, I, R, P, F>
+where
+    I: ProfileSource,
+    R: rf::PolicyProvider,
+    F: FnMut(Route) -> dispatch::Result<(&'p Peer<K>, &'p mlme::Station)>,
+{
+    fn validate(&mut self, owner: &station::Publication) -> Result {
+        self.receipts
+            .push_within_capacity(*owner)
+            .map_err(|_| ENOSPC)
+    }
+
+    fn arm_batch(&mut self) -> Result {
+        // The native queue has already validated each actual mapped owner.
+        // Shared arming revalidates the entire original batch atomically,
+        // including expired RF grants, changed MLME/key and duplicate receipts.
+        station::arm_batch(
+            self.inventory,
+            self.rf,
+            self.radio,
+            self.receipts.as_slice(),
+            |receipt| receipt,
+            self.now_ms,
+            &mut self.resolve,
+        )
+        .map_err(|error| Error::from_errno(error.linux()))
+    }
+
+    fn arm(&mut self, _: &station::Publication) -> Result {
+        // All shared receipts were armed atomically in arm_batch().
+        // Per-owner native token/PID transitions are independent.
+        Ok(())
+    }
+
+    fn rollback(&mut self, owner: &station::Publication) -> Result {
+        // Invoked only after definite pre-doorbell rollback. The original
+        // packet remains mapped/staged until the native owner returns it.
+        self.radio
+            .rollback_unpublished(owner.mac())
+            .map(|_| ())
+            .map_err(|_| EIO)
     }
 }

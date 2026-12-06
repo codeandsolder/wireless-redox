@@ -56,7 +56,7 @@ pub(crate) trait Completions<T>: Send + Sync + 'static {
     fn publish(
         &self,
         queue: &mut Queue<T>,
-        validate: impl FnMut(&T) -> Result,
+        publication: &mut impl tx::Publication<T, Error>,
     ) -> core::result::Result<usize, tx::Error<Error>>;
     fn complete(&self, completion: Completion<T>);
     fn record(&self, epoch: Epoch, record: Record);
@@ -142,14 +142,14 @@ impl<T, C: Completions<T>> TxService<T, C> {
 
     pub(super) fn publish_checked(
         &self,
-        validate: impl FnMut(&T) -> Result,
+        publication: &mut impl tx::Publication<T, Error>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
         let mut slot = self.queue.lock();
         if self.mailbox.is_closed() {
             return Err(tx::Error::Inactive);
         }
         self.completions
-            .publish(slot.as_mut().ok_or(tx::Error::Inactive)?, validate)
+            .publish(slot.as_mut().ok_or(tx::Error::Inactive)?, publication)
     }
 
     pub(super) fn cancel_prepared(&self) -> core::result::Result<Option<T>, tx::Error<Error>> {
