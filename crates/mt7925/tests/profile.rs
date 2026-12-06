@@ -306,3 +306,44 @@ fn he_only_24ghz_without_ldpc_is_twenty_mhz() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn physical_spectrum_is_exact_union_of_enabled_primary_intervals() -> Result<(), String> {
+    for mask in 1..8u8 {
+        let mut qualified = limits(Width::Mhz160, 2);
+        for (i, band) in qualified.bands.iter_mut().enumerate() {
+            if mask & (1 << i) == 0 {
+                *band = None;
+            }
+        }
+        let profile = profile(caps(3, 2, [1; 4])?, qualified)?;
+        let ranges = profile.spectral_ranges().collect::<Vec<_>>();
+        let centers = profile
+            .bands()
+            .flat_map(BandProfile::channels)
+            .filter_map(wireless_ieee80211::channel::Channel::frequency_khz)
+            .collect::<Vec<_>>();
+        assert!(!ranges.is_empty());
+        assert!(ranges.windows(2).all(|pair| pair[0].1 < pair[1].0));
+        for &frequency in &centers {
+            assert!(
+                ranges.iter().any(|&(low, high)| {
+                    low <= frequency - 10_000 && high >= frequency + 10_000
+                })
+            );
+        }
+        // Every point in the union comes from an actual primary interval.
+        // Include boundaries and the gaps between physical band groups.
+        for point in (2_390_000..=7_135_000).step_by(1000) {
+            assert_eq!(
+                ranges
+                    .iter()
+                    .any(|&(low, high)| low <= point && point <= high),
+                centers
+                    .iter()
+                    .any(|&center| center.abs_diff(point) <= 10_000)
+            );
+        }
+    }
+    Ok(())
+}

@@ -836,3 +836,27 @@ mod production_interface_check {
     #[used]
     static FENCE: unsafe fn(&mut Endpoint) -> Result = Endpoint::release_after_fence;
 }
+
+#[allow(dead_code, reason = "compile-only original native PHY inventory")]
+#[path = "../adapter/mt7925_wiphy.rs"]
+mod mt7925_wiphy;
+
+mod inventory_check {
+    use super::{lifecycle_check::Diagnostic, mt7925_driver::Live, mt7925_wiphy::Published};
+    use kernel::prelude::*;
+    use wireless_cfg80211::inventory::{
+        ProfileSource,
+        capability::{Combination, Common},
+    };
+    use wireless_mt7925::profile::Limits;
+
+    #[used]
+    static CAPTURE: fn(&Live<'_, Diagnostic>, Limits, Common, &[Combination]) -> Result<Published> =
+        Published::capture::<Diagnostic>;
+
+    fn radio(profile: &Published) -> Option<Common> {
+        profile.common()
+    }
+    #[used]
+    static COMMON: fn(&Published) -> Option<Common> = radio;
+}
