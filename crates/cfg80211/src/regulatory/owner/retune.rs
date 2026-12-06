@@ -7,8 +7,8 @@
 //! acknowledgment and fresh regulatory validation.
 
 use super::{
-    CacState, Context, ContextId, Error, Grant, Operation, Owner, PolicyProvider, Record, Request,
-    Ticket,
+    Admission, CacState, Context, ContextId, Error, Grant, Operation, Owner, PolicyProvider,
+    Record, Request, Ticket,
 };
 
 /// Exact physical context transition, scoped to the radio incarnation.
@@ -68,17 +68,7 @@ impl<P: PolicyProvider> Owner<'_, P> {
         Ok(change)
     }
 
-    /// Reserve a prospective context and its first logical producer.
-    ///
-    /// The first request establishes the actual target tuning geometry.
-    /// Additional compatible producers may be staged before arming.
-    /// No prospective grant authorizes reception or transmission yet;
-    /// the original admitted producers can continue during announcement.
-    ///
-    /// # Errors
-    /// No existing live context, concurrent change, invalid target or
-    /// inadequate grant capacity.
-    pub fn begin_retune(&mut self, request: Request, now: u64) -> Result<(RetuneId, Grant), Error> {
+    fn check_retune(&mut self, now: u64) -> Result<(), Error> {
         self.advance(now)?;
         if self.state.retune.is_some() {
             return Err(Error::Busy);
@@ -95,6 +85,34 @@ impl<P: PolicyProvider> Owner<'_, P> {
         {
             return Err(Error::Busy);
         }
+        Ok(())
+    }
+
+    /// Evaluate a hypothetical retune against the current RF authority.
+    ///
+    /// Advances the authority clock but allocates no context, ticket or
+    /// grant. Other logical producers, announcement, actual retuning,
+    /// capacity and monitoring still require their real transaction.
+    ///
+    /// # Errors
+    /// Concurrent transition, absent live context, policy, evidence or DFS.
+    pub fn preview_retune(&mut self, request: Request, now: u64) -> Result<Admission, Error> {
+        self.check_retune(now)?;
+        Ok(self.resolve_request(request, now)?.admission)
+    }
+
+    /// Reserve a prospective context and its first logical producer.
+    ///
+    /// The first request establishes the actual target tuning geometry.
+    /// Additional compatible producers may be staged before arming.
+    /// No prospective grant authorizes reception or transmission yet;
+    /// the original admitted producers can continue during announcement.
+    ///
+    /// # Errors
+    /// No existing live context, concurrent change, invalid target or
+    /// inadequate grant capacity.
+    pub fn begin_retune(&mut self, request: Request, now: u64) -> Result<(RetuneId, Grant), Error> {
+        self.check_retune(now)?;
         let resolved = self.resolve_request(request, now)?;
         let grant = self.allocate_grant(request, resolved, None)?;
         self.state.retune = Some(Retuning {
