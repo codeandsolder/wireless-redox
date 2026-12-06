@@ -6,8 +6,8 @@ use wireless_cfg80211::{
         ByteCount, Capability, Counters, Encoding, LinkRate, Station, StationInfo,
     },
     inventory::{
-        Authority, FrequencyRange, Generations, Interface, InterfaceSpec, InterfaceView, Link,
-        Profile, Radio, Selector, Wiphy,
+        Authority, FrequencyRange, Generations, Interface, InterfaceRegistration, InterfaceView,
+        Link, Profile, Radio, Selector, Wiphy,
         capability::{Common, Role},
     },
     nl80211::uapi as u,
@@ -51,13 +51,15 @@ fn interfaces() -> Test<[InterfaceView; 2]> {
     let mut create = |role, ifindex| {
         let id = check(reg.reserve_interface(
             wiphy,
-            InterfaceSpec {
+            InterfaceRegistration {
                 role,
-                ifindex,
                 address: [2, 0, 0, 0, 0, 1],
                 radio: ns,
             },
         ))?;
+        if let Some(ifindex) = ifindex {
+            check(reg.bind_ifindex(ns, id, ifindex))?;
+        }
         check(reg.publish_interface(id))?;
         check(reg.resolve(
             ns,

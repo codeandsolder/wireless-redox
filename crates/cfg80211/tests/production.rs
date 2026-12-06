@@ -528,13 +528,13 @@ mod diagnostic_dumps {
 
         let unowned = check(reg.reserve_interface(
             id,
-            wireless_cfg80211::inventory::InterfaceSpec {
+            wireless_cfg80211::inventory::InterfaceRegistration {
                 role: Role::Station,
-                ifindex: Some(NonZeroU32::MIN),
                 address: [2, 0, 0, 0, 0, 10],
                 radio,
             },
         ))?;
+        check(reg.bind_ifindex(NS, unowned, NonZeroU32::MIN))?;
         check(reg.publish_interface(unowned))?;
         let bytes = request(u::NL80211_CMD_GET_STATION, |a| {
             a.u32(u::NL80211_ATTR_IFINDEX, 1)

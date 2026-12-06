@@ -202,17 +202,19 @@ impl Device {
             .ok_or(Error::NO_SPACE)?;
         let id = reg.reserve_interface(
             wiphy,
-            InterfaceSpec {
+            InterfaceRegistration {
                 role: if ifindex.is_some() {
                     Role::Station
                 } else {
                     Role::Nan
                 },
-                ifindex,
                 address: [2, 0, 0, 0, 0, 9],
                 radio: self.radio,
             },
         )?;
+        if let Some(ifindex) = ifindex {
+            reg.bind_ifindex(ns, id, ifindex)?;
+        }
         reg.publish_interface(id)?;
         *slot = Some(Record {
             namespace: ns,
