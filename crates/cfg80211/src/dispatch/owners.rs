@@ -710,6 +710,13 @@ pub fn start_ap<C: core::borrow::Borrow<regulatory::Grant>, T>(
     config: mac_ap::lifecycle::Configuration<C, T>,
 ) -> core::result::Result<mac_ap::lifecycle::Ticket, (Error, mac_ap::lifecycle::Configuration<C, T>)>
 {
+    // This generic AP owner does not yet have a hardware-qualified paired
+    // threshold/power programming receipt. Do not silently drop the UAPI
+    // request or advertise an applied setting. The actual driver adapter
+    // must supply the qualified transaction when that feature is enabled.
+    if request.spatial_reuse.is_some() {
+        return Err((Error::UNSUPPORTED, config));
+    }
     if request
         .channel
         .is_some_and(|c| c != config.channel.borrow().request.channel)

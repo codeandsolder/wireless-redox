@@ -668,6 +668,24 @@ fn ap_start_and_channel_validation() -> TestResult {
     assert_eq!(request.dtim, 2);
     assert_eq!(request.interval, 100);
     assert_eq!(request.channel.ok_or("channel")?.center_khz(), 5_210_000);
+    assert_eq!(request.spatial_reuse, None);
+    let mut control = start.clone();
+    let mut nested = [0; 16];
+    let mut attrs = Attributes::new(&mut nested);
+    checked(attrs.u8(u::NL80211_HE_OBSS_PD_ATTR_SR_CTRL, 4))?;
+    checked(attrs.u8(u::NL80211_HE_OBSS_PD_ATTR_NON_SRG_MAX_OFFSET, 11))?;
+    let len = attrs.len();
+    let mut outer = [0; 20];
+    let mut attrs = Attributes::new(&mut outer);
+    checked(attrs.push(u::NL80211_ATTR_HE_OBSS_PD | NESTED, &nested[..len]))?;
+    let len = attrs.len();
+    control.extend_from_slice(&outer[..len]);
+    let Operation::StartAp(request) =
+        checked(prepare(ctx, &control, 0, &registry, &frontend))?.operation
+    else {
+        return Err("AP control".into());
+    };
+    assert_eq!(request.spatial_reuse.ok_or("control")?.non_srg_max(), 11);
     frontend.ap = ApState::Running;
     assert_eq!(
         error(prepare(ctx, &start, 0, &registry, &frontend)),

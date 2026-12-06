@@ -16,3 +16,5 @@ pub mod scan;
 pub mod regulatory;
 
 pub mod interference_policy;
+
+pub mod spatial_reuse;

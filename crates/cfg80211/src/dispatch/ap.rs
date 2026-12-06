@@ -12,6 +12,7 @@ use crate::{
         uapi as u,
     },
     regulatory::ChannelDef,
+    spatial_reuse::ControlConfig,
 };
 use wireless_mac80211::ap::BeaconTemplate;
 
@@ -82,6 +83,8 @@ pub struct Start<'a> {
     pub crypto: Crypto<'a>,
     /// Authentication algorithm, or automatic.
     pub auth: Option<u32>,
+    /// Original typed spatial reuse control request; hardware application is separately qualified.
+    pub spatial_reuse: Option<ControlConfig>,
 }
 
 /// Channel switch request and original countdown offsets.
@@ -165,6 +168,7 @@ pub(super) fn start<'a>(
         beacon,
         crypto: station::crypto(attrs, limits)?,
         auth,
+        spatial_reuse: ControlConfig::from_request(attrs).map_err(|_| Error::INVALID)?,
     })
 }
 

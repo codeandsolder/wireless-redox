@@ -88,6 +88,7 @@ fn start_request(target: Target, head: &[u8], channel: rf::ChannelDef) -> ap::St
             },
         },
         auth: None,
+        spatial_reuse: None,
     }
 }
 
