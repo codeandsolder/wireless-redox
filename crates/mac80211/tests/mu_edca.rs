@@ -288,7 +288,10 @@ fn device_suggestions_bound_to_original_generation() -> Test {
     };
     let first = owner.begin_device(suggestion, at(2), nz(10_000))?;
     owner.finish(first, Outcome::Applied, at(3))?;
-    assert_eq!(owner.begin_device(suggestion, at(4), nz(10_000)), Err(Error::Stale));
+    assert_eq!(
+        owner.begin_device(suggestion, at(4), nz(10_000)),
+        Err(Error::Stale)
+    );
     let suggestion = ap::Suggestion {
         base: Some(first.generation),
         serial: 2,
@@ -302,7 +305,10 @@ fn device_suggestions_bound_to_original_generation() -> Test {
     );
     let next = owner.begin_device(suggestion, at(5), nz(10_000))?;
     owner.finish(next, Outcome::Rejected, at(6))?;
-    assert_eq!(owner.begin_device(suggestion, at(7), nz(10_000)), Err(Error::Stale));
+    assert_eq!(
+        owner.begin_device(suggestion, at(7), nz(10_000)),
+        Err(Error::Stale)
+    );
     Ok(())
 }
 
@@ -427,32 +433,48 @@ fn deferred_application_must_recheck_timer_and_link_at_publication() -> Test {
 fn same_count_snapshot_and_independent_ac_expiry_do_not_restart_other_timers() -> Test {
     let mut owner = station::Authority::new(STA, Control::Host, at(0), legacy()?)?;
     // No MU advertisement: a qualified trigger cannot start a timer.
-    owner.triggered(success(1,1,1))?;
-    assert_eq!(owner.remaining(at(1))?,None);
+    owner.triggered(success(1, 1, 1))?;
+    assert_eq!(owner.remaining(at(1))?, None);
     let mut table = records(1)?;
     table[Ac::Video.index()] = records(2)?[Ac::Video.index()];
-    let first = Parameters::new(0,table);
-    owner.advertise(advertise(1,2,Some(first))?)?;
-    owner.triggered(success(2,3,1))?;
-    owner.triggered(success(3,5,2))?;
+    let first = Parameters::new(0, table);
+    owner.advertise(advertise(1, 2, Some(first))?)?;
+    owner.triggered(success(2, 3, 1))?;
+    owner.triggered(success(3, 5, 2))?;
     let old = owner.desired();
-    owner.advertise(advertise(2,6,Some(first))?)?;
-    assert_eq!(owner.desired(),old);
-    assert_eq!(owner.advertise(advertise(2,7,Some(first))?),Err(Error::Stale));
+    owner.advertise(advertise(2, 6, Some(first))?)?;
+    assert_eq!(owner.desired(), old);
+    assert_eq!(
+        owner.advertise(advertise(2, 7, Some(first))?),
+        Err(Error::Stale)
+    );
     // Fresh complete wire snapshots remain authoritative even across 16
     // missed updates that leave the same four-bit count.
-    let replacement = Parameters::new(0,records(3)?);
-    owner.advertise(advertise(3,8,Some(replacement))?)?;
-    assert_ne!(owner.desired().generation,old.generation);
-    owner.advance(STA,at(8195))?;
-    assert!(matches!(owner.desired().modes[0],station::Mode::Legacy(_)));
-    assert!(matches!(owner.desired().modes[1],station::Mode::Mu{record,..} if record.timer()==timer(2)));
-    owner.triggered(success(4,8196,1))?;
-    assert!(matches!(owner.desired().modes[0],station::Mode::Mu{record,..} if record.timer()==timer(3)));
-    let foreign = Identity { epoch:nz(99),..STA };
-    assert_eq!(owner.triggered(station::TriggerSuccess { identity:foreign,..success(5,8197,1) }),Err(Error::Stale));
-    owner.advance(STA,at(16389))?;
-    assert!(matches!(owner.desired().modes[1],station::Mode::Legacy(_)));
-    assert!(matches!(owner.desired().modes[0],station::Mode::Mu{..}));
+    let replacement = Parameters::new(0, records(3)?);
+    owner.advertise(advertise(3, 8, Some(replacement))?)?;
+    assert_ne!(owner.desired().generation, old.generation);
+    owner.advance(STA, at(8195))?;
+    assert!(matches!(owner.desired().modes[0], station::Mode::Legacy(_)));
+    assert!(
+        matches!(owner.desired().modes[1],station::Mode::Mu{record,..} if record.timer()==timer(2))
+    );
+    owner.triggered(success(4, 8196, 1))?;
+    assert!(
+        matches!(owner.desired().modes[0],station::Mode::Mu{record,..} if record.timer()==timer(3))
+    );
+    let foreign = Identity {
+        epoch: nz(99),
+        ..STA
+    };
+    assert_eq!(
+        owner.triggered(station::TriggerSuccess {
+            identity: foreign,
+            ..success(5, 8197, 1)
+        }),
+        Err(Error::Stale)
+    );
+    owner.advance(STA, at(16389))?;
+    assert!(matches!(owner.desired().modes[1], station::Mode::Legacy(_)));
+    assert!(matches!(owner.desired().modes[0], station::Mode::Mu { .. }));
     Ok(())
 }
