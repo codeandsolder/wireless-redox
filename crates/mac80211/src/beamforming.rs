@@ -14,7 +14,8 @@ mod wire;
 pub use owner::{Completion, End, Identity, Owner, Request, Status, Ticket};
 pub use policy::{Authority, Decision, Demand, Limits, Measurement, Refresh};
 pub use wire::{
-    Angle, AngleKind, Control, Coverage, Feedback, Format, Frame, Geometry, Profile, Report,
+    Angle, AngleKind, Control, Coverage, Feedback, Format, Frame, Geometry, Profile, ProfileSpec,
+    Report,
 };
 
 /// A checked feedback or lifecycle failure.

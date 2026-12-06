@@ -70,6 +70,7 @@ pub enum Decision {
 pub struct Measurement {
     profile: Profile,
     started: Stamp,
+    average_snr_qdb: [Option<i16>; 8],
 }
 
 impl Measurement {
@@ -83,6 +84,27 @@ impl Measurement {
     #[must_use]
     pub const fn started(self) -> Stamp {
         self.started
+    }
+
+    /// Average SNR for a reported stream, if this is matrix feedback.
+    #[must_use]
+    pub fn average_snr_qdb(self, stream: usize) -> Option<i16> {
+        self.average_snr_qdb.get(stream).copied().flatten()
+    }
+
+    /// Whether matrix feedback supplies evidence for the requested number
+    /// of streams at a caller-qualified SNR floor. The low saturation
+    /// code cannot establish a lower bound. This is not a hardware
+    /// capability, rate recommendation or MU-compatibility decision.
+    #[must_use]
+    pub fn supports_streams(self, streams: core::num::NonZeroU8, minimum_snr_qdb: i16) -> bool {
+        self.represented_streams()
+            .is_some_and(|count| streams.get() <= count)
+            && self
+                .average_snr_qdb
+                .iter()
+                .take(usize::from(streams.get()))
+                .all(|snr| snr.is_some_and(|value| value > -40 && value >= minimum_snr_qdb))
     }
 
     /// Number of columns for which matrix evidence exists, if not CQI-only.
@@ -120,7 +142,8 @@ impl Refresh {
         authority: Authority,
         limits: Limits,
     ) -> Result<Self> {
-        if limits.minimum_interval > limits.maximum_age
+        if !identity.valid()
+            || limits.minimum_interval > limits.maximum_age
             || limits.initial_backoff > limits.maximum_backoff
         {
             return Err(Error::Invalid);
@@ -163,13 +186,17 @@ impl Refresh {
         let measured = completion.end() == End::Measured;
         if measured {
             // Validate the actual data owners, not just status.
-            completion.report()?;
+            let report = completion.report()?;
+            let average_snr_qdb = core::array::from_fn(|stream| report.average_snr_qdb(stream));
             self.last_measurement = Some(Measurement {
                 profile,
                 started: request.started,
+                average_snr_qdb,
             });
             self.retry_ns = 0;
-        } else if completion.end() != End::Cancelled {
+        } else if completion.end() == End::Cancelled {
+            self.last_measurement = None;
+        } else {
             self.retry_ns = if self.retry_ns == 0 {
                 self.limits.initial_backoff.get()
             } else {

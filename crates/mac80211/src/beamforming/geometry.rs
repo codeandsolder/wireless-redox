@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Feedback tone counts from the on-air control, independent of payload size.
 //!
-//! VHT: IEEE 802.11ac-2013 8-53d and MU-exclusive report tables.
+//! VHT: IEEE 802.11ac-2013 Tables 8-53g and 8-53j.
 //! HE: IEEE 802.11ax-2021 tables 9-91c/d/e; corroborating numeric tables
 //! US20220322348A1 [0261]-[0263]. Boundary entries below are zero-based
 //! ordinals in the ordered feedback tone plan, not physical FFT bin indices.

@@ -23,7 +23,7 @@ pub struct Identity {
 }
 
 impl Identity {
-    const fn valid(self) -> bool {
+    pub(super) const fn valid(self) -> bool {
         self.scope.interface.is_some() && self.scope.link.is_some() && self.scope.peer.is_some()
     }
 }
@@ -105,6 +105,15 @@ struct Transaction<T> {
 }
 
 impl<T> Transaction<T> {
+    fn expire(&mut self, now: Stamp) -> Result<bool> {
+        let elapsed = now.elapsed_ns(self.request.started).ok_or(Error::Clock)?;
+        if self.end.is_none() && elapsed >= self.request.timeout_ns.get() {
+            self.end = Some(End::Timeout);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     const fn evaluate(&mut self) {
         if self.end.is_some() {
             return;
@@ -274,6 +283,10 @@ impl<T: AsRef<[u8]>> Owner<T> {
     /// Admit a standard-qualified segment and transfer its payload owner.
     /// On any failure, return the original owner untouched. Fragments may
     /// arrive out of order; the first segment establishes the total count.
+    /// The transport qualifies each actual MPDU and its negotiated limit.
+    /// Each payload is a consecutive octet range of the standard logical
+    /// report (compressed field followed by MU-exclusive field, if any).
+    /// DMA descriptor fragments within one MPDU are not report segments.
     ///
     /// # Errors
     /// Stale ticket, mismatched invariant fields, malformed length,
@@ -283,11 +296,15 @@ impl<T: AsRef<[u8]>> Owner<T> {
         ticket: Ticket,
         control: Control,
         owner: T,
+        now: Stamp,
     ) -> core::result::Result<(), (Error, T)> {
         let tx = match self.transaction(ticket) {
             Ok(tx) => tx,
             Err(error) => return Err((error, owner)),
         };
+        if let Err(error) = tx.expire(now) {
+            return Err((error, owner));
+        }
         if tx.dma_retired || tx.end.is_some() {
             return Err((Error::State, owner));
         }
@@ -333,11 +350,12 @@ impl<T: AsRef<[u8]>> Owner<T> {
     ///
     /// # Errors
     /// Foreign or duplicate completion.
-    pub fn status(&mut self, ticket: Ticket, status: Status) -> Result<()> {
+    pub fn status(&mut self, ticket: Ticket, status: Status, now: Stamp) -> Result<()> {
         let tx = self.transaction(ticket)?;
         if tx.status.is_some() {
             return Err(Error::Busy);
         }
+        tx.expire(now)?;
         tx.status = Some(status);
         tx.evaluate();
         Ok(())
@@ -374,13 +392,22 @@ impl<T: AsRef<[u8]>> Owner<T> {
     /// # Errors
     /// Foreign transaction or ambiguous/incompatible clock.
     pub fn expire(&mut self, ticket: Ticket, now: Stamp) -> Result<bool> {
+        self.transaction(ticket)?.expire(now)
+    }
+
+    /// Missing segment bitmap for a report poll. Bit zero denotes the last
+    /// segment; before the first arrives all eight possible bits are
+    /// considered. A terminal or physically retired transaction needs none.
+    /// This does not authorize a retransmission or extend the deadline.
+    ///
+    /// # Errors
+    /// Foreign transaction.
+    pub fn missing_segments(&mut self, ticket: Ticket) -> Result<u8> {
         let tx = self.transaction(ticket)?;
-        let elapsed = now.elapsed_ns(tx.request.started).ok_or(Error::Clock)?;
-        if tx.end.is_none() && elapsed >= tx.request.timeout_ns.get() {
-            tx.end = Some(End::Timeout);
-            return Ok(true);
+        if tx.end.is_some() || tx.dma_retired {
+            return Ok(0);
         }
-        Ok(false)
+        Ok((u8::MAX >> (8 - tx.count.unwrap_or(8))) & !tx.received)
     }
 
     /// Return terminal state, if established, without transferring owners.

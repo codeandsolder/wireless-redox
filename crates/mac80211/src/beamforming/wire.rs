@@ -58,7 +58,69 @@ pub struct Profile {
     dialog: u8,
 }
 
+/// Parameters negotiated before any sounding request is submitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProfileSpec {
+    /// On-air feedback family.
+    pub format: Format,
+    /// Feedback interpretation.
+    pub feedback: Feedback,
+    /// Number of reported spatial streams.
+    pub columns: u8,
+    /// Matrix rows; zero for CQI.
+    pub rows: u8,
+    /// Nominal channel bandwidth in MHz.
+    pub width_mhz: u16,
+    /// Grouping factor; zero for CQI.
+    pub grouping: u8,
+    /// Select the larger angle codebook; false for CQI.
+    pub fine_codebook: bool,
+    /// Requested feedback frequency coverage.
+    pub coverage: Coverage,
+    /// Six-bit on-air dialog token.
+    pub dialog: u8,
+}
+
 impl Profile {
+    /// Qualify a negotiated profile independently of received data.
+    ///
+    /// # Errors
+    /// Unsupported dimensions, bandwidth, grouping or coverage.
+    pub fn new(spec: ProfileSpec) -> Result<Self> {
+        let width = match spec.width_mhz {
+            20 => 0,
+            40 => 1,
+            80 => 2,
+            160 => 3,
+            320 => 4,
+            _ => return Err(Error::Invalid),
+        };
+        let group = match (spec.format, spec.feedback, spec.grouping) {
+            (_, Feedback::Cqi, 0) if spec.rows == 0 && !spec.fine_codebook => 0,
+            (Format::Vht, Feedback::Su | Feedback::Mu, 1)
+            | (Format::He | Format::Eht, Feedback::Su | Feedback::Mu, 4) => 0,
+            (Format::Vht, Feedback::Su | Feedback::Mu, 2)
+            | (Format::He | Format::Eht, Feedback::Su | Feedback::Mu, 16) => 1,
+            (Format::Vht, Feedback::Su | Feedback::Mu, 4) => 2,
+            _ => return Err(Error::Invalid),
+        };
+        Fields {
+            columns: spec.columns,
+            rows: spec.rows,
+            width,
+            group,
+            codebook: spec.fine_codebook,
+            feedback: match spec.feedback {
+                Feedback::Su => 0,
+                Feedback::Mu => 1,
+                Feedback::Cqi => 2,
+            },
+            coverage: spec.coverage,
+            dialog: spec.dialog,
+        }
+        .profile(spec.format)
+    }
+
     /// On-air control family.
     #[must_use]
     pub const fn format(self) -> Format {
@@ -138,11 +200,11 @@ impl Profile {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Control {
     /// Fields that must remain invariant across segments.
-    pub profile: Profile,
+    pub(super) profile: Profile,
     /// Number of segments after this segment (0 identifies the last).
-    pub remaining: u8,
+    pub(super) remaining: u8,
     /// This segment begins the logical report.
-    pub first: bool,
+    pub(super) first: bool,
 }
 
 /// An on-air response either carries a report segment or explicitly reports
@@ -226,8 +288,18 @@ impl Fields {
             _ => return Err(Error::Invalid),
         };
         let matrix = feedback != Feedback::Cqi;
-        if self.columns > 8
+        if self.columns == 0
+            || self.columns > 8
             || self.width > 4
+            || (format != Format::Eht && self.width > 3)
+            || self.dialog > 63
+            || (format == Format::Vht && !matrix)
+            || !matches!(
+                (format, self.coverage),
+                (Format::Vht, Coverage::Vht)
+                    | (Format::He, Coverage::He { .. })
+                    | (Format::Eht, Coverage::Eht(_))
+            )
             || (matrix && (self.rows > 8 || self.columns > self.rows))
             || (matrix && format != Format::Vht && self.rows < 2)
         {
@@ -268,7 +340,9 @@ impl Fields {
                 let allowed = (1_u16 << (1_u16 << self.width)) - 1;
                 if start > end
                     || end > max
-                    || disallowed.is_some_and(|bitmap| u16::from(bitmap) & !allowed != 0)
+                    || disallowed.is_some_and(|bitmap| {
+                        u16::from(bitmap) & !allowed != 0 || u16::from(bitmap) == allowed
+                    })
                 {
                     return Err(Error::Invalid);
                 }
@@ -290,6 +364,39 @@ impl Fields {
 }
 
 impl Control {
+    /// Construct a qualified segment identity.
+    ///
+    /// # Errors
+    /// Reserved segmentation or a segmented CQI report.
+    pub fn new(profile: Profile, remaining: u8, first: bool) -> Result<Self> {
+        if remaining > 7
+            || (remaining == 7 && !first)
+            || (profile.feedback == Feedback::Cqi && (first || remaining != 0))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            profile,
+            remaining,
+            first,
+        })
+    }
+    /// Report profile.
+    #[must_use]
+    pub const fn profile(self) -> Profile {
+        self.profile
+    }
+    /// Number of remaining segments.
+    #[must_use]
+    pub const fn remaining(self) -> u8 {
+        self.remaining
+    }
+    /// Whether this is the first report segment.
+    #[must_use]
+    pub const fn first(self) -> bool {
+        self.first
+    }
+
     /// Decode exactly the MIMO control prefix and return the untouched report.
     ///
     /// Reserved receive bits do not become semantic fields; a no-report
@@ -327,11 +434,7 @@ impl Control {
             return Err(Error::Length);
         }
         Ok(Frame::Segment {
-            control: Self {
-                profile,
-                remaining,
-                first,
-            },
+            control: Self::new(profile, remaining, first)?,
             payload,
         })
     }
@@ -482,12 +585,15 @@ impl<'a> Report<'a> {
     }
 
     fn bits(self, start: usize, width: u8) -> Option<u16> {
-        let mut result = 0;
-        for index in 0..usize::from(width) {
-            let bit = start + index;
-            result |= u16::from((self.byte(bit / 8)? >> (bit % 8)) & 1) << index;
-        }
-        Some(result)
+        let index = start / 8;
+        let shift = start % 8;
+        let low = self.byte(index)?;
+        let high = if shift + usize::from(width) > 8 {
+            self.byte(index + 1)?
+        } else {
+            0
+        };
+        Some((u16::from_le_bytes([low, high]) >> shift) & ((1 << width) - 1))
     }
 
     /// Average SNR in quarter-dB units (raw signed octet plus 88).
@@ -544,6 +650,14 @@ impl<'a> Report<'a> {
         u8::try_from(self.bits(bit, 4)?).ok()
     }
 
+    /// Signed differential SNR in dB. The endpoint codes represent the
+    /// quantizer limits, not necessarily the exact physical difference.
+    #[must_use]
+    pub fn delta_snr_db(self, tone: usize, stream: usize) -> Option<i8> {
+        let code = self.delta_snr(tone, stream)?;
+        Some(i8::from_ne_bytes([code << 4]) >> 4)
+    }
+
     /// Raw six-bit CQI SNR code for a resource unit and spatial stream.
     #[must_use]
     pub fn cqi(self, ru: usize, stream: usize) -> Option<u8> {
@@ -553,5 +667,13 @@ impl<'a> Report<'a> {
             return None;
         }
         u8::try_from(self.bits((ru * columns + stream) * 6, 6)?).ok()
+    }
+
+    /// Quantized CQI SNR in dB, with endpoint saturation at -10 and 53.
+    /// The six-bit two's-complement code is offset by 22 dB.
+    #[must_use]
+    pub fn cqi_snr_db(self, ru: usize, stream: usize) -> Option<i8> {
+        let code = self.cqi(ru, stream)?;
+        Some((i8::from_ne_bytes([code << 2]) >> 2) + 22)
     }
 }
