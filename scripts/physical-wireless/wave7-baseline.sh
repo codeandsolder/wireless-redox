@@ -123,10 +123,12 @@ iw dev
 REMOTE
     ap=$(awk '/Interface / {name=$2} /type AP$/ {print name}' "$receipt/ap-scan.txt")
     if token "$ap"; then
-        wave "$ap" >"$receipt/ap-single.txt" <<'REMOTE'
+        if wave "$ap" >"$receipt/ap-single.txt" 2>"$receipt/ap-single.stderr" <<'REMOTE'
 iw dev "$1" info
 REMOTE
-        if single_link "$receipt/ap-single.txt" 5975 160; then break; fi
+        then
+            if single_link "$receipt/ap-single.txt" 5975 160; then break; fi
+        fi
     fi
     sleep 1
 done
