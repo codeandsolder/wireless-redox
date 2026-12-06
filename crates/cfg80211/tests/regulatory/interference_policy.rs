@@ -93,8 +93,8 @@ const fn candidate(channel: ChannelDef, fallbacks: &[ChannelDef], ms: u32) -> Ca
     }
 }
 
-fn snapshot<'a>(
-    grant: Grant,
+const fn snapshot<'a>(
+    grant: &Grant,
     survey: ChannelDef,
     samples: Samples<'a>,
     fallbacks: &'a [ChannelDef],
@@ -155,7 +155,7 @@ fn partial_interference_prefers_puncturing_without_losing_primary() -> Test {
             candidate(punctured, &fallbacks, 10),
         ];
         let snap = snapshot(
-            grant,
+            &grant,
             wide,
             Samples::Joint {
                 observed: 15,
@@ -208,7 +208,7 @@ fn clear_restoration_requires_all_subchannels_and_actual_dwell() -> Test {
         let candidates = [candidate(wide, &[], 10)];
         let incomplete = [Some(100), Some(100), Some(100), None];
         let snap = snapshot(
-            grant,
+            &grant,
             wide,
             Samples::Marginal(&incomplete),
             &[],
@@ -219,7 +219,7 @@ fn clear_restoration_requires_all_subchannels_and_actual_dwell() -> Test {
             Decision::Keep(Keep::NoImprovement)
         );
         let complete = [Some(100); 4];
-        let mut snap = snapshot(grant, wide, Samples::Marginal(&complete), &[], &candidates);
+        let mut snap = snapshot(&grant, wide, Samples::Marginal(&complete), &[], &candidates);
         snap.current.since = stamp(800);
         assert_eq!(
             check(POLICY.choose(owner, &snap))?,
@@ -254,7 +254,7 @@ fn correlated_clear_time_and_dynamic_bandwidth_avoid_unnecessary_changes() -> Te
         let candidates = [candidate(narrow, &[], 10)];
         let marginals = [Some(50); 4];
         let snap = snapshot(
-            grant,
+            &grant,
             wide,
             Samples::Marginal(&marginals),
             &fallbacks,
@@ -266,7 +266,7 @@ fn correlated_clear_time_and_dynamic_bandwidth_avoid_unnecessary_changes() -> Te
         );
         let correlated = [pattern(0, 50), pattern(15, 50)];
         let snap = snapshot(
-            grant,
+            &grant,
             wide,
             Samples::Joint {
                 observed: 15,
@@ -281,7 +281,7 @@ fn correlated_clear_time_and_dynamic_bandwidth_avoid_unnecessary_changes() -> Te
         );
         let clear_primary_half = [pattern(3, 100)];
         let snap = snapshot(
-            grant,
+            &grant,
             wide,
             Samples::Joint {
                 observed: 15,
@@ -295,7 +295,7 @@ fn correlated_clear_time_and_dynamic_bandwidth_avoid_unnecessary_changes() -> Te
             Decision::Keep(Keep::NoImprovement)
         );
         let snap = snapshot(
-            grant,
+            &grant,
             wide,
             Samples::Joint {
                 observed: 15,
@@ -311,7 +311,7 @@ fn correlated_clear_time_and_dynamic_bandwidth_avoid_unnecessary_changes() -> Te
         // A busy primary cannot be substituted by free secondary spectrum.
         let busy_primary = [pattern(14, 100)];
         let snap = snapshot(
-            grant,
+            &grant,
             wide,
             Samples::Joint {
                 observed: 15,
@@ -335,7 +335,7 @@ fn stale_invalid_and_foreign_measurements_cannot_recommend() -> Test {
     with_six(narrow, |owner, grant| {
         let candidates = [candidate(wide, &[], 10)];
         let complete = [Some(100); 4];
-        let mut snap = snapshot(grant, wide, Samples::Marginal(&complete), &[], &candidates);
+        let mut snap = snapshot(&grant, wide, Samples::Marginal(&complete), &[], &candidates);
         let original = snap.observation.ok_or("observation")?;
         snap.observation = Some(Observation {
             end: stamp(899),
@@ -410,13 +410,13 @@ fn transition_cost_and_hysteresis_are_independent() -> Test {
     with_six(narrow, |owner, grant| {
         let complete = [Some(100); 4];
         let expensive = [candidate(wide, &[], 600)];
-        let snap = snapshot(grant, wide, Samples::Marginal(&complete), &[], &expensive);
+        let snap = snapshot(&grant, wide, Samples::Marginal(&complete), &[], &expensive);
         assert_eq!(
             check(POLICY.choose(owner, &snap))?,
             Decision::Keep(Keep::NoImprovement)
         );
         let cheap = [candidate(wide, &[], 100)];
-        let snap = snapshot(grant, wide, Samples::Marginal(&complete), &[], &cheap);
+        let snap = snapshot(&grant, wide, Samples::Marginal(&complete), &[], &cheap);
         assert_eq!(
             check(
                 ip::Policy {
@@ -474,7 +474,7 @@ fn dfs_filters_candidates_without_allocating() -> Test {
         transition_ms: units(10),
     }];
     let complete = [Some(100); 8];
-    let snap = snapshot(grant, wide, Samples::Marginal(&complete), &[], &candidates);
+    let snap = snapshot(&grant, wide, Samples::Marginal(&complete), &[], &candidates);
     assert_eq!(
         check(POLICY.choose(&mut owner, &snap))?,
         Decision::Keep(Keep::NoImprovement)
@@ -493,7 +493,7 @@ fn high_primary_puncturing_uses_absolute_centers() -> Test {
     with_six(wide, |owner, grant| {
         let candidates = [candidate(punctured, &[], 10)];
         let clear = [Some(0), Some(100), Some(100), Some(100)];
-        let snap = snapshot(grant, wide, Samples::Marginal(&clear), &[], &candidates);
+        let snap = snapshot(&grant, wide, Samples::Marginal(&clear), &[], &candidates);
         let Decision::Recommend(choice) = check(POLICY.choose(owner, &snap))? else {
             return Err("high primary".into());
         };
@@ -527,7 +527,7 @@ fn split_and_320_mhz_geometry_use_original_frequency_coordinates() -> Test {
         let candidates = [candidate(split, &[], 10)];
         let pattern = [pattern(0xff, 100)];
         let snap = snapshot(
-            grant,
+            &grant,
             split,
             Samples::Joint {
                 observed: 0xff,
@@ -544,7 +544,7 @@ fn split_and_320_mhz_geometry_use_original_frequency_coordinates() -> Test {
         let clear =
             core::array::from_fn::<_, 16, _>(|i| Some(if (4..8).contains(&i) { 0 } else { 100 }));
         let candidates = [candidate(wide, &[], 10), candidate(punctured, &[], 10)];
-        let snap = snapshot(grant, wide, Samples::Marginal(&clear), &[], &candidates);
+        let snap = snapshot(&grant, wide, Samples::Marginal(&clear), &[], &candidates);
         let Decision::Recommend(choice) = check(POLICY.choose(owner, &snap))? else {
             return Err("320 MHz puncturing".into());
         };
@@ -573,7 +573,7 @@ fn unsupported_puncturing_is_rejected_by_live_radio_authority() -> Test {
     let grant = check(owner.request(tx(wide, Operation::Initiate(PowerClass::Lpi), DAY), 0))?;
     let candidates = [candidate(punctured, &[], 10)];
     let clear = [Some(100), Some(100), Some(100), Some(0)];
-    let snap = snapshot(grant, wide, Samples::Marginal(&clear), &[], &candidates);
+    let snap = snapshot(&grant, wide, Samples::Marginal(&clear), &[], &candidates);
     assert_eq!(
         check(POLICY.choose(&mut owner, &snap))?,
         Decision::Keep(Keep::NoImprovement)
@@ -635,13 +635,13 @@ fn client_requires_current_network_evidence_for_exact_candidate_geometry() -> Te
         candidate(Operation::Client(wrong)),
         candidate(Operation::Client(initial)),
     ];
-    let snap = snapshot(grant, wide, Samples::Marginal(&clear), &[], &candidates);
+    let snap = snapshot(&grant, wide, Samples::Marginal(&clear), &[], &candidates);
     assert_eq!(
         check(POLICY.choose(&mut owner, &snap))?,
         Decision::Keep(Keep::NoImprovement)
     );
     let candidates = [candidate(Operation::Client(correct))];
-    let snap = snapshot(grant, wide, Samples::Marginal(&clear), &[], &candidates);
+    let snap = snapshot(&grant, wide, Samples::Marginal(&clear), &[], &candidates);
     assert!(matches!(
         check(POLICY.choose(&mut owner, &snap))?,
         Decision::Recommend(_)

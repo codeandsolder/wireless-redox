@@ -142,36 +142,39 @@ impl<'a> Survey<'a> {
     }
 
     pub(super) fn score(&self, masks: &[u16]) -> Bounds {
-        let (low, high) = if let Some(patterns) = self.patterns {
-            let sum = patterns
-                .iter()
-                .map(|pattern| {
-                    let width = masks
-                        .iter()
-                        .rev()
-                        .find(|mask| pattern.clear & **mask == **mask)
-                        .map_or(0, |mask| mask.count_ones());
-                    u64::from(width) * u64::from(pattern.units.get())
-                })
-                .sum::<u64>();
-            (sum, sum)
-        } else {
-            // The masks are nested, smallest first. Write the maximum
-            // usable width as a sum of incremental widths times the
-            // indicator that each complete mask is clear. Frechet bounds
-            // apply independently to each nonnegative term; no assumed
-            // independence and no double-counting narrower alternatives.
-            let (mut low, mut high, mut prior_width) = (0, 0, 0);
-            for &mask in masks {
-                let width = u64::from(mask.count_ones());
-                let increment = width - prior_width;
-                let (l, h) = self.marginal_bounds(mask);
-                low += increment * l;
-                high += increment * h;
-                prior_width = width;
-            }
-            (low, high)
-        };
+        let (low, high) = self.patterns.map_or_else(
+            || {
+                // The masks are nested, smallest first. Write the maximum
+                // usable width as a sum of incremental widths times the
+                // indicator that each complete mask is clear. Frechet bounds
+                // apply independently to each nonnegative term; no assumed
+                // independence and no double-counting narrower alternatives.
+                let (mut low, mut high, mut prior_width) = (0, 0, 0);
+                for &mask in masks {
+                    let width = u64::from(mask.count_ones());
+                    let increment = width - prior_width;
+                    let (l, h) = self.marginal_bounds(mask);
+                    low += increment * l;
+                    high += increment * h;
+                    prior_width = width;
+                }
+                (low, high)
+            },
+            |patterns| {
+                let sum = patterns
+                    .iter()
+                    .map(|pattern| {
+                        let width = masks
+                            .iter()
+                            .rev()
+                            .find(|mask| pattern.clear & **mask == **mask)
+                            .map_or(0, |mask| mask.count_ones());
+                        u64::from(width) * u64::from(pattern.units.get())
+                    })
+                    .sum::<u64>();
+                (sum, sum)
+            },
+        );
         let total = u64::from(self.total.get());
         // One subchannel = 20 MHz, scaled in thousandths of a MHz.
         Bounds {
