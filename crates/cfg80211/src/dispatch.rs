@@ -445,18 +445,19 @@ pub fn prepare<'a, P: ProfileSource>(
     } else {
         attrs.warning()
     };
-    let operation =
-        operations::prepare(context, registry, policy, &attrs).map_err(|mut error| {
+    match operations::prepare(context, registry, policy, &attrs) {
+        Ok(operation) => Ok(Command {
+            context,
+            operation,
+            warning,
+        }),
+        Err(mut error) => {
             if error.diagnostic.is_none() {
                 error.diagnostic = warning;
             }
-            error
-        })?;
-    Ok(Command {
-        context,
-        operation,
-        warning,
-    })
+            Err(error)
+        }
+    }
 }
 
 /// A typed command consumer under the real owner lock. It must reserve the
