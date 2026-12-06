@@ -64,6 +64,7 @@ const KEY: Key = Key {
     channel: nz(6),
     chains: nz(7),
     sounding: Some(nz(8)),
+    layout: None,
     rate: RATE,
     size_class: SizeClass::Range {
         min: 128,
@@ -235,7 +236,7 @@ fn retained_fresh_intervals_expire_independently_and_capacity_is_visible() -> Te
     Ok(())
 }
 
-fn distinct_keys() -> Test<[Key; 17]> {
+fn distinct_keys() -> Test<[Key; 18]> {
     Ok([
         Key {
             rate: Rate {
@@ -305,6 +306,18 @@ fn distinct_keys() -> Test<[Key; 17]> {
         },
         Key {
             channel: nz(60),
+            ..KEY
+        },
+        Key {
+            layout: Some(LayoutContext {
+                geometry: nz(1),
+                layout: nz(2),
+                resource: [1, 0, 0, 0],
+                association: nz(3),
+                capability: nz(4),
+                mode_owner: nz(5),
+                mode_revision: 0,
+            }),
             ..KEY
         },
         Key {

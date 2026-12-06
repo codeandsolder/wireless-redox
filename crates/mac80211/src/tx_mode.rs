@@ -80,27 +80,24 @@ pub enum Mode {
 
 /// Explicit supported mode set from the existing capability/adapter owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Modes {
-    /// Single-user.
-    pub su: bool,
-    /// Frequency multiplexing.
-    pub ofdma: bool,
-    /// Spatial multiplexing.
-    pub mu_mimo: bool,
-    /// Simultaneous frequency and spatial multiplexing.
-    pub combined: bool,
-}
+pub struct Modes(u8);
 
 impl Modes {
+    /// No qualified transmission mode.
+    pub const NONE: Self = Self(0);
+    /// All four transmission modes, if independently qualified.
+    pub const ALL: Self = Self(15);
+
+    /// Add a separately qualified mode.
+    #[must_use = "retain the qualified mode set"]
+    pub const fn with(self, mode: Mode) -> Self {
+        Self(self.0 | (1 << mode as u8))
+    }
+
     /// Whether this exact mode is qualified.
     #[must_use = "do not propose an unsupported transmission mode"]
     pub const fn contains(self, mode: Mode) -> bool {
-        match mode {
-            Mode::Su => self.su,
-            Mode::Ofdma => self.ofdma,
-            Mode::MuMimo => self.mu_mimo,
-            Mode::Combined => self.combined,
-        }
+        self.0 & (1 << mode as u8) != 0
     }
 }
 
@@ -142,8 +139,9 @@ pub struct PowerLimit {
     pub total_nw: NonZeroU64,
     /// Maximum power in any occupied 20 MHz segment, in nW.
     pub per_20_nw: NonZeroU64,
-    /// Maximum power in an individual occupied tone, in pW, accounting
-    /// for the applicable PSD limit and measured spectral distribution.
+    /// Maximum power in one occupied spectral bin, in pW, accounting
+    /// for PSD and the qualified spectral distribution. For non-OFDM, use
+    /// the same independently qualified PSD reference bin, not a fake tone.
     pub per_tone_pw: NonZeroU64,
 }
 
@@ -153,7 +151,7 @@ pub struct Power<'a> {
     /// Linear upper bounds by physical 20 MHz segment, including zero on
     /// unused segments. The slice length equals the actual PPDU width.
     pub per_20_nw: &'a [u64],
-    /// Peak individual-tone power bound, in pW.
+    /// Peak power bound in the qualified spectral reference bin, in pW.
     pub peak_tone_pw: NonZeroU64,
 }
 
@@ -218,8 +216,30 @@ pub struct Context {
     /// Shared local transmitter power envelope for downlink. Uplink uses
     /// each separate peer transmitter's limits; their EIRPs are not summed.
     pub shared_downlink_power: Option<PowerLimit>,
+    /// Remaining shared radio AQL budget, from the original owner. None for UL.
+    pub shared_downlink_aql: Option<Credit>,
     /// Candidate and evidence policy.
     pub policy: Policy,
+}
+
+/// Remaining airtime admission from the original AQL owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Credit {
+    /// Maximum additional qualified accounting charge in nanoseconds.
+    Limited(u64),
+    /// The original AQL owner explicitly imposes no limit in this domain.
+    Unlimited,
+}
+
+impl Credit {
+    /// Check only a prospective charge, never consume or reserve credit.
+    #[must_use = "preserve the existing scheduler budget"]
+    pub const fn allows(self, charge_ns: u64) -> bool {
+        match self {
+            Self::Limited(limit) => charge_ns <= limit,
+            Self::Unlimited => true,
+        }
+    }
 }
 
 /// Exact original queue evidence; a remote buffer status is not a local TXQ.
@@ -230,7 +250,7 @@ pub enum QueueSource {
         /// Actual queue incarnation.
         id: QueueId,
         /// Available airtime credit as qualified by the current TXQ owner.
-        aql_ns: u64,
+        aql: Credit,
     },
     /// Remote qualified buffer status report.
     PeerBsr {
@@ -248,6 +268,8 @@ pub enum Mapping<'a> {
     MultiLink {
         /// On-air link number.
         number: u8,
+        /// Current revision from the original mapping owner.
+        revision: tid_link::Revision,
         /// Current mapping and resident link incarnations.
         eligibility: &'a tid_link::Eligibility,
     },
@@ -273,6 +295,8 @@ pub struct Peer {
     pub allowed_subchannels: NonZeroU16,
     /// Individual TX or per-user beam power limits.
     pub power: PowerLimit,
+    /// Shared station/AC AQL budget across all selected TIDs. None for UL.
+    pub downlink_aql: Option<Credit>,
 }
 
 /// Borrowed snapshot from the original scheduler or BSR owner.
@@ -280,7 +304,7 @@ pub struct Peer {
 pub struct Flow<'a> {
     /// Current peer and mode evidence.
     pub peer: &'a Peer,
-    /// Exact classified QoS TID.
+    /// Exact classified `QoS` TID.
     pub tid: Tid,
     /// Actual classified AC after WMM admission/downgrade.
     pub ac: Ac,
@@ -471,7 +495,7 @@ pub enum Disposition {
 #[derive(Clone, Copy, Debug)]
 pub struct Plan<'a> {
     /// Exact resource/policy generation and decision time.
-    pub context: Context,
+    pub context: &'a Context,
     /// Original candidate (including all selected queue and peer identities).
     pub candidate: &'a Candidate<'a>,
     /// Original flow roster for the selected indices.
@@ -480,6 +504,135 @@ pub struct Plan<'a> {
     pub cost: Cost,
     /// Permissible consumer.
     pub disposition: Disposition,
+}
+
+/// Original telemetry correlated by the existing firmware/runtime owner.
+///
+/// Only compare the same actual layout, selected original payloads and
+/// decision epoch. This is not a new telemetry recorder or completion owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Observation {
+    /// Original resource and admission identity at transmission.
+    pub identity: Identity,
+    /// Original qualified proposal matched by the observation producer.
+    pub candidate: NonZeroU64,
+    /// Actual signaled layout identity.
+    pub layout: NonZeroU64,
+    /// Actual physical scheduling mode.
+    pub mode: Mode,
+    /// Actual AP-relative direction.
+    pub direction: Direction,
+    /// Exact decision clock sample, not the terminal report time.
+    pub decision_at: Stamp,
+    /// Original observation completion clock sample.
+    pub reported_at: Stamp,
+    /// Exact original selected payload, excluding retry duplicates.
+    pub attempted_payload_bytes: u64,
+    /// Independently measured shared PPDU/exchange occupancy, if available.
+    /// Do not sum simultaneous per-user airtime counters.
+    pub occupied_ns: Option<NonZeroU64>,
+    /// Complete measured access plus exchange latency from the decision.
+    pub latency_ns: Option<NonZeroU64>,
+    /// Original successfully delivered payload, zero only for known failure.
+    pub delivered_payload_bytes: Option<u64>,
+}
+
+/// Descriptive position of an observation within a predicted interval.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Relative {
+    /// Observation falls below the prediction.
+    Below,
+    /// Observation lies inside the inclusive bounds.
+    Within,
+    /// Observation exceeds the prediction.
+    Above,
+}
+
+impl Relative {
+    const fn classify(value: u128, lower: u128, upper: u128) -> Self {
+        if value < lower {
+            Self::Below
+        } else if value > upper {
+            Self::Above
+        } else {
+            Self::Within
+        }
+    }
+}
+
+/// Descriptive comparison, not a proof of RF admission or calibration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Comparison {
+    /// Measured minus predicted occupied nanoseconds, when qualified.
+    pub occupied_error_ns: Option<i128>,
+    /// Measured complete latency relative to the predicted bounds.
+    pub latency: Option<Relative>,
+    /// Measured delivered payload relative to the expected delivery interval.
+    /// A single outcome outside an expected interval is not a validation error.
+    pub delivery: Option<Relative>,
+}
+
+impl Plan<'_> {
+    /// Compare original correlated telemetry without creating another owner.
+    ///
+    /// Unknown physical occupancy, latency or delivery remains unknown.
+    /// A different firmware selection can be evaluated as another candidate,
+    /// not falsely attributed to this plan.
+    ///
+    /// # Errors
+    /// Different identity, allocation, payload or decision epoch; invalid
+    /// time order or contradictory measured duration/delivery evidence.
+    pub fn compare(&self, observation: Observation) -> Result<Comparison> {
+        if observation.identity != self.context.identity
+            || observation.candidate != self.candidate.id
+            || observation.layout != self.candidate.layout
+            || observation.mode != self.candidate.mode
+            || observation.direction != self.context.direction
+            || observation.decision_at != self.context.now
+            || observation.attempted_payload_bytes != self.cost.payload_bytes
+        {
+            return Err(Error::Stale);
+        }
+        let age = observation
+            .reported_at
+            .elapsed_ns(self.context.now)
+            .ok_or(Error::Stale)?;
+        if observation
+            .occupied_ns
+            .is_some_and(|duration| duration.get() > age)
+            || observation
+                .latency_ns
+                .is_some_and(|duration| duration.get() > age)
+            || observation
+                .occupied_ns
+                .zip(observation.latency_ns)
+                .is_some_and(|(air, latency)| air > latency)
+            || observation
+                .delivered_payload_bytes
+                .is_some_and(|bytes| bytes > self.cost.payload_bytes)
+        {
+            return Err(Error::Evidence);
+        }
+        Ok(Comparison {
+            occupied_error_ns: observation
+                .occupied_ns
+                .map(|duration| i128::from(duration.get()) - i128::from(self.cost.occupied_ns)),
+            latency: observation.latency_ns.map(|duration| {
+                Relative::classify(
+                    u128::from(duration.get()),
+                    u128::from(self.cost.latency.lower()),
+                    u128::from(self.cost.latency.upper()),
+                )
+            }),
+            delivery: observation.delivered_payload_bytes.map(|bytes| {
+                Relative::classify(
+                    u128::from(bytes) * 1000,
+                    u128::from(self.cost.expected_lower_milli_bytes),
+                    u128::from(self.cost.expected_upper_milli_bytes),
+                )
+            }),
+        })
+    }
 }
 
 /// Result of comparing a complete bounded candidate set.
@@ -505,6 +658,7 @@ fn check_limits(
     ctx.channel.validate()?;
     if policy.min_rate_margin > 1000
         || (ctx.direction == Direction::Downlink) != ctx.shared_downlink_power.is_some()
+        || (ctx.direction == Direction::Downlink) != ctx.shared_downlink_aql.is_some()
     {
         return Err(Error::Geometry);
     }
@@ -543,13 +697,13 @@ fn disposition(ctx: &Context, mode: Mode) -> Disposition {
 /// Invalid context or original flow roster, insufficient workspace or
 /// candidate count exceeding the explicit bound.
 pub fn select<'a>(
-    context: Context,
+    context: &'a Context,
     flows: &'a [Flow<'a>],
     candidates: &'a [Candidate<'a>],
     workspace: &mut Workspace<'_>,
 ) -> Result<Decision<'a>> {
-    check_limits(&context, flows, candidates, workspace)?;
-    evidence::prepare(&context, flows, workspace.flows)?;
+    check_limits(context, flows, candidates, workspace)?;
+    evidence::prepare(context, flows, workspace.flows)?;
     let mut decision = Decision {
         best: None,
         best_host: None,
@@ -564,14 +718,14 @@ pub fn select<'a>(
         {
             return Err(Error::Stale);
         }
-        match cost::evaluate(&context, flows, candidate, workspace) {
+        match cost::evaluate(context, flows, candidate, workspace) {
             Ok(cost) => {
                 let plan = Plan {
                     context,
                     candidate,
                     flows,
                     cost,
-                    disposition: disposition(&context, candidate.mode),
+                    disposition: disposition(context, candidate.mode),
                 };
                 if decision.best.is_none_or(|old| cost::prefer(&plan, &old)) {
                     decision.best = Some(plan);

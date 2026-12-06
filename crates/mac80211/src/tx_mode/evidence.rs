@@ -49,24 +49,7 @@ impl SuccessBounds {
     }
 }
 
-/// Physical provenance not encoded by a nominal rate index alone.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RateContext {
-    /// Actual allocation/signaling table generation.
-    pub geometry: NonZeroU64,
-    /// Exact signaled layout identity, including spatial grouping.
-    pub layout: NonZeroU64,
-    /// Physical frequency resource of this user.
-    pub footprint: Footprint,
-    /// Exact peer association.
-    pub association: NonZeroU64,
-    /// Actual negotiated capability generation.
-    pub capability: NonZeroU64,
-    /// Original operating-mode owner incarnation.
-    pub mode_owner: NonZeroU64,
-    /// Original operating-mode revision.
-    pub mode_revision: u64,
-}
+pub use crate::rate_quality::LayoutContext as RateContext;
 
 /// Original rate-quality evidence or an independently qualified prior.
 /// A prior is deliberately distinct from measured success counts.
@@ -77,17 +60,13 @@ pub enum Quality<'a> {
     Measured {
         /// Original immutable rate-quality snapshot.
         snapshot: &'a rq::Snapshot,
-        /// Original actual physical provenance.
-        context: RateContext,
         /// Caller-qualified correlated uncertainty margin in permille.
         margin: u16,
     },
     /// Independent, explicitly bounded policy/adapter estimate.
     Prior {
         /// Exact rate key and classified size domain.
-        key: rq::Key,
-        /// Actual physical provenance of the qualified estimate.
-        context: RateContext,
+        key: &'a rq::Key,
         /// Original calibration/policy source incarnation.
         source: NonZeroU64,
         /// Original estimate time.
@@ -124,6 +103,7 @@ fn scope_matches(ctx: &Context, scope: Scope) -> bool {
 
 pub(super) fn peer_valid(ctx: &Context, peer: &Peer) -> bool {
     scope_matches(ctx, peer.scope)
+        && (ctx.direction == Direction::Downlink) == peer.downlink_aql.is_some()
         && peer.selection.binding.scope == peer.scope
         && peer.selection.binding.channel == ctx.identity.channel
         && u32::from(peer.allowed_subchannels.get()).count_ones()
@@ -148,6 +128,7 @@ fn mapping_valid(ctx: &Context, flow: &Flow<'_>) -> bool {
         Mapping::Legacy => true,
         Mapping::MultiLink {
             number,
+            revision,
             eligibility,
         } => {
             let direction = match ctx.direction {
@@ -155,6 +136,7 @@ fn mapping_valid(ctx: &Context, flow: &Flow<'_>) -> bool {
                 Direction::Uplink => tid_link::Direction::Uplink,
             };
             number < 15
+                && eligibility.revision() == revision
                 && eligibility.direction() == direction
                 && eligibility.tid() == flow.tid.get()
                 && eligibility.revision().association() == flow.peer.association
@@ -165,13 +147,10 @@ fn mapping_valid(ctx: &Context, flow: &Flow<'_>) -> bool {
 }
 
 fn deadline_slack(now: Stamp, deadline: Stamp) -> Result<u64> {
-    if let Some(slack) = deadline.elapsed_ns(now) {
-        Ok(slack)
-    } else if now.elapsed_ns(deadline).is_some() {
-        Ok(0)
-    } else {
-        Err(Error::Stale)
-    }
+    deadline
+        .elapsed_ns(now)
+        .or_else(|| now.elapsed_ns(deadline).map(|_| 0))
+        .ok_or(Error::Stale)
 }
 
 fn service_urgency(ctx: &Context, flow: &Flow<'_>) -> Result<u16> {
@@ -200,7 +179,10 @@ pub(super) fn prepare(
     scratch: &mut [FlowScratch],
 ) -> Result<()> {
     for (index, (flow, dst)) in flows.iter().zip(scratch).enumerate() {
-        if !peer_valid(ctx, flow.peer) || flow.ac != ctx.ac {
+        if !peer_valid(ctx, flow.peer)
+            || flow.ac != ctx.ac
+            || crate::tx_scheduler::Ac::from_tid(flow.tid) != flow.ac
+        {
             return Err(Error::Stale);
         }
         if flows[..index].iter().any(|old| {
@@ -234,7 +216,13 @@ pub(super) fn prepare(
             && mapping_valid(ctx, flow)
             && flow.available_bytes != 0
             && flow.available_mpdus != Some(0)
-            && !matches!(flow.source, QueueSource::Local { aql_ns: 0, .. });
+            && !matches!(
+                flow.source,
+                QueueSource::Local {
+                    aql: super::Credit::Limited(0),
+                    ..
+                }
+            );
         *dst = FlowScratch {
             eligible,
             starved: eligible
@@ -254,7 +242,7 @@ pub(super) fn format_valid(ctx: &Context, candidate: &Candidate<'_>) -> bool {
     let format = candidate.preamble.format;
     let trigger = matches!(format, phy::Format::HeTb | phy::Format::EhtTb);
     if ctx.direction == Direction::Downlink && trigger
-        || ctx.direction == Direction::Uplink && candidate.mode != Mode::Su && !trigger
+        || ctx.direction == Direction::Uplink && (candidate.mode != Mode::Su) != trigger
     {
         return false;
     }
@@ -284,8 +272,13 @@ pub(super) fn allocation_valid(ctx: &Context, user: &User<'_>) -> bool {
         Rate::Ht { bandwidth, .. } | Rate::Vht { bandwidth, .. } => ctx
             .channel
             .matches_allocation(user.placement, Allocation::Full(bandwidth)),
-        Rate::He { allocation, .. } | Rate::Eht { allocation, .. } => {
-            ctx.channel.matches_allocation(user.placement, allocation)
+        Rate::He { allocation, .. } => {
+            ctx.channel.width != Bandwidth::M320
+                && ctx.channel.matches_allocation(user.placement, allocation)
+        }
+        Rate::Eht { allocation, .. } => {
+            ctx.channel.width != Bandwidth::M80Plus80
+                && ctx.channel.matches_allocation(user.placement, allocation)
         }
     }
 }
@@ -405,7 +398,9 @@ pub(super) fn peer_user(
     {
         return Err(Error::Capability);
     }
-    if !allocation_valid(ctx, user) {
+    if !allocation_valid(ctx, user)
+        || (candidate.preamble.format == phy::Format::HeErSu && ctx.channel.width != Bandwidth::M20)
+    {
         return Err(Error::Geometry);
     }
     Ok(())
@@ -487,19 +482,7 @@ pub fn expected_rate(
             mcs == 15,
         ),
     };
-    let format = match candidate.preamble.format {
-        phy::Format::Cck(phy::CckPreamble::Short) => rq::Format::LegacyShort,
-        phy::Format::Cck(phy::CckPreamble::Long) | phy::Format::Legacy => rq::Format::LegacyLong,
-        phy::Format::HtMixed => rq::Format::HtMixed,
-        phy::Format::HtGreenfield => rq::Format::HtGreenfield,
-        phy::Format::Vht => rq::Format::Vht,
-        phy::Format::HeSu => rq::Format::HeSu,
-        phy::Format::HeErSu => rq::Format::HeExtended,
-        phy::Format::HeMu(_) => rq::Format::HeMu,
-        phy::Format::HeTb => rq::Format::HeTrigger,
-        phy::Format::EhtMu { .. } => rq::Format::EhtMu,
-        phy::Format::EhtTb => rq::Format::EhtTrigger,
-    };
+    let format = normalized_format(candidate.preamble.format);
     let mode = match candidate.mode {
         Mode::Su => rq::Mode::Su,
         Mode::Ofdma => rq::Mode::Ofdma,
@@ -524,6 +507,22 @@ pub fn expected_rate(
         return Err(Error::Geometry);
     }
     Ok(rate)
+}
+
+const fn normalized_format(format: phy::Format) -> rq::Format {
+    match format {
+        phy::Format::Cck(phy::CckPreamble::Short) => rq::Format::LegacyShort,
+        phy::Format::Cck(phy::CckPreamble::Long) | phy::Format::Legacy => rq::Format::LegacyLong,
+        phy::Format::HtMixed => rq::Format::HtMixed,
+        phy::Format::HtGreenfield => rq::Format::HtGreenfield,
+        phy::Format::Vht => rq::Format::Vht,
+        phy::Format::HeSu => rq::Format::HeSu,
+        phy::Format::HeErSu => rq::Format::HeExtended,
+        phy::Format::HeMu(_) => rq::Format::HeMu,
+        phy::Format::HeTb => rq::Format::HeTrigger,
+        phy::Format::EhtMu { .. } => rq::Format::EhtMu,
+        phy::Format::EhtTb => rq::Format::EhtTrigger,
+    }
 }
 
 const fn short_gi(gi: phy::ShortGi) -> u32 {
@@ -554,7 +553,7 @@ impl RateContext {
         Self {
             geometry: ctx.identity.geometry,
             layout: candidate.layout,
-            footprint,
+            resource: footprint.resource_key(),
             association: user.peer.association,
             capability: user.peer.capability,
             mode_owner: user.peer.selection.incarnation,
@@ -608,26 +607,14 @@ pub(super) fn quality(
     ctx: &Context,
     portion: &Portion<'_>,
     expected: rq::Key,
-    physical: RateContext,
 ) -> Result<SuccessBounds> {
     match portion.quality {
-        Quality::Measured {
-            snapshot,
-            context,
-            margin,
-        } if snapshot.key == expected && context == physical => measured(ctx, snapshot, margin),
-        Quality::Prior {
-            key,
-            context,
-            at,
-            success,
-            ..
-        } if key == expected
-            && context == physical
-            && fresh(ctx.now, at, ctx.policy.rate_age_ns) =>
-        {
-            Ok(success)
+        Quality::Measured { snapshot, margin } if snapshot.key == expected => {
+            measured(ctx, snapshot, margin)
         }
+        Quality::Prior {
+            key, at, success, ..
+        } if *key == expected && fresh(ctx.now, at, ctx.policy.rate_age_ns) => Ok(success),
         _ => Err(Error::Evidence),
     }
 }
@@ -659,15 +646,14 @@ pub(super) fn portion_valid(
         return Err(Error::Queue);
     }
     if let SizeClass::Range { min, max } = portion.size_class
-        && (min == 0
-            || min > max
+        && (min > max
             || bytes < u64::from(min) * u64::from(mpdus)
             || bytes > u64::from(max) * u64::from(mpdus))
     {
         return Err(Error::Evidence);
     }
     match (flow.source, portion.aql_charge_ns) {
-        (QueueSource::Local { aql_ns, .. }, Some(charge)) if charge.get() <= aql_ns => Ok(()),
+        (QueueSource::Local { aql, .. }, Some(charge)) if aql.allows(charge.get()) => Ok(()),
         (QueueSource::PeerBsr { .. }, None) => Ok(()),
         _ => Err(Error::Queue),
     }

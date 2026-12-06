@@ -78,7 +78,7 @@ impl Protection {
         matches!(self, Self::RtsCts(exchange) if exchange.ns() != 0)
     }
 
-    fn ns(self) -> Result<u64> {
+    const fn ns(self) -> Result<u64> {
         match self {
             Self::None => Ok(0),
             Self::RtsCts(exchange) | Self::Other(exchange) if exchange.ns() != 0 => {
@@ -90,6 +90,7 @@ impl Protection {
 }
 
 /// Nonoverlapping qualified access and exchange cost components.
+///
 /// Control frames use the shared PHY exchange arithmetic, not nominal
 /// throughput estimates. The caller must not include the same frame/gap twice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -146,6 +147,9 @@ pub struct Cost {
     pub expected_upper_milli_bytes: u64,
     /// Original MPDUs proposed.
     pub mpdus: u64,
+    /// Sum of independently qualified accounting charges for local TXQs.
+    /// This is not the physical PPDU occupancy; absent for UL.
+    pub aql_charge_ns: Option<u64>,
     /// Number of simultaneous independent frequency resources.
     pub resources: usize,
     /// Peak concurrent space-time streams on any one resource.
@@ -346,6 +350,11 @@ fn prepare_resources(
             member.group_count = count;
         }
     }
+    validate_mode(candidate, &resources)?;
+    Ok(resources)
+}
+
+fn validate_mode(candidate: &Candidate<'_>, resources: &Resources) -> Result<()> {
     let count = candidate.users.len();
     let valid_mode = match candidate.mode {
         Mode::Su => count == 1,
@@ -372,12 +381,20 @@ fn prepare_resources(
     let trained = match candidate.preamble.ltf {
         phy::Ltf::None => 1,
         phy::Ltf::Legacy(count) | phy::Ltf::Modern { count, .. } => count,
-        phy::Ltf::Ht { data, .. } => data,
+        phy::Ltf::Ht { data, extension } => {
+            if u16::from(resources.peak_streams)
+                + u16::from(if extension == 4 { 3 } else { extension })
+                > 4
+            {
+                return Err(Error::Spatial);
+            }
+            data
+        }
     };
     if trained < resources.peak_streams {
         return Err(Error::Spatial);
     }
-    Ok(resources)
+    Ok(())
 }
 
 fn validate_group(
@@ -448,12 +465,13 @@ fn payload_bounds(
     ))
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Delivery {
     bytes: u64,
     mpdus: u64,
     lower: u64,
     upper: u64,
+    aql_ns: u64,
 }
 
 impl Delivery {
@@ -462,6 +480,10 @@ impl Delivery {
         self.mpdus = self.mpdus.checked_add(other.mpdus).ok_or(Error::Overflow)?;
         self.lower = self.lower.checked_add(other.lower).ok_or(Error::Overflow)?;
         self.upper = self.upper.checked_add(other.upper).ok_or(Error::Overflow)?;
+        self.aql_ns = self
+            .aql_ns
+            .checked_add(other.aql_ns)
+            .ok_or(Error::Overflow)?;
         Ok(())
     }
 }
@@ -516,10 +538,11 @@ impl Evaluation<'_, '_> {
                 channel: ctx.identity.channel,
                 chains: ctx.identity.chains,
                 sounding,
+                layout: Some(physical),
                 rate,
                 size_class: portion.size_class,
             };
-            let success = evidence::quality(ctx, portion, expected, physical)?;
+            let success = evidence::quality(ctx, portion, expected)?;
             let bytes = u64::from(portion.payload_bytes.get());
             let (lower, upper) = payload_bounds(portion, success)?;
             delivery.add(Delivery {
@@ -527,6 +550,7 @@ impl Evaluation<'_, '_> {
                 mpdus: u64::from(portion.mpdus.get()),
                 lower,
                 upper,
+                aql_ns: portion.aql_charge_ns.map_or(0, NonZeroU64::get),
             })?;
             slot.selected = true;
             slot.expected_milli_bytes = lower;
@@ -534,8 +558,24 @@ impl Evaluation<'_, '_> {
         if delivery.mpdus != u64::from(psdu_mpdus)
             || delivery
                 .bytes
-                .checked_add(delivery.mpdus.checked_mul(4).ok_or(Error::Overflow)?)
+                .checked_add(
+                    delivery
+                        .mpdus
+                        .checked_mul(if matches!(user.psdu, super::Psdu::Aggregate { .. }) {
+                            8
+                        } else {
+                            4
+                        })
+                        .ok_or(Error::Overflow)?,
+                )
                 .is_none_or(|bytes| bytes > u64::from(psdu_bytes))
+        {
+            return Err(Error::Queue);
+        }
+        if user
+            .peer
+            .downlink_aql
+            .is_some_and(|credit| !credit.allows(delivery.aql_ns))
         {
             return Err(Error::Queue);
         }
@@ -631,6 +671,12 @@ pub(super) fn evaluate<'a>(
         ppdu = Some(timing);
         delivery.add(sent)?;
     }
+    if ctx
+        .shared_downlink_aql
+        .is_some_and(|credit| !credit.allows(delivery.aql_ns))
+    {
+        return Err(Error::Queue);
+    }
     let ppdu = ppdu.ok_or(Error::Duration)?;
     if u64::from(ppdu.total_ns()) > ctx.ppdu_limit_ns.get() {
         return Err(Error::Duration);
@@ -659,6 +705,7 @@ pub(super) fn evaluate<'a>(
         expected_lower_milli_bytes: delivery.lower,
         expected_upper_milli_bytes: delivery.upper,
         mpdus: delivery.mpdus,
+        aql_charge_ns: ctx.shared_downlink_aql.map(|_| delivery.aql_ns),
         resources: resources.groups,
         peak_streams: resources.peak_streams,
         downlink_power_nw: resources.downlink_power_nw,

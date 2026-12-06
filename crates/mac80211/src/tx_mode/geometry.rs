@@ -69,6 +69,12 @@ pub struct Footprint {
 }
 
 impl Footprint {
+    /// Canonical occupied 26-tone positions for measurement-key separation.
+    #[must_use = "retain the original resource geometry"]
+    pub const fn resource_key(self) -> [u64; 4] {
+        self.blocks
+    }
+
     const fn small_mask(width: Bandwidth, block: u32) -> u64 {
         match width.subchannels().saturating_sub(block * 4) {
             0 => 0,
@@ -214,6 +220,7 @@ impl Footprint {
 }
 
 /// Explicit allocation chosen by the qualified PHY/signaling owner.
+///
 /// RU/MRU component ordering and legality of the signaled tuple are part of
 /// that owner's layout generation, not derived solely from data-tone count.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
