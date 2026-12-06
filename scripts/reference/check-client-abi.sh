@@ -14,9 +14,18 @@ BEGIN {
     }
 }
 function fail(msg) { print msg > "/dev/stderr"; failed=1; exit 1 }
+$0=="KERNEL LOG BEGIN" {
+    if (stage!="" || trace!="" || ring_seen++ || passed) fail("misplaced kernel log");
+    ring=1; next
+}
+$0=="KERNEL LOG END" {
+    if (!ring) fail("unexpected kernel log end");
+    ring=0; ring_done=1; next
+}
+ring { next }
 $1=="CLIENT" && $2=="MODE" { if ($3!=mode || mode_seen++) fail("wrong mode"); next }
 $1=="CLIENT" && $2=="BEGIN" {
-    if (stage!="" || !($3 in expected) || seen[$3]++) fail("unexpected client: " $3);
+    if (stage!="" || ring_seen || !($3 in expected) || seen[$3]++) fail("unexpected client: " $3);
     stage=$3; n=0; next
 }
 $1=="CLIENT" && $2=="END" {
@@ -33,14 +42,17 @@ $1=="Wiphy" {
     if ($2!=name) fail("incorrect PHY: " $0);
     n++; total++; next
 }
-$1=="TRACE" && $2=="BEGIN" { trace=$3; next }
+$1=="TRACE" && $2=="BEGIN" {
+    if (trace!="" || stage!="" || ring_seen || !seen[$3]) fail("unexpected trace: " $3);
+    trace=$3; next
+}
 $1=="TRACE" && $2=="END" {
     if (trace!=$3 || traces[$3]++) fail("invalid trace for " $3);
     trace=""; next
 }
-$0=="CLIENT PROBE PASS" { passed=1 }
+$0=="CLIENT PROBE PASS" { if (!ring_done || passed++) fail("pass without complete kernel log"); next }
 END {
-    if (failed || stage!="" || trace!="" || !passed || mode_seen!=1) exit 1;
+    if (failed || stage!="" || trace!="" || ring || !ring_done || !passed || mode_seen!=1) exit 1;
     for (name in expected) if (!seen[name]) fail("missing test " name);
     for (name in expected)
         if (name ~ /^(empty-|loopback-|missing-|supplicant$|hostapd$)/ && !traces[name])

@@ -9,13 +9,46 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/klog.h>
 #include <sys/reboot.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* Linux syslog(2) action numbers, not a printk loglevel change in the host. */
+enum {
+    KLOG_READ_ALL = 3,
+    KLOG_CONSOLE_OFF = 6,
+    KLOG_SIZE_BUFFER = 10,
+};
+
+static bool console_muted;
+
+/* Print the kernel ring only after all complete client/trace sections.
+ * Otherwise asynchronous printk can split a strace hex row mid-byte. */
+static bool kernel_log(void)
+{
+    int size = klogctl(KLOG_SIZE_BUFFER, NULL, 0);
+    if (size <= 0) return false;
+    char *buffer = malloc((size_t)size);
+    if (!buffer) return false;
+    int n = klogctl(KLOG_READ_ALL, buffer, size);
+    bool ok = n >= 0;
+    if (ok) {
+        printf("KERNEL LOG BEGIN\n");
+        ok = fwrite(buffer, 1, (size_t)n, stdout) == (size_t)n;
+        printf("\nKERNEL LOG END\n");
+    }
+    free(buffer);
+    return ok;
+}
+
 static void finish(bool ok)
 {
+    if (console_muted && !kernel_log()) {
+        perror("read guest kernel log");
+        ok = false;
+    }
     printf("CLIENT PROBE %s\n", ok ? "PASS" : "FAIL");
     fflush(NULL);
     sync();
@@ -129,6 +162,8 @@ int main(void)
     if (!fgets(value, sizeof(value), mode) || fclose(mode)) die("read mode");
     const bool native = !strcmp(value, "native\n");
     if (!native && strcmp(value, "reference\n")) die("invalid mode");
+    if (klogctl(KLOG_CONSOLE_OFF, NULL, 0)) die("disable guest console printk");
+    console_muted = true;
     printf("CLIENT MODE %s", value);
     modules();
     bool ok = run("iw-version", (char *const[]){"/usr/bin/iw", "--version", NULL}, false) == 0;
