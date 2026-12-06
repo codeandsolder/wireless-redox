@@ -402,7 +402,7 @@ impl FrequencyFlags {
     /// Channel is disabled.
     pub const DISABLED: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_DISABLED);
     /// Initiating radiation is prohibited.
-    pub const NO_IR: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_NO_IR);
+    pub const NO_IR: Self = Self((1 << u::NL80211_FREQUENCY_ATTR_NO_IR) | (1 << 4));
     /// Radar detection is required.
     pub const RADAR: Self = Self(1 << u::NL80211_FREQUENCY_ATTR_RADAR);
     /// No lower HT40 extension.
@@ -484,6 +484,8 @@ pub struct Frequency {
     pub power: i32,
     /// Flag attribute IDs from the qualified regulatory profile.
     pub flags: FrequencyFlags,
+    /// Qualified maximum EIRP density in dBm/MHz, if available.
+    pub psd_dbm_mhz: Option<i8>,
     /// DFS state, if radar-controlled.
     pub dfs_state: Option<u32>,
     /// CAC time in milliseconds.
@@ -641,6 +643,9 @@ fn band(
                     |entry| {
                         entry.u32(u::NL80211_FREQUENCY_ATTR_FREQ, f.khz / 1000)?;
                         entry.u32(u::NL80211_FREQUENCY_ATTR_OFFSET, f.khz % 1000)?;
+                        if let Some(psd) = f.psd_dbm_mhz {
+                            entry.push(u::NL80211_FREQUENCY_ATTR_PSD, &psd.to_ne_bytes())?;
+                        }
                         for flag in f.flags.attributes() {
                             entry.flag(flag)?;
                         }

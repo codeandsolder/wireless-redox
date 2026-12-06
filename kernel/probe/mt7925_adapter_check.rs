@@ -847,12 +847,17 @@ mod production_interface_check {
 mod mt7925_wiphy;
 
 mod inventory_check {
-    use super::{lifecycle_check::Diagnostic, mt7925_driver::Live, mt7925_wiphy::Published};
+    use super::{
+        lifecycle_check::Diagnostic,
+        mt7925_driver::Live,
+        mt7925_wiphy::{Channels, Published},
+    };
     use kernel::prelude::*;
     use wireless_cfg80211::inventory::{
         ProfileSource,
         capability::{Combination, Common},
     };
+    use wireless_cfg80211::{dispatch, runtime::production::WiphyReport};
     use wireless_mt7925::profile::Limits;
 
     #[used]
@@ -862,6 +867,12 @@ mod inventory_check {
     fn radio(profile: &Published) -> Option<Common> {
         profile.common()
     }
+    #[used]
+    static REPORT: fn(
+        &Published,
+        Option<&Channels>,
+        fn(WiphyReport<'_>) -> dispatch::Result<usize>,
+    ) -> dispatch::Result<usize> = Published::with_report::<usize>;
     #[used]
     static COMMON: fn(&Published) -> Option<Common> = radio;
 }

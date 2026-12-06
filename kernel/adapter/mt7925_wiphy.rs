@@ -13,6 +13,10 @@ use wireless_mt7925::{
     session::Epoch,
 };
 
+#[path = "mt7925_wiphy/report.rs"]
+mod report;
+pub(crate) use report::Channels;
+
 use super::{
     mt7925_driver::{Frontend, Live},
     streaming::DeviceRef,
@@ -32,6 +36,7 @@ struct Inventory {
     common: Common,
     ranges: KVVec<FrequencyRange>,
     combinations: KVVec<Combination>,
+    report: report::Report,
 }
 
 /// Share the one immutable capability allocation between the registered
@@ -107,6 +112,7 @@ impl Published {
                 common,
                 ranges,
                 combinations: qualified,
+                report: report::Report::prepare(hardware, common.roles)?,
             },
             GFP_KERNEL,
         )?))
@@ -119,6 +125,21 @@ impl Published {
     /// Retain the actual PCI parent for the original Core projection.
     pub(crate) fn parent(&self) -> DeviceRef {
         self.0.parent.clone()
+    }
+
+    pub(crate) fn with_report<R>(
+        &self,
+        channels: Option<&Channels>,
+        consume: impl FnOnce(
+            wireless_cfg80211::runtime::production::WiphyReport<'_>,
+        ) -> wireless_cfg80211::dispatch::Result<R>,
+    ) -> wireless_cfg80211::dispatch::Result<R> {
+        if channels.is_some_and(|rows| {
+            rows.generation().epoch() != self.0.epoch || rows.profile() != self.0.hardware
+        }) {
+            return Err(wireless_cfg80211::dispatch::Error::STALE);
+        }
+        self.0.report.with(channels, consume)
     }
 
     pub(crate) fn hardware(&self) -> Profile {

@@ -32,6 +32,7 @@ const CHANNELS: [replies::Frequency; 1] = [replies::Frequency {
     khz: 2_412_000,
     power: 0,
     flags: replies::FrequencyFlags::DISABLED,
+    psd_dbm_mhz: None,
     dfs_state: None,
     cac_ms: None,
 }];

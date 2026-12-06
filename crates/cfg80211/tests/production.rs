@@ -806,3 +806,114 @@ fn mixed_rename_and_unsupported_parameter_preserves_committed_name() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn dynamic_wiphy_report_borrows_local_capabilities_and_owned_channel_rows() -> Test {
+    use wireless_cfg80211::{
+        dispatch::replies::{Frequency, FrequencyFlags},
+        nl80211::decoder::{Attribute, AttributeIter},
+    };
+    fn child(parent: Attribute<'_>, kind: u16) -> Test<Attribute<'_>> {
+        parent
+            .children()
+            .find(|a| a.kind() == kind)
+            .ok_or_else(|| format!("missing attribute {kind}"))
+    }
+
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+    let row = Frequency {
+        khz: 2_412_000,
+        power: 1250,
+        flags: FrequencyFlags::NO_IR
+            .union(FrequencyFlags::NO_160)
+            .union(FrequencyFlags::RADAR),
+        psd_dbm_mhz: Some(-1),
+        dfs_state: Some(0),
+        cac_ms: Some(60_000),
+    };
+    check(router.with_live(&mut reg, id, |frontend, registry| {
+        frontend.set_channel(row);
+        registry.discovery_changed();
+    }))?;
+    let bytes = request(u::NL80211_CMD_GET_WIPHY, |a| {
+        a.flag(u::NL80211_ATTR_SPLIT_WIPHY_DUMP)
+    })?;
+    let (mut cursor, _) = check(router.start_dump::<Profile, Vec<u8>>(
+        &reg,
+        transport(NS, NS, 0x300),
+        &bytes,
+        &mut [0; INDEX_LEN],
+        &fallback,
+    ))?;
+    assert_eq!(
+        check(router.next_dump::<Profile, Vec<u8>>(
+            &reg,
+            &mut cursor,
+            0,
+            Encoding::new(&mut [0; 4096], 0, false),
+            |_| Ok(()),
+        ))?,
+        DumpProgress::Record
+    );
+    let mut payload = Vec::new();
+    assert_eq!(
+        check(router.next_dump::<Profile, Vec<u8>>(
+            &reg,
+            &mut cursor,
+            0,
+            Encoding::new(&mut [0; 4096], 0, false),
+            |bytes| {
+                payload.extend_from_slice(bytes);
+                Ok(())
+            },
+        ))?,
+        DumpProgress::Record
+    );
+    assert_eq!(payload.first(), Some(&u::NL80211_CMD_NEW_WIPHY));
+    let bands = AttributeIter::new(payload.get(4..).ok_or("short reply")?, 20)
+        .find(|a| a.kind() == u::NL80211_ATTR_WIPHY_BANDS)
+        .ok_or("bands")?;
+    let band = child(bands, u::NL80211_BAND_2GHZ)?;
+    assert_eq!(
+        child(band, u::NL80211_BAND_ATTR_HT_CAPA)?.bytes(),
+        [0x34, 0x12]
+    );
+    let frequency = child(child(band, u::NL80211_BAND_ATTR_FREQS)?, 1)?;
+    assert_eq!(
+        child(frequency, u::NL80211_FREQUENCY_ATTR_FREQ)?.u32(),
+        Some(2412)
+    );
+    assert_eq!(
+        child(frequency, u::NL80211_FREQUENCY_ATTR_MAX_TX_POWER)?.i32(),
+        Some(1250)
+    );
+    assert_eq!(
+        child(frequency, u::NL80211_FREQUENCY_ATTR_PSD)?.i8(),
+        Some(-1)
+    );
+    assert_eq!(
+        child(frequency, u::NL80211_FREQUENCY_ATTR_DFS_CAC_TIME)?.u32(),
+        Some(60_000)
+    );
+    for flag in row.flags.attributes() {
+        assert_eq!(child(frequency, flag)?.bytes(), []);
+    }
+    assert!(
+        frequency
+            .children()
+            .all(|a| a.kind() != u::NL80211_FREQUENCY_ATTR_DISABLED)
+    );
+    assert_eq!(
+        check(router.next_dump::<Profile, Vec<u8>>(
+            &reg,
+            &mut cursor,
+            0,
+            Encoding::new(&mut [0; 4096], 0, false),
+            |_| Ok(()),
+        ))?,
+        DumpProgress::Complete
+    );
+    Ok(())
+}

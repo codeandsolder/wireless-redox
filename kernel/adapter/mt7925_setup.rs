@@ -475,6 +475,18 @@ impl Context {
         &self.radio
     }
 
+    /// Discovery view of the committed native channel table. No operation
+    /// may use this in place of its original RF grant.
+    pub(super) fn channel_advertisement(
+        &self,
+        channel: wireless_ieee80211::channel::Channel,
+    ) -> Option<regulatory::ChannelAdvertisement> {
+        if !self.rf_allowed() || !self.ready_for(self.resources.epoch()) {
+            return None;
+        }
+        self.radio.advertisement(&self.channels, channel)
+    }
+
     pub(crate) fn permit(
         &self,
         channel: wireless_mt7925::control::ChannelContext,

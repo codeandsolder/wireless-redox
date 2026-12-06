@@ -26,20 +26,14 @@ const FREQ: [FrequencyRange; 1] = [FrequencyRange {
     low: 2_400_000,
     high: 2_500_000,
 }];
-const CHANNELS: [replies::Frequency; 1] = [replies::Frequency {
+const CHANNEL: replies::Frequency = replies::Frequency {
     khz: 2_412_000,
     power: 0,
     flags: replies::FrequencyFlags::DISABLED,
+    psd_dbm_mhz: None,
     dfs_state: None,
     cac_ms: None,
-}];
-const BANDS: [replies::Band<'static>; 1] = [replies::Band {
-    index: 0,
-    frequencies: &CHANNELS,
-    rates: &[],
-    capabilities: &[],
-    roles: &[],
-}];
+};
 
 #[derive(Debug)]
 pub(super) struct Profile(pub(super) NonZeroU64);
@@ -111,6 +105,7 @@ struct Peer {
 #[derive(Debug)]
 pub(super) struct Device {
     radio: NonZeroU64,
+    channel: replies::Frequency,
     records: [Option<Record>; 4],
     closing: bool,
     fail_next: bool,
@@ -154,6 +149,7 @@ impl Device {
     pub(super) const fn new(radio: NonZeroU64) -> Self {
         Self {
             radio,
+            channel: CHANNEL,
             records: [const { None }; 4],
             closing: false,
             fail_next: false,
@@ -165,6 +161,10 @@ impl Device {
             peers: [None; 2],
         }
     }
+    pub(super) const fn set_channel(&mut self, channel: replies::Frequency) {
+        self.channel = channel;
+    }
+
     pub(super) const fn set_domain(&mut self, alpha2: [u8; 2], scope: replies::RegScope) {
         self.regulatory = Some(Domain { alpha2, scope });
         self.self_managed_unavailable = false;
@@ -511,7 +511,19 @@ impl<B> Frontend<Profile, B> for Device {
         &self,
         consume: impl FnOnce(WiphyReport<'_>) -> dispatch::Result<R>,
     ) -> dispatch::Result<R> {
-        consume(WiphyReport { bands: &BANDS })
+        let cap_bytes = [0x34, 0x12];
+        let capabilities = [replies::Capability {
+            kind: u::NL80211_BAND_ATTR_HT_CAPA,
+            bytes: &cap_bytes,
+        }];
+        let bands = [replies::Band {
+            index: u::NL80211_BAND_2GHZ,
+            frequencies: core::slice::from_ref(&self.channel),
+            rates: &[],
+            capabilities: &capabilities,
+            roles: &[],
+        }];
+        consume(WiphyReport { bands: &bands })
     }
     fn interface_report(
         &self,

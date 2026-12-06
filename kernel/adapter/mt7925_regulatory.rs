@@ -19,6 +19,7 @@ use wireless_mt7925::{
     regulatory_gate::{Gate, Latest, Ticket, Update},
 };
 
+use super::mt7925_wiphy::Channels;
 use super::{
     irq_lock,
     mt7925::monotonic_ms,
@@ -39,7 +40,7 @@ pub(crate) enum Failure {
 /// Completion is tied to the exact host revision; a newer notification
 /// may already have revoked it by the time the upper owner observes it.
 pub(crate) enum Outcome {
-    Applied(Generation),
+    Applied(Generation, Channels),
     Rejected(Failure),
     Recovery(Failure),
 }
@@ -225,7 +226,13 @@ impl<P: Frontend, U: Upper<P>> Worker<P, U> {
             .context
             .apply_regulatory(live.engine, update.ticket, policy)
         {
-            Ok(generation) => Pass::Done(Outcome::Applied(generation)),
+            Ok(generation) => {
+                match Channels::capture(live.context, self.profile, update.ticket, snapshots) {
+                    Ok(channels) => Pass::Done(Outcome::Applied(generation, channels)),
+                    Err(error) if error == EAGAIN => Pass::Superseded,
+                    Err(error) => Self::fail(live, Failure::Snapshot(error), error),
+                }
+            }
             Err(mt7925_setup::Failure::Kernel(error)) if error == EAGAIN => Pass::Superseded,
             Err(mt7925_setup::Failure::Kernel(error)) if error == EBUSY => {
                 Self::retry(live, &update.value)

@@ -108,6 +108,14 @@ impl kernel::Module for ProductionTest {
                     self_managed: true,
                 }),
             );
+            frontend.set_channel(replies::Frequency {
+                khz: 2_412_000,
+                power: 0,
+                flags: replies::FrequencyFlags::DISABLED.union(replies::FrequencyFlags::NO_IR),
+                psd_dbm_mhz: None,
+                dfs_state: None,
+                cac_ms: None,
+            });
             reg.discovery_changed();
             frontend.install_station(reg, id, net.id(), Some(NonZeroU32::MIN))
         })

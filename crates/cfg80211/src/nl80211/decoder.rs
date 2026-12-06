@@ -202,7 +202,11 @@ pub struct AttributeIter<'a> {
 }
 
 impl<'a> AttributeIter<'a> {
-    const fn new(remaining: &'a [u8], offset: usize) -> Self {
+    /// Iterate an untyped attribute stream, including reply payloads that
+    /// do not have an inbound request policy. The offset is relative to
+    /// the original message; callers validate schema and malformed tails.
+    #[must_use = "consume or validate the original attribute stream"]
+    pub const fn new(remaining: &'a [u8], offset: usize) -> Self {
         Self { remaining, offset }
     }
 
