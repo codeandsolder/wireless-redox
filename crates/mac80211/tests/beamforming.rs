@@ -423,17 +423,17 @@ fn refresh_requires_measured_benefit_freshness_and_authority() -> Result<()> {
     };
     let mut policy = Refresh::new(identity(), req.geometry.profile(), Authority::Host, limits)?;
     let demand = Demand {
-        saved_airtime_ns: 20,
-        sounding_airtime_ns: nz(10),
-        deadline_slack_ns: Some(11),
-        coherence_ns: Some(nz(25)),
+        saved_airtime: 20,
+        sounding_airtime: nz(10),
+        deadline_slack: Some(11),
+        coherence: Some(nz(25)),
     };
     assert_eq!(policy.decide(stamp(100), demand)?, Decision::Refresh);
     assert_eq!(
         policy.decide(
             stamp(100),
             Demand {
-                saved_airtime_ns: 10,
+                saved_airtime: 10,
                 ..demand
             }
         )?,
@@ -443,7 +443,7 @@ fn refresh_requires_measured_benefit_freshness_and_authority() -> Result<()> {
         policy.decide(
             stamp(100),
             Demand {
-                deadline_slack_ns: Some(10),
+                deadline_slack: Some(10),
                 ..demand
             }
         )?,
@@ -473,7 +473,7 @@ fn refresh_requires_measured_benefit_freshness_and_authority() -> Result<()> {
     owner.dma_retired(t)?;
     policy.observe(&owner.finish(t)?, stamp(125))?;
     let measurement = policy
-        .measurement(stamp(146), demand.coherence_ns)?
+        .measurement(stamp(146), demand.coherence)?
         .ok_or(Error::State)?;
     assert_eq!(measurement.represented_streams(), Some(1));
     assert_eq!(measurement.average_snr_qdb(0), Some(88));

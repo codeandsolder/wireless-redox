@@ -50,12 +50,12 @@ pub struct Ticket {
 
 impl Ticket {
     /// Exact original incarnation.
-    #[must_use]
+    #[must_use = "match the original incarnation"]
     pub const fn identity(self) -> Identity {
         self.identity
     }
     /// Nonreused serial within the owner incarnation.
-    #[must_use]
+    #[must_use = "match the nonreused transaction serial"]
     pub const fn serial(self) -> NonZeroU64 {
         self.serial
     }
@@ -167,22 +167,22 @@ pub struct Completion<T> {
 
 impl<T: AsRef<[u8]>> Completion<T> {
     /// Original transaction identity.
-    #[must_use]
+    #[must_use = "match the completed transaction"]
     pub const fn ticket(&self) -> Ticket {
         self.ticket
     }
     /// Terminal logical outcome.
-    #[must_use]
+    #[must_use = "handle the terminal logical outcome"]
     pub const fn end(&self) -> End {
         self.end
     }
     /// Original physical status.
-    #[must_use]
+    #[must_use = "inspect the physical completion status"]
     pub const fn status(&self) -> Option<Status> {
         self.status
     }
     /// Original request.
-    #[must_use]
+    #[must_use = "inspect the original sounding request"]
     pub const fn request(&self) -> Request {
         self.request
     }
@@ -206,7 +206,7 @@ impl<T: AsRef<[u8]>> Completion<T> {
     }
 
     /// Return all accepted owners, indexed by remaining-segments field.
-    #[must_use]
+    #[must_use = "return the accepted receive buffer owners"]
     pub fn into_segments(self) -> [Option<T>; SEGMENTS] {
         self.segments
     }

@@ -122,48 +122,48 @@ impl Profile {
     }
 
     /// On-air control family.
-    #[must_use]
+    #[must_use = "select the qualified on-air format"]
     pub const fn format(self) -> Format {
         self.format
     }
     /// Feedback type.
-    #[must_use]
+    #[must_use = "select the qualified feedback type"]
     pub const fn feedback(self) -> Feedback {
         self.feedback
     }
     /// Number of reported spatial streams/matrix columns.
-    #[must_use]
+    #[must_use = "respect the reported spatial stream count"]
     pub const fn columns(self) -> u8 {
         self.columns
     }
     /// Matrix rows; CQI has no matrix and returns zero.
-    #[must_use]
+    #[must_use = "respect the reported matrix dimensions"]
     pub const fn rows(self) -> u8 {
         self.rows
     }
     /// Nominal width in MHz. VHT 160 may be noncontiguous.
-    #[must_use]
+    #[must_use = "use the qualified channel width"]
     pub const fn width_mhz(self) -> u16 {
         20_u16 << self.width
     }
     /// Grouping factor; CQI has no compressed matrix grouping.
-    #[must_use]
+    #[must_use = "use the reported subcarrier grouping"]
     pub const fn grouping(self) -> u8 {
         self.grouping
     }
     /// Exact requested frequency coverage, not an RF-admission decision.
-    #[must_use]
+    #[must_use = "respect the requested frequency coverage"]
     pub const fn coverage(self) -> Coverage {
         self.coverage
     }
     /// Six-bit on-air token; not a lifetime or transport transaction ID.
-    #[must_use]
+    #[must_use = "match the on-air dialog token"]
     pub const fn dialog(self) -> u8 {
         self.dialog
     }
 
     /// Whether two reports describe the same measurement except for dialog token.
-    #[must_use]
+    #[must_use = "validate measurement compatibility"]
     pub fn same_measurement(self, other: Self) -> bool {
         Self {
             dialog: other.dialog,
@@ -172,7 +172,7 @@ impl Profile {
     }
 
     /// Quantization bit widths for phi and psi, absent for CQI.
-    #[must_use]
+    #[must_use = "use the correct angle quantization"]
     pub const fn angle_widths(self) -> Option<(u8, u8)> {
         match (self.feedback, self.codebook) {
             (Feedback::Su, false) => Some((4, 2)),
@@ -184,7 +184,7 @@ impl Profile {
     }
 
     /// Number of phi (and separately psi) angles per subcarrier matrix.
-    #[must_use]
+    #[must_use = "respect the encoded matrix dimensions"]
     pub const fn pairs(self) -> usize {
         let mut col = 0;
         let mut count = 0;
@@ -382,17 +382,17 @@ impl Control {
         })
     }
     /// Report profile.
-    #[must_use]
+    #[must_use = "use the qualified feedback profile"]
     pub const fn profile(self) -> Profile {
         self.profile
     }
     /// Number of remaining segments.
-    #[must_use]
+    #[must_use = "track the remaining segment count"]
     pub const fn remaining(self) -> u8 {
         self.remaining
     }
     /// Whether this is the first report segment.
-    #[must_use]
+    #[must_use = "respect segment ordering"]
     pub const fn first(self) -> bool {
         self.first
     }
@@ -488,27 +488,27 @@ impl Geometry {
     }
 
     /// Original qualified control profile.
-    #[must_use]
+    #[must_use = "use the qualified feedback profile"]
     pub const fn profile(self) -> Profile {
         self.profile
     }
     /// Exact logical report byte length, excluding MIMO control.
-    #[must_use]
+    #[must_use = "validate the logical report length"]
     pub const fn len(self) -> usize {
         self.len
     }
     /// Whether this layout has no data (always false for valid geometry).
-    #[must_use]
+    #[must_use = "inspect the report length"]
     pub const fn is_empty(self) -> bool {
         self.len == 0
     }
     /// Number of matrix subcarriers.
-    #[must_use]
+    #[must_use = "bound matrix indexing"]
     pub const fn matrices(self) -> usize {
         self.matrices
     }
     /// Number of differential-SNR tones or CQI resource units.
-    #[must_use]
+    #[must_use = "bound SNR tone indexing"]
     pub const fn snr_tones(self) -> usize {
         self.snr_tones
     }
@@ -569,7 +569,7 @@ impl<'a> Report<'a> {
     }
 
     /// Qualified report geometry.
-    #[must_use]
+    #[must_use = "respect the qualified report geometry"]
     pub const fn geometry(self) -> Geometry {
         self.geometry
     }
@@ -598,7 +598,7 @@ impl<'a> Report<'a> {
 
     /// Average SNR in quarter-dB units (raw signed octet plus 88).
     /// Values -40 and 215 are saturation limits, not exact estimates.
-    #[must_use]
+    #[must_use = "use the reported SNR evidence"]
     pub fn average_snr_qdb(self, stream: usize) -> Option<i16> {
         let p = self.geometry.profile;
         if stream >= usize::from(p.columns) || p.feedback == Feedback::Cqi {
@@ -608,7 +608,7 @@ impl<'a> Report<'a> {
     }
 
     /// Decode one matrix angle by transmission-order ordinal within a matrix.
-    #[must_use]
+    #[must_use = "use the decoded matrix angle"]
     pub fn angle(self, matrix: usize, mut ordinal: usize) -> Option<Angle> {
         let p = self.geometry.profile;
         let (phi, psi) = p.angle_widths()?;
@@ -638,7 +638,7 @@ impl<'a> Report<'a> {
 
     /// Raw four-bit MU differential SNR code; interpretation is relative to
     /// the average SNR of the corresponding stream.
-    #[must_use]
+    #[must_use = "use the reported differential SNR code"]
     pub fn delta_snr(self, tone: usize, stream: usize) -> Option<u8> {
         let p = self.geometry.profile;
         let columns = usize::from(p.columns);
@@ -652,14 +652,14 @@ impl<'a> Report<'a> {
 
     /// Signed differential SNR in dB. The endpoint codes represent the
     /// quantizer limits, not necessarily the exact physical difference.
-    #[must_use]
+    #[must_use = "use the decoded differential SNR"]
     pub fn delta_snr_db(self, tone: usize, stream: usize) -> Option<i8> {
         let code = self.delta_snr(tone, stream)?;
         Some(i8::from_ne_bytes([code << 4]) >> 4)
     }
 
     /// Raw six-bit CQI SNR code for a resource unit and spatial stream.
-    #[must_use]
+    #[must_use = "use the reported CQI code"]
     pub fn cqi(self, ru: usize, stream: usize) -> Option<u8> {
         let p = self.geometry.profile;
         let columns = usize::from(p.columns);
@@ -671,7 +671,7 @@ impl<'a> Report<'a> {
 
     /// Quantized CQI SNR in dB, with endpoint saturation at -10 and 53.
     /// The six-bit two's-complement code is offset by 22 dB.
-    #[must_use]
+    #[must_use = "use the decoded CQI SNR"]
     pub fn cqi_snr_db(self, ru: usize, stream: usize) -> Option<i8> {
         let code = self.cqi(ru, stream)?;
         Some((i8::from_ne_bytes([code << 2]) >> 2) + 22)

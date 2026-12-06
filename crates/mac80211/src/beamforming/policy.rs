@@ -30,19 +30,19 @@ pub struct Limits {
 
 /// Independently qualified measurements for an upcoming queue/service horizon.
 ///
-/// All airtime values refer to that same horizon and link. No estimate means
+/// All durations are in nanoseconds and refer to that same horizon and link. No estimate means
 /// no speculative refresh recommendation. The caller supplies existing
 /// scheduler/service evidence, not a second rate controller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Demand {
     /// Estimated airtime saved by fresh feedback versus not sounding.
-    pub saved_airtime_ns: u64,
+    pub saved_airtime: u64,
     /// Estimated full sounding exchange cost including feedback.
-    pub sounding_airtime_ns: NonZeroU64,
+    pub sounding_airtime: NonZeroU64,
     /// Time before the earliest queued transmission must be served, if any.
-    pub deadline_slack_ns: Option<u64>,
+    pub deadline_slack: Option<u64>,
     /// Independently measured channel coherence horizon, if available.
-    pub coherence_ns: Option<NonZeroU64>,
+    pub coherence: Option<NonZeroU64>,
 }
 
 /// Advisory next action.
@@ -75,19 +75,19 @@ pub struct Measurement {
 
 impl Measurement {
     /// Feedback profile associated with this measurement.
-    #[must_use]
+    #[must_use = "use the qualified feedback profile"]
     pub const fn profile(self) -> Profile {
         self.profile
     }
 
     /// Conservative age bound begins at sounding submission, not completion.
-    #[must_use]
+    #[must_use = "age the measurement from sounding submission"]
     pub const fn started(self) -> Stamp {
         self.started
     }
 
     /// Average SNR for a reported stream, if this is matrix feedback.
-    #[must_use]
+    #[must_use = "use the measured stream SNR evidence"]
     pub fn average_snr_qdb(self, stream: usize) -> Option<i16> {
         self.average_snr_qdb.get(stream).copied().flatten()
     }
@@ -96,7 +96,7 @@ impl Measurement {
     /// of streams at a caller-qualified SNR floor. The low saturation
     /// code cannot establish a lower bound. This is not a hardware
     /// capability, rate recommendation or MU-compatibility decision.
-    #[must_use]
+    #[must_use = "respect measured spatial stream eligibility"]
     pub fn supports_streams(self, streams: core::num::NonZeroU8, minimum_snr_qdb: i16) -> bool {
         self.represented_streams()
             .is_some_and(|count| streams.get() <= count)
@@ -108,7 +108,7 @@ impl Measurement {
     }
 
     /// Number of columns for which matrix evidence exists, if not CQI-only.
-    #[must_use]
+    #[must_use = "respect the represented matrix stream count"]
     pub const fn represented_streams(self) -> Option<u8> {
         match self.profile.feedback() {
             Feedback::Su | Feedback::Mu => Some(self.profile.columns()),
@@ -239,7 +239,7 @@ impl Refresh {
         if self.authority == Authority::Firmware {
             return Ok(Decision::FirmwareOwned);
         }
-        if self.measurement(now, demand.coherence_ns)?.is_some() {
+        if self.measurement(now, demand.coherence)?.is_some() {
             return Ok(Decision::Fresh);
         }
         if let Some(last) = self.last_finished {
@@ -248,11 +248,11 @@ impl Refresh {
                 return Ok(Decision::Deferred);
             }
         }
-        let cost = demand.sounding_airtime_ns.get();
-        if demand.deadline_slack_ns.is_some_and(|slack| slack <= cost) {
+        let cost = demand.sounding_airtime.get();
+        if demand.deadline_slack.is_some_and(|slack| slack <= cost) {
             return Ok(Decision::TooUrgent);
         }
-        if demand.saved_airtime_ns <= cost {
+        if demand.saved_airtime <= cost {
             return Ok(Decision::NotWorthwhile);
         }
         Ok(Decision::Refresh)
