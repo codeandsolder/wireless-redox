@@ -534,3 +534,6 @@ fn scoped_gate_preserves_packet_and_fences_revoked_authority() -> Test {
 
 #[path = "runtime/ap.rs"]
 mod ap;
+
+#[path = "runtime/mode.rs"]
+mod mode;

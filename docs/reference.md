@@ -1462,3 +1462,35 @@ original iterator transcript, original first-match MLD callback and all
 256 operating classes, including truncated group geometry. Focused native
 tests separately cover the stricter ambiguity/outer-IE checks and disabled
 link flags. Run `scripts/rnr-parity.sh ARCHIVE SCRATCH TARGET COMPILER...`.
+
+### SMPS and operating-mode transition ownership
+
+`scripts/smps-parity.sh ARCHIVE SCRATCH TARGET COMPILER [ARGS...]`
+extracts the pinned mac80211 HT SMPS transmit and receive switches,
+nl80211 mode conversion, managed automatic policy, VHT operating-mode
+handler, receive-chain context aggregation and HE OMI prepare/finalize
+functions. It compares 46,935 transcript lines, including every VHT
+operating-mode byte against the reference capability/current-mode cases
+(the VHT oracle compares the operating-mode fields before RF clipping).
+The HE comparison exercises bandwidth transition ordering, not a Linux
+HE A-Control parser; Rust tests separately exhaust the normalized 12-bit
+HE OM information field.
+
+The shared authority retains distinct requested, acknowledged advertised
+and applied modes, with an owner incarnation and per-operation generation.
+Widen physical capacity before advertising, retain the union until an
+acknowledged notification and completed TXOP where required, and narrow
+only afterwards. An uncertain publication or chain completion requires a
+real producer fence; a definite unsent notification can be rolled back.
+Physical chain requirements are supplied by width-specific PHY profiles
+rather than equating chain counts with advertised NSS.
+
+The station mode gate consumes the live MLME association, inventory and
+RF grant, existing MLD residency/conflict and directional TTLM evidence,
+actual wake (including host-owned TWT service evidence), and scheduler
+service constraints. Rebuild under the same serialization immediately
+before publication; mode selection is not a packet or RF permit. The
+adapter must supply qualified HE A-Control extraction/transmission, actual
+chain programming and acknowledgement/TXOP evidence, and apply the
+resulting rate/RTS/UL restrictions through the original owners. Do not
+advertise unsupported capabilities based on the shared policy alone.
