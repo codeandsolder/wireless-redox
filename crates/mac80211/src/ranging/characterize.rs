@@ -111,6 +111,11 @@ pub fn characterize(
     let first = observations.first().ok_or(Error::InsufficientEvidence)?;
     let first_id = first.measured.exchange().id();
     let keys = (*first.measured.exchange().timestamps()).map(Timestamp::key);
+    let counters = first
+        .measured
+        .exchange()
+        .timestamps()
+        .map(|timestamp| timestamp.observation().counter);
     let work = scratch
         .get_mut(..observations.len())
         .ok_or(Error::InsufficientEvidence)?;
@@ -124,6 +129,10 @@ pub fn characterize(
             || id.peer_radio != first_id.peer_radio
             || id.channel_generation != first_id.channel_generation
             || (*exchange.timestamps()).map(Timestamp::key) != keys
+            || exchange
+                .timestamps()
+                .map(|timestamp| timestamp.observation().counter)
+                != counters
         {
             return Err(Error::Identity);
         }

@@ -139,6 +139,28 @@ pub enum Preamble {
     Dmg,
 }
 
+/// Physical training-field format, not a firmware selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LtfFormat {
+    /// Legacy, HT or VHT training field.
+    Legacy,
+    /// HE/EHT 1x training field.
+    OneX,
+    /// HE/EHT 2x training field.
+    TwoX,
+    /// HE/EHT 4x training field.
+    FourX,
+}
+
+/// Qualified training-field configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ltf {
+    /// Actual physical format.
+    pub format: LtfFormat,
+    /// Actual repetition count, not the encoded wire value.
+    pub repetitions: NonZeroU8,
+}
+
 /// Distinct calibrated correction contributions, in physical ps. Raw
 /// firmware coefficient units must be decoded by the qualified adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -205,7 +227,7 @@ impl Stages {
     }
 
     /// Whether a stage belongs to this explicitly required set.
-    #[must_use]
+    #[must_use = "check the required correction stage"]
     pub const fn contains(self, stage: Stage) -> bool {
         self.0 & stage.bit() != 0
     }
@@ -219,6 +241,8 @@ pub struct CalibrationKey {
     pub radio: Radio,
     /// Board/caldata identity (not a globally shared vendor coefficient table).
     pub board: NonZeroU64,
+    /// Physical PHY/path incarnation within this radio.
+    pub phy: NonZeroU64,
     /// Calibration generation within this board and device incarnation.
     pub generation: NonZeroU64,
     /// Physical TX or RX direction.
@@ -229,8 +253,8 @@ pub struct CalibrationKey {
     pub channel: ChannelPath,
     /// Actual preamble family.
     pub preamble: Preamble,
-    /// Actual LTF repetition count, when applicable and known.
-    pub ltf_repetitions: Option<NonZeroU8>,
+    /// Actual training-field configuration, when established.
+    pub ltf: Option<Ltf>,
     /// Measurement mode and security provenance.
     pub mode: Mode,
     /// Measured temperature in millidegrees Celsius, if available.
@@ -242,10 +266,12 @@ pub struct CalibrationKey {
 impl CalibrationKey {
     /// Check path geometry and consistency of required temperature evidence.
     /// # Errors
-    /// Invalid channel geometry or temperature-dependent path without temperature.
+    /// Invalid channel geometry or missing required temperature/LTF evidence.
     pub fn validate(self) -> Result<()> {
         self.channel.validate()?;
-        if self.stages.contains(Stage::Temperature) && self.temperature_mc.is_none() {
+        if (self.stages.contains(Stage::Temperature) && self.temperature_mc.is_none())
+            || (self.stages.contains(Stage::Ltf) && self.ltf.is_none())
+        {
             return Err(Error::Calibration);
         }
         Ok(())
@@ -260,6 +286,22 @@ pub struct Contribution {
     pub stage: Stage,
     /// Additive signed correction bounds in ps.
     pub correction_ps: Bounds,
+}
+
+impl Contribution {
+    /// Convert qualified signed high-level 100-ps additive correction bounds.
+    /// Raw PHY coefficient encodings must be decoded separately.
+    /// # Errors
+    /// Reversed bounds or conversion overflow.
+    pub fn from_100ps(stage: Stage, lower_units: i64, upper_units: i64) -> Result<Self> {
+        Ok(Self {
+            stage,
+            correction_ps: Bounds::from_wide(
+                i128::from(lower_units) * 100,
+                i128::from(upper_units) * 100,
+            )?,
+        })
+    }
 }
 
 /// Borrowed complete calibration and its conservative signed sum.
@@ -299,19 +341,19 @@ impl<'a> Calibration<'a> {
     }
 
     /// Exact calibrated physical context.
-    #[must_use]
+    #[must_use = "retain the exact calibration context"]
     pub const fn key(self) -> CalibrationKey {
         self.key
     }
 
     /// Original individual correction evidence.
-    #[must_use]
+    #[must_use = "retain individual calibrated contributions"]
     pub const fn contributions(self) -> &'a [Contribution] {
         self.contributions
     }
 
     /// Sum of additive correction intervals.
-    #[must_use]
+    #[must_use = "retain the full calibrated correction interval"]
     pub const fn total_ps(self) -> Bounds {
         self.total_ps
     }

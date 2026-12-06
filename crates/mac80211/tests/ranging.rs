@@ -59,12 +59,13 @@ fn key(owner: Radio, direction: Direction) -> Result<CalibrationKey> {
     Ok(CalibrationKey {
         radio: owner,
         board: owner.device,
+        phy: owner.radio,
         generation: nz(7),
         direction,
         chains: nz(3),
         channel: channel(),
         preamble: Preamble::He,
-        ltf_repetitions: None,
+        ltf: None,
         mode: Mode::NonTriggerBased { secure: true },
         temperature_mc: Some(31_000),
         stages: Stages::new(&[Stage::Base, Stage::Chain])?,
@@ -152,7 +153,7 @@ impl Fixture {
         }
     }
 
-    fn set_key(&mut self, index: usize, key: CalibrationKey) {
+    const fn set_key(&mut self, index: usize, key: CalibrationKey) {
         self.keys[index] = key;
         self.observations[index].state = ReportState::FirmwareCorrected {
             key,
@@ -476,7 +477,7 @@ fn host_correction_is_borrowed_and_firmware_cannot_be_corrected_twice() -> Resul
     assert_eq!(qualified.applied(), Applied::Host(&calibration));
     assert!(core::ptr::eq(
         qualified.observation(),
-        &fixture.observations[0]
+        &raw const fixture.observations[0]
     ));
     assert_eq!(qualified.offset_ps(), Bounds::new(-360, -235)?);
     let [_, b, c, d] = &fixture.observations;
@@ -584,7 +585,7 @@ fn qualcomm_fine_conversion_exhaustive_and_cycle_reciprocal_oracle() -> Result<(
         assert!(bounds.upper() * 32 >= exact_numerator);
         assert!(bounds.upper() - bounds.lower() <= 1);
     }
-    let mut rng = 0x8021_1a_u32;
+    let mut rng = 0x0080_211a_u32;
     for cycles in [0, 1, 2, 3, 0x7fff_ffff, u32::MAX - 1, u32::MAX]
         .into_iter()
         .chain((0..100_000).map(|_| {
@@ -697,5 +698,105 @@ fn reference_characterization_rejects_recalibration_and_retune() -> Result<()> {
         characterize(&observations, &mut scratch, min, 10, Bounds::point(0)),
         Err(Error::Identity),
     );
+    Ok(())
+}
+
+#[test]
+fn training_field_and_high_level_calibration_units() -> Result<()> {
+    let mut k = key(radio(1), Direction::Tx)?;
+    k.stages = Stages::new(&[Stage::Base, Stage::Ltf])?;
+    assert_eq!(k.validate(), Err(Error::Calibration));
+    k.ltf = Some(Ltf {
+        format: LtfFormat::FourX,
+        repetitions: core::num::NonZeroU8::new(2).ok_or(Error::Invalid)?,
+    });
+    k.validate()?;
+    let contributions = [
+        Contribution::from_100ps(Stage::Base, -9, -8)?,
+        Contribution::from_100ps(Stage::Ltf, 1, 2)?,
+    ];
+    let cal = Calibration::new(k, &contributions)?;
+    assert_eq!(cal.total_ps(), Bounds::new(-800, -600)?);
+    assert_eq!(
+        Contribution::from_100ps(Stage::Base, i64::MAX, i64::MAX),
+        Err(Error::Overflow),
+    );
+    assert_eq!(
+        Contribution::from_100ps(Stage::Base, 1, -1),
+        Err(Error::Invalid),
+    );
+    Ok(())
+}
+
+#[test]
+fn reference_characterization_rejects_reincarnated_clock() -> Result<()> {
+    let a = Fixture::new([0, 0, 20, 30])?;
+    let mut b = Fixture::with_counters(
+        [0, 0, 20, 30],
+        Counter::new(domain(radio(1), 81, 10_000_000_000), 48, 0)?,
+        Counter::new(domain(radio(2), 82, 10_000_000_000), 48, 0)?,
+    )?;
+    b.set_measurement(99);
+    let ea = a.exchange()?;
+    let eb = b.exchange()?;
+    let ma = ea.measure(nz(100_000))?;
+    let mb = eb.measure(nz(100_000))?;
+    let observations = [
+        ReferenceObservation {
+            measured: &ma,
+            reference: nz(1),
+            reference_rtt_ps: Bounds::point(1_000),
+        },
+        ReferenceObservation {
+            measured: &mb,
+            reference: nz(2),
+            reference_rtt_ps: Bounds::point(1_000),
+        },
+    ];
+    let mut scratch = [ReferenceScratch::EMPTY; 2];
+    assert_eq!(
+        characterize(
+            &observations,
+            &mut scratch,
+            NonZeroUsize::MIN,
+            10,
+            Bounds::point(0)
+        ),
+        Err(Error::Identity),
+    );
+    Ok(())
+}
+
+#[test]
+fn modular_duration_matches_independent_rational_oracle() -> Result<()> {
+    let mut rng = 0x0080_211a_0055_4321_u64;
+    for _ in 0..10_000 {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let bits = u8::try_from(16 + rng % 17).map_err(|_| Error::Overflow)?;
+        let hz = 1_000_000 + (rng >> 17) % 10_000_000_000;
+        let error = u32::try_from((rng >> 32) % 100_000).map_err(|_| Error::Overflow)?;
+        let mask = (1_u64 << bits) - 1;
+        let delta = rng % 1000;
+        let start = mask - (rng >> 48) % 512;
+        let end = (start + delta) & mask;
+        let numerator = u128::from(delta) * 1_000_000_000_000_000_000_000;
+        let low_div = u128::from(hz) * (1_000_000_000 + u128::from(error));
+        let high_div = u128::from(hz) * (1_000_000_000 - u128::from(error));
+        let half_numerator = u128::from(1_u64 << (bits - 1)) * 1_000_000_000_000_000_000_000;
+        let horizon =
+            u64::try_from(half_numerator.div_ceil(low_div) - 1).map_err(|_| Error::Overflow)?;
+        let fixture = Fixture::with_counters(
+            [start, 10, 10, end],
+            Counter::new(domain(radio(1), 21, hz), bits, error)?,
+            Counter::new(domain(radio(2), 22, hz), bits, error)?,
+        )?;
+        let exchange = fixture.exchange()?;
+        let measured = exchange.measure(nz(horizon))?;
+        let expected = Bounds::new(
+            i64::try_from(numerator / low_div).map_err(|_| Error::Overflow)?,
+            i64::try_from(numerator.div_ceil(high_div)).map_err(|_| Error::Overflow)?,
+        )?;
+        assert_eq!(measured.rtt_ps(), expected);
+    }
     Ok(())
 }

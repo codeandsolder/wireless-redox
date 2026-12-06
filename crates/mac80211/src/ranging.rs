@@ -17,7 +17,8 @@ use crate::{
 };
 
 pub use calibration::{
-    Calibration, CalibrationKey, ChannelPath, Contribution, Mode, Preamble, Stage, Stages, Width,
+    Calibration, CalibrationKey, ChannelPath, Contribution, Ltf, LtfFormat, Mode, Preamble, Stage,
+    Stages, Width,
 };
 pub use characterize::{Characterization, ReferenceObservation, ReferenceScratch, characterize};
 
@@ -52,7 +53,7 @@ pub struct Bounds {
 
 impl Bounds {
     /// Exact point without additional uncertainty.
-    #[must_use]
+    #[must_use = "retain the constructed exact uncertainty interval"]
     pub const fn point(value: i64) -> Self {
         Self {
             lo: value,
@@ -71,19 +72,19 @@ impl Bounds {
     }
 
     /// Inclusive lower endpoint.
-    #[must_use]
+    #[must_use = "use the conservative lower endpoint"]
     pub const fn lower(self) -> i64 {
         self.lo
     }
 
     /// Inclusive upper endpoint.
-    #[must_use]
+    #[must_use = "use the conservative upper endpoint"]
     pub const fn upper(self) -> i64 {
         self.hi
     }
 
     /// Midpoint, rounded toward zero.
-    #[must_use]
+    #[must_use = "retain the computed interval midpoint"]
     pub const fn midpoint(self) -> i64 {
         i64::midpoint(self.lo, self.hi)
     }
@@ -139,13 +140,13 @@ impl Counter {
     }
 
     /// Original qualified clock domain.
-    #[must_use]
+    #[must_use = "retain the original clock incarnation"]
     pub const fn domain(self) -> Domain {
         self.domain
     }
 
     /// Native counter width.
-    #[must_use]
+    #[must_use = "retain the source counter width"]
     pub const fn bits(self) -> u8 {
         self.bits
     }
@@ -173,10 +174,10 @@ impl Counter {
             return Err(Error::Identity);
         }
         let half = 1_u64 << (self.bits - 1);
-        let ticks = end.ticks.wrapping_sub(start.ticks) & self.mask();
-        if ticks >= half {
-            return Err(Error::Ambiguous);
-        }
+        let mut extension =
+            crate::clock_correlation::Counter::new(start, self.bits).map_err(|_| Error::Invalid)?;
+        let extended = extension.observe(end.ticks).map_err(|_| Error::Ambiguous)?;
+        let ticks = extended.ticks.wrapping_sub(start.ticks);
         // Physical frequency is nominal * (1 +/- ppb / 1e9). Use outward
         // rounding of the rational bounds and no compiler-runtime u128 division.
         let numerator = u128::from(ticks) * 1_000_000_000_000;
@@ -432,10 +433,10 @@ impl<'a> Timestamp<'a> {
             return Err(Error::Identity);
         }
         key.validate()?;
-        let offset = observation.uncertainty_ps.add(observation.fine.offset()?)?;
-        let (applied, offset_ps) = match (&observation.state, calibration) {
+        let fine = observation.fine.offset()?;
+        let (applied, group) = match (&observation.state, calibration) {
             (ReportState::Raw, Some(cal)) if cal.key() == *key => {
-                (Applied::Host(cal), offset.add(cal.total_ps())?)
+                (Applied::Host(cal), cal.total_ps())
             }
             (
                 ReportState::FirmwareCorrected {
@@ -449,10 +450,15 @@ impl<'a> Timestamp<'a> {
                 }) {
                     return Err(Error::Identity);
                 }
-                (Applied::Firmware, offset)
+                (Applied::Firmware, Bounds::point(0))
             }
             _ => return Err(Error::Calibration),
         };
+        let uncertainty = observation.uncertainty_ps;
+        let offset_ps = Bounds::from_wide(
+            i128::from(uncertainty.lo) + i128::from(fine.lo) + i128::from(group.lo),
+            i128::from(uncertainty.hi) + i128::from(fine.hi) + i128::from(group.hi),
+        )?;
         Ok(Self {
             observation,
             key,
@@ -462,25 +468,25 @@ impl<'a> Timestamp<'a> {
     }
 
     /// Original report, even when host calibration was applied.
-    #[must_use]
+    #[must_use = "retain the original measurement provenance"]
     pub const fn observation(self) -> &'a Observation {
         self.observation
     }
 
     /// Actual calibration context.
-    #[must_use]
+    #[must_use = "retain the exact calibration context"]
     pub const fn key(self) -> &'a CalibrationKey {
         self.key
     }
 
     /// Original correction provenance.
-    #[must_use]
+    #[must_use = "distinguish host and firmware correction provenance"]
     pub const fn applied(self) -> Applied<'a> {
         self.applied
     }
 
     /// Total signed host adjustment and measurement uncertainty.
-    #[must_use]
+    #[must_use = "retain the total signed correction and uncertainty"]
     pub const fn offset_ps(self) -> Bounds {
         self.offset_ps
     }
@@ -512,7 +518,7 @@ impl<'a> Timestamp<'a> {
 fn same_frame(tx: &CalibrationKey, rx: &CalibrationKey) -> bool {
     tx.mode == rx.mode
         && tx.preamble == rx.preamble
-        && tx.ltf_repetitions == rx.ltf_repetitions
+        && tx.ltf == rx.ltf
         && tx.channel.packet == rx.channel.packet
         && tx.channel.packet_center_khz == rx.channel.packet_center_khz
 }
@@ -582,13 +588,13 @@ impl<'a> Exchange<'a> {
     }
 
     /// Original exchange identity.
-    #[must_use]
+    #[must_use = "retain the unique exchange identity"]
     pub const fn id(&self) -> ExchangeId {
         self.id
     }
 
     /// All original qualified reports in T1, T2, T3, T4 order.
-    #[must_use]
+    #[must_use = "retain the qualified timestamp quartet"]
     pub const fn timestamps(&self) -> &[Timestamp<'a>; 4] {
         &self.timestamps
     }
@@ -619,13 +625,13 @@ pub struct DistanceMm {
 
 impl DistanceMm {
     /// Inclusive lower range bound in mm.
-    #[must_use]
+    #[must_use = "use the conservative lower endpoint"]
     pub const fn lower(self) -> i64 {
         self.lo
     }
 
     /// Inclusive upper range bound in mm.
-    #[must_use]
+    #[must_use = "use the conservative upper endpoint"]
     pub const fn upper(self) -> i64 {
         self.hi
     }
@@ -642,25 +648,25 @@ pub struct Measurement<'a> {
 
 impl<'a> Measurement<'a> {
     /// Original four timestamps and identity.
-    #[must_use]
+    #[must_use = "retain the original exchange provenance"]
     pub const fn exchange(&self) -> &'a Exchange<'a> {
         self.exchange
     }
 
     /// Responder elapsed duration in ps.
-    #[must_use]
+    #[must_use = "retain the responder duration bounds"]
     pub const fn responder_ps(&self) -> Bounds {
         self.responder
     }
 
     /// Initiator turnaround duration in ps.
-    #[must_use]
+    #[must_use = "retain the initiator duration bounds"]
     pub const fn initiator_ps(&self) -> Bounds {
         self.initiator
     }
 
     /// Signed RTT including propagated bounded uncertainty in ps.
-    #[must_use]
+    #[must_use = "retain the signed round-trip time bounds"]
     pub const fn rtt_ps(&self) -> Bounds {
         self.rtt_ps
     }
@@ -691,14 +697,14 @@ impl<'a> Measurement<'a> {
 ///
 /// This is not a claim that another chipset uses this counter or that
 /// the actual oscillator is exact. Do not use absolute floors to unwrap.
-#[must_use]
+#[must_use = "use the converted nominal firmware timestamp"]
 pub const fn qualcomm_nominal_ps(cycles: u32) -> u64 {
     cycles as u64 * 3125 / 3
 }
 
 /// Stock Qualcomm signed fine correction, truncated toward zero as observed
 /// in PD2 d007c7bc..d007c7d4. The descriptor sentinel is not a zero correction.
-#[must_use]
+#[must_use = "handle the invalid descriptor sentinel or converted fine correction"]
 pub const fn qualcomm_fine_reported_ps(raw: i16) -> Option<i64> {
     if raw == i16::MIN {
         None
