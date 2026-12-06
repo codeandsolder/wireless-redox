@@ -143,7 +143,7 @@ sudo -n nmcli connection modify --temporary id "$profile" connection.autoconnect
 sudo -n nmcli device wifi rescan ifname wlp2s0 ssid Wave7-MLO-Lab
 for attempt in {1..15}; do
     scan=$(sudo -n nmcli -t -e no -f BSSID,FREQ,SSID,SECURITY device wifi list ifname wlp2s0 --rescan no)
-    printf '%s\n' "$scan"
+    grep -Fi "$bssid:" <<<"$scan" || true
     if grep -Fqi "$bssid:5975 MHz:" <<<"$scan"; then break; fi
     sleep 2
 done

@@ -141,7 +141,7 @@ REMOTE
 iw dev "$1" link
 REMOTE
     rg -qi "^Connected to ${bssid}[[:space:]]" "$dir/client-link" || die "Station not associated to expected BSSID"
-    rg -q "^[[:space:]]*freq: $freq$" "$dir/client-link" || die "Station frequency changed"
+    rg -q "^[[:space:]]*freq: ${freq}(\\.0+)?$" "$dir/client-link" || die "Station frequency changed"
     ! rg -qi 'MLD with links:|^[[:space:]]*(- )?link ID[[:space:]]' "$dir/client-link" || die "MLO association is not a single-link baseline"
     wave "$ap" "$peer" >"$dir/ap-peer" <<'REMOTE'
 iw dev "$1" station get "$2"
