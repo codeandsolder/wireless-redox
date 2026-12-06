@@ -841,3 +841,34 @@ mod profile_check {
     #[used]
     static DROP_CHILD: fn(Child) = core::mem::drop;
 }
+
+mod native_interface_check {
+    use super::{
+        lifecycle_check::Diagnostic,
+        mt7925_driver::Port,
+        mt7925_interface::{NativeInstall, NativeInterface},
+    };
+    use kernel::{prelude::*, sync::Arc};
+    use wireless_cfg80211::inventory::{InterfaceId, Namespace, Profile, Registry};
+    use wireless_mt7925::{session::Epoch, tx_admission::InterfaceRoute};
+    type Interface = NativeInterface<Diagnostic>;
+
+    #[used]
+    static PREPARE: fn(
+        &Registry<'_, Profile<'static>>,
+        Namespace,
+        InterfaceId,
+        Epoch,
+    ) -> Result<NativeInstall> = NativeInstall::prepare::<Profile<'static>>;
+    #[used]
+    static INSTALL: fn(Arc<Port<Diagnostic>>, NativeInstall) -> Result<Interface> =
+        Interface::install;
+    #[used]
+    static ROUTE: fn(&Interface) -> Result<InterfaceRoute> = Interface::data_route;
+    #[used]
+    static CLOSE: fn(&Interface) = Interface::close_capture;
+    #[used]
+    static RETIRE: unsafe fn(&mut Interface) -> Result = Interface::retire_after_host_join;
+    #[used]
+    static FENCE: unsafe fn(&mut Interface) -> Result = Interface::release_after_fence;
+}
