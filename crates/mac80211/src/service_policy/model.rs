@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Explicit units, evidence and conservative admission arithmetic.
 
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroU128};
 use wireless_ieee80211::qos::Tid;
 
-use crate::telemetry::{Clock, Stamp};
+use crate::{
+    telemetry::{Clock, Stamp},
+    wide_math,
+};
 
 /// Microseconds of airtime per second (one fully occupied contention domain).
 pub const AIRTIME_PER_SECOND: u32 = 1_000_000;
-const NANOS_PER_SECOND: u128 = 1_000_000_000;
-const PERMILLE: u128 = 1000;
+const NANOS_PER_SECOND: NonZeroU128 = NonZeroU128::MIN.saturating_add(999_999_999);
+const PERMILLE: NonZeroU128 = NonZeroU128::MIN.saturating_add(999);
 
 /// One qualified shared airtime resource.
 ///
@@ -182,18 +185,22 @@ impl Observation {
             return None;
         }
         let interval_ns = self.interval_ns()?;
-        let ns = u128::from(interval_ns);
+        let ns = NonZeroU128::new(u128::from(interval_ns))?;
         Some(Window {
             end: self.end,
             interval_ns,
             airtime_us: self.airtime_us,
             metrics: Metrics {
                 goodput_bps: self.acked_bytes.and_then(|bytes| {
-                    u64::try_from(u128::from(bytes) * 8 * NANOS_PER_SECOND / ns).ok()
+                    u64::try_from(wide_math::div(
+                        u128::from(bytes) * 8 * NANOS_PER_SECOND.get(),
+                        ns,
+                    ))
+                    .ok()
                 }),
-                airtime_us_per_second: self
-                    .airtime_us
-                    .and_then(|us| u32::try_from(u128::from(us) * NANOS_PER_SECOND / ns).ok()),
+                airtime_us_per_second: self.airtime_us.and_then(|us| {
+                    u32::try_from(wide_math::div(u128::from(us) * NANOS_PER_SECOND.get(), ns)).ok()
+                }),
                 queued_bytes: self.queued_bytes,
                 oldest_us: self
                     .oldest
@@ -261,16 +268,19 @@ impl RateEvidence {
     // Required share rounded upward from acknowledged payload per measured
     // airtime, including explicit rate margin. Saturation is known overload.
     pub(super) fn share(self, demand: NonZeroU64, policy: Policy) -> u64 {
-        let bits = u128::from(self.acked_bytes.get()) * 8;
+        let bits =
+            NonZeroU128::from(self.acked_bytes).saturating_mul(NonZeroU128::MIN.saturating_add(7));
         let us = u128::from(self.airtime_us.get());
         let scaled = (u128::from(demand.get()) * us)
-            .saturating_mul(PERMILLE + u128::from(policy.margin_permille));
-        u64::try_from(scaled.div_ceil(bits * PERMILLE)).unwrap_or(u64::MAX)
+            .saturating_mul(PERMILLE.get() + u128::from(policy.margin_permille));
+        u64::try_from(wide_math::ceil(scaled, bits.saturating_mul(PERMILLE))).unwrap_or(u64::MAX)
     }
 
     fn burst(self, bytes: NonZeroU32) -> u128 {
-        (u128::from(bytes.get()) * u128::from(self.airtime_us.get()))
-            .div_ceil(u128::from(self.acked_bytes.get()))
+        wide_math::ceil(
+            u128::from(bytes.get()) * u128::from(self.airtime_us.get()),
+            NonZeroU128::from(self.acked_bytes),
+        )
     }
 }
 
@@ -374,8 +384,14 @@ pub struct Advice {
 }
 
 fn ratio(value: u64, target: NonZeroU32) -> u16 {
-    u16::try_from((u128::from(value) * PERMILLE / u128::from(target.get())).min(PERMILLE))
-        .unwrap_or(1000)
+    u16::try_from(
+        wide_math::div(
+            u128::from(value) * PERMILLE.get(),
+            NonZeroU128::from(target),
+        )
+        .min(PERMILLE.get()),
+    )
+    .unwrap_or(1000)
 }
 
 pub(super) fn urgency(metrics: Metrics, targets: Targets) -> u16 {
@@ -394,13 +410,14 @@ pub(super) fn urgency(metrics: Metrics, targets: Targets) -> u16 {
         .zip(targets.interval_us)
         .map_or(0, |((gap, age), target)| ratio(gap.min(age), target));
     let deficit = metrics.goodput_bps.map_or(0, |actual| {
-        let target = targets.minimum_bps;
-        if target == 0 {
-            0
-        } else {
-            u16::try_from(u128::from(target.saturating_sub(actual)) * PERMILLE / u128::from(target))
-                .unwrap_or(1000)
-        }
+        let Some(target) = NonZeroU64::new(targets.minimum_bps) else {
+            return 0;
+        };
+        u16::try_from(wide_math::div(
+            u128::from(target.get().saturating_sub(actual)) * PERMILLE.get(),
+            NonZeroU128::from(target),
+        ))
+        .unwrap_or(1000)
     });
     age.max(gap).max(deficit)
 }
@@ -416,12 +433,17 @@ pub(super) fn boost(
     let Some(used) = window.airtime_us else {
         return 0;
     };
-    let allowed = (u128::from(share) * u128::from(window.interval_ns) / NANOS_PER_SECOND)
-        .saturating_sub(u128::from(used));
+    let allowed = wide_math::div(
+        u128::from(share) * u128::from(window.interval_ns),
+        NANOS_PER_SECOND,
+    )
+    .saturating_sub(u128::from(used));
     let burst = targets
         .burst_bytes
         .map_or(u128::MAX, |bytes| rate.burst(bytes));
-    let scaled =
-        allowed.min(burst).min(u128::from(policy.max_boost_us())) * u128::from(urgency) / PERMILLE;
+    let scaled = wide_math::div(
+        allowed.min(burst).min(u128::from(policy.max_boost_us())) * u128::from(urgency),
+        PERMILLE,
+    );
     u32::try_from(scaled).unwrap_or_else(|_| policy.max_boost_us())
 }
