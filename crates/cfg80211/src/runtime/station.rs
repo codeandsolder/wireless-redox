@@ -6,7 +6,9 @@
 //! grant or a numeric radio/link index is never sufficient authorization.
 
 mod gate;
+mod mode;
 pub use gate::{Gate, Rejected, TxLink};
+pub use mode::{ModeEvidence, ModeGate, ModeSelection, MultiLink, Wake};
 
 use core::ops::DerefMut;
 use wireless_mac80211::{

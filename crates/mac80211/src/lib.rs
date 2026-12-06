@@ -17,6 +17,7 @@ pub mod rate_quality;
 pub mod reorder;
 pub mod runtime;
 pub mod service_policy;
+pub mod smps;
 
 pub mod rx_assembly;
 pub mod rx_ba;
