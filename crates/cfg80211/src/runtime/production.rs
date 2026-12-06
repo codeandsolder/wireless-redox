@@ -71,16 +71,78 @@ pub enum Accepted<W> {
 /// A checked command passed to its single original native owner.
 pub struct Reservation<'a, 'b, B> {
     /// Exact checked command; all borrowed fields expire on return.
-    pub command: Command<'a>,
+    command: Command<'a>,
+    payload: &'a [u8],
     /// Original transport facts for retaining an asynchronous request.
-    pub transport: Transport,
+    transport: Transport,
     /// Original immutable owned buffer, if needed by the actual owner.
-    pub retained: &'b mut Option<B>,
+    retained: &'b mut Option<B>,
     /// Decoder scratch for the existing runtime connection/scan owners.
     pub index: &'b mut [u32; INDEX_LEN],
     /// Private response buffer, encoded with the actual transport alignment.
     pub output: replies::Encoding<'b>,
 }
+impl<'a, B> Reservation<'a, '_, B> {
+    /// Borrow the exact decoded operation.
+    #[must_use = "dispatch the original qualified operation"]
+    pub const fn command(&self) -> &Command<'a> {
+        &self.command
+    }
+
+    /// Trusted sender context and transport facts.
+    #[must_use = "retain the original sender and namespace"]
+    pub const fn transport(&self) -> Transport {
+        self.transport
+    }
+
+    /// Transfer the exact immutable original request allocation, if retained.
+    /// Only call after successfully reserving its receiving owner.
+    #[must_use = "join the original accepted request with its terminal owner"]
+    pub const fn take_buffer(&mut self) -> Option<B> {
+        self.retained.take()
+    }
+}
+
+impl<B: AsRef<[u8]>> Reservation<'_, '_, B> {
+    /// Return the original request after a downstream native owner refused
+    /// admission. Retire the unused allocation outside shared serialization.
+    /// # Errors
+    /// The slot is occupied or the supplied bytes are not the original.
+    pub fn restore_buffer(&mut self, buffer: B) -> core::result::Result<(), (Error, B)> {
+        if self.retained.is_some() || buffer.as_ref() != self.payload {
+            return Err((Error::INVALID, buffer));
+        }
+        *self.retained = Some(buffer);
+        Ok(())
+    }
+
+    /// Move the original checked connection request into the existing MLME
+    /// request owner without repeating dispatch or copying credentials.
+    /// # Errors
+    /// Wrong command or no retained allocation.
+    pub fn connection_request(&mut self) -> Result<super::connection::Request<B>> {
+        super::connection::Request::from_checked(self.retained, self.transport, &self.command)
+    }
+
+    /// Move the original checked scan request and caller-owned frequency
+    /// storage into the existing scan plan. On rejection neither moves.
+    /// # Errors
+    /// Wrong command, missing resources or insufficient qualified channels.
+    pub fn scan_plan<F: AsRef<[u32]> + AsMut<[u32]>>(
+        &mut self,
+        frequencies: &mut Option<F>,
+        policy: &impl Policy,
+    ) -> Result<super::scan::Plan<B, F>> {
+        super::scan::Plan::from_checked(
+            self.retained,
+            frequencies,
+            self.transport,
+            &self.command,
+            policy,
+        )
+    }
+}
+
 impl<B> core::fmt::Debug for Reservation<'_, '_, B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Reservation")
@@ -197,6 +259,40 @@ impl<F> DeviceSlot<F> {
     pub const EMPTY: Self = Self(None);
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Purpose {
+    Dispatch,
+    Event,
+}
+
+/// Whether a notification arises from live admission or joins a closing
+/// producer. Terminal notifications remain possible after ingress closes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventPhase {
+    /// Newly admitted event from a live registration.
+    Live,
+    /// Original retained terminal event, including while closing.
+    Terminal,
+}
+
+/// An encoded event and its exact original owner receipt. The caller
+/// keeps the output allocation until physical delivery has returned.
+#[derive(Debug)]
+#[must_use = "deliver or cancel this event and join its original receipt"]
+pub struct EventWork<R> {
+    ticket: Ticket,
+    event: replies::Event,
+    receipt: R,
+}
+
+impl<R> EventWork<R> {
+    /// Original encoded payload extent and qualified destination.
+    #[must_use = "publish only the original encoded event"]
+    pub const fn event(&self) -> replies::Event {
+        self.event
+    }
+}
+
 /// Exact command execution identity. The actual firmware/packet receipts
 /// belong to the frontend; this ticket fences dispatch work and teardown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -205,6 +301,7 @@ pub struct Ticket {
     serial: NonZeroU64,
     slot: usize,
     destination: Destination,
+    purpose: Purpose,
 }
 
 impl Ticket {
@@ -481,7 +578,7 @@ where
     ) -> Result<T> {
         self.open()?;
         let device = self.device_mut(id)?;
-        if device.phase != Phase::Live || registry.wiphy_closing(id) {
+        if device.phase != Phase::Live || !registry.wiphy_live(id) {
             return Err(Error::NO_DEVICE);
         }
         let result = operation(&mut device.frontend, registry);
@@ -503,6 +600,88 @@ where
             return Err(Error::NO_DEVICE);
         }
         let result = operation(&mut device.frontend, registry);
+        Ok(result)
+    }
+
+    fn next_ticket(&mut self, destination: Destination, purpose: Purpose) -> Result<Ticket> {
+        let slot = self
+            .flights
+            .iter()
+            .position(|w| w.0.is_none())
+            .ok_or(Error::BUSY)?;
+        let serial = self
+            .serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::NO_SPACE)?;
+        self.serial = serial.get();
+        Ok(Ticket {
+            epoch: self.epoch,
+            serial,
+            slot,
+            destination,
+            purpose,
+        })
+    }
+
+    /// Encode from the original frontend and retain its lifetime through
+    /// out-of-lock transport publication. The frontend reserves the exact
+    /// native event receipt (e.g. scan terminal or management TX status),
+    /// preventing duplicate publication of that receipt.
+    /// # Errors
+    /// Closed or stale frontend, no work capacity or encoder rejection.
+    pub fn reserve_event<P: ProfileSource, R>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+        phase: EventPhase,
+        output: replies::Encoding<'_>,
+        prepare: impl FnOnce(
+            &mut F,
+            &mut Registry<'_, P>,
+            replies::Encoding<'_>,
+        ) -> Result<(replies::Event, R)>,
+    ) -> Result<EventWork<R>> {
+        let ticket = self.next_ticket(Destination::Frontend(id), Purpose::Event)?;
+        let (event, receipt) = match phase {
+            EventPhase::Live => self.with_live(registry, id, |frontend, registry| {
+                prepare(frontend, registry, output)
+            })??,
+            EventPhase::Terminal => self.with_terminal(registry, id, |frontend, registry| {
+                prepare(frontend, registry, output)
+            })??,
+        };
+        self.flights[ticket.slot].0 = Some(ticket);
+        Ok(EventWork {
+            ticket,
+            event,
+            receipt,
+        })
+    }
+
+    /// Join delivery (including actual transport failure) to the original
+    /// native owner. The callback decides whether the event is definitive
+    /// or the original receipt must remain pending for retry.
+    /// # Errors
+    /// Foreign or already consumed work. Its original receipt stays owned.
+    pub fn finish_event<P: ProfileSource, R, T>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        pending: &mut Option<EventWork<R>>,
+        finish: impl FnOnce(&mut F, &mut Registry<'_, P>, R) -> T,
+    ) -> Result<T> {
+        let ticket = pending.as_ref().ok_or(Error::INVALID)?.ticket;
+        if ticket.purpose != Purpose::Event
+            || self.flights.get(ticket.slot).and_then(|w| w.0) != Some(ticket)
+        {
+            return Err(Error::STALE);
+        }
+        let id = ticket.wiphy().ok_or(Error::STALE)?;
+        let result = self.with_terminal(registry, id, |frontend, registry| {
+            let work = pending.take().ok_or(Error::STALE)?;
+            Ok::<T, Error>(finish(frontend, registry, work.receipt))
+        })??;
+        self.flights[ticket.slot].0 = None;
         Ok(result)
     }
 
@@ -640,25 +819,10 @@ where
                 result: Accepted::Respond(response),
             });
         }
-        let slot = self
-            .flights
-            .iter()
-            .position(|w| w.0.is_none())
-            .ok_or(Error::BUSY)?;
-        let serial = self
-            .serial
-            .checked_add(1)
-            .and_then(NonZeroU64::new)
-            .ok_or(Error::NO_SPACE)?;
-        self.serial = serial.get();
-        let ticket = Ticket {
-            epoch: self.epoch,
-            serial,
-            slot,
-            destination,
-        };
+        let ticket = self.next_ticket(destination, Purpose::Dispatch)?;
         let request = Reservation {
             command,
+            payload,
             transport,
             retained,
             index,
@@ -685,7 +849,7 @@ where
         let result = match result {
             Accepted::Respond(response) => Accepted::Respond(response),
             Accepted::Execute(owner) => {
-                self.flights[slot].0 = Some(ticket);
+                self.flights[ticket.slot].0 = Some(ticket);
                 Accepted::Execute(Work { ticket, owner })
             }
         };
@@ -707,7 +871,9 @@ where
         F: Frontend<P, B>,
         G: Control<P, B, Work = F::Work, Completion = F::Completion>,
     {
-        if self.flights.get(ticket.slot).and_then(|w| w.0) != Some(ticket) {
+        if ticket.purpose != Purpose::Dispatch
+            || self.flights.get(ticket.slot).and_then(|w| w.0) != Some(ticket)
+        {
             return Err(Error::STALE);
         }
         let result = match ticket.destination {

@@ -337,3 +337,289 @@ fn passive_and_unrequested_channels_and_closed_activation_cannot_emit() -> TestR
     checked(lane.notified(ticket))?;
     Ok(())
 }
+
+// This simulated hardware producer is a real native scan/RF owner behind
+// the production router, not another dispatcher or scan state machine.
+mod production {
+    use super::*;
+    use wireless_cfg80211::{
+        dispatch::DiscoveryNetdev,
+        runtime::production::{
+            Accepted, Control, DeviceSlot, EventPhase, Frontend as NativeFrontend, Input,
+            Reservation, Response, Router, WiphyReport, WorkSlot,
+        },
+    };
+
+    #[derive(Debug)]
+    struct Device {
+        scan: Option<Scan>,
+        frequencies: Option<Vec<u32>>,
+        active: Option<wireless_cfg80211::scan::Ticket>,
+        event: bool,
+    }
+
+    impl Device {
+        fn new() -> Self {
+            Self {
+                scan: None,
+                frequencies: Some(vec![0; 3]),
+                active: None,
+                event: false,
+            }
+        }
+        fn lane(&mut self) -> dispatch::Result<&mut Scan> {
+            self.scan.as_mut().ok_or(Error::NO_DEVICE)
+        }
+    }
+
+    impl Policy for Device {
+        fn discovery_netdev(&self, _: NonZeroU64, _: NonZeroU32) -> DiscoveryNetdev {
+            DiscoveryNetdev::Missing
+        }
+        fn supports(&self, _: Option<WiphyId>, command: u8) -> bool {
+            matches!(
+                command,
+                u::NL80211_CMD_TRIGGER_SCAN | u::NL80211_CMD_ABORT_SCAN
+            )
+        }
+        fn limits(&self, _: WiphyId) -> Limits<'_> {
+            Limits {
+                scan_ssids: 4,
+                scan_ie_bytes: 256,
+                ..Limits::default()
+            }
+        }
+        fn interface_state(&self, _: InterfaceId) -> InterfaceState {
+            InterfaceState::default()
+        }
+        fn ap_state(&self, _: Target, _: LinkTarget) -> ApState {
+            ApState::Idle
+        }
+        fn scan_busy(&self, _: WiphyId) -> bool {
+            self.scan.as_ref().is_some_and(Runtime::busy)
+        }
+        fn scan_channel(&self, _: InterfaceId, frequency: u32) -> ScanChannel {
+            match frequency {
+                2_412_000 | 5_180_000 => ScanChannel::Available,
+                _ => ScanChannel::Disabled,
+            }
+        }
+        fn scan_frequencies(&self, _: WiphyId) -> impl Iterator<Item = u32> + '_ {
+            [2_412_000, 5_180_000].into_iter()
+        }
+    }
+
+    impl Control<Profile<'static>, Vec<u8>> for Device {
+        type Work = wireless_cfg80211::scan::Ticket;
+        type Completion = Self::Work;
+        fn reserve(
+            &mut self,
+            registry: &mut Registry<'_, Profile<'static>>,
+            mut request: Reservation<'_, '_, Vec<u8>>,
+        ) -> dispatch::Result<Accepted<Self::Work>> {
+            let mut frequencies = self.frequencies.take();
+            let plan = request.scan_plan(&mut frequencies, self);
+            self.frequencies = frequencies;
+            let mut plan = Some(plan?);
+            let ticket = match self.lane()?.begin(registry, &mut plan) {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    if let Some(plan) = plan {
+                        let (buffer, frequencies) = plan.into_resources();
+                        self.frequencies = Some(frequencies);
+                        request.restore_buffer(buffer).map_err(|(e, _)| e)?;
+                    }
+                    return Err(error);
+                }
+            };
+            self.active = Some(ticket);
+            Ok(Accepted::Execute(ticket))
+        }
+        fn complete(
+            &mut self,
+            _: &mut Registry<'_, Profile<'static>>,
+            ticket: Self::Completion,
+            _: replies::Encoding<'_>,
+        ) -> dispatch::Result<Response> {
+            self.lane()?.submitted(ticket)?;
+            Ok(Response::Ack)
+        }
+        fn socket_closed(&mut self, _: &mut Registry<'_, Profile<'static>>, _: Socket) {}
+    }
+
+    impl NativeFrontend<Profile<'static>, Vec<u8>> for Device {
+        fn wiphy_report(&self) -> WiphyReport<'_> {
+            WiphyReport {
+                name: b"scan-phy",
+                bands: &[],
+            }
+        }
+        fn interface_report(
+            &self,
+            _: wireless_cfg80211::inventory::InterfaceView,
+            _: u32,
+        ) -> dispatch::Result<replies::Interface<'_>> {
+            Err(Error::UNSUPPORTED)
+        }
+        fn scan_generation(&self) -> Option<u32> {
+            None
+        }
+        fn next_bss(
+            &self,
+            _: wireless_cfg80211::inventory::InterfaceView,
+            _: Option<bss::Id>,
+            _: u64,
+        ) -> dispatch::Result<Option<replies::ScanResult<'_>>> {
+            Err(Error::UNSUPPORTED)
+        }
+        fn close(&mut self, _: &mut Registry<'_, Profile<'static>>, _: WiphyId) {
+            if let Some(scan) = self.scan.as_mut() {
+                let _ = scan.close();
+            }
+        }
+        fn drained(&self) -> bool {
+            self.scan.as_ref().is_none_or(|scan| !scan.busy()) && !self.event
+        }
+    }
+
+    type ProductionRouter = Router<Device, Device, Vec<DeviceSlot<Device>>, Vec<WorkSlot>>;
+
+    fn register(
+        reg: &mut Registry<'_, Profile<'static>>,
+        router: &mut ProductionRouter,
+    ) -> TestResult<WiphyId> {
+        let id = checked(router.reserve(reg, NS, PROFILE, Device::new()))?;
+        checked(router.preparing(id))?.scan =
+            Some(checked(Runtime::new(id, vec![Slot::default()]))?);
+        checked(router.publish(reg, id))?;
+        let iface = checked(reg.reserve_interface(
+            id,
+            InterfaceSpec {
+                role: Role::Station,
+                ifindex: Some(NonZeroU32::MIN),
+                address: MAC,
+                radio: NS,
+            },
+        ))?;
+        checked(reg.publish_interface(iface))?;
+        let activation = checked(reg.start(iface))?;
+        checked(reg.publish_start(activation))?;
+        Ok(id)
+    }
+
+    fn actual_producer(
+        router: &mut ProductionRouter,
+        reg: &mut Registry<'_, Profile<'static>>,
+        id: WiphyId,
+        ticket: wireless_cfg80211::scan::Ticket,
+    ) -> TestResult {
+        let mut physical = radio(NS)?;
+        let mut owner = physical.owner();
+        let result = checked(router.with_live(reg, id, |frontend, reg| {
+            let lane = frontend.lane()?;
+            let config = request(CHANNEL.channel, true).map_err(|_| Error::INVALID)?;
+            let permit = lane.reserve(reg, &mut owner, ticket, config, 2)?;
+            lane.validate(reg, &mut owner, permit, true, 3)?;
+            lane.release_after_drain(&mut owner, permit, None, 4)?;
+            lane.complete(ticket, false)
+        }))?;
+        checked(result)
+    }
+
+    fn event(
+        router: &mut ProductionRouter,
+        reg: &mut Registry<'_, Profile<'static>>,
+        id: WiphyId,
+        ticket: wireless_cfg80211::scan::Ticket,
+        delivered: bool,
+    ) -> TestResult<Option<ScanPlan>> {
+        let mut wire = [0; 512];
+        let pending = checked(router.reserve_event(
+            reg,
+            id,
+            EventPhase::Terminal,
+            replies::Encoding::new(&mut wire, 0, false),
+            |f, _, out| {
+                if f.event {
+                    return Err(Error::BUSY);
+                }
+                let event =
+                    f.lane()?
+                        .terminal(ticket, &mut [0; INDEX_LEN], &mut [&[][..]; 4], out)?;
+                f.event = true;
+                Ok((event, ticket))
+            },
+        ))?;
+        assert_eq!(wire[0], u::NL80211_CMD_NEW_SCAN_RESULTS);
+        assert_eq!(
+            pending.event().destination,
+            replies::Destination::Multicast(NS, Multicast::Scan)
+        );
+        let result = checked(
+            router.finish_event(reg, &mut Some(pending), |f, _, receipt| {
+                f.event = false;
+                if delivered {
+                    Ok(Some(f.lane()?.notified(receipt)?.request))
+                } else {
+                    Ok(None)
+                }
+            }),
+        )?;
+        checked::<_, Error>(result)
+    }
+
+    #[test]
+    fn production_dispatch_joins_native_scan_rf_and_terminal_receipt() -> TestResult {
+        let mut inv = authority()?;
+        let mut reg = inv.registry();
+        let mut router = checked(Router::new(
+            NS,
+            Device::new(),
+            vec![DeviceSlot::EMPTY],
+            vec![WorkSlot::EMPTY],
+        ))?;
+        let id = register(&mut reg, &mut router)?;
+        let bytes = input(true)?;
+        let mut retained = Some(bytes.clone());
+        let original = retained.as_ref().ok_or("retained")?.as_ptr();
+        let dispatched = checked(router.dispatch(
+            &mut reg,
+            Input {
+                transport: transport(),
+                payload: &bytes,
+                retained: &mut retained,
+                index: &mut [0; INDEX_LEN],
+            },
+            &|_, _| DiscoveryNetdev::Missing,
+            replies::Encoding::new(&mut [0; 512], 0, false),
+        ))?;
+        assert!(retained.is_none());
+        let Accepted::Execute(work) = dispatched.result else {
+            return Err("not executed".into());
+        };
+        let native = work.owner;
+        assert_eq!(
+            checked(router.complete::<Profile<'static>, Vec<u8>>(
+                &mut reg,
+                work.ticket,
+                &mut Some(native),
+                replies::Encoding::new(&mut [0; 512], 0, false)
+            ))?,
+            Response::Ack
+        );
+        actual_producer(&mut router, &mut reg, id, native)?;
+        assert!(event(&mut router, &mut reg, id, native, false)?.is_none());
+        assert!(checked(
+            router.with_live(&mut reg, id, |f, _| f.scan_busy(id))
+        )?);
+        let plan = event(&mut router, &mut reg, id, native, true)?.ok_or("terminal")?;
+        assert_eq!(plan.frequencies(), [2_412_000, 5_180_000]);
+        let (buffer, _) = plan.into_resources();
+        assert_eq!(buffer.as_ptr(), original);
+        assert_eq!(buffer, bytes);
+        assert!(!checked(
+            router.with_live(&mut reg, id, |f, _| f.scan_busy(id))
+        )?);
+        Ok(())
+    }
+}

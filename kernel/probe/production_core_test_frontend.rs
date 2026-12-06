@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Management-only endpoint owner used by the production-core tests.
+//! No RF, firmware, data-plane or physical netdev capability is advertised.
+
+use core::num::{NonZeroU32, NonZeroU64};
+use wireless_cfg80211::{
+    dispatch::{
+        self, ApState, DiscoveryNetdev, Error, InterfaceState, Limits, LinkTarget, Operation,
+        Policy, ScanChannel, Socket, Target, replies,
+    },
+    inventory::{
+        FrequencyRange, InterfaceId, InterfaceSpec, InterfaceView, Namespace, ProfileSource, Radio,
+        Registry, Selector, WiphyId,
+        capability::{Combination, Common, Role},
+    },
+    nl80211::uapi as u,
+    runtime::production::{Accepted, Control, Frontend, Reservation, Response, WiphyReport},
+};
+
+const FREQ: [FrequencyRange; 1] = [FrequencyRange {
+    low: 2_400_000,
+    high: 2_500_000,
+}];
+const CHANNELS: [replies::Frequency; 1] = [replies::Frequency {
+    khz: 2_412_000,
+    power: 0,
+    flags: &[u::NL80211_FREQUENCY_ATTR_DISABLED],
+    dfs_state: None,
+    cac_ms: None,
+}];
+const BANDS: [replies::Band<'static>; 1] = [replies::Band {
+    index: 0,
+    frequencies: &CHANNELS,
+    rates: &[],
+    capabilities: &[],
+    roles: &[],
+}];
+
+#[derive(Debug)]
+pub(super) struct Profile(pub(super) NonZeroU64);
+impl ProfileSource for Profile {
+    fn radios(&self) -> impl Iterator<Item = Radio<'_>> {
+        core::iter::once(Radio {
+            id: self.0,
+            common: Common {
+                roles: Role::P2pDevice.bit(),
+                features: 0,
+                extended: [0; 4],
+                mlo_roles: 0,
+                max_links: 1,
+                netns: false,
+            },
+            frequencies: &FREQ,
+            combinations: &[],
+        })
+    }
+    fn combinations(&self) -> &[Combination] {
+        &[]
+    }
+    fn software_roles(&self) -> u16 {
+        Role::P2pDevice.bit()
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Endpoint(InterfaceId);
+
+#[derive(Debug)]
+enum State {
+    Creating,
+    Live(Endpoint),
+    Deleting,
+}
+#[derive(Debug)]
+struct Record {
+    namespace: Namespace,
+    id: InterfaceId,
+    socket: Option<Socket>,
+    state: State,
+    closing: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct Device {
+    radio: NonZeroU64,
+    name: &'static [u8],
+    records: [Option<Record>; 4],
+    closing: bool,
+    fail_next: bool,
+}
+
+#[derive(Debug)]
+pub(super) enum Work {
+    Create { id: InterfaceId, fail: bool },
+    Delete(Endpoint),
+}
+
+#[derive(Debug)]
+pub(super) enum Completion {
+    Created(InterfaceId, dispatch::Result<Endpoint>),
+    Deleted(InterfaceId),
+}
+
+impl Work {
+    pub(super) const fn run(self) -> Completion {
+        match self {
+            Self::Create { id, fail } => Completion::Created(
+                id,
+                if fail {
+                    Err(Error::NO_DEVICE)
+                } else {
+                    Ok(Endpoint(id))
+                },
+            ),
+            Self::Delete(endpoint) => Completion::Deleted(endpoint.0),
+        }
+    }
+}
+
+impl Device {
+    pub(super) const fn new(radio: NonZeroU64, name: &'static [u8]) -> Self {
+        Self {
+            radio,
+            name,
+            records: [const { None }; 4],
+            closing: false,
+            fail_next: false,
+        }
+    }
+    #[cfg(test)]
+    pub(super) const fn fail_next(&mut self) {
+        self.fail_next = true;
+    }
+    fn index(&self, id: InterfaceId) -> dispatch::Result<usize> {
+        self.records
+            .iter()
+            .position(|r| r.as_ref().is_some_and(|r| r.id == id))
+            .ok_or(Error::STALE)
+    }
+    const fn report(view: InterfaceView, generation: u32) -> replies::Interface<'static> {
+        replies::Interface {
+            view,
+            name: None,
+            generation,
+            four_addr: false,
+            radio_mask: 1,
+            ssid: None,
+            channel: None,
+            power: None,
+            links: &[],
+        }
+    }
+    fn close_matching(
+        &mut self,
+        registry: &mut Registry<'_, Profile>,
+        matches: impl Fn(&Record) -> bool,
+    ) {
+        for slot in &mut self.records {
+            let Some(r) = slot.as_mut().filter(|r| matches(r)) else {
+                continue;
+            };
+            r.closing = true;
+            if matches!(r.state, State::Live(_)) && registry.close_interface(r.id).is_ok() {
+                // Management-only test endpoint has no external producers.
+                // Its owner is retired here, unlike physical driver teardown.
+                r.state = State::Deleting;
+                if registry.retire_interface_drained(r.id).is_ok() {
+                    *slot = None;
+                }
+            }
+        }
+    }
+}
+
+impl Policy for Device {
+    fn discovery_netdev(&self, _: Namespace, _: NonZeroU32) -> DiscoveryNetdev {
+        DiscoveryNetdev::Missing
+    }
+    fn supports(&self, _: Option<WiphyId>, command: u8) -> bool {
+        matches!(
+            command,
+            u::NL80211_CMD_GET_WIPHY
+                | u::NL80211_CMD_GET_INTERFACE
+                | u::NL80211_CMD_NEW_INTERFACE
+                | u::NL80211_CMD_DEL_INTERFACE
+        )
+    }
+    fn limits(&self, _: WiphyId) -> Limits<'_> {
+        Limits::default()
+    }
+    fn interface_state(&self, _: InterfaceId) -> InterfaceState {
+        InterfaceState::default()
+    }
+    fn ap_state(&self, _: Target, _: LinkTarget) -> ApState {
+        ApState::Idle
+    }
+    fn scan_busy(&self, _: WiphyId) -> bool {
+        false
+    }
+    fn scan_channel(&self, _: InterfaceId, _: u32) -> ScanChannel {
+        ScanChannel::Disabled
+    }
+    fn scan_frequencies(&self, _: WiphyId) -> impl Iterator<Item = u32> + '_ {
+        core::iter::empty()
+    }
+}
+
+impl<B> Control<Profile, B> for Device {
+    type Work = Work;
+    type Completion = Completion;
+    fn reserve(
+        &mut self,
+        registry: &mut Registry<'_, Profile>,
+        request: Reservation<'_, '_, B>,
+    ) -> dispatch::Result<Accepted<Work>> {
+        if self.closing {
+            return Err(Error::NO_DEVICE);
+        }
+        match request.command().operation {
+            Operation::NewInterface(wiphy, cfg) if cfg.role == Role::P2pDevice => {
+                let slot = self
+                    .records
+                    .iter_mut()
+                    .find(|r| r.is_none())
+                    .ok_or(Error::NO_SPACE)?;
+                let id = registry.reserve_interface(
+                    wiphy,
+                    InterfaceSpec {
+                        role: cfg.role,
+                        ifindex: None,
+                        address: cfg.address.unwrap_or([2, 0, 0, 0, 0, 1]),
+                        radio: self.radio,
+                    },
+                )?;
+                *slot = Some(Record {
+                    namespace: request.transport().context.socket.namespace,
+                    id,
+                    socket: cfg
+                        .socket_owner
+                        .then_some(request.transport().context.socket),
+                    state: State::Creating,
+                    closing: false,
+                });
+                Ok(Accepted::Execute(Work::Create {
+                    id,
+                    fail: core::mem::take(&mut self.fail_next),
+                }))
+            }
+            Operation::DeleteInterface(target) => {
+                let i = self.index(target.interface.id)?;
+                let r = self.records[i].as_mut().ok_or(Error::STALE)?;
+                if !matches!(r.state, State::Live(_)) {
+                    return Err(Error::BUSY);
+                }
+                registry.close_interface(r.id)?;
+                let State::Live(endpoint) = core::mem::replace(&mut r.state, State::Deleting)
+                else {
+                    return Err(Error::STALE);
+                };
+                Ok(Accepted::Execute(Work::Delete(endpoint)))
+            }
+            _ => Err(Error::UNSUPPORTED),
+        }
+    }
+    fn complete(
+        &mut self,
+        registry: &mut Registry<'_, Profile>,
+        completion: Completion,
+        output: replies::Encoding<'_>,
+    ) -> dispatch::Result<Response> {
+        match completion {
+            Completion::Created(id, outcome) => {
+                let i = self.index(id)?;
+                let r = self.records[i].as_mut().ok_or(Error::STALE)?;
+                if !matches!(r.state, State::Creating) {
+                    return Err(Error::STALE);
+                }
+                let endpoint = match outcome {
+                    Ok(endpoint) if !r.closing && !self.closing => endpoint,
+                    result => {
+                        registry.cancel_interface(id)?;
+                        self.records[i] = None;
+                        return Err(result.err().unwrap_or(Error::NO_DEVICE));
+                    }
+                };
+                if let Err(e) = registry.publish_interface(id) {
+                    registry.cancel_interface(id)?;
+                    self.records[i] = None;
+                    return Err(e.into());
+                }
+                r.state = State::Live(endpoint);
+                let view = registry.resolve(
+                    r.namespace,
+                    Selector {
+                        wdev: Some(id.wire().get()),
+                        ..Selector::default()
+                    },
+                )?;
+                Ok(Response::Reply(
+                    Self::report(
+                        view,
+                        u32::try_from(registry.discovery_revision() & u64::from(u32::MAX))
+                            .map_err(|_| Error::INVALID)?,
+                    )
+                    .encode(output)?,
+                ))
+            }
+            Completion::Deleted(id) => {
+                let i = self.index(id)?;
+                if !self.records[i]
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.state, State::Deleting))
+                {
+                    return Err(Error::STALE);
+                }
+                registry.retire_interface_drained(id)?;
+                self.records[i] = None;
+                Ok(Response::Ack)
+            }
+        }
+    }
+    fn socket_closed(&mut self, registry: &mut Registry<'_, Profile>, socket: Socket) {
+        self.close_matching(registry, |r| r.socket == Some(socket));
+    }
+}
+
+impl<B> Frontend<Profile, B> for Device {
+    fn wiphy_report(&self) -> WiphyReport<'_> {
+        WiphyReport {
+            name: self.name,
+            bands: &BANDS,
+        }
+    }
+    fn interface_report(
+        &self,
+        view: InterfaceView,
+        generation: u32,
+    ) -> dispatch::Result<replies::Interface<'_>> {
+        if !self.records[self.index(view.id)?]
+            .as_ref()
+            .is_some_and(|r| matches!(r.state, State::Live(_)))
+        {
+            return Err(Error::STALE);
+        }
+        Ok(Self::report(view, generation))
+    }
+    fn scan_generation(&self) -> Option<u32> {
+        None
+    }
+    fn next_bss(
+        &self,
+        _: InterfaceView,
+        _: Option<dispatch::bss::Id>,
+        _: u64,
+    ) -> dispatch::Result<Option<replies::ScanResult<'_>>> {
+        Err(Error::UNSUPPORTED)
+    }
+    fn close(&mut self, registry: &mut Registry<'_, Profile>, _: WiphyId) {
+        self.closing = true;
+        self.close_matching(registry, |_| true);
+    }
+    fn drained(&self) -> bool {
+        self.records.iter().all(Option::is_none)
+    }
+}

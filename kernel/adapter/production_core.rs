@@ -67,6 +67,13 @@ impl<P, F, G> Clone for Core<P, F, G> {
     }
 }
 
+/// Failure before reservation, or a retained work receipt if the original
+/// completion could not be rejoined. Never free native ownership on error.
+pub(crate) struct NotificationError<R> {
+    pub error: dispatch::Error,
+    pub retained: Option<native::EventWork<R>>,
+}
+
 fn errno(error: dispatch::Error) -> Error {
     Error::from_errno(error.linux())
 }
@@ -172,6 +179,62 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         let mut state = self.state.lock();
         let State { inventory, router } = &mut *state;
         router.with_terminal(&mut inventory.registry(), id, operation)
+    }
+
+    /// Deliver an event from its original native owner. Allocation is before
+    /// serialization; transport delivery is outside it. The exact frontend
+    /// cannot retire before its native receipt is joined with the result.
+    ///
+    /// If rejoining fails, return the retained event work rather than
+    /// discarding its receipt. A failed delivery is passed to the owner for
+    /// retry/terminal disposition, not treated as an acknowledgement.
+    pub(crate) fn notify<R, T>(
+        &self,
+        id: WiphyId,
+        phase: native::EventPhase,
+        publisher: genl::Publisher,
+        net: Option<&genl::Net>,
+        prepare: impl FnOnce(
+            &mut F,
+            &mut Registry<'_, P>,
+            replies::Encoding<'_>,
+        ) -> dispatch::Result<(replies::Event, R)>,
+        finish: impl FnOnce(&mut F, &mut Registry<'_, P>, R, dispatch::Result<()>) -> T,
+    ) -> core::result::Result<T, NotificationError<R>> {
+        let mut output = self.output().map_err(|_| NotificationError {
+            error: dispatch::Error::NO_MEMORY,
+            retained: None,
+        })?;
+        let work = {
+            let mut state = self.state.lock();
+            let State { inventory, router } = &mut *state;
+            router.reserve_event(
+                &mut inventory.registry(),
+                id,
+                phase,
+                genl::standalone_encoding(&mut output),
+                prepare,
+            )
+        }
+        .map_err(|error| NotificationError {
+            error,
+            retained: None,
+        })?;
+        let delivered = publisher.notify(net, work.event(), &output);
+        let mut pending = Some(work);
+        let result = {
+            let mut state = self.state.lock();
+            let State { inventory, router } = &mut *state;
+            router.finish_event(
+                &mut inventory.registry(),
+                &mut pending,
+                |frontend, registry, receipt| finish(frontend, registry, receipt, delivered),
+            )
+        };
+        result.map_err(|error| NotificationError {
+            error,
+            retained: pending,
+        })
     }
 
     pub(crate) fn close_registration(&self) {

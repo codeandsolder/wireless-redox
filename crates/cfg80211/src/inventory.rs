@@ -635,6 +635,13 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         self.generations.revision = self.generations.revision.saturating_add(1);
     }
 
+    /// Whether this exact original registration admits new operations.
+    /// A namespace move fences ingress just like device closure.
+    #[must_use = "do not admit new work during namespace migration or closure"]
+    pub fn wiphy_live(&self, id: WiphyId) -> bool {
+        self.open_wiphy(id).is_ok()
+    }
+
     /// Is this exact original wiphy still retained in closing state?
     #[must_use = "retain fenced registrations until all producers drain"]
     pub fn wiphy_closing(&self, id: WiphyId) -> bool {

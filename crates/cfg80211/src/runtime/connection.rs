@@ -88,6 +88,23 @@ impl<B: AsRef<[u8]>> Request<B> {
             registry,
             policy,
         )?;
+        // The command borrows the original bytes. Extract only its fixed
+        // fields before moving the original allocation.
+        let accepted = Self::fields(&command)?;
+        Self::retain(buffer, transport, accepted)
+    }
+
+    pub(crate) fn from_checked(
+        buffer: &mut Option<B>,
+        transport: Transport,
+        command: &dispatch::Command<'_>,
+    ) -> Result<Self> {
+        Self::retain(buffer, transport, Self::fields(command)?)
+    }
+
+    fn fields(
+        command: &dispatch::Command<'_>,
+    ) -> Result<(Target, Mode, ControlPort, PortPolicy, bool)> {
         let (Operation::Authenticate(request)
         | Operation::Associate(request)
         | Operation::Connect(request)) = command.operation
@@ -102,7 +119,20 @@ impl<B: AsRef<[u8]>> Request<B> {
             clear_control: port.no_encrypt,
             protected_data,
         };
-        let (target, mode, handshake_1x) = (request.target, request.mode, crypto.handshake_1x);
+        Ok((
+            request.target,
+            request.mode,
+            port,
+            policy,
+            crypto.handshake_1x,
+        ))
+    }
+
+    fn retain(
+        buffer: &mut Option<B>,
+        transport: Transport,
+        (target, mode, port, policy, handshake_1x): (Target, Mode, ControlPort, PortPolicy, bool),
+    ) -> Result<Self> {
         Ok(Self {
             buffer: buffer.take().ok_or(Error::INVALID)?,
             transport,

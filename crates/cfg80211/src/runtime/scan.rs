@@ -67,6 +67,45 @@ impl<B: AsRef<[u8]>, F: AsRef<[u32]> + AsMut<[u32]>> Plan<B, F> {
             registry,
             policy,
         )?;
+        let (target, passive, count) = Self::snapshot(&command, frequencies, policy)?;
+        let (buffer, frequencies) = resources.take().ok_or(Error::INVALID)?;
+        Ok(Self {
+            buffer,
+            frequencies,
+            count,
+            transport,
+            target,
+            passive,
+        })
+    }
+
+    pub(crate) fn from_checked(
+        buffer: &mut Option<B>,
+        frequencies: &mut Option<F>,
+        transport: Transport,
+        command: &dispatch::Command<'_>,
+        policy: &impl Policy,
+    ) -> Result<Self> {
+        if buffer.is_none() {
+            return Err(Error::INVALID);
+        }
+        let (target, passive, count) =
+            Self::snapshot(command, frequencies.as_mut().ok_or(Error::INVALID)?, policy)?;
+        Ok(Self {
+            buffer: buffer.take().ok_or(Error::INVALID)?,
+            frequencies: frequencies.take().ok_or(Error::INVALID)?,
+            count,
+            transport,
+            target,
+            passive,
+        })
+    }
+
+    fn snapshot(
+        command: &dispatch::Command<'_>,
+        frequencies: &mut F,
+        policy: &impl Policy,
+    ) -> Result<(Target, bool, usize)> {
         let Operation::TriggerScan(request) = command.operation else {
             return Err(Error::UNSUPPORTED);
         };
@@ -83,15 +122,7 @@ impl<B: AsRef<[u8]>, F: AsRef<[u32]> + AsMut<[u32]>> Plan<B, F> {
         for (out, frequency) in storage.iter_mut().zip(request.frequencies(policy)) {
             *out = frequency;
         }
-        let (buffer, frequencies) = resources.take().ok_or(Error::INVALID)?;
-        Ok(Self {
-            buffer,
-            frequencies,
-            count,
-            transport,
-            target,
-            passive,
-        })
+        Ok((target, passive, count))
     }
 
     /// Original checked parameters for firmware command encoding.
