@@ -454,17 +454,26 @@ a separate rootless host user/network namespace. The upstream hostapd
 f43502561c28ba47ab77e18e1a973d07361c68cc8b14178e619bd5796b70eabd;
 build with the managed C compiler. No client source patch is required.
 
-The same-kernel C guest comparison is not yet qualified: preparing a new
-kernel output with CONFIG_PACKET and modular cfg80211 encounters the
-managed preprocessing failure above. A second minimal reproducer is
-managed Clang with -Wpacked -x c -E - on stdin: the wrapper rejects
-the query, causing objtool to select deprecated libelf symbols and fail
--Werror. The plain preprocessing query exposes the modern symbols.
-Both reproductions are recorded under sccache-deduplicated #802. The
-cross-version host comparison is supplementary evidence, not a substitute
-for identical-kernel acceptance (#247). Complete target kernel/module
-modpost remains tracked by #1. No physical radio is involved in these
-results; association, AP operation, throughput, latency, memory, recovery
-and same-firmware same-config A/B remain separate device-dependent
-acceptance criteria (#246). Publication of the harness closes only the
-implementation scope of #197, not these three acceptance gates.
+The same-kernel C guest comparison (#247) now passes. Both isolated
+guests use the identical freshly built Linux 6.18.64 image and client
+binaries, with original cfg80211 loaded only in the reference guest.
+The native guest passes all 12 expected CLI exits and 97 exact PHY
+records; the six common traced scenarios produce 18 byte-identical
+normalized wireless exchanges. The exact native module was also exercised
+by the 25,176-check live protocol harness.
+
+Late kernel printk previously interleaved with strace hex rows. Guest PID 1
+now disables ordinary console printk before starting clients and emits the
+kernel ring in a separately delimited section after all traces. A missing
+or misplaced log section, incomplete hex row or unmatched request still
+fails qualification. No kernel log or malformed exchange is treated as
+successful client traffic. The previous cross-version host result is
+supplementary only. Reproduction evidence (config, full symbol table and
+kernel/client hashes, original console logs, normalized wires and exact
+source revisions) is retained in the scoped qualification directory on
+Asus, `same-kernel-client/final-cookie-qualification`.
+
+Physical radio acceptance remains #246 (same firmware/config, association,
+AP operation, throughput, latency, memory and recovery); full production
+ARM64 module integration remains #1. The isolated fixture does not establish
+either physical performance or production driver readiness.
