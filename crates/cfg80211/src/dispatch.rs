@@ -32,7 +32,7 @@ use crate::{
 pub use attributes::Secret;
 use attributes::{link_number, selector};
 use core::num::{NonZeroU32, NonZeroU64};
-pub use operations::{Command, Operation};
+pub use operations::{Command, DumpFilter, Operation};
 
 /// Linux error and optional extack diagnostics (negative errno).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -282,9 +282,28 @@ pub struct Limits<'a> {
     pub ap_auth_mask: u16,
 }
 
+/// Physical netdev lookup result for a legacy discovery dump.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiscoveryNetdev {
+    /// No netdev with this index in the original namespace.
+    Missing,
+    /// Existing non-wireless netdev; retain the preceding filter.
+    Other,
+    /// Existing wireless netdev with its original raw PHY index.
+    ///
+    /// The physical registration can still exist while its wireless inventory
+    /// record is closing. Resolve the actual netdev association, not merely
+    /// a numeric index in the currently visible inventory.
+    Wireless(u32),
+}
+
 /// Read access to the actual registered frontend and resource owners.
 /// The dispatcher is not another scan, association, key, AP or regulatory owner.
 pub trait Policy {
+    /// Look up the actual namespace-local physical netdev and its native
+    /// wireless registration under frontend serialization. A closing or
+    /// non-visible wireless registration still supplies its original index.
+    fn discovery_netdev(&self, namespace: Namespace, ifindex: NonZeroU32) -> DiscoveryNetdev;
     /// Whether this operation is implemented by this qualified frontend.
     fn supports(&self, wiphy: Option<WiphyId>, command: u8) -> bool;
     /// Limits obtained from the exact published profile.

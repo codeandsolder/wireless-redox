@@ -2,7 +2,10 @@
 //! Read-only diagnostic inventory for a disposable kernel. Not a production
 //! frontend: no physical radios, interface mutations or firmware callbacks.
 use super::{genl, wireless_core};
-use core::{num::NonZeroU64, pin::Pin};
+use core::{
+    num::{NonZeroU32, NonZeroU64},
+    pin::Pin,
+};
 use kernel::{
     alloc::{KBox, KVec, flags::GFP_KERNEL},
     prelude::*,
@@ -113,9 +116,24 @@ impl Fixture {
     }
 }
 
-struct ReadOnly;
+struct ReadOnly<'a>(Option<&'a genl::Net>);
 
-impl Policy for ReadOnly {
+impl Policy for ReadOnly<'_> {
+    fn discovery_netdev(
+        &self,
+        namespace: NonZeroU64,
+        ifindex: NonZeroU32,
+    ) -> dispatch::DiscoveryNetdev {
+        // This fixture never registers a physical wireless netdev.
+        if self
+            .0
+            .is_some_and(|net| net.id() == namespace && net.netdev_exists(ifindex))
+        {
+            dispatch::DiscoveryNetdev::Other
+        } else {
+            dispatch::DiscoveryNetdev::Missing
+        }
+    }
     fn supports(&self, _: Option<WiphyId>, command: u8) -> bool {
         matches!(
             command,
@@ -163,7 +181,7 @@ enum Accepted {
     Wiphy(WiphyId),
 }
 
-impl Consumer<Profile> for ReadOnly {
+impl Consumer<Profile> for ReadOnly<'_> {
     type Accepted = Accepted;
     fn accept(
         &mut self,
@@ -194,10 +212,10 @@ fn encode_wiphy(
         name: &name,
         generation: 1,
         profile: &Profile(physical),
-        limits: ReadOnly.limits(id),
+        limits: ReadOnly(None).limits(id),
         bands: &BANDS,
     }
-    .encode(section, &ReadOnly, output)
+    .encode(section, &ReadOnly(None), output)
 }
 
 pub(super) struct Cursor {
@@ -256,7 +274,7 @@ impl genl::Handler for Fixture {
         let (accepted, event, stale) = {
             let mut state = self.state.lock();
             let mut registry = state.inventory.registry();
-            let accepted = request.dispatch(scratch, &mut registry, &mut ReadOnly)?;
+            let accepted = request.dispatch(scratch, &mut registry, &mut ReadOnly(None))?;
             let event = registry.visible_wiphys(socket.namespace).next();
             let stale = state.last.filter(|previous| {
                 previous.namespace == socket.namespace
@@ -337,11 +355,12 @@ impl genl::Handler for Fixture {
         let split = {
             let mut state = self.state.lock();
             let registry = state.inventory.registry();
-            let command = request.prepare(scratch, &registry, &ReadOnly)?;
+            let net = request.namespace();
+            let command = request.prepare(scratch, &registry, &ReadOnly(Some(&net)))?;
             match command.operation {
                 Operation::DumpWiphy { filter, split } => {
                     for id in registry.visible_wiphys(command.context.socket.namespace) {
-                        if filter.is_none_or(|selected| selected == id) {
+                        if filter.matches(id.index()) {
                             ids.push(id, GFP_KERNEL)
                                 .map_err(|_| dispatch::Error::NO_MEMORY)?;
                         }

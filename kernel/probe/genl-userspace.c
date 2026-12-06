@@ -513,12 +513,10 @@ static void regulatory_event(int fd, struct family f)
 	CHECK(!attr(h, NL80211_ATTR_REG_ALPHA2) && !attr(h, NL80211_ATTR_DFS_REGION));
 }
 
-static void dump_wiphy(int fd, struct family f, unsigned expected, bool split)
+static void dump_wiphy_request(int fd, struct family f, struct message *m,
+                               unsigned first, unsigned expected, bool split)
 {
-	struct message m = make_message(f.id, NL80211_CMD_GET_WIPHY, NLM_F_DUMP);
-	if (split)
-		put(&m, NL80211_ATTR_SPLIT_WIPHY_DUMP, NULL, 0);
-	send_message(fd, &m);
+	send_message(fd, m);
 	unsigned count = 0, packets = 0;
 	bool complete = false;
 	while (!complete) {
@@ -529,14 +527,14 @@ static void dump_wiphy(int fd, struct family f, unsigned expected, bool split)
 		size_t len = p.length;
 		const struct nlmsghdr *h;
 		while ((h = next_message(&data, &len))) {
-			CHECK(h->nlmsg_seq == m.nlh.nlmsg_seq && h->nlmsg_flags & NLM_F_MULTI);
+			CHECK(h->nlmsg_seq == m->nlh.nlmsg_seq && h->nlmsg_flags & NLM_F_MULTI);
 			if (h->nlmsg_type == NLMSG_DONE) {
 				done_message(h);
 				complete = true;
 				continue;
 			}
 			CHECK(h->nlmsg_type == f.id && command(h) == NL80211_CMD_NEW_WIPHY);
-			unsigned id = split ? count / 2 : count;
+			unsigned id = first + (split ? count / 2 : count);
 			CHECK(read32(attr(h, NL80211_ATTR_WIPHY)) == id);
 			CHECK(read32(attr(h, NL80211_ATTR_GENERATION)) == 1);
 			char name[32];
@@ -549,6 +547,67 @@ static void dump_wiphy(int fd, struct family f, unsigned expected, bool split)
 	if (expected == COUNT)
 		CHECK(packets > 1);
 	printf("dump: %u records in %u datagrams\n", count, packets);
+}
+
+
+static void dump_wiphy(int fd, struct family f, unsigned expected, bool split)
+{
+	struct message m = make_message(f.id, NL80211_CMD_GET_WIPHY, NLM_F_DUMP);
+	if (split)
+		put(&m, NL80211_ATTR_SPLIT_WIPHY_DUMP, NULL, 0);
+	dump_wiphy_request(fd, f, &m, 0, expected, split);
+}
+
+static void discovery_dump_selectors(int fd, struct family f)
+{
+	/* A WDEV's high bits override WIPHY regardless of low-bit lifetime. */
+	struct message m = make_message(f.id, NL80211_CMD_GET_WIPHY, NLM_F_DUMP);
+	uint64_t wdev = (UINT64_C(7) << 32) | UINT32_MAX;
+	put32(&m, NL80211_ATTR_WIPHY, 4);
+	put(&m, NL80211_ATTR_WDEV, &wdev, sizeof(wdev));
+	put(&m, NL80211_ATTR_SPLIT_WIPHY_DUMP, NULL, 0);
+	/* Loopback is an actual non-wireless netdev in this namespace. */
+	put32(&m, NL80211_ATTR_IFINDEX, 1);
+	dump_wiphy_request(fd, f, &m, 7, 1, true);
+
+	m = make_message(f.id, NL80211_CMD_GET_WIPHY, NLM_F_DUMP);
+	put32(&m, NL80211_ATTR_WIPHY, UINT32_MAX);
+	dump_wiphy_request(fd, f, &m, 0, 0, false);
+
+	m = make_message(f.id, NL80211_CMD_GET_WIPHY, NLM_F_DUMP);
+	put32(&m, NL80211_ATTR_IFINDEX, 1);
+	dump_wiphy_request(fd, f, &m, 0, COUNT, false);
+
+	m = make_message(f.id, NL80211_CMD_GET_WIPHY, NLM_F_DUMP);
+	put32(&m, NL80211_ATTR_IFINDEX, 0);
+	expect_error(fd, &m, ENODEV, -1);
+
+	m = make_message(f.id, NL80211_CMD_GET_WIPHY, NLM_F_DUMP);
+	put32(&m, NL80211_ATTR_IFINDEX, 99999);
+	expect_error(fd, &m, ENODEV, -1);
+
+	m = make_message(f.id, NL80211_CMD_GET_WIPHY, NLM_F_DUMP);
+	put32(&m, NL80211_ATTR_WIPHY, 7);
+	put32(&m, NL80211_ATTR_IFINDEX, 99999);
+	put(&m, NL80211_ATTR_SPLIT_WIPHY_DUMP, NULL, 0);
+	const unsigned char short_value = 1;
+	put(&m, NL80211_ATTR_WIPHY_FREQ, &short_value, 1);
+	dump_wiphy_request(fd, f, &m, 0, COUNT, false);
+
+	/* The diagnostic has no interfaces. A high-bit selector and a
+	 * non-wireless ifindex both permit a successful empty dump. */
+	m = make_message(f.id, NL80211_CMD_GET_INTERFACE, NLM_F_DUMP);
+	put32(&m, NL80211_ATTR_WIPHY, UINT32_MAX);
+	put32(&m, NL80211_ATTR_IFINDEX, 1);
+	send_message(fd, &m);
+	struct packet p;
+	const struct nlmsghdr *h = single(fd, &p, m.nlh.nlmsg_seq);
+	CHECK(h->nlmsg_type == NLMSG_DONE);
+	done_message(h);
+
+	m = make_message(f.id, NL80211_CMD_GET_INTERFACE, NLM_F_DUMP);
+	put32(&m, NL80211_ATTR_IFINDEX, 99999);
+	expect_error(fd, &m, ENODEV, -1);
 }
 
 static void malformed(int fd, struct family f, int error)
@@ -655,6 +714,7 @@ static void exercise(void)
 
 	dump_wiphy(fd, f, COUNT, false);
 	dump_wiphy(fd, f, COUNT, true);
+	discovery_dump_selectors(fd, f);
 	int abandoned = open_netlink(0);
 	struct message partial = make_message(f.id, NL80211_CMD_GET_WIPHY, NLM_F_DUMP);
 	send_message(abandoned, &partial);

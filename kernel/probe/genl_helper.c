@@ -6,6 +6,7 @@
 #include <linux/mutex.h>
 #include <linux/rwsem.h>
 #include <linux/netlink.h>
+#include <linux/netdevice.h>
 #include <linux/sock_diag.h>
 #include <linux/string.h>
 #include <net/genetlink.h>
@@ -39,6 +40,7 @@ void wireless_redox_genl_unregister(void);
 struct net *wireless_redox_genl_initial_net(u64 *cookie);
 void wireless_redox_genl_net_get(struct net *net);
 void wireless_redox_genl_net_put(struct net *net);
+bool wireless_redox_genl_netdev_exists(struct net *net, int ifindex);
 void wireless_redox_genl_clear(u8 *bytes, size_t len);
 void wireless_redox_genl_cookie(const struct redox_request *request, u64 cookie);
 void wireless_redox_genl_extack(const struct redox_request *request,
@@ -361,6 +363,16 @@ void wireless_redox_genl_net_get(struct net *net)
 void wireless_redox_genl_net_put(struct net *net)
 {
 	put_net(net);
+}
+
+bool wireless_redox_genl_netdev_exists(struct net *net, int ifindex)
+{
+	bool exists;
+
+	rcu_read_lock();
+	exists = dev_get_by_index_rcu(net, ifindex) != NULL;
+	rcu_read_unlock();
+	return exists;
 }
 
 void wireless_redox_genl_clear(u8 *bytes, size_t len)

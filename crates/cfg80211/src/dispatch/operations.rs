@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Typed nl80211 request routing. No transport-owned data is retained.
 use super::{
-    Context, Error, Limits, LinkTarget, Policy, Result, Target, ap,
+    Context, DiscoveryNetdev, Error, Limits, LinkTarget, Policy, Result, Target, ap,
     attributes::{Get, chandef, frequency, link_number, required, selector, unicast},
     common, existing_link, keys, scan, station, support, target, wiphy,
 };
@@ -308,6 +308,26 @@ pub struct FrameTx<'a> {
     pub link: Option<u8>,
 }
 
+/// Discovery dump filter, independent of the currently registered PHYs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DumpFilter {
+    /// Enumerate all visible PHYs.
+    All,
+    /// Match this raw Linux index, including an unknown or retired index.
+    ExactIndex(u32),
+}
+
+impl DumpFilter {
+    /// Apply only after restricting the inventory to the original namespace.
+    #[must_use = "filter the namespace-visible dump records"]
+    pub const fn matches(self, index: u32) -> bool {
+        match self {
+            Self::All => true,
+            Self::ExactIndex(wiphy) => wiphy == index,
+        }
+    }
+}
+
 /// Typed request operations, resolved against the namespace-visible inventory.
 #[derive(Debug)]
 pub enum Operation<'a> {
@@ -315,15 +335,15 @@ pub enum Operation<'a> {
     GetWiphy(WiphyId),
     /// `GET_WIPHY` multipart dump, optionally restricted to one wiphy.
     DumpWiphy {
-        /// Optional filter.
-        filter: Option<WiphyId>,
+        /// Original namespace-local discovery filter.
+        filter: DumpFilter,
         /// Userspace supports split wiphy records.
         split: bool,
     },
     /// `GET_INTERFACE`.
     GetInterface(Target),
     /// `GET_INTERFACE` multipart dump.
-    DumpInterfaces(Option<WiphyId>),
+    DumpInterfaces(DumpFilter),
     /// Create an interface under this wiphy.
     NewInterface(WiphyId, InterfaceConfig<'a>),
     /// Update existing interface.
@@ -414,6 +434,38 @@ fn filter<P: ProfileSource>(
     wiphy(registry, context, attrs).map(Some)
 }
 
+// Legacy dump handlers intentionally differ from strict single-object
+// resolution: WDEV supplies only its upper 32 bits and IFINDEX overrides
+// either earlier selector only for a wireless device.
+fn discovery_filter(
+    context: Context,
+    policy: &impl Policy,
+    attrs: &Request<'_, '_>,
+) -> Result<DumpFilter> {
+    let namespace = context.socket.namespace;
+    let mut index = attrs
+        .u64(u::NL80211_ATTR_WDEV)?
+        .map(|wdev| (wdev >> 32) as u32)
+        .or(attrs.u32(u::NL80211_ATTR_WIPHY)?);
+    if let Some(raw) = attrs.u32(u::NL80211_ATTR_IFINDEX)? {
+        let ifindex = core::num::NonZeroU32::new(raw).ok_or(Error::NO_DEVICE)?;
+        if raw > i32::MAX as u32 {
+            return Err(Error::NO_DEVICE);
+        }
+        match policy.discovery_netdev(namespace, ifindex) {
+            DiscoveryNetdev::Missing => return Err(Error::NO_DEVICE),
+            DiscoveryNetdev::Other => (),
+            DiscoveryNetdev::Wireless(wiphy) => index = Some(wiphy),
+        }
+    }
+    // nl80211_dump_interface narrows the signed 64-bit filter to int.
+    // Negative results are unrestricted. GET_WIPHY retains all u32 values.
+    if attrs.header().command() == u::NL80211_CMD_GET_INTERFACE {
+        index = index.filter(|&value| i32::try_from(value).is_ok());
+    }
+    Ok(index.map_or(DumpFilter::All, DumpFilter::ExactIndex))
+}
+
 fn phy_operation<'a, P: ProfileSource>(
     context: Context,
     registry: &Registry<'_, P>,
@@ -424,11 +476,11 @@ fn phy_operation<'a, P: ProfileSource>(
     let dump = attrs.header().is_dump();
     let operation = match cmd {
         u::NL80211_CMD_GET_WIPHY if dump => Operation::DumpWiphy {
-            filter: filter(registry, context, attrs)?,
+            filter: discovery_filter(context, policy, attrs)?,
             split: attrs.flag(u::NL80211_ATTR_SPLIT_WIPHY_DUMP),
         },
         u::NL80211_CMD_GET_INTERFACE if dump => {
-            Operation::DumpInterfaces(filter(registry, context, attrs)?)
+            Operation::DumpInterfaces(discovery_filter(context, policy, attrs)?)
         }
         u::NL80211_CMD_GET_WIPHY
         | u::NL80211_CMD_NEW_INTERFACE

@@ -59,6 +59,7 @@ unsafe extern "C" {
     fn wireless_redox_genl_initial_net(cookie: *mut u64) -> *mut c_void;
     fn wireless_redox_genl_net_get(net: *mut c_void);
     fn wireless_redox_genl_net_put(net: *mut c_void);
+    fn wireless_redox_genl_netdev_exists(net: *mut c_void, ifindex: i32) -> bool;
     fn wireless_redox_genl_clear(bytes: *mut u8, len: usize);
     fn wireless_redox_genl_cookie(view: *const View, cookie: u64);
     fn wireless_redox_genl_send(
@@ -178,6 +179,15 @@ impl Net {
         // SAFETY: the request's namespace remains alive throughout the call.
         unsafe { wireless_redox_genl_net_get(ptr.as_ptr()) };
         Self { ptr, id }
+    }
+
+    /// Query the actual namespace-local netdev table, including loopback
+    /// and other non-wireless devices. No borrowed netdev escapes RCU.
+    pub(crate) fn netdev_exists(&self, ifindex: NonZeroU32) -> bool {
+        i32::try_from(ifindex.get()).is_ok_and(|index| {
+            // SAFETY: this Net holds a reference throughout the RCU lookup.
+            unsafe { wireless_redox_genl_netdev_exists(self.ptr.as_ptr(), index) }
+        })
     }
 
     pub(crate) const fn id(&self) -> Namespace {
