@@ -104,3 +104,42 @@ read-only live inventory succeeded on both devices on 2026-12-06.
 An actual RF baseline requires the coordinated lease and single-link
 setup; the initial read-only inventory and local test are not that
 baseline. Native acceptance remains #246.
+
+### Measured 2026-12-06 C reference
+
+The Wave7 preset is `scripts/physical-wireless/wave7-baseline.sh`.
+Use the recorded exclusive lease and an unused IPv4 address. A root
+operator adds and removes only the scoped TCP/55275 input rule for
+the test station and designated wired interface. No persistent firewall
+changes. The script stages UCI changes, clones a temporary NM profile,
+waits for the recreated single-link AP, runs measurement and restores
+the original AP/profile under an exit trap. Run report.sh against a
+completed measured run for per-sample throughput, sampled aggregate CPU
+busy time, ping statistics, retry/error deltas and direction summaries.
+
+Actual 6 GHz channel 5 / EHT160, SAE/PMF, 2 spatial streams,
+Wave7 C ath12k and Wyse C mt7925 (existing modified mt7925-common).
+Asus wired link verified 2500 Mb/s. Three 30-second single-stream
+repetitions per direction, receiver Mb/s:
+
+| Repetition | Upload | Download | Upload TCP retransmits | Download TCP retransmits |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 942.186 | 868.875 | 0 | 0 |
+| 2 | 928.926 | 690.436 | 0 | 352 |
+| 3 | 942.844 | 863.418 | 0 | 0 |
+| Median | 942.186 | 863.418 | | |
+
+Median idle RTT 6.1625 / 5.8375 ms (upload/download observation
+windows). Median sampled busy time: Wyse 16.6484 / 14.1682%,
+Wave 22.9974 / 27.2504%, Asus 19.6112 / 17.2288%. The CPU windows
+include collection overhead; not CPU cost per byte. All six path
+proofs passed. The original MLO config hash was restored, the
+temporary connection and firewall rule removed, and both wired
+management paths verified. No native driver acceptance claimed.
+
+Raw receipts retained on Asus under the evidence root:
+`run-20261206T214652Z-VfnflljR` (status=measured, report.json) and
+`setup-20261206T214642Z-ch455B4w` (status=measured-and-restored).
+Use the exact measured kernel/firmware and effective RF settings
+for subsequent A/B. The evidence includes module/firmware hashes
+on disk, not a byte-for-byte attestation of the running image.
