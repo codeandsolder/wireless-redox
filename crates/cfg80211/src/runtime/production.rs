@@ -14,7 +14,7 @@ use crate::{
         self, ApState, Command, DiscoveryNetdev, Error, InterfaceState, Limits, LinkTarget,
         Operation, Policy, Result, ScanChannel, Socket, Target, replies,
     },
-    inventory::{InterfaceId, InterfaceView, Namespace, ProfileSource, Registry, WiphyId},
+    inventory::{InterfaceId, InterfaceView, Namespace, ProfileSource, Registry, Rename, WiphyId},
     nl80211::decoder::{Diagnostic, INDEX_LEN},
     runtime::connection::Transport,
 };
@@ -207,8 +207,6 @@ pub trait Control<P: ProfileSource, B>: Policy {
 /// Actual device-owned discovery metadata.
 #[derive(Clone, Copy, Debug)]
 pub struct WiphyReport<'a> {
-    /// Published PHY name.
-    pub name: &'a [u8],
     /// Qualified band/channel/rate/capability data.
     pub bands: &'a [replies::Band<'a>],
 }
@@ -396,13 +394,24 @@ pub struct Work<W> {
     pub owner: W,
 }
 
+/// Common router dispatch, including physical name projection work.
+#[derive(Debug)]
+pub enum DispatchResult<W> {
+    /// A synchronous native response.
+    Respond(Response),
+    /// Exact original driver work.
+    Execute(Work<W>),
+    /// Original common wiphy rename to execute outside serialization.
+    Rename(Rename),
+}
+
 /// Common dispatch result with original decoder diagnostic.
 #[derive(Debug)]
 pub struct Dispatched<W> {
     /// Warning to preserve on the original extack.
     pub warning: Option<Diagnostic>,
     /// Accepted synchronous result or owned execution.
-    pub result: Accepted<Work<W>>,
+    pub result: DispatchResult<W>,
 }
 
 /// One global router, with no allocation or hardware-specific state copy.
@@ -598,15 +607,15 @@ where
         Ok(())
     }
 
-    /// Join the original frontend only after dispatch executions and all
-    /// native/physical owners have drained. A retained request prevents reuse.
+    /// Check the exact closed original owner before external device removal.
+    ///
     /// # Errors
-    /// Foreign or not fully drained frontend.
-    pub fn retire<P: ProfileSource, B>(
-        &mut self,
-        registry: &mut Registry<'_, P>,
+    /// Retained frontend, flight or child ownership.
+    pub fn retirement_ready<P: ProfileSource, B>(
+        &self,
+        registry: &Registry<'_, P>,
         id: WiphyId,
-    ) -> Result<(P, F)>
+    ) -> Result<()>
     where
         F: Frontend<P, B>,
     {
@@ -622,6 +631,24 @@ where
         {
             return Err(Error::BUSY);
         }
+        registry.wiphy_detachable(id, crate::inventory::Phase::Closing)?;
+        Ok(())
+    }
+
+    /// Join the original frontend only after dispatch executions and all
+    /// native/physical owners have drained. A retained request prevents reuse.
+    /// # Errors
+    /// Foreign or not fully drained frontend.
+    pub fn retire<P: ProfileSource, B>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+    ) -> Result<(P, F)>
+    where
+        F: Frontend<P, B>,
+    {
+        self.retirement_ready::<P, B>(registry, id)?;
+        let index = self.find(id)?;
         let profile = registry.retire_wiphy_drained(id)?;
         let device = self.devices[index].0.take().ok_or(Error::STALE)?;
         Ok((profile, device.frontend))
@@ -790,8 +817,10 @@ impl<F: Policy, G: Policy> Policy for Routes<'_, F, G> {
         wiphy.map_or_else(
             || self.global.supports(None, command),
             |id| {
-                self.frontend(id)
-                    .is_some_and(|f| f.supports(Some(id), command))
+                self.frontend(id).is_some_and(|f| {
+                    command == crate::nl80211::uapi::NL80211_CMD_SET_WIPHY
+                        || f.supports(Some(id), command)
+                })
             },
         )
     }
@@ -853,6 +882,42 @@ where
         F: Frontend<P, B>,
         G: Control<P, B, Work = F::Work, Completion = F::Completion>,
     {
+        self.dispatch_inner(registry, input, fallback, output, None)
+    }
+
+    /// Continue the original SET_WIPHY after a successful physical rename.
+    /// The caller commits the exact receipt and invokes this under the same
+    /// serialization, so a mixed name/parameter request executes the name first.
+    ///
+    /// # Errors
+    /// Original request differs, stale name or a driver parameter rejection.
+    pub fn dispatch_after_rename<P: ProfileSource, B: AsRef<[u8]>>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        input: Input<'_, B>,
+        fallback: &dyn Fn(Namespace, NonZeroU32) -> DiscoveryNetdev,
+        output: replies::Encoding<'_>,
+        receipt: Rename,
+    ) -> Result<Dispatched<F::Work>>
+    where
+        F: Frontend<P, B>,
+        G: Control<P, B, Work = F::Work, Completion = F::Completion>,
+    {
+        self.dispatch_inner(registry, input, fallback, output, Some(receipt))
+    }
+
+    fn dispatch_inner<P: ProfileSource, B: AsRef<[u8]>>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        input: Input<'_, B>,
+        fallback: &dyn Fn(Namespace, NonZeroU32) -> DiscoveryNetdev,
+        output: replies::Encoding<'_>,
+        completed: Option<Rename>,
+    ) -> Result<Dispatched<F::Work>>
+    where
+        F: Frontend<P, B>,
+        G: Control<P, B, Work = F::Work, Completion = F::Completion>,
+    {
         self.open()?;
         let Input {
             transport,
@@ -863,7 +928,7 @@ where
         if retained.as_ref().is_some_and(|b| b.as_ref() != payload) {
             return Err(Error::INVALID);
         }
-        let command = dispatch::prepare(
+        let mut command = dispatch::prepare(
             transport.context,
             transport.features,
             payload,
@@ -873,12 +938,45 @@ where
             &self.routes(fallback),
         )?;
         let warning = command.warning;
+        if let Operation::SetWiphy(id, _, config) = &mut command.operation {
+            if let Some(name) = config.name.take() {
+                if let Some(receipt) = completed {
+                    if receipt.id() != *id
+                        || receipt.target().bytes() != name
+                        || registry.wiphy_name(*id)? != receipt.target()
+                    {
+                        return Err(Error::STALE);
+                    }
+                } else if let Some(ticket) = registry.begin_rename(*id, name)? {
+                    return Ok(Dispatched {
+                        warning,
+                        result: DispatchResult::Rename(ticket),
+                    });
+                }
+                if !config.has_parameters() {
+                    return Ok(Dispatched {
+                        warning,
+                        result: DispatchResult::Respond(Response::Ack),
+                    });
+                }
+            } else if completed.is_some() {
+                return Err(Error::STALE);
+            }
+            if !self
+                .live(*id)
+                .is_some_and(|f| f.supports(Some(*id), crate::nl80211::uapi::NL80211_CMD_SET_WIPHY))
+            {
+                return Err(Error::UNSUPPORTED);
+            }
+        } else if completed.is_some() {
+            return Err(Error::STALE);
+        }
         let destination = destination(&command.operation);
         if destination == Destination::Core {
             let response = self.discovery::<P, B>(registry, &command, output)?;
             return Ok(Dispatched {
                 warning,
-                result: Accepted::Respond(response),
+                result: DispatchResult::Respond(response),
             });
         }
         let ticket = self.next_ticket(destination, Purpose::Dispatch)?;
@@ -909,10 +1007,10 @@ where
             error
         })?;
         let result = match result {
-            Accepted::Respond(response) => Accepted::Respond(response),
+            Accepted::Respond(response) => DispatchResult::Respond(response),
             Accepted::Execute(owner) => {
                 self.flights[ticket.slot].0 = Some(ticket);
-                Accepted::Execute(Work { ticket, owner })
+                DispatchResult::Execute(Work { ticket, owner })
             }
         };
         Ok(Dispatched { warning, result })

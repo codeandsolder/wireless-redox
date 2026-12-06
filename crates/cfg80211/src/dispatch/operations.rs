@@ -221,6 +221,18 @@ pub struct WiphyConfig<'a> {
     /// RTS threshold.
     pub rts: Option<u32>,
 }
+impl WiphyConfig<'_> {
+    pub(crate) const fn has_parameters(self) -> bool {
+        self.channel.is_some()
+            || self.power.is_some()
+            || self.antennas.is_some()
+            || self.short_retry.is_some()
+            || self.long_retry.is_some()
+            || self.fragmentation.is_some()
+            || self.rts.is_some()
+    }
+}
+
 fn wiphy_config<'a>(attrs: &Request<'a, '_>) -> Result<WiphyConfig<'a>> {
     let power = match attrs.u32(u::NL80211_ATTR_WIPHY_TX_POWER_SETTING)? {
         None => None,

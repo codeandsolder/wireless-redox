@@ -106,6 +106,29 @@ where
             .encode(section, frontend, output)
     }
 
+    /// Encode the actual committed NEW_WIPHY configuration notification.
+    ///
+    /// # Errors
+    /// Stale owner or insufficient output.
+    pub fn rename_event<P: ProfileSource, B>(
+        &self,
+        registry: &Registry<'_, P>,
+        namespace: Namespace,
+        id: WiphyId,
+        output: replies::Encoding<'_>,
+    ) -> Result<replies::Event>
+    where
+        F: Frontend<P, B>,
+    {
+        Ok(replies::Event {
+            length: self.encode_wiphy::<P, B>(registry, namespace, id, None, output)?,
+            destination: replies::Destination::Multicast(
+                namespace,
+                crate::nl80211::Multicast::Config,
+            ),
+        })
+    }
+
     pub(super) fn encode_interface<P: ProfileSource, B>(
         &self,
         registry: &Registry<'_, P>,
@@ -266,6 +289,9 @@ where
                         DumpProgress::Complete
                     });
                 };
+                if registry.rename_pending(id) {
+                    return Ok(DumpProgress::Interrupted);
+                }
                 let report = self.wiphy::<P, B>(registry, namespace, id)?;
                 let sections = if split { report.sections() } else { 1 };
                 let frontend = self.live(id).ok_or(Error::STALE)?;

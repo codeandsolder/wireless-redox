@@ -448,10 +448,7 @@ mod production {
 
     impl NativeFrontend<Profile<'static>, Vec<u8>> for Device {
         fn wiphy_report(&self) -> WiphyReport<'_> {
-            WiphyReport {
-                name: b"scan-phy",
-                bands: &[],
-            }
+            WiphyReport { bands: &[] }
         }
         fn interface_report(
             &self,
@@ -599,7 +596,9 @@ mod production {
             replies::Encoding::new(&mut [0; 512], 0, false),
         ))?;
         assert!(retained.is_none());
-        let Accepted::Execute(work) = dispatched.result else {
+        let wireless_cfg80211::runtime::production::DispatchResult::Execute(work) =
+            dispatched.result
+        else {
             return Err("not executed".into());
         };
         let native = work.owner;

@@ -33,6 +33,8 @@ mod native_netdev;
 )]
 #[path = "../adapter/netdev.rs"]
 mod netdev;
+#[path = "native_wiphy_test_frontend.rs"]
+mod physical_parent;
 #[allow(
     dead_code,
     reason = "production core includes driver-facing entry points"
@@ -67,6 +69,7 @@ module! {
 
 struct NativeNetdevTest {
     registration: Registration,
+    _parent: physical_parent::Parent,
     id: wireless_cfg80211::inventory::WiphyId,
 }
 
@@ -74,7 +77,7 @@ impl kernel::Module for NativeNetdevTest {
     fn init(_: &'static ThisModule) -> Result<Self> {
         let notifier = Arc::new(native_netdev::Notifier::register()?, GFP_KERNEL)?;
         let registration = Registration::register(
-            frontend::Device::new(NonZeroU64::MIN, b"global", notifier.clone())?,
+            frontend::Device::new(NonZeroU64::MIN, notifier.clone())?,
             production_core::Capacities {
                 inventory: (2, 8, 0),
                 devices: 2,
@@ -82,6 +85,7 @@ impl kernel::Module for NativeNetdevTest {
                 reply_bytes: 4096,
             },
         )?;
+        let parent = physical_parent::Parent::register()?;
         let core = registration.core();
         let radio = NonZeroU64::new(2).ok_or(EINVAL)?;
         let net = genl::Net::initial()?;
@@ -89,17 +93,38 @@ impl kernel::Module for NativeNetdevTest {
             .reserve(
                 &net,
                 frontend::Profile(radio),
-                frontend::Device::new(radio, b"redox-native0", notifier)?,
+                frontend::Device::new(radio, notifier)?,
             )
             .map_err(|(e, _, _)| Error::from_errno(e.linux()))?;
         core.preparing(id, |frontend| frontend.set_core(core.clone()))
             .map_err(|e| Error::from_errno(e.linux()))?;
+        // SAFETY: test parent is retained by the module through child retirement.
+        if let Err(e) = unsafe {
+            core.attach_wiphy(
+                id,
+                &net,
+                parent.raw(),
+                Some(b"redox-native0"),
+                production_core::native_wiphy::Addresses {
+                    permanent: [2, 0, 0, 0, 0, 1],
+                    mask: [0; 6],
+                    list: &[],
+                },
+            )
+        } {
+            let _ = core.cancel(id);
+            return Err(Error::from_errno(e.linux()));
+        }
         if let Err(e) = core.publish(id) {
             let _ = core.cancel(id);
             return Err(Error::from_errno(e.linux()));
         }
         pr_info!("wireless-redox native netdev test registered\n");
-        Ok(Self { registration, id })
+        Ok(Self {
+            registration,
+            id,
+            _parent: parent,
+        })
     }
 }
 

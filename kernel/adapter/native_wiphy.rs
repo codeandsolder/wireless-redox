@@ -3,7 +3,11 @@
 //! No second wireless registry, no stock cfg80211 object, no C policy.
 
 use core::ptr::NonNull;
-use kernel::{bindings::net_device, prelude::*, sync::{Arc, Mutex}};
+use kernel::{
+    bindings::net_device,
+    prelude::*,
+    sync::{Arc, Mutex},
+};
 use wireless_cfg80211::inventory::{Name, Rename, WiphyId};
 
 use super::genl::Net;
@@ -12,13 +16,21 @@ unsafe extern "C" {
     fn wireless_redox_native_wiphy_class_register() -> c_int;
     fn wireless_redox_native_wiphy_class_unregister();
     fn wireless_redox_native_wiphy_register(
-        net: *mut c_void, parent: *mut c_void, index: u32,
-        name: *const u8, address: *const u8, mask: *const u8,
-        addresses: *const u8, count: usize, out: *mut *mut c_void,
+        net: *mut c_void,
+        parent: *mut c_void,
+        index: u32,
+        name: *const u8,
+        address: *const u8,
+        mask: *const u8,
+        addresses: *const u8,
+        count: usize,
+        out: *mut *mut c_void,
     ) -> c_int;
     fn wireless_redox_native_wiphy_unregister(dev: *mut c_void);
     fn wireless_redox_native_wiphy_rename(
-        dev: *mut c_void, old_name: *const u8, new_name: *const u8,
+        dev: *mut c_void,
+        old_name: *const u8,
+        new_name: *const u8,
     ) -> c_int;
     fn wireless_redox_native_wiphy_link(phy: *mut c_void, dev: *mut net_device) -> c_int;
     fn wireless_redox_native_wiphy_unlink(dev: *mut net_device);
@@ -32,7 +44,7 @@ impl Class {
         // SAFETY: Linux owns class registration serialization; registration
         // fails on an existing class, including the stock cfg80211 class.
         kernel::error::to_result(unsafe { wireless_redox_native_wiphy_class_register() })?;
-        Arc::new(Self, GFP_KERNEL)
+        Ok(Arc::new(Self, GFP_KERNEL)?)
     }
 }
 
@@ -57,13 +69,18 @@ impl Addresses<'_> {
         let unicast = |addr: &[u8; 6]| addr[0] & 1 == 0 && *addr != [0; 6];
         unicast(&self.permanent)
             && self.list.first().is_none_or(|a| *a == self.permanent)
-            && self.list.iter().enumerate().all(|(i, a)| unicast(a) && !self.list[..i].contains(a))
+            && self
+                .list
+                .iter()
+                .enumerate()
+                .all(|(i, a)| unicast(a) && !self.list[..i].contains(a))
     }
 }
 
 struct State {
     device: Option<NonNull<c_void>>,
-    links: usize,
+    children: usize,
+    parent: NonNull<c_void>,
 }
 
 // SAFETY: access to the actual registered device is serialized by the
@@ -72,7 +89,7 @@ unsafe impl Send for State {}
 
 /// Exact original physical device, not a name-based lookup. External
 /// calls are sleepable and must execute outside Core, RTNL and HIF locks.
-#[pin_data]
+#[pin_data(PinnedDrop)]
 pub(crate) struct Registered {
     id: WiphyId,
     #[pin]
@@ -84,8 +101,12 @@ impl Registered {
     /// The caller retains the actual live Linux parent through registration.
     /// The driver core retains its parent reference while the child is added.
     pub(crate) unsafe fn register(
-        class: Arc<Class>, net: &Net, parent: NonNull<c_void>, id: WiphyId,
-        name: Name, addresses: Addresses<'_>,
+        class: Arc<Class>,
+        net: &Net,
+        parent: NonNull<c_void>,
+        id: WiphyId,
+        name: Name,
+        addresses: Addresses<'_>,
     ) -> Result<Arc<Self>> {
         if !addresses.valid() {
             return Err(EINVAL);
@@ -93,7 +114,7 @@ impl Registered {
         let owner = Arc::pin_init(
             pin_init!(Self {
                 id,
-                state <- kernel::new_mutex!(State { device: None, links: 0 }, "native-wiphy"),
+                state <- kernel::new_mutex!(State { device: None, children: 0, parent }, "native-wiphy"),
                 _class: class,
             }),
             GFP_KERNEL,
@@ -103,9 +124,15 @@ impl Registered {
         // the synchronous generic device registration. C copies the bytes.
         kernel::error::to_result(unsafe {
             wireless_redox_native_wiphy_register(
-                net.raw().as_ptr(), parent.as_ptr(), id.index(), name.c_bytes().as_ptr(),
-                addresses.permanent.as_ptr(), addresses.mask.as_ptr(), addresses.list.as_ptr().cast(),
-                addresses.list.len(), &mut raw,
+                net.raw().as_ptr(),
+                parent.as_ptr(),
+                id.index(),
+                name.c_bytes().as_ptr(),
+                addresses.permanent.as_ptr(),
+                addresses.mask.as_ptr(),
+                addresses.list.as_ptr().cast(),
+                addresses.list.len(),
+                &mut raw,
             )
         })?;
         owner.state.lock().device = Some(NonNull::new(raw).ok_or(EIO)?);
@@ -117,41 +144,47 @@ impl Registered {
     }
 
     pub(crate) fn rename(&self, ticket: Rename) -> Result {
-        if self.id != ticket.id() { return Err(ESTALE); }
+        if self.id != ticket.id() {
+            return Err(Error::from_errno(-116));
+        }
         let state = self.state.lock();
         let dev = state.device.ok_or(ENODEV)?;
         // SAFETY: exact device is retained and its rename/unregister/link
         // calls are serialized. Name bytes remain live through the call.
         kernel::error::to_result(unsafe {
-            wireless_redox_native_wiphy_rename(dev.as_ptr(), ticket.original().c_bytes().as_ptr(),
-                ticket.target().c_bytes().as_ptr())
+            wireless_redox_native_wiphy_rename(
+                dev.as_ptr(),
+                ticket.original().c_bytes().as_ptr(),
+                ticket.target().c_bytes().as_ptr(),
+            )
         })
     }
 
-    /// The registered netdev must remain live until the returned guard
-    /// drops. The guard keeps the actual PHY/class alive until unlink.
-    pub(crate) unsafe fn link(
-        phy: Arc<Self>, dev: NonNull<net_device>,
-    ) -> Result<Link> {
-        {
+    /// Reserve a child before allocating its actual Linux netdev. This
+    /// holds the original physical parent and PHY until final unregister.
+    pub(crate) fn child(phy: Arc<Self>) -> Result<Child> {
+        let parent = {
             let mut state = phy.state.lock();
-            let raw = state.device.ok_or(ENODEV)?;
-            let count = state.links.checked_add(1).ok_or(EOVERFLOW)?;
-            // SAFETY: both original devices live through link creation;
-            // returned guard is dropped before netdev unregister.
-            kernel::error::to_result(unsafe {
-                wireless_redox_native_wiphy_link(raw.as_ptr(), dev.as_ptr())
-            })?;
-            state.links = count;
-        }
-        Ok(Link { phy, dev })
+            if state.device.is_none() {
+                return Err(ENODEV);
+            }
+            state.children = state.children.checked_add(1).ok_or(EOVERFLOW)?;
+            state.parent
+        };
+        Ok(Child {
+            phy,
+            parent,
+            dev: None,
+        })
     }
 
     /// Retire the actual class device only after all endpoint links drain.
     /// Retained stale handles cannot recreate a device or attach new links.
     pub(crate) fn unregister(&self) -> Result {
         let mut state = self.state.lock();
-        if state.links != 0 { return Err(EBUSY); }
+        if state.children != 0 {
+            return Err(EBUSY);
+        }
         if let Some(dev) = state.device.take() {
             // SAFETY: original registration, no child links; no callback
             // enters Core, sysfs active reads join during device removal.
@@ -161,8 +194,9 @@ impl Registered {
     }
 }
 
-impl Drop for Registered {
-    fn drop(&mut self) {
+#[pinned_drop]
+impl PinnedDrop for Registered {
+    fn drop(self: core::pin::Pin<&mut Self>) {
         // Last Arc cannot be released while any Link owns it.
         if self.unregister().is_err() {
             pr_err!("wireless-redox: wiphy dropped with retained links\n");
@@ -170,21 +204,51 @@ impl Drop for Registered {
     }
 }
 
-/// Exact per-netdev phy80211 symlink lifetime.
-pub(crate) struct Link {
+/// Original child reservation, retaining its physical parent throughout
+/// netdev registration, link publication and netdev unregister.
+pub(crate) struct Child {
     phy: Arc<Registered>,
-    dev: NonNull<net_device>,
+    parent: NonNull<c_void>,
+    dev: Option<NonNull<net_device>>,
 }
 
-// SAFETY: the link is owned by the original netdev owner, which joins all
-// callbacks and drops this guard before unregistering the actual netdev.
-unsafe impl Send for Link {}
+// SAFETY: the original netdev owner transfers this guard with its actual
+// device. All link operations serialize against the retained PHY.
+unsafe impl Send for Child {}
 
-impl Drop for Link {
+impl Child {
+    pub(crate) const fn parent(&self) -> NonNull<c_void> {
+        self.parent
+    }
+
+    /// SAFETY: the registered netdev remains live until unlink.
+    pub(crate) unsafe fn link(&mut self, dev: NonNull<net_device>) -> Result {
+        if self.dev.is_some() {
+            return Err(EBUSY);
+        }
+        let state = self.phy.state.lock();
+        let phy = state.device.ok_or(ENODEV)?;
+        // SAFETY: both original devices live through link creation;
+        // the owner unlinks before actual netdev unregister.
+        kernel::error::to_result(unsafe {
+            wireless_redox_native_wiphy_link(phy.as_ptr(), dev.as_ptr())
+        })?;
+        self.dev = Some(dev);
+        Ok(())
+    }
+
+    pub(crate) fn unlink(&mut self) {
+        if let Some(dev) = self.dev.take() {
+            let _state = self.phy.state.lock();
+            // SAFETY: the original netdev remains registered until unlink.
+            unsafe { wireless_redox_native_wiphy_unlink(dev.as_ptr()) };
+        }
+    }
+}
+
+impl Drop for Child {
     fn drop(&mut self) {
-        let mut state = self.phy.state.lock();
-        // SAFETY: original registered netdev lives until after this guard.
-        unsafe { wireless_redox_native_wiphy_unlink(self.dev.as_ptr()) };
-        state.links -= 1;
+        self.unlink();
+        self.phy.state.lock().children -= 1;
     }
 }

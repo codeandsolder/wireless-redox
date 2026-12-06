@@ -19,7 +19,7 @@ use wireless_cfg80211::{
     runtime::{
         connection::Transport,
         production::{
-            Accepted, DeviceSlot, Dispatched, DumpProgress, Input, Response, Router, WorkSlot,
+            DeviceSlot, DispatchResult, Dispatched, DumpProgress, Input, Response, Router, WorkSlot,
         },
     },
 };
@@ -41,7 +41,7 @@ fn init() -> Test<(Inventory, Routing)> {
         [const { None }; 8],
         [],
     ))?;
-    let mut global = Device::new(NS, b"global");
+    let mut global = Device::new(NS);
     global.set_domain(
         *b"00",
         wireless_cfg80211::dispatch::replies::RegScope::Global { cell_hint: false },
@@ -60,7 +60,7 @@ fn add(
     ns: Namespace,
     radio: NonZeroU64,
 ) -> Test<WiphyId> {
-    let id = check(router.reserve(reg, ns, Profile(radio), Device::new(radio, b"phy")))?;
+    let id = check(router.reserve(reg, ns, Profile(radio), Device::new(radio)))?;
     check(router.publish(reg, id))?;
     Ok(id)
 }
@@ -125,8 +125,9 @@ fn dispatch(
 }
 fn work(dispatched: Dispatched<Work>) -> Test<wireless_cfg80211::runtime::production::Work<Work>> {
     match dispatched.result {
-        Accepted::Execute(w) => Ok(w),
-        Accepted::Respond(r) => Err(format!("unexpected response: {r:?}")),
+        DispatchResult::Execute(w) => Ok(w),
+        DispatchResult::Respond(r) => Err(format!("unexpected response: {r:?}")),
+        DispatchResult::Rename(ticket) => Err(format!("unexpected rename: {ticket:?}")),
     }
 }
 fn complete(
@@ -570,7 +571,7 @@ mod diagnostic_dumps {
             &fallback,
             Encoding::new(&mut output, 0, false),
         )?;
-        let Accepted::Respond(Response::Reply(size)) = response.result else {
+        let DispatchResult::Respond(Response::Reply(size)) = response.result else {
             return Err(Error::INVALID);
         };
         Ok(output.get(..size).ok_or(Error::MESSAGE_SIZE)?.to_vec())
@@ -629,8 +630,8 @@ mod diagnostic_dumps {
         let (mut inv, mut router) = init()?;
         let mut reg = inv.registry();
         let ns2 = nz(9)?;
-        let a = check(router.reserve(&mut reg, NS, Profile(nz(2)?), Device::new(nz(2)?, b"a")))?;
-        let b = check(router.reserve(&mut reg, ns2, Profile(nz(3)?), Device::new(nz(3)?, b"b")))?;
+        let a = check(router.reserve(&mut reg, NS, Profile(nz(2)?), Device::new(nz(2)?)))?;
+        let b = check(router.reserve(&mut reg, ns2, Profile(nz(3)?), Device::new(nz(3)?)))?;
         for (id, alpha2) in [(b, *b"US"), (a, *b"PL")] {
             check(router.preparing(id))?.set_domain(
                 alpha2,

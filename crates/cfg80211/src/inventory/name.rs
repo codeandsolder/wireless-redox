@@ -9,7 +9,7 @@ use super::{Error, Phase, ProfileSource, Registry, WiphyId};
 use core::num::NonZeroU64;
 
 /// Maximum Linux wiphy name length, excluding the terminating NUL.
-pub const MAX_LEN: usize = 64;
+const MAX_LEN: usize = 64;
 
 /// An exact, NUL-terminated Linux device name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -202,5 +202,50 @@ impl<P: ProfileSource> Registry<'_, P> {
         w.rename = None;
         self.discovery_changed();
         Ok(())
+    }
+}
+
+impl<P: ProfileSource> Registry<'_, P> {
+    /// Resolve the exact private registration in its original namespace.
+    ///
+    /// # Errors
+    /// Stale, foreign or already published registration.
+    pub fn reserved_wiphy_name(
+        &self,
+        namespace: super::Namespace,
+        id: WiphyId,
+    ) -> Result<Name, Error> {
+        let w = self.wiphy(id)?;
+        if w.namespace != namespace {
+            return Err(Error::NotFound);
+        }
+        if w.phase != Phase::Reserved {
+            return Err(Error::State);
+        }
+        Ok(w.name)
+    }
+
+    /// Check that the actual sysfs parent may be unregistered. All original
+    /// interface registrations, including hidden ones, must have drained.
+    ///
+    /// # Errors
+    /// Stale, live, or still owns interfaces.
+    pub fn wiphy_detachable(&self, id: WiphyId, phase: Phase) -> Result<(), Error> {
+        let w = self.wiphy(id)?;
+        if !matches!(phase, Phase::Reserved | Phase::Closing) || w.phase != phase {
+            return Err(Error::State);
+        }
+        if self.interfaces.iter().flatten().any(|i| i.id.wiphy == id) {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+}
+
+impl<P: ProfileSource> Registry<'_, P> {
+    /// Whether this registration has an unresolved physical rename.
+    #[must_use = "interrupt discovery while the physical name changes"]
+    pub fn rename_pending(&self, id: WiphyId) -> bool {
+        self.wiphy(id).is_ok_and(|w| w.rename.is_some())
     }
 }
