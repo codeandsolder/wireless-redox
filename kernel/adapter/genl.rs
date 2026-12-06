@@ -307,10 +307,6 @@ impl<'a> Request<'a> {
         }
     }
 
-    pub(crate) const fn context(&self) -> Context {
-        self.context
-    }
-
     pub(crate) fn namespace(&self) -> Net {
         Net::acquire(self.net, self.context.socket.namespace)
     }
@@ -378,16 +374,14 @@ impl<'a> Request<'a> {
         let command = dispatch::prepare(
             self.context,
             self.features(),
-            self.payload,
+            self.payload(),
             self.view.flags,
             &mut scratch.0,
             registry,
             policy,
         );
-        if let Ok(ref command) = command
-            && let Some(warning) = command.warning
-        {
-            self.report(Some(warning), None, None);
+        if let Ok(ref command) = command {
+            self.warning(command.warning);
         }
         command
     }
