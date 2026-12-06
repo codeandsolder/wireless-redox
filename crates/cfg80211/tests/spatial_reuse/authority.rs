@@ -474,3 +474,162 @@ fn stale_trial_and_invalid_measurements() -> Test {
         Ok(())
     })
 }
+
+#[test]
+fn peer_policy_requires_original_client_authority() -> Test {
+    let channels = [entry(ch(Band::Ghz5, 36))];
+    let rules = [rule(5_170_000, 5_190_000, 20_000)];
+    let mut rf = checked(authority(
+        policy(&channels, &rules),
+        [DfsSlot::empty(); 1],
+        [GrantSlot::empty(); 2],
+        [NetworkSlot::empty(); 1],
+    ))?;
+    let mut owner = rf.owner();
+    let channel = checked(def(Band::Ghz5, 36))?;
+    let bssid = [2, 0, 0, 0, 0, 1];
+    let network = checked(owner.authorize_network(
+        NetworkEvidence {
+            bssid,
+            class: PowerClass::Legacy,
+            channel,
+            limits: Limits::default(),
+            expires_ms: DAY,
+        },
+        0,
+    ))?;
+    let grant = checked(owner.request(tx(channel, Operation::Client(network), DAY), 0))?;
+    let ad = sr::Advertisement {
+        origin: sr::Origin::Peer(bssid),
+        ..advertisement(&grant, 990)?
+    };
+    assert!(budget(&mut owner, ad, hardware(), 1000).is_ok());
+    assert_eq!(
+        budget(
+            &mut owner,
+            sr::Advertisement {
+                origin: sr::Origin::Peer([2, 0, 0, 0, 0, 2]),
+                ..ad
+            },
+            hardware(),
+            1001
+        ),
+        Err(sr::Error::Unsupported)
+    );
+    assert_eq!(
+        budget(
+            &mut owner,
+            sr::Advertisement {
+                origin: sr::Origin::LocalAp,
+                ..ad
+            },
+            hardware(),
+            1002
+        ),
+        Err(sr::Error::Unsupported)
+    );
+    assert_eq!(
+        budget(
+            &mut owner,
+            ad,
+            sr::Hardware {
+                revision: nz(6),
+                ..hardware()
+            },
+            1003
+        ),
+        Err(sr::Error::Stale)
+    );
+    checked(owner.withdraw_network(network, 1004))?;
+    assert!(matches!(
+        budget(&mut owner, ad, hardware(), 1005),
+        Err(sr::Error::Authority(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn unsafe_applied_power_and_device_ownership_never_authorize_host_change() -> Test {
+    with_grant(|owner, grant| {
+        let ad = advertisement(&grant, 990)?;
+        let b = checked(budget(owner, ad, hardware(), 1000))?;
+        let policy = feedback()?;
+        let mut baseline = baseline(ad.identity)?;
+        baseline.applied.owner = sr::TransitionOwner::Device;
+        let snapshot = sr::Snapshot {
+            now: stamp(1000),
+            applied: baseline.applied,
+            measurement: Some(&baseline),
+            trial: None,
+            last_rollback: None,
+        };
+        assert!(matches!(
+            policy.advise(b, snapshot),
+            Ok(sr::Advice::Observe {
+                change: sr::Change::Explore { .. },
+                ..
+            })
+        ));
+        let setting = sr::Setting {
+            non_srg: Some(offset(10)?),
+            srg: Some(offset(10)?),
+        };
+        let plan = checked(b.plan(setting))?;
+        assert!(
+            sr::AppliedPower::PerClass {
+                ordinary_mbm: 2300,
+                non_srg_mbm: Some(900),
+                srg_mbm: Some(1400)
+            }
+            .fits(&plan)
+        );
+        assert!(!sr::AppliedPower::Common(901).fits(&plan));
+        assert!(!sr::AppliedPower::Common(-1001).fits(&plan));
+        assert!(
+            !sr::AppliedPower::PerClass {
+                ordinary_mbm: 2300,
+                non_srg_mbm: Some(900),
+                srg_mbm: None
+            }
+            .fits(&plan)
+        );
+        let applied = sr::Applied {
+            setting,
+            power: sr::AppliedPower::Common(2300),
+            ..baseline.applied
+        };
+        assert!(matches!(
+            policy.advise(
+                b,
+                sr::Snapshot {
+                    applied,
+                    measurement: None,
+                    ..snapshot
+                }
+            ),
+            Ok(sr::Advice::Observe {
+                change: sr::Change::Disable,
+                ..
+            })
+        ));
+        let applied = sr::Applied {
+            power: sr::AppliedPower::Common(900),
+            ..applied
+        };
+        assert!(matches!(
+            policy.advise(
+                b,
+                sr::Snapshot {
+                    applied,
+                    measurement: None,
+                    ..snapshot
+                }
+            ),
+            Ok(sr::Advice::Observe {
+                change: sr::Change::Disable,
+                ..
+            })
+        ));
+        Ok(())
+    })
+}

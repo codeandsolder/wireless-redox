@@ -324,6 +324,8 @@ pub struct Plan {
     pub evaluated_at: Stamp,
     /// Original regulatory grant expiry in its monotonic ms domain.
     pub expires_ms: u64,
+    /// Minimum usable programmed power for the qualified waveform/service.
+    pub minimum_mbm: i32,
     /// Ordinary TX regulatory ceiling (does not include SR coupling).
     pub ordinary_mbm: i32,
     /// Maximum programmed power for non-SRG reuse TXOPs.
@@ -549,6 +551,7 @@ impl Budget {
             setting,
             evaluated_at: self.evaluated_at,
             expires_ms: self.expires_ms,
+            minimum_mbm: self.hardware.min_programmed_mbm,
             ordinary_mbm: self.regulatory_mbm,
             non_srg_mbm,
             srg_mbm,

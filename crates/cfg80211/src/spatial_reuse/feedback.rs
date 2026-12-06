@@ -32,24 +32,27 @@ pub enum AppliedPower {
 }
 
 impl AppliedPower {
-    const fn fits(self, plan: Plan) -> bool {
-        const fn class(actual: Option<i32>, limit: Option<i32>) -> bool {
+    /// Verify the actual enforced ceilings against the freshly qualified plan.
+    #[must_use = "fence or reprogram power when the applied setting no longer fits"]
+    pub const fn fits(self, plan: &Plan) -> bool {
+        const fn class(actual: Option<i32>, limit: Option<i32>, minimum: i32) -> bool {
             match (actual, limit) {
-                (Some(actual), Some(limit)) => actual <= limit,
+                (Some(actual), Some(limit)) => actual >= minimum && actual <= limit,
                 (None, None) => true,
                 _ => false,
             }
         }
         match self {
-            Self::Common(actual) => actual <= plan.common_mbm,
+            Self::Common(actual) => actual >= plan.minimum_mbm && actual <= plan.common_mbm,
             Self::PerClass {
                 ordinary_mbm,
                 non_srg_mbm,
                 srg_mbm,
             } => {
-                ordinary_mbm <= plan.ordinary_mbm
-                    && class(non_srg_mbm, plan.non_srg_mbm)
-                    && class(srg_mbm, plan.srg_mbm)
+                ordinary_mbm >= plan.minimum_mbm
+                    && ordinary_mbm <= plan.ordinary_mbm
+                    && class(non_srg_mbm, plan.non_srg_mbm, plan.minimum_mbm)
+                    && class(srg_mbm, plan.srg_mbm, plan.minimum_mbm)
             }
         }
     }
@@ -372,7 +375,7 @@ impl Feedback {
         // sufficiently sampled and actual service/fairness remains healthy.
         if budget
             .plan(old.setting)
-            .is_ok_and(|plan| old.power.fits(plan))
+            .is_ok_and(|plan| old.power.fits(&plan))
             && self.healthy(previous)
             && self.healthy(current)
             && self.sufficient(previous)
@@ -427,7 +430,7 @@ impl Feedback {
         // A narrower live power envelope can invalidate an old threshold.
         if !budget
             .plan(snapshot.applied.setting)
-            .is_ok_and(|plan| snapshot.applied.power.fits(plan))
+            .is_ok_and(|plan| snapshot.applied.power.fits(&plan))
         {
             return if snapshot.applied.setting.active() {
                 Self::disable(budget, snapshot)

@@ -92,6 +92,27 @@ fn start_request(target: Target, head: &[u8], channel: rf::ChannelDef) -> ap::St
     }
 }
 
+fn spatial_reuse_control() -> Test<wireless_cfg80211::spatial_reuse::ControlConfig> {
+    use wireless_cfg80211::{
+        nl80211::{
+            Attributes,
+            decoder::{Features, INDEX_LEN, NESTED, RequestHeader},
+            uapi as u,
+        },
+        spatial_reuse::ControlConfig,
+    };
+    let mut wire = [0; 16];
+    wire[0] = u::NL80211_CMD_START_AP;
+    wire[1] = 1;
+    let mut nested = [0; 8];
+    check(Attributes::new(&mut nested).u8(u::NL80211_HE_OBSS_PD_ATTR_SR_CTRL, 0))?;
+    check(Attributes::new(&mut wire[4..]).push(u::NL80211_ATTR_HE_OBSS_PD | NESTED, &nested))?;
+    let mut index = [0; INDEX_LEN];
+    let request = check(RequestHeader::parse(&wire, 1, Features::default()))?;
+    let request = check(request.validate(&mut index))?;
+    check(ControlConfig::from_request(&request))?.ok_or("missing SR control".into())
+}
+
 fn start(
     reg: &inv::Registry<'_, inv::Profile<'static>>,
     rf: &mut rf::Owner<'_, rf::Policy<'_>>,
@@ -121,7 +142,7 @@ fn start(
     let mut head = [0; 38];
     head[0] = 0x80;
     head[32] = 100;
-    let request = start_request(target, &head, grant.request.channel);
+    let mut request = start_request(target, &head, grant.request.channel);
     let config = Configuration {
         channel: Box::new(*grant),
         template: Box::new(head),
@@ -129,6 +150,16 @@ fn start(
         beacon_owner: BeaconOwner::Host,
         group_owner: GroupOwner::Host,
     };
+    request.spatial_reuse = Some(spatial_reuse_control()?);
+    let (error, config) = binding
+        .start(reg, rf, link, &request, config, 2)
+        .err()
+        .ok_or("unqualified spatial reuse start accepted")?;
+    assert_eq!(error, Error::UNSUPPORTED);
+    assert_eq!(link.phase(), Phase::Stopped);
+    assert_eq!(*config.channel, *grant);
+    assert_eq!(*config.template, head);
+    request.spatial_reuse = None;
     let ticket = check(binding.start(reg, rf, link, &request, config, 2))?;
     assert!(!link.data_allowed());
     check(binding.publish(reg, rf, link, ticket, 3))?;
