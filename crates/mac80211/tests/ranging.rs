@@ -74,6 +74,7 @@ fn key(owner: Radio, direction: Direction) -> Result<CalibrationKey> {
 
 struct Fixture {
     id: ExchangeId,
+    peer_radio: Radio,
     keys: [CalibrationKey; 4],
     observations: [Observation; 4],
 }
@@ -98,7 +99,6 @@ impl Fixture {
                 link: Some(nz(32)),
                 peer: Some(nz(33)),
             },
-            peer_radio: remote,
             channel_generation: nz(34),
             session: nz(35),
             measurement: nz(36),
@@ -129,6 +129,7 @@ impl Fixture {
         });
         Ok(Self {
             id,
+            peer_radio: remote,
             keys,
             observations,
         })
@@ -139,6 +140,7 @@ impl Fixture {
         let [ka, kb, kc, kd] = &self.keys;
         Exchange::new(
             self.id,
+            self.peer_radio,
             Timestamp::qualify(a, ka, None)?,
             Timestamp::qualify(b, kb, None)?,
             Timestamp::qualify(c, kc, None)?,
@@ -310,10 +312,7 @@ fn same_frequency_is_not_same_clock_and_stale_peer_is_rejected() -> Result<()> {
     assert_eq!(fixture.exchange(), Err(Error::Identity));
 
     let mut fixture = Fixture::new([0, 0, 20, 30])?;
-    fixture.id.peer_radio = radio(3);
-    for obs in &mut fixture.observations {
-        obs.exchange = fixture.id;
-    }
+    fixture.peer_radio = radio(3);
     assert_eq!(fixture.exchange(), Err(Error::Identity));
     Ok(())
 }
@@ -484,6 +483,7 @@ fn host_correction_is_borrowed_and_firmware_cannot_be_corrected_twice() -> Resul
     let [_, kb, kc, kd] = &fixture.keys;
     let exchange = Exchange::new(
         fixture.id,
+        fixture.peer_radio,
         qualified,
         Timestamp::qualify(b, kb, None)?,
         Timestamp::qualify(c, kc, None)?,

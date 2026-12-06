@@ -7,6 +7,8 @@
 
 mod calibration;
 mod characterize;
+/// Classic FTM peer-reported feedback, distinct from lab-calibrated ranging.
+pub mod peer;
 
 use core::num::{NonZeroU64, NonZeroU128};
 
@@ -173,31 +175,61 @@ impl Counter {
         if !self.contains(start) || !self.contains(end) {
             return Err(Error::Identity);
         }
-        let half = 1_u64 << (self.bits - 1);
-        let mut extension =
-            crate::clock_correlation::Counter::new(start, self.bits).map_err(|_| Error::Invalid)?;
-        let extended = extension.observe(end.ticks).map_err(|_| Error::Ambiguous)?;
-        let ticks = extended.ticks.wrapping_sub(start.ticks);
-        // Physical frequency is nominal * (1 +/- ppb / 1e9). Use outward
-        // rounding of the rational bounds and no compiler-runtime u128 division.
-        let numerator = u128::from(ticks) * 1_000_000_000_000;
-        let rate = u128::from(self.domain.clock.hz.get());
-        let error = u128::from(self.rate_error_ppb);
-        let low_div = NonZeroU128::new(rate * (1_000_000_000 + error)).ok_or(Error::Invalid)?;
-        let high_div = NonZeroU128::new(rate * (1_000_000_000 - error)).ok_or(Error::Invalid)?;
-        let half_numerator = u128::from(half) * 1_000_000_000_000;
-        if scaled_duration(half_numerator, low_div, true)
-            .is_some_and(|duration| duration <= u128::from(max_ps.get()))
-        {
-            return Err(Error::Ambiguous);
-        }
-        Bounds::new(
-            i64::try_from(scaled_duration(numerator, low_div, false).ok_or(Error::Overflow)?)
-                .map_err(|_| Error::Overflow)?,
-            i64::try_from(scaled_duration(numerator, high_div, true).ok_or(Error::Overflow)?)
-                .map_err(|_| Error::Overflow)?,
+        counter_duration(
+            start.ticks,
+            end.ticks,
+            self.bits,
+            self.domain.clock.hz,
+            self.rate_error_ppb,
+            max_ps,
         )
     }
+}
+
+// One modular, outward-rounded elapsed-duration implementation for both
+// physically qualified counters and peer-declared nominal wire units.
+// The caller, not this arithmetic, establishes common timebase identity.
+fn counter_duration(
+    start: u64,
+    end: u64,
+    bits: u8,
+    nominal_hz: NonZeroU64,
+    rate_error_ppb: u32,
+    max_ps: NonZeroU64,
+) -> Result<Bounds> {
+    if rate_error_ppb >= 1_000_000_000 {
+        return Err(Error::Invalid);
+    }
+    let ticks = crate::clock_correlation::Counter::raw_forward_delta(start, end, bits).map_err(
+        |error| match error {
+            crate::clock_correlation::Error::Ambiguous => Error::Ambiguous,
+            _ => Error::Invalid,
+        },
+    )?;
+    let half = 1_u64 << (bits - 1);
+    // Physical frequency is nominal * (1 +/- ppb / 1e9). Use outward
+    // rounding of the rational bounds and no compiler-runtime u128 division.
+    let numerator = u128::from(ticks) * 1_000_000_000_000;
+    let rate = u128::from(nominal_hz.get());
+    let error = u128::from(rate_error_ppb);
+    let low_div = NonZeroU128::new(rate * (1_000_000_000 + error)).ok_or(Error::Invalid)?;
+    let high_div = NonZeroU128::new(rate * (1_000_000_000 - error)).ok_or(Error::Invalid)?;
+    let half_numerator = u128::from(half) * 1_000_000_000_000;
+    if scaled_duration(half_numerator, low_div, true)
+        .is_some_and(|duration| duration <= u128::from(max_ps.get()))
+    {
+        return Err(Error::Ambiguous);
+    }
+    let bounds = Bounds::new(
+        i64::try_from(scaled_duration(numerator, low_div, false).ok_or(Error::Overflow)?)
+            .map_err(|_| Error::Overflow)?,
+        i64::try_from(scaled_duration(numerator, high_div, true).ok_or(Error::Overflow)?)
+            .map_err(|_| Error::Overflow)?,
+    )?;
+    if u64::try_from(bounds.hi).map_err(|_| Error::Duration)? > max_ps.get() {
+        return Err(Error::Duration);
+    }
+    Ok(bounds)
 }
 
 fn scaled_duration(numerator: u128, divisor: NonZeroU128, ceil: bool) -> Option<u128> {
@@ -209,13 +241,13 @@ fn scaled_duration(numerator: u128, divisor: NonZeroU128, ceil: bool) -> Option<
         .checked_add(u128::from(ceil && remainder != 0))
 }
 
-/// Original observation identity from the existing ranging session owner.
+/// Original logical observation identity from the existing ranging session
+/// owner. A peer association does not identify a remote physical radio or
+/// board. Only a separately qualified calibrated exchange binds that radio.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExchangeId {
     /// Local device/radio/link/peer incarnation.
     pub scope: Scope,
-    /// Remote radio/measurement endpoint incarnation.
-    pub peer_radio: Radio,
     /// Channel-context incarnation, including retune to the same geometry.
     pub channel_generation: NonZeroU64,
     /// Session incarnation, including reset/abort and dialog-token reuse.
@@ -505,13 +537,33 @@ impl<'a> Timestamp<'a> {
             i128::from(raw.hi) + i128::from(end.offset_ps.hi) - i128::from(self.offset_ps.lo),
         )?;
         // Bound both the original duration and its corrected interval.
-        if delta.hi < 0
-            || u64::try_from(raw.hi).map_err(|_| Error::Duration)? > max_ps.get()
-            || u64::try_from(delta.hi).map_err(|_| Error::Duration)? > max_ps.get()
-        {
+        if delta.hi < 0 || u64::try_from(delta.hi).map_err(|_| Error::Duration)? > max_ps.get() {
             return Err(Error::Duration);
         }
         Ok(delta)
+    }
+}
+
+fn same_endpoint(start: Timestamp<'_>, end: Timestamp<'_>) -> bool {
+    start.key.radio == end.key.radio
+        && start.observation.counter == end.observation.counter
+        && start.key.generation == end.key.generation
+        && start.key.board == end.key.board
+}
+
+fn local_radio(id: ExchangeId) -> Radio {
+    Radio {
+        device: id.scope.device,
+        radio: id.scope.radio,
+    }
+}
+
+fn local_link(id: ExchangeId, timestamp: Timestamp<'_>) -> bool {
+    match timestamp.observation.counter.domain.class {
+        Class::Tsf {
+            link: Some(link), ..
+        } => id.scope.link == Some(link),
+        _ => true,
     }
 }
 
@@ -528,6 +580,7 @@ fn same_frame(tx: &CalibrationKey, rx: &CalibrationKey) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Exchange<'a> {
     id: ExchangeId,
+    peer_radio: Radio,
     timestamps: [Timestamp<'a>; 4],
 }
 
@@ -538,17 +591,15 @@ impl<'a> Exchange<'a> {
     /// Wrong role, counter identity, exchange, radio scope or frame context.
     pub fn new(
         id: ExchangeId,
+        peer_radio: Radio,
         t1: Timestamp<'a>,
         t2: Timestamp<'a>,
         t3: Timestamp<'a>,
         t4: Timestamp<'a>,
     ) -> Result<Self> {
-        let local = Radio {
-            device: id.scope.device,
-            radio: id.scope.radio,
-        };
+        let local = local_radio(id);
         let endpoints = (t1.key.radio, t2.key.radio);
-        let remote = id.peer_radio;
+        let remote = peer_radio;
         if id.scope.peer.is_none()
             || local == remote
             || (endpoints != (local, remote) && endpoints != (remote, local))
@@ -557,16 +608,10 @@ impl<'a> Exchange<'a> {
                 .any(|t| t.observation.exchange != id)
             || [t1, t2, t3, t4].map(|stamp| stamp.observation.role)
                 != [Role::T1, Role::T2, Role::T3, Role::T4]
-            || t1.key.radio != t4.key.radio
-            || t2.key.radio != t3.key.radio
-            || t1.observation.counter != t4.observation.counter
-            || t2.observation.counter != t3.observation.counter
+            || !same_endpoint(t1, t4)
+            || !same_endpoint(t2, t3)
             || t1.observation.counter.domain.clock.domain
                 == t2.observation.counter.domain.clock.domain
-            || t1.key.generation != t4.key.generation
-            || t2.key.generation != t3.key.generation
-            || t1.key.board != t4.key.board
-            || t2.key.board != t3.key.board
             || t1.key.mode != t3.key.mode
             || !same_frame(t1.key, t2.key)
             || !same_frame(t3.key, t4.key)
@@ -574,15 +619,12 @@ impl<'a> Exchange<'a> {
             return Err(Error::Identity);
         }
         let local_timestamp = if t1.key.radio == local { t1 } else { t2 };
-        if let Class::Tsf {
-            link: Some(link), ..
-        } = local_timestamp.observation.counter.domain.class
-            && id.scope.link != Some(link)
-        {
+        if !local_link(id, local_timestamp) {
             return Err(Error::Identity);
         }
         Ok(Self {
             id,
+            peer_radio,
             timestamps: [t1, t2, t3, t4],
         })
     }
@@ -591,6 +633,12 @@ impl<'a> Exchange<'a> {
     #[must_use = "retain the unique exchange identity"]
     pub const fn id(&self) -> ExchangeId {
         self.id
+    }
+
+    /// Independently qualified remote physical radio identity.
+    #[must_use = "retain the remote physical calibration context"]
+    pub const fn peer_radio(&self) -> Radio {
+        self.peer_radio
     }
 
     /// All original qualified reports in T1, T2, T3, T4 order.
@@ -678,19 +726,23 @@ impl<'a> Measurement<'a> {
     /// # Errors
     /// Arithmetic overflow.
     pub fn distance_mm(&self) -> Result<DistanceMm> {
-        let scale = 299_792_458;
-        let denominator = 2_000_000_000;
-        let bounds = Bounds::from_wide(
-            wide_math::signed_div(i128::from(self.rtt_ps.lo) * scale, denominator, false)
-                .ok_or(Error::Overflow)?,
-            wide_math::signed_div(i128::from(self.rtt_ps.hi) * scale, denominator, true)
-                .ok_or(Error::Overflow)?,
-        )?;
-        Ok(DistanceMm {
-            lo: bounds.lo,
-            hi: bounds.hi,
-        })
+        distance_mm(self.rtt_ps)
     }
+}
+
+fn distance_mm(rtt_ps: Bounds) -> Result<DistanceMm> {
+    let scale = 299_792_458;
+    let denominator = 2_000_000_000;
+    let bounds = Bounds::from_wide(
+        wide_math::signed_div(i128::from(rtt_ps.lo) * scale, denominator, false)
+            .ok_or(Error::Overflow)?,
+        wide_math::signed_div(i128::from(rtt_ps.hi) * scale, denominator, true)
+            .ok_or(Error::Overflow)?,
+    )?;
+    Ok(DistanceMm {
+        lo: bounds.lo,
+        hi: bounds.hi,
+    })
 }
 
 /// Exact nominal stock Qualcomm cycle conversion: floor(cycles * 3125 / 3) ps.
