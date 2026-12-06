@@ -161,6 +161,68 @@ pub struct Revision {
     serial: u64,
 }
 
+impl Revision {
+    /// Exact peer association incarnation of this mapping.
+    #[must_use = "verify the original association before consuming mapping advice"]
+    pub const fn association(self) -> NonZeroU64 {
+        self.association
+    }
+}
+
+/// Directional eligibility at one qualified mapping revision, independent of
+/// actual RF, key, BA, ordering and publication authorization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Eligibility {
+    revision: Revision,
+    direction: Direction,
+    tid: u8,
+    live: u16,
+    resident: u16,
+    incarnations: [Option<NonZeroU64>; 15],
+}
+
+impl Eligibility {
+    /// Original mapping revision.
+    #[must_use = "retain exact mapping identity in selection advice"]
+    pub const fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    /// Original direction relative to AP MLD.
+    #[must_use = "do not substitute the opposite direction"]
+    pub const fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    /// Original TID.
+    #[must_use = "verify the actual classified traffic domain"]
+    pub const fn tid(&self) -> u8 {
+        self.tid
+    }
+
+    /// Logical permission including qualified dormant live links. This is
+    /// only a prospective activation candidate, not present TX permission.
+    #[must_use = "intersect with independently qualified activation admission"]
+    pub const fn live(&self) -> u16 {
+        self.live
+    }
+
+    /// Logical permission with the current disabled/residency mask applied.
+    #[must_use = "intersect with actual local publication gates"]
+    pub const fn resident(&self) -> u16 {
+        self.resident
+    }
+
+    /// Exact retained incarnation at the given on-air link number.
+    #[must_use = "reject reuse of an old link identity"]
+    pub fn incarnation(&self, number: u8) -> Option<NonZeroU64> {
+        self.incarnations
+            .get(usize::from(number))
+            .copied()
+            .flatten()
+    }
+}
+
 /// Original negotiation identity including its on-air dialog token.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Negotiation {
@@ -916,16 +978,33 @@ impl Authority {
         Ok(())
     }
 
-    /// Current protocol/residency mask. The latest possible TSF crossing a
+    /// Current protocol and residency eligibility. The latest possible TSF crossing a
     /// deadline blocks use of stale state, even if its timer has not run.
     /// Missing available BSS clock evidence cannot authorize timed traffic. If
     /// a closed, dormant or retired clock is unqualified, retain the intersection of
     /// current and possible future permission; never invent expiry. Supply
-    /// fresh correlation at each call. Disabled links are never substituted.
+    /// fresh correlation at each call. Disabled links remain prospective only; closed links are excluded.
     ///
     /// # Errors
     /// Missing time evidence, due mapping transition or invalid TID.
-    pub fn allowed(
+    pub fn eligibility(
+        &mut self,
+        direction: Direction,
+        tid: u8,
+        times: &[TimeWindow],
+    ) -> Result<Eligibility, Error> {
+        let live = self.protocol_live(direction, tid, times)?;
+        Ok(Eligibility {
+            revision: self.revision(),
+            direction,
+            tid,
+            live,
+            resident: live & !self.disabled,
+            incarnations: self.links.map(|link| link.map(|link| link.incarnation)),
+        })
+    }
+
+    fn protocol_live(
         &mut self,
         direction: Direction,
         tid: u8,
@@ -970,7 +1049,20 @@ impl Authority {
         }
         // Uncertain expiry can only restore default, a superset of every
         // current restriction, so the current mask remains sufficient.
-        Ok(mask & !self.disabled & !self.closed & LINK_MASK)
+        Ok(mask & !self.closed & LINK_MASK)
+    }
+
+    /// Current directional permission after independent disabled/residency
+    /// state is applied. Retains the exact existing mapping/time semantics.
+    /// # Errors
+    /// Missing time evidence, due mapping transition or invalid TID.
+    pub fn allowed(
+        &mut self,
+        direction: Direction,
+        tid: u8,
+        times: &[TimeWindow],
+    ) -> Result<u16, Error> {
+        Ok(self.protocol_live(direction, tid, times)? & !self.disabled)
     }
 
     /// Check a particular link before staging a publication.

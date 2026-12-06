@@ -8,6 +8,7 @@
 pub mod ap;
 pub mod bip;
 pub mod crypto;
+pub mod link_policy;
 pub mod link_reconfiguration;
 pub mod mlme;
 pub mod pmf;
