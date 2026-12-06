@@ -330,7 +330,7 @@ With the exact target compiler arguments described above:
 make -C "$KERNEL_SOURCE" O="$KERNEL_OUTPUT" ARCH=arm64 \
     M="$REPO/kernel/probe" MO="$PROBE_OUTPUT" \
     WIRELESS_REDOX_GENL_PROBE=1 wireless_genl_probe.o
-kernel/probe/check-stack.sh 4096 "$PROBE_OUTPUT/genl_probe_main.o"
+kernel/probe/check-stack.sh "$(sed -n 's/^CONFIG_FRAME_WARN=//p' "$KERNEL_OUTPUT/.config")" "$PROBE_OUTPUT/genl_probe_main.o"
 ```
 
 For final modpost, use `modules` instead of `wireless_genl_probe.o`, with
@@ -367,18 +367,98 @@ and notifier unregister joins socket-close callbacks. The family and its
 callback metadata are not reused within the module lifetime. Production
 driver composition and full userspace ABI qualification remain separate.
 
-Current qualification checkpoint (#212): the patched Wave 7 Linux 6.18.64
-ARM64 native generic-netlink composite links using the managed compiler
-wrappers. The 4096-byte Rust stack-frame check passes with a maximum frame of
-3264 bytes (35 measured functions). Full production ARM64 module modpost
-still requires the exact complete patched kernel's Module.symvers.
+## Qualification checkpoint (#197, 2026-12-06)
 
-An isolated patched Linux 6.18.64 x86-64 kernel and native probe module
-successfully build, pass modpost, boot and load. The live userspace harness
-passes 19,456 checks, including 370 policy rules, 99 nested policy records,
-actual extended ACK TLVs, 96/192/0-record dumps, socket-cookie rebinding,
-namespace isolation, global and namespace capability scopes, and
-all-network-namespace regulatory multicast. Original C differential testing
-matches 367,298 request fixtures and 80 notification payloads. These are
-standalone family qualification results, not physical-radio or final
-production integration results.
+The prepared Wave 7 Linux 6.18.64 ARM64 configuration has
+CONFIG_FRAME_WARN=2048. All three native diagnostic composites link with
+the original managed OpenWrt GCC 14.4.0 / Rust 1.99.1 compiler arguments.
+There are no undefined wide-arithmetic compiler helpers in the composites.
+The current compiler-emitted frame maxima are 1552 bytes (37 functions,
+native genl adapter), 1920 bytes (689 functions, MT7925 adapter), and
+1072 bytes (244 functions, MT7925 core). This measures individual frames,
+not full call-chain or interrupt stack bounds. The single-pass command
+family dispatch avoids intermediate large operation values and reduced
+the native genl maximum from 3264 to 1552 bytes.
+
+Reproduce the target object and full module gates with the exact prepared
+kernel build command, including the original managed compiler wrappers:
+
+```sh
+scripts/target-kbuild-qualification.sh object "$KERNEL_OUTPUT" "$SCRATCH" \
+    "$TARGET_MAKE" -j4
+scripts/target-kbuild-qualification.sh modules "$KERNEL_OUTPUT" "$SCRATCH" \
+    "$TARGET_MAKE" -j4
+```
+
+The second command requires the complete patched target Module.symvers,
+including the generic-netlink cookie export. It does not construct a
+replacement symbol table or substitute a different kernel. Object-mode
+success is not modpost success. Both modes use disposable output paths.
+The exact full target kernel build remains blocked at checksyscalls.sh
+by managed preprocessing (sccache-deduplicated #802).
+
+The isolated patched Linux 6.18.64 x86-64 kernel and native probe module
+build, pass modpost, boot and load. The live userspace harness passes
+25,176 checks, including original policy introspection, extended ACKs,
+multipart dumps, socket-cookie rebinding, privilege and namespace scopes,
+and regulatory multicast. Original C differential testing matches 367,298
+request fixtures, 80 notification payloads and 35,904 discovery cases.
+
+### Real client wire qualification
+
+The client harness runs actual trusted x86-64 iw, wpa_supplicant and
+hostapd binaries with their resolved dynamic library dependencies in a
+disposable QEMU/KVM guest. It uses no host module load, disks, network
+devices or physical passthrough. The native mode additionally checks all
+96 synthetic PHY names in order and one selected PHY, for 97 exact PHY
+records. The remaining common scenarios use an empty network namespace
+and the loopback interface; AP/station startup is expected to fail with
+the original client exit status because no wireless device exists.
+
+Prepare a single module-capable kernel image with the native patch and
+cfg80211 available as a module, not built in. Create separate absolute
+module filename lists in dependency load order: native probe only in
+native mode, original cfg80211 and its required dependencies in reference
+mode. Do not load both nl80211 implementations in one guest.
+
+```sh
+scripts/client-abi-parity.sh native "$GUEST_BZIMAGE" "$NATIVE_MODULE_LIST" \
+    "$GUEST_OUTPUT/usr/gen_init_cpio" "$SCRATCH" "$IW" "$SUPPLICANT" \
+    "$HOSTAPD" "$STRACE" - "$CACHE_WRAPPER" cc > native-console.log
+scripts/client-abi-parity.sh reference "$GUEST_BZIMAGE" "$C_MODULE_LIST" \
+    "$GUEST_OUTPUT/usr/gen_init_cpio" "$SCRATCH" "$IW" "$SUPPLICANT" \
+    "$HOSTAPD" "$STRACE" - "$CACHE_WRAPPER" cc > reference-console.log
+scripts/reference/check-client-abi.sh native native-console.log > native-wire.txt
+scripts/reference/check-client-abi.sh reference reference-console.log > reference-wire.txt
+cmp native-wire.txt reference-wire.txt
+```
+
+The checker verifies individual CLI exits and exact PHY identities. It
+decodes strace raw I/O hex dumps independently of strace's symbolic
+generic-netlink decoder, resolves the actual family ID through the control
+family, correlates responses by socket/sequence, and compares request
+flags, complete request and solicited response payloads, and terminal
+ACK/DONE status. It excludes dynamic transport identities, MSG_PEEK
+duplicates, asynchronous notifications and unrelated control-family
+metadata. Use strace 7.3 or compatible raw-dump format; the checker rejects
+incomplete dumps and unmatched requests. The live C probe independently
+covers asynchronous multicast and control-policy metadata.
+
+Recorded native result: iw 6.17, libnl 3.12, wpa_supplicant 2.12 and stock
+hostapd 2.12 built with defconfig plus CONFIG_ELOOP_POLL=y (the minimal
+guest lacks epoll), strace 7.3. All 12 native CLI invocations passed their
+expected exit checks; the 18 correlated wireless exchanges match exactly
+the same binaries running against already-loaded Linux 7.3.1 C cfg80211 in
+a separate rootless host user/network namespace. The upstream hostapd
+2.12 release archive SHA256 is
+f43502561c28ba47ab77e18e1a973d07361c68cc8b14178e619bd5796b70eabd;
+build with the managed C compiler. No client source patch is required.
+
+The same-kernel C guest comparison is not yet qualified: preparing a new
+kernel output with CONFIG_PACKET and modular cfg80211 encounters the
+managed preprocessing failure above and a host objtool/libelf
+deprecated-declaration error. The cross-version host comparison is
+supplementary evidence, not a substitute for the identical-kernel gate.
+No physical radio is involved in these results; association, AP operation,
+throughput, latency, memory, recovery and same-firmware same-config A/B
+qualification remain separate device-dependent acceptance criteria.
