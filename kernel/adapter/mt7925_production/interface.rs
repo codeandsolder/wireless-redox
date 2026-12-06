@@ -7,10 +7,7 @@
 //! On failure the owner retains the original WCID and any registered netdev
 //! for explicit teardown outside Core, not a second or guessed identity.
 
-use core::{
-    num::{NonZeroU32, NonZeroUsize},
-    ptr::NonNull,
-};
+use core::num::{NonZeroU32, NonZeroUsize};
 use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::{
     dispatch,
@@ -23,6 +20,7 @@ use super::{
     mt7925_interface::{NativeInstall, NativeInterface},
     native_netdev::{self, Registered},
     netdev::{Endpoint, Transmit},
+    production_core::native_wiphy,
 };
 
 /// Configures only host storage. MAC, role, namespace, parent and WDEV
@@ -74,6 +72,7 @@ impl<P: Frontend, T: Transmit> Child<P, T> {
         &mut self,
         notifier: Arc<native_netdev::Notifier>,
         net: &Net,
+        phy: Arc<native_wiphy::Registered>,
         host: Host<'_>,
         tx: T,
         control: Arc<dyn native_netdev::Control>,
@@ -84,8 +83,9 @@ impl<P: Frontend, T: Transmit> Child<P, T> {
         {
             return Err(EBUSY);
         }
-        let parent = self.firmware.parent()?;
-        let raw = NonNull::new(parent.raw().cast()).ok_or(ENODEV)?;
+        if phy.id() != self.id().wiphy() {
+            return Err(Error::from_errno(dispatch::Error::STALE.linux()));
+        }
         let config = native_netdev::Config {
             id: self.id(),
             name: host.name,
@@ -93,11 +93,11 @@ impl<P: Frontend, T: Transmit> Child<P, T> {
             capacity: host.capacity,
             budget: host.budget,
         };
-        // SAFETY: parent is the original live PCI device retained by the
-        // physical owner and this local reference. No locks from Core or
-        // Port span Linux registration; the work receipt retains ownership.
+        // SAFETY: Core supplies the exact original wiphy projection. Its
+        // child guard retains the physical parent and sysfs link through
+        // netdev unregister. The original work receipt retains firmware.
         self.netdev =
-            Some(unsafe { Registered::register(notifier, net, Some(raw), config, tx, control)? });
+            Some(unsafe { Registered::register(notifier, net, phy, config, tx, control)? });
         Ok(())
     }
 

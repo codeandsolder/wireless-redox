@@ -789,6 +789,9 @@ mod genl;
 #[allow(dead_code, reason = "compile-only native endpoint registration")]
 #[path = "../adapter/native_netdev.rs"]
 mod native_netdev;
+#[allow(dead_code, reason = "compile-only native PHY projection")]
+#[path = "../adapter/production_core.rs"]
+mod production_core;
 #[allow(
     dead_code,
     reason = "compile-only original native firmware/host interface"
@@ -805,6 +808,7 @@ mod production_interface_check {
         mt7925_netdev::NativeTx,
         native_netdev::{Control, Notifier},
         netdev_check::Policy,
+        production_core::native_wiphy,
         production_interface::{Child, Host},
     };
     use kernel::{prelude::*, sync::Arc};
@@ -822,6 +826,7 @@ mod production_interface_check {
         &mut Endpoint,
         Arc<Notifier>,
         &Net,
+        Arc<native_wiphy::Registered>,
         Host<'_>,
         NativeTx<Diagnostic, Policy>,
         Arc<dyn Control>,

@@ -13,7 +13,10 @@ use wireless_mt7925::{
     session::Epoch,
 };
 
-use super::mt7925_driver::{Frontend, Live};
+use super::{
+    mt7925_driver::{Frontend, Live},
+    streaming::DeviceRef,
+};
 
 fn error(error: profile::Error) -> Error {
     match error {
@@ -24,6 +27,7 @@ fn error(error: profile::Error) -> Error {
 
 struct Inventory {
     epoch: Epoch,
+    parent: DeviceRef,
     hardware: Profile,
     common: Common,
     ranges: KVVec<FrequencyRange>,
@@ -98,6 +102,7 @@ impl Published {
         Ok(Self(Arc::new(
             Inventory {
                 epoch,
+                parent: live.context.resources.device().clone(),
                 hardware,
                 common,
                 ranges,
@@ -109,6 +114,11 @@ impl Published {
 
     pub(crate) fn epoch(&self) -> Epoch {
         self.0.epoch
+    }
+
+    /// Retain the actual PCI parent for the original Core projection.
+    pub(crate) fn parent(&self) -> DeviceRef {
+        self.0.parent.clone()
     }
 
     pub(crate) fn hardware(&self) -> Profile {

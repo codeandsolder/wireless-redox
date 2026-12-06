@@ -467,12 +467,6 @@ impl<P: Frontend> NativeInterface<P> {
         self.registration
     }
 
-    pub(super) fn parent(&self) -> Result<super::streaming::DeviceRef> {
-        self.firmware
-            .port
-            .with_live(|live| live.context.resources.device().clone())
-    }
-
     pub(super) fn capture_open(&self) -> bool {
         self.firmware
             .route
