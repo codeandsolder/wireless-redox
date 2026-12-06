@@ -418,6 +418,7 @@ impl<P: Frontend> Drop for FirmwareInterface<P> {
 /// outside Core. It is not a second reservation or a Linux ifindex.
 pub(crate) struct NativeInstall {
     id: InterfaceId,
+    namespace: Namespace,
     registration: InterfaceRegistration,
     epoch: Epoch,
 }
@@ -441,6 +442,7 @@ impl NativeInstall {
         }
         Ok(Self {
             id,
+            namespace,
             registration,
             epoch,
         })
@@ -452,6 +454,8 @@ impl NativeInstall {
 /// registered using native_netdev, not legacy wiphy/cfg80211.
 pub(crate) struct NativeInterface<P: Frontend> {
     id: InterfaceId,
+    namespace: Namespace,
+    registration: InterfaceRegistration,
     firmware: FirmwareInterface<P>,
 }
 
@@ -472,12 +476,34 @@ impl<P: Frontend> NativeInterface<P> {
         firmware.attach(HostIdentity::Native(request.id))?;
         Ok(Self {
             id: request.id,
+            namespace: request.namespace,
+            registration: request.registration,
             firmware,
         })
     }
 
     pub(crate) const fn id(&self) -> InterfaceId {
         self.id
+    }
+
+    pub(super) const fn namespace(&self) -> Namespace {
+        self.namespace
+    }
+
+    pub(super) const fn registration(&self) -> InterfaceRegistration {
+        self.registration
+    }
+
+    pub(super) fn parent(&self) -> Result<super::streaming::DeviceRef> {
+        self.firmware
+            .port
+            .with_live(|live| live.context.resources.device().clone())
+    }
+
+    pub(super) fn capture_open(&self) -> bool {
+        self.firmware
+            .route
+            .is_some_and(|route| self.firmware.interfaces.current(route))
     }
 
     pub(crate) fn station(&self) -> Option<Station> {

@@ -872,3 +872,57 @@ mod native_interface_check {
     #[used]
     static FENCE: unsafe fn(&mut Interface) -> Result = Interface::release_after_fence;
 }
+
+#[allow(dead_code, reason = "compile-only native endpoint namespace interface")]
+#[path = "../adapter/genl.rs"]
+mod genl;
+#[allow(dead_code, reason = "compile-only native endpoint registration")]
+#[path = "../adapter/native_netdev.rs"]
+mod native_netdev;
+#[allow(
+    dead_code,
+    reason = "compile-only original native firmware/host interface"
+)]
+#[path = "../adapter/mt7925_production/interface.rs"]
+mod production_interface;
+
+mod production_interface_check {
+    use super::{
+        genl::Net,
+        lifecycle_check::Diagnostic,
+        mt7925_driver::Port,
+        mt7925_interface::NativeInstall,
+        mt7925_netdev::NativeTx,
+        native_netdev::{Control, Notifier},
+        netdev_check::Policy,
+        production_interface::{Child, Host},
+    };
+    use kernel::{prelude::*, sync::Arc};
+    use wireless_cfg80211::{
+        dispatch,
+        inventory::{Profile, Registry},
+    };
+
+    type Endpoint = Child<Diagnostic, NativeTx<Diagnostic, Policy>>;
+    #[used]
+    static INSTALL: fn(Arc<Port<Diagnostic>>, NativeInstall) -> Result<Endpoint> =
+        Endpoint::install;
+    #[used]
+    static REGISTER: unsafe fn(
+        &mut Endpoint,
+        Arc<Notifier>,
+        &Net,
+        Host<'_>,
+        NativeTx<Diagnostic, Policy>,
+        Arc<dyn Control>,
+    ) -> Result = Endpoint::register;
+    #[used]
+    static PUBLISH: fn(&Endpoint, &mut Registry<'_, Profile<'static>>) -> dispatch::Result<()> =
+        Endpoint::publish::<Profile<'static>>;
+    #[used]
+    static CLOSE: fn(&mut Endpoint) = Endpoint::close_host;
+    #[used]
+    static RETIRE: unsafe fn(&mut Endpoint) -> Result = Endpoint::retire;
+    #[used]
+    static FENCE: unsafe fn(&mut Endpoint) -> Result = Endpoint::release_after_fence;
+}
