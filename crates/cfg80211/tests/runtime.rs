@@ -306,6 +306,7 @@ fn tx(sta: &mlme::Station, id: mlme::ConnectionId) -> Test<(Tx, TestPeer, Route)
             protected_data: false,
         },
         KeyOwner::Hardware,
+        [wireless_mac80211::runtime::tx::SequenceSource::Device; 16],
     ))?;
     let route = check(radio.add_queue(&peer, sta, 0, Traffic::NonQos))?;
     Ok((radio, peer, route))
@@ -506,14 +507,9 @@ fn scoped_gate_preserves_packet_and_fences_revoked_authority() -> Test {
         return Err("selection".into());
     };
     let mut slot = None;
-    let staged = check(
-        station::Gate::new(&reg, &mut rf, &mut radio, (7, 7000)).reserve(
-            &live,
-            q,
-            |_| 100,
-            &mut slot,
-        ),
-    )?;
+    let mut gate = station::Gate::new(&reg, &mut rf, &mut radio, (7, 7000));
+    let reservation = check(gate.reserve(&live, q, |_| 100, &mut slot))?;
+    let staged = check(gate.prepare(&live, reservation))?;
     let (packet, reservation) = slot.take().ok_or("lost packet")?.into_parts();
     assert_eq!(packet.as_ptr(), pointer);
     check(rf.revoke(grant.ticket, 8))?;

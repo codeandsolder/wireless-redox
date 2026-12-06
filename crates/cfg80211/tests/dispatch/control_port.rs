@@ -210,6 +210,7 @@ fn tx(connection: &Connection<Vec<u8>>, sta: &mlme::Station) -> TestResult<(Tx, 
         connection.binding().id(),
         connection.association().ok_or("association")?.port_policy(),
         KeyOwner::Hardware,
+        [wireless_mac80211::runtime::tx::SequenceSource::Device; 16],
     ))?;
     Ok((radio, peer))
 }

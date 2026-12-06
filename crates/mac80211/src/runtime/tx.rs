@@ -11,6 +11,7 @@ use core::{num::NonZeroU64, ops::DerefMut};
 use wireless_ieee80211::msdu::EthernetHeader;
 
 pub mod ba;
+pub use crate::tx_scheduler::{SequenceAssignment, SequenceRange, SequenceSource};
 
 use crate::{
     mlme::{self, Admission, ConnectionId, RxLink},
@@ -479,6 +480,7 @@ pub struct Publication {
     receipt: Receipt,
     protection: Protection,
     aggregation: crate::tx_ba::TxDisposition,
+    sequence: SequenceAssignment,
 }
 
 impl Publication {
@@ -501,6 +503,13 @@ impl Publication {
     #[must_use = "use the actual negotiated aggregation owner"]
     pub const fn aggregation(self) -> crate::tx_ba::TxDisposition {
         self.aggregation
+    }
+
+    /// Actual sequence assignment for this original physical MPDU set.
+    /// Hardware-translated traffic never consumes host sequence numbers.
+    #[must_use = "program the original qualified sequence owner"]
+    pub const fn sequence(self) -> SequenceAssignment {
+        self.sequence
     }
 
     /// Exact encryption mode and key programming epoch for this attempt.
@@ -538,6 +547,8 @@ where
 
     /// Register the actual current MLME peer. The caller retains precisely
     /// one returned owner per connection in its connection record.
+    /// Sequence producers are explicitly selected for all sixteen TIDs and
+    /// cannot change during this peer incarnation.
     ///
     /// # Errors
     /// Foreign connection, invalid control protocol or exhausted scheduler.
@@ -547,6 +558,7 @@ where
         id: ConnectionId,
         policy: PortPolicy,
         key_owner: KeyOwner,
+        sequences: [SequenceSource; 16],
     ) -> Result<Peer<K>, Error> {
         if station.current() != Some(id) {
             return Err(Error::Stale);
@@ -564,7 +576,7 @@ where
         Ok(Peer {
             connection: id,
             lifetime,
-            owner: self.scheduler.add_peer(lifetime)?,
+            owner: self.scheduler.add_peer(lifetime, sequences)?,
             policy,
             keys,
             selected_key: None,
@@ -778,6 +790,35 @@ where
         })
     }
 
+    /// Allocate the actual host sequence geometry of the original reserved
+    /// owner, only when its TID is host-owned.
+    ///
+    /// The physical owner supplies the number of independent sequence
+    /// numbers (one per MSDU/aggregate MPDU or fragment group, not descriptor).
+    /// It must retain the complete original emission set and validate actual
+    /// BA window admission. Repeated preparation with the same count is
+    /// idempotent; definite rollback preserves this exact range. Cancellation
+    /// returns/restores the unencoded original Ethernet owner, abandoning the
+    /// allocation rather than reusing its numbers or ciphertext.
+    ///
+    /// # Errors
+    /// Stale, stopped or non-host reservation, or invalid/changed geometry.
+    pub fn assign_sequences<K>(
+        &mut self,
+        peer: &Peer<K>,
+        station: &mlme::Station,
+        reservation: Reservation,
+        count: core::num::NonZeroU16,
+    ) -> Result<SequenceRange, Error> {
+        if self.scheduler.reserved_queue(reservation.ticket)? != reservation.route.queue {
+            return Err(Error::Stale);
+        }
+        peer.admit_intent(station, reservation.route, reservation.intent)?;
+        self.scheduler
+            .assign_sequences(reservation.ticket, count)
+            .map_err(Into::into)
+    }
+
     /// Bind an immutable physical attempt to the current protection epoch
     /// before DMA descriptor staging. No visibility is permitted yet.
     ///
@@ -806,6 +847,7 @@ where
             receipt,
             protection,
             aggregation,
+            sequence: self.scheduler.sequence_assignment(reservation.ticket)?,
         })
     }
 

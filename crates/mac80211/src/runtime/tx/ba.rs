@@ -6,33 +6,28 @@
 //! executed outside the gate, then acknowledged using its exact identity.
 
 use super::{Error, Packet, Peer, Radio, Route};
-pub use crate::tx_scheduler::BaDomain;
+pub use crate::tx_scheduler::{BaDomain, SequenceEvidence};
 use crate::{
-    mlme,
+    mlme::{self, Admission, RxLink},
+    pmf::Admitted,
+    rx_security,
     tx_ba::{self, Capabilities, Delba, Effect, SessionId, StartResult, StopMode, TxDisposition},
     tx_scheduler::{self as scheduler, OwnerSlot, PacketSlot, QueueSlot, Traffic},
 };
 use core::ops::DerefMut;
-use wireless_ieee80211::{
-    block_ack::{AddResponse, Delete},
-    sequence::Sequence,
-};
+use wireless_ieee80211::{block_ack::Action, frame::FrameType};
 
 /// An event for the existing peer/TID native BA owner.
 #[derive(Clone, Copy, Debug)]
-pub enum Event<'a> {
+pub enum Event {
     /// Actual joined start fence and next unassigned sequence.
-    StartFenced(SessionId, Sequence),
+    StartFenced(SessionId, SequenceEvidence),
     /// Original driver's initial start result and actual sequence.
-    DriverStarted(SessionId, StartResult, Sequence),
+    DriverStarted(SessionId, StartResult, SequenceEvidence),
     /// Original driver's asynchronous readiness.
     DriverReady(SessionId),
-    /// Admitted peer response, routed by the original link and agreement.
-    Response(SessionId, AddResponse<'a>),
     /// Actual driver agreement programming result.
     DriverEnabled(SessionId, bool),
-    /// Admitted recipient DELBA for this exact session.
-    PeerDelete(SessionId, Delete<'a>),
     /// Timer callback for the exact session.
     Expire(SessionId),
     /// Request stop, with destruction escalation when required.
@@ -174,18 +169,22 @@ where
     ///
     /// # Errors
     /// Foreign or stale event, unresolved fence or native BA rejection.
-    pub fn ba_event(
-        &mut self,
-        domain: BaDomain,
-        event: Event<'_>,
-        now_ms: u64,
-    ) -> Result<Work, Error> {
+    pub fn ba_event(&mut self, domain: BaDomain, event: Event, now_ms: u64) -> Result<Work, Error> {
         if matches!(
             event,
-            Event::StartFenced(..) | Event::StopFenced(_) | Event::DriverStopped(..)
+            Event::StartFenced(..)
+                | Event::DriverStarted(..)
+                | Event::StopFenced(_)
+                | Event::DriverStopped(..)
         ) {
             self.scheduler.ba_fenced(domain)?;
         }
+        let sequence = match event {
+            Event::StartFenced(_, evidence) | Event::DriverStarted(_, _, evidence) => {
+                Some(self.scheduler.fenced_sequence(domain, evidence)?)
+            }
+            _ => None,
+        };
         let state = self.scheduler.ba_mut(domain)?;
         if let Some((id, _)) = state.delba {
             match event {
@@ -204,20 +203,104 @@ where
         let session = &mut state.session;
         let prior = session.current();
         let effect = match event {
-            Event::StartFenced(id, sequence) => session.start_fenced(id, sequence, now_ms),
-            Event::DriverStarted(id, result, sequence) => {
-                session.driver_started(id, result, sequence, now_ms)
+            Event::StartFenced(id, _) => {
+                session.start_fenced(id, sequence.ok_or(Error::Stale)?, now_ms)
+            }
+            Event::DriverStarted(id, result, _) => {
+                session.driver_started(id, result, sequence.ok_or(Error::Stale)?, now_ms)
             }
             Event::DriverReady(id) => session.driver_ready(id, now_ms),
-            Event::Response(id, response) => session.response(id, response, now_ms),
             Event::DriverEnabled(id, accepted) => session.driver_enabled(id, accepted, now_ms),
-            Event::PeerDelete(id, body) => session.peer_delete(id, body),
             Event::Expire(id) => Ok(session.expire(id, now_ms)),
             Event::Stop(reason) => Ok(session.stop(reason)),
             Event::StopFenced(id) => session.stop_fenced(id),
             Event::DriverStopped(id, mode) => session.driver_stopped(id, mode),
             Event::Activity(id) => session.activity(id, now_ms).map(|()| Effect::None),
             Event::DelbaAccepted(_) => return Err(Error::Stale),
+        }
+        .map_err(Error::Ba)?;
+        self.apply_ba(domain, effect, prior, now_ms)
+    }
+
+    /// Receive a peer BA action already admitted by the PMF owner.
+    ///
+    /// The original receive link, addresses, association, key proof and
+    /// session generation are checked under the same serialization. A
+    /// deferred callback cannot reconstruct ownership from a dialog token
+    /// or numeric link ID. Recipient DELBA remains admissible while the
+    /// controlled port is closed, but a new agreement cannot be enabled.
+    ///
+    /// # Errors
+    /// Foreign or retired source, stale key/session, closed admission or
+    /// malformed/inapplicable action. No unqualified peer event is applied.
+    pub fn ba_receive<K>(
+        &mut self,
+        peer: &Peer<K>,
+        station: &mlme::Station,
+        source: RxLink,
+        id: SessionId,
+        frame: &Admitted<'_>,
+        now_ms: u64,
+    ) -> Result<Work, Error> {
+        peer.check_source(station, source)?;
+        if id.domain() != peer.lifetime() {
+            return Err(Error::Stale);
+        }
+        let request = station.request(source.connection).ok_or(Error::Stale)?;
+        let addresses = frame.header.addresses;
+        if frame.header.control.frame_type() != FrameType::Management
+            || frame.header.control.subtype() != 13
+        {
+            return Err(Error::Protocol);
+        }
+        if !request.target.matches(
+            source.id,
+            source.lifetime,
+            addresses.receiver,
+            addresses.transmitter,
+            addresses.bssid.ok_or(Error::Stale)?,
+            false,
+        ) {
+            return Err(Error::Stale);
+        }
+        if frame.header.control.protected() && frame.proof.is_none() {
+            return Err(Error::Protection);
+        }
+        if let Some(proof) = &frame.proof {
+            if proof.identity().scope
+                != (rx_security::Scope::Pairwise {
+                    peer: peer.lifetime(),
+                })
+                || proof.traffic() != rx_security::Traffic::Management
+            {
+                return Err(Error::Stale);
+            }
+            peer.keys()
+                .check_proof(proof)
+                .map_err(|_| Error::Protection)?;
+        }
+        let admission = station.admission(source);
+        if admission == Admission::Closed {
+            return Err(Error::Admission);
+        }
+        let action = Action::parse_body(frame.body).map_err(|_| Error::Protocol)?;
+        let domain = self
+            .scheduler
+            .ba_domains(peer.owner())?
+            .find(|domain| domain.tid() == id.tid())
+            .ok_or(Error::Stale)?;
+        let state = self.scheduler.ba_mut(domain)?;
+        if state.delba.is_some() {
+            return Err(Error::Stale);
+        }
+        let prior = state.session.current();
+        let effect = match action {
+            Action::AddResponse(response) if admission == Admission::Data => {
+                state.session.response(id, response, now_ms)
+            }
+            Action::AddResponse(_) => return Err(Error::Admission),
+            Action::Delete(body) => state.session.peer_delete(id, body),
+            Action::AddRequest(_) => return Err(Error::Protocol),
         }
         .map_err(Error::Ba)?;
         self.apply_ba(domain, effect, prior, now_ms)
