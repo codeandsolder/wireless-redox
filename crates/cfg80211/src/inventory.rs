@@ -829,6 +829,24 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         Ok(id)
     }
 
+    /// Exact pre-registration parameters of a hidden interface.
+    /// # Errors
+    /// Foreign namespace, stale or already published reservation.
+    pub fn reserved_interface(
+        &self,
+        namespace: Namespace,
+        id: InterfaceId,
+    ) -> Result<InterfaceRegistration, Error> {
+        if self.open_wiphy(id.wiphy)?.namespace != namespace {
+            return Err(Error::NotFound);
+        }
+        let i = self.interface(id)?;
+        if i.phase != Phase::Reserved {
+            return Err(Error::State);
+        }
+        Ok(i.spec.registration())
+    }
+
     /// Bind the actual registered Linux netdev to its original hidden interface.
     /// The caller retains the netdev and its namespace through rollback or retirement.
     /// # Errors
@@ -848,7 +866,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         if i.phase != Phase::Reserved || i.spec.ifindex.is_some() {
             return Err(Error::State);
         }
-        if !i.spec.role.has_netdev() || ifindex.get() > i32::MAX as u32 {
+        if !i.spec.role.has_netdev() || i32::try_from(ifindex.get()).is_err() {
             return Err(Error::Invalid);
         }
         if self.index_taken(namespace, ifindex, Some(id)) {
@@ -1531,7 +1549,7 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         let moving = self.moving(ticket)?;
         if id.wiphy != ticket.wiphy
             || self.interface(id)?.spec.ifindex.is_none()
-            || index.get() > i32::MAX as u32
+            || i32::try_from(index.get()).is_err()
         {
             return Err(Error::Invalid);
         }

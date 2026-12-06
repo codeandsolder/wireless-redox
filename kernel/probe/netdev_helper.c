@@ -11,6 +11,7 @@
 struct redox_netdev_ops {
 	int (*open)(const void *owner, struct net_device *dev);
 	void (*stop)(const void *owner, struct net_device *dev);
+	void (*renamed)(const void *owner, struct net_device *dev, const u8 *name);
 	bool (*xmit)(const void *owner, struct net_device *dev,
 		     struct sk_buff *skb);
 };
@@ -174,46 +175,6 @@ void wireless_redox_netdev_unregister(struct net_device *dev)
 	wiphy_unlock(wiphy);
 	rtnl_unlock();
 	free_netdev(dev);
-}
-
-void wireless_redox_netdev_queue(struct net_device *dev, bool writable)
-{
-	if (writable)
-		netif_wake_queue(dev);
-	else
-		netif_stop_queue(dev);
-}
-
-void wireless_redox_netdev_carrier(struct net_device *dev, bool connected)
-{
-	if (connected)
-		netif_carrier_on(dev);
-	else
-		netif_carrier_off(dev);
-}
-
-void wireless_redox_netdev_tx_result(struct net_device *dev, u32 bytes,
-				    bool accepted)
-{
-	if (!accepted) {
-		DEV_STATS_INC(dev, tx_dropped);
-		return;
-	}
-	local_bh_disable();
-	dev_sw_netstats_tx_add(dev, 1, bytes);
-	local_bh_enable();
-}
-
-void wireless_redox_netdev_rx_result(struct net_device *dev, u32 bytes,
-				    bool accepted)
-{
-	if (!accepted) {
-		DEV_STATS_INC(dev, rx_dropped);
-		return;
-	}
-	local_bh_disable();
-	dev_sw_netstats_rx_add(dev, bytes);
-	local_bh_enable();
 }
 
 /* The native monitor endpoint is receive-only. Unlike an Ethernet

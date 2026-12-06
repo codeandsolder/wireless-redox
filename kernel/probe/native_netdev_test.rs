@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Isolated production nl80211 and actual native Ethernet netdev lifecycle.
+//! No RF, scan, connection, data authorization or physical device is faked.
+
+use core::num::NonZeroU64;
+use kernel::{prelude::*, sync::Arc};
+
+#[path = "native_netdev_test_frontend.rs"]
+mod frontend;
+#[allow(
+    dead_code,
+    reason = "production transport includes driver-facing entry points"
+)]
+#[path = "../adapter/genl.rs"]
+mod genl;
+#[allow(
+    dead_code,
+    reason = "production skb includes driver-facing entry points"
+)]
+#[path = "../adapter/host_skb.rs"]
+mod host_skb;
+#[path = "../adapter/irq_lock.rs"]
+mod irq_lock;
+#[allow(
+    dead_code,
+    reason = "production endpoint includes driver-facing registration entry points"
+)]
+#[path = "../adapter/native_netdev.rs"]
+mod native_netdev;
+#[allow(
+    dead_code,
+    reason = "production endpoint includes driver-facing packet entry points"
+)]
+#[path = "../adapter/netdev.rs"]
+mod netdev;
+#[allow(
+    dead_code,
+    reason = "production core includes driver-facing entry points"
+)]
+#[path = "../adapter/production_core.rs"]
+mod production_core;
+#[allow(
+    dead_code,
+    reason = "production allocator includes driver-facing entry points"
+)]
+#[path = "../adapter/wireless_core.rs"]
+mod wireless_core;
+
+type Registration =
+    production_core::Registration<frontend::Profile, frontend::Device, frontend::Device>;
+
+impl production_core::Execute for frontend::Work {
+    type Completion = frontend::Completion;
+
+    fn execute(self, _: genl::Publisher) -> Self::Completion {
+        self.run()
+    }
+}
+
+module! {
+    type: NativeNetdevTest,
+    name: "wireless_native_netdev_test",
+    authors: ["wireless-redox contributors"],
+    description: "Isolated production nl80211 and actual Ethernet netdev lifecycle test",
+    license: "GPL",
+}
+
+struct NativeNetdevTest {
+    registration: Registration,
+    id: wireless_cfg80211::inventory::WiphyId,
+}
+
+impl kernel::Module for NativeNetdevTest {
+    fn init(_: &'static ThisModule) -> Result<Self> {
+        let notifier = Arc::new(native_netdev::Notifier::register()?, GFP_KERNEL)?;
+        let registration = Registration::register(
+            frontend::Device::new(NonZeroU64::MIN, b"global", notifier.clone())?,
+            production_core::Capacities {
+                inventory: (2, 8, 0),
+                devices: 2,
+                work: 8,
+                reply_bytes: 4096,
+            },
+        )?;
+        let core = registration.core();
+        let radio = NonZeroU64::new(2).ok_or(EINVAL)?;
+        let net = genl::Net::initial()?;
+        let id = core
+            .reserve(
+                &net,
+                frontend::Profile(radio),
+                frontend::Device::new(radio, b"redox-native0", notifier)?,
+            )
+            .map_err(|(e, _, _)| Error::from_errno(e.linux()))?;
+        core.preparing(id, |frontend| frontend.set_core(core.clone()))
+            .map_err(|e| Error::from_errno(e.linux()))?;
+        if let Err(e) = core.publish(id) {
+            let _ = core.cancel(id);
+            return Err(Error::from_errno(e.linux()));
+        }
+        pr_info!("wireless-redox native netdev test registered\n");
+        Ok(Self { registration, id })
+    }
+}
+
+impl Drop for NativeNetdevTest {
+    fn drop(&mut self) {
+        let core = self.registration.core();
+        if frontend::drain(&core, self.id).is_err() {
+            pr_err!("wireless-redox native netdev test failed to drain endpoints\n");
+        }
+        core.close_registration();
+        if core
+            .close(self.id)
+            .and_then(|()| core.retire(self.id))
+            .is_err()
+            || !core.empty()
+        {
+            pr_err!("wireless-redox native netdev test failed to retire\n");
+        } else {
+            pr_info!("wireless-redox native netdev test drained\n");
+        }
+    }
+}

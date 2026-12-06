@@ -107,12 +107,12 @@ fn spec(n: u8, role: Role) -> InterfaceSpec {
 
 fn iface(
     r: &mut Registry<'_, Profile<'_>>,
+    ns: NonZeroU64,
     w: WiphyId,
     s: InterfaceSpec,
 ) -> Result<InterfaceId, Error> {
     let i = r.reserve_interface(w, s.registration())?;
     if let Some(index) = s.ifindex {
-        let ns = if r.profile(NS, w).is_ok() { NS } else { nz(2)? };
         r.bind_ifindex(ns, i, index)?;
     }
     r.publish_interface(i)?;
@@ -194,7 +194,7 @@ fn registration_and_physical_reservations_survive_teardown() -> Result<(), Error
             registry.bind_ifindex(NS, pending, NonZeroU32::MIN),
             Err(Error::Stale)
         );
-        let live = iface(&mut registry, old, spec(1, Role::Ap))?;
+        let live = iface(&mut registry, NS, old, spec(1, Role::Ap))?;
         assert_ne!(pending, live);
         assert_eq!(live.wire().get() >> 32, u64::from(old.index()));
         assert_eq!(registry.resolve(NS, selector(live))?.spec.role, Role::Ap);
@@ -241,8 +241,8 @@ fn activation_link_and_completion_incarnations() -> Result<(), Error> {
     let mut owner = authority()?;
     let mut registry = owner.registry();
     let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
-    let first = iface(&mut registry, wiphy, spec(1, Role::Station))?;
-    let second_iface = iface(&mut registry, wiphy, spec(2, Role::Station))?;
+    let first = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
+    let second_iface = iface(&mut registry, NS, wiphy, spec(2, Role::Station))?;
     let act = registry.start(first)?;
     assert_eq!(registry.start(second_iface), Err(Error::Busy));
     assert_eq!(registry.running(first), Err(Error::State));
@@ -300,7 +300,7 @@ fn mld_link_domain_and_capability_intersection() -> Result<(), Error> {
     let mut registry = owner.registry();
     let wiphy = register(&mut registry, NS, snapshot)?;
     assert_eq!(registry.begin_move(wiphy, nz(3)?), Err(Error::Unsupported));
-    let first = iface(&mut registry, wiphy, spec(1, Role::Station))?;
+    let first = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
     let act = registry.start(first)?;
     registry.publish_start(act)?;
     for n in 0..15 {
@@ -341,9 +341,10 @@ fn namespace_move_reserves_both_namespaces_until_commit_or_rollback() -> Result<
     let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
     let ns2 = nz(2)?;
     let other = register(&mut registry, ns2, profile(&other_radios, &[]))?;
-    let first = iface(&mut registry, wiphy, spec(1, Role::Station))?;
+    let first = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
     let management = iface(
         &mut registry,
+        NS,
         wiphy,
         InterfaceSpec {
             ifindex: None,
@@ -352,6 +353,7 @@ fn namespace_move_reserves_both_namespaces_until_commit_or_rollback() -> Result<
     )?;
     iface(
         &mut registry,
+        ns2,
         other,
         InterfaceSpec {
             radio: other_id,
@@ -417,9 +419,9 @@ fn channel_change_is_atomic_and_rechecks_lifetimes() -> Result<(), Error> {
     let mut owner = authority()?;
     let mut registry = owner.registry();
     let wiphy = register(&mut registry, NS, profile(&radios, &combos))?;
-    let first = iface(&mut registry, wiphy, spec(1, Role::Station))?;
-    let second_iface = iface(&mut registry, wiphy, spec(2, Role::Ap))?;
-    let third = iface(&mut registry, wiphy, spec(3, Role::Station))?;
+    let first = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
+    let second_iface = iface(&mut registry, NS, wiphy, spec(2, Role::Ap))?;
+    let third = iface(&mut registry, NS, wiphy, spec(3, Role::Station))?;
     let old = channel(1, 5_180_000)?;
     let new = channel(2, 5_220_000)?;
     let ai = registry.start(first)?;
@@ -494,7 +496,7 @@ fn interface_change_keeps_old_registration_until_external_commit() -> Result<(),
     let mut registry = owner.registry();
     let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
     let original = spec(1, Role::Station);
-    let id = iface(&mut registry, wiphy, original)?;
+    let id = iface(&mut registry, NS, wiphy, original)?;
     let replacement = InterfaceSpec {
         role: Role::Ap,
         address: [2, 3, 4, 5, 6, 7],
@@ -552,7 +554,7 @@ fn role_values_and_mlo_qualification_are_explicit() -> Result<(), Error> {
     let mut owner = authority()?;
     let mut registry = owner.registry();
     let wiphy = register(&mut registry, NS, profile(&radios, &[]))?;
-    let station = iface(&mut registry, wiphy, spec(1, Role::Station))?;
+    let station = iface(&mut registry, NS, wiphy, spec(1, Role::Station))?;
     let activation = registry.start(station)?;
     registry.publish_start(activation)?;
     assert_eq!(
