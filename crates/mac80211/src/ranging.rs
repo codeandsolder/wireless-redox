@@ -1,0 +1,708 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Cooperative FTM/802.11az measurement arithmetic.
+//!
+//! Independent of session, firmware command, DMA and nl80211 ownership.
+//! Picoseconds are a reporting unit, not an accuracy claim. Never subtract
+//! clocks belonging to two peers.
+
+mod calibration;
+mod characterize;
+
+use core::num::{NonZeroU64, NonZeroU128};
+
+use crate::{
+    clock_correlation::{Class, Direction, Domain, Radio},
+    telemetry::{Scope, Stamp},
+    wide_math,
+};
+
+pub use calibration::{
+    Calibration, CalibrationKey, ChannelPath, Contribution, Mode, Preamble, Stage, Stages, Width,
+};
+pub use characterize::{Characterization, ReferenceObservation, ReferenceScratch, characterize};
+
+/// Measurement rejection; a failed sample remains available to its caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Invalid counter, channel geometry or interval.
+    Invalid,
+    /// Clock, radio, measurement token or generation mismatch.
+    Identity,
+    /// Missing, unknown or mismatched calibration.
+    Calibration,
+    /// Counter delta outside its unambiguous forward half-period.
+    Ambiguous,
+    /// Configured measurement duration exceeded.
+    Duration,
+    /// Integer arithmetic overflow.
+    Overflow,
+    /// Too few qualified reference observations or scratch entries.
+    InsufficientEvidence,
+}
+
+/// Checked measurement result.
+pub type Result<T> = core::result::Result<T, Error>;
+
+/// Inclusive signed picosecond bounds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Bounds {
+    lo: i64,
+    hi: i64,
+}
+
+impl Bounds {
+    /// Exact point without additional uncertainty.
+    #[must_use]
+    pub const fn point(value: i64) -> Self {
+        Self {
+            lo: value,
+            hi: value,
+        }
+    }
+
+    /// Construct inclusive bounds.
+    /// # Errors
+    /// Reversed bounds.
+    pub const fn new(lo: i64, hi: i64) -> Result<Self> {
+        if lo > hi {
+            return Err(Error::Invalid);
+        }
+        Ok(Self { lo, hi })
+    }
+
+    /// Inclusive lower endpoint.
+    #[must_use]
+    pub const fn lower(self) -> i64 {
+        self.lo
+    }
+
+    /// Inclusive upper endpoint.
+    #[must_use]
+    pub const fn upper(self) -> i64 {
+        self.hi
+    }
+
+    /// Midpoint, rounded toward zero.
+    #[must_use]
+    pub const fn midpoint(self) -> i64 {
+        i64::midpoint(self.lo, self.hi)
+    }
+
+    fn from_wide(lo: i128, hi: i128) -> Result<Self> {
+        Self::new(
+            i64::try_from(lo).map_err(|_| Error::Overflow)?,
+            i64::try_from(hi).map_err(|_| Error::Overflow)?,
+        )
+    }
+
+    fn add(self, other: Self) -> Result<Self> {
+        Self::new(
+            self.lo.checked_add(other.lo).ok_or(Error::Overflow)?,
+            self.hi.checked_add(other.hi).ok_or(Error::Overflow)?,
+        )
+    }
+
+    fn sub(self, other: Self) -> Result<Self> {
+        Self::new(
+            self.lo.checked_sub(other.hi).ok_or(Error::Overflow)?,
+            self.hi.checked_sub(other.lo).ok_or(Error::Overflow)?,
+        )
+    }
+}
+
+/// Exact hardware counter representation, with an explicit rate error bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Counter {
+    domain: Domain,
+    bits: u8,
+    rate_error_ppb: u32,
+}
+
+impl Counter {
+    /// Declare the source counter width and a qualified fractional rate bound.
+    /// A zero rate bound is an explicit assumption of exact rate, not unknown.
+    /// # Errors
+    /// Nonhardware domain, impossible width or rate uncertainty.
+    pub const fn new(domain: Domain, bits: u8, rate_error_ppb: u32) -> Result<Self> {
+        if bits == 0 || bits > 64 || rate_error_ppb >= 1_000_000_000 {
+            return Err(Error::Invalid);
+        }
+        match domain.class {
+            Class::Tsf { .. } | Class::WlanGlobal(_) | Class::PacketCounter { .. } => {}
+            _ => return Err(Error::Invalid),
+        }
+        Ok(Self {
+            domain,
+            bits,
+            rate_error_ppb,
+        })
+    }
+
+    /// Original qualified clock domain.
+    #[must_use]
+    pub const fn domain(self) -> Domain {
+        self.domain
+    }
+
+    /// Native counter width.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.bits
+    }
+
+    const fn mask(self) -> u64 {
+        u64::MAX >> (64 - self.bits)
+    }
+
+    fn contains(self, stamp: Stamp) -> bool {
+        stamp.clock == self.domain.clock && stamp.ticks & !self.mask() == 0
+    }
+
+    fn owns(self, radio: Radio) -> bool {
+        match self.domain.class {
+            Class::Tsf { radio: owner, .. } | Class::PacketCounter { radio: owner, .. } => {
+                owner == radio
+            }
+            Class::WlanGlobal(device) => device == radio.device,
+            _ => false,
+        }
+    }
+
+    fn elapsed(self, start: Stamp, end: Stamp, max_ps: NonZeroU64) -> Result<Bounds> {
+        if !self.contains(start) || !self.contains(end) {
+            return Err(Error::Identity);
+        }
+        let half = 1_u64 << (self.bits - 1);
+        let ticks = end.ticks.wrapping_sub(start.ticks) & self.mask();
+        if ticks >= half {
+            return Err(Error::Ambiguous);
+        }
+        // Physical frequency is nominal * (1 +/- ppb / 1e9). Use outward
+        // rounding of the rational bounds and no compiler-runtime u128 division.
+        let numerator = u128::from(ticks) * 1_000_000_000_000;
+        let rate = u128::from(self.domain.clock.hz.get());
+        let error = u128::from(self.rate_error_ppb);
+        let low_div = NonZeroU128::new(rate * (1_000_000_000 + error)).ok_or(Error::Invalid)?;
+        let high_div = NonZeroU128::new(rate * (1_000_000_000 - error)).ok_or(Error::Invalid)?;
+        let half_numerator = u128::from(half) * 1_000_000_000_000;
+        if scaled_duration(half_numerator, low_div, true)
+            .is_some_and(|duration| duration <= u128::from(max_ps.get()))
+        {
+            return Err(Error::Ambiguous);
+        }
+        Bounds::new(
+            i64::try_from(scaled_duration(numerator, low_div, false).ok_or(Error::Overflow)?)
+                .map_err(|_| Error::Overflow)?,
+            i64::try_from(scaled_duration(numerator, high_div, true).ok_or(Error::Overflow)?)
+                .map_err(|_| Error::Overflow)?,
+        )
+    }
+}
+
+fn scaled_duration(numerator: u128, divisor: NonZeroU128, ceil: bool) -> Option<u128> {
+    let (whole, rem) = wide_math::div_rem(numerator, divisor);
+    let (fraction, remainder) = wide_math::div_rem(rem * 1_000_000_000, divisor);
+    whole
+        .checked_mul(1_000_000_000)?
+        .checked_add(fraction)?
+        .checked_add(u128::from(ceil && remainder != 0))
+}
+
+/// Original observation identity from the existing ranging session owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExchangeId {
+    /// Local device/radio/link/peer incarnation.
+    pub scope: Scope,
+    /// Remote radio/measurement endpoint incarnation.
+    pub peer_radio: Radio,
+    /// Channel-context incarnation, including retune to the same geometry.
+    pub channel_generation: NonZeroU64,
+    /// Session incarnation, including reset/abort and dialog-token reuse.
+    pub session: NonZeroU64,
+    /// Unique exchange within that session.
+    pub measurement: NonZeroU64,
+}
+
+/// Original firmware timestamp validity indication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Validity {
+    /// Validity explicitly established by the source.
+    Valid,
+    /// Timestamp was absent.
+    Missing,
+    /// Timestamp was explicitly invalid.
+    Invalid,
+    /// Source does not establish validity.
+    Unknown,
+}
+
+/// Timestamp role within the cooperative exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role {
+    /// Responder transmits the measurement frame.
+    T1,
+    /// Initiator receives the measurement frame.
+    T2,
+    /// Initiator transmits the response frame.
+    T3,
+    /// Responder receives the response frame.
+    T4,
+}
+
+impl Role {
+    const fn direction(self) -> Direction {
+        match self {
+            Self::T1 | Self::T3 => Direction::Tx,
+            Self::T2 | Self::T4 => Direction::Rx,
+        }
+    }
+}
+
+/// Original sample in its native format, before firmware conversion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RawCounterSample {
+    /// Native raw counter definition, which may differ from the report clock.
+    pub counter: Counter,
+    /// Raw native counter value.
+    pub stamp: Stamp,
+}
+
+/// Original firmware group-delay correction provenance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReportState {
+    /// Group delay has not been applied.
+    Raw,
+    /// Group delay is already applied; optionally retain the raw counter.
+    FirmwareCorrected {
+        /// Generation and physical context used by firmware.
+        key: CalibrationKey,
+        /// Original raw sample, if firmware also exports it.
+        original: Option<RawCounterSample>,
+    },
+    /// Correction state is unknown, not equivalent to raw or calibrated.
+    Unknown,
+}
+
+/// Fine timestamp correction evidence, independent of group delay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FineEvidence {
+    /// Qualcomm nominal signed descriptor correction, with explicit
+    /// additional physical uncertainty for its clock and conversion.
+    Qualcomm {
+        /// Original signed descriptor code (0x8000 is invalid).
+        raw: i16,
+        /// Additional symmetric uncertainty in ps.
+        uncertainty_ps: u64,
+    },
+    /// Another adapter's independently qualified coefficient conversion.
+    Qualified {
+        /// Exact format/calibration incarnation.
+        source: NonZeroU64,
+        /// Original signed coefficient.
+        raw: i64,
+        /// Qualified physical correction bounds in ps.
+        correction_ps: Bounds,
+    },
+}
+
+impl FineEvidence {
+    /// Outward-rounded correction with its declared uncertainty.
+    /// # Errors
+    /// Invalid descriptor or unrepresentable bound.
+    pub fn bounds(self) -> Result<Bounds> {
+        match self {
+            Self::Qualcomm {
+                raw,
+                uncertainty_ps,
+            } => {
+                if raw == i16::MIN {
+                    return Err(Error::Calibration);
+                }
+                let numerator = i128::from(raw) * -3125;
+                let uncertainty = i128::from(uncertainty_ps);
+                Bounds::from_wide(
+                    wide_math::signed_div(numerator, 32, false).ok_or(Error::Overflow)?
+                        - uncertainty,
+                    wide_math::signed_div(numerator, 32, true).ok_or(Error::Overflow)?
+                        + uncertainty,
+                )
+            }
+            Self::Qualified { correction_ps, .. } => Ok(correction_ps),
+        }
+    }
+}
+
+/// Original fine coefficient and the signed correction already applied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AppliedFineEvidence {
+    /// Original coefficient and qualified correction bounds.
+    pub evidence: FineEvidence,
+    /// Actual signed correction already applied, in ps.
+    pub applied_ps: i64,
+}
+
+/// Whether fine correction must be applied to the original report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FineCorrection {
+    /// No fine correction is required by this qualified format.
+    NotRequired,
+    /// Apply this valid coefficient to the unadjusted report.
+    Apply(FineEvidence),
+    /// Firmware already applied the fine correction. If available, retain the
+    /// original coefficient for diagnostics but never apply it again.
+    AlreadyApplied(Option<AppliedFineEvidence>),
+    /// The source does not establish the correction state.
+    Unknown,
+}
+
+impl FineCorrection {
+    fn offset(self) -> Result<Bounds> {
+        match self {
+            Self::NotRequired | Self::AlreadyApplied(None) => Ok(Bounds::point(0)),
+            Self::AlreadyApplied(Some(applied)) => applied
+                .evidence
+                .bounds()?
+                .sub(Bounds::point(applied.applied_ps)),
+            Self::Apply(evidence) => evidence.bounds(),
+            Self::Unknown => Err(Error::Calibration),
+        }
+    }
+}
+
+/// Original timestamp observation, before any host group-delay correction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Observation {
+    /// Exact exchange owner.
+    pub exchange: ExchangeId,
+    /// Original timestamp role, never inferred from array order.
+    pub role: Role,
+    /// Timestamp counter definition.
+    pub counter: Counter,
+    /// Original reported ticks (raw or already corrected as marked).
+    pub reported: Stamp,
+    /// Original validity; zero ticks alone never establish missing/invalid.
+    pub validity: Validity,
+    /// Signed measurement uncertainty relative to the reported tick, in ps.
+    /// Includes correction uncertainty only when not separately represented by
+    /// the fine evidence.
+    pub uncertainty_ps: Bounds,
+    /// Fine timestamp correction provenance.
+    pub fine: FineCorrection,
+    /// Firmware group-delay correction provenance.
+    pub state: ReportState,
+}
+
+/// Retained correction evidence. Host contributions are borrowed, not copied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Applied<'a> {
+    /// Firmware applied the calibration recorded in the original report.
+    Firmware,
+    /// Host applies a qualified set of signed corrections once.
+    Host(&'a Calibration<'a>),
+}
+
+/// Qualified borrowed timestamp, retaining report and correction provenance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Timestamp<'a> {
+    observation: &'a Observation,
+    key: &'a CalibrationKey,
+    applied: Applied<'a>,
+    offset_ps: Bounds,
+}
+
+impl<'a> Timestamp<'a> {
+    /// Qualify a report against its exact required physical calibration context.
+    ///
+    /// A host calibration must be provided only for a raw report.
+    /// # Errors
+    /// Invalid timestamp, unknown/missing/stale calibration, double correction,
+    /// foreign counter or unrepresentable signed correction.
+    pub fn qualify(
+        observation: &'a Observation,
+        key: &'a CalibrationKey,
+        calibration: Option<&'a Calibration<'a>>,
+    ) -> Result<Self> {
+        if observation.validity != Validity::Valid {
+            return Err(Error::Invalid);
+        }
+        if observation.role.direction() != key.direction
+            || !observation.counter.contains(observation.reported)
+            || !observation.counter.owns(key.radio)
+        {
+            return Err(Error::Identity);
+        }
+        key.validate()?;
+        let offset = observation.uncertainty_ps.add(observation.fine.offset()?)?;
+        let (applied, offset_ps) = match (&observation.state, calibration) {
+            (ReportState::Raw, Some(cal)) if cal.key() == *key => {
+                (Applied::Host(cal), offset.add(cal.total_ps())?)
+            }
+            (
+                ReportState::FirmwareCorrected {
+                    key: used,
+                    original,
+                },
+                None,
+            ) if used == key => {
+                if original.is_some_and(|raw| {
+                    !raw.counter.contains(raw.stamp) || !raw.counter.owns(key.radio)
+                }) {
+                    return Err(Error::Identity);
+                }
+                (Applied::Firmware, offset)
+            }
+            _ => return Err(Error::Calibration),
+        };
+        Ok(Self {
+            observation,
+            key,
+            applied,
+            offset_ps,
+        })
+    }
+
+    /// Original report, even when host calibration was applied.
+    #[must_use]
+    pub const fn observation(self) -> &'a Observation {
+        self.observation
+    }
+
+    /// Actual calibration context.
+    #[must_use]
+    pub const fn key(self) -> &'a CalibrationKey {
+        self.key
+    }
+
+    /// Original correction provenance.
+    #[must_use]
+    pub const fn applied(self) -> Applied<'a> {
+        self.applied
+    }
+
+    /// Total signed host adjustment and measurement uncertainty.
+    #[must_use]
+    pub const fn offset_ps(self) -> Bounds {
+        self.offset_ps
+    }
+
+    fn elapsed(self, end: Self, max_ps: NonZeroU64) -> Result<Bounds> {
+        if self.observation.counter != end.observation.counter || self.key.radio != end.key.radio {
+            return Err(Error::Identity);
+        }
+        let raw = self.observation.counter.elapsed(
+            self.observation.reported,
+            end.observation.reported,
+            max_ps,
+        )?;
+        let delta = Bounds::from_wide(
+            i128::from(raw.lo) + i128::from(end.offset_ps.lo) - i128::from(self.offset_ps.hi),
+            i128::from(raw.hi) + i128::from(end.offset_ps.hi) - i128::from(self.offset_ps.lo),
+        )?;
+        // Bound both the original duration and its corrected interval.
+        if delta.hi < 0
+            || u64::try_from(raw.hi).map_err(|_| Error::Duration)? > max_ps.get()
+            || u64::try_from(delta.hi).map_err(|_| Error::Duration)? > max_ps.get()
+        {
+            return Err(Error::Duration);
+        }
+        Ok(delta)
+    }
+}
+
+fn same_frame(tx: &CalibrationKey, rx: &CalibrationKey) -> bool {
+    tx.mode == rx.mode
+        && tx.preamble == rx.preamble
+        && tx.ltf_repetitions == rx.ltf_repetitions
+        && tx.channel.packet == rx.channel.packet
+        && tx.channel.packet_center_khz == rx.channel.packet_center_khz
+}
+
+/// Four timestamp roles of an FTM exchange. T1/T4 use the responder clock;
+/// T2/T3 use the initiator clock. Direction is checked at construction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Exchange<'a> {
+    id: ExchangeId,
+    timestamps: [Timestamp<'a>; 4],
+}
+
+impl<'a> Exchange<'a> {
+    /// Bind T1 (responder TX), T2 (initiator RX), T3 (initiator TX),
+    /// T4 (responder RX), with exact token and endpoint validation.
+    /// # Errors
+    /// Wrong role, counter identity, exchange, radio scope or frame context.
+    pub fn new(
+        id: ExchangeId,
+        t1: Timestamp<'a>,
+        t2: Timestamp<'a>,
+        t3: Timestamp<'a>,
+        t4: Timestamp<'a>,
+    ) -> Result<Self> {
+        let local = Radio {
+            device: id.scope.device,
+            radio: id.scope.radio,
+        };
+        let endpoints = (t1.key.radio, t2.key.radio);
+        let remote = id.peer_radio;
+        if id.scope.peer.is_none()
+            || local == remote
+            || (endpoints != (local, remote) && endpoints != (remote, local))
+            || [t1, t2, t3, t4]
+                .iter()
+                .any(|t| t.observation.exchange != id)
+            || [t1, t2, t3, t4].map(|stamp| stamp.observation.role)
+                != [Role::T1, Role::T2, Role::T3, Role::T4]
+            || t1.key.radio != t4.key.radio
+            || t2.key.radio != t3.key.radio
+            || t1.observation.counter != t4.observation.counter
+            || t2.observation.counter != t3.observation.counter
+            || t1.observation.counter.domain.clock.domain
+                == t2.observation.counter.domain.clock.domain
+            || t1.key.generation != t4.key.generation
+            || t2.key.generation != t3.key.generation
+            || t1.key.board != t4.key.board
+            || t2.key.board != t3.key.board
+            || t1.key.mode != t3.key.mode
+            || !same_frame(t1.key, t2.key)
+            || !same_frame(t3.key, t4.key)
+        {
+            return Err(Error::Identity);
+        }
+        let local_timestamp = if t1.key.radio == local { t1 } else { t2 };
+        if let Class::Tsf {
+            link: Some(link), ..
+        } = local_timestamp.observation.counter.domain.class
+            && id.scope.link != Some(link)
+        {
+            return Err(Error::Identity);
+        }
+        Ok(Self {
+            id,
+            timestamps: [t1, t2, t3, t4],
+        })
+    }
+
+    /// Original exchange identity.
+    #[must_use]
+    pub const fn id(&self) -> ExchangeId {
+        self.id
+    }
+
+    /// All original qualified reports in T1, T2, T3, T4 order.
+    #[must_use]
+    pub const fn timestamps(&self) -> &[Timestamp<'a>; 4] {
+        &self.timestamps
+    }
+
+    /// Evaluate signed RTT = (T4 - T1) - (T3 - T2) using each endpoint's
+    /// own modular clock. Negative RTT remains diagnostic evidence.
+    /// # Errors
+    /// Ambiguous, overflowing, or excessive duration.
+    pub fn measure(&'a self, max_elapsed_ps: NonZeroU64) -> Result<Measurement<'a>> {
+        let [t1, t2, t3, t4] = self.timestamps;
+        let responder = t1.elapsed(t4, max_elapsed_ps)?;
+        let initiator = t2.elapsed(t3, max_elapsed_ps)?;
+        Ok(Measurement {
+            exchange: self,
+            responder,
+            initiator,
+            rtt_ps: responder.sub(initiator)?,
+        })
+    }
+}
+
+/// Inclusive signed free-space range bounds, in millimetres.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DistanceMm {
+    lo: i64,
+    hi: i64,
+}
+
+impl DistanceMm {
+    /// Inclusive lower range bound in mm.
+    #[must_use]
+    pub const fn lower(self) -> i64 {
+        self.lo
+    }
+
+    /// Inclusive upper range bound in mm.
+    #[must_use]
+    pub const fn upper(self) -> i64 {
+        self.hi
+    }
+}
+
+/// Qualified round-trip measurement including both original durations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Measurement<'a> {
+    exchange: &'a Exchange<'a>,
+    responder: Bounds,
+    initiator: Bounds,
+    rtt_ps: Bounds,
+}
+
+impl<'a> Measurement<'a> {
+    /// Original four timestamps and identity.
+    #[must_use]
+    pub const fn exchange(&self) -> &'a Exchange<'a> {
+        self.exchange
+    }
+
+    /// Responder elapsed duration in ps.
+    #[must_use]
+    pub const fn responder_ps(&self) -> Bounds {
+        self.responder
+    }
+
+    /// Initiator turnaround duration in ps.
+    #[must_use]
+    pub const fn initiator_ps(&self) -> Bounds {
+        self.initiator
+    }
+
+    /// Signed RTT including propagated bounded uncertainty in ps.
+    #[must_use]
+    pub const fn rtt_ps(&self) -> Bounds {
+        self.rtt_ps
+    }
+
+    /// Convert signed RTT to free-space range bounds, in millimetres.
+    ///
+    /// Uses the exact SI speed of light and outward rounding. This does not
+    /// correct multipath, medium velocity or antenna delay.
+    /// # Errors
+    /// Arithmetic overflow.
+    pub fn distance_mm(&self) -> Result<DistanceMm> {
+        let scale = 299_792_458;
+        let denominator = 2_000_000_000;
+        let bounds = Bounds::from_wide(
+            wide_math::signed_div(i128::from(self.rtt_ps.lo) * scale, denominator, false)
+                .ok_or(Error::Overflow)?,
+            wide_math::signed_div(i128::from(self.rtt_ps.hi) * scale, denominator, true)
+                .ok_or(Error::Overflow)?,
+        )?;
+        Ok(DistanceMm {
+            lo: bounds.lo,
+            hi: bounds.hi,
+        })
+    }
+}
+
+/// Exact nominal stock Qualcomm cycle conversion: floor(cycles * 3125 / 3) ps.
+///
+/// This is not a claim that another chipset uses this counter or that
+/// the actual oscillator is exact. Do not use absolute floors to unwrap.
+#[must_use]
+pub const fn qualcomm_nominal_ps(cycles: u32) -> u64 {
+    cycles as u64 * 3125 / 3
+}
+
+/// Stock Qualcomm signed fine correction, truncated toward zero as observed
+/// in PD2 d007c7bc..d007c7d4. The descriptor sentinel is not a zero correction.
+#[must_use]
+pub const fn qualcomm_fine_reported_ps(raw: i16) -> Option<i64> {
+    if raw == i16::MIN {
+        None
+    } else {
+        Some(raw as i64 * -3125 / 32)
+    }
+}

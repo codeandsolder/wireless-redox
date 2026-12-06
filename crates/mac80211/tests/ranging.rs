@@ -1,0 +1,701 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Qualified FTM/802.11az arithmetic, calibration and reference-path regression.
+
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+
+use wireless_mac80211::{
+    clock_correlation::{Class, Direction, Domain, Radio},
+    ranging::*,
+    telemetry::{Clock, Scope, Stamp},
+};
+
+const fn nz(value: u64) -> NonZeroU64 {
+    match NonZeroU64::new(value) {
+        Some(id) => id,
+        None => NonZeroU64::MIN,
+    }
+}
+
+const fn freq(value: u32) -> NonZeroU32 {
+    match NonZeroU32::new(value) {
+        Some(hz) => hz,
+        None => NonZeroU32::MIN,
+    }
+}
+
+const fn radio(value: u64) -> Radio {
+    Radio {
+        device: nz(value),
+        radio: nz(value + 10),
+    }
+}
+
+const fn domain(owner: Radio, id: u64, hz: u64) -> Domain {
+    Domain {
+        clock: Clock {
+            domain: nz(id),
+            hz: nz(hz),
+        },
+        class: Class::PacketCounter {
+            radio: owner,
+            counter: nz(id),
+        },
+    }
+}
+
+const fn channel() -> ChannelPath {
+    ChannelPath {
+        center_khz: freq(5_210_000),
+        primary_khz: freq(5_180_000),
+        configured: Width::Mhz80,
+        dynamic_center_khz: freq(5_190_000),
+        dynamic: Width::Mhz40,
+        packet_center_khz: freq(5_180_000),
+        packet: Width::Mhz20,
+    }
+}
+
+fn key(owner: Radio, direction: Direction) -> Result<CalibrationKey> {
+    Ok(CalibrationKey {
+        radio: owner,
+        board: owner.device,
+        generation: nz(7),
+        direction,
+        chains: nz(3),
+        channel: channel(),
+        preamble: Preamble::He,
+        ltf_repetitions: None,
+        mode: Mode::NonTriggerBased { secure: true },
+        temperature_mc: Some(31_000),
+        stages: Stages::new(&[Stage::Base, Stage::Chain])?,
+    })
+}
+
+struct Fixture {
+    id: ExchangeId,
+    keys: [CalibrationKey; 4],
+    observations: [Observation; 4],
+}
+
+impl Fixture {
+    fn new(ticks: [u64; 4]) -> Result<Self> {
+        Self::with_counters(
+            ticks,
+            Counter::new(domain(radio(1), 21, 10_000_000_000), 48, 0)?,
+            Counter::new(domain(radio(2), 22, 10_000_000_000), 48, 0)?,
+        )
+    }
+
+    fn with_counters(ticks: [u64; 4], responder: Counter, initiator: Counter) -> Result<Self> {
+        let local = radio(2);
+        let remote = radio(1);
+        let id = ExchangeId {
+            scope: Scope {
+                device: local.device,
+                radio: local.radio,
+                interface: Some(nz(31)),
+                link: Some(nz(32)),
+                peer: Some(nz(33)),
+            },
+            peer_radio: remote,
+            channel_generation: nz(34),
+            session: nz(35),
+            measurement: nz(36),
+        };
+        let keys = [
+            key(remote, Direction::Tx)?,
+            key(local, Direction::Rx)?,
+            key(local, Direction::Tx)?,
+            key(remote, Direction::Rx)?,
+        ];
+        let counters = [responder, initiator, initiator, responder];
+        let roles = [Role::T1, Role::T2, Role::T3, Role::T4];
+        let observations = core::array::from_fn(|i| Observation {
+            exchange: id,
+            role: roles[i],
+            counter: counters[i],
+            reported: Stamp {
+                clock: counters[i].domain().clock,
+                ticks: ticks[i],
+            },
+            validity: Validity::Valid,
+            uncertainty_ps: Bounds::point(0),
+            fine: FineCorrection::NotRequired,
+            state: ReportState::FirmwareCorrected {
+                key: keys[i],
+                original: None,
+            },
+        });
+        Ok(Self {
+            id,
+            keys,
+            observations,
+        })
+    }
+
+    fn exchange(&self) -> Result<Exchange<'_>> {
+        let [a, b, c, d] = &self.observations;
+        let [ka, kb, kc, kd] = &self.keys;
+        Exchange::new(
+            self.id,
+            Timestamp::qualify(a, ka, None)?,
+            Timestamp::qualify(b, kb, None)?,
+            Timestamp::qualify(c, kc, None)?,
+            Timestamp::qualify(d, kd, None)?,
+        )
+    }
+
+    fn set_measurement(&mut self, serial: u64) {
+        self.id.measurement = nz(serial);
+        for obs in &mut self.observations {
+            obs.exchange = self.id;
+        }
+    }
+
+    fn set_key(&mut self, index: usize, key: CalibrationKey) {
+        self.keys[index] = key;
+        self.observations[index].state = ReportState::FirmwareCorrected {
+            key,
+            original: None,
+        };
+    }
+}
+
+#[test]
+fn legacy_48_bit_rollover_signed_rtt_and_distance() -> Result<()> {
+    let fixture = Fixture::new([(1 << 48) - 100, 1_000_000, 1_000_150, 100])?;
+    let exchange = fixture.exchange()?;
+    let measured = exchange.measure(nz(100_000))?;
+    assert_eq!(measured.responder_ps(), Bounds::point(20_000));
+    assert_eq!(measured.initiator_ps(), Bounds::point(15_000));
+    assert_eq!(measured.rtt_ps(), Bounds::point(5_000));
+    let distance = measured.distance_mm()?;
+    assert_eq!((distance.lower(), distance.upper()), (749, 750));
+
+    let fixture = Fixture::new([1_000, 20_000, 20_200, 1_150])?;
+    let exchange = fixture.exchange()?;
+    let measured = exchange.measure(nz(100_000))?;
+    assert_eq!(measured.rtt_ps(), Bounds::point(-5_000));
+    let distance = measured.distance_mm()?;
+    assert_eq!((distance.lower(), distance.upper()), (-750, -749));
+    Ok(())
+}
+
+#[test]
+fn heterogeneous_clock_rates_and_quantization() -> Result<()> {
+    let responder = Counter::new(domain(radio(1), 21, 960_000_000), 32, 0)?;
+    let initiator = Counter::new(domain(radio(2), 22, 10_000_000_000), 48, 0)?;
+    let fixture =
+        Fixture::with_counters([u64::from(u32::MAX) - 1, 200, 220, 1], responder, initiator)?;
+    let exchange = fixture.exchange()?;
+    let measured = exchange.measure(nz(100_000))?;
+    assert_eq!(measured.responder_ps(), Bounds::point(3_125));
+    assert_eq!(measured.initiator_ps(), Bounds::point(2_000));
+    assert_eq!(measured.rtt_ps(), Bounds::point(1_125));
+
+    let fixture = Fixture::with_counters([0, 0, 0, 1], responder, initiator)?;
+    let exchange = fixture.exchange()?;
+    assert_eq!(
+        exchange.measure(nz(100_000))?.rtt_ps(),
+        Bounds::new(1_041, 1_042)?
+    );
+    Ok(())
+}
+
+#[test]
+fn wide_counter_avoids_overflow_in_intermediate_scaling() -> Result<()> {
+    let responder = Counter::new(domain(radio(1), 21, u64::MAX), 64, 0)?;
+    let initiator = Counter::new(domain(radio(2), 22, u64::MAX), 64, 0)?;
+    let fixture = Fixture::with_counters([0, 0, 0, 1 << 62], responder, initiator)?;
+    let exchange = fixture.exchange()?;
+    assert_eq!(
+        exchange.measure(nz(300_000_000_000))?.rtt_ps(),
+        Bounds::new(250_000_000_000, 250_000_000_001)?,
+    );
+    let responder = Counter::new(domain(radio(1), 21, 1), 64, 0)?;
+    let fixture = Fixture::with_counters([0, 0, 0, 1 << 62], responder, initiator)?;
+    let exchange = fixture.exchange()?;
+    assert_eq!(exchange.measure(nz(u64::MAX)), Err(Error::Overflow));
+    Ok(())
+}
+
+#[test]
+fn independent_rate_uncertainty_is_outward_rounded() -> Result<()> {
+    let responder = Counter::new(domain(radio(1), 21, 10_000_000_000), 48, 1_000)?;
+    let initiator = Counter::new(domain(radio(2), 22, 10_000_000_000), 48, 2_000)?;
+    let fixture = Fixture::with_counters([0, 0, 1_000_000, 1_000_100], responder, initiator)?;
+    let exchange = fixture.exchange()?;
+    let measured = exchange.measure(nz(200_000_000))?;
+    assert_eq!(
+        measured.responder_ps(),
+        Bounds::new(100_009_899, 100_010_101)?
+    );
+    assert_eq!(
+        measured.initiator_ps(),
+        Bounds::new(99_999_800, 100_000_201)?
+    );
+    assert_eq!(measured.rtt_ps(), Bounds::new(9_698, 10_301)?);
+    Ok(())
+}
+
+#[test]
+fn half_period_horizon_and_duration_rejections() -> Result<()> {
+    let a = Counter::new(domain(radio(1), 21, 10_000_000_000), 8, 0)?;
+    let b = Counter::new(domain(radio(2), 22, 10_000_000_000), 8, 0)?;
+    let fixture = Fixture::with_counters([250, 20, 22, 4], a, b)?;
+    let exchange = fixture.exchange()?;
+    assert_eq!(exchange.measure(nz(1_000))?.rtt_ps(), Bounds::point(800));
+    assert_eq!(exchange.measure(nz(999)), Err(Error::Duration));
+    assert_eq!(exchange.measure(nz(12_800)), Err(Error::Ambiguous));
+    let fixture = Fixture::with_counters([0, 0, 0, 128], a, b)?;
+    assert_eq!(
+        fixture.exchange()?.measure(nz(12_700)),
+        Err(Error::Ambiguous)
+    );
+    let fixture = Fixture::with_counters([5, 0, 0, 4], a, b)?;
+    assert_eq!(
+        fixture.exchange()?.measure(nz(12_700)),
+        Err(Error::Ambiguous)
+    );
+    let fixture = Fixture::with_counters([0, 0, 0, 256], a, b)?;
+    assert_eq!(fixture.exchange(), Err(Error::Identity));
+    Ok(())
+}
+
+#[test]
+fn invalid_clock_formats_and_role_identities() -> Result<()> {
+    let local = radio(2);
+    let d = domain(local, 22, 10_000_000_000);
+    assert_eq!(Counter::new(d, 0, 0), Err(Error::Invalid));
+    assert_eq!(Counter::new(d, 65, 0), Err(Error::Invalid));
+    assert_eq!(Counter::new(d, 48, 1_000_000_000), Err(Error::Invalid));
+    let host = Domain {
+        class: Class::HostMonotonic(nz(1)),
+        ..d
+    };
+    assert_eq!(Counter::new(host, 48, 0), Err(Error::Invalid));
+
+    let mut fixture = Fixture::new([0, 0, 20, 30])?;
+    let original = fixture.observations[0];
+    fixture.observations[0].role = Role::T3;
+    assert_eq!(fixture.exchange(), Err(Error::Identity));
+    fixture.observations[0] = original;
+    fixture.observations[0].exchange.session = nz(99);
+    assert_eq!(fixture.exchange(), Err(Error::Identity));
+    fixture.observations[0] = original;
+    fixture.observations[0].exchange.channel_generation = nz(99);
+    assert_eq!(fixture.exchange(), Err(Error::Identity));
+    fixture.observations[0] = original;
+    fixture.observations[0].reported.clock = d.clock;
+    assert_eq!(fixture.exchange(), Err(Error::Identity));
+    fixture.observations[0] = original;
+    fixture.observations[0].counter = Counter::new(domain(radio(3), 21, 10_000_000_000), 48, 0)?;
+    assert_eq!(fixture.exchange(), Err(Error::Identity));
+    Ok(())
+}
+
+#[test]
+fn same_frequency_is_not_same_clock_and_stale_peer_is_rejected() -> Result<()> {
+    let mut fixture = Fixture::new([0, 0, 20, 30])?;
+    let original = fixture.observations[3];
+    let wrong = Counter::new(domain(radio(1), 99, 10_000_000_000), 48, 0)?;
+    fixture.observations[3].counter = wrong;
+    fixture.observations[3].reported.clock = wrong.domain().clock;
+    assert_eq!(fixture.exchange(), Err(Error::Identity));
+    fixture.observations[3] = original;
+    let mut wrong = fixture.keys[3];
+    wrong.generation = nz(99);
+    fixture.set_key(3, wrong);
+    assert_eq!(fixture.exchange(), Err(Error::Identity));
+
+    let mut fixture = Fixture::new([0, 0, 20, 30])?;
+    fixture.id.peer_radio = radio(3);
+    for obs in &mut fixture.observations {
+        obs.exchange = fixture.id;
+    }
+    assert_eq!(fixture.exchange(), Err(Error::Identity));
+    Ok(())
+}
+
+#[test]
+fn different_frame_contexts_are_checked_without_forcing_equal_ack_rate() -> Result<()> {
+    let mut fixture = Fixture::new([0, 0, 20, 30])?;
+    let mut changed = fixture.keys[1];
+    changed.mode = Mode::NonTriggerBased { secure: false };
+    fixture.set_key(1, changed);
+    assert_eq!(fixture.exchange(), Err(Error::Identity));
+    changed = fixture.keys[0];
+    changed.radio = radio(2);
+    changed.direction = Direction::Rx;
+    changed.board = radio(2).device;
+    fixture.set_key(1, changed);
+    let mut tx = fixture.keys[2];
+    let mut rx = fixture.keys[3];
+    tx.preamble = Preamble::Legacy;
+    rx.preamble = Preamble::Legacy;
+    fixture.set_key(2, tx);
+    fixture.set_key(3, rx);
+    assert!(fixture.exchange().is_ok());
+    rx.channel.packet_center_khz = freq(5_200_000);
+    fixture.set_key(3, rx);
+    assert_eq!(fixture.exchange(), Err(Error::Identity));
+    Ok(())
+}
+
+#[test]
+fn validity_and_calibration_state_are_not_inferred_from_zero() -> Result<()> {
+    let mut fixture = Fixture::new([0, 0, 20, 30])?;
+    assert!(fixture.exchange().is_ok());
+    for validity in [Validity::Missing, Validity::Invalid, Validity::Unknown] {
+        fixture.observations[0].validity = validity;
+        assert_eq!(fixture.exchange(), Err(Error::Invalid));
+    }
+    fixture.observations[0].validity = Validity::Valid;
+    fixture.observations[0].state = ReportState::Unknown;
+    assert_eq!(fixture.exchange(), Err(Error::Calibration));
+    fixture.observations[0].state = ReportState::Raw;
+    assert_eq!(fixture.exchange(), Err(Error::Calibration));
+    let original = fixture.keys[0];
+    fixture.set_key(0, original);
+    fixture.observations[0].fine = FineCorrection::Unknown;
+    assert_eq!(fixture.exchange(), Err(Error::Calibration));
+    Ok(())
+}
+
+#[test]
+fn exact_stage_coverage_and_signed_cancellation() -> Result<()> {
+    let mut key = key(radio(1), Direction::Tx)?;
+    assert_eq!(Stages::new(&[]), Err(Error::Calibration));
+    assert_eq!(
+        Stages::new(&[Stage::Base, Stage::Base]),
+        Err(Error::Calibration)
+    );
+    assert_eq!(Stages::new(&[Stage::Chain]), Err(Error::Calibration));
+    let base = Contribution {
+        stage: Stage::Base,
+        correction_ps: Bounds::point(0),
+    };
+    let chain = Contribution {
+        stage: Stage::Chain,
+        correction_ps: Bounds::new(-200, -100)?,
+    };
+    let unexpected = Contribution {
+        stage: Stage::Lpc,
+        correction_ps: Bounds::point(10),
+    };
+    assert_eq!(Calibration::new(key, &[base]), Err(Error::Calibration));
+    assert_eq!(
+        Calibration::new(key, &[base, base]),
+        Err(Error::Calibration)
+    );
+    assert_eq!(
+        Calibration::new(key, &[base, unexpected]),
+        Err(Error::Calibration)
+    );
+    let contributions = [base, chain];
+    let valid = Calibration::new(key, &contributions)?;
+    assert_eq!(valid.total_ps(), Bounds::new(-200, -100)?);
+    assert_eq!(valid.contributions(), &contributions);
+    key.stages = Stages::new(&[Stage::Base, Stage::Chain, Stage::Lpc])?;
+    let wide = [
+        Contribution {
+            correction_ps: Bounds::point(i64::MAX),
+            ..base
+        },
+        Contribution {
+            correction_ps: Bounds::point(1),
+            ..chain
+        },
+        Contribution {
+            correction_ps: Bounds::point(-1),
+            ..unexpected
+        },
+    ];
+    assert_eq!(
+        Calibration::new(key, &wide)?.total_ps(),
+        Bounds::point(i64::MAX)
+    );
+    let wide = [
+        wide[0],
+        wide[1],
+        Contribution {
+            correction_ps: Bounds::point(0),
+            ..unexpected
+        },
+    ];
+    assert_eq!(Calibration::new(key, &wide), Err(Error::Overflow));
+    Ok(())
+}
+
+#[test]
+fn channel_and_temperature_calibration_are_exact() -> Result<()> {
+    let mut key = key(radio(1), Direction::Tx)?;
+    assert!(key.validate().is_ok());
+    key.channel.dynamic = Width::Mhz160;
+    assert_eq!(key.validate(), Err(Error::Invalid));
+    key.channel = channel();
+    key.channel.primary_khz = freq(5_300_000);
+    assert_eq!(key.validate(), Err(Error::Invalid));
+    key.channel = channel();
+    key.channel.packet_center_khz = freq(5_220_000);
+    assert_eq!(key.validate(), Err(Error::Invalid));
+    key.channel = channel();
+    key.stages = Stages::new(&[Stage::Base, Stage::Temperature])?;
+    key.temperature_mc = None;
+    assert_eq!(key.validate(), Err(Error::Calibration));
+    Ok(())
+}
+
+#[test]
+fn host_correction_is_borrowed_and_firmware_cannot_be_corrected_twice() -> Result<()> {
+    let mut fixture = Fixture::new([0, 0, 20, 30])?;
+    let key = fixture.keys[0];
+    let stages = [
+        Contribution {
+            stage: Stage::Base,
+            correction_ps: Bounds::new(-200, -100)?,
+        },
+        Contribution {
+            stage: Stage::Chain,
+            correction_ps: Bounds::point(-50),
+        },
+    ];
+    let calibration = Calibration::new(key, &stages)?;
+    let original = fixture.observations[0];
+    assert_eq!(
+        Timestamp::qualify(&original, &key, Some(&calibration)),
+        Err(Error::Calibration),
+    );
+    fixture.observations[0].state = ReportState::Raw;
+    fixture.observations[0].uncertainty_ps = Bounds::new(-10, 10)?;
+    fixture.observations[0].fine = FineCorrection::Apply(FineEvidence::Qualcomm {
+        raw: 1,
+        uncertainty_ps: 2,
+    });
+    let qualified = Timestamp::qualify(&fixture.observations[0], &key, Some(&calibration))?;
+    assert_eq!(qualified.applied(), Applied::Host(&calibration));
+    assert!(core::ptr::eq(
+        qualified.observation(),
+        &fixture.observations[0]
+    ));
+    assert_eq!(qualified.offset_ps(), Bounds::new(-360, -235)?);
+    let [_, b, c, d] = &fixture.observations;
+    let [_, kb, kc, kd] = &fixture.keys;
+    let exchange = Exchange::new(
+        fixture.id,
+        qualified,
+        Timestamp::qualify(b, kb, None)?,
+        Timestamp::qualify(c, kc, None)?,
+        Timestamp::qualify(d, kd, None)?,
+    )?;
+    assert_eq!(
+        exchange.measure(nz(100_000))?.rtt_ps(),
+        Bounds::new(1_235, 1_360)?
+    );
+
+    let mut stale = key;
+    stale.chains = nz(1);
+    assert_eq!(
+        Timestamp::qualify(&fixture.observations[0], &stale, Some(&calibration)),
+        Err(Error::Calibration),
+    );
+    Ok(())
+}
+
+#[test]
+fn already_applied_fine_correction_retains_only_residual_error() -> Result<()> {
+    let mut fixture = Fixture::new([0, 0, 20, 30])?;
+    let evidence = FineEvidence::Qualcomm {
+        raw: -1,
+        uncertainty_ps: 2,
+    };
+    fixture.observations[0].fine = FineCorrection::AlreadyApplied(Some(AppliedFineEvidence {
+        evidence,
+        applied_ps: 97,
+    }));
+    let exchange = fixture.exchange()?;
+    assert_eq!(exchange.timestamps()[0].offset_ps(), Bounds::new(-2, 3)?);
+    assert_eq!(
+        exchange.measure(nz(100_000))?.rtt_ps(),
+        Bounds::new(997, 1_002)?
+    );
+
+    fixture.observations[0].fine = FineCorrection::Apply(FineEvidence::Qualcomm {
+        raw: i16::MIN,
+        uncertainty_ps: 0,
+    });
+    assert_eq!(fixture.exchange(), Err(Error::Calibration));
+    Ok(())
+}
+
+#[test]
+fn corrected_reports_can_retain_original_different_counter_format() -> Result<()> {
+    let mut fixture = Fixture::new([0, 0, 20, 30])?;
+    let raw = Counter::new(domain(radio(1), 51, 960_000_000), 32, 10_000)?;
+    let source = RawCounterSample {
+        counter: raw,
+        stamp: Stamp {
+            clock: raw.domain().clock,
+            ticks: 0xffff_fffe,
+        },
+    };
+    fixture.observations[0].state = ReportState::FirmwareCorrected {
+        key: fixture.keys[0],
+        original: Some(source),
+    };
+    let exchange = fixture.exchange()?;
+    assert_eq!(exchange.timestamps()[0].applied(), Applied::Firmware);
+    assert_eq!(
+        exchange.timestamps()[0].observation().state,
+        ReportState::FirmwareCorrected {
+            key: fixture.keys[0],
+            original: Some(source)
+        },
+    );
+    let mut invalid = source;
+    invalid.stamp.ticks = 1 << 32;
+    fixture.observations[0].state = ReportState::FirmwareCorrected {
+        key: fixture.keys[0],
+        original: Some(invalid),
+    };
+    assert_eq!(fixture.exchange(), Err(Error::Identity));
+    Ok(())
+}
+
+#[test]
+fn qualcomm_fine_conversion_exhaustive_and_cycle_reciprocal_oracle() -> Result<()> {
+    for raw in i16::MIN..=i16::MAX {
+        let observed = qualcomm_fine_reported_ps(raw);
+        if raw == i16::MIN {
+            assert_eq!(observed, None);
+            continue;
+        }
+        let magnitude = i64::from(raw.unsigned_abs()) * 3_125;
+        let integer = magnitude >> 5;
+        let rounded = if raw > 0 { -integer } else { integer };
+        assert_eq!(observed, Some(rounded));
+        let bounds = FineEvidence::Qualcomm {
+            raw,
+            uncertainty_ps: 0,
+        }
+        .bounds()?;
+        let exact_numerator = i64::from(raw) * -3_125;
+        assert!(bounds.lower() * 32 <= exact_numerator);
+        assert!(bounds.upper() * 32 >= exact_numerator);
+        assert!(bounds.upper() - bounds.lower() <= 1);
+    }
+    let mut rng = 0x8021_1a_u32;
+    for cycles in [0, 1, 2, 3, 0x7fff_ffff, u32::MAX - 1, u32::MAX]
+        .into_iter()
+        .chain((0..100_000).map(|_| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            rng
+        }))
+    {
+        // Original stock PD2 reciprocal division sequence, independent
+        // of the Rust direct quotient implementation.
+        let product = u128::from(cycles) * 3_125;
+        let quotient = (product * 0xaaaa_aaaa_aaaa_aaab) >> 65;
+        assert_eq!(u128::from(qualcomm_nominal_ps(cycles)), quotient);
+    }
+    Ok(())
+}
+
+#[test]
+fn robust_reference_path_preserves_shared_error_and_rejects_outliers() -> Result<()> {
+    let fixtures = [99_u64, 100, 101, 102, 200]
+        .into_iter()
+        .enumerate()
+        .map(|(index, ticks)| {
+            let mut fixture = Fixture::new([0, 0, 20, ticks + 20])?;
+            fixture.set_measurement(u64::try_from(index).map_err(|_| Error::Overflow)? + 100);
+            fixture.observations[0].uncertainty_ps = Bounds::new(-10, 10)?;
+            Ok(fixture)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let exchanges = fixtures
+        .iter()
+        .map(Fixture::exchange)
+        .collect::<Result<Vec<_>>>()?;
+    let measurements = exchanges
+        .iter()
+        .map(|ex| ex.measure(nz(100_000)))
+        .collect::<Result<Vec<_>>>()?;
+    let observations = measurements
+        .iter()
+        .map(|measured| ReferenceObservation {
+            measured,
+            reference: nz(99),
+            reference_rtt_ps: Bounds::point(10_000),
+        })
+        .collect::<Vec<_>>();
+    let mut scratch = [ReferenceScratch::EMPTY; 5];
+    let min = NonZeroUsize::new(3).ok_or(Error::Invalid)?;
+    let shared = Bounds::new(-50, 80)?;
+    let result = characterize(&observations, &mut scratch, min, 250, shared)?;
+    assert_eq!(result.median_bias_ps, 100);
+    assert_eq!(result.median_absolute_deviation_ps, 100);
+    assert_eq!((result.inliers, result.outliers), (4, 1));
+    assert_eq!(result.observed_bias_ps, Bounds::new(-110, 210)?);
+    assert_eq!(result.bias_ps, Bounds::new(-160, 290)?);
+    assert_eq!(
+        characterize(&observations, &mut scratch, min, 0, shared),
+        Err(Error::InsufficientEvidence),
+    );
+    assert_eq!(
+        characterize(&observations, &mut scratch[..4], min, 250, shared),
+        Err(Error::InsufficientEvidence),
+    );
+    let duplicated = [observations[0], observations[1], observations[0]];
+    assert_eq!(
+        characterize(&duplicated, &mut scratch, min, 250, shared),
+        Err(Error::Identity),
+    );
+    let invalid = [
+        ReferenceObservation {
+            reference_rtt_ps: Bounds::point(-1),
+            ..observations[0]
+        },
+        observations[1],
+        observations[2],
+    ];
+    assert_eq!(
+        characterize(&invalid, &mut scratch, min, 250, shared),
+        Err(Error::Invalid),
+    );
+    Ok(())
+}
+
+#[test]
+fn reference_characterization_rejects_recalibration_and_retune() -> Result<()> {
+    let a = Fixture::new([0, 0, 20, 30])?;
+    let mut b = Fixture::new([0, 0, 20, 30])?;
+    b.set_measurement(99);
+    b.id.channel_generation = nz(100);
+    for obs in &mut b.observations {
+        obs.exchange = b.id;
+    }
+    let ea = a.exchange()?;
+    let eb = b.exchange()?;
+    let ma = ea.measure(nz(100_000))?;
+    let mb = eb.measure(nz(100_000))?;
+    let observations = [
+        ReferenceObservation {
+            measured: &ma,
+            reference: nz(1),
+            reference_rtt_ps: Bounds::point(1_000),
+        },
+        ReferenceObservation {
+            measured: &mb,
+            reference: nz(2),
+            reference_rtt_ps: Bounds::point(1_000),
+        },
+    ];
+    let min = NonZeroUsize::new(2).ok_or(Error::Invalid)?;
+    let mut scratch = [ReferenceScratch::EMPTY; 2];
+    assert_eq!(
+        characterize(&observations, &mut scratch, min, 10, Bounds::point(0)),
+        Err(Error::Identity),
+    );
+    Ok(())
+}
