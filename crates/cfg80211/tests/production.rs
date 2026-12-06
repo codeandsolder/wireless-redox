@@ -681,3 +681,128 @@ mod diagnostic_dumps {
         Ok(())
     }
 }
+
+#[test]
+fn shared_wiphy_rename_fences_discovery_and_preserves_identity() -> Test {
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+    let other_ns = nz(3)?;
+    let _ = add(&mut reg, &mut router, other_ns, nz(4)?)?;
+    let t = transport(NS, NS, 0);
+    let bytes = request(u::NL80211_CMD_SET_WIPHY, |a| {
+        a.u32(u::NL80211_ATTR_WIPHY, id.index())?;
+        a.string(u::NL80211_ATTR_WIPHY_NAME, b"radio-main")
+    })?;
+    assert!(dispatch(&mut reg, &mut router, transport(other_ns, NS, 0), &bytes).is_err());
+    let dump = request(u::NL80211_CMD_GET_WIPHY, |a| {
+        a.flag(u::NL80211_ATTR_SPLIT_WIPHY_DUMP)
+    })?;
+    let (mut cursor, _) = check(router.start_dump::<Profile, Vec<u8>>(
+        &reg,
+        transport(NS, NS, 0x300),
+        &dump,
+        &mut [0; INDEX_LEN],
+        &fallback,
+    ))?;
+    let DispatchResult::Rename(ticket) = check(dispatch(&mut reg, &mut router, t, &bytes))?.result
+    else {
+        return Err("missing original rename".into());
+    };
+    assert_eq!(ticket.id(), id);
+    assert_eq!(ticket.original().bytes(), b"phy0");
+    assert_eq!(
+        check(router.next_dump::<Profile, Vec<u8>>(
+            &reg,
+            &mut cursor,
+            0,
+            Encoding::new(&mut [0; 4096], 0, false),
+            |_| Ok(()),
+        ))?,
+        DumpProgress::Interrupted
+    );
+    check(reg.finish_rename(ticket, false))?;
+    assert_eq!(check(reg.wiphy_name(id))?.bytes(), b"phy0");
+    let DispatchResult::Rename(ticket) = check(dispatch(&mut reg, &mut router, t, &bytes))?.result
+    else {
+        return Err("missing retry rename".into());
+    };
+    check(reg.finish_rename(ticket, true))?;
+    let mut output = [0; 4096];
+    let event = check(router.rename_event::<Profile, Vec<u8>>(
+        &reg,
+        NS,
+        id,
+        Encoding::new(&mut output, 0, false),
+    ))?;
+    assert_eq!(output[0], u::NL80211_CMD_NEW_WIPHY);
+    assert!(
+        output[..event.length]
+            .windows(b"radio-main\0".len())
+            .any(|x| x == b"radio-main\0")
+    );
+    assert!(matches!(
+        check(router.dispatch_after_rename(
+            &mut reg,
+            Input {
+                transport: t,
+                payload: &bytes,
+                retained: &mut Some(bytes.clone()),
+                index: &mut [0; INDEX_LEN],
+            },
+            &fallback,
+            Encoding::new(&mut [0; 4096], 0, false),
+            ticket,
+        ))?
+        .result,
+        DispatchResult::Respond(Response::Ack)
+    ));
+    check(reg.complete_rename_notification(ticket))?;
+    assert!(matches!(
+        check(dispatch(&mut reg, &mut router, t, &bytes))?.result,
+        DispatchResult::Respond(Response::Ack)
+    ));
+    Ok(())
+}
+
+#[test]
+fn mixed_rename_and_unsupported_parameter_preserves_committed_name() -> Test {
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+    let t = transport(NS, NS, 0);
+    let bytes = request(u::NL80211_CMD_SET_WIPHY, |a| {
+        a.u32(u::NL80211_ATTR_WIPHY, id.index())?;
+        a.string(u::NL80211_ATTR_WIPHY_NAME, b"new-name")?;
+        a.u32(u::NL80211_ATTR_TXQ_LIMIT, 128)
+    })?;
+    let DispatchResult::Rename(ticket) = check(dispatch(&mut reg, &mut router, t, &bytes))?.result
+    else {
+        return Err("missing rename for mixed request".into());
+    };
+    check(reg.finish_rename(ticket, true))?;
+    assert_eq!(
+        router
+            .dispatch_after_rename(
+                &mut reg,
+                Input {
+                    transport: t,
+                    payload: &bytes,
+                    retained: &mut Some(bytes.clone()),
+                    index: &mut [0; INDEX_LEN],
+                },
+                &fallback,
+                Encoding::new(&mut [0; 4096], 0, false),
+                ticket,
+            )
+            .err(),
+        Some(Error::UNSUPPORTED)
+    );
+    check(reg.complete_rename_notification(ticket))?;
+    assert_eq!(check(reg.wiphy_name(id))?.bytes(), b"new-name");
+    assert_eq!(
+        dispatch(&mut reg, &mut router, t, &bytes).err(),
+        Some(Error::UNSUPPORTED)
+    );
+    Ok(())
+}

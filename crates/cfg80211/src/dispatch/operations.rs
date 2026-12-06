@@ -206,6 +206,8 @@ pub enum Power {
 pub struct WiphyConfig<'a> {
     /// Optional new name.
     pub name: Option<&'a [u8]>,
+    /// Additional kernel parameter operations not implemented by this stack.
+    pub unsupported_parameters: bool,
     /// Channel request.
     pub channel: Option<ChannelDef>,
     /// TX power setting.
@@ -223,7 +225,8 @@ pub struct WiphyConfig<'a> {
 }
 impl WiphyConfig<'_> {
     pub(crate) const fn has_parameters(self) -> bool {
-        self.channel.is_some()
+        self.unsupported_parameters
+            || self.channel.is_some()
             || self.power.is_some()
             || self.antennas.is_some()
             || self.short_retry.is_some()
@@ -258,6 +261,17 @@ fn wiphy_config<'a>(attrs: &Request<'a, '_>) -> Result<WiphyConfig<'a>> {
     };
     Ok(WiphyConfig {
         name: attrs.string(u::NL80211_ATTR_WIPHY_NAME)?,
+        unsupported_parameters: [
+            u::NL80211_ATTR_WIPHY_RADIO_INDEX,
+            u::NL80211_ATTR_WIPHY_TXQ_PARAMS,
+            u::NL80211_ATTR_WIPHY_COVERAGE_CLASS,
+            u::NL80211_ATTR_WIPHY_DYN_ACK,
+            u::NL80211_ATTR_TXQ_LIMIT,
+            u::NL80211_ATTR_TXQ_MEMORY_LIMIT,
+            u::NL80211_ATTR_TXQ_QUANTUM,
+        ]
+        .into_iter()
+        .any(|kind| attrs.flag(kind)),
         channel: attrs
             .flag(u::NL80211_ATTR_WIPHY_FREQ)
             .then(|| chandef(attrs))

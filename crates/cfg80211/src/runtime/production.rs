@@ -885,7 +885,7 @@ where
         self.dispatch_inner(registry, input, fallback, output, None)
     }
 
-    /// Continue the original SET_WIPHY after a successful physical rename.
+    /// Continue the original `SET_WIPHY` after a successful physical rename.
     /// The caller commits the exact receipt and invokes this under the same
     /// serialization, so a mixed name/parameter request executes the name first.
     ///
@@ -943,7 +943,7 @@ where
                 if let Some(receipt) = completed {
                     if receipt.id() != *id
                         || receipt.target().bytes() != name
-                        || registry.wiphy_name(*id)? != receipt.target()
+                        || !registry.rename_committed(receipt)
                     {
                         return Err(Error::STALE);
                     }
@@ -961,6 +961,9 @@ where
                 }
             } else if completed.is_some() {
                 return Err(Error::STALE);
+            }
+            if config.unsupported_parameters {
+                return Err(Error::UNSUPPORTED);
             }
             if !self
                 .live(*id)

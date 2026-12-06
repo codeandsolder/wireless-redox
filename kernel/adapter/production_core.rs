@@ -482,6 +482,12 @@ where
         if let (Some(event), Some(buffer)) = (event, event_buffer) {
             let _ = request.publisher().notify(Some(net), event, &buffer);
         }
+        self.core
+            .state
+            .lock()
+            .inventory
+            .registry()
+            .complete_rename_notification(ticket)?;
         continuation
     }
 }

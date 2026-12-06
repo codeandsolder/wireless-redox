@@ -106,7 +106,7 @@ where
             .encode(section, frontend, output)
     }
 
-    /// Encode the actual committed NEW_WIPHY configuration notification.
+    /// Encode the actual committed `NEW_WIPHY` configuration notification.
     ///
     /// # Errors
     /// Stale owner or insufficient output.

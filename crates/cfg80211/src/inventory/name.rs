@@ -121,7 +121,7 @@ impl<P: ProfileSource> Registry<'_, P> {
     /// Stale identity or unresolved external rename.
     pub fn wiphy_name(&self, id: WiphyId) -> Result<&Name, Error> {
         let w = self.wiphy(id)?;
-        if w.rename.is_some() {
+        if w.rename.is_some_and(|ticket| w.name == ticket.old) {
             return Err(Error::Busy);
         }
         Ok(&w.name)
@@ -143,12 +143,10 @@ impl<P: ProfileSource> Registry<'_, P> {
     }
 
     fn check_name(&self, id: WiphyId, name: Name) -> Result<(), Error> {
-        if self
-            .wiphys
-            .iter()
-            .flatten()
-            .any(|w| w.id != id && (w.name == name || w.rename.is_some_and(|r| r.new == name)))
-        {
+        if self.wiphys.iter().flatten().any(|w| {
+            w.id != id
+                && (w.name == name || w.rename.is_some_and(|r| r.new == name || r.old == name))
+        }) {
             return Err(Error::Invalid);
         }
         Ok(())
@@ -185,7 +183,8 @@ impl<P: ProfileSource> Registry<'_, P> {
         Ok(Some(ticket))
     }
 
-    /// Join the original device rename result. A failed operation retains
+    /// Join the original device rename result. Success holds the reservation
+    /// until notification has been attempted. A failed operation retains
     /// the original name. Stale completions cannot rename a newer owner.
     ///
     /// # Errors
@@ -193,13 +192,14 @@ impl<P: ProfileSource> Registry<'_, P> {
     pub fn finish_rename(&mut self, ticket: Rename, committed: bool) -> Result<(), Error> {
         let slot = self.wi(ticket.id)?;
         let w = self.wiphys[slot].as_mut().ok_or(Error::Stale)?;
-        if w.rename != Some(ticket) {
+        if w.rename != Some(ticket) || w.name != ticket.old {
             return Err(Error::Stale);
         }
         if committed {
             w.name = ticket.new;
+        } else {
+            w.rename = None;
         }
-        w.rename = None;
         self.discovery_changed();
         Ok(())
     }
@@ -246,6 +246,31 @@ impl<P: ProfileSource> Registry<'_, P> {
     /// Whether this registration has an unresolved physical rename.
     #[must_use = "interrupt discovery while the physical name changes"]
     pub fn rename_pending(&self, id: WiphyId) -> bool {
-        self.wiphy(id).is_ok_and(|w| w.rename.is_some())
+        self.wiphy(id)
+            .is_ok_and(|w| w.rename.is_some_and(|ticket| w.name == ticket.old))
+    }
+}
+
+impl<P: ProfileSource> Registry<'_, P> {
+    /// Match the committed original receipt, not just its name bytes.
+    #[must_use = "continue only the original committed rename"]
+    pub fn rename_committed(&self, ticket: Rename) -> bool {
+        self.wiphy(ticket.id)
+            .is_ok_and(|w| w.rename == Some(ticket) && w.name == ticket.new)
+    }
+
+    /// Release the exact successful rename after notification delivery was
+    /// attempted. Until then no later rename, move or close may overtake it.
+    ///
+    /// # Errors
+    /// Stale receipt or physical rename not committed.
+    pub fn complete_rename_notification(&mut self, ticket: Rename) -> Result<(), Error> {
+        let slot = self.wi(ticket.id)?;
+        let w = self.wiphys[slot].as_mut().ok_or(Error::Stale)?;
+        if w.rename != Some(ticket) || w.name != ticket.new {
+            return Err(Error::Stale);
+        }
+        w.rename = None;
+        Ok(())
     }
 }
