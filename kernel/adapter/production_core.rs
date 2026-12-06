@@ -72,6 +72,7 @@ impl<P, F, G> Clone for Core<P, F, G> {
 pub(crate) struct NotificationError<R> {
     pub error: dispatch::Error,
     pub retained: Option<native::EventWork<R>>,
+    pub delivery: Option<dispatch::Result<()>>,
 }
 
 fn errno(error: dispatch::Error) -> Error {
@@ -204,6 +205,7 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         let mut output = self.output().map_err(|_| NotificationError {
             error: dispatch::Error::NO_MEMORY,
             retained: None,
+            delivery: None,
         })?;
         let work = {
             let mut state = self.state.lock();
@@ -219,22 +221,33 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         .map_err(|error| NotificationError {
             error,
             retained: None,
+            delivery: None,
         })?;
         let delivered = publisher.notify(net, work.event(), &output);
         let mut pending = Some(work);
-        let result = {
-            let mut state = self.state.lock();
-            let State { inventory, router } = &mut *state;
-            router.finish_event(
-                &mut inventory.registry(),
-                &mut pending,
-                |frontend, registry, receipt| finish(frontend, registry, receipt, delivered),
-            )
-        };
-        result.map_err(|error| NotificationError {
-            error,
-            retained: pending,
-        })
+        self.finish_notification(&mut pending, delivered, finish)
+            .map_err(|error| NotificationError {
+                error,
+                retained: pending,
+                delivery: Some(delivered),
+            })
+    }
+
+    /// Rejoin an already delivered event without repeating publication.
+    /// The caller retains the original event and transport result on error.
+    pub(crate) fn finish_notification<R, T>(
+        &self,
+        pending: &mut Option<native::EventWork<R>>,
+        delivered: dispatch::Result<()>,
+        finish: impl FnOnce(&mut F, &mut Registry<'_, P>, R, dispatch::Result<()>) -> T,
+    ) -> dispatch::Result<T> {
+        let mut state = self.state.lock();
+        let State { inventory, router } = &mut *state;
+        router.finish_event(
+            &mut inventory.registry(),
+            pending,
+            |frontend, registry, receipt| finish(frontend, registry, receipt, delivered),
+        )
     }
 
     pub(crate) fn close_registration(&self) {

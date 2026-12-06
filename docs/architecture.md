@@ -117,3 +117,69 @@ After all releases, Restart carries the exact old and successor inventories;
 each epoch advances once without wrap, retaining descriptor indices and
 monotonic station/link generations across memory profile changes. Platform
 registration must supply the actual shutdown, drainage and resource operations.
+
+## Production shared registration
+
+The production module owns one `kernel/adapter/production_core.rs::Registration`
+and passes cloned `Core` handles to its concrete bus frontends. Do not register
+a second native family or a legacy cfg80211 wiphy for a device owned by this
+registration. A module supporting both hardware families uses tagged concrete
+profile, frontend, work and completion types; physical device/firmware owners
+remain in their respective drivers.
+
+The portable `cfg80211::runtime::production::Router` owns the device slots,
+native inventory routing and dispatch/event tickets. Initialize and reserve
+a profile/frontend using `Core::reserve`, prepare the original device using
+`preparing`, then publish after endpoint setup has succeeded. Before publication,
+failed preparation can return its original profile and frontend through
+`cancel`. The discovery revision lives in the inventory, not in the router;
+increment it for visible changes, including driver-owned report changes.
+Multipart cursors contain only the original namespace, identities and
+revision, and advance after successful netlink append. BSS cursors additionally
+bind the real cache generation.
+
+Implement `Control` and `Frontend` against the original native owners, not
+duplicated MLME/scan/AP/key state. The policy advertises only genuinely
+implemented and qualified commands. Reserve and validate under the common
+process-context mutex. `Reservation::connection_request` and `scan_plan`
+transfer the original checked request allocation to the existing native
+connection and scan authorities; rejected downstream admission restores the
+original buffer. Other operations consume the checked typed command and
+reserve the actual key, AP, management, RF or packet authority. Return
+`Accepted::Execute` with owned submission work when external execution is
+necessary. The kernel `Execute` implementation runs outside the mutex and
+returns an actual completion; `Control::complete` joins its original ticket.
+A successful command submission is not an implicit firmware/air ACK. Use
+`Core::live` for serialized control ingress, `terminal` for joining existing
+owners after close. Neither method permits invoking blocking driver callbacks
+while holding the common mutex. Data-path NAPI/IRQ and descriptor publication
+use the original per-link/queue gates and locks, not this process-context lock.
+
+For native notifications, reserve and encode using `Core::notify`. The event
+receipt pins the original frontend during unlocked transport delivery. The
+owner decides whether a failed delivery requires retry or definitive discard.
+If joining fails, the returned error retains both the event receipt and actual
+delivery result; `finish_notification` rejoins them without republishing.
+The transport's exact namespace/socket checks remain authoritative.
+
+For removal, stop new ingress with `Core::close`, close child endpoint/link
+admission, join the actual physical and native producer work, then call
+`retire`. It refuses retirement while dispatch/event tickets, frontend owners
+or inventory children survive. Socket release is delivered to the retained
+frontend with the original socket incarnation. At module teardown, close family
+admission, unregister bus devices, join their original callbacks and producers
+(including the global policy owner's workers), verify `Core::empty`, then drop
+the registration. The transport joins outstanding netlink callbacks and
+prevents further publication during unregister. The module must retain its
+normal kernel lifetime pins until all external producers are joined; the
+registration destructor cannot itself drain physical firmware or DMA work.
+
+Qualification: the `WIRELESS_REDOX_PRODUCTION_TEST=1` Kbuild target links
+the actual production registration with a management-only frontend that
+exposes no RF/data capability. `scripts/production-core-client.sh` exercises
+unmodified iw in an isolated kernel guest: discover, create a P2P device,
+list, delete, unload. Host tests additionally execute the original scan/RF
+and split-MLME authorities through the production router and check their
+terminal ownership. Concrete physical frontend implementations, including
+key/AP/packet execution, are the driver integration tasks #265 and #266;
+the guest does not establish physical throughput or hardware recovery.

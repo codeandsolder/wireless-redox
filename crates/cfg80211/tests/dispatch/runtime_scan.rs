@@ -354,7 +354,7 @@ mod production {
     struct Device {
         scan: Option<Scan>,
         frequencies: Option<Vec<u32>>,
-        active: Option<wireless_cfg80211::scan::Ticket>,
+        activation: Option<wireless_cfg80211::inventory::Activation>,
         event: bool,
     }
 
@@ -363,7 +363,7 @@ mod production {
             Self {
                 scan: None,
                 frequencies: Some(vec![0; 3]),
-                active: None,
+                activation: None,
                 event: false,
             }
         }
@@ -432,7 +432,6 @@ mod production {
                     return Err(error);
                 }
             };
-            self.active = Some(ticket);
             Ok(Accepted::Execute(ticket))
         }
         fn complete(
@@ -472,13 +471,18 @@ mod production {
         ) -> dispatch::Result<Option<replies::ScanResult<'_>>> {
             Err(Error::UNSUPPORTED)
         }
-        fn close(&mut self, _: &mut Registry<'_, Profile<'static>>, _: WiphyId) {
+        fn close(&mut self, registry: &mut Registry<'_, Profile<'static>>, _: WiphyId) {
+            if let Some(active) = self.activation {
+                let _ = registry.close_interface(active.interface());
+            }
             if let Some(scan) = self.scan.as_mut() {
                 let _ = scan.close();
             }
         }
         fn drained(&self) -> bool {
-            self.scan.as_ref().is_none_or(|scan| !scan.busy()) && !self.event
+            self.scan.as_ref().is_none_or(|scan| !scan.busy())
+                && !self.event
+                && self.activation.is_none()
         }
     }
 
@@ -504,6 +508,7 @@ mod production {
         checked(reg.publish_interface(iface))?;
         let activation = checked(reg.start(iface))?;
         checked(reg.publish_start(activation))?;
+        checked(router.with_live(reg, id, |f, _| f.activation = Some(activation)))?;
         Ok(id)
     }
 
@@ -612,14 +617,24 @@ mod production {
         assert!(checked(
             router.with_live(&mut reg, id, |f, _| f.scan_busy(id))
         )?);
+        checked(router.close::<Profile<'static>, Vec<u8>>(&mut reg, id))?;
+        assert!(matches!(
+            router.retire::<Profile<'static>, Vec<u8>>(&mut reg, id),
+            Err(Error::BUSY)
+        ));
         let plan = event(&mut router, &mut reg, id, native, true)?.ok_or("terminal")?;
         assert_eq!(plan.frequencies(), [2_412_000, 5_180_000]);
         let (buffer, _) = plan.into_resources();
         assert_eq!(buffer.as_ptr(), original);
         assert_eq!(buffer, bytes);
-        assert!(!checked(
-            router.with_live(&mut reg, id, |f, _| f.scan_busy(id))
-        )?);
+        checked(router.with_terminal(&mut reg, id, |f, reg| {
+            assert!(!f.scan_busy(id));
+            let active = f.activation.take().ok_or("activation")?;
+            checked(reg.stopped_drained(active))?;
+            checked(reg.retire_interface_drained(active.interface()))
+        }))??;
+        checked(router.retire::<Profile<'static>, Vec<u8>>(&mut reg, id))?;
+        assert!(router.empty());
         Ok(())
     }
 }

@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Production dispatch into the original native split SME and BSS hold.
+use super::*;
+use wireless_cfg80211::{
+    dispatch::DiscoveryNetdev,
+    inventory::Activation,
+    runtime::{
+        connection::{Authentication, Connection, Decode, Selection, Transport},
+        production::{
+            Accepted, Control, DeviceSlot, Frontend as NativeFrontend, Input, Reservation,
+            Response, Router, WiphyReport, WorkSlot,
+        },
+    },
+};
+use wireless_mac80211::mlme::{self, AuthOwner, Work, policy::Algorithm};
+
+type Cache = bss::Cache<Vec<u8>, Vec<bss::Slot<Vec<u8>>>>;
+
+#[derive(Debug)]
+struct Device {
+    native: Option<mlme::Station>,
+    cache: Option<Cache>,
+    bss: Option<bss::Id>,
+    activation: Option<Activation>,
+    connection: Option<Connection<Vec<u8>>>,
+    pending: dispatch::Result<Work>,
+    closed: bool,
+}
+impl Device {
+    const fn new() -> Self {
+        Self {
+            native: None,
+            cache: None,
+            bss: None,
+            activation: None,
+            connection: None,
+            pending: Ok(Work::None),
+            closed: false,
+        }
+    }
+
+    fn install(&mut self, target: Target) -> TestResult {
+        let mut cache = checked(Cache::new(target.id().wiphy(), vec![bss::Slot::empty()]))?;
+        self.bss =
+            Some(checked(cache.inform(advertisement(PEER, b"test", false)?, meta(0, -5000)))?.id);
+        self.cache = Some(cache);
+        self.native = Some(native_station(target)?);
+        self.activation = target.activation;
+        Ok(())
+    }
+
+    fn qualified() -> Limits<'static> {
+        Limits {
+            auth_mask: 1 << 4,
+            ciphers: &CIPHERS,
+            akms: &AKMS,
+            ..Limits::default()
+        }
+    }
+
+    fn drained_connection(
+        &mut self,
+        reg: &mut Registry<'_, Profile<'static>>,
+    ) -> TestResult<Vec<u8>> {
+        let Work::Drain(ticket, _) = checked(self.pending)? else {
+            return Err("missing native drain".into());
+        };
+        let native = self.native.as_mut().ok_or("station")?;
+        let retired = checked(Connection::drained(&mut self.connection, native, ticket, 2))?;
+        checked(self.cache.as_mut().ok_or("cache")?.release(retired.bss))?;
+        assert!(native.current().is_none());
+        assert!(self.closed);
+        let activation = self.activation.take().ok_or("activation")?;
+        checked(reg.stopped_drained(activation))?;
+        checked(reg.retire_interface_drained(activation.interface()))?;
+        Ok(retired.primary.into_buffer())
+    }
+}
+impl Policy for Device {
+    fn discovery_netdev(&self, _: NonZeroU64, _: NonZeroU32) -> DiscoveryNetdev {
+        DiscoveryNetdev::Missing
+    }
+    fn supports(&self, _: Option<WiphyId>, command: u8) -> bool {
+        command == u::NL80211_CMD_AUTHENTICATE
+    }
+    fn limits(&self, _: WiphyId) -> Limits<'_> {
+        Self::qualified()
+    }
+    fn interface_state(&self, _: InterfaceId) -> InterfaceState {
+        InterfaceState::default()
+    }
+    fn ap_state(&self, _: Target, _: LinkTarget) -> ApState {
+        ApState::Idle
+    }
+    fn scan_busy(&self, _: WiphyId) -> bool {
+        false
+    }
+    fn scan_channel(&self, _: InterfaceId, _: u32) -> ScanChannel {
+        ScanChannel::Disabled
+    }
+    fn scan_frequencies(&self, _: WiphyId) -> impl Iterator<Item = u32> + '_ {
+        core::iter::empty()
+    }
+}
+impl Control<Profile<'static>, Vec<u8>> for Device {
+    type Work = Work;
+    type Completion = Work;
+
+    fn reserve(
+        &mut self,
+        reg: &mut Registry<'_, Profile<'static>>,
+        mut reservation: Reservation<'_, '_, Vec<u8>>,
+    ) -> dispatch::Result<Accepted<Work>> {
+        if self.connection.is_some() {
+            return Err(Error::BUSY);
+        }
+        let native = self.native.as_mut().ok_or(Error::NO_DEVICE)?;
+        let cache = self.cache.as_mut().ok_or(Error::NO_DEVICE)?;
+        let mut selection = Selection {
+            bss: None,
+            topology: station_topology().map_err(|_| Error::INVALID)?,
+            peer: NS,
+            authentication: Authentication {
+                algorithm: 4,
+                owner: AuthOwner::External(Algorithm::SAE),
+            },
+        };
+        let mut request = Some(reservation.connection_request()?);
+        let result = (|| {
+            selection.bss = Some(cache.hold(self.bss.ok_or(Error::NO_DEVICE)?, 0)?);
+            Connection::begin(
+                reg,
+                cache,
+                native,
+                &mut request,
+                &mut selection,
+                &mut Decode {
+                    limits: Self::qualified(),
+                    index: reservation.index,
+                },
+                0,
+            )
+        })();
+        match result {
+            Ok((connection, effect)) => {
+                self.connection = Some(connection);
+                Ok(Accepted::Execute(effect.work))
+            }
+            Err(error) => {
+                if let Some(hold) = selection.bss.take() {
+                    cache.release(hold).map_err(|(e, _)| e)?;
+                }
+                if let Some(request) = request {
+                    reservation
+                        .restore_buffer(request.into_buffer())
+                        .map_err(|(e, _)| e)?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn complete(
+        &mut self,
+        _: &mut Registry<'_, Profile<'static>>,
+        work: Work,
+        _: replies::Encoding<'_>,
+    ) -> dispatch::Result<Response> {
+        // This is the simulated driver's submission receipt, not a radio ACK.
+        if !matches!(work, Work::Prepare(_)) {
+            return Err(Error::INVALID);
+        }
+        Ok(Response::Ack)
+    }
+
+    fn socket_closed(&mut self, _: &mut Registry<'_, Profile<'static>>, socket: Socket) {
+        if let (Some(connection), Some(native)) = (&mut self.connection, &mut self.native) {
+            self.pending = connection
+                .socket_closed(native, socket, 1)
+                .map(|effect| effect.work);
+        }
+    }
+}
+impl NativeFrontend<Profile<'static>, Vec<u8>> for Device {
+    fn wiphy_report(&self) -> WiphyReport<'_> {
+        WiphyReport {
+            name: b"station-phy",
+            bands: &[],
+        }
+    }
+    fn interface_report(
+        &self,
+        _: wireless_cfg80211::inventory::InterfaceView,
+        _: u32,
+    ) -> dispatch::Result<replies::Interface<'_>> {
+        Err(Error::UNSUPPORTED)
+    }
+    fn scan_generation(&self) -> Option<u32> {
+        None
+    }
+    fn next_bss(
+        &self,
+        _: wireless_cfg80211::inventory::InterfaceView,
+        _: Option<bss::Id>,
+        _: u64,
+    ) -> dispatch::Result<Option<replies::ScanResult<'_>>> {
+        Err(Error::UNSUPPORTED)
+    }
+    fn close(&mut self, registry: &mut Registry<'_, Profile<'static>>, _: WiphyId) {
+        self.closed = self
+            .activation
+            .is_some_and(|active| registry.close_interface(active.interface()).is_ok());
+    }
+    fn drained(&self) -> bool {
+        self.connection.is_none() && self.activation.is_none()
+    }
+}
+type Routing = Router<Device, Device, Vec<DeviceSlot<Device>>, Vec<WorkSlot>>;
+
+fn register(reg: &mut Registry<'_, Profile<'static>>, router: &mut Routing) -> TestResult<WiphyId> {
+    let id = checked(router.reserve(reg, NS, PROFILE, Device::new()))?;
+    checked(router.publish(reg, id))?;
+    let iface = checked(reg.reserve_interface(
+        id,
+        InterfaceSpec {
+            role: Role::Station,
+            ifindex: Some(NonZeroU32::MIN),
+            address: MAC,
+            radio: NS,
+        },
+    ))?;
+    checked(reg.publish_interface(iface))?;
+    let active = checked(reg.start(iface))?;
+    checked(reg.publish_start(active))?;
+    let target = Target {
+        interface: checked(reg.resolve(
+            NS,
+            Selector {
+                wdev: Some(iface.wire().get()),
+                ..Selector::default()
+            },
+        ))?,
+        activation: Some(active),
+    };
+    checked(router.with_live(reg, id, |f, _| f.install(target)))??;
+    Ok(id)
+}
+
+#[test]
+fn production_dispatch_joins_original_mlme_request_and_socket_drain() -> TestResult {
+    let mut inv = authority()?;
+    let mut reg = inv.registry();
+    let mut router = checked(Router::new(
+        NS,
+        Device::new(),
+        vec![DeviceSlot::EMPTY],
+        vec![WorkSlot::EMPTY],
+    ))?;
+    let id = register(&mut reg, &mut router)?;
+    let bytes = station_auth_message(4, Some(&[1, 0, 0, 0, 7]), false)?;
+    let mut retained = Some(bytes.clone());
+    let pointer = retained.as_ref().ok_or("buffer")?.as_ptr();
+    let dispatched = checked(router.dispatch(
+        &mut reg,
+        Input {
+            transport: Transport {
+                context: context(),
+                features: Features::default(),
+                flags: 0,
+            },
+            payload: &bytes,
+            retained: &mut retained,
+            index: &mut [0; INDEX_LEN],
+        },
+        &|_, _| DiscoveryNetdev::Missing,
+        replies::Encoding::new(&mut [0; 512], 0, false),
+    ))?;
+    assert!(retained.is_none());
+    let Accepted::Execute(work) = dispatched.result else {
+        return Err("missing MLME work".into());
+    };
+    assert!(matches!(work.owner, Work::Prepare(_)));
+    assert_eq!(
+        checked(router.complete::<Profile<'static>, Vec<u8>>(
+            &mut reg,
+            work.ticket,
+            &mut Some(work.owner),
+            replies::Encoding::new(&mut [0; 512], 0, false),
+        ))?,
+        Response::Ack
+    );
+    let mut foreign = context().socket;
+    foreign.incarnation = NonZeroU64::new(2).ok_or("incarnation")?;
+    router.socket_closed::<Profile<'static>, Vec<u8>>(&mut reg, foreign);
+    assert_eq!(
+        checked(router.with_live(&mut reg, id, |f, _| f.pending))?,
+        Ok(Work::None)
+    );
+    router.socket_closed::<Profile<'static>, Vec<u8>>(&mut reg, context().socket);
+    checked(router.close::<Profile<'static>, Vec<u8>>(&mut reg, id))?;
+    assert!(matches!(
+        router.retire::<Profile<'static>, Vec<u8>>(&mut reg, id),
+        Err(Error::BUSY)
+    ));
+    let original = checked(router.with_terminal(&mut reg, id, Device::drained_connection))??;
+    assert_eq!(original.as_ptr(), pointer);
+    assert_eq!(original, bytes);
+    checked(router.retire::<Profile<'static>, Vec<u8>>(&mut reg, id))?;
+    assert!(router.empty());
+    Ok(())
+}

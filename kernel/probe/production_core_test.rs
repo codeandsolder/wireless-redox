@@ -2,7 +2,12 @@
 //! Isolated test of the actual production registration (no physical radio).
 use core::num::NonZeroU64;
 use kernel::prelude::*;
-use wireless_cfg80211::inventory::WiphyId;
+use wireless_cfg80211::{
+    dispatch::{Policy, replies},
+    inventory::WiphyId,
+    nl80211::Multicast,
+    runtime::production::{EventPhase, Frontend},
+};
 
 #[path = "production_core_test_frontend.rs"]
 mod frontend;
@@ -57,9 +62,10 @@ impl kernel::Module for ProductionTest {
         )?;
         let core = registration.core();
         let radio = NonZeroU64::new(2).ok_or(EINVAL)?;
+        let net = genl::Net::initial()?;
         let id = core
             .reserve(
-                &genl::Net::initial()?,
+                &net,
                 frontend::Profile(radio),
                 frontend::Device::new(radio, b"redox-prod0"),
             )
@@ -68,8 +74,47 @@ impl kernel::Module for ProductionTest {
             let _ = core.cancel(id);
             return Err(Error::from_errno(e.linux()));
         }
-        pr_info!("wireless-redox production test registered\n");
-        Ok(Self { registration, id })
+        let test = Self { registration, id };
+        // Exercise the actual production notification path. With no multicast
+        // subscribers, Linux still reports successful owner retirement.
+        let delivered = core
+            .notify(
+                id,
+                EventPhase::Live,
+                test.registration.publisher(),
+                Some(&net),
+                |frontend, reg, out| {
+                    let report = <frontend::Device as Frontend<
+                        frontend::Profile,
+                        genl::RequestBuffer,
+                    >>::wiphy_report(frontend);
+                    let [a, b, c, d, _, _, _, _] = reg.discovery_revision().to_le_bytes();
+                    let length = replies::Wiphy {
+                        id,
+                        name: report.name,
+                        generation: u32::from_le_bytes([a, b, c, d]),
+                        profile: reg.profile(net.id(), id)?,
+                        limits: frontend.limits(id),
+                        bands: report.bands,
+                    }
+                    .encode(None, frontend, out)?;
+                    Ok((
+                        replies::Event {
+                            length,
+                            destination: replies::Destination::Multicast(
+                                net.id(),
+                                Multicast::Config,
+                            ),
+                        },
+                        (),
+                    ))
+                },
+                |_, _, (), delivered| delivered,
+            )
+            .map_err(|e| Error::from_errno(e.error.linux()))?;
+        delivered.map_err(|e| Error::from_errno(e.linux()))?;
+        pr_info!("wireless-redox production test registered and notified\n");
+        Ok(test)
     }
 }
 impl Drop for ProductionTest {
