@@ -50,7 +50,7 @@ const RATE: Rate = Rate {
     nss: Some(nz32(2)),
     gi_ns: Some(nz32(800)),
     width_mhz: Some(nz32(80)),
-    allocation: Some(Allocation::Channel(nz32(80))),
+    allocation: Some(Allocation::Full(wireless_ieee80211::phy::Bandwidth::M80)),
     mode: Some(Mode::Su),
     ldpc: Some(true),
     stbc: Some(false),
@@ -64,6 +64,7 @@ const KEY: Key = Key {
     channel: nz(6),
     chains: nz(7),
     sounding: Some(nz(8)),
+    layout: None,
     rate: RATE,
     size_class: SizeClass::Range {
         min: 128,
@@ -235,7 +236,22 @@ fn retained_fresh_intervals_expire_independently_and_capacity_is_visible() -> Te
     Ok(())
 }
 
-fn distinct_keys() -> Test<[Key; 17]> {
+const fn layout_key() -> Key {
+    Key {
+        layout: Some(LayoutContext {
+            geometry: nz(1),
+            layout: nz(2),
+            resource: [1, 0, 0, 0],
+            association: nz(3),
+            capability: nz(4),
+            mode_owner: nz(5),
+            mode_revision: 0,
+        }),
+        ..KEY
+    }
+}
+
+fn distinct_keys() -> Test<[Key; 18]> {
     Ok([
         Key {
             rate: Rate {
@@ -307,6 +323,7 @@ fn distinct_keys() -> Test<[Key; 17]> {
             channel: nz(60),
             ..KEY
         },
+        layout_key(),
         Key {
             sounding: None,
             ..KEY
@@ -495,10 +512,7 @@ fn malformed_rate_geometry() {
             ..RATE
         },
         Rate {
-            allocation: Some(Allocation::Ru {
-                primary: nz32(26),
-                secondary: Some(nz32(52)),
-            }),
+            allocation: Some(Allocation::Ru(wireless_ieee80211::phy::Ru::R52Plus26)),
             ..RATE
         },
     ] {

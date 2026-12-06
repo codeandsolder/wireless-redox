@@ -475,6 +475,8 @@ fn refresh_requires_measured_benefit_freshness_and_authority() -> Result<()> {
     let measurement = policy
         .measurement(stamp(146), demand.coherence)?
         .ok_or(Error::State)?;
+    assert_eq!(measurement.ticket(), t);
+    assert_eq!(measurement.ticket().identity(), identity());
     assert_eq!(measurement.represented_streams(), Some(1));
     assert_eq!(measurement.average_snr_qdb(0), Some(88));
     assert!(measurement.supports_streams(core::num::NonZeroU8::MIN, 88));

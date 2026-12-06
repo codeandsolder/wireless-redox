@@ -54,23 +54,13 @@ pub enum Mode {
     Ofdma,
     /// Simultaneous frequency and spatial multiplexing.
     Combined,
-    /// Trigger-based uplink.
+    /// Trigger-based uplink with unknown exact frequency/spatial organization.
     Trigger,
 }
 
-/// Observed allocation, not permission to transmit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Allocation {
-    /// Full channel width in MHz.
-    Channel(NonZeroU32),
-    /// RU shape in tones. Distinct multi-RU shapes must not alias.
-    Ru {
-        /// First RU size in tones (largest component first).
-        primary: NonZeroU32,
-        /// Additional RU component in tones, if present.
-        secondary: Option<NonZeroU32>,
-    },
-}
+/// Shared exact PHY allocation shape, including multi-RU and punctured channels.
+/// Observation is not permission to transmit or proof of the actual RU position.
+pub use wireless_ieee80211::phy::Allocation;
 
 /// Preamble format when reported.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,7 +123,7 @@ impl Rate {
     /// Reject mismatched index namespaces and impossible per-stream MCS.
     /// Full PHY legality remains with capability and PHY geometry owners.
     #[must_use = "retain the qualified rate-quality result"]
-    pub const fn valid(self) -> bool {
+    pub fn valid(self) -> bool {
         if !matches!(
             (self.phy, self.format),
             (_, None)
@@ -148,14 +138,19 @@ impl Rate {
                     Some(Format::HeSu | Format::HeExtended | Format::HeMu | Format::HeTrigger)
                 )
                 | (Phy::Eht, Some(Format::EhtMu | Format::EhtTrigger))
-        ) || matches!(self.allocation, Some(Allocation::Ru { primary, secondary: Some(secondary) }) if primary.get() < secondary.get())
-        {
+        ) || self.allocation.is_some_and(|allocation| match allocation {
+            Allocation::Full(_) => false,
+            _ => {
+                !matches!(self.phy, Phy::He | Phy::Eht)
+                    || allocation.tones(self.phy == Phy::Eht).is_err()
+            }
+        }) {
             return false;
         }
         match (self.phy, self.index) {
             (Phy::Dsss | Phy::Ofdm, Index::Legacy(_)) => true,
             (Phy::Ht, Index::Mcs(mcs)) => mcs <= 7,
-            (Phy::Ht, Index::HtSpecial(mcs)) => mcs >= 32 && mcs <= 76,
+            (Phy::Ht, Index::HtSpecial(mcs)) => (32..=76).contains(&mcs),
             (Phy::Vht, Index::Mcs(mcs)) => mcs <= 9,
             (Phy::He, Index::Mcs(mcs)) => mcs <= 11,
             (Phy::Eht, Index::Mcs(mcs)) => mcs <= 15,
@@ -200,6 +195,29 @@ pub enum SizeClass {
     Unknown,
 }
 
+/// Exact physical allocation and operating-mode provenance.
+///
+/// The original PHY owner may reuse a layout ID only for the same signaled
+/// allocation and peer grouping. Unknown layout is distinct from any
+/// independently qualified layout; it cannot qualify host mode selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LayoutContext {
+    /// Actual allocation/signaling table generation.
+    pub geometry: NonZeroU64,
+    /// Exact signaled layout identity, including spatial grouping.
+    pub layout: NonZeroU64,
+    /// Canonical occupied 26-tone resource positions per 80 MHz block.
+    pub resource: [u64; 4],
+    /// Exact peer association.
+    pub association: NonZeroU64,
+    /// Actual negotiated capability generation.
+    pub capability: NonZeroU64,
+    /// Original operating-mode owner incarnation.
+    pub mode_owner: NonZeroU64,
+    /// Original operating-mode revision.
+    pub mode_revision: u64,
+}
+
 /// Exact rate measurement domain; no second mutable peer registry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Key {
@@ -215,6 +233,8 @@ pub struct Key {
     pub chains: NonZeroU64,
     /// Sounding state incarnation, if relevant and qualified.
     pub sounding: Option<NonZeroU64>,
+    /// Exact physical allocation and operating-mode context, when qualified.
+    pub layout: Option<LayoutContext>,
     /// Actual reported PHY rate.
     pub rate: Rate,
     /// Qualified payload-size class.
@@ -224,7 +244,7 @@ pub struct Key {
 impl Key {
     /// Structural measurement-domain validation, not RF admission.
     #[must_use = "retain the qualified rate-quality result"]
-    pub const fn valid(self) -> bool {
+    pub fn valid(self) -> bool {
         self.rate.valid()
             && self.scope.peer.is_some()
             && self.scope.interface.is_some()

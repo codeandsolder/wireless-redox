@@ -211,7 +211,7 @@ impl Preamble {
     }
 
     fn fields(self, rate: Rate, stbc: bool) -> Result<(u32, u32, u32), Error> {
-        let nss = streams(rate);
+        let nss = rate.spatial_streams()?;
         // HT permits a partially space-time-coded set; the actual extension
         // stream count is qualified by the caller. VHT/HE double the NSS.
         let min_sts = if stbc {
@@ -399,6 +399,16 @@ impl Timing {
 }
 
 impl Rate {
+    /// Validated number of data spatial streams (legacy rates use one).
+    /// # Errors
+    /// Invalid or unsupported PHY rate.
+    pub fn spatial_streams(self) -> Result<u8, Error> {
+        if !matches!(self, Self::Cck(_)) {
+            self.symbols()?;
+        }
+        Ok(streams(self))
+    }
+
     /// Nominal lower bound on data symbols with service, coding tails and
     /// STBC grouping. Not a complete LDPC or HE/EHT encoder.
     ///
