@@ -456,8 +456,11 @@ build with the managed C compiler. No client source patch is required.
 
 The same-kernel C guest comparison is not yet qualified: preparing a new
 kernel output with CONFIG_PACKET and modular cfg80211 encounters the
-managed preprocessing failure above and a host objtool/libelf
-deprecated-declaration error. The cross-version host comparison is
+managed preprocessing failure above. A second minimal reproducer is
+managed Clang with -Wpacked -x c -E - on stdin: the wrapper rejects
+the query, causing objtool to select deprecated libelf symbols and fail
+-Werror. The plain preprocessing query exposes the modern symbols.
+Both reproductions are recorded under sccache-deduplicated #802. The cross-version host comparison is
 supplementary evidence, not a substitute for the identical-kernel gate.
 No physical radio is involved in these results; association, AP operation,
 throughput, latency, memory, recovery and same-firmware same-config A/B
