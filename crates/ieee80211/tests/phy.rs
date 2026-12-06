@@ -51,7 +51,7 @@ fn ht_all_mcs() -> Result<(), Error> {
 }
 
 #[test]
-fn exact_rates_and_invalid_families() -> Result<(), Error> {
+fn exact_vht_rates_and_invalid_families() -> Result<(), Error> {
     let vht = Rate::Vht {
         mcs: 9,
         nss: 3,
@@ -109,6 +109,11 @@ fn exact_rates_and_invalid_families() -> Result<(), Error> {
         .symbols(),
         Err(Error::Invalid)
     );
+    Ok(())
+}
+
+#[test]
+fn exact_he_eht_rates_and_invalid_families() -> Result<(), Error> {
     let he = Rate::He {
         mcs: 11,
         nss: 1,

@@ -415,7 +415,7 @@ fn audit_firmware_row(
     let parse = |s: &str| s.parse::<u32>().map_err(|e| e.to_string());
     let group = parse(group)?;
     let code = u32::from_str_radix(code.trim_start_matches("0x"), 16).map_err(|e| e.to_string())?;
-    let rates = [parse(rate0)?, parse(rate1)?, parse(rate2)?, parse(rate3)?];
+    let nominal_kbps = [parse(rate0)?, parse(rate1)?, parse(rate2)?, parse(rate3)?];
     let rate = firmware_rate(group, code, 0, eht)?;
     stats.rows += 1;
     if rate.kbps().is_err() {
@@ -441,7 +441,7 @@ fn audit_firmware_row(
         &[(0, 0), (2, 1), (3, 2)]
     };
     for &(column, guard) in columns {
-        let actual = rates[column];
+        let actual = nominal_kbps[column];
         if actual == 0 {
             return Err(format!("zero nominal rate row {index} column {column}"));
         }
@@ -474,10 +474,11 @@ fn firmware_reference(eht: &[Allocation]) -> Result<(), String> {
     {
         return Err("unknown firmware table format".into());
     }
-    for line in lines {
+    for line in lines.by_ref() {
         let line = line.map_err(|e| e.to_string())?;
         audit_firmware_row(&line.split('\t').collect::<Vec<_>>(), &mut stats, eht)?;
     }
+    drop(lines);
     if usize::try_from(stats.rows).map_err(|e| e.to_string())? != 252 + 32 * eht.len() {
         return Err(format!("unexpected firmware row count {}", stats.rows));
     }
