@@ -82,7 +82,7 @@ where
         let report = frontend.wiphy_report();
         Ok(replies::Wiphy {
             id,
-            name: report.name,
+            name: registry.wiphy_name(id)?.bytes(),
             generation: generation(registry.discovery_revision()),
             profile,
             limits: frontend.limits(id),
