@@ -29,3 +29,5 @@ pub mod telemetry;
 
 pub mod tid_link;
 pub mod twt;
+
+pub mod wide_math;

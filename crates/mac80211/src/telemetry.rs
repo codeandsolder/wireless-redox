@@ -10,8 +10,12 @@
 
 mod wire;
 
-use crate::tx_scheduler::Ac;
-use core::{mem::size_of, num::NonZeroU64, ops::DerefMut};
+use crate::{tx_scheduler::Ac, wide_math};
+use core::{
+    mem::size_of,
+    num::{NonZeroU64, NonZeroU128},
+    ops::DerefMut,
+};
 
 /// Number of 64-bit words in the explicit little-endian export format.
 pub const WORDS: usize = 16;
@@ -74,7 +78,11 @@ impl Stamp {
         if ticks >= 1_u64 << 63 {
             return None;
         }
-        u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(self.clock.hz.get())).ok()
+        u64::try_from(wide_math::div(
+            u128::from(ticks) * 1_000_000_000,
+            NonZeroU128::from(self.clock.hz),
+        ))
+        .ok()
     }
 }
 
