@@ -18,6 +18,7 @@ use wireless_mt7925::{
 };
 
 use super::{
+    legacy_netdev,
     mt7925_driver::{Frontend, Live, Port},
     mt7925_netdev::{NativeTx, Selector},
     mt7925_station, netdev,
@@ -259,12 +260,12 @@ fn remove<P: Frontend>(live: &mut Live<'_, P>, config: Config) -> Result {
 /// Linux data-interface role and native initial BSS connection type.
 /// The P2P roles additionally need a separately reserved BMC alias before
 /// the first device activation; their lifecycle must install that owner.
-fn connection(role: netdev::Role) -> (Connection, bool) {
+fn connection(role: legacy_netdev::Role) -> (Connection, bool) {
     match role {
-        netdev::Role::Station => (Connection::InfrastructureStation, false),
-        netdev::Role::Ap => (Connection::InfrastructureAp, false),
-        netdev::Role::P2pClient => (Connection::InfrastructureStation, true),
-        netdev::Role::P2pGo => (Connection::InfrastructureAp, true),
+        legacy_netdev::Role::Station => (Connection::InfrastructureStation, false),
+        legacy_netdev::Role::Ap => (Connection::InfrastructureAp, false),
+        legacy_netdev::Role::P2pClient => (Connection::InfrastructureStation, true),
+        legacy_netdev::Role::P2pGo => (Connection::InfrastructureAp, true),
     }
 }
 
@@ -277,7 +278,7 @@ pub(crate) struct Child<P: Frontend, S: Selector<P>> {
     interfaces: Arc<Interfaces>,
     config: Option<Config>,
     route: Option<Route>,
-    registered: Option<netdev::Registered<NativeTx<P, S>>>,
+    registered: Option<legacy_netdev::Registered<NativeTx<P, S>>>,
 }
 
 impl<P: Frontend, S: Selector<P>> Child<P, S> {
@@ -295,7 +296,7 @@ impl<P: Frontend, S: Selector<P>> Child<P, S> {
         radio: &wiphy::Registered<C>,
         name: &CStr,
         mac: [u8; 6],
-        role: netdev::Role,
+        role: legacy_netdev::Role,
         id: NonZeroU64,
         capacity: NonZeroUsize,
         budget: NonZeroUsize,
@@ -316,7 +317,7 @@ impl<P: Frontend, S: Selector<P>> Child<P, S> {
         };
         // SAFETY: caller retains original wiphy and serialized frontend.
         let registered = unsafe {
-            netdev::Registered::register(
+            legacy_netdev::Registered::register(
                 radio.raw(),
                 name,
                 config.mac(),
@@ -343,7 +344,9 @@ impl<P: Frontend, S: Selector<P>> Child<P, S> {
     }
 
     pub(crate) fn endpoint(&self) -> Option<Arc<netdev::Endpoint<NativeTx<P, S>>>> {
-        self.registered.as_ref().map(netdev::Registered::endpoint)
+        self.registered
+            .as_ref()
+            .map(legacy_netdev::Registered::endpoint)
     }
 
     /// The original live data route, only after BSS/MLME activation.

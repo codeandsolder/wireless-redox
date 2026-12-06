@@ -190,6 +190,12 @@ impl Net {
         })
     }
 
+    /// Borrow the original namespace for a synchronous Linux registration.
+    /// The caller retains this Net until the call returns.
+    pub(crate) const fn raw(&self) -> NonNull<c_void> {
+        self.ptr
+    }
+
     pub(crate) const fn id(&self) -> Namespace {
         self.id
     }

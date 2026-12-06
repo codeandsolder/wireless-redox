@@ -238,17 +238,40 @@ pub struct ChannelUse {
     pub radar_region: u8,
 }
 
-/// Original interface registration parameters.
+/// Parameters known before Linux assigns an interface index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InterfaceRegistration {
+    /// Interface role.
+    pub role: Role,
+    /// Permanent logical interface/MLD address.
+    pub address: [u8; 6],
+    /// Initial physical radio reservation.
+    pub radio: Physical,
+}
+
+/// Original interface registration and actual platform identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InterfaceSpec {
     /// Interface role.
     pub role: Role,
-    /// Platform-assigned ifindex, absent for management-only wdevs.
+    /// Actual platform-assigned ifindex; absent before binding or for management-only wdevs.
     pub ifindex: Option<NonZeroU32>,
     /// Permanent logical interface/MLD address.
     pub address: [u8; 6],
     /// Initial physical radio reservation.
     pub radio: Physical,
+}
+
+impl InterfaceSpec {
+    /// Separate pre-registration parameters from the actual Linux index.
+    #[must_use = "reserve the original interface before binding its platform identity"]
+    pub const fn registration(self) -> InterfaceRegistration {
+        InterfaceRegistration {
+            role: self.role,
+            address: self.address,
+            radio: self.radio,
+        }
+    }
 }
 
 /// Original link registration parameters.
@@ -758,28 +781,31 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         })
     }
 
-    /// Reserve a wireless interface; reserve the ifindex even while hidden.
+    /// Reserve an exact wireless interface before external registration.
+    /// A data interface remains hidden until its actual Linux ifindex is bound.
     /// # Errors
     /// Stale parent, unsupported type or invalid/duplicate registration.
     pub fn reserve_interface(
         &mut self,
         wiphy: WiphyId,
-        spec: InterfaceSpec,
+        registration: InterfaceRegistration,
     ) -> Result<InterfaceId, Error> {
         let w = self.open_wiphy(wiphy)?;
         let common = w.profile.common().ok_or(Error::Invalid)?;
-        if common.roles & spec.role.bit() == 0 || w.profile.radio(spec.radio).is_none() {
+        if common.roles & registration.role.bit() == 0
+            || w.profile.radio(registration.radio).is_none()
+        {
             return Err(Error::Unsupported);
         }
-        if !unicast(spec.address) || spec.role.has_netdev() != spec.ifindex.is_some() {
+        if !unicast(registration.address) {
             return Err(Error::Invalid);
         }
-        if spec
-            .ifindex
-            .is_some_and(|idx| self.index_taken(w.namespace, idx, None))
-        {
-            return Err(Error::Busy);
-        }
+        let spec = InterfaceSpec {
+            role: registration.role,
+            address: registration.address,
+            radio: registration.radio,
+            ifindex: None,
+        };
         let slot = free(self.interfaces)?;
         let wi = self.wi(wiphy)?;
         let w = self.wiphys[wi].as_mut().ok_or(Error::Stale)?;
@@ -803,6 +829,58 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         Ok(id)
     }
 
+    /// Exact pre-registration parameters of a hidden interface.
+    /// # Errors
+    /// Foreign namespace, stale or already published reservation.
+    pub fn reserved_interface(
+        &self,
+        namespace: Namespace,
+        id: InterfaceId,
+    ) -> Result<InterfaceRegistration, Error> {
+        if self.open_wiphy(id.wiphy)?.namespace != namespace {
+            return Err(Error::NotFound);
+        }
+        let i = self.interface(id)?;
+        if i.phase != Phase::Reserved {
+            return Err(Error::State);
+        }
+        Ok(i.spec.registration())
+    }
+
+    /// Bind the actual registered Linux netdev to its original hidden interface.
+    /// The caller retains the netdev and its namespace through rollback or retirement.
+    /// # Errors
+    /// Foreign namespace, stale/closed registration, duplicate binding, management-only
+    /// role, invalid Linux index or collision with a retained old owner.
+    pub fn bind_ifindex(
+        &mut self,
+        namespace: Namespace,
+        id: InterfaceId,
+        ifindex: NonZeroU32,
+    ) -> Result<(), Error> {
+        let wiphy = self.open_wiphy(id.wiphy)?;
+        if wiphy.namespace != namespace {
+            return Err(Error::NotFound);
+        }
+        let i = self.interface(id)?;
+        if i.phase != Phase::Reserved || i.spec.ifindex.is_some() {
+            return Err(Error::State);
+        }
+        if !i.spec.role.has_netdev() || i32::try_from(ifindex.get()).is_err() {
+            return Err(Error::Invalid);
+        }
+        if self.index_taken(namespace, ifindex, Some(id)) {
+            return Err(Error::Busy);
+        }
+        let index = self.ii(id)?;
+        self.interfaces[index]
+            .as_mut()
+            .ok_or(Error::Stale)?
+            .spec
+            .ifindex = Some(ifindex);
+        Ok(())
+    }
+
     /// Publish after external netdev/wdev registration succeeded.
     /// # Errors
     /// Stale, non-reserved interface or closing parent.
@@ -812,6 +890,9 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         let i = self.interfaces[index].as_mut().ok_or(Error::Stale)?;
         if i.phase != Phase::Reserved {
             return Err(Error::State);
+        }
+        if i.spec.role.has_netdev() != i.spec.ifindex.is_some() {
+            return Err(Error::Invalid);
         }
         i.phase = Phase::Live;
         self.discovery_changed();
@@ -1466,7 +1547,10 @@ impl<'a, P: ProfileSource> Registry<'a, P> {
         index: NonZeroU32,
     ) -> Result<(), Error> {
         let moving = self.moving(ticket)?;
-        if id.wiphy != ticket.wiphy || self.interface(id)?.spec.ifindex.is_none() {
+        if id.wiphy != ticket.wiphy
+            || self.interface(id)?.spec.ifindex.is_none()
+            || i32::try_from(index.get()).is_err()
+        {
             return Err(Error::Invalid);
         }
         if self.index_taken(moving.target, index, Some(id)) {

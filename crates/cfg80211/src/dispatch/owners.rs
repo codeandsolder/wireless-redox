@@ -10,12 +10,12 @@ use super::{
 };
 use crate::{
     inventory::{
-        Activation, InterfaceChangeTicket, InterfaceId, InterfaceSpec, ProfileSource, Registry,
-        Selector, WiphyId,
+        Activation, InterfaceChangeTicket, InterfaceId, InterfaceRegistration, InterfaceSpec,
+        ProfileSource, Registry, Selector, WiphyId,
     },
     regulatory, scan,
 };
-use core::num::{NonZeroU8, NonZeroU32, NonZeroU64};
+use core::num::{NonZeroU8, NonZeroU64};
 use wireless_mac80211::{ap as mac_ap, mlme};
 
 pub(crate) fn live<P: ProfileSource>(
@@ -50,7 +50,6 @@ pub fn reserve_interface<P: ProfileSource>(
     wiphy: WiphyId,
     config: InterfaceConfig<'_>,
     radio: NonZeroU64,
-    ifindex: Option<NonZeroU32>,
     address: [u8; 6],
 ) -> Result<InterfaceId> {
     registry.profile(socket.namespace, wiphy)?;
@@ -60,9 +59,8 @@ pub fn reserve_interface<P: ProfileSource>(
     registry
         .reserve_interface(
             wiphy,
-            InterfaceSpec {
+            InterfaceRegistration {
                 role: config.role,
-                ifindex,
                 address,
                 radio,
             },
