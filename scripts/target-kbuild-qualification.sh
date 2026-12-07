@@ -176,21 +176,40 @@ wave7_preflight() (
     done
     # The target dynamic loader is supplied by the actual musl APK.
     # Invoke only version and build-feature reporting, never netlink or a physical radio.
+    # QEMU -L alone can fall back to host /lib when a target library
+    # resides in /usr/lib. Invoke the installed target loader with the
+    # exact extracted search paths and check its actual resolution.
+    loader="$work/root/lib/ld-musl-aarch64.so.1"
+    test -x "$loader"
+    target_applet() {
+        qemu-aarch64 -L "$work/root" "$loader" \
+            --library-path "$work/root/lib:$work/root/usr/lib" \
+            "$work/root/usr/sbin/$1" "${2:-}"
+    }
+    qemu-aarch64 -L "$work/root" "$loader" --list \
+        --library-path "$work/root/lib:$work/root/usr/lib" \
+        "$work/root/usr/sbin/wpad" > "$work/loader.list"
+    cat "$work/loader.list"
+    awk -v root="$work/root/" '
+        /=>/ { if (index($3, root) != 1) exit 1; seen++ }
+        END { if (!seen) exit 1 }
+    ' "$work/loader.list"
     # hostapd's own -v path exits 1 after reporting its version; the
     # supplicant returns 0. Check the original applet's explicit output.
     hostapd_status=0
-    qemu-aarch64 -L "$work/root" "$work/root/usr/sbin/hostapd" -v > "$work/hostapd.version" 2>&1 ||
+    target_applet hostapd -v > "$work/hostapd.version" 2>&1 ||
         hostapd_status=$?
+    cat "$work/hostapd.version"
     test "$hostapd_status" -eq 1
-    qemu-aarch64 -L "$work/root" "$work/root/usr/sbin/wpa_supplicant" -v > "$work/supplicant.version" 2>&1
+    target_applet wpa_supplicant -v > "$work/supplicant.version" 2>&1
     rg -q '^hostapd v[0-9]' "$work/hostapd.version"
     rg -q '^wpa_supplicant v[0-9]' "$work/supplicant.version"
-    cat "$work/hostapd.version" "$work/supplicant.version"
+    cat "$work/supplicant.version"
     # The OpenWrt feature-query patch provides -vFEATURE. This is actual
     # compiled userspace evidence, rather than a Kconfig-only assertion.
     for applet in hostapd wpa_supplicant; do
         for feature in 11ac 11ax 11be sae; do
-            qemu-aarch64 -L "$work/root" "$work/root/usr/sbin/$applet" "-v$feature"
+            target_applet "$applet" "-v$feature"
             printf '%s compiled feature %s PASS\n' "$applet" "$feature"
         done
     done
