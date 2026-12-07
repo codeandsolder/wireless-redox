@@ -2,7 +2,7 @@
 
 Design all three layers together; migrate complete ownership domains.
 No stable internal C ABI, no legacy fallback; retain the C implementation as
-a differential oracle only. Kernel-facing adapters must isolate unsafe code.
+a source and interface provenance reference only. Kernel-facing adapters must isolate unsafe code.
 
 | Layer | Responsibility |
 | --- | --- |

@@ -137,3 +137,50 @@ fn status_is_unsequenced_and_rejects_malformed_records() -> Result<(), String> {
     assert_eq!(Status::parse(&repeated), Err(Error::InvalidEvent));
     Ok(())
 }
+
+#[test]
+fn beacon_template_wire_contract_without_decoder() -> Result<(), String> {
+    // The pinned backports wmi_bcn_tmpl_cmd has thirteen little-endian
+    // payload words, followed by an eight-byte probe-info payload and the
+    // aligned byte array. No encoder or decoder constants form this fixture.
+    let tim = [5, 4, 0, 3, 0, 0x20];
+    let frame = check(BeaconTemplate::new(&HEAD, &[]))?;
+    let template = check(Template::new(TARGET, frame, &tim))?;
+    let mut out = [0xa5; 128];
+    assert_eq!(check(template.write(&mut out))?, 124);
+    let prefix: [u8; 76] = [
+        3, 0x70, 0, 0, 52, 0, 103, 0, 3, 0, 0, 0, 39, 0, 0, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 8, 0, 105, 0, 0, 0, 0, 0, 0, 0, 0, 0, 48, 0, 17, 0,
+    ];
+    assert_eq!(&out[..76], &prefix);
+    assert_eq!(&out[76..115], &HEAD);
+    assert_eq!(&out[115..121], &tim);
+    assert_eq!(&out[121..124], &[0; 3]);
+    assert_eq!(&out[124..], &[0xa5; 4]);
+    Ok(())
+}
+
+#[test]
+fn beacon_status_literal_wire_and_extensions() -> Result<(), String> {
+    use wireless_ath12k::wmi_beacon::Status;
+    let wire = [
+        4, 0x70, 0, 0, 8, 0, 222, 0, 0x37, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, 4, 0, 17, 0, 1, 2, 3, 4,
+    ];
+    let expected = Status {
+        vdev: 55,
+        raw: 0x1234_5678,
+    };
+    assert_eq!(check(Status::parse(&wire[..16]))?, expected);
+    assert_eq!(check(Status::parse(&wire))?, expected);
+    for extent in 0..16 {
+        assert!(Status::parse(&wire[..extent]).is_err());
+    }
+    for extent in 17..wire.len() {
+        assert!(Status::parse(&wire[..extent]).is_err());
+    }
+    let mut wrong_event = wire;
+    wrong_event[0] = 3;
+    assert_eq!(Status::parse(&wrong_event), Err(Error::InvalidEvent));
+    Ok(())
+}

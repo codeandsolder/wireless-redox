@@ -112,7 +112,7 @@ comparison. Target operation and calibration remain separate qualification.
 
 Focused regressions exercise all four modes, RU geometry, timing, power,
 queue credit, stale evidence, directional TTLM, sounding ticket/coverage,
-and trace correlation. Existing pinned Linux C references verify legacy
-frame duration and rate-chain accounting; modern nominal-rate reference
-differences remain reported by the existing PHY parity script. The
+and trace correlation. Pinned Linux C sources document the legacy frame duration and rate-chain
+accounting. Native behavior tests verify timing and geometry; the retired
+PHY comparison remains historical evidence only. The
 recovered scheduling formula has an independent exhaustive bounded oracle.
