@@ -327,6 +327,28 @@ static RELEASE_DEVICE: fn(
 #[used]
 static CANCEL_INTERFACE: fn(&mut Creation, &mut Inv<'_>) -> DResult<()> = Creation::cancel;
 #[used]
+static BIND_MANAGEMENT: fn(
+    &mut Shared,
+    &Inv<'_>,
+    InterfaceId,
+    wireless_mt7925::management_rx::Source,
+) -> DResult<()> = Shared::bind_management;
+#[used]
+static CLOSE_MANAGEMENT: fn(
+    &mut Shared,
+    InterfaceId,
+    wireless_mt7925::management_rx::Source,
+) -> DResult<()> = Shared::close_management;
+#[used]
+static RECEIVE_MANAGEMENT: fn(
+    &mut Shared,
+    &Inv<'_>,
+    wireless_mt7925::management_rx::Capture,
+    &wireless_mac80211::pmf::Admitted<'_>,
+    &mut mlme::topology::Scratch<'_>,
+    u64,
+) -> DResult<mlme::Effect> = Shared::receive_management;
+#[used]
 static REGISTER_PEER: fn(&mut Shared, &Inv<'_>, InterfaceId) -> DResult<()> = Shared::register_peer;
 #[used]
 static ATTACH_LINK: fn(&mut Shared, InterfaceId, LinkConfig) -> DResult<()> = Shared::attach_link;

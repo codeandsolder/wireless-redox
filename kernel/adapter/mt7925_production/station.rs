@@ -30,7 +30,7 @@ use wireless_mac80211::{
     tx_scheduler::{Ac, Cancel, Policy as SchedulerPolicy, PriorityInput, QosMap, Wmm},
 };
 use wireless_mt7925::{
-    rx_admission, session::Epoch, status::Station as PhysicalStation, tx,
+    management_rx, rx_admission, session::Epoch, status::Station as PhysicalStation, tx,
     tx_admission::InterfaceRoute,
 };
 
@@ -46,6 +46,15 @@ use super::{
     streaming::CpuPacket,
     wireless_core::{self, Arena, Radio, Rf},
 };
+
+fn management_error(error: management_rx::Error) -> dispatch::Error {
+    match error {
+        management_rx::Error::Stale | management_rx::Error::Channel => dispatch::Error::STALE,
+        management_rx::Error::Header | management_rx::Error::Hardware => dispatch::Error::PROTOCOL,
+        management_rx::Error::Protection => dispatch::Error::PERMISSION,
+        management_rx::Error::Mlme(error) => dispatch::owners::mlme_error(error),
+    }
+}
 
 type TxPeer = Peer<HardwareKeys>;
 type Queues = LinkQueues<Arena<Option<Route>>>;
@@ -102,6 +111,7 @@ pub(crate) struct StationOwner {
     pub(crate) connection: Option<Connection<RequestBuffer>>,
     peer: Option<TxPeer>,
     links: Arena<Option<LinkOwner>>,
+    management: Arena<Option<management_rx::Binding>>,
     activation: Option<Activation<InterfaceRoute>>,
     qos_map: Option<KVVec<u8>>,
     admin_effect: Option<mlme::Effect>,
@@ -126,6 +136,7 @@ impl StationOwner {
                 connection: None,
                 peer: None,
                 links: Arena::allocate(LINK_COUNT, || None)?,
+                management: Arena::allocate(LINK_COUNT, || None)?,
                 activation: None,
                 qos_map: None,
                 admin_effect: None,
@@ -446,6 +457,129 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .ok_or(dispatch::Error::STALE)
     }
 
+    /// Install the actual native management source before accepting its
+    /// frames. Authentication does not require the data-plane peer or
+    /// queues to exist yet. The physical caller holds its control gate.
+    #[inline(never)]
+    pub(crate) fn bind_management(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        source: management_rx::Source,
+    ) -> dispatch::Result<()> {
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if registry.running(id)? != connection.binding().activation() {
+            return Err(dispatch::Error::STALE);
+        }
+        let binding = management_rx::Binding::new(source, owner.physical, &owner.native)
+            .map_err(management_error)?;
+        let rx = binding.rx();
+        let original = owner
+            .native
+            .request(rx.connection)
+            .ok_or(dispatch::Error::STALE)?;
+        let number = if original.target.mld() {
+            LinkNumber::Mld(rx.id)
+        } else {
+            LinkNumber::Legacy
+        };
+        let inventory = registry.resolve_link(id, number)?;
+        if inventory.lifetime() != rx.lifetime
+            || registry.live_link(inventory)?.address != source.link().addresses.local
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let slot = owner
+            .management
+            .get_mut(usize::from(rx.id))
+            .ok_or(dispatch::Error::NO_LINK)?;
+        if slot.is_some_and(|old| old != binding) {
+            return Err(dispatch::Error::BUSY);
+        }
+        *slot = Some(binding);
+        Ok(())
+    }
+
+    /// Revoke the original admission revision before native reprogramming.
+    /// A delayed close cannot remove a replacement's source.
+    pub(crate) fn close_management(
+        &mut self,
+        id: InterfaceId,
+        source: management_rx::Source,
+    ) -> dispatch::Result<()> {
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        let slot = owner
+            .management
+            .get_mut(usize::from(source.link().id))
+            .ok_or(dispatch::Error::NO_LINK)?;
+        if slot.is_none_or(|binding| binding.source() != source) {
+            return Err(dispatch::Error::STALE);
+        }
+        *slot = None;
+        Ok(())
+    }
+
+    /// Route an admitted frame from the native association's delivery
+    /// gate. The original captured header, station/link revisions and
+    /// shared inventory must still agree. The returned effect belongs to
+    /// the actual frame owner and is executed after leaving Core.
+    #[inline(never)]
+    pub(crate) fn receive_management(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        capture: management_rx::Capture,
+        frame: &wireless_mac80211::pmf::Admitted<'_>,
+        scratch: &mut mlme::topology::Scratch<'_>,
+        now: u64,
+    ) -> dispatch::Result<mlme::Effect> {
+        if self.faulted.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let source = capture.source();
+        let mut owners = self
+            .stations
+            .iter_mut()
+            .flatten()
+            .filter(|owner| owner.physical == source.interface());
+        let owner = owners.next().ok_or(dispatch::Error::STALE)?;
+        if owners.next().is_some() {
+            return Err(dispatch::Error::PROTOCOL);
+        }
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if registry.running(owner.id)? != connection.binding().activation() {
+            return Err(dispatch::Error::STALE);
+        }
+        let binding = owner
+            .management
+            .get(usize::from(source.link().id))
+            .copied()
+            .flatten()
+            .ok_or(dispatch::Error::STALE)?;
+        let rx = binding.rx();
+        let original = owner
+            .native
+            .request(rx.connection)
+            .ok_or(dispatch::Error::STALE)?;
+        let number = if original.target.mld() {
+            LinkNumber::Mld(rx.id)
+        } else {
+            LinkNumber::Legacy
+        };
+        if registry.resolve_link(owner.id, number)?.lifetime() != rx.lifetime {
+            return Err(dispatch::Error::STALE);
+        }
+        binding
+            .receive(capture, &mut owner.native, frame, scratch, now)
+            .map_err(management_error)
+    }
+
     /// Join the original connection only after shared packet, status,
     /// key and link owners have drained. The caller must additionally
     /// have joined the native firmware, management and RF owners.
@@ -465,6 +599,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.peer.is_some()
             || owner.activation.is_some()
             || owner.links.iter().any(Option::is_some)
+            || owner.management.iter().any(Option::is_some)
         {
             return Err(dispatch::Error::BUSY);
         }
@@ -530,6 +665,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || config.native.station != config.policy.station
             || config.native.peer != original.peer_lifetime
             || config.native.id != number
+            || config.native.lifetime != config.inventory.lifetime()
             || expected.lifetime != config.inventory.lifetime()
             || config.native.addresses.local != expected.local.bytes()
             || config.native.addresses.peer != expected.peer.bytes()
@@ -1006,6 +1142,9 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         radio: &mut Radio<CpuPacket>,
     ) -> dispatch::Result<()> {
         owner.activation = None;
+        for binding in owner.management.iter_mut() {
+            *binding = None;
+        }
         if let Some(peer) = owner.peer.as_ref() {
             radio.close(peer).map_err(station::mac_error)?;
         }
@@ -1082,6 +1221,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.native.current().is_some()
             || owner.activation.is_some()
             || owner.links.iter().any(Option::is_some)
+            || owner.management.iter().any(Option::is_some)
             || owner.admin_effect.is_some()
         {
             return Err(dispatch::Error::BUSY);

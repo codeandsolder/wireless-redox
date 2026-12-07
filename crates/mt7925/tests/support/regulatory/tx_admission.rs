@@ -137,7 +137,8 @@ fn install_peer(
     interface: Station,
     id: u8,
 ) -> Result<PeerContext, String> {
-    let station = check(registry.reserve_peer(interface, PEER, id))?;
+    let lifetime = NonZeroU64::MIN.saturating_add(100 + u64::from(id));
+    let station = check(registry.reserve_peer(interface, PEER, id, lifetime))?;
     let ticket = check(registry.begin(station, Operation::Install))?;
     check(registry.complete(ticket, Outcome::Accepted))?;
     check(registry.activate(station))?;
@@ -146,6 +147,7 @@ fn install_peer(
             station,
             peer: PEER,
             id,
+            lifetime,
             revision: NonZeroU64::MIN,
             addresses: Context {
                 local: LOCAL,
@@ -745,7 +747,12 @@ fn netdev_route_matches_only_original_primary_and_mld_members() -> Result<(), St
     )?;
     let left = install_peer(&mut registry, primary, 0)?;
     let right = install_peer(&mut registry, secondary, 1)?;
-    let foreign = check(registry.reserve_peer(unrelated, NonZeroU64::MIN.saturating_add(1), 0))?;
+    let foreign = check(registry.reserve_peer(
+        unrelated,
+        NonZeroU64::MIN.saturating_add(1),
+        0,
+        NonZeroU64::MIN.saturating_add(102),
+    ))?;
     let ticket = check(registry.begin(foreign, Operation::Install))?;
     check(registry.complete(ticket, Outcome::Accepted))?;
     check(registry.activate(foreign))?;

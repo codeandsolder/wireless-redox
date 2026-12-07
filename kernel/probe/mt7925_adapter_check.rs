@@ -262,6 +262,7 @@ mod lifecycle_check {
         fn non_data(
             &self,
             _: Epoch,
+            _: Option<wireless_mt7925::management_rx::Capture>,
             _: rx_normalize::Frame<'_, '_, streaming::CpuPacket>,
         ) -> Result {
             Ok(())
@@ -462,6 +463,24 @@ mod lifecycle_check {
         core::num::NonZeroU64,
         mt7925_association::Failure,
     > = |live| live.association.reserve_peer();
+    #[used]
+    static MANAGEMENT_SOURCE: fn(
+        &Live<'_>,
+        wireless_mt7925::rx_admission::Link,
+    ) -> Option<wireless_mt7925::management_rx::Source> =
+        |live, link| live.association.management_source(link);
+    #[used]
+    static REVALIDATE_MANAGEMENT: fn(
+        &Live<'_>,
+        wireless_mt7925::management_rx::Source,
+        fn(
+            wireless_mt7925::rx_admission::Link,
+            &mut wireless_mac80211::rx_security::KeyTables<'_, mt7925_association::Material>,
+        ) -> Result<()>,
+    ) -> Option<Result<()>> = |live, source, admit| {
+        live.association
+            .with_management(source, admit, |result| result)
+    };
     #[used]
     static ATTACH: fn(
         &Live<'_>,

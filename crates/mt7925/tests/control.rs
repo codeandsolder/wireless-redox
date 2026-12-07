@@ -107,8 +107,18 @@ fn station_records_and_membership() -> Result<(), Error> {
     let second = registry.reserve_interface()?;
     activate(&mut registry, first)?;
     activate(&mut registry, second)?;
-    let left = registry.reserve_peer(first, NonZeroU64::MIN, 0)?;
-    let right = registry.reserve_peer(second, NonZeroU64::MIN, 1)?;
+    let left = registry.reserve_peer(
+        first,
+        NonZeroU64::MIN,
+        0,
+        NonZeroU64::MIN.saturating_add(100),
+    )?;
+    let right = registry.reserve_peer(
+        second,
+        NonZeroU64::MIN,
+        1,
+        NonZeroU64::MIN.saturating_add(101),
+    )?;
     activate(&mut registry, left)?;
     let ticket = registry.begin(right, Operation::Install)?;
     let target = registry.target(ticket)?;
@@ -160,7 +170,12 @@ fn ba_and_removal_records() -> Result<(), Error> {
     let mut registry = Registry::new(EPOCH);
     let interface = registry.reserve_interface()?;
     activate(&mut registry, interface)?;
-    let station = registry.reserve_peer(interface, NonZeroU64::MIN, 0)?;
+    let station = registry.reserve_peer(
+        interface,
+        NonZeroU64::MIN,
+        0,
+        NonZeroU64::MIN.saturating_add(100),
+    )?;
     activate(&mut registry, station)?;
     registry.close(station)?;
     let update = registry.begin(station, Operation::Update)?;
@@ -674,7 +689,12 @@ mod bss_policy {
             Connection::InfrastructureStation,
             BssState::Disconnected,
         )?;
-        let peer = registry.reserve_peer(interface, NonZeroU64::MIN, 0)?;
+        let peer = registry.reserve_peer(
+            interface,
+            NonZeroU64::MIN,
+            0,
+            NonZeroU64::MIN.saturating_add(100),
+        )?;
         activate(&mut registry, peer)?;
         for (state, outcome) in [
             (BssState::Connected, Outcome::Accepted),
@@ -1424,8 +1444,18 @@ fn active_peer_ba_batch_requires_all_links_and_reports_partial_programming() -> 
     let second = registry.reserve_interface()?;
     activate(&mut registry, first)?;
     activate(&mut registry, second)?;
-    let left = registry.reserve_peer(first, NonZeroU64::MIN, 0)?;
-    let right = registry.reserve_peer(second, NonZeroU64::MIN, 1)?;
+    let left = registry.reserve_peer(
+        first,
+        NonZeroU64::MIN,
+        0,
+        NonZeroU64::MIN.saturating_add(100),
+    )?;
+    let right = registry.reserve_peer(
+        second,
+        NonZeroU64::MIN,
+        1,
+        NonZeroU64::MIN.saturating_add(101),
+    )?;
     activate(&mut registry, left)?;
     activate(&mut registry, right)?;
     let links = [

@@ -29,7 +29,12 @@ fn active(registry: &mut Registry, station: Station) -> Result<(), Error> {
 fn peer(registry: &mut Registry, link: u8) -> Result<(Station, Binding), Error> {
     let interface = registry.reserve_interface()?;
     active(registry, interface)?;
-    let station = registry.reserve_peer(interface, PEER, link)?;
+    let station = registry.reserve_peer(
+        interface,
+        PEER,
+        link,
+        NonZeroU64::MIN.saturating_add(100 + u64::from(link)),
+    )?;
     active(registry, station)?;
     let mut address = ADDRESS;
     address[5] = link;
@@ -326,10 +331,29 @@ fn group_key_covers_interface_and_broadcast_alias() -> Result<(), Error> {
     registry.close(binding.station)?;
     registry.close(alias)?;
     registry.close(interface)?;
-    let mut keys = Keys::new(
+    // The WCID's private incarnation is not a valid shared GTK scope.
+    let mut wrong = Keys::new(
         Scope::Group {
             peer: PEER,
             link: binding.station.incarnation,
+        },
+        true,
+    );
+    let wrong_operation = stage(&mut wrong, Algorithm::Gcmp128, 2)?;
+    assert!(matches!(
+        Batch::new(
+            &registry,
+            &wrong,
+            wrong_operation,
+            &[binding],
+            &mut Inventory::new()
+        ),
+        Err(Error::Inventory)
+    ));
+    let mut keys = Keys::new(
+        Scope::Group {
+            peer: PEER,
+            link: NonZeroU64::MIN.saturating_add(100),
         },
         true,
     );
@@ -389,7 +413,12 @@ fn one_hardware_key_per_scope_and_no_reinstall() -> Result<(), Error> {
 fn local_transmit_group_quiesces_all_bss_peers() -> Result<(), Error> {
     let mut registry = Registry::new(EPOCH);
     let (interface, left) = peer(&mut registry, 0)?;
-    let right = registry.reserve_peer(interface, PEER.saturating_add(1), 0)?;
+    let right = registry.reserve_peer(
+        interface,
+        PEER.saturating_add(1),
+        0,
+        NonZeroU64::MIN.saturating_add(102),
+    )?;
     active(&mut registry, right)?;
     registry.close(left.station)?;
     registry.close(right)?;
@@ -442,7 +471,7 @@ fn live_mlo_extension_programs_only_new_wcid_and_preserves_replay() -> Result<()
     let old_proof = keys.commit_authenticated(replay)?;
     let interface = registry.reserve_interface()?;
     active(&mut registry, interface)?;
-    let station = registry.reserve_peer(interface, PEER, 1)?;
+    let station = registry.reserve_peer(interface, PEER, 1, NonZeroU64::MIN.saturating_add(101))?;
     let ticket = registry.begin(station, station::Operation::Install)?;
     registry.complete(ticket, station::Outcome::Accepted)?;
     assert_eq!(registry.activate(station), Err(station::Error::Phase));

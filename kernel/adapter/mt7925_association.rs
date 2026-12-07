@@ -32,6 +32,7 @@ use wireless_mt7925::{
     key::local,
     mac_rx::{self, Metadata},
     mac_txs::Status,
+    management_rx::{Capture as ManagementCapture, Source as ManagementSource},
     rx::PacketKind,
     rx_admission::{Binding, Error as AdmissionError, Link, Policy},
     rx_dispatch::{
@@ -310,7 +311,15 @@ impl State {
 /// They must not synchronously re-enter the association, wait on MCU
 /// commands or acquire an RX ring lock. Queue control work instead.
 pub(crate) trait Management: Send + Sync + 'static {
-    fn non_data(&self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result;
+    // A management capture is minted only from the actual open peer and
+    // station registry, before the ring may reuse the descriptor. Other
+    // non-data frames still retain their original bytes for discovery.
+    fn non_data(
+        &self,
+        epoch: Epoch,
+        source: Option<ManagementCapture>,
+        frame: rx_normalize::Frame<'_, '_, CpuPacket>,
+    ) -> Result;
     fn rejected(&self, epoch: Epoch, error: ReceiveError);
     fn malformed(&self, epoch: Epoch, packet: PacketKind, error: mac_rx::Error);
     fn discarded(&self, link: Link, reason: Discard);
@@ -431,7 +440,7 @@ kernel::impl_has_delayed_work! {
 
 fn record_matches(record: Record, link: Link) -> bool {
     record.station == link.station
-        && matches!(record.kind, Kind::Peer { peer, link: id, .. } if peer == link.peer && id == link.id)
+        && matches!(record.kind, Kind::Peer { peer, link: id, lifetime, .. } if peer == link.peer && id == link.id && lifetime == link.lifetime)
 }
 
 impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<T, C, D> {
@@ -471,6 +480,86 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             return None;
         };
         Some((record.station, peer))
+    }
+
+    // Caller holds the delivery gate; do not resolve a queued WCID again
+    // after its original frame and station admission revision are lost.
+    fn capture_source(&self, epoch: Epoch, wlan: u16) -> Option<ManagementSource> {
+        let mut state = self.state.lock();
+        if !self.admitted(&state) {
+            return None;
+        }
+        let (station, peer) = self.identity(epoch, wlan)?;
+        state.peer(peer)?.owner.with_link(station, |link, _, _| {
+            self.stations
+                .encode(|registry| ManagementSource::new(registry, link).ok())
+        })?
+    }
+
+    /// Obtain the actual native source during physical link preparation,
+    /// after the original registry and RX association have opened.
+    pub(crate) fn management_source(&self, link: Link) -> Option<ManagementSource> {
+        let _gate = self.gate.lock();
+        let source = self.capture_source(link.station.epoch, link.station.wlan)?;
+        (source.link() == link).then_some(source)
+    }
+
+    /// Revalidate the exact deferred source. The admission callback may
+    /// commit replay using the original key tables, but must not enter
+    /// Core or wait for firmware. Release state/registry locks before
+    /// delivering the admitted result, still under the delivery gate.
+    pub(crate) fn with_management<A, R>(
+        &self,
+        source: ManagementSource,
+        admit: impl FnOnce(Link, &mut KeyTables<'_, Material>) -> A,
+        deliver: impl FnOnce(A) -> R,
+    ) -> Option<R> {
+        let _gate = self.gate.lock();
+        let original = source.link();
+        let admitted = {
+            let mut state = self.state.lock();
+            if !self.admitted(&state) {
+                return None;
+            }
+            state
+                .peer(original.peer)?
+                .owner
+                .with_link(original.station, |link, _, keys| {
+                    self.stations
+                        .encode(|registry| source.check(registry, link))
+                        .ok()?;
+                    Some(admit(link, keys))
+                })??
+        };
+        Some(deliver(admitted))
+    }
+
+    fn capture_management(
+        &self,
+        epoch: Epoch,
+        frame: &rx_normalize::Frame<'_, '_, CpuPacket>,
+    ) -> Option<ManagementCapture> {
+        if !matches!(frame.plan().format(), Format::Native { .. }) {
+            return None;
+        }
+        let mut cursor = Cursor::new(frame.chunks().ok()?);
+        let control = FrameControl::from_wire(cursor.read::<2>().ok()?);
+        if control.frame_type() != FrameType::Management {
+            return None;
+        }
+        let mut bytes = [0; 28];
+        bytes[..2].copy_from_slice(&control.to_wire());
+        let length = control.fixed_header_len();
+        cursor.read_into(bytes.get_mut(2..length)?).ok()?;
+        let source = self.capture_source(epoch, frame.metadata().wlan)?;
+        ManagementCapture::new(
+            source,
+            epoch,
+            frame.metadata(),
+            frame.plan().format(),
+            &bytes[..length],
+        )
+        .ok()
     }
 
     fn arm(this: &Arc<Self>, state: &mut State, now: u64) {
@@ -664,7 +753,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         let group = table(
             Scope::Group {
                 peer: link.peer,
-                link: link.station.incarnation,
+                link: link.lifetime,
             },
             true,
         )?;
@@ -1150,7 +1239,8 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         let _gate = self.gate.lock();
         let admitted = self.admitted(&self.state.lock());
         if admitted {
-            self.delivery.management().non_data(epoch, frame)
+            let source = self.capture_management(epoch, &frame);
+            self.delivery.management().non_data(epoch, source, frame)
         } else {
             Ok(())
         }

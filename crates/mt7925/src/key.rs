@@ -303,14 +303,18 @@ impl<'a> Batch<'a> {
         if !matches!(
             owner.phase,
             station::Phase::Closing | station::Phase::Prepared
-        ) || binding.station.incarnation != link
-            || binding.address != binding.bssid
+        ) || binding.address != binding.bssid
         {
             return Err(Error::Inventory);
         }
         let (interface, bss) = registry.interface(binding.station)?;
         match (owner.kind, receive_only) {
-            (Kind::Peer { peer: p, .. }, true) if p == peer => {
+            (
+                Kind::Peer {
+                    peer: p, lifetime, ..
+                },
+                true,
+            ) if p == peer && lifetime == link => {
                 // A hardware BSS cannot represent independent per-STA
                 // GTKs. Only the associated remote transmitter owns it.
                 if registry.records().any(|r| {
@@ -321,7 +325,8 @@ impl<'a> Batch<'a> {
                     return Err(Error::Inventory);
                 }
             }
-            (Kind::Interface { .. }, false) if peer == interface.incarnation => {}
+            (Kind::Interface { .. }, false)
+                if peer == interface.incarnation && link == interface.incarnation => {}
             _ => return Err(Error::Inventory),
         }
         if !matches!(

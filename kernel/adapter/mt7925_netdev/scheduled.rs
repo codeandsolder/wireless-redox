@@ -312,9 +312,14 @@ where
             }
             let record = registry.record(selected).map_err(|_| EACCES)?;
             match record.kind {
-                Kind::Peer { peer, link, .. }
-                    if peer == publication.peer_lifetime()
-                        && link == publication.route().source().id =>
+                Kind::Peer {
+                    peer,
+                    link,
+                    lifetime,
+                    ..
+                } if peer == publication.peer_lifetime()
+                    && link == publication.route().source().id
+                    && lifetime == publication.route().source().lifetime =>
                 {
                     Ok(())
                 }
@@ -344,6 +349,7 @@ where
             let link = publication.link();
             if peer.peer != publication.peer_lifetime()
                 || peer.id != publication.route().source().id
+                || peer.lifetime != publication.route().source().lifetime
                 || peer.addresses.local != link.local.bytes()
                 || peer.addresses.peer != link.peer.bytes()
             {

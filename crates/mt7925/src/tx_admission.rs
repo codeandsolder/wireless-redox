@@ -285,11 +285,19 @@ fn candidate<'a>(
         }
     }
     let link = match record.kind {
-        Kind::Peer { peer: id, link, .. } => {
+        Kind::Peer {
+            peer: id,
+            link,
+            lifetime,
+            ..
+        } => {
             let Some(OwnerContext::Peer(context)) = peer(station) else {
                 return Err(Error::Station);
             };
-            if context.link.station != station || context.link.peer != id || context.link.id != link
+            if context.link.station != station
+                || context.link.peer != id
+                || context.link.id != link
+                || context.link.lifetime != lifetime
             {
                 return Err(Error::Station);
             }

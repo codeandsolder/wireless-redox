@@ -37,6 +37,8 @@ pub struct Link {
     pub peer: NonZeroU64,
     /// Negotiated link identifier within the station.
     pub id: u8,
+    /// Original shared inventory link lifetime for group replay and MLME.
+    pub lifetime: NonZeroU64,
     /// Admission revision, renewed whenever a closed link is reopened.
     pub revision: NonZeroU64,
     /// Current link addresses.
@@ -426,7 +428,7 @@ fn capture_key<K>(
         return Err(Error::Protection);
     }
     let number = PacketNumber::from_be_octets(security.pn.ok_or(Error::Protection)?);
-    let scope = Scope::for_receiver(link.peer, link.station.incarnation, header.receiver);
+    let scope = Scope::for_receiver(link.peer, link.lifetime, header.receiver);
     let captured = CapturedKey::capture(tables.get(scope)?, security.key, algorithm, number)?;
     if matches!(input.format, Format::Native { restored_iv: true }) {
         let iv = input.bytes.read::<8>(header.control.fixed_header_len())?;

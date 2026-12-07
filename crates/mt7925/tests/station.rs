@@ -33,21 +33,51 @@ fn exact_inventory_and_distinct_mlo_incarnations() -> Result<(), Error> {
         interfaces.push(interface);
     }
     assert_eq!(registry.reserve_interface(), Err(Error::Full));
+    assert_eq!(
+        registry.reserve_peer(interfaces[0], NonZeroU64::MIN, 15, NonZeroU64::MIN),
+        Err(Error::Geometry)
+    );
     for wlan in 1..14 {
         let link = u8::try_from(wlan - 1).map_err(|_| Error::Geometry)?;
         let interface = interfaces[usize::from(link) % interfaces.len()];
-        let peer = registry.reserve_peer(interface, NonZeroU64::MIN, link)?;
+        let peer = registry.reserve_peer(
+            interface,
+            NonZeroU64::MIN,
+            link,
+            NonZeroU64::MIN.saturating_add(100 + u64::from(link)),
+        )?;
         assert_eq!(peer.wlan, wlan);
         assert_ne!(peer.incarnation, interface.incarnation);
         activate(&mut registry, peer)?;
         assert_eq!(registry.active(EPOCH, wlan), Some(registry.record(peer)?));
+        // A different peer/IEEE link cannot claim the same shared link
+        // lifetime while the original native owner is retained.
+        assert_eq!(
+            registry.reserve_peer(
+                interface,
+                NonZeroU64::MIN.saturating_add(1),
+                link,
+                NonZeroU64::MIN.saturating_add(100 + u64::from(link))
+            ),
+            Err(Error::Duplicate)
+        );
     }
     assert_eq!(
-        registry.reserve_peer(interfaces[0], NonZeroU64::MIN, 0),
+        registry.reserve_peer(
+            interfaces[0],
+            NonZeroU64::MIN,
+            0,
+            NonZeroU64::MIN.saturating_add(100)
+        ),
         Err(Error::Duplicate)
     );
     assert_eq!(
-        registry.reserve_peer(interfaces[0], NonZeroU64::MIN, 13),
+        registry.reserve_peer(
+            interfaces[0],
+            NonZeroU64::MIN,
+            13,
+            NonZeroU64::MIN.saturating_add(113)
+        ),
         Err(Error::Full)
     );
     assert!(registry.active(EPOCH, 14).is_none());
@@ -71,7 +101,12 @@ fn failure_retirement_and_stale_tickets() -> Result<(), Error> {
     let mut registry = Registry::new(EPOCH);
     let interface = registry.reserve_interface()?;
     activate(&mut registry, interface)?;
-    let peer = registry.reserve_peer(interface, NonZeroU64::MIN, 0)?;
+    let peer = registry.reserve_peer(
+        interface,
+        NonZeroU64::MIN,
+        0,
+        NonZeroU64::MIN.saturating_add(100),
+    )?;
     let first = registry.begin(peer, Operation::Install)?;
     registry.complete(first, Outcome::Unpublished)?;
     let second = registry.begin(peer, Operation::Install)?;
@@ -91,11 +126,21 @@ fn failure_retirement_and_stale_tickets() -> Result<(), Error> {
     assert_eq!(registry.record(peer)?.phase, Phase::Retired);
     assert!(registry.active(EPOCH, peer.wlan).is_none());
     assert_eq!(
-        registry.reserve_peer(interface, NonZeroU64::MIN, 0),
+        registry.reserve_peer(
+            interface,
+            NonZeroU64::MIN,
+            0,
+            NonZeroU64::MIN.saturating_add(100)
+        ),
         Err(Error::Duplicate)
     );
     registry.release_after_fence(peer)?;
-    let replacement = registry.reserve_peer(interface, NonZeroU64::MIN, 0)?;
+    let replacement = registry.reserve_peer(
+        interface,
+        NonZeroU64::MIN,
+        0,
+        NonZeroU64::MIN.saturating_add(101),
+    )?;
     assert_eq!(replacement.wlan, peer.wlan);
     assert_ne!(replacement.incarnation, peer.incarnation);
     assert_eq!(registry.record(peer), Err(Error::Stale));
@@ -112,7 +157,12 @@ fn close_parent_before_update_and_reopen_in_dependency_order() -> Result<(), Err
     let mut registry = Registry::new(EPOCH);
     let interface = registry.reserve_interface()?;
     activate(&mut registry, interface)?;
-    let peer = registry.reserve_peer(interface, NonZeroU64::MIN, 0)?;
+    let peer = registry.reserve_peer(
+        interface,
+        NonZeroU64::MIN,
+        0,
+        NonZeroU64::MIN.saturating_add(100),
+    )?;
     activate(&mut registry, peer)?;
     registry.close(peer)?;
     registry.close(interface)?;

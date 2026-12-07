@@ -214,7 +214,7 @@ where
             || group.scope()
                 != (Scope::Group {
                     peer: self.identity,
-                    link: link.station.incarnation,
+                    link: link.lifetime,
                 })
             || !group.receive_only()
         {
@@ -224,6 +224,7 @@ where
             slot.link.id == link.id
                 || slot.link.station.wlan == link.station.wlan
                 || slot.link.station.incarnation == link.station.incarnation
+                || slot.link.lifetime == link.lifetime
         }) {
             return Err(Error::Occupied);
         }
@@ -393,7 +394,7 @@ where
                     .as_mut()
                     .iter_mut()
                     .flatten()
-                    .find(|slot| slot.link.station.incarnation == link)
+                    .find(|slot| slot.link.lifetime == link)
                     .ok_or(Error::Missing)?;
                 if slot.open {
                     return Err(Error::State);
@@ -428,7 +429,7 @@ where
                     .as_mut()
                     .iter_mut()
                     .flatten()
-                    .find(|slot| slot.link.station.incarnation == link && !slot.open)
+                    .find(|slot| slot.link.lifetime == link && !slot.open)
                 else {
                     return Err(lease);
                 };
