@@ -371,8 +371,26 @@ fn send_control(
         Cookies::default(),
         vec![status::Slot::EMPTY],
     ))?;
-    // Abandon an uncommitted credit, then accept the next one.
-    let abandoned = checked(statuses.reserve(*binding, &qualified, NS, NS))?.cookie();
+    // A real rejected packet must release the credit without consuming
+    // its original allocation or allowing the rejected cookie to complete.
+    let rejected_credit = checked(statuses.reserve(*binding, &qualified, NS, NS))?;
+    let abandoned = rejected_credit.cookie();
+    let mut invalid = packet.clone();
+    invalid[0] ^= 1;
+    let original = invalid.as_ptr();
+    let Err(rejected) = port::enqueue(
+        radio,
+        link,
+        &qualified,
+        invalid,
+        |bytes| header(bytes),
+        Some(abandoned),
+        10_000,
+    ) else {
+        return Err("accepted mismatched control-port frame".into());
+    };
+    assert_eq!(rejected.packet.as_ptr(), original);
+    drop(rejected_credit);
     assert!(statuses.empty());
     assert_eq!(statuses.awaiting(route, Some(abandoned)), Err(Error::STALE));
     let credit = checked(statuses.reserve(*binding, &qualified, NS, NS))?;

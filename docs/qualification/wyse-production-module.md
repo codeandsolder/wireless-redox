@@ -63,3 +63,34 @@ Focused board-policy, behavior_mcu_boot and lifecycle tests: 22 passed.
 Three control-port dispatch regressions passed; cfg80211 library Clippy
 with warnings denied passed. The native module linked successfully after
 the measured stack reduction, including modpost.
+
+## 7 December final ARM64 qualification
+
+The stack blocker was resolved in the shared control-port status queue,
+without touching the station adapter owned by #360. A private credit now
+constructs its original status in the final preallocated slot and holds
+only an exclusive borrowed guard plus cookie. The slot is Reserved until
+successful admission commits Awaiting; dropping the uncommitted guard
+clears the slot and permanently consumes the cookie. A real rejected
+control-port packet regression checks original allocation identity,
+credit reclamation, stale abandoned cookie, and subsequent successful
+acceptance/terminal status.
+
+Removed the earlier speculative transmit annotation. At c681aea, the
+fresh-output production qualification script passed, including original
+kernel configuration/symbol hashes, ELF, PCI alias, vermagic, forbidden
+import checks and exact compiler frame metadata:
+* module.o: 1026 functions, maximum 1920 bytes.
+* wireless_mt7925.o: 304 functions, maximum 1072 bytes.
+* wireless_mac80211.o: 446 functions, maximum 1744 bytes.
+* Limit 2048 bytes. No suppression.
+* .ko SHA256 153f6c48450f49bb19f6b67f38218d54db70980bec59a8d8667322dd0a8935e4.
+
+71 focused regressions passed (27 dispatch, 14 production, 8 runtime,
+6 behavior_mcu_boot, 5 board_policy, 11 lifecycle). Rejection regression
+rerun passed. Strict affected Clippy passed before that regression
+extension; final lint run covers it too. Both existing x86-64 prepared
+outputs were checked: native VM lacks PCI, CFG80211_HEADERS and
+genl_sender_cookie; the same-kernel client has legacy cfg80211 enabled
+and no PCI. Neither is the exact usable native PCI target. #353 and
+sccache #1089 still gate physical x86-64 compilation and deployment.
