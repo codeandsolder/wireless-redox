@@ -90,6 +90,7 @@ struct Queue {
     sealed: bool,
     failed: bool,
     status_requested: bool,
+    wake_requested: bool,
 }
 
 impl Queue {
@@ -101,6 +102,7 @@ impl Queue {
             sealed: false,
             failed: false,
             status_requested: false,
+            wake_requested: false,
         }
     }
 
@@ -153,7 +155,7 @@ impl<S: Sink> Deferred<S> {
     }
 
     fn arm(this: &Arc<Self>, queue: &mut Queue) {
-        if !queue.armed && !queue.failed && (!queue.is_empty() || queue.status_requested) {
+        if !queue.armed && !queue.failed && (!queue.is_empty() || queue.status_requested || queue.wake_requested) {
             queue.armed = true;
             reschedule(this.clone(), 0);
         }
@@ -192,6 +194,17 @@ impl<S: Sink> Deferred<S> {
         }
     }
 
+    /// A real descriptor/token capacity return may precede the matching
+    /// status or terminal packet. Coalesce the independent pump wake in
+    /// the original deferred worker; no Core/Port acquisition here.
+    pub(crate) fn request_wake(this: &Arc<Self>) {
+        let mut queue = this.queue.lock();
+        if !queue.sealed {
+            queue.wake_requested = true;
+            Self::arm(this, &mut queue);
+        }
+    }
+
     /// Final boundary, after *all* native terminal producers joined. Must
     /// run outside Port, Core and the worker itself. A failed join retains
     /// the queue and can retry the failed head without replaying successes.
@@ -210,7 +223,7 @@ impl<S: Sink> Deferred<S> {
                 return Err(EIO);
             }
             if !queue.armed {
-                let empty = queue.is_empty() && !queue.status_requested;
+                let empty = queue.is_empty() && !queue.status_requested && !queue.wake_requested;
                 drop(queue);
                 return if empty && this.sink.drained() {
                     Ok(())
@@ -226,9 +239,9 @@ impl<S: Sink> WorkItem for Deferred<S> {
     type Pointer = Arc<Self>;
 
     fn run(this: Arc<Self>) {
-        let requested = {
+        let (requested, wake) = {
             let mut queue = this.queue.lock();
-            core::mem::take(&mut queue.status_requested)
+            (core::mem::take(&mut queue.status_requested), core::mem::take(&mut queue.wake_requested))
         };
         let mut progress = false;
         let mut fault = false;
@@ -251,7 +264,7 @@ impl<S: Sink> WorkItem for Deferred<S> {
             }
             progress = true;
         }
-        if progress {
+        if progress || wake {
             this.sink.wake();
         }
         let mut retry = false;

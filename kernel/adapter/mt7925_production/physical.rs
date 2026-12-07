@@ -47,6 +47,17 @@ type StatusSink<H> = Arc<
     >,
 >;
 type Status<H> = Arc<terminal::Deferred<StatusSink<H>>>;
+
+/// Queue-only capacity notification from an exact software retirement
+/// under Core; the original deferred worker handles the wake outside it.
+struct CreditWake<S: terminal::Sink>(Arc<terminal::Deferred<S>>);
+
+impl<S: terminal::Sink> Wake for CreditWake<S> {
+    fn kick(&self) {
+        terminal::Deferred::request_wake(&self.0);
+    }
+}
+
 pub(crate) type NativeDevice<H> = Device<
     Physical<H>,
     <H as Host>::Profile,
@@ -309,6 +320,12 @@ impl<H: Host> Physical<H> {
         )?;
         self.sink
             .bind(family.core.clone(), id, family.publisher, data::<H>)
+            .map_err(errno)?;
+        let credit: Arc<dyn Wake> = Arc::new(CreditWake(self.status.clone()), GFP_KERNEL)?;
+        family
+            .core
+            .preparing(id, |frontend| data::<H>(frontend)?.install_credit_wake(credit))
+            .map_err(errno)?
             .map_err(errno)?;
         self.rx
             .bind(Ingress::new(
