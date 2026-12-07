@@ -98,7 +98,9 @@ enum Expected {
 }
 
 impl Command<'_> {
-    pub(crate) const fn target(self) -> VifTarget {
+    /// Exact VIF incarnation affected by this command.
+    #[must_use = "serialize dependent packet owners on this VIF"]
+    pub const fn target(self) -> VifTarget {
         match self {
             Self::Create(command) => command.target,
             Self::Start(command) => command.target,

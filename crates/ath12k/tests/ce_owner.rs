@@ -3120,6 +3120,9 @@ fn vdev_runtime() -> Result<(Transport, Endpoint), String> {
     Ok((transport, endpoint))
 }
 
+#[path = "support/mgmt_owner.rs"]
+mod mgmt_owner;
+
 #[path = "support/key_owner.rs"]
 mod key_owner;
 

@@ -10,10 +10,10 @@
 use crate::{
     dp_lmac,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
-    htt, key_program, peer,
+    htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    regulatory, regulatory_policy, scan, vdev, wmi, wmi_assoc, wmi_init, wmi_key, wmi_peer,
-    wmi_regulatory, wmi_startup, wmi_vdev,
+    regulatory, regulatory_policy, scan, vdev, wmi, wmi_assoc, wmi_init, wmi_key, wmi_mgmt,
+    wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_mac80211::rx_security::Keys;
@@ -74,6 +74,10 @@ pub enum Error {
     Scan(scan::Error),
     /// Original key programming transaction failed.
     Key(key_program::Error),
+    /// Management RX event validation failed.
+    ManagementRx(wmi_mgmt::Error),
+    /// Management TX command or completion validation failed.
+    ManagementTx(mgmt_tx::Error),
     /// WMI initialization has already established the radio.
     RadioAlreadyReady,
     /// The firmware has not acknowledged WMI initialization.
@@ -157,6 +161,17 @@ impl From<regulatory::Error> for Error {
 impl From<wmi_regulatory::Error> for Error {
     fn from(error: wmi_regulatory::Error) -> Self {
         Self::Regulatory(error)
+    }
+}
+
+impl From<wmi_mgmt::Error> for Error {
+    fn from(error: wmi_mgmt::Error) -> Self {
+        Self::ManagementRx(error)
+    }
+}
+impl From<mgmt_tx::Error> for Error {
+    fn from(error: mgmt_tx::Error) -> Self {
+        Self::ManagementTx(error)
     }
 }
 
@@ -349,6 +364,8 @@ impl<T: Copy> ScratchFrame<T> {
 pub type ScanFrame<T = ControlTicket> = ScratchFrame<T>;
 /// Encoded key command; the caller must erase its original sensitive scratch.
 pub type KeyFrame = ScratchFrame<wmi_key::Ticket>;
+/// Encoded WMI management command retaining the independent MPDU identity.
+pub type ManagementFrame = ScratchFrame<mgmt_tx::Identity>;
 
 /// Encoded virtual device lifecycle command.
 pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Ticket>;
@@ -395,10 +412,12 @@ enum Purpose {
     Monitor(ControlTicket),
     Scan(ControlTicket),
     Key(NonZeroU64),
+    Management(mgmt_tx::Identity),
     Vdev {
         ticket: vdev::Ticket,
         delete: bool,
         rf: bool,
+        management_drain: bool,
     },
     Peer(peer::Ticket),
 }
@@ -428,6 +447,26 @@ impl Reservation {
     #[must_use = "the credit count describes the pending firmware resource use"]
     pub const fn credits(&self) -> u32 {
         self.credits
+    }
+
+    /// VIF whose original management DMA owners must retire before publication.
+    #[must_use = "validate dependent packet owners at the CE doorbell"]
+    pub const fn management_drain_target(&self) -> Option<VifTarget> {
+        match self.purpose {
+            Purpose::Vdev {
+                ticket,
+                management_drain: true,
+                ..
+            } => Some(ticket.target()),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn management_identity(&self) -> Option<mgmt_tx::Identity> {
+        match self.purpose {
+            Purpose::Management(identity) => Some(identity),
+            _ => None,
+        }
     }
 
     pub(crate) const fn peer_ticket(&self) -> Option<peer::Ticket> {
@@ -500,6 +539,22 @@ pub enum Inbound<'a> {
         /// Original key operation and terminal firmware status.
         receipt: wmi_key::Receipt,
         /// Transmit pipe to poll for completion progress.
+        poll_tx_pipe: u8,
+    },
+    /// Validated management receive event. Still requires native MAC admission.
+    ManagementRx {
+        /// Exact firmware radio owning the original frame.
+        radio: Radio,
+        /// Metadata and borrowed MPDU extent.
+        received: wmi_mgmt::Received<'a>,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Validated management TX completion, not yet retired from the MPDU table.
+    ManagementTx {
+        /// Exact firmware completion.
+        completion: mgmt_tx::Completion,
+        /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
     /// Matched virtual device lifecycle event.
@@ -1806,6 +1861,13 @@ impl Transport {
             ticket: prepared.ticket,
             delete,
             rf,
+            management_drain: matches!(
+                command,
+                vdev::Command::Start(_)
+                    | vdev::Command::Down(_)
+                    | vdev::Command::Stop(_)
+                    | vdev::Command::Delete(_)
+            ),
         };
         Ok(CommandFrame {
             frame,
@@ -1843,6 +1905,86 @@ impl Transport {
         {
             return Err(Error::Vdev(vdev::Error::WrongPhase));
         }
+        Ok(())
+    }
+
+    /// Encode the command for the original independently mapped MPDU.
+    /// The table reserves exactly one command per packet. Only the CE owner
+    /// can publish it together with the original packet ownership.
+    /// # Errors
+    /// Stale VIF, closed RF authority, unsupported routing, invalid packet
+    /// reservation or unavailable HTC credits.
+    pub fn prepare_management<T, S: AsRef<[mgmt_tx::Slot<T>]> + AsMut<[mgmt_tx::Slot<T>]>>(
+        &mut self,
+        table: &mut mgmt_tx::Table<T, S>,
+        packet: &mgmt_tx::Reservation,
+        scratch: &mut [u8],
+    ) -> Result<ManagementFrame, Error> {
+        let intent = table.intent(packet)?;
+        self.check_management_vif(intent.target)?;
+        // ROC and link-agnostic routing must be coupled to actual live
+        // hardware/MLD authority when those owners are installed.
+        if intent.frequency != mgmt_tx::Frequency::Current
+            || intent.link != mgmt_tx::LinkSelection::Explicit
+        {
+            return Err(mgmt_tx::Error::Routing.into());
+        }
+        let endpoint = self.runtime_radio()?.plan().endpoint();
+        let bytes = table.encode(packet, scratch)?;
+        let binding = self.binding(endpoint).ok_or(Error::UnboundEndpoint)?;
+        let pipe = crate::ce_profile::HOST
+            .get(usize::from(binding.tx_pipe))
+            .ok_or(Error::WrongPipe)?;
+        if bytes.saturating_add(8) > usize::try_from(pipe.max_bytes).unwrap_or(usize::MAX) {
+            return Err(Error::MessageTooLong);
+        }
+        let mut reservation = self.reserve(endpoint, bytes)?;
+        if let Err(error) = table.claim_command(packet) {
+            self.cancel(reservation, None)
+                .map_err(|failure| failure.reason)?;
+            return Err(error.into());
+        }
+        let ticket = packet.identity();
+        reservation.purpose = Purpose::Management(ticket);
+        Ok(ManagementFrame {
+            reservation,
+            ticket,
+            bytes,
+        })
+    }
+
+    fn check_management_vif(&self, target: VifTarget) -> Result<(), Error> {
+        if self.lane != Lane::Running {
+            return Err(Error::ControlState);
+        }
+        if !self.regulatory_programmed() {
+            return Err(regulatory::Error::NotProgrammed.into());
+        }
+        self.check_peer_vif(target)?;
+        let state = self.vdevs.state(target)?;
+        if !matches!(state.phase, vdev::Phase::Started | vdev::Phase::Up) {
+            return Err(vdev::Error::WrongPhase.into());
+        }
+        Ok(())
+    }
+
+    /// Fence this boot only for the exact published MPDU. A timeout is
+    /// not a DMA retirement; the table retains it until fenced recovery.
+    /// # Errors
+    /// Stale or unpublished MPDU, or closed transport.
+    pub fn management_timeout<T, S: AsRef<[mgmt_tx::Slot<T>]> + AsMut<[mgmt_tx::Slot<T>]>>(
+        &mut self,
+        table: &mgmt_tx::Table<T, S>,
+        identity: mgmt_tx::Identity,
+    ) -> Result<(), Error> {
+        if identity.target.radio.boot != self.boot {
+            return Err(Error::WrongBoot);
+        }
+        if self.lane == Lane::Faulted {
+            return Err(Error::ControlState);
+        }
+        table.check_published(identity)?;
+        self.lane = Lane::Faulted;
         Ok(())
     }
 
@@ -1984,6 +2126,9 @@ impl Transport {
     ) -> Result<Option<wmi_key::Ticket>, Error> {
         match reservation.purpose {
             Purpose::Key(serial) => self.validate_key(serial, peers, publish).map(Some),
+            Purpose::Management(identity) if publish => {
+                self.check_management_vif(identity.target).map(|()| None)
+            }
             Purpose::Vdev { ticket, .. }
                 if publish
                     && self
@@ -2231,6 +2376,7 @@ impl Transport {
                         wmi::MessageId::SCAN
                             | wmi::MessageId::STOP_SCAN
                             | wmi::MessageId::INSTALL_KEY
+                            | wmi::MessageId::MGMT_TX
                     )
             })
         {
@@ -2329,7 +2475,11 @@ impl Transport {
             }
             (
                 Lane::Running,
-                Purpose::Service | Purpose::Key(_) | Purpose::Vdev { .. } | Purpose::Peer(_),
+                Purpose::Service
+                | Purpose::Key(_)
+                | Purpose::Management(_)
+                | Purpose::Vdev { .. }
+                | Purpose::Peer(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
         }
@@ -2388,20 +2538,13 @@ impl Transport {
         };
     }
 
-    fn retire(
-        &mut self,
-        reservation: Reservation,
+    fn retirement_command(
+        &self,
+        reservation: &Reservation,
         retirement: Retirement,
-        peers: Option<&mut peer::Registry<'_>>,
-    ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
-        if reservation.boot != self.boot {
-            return Err(RetirementError {
-                reason: Error::WrongBoot,
-                reservation,
-            });
-        }
-        let command = match (retirement, self.lane, reservation.purpose) {
-            (Retirement::Published, _, _) => self.check_publication(&reservation),
+    ) -> Result<Option<Command>, Error> {
+        match (retirement, self.lane, reservation.purpose) {
+            (Retirement::Published, _, _) => self.check_publication(reservation),
             (Retirement::Cancelled, Lane::Prepared(command), Purpose::Startup(ticket))
                 if command.ticket == ticket =>
             {
@@ -2419,10 +2562,29 @@ impl Transport {
             | (
                 Retirement::Cancelled,
                 _,
-                Purpose::Service | Purpose::Key(_) | Purpose::Vdev { .. } | Purpose::Peer(_),
+                Purpose::Service
+                | Purpose::Key(_)
+                | Purpose::Management(_)
+                | Purpose::Vdev { .. }
+                | Purpose::Peer(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
-        };
+        }
+    }
+
+    fn retire(
+        &mut self,
+        reservation: Reservation,
+        retirement: Retirement,
+        peers: Option<&mut peer::Registry<'_>>,
+    ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
+        if reservation.boot != self.boot {
+            return Err(RetirementError {
+                reason: Error::WrongBoot,
+                reservation,
+            });
+        }
+        let command = self.retirement_command(&reservation, retirement);
         let command = match command {
             Ok(command) => command,
             Err(reason) => {
@@ -2463,6 +2625,7 @@ impl Transport {
             | Purpose::Monitor(_)
             | Purpose::Scan(_)
             | Purpose::Key(_)
+            | Purpose::Management(_)
             | Purpose::Peer(_) => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
@@ -2617,6 +2780,12 @@ impl Transport {
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
+        if reservation.management_identity().is_some() {
+            return Err(RetirementError {
+                reason: Error::InvalidReservation,
+                reservation,
+            });
+        }
         self.retire(reservation, Retirement::Published, peers)
             .map(|_| ())
     }
@@ -2733,6 +2902,9 @@ impl Transport {
                         wmi::MessageId::SCAN => return self.accept_scan(endpoint, binding, frame),
                         wmi::MessageId::INSTALL_KEY_COMPLETE => {
                             return self.accept_key(endpoint, binding, frame);
+                        }
+                        wmi::MessageId::MGMT_RX | wmi::MessageId::MGMT_TX_COMPLETE => {
+                            return self.accept_management(endpoint, binding, frame);
                         }
                         _ => {}
                     }
@@ -2994,6 +3166,48 @@ impl Transport {
             .map_err(|_| peer::Error::Wire(wmi_peer::Error::InvalidEvent))?;
         let event = wmi_peer::Event::parse(message).map_err(peer::Error::from)?;
         self.accept_peer(peers, peer::WireEvent::Wmi(event), Some(binding.tx_pipe))
+    }
+
+    fn accept_management<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        let ready = self.runtime_radio()?;
+        if endpoint != ready.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let radio = ready.radio();
+        let header = wmi::Header::from_wire(
+            *frame
+                .payload
+                .first_chunk::<4>()
+                .ok_or(wmi_mgmt::Error::InvalidExtent)?,
+        );
+        if header.id == wmi::MessageId::MGMT_RX {
+            let received = wmi_mgmt::Received::parse(frame.payload)?;
+            if received.metadata().pdev != radio.firmware_pdev {
+                return Err(wmi_mgmt::Error::WrongRadio.into());
+            }
+            if received.metadata().status.fatal() {
+                return Err(wmi_mgmt::Error::ReceiveStatus.into());
+            }
+            return Ok(Inbound::ManagementRx {
+                radio,
+                received,
+                poll_tx_pipe: binding.tx_pipe,
+            });
+        }
+        let completion = mgmt_tx::Completion::parse(frame.payload)?;
+        if completion.firmware_pdev != radio.firmware_pdev {
+            return Err(mgmt_tx::Error::WrongRadio.into());
+        }
+        Ok(Inbound::ManagementTx {
+            completion,
+            poll_tx_pipe: binding.tx_pipe,
+        })
     }
 
     fn accept_key<'a>(

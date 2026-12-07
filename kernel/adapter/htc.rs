@@ -2,7 +2,8 @@
 //! Connect the native HTC ingress owner to the concrete CE service.
 //!
 //! Mapping and protocol dispatch occur outside IRQ-save locks. Publication
-//! holds the group peer registry, transport lock, then CE pipe lock. A hard-IRQ
+//! holds the group peer registry, transport lock, management table (when
+//! needed), then CE pipe lock. A hard-IRQ
 //! fault can close admission without acquiring these locks or calling into recovery
 //! synchronously. The platform joins all admitted callers before teardown.
 
@@ -20,7 +21,7 @@ use wireless_ath12k::{
     firmware_boot::Boot,
     htc::{Endpoint, Service},
     htc_ingress::{self, Event, Ingress},
-    htt, key_program, peer, qmi_session, regulatory, regulatory_policy, ring_io, scan,
+    htt, key_program, mgmt_tx, peer, qmi_session, regulatory, regulatory_policy, ring_io, scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
     vdev, wmi_key, wmi_regulatory,
 };
@@ -30,6 +31,9 @@ use super::{
     service::{self, Hif},
     streaming::{self, CpuPacket, DeviceRef},
 };
+
+#[path = "management.rs"]
+pub(crate) mod management;
 
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
@@ -48,6 +52,9 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     /// including in any callback or synchronous shutdown method.
     fn datapath_sink(&self, boot: BootIdentity) -> Result<Self::Sink>;
     fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
+    /// Original independent management MPDU after its terminal event or
+    /// fenced recovery. The packet is CPU-owned; never reenter HIF.
+    fn management_retired(&self, retired: management::Retired);
     fn rejected(&self, boot: BootIdentity, reason: htc_ingress::Error);
     fn fault(&self, boot: BootIdentity, reason: Fault);
     /// Request platform-ordered dependent ingress drain for the exact
@@ -66,6 +73,7 @@ pub(crate) enum Fault {
     Timeout(ControlTicket),
     ScanTimeout(scan::Identity),
     KeyFailed(wmi_key::Ticket),
+    ManagementTimeout(mgmt_tx::Identity),
     VdevTimeout(vdev::Ticket),
     VdevFailed(vdev::Receipt),
     MonitorControl,
@@ -152,6 +160,8 @@ struct Shared<P: Protocol> {
     #[pin]
     ingress: Lock<Ingress<KBox<transport::TransportSlot>>, IrqSave>,
     #[pin]
+    management: Lock<management::State, IrqSave>,
+    #[pin]
     wake: Lock<Option<Arc<dyn super::wlfw_group::Kick>>, IrqSave>,
     #[pin]
     monitor_wake: Lock<MonitorWake, IrqSave>,
@@ -189,6 +199,7 @@ impl<P: Protocol> Controller<P> {
         }
         let storage = KBox::new_uninit(GFP_KERNEL)?.write(transport::TransportSlot::EMPTY);
         let ingress = Ingress::new(boot, storage).map_err(|_| EINVAL)?;
+        let management = management::State::new()?;
         let shared = Arc::pin_init(
             pin_init!(Shared {
                 boot,
@@ -199,6 +210,7 @@ impl<P: Protocol> Controller<P> {
                 wake <- Lock::new(None, kernel::c_str!("ath12k-htc-start-wake"), kernel::static_lock_class!()),
                 monitor_wake <- Lock::new(MonitorWake { serial: 0, worker: None },
                     kernel::c_str!("ath12k-htc-monitor-wake"), kernel::static_lock_class!()),
+                management <- Lock::new(management, kernel::c_str!("wireless-redox-mgmt-tx"), kernel::static_lock_class!()),
                 ingress <- Lock::new(
                     ingress,
                     kernel::c_str!("wireless-redox-htc-ingress"),
@@ -712,6 +724,9 @@ impl<P: Protocol> Controller<P> {
         self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
+            if self.shared.management.lock().has_vif(target) {
+                return Err(transport::Error::ManagementTx(mgmt_tx::Error::PendingVif).into());
+            }
             Ok(ingress.transport_mut()?.release_vdev_drained(
                 target,
                 peers.ok_or(transport::Error::PeerRegistryRequired)?,
@@ -955,6 +970,16 @@ impl<P: Protocol> Controller<P> {
                 .binding(ready.plan().endpoint())
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
+            if matches!(
+                command,
+                vdev::Command::Start(_)
+                    | vdev::Command::Down(_)
+                    | vdev::Command::Stop(_)
+                    | vdev::Command::Delete(_)
+            ) && self.shared.management.lock().has_vif(command.target())
+            {
+                return Err(transport::Error::ManagementTx(mgmt_tx::Error::PendingVif).into());
+            }
             Ok::<_, PrepareError>((pipe, transport.prepare_vdev(command, peers.as_deref())?))
         })?;
         let ticket = frame.ticket();
@@ -1164,6 +1189,16 @@ impl<P: Protocol> Controller<P> {
             let mut ingress = self.shared.ingress.lock();
             self.admission().map_err(PublishError::Ingress)?;
             let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            if pending
+                .send
+                .as_ref()
+                .and_then(|send| send.reservation.management_drain_target())
+                .is_some_and(|target| self.shared.management.lock().has_vif(target))
+            {
+                return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                    transport::Error::ManagementTx(mgmt_tx::Error::PendingVif),
+                )));
+            }
             hif.submit(
                 pending.identity,
                 transport,
@@ -1374,9 +1409,15 @@ impl<P: Protocol> service::Handler for Controller<P> {
             }
             let received = ingress.receive(packet, CpuPacket::bytes, peers);
             let terminal = ingress.is_closed();
-            Ok((received, terminal))
+            let management = match received.result {
+                Ok(Event::ManagementTx { completion, .. }) => {
+                    Some(self.complete_management(completion))
+                }
+                _ => None,
+            };
+            Ok((received, terminal, management))
         });
-        let (received, terminal) = match received {
+        let (received, terminal, management) = match received {
             Ok(received) => received,
             Err(packet) => {
                 drop(packet);
@@ -1388,12 +1429,19 @@ impl<P: Protocol> service::Handler for Controller<P> {
                 let poll = match event {
                     Event::Service { poll_tx_pipe, .. }
                     | Event::Key { poll_tx_pipe, .. }
+                    | Event::ManagementRx { poll_tx_pipe, .. }
+                    | Event::ManagementTx { poll_tx_pipe, .. }
                     | Event::Scan { poll_tx_pipe, .. }
                     | Event::Vdev { poll_tx_pipe, .. }
                     | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
                     Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
                     _ => None,
                 };
+                if let Some(retired) = management {
+                    drop(received.owner);
+                    self.deliver_management(retired);
+                    return poll;
+                }
                 let wake = Self::startup_event(event, &received.owner);
                 self.shared
                     .protocol

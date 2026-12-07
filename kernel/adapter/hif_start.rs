@@ -1338,6 +1338,7 @@ impl<P: htc::Protocol> Owner<P> {
             hif.drain(proof).map_err(|_| EIO)?;
         }
         state.storage.drain(proof)?;
+        state.controller.drain_management(proof)?;
         if let Some(runtime) = state.datapath.as_mut().and_then(|dp| dp.runtime.as_mut()) {
             runtime.drain(proof)?;
         }

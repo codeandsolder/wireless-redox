@@ -11,14 +11,14 @@ use crate::{
     ce_profile,
     firmware_boot::{self, Boot},
     htc::{self, Endpoint, Service},
-    peer, qmi_session,
+    mgmt_tx, peer, qmi_session,
     qmi_wlan::Route,
     scan,
     transport::{
         self, BootIdentity, ControlFrame, ControlPhase, ControlTicket, Inbound, ReadyEvent,
         Reservation, RetirementError, Transport, TransportSlot,
     },
-    vdev, wmi_key, wmi_regulatory,
+    vdev, wmi_key, wmi_mgmt, wmi_regulatory,
 };
 
 /// Rejection of a receive packet or boot transition.
@@ -126,6 +126,24 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Original validated management MPDU, not yet admitted by the MAC.
+    ManagementRx {
+        /// Original radio identity.
+        radio: transport::Radio,
+        /// Firmware PHY and security status metadata.
+        metadata: wmi_mgmt::Metadata,
+        /// Exact MPDU inside the returned CPU owner.
+        frame: Extent,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Management transmission completion on the exact boot.
+    ManagementTx {
+        /// Firmware descriptor and terminal status.
+        completion: mgmt_tx::Completion,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Virtual device lifecycle notification.
     Vdev {
         /// Exact virtual device operation receipt.
@@ -189,6 +207,26 @@ impl Event {
                 poll_tx_pipe,
             } => Self::Key {
                 receipt,
+                poll_tx_pipe,
+            },
+            Inbound::ManagementRx {
+                radio,
+                received,
+                poll_tx_pipe,
+            } => Self::ManagementRx {
+                radio,
+                metadata: received.metadata(),
+                frame: Extent {
+                    start: 8 + received.offset(),
+                    len: received.bytes().len(),
+                },
+                poll_tx_pipe,
+            },
+            Inbound::ManagementTx {
+                completion,
+                poll_tx_pipe,
+            } => Self::ManagementTx {
+                completion,
                 poll_tx_pipe,
             },
             Inbound::Vdev {

@@ -343,6 +343,7 @@ mod startup_codegen {
             Ok(Self)
         }
         fn receive(&self, _: BootIdentity, _: htc_ingress::Event, _: streaming::CpuPacket) {}
+        fn management_retired(&self, _: htc::management::Retired) {}
         fn rejected(&self, _: BootIdentity, _: htc_ingress::Error) {}
         fn fault(&self, _: BootIdentity, _: htc::Fault) {}
         fn monitor_drain(&self, _: wireless_ath12k::transport::VifTarget) {}
@@ -456,6 +457,35 @@ mod startup_codegen {
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
+    #[used]
+    static MANAGEMENT_PREPARE: fn(
+        &Controller,
+        wireless_ath12k::mgmt_tx::Intent,
+        &mut Option<htc::management::Packet>,
+        &mut Option<htc::management::Pending>,
+    ) -> core::result::Result<(), htc::management::ErrorKind> = Controller::prepare_management;
+    #[used]
+    static MANAGEMENT_PUBLISH: fn(
+        &Controller,
+        &super::service::Hif<Controller>,
+        &mut Option<htc::management::Pending>,
+    ) -> core::result::Result<
+        Option<wireless_ath12k::mgmt_tx::Identity>,
+        htc::management::ErrorKind,
+    > = Controller::publish_management;
+    #[used]
+    static MANAGEMENT_CANCEL: fn(
+        &Controller,
+        &mut Option<htc::management::Pending>,
+    ) -> core::result::Result<
+        htc::management::Retired,
+        htc::management::ErrorKind,
+    > = Controller::cancel_management;
+    #[used]
+    static MANAGEMENT_TIMEOUT: fn(
+        &Controller,
+        wireless_ath12k::mgmt_tx::Identity,
+    ) -> core::result::Result<(), htc::management::ErrorKind> = Controller::management_timeout;
     #[used]
     static KEY_PREPARE: fn(
         &Controller,

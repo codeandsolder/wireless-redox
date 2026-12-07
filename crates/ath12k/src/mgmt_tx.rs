@@ -125,14 +125,18 @@ pub enum Error {
     SerialExhausted,
     /// Supplied descriptor storage is already occupied.
     OccupiedStorage,
+    /// Requested offchannel or MLO routing lacks live firmware authority.
+    Routing,
     /// Command or completion belongs to another radio.
     WrongRadio,
     /// Reservation does not match the current original packet owner.
     WrongReservation,
-    /// Required original packet DMA mapping is absent.
-    NotMapped,
-    /// Original packet already has a recorded mapping.
-    AlreadyMapped,
+    /// The original VIF still has management packet owners.
+    PendingVif,
+    /// An HTC command is already reserved for this exact MPDU.
+    CommandReserved,
+    /// The HTC command has not been reserved.
+    CommandMissing,
     /// Completion does not identify a published packet owner.
     NotPublished,
     /// Event identifier does not identify management transmit completion.
@@ -166,6 +170,37 @@ pub struct Intent {
     pub no_ack: bool,
 }
 
+/// Validated inline bytes, captured before mapping the original MPDU. No
+/// CPU read of the streaming DMA buffer is needed after mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Prefix {
+    bytes: [u8; INLINE_BYTES],
+    length: u32,
+}
+
+impl Prefix {
+    /// Validate the complete original management frame and retain its prefix.
+    /// # Errors
+    /// Invalid management MPDU or unrepresentable length.
+    pub fn new(frame: &[u8]) -> Result<Self, Error> {
+        let parsed = Frame::parse(frame).map_err(|_| Error::Frame)?;
+        let header = management::Header::parse(parsed).map_err(|_| Error::Frame)?;
+        if !header.control.protected() {
+            header.kind(parsed.body()).map_err(|_| Error::Frame)?;
+        }
+        let length = u32::try_from(frame.len()).map_err(|_| Error::Extent)?;
+        let mut bytes = [0; INLINE_BYTES];
+        let count = frame.len().min(INLINE_BYTES);
+        bytes[..count].copy_from_slice(&frame[..count]);
+        Ok(Self { bytes, length })
+    }
+    fn bytes(&self) -> &[u8] {
+        &self.bytes[..usize::try_from(self.length)
+            .unwrap_or(usize::MAX)
+            .min(INLINE_BYTES)]
+    }
+}
+
 /// Metadata retained with the original packet owner, not the command skb.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Request {
@@ -183,18 +218,26 @@ impl Request {
     /// # Errors
     /// Invalid frame, mapping length, descriptor or output extent.
     pub fn encode(self, descriptor: u16, frame: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+        if u32::try_from(frame.len()).ok() != Some(self.mapping.bytes) {
+            return Err(Error::Extent);
+        }
+        self.encode_prefix(descriptor, &Prefix::new(frame)?, output)
+    }
+
+    fn encode_prefix(
+        self,
+        descriptor: u16,
+        frame: &Prefix,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
         if usize::from(descriptor) >= MAX_PENDING {
             return Err(Error::Descriptor);
         }
-        if frame.len() != usize::try_from(self.mapping.bytes).map_err(|_| Error::Extent)? {
+        if frame.length != self.mapping.bytes {
             return Err(Error::Extent);
         }
-        let parsed = Frame::parse(frame).map_err(|_| Error::Frame)?;
-        let header = management::Header::parse(parsed).map_err(|_| Error::Frame)?;
-        if !header.control.protected() {
-            header.kind(parsed.body()).map_err(|_| Error::Frame)?;
-        }
-        let prefix = frame.len().min(INLINE_BYTES);
+        let frame = frame.bytes();
+        let prefix = frame.len();
         let aligned = prefix.next_multiple_of(4);
         let extra = if self.intent.link == LinkSelection::Agnostic {
             24
@@ -349,13 +392,36 @@ impl Reservation {
     }
 }
 
-/// Failure establishing the original packet DMA mapping.
-#[derive(Debug, Eq, PartialEq)]
-pub enum MapError<E> {
-    /// Reservation or state validation failed before mapping.
-    State(Error),
-    /// Platform DMA mapping operation failed.
-    Mapping(E),
+/// Original independently DMA-mapped MPDU and its pre-map snapshot.
+#[derive(Debug)]
+pub struct Mapped<T> {
+    prefix: Prefix,
+    mapping: Mapping,
+    owner: T,
+}
+
+impl<T> Mapped<T> {
+    /// Couple pre-map frame bytes to the actual original DMA owner.
+    /// # Errors
+    /// Mismatched frame/mapping extents; returns the original owner.
+    pub const fn new(prefix: Prefix, mapping: Mapping, owner: T) -> Result<Self, ReserveError<T>> {
+        if prefix.length != mapping.bytes {
+            return Err(ReserveError {
+                reason: Error::Extent,
+                owner,
+            });
+        }
+        Ok(Self {
+            prefix,
+            mapping,
+            owner,
+        })
+    }
+    /// Recover the original mapping owner before hardware publication.
+    #[must_use = "unmap or retain the original DMA owner"]
+    pub fn into_owner(self) -> T {
+        self.owner
+    }
 }
 
 /// Rejected reservation retaining the original packet owner.
@@ -380,8 +446,8 @@ pub struct ReservationError {
 struct Packet<T> {
     identity: Identity,
     intent: Intent,
-    mapping: Option<Mapping>,
-    owner: T,
+    mapped: Mapped<T>,
+    command: bool,
 }
 
 #[derive(Debug)]
@@ -409,8 +475,8 @@ impl<T> Slot<T> {
 pub struct Retirement<T> {
     /// Exact original management packet allocation identity.
     pub identity: Identity,
-    /// Original DMA mapping, when one was established.
-    pub mapping: Option<Mapping>,
+    /// Exact original DMA mapping.
+    pub mapping: Mapping,
     /// Terminal outcome reported to the owner.
     pub status: Status,
     /// Original packet owner returned for unmap and status delivery.
@@ -424,27 +490,33 @@ pub struct Retirement<T> {
 /// of one terminal event per command must be qualified on Wave 7.
 /// A flush timeout alone never retires any published DMA owner.
 #[derive(Debug)]
-pub struct Table<'a, T> {
+pub struct Table<T, S> {
     radio: Radio,
-    slots: &'a mut [Slot<T>],
+    slots: S,
+    owner: core::marker::PhantomData<T>,
     cursor: usize,
     pending: usize,
     serial: u64,
 }
 
-impl<'a, T> Table<'a, T> {
+impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Table<T, S> {
     /// # Errors
     /// Empty, oversized or nonvacant storage.
-    pub fn new(radio: Radio, slots: &'a mut [Slot<T>]) -> Result<Self, Error> {
-        if slots.is_empty() || slots.len() > MAX_PENDING {
+    pub fn new(radio: Radio, slots: S) -> Result<Self, Error> {
+        if slots.as_ref().is_empty() || slots.as_ref().len() > MAX_PENDING {
             return Err(Error::Descriptor);
         }
-        if slots.iter().any(|slot| !matches!(slot.0, State::Vacant)) {
+        if slots
+            .as_ref()
+            .iter()
+            .any(|slot| !matches!(slot.0, State::Vacant))
+        {
             return Err(Error::OccupiedStorage);
         }
         Ok(Self {
             radio,
             slots,
+            owner: core::marker::PhantomData,
             cursor: 0,
             pending: 0,
             serial: 0,
@@ -457,20 +529,25 @@ impl<'a, T> Table<'a, T> {
         self.pending
     }
 
-    /// Install ownership and count the pending MPDU before making it
-    /// visible to a worker. No DMA mapping is needed to queue the frame.
+    /// Install original mapped ownership before reserving its WMI command.
+    /// DMA mapping and prefix capture occur outside the table lock.
     /// # Errors
     /// Wrong radio, full table or exhausted host serial.
-    pub fn reserve(&mut self, intent: Intent, owner: T) -> Result<Reservation, ReserveError<T>> {
+    pub fn reserve(
+        &mut self,
+        intent: Intent,
+        owner: Mapped<T>,
+    ) -> Result<Reservation, ReserveError<Mapped<T>>> {
         if intent.target.radio != self.radio {
             return Err(ReserveError {
                 reason: Error::WrongRadio,
                 owner,
             });
         }
-        let Some(index) = (0..self.slots.len())
-            .map(|offset| (self.cursor + offset) % self.slots.len())
-            .find(|&index| matches!(self.slots[index].0, State::Vacant))
+        let slots = self.slots.as_mut();
+        let Some(index) = (0..slots.len())
+            .map(|offset| (self.cursor + offset) % slots.len())
+            .find(|&index| matches!(slots[index].0, State::Vacant))
         else {
             return Err(ReserveError {
                 reason: Error::Exhausted,
@@ -494,15 +571,15 @@ impl<'a, T> Table<'a, T> {
             descriptor,
             serial,
         };
-        self.slots[index].0 = State::Prepared(Packet {
+        slots[index].0 = State::Prepared(Packet {
             identity,
             intent,
-            mapping: None,
-            owner,
+            mapped: owner,
+            command: false,
         });
         self.pending += 1;
         self.serial = serial.get();
-        self.cursor = (index + 1) % self.slots.len();
+        self.cursor = (index + 1) % slots.len();
         Ok(Reservation(identity))
     }
 
@@ -511,85 +588,88 @@ impl<'a, T> Table<'a, T> {
             return Err(Error::WrongRadio);
         }
         let index = usize::from(reservation.0.descriptor);
-        if !matches!(self.slots.get(index).map(|slot|&slot.0),Some(State::Prepared(packet)) if packet.identity==reservation.0)
+        if !matches!(self.slots.as_ref().get(index).map(|slot|&slot.0),Some(State::Prepared(packet)) if packet.identity==reservation.0)
         {
             return Err(Error::WrongReservation);
         }
         Ok(index)
     }
 
-    /// Map the exact queued packet in worker context. The callback either
-    /// returns a complete `DMA_TO_DEVICE` mapping or retains an unmapped
-    /// owner. A failed mapping can be cancelled or retried.
+    /// Check the exact original prepublication owner, even after HTC preparation.
     /// # Errors
-    /// Stale reservation, repeated mapping or adapter failure.
-    pub fn map<E>(
-        &mut self,
-        reservation: &Reservation,
-        map: impl FnOnce(&mut T) -> Result<Mapping, E>,
-    ) -> Result<(), MapError<E>> {
-        let index = self.prepared(reservation).map_err(MapError::State)?;
-        let State::Prepared(packet) = &mut self.slots[index].0 else {
-            return Err(MapError::State(Error::WrongReservation));
-        };
-        if packet.mapping.is_some() {
-            return Err(MapError::State(Error::AlreadyMapped));
-        }
-        packet.mapping = Some(map(&mut packet.owner).map_err(MapError::Mapping)?);
-        Ok(())
+    /// Stale, published or foreign original reservation.
+    pub fn check_prepared(&self, reservation: &Reservation) -> Result<(), Error> {
+        self.prepared(reservation).map(|_| ())
     }
 
-    /// Build the command from the retained original owner, preventing a
-    /// descriptor's inline bytes from accidentally describing another skb.
+    /// Read the original intent from a live prepared packet.
     /// # Errors
-    /// Stale reservation or invalid frame/output.
-    pub fn encode(
-        &self,
-        reservation: &Reservation,
-        bytes: impl FnOnce(&T) -> &[u8],
-        output: &mut [u8],
-    ) -> Result<usize, Error> {
+    /// Stale reservation or a command already reserved.
+    pub fn intent(&self, reservation: &Reservation) -> Result<Intent, Error> {
         let index = self.prepared(reservation)?;
-        let State::Prepared(packet) = &self.slots[index].0 else {
+        let State::Prepared(packet) = &self.slots.as_ref()[index].0 else {
+            return Err(Error::WrongReservation);
+        };
+        if packet.command {
+            return Err(Error::CommandReserved);
+        }
+        Ok(packet.intent)
+    }
+
+    /// Build the command from the retained original pre-map snapshot.
+    /// # Errors
+    /// Stale reservation, already reserved command or short output.
+    pub fn encode(&self, reservation: &Reservation, output: &mut [u8]) -> Result<usize, Error> {
+        let intent = self.intent(reservation)?;
+        let index = usize::from(reservation.identity().descriptor);
+        let State::Prepared(packet) = &self.slots.as_ref()[index].0 else {
             return Err(Error::WrongReservation);
         };
         Request {
-            intent: packet.intent,
-            mapping: packet.mapping.ok_or(Error::NotMapped)?,
+            intent,
+            mapping: packet.mapped.mapping,
         }
-        .encode(packet.identity.descriptor, bytes(&packet.owner), output)
+        .encode_prefix(packet.identity.descriptor, &packet.mapped.prefix, output)
     }
 
-    /// Mark the owner published before making its HTC command visible.
-    /// A failed subsequent doorbell cannot be treated as cancellation if
-    /// hardware visibility is uncertain.
-    /// # Errors
-    /// Retains original reservation on mismatch.
-    pub fn publish(&mut self, reservation: Reservation) -> Result<Identity, ReservationError> {
-        let index = match self.prepared(&reservation) {
-            Ok(index) => index,
-            Err(reason) => {
-                return Err(ReservationError {
-                    reason,
-                    reservation,
-                });
-            }
+    pub(crate) fn claim_command(&mut self, reservation: &Reservation) -> Result<(), Error> {
+        let index = self.prepared(reservation)?;
+        let State::Prepared(packet) = &mut self.slots.as_mut()[index].0 else {
+            return Err(Error::WrongReservation);
         };
-        if !matches!(&self.slots[index].0, State::Prepared(packet) if packet.mapping.is_some()) {
-            return Err(ReservationError {
-                reason: Error::NotMapped,
-                reservation,
-            });
+        if packet.command {
+            return Err(Error::CommandReserved);
         }
-        let state = core::mem::replace(&mut self.slots[index].0, State::Vacant);
-        let State::Prepared(packet) = state else {
-            return Err(ReservationError {
-                reason: Error::WrongReservation,
-                reservation,
-            });
-        };
-        self.slots[index].0 = State::Published(ManuallyDrop::new(packet));
-        Ok(reservation.0)
+        packet.command = true;
+        Ok(())
+    }
+
+    /// Whether a VIF still has original packet owners, independent of CE consumption.
+    #[must_use = "drain management DMA before deleting the original VIF"]
+    pub fn has_vif(&self, target: VifTarget) -> bool {
+        self.slots.as_ref().iter().any(|slot| match &slot.0 {
+            State::Prepared(packet) => packet.identity.target == target,
+            State::Published(packet) => packet.identity.target == target,
+            State::Vacant => false,
+        })
+    }
+
+    /// Check exact live published owner before a timeout can fault its boot.
+    /// # Errors
+    /// Stale, unsubmitted or unrelated original packet.
+    pub fn check_published(&self, identity: Identity) -> Result<(), Error> {
+        if identity.target.radio != self.radio {
+            return Err(Error::WrongRadio);
+        }
+        match self
+            .slots
+            .as_ref()
+            .get(usize::from(identity.descriptor))
+            .map(|slot| &slot.0)
+        {
+            Some(State::Published(packet)) if packet.identity == identity => Ok(()),
+            _ => Err(Error::NotPublished),
+        }
     }
 
     /// Cancel only an unpublished reservation, returning the exact owner.
@@ -605,7 +685,7 @@ impl<'a, T> Table<'a, T> {
                 });
             }
         };
-        let state = core::mem::replace(&mut self.slots[index].0, State::Vacant);
+        let state = core::mem::replace(&mut self.slots.as_mut()[index].0, State::Vacant);
         let State::Prepared(packet) = state else {
             return Err(ReservationError {
                 reason: Error::WrongReservation,
@@ -615,9 +695,9 @@ impl<'a, T> Table<'a, T> {
         self.pending -= 1;
         Ok(Retirement {
             identity: packet.identity,
-            mapping: packet.mapping,
+            mapping: packet.mapped.mapping,
             status: Status::Cancelled,
-            owner: packet.owner,
+            owner: packet.mapped.owner,
         })
     }
 
@@ -636,6 +716,7 @@ impl<'a, T> Table<'a, T> {
         }
         let slot = self
             .slots
+            .as_mut()
             .get_mut(usize::from(completion.descriptor))
             .ok_or(Error::Descriptor)?;
         if !matches!(slot.0, State::Published(_)) {
@@ -659,9 +740,9 @@ impl<'a, T> Table<'a, T> {
         };
         Ok(Retirement {
             identity: packet.identity,
-            mapping: packet.mapping,
+            mapping: packet.mapped.mapping,
             status,
-            owner: packet.owner,
+            owner: packet.mapped.owner,
         })
     }
 
@@ -672,14 +753,14 @@ impl<'a, T> Table<'a, T> {
     /// # Errors
     /// Returns the original table if the proof does not cover its device.
     pub fn drain_quiesced(
-        self,
+        mut self,
         proof: &crate::platform_lifecycle::Quiesced,
         mut retire: impl FnMut(Retirement<T>),
     ) -> Result<(), Self> {
         if !proof.contains(self.radio.boot) {
             return Err(self);
         }
-        for slot in self.slots {
+        for slot in self.slots.as_mut() {
             let packet = match core::mem::replace(&mut slot.0, State::Vacant) {
                 State::Vacant => continue,
                 State::Prepared(packet) => packet,
@@ -687,11 +768,36 @@ impl<'a, T> Table<'a, T> {
             };
             retire(Retirement {
                 identity: packet.identity,
-                mapping: packet.mapping,
+                mapping: packet.mapped.mapping,
                 status: Status::Reset,
-                owner: packet.owner,
+                owner: packet.mapped.owner,
             });
         }
         Ok(())
+    }
+}
+
+// Only the CE owner can consume a prevalidated management publication.
+// No operation after this commit is fallible before the real doorbell.
+pub(crate) trait Publication {
+    fn validate(&self, identity: Identity) -> Result<(), Error>;
+    fn commit(&mut self, identity: Identity);
+}
+impl<T, S: AsRef<[Slot<T>]> + AsMut<[Slot<T>]>> Publication for Table<T, S> {
+    fn validate(&self, identity: Identity) -> Result<(), Error> {
+        let index = self.prepared(&Reservation(identity))?;
+        let State::Prepared(packet) = &self.slots.as_ref()[index].0 else {
+            return Err(Error::WrongReservation);
+        };
+        if !packet.command {
+            return Err(Error::CommandMissing);
+        }
+        Ok(())
+    }
+    fn commit(&mut self, identity: Identity) {
+        let slot = &mut self.slots.as_mut()[usize::from(identity.descriptor)].0;
+        if let State::Prepared(packet) = core::mem::replace(slot, State::Vacant) {
+            *slot = State::Published(ManuallyDrop::new(packet));
+        }
     }
 }

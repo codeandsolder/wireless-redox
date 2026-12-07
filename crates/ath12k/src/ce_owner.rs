@@ -12,7 +12,7 @@ use crate::{
     ce_hw::{InitializedRx, InitializedTx},
     ce_profile,
     ce_wire::{self, Window},
-    peer,
+    mgmt_tx, peer,
     platform_lifecycle::Quiesced,
     srng::{self, Destination, DestinationIo, Geometry, Slot, Source, SourceIo},
     transport::{self, BootIdentity, Reservation, Transport},
@@ -440,7 +440,39 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
         identity: Identity,
         transport: &mut Transport,
         pending: &mut [Option<HtcSend<T>>],
+        peers: Option<&mut peer::Registry<'_>>,
+    ) -> Result<u32, IoError<B::Error>> {
+        self.submit_htc_inner(identity, transport, pending, peers, None)
+    }
+
+    /// Publish an original management MPDU and its HTC command at the
+    /// same CE doorbell. The independent MPDU is not a CE completion owner.
+    /// # Errors
+    /// Invalid packet/command binding or any CE publication failure.
+    pub fn submit_management<M, S: AsRef<[mgmt_tx::Slot<M>]> + AsMut<[mgmt_tx::Slot<M>]>>(
+        &mut self,
+        identity: Identity,
+        transport: &mut Transport,
+        pending: &mut Option<HtcSend<T>>,
+        peers: Option<&mut peer::Registry<'_>>,
+        table: &mut mgmt_tx::Table<M, S>,
+    ) -> Result<u32, IoError<B::Error>> {
+        self.submit_htc_inner(
+            identity,
+            transport,
+            core::slice::from_mut(pending),
+            peers,
+            Some(table),
+        )
+    }
+
+    fn submit_htc_inner(
+        &mut self,
+        identity: Identity,
+        transport: &mut Transport,
+        pending: &mut [Option<HtcSend<T>>],
         mut peers: Option<&mut peer::Registry<'_>>,
+        mut management: Option<&mut dyn mgmt_tx::Publication>,
     ) -> Result<u32, IoError<B::Error>> {
         self.posted.live(identity)?;
         if self.posted.ring.staged() != 0 {
@@ -466,6 +498,16 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
             let bytes = send.buffer.window.bytes();
             if bytes > self.posted.max_bytes.get() {
                 return Err(Error::Length.into());
+            }
+            match (
+                send.reservation.management_identity(),
+                management.as_deref(),
+            ) {
+                (Some(packet), Some(table)) => table
+                    .validate(packet)
+                    .map_err(|error| Error::Transport(error.into()))?,
+                (None, None) => (),
+                _ => return Err(Error::Transport(transport::Error::InvalidReservation).into()),
             }
             transport
                 .validate_ce_publication(
@@ -499,6 +541,12 @@ impl<T, B: TxIo, O: AsRef<[OwnerSlot<T>]> + AsMut<[OwnerSlot<T>]>> Tx<T, B, O> {
                     (send.reservation.peer_ticket(), peers.as_deref_mut())
                 {
                     peers.commit_prevalidated(ticket, true);
+                }
+                if let (Some(packet), Some(table)) = (
+                    send.reservation.management_identity(),
+                    management.as_deref_mut(),
+                ) {
+                    table.commit(packet);
                 }
                 ManuallyDrop::new(send.buffer)
             });
