@@ -1191,6 +1191,7 @@ fn stale_ba_tickets_and_bar_cannot_release_new_association_state() -> Result<(),
         .err()
         .ok_or("stale ticket accepted")?;
     check(owner.install_lane(next, proposed, 0))?;
+    assert_eq!(owner.active_agreement(ba.tid()), Some((next, ba)));
     let mut releases = Releases::default();
     let first = capture_for(&mut owner, &a, link.station)?;
     owner.receive(first, 1, |_| true, |event| releases.emit(event));
@@ -1211,7 +1212,12 @@ fn stale_ba_tickets_and_bar_cannot_release_new_association_state() -> Result<(),
     assert_eq!(releases.delivered, [1, 3]);
     let replacement = check(owner.close_lane(ba.tid(), drop))?;
     assert!(owner.disable_lane(next).is_err());
-    check(owner.disable_lane(replacement))?;
+    assert!(owner.active_agreement(ba.tid()).is_none());
+    check(owner.install_lane(replacement, lane(link.peer, ba, 5)?, 5))?;
+    assert_eq!(owner.active_agreement(ba.tid()), Some((replacement, ba)));
+    assert_ne!(next, replacement);
+    let final_ticket = check(owner.close_lane(ba.tid(), drop))?;
+    check(owner.disable_lane(final_ticket))?;
     assert_eq!(releases.errors, []);
     Ok(())
 }

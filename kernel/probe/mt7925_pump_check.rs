@@ -1098,6 +1098,11 @@ type ManagementTransport = prod::connection::ManagementTransport<
     Sink,
 >;
 #[used]
+static SEND_BA_REPLY: fn(
+    &ManagementTransport,
+    &mut Option<super::mt7925_runtime_control::ba::Reply>,
+) -> DResult<()> = ManagementTransport::submit_ba;
+#[used]
 static MANAGEMENT_TRANSPORT: fn(&MtDevice, InterfaceId) -> DResult<ManagementTransport> =
     MtDevice::management_transport;
 #[used]

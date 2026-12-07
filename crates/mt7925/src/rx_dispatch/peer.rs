@@ -62,7 +62,7 @@ pub enum Lane<P, S> {
     /// Serial exhaustion: only retirement of this association can clear it.
     Faulted,
     /// Acknowledged negotiated software reorder session.
-    Active(Software<P, S>),
+    Active(LaneTicket, Software<P, S>),
 }
 
 /// Exact closed BA transaction, including the peer and device epoch.
@@ -579,8 +579,19 @@ where
         S: DerefMut<Target = [Slot<P>]>,
         B: AsRef<[Lane<P, S>]>,
     {
+        self.active_agreement(tid).map(|(_, agreement)| agreement)
+    }
+
+    /// Identity of the acknowledged installed window. Identical protocol
+    /// parameters do not identify a replacement agreement.
+    pub fn active_agreement<P, S>(&self, tid: Tid) -> Option<(LaneTicket, Agreement)>
+    where
+        P: Mpdu,
+        S: DerefMut<Target = [Slot<P>]>,
+        B: AsRef<[Lane<P, S>]>,
+    {
         match self.lanes.as_ref().get(usize::from(tid.get()))? {
-            Lane::Active(lane) => Some(lane.agreement()),
+            Lane::Active(ticket, lane) => Some((*ticket, lane.agreement())),
             _ => None,
         }
     }
@@ -616,7 +627,7 @@ where
                 serial,
             })
         });
-        if let Lane::Active(lane) = core::mem::replace(slot, replacement) {
+        if let Lane::Active(_, lane) = core::mem::replace(slot, replacement) {
             drop(lane.teardown(emit));
         }
         match slot {
@@ -654,7 +665,7 @@ where
             return Err(lane);
         }
         lane.session.restart_inactivity(now);
-        *slot = Lane::Active(lane);
+        *slot = Lane::Active(ticket, lane);
         Ok(())
     }
 
@@ -717,7 +728,7 @@ where
             && let Some(lane) = self.lanes.as_mut().get_mut(usize::from(domain.tid.get()))
         {
             match lane {
-                Lane::Active(lane) => {
+                Lane::Active(_, lane) => {
                     if binding.aggregate() && !lane.agreement().amsdu() {
                         emit(Released::Rejected(Rejected {
                             owner: packet,
@@ -755,7 +766,7 @@ where
             .as_ref()
             .iter()
             .filter_map(|lane| match lane {
-                Lane::Active(lane) => lane.reorder_deadline(),
+                Lane::Active(_, lane) => lane.reorder_deadline(),
                 _ => None,
             })
             .min()
@@ -772,7 +783,7 @@ where
             .as_ref()
             .iter()
             .filter_map(|lane| match lane {
-                Lane::Active(lane) => lane.inactivity_deadline(),
+                Lane::Active(_, lane) => lane.inactivity_deadline(),
                 _ => None,
             })
             .min()
@@ -794,7 +805,7 @@ where
         let pairwise = &mut self.pairwise;
         let links = self.links.as_mut();
         for slot in self.lanes.as_mut() {
-            if let Lane::Active(lane) = slot {
+            if let Lane::Active(_, lane) = slot {
                 if lane.inactivity_expired(now) {
                     let agreement = lane.agreement();
                     let serial = next_revision(&mut self.revision);
@@ -805,7 +816,7 @@ where
                         serial,
                     });
                     let replacement = ticket.map_or(Lane::Faulted, Lane::Closed);
-                    if let Lane::Active(lane) = core::mem::replace(slot, replacement) {
+                    if let Lane::Active(_, lane) = core::mem::replace(slot, replacement) {
                         drop(lane.teardown(|event| match event {
                             Event::Discard { packet, reason, .. } => {
                                 emit(Released::Discarded { packet, reason });
@@ -854,7 +865,8 @@ where
         if link != live || !current(live) {
             return Err(DispatchError::Admission(AdmissionError::Link));
         }
-        let Some(Lane::Active(lane)) = self.lanes.as_mut().get_mut(usize::from(request.tid.get()))
+        let Some(Lane::Active(_, lane)) =
+            self.lanes.as_mut().get_mut(usize::from(request.tid.get()))
         else {
             return Err(DispatchError::Closed);
         };

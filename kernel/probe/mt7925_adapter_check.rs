@@ -613,7 +613,7 @@ mod lifecycle_check {
         &Live<'_>,
         core::num::NonZeroU64,
         wireless_ieee80211::qos::Tid,
-        Option<wireless_mac80211::rx_ba::Agreement>,
+        Option<wireless_mt7925::rx_dispatch::peer::LaneTicket>,
     ) -> core::result::Result<
         wireless_mt7925::rx_dispatch::peer::LaneTicket,
         mt7925_association::Failure,

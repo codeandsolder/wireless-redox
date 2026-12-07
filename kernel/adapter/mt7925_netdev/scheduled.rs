@@ -395,7 +395,11 @@ pub(crate) fn management_packet(
         format: Format::Native,
         tid: 0,
         pid: 1,
-        protection: mac_tx::Protection::None,
+        protection: if receipt.key().is_some() {
+            mac_tx::Protection::Encrypt
+        } else {
+            mac_tx::Protection::None
+        },
         flags: Flags::NONE,
         timing: Timing::Normal,
     };
@@ -463,7 +467,7 @@ where
     let result = live.stage_mac(
         packet,
         ReportPolicy::Required,
-        None,
+        receipt.key(),
         &proofs.native,
         |waveform, permit| {
             if waveform.station == source.link().station

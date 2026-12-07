@@ -341,34 +341,7 @@ fn group_management_replay_uses_shared_link_not_wcid_lifetime() -> TestResult {
     let (registry, interface, link, mut native, prep) = fixture()?;
     let source = check(Source::new(&registry, link))?;
     let binding = check(Binding::new(source, interface, &native))?;
-    check(native.prepared(prep, true, 1))?;
-    let auth = frame(11, false, &[0, 0, 2, 0, 0, 0]);
-    let Work::MarkAuthenticated(mark) = check(receive(
-        binding,
-        capture(source, link, &auth)?,
-        &mut native,
-        &admitted(&auth, None)?,
-        2,
-    ))?
-    .work
-    else {
-        return Err("auth".into());
-    };
-    check(native.authenticated(mark, true, 3))?;
-    let assoc = frame(1, false, &[1, 0, 0, 0, 7, 0xc0]);
-    let Work::InstallAssociation(install, _) = check(receive(
-        binding,
-        capture(source, link, &assoc)?,
-        &mut native,
-        &admitted(&assoc, None)?,
-        4,
-    ))?
-    .work
-    else {
-        return Err("association".into());
-    };
-    check(native.installed(install, true, 5))?;
-    assert!(native.connected());
+    establish(binding, source, link, &mut native, prep)?;
     verify_protected_beacon(binding, source, link, &mut native)?;
     let deauth = frame(12, true, &[3, 0]);
     let (wrong, _) = proof(Scope::Group {
@@ -411,6 +384,102 @@ fn group_management_replay_uses_shared_link_not_wcid_lifetime() -> TestResult {
         Work::Drain(_, _)
     ));
     assert!(!native.connected());
+    Ok(())
+}
+
+fn establish(
+    binding: Binding,
+    source: Source,
+    link: Link,
+    native: &mut mlme::Station,
+    prep: mlme::Ticket,
+) -> TestResult {
+    check(native.prepared(prep, true, 1))?;
+    let auth = frame(11, false, &[0, 0, 2, 0, 0, 0]);
+    let Work::MarkAuthenticated(mark) = check(receive(
+        binding,
+        capture(source, link, &auth)?,
+        native,
+        &admitted(&auth, None)?,
+        2,
+    ))?
+    .work
+    else {
+        return Err("auth".into());
+    };
+    check(native.authenticated(mark, true, 3))?;
+    let assoc = frame(1, false, &[1, 0, 0, 0, 7, 0xc0]);
+    let Work::InstallAssociation(install, _) = check(receive(
+        binding,
+        capture(source, link, &assoc)?,
+        native,
+        &admitted(&assoc, None)?,
+        4,
+    ))?
+    .work
+    else {
+        return Err("association".into());
+    };
+    check(native.installed(install, true, 5))?;
+    assert!(native.connected());
+    Ok(())
+}
+
+#[test]
+fn associated_actions_share_physical_slot_but_not_mlme_completion() -> TestResult {
+    use wireless_mac80211::rx_security::{Algorithm, Keys};
+    use wireless_mt7925::management_tx::{Error as TxError, Purpose, Slot};
+    let (registry, interface, link, mut native, prep) = fixture()?;
+    let source = check(Source::new(&registry, link))?;
+    let binding = check(Binding::new(source, interface, &native))?;
+    let body = [3, 1, 7, 0, 0, 2, 4, 0, 0];
+    let mut bytes = tx_frame(13, &body)?;
+    let mut slot = Slot::default();
+    assert_eq!(
+        slot.reserve_action(binding, &native, None, &body, &bytes),
+        Err(TxError::Stale)
+    );
+    establish(binding, source, link, &mut native, prep)?;
+    let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
+    let Install::Program(op) =
+        check(keys.stage(0, Algorithm::Ccmp128, None, &mut Some([1; 16]), &mut None))?
+    else {
+        return Err("install".into());
+    };
+    check(keys.finish_install(op, KeyOutcome::Accepted))?;
+    let epoch = keys.epoch(0).ok_or("epoch")?;
+    assert_eq!(
+        slot.reserve_action(binding, &native, Some(epoch), &body, &bytes),
+        Err(TxError::Frame)
+    );
+    bytes[1] |= 0x40;
+    assert_eq!(
+        slot.reserve_action(binding, &native, None, &body, &bytes),
+        Err(TxError::Frame)
+    );
+    let mut wrong = bytes.clone();
+    wrong[26] ^= 1;
+    assert_eq!(
+        slot.reserve_action(binding, &native, Some(epoch), &body, &wrong),
+        Err(TxError::Frame)
+    );
+    let receipt = check(slot.reserve_action(binding, &native, Some(epoch), &body, &bytes))?;
+    assert!(matches!(receipt.purpose(), Purpose::Action { key: Some(key), .. } if key == epoch));
+    assert_eq!(slot.finish(receipt, true), Err(TxError::Phase));
+    check(slot.arm(receipt, binding, &mut native))?;
+    assert_eq!(
+        slot.reserve_action(binding, &native, Some(epoch), &body, &bytes),
+        Err(TxError::Busy)
+    );
+    check(slot.rollback(receipt, &mut native))?;
+    check(slot.arm(receipt, binding, &mut native))?;
+    check(slot.finish(receipt, true))?;
+    assert!(native.connected());
+    let replacement = check(slot.reserve_action(binding, &native, Some(epoch), &body, &bytes))?;
+    assert_ne!(replacement, receipt);
+    assert_eq!(slot.finish(receipt, true), Err(TxError::Stale));
+    check(slot.finish(replacement, false))?;
+    assert!(native.connected());
     Ok(())
 }
 
@@ -592,8 +661,11 @@ fn split_tx_rollback_restores_prepublication_state() -> TestResult {
     check(slot.reserve(next, binding, &native, &bytes))?;
     check(slot.arm(next, binding, &mut native))?;
     check(slot.finish(next, true))?;
-    check(native.tx_status(next.ticket(), true, 5))?;
-    assert!(Receipt::new(binding, &native, next.ticket()).is_err());
+    let wireless_mt7925::management_tx::Purpose::Mlme(next_ticket, _) = next.purpose() else {
+        return Err("MLME receipt".into());
+    };
+    check(native.tx_status(next_ticket, true, 5))?;
+    assert!(Receipt::new(binding, &native, next_ticket).is_err());
     Ok(())
 }
 

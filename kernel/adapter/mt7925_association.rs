@@ -538,6 +538,14 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Producer<'_,
             .ok_or(ENOENT)?
     }
 
+    /// Inspect the installed recipient BA lane under the already-held
+    /// association gate; do not enter a second producer transaction.
+    pub(crate) fn check_ba(&self, ticket: LaneTicket) -> bool {
+        self.association
+            .active_ba(ticket.peer(), ticket.tid())
+            .is_some_and(|(active, _)| active == ticket)
+    }
+
     /// Rejoin only after the actual programming lease has returned.
     pub(crate) fn refresh_tx_keys(
         &self,
@@ -1176,8 +1184,8 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         entry.owner.restore_key(lease)
     }
 
-    pub(crate) fn agreement(&self, peer: NonZeroU64, tid: Tid) -> Option<Agreement> {
-        self.state.lock().peer(peer)?.owner.agreement(tid)
+    pub(crate) fn active_ba(&self, peer: NonZeroU64, tid: Tid) -> Option<(LaneTicket, Agreement)> {
+        self.state.lock().peer(peer)?.owner.active_agreement(tid)
     }
 
     /// Allocate the original window before programming BA in firmware.
@@ -1203,7 +1211,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         &self,
         peer: NonZeroU64,
         tid: Tid,
-        expected: Option<Agreement>,
+        expected: Option<LaneTicket>,
     ) -> core::result::Result<LaneTicket, Failure> {
         let _gate = self.gate.lock();
         let mut state = self.state.lock();
@@ -1211,7 +1219,9 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
             return Err(EPIPE.into());
         }
         let owner = &mut state.peer(peer).ok_or(ENOENT)?.owner;
-        if owner.pending_lane(tid).is_some() || owner.agreement(tid) != expected {
+        if owner.pending_lane(tid).is_some()
+            || owner.active_agreement(tid).map(|(ticket, _)| ticket) != expected
+        {
             return Err(EBUSY.into());
         }
         Ok(owner.close_lane(tid, drop)?)

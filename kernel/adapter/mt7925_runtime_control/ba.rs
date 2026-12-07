@@ -16,7 +16,7 @@ use wireless_mac80211::{
     pmf,
     rx_ba::{self, Agreement, Capabilities, Decision},
 };
-use wireless_mt7925::control::BaLink;
+use wireless_mt7925::{control::BaLink, rx_dispatch::peer::LaneTicket};
 
 use crate::{
     mt7925_association::Association,
@@ -36,11 +36,32 @@ pub(crate) struct Reply {
     pub(crate) protected: bool,
     bytes: [u8; 16],
     len: usize,
+    agreement: Option<LaneTicket>,
 }
 
 impl Reply {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
+    }
+
+    pub(crate) const fn agreement(&self) -> Option<LaneTicket> {
+        self.agreement
+    }
+
+    /// The firmware inserts the IV and computes the tag for the selected
+    /// live pairwise key. The CPU frame contains the actual link addresses
+    /// and plaintext action body, marked protected when required.
+    pub(crate) fn write_frame(&self, output: &mut [u8]) -> DResult<()> {
+        let link = self.route.binding.source().link();
+        let length = 24 + self.len;
+        if output.len() != length {
+            return Err(dispatch::Error::MESSAGE_SIZE);
+        }
+        mlme::wire::write_header(output, 13, link.addresses.local, link.addresses.peer)
+            .map_err(|_| dispatch::Error::INVALID)?;
+        output[1] |= u8::from(self.protected) << 6;
+        output[24..].copy_from_slice(self.bytes());
+        Ok(())
     }
 }
 
@@ -59,11 +80,11 @@ fn response(
     route: NoticeRoute,
     protected: bool,
     request: AddRequest<'_>,
-    result: core::result::Result<Agreement, u16>,
+    result: core::result::Result<(LaneTicket, Agreement), u16>,
 ) -> DResult<Outcome> {
     let mut bytes = [0; 16];
     let len = match result {
-        Ok(agreement) => agreement.write_response(&mut bytes),
+        Ok((_, agreement)) => agreement.write_response(&mut bytes),
         Err(status) => {
             let parameters = Parameters::new(
                 request.parameters.tid(),
@@ -90,13 +111,14 @@ fn response(
         protected,
         bytes,
         len,
+        agreement: result.ok().map(|(ticket, _)| ticket),
     }))
 }
 
 struct Target {
     peer: NonZeroU64,
     protected: bool,
-    current: Option<Agreement>,
+    current: Option<(LaneTicket, Agreement)>,
     links: KVVec<BaLink>,
 }
 
@@ -169,7 +191,7 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
             if live.association.pending_ba(peer, tid).is_some() {
                 return Err(dispatch::Error::BUSY);
             }
-            Ok((peer, protected, live.association.agreement(peer, tid)))
+            Ok((peer, protected, live.association.active_ba(peer, tid)))
         })?;
         Ok(Target {
             peer,
@@ -188,12 +210,18 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
         caps: Capabilities,
         mut target: Target,
     ) -> DResult<Outcome> {
-        let decision = match rx_ba::negotiate(request, caps, target.current) {
+        let decision = match rx_ba::negotiate(
+            request,
+            caps,
+            target.current.map(|(_, agreement)| agreement),
+        ) {
             Ok(decision) => decision,
             Err(error) => return response(route, target.protected, request, Err(error.status())),
         };
-        let agreement = match decision {
-            Decision::Repeat(agreement) => agreement,
+        let (ticket, agreement) = match decision {
+            Decision::Repeat(agreement) => {
+                (target.current.ok_or(dispatch::Error::STALE)?.0, agreement)
+            }
             Decision::Install(agreement) | Decision::Replace(agreement) => {
                 // Allocation failure cannot destroy an existing working
                 // agreement. Only then close and drain the original lane.
@@ -209,9 +237,18 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
                 }
                 let ticket = live
                     .association
-                    .close_ba(target.peer, agreement.tid(), target.current)
+                    .close_ba(
+                        target.peer,
+                        agreement.tid(),
+                        target.current.map(|(ticket, _)| ticket),
+                    )
                     .map_err(|_| dispatch::Error::BUSY)?;
-                if let Err(error) = live.setup_rx_ba(ticket, lane, target.current, &target.links) {
+                if let Err(error) = live.setup_rx_ba(
+                    ticket,
+                    lane,
+                    target.current.map(|(_, agreement)| agreement),
+                    &target.links,
+                ) {
                     // A partial/failed setup must not reopen direct RX.
                     // Try definitive disable across the same complete
                     // inventory; an unresolved command remains closed
@@ -224,7 +261,7 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
                     }
                     return response(route, target.protected, request, Err(37));
                 }
-                agreement
+                (ticket, agreement)
             }
         };
         // A logical close can race a sleepable hardware operation. Join
@@ -239,11 +276,11 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
                 .map_err(errno)?;
             if peer != target.peer
                 || protected != target.protected
-                || live.association.agreement(peer, agreement.tid()) != Some(agreement)
+                || live.association.active_ba(peer, agreement.tid()) != Some((ticket, agreement))
             {
                 return Err(dispatch::Error::STALE);
             }
-            response(route, protected, request, Ok(agreement))
+            response(route, protected, request, Ok((ticket, agreement)))
         })
     }
 
@@ -253,12 +290,12 @@ impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
         tid: Tid,
         target: Target,
     ) -> DResult<Outcome> {
-        let Some(agreement) = target.current else {
+        let Some((active, agreement)) = target.current else {
             return Ok(Outcome::Ignored);
         };
         let ticket = live
             .association
-            .close_ba(target.peer, tid, Some(agreement))
+            .close_ba(target.peer, tid, Some(active))
             .map_err(|_| dispatch::Error::BUSY)?;
         if let Err(error) = live.stop_rx_ba(ticket, agreement, &target.links) {
             pr_err!("wireless-redox MT7925 RX BA delete failed: {:?}\n", error);

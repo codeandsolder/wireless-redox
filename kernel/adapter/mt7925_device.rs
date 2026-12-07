@@ -327,6 +327,19 @@ pub(crate) struct TxPublication<
 impl<T: Send + 'static, C: Delivery<T>, D: mt7925_association::Delivery>
     TxPublication<'_, T, C, D>
 {
+    /// The association gate is already held, so the accepted BA response
+    /// cannot race an inactivity expiry or replacement at the doorbell.
+    pub(crate) fn check_ba(&self, reply: &super::mt7925_runtime_control::ba::Reply) -> Result {
+        if let Some(agreement) = reply.agreement()
+            && !self.producer.check_ba(agreement)
+        {
+            return Err(Error::from_errno(
+                wireless_cfg80211::dispatch::Error::STALE.linux(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Revalidate native owners and the shared batch before the doorbell.
     #[inline(never)]
     pub(crate) fn publish(

@@ -25,9 +25,10 @@ use wireless_mac80211::{
     pmf,
     runtime::tx::{
         Peer, Reserved, Route, SequenceSource,
-        key::HardwareKeys,
+        key::{HardwareKeys, KeyAuthority},
         queues::{LINK_QUEUES, LinkQueues},
     },
+    rx_security::{Algorithm, KeyEpoch},
     tx_scheduler::{Ac, Cancel, Policy as SchedulerPolicy, PriorityInput, QosMap, Wmm},
 };
 use wireless_mt7925::{
@@ -45,6 +46,7 @@ use super::{
     },
     mt7925_production::Wake,
     mt7925_runtime_control::{
+        ba,
         ingress::{AcceptedManagement, NoticeRoute, Rejection},
         keys::KeyRoute,
     },
@@ -181,7 +183,7 @@ impl StationOwner {
             .as_ref()
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
         if registry.running(self.id)? != connection.binding().activation()
-            || connection.binding().id() != receipt.ticket().connection()
+            || connection.binding().id() != receipt.binding().rx().connection
         {
             return Err(dispatch::Error::STALE);
         }
@@ -207,7 +209,48 @@ impl StationOwner {
         if binding != receipt.binding() {
             return Err(dispatch::Error::STALE);
         }
+        if let management_tx::Purpose::Action { key, .. } = receipt.purpose()
+            && self.action_key(binding)? != key
+        {
+            return Err(dispatch::Error::STALE);
+        }
         Ok(binding)
+    }
+
+    /// Use the original native hardware key projection; no key bytes or
+    /// PN allocation in the upper management producer.
+    fn action_key(&self, binding: management_rx::Binding) -> dispatch::Result<Option<KeyEpoch>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        let pmf::Peer::Known {
+            associated: true,
+            pmf,
+            ..
+        } = connection.management_peer(&self.native)?
+        else {
+            return Err(dispatch::Error::NOT_CONNECTED);
+        };
+        if !pmf {
+            return Ok(None);
+        }
+        let peer = self.peer()?;
+        if peer.connection() != binding.rx().connection
+            || peer.lifetime() != binding.source().link().peer
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let keys = peer.keys();
+        if !keys.available() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let mut epochs = (0..4).filter_map(|index| keys.epoch(index));
+        let epoch = epochs.next().ok_or(dispatch::Error::PERMISSION)?;
+        if epochs.next().is_some() || epoch.algorithm() == Algorithm::Tkip {
+            return Err(dispatch::Error::UNSUPPORTED);
+        }
+        Ok(Some(epoch))
     }
 
     pub(crate) const fn id(&self) -> InterfaceId {
@@ -729,6 +772,54 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         ))
     }
 
+    /// Reserve the original associated BA response on the same station
+    /// management slot and native packet path, using its current link
+    /// policy and RF proof set rather than a caller-supplied descriptor.
+    #[inline(never)]
+    pub(crate) fn reserve_ba(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        reply: &ba::Reply,
+        frame: &mut Option<CpuPacket>,
+        storage: &mut Option<PacketStorage<Account>>,
+    ) -> dispatch::Result<Packet<Account>> {
+        if self.faulted.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let (owner, _) = self.pmf_notice_owner(registry, reply.route)?;
+        if owner.management_effect.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let binding = reply.route.binding;
+        let key = owner.action_key(binding)?;
+        if key.is_some() != reply.protected {
+            return Err(dispatch::Error::STALE);
+        }
+        let link = owner.link(binding.rx().id)?;
+        if link.native != binding.source().link()
+            || link.policy.station != link.native.station
+            || registry.resolve_link(owner.id, link.inventory.number())? != link.inventory
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let policy = link.policy.link;
+        let proofs = link.proofs.clone();
+        let bytes = frame.as_ref().ok_or(dispatch::Error::INVALID)?.bytes();
+        if storage.is_none() {
+            return Err(dispatch::Error::INVALID);
+        }
+        let receipt = owner
+            .management_tx
+            .reserve_action(binding, &owner.native, key, reply.bytes(), bytes)
+            .map_err(management_tx_error)?;
+        let (Some(frame), Some(storage)) = (frame.take(), storage.take()) else {
+            return Err(dispatch::Error::PROTOCOL);
+        };
+        Ok(scheduled::management_packet(
+            storage, receipt, frame, policy, proofs,
+        ))
+    }
+
     /// The same native TX ring is shared with the data pump, but management
     /// publishes one isolated original account under the ordered producer gates. The
     /// physical queue validates DMA, PID and native RF alongside this guard.
@@ -745,7 +836,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         }
         let owner = Self::find_mut(
             &mut self.stations,
-            receipt.ticket().connection().interface(),
+            receipt.binding().rx().connection.interface(),
         )
         .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
         let binding = owner
@@ -1616,7 +1707,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         };
         let Ok(owner) = Self::find_mut(
             &mut self.stations,
-            receipt.ticket().connection().interface(),
+            receipt.binding().rx().connection.interface(),
         ) else {
             return Err(pending);
         };
@@ -1624,10 +1715,11 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             return Err(pending);
         }
         let rx = receipt.binding().rx();
-        let current = owner.management.get(usize::from(rx.id)).copied().flatten()
-            == Some(receipt.binding())
-            && owner.native.transmission(receipt.ticket()) == Ok(receipt.kind());
-        if current {
+        if let management_tx::Purpose::Mlme(ticket, kind) = receipt.purpose()
+            && owner.management.get(usize::from(rx.id)).copied().flatten()
+                == Some(receipt.binding())
+            && owner.native.transmission(ticket) == Ok(kind)
+        {
             if owner.management_effect.is_some() {
                 return Err(pending);
             }
@@ -1636,7 +1728,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             };
             let Ok(effect) = connection.complete_driver(
                 &mut owner.native,
-                receipt.ticket(),
+                ticket,
                 DriverCompletion::Transmitted(acked),
                 now,
             ) else {
