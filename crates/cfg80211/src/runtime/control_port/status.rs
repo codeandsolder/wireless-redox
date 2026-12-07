@@ -105,6 +105,8 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
     ///
     /// # Errors
     /// Missing status request, foreign association/namespace or capacity.
+    // Keep credit construction out of the packet enqueue stack frame.
+    #[inline(never)]
     pub fn reserve(
         &mut self,
         binding: Binding,
