@@ -201,7 +201,25 @@ pub(crate) unsafe trait Frontend: Sized + Send + 'static {
     ) -> Result<(Self::Events, Self::Receive, [Self::Other; 2])>;
     fn publish(&mut self, port: Arc<Port<Self>>) -> Result;
     fn unpublish(&mut self) -> Result;
-    fn retire_frontend(&mut self) -> Result;
+    fn retire_frontend(&mut self, retired: &DeviceRetirement<'_, Self>) -> Result;
+}
+
+/// Proof that the exact original native PCI graph has been retired.
+/// Only the outer PCI retirement sequence can create this borrow, after
+/// native ring/status drainage and resource release. A closed Port alone
+/// is not evidence; nor is a firmware command acknowledgement.
+pub(crate) struct DeviceRetirement<'a, P: Frontend> {
+    port: &'a Port<P>,
+}
+
+impl<P: Frontend> DeviceRetirement<'_, P> {
+    pub(crate) fn matches(&self, port: &Port<P>) -> bool {
+        core::ptr::eq(self.port, port)
+    }
+
+    pub(crate) fn epoch(&self) -> Epoch {
+        self.port.epoch()
+    }
 }
 
 struct Admission<P: Frontend> {
@@ -409,7 +427,16 @@ impl<P: Frontend> entry::Platform for Operations<'_, P> {
         // The original native graph has delivered every physical terminal
         // callback. Join shared state outside the Port gate; no hardware
         // operation or new device generation may be admitted here.
-        self.frontend.retire_frontend().map_err(Failure::Kernel)
+        {
+            let admission = self.port.admission.lock();
+            if admission.open || admission.native.is_some() {
+                return Err(Failure::Kernel(EBUSY));
+            }
+        }
+        let retired = DeviceRetirement { port: self.port };
+        self.frontend
+            .retire_frontend(&retired)
+            .map_err(Failure::Kernel)
     }
 
     fn contain(&mut self) -> core::result::Result<(), Failure> {

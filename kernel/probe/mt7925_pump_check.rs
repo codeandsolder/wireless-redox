@@ -89,7 +89,7 @@ unsafe impl Frontend for PciFrontend {
             .map_err(|error| Error::from_errno(error.linux()))
     }
 
-    fn retire_frontend(&mut self) -> Result {
+    fn retire_frontend(&mut self, _: &super::mt7925_driver::DeviceRetirement<'_, Self>) -> Result {
         terminal::Deferred::seal_join(&self.0)
     }
 }

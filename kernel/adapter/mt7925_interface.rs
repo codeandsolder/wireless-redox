@@ -20,7 +20,7 @@ use wireless_mt7925::{
 };
 
 use super::{
-    mt7925_driver::{Frontend, Live, Port},
+    mt7925_driver::{DeviceRetirement, Frontend, Live, Port},
     mt7925_station,
 };
 
@@ -373,6 +373,19 @@ impl<P: Frontend> FirmwareInterface<P> {
         self.config = None;
         Ok(())
     }
+
+    /// The original whole-device retirement has already released all
+    /// firmware station storage, including partially deleted interfaces.
+    /// No Port access, additional firmware command or WCID reuse occurs.
+    fn release_device(&mut self, retired: &DeviceRetirement<'_, P>) -> Result {
+        if !retired.matches(&self.port) {
+            return Err(EINVAL);
+        }
+        self.close_capture();
+        self.detach_joined();
+        self.config = None;
+        Ok(())
+    }
 }
 
 impl<P: Frontend> Drop for FirmwareInterface<P> {
@@ -510,5 +523,16 @@ impl<P: Frontend> NativeInterface<P> {
     pub(crate) unsafe fn release_after_fence(&mut self) -> Result {
         // SAFETY: exact physical fence supplied by the frontend owner.
         unsafe { self.firmware.release_after_fence() }
+    }
+
+    /// Release the original interface after the *whole* PCI binding has
+    /// retired, not ordinary interface deletion. The host producers must
+    /// already have joined; the original device proof replaces only the
+    /// physical station deletion/event fence.
+    pub(crate) fn release_device(
+        &mut self,
+        retired: &DeviceRetirement<'_, P>,
+    ) -> Result {
+        self.firmware.release_device(retired)
     }
 }

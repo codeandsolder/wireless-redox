@@ -351,7 +351,7 @@ mod lifecycle_check {
         fn unpublish(&mut self) -> Result {
             Ok(())
         }
-        fn retire_frontend(&mut self) -> Result {
+        fn retire_frontend(&mut self, _: &mt7925_driver::DeviceRetirement<'_, Self>) -> Result {
             Ok(())
         }
     }
@@ -916,6 +916,11 @@ mod native_interface_check {
     static RETIRE: unsafe fn(&mut Interface) -> Result = Interface::retire_after_host_join;
     #[used]
     static FENCE: unsafe fn(&mut Interface) -> Result = Interface::release_after_fence;
+    #[used]
+    static DEVICE_RETIRED: fn(
+        &mut Interface,
+        &super::mt7925_driver::DeviceRetirement<'_, Diagnostic>,
+    ) -> Result = Interface::release_device;
 }
 
 #[allow(dead_code, reason = "compile-only native endpoint namespace interface")]
@@ -991,6 +996,11 @@ mod production_interface_check {
     static RETIRE: unsafe fn(&mut Endpoint) -> Result = Endpoint::retire;
     #[used]
     static FENCE: unsafe fn(&mut Endpoint) -> Result = Endpoint::release_after_fence;
+    #[used]
+    static DEVICE_RETIRED: fn(
+        &mut Endpoint,
+        &super::mt7925_driver::DeviceRetirement<'_, Diagnostic>,
+    ) -> Result = Endpoint::release_device;
 }
 
 #[allow(dead_code, reason = "compile-only original native PHY inventory")]

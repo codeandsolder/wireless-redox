@@ -16,7 +16,7 @@ use wireless_cfg80211::{
 
 use super::{
     genl::Net,
-    mt7925_driver::{Frontend, Port},
+    mt7925_driver::{DeviceRetirement, Frontend, Port},
     mt7925_interface::{NativeInstall, NativeInterface},
     native_netdev::{self, Registered},
     netdev::{Endpoint, Transmit},
@@ -150,6 +150,20 @@ impl<P: Frontend, T: Transmit> Child<P, T> {
         }
         // SAFETY: caller supplies the exact old-event fence.
         unsafe { self.firmware.release_after_fence() }
+    }
+
+    /// Whole-device removal is deliberately separate from a live DEL_INTERFACE.
+    /// The PCI entry gate is already closed and the native graph no longer
+    /// exists. Only the exact original device retirement authorizes dropping
+    /// its firmware identity. Never unregister a still-live endpoint here.
+    pub(crate) fn release_device(
+        &mut self,
+        retired: &DeviceRetirement<'_, P>,
+    ) -> Result {
+        if self.netdev.is_some() {
+            return Err(EBUSY);
+        }
+        self.firmware.release_device(retired)
     }
 }
 
