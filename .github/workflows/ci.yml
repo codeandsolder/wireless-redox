@@ -16,7 +16,6 @@ jobs:
     uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@f2d244d6f8615ed0bc4ab5a66aaa3cef8b6c91c3 # main
     with:
       runner: ubuntu-26.04
-      apt-packages: ripgrep
       rust-components: "clippy rustfmt"
       strict-suites: |
         [{"name":"all-features","cargo":["--locked","--workspace","--all-targets","--all-features"],"allow-test-panics":true}]

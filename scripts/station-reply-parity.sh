@@ -27,8 +27,18 @@ awk '
   drop==2 && /^\tcfg80211_sinfo_release_content\(sinfo\);/ {drop=0}
   !drop {print}
 ' > "$work/station.inc"
-rg -q 'PUT_SINFO_U64\(RX_DROP_MISC' "$work/station.inc"
-rg -q '^ nla_put_failure:' "$work/station.inc"
+# Verify both extraction boundaries using the awk prerequisite already
+# needed by the extractor. A missing marker is a hard failure.
+awk '
+  /PUT_SINFO_U64\(RX_DROP_MISC/ {drop_misc=1}
+  /^ nla_put_failure:/ {failure_label=1}
+  END {
+    if (!drop_misc || !failure_label) {
+      print "Incomplete original station encoder extraction"
+      exit 1
+    }
+  }
+' "$work/station.inc" >&2
 . "$repo/scripts/reference/build-oracle.sh"
 compile_oracle "$work" "$repo/scripts/reference/station_reply_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -I.
 link_oracle "$work" oracle "$@"
