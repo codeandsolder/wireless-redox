@@ -6,13 +6,14 @@
 use kernel::prelude::*;
 use wireless_ath12k::{
     peer::{self, Command, Phase, Resolved, Single, Snapshot, Ticket},
+    reo,
     transport::{self, BootIdentity, RetirementError},
     wmi_assoc::Association,
     wmi_peer::Kind,
 };
 use wireless_cfg80211::inventory::{ProfileSource, Registry, capability::Role};
 
-use super::{data_vdev::Binding, hif_start::Runtime, htc, monitor_control::now_ms};
+use super::{ce, data_vdev::Binding, hif_start::Runtime, htc, monitor_control::now_ms};
 
 const RESPONSE_MS: u64 = 5_000;
 const RETRY_MS: u64 = 10;
@@ -49,6 +50,7 @@ fn retry() -> Progress {
 pub(crate) struct ApSelf {
     binding: Binding,
     single: Single,
+    queues: wireless_ath12k::reo_peer::Ready,
 }
 
 impl ApSelf {
@@ -70,7 +72,7 @@ impl ApSelf {
             {
                 return Err(EINVAL);
             }
-            Ok(())
+            runtime.lookup.validate_peer(peers, self.queues)
         })
     }
 }
@@ -88,6 +90,7 @@ pub(crate) struct Owner {
     mapped: Option<htc::Pending>,
     unmapped: Option<RetirementError>,
     awaiting: Option<(Ticket, u64)>,
+    queues: Option<KBox<ce::ReoArena>>,
     closing: bool,
     drained: bool,
     retired: bool,
@@ -153,6 +156,7 @@ impl Owner {
             mapped: None,
             unmapped: None,
             awaiting: None,
+            queues: None,
             closing: false,
             drained: false,
             retired: false,
@@ -170,6 +174,12 @@ impl Owner {
         Ok(ApSelf {
             binding: self.binding,
             single: self.single,
+            queues: self
+                .queues
+                .as_deref()
+                .ok_or(EBUSY)?
+                .witness()
+                .map_err(|_| EBUSY)?,
         })
     }
 
@@ -284,7 +294,7 @@ impl Owner {
     /// completion. Supply association intent only for a remote mapped peer.
     pub(crate) fn advance<P: htc::Protocol, I: ProfileSource>(
         &mut self,
-        runtime: &Runtime<'_, P>,
+        runtime: &mut Runtime<'_, P>,
         registry: &Registry<'_, I>,
         association: Option<&Association<'_>>,
     ) -> Result<Progress> {
@@ -336,9 +346,20 @@ impl Owner {
                     kind: Kind::Default,
                 },
             ),
-            Phase::Mapped if self.purpose == Purpose::ApSelf => Ok(Progress::Mapped),
-            Phase::Mapped if state.associated => Ok(Progress::Associated),
             Phase::Mapped => {
+                if self.queues.is_none() {
+                    self.queues = Some(runtime.prepare_reo(self.single.link())?);
+                    return Ok(Progress::Again);
+                }
+                if runtime.install_reo(self.queues.as_deref_mut().ok_or(EIO)?)? {
+                    return Ok(Progress::Again);
+                }
+                if self.purpose == Purpose::ApSelf {
+                    return Ok(Progress::Mapped);
+                }
+                if state.associated {
+                    return Ok(Progress::Associated);
+                }
                 if let Some(parameters) = association {
                     self.prepare(
                         runtime,
@@ -359,13 +380,29 @@ impl Owner {
 
     fn advance_close<P: htc::Protocol>(
         &mut self,
-        runtime: &Runtime<'_, P>,
+        runtime: &mut Runtime<'_, P>,
         state: Snapshot,
     ) -> Result<Progress> {
         match state.phase {
-            Phase::Reserved | Phase::Unmapped if state.retirable => Ok(Progress::Retire),
+            Phase::Reserved | Phase::Unmapped if state.retirable => {
+                if self.queues.is_some() {
+                    return Err(EIO);
+                }
+                Ok(Progress::Retire)
+            }
             Phase::Mapped | Phase::Live if !self.drained => Ok(Progress::Drain),
             Phase::Mapped | Phase::Live => {
+                if let Some(queues) = self.queues.as_deref_mut() {
+                    let now = now_ms();
+                    if runtime.detach_reo(queues, now)? || runtime.advance_reo(queues, now)? {
+                        return Ok(Progress::Again);
+                    }
+                    if !queues.drained() {
+                        return Ok(retry());
+                    }
+                    drop(queues.reclaim().ok_or(EIO)?);
+                    self.queues = None;
+                }
                 self.with_peer(runtime, |peers| peers.begin_delete(self.single.link()))?;
                 Ok(Progress::Again)
             }
@@ -400,6 +437,13 @@ impl Owner {
             {
                 return Err(peer::Error::WrongPhase);
             }
+            runtime
+                .lookup
+                .ready_peer(
+                    peers,
+                    self.queues.as_deref().ok_or(peer::Error::WrongPhase)?,
+                )
+                .map_err(|_| peer::Error::WrongPhase)?;
             peers.activate(self.single.link())
         })
     }
@@ -420,8 +464,39 @@ impl Owner {
         {
             return Err(EBUSY);
         }
+        if let Some(queues) = self.queues.as_deref_mut() {
+            queues.close();
+        }
         self.drained = true;
         Ok(())
+    }
+
+    /// Original installed queue for the shared receive owner.
+    pub(crate) fn queue(&self, tid: reo::Tid) -> Option<&reo::Queue<()>> {
+        if self.closing {
+            return None;
+        }
+        self.queues.as_deref()?.queue(tid)
+    }
+
+    /// Original queue during serialized key programming. Closing the
+    /// packet path does not prevent the final key-removal transaction.
+    pub(crate) fn key_queue(&mut self, tid: reo::Tid) -> Option<&mut reo::Queue<()>> {
+        self.queues.as_deref_mut()?.queue_mut(tid)
+    }
+
+    /// Process an original retirement status after the NAPI callback
+    /// transferred it to the process owner. Key transitions use their
+    /// separate correlated key transaction.
+    pub(crate) fn reo_complete(&mut self, completion: &reo::Completion<reo::Ticket>) -> Result {
+        if !self.drained {
+            return Err(EBUSY);
+        }
+        self.queues
+            .as_deref_mut()
+            .ok_or(ENODEV)?
+            .complete(completion, now_ms())
+            .map_err(|_| EINVAL)
     }
 
     /// Both firmware deletion acknowledgements and ordered drainage precede
@@ -440,6 +515,7 @@ impl Owner {
             || self.mapped.is_some()
             || self.unmapped.is_some()
             || self.awaiting.is_some()
+            || self.queues.is_some()
             || !self.snapshot(runtime)?.retirable
         {
             return Err(EBUSY);
@@ -461,6 +537,14 @@ impl Owner {
         self.mapped = None;
         self.unmapped = None;
         self.awaiting = None;
+        if let Some(queues) = self.queues.as_deref_mut() {
+            drop(
+                queues
+                    .reclaim_quiesced(proof.quiesced())
+                    .map_err(|_| EINVAL)?,
+            );
+            self.queues = None;
+        }
         self.retired = true;
         Ok(())
     }

@@ -397,7 +397,7 @@ mod startup_codegen {
     #[used]
     static DATA_PEER_ADVANCE: fn(
         &mut DataPeer,
-        &Live<'_>,
+        &mut Live<'_>,
         &DataRegistry<'_>,
         Option<&wireless_ath12k::wmi_assoc::Association<'_>>,
     ) -> Result<super::data_peer::Progress> = DataPeer::advance;
@@ -422,6 +422,21 @@ mod startup_codegen {
     #[used]
     static DATA_PEER_RELEASE: unsafe fn(&mut DataPeer, &Live<'_>) -> Result =
         DataPeer::release_drained;
+    #[used]
+    static DATA_PEER_QUEUE: fn(
+        &DataPeer,
+        wireless_ath12k::reo::Tid,
+    ) -> Option<&wireless_ath12k::reo::Queue<()>> = DataPeer::queue;
+    #[used]
+    static DATA_PEER_KEY_QUEUE: fn(
+        &mut DataPeer,
+        wireless_ath12k::reo::Tid,
+    ) -> Option<&mut wireless_ath12k::reo::Queue<()>> = DataPeer::key_queue;
+    #[used]
+    static DATA_PEER_REO_COMPLETE: fn(
+        &mut DataPeer,
+        &wireless_ath12k::reo::Completion<wireless_ath12k::reo::Ticket>,
+    ) -> Result = DataPeer::reo_complete;
     #[used]
     static DATA_PEER_FENCED: fn(&mut DataPeer, &hif_start::Drained<'_, ProbeProtocol>) -> Result =
         DataPeer::retire_fenced;
@@ -525,9 +540,10 @@ mod startup_codegen {
         &mut Option<super::tx_skb::Skb>,
         (),
         wireless_ath12k::tx_bank::Packet,
-    ) -> Result<super::tx_skb::Prepared<'a, ()>> = |runtime, target, link, input, context, packet| {
-        runtime.prepare_data(target, link, input, context, packet)
-    };
+    ) -> Result<super::tx_skb::Prepared<'a, ()>> =
+        |runtime, target, link, input, context, packet| {
+            runtime.prepare_data(target, link, input, context, packet)
+        };
     #[used]
     static DATA_SUBMIT: fn(
         &Live<'_>,
@@ -543,9 +559,10 @@ mod startup_codegen {
         &mut Option<super::tx_skb::Skb>,
         (),
         wireless_ath12k::tx_bank::Packet,
-    ) -> Result<super::tx_skb::PreparedTso<'a, ()>> = |runtime, target, link, input, context, packet| {
-        runtime.prepare_data_tso(target, link, input, context, packet)
-    };
+    ) -> Result<super::tx_skb::PreparedTso<'a, ()>> =
+        |runtime, target, link, input, context, packet| {
+            runtime.prepare_data_tso(target, link, input, context, packet)
+        };
     #[used]
     static DATA_SUBMIT_TSO: fn(
         &Live<'_>,

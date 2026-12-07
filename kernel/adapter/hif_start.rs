@@ -601,9 +601,78 @@ pub(crate) struct Runtime<'a, P: htc::Protocol> {
     pub hif: &'a Hif<htc::Controller<P>>,
     pub radio: &'a Arc<datapath::RadioOf<P>>,
     pub lookup: &'a mut ce::LookupStorage,
+    resources: &'a platform_resources::Owner,
 }
 
 impl<P: htc::Protocol> Runtime<'_, P> {
+    /// Prepare the original mapped peer's contiguous REO storage before
+    /// advertising any queue address. The HIF process mutex excludes
+    /// close/unbind throughout this borrow.
+    #[inline(never)]
+    pub(crate) fn prepare_reo(
+        &mut self,
+        link: wireless_ath12k::peer::LinkId,
+    ) -> Result<KBox<ce::ReoArena>> {
+        let output = KBox::new_uninit(GFP_KERNEL)?;
+        let mut input = Some(self.resources.with(|armed| {
+            let device = armed.device().device();
+            // SAFETY: the live HIF runtime holds its original bound
+            // resource domain; unbind closes this runtime before release.
+            self.lookup
+                .prepare_peer_memory(unsafe { device.as_bound() })
+        })?);
+        let arena = self.controller.peers().with_peers(|peers| {
+            self.lookup
+                .bind_peer(peers.ok_or(ENODEV)?, link, &mut input)
+        })?;
+        Ok(output.write(arena))
+    }
+
+    /// Publish one checked reference while the actual group peer mapping
+    /// is serialized. Acquire the process resource lease before ingress.
+    pub(crate) fn install_reo(&mut self, arena: &mut ce::ReoArena) -> Result<bool> {
+        self.resources.with(|armed| {
+            let mapping = armed.fixed_mapping()?;
+            self.controller.peers().with_peers(|peers| {
+                self.lookup
+                    .install_peer(peers.ok_or(ENODEV)?, arena, mapping)
+            })
+        })
+    }
+
+    /// Detach one reference after the frontend drained upper users.
+    pub(crate) fn detach_reo(&mut self, arena: &mut ce::ReoArena, now_ms: u64) -> Result<bool> {
+        self.resources.with(|armed| {
+            self.lookup
+                .detach_peer(arena, now_ms, armed.fixed_mapping()?)
+        })
+    }
+
+    /// Submit one eligible retirement command on the real REO ring.
+    pub(crate) fn advance_reo(&self, arena: &mut ce::ReoArena, now_ms: u64) -> Result<bool> {
+        self.radio.command(|command| {
+            match arena.advance(
+                command.ring()?,
+                now_ms.saturating_mul(1_000_000),
+                |io, slot, bytes| io.write(slot, 0, bytes),
+            ) {
+                Ok(advanced) => Ok(advanced),
+                Err(wireless_ath12k::reo::QueueStageError::Submit(error))
+                    if matches!(
+                        error.reason,
+                        wireless_ath12k::reo::StageFailure::State(
+                            wireless_ath12k::reo::Error::RingFull
+                                | wireless_ath12k::reo::Error::SlotBusy
+                        )
+                    ) =>
+                {
+                    Ok(false)
+                }
+                Err(_) => Err(EIO),
+            }
+        })
+    }
+
     /// Prepare an original skb against the live firmware VDEV and immutable
     /// boot-scoped TCL bank. The caller has reserved its shared MAC receipt
     /// and retains its exact RF/key/sequence ownership through publication.
@@ -672,6 +741,10 @@ pub(super) struct Drained<'a, P: htc::Protocol> {
 impl<P: htc::Protocol> Drained<'_, P> {
     pub(super) fn boot(&self) -> BootIdentity {
         self.owner.boot()
+    }
+
+    pub(super) const fn quiesced(&self) -> &Quiesced {
+        self.proof
     }
 
     pub(super) fn matches(&self, owner: &Owner<P>) -> bool {
@@ -1331,6 +1404,7 @@ impl<P: htc::Protocol> Owner<P> {
         } = &mut *state;
         let dp = datapath.as_deref_mut().ok_or(EINVAL)?;
         f(Runtime {
+            resources: &self.0.resources,
             controller,
             hif: hif.as_ref().ok_or(EINVAL)?,
             radio: dp

@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! One contiguous REO allocation per single-link peer.
+//!
+//! Each of the 17 queue references has its own retirement identity,
+//! but the underlying DMA storage is released only after every queue
+//! has completed deletion and all cache-line invalidations.
+
+use core::{mem::ManuallyDrop, num::NonZeroU64};
+
+use crate::{
+    peer::{LinkId, Registry, Resolved},
+    platform_lifecycle::Quiesced,
+    reo::{self, Allocation, AllocationId, Queue, Reference, State, Tid},
+    reo_descriptor::{Initial, LINE_BYTES, QOS_BYTES},
+    reo_lookup,
+    srng::{Slot, SourceIo},
+    srng_hw::DmaRegion,
+    transport::BootIdentity,
+};
+
+/// All `QoS` queues and the separate non-QoS queue.
+pub const COUNT: usize = 17;
+/// Complete contiguous DMA extent; every descriptor starts on a cache line.
+pub const BYTES: u32 = 16 * QOS_BYTES + LINE_BYTES;
+const ALL: u32 = (1 << COUNT) - 1;
+
+/// Error in peer arena preparation or ownership transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Storage, region, or queue-reference geometry is invalid.
+    Geometry,
+    /// Firmware peer is no longer the original mapped incarnation.
+    Peer,
+    /// Allocation identities would wrap.
+    Serial,
+    /// The arena is closed, faulted or in an incompatible phase.
+    State,
+    /// Original command ticket is not owned by this arena.
+    Completion(reo::Error),
+}
+
+/// Failure of a reference publication or removal.
+#[derive(Debug)]
+pub enum Failure<E> {
+    /// No backend operation occurred.
+    State(Error),
+    /// Backend failed; the arena is retained until group quiescence.
+    Backend(E),
+}
+
+/// Exclusive allocation identity generator for one boot's lookup owner.
+#[derive(Debug)]
+pub struct Serials {
+    boot: BootIdentity,
+    last: u64,
+}
+
+impl Serials {
+    /// Start the original device's queue allocation namespace once.
+    #[must_use = "retain for every queue allocation in this device boot"]
+    pub const fn new(boot: BootIdentity) -> Self {
+        Self { boot, last: 0 }
+    }
+}
+
+/// Byte offset of one descriptor within the complete peer allocation.
+#[must_use = "use the same offset for initialization and lookup"]
+pub const fn offset(tid: Tid) -> u32 {
+    tid.get() as u32 * QOS_BYTES
+}
+
+/// Iterate over the complete initial unaggregated peer allocation.
+pub fn words() -> impl Iterator<Item = u32> {
+    (0..=16)
+        .filter_map(Tid::new)
+        .flat_map(|tid| Initial::unaggregated(tid).words())
+}
+
+#[derive(Debug)]
+enum Memory<T> {
+    Private(T),
+    Exposed(ManuallyDrop<T>),
+}
+
+impl<T> Memory<T> {
+    fn expose(self) -> Self {
+        match self {
+            Self::Private(owner) => Self::Exposed(ManuallyDrop::new(owner)),
+            exposed @ Self::Exposed(_) => exposed,
+        }
+    }
+
+    fn reclaim(self) -> T {
+        match self {
+            Self::Private(owner) => owner,
+            Self::Exposed(owner) => ManuallyDrop::into_inner(owner),
+        }
+    }
+}
+
+/// Caller-allocated slot storage, one queue per traffic identifier.
+pub type QueueSlot = Option<Queue<()>>;
+
+/// Compact proof of a fully installed, original peer arena. References
+/// must still be checked against the live lookup before admitting traffic.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ready {
+    peer: Resolved,
+    first: Reference,
+}
+
+impl Ready {
+    /// Verify the original peer and every current hardware queue reference.
+    ///
+    /// # Errors
+    /// The peer changed or any queue no longer belongs to the original arena.
+    pub fn validate(
+        self,
+        registry: &Registry<'_>,
+        mut reference: impl FnMut(reo::Peer, Tid) -> Option<Reference>,
+    ) -> Result<(), Error> {
+        if registry.mapped_link(self.peer.link).ok() != Some(self.peer)
+            || registry
+                .snapshot(self.peer.link)
+                .map_err(|_| Error::Peer)?
+                .busy
+        {
+            return Err(Error::Peer);
+        }
+        for tid in (0..=16).filter_map(Tid::new) {
+            let serial = self
+                .first
+                .id
+                .serial
+                .checked_add(u64::from(tid.get()))
+                .ok_or(Error::Serial)?;
+            let expected = Reference {
+                id: AllocationId {
+                    boot: self.peer.boot,
+                    serial,
+                },
+                address: self.first.address + u64::from(offset(tid)),
+            };
+            if reference(reo::Peer::Link(self.peer.peer.peer), tid) != Some(expected) {
+                return Err(Error::State);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Retain all original queue identities and one DMA allocation.
+#[must_use = "retain the arena through every queue's retirement or the original fence"]
+#[derive(Debug)]
+pub struct Arena<T, S> {
+    peer: Resolved,
+    memory: Option<Memory<T>>,
+    slots: S,
+    installed: u32,
+    closing: bool,
+    faulted: bool,
+}
+
+impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
+    /// Bind an already initialized, private DMA allocation to the exact
+    /// firmware map. Allocation serials are consumed atomically.
+    ///
+    /// # Errors
+    /// Invalid region, storage or peer; the input remains owned by caller.
+    pub fn new(
+        registry: &Registry<'_>,
+        link: LinkId,
+        region: DmaRegion,
+        serials: &mut Serials,
+        input: &mut Option<(T, S)>,
+    ) -> Result<Self, Error> {
+        let peer = registry.mapped_link(link).map_err(|_| Error::Peer)?;
+        let snapshot = registry.snapshot(link).map_err(|_| Error::Peer)?;
+        if peer.boot != serials.boot || peer.mld.is_some() || snapshot.busy {
+            return Err(Error::Peer);
+        }
+        let (_, slots) = input.as_mut().ok_or(Error::Geometry)?;
+        if peer.peer.peer >= reo_lookup::PEERS
+            || region.address() == 0
+            || !region.address().is_multiple_of(u64::from(LINE_BYTES))
+            || region.bytes() != BYTES
+            || slots.as_ref().len() != COUNT
+            || slots.as_ref().iter().any(Option::is_some)
+        {
+            return Err(Error::Geometry);
+        }
+        let end = serials
+            .last
+            .checked_add(COUNT as u64)
+            .ok_or(Error::Serial)?;
+        for (index, slot) in slots.as_mut().iter_mut().enumerate() {
+            let allocation = (|| {
+                let tid = u8::try_from(index)
+                    .ok()
+                    .and_then(Tid::new)
+                    .ok_or(Error::Geometry)?;
+                let serial = NonZeroU64::new(serials.last + u64::from(tid.get()) + 1)
+                    .ok_or(Error::Serial)?;
+                Allocation::new(
+                    AllocationId {
+                        boot: peer.boot,
+                        serial,
+                    },
+                    region.address() + u64::from(offset(tid)),
+                    Initial::unaggregated(tid).bytes(),
+                    reo::Peer::Link(peer.peer.peer),
+                    tid,
+                )
+                .map_err(|_| Error::Geometry)
+            })();
+            match allocation {
+                Ok(allocation) => *slot = Some(Queue::new(allocation, ())),
+                Err(error) => {
+                    slots.as_mut().fill_with(|| None);
+                    return Err(error);
+                }
+            }
+        }
+        let (owner, slots) = input.take().ok_or(Error::Geometry)?;
+        serials.last = end;
+        Ok(Self {
+            peer,
+            memory: Some(Memory::Private(owner)),
+            slots,
+            installed: 0,
+            closing: false,
+            faulted: false,
+        })
+    }
+
+    /// The exact original peer, including station, link and boot generations.
+    #[must_use = "associate all queue users with this peer incarnation"]
+    pub const fn peer(&self) -> Resolved {
+        self.peer
+    }
+
+    fn check(&self, registry: &Registry<'_>) -> Result<(), Error> {
+        if self.closing || self.faulted {
+            return Err(Error::State);
+        }
+        if registry.mapped_link(self.peer.link).ok() != Some(self.peer)
+            || registry
+                .snapshot(self.peer.link)
+                .map_err(|_| Error::Peer)?
+                .busy
+        {
+            return Err(Error::Peer);
+        }
+        Ok(())
+    }
+
+    /// Publish one original queue. Record DMA exposure before the backend
+    /// can modify the table. On uncertain failure, preserve all storage.
+    ///
+    /// # Errors
+    /// Stale peer, invalid state or failed lookup publication.
+    pub fn install_next<E>(
+        &mut self,
+        registry: &Registry<'_>,
+        install: impl FnOnce(&Queue<()>) -> Result<(), E>,
+    ) -> Result<bool, Failure<E>> {
+        self.check(registry).map_err(Failure::State)?;
+        let Some((index, queue)) = self
+            .slots
+            .as_ref()
+            .iter()
+            .enumerate()
+            .find_map(|(i, slot)| (self.installed & (1 << i) == 0).then_some((i, slot.as_ref()?)))
+        else {
+            return Ok(false);
+        };
+        self.memory = Some(
+            self.memory
+                .take()
+                .ok_or(Failure::State(Error::State))?
+                .expose(),
+        );
+        self.faulted = true;
+        install(queue).map_err(Failure::Backend)?;
+        self.installed |= 1 << index;
+        self.faulted = false;
+        Ok(true)
+    }
+
+    /// Capture the original arena's complete installation identity.
+    ///
+    /// # Errors
+    /// The arena is incomplete, closed, faulted or has nonlive queues.
+    pub fn witness(&self) -> Result<Ready, Error> {
+        if self.closing
+            || self.faulted
+            || self.installed != ALL
+            || self.slots.as_ref().iter().any(|slot| {
+                slot.as_ref()
+                    .is_none_or(|queue| queue.state() != State::Live)
+            })
+        {
+            return Err(Error::State);
+        }
+        let first = self
+            .slots
+            .as_ref()
+            .first()
+            .and_then(Option::as_ref)
+            .ok_or(Error::State)?;
+        Ok(Ready {
+            peer: self.peer,
+            first: Reference::from_allocation(first.allocation()),
+        })
+    }
+
+    /// Verify every live reference immediately before peer admission.
+    ///
+    /// # Errors
+    /// Stale peer or incomplete/changed hardware lookup ownership.
+    pub fn ready(
+        &self,
+        registry: &Registry<'_>,
+        reference: impl FnMut(reo::Peer, Tid) -> Option<Reference>,
+    ) -> Result<(), Error> {
+        self.witness()?.validate(registry, reference)
+    }
+
+    /// Access one installed queue for the original peer's receive and replay
+    /// ownership. The caller serializes with admission and key operations.
+    #[must_use = "use only the original installed queue"]
+    pub fn queue(&self, tid: Tid) -> Option<&Queue<()>> {
+        if self.closing || self.faulted || self.installed & (1 << tid.get()) == 0 {
+            return None;
+        }
+        self.slots.as_ref()[usize::from(tid.get())].as_ref()
+    }
+
+    /// Borrow an installed queue during an actual serialized key transition.
+    pub fn queue_mut(&mut self, tid: Tid) -> Option<&mut Queue<()>> {
+        if self.closing || self.faulted || self.installed & (1 << tid.get()) == 0 {
+            return None;
+        }
+        self.slots.as_mut()[usize::from(tid.get())].as_mut()
+    }
+
+    /// Close after upper admission and all packet/key users have drained.
+    /// Never-published descriptors require no hardware retirement.
+    pub fn close(&mut self) {
+        self.closing = true;
+        for (index, slot) in self.slots.as_mut().iter_mut().enumerate() {
+            if self.installed & (1 << index) == 0 {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Remove one original reference, after closing upper admission.
+    ///
+    /// # Errors
+    /// Not closed, faulted, or failed lookup removal.
+    pub fn detach_next<E>(
+        &mut self,
+        now_ms: u64,
+        unlink: impl FnOnce(Allocation) -> Result<(), E>,
+    ) -> Result<bool, Failure<E>> {
+        if !self.closing || self.faulted {
+            return Err(Failure::State(Error::State));
+        }
+        let Some(queue) = self
+            .slots
+            .as_mut()
+            .iter_mut()
+            .flatten()
+            .find(|queue| matches!(queue.state(), State::Live | State::ReplayFaulted))
+        else {
+            return Ok(false);
+        };
+        self.faulted = true;
+        queue.detach(now_ms, unlink).map_err(|error| match error {
+            reo::QueueStageError::State(_) => Failure::State(Error::State),
+            reo::QueueStageError::Submit(error) => Failure::Backend(error),
+        })?;
+        self.faulted = false;
+        Ok(true)
+    }
+
+    /// Stage and publish the next eligible retirement command on its
+    /// original ring. Every successful stage is published before return.
+    ///
+    /// # Errors
+    /// Wrong phase, ring space, encoding or descriptor access failure.
+    pub fn advance<B: SourceIo, P: reo::PendingStorage<reo::Ticket>, E>(
+        &mut self,
+        ring: &mut reo::CommandRing<B, reo::Ticket, P>,
+        now_ns: u64,
+        mut write: impl FnMut(&mut B, Slot, &[u8; crate::reo_wire::COMMAND_BYTES]) -> Result<(), E>,
+    ) -> Result<bool, reo::QueueSubmitError<E>> {
+        if !self.closing || self.faulted {
+            return Err(reo::QueueStageError::State(reo::Error::WrongState));
+        }
+        ring.refresh().map_err(reo::QueueStageError::State)?;
+        for queue in self.slots.as_mut().iter_mut().flatten() {
+            if ring.stage_queue(queue, now_ns, &mut write)? {
+                ring.publish();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Apply a real correlated completion. Only a fully reclaimed queue
+    /// relinquishes its slot; an unsuccessful flush retains the allocation.
+    ///
+    /// # Errors
+    /// Foreign allocation or wrong attempt/state.
+    pub fn complete(
+        &mut self,
+        completion: &reo::Completion<reo::Ticket>,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        let slot = self
+            .slots
+            .as_mut()
+            .iter_mut()
+            .find(|slot| {
+                slot.as_ref()
+                    .is_some_and(|queue| queue.allocation().id() == completion.owner.allocation())
+            })
+            .ok_or(Error::Completion(reo::Error::WrongTicket))?;
+        let queue = slot.as_mut().ok_or(Error::State)?;
+        queue
+            .apply_completion(completion, now_ms)
+            .map_err(Error::Completion)?;
+        if queue.state() == State::Reclaimable {
+            *slot = None;
+        }
+        Ok(())
+    }
+
+    /// Whether all queue owners are retired without requiring a reset.
+    #[must_use = "do not free shared DMA while any queue remains"]
+    pub fn drained(&self) -> bool {
+        self.closing && !self.faulted && self.slots.as_ref().iter().all(Option::is_none)
+    }
+
+    /// Recover the original memory only after all queues have retired.
+    pub fn reclaim(&mut self) -> Option<T> {
+        if !self.drained() {
+            return None;
+        }
+        self.memory.take().map(Memory::reclaim)
+    }
+
+    /// Recover the allocation after actual physical group quiescence.
+    ///
+    /// # Errors
+    /// The fence does not cover the original boot.
+    pub fn reclaim_quiesced(&mut self, proof: &Quiesced) -> Result<Option<T>, Error> {
+        if !proof.contains(self.peer.boot) {
+            return Err(Error::Peer);
+        }
+        self.closing = true;
+        self.faulted = false;
+        self.slots.as_mut().fill_with(|| None);
+        Ok(self.memory.take().map(Memory::reclaim))
+    }
+}

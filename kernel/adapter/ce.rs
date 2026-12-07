@@ -23,7 +23,7 @@ use wireless_ath12k::{
     dp_hw, dp_idle, dp_lmac, dp_resources,
     mmio::{self, FixedWindows},
     platform_lifecycle::{GroupDrained, Quiesced},
-    reo, reo_lookup, rx_link, rx_owner, rx_reinject,
+    reo, reo_lookup, reo_peer, rx_link, rx_owner, rx_reinject,
     srng_hw::{self, DmaRegion, Register, Space},
     transport::BootIdentity,
     wmi_init,
@@ -337,6 +337,7 @@ impl DatapathStorage {
         let lookup = KBox::new(
             LookupStorage {
                 boot: init.boot(),
+                serials: reo_peer::Serials::new(init.boot()),
                 allocations: [const { None }; reo_lookup::TABLES],
                 entries: None,
                 owner: None,
@@ -539,10 +540,28 @@ impl AsMut<[Option<reo_lookup::Entry>]> for LookupEntries {
     }
 }
 
+/// CPU metadata for one contiguous peer REO allocation.
+pub(crate) struct ReoSlots(KVVec<reo_peer::QueueSlot>);
+
+impl AsRef<[reo_peer::QueueSlot]> for ReoSlots {
+    fn as_ref(&self) -> &[reo_peer::QueueSlot] {
+        self.0.as_slice()
+    }
+}
+
+impl AsMut<[reo_peer::QueueSlot]> for ReoSlots {
+    fn as_mut(&mut self) -> &mut [reo_peer::QueueSlot] {
+        self.0.as_mut_slice()
+    }
+}
+
+pub(crate) type ReoArena = reo_peer::Arena<Prepared, ReoSlots>;
+
 /// The two coherent REO lookup tables and their boot-bound queue identities.
 /// The platform serializes these operations with peer/queue admission.
 pub(crate) struct LookupStorage {
     boot: BootIdentity,
+    serials: reo_peer::Serials,
     allocations: [Option<Armed>; reo_lookup::TABLES],
     entries: Option<LookupEntries>,
     owner: Option<reo_lookup::Owner<LookupEntries>>,
@@ -578,6 +597,97 @@ impl LookupStorage {
 
     pub(crate) fn owner(&self) -> Option<&reo_lookup::Owner<LookupEntries>> {
         self.owner.as_ref()
+    }
+
+    /// Allocate and initialize the whole peer arena in process context,
+    /// before entering group peer serialization.
+    pub(crate) fn prepare_peer_memory(
+        &self,
+        device: &Device<Bound>,
+    ) -> Result<(Prepared, ReoSlots)> {
+        let memory = Prepared::allocate(device, self.boot, reo_peer::BYTES)?;
+        for (index, word) in reo_peer::words().enumerate() {
+            kernel::dma_write!(&memory.allocation, index, = word.to_le())?;
+        }
+        let mut slots = KVVec::with_capacity(reo_peer::COUNT, GFP_KERNEL)?;
+        for _ in 0..reo_peer::COUNT {
+            slots.push(None, GFP_KERNEL)?;
+        }
+        Ok((memory, ReoSlots(slots)))
+    }
+
+    /// Bind the prepared allocation to the original mapped peer, with no
+    /// allocation or sleeping access inside group ingress serialization.
+    pub(crate) fn bind_peer(
+        &mut self,
+        peers: &wireless_ath12k::peer::Registry<'_>,
+        link: wireless_ath12k::peer::LinkId,
+        input: &mut Option<(Prepared, ReoSlots)>,
+    ) -> Result<ReoArena> {
+        let memory = &input.as_ref().ok_or(EINVAL)?.0;
+        if memory.boot != self.boot {
+            return Err(EINVAL);
+        }
+        reo_peer::Arena::new(peers, link, memory.region(), &mut self.serials, input)
+            .map_err(|_| EINVAL)
+    }
+
+    pub(crate) fn install_peer(
+        &mut self,
+        peers: &wireless_ath12k::peer::Registry<'_>,
+        arena: &mut ReoArena,
+        mapping: &Mapping,
+    ) -> Result<bool> {
+        arena
+            .install_next(peers, |queue| self.install(queue, mapping))
+            .map_err(|_| EIO)
+    }
+
+    pub(crate) fn ready_peer(
+        &self,
+        peers: &wireless_ath12k::peer::Registry<'_>,
+        arena: &ReoArena,
+    ) -> Result {
+        let lookup = self.owner.as_ref().ok_or(ENODEV)?;
+        arena
+            .ready(peers, |peer, tid| {
+                lookup.reference(peer, tid).ok().flatten()
+            })
+            .map_err(|_| EBUSY)
+    }
+
+    pub(crate) fn validate_peer(
+        &self,
+        peers: &wireless_ath12k::peer::Registry<'_>,
+        ready: reo_peer::Ready,
+    ) -> Result {
+        let lookup = self.owner.as_ref().ok_or(ENODEV)?;
+        ready
+            .validate(peers, |peer, tid| {
+                lookup.reference(peer, tid).ok().flatten()
+            })
+            .map_err(|_| EBUSY)
+    }
+
+    pub(crate) fn detach_peer(
+        &mut self,
+        arena: &mut ReoArena,
+        now_ms: u64,
+        mapping: &Mapping,
+    ) -> Result<bool> {
+        if mapping.boot != self.boot || arena.peer().boot != self.boot {
+            return Err(EINVAL);
+        }
+        let lookup = self.owner.as_mut().ok_or(ENODEV)?;
+        let mut io = Initializer {
+            mapping,
+            allocations: &self.allocations,
+        };
+        arena
+            .detach_next(now_ms, |allocation| {
+                lookup.unlink(allocation, &mut io).map(|_| ())
+            })
+            .map_err(|_| EIO)
     }
 
     /// The caller retains the queue owner before publication. An I/O error
