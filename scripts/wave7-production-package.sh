@@ -50,10 +50,23 @@ selected_profile() {
         fail 'managed compiler wrapper required'
     for pkg in "$package" iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
         ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd \
-        kmod-qrtr-mhi kmod-mhi-bus; do
+        kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac; do
         rg -Fxq "CONFIG_PACKAGE_$pkg=y" "$config" || fail "missing built-in image package $pkg"
     done
     reject_match '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211|qcom-qmi-helpers|wireless-redox-qualification)=[ym]$' "$config"
+}
+
+# These are the actual synchronous transform/provider prerequisites of
+# kernel/probe/crypto_helper.c on the Wave7 kernel. CMAC is a separate
+# dynamically allocated provider, unlike the built-in CCM/GCM and ARC4.
+check_kernel_crypto() {
+    local config=$1 feature
+    for feature in CRYPTO_AEAD CRYPTO_HASH CRYPTO_MANAGER CRYPTO_AES CRYPTO_CTR \
+        CRYPTO_CCM CRYPTO_GCM CRYPTO_GHASH CRYPTO_LIB_AES CRYPTO_LIB_ARC4 \
+        CRYPTO_LIB_GF128MUL CRC32; do
+        rg -Fxq "CONFIG_$feature=y" "$config" || fail "missing built-in $feature"
+    done
+    rg -qx 'CONFIG_CRYPTO_CMAC=[ym]' "$config" || fail 'missing CMAC provider'
 }
 
 # Both the package and the extracted image must carry exactly the same policy.
@@ -100,6 +113,7 @@ main() (
     test -x "$apk" && test -f "$boot" && test -f "$audit"
     selected_profile "$config" "$package_name"
     rg -Fxq CONFIG_RUST=y "$kernel/.config"
+    check_kernel_crypto "$kernel/.config"
     reject_match '^CONFIG_(CFG80211|MAC80211)=[ym]$' "$kernel/.config"
     test -s "$kernel/Module.symvers"
     test -s "$kernel/.vermagic"
@@ -122,6 +136,7 @@ main() (
     work=$(mktemp -d "$scratch/native-wave7-production.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 1' HUP INT TERM
+    git -C "$tree" diff --quiet HEAD -- || fail 'OpenWrt tracked source differs from recorded revision'
     owrt_revision=$(git -C "$tree" rev-parse HEAD)
     sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" \
         "$kernel/.vermagic" "$recipe" "$inventory" "$archive" "$package" "$rebuilt" > "$work/inputs.sha256"
@@ -145,6 +160,8 @@ main() (
 
     arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$config")
     test -n "$arch"
+    # apk-tools 3.0.5 default output is ADBd (default-level DEFLATE).
+    test "$(head -c 4 "$package")" = ADBd || fail "unexpected production APK compression format"
     "$apk" adbdump "$package" > "$work/metadata"
     test "$(apk_field name "$work/metadata")" = "$package_name"
     test "$(apk_field arch "$work/metadata")" = "$arch"
@@ -175,8 +192,8 @@ main() (
         rg -Fxq "!kmod-$legacy" "$work/depends" || fail "missing ABI conflict: $legacy"
     done
     reject_match '^kmod-(ath12k|ath|cfg80211|mac80211|qcom-qmi-helpers|wireless-redox-qualification)([-0-9=~<>]|$)' "$work/depends"
-    for transport in qrtr-smd qrtr-mhi; do
-        rg -q "^kmod-$transport([-=~<>]|$)" "$work/depends" || fail "missing explicit $transport dependency"
+    for dependency in qrtr-smd qrtr-mhi crypto-cmac; do
+        rg -q "^kmod-$dependency([-=~<>]|$)" "$work/depends" || fail "missing explicit $dependency dependency"
     done
     reject_match '^kmod-(ath12k|ath|cfg80211|mac80211|wireless-redox-qualification)([-0-9=~<>]|$)' "$work/provides"
 
@@ -204,6 +221,14 @@ main() (
 
     check_policy "$boot" "$work/files" "$module" "$layout"
     check_policy "$boot" "$root" "$module" "$layout"
+    cmp -s "$boot" "$root/lib/functions/wave7-native-radio.sh" || fail 'image boot policy implementation differs from source'
+    for path in lib/preinit/05_wave7_firstboot_watchdog etc/init.d/wave7-firstboot-failsafe; do
+        cmp -s "$tree/target/linux/qualcommbe/ipq53xx/base-files/$path" "$root/$path" || fail "image boot owner differs from source: $path"
+    done
+    if rg -Fxq 'CONFIG_CRYPTO_CMAC=m' "$kernel/.config"; then
+        test -f "$root/lib/modules/$release/cmac.ko" || fail 'missing modular CMAC provider'
+        modinfo -F alias "$root/lib/modules/$release/cmac.ko" | rg -Fxq crypto-cmac
+    fi
     installed="$root/lib/modules/$release/$module.ko"
     test -f "$installed" && test ! -L "$installed"
     cmp -s "$binary" "$installed" || fail 'image module differs from qualified APK'
@@ -216,7 +241,7 @@ main() (
     installed_pkg "$package_name=$version" || fail 'production APK version absent from image'
     for pkg in iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
         ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd \
-        kmod-qrtr-mhi kmod-mhi-bus; do
+        kmod-qrtr-mhi kmod-mhi-bus kmod-crypto-cmac; do
         installed_pkg "$pkg" || fail "image missing $pkg"
     done
     for pkg in kmod-ath12k kmod-ath kmod-cfg80211 kmod-mac80211 \
@@ -240,9 +265,11 @@ main() (
     modinfo "$binary"
     llvm-size "$binary"
     stat -c '%s bytes %n' "$package" "$binary"
+    printf "APK compression: ADBd (DEFLATE default level)\n"
     sha256sum "$binary" "$installed" "$root/etc/wave7/native-radio-policy"
     sha256sum -c "$work/inputs.sha256"
     test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
+    git -C "$tree" diff --quiet HEAD -- || fail 'OpenWrt tracked source changed during qualification'
     printf 'OpenWrt %s; wireless-redox %s; policy %s %s\n' \
         "$owrt_revision" "$source_revision" "$module" "$layout"
     echo 'WAVE7 PRODUCTION APK AND IMAGE ROOT PASS (no physical radio test)'
