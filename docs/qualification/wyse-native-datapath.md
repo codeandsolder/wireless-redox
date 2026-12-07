@@ -83,3 +83,11 @@ above. Do not paper over this with placeholder callbacks.
 #359 serial job 163 remains gated by #353 exact-target qualification,
 which is blocked by sccache-deduplicated #1089. No physical target was
 changed and no RF result is claimed.
+
+The combined nonbinding diagnostic module also compiles and links with
+archived #360 be55548, queued #359 0eaf194, and #361 edc84b3. The merge
+has no source conflicts. Stack gate passes: 1503 adapter functions, maximum
+2016 bytes; 310 MT7925 functions, maximum 1072 bytes; 446 mac80211 functions,
+maximum 1744 bytes. This isolates the remaining production integration
+failure to the concrete control-host handoff rather than the shared
+datapath compilation.
