@@ -413,7 +413,8 @@ fn authorized_receive(
             let identity = keys.epoch(0).ok_or("live key")?.identity();
             let pn = PacketNumber::new(1).ok_or("PN")?;
             let replay = checked(keys.preflight(identity, Traffic::NonQos, &[pn]))?;
-            checked(keys.commit_authenticated(replay))?;
+            let proof = checked(keys.commit_authenticated(replay))?;
+            checked(keys.check_proof(&proof))?;
             assert!(matches!(
                 checked(scope.deliver(frame(MAC, 0x0800), true))?,
                 Delivery::Ethernet(header) if header.destination == MAC
