@@ -180,7 +180,7 @@ fn terminal_routing_retains_original_owner_on_missing_or_private_device() -> Tes
     let (mut inv, mut router) = init()?;
     let mut reg = inv.registry();
     let radio = nz(2)?;
-    let id = check(router.reserve(&mut reg, NS, Profile(radio), Device::new(radio)))?;
+    let id = check(router.reserve(&mut reg, NS, Profile(radio, None), Device::new(radio)))?;
     let packet = Box::new([1u8, 2, 3]);
     let allocation = core::ptr::from_ref(packet.as_ref());
     let rejected = router
