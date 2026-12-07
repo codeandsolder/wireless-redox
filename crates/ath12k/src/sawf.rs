@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Qualcomm service-aware Wi-Fi class and peer-latency wire projections.
+//!
+//! The shared MAC service-policy authority owns admission, accepted contracts,
+//! and actual terminal observations. Class tables are SoC-wide, queue maps are
+//! peer-wide, and uplink latency changes are relative, not idempotent writes.
+//! The existing transport and peer owners serialize these operations.
+
+use crate::{
+    peer::{self, Registry, Resolved},
+    transport::BootIdentity,
+    wmi::Services,
+};
+use core::num::{NonZeroU32, NonZeroU64};
+use wireless_ieee80211::qos::Tid;
+use wireless_mac80211::{
+    service_policy::{Contract, Delegation, EntryView, Phase},
+    tx_scheduler::Ac,
+};
+
+/// WMI command including its fixed service-class TLV.
+pub const CLASS_BYTES: usize = 64;
+/// WMI command including its fixed disable-class TLV.
+pub const DISABLE_BYTES: usize = 12;
+/// Complete single-peer uplink latency WMI command.
+pub const LATENCY_BYTES: usize = 52;
+/// Raw WMI service bitmap ID for VDEV latency configuration.
+pub const VDEV_LATENCY_SERVICE: u16 = 135;
+/// Stock firmware class-rate field limit.
+pub const MAX_RATE: u32 = 10_485_760;
+/// Stock class burst byte limit.
+pub const MAX_BURST: u32 = 16_777_216;
+/// Stock class time/loss field limit.
+pub const MAX_TIME: u32 = 10_000;
+
+/// Rejected wire projection or ownership binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Unsupported or unqualified feature.
+    Unsupported,
+    /// Invalid class or unrepresentable target.
+    Field,
+    /// Foreign or retired association or boot.
+    Identity,
+    /// Shared policy does not own this programming operation.
+    Policy,
+    /// Output storage or message limit is insufficient.
+    Length,
+    /// Malformed, duplicate, or inconsistent report records.
+    Report,
+    /// Existing peer registry rejected the original lookup.
+    Peer(peer::Error),
+}
+
+impl From<peer::Error> for Error {
+    fn from(error: peer::Error) -> Self {
+        Self::Peer(error)
+    }
+}
+
+/// Nonzero shared service class ID; the firmware namespace is zero-based.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClassId(NonZeroU32);
+
+impl ClassId {
+    /// Validate the complete 128-entry firmware namespace.
+    #[must_use = "retain only representable firmware classes"]
+    pub const fn new(id: NonZeroU32) -> Option<Self> {
+        if id.get() <= 128 {
+            Some(Self(id))
+        } else {
+            None
+        }
+    }
+
+    /// The nonzero identity used in shared service policy.
+    #[must_use = "join the original shared delegation"]
+    pub const fn shared(self) -> NonZeroU32 {
+        self.0
+    }
+
+    /// The corresponding zero-based firmware index.
+    #[must_use = "do not send a one-based ID to firmware"]
+    pub const fn wire(self) -> u32 {
+        self.0.get() - 1
+    }
+}
+
+/// Qualified field scales for an explicit firmware image/boot.
+///
+/// Static field layout is not evidence that a running image implements this
+/// feature or interprets a particular rate unit. The platform owner supplies
+/// these scales after qualification; there is no guessed default.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Units {
+    /// Payload bits per second represented by one class rate unit.
+    pub class_rate_bps: NonZeroU32,
+    /// Microseconds represented by one per-peer latency interval unit.
+    pub peer_interval_us: NonZeroU32,
+    /// Microseconds represented by one per-peer delay unit.
+    pub peer_delay_us: NonZeroU32,
+    /// Payload bits per second represented by one peer throughput unit.
+    pub peer_rate_bps: NonZeroU32,
+    /// Maximum burst supported by the qualified firmware storage path.
+    pub peer_burst_max: NonZeroU32,
+}
+
+/// Per-boot qualification supplied by the existing firmware owner.
+///
+/// Each boolean requires independent positive qualification. The firmware
+/// class-table and HTT queue-map capability IDs are not established by the
+/// stock VDEV-latency service bit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Qualification {
+    /// Original firmware boot.
+    pub boot: BootIdentity,
+    /// Stock-compatible class create/disable layout and feature enabled.
+    pub classes: bool,
+    /// Stock-compatible default-queue mapping and report layout.
+    pub queues: bool,
+    /// Stock-compatible peer uplink SCS latency layout and feature enabled.
+    pub peer_latency: bool,
+    /// Qualified field scales for this image.
+    pub units: Units,
+}
+
+impl Qualification {
+    /// Whether the separate VDEV latency service is advertised.
+    #[must_use = "do not infer the SAWF service class capability from this bit"]
+    pub fn vdev_latency_advertised(services: &Services) -> bool {
+        services.contains(VDEV_LATENCY_SERVICE)
+    }
+}
+
+/// Exact original association selected by the existing shared routing owner.
+///
+/// Shared interface/peer incarnations may not be the same namespace as the
+/// firmware registry. The owner joins them once during association and
+/// retains this binding with the original operation until terminal handling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Binding {
+    /// Original live link selected for programming.
+    pub route: Resolved,
+    /// Original shared service-policy interface incarnation.
+    pub interface: NonZeroU64,
+    /// Original shared service-policy peer incarnation.
+    pub peer: NonZeroU64,
+}
+
+impl Binding {
+    fn check(
+        self,
+        qualification: Qualification,
+        registry: &Registry<'_>,
+        entry: EntryView,
+    ) -> Result<ClassId, Error> {
+        if qualification.boot != self.route.boot
+            || registry.live_link(self.route.link)? != self.route
+            || !registry.associated(self.route.link)?
+            || entry.flow.interface != self.interface
+            || entry.flow.peer != self.peer
+        {
+            return Err(Error::Identity);
+        }
+        let Delegation::Firmware { class } = entry.delegation else {
+            return Err(Error::Policy);
+        };
+        if entry.flow.tid.get() >= 8 {
+            return Err(Error::Field);
+        }
+        ClassId::new(class).ok_or(Error::Field)
+    }
+}
+
+/// Optional class-only fields not owned by shared per-flow admission.
+///
+/// None follows the stock wire's field-specific unset representation.
+/// Rate fields are already in the explicitly qualified wire units.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Extras {
+    /// Optional maximum rate in qualified class units.
+    pub maximum_rate: Option<NonZeroU32>,
+    /// Optional lifetime in milliseconds, independent of the queue-age goal.
+    pub lifetime_ms: Option<NonZeroU32>,
+    /// Optional firmware scheduler priority (0..=127).
+    pub priority: Option<u8>,
+    /// Maximum loss field in the stock wire's native units.
+    pub loss: u32,
+    /// Qualified four-bit disabled-scheduler mask.
+    pub disabled_schedulers: u8,
+}
+
+fn scale_exact(value: u64, unit: NonZeroU32) -> Result<u32, Error> {
+    let divisor = u64::from(unit.get());
+    if !value.is_multiple_of(divisor) {
+        return Err(Error::Field);
+    }
+    u32::try_from(value / divisor).map_err(|_| Error::Field)
+}
+
+fn time_ms(value: Option<NonZeroU32>) -> Result<u32, Error> {
+    value.map_or(Ok(u32::MAX), |value| {
+        if !value.get().is_multiple_of(1000) || value.get() / 1000 > MAX_TIME {
+            Err(Error::Field)
+        } else {
+            Ok(value.get() / 1000)
+        }
+    })
+}
+
+fn write_words(words: &[u32], limit: usize, out: &mut [u8]) -> Result<usize, Error> {
+    let bytes = words.len() * 4;
+    if bytes > limit || bytes > out.len() {
+        return Err(Error::Length);
+    }
+    for (word, dest) in words.iter().zip(out[..bytes].as_chunks_mut::<4>().0) {
+        *dest = word.to_le_bytes();
+    }
+    Ok(bytes)
+}
+
+/// Validated class configuration projected from the existing admission owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Class {
+    id: ClassId,
+    tid: Tid,
+    contract: Contract,
+    words: [u32; CLASS_BYTES / 4],
+}
+
+impl Class {
+    /// Project the original installing service contract without stock host
+    /// rate inflation or heuristic TID reassignment.
+    ///
+    /// The caller reserves this SoC-global class exclusively or establishes
+    /// identical configuration for all consumers before programming.
+    ///
+    /// # Errors
+    /// Unqualified ABI, stale binding, wrong policy phase or field extent.
+    pub fn project(
+        qualification: Qualification,
+        registry: &Registry<'_>,
+        binding: Binding,
+        entry: EntryView,
+        extras: Extras,
+    ) -> Result<Self, Error> {
+        if !qualification.classes {
+            return Err(Error::Unsupported);
+        }
+        let id = binding.check(qualification, registry, entry)?;
+        if entry.phase != Phase::Installing {
+            return Err(Error::Policy);
+        }
+        // Stock PD2 treats index 0 specially and skips explicit TID
+        // assignment. It cannot establish an arbitrary per-TID contract.
+        if id.wire() == 0 {
+            return Err(Error::Unsupported);
+        }
+        let targets = entry.desired.targets();
+        let minimum_rate = scale_exact(targets.minimum_bps, qualification.units.class_rate_bps)?;
+        let maximum_rate = extras.maximum_rate.map_or(u32::MAX, NonZeroU32::get);
+        let burst = targets.burst_bytes.map_or(0, NonZeroU32::get);
+        let lifetime = extras.lifetime_ms.map_or(0, NonZeroU32::get);
+        if minimum_rate > MAX_RATE
+            || extras
+                .maximum_rate
+                .is_some_and(|max| max.get() > MAX_RATE || max.get() < minimum_rate)
+            || burst > MAX_BURST
+            || lifetime > MAX_TIME
+            || extras.priority.is_some_and(|priority| priority > 127)
+            || extras.loss > MAX_TIME
+            || extras.disabled_schedulers > 15
+        {
+            return Err(Error::Field);
+        }
+        let words = [
+            0x49001,
+            0x040a_0038,
+            id.wire(),
+            minimum_rate,
+            maximum_rate,
+            burst,
+            time_ms(targets.interval_us)?,
+            time_ms(targets.delay_us)?,
+            lifetime,
+            extras.priority.map_or(u32::MAX, u32::from),
+            u32::from(entry.flow.tid.get()),
+            extras.loss,
+            u32::from(extras.disabled_schedulers),
+            // Stock encoder does not initialize these newer extension
+            // fields. Explicitly select zero rather than leaking memory.
+            0,
+            0,
+            0,
+        ];
+        Ok(Self {
+            id,
+            tid: entry.flow.tid,
+            contract: entry.desired,
+            words,
+        })
+    }
+
+    /// Class identity of the desired firmware configuration.
+    #[must_use = "use the original class identity"]
+    pub const fn id(self) -> ClassId {
+        self.id
+    }
+
+    /// Original classified TID.
+    #[must_use = "preserve shared MAC classification"]
+    pub const fn tid(self) -> Tid {
+        self.tid
+    }
+
+    /// Desired traffic envelope, not accepted or observed performance.
+    #[must_use = "retain desired and accepted contracts separately"]
+    pub const fn requested(self) -> Contract {
+        self.contract
+    }
+
+    /// Encode the complete command atomically.
+    ///
+    /// # Errors
+    /// Output or negotiated message extent is insufficient.
+    pub fn encode(self, limit: usize, out: &mut [u8]) -> Result<usize, Error> {
+        write_words(&self.words, limit, out)
+    }
+}
+
+/// Disable a SoC-wide class after the existing class owner has retired every
+/// consumer. Removing one peer/TID is not permission to disable the class.
+///
+/// # Errors
+/// Unqualified class ABI or insufficient output/negotiated extent.
+pub fn disable(
+    qualification: Qualification,
+    class: ClassId,
+    limit: usize,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    if !qualification.classes {
+        return Err(Error::Unsupported);
+    }
+    write_words(&[0x49002, 0x040b_0004, class.wire()], limit, out)
+}
+
+/// Direction of the original relative uplink service change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delta {
+    /// Add one admitted service requirement.
+    Add,
+    /// Subtract the exact previously installed requirement.
+    Subtract,
+}
+
+/// Original relative uplink service command. Keep this value with the
+/// original admitted operation; a retry after uncertain publication could
+/// add or subtract twice. The caller must fence or reconcile instead.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerLatency {
+    words: [u32; LATENCY_BYTES / 4],
+}
+
+impl PeerLatency {
+    /// Project the actual admitted uplink service requirement.
+    ///
+    /// Add uses the desired installing envelope; subtract requires the
+    /// previously accepted envelope on the original removing entry. The
+    /// original owner must retain the exact add projection if firmware
+    /// acceptance is uncertain, and cannot invent a removal amount.
+    ///
+    /// # Errors
+    /// Unqualified feature/boot, stale association, invalid phase or units.
+    pub fn project(
+        qualification: Qualification,
+        registry: &Registry<'_>,
+        binding: Binding,
+        entry: EntryView,
+        delta: Delta,
+    ) -> Result<Self, Error> {
+        if !qualification.peer_latency {
+            return Err(Error::Unsupported);
+        }
+        binding.check(qualification, registry, entry)?;
+        let contract = match (delta, entry.phase) {
+            (Delta::Add, Phase::Installing) => entry.desired,
+            (Delta::Subtract, Phase::Removing) => entry.accepted.ok_or(Error::Policy)?,
+            _ => return Err(Error::Policy),
+        };
+        let targets = contract.targets();
+        let units = qualification.units;
+        let interval = scale_exact(
+            u64::from(targets.interval_us.map_or(0, NonZeroU32::get)),
+            units.peer_interval_us,
+        )?;
+        let delay = scale_exact(
+            u64::from(targets.delay_us.map_or(0, NonZeroU32::get)),
+            units.peer_delay_us,
+        )?;
+        let rate = scale_exact(targets.minimum_bps, units.peer_rate_bps)?;
+        let burst = targets.burst_bytes.map_or(0, NonZeroU32::get);
+        // Target latency paths retain delay and throughput as halfwords.
+        if delay > u32::from(u16::MAX)
+            || rate > u32::from(u16::MAX)
+            || burst > units.peer_burst_max.get()
+            || interval > u32::from(u16::MAX)
+        {
+            return Err(Error::Field);
+        }
+        let [a, b, c, d, e, f] = binding.route.spec.address;
+        let ac = match Ac::from_tid(entry.flow.tid) {
+            Ac::BestEffort => 0,
+            Ac::Background => 1,
+            Ac::Video => 2,
+            Ac::Voice => 3,
+        };
+        let change = match delta {
+            Delta::Add => 1,
+            Delta::Subtract => 2,
+        };
+        let flags =
+            u32::from(entry.flow.tid.get()) | (ac << 8) | (1 << 11) | (change << 12) | (1 << 20);
+        Ok(Self {
+            words: [
+                0x47002,
+                0x03b9_0004,
+                binding.route.spec.vif.radio.firmware_pdev,
+                0x0012_0024,
+                0x03ba_0020,
+                u32::from_le_bytes([a, b, c, d]),
+                u32::from_le_bytes([e, f, 0, 0]),
+                interval,
+                burst,
+                delay,
+                0,
+                rate,
+                flags,
+            ],
+        })
+    }
+
+    /// Encode a single relative change, including the WMI header.
+    ///
+    /// # Errors
+    /// Output or negotiated extent is insufficient.
+    pub fn encode(self, limit: usize, out: &mut [u8]) -> Result<usize, Error> {
+        write_words(&self.words, limit, out)
+    }
+}
+
+/// Default queue mapping command. Unlike shared policy, this command has
+/// peer-wide class semantics, not an arbitrary independent TID selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueueCommand {
+    /// Map the class to the firmware's default queues for the peer.
+    Map,
+    /// Unmap this exact class from the peer's default queues.
+    Unmap,
+    /// Query selected TIDs (bitmask 0..7), without changing mapping.
+    Report(u8),
+}
+
+/// Encode a default-queue operation against the original live peer.
+///
+/// The owner serializes peer-wide mapping and must retain the original
+/// operation across the report. An arbitrary firmware peer ID, broadcast
+/// unmap, or a stale peer slot is not accepted.
+///
+/// # Errors
+/// Unqualified queues, foreign association, wrong phase or short output.
+pub fn queue_command(
+    qualification: Qualification,
+    registry: &Registry<'_>,
+    binding: Binding,
+    entry: EntryView,
+    command: QueueCommand,
+    limit: usize,
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    if !qualification.queues {
+        return Err(Error::Unsupported);
+    }
+    let class = binding.check(qualification, registry, entry)?;
+    let peer = u32::from(binding.route.peer.peer) << 16;
+    match command {
+        QueueCommand::Map if entry.phase == Phase::Installing => {
+            write_words(&[peer | class.wire() << 8 | 0x1c], limit, out)
+        }
+        QueueCommand::Unmap if entry.phase == Phase::Removing => {
+            write_words(&[peer | class.wire() << 8 | 0x1d], limit, out)
+        }
+        QueueCommand::Report(mask) if mask != 0 => {
+            write_words(&[peer | u32::from(mask) << 8 | 0x1e, 0], limit, out)
+        }
+        _ => Err(Error::Policy),
+    }
+}
+
+/// A single observed default queue's service class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mapping {
+    /// Firmware reports its unmapped sentinel (0xff).
+    Unmapped,
+    /// Firmware reports a valid class index.
+    Mapped(ClassId),
+}
+
+/// Parsed default-queue map report. Missing TIDs are not reported as unmapped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Report {
+    peer: u16,
+    entries: [Option<Mapping>; 8],
+}
+
+impl Report {
+    /// Parse a complete stock HTT T2H 0x2d payload, without HTC framing.
+    ///
+    /// # Errors
+    /// Truncated, wrong message type, duplicate TID or invalid class/index.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let (words, tail) = bytes.as_chunks::<4>();
+        let [header, records @ ..] = words else {
+            return Err(Error::Length);
+        };
+        if !tail.is_empty() || header[0] != 0x2d || records.len() > 8 {
+            return Err(Error::Report);
+        }
+        let peer = u16::from_le_bytes([header[2], header[3]]);
+        let mut entries = [None; 8];
+        for record in records {
+            let slot = entries
+                .get_mut(usize::from(record[0]))
+                .ok_or(Error::Report)?;
+            let mapping = if record[1] == u8::MAX {
+                Mapping::Unmapped
+            } else {
+                let id = NonZeroU32::MIN.saturating_add(u32::from(record[1]));
+                Mapping::Mapped(ClassId::new(id).ok_or(Error::Report)?)
+            };
+            if slot.replace(mapping).is_some() {
+                return Err(Error::Report);
+            }
+        }
+        Ok(Self { peer, entries })
+    }
+
+    /// Observe the mapping for the original shared flow.
+    ///
+    /// The transport owner must correlate this report to the original
+    /// serialized peer query and drain old reports before peer reuse.
+    /// This does not confirm class programming, contract acceptance,
+    /// queue delay or goodput; those require independent evidence.
+    ///
+    /// # Errors
+    /// Unqualified queues, mismatched original peer or invalid shared flow.
+    pub fn observe(
+        self,
+        source: BootIdentity,
+        qualification: Qualification,
+        registry: &Registry<'_>,
+        binding: Binding,
+        entry: EntryView,
+    ) -> Result<Option<Mapping>, Error> {
+        if !qualification.queues {
+            return Err(Error::Unsupported);
+        }
+        binding.check(qualification, registry, entry)?;
+        if source != qualification.boot || binding.route.peer.peer != self.peer {
+            return Err(Error::Identity);
+        }
+        Ok(self.entries[usize::from(entry.flow.tid.get())])
+    }
+}
