@@ -49,9 +49,10 @@ pub(crate) trait Sink: Send + Sync + 'static {
     fn drained(&self) -> bool;
 
     /// A bounded batch released actual scheduler/physical credit. Wake
-    /// the original radio pump, not an arbitrary endpoint. Runs outside
-    /// the native locks and queue mutex; ignore a closed frontend.
-    fn wake(&self);
+    /// the original radio pump, not an arbitrary endpoint. Only an actual
+    /// terminal join also needs the host lifecycle wake. Runs outside
+    /// native locks and queue mutex; ignore a closed frontend.
+    fn wake(&self, joined_terminal: bool);
 
     /// These two callbacks run on the native producer's stack. They may
     /// update CPU-only counters or schedule recovery, never enter Core,
@@ -68,11 +69,7 @@ pub(crate) fn join_core<I: ProfileSource, F, G>(
     id: WiphyId,
     pending: Pending,
     epoch: impl FnOnce(&F) -> Epoch,
-    join: impl FnOnce(
-        &mut F,
-        &mut Registry<'_, I>,
-        Pending,
-    ) -> core::result::Result<(), Pending>,
+    join: impl FnOnce(&mut F, &mut Registry<'_, I>, Pending) -> core::result::Result<(), Pending>,
 ) -> core::result::Result<(), Pending> {
     core.terminal_owned(id, pending, |frontend, registry, pending| {
         if pending.epoch() != epoch(frontend) {
@@ -90,6 +87,7 @@ struct Queue {
     sealed: bool,
     failed: bool,
     status_requested: bool,
+    wake_requested: bool,
 }
 
 impl Queue {
@@ -101,6 +99,7 @@ impl Queue {
             sealed: false,
             failed: false,
             status_requested: false,
+            wake_requested: false,
         }
     }
 
@@ -153,7 +152,10 @@ impl<S: Sink> Deferred<S> {
     }
 
     fn arm(this: &Arc<Self>, queue: &mut Queue) {
-        if !queue.armed && !queue.failed && (!queue.is_empty() || queue.status_requested) {
+        if !queue.armed
+            && !queue.failed
+            && (!queue.is_empty() || queue.status_requested || queue.wake_requested)
+        {
             queue.armed = true;
             reschedule(this.clone(), 0);
         }
@@ -192,6 +194,17 @@ impl<S: Sink> Deferred<S> {
         }
     }
 
+    /// A real descriptor/token capacity return may precede the matching
+    /// status or terminal packet. Coalesce the independent pump wake in
+    /// the original deferred worker; no Core/Port acquisition here.
+    fn request_wake(this: &Arc<Self>) {
+        let mut queue = this.queue.lock();
+        if !queue.sealed {
+            queue.wake_requested = true;
+            Self::arm(this, &mut queue);
+        }
+    }
+
     /// Final boundary, after *all* native terminal producers joined. Must
     /// run outside Port, Core and the worker itself. A failed join retains
     /// the queue and can retry the failed head without replaying successes.
@@ -199,6 +212,7 @@ impl<S: Sink> Deferred<S> {
         {
             let mut queue = this.queue.lock();
             queue.sealed = true;
+            queue.wake_requested = false;
             queue.failed = false;
             queue.status_requested = true;
             Self::arm(this, &mut queue);
@@ -210,7 +224,7 @@ impl<S: Sink> Deferred<S> {
                 return Err(EIO);
             }
             if !queue.armed {
-                let empty = queue.is_empty() && !queue.status_requested;
+                let empty = queue.is_empty() && !queue.status_requested && !queue.wake_requested;
                 drop(queue);
                 return if empty && this.sink.drained() {
                     Ok(())
@@ -226,9 +240,12 @@ impl<S: Sink> WorkItem for Deferred<S> {
     type Pointer = Arc<Self>;
 
     fn run(this: Arc<Self>) {
-        let requested = {
+        let (requested, wake) = {
             let mut queue = this.queue.lock();
-            core::mem::take(&mut queue.status_requested)
+            (
+                core::mem::take(&mut queue.status_requested),
+                core::mem::take(&mut queue.wake_requested),
+            )
         };
         let mut progress = false;
         let mut fault = false;
@@ -251,8 +268,8 @@ impl<S: Sink> WorkItem for Deferred<S> {
             }
             progress = true;
         }
-        if progress {
-            this.sink.wake();
+        if !fault && (progress || wake) {
+            this.sink.wake(progress);
         }
         let mut retry = false;
         let mut more = false;
@@ -307,6 +324,10 @@ impl<S: Sink> Delivery<Account> for Arc<Deferred<S>> {
 
     fn canceled(&self, packet: Packet<Account>) {
         Deferred::enqueue(self, Pending::fenced(packet));
+    }
+
+    fn credit(&self) {
+        Deferred::request_wake(self);
     }
 
     fn record(&self, epoch: Epoch, record: Record) {
