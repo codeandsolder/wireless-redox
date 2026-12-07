@@ -585,3 +585,25 @@ mod bound {
         Ok(())
     }
 }
+
+#[test]
+fn owned_activity_survives_original_runtime_borrow_and_close() -> Result<(), String> {
+    use std::{sync::Arc, thread};
+    let barrier = Arc::new(Admission::new());
+    let activity = check(Admission::enter_owned(barrier.clone()))?;
+    let borrowed = check(barrier.enter())?;
+    let observed = barrier.clone();
+    barrier.close();
+    drop(borrowed);
+    assert!(!observed.drained());
+    drop(barrier);
+    assert_eq!(
+        Admission::enter_owned(observed.clone()).err(),
+        Some(AdmissionError::Closed)
+    );
+    thread::spawn(move || drop(activity))
+        .join()
+        .map_err(|_| "producer thread failed".to_owned())?;
+    assert!(observed.drained());
+    Ok(())
+}

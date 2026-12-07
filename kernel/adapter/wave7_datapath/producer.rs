@@ -250,7 +250,7 @@ impl Cursor {
     /// pool and is retired by WBM or fenced drain.
     pub(crate) fn close<P: htc::Protocol>(
         &mut self,
-        staged: &mut Staged<'_, P>,
+        staged: &mut Staged<P>,
         radio: &mut wireless_core::Radio<HostSkb>,
         now: u64,
     ) -> core::result::Result<(), Failure>
@@ -276,7 +276,7 @@ impl Cursor {
     #[inline(never)]
     pub(crate) fn step<'a, P, I, R, K: 'a>(
         &mut self,
-        staged: &mut Staged<'_, P>,
+        staged: &mut Staged<P>,
         controller: &htc::Controller<P>,
         authorities: &mut Authorities<'_, '_, '_, I, R>,
         ac: Ac,

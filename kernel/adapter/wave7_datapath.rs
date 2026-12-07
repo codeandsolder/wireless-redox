@@ -17,7 +17,7 @@ pub(crate) mod status;
 #[path = "wave7_datapath/terminal.rs"]
 pub(crate) mod terminal;
 
-use kernel::prelude::*;
+use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     cookie_pool::Identity,
     peer::Single,
@@ -218,25 +218,25 @@ struct Plan {
 /// Reusable DMA staging storage. Allocate this once with the physical
 /// producer, not on the per-packet kernel stack.
 #[must_use = "publish or return the original mapped owner and receipt"]
-pub(crate) struct Staged<'a, P: htc::Protocol> {
-    physical: &'a datapath::RadioOf<P>,
-    inbox: &'a terminal::Inbox,
+pub(crate) struct Staged<P: htc::Protocol> {
+    physical: Arc<datapath::RadioOf<P>>,
+    inbox: Arc<terminal::Inbox>,
     credit: Option<terminal::Credit>,
     publication: Option<station::Publication>,
     plan: Option<Plan>,
-    packet: Option<tx_skb::Prepared<'a, P::Metadata>>,
+    packet: Option<tx_skb::Prepared<P::Metadata>>,
     returned: Option<HostSkb>,
     armed: bool,
     visible: bool,
 }
 
-impl<'a, P: htc::Protocol> Staged<'a, P>
+impl<P: htc::Protocol> Staged<P>
 where
     P::Metadata: From<StationCharge>,
 {
     pub(crate) fn new(
-        physical: &'a datapath::RadioOf<P>,
-        inbox: &'a terminal::Inbox,
+        physical: Arc<datapath::RadioOf<P>>,
+        inbox: Arc<terminal::Inbox>,
     ) -> Result<KBox<Self>> {
         if physical.boot() != inbox.boot() {
             return Err(EINVAL);
@@ -295,7 +295,7 @@ where
         self.credit = Some(credit);
         let plan = self.plan.as_ref().ok_or(Failure::Ownership)?;
         match Self::map(
-            self.physical,
+            &self.physical,
             pending,
             self.publication.as_ref().ok_or(Failure::Ownership)?.mac(),
             plan.route,
@@ -359,13 +359,13 @@ where
 
     #[inline(never)]
     fn map(
-        physical: &'a datapath::RadioOf<P>,
+        physical: &datapath::RadioOf<P>,
         pending: &mut Pending,
         publication: mac::Publication,
         route: tx_bank::Route,
         metadata: tx_bank::Packet,
         credit: terminal::Credit,
-    ) -> Result<tx_skb::Prepared<'a, P::Metadata>> {
+    ) -> Result<tx_skb::Prepared<P::Metadata>> {
         physical.prepare(
             &mut pending.packet,
             StationCharge {
@@ -414,7 +414,7 @@ where
         )?;
         self.armed = true;
         let result = controller.with_tx_route(packet.route(), || {
-            Self::submit_rings(self.physical, packet, rings, &mut self.visible)
+            Self::submit_rings(&self.physical, packet, rings, &mut self.visible)
         });
         if !packet.is_private() {
             // The original owner moved into the physical pool. This includes
@@ -443,7 +443,7 @@ where
     #[inline(never)]
     fn submit_rings(
         physical: &datapath::RadioOf<P>,
-        packet: &mut tx_skb::Prepared<'_, P::Metadata>,
+        packet: &mut tx_skb::Prepared<P::Metadata>,
         rings: &[u8],
         visible: &mut bool,
     ) -> Result<Identity> {

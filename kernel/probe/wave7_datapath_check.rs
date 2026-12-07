@@ -79,15 +79,15 @@ type Profile = wireless_cfg80211::inventory::Profile<'static>;
 type Policy = wireless_cfg80211::regulatory::Policy<'static>;
 type Authorities<'a, 'i, 'r> = wave::Authorities<'a, 'i, 'r, Profile, Policy>;
 type Link<'a> = wave::StationLink<'a, [u8; 16]>;
-type Staged<'a> = wave::Staged<'a, WaveProtocol>;
+type Staged = wave::Staged<WaveProtocol>;
 #[used]
-static WAVE_NEW: for<'a> fn(
-    &'a super::datapath::RadioOf<WaveProtocol>,
-    &'a wave::terminal::Inbox,
-) -> Result<KBox<Staged<'a>>> = |physical, inbox| Staged::new(physical, inbox);
+static WAVE_NEW: fn(
+    kernel::sync::Arc<super::datapath::RadioOf<WaveProtocol>>,
+    kernel::sync::Arc<wave::terminal::Inbox>,
+) -> Result<KBox<Staged>> = |physical, inbox| Staged::new(physical, inbox);
 #[used]
 static WAVE_PREPARE: fn(
-    &mut Staged<'_>,
+    &mut Staged,
     &htc::Controller<WaveProtocol>,
     &mut Authorities<'_, '_, '_>,
     &Link<'_>,
@@ -97,7 +97,7 @@ static WAVE_PREPARE: fn(
 };
 #[used]
 static WAVE_PUBLISH: fn(
-    &mut Staged<'_>,
+    &mut Staged,
     &htc::Controller<WaveProtocol>,
     &mut Authorities<'_, '_, '_>,
     &Link<'_>,
@@ -110,7 +110,7 @@ static WAVE_PUBLISH: fn(
 };
 #[used]
 static WAVE_RETURN: fn(
-    &mut Staged<'_>,
+    &mut Staged,
     &mut wireless_core::Radio<HostSkb>,
     &mut Option<wave::Pending>,
 ) -> core::result::Result<(), wave::Failure> =
@@ -209,7 +209,7 @@ static WAVE_ENQUEUE: fn(
 #[used]
 static WAVE_STEP: fn(
     &mut wave::producer::Cursor,
-    &mut Staged<'_>,
+    &mut Staged,
     &htc::Controller<WaveProtocol>,
     &mut Authorities<'_, '_, '_>,
     &Link<'_>,
@@ -259,7 +259,7 @@ static WAVE_STATUS_COMPLETE: fn(
 #[used]
 static WAVE_CLOSE: fn(
     &mut wave::producer::Cursor,
-    &mut Staged<'_>,
+    &mut Staged,
     &mut wireless_core::Radio<HostSkb>,
     u64,
 ) -> core::result::Result<(), wave::Failure> =

@@ -274,8 +274,8 @@ impl<S: Sink> Deferred<S> {
         )
     }
 
-    pub(crate) fn inbox(&self) -> &Inbox {
-        &self.inbox
+    pub(crate) fn inbox(&self) -> Arc<Inbox> {
+        self.inbox.clone()
     }
 
     fn arm(this: &Arc<Self>, state: &mut State) {

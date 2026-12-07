@@ -6,7 +6,10 @@
 //! is not a hardware DMA fence. The backend must actually establish each
 //! barrier; failures preserve all subsequent owners and resources.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{
+    ops::Deref,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use crate::{qmi_host::MAX_CHIPS, transport::BootIdentity};
 
@@ -43,6 +46,27 @@ impl Admission {
     /// # Errors
     /// Rejects a permanently closed barrier or exhausted activity count.
     pub fn enter(&self) -> Result<Activity<'_>, AdmissionError> {
+        self.acquire()?;
+        Ok(Activity(self))
+    }
+
+    /// Retain the original admission owner across process callbacks.
+    /// The owner must dereference to a stable allocation, such as an Arc.
+    /// A changed dereference target is never allowed to release a different
+    /// barrier (the original barrier would remain closed and undrained).
+    ///
+    /// # Errors
+    /// Rejects a permanently closed barrier or exhausted activity count.
+    pub fn enter_owned<A: Deref<Target = Self>>(
+        owner: A,
+    ) -> Result<OwnedActivity<A>, AdmissionError> {
+        let admission = &*owner;
+        admission.acquire()?;
+        let identity = core::ptr::from_ref(admission).addr();
+        Ok(OwnedActivity { owner, identity })
+    }
+
+    fn acquire(&self) -> Result<(), AdmissionError> {
         let mut state = self.state.load(Ordering::Acquire);
         loop {
             if state & CLOSED != 0 {
@@ -57,7 +81,7 @@ impl Admission {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(Activity(self)),
+                Ok(_) => return Ok(()),
                 Err(current) => state = current,
             }
         }
@@ -91,6 +115,25 @@ pub struct Activity<'a>(&'a Admission);
 impl Drop for Activity<'_> {
     fn drop(&mut self) {
         self.0.state.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Activity retaining a reference-counted original barrier. Staging may
+/// move between process calls without borrowing a runtime lock or creating
+/// a self-referential owner.
+#[derive(Debug)]
+#[must_use = "retain through the last access to the original resources"]
+pub struct OwnedActivity<A: Deref<Target = Admission>> {
+    owner: A,
+    identity: usize,
+}
+
+impl<A: Deref<Target = Admission>> Drop for OwnedActivity<A> {
+    fn drop(&mut self) {
+        let admission = &*self.owner;
+        if core::ptr::from_ref(admission).addr() == self.identity {
+            admission.state.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 

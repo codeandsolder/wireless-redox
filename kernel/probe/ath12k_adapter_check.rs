@@ -602,15 +602,14 @@ mod startup_codegen {
         &mut Option<super::tx_skb::Skb>,
         (),
         wireless_ath12k::tx_bank::Packet,
-    ) -> Result<super::tx_skb::Prepared<'a, ()>> =
-        |runtime, target, link, input, context, packet| {
-            runtime.prepare_data(target, link, input, context, packet)
-        };
+    ) -> Result<super::tx_skb::Prepared<()>> = |runtime, target, link, input, context, packet| {
+        runtime.prepare_data(target, link, input, context, packet)
+    };
     #[used]
     static DATA_SUBMIT: fn(
         &Live<'_>,
         u8,
-        &mut super::tx_skb::Prepared<'_, ()>,
+        &mut super::tx_skb::Prepared<()>,
     ) -> Result<wireless_ath12k::cookie_pool::Identity> =
         |runtime, ring, packet| runtime.submit_data(ring, packet, |_, _| {});
     #[used]
@@ -621,16 +620,13 @@ mod startup_codegen {
         &mut Option<super::tx_skb::Skb>,
         (),
         wireless_ath12k::tx_bank::Packet,
-    ) -> Result<super::tx_skb::PreparedTso<'a, ()>> =
+    ) -> Result<super::tx_skb::PreparedTso<()>> =
         |runtime, target, link, input, context, packet| {
             runtime.prepare_data_tso(target, link, input, context, packet)
         };
     #[used]
-    static DATA_SUBMIT_TSO: fn(
-        &Live<'_>,
-        u8,
-        &mut super::tx_skb::PreparedTso<'_, ()>,
-    ) -> Result<u32> = |runtime, ring, packet| runtime.submit_data_tso(ring, packet, |_, _| {});
+    static DATA_SUBMIT_TSO: fn(&Live<'_>, u8, &mut super::tx_skb::PreparedTso<()>) -> Result<u32> =
+        |runtime, ring, packet| runtime.submit_data_tso(ring, packet, |_, _| {});
 
     #[used]
     static MONITOR_RESERVE: fn(
