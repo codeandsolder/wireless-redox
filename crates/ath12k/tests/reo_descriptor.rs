@@ -28,7 +28,7 @@ fn fresh_queues_have_correct_wire_type_and_zero_ownership() -> Result<(), &'stat
             assert_eq!(words[64], 0xbdbe_efa4);
             assert_eq!(words[96], 0xcdbe_efa4);
             assert!(words[128..].iter().all(|word| *word == 0));
-            for extension in words[32..128].chunks_exact(32) {
+            for extension in words[32..128].as_chunks::<32>().0 {
                 assert!(extension[1..].iter().all(|word| *word == 0));
             }
         }
@@ -51,7 +51,7 @@ fn all_legal_ba_windows_fit_and_bitmap_precedes_extensions() -> Result<(), &'sta
         if window > 256 {
             assert_eq!(words[32], 0x94);
             assert!(words[33..64].iter().all(|word| *word == 0));
-            for extension in words[64..].chunks_exact(32) {
+            for extension in words[64..].as_chunks::<32>().0 {
                 assert_eq!(extension[0] & 0xff, 0xa4);
                 assert!(extension[1..].iter().all(|word| *word == 0));
             }

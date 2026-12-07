@@ -192,7 +192,7 @@ fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
             Operation::Delete { address: expected } => {
                 assert_eq!(address, base);
                 assert_eq!(address, expected);
-                assert!(seen[i].is_empty());
+                assert_eq!(seen[i], [] as [u32; 0]);
                 seen[i].push(u32::MAX);
             }
             Operation::Flush {
