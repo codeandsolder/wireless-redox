@@ -510,6 +510,7 @@ impl<C: Control> WorkItem<1> for Worker<C> {
 /// The recovery owner closes and joins this concrete callback registration
 /// before stopping firmware or releasing the original platform mappings.
 pub(crate) trait Callbacks<P: htc::Protocol>: Send + Sync {
+    fn start(&self, firmware: &remoteproc::UserPd, incarnation: NonZeroU64) -> Result;
     fn boot(&self) -> BootIdentity;
     fn uses(
         &self,
@@ -648,6 +649,9 @@ impl<C: Control> Registration<C> {
 }
 
 impl<C: Control> Callbacks<C::Protocol> for Registration<C> {
+    fn start(&self, firmware: &remoteproc::UserPd, incarnation: NonZeroU64) -> Result {
+        Registration::start(self, firmware, incarnation)
+    }
     fn boot(&self) -> BootIdentity {
         self.worker.boot
     }

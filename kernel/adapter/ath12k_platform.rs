@@ -372,3 +372,38 @@ impl ReadyGroup {
         })
     }
 }
+
+impl<C: wlfw::Control> BootGroup<C> {
+    /// Bind the concrete physical backend and group upper owner to recovery
+    /// before the first publication attempt. The returned owner alone can
+    /// start and retire this hardware epoch. A private failure drops all
+    /// exact prepared resources normally.
+    pub(crate) fn bind<B: recovery::Platform, U: recovery::GroupUpper>(
+        self,
+        mut platform: impl FnMut(BootIdentity, &platform_resources::Owner) -> Result<B>,
+        upper: U,
+    ) -> Result<recovery::Group<B, C::Protocol, U>> {
+        let mut devices = core::array::from_fn(|_| None);
+        for (input, output) in self.devices.into_iter().zip(&mut devices) {
+            let Some(device) = input else {
+                continue;
+            };
+            let backend = platform(device.firmware.boot(), &device.resources)?;
+            let qmi: Arc<dyn wlfw::Callbacks<C::Protocol>> = device.qmi;
+            *output = Some(recovery::Device::new(
+                backend,
+                device.resources,
+                device.firmware,
+                device.graph,
+                recovery::Parts {
+                    qmi: Some(qmi),
+                    hif: Some(device.hif),
+                    monitor: None,
+                },
+            ));
+        }
+        let shared =
+            recovery::Shared::new(&self.inventory, &mut Some(self.resources), &mut Some(upper))?;
+        recovery::bind(&self.inventory, &mut Some(devices), &mut Some(shared))
+    }
+}

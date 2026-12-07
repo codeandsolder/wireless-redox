@@ -406,6 +406,53 @@ mod startup_codegen {
         super::ath12k_platform::ReadyGroup,
     ) -> Result<super::ath12k_platform::BootGroup<ProbeControl>> =
         |group| group.prepare(|_| Ok((ProbeProtocol, ProbeControl)));
+    struct ProbePlatform(BootIdentity);
+    impl super::recovery::Platform for ProbePlatform {
+        fn boot(&self) -> BootIdentity {
+            self.0
+        }
+        fn close(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn mask(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn join(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn fence_dma(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn drain(&mut self, _: &wireless_ath12k::platform_lifecycle::Quiesced) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn release(&mut self, _: &wireless_ath12k::platform_lifecycle::GroupDrained<'_>) -> Result {
+            Err(ENOTSUPP)
+        }
+    }
+    struct ProbeUpper;
+    impl super::recovery::GroupUpper for ProbeUpper {
+        fn close(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn join(&mut self) -> Result {
+            Err(ENOTSUPP)
+        }
+        fn drain(&mut self, _: &wireless_ath12k::platform_lifecycle::DevicesDrained<'_>) -> Result {
+            Err(ENOTSUPP)
+        }
+    }
+    type Group = super::recovery::Group<ProbePlatform, ProbeProtocol, ProbeUpper>;
+    #[used]
+    static PLATFORM_BIND: fn(super::ath12k_platform::BootGroup<ProbeControl>) -> Result<Group> =
+        |group| group.bind(|boot, _| Ok(ProbePlatform(boot)), ProbeUpper);
+    #[used]
+    static PLATFORM_START: fn(
+        &mut Group,
+    ) -> core::result::Result<
+        (),
+        wireless_ath12k::platform_lifecycle::StartupFailure<Error>,
+    > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Registration = wlfw::Registration<ProbeControl>;
     type MonitorRegistration = super::monitor_netdev::Registered<ProbeProtocol>;

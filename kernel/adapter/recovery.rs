@@ -13,14 +13,14 @@ use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
     platform_lifecycle::{
         DeviceOps, DevicesDrained, GroupDrained, Inventory, MAX_DEVICES, OwnedRecovery, Quiesced,
-        SharedOps, Shutdown,
+        SharedOps, Shutdown, StartupDevice, StartupShared,
     },
     transport::BootIdentity,
 };
 
 use super::{
-    firmware_memory, hif_start, htc, monitor_netdev, peer_group, platform_resources, remoteproc,
-    wlfw, wlfw_group,
+    ath12k_platform::Graph, firmware_memory, hif_start, htc, monitor_netdev, peer_group,
+    platform_resources, remoteproc, wlfw, wlfw_group,
 };
 
 /// Bus-specific resources and callbacks not owned by CE/NAPI.
@@ -66,6 +66,8 @@ pub(crate) struct Device<B, P: htc::Protocol> {
     resources: ManuallyDrop<Option<platform_resources::Owner>>,
     parts: ManuallyDrop<Parts<P>>,
     firmware: ManuallyDrop<remoteproc::UserPd>,
+    graph: ManuallyDrop<Graph>,
+    exposed: bool,
     released: bool,
 }
 
@@ -74,6 +76,7 @@ impl<B: Platform, P: htc::Protocol> Device<B, P> {
         platform: B,
         resources: platform_resources::Owner,
         firmware: remoteproc::UserPd,
+        graph: Graph,
         parts: Parts<P>,
     ) -> Self {
         Self {
@@ -81,6 +84,8 @@ impl<B: Platform, P: htc::Protocol> Device<B, P> {
             resources: ManuallyDrop::new(Some(resources)),
             parts: ManuallyDrop::new(parts),
             firmware: ManuallyDrop::new(firmware),
+            graph: ManuallyDrop::new(graph),
+            exposed: false,
             released: false,
         }
     }
@@ -131,16 +136,7 @@ impl<B: Platform, P: htc::Protocol> DeviceOps for Device<B, P> {
             Shutdown::CloseAdmission => self.close(),
             Shutdown::MaskInterrupts => self.mask(),
             Shutdown::JoinCallbacks => self.join(),
-            Shutdown::StopFirmware => self.firmware.stop_firmware().map_err(|reason| {
-                use wireless_ath12k::remoteproc_power::Error as PowerError;
-                match reason {
-                    PowerError::State(_) => EBUSY,
-                    PowerError::Observe(error)
-                    | PowerError::Boot(error)
-                    | PowerError::Shutdown(error) => error,
-                    PowerError::Phase(_) => EIO,
-                }
-            }),
+            Shutdown::StopFirmware => self.firmware.stop_firmware().map_err(power_error),
             Shutdown::StopDma => {
                 self.firmware.verify_root_offline()?;
                 self.platform.fence_dma()
@@ -202,12 +198,13 @@ impl<B: Platform, P: htc::Protocol> DeviceOps for Device<B, P> {
 
 impl<B, P: htc::Protocol> Drop for Device<B, P> {
     fn drop(&mut self) {
-        if self.released {
+        if self.released || !self.exposed {
             // SAFETY: all original callbacks and resources are retired.
             unsafe {
                 ManuallyDrop::drop(&mut self.parts);
                 ManuallyDrop::drop(&mut self.resources);
                 ManuallyDrop::drop(&mut self.firmware);
+                ManuallyDrop::drop(&mut self.graph);
                 ManuallyDrop::drop(&mut self.platform);
             }
         }
@@ -243,6 +240,7 @@ pub(crate) struct Shared<U> {
     inventory: Inventory,
     resources: ManuallyDrop<GroupResources>,
     upper: ManuallyDrop<U>,
+    exposed: bool,
     released: bool,
 }
 
@@ -264,6 +262,7 @@ impl<U: GroupUpper> Shared<U> {
             inventory: *inventory,
             resources: ManuallyDrop::new(resources.take().ok_or(EINVAL)?),
             upper: ManuallyDrop::new(upper.take().ok_or(EINVAL)?),
+            exposed: false,
             released: false,
         })
     }
@@ -322,7 +321,7 @@ impl<U: GroupUpper> SharedOps for Shared<U> {
 
 impl<U> Drop for Shared<U> {
     fn drop(&mut self) {
-        if self.released {
+        if self.released || !self.exposed {
             // SAFETY: the complete group release barrier succeeded.
             unsafe {
                 ManuallyDrop::drop(&mut self.resources);
@@ -366,6 +365,13 @@ pub(crate) fn bind<B: Platform, P: htc::Protocol, U: GroupUpper>(
                     .is_none_or(|hif| hif.uses(platform, &resources.peers))
         });
         if !resources_match
+            || device.graph.topology() != first.graph.topology()
+            || device
+                .graph
+                .topology()
+                .slot(device.graph.origin())
+                .and_then(|i| u8::try_from(i).ok())
+                != inventory.device_index(device.boot())
             || device.firmware.boot() != device.boot()
             || !first.firmware.same_root(&device.firmware)
             || !device.parts.matches(&device.firmware, resources)
@@ -374,4 +380,58 @@ pub(crate) fn bind<B: Platform, P: htc::Protocol, U: GroupUpper>(
         }
     }
     OwnedRecovery::new(inventory, devices, shared).map_err(|_| EINVAL)
+}
+
+fn power_error(reason: wireless_ath12k::remoteproc_power::Error<Error>) -> Error {
+    use wireless_ath12k::remoteproc_power::Error as PowerError;
+    match reason {
+        PowerError::State(_) => EBUSY,
+        PowerError::Observe(error) | PowerError::Boot(error) | PowerError::Shutdown(error) => error,
+        PowerError::Phase(_) => EIO,
+    }
+}
+
+impl<B: Platform, P: htc::Protocol> StartupDevice for Device<B, P> {
+    fn preflight(&mut self) -> Result {
+        if self.exposed
+            || self.released
+            || self.parts.hif.is_none()
+            || self.parts.qmi.is_none()
+            || self.parts.monitor.is_some()
+        {
+            return Err(EINVAL);
+        }
+        self.firmware.verify_preboot()
+    }
+
+    fn retain(&mut self) -> Result {
+        if self.exposed {
+            return Err(EBUSY);
+        }
+        // Retain even on a failed external publication attempt.
+        self.exposed = true;
+        self.resources.as_ref().ok_or(EINVAL)?.expose()
+    }
+
+    fn connect(&mut self) -> Result {
+        self.parts
+            .qmi
+            .as_ref()
+            .ok_or(EINVAL)?
+            .start(&self.firmware, self.firmware.boot().generation)
+    }
+
+    fn boot_firmware(&mut self) -> Result {
+        self.firmware.start().map_err(power_error)
+    }
+}
+
+impl<U: GroupUpper> StartupShared for Shared<U> {
+    fn retain(&mut self) -> Result {
+        if self.exposed {
+            return Err(EBUSY);
+        }
+        self.exposed = true;
+        Ok(())
+    }
 }
