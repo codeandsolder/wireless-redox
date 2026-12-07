@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Read-only FTM diagnostic layout recovered from the MT7925 August 2026 image.
+//!
+//! This is an internal firmware RAM format, not a unified MCU command ABI.
+//! It provides no hardware access, capability advertisement or RF activation.
+//! See docs/qualification/features/219-mt7925-implementation.md for provenance.
+
+use wireless_mac80211::{
+    clock_correlation::Class,
+    ranging::{
+        Bounds, Counter, ExchangeId, FineCorrection, Observation, ReportState, Role, Validity,
+    },
+    telemetry::Stamp,
+};
+
+/// Start address of the captured firmware data region.
+pub const REGION_BASE: u32 = 0x0220_0000;
+/// Smallest region prefix containing all decoded fields.
+pub const REGION_MIN_LEN: usize = 0x6_7e50;
+
+const PEER: usize = 0x6_77d8;
+const WORK: usize = 0x5_d994;
+const CONTROL: usize = 0x6_79d8;
+const COUNTER_BITS: u8 = 48;
+
+/// Firmware state names recovered from its indexed string table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    /// Null context.
+    Null,
+    /// Idle.
+    Idle,
+    /// Initiator setup.
+    Initiator,
+    /// Scan.
+    Scan,
+    /// Initiator channel request.
+    RequestChannel,
+    /// Initiator channel setup.
+    SetChannel,
+    /// Initiator negotiation.
+    Negotiate,
+    /// Initiator burst.
+    Burst,
+    /// Initiator measurement.
+    Measure,
+    /// Initiator scheduling.
+    Schedule,
+    /// Initiator termination.
+    Terminate,
+    /// Responder setup.
+    Responder,
+    /// Responder scheduling.
+    ResponderSchedule,
+    /// Responder measurement.
+    ResponderMeasure,
+    /// Timing measurement done.
+    Done,
+    /// Initiator search.
+    Search,
+    /// Initiator inactive.
+    Inactive,
+    /// Initiator listen.
+    Listen,
+    /// Original code outside the recovered string table.
+    Unknown(u32),
+}
+
+impl State {
+    /// Decode the state word without discarding unknown values.
+    #[must_use = "retain the original diagnostic evidence"]
+    pub const fn decode(code: u32) -> Self {
+        match code {
+            0 => Self::Null,
+            1 => Self::Idle,
+            2 => Self::Initiator,
+            3 => Self::Scan,
+            4 => Self::RequestChannel,
+            5 => Self::SetChannel,
+            6 => Self::Negotiate,
+            7 => Self::Burst,
+            8 => Self::Measure,
+            9 => Self::Schedule,
+            10 => Self::Terminate,
+            11 => Self::Responder,
+            12 => Self::ResponderSchedule,
+            13 => Self::ResponderMeasure,
+            14 => Self::Done,
+            15 => Self::Search,
+            16 => Self::Inactive,
+            17 => Self::Listen,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// Firmware operating role, separate from the current state-machine step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    /// No role in the idle captures.
+    None,
+    /// Responder mode.
+    Responder,
+    /// Initiator mode.
+    Initiator,
+    /// Uninterpreted original role word.
+    Unknown(u32),
+}
+
+impl Mode {
+    const fn decode(code: u32) -> Self {
+        match code {
+            0 => Self::None,
+            1 => Self::Responder,
+            2 => Self::Initiator,
+            other => Self::Unknown(other),
+        }
+    }
+
+    const fn accepts(self, roles: [Role; 2]) -> bool {
+        matches!(
+            (self, roles),
+            (Self::Initiator, [Role::T2, Role::T3] | [Role::T3, Role::T2])
+                | (Self::Responder, [Role::T1, Role::T4] | [Role::T4, Role::T1])
+        )
+    }
+}
+
+/// Two stored 48-bit values in peer-context order, not necessarily
+/// chronological order. Their unit and correction provenance are external.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Pair {
+    /// First value (peer context +0xb2/+0xb4).
+    pub first: u64,
+    /// Second value (peer context +0xb8/+0xbc).
+    pub second: u64,
+}
+
+/// Original single-peer context from a diagnostic capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Peer {
+    /// Raw active flag; firmware lookup treats nonzero as active.
+    pub active: u8,
+    /// Peer selector used by the firmware lookup.
+    pub selector: u8,
+    /// Original peer address bytes.
+    pub address: [u8; 6],
+    /// Pending result selector; zero is also used after completion.
+    pub pending: u8,
+    /// Committed pair flag (one denotes a valid stored pair).
+    pub valid: u8,
+    /// Raw pending bookkeeping flag.
+    pub pending_flag: u8,
+    /// Most recently stored pair, even when invalid.
+    pub current: Pair,
+    /// Earlier pair retained by the firmware, without an independent validity flag.
+    pub previous: Pair,
+}
+
+/// Original hardware timing-result workspace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Workspace {
+    /// Address used in the initiator's peer lookup.
+    pub address: [u8; 6],
+    /// Raw error/status byte checked before committing the pair.
+    pub status: u8,
+    /// Original completion selector.
+    pub selector: u8,
+    /// Pair-ready flag (one is required by the consumer).
+    pub ready: u8,
+    /// Pair in the order in which the consumer copies it into the peer context.
+    pub pair: Pair,
+}
+
+impl Workspace {
+    /// Whether this result passes the observed selector, ready and status
+    /// gates. This is not proof of commit: the firmware also checks timing
+    /// consistency and peer ownership. A capture is not an event.
+    #[must_use = "retain the original diagnostic evidence"]
+    pub const fn matches_pending(self, pending: u8) -> bool {
+        self.selector == pending && self.ready == 1 && self.status == 0
+    }
+}
+
+/// Decoded diagnostic state from one captured RAM region.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    /// Engine state.
+    pub state: State,
+    /// Engine role.
+    pub mode: Mode,
+    /// Original global selector word; idle capture contains 255.
+    pub selector: u32,
+    /// Original peer context.
+    pub peer: Peer,
+    /// Most recent hardware result workspace, not necessarily committed.
+    pub workspace: Workspace,
+}
+
+/// Diagnostic decode or qualified projection failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Region does not contain every required field.
+    Truncated,
+    /// No valid committed pair.
+    InvalidPair,
+    /// Peer, selector, role, clock or logical scope mismatch.
+    Identity,
+}
+
+/// Independently established correction and error information for one value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimestampEvidence {
+    /// Qualified on-air role of this specific stored value.
+    pub role: Role,
+    /// Signed uncertainty relative to the stored tick.
+    pub uncertainty_ps: Bounds,
+    /// Fine correction provenance.
+    pub fine: FineCorrection,
+    /// Group-delay correction provenance.
+    pub state: ReportState,
+}
+
+/// External evidence binding a coherent diagnostic capture to one exchange.
+/// The firmware selector alone is insufficient to identify an exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Evidence {
+    /// Original exchange owner, including reset, peer, channel and session identity.
+    pub exchange: ExchangeId,
+    /// Independently qualified native 48-bit counter and clock incarnation.
+    pub counter: Counter,
+    /// Address of the independently correlated peer.
+    pub peer: [u8; 6],
+    /// Expected original peer selector.
+    pub selector: u8,
+    /// Evidence in peer-context value order, not chronological order.
+    pub timestamps: [TimestampEvidence; 2],
+}
+
+impl Snapshot {
+    /// Decode a byte region starting at [`REGION_BASE`] for the recovered
+    /// August 2026 firmware layout. The capture owner must identify the
+    /// firmware revision and ensure the region is coherent.
+    ///
+    /// # Errors
+    /// The region is too short to contain the recovered structures.
+    pub fn decode(region: &[u8]) -> Result<Self, Error> {
+        if region.len() < REGION_MIN_LEN {
+            return Err(Error::Truncated);
+        }
+        let peer = &region[PEER..];
+        let work = &region[WORK..];
+        let control = &region[CONTROL..];
+        Ok(Self {
+            state: State::decode(word(control, 0x470)),
+            mode: Mode::decode(word(control, 0x5c)),
+            selector: word(control, 0x474),
+            peer: Peer {
+                active: peer[0],
+                selector: peer[8],
+                address: array(peer, 0x2a),
+                pending: peer[0xa8],
+                valid: peer[0xa9],
+                pending_flag: peer[0xaf],
+                current: Pair {
+                    first: ticks(peer, 0xb4, 0xb2),
+                    second: ticks(peer, 0xbc, 0xb8),
+                },
+                previous: Pair {
+                    first: ticks(peer, 0xd4, 0xd2),
+                    second: ticks(peer, 0xdc, 0xd8),
+                },
+            },
+            workspace: Workspace {
+                address: array(work, 0x119),
+                status: work[0x114],
+                selector: work[0x126],
+                ready: work[0x14a],
+                pair: Pair {
+                    first: ticks(work, 0x144, 0x148),
+                    second: ticks(work, 0x13c, 0x140),
+                },
+            },
+        })
+    }
+
+    /// Convert a committed pair to shared ranging observations, using only
+    /// externally established exchange, clock, roles and correction evidence.
+    /// This does not consume an exchange or guarantee capture freshness; the
+    /// existing session owner must perform that correlation and deduplication.
+    /// No on-air role, frequency, uncertainty, or correction is inferred.
+    ///
+    /// # Errors
+    /// No valid peer pair, mismatched peer/selector/role, incomplete scope
+    /// or counter that is not a 48-bit local radio/device clock.
+    pub fn observations(self, evidence: &Evidence) -> Result<[Observation; 2], Error> {
+        if self.peer.active == 0 || self.peer.valid != 1 {
+            return Err(Error::InvalidPair);
+        }
+        let scope = evidence.exchange.scope;
+        let domain = evidence.counter.domain();
+        let local = match domain.class {
+            Class::Tsf { radio, link } => {
+                radio.device == scope.device
+                    && radio.radio == scope.radio
+                    && (link.is_none() || link == scope.link)
+            }
+            Class::PacketCounter { radio, .. } => {
+                radio.device == scope.device && radio.radio == scope.radio
+            }
+            Class::WlanGlobal(device) => device == scope.device,
+            _ => false,
+        };
+        if self.peer.address != evidence.peer
+            || self.peer.selector != evidence.selector
+            || !self
+                .mode
+                .accepts([evidence.timestamps[0].role, evidence.timestamps[1].role])
+            || scope.peer.is_none()
+            || evidence.counter.bits() != COUNTER_BITS
+            || !local
+        {
+            return Err(Error::Identity);
+        }
+        let pair = self.peer.current;
+        if pair.first >> COUNTER_BITS != 0 || pair.second >> COUNTER_BITS != 0 {
+            return Err(Error::InvalidPair);
+        }
+        let make = |ticks, t: &TimestampEvidence| Observation {
+            exchange: evidence.exchange,
+            role: t.role,
+            counter: evidence.counter,
+            reported: Stamp {
+                clock: domain.clock,
+                ticks,
+            },
+            validity: Validity::Valid,
+            uncertainty_ps: t.uncertainty_ps,
+            fine: t.fine,
+            state: t.state,
+        };
+        Ok([
+            make(pair.first, &evidence.timestamps[0]),
+            make(pair.second, &evidence.timestamps[1]),
+        ])
+    }
+}
+
+fn array<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
+    core::array::from_fn(|index| bytes[offset + index])
+}
+
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(array(bytes, offset))
+}
+
+fn ticks(bytes: &[u8], low: usize, high: usize) -> u64 {
+    u64::from(word(bytes, low)) | (u64::from(u16::from_le_bytes(array(bytes, high))) << 32)
+}
+
+/// Checked prefix of the internal receive-side timing record consumed by
+/// the recovered firmware functions. Not the host's MCU event layout.
+///
+/// Retains the raw hardware value and metadata before the firmware's
+/// correction arithmetic. Its rate, origin, role and relationship to the
+/// two corrected workspace values are not assumed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimingInput {
+    /// Word inspected for the optional field at offset 0x0e.
+    pub flags: u16,
+    /// Original byte at offset 5, masked by the firmware arithmetic.
+    pub code: u8,
+    /// Original 16-bit metadata word at offset 6.
+    pub metadata: u16,
+    /// Original selector/header word at offset 8.
+    pub header: u16,
+    /// Address reconstructed by firmware from offsets 0x0c and 0x10.
+    pub address: [u8; 6],
+    /// Original optional 16-bit field, if bit 10 in flags is set.
+    pub optional: Option<u16>,
+    /// Original 48-bit input value at offsets 0x14/0x18.
+    pub input_ticks: u64,
+    /// Original metadata word at offset 0x1c.
+    pub timing_metadata: u32,
+}
+
+impl TimingInput {
+    /// Length of the recovered prefix, not necessarily the complete record.
+    pub const PREFIX_LEN: usize = 0x20;
+
+    /// Read only the fields whose locations are established by the original
+    /// firmware's parser and timestamp computation.
+    ///
+    /// # Errors
+    /// The input does not contain the whole recovered prefix.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() < Self::PREFIX_LEN {
+            return Err(Error::Truncated);
+        }
+        let flags = u16::from_le_bytes(array(bytes, 2));
+        let address = [
+            bytes[0xc],
+            bytes[0xd],
+            bytes[0x10],
+            bytes[0x11],
+            bytes[0x12],
+            bytes[0x13],
+        ];
+        Ok(Self {
+            flags,
+            code: bytes[5],
+            metadata: u16::from_le_bytes(array(bytes, 6)),
+            header: u16::from_le_bytes(array(bytes, 8)),
+            address,
+            optional: (flags & (1 << 10) != 0).then(|| u16::from_le_bytes(array(bytes, 0xe))),
+            input_ticks: ticks(bytes, 0x14, 0x18),
+            timing_metadata: word(bytes, 0x1c),
+        })
+    }
+}
