@@ -1642,6 +1642,30 @@ impl<'a> Registry<'a> {
         Ok(link.serial)
     }
 
+    /// Find a peer by its original VDEV incarnation and link address,
+    /// including reservations, closing peers and faults. Only genuine
+    /// absence permits unassociated management admission.
+    ///
+    /// # Errors
+    /// Foreign or retired device boot.
+    pub fn link_for_address(
+        &self,
+        target: VifTarget,
+        address: [u8; 6],
+    ) -> Result<Option<LinkId>, Error> {
+        let device = self.device_for_boot(target.radio.boot)?;
+        Ok(self
+            .links
+            .iter()
+            .filter_map(|slot| slot.0.as_ref())
+            .find(|link| {
+                link.spec.device == device
+                    && link.spec.vif == target
+                    && link.spec.address == address
+            })
+            .map(|link| link.id))
+    }
+
     /// Resolve an exact link incarnation selected by a live VIF association.
     ///
     /// # Errors

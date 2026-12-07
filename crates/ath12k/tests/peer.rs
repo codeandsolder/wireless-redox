@@ -850,3 +850,29 @@ fn single_peer_map_is_available_for_queue_setup_before_admission_and_retirement_
         Ok(())
     })
 }
+
+#[test]
+fn management_lookup_includes_pending_peers_and_exact_vdev_incarnation() -> Result<(), Error> {
+    with_registry(|registry| {
+        let original = spec(0, A);
+        assert_eq!(registry.link_for_address(original.vif, A)?, None);
+        let reservation = registry.reserve_single(original)?;
+        assert_eq!(
+            registry.link_for_address(original.vif, A)?,
+            Some(reservation.link())
+        );
+        assert_eq!(registry.link_for_address(original.vif, B)?, None);
+        assert_eq!(
+            registry.link_for_address(
+                VifTarget {
+                    incarnation: NonZeroU64::MIN.saturating_add(1),
+                    ..original.vif
+                },
+                A
+            )?,
+            None
+        );
+        assert_eq!(registry.link_for_address(spec(2, A).vif, A)?, None);
+        Ok(())
+    })
+}
