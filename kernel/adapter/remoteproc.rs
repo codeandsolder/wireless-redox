@@ -49,6 +49,11 @@ struct Handle {
     _device: DeviceRef,
 }
 
+// SAFETY: the retained remoteproc reference may be moved across process
+// threads. Power mutation needs exclusive access to this owner and the
+// kernel remoteproc API serializes the processor.
+unsafe impl Send for Handle {}
+
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: exactly one reference acquired from rproc_get_by_phandle.
@@ -134,12 +139,13 @@ impl UserPd {
         }
         let pd = u8::try_from(pd).map_err(|_| EINVAL)?;
         let instance = Instance::wave7(chip, pd).map_err(|_| EINVAL)?;
+        let profile = Profile::new(chip, pd).map_err(|_| EINVAL)?;
         Ok(Self {
             handle: ManuallyDrop::new(handle),
             power: Power::new(),
             boot,
             instance,
-            profile: Profile::new(chip, pd).map_err(|_| EINVAL)?,
+            profile,
         })
     }
 
@@ -164,6 +170,19 @@ impl UserPd {
         unsafe {
             wireless_redox_userpd_same_root(self.handle.raw.as_ptr(), other.handle.raw.as_ptr())
         }
+    }
+
+    pub(super) fn verify_preboot(&mut self) -> Result {
+        if self.power.phase() != Phase::New {
+            return Err(EBUSY);
+        }
+        for root in [false, true] {
+            let snapshot = self.handle.inspect(root)?;
+            if snapshot.references != 0 || snapshot.state != State::Offline {
+                return Err(EBUSY);
+            }
+        }
+        Ok(())
     }
 
     /// The shared root must be offline after all child boot references

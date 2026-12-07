@@ -18,7 +18,19 @@ impl Tx {
         bytes: NonZeroU16,
         encode: impl FnOnce(&mut [u8]) -> Result,
     ) -> Result<Buffer<Self>> {
-        let owner = Self::prepare_raw(device, bytes, encode)?;
+        Self::ce_buffer(Self::prepare_raw(device, bytes, encode)?)
+    }
+
+    /// Sensitive WMI command storage is erased after unmap on every exit.
+    pub(crate) fn prepare_ce_sensitive(
+        device: DeviceRef,
+        bytes: NonZeroU16,
+        encode: impl FnOnce(&mut [u8]) -> Result,
+    ) -> Result<Buffer<Self>> {
+        Self::ce_buffer(Self::prepare_sensitive(device, bytes, encode)?)
+    }
+
+    fn ce_buffer(owner: Self) -> Result<Buffer<Self>> {
         let (address, bytes) = owner.extent();
         let window = Window::new(address, bytes).map_err(|_| EOVERFLOW)?;
         Ok(Buffer::new(window, owner))

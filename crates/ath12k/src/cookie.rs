@@ -160,6 +160,23 @@ pub struct Directory<P> {
     registered: [u64; 32],
 }
 
+/// A validated directory may be owned inline or through an immutable
+/// shared allocation. Routing must not duplicate its registration bitmap.
+pub trait DirectoryHandle {
+    /// Storage of the original sorted conversion pages.
+    type Pages: AsRef<[ConversionPage]>;
+    /// Borrow the original validated directory.
+    fn directory(&self) -> &Directory<Self::Pages>;
+}
+
+impl<P: AsRef<[ConversionPage]>> DirectoryHandle for Directory<P> {
+    type Pages = P;
+
+    fn directory(&self) -> &Self {
+        self
+    }
+}
+
 impl<P: AsRef<[ConversionPage]>> Directory<P> {
     /// # Errors
     /// Rejects duplicate primary pages and unsorted/overlapping ranges.

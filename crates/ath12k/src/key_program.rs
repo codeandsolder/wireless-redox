@@ -10,7 +10,6 @@ use crate::{
     peer::{self, LinkId, Registry, Resolved, StationId},
     reo::{self, Allocation, Queue, Replay},
     srng::{Slot, SourceIo},
-    transport::BootIdentity,
     wmi_key::{self, Action, Cipher, Command, Kind, Lane, Target},
 };
 use wireless_mac80211::rx_security::{
@@ -240,7 +239,10 @@ impl<'a> Transaction<'a> {
         if self.faulted {
             return Err(Error::Faulted);
         }
-        keys.programming(self.operation)?;
+        let (phase, algorithm) = keys.programming(self.operation)?;
+        if phase != self.phase || algorithm != self.algorithm {
+            return Err(Error::WrongStep);
+        }
         let action = if self.phase == Phase::Installing {
             Action::Install {
                 cipher: Cipher::Data(self.algorithm),
@@ -257,94 +259,76 @@ impl<'a> Transaction<'a> {
         .write(out)?)
     }
 
+    /// Exact live peer snapshot for one waiting programming step.
+    /// # Errors
+    /// Unknown link, faulted operation or already pending step.
+    pub fn waiting_peer(&self, link: LinkId) -> Result<Resolved, Error> {
+        if self.faulted {
+            return Err(Error::Faulted);
+        }
+        self.links
+            .iter()
+            .flatten()
+            .find(|step| step.peer.link == link && step.state == Step::Waiting)
+            .map(|step| step.peer)
+            .ok_or(Error::WrongStep)
+    }
+
     /// Reserve one target on its actual radio's command lane.
     ///
     /// # Errors
     /// Rejects wrong boot, repeated reservation or faulted operation.
-    pub fn reserve(&mut self, link: LinkId, lane: &mut Lane) -> Result<(), Error> {
+    pub fn reserve(&mut self, link: LinkId, lane: &mut Lane) -> Result<wmi_key::Ticket, Error> {
         if self.faulted {
             return Err(Error::Faulted);
         }
         let target = self.target(link)?;
         let operation = self.operation;
         let step = self.link_mut(link)?;
-        if step.state != Step::Waiting
-            || (step.peer.boot != lane.boot() || step.peer.spec.pdev != lane.pdev())
-        {
+        if step.state != Step::Waiting || step.peer.spec.vif.radio != lane.radio() {
             return Err(Error::WrongStep);
         }
-        step.state = Step::Pending(lane.reserve(target, operation)?);
-        Ok(())
+        let ticket = lane.reserve(target, operation)?;
+        step.state = Step::Pending(ticket);
+        Ok(ticket)
     }
 
-    /// Mark publication before ringing the doorbell.
-    ///
-    /// # Errors
-    /// Requires the exact reserved lane and an unfaulted transaction.
-    pub fn publish(&mut self, link: LinkId, lane: &mut Lane) -> Result<(), Error> {
-        if self.faulted {
-            return Err(Error::Faulted);
-        }
-        let Step::Pending(ticket) = self.link_mut(link)?.state else {
-            return Err(Error::WrongStep);
-        };
-        lane.publish(ticket)?;
-        self.visible = true;
-        Ok(())
+    /// Exact pending command for this link.
+    #[must_use = "correlate only the original command"]
+    pub fn pending_ticket(&self, link: LinkId) -> Option<wmi_key::Ticket> {
+        self.links
+            .iter()
+            .flatten()
+            .find_map(|step| match step.state {
+                Step::Pending(ticket) if step.peer.link == link => Some(ticket),
+                _ => None,
+            })
     }
 
-    /// Cancel an unpublished command without losing the target.
-    ///
+    /// Consume the original transport retirement receipt. A cancellation
+    /// before CE publication keeps the step retryable; terminal firmware
+    /// evidence (including timeout) establishes actual visibility.
     /// # Errors
-    /// Rejects published or unrelated reservations.
-    pub fn cancel(&mut self, link: LinkId, lane: &mut Lane) -> Result<(), Error> {
-        let step = self.link_mut(link)?;
-        let Step::Pending(ticket) = step.state else {
-            return Err(Error::WrongStep);
+    /// Stale, duplicate or unrelated retirement.
+    pub fn retire_wmi(&mut self, receipt: wmi_key::Receipt) -> Result<(), Error> {
+        let step = self
+            .links
+            .iter_mut()
+            .flatten()
+            .find(|step| step.state == Step::Pending(receipt.ticket()))
+            .ok_or(Error::WrongStep)?;
+        step.state = match receipt.outcome() {
+            None => Step::Waiting,
+            Some(outcome) => {
+                self.visible = true;
+                self.faulted |= outcome != Outcome::Accepted;
+                if outcome == Outcome::Accepted {
+                    Step::Done
+                } else {
+                    Step::Failed
+                }
+            }
         };
-        lane.cancel(ticket)?;
-        step.state = Step::Waiting;
-        Ok(())
-    }
-
-    /// Consume the exact lane reply, retaining any other outstanding targets.
-    ///
-    /// # Errors
-    /// Rejects stale/unsolicited completions without consuming the lane.
-    pub fn complete_wmi(
-        &mut self,
-        link: LinkId,
-        lane: &mut Lane,
-        boot: BootIdentity,
-        completion: wmi_key::Completion,
-    ) -> Result<(), Error> {
-        let step = self.link_mut(link)?;
-        let Step::Pending(ticket) = step.state else {
-            return Err(Error::WrongStep);
-        };
-        lane.check_published(ticket)?;
-        let (_, outcome) = lane.complete(boot, completion)?;
-        step.state = if outcome == Outcome::Accepted {
-            Step::Done
-        } else {
-            Step::Failed
-        };
-        self.faulted |= outcome != Outcome::Accepted;
-        Ok(())
-    }
-
-    /// Poison a timed-out lane and prevent further publication.
-    ///
-    /// # Errors
-    /// Rejects unpublished or unrelated reservations.
-    pub fn timeout_wmi(&mut self, link: LinkId, lane: &mut Lane) -> Result<(), Error> {
-        let step = self.link_mut(link)?;
-        let Step::Pending(ticket) = step.state else {
-            return Err(Error::WrongStep);
-        };
-        lane.timeout(ticket)?;
-        step.state = Step::Failed;
-        self.faulted = true;
         Ok(())
     }
 

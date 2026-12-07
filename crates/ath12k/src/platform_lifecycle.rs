@@ -533,6 +533,68 @@ pub trait SharedOps {
     fn release(&mut self, proof: &GroupDrained<'_>) -> Result<(), Self::Error>;
 }
 
+/// One startup barrier across the complete original group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupStage {
+    /// Check every child and the shared physical root before exposure.
+    Preflight,
+    /// Retain the original resources before any external publication.
+    Retain,
+    /// Publish all original service lookups before booting firmware.
+    Connect,
+    /// Start every original firmware execution owner.
+    Boot,
+}
+
+/// Device operations before the first recovery barrier.
+pub trait StartupDevice: DeviceOps {
+    /// Verify this original private member without publication.
+    /// # Errors
+    /// The original device is not ready to start.
+    fn preflight(&mut self) -> Result<(), Self::Error>;
+    /// Retain resources across all possible partial publication outcomes.
+    /// # Errors
+    /// The private owner cannot enter the exposed state.
+    fn retain(&mut self) -> Result<(), Self::Error>;
+    /// Open the exact original service registration.
+    /// # Errors
+    /// Service publication failed.
+    fn connect(&mut self) -> Result<(), Self::Error>;
+    /// Start the exact original physical firmware owner.
+    /// # Errors
+    /// Firmware start failed or has uncertain effects.
+    fn boot_firmware(&mut self) -> Result<(), Self::Error>;
+}
+
+/// Shared resource transition before any physical member is exposed.
+pub trait StartupShared: SharedOps {
+    /// Retain the group across every subsequent partial startup outcome.
+    /// # Errors
+    /// The group cannot enter the exposed state.
+    fn retain(&mut self) -> Result<(), Self::Error>;
+}
+
+/// First failed startup barrier. A failed attempt can only recover.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupFailure<E> {
+    /// An earlier startup or recovery already consumed this attempt.
+    Consumed,
+    /// Startup admission was closed or the lease counter exhausted.
+    /// No subsequent startup operation was admitted.
+    Admission(AdmissionError),
+    /// Shared resource retention failed.
+    Shared(E),
+    /// Exact member and stage that failed.
+    Device {
+        /// Original physical boot.
+        boot: BootIdentity,
+        /// Original startup barrier.
+        stage: StartupStage,
+        /// Backend failure.
+        reason: E,
+    },
+}
+
 /// Error from binding or operating an owned recovery group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OwnedError<E> {
@@ -609,6 +671,7 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> Ops for BoundOps<D, G> {
 /// All constructors preflight the inventory before transferring any owner.
 #[derive(Debug)]
 pub struct OwnedRecovery<D, G> {
+    startup_available: bool,
     recovery: Recovery,
     ops: BoundOps<D, G>,
 }
@@ -636,6 +699,7 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
         let shared = shared.take().ok_or(OwnedError::Inventory)?;
         Ok(Self {
             recovery: Recovery::new(inventory),
+            startup_available: true,
             ops: BoundOps {
                 devices,
                 shared,
@@ -656,6 +720,7 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
     /// # Errors
     /// Retains all original owners and the failed barrier cursor.
     pub fn advance(&mut self) -> Result<Option<Progress>, Failure<OwnedError<D::Error>>> {
+        self.startup_available = false;
         self.recovery.advance(&mut self.ops)
     }
 
@@ -676,5 +741,55 @@ impl<D: DeviceOps, G: SharedOps<Error = D::Error>> OwnedRecovery<D, G> {
             .restart()?;
         let owner = input.take().ok_or(Error::NotRetired)?;
         Ok((restart, owner.ops.shared))
+    }
+}
+
+impl<D: StartupDevice, G: StartupShared<Error = D::Error>> OwnedRecovery<D, G> {
+    /// Start the complete original group exactly once. Every stage covers
+    /// every member before the next stage begins. The group already owns
+    /// recovery, so even a failed partial startup retains the exact backend.
+    ///
+    /// The original binding coordinator owns the admission gate through
+    /// startup and unbind. Closing it prevents admission of any subsequent
+    /// stage or member operation; an already admitted blocking operation
+    /// may finish. Join the startup worker before advancing recovery.
+    /// Successful return does not supersede concurrent binding invalidation.
+    ///
+    /// # Errors
+    /// Consumed attempt, closed admission or the first failing startup action.
+    pub fn start_once(&mut self, admission: &Admission) -> Result<(), StartupFailure<D::Error>> {
+        if !self.startup_available {
+            return Err(StartupFailure::Consumed);
+        }
+        self.startup_available = false;
+        for stage in [
+            StartupStage::Preflight,
+            StartupStage::Retain,
+            StartupStage::Connect,
+            StartupStage::Boot,
+        ] {
+            if stage == StartupStage::Retain {
+                let _activity = admission.enter().map_err(StartupFailure::Admission)?;
+                self.ops.shared.retain().map_err(StartupFailure::Shared)?;
+            }
+            for device in self.ops.devices.iter_mut().flatten() {
+                let _activity = admission.enter().map_err(StartupFailure::Admission)?;
+                let boot = device.boot();
+                let result = match stage {
+                    StartupStage::Preflight => device.preflight(),
+                    StartupStage::Retain => device.retain(),
+                    StartupStage::Connect => device.connect(),
+                    StartupStage::Boot => device.boot_firmware(),
+                };
+                result.map_err(|reason| StartupFailure::Device {
+                    boot,
+                    stage,
+                    reason,
+                })?;
+            }
+        }
+        // Detect cancellation during the final blocking member operation too.
+        let _activity = admission.enter().map_err(StartupFailure::Admission)?;
+        Ok(())
     }
 }

@@ -6,6 +6,7 @@
 #![no_std]
 #![deny(missing_docs)]
 
+pub mod ap_control;
 pub mod board_data;
 pub mod calibration_cache;
 pub mod ce_hw;
@@ -18,6 +19,7 @@ pub mod clock_telemetry;
 pub mod cookie;
 pub mod cookie_hw;
 pub mod cookie_pool;
+pub mod data_vdev;
 pub mod direct_buffer;
 pub mod dp_hw;
 pub mod dp_idle;
@@ -49,6 +51,7 @@ pub mod monitor_telemetry;
 pub mod mu_edca_feedback;
 pub mod oscillator_trim;
 pub mod peer;
+pub mod platform_group;
 pub mod platform_irq;
 pub mod platform_lifecycle;
 pub mod platform_resources;
@@ -96,6 +99,7 @@ pub mod tcl;
 pub mod transport;
 pub mod tso_admission;
 pub mod tx_aggregate;
+pub mod tx_bank;
 pub mod tx_owner;
 pub mod tx_packet;
 pub mod vdev;
@@ -103,6 +107,7 @@ pub mod wbm;
 pub mod wlfw;
 pub mod wmi;
 pub mod wmi_assoc;
+pub mod wmi_beacon;
 pub mod wmi_init;
 pub mod wmi_key;
 pub mod wmi_mgmt;

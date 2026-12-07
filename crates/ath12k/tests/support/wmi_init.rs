@@ -55,8 +55,19 @@ pub fn profile_plan_with_link(
     profile: MemoryProfile,
     link: u16,
 ) -> Result<Plan, String> {
+    profile_plan_with_pdev(boot, endpoint, chip, profile, link, 42)
+}
+
+pub fn profile_plan_with_pdev(
+    boot: BootIdentity,
+    endpoint: Endpoint,
+    chip: Chip,
+    profile: MemoryProfile,
+    link: u16,
+    pdev: u16,
+) -> Result<Plan, String> {
     let mut startup = Startup::new(boot, endpoint);
-    for bytes in discovery_events_with_link(link)? {
+    for bytes in discovery_events_with_pdev(link, pdev)? {
         check(startup.receive(boot, endpoint, check(Message::parse(&bytes))?))?;
     }
     check(startup.plan(chip, profile, Decap::NativeWifi))
@@ -67,6 +78,10 @@ pub fn discovery_events() -> Result<[Vec<u8>; 2], String> {
 }
 
 fn discovery_events_with_link(link: u16) -> Result<[Vec<u8>; 2], String> {
+    discovery_events_with_pdev(link, 42)
+}
+
+fn discovery_events_with_pdev(link: u16, pdev: u16) -> Result<[Vec<u8>; 2], String> {
     let mut fields = [0; 32];
     fields[9] = 4;
     let base = event(
@@ -77,8 +92,12 @@ fn discovery_events_with_link(link: u16) -> Result<[Vec<u8>; 2], String> {
         ],
     );
     let mut phy = [0; 59];
-    phy[1] = (u32::from(link) << 16) | 0x002a;
+    phy[1] = (u32::from(link) << 16) | u32::from(pdev);
     phy[4] = 3;
+    phy[12] = 0x5;
+    phy[13] = 0x1;
+    phy[20] = 0x55;
+    phy[21] = 0x15;
     let ext = event(
         MessageId::SERVICE_READY_EXT,
         &[
@@ -193,7 +212,10 @@ pub fn hardware(plan: Plan) -> Result<wireless_ath12k::dp_hw::Initialized, Strin
             size: 8192,
         },
     ))?;
-    check(check(dp_hw::Plan::new(plan, cmem, &dp_memory(plan.chip())?))?.initialize(&mut Hardware))
+    publish(
+        check(dp_hw::Plan::new(plan, cmem, &dp_memory(plan.chip())?))?,
+        &mut Hardware,
+    )
 }
 
 struct Hardware;
@@ -233,7 +255,7 @@ pub fn idle<'a>(
     ))?;
     let mut storage = [const { None }; dp_idle::MAX_BANKS];
     storage[0] = Some(slots.as_mut_slice());
-    check(check(plan.prepare(&mut storage))?.initialize(&mut Hardware))
+    check(prepare_idle(plan, &mut storage)?.initialize(&mut Hardware))
 }
 
 impl wireless_ath12k::dp_idle::Io for Hardware {
@@ -274,4 +296,25 @@ impl wireless_ath12k::reo_lookup::Io for Hardware {
     ) -> Result<(), Self::Error> {
         Ok(())
     }
+}
+
+pub fn publish<I: wireless_ath12k::srng_hw::Io>(
+    plan: wireless_ath12k::dp_hw::Plan,
+    io: &mut I,
+) -> Result<wireless_ath12k::dp_hw::Initialized, String>
+where
+    I::Error: core::fmt::Debug,
+{
+    let mut output = None;
+    check(plan.initialize(io, &mut output))?;
+    output.ok_or_else(|| "missing UMAC initialization receipt".into())
+}
+
+pub fn prepare_idle<S: wireless_ath12k::rx_link::StateStorage>(
+    plan: wireless_ath12k::dp_idle::Plan,
+    slots: &mut [Option<S>; wireless_ath12k::dp_idle::MAX_BANKS],
+) -> Result<wireless_ath12k::dp_idle::Prepared<S>, String> {
+    let mut output = None;
+    check(plan.prepare(slots, &mut output))?;
+    output.ok_or_else(|| "missing idle preparation".into())
 }

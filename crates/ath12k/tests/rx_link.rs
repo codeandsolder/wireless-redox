@@ -154,7 +154,7 @@ impl Io {
     }
 }
 fn arrival(
-    group: &Group<&[ConversionPage]>,
+    group: &Group<wireless_ath12k::cookie::Directory<&[ConversionPage]>>,
     producer: BootIdentity,
     address: BufferAddress,
     link: u8,
@@ -529,7 +529,7 @@ fn exercise_bank_reads(
 
 fn verify_chain_case(
     fixture: &ChainFixture,
-    group: &Group<&[ConversionPage]>,
+    group: &Group<wireless_ath12k::cookie::Directory<&[ConversionPage]>>,
     packet_pool: &mut wireless_ath12k::rx_owner::Pool<
         i32,
         &mut [wireless_ath12k::rx_owner::OwnerSlot<i32>],
@@ -851,7 +851,7 @@ fn reinjection_transaction_preserves_link_and_streaming_owner_until_doorbell() -
 }
 
 fn fragment_arrival(
-    group: &Group<&[ConversionPage]>,
+    group: &Group<wireless_ath12k::cookie::Directory<&[ConversionPage]>>,
     producer: BootIdentity,
     address: BufferAddress,
     peer: u32,
@@ -1091,7 +1091,7 @@ fn queues(producer: BootIdentity) -> Result<(Queue<()>, Queue<()>), String> {
 
 struct Fixture<'a, 'l, 'p> {
     producer: BootIdentity,
-    group: &'a Group<&'a [ConversionPage]>,
+    group: &'a Group<wireless_ath12k::cookie::Directory<&'a [ConversionPage]>>,
     roots: [BufferAddress; 3],
     link_pool: &'a mut Pool<&'l mut [State]>,
     packet_pool: &'a mut PacketPool<TestOwner, &'p mut [OwnerSlot<TestOwner>]>,

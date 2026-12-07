@@ -11,6 +11,7 @@
 
 use crate::{
     transport::{BootIdentity, Radio, VifTarget},
+    wmi_beacon,
     wmi_vdev::{
         self, Create, DataFormat, Event, Parameter, SetParam, Simple, Start, StartKind,
         StartProfile, Started, Up,
@@ -60,6 +61,10 @@ pub enum Error {
     AlreadyPublished,
     /// Firmware event does not match the expected response.
     WrongEvent,
+    /// An AP must install its exact beacon before becoming operational.
+    BeaconRequired,
+    /// Beacon template encoding or binding failed.
+    Beacon(wmi_beacon::Error),
     /// Firmware command encoding or event decoding failed.
     Wire(wmi_vdev::Error),
 }
@@ -70,6 +75,12 @@ impl From<wmi_vdev::Error> for Error {
     }
 }
 
+impl From<wmi_beacon::Error> for Error {
+    fn from(error: wmi_beacon::Error) -> Self {
+        Self::Beacon(error)
+    }
+}
+
 /// Typed command for one virtual interface incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command<'a> {
@@ -77,6 +88,8 @@ pub enum Command<'a> {
     Create(Create),
     /// Start or restart the virtual device on a channel.
     Start(Start<'a>),
+    /// Install or replace the firmware beacon template.
+    Beacon(wmi_beacon::Template<'a>),
     /// Bring a started virtual device up.
     Up(Up),
     /// Set a typed parameter without changing the VDEV phase.
@@ -89,6 +102,27 @@ pub enum Command<'a> {
     Delete(VifTarget),
 }
 
+/// Exact typed command discriminator retained in the original ticket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    /// Create a firmware virtual device.
+    Create,
+    /// Start or restart the virtual device.
+    Start,
+    /// Install a beacon template.
+    Beacon,
+    /// Bring the device up.
+    Up,
+    /// Program a VDEV parameter.
+    SetParam,
+    /// Bring the device down.
+    Down,
+    /// Stop the device.
+    Stop,
+    /// Delete the device.
+    Delete,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Expected {
     None,
@@ -98,11 +132,29 @@ enum Expected {
 }
 
 impl Command<'_> {
-    pub(crate) const fn target(self) -> VifTarget {
+    /// Operation corresponding to this exact typed command.
+    #[must_use = "match the firmware ticket to the original typed command"]
+    pub const fn operation(self) -> Operation {
+        match self {
+            Self::Create(_) => Operation::Create,
+            Self::Start(_) => Operation::Start,
+            Self::Beacon(_) => Operation::Beacon,
+            Self::Up(_) => Operation::Up,
+            Self::SetParam(_) => Operation::SetParam,
+            Self::Down(_) => Operation::Down,
+            Self::Stop(_) => Operation::Stop,
+            Self::Delete(_) => Operation::Delete,
+        }
+    }
+
+    /// Exact VIF incarnation affected by this command.
+    #[must_use = "serialize dependent packet owners on this VIF"]
+    pub const fn target(self) -> VifTarget {
         match self {
             Self::Create(command) => command.target,
             Self::Start(command) => command.target,
             Self::Up(command) => command.target,
+            Self::Beacon(command) => command.target,
             Self::SetParam(command) => command.target,
             Self::Down(target) | Self::Stop(target) | Self::Delete(target) => target,
         }
@@ -128,6 +180,7 @@ impl Command<'_> {
             (Self::SetParam(_), Phase::Created | Phase::Started | Phase::Up) => {
                 Ok((phase, Expected::None))
             }
+            (Self::Beacon(_), Phase::Started | Phase::Up) => Ok((phase, Expected::None)),
             (Self::Up(_), Phase::Started | Phase::Up) => Ok((Phase::Up, Expected::None)),
             (Self::Down(_), Phase::Up | Phase::Started) => Ok((Phase::Started, Expected::None)),
             (Self::Down(_), Phase::StoppedUp | Phase::Created) => {
@@ -151,6 +204,7 @@ impl Command<'_> {
             Self::Create(command) => Ok(command.write(dst)?),
             Self::Start(command) => Ok(command.write(dst)?),
             Self::Up(command) => copy(dst, &command.encode()?),
+            Self::Beacon(command) => Ok(command.write(dst)?),
             Self::SetParam(command) => copy(dst, &command.encode()),
             Self::Down(target) => copy(dst, &Simple::Down.encode(target)),
             Self::Stop(target) => copy(dst, &Simple::Stop.encode(target)),
@@ -164,9 +218,16 @@ impl Command<'_> {
 pub struct Ticket {
     target: VifTarget,
     serial: NonZeroU64,
+    operation: Operation,
 }
 
 impl Ticket {
+    /// Exact command that owns this ticket.
+    #[must_use = "correlate publication with the correct operation"]
+    pub const fn operation(self) -> Operation {
+        self.operation
+    }
+
     /// Interface incarnation associated with the operation.
     #[must_use = "route completion and cancellation to the original VIF incarnation"]
     pub const fn target(self) -> VifTarget {
@@ -185,10 +246,14 @@ pub struct Prepared {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Pending {
+    operation: Operation,
     next: Phase,
     kind: Option<wmi_vdev::Kind>,
     parameter: Option<Parameter>,
     start: Option<StartProfile>,
+    address: Option<[u8; 6]>,
+    timing: Option<(u32, u32)>,
+    beacon: Option<bool>,
     expected: Expected,
     published: bool,
 }
@@ -247,6 +312,35 @@ impl Parameters {
     }
 }
 
+/// Exact committed AP/STA data VDEV configuration. This is not a live RF
+/// grant or a hardware key proof; revalidate before physical publication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxConfig {
+    target: VifTarget,
+    kind: wmi_vdev::Kind,
+    format: DataFormat,
+    revision: u64,
+}
+impl TxConfig {
+    /// Original VDEV incarnation.
+    #[must_use = "retain the original VDEV"]
+    pub const fn target(self) -> VifTarget {
+        self.target
+    }
+
+    /// Original published VDEV role.
+    #[must_use = "select the original role's TCL bank"]
+    pub const fn kind(self) -> wmi_vdev::Kind {
+        self.kind
+    }
+
+    /// Original published TX encapsulation.
+    #[must_use = "select the actual programmed encapsulation"]
+    pub const fn format(self) -> DataFormat {
+        self.format
+    }
+}
+
 /// One VIF incarnation. Construct a new lane only for a newly allocated
 /// incarnation, not to reset a faulted or in-flight firmware VDEV.
 #[derive(Debug)]
@@ -255,8 +349,12 @@ pub struct Lane {
     phase: Phase,
     kind: Option<wmi_vdev::Kind>,
     serial: u64,
+    tx_revision: u64,
     parameters: Parameters,
     started: Option<StartProfile>,
+    address: [u8; 6],
+    timing: Option<(u32, u32)>,
+    beacon: bool,
     pending: Option<Pending>,
 }
 
@@ -269,8 +367,12 @@ impl Lane {
             phase: Phase::Vacant,
             kind: None,
             serial: 0,
+            tx_revision: 0,
             parameters: Parameters::new(),
             started: None,
+            address: [0; 6],
+            timing: None,
+            beacon: false,
             pending: None,
         }
     }
@@ -293,6 +395,25 @@ impl Lane {
         self.parameters
     }
 
+    /// Coherent committed configuration and exact pending response.
+    #[must_use = "observe the original lane under transport serialization"]
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            target: self.target,
+            state: State {
+                phase: self.phase,
+                busy: self.busy(),
+            },
+            kind: self.kind,
+            address: self.address,
+            parameters: self.parameters,
+            awaiting: self
+                .pending
+                .filter(|pending| pending.published)
+                .and_then(|_| self.pending_ticket()),
+        }
+    }
+
     /// Last acknowledged START/RESTART request while the VDEV is started.
     #[must_use = "do not infer the operating profile from an unpublished request"]
     pub const fn started(&self) -> Option<StartProfile> {
@@ -303,6 +424,27 @@ impl Lane {
     #[must_use = "do not admit dependent operations while a transition is pending"]
     pub const fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Data bank selection is available only for an acknowledged, live
+    /// AP/STA with explicitly published TX encapsulation.
+    ///
+    /// # Errors
+    /// VDEV down, transitional, or unconfigured for data.
+    pub fn tx_config(&self) -> Result<TxConfig, Error> {
+        if self.busy() || self.phase != Phase::Up {
+            return Err(Error::WrongPhase);
+        }
+        let kind = self
+            .kind
+            .filter(|kind| matches!(kind, wmi_vdev::Kind::Ap | wmi_vdev::Kind::Station))
+            .ok_or(Error::WrongPhase)?;
+        Ok(TxConfig {
+            target: self.target,
+            kind,
+            format: self.parameters.tx.ok_or(Error::WrongPhase)?,
+            revision: self.tx_revision,
+        })
     }
 
     /// Encode a command and reserve its exact lifecycle transition.
@@ -320,6 +462,30 @@ impl Lane {
         {
             return Err(Error::WrongPhase);
         }
+        match command {
+            Command::Beacon(template) => {
+                if self.kind != Some(wmi_vdev::Kind::Ap)
+                    || self.address != template.bssid()
+                    || self.timing
+                        != Some((
+                            u32::from(template.interval()),
+                            u32::from(template.period().get()),
+                        ))
+                {
+                    return Err(Error::Beacon(wmi_beacon::Error::Template));
+                }
+            }
+            Command::Up(up)
+                if self.kind == Some(wmi_vdev::Kind::Ap)
+                    && (!self.beacon
+                        || up.bssid != self.address
+                        || up.non_transmitting.is_some()
+                        || up.aid != 0) =>
+            {
+                return Err(Error::BeaconRequired);
+            }
+            _ => {}
+        }
         let (next, expected) = command.transition(self.phase)?;
         let serial = self
             .serial
@@ -331,8 +497,10 @@ impl Lane {
         let ticket = Ticket {
             target: self.target,
             serial,
+            operation: command.operation(),
         };
         self.pending = Some(Pending {
+            operation: ticket.operation,
             next,
             kind: match command {
                 Command::Create(create) => Some(create.kind),
@@ -346,6 +514,19 @@ impl Lane {
                 Command::Start(command) => Some(command.profile()),
                 _ => None,
             },
+            address: match command {
+                Command::Create(create) => Some(create.address),
+                _ => None,
+            },
+            timing: match command {
+                Command::Start(start) => Some((start.beacon_interval, start.dtim_period)),
+                _ => None,
+            },
+            beacon: match command {
+                Command::Beacon(_) => Some(true),
+                Command::Down(_) => Some(false),
+                _ => None,
+            },
             expected,
             published: false,
         });
@@ -353,10 +534,11 @@ impl Lane {
     }
 
     fn pending_ticket(&self) -> Option<Ticket> {
-        self.pending?;
+        let pending = self.pending?;
         NonZeroU64::new(self.serial).map(|serial| Ticket {
             target: self.target,
             serial,
+            operation: pending.operation,
         })
     }
 
@@ -380,8 +562,21 @@ impl Lane {
             None
         } else if pending.expected == Expected::None {
             self.phase = pending.next;
+            if matches!(
+                pending.operation,
+                Operation::Create | Operation::Up | Operation::Down
+            ) || matches!(pending.parameter, Some(Parameter::TxEncap(_)))
+            {
+                self.tx_revision = self.serial;
+            }
             if let Some(kind) = pending.kind {
                 self.kind = Some(kind);
+            }
+            if let Some(address) = pending.address {
+                self.address = address;
+            }
+            if let Some(beacon) = pending.beacon {
+                self.beacon = beacon;
             }
             if let Some(parameter) = pending.parameter {
                 self.parameters.publish(parameter);
@@ -401,8 +596,12 @@ impl Lane {
             phase: self.phase,
             kind: self.kind,
             serial: self.serial,
+            tx_revision: self.tx_revision,
             parameters: self.parameters,
             started: self.started,
+            address: self.address,
+            timing: self.timing,
+            beacon: self.beacon,
             pending: self.pending,
         };
         next.advance(pending, publish);
@@ -435,6 +634,8 @@ impl Lane {
         }
         self.pending = None;
         self.started = None;
+        self.timing = None;
+        self.beacon = false;
         self.phase = Phase::Faulted;
         Ok(())
     }
@@ -471,6 +672,7 @@ impl Lane {
         if vdev != self.target.vdev {
             return Err(Error::WrongTarget);
         }
+        self.tx_revision = self.serial;
         self.phase = if matches!(completion, Completion::StartFailed(_)) {
             Phase::Faulted
         } else {
@@ -480,6 +682,11 @@ impl Lane {
             Completion::Started(_) => pending.start,
             Completion::Stopped | Completion::Deleted | Completion::StartFailed(_) => None,
         };
+        self.timing = match completion {
+            Completion::Started(_) => pending.timing,
+            _ => None,
+        };
+        self.beacon = false;
         self.pending = None;
         Ok(completion)
     }
@@ -501,6 +708,23 @@ pub struct State {
     pub phase: Phase,
     /// Whether a transition is still outstanding.
     pub busy: bool,
+}
+
+/// Coherent observation of a single original firmware interface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    /// Exact incarnation.
+    pub target: VifTarget,
+    /// Committed phase and outstanding reservation.
+    pub state: State,
+    /// Committed or reserved monitor role.
+    pub kind: Option<wmi_vdev::Kind>,
+    /// Original published local address.
+    pub address: [u8; 6],
+    /// Original committed common parameters.
+    pub parameters: Parameters,
+    /// Published response owner, if any.
+    pub awaiting: Option<Ticket>,
 }
 
 // Both supported Wave 7 devices have one physical radio per boot, with
@@ -606,6 +830,26 @@ impl Registry {
         })
     }
 
+    pub(crate) fn snapshot(&self, target: VifTarget) -> Result<Snapshot, Error> {
+        Ok(self.lane(target)?.snapshot())
+    }
+
+    pub(crate) fn tx_config(&self, target: VifTarget) -> Result<TxConfig, Error> {
+        self.lane(target)?.tx_config()
+    }
+
+    pub(crate) fn awaiting(&self, target: VifTarget) -> Result<Option<Ticket>, Error> {
+        let lane = self.lane(target)?;
+        Ok(lane
+            .pending
+            .filter(|pending| pending.published)
+            .and_then(|_| lane.pending_ticket()))
+    }
+
+    pub(crate) fn started(&self, target: VifTarget) -> Result<Option<StartProfile>, Error> {
+        Ok(self.lane(target)?.started())
+    }
+
     pub(crate) fn monitor_state(
         &self,
         target: VifTarget,
@@ -614,10 +858,7 @@ impl Registry {
         if lane.kind != Some(wmi_vdev::Kind::Monitor) {
             return Err(Error::WrongPhase);
         }
-        let awaiting = lane
-            .pending
-            .filter(|pending| pending.published)
-            .and_then(|_| lane.pending_ticket());
+        let awaiting = self.awaiting(target)?;
         Ok((
             self.state(target)?,
             awaiting,
@@ -721,6 +962,24 @@ impl Registry {
 
     pub(crate) fn timeout(&mut self, ticket: Ticket) -> Result<(), Error> {
         self.lane_mut(ticket.target)?.timeout(ticket)
+    }
+
+    pub(crate) fn beacon_observation(
+        &self,
+        radio: Radio,
+        status: wmi_beacon::Status,
+    ) -> Result<wmi_beacon::Observation, Error> {
+        let lane = self.slots[Self::index(status.vdev)?]
+            .as_ref()
+            .filter(|lane| lane.target.radio == radio)
+            .ok_or(Error::WrongTarget)?;
+        if lane.kind != Some(wmi_vdev::Kind::Ap) || lane.phase != Phase::Up || !lane.beacon {
+            return Err(Error::WrongPhase);
+        }
+        Ok(wmi_beacon::Observation {
+            target: lane.target,
+            raw: status.raw,
+        })
     }
 
     pub(crate) fn receive(&mut self, boot: BootIdentity, event: Event) -> Result<Receipt, Error> {

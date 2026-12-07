@@ -125,6 +125,11 @@ impl Owner {
         }
     }
 
+    // Called exclusively during activation of a virgin transport slot.
+    pub(crate) const fn bind_boot(&mut self, boot: BootIdentity) {
+        self.boot = boot;
+    }
+
     pub(crate) fn observe(&mut self, event: Event<'_>) -> Result<Revision, Error> {
         self.revoke();
         let serial = self
@@ -224,6 +229,17 @@ impl Owner {
             return Err(Error::Program);
         }
         Ok(progress)
+    }
+
+    // The exact immutable list must still be fully published, not merely
+    // some list for the same country.
+    pub(crate) fn complete_program(&self, ticket: ControlTicket) -> bool {
+        self.host
+            .zip(self.current)
+            .is_some_and(|current| self.programmed == Some(current))
+            && self.program.is_some_and(|(current, progress)| {
+                current == ticket && progress.next == progress.total
+            })
     }
 
     pub(crate) fn valid_batch(

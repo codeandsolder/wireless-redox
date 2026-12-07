@@ -187,8 +187,6 @@ pub struct BssidHint {
 /// the caller, including any firmware channel flags.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
-    /// Exact original reserved scan identity.
-    pub identity: Identity,
     /// Requested firmware scheduling priority.
     pub priority: Priority,
     /// Selected dwell and probe timing parameters.
@@ -243,7 +241,12 @@ impl Request<'_> {
     ///
     /// # Errors
     /// Invalid extent, firmware flags, or insufficient output/transport space.
-    pub fn encode(self, output: &mut [u8], transport_limit: usize) -> Result<usize, Error> {
+    pub fn encode(
+        self,
+        identity: Identity,
+        output: &mut [u8],
+        transport_limit: usize,
+    ) -> Result<usize, Error> {
         if self.channels.is_empty()
             || self.channels.len() > 0x3fff
             || self.ssids.len() > 10
@@ -282,7 +285,7 @@ impl Request<'_> {
         }
         let out = &mut output[..len];
         out.fill(0);
-        self.fixed(out)?;
+        self.fixed(identity, out)?;
         let mut writer = Writer {
             tail: &mut out[FIXED_COMMAND_BYTES..],
         };
@@ -340,16 +343,16 @@ impl Request<'_> {
         Ok(len)
     }
 
-    fn fixed(self, output: &mut [u8]) -> Result<(), Error> {
+    fn fixed(self, identity: Identity, output: &mut [u8]) -> Result<(), Error> {
         let d = self.dwell;
         write_words(
             output,
             &[
                 MessageId::SCAN.get(),
                 tlv_word(START, 156),
-                self.identity.scan_id(),
-                self.identity.requestor(),
-                self.identity.target.vdev,
+                identity.scan_id(),
+                identity.requestor(),
+                identity.target.vdev,
                 self.priority as u32,
                 0x7ff,
                 d.active,
@@ -490,13 +493,21 @@ pub enum Update {
     Progress,
     /// Terminal scan outcome for the exact original operation.
     Finished {
-        /// Original scan operation identity.
-        identity: Identity,
         /// Whether firmware reported successful completion.
         success: bool,
         /// Raw terminal firmware reason.
         reason: u32,
     },
+}
+
+/// Correlated firmware notice carrying the exact original scan, even for
+/// nonterminal progress events.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    /// Original scan identity, including host VIF incarnation.
+    pub identity: Identity,
+    /// Original correlated firmware outcome.
+    pub update: Update,
 }
 
 /// Serialized scan owner for one physical radio boot.
@@ -539,6 +550,12 @@ impl Lane {
         Ok(identity)
     }
 
+    /// Exact active scan and committed firmware phase.
+    #[must_use = "retain the original scan owner until terminal firmware evidence"]
+    pub const fn active(&self) -> Option<(Identity, State)> {
+        self.active
+    }
+
     fn state_mut(&mut self, id: Identity) -> Result<&mut State, Error> {
         match &mut self.active {
             Some((active, state)) if *active == id => Ok(state),
@@ -546,16 +563,25 @@ impl Lane {
         }
     }
 
-    /// Mark before publishing the HTC command.
+    pub(crate) fn validate_start(&self, id: Identity) -> Result<(), Error> {
+        match self.active {
+            Some((active, State::Prepared)) if active == id => Ok(()),
+            Some((active, _)) if active == id => Err(Error::WrongState),
+            _ => Err(Error::WrongScan),
+        }
+    }
+
+    /// Mark only at publication of the HTC command.
     /// # Errors
     /// Wrong scan or already published.
     pub fn publish(&mut self, id: Identity) -> Result<(), Error> {
-        let state = self.state_mut(id)?;
-        if *state != State::Prepared {
-            return Err(Error::WrongState);
-        }
-        *state = State::Starting;
+        self.validate_start(id)?;
+        self.commit_start(id);
         Ok(())
+    }
+
+    pub(crate) const fn commit_start(&mut self, id: Identity) {
+        self.active = Some((id, State::Starting));
     }
 
     /// Cancel only an unpublished request.
@@ -565,26 +591,49 @@ impl Lane {
         if *self.state_mut(id)? != State::Prepared {
             return Err(Error::WrongState);
         }
-        self.active = None;
+        self.commit_cancel();
         Ok(())
     }
 
-    /// Retain the active identity while requesting stop, including timeout.
-    /// # Errors
-    /// Wrong scan or not yet published.
-    pub fn stop(&mut self, id: Identity) -> Result<[u8; 28], Error> {
-        let state = self.state_mut(id)?;
-        if *state == State::Prepared {
-            return Err(Error::WrongState);
+    pub(crate) const fn commit_cancel(&mut self) {
+        self.active = None;
+    }
+
+    pub(crate) fn validate_stop(&self, id: Identity) -> Result<(), Error> {
+        match self.active {
+            Some((active, State::Starting | State::Running | State::Suspended)) if active == id => {
+                Ok(())
+            }
+            Some((active, _)) if active == id => Err(Error::WrongState),
+            _ => Err(Error::WrongScan),
         }
-        *state = State::Stopping;
+    }
+
+    /// Encode a stop request without changing the committed scan phase.
+    /// # Errors
+    /// Wrong scan, not yet published or already stopping.
+    pub fn prepare_stop(&self, id: Identity) -> Result<[u8; 28], Error> {
+        self.validate_stop(id)?;
         Ok(id.stop())
+    }
+
+    /// Retain the active identity after actual stop-command publication.
+    /// # Errors
+    /// Wrong scan or invalid stop phase.
+    pub fn publish_stop(&mut self, id: Identity) -> Result<(), Error> {
+        self.validate_stop(id)?;
+        self.commit_stop(id);
+        Ok(())
+    }
+
+    pub(crate) const fn commit_stop(&mut self, id: Identity) {
+        self.active = Some((id, State::Stopping));
     }
 
     /// Accept only events echoed by the original radio/boot and request IDs.
     /// # Errors
     /// Stale, unrelated or out-of-state event.
-    pub fn event(&mut self, radio: Radio, event: Event) -> Result<Update, Error> {
+    pub fn event(&mut self, radio: Radio, event: Event) -> Result<Receipt, Error> {
         if radio != self.radio {
             return Err(Error::WrongRadio);
         }
@@ -598,11 +647,10 @@ impl Lane {
         if state == State::Prepared {
             return Err(Error::WrongState);
         }
-        match event.kind {
+        let update = match event.kind {
             Kind::Completed | Kind::Dequeued | Kind::StartFailed => {
                 self.active = None;
                 Ok(Update::Finished {
-                    identity: id,
                     success: event.kind == Kind::Completed
                         && event.reason == 0
                         && state != State::Stopping,
@@ -628,6 +676,10 @@ impl Lane {
                 Ok(Update::Channel(None))
             }
             _ => Err(Error::WrongState),
-        }
+        }?;
+        Ok(Receipt {
+            identity: id,
+            update,
+        })
     }
 }

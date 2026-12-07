@@ -21,11 +21,11 @@ use wireless_ath12k::{
     dp_hw::{self, Role},
     platform_lifecycle::{Activity, GroupDrained, Quiesced},
     srng,
-    tcl::{self, Checksums, CommandBuffer, ExtensionMode, Mapping},
+    tcl::{self, Checksums, CommandBuffer, Mapping},
     transport::BootIdentity,
-    tso_admission, tx_aggregate,
+    tso_admission, tx_aggregate, tx_bank,
     tx_owner::{Retirement, Submission, SubmitError},
-    tx_packet::{Admission, Payload, Policy},
+    tx_packet::{Admission, Payload},
     wbm,
 };
 
@@ -334,6 +334,7 @@ pub(crate) struct Device {
     boot: BootIdentity,
     serial: AtomicU64,
     ring_entries: u32,
+    banks: tx_bank::Table,
 }
 
 impl Device {
@@ -344,7 +345,13 @@ impl Device {
     pub(crate) unsafe fn new(
         device: &kernel::device::Device<kernel::device::Bound>,
         initialized: &dp_hw::Initialized,
+        banks: tx_bank::Table,
     ) -> Result<Arc<Self>> {
+        if banks.radio().boot != initialized.init().boot()
+            || banks.radio().firmware_pdev != u32::from(initialized.init().radio().pdev())
+        {
+            return Err(EINVAL);
+        }
         let ring_entries = dp_hw::RINGS
             .iter()
             .filter(|spec| matches!(spec.role, Role::Tcl(_)))
@@ -358,6 +365,7 @@ impl Device {
                 boot: initialized.init().boot(),
                 serial: AtomicU64::new(0),
                 ring_entries,
+                banks,
             },
             GFP_KERNEL,
         )?)
@@ -374,9 +382,12 @@ impl Device {
         activity: Activity<'a>,
         input: &mut Option<Skb>,
         context: M,
-        policy: Policy,
-        mode: ExtensionMode,
+        config: wireless_ath12k::vdev::TxConfig,
+        metadata: tx_bank::Packet,
     ) -> Result<Prepared<'a, M>> {
+        let qualified = self.banks.qualify(config, metadata).map_err(|_| EINVAL)?;
+        let policy = qualified.policy();
+        let mode = qualified.mode();
         let packet = input.as_ref().ok_or(EINVAL)?;
         let shape = Shape::read(packet)?;
         if shape.gso {
@@ -440,7 +451,7 @@ impl Device {
         Ok(Prepared {
             boot: self.boot,
             buffer,
-            policy,
+            qualified,
             owner: Some(Mapped {
                 dma,
                 packet: input.take().ok_or(EINVAL)?,
@@ -460,12 +471,16 @@ impl Device {
 pub(crate) struct Prepared<'a, M> {
     boot: BootIdentity,
     buffer: CommandBuffer,
-    policy: Policy,
+    qualified: tx_bank::Qualified,
     owner: Option<Mapped<M>>,
     activity: Option<Activity<'a>>,
 }
 
 impl<M> Prepared<'_, M> {
+    pub(crate) const fn config(&self) -> wireless_ath12k::vdev::TxConfig {
+        self.qualified.config()
+    }
+
     pub(crate) fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
         self.owner.take().map(Mapped::complete)
     }
@@ -515,7 +530,8 @@ impl Tcl {
         ring.refresh().map_err(|_| EIO)?;
         ring.reclaim_consumed();
         let command = prepared
-            .policy
+            .qualified
+            .policy()
             .command(self.index, prepared.buffer)
             .map_err(|_| EINVAL)?;
         let owner = prepared.owner.take().ok_or(EINVAL)?;
@@ -774,10 +790,15 @@ pub(crate) struct PreparedTso<'a, M> {
     entries: KVec<Submission<Owner<M>>>,
     aggregate: AggregateCell<M>,
     boot: BootIdentity,
+    qualified: tx_bank::Qualified,
     activity: Option<Activity<'a>>,
 }
 
 impl<M: Copy> PreparedTso<'_, M> {
+    pub(crate) const fn config(&self) -> wireless_ath12k::vdev::TxConfig {
+        self.qualified.config()
+    }
+
     pub(crate) fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
         self.entries.clear();
         let aggregate = {
@@ -847,8 +868,14 @@ impl Device {
         activity: Activity<'a>,
         input: &mut Option<Skb>,
         context: M,
-        policy: Policy,
+        config: wireless_ath12k::vdev::TxConfig,
+        metadata: tx_bank::Packet,
     ) -> Result<PreparedTso<'a, M>> {
+        if config.format() != wireless_ath12k::wmi_vdev::DataFormat::Ethernet {
+            return Err(unsupported());
+        }
+        let qualified = self.banks.qualify(config, metadata).map_err(|_| EINVAL)?;
+        let policy = qualified.policy();
         let packet = input.as_ref().ok_or(EINVAL)?;
         let shape = Shape::read(packet)?;
         let metadata = GsoMetadata::read(packet, &shape)?;
@@ -965,6 +992,7 @@ impl Device {
             entries,
             aggregate: cell,
             boot: self.boot,
+            qualified,
             activity: Some(activity),
         })
     }

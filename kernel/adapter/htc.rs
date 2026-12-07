@@ -2,7 +2,8 @@
 //! Connect the native HTC ingress owner to the concrete CE service.
 //!
 //! Mapping and protocol dispatch occur outside IRQ-save locks. Publication
-//! holds the group peer registry, transport lock, then CE pipe lock. A hard-IRQ
+//! holds the group peer registry, transport lock, management table (when
+//! needed), then CE pipe lock. A hard-IRQ
 //! fault can close admission without acquiring these locks or calling into recovery
 //! synchronously. The platform joins all admitted callers before teardown.
 
@@ -20,9 +21,9 @@ use wireless_ath12k::{
     firmware_boot::Boot,
     htc::{Endpoint, Service},
     htc_ingress::{self, Event, Ingress},
-    htt, peer, qmi_session, regulatory, regulatory_policy, ring_io,
+    htt, key_program, mgmt_tx, peer, qmi_session, regulatory, regulatory_policy, ring_io, scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
-    vdev, wmi_regulatory,
+    vdev, wmi_key, wmi_regulatory, wmi_vdev,
 };
 
 use super::{
@@ -30,6 +31,9 @@ use super::{
     service::{self, Hif},
     streaming::{self, CpuPacket, DeviceRef},
 };
+
+#[path = "management.rs"]
+pub(crate) mod management;
 
 /// The protocol dispatcher owns WMI/HTT state and any asynchronous recovery
 /// work. It must not synchronously join CE work or destroy the HIF from a
@@ -48,6 +52,9 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     /// including in any callback or synchronous shutdown method.
     fn datapath_sink(&self, boot: BootIdentity) -> Result<Self::Sink>;
     fn receive(&self, boot: BootIdentity, event: Event, packet: CpuPacket);
+    /// Original independent management MPDU after its terminal event or
+    /// fenced recovery. The packet is CPU-owned; never reenter HIF.
+    fn management_retired(&self, retired: management::Retired);
     fn rejected(&self, boot: BootIdentity, reason: htc_ingress::Error);
     fn fault(&self, boot: BootIdentity, reason: Fault);
     /// Request platform-ordered dependent ingress drain for the exact
@@ -64,6 +71,9 @@ pub(crate) enum Fault {
     },
     Ingress(htc_ingress::Error),
     Timeout(ControlTicket),
+    ScanTimeout(scan::Identity),
+    KeyFailed(wmi_key::Ticket),
+    ManagementTimeout(mgmt_tx::Identity),
     VdevTimeout(vdev::Ticket),
     VdevFailed(vdev::Receipt),
     MonitorControl,
@@ -79,6 +89,7 @@ pub(crate) enum PrepareError {
     Mapping {
         reason: Error,
         retirement: Option<RetirementError>,
+        cancelled_key: Option<wmi_key::Receipt>,
     },
 }
 
@@ -107,6 +118,9 @@ pub(crate) enum Ticket {
     Startup(ControlTicket),
     Monitor(ControlTicket),
     Regulatory(ControlTicket),
+    ScanStart(scan::Identity),
+    ScanStop(scan::Identity),
+    Key(wmi_key::Ticket),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
 }
@@ -144,7 +158,9 @@ struct Shared<P: Protocol> {
     peers: super::peer_group::Group,
     closed: AtomicBool,
     #[pin]
-    ingress: Lock<Ingress, IrqSave>,
+    ingress: Lock<Ingress<KBox<transport::TransportSlot>>, IrqSave>,
+    #[pin]
+    management: Lock<management::State, IrqSave>,
     #[pin]
     wake: Lock<Option<Arc<dyn super::wlfw_group::Kick>>, IrqSave>,
     #[pin]
@@ -181,6 +197,9 @@ impl<P: Protocol> Controller<P> {
         if !peers.contains(boot) {
             return Err(EINVAL);
         }
+        let storage = KBox::new_uninit(GFP_KERNEL)?.write(transport::TransportSlot::EMPTY);
+        let ingress = Ingress::new(boot, storage).map_err(|_| EINVAL)?;
+        let management = management::State::new()?;
         let shared = Arc::pin_init(
             pin_init!(Shared {
                 boot,
@@ -191,8 +210,9 @@ impl<P: Protocol> Controller<P> {
                 wake <- Lock::new(None, kernel::c_str!("ath12k-htc-start-wake"), kernel::static_lock_class!()),
                 monitor_wake <- Lock::new(MonitorWake { serial: 0, worker: None },
                     kernel::c_str!("ath12k-htc-monitor-wake"), kernel::static_lock_class!()),
+                management <- Lock::new(management, kernel::c_str!("wireless-redox-mgmt-tx"), kernel::static_lock_class!()),
                 ingress <- Lock::new(
-                    Ingress::new(*boot),
+                    ingress,
                     kernel::c_str!("wireless-redox-htc-ingress"),
                     kernel::static_lock_class!(),
                 ),
@@ -415,6 +435,9 @@ impl<P: Protocol> Controller<P> {
 
     /// Map the discovered WMI INIT after HAL and REO setup has completed.
     /// The same CE publication transaction advances its response barrier.
+    // The WMI INIT encoding scratch belongs to this command, not the
+    // whole startup state-machine dispatch frame.
+    #[inline(never)]
     pub(crate) fn prepare_init(
         &self,
         hardware: &dp_hw::Initialized,
@@ -692,6 +715,57 @@ impl<P: Protocol> Controller<P> {
         Ok(ingress.transport_mut()?.vdev_state(target)?)
     }
 
+    pub(crate) fn vdev_snapshot(
+        &self,
+        target: VifTarget,
+    ) -> core::result::Result<vdev::Snapshot, PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.vdev_snapshot(target)?)
+    }
+
+    /// Reborrow the exact committed data VDEV. No upper MAC or RF grant
+    /// is inferred from this physical configuration.
+    pub(crate) fn tx_config(&self, target: VifTarget) -> Result<vdev::TxConfig> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().map_err(|_| EBUSY)?;
+        ingress
+            .transport_mut()
+            .map_err(|_| EIO)?
+            .tx_config(target)
+            .map_err(|_| EBUSY)
+    }
+
+    /// Keep ingress and VDEV publication serialized with the actual TCL
+    /// doorbell. The caller also holds the original shared MAC/RF gate;
+    /// the closure must not reenter ingress or take a process lock.
+    pub(crate) fn with_tx_config<R>(
+        &self,
+        expected: vdev::TxConfig,
+        publish: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().map_err(|_| EBUSY)?;
+        let actual = ingress
+            .transport_mut()
+            .map_err(|_| EIO)?
+            .tx_config(expected.target())
+            .map_err(|_| EBUSY)?;
+        if actual != expected {
+            return Err(EINVAL);
+        }
+        publish()
+    }
+
+    pub(crate) fn vdev_started(
+        &self,
+        target: VifTarget,
+    ) -> core::result::Result<Option<wmi_vdev::StartProfile>, PrepareError> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.vdev_started(target)?)
+    }
+
     /// Call only after dependent peers/packets, WMI events and deferred
     /// readers of this VIF have been drained by the owning platform.
     pub(crate) fn release_vdev_drained(
@@ -701,6 +775,9 @@ impl<P: Protocol> Controller<P> {
         self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
             self.admission()?;
+            if self.shared.management.lock().has_vif(target) {
+                return Err(transport::Error::ManagementTx(mgmt_tx::Error::PendingVif).into());
+            }
             Ok(ingress.transport_mut()?.release_vdev_drained(
                 target,
                 peers.ok_or(transport::Error::PeerRegistryRequired)?,
@@ -860,6 +937,73 @@ impl<P: Protocol> Controller<P> {
             .map(Some)
     }
 
+    /// Prepare a scan with caller-owned encoding scratch, then map outside
+    /// the transport lock. The scan lane and credits commit with the CE doorbell.
+    pub(crate) fn prepare_scan_start<S: AsRef<[wmi_regulatory::ScanChannel]>>(
+        &self,
+        target: VifTarget,
+        program: &regulatory::Program<S>,
+        request: scan::Request<'_>,
+        scratch: &mut [u8],
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (
+                pipe,
+                transport.prepare_scan_start(target, program, request, scratch)?,
+            )
+        };
+        let identity = frame.ticket();
+        let bytes = frame.bytes();
+        let reservation = frame.into_reservation();
+        let mapped = self.map_parts(&reservation.header().to_wire(), &scratch[..bytes]);
+        self.finish_mapping(pipe, Some(Ticket::ScanStart(identity)), reservation, mapped)
+    }
+
+    /// Prepare an exact stop-one command without advancing the scan phase.
+    pub(crate) fn prepare_scan_stop(
+        &self,
+        identity: scan::Identity,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_scan_stop(identity)?)
+        };
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(
+            pipe,
+            Some(Ticket::ScanStop(identity)),
+            frame.into_reservation(),
+            mapped,
+        )
+    }
+
+    pub(crate) fn scan_state(
+        &self,
+    ) -> core::result::Result<Option<(scan::Identity, scan::State)>, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.scan_state())
+    }
+
     /// Map the typed VDEV frame outside the transport lock. Its lifecycle
     /// ticket and HTC credits retire in the same CE doorbell transaction.
     pub(crate) fn prepare_vdev(
@@ -877,6 +1021,16 @@ impl<P: Protocol> Controller<P> {
                 .binding(ready.plan().endpoint())
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
+            if matches!(
+                command,
+                vdev::Command::Start(_)
+                    | vdev::Command::Down(_)
+                    | vdev::Command::Stop(_)
+                    | vdev::Command::Delete(_)
+            ) && self.shared.management.lock().has_vif(command.target())
+            {
+                return Err(transport::Error::ManagementTx(mgmt_tx::Error::PendingVif).into());
+            }
             Ok::<_, PrepareError>((pipe, transport.prepare_vdev(command, peers.as_deref())?))
         })?;
         let ticket = frame.ticket();
@@ -900,11 +1054,78 @@ impl<P: Protocol> Controller<P> {
         result
     }
 
+    /// Map a variable-length firmware beacon template outside ingress locking.
+    /// The normal VDEV lane prevents AP UP or replacement from overtaking it.
+    pub(crate) fn prepare_beacon(
+        &self,
+        template: wireless_ath12k::wmi_beacon::Template<'_>,
+        scratch: &mut [u8],
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            (pipe, transport.prepare_beacon(template, scratch)?)
+        };
+        let ticket = frame.ticket();
+        let bytes = frame.bytes();
+        let reservation = frame.into_reservation();
+        let mapped = self.map_parts(&reservation.header().to_wire(), &scratch[..bytes]);
+        self.finish_mapping(pipe, Some(Ticket::Vdev(ticket)), reservation, mapped)
+    }
+
+    /// Reserve the exact claimed MAC key operation under the group and
+    /// transport locks. Map outside them; erase every sensitive DMA copy
+    /// and temporary encoding on rollback or terminal retirement.
+    pub(crate) fn prepare_key<K: AsRef<[u8]>>(
+        &self,
+        transaction: &mut key_program::Transaction<'_>,
+        keys: &wireless_mac80211::rx_security::Keys<K>,
+        link: peer::LinkId,
+    ) -> core::result::Result<Pending, PrepareError> {
+        let mut scratch = [0; wmi_key::MAX_COMMAND_BYTES];
+        let prepared = self.shared.peers.with_peers(|peers| {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport
+                .radio_ready()
+                .ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport
+                .binding(ready.plan().endpoint())
+                .ok_or(transport::Error::UnboundEndpoint)?
+                .tx_pipe;
+            let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
+            Ok::<_, PrepareError>((
+                pipe,
+                transport.prepare_key(peers, transaction, keys, link, &mut scratch)?,
+            ))
+        });
+        let result = prepared.and_then(|(pipe, frame)| {
+            let ticket = frame.ticket();
+            let bytes = frame.bytes();
+            let reservation = frame.into_reservation();
+            let header = reservation.header().to_wire();
+            let mapped = self.map_parts_kind(&header, &scratch[..bytes], true);
+            self.finish_mapping(pipe, Some(Ticket::Key(ticket)), reservation, mapped)
+        });
+        streaming::erase(&mut scratch);
+        result
+    }
+
     /// Reserve the exact group link transition and HTC credits, then map
     /// outside both group and device ingress locks.
     pub(crate) fn prepare_peer(
         &self,
         command: peer::Command<'_>,
+        scratch: &mut [u8],
     ) -> core::result::Result<Pending, PrepareError> {
         let (pipe, frame) = self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
@@ -918,16 +1139,13 @@ impl<P: Protocol> Controller<P> {
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
             let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
-            Ok::<_, PrepareError>((pipe, transport.prepare_peer(peers, command)?))
+            Ok::<_, PrepareError>((pipe, transport.prepare_peer(peers, command, scratch)?))
         })?;
         let ticket = frame.ticket();
-        let mapped = self.map(frame.bytes());
-        self.finish_mapping(
-            pipe,
-            Some(Ticket::Peer(ticket)),
-            frame.into_reservation(),
-            mapped,
-        )
+        let bytes = frame.bytes();
+        let reservation = frame.into_reservation();
+        let mapped = self.map_parts(&reservation.header().to_wire(), &scratch[..bytes]);
+        self.finish_mapping(pipe, Some(Ticket::Peer(ticket)), reservation, mapped)
     }
 
     /// Reserve service credits and map the full encoded HTC frame outside
@@ -965,9 +1183,18 @@ impl<P: Protocol> Controller<P> {
     }
 
     fn map_parts(&self, first: &[u8], second: &[u8]) -> Result<ce_owner::Buffer<streaming::Tx>> {
+        self.map_parts_kind(first, second, false)
+    }
+
+    fn map_parts_kind(
+        &self,
+        first: &[u8],
+        second: &[u8],
+        sensitive: bool,
+    ) -> Result<ce_owner::Buffer<streaming::Tx>> {
         let extent = first.len().checked_add(second.len()).ok_or(EINVAL)?;
         let bytes = NonZeroU16::new(u16::try_from(extent).map_err(|_| EINVAL)?).ok_or(EINVAL)?;
-        streaming::Tx::prepare(self.shared.device.clone(), bytes, |target| {
+        let encode = |target: &mut [u8]| {
             let (prefix, tail) = target.split_at_mut_checked(first.len()).ok_or(EINVAL)?;
             prefix.copy_from_slice(first);
             if tail.len() != second.len() {
@@ -975,7 +1202,12 @@ impl<P: Protocol> Controller<P> {
             }
             tail.copy_from_slice(second);
             Ok(())
-        })
+        };
+        if sensitive {
+            streaming::Tx::prepare_ce_sensitive(self.shared.device.clone(), bytes, encode)
+        } else {
+            streaming::Tx::prepare(self.shared.device.clone(), bytes, encode)
+        }
     }
 
     fn finish_mapping(
@@ -998,12 +1230,19 @@ impl<P: Protocol> Controller<P> {
                 ticket,
             }),
             Err(reason) => {
-                let retirement = self
+                let (retirement, cancelled_key) = match self
                     .shared
                     .peers
                     .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers))
-                    .err();
-                Err(PrepareError::Mapping { reason, retirement })
+                {
+                    Ok(receipt) => (None, receipt),
+                    Err(retained) => (Some(retained), None),
+                };
+                Err(PrepareError::Mapping {
+                    reason,
+                    retirement,
+                    cancelled_key,
+                })
             }
         }
     }
@@ -1026,6 +1265,16 @@ impl<P: Protocol> Controller<P> {
             let mut ingress = self.shared.ingress.lock();
             self.admission().map_err(PublishError::Ingress)?;
             let transport = ingress.transport_mut().map_err(PublishError::Ingress)?;
+            if pending
+                .send
+                .as_ref()
+                .and_then(|send| send.reservation.management_drain_target())
+                .is_some_and(|target| self.shared.management.lock().has_vif(target))
+            {
+                return Err(PublishError::Ingress(htc_ingress::Error::Transport(
+                    transport::Error::ManagementTx(mgmt_tx::Error::PendingVif),
+                )));
+            }
             hif.submit(
                 pending.identity,
                 transport,
@@ -1048,7 +1297,10 @@ impl<P: Protocol> Controller<P> {
     /// Cancel only an unpublished packet, including after closure. Drop
     /// its DMA mapping outside the transport lock. A rejected cancellation
     /// restores the whole pending packet so the caller may retire it later.
-    pub(crate) fn cancel(&self, pending: &mut Pending) -> core::result::Result<(), PublishError> {
+    pub(crate) fn cancel(
+        &self,
+        pending: &mut Pending,
+    ) -> core::result::Result<Option<wmi_key::Receipt>, PublishError> {
         if pending.identity.boot != self.shared.boot {
             return Err(PublishError::WrongBoot);
         }
@@ -1061,7 +1313,7 @@ impl<P: Protocol> Controller<P> {
             .peers
             .with_peers(|peers| self.shared.ingress.lock().cancel(reservation, peers));
         match cancelled {
-            Ok(()) => {
+            Ok(receipt) => {
                 drop(buffer);
                 if matches!(
                     pending.ticket,
@@ -1069,7 +1321,7 @@ impl<P: Protocol> Controller<P> {
                 ) {
                     self.kick_monitor();
                 }
-                Ok(())
+                Ok(receipt)
             }
             Err(error) => {
                 pending.send = Some(HtcSend {
@@ -1088,7 +1340,7 @@ impl<P: Protocol> Controller<P> {
     pub(crate) fn cancel_unmapped(
         &self,
         reservation: Reservation,
-    ) -> core::result::Result<(), RetirementError> {
+    ) -> core::result::Result<Option<wmi_key::Receipt>, RetirementError> {
         let result = self
             .shared
             .peers
@@ -1101,7 +1353,7 @@ impl<P: Protocol> Controller<P> {
 
     /// Check the published response identity and expire it under the same
     /// ingress lock. A completion winning the timeout race is not a fault.
-    pub(crate) fn monitor_timeout(
+    pub(crate) fn vdev_timeout_if_pending(
         &self,
         ticket: vdev::Ticket,
     ) -> core::result::Result<bool, htc_ingress::Error> {
@@ -1110,9 +1362,8 @@ impl<P: Protocol> Controller<P> {
             self.admission()?;
             if ingress
                 .transport_mut()?
-                .monitor_snapshot(ticket.target())
+                .vdev_awaiting(ticket.target())
                 .map_err(htc_ingress::Error::Transport)?
-                .awaiting
                 != Some(ticket)
             {
                 return Ok(false);
@@ -1148,6 +1399,64 @@ impl<P: Protocol> Controller<P> {
         }
         self.report_fault(Fault::VdevTimeout(ticket));
         Ok(())
+    }
+
+    /// Fence only the original published key operation on timeout.
+    pub(crate) fn key_timeout(
+        &self,
+        ticket: wmi_key::Ticket,
+    ) -> core::result::Result<wmi_key::Receipt, htc_ingress::Error> {
+        let receipt = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            ingress.key_timeout(ticket)?
+        };
+        self.report_fault(Fault::KeyFailed(receipt.ticket()));
+        Ok(receipt)
+    }
+
+    /// Fence this boot only for the exact unresolved published scan.
+    pub(crate) fn scan_timeout(
+        &self,
+        identity: scan::Identity,
+    ) -> core::result::Result<(), htc_ingress::Error> {
+        {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            ingress.scan_timeout(identity)?;
+        }
+        self.report_fault(Fault::ScanTimeout(identity));
+        Ok(())
+    }
+
+    /// An exact peer acknowledgement racing the timer is not a timeout.
+    /// Preserve group -> ingress lock order through the fault transition.
+    pub(crate) fn peer_timeout_if_pending(
+        &self,
+        ticket: peer::Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> {
+        let expired = self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(htc_ingress::Error::Transport(
+                transport::Error::PeerRegistryRequired,
+            ))?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            if peers
+                .snapshot(ticket.link())
+                .map_err(transport::Error::Peer)
+                .map_err(htc_ingress::Error::Transport)?
+                .awaiting
+                != Some(ticket)
+            {
+                return Ok(false);
+            }
+            ingress.peer_timeout(peers, ticket)?;
+            Ok::<_, htc_ingress::Error>(true)
+        })?;
+        if expired {
+            self.report_fault(Fault::PeerTimeout(ticket));
+        }
+        Ok(expired)
     }
 
     /// Fence this boot for an exact unresolved published peer operation.
@@ -1205,9 +1514,15 @@ impl<P: Protocol> service::Handler for Controller<P> {
             }
             let received = ingress.receive(packet, CpuPacket::bytes, peers);
             let terminal = ingress.is_closed();
-            Ok((received, terminal))
+            let management = match received.result {
+                Ok(Event::ManagementTx { completion, .. }) => {
+                    Some(self.complete_management(completion))
+                }
+                _ => None,
+            };
+            Ok((received, terminal, management))
         });
-        let (received, terminal) = match received {
+        let (received, terminal, management) = match received {
             Ok(received) => received,
             Err(packet) => {
                 drop(packet);
@@ -1218,11 +1533,21 @@ impl<P: Protocol> service::Handler for Controller<P> {
             Ok(event) => {
                 let poll = match event {
                     Event::Service { poll_tx_pipe, .. }
+                    | Event::Key { poll_tx_pipe, .. }
+                    | Event::ManagementRx { poll_tx_pipe, .. }
+                    | Event::ManagementTx { poll_tx_pipe, .. }
+                    | Event::BeaconStatus { poll_tx_pipe, .. }
+                    | Event::Scan { poll_tx_pipe, .. }
                     | Event::Vdev { poll_tx_pipe, .. }
                     | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
                     Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
                     _ => None,
                 };
+                if let Some(retired) = management {
+                    drop(received.owner);
+                    self.deliver_management(retired);
+                    return poll;
+                }
                 let wake = Self::startup_event(event, &received.owner);
                 self.shared
                     .protocol
@@ -1232,9 +1557,17 @@ impl<P: Protocol> service::Handler for Controller<P> {
                 }
                 if matches!(
                     event,
-                    Event::Vdev { .. } | Event::Regulatory { .. } | Event::Credits
+                    Event::Vdev { .. }
+                        | Event::Scan { .. }
+                        | Event::Regulatory { .. }
+                        | Event::Credits
                 ) {
                     self.kick_monitor();
+                }
+                if let Event::Key { receipt, .. } = event
+                    && receipt.outcome() == Some(wireless_mac80211::rx_security::Outcome::Unknown)
+                {
+                    self.report_fault(Fault::KeyFailed(receipt.ticket()));
                 }
                 if let Event::Vdev { receipt, .. } = event
                     && matches!(receipt.completion, vdev::Completion::StartFailed(_))
