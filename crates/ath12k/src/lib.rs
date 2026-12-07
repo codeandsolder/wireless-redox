@@ -56,6 +56,7 @@ pub mod platform_irq;
 pub mod platform_lifecycle;
 pub mod platform_resources;
 pub mod ppdu_telemetry;
+pub mod ppe_direct_switch;
 pub mod primary_migration;
 pub mod qmi;
 pub mod qmi_boot;
