@@ -513,3 +513,62 @@ fn estimator_bookkeeping_is_not_a_qualified_measurement() -> Result<(), String> 
     assert_eq!(snapshot.observations(&evidence()?), Err(Error::InvalidPair));
     Ok(())
 }
+
+#[test]
+fn retained_negotiation_requires_one_complete_matching_wire_element() -> Result<(), String> {
+    use wireless_ieee80211::{frame::Frame, ranging::Ftm};
+    fn matches(snapshot: &Snapshot, bytes: &[u8]) -> Result<bool, String> {
+        let frame = Frame::parse(bytes).map_err(|e| format!("{e:?}"))?;
+        let ftm = Ftm::parse(frame).map_err(|e| format!("{e:?}"))?;
+        Ok(snapshot.matches_received_parameters(ftm))
+    }
+    let idle = Snapshot::decode(&idle_capture()).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(idle.peer.parameters, [0; 9]);
+
+    let mut ram = active_capture();
+    // Independent wire-layout fixture, with a poison byte in the alignment
+    // gap at peer +0x55. The firmware stores the remaining two pairs LE.
+    ram[0x6782a..0x67834]
+        .copy_from_slice(&[0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99]);
+    let snapshot = Snapshot::decode(&ram).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        snapshot.peer.parameters,
+        [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99]
+    );
+
+    let mut air = vec![0_u8; 44];
+    air[0] = 0xd0;
+    air[10..16].copy_from_slice(&ADDRESS);
+    air[24..26].copy_from_slice(&[4, 33]);
+    assert!(!matches(&snapshot, &air)?);
+    // Unknown optional IE before the standard FTM parameters.
+    air.extend_from_slice(&[
+        1, 1, 0x81, 206, 9, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99,
+    ]);
+    assert!(matches(&snapshot, &air)?);
+    for offset in 49..58 {
+        let mut wrong = air.clone();
+        wrong[offset] ^= 0x80;
+        assert!(!matches(&snapshot, &wrong)?);
+    }
+    for end in 45..air.len() {
+        assert!(!matches(&snapshot, &air[..end])?);
+    }
+    let mut duplicate = air.clone();
+    duplicate.extend_from_slice(&air[47..]);
+    assert!(!matches(&snapshot, &duplicate)?);
+    let mut malformed = air.clone();
+    malformed.push(0xff);
+    assert!(!matches(&snapshot, &malformed)?);
+    let mut extended = air.clone();
+    extended[48] = 10;
+    extended.push(0);
+    assert!(!matches(&snapshot, &extended)?);
+    let mut foreign = air.clone();
+    foreign[10] ^= 4;
+    assert!(!matches(&snapshot, &foreign)?);
+    let mut stale = snapshot;
+    stale.selector = 255;
+    assert!(!matches(&stale, &air)?);
+    Ok(())
+}
