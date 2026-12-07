@@ -1,8 +1,9 @@
 # MT7925 FTM evidence and software interface (#321, parent #219)
 
-Status (2026-12-07): recovered internal timing-input prefix and RAM
-diagnostic structures; implemented read-only typed decoding and explicit
-projection to the common ranging observations. The normal host FTM MCU
+Status (2026-12-07): recovered internal timing-input prefix, RAM diagnostic structures and
+classic FTM feedback storage/serialization scale; implemented read-only
+typed decoding, diagnostic wire correlation and explicit projection to
+the common ranging observations. The normal host FTM MCU
 request/result/abort ABI and capability negotiation are **not established**.
 No command is sent by this module; no capability is advertised.
 
@@ -21,7 +22,8 @@ Earlier idle data-region capture:
 `/home/jan/analysis/mt792x-20261202/wyse/regions/02200000.bin`,
 SHA-256 a559fee37a1f61b1304d24828d1fbf400fe764a3778c41203696d6e9d195deed.
 Both 458752-byte data regions contain state 1, selector 255, role 0;
-all decoded peer and timing-workspace fields are zero. Neither capture
+all decoded peer and timing-workspace fields (including the outgoing
+tokens and received remote feedback) are zero. Neither capture
 contains an active ranging exchange. The regression fixture preserves
 exactly those decoded bytes, not a fictional active hardware trace.
 
@@ -78,8 +80,8 @@ and some arithmetic, not the complete algorithm.
   a split value by 25, signed correction, a 200-derived term, and
   other offsets. It also conditionally adds/subtracts table-selected
   values at 0xe006087c–0xe00608de. This is evidence against assuming
-  the stored values are uncorrected raw counters. The physical unit,
-  oscillator, role-to-value mapping and correction key remain unknown.
+  the stored values are uncorrected raw counters. The oscillator, physical accuracy and correction key remain unknown.
+  The nominal reporting scale is established below.
   Internal hardware register helpers are in 0xe00ac810–0xe00acab8;
   there is no reason to expose or write their MMIO through this decoder.
 
@@ -124,7 +126,8 @@ no second session or counter implementation.
 Focused behavior tests cover both archived idle snapshots' decoded bytes,
 truncation, split-word carry boundaries, original receive prefix and
 optional field, distinct prior/current/workspace pairs, readiness,
-identity/clock/role rejection and unknown provenance. Active samples
+identity/clock/role rejection and unknown provenance, modular 48-bit reporting conversion and raw remote
+feedback comparison with an independently constructed IEEE frame. Active samples
 are synthetic layout fixtures, not measured distance or firmware parity.
 
 ## Remaining scope
@@ -132,8 +135,9 @@ are synthetic layout fixtures, not measured distance or firmware parity.
 1. Recover verified MT7925 host command dispatcher and actual capability,
    request, result, abort and completion messages. Match by firmware
    revision and captured bytes rather than the related-chip header alone.
-2. Establish original counter frequency/units and timestamp roles;
-   identify correction stages and uncertainty, and bind to exact
+2. Establish the actual counter rate and correction-stage uncertainty
+   (nominal reporting conversion now recovered), qualify timestamp roles
+   and bind to exact
    exchange/radio/channel/session identity. Only then qualify via the
    shared arithmetic in #262.
 3. Parent #219 owns cooperative known-distance hardware qualification,
@@ -175,3 +179,104 @@ Evidence hashes:
 
 No Windows binary was executed. Do not copy the OS-level task identifier
 or the related MT6897 RTT identifier into the native MCU command enum.
+
+## Recovered classic FTM wire representation (2026-12-07 follow-up)
+
+The responder TX function at 0xe00a8ad6 is reached by the action-frame
+send path 0xe00a8d38 -> 0xe00a8e80 (the responder FSM measurement step
+at 0xe00a9442 calls it with the responder selector). It writes Public
+Action category 4 and FTM response action 33 at frame +24/+25
+(0xe00a8b4c–0xe00a8b56). It copies peer bytes +0xb0/+0xb1 to current
+dialog and follow-up token fields +26/+27. It clears the committed-valid
+flag before serializing; consequently a RAM capture after transmission
+need not retain a valid local measurement.
+
+The two timestamp fields are serialized from peer +0xb4/+0xb2 and
++0xbc/+0xb8 respectively. At 0xe00a8b6e the multiplier is **250**;
+0xe00a8b7e–0xe00a8bb4 and 0xe00a8bb8–0xe00a8bee multiply the low
+32-bit lane, add the carry to the multiplied high lane, and store
+six consecutive bytes at frame +28 and +34. The repeated opaque
+PP16 ID 0x2db occupies the high-byte extraction slot; its complete
+dictionary encoding is not independently recovered. The surrounding
+mul/mulhu and byte stores, matched to the standard 48-bit field layout
+and the inverse receive-side lane assembly below, establish the nominal
+multiplication and modulo 2^48. The standard FTM reporting tick is
+100 ps, so this path implies **25,000 ps per stored tick** (40 MHz
+nominal). This is a reporting conversion, not an oscillator measurement
+or physical uncertainty bound. The original source counter and fine
+interpolation/calibration stages still need independent qualification.
+Both error words in this TX path are explicitly set to zero
+(0xe00a8bf2–0xe00a8c06), i.e. *unknown*, not zero error.
+
+The receiver at 0xe00a9c20 checks action 33, finds the peer by transmitter
+address (frame +10) and scatters the original frame fields as follows:
+
+| Frame offset | Peer offset | Meaning |
+| --- | --- | --- |
+| 26 | 0x108 | Current dialog token |
+| 27 | 0x109 | Follow-up token |
+| 28–31 | 0x10c | Remote TOD low 32 bits |
+| 32–33 | 0x10a | Remote TOD high 16 bits |
+| 34–37 | 0x114 | Remote TOA low 32 bits |
+| 38–39 | 0x110 | Remote TOA high 16 bits |
+| 40–41 | 0x118 | Original TOD error word |
+| 42–43 | 0x11a | Original TOA error word |
+
+The error words are copied only after peer selector +8 matches the
+global selector +0x474 (0xe00a9cdc–0xe00a9d04). The incoming fields are
+not the locally measured T2/T3. The native diagnostic decoder preserves
+these independent sources and uses the existing checked FTM parser
+to compare an independently captured frame, including source address,
+original tokens, all timestamp bytes and both error words. Equality
+does not establish freshness, exchange identity or calibration.
+A zero follow-up token remains absent feedback; reserved bytes are
+still comparable for diagnostics.
+
+The initiator estimator at 0xe00a9a48 checks the local committed flag
+and received dialog/follow-up bookkeeping, rejects repeated values,
+then subtracts the two remote **low 32-bit** words and two local
+**low 32-bit** words. It uses absolute signed differences and the
+constant 250 before subtracting and halving (opaque PP16 0x1e5 occurs
+at the scaling operation). It updates the saved remote fields and
+counts samples; positive estimates are accumulated for the first four
+samples and subsequent estimates are accepted only in a narrow
+window around the current value (0xe00a9bf0–0xe00a9c0e). This is
+useful evidence about the original design, not an appropriate
+replacement for the native shared signed, full-width modular estimator.
+The consumer at 0xe00aa110–0xe00aa15c applies opposite ordering checks
+in initiator and responder modes. The responder wire builder establishes
+the first value as TOD and the second as TOA for that path; the
+native observation adapter continues requiring explicit independent
+role provenance rather than guessing based on numeric order alone.
+
+Artifacts on Acer: `ftm-321-20261207/host-dispatch/` under the original
+capture analysis. Headless scripts ExportFtmResponse.java,
+ExportFtmPeerRx.java, ExportFtmAir.java, ExportFtmCallers.java; direct
+call candidate scanner scan_direct_calls.py (halfword scanning yields
+false positives; compare actual decoded instruction boundaries).
+
+- response.txt SHA-256 b67daa7c22a1932d1b886527d753a95b28edbd63544d1c94639ac343bdb968d7
+- peer-rx.txt SHA-256 44f82ef16d61cb5441c8622bff55a8f0114c2d360f58e3b4c4fb23f10a5bfed7
+- air.txt SHA-256 32c50608820bb70d441804260a1aedd2659431c847c8aa4c748c1cd170ebf85b
+- callers.txt SHA-256 0842eb40305bfe2ba477a21a20121f6e87bc7be4e0d2bafce50299d9c76484d8
+
+## September image cross-reference
+
+Extracted MT7925 patch and RAM payloads from the official Windows
+26.40.3.70 distribution's MTK- container on Acer (windows-driver/firmware).
+RAM build 20260919161358, SHA-256
+c7552f9dbfb0c72e048ae8752fd484196f3a1d71b7a59c95097f7467fbeb1523;
+patch build 20260919161218, SHA-256
+1c0849e58068ba5af378ca760ccd765f0a55e3525157621a64b03207e5dce546.
+All four downloadable RAM regions retain identical load addresses,
+lengths and encryption flags to the August build (0x0090d000/0x12d90/0x21,
+0x02212800/0x5d7d0/0x01, 0x00404000/0x7fd0/0x01,
+0xe0026c00/0x913d0/0x01). The 0x00404000 payload is byte-identical.
+Other encrypted payloads differ. The September image omits the August
+non-download 0x4a340 region. No decrypted September code is available
+from this distribution; unchanged region geometry does not establish
+unchanged object offsets or MCU command support.
+
+Eight focused behavioral regressions and strict Clippy pass. The
+new scale is exposed only as nominal diagnostic conversion and raw
+received fields are kept separate from local observation qualification.

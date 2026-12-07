@@ -5,6 +5,7 @@
 //! It provides no hardware access, capability advertisement or RF activation.
 //! See docs/qualification/features/219-mt7925-implementation.md for provenance.
 
+use wireless_ieee80211::ranging::{ErrorField, Ftm, TICK_PS, TIMESTAMP_BITS};
 use wireless_mac80211::{
     clock_correlation::Class,
     ranging::{
@@ -21,7 +22,15 @@ pub const REGION_MIN_LEN: usize = 0x6_7e50;
 const PEER: usize = 0x6_77d8;
 const WORK: usize = 0x5_d994;
 const CONTROL: usize = 0x6_79d8;
-const COUNTER_BITS: u8 = 48;
+const COUNTER_BITS: u8 = TIMESTAMP_BITS;
+const COUNTER_MASK: u64 = (1_u64 << COUNTER_BITS) - 1;
+
+/// Scale used by the recovered responder's on-air FTM serializer.
+pub const REPORTING_SCALE: u64 = 250;
+
+/// Nominal stored-counter period implied by the on-air conversion, in ps.
+/// This is not a calibrated oscillator rate or a timestamp uncertainty.
+pub const NOMINAL_STORED_TICK_PS: u64 = REPORTING_SCALE * TICK_PS as u64;
 
 /// Firmware state names recovered from its indexed string table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,13 +136,75 @@ impl Mode {
 }
 
 /// Two stored 48-bit values in peer-context order, not necessarily
-/// chronological order. Their unit and correction provenance are external.
+/// chronological order.
+///
+/// The nominal reporting scale is known, but their
+/// clock incarnation, actual rate and correction provenance are external.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Pair {
     /// First value (peer context +0xb2/+0xb4).
     pub first: u64,
     /// Second value (peer context +0xb8/+0xbc).
     pub second: u64,
+}
+
+impl Pair {
+    /// Apply the recovered nominal FTM reporting scale, reducing each result
+    /// to the six on-air timestamp octets. This is diagnostic arithmetic:
+    /// it does not qualify an oscillator, undo corrections, or infer validity.
+    /// The multiplication is not invertible across a report-counter wrap.
+    ///
+    /// # Errors
+    /// Either stored value exceeds the recovered 48-bit field.
+    pub const fn reporting_ticks(self) -> Result<Self, Error> {
+        if self.first > COUNTER_MASK || self.second > COUNTER_MASK {
+            return Err(Error::InvalidPair);
+        }
+        Ok(Self {
+            first: (self.first * REPORTING_SCALE) & COUNTER_MASK,
+            second: (self.second * REPORTING_SCALE) & COUNTER_MASK,
+        })
+    }
+}
+
+/// The most recent received classic FTM fixed feedback, copied into the
+/// firmware peer context.
+///
+/// It may be stale or have a zero follow-up token.
+/// A diagnostic snapshot is not the original frame or a session receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceivedFeedback {
+    /// Original current dialog token, including zero.
+    pub dialog: u8,
+    /// Original previous-exchange token, including zero.
+    pub follow_up: u8,
+    /// Peer-reported TOD and TOA, in standard 100 ps reporting units.
+    pub timestamps: Pair,
+    /// Original TOD and TOA error words, including continuity bits.
+    pub errors: [ErrorField; 2],
+}
+
+impl ReceivedFeedback {
+    /// Compare the stored fixed fields with an independently captured frame
+    /// parsed by the common IEEE 802.11 decoder. Zero follow-up is not a
+    /// measurement even if its reserved timestamp fields match.
+    ///
+    /// This compares bytes only: peer, incarnation, age, replay and validity
+    /// checks still belong to the existing shared ranging session.
+    #[must_use = "a match is diagnostic evidence, not exchange ownership"]
+    pub fn matches_frame(self, frame: Ftm<'_>) -> bool {
+        let bytes = frame.fixed();
+        let tod = self.timestamps.first.to_le_bytes();
+        let toa = self.timestamps.second.to_le_bytes();
+        self.timestamps.first <= COUNTER_MASK
+            && self.timestamps.second <= COUNTER_MASK
+            && bytes[2] == self.dialog
+            && bytes[3] == self.follow_up
+            && bytes[4..10] == tod[..6]
+            && bytes[10..16] == toa[..6]
+            && bytes[16..18] == self.errors[0].to_wire()
+            && bytes[18..20] == self.errors[1].to_wire()
+    }
 }
 
 /// Original single-peer context from a diagnostic capture.
@@ -155,6 +226,12 @@ pub struct Peer {
     pub current: Pair,
     /// Earlier pair retained by the firmware, without an independent validity flag.
     pub previous: Pair,
+    /// Original responder dialog token in the outgoing frame context.
+    pub tx_dialog: u8,
+    /// Original responder follow-up token in the outgoing frame context.
+    pub tx_follow_up: u8,
+    /// Received remote frame fields, separate from the local timing pair.
+    pub received: ReceivedFeedback,
 }
 
 /// Original hardware timing-result workspace.
@@ -270,6 +347,20 @@ impl Snapshot {
                     first: ticks(peer, 0xd4, 0xd2),
                     second: ticks(peer, 0xdc, 0xd8),
                 },
+                tx_dialog: peer[0xb0],
+                tx_follow_up: peer[0xb1],
+                received: ReceivedFeedback {
+                    dialog: peer[0x108],
+                    follow_up: peer[0x109],
+                    timestamps: Pair {
+                        first: ticks(peer, 0x10c, 0x10a),
+                        second: ticks(peer, 0x114, 0x110),
+                    },
+                    errors: [
+                        ErrorField::from_wire(array(peer, 0x118)),
+                        ErrorField::from_wire(array(peer, 0x11a)),
+                    ],
+                },
             },
             workspace: Workspace {
                 address: array(work, 0x119),
@@ -282,6 +373,18 @@ impl Snapshot {
                 },
             },
         })
+    }
+
+    /// Compare the recorded remote FTM fields against an actual incoming
+    /// frame, including the original transmitter. This is a read-only
+    /// diagnostic consistency check, not session correlation.
+    #[must_use = "a matching record does not establish freshness or validity"]
+    pub fn matches_received_feedback(&self, frame: Ftm<'_>) -> bool {
+        self.mode == Mode::Initiator
+            && self.peer.active != 0
+            && self.selector == u32::from(self.peer.selector)
+            && self.peer.address == frame.header().addresses.transmitter
+            && self.peer.received.matches_frame(frame)
     }
 
     /// Convert a committed pair to shared ranging observations, using only
@@ -323,7 +426,7 @@ impl Snapshot {
             return Err(Error::Identity);
         }
         let pair = self.peer.current;
-        if pair.first >> COUNTER_BITS != 0 || pair.second >> COUNTER_BITS != 0 {
+        if pair.first > COUNTER_MASK || pair.second > COUNTER_MASK {
             return Err(Error::InvalidPair);
         }
         let make = |ticks, t: &TimestampEvidence| Observation {
