@@ -431,3 +431,23 @@ verifies the root offline before invoking Platform::fence_dma.
 Per-member observations do not suffice to implement that method.
 The exclusive Wave7 lease has been requested again on #354; the
 physical fence remains outstanding.
+
+The compile-only Rust integration probe was rebuilt from the recovered
+branch in a temporary source copy with the prior qualification patch
+(updated for the Option<bool> reset decode signature). Both the
+ath12k_adapter_check.o and wave7_dma_fence_helper.o ARM64 Kbuild
+targets compiled successfully via the existing managed compiler.
+
+The sample harness now rejects missing, ambiguous, expired, future,
+released or non-Wave7 lease receipts before SSH. It copies and
+revalidates the lease before observation and checks that the original
+receipt remains active and byte-identical afterwards. This validates
+the recorded receipt, not the scope granted by the coordinator;
+the operator must still hold the exclusive physical lease and qualify
+raw MMIO access. The focused capture test exercises admission,
+transport failure and a lease revoked during observation without
+touching the router. Run with an existing worker scratch directory:
+
+```sh
+scripts/physical-wireless/wave7-fence-capture-test.sh "$scratch"
+```
