@@ -968,3 +968,158 @@ fn station_registration_and_service_tickets_fence_foreign_and_retired_arenas() -
     check(replacement.cancel_service(&mut arena, new.ticket, &mut []))?;
     Ok(())
 }
+
+#[test]
+fn tim_sparse_station_membership_and_dtim_group_bit() -> Result<(), String> {
+    let mut tim = Tim::new();
+    for aid in [16, 23, 24, 40] {
+        assert!(tim.set(check(Aid::new(aid))?, true));
+    }
+    let mut out = [0xa5; 256];
+    // Offset two octets; byte 4 is an empty interior octet, not removable.
+    assert_eq!(
+        check(tim.write(nz(3)?, 0, true, &mut out))?,
+        [5, 7, 0, 3, 3, 0x81, 1, 0, 1]
+    );
+    assert_eq!(out[9..], [0xa5; 247]);
+    assert!(tim.set(check(Aid::new(40))?, false));
+    assert_eq!(
+        check(tim.write(nz(3)?, 1, true, &mut out))?,
+        [5, 5, 1, 3, 2, 0x81, 1]
+    );
+
+    // Interpret the emitted element as a sleeping receiver would: its own
+    // AID may lie before, inside or after the transmitted partial bitmap.
+    // The expected set is the traffic we actually enqueued, not a second
+    // implementation of bitmap compression.
+    for pattern in 0..64_u16 {
+        let mut tim = Tim::new();
+        let pending: Vec<_> = (1..=2007_u16)
+            .filter(|aid| (aid * 17 + pattern * 31) % 211 < pattern % 13)
+            .collect();
+        for &aid in &pending {
+            assert!(tim.set(check(Aid::new(aid))?, true));
+        }
+        for (count, group) in [(0, false), (0, true), (2, true), (2, false)] {
+            out.fill(0xa5);
+            let element = check(tim.write(nz(3)?, count, group, &mut out))?;
+            assert_eq!(element[..1], [5]);
+            assert_eq!(usize::from(element[1]) + 2, element.len());
+            assert_eq!(element[2..4], [count, 3]);
+            assert_eq!(element[4] & 1 != 0, count == 0 && group);
+            let offset = usize::from(element[4] & 0xfe);
+            let bitmap = &element[5..];
+            assert_ne!(bitmap, []);
+            for aid in 0..=2007_u16 {
+                let byte = usize::from(aid / 8)
+                    .checked_sub(offset)
+                    .and_then(|index| bitmap.get(index));
+                let indicated = byte.is_some_and(|byte| byte & (1 << (aid % 8)) != 0);
+                assert_eq!(
+                    indicated,
+                    pending.binary_search(&aid).is_ok(),
+                    "AID {aid}, pattern {pattern}"
+                );
+            }
+            if pending.is_empty() {
+                assert_eq!(bitmap, [0]);
+                assert_eq!(offset, 0);
+            } else {
+                // A legal partial bitmap must not omit pending traffic or
+                // retain a redundant trailing zero or leading zero pair.
+                assert_ne!(bitmap.last(), Some(&0));
+                assert!(!bitmap.starts_with(&[0, 0]));
+            }
+            let used = element.len();
+            assert!(out[used..].iter().all(|byte| *byte == 0xa5));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn negotiated_uapsd_limits_do_not_release_legacy_poll_traffic() -> Result<(), String> {
+    for (maximum, batches) in [
+        (MaxService::Two, &[2, 2, 2, 1][..]),
+        (MaxService::Four, &[4, 3][..]),
+        (MaxService::Six, &[6, 1][..]),
+        (MaxService::Unlimited, &[7][..]),
+    ] {
+        let mut storage = [None; 1];
+        let mut ap = ap(&mut storage)?;
+        let peer = check(ap.associate(check(Aid::new(1))?))?;
+        let mut arena = pool(16, 1)?;
+        let mut sta = check(Station::new(
+            &mut arena,
+            peer,
+            StationPolicy {
+                sleep: PowerSaveOwner::Host,
+                service: PowerSaveOwner::Host,
+                tim: PowerSaveOwner::Host,
+            },
+            check(AccessCategories::new(1))?,
+            maximum,
+        ))?;
+        check(sta.set_asleep(peer, PowerSaveOwner::Host, true))?;
+        for packet in 1..=7 {
+            check(sta.buffer(
+                &mut arena,
+                Ac::Voice,
+                QueueKind::Buffered,
+                packet,
+                0,
+                &mut [],
+            ))?;
+        }
+        assert_eq!(check(sta.tim_pending(&arena))?, Some(false));
+        check(sta.buffer(
+            &mut arena,
+            Ac::BestEffort,
+            QueueKind::Buffered,
+            100,
+            0,
+            &mut [],
+        ))?;
+        let mut batch = [const { None }; 7];
+        assert_eq!(
+            sta.trigger(&mut arena, Trigger::Uapsd(Ac::BestEffort), &mut batch),
+            Err(Error::AccessCategories)
+        );
+        let mut delivered = Vec::new();
+        for (index, &count) in batches.iter().enumerate() {
+            let service = check(sta.trigger(&mut arena, Trigger::Uapsd(Ac::Voice), &mut batch))?;
+            let more_data = index + 1 < batches.len();
+            assert_eq!(service.response, Response::Host { count, more_data });
+            assert!(
+                service
+                    .frame_policy(count - 1, true)
+                    .ok_or("terminal")?
+                    .eosp
+            );
+            assert!(service.frame_policy(count, true).is_none());
+            check(sta.arm_service(&arena, service.ticket))?;
+            check(sta.commit_service(&mut arena, service.ticket))?;
+            for packet in batch.iter_mut().take(count) {
+                delivered.push(packet.take().ok_or("packet")?.into_packet());
+            }
+            check(sta.finish_service(service.ticket))?;
+            assert_eq!(check(sta.tim_pending(&arena))?, Some(true));
+        }
+        assert_eq!(delivered, [1, 2, 3, 4, 5, 6, 7]);
+        let poll = check(sta.trigger(&mut arena, Trigger::Poll, &mut batch))?;
+        assert_eq!(
+            poll.response,
+            Response::Host {
+                count: 1,
+                more_data: false
+            }
+        );
+        check(sta.arm_service(&arena, poll.ticket))?;
+        check(sta.commit_service(&mut arena, poll.ticket))?;
+        assert_eq!(batch[0].take().ok_or("legacy packet")?.into_packet(), 100);
+        check(sta.finish_service(poll.ticket))?;
+        assert_eq!(check(sta.tim_pending(&arena))?, Some(false));
+        assert_eq!(arena.normal(), 0);
+    }
+    Ok(())
+}
