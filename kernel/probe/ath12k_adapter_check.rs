@@ -445,6 +445,41 @@ mod startup_codegen {
     }
     type Group = super::recovery::Group<ProbePlatform, ProbeProtocol, ProbeUpper>;
     #[used]
+    static PLATFORM_FAULT: fn(&dyn super::ath12k_production::FaultSignal, BootIdentity) =
+        |signal, boot| signal.failed(boot);
+    struct ProbeFrontend;
+    // SAFETY: compile-only frontend, never registered on a physical device.
+    // The test platform deliberately rejects every physical operation.
+    unsafe impl super::ath12k_production::Frontend for ProbeFrontend {
+        type Control = ProbeControl;
+        type Platform = ProbePlatform;
+        type Upper = ProbeUpper;
+
+        fn prepare(
+            group: super::ath12k_platform::ReadyGroup,
+            _fault: Arc<dyn super::ath12k_production::FaultSignal>,
+        ) -> Result<Group> {
+            group
+                .prepare(|_| Ok((ProbeProtocol, ProbeControl)))?
+                .bind(|boot, _| Ok(ProbePlatform(boot)), ProbeUpper)
+        }
+    }
+
+    #[used]
+    static PLATFORM_REGISTER: unsafe fn(
+        &'static CStr,
+        &'static ThisModule,
+    ) -> Result<
+        core::pin::Pin<
+            KBox<
+                kernel::driver::Registration<
+                    kernel::platform::Adapter<super::ath12k_production::Driver<ProbeFrontend>>,
+                >,
+            >,
+        >,
+    > = super::ath12k_production::register::<ProbeFrontend>;
+
+    #[used]
     static PLATFORM_BIND: fn(super::ath12k_platform::BootGroup<ProbeControl>) -> Result<Group> =
         |group| group.bind(|boot, _| Ok(ProbePlatform(boot)), ProbeUpper);
     #[used]
@@ -628,6 +663,9 @@ mod datapath_group;
 #[allow(dead_code, reason = "compile-only physical WSI graph qualification")]
 #[path = "../adapter/ath12k_platform.rs"]
 mod ath12k_platform;
+
+#[path = "../adapter/ath12k_production.rs"]
+mod ath12k_production;
 
 #[used]
 static PLATFORM_GRAPH: fn(

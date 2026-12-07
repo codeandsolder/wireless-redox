@@ -4,6 +4,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/of_reserved_mem.h>
@@ -327,4 +328,18 @@ int wireless_redox_platform_node_info(struct device_node *node,
 		info->next = NULL;
 	}
 	return ret;
+}
+
+
+bool wireless_redox_platform_module_hold(void);
+void wireless_redox_platform_module_release(void);
+
+bool wireless_redox_platform_module_hold(void)
+{
+	return try_module_get(THIS_MODULE);
+}
+
+void wireless_redox_platform_module_release(void)
+{
+	module_put(THIS_MODULE);
 }

@@ -50,6 +50,8 @@ pub enum Error {
     Incomplete,
     /// No original resource owner was supplied.
     MissingOwner,
+    /// The original binding epoch is no longer admitting this transition.
+    Closed,
 }
 
 /// Canonical WSI order beginning at the controller, or a standalone
@@ -288,5 +290,163 @@ impl Plan {
     /// Members in WSI order for the original group capability barrier.
     pub fn members(&self) -> impl Iterator<Item = Member> + '_ {
         self.members.iter().flatten().copied()
+    }
+}
+
+/// Linux binding lifetime, independent of the hardware recovery cursor.
+/// The original callback leases survive resource retirement and prevent
+/// replacement of a partly removed group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingPhase {
+    /// Waiting for the complete original topology.
+    Collecting,
+    /// All original callbacks admitted, startup pending.
+    Starting,
+    /// Group startup handed off to the native runtime.
+    Running,
+    /// Admission closed; original hardware owners still retained.
+    Closing,
+    /// Hardware retired; wait for every Linux binding to disappear.
+    Retired,
+    /// A non-fallible removal failed. Never retry using a lost DMA domain.
+    Quarantined,
+}
+
+/// The exact callback inventory remains valid even after assembly is consumed.
+#[derive(Clone, Debug)]
+pub struct Bindings {
+    topology: Topology,
+    slots: [Option<Binding>; MAX_DEVICES],
+    phase: BindingPhase,
+}
+
+impl Bindings {
+    /// Start collecting the original Linux callback leases.
+    #[must_use = "retain callback identities through whole-group retirement"]
+    pub const fn new(topology: Topology) -> Self {
+        Self {
+            topology,
+            slots: [None; MAX_DEVICES],
+            phase: BindingPhase::Collecting,
+        }
+    }
+
+    /// Current binding lifetime.
+    #[must_use = "reject admission after the original epoch is invalidated"]
+    pub const fn phase(&self) -> BindingPhase {
+        self.phase
+    }
+
+    /// Admit a callback. Return the complete boot inventory only when the
+    /// final physical slot is filled. Callers commit this alongside private
+    /// resource admission, before making startup visible.
+    ///
+    /// # Errors
+    /// Closed group, foreign node/chip or repeated physical device.
+    pub fn admit(&mut self, binding: Binding) -> Result<Option<Inventory>, Error> {
+        if self.phase != BindingPhase::Collecting {
+            return Err(Error::Closed);
+        }
+        let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
+        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.chip) {
+            return Err(Error::Foreign);
+        }
+        if self.slots[slot].is_some()
+            || self
+                .slots
+                .iter()
+                .flatten()
+                .any(|b| b.boot.device == binding.boot.device)
+        {
+            return Err(Error::Occupied);
+        }
+        let mut next = self.slots;
+        next[slot] = Some(binding);
+        let complete = next
+            .iter()
+            .zip(&self.topology.ordered)
+            .all(|(binding, node)| binding.is_some() == node.is_some());
+        let inventory = if complete {
+            Some(Inventory::new(&next.map(|b| b.map(|b| b.boot))).map_err(|_| Error::Occupied)?)
+        } else {
+            None
+        };
+        self.slots = next;
+        if complete {
+            self.phase = BindingPhase::Starting;
+        }
+        Ok(inventory)
+    }
+
+    /// Confirm that this is the original, still attached callback.
+    #[must_use = "reject foreign or stale Linux callbacks"]
+    pub fn contains(&self, binding: Binding) -> bool {
+        self.topology
+            .slot(binding.node)
+            .is_some_and(|slot| self.slots[slot] == Some(binding))
+    }
+
+    /// Complete startup, only if not already invalidated.
+    ///
+    /// # Errors
+    /// The original startup is not pending.
+    pub fn running(&mut self) -> Result<(), Error> {
+        if self.phase != BindingPhase::Starting {
+            return Err(Error::Closed);
+        }
+        self.phase = BindingPhase::Running;
+        Ok(())
+    }
+
+    /// Invalidate the entire original binding epoch.
+    pub const fn close(&mut self) {
+        if matches!(
+            self.phase,
+            BindingPhase::Collecting | BindingPhase::Starting | BindingPhase::Running
+        ) {
+            self.phase = BindingPhase::Closing;
+        }
+    }
+
+    /// Record the result of original hardware retirement.
+    ///
+    /// # Errors
+    /// The group is not closing.
+    pub fn finish(&mut self, quarantined: bool) -> Result<(), Error> {
+        if self.phase != BindingPhase::Closing {
+            return Err(Error::Closed);
+        }
+        self.phase = if quarantined {
+            BindingPhase::Quarantined
+        } else {
+            BindingPhase::Retired
+        };
+        Ok(())
+    }
+
+    /// Consume one exact Linux callback after retirement or terminal quarantine.
+    ///
+    /// # Errors
+    /// Foreign or stale callback, or retirement has not completed.
+    pub fn detach(&mut self, binding: Binding) -> Result<(), Error> {
+        if !matches!(
+            self.phase,
+            BindingPhase::Retired | BindingPhase::Quarantined
+        ) {
+            return Err(Error::Closed);
+        }
+        let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
+        if self.slots[slot] != Some(binding) {
+            return Err(Error::Foreign);
+        }
+        self.slots[slot] = None;
+        Ok(())
+    }
+
+    /// The registry may release this topology only after every original
+    /// Linux callback is gone and the hardware retirement succeeded.
+    #[must_use = "keep the registry entry until all original callbacks detach"]
+    pub fn reapable(&self) -> bool {
+        self.phase == BindingPhase::Retired && self.slots.iter().all(Option::is_none)
     }
 }

@@ -206,6 +206,10 @@ impl PreparedMember {
         }))
     }
 
+    pub(crate) const fn topology(&self) -> &Topology {
+        self.graph.topology()
+    }
+
     pub(crate) fn binding(&self) -> Binding {
         Binding {
             node: self.graph.origin(),

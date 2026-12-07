@@ -261,3 +261,58 @@ fn stale_withdraw_cannot_retire_replacement_owner() -> Result<(), Error> {
     assert_eq!(owners[1].as_deref(), Some("peer"));
     Ok(())
 }
+
+#[test]
+fn callback_leases_survive_the_hardware_owner() -> Result<(), Error> {
+    use wireless_ath12k::platform_group::{BindingPhase, Bindings};
+    let topology = Topology::new(&[WAVE1, WAVE0])?;
+    let first = binding(WAVE0, NonZeroU64::MIN, None);
+    let second = binding(WAVE1, NonZeroU64::MIN.saturating_add(1), Some(true));
+    let mut callbacks = Bindings::new(topology);
+    assert_eq!(callbacks.admit(second)?, None);
+    assert_eq!(callbacks.running(), Err(Error::Closed));
+    assert_eq!(callbacks.admit(second), Err(Error::Occupied));
+    let inventory = callbacks.admit(first)?.ok_or(Error::Incomplete)?;
+    assert_eq!(inventory.device_index(first.boot), Some(0));
+    assert_eq!(inventory.device_index(second.boot), Some(1));
+    callbacks.running()?;
+    callbacks.close();
+    assert_eq!(callbacks.phase(), BindingPhase::Closing);
+    assert_eq!(callbacks.detach(first), Err(Error::Closed));
+    callbacks.finish(false)?;
+    callbacks.detach(second)?;
+    assert!(!callbacks.reapable());
+    assert_eq!(callbacks.admit(second), Err(Error::Closed));
+    assert_eq!(callbacks.detach(second), Err(Error::Foreign));
+    callbacks.detach(first)?;
+    assert!(callbacks.reapable());
+    Ok(())
+}
+
+#[test]
+fn incomplete_remove_and_failed_unbind_never_reopen() -> Result<(), Error> {
+    use wireless_ath12k::platform_group::{BindingPhase, Bindings};
+    let topology = Topology::new(&[WAVE0, WAVE1])?;
+    let first = binding(WAVE0, NonZeroU64::MIN, None);
+    let second = binding(WAVE1, NonZeroU64::MIN.saturating_add(1), None);
+    for quarantine in [false, true] {
+        let mut callbacks = Bindings::new(topology);
+        callbacks.admit(first)?;
+        callbacks.close();
+        assert_eq!(callbacks.admit(second), Err(Error::Closed));
+        callbacks.finish(quarantine)?;
+        callbacks.close();
+        assert_eq!(callbacks.finish(false), Err(Error::Closed));
+        assert_eq!(
+            callbacks.phase(),
+            if quarantine {
+                BindingPhase::Quarantined
+            } else {
+                BindingPhase::Retired
+            }
+        );
+        callbacks.detach(first)?;
+        assert_eq!(callbacks.reapable(), !quarantine);
+    }
+    Ok(())
+}
