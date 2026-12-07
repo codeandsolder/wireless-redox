@@ -184,6 +184,7 @@ pub struct Authority {
     pending: Option<Pending>,
     serial: u64,
     last: Stamp,
+    changed: Stamp,
 }
 
 impl Authority {
@@ -221,6 +222,7 @@ impl Authority {
             pending: None,
             serial: 0,
             last: now,
+            changed: now,
         })
     }
 
@@ -315,6 +317,34 @@ impl Authority {
         }
     }
 
+    pub(super) fn qualify_request(&self, request: Request) -> Result<Mode, Error> {
+        let mode = match request.signal {
+            Some(signal) => self.caps.update(self.snapshot.advertised, signal)?,
+            None => self.snapshot.advertised,
+        };
+        if !request.prepare.valid(self.hw)
+            || !request.target.valid(self.hw)
+            || !request.prepare.covers(self.caps, self.snapshot.advertised)
+            || !request.prepare.covers(self.caps, mode)
+            || !request.target.covers(self.caps, mode)
+        {
+            return Err(Error::Unsupported);
+        }
+        Ok(mode)
+    }
+
+    pub(super) const fn changed(&self) -> Stamp {
+        self.changed
+    }
+
+    pub(super) fn admit_advice(&self, constraints: Constraints) -> Result<(), Error> {
+        self.gate(constraints)?;
+        if self.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
     /// Begin a single-notification or purely physical transition.
     ///
     /// # Errors
@@ -334,18 +364,7 @@ impl Authority {
         self.clock(now)?;
         // Reserve space for every possible operation, including rollback.
         self.serial.checked_add(3).ok_or(Error::Exhausted)?;
-        let mode = match request.signal {
-            Some(signal) => self.caps.update(self.snapshot.advertised, signal)?,
-            None => self.snapshot.advertised,
-        };
-        if !request.prepare.valid(self.hw)
-            || !request.target.valid(self.hw)
-            || !request.prepare.covers(self.caps, self.snapshot.advertised)
-            || !request.prepare.covers(self.caps, mode)
-            || !request.target.covers(self.caps, mode)
-        {
-            return Err(Error::Unsupported);
-        }
+        let mode = self.qualify_request(request)?;
         let p = Pending {
             request,
             mode,
@@ -446,6 +465,7 @@ impl Authority {
                 }
             }
             Outcome::Confirmed => {
+                self.changed = now;
                 match work.operation {
                     Operation::Apply(chains) => {
                         self.snapshot.applied = chains;

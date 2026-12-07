@@ -7,6 +7,8 @@ use crate::telemetry::Scope;
 
 mod local;
 mod peer;
+/// Optional measured power and service tradeoff advice.
+pub mod power;
 mod wire;
 
 pub use local::{

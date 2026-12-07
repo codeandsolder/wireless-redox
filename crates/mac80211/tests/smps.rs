@@ -461,3 +461,117 @@ fn invalid_hardware_and_capabilities_are_rejected() -> Result<(), String> {
     assert_eq!(cap.update(m, Signal::Vht(vht)), Err(Error::Unsupported));
     Ok(())
 }
+
+#[test]
+fn power_advice_requires_comparable_actual_service_and_power() -> Result<(), String> {
+    use core::num::NonZeroU32;
+    use wireless_mac80211::{
+        link_policy::Metrics,
+        smps::power::{Candidate, Choice, Observation, Policy, Service},
+    };
+    let full = chains(3, 3, 3, Width::W80, false)?;
+    let single = chains(1, 1, 3, Width::W80, false)?;
+    let mode = mode(Smps::Off, Width::W80, 2)?;
+    let a = owner(mode, full)?;
+    let service = Service {
+        min_goodput_bps: nz(1_000_000)?,
+        max_p99_delay_us: nz(500)?,
+    };
+    let policy = Policy {
+        max_age_ns: nz(100)?,
+        min_window_ns: nz(20)?,
+        min_dwell_ns: nz(50)?,
+        min_saving_mw: NonZeroU32::new(25).ok_or("saving")?,
+        service: [Some(service); 4],
+    };
+    let baseline = Observation {
+        identity: identity(false)?,
+        constraints: gate()?.revision,
+        workload: nz(81)?,
+        mode,
+        chains: full,
+        start: stamp(0)?,
+        end: stamp(40)?,
+        power_mw: 300,
+        metrics: [Metrics {
+            goodput_bps: Some(2_000_000),
+            p99_delay_us: Some(100),
+            ..Metrics::default()
+        }; 4],
+    };
+    let request = Request {
+        signal: Some(Signal::Smps(Smps::Static)),
+        prepare: full,
+        target: single,
+    };
+    let mut observation = Observation {
+        mode: Mode {
+            smps: Smps::Static,
+            ..mode
+        },
+        chains: single,
+        power_mw: 200,
+        ..baseline
+    };
+    let qualified = Candidate {
+        request,
+        observed: observation,
+    };
+    observation.metrics[0].p99_delay_us = None;
+    let unknown = Candidate {
+        request,
+        observed: Observation {
+            power_mw: 20,
+            ..observation
+        },
+    };
+    let foreign = Candidate {
+        request,
+        observed: Observation {
+            workload: nz(82)?,
+            power_mw: 10,
+            ..qualified.observed
+        },
+    };
+    let slow = Candidate {
+        request,
+        observed: Observation {
+            metrics: [Metrics {
+                goodput_bps: Some(1000),
+                ..baseline.metrics[0]
+            }; 4],
+            power_mw: 10,
+            ..qualified.observed
+        },
+    };
+    let candidates = [unknown, foreign, slow, qualified];
+    assert_eq!(
+        check(policy.choose(&a, gate()?, stamp(49)?, &baseline, &candidates))?,
+        None
+    );
+    assert_eq!(
+        check(policy.choose(&a, gate()?, stamp(60)?, &baseline, &candidates))?,
+        Some(Choice {
+            index: 3,
+            saved_mw: 100
+        })
+    );
+    assert_eq!(
+        check(policy.choose(&a, gate()?, stamp(141)?, &baseline, &candidates))?,
+        None
+    );
+    assert_eq!(
+        policy.choose(
+            &a,
+            Constraints {
+                service_ready: false,
+                ..gate()?
+            },
+            stamp(60)?,
+            &baseline,
+            &candidates
+        ),
+        Err(Error::Blocked)
+    );
+    Ok(())
+}
