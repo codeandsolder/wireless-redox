@@ -221,3 +221,92 @@ has a 48-byte frame, with GCC observer and decoder still 144/16.
 Both syscon/address-resource API references are exported in exact
 Module.symvers. Compile-only registration patch and log retained,
 scratch sources/objects removed.
+
+## 20:52 CET PCIe evidence and independent capture module
+
+Recovered the six archived commits on main 56d36bb. The stock root
+ELF's controller array at 0xc00a7c68 references the port-1 descriptor
+at 0xc00a78a0. Its region table at 0xc00a7800 maps DBI 0x18000000 and
+PARF physical 0x88000 / virtual 0xa0088000. The initialization array
+at 0xc008cd20 begins with the five words (1, 4, 0x1a8, 0x3f, 0x1e).
+The interpreter at 0xc0011cb4–0xc0011cd8 implements opcode 4 as a
+masked register write. Thus the low six bits of PARF+0x1a8 are an
+address threshold initialized to 30, not a drain counter.
+At 0xc0011d70 the firmware enables LTSSM (bit 8 of PARF+0x1b0);
+0xc0011dc0–0xc0011dfc polls PARF+0x24 bit 30 during link training.
+
+The archived Q6 crash dump on Asus,
+`/home/jan/firmware/wave7/captures/q6-devcore/e9bc22fbb89929d0d471339365ed059a973bd8bd6d26338c304ef74040551c33.elf`,
+contains the runtime controller table at VA 0xc0151558 (four
+records, stride 0x7c). Only index 1 is populated: descriptor
+0xc00a78a0, cached DBI+0x80 at +0x60/+0x64 = 0x30130008 and cached
+PARF+0x1b0 at +0x74 = 0x111. The high half of the DBI word is the
+PCIe Link Status (Gen3 x1, DLL active); this is a cached observation
+from the actual boot, not a current shutdown sample. Firmware
+0xc0011ac0 copies these register values into the fatal snapshot.
+No actual flush-completion observation was recovered from the dump.
+
+The Rust PCIe decoder treats link activity, transition, flush pending
+and flush complete separately. The low-to-high completion edge must
+be bracketed by matching original boot identities; stale high and
+all-ones samples do not qualify. It does not establish uninterrupted
+isolation or a WCSS drain. The C observer reserves the exact disabled
+DT root-port resources, checks AHB/AUX/AXI branch state and reset state
+before and after, validates the PCIe capability and rejects inconsistent
+or absent reads. The firmware remains the controller owner; those
+checks do not guarantee safe AP MMIO access across its transitions.
+
+Live receipt `wave7-fence-354-20261207-pcie-clocks` adds GCC offsets
+0x28030=1 and 0x28070=0x4221 on the unchanged live boot. Six host
+behavioral tests pass. Actual ARM64 compilation succeeded, with stack
+frames 16 bytes (reset decoder), 16 (epoch edge), 96 (PCIe observer),
+80 (bridge observer), 144 (GCC observer). The previously documented
+2208-byte unrelated RX admission frame remains outside this scope.
+
+### Read-only capture preparation
+
+The separate C qualification module shares the production observation
+helper and header. It never binds or unbinds a radio, writes an MMIO
+register, changes a clock, or invokes remoteproc/reset. Its debugfs
+files are mode 0400. By default only GCC is exposed; bridge and PCIe
+are exposed only with the explicit load-time `qualify_raw=1` parameter.
+Each read records a boottime-ns interval and complete raw register
+snapshot. This is diagnostic C glue, not a replacement driver or a
+DMA fence. Do not opt in or sample raw blocks unless stable AP access
+has been independently established, including during any transition.
+
+Build using the actual target's prepared kernel wrapper:
+
+```sh
+scripts/physical-wireless/wave7-fence-capture.sh build \
+    "$new_build_dir" "$exact_kernel_make_wrapper" -j4
+```
+
+The dedicated recipe passed actual 6.18.64 AArch64 modpost using managed
+sccache and the prepared native kernel. Its module vermagic is
+`6.18.64 SMP mod_unload aarch64`; no external module dependencies.
+The existing CONFIG_MODULE_STRIPPED=y removes MODULE_DESCRIPTION
+and causes a modpost warning despite the source declaration.
+This does not certify the currently running stock image ABI. The
+Nov27 archive retains matching original Module.symvers checksum
+deb03395fd135a8bc0327ab85b73c9c7886a3a33fcb9fcaed51ac5530a20814b
+in several copied build trees, but the live /sys/kernel/notes returns
+zeros and the exact running image has not been matched.
+
+Only the exclusive physical lease holder may deploy a capture module
+after checking the running ABI, and should hold the common physical
+test lock for the entire experiment. With the module already loaded,
+the individual sample command copies the lease and records the same
+boot at both ends; it does not acquire a second lock or change the
+hardware configuration:
+
+```sh
+scripts/physical-wireless/wave7-fence-capture.sh sample \
+    "$new_receipt_dir" "$lease_receipt" gcc before-stop
+```
+
+Repeat with the specific qualified raw block (bridge or pcie) and
+phase only where AP access is safe. A sample is labelled
+observation-not-fenced, never qualified. No raw live reads or module
+loads have occurred. The physical lease and held drain contract
+remain outstanding.
