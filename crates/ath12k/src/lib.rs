@@ -98,6 +98,7 @@ pub mod sawf;
 pub mod scan;
 pub mod smps_control;
 pub mod sounding;
+pub mod spatial_reuse_control;
 pub mod srng;
 pub mod srng_hw;
 pub mod tcl;
