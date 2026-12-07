@@ -338,22 +338,22 @@ pub struct RxPeer {
 
 impl RxPeer {
     /// Reported `QoS` data indication (rather than `QoS` null).
-    #[must_use]
+    #[must_use = "The reported QoS data indication must be inspected"]
     pub const fn data(self) -> bool {
         self.flags & 1 != 0
     }
     /// Reported MCS.
-    #[must_use]
+    #[must_use = "The reported modulation and coding scheme must be inspected"]
     pub const fn mcs(self) -> u32 {
         (self.flags >> 1) & 31
     }
     /// Reported NSS, not the command NSS code.
-    #[must_use]
+    #[must_use = "The reported spatial stream count must be inspected"]
     pub const fn nss(self) -> u32 {
         (self.flags >> 6) & 15
     }
     /// Reported GI/LTF selector.
-    #[must_use]
+    #[must_use = "The reported guard interval and LTF selector must be inspected"]
     pub const fn gi_ltf(self) -> u32 {
         (self.flags >> 10) & 15
     }
@@ -614,7 +614,7 @@ impl Transaction {
     }
 
     /// Current phase.
-    #[must_use]
+    #[must_use = "The phase determines whether the producer still owns the transaction"]
     pub const fn phase(&self) -> Phase {
         self.phase
     }
