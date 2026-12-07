@@ -1,0 +1,555 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Station report ABI and publication behavior, independent of legacy transcripts.
+mod report_wire;
+use core::num::{NonZeroU32, NonZeroU64};
+use report_wire::{Attr, Test, absent, children, exact, one, parse};
+use wireless_cfg80211::{
+    dispatch::{
+        Error,
+        replies::{ByteCount, Capability, Counters, Encoding, LinkRate, Station, StationInfo},
+    },
+    inventory::{
+        Authority, FrequencyRange, Generations, Interface, InterfaceRegistration, InterfaceView,
+        Link, Profile, Radio, Selector, Wiphy,
+        capability::{Common, Role},
+    },
+};
+
+fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Test<T> {
+    r.map_err(|e| format!("{e:?}"))
+}
+
+fn interfaces() -> Test<[InterfaceView; 2]> {
+    let ns = NonZeroU64::MIN;
+    let profile = Profile {
+        radios: &[Radio {
+            id: ns,
+            common: Common {
+                roles: Role::Station.bit() | Role::Nan.bit(),
+                features: 0,
+                extended: [0; 4],
+                mlo_roles: 0,
+                max_links: 1,
+                netns: true,
+            },
+            frequencies: &[FrequencyRange {
+                low: 2_400_000,
+                high: 2_500_000,
+            }],
+            combinations: &[],
+        }],
+        software_roles: 0,
+        combinations: &[],
+    };
+    let mut authority = check(Authority::new(
+        Generations::default(),
+        [None::<Wiphy<Profile<'_>>>; 1],
+        [const { None::<Interface> }; 2],
+        [None::<Link>; 1],
+    ))?;
+    let mut reg = authority.registry();
+    let wiphy = check(reg.reserve_wiphy(ns, profile))?;
+    check(reg.publish_wiphy(wiphy))?;
+    let mut create = |role, ifindex| {
+        let id = check(reg.reserve_interface(
+            wiphy,
+            InterfaceRegistration {
+                role,
+                address: [2, 0, 0, 0, 0, 1],
+                radio: ns,
+            },
+        ))?;
+        if let Some(ifindex) = ifindex {
+            check(reg.bind_ifindex(ns, id, ifindex))?;
+        }
+        check(reg.publish_interface(id))?;
+        check(reg.resolve(
+            ns,
+            Selector {
+                wdev: Some(id.wire().get()),
+                ..Selector::default()
+            },
+        ))
+    };
+    Ok([
+        create(Role::Station, NonZeroU32::new(73))?,
+        create(Role::Nan, None)?,
+    ])
+}
+
+const PEER: [u8; 6] = [2, 0x35, 0x74, 0x19, 0x23, 0xfe];
+const fn report(interface: InterfaceView, info: StationInfo<'_>) -> Station<'_> {
+    Station {
+        interface,
+        peer: PEER,
+        generation: 0xabc0_1234,
+        info,
+    }
+}
+
+fn verify_padding(attrs: &[Attr<'_>], pad: u16, long_value: &[u16], align: bool) -> Test {
+    for (i, attr) in attrs.iter().enumerate() {
+        if attr.kind() == pad {
+            assert!(align);
+            assert_eq!(attr.raw, pad);
+            assert_eq!(attr.payload, []);
+            let next = attrs.get(i + 1).ok_or("trailing alignment NLA")?;
+            assert!(long_value.contains(&next.kind()));
+            assert_eq!(attr.offset % 8, 4);
+        }
+        if align && long_value.contains(&attr.kind()) {
+            assert_eq!(attr.offset % 8, 0, "64-bit payload is not aligned");
+        }
+    }
+    Ok(())
+}
+
+fn station_attrs(
+    wire: &[u8],
+    interface: InterfaceView,
+    offset: usize,
+    align: bool,
+    deleted: bool,
+) -> Test<Vec<Attr<'_>>> {
+    assert_eq!(
+        wire.get(..4),
+        Some([if deleted { 20 } else { 19 }, 1, 0, 0].as_slice())
+    );
+    let attrs = parse(&wire[4..], offset + 20)?;
+    if let Some(index) = interface.spec.ifindex {
+        exact(&attrs, 3, &index.get().to_ne_bytes())?;
+    } else {
+        absent(&attrs, 3);
+    }
+    exact(&attrs, 153, &interface.id.wire().get().to_ne_bytes())?;
+    exact(&attrs, 6, &PEER)?;
+    exact(&attrs, 46, &0xabc0_1234u32.to_ne_bytes())?;
+    verify_padding(&attrs, 229, &[153], align)?;
+    assert!(
+        attrs
+            .iter()
+            .all(|a| [3, 153, 6, 46, 21, 229].contains(&a.kind()))
+    );
+    let station = one(&attrs, 21)?;
+    assert_eq!(station.raw, 0x8015);
+    let attrs = children(station)?;
+    verify_padding(&attrs, 33, &[23, 24, 28, 32, 39, 42], align)?;
+    Ok(attrs)
+}
+
+#[test]
+fn station_identity_and_empty_measurements() -> Test {
+    for interface in interfaces()? {
+        for deleted in [false, true] {
+            for offset in [0, 4, 8, 12, 124] {
+                for align in [false, true] {
+                    let mut wire = [0xa5; 512];
+                    let len = check(
+                        report(interface, StationInfo::default())
+                            .encode(deleted, Encoding::new(&mut wire, offset, align)),
+                    )?;
+                    assert!(
+                        station_attrs(&wire[..len], interface, offset, align, deleted)?.is_empty()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn independently_qualified_scalar_measurements_preserve_zero_and_width() -> Test {
+    let [interface, _] = interfaces()?;
+    // Each field alone, and each field with zero, independently exercises validity.
+    for value in [0u32, 0x89ab_cdef] {
+        let long_value = if value == 0 { 0 } else { 0x0123_4567_89ab_cdef };
+        let signal = if value == 0 { 0i8 } else { -73 };
+        let mut flags = Vec::from(value.to_ne_bytes());
+        flags.extend_from_slice(&(value & 0x55aa_55aa).to_ne_bytes());
+        let cases = [
+            (
+                1,
+                StationInfo {
+                    inactive_ms: Some(value),
+                    ..StationInfo::default()
+                },
+                value.to_ne_bytes().to_vec(),
+            ),
+            (
+                16,
+                StationInfo {
+                    connected_seconds: Some(value),
+                    ..StationInfo::default()
+                },
+                value.to_ne_bytes().to_vec(),
+            ),
+            (
+                42,
+                StationInfo {
+                    assoc_at: Some(long_value),
+                    ..StationInfo::default()
+                },
+                long_value.to_ne_bytes().to_vec(),
+            ),
+            (
+                7,
+                StationInfo {
+                    signal_dbm: Some(signal),
+                    ..StationInfo::default()
+                },
+                signal.to_ne_bytes().to_vec(),
+            ),
+            (
+                13,
+                StationInfo {
+                    signal_avg_dbm: Some(signal),
+                    ..StationInfo::default()
+                },
+                signal.to_ne_bytes().to_vec(),
+            ),
+            (
+                27,
+                StationInfo {
+                    expected_throughput: Some(value),
+                    ..StationInfo::default()
+                },
+                value.to_ne_bytes().to_vec(),
+            ),
+            (
+                17,
+                StationInfo {
+                    flags: Some((value, value & 0x55aa_55aa)),
+                    ..StationInfo::default()
+                },
+                flags,
+            ),
+        ];
+        verify_scalar_cases(interface, cases)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn packet_and_airtime_counters_preserve_zero_and_width() -> Test {
+    let [interface, _] = interfaces()?;
+    for value in [0u32, 0x89ab_cdef] {
+        let long_value = if value == 0 { 0 } else { 0x0123_4567_89ab_cdef };
+        let cases = [
+            (
+                9,
+                StationInfo {
+                    counters: Counters {
+                        rx_packets: Some(value),
+                        ..Counters::default()
+                    },
+                    ..StationInfo::default()
+                },
+                value.to_ne_bytes().to_vec(),
+            ),
+            (
+                10,
+                StationInfo {
+                    counters: Counters {
+                        tx_packets: Some(value),
+                        ..Counters::default()
+                    },
+                    ..StationInfo::default()
+                },
+                value.to_ne_bytes().to_vec(),
+            ),
+            (
+                11,
+                StationInfo {
+                    counters: Counters {
+                        tx_retries: Some(value),
+                        ..Counters::default()
+                    },
+                    ..StationInfo::default()
+                },
+                value.to_ne_bytes().to_vec(),
+            ),
+            (
+                12,
+                StationInfo {
+                    counters: Counters {
+                        tx_failed: Some(value),
+                        ..Counters::default()
+                    },
+                    ..StationInfo::default()
+                },
+                value.to_ne_bytes().to_vec(),
+            ),
+            (
+                28,
+                StationInfo {
+                    counters: Counters {
+                        rx_dropped: Some(long_value),
+                        ..Counters::default()
+                    },
+                    ..StationInfo::default()
+                },
+                long_value.to_ne_bytes().to_vec(),
+            ),
+            (
+                32,
+                StationInfo {
+                    counters: Counters {
+                        rx_duration: Some(long_value),
+                        ..Counters::default()
+                    },
+                    ..StationInfo::default()
+                },
+                long_value.to_ne_bytes().to_vec(),
+            ),
+            (
+                39,
+                StationInfo {
+                    counters: Counters {
+                        tx_duration: Some(long_value),
+                        ..Counters::default()
+                    },
+                    ..StationInfo::default()
+                },
+                long_value.to_ne_bytes().to_vec(),
+            ),
+        ];
+        verify_scalar_cases(interface, cases)?;
+    }
+    Ok(())
+}
+
+fn verify_scalar_cases(
+    interface: InterfaceView,
+    cases: impl IntoIterator<Item = (u16, StationInfo<'static>, Vec<u8>)>,
+) -> Test {
+    for (kind, info, expected) in cases {
+        for offset in [0, 4] {
+            for align in [false, true] {
+                let mut wire = [0xa5; 512];
+                let len = check(
+                    report(interface, info).encode(false, Encoding::new(&mut wire, offset, align)),
+                )?;
+                let attrs = station_attrs(&wire[..len], interface, offset, align, false)?;
+                exact(&attrs, kind, &expected)?;
+                assert_eq!(attrs.iter().filter(|a| a.kind() != 33).count(), 1);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn byte_counters_independent_validity_and_truncation() -> Test {
+    let [interface, _] = interfaces()?;
+    let cases = [
+        (None, None, None),
+        (Some(ByteCount::Narrow(0)), Some(0u32), None),
+        (Some(ByteCount::Narrow(u32::MAX)), Some(u32::MAX), None),
+        (Some(ByteCount::Wide(0)), Some(0), Some(0u64)),
+        (
+            Some(ByteCount::Wide(0xfedc_ba98_7654_3210)),
+            Some(0x7654_3210),
+            Some(0xfedc_ba98_7654_3210),
+        ),
+    ];
+    for (rx, rx_low, rx_high) in cases {
+        for (tx, tx_low, tx_high) in cases {
+            let info = StationInfo {
+                counters: Counters {
+                    rx_bytes: rx,
+                    tx_bytes: tx,
+                    ..Counters::default()
+                },
+                ..StationInfo::default()
+            };
+            for offset in [0, 4] {
+                for align in [false, true] {
+                    let mut wire = [0xa5; 512];
+                    let len = check(
+                        report(interface, info)
+                            .encode(false, Encoding::new(&mut wire, offset, align)),
+                    )?;
+                    let attrs = station_attrs(&wire[..len], interface, offset, align, false)?;
+                    for (kind, value) in [(2, rx_low), (3, tx_low)] {
+                        if let Some(value) = value {
+                            exact(&attrs, kind, &value.to_ne_bytes())?;
+                        } else {
+                            absent(&attrs, kind);
+                        }
+                    }
+                    for (kind, value) in [(23, rx_high), (24, tx_high)] {
+                        if let Some(value) = value {
+                            exact(&attrs, kind, &value.to_ne_bytes())?;
+                        } else {
+                            absent(&attrs, kind);
+                        }
+                    }
+                    assert!(attrs.iter().all(|a| [2, 3, 23, 24, 33].contains(&a.kind())));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+const fn cap(kind: u16, bytes: &'static [u8]) -> Capability<'static> {
+    Capability { kind, bytes }
+}
+
+#[test]
+fn rates_preserve_phy_fields_and_bitrate_boundaries() -> Test {
+    let [interface, _] = interfaces()?;
+    let phy: &[&[Capability<'_>]] = &[
+        &[],
+        &[cap(2, &[7]), cap(3, &[]), cap(4, &[])],
+        &[cap(6, &[9]), cap(7, &[2]), cap(8, &[])],
+        &[
+            cap(13, &[7]),
+            cap(14, &[2]),
+            cap(15, &[1]),
+            cap(16, &[0]),
+            cap(17, &[3]),
+        ],
+        &[cap(18, &[]), cap(19, &[13]), cap(20, &[2]), cap(21, &[2])],
+        &[cap(19, &[9]), cap(20, &[2]), cap(21, &[0]), cap(22, &[5])],
+    ];
+    for fields in phy {
+        for bitrate in [
+            None,
+            Some(0),
+            Some(1),
+            Some(65_535),
+            Some(65_536),
+            Some(u32::MAX),
+        ] {
+            let rate = LinkRate { bitrate, fields };
+            for is_tx in [false, true] {
+                let info = if is_tx {
+                    StationInfo {
+                        tx_rate: Some(rate),
+                        ..StationInfo::default()
+                    }
+                } else {
+                    StationInfo {
+                        rx_rate: Some(rate),
+                        ..StationInfo::default()
+                    }
+                };
+                let mut wire = [0xa5; 512];
+                let len = check(
+                    report(interface, info).encode(false, Encoding::new(&mut wire, 0, true)),
+                )?;
+                let attrs = station_attrs(&wire[..len], interface, 0, true, false)?;
+                assert_eq!(attrs.len(), 1);
+                let kind = if is_tx { 8 } else { 14 };
+                let nested = one(&attrs, kind)?;
+                // Legacy rate nesting has no NLA_F_NESTED flag.
+                assert_eq!(nested.raw, kind);
+                let attrs = children(nested)?;
+                let count = match bitrate {
+                    None | Some(0) => {
+                        absent(&attrs, 1);
+                        absent(&attrs, 5);
+                        0
+                    }
+                    Some(value @ 1..=65_535) => {
+                        exact(&attrs, 5, &value.to_ne_bytes())?;
+                        exact(&attrs, 1, &check(u16::try_from(value))?.to_ne_bytes())?;
+                        2
+                    }
+                    Some(value) => {
+                        exact(&attrs, 5, &value.to_ne_bytes())?;
+                        absent(&attrs, 1);
+                        1
+                    }
+                };
+                for field in *fields {
+                    exact(&attrs, field.kind, field.bytes)?;
+                }
+                assert_eq!(attrs.len(), fields.len() + count);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn short_and_invalid_output_never_publish_header_and_can_retry() -> Test {
+    let [interface, _] = interfaces()?;
+    let fields = [cap(19, &[13]), cap(20, &[2]), cap(21, &[1])];
+    let info = StationInfo {
+        inactive_ms: Some(0),
+        connected_seconds: Some(42),
+        assoc_at: Some(u64::MAX),
+        signal_dbm: Some(-128),
+        signal_avg_dbm: Some(-1),
+        expected_throughput: Some(0),
+        flags: Some((0x5a, 0x12)),
+        counters: Counters {
+            rx_bytes: Some(ByteCount::Wide(u64::MAX)),
+            tx_bytes: Some(ByteCount::Wide(0)),
+            rx_packets: Some(1),
+            tx_packets: Some(2),
+            tx_retries: Some(3),
+            tx_failed: Some(4),
+            rx_dropped: Some(5),
+            rx_duration: Some(6),
+            tx_duration: Some(7),
+        },
+        tx_rate: Some(LinkRate {
+            bitrate: Some(65_536),
+            fields: &fields,
+        }),
+        rx_rate: Some(LinkRate {
+            bitrate: Some(65_535),
+            fields: &fields,
+        }),
+    };
+    let station = report(interface, info);
+    for offset in [0, 4] {
+        for align in [false, true] {
+            let mut reference = [0xa5; 512];
+            let n = check(station.encode(false, Encoding::new(&mut reference, offset, align)))?;
+            for capacity in 0..n {
+                let mut scratch = [0xa5; 512];
+                assert_eq!(
+                    station.encode(
+                        false,
+                        Encoding::new(&mut scratch[..capacity], offset, align)
+                    ),
+                    Err(Error::MESSAGE_SIZE)
+                );
+                assert_eq!(&scratch[..4], &[0xa5; 4]);
+                assert!(scratch[capacity..].iter().all(|&b| b == 0xa5));
+                assert_eq!(
+                    check(station.encode(false, Encoding::new(&mut scratch[..n], offset, align)))?,
+                    n
+                );
+                assert_eq!(&scratch[..n], &reference[..n]);
+            }
+        }
+    }
+    let mut scratch = [0xa5; 512];
+    assert_eq!(
+        station.encode(false, Encoding::new(&mut scratch, 1, true)),
+        Err(Error::INVALID)
+    );
+    assert_eq!(
+        station.encode(false, Encoding::new(&mut scratch, usize::MAX - 3, true)),
+        Err(Error::MESSAGE_SIZE)
+    );
+    let invalid = InterfaceView {
+        spec: wireless_cfg80211::inventory::InterfaceSpec {
+            ifindex: None,
+            ..interface.spec
+        },
+        ..interface
+    };
+    assert_eq!(
+        report(invalid, info).encode(false, Encoding::new(&mut scratch, 0, true)),
+        Err(Error::INVALID)
+    );
+    assert_eq!(scratch, [0xa5; 512]);
+    Ok(())
+}

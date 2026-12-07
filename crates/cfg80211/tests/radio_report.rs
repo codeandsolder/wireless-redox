@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Actual split and legacy wiphy report routing over qualified radio profiles.
+mod report_wire;
 use core::num::{NonZeroU32, NonZeroU64};
+use report_wire::{Attr, Test, absent, children, exact, one, parse};
 use wireless_cfg80211::{
     dispatch::{
         self, ApState, InterfaceState, Limits, LinkTarget, Policy, ScanChannel, Target,
@@ -11,13 +13,8 @@ use wireless_cfg80211::{
         Profile, Radio, Wiphy, WiphyId,
         capability::{Combination, Common, Limit, Limits as RoleLimits, Role},
     },
-    nl80211::{
-        decoder::{Attribute, AttributeIter},
-        uapi as u,
-    },
 };
 
-type Test<T = ()> = Result<T, String>;
 fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Test<T> {
     r.map_err(|e| format!("{e:?}"))
 }
@@ -92,68 +89,108 @@ impl Policy for Frontend {
     }
 }
 
-fn field(bytes: &[u8], kind: u16) -> Test<Attribute<'_>> {
-    AttributeIter::new(bytes, 0)
-        .find(|a| a.kind() == kind)
-        .ok_or_else(|| format!("missing attribute {kind}"))
+fn scalar(attrs: &[Attr<'_>], kind: u16, value: u32) -> Test {
+    exact(attrs, kind, &value.to_ne_bytes())
 }
-fn missing(bytes: &[u8], kind: u16) -> bool {
-    AttributeIter::new(bytes, 0).all(|a| a.kind() != kind)
-}
-fn number(bytes: &[u8], kind: u16) -> Test<u32> {
-    field(bytes, kind)?
-        .u32()
-        .ok_or_else(|| format!("invalid u32 {kind}"))
-}
-fn maximum(bytes: &[u8], kind: u16) -> Test<u32> {
-    let list = field(bytes, kind)?;
-    number(
-        field(list.bytes(), 1)?.bytes(),
-        u::NL80211_IFACE_COMB_MAXNUM,
-    )
-}
-fn verify_members(attrs: &[u8], ranges: &[FrequencyRange]) -> Test {
-    let topology = field(attrs, u::NL80211_ATTR_WIPHY_RADIOS)?;
-    assert_eq!(topology.raw_type(), u::NL80211_ATTR_WIPHY_RADIOS | 0x8000);
-    let mut members = AttributeIter::new(topology.bytes(), 0);
-    let a = members.next().ok_or("first member")?;
-    let b = members.next().ok_or("second member")?;
-    assert!(members.next().is_none());
-    assert_eq!(a.raw_type(), 0x8000);
-    assert_eq!(b.raw_type(), 0x8001);
-    assert_eq!(number(a.bytes(), u::NL80211_WIPHY_RADIO_ATTR_INDEX)?, 0);
-    assert_eq!(number(b.bytes(), u::NL80211_WIPHY_RADIO_ATTR_INDEX)?, 1);
-    assert_eq!(
-        number(a.bytes(), u::NL80211_WIPHY_RADIO_ATTR_ANTENNA_MASK)?,
-        5
-    );
-    assert_eq!(
-        number(a.bytes(), u::NL80211_WIPHY_RADIO_ATTR_RTS_THRESHOLD)?,
-        u32::MAX
-    );
-    assert!(missing(b.bytes(), u::NL80211_WIPHY_RADIO_ATTR_ANTENNA_MASK));
-    let freq: Vec<_> = AttributeIter::new(a.bytes(), 0)
-        .filter(|f| f.kind() == u::NL80211_WIPHY_RADIO_ATTR_FREQ_RANGE)
-        .collect();
-    assert_eq!(freq.len(), 2);
-    for (actual, expected) in freq.into_iter().zip(ranges) {
-        assert_eq!(
-            number(actual.bytes(), u::NL80211_WIPHY_RADIO_FREQ_ATTR_START)?,
-            expected.low
-        );
-        assert_eq!(
-            number(actual.bytes(), u::NL80211_WIPHY_RADIO_FREQ_ATTR_END)?,
-            expected.high
-        );
+
+fn verify_combination(attr: Attr<'_>, max: u32, large: bool, nested: u16) -> Test {
+    assert_eq!(attr.raw, attr.kind() | nested);
+    let attrs = children(attr)?;
+    let limits = one(&attrs, 1)?;
+    assert_eq!(limits.raw, 1 | nested);
+    let limits = children(limits)?;
+    assert_eq!(limits.len(), 1);
+    let limit = one(&limits, 1)?;
+    assert_eq!(limit.raw, 1);
+    let limit = children(limit)?;
+    scalar(&limit, 1, max)?;
+    let roles = one(&limit, 2)?;
+    assert_eq!(roles.raw, 2);
+    let roles = children(roles)?;
+    exact(&roles, 2, &[])?;
+    exact(&roles, 3, &[])?;
+    assert_eq!(roles.len(), 2);
+    scalar(&attrs, 2, max)?;
+    scalar(&attrs, 4, 1)?;
+    absent(&attrs, 3);
+    absent(&attrs, 7);
+    if large {
+        scalar(&attrs, 5, 0)?;
+        scalar(&attrs, 6, 0)?;
+    } else {
+        absent(&attrs, 5);
+        absent(&attrs, 6);
     }
+    assert_eq!(attrs.len(), if large { 5 } else { 3 });
+    Ok(())
+}
+
+fn verify_list(attrs: &[Attr<'_>], kind: u16, max: u32, large: bool, nested: u16) -> Test {
+    let list = one(attrs, kind)?;
+    assert_eq!(list.raw, kind | nested);
+    let list = children(list)?;
+    assert_eq!(list.len(), 1);
+    verify_combination(one(&list, 1)?, max, large, nested)
+}
+
+fn verify_radio(
+    member: Attr<'_>,
+    index: u16,
+    ranges: &[(u32, u32)],
+    max: u32,
+    qualified: bool,
+) -> Test {
+    assert_eq!(member.raw, index | 0x8000);
+    let attrs = children(member)?;
+    scalar(&attrs, 1, u32::from(index))?;
+    if qualified {
+        scalar(&attrs, 4, 5)?;
+        scalar(&attrs, 5, u32::MAX)?;
+    } else {
+        absent(&attrs, 4);
+        absent(&attrs, 5);
+    }
+    let freq: Vec<_> = attrs.iter().copied().filter(|a| a.kind() == 2).collect();
+    assert_eq!(freq.len(), ranges.len());
+    for (attr, &(low, high)) in freq.into_iter().zip(ranges) {
+        assert_eq!(attr.raw, 0x8002);
+        let attrs = children(attr)?;
+        assert_eq!(attrs.len(), 2);
+        scalar(&attrs, 1, low)?;
+        scalar(&attrs, 2, high)?;
+    }
+    verify_combination(one(&attrs, 3)?, max, true, 0x8000)?;
     assert_eq!(
-        number(
-            field(b.bytes(), u::NL80211_WIPHY_RADIO_ATTR_INTERFACE_COMBINATION)?.bytes(),
-            u::NL80211_IFACE_COMB_MAXNUM
-        )?,
-        3
+        attrs.len(),
+        2 + ranges.len() + if qualified { 2 } else { 0 }
     );
     Ok(())
+}
+fn attrs(wire: &[u8], id: WiphyId) -> Test<Vec<Attr<'_>>> {
+    assert_eq!(wire.get(..4), Some([3, 1, 0, 0].as_slice()));
+    let attrs = parse(&wire[4..], 20)?;
+    scalar(&attrs, 1, id.index())?;
+    exact(&attrs, 2, b"phy0\0")?;
+    scalar(&attrs, 46, 17)?;
+    Ok(attrs)
+}
+fn verify_topology(attrs: &[Attr<'_>], qualified: bool) -> Test {
+    absent(attrs, 120);
+    verify_list(attrs, 332, 5, true, 0x8000)?;
+    let topology = one(attrs, 331)?;
+    assert_eq!(topology.raw, 0x814b);
+    let members = children(topology)?;
+    assert_eq!(members.len(), 2);
+    // Stable inventory mask order, not the numerical physical IDs.
+    assert_eq!(members.iter().map(|a| a.kind()).collect::<Vec<_>>(), [0, 1]);
+    verify_radio(
+        one(&members, 0)?,
+        0,
+        &[(2_400_000, 2_500_000), (4_900_000, 5_900_000)],
+        2,
+        qualified,
+    )?;
+    verify_radio(one(&members, 1)?, 1, &[(5_955_000, 7_115_000)], 3, false)
 }
 
 #[test]
@@ -211,52 +248,83 @@ fn split_topology_uses_exact_order_and_legacy_first_member() -> Test {
         limits: Limits::default(),
         bands: &[],
     };
-    let frontend = Frontend { qualified: true };
     assert_eq!(report.sections(), 2);
-    let mut out = [0; 4096];
-    for section in [None, Some(0)] {
-        let n = check(report.encode(section, &frontend, Encoding::new(&mut out, 0, false)))?;
-        let attrs = &out[4..n];
-        assert_eq!(maximum(attrs, u::NL80211_ATTR_INTERFACE_COMBINATIONS)?, 2);
-        assert!(missing(attrs, u::NL80211_ATTR_WIPHY_RADIOS));
-        assert_eq!(number(attrs, u::NL80211_ATTR_WIPHY_ANTENNA_AVAIL_TX)?, 5);
-        assert_eq!(number(attrs, u::NL80211_ATTR_WIPHY_ANTENNA_AVAIL_RX)?, 15);
-        let comb = field(
-            field(attrs, u::NL80211_ATTR_INTERFACE_COMBINATIONS)?.bytes(),
-            1,
-        )?;
+    for qualified in [false, true] {
+        let frontend = Frontend { qualified };
+        let mut out = [0xa5; 4096];
+        for section in [None, Some(0), Some(1)] {
+            let n = check(report.encode(section, &frontend, Encoding::new(&mut out, 0, false)))?;
+            let wire_attrs = attrs(&out[..n], id)?;
+            if section == Some(1) {
+                verify_topology(&wire_attrs, qualified)?;
+            } else {
+                verify_list(&wire_attrs, 120, 2, section.is_some(), 0)?;
+                absent(&wire_attrs, 331);
+                absent(&wire_attrs, 332);
+                if qualified {
+                    scalar(&wire_attrs, 113, 5)?;
+                    scalar(&wire_attrs, 114, 15)?;
+                } else {
+                    absent(&wire_attrs, 113);
+                    absent(&wire_attrs, 114);
+                }
+            }
+            verify_retry(&report, section, &frontend, &out[..n])?;
+        }
+        let mut scratch = [0xa5; 4096];
         assert_eq!(
-            missing(comb.bytes(), u::NL80211_IFACE_COMB_RADAR_DETECT_WIDTHS),
-            section.is_none()
+            report.encode(Some(2), &frontend, Encoding::new(&mut scratch, 0, false)),
+            Err(dispatch::Error::INVALID)
         );
+        assert_eq!(scratch, [0xa5; 4096]);
+        let single = Profile {
+            radios: &radios[..1],
+            software_roles: 0,
+            combinations: &first,
+        };
+        let single = Report {
+            profile: &single,
+            ..report
+        };
+        assert_eq!(single.sections(), 1);
+        let n = check(single.encode(Some(0), &frontend, Encoding::new(&mut out, 0, false)))?;
+        let wire_attrs = attrs(&out[..n], id)?;
+        absent(&wire_attrs, 331);
+        absent(&wire_attrs, 332);
+        verify_list(&wire_attrs, 120, 2, true, 0)?;
     }
-    let n = check(report.encode(Some(1), &frontend, Encoding::new(&mut out, 0, false)))?;
-    let attrs = &out[4..n];
-    assert!(missing(attrs, u::NL80211_ATTR_INTERFACE_COMBINATIONS));
-    assert_eq!(
-        maximum(attrs, u::NL80211_ATTR_WIPHY_INTERFACE_COMBINATIONS)?,
-        5
-    );
-    verify_members(attrs, &ranges[..2])?;
-    assert_eq!(
-        report.encode(Some(2), &frontend, Encoding::new(&mut out, 0, false)),
-        Err(dispatch::Error::INVALID)
-    );
-    let unknown = Frontend { qualified: false };
-    let n = check(report.encode(Some(0), &unknown, Encoding::new(&mut out, 0, false)))?;
-    assert!(missing(&out[4..n], u::NL80211_ATTR_WIPHY_ANTENNA_AVAIL_TX));
-    let single = Profile {
-        radios: &radios[..1],
-        software_roles: 0,
-        combinations: &first,
-    };
-    let single = Report {
-        profile: &single,
-        ..report
-    };
-    assert_eq!(single.sections(), 1);
-    let n = check(single.encode(Some(0), &frontend, Encoding::new(&mut out, 0, false)))?;
-    assert!(missing(&out[4..n], u::NL80211_ATTR_WIPHY_RADIOS));
+    Ok(())
+}
+
+fn verify_retry(
+    report: &Report<'_, Profile<'_>>,
+    section: Option<usize>,
+    frontend: &Frontend,
+    expected: &[u8],
+) -> Test {
+    let n = expected.len();
+    for capacity in 0..n {
+        let mut scratch = [0xa5; 4096];
+        assert_eq!(
+            report.encode(
+                section,
+                frontend,
+                Encoding::new(&mut scratch[..capacity], 0, false)
+            ),
+            Err(dispatch::Error::MESSAGE_SIZE)
+        );
+        assert_eq!(&scratch[..4], &[0xa5; 4]);
+        assert!(scratch[capacity..].iter().all(|&b| b == 0xa5));
+        assert_eq!(
+            check(report.encode(
+                section,
+                frontend,
+                Encoding::new(&mut scratch[..n], 0, false)
+            ))?,
+            n
+        );
+        assert_eq!(&scratch[..n], expected);
+    }
     Ok(())
 }
 
