@@ -440,3 +440,88 @@ pub struct Discovery<'a> {
     /// Parsed shared MAC discovery observation.
     pub observation: Observation<'a>,
 }
+
+/// Live AP receive route selected by the original inventory and RF owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ApRoute {
+    /// Original transmitting VDEV incarnation.
+    pub target: VifTarget,
+    /// Qualified primary channel.
+    pub channel: Channel,
+    /// Original AP BSSID.
+    pub bssid: [u8; 6],
+}
+
+/// Unassociated management indication. This never creates, authenticates
+/// or authorizes a station. Only the original userspace/MLME owner may do so.
+#[derive(Debug)]
+pub struct Unassociated<'a> {
+    /// Exact AP incarnation receiving this indication.
+    pub target: VifTarget,
+    /// Firmware metadata retained for the nl80211 frame indication.
+    pub metadata: Metadata,
+    /// Original unchanged MPDU, borrowing the returned CPU packet.
+    pub frame: &'a [u8],
+}
+
+impl ApRoute {
+    /// Admit initial management traffic on the exact running AP.
+    /// Use only when the original peer lookup found no established peer;
+    /// established peers require the separate association/PMF admission path.
+    ///
+    /// # Errors
+    /// Foreign radio/channel, damaged frame, foreign addresses, or a frame
+    /// which requires an established association or cryptographic proof.
+    pub fn unassociated(
+        self,
+        source: Radio,
+        metadata: Metadata,
+        bytes: &[u8],
+    ) -> Result<Unassociated<'_>, Error> {
+        if source != self.target.radio || metadata.pdev != source.firmware_pdev {
+            return Err(Error::WrongRadio);
+        }
+        if !metadata.status.clean() {
+            return Err(Error::ReceiveStatus);
+        }
+        let frequency = self.channel.frequency_khz().ok_or(Error::WrongChannel)?;
+        if metadata.frequency != 0 {
+            if metadata.frequency.checked_mul(1000) != Some(frequency) {
+                return Err(Error::WrongChannel);
+            }
+        } else if metadata.channel != u32::from(self.channel.number) {
+            return Err(Error::WrongChannel);
+        }
+        let frame = Frame::parse(bytes).map_err(|_| Error::InvalidFrame)?;
+        let header = Header::parse(frame).map_err(pmf::Error::from)?;
+        let addresses = header.addresses;
+        if addresses.transmitter == [0; 6]
+            || addresses.transmitter[0] & 1 != 0
+            || addresses.transmitter == self.bssid
+        {
+            return Err(Error::WrongAssociation);
+        }
+        if pmf::plan(frame, Peer::Unknown)? != pmf::Plan::Clear {
+            return Err(Error::WrongAssociation);
+        }
+        let broadcast = [255; 6];
+        let kind = header.kind(frame.body()).map_err(pmf::Error::from)?;
+        let wildcard = header.control.subtype() == 4
+            || matches!(kind, wireless_ieee80211::management::Kind::Action(action) if !action.robust());
+        if addresses.receiver != self.bssid && !(wildcard && addresses.receiver == broadcast) {
+            return Err(Error::WrongReceiver);
+        }
+        if addresses.bssid != Some(self.bssid) && !(wildcard && addresses.bssid == Some(broadcast))
+        {
+            return Err(Error::WrongAssociation);
+        }
+        if !matches!(header.control.subtype(), 0 | 2 | 4 | 11 | 13) {
+            return Err(Error::WrongAssociation);
+        }
+        Ok(Unassociated {
+            target: self.target,
+            metadata,
+            frame: bytes,
+        })
+    }
+}
