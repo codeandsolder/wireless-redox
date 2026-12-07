@@ -723,10 +723,10 @@ fn closing_peer_drains_only_software_packets_and_retains_armed_owner() -> Test {
     check(queues.populate(&mut radio, &peer, &sta))?;
     let control = check(queues.select(true, PriorityInput::Default, Wmm::default(), None))?;
     let armed = packet(0x888e);
-    let queued = packet(0x888e);
-    let queued_ptr = queued.as_ptr();
+    let waiting = packet(0x888e);
+    let queued_ptr = waiting.as_ptr();
     check(enqueue(&mut radio, &peer, &sta, control, armed))?;
-    check(enqueue(&mut radio, &peer, &sta, control, queued))?;
+    check(enqueue(&mut radio, &peer, &sta, control, waiting))?;
     let queue = next(&mut radio, Ac::BestEffort)?;
     let (physical_owner, reservation) =
         check(radio.reserve(&peer, &sta, queue, |_| 100))?.into_parts();
