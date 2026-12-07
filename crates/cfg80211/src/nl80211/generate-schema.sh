@@ -9,7 +9,7 @@ ref=$(realpath "${2:?prepared OpenWrt reference directory required}")
 scratch=$(realpath "${3:?scratch required}")
 shift 3
 : "${1:?managed compiler command required}"
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 work=$(mktemp -d "$scratch/nl80211-schema.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
 repo=$(git -C "$here" rev-parse --show-toplevel)

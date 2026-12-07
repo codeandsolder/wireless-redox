@@ -20,7 +20,7 @@ extra=${1:?extra library directory or -}
 shift
 : "${1:?managed compiler required}"
 if [ "$extra" = "-" ]; then extra=; else extra=$(realpath "$extra"); fi
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 work=$(mktemp -d "$scratch/native-client-vm.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
 . "$here/reference/build-oracle.sh"
