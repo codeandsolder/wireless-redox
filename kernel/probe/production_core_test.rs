@@ -73,8 +73,13 @@ impl kernel::Module for ProductionTest {
         let core = registration.core();
         let radio = NonZeroU64::new(2).ok_or(EINVAL)?;
         let net = genl::Net::initial()?;
+        let secondary = radio.saturating_add(100);
         let id = core
-            .reserve(&net, frontend::Profile(radio), frontend::Device::new(radio))
+            .reserve(
+                &net,
+                frontend::Profile(radio, Some(secondary)),
+                frontend::Device::new(radio).with_secondary(secondary),
+            )
             .map_err(|(e, _, _)| Error::from_errno(e.linux()))?;
         // SAFETY: test parent is retained by the module through child retirement.
         if let Err(e) = unsafe {
@@ -111,7 +116,7 @@ impl kernel::Module for ProductionTest {
         let cancelled = core
             .reserve(
                 &net,
-                frontend::Profile(cancelled_radio),
+                frontend::Profile(cancelled_radio, None),
                 frontend::Device::new(cancelled_radio),
             )
             .map_err(|(e, _, _)| Error::from_errno(e.linux()))?;

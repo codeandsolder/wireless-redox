@@ -1,8 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 set -eu
-archive=$(realpath "${1:?backports archive required}")
-printf '%s  %s\n' 6ec76a4cb0988b5382b2fc5053610a56ada90b8ef6a5a4f2807cd433badb9454 "$archive" | sha256sum --check --status
+ref=$(realpath "${1:?prepared OpenWrt reference directory required}")
 scratch=$(realpath "${2:?scratch directory required}")
 target=$(realpath -m "${3:?Cargo target directory required}")
 shift 3
@@ -10,9 +9,9 @@ shift 3
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d "$scratch/radio-report-parity.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
-tar --zstd -xOf "$archive" backports-7.2/include/uapi/linux/nl80211.h > "$work/uapi.h"
-tar --zstd -xOf "$archive" backports-7.2/net/wireless/nl80211.c |
-    sed -n '/^static int nl80211_put_iftypes(/,/^}/p; /^static int nl80211_put_ifcomb_data(/,/^}/p; /^static int nl80211_put_iface_combinations(/,/^}/p; /^static int nl80211_put_radio(/,/^}/p; /^static int nl80211_put_radios(/,/^}/p' > "$work/encoders.inc"
+"$repo/scripts/reference/prepare-openwrt-nl80211.sh" --verify "$ref"
+cp "$ref/include/uapi/linux/nl80211.h" "$work/uapi.h"
+sed -n '/^static int nl80211_put_iftypes(/,/^}/p; /^static int nl80211_put_ifcomb_data(/,/^}/p; /^static int nl80211_put_iface_combinations(/,/^}/p; /^static int nl80211_put_radio(/,/^}/p; /^static int nl80211_put_radios(/,/^}/p' "$ref/net/wireless/nl80211.c" > "$work/encoders.inc"
 printf '%s  %s\n' 147242fd8ba68b7b6d6e04a70351817bed801cd22793b220390ac586d5a0b81b "$work/encoders.inc" | sha256sum --check --status
 . "$repo/scripts/reference/build-oracle.sh"
 compile_oracle "$work" "$repo/scripts/reference/radio_report_oracle.c" oracle "$@" -std=gnu17 -O2 -Wall -Wextra -Werror -I.

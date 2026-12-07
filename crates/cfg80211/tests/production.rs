@@ -60,7 +60,7 @@ fn add(
     ns: Namespace,
     radio: NonZeroU64,
 ) -> Test<WiphyId> {
-    let id = check(router.reserve(reg, ns, Profile(radio), Device::new(radio)))?;
+    let id = check(router.reserve(reg, ns, Profile(radio, None), Device::new(radio)))?;
     check(router.publish(reg, id))?;
     Ok(id)
 }
@@ -673,8 +673,8 @@ mod diagnostic_dumps {
         let (mut inv, mut router) = init()?;
         let mut reg = inv.registry();
         let ns2 = nz(9)?;
-        let a = check(router.reserve(&mut reg, NS, Profile(nz(2)?), Device::new(nz(2)?)))?;
-        let b = check(router.reserve(&mut reg, ns2, Profile(nz(3)?), Device::new(nz(3)?)))?;
+        let a = check(router.reserve(&mut reg, NS, Profile(nz(2)?, None), Device::new(nz(2)?)))?;
+        let b = check(router.reserve(&mut reg, ns2, Profile(nz(3)?, None), Device::new(nz(3)?)))?;
         for (id, alpha2) in [(b, *b"US"), (a, *b"PL")] {
             check(router.preparing(id))?.set_domain(
                 alpha2,
