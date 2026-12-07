@@ -521,11 +521,12 @@ mod startup_codegen {
     static DATA_PREPARE: for<'a> fn(
         &'a Live<'_>,
         wireless_ath12k::transport::VifTarget,
+        wireless_ath12k::peer::LinkId,
         &mut Option<super::tx_skb::Skb>,
         (),
         wireless_ath12k::tx_bank::Packet,
-    ) -> Result<super::tx_skb::Prepared<'a, ()>> = |runtime, target, input, context, packet| {
-        runtime.prepare_data(target, input, context, packet)
+    ) -> Result<super::tx_skb::Prepared<'a, ()>> = |runtime, target, link, input, context, packet| {
+        runtime.prepare_data(target, link, input, context, packet)
     };
     #[used]
     static DATA_SUBMIT: fn(
@@ -538,11 +539,12 @@ mod startup_codegen {
     static DATA_PREPARE_TSO: for<'a> fn(
         &'a Live<'_>,
         wireless_ath12k::transport::VifTarget,
+        wireless_ath12k::peer::LinkId,
         &mut Option<super::tx_skb::Skb>,
         (),
         wireless_ath12k::tx_bank::Packet,
-    ) -> Result<super::tx_skb::PreparedTso<'a, ()>> = |runtime, target, input, context, packet| {
-        runtime.prepare_data_tso(target, input, context, packet)
+    ) -> Result<super::tx_skb::PreparedTso<'a, ()>> = |runtime, target, link, input, context, packet| {
+        runtime.prepare_data_tso(target, link, input, context, packet)
     };
     #[used]
     static DATA_SUBMIT_TSO: fn(

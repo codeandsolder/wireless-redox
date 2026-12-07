@@ -252,6 +252,7 @@ struct Pending {
     parameter: Option<Parameter>,
     start: Option<StartProfile>,
     address: Option<[u8; 6]>,
+    bssid: Option<[u8; 6]>,
     timing: Option<(u32, u32)>,
     beacon: Option<bool>,
     expected: Expected,
@@ -319,6 +320,8 @@ pub struct TxConfig {
     target: VifTarget,
     kind: wmi_vdev::Kind,
     format: DataFormat,
+    address: [u8; 6],
+    bssid: [u8; 6],
     revision: u64,
 }
 impl TxConfig {
@@ -332,6 +335,18 @@ impl TxConfig {
     #[must_use = "select the original role's TCL bank"]
     pub const fn kind(self) -> wmi_vdev::Kind {
         self.kind
+    }
+
+    /// Local address from the original committed VDEV creation.
+    #[must_use = "distinguish the AP self peer from a remote peer"]
+    pub const fn address(self) -> [u8; 6] {
+        self.address
+    }
+
+    /// Original BSSID from the committed UP operation.
+    #[must_use = "verify the exact associated station BSS peer"]
+    pub const fn bssid(self) -> [u8; 6] {
+        self.bssid
     }
 
     /// Original published TX encapsulation.
@@ -353,6 +368,7 @@ pub struct Lane {
     parameters: Parameters,
     started: Option<StartProfile>,
     address: [u8; 6],
+    bssid: Option<[u8; 6]>,
     timing: Option<(u32, u32)>,
     beacon: bool,
     pending: Option<Pending>,
@@ -371,6 +387,7 @@ impl Lane {
             parameters: Parameters::new(),
             started: None,
             address: [0; 6],
+            bssid: None,
             timing: None,
             beacon: false,
             pending: None,
@@ -443,6 +460,8 @@ impl Lane {
             target: self.target,
             kind,
             format: self.parameters.tx.ok_or(Error::WrongPhase)?,
+            address: self.address,
+            bssid: self.bssid.ok_or(Error::WrongPhase)?,
             revision: self.tx_revision,
         })
     }
@@ -518,6 +537,10 @@ impl Lane {
                 Command::Create(create) => Some(create.address),
                 _ => None,
             },
+            bssid: match command {
+                Command::Up(up) => Some(up.bssid),
+                _ => None,
+            },
             timing: match command {
                 Command::Start(start) => Some((start.beacon_interval, start.dtim_period)),
                 _ => None,
@@ -575,6 +598,11 @@ impl Lane {
             if let Some(address) = pending.address {
                 self.address = address;
             }
+            if let Some(bssid) = pending.bssid {
+                self.bssid = Some(bssid);
+            } else if pending.operation == Operation::Down {
+                self.bssid = None;
+            }
             if let Some(beacon) = pending.beacon {
                 self.beacon = beacon;
             }
@@ -600,6 +628,7 @@ impl Lane {
             parameters: self.parameters,
             started: self.started,
             address: self.address,
+            bssid: self.bssid,
             timing: self.timing,
             beacon: self.beacon,
             pending: self.pending,
@@ -634,6 +663,7 @@ impl Lane {
         }
         self.pending = None;
         self.started = None;
+        self.bssid = None;
         self.timing = None;
         self.beacon = false;
         self.phase = Phase::Faulted;
@@ -686,6 +716,9 @@ impl Lane {
             Completion::Started(_) => pending.timing,
             _ => None,
         };
+        if !matches!(completion, Completion::Started(_)) {
+            self.bssid = None;
+        }
         self.beacon = false;
         self.pending = None;
         Ok(completion)

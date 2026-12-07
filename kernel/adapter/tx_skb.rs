@@ -298,6 +298,8 @@ enum Dma {
 pub(crate) struct Charge<M> {
     pub context: M,
     pub bytes: NonZeroU32,
+    /// Exact peer incarnation selected for this original packet.
+    pub link: wireless_ath12k::peer::LinkId,
 }
 
 /// Field order also guarantees unmap-before-skb-free on aborted preparation.
@@ -382,10 +384,10 @@ impl Device {
         activity: Activity<'a>,
         input: &mut Option<Skb>,
         context: M,
-        config: wireless_ath12k::vdev::TxConfig,
+        route: tx_bank::Route,
         metadata: tx_bank::Packet,
     ) -> Result<Prepared<'a, M>> {
-        let qualified = self.banks.qualify(config, metadata).map_err(|_| EINVAL)?;
+        let qualified = self.banks.qualify(route, metadata).map_err(|_| EINVAL)?;
         let policy = qualified.policy();
         let mode = qualified.mode();
         let packet = input.as_ref().ok_or(EINVAL)?;
@@ -458,6 +460,7 @@ impl Device {
                 charge: Charge {
                     context,
                     bytes: NonZeroU32::from(admission.total()),
+                    link: route.link(),
                 },
             }),
             activity: Some(activity),
@@ -477,8 +480,8 @@ pub(crate) struct Prepared<'a, M> {
 }
 
 impl<M> Prepared<'_, M> {
-    pub(crate) const fn config(&self) -> wireless_ath12k::vdev::TxConfig {
-        self.qualified.config()
+    pub(crate) const fn route(&self) -> tx_bank::Route {
+        self.qualified.route()
     }
 
     pub(crate) fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
@@ -795,8 +798,8 @@ pub(crate) struct PreparedTso<'a, M> {
 }
 
 impl<M: Copy> PreparedTso<'_, M> {
-    pub(crate) const fn config(&self) -> wireless_ath12k::vdev::TxConfig {
-        self.qualified.config()
+    pub(crate) const fn route(&self) -> tx_bank::Route {
+        self.qualified.route()
     }
 
     pub(crate) fn cancel(mut self) -> Option<(Skb, Charge<M>)> {
@@ -868,13 +871,13 @@ impl Device {
         activity: Activity<'a>,
         input: &mut Option<Skb>,
         context: M,
-        config: wireless_ath12k::vdev::TxConfig,
+        route: tx_bank::Route,
         metadata: tx_bank::Packet,
     ) -> Result<PreparedTso<'a, M>> {
-        if config.format() != wireless_ath12k::wmi_vdev::DataFormat::Ethernet {
+        if route.config().format() != wireless_ath12k::wmi_vdev::DataFormat::Ethernet {
             return Err(unsupported());
         }
-        let qualified = self.banks.qualify(config, metadata).map_err(|_| EINVAL)?;
+        let qualified = self.banks.qualify(route, metadata).map_err(|_| EINVAL)?;
         let policy = qualified.policy();
         let packet = input.as_ref().ok_or(EINVAL)?;
         let shape = Shape::read(packet)?;
@@ -911,6 +914,7 @@ impl Device {
         let charge = Charge {
             context,
             bytes: total,
+            link: route.link(),
         };
         let cell: AggregateCell<M> = Arc::pin_init(
             pin_init!(AggregateOwner {

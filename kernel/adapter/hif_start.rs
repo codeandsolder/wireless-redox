@@ -610,12 +610,13 @@ impl<P: htc::Protocol> Runtime<'_, P> {
     pub(crate) fn prepare_data(
         &self,
         target: wireless_ath12k::transport::VifTarget,
+        link: wireless_ath12k::peer::LinkId,
         input: &mut Option<super::tx_skb::Skb>,
         context: P::Metadata,
         packet: wireless_ath12k::tx_bank::Packet,
     ) -> Result<super::tx_skb::Prepared<'_, P::Metadata>> {
-        let config = self.controller.tx_config(target)?;
-        self.radio.prepare(input, context, config, packet)
+        let route = self.controller.tx_route(target, link)?;
+        self.radio.prepare(input, context, route, packet)
     }
 
     /// The caller revalidates and arms its actual shared MAC publication
@@ -628,19 +629,20 @@ impl<P: htc::Protocol> Runtime<'_, P> {
         account: impl FnOnce(super::tx_skb::Charge<P::Metadata>, wireless_ath12k::cookie_pool::Identity),
     ) -> Result<wireless_ath12k::cookie_pool::Identity> {
         self.controller
-            .with_tx_config(packet.config(), || self.radio.submit(ring, packet, account))
+            .with_tx_route(packet.route(), || self.radio.submit(ring, packet, account))
     }
 
     /// Prepare one original Ethernet GSO skb as a retained aggregate.
     pub(crate) fn prepare_data_tso(
         &self,
         target: wireless_ath12k::transport::VifTarget,
+        link: wireless_ath12k::peer::LinkId,
         input: &mut Option<super::tx_skb::Skb>,
         context: P::Metadata,
         packet: wireless_ath12k::tx_bank::Packet,
     ) -> Result<super::tx_skb::PreparedTso<'_, P::Metadata>> {
-        let config = self.controller.tx_config(target)?;
-        self.radio.prepare_tso(input, context, config, packet)
+        let route = self.controller.tx_route(target, link)?;
+        self.radio.prepare_tso(input, context, route, packet)
     }
 
     /// Publish all original TSO segments under the same VDEV and shared
@@ -654,7 +656,7 @@ impl<P: htc::Protocol> Runtime<'_, P> {
             &[wireless_ath12k::tx_owner::Submission<super::tx_skb::Owner<P::Metadata>>],
         ),
     ) -> Result<u32> {
-        self.controller.with_tx_config(packet.config(), || {
+        self.controller.with_tx_route(packet.route(), || {
             self.radio.submit_tso(ring, packet, account)
         })
     }

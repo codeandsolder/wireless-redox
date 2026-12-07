@@ -1627,6 +1627,21 @@ impl<'a> Registry<'a> {
         Ok(())
     }
 
+    /// Last reserved control-operation serial for the exact live link.
+    /// A reassociation or pending lifecycle operation invalidates old
+    /// transmit evidence, even if the numeric firmware mapping is unchanged.
+    ///
+    /// # Errors
+    /// Rejects stale, inactive or transitional peers.
+    pub fn tx_revision(&self, id: LinkId) -> Result<u64, Error> {
+        self.live_link(id)?;
+        let link = self.link(id)?;
+        if link.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        Ok(link.serial)
+    }
+
     /// Resolve an exact link incarnation selected by a live VIF association.
     ///
     /// # Errors

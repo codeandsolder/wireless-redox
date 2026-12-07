@@ -1040,26 +1040,26 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         &self,
         input: &mut Option<tx_skb::Skb>,
         context: M,
-        config: wireless_ath12k::vdev::TxConfig,
+        route: wireless_ath12k::tx_bank::Route,
         metadata: wireless_ath12k::tx_bank::Packet,
     ) -> Result<tx_skb::Prepared<'_, M>> {
         let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
         let activity = self.admission.enter().map_err(|_| EBUSY)?;
         self.device
-            .prepare(activity, input, context, config, metadata)
+            .prepare(activity, input, context, route, metadata)
     }
 
     pub(crate) fn prepare_tso(
         &self,
         input: &mut Option<tx_skb::Skb>,
         context: M,
-        config: wireless_ath12k::vdev::TxConfig,
+        route: wireless_ath12k::tx_bank::Route,
         metadata: wireless_ath12k::tx_bank::Packet,
     ) -> Result<tx_skb::PreparedTso<'_, M>> {
         let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
         let activity = self.admission.enter().map_err(|_| EBUSY)?;
         self.device
-            .prepare_tso(activity, input, context, config, metadata)
+            .prepare_tso(activity, input, context, route, metadata)
     }
 
     /// Select a TCL ring only at publication. EBUSY leaves the exact

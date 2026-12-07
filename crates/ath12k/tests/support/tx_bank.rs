@@ -4,12 +4,16 @@ use super::{PIPE, STALE, check, vdev_create, vdev_start, wmi_fixture};
 use wireless_ath12k::{
     ce_hw::Chip,
     htc::Endpoint,
+    htt::{PeerHardware, PeerMap},
+    peer::{Generations, LinkId, LinkSlot, LinkSpec, MLD_COUNT, Registry, StationSlot, WireEvent},
     srng_hw::{Register, Space},
     tcl::{Checksums, Encapsulation, Encryption, ExtensionMode, Search},
     transport::{BootIdentity, Radio, VifTarget},
-    tx_bank::{self, Packet, Table},
+    tx_bank::{self, Packet, Route, Table},
     vdev::{Command, Lane},
+    wmi_assoc::{Association, MAX_BYTES},
     wmi_init::{MemoryProfile, Plan},
+    wmi_peer,
     wmi_vdev::{DataFormat, Event, Kind, Parameter, SetParam, Started, Up},
 };
 use wireless_mac80211::ap::BeaconTemplate;
@@ -148,6 +152,9 @@ fn running(target: VifTarget, kind: Kind, format: DataFormat) -> Result<Lane, St
         return Err("create fixture".into());
     };
     create.kind = kind;
+    if kind == Kind::Station {
+        create.address = [2, 1, 2, 3, 4, 6];
+    }
     publish(&mut lane, Command::Create(create))?;
     assert!(lane.tx_config().is_err());
     publish(&mut lane, vdev_start(target))?;
@@ -176,13 +183,116 @@ const fn packet(raw_encryption: Option<Encryption>) -> Packet {
     Packet {
         tid: 5,
         checksums: Checksums::IPV4,
-        search: Search {
-            index: 31,
-            hash: 7,
-            override_lookup: false,
-        },
         raw_encryption,
     }
+}
+
+const BSSID: [u8; 6] = [2, 1, 2, 3, 4, 5];
+const OTHER: [u8; 6] = [2, 1, 2, 3, 4, 7];
+const AST: PeerHardware = PeerHardware {
+    ast_hash: 0x912b,
+    hardware_peer: 0x351,
+};
+
+fn with_peers<T>(
+    target: VifTarget,
+    f: impl FnOnce(&mut Registry<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut generations = Generations::default();
+    let mut stations = [StationSlot::default(); 4];
+    let mut links = [LinkSlot::default(); 4];
+    let mut by_link = [None; 128];
+    let mut by_mld = [None; MLD_COUNT];
+    let mut boots = [None; wireless_ath12k::platform_lifecycle::MAX_DEVICES];
+    boots[0] = Some(target.radio.boot);
+    let mut registry = check(Registry::new(
+        &mut generations,
+        boots,
+        128,
+        &mut stations,
+        &mut links,
+        &mut by_link,
+        &mut by_mld,
+    ))?;
+    f(&mut registry)
+}
+
+fn add_peer(
+    registry: &mut Registry<'_>,
+    target: VifTarget,
+    address: [u8; 6],
+    peer: u16,
+    hardware: Option<PeerHardware>,
+    associate: bool,
+) -> Result<LinkId, String> {
+    let owner = check(registry.reserve_single(LinkSpec {
+        device: 0,
+        pdev: 0,
+        hardware_link: 1,
+        logical_link: 0,
+        ieee_link: 0,
+        vif: target,
+        address,
+    }))?;
+    let link = owner.link();
+    let create = check(registry.prepare_create(link, wmi_peer::Kind::Default, &mut [0; 36]))?;
+    check(registry.publication(create.ticket()))?.commit();
+    check(registry.map_link(
+        0,
+        target.radio.boot,
+        PeerMap {
+            vdev: target.vdev.to_le_bytes()[0],
+            peer,
+            address,
+            hardware,
+        },
+    ))?;
+    if associate {
+        associate_peer(registry, link, target, address)?;
+    }
+    check(registry.activate(link))?;
+    Ok(link)
+}
+
+fn associate_peer(
+    registry: &mut Registry<'_>,
+    link: LinkId,
+    target: VifTarget,
+    address: [u8; 6],
+) -> Result<(), String> {
+    let ticket = check(registry.prepare_associate(
+        link,
+        &Association {
+            nss: 1,
+            new_assoc: true,
+            ..Association::default()
+        },
+        &mut [0; MAX_BYTES],
+    ))?
+    .ticket();
+    check(registry.publication(ticket))?.commit();
+    check(registry.receive(
+        target.radio.boot,
+        WireEvent::Wmi(wmi_peer::Event::Associated(wmi_peer::Address {
+            vdev: target.vdev,
+            peer: address,
+        })),
+    ))?;
+    Ok(())
+}
+
+fn route(config: wireless_ath12k::vdev::TxConfig) -> Result<Route, String> {
+    with_peers(config.target(), |registry| {
+        let link = add_peer(
+            registry,
+            config.target(),
+            BSSID,
+            42,
+            Some(AST),
+            config.kind() == Kind::Station,
+        )?;
+        check(Route::capture(registry, config, link))
+    })
 }
 
 #[test]
@@ -252,7 +362,8 @@ fn qualified_descriptor_uses_actual_programmed_role_format_and_radio() -> Result
             } else {
                 packet(None)
             };
-            let qualified = check(table.qualify(config, metadata))?;
+            let route = route(config)?;
+            let qualified = check(table.qualify(route, metadata))?;
             let policy = qualified.policy();
             let bank = mmio.words[usize::from(policy.bank)].ok_or("unprogrammed bank")?;
             // Interpret the physical register semantics, not an expected
@@ -273,14 +384,26 @@ fn qualified_descriptor_uses_actual_programmed_role_format_and_radio() -> Result
             assert_eq!(policy.classification.vdev, 7);
             assert_eq!(policy.classification.pmac, 0);
             assert_eq!(policy.classification.tid, 5);
+            assert_eq!(
+                policy.search,
+                if role == Kind::Station {
+                    Search {
+                        index: 0x351,
+                        hash: 11,
+                        override_lookup: false,
+                    }
+                } else {
+                    Search::default()
+                }
+            );
             if format == DataFormat::Raw {
                 assert_eq!((bank >> 3) & 15, Encryption::Open as u32);
                 assert_eq!(
-                    table.qualify(config, packet(Some(Encryption::Ccmp128))),
+                    table.qualify(route, packet(Some(Encryption::Ccmp128))),
                     Err(tx_bank::Error::Profile)
                 );
                 let encrypted = check(table.qualify(
-                    config,
+                    route,
                     Packet {
                         raw_encryption: Some(Encryption::Gcmp256),
                         ..metadata
@@ -296,7 +419,7 @@ fn qualified_descriptor_uses_actual_programmed_role_format_and_radio() -> Result
             } else {
                 assert_eq!(qualified.mode(), ExtensionMode::InheritBank);
                 assert_eq!(
-                    table.qualify(config, packet(Some(Encryption::Open))),
+                    table.qualify(route, packet(Some(Encryption::Open))),
                     Err(tx_bank::Error::Profile)
                 );
             }
@@ -314,7 +437,7 @@ fn qualified_descriptor_uses_actual_programmed_role_format_and_radio() -> Result
         DataFormat::Ethernet,
     )?;
     assert_eq!(
-        table.qualify(check(foreign.tx_config())?, packet(None)),
+        table.qualify(route(check(foreign.tx_config())?)?, packet(None)),
         Err(tx_bank::Error::Foreign)
     );
     Ok(())
@@ -346,4 +469,127 @@ fn prepared_data_config_cannot_cross_an_aba_format_or_link_transition() -> Resul
     up(&mut lane, Kind::Station)?;
     assert_ne!(check(lane.tx_config())?, second);
     Ok(())
+}
+
+#[test]
+fn station_tx_requires_original_associated_bss_ast_and_revalidates_at_publication()
+-> Result<(), String> {
+    let table = check(Table::initialize(
+        &plan(Chip::Qcn6432)?,
+        &mut Mmio::new(PIPE.boot),
+    ))?;
+    let target = target(table);
+    let mut lane = running(target, Kind::Station, DataFormat::Ethernet)?;
+    let config = check(lane.tx_config())?;
+    with_peers(target, |registry| {
+        let wrong = add_peer(registry, target, OTHER, 43, Some(AST), true)?;
+        assert_eq!(
+            Route::capture(registry, config, wrong),
+            Err(tx_bank::Error::Peer)
+        );
+        let bss = add_peer(registry, target, BSSID, 42, Some(AST), false)?;
+        assert_eq!(
+            Route::capture(registry, config, bss),
+            Err(tx_bank::Error::Peer)
+        );
+        associate_peer(registry, bss, target, BSSID)?;
+        let original = check(Route::capture(registry, config, bss))?;
+        let qualified = check(table.qualify(original, packet(None)))?;
+        assert_eq!(
+            qualified.policy().search,
+            Search {
+                index: 0x351,
+                hash: 11,
+                override_lookup: false
+            }
+        );
+        assert_eq!(qualified.route().link(), bss);
+        check(original.validate(registry, config))?;
+        // Same live numeric mapping, but a newly reserved association
+        // invalidates both during the transition and after its commit.
+        let pending = check(registry.prepare_associate(
+            bss,
+            &Association {
+                nss: 1,
+                new_assoc: false,
+                ..Association::default()
+            },
+            &mut [0; MAX_BYTES],
+        ))?
+        .ticket();
+        assert!(original.validate(registry, config).is_err());
+        check(registry.publication(pending))?.commit();
+        check(registry.receive(
+            target.radio.boot,
+            WireEvent::Wmi(wmi_peer::Event::Associated(wmi_peer::Address {
+                vdev: target.vdev,
+                peer: BSSID,
+            })),
+        ))?;
+        assert!(original.validate(registry, config).is_err());
+        let next = check(Route::capture(registry, config, bss))?;
+        check(next.validate(registry, config))?;
+        publish(&mut lane, Command::Down(target))?;
+        up(&mut lane, Kind::Station)?;
+        assert!(next.validate(registry, check(lane.tx_config())?).is_err());
+        let live = check(Route::capture(registry, check(lane.tx_config())?, bss))?;
+        check(registry.begin_delete(bss))?;
+        assert!(live.validate(registry, check(lane.tx_config())?).is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn missing_ast_and_foreign_vdev_never_become_station_route() -> Result<(), String> {
+    let table = check(Table::initialize(
+        &plan(Chip::Ipq5332)?,
+        &mut Mmio::new(PIPE.boot),
+    ))?;
+    let target = target(table);
+    let config = check(running(target, Kind::Station, DataFormat::Ethernet)?.tx_config())?;
+    with_peers(target, |registry| {
+        let bss = add_peer(registry, target, BSSID, 42, None, true)?;
+        assert_eq!(
+            Route::capture(registry, config, bss),
+            Err(tx_bank::Error::MissingAst)
+        );
+        let foreign_target = VifTarget {
+            incarnation: target.incarnation.saturating_add(1),
+            ..target
+        };
+        let foreign = add_peer(registry, foreign_target, OTHER, 43, Some(AST), true)?;
+        assert_eq!(
+            Route::capture(registry, config, foreign),
+            Err(tx_bank::Error::Foreign)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn ap_default_address_lookup_requires_live_local_or_associated_remote_peer() -> Result<(), String> {
+    let table = check(Table::initialize(
+        &plan(Chip::Ipq5332)?,
+        &mut Mmio::new(PIPE.boot),
+    ))?;
+    let target = target(table);
+    let config = check(running(target, Kind::Ap, DataFormat::Ethernet)?.tx_config())?;
+    with_peers(target, |registry| {
+        let local = add_peer(registry, target, BSSID, 42, None, false)?;
+        let remote = add_peer(registry, target, OTHER, 43, Some(AST), false)?;
+        assert_eq!(
+            Route::capture(registry, config, remote),
+            Err(tx_bank::Error::Peer)
+        );
+        associate_peer(registry, remote, target, OTHER)?;
+        for link in [local, remote] {
+            let route = check(Route::capture(registry, config, link))?;
+            assert_eq!(
+                check(table.qualify(route, packet(None)))?.policy().search,
+                Search::default()
+            );
+            assert_eq!(route.link(), link);
+        }
+        Ok(())
+    })
 }

@@ -724,37 +724,41 @@ impl<P: Protocol> Controller<P> {
         Ok(ingress.transport_mut()?.vdev_snapshot(target)?)
     }
 
-    /// Reborrow the exact committed data VDEV. No upper MAC or RF grant
-    /// is inferred from this physical configuration.
-    pub(crate) fn tx_config(&self, target: VifTarget) -> Result<vdev::TxConfig> {
-        let mut ingress = self.shared.ingress.lock();
-        self.admission().map_err(|_| EBUSY)?;
-        ingress
-            .transport_mut()
-            .map_err(|_| EIO)?
-            .tx_config(target)
-            .map_err(|_| EBUSY)
+    /// Capture the exact peer and VDEV under the established group ->
+    /// ingress lock order. DMA preparation runs outside these locks.
+    pub(crate) fn tx_route(
+        &self,
+        target: VifTarget,
+        link: peer::LinkId,
+    ) -> Result<wireless_ath12k::tx_bank::Route> {
+        self.peers().with_peers(|peers| {
+            let peers = peers.ok_or(ENODEV)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(|_| EBUSY)?;
+            let config = ingress.transport_mut().map_err(|_| EIO)?
+                .tx_config(target).map_err(|_| EBUSY)?;
+            wireless_ath12k::tx_bank::Route::capture(peers, config, link)
+                .map_err(|_| EINVAL)
+        })
     }
 
-    /// Keep ingress and VDEV publication serialized with the actual TCL
-    /// doorbell. The caller also holds the original shared MAC/RF gate;
-    /// the closure must not reenter ingress or take a process lock.
-    pub(crate) fn with_tx_config<R>(
+    /// Keep group peer and ingress ownership serialized through TCL
+    /// publication. The caller also holds the original shared MAC/RF gate;
+    /// the closure must not reenter either lock or take a process lock.
+    pub(crate) fn with_tx_route<R>(
         &self,
-        expected: vdev::TxConfig,
+        expected: wireless_ath12k::tx_bank::Route,
         publish: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
-        let mut ingress = self.shared.ingress.lock();
-        self.admission().map_err(|_| EBUSY)?;
-        let actual = ingress
-            .transport_mut()
-            .map_err(|_| EIO)?
-            .tx_config(expected.target())
-            .map_err(|_| EBUSY)?;
-        if actual != expected {
-            return Err(EINVAL);
-        }
-        publish()
+        self.peers().with_peers(|peers| {
+            let peers = peers.ok_or(ENODEV)?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission().map_err(|_| EBUSY)?;
+            let actual = ingress.transport_mut().map_err(|_| EIO)?
+                .tx_config(expected.config().target()).map_err(|_| EBUSY)?;
+            expected.validate(peers, actual).map_err(|_| EINVAL)?;
+            publish()
+        })
     }
 
     pub(crate) fn vdev_started(
