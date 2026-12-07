@@ -71,7 +71,7 @@ wave7_preflight() (
     printf '%s\n' "$revision"
     sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" "$diagnostic" > "$work/inputs.sha256"
     if [ "$phase" = complete ]; then
-        sha256sum "$wpad" "$common" >> "$work/inputs.sha256"
+        sha256sum "$wpad" "$common" "$tree/tmp/.packageinfo" >> "$work/inputs.sha256"
     fi
     "$verifier" "$config" "$kernel" "$diagnostic" "$apk" "$work"
     if [ "$phase" = diagnostic ]; then
@@ -159,6 +159,9 @@ wave7_preflight() (
             ln -s "$(realpath "$candidate")" "$destination"
         fi
     done < "$work/package-paths"
+    while IFS= read -r candidate; do
+        sha256sum "$candidate"
+    done < "$work/package-paths" > "$work/repository.sha256"
     # Match the explicit checked artifacts to those offered to the solver.
     for package in "$wpad" "$common"; do
         cmp -s "$package" "$work/repo/${package##*/}"
@@ -218,6 +221,8 @@ wave7_preflight() (
     done
     cat "$work/wpad.metadata" "$work/common.metadata" "$work/wpad.elf"
     sha256sum "$wpad" "$common" "$binary"
+    cat "$work/repository.sha256"
+    sha256sum -c "$work/repository.sha256" >/dev/null
     test "$(git rev-parse HEAD)" = "$revision"
     sha256sum -c "$work/inputs.sha256"
     printf '%s\n' 'WAVE7 PACKAGE ARTIFACT PREFLIGHT PASS (diagnostic and userspace artifacts; no physical RF test)'

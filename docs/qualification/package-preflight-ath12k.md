@@ -16,8 +16,10 @@ device operation, or private compiler cache is required.
 | Native/legacy/conflicting profile resolution | PASS |
 | Real diagnostic APK, actual target kernel ABI and loader closure | PASS |
 | Resolved AC/AX/BE selectors, nl80211 userspace and QRTR transport | PASS |
-| Ordinary managed wpad build | Blocked by managed GCC LTO; see below |
-| Actual wpad and hostapd-common APK artifact checks | Awaiting ordinary build artifacts |
+| Ordinary managed wpad build, LTO enabled | PASS (-j1; parallel jobserver defect tracked separately) |
+| Actual wpad and hostapd-common APK artifact checks | PASS |
+| Offline APK dependency closure and ARM64 applet execution | PASS, 18 packages, both applets 2.12 |
+| Compiled AC/AX/BE/SAE capability queries | PASS, both applets, 8/8 |
 
 The diagnostic and complete artifact modes have separate success markers.
 The latter requires both actual userspace APKs. A successful artifact
@@ -39,6 +41,9 @@ The diagnostic module source pin is `a6df971965e3eafb14bf5844dedac7af622bfcf7`.
 | Complete kernel Module.symvers | `0fd886b3de8143c6f792dbf05ad09d09e22e4f47ad4dc29072275043e4bdce37` |
 | Diagnostic APK | `b51e50d83ea972499575cc0a289e4464254142e822ee9187e76992a5229c00b8` |
 | Packaged wireless_production_test.ko | `7105e1b1dc850eb4a7ab89afc12859ed6f90024eac99c0d7ff0d0fcd8e06f744` |
+| wpad-basic-mbedtls APK | `c5fadd5ac88f05b8f9331e52a45b278c88a421b23e12a8fa7091ceef338c4d0d` |
+| hostapd-common APK | `7ce8a1b3384d7d78f91964e22244c6a9ae02cbcb7870e3abca163e837cd31af5` |
+| Extracted wpad multicall executable | `648fbde34f8fff8fbcccb619bfd09065856c433314ab9537ce815f3b2ea465a2` |
 
 Kernel release `6.18.64`, exact vermagic
 `6.18.64 SMP mod_unload aarch64`. The APK's positive dependency is
@@ -83,27 +88,31 @@ The selected real configuration uses `CONFIG_EXTERNAL_SCCACHE=y` and
 It selects wpad-basic-mbedtls, iw, wifi-scripts (ucode), wireless-regdb,
 hostapd-common, the necessary nl80211/rtnl/ubus ucode modules and native
 QRTR/SMD/MHI transports. No legacy C wireless/QMI helper package is selected.
-The resolved package inventory gives the wpad and hostapd-common version
+The resolved package inventory gives the full source revision
 `2026.08.07~831364bf02710ad09c2f27d3efa92abeeb5634c0-r10`.
+The actual APK version is `2026.08.07~831364bf-r10`, using OpenWrt
+`version_abbrev` (8 characters for the package, full hash for DUMP).
 The actual hostapd Makefile resolves AC, AX, BE and NL80211 flags to
 `y`; its ordinary compile uses the selected managed compiler, not a
 separate test target.
 
-Once the managed GCC LTO link works, coordinate with the existing
-OpenWrt package owner and use the original build tree and shared lock:
+Use the original build tree and shared lock. After the LTO closure fix
+was deployed, the ordinary parallel build reached the target link but hit
+a separate caller jobserver defect (see below). The ordinary one-job
+build passed with the same managed client, compiler and LTO flags:
 
 ```sh
 cd "$tree"
 flock "$build/userspace-qualification/package-preflight.lock" \
-    make -j6 V=s package/network/services/hostapd/compile \
-    > "$scratch/ordinary-wpad-build.log" 2>&1
+    make -j1 V=s package/network/services/hostapd/compile \
+    > "$scratch/ordinary-wpad-build-serial.log" 2>&1
 ```
 
-Require successful exit. Locate the actual wpad-basic-mbedtls and
-hostapd-common APKs under the current build's bin directory, and use
-their exact paths (not stale packages from another build):
+The command exited successfully. Actual packages from the current build:
 
 ```sh
+wpad="$build/bin/packages/aarch64_cortex-a53/base/wpad-basic-mbedtls-2026.08.07~831364bf-r10.apk"
+common="$build/bin/packages/aarch64_cortex-a53/base/hostapd-common-2026.08.07~831364bf-r10.apk"
 scripts/target-kbuild-qualification.sh wave7-package \
     "$tree" "$kernel" "$diagnostic" "$wpad" "$common" "$scratch"
 ```
@@ -113,10 +122,20 @@ current generated package version, exact versioned common dependency,
 libnl-tiny and mbedTLS dependencies, hostapd and wpa-supplicant provides,
 absence of positive legacy wireless dependencies, original AArch64
 multicall executable and both expected symlinks, ucode support files,
-and the matching common init script. It records all hashes and rejects
-missing inputs. These are artifact checks, not a live RF qualification.
+and the matching common init script. It builds an offline index of actual
+APKs from the selected output directory, installs the exact two APKs and
+all required dependencies into a disposable usermode root without scripts,
+and verifies the installed multicall binary. QEMU executes the extracted
+musl loader with the installed target library search paths and verifies
+the entire resolved dynamic library list. Both applets report v2.12 and
+accept `-v11ac`, `-v11ax`, `-v11be` and `-vsae`. The real closure
+contains 18 packages (3421 KiB); no host library fallback, network,
+privileged install, or physical RF operation. It records input hashes,
+all available repository APK hashes and rejects missing inputs. Final
+receipt `$scratch/full-package-receipt.log` ends with
+`WAVE7 PACKAGE ARTIFACT PREFLIGHT PASS`.
 
-## Current managed build blocker
+## Resolved managed GCC LTO executable-closure defect
 
 On 2026-12-07 the ordinary build successfully configured Meson with
 the actual managed GCC 16.2.1 / ld.bfd 2.47 and progressed through all
@@ -146,8 +165,46 @@ printf 'int main(void) { return 0; }\n' > main.c
 ./main
 ```
 
-Only after this succeeds on the normal managed deployment should the
-ordinary userspace build be retried. Do not remove LTO, change the
-compiler, bypass managed sccache, or substitute a diagnostic package
-for production support. Keep the claim/checkpoint until a real
-userspace artifact receipt is available; #313 cannot be closed yet.
+At 13:38 UTC, deployed Acer client
+`c9cbf0023d9a9d78f47c142bd6413b164341b8b1` passed that reproducer.
+The real apk-tools host LTO link then passed and installed APK 3.0.5
+in the original build. See
+[deployment verification](https://github.com/codeandsolder/sccache-deduplicated/issues/1011#issuecomment-7483940562).
+
+## External toolchain metadata and parallel jobserver follow-up
+
+The existing staging toolchain's generated info.mk still had
+`GCC_VERSION=unknown` and `LIBC_VERSION=unknown`; libgcc packaging
+rejected version `unknown-r5`. The configured external toolchain has
+a valid original info.mk (GCC 14.4.0, musl 1.2.6). Regenerate staging
+via the actual OpenWrt wrapper target, without rebuilding unrelated
+host tools:
+
+```sh
+cd "$tree"
+flock "$build/userspace-qualification/package-preflight.lock" \
+    make -j6 V=s NO_DEPS=1 toolchain/wrapper/compile
+```
+
+Actual ipv6/thread toolchain tests passed and the wrapper copied the
+original metadata byte-for-byte; the normal target runtime APKs then
+built as libgcc1-14.4.0-r5 and libc-1.2.6-r5. No source or .config
+changes. See `$scratch/toolchain-wrapper-scoped.log`.
+
+The managed `make -j6` target build then compiled the complete
+hostapd/supplicant archives but failed the final `-flto=auto`
+multicall link with `lto1: internal compiler error: in get_token,
+at opts-common.cc:2164`. GNU Make reported the caller FIFO missing
+inside managed execution. This is a separate defect from missing lto1,
+tracked as [sccache #1072](https://github.com/codeandsolder/sccache-deduplicated/issues/1072).
+The small two-TU LTO archive control did not reproduce the larger
+partition-dependent crash. Full parallel failure receipt:
+`$scratch/ordinary-wpad-build-retry.log`, lines 5333–5435.
+The ordinary `make -j1` retry completed with LTO enabled and the
+same managed client; `$scratch/ordinary-wpad-build-serial.log`.
+Do not treat this as proof of parallel jobserver support. No LTO
+disablement, cache bypass, source edit, or production radio change.
+
+The #313 acceptance scope is satisfied by the actual ordinary managed
+build, exact diagnostic ABI and real userspace closure; the physical
+production package selection remains separate (#272).
