@@ -394,6 +394,19 @@ static ROUTE_MANAGEMENT: fn(
     super::mt7925_runtime_control::ingress::Rejected,
 > = |ingress, association, packet, scratch, now| ingress.route(association, packet, scratch, now);
 #[used]
+static PMF_NOTICE_REPORT: fn(
+    &MgmtIngress<'_>,
+    &mut super::mt7925_runtime_control::ingress::Notices,
+    super::mt7925_runtime_control::ingress::Rejected,
+    u64,
+) -> DResult<bool> =
+    |ingress, notices, rejected, now| ingress.report_rejection(notices, rejected, now);
+#[used]
+static PMF_NOTICE_JOIN: fn(
+    &MgmtIngress<'_>,
+    &mut super::mt7925_runtime_control::ingress::Notices,
+) -> DResult<()> = |ingress, notices| ingress.join_notices(notices);
+#[used]
 static ADMITTED_FRAME: fn(
     &super::mt7925_runtime_control::ingress::Routed,
 ) -> Result<(usize, usize)> = |routed| routed.with_frame(|header, body| (header.len(), body.len()));

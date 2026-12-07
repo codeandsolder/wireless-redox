@@ -7,14 +7,19 @@
 
 use kernel::prelude::*;
 use wireless_cfg80211::{
-    dispatch,
+    dispatch::{self, replies},
     inventory::{InterfaceId, ProfileSource, WiphyId},
     regulatory::PolicyProvider,
+    runtime::production::{EventPhase, EventWork},
 };
-use wireless_mac80211::mlme::{self, topology::Scratch};
+use wireless_mac80211::{
+    mlme::{self, topology::Scratch},
+    pmf,
+};
 use wireless_mt7925::management_rx;
 
 use crate::{
+    genl::Publisher,
     mt7925_association::{Association, Delivery},
     mt7925_rx::ManagementPacket,
     mt7925_status,
@@ -26,7 +31,7 @@ use crate::{
 pub(crate) enum Rejection {
     Route(dispatch::Error),
     Admission {
-        interface: InterfaceId,
+        route: NoticeRoute,
         error: management_rx::Error,
     },
     Packet(Error),
@@ -41,6 +46,36 @@ impl From<wireless_cfg80211::inventory::Error> for Rejection {
 impl From<dispatch::Error> for Rejection {
     fn from(error: dispatch::Error) -> Self {
         Self::Route(error)
+    }
+}
+
+/// Exact original connection/link owner of a reportable rejection.
+/// A replaced station or connection cannot inherit this receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NoticeRoute {
+    pub(crate) interface: InterfaceId,
+    pub(crate) binding: management_rx::Binding,
+}
+
+/// A delivery already attempted on the original event, awaiting Core join.
+struct PendingNotice {
+    work: Option<EventWork<NoticeRoute>>,
+    delivered: dispatch::Result<()>,
+}
+
+/// The one management worker owns this alongside its deferred RX inbox.
+/// Seal the inbox, then join this publisher before physical retirement.
+pub(crate) struct Notices {
+    publisher: Publisher,
+    pending: Option<PendingNotice>,
+}
+
+impl Notices {
+    pub(crate) const fn new(publisher: Publisher) -> Self {
+        Self {
+            publisher,
+            pending: None,
+        }
     }
 }
 
@@ -98,6 +133,112 @@ pub(crate) struct Ingress<'a, I, F, G, R> {
 }
 
 impl<I: ProfileSource, F, G, R: PolicyProvider> Ingress<'_, I, F, G, R> {
+    /// Join the original notification without resending it. The station
+    /// and frontend remain retained until this exact receipt is released.
+    pub(crate) fn join_notices(&self, notices: &mut Notices) -> dispatch::Result<()> {
+        if let Some(pending) = &mut notices.pending {
+            let joined = self.core.finish_notification(
+                &mut pending.work,
+                pending.delivered,
+                |frontend, _, route, _| (self.project)(frontend)?.finish_pmf_notice(route),
+            )?;
+            notices.pending = None;
+            joined?;
+        }
+        Ok(())
+    }
+
+    /// Report a real PMF rejection once. No replay or MLME operation is
+    /// retried. A stale rejection or a rate-limited beacon is not an event.
+    /// The original packet is consumed even when multicast fails.
+    #[inline(never)]
+    pub(crate) fn report_rejection(
+        &self,
+        notices: &mut Notices,
+        rejected: Rejected,
+        now: u64,
+    ) -> dispatch::Result<bool> {
+        self.join_notices(notices)?;
+        let Rejection::Admission {
+            route,
+            error: management_rx::Error::Pmf(error),
+        } = rejected.error
+        else {
+            return Ok(false);
+        };
+        rejected
+            .packet
+            .with_bytes(|bytes| {
+                let Some(notice) = pmf::Notice::from_rejection(bytes, error) else {
+                    return Ok(false);
+                };
+                self.publish_notice(notices, route, notice, now)
+            })
+            .map_err(|error| dispatch::Error::platform(error.to_errno()))?
+    }
+
+    #[inline(never)]
+    fn publish_notice(
+        &self,
+        notices: &mut Notices,
+        route: NoticeRoute,
+        notice: pmf::Notice<'_>,
+        now: u64,
+    ) -> dispatch::Result<bool> {
+        let net = match self.core.live(self.wiphy, |frontend, registry| {
+            (self.project)(frontend)?.pmf_notice_net(registry, route)
+        }) {
+            Ok(Ok(net)) => net,
+            Ok(Err(dispatch::Error::STALE | dispatch::Error::NOT_CONNECTED))
+            | Err(dispatch::Error::STALE | dispatch::Error::NO_DEVICE) => return Ok(false),
+            Ok(Err(error)) | Err(error) => return Err(error),
+        };
+        let capacity = notice
+            .bytes()
+            .len()
+            .checked_add(128)
+            .ok_or(dispatch::Error::MESSAGE_SIZE)?;
+        let mut suppressed = false;
+        let result = self.core.notify(
+            self.wiphy,
+            EventPhase::Live,
+            notices.publisher,
+            Some(&net),
+            capacity,
+            |frontend, registry, output: replies::Encoding<'_>| {
+                let data = (self.project)(frontend)?;
+                let Some(event) =
+                    data.prepare_pmf_notice(registry, route, &net, notice, now, output)?
+                else {
+                    suppressed = true;
+                    return Err(dispatch::Error::ALREADY);
+                };
+                Ok((event, route))
+            },
+            |frontend, _, receipt, delivered| {
+                (self.project)(frontend)?.finish_pmf_notice(receipt)?;
+                delivered
+            },
+        );
+        match result {
+            Ok(delivered) => delivered.map(|()| true),
+            Err(_) if suppressed => Ok(false),
+            Err(error) => {
+                if error.retained.is_some() {
+                    notices.pending = Some(PendingNotice {
+                        work: error.retained,
+                        delivered: error.delivery.ok_or(dispatch::Error::PROTOCOL)?,
+                    });
+                }
+                if error.error == dispatch::Error::STALE && notices.pending.is_none() {
+                    Ok(false)
+                } else {
+                    Err(error.error)
+                }
+            }
+        }
+    }
+
     #[inline(never)]
     pub(crate) fn route<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery>(
         &self,

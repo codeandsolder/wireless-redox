@@ -267,6 +267,9 @@ where
             .as_mut()
             .ok_or(dispatch::Error::NOT_CONNECTED)?
             .complete_driver(&mut owner.native, ticket, completion, now);
+        if let Ok(effect) = result {
+            owner.observe_effect(effect);
+        }
         self.data.wake_deadline();
         result
     }
@@ -299,6 +302,9 @@ where
             return Ok(Effect::NONE);
         };
         let result = connection.expire(&mut owner.native, ticket, now);
+        if let Ok(effect) = result {
+            owner.observe_effect(effect);
+        }
         self.data.wake_deadline();
         result
     }

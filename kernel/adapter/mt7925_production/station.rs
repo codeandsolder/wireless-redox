@@ -22,6 +22,7 @@ use wireless_cfg80211::{
 use wireless_ieee80211::{msdu::EthernetHeader, scatter::Span};
 use wireless_mac80211::{
     mlme::{self, Admission, topology::LINK_COUNT},
+    pmf,
     runtime::tx::{
         Peer, Reserved, Route, SequenceSource,
         key::HardwareKeys,
@@ -43,7 +44,7 @@ use super::{
         pump::{self, Clock, Doorbell, Link, NativePublication, Pick, Slot},
     },
     mt7925_production::Wake,
-    mt7925_runtime_control::ingress::{AcceptedManagement, Rejection},
+    mt7925_runtime_control::ingress::{AcceptedManagement, NoticeRoute, Rejection},
     netdev::Transmit,
     production_interface::Child,
     streaming::CpuPacket,
@@ -129,6 +130,8 @@ pub(crate) struct StationOwner {
     management: Arena<Option<management_rx::Binding>>,
     management_tx: management_tx::Slot,
     management_effect: Option<mlme::Effect>,
+    pmf_notices: pmf::NoticeGate,
+    pmf_inflight: Option<NoticeRoute>,
     activation: Option<Activation<InterfaceRoute>>,
     qos_map: Option<KVVec<u8>>,
     admin_effect: Option<mlme::Effect>,
@@ -155,6 +158,8 @@ impl StationOwner {
             management: Arena::allocate(LINK_COUNT, || None)?,
             management_tx: management_tx::Slot::default(),
             management_effect: None,
+            pmf_notices: pmf::NoticeGate::new(),
+            pmf_inflight: None,
             activation: None,
             qos_map: None,
             admin_effect: None,
@@ -210,6 +215,21 @@ impl StationOwner {
 
     pub(crate) fn net(&self) -> &Net {
         &self.net
+    }
+
+    /// Reset only on the actual lifecycle transition, not on RX activity
+    /// or link reprogramming. A retained in-flight event is still joined.
+    pub(crate) fn observe_effect(&mut self, effect: mlme::Effect) {
+        if matches!(
+            effect.notice,
+            Some(
+                mlme::Notice::Associated(..)
+                    | mlme::Notice::Roamed(..)
+                    | mlme::Notice::Disconnected(..)
+            )
+        ) {
+            self.pmf_notices.reset();
+        }
     }
 
     pub(crate) fn peer_mut(&mut self) -> dispatch::Result<&mut TxPeer> {
@@ -486,6 +506,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             }
             match connection.expire(&mut owner.native, ticket, now) {
                 Ok(effect) if effect != mlme::Effect::NONE => {
+                    owner.observe_effect(effect);
                     owner.management_effect = Some(effect);
                     pass.effects = true;
                 }
@@ -869,12 +890,16 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             connection.management_peer(&owner.native)?
         };
         let frame = admit(policy, link.channel).map_err(|error| Rejection::Admission {
-            interface: owner.id,
+            route: NoticeRoute {
+                interface: owner.id,
+                binding,
+            },
             error,
         })?;
         let effect = binding
             .receive(capture, &mut owner.native, &frame, scratch, now)
             .map_err(management_error)?;
+        owner.observe_effect(effect);
         let accepted = AcceptedManagement {
             interface: owner.id,
             effect,
@@ -883,6 +908,78 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         };
         self.wake_deadline();
         Ok(accepted)
+    }
+
+    fn pmf_notice_owner(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: NoticeRoute,
+    ) -> dispatch::Result<(&mut StationOwner, replies::Mlme)> {
+        let owner = self.station_mut(route.interface)?;
+        let rx = route.binding.rx();
+        let connection = owner
+            .connection
+            .as_ref()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if connection.binding().id() != rx.connection
+            || owner.native.current() != Some(rx.connection)
+            || registry.running(owner.id)? != connection.binding().activation()
+            || owner.management.get(usize::from(rx.id)).copied().flatten() != Some(route.binding)
+            || connection.primary().namespace() != owner.net.id()
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        let view = registry.terminal_interface(owner.net.id(), owner.id)?;
+        let mlme = replies::Mlme {
+            wiphy: owner.id.wiphy(),
+            ifindex: view.spec.ifindex.ok_or(dispatch::Error::STALE)?,
+            namespace: owner.net.id(),
+        };
+        Ok((owner, mlme))
+    }
+
+    pub(crate) fn pmf_notice_net(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: NoticeRoute,
+    ) -> dispatch::Result<Net> {
+        Ok(self.pmf_notice_owner(registry, route)?.0.net.clone())
+    }
+
+    /// Reserve the original interface's event and apply its rate gate
+    /// exactly once, under Core. The endpoint stays owned until finish.
+    pub(crate) fn prepare_pmf_notice(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        route: NoticeRoute,
+        net: &Net,
+        notice: pmf::Notice<'_>,
+        now: u64,
+        output: replies::Encoding<'_>,
+    ) -> dispatch::Result<Option<replies::Event>> {
+        let (owner, mlme) = self.pmf_notice_owner(registry, route)?;
+        if owner.net.id() != net.id() {
+            return Err(dispatch::Error::STALE);
+        }
+        if owner.pmf_inflight.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        let event = mlme.unprotected(&mut owner.pmf_notices, notice, now, output)?;
+        if event.is_some() {
+            owner.pmf_inflight = Some(route);
+        }
+        Ok(event)
+    }
+
+    /// Terminal join must work after the interface closes its live
+    /// management binding; compare the retained event, not live policy.
+    pub(crate) fn finish_pmf_notice(&mut self, route: NoticeRoute) -> dispatch::Result<()> {
+        let owner = self.station_mut(route.interface)?;
+        if owner.pmf_inflight != Some(route) {
+            return Err(dispatch::Error::STALE);
+        }
+        owner.pmf_inflight = None;
+        Ok(())
     }
 
     /// Join the original connection only after shared packet, status,
@@ -906,11 +1003,15 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.links.iter().any(Option::is_some)
             || owner.management.iter().any(Option::is_some)
             || owner.management_tx.occupied()
+            || owner.pmf_inflight.is_some()
             || owner.management_effect.is_some()
         {
             return Err(dispatch::Error::BUSY);
         }
         let result = Connection::drained(&mut owner.connection, &mut owner.native, ticket, now);
+        if let Ok(retired) = &result {
+            owner.observe_effect(retired.effect);
+        }
         self.wake_deadline();
         result
     }
@@ -1335,6 +1436,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 return Err(pending);
             };
             if effect != mlme::Effect::NONE {
+                owner.observe_effect(effect);
                 owner.management_effect = Some(effect);
             }
         }
@@ -1600,6 +1702,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             || owner.links.iter().any(Option::is_some)
             || owner.management.iter().any(Option::is_some)
             || owner.management_tx.occupied()
+            || owner.pmf_inflight.is_some()
             || owner.management_effect.is_some()
             || owner.admin_effect.is_some()
         {

@@ -110,3 +110,21 @@ tests pass. Actual cfg80211-free ARM64 MT7925 module links/modposts with the
 joined ingress and ordered producer instantiated; maximum stack frames
 2016/1072/1744 bytes (adapter/MT7925/shared MAC, limit 2048). This does not
 constitute on-device qualification or a runtime lockdep result.
+
+## PMF rejection notification delivery
+
+The original interface owns one NoticeGate and at most one retained PMF
+notification receipt. The gate resets on actual connection/roam/retirement
+results. Ingress::report_rejection consumes a rejected original
+ManagementPacket, selects only pmf::Notice::from_rejection results, checks
+the exact retained management Binding and namespace twice (destination
+selection and event reservation), applies the existing nl80211 encoder/rate
+gate, and sends outside Core and native gates. Closing the interface revokes
+new admission but cannot retire the connection/interface while its original
+notification is outstanding. Ingress::join_notices completes the retained
+Core event receipt without resending; the host joins after sealing the RX
+inbox. Transport failure is not an MLME admission or retry.
+
+Actual cfg80211-free ARM64 probe instantiates publication and terminal join,
+max adapter stack 2016 bytes / 2048. This is compile qualification; real
+multicast against the physical frontend still requires native deployment.
