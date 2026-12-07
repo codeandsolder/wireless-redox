@@ -204,6 +204,16 @@ fn boot_inventory_is_atomic_ordered_and_bound_to_physical_radio() -> Result<(), 
         [Band::Ghz2, Band::Ghz5, Band::Ghz6]
     );
     assert!(bands.band(Band::Ghz6).ok_or("6 GHz")?.supports_width(320));
+    assert_eq!(
+        bands.spectral_ranges().collect::<Vec<_>>(),
+        [
+            (2_402_000, 2_494_000),
+            (5_170_000, 5_330_000),
+            (5_490_000, 5_730_000),
+            (5_735_000, 5_895_000),
+            (5_925_000, 7_125_000),
+        ]
+    );
 
     let mut next = caps;
     next.boot.generation = NonZeroU64::new(caps.boot.generation.get() + 1).ok_or("generation")?;
