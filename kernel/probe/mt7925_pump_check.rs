@@ -368,11 +368,20 @@ static REFRESH_LINK: fn(&mut Shared, InterfaceId, LinkConfig) -> DResult<()> = S
 static QUALIFY_LINK: fn(&mut Shared, &Inv<'_>, InterfaceId, u8, rf::Ticket, u64) -> DResult<()> =
     Shared::qualify_link;
 #[used]
-static ACTIVATE: fn(&mut Shared, &Inv<'_>, InterfaceId, Activation<InterfaceRoute>) -> DResult<()> =
-    Shared::activate;
+static ACTIVATE: fn(
+    &mut Shared,
+    &Inv<'_>,
+    InterfaceId,
+    mlme::ConnectionId,
+    Activation<InterfaceRoute>,
+) -> DResult<()> = Shared::activate;
 #[used]
-static DEACTIVATE: fn(&mut Shared, InterfaceId, Activation<InterfaceRoute>) -> DResult<()> =
-    Shared::deactivate;
+static DEACTIVATE: fn(
+    &mut Shared,
+    InterfaceId,
+    mlme::ConnectionId,
+    Activation<InterfaceRoute>,
+) -> DResult<()> = Shared::deactivate;
 #[used]
 static QUALIFY_CONTROL: for<'a> fn(
     &Shared,
@@ -1031,3 +1040,20 @@ static RUN_DEADLINE: fn(Arc<Deadline>) = <Deadline as kernel::workqueue::WorkIte
 #[used]
 static NEXT_MANAGEMENT_EFFECT: fn(&MtDevice) -> Option<InterfaceId> =
     MtDevice::next_management_effect;
+
+type DataTransport = physical::runtime_data::DataTransport<
+    PciFrontend,
+    CompositeProfile,
+    CompositeFrontend,
+    (),
+    Sink,
+>;
+#[used]
+static DATA_TRANSPORT: fn(&MtDevice, InterfaceId, mlme::ConnectionId) -> DResult<DataTransport> =
+    MtDevice::data_transport;
+#[used]
+static DATA_ACTIVATE: fn(&DataTransport) -> DResult<Activation<InterfaceRoute>> =
+    DataTransport::activate;
+#[used]
+static DATA_CLOSE: fn(&DataTransport, Activation<InterfaceRoute>) -> DResult<()> =
+    DataTransport::close;

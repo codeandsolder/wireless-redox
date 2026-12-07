@@ -48,6 +48,30 @@ impl<R: Copy> Activation<R> {
     }
 }
 
+/// Private association activation. The serial is consumed before the
+/// shared owner joins, but no packet admission exists until commit.
+#[must_use = "publish only after the original shared association joins"]
+#[derive(Debug)]
+pub struct PreparedActivation<'a, R> {
+    slot: &'a mut Option<Activation<R>>,
+    activation: Activation<R>,
+}
+
+impl<R: Copy> PreparedActivation<'_, R> {
+    /// Exact identity to join in the original shared owner.
+    #[must_use = "join this exact activation before commit"]
+    pub const fn activation(&self) -> Activation<R> {
+        self.activation
+    }
+
+    /// Open the FIFO after the shared owner has joined this identity.
+    #[must_use = "retain the original admitted association"]
+    pub fn commit(self) -> Activation<R> {
+        *self.slot = Some(self.activation);
+        self.activation
+    }
+}
+
 /// A queued packet or the sole outstanding worker dispatch.
 #[derive(Debug)]
 pub struct Packet<R, T> {
@@ -224,10 +248,11 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
         Ok(())
     }
 
-    /// Open a new association only after the previous original owners drain.
+    /// Reserve a new association only after the previous original owners drain.
+    /// Dropping the returned guard leaves admission closed and burns its serial.
     /// # Errors
     /// Administratively down, still active/retiring or serial exhausted.
-    pub fn activate(&mut self, route: R) -> Result<Activation<R>, Error> {
+    pub fn prepare_activation(&mut self, route: R) -> Result<PreparedActivation<'_, R>, Error> {
         if self.state != State::Up {
             return Err(Error::State);
         }
@@ -245,8 +270,10 @@ impl<R: Copy + Eq, T, S: AsMut<[Option<Packet<R, T>>]> + AsRef<[Option<Packet<R,
             route,
         };
         self.serial = serial.get();
-        self.active = Some(active);
-        Ok(active)
+        Ok(PreparedActivation {
+            slot: &mut self.active,
+            activation: active,
+        })
     }
 
     /// Close this association; queued and dispatched owners remain.
