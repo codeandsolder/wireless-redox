@@ -417,10 +417,10 @@ fn shared_chain_transition_preserves_siblings_and_notification_order() -> Test {
     assert_eq!(stage.plan(INVENTORY, invalid), Err(Error::Blocked));
     check(stage.plan(INVENTORY, NARROW))?;
     assert_eq!(stage.plan(INVENTORY, NARROW), Err(Error::Busy));
-    let mut stale = route;
-    stale.vif.incarnation = nz(999);
+    let mut foreign = route;
+    foreign.vif.incarnation = nz(999);
     assert_eq!(
-        stage.complete(&mut a, stale, t, ChainResult::Applied(NARROW), time(4)),
+        stage.complete(&mut a, foreign, t, ChainResult::Applied(NARROW), time(4)),
         Err(Error::Identity)
     );
     assert_eq!(
