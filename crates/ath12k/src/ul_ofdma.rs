@@ -1,0 +1,752 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Experimental manual uplink trigger ABI. Firmware chooses the actual RU
+//! allocation. The existing RF, association and service owners authorize
+//! the request; neither trigger feedback nor RX telemetry grants admission.
+
+use crate::{
+    peer::{Registry, Resolved},
+    transport::VifTarget,
+    wmi::{Message, Services, Tag, Tlv},
+    wmi_vdev::Kind,
+};
+use core::num::{NonZeroU8, NonZeroU16, NonZeroU64};
+use wireless_mac80211::{
+    telemetry::{Scope, Stamp},
+    tx_mode::{Channel, Identity, Placement},
+    tx_scheduler::Ac,
+};
+
+/// Manual UL OFDMA firmware service.
+pub const SERVICE: u16 = 368;
+/// HE service.
+pub const HE_SERVICE: u16 = 98;
+/// Complete RX event capacity: the recovered producer narrows its size to eight bits.
+pub const MAX_PEERS: usize = 4;
+/// Feedback MAC array capacity, independently of RX event capacity.
+pub const MAX_FEEDBACK_PEERS: usize = 8;
+/// Maximum complete command including the WMI header.
+pub const MAX_BYTES: usize = 52;
+
+/// Wire or ownership rejection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Unsupported capability or experimental mode not explicitly enabled.
+    Unsupported,
+    /// Stale route, peer, or policy identity.
+    Identity,
+    /// Illegal allocation or command field.
+    Geometry,
+    /// Ineligible peer or unavailable resource admission.
+    Admission,
+    /// Invalid wire framing or values.
+    Wire,
+    /// Invalid lifecycle transition.
+    Phase,
+    /// Reversed or incomparable clock.
+    Clock,
+    /// Observation outside the original deadline.
+    Expired,
+    /// Repeated or contradictory progress.
+    Progress,
+}
+
+/// Exact original AP and physical resource snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Route {
+    /// Live firmware interface.
+    pub vif: VifTarget,
+    /// Generations from the shared scheduling owner.
+    pub identity: Identity,
+    /// Qualified channel geometry.
+    pub channel: Channel,
+}
+
+/// Explicit owner authorization for the experimental trigger interface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Admission {
+    /// Firmware-owned ordinary scheduling or otherwise blocked.
+    Blocked,
+    /// Original owner has qualified RF, HE, TWT, queue, BA, chain and service
+    /// constraints and retained exclusive manual-trigger ownership.
+    Qualified,
+}
+
+/// Qualified SU rate codes and their limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RateCodes {
+    /// Allowed wire MCS codes.
+    pub mcs: u16,
+    /// Allowed wire NSS codes, not inferred physical stream counts.
+    pub nss: u16,
+}
+
+/// One original peer and an admissible candidate footprint. The footprint
+/// is an admission constraint, not a wire-programmed or observed allocation.
+#[derive(Clone, Copy, Debug)]
+pub struct User<'a> {
+    /// Exact registry incarnation.
+    pub peer: Resolved,
+    /// Original shared peer and link identity.
+    pub scope: Scope,
+    /// Candidate placement qualified by the shared PHY owner.
+    pub placement: Placement<'a>,
+    /// Current admission from the original owner.
+    pub admission: Admission,
+    /// Qualified rate codes for SU.
+    pub rates: RateCodes,
+}
+
+/// SU parameters in the recovered firmware wire units.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Su {
+    /// Number of requested triggers.
+    pub count: NonZeroU8,
+    /// Twelve-bit UL length field, not a duration in microseconds.
+    pub length: NonZeroU16,
+    /// Raw MCS code.
+    pub mcs: u8,
+    /// Raw NSS code, independently qualified by the rate owner.
+    pub nss_code: u8,
+    /// Target RSSI in dBm.
+    pub target_rssi: i8,
+}
+
+/// Wire command type. MU has no host-controlled RU or rate fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Trigger {
+    /// Single-peer trigger.
+    Su(Su),
+    /// Firmware-allocated multi-peer trigger.
+    Mu,
+}
+
+/// A bounded manual trigger request from the original runtime owner.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    /// Original route and scheduling generation.
+    pub route: Route,
+    /// Exclusive nonreused command incarnation supplied by the ingress owner.
+    pub generation: NonZeroU64,
+    /// Live VDEV role.
+    pub role: Kind,
+    /// Current experimental-mode admission.
+    pub admission: Admission,
+    /// Preferred access category.
+    pub ac: Ac,
+    /// Trigger parameters.
+    pub trigger: Trigger,
+    /// Original peer set, in command order.
+    pub users: &'a [User<'a>],
+    /// Logical observation window, from actual publication.
+    pub timeout_ns: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Member {
+    peer: Resolved,
+    scope: Scope,
+    footprint: [u64; 4],
+    rates: RateCodes,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Prepared {
+    route: Route,
+    generation: NonZeroU64,
+    trigger: Trigger,
+    members: [Option<Member>; MAX_PEERS],
+    timeout_ns: NonZeroU64,
+    bytes: [u8; MAX_BYTES],
+    len: usize,
+}
+
+fn unicast(mac: [u8; 6]) -> bool {
+    mac != [0; 6] && mac[0] & 1 == 0
+}
+
+const fn ac_code(ac: Ac) -> u32 {
+    match ac {
+        Ac::BestEffort => 0,
+        Ac::Background => 1,
+        Ac::Video => 2,
+        Ac::Voice => 3,
+    }
+}
+
+fn live(registry: &Registry<'_>, peer: Resolved) -> Result<(), Error> {
+    if registry.live_link(peer.link) != Ok(peer) || registry.associated(peer.link) != Ok(true) {
+        return Err(Error::Identity);
+    }
+    Ok(())
+}
+
+impl Request<'_> {
+    fn prepare(self, services: &Services, registry: &Registry<'_>) -> Result<Prepared, Error> {
+        if self.role != Kind::Ap || !services.contains(SERVICE) || !services.contains(HE_SERVICE) {
+            return Err(Error::Unsupported);
+        }
+        if self.admission != Admission::Qualified {
+            return Err(Error::Admission);
+        }
+        let count = self.users.len();
+        if self.route.vif.vdev > 29
+            || count == 0
+            || count > MAX_PEERS
+            || matches!(self.trigger, Trigger::Su(_)) && count != 1
+        {
+            return Err(Error::Geometry);
+        }
+        let first = self.users.first().ok_or(Error::Geometry)?;
+        let mut members = [None; MAX_PEERS];
+        let mut occupied = [0; 4];
+        for (index, user) in self.users.iter().enumerate() {
+            live(registry, user.peer)?;
+            let id = self.route.identity;
+            if user.peer.spec.vif != self.route.vif
+                || !unicast(user.peer.spec.address)
+                || user.scope.device != id.device
+                || user.scope.radio != id.radio
+                || user.scope.interface != Some(id.interface)
+                || user.scope.link.is_none()
+                || user.scope.peer.is_none()
+                || user.scope.per_link() != first.scope.per_link()
+                || self.users[..index].iter().any(|old| {
+                    old.peer.station == user.peer.station
+                        || old.peer.spec.address == user.peer.spec.address
+                        || old.scope.peer == user.scope.peer
+                })
+            {
+                return Err(Error::Identity);
+            }
+            if user.admission != Admission::Qualified {
+                return Err(Error::Admission);
+            }
+            let footprint = self
+                .route
+                .channel
+                .footprint(user.placement)
+                .map_err(|_| Error::Geometry)?
+                .resource_key();
+            for (used, new) in occupied.iter_mut().zip(footprint) {
+                if *used & new != 0 {
+                    return Err(Error::Geometry);
+                }
+                *used |= new;
+            }
+            members[index] = Some(Member {
+                peer: user.peer,
+                scope: user.scope,
+                footprint,
+                rates: user.rates,
+            });
+        }
+        let mut bytes = [0; MAX_BYTES];
+        let len = match self.trigger {
+            Trigger::Su(su) => {
+                if su.length.get() > 4095
+                    || su.mcs >= 16
+                    || su.nss_code >= 16
+                    || first.rates.mcs & (1 << su.mcs) == 0
+                    || first.rates.nss & (1 << su.nss_code) == 0
+                {
+                    return Err(Error::Geometry);
+                }
+                let words = [
+                    0x4d001,
+                    0x048c_0024,
+                    self.route.vif.vdev,
+                    0,
+                    0,
+                    ac_code(self.ac),
+                    u32::from(su.count.get()),
+                    u32::from(su.length.get()),
+                    u32::from(su.mcs),
+                    u32::from(su.nss_code),
+                    u32::from_ne_bytes(i32::from(su.target_rssi).to_ne_bytes()),
+                ];
+                for (word, out) in words.into_iter().zip(bytes.as_chunks_mut::<4>().0) {
+                    out.copy_from_slice(&word.to_le_bytes());
+                }
+                bytes[12..18].copy_from_slice(&first.peer.spec.address);
+                44
+            }
+            Trigger::Mu => {
+                let array_len = u32::try_from(count * 8).map_err(|_| Error::Geometry)?;
+                for (word, out) in [
+                    0x4d002,
+                    0x048d_0008,
+                    self.route.vif.vdev,
+                    ac_code(self.ac),
+                    0x0013_0000 | array_len,
+                ]
+                .into_iter()
+                .zip(bytes.as_chunks_mut::<4>().0)
+                {
+                    out.copy_from_slice(&word.to_le_bytes());
+                }
+                for (user, out) in self.users.iter().zip(bytes[20..].as_chunks_mut::<8>().0) {
+                    out[..6].copy_from_slice(&user.peer.spec.address);
+                }
+                20 + count * 8
+            }
+        };
+        Ok(Prepared {
+            route: self.route,
+            generation: self.generation,
+            trigger: self.trigger,
+            members,
+            timeout_ns: self.timeout_ns,
+            bytes,
+            len,
+        })
+    }
+}
+
+/// Firmware trigger TX feedback, not RX completion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Feedback {
+    /// Firmware VDEV number.
+    pub vdev: u32,
+    /// True for MU feedback, false for SU.
+    pub mu: bool,
+    /// Reported current SU count.
+    pub current_su: u32,
+    /// Reported remaining SU count.
+    pub remaining_su: u32,
+    /// Reported remaining MU peers.
+    pub remaining_mu: u32,
+    /// Original status (zero means no reported trigger error).
+    pub status: u32,
+    peers: [Option<[u8; 6]>; MAX_FEEDBACK_PEERS],
+}
+
+/// One reported RX user; not an authenticated data delivery or RU placement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RxPeer {
+    /// Reported MAC.
+    pub address: [u8; 6],
+    /// Original packed QoS/MCS/NSS/GI-LTF word, including unknown bits.
+    pub flags: u32,
+    /// Original per-chain RSSI words.
+    pub rssi: [i32; 8],
+}
+
+impl RxPeer {
+    /// Reported QoS data indication (rather than QoS null).
+    #[must_use]
+    pub const fn data(self) -> bool {
+        self.flags & 1 != 0
+    }
+    /// Reported MCS.
+    #[must_use]
+    pub const fn mcs(self) -> u32 {
+        (self.flags >> 1) & 31
+    }
+    /// Reported NSS, not the command NSS code.
+    #[must_use]
+    pub const fn nss(self) -> u32 {
+        (self.flags >> 6) & 15
+    }
+    /// Reported GI/LTF selector.
+    #[must_use]
+    pub const fn gi_ltf(self) -> u32 {
+        (self.flags >> 10) & 15
+    }
+}
+
+/// Reported PPDU telemetry, independently of trigger TX status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rx {
+    /// Firmware VDEV number.
+    pub vdev: u32,
+    /// Combined RSSI in dBm.
+    pub combined_rssi: i32,
+    /// Original response type (SU, MIMO or OFDMA).
+    pub response_type: u32,
+    /// Original channel width selector (20 through 320 MHz).
+    pub width: u32,
+    peers: [Option<RxPeer>; MAX_PEERS],
+}
+
+fn words<const N: usize>(tlv: Tlv<'_>, tag: Tag) -> Result<[u32; N], Error> {
+    let (chunks, tail) = tlv.value.as_chunks::<4>();
+    if tlv.tag != tag || !tail.is_empty() || chunks.len() != N {
+        return Err(Error::Wire);
+    }
+    Ok(core::array::from_fn(|i| u32::from_le_bytes(chunks[i])))
+}
+
+fn mac(bytes: &[u8]) -> Result<[u8; 6], Error> {
+    let (address, padding) = bytes.split_first_chunk::<6>().ok_or(Error::Wire)?;
+    if padding != [0, 0] || !unicast(*address) {
+        return Err(Error::Wire);
+    }
+    Ok(*address)
+}
+
+impl Feedback {
+    /// Decode exact fixed and peer array TLVs.
+    /// # Errors
+    /// Wrong ID, malformed framing, invalid type or duplicate peer.
+    pub fn parse(message: Message<'_>) -> Result<Self, Error> {
+        if message.header.id.get() != 0x4d001 {
+            return Err(Error::Wire);
+        }
+        let mut records = message.tlvs.iter();
+        let [vdev, kind, current_su, remaining_su, remaining_mu, status] =
+            words(records.next().ok_or(Error::Wire)?, Tag(0x48e))?;
+        let array = records.next().ok_or(Error::Wire)?;
+        let (chunks, tail) = array.value.as_chunks::<8>();
+        if vdev > 29
+            || kind > 1
+            || array.tag != Tag::ARRAY_FIXED_STRUCT
+            || !tail.is_empty()
+            || chunks.len() > MAX_FEEDBACK_PEERS
+            || records.next().is_some()
+        {
+            return Err(Error::Wire);
+        }
+        let mut peers = [None; MAX_FEEDBACK_PEERS];
+        for (index, chunk) in chunks.iter().enumerate() {
+            let address = mac(chunk)?;
+            if peers[..index].contains(&Some(address)) {
+                return Err(Error::Wire);
+            }
+            peers[index] = Some(address);
+        }
+        Ok(Self {
+            vdev,
+            mu: kind == 1,
+            current_su,
+            remaining_su,
+            remaining_mu,
+            status,
+            peers,
+        })
+    }
+
+    /// Reported peer MACs in original order.
+    pub fn peers(&self) -> impl Iterator<Item = [u8; 6]> + '_ {
+        self.peers.iter().copied().flatten()
+    }
+}
+
+impl Rx {
+    /// Decode the bounded, separately produced RX report.
+    /// # Errors
+    /// Wrong ID, malformed nested record, duplicate peer or unqualified size.
+    pub fn parse(message: Message<'_>) -> Result<Self, Error> {
+        if message.header.id.get() != 0x4d002 {
+            return Err(Error::Wire);
+        }
+        let mut records = message.tlvs.iter();
+        let [vdev, rssi, response_type, width] =
+            words(records.next().ok_or(Error::Wire)?, Tag(0x496))?;
+        let array = records.next().ok_or(Error::Wire)?;
+        if vdev > 29
+            || response_type > 2
+            || width > 4
+            || array.tag != Tag::ARRAY_STRUCT
+            || records.next().is_some()
+        {
+            return Err(Error::Wire);
+        }
+        let mut peers: [Option<RxPeer>; MAX_PEERS] = [None; MAX_PEERS];
+        let nested = array.nested().map_err(|_| Error::Wire)?;
+        for (index, record) in nested.iter().enumerate() {
+            let fields: [u32; 11] = words(record, Tag(0x495))?;
+            let address = mac(&record.value[..8])?;
+            if index >= MAX_PEERS
+                || peers[..index]
+                    .iter()
+                    .flatten()
+                    .any(|old| old.address == address)
+            {
+                return Err(Error::Wire);
+            }
+            peers[index] = Some(RxPeer {
+                address,
+                flags: fields[2],
+                rssi: core::array::from_fn(|i| i32::from_le_bytes(fields[3 + i].to_le_bytes())),
+            });
+        }
+        if peers[0].is_none() {
+            return Err(Error::Wire);
+        }
+        Ok(Self {
+            vdev,
+            combined_rssi: i32::from_le_bytes(rssi.to_le_bytes()),
+            response_type,
+            width,
+            peers,
+        })
+    }
+
+    /// Reported RX user records in original order.
+    pub fn peers(&self) -> impl Iterator<Item = RxPeer> + '_ {
+        self.peers.iter().copied().flatten()
+    }
+}
+
+/// Original command lifecycle; terminal feedback is not an ingress fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    /// Request reserved.
+    Reserved,
+    /// Revalidated for publication.
+    Armed,
+    /// Actually submitted.
+    Active,
+    /// Firmware reported zero remaining work; RX observations may still arrive.
+    FeedbackEnded,
+    /// Uncertain, expired or cancelled; actual producer fence required.
+    Drain,
+    /// Original producer fenced.
+    Retired,
+}
+
+/// Transport's actual publication outcome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Publication {
+    /// Definitely submitted.
+    Sent,
+    /// Definitely not submitted.
+    NotSent,
+    /// Publication cannot be determined.
+    Unknown,
+}
+
+/// Original event ingress identity; no event carries a transaction ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ingress {
+    /// Original route.
+    pub route: Route,
+    /// Original exclusive command incarnation.
+    pub generation: NonZeroU64,
+    /// Timestamp sampled by the original ingress owner.
+    pub stamp: Stamp,
+}
+
+/// Correlated telemetry and publication-to-observation latency, not airtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Observation<T> {
+    /// Original command incarnation.
+    pub generation: NonZeroU64,
+    /// Original ingress observation latency in nanoseconds.
+    pub latency_ns: u64,
+    /// Reported event.
+    pub event: T,
+}
+
+/// One exclusive original command. The existing ingress owner must serialize
+/// this scope and fence it before reuse, including late RX and duplicate events.
+/// There is no wire serial to distinguish two commands with identical peers.
+#[derive(Debug)]
+pub struct Transaction {
+    prepared: Prepared,
+    phase: Phase,
+    published: Option<Stamp>,
+    last: Option<Stamp>,
+    feedback: Option<Feedback>,
+}
+
+impl Transaction {
+    /// Reserve a fully qualified request.
+    /// # Errors
+    /// Invalid admission, capabilities, identity, geometry or wire field.
+    pub fn reserve(
+        request: Request<'_>,
+        services: &Services,
+        registry: &Registry<'_>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            prepared: request.prepare(services, registry)?,
+            phase: Phase::Reserved,
+            published: None,
+            last: None,
+            feedback: None,
+        })
+    }
+
+    /// Revalidate the original snapshot immediately before publication.
+    /// # Errors
+    /// Changed request, lost admission, stale peers or wrong phase.
+    pub fn arm(
+        &mut self,
+        request: Request<'_>,
+        services: &Services,
+        registry: &Registry<'_>,
+    ) -> Result<&[u8], Error> {
+        if self.phase != Phase::Reserved {
+            return Err(Error::Phase);
+        }
+        if request.prepare(services, registry)? != self.prepared {
+            return Err(Error::Identity);
+        }
+        self.phase = Phase::Armed;
+        Ok(&self.prepared.bytes[..self.prepared.len])
+    }
+
+    /// Record actual transport publication; uncertain submission requires draining.
+    /// # Errors
+    /// Wrong lifecycle phase.
+    pub fn publication(&mut self, outcome: Publication, stamp: Stamp) -> Result<(), Error> {
+        if self.phase != Phase::Armed {
+            return Err(Error::Phase);
+        }
+        self.phase = match outcome {
+            Publication::Sent => Phase::Active,
+            Publication::NotSent => Phase::Retired,
+            Publication::Unknown => Phase::Drain,
+        };
+        if outcome == Publication::Sent {
+            self.published = Some(stamp);
+            self.last = Some(stamp);
+        }
+        Ok(())
+    }
+
+    /// Current phase.
+    #[must_use]
+    pub const fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    fn ingress(&self, ingress: Ingress, vdev: u32, registry: &Registry<'_>) -> Result<u64, Error> {
+        if ingress.route != self.prepared.route
+            || ingress.generation != self.prepared.generation
+            || vdev != ingress.route.vif.vdev
+        {
+            return Err(Error::Identity);
+        }
+        for member in self.prepared.members.iter().flatten() {
+            live(registry, member.peer)?;
+        }
+        let elapsed = ingress
+            .stamp
+            .elapsed_ns(self.published.ok_or(Error::Phase)?)
+            .ok_or(Error::Clock)?;
+        ingress
+            .stamp
+            .elapsed_ns(self.last.ok_or(Error::Phase)?)
+            .ok_or(Error::Clock)?;
+        if elapsed > self.prepared.timeout_ns.get() {
+            return Err(Error::Expired);
+        }
+        Ok(elapsed)
+    }
+
+    fn contains(&self, address: [u8; 6]) -> bool {
+        self.prepared
+            .members
+            .iter()
+            .flatten()
+            .any(|member| member.peer.spec.address == address)
+    }
+
+    /// Observe monotonic bounded trigger progress. This never establishes RX success.
+    /// # Errors
+    /// Wrong lifecycle, ingress, peer set, deadline or progress.
+    pub fn feedback(
+        &mut self,
+        ingress: Ingress,
+        event: Feedback,
+        registry: &Registry<'_>,
+    ) -> Result<Observation<Feedback>, Error> {
+        if self.phase != Phase::Active {
+            return Err(Error::Phase);
+        }
+        let latency_ns = self.ingress(ingress, event.vdev, registry)?;
+        if event.peers().any(|address| !self.contains(address)) {
+            return Err(Error::Identity);
+        }
+        let ended = match self.prepared.trigger {
+            Trigger::Su(su) => {
+                let count = u32::from(su.count.get());
+                if event.mu
+                    || event.current_su > count
+                    || event.remaining_su > count
+                    || event.current_su + event.remaining_su > count
+                    || self.feedback.is_some_and(|old| {
+                        event.current_su < old.current_su || event.remaining_su > old.remaining_su
+                    })
+                {
+                    return Err(Error::Progress);
+                }
+                event.remaining_su == 0
+            }
+            Trigger::Mu => {
+                if !event.mu
+                    || usize::try_from(event.remaining_mu).map_err(|_| Error::Progress)?
+                        > self.prepared.members.iter().flatten().count()
+                    || self
+                        .feedback
+                        .is_some_and(|old| event.remaining_mu > old.remaining_mu)
+                {
+                    return Err(Error::Progress);
+                }
+                event.remaining_mu == 0
+            }
+        };
+        if self.feedback == Some(event) {
+            return Err(Error::Progress);
+        }
+        self.feedback = Some(event);
+        self.last = Some(ingress.stamp);
+        if ended {
+            self.phase = Phase::FeedbackEnded;
+        }
+        Ok(Observation {
+            generation: ingress.generation,
+            latency_ns,
+            event,
+        })
+    }
+
+    /// Observe an RX report, including after final trigger TX feedback.
+    /// Multiple reports may be identical; no PPDU serial exists for deduplication.
+    /// # Errors
+    /// Wrong lifecycle, ingress, peer set, clock or deadline.
+    pub fn rx(
+        &mut self,
+        ingress: Ingress,
+        event: Rx,
+        registry: &Registry<'_>,
+    ) -> Result<Observation<Rx>, Error> {
+        if !matches!(self.phase, Phase::Active | Phase::FeedbackEnded) {
+            return Err(Error::Phase);
+        }
+        let latency_ns = self.ingress(ingress, event.vdev, registry)?;
+        if event.peers().any(|peer| !self.contains(peer.address)) {
+            return Err(Error::Identity);
+        }
+        self.last = Some(ingress.stamp);
+        Ok(Observation {
+            generation: ingress.generation,
+            latency_ns,
+            event,
+        })
+    }
+
+    /// Stop accepting observations; retain the original producer ownership.
+    pub fn drain(&mut self) {
+        if self.phase != Phase::Retired {
+            self.phase = Phase::Drain;
+        }
+    }
+
+    /// Retire after the original producer and ingress owner has actually fenced
+    /// the request and all late events. Not an operation that performs a fence.
+    /// # Errors
+    /// Wrong original identity or lifecycle phase.
+    pub fn fenced(&mut self, route: Route, generation: NonZeroU64) -> Result<(), Error> {
+        if route != self.prepared.route || generation != self.prepared.generation {
+            return Err(Error::Identity);
+        }
+        if !matches!(self.phase, Phase::FeedbackEnded | Phase::Drain) {
+            return Err(Error::Phase);
+        }
+        self.phase = Phase::Retired;
+        Ok(())
+    }
+}

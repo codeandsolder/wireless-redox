@@ -102,6 +102,7 @@ pub mod twt_dialog;
 pub mod tx_aggregate;
 pub mod tx_owner;
 pub mod tx_packet;
+pub mod ul_ofdma;
 pub mod vdev;
 pub mod wbm;
 pub mod wlfw;
