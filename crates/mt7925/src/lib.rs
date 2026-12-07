@@ -9,6 +9,7 @@
 pub mod boot;
 pub mod capability;
 pub mod clc;
+pub mod cnm_residency;
 pub mod control;
 pub mod cqm;
 pub mod descriptor;
