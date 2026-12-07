@@ -101,6 +101,10 @@ fn release_packet(descriptors: &[wire::Descriptor]) -> Result<Vec<u8>, String> {
     append(&mut packet, 18, &[])?;
     Ok(packet)
 }
+fn parse_release(packet: &[u8]) -> Result<wire::Release<'_>, String> {
+    let message = Message::parse(packet).map_err(|e| format!("{e:?}"))?;
+    wire::Release::parse(message, None).map_err(|e| format!("{e:?}"))
+}
 const fn buffer(address: u64, owner: u32) -> db::Buffer<u32> {
     db::Buffer {
         address,
@@ -210,8 +214,7 @@ fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
         ],
     ] {
         let packet = release_packet(&batch)?;
-        let event = wire::Release::parse(Message::parse(&packet).map_err(|e| format!("{e:?}"))?)
-            .map_err(|e| format!("{e:?}"))?;
+        let event = parse_release(&packet)?;
         assert_eq!(
             owner.release(RADIO, event, |r, _| delivered.push(r.buffer.owner)),
             Err(db::Error::Release)
@@ -219,13 +222,13 @@ fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
     }
     assert_eq!(delivered, [] as [u32; 0]);
     let packet = release_packet(&[d1, d0])?;
-    let event = wire::Release::parse(Message::parse(&packet).map_err(|e| format!("{e:?}"))?)
-        .map_err(|e| format!("{e:?}"))?;
+    let event = parse_release(&packet)?;
     owner
         .release(RADIO, event, |r, m| {
             delivered.push(r.buffer.owner);
             assert_eq!(
-                m.and_then(|m| wire::SpectralMetadata::parse(m).ok())
+                m.primary
+                    .and_then(|m| wire::SpectralMetadata::parse(m).ok())
                     .map(|m| m.noise[0]),
                 Some(-100)
             );
@@ -237,8 +240,7 @@ fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
         .map_err(|e| format!("{e:?}"))?;
     assert_ne!(d0.cookie, d2.cookie);
     let old = release_packet(&[d0])?;
-    let old = wire::Release::parse(Message::parse(&old).map_err(|e| format!("{e:?}"))?)
-        .map_err(|e| format!("{e:?}"))?;
+    let old = parse_release(&old)?;
     assert_eq!(
         owner.release(RADIO, old, |r, _| delivered.push(r.buffer.owner)),
         Err(db::Error::Release)
@@ -249,8 +251,7 @@ fn release_is_atomic_and_tail_is_not_completion() -> Result<(), String> {
         Err(db::PostError::Owner(db::Error::Stopped))
     );
     let packet = release_packet(&[d2])?;
-    let event = wire::Release::parse(Message::parse(&packet).map_err(|e| format!("{e:?}"))?)
-        .map_err(|e| format!("{e:?}"))?;
+    let event = parse_release(&packet)?;
     let stale = Radio {
         boot: BootIdentity {
             generation: NonZeroU64::MIN.saturating_add(1),
@@ -552,5 +553,73 @@ fn retirement_requires_exact_physical_fence() -> Result<(), String> {
     assert_eq!(recovered, [42]);
     assert!(Rc::ptr_eq(&original.0, &backend.0));
     assert!(owner.is_none());
+    Ok(())
+}
+
+#[test]
+fn sounding_release_delivers_metadata_with_original_mapping() -> Result<(), String> {
+    let backend = Backend::default();
+    let mut ring = Some(Source::new(
+        Geometry::new(3, 8).map_err(|e| format!("{e:?}"))?,
+        backend,
+    ));
+    let mut slots = [db::Slot::default(), db::Slot::default()];
+    let mut owner = db::Owner::new(
+        &mut ring,
+        RADIO,
+        wire::Capability {
+            module: db::Module::Sounding,
+            ..CAP
+        },
+        CONFIG,
+        &mut slots,
+        0,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    owner
+        .post(&mut Some(buffer(0x4000, 10)))
+        .map_err(|e| format!("{e:?}"))?;
+    owner
+        .post(&mut Some(buffer(0x5000, 11)))
+        .map_err(|e| format!("{e:?}"))?;
+    // Two actual posted descriptors, in reverse order, with distinguishable CV
+    // records. Nested tag numbers are synthetic, not a hardware assertion.
+    let tags = wire::FeedbackTags {
+        cv: Tag(0x701),
+        cqi: Tag(0x702),
+    };
+    let mut packet = vec![0x1c, 0x40, 0, 0];
+    append(
+        &mut packet,
+        0x2c2,
+        &[1, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0],
+    )?;
+    let entries = [
+        8, 0, 0xc3, 2, 0, 0x50, 0, 0, 0, 0x10, 0, 0, 8, 0, 0xc3, 2, 0, 0x40, 0, 0, 0, 0, 0, 0,
+    ];
+    append(&mut packet, 18, &entries)?;
+    append(&mut packet, 18, &[])?;
+    let mut cv = Vec::new();
+    append(&mut cv, 0x701, &[11; 28])?;
+    append(&mut cv, 0x701, &[10; 28])?;
+    append(&mut packet, 18, &cv)?;
+    append(&mut packet, 18, &[])?;
+    append(&mut packet, 18, &[])?;
+    let event = wire::Release::parse(
+        Message::parse(&packet).map_err(|e| format!("{e:?}"))?,
+        Some(tags),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let mut delivered = Vec::new();
+    owner
+        .release(RADIO, event, |r, m| {
+            delivered.push((r.buffer.owner, m.cv.and_then(|t| t.value.first().copied())));
+        })
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(delivered, [(11, Some(11)), (10, Some(10))]);
+    assert_eq!(
+        owner.release(RADIO, event, |_, _| {}),
+        Err(db::Error::Release)
+    );
     Ok(())
 }
