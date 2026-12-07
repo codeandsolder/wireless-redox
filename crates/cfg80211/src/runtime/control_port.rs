@@ -493,8 +493,6 @@ impl Binding {
     ///
     /// # Errors
     /// Stale interface/route, unsupported protocol, missing link or closed port.
-    // Separate route qualification from the caller holding packet and credit ownership.
-    #[inline(never)]
     pub fn transmit<'a, P: ProfileSource, K: KeyAuthority>(
         &self,
         registry: &Registry<'_, P>,

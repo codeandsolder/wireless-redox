@@ -373,6 +373,8 @@ fn send_control(
     ))?;
     // Abandon an uncommitted credit, then accept the next one.
     let abandoned = checked(statuses.reserve(*binding, &qualified, NS, NS))?.cookie();
+    assert!(statuses.empty());
+    assert_eq!(statuses.awaiting(route, Some(abandoned)), Err(Error::STALE));
     let credit = checked(statuses.reserve(*binding, &qualified, NS, NS))?;
     let cookie = credit.cookie();
     assert_ne!(abandoned, cookie);
