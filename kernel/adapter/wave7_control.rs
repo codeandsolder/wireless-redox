@@ -12,7 +12,7 @@ use wireless_ath12k::{
     wmi_vdev::StartProfile,
 };
 use wireless_cfg80211::{
-    dispatch::{self, LinkTarget, Socket, Target, ap, owners},
+    dispatch::{LinkTarget, Socket, Target, ap, owners},
     inventory::{ProfileSource, Registry},
     regulatory::{Grant, PolicyProvider},
     runtime::ap::Binding,
@@ -444,5 +444,49 @@ impl Ap {
         }
         self.pending = None;
         Ok(retired)
+    }
+}
+
+impl Ap {
+    /// Initial RX must not fall through to an unassociated path for a known
+    /// but closing or partially initialized peer. No peer lookup may be
+    /// relaxed merely because its live data map is not yet available.
+    pub(crate) fn unassociated<'a, P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &self,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        source: wireless_ath12k::transport::Radio,
+        metadata: wireless_ath12k::wmi_mgmt::Metadata,
+        frame: &'a [u8],
+    ) -> Outcome<wireless_ath12k::wmi_mgmt::Unassociated<'a>> {
+        use wireless_ieee80211::{frame::Frame, management::Header};
+        let parsed = Frame::parse(frame).map_err(|_| Failure::Kernel(EINVAL))?;
+        let header = Header::parse(parsed).map_err(|_| Failure::Kernel(EINVAL))?;
+        let target = self.target();
+        let route = wireless_ath12k::wmi_mgmt::ApRoute {
+            target,
+            channel: self
+                .data_grant(runtime, authority)?
+                .request
+                .channel
+                .primary(),
+            bssid: self.provision.address(),
+        };
+        let known = runtime
+            .controller
+            .peers()
+            .with_peers(|peers| {
+                peers
+                    .ok_or(ENODEV)?
+                    .link_for_address(target, header.addresses.transmitter)
+                    .map_err(|_| EIO)
+            })
+            .map_err(Failure::Kernel)?;
+        if known.is_some() {
+            return Err(Failure::Kernel(EBUSY));
+        }
+        route
+            .unassociated(source, metadata, frame)
+            .map_err(|_| Failure::Kernel(EINVAL))
     }
 }
