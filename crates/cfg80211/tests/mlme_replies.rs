@@ -331,7 +331,17 @@ fn fils_failed_connect_never_exports_keys_and_debug_redacts_scratch() -> Test {
         pmk: Some(&key),
         pmkid: Some(&pmkid),
     };
-    assert!(!format!("{fils:?}").contains("231"));
+    // Equal public metadata and different material must have identical
+    // diagnostic output, independently of how bytes might be formatted.
+    let other_key = [11, 12, 13, 14, 15, 16];
+    let other_pmkid = [17; 16];
+    let other_fils = Fils {
+        kek: Some(&other_key),
+        pmk: Some(&other_key),
+        pmkid: Some(&other_pmkid),
+        ..fils
+    };
+    assert_eq!(format!("{fils:?}"), format!("{other_fils:?}"));
     let result = Connection {
         peer: Some(PEER),
         outcome: ConnectionOutcome::Connect {
@@ -368,7 +378,23 @@ fn fils_failed_connect_never_exports_keys_and_debug_redacts_scratch() -> Test {
             .windows(key.len())
             .any(|window| window == key)
     );
-    assert!(!format!("{:?}", Encoding::new(&mut output, 0, false)).contains("231"));
-    assert!(!format!("{:?}", Attributes::new(&mut output)).contains("231"));
+    let mut other_output = [0xaa; 512];
+    let other_event = check(mlme.connection(
+        Connection {
+            fils: other_fils,
+            ..result
+        },
+        Encoding::new(&mut other_output, 0, false),
+    ))?;
+    assert_eq!(event.length, other_event.length);
+    assert_ne!(output[..event.length], other_output[..other_event.length]);
+    assert_eq!(
+        format!("{:?}", Encoding::new(&mut output, 0, false)),
+        format!("{:?}", Encoding::new(&mut other_output, 0, false))
+    );
+    assert_eq!(
+        format!("{:?}", Attributes::new(&mut output)),
+        format!("{:?}", Attributes::new(&mut other_output))
+    );
     Ok(())
 }
