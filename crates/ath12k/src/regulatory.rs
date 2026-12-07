@@ -231,6 +231,17 @@ impl Owner {
         Ok(progress)
     }
 
+    // The exact immutable list must still be fully published, not merely
+    // some list for the same country.
+    pub(crate) fn complete_program(&self, ticket: ControlTicket) -> bool {
+        self.host
+            .zip(self.current)
+            .is_some_and(|current| self.programmed == Some(current))
+            && self.program.is_some_and(|(current, progress)| {
+                current == ticket && progress.next == progress.total
+            })
+    }
+
     pub(crate) fn valid_batch(
         &self,
         program: ControlTicket,

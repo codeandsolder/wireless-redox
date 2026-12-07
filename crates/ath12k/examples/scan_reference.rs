@@ -40,7 +40,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }];
         let flags = 0x10 | (i & 1) | ((i % 5) << 21);
         let req = Request {
-            identity,
             priority: Priority::VeryLow,
             dwell: Dwell {
                 active: 50 + i % 100,
@@ -56,7 +55,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             short_hints: &hints[..usize::try_from(i % 2)?],
             bssid_hints: &[],
         };
-        let len = req.encode(&mut bytes, 2048).map_err(|e| format!("{e:?}"))?;
+        let len = req
+            .encode(identity, &mut bytes, 2048)
+            .map_err(|e| format!("{e:?}"))?;
         output.write_all(&bytes[..len])?;
         output.write_all(&identity.stop())?;
         lane.cancel(identity).map_err(|e| format!("{e:?}"))?;

@@ -20,7 +20,7 @@ use wireless_ath12k::{
     firmware_boot::Boot,
     htc::{Endpoint, Service},
     htc_ingress::{self, Event, Ingress},
-    htt, peer, qmi_session, regulatory, regulatory_policy, ring_io,
+    htt, peer, qmi_session, regulatory, regulatory_policy, ring_io, scan,
     transport::{self, BootIdentity, ControlTicket, Reservation, RetirementError, VifTarget},
     vdev, wmi_regulatory,
 };
@@ -64,6 +64,7 @@ pub(crate) enum Fault {
     },
     Ingress(htc_ingress::Error),
     Timeout(ControlTicket),
+    ScanTimeout(scan::Identity),
     VdevTimeout(vdev::Ticket),
     VdevFailed(vdev::Receipt),
     MonitorControl,
@@ -107,6 +108,8 @@ pub(crate) enum Ticket {
     Startup(ControlTicket),
     Monitor(ControlTicket),
     Regulatory(ControlTicket),
+    ScanStart(scan::Identity),
+    ScanStop(scan::Identity),
     Vdev(vdev::Ticket),
     Peer(peer::Ticket),
 }
@@ -865,6 +868,47 @@ impl<P: Protocol> Controller<P> {
             .map(Some)
     }
 
+    /// Prepare a scan with caller-owned encoding scratch, then map outside
+    /// the transport lock. The scan lane and credits commit with the CE doorbell.
+    pub(crate) fn prepare_scan_start<S: AsRef<[wmi_regulatory::ScanChannel]>>(
+        &self, target: VifTarget, program: &regulatory::Program<S>,
+        request: scan::Request<'_>, scratch: &mut [u8],
+    ) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport.radio_ready().ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport.binding(ready.plan().endpoint()).ok_or(transport::Error::UnboundEndpoint)?.tx_pipe;
+            (pipe, transport.prepare_scan_start(target, program, request, scratch)?)
+        };
+        let identity = frame.ticket();
+        let bytes = frame.bytes();
+        let reservation = frame.into_reservation();
+        let mapped = self.map_parts(&reservation.header().to_wire(), &scratch[..bytes]);
+        self.finish_mapping(pipe, Some(Ticket::ScanStart(identity)), reservation, mapped)
+    }
+
+    /// Prepare an exact stop-one command without advancing the scan phase.
+    pub(crate) fn prepare_scan_stop(&self, identity: scan::Identity) -> core::result::Result<Pending, PrepareError> {
+        let (pipe, frame) = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            let transport = ingress.transport_mut()?;
+            let ready = transport.radio_ready().ok_or(transport::Error::RadioNotReady)?;
+            let pipe = transport.binding(ready.plan().endpoint()).ok_or(transport::Error::UnboundEndpoint)?.tx_pipe;
+            (pipe, transport.prepare_scan_stop(identity)?)
+        };
+        let mapped = self.map(frame.bytes());
+        self.finish_mapping(pipe, Some(Ticket::ScanStop(identity)), frame.into_reservation(), mapped)
+    }
+
+    pub(crate) fn scan_state(&self) -> core::result::Result<Option<(scan::Identity, scan::State)>, htc_ingress::Error> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission()?;
+        Ok(ingress.transport_mut()?.scan_state())
+    }
+
     /// Map the typed VDEV frame outside the transport lock. Its lifecycle
     /// ticket and HTC credits retire in the same CE doorbell transaction.
     pub(crate) fn prepare_vdev(
@@ -1155,6 +1199,17 @@ impl<P: Protocol> Controller<P> {
         Ok(())
     }
 
+    /// Fence this boot only for the exact unresolved published scan.
+    pub(crate) fn scan_timeout(&self, identity: scan::Identity) -> core::result::Result<(), htc_ingress::Error> {
+        {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            ingress.scan_timeout(identity)?;
+        }
+        self.report_fault(Fault::ScanTimeout(identity));
+        Ok(())
+    }
+
     /// Fence this boot for an exact unresolved published peer operation.
     pub(crate) fn peer_timeout(
         &self,
@@ -1223,6 +1278,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
             Ok(event) => {
                 let poll = match event {
                     Event::Service { poll_tx_pipe, .. }
+                    | Event::Scan { poll_tx_pipe, .. }
                     | Event::Vdev { poll_tx_pipe, .. }
                     | Event::Regulatory { poll_tx_pipe, .. } => Some(poll_tx_pipe),
                     Event::Peer { poll_tx_pipe, .. } => poll_tx_pipe,
@@ -1237,7 +1293,7 @@ impl<P: Protocol> service::Handler for Controller<P> {
                 }
                 if matches!(
                     event,
-                    Event::Vdev { .. } | Event::Regulatory { .. } | Event::Credits
+                    Event::Vdev { .. } | Event::Scan { .. } | Event::Regulatory { .. } | Event::Credits
                 ) {
                     self.kick_monitor();
                 }

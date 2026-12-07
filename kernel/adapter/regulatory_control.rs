@@ -444,6 +444,16 @@ impl Owner {
         }
     }
 
+    /// Prepare a scan using this owner's original committed regulatory program.
+    /// A caller retains the mapped command through CE publication or cancellation.
+    pub(super) fn prepare_scan_start<P: htc::Protocol>(
+        &self, runtime: &Runtime<'_, P>, target: transport::VifTarget,
+        request: wireless_ath12k::scan::Request<'_>, scratch: &mut [u8],
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> {
+        let program = self.program.as_ref().ok_or(transport::Error::RegulatoryState(regulatory::Error::NotProgrammed))?;
+        runtime.controller.prepare_scan_start(target, program, request, scratch)
+    }
+
     /// Requalify all occupied 20 MHz channels against the published
     /// inventory, then compute the full-width firmware power/mode limit.
     pub(super) fn tuning<P: htc::Protocol>(

@@ -455,6 +455,20 @@ mod startup_codegen {
         wireless_ath12k::platform_lifecycle::StartupFailure<Error>,
     > = Group::start_once;
     type Owner = hif_start::Owner<ProbeProtocol>;
+    type Controller = htc::Controller<ProbeProtocol>;
+    #[used]
+    static SCAN_START: for<'a, 'b> fn(
+        &super::regulatory_control::Owner, &hif_start::Runtime<'a, ProbeProtocol>,
+        wireless_ath12k::transport::VifTarget, wireless_ath12k::scan::Request<'b>, &mut [u8],
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = super::regulatory_control::Owner::prepare_scan_start::<ProbeProtocol>;
+    #[used]
+    static SCAN_STOP: fn(
+        &Controller, wireless_ath12k::scan::Identity,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_scan_stop;
+    #[used]
+    static SCAN_TIMEOUT: fn(
+        &Controller, wireless_ath12k::scan::Identity,
+    ) -> core::result::Result<(), htc_ingress::Error> = Controller::scan_timeout;
     type Registration = wlfw::Registration<ProbeControl>;
     type MonitorRegistration = super::monitor_netdev::Registered<ProbeProtocol>;
     type MonitorRadio = super::monitor_wiphy::Registered<ProbeProtocol>;

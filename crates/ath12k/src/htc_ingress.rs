@@ -13,6 +13,7 @@ use crate::{
     htc::{self, Endpoint, Service},
     peer, qmi_session,
     qmi_wlan::Route,
+    scan,
     transport::{
         self, BootIdentity, ControlFrame, ControlPhase, ControlTicket, Inbound, ReadyEvent,
         Reservation, RetirementError, Transport, TransportSlot,
@@ -111,6 +112,13 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Exact hardware scan notification.
+    Scan {
+        /// Original scan identity and state update.
+        receipt: scan::Receipt,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Virtual device lifecycle notification.
     Vdev {
         /// Exact virtual device operation receipt.
@@ -160,6 +168,13 @@ impl Event {
                     start: 8,
                     len: payload.len(),
                 },
+                poll_tx_pipe,
+            },
+            Inbound::Scan {
+                receipt,
+                poll_tx_pipe,
+            } => Self::Scan {
+                receipt,
                 poll_tx_pipe,
             },
             Inbound::Vdev {
@@ -398,6 +413,17 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
     pub fn vdev_timeout(&mut self, ticket: vdev::Ticket) -> Result<(), Error> {
         self.transport_mut()?
             .vdev_timeout(ticket)
+            .map_err(Error::Transport)?;
+        self.closed = true;
+        Ok(())
+    }
+
+    /// Close this boot only for an exact unresolved published scan.
+    /// # Errors
+    /// Stale or unpublished scan, or closed transport.
+    pub fn scan_timeout(&mut self, identity: scan::Identity) -> Result<(), Error> {
+        self.transport_mut()?
+            .scan_timeout(identity)
             .map_err(Error::Transport)?;
         self.closed = true;
         Ok(())
