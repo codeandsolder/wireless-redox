@@ -443,3 +443,99 @@ fn known_common_fields_are_preserved_and_wrong_local_identity_rejected() -> Test
     );
     Ok(())
 }
+
+// WMI management RX framing with unrelated typed and empty arrays,
+// 0x461/4 entries: VDEV, hardware link, little-endian TBTT count.
+const MGMT: [u8; 44] = [
+    1, 0x70, 0, 0, 8, 0, 0x12, 0, 4, 0, 0x60, 4, 9, 8, 7, 6, 16, 0, 0x12, 0, 4, 0, 0x61, 4, 7, 41,
+    5, 0, 4, 0, 0x61, 4, 8, 93, 0, 0, 0, 0, 0x12, 0, 0, 0, 0x11, 0,
+];
+
+#[test]
+fn management_metadata_uses_hardware_link_not_ieee_link() -> Test {
+    use dynamic_link::{HardwareBinding, MgmtCountdown, MgmtCountdowns};
+
+    let (a, routes) = fixture(100)?;
+    let records = checked(MgmtCountdowns::parse(checked(Message::parse(&MGMT))?))?;
+    assert_eq!(
+        records.entries().collect::<Vec<_>>(),
+        [
+            MgmtCountdown {
+                vdev: 7,
+                hardware_link: 41,
+                count: 5
+            },
+            MgmtCountdown {
+                vdev: 8,
+                hardware_link: 93,
+                count: 0
+            },
+        ]
+    );
+    let binding = HardwareBinding {
+        binding: routes[1],
+        hardware_link: 93,
+    };
+    let notice = checked(records.notice(binding, binding, &a))?.ok_or("notice missing")?;
+    assert_eq!(notice.id, routes[1].link);
+    assert_eq!(notice.count, 0);
+    let ieee_as_hardware = HardwareBinding {
+        hardware_link: 1,
+        ..binding
+    };
+    assert_eq!(
+        records.notice(ieee_as_hardware, ieee_as_hardware, &a),
+        Ok(None)
+    );
+    assert_eq!(
+        records.notice(binding, ieee_as_hardware, &a),
+        Err(Error::Identity)
+    );
+    let (replacement, _) = fixture(200)?;
+    assert_eq!(
+        records.notice(binding, binding, &replacement),
+        Err(Error::Identity)
+    );
+    let mut stale = binding;
+    stale.binding.vif.incarnation = nz(999);
+    assert_eq!(records.notice(binding, stale, &a), Err(Error::Identity));
+    Ok(())
+}
+
+#[test]
+fn management_metadata_rejects_malformed_and_ambiguous_records() -> Test {
+    use dynamic_link::{HardwareBinding, MgmtCountdowns};
+
+    fn parse(bytes: &[u8]) -> Result<MgmtCountdowns<'_>, Error> {
+        MgmtCountdowns::parse(Message::parse(bytes).map_err(|_| Error::Wire)?)
+    }
+    let (a, routes) = fixture(100)?;
+    let binding = HardwareBinding {
+        binding: routes[0],
+        hardware_link: 41,
+    };
+    let empty = checked(parse(&MGMT[..16]))?;
+    assert_eq!(empty.entries().count(), 0);
+    assert_eq!(empty.notice(binding, binding, &a), Ok(None));
+    for n in 17..36 {
+        assert!(parse(&MGMT[..n]).is_err());
+    }
+    let mut bad = MGMT;
+    bad[30] = 0x60;
+    assert!(parse(&bad).is_err());
+    bad = MGMT;
+    bad[0] = 2;
+    assert!(parse(&bad).is_err());
+    bad = MGMT;
+    bad[20] = 3;
+    assert!(parse(&bad).is_err());
+    bad = MGMT;
+    bad[32] = 7;
+    bad[33] = 41;
+    let duplicate = checked(parse(&bad))?;
+    assert_eq!(duplicate.notice(binding, binding, &a), Err(Error::Wire));
+    let mut repeated = MGMT.to_vec();
+    repeated.extend_from_slice(&MGMT[16..36]);
+    assert!(parse(&repeated).is_err());
+    Ok(())
+}
