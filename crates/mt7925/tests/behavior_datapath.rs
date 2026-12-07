@@ -462,7 +462,7 @@ fn descriptor_credit_returns_before_firmware_terminal() -> Result<(), String> {
     let capacity = kind.capacity();
     let mut ring_slots: Vec<Slot<Ticket>> = (0..count).map(|_| Slot::empty()).collect();
     let mut token_slots: Vec<token::Slot<Owner>> =
-        (0..count + 1).map(|_| token::Slot::vacant()).collect();
+        (0..=count).map(|_| token::Slot::vacant()).collect();
     let device = Device {
         descriptors: vec![RawDescriptor::FREE; count],
         producer: Cell::new(0),

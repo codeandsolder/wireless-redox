@@ -50,3 +50,10 @@ gate. This is a compile/link qualification, not an actual firmware/RF run.
 The regression exercises saturated descriptor capacity with a separate token
 pool and token-limited completion over ring wrap. No physical target was
 changed.
+
+All 70 focused behavioral tests passed, including saturated descriptor-credit
+return before firmware terminal and token-limited credit assertions over
+2400 published packets. Strict affected Clippy passed. The adapted disposable
+diagnostic module also linked; an initial concurrent scratch build collision
+was resolved by rebuilding in a clean output directory. Neither diagnostic
+adaptation is a committed change to the other worker's files.
