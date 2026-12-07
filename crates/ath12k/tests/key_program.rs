@@ -11,7 +11,7 @@ use wireless_ath12k::{
         self, Allocation, AllocationId, CommandRing, Kind, Peer, Pending, Queue, State, Ticket, Tid,
     },
     srng::{Geometry, RemoteIo, Slot, Source, SourceIo},
-    transport::BootIdentity,
+    transport::{BootIdentity, Radio},
     wmi_assoc::{Association, LinkFlags, MAX_BYTES, Mlo},
     wmi_key::{self, Lane, Target},
     wmi_peer::{Address, Event},
@@ -33,6 +33,57 @@ type TestResult = Result<(), String>;
 fn check<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
     r.map_err(|e| format!("{e:?}"))
 }
+const fn radio(boot: BootIdentity, pdev: u8) -> Radio {
+    Radio {
+        boot,
+        firmware_pdev: pdev as u32,
+    }
+}
+fn publish(
+    tx: &Transaction<
+        impl wireless_ath12k::key_program::Storage<Option<wireless_ath12k::key_program::LinkStep>>,
+        impl wireless_ath12k::key_program::Storage<wireless_ath12k::key_program::QueueStep>,
+    >,
+    link: LinkId,
+    lane: &mut Lane,
+) -> Result<(), Error> {
+    lane.publish(tx.pending_ticket(link).ok_or(Error::WrongStep)?)?;
+    Ok(())
+}
+fn complete(
+    tx: &mut Transaction<
+        impl wireless_ath12k::key_program::Storage<Option<wireless_ath12k::key_program::LinkStep>>,
+        impl wireless_ath12k::key_program::Storage<wireless_ath12k::key_program::QueueStep>,
+    >,
+    link: LinkId,
+    lane: &mut Lane,
+    boot: BootIdentity,
+    event: wmi_key::Completion,
+) -> Result<(), Error> {
+    lane.check_published(tx.pending_ticket(link).ok_or(Error::WrongStep)?)?;
+    tx.retire_wmi(lane.complete(boot, event)?)
+}
+fn timeout(
+    tx: &mut Transaction<
+        impl wireless_ath12k::key_program::Storage<Option<wireless_ath12k::key_program::LinkStep>>,
+        impl wireless_ath12k::key_program::Storage<wireless_ath12k::key_program::QueueStep>,
+    >,
+    link: LinkId,
+    lane: &mut Lane,
+) -> Result<(), Error> {
+    tx.retire_wmi(lane.timeout(tx.pending_ticket(link).ok_or(Error::WrongStep)?)?)
+}
+fn cancel(
+    tx: &mut Transaction<
+        impl wireless_ath12k::key_program::Storage<Option<wireless_ath12k::key_program::LinkStep>>,
+        impl wireless_ath12k::key_program::Storage<wireless_ath12k::key_program::QueueStep>,
+    >,
+    link: LinkId,
+    lane: &mut Lane,
+) -> Result<(), Error> {
+    tx.retire_wmi(lane.cancel(tx.pending_ticket(link).ok_or(Error::WrongStep)?)?)
+}
+
 fn with_station(
     test: impl FnOnce(&mut Registry<'_>, StationId, [LinkId; 2]) -> TestResult,
 ) -> TestResult {
@@ -197,6 +248,32 @@ fn status(number: NonZeroU16, outcome: u32) -> Result<reo::Status, String> {
     check(reo::Status::parse(Kind::UpdateQueue.status_tag(), &bytes))
 }
 
+fn assert_exclusive_claim(
+    registry: &Registry<'_>,
+    station: StationId,
+    keys: &mut Keys<[u8; 16]>,
+    op: Operation,
+    allocations: [Allocation; 2],
+) {
+    assert_eq!(
+        keys.finish_install(op, Outcome::Accepted),
+        Err(wireless_mac80211::rx_security::Error::Busy)
+    );
+    let mut duplicate_links = [None; 2];
+    let mut duplicate_queues = allocations.map(QueueStep::new);
+    assert!(matches!(
+        Transaction::new(
+            registry,
+            station,
+            keys,
+            op,
+            &mut duplicate_links,
+            &mut duplicate_queues
+        ),
+        Err(Error::Key(wireless_mac80211::rx_security::Error::Busy))
+    ));
+}
+
 #[test]
 fn both_link_and_queue_acknowledgements_are_required() -> TestResult {
     with_station(|registry, station, links| {
@@ -221,36 +298,21 @@ fn both_link_and_queue_acknowledgements_are_required() -> TestResult {
             &mut link_steps,
             &mut queue_steps,
         ))?;
-        assert_eq!(
-            keys.finish_install(op, Outcome::Accepted),
-            Err(wireless_mac80211::rx_security::Error::Busy)
-        );
-        let mut duplicate_links = [None; 2];
-        let mut duplicate_queues = allocations.map(QueueStep::new);
-        assert!(matches!(
-            Transaction::new(
-                registry,
-                station,
-                &mut keys,
-                op,
-                &mut duplicate_links,
-                &mut duplicate_queues
-            ),
-            Err(Error::Key(wireless_mac80211::rx_security::Error::Busy))
-        ));
-        let mut a = Lane::new(BOOT, 0);
-        let mut b = Lane::new(BOOT2, 1);
-        let mut wrong = Lane::new(BOOT, 1);
+        assert_exclusive_claim(registry, station, &mut keys, op, allocations);
+        let mut a = Lane::new(radio(BOOT, 0));
+        let mut b = Lane::new(radio(BOOT2, 1));
+        let mut wrong = Lane::new(radio(BOOT, 1));
         assert_eq!(tx.reserve(links[0], &mut wrong), Err(Error::WrongStep));
         let mut encoded = [0; 144];
         assert_eq!(check(tx.encode(&keys, links[1], &mut encoded))?, 128);
         assert_eq!(&encoded[112..128], &[0x42; 16]);
         check(tx.reserve(links[0], &mut a))?;
         check(tx.reserve(links[1], &mut b))?;
-        check(tx.publish(links[0], &mut a))?;
-        check(tx.publish(links[1], &mut b))?;
+        check(publish(&tx, links[0], &mut a))?;
+        check(publish(&tx, links[1], &mut b))?;
         assert!(
-            tx.complete_wmi(
+            complete(
+                &mut tx,
                 links[0],
                 &mut a,
                 BOOT2,
@@ -258,7 +320,8 @@ fn both_link_and_queue_acknowledgements_are_required() -> TestResult {
             )
             .is_err()
         );
-        check(tx.complete_wmi(
+        check(complete(
+            &mut tx,
             links[1],
             &mut b,
             BOOT2,
@@ -275,7 +338,13 @@ fn both_link_and_queue_acknowledgements_are_required() -> TestResult {
             tx.finish(registry, &mut keys, &allocations),
             Err(Error::Pending)
         );
-        check(tx.complete_wmi(links[0], &mut a, BOOT, reply(0, 0, wmi_key::Kind::Pairwise)))?;
+        check(complete(
+            &mut tx,
+            links[0],
+            &mut a,
+            BOOT,
+            reply(0, 0, wmi_key::Kind::Pairwise),
+        ))?;
         check(tx.stage_reo(&mut ra, &mut qa, 0, write))?;
         check(tx.stage_reo(&mut rb, &mut qb, 0, write))?;
         assert_eq!(ra.publish(), 1);
@@ -321,15 +390,16 @@ fn partial_wmi_failure_drains_other_lane_and_faults_key() -> TestResult {
             &mut steps,
             &mut queues,
         ))?;
-        let mut a = Lane::new(BOOT, 0);
-        let mut b = Lane::new(BOOT2, 1);
+        let mut a = Lane::new(radio(BOOT, 0));
+        let mut b = Lane::new(radio(BOOT2, 1));
         check(tx.reserve(links[0], &mut a))?;
         check(tx.reserve(links[1], &mut b))?;
-        check(tx.publish(links[0], &mut a))?;
-        check(tx.publish(links[1], &mut b))?;
-        check(tx.timeout_wmi(links[0], &mut a))?;
+        check(publish(&tx, links[0], &mut a))?;
+        check(publish(&tx, links[1], &mut b))?;
+        check(timeout(&mut tx, links[0], &mut a))?;
         assert_eq!(tx.finish(registry, &mut keys, &[]), Err(Error::Pending));
-        check(tx.complete_wmi(
+        check(complete(
+            &mut tx,
             links[1],
             &mut b,
             BOOT2,
@@ -365,11 +435,11 @@ fn group_scope_and_unpublished_abort_preserve_old_state() -> TestResult {
             &mut steps,
             &mut queues,
         ))?;
-        let mut a = Lane::new(BOOT, 0);
-        let mut b = Lane::new(BOOT2, 1);
+        let mut a = Lane::new(radio(BOOT, 0));
+        let mut b = Lane::new(radio(BOOT2, 1));
         assert_eq!(tx.reserve(links[0], &mut a), Err(Error::WrongStep));
         check(tx.reserve(links[1], &mut b))?;
-        check(tx.cancel(links[1], &mut b))?;
+        check(cancel(&mut tx, links[1], &mut b))?;
         tx.abort();
         assert_eq!(
             check(tx.finish(registry, &mut keys, &[]))?,
@@ -386,8 +456,14 @@ fn group_scope_and_unpublished_abort_preserve_old_state() -> TestResult {
             &mut queues,
         ))?;
         check(tx.reserve(links[1], &mut b))?;
-        check(tx.publish(links[1], &mut b))?;
-        check(tx.complete_wmi(links[1], &mut b, BOOT2, reply(1, 0, wmi_key::Kind::Group)))?;
+        check(publish(&tx, links[1], &mut b))?;
+        check(complete(
+            &mut tx,
+            links[1],
+            &mut b,
+            BOOT2,
+            reply(1, 0, wmi_key::Kind::Group),
+        ))?;
         assert_eq!(
             check(tx.finish(registry, &mut keys, &[]))?,
             Outcome::Accepted
@@ -432,10 +508,11 @@ fn replacement_topology_or_queue_inventory_faults_the_operation() -> TestResult 
             &mut queues,
         ))?;
         for (device, link, boot) in [(0, links[0], BOOT), (1, links[1], BOOT2)] {
-            let mut lane = Lane::new(boot, device);
+            let mut lane = Lane::new(radio(boot, device));
             check(tx.reserve(link, &mut lane))?;
-            check(tx.publish(link, &mut lane))?;
-            check(tx.complete_wmi(
+            check(publish(&tx, link, &mut lane))?;
+            check(complete(
+                &mut tx,
                 link,
                 &mut lane,
                 boot,
@@ -452,12 +529,19 @@ fn replacement_topology_or_queue_inventory_faults_the_operation() -> TestResult 
     })
 }
 
-fn complete_links(tx: &mut Transaction<'_>, links: [LinkId; 2]) -> TestResult {
+fn complete_links(
+    tx: &mut Transaction<
+        impl wireless_ath12k::key_program::Storage<Option<wireless_ath12k::key_program::LinkStep>>,
+        impl wireless_ath12k::key_program::Storage<wireless_ath12k::key_program::QueueStep>,
+    >,
+    links: [LinkId; 2],
+) -> TestResult {
     for (device, link, boot) in [(0, links[0], BOOT), (1, links[1], BOOT2)] {
-        let mut lane = Lane::new(boot, device);
+        let mut lane = Lane::new(radio(boot, device));
         check(tx.reserve(link, &mut lane))?;
-        check(tx.publish(link, &mut lane))?;
-        check(tx.complete_wmi(
+        check(publish(tx, link, &mut lane))?;
+        check(complete(
+            tx,
             link,
             &mut lane,
             boot,

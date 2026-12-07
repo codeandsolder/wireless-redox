@@ -10,7 +10,7 @@
 //! successful programming of every link of an MLD.
 
 use crate::{
-    transport::BootIdentity,
+    transport::{BootIdentity, Radio},
     wmi::{self, Header, Message, MessageId, Tag},
 };
 use core::{fmt, num::NonZeroU64};
@@ -18,6 +18,9 @@ use wireless_mac80211::{
     rx_fragments::PacketNumber,
     rx_security::{Algorithm, BipAlgorithm, Operation, Outcome, Scope},
 };
+
+/// Maximum encoded WMI key command, excluding the HTC header.
+pub const MAX_COMMAND_BYTES: usize = 144;
 
 /// Firmware key target class controlling index bounds and flags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -303,11 +306,67 @@ impl Completion {
 /// Host-only command identity. Firmware echoes only the target fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket {
-    boot: BootIdentity,
-    pdev: u8,
+    radio: Radio,
     serial: NonZeroU64,
     target: Target,
     operation: Operation,
+}
+
+impl Ticket {
+    pub(crate) const fn serial(self) -> NonZeroU64 {
+        self.serial
+    }
+
+    /// Original physical radio of this operation.
+    #[must_use = "route the operation to its original radio"]
+    pub const fn radio(self) -> Radio {
+        self.radio
+    }
+    /// Exact shared MAC operation.
+    #[must_use = "correlate the original MAC operation"]
+    pub const fn operation(self) -> Operation {
+        self.operation
+    }
+}
+
+/// Evidence returned by the sole firmware key lane at retirement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Disposition {
+    /// The command never reached firmware.
+    Cancelled,
+    /// Firmware supplied a terminal status for the exact published target.
+    Completed(u32),
+    /// Published operation timed out; its hardware state is ambiguous.
+    TimedOut,
+}
+
+/// Retired exact host ticket; cannot be constructed from a raw firmware event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    ticket: Ticket,
+    disposition: Disposition,
+}
+
+impl Receipt {
+    /// Original host command, not just the echoed firmware key index.
+    #[must_use = "retire the original pending step"]
+    pub const fn ticket(self) -> Ticket {
+        self.ticket
+    }
+    /// Terminal evidence or prepublication cancellation.
+    #[must_use = "distinguish cancellation from firmware visibility"]
+    pub const fn disposition(self) -> Disposition {
+        self.disposition
+    }
+    /// Shared MAC result, absent on a safe prepublication cancellation.
+    #[must_use = "finish the original transaction with the actual outcome"]
+    pub const fn outcome(self) -> Option<Outcome> {
+        match self.disposition {
+            Disposition::Cancelled => None,
+            Disposition::Completed(0) => Some(Outcome::Accepted),
+            Disposition::Completed(_) | Disposition::TimedOut => Some(Outcome::Unknown),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -321,8 +380,7 @@ enum State {
 /// Serialized per-radio owner of untagged firmware key responses.
 #[derive(Debug)]
 pub struct Lane {
-    boot: BootIdentity,
-    pdev: u8,
+    radio: Radio,
     serial: u64,
     state: State,
 }
@@ -331,25 +389,18 @@ impl Lane {
     /// Construct once for a quiesced/new radio boot. Do not reconstruct
     /// a lane while firmware replies from its old lifetime can still arrive.
     #[must_use = "retain the radio command lane for the entire boot epoch"]
-    pub const fn new(boot: BootIdentity, pdev: u8) -> Self {
+    pub const fn new(radio: Radio) -> Self {
         Self {
-            boot,
-            pdev,
+            radio,
             serial: 0,
             state: State::Idle,
         }
     }
 
-    /// Physical firmware boot owning this command lane.
-    #[must_use = "bind programming to the actual radio boot"]
-    pub const fn boot(&self) -> BootIdentity {
-        self.boot
-    }
-
-    /// Physical-device index associated with this command lane.
-    #[must_use = "select the exact radio lane"]
-    pub const fn pdev(&self) -> u8 {
-        self.pdev
+    /// Exact firmware radio owning this command lane.
+    #[must_use = "select the original physical radio"]
+    pub const fn radio(&self) -> Radio {
+        self.radio
     }
 
     /// Check the exact outstanding host ticket before consuming a reply.
@@ -386,8 +437,7 @@ impl Lane {
             .ok_or(Error::Exhausted)?;
         self.serial = serial.get();
         let ticket = Ticket {
-            boot: self.boot,
-            pdev: self.pdev,
+            radio: self.radio,
             serial,
             target,
             operation,
@@ -400,34 +450,58 @@ impl Lane {
     /// # Errors
     /// Rejects stale tickets and already published commands.
     pub fn publish(&mut self, ticket: Ticket) -> Result<(), Error> {
+        self.validate_reserved(ticket)?;
+        self.commit_publish(ticket);
+        Ok(())
+    }
+
+    pub(crate) fn reserved(&self, serial: NonZeroU64) -> Result<Ticket, Error> {
+        match self.state {
+            State::Reserved(ticket) if ticket.serial() == serial => Ok(ticket),
+            _ => Err(Error::WrongOperation),
+        }
+    }
+
+    pub(crate) fn validate_reserved(&self, ticket: Ticket) -> Result<(), Error> {
         if self.state != State::Reserved(ticket) {
             return Err(Error::WrongOperation);
         }
-        self.state = State::Published(ticket);
         Ok(())
+    }
+
+    pub(crate) const fn commit_publish(&mut self, ticket: Ticket) {
+        self.state = State::Published(ticket);
     }
 
     /// Cancel only if firmware could not have observed the command.
     /// # Errors
     /// Rejects stale and published tickets.
-    pub fn cancel(&mut self, ticket: Ticket) -> Result<Operation, Error> {
-        if self.state != State::Reserved(ticket) {
-            return Err(Error::WrongOperation);
-        }
+    pub fn cancel(&mut self, ticket: Ticket) -> Result<Receipt, Error> {
+        self.validate_reserved(ticket)?;
+        Ok(self.commit_cancel(ticket))
+    }
+
+    pub(crate) const fn commit_cancel(&mut self, ticket: Ticket) -> Receipt {
         self.state = State::Idle;
-        Ok(ticket.operation)
+        Receipt {
+            ticket,
+            disposition: Disposition::Cancelled,
+        }
     }
 
     /// Handle an ambiguous published command result. The old reply cannot
     /// be distinguished from a subsequent command to the same target.
     /// # Errors
     /// Rejects an unrelated ticket.
-    pub fn timeout(&mut self, ticket: Ticket) -> Result<Operation, Error> {
+    pub fn timeout(&mut self, ticket: Ticket) -> Result<Receipt, Error> {
         if self.state != State::Published(ticket) {
             return Err(Error::WrongOperation);
         }
         self.state = State::Poisoned;
-        Ok(ticket.operation)
+        Ok(Receipt {
+            ticket,
+            disposition: Disposition::TimedOut,
+        })
     }
 
     /// Return the exact host operation only for a matching firmware reply.
@@ -439,8 +513,8 @@ impl Lane {
         &mut self,
         boot: BootIdentity,
         completion: Completion,
-    ) -> Result<(Operation, Outcome), Error> {
-        if boot != self.boot {
+    ) -> Result<Receipt, Error> {
+        if boot != self.radio.boot {
             return Err(Error::WrongBoot);
         }
         let State::Published(ticket) = self.state else {
@@ -449,16 +523,14 @@ impl Lane {
         if completion.target != ticket.target {
             return Err(Error::WrongOperation);
         }
-        let outcome = if completion.status == 0 {
-            Outcome::Accepted
-        } else {
-            Outcome::Unknown
-        };
         self.state = if completion.status == 0 {
             State::Idle
         } else {
             State::Poisoned
         };
-        Ok((ticket.operation, outcome))
+        Ok(Receipt {
+            ticket,
+            disposition: Disposition::Completed(completion.status),
+        })
     }
 }

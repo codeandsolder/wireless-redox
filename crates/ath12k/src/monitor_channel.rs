@@ -77,8 +77,8 @@ impl Request {
         self.max_antenna_gain = self
             .max_antenna_gain
             .min(i32::from(limits.antenna_half_dbi / 2));
-        self.passive |= limits.passive;
-        self.radar |= limits.radar;
+        self.passive |= limits.access.passive();
+        self.radar |= limits.access.radar();
         let mode = phy_mode(
             profile,
             self.width_mhz,

@@ -39,6 +39,7 @@ pub(crate) const fn is_command(id: MessageId) -> bool {
             | MessageId::VDEV_STOP
             | MessageId::VDEV_DOWN
             | MessageId::VDEV_SET_PARAM
+            | MessageId::BEACON_TEMPLATE
     )
 }
 

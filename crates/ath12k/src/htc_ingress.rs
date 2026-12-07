@@ -11,13 +11,14 @@ use crate::{
     ce_profile,
     firmware_boot::{self, Boot},
     htc::{self, Endpoint, Service},
-    peer, qmi_session,
+    mgmt_tx, peer, qmi_session,
     qmi_wlan::Route,
+    scan,
     transport::{
         self, BootIdentity, ControlFrame, ControlPhase, ControlTicket, Inbound, ReadyEvent,
-        Reservation, RetirementError, Transport,
+        Reservation, RetirementError, Transport, TransportSlot,
     },
-    vdev, wmi_regulatory,
+    vdev, wmi_key, wmi_mgmt, wmi_regulatory,
 };
 
 /// Rejection of a receive packet or boot transition.
@@ -111,6 +112,45 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Exact hardware scan notification.
+    Scan {
+        /// Original scan identity and state update.
+        receipt: scan::Receipt,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Exact key programming completion.
+    Key {
+        /// Original key operation and terminal firmware status.
+        receipt: wmi_key::Receipt,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Original validated management MPDU, not yet admitted by the MAC.
+    ManagementRx {
+        /// Original radio identity.
+        radio: transport::Radio,
+        /// Firmware PHY and security status metadata.
+        metadata: wmi_mgmt::Metadata,
+        /// Exact MPDU inside the returned CPU owner.
+        frame: Extent,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Management transmission completion on the exact boot.
+    ManagementTx {
+        /// Firmware descriptor and terminal status.
+        completion: mgmt_tx::Completion,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
+    /// Unsequenced AP beacon transmission observation.
+    BeaconStatus {
+        /// Original AP incarnation and raw status.
+        observation: crate::wmi_beacon::Observation,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Virtual device lifecycle notification.
     Vdev {
         /// Exact virtual device operation receipt.
@@ -162,6 +202,47 @@ impl Event {
                 },
                 poll_tx_pipe,
             },
+            Inbound::Scan {
+                receipt,
+                poll_tx_pipe,
+            } => Self::Scan {
+                receipt,
+                poll_tx_pipe,
+            },
+            Inbound::Key {
+                receipt,
+                poll_tx_pipe,
+            } => Self::Key {
+                receipt,
+                poll_tx_pipe,
+            },
+            Inbound::ManagementRx {
+                radio,
+                received,
+                poll_tx_pipe,
+            } => Self::ManagementRx {
+                radio,
+                metadata: received.metadata(),
+                frame: Extent {
+                    start: 8 + received.offset(),
+                    len: received.bytes().len(),
+                },
+                poll_tx_pipe,
+            },
+            Inbound::ManagementTx {
+                completion,
+                poll_tx_pipe,
+            } => Self::ManagementTx {
+                completion,
+                poll_tx_pipe,
+            },
+            Inbound::BeaconStatus {
+                observation,
+                poll_tx_pipe,
+            } => Self::BeaconStatus {
+                observation,
+                poll_tx_pipe,
+            },
             Inbound::Vdev {
                 receipt,
                 poll_tx_pipe,
@@ -180,21 +261,25 @@ impl Event {
                 start: 0,
                 len: payload.len(),
             }),
-            Inbound::Control(htc::Control::SuspendAck) => Self::Control(Control::SuspendAck),
-            Inbound::Control(htc::Control::SuspendNack) => Self::Control(Control::SuspendNack),
-            Inbound::Control(htc::Control::Wakeup) => Self::Control(Control::Wakeup),
-            Inbound::Control(htc::Control::Unknown { id, body }) => {
-                Self::Control(Control::Unknown {
-                    id,
-                    body: Extent {
-                        start: 12,
-                        len: body.len(),
-                    },
-                })
-            }
+            Inbound::Control(control) => Self::from_control(control),
+            Inbound::Discard => Self::Discard,
+        }
+    }
+
+    const fn from_control(control: htc::Control<'_>) -> Self {
+        match control {
+            htc::Control::SuspendAck => Self::Control(Control::SuspendAck),
+            htc::Control::SuspendNack => Self::Control(Control::SuspendNack),
+            htc::Control::Wakeup => Self::Control(Control::Wakeup),
+            htc::Control::Unknown { id, body } => Self::Control(Control::Unknown {
+                id,
+                body: Extent {
+                    start: 12,
+                    len: body.len(),
+                },
+            }),
             // Ready and Connect are handled by the transport itself.
-            Inbound::Control(htc::Control::Ready(_) | htc::Control::Connect(_))
-            | Inbound::Discard => Self::Discard,
+            htc::Control::Ready(_) | htc::Control::Connect(_) => Self::Discard,
         }
     }
 }
@@ -210,23 +295,28 @@ pub struct Received<T> {
 
 /// Single-device ingress authority from early ready through runtime closure.
 #[derive(Debug)]
-pub struct Ingress {
+pub struct Ingress<S> {
     boot: BootIdentity,
     ready: Option<ReadyEvent>,
-    transport: Option<Transport>,
+    transport: S,
     closed: bool,
 }
 
-impl Ingress {
+impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
     /// Bind an empty ingress owner to a physical device boot.
     #[must_use = "retain one ingress owner for the entire boot"]
-    pub const fn new(boot: BootIdentity) -> Self {
-        Self {
+    /// # Errors
+    /// Rejects storage that has already been activated.
+    pub fn new(boot: BootIdentity, transport: S) -> Result<Self, Error> {
+        if transport.get().is_some() {
+            return Err(Error::DuplicateReady);
+        }
+        Ok(Self {
             boot,
             ready: None,
-            transport: None,
+            transport,
             closed: false,
-        }
+        })
     }
 
     /// Retain the synchronized Ready if HIF startup has not yet been
@@ -249,7 +339,7 @@ impl Ingress {
                 }),
             };
         }
-        if let Some(transport) = &mut self.transport {
+        if let Some(transport) = self.transport.get_mut() {
             let Dispatch { owner, result } =
                 packet.dispatch(transport, bytes, Event::from_inbound, peers);
             if transport.control_phase() == ControlPhase::Faulted {
@@ -300,7 +390,7 @@ impl Ingress {
         if !control_pipe(identity.pipe) {
             return Err(Error::WrongPipe);
         }
-        if self.ready.is_some() || self.transport.is_some() {
+        if self.ready.is_some() || self.transport.get().is_some() {
             self.closed = true;
             return Err(Error::DuplicateReady);
         }
@@ -324,13 +414,11 @@ impl Ingress {
         if origin.boot != self.boot {
             return Err(Error::WrongBoot);
         }
-        if self.transport.is_some() || self.ready.is_none() {
+        if self.transport.get().is_some() || self.ready.is_none() {
             return Ok(false);
         }
-        let transport = boot
-            .start_transport(origin, &mut self.ready)
+        boot.start_transport(origin, &mut self.ready, &mut self.transport)
             .map_err(Error::Boot)?;
-        self.transport = Some(transport);
         Ok(true)
     }
 
@@ -364,7 +452,7 @@ impl Ingress {
         if self.is_closed() {
             return Err(Error::Closed);
         }
-        self.transport.as_mut().ok_or(Error::NotStarted)
+        self.transport.get_mut().ok_or(Error::NotStarted)
     }
 
     /// Whether this ingress or its transport has permanently faulted.
@@ -373,7 +461,7 @@ impl Ingress {
         self.closed
             || self
                 .transport
-                .as_ref()
+                .get()
                 .is_some_and(|transport| transport.control_phase() == ControlPhase::Faulted)
     }
 
@@ -395,6 +483,29 @@ impl Ingress {
     pub fn vdev_timeout(&mut self, ticket: vdev::Ticket) -> Result<(), Error> {
         self.transport_mut()?
             .vdev_timeout(ticket)
+            .map_err(Error::Transport)?;
+        self.closed = true;
+        Ok(())
+    }
+
+    /// Fault only the original published key operation and retain its receipt.
+    /// # Errors
+    /// Stale operation, wrong boot or closed transport.
+    pub fn key_timeout(&mut self, ticket: wmi_key::Ticket) -> Result<wmi_key::Receipt, Error> {
+        let receipt = self
+            .transport_mut()?
+            .key_timeout(ticket)
+            .map_err(Error::Transport)?;
+        self.closed = true;
+        Ok(receipt)
+    }
+
+    /// Close this boot only for an exact unresolved published scan.
+    /// # Errors
+    /// Stale or unpublished scan, or closed transport.
+    pub fn scan_timeout(&mut self, identity: scan::Identity) -> Result<(), Error> {
+        self.transport_mut()?
+            .scan_timeout(identity)
             .map_err(Error::Transport)?;
         self.closed = true;
         Ok(())
@@ -424,8 +535,8 @@ impl Ingress {
         &mut self,
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
-    ) -> Result<(), RetirementError> {
-        match &mut self.transport {
+    ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
+        match self.transport.get_mut() {
             Some(transport) => transport.cancel(reservation, peers),
             None => Err(RetirementError {
                 reason: transport::Error::ControlState,

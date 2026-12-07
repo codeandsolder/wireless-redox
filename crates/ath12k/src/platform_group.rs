@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Physical WSI topology and exact preboot membership. Probe completion order
+//! is never an input to firmware chip IDs, descriptor slots or radio ordering.
+
+use core::num::{NonZeroU8, NonZeroU64};
+
+use crate::{
+    ce_hw::Chip,
+    platform_lifecycle::{Inventory, MAX_DEVICES},
+    qmi_group::Member,
+    transport::BootIdentity,
+};
+
+/// An identity of an original retained platform firmware node. The
+/// platform must retain its node lease while using this value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NodeId(pub NonZeroU64);
+
+/// Exact adjacency from the device-tree graph (port 0 TX, port 1 RX).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Node {
+    /// Original device node.
+    pub id: NodeId,
+    /// Supported physical chip.
+    pub chip: Chip,
+    /// Device receiving this node's TX.
+    pub next: Option<NodeId>,
+    /// Device transmitting into this node's RX.
+    pub previous: Option<NodeId>,
+    /// Declared WSI controller.
+    pub controller: bool,
+}
+
+/// Rejected physical topology or binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// Empty or oversized topology.
+    Count,
+    /// Duplicate original node.
+    Duplicate,
+    /// Missing, disconnected, or nonreciprocal WSI edge.
+    Edge,
+    /// A declared graph must have exactly one controller.
+    Controller,
+    /// The binding is not in this topology or has a different chip.
+    Foreign,
+    /// A node or physical boot already has an owner.
+    Occupied,
+    /// Not every physical member has acquired its original binding.
+    Incomplete,
+    /// No original resource owner was supplied.
+    MissingOwner,
+    /// The original binding epoch is no longer admitting this transition.
+    Closed,
+}
+
+/// Canonical WSI order beginning at the controller, or a standalone
+/// node with no declared graph. No fallback from malformed graph data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Topology {
+    ordered: [Option<Node>; MAX_DEVICES],
+}
+
+impl Topology {
+    /// Validate the complete graph, independent of discovery order.
+    ///
+    /// # Errors
+    /// Invalid size, missing controller, duplicate or nonreciprocal
+    /// nodes, or a graph that does not form one complete ring.
+    pub fn new(nodes: &[Node]) -> Result<Self, Error> {
+        if nodes.is_empty() || nodes.len() > MAX_DEVICES {
+            return Err(Error::Count);
+        }
+        for (i, node) in nodes.iter().enumerate() {
+            if nodes[..i].iter().any(|other| other.id == node.id) {
+                return Err(Error::Duplicate);
+            }
+        }
+        let mut ordered = [None; MAX_DEVICES];
+        if let [node] = nodes
+            && node.next.is_none()
+            && node.previous.is_none()
+        {
+            ordered[0] = Some(*node);
+            return Ok(Self { ordered });
+        }
+        let mut controllers = nodes.iter().filter(|n| n.controller);
+        let start = *controllers.next().ok_or(Error::Controller)?;
+        if controllers.next().is_some() {
+            return Err(Error::Controller);
+        }
+        let mut current = start;
+        for slot in ordered.iter_mut().take(nodes.len()) {
+            *slot = Some(current);
+            let next = nodes
+                .iter()
+                .find(|n| Some(n.id) == current.next)
+                .ok_or(Error::Edge)?;
+            if next.previous != Some(current.id) {
+                return Err(Error::Edge);
+            }
+            current = *next;
+        }
+        if current != start {
+            return Err(Error::Edge);
+        }
+        // A shorter cycle may return to start after an integral number
+        // of iterations, so explicitly require each node exactly once.
+        if nodes
+            .iter()
+            .any(|n| ordered.iter().flatten().filter(|o| o.id == n.id).count() != 1)
+        {
+            return Err(Error::Edge);
+        }
+        Ok(Self { ordered })
+    }
+
+    /// Original nodes in physical WSI order.
+    pub fn nodes(&self) -> impl Iterator<Item = Node> + '_ {
+        self.ordered.iter().flatten().copied()
+    }
+
+    /// WSI slot of an original node.
+    #[must_use = "use the physical slot for descriptor and firmware ordering"]
+    pub fn slot(&self, id: NodeId) -> Option<usize> {
+        self.ordered
+            .iter()
+            .position(|n| n.is_some_and(|n| n.id == id))
+    }
+}
+
+/// One original bound device and its selected firmware evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Binding {
+    /// Node from this physical topology.
+    pub node: NodeId,
+    /// Chip established by the platform resource owner.
+    pub chip: Chip,
+    /// Exact fresh physical boot allocated by the binding owner.
+    pub boot: BootIdentity,
+    /// MLO feature from the actual selected image, if present.
+    pub firmware_mlo: Option<bool>,
+}
+
+#[derive(Debug)]
+struct Owned<T> {
+    binding: Binding,
+    owner: T,
+}
+
+/// Collects exact original owners and immutable binding evidence in a
+/// single physical slot inventory before any group controller starts.
+#[derive(Debug)]
+pub struct Assembly<T> {
+    topology: Topology,
+    members: [Option<Owned<T>>; MAX_DEVICES],
+}
+
+impl<T> Assembly<T> {
+    /// Create a private, initially empty group assembly.
+    #[must_use = "collect every exact binding before group startup"]
+    pub const fn new(topology: Topology) -> Self {
+        Self {
+            topology,
+            members: [const { None }; MAX_DEVICES],
+        }
+    }
+
+    /// Canonical physical topology of every retained owner.
+    #[must_use = "compare complete physical topology before admitting a member"]
+    pub const fn topology(&self) -> &Topology {
+        &self.topology
+    }
+
+    /// Original resource owners in physical order.
+    pub fn owners(&self) -> impl Iterator<Item = &T> {
+        self.members.iter().flatten().map(|member| &member.owner)
+    }
+
+    /// Mutably borrow the original resource owners without changing their
+    /// physical binding evidence.
+    pub fn owners_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.members
+            .iter_mut()
+            .flatten()
+            .map(|member| &mut member.owner)
+    }
+
+    /// Admit a new original binding into its physical slot. The exact
+    /// owner stays in the input slot on every failed preflight.
+    ///
+    /// # Errors
+    /// Foreign node/chip, repeated binding, reused physical device,
+    /// or missing original owner.
+    pub fn admit(&mut self, binding: Binding, input: &mut Option<T>) -> Result<(), Error> {
+        let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
+        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.chip) {
+            return Err(Error::Foreign);
+        }
+        if self.members[slot].is_some()
+            || self
+                .members
+                .iter()
+                .flatten()
+                .any(|member| member.binding.boot.device == binding.boot.device)
+        {
+            return Err(Error::Occupied);
+        }
+        let owner = input.take().ok_or(Error::MissingOwner)?;
+        self.members[slot] = Some(Owned { binding, owner });
+        Ok(())
+    }
+
+    /// Remove an unpublished exact binding, without affecting its peers.
+    ///
+    /// # Errors
+    /// Foreign node or stale/different original boot.
+    pub fn withdraw(&mut self, binding: Binding) -> Result<T, Error> {
+        let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
+        if self.members[slot]
+            .as_ref()
+            .is_none_or(|member| member.binding != binding)
+        {
+            return Err(Error::Foreign);
+        }
+        Ok(self.members[slot].take().ok_or(Error::Foreign)?.owner)
+    }
+
+    /// Form the complete immutable firmware and physical owner plan.
+    /// Partial groups cannot publish a plan.
+    ///
+    /// # Errors
+    /// Missing original binding or invalid physical owner inventory.
+    pub fn plan(&self) -> Result<Plan, Error> {
+        let mut boots = [None; MAX_DEVICES];
+        let mut members = [None; MAX_DEVICES];
+        for (i, (node, binding)) in self.topology.ordered.iter().zip(&self.members).enumerate() {
+            if node.is_none() {
+                continue;
+            }
+            let binding = binding.as_ref().ok_or(Error::Incomplete)?.binding;
+            let index = u8::try_from(i).map_err(|_| Error::Count)?;
+            // Wave 7 patch 714: one default PHY, max_mlo_peer = 256
+            // on both IPQ5332 and QCN6432. Patch 105 uses WSI device ID.
+            let radios = NonZeroU8::new(binding.chip.wmi_endpoints()).ok_or(Error::Foreign)?;
+            boots[i] = Some(binding.boot);
+            members[i] = Some(Member {
+                boot: binding.boot,
+                chip_id: index,
+                wsi_index: index,
+                default_radios: radios,
+                firmware_mlo: binding.firmware_mlo,
+                max_peers: 256,
+            });
+        }
+        let inventory = Inventory::new(&boots).map_err(|_| Error::Occupied)?;
+        Ok(Plan { inventory, members })
+    }
+
+    /// Transfer the complete physical owner set and matching plan together.
+    /// A partial group retains every original resource; a successful seal
+    /// leaves the assembly empty.
+    ///
+    /// # Errors
+    /// Incomplete assembly or an invalid plan.
+    pub fn seal(&mut self) -> Result<(Plan, [Option<T>; MAX_DEVICES]), Error> {
+        let plan = self.plan()?;
+        let members = core::mem::replace(&mut self.members, [const { None }; MAX_DEVICES]);
+        Ok((
+            plan,
+            members.map(|member| member.map(|member| member.owner)),
+        ))
+    }
+}
+
+/// Exact physical owner inventory plus matching WLFW host-capability members.
+#[derive(Debug)]
+pub struct Plan {
+    inventory: Inventory,
+    members: [Option<Member>; MAX_DEVICES],
+}
+
+impl Plan {
+    /// Inventory used by the sole peer, firmware-memory and recovery owners.
+    #[must_use = "retain the original group inventory"]
+    pub const fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+
+    /// Members in WSI order for the original group capability barrier.
+    pub fn members(&self) -> impl Iterator<Item = Member> + '_ {
+        self.members.iter().flatten().copied()
+    }
+}
+
+/// Linux binding lifetime, independent of the hardware recovery cursor.
+/// The original callback leases survive resource retirement and prevent
+/// replacement of a partly removed group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingPhase {
+    /// Waiting for the complete original topology.
+    Collecting,
+    /// All original callbacks admitted, startup pending.
+    Starting,
+    /// Group startup handed off to the native runtime.
+    Running,
+    /// Admission closed; original hardware owners still retained.
+    Closing,
+    /// Hardware retired; wait for every Linux binding to disappear.
+    Retired,
+    /// A non-fallible removal failed. Never retry using a lost DMA domain.
+    Quarantined,
+}
+
+/// The exact callback inventory remains valid even after assembly is consumed.
+#[derive(Clone, Debug)]
+pub struct Bindings {
+    topology: Topology,
+    slots: [Option<Binding>; MAX_DEVICES],
+    phase: BindingPhase,
+}
+
+impl Bindings {
+    /// Start collecting the original Linux callback leases.
+    #[must_use = "retain callback identities through whole-group retirement"]
+    pub const fn new(topology: Topology) -> Self {
+        Self {
+            topology,
+            slots: [None; MAX_DEVICES],
+            phase: BindingPhase::Collecting,
+        }
+    }
+
+    /// Current binding lifetime.
+    #[must_use = "reject admission after the original epoch is invalidated"]
+    pub const fn phase(&self) -> BindingPhase {
+        self.phase
+    }
+
+    /// Admit a callback. Return the complete boot inventory only when the
+    /// final physical slot is filled. Callers commit this alongside private
+    /// resource admission, before making startup visible.
+    ///
+    /// # Errors
+    /// Closed group, foreign node/chip or repeated physical device.
+    pub fn admit(&mut self, binding: Binding) -> Result<Option<Inventory>, Error> {
+        if self.phase != BindingPhase::Collecting {
+            return Err(Error::Closed);
+        }
+        let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
+        if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.chip) {
+            return Err(Error::Foreign);
+        }
+        if self.slots[slot].is_some()
+            || self
+                .slots
+                .iter()
+                .flatten()
+                .any(|b| b.boot.device == binding.boot.device)
+        {
+            return Err(Error::Occupied);
+        }
+        let mut next = self.slots;
+        next[slot] = Some(binding);
+        let complete = next
+            .iter()
+            .zip(&self.topology.ordered)
+            .all(|(binding, node)| binding.is_some() == node.is_some());
+        let inventory = if complete {
+            Some(Inventory::new(&next.map(|b| b.map(|b| b.boot))).map_err(|_| Error::Occupied)?)
+        } else {
+            None
+        };
+        self.slots = next;
+        if complete {
+            self.phase = BindingPhase::Starting;
+        }
+        Ok(inventory)
+    }
+
+    /// Confirm that this is the original, still attached callback.
+    #[must_use = "reject foreign or stale Linux callbacks"]
+    pub fn contains(&self, binding: Binding) -> bool {
+        self.topology
+            .slot(binding.node)
+            .is_some_and(|slot| self.slots[slot] == Some(binding))
+    }
+
+    /// Complete startup, only if not already invalidated.
+    ///
+    /// # Errors
+    /// The original startup is not pending.
+    pub fn running(&mut self) -> Result<(), Error> {
+        if self.phase != BindingPhase::Starting {
+            return Err(Error::Closed);
+        }
+        self.phase = BindingPhase::Running;
+        Ok(())
+    }
+
+    /// Invalidate the entire original binding epoch.
+    pub const fn close(&mut self) {
+        if matches!(
+            self.phase,
+            BindingPhase::Collecting | BindingPhase::Starting | BindingPhase::Running
+        ) {
+            self.phase = BindingPhase::Closing;
+        }
+    }
+
+    /// Record the result of original hardware retirement.
+    ///
+    /// # Errors
+    /// The group is not closing.
+    pub fn finish(&mut self, quarantined: bool) -> Result<(), Error> {
+        if self.phase != BindingPhase::Closing {
+            return Err(Error::Closed);
+        }
+        self.phase = if quarantined {
+            BindingPhase::Quarantined
+        } else {
+            BindingPhase::Retired
+        };
+        Ok(())
+    }
+
+    /// Consume one exact Linux callback after retirement or terminal quarantine.
+    ///
+    /// # Errors
+    /// Foreign or stale callback, or retirement has not completed.
+    pub fn detach(&mut self, binding: Binding) -> Result<(), Error> {
+        if !matches!(
+            self.phase,
+            BindingPhase::Retired | BindingPhase::Quarantined
+        ) {
+            return Err(Error::Closed);
+        }
+        let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
+        if self.slots[slot] != Some(binding) {
+            return Err(Error::Foreign);
+        }
+        self.slots[slot] = None;
+        Ok(())
+    }
+
+    /// The registry may release this topology only after every original
+    /// Linux callback is gone and the hardware retirement succeeded.
+    #[must_use = "keep the registry entry until all original callbacks detach"]
+    pub fn reapable(&self) -> bool {
+        self.phase == BindingPhase::Retired && self.slots.iter().all(Option::is_none)
+    }
+}

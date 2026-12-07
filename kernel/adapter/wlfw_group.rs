@@ -23,7 +23,7 @@ pub(super) trait Kick: Send + Sync {
 
 struct State {
     native: qmi_group::Group,
-    datapath: datapath_group::Group,
+    datapath: KBox<datapath_group::Group>,
     workers: [Option<Arc<dyn Kick>>; MAX_DEVICES],
     reporter: Option<BootIdentity>,
 }

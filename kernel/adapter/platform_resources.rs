@@ -220,8 +220,17 @@ impl Prepared {
         }))
     }
 
-    /// Retain the original resources across every partial startup outcome.
-    pub(crate) fn share(self) -> Result<Owner> {
+    pub(super) fn chip(&self) -> Chip {
+        self.0.chip
+    }
+
+    pub(super) fn device(&self) -> &DeviceRef {
+        &self.0.device
+    }
+
+    /// Share private resources before any firmware or socket publication.
+    /// Last-owner drop still rolls back this unpublished acquisition.
+    pub(crate) fn share_private(self) -> Result<Owner> {
         let shared = Arc::pin_init(
             pin_init!(Shared {
                 boot: self.0.boot,
@@ -230,17 +239,41 @@ impl Prepared {
             }),
             GFP_KERNEL,
         )?;
-        // Allocate the shared owner before arming, so allocation failure
+        // Allocate the shared owner before transfer, so allocation failure
         // still rolls back this unpublished platform acquisition.
-        *shared.resources.lock() = Some(Armed(ManuallyDrop::new(self.0)));
+        *shared.resources.lock() = Some(Armed(ManuallyDrop::new(self.0), Retention::Private));
         Ok(Owner(shared))
     }
 }
 
 /// Platform ownership retained across hardware publication and group drain.
-pub(super) struct Armed(ManuallyDrop<Resources>);
+pub(super) struct Armed(ManuallyDrop<Resources>, Retention);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Retention {
+    Private,
+    Exposed,
+    Released,
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        if self.1 == Retention::Private {
+            // SAFETY: no socket, firmware or HIF publication was admitted.
+            self.1 = Retention::Released;
+            unsafe { ManuallyDrop::drop(&mut self.0) };
+        }
+    }
+}
 
 impl Armed {
+    fn require_exposed(&self) -> Result {
+        if self.1 == Retention::Exposed {
+            Ok(())
+        } else {
+            Err(EBUSY)
+        }
+    }
     pub(crate) fn boot(&self) -> BootIdentity {
         self.0.boot
     }
@@ -276,6 +309,7 @@ impl Armed {
         group: &firmware_memory::Group,
         output: &mut [u8],
     ) -> Result<(Ticket, usize)> {
+        self.require_exposed()?;
         if self.boot() != boot.identity().boot
             || boot.policy().memory != MemoryMode::Fixed
             || boot.policy().chip != self.chip()
@@ -325,6 +359,7 @@ impl Armed {
     /// Map the correlated QCN6432 BAR and establish its fixed windows
     /// before advancing the firmware boot state.
     pub(crate) fn map_bar(&mut self, boot: &mut Boot<impl AsRef<[u8]>>) -> Result {
+        self.require_exposed()?;
         if self.chip() != Chip::Qcn6432 || self.boot() != boot.identity().boot {
             return Err(EINVAL);
         }
@@ -354,21 +389,28 @@ impl Armed {
     /// Immutable fixed-window access; only dynamic CMEM publication
     /// requires the exclusive mutable mapping lease.
     pub(super) fn fixed_mapping(&self) -> Result<&ce::Mapping> {
+        self.require_exposed()?;
         self.0.mapping.as_ref().ok_or(ENODEV)
     }
 
     pub(crate) fn mapping(&mut self) -> Result<&mut ce::Mapping> {
+        self.require_exposed()?;
         self.0.mapping.as_mut().ok_or(ENODEV)
     }
 
     /// # Safety
     /// All original register users and their Arc references are retired.
     /// This proof covers the exact original physical boot.
-    pub(crate) unsafe fn release(self, proof: &GroupDrained<'_>) -> core::result::Result<(), Self> {
+    pub(crate) unsafe fn release(
+        mut self,
+        proof: &GroupDrained<'_>,
+    ) -> core::result::Result<(), Self> {
         if !proof.quiesced().contains(self.boot()) {
             return Err(self);
         }
-        drop(ManuallyDrop::into_inner(self.0));
+        self.1 = Retention::Released;
+        // SAFETY: exact original group fence covers every user.
+        unsafe { ManuallyDrop::drop(&mut self.0) };
         Ok(())
     }
 }
@@ -397,6 +439,22 @@ impl Owner {
 
     pub(super) fn same_owner(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Irreversibly retain resources before the first socket or firmware
+    /// publication attempt. Even a failed external call requires recovery.
+    pub(super) fn expose(&self) -> Result {
+        self.with(|armed| {
+            if armed.1 != Retention::Private {
+                return Err(EBUSY);
+            }
+            armed.1 = Retention::Exposed;
+            Ok(())
+        })
+    }
+
+    pub(super) fn exposed(&self) -> Result {
+        self.with(|armed| armed.require_exposed())
     }
 
     /// Borrow the original resources only while this process lock is held.

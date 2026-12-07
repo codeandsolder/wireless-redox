@@ -77,7 +77,7 @@ impl Drop for Page<'_> {
     }
 }
 fn completion(
-    group: &Group<&[ConversionPage]>,
+    group: &Group<wireless_ath12k::cookie::Directory<&[ConversionPage]>>,
     producer: BootIdentity,
     cookie: Cookie,
     address: u64,
