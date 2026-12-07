@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/device.h>
+#include <linux/mfd/syscon.h>
+#include <linux/of_address.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -96,5 +98,63 @@ int wireless_redox_wave7_gcc_snapshot(struct wireless_redox_wave7_gcc *out)
 unlock:
 	device_unlock(&pdev->dev);
 	put_device(&pdev->dev);
+	return ret;
+}
+
+/* These four words are inside the actual IPQ5332 TCSR syscon range,
+ * confirmed by the root firmware mapping and live DT. Call only in a
+ * qualification phase with verified AP access to the WCSS bridge block.
+ * Reset acknowledgements are not AXI outstanding-transaction counters.
+ */
+struct wireless_redox_wave7_bridge {
+	u32 master_request;
+	u32 master_ack;
+	u32 slave_request;
+	u32 slave_ack;
+};
+
+int wireless_redox_wave7_bridge_snapshot(struct wireless_redox_wave7_bridge *out);
+
+int wireless_redox_wave7_bridge_snapshot(struct wireless_redox_wave7_bridge *out)
+{
+	struct wireless_redox_wave7_bridge observed;
+	struct device_node *node;
+	struct resource res;
+	struct regmap *map;
+	int ret;
+
+	if (!of_machine_is_compatible("acer,wave7"))
+		return -ENODEV;
+
+	node = of_find_compatible_node(NULL, NULL, "qcom,tcsr-ipq5332");
+	if (!node)
+		return -ENODEV;
+	ret = of_address_to_resource(node, 0, &res);
+	if (ret)
+		goto put_node;
+	if (res.start != 0x01937000 || resource_size(&res) < 0xe028 ||
+	    !of_device_is_compatible(node, "syscon")) {
+		ret = -ENODEV;
+		goto put_node;
+	}
+	map = syscon_node_to_regmap(node);
+	if (IS_ERR(map)) {
+		ret = PTR_ERR(map);
+		goto put_node;
+	}
+	ret = regmap_read(map, 0xe018, &observed.master_request);
+	if (ret)
+		goto put_node;
+	ret = regmap_read(map, 0xe01c, &observed.master_ack);
+	if (ret)
+		goto put_node;
+	ret = regmap_read(map, 0xe020, &observed.slave_request);
+	if (ret)
+		goto put_node;
+	ret = regmap_read(map, 0xe024, &observed.slave_ack);
+	if (!ret)
+		*out = observed;
+put_node:
+	of_node_put(node);
 	return ret;
 }
