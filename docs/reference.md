@@ -1,5 +1,7 @@
 # Reference and provenance
 
+**Historical research evidence:** the differential comparison harnesses below describe previous investigation, not current validation requirements. Routine CI tests independent observable behavior and verifies the generated nl80211 UAPI schema; it does not run legacy-library comparison scripts. Obsolete harnesses are being removed. Preserve source attribution and independently supported technical findings.
+
 Initial reference: OpenWrt wireless backports 7.2 at codeandsolder/openwrt-acer-wave-7
 commit cddc97c3999149e28f42fe0a2f5ede28868d7506 (Linux base 6.18.64).
 
@@ -40,7 +42,7 @@ reorder functions from the pinned backports archive's
 `net/mac80211/rx.c` using a small userspace packet-queue and timer harness.
 It compares the receive head, complete MPDU count, delivery order/path,
 and discarded packet ownership after each of 67,668 trace operations.
-All differential checks run in shared CI using its configured sccache compiler.
+These differential checks formerly ran in shared CI; they have been retired as gates.
 
 The randomized C comparison uses power-of-two windows and excludes the
 ambiguous half-range. Additional Rust tests cover all 1–1024 window sizes,
