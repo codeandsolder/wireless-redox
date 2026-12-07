@@ -283,25 +283,47 @@ static WAVE_CONTROL_ENQUEUE: fn(
 
 // Compile-only qualification of the actual worker. The fixture never
 // runs against hardware and does not manufacture a terminal owner.
-struct TerminalSink;
-impl wave::terminal::Sink for TerminalSink {
-    fn join(&self, _: &mut wave::Terminal) -> core::result::Result<Option<HostSkb>, wave::Failure> {
-        Err(wave::Failure::Ownership)
-    }
-
-    fn status(&self) -> wave::terminal::StatusPass {
-        wave::terminal::StatusPass::Idle
-    }
-
-    fn status_empty(&self) -> bool {
-        false
-    }
-
-    fn wake(&self) {}
-    fn fault(&self, _: wave::Failure) {}
+struct ProbeFrontend {
+    boot: BootIdentity,
+    radio: wireless_core::Radio<HostSkb>,
+    statuses: wave::status::Queue,
 }
 
+struct ProbeSignals;
+impl wave::core_sink::Signals for ProbeSignals {
+    fn wake(&self) {}
+    fn fault(&self, _: wave::Failure) {}
+    fn lost(&self, _: wireless_cfg80211::dispatch::Error) {}
+}
+
+type TerminalSink =
+    kernel::sync::Arc<wave::core_sink::CoreSink<Profile, ProbeFrontend, (), ProbeSignals>>;
 type Worker = wave::terminal::Deferred<TerminalSink>;
+
+#[used]
+static WAVE_SINK: fn(BootIdentity, ProbeSignals) -> Result<TerminalSink> =
+    wave::core_sink::CoreSink::allocate;
+
+#[used]
+static WAVE_BIND: fn(
+    &TerminalSink,
+    super::production_core::Core<Profile, ProbeFrontend, ()>,
+    wireless_cfg80211::inventory::WiphyId,
+    super::genl::Publisher,
+) -> wireless_cfg80211::dispatch::Result<()> = |sink, core, id, publisher| {
+    sink.bind(core, id, publisher, |frontend| {
+        Ok(wave::core_sink::Projection {
+            boot: frontend.boot,
+            radio: &mut frontend.radio,
+            statuses: &mut frontend.statuses,
+        })
+    })
+};
+
+#[used]
+static WAVE_DETACH: fn(&TerminalSink) -> wireless_cfg80211::dispatch::Result<()> =
+    |sink| sink.detach();
+
 #[used]
 static WAVE_WORKER: fn(BootIdentity, usize, TerminalSink) -> Result<kernel::sync::Arc<Worker>> =
     Worker::allocate;

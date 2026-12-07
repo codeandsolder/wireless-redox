@@ -6,6 +6,8 @@
 //! the physical peer/ingress lock. WBM callbacks return the original skb
 //! with its exact scheduler receipt, not a lookup by reusable firmware ID.
 
+#[path = "wave7_datapath/core_sink.rs"]
+pub(crate) mod core_sink;
 #[path = "wave7_datapath/producer.rs"]
 pub(crate) mod producer;
 #[path = "wave7_datapath/receive.rs"]
@@ -512,6 +514,10 @@ enum TerminalState {
 }
 
 impl Terminal {
+    pub(crate) const fn boot(&self) -> wireless_ath12k::transport::BootIdentity {
+        self.charge.credit.boot()
+    }
+
     fn new<M>(completed: tx_skb::Completed<M>, charge: StationCharge, fenced: bool) -> Self {
         Self {
             charge,
