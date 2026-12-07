@@ -1275,6 +1275,60 @@ where
         Ok(())
     }
 
+    /// Discharge the exact original physical owner after a proven fence.
+    ///
+    /// The physical queue can contain both armed packets and private staged
+    /// packets, including a batch rolled back before the doorbell. The
+    /// caller must have joined every producer, fenced hardware and recovered
+    /// the original packet. This does not imply transmission or ACK.
+    ///
+    /// # Errors
+    /// Stale receipt or reservation, including an older armed attempt.
+    pub fn discard_after_fence(&mut self, receipt: Receipt) -> Result<(), Error> {
+        self.discard_attempt(receipt, true)
+    }
+
+    /// Discharge a returned, never-visible physical owner.
+    ///
+    /// The caller already owns its unmapped packet after a definite
+    /// staging failure or cancellation. An armed/ambiguous attempt
+    /// requires actual terminal completion or the separate fence path.
+    ///
+    /// # Errors
+    /// Stale receipt or still armed reservation.
+    pub fn discard_unpublished(&mut self, receipt: Receipt) -> Result<(), Error> {
+        self.discard_attempt(receipt, false)
+    }
+
+    fn discard_attempt(&mut self, receipt: Receipt, fenced: bool) -> Result<(), Error> {
+        let slot = self
+            .packets
+            .get(receipt.ticket.0.index)
+            .ok_or(Error::Stale)?;
+        let PacketState::Flight(flight) = slot.state else {
+            return Err(Error::Stale);
+        };
+        if flight.ticket != receipt.ticket {
+            return Err(Error::Stale);
+        }
+        let attempt = receipt.attempt.get();
+        let valid = match flight.phase {
+            FlightPhase::Armed if fenced => flight.attempt == attempt,
+            FlightPhase::Armed => return Err(Error::Busy),
+            FlightPhase::Reserved => {
+                // A definite rollback retains the original physical owner
+                // with its previous attempt until the driver returns it.
+                flight.attempt == attempt || flight.attempt.checked_add(1) == Some(attempt)
+            }
+        };
+        if !valid {
+            return Err(Error::Stale);
+        }
+        self.retire_flight(flight)?;
+        self.release_slot(receipt.ticket.0.index);
+        Ok(())
+    }
+
     /// Permanently close queue admission; retained packets can be drained.
     ///
     /// # Errors

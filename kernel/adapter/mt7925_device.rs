@@ -370,11 +370,13 @@ where
         policy: ReportPolicy,
         key: Option<wireless_mac80211::rx_security::Identity>,
         grants: &[tx_admission::Grant],
+        mut qualify: impl FnMut(tx_admission::Waveform, wireless_mt7925::regulatory::Permit) -> Result,
     ) -> core::result::Result<token::Ticket, SubmitFailure<T>> {
         let result = self.stations.serialize_tx(|| {
             self.association.with_tx(|peer| {
                 self.stations.encode(|registry| {
-                    let authority = self.authorize_tx(registry, &packet, key, grants, peer);
+                    let authority =
+                        self.authorize_tx(registry, &packet, key, grants, peer, &mut qualify);
                     match authority {
                         Ok(authority) => self.tx.stage_mac(
                             self.context.resources.device(),
@@ -408,6 +410,10 @@ where
         key: Option<wireless_mac80211::rx_security::Identity>,
         grants: &[tx_admission::Grant],
         peer: &mut dyn FnMut(Station) -> Option<tx_admission::OwnerContext>,
+        qualify: &mut dyn FnMut(
+            tx_admission::Waveform,
+            wireless_mt7925::regulatory::Permit,
+        ) -> Result,
     ) -> core::result::Result<tx_admission::Authority, tx_admission::Error> {
         if !self.context.ready_for(packet.station.epoch) || !self.context.home_tx_allowed() {
             return Err(tx_admission::Error::OffChannel);
@@ -425,7 +431,14 @@ where
                     },
                     bytes,
                     peer,
-                    |channel, usage, phy| self.context.permit(channel, usage, phy),
+                    |waveform| {
+                        let permit =
+                            self.context
+                                .permit(waveform.channel, waveform.usage, waveform.phy)?;
+                        qualify(waveform, permit)
+                            .map_err(|_| wireless_mt7925::regulatory::Error::Denied)?;
+                        Ok(permit)
+                    },
                 )
             })
             .and_then(core::convert::identity)
@@ -451,6 +464,7 @@ where
                         validate_native: |owner: &Mapped<T>| {
                             owner
                                 .authority()
+                                .ok_or(EIO)?
                                 .check(registry, self.context.regulatory(), &mut *peer)
                                 .map_err(|_| EACCES)
                         },

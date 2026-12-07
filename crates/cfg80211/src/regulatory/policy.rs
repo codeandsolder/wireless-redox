@@ -886,7 +886,12 @@ fn operation_expiry(request: Request, policy: Policy<'_>) -> Result<u64, Error> 
     }
     match request.operation {
         Operation::Client(network) => {
-            if network.evidence().channel != request.channel {
+            let network_channel = network.evidence().channel;
+            // An AP's exact operating definition authorizes its compatible
+            // primary-containing narrower emissions, not another primary
+            // or wider/otherwise different tuning. Independently resolve
+            // limits for each waveform rather than inheriting wide PSD credit.
+            if network_channel.compatible(request.channel) != Some(network_channel) {
                 return Err(Error::Evidence);
             }
             Ok(network.evidence().expires_ms)

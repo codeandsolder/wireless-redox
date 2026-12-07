@@ -490,6 +490,12 @@ impl Publication {
         self.reservation.route
     }
 
+    /// Original reservation retained by this physical attempt.
+    #[must_use = "cancel the exact reservation when staging never becomes visible"]
+    pub const fn reservation(self) -> Reservation {
+        self.reservation
+    }
+
     /// Whether the physical status owner must retain the original frame and
     /// obtain an actual terminal ACK result independently of DMA retirement.
     #[must_use = "request qualified physical TX status when required"]
@@ -955,6 +961,38 @@ where
             cookie: publication.reservation.intent.cookie(),
             published: true,
         })
+    }
+
+    /// Retire the original physical owner after a proven device fence.
+    ///
+    /// Handles both unarmed private staging and armed/ambiguous publication.
+    /// The caller retains the recovered original packet until this transition
+    /// succeeds. Fenced cancellation never qualifies a positive ACK, even
+    /// if the packet could have reached the hardware before the fence.
+    ///
+    /// # Errors
+    /// Stale or already retired physical attempt.
+    pub fn discard_after_fence(&mut self, publication: Publication) -> Result<Terminal, Error> {
+        self.scheduler.discard_after_fence(publication.receipt)?;
+        Ok(Self::discarded(publication))
+    }
+
+    /// Retire a definitely never-visible returned physical owner.
+    ///
+    /// # Errors
+    /// Stale receipt or still armed reservation. The original owner
+    /// remains with the caller; no ACK may be inferred.
+    pub fn discard_unpublished(&mut self, publication: Publication) -> Result<Terminal, Error> {
+        self.scheduler.discard_unpublished(publication.receipt)?;
+        Ok(Self::discarded(publication))
+    }
+
+    const fn discarded(publication: Publication) -> Terminal {
+        Terminal {
+            route: publication.route(),
+            cookie: publication.reservation.intent.cookie(),
+            published: false,
+        }
     }
 
     /// Synchronize a queue with actual current MLME/key admission without

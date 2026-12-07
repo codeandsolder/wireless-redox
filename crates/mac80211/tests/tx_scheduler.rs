@@ -679,6 +679,54 @@ fn checked_publication_rollback_and_terminal_credit() -> Result<(), String> {
 }
 
 #[test]
+fn fenced_retirement_discharges_private_rolled_back_and_armed_owners() -> Result<(), String> {
+    with_scheduler(11, |scheduler| {
+        let owner = check(scheduler.add_owner(OwnerKind::Peer))?;
+        let q = queue(scheduler, owner, 0, 0)?;
+        for packet in 0..4 {
+            check(scheduler.enqueue(q, packet, 100))?;
+        }
+        assert!(scheduler.start_round(Ac::BestEffort));
+        assert_eq!(next(scheduler, Ac::BestEffort)?, Some(q));
+        let (_, private) = check(scheduler.reserve(q, |_| 32))?.into_parts();
+        let (_, rolled) = check(scheduler.reserve(q, |_| 32))?.into_parts();
+        let (_, active) = check(scheduler.reserve(q, |_| 32))?.into_parts();
+        let (_, retried) = check(scheduler.reserve(q, |_| 32))?.into_parts();
+        let private = check(scheduler.prepare_publication(private))?;
+        let rolled = check(scheduler.prepare_publication(rolled))?;
+        let active = check(scheduler.prepare_publication(active))?;
+        let prior = check(scheduler.prepare_publication(retried))?;
+        check(scheduler.arm_batch(&[rolled, active, prior]))?;
+        check(scheduler.rollback_unpublished(rolled))?;
+        check(scheduler.rollback_unpublished(prior))?;
+        let current = check(scheduler.prepare_publication(retried))?;
+        check(scheduler.arm(current))?;
+        check(scheduler.close_owner(owner))?;
+        check(scheduler.return_queue(q, 101))?;
+        assert_eq!(scheduler.total_pending_us(), 128);
+        assert_eq!(scheduler.discard_after_fence(prior), Err(Error::Stale));
+        assert_eq!(scheduler.discard_unpublished(active), Err(Error::Busy));
+        assert_eq!(scheduler.total_pending_us(), 128);
+        check(scheduler.discard_unpublished(private))?;
+        assert_eq!(scheduler.discard_after_fence(private), Err(Error::Stale));
+        assert_eq!(scheduler.total_pending_us(), 96);
+        for (receipt, pending) in [rolled, active, current].into_iter().zip([64, 32, 0]) {
+            check(scheduler.discard_after_fence(receipt))?;
+            assert_eq!(scheduler.discard_after_fence(receipt), Err(Error::Stale));
+            assert_eq!(
+                scheduler.complete(receipt, Completion::Unmeasured, 102),
+                Err(Error::Stale)
+            );
+            assert_eq!(scheduler.total_pending_us(), pending);
+        }
+        assert_eq!(check(scheduler.airtime(owner, Ac::BestEffort))?.tx_us, 0);
+        check(scheduler.retire_queue(q))?;
+        check(scheduler.retire_owner(owner))?;
+        Ok(())
+    })
+}
+
+#[test]
 fn batch_arming_is_atomic_and_qualified_per_original_packet() -> Result<(), String> {
     with_scheduler(11, |scheduler| {
         let owner = check(scheduler.add_owner(OwnerKind::Peer))?;

@@ -426,7 +426,7 @@ mod lifecycle_check {
         key: Option<wireless_mac80211::rx_security::Identity>,
         grants: &[wireless_mt7925::tx_admission::Grant],
     ) -> core::result::Result<token::Ticket, mt7925_mac::SubmitFailure<()>> {
-        live.stage_mac(packet, policy, key, grants)
+        live.stage_mac(packet, policy, key, grants, |_, _| Ok(()))
     }
 
     fn publish(live: &Live<'_>) -> core::result::Result<usize, tx::Error<Error>> {
@@ -618,9 +618,13 @@ mod lifecycle_check {
         runtime::tx::{Peer, Route},
     };
 
+    use super::mt7925_netdev::scheduled::{
+        self, Account, Policy as ScheduledPolicy, Proofs, Retirement, RetirementFailure,
+        StageFailure, TerminalPacket,
+    };
     type ScheduledLive<'a> = mt7925_device::Live<
         'a,
-        Publication,
+        Account,
         Diagnostic,
         Diagnostic,
         Diagnostic,
@@ -639,7 +643,7 @@ mod lifecycle_check {
         now_ms: u64,
         resolve: Resolve<'a>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
-        live.publish_tx(&mut super::mt7925_netdev::SharedBatch::new(
+        live.publish_tx(&mut scheduled::SharedBatch::new(
             registry, rf, radio, scratch, now_ms, resolve,
         ))
     }
@@ -654,6 +658,36 @@ mod lifecycle_check {
         u64,
         Resolve<'_>,
     ) -> core::result::Result<usize, tx::Error<Error>> = publish_shared;
+
+    #[used]
+    static STAGE_SHARED: fn(
+        &ScheduledLive<'_>,
+        wireless_mt7925::tx_admission::InterfaceRoute,
+        &mut Option<wireless_mac80211::runtime::tx::Reserved<streaming::CpuPacket>>,
+        Publication,
+        ScheduledPolicy,
+        kernel::sync::Arc<Proofs>,
+    ) -> core::result::Result<token::Ticket, StageFailure> = scheduled::stage;
+
+    #[used]
+    static RETIRE_SHARED: fn(
+        &mut ScheduledRadio,
+        mt7925_mac::Packet<Account>,
+        Retirement,
+        u64,
+    ) -> core::result::Result<TerminalPacket, RetirementFailure> = scheduled::retire;
+
+    #[used]
+    static COMPLETE_SHARED: fn(
+        &mut ScheduledRadio,
+        mt7925_status::Retired<Account>,
+        mt7925_status::Evidence,
+        u64,
+    ) -> core::result::Result<TerminalPacket, RetirementFailure> = scheduled::complete;
+
+    #[used]
+    static PROOFS: fn(KVVec<scheduled::WaveformGrant>) -> Result<kernel::sync::Arc<Proofs>> =
+        Proofs::new;
 
     #[used]
     static SUSPEND: unsafe fn(&mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> =

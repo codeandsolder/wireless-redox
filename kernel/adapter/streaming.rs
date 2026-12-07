@@ -431,6 +431,16 @@ impl CpuPacket {
         })
     }
 
+    /// Classify the actual prepared Ethernet frame without copying payload.
+    /// This also resolves 802.3 LLC/SNAP, consistently with native TX.
+    pub(crate) fn ethernet_header(&self) -> Option<wireless_ieee80211::msdu::EthernetHeader> {
+        wireless_ieee80211::msdu::Ethernet::from_wire(wireless_ieee80211::scatter::Span::linear(
+            self.bytes(),
+        ))
+        .ok()
+        .map(|frame| frame.header)
+    }
+
     /// Reuse an exclusive original skb after all receive borrows end.
     /// The plan was derived from this exact allocation before deferral.
     pub(super) fn into_ethernet(
