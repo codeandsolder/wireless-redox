@@ -78,14 +78,27 @@ impl GccRegisters {
 }
 
 #[cfg(not(test))]
+/// Raw request and acknowledgement words from the WCSS bridge controller.
+/// A matching request/acknowledgement alone is not a DMA-drain proof.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub(crate) struct BridgeRegisters {
+    pub(crate) master_request: u32,
+    pub(crate) master_ack: u32,
+    pub(crate) slave_request: u32,
+    pub(crate) slave_ack: u32,
+}
+
+#[cfg(not(test))]
 mod linux {
-    use super::GccRegisters;
+    use super::{BridgeRegisters, GccRegisters};
     use crate::remoteproc::UserPd;
     use kernel::prelude::*;
     use wireless_ath12k::{ce_hw::Chip, qrtr::Instance, transport::BootIdentity};
 
     unsafe extern "C" {
         fn wireless_redox_wave7_gcc_snapshot(out: *mut GccRegisters) -> core::ffi::c_int;
+        fn wireless_redox_wave7_bridge_snapshot(out: *mut BridgeRegisters) -> core::ffi::c_int;
     }
 
     /// The caller holds the original group serialization, outside the
@@ -98,7 +111,7 @@ mod linux {
         pub(crate) gcc: GccRegisters,
     }
 
-    pub(crate) fn observe(ahb: &UserPd, hybrid: &UserPd) -> Result<Snapshot> {
+    fn validate_group(ahb: &UserPd, hybrid: &UserPd) -> Result {
         if ahb.instance() != Instance::wave7(Chip::Ipq5332, 1).map_err(|_| EINVAL)?
             || hybrid.instance() != Instance::wave7(Chip::Qcn6432, 2).map_err(|_| EINVAL)?
             || ahb.boot().device == hybrid.boot().device
@@ -107,6 +120,11 @@ mod linux {
             return Err(EINVAL);
         }
 
+        Ok(())
+    }
+
+    pub(crate) fn observe(ahb: &UserPd, hybrid: &UserPd) -> Result<Snapshot> {
+        validate_group(ahb, hybrid)?;
         let mut gcc = GccRegisters::default();
         // SAFETY: the C helper writes exactly one C-layout value on success.
         kernel::error::to_result(unsafe { wireless_redox_wave7_gcc_snapshot(&mut gcc) })?;
@@ -116,10 +134,22 @@ mod linux {
             gcc,
         })
     }
+
+    /// # Safety
+    /// The caller must establish that AP access to the WCSS TCSR bridge
+    /// registers is valid in the current power state and serialize both
+    /// UserPDs. Do not invoke this during an unqualified transition.
+    pub(crate) unsafe fn observe_bridge(ahb: &UserPd, hybrid: &UserPd) -> Result<BridgeRegisters> {
+        validate_group(ahb, hybrid)?;
+        let mut bridge = BridgeRegisters::default();
+        // SAFETY: the caller establishes access and the output is valid.
+        kernel::error::to_result(unsafe { wireless_redox_wave7_bridge_snapshot(&mut bridge) })?;
+        Ok(bridge)
+    }
 }
 
 #[cfg(not(test))]
-pub(crate) use linux::{Snapshot, observe};
+pub(crate) use linux::{Snapshot, observe, observe_bridge};
 
 #[cfg(test)]
 mod tests {
