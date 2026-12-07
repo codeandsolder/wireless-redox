@@ -291,3 +291,124 @@ fn responder_pair_preserves_explicit_order_and_link_identity() -> Result<(), Str
     assert_eq!(snapshot.observations(&context), Err(Error::Identity));
     Ok(())
 }
+
+#[test]
+fn firmware_report_scale_preserves_full_width_and_modular_wrap() {
+    use wireless_mt7925::ftm::NOMINAL_STORED_TICK_PS;
+    assert_eq!(NOMINAL_STORED_TICK_PS, 25_000);
+    // Golden vectors calculated in independent integer arithmetic; include
+    // both the native high word and the on-air modulo boundary.
+    for (input, expected) in [
+        (0, 0),
+        (1, 250),
+        (0x1_0000_0000, 0xfa_0000_0000),
+        (0x0106_24dd_2f1a, 0xffff_ffff_ff64),
+        (0x0106_24dd_2f1b, 94),
+        (0x8000_0000_0000, 0),
+        (0xffff_ffff_ffff, 0xffff_ffff_ff06),
+    ] {
+        let pair = Pair {
+            first: input,
+            second: input,
+        };
+        assert_eq!(
+            pair.reporting_ticks(),
+            Ok(Pair {
+                first: expected,
+                second: expected
+            })
+        );
+    }
+    assert_eq!(
+        Pair {
+            first: 1 << 48,
+            second: 0
+        }
+        .reporting_ticks(),
+        Err(Error::InvalidPair)
+    );
+    assert_eq!(
+        Pair {
+            first: 0,
+            second: u64::MAX
+        }
+        .reporting_ticks(),
+        Err(Error::InvalidPair)
+    );
+}
+
+#[test]
+fn remote_feedback_matches_actual_frame_without_relabeling_local_ticks() -> Result<(), String> {
+    use wireless_ieee80211::{
+        frame::Frame,
+        ranging::{Ftm, MaximumError},
+    };
+    fn parse(bytes: &[u8]) -> Result<Ftm<'_>, String> {
+        Ftm::parse(Frame::parse(bytes).map_err(|e| format!("{e:?}"))?).map_err(|e| format!("{e:?}"))
+    }
+
+    let mut ram = active_capture();
+    // Independent literals reflecting the recovered scatter layout.
+    ram[0x67888..0x6788a].copy_from_slice(&[0x44, 0x55]);
+    ram[0x678e0..0x678f4].copy_from_slice(&[
+        99, 17, 0x05, 0x06, 1, 2, 3, 4, 0xff, 0xff, 0xaa, 0xbb, 0xfe, 0xff, 0xff, 0xff, 2, 0x80,
+        0xff, 0x7f,
+    ]);
+    let snapshot = Snapshot::decode(&ram).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        (snapshot.peer.tx_dialog, snapshot.peer.tx_follow_up),
+        (0x44, 0x55)
+    );
+    let remote = snapshot.peer.received;
+    assert_eq!((remote.dialog, remote.follow_up), (99, 17));
+    assert_eq!(
+        remote.timestamps,
+        Pair {
+            first: 0x0605_0403_0201,
+            second: 0xffff_ffff_fffe
+        }
+    );
+    assert!(remote.errors[0].not_continuous());
+    assert_eq!(remote.errors[0].code(), 2);
+    assert_eq!(remote.errors[1].maximum(), MaximumError::Saturated);
+    assert_eq!(
+        snapshot.peer.current,
+        Pair {
+            first: 0x1234_ffff_fffe,
+            second: 0x1235_0000_0002
+        }
+    );
+    let mut air = [0; 47];
+    air[0] = 0xd0;
+    air[10..16].copy_from_slice(&ADDRESS);
+    air[24..44].copy_from_slice(&[
+        4, 33, 99, 17, 1, 2, 3, 4, 5, 6, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0x80, 0xff, 0x7f,
+    ]);
+    air[44..47].copy_from_slice(&[221, 1, 42]);
+    assert!(snapshot.matches_received_feedback(parse(&air)?));
+    for offset in 26..44 {
+        let mut changed = air;
+        changed[offset] ^= 1;
+        assert!(
+            !snapshot.matches_received_feedback(parse(&changed)?),
+            "changed byte {offset}"
+        );
+    }
+    air[10] ^= 4;
+    assert!(!snapshot.matches_received_feedback(parse(&air)?));
+    air[10] ^= 4;
+    air[27] = 0;
+    ram[0x678e1] = 0;
+    let absent = Snapshot::decode(&ram).map_err(|e| format!("{e:?}"))?;
+    let frame = parse(&air)?;
+    assert!(absent.matches_received_feedback(frame));
+    assert!(frame.feedback().is_none());
+    ram[0x67e4c] = 8;
+    let foreign = Snapshot::decode(&ram).map_err(|e| format!("{e:?}"))?;
+    assert!(!foreign.matches_received_feedback(frame));
+    ram[0x67e4c] = 7;
+    ram[0x67a34] = 1;
+    let responder = Snapshot::decode(&ram).map_err(|e| format!("{e:?}"))?;
+    assert!(!responder.matches_received_feedback(frame));
+    Ok(())
+}
