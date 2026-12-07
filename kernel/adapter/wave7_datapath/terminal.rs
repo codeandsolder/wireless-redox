@@ -90,7 +90,7 @@ impl Inbox {
     }
 
     fn valid(&self, charge: StationCharge) -> bool {
-        charge.boot == self.boot && self.state.lock().slots.reserved(charge.credit)
+        charge.credit.boot() == self.boot && self.state.lock().slots.reserved(charge.credit)
     }
 
     /// Eligibility is checked before removing the physical cookie owner.
@@ -113,7 +113,7 @@ impl Inbox {
         let Some(charge) = station(tx_skb::owner_charge(&retirement.owner).context) else {
             return Err(Rejected::Physical(retirement));
         };
-        if !self.valid(charge) || retirement.identity.boot != charge.boot {
+        if !self.valid(charge) || retirement.identity.boot != charge.credit.boot() {
             return Err(Rejected::Physical(retirement));
         }
         let retired = tx_skb::complete(retirement).map_err(Rejected::Physical)?;
@@ -139,7 +139,7 @@ impl Inbox {
         let Some(charge) = station(tx_skb::owner_charge(&owner).context) else {
             return Err(Rejected::Physical(owner));
         };
-        if !self.valid(charge) || !proof.contains(charge.boot) {
+        if !self.valid(charge) || !proof.contains(charge.credit.boot()) {
             return Err(Rejected::Physical(owner));
         }
         let retired = tx_skb::aborted(owner, proof).map_err(Rejected::Physical)?;

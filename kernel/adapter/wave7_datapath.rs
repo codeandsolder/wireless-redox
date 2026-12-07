@@ -20,7 +20,6 @@ use wireless_ath12k::{
     cookie_pool::Identity,
     peer::Single,
     tcl::Checksums,
-    transport::BootIdentity,
     tx_bank,
     wmi_vdev::{DataFormat, Kind},
 };
@@ -47,7 +46,6 @@ use super::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StationCharge {
     publication: mac::Publication,
-    boot: BootIdentity,
     credit: terminal::Credit,
 }
 
@@ -370,7 +368,6 @@ where
             &mut pending.packet,
             StationCharge {
                 publication,
-                boot: physical.boot(),
                 credit,
             }
             .into(),
@@ -415,16 +412,7 @@ where
         )?;
         self.armed = true;
         let result = controller.with_tx_route(packet.route(), || {
-            for &ring in rings {
-                match self
-                    .physical
-                    .submit(ring, packet, |_, _| self.visible = true)
-                {
-                    Err(error) if error == EBUSY && packet.is_private() && !self.visible => (),
-                    result => return result,
-                }
-            }
-            Err(EBUSY)
+            Self::submit_rings(self.physical, packet, rings, &mut self.visible)
         });
         if !packet.is_private() {
             // The original owner moved into the physical pool. This includes
@@ -446,6 +434,24 @@ where
             return Err(Failure::Ownership);
         }
         Err(result.err().ok_or(Failure::Ownership)?.into())
+    }
+
+    // Keep the large physical descriptor transaction out of the peer/VDEV
+    // validation frame. The caller still holds both original physical locks.
+    #[inline(never)]
+    fn submit_rings(
+        physical: &datapath::RadioOf<P>,
+        packet: &mut tx_skb::Prepared<'_, P::Metadata>,
+        rings: &[u8],
+        visible: &mut bool,
+    ) -> Result<Identity> {
+        for &ring in rings {
+            match physical.submit(ring, packet, |_, _| *visible = true) {
+                Err(error) if error == EBUSY && packet.is_private() && !*visible => (),
+                result => return result,
+            }
+        }
+        Err(EBUSY)
     }
 
     /// Unmap only a definitely private skb, then undo the exact armed
