@@ -197,7 +197,7 @@ impl<S: Sink> Deferred<S> {
     /// A real descriptor/token capacity return may precede the matching
     /// status or terminal packet. Coalesce the independent pump wake in
     /// the original deferred worker; no Core/Port acquisition here.
-    fn request_wake(this: &Arc<Self>) {
+    pub(crate) fn request_wake(this: &Arc<Self>) {
         let mut queue = this.queue.lock();
         if !queue.sealed {
             queue.wake_requested = true;

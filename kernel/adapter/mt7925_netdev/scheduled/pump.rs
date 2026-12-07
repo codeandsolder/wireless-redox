@@ -17,7 +17,7 @@ use kernel::{
 };
 use wireless_cfg80211::{
     dispatch::{self, Operation, Target, operations::ControlFrame},
-    endpoint::Activation,
+    endpoint::{Activation, RetryWhen},
     inventory::{ProfileSource, Registry, WiphyId},
     regulatory as rf,
     runtime::{
@@ -854,7 +854,7 @@ where
             }
             Err(rejected) if rejected.reason == dispatch::Error::NO_SPACE => {
                 // Retry the exact CPU allocation, not an already-mapped frame.
-                Submission::Retry(rejected.packet.into_host())
+                Submission::Retry(rejected.packet.into_host(), RetryWhen::Credit)
             }
             Err(_) => Submission::Dropped,
         }

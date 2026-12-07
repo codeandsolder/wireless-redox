@@ -390,6 +390,7 @@ pub(crate) struct Datapath<R> {
     statuses: Statuses,
     faulted: Option<Completed>,
     deadline_wake: Option<Arc<dyn Wake>>,
+    credit_wake: Option<Arc<dyn Wake>>,
 }
 
 impl<R: rf::PolicyProvider> Datapath<R> {
@@ -423,6 +424,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             ).map_err(|error| Error::from_errno(error.linux()))?,
             faulted: None,
             deadline_wake: None,
+            credit_wake: None,
             // Transfer the original RF authority only after every fallible
             // allocation above has succeeded.
             rf: rf.take().ok_or(EINVAL)?,
@@ -450,6 +452,28 @@ impl<R: rf::PolicyProvider> Datapath<R> {
 
     pub(crate) fn wake_deadline(&self) {
         if let Some(wake) = &self.deadline_wake {
+            wake.kick();
+        }
+    }
+
+    /// Bind the original deferred capacity producer while hidden.
+    pub(crate) fn install_credit_wake(&mut self, wake: Arc<dyn Wake>) -> dispatch::Result<()> {
+        if self.credit_wake.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.credit_wake = Some(wake);
+        Ok(())
+    }
+
+    /// The caller drops this Arc outside Core after terminal producer join.
+    pub(crate) fn take_credit_wake(&mut self) -> Option<Arc<dyn Wake>> {
+        self.credit_wake.take()
+    }
+
+    /// Software cancellation/drain returns real shared packet slots even
+    /// without native DMA completion. Queue notification, never enter Core.
+    fn wake_credit(&self) {
+        if let Some(wake) = &self.credit_wake {
             wake.kick();
         }
     }
@@ -1487,14 +1511,18 @@ impl<R: rf::PolicyProvider> Datapath<R> {
                 .map_err(station::mac_error)?
             {
                 let (packet, terminal) = packet.retire();
-                return Ok(Some(self.join_completed(Completed {
+                let joined = self.join_completed(Completed {
                     packet: Frame {
                         packet,
                         evidence: Retirement::NeverVisible,
                     },
                     terminal,
                     acked: false,
-                })));
+                });
+                if !matches!(joined, Joined::Fault) {
+                    self.wake_credit();
+                }
+                return Ok(Some(joined));
             }
         }
         Ok(None)
@@ -1711,14 +1739,18 @@ where
             .map_err(|_| EIO)?
             .ok_or(EIO)?;
         let (packet, terminal) = packet.retire();
-        match self.join_completed(Completed {
+        let joined = self.join_completed(Completed {
             packet: Frame {
                 packet,
                 evidence: Retirement::NeverVisible,
             },
             terminal,
             acked: false,
-        }) {
+        });
+        if !matches!(joined, Joined::Fault) {
+            self.wake_credit();
+        }
+        match joined {
             Joined::Release(completed) => Ok(Some(completed.packet.packet)),
             Joined::Status => Ok(None),
             Joined::Management(..) | Joined::Fault => Err(EIO),

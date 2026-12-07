@@ -17,7 +17,7 @@ use kernel::{
     sync::{Arc, ArcBorrow, Mutex, lock::Lock},
     workqueue::{self, DelayedWork, WorkItem},
 };
-use wireless_cfg80211::endpoint::{self, Activation, Queue, Rejected};
+use wireless_cfg80211::endpoint::{self, Activation, Queue, Rejected, RetryWhen};
 
 use super::{
     host_skb::HostSkb,
@@ -69,7 +69,7 @@ impl Device {
 pub(crate) enum Submission {
     Accepted,
     Dropped,
-    Retry(HostSkb),
+    Retry(HostSkb, RetryWhen),
 }
 
 /// Process-context native TX submission. Accepted means the original packet
@@ -327,7 +327,9 @@ impl<C: Transmit> Endpoint<C> {
                 }
                 // Queue while the same lock excludes closure. The Arc
                 // work trampoline consumes exactly the queued reference.
-                let _ = workqueue::system().enqueue_delayed(Arc::from(this), 0);
+                if state.queue.ready() {
+                    let _ = workqueue::system().enqueue_delayed(Arc::from(this), 0);
+                }
                 true
             }
             Err(Rejected::Full(packet)) => {
@@ -344,6 +346,15 @@ impl<C: Transmit> Endpoint<C> {
                 drop(packet);
                 true
             }
+        }
+    }
+
+    /// A shared scheduler slot has returned. Queue work only if this
+    /// original active FIFO was waiting, under the same lock as close.
+    pub(crate) fn credit(this: &Arc<Self>) {
+        let mut state = this.state.lock();
+        if state.queue.credit() {
+            let _ = workqueue::system().enqueue_delayed(this.clone(), 0);
         }
     }
 
@@ -464,10 +475,10 @@ impl<C: Transmit> WorkItem for Endpoint<C> {
             let (activation, packet) = packet.into_parts();
             let bytes = packet.len();
             match this.tx.submit(activation, packet) {
-                Submission::Retry(packet) => {
+                Submission::Retry(packet, when) => {
                     let result = {
                         let mut state = this.state.lock();
-                        let result = state.queue.retry(ticket, packet);
+                        let result = state.queue.retry(ticket, packet, when);
                         if let Err(error) = &result
                             && error.reason != endpoint::Error::State
                         {
@@ -475,10 +486,12 @@ impl<C: Transmit> WorkItem for Endpoint<C> {
                             dev.carrier(false);
                         }
                         dev.queue(state.queue.writable());
-                        if result.is_ok() {
-                            // Move any raced pending work to a bounded
-                            // retry deadline; no immediate busy loop.
-                            reschedule(this.clone(), 1);
+                        if result.is_ok() && state.queue.ready() {
+                            // A credit event racing the original dispatch
+                            // makes the FIFO runnable now. The isolated
+                            // direct-producer diagnostic has no event source.
+                            let delay = if when == RetryWhen::Credit { 0 } else { 1 };
+                            reschedule(this.clone(), delay);
                         }
                         result
                     };
@@ -506,7 +519,7 @@ impl<C: Transmit> WorkItem for Endpoint<C> {
             }
         }
         let state = this.state.lock();
-        if state.queue.active().is_some() && state.queue.pending() != 0 {
+        if state.queue.ready() {
             let _ = workqueue::system().enqueue_delayed(this.clone(), 0);
         }
     }
