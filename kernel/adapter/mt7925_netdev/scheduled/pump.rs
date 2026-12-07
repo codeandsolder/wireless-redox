@@ -639,7 +639,10 @@ where
         receipts: &mut KVVec<station::Publication>,
     ) -> Pass {
         let capacity = match live.netdev_capacity() {
-            Ok(0) => return Pass::Retry,
+            // Physical capacity returns through the original descriptor/
+            // token reclaim callback. A concurrent credit wake records
+            // requested under state even if this pass is still running.
+            Ok(0) => return Pass::Idle,
             Ok(capacity) => capacity,
             Err(error) if error == EIO => return Pass::Fault,
             Err(_) => return Pass::Idle,
@@ -791,8 +794,10 @@ where
         state.armed = false;
         if !state.closed && !state.failed && (state.requested || result != Pass::Idle) {
             state.armed = true;
-            let delay = if result == Pass::Retry { 1 } else { 0 };
-            reschedule(this.clone(), delay);
+            // Retry here means virtual airtime debt, not an external
+            // event. The scheduler advanced its credit epoch; another
+            // bounded pass can progress without waiting for wall time.
+            reschedule(this.clone(), 0);
         }
     }
 }

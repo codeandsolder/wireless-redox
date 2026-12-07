@@ -253,6 +253,7 @@ static BIND_TERMINAL: fn(
     WiphyId,
     super::genl::Publisher,
     fn(&mut CompositeFrontend) -> dispatch::Result<&mut Shared>,
+    fn(&SharedCore, WiphyId, Epoch),
 ) -> wireless_cfg80211::dispatch::Result<()> = CoreSink::bind;
 #[used]
 static DETACH_TERMINAL: fn(&CoreSink) -> wireless_cfg80211::dispatch::Result<()> = CoreSink::detach;
