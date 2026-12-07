@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use std::num::NonZeroU64;
-use wireless_ieee80211::frame::Frame;
 use wireless_mac80211::rx_fragments::{
     Domain, FRAGMENTS, Progress, Set, Stored,
-    raw::{Cipher, Context, Error, Key, michael_mic},
+    raw::{Cipher, Context, Error, Key},
 };
 
 const DOMAIN: Domain = Domain {
@@ -106,12 +105,9 @@ fn all_supported_layouts_preserve_only_first_iv_and_final_trailer() -> Result<()
 fn michael_mic_can_cross_every_fragment_boundary() -> Result<(), String> {
     let ctx = context(Cipher::TkipMichael);
     let payload = b"eleven-byte payload";
-    let header = frame(ctx.cipher, 0, true, b"");
-    let mic = check(michael_mic(
-        TEST_MIC,
-        check(Frame::parse(&header))?,
-        wireless_ieee80211::scatter::Span::linear(payload),
-    ))?;
+    // IEEE 802.11i Annex H.2, independently evaluated over DA, SA,
+    // priority 7, three zero octets and the payload.
+    let mic = 0x8d87_2799_b451_a460u64.to_be_bytes();
     let mut combined = payload.to_vec();
     combined.extend_from_slice(&mic);
     for split in 1..combined.len() {

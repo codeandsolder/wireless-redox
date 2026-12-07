@@ -181,6 +181,13 @@ fn all_four_suites_and_both_key_classes_authenticate_exact_transcripts() -> Test
                     Some(pn(IPN - 1)?)
                 );
             }
+            let mut tampered_body = bytes;
+            tampered_body[if beacon { 32 } else { 24 }] ^= 1;
+            assert!(bip::verify(&mut rx, BINDING, &tampered_body[..total], &mut crypto).is_err());
+            assert_eq!(
+                check(rx.floor(receive, Traffic::Management))?,
+                Some(pn(IPN - 1)?)
+            );
             let (stripped, proof) =
                 check(bip::verify(&mut rx, BINDING, &bytes[..total], &mut crypto))?;
             assert_eq!(stripped, &bytes[..length]);
@@ -193,7 +200,7 @@ fn all_four_suites_and_both_key_classes_authenticate_exact_transcripts() -> Test
                 bip::verify(&mut rx, BINDING, &bytes[..total], &mut crypto).err(),
                 Some(Error::Key(wireless_mac80211::rx_security::Error::Replay))
             );
-            assert_eq!(crypto.calls, 4);
+            assert_eq!(crypto.calls, 5);
         }
     }
     Ok(())
