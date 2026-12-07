@@ -7,6 +7,8 @@
 #        MAKE_COMMAND [original target kernel arguments...]
 #        wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH
 #        wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH
+#        wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK
+#            REBUILT_APK IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH
 set -eu
 
 # Use the actual Wave7 OpenWrt checkout's authoritative diagnostic APK
@@ -16,16 +18,18 @@ wave7_preflight() (
     phase=$1
     shift
     case "$phase:$#" in
-        diagnostic:4|complete:6) ;;
+        diagnostic:4|complete:6|production:12) ;;
         *) echo "usage: $0 wave7-diagnostic-package OPENWRT KERNEL DIAGNOSTIC_APK SCRATCH" >&2
            echo "       $0 wave7-package OPENWRT KERNEL DIAGNOSTIC_APK WPAD_APK COMMON_APK SCRATCH" >&2
+           echo "       $0 wave7-production-package OPENWRT KERNEL PRODUCTION_APK WPAD_APK COMMON_APK REBUILT_APK IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
            exit 2 ;;
     esac
+    scripts=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
     tree=$(realpath "$1")
     kernel=$(realpath "$2")
-    diagnostic=$(realpath "$3")
+    wireless_apk=$(realpath "$3")
     shift 3
-    if [ "$phase" = complete ]; then
+    if [ "$phase" != diagnostic ]; then
         wpad=$(realpath "$1")
         common=$(realpath "$2")
         shift 2
@@ -33,13 +37,22 @@ wave7_preflight() (
             echo "ordinary wpad and hostapd-common APKs required" >&2; exit 1;
         }
     fi
+    if [ "$phase" = production ]; then
+        rebuilt=$(realpath "$1")
+        image_root=$(realpath "$2")
+        archive=$(realpath "$3")
+        source_revision=$4
+        module=$5
+        layout=$6
+        shift 6
+    fi
     scratch=$(realpath "$1")
     cd "$tree"
     config="$tree/.config"
     apk="$tree/staging_dir/host/bin/apk"
     verifier="$tree/scripts/wave7/host/verify-native-wireless-package.sh"
-    test -x "$apk" && test -x "$verifier"
-    test -s "$diagnostic"
+    test -x "$apk"
+    test -s "$wireless_apk"
     work=$(mktemp -d "$scratch/native-wave7-preflight.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 1' HUP INT TERM
@@ -69,11 +82,17 @@ wave7_preflight() (
     printf 'OpenWrt revision: '
     revision=$(git rev-parse HEAD)
     printf '%s\n' "$revision"
-    sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" "$diagnostic" > "$work/inputs.sha256"
-    if [ "$phase" = complete ]; then
+    sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" "$wireless_apk" > "$work/inputs.sha256"
+    if [ "$phase" != diagnostic ]; then
         sha256sum "$wpad" "$common" "$tree/tmp/.packageinfo" >> "$work/inputs.sha256"
     fi
-    "$verifier" "$config" "$kernel" "$diagnostic" "$apk" "$work"
+    if [ "$phase" = production ]; then
+        "$scripts/wave7-production-package.sh" "$tree" "$kernel" "$wireless_apk" \
+            "$rebuilt" "$image_root" "$archive" "$source_revision" "$module" "$layout" "$work"
+    else
+        test -x "$verifier"
+        "$verifier" "$config" "$kernel" "$wireless_apk" "$apk" "$work"
+    fi
     if [ "$phase" = diagnostic ]; then
         test "$(git rev-parse HEAD)" = "$revision"
         sha256sum -c "$work/inputs.sha256"
@@ -166,6 +185,17 @@ wave7_preflight() (
     for package in "$wpad" "$common"; do
         cmp -s "$package" "$work/repo/${package##*/}"
     done
+    if [ "$phase" = production ]; then
+        cmp -s "$wireless_apk" "$work/repo/${wireless_apk##*/}"
+        cmp -s "$binary" "$image_root/usr/sbin/wpad"
+        for applet in hostapd wpa_supplicant; do
+            test "$(readlink "$image_root/usr/sbin/$applet")" = wpad
+        done
+        for package in wpad-basic-mbedtls hostapd-common; do
+            "$apk" --root "$image_root" --arch "$arch" --network=no --logfile=no \
+                --repositories-file /dev/null info -e "$package=$version" >/dev/null
+        done
+    fi
     (
         cd "$work/repo"
         "$apk" --allow-untrusted mkndx --output packages.adb ./*.apk
@@ -182,18 +212,22 @@ wave7_preflight() (
     # QEMU -L alone can fall back to host /lib when a target library
     # resides in /usr/lib. Invoke the installed target loader with the
     # exact extracted search paths and check its actual resolution.
-    loader="$work/root/lib/ld-musl-aarch64.so.1"
+    runtime_root="$work/root"
+    if [ "$phase" = production ]; then
+        runtime_root="$image_root"
+    fi
+    loader="$runtime_root/lib/ld-musl-aarch64.so.1"
     test -x "$loader"
     target_applet() {
-        qemu-aarch64 -L "$work/root" "$loader" \
-            --library-path "$work/root/lib:$work/root/usr/lib" \
-            "$work/root/usr/sbin/$1" "${2:-}"
+        qemu-aarch64 -L "$runtime_root" "$loader" \
+            --library-path "$runtime_root/lib:$runtime_root/usr/lib" \
+            "$runtime_root/usr/sbin/$1" "${2:-}"
     }
-    qemu-aarch64 -L "$work/root" "$loader" --list \
-        --library-path "$work/root/lib:$work/root/usr/lib" \
-        "$work/root/usr/sbin/wpad" > "$work/loader.list"
+    qemu-aarch64 -L "$runtime_root" "$loader" --list \
+        --library-path "$runtime_root/lib:$runtime_root/usr/lib" \
+        "$runtime_root/usr/sbin/wpad" > "$work/loader.list"
     cat "$work/loader.list"
-    awk -v root="$work/root/" '
+    awk -v root="$runtime_root/" '
         # musl is also libc; the explicitly invoked loader reports
         # itself using the original executable PT_INTERP spelling.
         $1=="libc.so" && $2=="=>" && $3=="/lib/ld-musl-aarch64.so.1" { next }
@@ -225,12 +259,17 @@ wave7_preflight() (
     sha256sum -c "$work/repository.sha256" >/dev/null
     test "$(git rev-parse HEAD)" = "$revision"
     sha256sum -c "$work/inputs.sha256"
-    printf '%s\n' 'WAVE7 PACKAGE ARTIFACT PREFLIGHT PASS (diagnostic and userspace artifacts; no physical RF test)'
+    if [ "$phase" = production ]; then
+        printf '%s\n' 'WAVE7 PRODUCTION PACKAGE AND USERSPACE PASS (no physical RF test)'
+    else
+        printf '%s\n' 'WAVE7 PACKAGE ARTIFACT PREFLIGHT PASS (diagnostic and userspace artifacts; no physical RF test)'
+    fi
 )
 
 case "${1:-}" in
     wave7-diagnostic-package) shift; wave7_preflight diagnostic "$@"; exit ;;
     wave7-package) shift; wave7_preflight complete "$@"; exit ;;
+    wave7-production-package) shift; wave7_preflight production "$@"; exit ;;
 esac
 mode=${1:?object, modules or genl-modules}
 case "$mode" in object|modules|genl-modules) ;; *) exit 2 ;; esac
