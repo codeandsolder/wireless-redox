@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 wireless-ieee80211 = { path = "../ieee80211" }
 wireless-mac80211 = { path = "../mac80211" }
+wireless-cfg80211 = { path = "../cfg80211" }
 
 [lints]
 workspace = true
