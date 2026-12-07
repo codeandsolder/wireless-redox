@@ -5,13 +5,15 @@
 //! The shared TTLM authority validates and resolves every advertised map and
 //! clock transition. This module does not own TX, BA, beacon or RF admission.
 
+use core::num::NonZeroU16;
+
 use crate::{
     transport::VifTarget,
     wmi::{Message, Tag},
 };
 use wireless_mac80211::tid_link::{
     self, Advertisement, Authority, BssTime, Direction, Element, Link, Links, Mapping, Revision,
-    TIDS, TimeWindow, Width,
+    TimeWindow, Width,
 };
 
 /// AP VDEV mapping command, distinct from the peer mapping command.
@@ -59,17 +61,41 @@ pub struct Binding {
     pub ieee: u8,
     /// Original BSS TSF clock and link incarnation.
     pub link: Link,
-    /// Firmware hardware link selector for map words.
+    /// Firmware hardware link selector for map words and disable bits.
     pub hardware: u8,
-    /// Independently qualified firmware disabled-bitmap selector.
-    ///
-    /// Do not infer this internal radio-index bit from the IEEE or hardware
-    /// link number. The platform owner must qualify the complete bitmap
-    /// namespace, including the firmware's cross-radio forwarding.
-    pub disable_bit: u8,
+    /// Independently qualified timer origins for this firmware route.
+    pub timing: Timing,
     /// Independently correlated raw firmware switch-TSF token for this
     /// transaction and route. Absent for untimed updates.
     pub switch_token: Option<u32>,
+}
+
+/// Qualified origin and cadence of the firmware expected-duration counter.
+///
+/// The origin is one interval before the first decrement, expressed in the
+/// shared deadline's BSS TSF domain. Firmware subtracts an entire beacon
+/// interval and expires only at zero, not on underflow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DurationClock {
+    /// Effective countdown origin in the shared deadline clock.
+    pub origin: BssTime,
+    /// Firmware decrement per beacon in TU, from the actual VDEV.
+    pub interval: NonZeroU16,
+}
+
+/// Original firmware timer initialization and countdown correlation.
+///
+/// These are qualified projections for the original route, not guesses from
+/// command submission or a beacon reception timestamp. The platform owner
+/// must verify the assumptions against actual firmware observations.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Timing {
+    /// Actual switch timer initialization TSF, in the shared deadline clock.
+    pub switch_origin: Option<BssTime>,
+    /// Current mapping duration countdown.
+    pub current_duration: Option<DurationClock>,
+    /// Planned mapping duration countdown after promotion.
+    pub planned_duration: Option<DurationClock>,
 }
 
 /// Exact qualified firmware schema. Both use 52-byte records, but the
@@ -116,6 +142,14 @@ struct Plan<'a> {
     after: Advertisement,
     mask: u16,
     disables: Disables,
+    timers: Timers,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Timers {
+    switch: Option<u32>,
+    current: Option<u32>,
+    planned: Option<u32>,
 }
 
 fn bit(number: u8) -> Result<u16, Error> {
@@ -130,23 +164,16 @@ fn topology(request: Request<'_>, snapshot: &Advertisement) -> Result<(u16, Disa
     let mut hardware = 0;
     let mut current_disabled = 0;
     let mut planned_disabled = 0;
-    let mut disable_bits = 0;
     let mut source = false;
     for (index, route) in request.bindings.iter().enumerate() {
         // Both stock PD parsers narrow every IEEE/hardware map to a byte.
-        if route.ieee >= 8
-            || route.hardware >= 8
-            || route.disable_bit >= 16
-            || route.vif.vdev > u32::from(u8::MAX)
-        {
+        if route.ieee >= 8 || route.hardware >= 8 || route.vif.vdev > u32::from(u8::MAX) {
             return Err(Error::Geometry);
         }
         let i = bit(route.ieee)?;
         let h = bit(route.hardware)?;
-        let d = bit(route.disable_bit)?;
         if ieee & i != 0
             || hardware & h != 0
-            || disable_bits & d != 0
             || request.bindings[..index].iter().any(|other| {
                 other.vif.radio.boot == route.vif.radio.boot && other.vif.vdev == route.vif.vdev
             })
@@ -159,12 +186,11 @@ fn topology(request: Request<'_>, snapshot: &Advertisement) -> Result<(u16, Disa
         }
         ieee |= i;
         hardware |= h;
-        disable_bits |= d;
         if request.disables.current & i != 0 {
-            current_disabled |= d;
+            current_disabled |= h;
         }
         if request.disables.planned.is_some_and(|mask| mask & i != 0) {
-            planned_disabled |= d;
+            planned_disabled |= h;
         }
         source |= route.vif == request.target;
     }
@@ -226,12 +252,14 @@ impl<'a> Plan<'a> {
                 return Err(Error::Geometry);
             }
         }
+        let timers = qualified_timers(request.bindings, &after)?;
         Ok(Self {
             request,
             before: authority.revision(),
             after,
             mask,
             disables,
+            timers,
         })
     }
 
@@ -249,93 +277,99 @@ impl<'a> Plan<'a> {
         })
     }
 
-    fn normalized_records(&self) -> Result<[Option<Element>; 2], Error> {
-        let mut records = [None; 2];
-        if self.request.elements.is_empty() {
-            push_record(
-                &mut records,
-                element(Direction::Both, Mapping::Default, None)?,
-            )?;
-            return Ok(records);
-        }
-
-        // A future-only shared update inherits the current map. The target
-        // replaces its whole two-record inventory, so retain that map in a
-        // synthetic current record if it is not the timeless setup default.
+    fn normalized_records(&self) -> Result<[Option<Record>; 2], Error> {
         let current = self.after.current;
-        let has_current = self.request.elements.iter().any(|e| e.switch().is_none());
-        if !has_current
-            && (self.after.expiry.is_some()
+        let mut records = [None; 2];
+        if let Some(planned) = self.after.planned {
+            let has_current = self.after.expiry.is_some()
                 || !self.is_default(current)
-                || self.disables.current != 0)
-        {
-            let duration = self
-                .after
-                .expiry
-                .map(|expiry| remaining_duration(self.request.beacon, expiry))
-                .transpose()?;
-            let mapping = if self.is_default(current) {
-                Mapping::Default
+                || self.disables.current != 0;
+            let next = self.phase_record(
+                planned.links,
+                self.timers.switch,
+                self.timers.planned,
+                self.disables.planned.ok_or(Error::Geometry)?,
+            )?;
+            if has_current {
+                // Both firmware revisions consume the first record's timers,
+                // promoting the second on duration expiry. A timeless current
+                // map or one expiring after the switch would strand the latter.
+                let expiry = self.after.expiry.ok_or(Error::Geometry)?;
+                if earlier(planned.switch, expiry)? {
+                    return Err(Error::Geometry);
+                }
+                records[0] = Some(self.phase_record(
+                    current,
+                    None,
+                    self.timers.current,
+                    self.disables.current,
+                )?);
+                records[1] = Some(next);
             } else {
-                Mapping::Explicit([None; TIDS])
-            };
-            let current = element(Direction::Both, mapping, duration)?;
-            self.append(&mut records, current)?;
-        }
-        for element in self
-            .request
-            .elements
-            .iter()
-            .filter(|e| e.switch().is_none())
-            .chain(
-                self.request
-                    .elements
-                    .iter()
-                    .filter(|e| e.switch().is_some()),
-            )
-        {
-            self.append(&mut records, *element)?;
+                records[0] = Some(next);
+            }
+        } else {
+            records[0] = Some(self.phase_record(
+                current,
+                None,
+                self.timers.current,
+                self.disables.current,
+            )?);
         }
         Ok(records)
     }
 
+    fn direction_default(&self, links: Links, direction: Direction) -> bool {
+        (0..8).all(|tid| links.mask(direction, tid) == Some(self.mask))
+    }
+
     fn is_default(&self, links: Links) -> bool {
-        (0..8).all(|tid| links.mask(Direction::Both, tid) == Some(self.mask))
+        self.direction_default(links, Direction::Both)
     }
 
-    fn links(&self, element: Element) -> Result<Links, Error> {
-        if element.switch().is_some() {
-            Ok(self.after.planned.ok_or(Error::State)?.links)
+    fn phase_record(
+        &self,
+        links: Links,
+        switch: Option<u32>,
+        duration: Option<u32>,
+        disabled: u16,
+    ) -> Result<Record, Error> {
+        let down_default = self.direction_default(links, Direction::Downlink);
+        let up_default = self.direction_default(links, Direction::Uplink);
+        let default = down_default && up_default;
+        let same = (0..8)
+            .all(|tid| links.mask(Direction::Downlink, tid) == links.mask(Direction::Uplink, tid));
+        // The two records are phases, not two independent simultaneous
+        // directional maps. Preserve the full logical projection in one.
+        let direction = if same {
+            Direction::Both
+        } else if up_default {
+            Direction::Downlink
+        } else if down_default {
+            Direction::Uplink
         } else {
-            Ok(self.after.current)
-        }
-    }
-
-    fn append(&self, records: &mut [Option<Element>; 2], element: Element) -> Result<(), Error> {
-        let links = self.links(element)?;
-        // A sparse bidirectional future element may inherit different
-        // directions. Expand to two records only if the stock inventory fits.
-        if element.direction() == Direction::Both
-            && element.mapping() != Mapping::Default
-            && (0..8).any(|tid| {
-                links.mask(Direction::Downlink, tid) != links.mask(Direction::Uplink, tid)
-            })
-        {
-            for direction in [Direction::Downlink, Direction::Uplink] {
-                let split = Element::new(
-                    direction,
-                    element.mapping(),
-                    element.width(),
-                    element.switch(),
-                    element.duration(),
-                )
-                .map_err(|_| Error::Geometry)?;
-                push_record(records, split)?;
-            }
+            return Err(Error::Geometry);
+        };
+        let mut elements = self
+            .request
+            .elements
+            .iter()
+            .filter(|e| e.switch().is_some() == switch.is_some())
+            .peekable();
+        let width = if elements.peek().is_some() && elements.all(|e| e.width() == Width::One) {
+            Width::One
         } else {
-            push_record(records, element)?;
-        }
-        Ok(())
+            Width::Two
+        };
+        Ok(Record {
+            direction,
+            default,
+            width,
+            links,
+            switch,
+            duration,
+            disabled,
+        })
     }
 
     fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
@@ -352,7 +386,7 @@ impl<'a> Plan<'a> {
             // A fixed bitmap applies equally to every emitted record.
             let mut selected = None;
             for record in records.iter().flatten() {
-                let disabled = self.disabled(*record)?;
+                let disabled = record.disabled;
                 if selected.is_some_and(|previous| previous != disabled) {
                     return Err(Error::Geometry);
                 }
@@ -369,12 +403,8 @@ impl<'a> Plan<'a> {
             20,
             0x0012_0000 | u32::try_from(RECORD * count).map_err(|_| Error::Geometry)?,
         );
-        for (index, element) in records.into_iter().flatten().enumerate() {
-            self.record(
-                element,
-                self.links(element)?,
-                &mut storage[FIXED + index * RECORD..][..RECORD],
-            )?;
+        for (index, record) in records.into_iter().flatten().enumerate() {
+            self.record(record, &mut storage[FIXED + index * RECORD..][..RECORD])?;
         }
         out.get_mut(..size)
             .ok_or(Error::Geometry)?
@@ -382,32 +412,24 @@ impl<'a> Plan<'a> {
         Ok(size)
     }
 
-    fn disabled(&self, record: Element) -> Result<u16, Error> {
-        if record.switch().is_some() {
-            self.disables.planned.ok_or(Error::Geometry)
-        } else {
-            Ok(self.disables.current)
-        }
-    }
-
-    fn record(&self, element: Element, links: Links, out: &mut [u8]) -> Result<(), Error> {
-        let default = element.mapping() == Mapping::Default;
-        let direction = element.direction();
-        let mut control = match direction {
+    fn record(&self, record: Record, out: &mut [u8]) -> Result<(), Error> {
+        let mut control = match record.direction {
             Direction::Downlink => 0,
             Direction::Uplink => 1,
             Direction::Both => 2,
         };
-        control |= u32::from(default) << 2;
-        control |= u32::from(element.switch().is_some()) << 3;
-        control |= u32::from(element.duration().is_some()) << 4;
-        control |= u32::from(element.width() == Width::One) << 5;
-        if !default {
-            // The recovered host always emits all eight maps. Resolve sparse
-            // input through the shared authority rather than treating holes as zero.
+        control |= u32::from(record.default) << 2;
+        control |= u32::from(record.switch.is_some()) << 3;
+        control |= u32::from(record.duration.is_some()) << 4;
+        control |= u32::from(record.width == Width::One) << 5;
+        if !record.default {
+            // Materialize sparse/inherited maps through the shared authority.
             control |= 0xff00;
             for tid in 0..8u8 {
-                let ieee = links.mask(direction, tid).ok_or(Error::Geometry)?;
+                let ieee = record
+                    .links
+                    .mask(record.direction, tid)
+                    .ok_or(Error::Geometry)?;
                 let hardware = self.hardware(ieee)?;
                 let at = usize::from(tid) * 2;
                 out[16 + at..18 + at].copy_from_slice(&ieee.to_le_bytes());
@@ -416,29 +438,78 @@ impl<'a> Plan<'a> {
         }
         put(out, 0, 0x0474_0030);
         put(out, 4, control);
-        put(out, 8, u32::from(element.switch().unwrap_or(0)));
-        put(out, 12, element.duration().unwrap_or(0));
+        put(out, 8, record.switch.unwrap_or(0));
+        put(out, 12, record.duration.unwrap_or(0));
         if self.request.schema == Schema::Wbe14 {
-            put(out, 48, u32::from(self.disabled(element)?));
+            put(out, 48, u32::from(record.disabled));
         }
         Ok(())
     }
 }
 
-fn element(
+#[derive(Clone, Copy)]
+struct Record {
     direction: Direction,
-    mapping: Mapping,
+    default: bool,
+    width: Width,
+    links: Links,
+    switch: Option<u32>,
     duration: Option<u32>,
-) -> Result<Element, Error> {
-    Element::new(direction, mapping, Width::Two, None, duration).map_err(|_| Error::Geometry)
+    disabled: u16,
 }
 
-fn push_record(records: &mut [Option<Element>; 2], record: Element) -> Result<(), Error> {
-    *records
-        .iter_mut()
-        .find(|slot| slot.is_none())
-        .ok_or(Error::Geometry)? = Some(record);
-    Ok(())
+fn qualified_timers(bindings: &[Binding], snapshot: &Advertisement) -> Result<Timers, Error> {
+    let mut selected = None;
+    for route in bindings {
+        let switch = snapshot
+            .planned
+            .map(|planned| {
+                // The on-air field is a partial absolute TSF. Both firmware
+                // implementations instead add this WMI word * 1024 to local TSF.
+                let origin = route.timing.switch_origin.ok_or(Error::Evidence)?;
+                let delay = remaining_duration(origin, planned.switch)?;
+                if delay > u32::from(u16::MAX) {
+                    return Err(Error::Geometry);
+                }
+                Ok(delay)
+            })
+            .transpose()?;
+        let current = duration_counter(snapshot.expiry, route.timing.current_duration)?;
+        let planned = duration_counter(
+            snapshot.planned.and_then(|plan| plan.expiry),
+            route.timing.planned_duration,
+        )?;
+        let timers = Timers {
+            switch,
+            current,
+            planned,
+        };
+        // One command is forwarded to all radios; it cannot encode distinct
+        // delays for each local timer. Do not silently skew a shared deadline.
+        if selected.is_some_and(|previous| previous != timers) {
+            return Err(Error::Evidence);
+        }
+        selected = Some(timers);
+    }
+    selected.ok_or(Error::Geometry)
+}
+
+fn duration_counter(
+    deadline: Option<BssTime>,
+    clock: Option<DurationClock>,
+) -> Result<Option<u32>, Error> {
+    deadline
+        .map(|deadline| {
+            let clock = clock.ok_or(Error::Evidence)?;
+            let duration = remaining_duration(clock.origin, deadline)?;
+            // The observed firmware subtracts the beacon interval and tests
+            // equality to zero. A fractional/zero countdown could underflow.
+            if duration == 0 || !duration.is_multiple_of(u32::from(clock.interval.get())) {
+                return Err(Error::Geometry);
+            }
+            Ok(duration)
+        })
+        .transpose()
 }
 
 fn remaining_duration(beacon: BssTime, expiry: BssTime) -> Result<u32, Error> {
@@ -533,11 +604,38 @@ impl Report {
     }
 }
 
-/// Observed progress on one original route. Bit flags are internal to the owner.
+/// Qualified timer observation.
+///
+/// Expected-duration expiry has no firmware TSF or transaction serial;
+/// the original ingress/timing owner must
+/// independently associate it with the exact logical expiry phase.
+/// Ordered non-repeating ingress can establish this when phase is unique.
+/// Ambiguous or replayed events cannot be assigned a fresh deadline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Observation {
+    /// Switch-time report or switch timer expiry, with original raw token.
+    Switch(Report),
+    /// Duration-expiry report with externally qualified original deadline.
+    Expiry {
+        /// Original firmware report, with its zero TSF field.
+        report: Report,
+        /// Original logical expiry phase, not the arrival time of the event.
+        deadline: BssTime,
+    },
+}
+
+// Observed progress on one original route.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SwitchProgress {
+    #[default]
+    Waiting,
+    Announced,
+    Switched,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Evidence {
-    announced: bool,
-    switched: bool,
+    switch: SwitchProgress,
     current_expired: bool,
     future_expired: bool,
 }
@@ -564,7 +662,7 @@ fn earlier(a: BssTime, b: BssTime) -> Result<bool, Error> {
 impl Pending<'_> {
     fn current_expiry_expected(&self) -> Result<bool, Error> {
         match (self.plan.after.expiry, self.plan.after.planned) {
-            (Some(expiry), Some(future)) => earlier(expiry, future.switch),
+            (Some(expiry), Some(future)) => earlier(future.switch, expiry).map(|later| !later),
             (Some(_), None) => Ok(true),
             _ => Ok(false),
         }
@@ -665,8 +763,15 @@ impl<'a> Slot<'a> {
         &mut self,
         authority: &Authority,
         ingress: Binding,
-        report: Report,
+        observation: Observation,
     ) -> Result<(), Error> {
+        let (report, deadline) = match observation {
+            Observation::Switch(report) if report.status != Status::Expired => (report, None),
+            Observation::Expiry { report, deadline } if report.status == Status::Expired => {
+                (report, Some(deadline))
+            }
+            _ => return Err(Error::Evidence),
+        };
         let pending = self.pending.as_mut().ok_or(Error::State)?;
         pending.check(authority)?;
         let index = pending
@@ -687,14 +792,13 @@ impl<'a> Slot<'a> {
                 if future.is_none() || ingress.switch_token != Some(report.switch_tsf) {
                     return Err(Error::Evidence);
                 }
-                if report.status == Status::SwitchTime && !e.announced && !e.switched {
-                    e.announced = true;
+                if report.status == Status::SwitchTime && e.switch == SwitchProgress::Waiting {
+                    e.switch = SwitchProgress::Announced;
                 } else if report.status == Status::Switched
-                    && e.announced
-                    && !e.switched
+                    && e.switch == SwitchProgress::Announced
                     && (!old_expected || e.current_expired)
                 {
-                    e.switched = true;
+                    e.switch = SwitchProgress::Switched;
                 } else {
                     return Err(Error::State);
                 }
@@ -703,10 +807,14 @@ impl<'a> Slot<'a> {
                 if report.switch_tsf != 0 {
                     return Err(Error::Wire);
                 }
-                if !e.switched && old_expected && !e.current_expired {
+                if e.switch != SwitchProgress::Switched
+                    && old_expected
+                    && !e.current_expired
+                    && pending.plan.after.expiry == deadline
+                {
                     e.current_expired = true;
-                } else if e.switched
-                    && future.is_some_and(|f| f.expiry.is_some())
+                } else if e.switch == SwitchProgress::Switched
+                    && future.is_some_and(|f| f.expiry == deadline)
                     && !e.future_expired
                 {
                     e.future_expired = true;
@@ -735,7 +843,7 @@ impl<'a> Slot<'a> {
         let after = authority.preview_advance(before.revision, times)?;
         if let Some(future) = before.planned {
             if after.planned.is_none() {
-                if !pending.all(|e| e.announced && e.switched)
+                if !pending.all(|e| e.switch == SwitchProgress::Switched)
                     || (future.expiry.is_some()
                         && after.expiry.is_none()
                         && !pending.all(|e| e.future_expired))

@@ -4,7 +4,8 @@
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_ath12k::{
     broadcast_ttlm::{
-        self, Binding, Disables, Error, MAX_BYTES, Report, Request, Schema, Slot, Status,
+        self, Binding, Disables, DurationClock, Error, MAX_BYTES, Observation, Report, Request,
+        Schema, Slot, Status, Timing,
     },
     transport::{BootIdentity, Radio, VifTarget},
     wmi::Message,
@@ -30,7 +31,7 @@ const SECOND: u16 = 1 << 4;
 const SETUP: u16 = FIRST | SECOND;
 
 fn fixture(timed: bool) -> Test<(Authority, [Binding; 2])> {
-    let routes = [(1u8, 5u8, 3u8), (4, 2, 1)].map(|(ieee, hardware, disable_bit)| Binding {
+    let mut routes = [(1u8, 5u8), (4, 2)].map(|(ieee, hardware)| Binding {
         vif: VifTarget {
             radio: Radio {
                 boot: BootIdentity {
@@ -51,9 +52,23 @@ fn fixture(timed: bool) -> Test<(Authority, [Binding; 2])> {
             },
         },
         hardware,
-        disable_bit,
+        timing: Timing::default(),
         switch_token: timed.then_some(0x1234_5670 + u32::from(ieee)),
     });
+    let reference = routes[0];
+    for route in &mut routes {
+        route.timing = Timing {
+            switch_origin: timed.then_some(time(reference, 100)),
+            current_duration: Some(DurationClock {
+                origin: time(reference, 100),
+                interval: NonZeroU16::MIN,
+            }),
+            planned_duration: Some(DurationClock {
+                origin: time(reference, 110),
+                interval: NonZeroU16::MIN,
+            }),
+        };
+    }
     let mut links = [None; 15];
     for route in routes {
         links[usize::from(route.ieee)] = Some(route.link);
@@ -114,7 +129,7 @@ fn request<'a>(routes: &'a [Binding; 2], elements: &'a [Element]) -> Request<'a>
 }
 
 // Independently recovered stock command framing. These vectors deliberately
-// use distinct IEEE, hardware and disable-index namespaces, including the
+// use distinct IEEE and hardware namespaces, including the
 // same numeric VDEV on different physical firmware instances.
 #[test]
 fn exact_stock_command_and_disabled_bitmap() -> Test {
@@ -126,7 +141,7 @@ fn exact_stock_command_and_disabled_bitmap() -> Test {
     let original = a.advertisement();
     let len = check(broadcast_ttlm::encode(&a, req, &mut bytes))?;
     let expected: [u8; 76] = [
-        7, 0x80, 4, 0, 12, 0, 0x72, 4, 11, 0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0, 52, 0, 18, 0, 48, 0,
+        7, 0x80, 4, 0, 12, 0, 0x72, 4, 11, 0, 0, 0, 7, 0, 0, 0, 32, 0, 0, 0, 52, 0, 18, 0, 48, 0,
         0x74, 4, 2, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 16, 0, 16, 0, 16, 0, 16, 0, 16, 0,
         16, 0, 16, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 0, 0, 0, 0,
     ];
@@ -245,7 +260,7 @@ fn future_only_retains_current_and_materializes_inherited_tids() -> Test {
     );
     assert_eq!(
         &bytes[76..92],
-        &[48, 0, 0x74, 4, 0x1a, 0xff, 0, 0, 110, 0, 0, 0, 3, 0, 0, 0]
+        &[48, 0, 0x74, 4, 0x1a, 0xff, 0, 0, 10, 0, 0, 0, 3, 0, 0, 0]
     );
     assert_eq!(
         &bytes[92..108],
@@ -308,17 +323,24 @@ fn exact_event_layout_and_reserved_status_rejection() -> Test {
     Ok(())
 }
 
-const fn report(route: Binding, status: Status) -> Report {
-    Report {
+const fn report(route: Binding, status: Status) -> Observation {
+    Observation::Switch(Report {
         vdev: 7,
         status,
-        switch_tsf: match status {
-            Status::Expired => 0,
-            _ => match route.switch_token {
-                Some(token) => token,
-                None => 0,
-            },
+        switch_tsf: match route.switch_token {
+            Some(token) => token,
+            None => 0,
         },
+    })
+}
+const fn expired(deadline: BssTime) -> Observation {
+    Observation::Expiry {
+        report: Report {
+            vdev: 7,
+            status: Status::Expired,
+            switch_tsf: 0,
+        },
+        deadline,
     }
 }
 
@@ -375,11 +397,11 @@ fn timed_switch_and_expiry_require_all_original_routes_and_clock_proof() -> Test
     assert!(!slot.timers_complete(&a));
 
     let late = [TimeWindow::exact(time(routes[0], 113))];
-    check(slot.observe(&a, routes[1], report(routes[1], Status::Expired)))?;
+    check(slot.observe(&a, routes[1], expired(time(routes[0], 113))))?;
     let switched = a.advertisement();
     assert_eq!(slot.advance(&mut a, &late), Err(Error::Evidence));
     assert_eq!(a.advertisement(), switched);
-    check(slot.observe(&a, routes[0], report(routes[0], Status::Expired)))?;
+    check(slot.observe(&a, routes[0], expired(time(routes[0], 113))))?;
     check(slot.advance(&mut a, &late))?;
     assert_eq!(
         a.advertisement().current.mask(Direction::Both, 0),
@@ -387,7 +409,7 @@ fn timed_switch_and_expiry_require_all_original_routes_and_clock_proof() -> Test
     );
     assert!(slot.timers_complete(&a));
     assert_eq!(
-        slot.observe(&a, routes[0], report(routes[0], Status::Expired)),
+        slot.observe(&a, routes[0], expired(time(routes[0], 113))),
         Err(Error::State)
     );
     Ok(())
@@ -410,14 +432,18 @@ fn delayed_sample_crossing_two_deadlines_cannot_skip_expiry_evidence() -> Test {
             slot.observe(&a, route, report(route, Status::Switched)),
             Err(Error::State)
         );
-        check(slot.observe(&a, route, report(route, Status::Expired)))?;
+        check(slot.observe(&a, route, expired(time(routes[0], 105))))?;
         check(slot.observe(&a, route, report(route, Status::Switched)))?;
+        assert_eq!(
+            slot.observe(&a, route, expired(time(routes[0], 105))),
+            Err(Error::State)
+        );
     }
     let late = [TimeWindow::exact(time(routes[0], 114))];
     assert_eq!(slot.advance(&mut a, &late), Err(Error::Evidence));
     assert_eq!(a.advertisement(), before);
     for route in routes {
-        check(slot.observe(&a, route, report(route, Status::Expired)))?;
+        check(slot.observe(&a, route, expired(time(routes[0], 113))))?;
     }
     check(slot.advance(&mut a, &late))?;
     assert!(slot.timers_complete(&a));
@@ -497,7 +523,7 @@ fn shared_preview_does_not_change_live_owner() -> Test {
 fn wbe_per_record_disables_do_not_alias_stock_fixed_bitmap() -> Test {
     let (a, routes) = fixture(true)?;
     let elements = [
-        full(Direction::Both, FIRST, None, None)?,
+        full(Direction::Both, FIRST, None, Some(5))?,
         full(Direction::Both, SECOND, Some(110), Some(3))?,
     ];
     let mut req = request(&routes, &elements);
@@ -518,7 +544,7 @@ fn wbe_per_record_disables_do_not_alias_stock_fixed_bitmap() -> Test {
     assert_eq!(&bytes[16..24], &[0, 0, 0, 0, 104, 0, 18, 0]);
     assert_eq!(
         &bytes[24..40],
-        &[48, 0, 0x74, 4, 2, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        &[48, 0, 0x74, 4, 0x12, 0xff, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0]
     );
     assert_eq!(
         &bytes[40..56],
@@ -528,10 +554,10 @@ fn wbe_per_record_disables_do_not_alias_stock_fixed_bitmap() -> Test {
         &bytes[56..72],
         &[32, 0, 32, 0, 32, 0, 32, 0, 32, 0, 32, 0, 32, 0, 32, 0]
     );
-    assert_eq!(&bytes[72..76], &[2, 0, 0, 0]);
+    assert_eq!(&bytes[72..76], &[4, 0, 0, 0]);
     assert_eq!(
         &bytes[76..92],
-        &[48, 0, 0x74, 4, 0x1a, 0xff, 0, 0, 110, 0, 0, 0, 3, 0, 0, 0]
+        &[48, 0, 0x74, 4, 0x1a, 0xff, 0, 0, 10, 0, 0, 0, 3, 0, 0, 0]
     );
     assert_eq!(
         &bytes[92..108],
@@ -541,7 +567,7 @@ fn wbe_per_record_disables_do_not_alias_stock_fixed_bitmap() -> Test {
         &bytes[108..124],
         &[4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0]
     );
-    assert_eq!(&bytes[124..128], &[8, 0, 0, 0]);
+    assert_eq!(&bytes[124..128], &[32, 0, 0, 0]);
     Ok(())
 }
 
@@ -555,7 +581,7 @@ fn current_only_duration_and_current_expiry_before_switch() -> Test {
     let due = [TimeWindow::exact(time(routes[0], 105))];
     assert_eq!(slot.advance(&mut a, &due), Err(Error::Evidence));
     for route in routes {
-        check(slot.observe(&a, route, report(route, Status::Expired)))?;
+        check(slot.observe(&a, route, expired(time(routes[0], 105))))?;
     }
     check(slot.advance(&mut a, &due))?;
     assert!(slot.timers_complete(&a));
@@ -573,7 +599,7 @@ fn current_only_duration_and_current_expiry_before_switch() -> Test {
     check(slot.begin(&a, request(&routes, &elements), &mut [0; MAX_BYTES]))?;
     check(slot.published(&mut a))?;
     for route in routes {
-        check(slot.observe(&a, route, report(route, Status::Expired)))?;
+        check(slot.observe(&a, route, expired(time(routes[0], 105))))?;
     }
     check(slot.advance(&mut a, &due))?;
     assert_eq!(
@@ -591,5 +617,128 @@ fn current_only_duration_and_current_expiry_before_switch() -> Test {
         a.advertisement().current.mask(Direction::Both, 0),
         Some(SECOND)
     );
+    Ok(())
+}
+
+#[test]
+fn relative_switch_and_countdown_are_qualified_per_route() -> Test {
+    let (a, mut routes) = fixture(true)?;
+    let elements = [
+        full(Direction::Both, FIRST, None, Some(8))?,
+        full(Direction::Both, SECOND, Some(110), Some(4))?,
+    ];
+    let reference = routes[0];
+    for route in &mut routes {
+        route.timing = Timing {
+            switch_origin: Some(time(reference, 102)),
+            current_duration: Some(DurationClock {
+                origin: time(reference, 102),
+                interval: nz16(3)?,
+            }),
+            planned_duration: Some(DurationClock {
+                origin: time(reference, 110),
+                interval: nz16(2)?,
+            }),
+        };
+    }
+    let mut bytes = [0; MAX_BYTES];
+    assert_eq!(
+        check(broadcast_ttlm::encode(
+            &a,
+            request(&routes, &elements),
+            &mut bytes
+        ))?,
+        128
+    );
+    // Shared absolute deadlines: TU 108, TU 110, TU 114. Firmware origin
+    // TU 102 is not the beacon sample (TU 100). The wire countdown is 6 TU,
+    // the switch delay 8 TU, and the next countdown 4 TU.
+    assert_eq!(&bytes[32..40], &[0, 0, 0, 0, 6, 0, 0, 0]);
+    assert_eq!(&bytes[84..92], &[8, 0, 0, 0, 4, 0, 0, 0]);
+    let original = bytes;
+    let valid = routes[1].timing;
+    routes[1].timing.switch_origin = Some(time(reference, 103));
+    assert_eq!(
+        broadcast_ttlm::encode(&a, request(&routes, &elements), &mut bytes),
+        Err(Error::Evidence)
+    );
+    routes[1].timing.switch_origin = Some(time(routes[1], 102));
+    assert_eq!(
+        broadcast_ttlm::encode(&a, request(&routes, &elements), &mut bytes),
+        Err(Error::Evidence)
+    );
+    routes[1].timing.switch_origin = None;
+    assert_eq!(
+        broadcast_ttlm::encode(&a, request(&routes, &elements), &mut bytes),
+        Err(Error::Evidence)
+    );
+    routes[1].timing = valid;
+    routes[1].timing.current_duration = Some(DurationClock {
+        origin: time(reference, 102),
+        interval: nz16(4)?,
+    });
+    assert_eq!(
+        broadcast_ttlm::encode(&a, request(&routes, &elements), &mut bytes),
+        Err(Error::Geometry)
+    );
+    routes[1].timing.current_duration = Some(DurationClock {
+        origin: time(reference, 108),
+        interval: nz16(2)?,
+    });
+    assert_eq!(
+        broadcast_ttlm::encode(&a, request(&routes, &elements), &mut bytes),
+        Err(Error::Geometry)
+    );
+    assert_eq!(bytes, original);
+    Ok(())
+}
+
+fn nz16(value: u16) -> Test<NonZeroU16> {
+    NonZeroU16::new(value).ok_or_else(|| "zero beacon interval".into())
+}
+
+#[test]
+fn inventory_represents_phases_not_independent_directional_timers() -> Test {
+    let (a, routes) = fixture(true)?;
+    let mut bytes = [0xa5; MAX_BYTES];
+    let timeless = [
+        full(Direction::Both, FIRST, None, None)?,
+        full(Direction::Both, SECOND, Some(110), None)?,
+    ];
+    assert_eq!(
+        broadcast_ttlm::encode(&a, request(&routes, &timeless), &mut bytes),
+        Err(Error::Geometry)
+    );
+    let late = [
+        full(Direction::Both, FIRST, None, Some(11))?,
+        full(Direction::Both, SECOND, Some(110), None)?,
+    ];
+    assert_eq!(
+        broadcast_ttlm::encode(&a, request(&routes, &late), &mut bytes),
+        Err(Error::Geometry)
+    );
+    assert_eq!(bytes, [0xa5; MAX_BYTES]);
+    let (a, routes) = fixture(false)?;
+    let different = [
+        full(Direction::Downlink, FIRST, None, None)?,
+        full(Direction::Uplink, SECOND, None, None)?,
+    ];
+    assert_eq!(
+        broadcast_ttlm::encode(&a, request(&routes, &different), &mut bytes),
+        Err(Error::Geometry)
+    );
+    let same = [
+        full(Direction::Downlink, FIRST, None, None)?,
+        full(Direction::Uplink, FIRST, None, None)?,
+    ];
+    assert_eq!(
+        check(broadcast_ttlm::encode(
+            &a,
+            request(&routes, &same),
+            &mut bytes
+        ))?,
+        76
+    );
+    assert_eq!(&bytes[28..32], &[2, 0xff, 0, 0]);
     Ok(())
 }
