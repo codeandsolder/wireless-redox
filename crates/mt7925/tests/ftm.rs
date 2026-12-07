@@ -202,9 +202,35 @@ fn invalid_or_foreign_evidence_is_never_projected() -> Result<(), String> {
     )
     .map_err(|e| format!("{e:?}"))?;
     assert_eq!(snapshot.observations(&foreign_clock), Err(Error::Identity));
-    let mut unowned = context;
-    unowned.exchange.scope.peer = None;
-    assert_eq!(snapshot.observations(&unowned), Err(Error::Identity));
+    let mut foreign_selector = snapshot;
+    foreign_selector.selector = 0x107; // low-byte alias of the expected selector
+    assert_eq!(
+        foreign_selector.observations(&context),
+        Err(Error::Identity)
+    );
+    foreign_selector.selector = 255;
+    assert_eq!(
+        foreign_selector.observations(&context),
+        Err(Error::Identity)
+    );
+    for scope in [
+        Scope {
+            peer: None,
+            ..context.exchange.scope
+        },
+        Scope {
+            interface: None,
+            ..context.exchange.scope
+        },
+        Scope {
+            link: None,
+            ..context.exchange.scope
+        },
+    ] {
+        let mut unowned = context;
+        unowned.exchange.scope = scope;
+        assert_eq!(snapshot.observations(&unowned), Err(Error::Identity));
+    }
     Ok(())
 }
 
@@ -231,7 +257,7 @@ fn original_input_prefix_keeps_raw_hardware_fields() -> Result<(), String> {
     let mut bytes = [
         0x91, 0x82, 0x00, 0x04, 0x73, 0xff, 0x55, 0x66, 0x78, 0x89, 0x11, 0x22, 2, 0x11, 0xaa,
         0xbb, 0x22, 0x33, 0x44, 0x55, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0x19, 0x20, 0x12, 0x34,
-        0x56, 0x78, 0xaa, 0xbb,
+        0x56, 0x78, 0xaa, 0xbb, 0xcc, 0xdd, 0x13, 0x57, 0x9b, 0xdf, 0x55,
     ];
     let prefix = TimingInput::decode(&bytes).map_err(|e| format!("{e:?}"))?;
     assert_eq!(prefix.flags, 0x400);
@@ -242,6 +268,19 @@ fn original_input_prefix_keeps_raw_hardware_fields() -> Result<(), String> {
     assert_eq!(prefix.optional, Some(0xbbaa));
     assert_eq!(prefix.input_ticks, 0xfffe_ffff_ffff);
     assert_eq!(prefix.timing_metadata, 0x7856_3412);
+    assert_eq!(prefix.trailing_metadata, [0x13, 0x57, 0x9b, 0xdf]);
+    // The four bytes are independent: no interpreted field masks away a lane.
+    for offset in 0x24..0x28 {
+        for value in [0, 1, 0x80, 0xff] {
+            let mut varied = bytes;
+            varied[offset] = value;
+            let decoded = TimingInput::decode(&varied).map_err(|e| format!("{e:?}"))?;
+            let mut expected = [0x13, 0x57, 0x9b, 0xdf];
+            expected[offset - 0x24] = value;
+            assert_eq!(decoded.trailing_metadata, expected);
+            assert_eq!(decoded.input_ticks, prefix.input_ticks);
+        }
+    }
     bytes[3] = 0;
     assert_eq!(TimingInput::decode(&bytes).map(|p| p.optional), Ok(None));
     for len in 0..TimingInput::PREFIX_LEN {
@@ -410,5 +449,67 @@ fn remote_feedback_matches_actual_frame_without_relabeling_local_ticks() -> Resu
     ram[0x67a34] = 1;
     let responder = Snapshot::decode(&ram).map_err(|e| format!("{e:?}"))?;
     assert!(!responder.matches_received_feedback(frame));
+    Ok(())
+}
+
+#[test]
+fn estimator_bookkeeping_is_not_a_qualified_measurement() -> Result<(), String> {
+    use wireless_mt7925::ftm::EstimatorDiagnostics;
+    let mut ram = idle_capture();
+    let idle = Snapshot::decode(&ram).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        idle.peer.estimator,
+        EstimatorDiagnostics {
+            frames_per_burst: 0,
+            remaining_bursts: 0,
+            last_dialog: 0,
+            last_follow_up: 0,
+            last_remote: Pair {
+                first: 0,
+                second: 0
+            },
+            estimate: 0,
+            processed: 0,
+            accepted: 0,
+            initial_sum: 0,
+        }
+    );
+
+    // Independently encoded diagnostic context. A stale nonzero estimate and
+    // counters must remain inspectable even when the local pair is invalid.
+    ram[0x67882..0x67886].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+    ram[0x67900..0x67910].copy_from_slice(&[
+        9, 8, 0x45, 0x23, 0xde, 0xad, 0xbe, 0xef, 0x46, 0x23, 0x66, 0x77, 0x98, 0x76, 0x54, 0x32,
+    ]);
+    ram[0x67938..0x6793c].copy_from_slice(&[0x78, 0x56, 0x34, 0x12]);
+    ram[0x67948..0x67954].copy_from_slice(&[
+        0x0a, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0xfc, 0xff, 0xff, 0xff,
+    ]);
+    let snapshot = Snapshot::decode(&ram).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        snapshot.peer.estimator,
+        EstimatorDiagnostics {
+            frames_per_burst: 0x0201,
+            remaining_bursts: 0x0403,
+            last_dialog: 9,
+            last_follow_up: 8,
+            last_remote: Pair {
+                first: 0x2345_efbe_adde,
+                second: 0x2346_3254_7698
+            },
+            estimate: 0x1234_5678,
+            processed: 10,
+            accepted: 5,
+            initial_sum: 0xffff_fffc,
+        }
+    );
+    assert_eq!(
+        snapshot.peer.received.timestamps,
+        Pair {
+            first: 0,
+            second: 0
+        }
+    );
+    assert_eq!(snapshot.observations(&evidence()?), Err(Error::InvalidPair));
     Ok(())
 }

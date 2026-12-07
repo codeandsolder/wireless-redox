@@ -57,8 +57,14 @@ and some arithmetic, not the complete algorithm.
   +0x0c (2 bytes) and +0x10 (4 bytes); when flags bit 10 is set it
   reads the optional halfword +0x0e. The writer loads +5, +0x14
   (32 bits), +0x18 (16 bits), and +0x1c (32 bits). Therefore a
-  32-byte prefix is independently decodable, but neither full descriptor
-  size nor a host MCU event envelope has been established.
+  40-byte prefix is independently decodable: the intervening helper
+  at 0xe00613e4 receives the same original input pointer as a1.
+  At 0xe0060c62–0xe0060c82 it reads input +0x24 as a word,
+  +0x26 as a halfword and +0x27 as a byte, storing the four
+  original bytes in workspace +0x151..+0x154. The meaning of
+  those four lanes is not yet independently established. Neither
+  complete descriptor size nor a host MCU event envelope has
+  been established.
 - Hardware workspace base 0x0225d994, cleared for 0x180 bytes by
   0xe0060e72. Address +0x119, status +0x114, selector +0x126,
   pair-ready byte +0x14a. At 0xe00608e0–0xe0060908 the writer compares
@@ -106,7 +112,8 @@ The captured patch has not established that command/event family,
 a capability response, or a request/result/abort exchange. No codec
 for an unverified host protocol is registered, and no experimental
 command or RF configuration is issued. Do not equate 48-bit storage
-with the 100 ps unit in the standard on-air FTM frame.
+with the 100 ps unit in the standard on-air FTM frame; the nominal
+reporting conversion is recovered below.
 
 ## Native interface
 
@@ -115,8 +122,9 @@ revision-specific RAM capture decoder. It retains raw flags, future state
 codes, input ticks, current and previous stored pairs, and workspace
 values separately. The workspace readiness gate is not proof of commit.
 The only projection to shared `ranging::Observation` requires a
-committed peer pair, matching peer address and selector, explicit
-local role pair, 48-bit counter, original exchange identity and external
+committed peer pair, matching peer address and both local and global
+selector, exact interface/link/peer identity, explicit local role pair,
+48-bit counter, original exchange identity and external
 uncertainty/correction evidence. Unknown correction provenance is
 preserved, so shared calibrated qualification rejects it. A snapshot
 cannot establish event freshness, exchange identity or deduplication;
@@ -306,3 +314,64 @@ bookkeeping with proof of valid, calibrated host-visible measurement.
 Reproduction: Acer `host-dispatch/ExportFtmActionDispatch.java` and
 `action-dispatch.txt`, SHA-256
 526856baea2d9bceef61755785cdb310d12036d24a9867c4b3c6921fcce87441.
+
+## Diagnostic host dispatch boundary (2026-12-07 follow-up)
+
+Captured data region has two distinct chip-config registries. The
+40-byte diagnostic table at 0x02228600 has 80 entries (u16 count
+at 0x0222e1ba); the 52-byte config-value table at 0x02229280 has
+253 entries (u16 count at 0x0222e1bc). The `ftm` entry at
+0x02228dd0 contains handler 0xe00a9f58 and metadata byte 7.
+Both captures have the identical entry. The dispatch loop at
+0xe00a4bb8–0xe00a4bc6 uses the first base and count. The path
+0xe00a5406–0xe00a54c8 compares the textual name, checks argument
+metadata and invokes the per-entry function pointer from record
++0x20. It logs the original name `wsysCfgChipUniCmd` at
+0xe00a54a8; the alternate table is scanned at 0xe00a4b92–0xe00a4ba4.
+The response branch 0xe00a54fe–0xe00a5536 allocates 0x15c bytes,
+writes tag 2, length 0x14c, and uses event ID 7. These agree with
+the chip configuration event in the related source, not a dedicated
+FTM report event. The existing MT7925 host driver uses unified
+command 0x0e, tag 2 for textual chip config. Do not treat the
+diagnostic command as the standard ranging request/capability/result
+protocol. The origin of the normal 0x0e dispatcher in ROM/patch is
+not established. No command was sent.
+
+The RX metadata extension and exact global peer/interface/link
+ownership checks are now implemented and covered by focused tests.
+
+### Initiator estimator diagnostic state
+
+The two idle captures have zero in all of the following fields. The
+read-only decoder now retains them independently from committed
+local timestamps and received remote reports:
+
+| Peer offset | Width | Interpretation |
+| --- | --- | --- |
+| 0xaa | 16 | Frame-count field used for burst termination |
+| 0xac | 16 | Remaining bursts, decremented at a burst boundary |
+| 0x128/0x129 | 8 each | Last processed remote dialog/follow-up |
+| 0x12a/0x12c | 16/32 | Last processed remote TOD high/low |
+| 0x130/0x134 | 16/32 | Last processed remote TOA high/low |
+| 0x160 | 32 | Raw estimator output |
+| 0x170 | 32 | Frames processed, including invalid estimates |
+| 0x174 | 32 | Accepted positive/in-window estimator samples |
+| 0x178 | 32 | Initial four-sample sum |
+
+Evidence: 0xe00a9960–0xe00a99f2, 0xe00a9aa0–0xe00a9b00,
+0xe00a9b36–0xe00a9b68 and 0xe00a9bf0–0xe00a9c0e.
+The historical remote fields are copied on the common path after
+the invalid branch, so they do not prove an accepted measurement.
+The internal estimator can retain a nonzero stale output or counters
+when the current local pair is invalid; the native measurement
+projection never uses this output as a calibrated distance.
+
+Reproduction: Acer analysis folder named above; hashes of the
+additional disassembly evidence:
+- host-dispatch/chip-dispatch.txt: 5f6541b111346dcb13aebb0dbb8d1a2545a682185b6b501ee6f79862a06a4da0
+- host-dispatch/chip-table.txt: 77d982b6793577658fdfeb465d1c9c2402d8cfac1d9555e265f51700c751996a
+- timing.txt: f15fa1e76b20e1a0827b0f82b309a252a40b1b0334366e90086059747fe652e6
+- helpers.txt: ed295a0efadd6f81fbdf80db6d7f398cf742ea82289acf8cacea6d07b36bf511
+
+Nine focused regressions pass after extending the decoder and
+ownership checks. No transport command or RF measurement was issued.
