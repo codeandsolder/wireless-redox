@@ -703,6 +703,33 @@ fn exact_link_queues_classify_control_and_drain_partial_registration() -> Test {
     Ok(())
 }
 
+fn queued_independent_peer(
+    radio: &mut TestRadio,
+) -> Test<(mlme::Station, TestPeer, Route, *const u8)> {
+    let (mut other_sta, other_id, other_link, other_prep) = station(3, Security::Controlled)?;
+    let other: TestPeer = check(radio.register(
+        &other_sta,
+        other_id,
+        POLICY,
+        KeyOwner::Hardware,
+        [runtime::SequenceSource::Device; 16],
+    ))?;
+    associate(&mut other_sta, other_id, other_link, other_prep)?;
+    let other_route = check(radio.add_queue(&other, &other_sta, 0, Traffic::ControlPort(None)))?;
+    let mut other_packet = packet(0x888e);
+    other_packet[..6].copy_from_slice(&other_link.peer.bytes());
+    other_packet[6..12].copy_from_slice(&other_link.local.bytes());
+    let other_ptr = other_packet.as_ptr();
+    check(enqueue(
+        radio,
+        &other,
+        &other_sta,
+        other_route,
+        other_packet,
+    ))?;
+    Ok((other_sta, other, other_route, other_ptr))
+}
+
 #[test]
 fn closing_peer_drains_only_software_packets_and_retains_armed_owner() -> Test {
     use wireless_mac80211::{
@@ -727,6 +754,30 @@ fn closing_peer_drains_only_software_packets_and_retains_armed_owner() -> Test {
     let queued_ptr = waiting.as_ptr();
     check(enqueue(&mut radio, &peer, &sta, control, armed))?;
     check(enqueue(&mut radio, &peer, &sta, control, waiting))?;
+    // A netlink control frame shares the same scheduler queue, but even
+    // without a status cookie it is not an Ethernet netdev transmission.
+    let mut netlink = Vec::new();
+    for cookie in [None, Some(nz(42)?)] {
+        let skb = packet(0x888e);
+        netlink.push((skb.as_ptr(), cookie));
+        check(radio.enqueue_control(
+            &peer,
+            &sta,
+            control,
+            skb,
+            |skb| {
+                Ethernet::from_wire(Span::linear(skb.as_ref()))
+                    .ok()
+                    .map(|f| f.header)
+            },
+            runtime::ControlOptions {
+                no_encrypt: true,
+                cookie,
+                now_us: 6000,
+            },
+        ))?;
+    }
+
     let queue = next(&mut radio, Ac::BestEffort)?;
     let (physical_owner, reservation) =
         check(radio.reserve(&peer, &sta, queue, |_| 100))?.into_parts();
@@ -736,33 +787,22 @@ fn closing_peer_drains_only_software_packets_and_retains_armed_owner() -> Test {
     let pending = radio.pending_us();
     assert!(pending != 0);
 
-    let (mut other_sta, other_id, other_link, other_prep) = station(3, Security::Controlled)?;
-    let other: TestPeer = check(radio.register(
-        &other_sta,
-        other_id,
-        POLICY,
-        KeyOwner::Hardware,
-        [runtime::SequenceSource::Device; 16],
-    ))?;
-    associate(&mut other_sta, other_id, other_link, other_prep)?;
-    let other_route = check(radio.add_queue(&other, &other_sta, 0, Traffic::ControlPort(None)))?;
-    let mut other_packet = packet(0x888e);
-    other_packet[..6].copy_from_slice(&other_link.peer.bytes());
-    other_packet[6..12].copy_from_slice(&other_link.local.bytes());
-    let other_ptr = other_packet.as_ptr();
-    check(enqueue(
-        &mut radio,
-        &other,
-        &other_sta,
-        other_route,
-        other_packet,
-    ))?;
+    let (other_sta, other, other_route, other_ptr) = queued_independent_peer(&mut radio)?;
 
     check(radio.close(&peer))?;
     check(queues.close(&mut radio))?;
     let drained = check(queues.drain(&mut radio, &peer))?.ok_or("software packet")?;
-    let (drained, _) = drained.retire();
+    let (drained, terminal) = drained.retire();
     assert_eq!(drained.as_ptr(), queued_ptr);
+    assert_eq!(terminal.ethernet(), Some((control, false)));
+    for (pointer, cookie) in netlink {
+        let (skb, terminal) = check(queues.drain(&mut radio, &peer))?
+            .ok_or("netlink owner")?
+            .retire();
+        assert_eq!(skb.as_ptr(), pointer);
+        assert!(terminal.ethernet().is_none());
+        assert_eq!(terminal.status(), cookie.map(|c| (control, c, false)));
+    }
     assert!(check(queues.drain(&mut radio, &peer))?.is_none());
     assert_eq!(radio.pending_us(), pending);
     assert!(queues.retire(&mut radio, &peer).is_err());
@@ -774,7 +814,8 @@ fn closing_peer_drains_only_software_packets_and_retains_armed_owner() -> Test {
     let returned = check(radio.cancel_reserved(&mut other_reserved, Cancel::Return, 6003))?
         .ok_or("other original packet")?;
     assert_eq!(returned.retire().0.as_ptr(), other_ptr);
-    check(radio.complete(published, Completion::Unmeasured, 6004))?;
+    let terminal = check(radio.complete(published, Completion::Unmeasured, 6004))?;
+    assert_eq!(terminal.ethernet(), Some((control, true)));
     drop(physical_owner);
     assert_eq!(radio.pending_us(), 0);
     check(queues.retire(&mut radio, &peer))?;

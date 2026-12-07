@@ -850,7 +850,7 @@ where
         match result {
             Ok(()) => {
                 Pump::kick(pump);
-                Submission::Accepted
+                Submission::Deferred
             }
             Err(rejected) if rejected.reason == dispatch::Error::NO_SPACE => {
                 // Retry the exact CPU allocation, not an already-mapped frame.

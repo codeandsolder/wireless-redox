@@ -10,6 +10,7 @@
 use core::{
     num::{NonZeroU64, NonZeroUsize},
     ptr::NonNull,
+    sync::atomic::{AtomicU64, Ordering},
 };
 use kernel::{
     bindings::{net_device, sk_buff},
@@ -33,12 +34,12 @@ pub(super) struct Callbacks {
     stop: unsafe extern "C" fn(*const c_void, *mut net_device),
     renamed: unsafe extern "C" fn(*const c_void, *mut net_device, *const [u8; 16]),
     xmit: unsafe extern "C" fn(*const c_void, *mut net_device, *mut sk_buff) -> bool,
+    tx_stats: unsafe extern "C" fn(*const c_void, *mut TxSnapshot),
 }
 
 unsafe extern "C" {
     fn wireless_redox_netdev_queue(dev: *mut net_device, writable: bool);
     fn wireless_redox_netdev_carrier(dev: *mut net_device, connected: bool);
-    fn wireless_redox_netdev_tx_result(dev: *mut net_device, bytes: u32, accepted: bool);
     fn wireless_redox_netdev_rx_result(dev: *mut net_device, bytes: u32, accepted: bool);
 }
 
@@ -60,23 +61,58 @@ impl Device {
         // SAFETY: the interface remains live through the transition.
         unsafe { wireless_redox_netdev_carrier(self.0.as_ptr(), connected) };
     }
+}
 
-    fn tx_result(self, bytes: u32, accepted: bool) {
-        // SAFETY: the original netdev remains live until worker join.
-        unsafe { wireless_redox_netdev_tx_result(self.0.as_ptr(), bytes, accepted) };
+/// Original netdev lifetime counters, independent of the Linux device
+/// pointer. A shared station can retire its last packet after unregister
+/// without dereferencing a freed netdev or pinning its registration.
+#[derive(Default)]
+pub(crate) struct TxStats {
+    packets: AtomicU64,
+    bytes: AtomicU64,
+    dropped: AtomicU64,
+}
+
+#[repr(C)]
+struct TxSnapshot {
+    packets: u64,
+    bytes: u64,
+    dropped: u64,
+}
+
+impl TxStats {
+    pub(crate) fn record(&self, bytes: u32, published: bool) {
+        if published {
+            self.bytes.fetch_add(u64::from(bytes), Ordering::Relaxed);
+            self.packets.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> TxSnapshot {
+        TxSnapshot {
+            packets: self.packets.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+        }
     }
 }
 
 /// Native transmit result. Retry is permitted only for an original
 /// never-published packet; the endpoint retains its FIFO position.
 pub(crate) enum Submission {
-    Accepted,
+    /// Direct producer completed the device handoff.
+    Published,
+    /// Shared scheduler owns the original packet and its terminal accounting.
+    Deferred,
     Dropped,
     Retry(HostSkb, RetryWhen),
 }
 
-/// Process-context native TX submission. Accepted means the original packet
-/// transferred into native TX ownership, not a doorbell, ACK or completion.
+/// Process-context native TX submission. Deferred transfers the original
+/// packet and accounting to the shared scheduler; Published means a
+/// direct producer completed the device handoff, not an ACK.
 ///
 /// # Safety
 /// submit must never acquire RTNL, wiphy mutex or the endpoint transition
@@ -133,6 +169,7 @@ struct State<C: Transmit> {
 pub(crate) struct Endpoint<C: Transmit> {
     tx: C,
     lifecycle: Arc<dyn Lifecycle>,
+    tx_stats: Arc<TxStats>,
     budget: NonZeroUsize,
     #[pin]
     transition: Mutex<()>,
@@ -181,10 +218,12 @@ impl<C: Transmit> Endpoint<C> {
             slots.push(None, GFP_KERNEL)?;
         }
         let queue = Queue::new(id, Slots(slots)).map_err(queue_error)?;
+        let tx_stats = Arc::new(TxStats::default(), GFP_KERNEL)?;
         Arc::pin_init(
             pin_init!(Self {
                 tx,
                 lifecycle,
+                tx_stats,
                 budget,
                 transition <- kernel::new_mutex!((), "wireless-netdev-transition"),
                 receive <- kernel::new_mutex!((), "wireless-netdev-receive"),
@@ -196,6 +235,12 @@ impl<C: Transmit> Endpoint<C> {
             }),
             GFP_KERNEL,
         )
+    }
+
+    /// The original shared station joins the same netdev lifetime counters
+    /// before the endpoint becomes externally visible.
+    pub(crate) fn tx_stats(&self) -> Arc<TxStats> {
+        self.tx_stats.clone()
     }
 
     /// Attach the private allocated device before any Linux registration.
@@ -273,7 +318,7 @@ impl<C: Transmit> Endpoint<C> {
 
     fn close(&self, close: Close<C::Route>, notify: Option<Device>) -> bool {
         let _transition = self.transition.lock();
-        let dev = {
+        {
             // Close waits for in-flight RX publication, but does not hold
             // this mutex while joining TX: MCU progress may use RX workers.
             let _receive = self.receive.lock();
@@ -300,8 +345,7 @@ impl<C: Transmit> Endpoint<C> {
                 dev.queue(false);
                 dev.carrier(false);
             }
-            state.device
-        };
+        }
         if let Some(device) = notify {
             self.lifecycle.down(device.0);
         }
@@ -312,9 +356,7 @@ impl<C: Transmit> Endpoint<C> {
             let packet = self.state.lock().queue.discard();
             let Some(packet) = packet else { break };
             let (_, owner) = packet.into_parts();
-            if let Some(dev) = dev {
-                dev.tx_result(owner.len(), false);
-            }
+            self.tx_stats.record(owner.len(), false);
             drop(owner);
         }
         // Detach the pointer under the same transition lock before Linux
@@ -355,7 +397,7 @@ impl<C: Transmit> Endpoint<C> {
         let mut state = this.state.lock();
         if state.device != Some(dev) {
             drop(state);
-            dev.tx_result(packet.len(), false);
+            this.tx_stats.record(packet.len(), false);
             drop(packet);
             return true;
         }
@@ -381,7 +423,7 @@ impl<C: Transmit> Endpoint<C> {
             Err(Rejected::Closed(packet)) => {
                 dev.queue(false);
                 drop(state);
-                dev.tx_result(packet.len(), false);
+                this.tx_stats.record(packet.len(), false);
                 drop(packet);
                 true
             }
@@ -421,7 +463,16 @@ impl<C: Transmit> Endpoint<C> {
         stop: Self::ndo_stop,
         renamed: Self::renamed,
         xmit: Self::ndo_xmit,
+        tx_stats: Self::ndo_tx_stats,
     };
+
+    unsafe extern "C" fn ndo_tx_stats(owner: *const c_void, output: *mut TxSnapshot) {
+        // SAFETY: the C get_stats64 callback retains the registration Arc
+        // and passes exclusive writable stack storage for this snapshot.
+        let this = unsafe { ArcBorrow::<Self>::from_raw(owner.cast()) };
+        // SAFETY: the caller provided a writable TxSnapshot of this ABI.
+        unsafe { output.write(this.tx_stats.snapshot()) };
+    }
 
     unsafe extern "C" fn ndo_open(owner: *const c_void, dev: *mut net_device) -> c_int {
         // SAFETY: Registered retains the exact Arc throughout all
@@ -535,7 +586,7 @@ impl<C: Transmit> WorkItem for Endpoint<C> {
                         result
                     };
                     if let Err(error) = result {
-                        dev.tx_result(bytes, false);
+                        this.tx_stats.record(bytes, false);
                         if error.reason != endpoint::Error::State {
                             pr_err!("wireless-redox netdev retry: {:?}\n", error.reason);
                         }
@@ -544,7 +595,10 @@ impl<C: Transmit> WorkItem for Endpoint<C> {
                     return;
                 }
                 result => {
-                    dev.tx_result(bytes, matches!(result, Submission::Accepted));
+                    if !matches!(result, Submission::Deferred) {
+                        this.tx_stats
+                            .record(bytes, matches!(result, Submission::Published));
+                    }
                     let mut state = this.state.lock();
                     if let Err(error) = state.queue.complete(ticket) {
                         state.queue.deactivate();
