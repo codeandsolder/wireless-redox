@@ -280,3 +280,29 @@ unchanged object offsets or MCU command support.
 Eight focused behavioral regressions and strict Clippy pass. The
 new scale is exposed only as nominal diagnostic conversion and raw
 received fields are kept separate from local observation qualification.
+
+## Confirmed action dispatch and TX token lifecycle
+
+The direct call at 0xe00867bc enters 0xe00a9f0e. That dispatcher
+checks the receive object, combines its +0x40 halfword and +0x35 byte
+for a length gate, then loads the frame pointer from +0x38 and reads
+frame byte +25. Action 32 invokes 0xe00a96ce; action 33 invokes
+0xe00a9c20. Both recognized paths subsequently call 0xe0028a48 with
+the original receive object and argument 1. This establishes separate
+firmware-side management action request/response entry points, not
+an MCU host command interface. The category gate in the outer receive
+path is not independently established by this slice.
+
+The TX completion routine at 0xe00a9e12 checks the global FSM state
+13 and peer ownership. At 0xe00a9e64–0xe00a9ee2 it conditionally fills
+peer +0xa8 from completion object +0x3f, then examines status bits
+16–19. The flagged paths set peer +0x15c and clear +0xa8. Only the
+unflagged path copies the current dialog byte +0xb0 to follow-up
++0xb1; all paths in this branch increment +0xb0 modulo 256. At
+0xe00a9ee6 it optionally invokes the internal timing routine and
+then transitions through state 12. Do not equate this byte-level
+bookkeeping with proof of valid, calibrated host-visible measurement.
+
+Reproduction: Acer `host-dispatch/ExportFtmActionDispatch.java` and
+`action-dispatch.txt`, SHA-256
+526856baea2d9bceef61755785cdb310d12036d24a9867c4b3c6921fcce87441.
