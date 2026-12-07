@@ -35,7 +35,12 @@ fn install(
     byte: u8,
     initial: Option<PacketNumber>,
 ) -> Result<Identity, String> {
-    let mut material = Some(vec![byte; algorithm.key_bytes()]);
+    let key_bytes = match algorithm {
+        Algorithm::Ccmp128 | Algorithm::Gcmp128 => 16,
+        Algorithm::Tkip | Algorithm::Ccmp256 | Algorithm::Gcmp256 => 32,
+    };
+    assert_eq!(algorithm.key_bytes(), key_bytes);
+    let mut material = Some(vec![byte; key_bytes]);
     let mut retired = None;
     let operation = program(check(keys.stage(
         index,
@@ -306,43 +311,57 @@ fn deferred_fragment_replay_commit_and_key_scope_are_independent() -> Result<(),
 #[test]
 fn extended_iv_and_traffic_domain_follow_wire_layout() -> Result<(), String> {
     for index in 0..4 {
-        let common = [0x12, 0x34, 0, 0x20 | (index << 6), 0x56, 0x78, 0x9a, 0xbc];
-        let tkip = [
-            0x34,
-            0x34 | 0x20,
-            0x12,
-            0x20 | (index << 6),
-            0x56,
-            0x78,
-            0x9a,
-            0xbc,
-        ];
-        for algorithm in [
-            Algorithm::Tkip,
-            Algorithm::Ccmp128,
-            Algorithm::Ccmp256,
-            Algorithm::Gcmp128,
-            Algorithm::Gcmp256,
+        for number in [
+            0_u64,
+            1,
+            0xff,
+            0x100,
+            0x1_0000,
+            0x100_0000,
+            0x1_0000_0000,
+            0x100_0000_0000,
+            0xbc9a_7856_3412,
+            MAX_PN,
         ] {
-            let bytes = if algorithm == Algorithm::Tkip {
-                tkip
-            } else {
-                common
-            };
-            assert_eq!(
-                algorithm.packet_number(&bytes, index),
-                Ok(pn(0xbc9a_7856_3412)?)
-            );
-            for len in 0..8 {
+            let [p0, p1, p2, p3, p4, p5, _, _] = number.to_le_bytes();
+            let flags = 0x20 | (index << 6);
+            let common = [p0, p1, 0, flags, p2, p3, p4, p5];
+            let tkip = [p1, (p1 | 0x20) & 0x7f, p0, flags, p2, p3, p4, p5];
+            for algorithm in [
+                Algorithm::Tkip,
+                Algorithm::Ccmp128,
+                Algorithm::Ccmp256,
+                Algorithm::Gcmp128,
+                Algorithm::Gcmp256,
+            ] {
+                let bytes = if algorithm == Algorithm::Tkip {
+                    tkip
+                } else {
+                    common
+                };
+                assert_eq!(algorithm.packet_number(&bytes, index), Ok(pn(number)?));
+                let mut payload = bytes.to_vec();
+                payload.extend([0x12, 0x34, 0x56]);
+                assert_eq!(algorithm.packet_number(&payload, index), Ok(pn(number)?));
+                for len in 0..8 {
+                    assert_eq!(
+                        algorithm.packet_number(&bytes[..len], index),
+                        Err(Error::InvalidIv)
+                    );
+                }
+                for wrong in [(index + 1) & 3, 4, u8::MAX] {
+                    assert_eq!(
+                        algorithm.packet_number(&bytes, wrong),
+                        Err(Error::InvalidIv)
+                    );
+                }
+                let mut short_iv = bytes;
+                short_iv[3] &= !0x20;
                 assert_eq!(
-                    algorithm.packet_number(&bytes[..len], index),
+                    algorithm.packet_number(&short_iv, index),
                     Err(Error::InvalidIv)
                 );
             }
-            assert_eq!(
-                algorithm.packet_number(&bytes, (index + 1) & 3),
-                Err(Error::InvalidIv)
-            );
         }
     }
     let mut bytes = [0; 26];
@@ -361,6 +380,66 @@ fn extended_iv_and_traffic_domain_follow_wire_layout() -> Result<(), String> {
                 }
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn qos_replay_domain_uses_actual_four_address_header_geometry() -> Result<(), String> {
+    for (control, qos_offset, len) in [
+        (0x0088_u16, 24, 26),
+        (0x8088, 24, 30),
+        (0x0388, 30, 32),
+        (0x8388, 30, 36),
+    ] {
+        for index in 0..16 {
+            let mut bytes = [0x55; 40];
+            bytes[..2].copy_from_slice(&control.to_le_bytes());
+            bytes[qos_offset] = 0x80 | index;
+            bytes[qos_offset + 1] = 0;
+            assert_eq!(
+                Traffic::from_frame(check(Frame::parse(&bytes[..len]))?),
+                Some(tid(index)?)
+            );
+            assert_eq!(
+                Frame::parse(&bytes[..len - 1]).err(),
+                Some(wireless_ieee80211::frame::HeaderError::Truncated)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn key_lengths_are_qualified_before_ownership_transfers() -> Result<(), String> {
+    for (algorithm, expected) in [
+        (Algorithm::Ccmp128, 16),
+        (Algorithm::Gcmp128, 16),
+        (Algorithm::Ccmp256, 32),
+        (Algorithm::Gcmp256, 32),
+        (Algorithm::Tkip, 32),
+    ] {
+        let mut keys = Keys::new(SCOPE, false);
+        for size in [0, expected - 1, expected + 1] {
+            let mut material = Some(vec![0x37; size]);
+            let mut retired = None;
+            assert_eq!(
+                keys.stage(0, algorithm, None, &mut material, &mut retired),
+                Err(Error::InvalidMaterial)
+            );
+            assert_eq!(material, Some(vec![0x37; size]));
+            assert!(retired.is_none());
+            assert_eq!(keys.live(0), None);
+        }
+        let identity = install(&mut keys, 0, algorithm, 0x37, None)?;
+        assert_eq!(keys.live(0), Some(identity));
+        let ticket = check(keys.preflight(identity, Traffic::NonQos, &[pn(1)?]))?;
+        let proof = check(keys.commit_authenticated(ticket))?;
+        check(keys.check_proof(&proof))?;
+        assert_eq!(
+            keys.preflight(identity, Traffic::NonQos, &[pn(1)?]).err(),
+            Some(Error::Replay)
+        );
     }
     Ok(())
 }
