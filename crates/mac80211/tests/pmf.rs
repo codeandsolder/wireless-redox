@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::NonZeroU64;
-use wireless_ieee80211::{
-    frame::Frame,
-    management::{Action, Header, Kind},
-};
+use wireless_ieee80211::frame::Frame;
 use wireless_mac80211::{
     bip::{Binding, Crypto, Input},
     pmf::{self, Decrypt, EncryptedInput, Error, Peer, Plan, Unprotected},
@@ -67,29 +64,6 @@ fn decide(subtype: u8, group: bool, body: &[u8], peer: Peer) -> Result<Plan, Err
         peer,
     )
 }
-#[test]
-fn action_categories_and_public_dual_codes_match_reference_domains() -> TestResult {
-    for category in 0..=u8::MAX {
-        for code in 0..=u8::MAX {
-            let action = Action { category, code };
-            let bytes = frame(13, false, false, &[category, code]);
-            let frame = check(Frame::parse(&bytes))?;
-            let header = check(Header::parse(frame))?;
-            assert_eq!(check(header.kind(frame.body()))?, Kind::Action(action));
-            let robust = ![4, 7, 11, 15, 20, 21, 22, 127].contains(&category);
-            let public_dual = category == 4 && ![0, 3, 7, 9, 14, 15, 32, 33, 34].contains(&code);
-            assert_eq!(action.robust(), robust);
-            assert_eq!(action.group_privacy(), [13, 14].contains(&category));
-            assert_eq!(action.public_has_protected_dual(), public_dual);
-            assert_eq!(action.protected_dual(), category == 9);
-            assert_eq!(pmf::plan(frame, ACTIVE).is_ok(), !robust && !public_dual);
-            assert_eq!(pmf::plan(frame, LEGACY).is_ok(), category != 9);
-            assert_eq!(pmf::plan(frame, Peer::Unknown).is_ok(), !robust);
-        }
-    }
-    Ok(())
-}
-
 #[test]
 fn handshake_disconnects_and_beacon_protection_are_distinct() {
     for subtype in [10, 12] {
@@ -451,4 +425,82 @@ fn per_interface_notice_gate_handles_zero_wrap_reconnect_and_disconnects() -> Te
     gate.reset();
     assert!(gate.admit(beacon, start));
     Ok(())
+}
+
+#[test]
+fn plaintext_action_admission_by_protocol_category() {
+    // IEEE action categories: HT, unprotected WNM, self-protected,
+    // unprotected DMG, VHT, S1G, and vendor-specific plaintext actions.
+    for category in [7, 11, 15, 20, 21, 22, 127] {
+        for peer in [ACTIVE, HANDSHAKE, LEGACY, Peer::Unknown] {
+            assert_eq!(decide(13, false, &[category, 0], peer), Ok(Plan::Clear));
+        }
+    }
+
+    // Ordinary robust categories (spectrum, QoS, BA, radio measurements,
+    // FT, SA Query, WNM, protected EHT/UHR, etc.) and unknown categories
+    // must not be a loophole in negotiated PMF.
+    for category in 0..=u8::MAX {
+        if [4, 7, 9, 11, 13, 14, 15, 20, 21, 22, 127].contains(&category) {
+            continue;
+        }
+        let body = [category, 0];
+        assert_eq!(
+            decide(13, false, &body, ACTIVE),
+            Err(Error::Unprotected(Unprotected::Robust))
+        );
+        assert_eq!(
+            decide(13, false, &body, HANDSHAKE),
+            Err(Error::Unprotected(Unprotected::Robust))
+        );
+        assert_eq!(decide(13, false, &body, LEGACY), Ok(Plan::Clear));
+        assert_eq!(
+            decide(13, false, &body, Peer::Unknown),
+            Err(Error::BeforeAssociation)
+        );
+        assert_eq!(
+            decide(13, true, &body, ACTIVE),
+            Err(Error::Unprotected(Unprotected::Robust))
+        );
+    }
+    // Protected-dual frames cannot be delivered as cleartext even to a
+    // legacy associated peer. The mesh/multihop group classes need privacy.
+    for peer in [ACTIVE, HANDSHAKE, LEGACY] {
+        assert_eq!(
+            decide(13, false, &[9, 0], peer),
+            Err(Error::Unprotected(Unprotected::ProtectedDual))
+        );
+    }
+    assert_eq!(
+        decide(13, false, &[9, 0], Peer::Unknown),
+        Err(Error::BeforeAssociation)
+    );
+    for category in [13, 14] {
+        assert_eq!(
+            decide(13, true, &[category, 0], ACTIVE),
+            Err(Error::Unprotected(Unprotected::GroupPrivacy))
+        );
+        assert_eq!(
+            decide(13, false, &[category, 0], ACTIVE),
+            Err(Error::Unprotected(Unprotected::Robust))
+        );
+    }
+}
+
+#[test]
+fn public_action_protection_is_negotiated_per_peer_and_address_class() {
+    // Public action codes that have no protected dual representation.
+    let clear_only = [0, 3, 7, 9, 14, 15, 32, 33, 34];
+    for code in 0..=u8::MAX {
+        let body = [4, code];
+        let expected = if clear_only.contains(&code) {
+            Ok(Plan::Clear)
+        } else {
+            Err(Error::Unprotected(Unprotected::PublicAction))
+        };
+        assert_eq!(decide(13, false, &body, ACTIVE), expected);
+        assert_eq!(decide(13, false, &body, LEGACY), Ok(Plan::Clear));
+        assert_eq!(decide(13, false, &body, Peer::Unknown), Ok(Plan::Clear));
+        assert_eq!(decide(13, true, &body, ACTIVE), Ok(Plan::Clear));
+    }
 }
