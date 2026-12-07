@@ -35,23 +35,35 @@ const CHANNEL: replies::Frequency = replies::Frequency {
     cac_ms: None,
 };
 
+const FREQ6: [FrequencyRange; 1] = [FrequencyRange {
+    low: 5_955_000,
+    high: 7_115_000,
+}];
+
 #[derive(Debug)]
-pub(super) struct Profile(pub(super) NonZeroU64);
+pub(super) struct Profile(pub(super) NonZeroU64, pub(super) Option<NonZeroU64>);
 impl ProfileSource for Profile {
     fn radios(&self) -> impl Iterator<Item = Radio<'_>> {
+        let common = Common {
+            roles: Role::P2pDevice.bit() | Role::Station.bit() | Role::Nan.bit(),
+            features: 0,
+            extended: [0; 4],
+            mlo_roles: 0,
+            max_links: 1,
+            netns: false,
+        };
         core::iter::once(Radio {
             id: self.0,
-            common: Common {
-                roles: Role::P2pDevice.bit() | Role::Station.bit() | Role::Nan.bit(),
-                features: 0,
-                extended: [0; 4],
-                mlo_roles: 0,
-                max_links: 1,
-                netns: false,
-            },
+            common,
             frequencies: &FREQ,
             combinations: &[],
         })
+        .chain(self.1.map(|id| Radio {
+            id,
+            common,
+            frequencies: &FREQ6,
+            combinations: &[],
+        }))
     }
     fn combinations(&self) -> &[Combination] {
         &[]
@@ -105,6 +117,7 @@ struct Peer {
 #[derive(Debug)]
 pub(super) struct Device {
     radio: NonZeroU64,
+    secondary: Option<NonZeroU64>,
     channel: replies::Frequency,
     records: [Option<Record>; 4],
     closing: bool,
@@ -149,6 +162,7 @@ impl Device {
     pub(super) const fn new(radio: NonZeroU64) -> Self {
         Self {
             radio,
+            secondary: None,
             channel: CHANNEL,
             records: [const { None }; 4],
             closing: false,
@@ -161,6 +175,12 @@ impl Device {
             peers: [None; 2],
         }
     }
+    #[cfg(not(test))]
+    pub(super) const fn with_secondary(mut self, secondary: NonZeroU64) -> Self {
+        self.secondary = Some(secondary);
+        self
+    }
+
     pub(super) const fn set_channel(&mut self, channel: replies::Frequency) {
         self.channel = channel;
     }
@@ -349,6 +369,23 @@ impl Policy for Device {
     fn limits(&self, _: WiphyId) -> Limits<'_> {
         Limits::default()
     }
+    fn antenna_masks(&self, _: WiphyId) -> Option<replies::AntennaMasks> {
+        self.secondary
+            .is_some()
+            .then_some(replies::AntennaMasks { tx: 5, rx: 15 })
+    }
+
+    fn radio_details(&self, _: WiphyId, id: NonZeroU64) -> replies::RadioDetails {
+        if self.secondary.is_some() && (id == self.radio || self.secondary == Some(id)) {
+            replies::RadioDetails {
+                antenna_mask: NonZeroU32::new(if id == self.radio { 3 } else { 12 }),
+                rts_threshold: NonZeroU32::new(u32::MAX),
+            }
+        } else {
+            replies::RadioDetails::default()
+        }
+    }
+
     fn interface_state(&self, _: InterfaceId) -> InterfaceState {
         InterfaceState::default()
     }
@@ -516,14 +553,29 @@ impl<B> Frontend<Profile, B> for Device {
             kind: u::NL80211_BAND_ATTR_HT_CAPA,
             bytes: &cap_bytes,
         }];
-        let bands = [replies::Band {
-            index: u::NL80211_BAND_2GHZ,
-            frequencies: core::slice::from_ref(&self.channel),
-            rates: &[],
-            capabilities: &capabilities,
-            roles: &[],
-        }];
-        consume(WiphyReport { bands: &bands })
+        let six = replies::Frequency {
+            khz: 5_955_000,
+            ..CHANNEL
+        };
+        let bands = [
+            replies::Band {
+                index: u::NL80211_BAND_2GHZ,
+                frequencies: core::slice::from_ref(&self.channel),
+                rates: &[],
+                capabilities: &capabilities,
+                roles: &[],
+            },
+            replies::Band {
+                index: u::NL80211_BAND_6GHZ,
+                frequencies: core::slice::from_ref(&six),
+                rates: &[],
+                capabilities: &[],
+                roles: &[],
+            },
+        ];
+        consume(WiphyReport {
+            bands: &bands[..if self.secondary.is_some() { 2 } else { 1 }],
+        })
     }
     fn interface_report(
         &self,

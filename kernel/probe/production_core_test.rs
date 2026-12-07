@@ -181,11 +181,12 @@ fn register_device(
 ) -> Result<
     production_core::DeviceRegistration<frontend::Profile, frontend::Device, frontend::Device>,
 > {
+    let secondary = radio.saturating_add(100);
     let mut device = production_core::DeviceRegistration::reserve(
         core,
         net,
-        frontend::Profile(radio),
-        frontend::Device::new(radio),
+        frontend::Profile(radio, Some(secondary)),
+        frontend::Device::new(radio).with_secondary(secondary),
     )
     .map_err(|(e, _, _)| Error::from_errno(e.linux()))?;
     // SAFETY: test parent is retained by the module through child retirement.
@@ -222,7 +223,7 @@ fn private_transaction(
         let mut device = production_core::DeviceRegistration::reserve(
             core,
             net,
-            frontend::Profile(radio),
+            frontend::Profile(radio, None),
             frontend::Device::new(radio),
         )
         .map_err(|(e, _, _)| Error::from_errno(e.linux()))?;

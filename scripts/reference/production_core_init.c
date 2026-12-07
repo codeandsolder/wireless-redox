@@ -65,6 +65,8 @@ int main(void)
         finish(false);
     }
     bool ok = iw((char *const[]){"iw","phy",NULL}, "Wiphy redox-prod0", NULL);
+    ok &= iw((char *const[]){"iw","phy",NULL}, "Frequency Range: 5955 MHz - 7115 MHz", NULL);
+    ok &= iw((char *const[]){"iw","phy",NULL}, "Available Antennas: TX 0x5 RX 0xf", NULL);
     ok &= iw((char *const[]){"iw","dev",NULL}, "Interface lo", "P2P-device");
     ok &= iw((char *const[]){"iw","reg","get",NULL}, "country PL:", NULL);
     ok &= iw((char *const[]){"iw","dev","lo","station","dump",NULL}, "Station 02:00:00:00:00:22", NULL);
