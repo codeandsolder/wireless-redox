@@ -50,7 +50,10 @@ use super::{
     irq_lock::{flush, reschedule},
     mt7925::monotonic_ms,
     mt7925_inbox::Mailbox,
-    mt7925_rx::{self, Complete, EthernetBatch, EthernetStage, Fragments, Queued, ReceiveError},
+    mt7925_rx::{
+        self, Complete, EthernetBatch, EthernetStage, Fragments, ManagementPacket, Queued,
+        ReceiveError,
+    },
     mt7925_station::Stations,
     mt7925_status,
     streaming::{self, CpuPacket},
@@ -312,14 +315,12 @@ impl State {
 /// commands or acquire an RX ring lock. Queue control work instead.
 pub(crate) trait Management: Send + Sync + 'static {
     // A management capture is minted only from the actual open peer and
-    // station registry, before the ring may reuse the descriptor. Other
-    // non-data frames still retain their original bytes for discovery.
-    fn non_data(
-        &self,
-        epoch: Epoch,
-        source: Option<ManagementCapture>,
-        frame: rx_normalize::Frame<'_, '_, CpuPacket>,
-    ) -> Result;
+    // station registry, before the ring may reuse the descriptor. It is
+    // detached before publication to the control inbox.
+    fn receive_management(&self, packet: ManagementPacket) -> Result;
+    // Non-data without a qualified receipt is discovery/monitor input,
+    // never a deferred connection event or a new WCID lookup.
+    fn non_data(&self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result;
     fn rejected(&self, epoch: Epoch, error: ReceiveError);
     fn malformed(&self, epoch: Epoch, packet: PacketKind, error: mac_rx::Error);
     fn discarded(&self, link: Link, reason: Discard);
@@ -551,15 +552,28 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> Association<
         bytes[..2].copy_from_slice(&control.to_wire());
         let length = control.fixed_header_len();
         cursor.read_into(bytes.get_mut(2..length)?).ok()?;
-        let source = self.capture_source(epoch, frame.metadata().wlan)?;
-        ManagementCapture::new(
-            source,
-            epoch,
-            frame.metadata(),
-            frame.plan().format(),
-            &bytes[..length],
-        )
-        .ok()
+        let mut state = self.state.lock();
+        if !self.admitted(&state) {
+            return None;
+        }
+        let (station, peer) = self.identity(epoch, frame.metadata().wlan)?;
+        state
+            .peer(peer)?
+            .owner
+            .with_link(station, |link, _, keys| {
+                let source = self
+                    .stations
+                    .encode(|registry| ManagementSource::new(registry, link).ok())?;
+                ManagementCapture::new(
+                    source,
+                    epoch,
+                    frame.metadata(),
+                    frame.plan().format(),
+                    &bytes[..length],
+                    keys,
+                )
+                .ok()
+            })?
     }
 
     fn arm(this: &Arc<Self>, state: &mut State, now: u64) {
@@ -1239,8 +1253,12 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         let _gate = self.gate.lock();
         let admitted = self.admitted(&self.state.lock());
         if admitted {
-            let source = self.capture_management(epoch, &frame);
-            self.delivery.management().non_data(epoch, source, frame)
+            if let Some(capture) = self.capture_management(epoch, &frame) {
+                let packet = ManagementPacket::detach(frame, capture)?;
+                self.delivery.management().receive_management(packet)
+            } else {
+                self.delivery.management().non_data(epoch, frame)
+            }
         } else {
             Ok(())
         }

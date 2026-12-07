@@ -1,0 +1,71 @@
+# Wyse native MT7925 control path (#360)
+
+## Management RX ownership
+
+The #266 foundation (published at 182f06d) retains the original MLME,
+connection BSS hold, exact management TX ticket/physical PID and deadline
+service. #360 extends those owners; it must not allocate a parallel SME.
+
+The receive adapter now captures the station and parent activation, original
+link admission revision, normalized header, channel and (for authenticated
+hardware plaintext) the actual installed key programming epoch and RX PN.
+The source is resolved under the native association delivery gate before the
+ring may reuse its descriptor. An unqualified non-data callback is
+discovery/monitor input only, not a way to resolve a new station for an old
+packet.
+
+The reference MT7925 RX descriptor handling
+(drivers/net/wireless/mediatek/mt76/mt7925/mac.c in the qualified kernel
+source) sets DECRYPTED, IV_STRIPPED, MMIC_STRIPPED and MIC_STRIPPED together
+after successful cipher processing. ICV/MIC errors are not authenticated
+ingress. Group 1 supplies the PN for supported CCMP and GCMP ciphers.
+The Rust driver uses its existing cipher selector and exact original RX
+key table; it rejects incompatible restored IV, direction/address class,
+wrong transmitter/BSSID/receiver, missing PN, FCS/ICV/TKIP-MIC errors,
+hardware cipher mismatch and unavailable key programming epoch. It does
+not infer BIP or FILS authentication from a generic decrypted flag.
+
+The shared PMF hardware-plaintext path applies the same protected body
+classification as software AEAD and commits only the management replay
+domain after checking the exact captured key epoch. No data replay floor
+is reset. The final MLME binding requires the matching management proof
+and exact PN, not just a protected bit. The caller must revalidate the
+original source under the native delivery gate and supply the actual
+connection's negotiated policy and operating channel.
+
+ManagementPacket detaches the existing normalized skb fragments into
+owned metadata. The native callback receives that owner, not a borrowed
+ring view. DeferredRx is a preallocated bounded FIFO with an explicit
+seal/join boundary: it rejects overload or closure by returning the
+original packet, calls the control sink outside the queue mutex, and
+drains queued owners before the worker joins. The contiguous path borrows
+original payload bytes; a scattered frame is linearized only in the
+sleepable control worker.
+
+## Current qualification
+
+- Shared PMF: 9 tests passed.
+- MT7925 management RX/TX: 8 tests passed, including all five modern
+  hardware cipher selector values, missing descriptor evidence, wrong
+  channel/header, invalid plaintext, replay, and reprogramming the same
+  key without losing independent replay floors.
+- Strict all-target/all-feature Clippy passed for wireless-mac80211 and
+  wireless-mt7925 with the managed sccache wrapper.
+- Real cfg80211-free ARM64 MT7925 diagnostic module linked; adapter,
+  MT7925 and shared MAC maximum stack frames 2016, 1072 and 1744 bytes
+  respectively, below the 2048-byte qualification limit.
+- The diagnostic instantiates the detached owner and DeferredRx allocation,
+  enqueue and join signatures. This is compile qualification, not a
+  registered production device or runtime hardware proof.
+
+## Integration boundary
+
+Concrete Host (#359) must bind and own the management inbox, arrange
+negotiated PMF policy and host BIP/crypto owners, and call the existing
+association revalidation and Datapath::receive_management bridge.
+Management effects execute outside native and shared owner locks and use
+the existing management transport and deadline service. Join the worker
+and all event producers before per-WCID retirement/reuse. The complete
+scan/MLME/key/event fence remains #360; physical binding and traffic
+qualification are subsequent issues. No synthetic feature capability,
+device registration, firmware acknowledgment or physical fence is used.

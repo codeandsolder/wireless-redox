@@ -13,7 +13,9 @@ use wireless_mac80211::{
     mlme::{self, AuthOwner, Effect, RequestKind, Security, Work, topology},
     pmf::Admitted,
     rx_fragments::PacketNumber,
-    rx_security::{BipAlgorithm, BipKeys, Install, Outcome as KeyOutcome, Proof, Scope, Traffic},
+    rx_security::{
+        BipAlgorithm, BipKeys, Install, KeyTables, Outcome as KeyOutcome, Proof, Scope, Traffic,
+    },
 };
 use wireless_mt7925::{
     mac_rx::{Aggregate, Metadata, Payload, Security as RxSecurity},
@@ -170,9 +172,23 @@ fn receive(
         now,
     )
 }
+const EMPTY_KEYS: KeyTables<'static, [u8; 16]> = KeyTables {
+    pairwise: None,
+    group: None,
+};
+
+fn capture_rx<K>(
+    source: Source,
+    rx: &Metadata,
+    bytes: &[u8],
+    keys: &KeyTables<'_, K>,
+) -> Result<Capture, Error> {
+    let header = Frame::parse(bytes).map_err(|_| Error::Header)?.header();
+    Capture::new(source, EPOCH, rx, FORMAT, header, keys)
+}
+
 fn capture(source: Source, link: Link, bytes: &[u8]) -> TestResult<Capture> {
-    let header = check(Frame::parse(bytes))?.header();
-    check(Capture::new(source, EPOCH, &metadata(link), FORMAT, header))
+    check(capture_rx(source, &metadata(link), bytes, &EMPTY_KEYS))
 }
 
 #[test]
@@ -188,13 +204,7 @@ fn authentication_routes_before_data_association_and_rejects_stale_sources() -> 
     let original = capture(old, link, &auth)?;
     let mut wrong_channel = metadata(link);
     wrong_channel.channel.number = 40;
-    let wrong = check(Capture::new(
-        old,
-        EPOCH,
-        &wrong_channel,
-        FORMAT,
-        &auth[..24],
-    ))?;
+    let wrong = check(capture_rx(old, &wrong_channel, &auth, &EMPTY_KEYS))?;
     let plain = admitted(&auth, None)?;
     assert_eq!(
         receive(binding, wrong, &mut native, &plain, 2),
@@ -203,11 +213,18 @@ fn authentication_routes_before_data_association_and_rejects_stale_sources() -> 
     let mut damaged = metadata(link);
     damaged.raw[3] |= 1 << 24;
     assert_eq!(
-        Capture::new(old, EPOCH, &damaged, FORMAT, &auth[..24]),
+        Capture::new(old, EPOCH, &damaged, FORMAT, &auth[..24], &EMPTY_KEYS),
         Err(Error::Hardware)
     );
     assert_eq!(
-        Capture::new(old, EPOCH, &metadata(link), Format::Ethernet, &auth[..24]),
+        Capture::new(
+            old,
+            EPOCH,
+            &metadata(link),
+            Format::Ethernet,
+            &auth[..24],
+            &EMPTY_KEYS
+        ),
         Err(Error::Hardware)
     );
     let mut substituted = auth.clone();
@@ -556,5 +573,192 @@ fn fils_association_requires_a_protected_transport() -> TestResult {
             Err(Error::Protection)
         );
     }
+    Ok(())
+}
+
+fn reject_wrong_management<K>(
+    source: Source,
+    rx: &Metadata,
+    bytes: &[u8],
+    peer: wireless_mac80211::pmf::Peer,
+    tables: &mut KeyTables<'_, K>,
+    identity: wireless_mac80211::rx_security::Identity,
+) -> TestResult {
+    let arrival = check(capture_rx(source, rx, bytes, tables))?;
+    let mut wrong_channel = CHANNEL;
+    wrong_channel.number = 40;
+    assert!(matches!(
+        arrival.admit_hardware(bytes, peer, wrong_channel, tables),
+        Err(Error::Channel)
+    ));
+    let mut foreign = bytes.to_vec();
+    foreign[10] ^= 4;
+    assert!(matches!(
+        arrival.admit_hardware(&foreign, peer, CHANNEL, tables),
+        Err(Error::Header)
+    ));
+    assert_eq!(
+        check(tables.get(Scope::Pairwise { peer: PEER }))?.floor(identity, Traffic::Management),
+        Ok(PacketNumber::new(0))
+    );
+    // Invalid plaintext classes and truncated bodies do not consume PN.
+    let mut invalid = frame(11, false, &[0; 6]);
+    invalid[1] |= 0x40;
+    let invalid_capture = check(capture_rx(source, rx, &invalid, tables))?;
+    assert!(
+        invalid_capture
+            .admit_hardware(&invalid, peer, CHANNEL, tables)
+            .is_err()
+    );
+    assert!(
+        arrival
+            .admit_hardware(&bytes[..25], peer, CHANNEL, tables)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn decrypted_management_uses_arrival_epoch_and_independent_replay() -> TestResult {
+    use wireless_mac80211::{
+        pmf::Peer,
+        rx_security::{Algorithm, Keys},
+    };
+    let (registry, _, link, _, _) = fixture()?;
+    let source = check(Source::new(&registry, link))?;
+    let peer = Peer::Known {
+        associated: true,
+        pmf: true,
+        pairwise_required: true,
+        beacon_required: false,
+        encrypted_association: false,
+    };
+    for (cipher, algorithm) in [
+        (4, Algorithm::Ccmp128),
+        (9, Algorithm::Ccmp128),
+        (10, Algorithm::Ccmp256),
+        (11, Algorithm::Gcmp128),
+        (12, Algorithm::Gcmp256),
+    ] {
+        let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
+        let mut proposed = Some(vec![0x42; algorithm.key_bytes()]);
+        let mut retired = None;
+        let Install::Program(op) =
+            check(keys.stage(0, algorithm, None, &mut proposed, &mut retired))?
+        else {
+            return Err("key program".into());
+        };
+        check(keys.finish_install(op, KeyOutcome::Accepted))?;
+        let identity = op.identity();
+        let data = check(keys.preflight(
+            identity,
+            Traffic::NonQos,
+            &[PacketNumber::new(100).ok_or("PN")?],
+        ))?;
+        let _ = check(keys.commit_authenticated(data))?;
+        let mut tables = KeyTables {
+            pairwise: Some(&mut keys),
+            group: None,
+        };
+        let mut bytes = frame(12, false, &[3, 0]);
+        bytes[1] |= 0x40;
+        let mut rx = metadata(link);
+        rx.security = RxSecurity {
+            cipher,
+            decrypted: true,
+            pn: Some([0, 0, 0, 0, 0, 9]),
+            ..rx.security
+        };
+        let arrival = check(capture_rx(source, &rx, &bytes, &tables))?;
+        reject_wrong_management(source, &rx, &bytes, peer, &mut tables, identity)?;
+        let admitted = check(arrival.admit_hardware(&bytes, peer, CHANNEL, &mut tables))?;
+        assert_eq!(admitted.body, &[3, 0]);
+        assert_eq!(
+            admitted.proof.ok_or("proof")?.traffic(),
+            Traffic::Management
+        );
+        assert!(
+            arrival
+                .admit_hardware(&bytes, peer, CHANNEL, &mut tables)
+                .is_err()
+        );
+        rx.security.pn = Some([0, 0, 0, 0, 0, 10]);
+        let old = check(capture_rx(source, &rx, &bytes, &tables))?;
+        let keys = check(tables.get_mut(Scope::Pairwise { peer: PEER }))?;
+        let reprogram = check(keys.reprogram_quiesced(identity))?;
+        check(keys.finish_install(reprogram, KeyOutcome::Accepted))?;
+        assert!(
+            old.admit_hardware(&bytes, peer, CHANNEL, &mut tables)
+                .is_err()
+        );
+        assert_eq!(
+            check(tables.get(Scope::Pairwise { peer: PEER }))?.floor(identity, Traffic::Management),
+            Ok(PacketNumber::new(9))
+        );
+        let current = check(capture_rx(source, &rx, &bytes, &tables))?;
+        check(current.admit_hardware(&bytes, peer, CHANNEL, &mut tables))?;
+        assert_eq!(
+            check(tables.get(Scope::Pairwise { peer: PEER }))?.floor(identity, Traffic::NonQos),
+            Ok(PacketNumber::new(100))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn decrypted_management_requires_descriptor_evidence() -> TestResult {
+    use wireless_mac80211::{
+        pmf::Peer,
+        rx_security::{Algorithm, Keys},
+    };
+    let (registry, _, link, _, _) = fixture()?;
+    let source = check(Source::new(&registry, link))?;
+    let peer = Peer::Known {
+        associated: true,
+        pmf: true,
+        pairwise_required: true,
+        beacon_required: false,
+        encrypted_association: false,
+    };
+    let mut keys = Keys::new(Scope::Pairwise { peer: PEER }, false);
+    let mut proposed = Some([0x42; 16]);
+    let mut retired = None;
+    let Install::Program(op) =
+        check(keys.stage(0, Algorithm::Ccmp128, None, &mut proposed, &mut retired))?
+    else {
+        return Err("key program".into());
+    };
+    check(keys.finish_install(op, KeyOutcome::Accepted))?;
+    let mut tables = KeyTables {
+        pairwise: Some(&mut keys),
+        group: None,
+    };
+    let mut bytes = frame(12, false, &[3, 0]);
+    bytes[1] |= 0x40;
+    let mut rx = metadata(link);
+    rx.security = RxSecurity {
+        cipher: 4,
+        decrypted: true,
+        ..rx.security
+    };
+    rx.security.pn = None;
+    assert_eq!(
+        capture_rx(source, &rx, &bytes, &tables),
+        Err(Error::Protection)
+    );
+    rx.security.pn = Some([0, 0, 0, 0, 0, 11]);
+    rx.security.icv_error = true;
+    assert_eq!(
+        capture_rx(source, &rx, &bytes, &tables),
+        Err(Error::Hardware)
+    );
+    rx.security.icv_error = false;
+    rx.security.decrypted = false;
+    let raw = check(capture_rx(source, &rx, &bytes, &tables))?;
+    assert!(
+        raw.admit_hardware(&bytes, peer, CHANNEL, &mut tables)
+            .is_err()
+    );
+
     Ok(())
 }
