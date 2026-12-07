@@ -96,6 +96,7 @@ where
     pending: Option<InFlight>,
     faulted: bool,
     bound: bool,
+    joined: bool,
 }
 
 fn errno(error: Error) -> DError {
@@ -501,13 +502,14 @@ where
 
     /// The sole physical owner supplies the exact post-retirement proof.
     /// No Port access is attempted here; all original scan work is
-    /// aborted and its terminal receipt joined before cache/PHY removal.
+    /// aborted and its terminal receipt joined before MLME retirement.
+    /// Retain the BSS database until the original connection holds join.
     #[inline(never)]
-    fn retired(&mut self, proof: &DeviceRetirement<'_, P>) -> DResult<()> {
+    fn join_retired(&mut self, proof: &DeviceRetirement<'_, P>) -> DResult<()> {
         if !proof.matches(&self.port) {
             return Err(DError::STALE);
         }
-        if !self.bound {
+        if !self.bound || self.joined {
             return Ok(());
         }
         drop(self.routes.take());
@@ -534,6 +536,22 @@ where
             }
         }
         self.batch = None;
+        self.joined = true;
+        Ok(())
+    }
+
+    /// The original management owner has now joined all BSS references.
+    /// If one remains, retain the exact cache and retry after its release.
+    fn retire_cache(&mut self, proof: &DeviceRetirement<'_, P>) -> DResult<()> {
+        if !proof.matches(&self.port) {
+            return Err(DError::STALE);
+        }
+        if !self.bound {
+            return Ok(());
+        }
+        if !self.joined {
+            return Err(DError::BUSY);
+        }
         loop {
             let retired = self.core.inspect_retained(self.id, |frontend, _| {
                 Ok::<_, DError>(
@@ -619,7 +637,7 @@ where
             pin_init!(Self {
                 runner <- kernel::new_mutex!(Runner {
                     port, core, id, project, routes, net, publisher, qualified,
-                    timing, antennas, batch: None, pending: None, faulted: false, bound: false,
+                    timing, antennas, batch: None, pending: None, faulted: false, bound: false, joined: false,
                 }, "mt7925-scan-runner"),
                 gate <- kernel::new_mutex!(Gate { sealed: false, requested: false, armed: false }, "mt7925-scan-wake"),
                 work <- DelayedWork::new(
@@ -682,14 +700,18 @@ where
         Ok(())
     }
 
-    pub(crate) fn retired(&self, proof: &DeviceRetirement<'_, P>) -> DResult<()> {
+    pub(crate) fn join_retired(&self, proof: &DeviceRetirement<'_, P>) -> DResult<()> {
         {
             let gate = self.gate.lock();
             if !gate.sealed || gate.armed {
                 return Err(DError::BUSY);
             }
         }
-        self.runner.lock().retired(proof)
+        self.runner.lock().join_retired(proof)
+    }
+
+    pub(crate) fn retire_cache(&self, proof: &DeviceRetirement<'_, P>) -> DResult<()> {
+        self.runner.lock().retire_cache(proof)
     }
 }
 

@@ -854,6 +854,72 @@ static SEAL_SCAN_SERVICE: fn(&ScanService) -> DResult<()> = ScanService::seal_jo
 static RETIRE_SCAN_SERVICE: fn(
     &ScanService,
     &super::mt7925_driver::DeviceRetirement<'_, PciFrontend>,
-) -> DResult<()> = ScanService::retired;
+) -> DResult<()> = ScanService::join_retired;
+#[used]
+static RETIRE_SCAN_CACHE: fn(
+    &ScanService,
+    &super::mt7925_driver::DeviceRetirement<'_, PciFrontend>,
+) -> DResult<()> = ScanService::retire_cache;
 #[used]
 static RUN_SCAN_SERVICE: fn(Arc<ScanService>) = <ScanService as kernel::workqueue::WorkItem>::run;
+
+// Force compilation of the connection/cache path with the actual retained
+// kernel request buffers and the composite family, not a second station.
+use prod::connection::{Original, ReleasedConnection, RetiredConnection};
+use wireless_cfg80211::{
+    dispatch::bss,
+    runtime::connection::{Selection, Superseded},
+};
+
+#[used]
+static SELECT_CONNECTION_BSS: fn(
+    &mut MtDevice,
+    &Original,
+    u64,
+    fn(&bss::View<'_>) -> bool,
+) -> DResult<bss::Hold> = MtDevice::select_bss;
+#[used]
+static INSPECT_CONNECTION_BSS: fn(
+    &mut MtDevice,
+    &bss::Hold,
+    u64,
+    fn(bss::View<'_>) -> DResult<()>,
+) -> DResult<()> = MtDevice::with_bss;
+#[used]
+static RELEASE_CONNECTION_BSS: fn(&mut MtDevice, &mut Option<bss::Hold>) -> DResult<()> =
+    MtDevice::release_bss;
+#[used]
+static BEGIN_CONNECTION: fn(
+    &mut MtDevice,
+    &Inv<'_>,
+    &mut Option<Original>,
+    &mut Selection,
+    u64,
+) -> DResult<mlme::Effect> = MtDevice::begin_connection;
+#[used]
+static CONTINUE_AUTH: fn(
+    &mut MtDevice,
+    &Inv<'_>,
+    &mut Option<Original>,
+    u64,
+) -> DResult<(mlme::Effect, Superseded<RequestBuffer>)> = MtDevice::continue_authentication;
+#[used]
+static ASSOCIATE_CONNECTION: fn(
+    &mut MtDevice,
+    &Inv<'_>,
+    &mut Option<Original>,
+    &mlme::topology::Target,
+    u64,
+) -> DResult<mlme::Effect> = MtDevice::associate;
+#[used]
+static DRAIN_CONNECTION: unsafe fn(
+    &mut MtDevice,
+    InterfaceId,
+    mlme::Ticket,
+    u64,
+) -> DResult<RetiredConnection> = MtDevice::connection_drained;
+#[used]
+static RELEASE_CONNECTION: fn(
+    &mut MtDevice,
+    &mut Option<RetiredConnection>,
+) -> DResult<ReleasedConnection> = MtDevice::release_connection;

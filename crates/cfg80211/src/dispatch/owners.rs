@@ -389,6 +389,7 @@ pub struct Selected<'a> {
 /// Reserve a station attempt in the existing MLME state machine.
 /// # Errors
 /// Foreign activation, wrong BSS selection or native MLME rejection.
+#[inline(never)]
 pub fn connect<P: ProfileSource>(
     registry: &Registry<'_, P>,
     socket: Socket,
@@ -499,6 +500,7 @@ fn binding<P: ProfileSource>(
 /// until the returned transmission and any retries have retired.
 /// # Errors
 /// Stale activation, foreign socket, wrong held BSS/target/algorithm or phase.
+#[inline(never)]
 pub fn continue_authentication<P: ProfileSource>(
     registry: &Registry<'_, P>,
     socket: Socket,

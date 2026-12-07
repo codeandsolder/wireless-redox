@@ -37,7 +37,7 @@ impl AsRef<[u8]> for FrameOwner {
         self.0.as_slice()
     }
 }
-type Cache = bss::Cache<FrameOwner, Arena<bss::Slot<FrameOwner>>>;
+pub(super) type Cache = bss::Cache<FrameOwner, Arena<bss::Slot<FrameOwner>>>;
 
 struct Flight {
     ticket: Ticket,
@@ -546,6 +546,12 @@ impl ScanState {
         self.frequencies = Some(frequencies);
         self.flight = None;
         Ok((buffer, id))
+    }
+
+    /// The same cache and decoder storage are shared by scan and
+    /// connection admission under the original Core serialization.
+    pub(super) fn connection_resources(&mut self) -> (&mut Cache, &mut [u32; INDEX_LEN]) {
+        (&mut self.cache, &mut self.index)
     }
 
     pub(crate) fn generation(&self) -> u32 {

@@ -160,6 +160,29 @@ impl<B: AsRef<[u8]>> Request<B> {
         station::connect(&request, self.target, decode.limits, true)
     }
 
+    /// Select and retain the actual BSS for this original request.
+    /// The caller qualifies each candidate's security and radio evidence
+    /// before the cache ranks eligible records. Split association must
+    /// instead use the original authentication connection's held BSS.
+    ///
+    /// # Errors
+    /// Invalid retained request, closed cache or no eligible matching BSS.
+    pub fn select_bss<T: AsRef<[u8]>, S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>>(
+        &self,
+        cache: &mut bss::Cache<T, S>,
+        decode: &mut Decode<'_>,
+        now: u64,
+        eligible: impl Fn(&bss::View<'_>) -> bool,
+    ) -> Result<bss::Hold> {
+        let request = self.view(decode)?;
+        if request.mode == Mode::Associate {
+            return Err(Error::INVALID);
+        }
+        cache.select(request.bss, now, |view| {
+            view.id.wiphy() == self.target.id().wiphy() && eligible(view)
+        })
+    }
+
     /// Original transport-owned buffer, never a reconstructed IE stream.
     #[must_use = "retire the original secure request owner outside serialization"]
     pub fn into_buffer(self) -> B {
@@ -294,6 +317,56 @@ pub struct Retired<B> {
     pub association: Option<Request<B>>,
 }
 
+/// Original connection storage after releasing the exact cache hold.
+/// The caller joins the notice and retires these request buffers outside
+/// the serialization boundary.
+#[derive(Debug)]
+#[must_use = "publish the actual transition and retire the original request storage"]
+pub struct Released<B> {
+    /// Transition and any next connection preparation work.
+    pub effect: Effect,
+    /// Original combined request or latest split auth request.
+    pub primary: Request<B>,
+    /// Separate accepted association request, if any.
+    pub association: Option<Request<B>>,
+}
+
+impl<B> Retired<B> {
+    /// Release the exact original BSS only after the actual native drain.
+    /// On failure retain the whole receipt, including both request owners,
+    /// for retry with the correct original cache.
+    ///
+    /// # Errors
+    /// Foreign or stale cache reference.
+    pub fn release_bss<T: AsRef<[u8]>, S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>>(
+        slot: &mut Option<Self>,
+        cache: &mut bss::Cache<T, S>,
+    ) -> Result<Released<B>> {
+        let Self {
+            effect,
+            bss,
+            primary,
+            association,
+        } = slot.take().ok_or(Error::STALE)?;
+        match cache.release(bss) {
+            Ok(()) => Ok(Released {
+                effect,
+                primary,
+                association,
+            }),
+            Err((error, bss)) => {
+                *slot = Some(Self {
+                    effect,
+                    bss,
+                    primary,
+                    association,
+                });
+                Err(error)
+            }
+        }
+    }
+}
+
 impl<B: AsRef<[u8]>> Connection<B> {
     /// Reserve against actual BSS contents and the native station owner.
     ///
@@ -302,6 +375,7 @@ impl<B: AsRef<[u8]>> Connection<B> {
     ///
     /// # Errors
     /// Foreign or stale BSS, mismatched algorithm/topology or MLME rejection.
+    #[inline(never)]
     pub fn begin<
         P: ProfileSource,
         T: AsRef<[u8]>,
@@ -315,24 +389,13 @@ impl<B: AsRef<[u8]>> Connection<B> {
         decode: &mut Decode<'_>,
         now: u64,
     ) -> Result<(Self, Effect)> {
-        let owner = request.as_ref().ok_or(Error::INVALID)?;
-        let view = owner.view(decode)?;
-        selected.authentication.validate(&view, decode.limits)?;
-        let hold = selected.bss.as_ref().ok_or(Error::INVALID)?;
-        let bss = cache.view(hold.id(), now).ok_or(Error::STALE)?;
-        validate_bss(&bss, &selected.topology, &view)?;
-        let selection = owners::Selected {
-            bss: hold,
-            topology: selected.topology,
-            peer: selected.peer,
-            authentication: selected.authentication.owner,
-        };
-        let (binding, effect) = owners::connect(
+        let (binding, effect) = Self::prepare_begin(
             registry,
-            owner.transport.context.socket,
+            cache,
             native,
-            &view,
-            &selection,
+            request.as_ref().ok_or(Error::INVALID)?,
+            selected,
+            decode,
             now,
         )?;
         Ok((
@@ -346,6 +409,43 @@ impl<B: AsRef<[u8]>> Connection<B> {
             },
             effect,
         ))
+    }
+
+    // Keep borrowed request validation and the topology copy out of the
+    // stack frame that constructs the owned connection and effect.
+    #[inline(never)]
+    fn prepare_begin<
+        P: ProfileSource,
+        T: AsRef<[u8]>,
+        S: AsRef<[bss::Slot<T>]> + AsMut<[bss::Slot<T>]>,
+    >(
+        registry: &Registry<'_, P>,
+        cache: &bss::Cache<T, S>,
+        native: &mut mlme::Station,
+        owner: &Request<B>,
+        selected: &Selection,
+        decode: &mut Decode<'_>,
+        now: u64,
+    ) -> Result<(ConnectionBinding, Effect)> {
+        let view = owner.view(decode)?;
+        selected.authentication.validate(&view, decode.limits)?;
+        let hold = selected.bss.as_ref().ok_or(Error::INVALID)?;
+        let bss = cache.view(hold.id(), now).ok_or(Error::STALE)?;
+        validate_bss(&bss, &selected.topology, &view)?;
+        let selection = owners::Selected {
+            bss: hold,
+            topology: selected.topology,
+            peer: selected.peer,
+            authentication: selected.authentication.owner,
+        };
+        owners::connect(
+            registry,
+            owner.transport.context.socket,
+            native,
+            &view,
+            &selection,
+            now,
+        )
     }
 
     /// Exact original native connection and socket identity.
@@ -457,6 +557,7 @@ impl<B: AsRef<[u8]>> Connection<B> {
     /// # Errors
     /// Foreign socket, invalid auth continuation or stale connection.
     /// The incoming owner remains in its slot on rejection.
+    #[inline(never)]
     pub fn continue_authentication<P: ProfileSource>(
         &mut self,
         registry: &Registry<'_, P>,

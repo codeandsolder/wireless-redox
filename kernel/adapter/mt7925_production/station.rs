@@ -14,7 +14,7 @@ use wireless_cfg80211::{
     inventory::{InterfaceId, LinkId, LinkNumber, ProfileSource, Registry},
     regulatory as rf,
     runtime::{
-        connection::Connection,
+        connection::{Connection, Retired},
         control_port::{self as control, status},
         station::{self, LinkBinding, TxLink},
     },
@@ -444,6 +444,31 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .find(|entry| entry.id.wire() == id)
             .map(|entry| &**entry)
             .ok_or(dispatch::Error::STALE)
+    }
+
+    /// Join the original connection only after shared packet, status,
+    /// key and link owners have drained. The caller must additionally
+    /// have joined the native firmware, management and RF owners.
+    ///
+    /// # Safety
+    /// The exact connection's physical producers have fenced. No future
+    /// callback may use its BSS or secure request allocations.
+    pub(crate) unsafe fn connection_drained(
+        &mut self,
+        id: InterfaceId,
+        ticket: mlme::Ticket,
+        now: u64,
+    ) -> dispatch::Result<Retired<RequestBuffer>> {
+        let owner = Self::find_mut(&mut self.stations, id.wire())?;
+        if self.faulted.is_some()
+            || self.statuses.owns_interface(id)
+            || owner.peer.is_some()
+            || owner.activation.is_some()
+            || owner.links.iter().any(Option::is_some)
+        {
+            return Err(dispatch::Error::BUSY);
+        }
+        Connection::drained(&mut owner.connection, &mut owner.native, ticket, now)
     }
 
     /// Register the actual peer against the original accepted association.

@@ -371,10 +371,15 @@ impl<H: Host> Physical<H> {
         self.close_native()?;
         terminal::Deferred::seal_join(&self.status)?;
         if let Some(scan) = &self.scan {
-            scan.retired(retired).map_err(errno)?;
+            scan.join_retired(retired).map_err(errno)?;
+        }
+        // MLME may retain a BSS hold even after all scanning is fenced.
+        // The host releases those original references before cache removal.
+        self.host.retired(retired)?;
+        if let Some(scan) = &self.scan {
+            scan.retire_cache(retired).map_err(errno)?;
         }
         drop(self.scan.take());
-        self.host.retired(retired)?;
         self.sink.detach().map_err(errno)?;
         if let Some(publication) = &mut self.publication {
             // SAFETY: the PCI callback supplies the original complete
