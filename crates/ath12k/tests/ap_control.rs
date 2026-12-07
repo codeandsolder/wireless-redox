@@ -306,3 +306,83 @@ fn retained_network_identity_and_replacement_geometry() -> Result<(), String> {
     ));
     Ok(())
 }
+
+#[test]
+fn single_association_owns_all_negotiated_variable_parameters() -> Result<(), String> {
+    use wireless_ath12k::{
+        wmi_assoc::{Association, Eht, He, MAX_BYTES, Mcs, SingleAssociation},
+        wmi_peer::Target,
+    };
+    let target = Target {
+        vif: TARGET,
+        address: [2, 0, 0, 0, 0, 1],
+    };
+    let mut expected = [0; MAX_BYTES];
+    let (owned, len) = {
+        let rates = [12, 24, 48, 108];
+        let ht = [0, 3, 7, 15];
+        let he = [
+            Mcs {
+                rx: 0xfffa,
+                tx: 0xfffe,
+            },
+            Mcs {
+                rx: 0xfffe,
+                tx: 0xfffe,
+            },
+        ];
+        let eht = [Mcs { rx: 0x11, tx: 0x22 }];
+        let input = Association {
+            aid: 123,
+            new_assoc: true,
+            nss: 2,
+            legacy_rates: &rates,
+            ht_rates: &ht,
+            he: He {
+                mcs: &he,
+                ..He::default()
+            },
+            eht: Eht {
+                mcs: &eht,
+                ..Eht::default()
+            },
+            ..Association::default()
+        };
+        let len = input
+            .write(target, &mut expected)
+            .map_err(|e| format!("{e:?}"))?;
+        (
+            SingleAssociation::new(target, input).map_err(|e| format!("{e:?}"))?,
+            len,
+        )
+    };
+    let mut actual = [0; MAX_BYTES];
+    let written = owned
+        .parameters()
+        .write(target, &mut actual)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(written, len);
+    assert_eq!(&actual[..written], &expected[..len]);
+    assert!(
+        SingleAssociation::new(
+            target,
+            Association {
+                nss: 0,
+                ..Association::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        SingleAssociation::new(
+            target,
+            Association {
+                nss: 1,
+                legacy_rates: &[0; 129],
+                ..Association::default()
+            }
+        )
+        .is_err()
+    );
+    Ok(())
+}

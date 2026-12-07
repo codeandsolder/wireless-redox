@@ -490,3 +490,254 @@ impl Ap {
             .map_err(|_| Failure::Kernel(EINVAL))
     }
 }
+
+/// Remote peer reservation, including the original shared AID and radio-wide
+/// power-save registration. A peer may exist before userspace associates it.
+#[must_use = "retain through firmware deletion and shared producer retirement"]
+pub(crate) struct ApPeer {
+    target: VifTarget,
+    address: [u8; 6],
+    physical: KBox<super::data_peer::Owner>,
+    association: Option<PeerAssociation>,
+    closing: bool,
+}
+
+struct PeerAssociation {
+    parameters: KBox<wireless_ath12k::wmi_assoc::SingleAssociation>,
+    station: wireless_mac80211::ap::power_save::Station,
+}
+
+impl ApPeer {
+    pub(crate) fn reserve<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        address: [u8; 6],
+    ) -> Outcome<Self> {
+        ap.data_grant(runtime, authority)?;
+        let physical = super::data_peer::Owner::reserve(
+            runtime,
+            authority.registry,
+            ap.provision,
+            address,
+            super::data_peer::Purpose::Remote,
+        )
+        .map_err(Failure::Kernel)?;
+        Ok(Self {
+            target: ap.target(),
+            address,
+            physical,
+            association: None,
+            closing: false,
+        })
+    }
+
+    fn check(&self, ap: &Ap) -> Outcome<()> {
+        if self.target != ap.target() {
+            return Err(Failure::State(ApError::Stale));
+        }
+        if let Some(association) = &self.association {
+            ap.shared
+                .validate_association(association.station.association())
+                .map_err(invalid)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn identity(&self) -> wireless_ath12k::peer::Single {
+        self.physical.identity()
+    }
+
+    /// Retain the negotiated capabilities and exact shared AP AID. The
+    /// power-save policy is supplied by the qualified physical frontend,
+    /// not inferred from requested station capabilities.
+    pub(crate) fn associate<P: htc::Protocol, I: ProfileSource, R: PolicyProvider, B>(
+        &mut self,
+        ap: &mut Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        pool: &mut wireless_core::ApPackets<B>,
+        parameters: wireless_ath12k::wmi_assoc::Association<'_>,
+        policy: wireless_mac80211::ap::power_save::StationPolicy,
+        delivery: wireless_mac80211::ap::AccessCategories,
+        max_service: wireless_mac80211::ap::power_save::MaxService,
+    ) -> Outcome<()> {
+        self.check(ap)?;
+        ap.data_grant(runtime, authority)?;
+        if self.closing || self.association.is_some() {
+            return Err(Failure::State(ApError::Busy));
+        }
+        let aid = wireless_mac80211::ap::Aid::new(
+            u16::try_from(parameters.aid).map_err(|_| Failure::Kernel(EINVAL))?,
+        )
+        .map_err(invalid)?;
+        let parameters = KBox::new(
+            wireless_ath12k::wmi_assoc::SingleAssociation::new(
+                wireless_ath12k::wmi_peer::Target {
+                    vif: self.target,
+                    address: self.address,
+                },
+                parameters,
+            )
+            .map_err(|_| Failure::Kernel(EINVAL))?,
+            GFP_KERNEL,
+        )
+        .map_err(|error| Failure::Kernel(error.into()))?;
+        let association = ap.shared.associate(aid).map_err(invalid)?;
+        let station = match wireless_mac80211::ap::power_save::Station::new(
+            pool,
+            association,
+            policy,
+            delivery,
+            max_service,
+        ) {
+            Ok(station) => station,
+            Err(error) => {
+                ap.shared.disassociate(association).map_err(invalid)?;
+                return Err(invalid(error));
+            }
+        };
+        self.association = Some(PeerAssociation {
+            parameters,
+            station,
+        });
+        Ok(())
+    }
+
+    /// Advance the original WMI/REO owner using immutable retained
+    /// association parameters. No WMI association acknowledgement is
+    /// inferred from command submission.
+    pub(crate) fn advance<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &mut self,
+        ap: &Ap,
+        runtime: &mut Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+    ) -> Outcome<super::data_peer::Progress> {
+        self.check(ap)?;
+        if !self.closing {
+            ap.data_grant(runtime, authority)?;
+        }
+        let parameters = self.association.as_ref().map(|a| a.parameters.parameters());
+        self.physical
+            .advance(runtime, authority.registry, parameters.as_ref())
+            .map_err(Failure::Kernel)
+    }
+
+    pub(crate) fn mapped<P: htc::Protocol>(
+        &self,
+        runtime: &Runtime<'_, P>,
+    ) -> Outcome<wireless_ath12k::peer::Resolved> {
+        self.physical.mapped(runtime).map_err(Failure::Kernel)
+    }
+
+    /// # Safety
+    /// The caller retains the original RX mappings, key authority and
+    /// shared TX/queue owners until their ordered retirement.
+    pub(crate) unsafe fn activate<P: htc::Protocol, I: ProfileSource, R: PolicyProvider>(
+        &self,
+        ap: &Ap,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        expected: wireless_ath12k::peer::Resolved,
+    ) -> Outcome<()> {
+        self.check(ap)?;
+        ap.data_grant(runtime, authority)?;
+        if self.association.is_none() || self.closing {
+            return Err(Failure::State(ApError::Busy));
+        }
+        // SAFETY: the frontend supplies and retains the original producers.
+        unsafe {
+            self.physical
+                .activate(runtime, authority.registry, expected)
+        }
+        .map_err(Failure::Kernel)
+    }
+
+    /// Borrow the original power-save station and physical peer for
+    /// queue/key operations. No alternate station registration is needed.
+    pub(crate) fn owners(
+        &mut self,
+    ) -> (
+        &mut super::data_peer::Owner,
+        Option<&mut wireless_mac80211::ap::power_save::Station>,
+    ) {
+        (
+            &mut self.physical,
+            self.association.as_mut().map(|a| &mut a.station),
+        )
+    }
+
+    /// Close packet admission before allowing hardware deletion.
+    pub(crate) fn close<B>(&mut self, pool: &mut wireless_core::ApPackets<B>) -> Outcome<()> {
+        if let Some(association) = &self.association {
+            association.station.close(pool).map_err(invalid)?;
+        }
+        self.closing = true;
+        self.physical.close();
+        Ok(())
+    }
+
+    /// # Safety
+    /// Original key, RX and TX users have joined; the shared power-save
+    /// registration must additionally have no outstanding packet/service.
+    pub(crate) unsafe fn drained<P: htc::Protocol, B>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        pool: &wireless_core::ApPackets<B>,
+    ) -> Outcome<()> {
+        if let Some(association) = &self.association
+            && !association.station.drained(pool).map_err(invalid)?
+        {
+            return Err(Failure::State(ApError::Busy));
+        }
+        // SAFETY: caller supplies the original complete producer fence.
+        unsafe { self.physical.drained(runtime) }.map_err(Failure::Kernel)
+    }
+
+    fn release_shared<B>(
+        &mut self,
+        ap: &mut Ap,
+        pool: &mut wireless_core::ApPackets<B>,
+    ) -> Outcome<()> {
+        if let Some(association) = &self.association {
+            association.station.retire(pool).map_err(invalid)?;
+            ap.shared
+                .disassociate(association.station.association())
+                .map_err(invalid)?;
+            self.association = None;
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// Both deletion receipts (or never-published creation) and all original
+    /// event/packet readers have drained. AID reuse follows physical retirement.
+    pub(crate) unsafe fn release<P: htc::Protocol, B>(
+        &mut self,
+        ap: &mut Ap,
+        runtime: &Runtime<'_, P>,
+        pool: &mut wireless_core::ApPackets<B>,
+    ) -> Outcome<()> {
+        self.check(ap)?;
+        if !self.closing {
+            return Err(Failure::State(ApError::Busy));
+        }
+        // SAFETY: the exact original peer is fenced by the caller.
+        unsafe { self.physical.release_drained(runtime) }.map_err(Failure::Kernel)?;
+        self.release_shared(ap, pool)
+    }
+
+    pub(crate) fn retire_fenced<P: htc::Protocol, B>(
+        &mut self,
+        ap: &mut Ap,
+        proof: &super::hif_start::Drained<'_, P>,
+        pool: &mut wireless_core::ApPackets<B>,
+    ) -> Outcome<()> {
+        self.check(ap)?;
+        self.close(pool)?;
+        self.physical
+            .retire_fenced(proof)
+            .map_err(Failure::Kernel)?;
+        self.release_shared(ap, pool)
+    }
+}
