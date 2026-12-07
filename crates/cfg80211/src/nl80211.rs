@@ -222,6 +222,20 @@ impl<'a> Attributes<'a> {
         Ok(())
     }
 
+    /// Commit a group of related attributes atomically.
+    /// On failure the original committed extent remains unchanged.
+    pub(crate) fn transaction(
+        &mut self,
+        fill: impl FnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let start = self.position;
+        let result = fill(self);
+        if result.is_err() {
+            self.position = start;
+        }
+        result
+    }
+
     /// Append a nested attribute. Pass the original raw attribute ID,
     /// including `NLA_F_NESTED` only where the Linux ABI sets it.
     /// Child failure leaves the parent cursor unchanged.

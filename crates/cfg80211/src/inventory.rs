@@ -162,7 +162,9 @@ pub struct Profile<'a> {
 /// borrowed radio views. Iteration must be repeatable and side-effect free;
 /// no self-referential kernel object or dynamic dispatch is needed.
 pub trait ProfileSource {
-    /// Qualified physical radio views.
+    /// Qualified physical radio views in stable UAPI radio-index order.
+    /// Each position is also the corresponding `VIF_RADIO_MASK` bit.
+    /// The order must remain immutable for this wiphy incarnation.
     fn radios(&self) -> impl Iterator<Item = Radio<'_>>;
     /// Qualified logical concurrency alternatives.
     fn combinations(&self) -> &[Combination];
@@ -201,6 +203,7 @@ fn valid_profile(profile: &impl ProfileSource) -> bool {
     };
     let software = profile.software_roles();
     common.valid()
+        && profile.radios().count() <= u32::BITS as usize
         && software & !common.roles == 0
         && profile
             .combinations()
