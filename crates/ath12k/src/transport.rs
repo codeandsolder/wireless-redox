@@ -12,8 +12,8 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    regulatory, regulatory_policy, vdev, wmi, wmi_assoc, wmi_init, wmi_peer, wmi_regulatory,
-    wmi_startup, wmi_vdev,
+    regulatory, regulatory_policy, spatial_reuse_control as sr_control, vdev, wmi, wmi_assoc,
+    wmi_init, wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 
@@ -57,6 +57,8 @@ pub enum Error {
     Vdev(vdev::Error),
     /// Peer lifecycle validation failed.
     Peer(peer::Error),
+    /// Spatial-reuse publication or authorization was rejected.
+    SpatialReuse(sr_control::Error),
     /// The operation requires the shared group peer registry.
     PeerRegistryRequired,
     /// Dependent peer ownership prevents the requested interface operation.
@@ -317,6 +319,9 @@ impl ScanFrame {
     }
 }
 
+/// Encoded spatial-reuse command and optional original update-stage identity.
+pub type SpatialReuseFrame = CommandFrame<36, Option<sr_control::StageTicket>>;
+
 /// Encoded virtual device lifecycle command.
 pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Ticket>;
 /// Encoded peer creation, association, or deletion command.
@@ -365,6 +370,10 @@ enum Purpose {
         rf: bool,
     },
     Peer(peer::Ticket),
+    SpatialReuse {
+        vdev_revision: u64,
+        rf: bool,
+    },
 }
 
 /// A unique prepublication reservation, independent of packet/DMA ownership.
@@ -648,6 +657,7 @@ pub struct Transport {
     lmac: Option<dp_lmac::Program>,
     monitor_pending: Option<Command>,
     vdevs: vdev::Registry,
+    vdev_revision: u64,
     regulatory: regulatory::Owner,
 }
 
@@ -711,6 +721,7 @@ impl Transport {
             lmac: None,
             monitor_pending: None,
             vdevs: vdev::Registry::new(),
+            vdev_revision: 0,
             regulatory: regulatory::Owner::new(boot),
         })
     }
@@ -1500,7 +1511,12 @@ impl Transport {
         }
         let endpoint = ready.plan().endpoint();
         let mut frame = [0; wmi_vdev::MAX_COMMAND_BYTES + 8];
+        let revision = self
+            .vdev_revision
+            .checked_add(1)
+            .ok_or(Error::SerialExhausted)?;
         let prepared = self.vdevs.prepare(command, &mut frame[8..])?;
+        self.vdev_revision = revision;
         let mut reservation = match self.reserve(endpoint, prepared.bytes) {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -1518,6 +1534,67 @@ impl Transport {
             frame,
             reservation,
             ticket: prepared.ticket,
+        })
+    }
+
+    /// Reserve a typed, live-authorized spatial reuse command.
+    ///
+    /// The caller retains the RF/power owners through CE publication; this
+    /// layer independently checks the acknowledged boot and live VDEV cohort.
+    /// No raw WMI send can substitute for the authorization token.
+    /// # Errors
+    /// Wrong boot/profile, stale or incomplete VDEV cohort, active monitor,
+    /// revoked regulatory publication or unavailable HTC credits.
+    pub fn prepare_spatial_reuse(
+        &mut self,
+        command: sr_control::AuthorizedCommand<'_>,
+    ) -> Result<SpatialReuseFrame, Error> {
+        let ready = self.runtime_radio()?;
+        if ready.radio() != command.radio {
+            return Err(Error::WrongRadioPlan);
+        }
+        let caps = self.phy_capabilities().ok_or(Error::RadioNotReady)?;
+        command
+            .profile
+            .validate(&caps.services)
+            .map_err(Error::SpatialReuse)?;
+        if let Some(target) = command.target {
+            let state = self.vdevs.state(target)?;
+            if state.busy
+                || matches!(
+                    state.phase,
+                    vdev::Phase::Vacant | vdev::Phase::Deleted | vdev::Phase::Faulted
+                )
+            {
+                return Err(Error::Vdev(vdev::Error::WrongPhase));
+            }
+        }
+        if command.rf
+            && (!self.regulatory_programmed()
+                || self.monitor_pending.is_some()
+                || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
+                || !self
+                    .vdevs
+                    .spatial_reuse_cohort(command.radio, command.cohort))
+        {
+            return Err(Error::SpatialReuse(sr_control::Error::Identity));
+        }
+        let ticket = command.ticket();
+        let rf = command.rf;
+        let encoded = command.into_frame();
+        let mut frame = [0; 36];
+        let payload = encoded.as_bytes();
+        frame[8..8 + payload.len()].copy_from_slice(payload);
+        let mut reservation = self.reserve(ready.plan().endpoint(), payload.len())?;
+        frame[..8].copy_from_slice(&reservation.header.to_wire());
+        reservation.purpose = Purpose::SpatialReuse {
+            vdev_revision: self.vdev_revision,
+            rf,
+        };
+        Ok(CommandFrame {
+            frame,
+            reservation,
+            ticket,
         })
     }
 
@@ -1591,6 +1668,21 @@ impl Transport {
         publish: bool,
     ) -> Result<(), Error> {
         match reservation.purpose {
+            Purpose::SpatialReuse { vdev_revision, rf } if publish => {
+                if vdev_revision != self.vdev_revision
+                    || (rf
+                        && (!self.regulatory_programmed()
+                            || self.monitor_pending.is_some()
+                            || matches!(
+                                self.monitor_mode(),
+                                Some(dp_lmac::MonitorMode::Capture(_))
+                            )))
+                {
+                    Err(Error::SpatialReuse(sr_control::Error::Identity))
+                } else {
+                    Ok(())
+                }
+            }
             Purpose::Vdev { rf: true, .. } if publish && !self.regulatory_programmed() => {
                 Err(regulatory::Error::NotProgrammed.into())
             }
@@ -1810,6 +1902,7 @@ impl Transport {
                 wmi_vdev::is_command(id)
                     || wmi_peer::is_command(id)
                     || wmi_regulatory::is_command(id)
+                    || sr_control::owns_command(payload)
             })
         {
             return Err(Error::ControlState);
@@ -1880,7 +1973,13 @@ impl Transport {
                 self.validate_monitor(mode, self.monitor_mode().ok_or(Error::LmacNotReady)?)?;
                 Ok(Some(command))
             }
-            (Lane::Running, Purpose::Service | Purpose::Vdev { .. } | Purpose::Peer(_)) => Ok(None),
+            (
+                Lane::Running,
+                Purpose::Service
+                | Purpose::Vdev { .. }
+                | Purpose::Peer(_)
+                | Purpose::SpatialReuse { .. },
+            ) => Ok(None),
             _ => Err(Error::ControlState),
         }
     }
@@ -1924,6 +2023,18 @@ impl Transport {
         };
     }
 
+    const fn cancel_command(&mut self, command: Command) {
+        match command.operation {
+            Operation::MonitorFilter(_) => self.monitor_pending = None,
+            Operation::WmiInit(_)
+            | Operation::HttVersion { .. }
+            | Operation::LmacSetup(_)
+            | Operation::Country { .. }
+            | Operation::ScanBatch { .. } => self.lane = Lane::Running,
+            Operation::Connect { .. } | Operation::Setup => self.lane = Lane::Connecting,
+        }
+    }
+
     fn retire(
         &mut self,
         reservation: Reservation,
@@ -1950,7 +2061,10 @@ impl Transport {
             | (
                 Retirement::Cancelled,
                 _,
-                Purpose::Service | Purpose::Vdev { .. } | Purpose::Peer(_),
+                Purpose::Service
+                | Purpose::Vdev { .. }
+                | Purpose::Peer(_)
+                | Purpose::SpatialReuse { .. },
             ) => Ok(None),
             _ => Err(Error::ControlState),
         };
@@ -1986,7 +2100,11 @@ impl Transport {
                     });
                 }
             },
-            Purpose::Service | Purpose::Startup(_) | Purpose::Monitor(_) | Purpose::Peer(_) => None,
+            Purpose::Service
+            | Purpose::Startup(_)
+            | Purpose::Monitor(_)
+            | Purpose::Peer(_)
+            | Purpose::SpatialReuse { .. } => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
         if state.binding.is_none() || reservation.credits > state.reserved {
@@ -2017,15 +2135,7 @@ impl Transport {
         if let Some(command) = command {
             match retirement {
                 Retirement::Published => self.publish_command(command),
-                Retirement::Cancelled => match command.operation {
-                    Operation::MonitorFilter(_) => self.monitor_pending = None,
-                    Operation::WmiInit(_)
-                    | Operation::HttVersion { .. }
-                    | Operation::LmacSetup(_)
-                    | Operation::Country { .. }
-                    | Operation::ScanBatch { .. } => self.lane = Lane::Running,
-                    Operation::Connect { .. } | Operation::Setup => self.lane = Lane::Connecting,
-                },
+                Retirement::Cancelled => self.cancel_command(command),
             }
         }
         Ok(())

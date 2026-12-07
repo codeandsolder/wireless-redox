@@ -6,6 +6,7 @@ version = 4
 name = "wireless-ath12k"
 version = "0.1.0"
 dependencies = [
+ "wireless-cfg80211",
  "wireless-ieee80211",
  "wireless-mac80211",
 ]
