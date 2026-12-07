@@ -106,7 +106,9 @@ pub(super) fn parse<'a>(
         return Err(Error::BUSY);
     }
     let flags = attrs.u32(u::NL80211_ATTR_SCAN_FLAGS)?.unwrap_or(0);
-    if flags & !limits.scan_flags != 0 {
+    if flags & !limits.scan_flags != 0
+        || (flags & (1 << 3) != 0 && policy.interface_state(target.id()).connected)
+    {
         return Err(Error::UNSUPPORTED);
     }
     let ssids = attrs.attr(u::NL80211_ATTR_SCAN_SSIDS);
@@ -150,9 +152,23 @@ pub(super) fn parse<'a>(
             }
         }
         Channels::Explicit { list, khz } => {
-            for attr in list.children() {
+            // nl80211 validate_scan_freqs rejects duplicate frequencies and
+            // requires an exact u32 payload, including disabled channels.
+            // Check each known channel before extending the duplicate search,
+            // so unknown input cannot create an unbounded quadratic scan.
+            for (i, attr) in list.children().enumerate() {
+                if attr.bytes().len() != 4 {
+                    return Err(Error::INVALID);
+                }
                 let value = attr.u32().ok_or_else(|| Error::bad(attr))?;
                 check(if khz { value } else { mhz(value)? })?;
+                if list
+                    .children()
+                    .take(i)
+                    .any(|prior| prior.u32() == Some(value))
+                {
+                    return Err(Error::INVALID);
+                }
             }
         }
     }

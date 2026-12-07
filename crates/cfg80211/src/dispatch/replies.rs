@@ -968,34 +968,34 @@ impl ScanInfo<'_> {
         };
         let length = message(output, command, |a| {
             identity(a, self.interface, align64)?;
-            if !self.ssids.is_empty() {
-                a.nest(u::NL80211_ATTR_SCAN_SSIDS, |list| {
-                    for (i, ssid) in self.ssids.iter().enumerate() {
-                        list.push(
-                            u16::try_from(i + 1).map_err(|_| WireError::AttributeLength)?,
-                            ssid,
-                        )?;
-                    }
-                    Ok(())
-                })?;
-            }
-            if !self.frequencies.is_empty() {
-                let khz = self.frequencies.iter().any(|f| f % 1000 != 0);
-                let kind = if khz {
-                    u::NL80211_ATTR_SCAN_FREQ_KHZ
-                } else {
-                    u::NL80211_ATTR_SCAN_FREQUENCIES
-                };
-                a.nest(kind, |list| {
-                    for (i, &frequency) in self.frequencies.iter().enumerate() {
-                        list.u32(
-                            u16::try_from(i + 1).map_err(|_| WireError::AttributeLength)?,
-                            if khz { frequency } else { frequency / 1000 },
-                        )?;
-                    }
-                    Ok(())
-                })?;
-            }
+            // The Linux nl80211_add_scan_req ABI uses zero-based child
+            // attributes and emits the SSID nest even for passive scans.
+            a.nest(u::NL80211_ATTR_SCAN_SSIDS, |list| {
+                for (i, ssid) in self.ssids.iter().enumerate() {
+                    list.push(
+                        u16::try_from(i).map_err(|_| WireError::AttributeLength)?,
+                        ssid,
+                    )?;
+                }
+                Ok(())
+            })?;
+            // FREQ_KHZ is a request flag, not an inference from channel
+            // geometry. The modern kHz nest alone sets NLA_F_NESTED.
+            let khz = self.flags & (1 << 13) != 0;
+            let kind = if khz {
+                u::NL80211_ATTR_SCAN_FREQ_KHZ | NEST
+            } else {
+                u::NL80211_ATTR_SCAN_FREQUENCIES
+            };
+            a.nest(kind, |list| {
+                for (i, &frequency) in self.frequencies.iter().enumerate() {
+                    list.u32(
+                        u16::try_from(i).map_err(|_| WireError::AttributeLength)?,
+                        if khz { frequency } else { frequency / 1000 },
+                    )?;
+                }
+                Ok(())
+            })?;
             if !self.ies.is_empty() {
                 a.push(u::NL80211_ATTR_IE, self.ies)?;
             }
