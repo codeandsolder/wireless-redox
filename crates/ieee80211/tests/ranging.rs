@@ -99,3 +99,160 @@ fn absent_follow_up_is_not_zero_timestamp_and_final_dialog_is_independent() -> R
     assert_eq!(feedback.toa.ticks(), 0);
     Ok(())
 }
+
+#[test]
+fn only_version_zero_management_action_accepts_the_fixed_public_response() {
+    let mut bytes = frame();
+    // Enumerate all type/subtype/version combinations, not just adjacent
+    // action types. An ordinary 24-byte management header needs 20 body bytes.
+    for control in 0..=u8::MAX {
+        bytes[0] = control;
+        for len in 0..=bytes.len() {
+            assert_eq!(
+                parse(&bytes[..len]).is_ok(),
+                control == 0xd0 && len >= 44,
+                "frame control {control:#04x}, length {len}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_public_category_and_ftm_response_action_are_accepted() {
+    let mut bytes = frame();
+    for category in 0..=u8::MAX {
+        for action in 0..=u8::MAX {
+            bytes[24] = category;
+            bytes[25] = action;
+            assert_eq!(
+                parse(&bytes[..44]).is_ok(),
+                (category, action) == (4, 33),
+                "category {category}, action {action}"
+            );
+        }
+    }
+}
+
+#[test]
+fn retry_and_ht_control_preserve_body_geometry() -> Result<(), Error> {
+    let original = frame();
+    let mut bytes = [0; 51];
+    bytes[..24].copy_from_slice(&original[..24]);
+    bytes[1] = 0x88;
+    bytes[24..28].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    bytes[28..].copy_from_slice(&original[24..]);
+    for len in 0..48 {
+        assert!(parse(&bytes[..len]).is_err());
+    }
+    let decoded = parse(&bytes)?;
+    assert_eq!(decoded.fixed(), &original[24..44]);
+    assert_eq!(decoded.element_bytes(), &original[44..]);
+    assert_eq!(decoded.header().addresses.receiver, [2, 1, 2, 3, 4, 5]);
+    assert_eq!(decoded.header().addresses.transmitter, [2, 6, 7, 8, 9, 10]);
+    for flag in [0x01, 0x02, 0x04, 0x40] {
+        bytes[1] = 0x88 | flag;
+        assert_eq!(parse(&bytes), Err(Error::Header));
+    }
+    bytes[1] = 0x88;
+    for fragment in 1..16 {
+        bytes[22] = 0xa0 | fragment;
+        assert_eq!(parse(&bytes), Err(Error::Header));
+    }
+    Ok(())
+}
+
+#[test]
+fn every_dialog_and_follow_up_token_combination_is_independent() -> Result<(), Error> {
+    let mut bytes = frame();
+    for dialog in 0..=u8::MAX {
+        for follow_up in 0..=u8::MAX {
+            bytes[26] = dialog;
+            bytes[27] = follow_up;
+            let decoded = parse(&bytes)?;
+            assert_eq!(decoded.dialog(), core::num::NonZeroU8::new(dialog));
+            assert_eq!(
+                decoded.feedback().map(|f| f.token),
+                core::num::NonZeroU8::new(follow_up)
+            );
+            assert_eq!(decoded.fixed(), &bytes[24..44]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn each_timestamp_bit_has_its_own_little_endian_lane() -> Result<(), Error> {
+    let mut bytes = frame();
+    // Walking ones and walking zeroes check all 48 bit positions in both
+    // timestamps, including the upper sixteen bits absent from a u32.
+    let max = (1_u64 << 48) - 1;
+    for bit in 0..48 {
+        let single = 1_u64 << bit;
+        let complement = max ^ single;
+        for (tod, toa) in [(single, complement), (complement, single)] {
+            bytes[28..34].copy_from_slice(&tod.to_le_bytes()[..6]);
+            bytes[34..40].copy_from_slice(&toa.to_le_bytes()[..6]);
+            let feedback = parse(&bytes)?.feedback().ok_or(Error::Truncated)?;
+            assert_eq!(feedback.tod.ticks(), tod);
+            assert_eq!(feedback.toa.ticks(), toa);
+            assert_eq!(feedback.tod.to_wire(), bytes[28..34]);
+            assert_eq!(feedback.toa.to_wire(), bytes[34..40]);
+        }
+    }
+    // Both error fields must be decoded at their separate wire offsets.
+    for word in 0..=u16::MAX {
+        let other = u16::MAX - word;
+        bytes[40..42].copy_from_slice(&word.to_le_bytes());
+        bytes[42..44].copy_from_slice(&other.to_le_bytes());
+        let feedback = parse(&bytes)?.feedback().ok_or(Error::Truncated)?;
+        assert_eq!(feedback.tod.error().to_wire(), word.to_le_bytes());
+        assert_eq!(feedback.toa.error().to_wire(), other.to_le_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn optional_elements_are_borrowed_and_malformed_tail_is_not_lost() -> Result<(), Error> {
+    use wireless_ieee80211::element::{Element, ElementError, ElementId};
+    let mut bytes = frame()[..44].to_vec();
+    bytes.extend_from_slice(&[221, 1, 42, 255, 2, 17, 99, 0, 0]);
+    let valid_len = bytes.len();
+    let ftm = parse(&bytes)?;
+    let mut elements = ftm.elements();
+    let first = Element {
+        id: ElementId::Standard(221),
+        payload: &[42],
+    };
+    let second = Element {
+        id: ElementId::Extension(17),
+        payload: &[99],
+    };
+    let third = Element {
+        id: ElementId::Standard(0),
+        payload: &[],
+    };
+    assert_eq!(elements.next(), Some(Ok(first)));
+    assert_eq!(elements.next(), Some(Ok(second)));
+    assert_eq!(elements.next(), Some(Ok(third)));
+    assert_eq!(elements.next(), None);
+    assert!(parse(&bytes[..44])?.elements().next().is_none());
+
+    for (tail, error) in [
+        (&[221][..], ElementError::TruncatedHeader),
+        (&[221, 2, 1], ElementError::TruncatedPayload),
+        (&[255, 0], ElementError::MissingExtensionId),
+    ] {
+        bytes.truncate(valid_len);
+        bytes.extend_from_slice(tail);
+        let decoded = parse(&bytes)?;
+        assert_eq!(decoded.element_bytes(), &bytes[44..]);
+        let mut elements = decoded.elements();
+        assert_eq!(elements.next(), Some(Ok(first)));
+        assert_eq!(elements.next(), Some(Ok(second)));
+        assert_eq!(elements.next(), Some(Ok(third)));
+        assert_eq!(elements.next(), Some(Err(error)));
+        assert_eq!(elements.next(), None);
+        assert_eq!(elements.next(), None);
+    }
+    Ok(())
+}

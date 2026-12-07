@@ -524,9 +524,6 @@ fn changing_rate_uncertainty_is_not_a_clock_reincarnation() -> Result<()> {
     Ok(())
 }
 
-#[path = "burst_oracle.rs"]
-mod oracle;
-
 #[test]
 fn bounded_storage_and_exact_receipt_plan_validation() -> Result<()> {
     let fixture = sample(1, 1, 1000, Bounds::point(0))?;
@@ -661,5 +658,210 @@ fn same_host_calibration_stage_set_ignores_storage_order_not_coefficients() -> R
     assert_eq!(estimate(outcome)?.samples, 2);
     assert_eq!(reports[0].received, 2);
     assert_eq!(work[2].disposition(), Disposition::UnknownPath);
+    Ok(())
+}
+
+#[test]
+fn exact_half_population_is_not_a_qualified_path() -> Result<()> {
+    let fixtures = [1000, 1100, 1200, 1300]
+        .into_iter()
+        .zip(1..)
+        .map(|(rtt, id)| sample(id, 1, rtt, Bounds::point(0)))
+        .collect::<Result<Vec<_>>>()?;
+    let ex = exchanges(&fixtures)?;
+    let m = ordinary(&ex)?;
+    let all = evidence(&m);
+    let paths = [Path::new(all[0])];
+    let ids = receipt_set(&[(1, 0), (2, 0), (3, 0), (4, 0)]);
+    let mut p = policy()?;
+    p.minimum_paths = NonZeroUsize::MIN;
+    p.max_deviation_ps = Some(50);
+    let (outcome, work, reports) = run(&paths, &all, &ids, &p)?;
+    assert_eq!(outcome, Outcome::Unavailable(Unavailable::Coverage));
+    assert_eq!(reports[0].median_ps, Some(1150));
+    assert_eq!(reports[0].mad_ps, Some(100));
+    assert_eq!(reports[0].inliers, 2);
+    assert!(!reports[0].usable);
+    assert_eq!(work[0].disposition(), Disposition::Outlier);
+    assert_eq!(work[1].disposition(), Disposition::Inlier);
+    assert_eq!(work[2].disposition(), Disposition::Inlier);
+    assert_eq!(work[3].disposition(), Disposition::Outlier);
+    p.max_deviation_ps = Some(150);
+    let result = estimate(run(&paths, &all, &ids, &p)?.0)?;
+    assert_eq!(result.center_ps, 1150);
+    assert_eq!(result.samples, 4);
+    assert_eq!(result.observed_ps, Bounds::new(1000, 1300)?);
+    Ok(())
+}
+
+// The population is constructed around a known centre; no sorting,
+// grouping, or estimator reference implementation computes the expectations.
+fn balanced_burst(
+    pairs: u64,
+    center: i64,
+    uncertainty: i64,
+) -> Result<(Vec<Fixture>, Vec<Receipt>)> {
+    let mut fixtures = Vec::new();
+    let mut receipts = Vec::new();
+    for id in 1..=2 * pairs + 1 {
+        let outlier = id == 2 * pairs + 1;
+        let value = center
+            + if outlier {
+                10_000
+            } else if id.is_multiple_of(2) {
+                100
+            } else {
+                -100
+            };
+        let paths = if outlier {
+            &[0, 1, 2][..]
+        } else if id.is_multiple_of(2) {
+            &[0, 1][..]
+        } else {
+            &[0, 2][..]
+        };
+        for &path in paths {
+            fixtures.push(signed_sample(
+                id,
+                1 << path,
+                value,
+                Bounds::new(-uncertainty, uncertainty)?,
+            )?);
+            receipts.push(Receipt {
+                measurement: nz(id),
+                path,
+            });
+        }
+    }
+    Ok((fixtures, receipts))
+}
+
+fn permute(order: &mut [usize], state: &mut u64) -> Result<()> {
+    for i in (1..order.len()).rev() {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let span = u64::try_from(i + 1).map_err(|_| Error::Overflow)?;
+        let j = usize::try_from((*state >> 24) % span).map_err(|_| Error::Overflow)?;
+        order.swap(i, j);
+    }
+    Ok(())
+}
+
+fn check_balanced_burst(pairs: u64, center: i64, uncertainty: i64) -> Result<Bounds> {
+    let (fixtures, ids) = balanced_burst(pairs, center, uncertainty)?;
+    let ex = exchanges(&fixtures)?;
+    let m = ordinary(&ex)?;
+    let all = evidence(&m);
+    // First odd exchange occurs on paths zero and two; first even exchange
+    // occurs on paths zero and one. Representatives are not extra samples.
+    let paths = [Path::new(all[0]), Path::new(all[3]), Path::new(all[1])];
+    let count = usize::try_from(pairs).map_err(|_| Error::Overflow)?;
+    let mut p = policy()?;
+    p.minimum_paths = nzsize(3);
+    p.minimum_exchanges = nzsize(2 * count);
+    p.max_deviation_ps = Some(200);
+    p.selection = Selection::Pooled {
+        qualification: nz(99),
+        center: PoolCenter::Median,
+        max_center_separation_ps: 200,
+    };
+    let observed = Bounds::new(center - 100 - uncertainty, center + 100 + uncertainty)?;
+    let expected = Bounds::new(observed.lower() - 200, observed.upper() + 300)?;
+    let (baseline, _, reports) = run(&paths, &all, &ids, &p)?;
+    let result = estimate(baseline)?;
+    assert_eq!(result.center_ps, center);
+    assert_eq!(result.samples, 4 * count);
+    assert_eq!(result.exchanges, 2 * count);
+    assert_eq!(result.usable_paths, 3);
+    assert_eq!(result.observed_ps, observed);
+    assert_eq!(result.bounded_rtt_ps(), Some(expected));
+    assert_eq!(reports[0].median_ps, Some(center + 100));
+    assert_eq!(reports[0].mad_ps, Some(200));
+    assert_eq!(reports[0].center_ps, Some(center));
+    for (report, inliers) in reports.iter().zip([2 * count, count, count]) {
+        assert!(report.usable);
+        assert_eq!(report.received, inliers + 1);
+        assert_eq!(report.unique, inliers + 1);
+        assert_eq!(report.inliers, inliers);
+    }
+
+    let mut order = (0..all.len()).collect::<Vec<_>>();
+    let mut state = 0x2700_2620_2680_021a;
+    for _ in 0..256 {
+        permute(&mut order, &mut state)?;
+        let input = order.iter().map(|&i| all[i]).collect::<Vec<_>>();
+        let (actual, work, actual_reports) = run(&paths, &input, &ids, &p)?;
+        assert_eq!(actual, baseline);
+        assert_eq!(actual_reports, reports);
+        for (record, &index) in work.iter().zip(&order) {
+            let receipt = ids[index];
+            let disposition = if receipt.measurement.get() == 2 * pairs + 1 {
+                Disposition::Outlier
+            } else {
+                Disposition::Inlier
+            };
+            assert_eq!(record.disposition(), disposition);
+            assert_eq!(record.path(), Some(receipt.path));
+        }
+    }
+
+    // The same analytic population gives equal mean and median of unique
+    // exchanges; tightening either coverage or path agreement must reject.
+    p.selection = Selection::Pooled {
+        qualification: nz(99),
+        center: PoolCenter::Mean,
+        max_center_separation_ps: 200,
+    };
+    let mean = estimate(run(&paths, &all, &ids, &p)?.0)?;
+    assert_eq!(mean.center_ps, center);
+    assert_eq!(mean.bounded_rtt_ps(), Some(expected));
+    p.minimum_exchanges = nzsize(2 * count + 1);
+    assert_eq!(
+        run(&paths, &all, &ids, &p)?.0,
+        Outcome::Unavailable(Unavailable::Coverage)
+    );
+    p.minimum_exchanges = nzsize(2 * count);
+    p.selection = Selection::Pooled {
+        qualification: nz(99),
+        center: PoolCenter::Median,
+        max_center_separation_ps: 199,
+    };
+    assert_eq!(
+        run(&paths, &all, &ids, &p)?.0,
+        Outcome::Unavailable(Unavailable::Disagreement)
+    );
+
+    p.selection = Selection::Earliest {
+        qualification: nz(99),
+        selection_adjustment_ps: Bounds::new(-50, 100)?,
+    };
+    p.minimum_exchanges = nzsize(count);
+    let earliest = estimate(run(&paths, &all, &ids, &p)?.0)?;
+    assert_eq!(earliest.selected_path, Some(2));
+    assert_eq!(earliest.center_ps, center - 100);
+    assert_eq!(earliest.exchanges, count);
+    assert_eq!(
+        earliest.bounded_rtt_ps(),
+        Some(Bounds::new(
+            center - 350 - uncertainty,
+            center + 300 + uncertainty
+        )?)
+    );
+    Ok(expected)
+}
+
+#[test]
+fn large_bursts_preserve_unique_weighting_order_and_systematic_bounds() -> Result<()> {
+    // Includes more than 31 unique samples per path, signed RTTs and an
+    // independently widened uncertainty envelope with unchanged centre.
+    let narrow = check_balanced_burst(32, 10_000, 40)?;
+    let wide = check_balanced_burst(32, 10_000, 80)?;
+    assert_eq!(wide.lower(), narrow.lower() - 40);
+    assert_eq!(wide.upper(), narrow.upper() + 40);
+    assert_eq!(
+        check_balanced_burst(64, -10_000, 40)?,
+        Bounds::new(-10_340, -9560)?
+    );
     Ok(())
 }
