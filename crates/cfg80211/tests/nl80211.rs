@@ -348,10 +348,283 @@ mod request {
         assert_eq!(result.warning(), Some(Diagnostic::Trailing));
         Ok(())
     }
+
+    // These are wire-contract vectors from nl80211 policy declarations and
+    // IEEE information-element geometry. No legacy executable supplies an
+    // expected result. The request is structurally validated, not dispatched.
+    fn validate_field(kind: u16, bytes: &[u8], expected: Option<Errno>) -> Result<(), String> {
+        let wire = header(uapi::NL80211_CMD_ADD_LINK, &attr(kind, bytes)?);
+        let mut index = [0; INDEX_LEN];
+        let result = RequestHeader::parse(&wire, 1, Features::default())
+            .and_then(|h| h.validate(&mut index));
+        if let Some(errno) = expected {
+            let err = result.err().ok_or_else(|| {
+                format!(
+                    "accepted invalid attribute {kind} with {} bytes",
+                    bytes.len()
+                )
+            })?;
+            assert_eq!(err.errno, errno, "attribute {kind}, bytes {bytes:?}");
+        } else {
+            let parsed = result.map_err(|e| format!("rejected attribute {kind}: {e:?}"))?;
+            let value = parsed.get(kind & 0x3fff).ok_or("lost accepted field")?;
+            assert_eq!(value.bytes(), bytes);
+            assert_eq!(value.raw_type(), kind);
+            assert_eq!(value.offset(), 20);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strict_request_scalar_string_flag_and_binary_boundaries() -> Result<(), String> {
+        // Interface names: at most 15 characters plus terminating NUL.
+        // SSID is arbitrary binary up to 32 octets, including embedded NUL.
+        let name = b"abcdefghijklmno\0";
+        let long_name = b"abcdefghijklmnop\0";
+        let ssid = [0xa5; 33];
+        for (kind, bytes, expected) in [
+            (uapi::NL80211_ATTR_IFNAME, &name[..], None),
+            (uapi::NL80211_ATTR_IFNAME, &name[..15], Some(Errno::Invalid)),
+            (
+                uapi::NL80211_ATTR_IFNAME,
+                &long_name[..],
+                Some(Errno::Invalid),
+            ),
+            (uapi::NL80211_ATTR_SSID, &ssid[..32], None),
+            (uapi::NL80211_ATTR_SSID, &ssid[..], Some(Errno::Range)),
+            (uapi::NL80211_ATTR_SSID, &[0, 0xff, 0][..], None),
+            (uapi::NL80211_ATTR_SOCKET_OWNER, &[][..], None),
+            (
+                uapi::NL80211_ATTR_SOCKET_OWNER,
+                &[0][..],
+                Some(Errno::Range),
+            ),
+            (uapi::NL80211_ATTR_KEY_IDX, &[0][..], None),
+            (uapi::NL80211_ATTR_KEY_IDX, &[7][..], None),
+            (uapi::NL80211_ATTR_KEY_IDX, &[8][..], Some(Errno::Range)),
+            (
+                uapi::NL80211_ATTR_WIPHY_RETRY_SHORT,
+                &[0][..],
+                Some(Errno::Range),
+            ),
+            (uapi::NL80211_ATTR_WIPHY_RETRY_SHORT, &[1][..], None),
+            (uapi::NL80211_ATTR_WIPHY_RETRY_LONG, &[255][..], None),
+            (uapi::NL80211_ATTR_MLO_LINK_ID, &[14][..], None),
+            (
+                uapi::NL80211_ATTR_MLO_LINK_ID,
+                &[15][..],
+                Some(Errno::Range),
+            ),
+        ] {
+            validate_field(kind, bytes, expected)?;
+        }
+        for kind in [uapi::NL80211_ATTR_IFINDEX, uapi::NL80211_ATTR_WIPHY_FREQ] {
+            validate_field(kind, &0x1234_5678u32.to_ne_bytes(), None)?;
+            for size in [0, 1, 2, 3, 5, 8] {
+                validate_field(kind, &[0; 8][..size], Some(Errno::Invalid))?;
+            }
+            validate_field(kind | NESTED, &1u32.to_ne_bytes(), Some(Errno::Invalid))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_link_arrays_reject_invalid_entries_at_the_wire_location() -> Result<(), String> {
+        let first = attr(1, &attr(uapi::NL80211_ATTR_MLO_LINK_ID, &[0])?)?;
+        let second = attr(2, &attr(uapi::NL80211_ATTR_MLO_LINK_ID, &[14])?)?;
+        let mut children = first.clone();
+        children.extend(&second);
+        validate_field(uapi::NL80211_ATTR_MLO_LINKS | NESTED, &children, None)?;
+        // A bad second member must not disappear behind the valid first one.
+        let mut bad = first;
+        bad.extend(attr(2, &attr(uapi::NL80211_ATTR_MLO_LINK_ID, &[15])?)?);
+        let wire = header(
+            uapi::NL80211_CMD_ADD_LINK,
+            &attr(uapi::NL80211_ATTR_MLO_LINKS | NESTED, &bad)?,
+        );
+        let mut index = [0; INDEX_LEN];
+        let err = RequestHeader::parse(&wire, 1, Features::default())
+            .and_then(|h| h.validate(&mut index))
+            .err()
+            .ok_or("invalid second link accepted")?;
+        assert_eq!(err.errno, Errno::Range);
+        assert_eq!(err.diagnostic, Some(Diagnostic::IntegerRange));
+        // Outer NLMSG(16)+GENL(4)+array NLA(4)+first entry(12)+second entry header(4).
+        assert_eq!(err.offset, Some(40));
+        for n in 1..4 {
+            let entry = attr(1, &[0; 3][..n])?;
+            validate_field(
+                uapi::NL80211_ATTR_MLO_LINKS | NESTED,
+                &entry,
+                Some(Errno::Range),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn information_elements_must_have_complete_declared_payloads() -> Result<(), String> {
+        // SSID "abc", supported rate 6 Mbps, then a zero-length element.
+        let ies = [0, 3, b'a', b'b', b'c', 1, 1, 12, 3, 0];
+        for end in 0..=ies.len() {
+            let expected = if [0, 5, 8, 10].contains(&end) {
+                None
+            } else {
+                Some(Errno::Invalid)
+            };
+            validate_field(uapi::NL80211_ATTR_IE, &ies[..end], expected)?;
+        }
+        let mut beacon = vec![0; 36];
+        beacon[0] = 0x80; // management beacon, 24-byte header + 12 fixed bytes
+        beacon.extend(&ies[..5]);
+        validate_field(uapi::NL80211_ATTR_BEACON_HEAD, &beacon, None)?;
+        for end in [0, 23, 24, 35, 37, 38, 40] {
+            validate_field(
+                uapi::NL80211_ATTR_BEACON_HEAD,
+                &beacon[..end],
+                Some(Errno::Invalid),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn he_capability_mcs_and_ppe_blocks_have_independent_length_vectors() -> Result<(), String> {
+        // HE MAC(6), PHY(11), basic MCS/NSS(4); optional 160 and 80+80
+        // maps add four bytes each. PPE carries 7 header bits plus 6
+        // bits for each advertised NSS/RU pair.
+        for (width, length) in [(0, 21), (8, 25), (16, 25), (24, 29)] {
+            let mut he = vec![0; length];
+            he[6] = width;
+            validate_field(uapi::NL80211_ATTR_HE_CAPABILITY, &he, None)?;
+            validate_field(
+                uapi::NL80211_ATTR_HE_CAPABILITY,
+                &he[..length - 1],
+                Some(Errno::Invalid),
+            )?;
+        }
+        // 1 NSS/one RU: 13 bits, 2 bytes; 2 NSS/four RUs: 55 bits, 7 bytes.
+        // A 160-MHz map must precede the PPE header in the second fixture.
+        for (width, header_offset, ppe_header, total) in [(0, 21, 0x08, 23), (8, 25, 0x79, 32)] {
+            let mut he = vec![0; total];
+            he[6] = width;
+            he[12] = 0x80;
+            he[header_offset] = ppe_header;
+            validate_field(uapi::NL80211_ATTR_HE_CAPABILITY, &he, None)?;
+            for cut in [header_offset, total - 1] {
+                validate_field(
+                    uapi::NL80211_ATTR_HE_CAPABILITY,
+                    &he[..cut],
+                    Some(Errno::Invalid),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn uhr_operation_optional_blocks_must_be_present_when_advertised() -> Result<(), String> {
+        // P802.11bn D1.3: fixed params+MCS set, optional DPS(4),
+        // NPCA(4, optional bitmap 2), P-EDCA(3), DBE(1, bitmap 2).
+        for (flag, size) in [(0, 6), (1, 10), (2, 10), (4, 9), (8, 7)] {
+            let mut uhr = vec![0; size];
+            uhr[0] = flag;
+            validate_field(uapi::NL80211_ATTR_UHR_OPERATION, &uhr, None)?;
+            validate_field(
+                uapi::NL80211_ATTR_UHR_OPERATION,
+                &uhr[..size - 1],
+                Some(Errno::Invalid),
+            )?;
+        }
+        // All four blocks, with NPCA and DBE disabled-subchannel bitmaps.
+        let mut all = [0; 22];
+        all[0] = 0x0f;
+        all[12] = 0x80;
+        all[19] = 0x08;
+        validate_field(uapi::NL80211_ATTR_UHR_OPERATION, &all, None)?;
+        for cut in 6..22 {
+            validate_field(
+                uapi::NL80211_ATTR_UHR_OPERATION,
+                &all[..cut],
+                Some(Errno::Invalid),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nan_availability_and_ulw_length_fields_cannot_alias_following_data() -> Result<(), String> {
+        let avail = [0x12, 3, 0, 1, 2, 3];
+        validate_field(uapi::NL80211_ATTR_NAN_AVAIL_BLOB, &avail, None)?;
+        for cut in 0..avail.len() {
+            validate_field(
+                uapi::NL80211_ATTR_NAN_AVAIL_BLOB,
+                &avail[..cut],
+                Some(Errno::Invalid),
+            )?;
+        }
+        let mut wrong = avail;
+        wrong[0] = 0x17;
+        validate_field(
+            uapi::NL80211_ATTR_NAN_AVAIL_BLOB,
+            &wrong,
+            Some(Errno::Invalid),
+        )?;
+        let mut ulw = Vec::new();
+        for len in [16u8, 18, 21, 23] {
+            let mut record = vec![0; 3 + usize::from(len)];
+            record[..3].copy_from_slice(&[0x17, len, 0]);
+            validate_field(uapi::NL80211_ATTR_NAN_ULW, &record, None)?;
+            validate_field(
+                uapi::NL80211_ATTR_NAN_ULW,
+                &record[..record.len() - 1],
+                Some(Errno::Invalid),
+            )?;
+            ulw.extend(record);
+        }
+        validate_field(uapi::NL80211_ATTR_NAN_ULW, &ulw, None)?;
+        ulw.push(0x17);
+        validate_field(uapi::NL80211_ATTR_NAN_ULW, &ulw, Some(Errno::Invalid))?;
+        for len in [0u8, 15, 17, 19, 20, 22, 24] {
+            let mut record = vec![0; 3 + usize::from(len)];
+            record[..3].copy_from_slice(&[0x17, len, 0]);
+            validate_field(uapi::NL80211_ATTR_NAN_ULW, &record, Some(Errno::Invalid))?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn bounded_nested_policy_accepts_shallow_input_and_rejects_excessive_depth()
+    -> Result<(), String> {
+        let kind = uapi::NL80211_ATTR_COLOR_CHANGE_ELEMS | NESTED;
+        let mut inner = attr(uapi::NL80211_ATTR_IFINDEX, &7u32.to_ne_bytes())?;
+        for depth in 1..=64 {
+            inner = attr(kind, &inner)?;
+            // Small ordinary nests are accepted; a maliciously deep nest
+            // must be rejected rather than exhaust the kernel stack.
+            if matches!(depth, 1 | 3) {
+                let wire = header(uapi::NL80211_CMD_ADD_LINK, &inner);
+                let mut index = [0; INDEX_LEN];
+                assert!(
+                    RequestHeader::parse(&wire, 1, Features::default())
+                        .and_then(|h| h.validate(&mut index))
+                        .is_ok()
+                );
+            }
+        }
+        let wire = header(uapi::NL80211_CMD_ADD_LINK, &inner);
+        let mut index = [0; INDEX_LEN];
+        let error = RequestHeader::parse(&wire, 1, Features::default())
+            .and_then(|h| h.validate(&mut index))
+            .err()
+            .ok_or("excessive nesting accepted")?;
+        assert_eq!(error.errno, Errno::Invalid);
+        assert_eq!(error.diagnostic, Some(Diagnostic::Recursion));
+        Ok(())
+    }
 }
 
 #[test]
-fn kernel_policy_callbacks_use_original_native_validators() -> Result<(), String> {
+fn kernel_policy_callbacks_reject_malformed_payloads() -> Result<(), String> {
     use wireless_cfg80211::nl80211::decoder::{Errno, validate_custom_payload};
     let mut beacon = [0; 36];
     beacon[0] = 0x80;

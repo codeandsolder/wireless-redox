@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Common native inventory for the original-C dump parity fixture.
+//! Namespace-scoped discovery inventory and independent client requests.
 use core::num::{NonZeroU32, NonZeroU64};
 use wireless_cfg80211::{
     dispatch::{
@@ -12,7 +12,6 @@ use wireless_cfg80211::{
         capability::{Common, Role},
     },
     nl80211::{
-        Attributes,
         decoder::{Features, INDEX_LEN},
         uapi as u,
     },
@@ -164,29 +163,32 @@ pub struct Selectors {
 
 impl Selectors {
     pub fn message(self, command: u8) -> Test<Vec<u8>> {
-        let mut bytes = vec![0; 128];
-        bytes[0] = command;
-        bytes[1] = 1;
-        let mut attrs = Attributes::new(&mut bytes[4..]);
+        // Construct the userspace request directly, independently of native
+        // reply encoding. NLA length excludes alignment padding.
+        let mut bytes = vec![command, 1, 0, 0];
+        let mut put = |kind: u16, value: &[u8]| -> Test {
+            bytes.extend(check(u16::try_from(value.len() + 4))?.to_ne_bytes());
+            bytes.extend(kind.to_ne_bytes());
+            bytes.extend(value);
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+            Ok(())
+        };
         if let Some(value) = self.wiphy {
-            check(attrs.u32(u::NL80211_ATTR_WIPHY, value))?;
+            put(1, &value.to_ne_bytes())?;
         }
         if let Some(value) = self.wdev {
-            check(attrs.u64(u::NL80211_ATTR_WDEV, value, u::NL80211_ATTR_PAD, false))?;
+            put(153, &value.to_ne_bytes())?;
         }
         if let Some(value) = self.ifindex {
-            check(attrs.u32(u::NL80211_ATTR_IFINDEX, value))?;
+            put(3, &value.to_ne_bytes())?;
         }
         if self.split {
-            check(attrs.flag(u::NL80211_ATTR_SPLIT_WIPHY_DUMP))?;
+            put(174, &[])?;
         }
         if self.malformed {
-            // Known u32 attribute too short: the original family parser
-            // fails after filling earlier table entries, then discards all.
-            check(attrs.push(u::NL80211_ATTR_WIPHY_FREQ, &[1]))?;
+            // Structurally well-formed NLA with an invalid u32 payload.
+            put(38, &[1])?;
         }
-        let length = attrs.len() + 4;
-        bytes.truncate(length);
         Ok(bytes)
     }
 }
