@@ -4,7 +4,7 @@ set -euo pipefail
 # shellcheck source=scripts/physical-wireless/lib.sh
 source "$(dirname "$0")/lib.sh"
 usage() {
-    die "usage: $0 build NEW_BUILD_DIRECTORY KERNEL_MAKE_WRAPPER [MAKE_ARGS...] | sample NEW_RECEIPT_DIRECTORY LEASE_RECEIPT {gcc|bridge|pcie} PHASE"
+    die "usage: $0 build NEW_BUILD_DIRECTORY KERNEL_MAKE_WRAPPER [MAKE_ARGS...] | preflight NEW_RECEIPT_DIRECTORY CANDIDATE_KO EXPECTED_FIT_SHA256 | sample NEW_RECEIPT_DIRECTORY LEASE_RECEIPT {gcc|bridge|pcie} PHASE"
 }
 (( $# > 0 )) || usage
 case $1 in
@@ -20,6 +20,91 @@ build)
     cp -- "$root/kernel/probe/"{wave7_fence_capture.c,wave7_dma_fence_helper.c,wave7_dma_fence.h} "$out/"
     "$wrapper" "$@" M="$out" modules
     sha256sum "$out/wireless_wave7_fence_capture.ko"
+    ;;
+preflight)
+    [[ $# == 4 ]] || usage
+    out=$(realpath -m "$2")
+    candidate=$(realpath "$3")
+    expected=$4
+    [[ -f $candidate && $expected =~ ^[0-9a-f]{64}$ ]] || die "candidate and archived FIT digest required"
+    mkdir -- "$out"
+    printf 'incomplete\n' > "$out/status"
+    scratch=$(mktemp -d "$out/.scratch.XXXXXXXX")
+    trap 'rm -rf -- "$scratch"' EXIT
+    root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+    cp -- "$candidate" "$scratch/candidate.ko"
+    sha256sum "$scratch/candidate.ko" | awk '{print $1}' > "$out/candidate.sha256"
+    # Boot identity brackets all reads. Only the currently mounted rootfs
+    # volume's corresponding kernel is accepted, not the inactive slot.
+    wave > "$out/live-start.txt" <<'REMOTE'
+set -eu
+tr '\000' '\n' < /sys/firmware/devicetree/base/compatible | grep -Fxq acer,wave7
+cat /proc/sys/kernel/random/boot_id
+uname -r
+cat /proc/cmdline
+grep -q 'root=/dev/ubiblock0_2 ' /proc/cmdline
+test "$(cat /sys/class/ubi/ubi0_1/name)" = kernel
+test "$(cat /sys/class/ubi/ubi0_2/name)" = ubi_rootfs
+test "$(cat /sys/class/ubi/ubi0_1/type)" = static
+mtd=$(cat /sys/class/ubi/ubi0/mtd_num)
+grep -E "^mtd$mtd: .* \"rootfs\"$" /proc/mtd
+cat /sys/class/ubi/ubi0_1/data_bytes
+REMOTE
+    wave > "$scratch/kernel.fit" <<'REMOTE'
+set -eu
+cat /dev/ubi0_1
+REMOTE
+    printf '%s  %s\n' "$expected" "$scratch/kernel.fit" | sha256sum -c
+    test "$(stat -c %s "$scratch/kernel.fit")" = "$(tail -1 "$out/live-start.txt")"
+    wave > "$scratch/stock.ko" <<'REMOTE'
+set -eu
+cat "/lib/modules/$(uname -r)/ath12k_wifi7.ko"
+REMOTE
+    wave > "$scratch/kallsyms" <<'REMOTE'
+set -eu
+cat /proc/kallsyms
+REMOTE
+    wave > "$out/live-end.txt" <<'REMOTE'
+set -eu
+cat /proc/sys/kernel/random/boot_id
+uname -r
+cat /proc/cmdline
+REMOTE
+    head -3 "$out/live-start.txt" | cmp - "$out/live-end.txt"
+    printf '%s\n' "$expected" > "$out/fit.sha256"
+    sha256sum "$scratch/stock.ko" | awk '{print $1}' > "$out/stock.sha256"
+    for role in candidate stock; do
+        ko="$scratch/$role.ko"
+        readelf -h "$ko" > "$out/$role.elf-header"
+        rg -q 'Machine:.*AArch64' "$out/$role.elf-header"
+        rg -q 'Type:.*REL ' "$out/$role.elf-header"
+        modinfo -F vermagic "$ko" > "$out/$role.vermagic"
+        readelf -SW "$ko" > "$scratch/$role.sections"
+        # This specific stock image has no CONFIG_MODVERSIONS; a different
+        # versioned module ABI must be checked with its CRCs, not here.
+        if rg -q '\b(__versions|__version_ext_names|__version_ext_crcs)\b' "$scratch/$role.sections"; then die "versioned module unsupported by this preflight"; fi
+        awk '{for(i=1;i<=NF;i++) if($i==".gnu.linkonce.this_module") {print $(i+4),$NF; n++}} END {if(n!=1)exit 1}' \
+            "$scratch/$role.sections" > "$out/$role.module-layout"
+        readelf -rW "$ko" | awk '
+            /^Relocation section / { active=($3=="\047.rela.gnu.linkonce.this_module\047") }
+            active && $3=="R_AARCH64_ABS64" && ($5=="init_module"||$5=="cleanup_module") {
+                if ($6!="+"||$7!="0") exit 1; print $1,$3,$5; n++
+            }
+            END { if(n!=2)exit 1 }
+        ' > "$out/$role.module-relocations"
+    done
+    cmp "$out/candidate.vermagic" "$out/stock.vermagic"
+    cmp "$out/candidate.module-layout" "$out/stock.module-layout"
+    cmp "$out/candidate.module-relocations" "$out/stock.module-relocations"
+    test -z "$(modinfo -F depends "$scratch/candidate.ko")"
+    llvm-nm -u "$scratch/candidate.ko" > "$out/imports.txt"
+    /usr/local/libexec/sccache-client "$(cd "$root" && rustup which rustc)" --edition 2024 -O \
+        "$root/scripts/physical-wireless/wave7-fence-abi.rs" -o "$scratch/abi"
+    "$scratch/abi" extract "$scratch/kernel.fit" | xz --format=lzma -dc > "$scratch/Image"
+    sha256sum "$scratch/Image" | awk '{print $1}' > "$out/Image.sha256"
+    "$scratch/abi" exports "$scratch/Image" "$out/imports.txt" "$scratch/kallsyms" > "$out/exports.txt"
+    printf 'abi-shape-and-export-preflight-not-loaded\n' > "$out/status"
+    printf '%s\n' "$out"
     ;;
 sample)
     [[ $# == 5 ]] || usage
