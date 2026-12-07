@@ -1136,3 +1136,31 @@ impl<B: AsRef<[u8]>> Boot<B> {
         Ok(())
     }
 }
+
+impl<'a> HostSettings<'a> {
+    /// Host advertisement for the two physical Wave7 chip profiles.
+    ///
+    /// Backports 7.2 `wifi7/hw.c` and `OpenWrt` patch 701 select QDSS
+    /// configuration-missing for IPQ5332, but the hybrid QCN6432 sends
+    /// the root DT model instead. Neither uses the internal sleep clock.
+    /// The memory selector and calibration state remain platform-owned.
+    #[must_use]
+    pub fn wave7(
+        chip: ce_hw::Chip,
+        memory_mode: u8,
+        calibration_done: u8,
+        model: Option<&'a [u8]>,
+    ) -> Self {
+        let (features, platform_name) = match chip {
+            ce_hw::Chip::Ipq5332 => (NonZeroU64::new(1 << 3), None),
+            ce_hw::Chip::Qcn6432 => (None, model.map(|name| &name[..name.len().min(64)])),
+        };
+        Self {
+            memory_mode,
+            calibration_done,
+            internal_sleep_clock: false,
+            features,
+            platform_name,
+        }
+    }
+}
