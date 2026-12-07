@@ -37,7 +37,7 @@ use crate::{
 };
 
 #[path = "../mt7925_runtime_data.rs"]
-mod runtime_data;
+pub(crate) mod runtime_data;
 
 type FamilyCore<H> = Core<<H as Host>::Profile, <H as Host>::Composite, <H as Host>::Global>;
 type StatusSink<H> = Arc<

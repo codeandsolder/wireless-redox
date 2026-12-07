@@ -7,13 +7,31 @@
 //! frontend; it does not allocate another radio, scheduler or netdev.
 
 use kernel::{prelude::*, sync::Arc};
-use wireless_cfg80211::{inventory::WiphyId, runtime::production::Phase};
+use wireless_cfg80211::{
+    dispatch,
+    endpoint::Activation,
+    inventory::{InterfaceId, ProfileSource, WiphyId},
+    runtime::production::Phase,
+};
+use wireless_mac80211::mlme::ConnectionId;
 use wireless_mt7925::session::Epoch;
+use wireless_mt7925::{
+    control::BssState,
+    status::Station,
+    tx_admission::{InterfaceRoute, OwnerContext},
+};
 
 use super::{Family, FamilyCore, Host, Rx, Status, StatusSink, data, data_ref, endpoint, errno};
 use crate::{
-    mt7925_netdev::scheduled::{pump::Pump, terminal},
-    mt7925_production::Wake,
+    mt7925_driver::{Frontend, Port},
+    mt7925_netdev::scheduled::{
+        Account,
+        pump::{Clock, Pump},
+        terminal,
+    },
+    mt7925_production::{Device, Tx, Wake},
+    netdev::Endpoint,
+    production_core::Core,
     production_rx::{Ingress, Receiver},
     production_status::CoreSink,
 };
@@ -129,5 +147,124 @@ fn wake_data<H: Host>(core: &FamilyCore<H>, id: WiphyId, epoch: Epoch) {
         .flatten();
     if let Some(pump) = pump {
         Pump::kick(&pump);
+    }
+}
+
+/// Exact connection's host activation transaction. It retains the one
+/// original endpoint and Port; it neither allocates another association
+/// nor permits a stale control effect to publish a replacement.
+pub(crate) struct DataTransport<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    core: Core<I, F, G>,
+    project: fn(&mut F) -> dispatch::Result<&mut Device<P, I, F, G, S>>,
+    port: Arc<Port<P>>,
+    endpoint: Arc<Endpoint<Tx<P, I, F, G, S>>>,
+    id: InterfaceId,
+    connection: ConnectionId,
+    primary: Station,
+}
+
+impl<P, I, F, G, S> Device<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    /// Capture the original endpoint under Core after association setup.
+    /// Activate/close only outside Core and the native operation locks.
+    pub(crate) fn data_transport(
+        &self,
+        id: InterfaceId,
+        connection: ConnectionId,
+    ) -> dispatch::Result<DataTransport<P, I, F, G, S>> {
+        let binding = self.binding.as_ref().ok_or(dispatch::Error::NO_DEVICE)?;
+        if binding.pump.wiphy() != id.wiphy() || self.retired {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(DataTransport {
+            core: binding.core.clone(),
+            project: binding.project,
+            port: self.port.clone(),
+            endpoint: self.endpoint(id).ok_or(dispatch::Error::STALE)?,
+            id,
+            connection,
+            primary: self.data.activation_primary(id, connection)?,
+        })
+    }
+}
+
+impl<P, I, F, G, S> DataTransport<P, I, F, G, S>
+where
+    P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
+    G: Send + 'static,
+    S: terminal::Sink,
+{
+    /// Capture the actual connected BSS and association while holding
+    /// the original Port -> station operation -> association -> registry
+    /// gates. Join the same host/shared activation under Core. Carrier is
+    /// exposed only after that join; no fallible operation follows it.
+    #[inline(never)]
+    pub(crate) fn activate(&self) -> dispatch::Result<Activation<InterfaceRoute>> {
+        self.port.with_live(|live| {
+            live.stations.serialize_tx(|| {
+                live.association.with_tx(|peer| {
+                    live.stations.encode(|native| {
+                        if native.record(self.primary).ok().and_then(|record| record.bss_profile())
+                            .is_none_or(|profile| profile.state != BssState::Connected)
+                        {
+                            return Err(dispatch::Error::NOT_CONNECTED);
+                        }
+                        let route = InterfaceRoute::new(native, self.primary)
+                            .map_err(|_| dispatch::Error::STALE)?;
+                        self.core.live(self.id.wiphy(), |frontend, registry| {
+                            let device = (self.project)(frontend)?;
+                            if device.data.epoch() != self.port.epoch()
+                                || device.endpoint(self.id).is_none_or(|endpoint|
+                                    !core::ptr::eq(&*endpoint, &*self.endpoint))
+                            {
+                                return Err(dispatch::Error::STALE);
+                            }
+                            device.data.qualify_activation(
+                                registry, self.id, self.connection, route, Clock::now().ms,
+                                |link| route.check(native, link.station).is_ok()
+                                    && matches!(peer(link.station), Some(OwnerContext::Peer(context)) if context.link == link),
+                            )?;
+                            self.endpoint.activate(route, |activation| {
+                                device.data.activate(registry, self.id, self.connection, activation)
+                            })
+                        })?
+                    })
+                })
+            })
+        }).map_err(|error| dispatch::Error::platform(error.to_errno()))?
+    }
+
+    /// Revoke shared admission first and then join host producers without
+    /// Core or Port. A stale receipt cannot close a new connection.
+    pub(crate) fn close(&self, activation: Activation<InterfaceRoute>) -> dispatch::Result<()> {
+        if activation.endpoint() != self.id.wire() || activation.route().primary() != self.primary {
+            return Err(dispatch::Error::STALE);
+        }
+        self.core.terminal(self.id.wiphy(), |frontend, _| {
+            let device = (self.project)(frontend)?;
+            if device.data.epoch() != self.port.epoch() {
+                return Err(dispatch::Error::STALE);
+            }
+            device.data.deactivate(self.id, self.connection, activation)
+        })??;
+        if !self.endpoint.deactivate(activation) {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(())
     }
 }

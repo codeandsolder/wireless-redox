@@ -766,7 +766,7 @@ fn station_and_endpoint_reservations() -> TestResult {
         [None],
     ))?;
     checked(queue.up())?;
-    checked(queue.activate(binding.id()))?;
+    let _activation = checked(queue.prepare_activation(binding.id()))?.commit();
     let recycled = Socket {
         incarnation: NonZeroU64::new(2).ok_or("socket")?,
         ..ctx.socket

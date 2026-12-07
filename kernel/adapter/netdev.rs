@@ -17,7 +17,10 @@ use kernel::{
     sync::{Arc, ArcBorrow, Mutex, lock::Lock},
     workqueue::{self, DelayedWork, WorkItem},
 };
-use wireless_cfg80211::endpoint::{self, Activation, Queue, Rejected, RetryWhen};
+use wireless_cfg80211::{
+    dispatch,
+    endpoint::{self, Activation, Queue, Rejected, RetryWhen},
+};
 
 use super::{
     host_skb::HostSkb,
@@ -121,6 +124,7 @@ type Fifo<C> = Queue<<C as Transmit>::Route, HostSkb, Slots<Queued<C>>>;
 struct State<C: Transmit> {
     device: Option<Device>,
     published: bool,
+    closing: bool,
     name: [u8; 16],
     queue: Fifo<C>,
 }
@@ -158,8 +162,8 @@ fn queue_error(error: endpoint::Error) -> Error {
 }
 
 #[derive(Clone, Copy)]
-enum Close {
-    Association,
+enum Close<R> {
+    Association(Activation<R>),
     Down,
     Remove,
 }
@@ -184,7 +188,7 @@ impl<C: Transmit> Endpoint<C> {
                 budget,
                 transition <- kernel::new_mutex!((), "wireless-netdev-transition"),
                 receive <- kernel::new_mutex!((), "wireless-netdev-receive"),
-                state <- Lock::new(State { device: None, published: false, name: [0; 16], queue },
+                state <- Lock::new(State { device: None, published: false, closing: false, name: [0; 16], queue },
                     kernel::c_str!("wireless-netdev-queue"), kernel::static_lock_class!()),
                 work <- DelayedWork::new(kernel::c_str!("wireless-netdev-tx"),
                     kernel::static_lock_class!(), kernel::c_str!("wireless-netdev-tx-delay"),
@@ -218,7 +222,7 @@ impl<C: Transmit> Endpoint<C> {
 
     /// Close all endpoint admission and join work before unregister/free.
     pub(super) fn remove(&self) {
-        self.close(Close::Remove, None);
+        let _ = self.close(Close::Remove, None);
     }
 
     /// Return the exact current endpoint/association activation for
@@ -227,38 +231,60 @@ impl<C: Transmit> Endpoint<C> {
         self.state.lock().queue.active()
     }
 
-    /// Open data admission only after native association and regulatory
-    /// programming has committed. Caller serializes the original MLME.
-    pub(crate) fn activate(&self, route: C::Route) -> Result<Activation<C::Route>> {
-        let _transition = self.transition.lock();
-        let _receive = self.receive.lock();
+    /// Join the exact shared association before publishing carrier or
+    /// queue admission. Caller holds Core and the native operation gates.
+    /// The callback is a non-sleeping shared state transition, not another
+    /// hardware operation. No RTNL/transition/receive lock is taken here.
+    pub(crate) fn activate(
+        &self,
+        route: C::Route,
+        join: impl FnOnce(Activation<C::Route>) -> dispatch::Result<()>,
+    ) -> dispatch::Result<Activation<C::Route>> {
         let mut state = self.state.lock();
-        let dev = state.device.ok_or(ENODEV)?;
-        let activation = state.queue.activate(route).map_err(queue_error)?;
+        if state.closing || !state.published {
+            return Err(dispatch::Error::BUSY);
+        }
+        let dev = state.device.ok_or(dispatch::Error::NO_DEVICE)?;
+        let prepared = state
+            .queue
+            .prepare_activation(route)
+            .map_err(|error| dispatch::Error::platform(queue_error(error).to_errno()))?;
+        join(prepared.activation())?;
+        let activation = prepared.commit();
         dev.carrier(true);
         dev.queue(true);
         Ok(activation)
     }
 
-    /// Close and join old data submission before firmware link changes.
-    /// Must be called outside the native command/Port gate and never
-    /// from this endpoint's worker or receive-delivery callback.
-    pub(crate) fn deactivate(&self) {
-        self.close(Close::Association, None);
+    /// Close and join exactly the old association before firmware link
+    /// changes. Call outside Core, the native command/Port gate and the
+    /// endpoint's own producer callbacks. Never close a replacement.
+    pub(crate) fn deactivate(&self, activation: Activation<C::Route>) -> bool {
+        self.close(Close::Association(activation), None)
     }
 
-    fn close(&self, close: Close, notify: Option<Device>) {
+    fn close(&self, close: Close<C::Route>, notify: Option<Device>) -> bool {
         let _transition = self.transition.lock();
         let dev = {
             // Close waits for in-flight RX publication, but does not hold
             // this mutex while joining TX: MCU progress may use RX workers.
             let _receive = self.receive.lock();
             let mut state = self.state.lock();
+            if let Close::Association(expected) = close {
+                match state.queue.active() {
+                    Some(current) if current != expected => return false,
+                    None => return state.queue.drained(),
+                    Some(_) => {}
+                }
+            }
+            // Shared activation takes only state while holding Core.
+            // Prevent new activation through the entire unlocked drain.
+            state.closing = true;
             if matches!(close, Close::Remove) {
                 state.published = false;
             }
             match close {
-                Close::Association => state.queue.deactivate(),
+                Close::Association(_) => state.queue.deactivate(),
                 Close::Down => state.queue.down(),
                 Close::Remove => state.queue.remove(),
             }
@@ -285,12 +311,17 @@ impl<C: Transmit> Endpoint<C> {
         }
         // Detach the pointer under the same transition lock before Linux
         // frees it. Later endpoint clones may close, but cannot access it.
-        if matches!(close, Close::Remove) {
-            self.state.lock().device = None;
+        {
+            let mut state = self.state.lock();
+            if matches!(close, Close::Remove) {
+                state.device = None;
+            }
+            state.closing = false;
         }
         if let Some(device) = notify {
             self.lifecycle.host_drained(device.0);
         }
+        true
     }
 
     fn open(&self, dev: Device) -> Result {
@@ -402,7 +433,7 @@ impl<C: Transmit> Endpoint<C> {
         };
         // Fence host and native control admission before joining the
         // original TX worker. Only then report host producer drainage.
-        this.close(Close::Down, Some(Device(dev)));
+        let _ = this.close(Close::Down, Some(Device(dev)));
     }
 
     unsafe extern "C" fn renamed(

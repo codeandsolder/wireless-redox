@@ -10,7 +10,7 @@ fn bounded_fifo_wrap_and_exact_completion() -> Result<(), Error> {
             (0..capacity).map(|_| None).collect::<Vec<_>>(),
         )?;
         queue.up()?;
-        let active = queue.activate(42)?;
+        let active = queue.prepare_activation(42)?.commit();
         let mut serial = None;
         let mut next = 0;
         for _ in 0..128 {
@@ -40,10 +40,10 @@ fn bounded_fifo_wrap_and_exact_completion() -> Result<(), Error> {
 #[test]
 fn no_reactivation_until_original_queue_and_dispatch_drained() -> Result<(), Error> {
     let mut queue = Queue::new(NonZeroU64::MIN, [None, None])?;
-    assert_eq!(queue.activate(10), Err(Error::State));
+    assert_eq!(queue.prepare_activation(10).err(), Some(Error::State));
     queue.up()?;
-    let old = queue.activate(10)?;
-    assert_eq!(queue.activate(10), Err(Error::Busy));
+    let old = queue.prepare_activation(10)?.commit();
+    assert_eq!(queue.prepare_activation(10).err(), Some(Error::Busy));
     queue.push(1).map_err(|_| Error::Storage)?;
     queue.push(2).map_err(|_| Error::Storage)?;
     let (ticket, first) = queue.dispatch()?.ok_or(Error::Storage)?;
@@ -51,14 +51,14 @@ fn no_reactivation_until_original_queue_and_dispatch_drained() -> Result<(), Err
     queue.deactivate();
     assert!(matches!(queue.push(3), Err(Rejected::Closed(3))));
     assert!(queue.dispatch()?.is_none());
-    assert_eq!(queue.activate(10), Err(Error::Busy));
+    assert_eq!(queue.prepare_activation(10).err(), Some(Error::Busy));
     assert_eq!(
         queue.discard().ok_or(Error::Storage)?.into_parts(),
         (old, 2)
     );
-    assert_eq!(queue.activate(10), Err(Error::Busy));
+    assert_eq!(queue.prepare_activation(10).err(), Some(Error::Busy));
     queue.complete(ticket)?;
-    let new = queue.activate(10)?;
+    let new = queue.prepare_activation(10)?.commit();
     assert_ne!(old, new);
     assert_eq!(old.route(), new.route());
     assert_ne!(new.serial(), old.serial());
@@ -66,7 +66,7 @@ fn no_reactivation_until_original_queue_and_dispatch_drained() -> Result<(), Err
     queue.down();
     assert_eq!(queue.state(), State::Removed);
     assert_eq!(queue.up(), Err(Error::State));
-    assert_eq!(queue.activate(11), Err(Error::State));
+    assert_eq!(queue.prepare_activation(11).err(), Some(Error::State));
     Ok(())
 }
 
@@ -74,7 +74,7 @@ fn no_reactivation_until_original_queue_and_dispatch_drained() -> Result<(), Err
 fn admin_down_does_not_restore_association_on_up() -> Result<(), Error> {
     let mut queue = Queue::new(NonZeroU64::MIN, [None])?;
     queue.up()?;
-    let old = queue.activate(1)?;
+    let old = queue.prepare_activation(1)?.commit();
     queue.push(9).map_err(|_| Error::Storage)?;
     queue.down();
     assert_eq!(queue.up(), Err(Error::Busy));
@@ -86,7 +86,7 @@ fn admin_down_does_not_restore_association_on_up() -> Result<(), Error> {
     assert!(queue.active().is_none());
     assert!(!queue.writable());
     assert!(matches!(queue.push(10), Err(Rejected::Closed(10))));
-    assert_ne!(queue.activate(1)?, old);
+    assert_ne!(queue.prepare_activation(1)?.commit(), old);
     Ok(())
 }
 
@@ -97,8 +97,8 @@ fn same_route_on_other_endpoint_is_not_the_same_owner() -> Result<(), Error> {
     let mut b = Queue::new(second, [None])?;
     a.up()?;
     b.up()?;
-    let left = a.activate(7)?;
-    let right = b.activate(7)?;
+    let left = a.prepare_activation(7)?.commit();
+    let right = b.prepare_activation(7)?.commit();
     assert_ne!(left, right);
     assert_eq!(left.route(), right.route());
     assert_ne!(left.endpoint(), right.endpoint());
@@ -119,7 +119,7 @@ fn same_route_on_other_endpoint_is_not_the_same_owner() -> Result<(), Error> {
 fn retry_reserves_fifo_capacity_and_never_crosses_close() -> Result<(), Error> {
     let mut queue = Queue::new(NonZeroU64::MIN, [None, None, None])?;
     queue.up()?;
-    let active = queue.activate(4)?;
+    let active = queue.prepare_activation(4)?.commit();
     queue.push(1).map_err(|_| Error::Storage)?;
     let (ticket, first) = queue.dispatch()?.ok_or(Error::Storage)?;
     let (_, owner) = first.into_parts();
@@ -144,7 +144,7 @@ fn retry_reserves_fifo_capacity_and_never_crosses_close() -> Result<(), Error> {
     assert_eq!(error.reason, Error::State);
     assert_eq!(error.owner, 3);
     assert!(queue.drained());
-    let new = queue.activate(4)?;
+    let new = queue.prepare_activation(4)?.commit();
     assert_ne!(new, active);
     assert_eq!(
         queue
@@ -163,7 +163,7 @@ fn downstream_credit_parks_fifo_without_losing_racing_notification() -> Result<(
     for racing in [false, true] {
         let mut queue = Queue::new(NonZeroU64::MIN, [None, None, None])?;
         queue.up()?;
-        let active = queue.activate(4)?;
+        let active = queue.prepare_activation(4)?.commit();
         queue.push(1).map_err(|_| Error::Storage)?;
         let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
         let (_, owner) = packet.into_parts();
@@ -198,7 +198,7 @@ fn downstream_credit_parks_fifo_without_losing_racing_notification() -> Result<(
             (active, 3)
         );
         assert!(queue.drained());
-        let next = queue.activate(4)?;
+        let next = queue.prepare_activation(4)?.commit();
         assert_ne!(next, active);
         queue.push(4).map_err(|_| Error::Storage)?;
         assert!(queue.ready());
@@ -206,5 +206,26 @@ fn downstream_credit_parks_fifo_without_losing_racing_notification() -> Result<(
         assert_eq!(packet.into_parts(), (next, 4));
         queue.complete(ticket)?;
     }
+    Ok(())
+}
+
+#[test]
+fn rejected_shared_association_never_opens_host_fifo() -> Result<(), Error> {
+    let mut queue = Queue::new(NonZeroU64::MIN, [None])?;
+    queue.up()?;
+    // The shared join rejects the private receipt. No host packet or RX
+    // activation may observe it, and its identity can never be reused.
+    let rejected = queue.prepare_activation(42)?.activation();
+    assert!(queue.active().is_none());
+    assert!(!queue.writable());
+    assert!(matches!(queue.push(10), Err(Rejected::Closed(10))));
+    let prepared = queue.prepare_activation(42)?;
+    assert_ne!(prepared.activation(), rejected);
+    let joined = prepared.commit();
+    assert_eq!(queue.active(), Some(joined));
+    queue.push(11).map_err(|_| Error::Storage)?;
+    let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
+    assert_eq!(packet.into_parts(), (joined, 11));
+    queue.complete(ticket)?;
     Ok(())
 }

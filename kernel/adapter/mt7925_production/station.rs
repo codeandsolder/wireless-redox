@@ -1062,21 +1062,86 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
-    /// Join the actual endpoint activation after the acknowledged physical
-    /// primary and at least one original link are qualified.
+    /// Resolve the original connected station, never a later connection
+    /// on the same host interface or firmware BSS.
+    pub(crate) fn activation_primary(
+        &self,
+        id: InterfaceId,
+        expected: mlme::ConnectionId,
+    ) -> dispatch::Result<PhysicalStation> {
+        let owner = Self::find(&self.stations, id.wire())?;
+        if owner.native.current() != Some(expected)
+            || !owner.native.connected()
+            || owner
+                .connection
+                .as_ref()
+                .is_none_or(|connection| connection.binding().id() != expected)
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(owner.physical)
+    }
+
+    /// Check actual native association/link membership and the current
+    /// shared RF grants before reserving host admission. Caller holds the
+    /// original native operation and association gates through commit.
+    #[inline(never)]
+    pub(crate) fn qualify_activation(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        expected: mlme::ConnectionId,
+        native: InterfaceRoute,
+        now: u64,
+        mut qualified: impl FnMut(rx_admission::Link) -> bool,
+    ) -> dispatch::Result<()> {
+        if self.activation_primary(id, expected)? != native.primary() {
+            return Err(dispatch::Error::STALE);
+        }
+        let owner = Self::find(&self.stations, id.wire())?;
+        let mut rf = self.rf.owner();
+        for link in owner.links.iter().flatten() {
+            let Some(binding) = link.binding else {
+                continue;
+            };
+            let Ok(route) = link
+                .queues
+                .select(true, PriorityInput::Default, link.wmm, None)
+            else {
+                continue;
+            };
+            if owner.native.admission(route.source()) != Admission::Closed
+                && qualified(link.native)
+                && link.proofs.validate(&mut rf, now).is_ok()
+                && binding
+                    .validate(registry, &mut rf, &owner.native, route, now)
+                    .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Err(dispatch::Error::NOT_CONNECTED)
+    }
+
+    /// Join the private host activation after the acknowledged physical
+    /// primary and at least one original link are qualified. The caller
+    /// holds the same Core lock across qualification and host commit.
     pub(crate) fn activate(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
         id: InterfaceId,
+        expected: mlme::ConnectionId,
         activation: Activation<InterfaceRoute>,
     ) -> dispatch::Result<()> {
+        if self.activation_primary(id, expected)? != activation.route().primary() {
+            return Err(dispatch::Error::STALE);
+        }
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
         let connection = owner
             .connection
             .as_ref()
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
         if activation.endpoint() != id.wire()
-            || activation.route().primary() != owner.physical
             || registry.running(id)? != connection.binding().activation()
             || owner.activation.is_some()
             || !owner
@@ -1091,16 +1156,18 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
-    /// Revoke the original endpoint activation before a physical primary
-    /// revision changes. Retained software owners stay in their queues;
-    /// new activation must be minted by the original endpoint.
+    /// Revoke exactly the old endpoint activation before a physical primary
+    /// revision changes. Administrative close may have revoked it already.
     pub(crate) fn deactivate(
         &mut self,
         id: InterfaceId,
+        expected: mlme::ConnectionId,
         activation: Activation<InterfaceRoute>,
     ) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
-        if owner.activation != Some(activation) {
+        if owner.native.current() != Some(expected)
+            || owner.activation.is_some_and(|active| active != activation)
+        {
             return Err(dispatch::Error::STALE);
         }
         owner.activation = None;
