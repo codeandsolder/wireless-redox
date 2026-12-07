@@ -270,3 +270,131 @@ fn preferred_probe_and_latest_fixed_fields_are_independent() -> TestResult {
     assert_eq!(view.metadata.seen_ms, 20);
     Ok(())
 }
+
+#[test]
+fn binary_ssid_identity_is_not_a_display_string_or_length_key() -> TestResult {
+    let [wiphy, _] = wiphys()?;
+    for length in 1..=32 {
+        // Exact SSID octets distinguish BSS identities, including embedded NUL
+        // and bytes that cannot be decoded as UTF-8.
+        let mut left = vec![0x80; length];
+        let mut right = left.clone();
+        right[length - 1] = 0xff;
+        if length > 1 {
+            left[0] = 0;
+            right[0] = 0;
+        }
+        let mut cache = cache(wiphy, 5)?;
+        let first = checked(cache.inform(frame(PEER, Some(&left), false, 1)?, meta(1, FREQ)))?.id;
+        let second = checked(cache.inform(frame(PEER, Some(&right), true, 2)?, meta(2, FREQ)))?.id;
+        let foreign = checked(cache.inform(frame(OTHER, Some(&left), true, 3)?, meta(3, FREQ)))?.id;
+        let channel =
+            checked(cache.inform(frame(PEER, Some(&left), true, 4)?, meta(4, 2_437_000)))?.id;
+        let missing = checked(cache.inform(frame(PEER, None, true, 5)?, meta(5, FREQ)))?.id;
+        let updated = checked(cache.inform(frame(PEER, Some(&left), true, 6)?, meta(6, FREQ)))?.id;
+        assert_eq!(updated, first);
+        for id in [second, foreign, channel, missing] {
+            assert_ne!(id, first);
+            assert!(cache.view(id, 6).is_some());
+        }
+        let view = cache.view(first, 6).ok_or("updated BSS")?;
+        assert_eq!(
+            view.preferred.ssid,
+            wireless_ieee80211::discovery::Ssid::Named(&left)
+        );
+        assert_eq!(view.preferred.timestamp, 6);
+        assert_eq!(view.beacon.ok_or("original beacon")?.timestamp, 1);
+        assert_eq!(view.hidden_beacon, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn hidden_beacon_reconciles_matching_lengths_without_crossing_bss_identity() -> TestResult {
+    let [wiphy, _] = wiphys()?;
+    for length in 1..=32 {
+        let name = vec![b'x'; length];
+        let nulled = vec![0; length];
+        let other_length = vec![b'y'; if length == 32 { 31 } else { length + 1 }];
+        for reverse in [false, true] {
+            let mut cache = cache(wiphy, 6)?;
+            let beacon = frame(PEER, Some(&nulled), false, 1)?;
+            let probe = frame(PEER, Some(&name), true, 2)?;
+            let (root, child) = if reverse {
+                let child = checked(cache.inform(probe, meta(2, FREQ)))?.id;
+                let root = checked(cache.inform(beacon, meta(1, FREQ)))?.id;
+                (root, child)
+            } else {
+                let root = checked(cache.inform(beacon, meta(1, FREQ)))?.id;
+                let child = checked(cache.inform(probe, meta(2, FREQ)))?.id;
+                (root, child)
+            };
+            assert_ne!(root, child);
+            let mismatch =
+                checked(cache.inform(frame(PEER, Some(&other_length), true, 3)?, meta(3, FREQ)))?
+                    .id;
+            let foreign =
+                checked(cache.inform(frame(OTHER, Some(&name), true, 4)?, meta(4, FREQ)))?.id;
+            let channel =
+                checked(cache.inform(frame(PEER, Some(&name), true, 5)?, meta(5, 2_437_000)))?.id;
+            let view = cache.view(child, 5).ok_or("child")?;
+            assert_eq!(view.hidden_beacon, Some(root));
+            assert_eq!(
+                view.preferred.ssid,
+                wireless_ieee80211::discovery::Ssid::Named(&name)
+            );
+            assert_eq!(
+                view.beacon.ok_or("hidden beacon")?.ies,
+                &frame(PEER, Some(&nulled), false, 1)?[36..]
+            );
+            for id in [mismatch, foreign, channel] {
+                assert_eq!(
+                    cache.view(id, 5).ok_or("independent probe")?.hidden_beacon,
+                    None
+                );
+            }
+
+            // A zero-length hidden SSID has no length constraint. It may
+            // supply a beacon to the unmatched same-channel probe, without
+            // moving the previously established parent relationship.
+            let wildcard =
+                checked(cache.inform(frame(PEER, Some(b""), false, 6)?, meta(6, FREQ)))?.id;
+            assert_eq!(
+                cache.view(mismatch, 6).ok_or("mismatch")?.hidden_beacon,
+                Some(wildcard)
+            );
+            assert_eq!(
+                cache.view(child, 6).ok_or("original child")?.hidden_beacon,
+                Some(root)
+            );
+            for id in [foreign, channel] {
+                assert_eq!(cache.view(id, 6).ok_or("foreign")?.hidden_beacon, None);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_observation_cannot_evict_or_refresh_a_live_bss() -> TestResult {
+    let [wiphy, _] = wiphys()?;
+    let mut cache = cache(wiphy, 1)?;
+    let first = checked(cache.inform(frame(PEER, Some(b"live"), false, 1)?, meta(1, FREQ)))?.id;
+    let generation = cache.generation();
+    let mut malformed = frame(OTHER, Some(b"new"), true, 2)?;
+    malformed.extend([0, 5, b'x']); // duplicate and truncated SSID
+    let expected = malformed.clone();
+    let (error, returned) = cache
+        .inform(malformed, meta(2, FREQ))
+        .err()
+        .ok_or("malformed frame accepted")?;
+    assert_eq!(error, Error::INVALID);
+    assert_eq!(returned, expected);
+    assert_eq!(cache.generation(), generation);
+    let view = cache.view(first, 2).ok_or("live BSS evicted")?;
+    assert_eq!(view.preferred.timestamp, 1);
+    assert_eq!(view.metadata.seen_ms, 1);
+    assert_eq!(cache.next(None, 2), Some(first));
+    assert_eq!(cache.next(Some(first), 2), None);
+    Ok(())
+}
