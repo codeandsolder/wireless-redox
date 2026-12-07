@@ -1,93 +1,99 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Differential oracle retains the former full-scan admission algorithm.
+//! Independent set-based model of interface-combination admission.
 extern crate std;
 
 use super::*;
-use std::vec::Vec;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 
 impl<P: ProfileSource> Registry<'_, P> {
-    fn reference_usage(
+    fn model_usage(
         &self,
         wiphy: WiphyId,
         radio: Option<Physical>,
         projected: bool,
     ) -> Result<Usage, Error> {
-        let mut usage = Usage::default();
-        for i in self.interfaces.iter().flatten().filter(|i| {
-            i.id.wiphy == wiphy
-                && i.activity != Activity::Down
-                && radio.is_none_or(|r| {
-                    i.spec.radio == r
-                        || self
-                            .links
-                            .iter()
-                            .flatten()
-                            .any(|l| l.id.interface == i.id && l.spec.radio == r)
-                })
-        }) {
-            let count = &mut usage.counts[i.spec.role as usize];
-            *count = count.checked_add(1).ok_or(Error::Storage)?;
-        }
-        let mut infra: Option<(u32, u32)> = None;
-        let mut ap: Option<(u32, u32)> = None;
-        for (index, l) in self
+        let links: Vec<_> = self
             .links
             .iter()
-            .enumerate()
-            .filter_map(|(n, l)| l.as_ref().map(|l| (n, l)))
-        {
-            if l.id.interface.wiphy != wiphy || radio.is_some_and(|r| l.spec.radio != r) {
-                continue;
+            .flatten()
+            .filter(|l| l.id.interface.wiphy == wiphy && radio.is_none_or(|r| r == l.spec.radio))
+            .collect();
+        let mut usage = Usage::default();
+        for interface in self.interfaces.iter().flatten() {
+            if interface.id.wiphy == wiphy
+                && interface.activity != Activity::Down
+                && (radio.is_none_or(|r| r == interface.spec.radio)
+                    || links.iter().any(|l| l.id.interface == interface.id))
+            {
+                let count = &mut usage.counts[interface.spec.role as usize];
+                *count = count.checked_add(1).ok_or(Error::Storage)?;
             }
-            let spec = l.effective(projected);
-            if let Some(channel) = spec.channel {
-                let prior = self.links[..index]
-                    .iter()
-                    .flatten()
-                    .filter(|p| {
-                        p.id.interface.wiphy == wiphy && radio.is_none_or(|r| p.spec.radio == r)
-                    })
-                    .filter_map(|p| p.effective(projected).channel)
-                    .find(|c| c.context == channel.context);
-                if let Some(prior) = prior {
-                    if prior.first != channel.first || prior.second != channel.second {
-                        return Err(Error::Invalid);
-                    }
-                } else {
-                    usage.channels = usage.channels.checked_add(1).ok_or(Error::Storage)?;
+        }
+
+        let mut contexts = BTreeMap::new();
+        let mut regions = BTreeSet::new();
+        let mut intervals = BTreeSet::new();
+        let mut infrastructure = BTreeSet::new();
+        let mut access_points = BTreeSet::new();
+        for link in links {
+            // Derive the projected snapshot without using Link::effective.
+            let (channel, interval) = match (projected, link.staged) {
+                (true, Some(config)) => (config.channel, config.beacon_interval),
+                _ => (link.spec.channel, link.spec.beacon_interval),
+            };
+            if let Some(channel) = channel {
+                let geometry = (channel.first, channel.second);
+                if contexts
+                    .insert(channel.context, geometry)
+                    .is_some_and(|old| old != geometry)
+                {
+                    return Err(Error::Invalid);
                 }
                 if channel.radar_width != 0 {
-                    if usage.radar_widths != 0 && usage.radar_region != channel.radar_region {
-                        return Err(Error::Invalid);
-                    }
-                    usage.radar_region = channel.radar_region;
+                    regions.insert(channel.radar_region);
+                    usage.radar_widths |= channel.radar_width;
                 }
-                usage.radar_widths |= channel.radar_width;
             }
-            // Like cfg80211_calculate_bi_data, do not impose the legacy
-            // beacon-interval GCD rule on explicit MLD links.
-            if matches!(l.id.number, LinkNumber::Legacy)
-                && let Some(bi) = spec.beacon_interval
+            if link.id.number == LinkNumber::Legacy
+                && let Some(interval) = interval
             {
-                let bi = u32::from(bi);
-                let role = self.interface(l.id.interface)?.spec.role;
-                usage.beacon_different |= usage.beacon_gcd != 0 && usage.beacon_gcd != bi;
-                usage.beacon_gcd = gcd(usage.beacon_gcd, bi);
-                match role {
+                let interval = u32::from(interval);
+                intervals.insert(interval);
+                match self.interface(link.id.interface)?.spec.role {
                     Role::Station | Role::P2pClient => {
-                        infra =
-                            Some(infra.map_or((bi, bi), |(low, high)| (low.min(bi), high.max(bi))));
+                        infrastructure.insert(interval);
                     }
                     Role::Ap | Role::P2pGo => {
-                        ap = Some(ap.map_or((bi, bi), |(low, high)| (low.min(bi), high.max(bi))));
+                        access_points.insert(interval);
                     }
                     _ => {}
                 }
             }
         }
-        if let (Some((il, ih)), Some((al, ah))) = (infra, ap) {
-            usage.infra_different = il != ih || al != ah || il != al;
+
+        if regions.len() > 1 {
+            return Err(Error::Invalid);
         }
+        usage.channels = u32::try_from(contexts.len()).map_err(|_| Error::Storage)?;
+        usage.radar_region = regions.first().copied().unwrap_or(0);
+        // Definition of GCD, not the production Euclidean algorithm.
+        usage.beacon_gcd = intervals
+            .iter()
+            .copied()
+            .find(|&interval| interval != 0)
+            .and_then(|smallest| {
+                (1..=smallest)
+                    .rev()
+                    .find(|divisor| intervals.iter().all(|interval| interval % divisor == 0))
+            })
+            .unwrap_or(0);
+        usage.beacon_different = intervals.len() > 1;
+        usage.infra_different = !infrastructure.is_empty()
+            && !access_points.is_empty()
+            && infrastructure.union(&access_points).count() > 1;
         Ok(usage)
     }
 }
@@ -177,7 +183,7 @@ fn population(
                 let idx = n * 5 + usize::from(j);
                 let slot = Slot::new(idx)?;
                 let key = random.next(64) + 1;
-                // Include high-bit differences so the final radix passes matter.
+                // Distinct context identifiers can differ only in high bits.
                 let key = if key % 3 == 0 { key | (1 << 61) } else { key };
                 let base =
                     5_000_000 + u32::try_from(key & 63).map_err(|_| Error::Storage)? * 20_000;
@@ -250,7 +256,7 @@ fn compare(count: usize, seed: u64, invalid: bool) -> Result<(), Error> {
             let order = slots::sort_contexts(r.links, w, projected)?;
             let scopes = [None, Some(nz(1)), Some(nz(2))];
             let optimized = scopes.map(|radio| r.usage(w, radio, projected, order));
-            let reference = scopes.map(|radio| r.reference_usage(w, radio, projected));
+            let reference = scopes.map(|radio| r.model_usage(w, radio, projected));
             assert_eq!(
                 optimized, reference,
                 "seed {seed}, wiphy {index}, projected {projected}"
@@ -261,7 +267,7 @@ fn compare(count: usize, seed: u64, invalid: bool) -> Result<(), Error> {
 }
 
 #[test]
-fn randomized_projection_matches_full_scan() -> Result<(), Error> {
+fn randomized_projection_matches_set_model() -> Result<(), Error> {
     for seed in 1..=128 {
         compare(48, seed, seed % 2 == 0)?;
     }
@@ -269,6 +275,6 @@ fn randomized_projection_matches_full_scan() -> Result<(), Error> {
 }
 
 #[test]
-fn sparse_large_inventory_matches_full_scan() -> Result<(), Error> {
+fn sparse_large_inventory_matches_set_model() -> Result<(), Error> {
     compare(1024, 17, false)
 }

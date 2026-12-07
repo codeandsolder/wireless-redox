@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Admission and ownership tests. The scripted primitive is deliberately
-//! not a cipher; pinned C transcripts and kernel KATs verify cipher inputs.
+//! not a cipher; independent wire fixtures and kernel KATs verify cipher inputs.
 use core::num::NonZeroU64;
 use wireless_ieee80211::{frame::Frame, scatter::Span};
 use wireless_mac80211::{
@@ -68,10 +68,19 @@ impl Provider<Vec<u8>> for Primitive {
     }
 
     fn crc32(&mut self, state: u32, bytes: &[u8]) -> u32 {
-        // Test the scatter update order, not the CRC polynomial.
-        bytes
-            .iter()
-            .fold(state, |sum, &byte| sum.wrapping_add(u32::from(byte)))
+        // Reflected IEEE CRC-32, with the caller supplying the running
+        // uncomplemented state. Unlike a byte sum this detects reordering.
+        bytes.iter().fold(state, |mut crc, &byte| {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 0 {
+                    crc >> 1
+                } else {
+                    (crc >> 1) ^ 0xedb8_8320
+                };
+            }
+            crc
+        })
     }
 
     fn erase(&mut self, bytes: &mut [u8]) {
@@ -89,7 +98,11 @@ fn pn(value: u64) -> Result<PacketNumber, String> {
 }
 
 fn install(keys: &mut Keys<Vec<u8>>, algorithm: Algorithm) -> Result<KeyEpoch, String> {
-    let mut key = Some(vec![0x31; algorithm.key_bytes()]);
+    let length = match algorithm {
+        Algorithm::Ccmp128 | Algorithm::Gcmp128 => 16,
+        Algorithm::Tkip | Algorithm::Ccmp256 | Algorithm::Gcmp256 => 32,
+    };
+    let mut key = Some(vec![0x31; length]);
     let mut retired = None;
     let Install::Program(operation) =
         check(keys.stage(0, algorithm, None, &mut key, &mut retired))?
@@ -309,10 +322,9 @@ fn tkip_icv_is_not_michael_authentication() -> Result<(), String> {
     let mut data = [1, 2, 3, 4];
     let mut mic = 0x8c91_6b97_6e5a_c319u64.to_be_bytes();
     mic[0] ^= 1;
-    let mut primitive = Primitive::default();
-    let initial = primitive.crc32(!0, &data);
-    let crc = !primitive.crc32(initial, &mic);
-    let mut engine = Engine::new(primitive);
+    // Independent CRC-32 (zlib) of 010203048d916b976e5ac319.
+    let crc = 0xb03d_37cf_u32;
+    let mut engine = Engine::new(Primitive::default());
     let iv = [0, 0x20, 1, 0x20, 0, 0, 0, 0];
     let rx = receive(&keys, algorithm, pn(1)?)?;
     let opened = check(engine.open_mpdu(
@@ -330,10 +342,28 @@ fn tkip_icv_is_not_michael_authentication() -> Result<(), String> {
     ));
     assert_eq!(check(keys.floor(epoch.identity(), Traffic::NonQos))?, None);
     mic[0] ^= 1;
-    let mut primitive = engine.into_provider();
-    let initial = primitive.crc32(!0, &data);
-    let crc = !primitive.crc32(initial, &mic);
-    let mut engine = Engine::new(primitive);
+    // Correct Michael tag, with a different independently computed ICV.
+    let crc = 0x7c97_3751_u32;
+    // The same bytes in the wrong scatter order must not authenticate.
+    // The replay floor must stay unchanged, permitting a correct retry.
+    let mut reversed_data = data;
+    let mut reversed_mic = mic;
+    let mut reversed_icv = crc.to_le_bytes();
+    assert!(matches!(
+        engine.open_mpdu(
+            &keys,
+            rx,
+            frame,
+            iv,
+            &mut [&mut reversed_mic, &mut reversed_data],
+            &mut reversed_icv
+        ),
+        Err(Error::Icv)
+    ));
+    assert_eq!(reversed_data, [0; 4]);
+    assert_eq!(reversed_mic, [0; 8]);
+    assert_eq!(reversed_icv, [0; 4]);
+    assert_eq!(check(keys.floor(epoch.identity(), Traffic::NonQos))?, None);
     let opened = check(engine.open_mpdu(
         &keys,
         rx,
@@ -580,7 +610,9 @@ fn tkip_primitive_failure_clears_seed_and_writable_spans() -> Result<(), String>
     assert_eq!(body, [0; 6]);
     assert_eq!(tag, [0; 4]);
     assert_eq!(check(keys.floor(epoch.identity(), Traffic::NonQos))?, None);
-    assert_eq!(engine.into_provider().erased, [16, 6, 4]);
+    // The ephemeral ARC4 seed must be erased too. The order and grouping
+    // of erasures is not part of the public security contract.
+    assert!(engine.into_provider().erased.contains(&16));
     Ok(())
 }
 
@@ -588,7 +620,7 @@ fn tkip_primitive_failure_clears_seed_and_writable_spans() -> Result<(), String>
 fn tkip_michael_uses_distinct_transmit_and_receive_keys() -> Result<(), String> {
     let algorithm = Algorithm::Tkip;
     let mut keys = Keys::new_software(SCOPE, false);
-    let mut material = vec![0x31; algorithm.key_bytes()];
+    let mut material = vec![0x31; 32];
     material[16..24].fill(0x42);
     material[24..32].fill(0x73);
     let mut key = Some(material);
@@ -613,10 +645,9 @@ fn tkip_michael_uses_distinct_transmit_and_receive_keys() -> Result<(), String> 
     assert_eq!(tx, 0x9840_87af_f670_4ea3u64.to_be_bytes());
     let mut mic = 0x22e8_8322_01fa_1170u64.to_be_bytes();
     assert_ne!(tx, mic);
-    let mut primitive = engine.into_provider();
-    let initial = primitive.crc32(!0, &data);
-    let crc = !primitive.crc32(initial, &mic);
-    let mut engine = Engine::new(primitive);
+    // Independent CRC-32 (zlib) of 0102030422e8832201fa1170.
+    let crc = 0xa5cd_8dc8_u32;
+    let mut engine = engine;
     let rx = receive(&keys, algorithm, pn(1)?)?;
     let opened = check(engine.open_mpdu(
         &keys,

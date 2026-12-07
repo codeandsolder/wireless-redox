@@ -100,7 +100,10 @@ fn exact_ie_codec_and_scheduler_order() -> Test {
             255, 14, 38, 0x9f, 3, 0x75, 8, 0x27, 0x86, 8, 0x52, 0x64, 8, 0x60, 0x53, 8, 0xaa
         ]
     );
-    let element = Elements::new(&bytes[..mu::IE_LEN])
+    let fixture = [
+        255, 14, 38, 0x9f, 3, 0x75, 8, 0x27, 0x86, 8, 0x52, 0x64, 8, 0x60, 0x53, 8,
+    ];
+    let element = Elements::new(&fixture)
         .next()
         .ok_or(Error::Wire)?
         .map_err(|_| Error::Wire)?;
@@ -111,7 +114,9 @@ fn exact_ie_codec_and_scheduler_order() -> Test {
     let mut short = [0xaa; mu::IE_LEN - 1];
     assert_eq!(params.encode_ie(&mut short), Err(Error::Space));
     assert_eq!(short, [0xaa; mu::IE_LEN - 1]);
-    let payload = params.payload();
+    let payload = [
+        0x9f, 3, 0x75, 8, 0x27, 0x86, 8, 0x52, 0x64, 8, 0x60, 0x53, 8,
+    ];
     for length in 0..mu::PAYLOAD_LEN {
         assert_eq!(Parameters::decode(&payload[..length]), Err(Error::Wire));
     }
@@ -132,17 +137,39 @@ fn exact_ie_codec_and_scheduler_order() -> Test {
 
 #[test]
 fn exhaustive_record_wire_validation() -> Test {
-    let table = Parameters::new(0, records(1)?);
+    // A valid four-AC wire table, independent of Record::new and payload().
+    const BASE: [u8; 13] = [0, 3, 0x75, 1, 0x27, 0x86, 1, 0x52, 0x64, 1, 0x60, 0x53, 1];
     for aifsn in 0_u8..16 {
         for min in 0_u8..16 {
             for max in 0_u8..16 {
                 for acm in [false, true] {
-                    let mut raw = table.payload();
+                    let mut raw = BASE;
                     raw[1] = aifsn | (u8::from(acm) * 16);
                     raw[2] = min | max << 4;
                     let actual = Parameters::decode(&raw);
-                    let expected = Record::new(aifsn, min, max, acm, timer(1));
-                    assert_eq!(actual.map(|p| p.record(Ac::BestEffort)), expected);
+                    let constructed = Record::new(aifsn, min, max, acm, timer(1));
+                    if aifsn == 1 || min > max {
+                        assert_eq!(actual, Err(Error::Invalid));
+                        assert_eq!(constructed, Err(Error::Invalid));
+                    } else {
+                        let decoded = actual?;
+                        let record = decoded.record(Ac::BestEffort);
+                        assert_eq!(
+                            (
+                                record.aifsn(),
+                                record.ecw_min(),
+                                record.ecw_max(),
+                                record.acm(),
+                                record.timer().get()
+                            ),
+                            (aifsn, min, max, acm, 1)
+                        );
+                        assert_eq!(record.cw_min(), (1 << min) - 1);
+                        assert_eq!(record.cw_max(), (1 << max) - 1);
+                        assert_eq!(record.duration_ns(), 8_192_000);
+                        assert_eq!(constructed, Ok(record));
+                        assert_eq!(decoded.payload(), raw);
+                    }
                 }
             }
         }
@@ -286,7 +313,9 @@ fn device_suggestions_bound_to_original_generation() -> Test {
         at: at(1),
         config: config(1)?,
     };
-    let first = owner.begin_device(suggestion, at(2), nz(10_000))?;
+    let first = owner
+        .begin_device(suggestion, at(2), nz(10_000))?
+        .ok_or(Error::Invalid)?;
     owner.finish(first, Outcome::Applied, at(3))?;
     assert_eq!(
         owner.begin_device(suggestion, at(4), nz(10_000)),
@@ -303,7 +332,9 @@ fn device_suggestions_bound_to_original_generation() -> Test {
         owner.begin_device(suggestion, at(5), nz(999)),
         Err(Error::Stale)
     );
-    let next = owner.begin_device(suggestion, at(5), nz(10_000))?;
+    let next = owner
+        .begin_device(suggestion, at(5), nz(10_000))?
+        .ok_or(Error::Invalid)?;
     owner.finish(next, Outcome::Rejected, at(6))?;
     assert_eq!(
         owner.begin_device(suggestion, at(7), nz(10_000)),
@@ -476,5 +507,76 @@ fn same_count_snapshot_and_independent_ac_expiry_do_not_restart_other_timers() -
     owner.advance(STA, at(16389))?;
     assert!(matches!(owner.desired().modes[1], station::Mode::Legacy(_)));
     assert!(matches!(owner.desired().modes[0], station::Mode::Mu { .. }));
+    Ok(())
+}
+
+#[test]
+fn device_noop_observations_obey_the_shared_transaction_clock() -> Test {
+    let mut owner = ap::Authority::new(AP, Control::Device, config(1)?, at(0))?;
+    let initial = owner.begin_initial(at(1))?;
+    owner.finish(initial, Outcome::Applied, at(2))?;
+    assert_eq!(owner.begin_initial(at(3)), Err(Error::Busy));
+    let same = ap::Suggestion {
+        identity: AP,
+        base: Some(initial.generation),
+        serial: 1,
+        at: at(4),
+        config: config(1)?,
+    };
+    assert_eq!(owner.begin_device(same, at(5), nz(10_000)), Ok(None));
+    assert_eq!(owner.confirmed(), Some((initial, at(2))));
+    assert_eq!(
+        owner.begin_device(same, at(6), nz(10_000)),
+        Err(Error::Stale)
+    );
+    let changed = ap::Suggestion {
+        serial: 2,
+        at: at(6),
+        config: config(2)?,
+        ..same
+    };
+    let pending = owner
+        .begin_device(changed, at(7), nz(10_000))?
+        .ok_or(Error::Invalid)?;
+    assert_eq!(pending.generation, initial.generation + 1);
+    let subsequent = ap::Suggestion {
+        serial: 3,
+        at: at(8),
+        ..same
+    };
+    assert_eq!(
+        owner.begin_device(subsequent, at(9), nz(10_000)),
+        Err(Error::Busy)
+    );
+    owner.finish(pending, Outcome::Rejected, at(10))?;
+    // A no-op cannot bypass the clock of the rejected physical transaction.
+    assert_eq!(
+        owner.begin_device(subsequent, at(9), nz(10_000)),
+        Err(Error::Clock)
+    );
+    assert_eq!(owner.begin_device(subsequent, at(11), nz(10_000)), Ok(None));
+    assert_eq!(owner.confirmed(), Some((initial, at(2))));
+    let reordered = ap::Suggestion {
+        serial: 4,
+        at: at(7),
+        ..same
+    };
+    assert_eq!(
+        owner.begin_device(reordered, at(12), nz(10_000)),
+        Err(Error::Clock)
+    );
+    owner.close();
+    assert_eq!(
+        owner.begin_device(
+            ap::Suggestion {
+                serial: 4,
+                at: at(12),
+                ..same
+            },
+            at(13),
+            nz(10_000)
+        ),
+        Err(Error::Busy)
+    );
     Ok(())
 }

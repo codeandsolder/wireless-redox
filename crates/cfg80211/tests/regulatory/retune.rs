@@ -62,11 +62,15 @@ fn incompatible_contexts_never_share_admission_and_all_original_owners_drain() -
     assert_eq!(owner.validate(d.ticket, false, 2), Err(Error::Stale));
     assert_eq!(owner.commit_retune(change, 2), Err(Error::Busy));
     owner.arm_retune(change, 3)?;
-    assert_eq!(owner.retiring(3)?.collect::<Vec<_>>(), [a.ticket, b.ticket]);
+    let retiring = owner.retiring(3)?.collect::<Vec<_>>();
+    assert_eq!(retiring.len(), 2);
+    assert!(retiring.contains(&a.ticket) && retiring.contains(&b.ticket));
     assert_eq!(owner.validate(a.ticket, true, 3), Err(Error::Stale));
+    assert_eq!(owner.validate(b.ticket, false, 3), Err(Error::Stale));
     assert_eq!(owner.cancel_retune(change, 3), Err(Error::Busy));
     assert_eq!(owner.prepare_retune(change, 3), Err(Error::Busy));
     owner.release_after_drain(a.ticket, None, 4)?;
+    assert_eq!(owner.retiring(4)?.collect::<Vec<_>>(), [b.ticket]);
     assert_eq!(owner.prepare_retune(change, 4), Err(Error::Busy));
     owner.release_after_drain(b.ticket, None, 5)?;
     owner.prepare_retune(change, 5)?;

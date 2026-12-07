@@ -1274,15 +1274,11 @@ are not advertised. The 2.4 GHz HE PPE uses two RU groups at 40 MHz,
 5/6 GHz four at 160 MHz; narrower profiles generate the exact bit-packed
 subset rather than copying the full-width record.
 
-The retired mt7925-profile C comparison hash-checked and extracted the original
-C inventory and fixed-rate/PPE helpers. It compared all 101 primary
-channels (frequency and power), 12 rates, 12 programmed fixed-rate
-slots and 12 stock-width PPE records. Rust tests additionally exercise
-896 width/stream combinations, all 16 directional coding bitmaps,
-qualified roles and mode absence, and the actual firmware-backed
-regulatory transition/permission matrix. The C harness suppresses the
-original signed/unsigned loop comparison warning only; it does not edit
-the extracted functions.
+Native profile tests assert primary-channel raster, exact rate units, width
+and stream combinations, directional coding, qualified roles and mode
+absence, and the firmware-backed regulatory transition/permission matrix.
+The legacy executable comparison is retired; source provenance above is
+retained. See [MT7925 behavior migration](qualification/mt7925-behavior-migration.md).
 
 ## Transmit Block Ack state and actions
 

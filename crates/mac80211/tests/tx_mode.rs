@@ -259,7 +259,77 @@ fn prior_key(
     user: &User<'_>,
     candidate: &Candidate<'_>,
 ) -> Test<rq::Key> {
-    let size_class = rq::SizeClass::Range { min: 450, max: 450 };
+    // These are independently supplied observations for the fixture's
+    // unpunctured 80 MHz HE MCS 5, NSS 1 transmissions. Do not generate the
+    // evidence by asking the candidate validator what it expects.
+    let (allocation, resource) = match user.placement {
+        Placement::Full => (Allocation::Full(Bandwidth::M80), 0x1f_ffff_ffff),
+        Placement::Ru {
+            shape: Ru::R242,
+            parts:
+                [
+                    Part {
+                        size: BasicRu::R242,
+                        ordinal: 0,
+                    },
+                ],
+        } => (Allocation::Ru(Ru::R242), 0x1ff),
+        Placement::Ru {
+            shape: Ru::R242,
+            parts:
+                [
+                    Part {
+                        size: BasicRu::R242,
+                        ordinal: 1,
+                    },
+                ],
+        } => (Allocation::Ru(Ru::R242), 0x3fe00),
+        Placement::Ru { .. } => return Err("unsupported observation fixture".into()),
+    };
+    let (format, gi) = match (ctx.direction, candidate.mode) {
+        (_, Mode::Su) => (rq::Format::HeSu, 800),
+        (Direction::Uplink, _) => (rq::Format::HeTrigger, 1600),
+        (Direction::Downlink, _) => (rq::Format::HeMu, 800),
+    };
+    let mode = match candidate.mode {
+        Mode::Su => rq::Mode::Su,
+        Mode::Ofdma => rq::Mode::Ofdma,
+        Mode::MuMimo => rq::Mode::MuMimo,
+        Mode::Combined => rq::Mode::Combined,
+    };
+    let rate = rq::Rate {
+        format: Some(format),
+        phy: rq::Phy::He,
+        index: rq::Index::Mcs(5),
+        nss: Some(n32(1)),
+        gi_ns: Some(n32(gi)),
+        width_mhz: Some(n32(80)),
+        allocation: Some(allocation),
+        mode: Some(mode),
+        ldpc: Some(true),
+        stbc: Some(false),
+        dcm: Some(false),
+        beamformed: Some(user.beamformed),
+    };
+    let layout = RateContext {
+        geometry: ctx.identity.geometry,
+        layout: candidate.layout,
+        resource: [resource, 0, 0, 0],
+        association: user.peer.association,
+        capability: user.peer.capability,
+        mode_owner: user.peer.selection.incarnation,
+        mode_revision: user.peer.selection.revision,
+    };
+    assert_eq!(expected_rate(ctx, candidate, user), Ok(rate));
+    assert_eq!(
+        RateContext::expected(
+            ctx,
+            candidate,
+            user,
+            check(ctx.channel.footprint(user.placement))?
+        ),
+        layout
+    );
     Ok(rq::Key {
         scope: flow.peer.scope,
         traffic: rq::Traffic::Qos(flow.tid),
@@ -271,14 +341,9 @@ fn prior_key(
         channel: ctx.identity.channel,
         chains: ctx.identity.chains,
         sounding: user.sounding.map(|s| s.generation),
-        layout: Some(RateContext::expected(
-            ctx,
-            candidate,
-            user,
-            check(ctx.channel.footprint(user.placement))?,
-        )),
-        rate: check(expected_rate(ctx, candidate, user))?,
-        size_class,
+        layout: Some(layout),
+        rate,
+        size_class: rq::SizeClass::Range { min: 450, max: 450 },
     })
 }
 
@@ -375,11 +440,15 @@ fn shared_duration_and_authority() -> Test {
     assert_eq!(cost.payload_bytes, 900);
     assert_eq!(cost.expected_lower_milli_bytes, 720_000);
     assert_eq!(cost.downlink_power_nw, None);
+    // HE-TB: 40 us fixed preamble + 2 x 8 us LTF + 30 x 14.4 us data.
+    // Trigger and response each occupy a 68 us OFDM frame + 16 us SIFS.
+    assert_eq!(cost.ppdu.total_ns(), 488_000);
+    assert_eq!(proposal.overhead.trigger.ns(), 84_000);
+    assert_eq!(proposal.overhead.response.ns(), 84_000);
+    assert_eq!(cost.occupied_ns, 656_000);
     assert_eq!(
-        cost.occupied_ns,
-        u64::from(cost.ppdu.total_ns())
-            + proposal.overhead.trigger.ns()
-            + proposal.overhead.response.ns()
+        (cost.latency.lower(), cost.latency.upper()),
+        (676_000, 686_000)
     );
     verify_incompatible_users(&ctx, &flows, proposal, &users);
     verify_authority(&ctx, &flows, proposal)
@@ -416,6 +485,7 @@ fn verify_incompatible_users(
         users[0],
         User {
             placement: users[0].placement,
+            power: users[0].power,
             ..users[1]
         },
     ];
@@ -428,7 +498,55 @@ fn verify_incompatible_users(
                 ..proposal
             }
         ),
+        Err(Reject::Spatial)
+    );
+    let wrong_power = [
+        users[0],
+        User {
+            power: users[0].power,
+            ..users[1]
+        },
+    ];
+    assert_eq!(
+        eval(
+            ctx,
+            flows,
+            &Candidate {
+                users: &wrong_power,
+                ..proposal
+            }
+        ),
         Err(Reject::Power)
+    );
+    let partial = [Part {
+        size: BasicRu::R106,
+        ordinal: 0,
+    }];
+    let partial_user = User {
+        placement: Placement::Ru {
+            shape: Ru::R106,
+            parts: &partial,
+        },
+        rate: Rate::He {
+            mcs: 5,
+            nss: 1,
+            allocation: Allocation::Ru(Ru::R106),
+            gi: Guard::Ns1600,
+            dcm: false,
+        },
+        power: users[0].power,
+        ..users[1]
+    };
+    assert_eq!(
+        eval(
+            ctx,
+            flows,
+            &Candidate {
+                users: &[users[0], partial_user],
+                ..proposal
+            }
+        ),
+        Err(Reject::Geometry)
     );
 }
 
@@ -447,7 +565,28 @@ fn verify_authority(ctx: &Context, flows: &[Flow<'_>], proposal: Candidate<'_>) 
     };
     let plan = check(select(&ctx, flows, &candidates, &mut workspace))?;
     let selected = plan.best_host.ok_or("host")?;
-    assert_eq!(selected.candidate.id, nz(1));
+    let reversed = [candidates[1], candidates[0]];
+    let reversed_plan = check(select(&ctx, flows, &reversed, &mut workspace))?;
+    assert_eq!(
+        reversed_plan.best_host.ok_or("reversed host")?.candidate.id,
+        selected.candidate.id
+    );
+    let invalid = Candidate {
+        id: nz(3),
+        users: &[],
+        ..proposal
+    };
+    let mixed = [invalid, proposal];
+    let mixed_plan = check(select(&ctx, flows, &mixed, &mut workspace))?;
+    assert_eq!(mixed_plan.rejected, 1);
+    assert_eq!(
+        mixed_plan
+            .best_host
+            .ok_or("valid alternative")?
+            .candidate
+            .id,
+        proposal.id
+    );
     verify_replay(&selected)?;
     ctx.authority = Authority::Firmware;
     let plan = check(select(&ctx, flows, &candidates, &mut workspace))?;
@@ -812,14 +951,7 @@ fn measured_evidence_and_variable_mpdu_sizes() -> Test {
         ),
         (98_000, 902_000)
     );
-    let mut wrong_layout = snapshot.clone();
-    wrong_layout.key.layout = wrong_layout.key.layout.map(|l| RateContext {
-        mode_revision: l.mode_revision + 1,
-        ..l
-    });
-    assert_eq!(cost_for(&wrong_layout), Err(Reject::Evidence));
-    wrong_layout.key.layout = None;
-    assert_eq!(cost_for(&wrong_layout), Err(Reject::Evidence));
+    verify_rate_evidence_identity(&snapshot, &cost_for)?;
     snapshot.metrics.success = snapshot.metrics.success.map(|m| rq::Metric {
         uncertainty_ns: None,
         ..m
@@ -831,6 +963,127 @@ fn measured_evidence_and_variable_mpdu_sizes() -> Test {
         ..m
     });
     assert_eq!(cost_for(&snapshot), Err(Reject::Evidence));
+    Ok(())
+}
+
+fn verify_rate_evidence_identity(
+    snapshot: &rq::Snapshot,
+    cost_for: &impl Fn(&rq::Snapshot) -> tx_mode_result::Result<Cost>,
+) -> Test {
+    let key = snapshot.key;
+    for wrong in [
+        rq::Key {
+            layout: None,
+            ..key
+        },
+        rq::Key {
+            direction: rq::Direction::Tx,
+            ..key
+        },
+        rq::Key {
+            channel: nz(999),
+            ..key
+        },
+        rq::Key {
+            chains: nz(999),
+            ..key
+        },
+        rq::Key {
+            scope: Scope {
+                peer: Some(nz(999)),
+                ..key.scope
+            },
+            ..key
+        },
+        rq::Key {
+            rate: rq::Rate {
+                gi_ns: Some(n32(1600)),
+                ..key.rate
+            },
+            ..key
+        },
+        rq::Key {
+            rate: rq::Rate {
+                index: rq::Index::Mcs(6),
+                ..key.rate
+            },
+            ..key
+        },
+        rq::Key {
+            rate: rq::Rate {
+                nss: Some(n32(2)),
+                ..key.rate
+            },
+            ..key
+        },
+        rq::Key {
+            rate: rq::Rate {
+                beamformed: Some(true),
+                ..key.rate
+            },
+            ..key
+        },
+        rq::Key {
+            rate: rq::Rate {
+                ldpc: Some(false),
+                ..key.rate
+            },
+            ..key
+        },
+        rq::Key {
+            rate: rq::Rate {
+                allocation: Some(Allocation::Full(Bandwidth::M40)),
+                ..key.rate
+            },
+            ..key
+        },
+    ] {
+        let mut candidate = snapshot.clone();
+        candidate.key = wrong;
+        assert_eq!(cost_for(&candidate), Err(Reject::Evidence));
+    }
+    verify_layout_evidence_identity(snapshot, cost_for)
+}
+
+fn verify_layout_evidence_identity(
+    snapshot: &rq::Snapshot,
+    cost_for: &impl Fn(&rq::Snapshot) -> tx_mode_result::Result<Cost>,
+) -> Test {
+    let layout = snapshot.key.layout.ok_or("layout")?;
+    for wrong in [
+        RateContext {
+            geometry: nz(999),
+            ..layout
+        },
+        RateContext {
+            layout: nz(999),
+            ..layout
+        },
+        RateContext {
+            resource: [0x1ff, 0, 0, 0],
+            ..layout
+        },
+        RateContext {
+            association: nz(999),
+            ..layout
+        },
+        RateContext {
+            capability: nz(999),
+            ..layout
+        },
+        RateContext {
+            mode_owner: nz(999),
+            ..layout
+        },
+        RateContext {
+            mode_revision: layout.mode_revision + 1,
+            ..layout
+        },
+    ] {
+        let mut candidate = snapshot.clone();
+        candidate.key.layout = Some(wrong);
+        assert_eq!(cost_for(&candidate), Err(Reject::Evidence));
+    }
     Ok(())
 }
 

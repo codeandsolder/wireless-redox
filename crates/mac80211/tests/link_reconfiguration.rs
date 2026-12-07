@@ -399,7 +399,7 @@ fn wire_request_and_announcements_bind_actual_mld_and_link_addresses() -> TestRe
                 dialog: 18,
                 ..request
             },
-            &mut []
+            &mut [0; 512]
         ),
         Err(Error::Wire)
     );
@@ -437,12 +437,38 @@ fn wire_request_and_announcements_bind_actual_mld_and_link_addresses() -> TestRe
 
 #[test]
 fn status_coverage_and_nested_fragment_geometry() -> TestResult {
+    // Two requested links, one removal and one addition. Status order
+    // need not match link numbering, and key data is length-prefixed.
     for body in [
-        &[37, 12, 9, 2, 1, 0, 0, 1, 0, 0][..],
+        &[37, 12, 9, 2, 1, 0x34, 0x12, 3, 0, 0, 2, 0xab, 0xcd, 0x55][..],
+        &[37, 12, 9, 2, 3, 0, 0, 1, 0x34, 0x12, 2, 0xab, 0xcd, 0x55][..],
+    ] {
+        let response = checked(wire::Response::parse(body, 8, 2))?;
+        assert_eq!(response.dialog, 9);
+        let mut expected = [None; LINK_COUNT];
+        expected[1] = Some(0x1234);
+        expected[3] = Some(0);
+        assert_eq!(response.status, expected);
+        assert_eq!(response.group_keys, Some(&[0xab, 0xcd][..]));
+        assert_eq!(response.extra, [0x55]);
+    }
+    let rejected = checked(wire::Response::parse(
+        &[37, 12, 9, 2, 1, 0, 0, 3, 17, 0],
+        8,
+        2,
+    ))?;
+    assert_eq!(rejected.status[3], Some(17));
+    assert_eq!(rejected.group_keys, None);
+    for body in [
+        // Duplicate, missing, unexpected/reserved link, missing key length,
+        // truncated key payload and truncated status tuple respectively.
+        &[37, 12, 9, 2, 1, 0, 0, 1, 0, 0, 0][..],
         &[37, 12, 9, 1, 1, 0, 0][..],
+        &[37, 12, 9, 2, 1, 0, 0, 2, 0, 0, 0][..],
+        &[37, 12, 9, 2, 1, 0, 0, 15, 0, 0, 0][..],
         &[37, 12, 9, 2, 1, 0, 0, 3, 0, 0][..],
-        &[37, 12, 9, 2, 1, 0, 0, 3, 0, 0, 4, 1][..],
-        &[37, 12, 9, 2, 15, 0, 0, 3, 0, 0, 0][..],
+        &[37, 12, 9, 2, 1, 0, 0, 3, 0, 0, 2, 0xab][..],
+        &[37, 12, 9, 2, 1, 0, 0, 3, 0][..],
     ] {
         assert_eq!(wire::Response::parse(body, 8, 2), Err(Error::Wire));
     }

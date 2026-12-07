@@ -73,8 +73,54 @@ fn sparse(direction: Direction, tid: usize, mask: u16) -> Result<Element, String
     ))
 }
 
+// Wire fixture built from the requested fields, not from Element's
+// constructor or encoder. Control bits and field sizes are protocol values.
+fn wire_header(
+    direction: Direction,
+    width: Width,
+    presence: Option<u8>,
+    switch: Option<u16>,
+    duration: Option<u32>,
+) -> Vec<u8> {
+    let dir = match direction {
+        Direction::Downlink => 0,
+        Direction::Uplink => 1,
+        Direction::Both => 2,
+    };
+    let mut bytes = vec![
+        dir | if presence.is_none() { 4 } else { 0 }
+            | if switch.is_some() { 8 } else { 0 }
+            | if duration.is_some() { 16 } else { 0 }
+            | if width == Width::One { 32 } else { 0 },
+    ];
+    bytes.extend(presence);
+    if let Some(value) = switch {
+        bytes.extend(value.to_le_bytes());
+    }
+    if let Some(value) = duration {
+        bytes.extend(&value.to_le_bytes()[..3]);
+    }
+    bytes
+}
+fn assert_fields(
+    bytes: &[u8],
+    direction: Direction,
+    width: Width,
+    mapping: Mapping,
+    switch: Option<u16>,
+    duration: Option<u32>,
+) -> Result<(), String> {
+    let decoded = check(Element::decode(bytes))?;
+    assert_eq!(decoded.direction(), direction);
+    assert_eq!(decoded.width(), width);
+    assert_eq!(decoded.mapping(), mapping);
+    assert_eq!(decoded.switch(), switch);
+    assert_eq!(decoded.duration(), duration);
+    Ok(())
+}
+
 #[test]
-fn roundtrip_all_presence_width_direction_and_optional_fields() -> Result<(), String> {
+fn all_presence_width_direction_and_optional_fields_match_wire() -> Result<(), String> {
     for direction in [Direction::Downlink, Direction::Uplink, Direction::Both] {
         for width in [Width::One, Width::Two] {
             for presence in 0..=u8::MAX {
@@ -89,8 +135,8 @@ fn roundtrip_all_presence_width_direction_and_optional_fields() -> Result<(), St
                         })
                     }
                 });
-                for switch in [None, Some(0), Some(65535)] {
-                    for duration in [None, Some(0), Some(0xff_ffff)] {
+                for switch in [None, Some(0), Some(0x1234), Some(65535)] {
+                    for duration in [None, Some(0), Some(0x12_3456), Some(0xff_ffff)] {
                         let element = check(Element::new(
                             direction,
                             Mapping::Explicit(maps),
@@ -100,9 +146,28 @@ fn roundtrip_all_presence_width_direction_and_optional_fields() -> Result<(), St
                         ))?;
                         let mut bytes = [0xa5; MAX_LEN];
                         let len = check(element.encode(&mut bytes))?;
-                        assert_eq!(Element::decode(&bytes[..len]), Ok(element));
+                        let mut expected =
+                            wire_header(direction, width, Some(presence), switch, duration);
+                        for (tid, mask) in (0..8).zip(maps) {
+                            if presence & (1 << tid) != 0 {
+                                let map = mask.ok_or("fixture")?.get().to_le_bytes();
+                                expected.push(map[0]);
+                                if width == Width::Two {
+                                    expected.push(map[1]);
+                                }
+                            }
+                        }
+                        assert_eq!(&bytes[..len], expected);
+                        assert_fields(
+                            &expected,
+                            direction,
+                            width,
+                            Mapping::Explicit(maps),
+                            switch,
+                            duration,
+                        )?;
                         for end in 0..len {
-                            assert!(Element::decode(&bytes[..end]).is_err());
+                            assert!(Element::decode(&expected[..end]).is_err());
                         }
                         let mut short = [0xa5; MAX_LEN];
                         assert_eq!(element.encode(&mut short[..len - 1]), Err(WireError::Space));
@@ -120,7 +185,7 @@ fn roundtrip_all_presence_width_direction_and_optional_fields() -> Result<(), St
 fn default_has_no_presence_and_bad_fields_do_not_alias() -> Result<(), String> {
     for direction in [Direction::Downlink, Direction::Uplink, Direction::Both] {
         for width in [Width::One, Width::Two] {
-            for switch in [None, Some(0), Some(65535)] {
+            for switch in [None, Some(0), Some(0x1234), Some(65535)] {
                 for duration in [None, Some(0x12_3456)] {
                     let element = check(Element::new(
                         direction,
@@ -135,7 +200,16 @@ fn default_has_no_presence_and_bad_fields_do_not_alias() -> Result<(), String> {
                         len,
                         1 + 2 * usize::from(switch.is_some()) + 3 * usize::from(duration.is_some())
                     );
-                    assert_eq!(Element::decode(&bytes[..len]), Ok(element));
+                    let expected = wire_header(direction, width, None, switch, duration);
+                    assert_eq!(&bytes[..len], expected);
+                    assert_fields(
+                        &expected,
+                        direction,
+                        width,
+                        Mapping::Default,
+                        switch,
+                        duration,
+                    )?;
                 }
             }
         }
@@ -345,7 +419,9 @@ fn complete_information_element_uses_shared_parser() -> Result<(), String> {
     let mapping = sparse(Direction::Uplink, 7, 0x100)?;
     let mut buffer = [0xa5; MAX_LEN + 3];
     let length = check(mapping.encode_ie(&mut buffer))?;
-    let mut elements = Elements::new(&buffer[..length]);
+    let fixture = [255, 5, 109, 1, 0x80, 0, 1];
+    assert_eq!(&buffer[..length], fixture);
+    let mut elements = Elements::new(&fixture);
     assert_eq!(
         Element::from_ie(check(elements.next().ok_or("missing IE")?)?),
         Ok(mapping)

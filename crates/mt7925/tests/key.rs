@@ -152,13 +152,13 @@ fn execute(
 }
 
 #[test]
-fn all_data_ciphers_match_reference_fields_and_remove_shape() -> Result<(), Error> {
-    for (algorithm, cipher) in [
-        (Algorithm::Tkip, 2),
-        (Algorithm::Ccmp128, 4),
-        (Algorithm::Ccmp256, 10),
-        (Algorithm::Gcmp128, 11),
-        (Algorithm::Gcmp256, 12),
+fn all_data_ciphers_program_exact_firmware_fields_and_retire_key() -> Result<(), Error> {
+    for (algorithm, cipher, key_length) in [
+        (Algorithm::Tkip, 2, 32),
+        (Algorithm::Ccmp128, 4, 16),
+        (Algorithm::Ccmp256, 10, 32),
+        (Algorithm::Gcmp128, 11, 16),
+        (Algorithm::Gcmp256, 12, 32),
     ] {
         let mut registry = Registry::new(EPOCH);
         let (_, binding) = peer(&mut registry, 0)?;
@@ -184,36 +184,10 @@ fn all_data_ciphers_match_reference_fields_and_remove_shape() -> Result<(), Erro
         assert_eq!(keys.live(0), Some(operation.identity()));
         let mut expected = [0; PAYLOAD_LEN];
         expected[..28].copy_from_slice(&[
-            0,
-            1,
-            1,
-            0,
-            1,
-            0,
-            0,
-            0,
-            0x27,
-            0,
-            68,
-            0,
-            1,
-            1,
-            1,
-            0,
-            2,
-            1,
-            2,
-            3,
-            4,
-            0,
-            0,
-            cipher,
-            0,
-            u8::try_from(algorithm.key_bytes()).map_err(|_| Error::Geometry)?,
-            1,
-            1,
+            0, 1, 1, 0, 1, 0, 0, 0, 0x27, 0, 68, 0, 1, 1, 1, 0, 2, 1, 2, 3, 4, 0, 0, cipher, 0,
+            key_length, 1, 1,
         ]);
-        for (index, byte) in expected[28..28 + algorithm.key_bytes()]
+        for (index, byte) in expected[28..28 + usize::from(key_length)]
             .iter_mut()
             .enumerate()
         {
