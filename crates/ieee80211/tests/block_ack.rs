@@ -109,7 +109,7 @@ fn extension_octets_and_errors() -> Result<(), Error> {
 }
 
 #[test]
-fn all_action_parameter_words_roundtrip() -> Result<(), Error> {
+fn action_parameter_words_preserve_wire_and_semantics() -> Result<(), Error> {
     let mut output = [0; 12];
     for raw in 0..=u16::MAX {
         let [lo, hi] = raw.to_le_bytes();
@@ -118,8 +118,10 @@ fn all_action_parameter_words_roundtrip() -> Result<(), Error> {
             let parsed = Action::parse_body(&req)?;
             assert_eq!(parsed.write_body(&mut output)?, req);
             if let Action::AddRequest(request) = parsed {
+                assert_eq!(request.dialog_token, 7);
                 assert_eq!(request.parameters.to_wire(), [lo, hi]);
                 assert_eq!(request.timeout_tu, 0x1234);
+                assert_eq!(request.elements, [159, 1, 0x21]);
                 assert_eq!(request.start, SequenceControl::from_wire([0x70, 0xab]));
                 assert_eq!(
                     request
@@ -154,9 +156,30 @@ fn all_action_parameter_words_roundtrip() -> Result<(), Error> {
             ];
             let parsed = Action::parse_body(&resp)?;
             assert_eq!(parsed.write_body(&mut output)?, resp);
+            let Action::AddResponse(response) = parsed else {
+                return Err(Error::WrongFrame);
+            };
+            assert_eq!(response.dialog_token, 8);
+            assert_eq!(response.status, 0x5678);
+            assert_eq!(response.parameters.to_wire(), [lo, hi]);
+            assert_eq!(response.timeout_tu, 0x1234);
+            assert_eq!(response.elements, [159, 1, 0x21]);
+            let encoding = if high_bit == 0 {
+                Encoding::Normal
+            } else {
+                Encoding::Ndp
+            };
+            assert_eq!(response.encoding, encoding);
             let del = [3, high_bit | 2, lo, hi, 0x34, 0x12];
             let parsed = Action::parse_body(&del)?;
             assert_eq!(parsed.write_body(&mut output)?, del);
+            let Action::Delete(delete) = parsed else {
+                return Err(Error::WrongFrame);
+            };
+            assert_eq!(delete.parameters.to_wire(), [lo, hi]);
+            assert_eq!(delete.reason, 0x1234);
+            assert_eq!(delete.encoding, encoding);
+            assert_eq!(delete.remainder, []);
         }
     }
     Ok(())
@@ -280,6 +303,7 @@ fn multi_tid_bar_all_counts() -> Result<(), Error> {
         };
         assert_eq!(records.len(), usize::from(count));
         assert!(!records.is_empty());
+        assert_eq!(records.requests().count(), usize::from(count));
         for (tid, entry) in (0..count).zip(records.requests()) {
             assert_eq!(entry.tid.get(), tid);
             assert_eq!(entry.start, SequenceControl::from_wire([tid << 4, 0xfe]));

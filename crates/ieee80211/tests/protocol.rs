@@ -10,26 +10,55 @@ use wireless_ieee80211::{
 
 #[test]
 fn frame_lengths_and_truncation() -> Result<(), HeaderError> {
-    for bits in 0..=u16::MAX {
-        let control = FrameControl::from_wire(bits.to_le_bytes());
-        assert_eq!(control.to_wire(), bits.to_le_bytes());
-        let mut bytes = [0; 40];
-        bytes[..2].copy_from_slice(&bits.to_le_bytes());
-        if control.version() != 0 {
-            assert_eq!(
-                Frame::parse(&bytes).err(),
-                Some(HeaderError::UnsupportedVersion(control.version()))
-            );
-            continue;
-        }
-        let length = control.fixed_header_len();
-        assert_eq!(Frame::parse(&bytes[..length])?.header().len(), length);
-        assert_eq!(Frame::parse(&bytes[..length])?.body(), []);
-        for truncated in 0..length {
-            assert_eq!(
-                Frame::parse(&bytes[..truncated]).err(),
-                Some(HeaderError::Truncated)
-            );
+    // Representative valid frame layouts with independently specified MAC
+    // header sizes. Flags not affecting geometry must not move the body.
+    for (fc, length) in [
+        ([0x80, 0x00], 24), // Beacon
+        ([0xd0, 0x80], 28), // Action with HT Control
+        ([0x08, 0x00], 24), // Data
+        ([0x08, 0x01], 24),
+        ([0x08, 0x02], 24),
+        ([0x08, 0x03], 30), // Four addresses
+        ([0x08, 0x80], 24), // Non-QoS Order is not HT Control
+        ([0x88, 0x00], 26), // QoS Data
+        ([0x88, 0x01], 26),
+        ([0x88, 0x02], 26),
+        ([0x88, 0x03], 32),
+        ([0x88, 0x80], 30),
+        ([0x88, 0x81], 30),
+        ([0x88, 0x82], 30),
+        ([0x88, 0x83], 36),
+        ([0xc4, 0x00], 10), // CTS
+        ([0xd4, 0x00], 10), // ACK
+        ([0xb4, 0x00], 16), // RTS
+        ([0x84, 0x00], 16), // Block Ack Request fixed prefix
+        ([0x94, 0x00], 16), // Block Ack fixed prefix
+        ([0x0c, 0x00], 4),  // Extension fixed prefix
+    ] {
+        for unrelated in [0, 4, 8, 16, 32, 64, 0x7c] {
+            let mut bytes = [0; 40];
+            bytes[..2].copy_from_slice(&[fc[0], fc[1] | unrelated]);
+            bytes[length..length + 4].copy_from_slice(b"body");
+            let control = FrameControl::from_wire([bytes[0], bytes[1]]);
+            assert_eq!(control.to_wire(), [bytes[0], bytes[1]]);
+            assert_eq!(control.fixed_header_len(), length);
+            let parsed = Frame::parse(&bytes[..length + 4])?;
+            assert_eq!(parsed.header(), &bytes[..length]);
+            assert_eq!(parsed.body(), b"body");
+            assert_eq!(Frame::parse(&bytes[..length])?.body(), []);
+            for truncated in 0..length {
+                assert_eq!(
+                    Frame::parse(&bytes[..truncated]).err(),
+                    Some(HeaderError::Truncated)
+                );
+            }
+            for version in 1..=3 {
+                bytes[0] = fc[0] | version;
+                assert_eq!(
+                    Frame::parse(&bytes).err(),
+                    Some(HeaderError::UnsupportedVersion(version))
+                );
+            }
         }
     }
     Ok(())
@@ -119,20 +148,34 @@ fn sequence_space_and_control() {
         assert_eq!(sc.sequence().get(), raw >> 4);
         assert_eq!(u16::from(sc.fragment()), raw & 15);
     }
-    for a in 0..Sequence::MODULUS {
-        let start = Sequence::new(a);
-        for distance in 0..Sequence::MODULUS {
-            let other = start.advance(distance);
-            assert_eq!(start.distance_to(other), distance);
-            assert_eq!(
-                start.precedes(other),
-                distance > 0 && distance < Sequence::HALF_RANGE
-            );
-            assert_eq!(
-                start.precedes_or_equal(other),
-                distance <= Sequence::HALF_RANGE
-            );
-            assert_eq!(other.precedes(start), distance > Sequence::HALF_RANGE);
+    // The full 4096 x 4096 Cartesian product is redundant for serial
+    // arithmetic. Cover every origin near ordering/wrap boundaries and
+    // every displacement at origins spanning both sides of wrap.
+    assert_eq!(Sequence::MODULUS, 4096);
+    assert_eq!(Sequence::HALF_RANGE, 2048);
+    let check = |origin: u16, distance: u16| {
+        let start = Sequence::new(origin);
+        let destination = (origin + distance) % 4096;
+        let other = Sequence::new(destination);
+        assert_eq!(start.advance(distance).get(), destination);
+        assert_eq!(start.distance_to(other), distance);
+        assert_eq!(start.precedes(other), (1..2048).contains(&distance));
+        assert_eq!(start.precedes_or_equal(other), distance <= 2048);
+        assert_eq!(other.precedes(start), (2049..4096).contains(&distance));
+    };
+    for origin in 0..4096 {
+        for distance in [0, 1, 2, 2047, 2048, 2049, 4094, 4095] {
+            check(origin, distance);
+        }
+        assert_eq!(Sequence::new(origin).advance(4096).get(), origin);
+        assert_eq!(
+            Sequence::new(origin).advance(u16::MAX).get(),
+            (origin + 4095) % 4096
+        );
+    }
+    for origin in [0, 1, 2047, 2048, 4094, 4095] {
+        for distance in 0..4096 {
+            check(origin, distance);
         }
     }
     assert_eq!(SequenceControl::new(Sequence::new(0), 16), None);
@@ -140,7 +183,10 @@ fn sequence_space_and_control() {
 
 #[test]
 fn all_element_lengths_and_discriminators() -> Result<(), WriteError> {
-    let payload = [0x5a; 255];
+    let mut payload = [0; 255];
+    for (value, byte) in (0..=254).zip(&mut payload) {
+        *byte = value;
+    }
     let mut buffer = [0; 257];
     for tag in 0..=255_u8 {
         for (id, max) in [
@@ -156,12 +202,28 @@ fn all_element_lengths_and_discriminators() -> Result<(), WriteError> {
             }
             for len in 0..=max {
                 let input = &payload[..len];
-                let encoded = write_element(id, input, &mut buffer)?;
-                let mut elements = Elements::new(encoded);
+                let wire_len =
+                    u8::try_from(len + usize::from(matches!(id, ElementId::Extension(_))))
+                        .map_err(|_| WriteError::PayloadTooLong)?;
+                let mut wire = [0; 257];
+                let offset = match id {
+                    ElementId::Standard(value) => {
+                        wire[..2].copy_from_slice(&[value, wire_len]);
+                        2
+                    }
+                    ElementId::Extension(value) => {
+                        wire[..3].copy_from_slice(&[255, wire_len, value]);
+                        3
+                    }
+                };
+                wire[offset..offset + len].copy_from_slice(input);
+                let expected = &wire[..offset + len];
+                assert_eq!(write_element(id, input, &mut buffer)?, expected);
+                let mut elements = Elements::new(expected);
                 assert_eq!(elements.next(), Some(Ok(Element { id, payload: input })));
                 assert_eq!(elements.next(), None);
                 assert_eq!(elements.next(), None);
-                let mut truncated = Elements::new(&encoded[..encoded.len() - 1]);
+                let mut truncated = Elements::new(&expected[..expected.len() - 1]);
                 assert!(matches!(truncated.next(), Some(Err(_))));
                 assert_eq!(truncated.next(), None);
             }
