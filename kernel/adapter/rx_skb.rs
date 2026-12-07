@@ -99,8 +99,8 @@ impl ControlFrame {
             Encoding::new(&mut output, 0, align64),
             payload.len(),
             |out| {
-                payload
-                    .copy_to(out)
+                Cursor::new(payload.chunks())
+                    .read_into(out)
                     .map_err(|_| wireless_cfg80211::nl80211::Error::Payload)
             },
         )?;
