@@ -49,6 +49,7 @@ pub mod monitor_telemetry;
 pub mod mu_edca_feedback;
 pub mod oscillator_trim;
 pub mod peer;
+pub mod peer_link_priority;
 pub mod platform_irq;
 pub mod platform_lifecycle;
 pub mod platform_resources;
