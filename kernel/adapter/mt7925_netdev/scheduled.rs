@@ -116,13 +116,14 @@ impl Proofs {
     /// A native BSS has precisely one current network and power class.
     #[inline(never)]
     pub(crate) fn new(waveforms: KVVec<WaveformGrant>) -> Result<Arc<Self>> {
-        let first = waveforms.first().ok_or(EINVAL)?;
+        if waveforms.is_empty() {
+            return Err(EINVAL);
+        }
         let mut native = KVVec::new();
         for (index, entry) in waveforms.iter().enumerate() {
-            if entry.grant.context != first.grant.context
-                || waveforms[..index]
-                    .iter()
-                    .any(|old| old.grant.ticket == entry.grant.ticket)
+            if waveforms[..index]
+                .iter()
+                .any(|old| old.grant.ticket == entry.grant.ticket)
                 || entry.grant.admission.conducted_mbm.is_none()
             {
                 return Err(EINVAL);
@@ -132,7 +133,8 @@ impl Proofs {
                 .iter()
                 .find(|old| old.interface == entry.interface)
             {
-                if operation(&old.grant)? != (usage, bssid)
+                if old.grant.context != entry.grant.context
+                    || operation(&old.grant)? != (usage, bssid)
                     || old.grant.request.operation != entry.grant.request.operation
                 {
                     return Err(EINVAL);
@@ -150,10 +152,20 @@ impl Proofs {
         Ok(Arc::new(Self { waveforms, native }, GFP_KERNEL)?)
     }
 
+    pub(crate) fn contains(&self, ticket: rf::Ticket) -> bool {
+        self.waveforms
+            .iter()
+            .any(|entry| entry.grant.ticket == ticket)
+    }
+
     /// Check against the original shared owner at the doorbell, rather than
     /// merely trusting the retained grant snapshots. Expiry-only renewal of
     /// an independently retained fallback also requires a fresh proof set.
-    fn validate<R: rf::PolicyProvider>(&self, rf: &mut rf::Owner<'_, R>, now: u64) -> Result {
+    pub(crate) fn validate<R: rf::PolicyProvider>(
+        &self,
+        rf: &mut rf::Owner<'_, R>,
+        now: u64,
+    ) -> Result {
         for entry in self.waveforms.iter() {
             if rf
                 .validate(entry.grant.ticket, true, now)
@@ -280,10 +292,10 @@ where
     if slot
         .as_ref()
         .is_none_or(|r| r.reservation() != publication.mac().reservation())
-        || proofs
+        || !proofs
             .waveforms
-            .first()
-            .is_none_or(|proof| proof.grant.context != publication.grant().context)
+            .iter()
+            .any(|proof| proof.grant == publication.grant())
     {
         return Err(StageFailure::Private(EINVAL));
     }
@@ -409,6 +421,12 @@ impl Pending {
 
     pub(crate) fn epoch(&self) -> wireless_mt7925::session::Epoch {
         self.0.station.epoch
+    }
+
+    /// Exact pre-retirement notification ownership, from the original account.
+    pub(crate) fn notification(&self) -> (Route, Option<core::num::NonZeroU64>) {
+        let publication = self.0.account.publication.mac();
+        (publication.route(), publication.status_cookie())
     }
 
     /// Discharge the exact scheduler account only after original native

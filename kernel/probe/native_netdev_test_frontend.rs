@@ -284,6 +284,7 @@ fn announce(
         EventPhase::Live,
         publisher,
         Some(net),
+        0,
         |frontend, registry, output| {
             let r = frontend.records[frontend.index(id)?]
                 .as_ref()

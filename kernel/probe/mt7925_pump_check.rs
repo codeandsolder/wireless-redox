@@ -5,39 +5,32 @@
 
 use core::num::NonZeroUsize;
 use kernel::{device::Core as DeviceCore, pci, prelude::*, sync::Arc};
-use wireless_cfg80211::{
-    dispatch,
-    endpoint::Activation,
-    inventory::{Registry, WiphyId},
-    regulatory as rf,
-    runtime::station::{self, LinkBinding, TxLink},
-};
-use wireless_mac80211::{
-    mlme,
-    runtime::tx::{Peer, Reserved, Route},
-    tx_scheduler::{Ac, Cancel},
-};
-use wireless_mt7925::{session::Epoch, tx, tx_admission::InterfaceRoute};
+use wireless_cfg80211::{endpoint::Activation, inventory::WiphyId, regulatory as rf};
+use wireless_mt7925::{session::Epoch, tx_admission::InterfaceRoute};
 
 use super::{
     host_skb::HostSkb,
     lifecycle_check::Diagnostic,
     mt7925_device,
     mt7925_driver::{Frontend, Port},
-    mt7925_netdev::scheduled::{
-        Account, Policy, Proofs,
-        pump::{self, Clock, Doorbell, Link, Pick},
-        terminal,
-    },
+    mt7925_netdev::scheduled::{Account, pump, terminal},
     mt7925_station::Stations,
     mt7925_wiphy::Published,
     netdev::{Submission, Transmit},
     production_core::Core,
-    streaming::CpuPacket,
-    wireless_core::{Radio, Rf},
 };
 
-type Status = Arc<terminal::Deferred<super::lifecycle_check::TerminalDiagnostic>>;
+type Shared = super::production_station::Datapath<rf::Policy<'static>>;
+struct Signals;
+impl super::production_status::Signals for Signals {
+    fn wake(&self) {}
+    fn record(&self, _: Epoch, _: wireless_mt7925::txfree::Record) {}
+    fn fault(&self, _: wireless_mt7925::status::Error) {}
+    fn lost(&self, _: wireless_cfg80211::dispatch::Error) {}
+}
+type CoreSink = super::production_status::CoreSink<Shared, (), rf::Policy<'static>, Signals>;
+type Sink = Arc<CoreSink>;
+type Status = Arc<terminal::Deferred<Sink>>;
 struct PciFrontend(Status);
 
 // SAFETY: this is a compile-only frontend, not registered or probed.
@@ -50,10 +43,10 @@ unsafe impl Frontend for PciFrontend {
     type Other = Diagnostic;
     type Recovery = Diagnostic;
 
-    fn prepare(_: &pci::Device<DeviceCore>, _: Epoch) -> Result<Self> {
-        Ok(Self(terminal::Deferred::allocate(
-            super::lifecycle_check::TerminalDiagnostic,
-        )?))
+    fn prepare(_: &pci::Device<DeviceCore>, epoch: Epoch) -> Result<Self> {
+        Ok(Self(terminal::Deferred::allocate(CoreSink::allocate(
+            epoch, Signals,
+        )?)?))
     }
 
     fn limits(&self) -> mt7925_device::Limits {
@@ -88,142 +81,10 @@ unsafe impl Frontend for PciFrontend {
     }
 }
 
-/// Actual shared owner types, supplied by a caller in the code-generation
-/// fixture. These are not a second set of owners in the production path.
-struct Shared {
-    epoch: Epoch,
-    rf: Rf<rf::Policy<'static>>,
-    radio: Radio<CpuPacket>,
-    peer: Peer<wireless_mac80211::runtime::tx::key::HardwareKeys>,
-    station: mlme::Station,
-    binding: LinkBinding,
-    activation: Activation<InterfaceRoute>,
-    data: Route,
-    control: Route,
-    policy: Policy,
-    proofs: Arc<Proofs>,
-}
-
-fn link<'a>(
-    binding: LinkBinding,
-    peer: &'a Peer<wireless_mac80211::runtime::tx::key::HardwareKeys>,
-    station: &'a mlme::Station,
-    native: InterfaceRoute,
-    policy: Policy,
-    proofs: &Arc<Proofs>,
-) -> Link<'a, wireless_mac80211::runtime::tx::key::HardwareKeys> {
-    Link {
-        shared: TxLink {
-            binding,
-            peer,
-            station,
-        },
-        native,
-        policy,
-        proofs: proofs.clone(),
-    }
-}
-
-impl pump::Owner<PciFrontend> for Shared {
-    fn epoch(&self) -> Epoch {
-        self.epoch
-    }
-
-    fn enqueue(
-        &mut self,
-        registry: &mut Registry<'_, Published>,
-        activation: Activation<InterfaceRoute>,
-        packet: CpuPacket,
-        clock: Clock,
-    ) -> core::result::Result<(), station::Rejected<CpuPacket>> {
-        let route = if packet
-            .ethernet_header()
-            .is_some_and(|h| h.protocol == self.peer.policy().ethertype)
-        {
-            self.control
-        } else {
-            self.data
-        };
-        let link = TxLink {
-            binding: self.binding,
-            peer: &self.peer,
-            station: &self.station,
-        };
-        pump::enqueue(
-            registry,
-            &mut self.rf.owner(),
-            &mut self.radio,
-            &link,
-            (activation, self.activation),
-            route,
-            packet,
-            clock,
-        )
-    }
-
-    fn select(
-        &mut self,
-        registry: &mut Registry<'_, Published>,
-        ac: Ac,
-        clock: Clock,
-        slot: &mut pump::Slot,
-    ) -> Pick {
-        let (peer, station) = (&self.peer, &self.station);
-        let (binding, native, policy, proofs) = (
-            self.binding,
-            self.activation.route(),
-            self.policy,
-            &self.proofs,
-        );
-        pump::select(
-            registry,
-            &mut self.rf.owner(),
-            &mut self.radio,
-            ac,
-            clock,
-            slot,
-            |route| {
-                if route.owner() != peer.owner() {
-                    return Err(dispatch::Error::STALE);
-                }
-                Ok(link(binding, peer, station, native, policy, proofs))
-            },
-            |packet| u32::try_from(packet.bytes().len()).unwrap_or(u32::MAX),
-        )
-    }
-
-    fn publish(
-        &mut self,
-        registry: &mut Registry<'_, Published>,
-        doorbell: Doorbell<'_, '_, PciFrontend>,
-    ) -> core::result::Result<usize, tx::Error<Error>> {
-        let (peer, station) = (&self.peer, &self.station);
-        doorbell.publish(registry, &mut self.rf.owner(), &mut self.radio, |route| {
-            if route.owner() != peer.owner() {
-                return Err(dispatch::Error::STALE);
-            }
-            Ok((peer, station))
-        })
-    }
-
-    fn cancel(
-        &mut self,
-        _: &mut Registry<'_, Published>,
-        reserved: &mut Option<Reserved<CpuPacket>>,
-        clock: Clock,
-    ) -> Result {
-        // This fixture never admits live traffic or control-port cookies.
-        // Production transfers a returned terminal owner to its status work.
-        self.radio
-            .cancel_reserved(reserved, Cancel::Return, clock.us)
-            .map(|_| ())
-            .map_err(|_| EIO)
-    }
-}
-
-type Pump = pump::Pump<PciFrontend, Shared, (), super::lifecycle_check::TerminalDiagnostic>;
-type Endpoint =
-    pump::EndpointTx<PciFrontend, Shared, (), super::lifecycle_check::TerminalDiagnostic>;
+// Force code generation through the concrete shared owner, not a bespoke
+// diagnostic implementation of the packet scheduler.
+type Pump = pump::Pump<PciFrontend, Shared, (), Sink>;
+type Endpoint = pump::EndpointTx<PciFrontend, Shared, (), Sink>;
 
 #[used]
 static ALLOCATE: fn(
@@ -239,3 +100,110 @@ static KICK: fn(&Arc<Pump>) = Pump::kick;
 static CLOSE: fn(&Arc<Pump>) -> Result = Pump::close_join;
 #[used]
 static SUBMIT: fn(&Endpoint, Activation<InterfaceRoute>, HostSkb) -> Submission = Endpoint::submit;
+
+#[used]
+static BIND_TERMINAL: fn(
+    &CoreSink,
+    Core<Published, Shared, ()>,
+    WiphyId,
+    super::genl::Publisher,
+    fn(&mut Shared) -> &mut Shared,
+) -> wireless_cfg80211::dispatch::Result<()> = CoreSink::bind;
+#[used]
+static DETACH_TERMINAL: fn(&CoreSink) -> wireless_cfg80211::dispatch::Result<()> = CoreSink::detach;
+#[used]
+static ALLOCATE_SINK: fn(Epoch, Signals) -> Result<Sink> = CoreSink::allocate;
+#[used]
+static ALLOCATE_TERMINAL: fn(Sink) -> Result<Status> = terminal::Deferred::allocate;
+
+use super::{
+    genl::Net,
+    production_station::{Joined, LinkConfig, StationOwner},
+    streaming::CpuPacket,
+    wireless_core::Rf,
+};
+use core::num::NonZeroU64;
+use wireless_cfg80211::{
+    dispatch::{self, Target, operations::ControlFrame},
+    inventory::{InterfaceId, Registry},
+    runtime::{control_port, station},
+};
+use wireless_ieee80211::msdu::Ethernet;
+use wireless_mac80211::{mlme, tx_scheduler::Policy};
+use wireless_mt7925::{rx_admission, status::Station as PhysicalStation};
+type Inv<'a> = Registry<'a, Published>;
+type DResult<T> = dispatch::Result<T>;
+
+#[used]
+static ALLOCATE_STATION: fn(
+    InterfaceId,
+    PhysicalStation,
+    Net,
+    mlme::Timing,
+) -> Result<KBox<StationOwner>> = StationOwner::allocate;
+#[used]
+static ALLOCATE_DATA: fn(
+    Epoch,
+    &mut Option<Rf<rf::Policy<'static>>>,
+    Policy,
+    NonZeroUsize,
+    NonZeroUsize,
+    NonZeroUsize,
+    NonZeroUsize,
+) -> Result<Shared> = Shared::allocate;
+#[used]
+static INSERT: fn(&mut Shared, KBox<StationOwner>) -> core::result::Result<(), KBox<StationOwner>> =
+    Shared::insert;
+#[used]
+static REGISTER_PEER: fn(&mut Shared, &Inv<'_>, InterfaceId) -> DResult<()> = Shared::register_peer;
+#[used]
+static ATTACH_LINK: fn(&mut Shared, InterfaceId, LinkConfig) -> DResult<()> = Shared::attach_link;
+#[used]
+static REFRESH_LINK: fn(&mut Shared, InterfaceId, LinkConfig) -> DResult<()> = Shared::refresh_link;
+#[used]
+static QUALIFY_LINK: fn(&mut Shared, &Inv<'_>, InterfaceId, u8, rf::Ticket, u64) -> DResult<()> =
+    Shared::qualify_link;
+#[used]
+static ACTIVATE: fn(&mut Shared, &Inv<'_>, InterfaceId, Activation<InterfaceRoute>) -> DResult<()> =
+    Shared::activate;
+#[used]
+static DEACTIVATE: fn(&mut Shared, InterfaceId, Activation<InterfaceRoute>) -> DResult<()> =
+    Shared::deactivate;
+#[used]
+static QUALIFY_CONTROL: for<'a> fn(
+    &Shared,
+    &Inv<'_>,
+    Target,
+    ControlFrame<'a>,
+) -> DResult<control_port::Transmit<'a>> = Shared::qualify_control;
+#[used]
+static ENQUEUE_CONTROL: fn(
+    &mut Shared,
+    &Inv<'_>,
+    Target,
+    ControlFrame<'_>,
+    control_port::Transmit<'_>,
+    CpuPacket,
+    pump::Clock,
+) -> core::result::Result<
+    Option<NonZeroU64>,
+    station::Rejected<CpuPacket>,
+> = Shared::enqueue_control;
+#[used]
+static RECEIVE: for<'a> fn(
+    &StationOwner,
+    &Inv<'_>,
+    rx_admission::Link,
+    Ethernet<'a>,
+    bool,
+) -> DResult<control_port::Delivery<'a>> = StationOwner::receive;
+#[used]
+static CLOSE_STATION: fn(&mut Shared, InterfaceId) -> DResult<()> = Shared::close;
+#[used]
+static DRAIN: fn(&mut Shared, InterfaceId) -> DResult<Option<Joined>> = Shared::drain;
+#[used]
+static RETIRE_PEER: fn(&mut Shared, InterfaceId) -> DResult<()> = Shared::retire_peer;
+#[used]
+static REMOVE: fn(&mut Shared, InterfaceId) -> DResult<KBox<StationOwner>> = Shared::remove;
+#[used]
+static SEAL_TERMINAL: fn(&Status) -> Result = terminal::Deferred::seal_join;

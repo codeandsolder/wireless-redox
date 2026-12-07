@@ -698,8 +698,17 @@ mod lifecycle_check {
 
     pub(super) struct TerminalDiagnostic;
     impl scheduled::terminal::Sink for TerminalDiagnostic {
-        fn finish(&self, pending: Pending) -> core::result::Result<(), Pending> {
-            Err(pending)
+        fn finish(
+            &self,
+            pending: Pending,
+        ) -> core::result::Result<(), scheduled::terminal::FinishFailure> {
+            Err(scheduled::terminal::FinishFailure::Retain(pending))
+        }
+        fn status(&self) -> scheduled::terminal::StatusPass {
+            scheduled::terminal::StatusPass::Idle
+        }
+        fn drained(&self) -> bool {
+            true
         }
         fn wake(&self) {}
         fn record(&self, _: wireless_mt7925::session::Epoch, _: wireless_mt7925::txfree::Record) {}
@@ -926,6 +935,14 @@ mod production_core;
 )]
 #[path = "../adapter/mt7925_production/interface.rs"]
 mod production_interface;
+
+#[allow(dead_code, reason = "compile-only concrete station datapath")]
+#[path = "../adapter/mt7925_production/station.rs"]
+mod production_station;
+
+#[allow(dead_code, reason = "compile-only original shared terminal transport")]
+#[path = "../adapter/mt7925_production/status.rs"]
+mod production_status;
 
 #[allow(dead_code, reason = "compile-only original native PHY publication")]
 #[path = "../adapter/mt7925_production/wiphy.rs"]

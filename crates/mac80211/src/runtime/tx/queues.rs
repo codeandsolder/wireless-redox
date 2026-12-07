@@ -70,6 +70,12 @@ impl<S: DerefMut<Target = [Option<Route>]>> LinkQueues<S> {
         self.source
     }
 
+    /// Original negotiated queue geometry.
+    #[must_use = "do not replace live queues with incompatible `QoS` geometry"]
+    pub const fn qos(&self) -> bool {
+        self.qos
+    }
+
     /// Whether all original queues exist and admission remains open.
     #[must_use = "do not admit packets into a partially registered set"]
     pub fn ready(&self) -> bool {

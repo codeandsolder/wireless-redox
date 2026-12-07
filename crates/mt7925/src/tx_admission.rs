@@ -93,6 +93,12 @@ impl InterfaceRoute {
         })
     }
 
+    /// Original primary native interface for the endpoint activation.
+    #[must_use = "qualify the original physical interface and epoch"]
+    pub const fn primary(self) -> Station {
+        self.primary
+    }
+
     /// Check that a live station belongs to the original data interface.
     /// # Errors
     /// The primary activation or acknowledged membership changed, or

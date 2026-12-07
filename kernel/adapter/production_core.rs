@@ -403,6 +403,7 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         phase: native::EventPhase,
         publisher: genl::Publisher,
         net: Option<&genl::Net>,
+        minimum_bytes: usize,
         prepare: impl FnOnce(
             &mut F,
             &mut Registry<'_, P>,
@@ -410,11 +411,14 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         ) -> dispatch::Result<(replies::Event, R)>,
         finish: impl FnOnce(&mut F, &mut Registry<'_, P>, R, dispatch::Result<()>) -> T,
     ) -> core::result::Result<T, NotificationError<R>> {
-        let mut output = self.output().map_err(|_| NotificationError {
-            error: dispatch::Error::NO_MEMORY,
-            retained: None,
-            delivery: None,
-        })?;
+        let mut output =
+            Arena::allocate(self.reply_bytes.max(minimum_bytes), || 0).map_err(|_| {
+                NotificationError {
+                    error: dispatch::Error::NO_MEMORY,
+                    retained: None,
+                    delivery: None,
+                }
+            })?;
         let work = {
             let mut state = self.state.lock();
             let State {

@@ -51,7 +51,7 @@ pub(crate) struct Clock {
 }
 
 impl Clock {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         let ns = Monotonic::ktime_get();
         Self {
             ms: (ns / NSEC_PER_MSEC) as u64,
@@ -298,7 +298,7 @@ pub(crate) trait Owner<P: Frontend<Account = Account>>: Send + 'static {
         registry: &mut Registry<'_, Published>,
         reserved: &mut Option<Private>,
         clock: Clock,
-    ) -> Result;
+    ) -> Result<Option<CpuPacket>>;
 }
 
 struct Scratch {
@@ -426,7 +426,8 @@ where
         if slot.private.is_none() {
             return Ok(());
         }
-        self.core
+        let release = self
+            .core
             .terminal(self.id, |frontend, registry| {
                 if frontend.epoch() != self.port.epoch() {
                     return Err(ENODEV);
@@ -434,6 +435,11 @@ where
                 frontend.cancel(registry, &mut slot.private, Clock::now())
             })
             .map_err(|error| Error::from_errno(error.linux()))??;
+        // Untracked original skb destruction is outside Core.
+        if release.is_none() {
+            terminal::Deferred::request_status(&self.terminal);
+        }
+        drop(release);
         if slot.private.is_some() {
             return Err(EIO);
         }

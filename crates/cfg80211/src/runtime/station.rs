@@ -48,7 +48,9 @@ pub fn channel_use(grant: &Grant) -> ChannelUse {
     }
 }
 
-pub(super) const fn mac_error(error: mac::Error) -> Error {
+/// Map native MAC admission and accounting errors to the Linux ABI.
+#[must_use = "propagate the original scheduler or MLME failure"]
+pub const fn mac_error(error: mac::Error) -> Error {
     match error {
         mac::Error::Stale => Error::STALE,
         mac::Error::Admission => Error::NOT_CONNECTED,

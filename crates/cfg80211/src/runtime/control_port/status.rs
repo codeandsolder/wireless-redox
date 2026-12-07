@@ -204,6 +204,16 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
             .map(|s| (s.cookie, &s.net))
     }
 
+    /// Borrow the original ready packet for bounded output allocation.
+    /// No packet can be moved or replaced before its exact prepare.
+    #[must_use = "size transport storage from the original frame"]
+    pub fn ready_packet(&self, cookie: NonZeroU64) -> Option<&P> {
+        match &self.find(cookie).ok()?.state {
+            State::Ready(completed) => Some(&completed.packet),
+            _ => None,
+        }
+    }
+
     /// Encode and reserve one exact terminal for transport. Encoder or
     /// inventory rejection leaves the original packet ready, not sending.
     ///
@@ -261,6 +271,47 @@ impl<P, N, S: DerefMut<Target = [Slot<P, N>]>> Queue<P, N, S> {
             return Err(Error::STALE);
         };
         Ok((completed, status.net))
+    }
+
+    /// Release a ready notification only if the original retained
+    /// destination no longer exists in its original namespace. This
+    /// cannot consume an in-flight or not-yet-terminal receipt.
+    ///
+    /// # Errors
+    /// Unknown/non-ready cookie or the destination is still retained.
+    pub fn discard_lost<I: ProfileSource>(
+        &mut self,
+        registry: &Registry<'_, I>,
+        cookie: NonZeroU64,
+    ) -> Result<(Completed<P>, N)> {
+        let status = self.find_mut(cookie)?;
+        if registry
+            .terminal_interface(
+                status.binding.namespace,
+                status.binding.activation.interface(),
+            )
+            .is_ok()
+        {
+            return Err(Error::BUSY);
+        }
+        if !matches!(status.state, State::Ready(_)) {
+            return Err(Error::BUSY);
+        }
+        let State::Ready(completed) = core::mem::replace(&mut status.state, State::Awaiting) else {
+            return Err(Error::STALE);
+        };
+        status.state = State::Sending(completed);
+        self.finish(cookie)
+    }
+
+    /// Whether an original interface still owns a status receipt. Interface
+    /// removal must not destroy the destination while a terminal is pending.
+    #[must_use = "join original interface statuses before unregister"]
+    pub fn owns_interface(&self, id: crate::inventory::InterfaceId) -> bool {
+        self.slots
+            .iter()
+            .filter_map(|s| s.0.as_ref())
+            .any(|s| s.binding.activation.interface() == id)
     }
 
     /// No accepted status or delivery still owns storage.

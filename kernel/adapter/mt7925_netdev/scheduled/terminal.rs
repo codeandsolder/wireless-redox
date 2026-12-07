@@ -21,11 +21,33 @@ use crate::{
     production_core::Core,
 };
 
+/// Failed original native ingress. A post-retirement invariant failure
+/// retains the CPU packet in the shared owner, not a reconstructed Pending.
+pub(crate) enum FinishFailure {
+    Retain(Pending),
+    Stored,
+}
+
+/// Result of one bounded status-only transport step.
+pub(crate) enum StatusPass {
+    Idle,
+    Progress,
+    Retry,
+    Fault,
+}
+
 /// Shared frontend ingress, executed exclusively from the deferred worker.
 /// Failure must return the exact original pending owner. On success the
 /// frontend owns any remaining control-port notification and packet.
 pub(crate) trait Sink: Send + Sync + 'static {
-    fn finish(&self, pending: Pending) -> core::result::Result<(), Pending>;
+    fn finish(&self, pending: Pending) -> core::result::Result<(), FinishFailure>;
+
+    /// Execute one exact status publication or rejoin outside native locks.
+    fn status(&self) -> StatusPass;
+
+    /// Original shared terminal credits and transport flights are joined.
+    /// Called only after native producers and worker work have drained.
+    fn drained(&self) -> bool;
 
     /// A bounded batch released actual scheduler/physical credit. Wake
     /// the original radio pump, not an arbitrary endpoint. Runs outside
@@ -68,6 +90,7 @@ struct Queue {
     armed: bool,
     sealed: bool,
     failed: bool,
+    status_requested: bool,
 }
 
 impl Queue {
@@ -78,6 +101,7 @@ impl Queue {
             armed: false,
             sealed: false,
             failed: false,
+            status_requested: false,
         }
     }
 
@@ -130,7 +154,7 @@ impl<S: Sink> Deferred<S> {
     }
 
     fn arm(this: &Arc<Self>, queue: &mut Queue) {
-        if !queue.armed && !queue.failed && !queue.is_empty() {
+        if !queue.armed && !queue.failed && (!queue.is_empty() || queue.status_requested) {
             queue.armed = true;
             reschedule(this.clone(), 0);
         }
@@ -152,6 +176,23 @@ impl<S: Sink> Deferred<S> {
         }
     }
 
+    /// Schedule status-only work after private reservation cancellation
+    /// or software FIFO drainage. Native producers never deliver inline.
+    pub(crate) fn request_status(this: &Arc<Self>) {
+        let late = {
+            let mut queue = this.queue.lock();
+            queue.status_requested = true;
+            if queue.sealed {
+                queue.failed = true;
+            }
+            Self::arm(this, &mut queue);
+            queue.sealed
+        };
+        if late {
+            this.sink.fault(status::Error::Closed);
+        }
+    }
+
     /// Final boundary, after *all* native terminal producers joined. Must
     /// run outside Port, Core and the worker itself. A failed join retains
     /// the queue and can retry the failed head without replaying successes.
@@ -160,6 +201,7 @@ impl<S: Sink> Deferred<S> {
             let mut queue = this.queue.lock();
             queue.sealed = true;
             queue.failed = false;
+            queue.status_requested = true;
             Self::arm(this, &mut queue);
         }
         loop {
@@ -169,7 +211,13 @@ impl<S: Sink> Deferred<S> {
                 return Err(EIO);
             }
             if !queue.armed {
-                return if queue.is_empty() { Ok(()) } else { Err(EBUSY) };
+                let empty = queue.is_empty() && !queue.status_requested;
+                drop(queue);
+                return if empty && this.sink.drained() {
+                    Ok(())
+                } else {
+                    Err(EBUSY)
+                };
             }
         }
     }
@@ -179,21 +227,27 @@ impl<S: Sink> WorkItem for Deferred<S> {
     type Pointer = Arc<Self>;
 
     fn run(this: Arc<Self>) {
+        let requested = {
+            let mut queue = this.queue.lock();
+            core::mem::take(&mut queue.status_requested)
+        };
         let mut progress = false;
+        let mut fault = false;
         for _ in 0..64 {
             let pending = {
                 let mut queue = this.queue.lock();
                 if queue.failed { None } else { queue.pop() }
             };
             let Some(pending) = pending else { break };
-            if let Err(pending) = this.sink.finish(pending) {
+            if let Err(failure) = this.sink.finish(pending) {
                 {
                     let mut queue = this.queue.lock();
-                    queue.ready.push(pending.0);
+                    if let FinishFailure::Retain(pending) = failure {
+                        queue.ready.push(pending.0);
+                    }
                     queue.failed = true;
                 }
-                this.sink.fault(status::Error::State);
-                progress = false;
+                fault = true;
                 break;
             }
             progress = true;
@@ -201,9 +255,49 @@ impl<S: Sink> WorkItem for Deferred<S> {
         if progress {
             this.sink.wake();
         }
+        let mut retry = false;
+        let mut more = false;
+        if !fault && (progress || requested) {
+            for _ in 0..64 {
+                match this.sink.status() {
+                    StatusPass::Idle => {
+                        more = false;
+                        break;
+                    }
+                    StatusPass::Progress => {
+                        more = true;
+                    }
+                    StatusPass::Retry => {
+                        retry = true;
+                        more = true;
+                        break;
+                    }
+                    StatusPass::Fault => {
+                        fault = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if fault {
+            this.sink.fault(status::Error::State);
+        }
         let mut queue = this.queue.lock();
         queue.armed = false;
-        Self::arm(&this, &mut queue);
+        queue.status_requested |= more;
+        if fault {
+            queue.failed = true;
+        }
+        if retry && queue.sealed {
+            // Join may retry this retained status explicitly. Do not spin
+            // inside a non-fallible removal waiting for memory or credits.
+            queue.failed = true;
+        } else if retry && !queue.failed {
+            queue.armed = true;
+            reschedule(this.clone(), 1);
+        } else {
+            Self::arm(&this, &mut queue);
+        }
     }
 }
 

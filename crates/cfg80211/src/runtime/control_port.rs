@@ -72,7 +72,7 @@ pub enum Delivery<'a> {
 
 /// Qualified netlink TX request. Build an original Ethernet skb once from
 /// these fields; the frame payload still borrows the accepted request.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Transmit<'a> {
     header: EthernetHeader,
     payload: &'a [u8],
@@ -273,16 +273,7 @@ impl Binding {
         if acked && !published {
             return Err(Error::PROTOCOL);
         }
-        let interface = registry.resolve(
-            self.namespace,
-            Selector {
-                wdev: Some(self.activation.interface().wire().get()),
-                ..Selector::default()
-            },
-        )?;
-        if interface.id != self.activation.interface() {
-            return Err(Error::STALE);
-        }
+        let interface = registry.terminal_interface(self.namespace, self.activation.interface())?;
         Ok(Some(ControlStatus {
             interface,
             namespace: self.namespace,
