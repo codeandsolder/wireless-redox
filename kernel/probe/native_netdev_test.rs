@@ -67,6 +67,10 @@ module! {
     license: "GPL",
 }
 
+unsafe extern "C" {
+    fn wireless_redox_test_rx_payload() -> c_int;
+}
+
 struct NativeNetdevTest {
     registration: Registration,
     _parent: physical_parent::Parent,
@@ -76,6 +80,8 @@ struct NativeNetdevTest {
 
 impl kernel::Module for NativeNetdevTest {
     fn init(_: &'static ThisModule) -> Result<Self> {
+        // SAFETY: the isolated kernel test creates and releases its own skbs.
+        kernel::error::to_result(unsafe { wireless_redox_test_rx_payload() })?;
         let notifier = Arc::new(native_netdev::Notifier::register()?, GFP_KERNEL)?;
         let registration = Registration::register(
             frontend::Device::new(NonZeroU64::MIN, notifier.clone())?,
