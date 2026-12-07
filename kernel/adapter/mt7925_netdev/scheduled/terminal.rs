@@ -9,7 +9,7 @@ use kernel::{
     sync::{Arc, Mutex},
     workqueue::{DelayedWork, WorkItem},
 };
-use wireless_cfg80211::inventory::{Registry, WiphyId};
+use wireless_cfg80211::inventory::{ProfileSource, Registry, WiphyId};
 use wireless_mt7925::{session::Epoch, status, txfree::Record};
 
 use super::{Account, Pending};
@@ -17,7 +17,6 @@ use crate::{
     irq_lock::{flush, reschedule},
     mt7925_mac::{Packet, Retained},
     mt7925_status::{Delivery, Evidence, Retired},
-    mt7925_wiphy::Published,
     production_core::Core,
 };
 
@@ -64,14 +63,14 @@ pub(crate) trait Sink: Send + Sync + 'static {
 /// Route to the original shared frontend even after admission closure.
 /// No owner is moved into the closure before the router has selected it.
 /// The epoch check additionally excludes a replaced firmware incarnation.
-pub(crate) fn join_core<F, G>(
-    core: &Core<Published, F, G>,
+pub(crate) fn join_core<I: ProfileSource, F, G>(
+    core: &Core<I, F, G>,
     id: WiphyId,
     pending: Pending,
     epoch: impl FnOnce(&F) -> Epoch,
     join: impl FnOnce(
         &mut F,
-        &mut Registry<'_, Published>,
+        &mut Registry<'_, I>,
         Pending,
     ) -> core::result::Result<(), Pending>,
 ) -> core::result::Result<(), Pending> {

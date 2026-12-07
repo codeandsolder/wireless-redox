@@ -6,34 +6,41 @@
 //! original terminal callbacks after Port closure.
 
 use core::ptr::NonNull;
-use kernel::prelude::*;
-use wireless_cfg80211::{dispatch, inventory::WiphyId, runtime::production::Frontend};
+use kernel::{prelude::*, sync::Arc};
+use wireless_cfg80211::{dispatch, inventory::{ProfileSource, WiphyId}, runtime::production::Frontend as SharedFrontend};
 
 use super::{
     genl,
+    mt7925_driver::{DeviceRetirement, Frontend, Port},
     mt7925_wiphy::Published,
     production_core::{Core, DeviceRegistration, native_wiphy::Addresses},
 };
 
-pub(crate) struct Wiphy<F, G> {
-    original: DeviceRegistration<Published, F, G>,
+pub(crate) struct Wiphy<P: Frontend, I: ProfileSource, F, G> {
+    original: DeviceRegistration<I, F, G>,
+    port: Arc<Port<P>>,
     profile: Published,
     net: genl::Net,
 }
 
-impl<F, G> Wiphy<F, G> {
+impl<P: Frontend, I: ProfileSource + From<Published>, F, G> Wiphy<P, I, F, G> {
     /// Transfer the exact original frontend to shared inventory. Keep
     /// a boot-profile reference for the physical parent's lifetime.
     pub(crate) fn reserve(
-        core: &Core<Published, F, G>,
+        core: &Core<I, F, G>,
+        port: Arc<Port<P>>,
         net: genl::Net,
         profile: Published,
         frontend: F,
     ) -> core::result::Result<Self, (dispatch::Error, F)> {
-        let original = DeviceRegistration::reserve(core, &net, profile.clone(), frontend)
+        if port.epoch() != profile.epoch() {
+            return Err((dispatch::Error::STALE, frontend));
+        }
+        let original = DeviceRegistration::reserve(core, &net, I::from(profile.clone()), frontend)
             .map_err(|(error, _, frontend)| (error, frontend))?;
         Ok(Self {
             original,
+            port,
             profile,
             net,
         })
@@ -75,7 +82,12 @@ impl<F, G> Wiphy<F, G> {
     }
 }
 
-impl<F: Frontend<Published, genl::RequestBuffer>, G> Wiphy<F, G> {
+impl<P, I, F, G> Wiphy<P, I, F, G>
+where
+    P: Frontend,
+    I: ProfileSource,
+    F: SharedFrontend<I, genl::RequestBuffer>,
+{
     pub(crate) fn close(&mut self) -> Result {
         self.original
             .close()
@@ -85,7 +97,13 @@ impl<F: Frontend<Published, genl::RequestBuffer>, G> Wiphy<F, G> {
     /// # Safety
     /// Called only by the original post-fence PCI frontend join, after
     /// host/physical callbacks and native shared work have actually joined.
-    pub(crate) unsafe fn finish(&mut self) -> Result<Option<(Published, F)>> {
+    pub(crate) unsafe fn finish(
+        &mut self,
+        retired: &DeviceRetirement<'_, P>,
+    ) -> Result<Option<(I, F)>> {
+        if !retired.matches(&self.port) || retired.epoch() != self.profile.epoch() {
+            return Err(EINVAL);
+        }
         // SAFETY: the original PCI owner supplies the exact drain evidence.
         unsafe { self.original.finish() }.map_err(|error| Error::from_errno(error.linux()))
     }

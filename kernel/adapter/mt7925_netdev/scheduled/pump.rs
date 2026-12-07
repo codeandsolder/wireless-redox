@@ -34,7 +34,6 @@ use crate::{
     host_skb::HostSkb,
     irq_lock::{flush, reschedule},
     mt7925_driver::{Frontend, Live, Port},
-    mt7925_wiphy::Published,
     netdev::{Submission, Transmit},
     production_core::Core,
     streaming::CpuPacket,
@@ -272,30 +271,30 @@ impl<P: Frontend<Account = Account>> Doorbell<'_, '_, P> {
 /// MLME and RF binding. Rejection returns the original CPU skb. Private
 /// cancellation consumes the exact reservation and retains any control-port
 /// notification in the original frontend, never publishing under Core.
-pub(crate) trait Owner<P: Frontend<Account = Account>>: Send + 'static {
+pub(crate) trait Owner<P: Frontend<Account = Account>, I: ProfileSource>: Send + 'static {
     fn epoch(&self) -> Epoch;
     fn enqueue(
         &mut self,
-        registry: &mut Registry<'_, Published>,
+        registry: &mut Registry<'_, I>,
         activation: Activation<InterfaceRoute>,
         packet: CpuPacket,
         clock: Clock,
     ) -> core::result::Result<(), station::Rejected<CpuPacket>>;
     fn select(
         &mut self,
-        registry: &mut Registry<'_, Published>,
+        registry: &mut Registry<'_, I>,
         ac: Ac,
         clock: Clock,
         slot: &mut Slot,
     ) -> Pick;
     fn publish(
         &mut self,
-        registry: &mut Registry<'_, Published>,
+        registry: &mut Registry<'_, I>,
         doorbell: Doorbell<'_, '_, P>,
     ) -> core::result::Result<usize, tx::Error<Error>>;
     fn cancel(
         &mut self,
-        registry: &mut Registry<'_, Published>,
+        registry: &mut Registry<'_, I>,
         reserved: &mut Option<Private>,
         clock: Clock,
     ) -> Result<Option<CpuPacket>>;
@@ -328,11 +327,14 @@ enum Pass {
 #[pin_data]
 pub(crate) struct Pump<
     P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
-    F: Owner<P>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
     G: Send + 'static,
+    O: Owner<P, I>,
     S: terminal::Sink,
 > {
-    core: Core<Published, F, G>,
+    core: Core<I, F, G>,
+    project: fn(&mut F) -> dispatch::Result<&mut O>,
     id: WiphyId,
     port: Arc<Port<P>>,
     terminal: Arc<terminal::Deferred<S>>,
@@ -345,24 +347,35 @@ pub(crate) struct Pump<
 
 kernel::impl_has_delayed_work! {
     impl{P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
-         F: Owner<P>, G: Send + 'static, S: terminal::Sink}
-    HasDelayedWork<Pump<P, F, G, S>> for Pump<P, F, G, S> { self.work }
+         I: ProfileSource + Send + 'static, F: Send + 'static,
+         G: Send + 'static, O: Owner<P, I>, S: terminal::Sink}
+    HasDelayedWork<Pump<P, I, F, G, O, S>> for Pump<P, I, F, G, O, S> { self.work }
 }
 
-impl<P, F, G, S> Pump<P, F, G, S>
+impl<P, I, F, G, O, S> Pump<P, I, F, G, O, S>
 where
     P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
-    F: Owner<P>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
     G: Send + 'static,
+    O: Owner<P, I>,
     S: terminal::Sink,
 {
     pub(crate) fn allocate(
-        core: Core<Published, F, G>,
+        core: Core<I, F, G>,
         id: WiphyId,
         port: Arc<Port<P>>,
         terminal: Arc<terminal::Deferred<S>>,
         budget: NonZeroUsize,
+        project: fn(&mut F) -> dispatch::Result<&mut O>,
     ) -> Result<Arc<Self>> {
+        let epoch = core
+            .preparing(id, |frontend| project(frontend).map(|owner| owner.epoch()))
+            .and_then(core::convert::identity)
+            .map_err(|error| Error::from_errno(error.linux()))?;
+        if epoch != port.epoch() {
+            return Err(ENODEV);
+        }
         let scratch = KBox::new(
             Scratch {
                 slot: Slot::new(),
@@ -372,7 +385,7 @@ where
         )?;
         Arc::pin_init(
             pin_init!(Self {
-                core, id, port, terminal, budget,
+                core, project, id, port, terminal, budget,
                 state <- kernel::new_mutex!(State {
                     closed: false, failed: false, armed: false,
                     requested: false, scratch: Some(scratch),
@@ -429,10 +442,12 @@ where
         let release = self
             .core
             .terminal(self.id, |frontend, registry| {
-                if frontend.epoch() != self.port.epoch() {
+                let owner = (self.project)(frontend)
+                    .map_err(|error| Error::from_errno(error.linux()))?;
+                if owner.epoch() != self.port.epoch() {
                     return Err(ENODEV);
                 }
-                frontend.cancel(registry, &mut slot.private, Clock::now())
+                owner.cancel(registry, &mut slot.private, Clock::now())
             })
             .map_err(|error| Error::from_errno(error.linux()))??;
         // Untracked original skb destruction is outside Core.
@@ -452,10 +467,13 @@ where
     #[inline(never)]
     fn step(&self, live: &Live<'_, P>, ac: Ac, slot: &mut Slot) -> Pass {
         let pick = self.core.live(self.id, |frontend, registry| {
-            if frontend.epoch() != self.port.epoch() {
+            let Ok(owner) = (self.project)(frontend) else {
+                return Pick::Fault;
+            };
+            if owner.epoch() != self.port.epoch() {
                 return Pick::Fault;
             }
-            frontend.select(registry, ac, Clock::now(), slot)
+            owner.select(registry, ac, Clock::now(), slot)
         });
         match pick {
             Ok(Pick::Ready) => {}
@@ -518,10 +536,12 @@ where
         receipts: &mut KVVec<station::Publication>,
     ) -> Pass {
         let result = self.core.live(self.id, |frontend, registry| {
-            if frontend.epoch() != self.port.epoch() {
+            let owner = (self.project)(frontend)
+                .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
+            if owner.epoch() != self.port.epoch() {
                 return Err(tx::Error::Publication(ENODEV));
             }
-            frontend.publish(
+            owner.publish(
                 registry,
                 Doorbell {
                     live,
@@ -621,11 +641,13 @@ where
     }
 }
 
-impl<P, F, G, S> WorkItem for Pump<P, F, G, S>
+impl<P, I, F, G, O, S> WorkItem for Pump<P, I, F, G, O, S>
 where
     P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
-    F: Owner<P>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
     G: Send + 'static,
+    O: Owner<P, I>,
     S: terminal::Sink,
 {
     type Pointer = Arc<Self>;
@@ -659,21 +681,25 @@ where
 
 /// The Linux FIFO hands the original skb to the shared Radio, rather than
 /// independently selecting a WCID or publishing a descriptor.
-pub(crate) struct EndpointTx<P, F, G, S>(pub(crate) Arc<Pump<P, F, G, S>>)
+pub(crate) struct EndpointTx<P, I, F, G, O, S>(pub(crate) Arc<Pump<P, I, F, G, O, S>>)
 where
     P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
-    F: Owner<P>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
     G: Send + 'static,
+    O: Owner<P, I>,
     S: terminal::Sink;
 
 // SAFETY: admission is purely shared Core state. The original host activation
 // is checked by Owner, and the sole pump checks the actual native route and
 // guarded RF/MLME receipts at the physical producer update.
-unsafe impl<P, F, G, S> Transmit for EndpointTx<P, F, G, S>
+unsafe impl<P, I, F, G, O, S> Transmit for EndpointTx<P, I, F, G, O, S>
 where
     P: Frontend<Account = Account, Status = Arc<terminal::Deferred<S>>>,
-    F: Owner<P>,
+    I: ProfileSource + Send + 'static,
+    F: Send + 'static,
     G: Send + 'static,
+    O: Owner<P, I>,
     S: terminal::Sink,
 {
     type Route = InterfaceRoute;
@@ -686,13 +712,14 @@ where
         let result = pump
             .core
             .live_owned(pump.id, packet, |frontend, registry, packet| {
-                if frontend.epoch() != pump.port.epoch() {
-                    return Err(station::Rejected {
+                let owner = match (pump.project)(frontend) {
+                    Ok(owner) if owner.epoch() == pump.port.epoch() => owner,
+                    _ => return Err(station::Rejected {
                         reason: dispatch::Error::STALE,
                         packet,
-                    });
-                }
-                frontend.enqueue(registry, activation, packet, Clock::now())
+                    }),
+                };
+                owner.enqueue(registry, activation, packet, Clock::now())
             })
             .unwrap_or_else(|(reason, packet)| Err(station::Rejected { reason, packet }));
         match result {

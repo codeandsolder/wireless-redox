@@ -12,7 +12,7 @@ use kernel::{
 };
 use wireless_cfg80211::{
     dispatch,
-    inventory::WiphyId,
+    inventory::{ProfileSource, WiphyId},
     regulatory::PolicyProvider,
     runtime::production::{EventPhase, EventWork, Phase},
 };
@@ -25,7 +25,6 @@ use super::{
         pump::Clock,
         terminal::{FinishFailure, Sink, StatusPass},
     },
-    mt7925_wiphy::Published,
     production_core::Core,
     production_station::{Datapath, Joined},
 };
@@ -39,17 +38,17 @@ pub(crate) trait Signals: Send + Sync + 'static {
     fn lost(&self, error: dispatch::Error);
 }
 
-type Project<F, R> = fn(&mut F) -> &mut Datapath<R>;
+type Project<F, R> = fn(&mut F) -> dispatch::Result<&mut Datapath<R>>;
 
-struct Destination<F, G, R> {
-    core: Core<Published, F, G>,
+struct Destination<I, F, G, R> {
+    core: Core<I, F, G>,
     id: WiphyId,
     epoch: Epoch,
     publisher: Publisher,
     project: Project<F, R>,
 }
 
-impl<F, G, R> Clone for Destination<F, G, R> {
+impl<I, F, G, R> Clone for Destination<I, F, G, R> {
     fn clone(&self) -> Self {
         Self {
             core: self.core.clone(),
@@ -61,9 +60,9 @@ impl<F, G, R> Clone for Destination<F, G, R> {
     }
 }
 
-impl<F, G, R: PolicyProvider> Destination<F, G, R> {
+impl<I: ProfileSource, F, G, R: PolicyProvider> Destination<I, F, G, R> {
     fn owner<'a>(&self, frontend: &'a mut F) -> dispatch::Result<&'a mut Datapath<R>> {
-        let data = (self.project)(frontend);
+        let data = (self.project)(frontend)?;
         if data.epoch() != self.epoch {
             return Err(dispatch::Error::STALE);
         }
@@ -105,9 +104,9 @@ impl StatusPublisher {
     }
 
     #[inline(never)]
-    fn step<F, G, R: PolicyProvider>(
+    fn step<I: ProfileSource, F, G, R: PolicyProvider>(
         &mut self,
-        target: &Destination<F, G, R>,
+        target: &Destination<I, F, G, R>,
     ) -> dispatch::Result<Progress> {
         if let Some(pending) = self.pending.as_mut() {
             let (owners, delivered) = target.core.finish_notification(
@@ -198,26 +197,26 @@ impl StatusPublisher {
     }
 }
 
-enum Binding<F, G, R> {
+enum Binding<I, F, G, R> {
     Unbound,
-    Bound(Destination<F, G, R>),
+    Bound(Destination<I, F, G, R>),
     Detached,
 }
 
 /// Late-bound original terminal sink. Allocate before native status
-/// service creation; bind only after the actual PHY is published. There
+/// service creation; bind while the actual PHY is still private. There
 /// is no borrowed pointer into the shared Core or physical Port.
 #[pin_data]
-pub(crate) struct CoreSink<F, G, R, H> {
+pub(crate) struct CoreSink<I, F, G, R, H> {
     epoch: Epoch,
     signals: H,
     #[pin]
-    target: Mutex<Binding<F, G, R>>,
+    target: Mutex<Binding<I, F, G, R>>,
     #[pin]
     status: Mutex<StatusPublisher>,
 }
 
-impl<F, G, R: PolicyProvider, H: Signals> CoreSink<F, G, R, H> {
+impl<I: ProfileSource, F, G, R: PolicyProvider, H: Signals> CoreSink<I, F, G, R, H> {
     pub(crate) fn allocate(epoch: Epoch, signals: H) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
@@ -233,12 +232,12 @@ impl<F, G, R: PolicyProvider, H: Signals> CoreSink<F, G, R, H> {
     /// The first external wiphy event may immediately admit TX work.
     pub(crate) fn bind(
         &self,
-        core: Core<Published, F, G>,
+        core: Core<I, F, G>,
         id: WiphyId,
         publisher: genl::Publisher,
         project: Project<F, R>,
     ) -> dispatch::Result<()> {
-        if core.preparing(id, |frontend| project(frontend).epoch())? != self.epoch {
+        if core.preparing(id, |frontend| project(frontend).map(|data| data.epoch()))?? != self.epoch {
             return Err(dispatch::Error::STALE);
         }
         let mut target = self.target.lock();
@@ -255,7 +254,7 @@ impl<F, G, R: PolicyProvider, H: Signals> CoreSink<F, G, R, H> {
         Ok(())
     }
 
-    fn target(&self) -> Option<Destination<F, G, R>> {
+    fn target(&self) -> Option<Destination<I, F, G, R>> {
         match &*self.target.lock() {
             Binding::Bound(target) => Some(target.clone()),
             Binding::Unbound | Binding::Detached => None,
@@ -282,8 +281,9 @@ impl<F, G, R: PolicyProvider, H: Signals> CoreSink<F, G, R, H> {
     }
 }
 
-impl<F, G, R, H> Sink for Arc<CoreSink<F, G, R, H>>
+impl<I, F, G, R, H> Sink for Arc<CoreSink<I, F, G, R, H>>
 where
+    I: ProfileSource + Send + 'static,
     F: Send + 'static,
     G: Send + 'static,
     R: PolicyProvider + Send + 'static,

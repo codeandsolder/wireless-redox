@@ -5,7 +5,7 @@
 
 use core::num::NonZeroUsize;
 use kernel::{device::Core as DeviceCore, pci, prelude::*, sync::Arc};
-use wireless_cfg80211::{endpoint::Activation, inventory::WiphyId, regulatory as rf};
+use wireless_cfg80211::{endpoint::Activation, inventory::{ProfileSource, WiphyId, Radio, Profile, capability::Combination}, regulatory as rf};
 use wireless_mt7925::{session::Epoch, tx_admission::InterfaceRoute};
 
 use super::{
@@ -21,6 +21,53 @@ use super::{
 };
 
 type Shared = super::production_station::Datapath<rf::Policy<'static>>;
+
+// Use a different inventory and frontend type from the MT7925 owners.
+// Both physical drivers must fit the one shared family's generic core.
+// This compile witness checks the projection boundary without registering
+// a simulated PHY or advertising fabricated physical capability.
+#[allow(dead_code, reason = "compile-only composite profile witness")]
+enum CompositeProfile {
+    Mt(Published),
+    Other(Profile<'static>),
+}
+impl From<Published> for CompositeProfile {
+    fn from(profile: Published) -> Self {
+        Self::Mt(profile)
+    }
+}
+impl ProfileSource for CompositeProfile {
+    fn radios(&self) -> impl Iterator<Item = Radio<'_>> {
+        let mt = match self {
+            Self::Mt(profile) => Some(profile.radios()),
+            _ => None,
+        };
+        let other = match self {
+            Self::Other(profile) => Some(profile.radios()),
+            _ => None,
+        };
+        Iterator::chain(mt.into_iter().flatten(), other.into_iter().flatten())
+    }
+    fn combinations(&self) -> &[Combination] {
+        match self {
+            Self::Mt(profile) => profile.combinations(),
+            Self::Other(profile) => profile.combinations(),
+        }
+    }
+    fn software_roles(&self) -> u16 {
+        match self {
+            Self::Mt(profile) => profile.software_roles(),
+            Self::Other(profile) => profile.software_roles(),
+        }
+    }
+}
+#[allow(dead_code, reason = "compile-only composite frontend witness")]
+enum CompositeFrontend {
+    Mt(KBox<Shared>),
+    Other,
+}
+type SharedCore = Core<CompositeProfile, CompositeFrontend, ()>;
+
 struct Signals;
 impl super::production_status::Signals for Signals {
     fn wake(&self) {}
@@ -28,11 +75,11 @@ impl super::production_status::Signals for Signals {
     fn fault(&self, _: wireless_mt7925::status::Error) {}
     fn lost(&self, _: wireless_cfg80211::dispatch::Error) {}
 }
-type CoreSink = super::production_status::CoreSink<Shared, (), rf::Policy<'static>, Signals>;
+type CoreSink = super::production_status::CoreSink<CompositeProfile, CompositeFrontend, (), rf::Policy<'static>, Signals>;
 type Sink = Arc<CoreSink>;
 type Status = Arc<terminal::Deferred<Sink>>;
 type RxReceiver =
-    super::production_rx::Receiver<Shared, (), rf::Policy<'static>, Endpoint, Diagnostic>;
+    super::production_rx::Receiver<CompositeProfile, CompositeFrontend, (), rf::Policy<'static>, Endpoint, Diagnostic>;
 impl super::production_rx::Observer for Diagnostic {
     fn data_result(
         &self,
@@ -96,16 +143,17 @@ unsafe impl Frontend for PciFrontend {
 
 // Force code generation through the concrete shared owner, not a bespoke
 // diagnostic implementation of the packet scheduler.
-type Pump = pump::Pump<PciFrontend, Shared, (), Sink>;
-type Endpoint = pump::EndpointTx<PciFrontend, Shared, (), Sink>;
+type Pump = pump::Pump<PciFrontend, CompositeProfile, CompositeFrontend, (), Shared, Sink>;
+type Endpoint = pump::EndpointTx<PciFrontend, CompositeProfile, CompositeFrontend, (), Shared, Sink>;
 
 #[used]
 static ALLOCATE: fn(
-    Core<Published, Shared, ()>,
+    SharedCore,
     WiphyId,
     Arc<Port<PciFrontend>>,
     Status,
     NonZeroUsize,
+    fn(&mut CompositeFrontend) -> dispatch::Result<&mut Shared>,
 ) -> Result<Arc<Pump>> = Pump::allocate;
 #[used]
 static KICK: fn(&Arc<Pump>) = Pump::kick;
@@ -117,10 +165,10 @@ static SUBMIT: fn(&Endpoint, Activation<InterfaceRoute>, HostSkb) -> Submission 
 #[used]
 static BIND_TERMINAL: fn(
     &CoreSink,
-    Core<Published, Shared, ()>,
+    SharedCore,
     WiphyId,
     super::genl::Publisher,
-    fn(&mut Shared) -> &mut Shared,
+    fn(&mut CompositeFrontend) -> dispatch::Result<&mut Shared>,
 ) -> wireless_cfg80211::dispatch::Result<()> = CoreSink::bind;
 #[used]
 static DETACH_TERMINAL: fn(&CoreSink) -> wireless_cfg80211::dispatch::Result<()> = CoreSink::detach;
@@ -144,7 +192,7 @@ use wireless_cfg80211::{
 use wireless_ieee80211::msdu::EthernetHeader;
 use wireless_mac80211::{mlme, tx_scheduler::Policy};
 use wireless_mt7925::{rx_admission, status::Station as PhysicalStation};
-type Inv<'a> = Registry<'a, Published>;
+type Inv<'a> = Registry<'a, CompositeProfile>;
 type DResult<T> = dispatch::Result<T>;
 
 #[used]
@@ -221,14 +269,14 @@ static REMOVE: fn(&mut Shared, InterfaceId) -> DResult<KBox<StationOwner>> = Sha
 #[used]
 static SEAL_TERMINAL: fn(&Status) -> Result = terminal::Deferred::seal_join;
 
-type RxIngress = super::production_rx::Ingress<Shared, (), rf::Policy<'static>, Endpoint>;
+type RxIngress = super::production_rx::Ingress<CompositeProfile, CompositeFrontend, (), rf::Policy<'static>, Endpoint>;
 #[used]
 static RX_INGRESS: fn(
-    Core<Published, Shared, ()>,
+    SharedCore,
     WiphyId,
     super::genl::Publisher,
-    fn(&Shared) -> &Shared,
-    fn(&Shared, InterfaceId) -> Option<Arc<super::netdev::Endpoint<Endpoint>>>,
+    fn(&CompositeFrontend) -> dispatch::Result<&Shared>,
+    fn(&CompositeFrontend, InterfaceId) -> Option<Arc<super::netdev::Endpoint<Endpoint>>>,
 ) -> RxIngress = RxIngress::new;
 #[used]
 static RX_DELIVER: fn(
@@ -246,3 +294,17 @@ static RX_RECEIVER_ALLOCATE: fn(Epoch, Diagnostic) -> Result<Arc<RxReceiver>> =
 static RX_RECEIVER_BIND: fn(&RxReceiver, RxIngress) -> DResult<()> = RxReceiver::bind;
 #[used]
 static RX_RECEIVER_CLOSE: fn(&RxReceiver) -> DResult<()> = RxReceiver::close_join;
+
+type Phy = super::production_wiphy::Wiphy<PciFrontend, CompositeProfile, CompositeFrontend, ()>;
+#[used]
+static RESERVE_PHY: fn(
+    &SharedCore,
+    Arc<Port<PciFrontend>>,
+    Net,
+    Published,
+    CompositeFrontend,
+) -> core::result::Result<Phy, (dispatch::Error, CompositeFrontend)> = Phy::reserve;
+#[used]
+static PROJECT_PHY: fn(&mut Phy) -> DResult<()> = Phy::project;
+#[used]
+static PUBLISH_PHY: fn(&mut Phy) -> DResult<()> = Phy::publish;

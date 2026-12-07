@@ -7,7 +7,7 @@ use kernel::sync::Arc;
 use wireless_cfg80211::{
     dispatch::{self, replies::ControlRx},
     endpoint::Activation,
-    inventory::{InterfaceId, WiphyId},
+    inventory::{InterfaceId, ProfileSource, WiphyId},
     nl80211::Error as WireError,
     regulatory::PolicyProvider,
     runtime::{
@@ -24,7 +24,6 @@ use wireless_mt7925::{
 use super::{
     genl::{Net, Publisher},
     mt7925_rx::{EthernetBatch, EthernetFrame},
-    mt7925_wiphy::Published,
     netdev::{Endpoint, Transmit},
     production_core::Core,
     production_station::Datapath,
@@ -32,7 +31,7 @@ use super::{
 
 type Route = Activation<InterfaceRoute>;
 type DResult<T> = dispatch::Result<T>;
-type Project<F, R> = fn(&F) -> &Datapath<R>;
+type Project<F, R> = fn(&F) -> DResult<&Datapath<R>>;
 type EndpointOf<F, T> = fn(&F, InterfaceId) -> Option<Arc<Endpoint<T>>>;
 
 enum Destination<T: Transmit<Route = InterfaceRoute>> {
@@ -55,8 +54,8 @@ pub(crate) struct Report {
     pub(crate) dropped: usize,
 }
 
-pub(crate) struct Ingress<F, G, R, T: Transmit<Route = InterfaceRoute>> {
-    core: Core<Published, F, G>,
+pub(crate) struct Ingress<I, F, G, R, T: Transmit<Route = InterfaceRoute>> {
+    core: Core<I, F, G>,
     wiphy: WiphyId,
     publisher: Publisher,
     project: Project<F, R>,
@@ -64,9 +63,9 @@ pub(crate) struct Ingress<F, G, R, T: Transmit<Route = InterfaceRoute>> {
     pending: Option<Pending>,
 }
 
-impl<F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRoute>> Ingress<F, G, R, T> {
+impl<I: ProfileSource, F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRoute>> Ingress<I, F, G, R, T> {
     pub(crate) fn new(
-        core: Core<Published, F, G>,
+        core: Core<I, F, G>,
         wiphy: WiphyId,
         publisher: Publisher,
         project: Project<F, R>,
@@ -104,7 +103,7 @@ impl<F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRoute>> Ingress<F, G,
     ) -> DResult<Destination<T>> {
         self.core.live(self.wiphy, |frontend, registry| {
             let (owner, delivery) =
-                (self.project)(frontend).receive(registry, source, frame.header(), protected)?;
+                (self.project)(frontend)?.receive(registry, source, frame.header(), protected)?;
             let activation = owner.activation()?;
             match delivery {
                 Delivery::Ethernet(header) => Ok(Destination::Ethernet(
@@ -141,7 +140,7 @@ impl<F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRoute>> Ingress<F, G,
             Some(net),
             capacity,
             |frontend, registry, output| {
-                let (owner, delivery) = (self.project)(frontend).receive(
+                let (owner, delivery) = (self.project)(frontend)?.receive(
                     registry,
                     source,
                     frame.header(),
@@ -230,10 +229,10 @@ pub(crate) trait Observer: Management {
     fn data_result(&self, source: Link, result: DResult<Report>);
 }
 
-enum Phase<F, G, R, T: Transmit<Route = InterfaceRoute>> {
+enum Phase<I, F, G, R, T: Transmit<Route = InterfaceRoute>> {
     Unbound,
-    Bound(Ingress<F, G, R, T>),
-    Closing(Ingress<F, G, R, T>),
+    Bound(Ingress<I, F, G, R, T>),
+    Closing(Ingress<I, F, G, R, T>),
     Closed,
 }
 
@@ -241,14 +240,14 @@ enum Phase<F, G, R, T: Transmit<Route = InterfaceRoute>> {
 /// to the actual reserved wiphy. The physical frontend owns this Arc;
 /// it must not be stored in Core's frontend (which would form a cycle).
 #[pin_data]
-pub(crate) struct Receiver<F, G, R, T: Transmit<Route = InterfaceRoute>, M> {
+pub(crate) struct Receiver<I, F, G, R, T: Transmit<Route = InterfaceRoute>, M> {
     epoch: Epoch,
     management: M,
     #[pin]
-    phase: Mutex<Phase<F, G, R, T>>,
+    phase: Mutex<Phase<I, F, G, R, T>>,
 }
 
-impl<F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRoute>, M> Receiver<F, G, R, T, M> {
+impl<I: ProfileSource, F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRoute>, M> Receiver<I, F, G, R, T, M> {
     pub(crate) fn allocate(epoch: Epoch, management: M) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
@@ -261,14 +260,14 @@ impl<F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRoute>, M> Receiver<F
 
     /// The caller retains the original physical owner through close/join.
     /// Bind before exposing the wiphy; ingress itself only accepts live work.
-    pub(crate) fn bind(&self, ingress: Ingress<F, G, R, T>) -> DResult<()> {
+    pub(crate) fn bind(&self, ingress: Ingress<I, F, G, R, T>) -> DResult<()> {
         let mut phase = self.phase.lock();
         if !matches!(*phase, Phase::Unbound) {
             return Err(dispatch::Error::BUSY);
         }
         let epoch = ingress.core.preparing(ingress.wiphy, |frontend| {
-            (ingress.project)(frontend).epoch()
-        })?;
+            (ingress.project)(frontend).map(|data| data.epoch())
+        })??;
         if epoch != self.epoch {
             return Err(dispatch::Error::STALE);
         }
@@ -297,8 +296,9 @@ impl<F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRoute>, M> Receiver<F
     }
 }
 
-impl<F, G, R, T, M> NativeDelivery for Arc<Receiver<F, G, R, T, M>>
+impl<I, F, G, R, T, M> NativeDelivery for Arc<Receiver<I, F, G, R, T, M>>
 where
+    I: ProfileSource + Send + 'static,
     F: Send + 'static,
     G: Send + 'static,
     R: PolicyProvider + 'static,

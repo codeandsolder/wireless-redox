@@ -11,7 +11,7 @@ use kernel::{prelude::*, sync::Arc};
 use wireless_cfg80211::{
     dispatch::{self, Target, operations::ControlFrame, replies},
     endpoint::Activation,
-    inventory::{InterfaceId, LinkId, LinkNumber, Registry},
+    inventory::{InterfaceId, LinkId, LinkNumber, ProfileSource, Registry},
     regulatory as rf,
     runtime::{
         connection::Connection,
@@ -41,14 +41,12 @@ use super::{
         Account, Pending, Policy, Proofs, Retirement, TerminalPacket,
         pump::{self, Clock, Doorbell, Link, Pick, Slot},
     },
-    mt7925_wiphy::Published,
     streaming::CpuPacket,
     wireless_core::{self, Arena, Radio, Rf},
 };
 
 type TxPeer = Peer<HardwareKeys>;
 type Queues = LinkQueues<Arena<Option<Route>>>;
-type Inv<'a> = Registry<'a, Published>;
 
 /// Original acknowledged native link configuration. Caller obtains the
 /// station/descriptor selectors and waveform grants from the real driver.
@@ -263,7 +261,7 @@ impl StationOwner {
     /// delivery additionally checks exact MLME/port and socket incarnation.
     pub(crate) fn receive(
         &self,
-        registry: &Inv<'_>,
+        registry: &Registry<'_, impl ProfileSource>,
         source: wireless_mt7925::rx_admission::Link,
         header: EthernetHeader,
         protected: bool,
@@ -382,7 +380,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// WCID or a guessed primary interface. An ambiguous owner is rejected.
     pub(crate) fn receive(
         &self,
-        registry: &Inv<'_>,
+        registry: &Registry<'_, impl ProfileSource>,
         source: rx_admission::Link,
         header: EthernetHeader,
         protected: bool,
@@ -434,7 +432,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// No second key table or synthesized connection lifetime is allocated.
     pub(crate) fn register_peer(
         &mut self,
-        registry: &Inv<'_>,
+        registry: &Registry<'_, impl ProfileSource>,
         id: InterfaceId,
     ) -> dispatch::Result<()> {
         let owner = Self::find_mut(&mut self.stations, id.wire())?;
@@ -573,7 +571,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     #[inline(never)]
     pub(crate) fn qualify_link(
         &mut self,
-        registry: &Inv<'_>,
+        registry: &Registry<'_, impl ProfileSource>,
         id: InterfaceId,
         number: u8,
         grant: rf::Ticket,
@@ -621,7 +619,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// primary and at least one original link are qualified.
     pub(crate) fn activate(
         &mut self,
-        registry: &Inv<'_>,
+        registry: &Registry<'_, impl ProfileSource>,
         id: InterfaceId,
         activation: Activation<InterfaceRoute>,
     ) -> dispatch::Result<()> {
@@ -666,7 +664,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     /// storage stays owned by the command receipt throughout.
     pub(crate) fn qualify_control<'a>(
         &self,
-        registry: &Inv<'_>,
+        registry: &Registry<'_, impl ProfileSource>,
         target: Target,
         request: ControlFrame<'a>,
     ) -> dispatch::Result<control::Transmit<'a>> {
@@ -686,7 +684,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     #[inline(never)]
     pub(crate) fn enqueue_control(
         &mut self,
-        registry: &Inv<'_>,
+        registry: &Registry<'_, impl ProfileSource>,
         target: Target,
         request: ControlFrame<'_>,
         prepared: control::Transmit<'_>,
@@ -818,7 +816,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
 
     pub(crate) fn discard_lost_status(
         &mut self,
-        registry: &Inv<'_>,
+        registry: &Registry<'_, impl ProfileSource>,
         cookie: NonZeroU64,
     ) -> dispatch::Result<(Completed, Net)> {
         self.statuses.discard_lost(registry, cookie)
@@ -826,7 +824,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
 
     pub(crate) fn prepare_status(
         &mut self,
-        registry: &Inv<'_>,
+        registry: &Registry<'_, impl ProfileSource>,
         cookie: NonZeroU64,
         output: replies::Encoding<'_>,
     ) -> dispatch::Result<replies::Event> {
@@ -943,8 +941,11 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     }
 }
 
-impl<P: Frontend<Account = Account>, R: rf::PolicyProvider + Send + 'static> pump::Owner<P>
-    for Datapath<R>
+impl<P, I, R> pump::Owner<P, I> for Datapath<R>
+where
+    P: Frontend<Account = Account>,
+    I: ProfileSource,
+    R: rf::PolicyProvider + Send + 'static,
 {
     fn epoch(&self) -> Epoch {
         self.epoch
@@ -953,7 +954,7 @@ impl<P: Frontend<Account = Account>, R: rf::PolicyProvider + Send + 'static> pum
     #[inline(never)]
     fn enqueue(
         &mut self,
-        registry: &mut Inv<'_>,
+        registry: &mut Registry<'_, I>,
         activation: Activation<InterfaceRoute>,
         packet: CpuPacket,
         clock: Clock,
@@ -989,7 +990,7 @@ impl<P: Frontend<Account = Account>, R: rf::PolicyProvider + Send + 'static> pum
         )
     }
 
-    fn select(&mut self, registry: &mut Inv<'_>, ac: Ac, clock: Clock, slot: &mut Slot) -> Pick {
+    fn select(&mut self, registry: &mut Registry<'_, I>, ac: Ac, clock: Clock, slot: &mut Slot) -> Pick {
         if self.faulted.is_some() {
             return Pick::Fault;
         }
@@ -1008,7 +1009,7 @@ impl<P: Frontend<Account = Account>, R: rf::PolicyProvider + Send + 'static> pum
 
     fn publish(
         &mut self,
-        registry: &mut Inv<'_>,
+        registry: &mut Registry<'_, I>,
         doorbell: Doorbell<'_, '_, P>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
         if self.faulted.is_some() {
@@ -1024,7 +1025,7 @@ impl<P: Frontend<Account = Account>, R: rf::PolicyProvider + Send + 'static> pum
 
     fn cancel(
         &mut self,
-        _: &mut Inv<'_>,
+        _: &mut Registry<'_, I>,
         reserved: &mut Option<Reserved<CpuPacket>>,
         clock: Clock,
     ) -> Result<Option<CpuPacket>> {
