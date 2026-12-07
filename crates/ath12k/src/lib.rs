@@ -7,6 +7,7 @@
 #![deny(missing_docs)]
 
 pub mod board_data;
+pub mod broadcast_ttlm;
 pub mod calibration_cache;
 pub mod ce_hw;
 pub mod ce_irq;
