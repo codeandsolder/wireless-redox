@@ -245,6 +245,9 @@ mod monitor_dma;
 #[path = "../adapter/monitor_skb.rs"]
 mod monitor_skb;
 
+#[path = "../adapter/data_peer.rs"]
+mod data_peer;
+
 #[path = "../adapter/data_vdev.rs"]
 mod data_vdev;
 
@@ -382,6 +385,47 @@ mod startup_codegen {
         fn failed(&mut self, _: BootIdentity, _: Option<Identity>, _: wlfw::Failure) {}
     }
 
+    type DataPeer = super::data_peer::Owner;
+    #[used]
+    static DATA_PEER_RESERVE: fn(
+        &Live<'_>,
+        &DataRegistry<'_>,
+        super::data_vdev::Binding,
+        [u8; 6],
+        super::data_peer::Purpose,
+    ) -> Result<KBox<DataPeer>> = DataPeer::reserve;
+    #[used]
+    static DATA_PEER_ADVANCE: fn(
+        &mut DataPeer,
+        &Live<'_>,
+        &DataRegistry<'_>,
+        Option<&wireless_ath12k::wmi_assoc::Association<'_>>,
+    ) -> Result<super::data_peer::Progress> = DataPeer::advance;
+    #[used]
+    static DATA_PEER_MAP: fn(&DataPeer, &Live<'_>) -> Result<wireless_ath12k::peer::Resolved> =
+        DataPeer::mapped;
+    #[used]
+    static DATA_PEER_ACTIVATE: unsafe fn(
+        &DataPeer,
+        &Live<'_>,
+        &DataRegistry<'_>,
+        wireless_ath12k::peer::Resolved,
+    ) -> Result = DataPeer::activate;
+    #[used]
+    static DATA_PEER_ID: fn(&DataPeer) -> wireless_ath12k::peer::Single = DataPeer::identity;
+    #[used]
+    static DATA_PEER_SELF: fn(&DataPeer) -> Result<super::data_peer::ApSelf> = DataPeer::ap_self;
+    #[used]
+    static DATA_PEER_CLOSE: fn(&mut DataPeer) = DataPeer::close;
+    #[used]
+    static DATA_PEER_DRAINED: unsafe fn(&mut DataPeer, &Live<'_>) -> Result = DataPeer::drained;
+    #[used]
+    static DATA_PEER_RELEASE: unsafe fn(&mut DataPeer, &Live<'_>) -> Result =
+        DataPeer::release_drained;
+    #[used]
+    static DATA_PEER_FENCED: fn(&mut DataPeer, &hif_start::Drained<'_, ProbeProtocol>) -> Result =
+        DataPeer::retire_fenced;
+
     type DataVdev = super::data_vdev::Owner;
     type DataRegistry<'a> =
         wireless_cfg80211::inventory::Registry<'a, wireless_cfg80211::inventory::Profile<'static>>;
@@ -435,6 +479,7 @@ mod startup_codegen {
     static AP_NEW: fn(
         wireless_cfg80211::runtime::ap::Binding,
         super::data_vdev::Binding,
+        super::data_peer::ApSelf,
         &ApLink,
         wireless_mac80211::ap::lifecycle::Ticket,
     ) -> core::result::Result<KBox<Ap>, ApFailure> = Ap::new;

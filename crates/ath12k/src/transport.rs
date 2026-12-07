@@ -12,8 +12,8 @@ use crate::{
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
     htt, key_program, mgmt_tx, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    regulatory, regulatory_policy, scan, vdev, wmi, wmi_assoc, wmi_init, wmi_key, wmi_mgmt,
-    wmi_peer, wmi_regulatory, wmi_startup, wmi_vdev,
+    regulatory, regulatory_policy, scan, vdev, wmi, wmi_init, wmi_key, wmi_mgmt, wmi_peer,
+    wmi_regulatory, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
 use wireless_mac80211::rx_security::Keys;
@@ -372,7 +372,7 @@ pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Tic
 /// Variable-length firmware beacon template with exact VDEV publication ticket.
 pub type BeaconFrame = ScratchFrame<vdev::Ticket>;
 /// Encoded peer creation, association, or deletion command.
-pub type PeerFrame = CommandFrame<{ wmi_assoc::MAX_BYTES + 8 }, peer::Ticket>;
+pub type PeerFrame = ScratchFrame<peer::Ticket>;
 
 impl<const N: usize, T: Copy> CommandFrame<N, T> {
     /// Complete header and payload bytes to map for transmission.
@@ -2176,6 +2176,7 @@ impl Transport {
         &mut self,
         peers: &mut peer::Registry<'_>,
         command: peer::Command<'_>,
+        scratch: &mut [u8],
     ) -> Result<PeerFrame, Error> {
         if self
             .key_peer
@@ -2186,8 +2187,16 @@ impl Transport {
         let target = peers.target(command.link())?.vif;
         self.check_peer_vif(target)?;
         let endpoint = self.runtime_radio()?.plan().endpoint();
-        let mut frame = [0; wmi_assoc::MAX_BYTES + 8];
-        let prepared = peers.prepare(command, &mut frame[8..])?;
+        let binding = self.binding(endpoint).ok_or(Error::UnboundEndpoint)?;
+        let pipe = crate::ce_profile::HOST
+            .get(usize::from(binding.tx_pipe))
+            .ok_or(Error::WrongPipe)?;
+        let length = scratch.len().min(usize::from(binding.max_message)).min(
+            usize::try_from(pipe.max_bytes)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(8),
+        );
+        let prepared = peers.prepare(command, &mut scratch[..length])?;
         let ticket = prepared.ticket();
         let mut reservation = match self.reserve(endpoint, prepared.bytes()) {
             Ok(reservation) => reservation,
@@ -2196,12 +2205,11 @@ impl Transport {
                 return Err(error);
             }
         };
-        frame[..8].copy_from_slice(&reservation.header.to_wire());
         reservation.purpose = Purpose::Peer(ticket);
-        Ok(CommandFrame {
-            frame,
+        Ok(ScratchFrame {
             reservation,
             ticket,
+            bytes: prepared.bytes(),
         })
     }
 

@@ -22,7 +22,7 @@ const RESPONSE_MS: u64 = 5_000;
 const RETRY_MS: u64 = 10;
 
 /// Shared inventory identity bound to one original physical VDEV.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct Binding {
     namespace: Namespace,
     activation: Activation,
@@ -41,6 +41,10 @@ impl Binding {
 
     pub(crate) const fn link(self) -> LinkId {
         self.link
+    }
+
+    pub(crate) const fn address(self) -> [u8; 6] {
+        self.address
     }
 
     pub(crate) const fn role(self) -> Role {

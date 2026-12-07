@@ -106,6 +106,7 @@ pub(crate) struct Owner {
     binding: Binding,
     physical: Physical,
     provision: super::data_vdev::Binding,
+    self_peer: super::data_peer::ApSelf,
     transaction: Transaction,
     mapped: Option<htc::Pending>,
     unmapped: Option<RetirementError>,
@@ -117,11 +118,13 @@ impl Owner {
     pub(crate) fn new<C, T>(
         binding: Binding,
         provision: super::data_vdev::Binding,
+        self_peer: super::data_peer::ApSelf,
         link: &ApLink<C, T>,
         ticket: SharedTicket,
     ) -> core::result::Result<KBox<Self>, Failure> {
         if binding.native() != link.identity()
             || binding.inventory() != provision.link()
+            || !self_peer.matches(provision)
             || provision.role() != wireless_cfg80211::inventory::capability::Role::Ap
         {
             return Err(Failure::State(ap_control::Error::Stale));
@@ -133,6 +136,7 @@ impl Owner {
                 binding,
                 physical: provision.physical(),
                 provision,
+                self_peer,
                 transaction,
                 mapped: None,
                 unmapped: None,
@@ -181,6 +185,7 @@ impl Owner {
         self.provision
             .configured(runtime, authority.registry)
             .map_err(Failure::Kernel)?;
+        self.self_peer.validate(runtime).map_err(Failure::Kernel)?;
         let grant = self
             .binding
             .validate(authority.registry, authority.rf, link, now_ms())

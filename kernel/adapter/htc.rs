@@ -1125,6 +1125,7 @@ impl<P: Protocol> Controller<P> {
     pub(crate) fn prepare_peer(
         &self,
         command: peer::Command<'_>,
+        scratch: &mut [u8],
     ) -> core::result::Result<Pending, PrepareError> {
         let (pipe, frame) = self.shared.peers.with_peers(|peers| {
             let mut ingress = self.shared.ingress.lock();
@@ -1138,16 +1139,13 @@ impl<P: Protocol> Controller<P> {
                 .ok_or(transport::Error::UnboundEndpoint)?
                 .tx_pipe;
             let peers = peers.ok_or(transport::Error::PeerRegistryRequired)?;
-            Ok::<_, PrepareError>((pipe, transport.prepare_peer(peers, command)?))
+            Ok::<_, PrepareError>((pipe, transport.prepare_peer(peers, command, scratch)?))
         })?;
         let ticket = frame.ticket();
-        let mapped = self.map(frame.bytes());
-        self.finish_mapping(
-            pipe,
-            Some(Ticket::Peer(ticket)),
-            frame.into_reservation(),
-            mapped,
-        )
+        let bytes = frame.bytes();
+        let reservation = frame.into_reservation();
+        let mapped = self.map_parts(&reservation.header().to_wire(), &scratch[..bytes]);
+        self.finish_mapping(pipe, Some(Ticket::Peer(ticket)), reservation, mapped)
     }
 
     /// Reserve service credits and map the full encoded HTC frame outside
@@ -1429,6 +1427,36 @@ impl<P: Protocol> Controller<P> {
         }
         self.report_fault(Fault::ScanTimeout(identity));
         Ok(())
+    }
+
+    /// An exact peer acknowledgement racing the timer is not a timeout.
+    /// Preserve group -> ingress lock order through the fault transition.
+    pub(crate) fn peer_timeout_if_pending(
+        &self,
+        ticket: peer::Ticket,
+    ) -> core::result::Result<bool, htc_ingress::Error> {
+        let expired = self.shared.peers.with_peers(|peers| {
+            let peers = peers.ok_or(htc_ingress::Error::Transport(
+                transport::Error::PeerRegistryRequired,
+            ))?;
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            if peers
+                .snapshot(ticket.link())
+                .map_err(transport::Error::Peer)
+                .map_err(htc_ingress::Error::Transport)?
+                .awaiting
+                != Some(ticket)
+            {
+                return Ok(false);
+            }
+            ingress.peer_timeout(peers, ticket)?;
+            Ok::<_, htc_ingress::Error>(true)
+        })?;
+        if expired {
+            self.report_fault(Fault::PeerTimeout(ticket));
+        }
+        Ok(expired)
     }
 
     /// Fence this boot for an exact unresolved published peer operation.

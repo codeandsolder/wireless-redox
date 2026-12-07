@@ -3639,12 +3639,23 @@ fn peer_create_packet(
     kind: wireless_ath12k::wmi_peer::Kind,
     owner: u32,
 ) -> Result<Option<ce_owner::HtcSend<u32>>, String> {
-    vdev_packet(
-        check(
-            transport.prepare_peer(peers, wireless_ath12k::peer::Command::Create { link, kind }),
-        )?,
-        owner,
-    )
+    let frame = check(transport.prepare_peer(
+        peers,
+        wireless_ath12k::peer::Command::Create { link, kind },
+        &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES],
+    ))?;
+    peer_packet(frame, owner)
+}
+
+fn peer_packet(
+    frame: transport::PeerFrame,
+    owner: u32,
+) -> Result<Option<ce_owner::HtcSend<u32>>, String> {
+    let len = check(u16::try_from(frame.bytes() + 8))?;
+    Ok(Some(ce_owner::HtcSend {
+        buffer: buffer(owner, len)?.ok_or("buffer")?,
+        reservation: frame.into_reservation(),
+    }))
 }
 
 #[test]
@@ -3746,7 +3757,13 @@ fn exhaust_peer_credits(
         credits.push(check(transport.prepare(endpoint, &[0]))?);
     }
     assert!(matches!(
-        transport.prepare_peer(peers, request).err(),
+        transport
+            .prepare_peer(
+                peers,
+                request,
+                &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES]
+            )
+            .err(),
         Some(transport::Error::NoCredits { .. })
     ));
     for reservation in credits {
@@ -3784,6 +3801,7 @@ fn peer_credit_rollback_and_dual_acknowledgements_fence_vdev_reuse() -> Result<(
     with_peer_registry(|peers| {
         let (mut transport, endpoint) = vdev_runtime()?;
         let vif = check(transport.allocate_vdev())?;
+        let mut scratch = [0; wireless_ath12k::wmi_assoc::MAX_BYTES];
         let a = [2, 0, 0, 0, 0, 1];
         let link = reserve_link(peers, vif, a)?;
         let request = Command::Create {
@@ -3791,15 +3809,21 @@ fn peer_credit_rollback_and_dual_acknowledgements_fence_vdev_reuse() -> Result<(
             kind: Kind::Default,
         };
         assert_eq!(
-            transport.prepare_peer(peers, request).err(),
+            transport.prepare_peer(peers, request, &mut scratch).err(),
             Some(transport::Error::Vdev(
                 wireless_ath12k::vdev::Error::WrongPhase
             ))
         );
         let create = check(transport.prepare_vdev(vdev_create(vif), Some(peers)))?;
         check(transport.published(create.into_reservation(), Some(peers)))?;
+        assert!(
+            transport
+                .prepare_peer(peers, request, &mut scratch[..1])
+                .is_err()
+        );
+        assert!(!check(peers.snapshot(link))?.busy);
         exhaust_peer_credits(&mut transport, endpoint, peers, request)?;
-        let frame = check(transport.prepare_peer(peers, request))?;
+        let frame = check(transport.prepare_peer(peers, request, &mut scratch))?;
         let first = frame.ticket();
         let error = transport
             .cancel(frame.into_reservation(), None)
@@ -3807,7 +3831,7 @@ fn peer_credit_rollback_and_dual_acknowledgements_fence_vdev_reuse() -> Result<(
             .ok_or("registry required")?;
         assert_eq!(error.reason, transport::Error::PeerRegistryRequired);
         check(transport.cancel(error.reservation, Some(peers)))?;
-        let frame = check(transport.prepare_peer(peers, request))?;
+        let frame = check(transport.prepare_peer(peers, request, &mut scratch))?;
         assert_ne!(frame.ticket(), first);
         let ticket = frame.ticket();
         assert_eq!(
@@ -3828,7 +3852,7 @@ fn peer_credit_rollback_and_dual_acknowledgements_fence_vdev_reuse() -> Result<(
             Some(transport::Error::DependentPeers)
         );
         check(peers.begin_delete(link))?;
-        let del = check(transport.prepare_peer(peers, Command::Delete(link)))?;
+        let del = check(transport.prepare_peer(peers, Command::Delete(link), &mut scratch))?;
         check(transport.published(del.into_reservation(), Some(peers)))?;
         let deleted = vdev_response(
             endpoint,
@@ -3890,6 +3914,7 @@ fn unexpected_peer_unmap_or_exact_timeout_faults_the_producer() -> Result<(), St
                     link,
                     kind: Kind::Default,
                 },
+                &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES],
             ))?;
             let ticket = create.ticket();
             check(transport.published(create.into_reservation(), Some(peers)))?;
@@ -3935,6 +3960,7 @@ fn mapped_association_peer(
             link,
             kind: Kind::Default,
         },
+        &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES],
     ))?;
     check(transport.published(create.into_reservation(), Some(peers)))?;
     check(transport.receive(PIPE.boot, 5, &peer_map(vif, 11, address)?, Some(peers)))?;
@@ -3983,10 +4009,11 @@ fn peer_association_confirmation_is_owned_by_ce_publication() -> Result<(), Stri
             434,
             &[vif.vdev, 2, 0x0100],
         )?;
-        let frame = check(transport.prepare_peer(peers, request))?;
+        let mut scratch = [0; wireless_ath12k::wmi_assoc::MAX_BYTES];
+        let frame = check(transport.prepare_peer(peers, request, &mut scratch))?;
         let ticket = frame.ticket();
         assert_eq!(
-            frame.bytes().get(8..12),
+            scratch.get(..4),
             Some(MessageId::PEER_ASSOC.get().to_le_bytes().as_slice())
         );
         assert_eq!(
@@ -4000,7 +4027,7 @@ fn peer_association_confirmation_is_owned_by_ce_publication() -> Result<(), Stri
             backend.clone(),
             &mut slots,
         ))))?;
-        let mut pending = [vdev_packet(frame, 1)?];
+        let mut pending = [peer_packet(frame, 1)?];
         let credits = transport.reserved(endpoint);
         assert!(credits > 0);
         backend.0.borrow_mut().fail_at = Some(0);

@@ -55,6 +55,7 @@ fn fixture(peers: &mut Registry<'_>) -> Result<Fixture, String> {
             link,
             kind: wireless_ath12k::wmi_peer::Kind::Default,
         },
+        &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES],
     ))?;
     let reservation = create.into_reservation();
     let credits = reservation.credits();
@@ -269,7 +270,11 @@ fn firmware_key_ce_commit_and_shared_mac_barrier() -> Result<(), String> {
         );
         assert_eq!(
             transport
-                .prepare_peer(peers, peer::Command::Delete(link))
+                .prepare_peer(
+                    peers,
+                    peer::Command::Delete(link),
+                    &mut [0; wireless_ath12k::wmi_assoc::MAX_BYTES]
+                )
                 .err(),
             Some(BUSY)
         );
