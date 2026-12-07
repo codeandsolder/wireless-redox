@@ -94,6 +94,132 @@ impl<P, F, G> Clone for Core<P, F, G> {
     }
 }
 
+/// Original device publication transaction. This is a linear platform
+/// owner, not another logical inventory. The shared Core retains the
+/// actual profile and frontend through both producer and physical drainage.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DevicePhase {
+    Reserved,
+    Projected,
+    Live,
+    PrivateClosing,
+    Closing,
+    Retired,
+}
+
+pub(crate) struct DeviceRegistration<P: ProfileSource, F, G> {
+    core: Core<P, F, G>,
+    id: WiphyId,
+    phase: DevicePhase,
+}
+
+impl<P: ProfileSource, F, G> DeviceRegistration<P, F, G> {
+    /// Reserve the original shared identity before any Linux registration.
+    /// On failure, return both original owners unchanged.
+    #[inline(never)]
+    pub(crate) fn reserve(
+        core: &Core<P, F, G>,
+        net: &genl::Net,
+        profile: P,
+        frontend: F,
+    ) -> core::result::Result<Self, (dispatch::Error, P, F)> {
+        let id = core.reserve(net, profile, frontend)?;
+        Ok(Self {
+            core: core.clone(),
+            id,
+            phase: DevicePhase::Reserved,
+        })
+    }
+
+    pub(crate) const fn id(&self) -> WiphyId {
+        self.id
+    }
+
+    /// Initialize callback routing with this original ID while hidden.
+    pub(crate) fn preparing<T>(&self, prepare: impl FnOnce(&mut F) -> T) -> dispatch::Result<T> {
+        if self.phase != DevicePhase::Reserved {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.core.preparing(self.id, prepare)
+    }
+
+    /// Project the original device into Linux before logical publication.
+    /// Retain the reservation on every failure, for explicit fenced
+    /// rollback. A successful projection is not a second reservation.
+    ///
+    /// # Safety
+    /// Parent is the original live physical device retained through removal.
+    /// No RTNL, Port or shared Core lock is held across registration.
+    pub(crate) unsafe fn attach(
+        &mut self,
+        net: &genl::Net,
+        parent: NonNull<c_void>,
+        name: Option<&[u8]>,
+        addresses: native_wiphy::Addresses<'_>,
+    ) -> dispatch::Result<()> {
+        if self.phase != DevicePhase::Reserved {
+            return Err(dispatch::Error::BUSY);
+        }
+        // SAFETY: the original platform owner supplies and retains parent.
+        unsafe {
+            self.core
+                .attach_wiphy(self.id, net, parent, name, addresses)
+        }?;
+        self.phase = DevicePhase::Projected;
+        Ok(())
+    }
+
+    /// Expose the exact registered profile. All callback routes and private
+    /// owners must already exist; no physical operation is executed here.
+    pub(crate) fn publish(&mut self) -> dispatch::Result<()> {
+        if self.phase != DevicePhase::Projected {
+            return Err(dispatch::Error::BUSY);
+        }
+        self.core.publish(self.id)?;
+        self.phase = DevicePhase::Live;
+        Ok(())
+    }
+}
+
+impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> DeviceRegistration<P, F, G> {
+    /// Close shared admission while retaining the actual frontend and
+    /// physical projection. Private preparation stays hidden and cannot
+    /// subsequently publish. The caller separately joins upper producers.
+    pub(crate) fn close(&mut self) -> dispatch::Result<()> {
+        match self.phase {
+            DevicePhase::Live => {
+                self.core.close(self.id)?;
+                self.phase = DevicePhase::Closing;
+            }
+            DevicePhase::Reserved | DevicePhase::Projected => {
+                self.phase = DevicePhase::PrivateClosing;
+            }
+            DevicePhase::PrivateClosing | DevicePhase::Closing | DevicePhase::Retired => {}
+        }
+        Ok(())
+    }
+
+    /// Join the original profile/frontend after the actual physical and
+    /// upper drains. A failed operation retains the exact phase and ID;
+    /// a subsequent call retries only this boundary. Never retire by Drop.
+    ///
+    /// # Safety
+    /// All original upper producers and native hardware callbacks have
+    /// joined, including partially prepared owners. No parent resources may
+    /// be released until the original projection has been detached.
+    #[inline(never)]
+    pub(crate) unsafe fn finish(&mut self) -> dispatch::Result<Option<(P, F)>> {
+        let owners = match self.phase {
+            DevicePhase::PrivateClosing => self.core.cancel(self.id)?,
+            DevicePhase::Closing => self.core.retire(self.id)?,
+            DevicePhase::Retired => return Ok(None),
+            _ => return Err(dispatch::Error::BUSY),
+        };
+        self.phase = DevicePhase::Retired;
+        Ok(Some(owners))
+    }
+}
+
 /// Failure before reservation, or a retained work receipt if the original
 /// completion could not be rejoined. Never free native ownership on error.
 pub(crate) struct NotificationError<R> {
@@ -121,6 +247,7 @@ fn fallback(net: &genl::Net, namespace: Namespace, ifindex: NonZeroU32) -> Disco
 }
 
 impl<P: ProfileSource, F, G> Core<P, F, G> {
+    #[inline(never)]
     fn new(global: G, capacity: Capacities) -> Result<Self> {
         if capacity.reply_bytes < 512 {
             return Err(EINVAL);
@@ -633,6 +760,7 @@ where
     G: Control<P, genl::RequestBuffer, Work = F::Work, Completion = F::Completion> + Send + 'static,
     F::Work: Execute<Completion = F::Completion>,
 {
+    #[inline(never)]
     pub(crate) fn register(global: G, capacity: Capacities) -> Result<Self> {
         let core = Core::new(global, capacity)?;
         let family = genl::Registered::register(KBox::new(Handler { core }, GFP_KERNEL)?)?;

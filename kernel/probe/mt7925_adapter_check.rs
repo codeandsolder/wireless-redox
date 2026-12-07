@@ -889,6 +889,10 @@ mod production_core;
 #[path = "../adapter/mt7925_production/interface.rs"]
 mod production_interface;
 
+#[allow(dead_code, reason = "compile-only original native PHY publication")]
+#[path = "../adapter/mt7925_production/wiphy.rs"]
+mod production_wiphy;
+
 mod production_interface_check {
     use super::{
         genl::Net,
