@@ -135,9 +135,21 @@ fn shared_tim_preserves_pending_on_other_radio() -> Result<(), String> {
 fn association_allocation_failure_releases_aid() -> Result<(), String> {
     let mut ap = access_point()?;
     let mut full = arena(1, 0)?;
-    assert!(associate(&mut ap, &mut full).is_err());
+    let aid = check(Aid::new(1))?;
+    let delivery = check(AccessCategories::new(15))?;
+    assert_eq!(
+        ap::associate(&mut ap, &mut full, aid, HOST, delivery, MaxService::Two).err(),
+        Some(Error::Buffer)
+    );
     let mut available = arena(2, 1)?;
-    assert!(associate(&mut ap, &mut available).is_ok());
+    let mut station = associate(&mut ap, &mut available)?;
+    let association = station.association();
+    assert_eq!(association.aid(), aid);
+    check(ap.validate_association(association))?;
+    assert_eq!(ap.associate(aid), Err(Error::Busy));
+    check(station.set_asleep(association, PowerSaveOwner::Host, true))?;
+    enqueue(&station, &mut available, 42)?;
+    assert_eq!(check(station.tim_pending(&available))?, Some(true));
     Ok(())
 }
 
