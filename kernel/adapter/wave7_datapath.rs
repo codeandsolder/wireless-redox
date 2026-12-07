@@ -12,12 +12,15 @@ pub(crate) mod producer;
 pub(crate) mod receive;
 #[path = "wave7_datapath/status.rs"]
 pub(crate) mod status;
+#[path = "wave7_datapath/terminal.rs"]
+pub(crate) mod terminal;
 
 use kernel::prelude::*;
 use wireless_ath12k::{
     cookie_pool::Identity,
     peer::Single,
     tcl::Checksums,
+    transport::BootIdentity,
     tx_bank,
     wmi_vdev::{DataFormat, Kind},
 };
@@ -44,6 +47,8 @@ use super::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StationCharge {
     publication: mac::Publication,
+    boot: BootIdentity,
+    credit: terminal::Credit,
 }
 
 #[derive(Debug)]
@@ -215,6 +220,8 @@ struct Plan {
 #[must_use = "publish or return the original mapped owner and receipt"]
 pub(crate) struct Staged<'a, P: htc::Protocol> {
     physical: &'a datapath::RadioOf<P>,
+    inbox: &'a terminal::Inbox,
+    credit: Option<terminal::Credit>,
     publication: Option<station::Publication>,
     plan: Option<Plan>,
     packet: Option<tx_skb::Prepared<'a, P::Metadata>>,
@@ -227,9 +234,17 @@ impl<'a, P: htc::Protocol> Staged<'a, P>
 where
     P::Metadata: From<StationCharge>,
 {
-    pub(crate) fn new(physical: &'a datapath::RadioOf<P>) -> Result<KBox<Self>> {
+    pub(crate) fn new(
+        physical: &'a datapath::RadioOf<P>,
+        inbox: &'a terminal::Inbox,
+    ) -> Result<KBox<Self>> {
+        if physical.boot() != inbox.boot() {
+            return Err(EINVAL);
+        }
         KBox::new_uninit(GFP_KERNEL)?.write_init(try_init!(Self {
             physical,
+            inbox,
+            credit: None,
             publication: None,
             plan: None,
             packet: None,
@@ -240,7 +255,8 @@ where
     }
 
     pub(crate) fn idle(&self) -> bool {
-        self.publication.is_none()
+        self.credit.is_none()
+            && self.publication.is_none()
             && self.plan.is_none()
             && self.packet.is_none()
             && self.returned.is_none()
@@ -268,6 +284,15 @@ where
             self.publication = None;
             return Err(error);
         }
+        let credit = match self.inbox.reserve() {
+            Ok(credit) => credit,
+            Err(error) => {
+                self.plan = None;
+                self.publication = None;
+                return Err(error.into());
+            }
+        };
+        self.credit = Some(credit);
         let plan = self.plan.as_ref().ok_or(Failure::Ownership)?;
         match Self::map(
             self.physical,
@@ -275,6 +300,7 @@ where
             self.publication.as_ref().ok_or(Failure::Ownership)?.mac(),
             plan.route,
             plan.metadata,
+            credit,
         ) {
             Ok(packet) => {
                 self.packet = Some(packet);
@@ -282,6 +308,8 @@ where
                 Ok(())
             }
             Err(error) => {
+                self.inbox.cancel(credit)?;
+                self.credit = None;
                 self.plan = None;
                 self.publication = None;
                 Err(error.into())
@@ -336,10 +364,16 @@ where
         publication: mac::Publication,
         route: tx_bank::Route,
         metadata: tx_bank::Packet,
+        credit: terminal::Credit,
     ) -> Result<tx_skb::Prepared<'a, P::Metadata>> {
         physical.prepare(
             &mut pending.packet,
-            StationCharge { publication }.into(),
+            StationCharge {
+                publication,
+                boot: physical.boot(),
+                credit,
+            }
+            .into(),
             route,
             metadata,
         )
@@ -397,6 +431,8 @@ where
             // an error during rollback: do not free a potentially published
             // owner or leave an empty Activity obstructing the fence.
             self.packet = None;
+            // Physical owner carries the original reserved inbox credit.
+            self.credit = None;
             self.plan = None;
             self.publication = None;
             self.armed = false;
@@ -435,6 +471,9 @@ where
             radio.rollback_unpublished(publication.mac())?;
             self.armed = false;
         }
+        let credit = self.credit.ok_or(Failure::Ownership)?;
+        self.inbox.cancel(credit)?;
+        self.credit = None;
         *output = Some(Pending {
             reservation: plan.reservation,
             packet: self.returned.take(),
@@ -446,50 +485,87 @@ where
 }
 
 /// Original physical terminal owner with shared accounting still pending.
-/// The caller keeps this object until the receipt joins successfully.
+/// Fenced cancellation never asserts an on-air result.
 #[must_use = "join the original terminal skb and scheduler receipt"]
 pub(crate) struct Terminal {
-    packet: Option<tx_skb::Completed<StationCharge>>,
+    charge: StationCharge,
+    state: Option<TerminalState>,
+}
+
+enum TerminalState {
+    Physical {
+        packet: HostSkb,
+        acked: bool,
+        fenced: bool,
+    },
+    Joined {
+        packet: HostSkb,
+        terminal: mac::Terminal,
+        acked: bool,
+    },
 }
 
 impl Terminal {
-    /// Segment-only retirement is not original skb completion. The native
-    /// tx_skb aggregate owner returns Completed exactly once at the end.
-    pub(crate) fn from_completed<M: Copy>(
-        completed: tx_skb::Completed<M>,
-        station: impl FnOnce(M) -> Option<StationCharge>,
-    ) -> core::result::Result<Self, tx_skb::Completed<M>> {
-        let Some(context) = station(completed.charge.context) else {
-            return Err(completed);
-        };
-        Ok(Self {
-            packet: Some(tx_skb::Completed {
+    fn new<M>(completed: tx_skb::Completed<M>, charge: StationCharge, fenced: bool) -> Self {
+        Self {
+            charge,
+            state: Some(TerminalState::Physical {
                 packet: completed.packet,
-                charge: tx_skb::Charge {
-                    context,
-                    bytes: completed.charge.bytes,
-                    link: completed.charge.link,
-                },
-                acknowledged: completed.acknowledged,
-                status: completed.status,
+                acked: !fenced && completed.acknowledged,
+                fenced,
             }),
-        })
+        }
     }
 
-    /// WBM carries an ACK and rate/timestamp metadata, not measured per-skb
-    /// airtime. Discharge AQL without inventing a duration from those fields.
-    /// The caller still owns the original skb and any requested TX status.
-    pub(crate) fn join(
+    /// Retire the shared receipt once and transfer the original skb to its
+    /// status credit. A post-retirement failure retains the joined terminal
+    /// so retry never consumes the scheduler receipt a second time.
+    pub(crate) fn finish(
         &mut self,
         radio: &mut wireless_core::Radio<HostSkb>,
-        statuses: &status::Queue,
+        statuses: &mut status::Queue,
         now: u64,
-    ) -> core::result::Result<(HostSkb, mac::Terminal, bool), Failure> {
-        let packet = self.packet.as_ref().ok_or(Failure::Ownership)?;
-        let publication = packet.charge.context.publication;
-        statuses.awaiting(publication.route(), publication.status_cookie())?;
-        let terminal = radio.complete(publication, Completion::Unmeasured, now)?;
-        let packet = self.packet.take().ok_or(Failure::Ownership)?;
-        Ok((packet.packet, terminal, packet.acknowledged))
+    ) -> core::result::Result<Option<HostSkb>, Failure> {
+        if let Some(TerminalState::Physical { fenced, .. }) = self.state.as_ref() {
+            let publication = self.charge.publication;
+            statuses.awaiting(publication.route(), publication.status_cookie())?;
+            let terminal = if *fenced {
+                radio.discard_after_fence(publication)?
+            } else {
+                // WBM rate/timestamp is not measured per-packet airtime.
+                radio.complete(publication, Completion::Unmeasured, now)?
+            };
+            let Some(TerminalState::Physical { packet, acked, .. }) = self.state.take() else {
+                return Err(Failure::Ownership);
+            };
+            self.state = Some(TerminalState::Joined {
+                packet,
+                terminal,
+                acked,
+            });
+        }
+        let Some(TerminalState::Joined {
+            packet,
+            terminal,
+            acked,
+        }) = self.state.take()
+        else {
+            return Err(Failure::Ownership);
+        };
+        match status::complete(statuses, packet, terminal, acked) {
+            Ok(released) => Ok(released),
+            Err((packet, terminal, acked)) => {
+                self.state = Some(TerminalState::Joined {
+                    packet,
+                    terminal,
+                    acked,
+                });
+                Err(Failure::Ownership)
+            }
+        }
+    }
+
+    pub(crate) fn joined(&self) -> bool {
+        self.state.is_none()
     }
 }

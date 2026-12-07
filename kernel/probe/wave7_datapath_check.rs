@@ -83,7 +83,8 @@ type Staged<'a> = wave::Staged<'a, WaveProtocol>;
 #[used]
 static WAVE_NEW: for<'a> fn(
     &'a super::datapath::RadioOf<WaveProtocol>,
-) -> Result<KBox<Staged<'a>>> = |physical| Staged::new(physical);
+    &'a wave::terminal::Inbox,
+) -> Result<KBox<Staged<'a>>> = |physical, inbox| Staged::new(physical, inbox);
 #[used]
 static WAVE_PREPARE: fn(
     &mut Staged<'_>,
@@ -114,23 +115,35 @@ static WAVE_RETURN: fn(
     &mut Option<wave::Pending>,
 ) -> core::result::Result<(), wave::Failure> =
     |staged, radio, output| staged.return_unpublished(radio, output);
+type PhysicalOwner = super::tx_skb::Owner<wave::StationCharge>;
+#[used]
+static WAVE_TERMINAL_ALLOCATE: fn(
+    BootIdentity,
+    usize,
+) -> Result<kernel::sync::Arc<wave::terminal::Inbox>> = wave::terminal::Inbox::allocate;
 #[used]
 static WAVE_TERMINAL: fn(
-    super::tx_skb::Completed<wave::StationCharge>,
+    &wave::terminal::Inbox,
+    wireless_ath12k::tx_owner::Retirement<PhysicalOwner>,
 ) -> core::result::Result<
-    wave::Terminal,
-    super::tx_skb::Completed<wave::StationCharge>,
-> = |completed| wave::Terminal::from_completed(completed, Some);
+    bool,
+    wave::terminal::Rejected<wireless_ath12k::tx_owner::Retirement<PhysicalOwner>>,
+> = |inbox, retired| inbox.retired(retired, Some);
+#[used]
+static WAVE_ABORT: fn(
+    &wave::terminal::Inbox,
+    PhysicalOwner,
+    &wireless_ath12k::platform_lifecycle::Quiesced,
+) -> core::result::Result<bool, wave::terminal::Rejected<PhysicalOwner>> =
+    |inbox, owner, proof| inbox.aborted(owner, proof, Some);
 #[used]
 static WAVE_COMPLETE: fn(
-    &mut wave::Terminal,
+    &wave::terminal::Inbox,
     &mut wireless_core::Radio<HostSkb>,
-    &wave::status::Queue,
+    &mut wave::status::Queue,
     u64,
-) -> core::result::Result<
-    (HostSkb, wireless_mac80211::runtime::tx::Terminal, bool),
-    wave::Failure,
-> = wave::Terminal::join;
+) -> core::result::Result<bool, wave::Failure> =
+    |inbox, radio, statuses, now| inbox.step(|terminal| terminal.finish(radio, statuses, now));
 
 // Retained only to monomorphize the real process-context RX handoff.
 struct WaveEndpoint;
