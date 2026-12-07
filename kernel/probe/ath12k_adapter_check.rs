@@ -438,6 +438,40 @@ mod startup_codegen {
     type Live<'a> = hif_start::Runtime<'a, ProbeProtocol>;
     type MonitorFailure = super::monitor_control::Failure;
     #[used]
+    static DATA_PREPARE: for<'a> fn(
+        &'a Live<'_>,
+        wireless_ath12k::transport::VifTarget,
+        &mut Option<super::tx_skb::Skb>,
+        (),
+        wireless_ath12k::tx_bank::Packet,
+    ) -> Result<super::tx_skb::Prepared<'a, ()>> = |runtime, target, input, context, packet| {
+        runtime.prepare_data(target, input, context, packet)
+    };
+    #[used]
+    static DATA_SUBMIT: fn(
+        &Live<'_>,
+        u8,
+        &mut super::tx_skb::Prepared<'_, ()>,
+    ) -> Result<wireless_ath12k::cookie_pool::Identity> =
+        |runtime, ring, packet| runtime.submit_data(ring, packet, |_, _| {});
+    #[used]
+    static DATA_PREPARE_TSO: for<'a> fn(
+        &'a Live<'_>,
+        wireless_ath12k::transport::VifTarget,
+        &mut Option<super::tx_skb::Skb>,
+        (),
+        wireless_ath12k::tx_bank::Packet,
+    ) -> Result<super::tx_skb::PreparedTso<'a, ()>> = |runtime, target, input, context, packet| {
+        runtime.prepare_data_tso(target, input, context, packet)
+    };
+    #[used]
+    static DATA_SUBMIT_TSO: fn(
+        &Live<'_>,
+        u8,
+        &mut super::tx_skb::PreparedTso<'_, ()>,
+    ) -> Result<u32> = |runtime, ring, packet| runtime.submit_data_tso(ring, packet, |_, _| {});
+
+    #[used]
     static MONITOR_RESERVE: fn(
         &Live<'_>,
         wireless_ath12k::monitor_control::Config,

@@ -544,7 +544,7 @@ impl Owner {
                     request.center_mhz,
                     request.width_mhz,
                 )?;
-                if candidate.initiating && limits.initiation_forbidden {
+                if candidate.initiating && limits.access.initiation_forbidden() {
                     return None;
                 }
                 request

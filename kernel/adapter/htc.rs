@@ -715,6 +715,39 @@ impl<P: Protocol> Controller<P> {
         Ok(ingress.transport_mut()?.vdev_state(target)?)
     }
 
+    /// Reborrow the exact committed data VDEV. No upper MAC or RF grant
+    /// is inferred from this physical configuration.
+    pub(crate) fn tx_config(&self, target: VifTarget) -> Result<vdev::TxConfig> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().map_err(|_| EBUSY)?;
+        ingress
+            .transport_mut()
+            .map_err(|_| EIO)?
+            .tx_config(target)
+            .map_err(|_| EBUSY)
+    }
+
+    /// Keep ingress and VDEV publication serialized with the actual TCL
+    /// doorbell. The caller also holds the original shared MAC/RF gate;
+    /// the closure must not reenter ingress or take a process lock.
+    pub(crate) fn with_tx_config<R>(
+        &self,
+        expected: vdev::TxConfig,
+        publish: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        let mut ingress = self.shared.ingress.lock();
+        self.admission().map_err(|_| EBUSY)?;
+        let actual = ingress
+            .transport_mut()
+            .map_err(|_| EIO)?
+            .tx_config(expected.target())
+            .map_err(|_| EBUSY)?;
+        if actual != expected {
+            return Err(EINVAL);
+        }
+        publish()
+    }
+
     pub(crate) fn vdev_started(
         &self,
         target: VifTarget,

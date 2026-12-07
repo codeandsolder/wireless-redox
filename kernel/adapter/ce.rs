@@ -1761,6 +1761,26 @@ impl UmacInventory {
     }
 }
 
+struct BankIo<'a>(&'a Mapping);
+
+impl wireless_ath12k::tx_bank::Io for BankIo<'_> {
+    type Error = Error;
+
+    fn boot(&self) -> BootIdentity {
+        self.0.boot
+    }
+
+    fn write(&mut self, register: Register, value: u32) -> Result {
+        let (region, offset) = self.0.resolve(register)?;
+        region.io().try_write32(value, offset)
+    }
+
+    fn read(&mut self, register: Register) -> Result<u32> {
+        let (region, offset) = self.0.resolve(register)?;
+        region.io().try_read32(offset)
+    }
+}
+
 /// Short-lived register lease. Ring claims survive across startup passes.
 pub(crate) struct UmacBindings<'a> {
     inventory: &'a mut UmacInventory,
@@ -1768,6 +1788,20 @@ pub(crate) struct UmacBindings<'a> {
 }
 
 impl UmacBindings<'_> {
+    /// Program the immutable bank inventory after WMI INIT, before data
+    /// workers start. Every write and readback uses the original fixed UMAC
+    /// mapping, including the hybrid radio.
+    pub(crate) fn tx_banks(&self) -> Result<wireless_ath12k::tx_bank::Table> {
+        wireless_ath12k::tx_bank::Table::initialize(
+            self.initialized().init(),
+            &mut BankIo(self.mapping),
+        )
+        .map_err(|error| match error {
+            wireless_ath12k::tx_bank::Error::Io(error) => error,
+            _ => EIO,
+        })
+    }
+
     pub(crate) const fn initialized(&self) -> &dp_hw::Initialized {
         self.inventory.initialized()
     }

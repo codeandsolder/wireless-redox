@@ -312,6 +312,35 @@ impl Parameters {
     }
 }
 
+/// Exact committed AP/STA data VDEV configuration. This is not a live RF
+/// grant or a hardware key proof; revalidate before physical publication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxConfig {
+    target: VifTarget,
+    kind: wmi_vdev::Kind,
+    format: DataFormat,
+    revision: u64,
+}
+impl TxConfig {
+    /// Original VDEV incarnation.
+    #[must_use = "retain the original VDEV"]
+    pub const fn target(self) -> VifTarget {
+        self.target
+    }
+
+    /// Original published VDEV role.
+    #[must_use = "select the original role's TCL bank"]
+    pub const fn kind(self) -> wmi_vdev::Kind {
+        self.kind
+    }
+
+    /// Original published TX encapsulation.
+    #[must_use = "select the actual programmed encapsulation"]
+    pub const fn format(self) -> DataFormat {
+        self.format
+    }
+}
+
 /// One VIF incarnation. Construct a new lane only for a newly allocated
 /// incarnation, not to reset a faulted or in-flight firmware VDEV.
 #[derive(Debug)]
@@ -320,6 +349,7 @@ pub struct Lane {
     phase: Phase,
     kind: Option<wmi_vdev::Kind>,
     serial: u64,
+    tx_revision: u64,
     parameters: Parameters,
     started: Option<StartProfile>,
     address: [u8; 6],
@@ -337,6 +367,7 @@ impl Lane {
             phase: Phase::Vacant,
             kind: None,
             serial: 0,
+            tx_revision: 0,
             parameters: Parameters::new(),
             started: None,
             address: [0; 6],
@@ -374,6 +405,27 @@ impl Lane {
     #[must_use = "do not admit dependent operations while a transition is pending"]
     pub const fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Data bank selection is available only for an acknowledged, live
+    /// AP/STA with explicitly published TX encapsulation.
+    ///
+    /// # Errors
+    /// VDEV down, transitional, or unconfigured for data.
+    pub fn tx_config(&self) -> Result<TxConfig, Error> {
+        if self.busy() || self.phase != Phase::Up {
+            return Err(Error::WrongPhase);
+        }
+        let kind = self
+            .kind
+            .filter(|kind| matches!(kind, wmi_vdev::Kind::Ap | wmi_vdev::Kind::Station))
+            .ok_or(Error::WrongPhase)?;
+        Ok(TxConfig {
+            target: self.target,
+            kind,
+            format: self.parameters.tx.ok_or(Error::WrongPhase)?,
+            revision: self.tx_revision,
+        })
     }
 
     /// Encode a command and reserve its exact lifecycle transition.
@@ -491,6 +543,13 @@ impl Lane {
             None
         } else if pending.expected == Expected::None {
             self.phase = pending.next;
+            if matches!(
+                pending.operation,
+                Operation::Create | Operation::Up | Operation::Down
+            ) || matches!(pending.parameter, Some(Parameter::TxEncap(_)))
+            {
+                self.tx_revision = self.serial;
+            }
             if let Some(kind) = pending.kind {
                 self.kind = Some(kind);
             }
@@ -518,6 +577,7 @@ impl Lane {
             phase: self.phase,
             kind: self.kind,
             serial: self.serial,
+            tx_revision: self.tx_revision,
             parameters: self.parameters,
             started: self.started,
             address: self.address,
@@ -593,6 +653,7 @@ impl Lane {
         if vdev != self.target.vdev {
             return Err(Error::WrongTarget);
         }
+        self.tx_revision = self.serial;
         self.phase = if matches!(completion, Completion::StartFailed(_)) {
             Phase::Faulted
         } else {
@@ -731,6 +792,10 @@ impl Registry {
             phase: lane.phase(),
             busy: lane.busy(),
         })
+    }
+
+    pub(crate) fn tx_config(&self, target: VifTarget) -> Result<TxConfig, Error> {
+        self.lane(target)?.tx_config()
     }
 
     pub(crate) fn awaiting(&self, target: VifTarget) -> Result<Option<Ticket>, Error> {

@@ -1807,6 +1807,16 @@ impl Transport {
         Ok(self.vdevs.state(target)?)
     }
 
+    /// Current firmware data configuration for this exact VDEV.
+    /// The shared MAC and RF owners must also authorize the packet.
+    ///
+    /// # Errors
+    /// Stale or unconfigured VDEV, inactive transport or regulatory policy.
+    pub fn tx_config(&self, target: VifTarget) -> Result<vdev::TxConfig, Error> {
+        self.check_management_vif(target)?;
+        Ok(self.vdevs.tx_config(target)?)
+    }
+
     /// Exact published firmware response, not an unpublished reservation.
     ///
     /// # Errors

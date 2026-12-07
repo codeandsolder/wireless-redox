@@ -486,7 +486,8 @@ impl<T> RadioOwners<T> {
         pools.routing.check_boot(boot).map_err(|_| EINVAL)?;
         let directory = cookies.directory(boot, false)?;
         // SAFETY: original platform binding retained by HIF.
-        self.device = Some(unsafe { tx_skb::Device::new(device, umac.initialized()) }?);
+        let banks = umac.tx_banks()?;
+        self.device = Some(unsafe { tx_skb::Device::new(device, umac.initialized(), banks) }?);
         self.tx = Some(boxed(|| packets::Tx::new(cookies, umac.initialized()))?);
         for index in 0u8..4 {
             let slot = usize::from(index);
@@ -1039,23 +1040,26 @@ impl<M: Copy + Send + Sync + 'static, S: Sink<tx_skb::Owner<M>>> Radio<tx_skb::O
         &self,
         input: &mut Option<tx_skb::Skb>,
         context: M,
-        policy: wireless_ath12k::tx_packet::Policy,
-        mode: wireless_ath12k::tcl::ExtensionMode,
+        config: wireless_ath12k::vdev::TxConfig,
+        metadata: wireless_ath12k::tx_bank::Packet,
     ) -> Result<tx_skb::Prepared<'_, M>> {
         let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
         let activity = self.admission.enter().map_err(|_| EBUSY)?;
-        self.device.prepare(activity, input, context, policy, mode)
+        self.device
+            .prepare(activity, input, context, config, metadata)
     }
 
     pub(crate) fn prepare_tso(
         &self,
         input: &mut Option<tx_skb::Skb>,
         context: M,
-        policy: wireless_ath12k::tx_packet::Policy,
+        config: wireless_ath12k::vdev::TxConfig,
+        metadata: wireless_ath12k::tx_bank::Packet,
     ) -> Result<tx_skb::PreparedTso<'_, M>> {
         let _group = self.pools.admission.enter().map_err(|_| EBUSY)?;
         let activity = self.admission.enter().map_err(|_| EBUSY)?;
-        self.device.prepare_tso(activity, input, context, policy)
+        self.device
+            .prepare_tso(activity, input, context, config, metadata)
     }
 
     /// Select a TCL ring only at publication. EBUSY leaves the exact

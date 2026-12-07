@@ -603,6 +603,63 @@ pub(crate) struct Runtime<'a, P: htc::Protocol> {
     pub lookup: &'a mut ce::LookupStorage,
 }
 
+impl<P: htc::Protocol> Runtime<'_, P> {
+    /// Prepare an original skb against the live firmware VDEV and immutable
+    /// boot-scoped TCL bank. The caller has reserved its shared MAC receipt
+    /// and retains its exact RF/key/sequence ownership through publication.
+    pub(crate) fn prepare_data(
+        &self,
+        target: wireless_ath12k::transport::VifTarget,
+        input: &mut Option<super::tx_skb::Skb>,
+        context: P::Metadata,
+        packet: wireless_ath12k::tx_bank::Packet,
+    ) -> Result<super::tx_skb::Prepared<'_, P::Metadata>> {
+        let config = self.controller.tx_config(target)?;
+        self.radio.prepare(input, context, config, packet)
+    }
+
+    /// The caller revalidates and arms its actual shared MAC publication
+    /// under the same serialization. A definite failure leaves the
+    /// original prepared owner for retry or rollback.
+    pub(crate) fn submit_data(
+        &self,
+        ring: u8,
+        packet: &mut super::tx_skb::Prepared<'_, P::Metadata>,
+        account: impl FnOnce(super::tx_skb::Charge<P::Metadata>, wireless_ath12k::cookie_pool::Identity),
+    ) -> Result<wireless_ath12k::cookie_pool::Identity> {
+        self.controller
+            .with_tx_config(packet.config(), || self.radio.submit(ring, packet, account))
+    }
+
+    /// Prepare one original Ethernet GSO skb as a retained aggregate.
+    pub(crate) fn prepare_data_tso(
+        &self,
+        target: wireless_ath12k::transport::VifTarget,
+        input: &mut Option<super::tx_skb::Skb>,
+        context: P::Metadata,
+        packet: wireless_ath12k::tx_bank::Packet,
+    ) -> Result<super::tx_skb::PreparedTso<'_, P::Metadata>> {
+        let config = self.controller.tx_config(target)?;
+        self.radio.prepare_tso(input, context, config, packet)
+    }
+
+    /// Publish all original TSO segments under the same VDEV and shared
+    /// MAC/RF serialization; no partial aggregate is accepted.
+    pub(crate) fn submit_data_tso(
+        &self,
+        ring: u8,
+        packet: &mut super::tx_skb::PreparedTso<'_, P::Metadata>,
+        account: impl FnOnce(
+            super::tx_skb::Charge<P::Metadata>,
+            &[wireless_ath12k::tx_owner::Submission<super::tx_skb::Owner<P::Metadata>>],
+        ),
+    ) -> Result<u32> {
+        self.controller.with_tx_config(packet.config(), || {
+            self.radio.submit_tso(ring, packet, account)
+        })
+    }
+}
+
 /// Exact original HIF has joined its callbacks and drained its
 /// device-local packet/command owners under the producer fence.
 pub(super) struct Drained<'a, P: htc::Protocol> {

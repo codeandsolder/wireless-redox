@@ -161,12 +161,15 @@ impl Policy {
         Some(Limits {
             power_half_dbm: power,
             antenna_half_dbi: gain,
-            passive: flags & NO_IR != 0
-                || radar
-                || (indoor && self.environment != Environment::Indoor),
-            initiation_forbidden: flags & NO_IR != 0
-                || (indoor && self.environment != Environment::Indoor),
-            radar,
+            access: match (
+                flags & NO_IR != 0 || (indoor && self.environment != Environment::Indoor),
+                radar,
+            ) {
+                (false, false) => Access::Active,
+                (false, true) => Access::Radar,
+                (true, false) => Access::Passive,
+                (true, true) => Access::PassiveRadar,
+            },
             modulation,
             eht: event.phy_bitmap() & (NO_EHT | NO_HE) == 0 && modulation == Modulation::He,
         })
@@ -183,8 +186,8 @@ impl Policy {
         channel.antenna_gain = channel
             .antenna_gain
             .min(u8::try_from(limits.antenna_half_dbi.min(u16::from(u8::MAX))).ok()?);
-        channel.passive |= limits.passive;
-        channel.radar |= limits.radar;
+        channel.passive |= limits.access.passive();
+        channel.radar |= limits.access.radar();
         channel.modulation = channel.modulation.min(limits.modulation);
         if channel.channel.band == Band::Ghz6 && channel.modulation != Modulation::He {
             return None;
@@ -197,6 +200,39 @@ fn covers(rule: Rule, start: u32, end: u32) -> bool {
     u32::from(rule.start_mhz) <= start && u32::from(rule.end_mhz) >= end
 }
 
+/// Independent initiating-radiation and radar restrictions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Access {
+    /// No radar or passive restriction.
+    Active,
+    /// Radar monitoring required; initiating radiation may be authorized after CAC.
+    Radar,
+    /// Initiating radiation prohibited.
+    Passive,
+    /// Both initiating radiation prohibited and radar monitoring required.
+    PassiveRadar,
+}
+
+impl Access {
+    /// Whether active scanning is prohibited.
+    #[must_use = "do not initiate a scan on restricted spectrum"]
+    pub const fn passive(self) -> bool {
+        !matches!(self, Self::Active)
+    }
+
+    /// Whether radar monitoring is required.
+    #[must_use = "retain radar restrictions for RF admission"]
+    pub const fn radar(self) -> bool {
+        matches!(self, Self::Radar | Self::PassiveRadar)
+    }
+
+    /// Whether initiation is prohibited even after radar qualification.
+    #[must_use = "reject AP initiation independently of CAC"]
+    pub const fn initiation_forbidden(self) -> bool {
+        matches!(self, Self::Passive | Self::PassiveRadar)
+    }
+}
+
 /// Most restrictive applicable firmware limits over the whole occupied band.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
@@ -204,12 +240,8 @@ pub struct Limits {
     pub power_half_dbm: i16,
     /// Maximum antenna gain in half-dBi units.
     pub antenna_half_dbi: u16,
-    /// No initiating radiation (also true for radar).
-    pub passive: bool,
-    /// Initiating radiation is prohibited independently of radar/CAC.
-    pub initiation_forbidden: bool,
-    /// Radar detection required.
-    pub radar: bool,
+    /// Exact RF access restrictions.
+    pub access: Access,
     /// Highest permitted modulation.
     pub modulation: Modulation,
     /// EHT permitted by the original firmware PHY restriction.

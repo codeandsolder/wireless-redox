@@ -55,8 +55,19 @@ pub fn profile_plan_with_link(
     profile: MemoryProfile,
     link: u16,
 ) -> Result<Plan, String> {
+    profile_plan_with_pdev(boot, endpoint, chip, profile, link, 42)
+}
+
+pub fn profile_plan_with_pdev(
+    boot: BootIdentity,
+    endpoint: Endpoint,
+    chip: Chip,
+    profile: MemoryProfile,
+    link: u16,
+    pdev: u16,
+) -> Result<Plan, String> {
     let mut startup = Startup::new(boot, endpoint);
-    for bytes in discovery_events_with_link(link)? {
+    for bytes in discovery_events_with_pdev(link, pdev)? {
         check(startup.receive(boot, endpoint, check(Message::parse(&bytes))?))?;
     }
     check(startup.plan(chip, profile, Decap::NativeWifi))
@@ -67,6 +78,10 @@ pub fn discovery_events() -> Result<[Vec<u8>; 2], String> {
 }
 
 fn discovery_events_with_link(link: u16) -> Result<[Vec<u8>; 2], String> {
+    discovery_events_with_pdev(link, 42)
+}
+
+fn discovery_events_with_pdev(link: u16, pdev: u16) -> Result<[Vec<u8>; 2], String> {
     let mut fields = [0; 32];
     fields[9] = 4;
     let base = event(
@@ -77,7 +92,7 @@ fn discovery_events_with_link(link: u16) -> Result<[Vec<u8>; 2], String> {
         ],
     );
     let mut phy = [0; 59];
-    phy[1] = (u32::from(link) << 16) | 0x002a;
+    phy[1] = (u32::from(link) << 16) | u32::from(pdev);
     phy[4] = 3;
     let ext = event(
         MessageId::SERVICE_READY_EXT,
