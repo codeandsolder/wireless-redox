@@ -624,3 +624,6 @@ fn exhaustive_wire_values_and_feature_validation() -> Test {
     );
     Ok(())
 }
+
+#[path = "smps/power.rs"]
+mod power;

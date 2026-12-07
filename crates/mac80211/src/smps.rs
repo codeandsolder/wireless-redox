@@ -6,6 +6,7 @@
 //! operating-mode revision, never an independent inventory or RF grant.
 
 mod authority;
+pub mod power;
 pub mod wire;
 
 pub use authority::{
