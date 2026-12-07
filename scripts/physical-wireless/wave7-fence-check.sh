@@ -8,6 +8,7 @@ source "$(dirname "$0")/lib.sh"
 mkdir -- "$1"
 out=$1
 printf 'incomplete\n' > "$out/status"
+# shellcheck disable=SC2119 # No remote arguments: the inventory is fixed.
 wave > "$out/inventory.txt" <<'REMOTE'
 set -eu
 dt=/sys/firmware/devicetree/base
