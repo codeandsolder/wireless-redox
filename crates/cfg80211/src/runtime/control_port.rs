@@ -362,12 +362,7 @@ impl Binding {
         })
     }
 
-    /// Borrow the exact live association's receive policy. Hardware-owned
-    /// replay engines use this after native admission; software-owned
-    /// engines use with_receive to authenticate under the same gate.
-    /// # Errors
-    /// Stale interface, peer or link, or closed port.
-    pub fn receive<'a, P: ProfileSource, K: KeyAuthority>(
+    fn live<'a, P: ProfileSource, K: KeyAuthority>(
         &'a self,
         registry: &Registry<'_, P>,
         station: &'a mlme::Station,
@@ -421,6 +416,23 @@ impl Binding {
         })
     }
 
+    /// Route an already authenticated frame from an external native
+    /// receive engine. The same live policy as the ordered software
+    /// receive path is used; the scoped policy cannot escape this call.
+    ///
+    /// # Errors
+    /// Stale interface, peer, link, or unqualified frame admission.
+    pub fn receive<P: ProfileSource, K: KeyAuthority>(
+        &self,
+        registry: &Registry<'_, P>,
+        link: &Link<'_, K>,
+        header: EthernetHeader,
+        protected: bool,
+    ) -> Result<Delivery> {
+        self.live(registry, link.station, link.peer, link.source)?
+            .deliver(header, protected)
+    }
+
     /// Revalidate the original station, link, and interface, then borrow
     /// its actual key table for one ordered receive operation. The scope
     /// cannot escape the callback or coexist with mutation of the original
@@ -437,7 +449,7 @@ impl Binding {
         source: RxLink,
         receive: impl FnOnce(&Receive<'_>, &mut Keys<K>) -> T,
     ) -> Result<T> {
-        let scope = self.receive(registry, station, peer, source)?;
+        let scope = self.live(registry, station, peer, source)?;
         Ok(receive(&scope, peer.keys_mut()))
     }
 
@@ -489,7 +501,7 @@ impl Binding {
         target: Target,
         request: ControlFrame<'a>,
     ) -> Result<Transmit<'a>> {
-        let scope = self.receive(registry, link.station, link.peer, link.source)?;
+        let scope = self.live(registry, link.station, link.peer, link.source)?;
         if target.interface != scope.interface
             || target.activation != Some(self.activation)
             || route.source() != link.source

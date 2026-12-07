@@ -653,6 +653,19 @@ fn real_association_control_port_transport_and_status() -> TestResult {
             peer: &peer,
             source,
         };
+        match checked(binding.receive(&registry, &link, frame(port::PAE_GROUP, 0x888e), false))? {
+            Delivery::Netlink(rx) if netlink => {
+                assert_eq!(rx.socket, context().socket);
+                assert!(rx.unencrypted);
+            }
+            Delivery::Ethernet(header) if !netlink => assert_eq!(header.destination, MAC),
+            _ => return Err("incorrect native receive destination".into()),
+        }
+        assert!(
+            binding
+                .receive(&registry, &link, frame(MAC, 0x0800), true)
+                .is_err()
+        );
         frontend.state.connected = true;
         send_control(&registry, &frontend, &binding, &link, &mut radio)?;
         authorized_receive(

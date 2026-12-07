@@ -342,9 +342,16 @@ impl StationOwner {
         {
             return Err(dispatch::Error::STALE);
         }
-        self.binding()?
-            .receive(registry, &self.native, peer, link.queues.source())?
-            .deliver(header, protected)
+        self.binding()?.receive(
+            registry,
+            &control::Link {
+                station: &self.native,
+                peer,
+                source: link.queues.source(),
+            },
+            header,
+            protected,
+        )
     }
 }
 
