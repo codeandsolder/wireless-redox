@@ -349,14 +349,54 @@ static CLOSE_MANAGEMENT: fn(
     wireless_mt7925::management_rx::Source,
 ) -> DResult<()> = Shared::close_management;
 #[used]
+static QUALIFY_MANAGEMENT: fn(
+    &mut Shared,
+    &Inv<'_>,
+    InterfaceId,
+    mlme::ConnectionId,
+    wireless_cfg80211::runtime::connection::ManagementProtection,
+) -> DResult<()> = Shared::qualify_management;
+#[used]
 static RECEIVE_MANAGEMENT: fn(
     &mut Shared,
     &Inv<'_>,
     wireless_mt7925::management_rx::Capture,
-    &wireless_mac80211::pmf::Admitted<'_>,
+    fn(
+        wireless_mac80211::pmf::Peer,
+        wireless_ieee80211::channel::Channel,
+    ) -> core::result::Result<
+        wireless_mac80211::pmf::Admitted<'static>,
+        wireless_mt7925::management_rx::Error,
+    >,
     &mut mlme::topology::Scratch<'_>,
     u64,
-) -> DResult<mlme::Effect> = Shared::receive_management;
+) -> core::result::Result<
+    super::mt7925_runtime_control::ingress::AcceptedManagement,
+    super::mt7925_runtime_control::ingress::Rejection,
+> = Shared::receive_management;
+type NativeAssociation = super::mt7925_association::Association<Account, Status, Arc<RxReceiver>>;
+type MgmtIngress<'a> = super::mt7925_runtime_control::ingress::Ingress<
+    'a,
+    CompositeProfile,
+    CompositeFrontend,
+    (),
+    RfPolicy,
+>;
+#[used]
+static ROUTE_MANAGEMENT: fn(
+    &MgmtIngress<'_>,
+    &NativeAssociation,
+    super::mt7925_rx::ManagementPacket,
+    &mut mlme::topology::Scratch<'_>,
+    u64,
+) -> core::result::Result<
+    super::mt7925_runtime_control::ingress::Routed,
+    super::mt7925_runtime_control::ingress::Rejected,
+> = |ingress, association, packet, scratch, now| ingress.route(association, packet, scratch, now);
+#[used]
+static ADMITTED_FRAME: fn(
+    &super::mt7925_runtime_control::ingress::Routed,
+) -> Result<(usize, usize)> = |routed| routed.with_frame(|header, body| (header.len(), body.len()));
 #[used]
 static REGISTER_PEER: fn(&mut Shared, &Inv<'_>, InterfaceId) -> DResult<()> = Shared::register_peer;
 #[used]

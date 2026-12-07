@@ -631,16 +631,20 @@ where
                     }
                     return Err(dispatch::Error::PROTOCOL);
                 }
-                let published = self.core.live(self.wiphy, |frontend, registry| {
-                    let device = (self.project)(frontend).map_err(|error| {
-                        wireless_mt7925::tx::Error::Publication(Error::from_errno(error.linux()))
-                    })?;
-                    device.data.publish_management::<P>(
-                        registry,
-                        &live,
-                        receipt,
-                        crate::mt7925::monotonic_ms(),
-                    )
+                let published = live.with_tx_publication(|producer| {
+                    self.core.live(self.wiphy, |frontend, registry| {
+                        let device = (self.project)(frontend).map_err(|error| {
+                            wireless_mt7925::tx::Error::Publication(Error::from_errno(
+                                error.linux(),
+                            ))
+                        })?;
+                        device.data.publish_management::<P>(
+                            registry,
+                            producer,
+                            receipt,
+                            crate::mt7925::monotonic_ms(),
+                        )
+                    })
                 });
                 match published {
                     Ok(Ok(1)) => Ok(()),

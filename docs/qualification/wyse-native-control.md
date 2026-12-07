@@ -69,3 +69,40 @@ and all event producers before per-WCID retirement/reuse. The complete
 scan/MLME/key/event fence remains #360; physical binding and traffic
 qualification are subsequent issues. No synthetic feature capability,
 device registration, firmware acknowledgment or physical fence is used.
+
+## Joined management ingress and ordered publication
+
+- The retained per-link integrity owner uses the original synchronous kernel
+  AES-CMAC/GMAC transform and shared BIP replay table. IGTK/BIGTK are host RX
+  keys, not firmware data keys. Install/remove correlate the native source
+  and exact key identity. The receive capture snapshots the key programming
+  revisions; scope-wide key reprogramming invalidates queued old frames.
+- The accepted connection owns the original MFP preference and one selected
+  PMF/beacon policy, qualified by the caller against the retained BSS and
+  complete association request. Required/optional MFP cannot publish
+  association TX without that selection. Pairwise protection history remains
+  sticky through key removal, failed rekey and uncertain programming.
+- Ingress::route consumes the original ManagementPacket, enters the original
+  association delivery gate, then shared Core, validates the exact connection,
+  station/link revision, channel and policy, and only then authenticates and
+  commits replay in the native key table. The returned Routed owner retains
+  the original header/body and MLME effect (without the BIP MMIE); Rejected
+  retains the exact packet and admission error for reportable PMF notices.
+  Neither executes firmware nor publishes notices inside the locks.
+- The pre-existing TX producer ordering was inverted relative to native RX.
+  Both scheduled data and management doorbells now acquire Port, station
+  operation, association delivery gate, then Core. The scoped TxPublication
+  receipt only borrows native state/registry at validation and doorbell,
+  and cannot escape its gates. Pairwise checkout/rejoin uses the same scoped
+  association producer rather than reacquiring the gate under Core.
+- Full concrete Host integration must call the ingress bridge and qualify
+  management policy before protected combined-connect RX / association TX.
+  Execute retained effects and reportable notices after leaving the gates.
+  Physical MLME, scan and per-WCID fencing still require actual MCU receipts
+  and producer joins, not synthetic completions.
+
+Qualification: 27 cfg80211 dispatch, 9 shared PMF and 10 MT7925 management
+tests pass. Actual cfg80211-free ARM64 MT7925 module links/modposts with the
+joined ingress and ordered producer instantiated; maximum stack frames
+2016/1072/1744 bytes (adapter/MT7925/shared MAC, limit 2048). This does not
+constitute on-device qualification or a runtime lockdep result.

@@ -445,7 +445,7 @@ mod lifecycle_check {
     }
 
     fn publish(live: &Live<'_>) -> core::result::Result<usize, tx::Error<Error>> {
-        live.publish_tx(&mut ())
+        live.with_tx_publication(|producer| producer.publish(&mut ()))
     }
 
     unsafe fn suspend(live: &mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> {
@@ -472,17 +472,36 @@ mod lifecycle_check {
     ) -> Option<wireless_mt7925::management_rx::Source> =
         |live, link| live.association.management_source(link);
     #[used]
-    static REVALIDATE_MANAGEMENT: fn(
+    static ADMIT_MANAGEMENT: fn(
+        &Live<'_>,
+        wireless_mt7925::management_rx::Capture,
+        &[u8],
+        wireless_mac80211::pmf::Peer,
+        wireless_ieee80211::channel::Channel,
+    )
+        -> core::result::Result<(), wireless_mt7925::management_rx::Error> =
+        |live, capture, bytes, policy, channel| {
+            live.association.with_management(capture, |admission| {
+                admission.admit(bytes, policy, channel).map(|_| ())
+            })
+        };
+    #[used]
+    static INSTALL_INTEGRITY: fn(
         &Live<'_>,
         wireless_mt7925::management_rx::Source,
-        fn(
-            wireless_mt7925::rx_admission::Link,
-            &mut wireless_mac80211::rx_security::KeyTables<'_, mt7925_association::Material>,
-        ) -> Result<()>,
-    ) -> Option<Result<()>> = |live, source, admit| {
+        u8,
+        Option<wireless_mac80211::rx_fragments::PacketNumber>,
+        super::mt7925_runtime_control::integrity::Prepared,
+    ) -> Result<wireless_mac80211::rx_security::Identity> = |live, source, index, initial, key| {
         live.association
-            .with_management(source, admit, |result| result)
+            .install_integrity(source, index, initial, key)
     };
+    #[used]
+    static REMOVE_INTEGRITY: fn(
+        &Live<'_>,
+        wireless_mt7925::management_rx::Source,
+        wireless_mac80211::rx_security::Identity,
+    ) -> Result = |live, source, identity| live.association.remove_integrity(source, identity);
     #[used]
     static ATTACH: fn(
         &Live<'_>,
@@ -563,13 +582,18 @@ mod lifecycle_check {
     ) -> core::result::Result<
         mt7925_association::Lease,
         mt7925_association::Failure,
-    > = |live, peer| live.association.take_pairwise_key(peer);
+    > = |live, peer| {
+        live.association
+            .with_producer(|producer| producer.take_pairwise_key(peer))
+    };
     #[used]
     static REFRESH_PAIRWISE: fn(
         &Live<'_>,
         &mut HardwarePeer,
-    ) -> core::result::Result<(), mt7925_association::Failure> =
-        |live, peer| live.association.refresh_tx_keys(peer);
+    ) -> core::result::Result<(), mt7925_association::Failure> = |live, peer| {
+        live.association
+            .with_producer(|producer| producer.refresh_tx_keys(peer))
+    };
     #[used]
     static RESTORE_KEY: fn(
         &Live<'_>,
@@ -697,9 +721,11 @@ mod lifecycle_check {
         now_ms: u64,
         resolve: Resolve<'a>,
     ) -> core::result::Result<usize, tx::Error<Error>> {
-        live.publish_tx(&mut scheduled::SharedBatch::new(
-            registry, rf, radio, scratch, now_ms, resolve,
-        ))
+        live.with_tx_publication(|producer| {
+            producer.publish(&mut scheduled::SharedBatch::new(
+                registry, rf, radio, scratch, now_ms, resolve,
+            ))
+        })
     }
 
     #[used]

@@ -1625,6 +1625,7 @@ fn owned_split_confirm(
 fn protected_association_message() -> TestResult<Vec<u8>> {
     message(u::NL80211_CMD_ASSOCIATE, |a| {
         index(a)?;
+        a.u32(u::NL80211_ATTR_USE_MFP, 1)?;
         a.push(u::NL80211_ATTR_MAC, &PEER)?;
         a.push(u::NL80211_ATTR_SSID, b"test")?;
         a.u32(u::NL80211_ATTR_WIPHY_FREQ, 2412)?;
@@ -1647,9 +1648,12 @@ fn protected_association_message() -> TestResult<Vec<u8>> {
 )]
 fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> TestResult {
     use wireless_cfg80211::runtime::connection::{
-        Authentication, Connection, DriverCompletion, Selection,
+        Authentication, Connection, DriverCompletion, ManagementProtection, Selection,
     };
-    use wireless_mac80211::mlme::{AuthOwner, Work, policy::Algorithm};
+    use wireless_mac80211::{
+        mlme::{AuthOwner, Work, policy::Algorithm},
+        pmf::Peer,
+    };
     let mut authority = authority()?;
     let mut registry = authority.registry();
     let target = setup(&mut registry, Role::Station)?;
@@ -1730,6 +1734,39 @@ fn runtime_retains_split_retry_and_actual_association_until_native_drain() -> Te
         .ok_or("missing association request")?
         .port_policy();
     assert!(policy.protected_data && policy.clear_control);
+    assert_eq!(connection.management_peer(&native), Err(Error::BUSY));
+    let id = connection.binding().id();
+    assert_eq!(
+        connection.qualify_management(&native, id, ManagementProtection::default()),
+        Err(Error::INVALID)
+    );
+    let selected = ManagementProtection {
+        pmf: true,
+        beacon: false,
+    };
+    checked(connection.qualify_management(&native, id, selected))?;
+    checked(connection.qualify_management(&native, id, selected))?;
+    assert_eq!(
+        connection.qualify_management(
+            &native,
+            id,
+            ManagementProtection {
+                pmf: true,
+                beacon: true
+            }
+        ),
+        Err(Error::BUSY)
+    );
+    assert_eq!(
+        connection.management_peer(&native),
+        Ok(Peer::Known {
+            associated: false,
+            pmf: true,
+            pairwise_required: false,
+            beacon_required: false,
+            encrypted_association: false,
+        })
+    );
     let mut slot = Some(connection);
     assert_eq!(
         Connection::drained(&mut slot, &mut native, prep, 9).err(),

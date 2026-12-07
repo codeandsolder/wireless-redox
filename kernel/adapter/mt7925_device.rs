@@ -310,6 +310,49 @@ where
     pub(crate) inventory: Inventory,
 }
 
+/// One native doorbell under station-operation -> association -> Core.
+/// This receipt owns no data and is consumed by the producer write.
+pub(crate) struct TxPublication<
+    'a,
+    T: Send + 'static,
+    C: Delivery<T>,
+    D: mt7925_association::Delivery,
+> {
+    context: &'a Context,
+    stations: &'a Stations<T, C>,
+    tx: &'a Tx<T, C>,
+    producer: mt7925_association::Producer<'a, T, C, D>,
+}
+
+impl<T: Send + 'static, C: Delivery<T>, D: mt7925_association::Delivery>
+    TxPublication<'_, T, C, D>
+{
+    /// Revalidate native owners and the shared batch before the doorbell.
+    #[inline(never)]
+    pub(crate) fn publish(
+        self,
+        upper: &mut impl tx::Publication<T, Error>,
+    ) -> core::result::Result<usize, tx::Error<Error>> {
+        self.producer.with_tx(|peer| {
+            self.stations.encode(|registry| {
+                if !self.context.ready_for(registry.epoch()) || !self.context.home_tx_allowed() {
+                    return Err(tx::Error::Publication(EBUSY));
+                }
+                self.tx.publish_checked(&mut AccountPublication {
+                    upper,
+                    validate_native: |owner: &Mapped<T>| {
+                        owner
+                            .authority()
+                            .ok_or(EIO)?
+                            .check(registry, self.context.regulatory(), &mut *peer)
+                            .map_err(|_| EACCES)
+                    },
+                })
+            })
+        })
+    }
+}
+
 impl<T, C, E, D, S, F> Live<'_, T, C, E, D, S, F>
 where
     T: Send + 'static,
@@ -451,31 +494,20 @@ where
             .and_then(core::convert::identity)
     }
 
-    /// Revalidate the original prepared batch while the association and
-    /// station registry remain serialized through the producer write.
-    /// A stale owner leaves the entire batch unpublished for cancellation.
+    /// Enter both native producer gates before borrowing shared Core. The
+    /// scoped receipt cannot escape these gates or reacquire them.
     #[inline(never)]
-    pub(crate) fn publish_tx(
+    pub(crate) fn with_tx_publication<R>(
         &self,
-        upper: &mut impl tx::Publication<T, Error>,
-    ) -> core::result::Result<usize, tx::Error<Error>> {
+        operation: impl for<'gate> FnOnce(TxPublication<'gate, T, C, D>) -> R,
+    ) -> R {
         self.stations.serialize_tx(|| {
-            self.association.with_tx(|peer| {
-                self.stations.encode(|registry| {
-                    if !self.context.ready_for(registry.epoch()) || !self.context.home_tx_allowed()
-                    {
-                        return Err(tx::Error::Publication(EBUSY));
-                    }
-                    self.tx.publish_checked(&mut AccountPublication {
-                        upper,
-                        validate_native: |owner: &Mapped<T>| {
-                            owner
-                                .authority()
-                                .ok_or(EIO)?
-                                .check(registry, self.context.regulatory(), &mut *peer)
-                                .map_err(|_| EACCES)
-                        },
-                    })
+            self.association.with_producer(|producer| {
+                operation(TxPublication {
+                    context: self.context,
+                    stations: self.stations,
+                    tx: self.tx,
+                    producer,
                 })
             })
         })

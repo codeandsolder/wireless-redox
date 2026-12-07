@@ -189,6 +189,12 @@ impl<A: Copy> KeyEpoch<A> {
         self.identity
     }
 
+    /// Exact programming revision within the original security scope.
+    #[must_use = "retain across deferred receive"]
+    pub const fn revision(self) -> NonZeroU64 {
+        self.epoch
+    }
+
     /// Negotiated algorithm in the captured programming epoch.
     #[must_use = "match the installed algorithm against hardware evidence"]
     pub const fn algorithm(self) -> A {
@@ -444,10 +450,16 @@ impl Proof {
     pub const fn identity(&self) -> Identity {
         self.identity
     }
+    /// Original programming revision associated with this committed proof.
+    #[must_use = "compare against the arrival-time programming revision"]
+    pub const fn revision(&self) -> NonZeroU64 {
+        self.epoch
+    }
+
     /// Compare a previously authenticated proof to a current programming
     /// epoch. No replay state is advanced or copied by this comparison.
     #[must_use = "reject deferred proofs from superseded key programming"]
-    pub fn matches_epoch(&self, epoch: KeyEpoch) -> bool {
+    pub fn matches_epoch<A: Copy>(&self, epoch: KeyEpoch<A>) -> bool {
         self.identity == epoch.identity && self.epoch == epoch.epoch
     }
     /// Authenticated replay domain for this packet or sequence.
@@ -474,6 +486,12 @@ struct Record<K, A, const D: usize> {
     tx_pn: u64,
 }
 
+#[derive(Clone, Copy)]
+enum ProgrammingHistory {
+    Never,
+    InstalledOrUncertain,
+}
+
 /// The table owns key material through firmware programming, removal
 /// and retirement.
 ///
@@ -487,6 +505,7 @@ pub struct KeyTable<K, A, const D: usize> {
     slots: [Option<Record<K, A, D>>; KEY_SLOTS],
     serial: u64,
     blocked: bool,
+    history: ProgrammingHistory,
 }
 
 impl<K, A, const D: usize> core::fmt::Debug for KeyTable<K, A, D> {
@@ -757,6 +776,7 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
             slots: [const { None }; KEY_SLOTS],
             serial: 0,
             blocked: false,
+            history: ProgrammingHistory::Never,
         }
     }
 
@@ -946,6 +966,14 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
         (record.phase == Phase::Live).then_some(record.identity)
     }
 
+    /// Whether this original security scope has ever installed (or
+    /// ambiguously installed) a key. Removing or replacing its last
+    /// key cannot reopen a management protection requirement.
+    #[must_use = "retain protection through key retirement and replacement"]
+    pub const fn has_programmed(&self) -> bool {
+        matches!(self.history, ProgrammingHistory::InstalledOrUncertain)
+    }
+
     /// Whether every programming transaction has definitively joined.
     /// Retryable or retired material does not itself block the table.
     #[must_use = "do not reopen traffic while programming is unresolved"]
@@ -1063,6 +1091,9 @@ impl<K, A: Suite, const D: usize> KeyTable<K, A, D> {
             Outcome::Rejected => Phase::Retryable,
             Outcome::Unknown => Phase::Faulted,
         };
+        if outcome != Outcome::Rejected {
+            self.history = ProgrammingHistory::InstalledOrUncertain;
+        }
         self.blocked = outcome == Outcome::Unknown;
         Ok(())
     }

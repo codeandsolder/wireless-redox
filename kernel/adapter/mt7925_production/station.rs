@@ -14,7 +14,7 @@ use wireless_cfg80211::{
     inventory::{InterfaceId, LinkId, LinkNumber, ProfileSource, Registry},
     regulatory as rf,
     runtime::{
-        connection::{Connection, DriverCompletion, Retired},
+        connection::{Connection, DriverCompletion, ManagementProtection, Retired},
         control_port::{self as control, status},
         station::{self, LinkBinding, TxLink},
     },
@@ -36,13 +36,14 @@ use wireless_mt7925::{
 
 use super::{
     genl::{Net, RequestBuffer},
-    mt7925_driver::{Frontend, Live},
+    mt7925_driver::Frontend,
     mt7925_mac::{Packet, PacketStorage},
     mt7925_netdev::scheduled::{
         self as scheduled, Account, Pending, Policy, Proofs, Retirement, TerminalPacket,
-        pump::{self, Clock, Doorbell, Link, Pick, Slot},
+        pump::{self, Clock, Doorbell, Link, NativePublication, Pick, Slot},
     },
     mt7925_production::Wake,
+    mt7925_runtime_control::ingress::{AcceptedManagement, Rejection},
     netdev::Transmit,
     production_interface::Child,
     streaming::CpuPacket,
@@ -53,7 +54,9 @@ fn management_error(error: management_rx::Error) -> dispatch::Error {
     match error {
         management_rx::Error::Stale | management_rx::Error::Channel => dispatch::Error::STALE,
         management_rx::Error::Header | management_rx::Error::Hardware => dispatch::Error::PROTOCOL,
-        management_rx::Error::Protection => dispatch::Error::PERMISSION,
+        management_rx::Error::Protection | management_rx::Error::Pmf(_) => {
+            dispatch::Error::PERMISSION
+        }
         management_rx::Error::Mlme(error) => dispatch::owners::mlme_error(error),
     }
 }
@@ -660,6 +663,16 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if owner.management_effect.is_some() {
             return Err(dispatch::Error::BUSY);
         }
+        if matches!(
+            owner.native.transmission(ticket),
+            Ok(mlme::Transmission::Association { .. })
+        ) {
+            owner
+                .connection
+                .as_ref()
+                .ok_or(dispatch::Error::STALE)?
+                .management_peer(&owner.native)?;
+        }
         let original = owner
             .native
             .request(ticket.connection())
@@ -691,13 +704,13 @@ impl<R: rf::PolicyProvider> Datapath<R> {
     }
 
     /// The same native TX ring is shared with the data pump, but management
-    /// publishes one isolated original account under Port -> Core. The
+    /// publishes one isolated original account under the ordered producer gates. The
     /// physical queue validates DMA, PID and native RF alongside this guard.
     #[inline(never)]
     pub(crate) fn publish_management<P: Frontend<Account = Account>>(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
-        live: &Live<'_, P>,
+        producer: NativePublication<'_, P>,
         receipt: management_tx::Receipt,
         now: u64,
     ) -> core::result::Result<usize, tx::Error<Error>> {
@@ -712,7 +725,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         let binding = owner
             .management_binding(registry, receipt)
             .map_err(|error| tx::Error::Publication(Error::from_errno(error.linux())))?;
-        live.publish_tx(&mut ManagementBatch {
+        producer.publish(&mut ManagementBatch {
             owner,
             binding,
             receipt,
@@ -742,6 +755,26 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(effect)
     }
 
+    /// Record the actual BSS/association negotiation for the original
+    /// connection before any protected association exchange is sent.
+    pub(crate) fn qualify_management(
+        &mut self,
+        registry: &Registry<'_, impl ProfileSource>,
+        id: InterfaceId,
+        connection: mlme::ConnectionId,
+        selected: ManagementProtection,
+    ) -> dispatch::Result<()> {
+        let owner = self.station_mut(id)?;
+        let original = owner
+            .connection
+            .as_mut()
+            .ok_or(dispatch::Error::NOT_CONNECTED)?;
+        if registry.running(id)? != original.binding().activation() {
+            return Err(dispatch::Error::STALE);
+        }
+        original.qualify_management(&owner.native, connection, selected)
+    }
+
     /// Revoke the original admission revision before native reprogramming.
     /// A delayed close cannot remove a replacement's source.
     pub(crate) fn close_management(
@@ -761,21 +794,27 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         Ok(())
     }
 
-    /// Route an admitted frame from the native association's delivery
-    /// gate. The original captured header, station/link revisions and
-    /// shared inventory must still agree. The returned effect belongs to
-    /// the actual frame owner and is executed after leaving Core.
+    /// Authenticate and transition the original shared station under
+    /// the original native delivery gate. Check the exact connection,
+    /// inventory and selected policy before the replay owner can commit.
+    /// The returned effect is executed only after both gates are released.
     #[inline(never)]
-    pub(crate) fn receive_management(
+    pub(crate) fn receive_management<'a>(
         &mut self,
         registry: &Registry<'_, impl ProfileSource>,
         capture: management_rx::Capture,
-        frame: &wireless_mac80211::pmf::Admitted<'_>,
+        admit: impl FnOnce(
+            wireless_mac80211::pmf::Peer,
+            wireless_ieee80211::channel::Channel,
+        ) -> core::result::Result<
+            wireless_mac80211::pmf::Admitted<'a>,
+            management_rx::Error,
+        >,
         scratch: &mut mlme::topology::Scratch<'_>,
         now: u64,
-    ) -> dispatch::Result<mlme::Effect> {
+    ) -> core::result::Result<AcceptedManagement, Rejection> {
         if self.faulted.is_some() {
-            return Err(dispatch::Error::BUSY);
+            return Err(dispatch::Error::BUSY.into());
         }
         let source = capture.source();
         let mut owners = self
@@ -785,14 +824,14 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             .filter(|owner| owner.physical == source.interface());
         let owner = owners.next().ok_or(dispatch::Error::STALE)?;
         if owners.next().is_some() {
-            return Err(dispatch::Error::PROTOCOL);
+            return Err(dispatch::Error::PROTOCOL.into());
         }
         let connection = owner
             .connection
             .as_ref()
             .ok_or(dispatch::Error::NOT_CONNECTED)?;
         if registry.running(owner.id)? != connection.binding().activation() {
-            return Err(dispatch::Error::STALE);
+            return Err(dispatch::Error::STALE.into());
         }
         let binding = owner
             .management
@@ -811,13 +850,35 @@ impl<R: rf::PolicyProvider> Datapath<R> {
             LinkNumber::Legacy
         };
         if registry.resolve_link(owner.id, number)?.lifetime() != rx.lifetime {
-            return Err(dispatch::Error::STALE);
+            return Err(dispatch::Error::STALE.into());
         }
+        if binding.source() != source
+            || management_rx::Binding::new(source, owner.physical, &owner.native)
+                .map_err(management_error)?
+                != binding
+        {
+            return Err(dispatch::Error::STALE.into());
+        }
+        let link = original.target.link(rx.id).ok_or(dispatch::Error::STALE)?;
+        if capture.channel() != link.channel {
+            return Err(dispatch::Error::STALE.into());
+        }
+        let policy = connection.management_peer(&owner.native)?;
+        let frame = admit(policy, link.channel).map_err(|error| Rejection::Admission {
+            interface: owner.id,
+            error,
+        })?;
         let effect = binding
-            .receive(capture, &mut owner.native, frame, scratch, now)
-            .map_err(management_error);
+            .receive(capture, &mut owner.native, &frame, scratch, now)
+            .map_err(management_error)?;
+        let accepted = AcceptedManagement {
+            interface: owner.id,
+            effect,
+            header_len: frame.wire_header.len(),
+            body_len: frame.body.len(),
+        };
         self.wake_deadline();
-        effect
+        Ok(accepted)
     }
 
     /// Join the original connection only after shared packet, status,
