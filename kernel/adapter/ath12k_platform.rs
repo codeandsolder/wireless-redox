@@ -181,7 +181,8 @@ pub(crate) struct PreparedMember {
 impl PreparedMember {
     /// SAFETY: the platform callback owns exclusive original binding and
     /// power-control serialization, retained until the complete group retires.
-    pub(crate) unsafe fn acquire(device: &Device<Bound>, boot: BootIdentity) -> Result<Self> {
+    pub(crate) unsafe fn acquire(device: &Device<Bound>, boot: BootIdentity) -> Result<KBox<Self>> {
+        let storage = KBox::new_uninit(GFP_KERNEL)?;
         let graph = Graph::discover(device)?;
         // SAFETY: exact original bound device under exclusive probe lifetime.
         let resources = unsafe { platform_resources::Prepared::acquire(device, boot) }?;
@@ -197,12 +198,12 @@ impl PreparedMember {
         let firmware =
             unsafe { remoteproc::UserPd::acquire(resources.device().clone(), boot, node.chip) }?;
         let files = wlfw_files::Files::acquire(&firmware)?;
-        Ok(Self {
+        Ok(storage.write(Self {
             graph,
             resources,
             firmware,
             files,
-        })
+        }))
     }
 
     pub(crate) fn binding(&self) -> Binding {
@@ -220,11 +221,11 @@ impl PreparedMember {
 pub(crate) struct PendingGroup {
     topology: Topology,
     assembly: Assembly,
-    members: [Option<PreparedMember>; MAX_DEVICES],
+    members: [Option<KBox<PreparedMember>>; MAX_DEVICES],
 }
 
 impl PendingGroup {
-    pub(crate) fn new(first: PreparedMember) -> Result<Self> {
+    pub(crate) fn new(first: KBox<PreparedMember>) -> Result<Self> {
         let topology = *first.graph.topology();
         let mut group = Self {
             topology,
@@ -236,7 +237,7 @@ impl PendingGroup {
     }
 
     /// Retain the exact candidate in the input slot on failed admission.
-    pub(crate) fn admit(&mut self, input: &mut Option<PreparedMember>) -> Result {
+    pub(crate) fn admit(&mut self, input: &mut Option<KBox<PreparedMember>>) -> Result {
         let member = input.as_ref().ok_or(EINVAL)?;
         if *member.graph.topology() != self.topology
             || self
@@ -255,7 +256,7 @@ impl PendingGroup {
     }
 
     /// Withdraw the original private member on an aborted binding.
-    pub(crate) fn withdraw(&mut self, binding: Binding) -> Result<PreparedMember> {
+    pub(crate) fn withdraw(&mut self, binding: Binding) -> Result<KBox<PreparedMember>> {
         let slot = self.topology.slot(binding.node).ok_or(EINVAL)?;
         self.assembly.withdraw(binding).map_err(|_| EINVAL)?;
         self.members[slot].take().ok_or(EINVAL)
@@ -296,7 +297,7 @@ impl PendingGroup {
 pub(crate) struct ReadyGroup {
     inventory: Inventory,
     resources: recovery::GroupResources,
-    members: [Option<PreparedMember>; MAX_DEVICES],
+    members: [Option<KBox<PreparedMember>>; MAX_DEVICES],
 }
 
 /// Exact original physical and firmware owners, along with a prepared HIF
@@ -313,7 +314,7 @@ pub(crate) struct PreparedDevice<C: wlfw::Control> {
 pub(crate) struct BootGroup<C: wlfw::Control> {
     pub(super) inventory: Inventory,
     pub(super) resources: recovery::GroupResources,
-    pub(super) devices: [Option<PreparedDevice<C>>; MAX_DEVICES],
+    pub(super) devices: [Option<KBox<PreparedDevice<C>>>; MAX_DEVICES],
 }
 
 impl ReadyGroup {
@@ -328,48 +329,58 @@ impl ReadyGroup {
             let Some(member) = input else {
                 continue;
             };
-            let (protocol, control) = upper(member.binding())?;
-            let PreparedMember {
-                graph,
-                resources,
-                firmware,
-                files,
-            } = member;
-            let resources = resources.share_private()?;
-            let hif = resources.with(|armed| {
-                // Owner::prepare obtains the same resource mutex; do not
-                // hold it across the call. Retain the exact device first.
-                Ok(armed.device().clone())
-            })?;
-            // SAFETY: original group binding survives every prepared owner
-            // and callbacks are not exposed at this point.
-            let bound = unsafe { hif.device().as_bound() };
-            let hif =
-                hif_start::Owner::prepare(bound, &resources, &self.resources.peers, protocol)?;
-            let qmi = Arc::new(
-                wlfw::Registration::new(
-                    resources.clone(),
-                    self.resources.memory.clone(),
-                    self.resources.wlfw.clone(),
-                    files,
-                    hif.clone(),
-                    control,
-                )?,
-                GFP_KERNEL,
-            )?;
-            *output = Some(PreparedDevice {
-                qmi,
-                hif,
-                resources,
-                firmware,
-                graph,
-            });
+            *output = Some(Self::prepare_member(member, &self.resources, &mut upper)?);
         }
         Ok(BootGroup {
             inventory: self.inventory,
             resources: self.resources,
             devices,
         })
+    }
+
+    // Move one physical member at a time; the group owns only heap handles.
+    #[inline(never)]
+    fn prepare_member<C: wlfw::Control>(
+        member: KBox<PreparedMember>,
+        group: &recovery::GroupResources,
+        upper: &mut impl FnMut(Binding) -> Result<(C::Protocol, C)>,
+    ) -> Result<KBox<PreparedDevice<C>>> {
+        let storage = KBox::new_uninit(GFP_KERNEL)?;
+        let (protocol, control) = upper(member.binding())?;
+        let PreparedMember {
+            graph,
+            resources,
+            firmware,
+            files,
+        } = KBox::into_inner(member);
+        let resources = resources.share_private()?;
+        let hif = resources.with(|armed| {
+            // Owner::prepare obtains the same resource mutex; do not
+            // hold it across the call. Retain the exact device first.
+            Ok(armed.device().clone())
+        })?;
+        // SAFETY: original group binding survives every prepared owner
+        // and callbacks are not exposed at this point.
+        let bound = unsafe { hif.device().as_bound() };
+        let hif = hif_start::Owner::prepare(bound, &resources, &group.peers, protocol)?;
+        let qmi = Arc::new(
+            wlfw::Registration::new(
+                resources.clone(),
+                group.memory.clone(),
+                group.wlfw.clone(),
+                files,
+                hif.clone(),
+                control,
+            )?,
+            GFP_KERNEL,
+        )?;
+        Ok(storage.write(PreparedDevice {
+            qmi,
+            hif,
+            resources,
+            firmware,
+            graph,
+        }))
     }
 }
 
@@ -388,6 +399,7 @@ impl<C: wlfw::Control> BootGroup<C> {
             let Some(device) = input else {
                 continue;
             };
+            let device = KBox::into_inner(device);
             let backend = platform(device.firmware.boot(), &device.resources)?;
             let qmi: Arc<dyn wlfw::Callbacks<C::Protocol>> = device.qmi;
             *output = Some(recovery::Device::new(
@@ -400,7 +412,7 @@ impl<C: wlfw::Control> BootGroup<C> {
                     hif: Some(device.hif),
                     monitor: None,
                 },
-            ));
+            )?);
         }
         let shared =
             recovery::Shared::new(&self.inventory, &mut Some(self.resources), &mut Some(upper))?;

@@ -565,7 +565,7 @@ static PLATFORM_ACQUIRE: unsafe fn(
     &kernel::device::Device<kernel::device::Bound>,
     wireless_ath12k::transport::BootIdentity,
 ) -> Result<
-    ath12k_platform::PreparedMember,
+    kernel::alloc::KBox<ath12k_platform::PreparedMember>,
     kernel::error::Error,
 > = ath12k_platform::PreparedMember::acquire;
 
