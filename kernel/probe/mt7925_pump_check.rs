@@ -123,6 +123,7 @@ use super::mt7925_production::physical::{
 struct WitnessHost {
     family: Family<Self>,
     initial: Option<Initial>,
+    scan: Option<physical::Scan<ScanQualification>>,
 }
 
 type PciFrontend = PhysicalFrontend<WitnessHost>;
@@ -139,6 +140,7 @@ unsafe impl Host for WitnessHost {
     type Events = Diagnostic;
     type Other = Diagnostic;
     type Recovery = Diagnostic;
+    type Scan = ScanQualification;
 
     fn prepare(_: &pci::Device<DeviceCore>, _: Epoch) -> Result<Self> {
         Err(ENODEV)
@@ -170,6 +172,9 @@ unsafe impl Host for WitnessHost {
     }
     fn initial(&mut self, _: &mut super::mt7925_driver::Live<'_, PciFrontend>) -> Result<Initial> {
         self.initial.take().ok_or(ENODEV)
+    }
+    fn scan(&mut self, _: &Published) -> Result<Option<physical::Scan<Self::Scan>>> {
+        Ok(self.scan.take())
     }
     fn wrap(device: KBox<MtDevice>) -> CompositeFrontend {
         CompositeFrontend::Mt(device)

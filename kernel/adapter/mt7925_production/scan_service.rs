@@ -95,6 +95,7 @@ where
     batch: Option<Batch>,
     pending: Option<InFlight>,
     faulted: bool,
+    bound: bool,
 }
 
 fn errno(error: Error) -> DError {
@@ -463,6 +464,9 @@ where
         if !proof.matches(&self.port) {
             return Err(DError::STALE);
         }
+        if !self.bound {
+            return Ok(());
+        }
         drop(self.routes.take());
         let ticket = self.core.inspect_retained(self.id, |frontend, _| {
             Ok::<_, DError>(
@@ -507,6 +511,7 @@ where
             Ok(device.scan.take())
         })??;
         drop(scan);
+        self.bound = false;
         Ok(())
     }
 }
@@ -571,7 +576,7 @@ where
             pin_init!(Self {
                 runner <- kernel::new_mutex!(Runner {
                     port, core, id, project, routes, net, publisher, qualified,
-                    timing, antennas, batch: None, pending: None, faulted: false,
+                    timing, antennas, batch: None, pending: None, faulted: false, bound: false,
                 }, "mt7925-scan-runner"),
                 gate <- kernel::new_mutex!(Gate { sealed: false, requested: false, armed: false }, "mt7925-scan-wake"),
                 work <- DelayedWork::new(
@@ -592,20 +597,35 @@ where
         channels: NonZeroUsize,
         records: NonZeroUsize,
     ) -> Result<()> {
-        let runner = this.runner.lock();
+        let mut runner = this.runner.lock();
+        if runner.bound {
+            return Err(EBUSY);
+        }
         let wake: Arc<dyn Wake> = Arc::new(this.clone(), GFP_KERNEL)?;
         let route_wake: Arc<dyn mt7925_scan::Wake> = Arc::new(this.clone(), GFP_KERNEL)?;
-        let state = ScanState::allocate(runner.id, channels, records, wake)?;
-        runner.routes.attach_wake(route_wake)?;
-        runner
+        let mut state = Some(ScanState::allocate(runner.id, channels, records, wake)?);
+        runner.routes.attach_wake(route_wake.clone())?;
+        let result = runner
             .core
             .preparing(runner.id, |frontend| {
-                (runner.project)(frontend)?
-                    .install_scan(state)
-                    .map_err(|(error, _)| error)
+                let device = (runner.project)(frontend)?;
+                match device.install_scan(state.take().ok_or(DError::STALE)?) {
+                    Ok(()) => Ok(()),
+                    Err((error, original)) => {
+                        state = Some(original);
+                        Err(error)
+                    }
+                }
             })
-            .and_then(core::convert::identity)
-            .map_err(kernel_error)
+            .and_then(core::convert::identity);
+        if result.is_err() {
+            runner.routes.detach_private_wake(&route_wake);
+        } else {
+            runner.bound = true;
+        }
+        // No original allocation or callback Arc is destroyed under Core.
+        drop(state);
+        result.map_err(kernel_error)
     }
 
     /// Close all actual wake ingress, then synchronously join queued work

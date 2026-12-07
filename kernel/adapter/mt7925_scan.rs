@@ -717,6 +717,22 @@ impl Routes {
         Ok(())
     }
 
+    /// Undo only this worker's private wake attachment. Never clear a
+    /// different producer or revoke a route which has reached hardware.
+    pub(super) fn detach_private_wake(&self, wake: &Arc<dyn Wake>) {
+        let retired = {
+            let mut state = self.state.lock();
+            if state.route.is_none()
+                && state.wake.as_ref().is_some_and(|old| Arc::ptr_eq(old, wake))
+            {
+                state.wake.take()
+            } else {
+                None
+            }
+        };
+        drop(retired);
+    }
+
     /// The native event dispatcher observed the exact current terminal
     /// record. Early completion can wake the worker before command ACK.
     pub(super) fn terminal(&self, ticket: Ticket) {

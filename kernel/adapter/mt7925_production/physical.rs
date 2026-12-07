@@ -15,7 +15,7 @@ use wireless_cfg80211::{
 };
 use wireless_mt7925::session::Epoch;
 
-use super::{DResult, Data, Device, Publication, Tx};
+use super::{DResult, Data, Device, Publication, Tx, scan_service};
 use crate::{
     genl::{Net, Publisher, RequestBuffer},
     mt7925::ReceiveSink,
@@ -67,6 +67,14 @@ type Rx<H> = Receiver<
     NativeTx<H>,
     <H as Host>::Management,
 >;
+type NativeScan<H> = scan_service::ScanService<
+    Physical<H>,
+    <H as Host>::Profile,
+    <H as Host>::Composite,
+    <H as Host>::Global,
+    StatusSink<H>,
+    <H as Host>::Scan,
+>;
 type NativePublication<H> = Publication<
     Physical<H>,
     <H as Host>::Profile,
@@ -86,6 +94,14 @@ pub(crate) struct Family<H: Host> {
 }
 
 pub(crate) use super::boot::Initial;
+
+/// Qualified scan inputs from the board/firmware owner. Absence means
+/// the PHY must not advertise or accept scan commands.
+pub(crate) struct Scan<Q> {
+    pub(crate) qualification: Q,
+    pub(crate) timing: scan_service::Timing,
+    pub(crate) records: core::num::NonZeroUsize,
+}
 
 /// Module composition boundary. The physical entry implements the common
 /// PCI transaction exactly once; the actual module supplies its board
@@ -114,6 +130,7 @@ pub(crate) unsafe trait Host: Sized + Send + 'static {
     type Events: mt7925_cqm::Observer + Send + 'static;
     type Other: ReceiveSink + Send + 'static;
     type Recovery: mt7925_service::Recovery;
+    type Scan: scan_service::Qualification<Physical<Self>>;
 
     fn prepare(pdev: &pci::Device<DeviceCore>, epoch: Epoch) -> Result<Self>;
     fn limits(&self) -> mt7925_device::Limits;
@@ -126,6 +143,7 @@ pub(crate) unsafe trait Host: Sized + Send + 'static {
     ) -> Result<(Self::Events, [Self::Other; 2])>;
     fn family(&self) -> Result<Family<Self>>;
     fn initial(&mut self, live: &mut Live<'_, Physical<Self>>) -> Result<Initial>;
+    fn scan(&mut self, profile: &Published) -> Result<Option<Scan<Self::Scan>>>;
     fn wrap(device: KBox<NativeDevice<Self>>) -> Self::Composite;
     fn project(frontend: &mut Self::Composite) -> DResult<&mut NativeDevice<Self>>;
     fn project_ref(frontend: &Self::Composite) -> DResult<&NativeDevice<Self>>;
@@ -207,6 +225,7 @@ pub(crate) struct Physical<H: Host> {
     status: Status<H>,
     rx: Arc<Rx<H>>,
     publication: Option<NativePublication<H>>,
+    scan: Option<Arc<NativeScan<H>>>,
     closed: bool,
     retired: bool,
 }
@@ -227,6 +246,8 @@ impl<H: Host> Physical<H> {
             pump_budget,
         } = initial;
         let net = Net::initial()?;
+        let hardware = profile.hardware();
+        let scan = self.host.scan(&profile)?;
         let mut device = NativeDevice::<H>::allocate(
             profile.clone(),
             port.clone(),
@@ -240,7 +261,7 @@ impl<H: Host> Physical<H> {
         let publication = NativePublication::<H>::reserve(
             &family.core,
             port.clone(),
-            net,
+            net.clone(),
             profile,
             H::wrap(device),
             H::project,
@@ -280,6 +301,24 @@ impl<H: Host> Physical<H> {
                 endpoint::<H>,
             ))
             .map_err(errno)?;
+        if let Some(scan) = scan {
+            let count = hardware.bands().map(|band| band.channels().count()).sum();
+            let channels = core::num::NonZeroUsize::new(count).ok_or(EINVAL)?;
+            let service = NativeScan::<H>::allocate(
+                family.core.clone(),
+                port.clone(),
+                id,
+                H::project,
+                net,
+                family.publisher,
+                scan.qualification,
+                scan.timing,
+                hardware.antenna_mask(),
+            )?;
+            // Retain the actual owner before attempting any fallible binding.
+            self.scan = Some(service);
+            NativeScan::<H>::bind(self.scan.as_ref().ok_or(ENODEV)?, channels, scan.records)?;
+        }
         self.host.bind(&family, id, &port)?;
         // SAFETY: the original data/status/admin and host control
         // callbacks are now bound to the exact private owner; Host
@@ -298,6 +337,9 @@ impl<H: Host> Physical<H> {
         // independent management producers before releasing the binding
         // they might still need to join their accepted work.
         self.rx.close_join().map_err(errno)?;
+        if let Some(scan) = &self.scan {
+            scan.seal_join().map_err(errno)?;
+        }
         self.host.close()?;
         if let Some(publication) = &mut self.publication {
             publication.close()?;
@@ -315,6 +357,10 @@ impl<H: Host> Physical<H> {
         // Deferred and RX owners still must be joined.
         self.close_native()?;
         terminal::Deferred::seal_join(&self.status)?;
+        if let Some(scan) = &self.scan {
+            scan.retired(retired).map_err(errno)?;
+        }
+        drop(self.scan.take());
         self.host.retired(retired)?;
         self.sink.detach().map_err(errno)?;
         if let Some(publication) = &mut self.publication {
@@ -351,6 +397,7 @@ unsafe impl<H: Host> Frontend for Physical<H> {
             status,
             rx,
             publication: None,
+            scan: None,
             closed: false,
             retired: false,
         })
