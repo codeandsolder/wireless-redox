@@ -2,8 +2,8 @@
 use core::num::{NonZeroU32, NonZeroU64};
 use wireless_ath12k::{
     mgmt_tx::{
-        COMMAND_BYTES, Completion, Error, Frequency, Intent, LinkSelection, MapError, Mapping,
-        Request, Slot, Status, Table,
+        COMMAND_BYTES, Completion, Error, Frequency, Intent, LinkSelection, Mapped, Mapping,
+        Prefix, Request, Slot, Status, Table,
     },
     transport::{BootIdentity, Radio, VifTarget},
     wmi::{Header, Message, MessageId, Tag},
@@ -152,87 +152,57 @@ fn command_prefix_padding_dma_extent_and_mlo_tlvs_are_exact() -> TestResult {
     Ok(())
 }
 
+fn mapped(bytes: Vec<u8>) -> Result<Mapped<Vec<u8>>, String> {
+    let prefix = check(Prefix::new(&bytes))?;
+    let mapping = mapping(&bytes)?;
+    check(Mapped::new(prefix, mapping, bytes))
+}
+
 #[test]
-fn queue_mapping_and_publication_keep_one_original_owner() -> TestResult {
+fn mapped_packet_prefix_and_reservation_keep_one_original_owner() -> TestResult {
     let mut slots = [Slot::vacant(), Slot::vacant()];
     let mut table = check(Table::new(RADIO, &mut slots))?;
-    let first = check(table.reserve(INTENT, frame(29)))?;
+    let first = check(table.reserve(INTENT, mapped(frame(29))?))?;
     let second = check(table.reserve(
         Intent {
             no_ack: true,
             ..INTENT
         },
-        frame(99),
+        mapped(frame(99))?,
     ))?;
     assert_eq!(table.pending(), 2);
-    let err = table.reserve(INTENT, frame(40)).err().ok_or("full")?;
-    assert_eq!(err.reason, Error::Exhausted);
-    assert_eq!(err.owner.len(), 40);
-    let first = table
-        .publish(first)
+    let err = table
+        .reserve(INTENT, mapped(frame(40))?)
         .err()
-        .ok_or("unmapped publication")?
-        .reservation;
+        .ok_or("full")?;
+    assert_eq!(err.reason, Error::Exhausted);
+    assert_eq!(err.owner.into_owner().len(), 40);
     assert_eq!(
         table
             .complete(BOOT, event(first.identity().descriptor, 0))
             .err(),
         Some(Error::NotPublished)
     );
-    assert_eq!(
-        table.map(&first, |_| Err::<Mapping, _>("map error")),
-        Err(MapError::Mapping("map error"))
-    );
-    assert_eq!(table.pending(), 2);
-    check(table.map(&first, |bytes| mapping(bytes)))?;
-    assert_eq!(
-        table.map(&first, |_| Err::<Mapping, _>("must not remap")),
-        Err(MapError::State(Error::AlreadyMapped))
-    );
-    check(table.map(&second, |bytes| mapping(bytes)))?;
     let mut output = [0; COMMAND_BYTES];
-    check(table.encode(&first, Vec::as_slice, &mut output))?;
+    check(table.encode(&first, &mut output))?;
     assert_eq!(output[44..73], frame(29));
-    let identity = check(table.publish(first))?;
-    let second = check(table.publish(second))?;
-    assert_eq!(
-        table
-            .complete(
-                BootIdentity {
-                    generation: NonZeroU64::MAX,
-                    ..BOOT
-                },
-                event(identity.descriptor, 0)
-            )
-            .err(),
-        Some(Error::WrongRadio)
-    );
-    assert_eq!(
-        table
-            .complete(
-                BOOT,
-                Completion {
-                    firmware_pdev: 8,
-                    ..event(identity.descriptor, 0)
-                }
-            )
-            .err(),
-        Some(Error::WrongRadio)
-    );
-    let retired = check(table.complete(BOOT, event(second.descriptor, 0)))?;
-    assert_eq!(retired.owner, frame(99));
-    assert_eq!(retired.status, Status::NoAckTransmitted);
-    assert_eq!(retired.mapping, Some(mapping(&retired.owner)?));
-    assert_eq!(table.pending(), 1);
-    let retired = check(table.complete(BOOT, event(identity.descriptor, 0)))?;
-    assert_eq!(retired.identity, identity);
-    assert_eq!(retired.status, Status::Acked { rssi: -42 });
+    assert!(table.has_vif(TARGET));
+    let retired = check(table.cancel(first))?;
     assert_eq!(retired.owner, frame(29));
-    assert_eq!(
-        table.complete(BOOT, event(identity.descriptor, 0)).err(),
-        Some(Error::NotPublished)
-    );
+    assert_eq!(retired.mapping, mapping(&retired.owner)?);
+    let retired = check(table.cancel(second))?;
+    assert_eq!(retired.owner, frame(99));
+    assert!(!table.has_vif(TARGET));
     assert_eq!(table.pending(), 0);
+    let wrong = Mapped::new(
+        check(Prefix::new(&frame(26)))?,
+        mapping(&frame(27))?,
+        frame(27),
+    )
+    .err()
+    .ok_or("wrong extent")?;
+    assert_eq!(wrong.reason, Error::Extent);
+    assert_eq!(wrong.owner.len(), 27);
     Ok(())
 }
 
@@ -240,13 +210,12 @@ fn queue_mapping_and_publication_keep_one_original_owner() -> TestResult {
 fn cancellation_and_quiesced_drain_retain_mapping_and_incarnation() -> TestResult {
     let mut slots = [Slot::vacant(), Slot::vacant(), Slot::vacant()];
     let mut table = check(Table::new(RADIO, &mut slots))?;
-    let first = check(table.reserve(INTENT, frame(26)))?;
-    check(table.map(&first, |bytes| mapping(bytes)))?;
+    let first = check(table.reserve(INTENT, mapped(frame(26))?))?;
     let retired = check(table.cancel(first))?;
     assert_eq!(retired.status, Status::Cancelled);
-    assert_eq!(retired.mapping, Some(mapping(&retired.owner)?));
-    let first = check(table.reserve(INTENT, frame(32)))?;
-    let second = check(table.reserve(INTENT, frame(64)))?;
+    assert_eq!(retired.mapping, mapping(&retired.owner)?);
+    let _first = check(table.reserve(INTENT, mapped(frame(32))?))?;
+    let _second = check(table.reserve(INTENT, mapped(frame(64))?))?;
     let _third = check(table.reserve(
         Intent {
             target: VifTarget {
@@ -255,33 +224,22 @@ fn cancellation_and_quiesced_drain_retain_mapping_and_incarnation() -> TestResul
             },
             ..INTENT
         },
-        frame(128),
+        mapped(frame(128))?,
     ))?;
-    check(table.map(&first, |bytes| mapping(bytes)))?;
-    check(table.map(&second, |bytes| mapping(bytes)))?;
-    let id = check(table.publish(first))?;
-    let _second = check(table.publish(second))?;
-    // A real terminal firmware error is still a DMA retirement.
-    assert_eq!(
-        check(table.complete(BOOT, event(id.descriptor, 19)))?.status,
-        Status::Failed {
-            firmware_status: 19
-        }
-    );
-    assert_eq!(table.pending(), 2);
+    assert_eq!(table.pending(), 3);
     let mut drained = Vec::new();
     let recovery = check(quiescence::fenced(BOOT))?;
     let proof = recovery.quiesced().ok_or("missing fence")?;
     check(table.drain_quiesced(proof, |owner| drained.push(owner)))?;
-    assert_eq!(drained.len(), 2);
+    assert_eq!(drained.len(), 3);
     assert!(drained.iter().all(|p| p.status == Status::Reset));
     assert!(
         drained
             .iter()
-            .any(|p| p.owner.len() == 64 && p.mapping.is_some())
+            .any(|p| p.owner.len() == 64 && p.mapping.bytes() == 64)
     );
     assert!(drained.iter().any(|p| p.owner.len() == 128
-        && p.mapping.is_none()
+        && p.mapping.bytes() == 128
         && p.identity.target.incarnation == NonZeroU64::MAX));
     Ok(())
 }

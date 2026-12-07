@@ -42,6 +42,7 @@ fn direct_irq(device: &DeviceRef, name: &kernel::str::CStr) -> Result<NonZeroU32
     NonZeroU32::new(u32::try_from(irq).map_err(|_| EINVAL)?).ok_or(EINVAL)
 }
 
+#[inline(never)]
 fn direct(device: &DeviceRef) -> Result<Routing> {
     let mut ce = [None; PIPE_COUNT];
     for (index, name) in [
@@ -88,21 +89,25 @@ impl Drop for Domain {
     }
 }
 
+#[inline(never)]
 fn hybrid(device: &DeviceRef) -> Result<(Domain, Routing)> {
-    let mut raw = [RawVector::default(); HYBRID_COUNT];
+    let mut raw = KBox::new([RawVector::default(); HYBRID_COUNT], GFP_KERNEL)?;
     // SAFETY: platform device is exclusively bound; output covers count.
     kernel::error::to_result(unsafe {
         wireless_redox_msi_allocate(device.raw().cast(), raw.as_mut_ptr(), HYBRID_COUNT as u32)
     })?;
     let domain = Domain(device.clone());
-    let mut vectors = [Vector {
-        irq: NonZeroU32::MIN,
-        message: Msi {
-            address: 0,
-            data: 0,
-        },
-    }; HYBRID_COUNT];
-    for (vector, raw) in vectors.iter_mut().zip(raw) {
+    let mut vectors = KBox::new(
+        [Vector {
+            irq: NonZeroU32::MIN,
+            message: Msi {
+                address: 0,
+                data: 0,
+            },
+        }; HYBRID_COUNT],
+        GFP_KERNEL,
+    )?;
+    for (vector, raw) in vectors.iter_mut().zip(raw.iter().copied()) {
         *vector = Vector {
             irq: NonZeroU32::new(raw.irq).ok_or(EINVAL)?,
             message: Msi {

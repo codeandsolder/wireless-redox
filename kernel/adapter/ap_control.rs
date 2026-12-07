@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Process-context AP transaction over the original RF and MAC owners.
+//! The caller serializes the shared registry, RF grant, link and this
+//! transaction through each advance. Ingress callbacks queue receipts;
+//! they never acquire the process locks or wait for firmware here.
+
+use core::borrow::Borrow;
+use kernel::prelude::*;
+use wireless_ath12k::{
+    ap_control::{self, Step, TemplateSource, Transaction},
+    htc_ingress,
+    transport::{self, RetirementError},
+    vdev::{Command, Receipt, Ticket},
+    wmi_vdev::{Start, StartProfile},
+};
+use wireless_cfg80211::{
+    dispatch,
+    inventory::{Physical, ProfileSource, Registry},
+    regulatory::{self as rf, Grant, PolicyProvider},
+    runtime::ap::Binding,
+};
+use wireless_mac80211::ap::{
+    BeaconTemplate,
+    lifecycle::{ApLink, Retained, Ticket as SharedTicket},
+};
+
+use super::{hif_start::Runtime, htc, monitor_control::now_ms, regulatory_control};
+
+const RESPONSE_MS: u64 = 5_000;
+const RETRY_MS: u64 = 10;
+
+/// Heap-backed immutable bytes retained by the shared AP link.
+#[derive(Debug)]
+pub(crate) struct TemplateBytes {
+    head: KVVec<u8>,
+    tail: KVVec<u8>,
+}
+
+impl TemplateBytes {
+    pub(crate) fn new(frame: BeaconTemplate<'_>) -> Result<Self> {
+        let mut head = KVVec::new();
+        let mut tail = KVVec::new();
+        head.extend_from_slice(frame.head(), GFP_KERNEL)?;
+        tail.extend_from_slice(frame.tail(), GFP_KERNEL)?;
+        Ok(Self { head, tail })
+    }
+}
+
+impl TemplateSource for TemplateBytes {
+    fn beacon(&self) -> core::result::Result<BeaconTemplate<'_>, wireless_mac80211::ap::Error> {
+        BeaconTemplate::new(&self.head, &self.tail)
+    }
+}
+
+/// The live authorities borrowed under the owning frontend serialization.
+pub(crate) struct Authority<'a, 'i, 'r, I, R> {
+    pub registry: &'a Registry<'i, I>,
+    pub rf: &'a mut rf::Owner<'r, R>,
+    pub firmware: &'a regulatory_control::Owner,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Progress {
+    Again,
+    Wait { retry_ms: u64 },
+    Response { deadline_ms: u64 },
+    Drain,
+    Complete,
+}
+
+pub(crate) enum Failure {
+    Kernel(Error),
+    State(ap_control::Error),
+    Dispatch(dispatch::Error),
+    Prepare(htc::PrepareError),
+    Publish(htc::PublishError),
+    Ingress(htc_ingress::Error),
+    Retirement(transport::Error),
+    Timeout(Ticket),
+}
+
+impl core::fmt::Debug for Failure {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Kernel(error) => formatter.debug_tuple("Kernel").field(error).finish(),
+            Self::State(error) => formatter.debug_tuple("State").field(error).finish(),
+            Self::Dispatch(error) => formatter.debug_tuple("Dispatch").field(error).finish(),
+            Self::Prepare(error) => formatter.debug_tuple("Prepare").field(error).finish(),
+            Self::Publish(error) => formatter.debug_tuple("Publish").field(error).finish(),
+            Self::Ingress(error) => formatter.debug_tuple("Ingress").field(error).finish(),
+            Self::Retirement(error) => formatter.debug_tuple("Retirement").field(error).finish(),
+            Self::Timeout(error) => formatter.debug_tuple("Timeout").field(error).finish(),
+        }
+    }
+}
+
+fn retry() -> Progress {
+    Progress::Wait {
+        retry_ms: now_ms().saturating_add(RETRY_MS),
+    }
+}
+
+/// Retain until shared operation completion or fenced group recovery.
+#[must_use = "retain through the original AP transaction"]
+pub(crate) struct Owner {
+    binding: Binding,
+    physical: Physical,
+    provision: super::data_vdev::Binding,
+    transaction: Transaction,
+    mapped: Option<htc::Pending>,
+    unmapped: Option<RetirementError>,
+    profile: Option<StartProfile>,
+    deadline: Option<u64>,
+}
+
+impl Owner {
+    pub(crate) fn new<C, T>(
+        binding: Binding,
+        provision: super::data_vdev::Binding,
+        link: &ApLink<C, T>,
+        ticket: SharedTicket,
+    ) -> core::result::Result<KBox<Self>, Failure> {
+        if binding.native() != link.identity()
+            || binding.inventory() != provision.link()
+            || provision.role() != wireless_cfg80211::inventory::capability::Role::Ap
+        {
+            return Err(Failure::State(ap_control::Error::Stale));
+        }
+        let transaction =
+            Transaction::new(provision.target(), link, ticket).map_err(Failure::State)?;
+        KBox::new(
+            Self {
+                binding,
+                physical: provision.physical(),
+                provision,
+                transaction,
+                mapped: None,
+                unmapped: None,
+                profile: None,
+                deadline: None,
+            },
+            GFP_KERNEL,
+        )
+        .map_err(|error| Failure::Kernel(error.into()))
+    }
+
+    fn check_boot<P: htc::Protocol>(
+        &self,
+        runtime: &Runtime<'_, P>,
+    ) -> core::result::Result<(), Failure> {
+        if runtime.controller.boot() != self.transaction.target().radio.boot {
+            return Err(Failure::Kernel(EINVAL));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn qualify<P: htc::Protocol, I: ProfileSource, R: PolicyProvider, C: Borrow<Grant>, T>(
+        &self,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        link: &ApLink<C, T>,
+    ) -> core::result::Result<Option<StartProfile>, Failure> {
+        if !matches!(
+            self.transaction.step(),
+            Step::Start | Step::Beacon | Step::Up
+        ) && !(self.transaction.step() == Step::Complete
+            && self.transaction.operation() != wireless_mac80211::ap::lifecycle::Operation::Stop)
+        {
+            return Ok(None);
+        }
+        if runtime
+            .controller
+            .radio_ready()
+            .map_err(Failure::Ingress)?
+            .map(|ready| ready.radio())
+            != Some(self.transaction.target().radio)
+        {
+            return Err(Failure::Kernel(EINVAL));
+        }
+        self.provision
+            .configured(runtime, authority.registry)
+            .map_err(Failure::Kernel)?;
+        let grant = self
+            .binding
+            .validate(authority.registry, authority.rf, link, now_ms())
+            .map_err(Failure::Dispatch)?;
+        if grant.context.id.radio() != self.physical {
+            return Err(Failure::Kernel(EINVAL));
+        }
+        let profile = authority
+            .firmware
+            .ap_tuning(runtime, grant)
+            .map_err(Failure::Kernel)?
+            .profile;
+        if self.transaction.step() != Step::Start
+            && runtime
+                .controller
+                .vdev_started(self.transaction.target())
+                .map_err(Failure::Prepare)?
+                != Some(profile)
+        {
+            return Err(Failure::Kernel(EINVAL));
+        }
+        Ok(Some(profile))
+    }
+
+    fn cancel_unmapped<P: htc::Protocol>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+    ) -> core::result::Result<(), Failure> {
+        if let Some(retirement) = self.unmapped.take() {
+            match runtime.controller.cancel_unmapped(retirement.reservation) {
+                Ok(_) => {}
+                Err(error) => {
+                    let reason = error.reason;
+                    self.unmapped = Some(error);
+                    return Err(Failure::Retirement(reason));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn prepare<P: htc::Protocol, C, T: TemplateSource>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        link: &ApLink<C, T>,
+        mut start: Option<Start<'_>>,
+        tim: &[u8],
+        scratch: &mut [u8],
+        profile: Option<StartProfile>,
+    ) -> core::result::Result<Progress, Failure> {
+        if self.transaction.step() == Step::Start {
+            let start = start.as_mut().ok_or(Failure::Kernel(EINVAL))?;
+            let profile = profile.ok_or(Failure::Kernel(EINVAL))?;
+            start.channel = profile.channel;
+            start.streams = profile.streams;
+            start.he_ops = profile.he_ops;
+            start.cac_duration_ms = profile.cac_duration_ms;
+            start.regdomain = profile.regdomain;
+            start.punct_bitmap = profile.punct_bitmap;
+            if start.mbssid.flags != 1 || start.mbssid.transmitting_vdev != 0 {
+                return Err(Failure::State(ap_control::Error::Unsupported));
+            }
+        }
+        let command = self
+            .transaction
+            .command(link, start, tim)
+            .map_err(Failure::State)?;
+        let result = match command {
+            Command::Beacon(template) => runtime.controller.prepare_beacon(template, scratch),
+            other => runtime.controller.prepare_vdev(other),
+        };
+        match result {
+            Ok(pending) => {
+                self.mapped = Some(pending);
+                self.profile = profile;
+                let Some(htc::Ticket::Vdev(ticket)) =
+                    self.mapped.as_ref().and_then(htc::Pending::ticket)
+                else {
+                    return Err(Failure::Kernel(EINVAL));
+                };
+                self.transaction.prepared(ticket).map_err(Failure::State)?;
+                Ok(Progress::Again)
+            }
+            Err(htc::PrepareError::Mapping {
+                reason, retirement, ..
+            }) => {
+                self.unmapped = retirement;
+                Err(Failure::Kernel(reason))
+            }
+            Err(htc::PrepareError::Ingress(htc_ingress::Error::Transport(
+                transport::Error::NoCredits { .. }
+                | transport::Error::DependentPeers
+                | transport::Error::ManagementTx(wireless_ath12k::mgmt_tx::Error::PendingVif)
+                | transport::Error::Vdev(wireless_ath12k::vdev::Error::Busy),
+            ))) => Ok(retry()),
+            Err(error) => Err(Failure::Prepare(error)),
+        }
+    }
+
+    fn publish<P: htc::Protocol, C, T>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        link: &mut ApLink<C, T>,
+        profile: Option<StartProfile>,
+    ) -> core::result::Result<Progress, Failure> {
+        if profile != self.profile {
+            return Err(Failure::Kernel(EINVAL));
+        }
+        let pending = self.mapped.as_mut().ok_or(Failure::Kernel(EINVAL))?;
+        let Some(htc::Ticket::Vdev(ticket)) = pending.ticket() else {
+            return Err(Failure::Kernel(EINVAL));
+        };
+        if !runtime
+            .controller
+            .publish(runtime.hif, pending)
+            .map_err(Failure::Publish)?
+        {
+            return Ok(retry());
+        }
+        // The serialized shared ticket and original reservation cannot
+        // change across the doorbell. A failure here requires recovery.
+        self.transaction
+            .published(link, ticket)
+            .map_err(Failure::State)?;
+        self.mapped = None;
+        self.deadline = self
+            .transaction
+            .awaiting()
+            .map(|_| now_ms().saturating_add(RESPONSE_MS));
+        Ok(Progress::Again)
+    }
+
+    /// Drive exactly one dependent operation without waiting under a lock.
+    /// All RF-producing steps revalidate the original grant and programmed
+    /// firmware profile, including when a mapped command is retried.
+    pub(crate) fn advance<
+        P: htc::Protocol,
+        I: ProfileSource,
+        R: PolicyProvider,
+        C: Borrow<Grant>,
+        T: TemplateSource,
+    >(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        link: &mut ApLink<C, T>,
+        start: Option<Start<'_>>,
+        tim: &[u8],
+        scratch: &mut [u8],
+    ) -> core::result::Result<Progress, Failure> {
+        self.check_boot(runtime)?;
+        self.transaction.validate(link).map_err(Failure::State)?;
+        if self.unmapped.is_some() {
+            self.cancel_unmapped(runtime)?;
+            return Ok(Progress::Again);
+        }
+        if let Some(ticket) = self.transaction.awaiting() {
+            let deadline = self.deadline.ok_or(Failure::Kernel(EINVAL))?;
+            if now_ms() < deadline {
+                return Ok(Progress::Response {
+                    deadline_ms: deadline,
+                });
+            }
+            if runtime
+                .controller
+                .vdev_timeout_if_pending(ticket)
+                .map_err(Failure::Ingress)?
+            {
+                return Err(Failure::Timeout(ticket));
+            }
+            // Ingress won the race. Only its queued exact receipt can
+            // progress the transaction; the frontend must never lose it.
+            return Ok(retry());
+        }
+        match self.transaction.step() {
+            Step::Drain => return Ok(Progress::Drain),
+            Step::Complete => return Ok(Progress::Complete),
+            Step::Faulted => return Err(Failure::State(ap_control::Error::Firmware)),
+            _ => {}
+        }
+        let profile = self.qualify(runtime, authority, link)?;
+        if self.mapped.is_some() {
+            self.publish(runtime, link, profile)
+        } else {
+            self.prepare(runtime, link, start, tim, scratch, profile)
+        }
+    }
+
+    /// Deliver the original ordered receipt from process-context ingress.
+    pub(crate) fn receive(&mut self, receipt: Receipt) -> core::result::Result<(), Failure> {
+        self.transaction.receive(receipt).map_err(Failure::State)?;
+        self.deadline = None;
+        Ok(())
+    }
+
+    /// # Safety
+    /// All original host peer, packet and beacon producers are stopped and
+    /// drained. A firmware stop acknowledgement alone is not sufficient.
+    pub(crate) unsafe fn drained(&mut self) -> core::result::Result<(), Failure> {
+        self.transaction.drained().map_err(Failure::State)
+    }
+
+    pub(crate) fn complete<
+        P: htc::Protocol,
+        I: ProfileSource,
+        R: PolicyProvider,
+        C: Borrow<Grant>,
+        T,
+    >(
+        &self,
+        runtime: &Runtime<'_, P>,
+        authority: &mut Authority<'_, '_, '_, I, R>,
+        link: &mut ApLink<C, T>,
+    ) -> core::result::Result<Retained<C, T>, Failure> {
+        self.check_boot(runtime)?;
+        if self.transaction.step() != Step::Complete {
+            return Err(Failure::State(ap_control::Error::Busy));
+        }
+        self.qualify(runtime, authority, link)?;
+        self.transaction.complete(link).map_err(Failure::State)
+    }
+
+    /// Cancel retained unpublished work. If a hardware command has already
+    /// become visible, the shared operation faults and retains its owners;
+    /// the frontend must schedule whole-group recovery.
+    pub(crate) fn abort<P: htc::Protocol, C, T>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        link: &mut ApLink<C, T>,
+    ) -> core::result::Result<Retained<C, T>, Failure> {
+        self.check_boot(runtime)?;
+        self.cancel_unmapped(runtime)?;
+        if let Some(pending) = self.mapped.as_mut() {
+            let Some(htc::Ticket::Vdev(ticket)) = pending.ticket() else {
+                return Err(Failure::Kernel(EINVAL));
+            };
+            runtime
+                .controller
+                .cancel(pending)
+                .map_err(Failure::Publish)?;
+            self.transaction.cancelled(ticket).map_err(Failure::State)?;
+            self.mapped = None;
+        }
+        self.transaction.fail(link).map_err(Failure::State)
+    }
+}

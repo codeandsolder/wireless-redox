@@ -249,6 +249,13 @@ impl<C, T> ApLink<C, T> {
         self.phase
     }
 
+    /// Exact pending operation and whether its transport has accepted it.
+    /// Drivers use this to validate a mapped command before publishing it.
+    #[must_use = "correlate hardware publication with the original operation"]
+    pub fn pending_operation(&self) -> Option<(Ticket, bool)> {
+        self.pending.map(|ticket| (ticket, self.published))
+    }
+
     /// Configured role.
     #[must_use = "the returned role is not otherwise used"]
     pub const fn role(&self) -> Role {

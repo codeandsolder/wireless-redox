@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use super::{
+    Backend, HTC_PIPE, PIPE, STALE, buffer, check, initialize, publish_vdev_start,
+    regulatory_fixture, vdev_create, vdev_runtime, wmi_fixture,
+};
+use core::num::{NonZeroU32, NonZeroU64};
+use wireless_ath12k::{
+    ce_owner::{self, IoError, OwnerSlot, Tx},
+    htc::Endpoint,
+    mgmt_tx::{
+        self, Completion, Frequency, Intent, LinkSelection, Mapped, Mapping, Prefix, Slot, Status,
+        Table,
+    },
+    transport::{self, ControlPhase, Inbound, Transport, VifTarget},
+    wmi::{MessageId, Tag},
+    wmi_mgmt,
+};
+
+fn runtime() -> Result<(Transport, Endpoint, VifTarget), String> {
+    let (mut transport, endpoint) = vdev_runtime()?;
+    let vif = check(transport.allocate_vdev())?;
+    let create = check(transport.prepare_vdev(vdev_create(vif), None))?;
+    let reservation = create.into_reservation();
+    let credits = reservation.credits();
+    check(transport.published(reservation, None))?;
+    regulatory_fixture::credits(&mut transport, endpoint, credits)?;
+    publish_vdev_start(&mut transport, vif, endpoint)?;
+    Ok((transport, endpoint, vif))
+}
+
+fn action() -> [u8; 100] {
+    let mut frame = [0x42; 100];
+    frame[0] = 0xd0;
+    frame[1] = 0;
+    frame[22] = 0;
+    frame[23] = 0;
+    frame[4..10].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
+    frame[10..16].copy_from_slice(&[2, 6, 7, 8, 9, 10]);
+    frame[16..22].copy_from_slice(&[2, 6, 7, 8, 9, 10]);
+    frame[24] = 4;
+    frame[25] = 9;
+    frame
+}
+
+fn mapped(owner: u32) -> Result<Mapped<u32>, String> {
+    check(Mapped::new(
+        check(Prefix::new(&action()))?,
+        check(Mapping::new(
+            NonZeroU64::new(0x1234_5678).ok_or("address")?,
+            100,
+        ))?,
+        owner,
+    ))
+}
+
+const fn intent(target: VifTarget) -> Intent {
+    Intent {
+        target,
+        frequency: Frequency::Current,
+        link: LinkSelection::Explicit,
+        no_ack: false,
+    }
+}
+
+fn completion(endpoint: Endpoint, id: mgmt_tx::Identity, status: u32) -> Result<Vec<u8>, String> {
+    let mut bytes = MessageId::MGMT_TX_COMPLETE.get().to_le_bytes().to_vec();
+    bytes.extend_from_slice(&(u32::from(Tag::MGMT_TX_COMPLETE.0) << 16 | 0x14).to_le_bytes());
+    for word in [
+        u32::from(id.descriptor),
+        status,
+        id.target.radio.firmware_pdev,
+        7,
+        (-47i32).cast_unsigned(),
+    ] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    wmi_fixture::htc_event(endpoint, &bytes)
+}
+
+fn decoded(event: Inbound<'_>) -> Result<Completion, String> {
+    match event {
+        Inbound::ManagementTx { completion, .. } => Ok(completion),
+        _ => Err("expected typed management TX completion".into()),
+    }
+}
+
+fn assert_terminal<S: AsRef<[Slot<u32>]> + AsMut<[Slot<u32>]>>(
+    table: &mut Table<u32, S>,
+    id: mgmt_tx::Identity,
+    notice: Completion,
+) -> Result<(), String> {
+    let vif = id.target;
+    assert_eq!(table.pending(), 1);
+    assert_eq!(
+        table.complete(STALE.boot, notice).err(),
+        Some(mgmt_tx::Error::WrongRadio)
+    );
+    assert_eq!(
+        table
+            .complete(
+                PIPE.boot,
+                Completion {
+                    firmware_pdev: notice.firmware_pdev.wrapping_add(1),
+                    ..notice
+                }
+            )
+            .err(),
+        Some(mgmt_tx::Error::WrongRadio)
+    );
+    let retired = check(table.complete(PIPE.boot, notice))?;
+    assert_eq!(
+        (retired.owner, retired.identity, retired.status),
+        (11, id, Status::Acked { rssi: -47 })
+    );
+    assert_eq!(retired.mapping.bytes(), 100);
+    assert_eq!(
+        table.complete(PIPE.boot, notice).err(),
+        Some(mgmt_tx::Error::NotPublished)
+    );
+    assert!(!table.has_vif(vif));
+    Ok(())
+}
+
+#[test]
+fn management_command_and_original_mpdu_publish_together() -> Result<(), String> {
+    let (mut transport, endpoint, vif) = runtime()?;
+    let mut storage = [Slot::vacant(), Slot::vacant()];
+    let mut table = check(Table::new(vif.radio, &mut storage))?;
+    let packet = check(table.reserve(intent(vif), mapped(11)?))?;
+    let mut scratch = [0; mgmt_tx::COMMAND_BYTES];
+    assert_eq!(
+        transport
+            .prepare(endpoint, &MessageId::MGMT_TX.get().to_le_bytes())
+            .err(),
+        Some(transport::Error::ControlState)
+    );
+    let frame = check(transport.prepare_management(&mut table, &packet, &mut scratch))?;
+    let id = frame.ticket();
+    assert_eq!(packet.identity(), id);
+    assert_eq!(&scratch[44..108], &action()[..64]);
+    assert_eq!(
+        transport
+            .prepare_management(&mut table, &packet, &mut scratch)
+            .err(),
+        Some(transport::Error::ManagementTx(
+            mgmt_tx::Error::CommandReserved
+        ))
+    );
+    assert_eq!(
+        transport.management_timeout(&table, id),
+        Err(transport::Error::ManagementTx(mgmt_tx::Error::NotPublished))
+    );
+    let event = completion(endpoint, id, 0)?;
+    let notice = decoded(check(transport.receive(PIPE.boot, 2, &event, None))?)?;
+    assert_eq!(
+        table.complete(PIPE.boot, notice).err(),
+        Some(mgmt_tx::Error::NotPublished)
+    );
+    let bytes = check(u16::try_from(frame.bytes() + 8))?;
+    let failure = transport
+        .published(frame.into_reservation(), None)
+        .err()
+        .ok_or("raw publication")?;
+    assert_eq!(failure.reason, transport::Error::InvalidReservation);
+    let credits = failure.reservation.credits();
+    let mut send = Some(ce_owner::HtcSend {
+        buffer: buffer(22, bytes)?.ok_or("command")?,
+        reservation: failure.reservation,
+    });
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut ring = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        backend.clone(),
+        &mut slots,
+    ))))?;
+    assert_eq!(
+        ring.submit_htc(
+            HTC_PIPE,
+            &mut transport,
+            core::slice::from_mut(&mut send),
+            None
+        ),
+        Err(IoError::Owner(ce_owner::Error::Transport(
+            transport::Error::InvalidReservation
+        )))
+    );
+    backend.fail(true);
+    assert_eq!(
+        ring.submit_management(HTC_PIPE, &mut transport, &mut send, None, &mut table),
+        Err(IoError::Io("write"))
+    );
+    assert_eq!(
+        table.complete(PIPE.boot, notice).err(),
+        Some(mgmt_tx::Error::NotPublished)
+    );
+    assert!(send.is_some());
+    backend.fail(false);
+    assert_eq!(
+        check(ring.submit_management(HTC_PIPE, &mut transport, &mut send, None, &mut table))?,
+        1
+    );
+    check(table.check_published(id))?;
+    assert!(send.is_none());
+    assert!(table.has_vif(vif));
+    backend.remote(4);
+    check(ring.refresh(HTC_PIPE))?;
+    assert_eq!(
+        check(ring.complete(HTC_PIPE))?
+            .ok_or("command completion")?
+            .into_owner(),
+        22
+    );
+    regulatory_fixture::credits(&mut transport, endpoint, credits)?;
+    assert_terminal(&mut table, id, notice)
+}
+
+#[test]
+fn management_revocation_timeout_and_fenced_retirement() -> Result<(), String> {
+    let (mut transport, endpoint, vif) = runtime()?;
+    let mut storage = [Slot::vacant(), Slot::vacant(), Slot::vacant()];
+    let mut table = check(Table::new(vif.radio, &mut storage))?;
+    let mut scratch = [0; mgmt_tx::COMMAND_BYTES];
+    let wrong = check(table.reserve(
+        Intent {
+            frequency: Frequency::RemainOnChannel(NonZeroU32::new(5180).ok_or("frequency")?),
+            ..intent(vif)
+        },
+        mapped(1)?,
+    ))?;
+    assert_eq!(
+        transport
+            .prepare_management(&mut table, &wrong, &mut scratch)
+            .err(),
+        Some(transport::Error::ManagementTx(mgmt_tx::Error::Routing))
+    );
+    assert_eq!(check(table.cancel(wrong))?.owner, 1);
+    let packet = check(table.reserve(intent(vif), mapped(2)?))?;
+    let frame = check(transport.prepare_management(&mut table, &packet, &mut scratch))?;
+    let bytes = check(u16::try_from(frame.bytes() + 8))?;
+    let mut send = Some(ce_owner::HtcSend {
+        buffer: buffer(22, bytes)?.ok_or("command")?,
+        reservation: frame.into_reservation(),
+    });
+    let backend = Backend::default();
+    let mut slots = core::array::from_fn::<_, 4, _>(|_| OwnerSlot::default());
+    let mut ring = check(Tx::new(&mut Some((
+        initialize(HTC_PIPE)?.tx.ok_or("source")?,
+        backend,
+        &mut slots,
+    ))))?;
+    check(transport.revoke_regulatory(None))?;
+    assert_eq!(
+        ring.submit_management(HTC_PIPE, &mut transport, &mut send, None, &mut table),
+        Err(IoError::Owner(ce_owner::Error::Transport(
+            transport::Error::RegulatoryState(wireless_ath12k::regulatory::Error::NotProgrammed)
+        )))
+    );
+    let send = send.take().ok_or("retained command")?;
+    let credits = send.reservation.credits();
+    check(transport.cancel(send.reservation, None))?;
+    assert_eq!(check(table.cancel(packet))?.owner, 2);
+    assert_eq!(transport.reserved(endpoint), 0);
+    assert!(credits > 0);
+    // New boot fixture: timeout never releases the original mapped MPDU.
+    let (mut transport, _, vif) = runtime()?;
+    let mut storage = [Slot::vacant()];
+    let mut table = check(Table::new(vif.radio, &mut storage))?;
+    let packet = check(table.reserve(intent(vif), mapped(3)?))?;
+    let frame = check(transport.prepare_management(&mut table, &packet, &mut scratch))?;
+    let id = frame.ticket();
+    let bytes = check(u16::try_from(frame.bytes() + 8))?;
+    let mut send = Some(ce_owner::HtcSend {
+        buffer: buffer(33, bytes)?.ok_or("command")?,
+        reservation: frame.into_reservation(),
+    });
+    assert_eq!(
+        check(ring.submit_management(HTC_PIPE, &mut transport, &mut send, None, &mut table))?,
+        1
+    );
+    check(transport.management_timeout(&table, id))?;
+    assert_eq!(transport.control_phase(), ControlPhase::Faulted);
+    assert_eq!(table.pending(), 1);
+    let recovery = check(super::quiescence::fenced(PIPE.boot))?;
+    let proof = recovery.quiesced().ok_or("fence")?;
+    let mut retired = Vec::new();
+    check(table.drain_quiesced(proof, |owner| retired.push(owner)))?;
+    assert_eq!(retired.len(), 1);
+    assert_eq!((retired[0].owner, retired[0].status), (3, Status::Reset));
+    Ok(())
+}
+
+fn rx(endpoint: Endpoint, pdev: u32, status: u32, frame: &[u8]) -> Result<Vec<u8>, String> {
+    let mut payload = MessageId::MGMT_RX.get().to_le_bytes().to_vec();
+    payload.extend_from_slice(&(u32::from(Tag::MGMT_RX_HEADER.0) << 16 | 0x44).to_le_bytes());
+    let length = check(u32::try_from(frame.len()))?;
+    for word in [
+        36,
+        40,
+        6000,
+        11,
+        length,
+        status,
+        1,
+        2,
+        3,
+        4,
+        0,
+        (-40i32).cast_unsigned(),
+        15,
+        1,
+        2,
+        pdev,
+        5180,
+    ] {
+        payload.extend_from_slice(&word.to_le_bytes());
+    }
+    payload.extend_from_slice(
+        &(u32::from(Tag::ARRAY_BYTE.0) << 16 | length.next_multiple_of(4)).to_le_bytes(),
+    );
+    payload.extend_from_slice(frame);
+    payload.resize(
+        payload.len() + (frame.len().next_multiple_of(4) - frame.len()),
+        0,
+    );
+    wmi_fixture::htc_event(endpoint, &payload)
+}
+
+#[test]
+fn management_rx_routes_exact_unadmitted_frame_and_status() -> Result<(), String> {
+    let (mut transport, endpoint, vif) = runtime()?;
+    let frame = action();
+    let bytes = rx(endpoint, vif.radio.firmware_pdev, 0x10, &frame)?;
+    let event = check(transport.receive(PIPE.boot, 2, &bytes, None))?;
+    let Inbound::ManagementRx {
+        radio, received, ..
+    } = event
+    else {
+        return Err("wrong event".into());
+    };
+    assert_eq!(radio, vif.radio);
+    assert_eq!(received.bytes(), &frame);
+    assert_eq!(
+        received.bytes(),
+        &bytes[8 + received.offset()..8 + received.offset() + frame.len()]
+    );
+    assert!(received.metadata().status.michael_failed());
+    assert_eq!(
+        transport.receive(
+            PIPE.boot,
+            2,
+            &rx(endpoint, vif.radio.firmware_pdev, 1, &frame)?,
+            None
+        ),
+        Err(transport::Error::ManagementRx(
+            wmi_mgmt::Error::ReceiveStatus
+        ))
+    );
+    assert_eq!(
+        transport.receive(
+            PIPE.boot,
+            2,
+            &rx(endpoint, vif.radio.firmware_pdev.wrapping_add(1), 0, &frame)?,
+            None
+        ),
+        Err(transport::Error::ManagementRx(wmi_mgmt::Error::WrongRadio))
+    );
+    let mut data = frame;
+    data[0] = 0x08;
+    assert_eq!(
+        transport.receive(
+            PIPE.boot,
+            2,
+            &rx(endpoint, vif.radio.firmware_pdev, 0, &data)?,
+            None
+        ),
+        Err(transport::Error::ManagementRx(
+            wmi_mgmt::Error::InvalidFrame
+        ))
+    );
+    Ok(())
+}

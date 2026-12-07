@@ -298,13 +298,23 @@ impl<H: Handler> Core<H> {
         packets: &mut [Option<HtcSend<streaming::Tx>>],
         peers: Option<&mut wireless_ath12k::peer::Registry<'_>>,
     ) -> Result<(u32, Option<Schedule>), RingError> {
+        self.submit_inner(identity, |tx| {
+            tx.submit_htc(identity, transport, packets, peers)
+        })
+    }
+
+    fn submit_inner(
+        &self,
+        identity: Identity,
+        submit: impl FnOnce(&mut ce::Tx) -> Result<u32, RingError>,
+    ) -> Result<(u32, Option<Schedule>), RingError> {
         let pipe = self.pipe(identity)?;
         let mut state = pipe.state.lock();
         if !self.active() {
             return Err(ce_owner::Error::Inactive.into());
         }
         let tx = state.owners.tx.as_mut().ok_or(ce_owner::Error::WrongPipe)?;
-        let count = tx.submit_htc(identity, transport, packets, peers)?;
+        let count = submit(tx)?;
         let poll = if count != 0
             && HOST[usize::from(identity.pipe)].flags & ce_profile::DISABLE_INTERRUPT != 0
         {
@@ -766,7 +776,32 @@ impl<H: Handler> Hif<H> {
         packets: &mut [Option<HtcSend<streaming::Tx>>],
         peers: Option<&mut wireless_ath12k::peer::Registry<'_>>,
     ) -> Result<u32, RingError> {
-        let (published, schedule) = self.core.submit(identity, transport, packets, peers)?;
+        let result = self.core.submit(identity, transport, packets, peers)?;
+        Ok(self.schedule_submission(identity, result))
+    }
+
+    /// Publish the HTC command and original independent MPDU at one doorbell.
+    pub(crate) fn submit_management<
+        M,
+        S: AsRef<[wireless_ath12k::mgmt_tx::Slot<M>]> + AsMut<[wireless_ath12k::mgmt_tx::Slot<M>]>,
+    >(
+        &self,
+        identity: Identity,
+        transport: &mut Transport,
+        packet: &mut Option<HtcSend<streaming::Tx>>,
+        table: &mut wireless_ath12k::mgmt_tx::Table<M, S>,
+    ) -> Result<u32, RingError> {
+        let result = self.core.submit_inner(identity, |tx| {
+            tx.submit_management(identity, transport, packet, None, table)
+        })?;
+        Ok(self.schedule_submission(identity, result))
+    }
+
+    fn schedule_submission(
+        &self,
+        identity: Identity,
+        (published, schedule): (u32, Option<Schedule>),
+    ) -> u32 {
         if let Some(schedule) = schedule
             && let Err(reason) = self.irqs.poll_reporter().request(identity, schedule)
         {
@@ -774,7 +809,7 @@ impl<H: Handler> Hif<H> {
             // that would let the caller retry or refund the sent packet.
             self.core.fault(Some(identity), Fault::Irq(reason));
         }
-        Ok(published)
+        published
     }
 
     /// Close all new ring/packet admission before masking physical IRQs.

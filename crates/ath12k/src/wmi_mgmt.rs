@@ -15,7 +15,7 @@ use crate::{
 use wireless_ieee80211::{
     channel::Channel,
     discovery::{self, Observation},
-    frame::Frame,
+    frame::{Frame, FrameType},
     management::Header,
 };
 use wireless_mac80211::{
@@ -139,10 +139,11 @@ impl From<pmf::Error> for Error {
 }
 
 /// Complete WMI event. Frame bytes exclude TLV padding.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Received<'a> {
     metadata: Metadata,
     bytes: &'a [u8],
+    offset: usize,
 }
 
 impl<'a> Received<'a> {
@@ -198,7 +199,16 @@ impl<'a> Received<'a> {
             .ok_or(Error::MissingFrame)?
             .get(..usize::try_from(length).map_err(|_| Error::InvalidExtent)?)
             .ok_or(Error::InvalidExtent)?;
-        Frame::parse(bytes).map_err(|_| Error::InvalidFrame)?;
+        let parsed = Frame::parse(bytes).map_err(|_| Error::InvalidFrame)?;
+        if parsed.control().frame_type() != FrameType::Management {
+            return Err(Error::InvalidFrame);
+        }
+        let offset = bytes
+            .as_ptr()
+            .addr()
+            .checked_sub(message.tlvs.bytes().as_ptr().addr())
+            .and_then(|offset| offset.checked_add(4))
+            .ok_or(Error::InvalidExtent)?;
         Ok(Self {
             metadata: Metadata {
                 channel,
@@ -215,7 +225,14 @@ impl<'a> Received<'a> {
                 frequency,
             },
             bytes,
+            offset,
         })
+    }
+
+    /// Exact offset of the management MPDU within the original WMI payload.
+    #[must_use = "retain the original validated frame extent"]
+    pub const fn offset(&self) -> usize {
+        self.offset
     }
 
     /// Original decoded firmware receive metadata.

@@ -89,7 +89,7 @@ struct State {
     regulatory: regulatory_control::Owner,
     device: Option<Device>,
     phase: Interface,
-    session: Option<Owner>,
+    session: Option<KBox<Owner>>,
     joined: bool,
     wake: Option<NonZeroU64>,
 }

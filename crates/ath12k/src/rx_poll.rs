@@ -235,7 +235,6 @@ impl Debt {
 }
 
 use crate::{
-    cookie::ConversionPage,
     dp_poll::{InvalidRx, RxRecord},
     rx_compact::Metadata,
     rx_msdu::{self, Assembler, Packet, Progress},
@@ -321,7 +320,7 @@ fn reject<I: Io>(
 /// or overflowing debt; the transferred owner is then recycled.
 pub fn process<I: Io>(
     budget: &mut Budget,
-    group: &Group<impl AsRef<[ConversionPage]>>,
+    group: &Group<impl crate::cookie::DirectoryHandle>,
     assembler: &mut Assembler<I::Packet, impl rx_msdu::Storage<I::Packet>>,
     records: &mut [Option<RxRecord>],
     io: &mut I,

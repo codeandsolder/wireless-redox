@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::NonZeroU64;
 use wireless_ath12k::{
-    transport::BootIdentity,
-    wmi_key::{Action, Cipher, Command, Completion, Error, Kind, Lane, Target},
+    transport::{BootIdentity, Radio},
+    wmi_key::{Action, Cipher, Command, Completion, Disposition, Error, Kind, Lane, Target},
 };
 use wireless_mac80211::rx_security::BipAlgorithm;
 use wireless_mac80211::{
@@ -109,7 +109,10 @@ fn completion_validates_message_tlv_and_target() -> Result<(), Error> {
 fn untagged_completion_never_reuses_timed_out_lane() -> Result<(), String> {
     let mut keys = Keys::new(SCOPE, false);
     let op = operation(&mut keys)?;
-    let mut lane = Lane::new(BOOT, 0);
+    let mut lane = Lane::new(Radio {
+        boot: BOOT,
+        firmware_pdev: 0,
+    });
     let ticket = lane.reserve(TARGET, op).map_err(|e| format!("{e:?}"))?;
     assert_eq!(lane.reserve(TARGET, op), Err(Error::Busy));
     assert_eq!(
@@ -122,7 +125,10 @@ fn untagged_completion_never_reuses_timed_out_lane() -> Result<(), String> {
         ),
         Err(Error::WrongOperation)
     );
-    assert_eq!(lane.cancel(ticket), Ok(op));
+    let cancelled = lane.cancel(ticket).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(cancelled.ticket(), ticket);
+    assert_eq!(cancelled.ticket().operation(), op);
+    assert_eq!(cancelled.disposition(), Disposition::Cancelled);
     let next = lane.reserve(TARGET, op).map_err(|e| format!("{e:?}"))?;
     assert_ne!(ticket, next);
     assert_eq!(lane.publish(ticket), Err(Error::WrongOperation));
@@ -151,7 +157,10 @@ fn untagged_completion_never_reuses_timed_out_lane() -> Result<(), String> {
         ),
         Err(Error::WrongBoot)
     );
-    assert_eq!(lane.timeout(next), Ok(op));
+    let timed_out = lane.timeout(next).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(timed_out.ticket(), next);
+    assert_eq!(timed_out.outcome(), Some(Outcome::Unknown));
+    assert_eq!(timed_out.disposition(), Disposition::TimedOut);
     assert_eq!(lane.reserve(TARGET, op), Err(Error::Poisoned));
     assert_eq!(
         lane.complete(
@@ -173,33 +182,40 @@ fn untagged_completion_never_reuses_timed_out_lane() -> Result<(), String> {
 fn completion_returns_operation_without_publishing_key() -> Result<(), String> {
     let mut keys = Keys::new(SCOPE, false);
     let op = operation(&mut keys)?;
-    let mut lane = Lane::new(BOOT, 0);
+    let mut lane = Lane::new(Radio {
+        boot: BOOT,
+        firmware_pdev: 0,
+    });
     let ticket = lane.reserve(TARGET, op).map_err(|e| format!("{e:?}"))?;
     lane.publish(ticket).map_err(|e| format!("{e:?}"))?;
-    assert_eq!(
-        lane.complete(
+    let completed = lane
+        .complete(
             BOOT,
             Completion {
                 target: TARGET,
-                status: 0
-            }
-        ),
-        Ok((op, Outcome::Accepted))
-    );
+                status: 0,
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(completed.ticket(), ticket);
+    assert_eq!(completed.ticket().operation(), op);
+    assert_eq!(completed.outcome(), Some(Outcome::Accepted));
     assert_eq!(keys.live(0), None);
     assert_eq!(keys.phase(op.identity()), Ok(Phase::Installing));
     let ticket = lane.reserve(TARGET, op).map_err(|e| format!("{e:?}"))?;
     lane.publish(ticket).map_err(|e| format!("{e:?}"))?;
-    assert_eq!(
-        lane.complete(
+    let failed = lane
+        .complete(
             BOOT,
             Completion {
                 target: TARGET,
-                status: 7
-            }
-        ),
-        Ok((op, Outcome::Unknown))
-    );
+                status: 7,
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(failed.ticket(), ticket);
+    assert_eq!(failed.disposition(), Disposition::Completed(7));
+    assert_eq!(failed.outcome(), Some(Outcome::Unknown));
     assert_eq!(lane.reserve(TARGET, op), Err(Error::Poisoned));
     Ok(())
 }

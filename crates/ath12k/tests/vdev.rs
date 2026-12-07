@@ -84,6 +84,21 @@ const STARTED: Started = Started {
     max_allowed_tx_power: 24,
 };
 
+fn install_beacon(lane: &mut Lane, buffer: &mut [u8]) -> Result<(), Error> {
+    use wireless_ath12k::wmi_beacon::Template;
+    use wireless_mac80211::ap::BeaconTemplate;
+    let mut head = [0; 36];
+    head[0] = 0x80;
+    head[4..10].fill(255);
+    head[10..16].copy_from_slice(&ADDRESS);
+    head[16..22].copy_from_slice(&ADDRESS);
+    head[32] = 100;
+    let frame = BeaconTemplate::new(&head, &[]).map_err(|_| Error::BeaconRequired)?;
+    let template = Template::new(TARGET, frame, &[5, 4, 0, 2, 0, 0])?;
+    let beacon = lane.prepare(Command::Beacon(template), buffer)?;
+    lane.publish(beacon.ticket)
+}
+
 #[test]
 fn wire_geometry_and_padding() -> Result<(), wmi_vdev::Error> {
     let mut buffer = [0xaa; 248];
@@ -260,6 +275,7 @@ fn lifetime_cancel_publish_correlate_and_delete() -> Result<(), Error> {
         Completion::Started(STARTED)
     );
     assert_eq!(lane.phase(), Phase::Started);
+    install_beacon(&mut lane, &mut buffer)?;
     let up = lane.prepare(Command::Up(UP), &mut buffer)?;
     lane.publish(up.ticket)?;
     assert_eq!(lane.phase(), Phase::Up);
@@ -344,6 +360,7 @@ fn monitor_stop_before_down_and_refresh_up() -> Result<(), Error> {
     let start = lane.prepare(Command::Start(START), &mut buffer)?;
     lane.publish(start.ticket)?;
     lane.receive(BOOT, Event::Started(STARTED))?;
+    install_beacon(&mut lane, &mut buffer)?;
     for _ in 0..2 {
         let up = lane.prepare(Command::Up(UP), &mut buffer)?;
         lane.publish(up.ticket)?;
@@ -377,6 +394,7 @@ fn acknowledged_start_profile_is_not_a_prepared_or_published_intent() -> Result<
     assert_eq!(lane.started(), None);
     lane.receive(BOOT, Event::Started(STARTED))?;
     assert_eq!(lane.started(), Some(START.profile()));
+    install_beacon(&mut lane, &mut buffer)?;
     let up = lane.prepare(Command::Up(UP), &mut buffer)?;
     lane.publish(up.ticket)?;
     let changed = Start {

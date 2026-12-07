@@ -119,7 +119,9 @@ fn invalid_ppe_does_not_overrun_or_publish_a_partial_element() -> Result<(), Str
 #[test]
 fn monitor_tuning_selects_actual_generation_and_clamps_firmware_power() -> Result<(), String> {
     use wireless_ath12k::{
-        monitor_channel::Request, regulatory_policy::Limits, wmi_regulatory::Modulation,
+        monitor_channel::Request,
+        regulatory_policy::{Access, Limits},
+        wmi_regulatory::Modulation,
     };
     use wireless_ieee80211::channel::Channel;
     let caps = inventory(0, true)?;
@@ -140,8 +142,7 @@ fn monitor_tuning_selects_actual_generation_and_clamps_firmware_power() -> Resul
     let limits = Limits {
         power_half_dbm: 39,
         antenna_half_dbi: 9,
-        passive: true,
-        radar: true,
+        access: Access::Radar,
         modulation: Modulation::He,
         eht: true,
     };

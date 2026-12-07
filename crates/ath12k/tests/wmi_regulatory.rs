@@ -340,7 +340,21 @@ fn regulatory_policy_covers_every_subchannel_and_intersects_overlapping_limits()
         .ok_or(Error::Rule)?;
     assert_eq!(limits.power_half_dbm, 40);
     assert_eq!(limits.antenna_half_dbi, 4);
-    assert!(limits.radar && limits.passive && limits.eht);
+    assert!(limits.access.radar() && limits.access.passive() && limits.eht);
+    assert!(limits.access.initiation_forbidden());
+    // Radar alone requires CAC, not a permanent ban on initiation.
+    fixed[13] = 2;
+    let radar_bytes = event(&fixed, &rules[..10]);
+    let radar_limits = Policy::MONITOR
+        .limits(
+            Event::parse(Message::parse(&radar_bytes)?)?,
+            Band::Ghz5,
+            5210,
+            80,
+        )
+        .ok_or(Error::Rule)?;
+    assert!(radar_limits.access.radar() && radar_limits.access.passive());
+    assert!(!radar_limits.access.initiation_forbidden());
     assert!(
         Policy::MONITOR
             .limits(parsed, Band::Ghz5, 5250, 160)
@@ -422,7 +436,7 @@ fn regulatory_policy_keeps_all_nine_6ghz_power_classes_independent() -> Result<(
             limits.power_half_dbm,
             30 + 2 * i16::try_from(index).map_err(|_| Error::Rule)?
         );
-        assert!(limits.eht && !limits.passive);
+        assert!(limits.eht && !limits.access.passive());
         let narrow = policy
             .limits(parsed, Band::Ghz6, 5955, 20)
             .ok_or(Error::Rule)?;
