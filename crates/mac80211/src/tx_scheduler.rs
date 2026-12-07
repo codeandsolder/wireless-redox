@@ -16,6 +16,8 @@ mod policy;
 mod sequence;
 mod storage;
 
+mod classify;
+pub use classify::{PriorityInput, QosMap};
 pub use policy::{Ac, Limits, Policy, Priority, Wmm, effective_deficit, estimate_us};
 pub use sequence::{SequenceAssignment, SequenceEvidence, SequenceRange, SequenceSource};
 pub use storage::{

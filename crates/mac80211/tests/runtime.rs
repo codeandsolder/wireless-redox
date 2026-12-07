@@ -606,6 +606,103 @@ fn external_hardware_key_authority_has_no_second_key_table() -> Test {
     Ok(())
 }
 
+#[test]
+fn exact_link_queues_classify_control_and_drain_partial_registration() -> Test {
+    use wireless_mac80211::{
+        runtime::tx::queues::{LINK_QUEUES, LinkQueues},
+        tx_scheduler::{PriorityInput, Wmm},
+    };
+    let mut radio = radio()?;
+    let (mut sta, id, link, prep) = station(1, Security::Controlled)?;
+    let mut peer: TestPeer = check(radio.register(
+        &sta,
+        id,
+        POLICY,
+        KeyOwner::Hardware,
+        [runtime::SequenceSource::Device; 16],
+    ))?;
+    associate(&mut sta, id, link, prep)?;
+    let mut queues = check(LinkQueues::new(
+        &peer,
+        &sta,
+        0,
+        true,
+        vec![None; LINK_QUEUES],
+    ))?;
+    assert!(!queues.ready());
+    assert_eq!(
+        queues.select(false, PriorityInput::Default, Wmm::default(), None),
+        Err(Error::Admission)
+    );
+    check(queues.populate(&mut radio, &peer, &sta))?;
+    check(queues.populate(&mut radio, &peer, &sta))?;
+    assert!(queues.ready());
+    let voice = check(queues.select(false, PriorityInput::Dscp(46), Wmm::default(), None))?;
+    assert_eq!(voice.traffic(), Traffic::Data(Tid::new(6).ok_or("tid")?));
+    let control = check(queues.select(true, PriorityInput::Dscp(0), Wmm::default(), None))?;
+    assert_eq!(
+        control.traffic(),
+        Traffic::ControlPort(Some(Tid::NETWORK_CONTROL))
+    );
+    let downgraded = check(queues.select(
+        true,
+        PriorityInput::Default,
+        Wmm {
+            admission_required: 0xc0,
+            ..Wmm::default()
+        },
+        None,
+    ))?;
+    assert_eq!(downgraded.traffic(), Traffic::ControlPort(Tid::new(5)));
+    assert!(queues.contains(control));
+    check(enqueue(&mut radio, &peer, &sta, control, packet(0x888e)))?;
+    check(queues.close(&mut radio))?;
+    assert!(!queues.contains(control));
+    assert!(queues.retire(&mut radio, &peer).is_err());
+    let drained = check(queues.drain(&mut radio, &peer))?.ok_or("drained skb")?;
+    assert_eq!(drained.retire().0[12..14], [0x88, 0x8e]);
+    assert!(check(queues.drain(&mut radio, &peer))?.is_none());
+    check(queues.retire(&mut radio, &peer))?;
+    check(radio.close(&peer))?;
+    let _keys = check(radio.retire(&mut Some(peer)))?;
+
+    let (sta, id, _, _) = station(3, Security::Open)?;
+    peer = check(radio.register(
+        &sta,
+        id,
+        POLICY,
+        KeyOwner::Hardware,
+        [runtime::SequenceSource::Device; 16],
+    ))?;
+    // Exhaust the queue arena with unrelated original queues. A partially
+    // populated new set must remain closable without reallocation.
+    let mut fillers = Vec::new();
+    for tid in 0..16 {
+        let tid = Tid::new(tid).ok_or("tid")?;
+        fillers.push(check(radio.add_queue(&peer, &sta, 0, Traffic::Data(tid)))?);
+        fillers.push(check(radio.add_queue(
+            &peer,
+            &sta,
+            0,
+            Traffic::ControlPort(Some(tid)),
+        ))?);
+    }
+    let mut partial = check(LinkQueues::new(&peer, &sta, 0, false, vec![None; 2]))?;
+    let freed = fillers.pop().ok_or("filler")?;
+    check(radio.close_queue(freed))?;
+    check(radio.retire_queue(&peer, freed.queue()))?;
+    assert!(partial.populate(&mut radio, &peer, &sta).is_err());
+    assert!(!partial.ready());
+    check(partial.close(&mut radio))?;
+    check(partial.retire(&mut radio, &peer))?;
+    check(radio.close(&peer))?;
+    for route in fillers {
+        check(radio.retire_queue(&peer, route.queue()))?;
+    }
+    let _keys = check(radio.retire(&mut Some(peer)))?;
+    Ok(())
+}
+
 mod aggregation {
     use super::*;
     use wireless_ieee80211::{

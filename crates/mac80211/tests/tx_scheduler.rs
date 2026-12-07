@@ -105,6 +105,90 @@ fn cancel<P: Debug>(
 }
 
 #[test]
+fn original_packet_priority_matches_reference_precedence_and_all_dscp() -> Result<(), String> {
+    use wireless_ieee80211::scatter::Span;
+    use wireless_mac80211::tx_scheduler::{PriorityInput, QosMap};
+    let expected = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 2, 3, 2, 3, 2, 3, 2, 4, 3, 4, 3, 4, 3,
+        4, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 5, 6, 5, 7, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7,
+        7, 7, 7, 7,
+    ];
+    let mut map = [255; 20];
+    map[..4].copy_from_slice(&[46, 1, 46, 2]);
+    map[4 + 2 * 3..4 + 2 * 4].copy_from_slice(&[0, 63]);
+    let map = QosMap::new(&map).ok_or("map")?;
+    for (dscp, expected) in (0u8..64).zip(expected) {
+        for ecn in 0..4 {
+            let tc = (dscp << 2) | ecn;
+            let mut ipv4 = [0; 20];
+            ipv4[0] = 0x45;
+            ipv4[1] = tc;
+            let mut ipv6 = [0; 40];
+            ipv6[0] = 0x60 | tc >> 4;
+            ipv6[1] = tc << 4;
+            let chunks = [&ipv6[..1], &ipv6[1..7], &ipv6[7..]];
+            let a = PriorityInput::capture(0, Some(0), 0x0800, Span::linear(&ipv4));
+            let b = PriorityInput::capture(0, None, 0x86dd, check(Span::new(&chunks))?);
+            assert_eq!(a, PriorityInput::Dscp(dscp));
+            assert_eq!(a, b);
+            assert_eq!(a.classify(None).get(), expected);
+            assert_eq!(a.classify(Some(map)).get(), if dscp == 46 { 1 } else { 3 });
+            for pcp in 1..8 {
+                assert_eq!(
+                    PriorityInput::capture(0, Some(pcp), 0x0800, Span::linear(&ipv4))
+                        .classify(Some(map))
+                        .get(),
+                    pcp
+                );
+                for direct in 0..8 {
+                    assert_eq!(
+                        PriorityInput::capture(
+                            256 + u32::from(direct),
+                            Some(pcp),
+                            0x0800,
+                            Span::linear(&ipv4)
+                        )
+                        .classify(Some(map))
+                        .get(),
+                        direct
+                    );
+                }
+            }
+        }
+    }
+    for tc in 0..8 {
+        let label = [0, 0, tc << 1, 0];
+        for protocol in [0x8847, 0x8848] {
+            assert_eq!(
+                PriorityInput::capture(0, None, protocol, Span::linear(&label))
+                    .classify(Some(map))
+                    .get(),
+                tc
+            );
+        }
+    }
+    for protocol in [0x0800, 0x86dd, 0x8847, 0x8848, 0x0806] {
+        assert_eq!(
+            PriorityInput::capture(0, None, protocol, Span::linear(&[0; 3])),
+            PriorityInput::Default
+        );
+    }
+    assert_eq!(
+        PriorityInput::capture(0, None, 0x8917, Span::linear(&[]))
+            .classify(Some(map))
+            .get(),
+        7
+    );
+    assert!(QosMap::new(&[0; 15]).is_none());
+    assert!(QosMap::new(&[0; 17]).is_none());
+    assert!(QosMap::new(&[0; 60]).is_none());
+    let mut invalid = [0; 18];
+    invalid[1] = 8;
+    assert!(QosMap::new(&invalid).is_none());
+    Ok(())
+}
+
+#[test]
 fn classification_and_aql_boundaries() -> Result<(), String> {
     let map = [
         Ac::BestEffort,

@@ -260,6 +260,35 @@ int wireless_redox_host_skb_header(const struct sk_buff *packet, u8 *header)
 	return skb_copy_bits(packet, 0, header, ETH_HLEN);
 }
 
+/* Capture original skb facts before the consuming preparation can push
+ * accelerated VLAN metadata into the Ethernet payload. No WMM/DSCP
+ * policy belongs in this helper.
+ */
+struct redox_priority_facts {
+	u32 priority;
+	u16 protocol;
+	u8 vlan_pcp;
+	u8 length;
+	u8 header[40];
+};
+
+void wireless_redox_host_skb_priority(const struct sk_buff *packet,
+				     struct redox_priority_facts *facts);
+void wireless_redox_host_skb_priority(const struct sk_buff *packet,
+				     struct redox_priority_facts *facts)
+{
+	unsigned int len = packet->len > ETH_HLEN ?
+		min_t(unsigned int, packet->len - ETH_HLEN, sizeof(facts->header)) : 0;
+
+	memset(facts, 0, sizeof(*facts));
+	facts->priority = packet->priority;
+	facts->protocol = ntohs(packet->protocol);
+	facts->vlan_pcp = skb_vlan_tag_present(packet) ?
+		(skb_vlan_tag_get(packet) & VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT : U8_MAX;
+	if (len && !skb_copy_bits(packet, ETH_HLEN, facts->header, len))
+		facts->length = len;
+}
+
 u32 wireless_redox_skb_length(const struct sk_buff *packet);
 int wireless_redox_host_skb_prepare(struct sk_buff *packet, struct sk_buff **output);
 

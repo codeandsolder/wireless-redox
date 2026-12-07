@@ -15,6 +15,8 @@ use kernel::{
     sync::aref::ARef,
 };
 
+use wireless_mac80211::tx_scheduler::PriorityInput;
+
 unsafe extern "C" {
     fn wireless_redox_memzero(data: *mut u8, bytes: usize);
     fn wireless_redox_skb_alloc(bytes: u32) -> *mut sk_buff;
@@ -99,6 +101,7 @@ struct Packet {
     data: NonNull<u8>,
     capacity: u32,
     sensitive: u16,
+    priority: PriorityInput,
 }
 
 // SAFETY: Packet exclusively owns a newly allocated linear skb. No CPU
@@ -125,6 +128,7 @@ impl Packet {
             data,
             capacity,
             sensitive: 0,
+            priority: PriorityInput::Default,
         };
         if capacity < u32::from(bytes.get()) {
             return Err(EINVAL);
@@ -411,6 +415,7 @@ impl CpuPacket {
         if bytes == 0 {
             return Err(EINVAL);
         }
+        let priority = packet.priority();
         let raw = NonNull::new(packet.into_raw()).ok_or(EIO)?;
         // SAFETY: prepare established a unique linear skb with initialized
         // data of exactly bytes length; no other producer retains it.
@@ -426,6 +431,7 @@ impl CpuPacket {
                 data,
                 capacity: u32::from(bytes),
                 sensitive: 0,
+                priority,
             },
             bytes,
         })
@@ -436,11 +442,17 @@ impl CpuPacket {
     /// so this never returns a modified packet to Linux NETDEV_TX_BUSY.
     pub(crate) fn into_host(self) -> super::host_skb::HostSkb {
         let raw = self.packet.raw;
+        let priority = self.packet.priority;
         // CpuPacket is an unmapped, unique initialized skb. Sensitive
         // MCU command buffers use a separate Tx-only construction.
         core::mem::forget(self);
         // SAFETY: the unique unmapped allocation was transferred above.
-        unsafe { super::host_skb::HostSkb::from_prepared(raw) }
+        unsafe { super::host_skb::HostSkb::from_prepared(raw, priority) }
+    }
+
+    /// Original classification facts, independent of skb shape changes.
+    pub(crate) fn priority(&self) -> PriorityInput {
+        self.packet.priority
     }
 
     /// Classify the actual prepared Ethernet frame without copying payload.
