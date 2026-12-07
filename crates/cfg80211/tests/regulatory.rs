@@ -343,6 +343,89 @@ fn puncturing_does_not_authorize_unsupported_nominal_width() -> Result<(), Error
 }
 
 #[test]
+fn client_network_qualifies_narrower_primary_emissions_without_wide_power_credit()
+-> Result<(), Error> {
+    let channels = [36, 40, 44, 48].map(|n| entry(ch(Band::Ghz5, n)));
+    let rules = [Rule {
+        restrictions: Restrictions::NO_IR,
+        limits: Limits {
+            psd_mbm_mhz: Some(0),
+            ..rule(5_150_000, 5_250_000, 80_000).limits
+        },
+        ..rule(5_150_000, 5_250_000, 80_000)
+    }];
+    let mut authority = authority(
+        policy(&channels, &rules),
+        [DfsSlot::empty(); 4],
+        [GrantSlot::empty(); 4],
+        [NetworkSlot::empty(); 1],
+    )?;
+    let mut owner = authority.owner();
+    let primary = ch(Band::Ghz5, 48);
+    let wide = ChannelDef::new(primary, Width::Mhz80, 5_210_000, None, 0)?;
+    let network = owner.authorize_network(
+        NetworkEvidence {
+            bssid: [2, 0, 0, 0, 0, 1],
+            channel: wide,
+            class: PowerClass::Legacy,
+            limits: Limits::default(),
+            expires_ms: 100,
+        },
+        1,
+    )?;
+    let operation = Operation::Client(network);
+    let full = owner.request(tx(wide, operation, 1000), 2)?;
+    let narrow = ChannelDef::new(primary, Width::Mhz40, 5_230_000, None, 0)?;
+    let fallback = owner.request(
+        Request {
+            power: Some(PowerEvidence {
+                spectral_spreading: 500,
+                ..POWER
+            }),
+            ..tx(narrow, operation, 1000)
+        },
+        3,
+    )?;
+    assert_eq!(fallback.context, full.context);
+    assert_eq!(fallback.admission.expires_ms, 100);
+    assert_eq!(
+        fallback.admission.conducted_mbm,
+        Some(500 - POWER.eirp_gain)
+    );
+    assert_eq!(full.admission.conducted_mbm, Some(1000 - POWER.eirp_gain));
+    let legacy = ChannelDef::new(primary, Width::Legacy20, 5_240_000, None, 0)?;
+    let basic = owner.request(
+        Request {
+            phy: Phy::Ofdm,
+            power: Some(PowerEvidence {
+                spectral_spreading: 0,
+                ..POWER
+            }),
+            ..tx(legacy, operation, 1000)
+        },
+        4,
+    )?;
+    assert_eq!(basic.context, full.context);
+    assert_eq!(basic.admission.conducted_mbm, Some(-POWER.eirp_gain));
+    assert_eq!(
+        owner.request(tx(def(Band::Ghz5, 44)?, operation, 1000), 5),
+        Err(Error::Evidence)
+    );
+    let wrong_center = ChannelDef::new(primary, Width::Mhz40, 5_250_000, None, 0)?;
+    assert_eq!(
+        owner.request(tx(wrong_center, operation, 1000), 6),
+        Err(Error::Evidence)
+    );
+    owner.withdraw_network(network, 7)?;
+    for g in [full, fallback, basic] {
+        assert_eq!(owner.validate(g.ticket, true, 7), Err(Error::Stale));
+        owner.release_after_drain(g.ticket, None, 7)?;
+    }
+    assert!(owner.drained());
+    Ok(())
+}
+
+#[test]
 fn client_authority_is_bound_to_network_and_revoked_before_drain() -> Result<(), Error> {
     let channels = [entry(ch(Band::Ghz5, 36)), entry(ch(Band::Ghz5, 40))];
     let rules = [Rule {

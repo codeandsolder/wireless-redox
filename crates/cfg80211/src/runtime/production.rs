@@ -217,8 +217,14 @@ pub struct WiphyReport<'a> {
 /// owners; no C cfg80211 object or duplicate logical association is needed.
 /// The common router owns selection and discovery encoding.
 pub trait Frontend<P: ProfileSource, B>: Control<P, B> {
-    /// Actual published metadata for the exact registered wiphy.
-    fn wiphy_report(&self) -> WiphyReport<'_>;
+    /// Borrow actual published metadata for the exact registered wiphy.
+    /// The callback cannot retain views: frontends may assemble nested
+    /// borrowed band/PHY slices from their original owned storage locally.
+    /// No hardware access or sleepable registration under shared Core.
+    /// # Errors
+    /// Invalid or unavailable report, or the consumer's original error.
+    fn with_wiphy_report<R>(&self, consume: impl FnOnce(WiphyReport<'_>) -> Result<R>)
+    -> Result<R>;
     /// Actual interface report, using the provided canonical inventory view.
     /// # Errors
     /// Missing original interface or inconsistent frontend state.
@@ -677,13 +683,36 @@ where
         id: WiphyId,
         operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
     ) -> Result<T> {
-        self.open()?;
-        let device = self.device_mut(id)?;
-        if device.phase != Phase::Live || !registry.wiphy_live(id) {
-            return Err(Error::NO_DEVICE);
+        self.with_live_owned(registry, id, (), |frontend, registry, ()| {
+            operation(frontend, registry)
+        })
+        .map_err(|(reason, ())| reason)
+    }
+
+    /// Transfer an original owner only after checking live admission.
+    /// On any routing or closure rejection the exact owner is returned
+    /// without invoking the operation.
+    ///
+    /// # Errors
+    /// Foreign or closing frontend, or closed family.
+    pub fn with_live_owned<P: ProfileSource, O, T>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+        owner: O,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>, O) -> T,
+    ) -> core::result::Result<T, (Error, O)> {
+        if let Err(error) = self.open() {
+            return Err((error, owner));
         }
-        let result = operation(&mut device.frontend, registry);
-        Ok(result)
+        let device = match self.device_mut(id) {
+            Ok(device) => device,
+            Err(error) => return Err((error, owner)),
+        };
+        if device.phase != Phase::Live || !registry.wiphy_live(id) {
+            return Err((Error::NO_DEVICE, owner));
+        }
+        Ok(operation(&mut device.frontend, registry, owner))
     }
 
     /// Borrow a retained frontend exclusively for original terminal/drain
@@ -696,12 +725,36 @@ where
         id: WiphyId,
         operation: impl FnOnce(&mut F, &mut Registry<'_, P>) -> T,
     ) -> Result<T> {
-        let device = self.device_mut(id)?;
+        self.with_terminal_owned(registry, id, (), |frontend, registry, ()| {
+            operation(frontend, registry)
+        })
+        .map_err(|(reason, ())| reason)
+    }
+
+    /// Transfer an original terminal owner only after locating its exact
+    /// frontend. A rejected route returns the owner intact, including
+    /// after a slot has been reused by a different device.
+    ///
+    /// The operation itself is responsible for preserving ownership if
+    /// its own validation fails.
+    ///
+    /// # Errors
+    /// Foreign or unprepared frontend; the operation was not invoked.
+    pub fn with_terminal_owned<P: ProfileSource, O, T>(
+        &mut self,
+        registry: &mut Registry<'_, P>,
+        id: WiphyId,
+        owner: O,
+        operation: impl FnOnce(&mut F, &mut Registry<'_, P>, O) -> T,
+    ) -> core::result::Result<T, (Error, O)> {
+        let device = match self.device_mut(id) {
+            Ok(device) => device,
+            Err(error) => return Err((error, owner)),
+        };
         if device.phase == Phase::Reserved {
-            return Err(Error::NO_DEVICE);
+            return Err((Error::NO_DEVICE, owner));
         }
-        let result = operation(&mut device.frontend, registry);
-        Ok(result)
+        Ok(operation(&mut device.frontend, registry, owner))
     }
 
     fn next_ticket(&mut self, destination: Destination, purpose: Purpose) -> Result<Ticket> {

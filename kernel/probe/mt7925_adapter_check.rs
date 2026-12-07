@@ -38,7 +38,8 @@ type NativeGate<'a, 'i, 'r> = native_station_tx::Gate<
     wireless_cfg80211::inventory::Profile<'static>,
     wireless_cfg80211::regulatory::Policy<'static>,
 >;
-type NativeLink<'a> = wireless_cfg80211::runtime::station::TxLink<'a, [u8; 16]>;
+type NativeLink<'a> =
+    wireless_cfg80211::runtime::station::TxLink<'a, wireless_mac80211::rx_security::Keys<[u8; 16]>>;
 
 #[used]
 static NATIVE_ENQUEUE: fn(
@@ -57,9 +58,9 @@ static NATIVE_ENQUEUE_CONTROL: fn(
     &NativeLink<'_>,
     &wireless_cfg80211::runtime::control_port::Transmit<'_>,
     host_skb::HostSkb,
-    &mut wireless_cfg80211::runtime::control_port::Cookies,
-) -> core::result::Result<
     Option<core::num::NonZeroU64>,
+) -> core::result::Result<
+    (),
     wireless_cfg80211::runtime::station::Rejected<host_skb::HostSkb>,
 > = native_station_tx::enqueue_control;
 
@@ -93,9 +94,6 @@ static NATIVE_RADIO_ALLOCATE: fn(
     -> kernel::error::Result<wireless_core::Radio<host_skb::HostSkb>> =
     wireless_core::radio::<host_skb::HostSkb>;
 
-#[allow(dead_code, reason = "compile-only legacy diagnostic registration")]
-#[path = "../adapter/netdev/legacy.rs"]
-mod legacy_netdev;
 #[allow(dead_code, reason = "compile-only native netdev qualification")]
 #[path = "../adapter/netdev.rs"]
 mod netdev;
@@ -217,9 +215,9 @@ mod lifecycle_check {
 
     pub(super) struct Diagnostic;
 
-    impl mt7925_status::Delivery<()> for Diagnostic {
-        fn complete(&self, _: mt7925_status::Retired<()>, _: mt7925_status::Evidence) {}
-        fn canceled(&self, _: mt7925_mac::Packet<()>) {}
+    impl<T: Send + 'static> mt7925_status::Delivery<T> for Diagnostic {
+        fn complete(&self, _: mt7925_status::Retired<T>, _: mt7925_status::Evidence) {}
+        fn canceled(&self, _: mt7925_mac::Packet<T>) {}
         fn record(&self, _: Epoch, _: Record) {}
         fn fault(&self, _: status::Error) {}
     }
@@ -344,7 +342,12 @@ mod lifecycle_check {
                 .then_some(())
                 .ok_or(EPIPE)
         }
-        fn unpublish(&mut self) {}
+        fn unpublish(&mut self) -> Result {
+            Ok(())
+        }
+        fn retire_frontend(&mut self) -> Result {
+            Ok(())
+        }
     }
 
     type PciDriver = mt7925_driver::Driver<Diagnostic>;
@@ -426,14 +429,14 @@ mod lifecycle_check {
         live: &Live<'_>,
         packet: mt7925_mac::Packet<()>,
         policy: mt7925_status::ReportPolicy,
-        key: Option<wireless_mac80211::rx_security::Identity>,
+        key: Option<wireless_mac80211::rx_security::KeyEpoch>,
         grants: &[wireless_mt7925::tx_admission::Grant],
     ) -> core::result::Result<token::Ticket, mt7925_mac::SubmitFailure<()>> {
-        live.stage_mac(packet, policy, key, grants)
+        live.stage_mac(packet, policy, key, grants, |_, _| Ok(()))
     }
 
     fn publish(live: &Live<'_>) -> core::result::Result<usize, tx::Error<Error>> {
-        live.publish_tx()
+        live.publish_tx(&mut ())
     }
 
     unsafe fn suspend(live: &mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> {
@@ -523,7 +526,23 @@ mod lifecycle_check {
     ) -> core::result::Result<
         mt7925_association::Lease,
         mt7925_association::Failure,
-    > = |live, scope| live.association.take_key(scope);
+    > = |live, scope| live.association.take_group_key(scope);
+    type HardwarePeer =
+        wireless_mac80211::runtime::tx::Peer<wireless_mac80211::runtime::tx::key::HardwareKeys>;
+    #[used]
+    static TAKE_PAIRWISE: fn(
+        &Live<'_>,
+        &mut HardwarePeer,
+    ) -> core::result::Result<
+        mt7925_association::Lease,
+        mt7925_association::Failure,
+    > = |live, peer| live.association.take_pairwise_key(peer);
+    #[used]
+    static REFRESH_PAIRWISE: fn(
+        &Live<'_>,
+        &mut HardwarePeer,
+    ) -> core::result::Result<(), mt7925_association::Failure> =
+        |live, peer| live.association.refresh_tx_keys(peer);
     #[used]
     static RESTORE_KEY: fn(
         &Live<'_>,
@@ -594,7 +613,7 @@ mod lifecycle_check {
         &Live<'_>,
         mt7925_mac::Packet<()>,
         mt7925_status::ReportPolicy,
-        Option<wireless_mac80211::rx_security::Identity>,
+        Option<wireless_mac80211::rx_security::KeyEpoch>,
         &[wireless_mt7925::tx_admission::Grant],
     )
         -> core::result::Result<token::Ticket, mt7925_mac::SubmitFailure<()>> = stage_mac;
@@ -607,6 +626,121 @@ mod lifecycle_check {
     > = |live| live.cancel_tx();
     #[used]
     static PUBLISH: fn(&Live<'_>) -> core::result::Result<usize, tx::Error<Error>> = publish;
+
+    // Compile the actual shared scheduler -> native queue/PID/doorbell
+    // transaction, including all retained publication account types.
+    use wireless_cfg80211::{
+        dispatch,
+        inventory::{Profile, Registry},
+        regulatory as rf,
+        runtime::station::Publication,
+    };
+    use wireless_mac80211::{
+        mlme,
+        runtime::tx::{Peer, Route},
+    };
+
+    use super::mt7925_netdev::scheduled::{
+        self, Account, Pending, Policy as ScheduledPolicy, Proofs, RetirementFailure, StageFailure,
+        TerminalPacket,
+    };
+    type ScheduledLive<'a> = mt7925_device::Live<
+        'a,
+        Account,
+        kernel::sync::Arc<scheduled::terminal::Deferred<TerminalDiagnostic>>,
+        Diagnostic,
+        Diagnostic,
+        Diagnostic,
+        Diagnostic,
+    >;
+    type ScheduledRadio = super::wireless_core::Radio<streaming::CpuPacket>;
+    type Resolve<'a> = fn(
+        Route,
+    ) -> dispatch::Result<(
+        &'a Peer<wireless_mac80211::rx_security::Keys<[u8; 16]>>,
+        &'a mlme::Station,
+    )>;
+
+    fn publish_shared<'a>(
+        live: &ScheduledLive<'_>,
+        registry: &Registry<'_, Profile<'static>>,
+        rf: &mut rf::Owner<'_, rf::Policy<'static>>,
+        radio: &mut ScheduledRadio,
+        scratch: &mut KVVec<Publication>,
+        now_ms: u64,
+        resolve: Resolve<'a>,
+    ) -> core::result::Result<usize, tx::Error<Error>> {
+        live.publish_tx(&mut scheduled::SharedBatch::new(
+            registry, rf, radio, scratch, now_ms, resolve,
+        ))
+    }
+
+    #[used]
+    static PUBLISH_SHARED: fn(
+        &ScheduledLive<'_>,
+        &Registry<'_, Profile<'static>>,
+        &mut rf::Owner<'_, rf::Policy<'static>>,
+        &mut ScheduledRadio,
+        &mut KVVec<Publication>,
+        u64,
+        Resolve<'_>,
+    ) -> core::result::Result<usize, tx::Error<Error>> = publish_shared;
+
+    #[used]
+    static STAGE_SHARED: fn(
+        &ScheduledLive<'_>,
+        wireless_mt7925::tx_admission::InterfaceRoute,
+        &mut Option<wireless_mac80211::runtime::tx::Reserved<streaming::CpuPacket>>,
+        Publication,
+        ScheduledPolicy,
+        kernel::sync::Arc<Proofs>,
+    ) -> core::result::Result<token::Ticket, StageFailure> = scheduled::stage;
+
+    pub(super) struct TerminalDiagnostic;
+    impl scheduled::terminal::Sink for TerminalDiagnostic {
+        fn finish(
+            &self,
+            pending: Pending,
+        ) -> core::result::Result<(), scheduled::terminal::FinishFailure> {
+            Err(scheduled::terminal::FinishFailure::Retain(pending))
+        }
+        fn status(&self) -> scheduled::terminal::StatusPass {
+            scheduled::terminal::StatusPass::Idle
+        }
+        fn drained(&self) -> bool {
+            true
+        }
+        fn wake(&self) {}
+        fn record(&self, _: wireless_mt7925::session::Epoch, _: wireless_mt7925::txfree::Record) {}
+        fn fault(&self, _: wireless_mt7925::status::Error) {}
+    }
+    type Deferred = scheduled::terminal::Deferred<TerminalDiagnostic>;
+
+    #[used]
+    static ALLOCATE_TERMINAL: fn(TerminalDiagnostic) -> Result<kernel::sync::Arc<Deferred>> =
+        Deferred::allocate;
+    #[used]
+    static JOIN_TERMINAL: fn(&kernel::sync::Arc<Deferred>) -> Result = Deferred::seal_join;
+    #[used]
+    static ENQUEUE_TERMINAL: fn(&kernel::sync::Arc<Deferred>, Pending) = Deferred::enqueue;
+
+    #[used]
+    static RETIRE_SHARED: fn(
+        Pending,
+        &mut ScheduledRadio,
+        u64,
+    ) -> core::result::Result<TerminalPacket, RetirementFailure> = Pending::retire;
+
+    #[used]
+    static COMPLETE_SHARED: fn(
+        mt7925_status::Retired<Account>,
+        mt7925_status::Evidence,
+    ) -> Pending = Pending::physical;
+
+    #[used]
+    static PROOFS: fn(KVVec<scheduled::WaveformGrant>) -> Result<kernel::sync::Arc<Proofs>> =
+        Proofs::new;
+
     #[used]
     static SUSPEND: unsafe fn(&mut Live<'_>) -> core::result::Result<(), mt7925_setup::Failure> =
         suspend;
@@ -625,12 +759,11 @@ mod mt7925_netdev;
 
 mod netdev_check {
     use super::{
-        legacy_netdev,
         lifecycle_check::Diagnostic,
         mt7925_driver::Live,
         mt7925_netdev::{NativeTx, Selection, Selector},
         mt7925_rx::EthernetBatch,
-        netdev,
+        native_netdev, netdev,
         streaming::CpuPacket,
     };
     use kernel::{prelude::*, sync::Arc};
@@ -664,7 +797,7 @@ mod netdev_check {
     }
 
     type Consumer = NativeTx<Diagnostic, Policy>;
-    type Endpoint = legacy_netdev::Registered<Consumer>;
+    type Endpoint = native_netdev::Registered<Consumer>;
 
     #[used]
     static HANDLE: fn(&Endpoint) -> Arc<netdev::Endpoint<Consumer>> = Endpoint::endpoint;
@@ -689,12 +822,6 @@ mod netdev_check {
     static UNREGISTER: fn(Endpoint) = core::mem::drop;
 }
 
-#[allow(dead_code, reason = "compile-only native wiphy qualification")]
-#[path = "../adapter/wiphy.rs"]
-mod wiphy;
-
-mod wiphy_check;
-
 #[allow(dead_code, reason = "compile-only native MT7925 scan execution")]
 #[path = "../adapter/mt7925_scan.rs"]
 mod mt7925_scan;
@@ -707,137 +834,274 @@ mod mt7925_scan;
 mod mt7925_interface;
 
 mod scan_check {
-    use super::{mt7925_scan::Routes, streaming::CpuPacket};
-    use wireless_mt7925::{rx_normalize::Frame, session::Epoch};
+    use super::{
+        genl::RequestBuffer,
+        lifecycle_check::Diagnostic,
+        mt7925_driver::Live,
+        mt7925_interface::NativeInterface,
+        mt7925_scan::{Input, Routes, Session, State},
+        mt7925_setup::Failure,
+        streaming::CpuPacket,
+        wireless_core::Arena,
+    };
+    use kernel::prelude::*;
+    use wireless_cfg80211::{
+        dispatch::Target, nl80211::decoder::INDEX_LEN, regulatory::Grant, runtime::scan::Plan,
+        scan::Ticket,
+    };
+    use wireless_mt7925::{
+        regulatory_gate::Ticket as Revision, rx_normalize::Frame, session::Epoch,
+    };
     #[used]
     static OBSERVE: fn(&Routes, Epoch, &Frame<'_, '_, CpuPacket>) = Routes::receive;
+    #[used]
+    static CAPTURE: fn(
+        &Plan<RequestBuffer, Arena<u32>>,
+        &mut [u32; INDEX_LEN],
+        &[Grant],
+        Option<[u8; 6]>,
+    ) -> Result<Input> = Input::capture::<RequestBuffer, Arena<u32>>;
+    #[used]
+    static PREPARE: fn(
+        &Live<'_, Diagnostic>,
+        Ticket,
+        &NativeInterface<Diagnostic>,
+        Input,
+        Revision,
+    ) -> Result<Session> = Session::prepare::<Diagnostic>;
+    #[used]
+    static STATE: fn(&Session, &Live<'_, Diagnostic>) -> State = Session::state::<Diagnostic>;
+    #[used]
+    static START: fn(
+        &mut Session,
+        &mut Live<'_, Diagnostic>,
+        &Routes,
+        u8,
+        fn(Target, &[Grant]) -> bool,
+    ) -> core::result::Result<(), Failure> = Session::start::<Diagnostic>;
+    #[used]
+    static STOP: fn(&mut Session, &Live<'_, Diagnostic>) -> core::result::Result<(), Failure> =
+        Session::stop::<Diagnostic>;
+    #[used]
+    static FENCE: unsafe fn(
+        &mut Session,
+        &Live<'_, Diagnostic>,
+    ) -> core::result::Result<(), Failure> = Session::release::<Diagnostic>;
 }
 
-#[allow(dead_code, reason = "compile-only native scan worker")]
-#[path = "../adapter/mt7925_scan_worker.rs"]
-mod mt7925_scan_worker;
+mod native_interface_check {
+    use super::{
+        lifecycle_check::Diagnostic,
+        mt7925_driver::Port,
+        mt7925_interface::{NativeInstall, NativeInterface},
+    };
+    use kernel::{prelude::*, sync::Arc};
+    use wireless_cfg80211::inventory::{InterfaceId, Namespace, Profile, Registry};
+    use wireless_mt7925::{session::Epoch, tx_admission::InterfaceRoute};
+    type Interface = NativeInterface<Diagnostic>;
 
-#[allow(dead_code, reason = "compile-only native boot-derived wiphy profile")]
+    #[used]
+    static PREPARE: fn(
+        &Registry<'_, Profile<'static>>,
+        Namespace,
+        InterfaceId,
+        Epoch,
+    ) -> Result<NativeInstall> = NativeInstall::prepare::<Profile<'static>>;
+    #[used]
+    static INSTALL: fn(Arc<Port<Diagnostic>>, NativeInstall) -> Result<Interface> =
+        Interface::install;
+    #[used]
+    static ROUTE: fn(&Interface) -> Result<InterfaceRoute> = Interface::data_route;
+    #[used]
+    static CLOSE: fn(&Interface) = Interface::close_capture;
+    #[used]
+    static RETIRE: unsafe fn(&mut Interface) -> Result = Interface::retire_after_host_join;
+    #[used]
+    static FENCE: unsafe fn(&mut Interface) -> Result = Interface::release_after_fence;
+}
+
+#[allow(dead_code, reason = "compile-only native endpoint namespace interface")]
+#[path = "../adapter/genl.rs"]
+mod genl;
+#[allow(dead_code, reason = "compile-only native endpoint registration")]
+#[path = "../adapter/native_netdev.rs"]
+mod native_netdev;
+#[allow(dead_code, reason = "compile-only native PHY projection")]
+#[path = "../adapter/production_core.rs"]
+mod production_core;
+#[allow(
+    dead_code,
+    reason = "compile-only original native firmware/host interface"
+)]
+#[path = "../adapter/mt7925_production/interface.rs"]
+mod production_interface;
+
+#[allow(dead_code, reason = "compile-only concrete station datapath")]
+#[path = "../adapter/mt7925_production/station.rs"]
+mod production_station;
+
+#[allow(dead_code, reason = "compile-only original shared terminal transport")]
+#[path = "../adapter/mt7925_production/status.rs"]
+mod production_status;
+
+#[allow(dead_code, reason = "compile-only original native PHY publication")]
+#[path = "../adapter/mt7925_production/wiphy.rs"]
+mod production_wiphy;
+
+mod production_interface_check {
+    use super::{
+        genl::Net,
+        lifecycle_check::Diagnostic,
+        mt7925_driver::Port,
+        mt7925_interface::NativeInstall,
+        mt7925_netdev::NativeTx,
+        native_netdev::{Control, Notifier},
+        netdev_check::Policy,
+        production_core::native_wiphy,
+        production_interface::{Child, Host},
+    };
+    use kernel::{prelude::*, sync::Arc};
+    use wireless_cfg80211::{
+        dispatch,
+        inventory::{Profile, Registry},
+    };
+
+    type Endpoint = Child<Diagnostic, NativeTx<Diagnostic, Policy>>;
+    #[used]
+    static INSTALL: fn(Arc<Port<Diagnostic>>, NativeInstall) -> Result<Endpoint> =
+        Endpoint::install;
+    #[used]
+    static REGISTER: unsafe fn(
+        &mut Endpoint,
+        Arc<Notifier>,
+        &Net,
+        Arc<native_wiphy::Registered>,
+        Host<'_>,
+        NativeTx<Diagnostic, Policy>,
+        Arc<dyn Control>,
+    ) -> Result = Endpoint::register;
+    #[used]
+    static PUBLISH: fn(&Endpoint, &mut Registry<'_, Profile<'static>>) -> dispatch::Result<()> =
+        Endpoint::publish::<Profile<'static>>;
+    #[used]
+    static CLOSE: fn(&mut Endpoint) = Endpoint::close_host;
+    #[used]
+    static RETIRE: unsafe fn(&mut Endpoint) -> Result = Endpoint::retire;
+    #[used]
+    static FENCE: unsafe fn(&mut Endpoint) -> Result = Endpoint::release_after_fence;
+}
+
+#[allow(dead_code, reason = "compile-only original native PHY inventory")]
 #[path = "../adapter/mt7925_wiphy.rs"]
 mod mt7925_wiphy;
 
-#[allow(
-    dead_code,
-    reason = "compile-only native regulatory worker qualification"
-)]
+mod inventory_check {
+    use super::{
+        lifecycle_check::Diagnostic,
+        mt7925_driver::Live,
+        mt7925_wiphy::{Channels, Published},
+    };
+    use kernel::prelude::*;
+    use wireless_cfg80211::inventory::{
+        ProfileSource,
+        capability::{Combination, Common},
+    };
+    use wireless_cfg80211::{dispatch, runtime::production::WiphyReport};
+    use wireless_mt7925::profile::Limits;
+
+    #[used]
+    static CAPTURE: fn(&Live<'_, Diagnostic>, Limits, Common, &[Combination]) -> Result<Published> =
+        Published::capture::<Diagnostic>;
+
+    fn radio(profile: &Published) -> Option<Common> {
+        profile.common()
+    }
+    #[used]
+    static REPORT: fn(
+        &Published,
+        Option<&Channels>,
+        fn(WiphyReport<'_>) -> dispatch::Result<usize>,
+    ) -> dispatch::Result<usize> = Published::with_report::<usize>;
+    #[used]
+    static COMMON: fn(&Published) -> Option<Common> = radio;
+}
+
+#[allow(dead_code, reason = "compile-only native shared regulatory worker")]
 #[path = "../adapter/mt7925_regulatory.rs"]
 mod mt7925_regulatory;
+#[allow(dead_code, reason = "compile-only native physical scan worker")]
+#[path = "../adapter/mt7925_scan_worker.rs"]
+mod mt7925_scan_worker;
 
-mod profile_check {
+mod worker_check {
     use super::{
-        legacy_netdev,
         lifecycle_check::Diagnostic,
         mt7925_driver::{Live, Port},
-        mt7925_interface,
-        mt7925_regulatory::{self, Upper},
-        mt7925_scan_worker, mt7925_wiphy, netdev_check, wiphy,
+        mt7925_regulatory::{Change, Outcome, Upper, Worker},
+        mt7925_scan::{Routes, Session},
+        mt7925_scan_worker::{Batch, Pass},
     };
-    use core::num::{NonZeroU64, NonZeroUsize};
+    use core::num::NonZeroU64;
     use kernel::{prelude::*, sync::Arc};
+    use wireless_cfg80211::{dispatch::Target, regulatory::Grant};
     use wireless_ieee80211::channel::Channel;
     use wireless_mt7925::{
-        host_regulatory::{BoardLimit, Domain},
-        profile::Limits,
-        regulatory_gate::{Gate, Ticket},
+        host_regulatory::{BoardLimit, Domain, Snapshot},
+        offchannel::Ticket,
+        profile::Profile,
+        regulatory_gate::{Gate, Ticket as Revision},
     };
+
+    #[used]
+    static NEW: fn(Session, NonZeroU64) -> Batch = Batch::new;
+    #[used]
+    static ADVANCE: unsafe fn(
+        &mut Batch,
+        &mut Live<'_, Diagnostic>,
+        &Routes,
+        u8,
+        fn(Target, &[Grant]) -> bool,
+        fn(&mut Live<'_, Diagnostic>, Ticket) -> Result<bool>,
+    ) -> Pass = Batch::advance::<Diagnostic>;
 
     struct Policy {
         drained: Result<bool>,
-        domain: Result<Domain>,
         board: Option<BoardLimit<'static>>,
-        fence: Result<bool>,
     }
 
-    // SAFETY: compile-only policy receives runtime inputs to instantiate
-    // both branches. The diagnostic registration is never called.
+    // SAFETY: compile-only diagnostic never registers or executes these
+    // callbacks; the inputs instantiate both native worker branches.
     unsafe impl Upper<Diagnostic> for Policy {
         fn revoked(&self) {}
         fn drain(&self, _: &mut Live<'_, Diagnostic>) -> Result<bool> {
             self.drained
         }
-        fn domain(&self, _: &Live<'_, Diagnostic>, _: &wiphy::RegulatoryChange) -> Result<Domain> {
-            self.domain
-        }
         fn board(&self, _: Channel) -> Option<BoardLimit<'_>> {
             self.board
         }
-        fn result(&self, _: &Gate, _: Ticket, _: mt7925_regulatory::Outcome) {}
+        fn result(&self, _: &Gate, _: Revision, _: Outcome) {}
         fn join(&self) {}
     }
-    // SAFETY: compile-only callback parameters instantiate the native path.
-    unsafe impl mt7925_scan_worker::Policy<Diagnostic> for Policy {
-        fn firmware_fence(
-            &self,
-            _: &mut Live<'_, Diagnostic>,
-            _: wireless_mt7925::offchannel::Ticket,
-        ) -> Result<bool> {
-            self.fence
-        }
-    }
-    type Radio = mt7925_wiphy::Radio<Diagnostic, Policy>;
-    unsafe fn register(
-        port: Arc<Port<Diagnostic>>,
-        limits: Limits,
-        drain_ms: NonZeroU64,
-        policy: Policy,
-        scan_ms: NonZeroU64,
-    ) -> Result<Radio> {
-        // SAFETY: compile-only diagnostic never invokes registration.
-        unsafe { Radio::register(port, limits, policy, drain_ms, scan_ms) }
-    }
+
+    type Regulatory = Worker<Diagnostic, Policy>;
     #[used]
-    static REGISTER: unsafe fn(
+    static CAPTURE: fn(Domain, Snapshot<'_>) -> Result<Change> = Change::capture;
+    #[used]
+    static ALLOCATE: fn(
         Arc<Port<Diagnostic>>,
-        Limits,
-        NonZeroU64,
+        Arc<Gate>,
+        Profile,
         Policy,
         NonZeroU64,
-    ) -> Result<Radio> = register;
+    ) -> Result<Arc<Regulatory>> = Regulatory::allocate;
     #[used]
-    static UNREGISTER: fn(Radio) = core::mem::drop;
-    type Child = mt7925_interface::Child<Diagnostic, netdev_check::Policy>;
-    unsafe fn register_child(
-        radio: &Radio,
-        mac: [u8; 6],
-        id: NonZeroU64,
-        capacity: NonZeroUsize,
-        role: legacy_netdev::Role,
-        selector: netdev_check::Policy,
-    ) -> Result<Child> {
-        // SAFETY: compile-only diagnostic never invokes registration.
-        unsafe {
-            radio.register_interface(
-                kernel::c_str!("wlan%d"),
-                mac,
-                role,
-                id,
-                capacity,
-                capacity,
-                selector,
-            )
-        }
-    }
+    static REVOKE: fn(&Regulatory) -> Option<Revision> = Regulatory::revoke;
     #[used]
-    static CHILD: unsafe fn(
-        &Radio,
-        [u8; 6],
-        NonZeroU64,
-        NonZeroUsize,
-        legacy_netdev::Role,
-        netdev_check::Policy,
-    ) -> Result<Child> = register_child;
+    static SUBMIT: fn(&Arc<Regulatory>, Revision, Result<Change>) -> Result = Regulatory::submit;
     #[used]
-    static RETIRE_CHILD: fn(&mut Child) -> Result = Child::retire;
-    #[used]
-    static RELEASE_CHILD: unsafe fn(&mut Child) -> Result = Child::release_after_fence;
-    #[used]
-    static CHILD_ROUTE: fn(&Child) -> Result<wireless_mt7925::tx_admission::InterfaceRoute> =
-        Child::data_route;
-    #[used]
-    static DROP_CHILD: fn(Child) = core::mem::drop;
+    static JOIN: fn(&Regulatory) = Regulatory::close_join;
 }
+
+// Concrete code-generation qualification of the complete shared TX pump.
+#[path = "mt7925_pump_check.rs"]
+mod pump_check;

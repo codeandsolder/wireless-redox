@@ -255,6 +255,17 @@ where
             .map(|slot| slot.link.station)
     }
 
+    /// Borrow the original pairwise table without transferring ownership.
+    /// The caller serializes this observation with lease checkout and
+    /// restoration. No replay floor or key material is duplicated.
+    #[must_use = "observe the actual native pairwise authority"]
+    pub fn pairwise<M>(&self) -> Option<&Keys<M>>
+    where
+        K: DerefMut<Target = Keys<M>>,
+    {
+        self.pairwise.as_deref()
+    }
+
     /// All original key leases have returned.
     #[must_use = "do not destroy an association with outstanding key leases"]
     pub fn keys_returned(&self) -> bool {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Deferred Linux regulatory notification and native firmware policy owner.
+//! Deferred shared regulatory notification and native firmware policy owner.
 //! The short snapshot lock never nests with the original Port/MCU mutex.
 //! New callbacks revoke the gate before copying or allocating anything.
 
@@ -10,7 +10,6 @@ use kernel::{
     time::msecs_to_jiffies,
     workqueue::{self, DelayedWork, WorkItem},
 };
-use wireless_cfg80211::scan::Ticket as ScanTicket;
 use wireless_ieee80211::channel::Channel;
 use wireless_mt7925::{
     host_regulatory::{self, BoardLimit, ChannelSnapshot, Domain, Snapshot},
@@ -20,16 +19,12 @@ use wireless_mt7925::{
     regulatory_gate::{Gate, Latest, Ticket, Update},
 };
 
+use super::mt7925_wiphy::Channels;
 use super::{
     irq_lock,
     mt7925::monotonic_ms,
     mt7925_driver::{Frontend, Live, Port},
-    mt7925_interface::Interfaces,
-    mt7925_offchannel,
-    mt7925_scan::{Routes, Wake},
-    mt7925_scan_worker::{self, Reporter, Service as ScanService},
-    mt7925_setup,
-    wiphy::{self, RegulatoryChange},
+    mt7925_offchannel, mt7925_setup,
 };
 
 #[derive(Debug)]
@@ -45,7 +40,7 @@ pub(crate) enum Failure {
 /// Completion is tied to the exact host revision; a newer notification
 /// may already have revoked it by the time the upper owner observes it.
 pub(crate) enum Outcome {
-    Applied(Generation),
+    Applied(Generation, Channels),
     Rejected(Failure),
     Recovery(Failure),
 }
@@ -58,26 +53,46 @@ pub(crate) enum Outcome {
 /// it must stop all autonomous BSS/offload transmissions, return any
 /// staged packet ownership, and provide actual RF/event-drain evidence
 /// for upper-owned ROC and scheduled operations before releasing them.
-/// Immediate scan retirement belongs exclusively to the native scan worker.
+/// Immediate scan retirement belongs to the original shared scan work owner.
 /// Returning true means no old autonomous producer or upper RF route
 /// can transmit; the worker independently checks native lane/data idle.
-/// No upper callback may acquire RTNL/wiphy under the Port. Domain and
+/// No upper callback may acquire RTNL or reenter the Port. Domain and
 /// board limits are real qualified constraints, not guessed defaults.
 /// result() is a notification, never an RF permit. join() stops/joins
-/// remaining upper producers outside the Port and wiphy locks.
-pub(crate) unsafe trait Upper<P: Frontend>:
-    mt7925_scan_worker::Policy<P> + Send + Sync + 'static
-{
+/// remaining upper producers outside the Port and shared Core locks.
+pub(crate) unsafe trait Upper<P: Frontend>: Send + Sync + 'static {
     fn revoked(&self);
     fn drain(&self, live: &mut Live<'_, P>) -> Result<bool>;
-    fn domain(&self, live: &Live<'_, P>, change: &RegulatoryChange) -> Result<Domain>;
     fn board(&self, channel: Channel) -> Option<BoardLimit<'_>>;
     fn result(&self, gate: &Gate, ticket: Ticket, outcome: Outcome);
     fn join(&self);
 }
 
+/// Owned exact shared regulatory snapshot, not a Linux wiphy callback
+/// or an independent host policy. Allocation/read failures are retained
+/// as failed work for the same revoked revision.
+pub(crate) struct Change {
+    domain: Domain,
+    country: Option<[u8; 2]>,
+    country_ie_environment: u8,
+    channels: KVVec<ChannelSnapshot>,
+}
+
+impl Change {
+    pub(crate) fn capture(domain: Domain, snapshot: Snapshot<'_>) -> Result<Self> {
+        let mut channels = KVVec::with_capacity(snapshot.channels.len(), GFP_KERNEL)?;
+        channels.extend_from_slice(snapshot.channels, GFP_KERNEL)?;
+        Ok(Self {
+            domain,
+            country: snapshot.country,
+            country_ie_environment: snapshot.country_ie_environment,
+            channels,
+        })
+    }
+}
+
 struct Pending {
-    change: RegulatoryChange,
+    change: Result<Change>,
     deadline_ms: u64,
 }
 
@@ -88,7 +103,7 @@ enum Pass {
 }
 
 /// The original Port also retains its module and PCI reservation for
-/// every queued callback, worker invocation and wiphy Controller clone.
+/// every queued callback and worker invocation.
 #[pin_data]
 pub(crate) struct Worker<P: Frontend, U: Upper<P>> {
     port: Arc<Port<P>>,
@@ -96,9 +111,6 @@ pub(crate) struct Worker<P: Frontend, U: Upper<P>> {
     profile: Profile,
     upper: U,
     drain_ms: NonZeroU64,
-    scan: Arc<ScanService>,
-    #[pin]
-    scan_work: DelayedWork<Self, 1>,
     #[pin]
     pending: Mutex<Latest<Pending>>,
     #[pin]
@@ -107,37 +119,22 @@ pub(crate) struct Worker<P: Frontend, U: Upper<P>> {
 
 kernel::impl_has_delayed_work! {
     impl{P: Frontend, U: Upper<P>} HasDelayedWork<Worker<P,U>> for Worker<P,U> { self.work }
-    impl{P: Frontend, U: Upper<P>} HasDelayedWork<Worker<P,U>, 1> for Worker<P,U> { self.scan_work }
 }
 
 impl<P: Frontend, U: Upper<P>> Worker<P, U> {
-    pub(super) fn allocate(
+    pub(crate) fn allocate(
         port: Arc<Port<P>>,
         gate: Arc<Gate>,
         profile: Profile,
         upper: U,
         drain_ms: NonZeroU64,
-        scan_ms: NonZeroU64,
-        routes: Arc<Routes>,
-        interfaces: Arc<Interfaces>,
     ) -> Result<Arc<Self>> {
         if port.epoch() != gate.epoch() {
             return Err(EINVAL);
         }
-        let scan = ScanService::allocate(
-            gate.clone(),
-            routes,
-            interfaces,
-            profile.antenna_mask(),
-            scan_ms,
-            drain_ms,
-        )?;
         Arc::pin_init(
             pin_init!(Self {
-                port, gate, profile, upper, drain_ms, scan,
-                scan_work <- DelayedWork::new(kernel::c_str!("mt7925-scan-worker"),
-                    kernel::static_lock_class!(), kernel::c_str!("mt7925-scan-retry"),
-                    kernel::static_lock_class!()),
+                port, gate, profile, upper, drain_ms,
                 pending <- kernel::new_mutex!(Latest::new(), "mt7925-regulatory-snapshot"),
                 work <- DelayedWork::new(kernel::c_str!("mt7925-regulatory-worker"),
                     kernel::static_lock_class!(), kernel::c_str!("mt7925-regulatory-retry"),
@@ -147,9 +144,37 @@ impl<P: Frontend, U: Upper<P>> Worker<P, U> {
         )
     }
 
-    pub(super) fn attach_scan_reporter(this: &Arc<Self>, reporter: Arc<dyn Reporter>) -> Result {
-        let wake: Arc<dyn Wake> = Arc::new(ScanWake(this.clone()), GFP_KERNEL)?;
-        this.scan.attach(reporter, wake)
+    /// Revoke before snapshot construction, while the original shared
+    /// owner still serializes its policy transition.
+    pub(crate) fn revoke(&self) -> Option<Ticket> {
+        let ticket = self.pending.lock().revoke(&self.gate);
+        self.upper.revoked();
+        ticket
+    }
+
+    /// Queue the exact original revision. A stale copy must not replace
+    /// a newer policy; failed copies are still processed after RF drain.
+    pub(crate) fn submit(this: &Arc<Self>, ticket: Ticket, change: Result<Change>) -> Result {
+        let mut pending = this.pending.lock();
+        if !pending.submit(
+            &this.gate,
+            ticket,
+            Pending {
+                change,
+                deadline_ms: monotonic_ms().saturating_add(this.drain_ms.get()),
+            },
+        ) {
+            return Err(EAGAIN);
+        }
+        irq_lock::reschedule::<_, 0>(this.clone(), 0);
+        Ok(())
+    }
+
+    /// Close all producers before joining outside both owner locks.
+    pub(crate) fn close_join(&self) {
+        self.pending.lock().close(&self.gate);
+        irq_lock::flush(&self.work);
+        self.upper.join();
     }
 
     fn fail(live: &mut Live<'_, P>, failure: Failure, error: Error) -> Pass {
@@ -165,35 +190,31 @@ impl<P: Frontend, U: Upper<P>> Worker<P, U> {
         }
     }
 
-    /// Resolve the copied Linux ABI only after the old native owners have
+    /// Resolve the copied shared policy only after the old native owners have
     /// drained. Allocate the two inventories in heap storage.
     #[inline(never)]
     fn apply(&self, live: &mut Live<'_, P>, update: &Update<Pending>) -> Pass {
-        let change = &update.value.change;
-        let snapshots = match self.snapshot(change) {
-            Ok(snapshots) => snapshots,
-            Err(error) => return Pass::Done(Outcome::Rejected(Failure::Snapshot(error))),
+        let change = match &update.value.change {
+            Ok(change) => change,
+            Err(error) => return Pass::Done(Outcome::Rejected(Failure::Snapshot(*error))),
         };
-        let domain = match self.upper.domain(live, change) {
-            Ok(domain) => domain,
-            Err(error) => return Pass::Done(Outcome::Rejected(Failure::Snapshot(error))),
-        };
+        let snapshots = change.channels.as_slice();
         let mut channels = match KVVec::with_capacity(snapshots.len(), GFP_KERNEL) {
             Ok(channels) => channels,
             Err(_) => return Pass::Done(Outcome::Rejected(Failure::Snapshot(ENOMEM))),
         };
-        for _ in &snapshots {
+        for _ in snapshots {
             if channels.push(host_regulatory::empty(), GFP_KERNEL).is_err() {
                 return Pass::Done(Outcome::Rejected(Failure::Snapshot(ENOMEM)));
             }
         }
         let policy = match host_regulatory::resolve(
             self.profile,
-            domain,
+            change.domain,
             Snapshot {
                 country: change.country,
-                country_ie_environment: change.environment,
-                channels: snapshots.as_slice(),
+                country_ie_environment: change.country_ie_environment,
+                channels: snapshots,
             },
             |channel| self.upper.board(channel),
             channels.as_mut_slice(),
@@ -205,7 +226,13 @@ impl<P: Frontend, U: Upper<P>> Worker<P, U> {
             .context
             .apply_regulatory(live.engine, update.ticket, policy)
         {
-            Ok(generation) => Pass::Done(Outcome::Applied(generation)),
+            Ok(generation) => {
+                match Channels::capture(live.context, self.profile, update.ticket, snapshots) {
+                    Ok(channels) => Pass::Done(Outcome::Applied(generation, channels)),
+                    Err(error) if error == EAGAIN => Pass::Superseded,
+                    Err(error) => Self::fail(live, Failure::Snapshot(error), error),
+                }
+            }
             Err(mt7925_setup::Failure::Kernel(error)) if error == EAGAIN => Pass::Superseded,
             Err(mt7925_setup::Failure::Kernel(error)) if error == EBUSY => {
                 Self::retry(live, &update.value)
@@ -218,26 +245,6 @@ impl<P: Frontend, U: Upper<P>> Worker<P, U> {
             }
             Err(error) => Self::fail(live, Failure::Native(error), EIO),
         }
-    }
-
-    fn snapshot(&self, change: &RegulatoryChange) -> Result<KVVec<ChannelSnapshot>> {
-        let channels = change.channels.as_ref().map_err(|error| *error)?;
-        let mut rows = KVVec::with_capacity(channels.len(), GFP_KERNEL)?;
-        for row in channels {
-            rows.push(
-                ChannelSnapshot {
-                    channel: row.channel.channel()?,
-                    flags: row.channel.flags,
-                    power_dbm: row.channel.power,
-                    reg_power_dbm: row.max_reg_power,
-                    antenna_gain_dbi: row.antenna_gain,
-                    dfs_state: row.dfs_state,
-                    psd_dbm_mhz: row.psd,
-                },
-                GFP_KERNEL,
-            )?;
-        }
-        Ok(rows)
     }
 
     #[inline(never)]
@@ -283,63 +290,6 @@ impl<P: Frontend, U: Upper<P>> Worker<P, U> {
     }
 }
 
-// SAFETY: the native gate is revoked before snapshot allocation. All
-// long-lived work uses the original Port, never from a cfg80211 callback.
-// Upper's contract forbids lock inversion and supplies physical RF fences.
-unsafe impl<P: Frontend, U: Upper<P>> wiphy::Operations for Arc<Worker<P, U>> {
-    fn start(
-        &self,
-        ticket: ScanTicket,
-        interface: wiphy::Interface,
-        request: wiphy::ScanInput,
-    ) -> Result {
-        self.scan.submit(ticket, interface, request, || {
-            irq_lock::reschedule::<_, 1>(self.clone(), 0)
-        })
-    }
-    fn abort(&self, ticket: ScanTicket) {
-        self.scan.abort(Some(ticket), || {
-            irq_lock::reschedule::<_, 1>(self.clone(), 0)
-        });
-    }
-    fn monitor_channel(&self, _: Option<wiphy::Interface>, _: wiphy::MonitorChannel) -> Result {
-        Err(ENOTSUPP)
-    }
-    fn revoke(&self) {
-        let ticket = self.gate.revoke();
-        self.pending.lock().invalidate(&self.gate, ticket);
-        self.scan
-            .abort(None, || irq_lock::reschedule::<_, 1>(self.clone(), 0));
-        self.upper.revoked();
-    }
-    fn regulatory(&self, change: RegulatoryChange) {
-        let mut pending = self.pending.lock();
-        if pending.submit(
-            &self.gate,
-            Pending {
-                change,
-                deadline_ms: monotonic_ms().saturating_add(self.drain_ms.get()),
-            },
-        ) {
-            irq_lock::reschedule::<_, 0>(self.clone(), 0);
-        }
-    }
-    fn join(&self) {
-        self.pending.lock().close(&self.gate);
-        self.scan.close();
-        // No callback can enqueue after close, and a raced retry cannot
-        // retain a stale revision. Join outside both wiphy and Port locks.
-        irq_lock::flush(&self.work);
-        irq_lock::flush(&self.scan_work);
-        if self.scan.joined() {
-            // If shutdown is invoked before Port close, require recovery
-            // rather than leaving autonomous RF orphaned in a live graph.
-            let _ = self.port.with_live(|mut live| live.scan_fault(EINTR));
-        }
-        self.upper.join();
-    }
-}
-
 impl<P: Frontend, U: Upper<P>> WorkItem for Worker<P, U> {
     type Pointer = Arc<Self>;
 
@@ -363,32 +313,5 @@ impl<P: Frontend, U: Upper<P>> WorkItem for Worker<P, U> {
             Ok(Pass::Done(outcome)) => this.upper.result(&this.gate, update.ticket, outcome),
             Ok(Pass::Superseded) | Err(_) => {}
         }
-    }
-}
-
-impl<P: Frontend, U: Upper<P>> WorkItem<1> for Worker<P, U> {
-    type Pointer = Arc<Self>;
-
-    fn run(this: Arc<Self>) {
-        let pass = this
-            .port
-            .with_live(|mut live| this.scan.pass(&mut live, &this.upper))
-            .unwrap_or_else(|_| this.scan.unavailable());
-        this.scan.deliver(pass, || {
-            // An already queued abort wake must retain its earlier time.
-            let _ = workqueue::system().enqueue_delayed::<_, 1>(this.clone(), msecs_to_jiffies(20));
-        });
-    }
-}
-
-/// Route-held wakeup owns the original Port/module pin. Shutdown removes
-/// this reference before flushing work; a raced wake observes queue close.
-struct ScanWake<P: Frontend, U: Upper<P>>(Arc<Worker<P, U>>);
-
-impl<P: Frontend, U: Upper<P>> Wake for ScanWake<P, U> {
-    fn wake(&self) {
-        self.0
-            .scan
-            .wake(|| irq_lock::reschedule::<_, 1>(self.0.clone(), 0));
     }
 }

@@ -176,6 +176,43 @@ fn exact_device_routing_and_socket_incarnation() -> Test {
     Ok(())
 }
 #[test]
+fn terminal_routing_retains_original_owner_on_missing_or_private_device() -> Test {
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let radio = nz(2)?;
+    let id = check(router.reserve(&mut reg, NS, Profile(radio), Device::new(radio)))?;
+    let packet = Box::new([1u8, 2, 3]);
+    let allocation = core::ptr::from_ref(packet.as_ref());
+    let rejected = router
+        .with_terminal_owned(&mut reg, id, packet, |_, _, _| ())
+        .err()
+        .ok_or("private device accepted terminal owner")?;
+    assert_eq!(rejected.0, Error::NO_DEVICE);
+    assert_eq!(core::ptr::from_ref(rejected.1.as_ref()), allocation);
+
+    check(router.publish(&mut reg, id))?;
+    check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+    let rejected = router
+        .with_live_owned(&mut reg, id, rejected.1, |_, _, _| ())
+        .err()
+        .ok_or("closed device accepted live owner")?;
+    assert_eq!(rejected.0, Error::NO_DEVICE);
+    assert_eq!(core::ptr::from_ref(rejected.1.as_ref()), allocation);
+    router.close_registration();
+    let packet = check(router.with_terminal_owned(&mut reg, id, rejected.1, |_, _, owner| owner))?;
+    assert_eq!(core::ptr::from_ref(packet.as_ref()), allocation);
+    let _ = check(router.retire::<Profile, Vec<u8>>(&mut reg, id))?;
+
+    let rejected = router
+        .with_terminal_owned(&mut reg, id, packet, |_, _, _| ())
+        .err()
+        .ok_or("retired device accepted terminal owner")?;
+    assert_eq!(core::ptr::from_ref(rejected.1.as_ref()), allocation);
+    assert_eq!(*rejected.1, [1, 2, 3]);
+    Ok(())
+}
+
+#[test]
 fn failed_creation_and_retirement_join_original_work() -> Test {
     let (mut inv, mut router) = init()?;
     let mut reg = inv.registry();
@@ -846,6 +883,122 @@ fn mixed_rename_and_unsupported_parameter_preserves_committed_name() -> Test {
     assert_eq!(
         dispatch(&mut reg, &mut router, t, &bytes).err(),
         Some(Error::UNSUPPORTED)
+    );
+    Ok(())
+}
+
+fn verify_dynamic_wiphy_report(
+    payload: &[u8],
+    flags: wireless_cfg80211::dispatch::replies::FrequencyFlags,
+) -> Test {
+    use wireless_cfg80211::nl80211::decoder::{Attribute, AttributeIter};
+    fn child(parent: Attribute<'_>, kind: u16) -> Test<Attribute<'_>> {
+        parent
+            .children()
+            .find(|a| a.kind() == kind)
+            .ok_or_else(|| format!("missing attribute {kind}"))
+    }
+    assert_eq!(payload.first(), Some(&u::NL80211_CMD_NEW_WIPHY));
+    let bands = AttributeIter::new(payload.get(4..).ok_or("short reply")?, 20)
+        .find(|a| a.kind() == u::NL80211_ATTR_WIPHY_BANDS)
+        .ok_or("bands")?;
+    let band = child(bands, u::NL80211_BAND_2GHZ)?;
+    assert_eq!(
+        child(band, u::NL80211_BAND_ATTR_HT_CAPA)?.bytes(),
+        [0x34, 0x12]
+    );
+    let frequency = child(child(band, u::NL80211_BAND_ATTR_FREQS)?, 1)?;
+    assert_eq!(
+        child(frequency, u::NL80211_FREQUENCY_ATTR_FREQ)?.u32(),
+        Some(2412)
+    );
+    assert_eq!(
+        child(frequency, u::NL80211_FREQUENCY_ATTR_MAX_TX_POWER)?.i32(),
+        Some(1250)
+    );
+    assert_eq!(
+        child(frequency, u::NL80211_FREQUENCY_ATTR_PSD)?.i8(),
+        Some(-1)
+    );
+    assert_eq!(
+        child(frequency, u::NL80211_FREQUENCY_ATTR_DFS_CAC_TIME)?.u32(),
+        Some(60_000)
+    );
+    for flag in flags.attributes() {
+        assert_eq!(child(frequency, flag)?.bytes(), []);
+    }
+    assert!(
+        frequency
+            .children()
+            .all(|a| a.kind() != u::NL80211_FREQUENCY_ATTR_DISABLED)
+    );
+    Ok(())
+}
+
+#[test]
+fn dynamic_wiphy_report_borrows_local_capabilities_and_owned_channel_rows() -> Test {
+    use wireless_cfg80211::dispatch::replies::{Frequency, FrequencyFlags};
+    let (mut inv, mut router) = init()?;
+    let mut reg = inv.registry();
+    let id = add(&mut reg, &mut router, NS, nz(2)?)?;
+    let row = Frequency {
+        khz: 2_412_000,
+        power: 1250,
+        flags: FrequencyFlags::NO_IR
+            .union(FrequencyFlags::NO_160)
+            .union(FrequencyFlags::RADAR),
+        psd_dbm_mhz: Some(-1),
+        dfs_state: Some(0),
+        cac_ms: Some(60_000),
+    };
+    check(router.with_live(&mut reg, id, |frontend, registry| {
+        frontend.set_channel(row);
+        registry.discovery_changed();
+    }))?;
+    let bytes = request(u::NL80211_CMD_GET_WIPHY, |a| {
+        a.flag(u::NL80211_ATTR_SPLIT_WIPHY_DUMP)
+    })?;
+    let (mut cursor, _) = check(router.start_dump::<Profile, Vec<u8>>(
+        &reg,
+        transport(NS, NS, 0x300),
+        &bytes,
+        &mut [0; INDEX_LEN],
+        &fallback,
+    ))?;
+    assert_eq!(
+        check(router.next_dump::<Profile, Vec<u8>>(
+            &reg,
+            &mut cursor,
+            0,
+            Encoding::new(&mut [0; 4096], 0, false),
+            |_| Ok(()),
+        ))?,
+        DumpProgress::Record
+    );
+    let mut payload = Vec::new();
+    assert_eq!(
+        check(router.next_dump::<Profile, Vec<u8>>(
+            &reg,
+            &mut cursor,
+            0,
+            Encoding::new(&mut [0; 4096], 0, false),
+            |bytes| {
+                payload.extend_from_slice(bytes);
+                Ok(())
+            },
+        ))?,
+        DumpProgress::Record
+    );
+    verify_dynamic_wiphy_report(&payload, row.flags)?;
+    assert_eq!(
+        check(router.next_dump::<Profile, Vec<u8>>(
+            &reg,
+            &mut cursor,
+            0,
+            Encoding::new(&mut [0; 4096], 0, false),
+            |_| Ok(()),
+        ))?,
+        DumpProgress::Complete
     );
     Ok(())
 }

@@ -152,20 +152,25 @@ impl<T> Latest<T> {
         }
     }
 
-    /// The callback has revoked admission before copying the snapshot.
+    /// Revoke and reserve the next snapshot identity under the queue
+    /// owner lock, before copying or allocating any channel information.
     /// Drop any superseded unprocessed snapshot.
-    pub fn invalidate(&mut self, gate: &Gate, ticket: Option<Ticket>) {
-        self.receiving = ticket.filter(|&ticket| gate.pending(ticket));
+    #[must_use = "retain the exact snapshot revision"]
+    pub fn revoke(&mut self, gate: &Gate) -> Option<Ticket> {
+        self.receiving = gate.revoke();
         self.queued = None;
+        self.receiving
     }
 
-    /// Deliver the value copied by that same serialized callback. A failed
-    /// snapshot is still work: the old RF owners must be drained.
+    /// Deliver only the original snapshot revision. Concurrent producers
+    /// may finish copying in any order; a superseded copy must never
+    /// consume or populate the newer revision's receive slot.
     #[must_use = "schedule the accepted original snapshot"]
-    pub fn submit(&mut self, gate: &Gate, value: T) -> bool {
-        let Some(ticket) = self.receiving.take().filter(|&ticket| gate.pending(ticket)) else {
+    pub fn submit(&mut self, gate: &Gate, ticket: Ticket, value: T) -> bool {
+        if self.receiving != Some(ticket) || !gate.pending(ticket) {
             return false;
-        };
+        }
+        self.receiving = None;
         self.queued = Some(Update { ticket, value });
         true
     }

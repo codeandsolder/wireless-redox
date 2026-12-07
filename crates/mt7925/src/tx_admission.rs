@@ -16,7 +16,7 @@ use wireless_ieee80211::{
 };
 use wireless_mac80211::{
     rx_data::Role,
-    rx_security::{Identity, Scope},
+    rx_security::{KeyEpoch, Scope},
 };
 
 use crate::{
@@ -41,6 +41,26 @@ pub struct Grant {
     pub interface: Station,
     /// Host-resolved network access class.
     pub usage: Usage,
+}
+
+/// One possible physical emission selected by firmware rate/width fallback.
+///
+/// The original host RF authority must cover each waveform and BSS, not
+/// just the first selected WCID or the nominal negotiated channel width.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Waveform {
+    /// Exact firmware BSS interface incarnation.
+    pub interface: Station,
+    /// Actual selected egress WCID, not necessarily the primary BSS.
+    pub station: Station,
+    /// Original associated peer/link incarnation and addresses.
+    pub peer: Option<Link>,
+    /// Actual geometry the firmware may use for this emission.
+    pub channel: ChannelContext,
+    /// Original host-resolved operation and power class.
+    pub usage: Usage,
+    /// Actual modulation class.
+    pub phy: Phy,
 }
 
 /// Exact active primary BSS owning a Linux data interface. Secondary
@@ -71,6 +91,12 @@ impl InterfaceRoute {
             activation: record.activation().ok_or(Error::Station)?,
             membership,
         })
+    }
+
+    /// Original primary native interface for the endpoint activation.
+    #[must_use = "qualify the original physical interface and epoch"]
+    pub const fn primary(self) -> Station {
+        self.primary
     }
 
     /// Check that a live station belongs to the original data interface.
@@ -109,7 +135,7 @@ pub struct PeerContext {
     /// Negotiated framing, cleartext and controlled-port policy.
     pub policy: Policy,
     /// Exact fully programmed pairwise data key, if installed.
-    pub key: Option<Identity>,
+    pub key: Option<KeyEpoch>,
 }
 
 /// Live host key/association ownership, independent of the firmware WCID.
@@ -122,7 +148,7 @@ pub enum OwnerContext {
         /// Exact local interface incarnation.
         interface: Station,
         /// Current transmitting data key.
-        key: Option<Identity>,
+        key: Option<KeyEpoch>,
     },
 }
 
@@ -134,7 +160,7 @@ pub struct Intent<'a> {
     /// Descriptor inputs, including exact link selectors.
     pub request: Request,
     /// Original data-key incarnation, if using hardware encryption.
-    pub key: Option<Identity>,
+    pub key: Option<KeyEpoch>,
     /// Complete RF authority inventory for possible firmware egress links.
     pub grants: &'a [Grant],
 }
@@ -176,7 +202,7 @@ type Revisions = [Option<Revision>; BSS_COUNT as usize];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Authority {
     station: Station,
-    key: Option<Identity>,
+    key: Option<KeyEpoch>,
     generation: Generation,
     revisions: Revisions,
 }
@@ -226,7 +252,7 @@ fn active(registry: &Registry, station: Station) -> Result<&Record, Error> {
 fn candidate<'a>(
     registry: &'a Registry,
     station: Station,
-    key: Option<Identity>,
+    key: Option<KeyEpoch>,
     peer: &mut impl FnMut(Station) -> Option<OwnerContext>,
 ) -> Result<Candidate<'a>, Error> {
     let record = active(registry, station)?;
@@ -268,7 +294,8 @@ fn candidate<'a>(
                 return Err(Error::Station);
             }
             if key.is_some_and(|identity| {
-                identity.scope != (Scope::Pairwise { peer: id }) || context.key != Some(identity)
+                identity.identity().scope != (Scope::Pairwise { peer: id })
+                    || context.key != Some(identity)
             }) {
                 return Err(Error::Key);
             }
@@ -278,7 +305,7 @@ fn candidate<'a>(
             // A receive-only GTK is scoped to the remote transmitter, not
             // the local interface. It can never authorize a local group TX.
             if let Some(identity) = key
-                && (identity.scope != local::scope(interface.station)
+                && (identity.identity().scope != local::scope(interface.station)
                     || peer(interface.station)
                         != Some(OwnerContext::Group {
                             interface: interface.station,
@@ -292,7 +319,8 @@ fn candidate<'a>(
         Kind::Global => return Err(Error::OffChannel),
     };
     if key.is_some()
-        && (record.data_key() != key || key.is_some_and(|identity| identity.index >= 4))
+        && (record.data_key() != key.map(KeyEpoch::identity)
+            || key.is_some_and(|epoch| epoch.identity().index >= 4))
     {
         return Err(Error::Key);
     }
@@ -334,7 +362,7 @@ fn save(revisions: &mut Revisions, candidate: &Candidate<'_>) -> Result<(), Erro
 fn inventory(
     registry: &Registry,
     station: Station,
-    key: Option<Identity>,
+    key: Option<KeyEpoch>,
     peer: &mut impl FnMut(Station) -> Option<OwnerContext>,
     mut visit: impl FnMut(&Candidate<'_>, bool) -> Result<(), Error>,
 ) -> Result<Revisions, Error> {
@@ -576,13 +604,41 @@ const fn modes(bss: &TxBss, channel: ChannelContext) -> [bool; 4] {
     }
 }
 
+/// Next narrower contiguous primary-containing emission. The native
+/// programmed RLM context uses exact center channels, not a band index.
+/// All supported MT7925 widths are powers of two from 20 through 160 MHz.
+fn narrower(channel: ChannelContext) -> Option<ChannelContext> {
+    let (width, quarter) = match channel.width {
+        Bandwidth::Mhz160 => (Bandwidth::Mhz80, 40_000),
+        Bandwidth::Mhz80 => (Bandwidth::Mhz40, 20_000),
+        Bandwidth::Mhz40 => (Bandwidth::Mhz20, 10_000),
+        _ => return None,
+    };
+    let primary = channel.control.frequency_khz()?;
+    let center = channel.center.frequency_khz()?;
+    let center = if primary > center {
+        center.checked_add(quarter)?
+    } else {
+        center.checked_sub(quarter)?
+    };
+    Some(ChannelContext {
+        center: wireless_ieee80211::channel::Channel::from_frequency_khz(
+            channel.control.band,
+            center,
+        )?,
+        second: None,
+        width,
+        ..channel
+    })
+}
+
 #[inline(never)]
 fn qualify_rf(
     candidate: &Candidate<'_>,
     frame: Frame,
     grant: Grant,
     radio: &Regulatory,
-    permit: &mut impl FnMut(ChannelContext, Usage, Phy) -> Result<Permit, regulatory::Error>,
+    permit: &mut impl FnMut(Waveform) -> Result<Permit, regulatory::Error>,
 ) -> Result<(), Error> {
     if grant.interface != candidate.interface.station
         || matches!(grant.usage, Usage::Listen)
@@ -617,8 +673,10 @@ fn qualify_rf(
         if !required[index] {
             continue;
         }
-        // CCK and reference fixed legacy rates occupy the primary 20 MHz.
-        let geometry = if phy == Phy::Cck || frame.fixed.is_some() {
+        // A fixed legacy rate occupies the primary 20 MHz. Autonomous
+        // HT/VHT/HE/EHT fallback can use every narrower primary-aligned
+        // width; the native SKU and shared PSD/power ceiling may differ.
+        let mut geometry = if phy == Phy::Cck || frame.fixed.is_some() {
             ChannelContext {
                 center: channel.control,
                 second: None,
@@ -628,14 +686,28 @@ fn qualify_rf(
         } else {
             channel
         };
-        let permit = permit(geometry, grant.usage, phy).map_err(|_| Error::Radio)?;
-        if !radio.current(permit)
-            || permit.channel() != geometry
-            || permit.usage() != grant.usage
-            || permit.phy() != phy
-            || permit.limit().is_none()
-        {
-            return Err(Error::Radio);
+        loop {
+            let requirement = Waveform {
+                interface: grant.interface,
+                station: candidate.record.station,
+                peer: candidate.peer.map(|peer| peer.link),
+                channel: geometry,
+                usage: grant.usage,
+                phy,
+            };
+            let permit = permit(requirement).map_err(|_| Error::Radio)?;
+            if !radio.current(permit)
+                || permit.channel() != geometry
+                || permit.usage() != grant.usage
+                || permit.phy() != phy
+                || permit.limit().is_none()
+            {
+                return Err(Error::Radio);
+            }
+            if geometry.width == Bandwidth::Mhz20 {
+                break;
+            }
+            geometry = narrower(geometry).ok_or(Error::Radio)?;
         }
     }
     Ok(())
@@ -646,7 +718,8 @@ fn qualify_rf(
 /// modulation.
 ///
 /// The permit callback uses the original committed channel
-/// table; it cannot substitute a permit for another geometry or PHY.
+/// table and original shared RF authority; it cannot substitute a permit
+/// for another BSS, geometry, width, or PHY.
 /// # Errors
 /// Invalid original packet, unavailable authority or incomplete link inventory.
 #[inline(never)]
@@ -656,7 +729,7 @@ pub fn authorize(
     intent: Intent<'_>,
     packet: Span<'_>,
     mut peer: impl FnMut(Station) -> Option<OwnerContext>,
-    mut permit: impl FnMut(ChannelContext, Usage, Phy) -> Result<Permit, regulatory::Error>,
+    mut permit: impl FnMut(Waveform) -> Result<Permit, regulatory::Error>,
 ) -> Result<Authority, Error> {
     let request = intent.request;
     if request.timing != Timing::Normal

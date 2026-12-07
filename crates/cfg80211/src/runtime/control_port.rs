@@ -10,6 +10,7 @@ use wireless_ieee80211::{
     msdu::{Ethernet, EthernetHeader},
     scatter::Span,
 };
+use wireless_mac80211::runtime::tx::key::KeyAuthority;
 use wireless_mac80211::{
     mlme::{self, ConnectionId, RxLink},
     runtime::tx::{self as mac, Peer, PortPolicy, Radio, Route},
@@ -28,6 +29,8 @@ use crate::{
     },
     runtime::connection::Connection,
 };
+
+pub mod status;
 
 /// IEEE 802.1X PAE group address.
 pub const PAE_GROUP: [u8; 6] = [1, 0x80, 0xc2, 0, 0, 3];
@@ -69,7 +72,7 @@ pub enum Delivery<'a> {
 
 /// Qualified netlink TX request. Build an original Ethernet skb once from
 /// these fields; the frame payload still borrows the accepted request.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Transmit<'a> {
     header: EthernetHeader,
     payload: &'a [u8],
@@ -153,7 +156,7 @@ impl Binding {
         })
     }
 
-    fn live<P: ProfileSource, K>(
+    fn live<P: ProfileSource, K: KeyAuthority>(
         &self,
         registry: &Registry<'_, P>,
         link: &Link<'_, K>,
@@ -198,7 +201,7 @@ impl Binding {
     ///
     /// # Errors
     /// Stale interface/peer/link, unqualified protection or destination.
-    pub fn receive<'a, P: ProfileSource, K>(
+    pub fn receive<'a, P: ProfileSource, K: KeyAuthority>(
         &self,
         registry: &Registry<'_, P>,
         link: &Link<'_, K>,
@@ -270,16 +273,7 @@ impl Binding {
         if acked && !published {
             return Err(Error::PROTOCOL);
         }
-        let interface = registry.resolve(
-            self.namespace,
-            Selector {
-                wdev: Some(self.activation.interface().wire().get()),
-                ..Selector::default()
-            },
-        )?;
-        if interface.id != self.activation.interface() {
-            return Err(Error::STALE);
-        }
+        let interface = registry.terminal_interface(self.namespace, self.activation.interface())?;
         Ok(Some(ControlStatus {
             interface,
             namespace: self.namespace,
@@ -295,7 +289,7 @@ impl Binding {
     ///
     /// # Errors
     /// Stale interface/route, unsupported protocol, missing link or closed port.
-    pub fn transmit<'a, P: ProfileSource, K>(
+    pub fn transmit<'a, P: ProfileSource, K: KeyAuthority>(
         &self,
         registry: &Registry<'_, P>,
         link: &Link<'_, K>,
@@ -349,33 +343,26 @@ impl Binding {
 ///
 /// # Errors
 /// Invalid original packet header, closed port, stale route or capacity.
-pub fn enqueue<P, O, Q, S, K>(
+pub fn enqueue<P, O, Q, S, K: KeyAuthority>(
     radio: &mut Radio<P, O, Q, S>,
     link: &Link<'_, K>,
     qualified: &Transmit<'_>,
     packet: P,
     header: impl FnOnce(&P) -> Option<EthernetHeader>,
-    cookies: &mut Cookies,
+    cookie: Option<NonZeroU64>,
     now_us: u64,
-) -> core::result::Result<Option<NonZeroU64>, mac::Rejected<P>>
+) -> core::result::Result<(), mac::Rejected<P>>
 where
     O: DerefMut<Target = [OwnerSlot]>,
     Q: DerefMut<Target = [QueueSlot]>,
     S: DerefMut<Target = [PacketSlot<mac::Packet<P>>]>,
 {
-    let cookie = if qualified.status {
-        match cookies.allocate() {
-            Ok(cookie) => Some(cookie),
-            Err(_) => {
-                return Err(mac::Rejected {
-                    reason: mac::Error::Queue(wireless_mac80211::tx_scheduler::Error::Exhausted),
-                    packet,
-                });
-            }
-        }
-    } else {
-        None
-    };
+    if qualified.status != cookie.is_some() {
+        return Err(mac::Rejected {
+            reason: mac::Error::Protocol,
+            packet,
+        });
+    }
     radio.enqueue_control(
         link.peer,
         link.station,
@@ -387,6 +374,5 @@ where
             cookie,
             now_us,
         },
-    )?;
-    Ok(cookie)
+    )
 }

@@ -178,7 +178,10 @@ pub(super) type Live<'a, P> = mt7925_device::Live<
 /// handlers must obey the native engine's no-reentry and lock-order
 /// contracts. No Live reference or raw native owner may escape the gate.
 /// unpublish must synchronously close/join every upper producer and
-/// return all exclusive leases, even after partial publish failure.
+/// return all exclusive hardware-access leases, even after partial publish
+/// failure. Retain the original shared frontend and terminal accounting
+/// until retire_frontend, which runs only after native physical drainage.
+/// Both cleanup methods must be retryable after a partial failure.
 /// Private preparation must be drop-safe without an unpublish call.
 pub(crate) unsafe trait Frontend: Sized + Send + 'static {
     type Account: Send + 'static;
@@ -197,7 +200,8 @@ pub(crate) unsafe trait Frontend: Sized + Send + 'static {
         stations: &Arc<Stations<Self::Account, Self::Status>>,
     ) -> Result<(Self::Events, Self::Receive, [Self::Other; 2])>;
     fn publish(&mut self, port: Arc<Port<Self>>) -> Result;
-    fn unpublish(&mut self);
+    fn unpublish(&mut self) -> Result;
+    fn retire_frontend(&mut self) -> Result;
 }
 
 struct Admission<P: Frontend> {
@@ -379,16 +383,19 @@ impl<P: Frontend> entry::Platform for Operations<'_, P> {
         self.port.with_live(|_| ()).map_err(Failure::Kernel)
     }
 
-    fn close(&mut self) {
+    fn close(&mut self) -> core::result::Result<(), Failure> {
         self.port.close();
-        if core::mem::take(self.attempted) {
+        if *self.attempted {
             // Gate is already closed and the mutex is not held. A partially
-            // registered frontend must also join and return every lease.
-            self.frontend.unpublish();
+            // registered frontend must also join every hardware-access lease.
+            // Retain attempted on failure so bound removal can retry.
+            self.frontend.unpublish().map_err(Failure::Kernel)?;
+            *self.attempted = false;
         }
+        Ok(())
     }
 
-    fn retire(&mut self) -> core::result::Result<(), Failure> {
+    fn retire_native(&mut self) -> core::result::Result<(), Failure> {
         let mut admission = self.port.admission.lock();
         let native = admission.native.as_mut().ok_or(Failure::Kernel(ENODEV))?;
         // SAFETY: original probe/remove callback with PCI device lock;
@@ -396,6 +403,13 @@ impl<P: Frontend> entry::Platform for Operations<'_, P> {
         unsafe { native.retire_locked(self.pdev) }.map_err(Failure::Native)?;
         admission.native = None;
         Ok(())
+    }
+
+    fn retire_frontend(&mut self) -> core::result::Result<(), Failure> {
+        // The original native graph has delivered every physical terminal
+        // callback. Join shared state outside the Port gate; no hardware
+        // operation or new device generation may be admitted here.
+        self.frontend.retire_frontend().map_err(Failure::Kernel)
     }
 
     fn contain(&mut self) -> core::result::Result<(), Failure> {

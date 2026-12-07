@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Actual shared terminal ingress and notification transport.
+//!
+//! The native callback only queues its original Pending into Deferred.
+//! This sink is late-bound to the original shared PHY after publication;
+//! its worker joins scheduler ownership, then sends status outside Core.
+
+use core::num::NonZeroU64;
+use kernel::{
+    prelude::*,
+    sync::{Arc, Mutex},
+};
+use wireless_cfg80211::{
+    dispatch,
+    inventory::WiphyId,
+    regulatory::PolicyProvider,
+    runtime::production::{EventPhase, EventWork},
+};
+use wireless_mt7925::{session::Epoch, status, txfree};
+
+use super::{
+    genl::{self, Publisher},
+    mt7925_netdev::scheduled::{
+        Pending,
+        pump::Clock,
+        terminal::{FinishFailure, Sink, StatusPass},
+    },
+    mt7925_wiphy::Published,
+    production_core::Core,
+    production_station::{Datapath, Joined},
+};
+
+/// Actual device/pump signals. Native callbacks must not enter Core or
+/// Port; wake/lost are worker-context notifications outside those locks.
+pub(crate) trait Signals: Send + Sync + 'static {
+    fn wake(&self);
+    fn record(&self, epoch: Epoch, record: txfree::Record);
+    fn fault(&self, error: status::Error);
+    fn lost(&self, error: dispatch::Error);
+}
+
+type Project<F, R> = fn(&mut F) -> &mut Datapath<R>;
+
+struct Destination<F, G, R> {
+    core: Core<Published, F, G>,
+    id: WiphyId,
+    epoch: Epoch,
+    publisher: Publisher,
+    project: Project<F, R>,
+}
+
+impl<F, G, R> Clone for Destination<F, G, R> {
+    fn clone(&self) -> Self {
+        Self {
+            core: self.core.clone(),
+            id: self.id,
+            epoch: self.epoch,
+            publisher: self.publisher,
+            project: self.project,
+        }
+    }
+}
+
+impl<F, G, R: PolicyProvider> Destination<F, G, R> {
+    fn owner<'a>(&self, frontend: &'a mut F) -> dispatch::Result<&'a mut Datapath<R>> {
+        let data = (self.project)(frontend);
+        if data.epoch() != self.epoch {
+            return Err(dispatch::Error::STALE);
+        }
+        Ok(data)
+    }
+}
+
+struct InFlight {
+    work: Option<EventWork<NonZeroU64>>,
+    delivery: Option<dispatch::Result<()>>,
+}
+
+struct StatusPublisher {
+    pending: Option<InFlight>,
+}
+
+enum Progress {
+    Idle,
+    Sent,
+    Lost(dispatch::Error),
+}
+
+impl StatusPublisher {
+    const fn new() -> Self {
+        Self { pending: None }
+    }
+
+    fn joined<T>(
+        owners: dispatch::Result<T>,
+        delivered: dispatch::Result<()>,
+    ) -> dispatch::Result<Progress> {
+        // The original CPU frame and namespace leave Core as returned
+        // owners. skb destruction and put_net run outside the owner lock.
+        drop(owners?);
+        Ok(match delivered {
+            Ok(()) => Progress::Sent,
+            Err(error) => Progress::Lost(error),
+        })
+    }
+
+    #[inline(never)]
+    fn step<F, G, R: PolicyProvider>(
+        &mut self,
+        target: &Destination<F, G, R>,
+    ) -> dispatch::Result<Progress> {
+        if let Some(pending) = self.pending.as_mut() {
+            let (owners, delivered) = target.core.finish_notification(
+                &mut pending.work,
+                pending.delivery.ok_or(dispatch::Error::PROTOCOL)?,
+                |frontend, _, cookie, result| {
+                    (
+                        target
+                            .owner(frontend)
+                            .and_then(|data| data.finish_status(cookie)),
+                        result,
+                    )
+                },
+            )?;
+            self.pending = None;
+            return Self::joined(owners, delivered);
+        }
+        let ready = target.core.terminal(target.id, |frontend, _| {
+            let data = target.owner(frontend)?;
+            if data.faulted() {
+                return Err(dispatch::Error::PROTOCOL);
+            }
+            Ok(data.ready_status())
+        })??;
+        let Some((cookie, net, bytes)) = ready else {
+            return Ok(Progress::Idle);
+        };
+        let delivery = target.core.notify(
+            target.id,
+            EventPhase::Terminal,
+            target.publisher,
+            Some(&net),
+            bytes,
+            |frontend, registry, output| {
+                let event = target
+                    .owner(frontend)?
+                    .prepare_status(registry, cookie, output)?;
+                Ok((event, cookie))
+            },
+            |frontend, _, original, result| {
+                (
+                    target
+                        .owner(frontend)
+                        .and_then(|data| data.finish_status(original)),
+                    result,
+                )
+            },
+        );
+        match delivery {
+            Ok((owners, result)) => Self::joined(owners, result),
+            Err(error) => {
+                if let Some(work) = error.retained {
+                    self.pending = Some(InFlight {
+                        work: Some(work),
+                        delivery: error.delivery,
+                    });
+                    return Err(error.error);
+                }
+                // A stale original destination may have been definitively
+                // lost, e.g. namespace removal. Never discard on mere
+                // temporary work-credit or encoder allocation failure.
+                if matches!(
+                    error.error,
+                    dispatch::Error::STALE | dispatch::Error::NO_DEVICE
+                ) {
+                    let lost = target.core.terminal(target.id, |frontend, registry| {
+                        target
+                            .owner(frontend)?
+                            .discard_lost_status(registry, cookie)
+                    })?;
+                    if let Ok(owners) = lost {
+                        drop(owners);
+                        return Ok(Progress::Lost(error.error));
+                    }
+                }
+                Err(error.error)
+            }
+        }
+    }
+}
+
+enum Binding<F, G, R> {
+    Unbound,
+    Bound(Destination<F, G, R>),
+    Detached,
+}
+
+/// Late-bound original terminal sink. Allocate before native status
+/// service creation; bind only after the actual PHY is published. There
+/// is no borrowed pointer into the shared Core or physical Port.
+#[pin_data]
+pub(crate) struct CoreSink<F, G, R, H> {
+    epoch: Epoch,
+    signals: H,
+    #[pin]
+    target: Mutex<Binding<F, G, R>>,
+    #[pin]
+    status: Mutex<StatusPublisher>,
+}
+
+impl<F, G, R: PolicyProvider, H: Signals> CoreSink<F, G, R, H> {
+    pub(crate) fn allocate(epoch: Epoch, signals: H) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                epoch, signals,
+                target <- kernel::new_mutex!(Binding::Unbound, "mt7925-terminal-route"),
+                status <- kernel::new_mutex!(StatusPublisher::new(), "mt7925-terminal-notification"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// Bind exactly once to the already published original frontend.
+    pub(crate) fn bind(
+        &self,
+        core: Core<Published, F, G>,
+        id: WiphyId,
+        publisher: genl::Publisher,
+        project: Project<F, R>,
+    ) -> dispatch::Result<()> {
+        if core.live(id, |frontend, _| project(frontend).epoch())? != self.epoch {
+            return Err(dispatch::Error::STALE);
+        }
+        let mut target = self.target.lock();
+        if !matches!(*target, Binding::Unbound) {
+            return Err(dispatch::Error::BUSY);
+        }
+        *target = Binding::Bound(Destination {
+            core,
+            id,
+            epoch: self.epoch,
+            publisher,
+            project,
+        });
+        Ok(())
+    }
+
+    fn target(&self) -> Option<Destination<F, G, R>> {
+        match &*self.target.lock() {
+            Binding::Bound(target) => Some(target.clone()),
+            Binding::Unbound | Binding::Detached => None,
+        }
+    }
+
+    /// Break the Core/physical owner reference graph after Deferred's
+    /// actual seal/join and before original frontend retirement. No new
+    /// terminal producer may be admitted after this boundary.
+    pub(crate) fn detach(&self) -> dispatch::Result<()> {
+        if self.status.lock().pending.is_some() {
+            return Err(dispatch::Error::BUSY);
+        }
+        if let Some(target) = self.target() {
+            if !target.core.terminal(target.id, |frontend, _| {
+                target.owner(frontend).is_ok_and(|data| data.status_empty())
+            })? {
+                return Err(dispatch::Error::BUSY);
+            }
+        }
+        let original = core::mem::replace(&mut *self.target.lock(), Binding::Detached);
+        drop(original);
+        Ok(())
+    }
+}
+
+impl<F, G, R, H> Sink for Arc<CoreSink<F, G, R, H>>
+where
+    F: Send + 'static,
+    G: Send + 'static,
+    R: PolicyProvider + Send + 'static,
+    H: Signals,
+{
+    #[inline(never)]
+    fn finish(&self, pending: Pending) -> core::result::Result<(), FinishFailure> {
+        let Some(target) = self.target() else {
+            return Err(FinishFailure::Retain(pending));
+        };
+        if pending.epoch() != self.epoch {
+            return Err(FinishFailure::Retain(pending));
+        }
+        let result = target
+            .core
+            .terminal_owned(target.id, pending, |frontend, _, pending| {
+                match target.owner(frontend) {
+                    Ok(data) => data.retire_pending(pending, Clock::now()),
+                    Err(_) => Err(pending),
+                }
+            })
+            .unwrap_or_else(|(_, pending)| Err(pending));
+        match result {
+            Ok(Joined::Release(completed)) => {
+                drop(completed);
+                Ok(())
+            }
+            Ok(Joined::Status) => Ok(()),
+            Ok(Joined::Fault) => Err(FinishFailure::Stored),
+            Err(pending) => Err(FinishFailure::Retain(pending)),
+        }
+    }
+
+    fn status(&self) -> StatusPass {
+        let Some(target) = self.target() else {
+            return StatusPass::Idle;
+        };
+        let result = self.status.lock().step(&target);
+        match result {
+            Ok(Progress::Idle) => StatusPass::Idle,
+            Ok(Progress::Sent) => StatusPass::Progress,
+            Ok(Progress::Lost(error)) => {
+                self.signals.lost(error);
+                StatusPass::Progress
+            }
+            Err(dispatch::Error::NO_MEMORY | dispatch::Error::BUSY) => StatusPass::Retry,
+            Err(_) => StatusPass::Fault,
+        }
+    }
+
+    fn drained(&self) -> bool {
+        if self.status.lock().pending.is_some() {
+            return false;
+        }
+        self.target().is_none_or(|target| {
+            target
+                .core
+                .terminal(target.id, |frontend, _| {
+                    target.owner(frontend).is_ok_and(|data| data.status_empty())
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    fn wake(&self) {
+        self.signals.wake();
+    }
+    fn record(&self, epoch: Epoch, record: txfree::Record) {
+        self.signals.record(epoch, record);
+    }
+    fn fault(&self, error: status::Error) {
+        self.signals.fault(error);
+    }
+}

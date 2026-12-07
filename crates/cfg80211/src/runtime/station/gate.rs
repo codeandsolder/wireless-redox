@@ -13,6 +13,7 @@ use core::{
     ops::DerefMut,
 };
 use wireless_ieee80211::msdu::EthernetHeader;
+use wireless_mac80211::runtime::tx::key::KeyAuthority;
 use wireless_mac80211::{
     mlme,
     runtime::tx::{self as mac, Peer, Radio, Route},
@@ -84,7 +85,7 @@ where
         }
     }
 
-    fn validate<K>(&mut self, link: &TxLink<'_, K>, route: Route) -> Result<()> {
+    fn validate<K: KeyAuthority>(&mut self, link: &TxLink<'_, K>, route: Route) -> Result<()> {
         link.binding
             .validate(self.registry, self.rf, link.station, route, self.clock.0)?;
         Ok(())
@@ -95,7 +96,7 @@ where
     ///
     /// # Errors
     /// Returns the original packet on any invalid authority or queue failure.
-    pub fn enqueue<K>(
+    pub fn enqueue<K: KeyAuthority>(
         &mut self,
         link: &TxLink<'_, K>,
         route: Route,
@@ -114,14 +115,14 @@ where
     ///
     /// # Errors
     /// Returns the original skb on stale RF, interface, MLME or queue state.
-    pub fn enqueue_control<K>(
+    pub fn enqueue_control<K: KeyAuthority>(
         &mut self,
         link: &TxLink<'_, K>,
         qualified: &control_port::Transmit<'_>,
         packet: P,
         header: impl FnOnce(&P) -> Option<EthernetHeader>,
-        cookies: &mut control_port::Cookies,
-    ) -> core::result::Result<Option<NonZeroU64>, Rejected<P>> {
+        cookie: Option<NonZeroU64>,
+    ) -> core::result::Result<(), Rejected<P>> {
         let route = qualified.route();
         if let Err(reason) = self.validate(link, route) {
             return Err(Rejected { reason, packet });
@@ -136,7 +137,7 @@ where
             qualified,
             packet,
             header,
-            cookies,
+            cookie,
             self.clock.1,
         )
         .map_err(Into::into)
@@ -148,7 +149,7 @@ where
     ///
     /// # Errors
     /// Occupied output slot, stale RF or MAC owner, or rejected reservation.
-    pub fn reserve<K>(
+    pub fn reserve<K: KeyAuthority>(
         &mut self,
         link: &TxLink<'_, K>,
         queue: QueueId,
@@ -173,7 +174,7 @@ where
     ///
     /// # Errors
     /// Stale RF/MAC permission, wrong sequence owner or invalid geometry.
-    pub fn assign_sequences<K>(
+    pub fn assign_sequences<K: KeyAuthority>(
         &mut self,
         link: &TxLink<'_, K>,
         reservation: mac::Reservation,
@@ -189,7 +190,7 @@ where
     ///
     /// # Errors
     /// Stale RF/MAC permission or unassigned host sequence geometry.
-    pub fn prepare<K>(
+    pub fn prepare<K: KeyAuthority>(
         &mut self,
         link: &TxLink<'_, K>,
         reservation: mac::Reservation,
@@ -208,7 +209,7 @@ where
     ///
     /// # Errors
     /// Atomic rejection if any original receipt or live authority is invalid.
-    pub fn arm_batch<'b, K: 'b, T>(
+    pub fn arm_batch<'b, K: KeyAuthority + 'b, T>(
         &mut self,
         items: &[T],
         publication_of: impl Fn(&T) -> &Publication,

@@ -69,25 +69,31 @@ where
     S: DerefMut<Target = [DeviceSlot<F>]>,
     Q: DerefMut<Target = [WorkSlot]>,
 {
-    fn wiphy<'a, P: ProfileSource, B>(
-        &'a self,
-        registry: &'a Registry<'_, P>,
+    fn with_wiphy<P: ProfileSource, B, R>(
+        &self,
+        registry: &Registry<'_, P>,
         namespace: Namespace,
         id: WiphyId,
-    ) -> Result<replies::Wiphy<'a, P>>
+        consume: impl FnOnce(replies::Wiphy<'_, P>, &F) -> Result<R>,
+    ) -> Result<R>
     where
         F: Frontend<P, B>,
     {
         let frontend = self.live(id).ok_or(Error::NO_DEVICE)?;
         let profile = registry.profile(namespace, id)?;
-        let report = frontend.wiphy_report();
-        Ok(replies::Wiphy {
-            id,
-            name: registry.wiphy_name(id)?.bytes(),
-            generation: generation(registry.discovery_revision()),
-            profile,
-            limits: frontend.limits(id),
-            bands: report.bands,
+        let name = registry.wiphy_name(id)?;
+        frontend.with_wiphy_report(|report| {
+            consume(
+                replies::Wiphy {
+                    id,
+                    name: name.bytes(),
+                    generation: generation(registry.discovery_revision()),
+                    profile,
+                    limits: frontend.limits(id),
+                    bands: report.bands,
+                },
+                frontend,
+            )
         })
     }
 
@@ -102,9 +108,9 @@ where
     where
         F: Frontend<P, B>,
     {
-        let frontend = self.live(id).ok_or(Error::NO_DEVICE)?;
-        self.wiphy::<P, B>(registry, namespace, id)?
-            .encode(section, frontend, output)
+        self.with_wiphy::<P, B, _>(registry, namespace, id, |report, frontend| {
+            report.encode(section, frontend, output)
+        })
     }
 
     /// Encode the actual committed `NEW_WIPHY` configuration notification.
@@ -304,16 +310,18 @@ where
                 if registry.rename_pending(id) {
                     return Ok(DumpProgress::Interrupted);
                 }
-                let report = self.wiphy::<P, B>(registry, namespace, id)?;
-                let sections = if split { report.sections() } else { 1 };
-                let frontend = self.live(id).ok_or(Error::STALE)?;
-                cursor.position.next(
-                    u64::from(id.index()),
-                    sections,
-                    output,
-                    |section, encoding| report.encode(split.then_some(section), frontend, encoding),
-                    append,
-                )?;
+                self.with_wiphy::<P, B, _>(registry, namespace, id, |report, frontend| {
+                    let sections = if split { report.sections() } else { 1 };
+                    cursor.position.next(
+                        u64::from(id.index()),
+                        sections,
+                        output,
+                        |section, encoding| {
+                            report.encode(split.then_some(section), frontend, encoding)
+                        },
+                        append,
+                    )
+                })?;
             }
             Kind::Interfaces(filter) => {
                 let Some(view) = registry
