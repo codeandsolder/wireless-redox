@@ -264,7 +264,7 @@ static ALLOCATE_TERMINAL: fn(Sink) -> Result<Status> = terminal::Deferred::alloc
 
 use super::{
     genl::Net,
-    production_station::{Joined, LinkConfig, StationOwner},
+    production_station::{DrainPass, LinkConfig, StationOwner},
     streaming::CpuPacket,
     wireless_core::Rf,
 };
@@ -426,9 +426,10 @@ static RECEIVE: fn(
 #[used]
 static CLOSE_STATION: fn(&mut Shared, InterfaceId) -> DResult<()> = Shared::close;
 #[used]
-static DRAIN: fn(&mut Shared, InterfaceId) -> DResult<Option<Joined>> = Shared::drain;
+static DRAIN: fn(&mut Shared) -> DResult<DrainPass> = Shared::drain_next;
 #[used]
-static RETIRE_PEER: fn(&mut Shared, InterfaceId) -> DResult<()> = Shared::retire_peer;
+static RETIRE_PEER: fn(&mut Shared, InterfaceId, mlme::ConnectionId) -> DResult<()> =
+    Shared::retire_peer;
 #[used]
 static REMOVE: fn(&mut Shared, InterfaceId) -> DResult<KBox<StationOwner>> = Shared::remove;
 #[used]
@@ -1057,3 +1058,6 @@ static DATA_ACTIVATE: fn(&DataTransport) -> DResult<Activation<InterfaceRoute>> 
 #[used]
 static DATA_CLOSE: fn(&DataTransport, Activation<InterfaceRoute>) -> DResult<()> =
     DataTransport::close;
+
+#[used]
+static DATA_RETIRE: fn(&DataTransport) -> DResult<()> = DataTransport::retire;
