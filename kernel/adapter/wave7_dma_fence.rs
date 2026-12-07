@@ -18,6 +18,8 @@ pub(crate) struct GccRegisters {
     pub(crate) master_bridge: u32,
     pub(crate) slave_bridge: u32,
     pub(crate) pcie_bcr: u32,
+    pub(crate) pcie_ahb: u32,
+    pub(crate) pcie_aux: u32,
     pub(crate) pcie_axi_m: u32,
     pub(crate) pcie_axi_s: u32,
     pub(crate) pcie_axi_s_bridge: u32,
@@ -40,6 +42,8 @@ pub(crate) enum Reset {
     WcssMasterBridgeClock,
     WcssSlaveBridgeClock,
     Pcie,
+    PcieAhbClock,
+    PcieAuxClock,
     PcieAxiMasterClock,
     PcieAxiSlaveClock,
     PcieAxiSlaveBridgeClock,
@@ -64,6 +68,8 @@ impl GccRegisters {
             Reset::WcssMasterBridgeClock => (self.master_bridge, 2),
             Reset::WcssSlaveBridgeClock => (self.slave_bridge, 2),
             Reset::Pcie => (self.pcie_bcr, 0),
+            Reset::PcieAhbClock => (self.pcie_ahb, 2),
+            Reset::PcieAuxClock => (self.pcie_aux, 2),
             Reset::PcieAxiMasterClock => (self.pcie_axi_m, 2),
             Reset::PcieAxiSlaveClock => (self.pcie_axi_s, 2),
             Reset::PcieAxiSlaveBridgeClock => (self.pcie_axi_s_bridge, 2),
@@ -74,6 +80,80 @@ impl GccRegisters {
             Reset::PcieAxiMasterSticky => (self.pcie_sticky, 3),
         };
         word & (1 << bit) != 0
+    }
+}
+
+/// Observed root-port state, not endpoint isolation or a DMA fence.
+/// The flush-mode fields come from the upstream Qualcomm root-port
+/// recovery interface and still require Wave7 hardware qualification.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub(crate) struct ParfRegisters {
+    pub(crate) sys_ctrl: u32,
+    pub(crate) pm_status: u32,
+    pub(crate) wr_addr_halt: u32,
+    pub(crate) ltssm: u32,
+    pub(crate) int_status: u32,
+    pub(crate) status: u32,
+    pub(crate) link_status: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PciePhase {
+    Linked,
+    Transition,
+    DownNoFlush,
+    DownFlushPending,
+    DownFlushComplete,
+}
+
+impl ParfRegisters {
+    pub(crate) const fn phase(self) -> Option<PciePhase> {
+        if self.sys_ctrl == u32::MAX
+            || self.pm_status == u32::MAX
+            || self.wr_addr_halt == u32::MAX
+            || self.ltssm == u32::MAX
+            || self.int_status == u32::MAX
+            || self.status == u32::MAX
+            || self.link_status >= 0xffff
+        {
+            return None;
+        }
+        // Stock Q6 root firmware polls PARF+0x24 bit 30 during link training.
+        // PCIe DLLLA is the independent standard Link Status indication.
+        let firmware_ready = self.pm_status & (1 << 30) != 0;
+        let dll_active = self.link_status & (1 << 13) != 0;
+        let training = self.link_status & (1 << 11) != 0;
+        let flush_mode = self.ltssm & (1 << 11) != 0;
+        if training || firmware_ready != dll_active || (dll_active && flush_mode) {
+            Some(PciePhase::Transition)
+        } else if dll_active {
+            Some(PciePhase::Linked)
+        } else if !flush_mode {
+            Some(PciePhase::DownNoFlush)
+        } else if self.status & (1 << 8) != 0 {
+            Some(PciePhase::DownFlushComplete)
+        } else {
+            Some(PciePhase::DownFlushPending)
+        }
+    }
+
+    /// The stock init table programs this field to 30. It is an address
+    /// threshold, not a count of remaining transactions.
+    pub(crate) const fn write_halt_threshold(self) -> u8 {
+        (self.wr_addr_halt & 0x3f) as u8
+    }
+
+    /// Was a low-to-high completion edge sampled with the link now down
+    /// and flush mode active? The caller must correlate the same epoch.
+    /// This does not prove that the endpoint is held isolated, that no
+    /// intervening link reset occurred, or that integrated WCSS is drained.
+    pub(crate) const fn completion_rise_since(self, before: Self) -> bool {
+        matches!(
+            before.phase(),
+            Some(PciePhase::Linked | PciePhase::DownNoFlush | PciePhase::DownFlushPending)
+        ) && before.status & (1 << 8) == 0
+            && matches!(self.phase(), Some(PciePhase::DownFlushComplete))
     }
 }
 
@@ -91,7 +171,7 @@ pub(crate) struct BridgeRegisters {
 
 #[cfg(not(test))]
 mod linux {
-    use super::{BridgeRegisters, GccRegisters};
+    use super::{BridgeRegisters, GccRegisters, ParfRegisters};
     use crate::remoteproc::UserPd;
     use kernel::prelude::*;
     use wireless_ath12k::{ce_hw::Chip, qrtr::Instance, transport::BootIdentity};
@@ -99,16 +179,17 @@ mod linux {
     unsafe extern "C" {
         fn wireless_redox_wave7_gcc_snapshot(out: *mut GccRegisters) -> core::ffi::c_int;
         fn wireless_redox_wave7_bridge_snapshot(out: *mut BridgeRegisters) -> core::ffi::c_int;
+        fn wireless_redox_wave7_parf_snapshot(out: *mut ParfRegisters) -> core::ffi::c_int;
     }
 
     /// The caller holds the original group serialization, outside the
     /// remoteproc and clock-provider locks. Record the two original boot
     /// identities alongside the sequential observations.
     #[derive(Debug)]
-    pub(crate) struct Snapshot {
+    pub(crate) struct Observation<T> {
         pub(crate) ahb: BootIdentity,
         pub(crate) hybrid: BootIdentity,
-        pub(crate) gcc: GccRegisters,
+        pub(crate) registers: T,
     }
 
     fn validate_group(ahb: &UserPd, hybrid: &UserPd) -> Result {
@@ -123,15 +204,15 @@ mod linux {
         Ok(())
     }
 
-    pub(crate) fn observe(ahb: &UserPd, hybrid: &UserPd) -> Result<Snapshot> {
+    pub(crate) fn observe(ahb: &UserPd, hybrid: &UserPd) -> Result<Observation<GccRegisters>> {
         validate_group(ahb, hybrid)?;
         let mut gcc = GccRegisters::default();
         // SAFETY: the C helper writes exactly one C-layout value on success.
         kernel::error::to_result(unsafe { wireless_redox_wave7_gcc_snapshot(&mut gcc) })?;
-        Ok(Snapshot {
+        Ok(Observation {
             ahb: ahb.boot(),
             hybrid: hybrid.boot(),
-            gcc,
+            registers: gcc,
         })
     }
 
@@ -139,23 +220,57 @@ mod linux {
     /// The caller must establish that AP access to the WCSS TCSR bridge
     /// registers is valid in the current power state and serialize both
     /// UserPDs. Do not invoke this during an unqualified transition.
-    pub(crate) unsafe fn observe_bridge(ahb: &UserPd, hybrid: &UserPd) -> Result<BridgeRegisters> {
+    pub(crate) unsafe fn observe_bridge(
+        ahb: &UserPd,
+        hybrid: &UserPd,
+    ) -> Result<Observation<BridgeRegisters>> {
         validate_group(ahb, hybrid)?;
         let mut bridge = BridgeRegisters::default();
         // SAFETY: the caller establishes access and the output is valid.
         kernel::error::to_result(unsafe { wireless_redox_wave7_bridge_snapshot(&mut bridge) })?;
-        Ok(bridge)
+        Ok(Observation {
+            ahb: ahb.boot(),
+            hybrid: hybrid.boot(),
+            registers: bridge,
+        })
+    }
+
+    /// # Safety
+    /// The caller must serialize the group and qualify stable AP access
+    /// to the firmware-owned PCIe PARF and DBI blocks. A GCC snapshot
+    /// alone cannot guarantee either mapping remains accessible.
+    pub(crate) unsafe fn observe_pcie(
+        ahb: &UserPd,
+        hybrid: &UserPd,
+    ) -> Result<Observation<ParfRegisters>> {
+        validate_group(ahb, hybrid)?;
+        let mut registers = ParfRegisters::default();
+        // SAFETY: the caller establishes access and output is initialized.
+        kernel::error::to_result(unsafe { wireless_redox_wave7_parf_snapshot(&mut registers) })?;
+        Ok(Observation {
+            ahb: ahb.boot(),
+            hybrid: hybrid.boot(),
+            registers,
+        })
+    }
+
+    impl Observation<ParfRegisters> {
+        pub(crate) fn completion_rise_since(&self, before: &Self) -> bool {
+            self.ahb == before.ahb
+                && self.hybrid == before.hybrid
+                && self.registers.completion_rise_since(before.registers)
+        }
     }
 }
 
 #[cfg(not(test))]
-pub(crate) use linux::{Snapshot, observe, observe_bridge};
+pub(crate) use linux::{Observation, observe, observe_bridge, observe_pcie};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const RESETS: [Reset; 19] = [
+    const RESETS: [Reset; 21] = [
         Reset::Q6,
         Reset::Wcss,
         Reset::Ce,
@@ -167,6 +282,8 @@ mod tests {
         Reset::WcssMasterBridgeClock,
         Reset::WcssSlaveBridgeClock,
         Reset::Pcie,
+        Reset::PcieAhbClock,
+        Reset::PcieAuxClock,
         Reset::PcieAxiMasterClock,
         Reset::PcieAxiSlaveClock,
         Reset::PcieAxiSlaveBridgeClock,
@@ -234,6 +351,8 @@ mod tests {
             master_bridge: 0xffff_fffb,
             slave_bridge: 0xffff_fffb,
             pcie_bcr: 0xffff_fffe,
+            pcie_ahb: 0xffff_fffb,
+            pcie_aux: 0xffff_fffb,
             pcie_axi_m: 0xffff_fffb,
             pcie_axi_s: 0xffff_fffb,
             pcie_axi_s_bridge: 0xffff_fffb,
@@ -241,5 +360,121 @@ mod tests {
             pcie_sticky: 0xffff_fff0,
         };
         assert!(RESETS.iter().all(|reset| !registers.asserted(*reset)));
+    }
+
+    #[test]
+    fn pcie_link_down_flush_is_distinct_from_address_threshold() {
+        let linked = ParfRegisters {
+            pm_status: 0x4000_0000,
+            wr_addr_halt: 30,
+            ltssm: 0x111,
+            link_status: 0x2023,
+            ..Default::default()
+        };
+        let pending = ParfRegisters {
+            ltssm: 0x900,
+            pm_status: 0,
+            link_status: 0,
+            int_status: 2,
+            ..linked
+        };
+        let complete = ParfRegisters {
+            status: 0x100,
+            ..pending
+        };
+        assert_eq!(linked.phase(), Some(PciePhase::Linked));
+        assert_eq!(pending.phase(), Some(PciePhase::DownFlushPending));
+        assert_eq!(complete.phase(), Some(PciePhase::DownFlushComplete));
+        assert_eq!(complete.write_halt_threshold(), 30);
+        assert!(complete.completion_rise_since(linked));
+        assert!(complete.completion_rise_since(pending));
+        assert!(!complete.completion_rise_since(complete));
+        let cleared = ParfRegisters {
+            ltssm: 0x100,
+            ..complete
+        };
+        assert_eq!(cleared.phase(), Some(PciePhase::DownNoFlush));
+        assert!(!cleared.completion_rise_since(pending));
+        assert!(!complete.completion_rise_since(cleared));
+    }
+
+    #[test]
+    fn training_and_disagreeing_link_indications_are_not_completion() {
+        let pending = ParfRegisters {
+            ltssm: 0x800,
+            ..Default::default()
+        };
+        for observation in [
+            ParfRegisters {
+                link_status: 0x800,
+                status: 0x100,
+                ..pending
+            },
+            ParfRegisters {
+                pm_status: 0x40000000,
+                status: 0x100,
+                ..pending
+            },
+            ParfRegisters {
+                link_status: 0x2000,
+                status: 0x100,
+                ..pending
+            },
+            ParfRegisters {
+                pm_status: 0x40000000,
+                link_status: 0x2000,
+                status: 0x100,
+                ..pending
+            },
+        ] {
+            assert_eq!(observation.phase(), Some(PciePhase::Transition));
+            assert!(!observation.completion_rise_since(pending));
+        }
+    }
+
+    #[test]
+    fn absent_register_reads_are_never_completion() {
+        let pending = ParfRegisters {
+            ltssm: 0x800,
+            ..Default::default()
+        };
+        let complete = ParfRegisters {
+            status: 0x100,
+            ..pending
+        };
+        for invalid in [
+            ParfRegisters {
+                sys_ctrl: u32::MAX,
+                ..complete
+            },
+            ParfRegisters {
+                pm_status: u32::MAX,
+                ..complete
+            },
+            ParfRegisters {
+                wr_addr_halt: u32::MAX,
+                ..complete
+            },
+            ParfRegisters {
+                ltssm: u32::MAX,
+                ..complete
+            },
+            ParfRegisters {
+                int_status: u32::MAX,
+                ..complete
+            },
+            ParfRegisters {
+                status: u32::MAX,
+                ..complete
+            },
+            ParfRegisters {
+                link_status: 0xffff,
+                ..complete
+            },
+        ] {
+            assert_eq!(invalid.phase(), None);
+            assert!(!invalid.completion_rise_since(pending));
+            assert!(!complete.completion_rise_since(invalid));
+        }
     }
 }
