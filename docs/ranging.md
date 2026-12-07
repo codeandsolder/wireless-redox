@@ -90,10 +90,11 @@ and 32767 saturated (no finite upper bound). The discontinuity bit concerns
 preceding reports and can indicate wrapping, not necessarily a change
 between the two timestamps of this pair. Keep the original bits.
 
-The fixed field layout and classification are checked against the original
-Linux backports 7.2 `ieee80211_mgmt.u.action.ftm` and
-`ieee80211_is_ftm` using `scripts/ranging-parity.sh`. The Rust parser
-additionally requires a valid unfragmented, plaintext management header.
+The fixed field layout has original Linux backports 7.2 provenance
+(`ieee80211_mgmt.u.action.ftm`). Independent Rust behavior tests check
+all frame controls, category/action and token combinations, 48-bit lanes,
+error-word positions, header geometry and borrowed optional IEs. The legacy
+comparison script remains temporarily until #285 removes its CI gate.
 Error-word semantics are cross-checked against the published Broadcom
 header (revision 848138121a6d66498c71dde25d5c6adb34385126,
 `bcmdhd.101.10.240.x/include/802.11.h`, DOT11_FTM_ERR macros; the older
@@ -127,3 +128,14 @@ the independently established remote radio explicitly. Both calibrated and
 peer measurements can share this logical identity without manufacturing a
 remote physical counter or calibration key. Firmware summary results remain
 separate. Neither peer nor calibrated measurements advertise support.
+
+## Independent burst behavior tests (#290)
+
+Known signed populations establish exact per-path medians, strict majority,
+inclusive outlier thresholds, unique exchange weighting across unequal path
+coverage, pooled mean and median, and earliest-path selection. Deterministic
+permutations test delivery-order invariance at more than 31 samples per
+path. Independent widening of per-sample intervals changes the envelope,
+not the center; shared systematic error is applied once. Existing receipt,
+identity, provenance, calibration and overflow regressions remain in place.
+These checks do not model or claim physical ranging accuracy.
