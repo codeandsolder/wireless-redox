@@ -461,3 +461,52 @@ impl BandProfile {
         }
     }
 }
+
+/// Exact boot-scoped band inventory, independent of regulatory permission.
+/// Construct all selected bands atomically, before publishing a radio.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BootBands {
+    radio: crate::transport::Radio,
+    bands: [Option<BandProfile>; 3],
+}
+
+impl BootBands {
+    /// Build the complete physical band inventory in stable nl80211 order.
+    ///
+    /// # Errors
+    /// Malformed PHY capability, or no usable channel in any selected band.
+    pub fn new(caps: &Capabilities, allow_eht: bool) -> Result<Self, Error> {
+        let mut bands = [None; 3];
+        for (slot, band) in bands.iter_mut().zip([Band::Ghz2, Band::Ghz5, Band::Ghz6]) {
+            *slot = BandProfile::new(caps, band, allow_eht)?
+                .filter(|profile| profile.channels().next().is_some());
+        }
+        if bands.iter().all(Option::is_none) {
+            return Err(Error::Geometry);
+        }
+        Ok(Self {
+            radio: crate::transport::Radio {
+                boot: caps.boot,
+                firmware_pdev: u32::from(caps.radio.pdev()),
+            },
+            bands,
+        })
+    }
+
+    /// The physical radio incarnation that supplied these capabilities.
+    #[must_use]
+    pub const fn radio(&self) -> crate::transport::Radio {
+        self.radio
+    }
+
+    /// Repeatable, ordered original physical bands.
+    pub fn bands(&self) -> impl Iterator<Item = &BandProfile> {
+        self.bands.iter().flatten()
+    }
+
+    /// Look up the selected physical band, preserving gaps.
+    #[must_use]
+    pub fn band(&self, band: Band) -> Option<&BandProfile> {
+        self.bands().find(|profile| profile.band() == band)
+    }
+}
