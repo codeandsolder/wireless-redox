@@ -546,7 +546,7 @@ fn exact_peer_and_clock_reset_scope_retirement() -> TestResult {
 }
 
 #[test]
-fn exact_individual_wire_roundtrip_and_qualified_acceptance() -> TestResult {
+fn exact_individual_wire_fields_and_qualified_acceptance() -> TestResult {
     use twt::wire::{Command, Individual, RequestType, Setup};
     let raw = 8 | (1 << 4) | (1 << 5) | (1 << 6) | (5 << 7) | (7 << 10) | (1 << 15);
     let params = checked(Individual::new(
@@ -562,26 +562,36 @@ fn exact_individual_wire_roundtrip_and_qualified_acceptance() -> TestResult {
         individual: params,
     }
     .encode();
-    assert_eq!(
-        body,
-        [
-            22, 6, 0x42, 216, 15, 0x30, 0xf8, 0x9e, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
-            3, 33, 0, 0
-        ]
-    );
-    let (decoded, tail) = checked(Setup::parse(&body))?;
-    assert_eq!(decoded.individual, params);
-    assert_eq!(tail, []);
-    assert_eq!(params.request.command(), Command::Accept);
-    assert_eq!(params.request.flow(), Flow::Individual(5));
-    assert!(params.information_disabled());
-    let accepted = checked(params.accepted(TSF, Owner::Firmware))?;
-    assert_eq!(accepted.schedule.interval_us().get(), 33 << 7);
+    let fixture = [
+        22, 6, 0x42, 216, 15, 0x30, 0xf8, 0x9e, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 3,
+        33, 0, 0,
+    ];
+    assert_eq!(body, fixture);
+    let mut extended = fixture.to_vec();
+    extended.extend([0xab, 0xcd]);
+    let (decoded, tail) = checked(Setup::parse(&extended))?;
+    assert_eq!(decoded.token, 0x42);
+    assert_eq!(decoded.individual.control(), 0x30);
+    assert_eq!(decoded.individual.request.raw(), 0x9ef8);
+    assert_eq!(decoded.individual.target, 0x1122_3344_5566_7788);
+    assert_eq!(decoded.individual.min_duration, 3);
+    assert_eq!(decoded.individual.mantissa, 33);
+    assert_eq!(decoded.individual.channel, 0);
+    assert_eq!(tail, [0xab, 0xcd]);
+    let decoded = decoded.individual;
+    assert_eq!(decoded.request.command(), Command::Accept);
+    assert_eq!(decoded.request.flow(), Flow::Individual(5));
+    assert!(decoded.information_disabled());
+    let accepted = checked(decoded.accepted(TSF, Owner::Firmware))?;
+    assert_eq!(accepted.schedule.start(), at(TSF, 0x1122_3344_5566_7788));
+    assert_eq!(accepted.schedule.recurrence(), Recurrence::Implicit);
+    assert_eq!(accepted.schedule.interval_us().get(), 4224);
     assert_eq!(accepted.schedule.duration_us().get(), 3072);
+    assert_eq!(accepted.owner, Owner::Firmware);
     assert_eq!(accepted.announcement, Announcement::Unannounced);
     assert!(accepted.triggered && accepted.protected);
-    for len in 0..body.len() {
-        assert!(Setup::parse(&body[..len]).is_err());
+    for len in 0..fixture.len() {
+        assert!(Setup::parse(&fixture[..len]).is_err());
     }
     for control in [4, 8, 12] {
         assert_eq!(
@@ -616,10 +626,13 @@ fn exact_individual_wire_roundtrip_and_qualified_acceptance() -> TestResult {
         params.channel,
     ))?;
     assert_eq!(bad_duration.accepted(TSF, Owner::Host), Err(Error::Invalid));
-    assert_eq!(
-        twt::wire::parse_teardown(&checked(twt::wire::teardown(Flow::Individual(7)))?),
-        Ok(Flow::Individual(7))
-    );
+    for id in 0..8 {
+        assert_eq!(twt::wire::teardown(Flow::Individual(id)), Ok([22, 7, id]));
+        assert_eq!(
+            twt::wire::parse_teardown(&[22, 7, id]),
+            Ok(Flow::Individual(id))
+        );
+    }
     assert_eq!(
         twt::wire::parse_teardown(&[22, 7, 0x80]),
         Err(Error::Unsupported)
