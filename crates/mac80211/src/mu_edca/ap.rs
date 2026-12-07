@@ -66,6 +66,7 @@ pub struct Authority {
     changed: Stamp,
     time: Stamp,
     suggestion_serial: u64,
+    device_at: Option<Stamp>,
     uncertain: bool,
     closed: bool,
 }
@@ -96,6 +97,7 @@ impl Authority {
             changed: at,
             time: at,
             suggestion_serial: 0,
+            device_at: None,
             uncertain: false,
             closed: false,
         })
@@ -117,14 +119,7 @@ impl Authority {
         self.current
     }
 
-    /// Reserve a complete update. The caller must stage all four ACs and
-    /// the exact complete beacon IE before physical visibility. Device
-    /// ownership accepts only original qualified firmware suggestions;
-    /// host ownership accepts only host-originated changes.
-    ///
-    /// # Errors
-    /// Wrong original owner, invalid configuration or outstanding operation.
-    fn begin(&mut self, source: Control, config: Config, at: Stamp) -> Result<Publication> {
+    fn check_begin(&self, source: Control, config: Config, at: Stamp) -> Result<()> {
         if self.closed || self.uncertain || self.pending.is_some() || source != self.control {
             return Err(Error::Busy);
         }
@@ -132,6 +127,13 @@ impl Authority {
             return Err(Error::Invalid);
         }
         elapsed(at, self.time)?;
+        Ok(())
+    }
+
+    /// Reserve a complete update. The caller must stage all four ACs and
+    /// the exact complete beacon IE before physical visibility.
+    fn begin(&mut self, source: Control, config: Config, at: Stamp) -> Result<Publication> {
+        self.check_begin(source, config, at)?;
         let serial = next(self.serial)?;
         let changed = self.current.mu != config.mu || self.current.qos_flags != config.qos_flags;
         let count = if changed && self.applied.is_some() {
@@ -153,6 +155,19 @@ impl Authority {
         Ok(publication)
     }
 
+    /// Stage the configured initial table before starting the AP. This is
+    /// not an adaptation decision: both device- and host-controlled links
+    /// need a confirmed baseline before firmware feedback can be useful.
+    ///
+    /// # Errors
+    /// Already published, pending, closed, uncertain or invalid clock.
+    pub fn begin_initial(&mut self, at: Stamp) -> Result<Publication> {
+        if self.applied.is_some() {
+            return Err(Error::Busy);
+        }
+        self.begin(self.control, self.current, at)
+    }
+
     /// Reserve a host-owned configuration update.
     ///
     /// # Errors
@@ -162,6 +177,9 @@ impl Authority {
     }
 
     /// Accept a fresh original qualified firmware suggestion for this generation.
+    /// Identical feedback on a confirmed generation is a no-op, but still
+    /// consumes the original source serial and advances the authority clock.
+    /// An initial configuration requires a real publication even if identical.
     ///
     /// # Errors
     /// Stale source, wrong owner, clock or conflicting transaction.
@@ -170,7 +188,7 @@ impl Authority {
         suggestion: Suggestion,
         now: Stamp,
         max_age_ns: core::num::NonZeroU64,
-    ) -> Result<Publication> {
+    ) -> Result<Option<Publication>> {
         if suggestion.identity != self.identity
             || suggestion.base != self.applied.map(|p| p.generation)
             || suggestion.serial <= self.suggestion_serial
@@ -178,11 +196,21 @@ impl Authority {
             return Err(Error::Stale);
         }
         elapsed(suggestion.at, self.changed)?;
+        if let Some(previous) = self.device_at {
+            elapsed(suggestion.at, previous)?;
+        }
         if elapsed(now, suggestion.at)? > max_age_ns.get() {
             return Err(Error::Stale);
         }
-        let publication = self.begin(Control::Device, suggestion.config, now)?;
+        let publication = if self.applied.is_some() && self.current == suggestion.config {
+            self.check_begin(Control::Device, suggestion.config, now)?;
+            self.time = now;
+            None
+        } else {
+            Some(self.begin(Control::Device, suggestion.config, now)?)
+        };
         self.suggestion_serial = suggestion.serial;
+        self.device_at = Some(suggestion.at);
         Ok(publication)
     }
 

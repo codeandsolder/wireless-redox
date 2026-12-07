@@ -313,7 +313,9 @@ fn device_suggestions_bound_to_original_generation() -> Test {
         at: at(1),
         config: config(1)?,
     };
-    let first = owner.begin_device(suggestion, at(2), nz(10_000))?;
+    let first = owner
+        .begin_device(suggestion, at(2), nz(10_000))?
+        .ok_or(Error::Invalid)?;
     owner.finish(first, Outcome::Applied, at(3))?;
     assert_eq!(
         owner.begin_device(suggestion, at(4), nz(10_000)),
@@ -330,7 +332,9 @@ fn device_suggestions_bound_to_original_generation() -> Test {
         owner.begin_device(suggestion, at(5), nz(999)),
         Err(Error::Stale)
     );
-    let next = owner.begin_device(suggestion, at(5), nz(10_000))?;
+    let next = owner
+        .begin_device(suggestion, at(5), nz(10_000))?
+        .ok_or(Error::Invalid)?;
     owner.finish(next, Outcome::Rejected, at(6))?;
     assert_eq!(
         owner.begin_device(suggestion, at(7), nz(10_000)),
@@ -503,5 +507,76 @@ fn same_count_snapshot_and_independent_ac_expiry_do_not_restart_other_timers() -
     owner.advance(STA, at(16389))?;
     assert!(matches!(owner.desired().modes[1], station::Mode::Legacy(_)));
     assert!(matches!(owner.desired().modes[0], station::Mode::Mu { .. }));
+    Ok(())
+}
+
+#[test]
+fn device_noop_observations_obey_the_shared_transaction_clock() -> Test {
+    let mut owner = ap::Authority::new(AP, Control::Device, config(1)?, at(0))?;
+    let initial = owner.begin_initial(at(1))?;
+    owner.finish(initial, Outcome::Applied, at(2))?;
+    assert_eq!(owner.begin_initial(at(3)), Err(Error::Busy));
+    let same = ap::Suggestion {
+        identity: AP,
+        base: Some(initial.generation),
+        serial: 1,
+        at: at(4),
+        config: config(1)?,
+    };
+    assert_eq!(owner.begin_device(same, at(5), nz(10_000)), Ok(None));
+    assert_eq!(owner.confirmed(), Some((initial, at(2))));
+    assert_eq!(
+        owner.begin_device(same, at(6), nz(10_000)),
+        Err(Error::Stale)
+    );
+    let changed = ap::Suggestion {
+        serial: 2,
+        at: at(6),
+        config: config(2)?,
+        ..same
+    };
+    let pending = owner
+        .begin_device(changed, at(7), nz(10_000))?
+        .ok_or(Error::Invalid)?;
+    assert_eq!(pending.generation, initial.generation + 1);
+    let subsequent = ap::Suggestion {
+        serial: 3,
+        at: at(8),
+        ..same
+    };
+    assert_eq!(
+        owner.begin_device(subsequent, at(9), nz(10_000)),
+        Err(Error::Busy)
+    );
+    owner.finish(pending, Outcome::Rejected, at(10))?;
+    // A no-op cannot bypass the clock of the rejected physical transaction.
+    assert_eq!(
+        owner.begin_device(subsequent, at(9), nz(10_000)),
+        Err(Error::Clock)
+    );
+    assert_eq!(owner.begin_device(subsequent, at(11), nz(10_000)), Ok(None));
+    assert_eq!(owner.confirmed(), Some((initial, at(2))));
+    let reordered = ap::Suggestion {
+        serial: 4,
+        at: at(7),
+        ..same
+    };
+    assert_eq!(
+        owner.begin_device(reordered, at(12), nz(10_000)),
+        Err(Error::Clock)
+    );
+    owner.close();
+    assert_eq!(
+        owner.begin_device(
+            ap::Suggestion {
+                serial: 4,
+                at: at(12),
+                ..same
+            },
+            at(13),
+            nz(10_000)
+        ),
+        Err(Error::Busy)
+    );
     Ok(())
 }
