@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::NonZeroU64;
+use wireless_cfg80211::regulatory as rf;
+use wireless_ieee80211::channel::{Band, Channel};
+use wireless_mt7925::{
+    board_policy::{Board, Digests, Error, Identity, Installation, Power, PowerRange},
+    capability::Capabilities,
+    clc::{Clc, Country, Environment},
+    eeprom::Encapsulation,
+    host_regulatory::{self, ChannelSnapshot},
+    profile::{BandLimit, Limits, Modes, Profile, Role, Roles, Width},
+    regulatory::{Access, flags},
+};
+
+fn checked<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| format!("{e:?}"))
+}
+
+fn caps() -> Result<Capabilities, String> {
+    checked(Capabilities::parse(&[
+        4, 0, 0, 0, 7, 0, 10, 0, 2, 1, 2, 3, 4, 5, 8, 0, 17, 0, 1, 1, 1, 3, 2, 1, 1, 1, 1, 1, 3, 1,
+        1, 24, 0, 5, 0, 1, 0x20, 0, 12, 0, 0x20, 0, 0, 0, 0, 0, 0, 0,
+    ]))
+}
+
+// Compact synthetic CLC records. These are not Wyse installation evidence.
+fn clc_bytes(mask: u8, blocked_eht: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut power = [0; 27];
+    power[0] = 1;
+    power[4..8].copy_from_slice(&24u32.to_le_bytes());
+    power[8..12].copy_from_slice(&3u32.to_le_bytes());
+    power[16..24].copy_from_slice(&[b'P', b'L', b'A', b'B', 1, mask, 0, 0]);
+    let mut eht = [0; 16];
+    eht[0] = 1;
+    eht[4..6].copy_from_slice(if blocked_eht { b"PL" } else { b"US" });
+    let mut reg = [0; 68];
+    reg[..2].copy_from_slice(b"PL");
+    reg[2] = 1;
+    reg[4] = 1;
+    reg[8] = 1;
+    for (index, data) in [(0, power.as_slice()), (1, &power), (2, &eht), (3, &reg)] {
+        let mut header = [0; 16];
+        header[..4]
+            .copy_from_slice(&(u32::try_from(data.len()).unwrap_or_default() + 16).to_le_bytes());
+        header[4] = index;
+        header[5] = 2;
+        if index < 2 {
+            header[6] = 255;
+            header[7] = 1;
+            header[8] = 1;
+        } else {
+            header[6] = 1;
+        }
+        out.extend(header);
+        out.extend(data);
+    }
+    out
+}
+
+fn installation(ranges: &[PowerRange]) -> Result<Installation<'_>, String> {
+    Ok(Installation {
+        country: checked(Country::new(*b"PL"))?,
+        environment: Environment::Indoor,
+        expires_ms: 10_000,
+        ranges,
+    })
+}
+
+fn board(ranges: &[PowerRange]) -> Result<Board<'_>, String> {
+    let bytes = clc_bytes(2, false);
+    checked(Board::new(
+        Identity::WYSE,
+        caps()?,
+        Digests::WYSE,
+        Some(checked(Clc::parse(
+            &bytes,
+            Encapsulation::from_hardware_type(1),
+        ))?),
+        installation(ranges)?,
+        0,
+    ))
+}
+
+const FRONTEND: Limits = Limits {
+    roles: Roles::one(Role::Station),
+    bands: [Some(BandLimit {
+        width: Width::Mhz160,
+        modes: Modes::ALL,
+        power_dbm: 23,
+    }); 3],
+    streams: 2,
+    random_scan: false,
+};
+const POWER: Power = Power {
+    access: Access::Initiate,
+    conducted: 44,
+    sar: 36,
+    user: 38,
+    antenna_gain: 4,
+    eirp_gain: 6,
+};
+const fn ch(band: Band, number: u16) -> Channel {
+    Channel { band, number }
+}
+
+struct Workspace {
+    native: Vec<ChannelSnapshot>,
+    radio: Vec<rf::RadioChannel>,
+    rules: Vec<rf::Rule>,
+}
+
+impl Workspace {
+    fn new(profile: Profile, board: Board<'_>) -> Self {
+        let channels: Vec<_> = profile
+            .bands()
+            .flat_map(wireless_mt7925::profile::BandProfile::channels)
+            .collect();
+        Self {
+            native: channels
+                .iter()
+                .map(|&channel| ChannelSnapshot {
+                    channel,
+                    flags: 0,
+                    power_dbm: 0,
+                    reg_power_dbm: 0,
+                    antenna_gain_dbi: 0,
+                    dfs_state: 0,
+                    psd_dbm_mhz: 0,
+                })
+                .collect(),
+            radio: channels
+                .iter()
+                .map(|&channel| rf::RadioChannel {
+                    channel,
+                    max_bw_khz: 20_000,
+                    ofdm_bw_khz: 0,
+                    he_bw_khz: 0,
+                    eht_bw_khz: 0,
+                    restrictions: rf::Restrictions::NO_20,
+                    features: rf::RadioFeatures::NONE,
+                    radar_regions: rf::DfsRegions::NONE,
+                })
+                .collect(),
+            rules: board.board_rules().collect(),
+        }
+    }
+}
+
+fn request(
+    policy: rf::Policy<'_>,
+    board: Board<'_>,
+    channel: Channel,
+    operation: rf::Operation,
+) -> Result<Option<i32>, String> {
+    let def = checked(rf::ChannelDef::new(
+        channel,
+        rf::Width::Mhz20,
+        channel.frequency_khz().ok_or("frequency")?,
+        None,
+        0,
+    ))?;
+    request_def(policy, board, def, operation, 0)
+}
+
+fn request_def(
+    policy: rf::Policy<'_>,
+    board: Board<'_>,
+    def: rf::ChannelDef,
+    operation: rf::Operation,
+    now: u64,
+) -> Result<Option<i32>, String> {
+    let history = rf::History::fresh(
+        NonZeroU64::MIN,
+        now,
+        vec![rf::DfsSlot::empty(); policy.channels.len()],
+    )
+    .map_err(|(e, _)| format!("{e:?}"))?;
+    let mut authority = rf::Authority::start(
+        rf::Resources {
+            history,
+            policy,
+            grants: [rf::GrantSlot::empty(); 1],
+            networks: [rf::NetworkSlot::empty(); 1],
+        },
+        now,
+    )
+    .map_err(|(e, _)| format!("{e:?}"))?;
+    let grant = checked(authority.owner().request(
+        rf::Request {
+            channel: def,
+            operation,
+            phy: rf::Phy::He,
+            power: board.power(def).or(Some(rf::PowerEvidence {
+                eirp_gain: 0,
+                antenna_gain: 0,
+                spectral_spreading: 0,
+            })),
+            expires_ms: now + 5000,
+        },
+        now,
+    ))?;
+    Ok(grant.admission.conducted_mbm)
+}
+
+#[test]
+fn no_installation_evidence_never_grants_tx() -> Result<(), String> {
+    let board = board(&[])?;
+    let profile = checked(Profile::new(caps()?, board.profile_limits(FRONTEND)))?;
+    let mut ws = Workspace::new(profile, board);
+    let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
+    assert_eq!(r.snapshot.channels.len(), 101);
+    let mut out = vec![host_regulatory::empty(); 101];
+    let native = checked(host_regulatory::resolve(
+        profile,
+        r.domain,
+        r.snapshot,
+        |c| board.limit(c),
+        &mut out,
+    ))?;
+    assert!(
+        native
+            .channels
+            .iter()
+            .all(|c| c.access == Access::Listen && c.limit == -127)
+    );
+    let c = ch(Band::Ghz2, 1);
+    assert_eq!(
+        request(
+            r.shared,
+            board,
+            c,
+            rf::Operation::Listen(rf::PowerClass::Legacy)
+        )?,
+        None
+    );
+    assert!(
+        request(
+            r.shared,
+            board,
+            c,
+            rf::Operation::Initiate(rf::PowerClass::Legacy)
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_country_limits_and_complete_channel_coverage() -> Result<(), String> {
+    let ranges = [
+        PowerRange {
+            start_khz: 2_400_000,
+            end_khz: 2_483_500,
+            power: POWER,
+        },
+        PowerRange {
+            start_khz: 5_725_000,
+            end_khz: 5_875_000,
+            power: POWER,
+        },
+    ];
+    let board = board(&ranges)?;
+    let profile = checked(Profile::new(caps()?, board.profile_limits(FRONTEND)))?;
+    let mut ws = Workspace::new(profile, board);
+    let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
+    let mut out = vec![host_regulatory::empty(); 101];
+    let native = checked(host_regulatory::resolve(
+        profile,
+        r.domain,
+        r.snapshot,
+        |c| board.limit(c),
+        &mut out,
+    ))?;
+    for (c, limit) in [(ch(Band::Ghz2, 1), 34), (ch(Band::Ghz5, 149), 20)] {
+        let row = native
+            .channels
+            .iter()
+            .find(|row| row.channel == c)
+            .ok_or("channel")?;
+        assert_eq!((row.access, row.limit), (Access::Initiate, limit));
+        assert_eq!(
+            request(
+                r.shared,
+                board,
+                c,
+                rf::Operation::Initiate(rf::PowerClass::Legacy)
+            )?,
+            Some(i32::from(limit) * 50)
+        );
+    }
+    for c in [ch(Band::Ghz2, 14), ch(Band::Ghz5, 144), ch(Band::Ghz6, 97)] {
+        assert_ne!(
+            r.snapshot
+                .channels
+                .iter()
+                .find(|row| row.channel == c)
+                .ok_or("channel")?
+                .flags
+                & flags::DISABLED,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn evidence_gaps_expiry_and_firmware_identity() -> Result<(), String> {
+    let ranges = [
+        PowerRange {
+            start_khz: 2_402_000,
+            end_khz: 2_411_999,
+            power: POWER,
+        },
+        PowerRange {
+            start_khz: 2_412_000,
+            end_khz: 2_422_000,
+            power: POWER,
+        },
+    ];
+    let board = board(&ranges)?;
+    assert!(board.limit(ch(Band::Ghz2, 1)).is_none());
+    let bytes = clc_bytes(0, true);
+    let clc = Some(checked(Clc::parse(
+        &bytes,
+        Encapsulation::from_hardware_type(1),
+    ))?);
+    let i = installation(&[])?;
+    assert!(matches!(
+        Board::new(
+            Identity {
+                subsystem_device: 0,
+                ..Identity::WYSE
+            },
+            caps()?,
+            Digests::WYSE,
+            clc,
+            i,
+            0
+        ),
+        Err(Error::Identity)
+    ));
+    assert!(matches!(
+        Board::new(
+            Identity::WYSE,
+            caps()?,
+            Digests {
+                ram: [0; 32],
+                ..Digests::WYSE
+            },
+            clc,
+            i,
+            0
+        ),
+        Err(Error::Firmware)
+    ));
+    assert!(matches!(
+        Board::new(Identity::WYSE, caps()?, Digests::WYSE, None, i, 0),
+        Err(Error::Firmware)
+    ));
+    assert!(matches!(
+        Board::new(Identity::WYSE, caps()?, Digests::WYSE, clc, i, i.expires_ms),
+        Err(Error::Installation)
+    ));
+    let narrowed = checked(Board::new(
+        Identity::WYSE,
+        caps()?,
+        Digests::WYSE,
+        clc,
+        i,
+        0,
+    ))?;
+    assert_eq!(narrowed.domain().unii, 0);
+    assert!(!narrowed.domain().eht);
+    Ok(())
+}
+
+#[test]
+fn shared_and_native_reject_unqualified_bonded_spectrum() -> Result<(), String> {
+    let ranges = [PowerRange {
+        start_khz: 5_945_000,
+        end_khz: 6_425_000,
+        power: POWER,
+    }];
+    let bytes = clc_bytes(0, false);
+    let clc = Some(checked(Clc::parse(
+        &bytes,
+        Encapsulation::from_hardware_type(1),
+    ))?);
+    let board = checked(Board::new(
+        Identity::WYSE,
+        caps()?,
+        Digests::WYSE,
+        clc,
+        installation(&ranges)?,
+        0,
+    ))?;
+    let profile = checked(Profile::new(caps()?, board.profile_limits(FRONTEND)))?;
+    let mut ws = Workspace::new(profile, board);
+    let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
+    let primary = ch(Band::Ghz6, 1);
+    let wide = checked(rf::ChannelDef::new(
+        primary,
+        rf::Width::Mhz80,
+        5_985_000,
+        None,
+        0,
+    ))?;
+    assert!(
+        r.snapshot
+            .channels
+            .iter()
+            .filter(|row| row.channel.band == Band::Ghz6)
+            .all(|row| row.flags & flags::DISABLED != 0)
+    );
+    assert!(
+        request_def(
+            r.shared,
+            board,
+            wide,
+            rf::Operation::Listen(rf::PowerClass::Lpi),
+            0
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn frontend_and_expiry_constrain_shared_authority() -> Result<(), String> {
+    let ranges = [PowerRange {
+        start_khz: 2_400_000,
+        end_khz: 2_483_500,
+        power: POWER,
+    }];
+    let board = board(&ranges)?;
+    let limit = BandLimit {
+        width: Width::Mhz40,
+        modes: Modes::ALL,
+        power_dbm: 8,
+    };
+    let profile = checked(Profile::new(
+        caps()?,
+        board.profile_limits(Limits {
+            bands: [Some(limit), None, None],
+            ..FRONTEND
+        }),
+    ))?;
+    let mut ws = Workspace::new(profile, board);
+    let r = checked(board.resolve(profile, &mut ws.native, &mut ws.radio, &mut ws.rules))?;
+    let mut out = vec![host_regulatory::empty(); 14];
+    let native = checked(host_regulatory::resolve(
+        profile,
+        r.domain,
+        r.snapshot,
+        |c| board.limit(c),
+        &mut out,
+    ))?;
+    let c = ch(Band::Ghz2, 1);
+    let row = native
+        .channels
+        .iter()
+        .find(|row| row.channel == c)
+        .ok_or("channel")?;
+    assert_eq!((row.access, row.limit), (Access::Initiate, 16));
+    let def = checked(rf::ChannelDef::new(c, rf::Width::Mhz20, 2_412_000, None, 0))?;
+    assert_eq!(
+        request_def(
+            r.shared,
+            board,
+            def,
+            rf::Operation::Initiate(rf::PowerClass::Legacy),
+            0
+        )?,
+        Some(800)
+    );
+    assert!(
+        request_def(
+            r.shared,
+            board,
+            def,
+            rf::Operation::Initiate(rf::PowerClass::Legacy),
+            10_000
+        )
+        .is_err()
+    );
+    Ok(())
+}

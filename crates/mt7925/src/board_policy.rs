@@ -67,6 +67,7 @@ impl Digests {
 }
 
 /// Independent installation evidence, not the regulatory antenna maximum.
+///
 /// Every bound must hold for all qualified rates, widths, chain selections,
 /// and waveforms within the associated spectral interval. All dB quantities
 /// are signed half-dB units; power is total programmed conducted power.
@@ -108,7 +109,7 @@ impl Power {
         self.conducted.min(self.sar).min(self.user)
     }
 
-    fn board_limit(self) -> BoardLimit<'static> {
+    const fn board_limit(self) -> BoardLimit<'static> {
         BoardLimit {
             access: self.access,
             conducted: self.conducted,
@@ -228,6 +229,7 @@ const fn rule(
 }
 
 /// Exact signed kernel regdb PL WLAN rules, verified against wens cert.
+///
 /// The unrelated 60 GHz rule is outside the physical MT7925 inventory.
 /// v20 has no 6 GHz power-class field; only its indoor LPI interpretation
 /// is used, not VLP or AFC.
@@ -283,7 +285,9 @@ pub const KERNEL_PL: [rf::Rule; 6] = [
 ];
 
 /// Stock self-managed PL firmware country envelope, observed on this
-/// exact Wyse module. It cannot replace the current firmware CLC ack.
+/// exact Wyse module.
+///
+/// It cannot replace the current firmware CLC ack.
 /// The 6 dBi values are regulatory gain ceilings, NOT antenna evidence.
 pub const FIRMWARE_PL: [rf::Rule; 6] = [
     rule(
@@ -344,7 +348,7 @@ fn class(band: Band) -> rf::PowerClass {
     }
 }
 
-fn environment(value: Environment) -> rf::Environment {
+const fn environment(value: Environment) -> rf::Environment {
     match value {
         Environment::Any => rf::Environment::Unknown,
         Environment::Indoor => rf::Environment::Indoor,
@@ -527,7 +531,7 @@ impl<'a> Board<'a> {
 
     /// Independent board rules, explicitly partitioning every gap in the
     /// installation evidence. A neighboring TX range cannot authorize a
-    /// missing half of an occupied channel. AUTO_BW joins contiguous pieces;
+    /// missing half of an occupied channel. `AUTO_BW` joins contiguous pieces;
     /// each overlapping restriction still applies to every subchannel.
     pub fn board_rules(self) -> impl Iterator<Item = rf::Rule> + 'a {
         SPECTRUM.into_iter().flat_map(move |(band, start, end)| {
@@ -597,6 +601,24 @@ impl<'a> Board<'a> {
         }
         for (output, rule) in board.iter_mut().zip(self.board_rules()) {
             *output = rule;
+            let ceiling = profile
+                .bands()
+                .find(|band| {
+                    rule.classes.contains(class(band.band()))
+                        && SPECTRUM.iter().any(|&(b, start, end)| {
+                            b == band.band() && start <= rule.start_khz && rule.end_khz <= end
+                        })
+                })
+                .map(|band| band.power_dbm() * 100);
+            if let Some(limit) = output.limits.conducted_mbm {
+                output.limits.conducted_mbm = ceiling.map(|cap| cap.min(limit));
+                if ceiling.is_none() {
+                    output.restrictions = output
+                        .restrictions
+                        .union(NO_IR)
+                        .union(rf::Restrictions::NO_CLIENT);
+                }
+            }
         }
         Ok(Resolved {
             domain: self.domain(),
@@ -656,22 +678,28 @@ impl<'a> Board<'a> {
             },
             radar_regions: rf::DfsRegions::NONE,
         };
-        if let Some((limits, restrictions, width)) = country_channel(channel) {
-            if (!restrictions.intersects(INDOOR)
+        if let Some((limits, restrictions, width)) = country_channel(channel)
+            && (!restrictions.intersects(INDOOR)
                 || self.installation.environment == Environment::Indoor)
-                && (channel.band != Band::Ghz6 || self.unii & 2 != 0)
-            {
-                snap.flags = band.flags() | native_flags(restrictions) | width_flags(width);
-                // The original native snapshot is integral dBm; round down.
-                let dbm = limits.eirp_mbm.unwrap_or(-6300).div_euclid(100);
-                snap.reg_power_dbm = dbm;
-                snap.power_dbm = dbm.min(band.power_dbm());
-                radio.restrictions = restrictions;
-                radio.max_bw_khz = radio.max_bw_khz.min(width);
-                radio.ofdm_bw_khz = radio.ofdm_bw_khz.min(width);
-                radio.he_bw_khz = radio.he_bw_khz.min(width);
-                radio.eht_bw_khz = radio.eht_bw_khz.min(width);
-            }
+            && (channel.band != Band::Ghz6 || self.unii & 2 != 0)
+        {
+            snap.flags = band.flags() | native_flags(restrictions) | width_flags(width);
+            // The original native snapshot is integral dBm; round down.
+            let dbm = limits.eirp_mbm.unwrap_or(-6300).div_euclid(100);
+            snap.reg_power_dbm = dbm;
+            snap.power_dbm = dbm.min(band.power_dbm());
+            radio.restrictions = restrictions;
+            radio.max_bw_khz = radio.max_bw_khz.min(width);
+            radio.ofdm_bw_khz = radio.ofdm_bw_khz.min(width);
+            radio.he_bw_khz = radio.he_bw_khz.min(width);
+            radio.eht_bw_khz = radio.eht_bw_khz.min(width);
+        } else {
+            // NO_20 alone does not exclude wider waveforms.
+            radio.max_bw_khz = 20_000;
+            radio.ofdm_bw_khz = 0;
+            radio.he_bw_khz = 0;
+            radio.eht_bw_khz = 0;
+            radio.features = rf::RadioFeatures::NONE;
         }
         (snap, radio)
     }
