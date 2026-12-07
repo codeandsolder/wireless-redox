@@ -55,6 +55,7 @@ pub mod status;
 pub mod tlv;
 pub mod token;
 pub mod transport;
+pub mod twt_dialog;
 pub mod tx;
 pub mod tx_admission;
 pub mod tx_status_telemetry;

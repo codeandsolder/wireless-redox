@@ -24,6 +24,14 @@ impl Id {
         self.epoch
     }
 
+    /// Reserved storage index within this authority. An adapter with one
+    /// firmware table per authority may use it as its table index; retain
+    /// the complete ID, since the numeric slot is recycled after retirement.
+    #[must_use = "do not identify an incarnation by its recyclable slot alone"]
+    pub const fn storage_index(self) -> usize {
+        self.slot
+    }
+
     /// Non-reused agreement serial within the authority.
     #[must_use = "retain exact agreement identity across slot reuse"]
     pub const fn serial(self) -> NonZeroU64 {
@@ -532,6 +540,34 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
         Ok(flight.into())
     }
 
+    fn checked_application(&self, ticket: Ticket, result: Applied) -> Result<Option<Entry>> {
+        let entry = self.entry(ticket.id)?;
+        let flight = entry
+            .flight
+            .filter(|f| f.ticket == ticket)
+            .ok_or(Error::Stale)?;
+        let updated = entry.apply(flight.action, result)?;
+        if let Some(updated) = updated
+            && self.slots.as_ref().iter().any(|slot| {
+                slot.0
+                    .is_some_and(|other| other.id != updated.id && other.key == updated.key)
+            })
+        {
+            return Err(Error::Busy);
+        }
+        Ok(updated)
+    }
+
+    /// Check whether an exact prospective result is admissible before the
+    /// adapter programs it. Does not publish the result, establish actual
+    /// installation, consume the ticket, or reserve a different flow.
+    /// The caller serializes negotiation/programming with the same authority.
+    /// # Errors
+    /// Stale ticket, mismatched operation, unqualified parameters or flow conflict.
+    pub fn validate_application(&self, ticket: Ticket, result: Applied) -> Result<()> {
+        self.checked_application(ticket, result).map(|_| ())
+    }
+
     /// Consume actual action evidence. A late definitive completion remains
     /// valid for its exact ticket; duplicates or older tickets are stale.
     ///
@@ -561,16 +597,10 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> Authority<S> {
                 entry.flight = None;
             }
             Completion::Applied(result) => {
-                let Some(updated) = entry.apply(flight.action, result)? else {
+                let Some(updated) = self.checked_application(ticket, result)? else {
                     self.slots.as_mut()[ticket.id.slot].0 = None;
                     return Ok(());
                 };
-                if self.slots.as_ref().iter().any(|slot| {
-                    slot.0
-                        .is_some_and(|other| other.id != updated.id && other.key == updated.key)
-                }) {
-                    return Err(Error::Busy);
-                }
                 entry = updated;
                 entry.flight = None;
                 entry.revision = ticket.serial;
