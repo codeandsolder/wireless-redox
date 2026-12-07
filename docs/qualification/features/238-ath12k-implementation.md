@@ -1,0 +1,16 @@
+# Peer link priority and multicast routing: ath12k implementation
+
+Implementation issue #328; hardware qualification remains #238.
+
+## Evidence and wire contract
+
+* Stock Wave 7 host `wifi_3_0.ko` SHA256 `0e91547a5b42bfc54f9a822c33345a95e6a48e71a6dcefc0b68f1713fa29a18a`, ARM `send_mlo_peer_tid_to_link_map_cmd_tlv` at 0x34c3c: fixed header 0x043c0014 at 0x34cd0–0x34d10, per-TID map at 0x34d28–0x34e34, link control at 0x34e48–0x34f24, command 0x48005 at 0x34f48–0x34f64.
+* QSDK 30f8398fa2da1decd57e12f771010c5a215ecab2, `wmi_unified.h` lines 47384–47535 and `wmi_tlv_defs.h` lines 5381–5386; `wmi_unified_11be_tlv.c` lines 1629–1711 and 2052 onward. The preference path does not populate timing fields.
+* Stock PD2 firmware handler d02a54dc–d02a5778, WBE PD2 d02b4b24–d02b4dac. Stock d02a4f28–d02a505c validates TID 0–7 and consumes direction, default and mask; d0140564 stores the hardware mask in a byte. d02a5650–d02a568c derives multicast fallback from the union of map masks and the internal hardware selector. No independent multicast-link command field exists.
+* Stock d02a56e4–d02a5714 uses flag bit 1 for preference/timeouts. d013b448 bounds link count to four and stores timeout halfwords. d02a5718–d02a5778 uses flag bit 0 for tuple selection. d01401e0–d014023c processes four priority positions and calls d013e864 to resolve hardware IDs 0–6. d017d43c corroborates the hardware selector namespace.
+
+Wire sequence (little endian): WMI 0x48005, fixed TLV 0x43c (20-byte payload: PDEV, link peer MAC in two words, zero mapping switch time and expected duration), tag-18 array of 0x43b records (4-byte payload, TID bits 0–4, direction bits 5–6, default bit 7, link mask bits 8–23), empty legacy preference array, tag-18 array containing 0x48f (48-byte payload). Control payload: flags, count, five hardware priority IDs, bitmap of priority-list positions, four AC timeouts. Target consumes at most four positions; fifth is zero padded. Payloads total 92, 156 or 220 bytes including WMI header for zero, eight or sixteen map records respectively. Equal-ID broadcast TTLM event is a different ABI.
+
+## Ownership and limitations
+
+`peer_link_priority::encode` resolves every live link from the existing registry, checks exact association/link incarnations against the shared TTLM authority, converts IEEE masks into physical hardware masks, and converts the requested tuple into priority-position bits. It retains the original target/revision; there is no second route owner and no inferred firmware completion. Static programming rejects scheduled maps; a restrictive tuple also rejects a scheduled map that could later be stranded. All current TX TIDs must retain a logically eligible link and a resident link whenever one exists. Temporary residency loss does not rewrite the permanent logical mapping. No writes on validation failure. Caller serializes topology, negotiation, command publication and actual TX/BA/key ownership; this API does not publish to hardware. Service negotiation, live firmware execution, observed multicast selection and reconfiguration/drain integration remain parent qualification. The existing shared authority owns dynamic/negotiated TTLM and timers; this is a fixed-topology projection only.
