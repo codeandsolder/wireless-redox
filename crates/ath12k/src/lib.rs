@@ -113,3 +113,4 @@ pub mod wmi_peer;
 pub mod wmi_regulatory;
 pub mod wmi_startup;
 pub mod wmi_vdev;
+pub mod wsi_load;
