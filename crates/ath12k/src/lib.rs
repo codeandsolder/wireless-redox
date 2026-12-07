@@ -17,6 +17,7 @@ pub mod clock_telemetry;
 pub mod cookie;
 pub mod cookie_hw;
 pub mod cookie_pool;
+pub mod direct_buffer;
 pub mod dp_hw;
 pub mod dp_idle;
 pub mod dp_irq;
