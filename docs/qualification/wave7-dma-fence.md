@@ -389,3 +389,12 @@ IPQ5332 does not declare this property. Stock root firmware
 No cross-SoC extrapolation is accepted as a fence. PCIe GPIO47 is
 unclaimed by Linux pinmux and the disabled x2 controller does not
 declare reset-gpios. Firmware ownership must be respected.
+
+The live linker symbols also expose exact export table bounds:
+normal 0xffffffc080dbe0a0..0xffffffc080dca1fc,
+GPL 0xffffffc080dca1fc..0xffffffc080dd9fe8 (exclusive ends).
+The verifier requires each discovered record to lie on a 12-byte
+entry boundary within one of these actual tables and the candidate
+to declare GPL. The strengthened preflight passed all 31 imports
+again; three host tests cover missing/duplicate/namespaced records,
+inconsistent runtime base and records outside the actual tables.
