@@ -201,7 +201,9 @@ impl Owner {
                 Ok(Progress::Again)
             }
             Ok(None) => Ok(Progress::Again),
-            Err(htc::PrepareError::Mapping { reason, retirement }) => {
+            Err(htc::PrepareError::Mapping {
+                reason, retirement, ..
+            }) => {
                 self.unmapped = retirement;
                 Err(Failure::Kernel(reason))
             }

@@ -10,12 +10,13 @@
 use crate::{
     dp_lmac,
     htc::{self, ConnectRequest, ConnectResponse, Endpoint, Header, Ready, Service, Trailer},
-    htt, peer,
+    htt, key_program, peer,
     qmi_wlan::{Configuration, Route, RouteError},
-    regulatory, regulatory_policy, scan, vdev, wmi, wmi_assoc, wmi_init, wmi_peer, wmi_regulatory,
-    wmi_startup, wmi_vdev,
+    regulatory, regulatory_policy, scan, vdev, wmi, wmi_assoc, wmi_init, wmi_key, wmi_peer,
+    wmi_regulatory, wmi_startup, wmi_vdev,
 };
 use core::num::{NonZeroU16, NonZeroU64};
+use wireless_mac80211::rx_security::Keys;
 
 /// Identity supplied by the owning device lifecycle. Each device identifier
 /// must be unique among live devices; generations must never be reused
@@ -71,6 +72,8 @@ pub enum Error {
     RegulatoryState(regulatory::Error),
     /// Original hardware scan lifecycle or wire validation failed.
     Scan(scan::Error),
+    /// Original key programming transaction failed.
+    Key(key_program::Error),
     /// WMI initialization has already established the radio.
     RadioAlreadyReady,
     /// The firmware has not acknowledged WMI initialization.
@@ -154,6 +157,17 @@ impl From<regulatory::Error> for Error {
 impl From<wmi_regulatory::Error> for Error {
     fn from(error: wmi_regulatory::Error) -> Self {
         Self::Regulatory(error)
+    }
+}
+
+impl From<key_program::Error> for Error {
+    fn from(error: key_program::Error) -> Self {
+        Self::Key(error)
+    }
+}
+impl From<wmi_key::Error> for Error {
+    fn from(error: wmi_key::Error) -> Self {
+        Self::Key(error.into())
     }
 }
 
@@ -305,14 +319,15 @@ pub type LmacFrame = CommandFrame<{ dp_lmac::MAX_COMMAND_BYTES + 8 }>;
 /// Country selection and its exact response reservation.
 pub type CountryFrame = CommandFrame<28>;
 
-/// One encoded scan-list or scan-start command in caller-owned scratch storage.
+/// One encoded WMI command in caller-owned scratch storage. No key material
+/// is retained in this frame metadata.
 #[derive(Debug)]
-pub struct ScanFrame<T = ControlTicket> {
+pub struct ScratchFrame<T> {
     reservation: Reservation,
     ticket: T,
     bytes: usize,
 }
-impl<T: Copy> ScanFrame<T> {
+impl<T: Copy> ScratchFrame<T> {
     /// Original command ticket.
     #[must_use = "retain the original publication ticket"]
     pub const fn ticket(&self) -> T {
@@ -329,6 +344,11 @@ impl<T: Copy> ScanFrame<T> {
         self.reservation
     }
 }
+
+/// Encoded regulatory scan-list or hardware scan-start command.
+pub type ScanFrame<T = ControlTicket> = ScratchFrame<T>;
+/// Encoded key command; the caller must erase its original sensitive scratch.
+pub type KeyFrame = ScratchFrame<wmi_key::Ticket>;
 
 /// Encoded virtual device lifecycle command.
 pub type VdevFrame = CommandFrame<{ wmi_vdev::MAX_COMMAND_BYTES + 8 }, vdev::Ticket>;
@@ -363,6 +383,7 @@ struct ValidatedCommand(Command);
 pub(crate) struct Publication {
     credits: [u32; htc::ENDPOINT_COUNT as usize],
     command: Option<ValidatedCommand>,
+    key: Option<wmi_key::Ticket>,
     vdevs: vdev::Publications,
     capture_invalidated: bool,
 }
@@ -373,6 +394,7 @@ enum Purpose {
     Startup(ControlTicket),
     Monitor(ControlTicket),
     Scan(ControlTicket),
+    Key(NonZeroU64),
     Vdev {
         ticket: vdev::Ticket,
         delete: bool,
@@ -470,6 +492,13 @@ pub enum Inbound<'a> {
     Scan {
         /// Original scan operation and correlated update.
         receipt: scan::Receipt,
+        /// Transmit pipe to poll for completion progress.
+        poll_tx_pipe: u8,
+    },
+    /// Exact firmware key programming response.
+    Key {
+        /// Original key operation and terminal firmware status.
+        receipt: wmi_key::Receipt,
         /// Transmit pipe to poll for completion progress.
         poll_tx_pipe: u8,
     },
@@ -670,6 +699,8 @@ pub struct Transport {
     vdevs: vdev::Registry,
     regulatory: regulatory::Owner,
     scan: Option<scan::Lane>,
+    key_lane: Option<wmi_key::Lane>,
+    key_peer: Option<peer::Resolved>,
 }
 
 /// Preallocated, one-shot storage for one device boot's HTC transport.
@@ -716,6 +747,8 @@ impl TransportSlot {
             scan_pending: None,
             vdevs: vdev::Registry::new(),
             scan: None,
+            key_lane: None,
+            key_peer: None,
             regulatory: regulatory::Owner::new(BootIdentity {
                 device: NonZeroU64::MIN,
                 generation: NonZeroU64::MIN,
@@ -1305,6 +1338,7 @@ impl Transport {
         if !self.vdevs.regulatory_idle()
             || self.scan_pending.is_some()
             || self.scan_state().is_some()
+            || self.key_peer.is_some()
             || self.monitor_pending.is_some()
             || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
         {
@@ -1734,6 +1768,12 @@ impl Transport {
     ) -> Result<VdevFrame, Error> {
         let rf = matches!(command, vdev::Command::Start(_) | vdev::Command::Up(_));
         let delete = matches!(command, vdev::Command::Delete(_));
+        if self
+            .key_peer
+            .is_some_and(|peer| peer.spec.vif == command.target())
+        {
+            return Err(wmi_key::Error::Busy.into());
+        }
         if self.scan_state().is_some_and(|(identity, state)| {
             identity.target() == command.target()
                 && (state == scan::State::Prepared
@@ -1806,6 +1846,99 @@ impl Transport {
         Ok(())
     }
 
+    /// Prepare a command from the original claimed shared MAC key operation.
+    /// The transaction records the exact reserved firmware ticket, and the
+    /// only key lane is committed together with the CE doorbell and credits.
+    /// The caller must erase the scratch extent after mapping or failure.
+    /// # Errors
+    /// Stale peer/VIF, key state, unavailable credits or insufficient scratch.
+    pub fn prepare_key<K: AsRef<[u8]>>(
+        &mut self,
+        peers: &peer::Registry<'_>,
+        transaction: &mut key_program::Transaction<'_>,
+        keys: &Keys<K>,
+        link: peer::LinkId,
+        scratch: &mut [u8],
+    ) -> Result<KeyFrame, Error> {
+        let peer = transaction.waiting_peer(link)?;
+        self.check_peer_vif(peer.spec.vif)?;
+        if peers.live_link(link)? != peer {
+            return Err(key_program::Error::Inventory.into());
+        }
+        if self.key_peer.is_some() {
+            return Err(wmi_key::Error::Busy.into());
+        }
+        let endpoint = self.runtime_radio()?.plan().endpoint();
+        let bytes = transaction.encode(keys, link, scratch)?;
+        let binding = self.binding(endpoint).ok_or(Error::UnboundEndpoint)?;
+        let pipe = crate::ce_profile::HOST
+            .get(usize::from(binding.tx_pipe))
+            .ok_or(Error::WrongPipe)?;
+        if bytes.saturating_add(8) > usize::try_from(pipe.max_bytes).unwrap_or(usize::MAX) {
+            return Err(Error::MessageTooLong);
+        }
+        let mut reservation = self.reserve(endpoint, bytes)?;
+        let ticket = match self
+            .key_lane
+            .as_mut()
+            .ok_or(Error::RadioNotReady)
+            .and_then(|lane| transaction.reserve(link, lane).map_err(Error::from))
+        {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.cancel(reservation, None)
+                    .map_err(|failure| failure.reason)?;
+                return Err(error);
+            }
+        };
+        self.key_peer = Some(peer);
+        reservation.purpose = Purpose::Key(ticket.serial());
+        Ok(KeyFrame {
+            reservation,
+            ticket,
+            bytes,
+        })
+    }
+
+    /// Fault only the exact published key operation. The original MAC
+    /// transaction consumes the returned ambiguous receipt before recovery.
+    /// # Errors
+    /// Stale, unpublished or closed key lane.
+    pub fn key_timeout(&mut self, ticket: wmi_key::Ticket) -> Result<wmi_key::Receipt, Error> {
+        if self.lane == Lane::Faulted {
+            return Err(Error::ControlState);
+        }
+        let receipt = self
+            .key_lane
+            .as_mut()
+            .ok_or(Error::RadioNotReady)?
+            .timeout(ticket)?;
+        self.lane = Lane::Faulted;
+        Ok(receipt)
+    }
+
+    fn validate_key(
+        &self,
+        serial: NonZeroU64,
+        peers: Option<&peer::Registry<'_>>,
+        publish: bool,
+    ) -> Result<wmi_key::Ticket, Error> {
+        let ticket = self
+            .key_lane
+            .as_ref()
+            .ok_or(Error::RadioNotReady)?
+            .reserved(serial)?;
+        if publish {
+            let original = self.key_peer.ok_or(Error::InvalidReservation)?;
+            self.check_peer_vif(original.spec.vif)?;
+            let peers = peers.ok_or(Error::PeerRegistryRequired)?;
+            if peers.live_link(original.link)? != original {
+                return Err(key_program::Error::Inventory.into());
+            }
+        }
+        Ok(ticket)
+    }
+
     /// Reserve an exact group peer command together with device-local HTC
     /// credits. Self/BSS peer creation is valid on a created, not yet started VDEV.
     /// # Errors
@@ -1815,6 +1948,12 @@ impl Transport {
         peers: &mut peer::Registry<'_>,
         command: peer::Command<'_>,
     ) -> Result<PeerFrame, Error> {
+        if self
+            .key_peer
+            .is_some_and(|peer| peer.link == command.link())
+        {
+            return Err(wmi_key::Error::Busy.into());
+        }
         let target = peers.target(command.link())?.vif;
         self.check_peer_vif(target)?;
         let endpoint = self.runtime_radio()?.plan().endpoint();
@@ -1842,8 +1981,17 @@ impl Transport {
         reservation: &Reservation,
         peers: Option<&peer::Registry<'_>>,
         publish: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<wmi_key::Ticket>, Error> {
         match reservation.purpose {
+            Purpose::Key(serial) => self.validate_key(serial, peers, publish).map(Some),
+            Purpose::Vdev { ticket, .. }
+                if publish
+                    && self
+                        .key_peer
+                        .is_some_and(|peer| peer.spec.vif == ticket.target()) =>
+            {
+                Err(wmi_key::Error::Busy.into())
+            }
             Purpose::Vdev { rf: true, .. } if publish && !self.regulatory_programmed() => {
                 Err(regulatory::Error::NotProgrammed.into())
             }
@@ -1851,18 +1999,21 @@ impl Transport {
                 ticket,
                 delete: true,
                 ..
-            } if publish => Self::check_peer_drain(peers, ticket.target()),
+            } if publish => Self::check_peer_drain(peers, ticket.target()).map(|()| None),
             Purpose::Peer(ticket) => {
                 let peers = peers.ok_or(Error::PeerRegistryRequired)?;
                 if publish {
+                    if self.key_peer.is_some_and(|peer| peer.link == ticket.link()) {
+                        return Err(wmi_key::Error::Busy.into());
+                    }
                     self.check_peer_vif(peers.target(ticket.link())?.vif)?;
                     peers.validate_publication(ticket)?;
                 } else {
                     peers.validate_unpublished(ticket)?;
                 }
-                Ok(())
+                Ok(None)
             }
-            _ => Ok(()),
+            _ => Ok(None),
         }
     }
 
@@ -2075,7 +2226,12 @@ impl Transport {
                 wmi_vdev::is_command(id)
                     || wmi_peer::is_command(id)
                     || wmi_regulatory::is_command(id)
-                    || matches!(id, wmi::MessageId::SCAN | wmi::MessageId::STOP_SCAN)
+                    || matches!(
+                        id,
+                        wmi::MessageId::SCAN
+                            | wmi::MessageId::STOP_SCAN
+                            | wmi::MessageId::INSTALL_KEY
+                    )
             })
         {
             return Err(Error::ControlState);
@@ -2171,7 +2327,10 @@ impl Transport {
                 self.validate_monitor(mode, self.monitor_mode().ok_or(Error::LmacNotReady)?)?;
                 Ok(Some(command))
             }
-            (Lane::Running, Purpose::Service | Purpose::Vdev { .. } | Purpose::Peer(_)) => Ok(None),
+            (
+                Lane::Running,
+                Purpose::Service | Purpose::Key(_) | Purpose::Vdev { .. } | Purpose::Peer(_),
+            ) => Ok(None),
             _ => Err(Error::ControlState),
         }
     }
@@ -2234,7 +2393,7 @@ impl Transport {
         reservation: Reservation,
         retirement: Retirement,
         peers: Option<&mut peer::Registry<'_>>,
-    ) -> Result<(), RetirementError> {
+    ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
         if reservation.boot != self.boot {
             return Err(RetirementError {
                 reason: Error::WrongBoot,
@@ -2260,7 +2419,7 @@ impl Transport {
             | (
                 Retirement::Cancelled,
                 _,
-                Purpose::Service | Purpose::Vdev { .. } | Purpose::Peer(_),
+                Purpose::Service | Purpose::Key(_) | Purpose::Vdev { .. } | Purpose::Peer(_),
             ) => Ok(None),
             _ => Err(Error::ControlState),
         };
@@ -2273,16 +2432,19 @@ impl Transport {
                 });
             }
         };
-        if let Err(reason) = self.validate_dependencies(
+        let key = match self.validate_dependencies(
             &reservation,
             peers.as_deref(),
             retirement == Retirement::Published,
         ) {
-            return Err(RetirementError {
-                reason,
-                reservation,
-            });
-        }
+            Ok(key) => key,
+            Err(reason) => {
+                return Err(RetirementError {
+                    reason,
+                    reservation,
+                });
+            }
+        };
         let vdev = match reservation.purpose {
             Purpose::Vdev { ticket, .. } => match self
                 .vdevs
@@ -2300,6 +2462,7 @@ impl Transport {
             | Purpose::Startup(_)
             | Purpose::Monitor(_)
             | Purpose::Scan(_)
+            | Purpose::Key(_)
             | Purpose::Peer(_) => None,
         };
         let state = self.state_mut(reservation.header.endpoint);
@@ -2329,7 +2492,26 @@ impl Transport {
             }
         }
         self.retire_command(command, retirement);
-        Ok(())
+        let receipt = key.and_then(|ticket| self.retire_key(ticket, retirement));
+        Ok(receipt)
+    }
+
+    fn retire_key(
+        &mut self,
+        ticket: wmi_key::Ticket,
+        retirement: Retirement,
+    ) -> Option<wmi_key::Receipt> {
+        let lane = self.key_lane.as_mut()?;
+        match retirement {
+            Retirement::Published => {
+                lane.commit_publish(ticket);
+                None
+            }
+            Retirement::Cancelled => {
+                self.key_peer = None;
+                Some(lane.commit_cancel(ticket))
+            }
+        }
     }
 
     fn retire_command(&mut self, command: Option<Command>, retirement: Retirement) {
@@ -2388,7 +2570,12 @@ impl Transport {
         if next > state.reserved {
             return Err(Error::InvalidReservation);
         }
-        self.validate_dependencies(reservation, peers, true)?;
+        if let Some(ticket) = self.validate_dependencies(reservation, peers, true)? {
+            if publication.key.is_some() {
+                return Err(Error::InvalidReservation);
+            }
+            publication.key = Some(ticket);
+        }
         if let Purpose::Vdev { ticket, .. } = reservation.purpose {
             self.vdevs
                 .validate_publication(ticket, &mut publication.vdevs)?;
@@ -2415,6 +2602,9 @@ impl Transport {
         if let Some(command) = publication.command {
             self.publish_command(command.0);
         }
+        if let Some(ticket) = publication.key {
+            self.retire_key(ticket, Retirement::Published);
+        }
     }
 
     /// Consume the reservation after successful CE publication. Do not
@@ -2428,6 +2618,7 @@ impl Transport {
         peers: Option<&mut peer::Registry<'_>>,
     ) -> Result<(), RetirementError> {
         self.retire(reservation, Retirement::Published, peers)
+            .map(|_| ())
     }
 
     /// Roll back an unpublished frame after DMA mapping or CE setup failure.
@@ -2438,7 +2629,7 @@ impl Transport {
         &mut self,
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
-    ) -> Result<(), RetirementError> {
+    ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
         self.retire(reservation, Retirement::Cancelled, peers)
     }
 
@@ -2533,18 +2724,18 @@ impl Transport {
                     });
                 }
                 if WMI_SERVICES.contains(&binding.service)
-                    && frame.payload.first_chunk::<4>().is_some_and(|header| {
-                        wmi::Header::from_wire(*header).id == wmi::MessageId::REG_CHAN_LIST_EXT
-                    })
+                    && let Some(header) = frame.payload.first_chunk::<4>()
                 {
-                    return self.accept_regulatory(binding, frame);
-                }
-                if WMI_SERVICES.contains(&binding.service)
-                    && frame.payload.first_chunk::<4>().is_some_and(|header| {
-                        wmi::Header::from_wire(*header).id == wmi::MessageId::SCAN
-                    })
-                {
-                    return self.accept_scan(endpoint, binding, frame);
+                    match wmi::Header::from_wire(*header).id {
+                        wmi::MessageId::REG_CHAN_LIST_EXT => {
+                            return self.accept_regulatory(binding, frame);
+                        }
+                        wmi::MessageId::SCAN => return self.accept_scan(endpoint, binding, frame),
+                        wmi::MessageId::INSTALL_KEY_COMPLETE => {
+                            return self.accept_key(endpoint, binding, frame);
+                        }
+                        _ => {}
+                    }
                 }
                 if binding.service.credit_flow()
                     && frame.payload.first_chunk::<4>().is_some_and(|header| {
@@ -2656,6 +2847,7 @@ impl Transport {
                     || self
                         .scan_state()
                         .is_some_and(|(_, state)| state != scan::State::Prepared)
+                    || self.key_peer.is_some()
                     || self.monitor_pending.is_some()
                     || matches!(self.monitor_mode(), Some(dp_lmac::MonitorMode::Capture(_)))
                 {
@@ -2804,6 +2996,33 @@ impl Transport {
         self.accept_peer(peers, peer::WireEvent::Wmi(event), Some(binding.tx_pipe))
     }
 
+    fn accept_key<'a>(
+        &mut self,
+        endpoint: Endpoint,
+        binding: Binding,
+        frame: htc::Frame<'a>,
+    ) -> Result<Inbound<'a>, Error> {
+        self.apply_credits(frame.trailer)?;
+        if endpoint != self.runtime_radio()?.plan().endpoint() {
+            return Err(Error::InvalidService);
+        }
+        let completion = wmi_key::Completion::parse(frame.payload)?;
+        let receipt = self
+            .key_lane
+            .as_mut()
+            .ok_or(Error::RadioNotReady)?
+            .complete(self.boot, completion)?;
+        if completion.status == 0 {
+            self.key_peer = None;
+        } else {
+            self.lane = Lane::Faulted;
+        }
+        Ok(Inbound::Key {
+            receipt,
+            poll_tx_pipe: binding.tx_pipe,
+        })
+    }
+
     fn accept_scan<'a>(
         &mut self,
         endpoint: Endpoint,
@@ -2854,6 +3073,7 @@ impl Transport {
             Ok(ready) => {
                 self.radio_ready = Some(ready);
                 self.scan = Some(scan::Lane::new(ready.radio()));
+                self.key_lane = Some(wmi_key::Lane::new(ready.radio()));
                 self.lane = Lane::Running;
                 Ok(())
             }

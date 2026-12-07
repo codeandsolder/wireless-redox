@@ -18,7 +18,7 @@ use crate::{
         self, BootIdentity, ControlFrame, ControlPhase, ControlTicket, Inbound, ReadyEvent,
         Reservation, RetirementError, Transport, TransportSlot,
     },
-    vdev, wmi_regulatory,
+    vdev, wmi_key, wmi_regulatory,
 };
 
 /// Rejection of a receive packet or boot transition.
@@ -119,6 +119,13 @@ pub enum Event {
         /// Transmit pipe to poll after dispatch.
         poll_tx_pipe: u8,
     },
+    /// Exact key programming completion.
+    Key {
+        /// Original key operation and terminal firmware status.
+        receipt: wmi_key::Receipt,
+        /// Transmit pipe to poll after dispatch.
+        poll_tx_pipe: u8,
+    },
     /// Virtual device lifecycle notification.
     Vdev {
         /// Exact virtual device operation receipt.
@@ -174,6 +181,13 @@ impl Event {
                 receipt,
                 poll_tx_pipe,
             } => Self::Scan {
+                receipt,
+                poll_tx_pipe,
+            },
+            Inbound::Key {
+                receipt,
+                poll_tx_pipe,
+            } => Self::Key {
                 receipt,
                 poll_tx_pipe,
             },
@@ -418,6 +432,18 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
         Ok(())
     }
 
+    /// Fault only the original published key operation and retain its receipt.
+    /// # Errors
+    /// Stale operation, wrong boot or closed transport.
+    pub fn key_timeout(&mut self, ticket: wmi_key::Ticket) -> Result<wmi_key::Receipt, Error> {
+        let receipt = self
+            .transport_mut()?
+            .key_timeout(ticket)
+            .map_err(Error::Transport)?;
+        self.closed = true;
+        Ok(receipt)
+    }
+
     /// Close this boot only for an exact unresolved published scan.
     /// # Errors
     /// Stale or unpublished scan, or closed transport.
@@ -453,7 +479,7 @@ impl<S: core::ops::DerefMut<Target = TransportSlot>> Ingress<S> {
         &mut self,
         reservation: Reservation,
         peers: Option<&mut peer::Registry<'_>>,
-    ) -> Result<(), RetirementError> {
+    ) -> Result<Option<wmi_key::Receipt>, RetirementError> {
         match self.transport.get_mut() {
             Some(transport) => transport.cancel(reservation, peers),
             None => Err(RetirementError {

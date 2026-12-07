@@ -457,17 +457,40 @@ mod startup_codegen {
     type Owner = hif_start::Owner<ProbeProtocol>;
     type Controller = htc::Controller<ProbeProtocol>;
     #[used]
+    static KEY_PREPARE: fn(
+        &Controller,
+        &mut wireless_ath12k::key_program::Transaction<'_>,
+        &wireless_mac80211::rx_security::Keys<[u8; 16]>,
+        wireless_ath12k::peer::LinkId,
+    ) -> core::result::Result<htc::Pending, htc::PrepareError> =
+        Controller::prepare_key::<[u8; 16]>;
+    #[used]
+    static KEY_TIMEOUT: fn(
+        &Controller,
+        wireless_ath12k::wmi_key::Ticket,
+    ) -> core::result::Result<
+        wireless_ath12k::wmi_key::Receipt,
+        htc_ingress::Error,
+    > = Controller::key_timeout;
+    #[used]
     static SCAN_START: for<'a, 'b> fn(
-        &super::regulatory_control::Owner, &hif_start::Runtime<'a, ProbeProtocol>,
-        wireless_ath12k::transport::VifTarget, wireless_ath12k::scan::Request<'b>, &mut [u8],
-    ) -> core::result::Result<htc::Pending, htc::PrepareError> = super::regulatory_control::Owner::prepare_scan_start::<ProbeProtocol>;
+        &super::regulatory_control::Owner,
+        &hif_start::Runtime<'a, ProbeProtocol>,
+        wireless_ath12k::transport::VifTarget,
+        wireless_ath12k::scan::Request<'b>,
+        &mut [u8],
+    )
+        -> core::result::Result<htc::Pending, htc::PrepareError> =
+        super::regulatory_control::Owner::prepare_scan_start::<ProbeProtocol>;
     #[used]
     static SCAN_STOP: fn(
-        &Controller, wireless_ath12k::scan::Identity,
+        &Controller,
+        wireless_ath12k::scan::Identity,
     ) -> core::result::Result<htc::Pending, htc::PrepareError> = Controller::prepare_scan_stop;
     #[used]
     static SCAN_TIMEOUT: fn(
-        &Controller, wireless_ath12k::scan::Identity,
+        &Controller,
+        wireless_ath12k::scan::Identity,
     ) -> core::result::Result<(), htc_ingress::Error> = Controller::scan_timeout;
     type Registration = wlfw::Registration<ProbeControl>;
     type MonitorRegistration = super::monitor_netdev::Registered<ProbeProtocol>;
