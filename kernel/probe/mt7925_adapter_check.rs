@@ -341,7 +341,12 @@ mod lifecycle_check {
                 .then_some(())
                 .ok_or(EPIPE)
         }
-        fn unpublish(&mut self) {}
+        fn unpublish(&mut self) -> Result {
+            Ok(())
+        }
+        fn retire_frontend(&mut self) -> Result {
+            Ok(())
+        }
     }
 
     type PciDriver = mt7925_driver::Driver<Diagnostic>;

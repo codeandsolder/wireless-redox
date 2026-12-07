@@ -84,12 +84,24 @@ pub trait Platform {
     /// Permanently close upper admission, join all upper producers and
     /// return outstanding exclusive leases. Must also handle a partial
     /// publication. No platform-owned callback may retain an entry borrow.
-    fn close(&mut self);
+    ///
+    /// # Errors
+    /// Some original producer or exclusive lease has not joined. The
+    /// native graph must not be retired until this operation succeeds.
+    fn close(&mut self) -> Result<(), Self::Error>;
 
     /// Retire the native graph through its original physical fence.
     /// # Errors
     /// The original graph remains owned, possibly partly retired.
-    fn retire(&mut self) -> Result<(), Self::Error>;
+    fn retire_native(&mut self) -> Result<(), Self::Error>;
+
+    /// Join the shared frontend only after native fence/drain callbacks.
+    /// The original shared inventory and terminal owners must remain
+    /// alive until this operation succeeds. No hardware access is allowed.
+    ///
+    /// # Errors
+    /// Original frontend or terminal ownership has not drained.
+    fn retire_frontend(&mut self) -> Result<(), Self::Error>;
 
     /// Best-effort containment while the PCI device is still bound.
     /// This does not release any DMA mappings or qualify a fence.
@@ -98,10 +110,19 @@ pub trait Platform {
     fn contain(&mut self) -> Result<(), Self::Error>;
 }
 
+/// Last completed retirement boundary, separate from external admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Cleanup {
+    Close,
+    Native,
+    Frontend,
+}
+
 /// One non-reusable outer bus entry.
 #[derive(Debug)]
 pub struct Owner {
     state: State,
+    cleanup: Cleanup,
 }
 
 impl Owner {
@@ -110,6 +131,7 @@ impl Owner {
     pub const fn new() -> Self {
         Self {
             state: State::Prepared,
+            cleanup: Cleanup::Close,
         }
     }
 
@@ -120,16 +142,32 @@ impl Owner {
     }
 
     fn retire<P: Platform>(&mut self, platform: &mut P) -> Result<(), Retained<P::Error>> {
-        match platform.retire() {
-            Ok(()) => {
-                self.state = State::Retired;
-                Ok(())
+        if self.cleanup == Cleanup::Close {
+            if let Err(retirement) = platform.close() {
+                return Err(Retained {
+                    retirement,
+                    containment: platform.contain().err(),
+                });
             }
-            Err(retirement) => Err(Retained {
-                retirement,
-                containment: platform.contain().err(),
-            }),
+            self.cleanup = Cleanup::Native;
         }
+        if self.cleanup == Cleanup::Native {
+            if let Err(retirement) = platform.retire_native() {
+                return Err(Retained {
+                    retirement,
+                    containment: platform.contain().err(),
+                });
+            }
+            self.cleanup = Cleanup::Frontend;
+        }
+        // Native hardware and DMA owners are already retired. In particular
+        // do not touch the device again on a frontend-only retirement error.
+        platform.retire_frontend().map_err(|retirement| Retained {
+            retirement,
+            containment: None,
+        })?;
+        self.state = State::Retired;
+        Ok(())
     }
 
     /// Start the original owner. On a retained failure the bus must keep
@@ -151,7 +189,6 @@ impl Owner {
             }
             Err(startup) => {
                 self.state = State::Closed;
-                platform.close();
                 match self.retire(platform) {
                     Ok(()) => Err(ProbeFailure::Retired(startup)),
                     Err(retained) => Err(ProbeFailure::Closed { startup, retained }),
@@ -172,7 +209,6 @@ impl Owner {
         match self.state {
             State::Prepared | State::Live => {
                 self.state = State::Closed;
-                platform.close();
             }
             State::Closed => {}
             State::Retired => return Ok(()),
