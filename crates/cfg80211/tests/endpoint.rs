@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use core::num::NonZeroU64;
-use wireless_cfg80211::endpoint::{Error, Queue, Rejected, State};
+use wireless_cfg80211::endpoint::{Error, Queue, Rejected, RetryWhen, State};
 
 #[test]
 fn bounded_fifo_wrap_and_exact_completion() -> Result<(), Error> {
@@ -126,7 +126,9 @@ fn retry_reserves_fifo_capacity_and_never_crosses_close() -> Result<(), Error> {
     queue.push(2).map_err(|_| Error::Storage)?;
     queue.push(3).map_err(|_| Error::Storage)?;
     assert!(matches!(queue.push(4), Err(Rejected::Full(4))));
-    queue.retry(ticket, owner).map_err(|error| error.reason)?;
+    queue
+        .retry(ticket, owner, RetryWhen::Ready)
+        .map_err(|error| error.reason)?;
     for expected in [1, 2] {
         let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
         assert_eq!(packet.into_parts(), (active, expected));
@@ -135,16 +137,74 @@ fn retry_reserves_fifo_capacity_and_never_crosses_close() -> Result<(), Error> {
     let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
     let (_, owner) = packet.into_parts();
     queue.deactivate();
-    let error = queue.retry(ticket, owner).err().ok_or(Error::Dispatch)?;
+    let error = queue
+        .retry(ticket, owner, RetryWhen::Ready)
+        .err()
+        .ok_or(Error::Dispatch)?;
     assert_eq!(error.reason, Error::State);
     assert_eq!(error.owner, 3);
     assert!(queue.drained());
     let new = queue.activate(4)?;
     assert_ne!(new, active);
     assert_eq!(
-        queue.retry(ticket, 5).err().ok_or(Error::Dispatch)?.owner,
+        queue
+            .retry(ticket, 5, RetryWhen::Ready)
+            .err()
+            .ok_or(Error::Dispatch)?
+            .owner,
         5
     );
     assert_eq!(queue.active(), Some(new));
+    Ok(())
+}
+
+#[test]
+fn downstream_credit_parks_fifo_without_losing_racing_notification() -> Result<(), Error> {
+    for racing in [false, true] {
+        let mut queue = Queue::new(NonZeroU64::MIN, [None, None, None])?;
+        queue.up()?;
+        let active = queue.activate(4)?;
+        queue.push(1).map_err(|_| Error::Storage)?;
+        let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
+        let (_, owner) = packet.into_parts();
+        if racing {
+            assert!(!queue.credit());
+        }
+        queue
+            .retry(ticket, owner, RetryWhen::Credit)
+            .map_err(|error| error.reason)?;
+        queue.push(2).map_err(|_| Error::Storage)?;
+        assert_eq!(queue.ready(), racing);
+        if !racing {
+            assert!(queue.dispatch()?.is_none());
+            assert!(queue.credit());
+        }
+        assert!(!queue.credit());
+        for expected in [1, 2] {
+            let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
+            assert_eq!(packet.into_parts(), (active, expected));
+            queue.complete(ticket)?;
+        }
+        assert!(!queue.credit());
+        queue.push(3).map_err(|_| Error::Storage)?;
+        let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
+        queue
+            .retry(ticket, packet.into_parts().1, RetryWhen::Credit)
+            .map_err(|error| error.reason)?;
+        queue.deactivate();
+        assert!(!queue.credit());
+        assert_eq!(
+            queue.discard().ok_or(Error::Storage)?.into_parts(),
+            (active, 3)
+        );
+        assert!(queue.drained());
+        let next = queue.activate(4)?;
+        assert_ne!(next, active);
+        queue.push(4).map_err(|_| Error::Storage)?;
+        assert!(queue.ready());
+        let (ticket, packet) = queue.dispatch()?.ok_or(Error::Storage)?;
+        assert_eq!(packet.into_parts(), (next, 4));
+        queue.complete(ticket)?;
+    }
     Ok(())
 }

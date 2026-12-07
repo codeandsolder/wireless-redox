@@ -278,11 +278,15 @@ impl<I: ProfileSource, F, G, R: PolicyProvider, H: Signals> CoreSink<I, F, G, R,
             return Err(dispatch::Error::BUSY);
         }
         if let Some(target) = self.target() {
-            if !target.core.inspect_retained(target.id, |frontend, _| {
-                target.owner(frontend).is_ok_and(|data| data.status_empty())
-            })? {
-                return Err(dispatch::Error::BUSY);
-            }
+            let credit = target.core.inspect_retained(target.id, |frontend, _| {
+                let owner = target.owner(frontend)?;
+                if !owner.status_empty() {
+                    return Err(dispatch::Error::BUSY);
+                }
+                Ok(owner.take_credit_wake())
+            })??;
+            // Break the original capacity producer/Core cycle outside Core.
+            drop(credit);
         }
         let original = core::mem::replace(&mut *self.target.lock(), Binding::Detached);
         drop(original);

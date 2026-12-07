@@ -13,9 +13,20 @@ use wireless_mt7925::session::Epoch;
 use super::{Family, FamilyCore, Host, Rx, Status, StatusSink, data, data_ref, endpoint, errno};
 use crate::{
     mt7925_netdev::scheduled::{pump::Pump, terminal},
+    mt7925_production::Wake,
     production_rx::{Ingress, Receiver},
     production_status::CoreSink,
 };
+
+/// Original scheduler credit publisher. It may be kicked under Core;
+/// the existing deferred worker resolves the live frontend afterwards.
+struct CreditWake<S: terminal::Sink>(Arc<terminal::Deferred<S>>);
+
+impl<S: terminal::Sink> Wake for CreditWake<S> {
+    fn kick(&self) {
+        terminal::Deferred::request_wake(&self.0);
+    }
+}
 
 pub(super) struct Runtime<H: Host> {
     sink: StatusSink<H>,
@@ -56,6 +67,14 @@ impl<H: Host> Runtime<H> {
                 wake_data::<H>,
             )
             .map_err(errno)?;
+        let credit: Arc<dyn Wake> = Arc::new(CreditWake(self.terminal.clone()), GFP_KERNEL)?;
+        family
+            .core
+            .preparing(id, |frontend| {
+                data::<H>(frontend)?.install_credit_wake(credit)
+            })
+            .map_err(errno)?
+            .map_err(errno)?;
         self.receive
             .bind(Ingress::new(
                 family.core.clone(),
@@ -85,7 +104,7 @@ impl<H: Host> Runtime<H> {
     }
 }
 
-/// A real scheduler credit was reclaimed by Deferred, outside native
+/// A real hardware or scheduler credit was reclaimed, outside native
 /// locks. Resolve the original live pump from the exact retained wiphy
 /// and epoch, clone under Core, and kick only after dropping Core.
 /// A late completion can still retire status in Closing but cannot
@@ -102,6 +121,8 @@ fn wake_data<H: Host>(core: &FamilyCore<H>, id: WiphyId, epoch: Epoch) {
             if pump.wiphy() != id || pump.epoch() != epoch {
                 return None;
             }
+            // Queue only, never enter Core from the endpoint callback.
+            device.interfaces.credit();
             Some(pump.clone())
         })
         .ok()
