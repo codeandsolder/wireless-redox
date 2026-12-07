@@ -195,7 +195,7 @@ const SU: Su = Su {
     nss_code: 2,
     target_rssi: -65,
 };
-fn request<'a>(users: &'a [User<'a>], trigger: Trigger) -> Request<'a> {
+const fn request<'a>(users: &'a [User<'a>], trigger: Trigger) -> Request<'a> {
     Request {
         route: ROUTE,
         generation: ONE,
@@ -272,7 +272,7 @@ fn rx(address: [u8; 6]) -> Result<Rx, Error> {
 }
 
 #[test]
-fn exact_commands_and_admission() -> Result<(), Box<dyn std::error::Error>> {
+fn exact_commands() -> Result<(), Box<dyn std::error::Error>> {
     let caps = services().map_err(|e| format!("{e:?}"))?;
     with_peers(|table, peers| {
         let users = users(peers);
@@ -312,6 +312,17 @@ fn exact_commands_and_admission() -> Result<(), Box<dyn std::error::Error>> {
             ])
             .as_slice())
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn rejects_unqualified_admission() -> Result<(), Box<dyn std::error::Error>> {
+    let caps = services().map_err(|e| format!("{e:?}"))?;
+    with_peers(|table, peers| {
+        let users = users(peers);
+        let su = request(&users[..1], Trigger::Su(SU));
+        let mu = request(&users, Trigger::Mu);
         assert_eq!(
             Transaction::reserve(mu, &Services::default(), table).err(),
             Some(Error::Unsupported)
@@ -509,7 +520,7 @@ fn reassociation_and_unknown_publication_do_not_reuse_admission()
         assert_eq!(txn.rx(ingress(11), report, table), Err(Error::Phase));
         assert_eq!(txn.fenced(ROUTE, ONE), Ok(()));
         let mut txn = Transaction::reserve(req, &caps, table).map_err(|e| format!("{e:?}"))?;
-        let _ = table
+        table
             .begin_delete(peers[0].link)
             .map_err(|e| format!("{e:?}"))?;
         assert_eq!(txn.arm(req, &caps, table), Err(Error::Identity));
