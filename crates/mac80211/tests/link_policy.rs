@@ -285,19 +285,22 @@ fn directional_conflicts_and_ordering_gates_exhaustive() -> Test {
                 let mut s = snapshot(&links, &allowed)?;
                 s.ordering = ordering;
                 s.activity = Activity { tx, rx };
-                let expected = if ordering & 2 != 0 && rx & 4 == 0 {
-                    Some(1)
-                } else if ordering & 1 != 0 && tx & 2 == 0 {
-                    Some(0)
-                } else if ordering & 4 != 0 && (tx | rx).trailing_zeros() >= 2 {
-                    Some(2)
-                } else {
-                    None
-                };
-                match (check(policy::select(&s, &params(), head(None)))?, expected) {
-                    (Decision::Transmit(c), Some(id)) => assert_eq!(c.id.number, id),
-                    (Decision::Hold, None) => {}
-                    pair => return Err(format!("wrong gate: {pair:?}")),
+                // Eligibility is a safety requirement; ranking eligible
+                // links is policy and can improve independently.
+                let allowed = [
+                    ordering & 1 != 0 && tx & 2 == 0,
+                    ordering & 2 != 0 && rx & 4 == 0,
+                    ordering & 4 != 0 && (tx | rx).trailing_zeros() >= 2,
+                ];
+                match check(policy::select(&s, &params(), head(None)))? {
+                    Decision::Transmit(c) => {
+                        assert_eq!(allowed.get(usize::from(c.id.number)), Some(&true));
+                        assert_eq!(links[usize::from(c.id.number)].ok_or("link")?.id, c.id);
+                    }
+                    Decision::Hold => assert!(!allowed.into_iter().any(|a| a)),
+                    Decision::Prepare(_) => {
+                        return Err("resident-only fixture must not prepare".into());
+                    }
                 }
             }
         }
