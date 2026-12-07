@@ -23,8 +23,8 @@ if [ "$extra" = "-" ]; then extra=; else extra=$(realpath "$extra"); fi
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 work=$(mktemp -d "$scratch/native-client-vm.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
-. "$here/reference/build-oracle.sh"
-compile_oracle "$work" "$here/reference/client_abi_init.c" init "$@" -std=gnu17 -O2 -Wall -Wextra -Werror
+. "$here/reference/build-fixture.sh"
+compile_fixture "$work" "$here/reference/client_abi_init.c" init "$@" -std=gnu17 -O2 -Wall -Wextra -Werror
 # Link static PID 1; the actual clients are dynamically linked, unmodified.
 (cd "$work"; "$@" -static init.o -o init)
 printf 'ap_scan=1\n' > "$work/supplicant.conf"

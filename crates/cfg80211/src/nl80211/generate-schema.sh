@@ -47,12 +47,12 @@ awk '
     print "TABLE(" line ")"
 }
 ' "$work/policy.inc" > "$work/tables.inc"
-. "$repo/scripts/reference/build-oracle.sh"
-compile_oracle "$work" "$here/schema-oracle.c" oracle "$@" -std=c17 -O2 -Wall -Wextra -Werror -I.
-link_oracle "$work" oracle "$@"
-"$work/oracle" uapi > "$work/uapi.rs"
-"$work/oracle" schema > "$work/schema.rs"
-"$work/oracle" kernel > "$work/genl_policy.inc"
+. "$repo/scripts/reference/build-fixture.sh"
+compile_fixture "$work" "$here/schema-declarations.c" declarations "$@" -std=c17 -O2 -Wall -Wextra -Werror -I.
+link_fixture "$work" declarations "$@"
+"$work/declarations" uapi > "$work/uapi.rs"
+"$work/declarations" schema > "$work/schema.rs"
+"$work/declarations" kernel > "$work/genl_policy.inc"
 # Command registration is taken from the actual genl_ops/genl_small_ops,
 # not the UAPI enum (which also includes notification-only command IDs).
 awk -v kernel="$work/genl_policy.inc" '

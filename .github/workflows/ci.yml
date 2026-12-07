@@ -26,15 +26,23 @@ jobs:
       changed-commands: |
         [
           {
+            "name": "fixture-source-coordinates",
+            "paths": [
+              "scripts/reference/build-fixture.sh",
+              "scripts/reference/test-build-fixture.sh"
+            ],
+            "command": "scripts/reference/test-build-fixture.sh \"$RUNNER_TEMP\" \"$SCCACHE_BIN\" cc"
+          },
+          {
             "name": "nl80211-schema",
             "paths": [
               "crates/cfg80211/src/nl80211/generate-schema.sh",
-              "crates/cfg80211/src/nl80211/schema-oracle.c",
+              "crates/cfg80211/src/nl80211/schema-declarations.c",
               "crates/cfg80211/src/nl80211/schema.rs",
               "crates/cfg80211/src/nl80211/uapi.rs",
               "kernel/probe/genl_policy.inc",
               "rust-toolchain.toml",
-              "scripts/reference/build-oracle.sh",
+              "scripts/reference/build-fixture.sh",
               "scripts/reference/openwrt-nl80211-inputs.sha256",
               "scripts/reference/openwrt-nl80211-patches.sha256",
               "scripts/reference/prepare-openwrt-nl80211.sh"

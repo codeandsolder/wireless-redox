@@ -2,7 +2,7 @@
 
 Native Rust Linux wireless stack. Initial hardware: Acer Wave 7
 (IPQ5332 and hybrid QCN6432); target Linux 6.18 with OpenWrt wireless
-backports 7.2 as behavioral reference.
+backports 7.2 as source and ABI reference.
 
 The final ownership boundary is **generic netlink and the Linux networking,
 memory and device core**, not the existing C mac80211/ath12k interface.
@@ -22,7 +22,8 @@ checked ring setup and peer mapping events; native SRNG cursor ownership,
 REO pending status slots and allocation retirement with actual REO descriptors;
 WBM terminal completion decoding, checked cookie conversion and batched TX owner
 transfer; checked TCL, scatter/gather and TSO descriptor construction.
-No production driver or kernel integration yet.
+Native driver foundations and shared kernel integration are present;
+physical production bind, boot and traffic qualification remain in progress.
 
 See [architecture](docs/architecture.md) and [reference](docs/reference.md).
 Host tests use Cargo; target modules will use the kernel's Kbuild and exact

@@ -2,7 +2,7 @@
 
 ## Current validation policy
 
-The native Rust workspace is tested against independent wire contracts, known-answer cryptographic vectors, packet ownership and failure/recovery behavior. Routine CI runs native tests, strict lint, documentation and declaration-only nl80211 schema verification. The original C implementation is a provenance and interface reference, not a behavioral test oracle.
+The native Rust workspace is tested against independent wire contracts, known-answer cryptographic vectors, packet ownership and failure/recovery behavior. Routine CI runs native tests, strict lint, documentation and declaration-only nl80211 schema verification. The original C implementation is a provenance and interface reference, not a behavioral test oracle. The declaration-only schema compiler and real-client guests use the shared stable-source-coordinate fixture compiler (`scripts/reference/build-fixture.sh`); the corresponding reproducibility test is `scripts/reference/test-build-fixture.sh`.
 
 Run the workspace tests with the managed compiler/cache. For explicit nl80211 schema qualification, use the pinned reference preparation and declaration generator described in [the kernel probe guide](../kernel/probe/README.md). That guide also documents the native-only real-client, production-core and netdev guest checks. Physical-device acceptance is separate.
 
