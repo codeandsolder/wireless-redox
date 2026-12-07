@@ -530,7 +530,7 @@ fn reassociation_and_unknown_publication_do_not_reuse_admission()
 }
 
 fn mu_feedback(remaining: u32, address: [u8; 6]) -> Result<Feedback, Error> {
-    let [a, b, c, d, e, f] = address;
+    let [mac0, mac1, mac2, mac3, mac4, mac5] = address;
     let bytes = wire(&[
         0x4d001,
         0x048e_0018,
@@ -541,8 +541,8 @@ fn mu_feedback(remaining: u32, address: [u8; 6]) -> Result<Feedback, Error> {
         remaining,
         0,
         0x0013_0008,
-        u32::from_le_bytes([a, b, c, d]),
-        u32::from_le_bytes([e, f, 0, 0]),
+        u32::from_le_bytes([mac0, mac1, mac2, mac3]),
+        u32::from_le_bytes([mac4, mac5, 0, 0]),
     ]);
     Feedback::parse(Message::parse(&bytes).map_err(|_| Error::Wire)?)
 }
