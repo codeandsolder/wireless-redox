@@ -66,6 +66,41 @@ struct Storage<T> {
     header: Header<T>,
     fragments: [Fragment; TX_POINTER_SEGMENTS],
     physical: Option<Physical>,
+    retained_next: Option<Packet<T>>,
+}
+
+/// CPU owners whose native status lease could not be retired. Reuse the
+/// original allocation as the list node: fault containment cannot itself
+/// fail on allocation or discard an original accounting receipt.
+pub(super) struct Retained<T>(Option<Packet<T>>);
+
+impl<T> Retained<T> {
+    pub(super) const fn new() -> Self {
+        Self(None)
+    }
+
+    pub(super) const fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(super) fn push(&mut self, mut packet: Packet<T>) {
+        packet.0.retained_next = self.0.take();
+        self.0 = Some(packet);
+    }
+
+    pub(super) fn pop(&mut self) -> Option<Packet<T>> {
+        let mut packet = self.0.take()?;
+        self.0 = packet.0.retained_next.take();
+        Some(packet)
+    }
+}
+
+impl<T> Drop for Retained<T> {
+    fn drop(&mut self) {
+        // Normal teardown requires an empty list. Even on containment of
+        // an invalid graph, dropping CPU-only owners must not recurse.
+        while self.pop().is_some() {}
+    }
 }
 
 /// Allocate the one original metadata owner before accepting the packet
@@ -94,6 +129,7 @@ impl<T> PacketStorage<T> {
             },
             fragments: fragments.map(|packet| packet.map_or(Fragment::Empty, Fragment::Cpu)),
             physical: None,
+            retained_next: None,
         }))
     }
 }
@@ -325,8 +361,8 @@ pub(crate) enum SubmitProblem {
 }
 
 /// A definite failure returns the original CPU packet. If the queue
-/// reports an inconsistent ownership state, it may retain the owner for
-/// fenced drain instead; packet is then None.
+/// or status service reports inconsistent ownership, it retains the
+/// owner for fenced drain instead; packet is then None.
 pub(crate) struct SubmitFailure<T> {
     pub(crate) problem: SubmitProblem,
     pub(crate) packet: Option<Packet<T>>,
