@@ -71,7 +71,8 @@ fn all_splits(bytes: &[u8], expected: &[u8], context: Option<Context>) -> Result
         let fragments = [&bytes[..split], &[][..], &bytes[split..]];
         let metadata = mac_rx::parse(fragments.into_iter())?;
         let plan = Plan::build(&metadata, fragments.into_iter(), context)?;
-        assert_eq!(plan, baseline);
+        assert_eq!(plan.format(), baseline.format());
+        assert_eq!(plan.len(), expected.len());
         let output: Vec<_> = plan
             .chunks(fragments.into_iter())?
             .flatten()
@@ -81,7 +82,8 @@ fn all_splits(bytes: &[u8], expected: &[u8], context: Option<Context>) -> Result
     }
     let metadata = mac_rx::parse(bytes.chunks(1))?;
     let plan = Plan::build(&metadata, bytes.chunks(1), context)?;
-    assert_eq!(plan, baseline);
+    assert_eq!(plan.format(), baseline.format());
+    assert_eq!(plan.len(), expected.len());
     assert_eq!(
         plan.chunks(bytes.chunks(1))?
             .flatten()

@@ -3,7 +3,7 @@ use core::num::NonZeroU64;
 use wireless_ath12k::{
     htc::Endpoint,
     transport::BootIdentity,
-    wmi::{Header, Message, MessageId, Services, Tag, Tlv},
+    wmi::{Message, MessageId, Services, Tag, Tlv},
     wmi_startup::{
         self, Base, Discovery, DiscoveryEvent, EhtPhy, Error, Extension, Extension2, Mode, Phase,
         Phy, Regulatory, UnifiedReady,
@@ -25,13 +25,16 @@ fn record(tag: Tag, words: &[u32]) -> Result<Vec<u8>, String> {
 }
 
 fn tlv(tag: Tag, value: &[u8]) -> Result<Vec<u8>, String> {
-    let mut buffer = vec![0; 4 + value.len()];
-    check(Tlv { tag, value }.write(&mut buffer))?;
+    let length = u16::try_from(value.len()).map_err(|error| error.to_string())?;
+    let mut buffer = Vec::new();
+    buffer.extend(length.to_le_bytes());
+    buffer.extend(tag.0.to_le_bytes());
+    buffer.extend(value);
     Ok(buffer)
 }
 
 fn message(id: MessageId, records: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = Header { id, upper: 0 }.to_wire().to_vec();
+    let mut out = id.get().to_le_bytes().to_vec();
     for record in records {
         out.extend_from_slice(record);
     }
@@ -284,14 +287,43 @@ fn unified_ready_reports_status_and_checked_mac_records() -> Result<(), String> 
 }
 
 #[test]
-fn exact_fixed_minima_match_reference_layouts() -> Result<(), String> {
-    let mut services = Services::default();
-    let data = base()?;
-    check(Base::parse(check(Message::parse(&data))?, &mut services))?;
-    let ext = extension(1, Tag::MAC_PHY_CAPABILITIES)?;
-    check(Extension::parse(check(Message::parse(&ext))?))?;
-    let ext2 = extension2()?;
-    check(Extension2::parse(check(Message::parse(&ext2))?))?;
+fn mandatory_startup_records_reject_short_prefixes_and_allow_extensions() -> Result<(), String> {
+    // These are reference firmware record lengths in bytes, not sizes
+    // derived from the Rust decoder. Keep the remaining TLVs valid to
+    // isolate the mandatory prefix rather than framing errors.
+    for (wire, tag, minimum) in [
+        (base()?, Tag::SERVICE_READY, 128),
+        (
+            extension(1, Tag::MAC_PHY_CAPABILITIES)?,
+            Tag::SERVICE_READY_EXT,
+            76,
+        ),
+        (extension2()?, Tag::SERVICE_READY_EXT2, 52),
+    ] {
+        for length in [0, minimum - 4, minimum - 1, minimum, minimum + 4] {
+            let mut value = wire[8..8 + minimum].to_vec();
+            value.resize(length, 0x5a);
+            let mut input = wire[..4].to_vec();
+            input.extend(tlv(tag, &value)?);
+            input.extend(&wire[8 + minimum..]);
+            let message = check(Message::parse(&input))?;
+            let result = match tag {
+                Tag::SERVICE_READY => Base::parse(message, &mut Services::default()).map(|_| ()),
+                Tag::SERVICE_READY_EXT => Extension::parse(message).map(|_| ()),
+                Tag::SERVICE_READY_EXT2 => Extension2::parse(message).map(|_| ()),
+                _ => return Err("unexpected startup record".into()),
+            };
+            assert_eq!(
+                result,
+                if length < minimum {
+                    Err(Error::Short(tag))
+                } else {
+                    Ok(())
+                },
+                "{tag:?}, {length} bytes"
+            );
+        }
+    }
     Ok(())
 }
 

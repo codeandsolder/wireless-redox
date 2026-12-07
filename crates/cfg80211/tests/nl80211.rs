@@ -91,10 +91,14 @@ mod request {
     };
 
     fn attr(kind: u16, bytes: &[u8]) -> Result<Vec<u8>, String> {
-        let mut wire = vec![0; (bytes.len() + 4).next_multiple_of(4)];
-        wireless_cfg80211::nl80211::Attributes::new(&mut wire)
-            .push(kind, bytes)
-            .map_err(|e| format!("{e:?}"))?;
+        // Construct the Linux NLA independently of the production encoder.
+        // A shared encoder/decoder mistake must not make a malformed fixture pass.
+        let len = u16::try_from(bytes.len() + 4).map_err(|e| e.to_string())?;
+        let mut wire = Vec::new();
+        wire.extend(len.to_ne_bytes());
+        wire.extend(kind.to_ne_bytes());
+        wire.extend(bytes);
+        wire.resize(usize::from(len).next_multiple_of(4), 0);
         Ok(wire)
     }
 
