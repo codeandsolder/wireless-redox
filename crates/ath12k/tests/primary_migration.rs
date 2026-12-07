@@ -1,0 +1,707 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use core::num::{NonZeroU16, NonZeroU64};
+use wireless_ath12k::{
+    htt::{MloPeerMap, PeerMap},
+    peer::{
+        Generations, LinkSlot, LinkSpec, MLD_COUNT, Mode, Registry, Resolved, StationSlot,
+        WireEvent,
+    },
+    platform_lifecycle::{self as platform, Inventory, Recovery},
+    primary_migration::{
+        self as migration, Binding, Completion, Entry, Error, FenceReceipt, Indication, Owner,
+        Phase, Producer, Side, Status, Ticket,
+    },
+    transport::{BootIdentity, Radio, VifTarget},
+    wmi::Message,
+    wmi_assoc::{Association, LinkFlags, MAX_BYTES, Mlo},
+    wmi_peer::{Address, Event, Kind},
+};
+use wireless_mac80211::telemetry::{Clock, Stamp};
+
+const ONE: NonZeroU64 = NonZeroU64::MIN;
+const TWO: NonZeroU64 = ONE.saturating_add(1);
+const CLOCK: Clock = Clock {
+    domain: ONE,
+    hz: ONE.saturating_add(999_999_999),
+};
+const A: [u8; 6] = [2, 0, 0, 0, 0, 1];
+const B: [u8; 6] = [2, 0, 0, 0, 0, 2];
+const M: [u8; 6] = [2, 0, 0, 0, 0, 3];
+
+const fn stamp(ticks: u64) -> Stamp {
+    Stamp {
+        clock: CLOCK,
+        ticks,
+    }
+}
+const fn boot(device: u8) -> BootIdentity {
+    BootIdentity {
+        device: ONE.saturating_add(device as u64),
+        generation: ONE,
+    }
+}
+const fn spec(device: u8, hardware_link: u8, vdev: u8, address: [u8; 6]) -> LinkSpec {
+    LinkSpec {
+        device,
+        pdev: 0,
+        hardware_link,
+        logical_link: device,
+        ieee_link: hardware_link,
+        vif: VifTarget {
+            radio: Radio {
+                boot: boot(device),
+                firmware_pdev: 0,
+            },
+            vdev: vdev as u32,
+            incarnation: ONE,
+        },
+        address,
+    }
+}
+const OLD: LinkSpec = spec(0, 2, 10, A);
+const NEW: LinkSpec = spec(2, 7, 12, B);
+const RAW: [u8; 8] = [0x37, 0x52, 12, 0, 0x9a, 0, 17, 0];
+const IND: Indication = Indication {
+    destination_chip: 2,
+    selector: 5,
+    vdev: 12,
+    peer: 154,
+    mld: 17,
+};
+const BINDING: Binding = Binding {
+    completion: OLD.vif,
+    htt_boot: NEW.vif.radio.boot,
+    indication: IND,
+};
+const GOOD: [u8; 24] = [
+    9, 0x80, 4, 0, 4, 0, 0xa5, 4, 10, 0, 0, 0, 8, 0, 18, 0, 4, 0, 0xa6, 4, 17, 0, 0, 0x37,
+];
+const DATA: [Producer; 7] = [
+    Producer::Tx,
+    Producer::Rx,
+    Producer::Reo,
+    Producer::Tqm,
+    Producer::Ppe,
+    Producer::Crypto,
+    Producer::Routing,
+];
+fn checked<T, E: core::fmt::Debug>(r: Result<T, E>) -> Result<T, String> {
+    r.map_err(|e| format!("{e:?}"))
+}
+fn completion(bytes: &[u8]) -> Result<Completion<'_>, String> {
+    checked(Completion::parse(checked(Message::parse(bytes))?))
+}
+
+#[test]
+fn command_wire_batch_is_atomic_and_bounded() -> Result<(), String> {
+    let entries = [
+        Entry {
+            mld: 17,
+            hardware_link: 7,
+        },
+        Entry {
+            mld: 0xabc,
+            hardware_link: 0x1234,
+        },
+    ];
+    let mut dst = [0x55; 40];
+    assert_eq!(
+        migration::command(10, &entries, 31, &mut dst),
+        Err(Error::Length)
+    );
+    assert_eq!(
+        migration::command(10, &entries, 40, &mut dst[..31]),
+        Err(Error::Length)
+    );
+    assert_eq!(
+        migration::command(10, &[], 40, &mut dst),
+        Err(Error::Length)
+    );
+    assert_eq!(
+        migration::command(10, &[entries[0]; 2], 40, &mut dst),
+        Err(Error::Duplicate)
+    );
+    assert_eq!(
+        migration::command(
+            10,
+            &[Entry {
+                mld: 4096,
+                hardware_link: 0
+            }],
+            40,
+            &mut dst
+        ),
+        Err(Error::Identity)
+    );
+    assert_eq!(dst, [0x55; 40]);
+    assert_eq!(migration::command(10, &entries, 32, &mut dst), Ok(32));
+    assert_eq!(
+        &dst[..32],
+        &[
+            11, 0x80, 4, 0, 4, 0, 0xa3, 4, 10, 0, 0, 0, 16, 0, 18, 0, 4, 0, 0xa4, 4, 17, 0, 7, 0,
+            4, 0, 0xa4, 4, 0xbc, 0xa, 0x34, 0x12
+        ]
+    );
+    assert_eq!(&dst[32..], &[0x55; 8]);
+    // Maximum representable unique 12-bit MLD namespace.
+    let all: Vec<_> = (0..4096u16)
+        .map(|mld| Entry {
+            mld,
+            hardware_link: 7,
+        })
+        .collect();
+    let mut full = vec![0; 32784];
+    assert_eq!(migration::command(255, &all, 32784, &mut full), Ok(32784));
+    assert_eq!(
+        &full[..16],
+        &[11, 0x80, 4, 0, 4, 0, 0xa3, 4, 255, 0, 0, 0, 0, 128, 18, 0]
+    );
+    assert_eq!(&full[32776..], &[4, 0, 0xa4, 4, 0xff, 0xf, 7, 0]);
+    Ok(())
+}
+
+#[test]
+fn completion_records_preserve_status_and_reject_duplicate_or_truncated_arrays()
+-> Result<(), String> {
+    let mut bytes = GOOD.to_vec();
+    bytes[12] = 16;
+    bytes.extend_from_slice(&[4, 0, 0xa6, 4, 0x34, 2, 16, 0xa8]);
+    let event = completion(&bytes)?;
+    assert_eq!(event.vdev, 10);
+    assert_eq!(
+        event.entries().collect::<Vec<_>>(),
+        [
+            Status {
+                mld: 17,
+                code: 0,
+                extension: 0x37
+            },
+            Status {
+                mld: 0x234,
+                code: 16,
+                extension: 0xa8
+            },
+        ]
+    );
+    for n in 0..bytes.len() {
+        assert!(completion(&bytes[..n]).is_err());
+    }
+    bytes[28] = 17;
+    bytes[29] = 0;
+    assert!(matches!(
+        Completion::parse(checked(Message::parse(&bytes))?),
+        Err(Error::Duplicate)
+    ));
+    let mut wrong = GOOD;
+    wrong[18] = 0xa4;
+    assert!(completion(&wrong).is_err());
+    wrong = GOOD;
+    wrong[9] = 1;
+    assert!(completion(&wrong).is_err());
+    wrong = GOOD;
+    wrong[0] = 11;
+    assert!(completion(&wrong).is_err());
+    Ok(())
+}
+
+#[test]
+fn htt_response_echoes_exact_selectors_and_optional_ppe_source() -> Result<(), String> {
+    assert_eq!(Indication::parse(&RAW), Ok(IND));
+    assert_eq!(
+        IND.response(0, NonZeroU16::new(0xabcd)),
+        Ok([0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0xcd, 0xab, 1])
+    );
+    assert_eq!(
+        IND.response(16, None),
+        Ok([0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 16, 0, 0, 0])
+    );
+    for n in 0..8 {
+        assert_eq!(Indication::parse(&RAW[..n]), Err(Error::Length));
+    }
+    let mut bad = RAW;
+    bad[7] = 0x20;
+    assert_eq!(Indication::parse(&bad), Err(Error::Wire));
+    assert_eq!(
+        Indication {
+            selector: 16,
+            ..IND
+        }
+        .response(0, None),
+        Err(Error::Wire)
+    );
+    Ok(())
+}
+
+fn with_links(
+    test: impl FnOnce(&mut Registry<'_>, Resolved, Resolved) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut generations = Generations::default();
+    let mut stations = [StationSlot::default(); 2];
+    let mut links = [LinkSlot::default(); 4];
+    let mut by_link = vec![None; 512];
+    let mut by_mld = [None; MLD_COUNT];
+    let mut boots = [None; platform::MAX_DEVICES];
+    boots[0] = Some(boot(0));
+    boots[2] = Some(boot(2));
+    let mut registry = checked(Registry::new(
+        &mut generations,
+        boots,
+        256,
+        &mut stations,
+        &mut links,
+        &mut by_link,
+        &mut by_mld,
+    ))?;
+    let station = checked(registry.create_station(M, Mode::FirmwareMld))?;
+    for (spec, peer, association) in [(OLD, 81, true), (NEW, 154, false)] {
+        let link = checked(registry.create_link(station, spec))?;
+        let prepared = checked(registry.prepare_create(link, Kind::Default, &mut [0; 36]))?;
+        checked(registry.publication(prepared.ticket()))?.commit();
+        checked(registry.map_link(
+            spec.device,
+            spec.vif.radio.boot,
+            PeerMap {
+                vdev: spec.vif.vdev.to_le_bytes()[0],
+                peer,
+                address: spec.address,
+                hardware: None,
+            },
+        ))?;
+        let params = Association {
+            nss: 1,
+            new_assoc: true,
+            mlo: Some(Mlo {
+                address: M,
+                flags: LinkFlags {
+                    association,
+                    ..LinkFlags::default()
+                },
+                peer_id: None,
+                ieee_link: u32::from(spec.ieee_link),
+                eml_cap: 0,
+                partners: &[],
+            }),
+            ..Association::default()
+        };
+        let prepared = checked(registry.prepare_associate(link, &params, &mut [0; MAX_BYTES]))?;
+        checked(registry.publication(prepared.ticket()))?.commit();
+        checked(registry.receive(
+            spec.vif.radio.boot,
+            WireEvent::Wmi(Event::Associated(Address {
+                vdev: spec.vif.vdev,
+                peer: spec.address,
+            })),
+        ))?;
+        if association {
+            checked(registry.map_mld(
+                spec.device,
+                spec.vif.radio.boot,
+                MloPeerMap {
+                    firmware_id: 17,
+                    address: M,
+                },
+            ))?;
+        }
+        checked(registry.activate(link))?;
+    }
+    let old = checked(registry.resolve(
+        wireless_ath12k::rx_route::Origin {
+            device: 0,
+            boot: boot(0),
+            link: Some(2),
+            pdev: Some(0),
+        },
+        81,
+    ))?;
+    let new = checked(registry.resolve(
+        wireless_ath12k::rx_route::Origin {
+            device: 2,
+            boot: boot(2),
+            link: Some(7),
+            pdev: Some(0),
+        },
+        154,
+    ))?;
+    test(&mut registry, old, new)
+}
+
+fn begin(owner: &mut Owner, registry: &Registry<'_>, new: Resolved) -> Result<Ticket, String> {
+    checked(owner.begin(registry, new, BINDING, stamp(100), ONE.saturating_add(999)))
+}
+fn receipt(ticket: Ticket, side: Side, route: Resolved, producer: Producer) -> FenceReceipt {
+    FenceReceipt {
+        ticket,
+        side,
+        route,
+        producer,
+    }
+}
+fn data_fences(
+    owner: &mut Owner,
+    ticket: Ticket,
+    old: Resolved,
+    new: Resolved,
+) -> Result<(), String> {
+    for (side, route) in [(Side::Old, old), (Side::New, new)] {
+        for producer in DATA {
+            checked(owner.fenced(receipt(ticket, side, route, producer)))?;
+        }
+    }
+    Ok(())
+}
+fn event_fences(
+    owner: &mut Owner,
+    ticket: Ticket,
+    old: Resolved,
+    new: Resolved,
+) -> Result<(), String> {
+    for (side, route) in [(Side::Old, old), (Side::New, new)] {
+        checked(owner.fenced(receipt(ticket, side, route, Producer::Events)))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn prepared_cancel_keeps_old_primary_and_ticket_never_aliases() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(ONE, registry, old))?;
+        let wrong = Binding {
+            indication: Indication { peer: 81, ..IND },
+            ..BINDING
+        };
+        assert_eq!(
+            owner.begin(registry, new, wrong, stamp(100), ONE),
+            Err(Error::Unsupported)
+        );
+        assert_eq!(owner.admitted(registry), Some(old));
+        let ticket = begin(&mut owner, registry, new)?;
+        assert_eq!(owner.admitted(registry), None);
+        assert_eq!(owner.phase(), Phase::Prepared);
+        let mut bytes = [0; 24];
+        assert_eq!(
+            owner.encode(ticket, registry, stamp(101), 24, &mut bytes),
+            Ok(24)
+        );
+        assert_eq!(
+            bytes,
+            [
+                11, 0x80, 4, 0, 4, 0, 0xa3, 4, 10, 0, 0, 0, 8, 0, 18, 0, 4, 0, 0xa4, 4, 17, 0, 7, 0
+            ]
+        );
+        assert_eq!(owner.expire(ticket, stamp(1100)), Err(Error::Timeout));
+        assert_eq!(
+            owner.encode(ticket, registry, stamp(1100), 24, &mut bytes),
+            Err(Error::Timeout)
+        );
+        checked(owner.withdraw(ticket, registry))?;
+        assert_eq!(owner.admitted(registry), Some(old));
+        let next = begin(&mut owner, registry, new)?;
+        assert_ne!(ticket, next);
+        assert_eq!(owner.published(ticket, stamp(101)), Err(Error::Identity));
+        checked(owner.withdraw(next, registry))
+    })
+}
+
+#[test]
+fn each_data_and_event_barrier_is_independently_required() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        for omitted in 0..16 {
+            let mut owner = checked(Owner::new(ONE, registry, old))?;
+            let ticket = begin(&mut owner, registry, new)?;
+            checked(owner.published(ticket, stamp(101)))?;
+            checked(owner.indicate(ticket, boot(2), IND, stamp(102)))?;
+            checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(103)))?;
+            // No event barrier may be recorded before response publication.
+            assert_eq!(
+                owner.fenced(receipt(ticket, Side::Old, old, Producer::Events)),
+                Err(Error::State)
+            );
+            for (index, (side, route)) in
+                [(Side::Old, old), (Side::New, new)].into_iter().enumerate()
+            {
+                for (offset, producer) in DATA.into_iter().enumerate() {
+                    if index * 8 + offset != omitted {
+                        checked(owner.fenced(receipt(ticket, side, route, producer)))?;
+                    }
+                }
+            }
+            if omitted % 8 != 7 {
+                assert!(matches!(
+                    owner.response(ticket, registry, None, stamp(104)),
+                    Err(Error::State)
+                ));
+            } else {
+                let mut prepared =
+                    Some(checked(owner.response(ticket, registry, None, stamp(104)))?);
+                checked(owner.response_published(&mut prepared))?;
+                let (side, route) = if omitted == 7 {
+                    (Side::New, new)
+                } else {
+                    (Side::Old, old)
+                };
+                checked(owner.fenced(receipt(ticket, side, route, Producer::Events)))?;
+            }
+            let mut installed = false;
+            assert_eq!(
+                owner.commit(ticket, registry, stamp(105), |_| {
+                    installed = true;
+                    Ok(())
+                }),
+                Err(Error::State)
+            );
+            assert!(!installed);
+            assert_eq!(owner.admitted(registry), None);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn success_requires_exact_ingress_response_publication_and_real_route_install() -> Result<(), String>
+{
+    with_links(|registry, old, new| {
+        for completion_first in [false, true] {
+            let mut owner = checked(Owner::new(ONE, registry, old))?;
+            let ticket = begin(&mut owner, registry, new)?;
+            checked(owner.published(ticket, stamp(101)))?;
+            assert_eq!(
+                owner.indicate(ticket, boot(0), IND, stamp(102)),
+                Err(Error::Identity)
+            );
+            assert_eq!(
+                owner.indicate(ticket, boot(2), Indication { peer: 81, ..IND }, stamp(102)),
+                Err(Error::Identity)
+            );
+            let stale = VifTarget {
+                incarnation: TWO,
+                ..OLD.vif
+            };
+            assert_eq!(
+                owner.complete(ticket, stale, completion(&GOOD)?, stamp(102)),
+                Err(Error::Identity)
+            );
+            if completion_first {
+                checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(102)))?;
+            }
+            checked(owner.indicate(ticket, boot(2), IND, stamp(103)))?;
+            assert_eq!(
+                owner.indicate(ticket, boot(2), IND, stamp(103)),
+                Err(Error::Duplicate)
+            );
+            let wrong = receipt(ticket, Side::New, old, Producer::Tx);
+            assert_eq!(owner.fenced(wrong), Err(Error::Identity));
+            data_fences(&mut owner, ticket, old, new)?;
+            assert_eq!(
+                owner.fenced(receipt(ticket, Side::New, new, Producer::Tx)),
+                Err(Error::Duplicate)
+            );
+            let mut prepared = Some(checked(owner.response(ticket, registry, None, stamp(104)))?);
+            assert_eq!(
+                prepared.as_ref().ok_or("response")?.bytes(),
+                &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0, 0, 0]
+            );
+            checked(owner.response_cancel(&mut prepared))?;
+            assert!(prepared.is_none());
+            prepared = Some(checked(owner.response(
+                ticket,
+                registry,
+                NonZeroU16::new(0x1234),
+                stamp(105),
+            ))?);
+            assert!(matches!(
+                owner.response(ticket, registry, None, stamp(105)),
+                Err(Error::State)
+            ));
+            assert_eq!(
+                prepared.as_ref().ok_or("response")?.bytes(),
+                &[0x24, 0x52, 12, 0, 0x9a, 0, 17, 0, 0, 0x34, 0x12, 1]
+            );
+            checked(owner.response_published(&mut prepared))?;
+            assert!(prepared.is_none());
+            if !completion_first {
+                checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(106)))?;
+            }
+            assert_eq!(
+                owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(107)),
+                Err(Error::Duplicate)
+            );
+            assert_eq!(
+                owner.status(ticket),
+                Ok(Some(Status {
+                    mld: 17,
+                    code: 0,
+                    extension: 0x37
+                }))
+            );
+            event_fences(&mut owner, ticket, old, new)?;
+            let mut actual = None;
+            assert_eq!(
+                owner.commit(ticket, registry, stamp(108), |route| {
+                    actual = Some(route);
+                    Ok(())
+                }),
+                Ok(new)
+            );
+            assert_eq!(actual, Some(new));
+            assert_eq!(owner.admitted(registry), Some(new));
+            assert_eq!(owner.phase(), Phase::Idle);
+            assert_eq!(owner.abort(ticket), Err(Error::Identity));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn abort_timeout_and_failed_status_never_reopen_admission_without_restore() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        for failure in 0..3 {
+            let mut owner = checked(Owner::new(ONE, registry, old))?;
+            let ticket = begin(&mut owner, registry, new)?;
+            checked(owner.published(ticket, stamp(101)))?;
+            match failure {
+                0 => checked(owner.abort(ticket))?,
+                1 => assert_eq!(owner.expire(ticket, stamp(1100)), Err(Error::Timeout)),
+                _ => {
+                    let mut bad = GOOD;
+                    bad[22] = 16;
+                    checked(owner.complete(ticket, OLD.vif, completion(&bad)?, stamp(102)))?;
+                    assert_eq!(
+                        owner.status(ticket),
+                        Ok(Some(Status {
+                            mld: 17,
+                            code: 16,
+                            extension: 0x37
+                        }))
+                    );
+                }
+            }
+            assert_eq!(owner.phase(), Phase::Recovery);
+            assert_eq!(owner.admitted(registry), None);
+            assert_eq!(owner.withdraw(ticket, registry), Err(Error::State));
+            assert_eq!(
+                owner.restored(ticket, registry, |_| Ok(())),
+                Err(Error::State)
+            );
+            data_fences(&mut owner, ticket, old, new)?;
+            event_fences(&mut owner, ticket, old, new)?;
+            assert_eq!(
+                owner.restored(ticket, registry, |_| Err(Error::State)),
+                Err(Error::State)
+            );
+            assert_eq!(owner.admitted(registry), None);
+            let mut actual = None;
+            checked(owner.restored(ticket, registry, |route| {
+                actual = Some(route);
+                Ok(())
+            }))?;
+            assert_eq!(actual, Some(old));
+            assert_eq!(owner.admitted(registry), Some(old));
+        }
+        Ok(())
+    })
+}
+
+fn ready(
+    owner: &mut Owner,
+    registry: &Registry<'_>,
+    ticket: Ticket,
+    old: Resolved,
+    new: Resolved,
+) -> Result<(), String> {
+    checked(owner.published(ticket, stamp(101)))?;
+    checked(owner.indicate(ticket, boot(2), IND, stamp(102)))?;
+    data_fences(owner, ticket, old, new)?;
+    let mut prepared = Some(checked(owner.response(ticket, registry, None, stamp(103)))?);
+    checked(owner.response_published(&mut prepared))?;
+    checked(owner.complete(ticket, OLD.vif, completion(&GOOD)?, stamp(104)))?;
+    event_fences(owner, ticket, old, new)
+}
+
+#[test]
+fn failed_route_install_or_peer_deletion_retains_recovery() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(ONE, registry, old))?;
+        let ticket = begin(&mut owner, registry, new)?;
+        ready(&mut owner, registry, ticket, old, new)?;
+        assert_eq!(
+            owner.commit(ticket, registry, stamp(105), |_| Err(Error::State)),
+            Err(Error::State)
+        );
+        assert_eq!(owner.phase(), Phase::Recovery);
+        assert_eq!(owner.admitted(registry), None);
+        checked(owner.restored(ticket, registry, |_| Ok(())))?;
+        let ticket = begin(&mut owner, registry, new)?;
+        ready(&mut owner, registry, ticket, old, new)?;
+        checked(registry.begin_delete(new.link))?;
+        let mut installed = false;
+        assert!(
+            owner
+                .commit(ticket, registry, stamp(105), |_| {
+                    installed = true;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!installed);
+        assert_eq!(owner.phase(), Phase::Recovery);
+        assert_eq!(owner.admitted(registry), None);
+        Ok(())
+    })
+}
+
+struct SimulatedFence;
+impl platform::Ops for SimulatedFence {
+    type Error = ();
+    fn shutdown(&mut self, _: BootIdentity, _: platform::Shutdown) -> Result<(), ()> {
+        Ok(())
+    }
+    fn drain(&mut self, _: BootIdentity, _: &platform::Quiesced) -> Result<(), ()> {
+        Ok(())
+    }
+    fn drain_group(&mut self, _: &platform::DevicesDrained<'_>) -> Result<(), ()> {
+        Ok(())
+    }
+    fn release(&mut self, _: BootIdentity, _: &platform::GroupDrained<'_>) -> Result<(), ()> {
+        Ok(())
+    }
+}
+fn physical_fence(
+    boots: &[Option<BootIdentity>; platform::MAX_DEVICES],
+) -> Result<Recovery, String> {
+    let mut recovery = Recovery::new(&checked(Inventory::new(boots))?);
+    while recovery.quiesced().is_none() {
+        checked(recovery.advance(&mut SimulatedFence))?;
+    }
+    Ok(recovery)
+}
+#[test]
+fn physical_reset_requires_both_original_boots() -> Result<(), String> {
+    with_links(|registry, old, new| {
+        let mut owner = checked(Owner::new(ONE, registry, old))?;
+        let ticket = begin(&mut owner, registry, new)?;
+        checked(owner.published(ticket, stamp(101)))?;
+        checked(owner.abort(ticket))?;
+        let mut boots = [None; platform::MAX_DEVICES];
+        boots[0] = Some(boot(0));
+        let partial = physical_fence(&boots)?;
+        assert_eq!(
+            owner.retire(ticket, partial.quiesced().ok_or("partial fence")?),
+            Err(Error::Identity)
+        );
+        boots[2] = Some(BootIdentity {
+            generation: TWO,
+            ..boot(2)
+        });
+        let stale = physical_fence(&boots)?;
+        assert_eq!(
+            owner.retire(ticket, stale.quiesced().ok_or("stale fence")?),
+            Err(Error::Identity)
+        );
+        boots[2] = Some(boot(2));
+        let both = physical_fence(&boots)?;
+        checked(owner.retire(ticket, both.quiesced().ok_or("complete fence")?))?;
+        assert_eq!(owner.phase(), Phase::Retired);
+        assert_eq!(owner.admitted(registry), None);
+        Ok(())
+    })
+}
