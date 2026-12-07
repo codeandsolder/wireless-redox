@@ -233,6 +233,69 @@ where
         })
     }
 
+    // Separate input qualification from native session construction.
+    // Neither phase publishes hardware work, and the large Session is
+    // moved directly into its persistent owner, never through retry results.
+    #[inline(never)]
+    fn prepare_input(
+        &mut self,
+        ticket: Ticket,
+        channel: Channel,
+        passive: bool,
+        revision: wireless_mt7925::regulatory_gate::Ticket,
+    ) -> DResult<mt7925_scan::Input> {
+        let requests = self.qualified.requests(channel, passive, monotonic_ms())?;
+        if passive
+            && requests.with(|rs| {
+                rs.iter().any(|r| !matches!(r.operation, rf::Operation::Listen(_)))
+            })
+        {
+            return Err(DError::INVALID);
+        }
+        self.core.live(self.id, |frontend, registry| {
+            let device = (self.project)(frontend)?;
+            requests.with(|requests| {
+                device.scan.as_mut().ok_or(DError::STALE)?.prepare(
+                    registry,
+                    &mut device.data.rf,
+                    ticket,
+                    revision,
+                    requests,
+                    monotonic_ms(),
+                )
+            })
+        })?
+    }
+
+    #[inline(never)]
+    fn install_batch(
+        &mut self,
+        live: &Live<'_, P>,
+        ticket: Ticket,
+        input: mt7925_scan::Input,
+        revision: wireless_mt7925::regulatory_gate::Ticket,
+    ) -> DResult<()> {
+        let session = Session::prepare::<P>(live, ticket, input, revision).map_err(errno)?;
+        self.batch = Some(Batch::new(session, self.timing.drain_ms));
+        Ok(())
+    }
+
+    fn prepare_attempt(
+        &mut self,
+        live: &Live<'_, P>,
+        ticket: Ticket,
+        channel: Channel,
+        passive: bool,
+    ) -> DResult<()> {
+        let revision = live
+            .context
+            .host_gate()
+            .admitted()
+            .ok_or(DError::PERMISSION)?;
+        let input = self.prepare_input(ticket, channel, passive, revision)?;
+        self.install_batch(live, ticket, input, revision)
+    }
+
     /// Acquire each batch under its original activation and the current
     /// native regulatory revision. An active request denied RF authority
     /// may still listen, but never silently omit an accepted channel.
@@ -242,37 +305,11 @@ where
         let port = self.port.clone();
         let result = port
             .with_live(|live| {
-                let revision = live
-                    .context
-                    .host_gate()
-                    .admitted()
-                    .ok_or(DError::PERMISSION)?;
-                let mut request = |passive| -> DResult<_> {
-                    let attempt = (|| {
-                        let requests = self.qualified.requests(channel, passive, monotonic_ms())?;
-                        if passive
-                            && requests.with(|rs| {
-                                rs.iter().any(|r| !matches!(r.operation, rf::Operation::Listen(_)))
-                            })
-                        {
-                            return Err(DError::INVALID);
-                        }
-                        let input = self.core.live(self.id, |frontend, registry| {
-                            let device = (self.project)(frontend)?;
-                            requests.with(|requests| {
-                                device.scan.as_mut().ok_or(DError::STALE)?.prepare(
-                                    registry,
-                                    &mut device.data.rf,
-                                    ticket,
-                                    revision,
-                                    requests,
-                                    monotonic_ms(),
-                                )
-                            })
-                        })??;
-                        Session::prepare::<P>(&live, ticket, input, revision).map_err(errno)
-                    })();
-                    if attempt.is_err() {
+                let attempt = self.prepare_attempt(&live, ticket, channel, passive);
+                match attempt {
+                    Err(error) if !passive &&
+                        (error == DError::PERMISSION || error.linux() == EACCES.to_errno()) =>
+                    {
                         // Both shared admission and native permit preparation
                         // occur before any hardware publication. Join the
                         // exact original grant prefix even if closing raced.
@@ -281,14 +318,7 @@ where
                                 &mut device.data.rf, ticket, monotonic_ms(),
                             )
                         })?;
-                    }
-                    Ok(attempt)
-                };
-                match request(passive)? {
-                    Err(error) if !passive &&
-                        (error == DError::PERMISSION || error.linux() == EACCES.to_errno()) =>
-                    {
-                        request(true)?
+                        self.prepare_attempt(&live, ticket, channel, true)
                     }
                     result => result,
                 }
@@ -296,10 +326,7 @@ where
             .map_err(errno)
             .and_then(core::convert::identity);
         match result {
-            Ok(session) => {
-                self.batch = Some(Batch::new(session, self.timing.drain_ms));
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(error) => {
                 // Session::prepare never submits a command. All retained
                 // shared permits are definitely unpublished here.
