@@ -249,3 +249,45 @@ fn original_input_prefix_keeps_raw_hardware_fields() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn responder_pair_preserves_explicit_order_and_link_identity() -> Result<(), String> {
+    let mut bytes = active_capture();
+    bytes[0x67a34..0x67a38].copy_from_slice(&1_u32.to_le_bytes());
+    bytes[0x67e48..0x67e4c].copy_from_slice(&13_u32.to_le_bytes());
+    let snapshot = Snapshot::decode(&bytes).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(snapshot.mode, Mode::Responder);
+    assert_eq!(snapshot.state, State::ResponderMeasure);
+    let mut context = evidence()?;
+    assert_eq!(snapshot.observations(&context), Err(Error::Identity));
+    context.timestamps[0].role = Role::T4;
+    context.timestamps[1].role = Role::T1;
+    context.counter = Counter::new(
+        Domain {
+            class: Class::Tsf {
+                radio: RADIO,
+                link: Some(ID),
+            },
+            ..context.counter.domain()
+        },
+        48,
+        100,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let observations = snapshot
+        .observations(&context)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        (observations[0].role, observations[0].reported.ticks),
+        (Role::T4, 0x1234_ffff_fffe)
+    );
+    assert_eq!(
+        (observations[1].role, observations[1].reported.ticks),
+        (Role::T1, 0x1235_0000_0002)
+    );
+    context.exchange.scope.link = Some(ID.saturating_add(1));
+    assert_eq!(snapshot.observations(&context), Err(Error::Identity));
+    context.exchange.scope.link = None;
+    assert_eq!(snapshot.observations(&context), Err(Error::Identity));
+    Ok(())
+}
