@@ -151,6 +151,17 @@ where
         Ok(())
     }
 
+    /// Revoke logical admission and join the exact accepted commands.
+    /// The physical caller can now stop independent management/RX/scan
+    /// producers before it releases the shared worker binding.
+    pub(crate) fn close_admission(&mut self) -> Result {
+        if self.closed {
+            return Ok(());
+        }
+        self.wiphy.close()?;
+        self.wiphy.join_commands()
+    }
+
     /// Close upper admission and join accepted commands, host workers and
     /// the pump before the original PCI graph begins native retirement.
     /// The physical owner also joins RX ingress and other hardware-access
@@ -160,8 +171,7 @@ where
         if self.closed {
             return Ok(());
         }
-        self.wiphy.close()?;
-        self.wiphy.join_commands()?;
+        self.close_admission()?;
         if let Some(service) = &self.service {
             service
                 .seal_join(self.published)

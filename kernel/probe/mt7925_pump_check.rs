@@ -113,58 +113,102 @@ impl super::production_rx::Observer for Diagnostic {
     ) {
     }
 }
-struct PciFrontend(Status, Arc<RxReceiver>);
+// The complete physical PCI owner is instantiated over the same composite
+// types as the command/packet witness. These deliberately unregistered
+// host callbacks cannot be used for physical qualification.
+use super::mt7925_production::physical::{
+    self, Family, Host, Initial, Physical as PhysicalFrontend,
+};
 
-// SAFETY: this is a compile-only frontend, not registered or probed.
-// It supplies the same native owner types as the production pump.
-unsafe impl Frontend for PciFrontend {
-    type Account = Account;
-    type Status = Status;
+struct WitnessHost {
+    family: Family<Self>,
+    initial: Option<Initial>,
+}
+
+type PciFrontend = PhysicalFrontend<WitnessHost>;
+
+// SAFETY: this is a compile-only Host. PCI preparation cannot succeed;
+// the typed fields qualify the actual Physical publication methods
+// without inventing a boot/board policy or advertising a device.
+unsafe impl Host for WitnessHost {
+    type Profile = CompositeProfile;
+    type Composite = CompositeFrontend;
+    type Global = ();
+    type Signals = Signals;
+    type Management = Diagnostic;
     type Events = Diagnostic;
-    type Receive = Arc<RxReceiver>;
     type Other = Diagnostic;
     type Recovery = Diagnostic;
 
-    fn prepare(_: &pci::Device<DeviceCore>, epoch: Epoch) -> Result<Self> {
-        Ok(Self(
-            terminal::Deferred::allocate(CoreSink::allocate(epoch, Signals)?)?,
-            RxReceiver::allocate(epoch, Diagnostic)?,
-        ))
+    fn prepare(_: &pci::Device<DeviceCore>, _: Epoch) -> Result<Self> {
+        Err(ENODEV)
     }
-
     fn limits(&self) -> mt7925_device::Limits {
         Diagnostic.limits()
     }
-
-    fn status(&self) -> Status {
-        self.0.clone()
+    fn signals(&self) -> Signals {
+        Signals
     }
-
+    fn management(&self) -> Diagnostic {
+        Diagnostic
+    }
     fn recovery(&self) -> Diagnostic {
         Diagnostic
     }
-
     fn callbacks(
         &mut self,
         _: &Arc<Stations<Account, Status>>,
-    ) -> Result<(Diagnostic, Arc<RxReceiver>, [Diagnostic; 2])> {
-        Ok((Diagnostic, self.1.clone(), [Diagnostic, Diagnostic]))
+    ) -> Result<(Diagnostic, [Diagnostic; 2])> {
+        Ok((Diagnostic, [Diagnostic, Diagnostic]))
     }
-
-    fn publish(&mut self, _: Arc<Port<Self>>) -> Result {
-        Err(ENOTSUPP)
+    fn family(&self) -> Result<Family<Self>> {
+        Ok(Family {
+            core: self.family.core.clone(),
+            publisher: self.family.publisher,
+            notifier: self.family.notifier.clone(),
+        })
     }
-
-    fn unpublish(&mut self) -> Result {
-        self.1
-            .close_join()
-            .map_err(|error| Error::from_errno(error.linux()))
+    fn initial(&mut self, _: &mut super::mt7925_driver::Live<'_, PciFrontend>) -> Result<Initial> {
+        self.initial.take().ok_or(ENODEV)
     }
-
-    fn retire_frontend(&mut self, _: &super::mt7925_driver::DeviceRetirement<'_, Self>) -> Result {
-        terminal::Deferred::seal_join(&self.0)
+    fn wrap(device: KBox<MtDevice>) -> CompositeFrontend {
+        CompositeFrontend::Mt(device)
+    }
+    fn project(frontend: &mut CompositeFrontend) -> DResult<&mut MtDevice> {
+        frontend.mt_mut()
+    }
+    fn project_ref(frontend: &CompositeFrontend) -> DResult<&MtDevice> {
+        frontend.mt()
+    }
+    fn bind(&mut self, _: &Family<Self>, _: WiphyId, _: &Arc<Port<PciFrontend>>) -> Result {
+        Ok(())
+    }
+    fn close(&mut self) -> Result {
+        Ok(())
+    }
+    fn retired(&mut self, _: &super::mt7925_driver::DeviceRetirement<'_, PciFrontend>) -> Result {
+        Ok(())
     }
 }
+
+type DriverRegistration = core::pin::Pin<
+    KBox<kernel::driver::Registration<pci::Adapter<super::mt7925_driver::Driver<PciFrontend>>>>,
+>;
+#[used]
+static REGISTER_PHYSICAL: unsafe fn(
+    &'static CStr,
+    &'static ThisModule,
+) -> Result<DriverRegistration> = physical::register::<WitnessHost>;
+#[used]
+static PUBLISH_PHYSICAL: fn(&mut PciFrontend, Arc<Port<PciFrontend>>) -> Result =
+    PciFrontend::publish;
+#[used]
+static CLOSE_PHYSICAL: fn(&mut PciFrontend) -> Result = PciFrontend::unpublish;
+#[used]
+static FINISH_PHYSICAL: fn(
+    &mut PciFrontend,
+    &super::mt7925_driver::DeviceRetirement<'_, PciFrontend>,
+) -> Result = PciFrontend::retire_frontend;
 
 // Force code generation through the concrete shared owner, not a bespoke
 // diagnostic implementation of the packet scheduler.
@@ -237,7 +281,7 @@ static ALLOCATE_DATA: fn(
     NonZeroUsize,
     NonZeroUsize,
     NonZeroUsize,
-) -> Result<Shared> = Shared::allocate;
+) -> Result<KBox<Shared>> = Shared::allocate;
 type Child = super::production_interface::Child<PciFrontend, Endpoint>;
 type Creation = super::production_interface::Creation<PciFrontend, Endpoint>;
 #[used]
@@ -728,3 +772,13 @@ static DEVICE_DOWN: fn(&mut MtDevice, &mut Inv<'_>, InterfaceId) -> DResult<()> 
 #[used]
 static DEVICE_DRAINED: fn(&mut MtDevice, &mut Inv<'_>, InterfaceId) -> DResult<()> =
     MtDevice::host_drained;
+
+#[used]
+static PREPARE_BOOT: fn(
+    &mut super::mt7925_driver::Live<'_, PciFrontend>,
+    &prod::boot::Boot<'_>,
+    &prod::boot::Policy<'_>,
+    fn(
+        wireless_ieee80211::channel::Channel,
+    ) -> Option<wireless_mt7925::host_regulatory::BoardLimit<'static>>,
+) -> Result<Initial> = Initial::prepare::<WitnessHost>;

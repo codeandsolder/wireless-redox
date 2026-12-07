@@ -39,8 +39,12 @@ use super::{
     wireless_core::RfPolicy,
 };
 
+#[path = "mt7925_production/boot.rs"]
+pub(crate) mod boot;
 #[path = "mt7925_production/lifecycle.rs"]
 mod lifecycle;
+#[path = "mt7925_production/physical.rs"]
+pub(crate) mod physical;
 #[path = "mt7925_production/publication.rs"]
 mod publication;
 
@@ -126,7 +130,10 @@ where
         data: KBox<Data>,
         configuration: Configuration,
     ) -> Result<KBox<Self>> {
-        if profile.epoch() != port.epoch() || data.epoch() != port.epoch() {
+        if profile.epoch() != port.epoch()
+            || data.epoch() != port.epoch()
+            || data.rf.radio() != port.epoch().device
+        {
             return Err(EINVAL);
         }
         let interfaces = Interfaces::allocate(configuration.interfaces)?;
@@ -216,6 +223,23 @@ where
     /// Caller closes/joins the returned pump outside serialization.
     pub(crate) fn take_binding(&mut self) -> Option<Binding<P, I, F, G, S>> {
         self.binding.take()
+    }
+
+    /// Initial acknowledged native report, before transfer to Core.
+    /// No replacement can occur after the private owner is bound.
+    pub(crate) fn install_initial_channels(&mut self, channels: Option<Channels>) -> DResult<()> {
+        if self.binding.is_some()
+            || self.channels.is_some()
+            || self.retired
+            || channels.as_ref().is_some_and(|rows| {
+                rows.generation().epoch() != self.port.epoch()
+                    || rows.profile() != self.profile.hardware()
+            })
+        {
+            return Err(dispatch::Error::STALE);
+        }
+        self.channels = channels;
+        Ok(())
     }
 
     /// Install only acknowledged channel metadata of this exact device.

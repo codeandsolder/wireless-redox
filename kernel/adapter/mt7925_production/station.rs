@@ -330,7 +330,7 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         queues: NonZeroUsize,
         packets: NonZeroUsize,
         statuses: NonZeroUsize,
-    ) -> Result<Self> {
+    ) -> Result<KBox<Self>> {
         // This backend does not yet have a qualified per-packet airtime
         // estimate/measurement source. Do not invent one from frame length.
         if policy.aql || policy.tx_airtime || policy.rx_airtime {
@@ -339,25 +339,21 @@ impl<R: rf::PolicyProvider> Datapath<R> {
         if rf.is_none() {
             return Err(EINVAL);
         }
-        let radio = wireless_core::radio(
-            epoch.device,
-            policy,
-            (station_count.get(), queues.get(), packets.get()),
-        )?;
-        let stations = Arena::allocate(station_count.get(), || None)?;
-        let statuses = status::Queue::new(
-            control::Cookies::default(),
-            Arena::allocate(statuses.get(), || status::Slot::EMPTY)?,
-        )
-        .map_err(|error| Error::from_errno(error.linux()))?;
-        Ok(Self {
+        KBox::new_uninit(GFP_KERNEL)?.write_init(try_init!(Self {
             epoch,
-            rf: rf.take().ok_or(EINVAL)?,
-            radio,
-            stations,
-            statuses,
+            radio: wireless_core::radio(
+                epoch.device, policy, (station_count.get(), queues.get(), packets.get()),
+            )?,
+            stations: Arena::allocate(station_count.get(), || None)?,
+            statuses: status::Queue::new(
+                control::Cookies::default(),
+                Arena::allocate(statuses.get(), || status::Slot::EMPTY)?,
+            ).map_err(|error| Error::from_errno(error.linux()))?,
             faulted: None,
-        })
+            // Transfer the original RF authority only after every fallible
+            // allocation above has succeeded.
+            rf: rf.take().ok_or(EINVAL)?,
+        } ? Error))
     }
 
     pub(crate) const fn epoch(&self) -> Epoch {
