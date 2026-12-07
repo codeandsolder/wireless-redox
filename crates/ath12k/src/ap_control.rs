@@ -381,3 +381,151 @@ impl Transaction {
         Ok(retired)
     }
 }
+
+/// Retained AP network identity, independent of the lifetime of the netlink request.
+/// The RF profile is supplied by the live regulatory authority, not by userspace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartIntent {
+    ssid: [u8; 32],
+    len: u8,
+    hidden: u32,
+    pmf: bool,
+    interval: u16,
+    dtim: core::num::NonZeroU8,
+}
+
+/// Borrowed network and timing parameters from the original AP request.
+#[derive(Clone, Copy, Debug)]
+pub struct Network<'a> {
+    /// Requested SSID; an omitted visible SSID is recovered from the beacon.
+    pub ssid: Option<&'a [u8]>,
+    /// nl80211 hidden SSID representation.
+    pub hidden: u32,
+    /// Protected management capability requested by the caller.
+    pub pmf: bool,
+    /// Beacon interval in TU.
+    pub interval: u16,
+    /// DTIM period.
+    pub dtim: core::num::NonZeroU8,
+}
+
+impl StartIntent {
+    /// Validate the single transmitting AP's original network and beacon identity.
+    ///
+    /// # Errors
+    /// Malformed or inconsistent template, SSID, timing or unsupported MBSSID.
+    pub fn new(
+        target: VifTarget,
+        address: [u8; 6],
+        frame: BeaconTemplate<'_>,
+        request: Network<'_>,
+    ) -> Result<Self, Error> {
+        let Network {
+            ssid,
+            hidden,
+            pmf,
+            interval,
+            dtim,
+        } = request;
+        let advertised = Self::advertised(frame)?;
+        let network = ssid.unwrap_or(advertised);
+        if network.is_empty() || network.len() > 32 {
+            return Err(Error::Template);
+        }
+        let mut bytes = [0; 32];
+        bytes[..network.len()].copy_from_slice(network);
+        let intent = Self {
+            ssid: bytes,
+            len: u8::try_from(network.len()).map_err(|_| Error::Template)?,
+            hidden,
+            pmf,
+            interval,
+            dtim,
+        };
+        intent.validate(target, address, frame)?;
+        Ok(intent)
+    }
+
+    fn advertised(frame: BeaconTemplate<'_>) -> Result<&[u8], Error> {
+        use wireless_ieee80211::element::{ElementId, Elements};
+        let mut ssid = None;
+        for element in Elements::new(&frame.head()[36..]).chain(Elements::new(frame.tail())) {
+            let element = element.map_err(|_| Error::Template)?;
+            match element.id {
+                ElementId::Standard(0) => {
+                    if ssid.replace(element.payload).is_some() {
+                        return Err(Error::Template);
+                    }
+                }
+                ElementId::Standard(71) => return Err(Error::Unsupported),
+                _ => {}
+            }
+        }
+        ssid.ok_or(Error::Template)
+    }
+
+    /// The initial empty TIM for a newly started BSS.
+    #[must_use]
+    pub const fn initial_tim(self) -> [u8; 6] {
+        [5, 4, 0, self.dtim.get(), 0, 0]
+    }
+
+    /// Validate an initial or replacement beacon against the retained BSS.
+    /// Return the maximum required firmware scratch size, including a full TIM.
+    ///
+    /// # Errors
+    /// Foreign BSSID, different timing/SSID, unsupported MBSSID or invalid geometry.
+    pub fn validate(
+        self,
+        target: VifTarget,
+        address: [u8; 6],
+        frame: BeaconTemplate<'_>,
+    ) -> Result<usize, Error> {
+        let advertised = Self::advertised(frame)?;
+        let network = &self.ssid[..usize::from(self.len)];
+        let valid_ssid = match self.hidden {
+            0 => advertised == network,
+            1 => advertised.is_empty(),
+            2 => advertised.len() == network.len() && advertised.iter().all(|byte| *byte == 0),
+            _ => false,
+        };
+        if !valid_ssid {
+            return Err(Error::Template);
+        }
+        // The largest legal partial virtual bitmap is 251 octets.
+        let mut tim = [0; 256];
+        tim[..5].copy_from_slice(&[5, 254, 0, self.dtim.get(), 0]);
+        let template = Template::new(target, frame, &tim)?;
+        if template.bssid() != address || template.interval() != self.interval {
+            return Err(Error::Template);
+        }
+        Ok(template.bytes()?)
+    }
+
+    /// Encode the initial firmware request using the currently qualified RF profile.
+    #[must_use]
+    pub fn command(&self, target: VifTarget, profile: crate::wmi_vdev::StartProfile) -> Start<'_> {
+        Start {
+            target,
+            kind: StartKind::Initial {
+                ssid: &self.ssid[..usize::from(self.len)],
+                hidden: self.hidden != 0,
+                pmf: self.pmf,
+                multi_link: None,
+            },
+            channel: profile.channel,
+            beacon_interval: u32::from(self.interval),
+            dtim_period: u32::from(self.dtim.get()),
+            beacon_tx_rate: 0,
+            streams: profile.streams,
+            he_ops: profile.he_ops,
+            cac_duration_ms: profile.cac_duration_ms,
+            regdomain: profile.regdomain,
+            mbssid: crate::wmi_vdev::Mbssid {
+                flags: 1,
+                transmitting_vdev: 0,
+            },
+            punct_bitmap: profile.punct_bitmap,
+        }
+    }
+}
