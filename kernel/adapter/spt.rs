@@ -11,7 +11,7 @@ use super::{ce::CookieCmem, platform_resources, streaming::DeviceRef};
 use core::{mem::ManuallyDrop, ptr::NonNull};
 use kernel::{prelude::*, sync::Arc};
 use wireless_ath12k::{
-    cookie::{ConversionPage, Directory},
+    cookie::{ConversionPage, Directory, DirectoryHandle},
     cookie_hw::{self, DeviceLayout, GroupLayout, MappedPage, Member, Page, SPT_BYTES},
     dp_hw::{self, Cmem},
     platform_lifecycle::{GroupDrained, Inventory},
@@ -160,8 +160,7 @@ impl Input {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct Pages(Arc<KVVec<ConversionPage>>);
+pub(crate) struct Pages(KVVec<ConversionPage>);
 
 impl AsRef<[ConversionPage]> for Pages {
     fn as_ref(&self) -> &[ConversionPage] {
@@ -169,7 +168,31 @@ impl AsRef<[ConversionPage]> for Pages {
     }
 }
 
-pub(crate) type OwnedDirectory = Directory<Pages>;
+#[derive(Clone)]
+pub(crate) struct OwnedDirectory(Arc<Directory<Pages>>);
+
+impl OwnedDirectory {
+    fn new(boot: BootIdentity, pages: KVVec<ConversionPage>) -> Result<Self> {
+        let directory = Directory::new(boot, Pages(pages)).map_err(|_| EINVAL)?;
+        Ok(Self(Arc::new(directory, GFP_KERNEL)?))
+    }
+}
+
+impl core::ops::Deref for OwnedDirectory {
+    type Target = Directory<Pages>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DirectoryHandle for OwnedDirectory {
+    type Pages = Pages;
+
+    fn directory(&self) -> &Directory<Pages> {
+        self
+    }
+}
 
 struct MemberStorage {
     device_index: u8,
@@ -221,10 +244,8 @@ impl MemberStorage {
             cmem: input.cmem,
             backing,
             pages,
-            tx: Directory::new(layout.boot, Pages(Arc::new(tx, GFP_KERNEL)?))
-                .map_err(|_| EINVAL)?,
-            rx: Directory::new(layout.boot, Pages(Arc::new(rx, GFP_KERNEL)?))
-                .map_err(|_| EINVAL)?,
+            tx: OwnedDirectory::new(layout.boot, tx)?,
+            rx: OwnedDirectory::new(layout.boot, rx)?,
         })
     }
 
@@ -374,7 +395,7 @@ impl ArmedGroup {
     pub(crate) fn routing(
         &self,
         links: [Option<wireless_ath12k::rx_route::Link>; wireless_ath12k::rx_route::LINKS],
-    ) -> Result<Arc<wireless_ath12k::rx_route::Group<Pages>>> {
+    ) -> Result<Arc<wireless_ath12k::rx_route::Group<OwnedDirectory>>> {
         self.programmed()?;
         let storage = self.storage.as_ref().ok_or(EINVAL)?;
         let output = kernel::sync::UniqueArc::new_uninit(GFP_KERNEL)?;

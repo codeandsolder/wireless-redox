@@ -26,7 +26,7 @@ pub(super) const RX_WINDOWS: u32 =
 
 type Worker = dp_poll::Worker<ce::Destination>;
 pub(super) type ReadFault = Fault<ring_io::Error<Error>>;
-pub(super) type Routing = rx_route::Group<spt::Pages>;
+pub(super) type Routing = rx_route::Group<spt::OwnedDirectory>;
 
 pub(super) fn geometry(bindings: &ce::UmacBindings<'_>, role: Role) -> Result<srng::Geometry> {
     let spec = RINGS.iter().find(|spec| spec.role == role).ok_or(EINVAL)?;
