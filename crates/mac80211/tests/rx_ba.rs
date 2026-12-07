@@ -328,3 +328,46 @@ fn disabled_inactivity_and_storage_mismatch() -> Result<(), String> {
     assert_eq!(session.inactivity_deadline(), None);
     Ok(())
 }
+
+#[test]
+fn response_octets_match_independent_addba_wire_vectors() -> Result<(), String> {
+    // Category, response action, token, status LE, parameter LE, timeout LE,
+    // followed by the optional ADDBA extension IE. No response decoder
+    // participates in the expected outcome.
+    for (mode, window, request_width, elements, expected) in [
+        (
+            AggregationMode::HtOrS1g,
+            64,
+            64,
+            &[][..],
+            &[3, 1, 7, 0, 0, 0x0f, 0x10, 200, 0][..],
+        ),
+        (
+            AggregationMode::He,
+            17,
+            64,
+            &[159, 1, 1][..],
+            &[3, 1, 7, 0, 0, 0x4f, 0x04, 200, 0, 159, 1, 1][..],
+        ),
+        (
+            AggregationMode::Eht,
+            1024,
+            1024,
+            &[159, 1, 33][..],
+            &[3, 1, 7, 0, 0, 0x0f, 0, 200, 0, 159, 1, 33][..],
+        ),
+    ] {
+        let agreement = install(request(3, request_width, elements), caps(mode, window)?)?;
+        let mut output = [0xa5; 16];
+        assert_eq!(check(agreement.write_response(&mut output))?, expected);
+        assert!(output[expected.len()..].iter().all(|octet| *octet == 0xa5));
+        let mut short = [0xa5; 16];
+        assert!(
+            agreement
+                .write_response(&mut short[..expected.len() - 1])
+                .is_err()
+        );
+        assert_eq!(short, [0xa5; 16]);
+    }
+    Ok(())
+}

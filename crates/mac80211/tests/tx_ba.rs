@@ -641,3 +641,60 @@ fn frame_eligibility_checks_qos_unicast_and_fragmentation() -> Result<(), String
     }
     Ok(())
 }
+
+#[test]
+fn request_octets_and_declined_negotiation_never_enable_aggregation() -> Result<(), String> {
+    for (mode, width, expected) in [
+        (
+            AggregationMode::HtOrS1g,
+            64,
+            &[3, 0, 1, 0x0f, 0x10, 19, 0, 0xf0, 0xff][..],
+        ),
+        (
+            AggregationMode::He,
+            17,
+            &[3, 0, 1, 0x4f, 0x04, 19, 0, 0xf0, 0xff, 159, 1, 1][..],
+        ),
+        (
+            AggregationMode::Eht,
+            1024,
+            &[3, 0, 1, 0x0f, 0, 19, 0, 0xf0, 0xff, 159, 1, 33][..],
+        ),
+    ] {
+        for result in [StartResult::Ready, StartResult::Pending] {
+            let mut session = make(caps(mode, width)?)?;
+            let mut tokens = DialogTokens::default();
+            let id = begin(&mut session, &mut tokens, 1)?;
+            let Effect::SendRequest(current, request) =
+                check(session.driver_started(id, result, Sequence::new(4095), 2))?
+            else {
+                return Err("missing request".into());
+            };
+            assert_eq!(current, id);
+            let mut output = [0xa5; 16];
+            assert_eq!(check(request.write_body(&mut output))?, expected);
+            assert!(output[expected.len()..].iter().all(|octet| *octet == 0xa5));
+            let mut reply = response(request, 32, true, &[])?;
+            reply.status = 37; // Declined, regardless of offered parameters.
+            assert_eq!(
+                check(session.response(id, reply, 3))?,
+                Effect::FenceStop(id)
+            );
+            assert_eq!(session.disposition(true), TxDisposition::Held);
+            assert_eq!(session.driver_ready(id, 4), Err(Error::Stale));
+            assert_eq!(session.driver_enabled(id, true, 4), Err(Error::Stale));
+            assert_eq!(
+                check(session.stop_fenced(id))?,
+                Effect::StopDriver(id, StopMode::Continue)
+            );
+            assert_eq!(session.disposition(true), TxDisposition::Held);
+            assert_eq!(
+                check(session.driver_stopped(id, StopMode::Continue))?,
+                Effect::Resume(None)
+            );
+            assert_eq!(session.disposition(true), TxDisposition::Legacy);
+            assert_eq!(session.driver_enabled(id, true, 5), Err(Error::Stale));
+        }
+    }
+    Ok(())
+}
