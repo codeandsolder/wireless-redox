@@ -19,7 +19,8 @@ use wireless_cfg80211::{
     runtime::{
         connection::Transport,
         production::{
-            DeviceSlot, DispatchResult, Dispatched, DumpProgress, Input, Phase, Response, Router, WorkSlot,
+            DeviceSlot, DispatchResult, Dispatched, DumpProgress, Input, Phase, Response, Router,
+            WorkSlot,
         },
     },
 };
@@ -244,13 +245,16 @@ fn failed_creation_and_retirement_join_original_work() -> Test {
         dispatch(&mut reg, &mut router, t, &bytes).err(),
         Some(Error::BUSY)
     );
+    assert_eq!(router.commands_pending(id), Err(Error::BUSY));
     check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+    assert!(check(router.commands_pending(id))?);
     assert_eq!(
         router.retire::<Profile, Vec<u8>>(&mut reg, id).err(),
         Some(Error::BUSY)
     );
     let ticket = w.ticket;
     assert_eq!(complete(&mut reg, &mut router, w), Err(Error::NO_DEVICE));
+    assert!(!check(router.commands_pending(id))?);
     let _ = check(router.retire::<Profile, Vec<u8>>(&mut reg, id))?;
     let mut duplicate = None;
     assert_eq!(
@@ -350,6 +354,7 @@ fn event_receipt_survives_frontend_closure() -> Test {
         },
     ))?);
     check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+    assert!(!check(router.commands_pending(id))?);
     assert_eq!(
         router.retire::<Profile, Vec<u8>>(&mut reg, id).err(),
         Some(Error::BUSY)

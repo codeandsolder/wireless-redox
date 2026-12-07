@@ -18,7 +18,7 @@ use core::{
 use kernel::{
     alloc::{KBox, flags::GFP_KERNEL},
     prelude::*,
-    sync::{Arc, Mutex},
+    sync::{Arc, CondVar, Mutex},
     time::{ClockSource, Monotonic, NSEC_PER_MSEC},
 };
 use wireless_cfg80211::{
@@ -80,6 +80,7 @@ type Shared<P, F, G> = Arc<Mutex<State<P, F, G>>>;
 /// lifetime guard. No independent per-device registration is permitted.
 pub(crate) struct Core<P, F, G> {
     state: Shared<P, F, G>,
+    commands_changed: Arc<CondVar>,
     class: Arc<native_wiphy::Class>,
     reply_bytes: usize,
 }
@@ -88,6 +89,7 @@ impl<P, F, G> Clone for Core<P, F, G> {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
+            commands_changed: self.commands_changed.clone(),
             class: self.class.clone(),
             reply_bytes: self.reply_bytes,
         }
@@ -199,6 +201,16 @@ impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> DeviceRegistratio
         Ok(())
     }
 
+    /// Join original accepted commands after logical closure and before
+    /// the PCI owner begins the native graph's physical retirement.
+    pub(crate) fn join_commands(&self) -> dispatch::Result<()> {
+        match self.phase {
+            DevicePhase::PrivateClosing | DevicePhase::Closing => self.core.join_commands(self.id),
+            DevicePhase::Retired => Ok(()),
+            _ => Err(dispatch::Error::BUSY),
+        }
+    }
+
     /// Join the original profile/frontend after the actual physical and
     /// upper drains. A failed operation retains the exact phase and ID;
     /// a subsequent call retries only this boundary. Never retire by Drop.
@@ -270,6 +282,10 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         Ok(Self {
             state: Arc::pin_init(
                 kernel::new_mutex!(state, "wireless-production-core"),
+                GFP_KERNEL,
+            )?,
+            commands_changed: Arc::pin_init(
+                kernel::new_condvar!("wireless-command-join"),
                 GFP_KERNEL,
             )?,
             class: native_wiphy::Class::register()?,
@@ -504,6 +520,19 @@ impl<P: ProfileSource, F: Frontend<P, genl::RequestBuffer>, G> Core<P, F, G> {
         router.close::<P, genl::RequestBuffer>(&mut inventory.registry(), id)
     }
 
+    /// Join exactly the original accepted commands after frontend close.
+    /// Call outside Port, RTNL, Core and hardware callback serialization.
+    /// This wait releases Core so the actual completion can rejoin. It
+    /// deliberately does not wait on terminal events before the native
+    /// physical drain which may be responsible for producing them.
+    pub(crate) fn join_commands(&self, id: WiphyId) -> dispatch::Result<()> {
+        let mut state = self.state.lock();
+        while state.router.commands_pending(id)? {
+            self.commands_changed.wait(&mut state);
+        }
+        Ok(())
+    }
+
     pub(crate) fn retire(&self, id: WiphyId) -> dispatch::Result<(P, F)> {
         {
             let mut state = self.state.lock();
@@ -729,12 +758,16 @@ where
                     let State {
                         inventory, router, ..
                     } = &mut *state;
-                    router.complete::<P, genl::RequestBuffer>(
+                    let response = router.complete::<P, genl::RequestBuffer>(
                         &mut inventory.registry(),
                         work.ticket,
                         &mut result,
                         genl::standalone_encoding(&mut output),
-                    )
+                    );
+                    // Wake after the exact flight is released, with the
+                    // same serialization used by join_commands.
+                    self.core.commands_changed.notify_all();
+                    response
                 };
                 drop(result);
                 response?

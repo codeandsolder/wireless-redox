@@ -654,6 +654,27 @@ where
         Ok(())
     }
 
+    /// Whether the original closed device still owns an accepted command.
+    /// Terminal event receipts are intentionally excluded: the physical
+    /// drain may itself produce the terminal events that retire them.
+    ///
+    /// # Errors
+    /// Foreign or still-live frontend (new command admission is possible).
+    pub fn commands_pending(&self, id: WiphyId) -> Result<bool> {
+        let device = self.devices[self.find(id)?]
+            .0
+            .as_ref()
+            .ok_or(Error::STALE)?;
+        if device.phase == Phase::Live {
+            return Err(Error::BUSY);
+        }
+        Ok(self.flights.iter().any(|slot| {
+            slot.0.is_some_and(|ticket| {
+                ticket.purpose == Purpose::Dispatch && ticket.wiphy() == Some(id)
+            })
+        }))
+    }
+
     /// Check the exact closed original owner before external device removal.
     ///
     /// # Errors

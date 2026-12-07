@@ -81,6 +81,7 @@ impl Drop for ProductionTest {
         let core = self.registration.core();
         core.close_registration();
         if self.device.close().is_err()
+            || self.device.join_commands().is_err()
             // SAFETY: the isolated simulated device has no physical producers.
             || unsafe { self.device.finish() }.is_err()
             || !core.empty()

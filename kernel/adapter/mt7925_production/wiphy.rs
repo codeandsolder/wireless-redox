@@ -7,7 +7,11 @@
 
 use core::ptr::NonNull;
 use kernel::{prelude::*, sync::Arc};
-use wireless_cfg80211::{dispatch, inventory::{ProfileSource, WiphyId}, runtime::production::Frontend as SharedFrontend};
+use wireless_cfg80211::{
+    dispatch,
+    inventory::{ProfileSource, WiphyId},
+    runtime::production::Frontend as SharedFrontend,
+};
 
 use super::{
     genl,
@@ -91,6 +95,12 @@ where
     pub(crate) fn close(&mut self) -> Result {
         self.original
             .close()
+            .map_err(|error| Error::from_errno(error.linux()))
+    }
+
+    pub(crate) fn join_commands(&self) -> Result {
+        self.original
+            .join_commands()
             .map_err(|error| Error::from_errno(error.linux()))
     }
 
