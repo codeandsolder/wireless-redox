@@ -380,10 +380,13 @@ fn retire_batch(
     assert_eq!(check(queue.reap())?, Reap::Pending);
     assert_eq!(check(queue.reap())?, Reap::Pending);
     assert_eq!(check(queue.reap())?, Reap::Idle);
+    assert_eq!(queue.occupied(), 3);
+    assert_eq!(check(queue.available())?, 0);
     let FirmwareProgress::Complete(first) = check(queue.firmware_free(EPOCH, releases[0]))? else {
         return Err("DMA-complete token did not retire".into());
     };
     verify(&first, b, batch * 3 + 1, releases[0]);
+    assert_eq!(check(queue.available())?, 1);
     assert_eq!(
         check(queue.firmware_free(EPOCH, releases[0]))?,
         FirmwareProgress::Unknown
@@ -396,6 +399,7 @@ fn retire_batch(
         check(queue.firmware_free(EPOCH, releases[1]))?,
         FirmwareProgress::Duplicate
     );
+    assert_eq!(check(queue.available())?, 1);
     let FirmwareProgress::Complete(last) = check(queue.firmware_free(EPOCH, releases[2]))? else {
         return Err("DMA-complete token did not retire".into());
     };
@@ -448,6 +452,92 @@ fn wire_completions_retire_original_tx_metadata_across_ring_wrap() -> Result<(),
     }
     check(queue.begin_drain_after_fence(EPOCH))?;
     assert_eq!(check(queue.drain_next())?, None);
+    Ok(())
+}
+
+#[test]
+fn descriptor_credit_returns_before_firmware_terminal() -> Result<(), String> {
+    let kind = RingKind::TxData;
+    let count = kind.spec().count;
+    let capacity = kind.capacity();
+    let mut ring_slots: Vec<Slot<Ticket>> = (0..count).map(|_| Slot::empty()).collect();
+    let mut token_slots: Vec<token::Slot<Owner>> =
+        (0..count + 1).map(|_| token::Slot::vacant()).collect();
+    let device = Device {
+        descriptors: vec![RawDescriptor::FREE; count],
+        producer: Cell::new(0),
+        consumer: Cell::new(0),
+    };
+    let ring = check(Ring::new_after_reset(
+        check(RingMemory::new(kind, 0x10000, count * 16))?,
+        ring_slots.as_mut_slice(),
+        0,
+        device,
+    ))?;
+    let pool = check(Pool::new(EPOCH, token_slots.as_mut_slice()))?;
+    let mut queue = check(tx::Queue::new(ring, pool))?;
+    let buffer = check(Buffer::new(0x20000, 64))?;
+    let mut tickets = Vec::new();
+    for id in 0..capacity {
+        let id = u32::try_from(id).map_err(|e| e.to_string())?;
+        tickets.push(check(queue.stage(|_| {
+            Ok::<_, String>((
+                Owner {
+                    id,
+                    metadata: [0; 64],
+                },
+                buffer,
+            ))
+        }))?);
+    }
+    assert_eq!(check(queue.publish(&mut ()))?, capacity);
+    assert_eq!(check(queue.available())?, 0);
+
+    // The WFDMA consumer returns a descriptor while firmware still owns
+    // the packet. Another submission must not wait for that packet's TXS.
+    queue.backend().consumer.set(1);
+    assert_eq!(check(queue.reap())?, Reap::Pending);
+    assert_eq!(queue.occupied(), capacity);
+    assert_eq!(check(queue.available())?, 1);
+    let next = check(queue.stage(|_| {
+        Ok::<_, String>((
+            Owner {
+                id: u32::MAX,
+                metadata: [0; 64],
+            },
+            buffer,
+        ))
+    }))?;
+    assert_eq!(check(queue.publish(&mut ()))?, 1);
+    assert_ne!(next, tickets[0]);
+    assert_eq!(check(queue.available())?, 0);
+
+    let release = Release {
+        id: tickets[0].id(),
+        wlan: None,
+    };
+    let FirmwareProgress::Complete(terminal) = check(queue.firmware_free(EPOCH, release))? else {
+        return Err("descriptor-complete owner did not retire".into());
+    };
+    assert_eq!(terminal.ticket, tickets[0]);
+    assert_eq!(terminal.owner.id, 0);
+    assert_eq!(
+        check(queue.firmware_free(EPOCH, release))?,
+        FirmwareProgress::Unknown
+    );
+    // Token return is distinct from descriptor return: the ring is full.
+    assert_eq!(queue.occupied(), capacity);
+    assert_eq!(check(queue.available())?, 0);
+    queue.backend().consumer.set(2);
+    assert_eq!(check(queue.reap())?, Reap::Pending);
+    assert_eq!(check(queue.available())?, 1);
+
+    check(queue.begin_drain_after_fence(EPOCH))?;
+    let mut drained = 0;
+    while check(queue.drain_next())?.is_some() {
+        drained += 1;
+    }
+    assert_eq!(drained, capacity);
     Ok(())
 }
 
