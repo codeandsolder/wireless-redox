@@ -55,7 +55,7 @@ pub(crate) enum Reset {
 }
 
 impl GccRegisters {
-    pub(crate) const fn asserted(self, reset: Reset) -> bool {
+    pub(crate) const fn asserted(self, reset: Reset) -> Option<bool> {
         let (word, bit) = match reset {
             Reset::Q6 => (self.q6_bcr, 0),
             Reset::Wcss => (self.wcss_bcr, 0),
@@ -79,7 +79,11 @@ impl GccRegisters {
             Reset::PcieAxiSlaveSticky => (self.pcie_sticky, 2),
             Reset::PcieAxiMasterSticky => (self.pcie_sticky, 3),
         };
-        word & (1 << bit) != 0
+        if word == u32::MAX {
+            None
+        } else {
+            Some(word & (1 << bit) != 0)
+        }
     }
 }
 
@@ -144,15 +148,14 @@ impl ParfRegisters {
         (self.wr_addr_halt & 0x3f) as u8
     }
 
-    /// Was a low-to-high completion edge sampled with the link now down
-    /// and flush mode active? The caller must correlate the same epoch.
+    /// Was a low-to-high completion edge sampled during an observed
+    /// link-down flush? A linked or no-flush sample is not a pending flush.
+    /// The caller must correlate the same epoch.
     /// This does not prove that the endpoint is held isolated, that no
     /// intervening link reset occurred, or that integrated WCSS is drained.
     pub(crate) const fn completion_rise_since(self, before: Self) -> bool {
-        matches!(
-            before.phase(),
-            Some(PciePhase::Linked | PciePhase::DownNoFlush | PciePhase::DownFlushPending)
-        ) && before.status & (1 << 8) == 0
+        matches!(before.phase(), Some(PciePhase::DownFlushPending))
+            && before.status & (1 << 8) == 0
             && matches!(self.phase(), Some(PciePhase::DownFlushComplete))
     }
 }
@@ -308,7 +311,23 @@ mod tests {
             pcie_axi_s_bridge: 1,
             ..Default::default()
         };
-        assert!(RESETS.iter().all(|reset| !running.asserted(*reset)));
+        assert!(
+            RESETS
+                .iter()
+                .all(|reset| running.asserted(*reset) == Some(false))
+        );
+    }
+
+    #[test]
+    fn absent_reset_word_is_not_an_asserted_reset() {
+        let registers = GccRegisters {
+            q6_bcr: u32::MAX,
+            pcie_sticky: u32::MAX,
+            ..Default::default()
+        };
+        assert_eq!(registers.asserted(Reset::Q6), None);
+        assert_eq!(registers.asserted(Reset::PcieCoreSticky), None);
+        assert_eq!(registers.asserted(Reset::Wcss), Some(false));
     }
 
     #[test]
@@ -322,7 +341,7 @@ mod tests {
         };
         let observed: Vec<_> = RESETS
             .into_iter()
-            .filter(|reset| registers.asserted(*reset))
+            .filter(|reset| registers.asserted(*reset) == Some(true))
             .collect();
         assert_eq!(
             observed,
@@ -359,7 +378,11 @@ mod tests {
             pcie_link_down: 0xffff_fffe,
             pcie_sticky: 0xffff_fff0,
         };
-        assert!(RESETS.iter().all(|reset| !registers.asserted(*reset)));
+        assert!(
+            RESETS
+                .iter()
+                .all(|reset| registers.asserted(*reset) == Some(false))
+        );
     }
 
     #[test]
@@ -386,7 +409,7 @@ mod tests {
         assert_eq!(pending.phase(), Some(PciePhase::DownFlushPending));
         assert_eq!(complete.phase(), Some(PciePhase::DownFlushComplete));
         assert_eq!(complete.write_halt_threshold(), 30);
-        assert!(complete.completion_rise_since(linked));
+        assert!(!complete.completion_rise_since(linked));
         assert!(complete.completion_rise_since(pending));
         assert!(!complete.completion_rise_since(complete));
         let cleared = ParfRegisters {
@@ -396,6 +419,11 @@ mod tests {
         assert_eq!(cleared.phase(), Some(PciePhase::DownNoFlush));
         assert!(!cleared.completion_rise_since(pending));
         assert!(!complete.completion_rise_since(cleared));
+        let no_flush = ParfRegisters {
+            status: 0,
+            ..cleared
+        };
+        assert!(!complete.completion_rise_since(no_flush));
     }
 
     #[test]
