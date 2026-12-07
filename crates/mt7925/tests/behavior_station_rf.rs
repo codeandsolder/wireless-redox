@@ -310,3 +310,95 @@ fn invalid_interface_requests(
         assert_eq!(basic, [0xa5; 40]);
     }
 }
+
+#[test]
+fn scan_advertisement_requires_real_producer_and_matching_wire_features() {
+    use wireless_mt7925::scan::HostLimits;
+    // Pinned nl80211 FEATURE_SCAN_FLUSH = 0x80,
+    // FEATURE_SCAN_RANDOM_MAC_ADDR = 0x20000000, EXT_SCAN_FREQ_KHZ = 47.
+    let all = HostLimits {
+        ssids: 10,
+        ie_bytes: 600,
+        flags: 0x200a,
+    };
+    let features = 0x2000_0080;
+    let extended = 1 << 47;
+    assert!(all.qualify(true, true, features, extended).is_ok());
+    assert!(all.qualify(false, true, features, extended).is_err());
+    assert!(all.qualify(true, false, features, extended).is_err());
+    assert!(all.qualify(true, true, features ^ 0x80, extended).is_err());
+    assert!(
+        all.qualify(true, true, features ^ 0x2000_0000, extended)
+            .is_err()
+    );
+    assert!(all.qualify(true, true, features, 0).is_err());
+    assert!(all.qualify(true, true, features | 0x100, extended).is_err());
+    assert!(
+        all.qualify(true, true, features | 0x4000_0000, extended)
+            .is_err()
+    );
+    assert!(
+        all.qualify(true, true, features, extended | (1 << 29))
+            .is_err()
+    );
+
+    // No false positive for unrelated PHY features; a passive-only
+    // service may expose zero SSIDs and no optional flags.
+    let absent = HostLimits::default();
+    assert!(absent.qualify(false, true, 1, 1).is_ok());
+    assert!(absent.qualify(true, false, 1, 1).is_ok());
+    assert!(absent.qualify(false, true, 0x80, 0).is_err());
+    assert!(absent.qualify(false, true, 0, extended).is_err());
+    assert!(
+        HostLimits { ssids: 1, ..absent }
+            .qualify(false, true, 0, 0)
+            .is_err()
+    );
+    assert!(
+        HostLimits {
+            ie_bytes: 1,
+            ..absent
+        }
+        .qualify(false, true, 0, 0)
+        .is_err()
+    );
+    assert!(
+        HostLimits { ssids: 11, ..all }
+            .qualify(true, true, features, extended)
+            .is_err()
+    );
+    assert!(
+        HostLimits {
+            ie_bytes: 601,
+            ..all
+        }
+        .qualify(true, true, features, extended)
+        .is_err()
+    );
+    for flag in [
+        1,
+        4,
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024,
+        2048,
+        4096,
+        16384,
+        1 << 31,
+    ] {
+        assert!(
+            HostLimits {
+                flags: flag,
+                ..absent
+            }
+            .qualify(true, true, 0, 0)
+            .is_err()
+        );
+    }
+    let flush_only = HostLimits { flags: 2, ..all };
+    assert!(flush_only.qualify(true, false, 0x80, 0).is_ok());
+}

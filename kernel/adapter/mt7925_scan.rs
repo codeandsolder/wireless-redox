@@ -60,8 +60,7 @@ impl Ssid {
 
 impl Input {
     pub(super) fn validate_request(view: wireless_cfg80211::dispatch::scan::Scan<'_>) -> Result {
-        const HOST_FLAGS: u32 = (1 << 1) | (1 << 3) | (1 << 13);
-        if view.flags & !HOST_FLAGS != 0
+        if view.flags & !scan::HOST_FLAGS != 0
             || view.duration_tu.is_some()
             || view.mandatory_duration
             || view.no_cck

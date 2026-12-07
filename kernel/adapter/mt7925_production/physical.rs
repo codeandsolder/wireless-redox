@@ -248,6 +248,19 @@ impl<H: Host> Physical<H> {
         let net = Net::initial()?;
         let hardware = profile.hardware();
         let scan = self.host.scan(&profile)?;
+        let common = profile.common().ok_or(EINVAL)?;
+        wireless_mt7925::scan::HostLimits {
+            ssids: configuration.limits.scan_ssids,
+            ie_bytes: configuration.limits.scan_ie_bytes,
+            flags: configuration.limits.scan_flags,
+        }
+        .qualify(
+            scan.is_some(),
+            hardware.random_scan(),
+            common.features,
+            common.extended[0],
+        )
+        .map_err(|_| EINVAL)?;
         let mut device = NativeDevice::<H>::allocate(
             profile.clone(),
             port.clone(),
