@@ -310,3 +310,82 @@ phase only where AP access is safe. A sample is labelled
 observation-not-fenced, never qualified. No raw live reads or module
 loads have occurred. The physical lease and held drain contract
 remain outstanding.
+
+## 21:48 CET deployed-stock capture-module ABI preflight
+
+The active stock kernel volume is static UBI ubi0_1, name kernel,
+4,948,456 bytes. ubi0 attaches mtd21 (rootfs), and the boot command
+line identifies /dev/ubiblock0_2 (ubi_rootfs). Its SHA256 is
+59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e,
+exactly the archived restore manifest at Acer
+`/home/jan/build/wave7/stock-benchmark-20261201/restore-fd9d5b09c1/manifest.txt`.
+The selected FIT configuration is config@mi04.1-c2, kernel-1,
+LZMA; decompressed ARM64 Image is 17,639,432 bytes, SHA256
+678c03c027840d166b0d902ceb950fc4a377830ae4d9d33b745fc3df934e72a7.
+The running kernel remains 6.18.64, boot
+df1b10e3-c878-426e-9ead-e89e23f8ebaf.
+
+The surviving archived kernel build at Acer
+`/home/jan/build/wave7/rebase-20261127/edma-tx-ownership-20261130/linked`
+has the original Module.symvers digest
+deb03395fd135a8bc0327ab85b73c9c7886a3a33fcb9fcaed51ac5530a20814b.
+Of 39,170 common live/archived core symbol names, 39,140 address sets
+are exactly equal; 39,142 have at least one matching address.
+The remaining differences are concentrated in init/data; the surviving
+vmlinux is NOT byte-identical to the deployed Image.
+Do not use its data addresses as live register or symbol addresses.
+
+The separate capture module built and passed modpost against this
+archived stock tree, using the original real GCC 14.4 toolchain
+`/home/jan/toolchains/wave7-openwrt-gcc-14.4.0-musl-1.2.6/bin/aarch64-openwrt-linux-musl-`
+through /usr/local/libexec/sccache-client. The package staging wrapper
+adds userspace headers and is unsuitable for this Kbuild. Use the actual
+compiler with managed sccache, not a bypass. Module digest
+d02f7575edf9e8661b9f4c7625816b8e67ad3251da97908ad4762e2969e13781.
+The module has no external module dependencies. The stock ath12k_wifi7
+file digest is 8d1ba9898861aa194c10f86e9f798effa846c5160ac216c1d0ab22431b3a9bf3.
+
+Read-only preflight (run from Asus, with the candidate accessible locally):
+
+```sh
+scripts/physical-wireless/wave7-fence-capture.sh preflight \
+    "$new_receipt_dir" "$candidate_ko" \
+    59e930b46ec0d0d173c91be1951fe3efc61e6c3a11816556686ad57941920e4e
+```
+
+This checks active volume identity, expected FIT hash and byte count,
+boot identity across all remote reads, AArch64 ET_REL, unversioned
+module ABI, vermagic, struct module size/alignment (0x480/64),
+init and exit absolute relocation offsets (0x138/0x460), and absence
+of external module dependencies. A pinned-toolchain Rust verifier
+extracts the selected inline FIT kernel and checks every strong
+undefined module symbol for a unique in-image PREL32 export record
+with empty namespace. Live kallsyms matches establish the runtime
+base, not the archived vmlinux. All 31 imports passed at
+0xffffffc080000000. The receipt is
+`wave7-fence-354-20261207-stock-abi` in the physical qualification
+directory. Temporary images and verifier binaries are not retained
+by the preflight command.
+
+This is strong module-shape/export qualification, not an actual
+module load or a complete proof of every inlined kernel data layout.
+No module was loaded, no raw MMIO read was issued, no radio changed.
+
+### Integrated WCSS research boundary
+
+PD1/PD2 stock firmware contains whal_wbm_control.c diagnostics
+at lines 961, 973 and 988 including "wbm drain: %d, %d" and
+five idle/status state values. PD1 descriptors are 0xb053ac10/20/30,
+PD2 0xd05b9c30/40/50. The existing instruction-reference importer
+did not recover their callsites, so these strings do not establish
+a register address, a drain sequence or all DMA producer coverage.
+
+IPQ6018 upstream qcom,halt-regs uses TCSR offsets 0x18000,
+0x1b000 for Q6/WCSS halt req/ack/idle; the third offset 0xe000 is
+the global configuration block, NOT another halt request/status.
+IPQ5332 does not declare this property. Stock root firmware
+0xc0003364..0xc0003384 performs a masked configuration write at
+0xa1945008, further ruling out interpreting e008 as an idle counter.
+No cross-SoC extrapolation is accepted as a fence. PCIe GPIO47 is
+unclaimed by Linux pinmux and the disabled x2 controller does not
+declare reset-gpios. Firmware ownership must be respected.
