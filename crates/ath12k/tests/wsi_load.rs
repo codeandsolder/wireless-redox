@@ -207,7 +207,8 @@ fn make_owner(id: u64) -> Test<Owner> {
     ))
 }
 fn prepare(owner: &mut Owner, radio: Radio) -> Test<Ticket> {
-    checked(owner.prepare(radio, BYTES, &mut [0; BYTES]))?.ok_or("expected dirty radio".into())
+    checked(owner.prepare(radio, BYTES, &mut [0; BYTES]))?
+        .ok_or_else(|| "expected dirty radio".into())
 }
 fn submit_all(owner: &mut Owner) -> Test {
     for radio in RADIOS {
