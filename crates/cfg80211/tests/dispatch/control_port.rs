@@ -189,8 +189,8 @@ fn connect(
     Ok((connection, sta, source))
 }
 
-fn tx(connection: &Connection<Vec<u8>>, sta: &mlme::Station) -> TestResult<(Tx, TestPeer)> {
-    let mut radio = checked(Radio::new(
+fn tx_radio() -> TestResult<Tx> {
+    checked(Radio::new(
         NS,
         TxPolicy {
             aql: true,
@@ -204,7 +204,11 @@ fn tx(connection: &Connection<Vec<u8>>, sta: &mlme::Station) -> TestResult<(Tx, 
         vec![OwnerSlot::default()],
         vec![QueueSlot::default(), QueueSlot::default()],
         (0..4).map(|_| PacketSlot::default()).collect::<Vec<_>>(),
-    ))?;
+    ))
+}
+
+fn tx(connection: &Connection<Vec<u8>>, sta: &mlme::Station) -> TestResult<(Tx, TestPeer)> {
+    let mut radio = tx_radio()?;
     let peer = checked(radio.register(
         sta,
         connection.binding().id(),
@@ -744,4 +748,178 @@ fn finish_closing_status(
         ));
         checked(statuses.finish(cookie))
     }
+}
+
+#[test]
+fn scoped_receive_uses_original_replay_owner_and_header_only_delivery() -> TestResult {
+    use wireless_mac80211::{rx_fragments::PacketNumber, rx_security::Traffic as RxTraffic};
+
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mut slots = [bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots[..]))?;
+    let (connection, mut sta, source) =
+        connect(&mut registry, target, &frontend, &mut cache, (true, false))?;
+    let binding = checked(Binding::new(&connection))?;
+    let (_radio, mut peer) = tx(&connection, &sta)?;
+    key(&mut peer)?;
+    let lifetime = peer.lifetime();
+    let link = checked(registry.resolve_link(target.id(), LinkNumber::Legacy))?;
+    let Work::SetPort(ticket, true) = checked(peer.port(&mut sta, true, 11_000))?.work else {
+        return Err("authorize".into());
+    };
+    checked(sta.port_result(ticket, true, 11_001))?;
+    let pn = PacketNumber::new(1).ok_or("PN")?;
+    let identity = peer.keys().epoch(0).ok_or("live key")?.identity();
+    checked(binding.with_receive(
+        &registry,
+        &sta,
+        &mut peer,
+        source,
+        |scope, keys| -> TestResult {
+            assert_eq!(
+                scope.identity(),
+                port::ReceiveIdentity {
+                    link,
+                    peer_lifetime: lifetime,
+                    local: MAC,
+                    remote: PEER
+                }
+            );
+            assert!(scope.policy().0.authorized);
+            let replay = checked(keys.preflight(identity, RxTraffic::NonQos, &[pn]))?;
+            let proof = checked(keys.commit_authenticated(replay))?;
+            checked(keys.check_proof(&proof))?;
+            assert!(matches!(checked(scope.deliver(frame(MAC,0x0800),true))?,
+            Delivery::Ethernet(header) if header.destination == MAC));
+            assert!(scope.deliver(frame(MAC, 0x0800), false).is_err());
+            let Delivery::Netlink(rx) = checked(scope.deliver(frame(MAC, port::PREAUTH), true))?
+            else {
+                return Err("preauth transport".into());
+            };
+            assert_eq!(rx.socket, context().socket);
+            assert!(!rx.unencrypted);
+            let mut wire = [0; 256];
+            let event = checked(
+                rx.event(replies::Encoding::new(&mut wire, 0, false), 4, |out| {
+                    out.copy_from_slice(&[1, 2, 3, 4]);
+                    Ok(())
+                }),
+            )?;
+            assert_eq!(
+                event.destination,
+                replies::Destination::Unicast(context().socket)
+            );
+            Ok(())
+        },
+    ))??;
+    assert!(
+        peer.keys()
+            .preflight(identity, RxTraffic::NonQos, &[pn])
+            .is_err()
+    );
+    let mut invoked = false;
+    let stale = RxLink {
+        lifetime: core::num::NonZeroU64::MAX,
+        ..source
+    };
+    assert!(
+        binding
+            .with_receive(&registry, &sta, &mut peer, stale, |_, _| {
+                invoked = true;
+            })
+            .is_err()
+    );
+    assert!(!invoked);
+    Ok(())
+}
+
+#[test]
+fn externally_owned_replay_and_header_delivery_use_the_same_live_association() -> TestResult {
+    use wireless_mac80211::{
+        runtime::tx::key::HardwareKeys,
+        rx_fragments::PacketNumber,
+        rx_security::{Algorithm, Install, Keys, Outcome, Scope, Traffic as RxTraffic},
+    };
+    let mut authority = authority()?;
+    let mut registry = authority.registry();
+    let target = setup(&mut registry, Role::Station)?;
+    let frontend = Frontend::new(target.id().wiphy());
+    let mut slots = [bss::Slot::empty()];
+    let mut cache = checked(bss::Cache::new(target.id().wiphy(), &mut slots[..]))?;
+    let (connection, mut sta, source) =
+        connect(&mut registry, target, &frontend, &mut cache, (true, false))?;
+    let binding = checked(Binding::new(&connection))?;
+    let lifetime = sta
+        .request(source.connection)
+        .ok_or("association")?
+        .peer_lifetime;
+    let mut radio = tx_radio()?;
+    let mut peer = checked(radio.register_authority(
+        &sta,
+        source.connection,
+        connection.association().ok_or("association")?.port_policy(),
+        HardwareKeys::new(lifetime),
+        [mac::SequenceSource::Device; 16],
+    ))?;
+    let mut keys = Keys::new(Scope::Pairwise { peer: lifetime }, false);
+    let mut proposed = Some([0x42; 16]);
+    let Install::Program(op) =
+        checked(keys.stage(0, Algorithm::Ccmp128, None, &mut proposed, &mut None))?
+    else {
+        return Err("key program".into());
+    };
+    checked(keys.finish_install(op, Outcome::Accepted))?;
+    checked(peer.refresh_hardware_keys(&keys))?;
+    checked(peer.select_key(Some(0)))?;
+    let Work::SetPort(ticket, true) = checked(peer.port(&mut sta, true, 11_000))?.work else {
+        return Err("authorize".into());
+    };
+    checked(sta.port_result(ticket, true, 11_001))?;
+    let pn = PacketNumber::new(1).ok_or("PN")?;
+    let identity = keys.epoch(0).ok_or("key epoch")?.identity();
+    let receipt = checked(keys.preflight(identity, RxTraffic::NonQos, &[pn]))?;
+    let proof = checked(keys.commit_authenticated(receipt))?;
+    checked(keys.check_proof(&proof))?;
+    let link = port::Link {
+        station: &sta,
+        peer: &peer,
+        source,
+    };
+    assert!(
+        matches!(checked(binding.receive(&registry,&link,frame(MAC,0x0800),true))?,
+        Delivery::Ethernet(header) if header.destination == MAC)
+    );
+    let Delivery::Netlink(rx) =
+        checked(binding.receive(&registry, &link, frame(MAC, port::PREAUTH), true))?
+    else {
+        return Err("preauth transport".into());
+    };
+    assert_eq!(rx.socket, context().socket);
+    assert!(!rx.unencrypted);
+    assert!(
+        binding
+            .receive(&registry, &link, frame(MAC, 0x0800), false)
+            .is_err()
+    );
+    assert!(keys.preflight(identity, RxTraffic::NonQos, &[pn]).is_err());
+    assert!(
+        binding
+            .receive(
+                &registry,
+                &port::Link {
+                    source: RxLink {
+                        lifetime: core::num::NonZeroU64::MAX,
+                        ..source
+                    },
+                    ..link
+                },
+                frame(MAC, port::PREAUTH),
+                true
+            )
+            .is_err()
+    );
+    Ok(())
 }

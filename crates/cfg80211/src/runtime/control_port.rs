@@ -15,6 +15,8 @@ use wireless_mac80211::runtime::tx::key::KeyAuthority;
 use wireless_mac80211::{
     mlme::{self, ConnectionId, RxLink},
     runtime::tx::{self as mac, Peer, PortPolicy, Radio, Route},
+    rx_data::{Cleartext, Port},
+    rx_security::Keys,
     tx_scheduler::{OwnerSlot, PacketSlot, QueueSlot},
 };
 
@@ -26,7 +28,7 @@ use crate::{
         station::{ControlPort, PortTransport},
     },
     inventory::{
-        Activation, InterfaceView, LinkNumber, Namespace, ProfileSource, Registry, Selector,
+        Activation, InterfaceView, LinkId, LinkNumber, Namespace, ProfileSource, Registry, Selector,
     },
     runtime::connection::Connection,
 };
@@ -69,6 +71,88 @@ pub enum Delivery {
     Ethernet(EthernetHeader),
     /// Deliver only to the exact original socket incarnation.
     Netlink(ControlRx),
+}
+
+/// Original shared route identity needed by a physical receive producer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceiveIdentity {
+    /// Exact live inventory link.
+    pub link: LinkId,
+    /// Original peer/key lifetime.
+    pub peer_lifetime: NonZeroU64,
+    /// Local link address.
+    pub local: [u8; 6],
+    /// Remote link address.
+    pub remote: [u8; 6],
+}
+
+/// Scoped receive admission, tied to the original live association.
+#[derive(Debug)]
+pub struct Receive<'a> {
+    binding: &'a Binding,
+    interface: InterfaceView,
+    original: &'a mlme::Request,
+    source: RxLink,
+    identity: ReceiveIdentity,
+    port: Port,
+    cleartext: Cleartext,
+}
+
+impl Receive<'_> {
+    /// Match the exact physical peer, link and VDEV before replay admission.
+    #[must_use = "match the original physical receive owner"]
+    pub const fn identity(&self) -> ReceiveIdentity {
+        self.identity
+    }
+
+    /// Current port and cleartext admission, before replay commitment.
+    #[must_use = "admit only against the live shared policy"]
+    pub const fn policy(&self) -> (Port, Cleartext) {
+        (self.port, self.cleartext)
+    }
+
+    /// Select the exclusive negotiated destination of an admitted frame.
+    /// Payload remains with the original receive owner.
+    ///
+    /// # Errors
+    /// Closed/unauthorized port, invalid control destination or missing socket.
+    pub fn deliver(&self, header: EthernetHeader, protected: bool) -> Result<Delivery> {
+        let delivery = self
+            .cleartext
+            .admit(protected, self.port)
+            .map_err(|_| Error::PERMISSION)?;
+        delivery
+            .check(header.protocol)
+            .map_err(|_| Error::PERMISSION)?;
+        let original = self.original;
+        let destination = header.destination;
+        let control = delivery.control(header.protocol);
+        if control
+            && destination != PAE_GROUP
+            && destination != original.target.local().bytes()
+            && !(0..15)
+                .filter_map(|id| original.target.link(id))
+                .any(|l| l.local.bytes() == destination)
+        {
+            return Err(Error::PERMISSION);
+        }
+        if let PortTransport::Netlink { no_preauth } = self.binding.port.transport
+            && (control || (header.protocol == PREAUTH && !no_preauth))
+        {
+            return Ok(Delivery::Netlink(ControlRx {
+                interface: self.interface,
+                socket: self.binding.socket.ok_or(Error::STALE)?,
+                link: original.target.mld().then_some(self.source.id),
+                header,
+                unencrypted: !protected,
+            }));
+        }
+        let mut header = header;
+        if control {
+            header.destination = original.target.local().bytes();
+        }
+        Ok(Delivery::Ethernet(header))
+    }
 }
 
 /// Qualified netlink TX request. Build an original Ethernet skb once from
@@ -277,13 +361,15 @@ impl Binding {
         })
     }
 
-    fn live<P: ProfileSource, K: KeyAuthority>(
-        &self,
+    fn live<'a, P: ProfileSource, K: KeyAuthority>(
+        &'a self,
         registry: &Registry<'_, P>,
-        link: &Link<'_, K>,
-    ) -> Result<InterfaceView> {
-        if self.connection != link.source.connection
-            || self.security != link.peer.policy()
+        station: &'a mlme::Station,
+        peer: &Peer<K>,
+        source: RxLink,
+    ) -> Result<Receive<'a>> {
+        if self.connection != source.connection
+            || self.security != peer.policy()
             || registry.running(self.activation.interface())? != self.activation
         {
             return Err(Error::STALE);
@@ -295,30 +381,43 @@ impl Binding {
                 ..Selector::default()
             },
         )?;
-        let original = link.station.request(self.connection).ok_or(Error::STALE)?;
+        let original = station.request(self.connection).ok_or(Error::STALE)?;
         let number = if original.target.mld() {
-            LinkNumber::Mld(link.source.id)
+            LinkNumber::Mld(source.id)
         } else {
             LinkNumber::Legacy
         };
         let id = registry.resolve_link(interface.id, number)?;
-        if id.lifetime() != link.source.lifetime {
+        if id.lifetime() != source.lifetime {
             return Err(Error::STALE);
         }
         let spec = registry.live_link(id)?;
-        let actual = original.target.link(link.source.id).ok_or(Error::STALE)?;
+        let actual = original.target.link(source.id).ok_or(Error::STALE)?;
         if spec.address != actual.local.bytes() {
             return Err(Error::STALE);
         }
-        link.peer
-            .receive_policy(link.station, link.source)
+        let (port, cleartext) = peer
+            .receive_policy(station, source)
             .map_err(super::station::mac_error)?;
-        Ok(interface)
+        Ok(Receive {
+            binding: self,
+            interface,
+            original,
+            source,
+            identity: ReceiveIdentity {
+                link: id,
+                peer_lifetime: original.peer_lifetime,
+                local: actual.local.bytes(),
+                remote: actual.peer.bytes(),
+            },
+            port,
+            cleartext,
+        })
     }
 
-    /// Revalidate the exact producer and select the original negotiated
-    /// transport. A control frame may address only a local address or PAE
-    /// group; ordinary frames still obey live port and cleartext admission.
+    /// Revalidate the exact producer and select the negotiated transport
+    /// after a physical receive engine has authenticated the original owner.
+    /// No shared replay table is needed for an external hardware key view.
     ///
     /// # Errors
     /// Stale interface/peer/link, unqualified protection or destination.
@@ -329,45 +428,28 @@ impl Binding {
         header: EthernetHeader,
         protected: bool,
     ) -> Result<Delivery> {
-        let interface = self.live(registry, link)?;
-        let (port, clear) = link
-            .peer
-            .receive_policy(link.station, link.source)
-            .map_err(super::station::mac_error)?;
-        let delivery = clear
-            .admit(protected, port)
-            .map_err(|_| Error::PERMISSION)?;
-        delivery
-            .check(header.protocol)
-            .map_err(|_| Error::PERMISSION)?;
-        let original = link.station.request(self.connection).ok_or(Error::STALE)?;
-        let destination = header.destination;
-        let control = delivery.control(header.protocol);
-        if control
-            && destination != PAE_GROUP
-            && destination != original.target.local().bytes()
-            && !(0..15)
-                .filter_map(|id| original.target.link(id))
-                .any(|l| l.local.bytes() == destination)
-        {
-            return Err(Error::PERMISSION);
-        }
-        if let PortTransport::Netlink { no_preauth } = self.port.transport
-            && (control || (header.protocol == PREAUTH && !no_preauth))
-        {
-            return Ok(Delivery::Netlink(ControlRx {
-                interface,
-                socket: self.socket.ok_or(Error::STALE)?,
-                link: original.target.mld().then_some(link.source.id),
-                header,
-                unencrypted: !protected,
-            }));
-        }
-        let mut header = header;
-        if control {
-            header.destination = original.target.local().bytes();
-        }
-        Ok(Delivery::Ethernet(header))
+        self.live(registry, link.station, link.peer, link.source)?
+            .deliver(header, protected)
+    }
+
+    /// Revalidate the live association and lend its original material key
+    /// table to one ordered receive operation. The scope cannot escape or
+    /// coexist with mutation of the original station or inventory. This
+    /// path is only for peers that actually own their replay table, not a
+    /// compact external hardware-key view.
+    ///
+    /// # Errors
+    /// Stale interface/peer/link or a closed association.
+    pub fn with_receive<P: ProfileSource, K, T>(
+        &self,
+        registry: &Registry<'_, P>,
+        station: &mlme::Station,
+        peer: &mut Peer<Keys<K>>,
+        source: RxLink,
+        receive: impl FnOnce(&Receive<'_>, &mut Keys<K>) -> T,
+    ) -> Result<T> {
+        let scope = self.live(registry, station, peer, source)?;
+        Ok(receive(&scope, peer.keys_mut()))
     }
 
     /// Construct a status report only from an exact terminal owner. A
@@ -418,8 +500,8 @@ impl Binding {
         target: Target,
         request: ControlFrame<'a>,
     ) -> Result<Transmit<'a>> {
-        let interface = self.live(registry, link)?;
-        if target.interface != interface
+        let scope = self.live(registry, link.station, link.peer, link.source)?;
+        if target.interface != scope.interface
             || target.activation != Some(self.activation)
             || route.source() != link.source
             || route.owner() != link.peer.owner()
@@ -435,17 +517,14 @@ impl Binding {
         if route.control() != (request.protocol == self.port.ethertype) {
             return Err(Error::PROTOCOL);
         }
-        let (port, _) = link
-            .peer
-            .receive_policy(link.station, link.source)
-            .map_err(super::station::mac_error)?;
-        port.check(request.protocol)
+        scope
+            .port
+            .check(request.protocol)
             .map_err(|_| Error::PERMISSION)?;
-        let original = link.station.request(self.connection).ok_or(Error::STALE)?;
         Ok(Transmit {
             header: EthernetHeader {
                 destination: request.destination,
-                source: original.target.local().bytes(),
+                source: scope.original.target.local().bytes(),
                 protocol: request.protocol,
             },
             payload: request.payload,
