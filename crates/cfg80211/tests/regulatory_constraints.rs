@@ -186,6 +186,51 @@ const fn edca(cw_min: u16, cw_max: u16, cot: u16, aifsn: u8) -> Edca {
     }
 }
 
+const WMM_CLIENT_AP_A: Wmm = Wmm {
+    client: [
+        edca(3, 7, 20, 2),
+        edca(7, 31, 40, 2),
+        edca(15, 63, 0, 3),
+        edca(31, 127, 0, 7),
+    ],
+    ap: [
+        edca(7, 15, 10, 3),
+        edca(15, 63, 15, 4),
+        edca(31, 127, 0, 5),
+        edca(63, 255, 0, 9),
+    ],
+};
+
+const WMM_CLIENT_AP_B: Wmm = Wmm {
+    client: [
+        edca(7, 15, 12, 4),
+        edca(3, 15, 30, 3),
+        edca(31, 127, 8, 2),
+        edca(15, 63, 4, 8),
+    ],
+    ap: [
+        edca(3, 7, 6, 2),
+        edca(31, 127, 20, 6),
+        edca(15, 63, 12, 4),
+        edca(127, 511, 16, 8),
+    ],
+};
+
+const WMM_INTERSECTION: Wmm = Wmm {
+    client: [
+        edca(7, 15, 12, 4),
+        edca(7, 31, 30, 3),
+        edca(31, 127, 0, 3),
+        edca(31, 127, 0, 8),
+    ],
+    ap: [
+        edca(7, 15, 6, 3),
+        edca(31, 127, 15, 6),
+        edca(31, 127, 0, 5),
+        edca(127, 511, 0, 9),
+    ],
+};
+
 #[test]
 fn rule_intersection_keeps_role_and_access_category_limits_independent() -> Result<(), Error> {
     let a = Rule {
@@ -198,20 +243,7 @@ fn rule_intersection_keeps_role_and_access_category_limits_independent() -> Resu
             conducted_mbm: Some(1800),
         },
         cac_ms: 60_000,
-        wmm: Some(Wmm {
-            client: [
-                edca(3, 7, 20, 2),
-                edca(7, 31, 40, 2),
-                edca(15, 63, 0, 3),
-                edca(31, 127, 0, 7),
-            ],
-            ap: [
-                edca(7, 15, 10, 3),
-                edca(15, 63, 15, 4),
-                edca(31, 127, 0, 5),
-                edca(63, 255, 0, 9),
-            ],
-        }),
+        wmm: Some(WMM_CLIENT_AP_A),
         ..rule(5_945_000, 6_265_000, 320_000)
     };
     let b = Rule {
@@ -224,20 +256,7 @@ fn rule_intersection_keeps_role_and_access_category_limits_independent() -> Resu
             conducted_mbm: None,
         },
         cac_ms: 120_000,
-        wmm: Some(Wmm {
-            client: [
-                edca(7, 15, 12, 4),
-                edca(3, 15, 30, 3),
-                edca(31, 127, 8, 2),
-                edca(15, 63, 4, 8),
-            ],
-            ap: [
-                edca(3, 7, 6, 2),
-                edca(31, 127, 20, 6),
-                edca(15, 63, 12, 4),
-                edca(127, 511, 16, 8),
-            ],
-        }),
+        wmm: Some(WMM_CLIENT_AP_B),
         ..rule(6_105_000, 6_425_000, 160_000)
     };
     let expected = Rule {
@@ -253,20 +272,7 @@ fn rule_intersection_keeps_role_and_access_category_limits_independent() -> Resu
             conducted_mbm: Some(1800),
         },
         cac_ms: 120_000,
-        wmm: Some(Wmm {
-            client: [
-                edca(7, 15, 12, 4),
-                edca(7, 31, 30, 3),
-                edca(31, 127, 0, 3),
-                edca(31, 127, 0, 8),
-            ],
-            ap: [
-                edca(7, 15, 6, 3),
-                edca(31, 127, 15, 6),
-                edca(31, 127, 0, 5),
-                edca(127, 511, 0, 9),
-            ],
-        }),
+        wmm: Some(WMM_INTERSECTION),
         ..rule(6_105_000, 6_265_000, 160_000)
     };
     assert_eq!(a.intersection(b), Some(expected));
@@ -374,16 +380,7 @@ const POWER: PowerEvidence = PowerEvidence {
 #[test]
 fn noncontiguous_transmission_requires_both_segments_but_not_unused_spectrum() -> Result<(), Error>
 {
-    let channels = [
-        radio(36),
-        radio(40),
-        radio(44),
-        radio(48),
-        radio(100),
-        radio(104),
-        radio(108),
-        radio(112),
-    ];
+    let channels = [36, 40, 44, 48, 100, 104, 108, 112].map(radio);
     let primary = Channel {
         band: Band::Ghz5,
         number: 36,
