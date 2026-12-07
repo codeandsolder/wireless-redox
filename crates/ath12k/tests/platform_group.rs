@@ -59,17 +59,20 @@ fn actual_wave7_ring_is_independent_of_probe_order() -> Result<(), Error> {
     let mut group = Assembly::new(order);
     let first = binding(WAVE0, NonZeroU64::MIN.saturating_add(7), None);
     let second = binding(WAVE1, NonZeroU64::MIN, Some(true));
-    group.admit(second)?;
+    group.admit(second, &mut Some(()))?;
     assert_eq!(group.plan().err(), Some(Error::Incomplete));
-    assert_eq!(group.admit(second), Err(Error::Occupied));
+    assert_eq!(group.admit(second, &mut Some(())), Err(Error::Occupied));
     assert_eq!(
-        group.admit(Binding {
-            boot: second.boot,
-            ..first
-        }),
+        group.admit(
+            Binding {
+                boot: second.boot,
+                ..first
+            },
+            &mut Some(())
+        ),
         Err(Error::Occupied)
     );
-    group.admit(first)?;
+    group.admit(first, &mut Some(()))?;
     let plan = group.plan()?;
     assert_eq!(plan.inventory().device_index(first.boot), Some(0));
     assert_eq!(plan.inventory().device_index(second.boot), Some(1));
@@ -172,4 +175,89 @@ fn malformed_explicit_topology_never_falls_back_to_singleton() {
         }])
         .is_ok()
     );
+}
+
+#[test]
+fn seal_transfers_exact_resources_in_physical_order() -> Result<(), Error> {
+    let order = Topology::new(&[WAVE1, WAVE0])?;
+    let first = binding(WAVE0, NonZeroU64::MIN.saturating_add(7), None);
+    let second = binding(WAVE1, NonZeroU64::MIN, Some(true));
+    let mut group = Assembly::new(order);
+    let mut a = Some(String::from("IPQ5332 owner"));
+    let mut b = Some(String::from("QCN6432 owner"));
+    let a_address = a.as_ref().map(|owner| owner.as_ptr());
+    let b_address = b.as_ref().map(|owner| owner.as_ptr());
+
+    assert_eq!(group.seal().err(), Some(Error::Incomplete));
+    group.admit(second, &mut b)?;
+    assert!(b.is_none());
+    assert_eq!(group.seal().err(), Some(Error::Incomplete));
+    assert_eq!(group.owners().map(|owner| owner.as_ptr()).next(), b_address);
+    assert_eq!(group.admit(second, &mut a), Err(Error::Occupied));
+    assert_eq!(a.as_ref().map(|owner| owner.as_ptr()), a_address);
+    assert_eq!(
+        group.admit(
+            Binding {
+                chip: Chip::Qcn6432,
+                ..first
+            },
+            &mut a
+        ),
+        Err(Error::Foreign)
+    );
+    assert_eq!(a.as_ref().map(|owner| owner.as_ptr()), a_address);
+    assert_eq!(group.admit(first, &mut None), Err(Error::MissingOwner));
+
+    group.admit(first, &mut a)?;
+    assert!(a.is_none());
+    assert_eq!(
+        group
+            .owners()
+            .map(|owner| owner.as_ptr())
+            .collect::<Vec<_>>(),
+        [
+            a_address.ok_or(Error::MissingOwner)?,
+            b_address.ok_or(Error::MissingOwner)?
+        ]
+    );
+    for owner in group.owners_mut() {
+        owner.make_ascii_uppercase();
+    }
+    let (plan, owners) = group.seal()?;
+    assert_eq!(plan.inventory().device_index(first.boot), Some(0));
+    assert_eq!(plan.inventory().device_index(second.boot), Some(1));
+    assert_eq!(owners[0].as_ref().map(|owner| owner.as_ptr()), a_address);
+    assert_eq!(owners[1].as_ref().map(|owner| owner.as_ptr()), b_address);
+    assert_eq!(owners[0].as_deref(), Some("IPQ5332 OWNER"));
+    assert_eq!(owners[1].as_deref(), Some("QCN6432 OWNER"));
+    assert!(owners[2..].iter().all(Option::is_none));
+    assert_eq!(group.owners().count(), 0);
+    assert_eq!(group.seal().err(), Some(Error::Incomplete));
+    Ok(())
+}
+
+#[test]
+fn stale_withdraw_cannot_retire_replacement_owner() -> Result<(), Error> {
+    let order = Topology::new(&[WAVE0, WAVE1])?;
+    let first = binding(WAVE0, NonZeroU64::MIN, None);
+    let replacement = Binding {
+        boot: BootIdentity {
+            generation: first.boot.generation.saturating_add(1),
+            ..first.boot
+        },
+        ..first
+    };
+    let second = binding(WAVE1, NonZeroU64::MIN.saturating_add(1), None);
+    let mut group = Assembly::new(order);
+    group.admit(first, &mut Some(String::from("old")))?;
+    group.admit(second, &mut Some(String::from("peer")))?;
+    assert_eq!(group.withdraw(first)?, "old");
+    group.admit(replacement, &mut Some(String::from("new")))?;
+    assert_eq!(group.withdraw(first), Err(Error::Foreign));
+    let (plan, owners) = group.seal()?;
+    assert_eq!(plan.inventory().device_index(first.boot), None);
+    assert_eq!(plan.inventory().device_index(replacement.boot), Some(0));
+    assert_eq!(owners[0].as_deref(), Some("new"));
+    assert_eq!(owners[1].as_deref(), Some("peer"));
+    Ok(())
 }

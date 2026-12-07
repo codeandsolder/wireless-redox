@@ -219,47 +219,37 @@ impl PreparedMember {
 /// A complete physical group is formed from original acquired members, not
 /// a second independent inventory. All fallible preparation is before boot.
 pub(crate) struct PendingGroup {
-    topology: Topology,
-    assembly: Assembly,
-    members: [Option<KBox<PreparedMember>>; MAX_DEVICES],
+    assembly: Assembly<KBox<PreparedMember>>,
 }
 
 impl PendingGroup {
-    pub(crate) fn new(first: KBox<PreparedMember>) -> Result<Self> {
-        let topology = *first.graph.topology();
+    pub(crate) fn new(first: &mut Option<KBox<PreparedMember>>) -> Result<Self> {
+        let topology = *first.as_ref().ok_or(EINVAL)?.graph.topology();
         let mut group = Self {
-            topology,
             assembly: Assembly::new(topology),
-            members: core::array::from_fn(|_| None),
         };
-        group.admit(&mut Some(first))?;
+        group.admit(first)?;
         Ok(group)
     }
 
     /// Retain the exact candidate in the input slot on failed admission.
     pub(crate) fn admit(&mut self, input: &mut Option<KBox<PreparedMember>>) -> Result {
         let member = input.as_ref().ok_or(EINVAL)?;
-        if *member.graph.topology() != self.topology
+        if member.graph.topology() != self.assembly.topology()
             || self
-                .members
-                .iter()
-                .flatten()
+                .assembly
+                .owners()
                 .any(|other| !other.firmware.same_root(&member.firmware))
         {
             return Err(EINVAL);
         }
         let binding = member.binding();
-        let slot = self.topology.slot(binding.node).ok_or(EINVAL)?;
-        self.assembly.admit(binding).map_err(|_| EINVAL)?;
-        self.members[slot] = input.take();
-        Ok(())
+        self.assembly.admit(binding, input).map_err(|_| EINVAL)
     }
 
     /// Withdraw the original private member on an aborted binding.
     pub(crate) fn withdraw(&mut self, binding: Binding) -> Result<KBox<PreparedMember>> {
-        let slot = self.topology.slot(binding.node).ok_or(EINVAL)?;
-        self.assembly.withdraw(binding).map_err(|_| EINVAL)?;
-        self.members[slot].take().ok_or(EINVAL)
+        self.assembly.withdraw(binding).map_err(|_| EINVAL)
     }
 
     /// Build the original shared peer/memory/WLFW authorities only after
@@ -268,7 +258,7 @@ impl PendingGroup {
     pub(crate) fn seal(input: &mut Option<Self>, group_id: u8) -> Result<ReadyGroup> {
         let pending = input.as_mut().ok_or(EINVAL)?;
         let plan = pending.assembly.plan().map_err(|_| EAGAIN)?;
-        for member in pending.members.iter_mut().flatten() {
+        for member in pending.assembly.owners_mut() {
             member.firmware.verify_preboot()?;
         }
         let inventory = *plan.inventory();
@@ -279,7 +269,8 @@ impl PendingGroup {
         let peers = peer_group::Group::new(&inventory)?;
         let memory = firmware_memory::Group::new(&inventory)?;
         let wlfw = wlfw_group::Group::new(group_id, &inventory, &ordered, false, &peers)?;
-        let pending = input.take().ok_or(EINVAL)?;
+        let (_, members) = pending.assembly.seal().map_err(|_| EINVAL)?;
+        *input = None;
         Ok(ReadyGroup {
             inventory,
             resources: recovery::GroupResources {
@@ -287,7 +278,7 @@ impl PendingGroup {
                 memory,
                 wlfw,
             },
-            members: pending.members,
+            members,
         })
     }
 }

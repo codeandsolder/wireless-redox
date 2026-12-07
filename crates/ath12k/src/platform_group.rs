@@ -48,6 +48,8 @@ pub enum Error {
     Occupied,
     /// Not every physical member has acquired its original binding.
     Incomplete,
+    /// No original resource owner was supplied.
+    MissingOwner,
 }
 
 /// Canonical WSI order beginning at the controller, or a standalone
@@ -138,42 +140,72 @@ pub struct Binding {
     pub firmware_mlo: Option<bool>,
 }
 
-/// Collects immutable binding evidence before any group controller starts.
 #[derive(Debug)]
-pub struct Assembly {
-    topology: Topology,
-    bindings: [Option<Binding>; MAX_DEVICES],
+struct Owned<T> {
+    binding: Binding,
+    owner: T,
 }
 
-impl Assembly {
+/// Collects exact original owners and immutable binding evidence in a
+/// single physical slot inventory before any group controller starts.
+#[derive(Debug)]
+pub struct Assembly<T> {
+    topology: Topology,
+    members: [Option<Owned<T>>; MAX_DEVICES],
+}
+
+impl<T> Assembly<T> {
     /// Create a private, initially empty group assembly.
     #[must_use = "collect every exact binding before group startup"]
     pub const fn new(topology: Topology) -> Self {
         Self {
             topology,
-            bindings: [None; MAX_DEVICES],
+            members: [const { None }; MAX_DEVICES],
         }
     }
 
-    /// Admit a new original binding into its physical slot.
+    /// Canonical physical topology of every retained owner.
+    #[must_use = "compare complete physical topology before admitting a member"]
+    pub const fn topology(&self) -> &Topology {
+        &self.topology
+    }
+
+    /// Original resource owners in physical order.
+    pub fn owners(&self) -> impl Iterator<Item = &T> {
+        self.members.iter().flatten().map(|member| &member.owner)
+    }
+
+    /// Mutably borrow the original resource owners without changing their
+    /// physical binding evidence.
+    pub fn owners_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.members
+            .iter_mut()
+            .flatten()
+            .map(|member| &mut member.owner)
+    }
+
+    /// Admit a new original binding into its physical slot. The exact
+    /// owner stays in the input slot on every failed preflight.
     ///
     /// # Errors
-    /// Foreign node/chip, repeated binding or reused physical device.
-    pub fn admit(&mut self, binding: Binding) -> Result<(), Error> {
+    /// Foreign node/chip, repeated binding, reused physical device,
+    /// or missing original owner.
+    pub fn admit(&mut self, binding: Binding, input: &mut Option<T>) -> Result<(), Error> {
         let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
         if self.topology.ordered[slot].is_none_or(|node| node.chip != binding.chip) {
             return Err(Error::Foreign);
         }
-        if self.bindings[slot].is_some()
+        if self.members[slot].is_some()
             || self
-                .bindings
+                .members
                 .iter()
                 .flatten()
-                .any(|b| b.boot.device == binding.boot.device)
+                .any(|member| member.binding.boot.device == binding.boot.device)
         {
             return Err(Error::Occupied);
         }
-        self.bindings[slot] = Some(binding);
+        let owner = input.take().ok_or(Error::MissingOwner)?;
+        self.members[slot] = Some(Owned { binding, owner });
         Ok(())
     }
 
@@ -181,13 +213,15 @@ impl Assembly {
     ///
     /// # Errors
     /// Foreign node or stale/different original boot.
-    pub fn withdraw(&mut self, binding: Binding) -> Result<(), Error> {
+    pub fn withdraw(&mut self, binding: Binding) -> Result<T, Error> {
         let slot = self.topology.slot(binding.node).ok_or(Error::Foreign)?;
-        if self.bindings[slot] != Some(binding) {
+        if self.members[slot]
+            .as_ref()
+            .is_none_or(|member| member.binding != binding)
+        {
             return Err(Error::Foreign);
         }
-        self.bindings[slot] = None;
-        Ok(())
+        Ok(self.members[slot].take().ok_or(Error::Foreign)?.owner)
     }
 
     /// Form the complete immutable firmware and physical owner plan.
@@ -198,11 +232,11 @@ impl Assembly {
     pub fn plan(&self) -> Result<Plan, Error> {
         let mut boots = [None; MAX_DEVICES];
         let mut members = [None; MAX_DEVICES];
-        for (i, (node, binding)) in self.topology.ordered.iter().zip(&self.bindings).enumerate() {
+        for (i, (node, binding)) in self.topology.ordered.iter().zip(&self.members).enumerate() {
             if node.is_none() {
                 continue;
             }
-            let binding = binding.ok_or(Error::Incomplete)?;
+            let binding = binding.as_ref().ok_or(Error::Incomplete)?.binding;
             let index = u8::try_from(i).map_err(|_| Error::Count)?;
             // Wave 7 patch 714: one default PHY, max_mlo_peer = 256
             // on both IPQ5332 and QCN6432. Patch 105 uses WSI device ID.
@@ -219,6 +253,21 @@ impl Assembly {
         }
         let inventory = Inventory::new(&boots).map_err(|_| Error::Occupied)?;
         Ok(Plan { inventory, members })
+    }
+
+    /// Transfer the complete physical owner set and matching plan together.
+    /// A partial group retains every original resource; a successful seal
+    /// leaves the assembly empty.
+    ///
+    /// # Errors
+    /// Incomplete assembly or an invalid plan.
+    pub fn seal(&mut self) -> Result<(Plan, [Option<T>; MAX_DEVICES]), Error> {
+        let plan = self.plan()?;
+        let members = core::mem::replace(&mut self.members, [const { None }; MAX_DEVICES]);
+        Ok((
+            plan,
+            members.map(|member| member.map(|member| member.owner)),
+        ))
     }
 }
 
