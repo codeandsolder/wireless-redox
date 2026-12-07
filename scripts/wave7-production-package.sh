@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Verify a real, installed Wave7 native production APK, not a probe build.
+set -euo pipefail
+
+fail() { printf 'Wave7 production package: %s\n' "$*" >&2; exit 1; }
+
+# Only read top-level info attributes, never payload names or script bodies.
+apk_field() {
+    awk -v key="$1:" '
+        /^info:$/ { info=1; next }
+        /^[^[:space:]]/ { info=0 }
+        info && $1==key && /^  [^ ]/ {
+            sub(/^  [^:]+: /, ""); print; n++
+        }
+        END { if (n != 1) exit 1 }
+    ' "$2"
+}
+
+apk_list() {
+    awk -v key="$1:" '
+        /^info:$/ { info=1; next }
+        /^[^[:space:]]/ { info=0; active=0 }
+        info && /^  [^ ]/ { active=($1==key) }
+        info && active && /^    - / {
+            sub(/^    - /, ""); gsub(/\047/, ""); print
+        }
+    ' "$2"
+}
+
+reject_match() {
+    if rg -q "$1" "$2"; then
+        fail "unexpected matching content in $2: $1"
+    else
+        test "$?" -eq 1
+    fi
+}
+
+selected_profile() {
+    local config=$1 package=$2 feature pkg
+    for feature in CONFIG_KERNEL_RUST CONFIG_EXTERNAL_SCCACHE \
+        CONFIG_DRIVER_11AC_SUPPORT CONFIG_DRIVER_11AX_SUPPORT CONFIG_DRIVER_11BE_SUPPORT \
+        CONFIG_WIFI_SCRIPTS_UCODE; do
+        rg -Fxq "$feature=y" "$config" || fail "missing $feature=y"
+    done
+    rg -Fxq 'CONFIG_EXTERNAL_SCCACHE_COMMAND="/usr/local/libexec/sccache-client"' "$config"
+    for pkg in "$package" iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
+        ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd \
+        kmod-qrtr-mhi kmod-mhi-bus; do
+        rg -Fxq "CONFIG_PACKAGE_$pkg=y" "$config" || fail "missing built-in image package $pkg"
+    done
+    reject_match '^CONFIG_PACKAGE_kmod-(ath12k|ath|mac80211|cfg80211|qcom-qmi-helpers|wireless-redox-qualification)=[ym]$' "$config"
+}
+
+# Both the package and the extracted image must carry exactly the same policy.
+# Reuse the board's real boot parser and autoload gate, not a second grammar.
+check_policy() {
+    local boot=$1 root=$2 module=$3 layout=$4 marker="$2/etc/wave7/native-radio-policy"
+    test -f "$marker" && test ! -L "$marker" || fail "missing regular policy marker: $marker"
+    printf '%s %s\n' "$module" "$layout" | cmp -s - "$marker" || fail "wrong policy marker: $marker"
+    sh -c '
+        . "$1"
+        [ "$(wave7_native_radio_policy "$2/etc/wave7/native-radio-policy")" = "$3 $4" ] &&
+            wave7_native_radio_no_autoload "$2/etc" "$3"
+    ' sh "$boot" "$root" "$module" "$layout" || fail "invalid boot policy or competing autoload: $root"
+}
+
+main() (
+    if (( $# != 10 )); then
+        echo "usage: $0 OPENWRT KERNEL APK REBUILT_APK IMAGE_ROOT SOURCE_ARCHIVE SOURCE_REV MODULE LAYOUT SCRATCH" >&2
+        exit 2
+    fi
+    tree=$(realpath -e "$1")
+    kernel=$(realpath -e "$2")
+    package=$(realpath -e "$3")
+    rebuilt=$(realpath -e "$4")
+    root=$(realpath -e "$5")
+    archive=$(realpath -e "$6")
+    source_revision=$7
+    module=$8
+    layout=$9
+    scratch=$(realpath -e "${10}")
+    repo=$(git -C "$(dirname "$(realpath "$0")")" rev-parse --show-toplevel)
+    package_name=kmod-wireless-redox-ath12k
+    config="$tree/.config"
+    recipe="$tree/package/kernel/wireless-redox/Makefile"
+    inventory="$tree/tmp/.packageinfo"
+    apk="$tree/staging_dir/host/bin/apk"
+    boot="$tree/target/linux/qualcommbe/ipq53xx/base-files/lib/functions/wave7-native-radio.sh"
+    audit="$tree/scripts/wave7/host/wmi-transport-lifetime/audit-kernel-module-closure.py"
+    [[ "$source_revision" =~ ^[0-9a-f]{40}$ ]] || fail 'full source revision required'
+    [[ "$module" =~ ^wireless_[a-zA-Z0-9_]+$ && "$module" != *_test && "$module" != *_probe ]] ||
+        fail 'concrete normalized production module name required'
+    [[ "$layout" == group || "$layout" == separate ]] || fail 'group or separate layout required'
+    [[ "$root" != / && -f "$root/etc/openwrt_release" ]] || fail 'extracted OpenWrt image root required'
+    test -x "$apk" && test -f "$boot" && test -f "$audit"
+    selected_profile "$config" "$package_name"
+    rg -Fxq CONFIG_RUST=y "$kernel/.config"
+    reject_match '^CONFIG_(CFG80211|MAC80211)=[ym]$' "$kernel/.config"
+    test -s "$kernel/Module.symvers"
+    test -s "$kernel/.vermagic"
+    abi=$(cat "$kernel/.vermagic")
+    [[ "$abi" =~ ^[0-9a-f]{32}$ ]] || fail 'missing exact OpenWrt kernel ABI'
+    release=$(cat "$kernel/include/config/kernel.release")
+    [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'invalid kernel release'
+
+    # Source and rebuilt artifacts are distinct; a copy or hardlink is not
+    # a build receipt. The caller must retain both managed build logs.
+    test ! "$package" -ef "$rebuilt" || fail 'independent clean-rebuild APK required'
+    cmp -s "$package" "$rebuilt" || fail 'clean production APK rebuild differs'
+    rg -Fxq "PKG_SOURCE_VERSION:=$source_revision" "$recipe"
+    test "${archive##*/}" = "wireless-redox-$source_revision.tar.gz"
+    archive_hash=$(sha256sum "$archive")
+    rg -Fxq "PKG_HASH:=${archive_hash%% *}" "$recipe"
+    git -C "$repo" cat-file -e "$source_revision^{commit}"
+    git -C "$repo" cat-file -e "$source_revision:kernel/production/ath12k/Kbuild"
+    git -C "$repo" cat-file -e "$source_revision:kernel/production/ath12k/module.rs"
+    work=$(mktemp -d "$scratch/native-wave7-production.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    owrt_revision=$(git -C "$tree" rev-parse HEAD)
+    sha256sum "$config" "$kernel/.config" "$kernel/Module.symvers" \
+        "$kernel/.vermagic" "$recipe" "$inventory" "$archive" "$package" "$rebuilt" > "$work/inputs.sha256"
+    # Verify the exact extracted source against the pinned Git tree,
+    # including file names, contents, symlink destinations and executable bits.
+    mkdir "$work/pinned" "$work/download"
+    prefix="wireless-redox-$source_revision"
+    git -C "$repo" archive --prefix="$prefix/" "$source_revision" |
+        tar -xf - -C "$work/pinned"
+    tar -xf "$archive" -C "$work/download"
+    diff -qr --no-dereference "$work/pinned" "$work/download"
+    for dir in pinned download; do
+        (cd "$work/$dir"; find . -printf '%P\t%y\t%m\n' | LC_ALL=C sort) > "$work/$dir.modes"
+    done
+    cmp -s "$work/pinned.modes" "$work/download.modes" || fail 'source archive file modes differ'
+    cmp "$work/download/$prefix/kernel/probe/patches/0002-genl-native-dispatch.patch" \
+        "$tree/target/linux/qualcommbe/patches-6.18/0508-netlink-native-family-dispatch-and-socket-cookie.patch"
+    rg -q "^[[:space:]]*obj-m[[:space:]]*[:+?]?=[[:space:]]*$module\\.o([[:space:]]|$)" \
+        "$work/download/$prefix/kernel/production/ath12k/Kbuild" ||
+        fail 'module not selected by pinned production Kbuild'
+
+    arch=$(sed -n 's/^CONFIG_TARGET_ARCH_PACKAGES="\(.*\)"$/\1/p' "$config")
+    test -n "$arch"
+    "$apk" adbdump "$package" > "$work/metadata"
+    test "$(apk_field name "$work/metadata")" = "$package_name"
+    test "$(apk_field arch "$work/metadata")" = "$arch"
+    test "$(apk_field license "$work/metadata")" = GPL-2.0-only
+    version=$(apk_field version "$work/metadata")
+    expected=$(awk -v name="$package_name" '
+        /^Package: / { active=($2==name) }
+        active && /^Version: / { print $2; n++ }
+        END { if(n!=1) exit 1 }
+    ' "$inventory")
+    expected=${expected//<LINUX_VERSION>/$release}
+    test "$version" = "$expected" || fail 'APK version differs from resolved package inventory'
+    expected_archive=$(awk -v name="$package_name" '
+        /^Package: / { active=($2==name) }
+        active && /^Source: / { print $2; n++ }
+        END { if(n!=1) exit 1 }
+    ' "$inventory")
+    test "$expected_archive" = "${archive##*/}"
+    size=$(apk_field installed-size "$work/metadata")
+    [[ "$size" =~ ^[1-9][0-9]*$ ]]
+    apk_list depends "$work/metadata" > "$work/depends"
+    apk_list provides "$work/metadata" > "$work/provides"
+    rg -qx "kernel=$release~$abi-r[0-9]+" "$work/depends"
+    for legacy in cfg80211 mac80211; do
+        rg -Fxq "!kmod-$legacy" "$work/depends" || fail "missing ABI conflict: $legacy"
+    done
+    reject_match '^kmod-(ath12k|ath|cfg80211|mac80211|qcom-qmi-helpers)([-0-9=~<>]|$)' "$work/depends"
+    reject_match '^kmod-(ath12k|ath|cfg80211|mac80211)([-0-9=~<>]|$)' "$work/provides"
+
+    mkdir "$work/files"
+    "$apk" --allow-untrusted extract --destination "$work/files" --no-chown "$package"
+    mapfile -t modules < <(find "$work/files" -name '*.ko*' -print)
+    test "${#modules[@]}" -eq 1 || fail 'production APK must own exactly one composite'
+    binary="$work/files/lib/modules/$release/$module.ko"
+    test "${modules[0]}" = "$binary" && test -f "$binary" && test ! -L "$binary"
+    test "$size" -ge "$(stat -c %s "$binary")"
+    test "$(modinfo -F name "$binary")" = "$module"
+    llvm-readelf -h "$binary" > "$work/elf"
+    rg -q 'Machine:[[:space:]]+AArch64' "$work/elf"
+    modinfo -F alias "$binary" > "$work/aliases"
+    for compatible in ipq5332 qcn6432; do
+        rg -q "^of:.*Cqcom,$compatible-wifi(\\*|$)" "$work/aliases" ||
+            fail "missing platform device table alias: $compatible"
+    done
+    llvm-nm --undefined-only "$binary" > "$work/undefined"
+    reject_match ' U (cfg80211_|ieee80211_|wiphy_|__[us]?(div|mod)(ti3|modti4)|__multi3|__muloti4)' "$work/undefined"
+    IFS= read -r witness < "$kernel/modules.order"
+    [[ "$witness" == *.o && "$witness" != /* && "$witness" != *..* ]]
+    vermagic=$(modinfo -F vermagic "$kernel/${witness%.o}.ko")
+    test "$(modinfo -F vermagic "$binary")" = "$vermagic"
+
+    check_policy "$boot" "$work/files" "$module" "$layout"
+    check_policy "$boot" "$root" "$module" "$layout"
+    installed="$root/lib/modules/$release/$module.ko"
+    test -f "$installed" && test ! -L "$installed"
+    cmp -s "$binary" "$installed" || fail 'image module differs from qualified APK'
+    cmp -s "$work/files/etc/wave7/native-radio-policy" "$root/etc/wave7/native-radio-policy"
+    # Verify the real package database, not just files staged into a root.
+    installed_pkg() {
+        "$apk" --root "$root" --arch "$arch" --network=no --logfile=no \
+            --repositories-file /dev/null info -e "$1" >/dev/null
+    }
+    installed_pkg "$package_name=$version" || fail 'production APK version absent from image'
+    for pkg in iw wifi-scripts wireless-regdb wpad-basic-mbedtls hostapd-common \
+        ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-ubus kmod-qrtr kmod-qrtr-smd \
+        kmod-qrtr-mhi kmod-mhi-bus; do
+        installed_pkg "$pkg" || fail "image missing $pkg"
+    done
+    for pkg in kmod-ath12k kmod-ath kmod-cfg80211 kmod-mac80211 \
+        kmod-qcom-qmi-helpers kmod-wireless-redox-qualification; do
+        if installed_pkg "$pkg"; then fail "competing installed package $pkg"; fi
+    done
+    # The complete extracted image, not just the composite, must admit
+    # the exact kernel loader's import, namespace and GPL policy.
+    uv run --offline --no-project python -B "$audit" \
+        --candidate "$root/lib/modules" --kernel-symvers "$kernel/Module.symvers" \
+        --nm llvm-nm --kernel "$release" --vermagic "$vermagic" \
+        --require-module "$module.ko" \
+        --forbid-module cfg80211.ko --forbid-module mac80211.ko \
+        --forbid-module ath.ko --forbid-module ath12k.ko --forbid-module ath12k_wifi7.ko \
+        --forbid-module wireless_production_test.ko --forbid-module wireless_native_netdev_test.ko \
+        --forbid-module wireless_genl_probe.ko --forbid-module wireless_redox_probe.ko \
+        --forbid-module wireless_mt7925_probe.ko > "$work/closure.json"
+    "$tree/scripts/wave7/stage-firmware.sh" verify-root "$root"
+
+    cat "$work/metadata" "$work/elf" "$work/closure.json"
+    modinfo "$binary"
+    llvm-size "$binary"
+    stat -c '%s bytes %n' "$package" "$binary"
+    sha256sum "$binary" "$installed" "$root/etc/wave7/native-radio-policy"
+    sha256sum -c "$work/inputs.sha256"
+    test "$(git -C "$tree" rev-parse HEAD)" = "$owrt_revision"
+    printf 'OpenWrt %s; wireless-redox %s; policy %s %s\n' \
+        "$owrt_revision" "$source_revision" "$module" "$layout"
+    echo 'WAVE7 PRODUCTION APK AND IMAGE ROOT PASS (no physical radio test)'
+)
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
+
