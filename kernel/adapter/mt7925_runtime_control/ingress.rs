@@ -27,7 +27,7 @@ use crate::{
     production_station::Datapath,
 };
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Rejection {
     Route(dispatch::Error),
     Admission {

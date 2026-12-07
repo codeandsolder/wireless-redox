@@ -406,6 +406,43 @@ static PMF_NOTICE_JOIN: fn(
     &MgmtIngress<'_>,
     &mut super::mt7925_runtime_control::ingress::Notices,
 ) -> DResult<()> = |ingress, notices| ingress.join_notices(notices);
+struct ManagementEffects;
+impl super::mt7925_runtime_control::service::Effects for ManagementEffects {
+    fn accepted(&self, _: super::mt7925_runtime_control::ingress::Routed) {}
+    fn rejected(&self, _: super::mt7925_runtime_control::ingress::Rejection, _: DResult<bool>) {}
+}
+type ManagementRxService = super::mt7925_runtime_control::service::Service<
+    PciFrontend,
+    CompositeProfile,
+    CompositeFrontend,
+    (),
+    RfPolicy,
+    ManagementEffects,
+>;
+#[used]
+static ALLOCATE_MANAGEMENT_RX: fn(
+    Epoch,
+    ManagementEffects,
+    NonZeroUsize,
+) -> Result<ManagementRxService> = ManagementRxService::allocate;
+#[used]
+static BIND_MANAGEMENT_RX: fn(
+    &ManagementRxService,
+    Arc<super::mt7925_driver::Port<PciFrontend>>,
+    super::production_core::Core<CompositeProfile, CompositeFrontend, ()>,
+    WiphyId,
+    fn(&mut CompositeFrontend) -> DResult<&mut Shared>,
+    super::genl::Publisher,
+    NonZeroUsize,
+) -> DResult<()> = ManagementRxService::bind;
+#[used]
+static ENQUEUE_MANAGEMENT_RX: fn(
+    &ManagementRxService,
+    super::mt7925_rx::ManagementPacket,
+) -> core::result::Result<(), super::mt7925_rx::ManagementPacket> = ManagementRxService::enqueue;
+#[used]
+static JOIN_MANAGEMENT_RX: fn(&ManagementRxService) -> DResult<()> =
+    ManagementRxService::close_join;
 #[used]
 static ADMITTED_FRAME: fn(
     &super::mt7925_runtime_control::ingress::Routed,

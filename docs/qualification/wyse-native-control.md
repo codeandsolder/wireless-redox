@@ -128,3 +128,29 @@ inbox. Transport failure is not an MLME admission or retry.
 Actual cfg80211-free ARM64 probe instantiates publication and terminal join,
 max adapter stack 2016 bytes / 2048. This is compile qualification; real
 multicast against the physical frontend still requires native deployment.
+
+## Bound management RX service
+
+runtime_control::service::Service allocates the existing DeferredRx inbox
+and its one control worker before native boot. Host clones the original
+handle into its callback owner, and binds the actual private WiphyId,
+physical Port, shared Core, projector, publisher and two topology scratch
+spans before PHY publication. The receive callback only enqueues the
+original detached packet; on overload or closure it gets the packet back.
+
+The worker acquires Port, association delivery gate and Core in order to
+authenticate and advance the original MLME; it releases Port before
+publishing reportable rejection notices. The actual Host's Effects
+executor receives the complete Routed original frame after all service,
+native and Core locks are dropped. No second queue, key lookup or
+management state machine is allocated. Host must execute/retire accepted
+effects and join them before native connection retirement. close_join seals
+the existing inbox, joins its callbacks and any retained notification
+receipt, and breaks the temporary Port ownership cycle before native
+retirement. Partial binding/closure remains retryable.
+
+The probe instantiates allocation, private binding, enqueue, actual worker
+routing and close_join on the concrete composite/PCI types. ARM64 cfg80211-
+free Kbuild/modpost passed, stack maxima 2016/1072/1744 B, limit 2048.
+Focused regression: 27 dispatch, 5 MLME replies, 14 production router,
+9 PMF, 10 MT7925 management tests; strict affected Clippy passed.
