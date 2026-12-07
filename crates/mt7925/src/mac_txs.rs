@@ -30,6 +30,50 @@ pub struct Rate {
     pub dcm: bool,
 }
 
+/// The first five words of one TX-status record. The original lab trace
+/// records exactly this prefix. It is not a complete report and cannot
+/// be passed to the PID completion owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Prefix([u32; 5]);
+
+impl Prefix {
+    /// Decode the captured prefix without inventing the missing suffix.
+    #[must_use = "preserve the original partial evidence"]
+    pub const fn decode(raw: [u32; 5]) -> Self {
+        Self(raw)
+    }
+
+    /// Original captured words.
+    #[must_use = "retain the raw field provenance"]
+    pub const fn raw(self) -> [u32; 5] {
+        self.0
+    }
+
+    /// Twelve-bit station index.
+    #[must_use = "do not substitute an interface or link index"]
+    pub const fn wlan(self) -> u16 {
+        ((self.0[2] >> 16) & 0x0fff) as u16
+    }
+
+    /// Firmware packet identifier.
+    #[must_use = "retain the wire PID without assigning ownership"]
+    pub const fn pid(self) -> u8 {
+        self.0[3].to_le_bytes()[3]
+    }
+
+    /// Physical hardware band index, not an IEEE frequency band.
+    #[must_use = "retain the original hardware band observation"]
+    pub const fn band(self) -> u8 {
+        ((self.0[2] >> 28) & 3) as u8
+    }
+
+    /// Wire format identifier; only 0 and 1 are accepted on MT7925.
+    #[must_use = "retain the original format identifier"]
+    pub const fn format(self) -> u8 {
+        ((self.0[0] >> 23) & 3) as u8
+    }
+}
+
 /// Raw record and the matching firmware station/PID identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Status {
@@ -49,13 +93,22 @@ impl Status {
     /// Decode a full status record without conflating it with TX-free.
     #[must_use = "match the report to a live station and packet ID"]
     pub const fn decode(raw: [u32; 12]) -> Self {
+        let [zero, one, two, three, four, ..] = raw;
+        let prefix = Prefix::decode([zero, one, two, three, four]);
         Self {
-            wlan: ((raw[2] >> 16) & 0x0fff) as u16,
-            pid: raw[3].to_le_bytes()[3],
-            band: ((raw[2] >> 28) & 3) as u8,
-            format: ((raw[0] >> 23) & 3) as u8,
+            wlan: prefix.wlan(),
+            pid: prefix.pid(),
+            band: prefix.band(),
+            format: prefix.format(),
             raw,
         }
+    }
+
+    /// View the actual five-word common prefix of this full report.
+    #[must_use = "retain the original common metadata"]
+    pub const fn prefix(&self) -> Prefix {
+        let [zero, one, two, three, four, ..] = self.raw;
+        Prefix::decode([zero, one, two, three, four])
     }
 
     /// The reference accepts formats zero and one and host PIDs >= 3.
@@ -79,7 +132,18 @@ impl Status {
     /// # Errors
     /// Unsupported mode, MCS or bandwidth.
     pub fn rate(&self) -> Result<Rate, Error> {
-        let word = self.raw[0];
+        self.prefix().rate()
+    }
+}
+
+impl Prefix {
+    /// Decode the rate from the captured common fields, independently of ACK
+    /// and ownership. No missing format-specific fields are synthesized.
+    ///
+    /// # Errors
+    /// Unsupported mode, MCS or bandwidth.
+    pub fn rate(self) -> Result<Rate, Error> {
+        let word = self.0[0];
         let mode = Mode::decode(((word >> 6) & 0xf) as u8)?;
         let index = (word & 0x3f) as u8;
         let limit = match mode {
@@ -107,7 +171,7 @@ impl Status {
         if index > limit {
             return Err(Error::Rate);
         }
-        let stbc = self.raw[3] & (1 << 7) != 0;
+        let stbc = self.0[3] & (1 << 7) != 0;
         let mut streams = ((word >> 10) & 0xf) as u8 + 1;
         if stbc && streams > 1 {
             streams >>= 1;

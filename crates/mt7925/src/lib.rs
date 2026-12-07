@@ -55,4 +55,5 @@ pub mod token;
 pub mod transport;
 pub mod tx;
 pub mod tx_admission;
+pub mod tx_status_telemetry;
 pub mod txfree;
