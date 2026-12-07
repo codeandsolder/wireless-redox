@@ -315,9 +315,12 @@ pub struct StationRecord<'a> {
 
 /// Distinct physical frontend admission state (not interface activity).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Phase {
+pub enum Phase {
+    /// Private preparation; no dispatch or terminal event admission.
     Reserved,
+    /// The original frontend is published and accepting live work.
     Live,
+    /// New admission is closed; original terminal work remains.
     Closing,
 }
 
@@ -546,6 +549,20 @@ where
             return Err(Error::BUSY);
         }
         Ok(&mut device.frontend)
+    }
+
+    /// Inspect the retained original frontend for lifecycle joins, including
+    /// private rollback. Does not grant live or terminal admission.
+    /// Do not publish hardware work or reserve event receipts here.
+    /// # Errors
+    /// Foreign or already retired frontend.
+    pub fn inspect_retained<T>(
+        &mut self,
+        id: WiphyId,
+        inspect: impl FnOnce(&mut F, Phase) -> T,
+    ) -> Result<T> {
+        let device = self.device_mut(id)?;
+        Ok(inspect(&mut device.frontend, device.phase))
     }
 
     /// Commit only after the external device publication succeeds.

@@ -31,7 +31,17 @@ impl super::production_status::Signals for Signals {
 type CoreSink = super::production_status::CoreSink<Shared, (), rf::Policy<'static>, Signals>;
 type Sink = Arc<CoreSink>;
 type Status = Arc<terminal::Deferred<Sink>>;
-struct PciFrontend(Status);
+type RxReceiver =
+    super::production_rx::Receiver<Shared, (), rf::Policy<'static>, Endpoint, Diagnostic>;
+impl super::production_rx::Observer for Diagnostic {
+    fn data_result(
+        &self,
+        _: wireless_mt7925::rx_admission::Link,
+        _: wireless_cfg80211::dispatch::Result<super::production_rx::Report>,
+    ) {
+    }
+}
+struct PciFrontend(Status, Arc<RxReceiver>);
 
 // SAFETY: this is a compile-only frontend, not registered or probed.
 // It supplies the same native owner types as the production pump.
@@ -39,14 +49,15 @@ unsafe impl Frontend for PciFrontend {
     type Account = Account;
     type Status = Status;
     type Events = Diagnostic;
-    type Receive = Diagnostic;
+    type Receive = Arc<RxReceiver>;
     type Other = Diagnostic;
     type Recovery = Diagnostic;
 
     fn prepare(_: &pci::Device<DeviceCore>, epoch: Epoch) -> Result<Self> {
-        Ok(Self(terminal::Deferred::allocate(CoreSink::allocate(
-            epoch, Signals,
-        )?)?))
+        Ok(Self(
+            terminal::Deferred::allocate(CoreSink::allocate(epoch, Signals)?)?,
+            RxReceiver::allocate(epoch, Diagnostic)?,
+        ))
     }
 
     fn limits(&self) -> mt7925_device::Limits {
@@ -64,8 +75,8 @@ unsafe impl Frontend for PciFrontend {
     fn callbacks(
         &mut self,
         _: &Arc<Stations<Account, Status>>,
-    ) -> Result<(Diagnostic, Diagnostic, [Diagnostic; 2])> {
-        Ok((Diagnostic, Diagnostic, [Diagnostic, Diagnostic]))
+    ) -> Result<(Diagnostic, Arc<RxReceiver>, [Diagnostic; 2])> {
+        Ok((Diagnostic, self.1.clone(), [Diagnostic, Diagnostic]))
     }
 
     fn publish(&mut self, _: Arc<Port<Self>>) -> Result {
@@ -73,7 +84,9 @@ unsafe impl Frontend for PciFrontend {
     }
 
     fn unpublish(&mut self) -> Result {
-        Ok(())
+        self.1
+            .close_join()
+            .map_err(|error| Error::from_errno(error.linux()))
     }
 
     fn retire_frontend(&mut self) -> Result {
@@ -225,3 +238,11 @@ static RX_DELIVER: fn(
 ) -> DResult<super::production_rx::Report> = RxIngress::deliver;
 #[used]
 static RX_JOIN: fn(&mut RxIngress) -> DResult<()> = RxIngress::join;
+
+#[used]
+static RX_RECEIVER_ALLOCATE: fn(Epoch, Diagnostic) -> Result<Arc<RxReceiver>> =
+    RxReceiver::allocate;
+#[used]
+static RX_RECEIVER_BIND: fn(&RxReceiver, RxIngress) -> DResult<()> = RxReceiver::bind;
+#[used]
+static RX_RECEIVER_CLOSE: fn(&RxReceiver) -> DResult<()> = RxReceiver::close_join;

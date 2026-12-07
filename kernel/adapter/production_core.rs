@@ -306,6 +306,16 @@ impl<P: ProfileSource, F, G> Core<P, F, G> {
         Ok(operation(state.router.preparing(id)?))
     }
 
+    /// Lifecycle-only inspection also permits the original private owner.
+    /// No dispatch, hardware operation or terminal receipt is admitted.
+    pub(crate) fn inspect_retained<T>(
+        &self,
+        id: WiphyId,
+        inspect: impl FnOnce(&mut F, native::Phase) -> T,
+    ) -> dispatch::Result<T> {
+        self.state.lock().router.inspect_retained(id, inspect)
+    }
+
     pub(crate) fn publish(&self, id: WiphyId) -> dispatch::Result<()> {
         let phy = {
             let mut state = self.state.lock();

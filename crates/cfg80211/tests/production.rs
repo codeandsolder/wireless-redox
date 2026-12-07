@@ -19,7 +19,7 @@ use wireless_cfg80211::{
     runtime::{
         connection::Transport,
         production::{
-            DeviceSlot, DispatchResult, Dispatched, DumpProgress, Input, Response, Router, WorkSlot,
+            DeviceSlot, DispatchResult, Dispatched, DumpProgress, Input, Phase, Response, Router, WorkSlot,
         },
     },
 };
@@ -181,6 +181,10 @@ fn terminal_routing_retains_original_owner_on_missing_or_private_device() -> Tes
     let mut reg = inv.registry();
     let radio = nz(2)?;
     let id = check(router.reserve(&mut reg, NS, Profile(radio, None), Device::new(radio)))?;
+    assert_eq!(
+        check(router.inspect_retained(id, |_, phase| phase))?,
+        Phase::Reserved
+    );
     let packet = Box::new([1u8, 2, 3]);
     let allocation = core::ptr::from_ref(packet.as_ref());
     let rejected = router
@@ -191,7 +195,15 @@ fn terminal_routing_retains_original_owner_on_missing_or_private_device() -> Tes
     assert_eq!(core::ptr::from_ref(rejected.1.as_ref()), allocation);
 
     check(router.publish(&mut reg, id))?;
+    assert_eq!(
+        check(router.inspect_retained(id, |_, phase| phase))?,
+        Phase::Live
+    );
     check(router.close::<Profile, Vec<u8>>(&mut reg, id))?;
+    assert_eq!(
+        check(router.inspect_retained(id, |_, phase| phase))?,
+        Phase::Closing
+    );
     let rejected = router
         .with_live_owned(&mut reg, id, rejected.1, |_, _, _| ())
         .err()
@@ -203,6 +215,10 @@ fn terminal_routing_retains_original_owner_on_missing_or_private_device() -> Tes
     assert_eq!(core::ptr::from_ref(packet.as_ref()), allocation);
     let _ = check(router.retire::<Profile, Vec<u8>>(&mut reg, id))?;
 
+    assert_eq!(
+        router.inspect_retained(id, |_, phase| phase),
+        Err(Error::STALE)
+    );
     let rejected = router
         .with_terminal_owned(&mut reg, id, packet, |_, _, _| ())
         .err()

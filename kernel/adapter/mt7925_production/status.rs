@@ -2,7 +2,7 @@
 //! Actual shared terminal ingress and notification transport.
 //!
 //! The native callback only queues its original Pending into Deferred.
-//! This sink is late-bound to the original shared PHY after publication;
+//! This sink is late-bound to the original shared PHY during private preparation;
 //! its worker joins scheduler ownership, then sends status outside Core.
 
 use core::num::NonZeroU64;
@@ -14,7 +14,7 @@ use wireless_cfg80211::{
     dispatch,
     inventory::WiphyId,
     regulatory::PolicyProvider,
-    runtime::production::{EventPhase, EventWork},
+    runtime::production::{EventPhase, EventWork, Phase},
 };
 use wireless_mt7925::{session::Epoch, status, txfree};
 
@@ -125,13 +125,22 @@ impl StatusPublisher {
             self.pending = None;
             return Self::joined(owners, delivered);
         }
-        let ready = target.core.terminal(target.id, |frontend, _| {
-            let data = target.owner(frontend)?;
-            if data.faulted() {
-                return Err(dispatch::Error::PROTOCOL);
-            }
-            Ok(data.ready_status())
-        })??;
+        let ready = target
+            .core
+            .inspect_retained(target.id, |frontend, phase| {
+                let data = target.owner(frontend)?;
+                if phase == Phase::Reserved {
+                    return if data.status_empty() {
+                        Ok(None)
+                    } else {
+                        Err(dispatch::Error::PROTOCOL)
+                    };
+                }
+                if data.faulted() {
+                    return Err(dispatch::Error::PROTOCOL);
+                }
+                Ok(data.ready_status())
+            })??;
         let Some((cookie, net, bytes)) = ready else {
             return Ok(Progress::Idle);
         };
@@ -220,7 +229,8 @@ impl<F, G, R: PolicyProvider, H: Signals> CoreSink<F, G, R, H> {
         )
     }
 
-    /// Bind exactly once to the already published original frontend.
+    /// Bind exactly once while the original frontend is still private.
+    /// The first external wiphy event may immediately admit TX work.
     pub(crate) fn bind(
         &self,
         core: Core<Published, F, G>,
@@ -228,7 +238,7 @@ impl<F, G, R: PolicyProvider, H: Signals> CoreSink<F, G, R, H> {
         publisher: genl::Publisher,
         project: Project<F, R>,
     ) -> dispatch::Result<()> {
-        if core.live(id, |frontend, _| project(frontend).epoch())? != self.epoch {
+        if core.preparing(id, |frontend| project(frontend).epoch())? != self.epoch {
             return Err(dispatch::Error::STALE);
         }
         let mut target = self.target.lock();
@@ -260,7 +270,7 @@ impl<F, G, R: PolicyProvider, H: Signals> CoreSink<F, G, R, H> {
             return Err(dispatch::Error::BUSY);
         }
         if let Some(target) = self.target() {
-            if !target.core.terminal(target.id, |frontend, _| {
+            if !target.core.inspect_retained(target.id, |frontend, _| {
                 target.owner(frontend).is_ok_and(|data| data.status_empty())
             })? {
                 return Err(dispatch::Error::BUSY);
@@ -331,7 +341,7 @@ where
         self.target().is_none_or(|target| {
             target
                 .core
-                .terminal(target.id, |frontend, _| {
+                .inspect_retained(target.id, |frontend, _| {
                     target.owner(frontend).is_ok_and(|data| data.status_empty())
                 })
                 .unwrap_or(false)

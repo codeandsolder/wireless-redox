@@ -309,8 +309,7 @@ impl State {
 /// Platform callbacks receive complete, privately staged Ethernet owners.
 /// They must not synchronously re-enter the association, wait on MCU
 /// commands or acquire an RX ring lock. Queue control work instead.
-pub(crate) trait Delivery: Send + Sync + 'static {
-    fn data(&self, link: Link, batch: EthernetBatch);
+pub(crate) trait Management: Send + Sync + 'static {
     fn non_data(&self, epoch: Epoch, frame: rx_normalize::Frame<'_, '_, CpuPacket>) -> Result;
     fn rejected(&self, epoch: Epoch, error: ReceiveError);
     fn malformed(&self, epoch: Epoch, packet: PacketKind, error: mac_rx::Error);
@@ -321,6 +320,13 @@ pub(crate) trait Delivery: Send + Sync + 'static {
         agreement: Agreement,
         ticket: core::result::Result<LaneTicket, peer::Error>,
     );
+}
+
+/// Own the authenticated Ethernet delivery and the remaining native events.
+pub(crate) trait Delivery: Send + Sync + 'static {
+    type Management: Management;
+    fn management(&self) -> &Self::Management;
+    fn data(&self, link: Link, batch: EthernetBatch);
 }
 
 enum Notice {
@@ -390,12 +396,14 @@ impl Notices {
         for notice in Iterator::chain(self.first.into_iter(), self.rest) {
             match notice {
                 Notice::Data(link, batch) => delivery.data(link, batch),
-                Notice::Rejected(error) => delivery.rejected(epoch, error),
-                Notice::Discarded(link, reason) => delivery.discarded(link, reason),
+                Notice::Rejected(error) => delivery.management().rejected(epoch, error),
+                Notice::Discarded(link, reason) => delivery.management().discarded(link, reason),
             }
         }
         if self.shortage {
-            delivery.rejected(epoch, ReceiveError::Kernel(ENOMEM));
+            delivery
+                .management()
+                .rejected(epoch, ReceiveError::Kernel(ENOMEM));
         }
     }
 }
@@ -1125,7 +1133,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         match result {
             Ok(Some((link, batch))) => self.delivery.data(link, batch),
             Ok(None) => {}
-            Err(error) => self.delivery.rejected(self.epoch, error),
+            Err(error) => self.delivery.management().rejected(self.epoch, error),
         }
         Ok(())
     }
@@ -1142,7 +1150,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         let _gate = self.gate.lock();
         let admitted = self.admitted(&self.state.lock());
         if admitted {
-            self.delivery.non_data(epoch, frame)
+            self.delivery.management().non_data(epoch, frame)
         } else {
             Ok(())
         }
@@ -1157,7 +1165,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         let _gate = self.gate.lock();
         let admitted = self.admitted(&self.state.lock());
         if admitted {
-            self.delivery.rejected(epoch, error);
+            self.delivery.management().rejected(epoch, error);
         }
     }
 
@@ -1165,7 +1173,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> mt7925_rx::O
         let _gate = self.gate.lock();
         let admitted = self.admitted(&self.state.lock());
         if admitted {
-            self.delivery.malformed(epoch, packet, error);
+            self.delivery.management().malformed(epoch, packet, error);
         }
     }
 }
@@ -1222,7 +1230,7 @@ impl<T: Send + 'static, C: mt7925_status::Delivery<T>, D: Delivery> WorkItem
         }
         notices.publish(this.epoch, &this.delivery);
         for (peer, agreement, ticket) in inactive.drain_all() {
-            this.delivery.inactive(peer, agreement, ticket);
+            this.delivery.management().inactive(peer, agreement, ticket);
         }
         this.state.lock().inactivity = inactive;
     }

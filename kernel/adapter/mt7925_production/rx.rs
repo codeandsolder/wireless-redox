@@ -219,3 +219,107 @@ impl<F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRoute>> Ingress<F, G,
         Ok(report)
     }
 }
+
+use super::mt7925_association::{Delivery as NativeDelivery, Management};
+use kernel::{prelude::*, sync::Mutex};
+use wireless_mt7925::session::Epoch;
+
+/// The concrete upper owner consumes RX delivery accounting and faults.
+/// Management and BA notifications remain the original native callbacks.
+pub(crate) trait Observer: Management {
+    fn data_result(&self, source: Link, result: DResult<Report>);
+}
+
+enum Phase<F, G, R, T: Transmit<Route = InterfaceRoute>> {
+    Unbound,
+    Bound(Ingress<F, G, R, T>),
+    Closing(Ingress<F, G, R, T>),
+    Closed,
+}
+
+/// Callback owner created before native PCI boot and bound exactly once
+/// to the actual reserved wiphy. The physical frontend owns this Arc;
+/// it must not be stored in Core's frontend (which would form a cycle).
+#[pin_data]
+pub(crate) struct Receiver<F, G, R, T: Transmit<Route = InterfaceRoute>, M> {
+    epoch: Epoch,
+    management: M,
+    #[pin]
+    phase: Mutex<Phase<F, G, R, T>>,
+}
+
+impl<F, G, R: PolicyProvider, T: Transmit<Route = InterfaceRoute>, M> Receiver<F, G, R, T, M> {
+    pub(crate) fn allocate(epoch: Epoch, management: M) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                epoch, management,
+                phase <- kernel::new_mutex!(Phase::Unbound, "mt7925-production-rx"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// The caller retains the original physical owner through close/join.
+    /// Bind before exposing the wiphy; ingress itself only accepts live work.
+    pub(crate) fn bind(&self, ingress: Ingress<F, G, R, T>) -> DResult<()> {
+        let mut phase = self.phase.lock();
+        if !matches!(*phase, Phase::Unbound) {
+            return Err(dispatch::Error::BUSY);
+        }
+        let epoch = ingress.core.preparing(ingress.wiphy, |frontend| {
+            (ingress.project)(frontend).epoch()
+        })?;
+        if epoch != self.epoch {
+            return Err(dispatch::Error::STALE);
+        }
+        *phase = Phase::Bound(ingress);
+        Ok(())
+    }
+
+    /// Stop new data callbacks, join any event receipt, then release the
+    /// Core reference. Call outside the Port, association and Core locks;
+    /// the callback itself holds association gate -> phase -> Core.
+    pub(crate) fn close_join(&self) -> DResult<()> {
+        let mut phase = self.phase.lock();
+        let original = core::mem::replace(&mut *phase, Phase::Closed);
+        let mut ingress = match original {
+            Phase::Bound(ingress) | Phase::Closing(ingress) => ingress,
+            Phase::Unbound | Phase::Closed => return Ok(()),
+        };
+        if let Err(error) = ingress.join() {
+            *phase = Phase::Closing(ingress);
+            return Err(error);
+        }
+        // Drop the potentially last Core handle outside the callback lock.
+        drop(phase);
+        drop(ingress);
+        Ok(())
+    }
+}
+
+impl<F, G, R, T, M> NativeDelivery for Arc<Receiver<F, G, R, T, M>>
+where
+    F: Send + 'static,
+    G: Send + 'static,
+    R: PolicyProvider + 'static,
+    T: Transmit<Route = InterfaceRoute>,
+    M: Observer,
+{
+    type Management = M;
+    fn management(&self) -> &M {
+        &self.management
+    }
+
+    fn data(&self, source: Link, batch: EthernetBatch) {
+        let result = {
+            let mut phase = self.phase.lock();
+            match &mut *phase {
+                Phase::Bound(ingress) if source.station.epoch == self.epoch => {
+                    ingress.deliver(source, batch)
+                }
+                _ => Err(dispatch::Error::STALE),
+            }
+        };
+        self.management.data_result(source, result);
+    }
+}

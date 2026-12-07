@@ -252,7 +252,13 @@ mod lifecycle_check {
         }
     }
     impl mt7925_association::Delivery for Diagnostic {
+        type Management = Self;
+        fn management(&self) -> &Self {
+            self
+        }
         fn data(&self, _: wireless_mt7925::rx_admission::Link, _: mt7925_rx::EthernetBatch) {}
+    }
+    impl mt7925_association::Management for Diagnostic {
         fn non_data(
             &self,
             _: Epoch,
