@@ -97,3 +97,15 @@ state. Verify mixed-BSS traffic, detector classification, transition
 fencing, teardown and recovery on hardware. Until then neither physical
 feature support nor effective reuse is inferred from wire encoding,
 service discovery, simulation or ordered CE completion.
+
+## ARM64 build evidence
+
+The exact managed 6.18.64 ARM64 kernel Kbuild command built and linked
+wireless_redox_probe.o, including wireless_ath12k.o and the shared native
+wireless_cfg80211.o. ELF machine is AArch64; the linked object has no
+undefined unsupported wide-integer arithmetic helper. The complete
+module attempt reached modpost but could not resolve the existing
+C cfg80211/wiphy helper imports with CONFIG_CFG80211 unset (native
+configuration). This is a production probe composition dependency
+reported to #265, not an additional import introduced by spatial reuse.
+No kernel configuration was changed and no module was loaded.
