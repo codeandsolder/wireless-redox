@@ -123,3 +123,13 @@ this is kernel adapter type/link evidence, not a Wyse x86-64 physical
 qualification. #353 remains blocked by managed standalone Rust link
 failure (sccache-deduplicated #1089). No stock radio modification,
 native hardware bind, transmit, or physical traffic was attempted.
+
+Final focused check: 27 tests passed (one existing vendor fixture test
+ignored by the ordinary harness; actual-image parser run passed
+separately), strict Clippy passed including the new example, and the
+isolated managed ARM64 wireless_mt7925_probe.ko target completed
+modpost/link (ELF AArch64, build ID
+500f6c1ec74193b36f22e17024b4cfd838f6bd15). Building both diagnostic
+modules together on this native-only kernel fails at the unrelated
+ath12k wireless_redox_probe C cfg80211 references. The targeted
+MT7925 link succeeds without enabling legacy cfg80211.
