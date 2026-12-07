@@ -89,6 +89,7 @@ pub mod runtime_start;
 pub mod rx_admission;
 pub mod rx_compact;
 pub mod rx_decap;
+pub mod rx_delivery;
 pub mod rx_dispatch;
 pub mod rx_exception;
 pub mod rx_fragment;

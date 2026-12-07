@@ -171,29 +171,27 @@ static WAVE_RX_NEW: fn(
     super::rx_skb::Batch,
 ) -> core::result::Result<Deferred, super::rx_skb::DeliveryError> = Deferred::new;
 #[used]
-static WAVE_RX_PUBLISH: fn(
+static WAVE_RX_VALIDATE: fn(
     Deferred,
-    &super::netdev::Endpoint<WaveEndpoint>,
     &wireless_ath12k::peer::Registry<'_>,
     &wireless_ath12k::rx_admission::KeyTables<'_, [u8; 32]>,
     wireless_ath12k::rx_admission::Policy,
     &super::rx_skb::Destination<'_>,
+) -> core::result::Result<
+    wave::receive::Validated,
+    (super::rx_skb::DeliveryError, Deferred),
+> = wave::receive::Deferred::validate;
+
+#[used]
+static WAVE_RX_PUBLISH: fn(
+    wave::receive::Validated,
+    &super::netdev::Endpoint<WaveEndpoint>,
     super::genl::Publisher,
     &super::genl::Net,
 ) -> core::result::Result<
     wave::receive::Report,
     super::rx_skb::DeliveryError,
-> = |rx, endpoint, registry, tables, current, destination, publisher, namespace| {
-    rx.publish(
-        endpoint,
-        registry,
-        tables,
-        current,
-        destination,
-        publisher,
-        namespace,
-    )
-};
+> = wave::receive::Validated::publish;
 
 #[used]
 static WAVE_ENQUEUE: fn(
@@ -526,3 +524,48 @@ static WAVE_PUMP_CONTROL: fn(
 static WAVE_PUMP_EXECUTE: fn(
     ControlWork,
 ) -> DResult<wireless_cfg80211::runtime::production::Response> = ControlWork::execute;
+
+type RxResult = core::result::Result<wave::receive::Report, super::rx_skb::DeliveryError>;
+struct RxFrontend {
+    boot: BootIdentity,
+    deliver: fn(&mut Self, &mut Registry<'_>, Deferred) -> RxResult,
+}
+impl wave::receive::Owner<Profile> for RxFrontend {
+    fn boot(&self) -> BootIdentity {
+        self.boot
+    }
+    fn deliver(&mut self, r: &mut Registry<'_>, batch: Deferred) -> RxResult {
+        (self.deliver)(self, r, batch)
+    }
+}
+struct RxReporter;
+impl wave::receive::Reporter for RxReporter {
+    fn report(&self, _: RxResult) {}
+}
+type RxSink = wave::receive::CoreSink<Profile, RxFrontend, (), RxReporter>;
+type RxWorker = wave::receive::Worker<RxSink>;
+
+#[used]
+static WAVE_RX_CORE: fn(
+    super::production_core::Core<Profile, RxFrontend, ()>,
+    wireless_cfg80211::inventory::WiphyId,
+    BootIdentity,
+    RxReporter,
+) -> DResult<RxSink> = RxSink::new;
+#[used]
+static WAVE_RX_WORKER: fn(
+    BootIdentity,
+    core::num::NonZeroUsize,
+    core::num::NonZeroUsize,
+    RxSink,
+) -> Result<kernel::sync::Arc<RxWorker>> = RxWorker::allocate;
+#[used]
+static WAVE_RX_PUSH: fn(
+    &kernel::sync::Arc<RxWorker>,
+    Deferred,
+) -> core::result::Result<
+    (),
+    wireless_ath12k::rx_delivery::Rejected<Deferred>,
+> = RxWorker::push;
+#[used]
+static WAVE_RX_CLOSE: fn(&kernel::sync::Arc<RxWorker>) -> Result = RxWorker::close_join;
