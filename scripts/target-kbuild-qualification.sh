@@ -132,6 +132,63 @@ wave7_preflight() (
     test -s "$work/common/etc/init.d/wpad"
     llvm-readelf -h "$binary" > "$work/wpad.elf"
     rg -q 'Machine:.*AArch64' "$work/wpad.elf"
+    # Solve the real userspace closure using only this build's APKs.
+    # No host packages, installation scripts, network, or target device.
+    board=$(sed -n 's/^CONFIG_TARGET_BOARD="\(.*\)"$/\1/p' "$config")
+    subtarget=$(sed -n 's/^CONFIG_TARGET_SUBTARGET="\(.*\)"$/\1/p' "$config")
+    binroot=$(sed -n 's/^CONFIG_BINARY_FOLDER="\(.*\)"$/\1/p' "$config")
+    binroot=$(realpath "${binroot:-$tree/bin}")
+    test -n "$board" && test -n "$subtarget"
+    mkdir "$work/repo" "$work/root"
+    find -L "$binroot/packages/$arch" "$binroot/targets/$board/$subtarget/packages" \
+        -type f -name '*.apk' > "$work/package-paths"
+    LC_ALL=C sort -u "$work/package-paths" -o "$work/package-paths"
+    while IFS= read -r candidate; do
+        destination="$work/repo/${candidate##*/}"
+        if [ -e "$destination" ]; then
+            cmp -s "$candidate" "$destination" || {
+                echo "conflicting APKs: $candidate and $(readlink "$destination")" >&2
+                exit 1
+            }
+        else
+            ln -s "$(realpath "$candidate")" "$destination"
+        fi
+    done < "$work/package-paths"
+    # Match the explicit checked artifacts to those offered to the solver.
+    for package in "$wpad" "$common"; do
+        cmp -s "$package" "$work/repo/${package##*/}"
+    done
+    (
+        cd "$work/repo"
+        "$apk" --allow-untrusted mkndx --output packages.adb ./*.apk
+    )
+    "$apk" --allow-untrusted --network=no --root "$work/root" --arch "$arch" \
+        --repositories-file /dev/null --repository "file://$work/repo/packages.adb" \
+        add --usermode --initdb --no-scripts "$wpad" "$common"
+    cmp -s "$binary" "$work/root/usr/sbin/wpad"
+    for applet in hostapd wpa_supplicant; do
+        test "$(readlink "$work/root/usr/sbin/$applet")" = wpad
+    done
+    # The target dynamic loader is supplied by the actual musl APK.
+    # Invoke only version and build-feature reporting, never netlink or a physical radio.
+    # hostapd's own -v path exits 1 after reporting its version; the
+    # supplicant returns 0. Check the original applet's explicit output.
+    hostapd_status=0
+    qemu-aarch64 -L "$work/root" "$work/root/usr/sbin/hostapd" -v > "$work/hostapd.version" 2>&1 ||
+        hostapd_status=$?
+    test "$hostapd_status" -eq 1
+    qemu-aarch64 -L "$work/root" "$work/root/usr/sbin/wpa_supplicant" -v > "$work/supplicant.version" 2>&1
+    rg -q '^hostapd v[0-9]' "$work/hostapd.version"
+    rg -q '^wpa_supplicant v[0-9]' "$work/supplicant.version"
+    cat "$work/hostapd.version" "$work/supplicant.version"
+    # The OpenWrt feature-query patch provides -vFEATURE. This is actual
+    # compiled userspace evidence, rather than a Kconfig-only assertion.
+    for applet in hostapd wpa_supplicant; do
+        for feature in 11ac 11ax 11be sae; do
+            qemu-aarch64 -L "$work/root" "$work/root/usr/sbin/$applet" "-v$feature"
+            printf '%s compiled feature %s PASS\n' "$applet" "$feature"
+        done
+    done
     cat "$work/wpad.metadata" "$work/common.metadata" "$work/wpad.elf"
     sha256sum "$wpad" "$common" "$binary"
     test "$(git rev-parse HEAD)" = "$revision"
