@@ -465,19 +465,7 @@ pub struct Unassociated<'a> {
 }
 
 impl ApRoute {
-    /// Admit initial management traffic on the exact running AP.
-    /// Use only when the original peer lookup found no established peer;
-    /// established peers require the separate association/PMF admission path.
-    ///
-    /// # Errors
-    /// Foreign radio/channel, damaged frame, foreign addresses, or a frame
-    /// which requires an established association or cryptographic proof.
-    pub fn unassociated(
-        self,
-        source: Radio,
-        metadata: Metadata,
-        bytes: &[u8],
-    ) -> Result<Unassociated<'_>, Error> {
+    fn qualify(self, source: Radio, metadata: Metadata) -> Result<(), Error> {
         if source != self.target.radio || metadata.pdev != source.firmware_pdev {
             return Err(Error::WrongRadio);
         }
@@ -492,6 +480,23 @@ impl ApRoute {
         } else if metadata.channel != u32::from(self.channel.number) {
             return Err(Error::WrongChannel);
         }
+        Ok(())
+    }
+
+    /// Admit initial management traffic on the exact running AP.
+    /// Use only when the original peer lookup found no established peer;
+    /// established peers require the separate association/PMF admission path.
+    ///
+    /// # Errors
+    /// Foreign radio/channel, damaged frame, foreign addresses, or a frame
+    /// which requires an established association or cryptographic proof.
+    pub fn unassociated(
+        self,
+        source: Radio,
+        metadata: Metadata,
+        bytes: &[u8],
+    ) -> Result<Unassociated<'_>, Error> {
+        self.qualify(source, metadata)?;
         let frame = Frame::parse(bytes).map_err(|_| Error::InvalidFrame)?;
         let header = Header::parse(frame).map_err(pmf::Error::from)?;
         let addresses = header.addresses;
@@ -523,5 +528,132 @@ impl ApRoute {
             metadata,
             frame: bytes,
         })
+    }
+}
+
+/// Established AP management frame selected by exact firmware peer and RF
+/// evidence.
+///
+/// Authentication runs outside the IRQ-safe peer-registry lock;
+/// the process-context caller retains the original serialized peer owner.
+#[derive(Debug)]
+pub struct Associated<'a> {
+    peer: Resolved,
+    frame: Frame<'a>,
+    header: Header,
+    bytes: &'a [u8],
+}
+
+impl ApRoute {
+    /// Resolve management RX on the original associated AP peer. The WMI
+    /// association receipt is mandatory, but ordinary data activation need
+    /// not have finished yet. No transitional peer falls back to this path.
+    ///
+    /// # Errors
+    /// Foreign or stale routing, wrong channel, bad frame or association.
+    pub fn associated<'a>(
+        self,
+        registry: &Registry<'_>,
+        link: LinkId,
+        source: Radio,
+        metadata: Metadata,
+        bytes: &'a [u8],
+    ) -> Result<Associated<'a>, Error> {
+        self.qualify(source, metadata)?;
+        let state = registry.snapshot(link)?;
+        if state.busy || !state.associated {
+            return Err(Error::WrongAssociation);
+        }
+        let peer = registry.mapped_link(link)?;
+        if peer.spec.vif != self.target {
+            return Err(Error::WrongAssociation);
+        }
+        let frame = Frame::parse(bytes).map_err(|_| Error::InvalidFrame)?;
+        let header = Header::parse(frame).map_err(pmf::Error::from)?;
+        if header.addresses.transmitter != peer.spec.address
+            || header.addresses.bssid != Some(self.bssid)
+            || (header.addresses.receiver != self.bssid && !header.group())
+        {
+            return Err(Error::WrongAssociation);
+        }
+        Ok(Associated {
+            peer,
+            frame,
+            header,
+            bytes,
+        })
+    }
+}
+
+impl<'a> Associated<'a> {
+    const fn group(&self) -> Scope {
+        Scope::Group {
+            peer: self.peer.station.generation(),
+            link: self.peer.link.generation(),
+        }
+    }
+
+    /// Admit clear or integrity-protected management with the original
+    /// negotiated security policy and key authority.
+    ///
+    /// # Errors
+    /// Unknown policy, wrong key scope, missing protection or failed MIC.
+    pub fn admit_clear<K>(
+        self,
+        policy: Peer,
+        keys: Option<&mut BipKeys<K>>,
+        crypto: &mut impl Crypto<K>,
+    ) -> Result<Admitted<'a>, Error> {
+        if !matches!(
+            policy,
+            Peer::Known {
+                associated: true,
+                ..
+            }
+        ) {
+            return Err(Error::WrongAssociation);
+        }
+        let binding = Binding {
+            scope: self.group(),
+            transmitter: self.peer.spec.address,
+            bssid: self.header.addresses.bssid.ok_or(Error::WrongAssociation)?,
+        };
+        Ok(pmf::clear_or_bip(
+            self.bytes, policy, binding, keys, crypto,
+        )?)
+    }
+
+    /// Authenticate protected management and commit the original replay
+    /// state only after validation. The caller retains the serialized
+    /// original peer and key owner during this operation.
+    ///
+    /// # Errors
+    /// Wrong association, missing key, invalid tag, replay or body.
+    pub fn admit_encrypted<K>(
+        self,
+        policy: Peer,
+        keys: &mut Keys<K>,
+        crypto: &mut impl Decrypt<K>,
+        scratch: &'a mut [u8],
+    ) -> Result<Admitted<'a>, Error> {
+        if !matches!(
+            policy,
+            Peer::Known {
+                associated: true,
+                ..
+            }
+        ) {
+            return Err(Error::WrongAssociation);
+        }
+        let scope = if self.header.group() {
+            self.group()
+        } else {
+            Scope::Pairwise {
+                peer: self.peer.station.generation(),
+            }
+        };
+        Ok(pmf::encrypted(
+            self.frame, policy, scope, keys, crypto, scratch,
+        )?)
     }
 }
