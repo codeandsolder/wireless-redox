@@ -39,12 +39,22 @@ const fn radio(boot: BootIdentity, pdev: u8) -> Radio {
         firmware_pdev: pdev as u32,
     }
 }
-fn publish(tx: &Transaction<'_>, link: LinkId, lane: &mut Lane) -> Result<(), Error> {
+fn publish(
+    tx: &Transaction<
+        impl wireless_ath12k::key_program::Storage<Option<wireless_ath12k::key_program::LinkStep>>,
+        impl wireless_ath12k::key_program::Storage<wireless_ath12k::key_program::QueueStep>,
+    >,
+    link: LinkId,
+    lane: &mut Lane,
+) -> Result<(), Error> {
     lane.publish(tx.pending_ticket(link).ok_or(Error::WrongStep)?)?;
     Ok(())
 }
 fn complete(
-    tx: &mut Transaction<'_>,
+    tx: &mut Transaction<
+        impl wireless_ath12k::key_program::Storage<Option<wireless_ath12k::key_program::LinkStep>>,
+        impl wireless_ath12k::key_program::Storage<wireless_ath12k::key_program::QueueStep>,
+    >,
     link: LinkId,
     lane: &mut Lane,
     boot: BootIdentity,
@@ -53,10 +63,24 @@ fn complete(
     lane.check_published(tx.pending_ticket(link).ok_or(Error::WrongStep)?)?;
     tx.retire_wmi(lane.complete(boot, event)?)
 }
-fn timeout(tx: &mut Transaction<'_>, link: LinkId, lane: &mut Lane) -> Result<(), Error> {
+fn timeout(
+    tx: &mut Transaction<
+        impl wireless_ath12k::key_program::Storage<Option<wireless_ath12k::key_program::LinkStep>>,
+        impl wireless_ath12k::key_program::Storage<wireless_ath12k::key_program::QueueStep>,
+    >,
+    link: LinkId,
+    lane: &mut Lane,
+) -> Result<(), Error> {
     tx.retire_wmi(lane.timeout(tx.pending_ticket(link).ok_or(Error::WrongStep)?)?)
 }
-fn cancel(tx: &mut Transaction<'_>, link: LinkId, lane: &mut Lane) -> Result<(), Error> {
+fn cancel(
+    tx: &mut Transaction<
+        impl wireless_ath12k::key_program::Storage<Option<wireless_ath12k::key_program::LinkStep>>,
+        impl wireless_ath12k::key_program::Storage<wireless_ath12k::key_program::QueueStep>,
+    >,
+    link: LinkId,
+    lane: &mut Lane,
+) -> Result<(), Error> {
     tx.retire_wmi(lane.cancel(tx.pending_ticket(link).ok_or(Error::WrongStep)?)?)
 }
 
@@ -505,7 +529,13 @@ fn replacement_topology_or_queue_inventory_faults_the_operation() -> TestResult 
     })
 }
 
-fn complete_links(tx: &mut Transaction<'_>, links: [LinkId; 2]) -> TestResult {
+fn complete_links(
+    tx: &mut Transaction<
+        impl wireless_ath12k::key_program::Storage<Option<wireless_ath12k::key_program::LinkStep>>,
+        impl wireless_ath12k::key_program::Storage<wireless_ath12k::key_program::QueueStep>,
+    >,
+    links: [LinkId; 2],
+) -> TestResult {
     for (device, link, boot) in [(0, links[0], BOOT), (1, links[1], BOOT2)] {
         let mut lane = Lane::new(radio(boot, device));
         check(tx.reserve(link, &mut lane))?;

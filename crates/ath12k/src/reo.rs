@@ -444,6 +444,18 @@ impl<B: SourceIo, T, S: PendingStorage<T>> CommandRing<B, T, S> {
         })
     }
 
+    /// Whether the original published owner still awaits a hardware status.
+    /// A status already transferred to its process owner is not a timeout.
+    #[must_use = "check the exact original ticket under ring serialization"]
+    pub fn published_owner(&self, expected: &T) -> bool
+    where
+        T: PartialEq,
+    {
+        self.pending.as_ref().iter().flatten().any(
+            |entry| matches!(&entry.owner, StatusOwner::Published(owner) if &**owner == expected),
+        )
+    }
+
     /// Consume the old command namespace after every hardware and software
     /// status producer is quiesced. This does not claim successful command
     /// completion; the owning operation must recover as unknown.

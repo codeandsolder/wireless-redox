@@ -116,7 +116,10 @@ fn assert_admission_failures(
     transport: &mut Transport,
     endpoint: Endpoint,
     peers: &Registry<'_>,
-    tx: &mut Transaction<'_>,
+    tx: &mut Transaction<
+        impl wireless_ath12k::key_program::Storage<Option<wireless_ath12k::key_program::LinkStep>>,
+        impl wireless_ath12k::key_program::Storage<wireless_ath12k::key_program::QueueStep>,
+    >,
     keys: &Keys<[u8; 16]>,
     link: LinkId,
     scratch: &mut [u8],
@@ -151,7 +154,10 @@ fn assert_admission_failures(
 fn assert_ce_publication(
     transport: &mut Transport,
     peers: &mut Registry<'_>,
-    tx: &mut Transaction<'_>,
+    tx: &mut Transaction<
+        impl wireless_ath12k::key_program::Storage<Option<wireless_ath12k::key_program::LinkStep>>,
+        impl wireless_ath12k::key_program::Storage<wireless_ath12k::key_program::QueueStep>,
+    >,
     keys: &mut Keys<[u8; 16]>,
     frame: transport::KeyFrame,
     endpoint: Endpoint,

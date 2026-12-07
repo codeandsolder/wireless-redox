@@ -245,6 +245,9 @@ mod monitor_dma;
 #[path = "../adapter/monitor_skb.rs"]
 mod monitor_skb;
 
+#[path = "../adapter/data_key.rs"]
+mod data_key;
+
 #[path = "../adapter/data_peer.rs"]
 mod data_peer;
 
@@ -427,11 +430,31 @@ mod startup_codegen {
         &DataPeer,
         wireless_ath12k::reo::Tid,
     ) -> Option<&wireless_ath12k::reo::Queue<()>> = DataPeer::queue;
+    type DataKeys = wireless_mac80211::rx_security::Keys<[u8; 16]>;
     #[used]
-    static DATA_PEER_KEY_QUEUE: fn(
+    static DATA_PEER_KEY_BEGIN: unsafe fn(
         &mut DataPeer,
-        wireless_ath12k::reo::Tid,
-    ) -> Option<&mut wireless_ath12k::reo::Queue<()>> = DataPeer::key_queue;
+        &Live<'_>,
+        &mut DataKeys,
+        wireless_mac80211::rx_security::Operation,
+    ) -> Result = DataPeer::begin_key;
+    #[used]
+    static DATA_PEER_KEY_ADVANCE: fn(
+        &mut DataPeer,
+        &Live<'_>,
+        &mut DataKeys,
+    ) -> Result<super::data_key::Progress> = DataPeer::advance_key;
+    #[used]
+    static DATA_PEER_KEY_COMPLETE: fn(&mut DataPeer, wireless_ath12k::wmi_key::Receipt) -> Result =
+        DataPeer::key_complete;
+    #[used]
+    static DATA_PEER_KEY_ABORT: fn(&mut DataPeer) -> Result = DataPeer::abort_key;
+    #[used]
+    static DATA_PEER_KEY_FAIL: fn(
+        &mut DataPeer,
+        &hif_start::Drained<'_, ProbeProtocol>,
+        &mut DataKeys,
+    ) -> Result = DataPeer::fail_key_fenced;
     #[used]
     static DATA_PEER_REO_COMPLETE: fn(
         &mut DataPeer,
@@ -721,7 +744,10 @@ mod startup_codegen {
     #[used]
     static KEY_PREPARE: fn(
         &Controller,
-        &mut wireless_ath12k::key_program::Transaction<'_>,
+        &mut wireless_ath12k::key_program::Transaction<
+            [Option<wireless_ath12k::key_program::LinkStep>; 1],
+            [wireless_ath12k::key_program::QueueStep; 0],
+        >,
         &wireless_mac80211::rx_security::Keys<[u8; 16]>,
         wireless_ath12k::peer::LinkId,
     ) -> core::result::Result<htc::Pending, htc::PrepareError> =

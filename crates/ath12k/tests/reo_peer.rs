@@ -184,7 +184,20 @@ fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
         } else {
             status
         };
+        assert_eq!(
+            arena.expired(now + 4_999, 5_000, |ticket| ring.published_owner(ticket)),
+            None
+        );
+        let expired = arena
+            .expired(now + 5_000, 5_000, |ticket| ring.published_owner(ticket))
+            .ok_or("outstanding deadline")?;
         let completion = check(ring.complete(BOOT, status))?;
+        assert_eq!(completion.owner, expired);
+        assert_eq!(
+            arena.expired(now + 5_000, 5_000, |ticket| ring.published_owner(ticket)),
+            None
+        );
+
         let i = usize::try_from(completion.owner.allocation().serial.get() - 1)
             .map_err(|e| e.to_string())?;
         let base = BASE + u64::try_from(i).map_err(|e| e.to_string())? * 1536;
@@ -223,6 +236,11 @@ fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
     assert!(arena.drained());
     assert!(failed_once);
     assert!(rejected.is_none());
+    verify_retirement(&seen, installed);
+    Ok(())
+}
+
+fn verify_retirement(seen: &[Vec<u32>; COUNT], installed: usize) {
     for (i, operations) in seen.iter().enumerate() {
         let expected = if i >= installed {
             Vec::new()
@@ -247,7 +265,6 @@ fn retire(arena: &mut TestArena, installed: usize) -> Result<(), String> {
         };
         assert_eq!(*operations, expected);
     }
-    Ok(())
 }
 
 #[test]
@@ -363,4 +380,145 @@ fn uncertain_reference_publication_requires_original_boot_fence() -> Result<(), 
         assert_eq!(count.get(), 2);
         Ok(())
     })
+}
+
+#[test]
+fn owned_pairwise_transaction_reopens_only_after_every_original_queue_ack() -> Result<(), String> {
+    use wireless_ath12k::{
+        key_program::{Progress, QueueStep, Transaction},
+        reo::Tid,
+        wmi_key::{self, Lane},
+    };
+    use wireless_mac80211::rx_security::{Algorithm, Install, Keys, Outcome, Phase, Scope};
+
+    mapped(|peers, link| {
+        let count = Rc::new(Cell::new(0));
+        let mut arena = arena(peers, link, &count, &mut Serials::new(BOOT))?;
+        let mut references = [None; COUNT];
+        for _ in 0..COUNT {
+            check(arena.install_next(peers, |queue| {
+                let allocation = queue.allocation();
+                references[usize::from(allocation.tid().get())] =
+                    Some(Reference::from_allocation(allocation));
+                Ok::<_, ()>(())
+            }))?;
+        }
+        check(arena.ready(peers, |_, tid| references[usize::from(tid.get())]))?;
+        check(peers.activate(link))?;
+        let station = arena.peer().station;
+        let mut keys = Keys::new(
+            Scope::Pairwise {
+                peer: station.generation(),
+            },
+            false,
+        );
+        let mut material = Some([0x42; 16]);
+        let Install::Program(operation) =
+            check(keys.stage(0, Algorithm::Ccmp128, None, &mut material, &mut None))?
+        else {
+            return Err("initial key".into());
+        };
+        let allocations: Vec<_> = (0..=16)
+            .filter_map(Tid::new)
+            .map(|tid| {
+                arena
+                    .queue(tid)
+                    .map(wireless_ath12k::reo::Queue::allocation)
+                    .ok_or("queue")
+            })
+            .collect::<Result<_, _>>()?;
+        let steps: Vec<_> = allocations.iter().copied().map(QueueStep::new).collect();
+        let mut tx = check(Transaction::new(
+            peers,
+            station,
+            &mut keys,
+            operation,
+            [None],
+            steps,
+        ))?;
+        assert_eq!(tx.progress(), Progress::Wmi(link));
+        let mut lane = Lane::new(TARGET.radio);
+        let ticket = check(tx.reserve(link, &mut lane))?;
+        check(lane.publish(ticket))?;
+        assert_eq!(tx.progress(), Progress::Awaiting);
+        check(tx.retire_wmi(check(lane.complete(
+            BOOT,
+            wmi_key::Completion {
+                target: wmi_key::Target {
+                    vdev: 7,
+                    peer: [2, 1, 2, 3, 4, 5],
+                    index: 0,
+                    kind: wmi_key::Kind::Pairwise,
+                },
+                status: 0,
+            },
+        ))?))?;
+        acknowledge_key_queues(&mut tx, &mut arena, &keys, operation, &allocations)?;
+        assert_eq!(tx.progress(), Progress::Finish);
+        assert_eq!(check(keys.phase(operation.identity()))?, Phase::Installing);
+        check(arena.ready(peers, |_, tid| references[usize::from(tid.get())]))?;
+        assert_eq!(
+            check(tx.finish(peers, &mut keys, &allocations))?,
+            Outcome::Accepted
+        );
+        assert_eq!(check(keys.phase(operation.identity()))?, Phase::Live);
+        let fenced = check(quiescence::fenced(BOOT))?;
+        drop(
+            check(arena.reclaim_quiesced(fenced.quiesced().ok_or("fence")?))?
+                .ok_or("original memory")?,
+        );
+        assert_eq!(count.get(), 1);
+        Ok(())
+    })
+}
+
+fn acknowledge_key_queues(
+    tx: &mut wireless_ath12k::key_program::Transaction<
+        [Option<wireless_ath12k::key_program::LinkStep>; 1],
+        Vec<wireless_ath12k::key_program::QueueStep>,
+    >,
+    arena: &mut TestArena,
+    keys: &wireless_mac80211::rx_security::Keys<[u8; 16]>,
+    operation: wireless_mac80211::rx_security::Operation,
+    allocations: &[wireless_ath12k::reo::Allocation],
+) -> Result<(), String> {
+    use wireless_ath12k::key_program::Progress;
+    use wireless_mac80211::rx_security::Phase;
+    let backend = Backend::default();
+    let source = Source::new(check(Geometry::new(4, 48))?, backend.clone());
+    let mut pending: [Option<Pending<Ticket>>; 4] = core::array::from_fn(|_| None);
+    let mut ring = check(CommandRing::new(
+        BOOT,
+        &mut Some((source, pending.as_mut_slice())),
+    ))?;
+    for allocation in allocations {
+        assert_eq!(tx.progress(), Progress::Reo(*allocation));
+        assert_eq!(check(keys.phase(operation.identity()))?, Phase::Installing);
+        check(ring.refresh())?;
+        check(tx.stage_reo(
+            &mut ring,
+            arena.queue_mut(allocation.tid()).ok_or("queue")?,
+            0,
+            |io, slot, bytes| {
+                assert!(
+                    io.0.borrow_mut()
+                        .command
+                        .replace((slot.index(), *bytes))
+                        .is_none()
+                );
+                Ok::<_, ()>(())
+            },
+        ))?;
+        assert_eq!(ring.publish(), 1);
+        let (status, address) = read_command(&backend, false)?;
+        assert_eq!(address, allocation.address());
+        let completion = check(ring.complete(BOOT, status))?;
+        assert_eq!(completion.owner.allocation(), allocation.id());
+        check(tx.complete_reo(
+            arena.queue_mut(allocation.tid()).ok_or("queue")?,
+            &completion,
+            0,
+        ))?;
+    }
+    Ok(())
 }

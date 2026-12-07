@@ -91,6 +91,7 @@ pub(crate) struct Owner {
     unmapped: Option<RetirementError>,
     awaiting: Option<(Ticket, u64)>,
     queues: Option<KBox<ce::ReoArena>>,
+    key: Option<KBox<super::data_key::Owner>>,
     closing: bool,
     drained: bool,
     retired: bool,
@@ -157,6 +158,7 @@ impl Owner {
             unmapped: None,
             awaiting: None,
             queues: None,
+            key: None,
             closing: false,
             drained: false,
             retired: false,
@@ -335,6 +337,9 @@ impl Owner {
         if state.busy {
             return Ok(retry());
         }
+        if self.key.is_some() {
+            return Ok(retry());
+        }
         if self.closing {
             return self.advance_close(runtime, state);
         }
@@ -457,6 +462,7 @@ impl Owner {
     /// No new dependent owners may appear after this proof.
     pub(crate) unsafe fn drained<P: htc::Protocol>(&mut self, runtime: &Runtime<'_, P>) -> Result {
         if !self.closing
+            || self.key.is_some()
             || !matches!(self.snapshot(runtime)?.phase, Phase::Mapped | Phase::Live)
             || self.mapped.is_some()
             || self.unmapped.is_some()
@@ -471,24 +477,115 @@ impl Owner {
         Ok(())
     }
 
-    /// Original installed queue for the shared receive owner.
-    pub(crate) fn queue(&self, tid: reo::Tid) -> Option<&reo::Queue<()>> {
-        if self.closing {
-            return None;
+    /// Claim one original MAC key operation against the actual installed
+    /// queue inventory. No new traffic may enter until finalization.
+    ///
+    /// # Safety
+    /// The caller holds the shared MAC gate closed and all dependent
+    /// TX, RX, key and queue users are drained for the entire operation.
+    pub(crate) unsafe fn begin_key<P: htc::Protocol, K>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        keys: &mut wireless_mac80211::rx_security::Keys<K>,
+        operation: wireless_mac80211::rx_security::Operation,
+    ) -> Result {
+        use wireless_mac80211::rx_security::{Phase, Scope};
+        self.check_boot(runtime)?;
+        if self.key.is_some()
+            || self.drained
+            || self.retired
+            || self.mapped.is_some()
+            || self.unmapped.is_some()
+            || self.awaiting.is_some()
+            || self.snapshot(runtime)?.phase != peer::Phase::Live
+            || (self.closing
+                && keys.programming(operation).map_err(|_| EINVAL)?.0 != Phase::Removing)
+            || (self.purpose == Purpose::ApSelf
+                && matches!(operation.identity().scope, Scope::Pairwise { .. }))
+        {
+            return Err(EBUSY);
         }
-        self.queues.as_deref()?.queue(tid)
+        self.key = Some(super::data_key::Owner::begin(
+            runtime,
+            self.single,
+            self.queues.as_deref().ok_or(ENODEV)?,
+            keys,
+            operation,
+        )?);
+        Ok(())
     }
 
-    /// Original queue during serialized key programming. Closing the
-    /// packet path does not prevent the final key-removal transaction.
-    pub(crate) fn key_queue(&mut self, tid: reo::Tid) -> Option<&mut reo::Queue<()>> {
-        self.queues.as_deref_mut()?.queue_mut(tid)
+    /// Drive the same key owner through the real firmware and REO rings.
+    pub(crate) fn advance_key<P: htc::Protocol, K: AsRef<[u8]>>(
+        &mut self,
+        runtime: &Runtime<'_, P>,
+        keys: &mut wireless_mac80211::rx_security::Keys<K>,
+    ) -> Result<super::data_key::Progress> {
+        self.check_boot(runtime)?;
+        let result = self.key.as_deref_mut().ok_or(ENODEV)?.advance(
+            runtime,
+            self.queues.as_deref_mut().ok_or(ENODEV)?,
+            keys,
+        )?;
+        if let super::data_key::Progress::Finished(outcome) = result {
+            self.key = None;
+            if outcome == wireless_mac80211::rx_security::Outcome::Unknown {
+                self.closing = true;
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn abort_key(&mut self) -> Result {
+        self.key.as_deref_mut().ok_or(ENODEV)?.abort();
+        Ok(())
+    }
+
+    pub(crate) fn key_complete(&mut self, receipt: wireless_ath12k::wmi_key::Receipt) -> Result {
+        self.key.as_deref_mut().ok_or(ENODEV)?.wmi_complete(receipt)
+    }
+
+    pub(crate) fn fail_key_fenced<P: htc::Protocol, K>(
+        &mut self,
+        proof: &super::hif_start::Drained<'_, P>,
+        keys: &mut wireless_mac80211::rx_security::Keys<K>,
+    ) -> Result {
+        if proof.boot() != self.boot {
+            return Err(EINVAL);
+        }
+        if let Some(key) = self.key.as_deref_mut() {
+            key.fail_fenced(proof.quiesced(), keys)?;
+            self.key = None;
+        }
+        self.closing = true;
+        Ok(())
+    }
+
+    /// Original installed queue for the shared receive owner.
+    pub(crate) fn queue(&self, tid: reo::Tid) -> Option<&reo::Queue<()>> {
+        if self.closing || self.key.is_some() {
+            return None;
+        }
+        self.queues
+            .as_deref()?
+            .queue(tid)
+            .filter(|queue| queue.state() == reo::State::Live)
     }
 
     /// Process an original retirement status after the NAPI callback
     /// transferred it to the process owner. Key transitions use their
     /// separate correlated key transaction.
     pub(crate) fn reo_complete(&mut self, completion: &reo::Completion<reo::Ticket>) -> Result {
+        if matches!(
+            completion.owner.operation(),
+            reo::Operation::ConfigureReplay { .. }
+        ) {
+            return self
+                .key
+                .as_deref_mut()
+                .ok_or(ENODEV)?
+                .reo_complete(self.queues.as_deref_mut().ok_or(ENODEV)?, completion);
+        }
         if !self.drained {
             return Err(EBUSY);
         }
@@ -531,7 +628,7 @@ impl Owner {
         &mut self,
         proof: &super::hif_start::Drained<'_, P>,
     ) -> Result {
-        if proof.boot() != self.boot {
+        if proof.boot() != self.boot || self.key.is_some() {
             return Err(EINVAL);
         }
         self.mapped = None;

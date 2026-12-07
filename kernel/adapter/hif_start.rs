@@ -648,8 +648,23 @@ impl<P: htc::Protocol> Runtime<'_, P> {
         })
     }
 
+    /// Expire a genuinely outstanding command, not one already delivered
+    /// to the process queue. Never retire memory on a timeout.
+    pub(crate) fn check_reo_deadline(&self, arena: &ce::ReoArena, now_ms: u64) -> Result {
+        let expired = self.radio.command(|command| {
+            let ring = command.ring()?;
+            Ok(arena.expired(now_ms, 5_000, |ticket| ring.published_owner(ticket)))
+        })?;
+        if let Some(ticket) = expired {
+            self.controller.reo_timeout(ticket);
+            return Err(ETIMEDOUT);
+        }
+        Ok(())
+    }
+
     /// Submit one eligible retirement command on the real REO ring.
     pub(crate) fn advance_reo(&self, arena: &mut ce::ReoArena, now_ms: u64) -> Result<bool> {
+        self.check_reo_deadline(arena, now_ms)?;
         self.radio.command(|command| {
             match arena.advance(
                 command.ring()?,

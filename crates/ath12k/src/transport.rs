@@ -2084,7 +2084,10 @@ impl Transport {
     pub fn prepare_key<K: AsRef<[u8]>>(
         &mut self,
         peers: &peer::Registry<'_>,
-        transaction: &mut key_program::Transaction<'_>,
+        transaction: &mut key_program::Transaction<
+            impl key_program::Storage<Option<key_program::LinkStep>>,
+            impl key_program::Storage<key_program::QueueStep>,
+        >,
         keys: &Keys<K>,
         link: peer::LinkId,
         scratch: &mut [u8],
@@ -2127,6 +2130,14 @@ impl Transport {
             ticket,
             bytes,
         })
+    }
+
+    /// Whether this exact key command remains published and unresolved.
+    #[must_use = "do not fault a command already retired by firmware"]
+    pub fn key_published(&self, ticket: wmi_key::Ticket) -> bool {
+        self.key_lane
+            .as_ref()
+            .is_some_and(|lane| lane.check_published(ticket).is_ok())
     }
 
     /// Fault only the exact published key operation. The original MAC

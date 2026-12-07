@@ -409,6 +409,29 @@ impl<T, S: AsRef<[QueueSlot]> + AsMut<[QueueSlot]>> Arena<T, S> {
         Ok(false)
     }
 
+    /// Find a command whose deadline elapsed and whose exact original
+    /// status owner is still published in the actual REO command ring.
+    #[must_use = "fault the original boot rather than freeing the queue"]
+    pub fn expired(
+        &self,
+        now_ms: u64,
+        timeout_ms: u64,
+        mut published: impl FnMut(&reo::Ticket) -> bool,
+    ) -> Option<reo::Ticket> {
+        self.slots
+            .as_ref()
+            .iter()
+            .flatten()
+            .find_map(|queue| match queue.state() {
+                State::InFlight { ticket, since_ms }
+                    if now_ms.saturating_sub(since_ms) >= timeout_ms && published(&ticket) =>
+                {
+                    Some(ticket)
+                }
+                _ => None,
+            })
+    }
+
     /// Apply a real correlated completion. Only a fully reclaimed queue
     /// relinquishes its slot; an unsuccessful flush retains the allocation.
     ///

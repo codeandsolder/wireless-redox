@@ -73,6 +73,8 @@ pub(crate) enum Fault {
     Timeout(ControlTicket),
     ScanTimeout(scan::Identity),
     KeyFailed(wmi_key::Ticket),
+    ReoTimeout(wireless_ath12k::reo::Ticket),
+    KeyProgramming(wireless_mac80211::rx_security::Operation),
     ManagementTimeout(mgmt_tx::Identity),
     VdevTimeout(vdev::Ticket),
     VdevFailed(vdev::Receipt),
@@ -735,10 +737,12 @@ impl<P: Protocol> Controller<P> {
             let peers = peers.ok_or(ENODEV)?;
             let mut ingress = self.shared.ingress.lock();
             self.admission().map_err(|_| EBUSY)?;
-            let config = ingress.transport_mut().map_err(|_| EIO)?
-                .tx_config(target).map_err(|_| EBUSY)?;
-            wireless_ath12k::tx_bank::Route::capture(peers, config, link)
-                .map_err(|_| EINVAL)
+            let config = ingress
+                .transport_mut()
+                .map_err(|_| EIO)?
+                .tx_config(target)
+                .map_err(|_| EBUSY)?;
+            wireless_ath12k::tx_bank::Route::capture(peers, config, link).map_err(|_| EINVAL)
         })
     }
 
@@ -754,8 +758,11 @@ impl<P: Protocol> Controller<P> {
             let peers = peers.ok_or(ENODEV)?;
             let mut ingress = self.shared.ingress.lock();
             self.admission().map_err(|_| EBUSY)?;
-            let actual = ingress.transport_mut().map_err(|_| EIO)?
-                .tx_config(expected.config().target()).map_err(|_| EBUSY)?;
+            let actual = ingress
+                .transport_mut()
+                .map_err(|_| EIO)?
+                .tx_config(expected.config().target())
+                .map_err(|_| EBUSY)?;
             expected.validate(peers, actual).map_err(|_| EINVAL)?;
             publish()
         })
@@ -1090,7 +1097,10 @@ impl<P: Protocol> Controller<P> {
     /// and temporary encoding on rollback or terminal retirement.
     pub(crate) fn prepare_key<K: AsRef<[u8]>>(
         &self,
-        transaction: &mut key_program::Transaction<'_>,
+        transaction: &mut key_program::Transaction<
+            impl key_program::Storage<Option<key_program::LinkStep>>,
+            impl key_program::Storage<key_program::QueueStep>,
+        >,
         keys: &wireless_mac80211::rx_security::Keys<K>,
         link: peer::LinkId,
     ) -> core::result::Result<Pending, PrepareError> {
@@ -1403,6 +1413,37 @@ impl<P: Protocol> Controller<P> {
         }
         self.report_fault(Fault::VdevTimeout(ticket));
         Ok(())
+    }
+
+    pub(crate) fn reo_timeout(&self, ticket: wireless_ath12k::reo::Ticket) {
+        if ticket.allocation().boot == self.shared.boot {
+            self.report_fault(Fault::ReoTimeout(ticket));
+        }
+    }
+
+    pub(crate) fn key_programming_fault(
+        &self,
+        operation: wireless_mac80211::rx_security::Operation,
+    ) {
+        self.report_fault(Fault::KeyProgramming(operation));
+    }
+
+    /// An actual key completion may already be queued for the process
+    /// owner. Check the original ticket under ingress before expiring it.
+    pub(crate) fn key_timeout_if_pending(
+        &self,
+        ticket: wmi_key::Ticket,
+    ) -> core::result::Result<Option<wmi_key::Receipt>, htc_ingress::Error> {
+        let receipt = {
+            let mut ingress = self.shared.ingress.lock();
+            self.admission()?;
+            if !ingress.transport_mut()?.key_published(ticket) {
+                return Ok(None);
+            }
+            ingress.key_timeout(ticket)?
+        };
+        self.report_fault(Fault::KeyFailed(receipt.ticket()));
+        Ok(Some(receipt))
     }
 
     /// Fence only the original published key operation on timeout.
