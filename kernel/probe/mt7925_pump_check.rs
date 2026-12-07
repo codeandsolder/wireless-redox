@@ -20,7 +20,11 @@ use super::{
     production_core::Core,
 };
 
-type Shared = super::production_station::Datapath<rf::Policy<'static>>;
+use super::wireless_core::RfPolicy;
+type Shared = super::production_station::Datapath<RfPolicy>;
+
+#[used]
+static CAPTURE_RF: fn(rf::Policy<'_>) -> Result<RfPolicy> = super::wireless_core::capture_rf;
 
 // Use a different inventory and frontend type from the MT7925 owners.
 // Both physical drivers must fit the one shared family's generic core.
@@ -75,11 +79,11 @@ impl super::production_status::Signals for Signals {
     fn fault(&self, _: wireless_mt7925::status::Error) {}
     fn lost(&self, _: wireless_cfg80211::dispatch::Error) {}
 }
-type CoreSink = super::production_status::CoreSink<CompositeProfile, CompositeFrontend, (), rf::Policy<'static>, Signals>;
+type CoreSink = super::production_status::CoreSink<CompositeProfile, CompositeFrontend, (), RfPolicy, Signals>;
 type Sink = Arc<CoreSink>;
 type Status = Arc<terminal::Deferred<Sink>>;
 type RxReceiver =
-    super::production_rx::Receiver<CompositeProfile, CompositeFrontend, (), rf::Policy<'static>, Endpoint, Diagnostic>;
+    super::production_rx::Receiver<CompositeProfile, CompositeFrontend, (), RfPolicy, Endpoint, Diagnostic>;
 impl super::production_rx::Observer for Diagnostic {
     fn data_result(
         &self,
@@ -205,7 +209,7 @@ static ALLOCATE_STATION: fn(
 #[used]
 static ALLOCATE_DATA: fn(
     Epoch,
-    &mut Option<Rf<rf::Policy<'static>>>,
+    &mut Option<Rf<RfPolicy>>,
     Policy,
     NonZeroUsize,
     NonZeroUsize,
@@ -269,7 +273,7 @@ static REMOVE: fn(&mut Shared, InterfaceId) -> DResult<KBox<StationOwner>> = Sha
 #[used]
 static SEAL_TERMINAL: fn(&Status) -> Result = terminal::Deferred::seal_join;
 
-type RxIngress = super::production_rx::Ingress<CompositeProfile, CompositeFrontend, (), rf::Policy<'static>, Endpoint>;
+type RxIngress = super::production_rx::Ingress<CompositeProfile, CompositeFrontend, (), RfPolicy, Endpoint>;
 #[used]
 static RX_INGRESS: fn(
     SharedCore,

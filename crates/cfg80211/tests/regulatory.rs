@@ -3,8 +3,8 @@ use core::num::NonZeroU64;
 use wireless_cfg80211::regulatory::{
     Afc, Authority, CacOutcome, ChannelDef, Classes, DfsRegion, DfsRegions, DfsSlot, DfsState,
     Edca, Environment, Error, GrantSlot, History, Limits, NetworkEvidence, NetworkSlot, Operation,
-    Phy, Policy, PowerClass, PowerEvidence, RadioChannel, RadioFeatures, Request, Resources,
-    Restrictions, Rule, Source, Width, Wmm,
+    OwnedPolicy, Phy, Policy, PolicyProvider, PowerClass, PowerEvidence, RadioChannel,
+    RadioFeatures, Request, Resources, Restrictions, Rule, Source, Width, Wmm,
 };
 use wireless_ieee80211::channel::{Band, Channel};
 
@@ -838,25 +838,24 @@ fn dfs_slots_can_be_reclaimed_only_after_nop_and_producer_drain() -> Result<(), 
     Ok(())
 }
 
-#[derive(Debug)]
-struct OwnedPolicy {
-    channels: Vec<RadioChannel>,
-    rules: Vec<Rule>,
-}
-
-impl wireless_cfg80211::regulatory::PolicyProvider for OwnedPolicy {
-    fn policy(&self) -> Policy<'_> {
-        policy(&self.channels, &self.rules)
-    }
+fn owned_policy(
+    channels: &[RadioChannel],
+    rules: &[Rule],
+) -> Result<OwnedPolicy<Vec<RadioChannel>, Vec<Rule>>, Error> {
+    OwnedPolicy::try_copy(
+        policy(channels, rules),
+        |channels| Ok(channels.to_vec()),
+        |rules| Ok(rules.to_vec()),
+    )
 }
 
 #[test]
 fn heap_authority_relocates_and_returns_exact_owners() -> Result<(), Error> {
-    let p = OwnedPolicy {
-        channels: vec![entry(ch(Band::Ghz5, 36))],
-        rules: vec![rule(5_150_000, 5_250_000, 80_000)],
-    };
-    let policy_ptr = p.channels.as_ptr();
+    let p = owned_policy(
+        &[entry(ch(Band::Ghz5, 36))],
+        &[rule(5_150_000, 5_250_000, 80_000)],
+    )?;
+    let policy_ptr = p.policy().channels.as_ptr();
     let dfs = vec![DfsSlot::empty(); 1].into_boxed_slice();
     let grants = vec![GrantSlot::empty(); 2].into_boxed_slice();
     let networks = vec![NetworkSlot::empty(); 1].into_boxed_slice();
@@ -902,7 +901,7 @@ fn heap_authority_relocates_and_returns_exact_owners() -> Result<(), Error> {
         .owner()
         .release_after_drain(grant.ticket, None, 5)?;
     let resources = recovered.into_resources().map_err(|_| Error::Busy)?;
-    assert_eq!(resources.policy.channels.as_ptr(), policy_ptr);
+    assert_eq!(resources.policy.policy().channels.as_ptr(), policy_ptr);
     assert_eq!(resources.history.dfs().as_ptr(), dfs_ptr);
     assert_eq!(resources.grants.as_ptr(), grant_ptr);
     assert_eq!(resources.networks.as_ptr(), network_ptr);
@@ -1012,7 +1011,7 @@ fn recovery_resizes_history_without_dropping_radar_or_identity() -> Result<(), E
 fn failed_policy_install_returns_allocations_and_preserves_history() -> Result<(), Error> {
     let channels = vec![entry(ch(Band::Ghz5, 36))];
     let rules = vec![rule(5_150_000, 5_250_000, 80_000)];
-    let p = OwnedPolicy { channels, rules };
+    let p = owned_policy(&channels, &rules)?;
     let mut rf = authority(
         p,
         vec![DfsSlot::empty(); 1],
@@ -1027,18 +1026,15 @@ fn failed_policy_install_returns_allocations_and_preserves_history() -> Result<(
         ),
         1,
     )?;
-    let replacement = OwnedPolicy {
-        channels: vec![],
-        rules: vec![rule(5_150_000, 5_250_000, 80_000)],
-    };
-    let replacement_ptr = replacement.rules.as_ptr();
+    let replacement = owned_policy(&[], &[rule(5_150_000, 5_250_000, 80_000)])?;
+    let replacement_ptr = replacement.policy().kernel.rules.as_ptr();
     let (error, rejected) = rf
         .owner()
         .replace_policy(replacement, 2)
         .err()
         .ok_or(Error::Policy)?;
     assert_eq!(error, Error::Policy);
-    assert_eq!(rejected.rules.as_ptr(), replacement_ptr);
+    assert_eq!(rejected.policy().kernel.rules.as_ptr(), replacement_ptr);
     assert_eq!(
         rf.owner().validate(original.ticket, true, 2),
         Err(Error::Stale)
@@ -1049,19 +1045,22 @@ fn failed_policy_install_returns_allocations_and_preserves_history() -> Result<(
     let old = core::mem::replace(&mut resources.policy, rejected);
     let (error, mut resources) = Authority::start(resources, 5).err().ok_or(Error::Policy)?;
     assert_eq!(error, Error::Policy);
-    assert_eq!(resources.policy.rules.as_ptr(), replacement_ptr);
-    let old_ptr = old.rules.as_ptr();
+    assert_eq!(
+        resources.policy.policy().kernel.rules.as_ptr(),
+        replacement_ptr
+    );
+    let old_ptr = old.policy().kernel.rules.as_ptr();
     resources.policy = old;
     let mut recovered = Authority::start(resources, 6).map_err(|(error, _)| error)?;
-    let replacement = OwnedPolicy {
-        channels: vec![entry(ch(Band::Ghz5, 36))],
-        rules: vec![rule(5_150_000, 5_250_000, 80_000)],
-    };
+    let replacement = owned_policy(
+        &[entry(ch(Band::Ghz5, 36))],
+        &[rule(5_150_000, 5_250_000, 80_000)],
+    )?;
     let old = recovered
         .owner()
         .replace_policy(replacement, 7)
         .map_err(|(error, _)| error)?;
-    assert_eq!(old.rules.as_ptr(), old_ptr);
+    assert_eq!(old.policy().kernel.rules.as_ptr(), old_ptr);
     Ok(())
 }
 
@@ -1073,3 +1072,64 @@ mod interference_policy;
 
 #[path = "spatial_reuse/authority.rs"]
 mod spatial_reuse;
+
+#[test]
+fn owned_policy_preserves_independent_source_semantics_after_input_drops() -> Result<(), Error> {
+    let captured = {
+        let channels = [entry(ch(Band::Ghz5, 36))];
+        let broad = rule(5_150_000, 5_250_000, 80_000);
+        let narrower = Rule {
+            limits: Limits {
+                eirp_mbm: Some(1700),
+                ..Limits::default()
+            },
+            ..broad
+        };
+        let kernel = [
+            broad,
+            Rule {
+                restrictions: Restrictions::NO_IR,
+                ..broad
+            },
+        ];
+        let firmware = [broad, narrower];
+        let board = [broad];
+        OwnedPolicy::try_copy(
+            Policy {
+                kernel: Source::ordered(&kernel),
+                firmware: Source::constraints(&firmware),
+                ..policy(&channels, &board)
+            },
+            |channels| Ok::<_, Error>(channels.to_vec()),
+            |rules| Ok(rules.to_vec()),
+        )?
+    };
+    let mut rf = authority(captured, [DfsSlot::empty(); 1], [GrantSlot::empty(); 1], [])?;
+    let request = tx(
+        def(Band::Ghz5, 36)?,
+        Operation::Initiate(PowerClass::Legacy),
+        5000,
+    );
+    let grant = rf.owner().request(request, 0)?;
+    assert_eq!(grant.admission.conducted_mbm, Some(1100));
+    let replacement = {
+        let channels = [entry(ch(Band::Ghz5, 36))];
+        let rules = [Rule {
+            restrictions: Restrictions::NO_IR,
+            ..rule(5_150_000, 5_250_000, 80_000)
+        }];
+        OwnedPolicy::try_copy(
+            policy(&channels, &rules),
+            |channels| Ok::<_, Error>(channels.to_vec()),
+            |rules| Ok(rules.to_vec()),
+        )?
+    };
+    let mut owner = rf.owner();
+    owner
+        .replace_policy(replacement, 1)
+        .map_err(|(error, _)| error)?;
+    assert_eq!(owner.validate(grant.ticket, true, 1), Err(Error::Stale));
+    owner.release_after_drain(grant.ticket, None, 2)?;
+    assert_eq!(owner.request(request, 2), Err(Error::Prohibited));
+    Ok(())
+}

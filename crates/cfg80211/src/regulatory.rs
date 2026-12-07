@@ -14,6 +14,6 @@ pub use owner::{
 };
 pub use policy::{
     Admission, Afc, Classes, DfsRegion, DfsRegions, Edca, Environment, Limits, NetworkEvidence,
-    Operation, Phy, Policy, PolicyProvider, PowerClass, PowerEvidence, RadioChannel, RadioFeatures,
-    Request, Restrictions, Rule, Source, Wmm,
+    Operation, OwnedPolicy, Phy, Policy, PolicyProvider, PowerClass, PowerEvidence, RadioChannel,
+    RadioFeatures, Request, Restrictions, Rule, Source, Wmm,
 };
