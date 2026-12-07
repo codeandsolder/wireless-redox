@@ -87,6 +87,7 @@ impl Plan {
     ///
     /// # Errors
     /// Rejects invalid device indices, bank extents, aliases, and ring size.
+    #[inline(never)]
     pub fn new(
         hardware: &dp_hw::Initialized,
         device: u8,
@@ -170,11 +171,17 @@ impl Plan {
     /// Validate and initialize every owner before any hardware publication.
     ///
     /// # Errors
-    /// Requires exactly one vacant state entry for every link descriptor.
+    /// Requires an empty output and exactly one vacant state entry for
+    /// every link descriptor. Failed preflight leaves both unchanged.
+    #[inline(never)]
     pub fn prepare<S: StateStorage>(
         self,
         slots: &mut [Option<S>; MAX_BANKS],
-    ) -> Result<Prepared<S>, Error> {
+        output: &mut Option<Prepared<S>>,
+    ) -> Result<(), Error> {
+        if output.is_some() {
+            return Err(Error::Attempted);
+        }
         // Validate every bank and every state slot before consuming any
         // storage. A failed preflight leaves all input allocations intact.
         for (bank, storage) in self.banks.iter().zip(slots.iter()) {
@@ -192,18 +199,31 @@ impl Plan {
                 _ => return Err(rx_link::Error::InvalidStorage.into()),
             }
         }
-        let mut pools = [const { None }; MAX_BANKS];
-        for ((target, bank), storage) in pools.iter_mut().zip(self.banks).zip(slots) {
+        *output = Some(Prepared {
+            plan: self,
+            pools: [const { None }; MAX_BANKS],
+            // Fail closed until every bank has been transferred.
+            attempted: true,
+        });
+        let prepared = output.as_mut().ok_or(Error::Attempted)?;
+        for ((target, bank), storage) in prepared
+            .pools
+            .iter_mut()
+            .zip(prepared.plan.banks)
+            .zip(slots)
+        {
             if let Some(bank) = bank {
                 let storage = storage.take().ok_or(rx_link::Error::InvalidStorage)?;
-                *target = Some(Pool::new(self.init.boot(), bank, self.manager, storage)?);
+                *target = Some(Pool::new(
+                    prepared.plan.init.boot(),
+                    bank,
+                    prepared.plan.manager,
+                    storage,
+                )?);
             }
         }
-        Ok(Prepared {
-            plan: self,
-            pools,
-            attempted: false,
-        })
+        prepared.attempted = false;
+        Ok(())
     }
 }
 

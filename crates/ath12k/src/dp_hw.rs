@@ -40,6 +40,8 @@ pub enum Error {
     Hardware(srng_hw::Error),
     /// Interrupt resources disagree with the physical chip.
     Interrupt,
+    /// An existing initialized output must not be overwritten.
+    OccupiedOutput,
     /// Ring allocation ownership or claim validation failed.
     Claim(ring_claim::Error),
 }
@@ -482,9 +484,17 @@ impl Plan {
     /// The REO command owner writes the full slot-numbered descriptor before
     /// publication, so pre-seeding unused command headers is unnecessary.
     /// # Errors
-    /// Propagates the first failed MMIO or DMA operation; no witness escapes.
+    /// Rejects occupied output before touching hardware. Propagates the first
+    /// failed MMIO or DMA operation; the output stays empty on failure.
     #[inline(never)]
-    pub fn initialize<I: Io>(self, io: &mut I) -> Result<Initialized, InitError<I::Error>> {
+    pub fn initialize<I: Io>(
+        self,
+        io: &mut I,
+        output: &mut Option<Initialized>,
+    ) -> Result<(), InitError<I::Error>> {
+        if output.is_some() {
+            return Err(InitError::Geometry(Error::OccupiedOutput));
+        }
         self.cmem.configure(io).map_err(InitError::Io)?;
         for index in 4..RING_COUNT {
             self.ring(index)
@@ -499,7 +509,8 @@ impl Plan {
                 .initialize(io)
                 .map_err(InitError::Io)?;
         }
-        Ok(Initialized { plan: self })
+        *output = Some(Initialized { plan: self });
+        Ok(())
     }
 }
 

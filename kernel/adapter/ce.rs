@@ -185,38 +185,7 @@ impl PreparedDatapath {
         for (slot, count) in link_slots.iter_mut().zip(layout.link_counts) {
             *slot = Some(LinkSlots::allocate(count)?);
         }
-        let allocations = || {
-            use core::iter::{chain, once};
-            chain(
-                chain(chain(umac.regions(), lmac.regions()), once(write.region())),
-                chain(idle.regions(), lookup.regions()),
-            )
-        };
-        // Check the entire inventory, not merely each ring family's subset.
-        // Restart the small iterator rather than allocating another table.
-        for (index, region) in allocations().enumerate() {
-            if region.overlaps(read.table.storage.region)
-                || allocations()
-                    .take(index)
-                    .any(|other| other.overlaps(region))
-            {
-                return Err(EINVAL);
-            }
-        }
-        if idle
-            .regions()
-            .skip(1)
-            .any(|region| !region.address().is_multiple_of(rx_link::BYTES as u64))
-        {
-            return Err(EINVAL);
-        }
-        if lookup
-            .regions()
-            .any(|region| region.address() == 0 || !region.address().is_multiple_of(256))
-        {
-            return Err(EINVAL);
-        }
-        Ok(Self {
+        let result = Self {
             init,
             umac,
             lmac,
@@ -225,9 +194,54 @@ impl PreparedDatapath {
             link_slots,
             lookup,
             lookup_entries,
-        })
+        };
+        result.validate(read.table.storage.region)?;
+        Ok(result)
     }
 
+    // One small scratch inventory in process context, rather than nested
+    // iterator state and repeated copies of all allocation iterators.
+    #[inline(never)]
+    fn validate(&self, read: DmaRegion) -> Result {
+        let count = dp_hw::RING_COUNT
+            + dp_lmac::RING_COUNT
+            + 1
+            + dp_resources::IDLE_ALLOCATIONS
+            + reo_lookup::TABLES;
+        let mut regions = KVec::with_capacity(count, GFP_KERNEL)?;
+        for region in self.umac.regions() {
+            regions.push(region, GFP_KERNEL)?;
+        }
+        for region in self.lmac.regions() {
+            regions.push(region, GFP_KERNEL)?;
+        }
+        regions.push(self.write.region(), GFP_KERNEL)?;
+        for region in self.idle.regions() {
+            regions.push(region, GFP_KERNEL)?;
+        }
+        for region in self.lookup.regions() {
+            regions.push(region, GFP_KERNEL)?;
+        }
+        for (index, region) in regions.iter().enumerate() {
+            if region.overlaps(read) || regions[..index].iter().any(|other| other.overlaps(*region))
+            {
+                return Err(EINVAL);
+            }
+        }
+        if self
+            .idle
+            .regions()
+            .skip(1)
+            .any(|region| !region.address().is_multiple_of(rx_link::BYTES as u64))
+            || self
+                .lookup
+                .regions()
+                .any(|region| region.address() == 0 || !region.address().is_multiple_of(256))
+        {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
     /// The platform retains the returned inventory through partial setup
     /// failures. Moving individual slots into workers transfers ownership,
     /// never allocates a replacement coherent descriptor region.
@@ -378,17 +392,7 @@ impl DatapathStorage {
             .as_ref()
             .ok_or(DatapathFailure::Resource(EINVAL))?;
         self.phase = DatapathPhase::Attempted;
-        output.umac = Some(
-            initialize_datapath(
-                self.init,
-                cmem,
-                mapping,
-                read,
-                &self.umac,
-                interrupts.routing().dp_messages(),
-            )
-            .map_err(DatapathFailure::Umac)?,
-        );
+        self.initialize_umac(output, cmem, mapping, read, interrupts)?;
         let umac = output
             .umac
             .as_ref()
@@ -402,6 +406,45 @@ impl DatapathStorage {
             .ok_or(DatapathFailure::Resource(EINVAL))?
             .initialize(umac, mapping)
             .map_err(DatapathFailure::Lookup)?;
+        self.initialize_idle(output, device, mapping, read)?;
+        output.lookup = self.lookup.take();
+        self.phase = DatapathPhase::Initialized;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn initialize_umac(
+        &self,
+        output: &mut DatapathHardware,
+        cmem: dp_hw::Cmem,
+        mapping: &Mapping,
+        read: &ReadPointers,
+        interrupts: &platform_irq::Armed,
+    ) -> core::result::Result<(), DatapathFailure> {
+        initialize_datapath(
+            self.init,
+            cmem,
+            mapping,
+            read,
+            &self.umac,
+            interrupts.routing().dp_messages(),
+            &mut output.umac,
+        )
+        .map_err(DatapathFailure::Umac)
+    }
+
+    #[inline(never)]
+    fn initialize_idle(
+        &mut self,
+        output: &mut DatapathHardware,
+        device: u8,
+        mapping: &Mapping,
+        read: &ReadPointers,
+    ) -> core::result::Result<(), DatapathFailure> {
+        let umac = output
+            .umac
+            .as_ref()
+            .ok_or(DatapathFailure::Resource(EINVAL))?;
         // Allocate the host owner before the idle ring is published.
         let idle = KBox::<IdleBanks>::new_uninit(GFP_KERNEL)
             .map_err(|error| DatapathFailure::Resource(error.into()))?;
@@ -411,8 +454,6 @@ impl DatapathStorage {
                     .map_err(DatapathFailure::Idle)?,
             ),
         );
-        output.lookup = self.lookup.take();
-        self.phase = DatapathPhase::Initialized;
         Ok(())
     }
 
@@ -901,7 +942,8 @@ fn initialize_datapath(
     pointers: &ReadPointers,
     rings: &[Option<Armed>; dp_hw::RING_COUNT],
     msi: Option<&dp_hw::MsiVectors>,
-) -> core::result::Result<dp_hw::Initialized, DatapathInitFailure> {
+    output: &mut Option<dp_hw::Initialized>,
+) -> core::result::Result<(), DatapathInitFailure> {
     let boot = init.boot();
     if mapping.boot != boot
         || pointers.table.storage.boot != boot
@@ -913,6 +955,17 @@ fn initialize_datapath(
     if pointers.umac_claimed.swap(true, Ordering::AcqRel) {
         return Err(DatapathInitFailure::Resource(EBUSY));
     }
+    publish_datapath(plan, mapping, pointers, rings, output)
+}
+
+#[inline(never)]
+fn publish_datapath(
+    plan: dp_hw::Plan,
+    mapping: &Mapping,
+    pointers: &ReadPointers,
+    rings: &[Option<Armed>; dp_hw::RING_COUNT],
+    output: &mut Option<dp_hw::Initialized>,
+) -> core::result::Result<(), DatapathInitFailure> {
     let pointer_words = plan.pointer_words().map_err(DatapathInitFailure::Setup)?;
     let mut io = DatapathInitializer {
         base: Initializer {
@@ -923,7 +976,8 @@ fn initialize_datapath(
         pointer_words: &pointer_words,
         write_pointers: None,
     };
-    plan.initialize(&mut io).map_err(DatapathInitFailure::Io)
+    plan.initialize(&mut io, output)
+        .map_err(DatapathInitFailure::Io)
 }
 
 #[derive(Debug)]
@@ -1003,11 +1057,8 @@ fn prepare_idle(
     if pointers.idle_claimed.swap(true, Ordering::AcqRel) {
         return Err(IdleInitFailure::Resource(EBUSY));
     }
-    storage.prepared = Some(
-        plan.prepare(&mut storage.slots)
-            .map_err(IdleInitFailure::Setup)?,
-    );
-    Ok(())
+    plan.prepare(&mut storage.slots, &mut storage.prepared)
+        .map_err(IdleInitFailure::Setup)
 }
 
 /// Publish the hardware idle list and transfer its actual allocations and

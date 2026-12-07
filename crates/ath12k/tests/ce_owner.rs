@@ -1595,7 +1595,8 @@ fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), Stri
         let init = wmi_fixture::profile_plan(PIPE.boot, endpoint, chip, MemoryProfile::Default)?;
         let memory = wmi_fixture::dp_memory(chip)?;
         let mut io = DpIo::default();
-        let hardware = check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
+        let hardware =
+            wmi_fixture::publish(check(dp_hw::Plan::new(init, cmem, &memory))?, &mut io)?;
         assert_eq!(hardware.init(), &init);
         assert_eq!(hardware.cmem(), cmem);
         assert_eq!(
@@ -1641,18 +1642,30 @@ fn datapath_configures_exact_wave7_cookie_and_reo_registers() -> Result<(), Stri
                 )
             );
         }
+        // Occupied output must remain untouched, even when valid geometry
+        // is supplied again. No additional device access may occur.
+        let mut occupied = Some(hardware);
+        let mut repeat = DpIo::default();
+        assert_eq!(
+            check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut repeat, &mut occupied),
+            Err(dp_hw::InitError::Geometry(dp_hw::Error::OccupiedOutput))
+        );
+        assert_eq!(repeat.trace, [] as [DpWrite; 0]);
+        assert_eq!(occupied.as_ref().map(dp_hw::Initialized::init), Some(&init));
         // Every possible failing operation denies the initialized witness.
         for fail_at in 0..io.trace.len() {
             let mut failed = DpIo {
                 trace: Vec::new(),
                 fail_at: Some(fail_at),
             };
+            let mut output = None;
             assert_eq!(
                 check(dp_hw::Plan::new(init, cmem, &memory))?
-                    .initialize(&mut failed)
+                    .initialize(&mut failed, &mut output)
                     .err(),
                 Some(dp_hw::InitError::Io("bus"))
             );
+            assert!(output.is_none());
             assert_eq!(failed.trace, &io.trace[..fail_at]);
         }
     }
@@ -2208,7 +2221,7 @@ fn common_umac_ring_inventory_matches_both_chips_and_all_profiles() -> Result<()
             let memory = wmi_fixture::dp_memory(chip)?;
             let mut io = DpIo::default();
             let hardware =
-                check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
+                wmi_fixture::publish(check(dp_hw::Plan::new(init, cmem, &memory))?, &mut io)?;
             for ((ring, spec), (id, default, low, bytes, base, head, group)) in
                 hardware.rings().zip(dp_hw::RINGS).zip(EXPECTED_UMAC)
             {
@@ -2429,7 +2442,7 @@ fn full_idle_list_publishes_all_registered_descriptors_once() -> Result<(), Stri
         params.remote.address(),
         hardware.read_pointers().address() + 480
     );
-    let mut idle = check(check(plan.prepare(&mut slots))?.initialize(&mut io))?;
+    let mut idle = check(wmi_fixture::prepare_idle(plan, &mut slots)?.initialize(&mut io))?;
     assert!(idle.matches(&hardware));
     assert_eq!(idle.manager(), 3);
     assert!(idle.pool_mut(0).is_some());
@@ -2549,17 +2562,32 @@ fn idle_list_validates_storage_and_fails_closed_at_every_io_boundary() -> Result
     let mut slots = idle_storage();
     slots[0] = Some(vec![State::Vacant; 1]);
     assert_eq!(
-        check(plan())?.prepare(&mut slots).err(),
+        check(plan())?.prepare(&mut slots, &mut None).err(),
         Some(Error::Link(rx_link::Error::InvalidStorage))
     );
     slots = idle_storage();
     slots[1] = Some(vec![State::Device]);
     assert_eq!(
-        check(plan())?.prepare(&mut slots).err(),
+        check(plan())?.prepare(&mut slots, &mut None).err(),
         Some(Error::Link(rx_link::Error::OccupiedStorage))
     );
     assert_eq!(slots[0].as_deref(), Some([State::Vacant; 2].as_slice()));
     assert_eq!(slots[1].as_deref(), Some([State::Device].as_slice()));
+    let mut existing = Some(wmi_fixture::prepare_idle(
+        check(plan())?,
+        &mut idle_storage(),
+    )?);
+    let mut replacement = idle_storage();
+    assert_eq!(
+        check(plan())?.prepare(&mut replacement, &mut existing),
+        Err(Error::Attempted)
+    );
+    assert_eq!(
+        replacement[0].as_deref(),
+        Some([State::Vacant; 2].as_slice())
+    );
+    assert_eq!(replacement[1].as_deref(), Some([State::Vacant].as_slice()));
+    assert!(existing.as_ref().and_then(|owner| owner.pool(0)).is_some());
     exercise_idle_failures(plan)?;
     Ok(())
 }
@@ -2581,7 +2609,7 @@ fn exercise_idle_failures(
         rx_link::State,
     };
     let mut complete = DpIo::default();
-    let mut prepared = check(check(plan())?.prepare(&mut idle_storage()))?;
+    let mut prepared = wmi_fixture::prepare_idle(check(plan())?, &mut idle_storage())?;
     let _initialized = check(prepared.initialize(&mut complete))?;
     assert!(prepared.pool(0).is_none());
     assert!(matches!(
@@ -2596,7 +2624,7 @@ fn exercise_idle_failures(
             fail_at: Some(failure),
         };
         let mut slots = idle_storage();
-        let mut prepared = check(check(plan())?.prepare(&mut slots))?;
+        let mut prepared = wmi_fixture::prepare_idle(check(plan())?, &mut slots)?;
         assert!(slots.iter().all(Option::is_none));
         assert!(matches!(
             prepared.initialize(&mut io),
@@ -2695,7 +2723,7 @@ fn profile_allocation_inventory_matches_every_hardware_plan() -> Result<(), Stri
             };
             let mut io = DpIo::default();
             let hardware =
-                check(check(dp_hw::Plan::new(init, cmem, &memory))?.initialize(&mut io))?;
+                wmi_fixture::publish(check(dp_hw::Plan::new(init, cmem, &memory))?, &mut io)?;
             for (ring, region) in hardware.rings().zip(umac) {
                 let ring = check(ring)?;
                 assert_eq!(ring.ring, region);

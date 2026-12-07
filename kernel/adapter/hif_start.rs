@@ -993,63 +993,9 @@ impl<P: htc::Protocol> Owner<P> {
             Stage::Discovery { expires } => {
                 self.discover(&mut state, boot, group, decap, expires, now())
             }
-            Stage::Cookies => {
-                let Some(cookies) = group.cookies() else {
-                    return Ok(Progress::Wait);
-                };
-                let hardware = state
-                    .datapath
-                    .as_ref()
-                    .and_then(|dp| dp.hardware.as_ref())
-                    .ok_or(EINVAL)?;
-                let pending = state
-                    .controller
-                    .prepare_init(
-                        hardware.umac.as_ref().ok_or(EINVAL)?,
-                        hardware.idle.as_ref().ok_or(EINVAL)?,
-                        hardware.lookup.as_ref().ok_or(EINVAL)?,
-                        cookies,
-                    )
-                    .map_err(Failure::Prepare)?;
-                state.stage = Stage::Htt;
-                Self::stage_command(&mut state, pending, Some(Response::WmiInit), now())
-            }
-            Stage::Htt => {
-                if state
-                    .controller
-                    .radio_ready()
-                    .map_err(Failure::Ingress)?
-                    .is_none()
-                {
-                    return Err(EINVAL.into());
-                }
-                let metadata = if test_mode {
-                    MetadataVersion::V1
-                } else {
-                    MetadataVersion::V2
-                };
-                let pending = state
-                    .controller
-                    .prepare_htt_version(metadata)
-                    .map_err(Failure::Prepare)?;
-                state.stage = Stage::Group;
-                Self::stage_command(&mut state, pending, Some(Response::HttVersion), now())
-            }
-            Stage::Group => {
-                let radio = state
-                    .controller
-                    .radio_ready()
-                    .map_err(Failure::Ingress)?
-                    .ok_or(EINVAL)?;
-                let version = state
-                    .controller
-                    .htt_version()
-                    .map_err(Failure::Ingress)?
-                    .ok_or(EINVAL)?;
-                group.ready(radio, version)?;
-                state.stage = Stage::WaitGroup;
-                Ok(Progress::Advanced)
-            }
+            Stage::Cookies => Self::progress_cookies(&mut state, group, now()),
+            Stage::Htt => Self::progress_htt(&mut state, test_mode, now()),
+            Stage::Group => Self::progress_group(&mut state, group),
             Stage::WaitGroup => {
                 if !group.installed() {
                     return Ok(Progress::Wait);
@@ -1220,6 +1166,80 @@ impl<P: htc::Protocol> Owner<P> {
             }
             Stage::Runtime => Ok(Progress::Runtime),
         }
+    }
+
+    #[inline(never)]
+    fn progress_cookies(
+        state: &mut State<P>,
+        group: &mut datapath_group::Group,
+        now: u64,
+    ) -> core::result::Result<Progress, Failure> {
+        let Some(cookies) = group.cookies() else {
+            return Ok(Progress::Wait);
+        };
+        let hardware = state
+            .datapath
+            .as_ref()
+            .and_then(|dp| dp.hardware.as_ref())
+            .ok_or(EINVAL)?;
+        let pending = state
+            .controller
+            .prepare_init(
+                hardware.umac.as_ref().ok_or(EINVAL)?,
+                hardware.idle.as_ref().ok_or(EINVAL)?,
+                hardware.lookup.as_ref().ok_or(EINVAL)?,
+                cookies,
+            )
+            .map_err(Failure::Prepare)?;
+        state.stage = Stage::Htt;
+        Self::stage_command(state, pending, Some(Response::WmiInit), now)
+    }
+
+    #[inline(never)]
+    fn progress_htt(
+        state: &mut State<P>,
+        test_mode: bool,
+        now: u64,
+    ) -> core::result::Result<Progress, Failure> {
+        if state
+            .controller
+            .radio_ready()
+            .map_err(Failure::Ingress)?
+            .is_none()
+        {
+            return Err(EINVAL.into());
+        }
+        let metadata = if test_mode {
+            MetadataVersion::V1
+        } else {
+            MetadataVersion::V2
+        };
+        let pending = state
+            .controller
+            .prepare_htt_version(metadata)
+            .map_err(Failure::Prepare)?;
+        state.stage = Stage::Group;
+        Self::stage_command(state, pending, Some(Response::HttVersion), now)
+    }
+
+    #[inline(never)]
+    fn progress_group(
+        state: &mut State<P>,
+        group: &mut datapath_group::Group,
+    ) -> core::result::Result<Progress, Failure> {
+        let radio = state
+            .controller
+            .radio_ready()
+            .map_err(Failure::Ingress)?
+            .ok_or(EINVAL)?;
+        let version = state
+            .controller
+            .htt_version()
+            .map_err(Failure::Ingress)?
+            .ok_or(EINVAL)?;
+        group.ready(radio, version)?;
+        state.stage = Stage::WaitGroup;
+        Ok(Progress::Advanced)
     }
 
     pub(super) fn deadline(&self) -> Option<u64> {
